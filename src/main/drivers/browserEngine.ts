@@ -15,6 +15,7 @@ export interface BrowserSemanticSnapshot {
   elementsText: string;
   frameCount: number;
   previewDataUrl?: string;
+  refreshing?: boolean;
   mode?: 'builtin' | 'external_cdp';
 }
 
@@ -36,6 +37,13 @@ export interface BrowserActionResult {
   message: string;
   snapshot: BrowserSemanticSnapshot;
   outcome: 'blocked' | 'dispatched' | 'verified' | 'unknown';
+  verification?: BrowserCheck;
+}
+
+export interface BrowserRefAnchors {
+  tab?: string;
+  profile: BrowserProfile;
+  subjects: ReadonlyMap<string, string>;
 }
 
 interface RefTarget {
@@ -1053,70 +1061,65 @@ export class SemanticBrowserEngine {
   }
 
   async verifyCheck(check: BrowserCheck): Promise<boolean> {
-    if (this.isUsingExternalCdp()) {
-      try {
-        const res = await this.evalExternalJs(`
-          (() => {
-            const check = ${JSON.stringify(check)};
-            if (location.href !== check.url && !location.href.startsWith(check.url)) return false;
-            const normalize = (t) => (t || '').replace(/\\s+/g, ' ').trim();
-            if (check.type === 'page_text') {
-              return normalize(document.body?.innerText || '').includes(normalize(check.expected));
+    const inspect = `
+      (() => {
+        const check = ${JSON.stringify(check)};
+        const visible = (el) => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+        const normalize = (text) => String(text || '').normalize('NFKC').replace(/\\s+/g, ' ').trim();
+        for (let ancestor = window; ancestor !== ancestor.top; ancestor = ancestor.parent) {
+          const frame = ancestor.frameElement;
+          if (!frame || !visible(frame)) return [];
+        }
+        if (check.type === 'page_text' && !normalize(check.expected)) return [];
+        const roots = [document.body];
+        const values = [];
+        for (const root of roots) {
+          if (!root) continue;
+          for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot && visible(el)) roots.push(el.shadowRoot);
+          }
+          if (check.type === 'page_text') {
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            const strings = [];
+            let node;
+            while ((node = walker.nextNode())) {
+              if (node.parentElement && visible(node.parentElement) && node.textContent.trim()) strings.push(node.textContent);
             }
-            const inputs = Array.from(document.querySelectorAll('input:not([type="password"]), textarea, select'));
-            const matched = inputs.filter((el) => {
-              const labels = [el.getAttribute('aria-label'), el.placeholder, ...Array.from(el.labels || []).map((l) => l.textContent)];
-              return labels.some((l) => l && normalize(l) === normalize(check.label));
-            });
-            return matched.length === 1 && matched[0].value === check.expected;
-          })();
-        `);
-        return Boolean(res);
-      } catch {
-        return false;
-      }
-    }
-
-    const contents = this.win?.webContents;
-    if (!contents || contents.isDestroyed() || contents.getURL() !== check.url) return false;
-    const mainFrame = contents.mainFrame;
-    const origin = new URL(check.url).origin;
-    const matches: Array<string | boolean> = [];
-    for (const frame of mainFrame.framesInSubtree) {
-      if (!frame.url || new URL(frame.url).origin !== origin) continue;
-      const result = await frame.executeJavaScript(`
-        (() => {
-          const check = ${JSON.stringify(check)};
-          const visible = (el) => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
-          const normalize = (text) => text.replace(/\\s+/g, ' ').trim();
-          const roots = [document];
-          const matches = [];
-          for (const root of roots) {
-            for (const el of root.querySelectorAll('*')) {
-              if (el.shadowRoot) roots.push(el.shadowRoot);
-            }
-            if (check.type === 'page_text') {
-              const text = root === document ? document.body?.innerText : [...root.children]
-                .filter(visible).map((el) => el.innerText).join(' ');
-              if (normalize(text || '').includes(normalize(check.expected))) matches.push(true);
-              continue;
-            }
+            if (normalize(strings.join(' ')).includes(normalize(check.expected))) values.push(true);
+          } else {
             for (const el of root.querySelectorAll('input:not([type="password"]), textarea, select')) {
               if (!visible(el)) continue;
               const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
-                .map((id) => root.getElementById(id)?.textContent || '').join(' ');
-              const labels = [el.getAttribute('aria-label'), labelledBy, el.placeholder,
-                ...[...(el.labels || [])].map((label) => label.textContent)];
-              if (labels.some((label) => label && normalize(label) === normalize(check.label))) matches.push(el.value);
+                .map((id) => el.getRootNode().getElementById(id)?.textContent || '').join(' ');
+              const labels = [el.getAttribute('aria-label'), labelledBy, el.placeholder, ...[...(el.labels || [])].map((label) => label.textContent)];
+              if (labels.some((label) => label && normalize(label) === normalize(check.label))) values.push(el.value);
             }
           }
-          return matches;
-        })();
-      `);
-      if (!Array.isArray(result)) return false;
-      matches.push(...result);
+        }
+        return values;
+      })()
+    `;
+    const matches: Array<string | boolean> = [];
+    if (this.isUsingExternalCdp()) {
+      const connection = this.externalCdp;
+      const values = await this.evalExternalJs(`location.href === ${JSON.stringify(check.url)} ? ${inspect} : []`);
+      if (this.externalCdp !== connection || !Array.isArray(values)) return false;
+      matches.push(...values);
+    } else {
+      const contents = this.win?.webContents;
+      const activeTab = this.activeTabId;
+      if (!contents || contents.isDestroyed() || contents.getURL() !== check.url) return false;
+      const mainFrame = contents.mainFrame;
+      const origin = new URL(check.url).origin;
+      for (const frame of mainFrame.framesInSubtree) {
+        if (!frame.url || new URL(frame.url).origin !== origin) continue;
+        const values = await frame.executeJavaScript(inspect).catch(() => undefined);
+        if (!Array.isArray(values)) return false;
+        matches.push(...values);
+      }
+      if (this.activeTabId !== activeTab || this.isUsingExternalCdp() || contents.isDestroyed() ||
+          contents.getURL() !== check.url || contents.mainFrame !== mainFrame) return false;
     }
-    if (contents.isDestroyed() || contents.getURL() !== check.url || contents.mainFrame !== mainFrame) return false;
     return check.type === 'page_text' ? matches.includes(true) : matches.length === 1 && matches[0] === check.expected;
   }
 
@@ -1143,6 +1146,22 @@ export class SemanticBrowserEngine {
       }
     }
     throw new SnapshotInvalidated('页面仍在切换，请重新读取快照。');
+  }
+
+  private async snapshotAfterAction(): Promise<BrowserSemanticSnapshot> {
+    try {
+      return await this.snapshot();
+    } catch (error) {
+      if (!(error instanceof SnapshotInvalidated)) throw error;
+      const state = this.getState();
+      const active = state.tabs?.find((tab) => tab.id === state.activeTabId);
+      return {
+        url: this.getActiveTaskUrl(),
+        title: this.isUsingExternalCdp() ? this.externalCdp?.tabTitle ?? '' : active?.title ?? '',
+        textExcerpt: '', elementsText: '', frameCount: 0, refreshing: true,
+        mode: this.isUsingExternalCdp() ? 'external_cdp' : 'builtin'
+      };
+    }
   }
 
   private async readSnapshot(): Promise<BrowserSemanticSnapshot> {
@@ -1301,7 +1320,9 @@ export class SemanticBrowserEngine {
       (() => {
         ${SHADOW_PIERCING_HELPERS_JS}
         const ref = ${JSON.stringify(target?.localAttrVal ?? '')};
-        const target = ref ? __pilotFindByRefDeep(document, ref) : document.activeElement;
+        let focused = document.activeElement;
+        while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+        const target = ref ? __pilotFindByRefDeep(document, ref) : focused;
         if (ref && (!target || __pilotIdentity(target) !== ${JSON.stringify(target?.identity ?? '')})) return null;
         const text = (el) => (el?.innerText || el?.getAttribute('aria-label') || el?.getAttribute('name') || el?.title || '').trim().slice(0, 130);
         const contextual = ${JSON.stringify(looks)}.map((entry) => {
@@ -1312,13 +1333,14 @@ export class SemanticBrowserEngine {
         const submit = Boolean(form && ['submit','image'].includes(target?.type));
         const destination = target?.hasAttribute('formaction') ? target.formAction : form?.action;
         return { url: location.href, title: document.title, label: text(target), destination, submit,
+          form: form && JSON.stringify([form.id, form.getAttribute('name'), form.action]),
           formMethod: target?.getAttribute('formmethod') || form?.method || '', account: contextual[0],
           recipient: contextual[1], target: target ? __pilotIdentity(target) : '' };
       })();
     `).catch(() => null);
     if (!observed) return;
     return { ...observed, tab: this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId } as {
-      url: string; title: string; label: string; destination?: string; submit: boolean; formMethod: string;
+      url: string; title: string; label: string; destination?: string; submit: boolean; form?: string; formMethod: string;
       account: string; recipient: string; target: string; tab?: string;
     };
   }
@@ -1332,6 +1354,22 @@ export class SemanticBrowserEngine {
       count: matches.length,
       ref: matches.length === 1 ? matches[0][0] : undefined
     };
+  }
+
+  captureRefAnchors(): BrowserRefAnchors {
+    return {
+      tab: this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId,
+      profile: this.profile,
+      subjects: new Map([...this.refRegistry].map(([ref, target]) => [ref, target.subject]))
+    };
+  }
+
+  rebindRef(ref: string, anchors: BrowserRefAnchors): string | undefined {
+    const tab = this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId;
+    const subject = anchors.subjects.get(ref);
+    if (!subject || !tab || tab !== anchors.tab || this.profile !== anchors.profile) return;
+    const matches = [...this.refRegistry].filter(([, target]) => target.subject === subject);
+    return matches.length === 1 ? matches[0][0] : undefined;
   }
 
   getActionSubject(ref: string): string | undefined {
@@ -1352,8 +1390,12 @@ export class SemanticBrowserEngine {
     signal?: AbortSignal
   ): Promise<BrowserActionResult> {
     const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
-    const finish = async (outcome: BrowserActionResult['outcome'], message: string) =>
-      ({ message, outcome, snapshot: await this.snapshot() });
+    const url = this.getActiveTaskUrl();
+    const finish = async (outcome: BrowserActionResult['outcome'], message: string, expected?: string) =>
+      ({ message, outcome, snapshot: await this.snapshotAfterAction(),
+        verification: expected !== undefined && target?.label && url ? {
+          type: 'input_value' as const, label: target.label, expected, url
+        } : undefined });
     if (!target) return finish('blocked', '控件编号已过期，请刷新后重新定位。');
 
     signal?.throwIfAborted();
@@ -1399,7 +1441,7 @@ export class SemanticBrowserEngine {
       if (result.unknown) return finish('unknown', '所填内容未核实，请重新观察。');
       if (action.type === 'click') return finish('dispatched', '已发出点击，请核对页面反馈。');
       return action.pressEnter ? finish('dispatched', '已发出一次提交，请核对页面回执。') :
-        finish('verified', '已写入并读回匹配的字段值。');
+        finish('verified', '已写入并读回匹配的字段值。', action.text);
     } catch {
       return finish('unknown', '操作结果未确认。请先观察页面，避免重复操作。');
     }
@@ -1416,8 +1458,12 @@ export class SemanticBrowserEngine {
   private async positionedAction(ref: string, action: 'hover' | 'select', option: string,
     signal?: AbortSignal): Promise<BrowserActionResult> {
     const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
-    const finish = async (outcome: BrowserActionResult['outcome'], message: string) =>
-      ({ message, outcome, snapshot: await this.snapshot() });
+    const url = this.getActiveTaskUrl();
+    const finish = async (outcome: BrowserActionResult['outcome'], message: string, expected?: string) =>
+      ({ message, outcome, snapshot: await this.snapshotAfterAction(),
+        verification: expected !== undefined && target?.label && url ? {
+          type: 'input_value' as const, label: target.label, expected, url
+        } : undefined });
     if (!target) return finish('blocked', '控件编号已过期，请重新定位。');
     if (action === 'select' && !option) return finish('blocked', '请提供选项的完整名称或值。');
     signal?.throwIfAborted();
@@ -1446,12 +1492,12 @@ export class SemanticBrowserEngine {
             if (matches.length !== 1) return { blocked: matches.length ? '存在多个同名或同值选项，请提供唯一的选项值。' : '找不到完全匹配的选项。' };
             const chosen = matches[0];
             if (chosen.matches(':disabled')) return { blocked: '匹配的选项已禁用。' };
-            if (chosen.selected) return { verified: '已核对，控件当前就是该选项。' };
+            if (chosen.selected) return { verified: '已核对，控件当前就是该选项。', value: chosen.value };
             el.selectedIndex = chosen.index;
             el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
             if (!el.isConnected || el.selectedOptions[0] !== chosen) return {};
-            return { verified: '已选择并读回匹配的选项。' };
+            return { verified: '已选择并读回匹配的选项。', value: el.value };
           }
           if (!el.matches('[role="combobox"], [aria-haspopup="listbox"]')) return { blocked: '目标没有可识别的下拉列表语义。' };
           if (el.getAttribute('aria-expanded') !== 'true') {
@@ -1473,7 +1519,7 @@ export class SemanticBrowserEngine {
         })();
       `);
       if (!result || result.blocked) return finish('blocked', result?.blocked ?? '当前标签页已经变化，请重新定位。');
-      if (result.verified) return finish('verified', result.verified);
+      if (result.verified) return finish('verified', result.verified, result.value);
       if (result.dispatched) {
         if (action === 'hover') await delay(220, undefined, { signal });
         return finish('dispatched', result.dispatched);
@@ -1485,24 +1531,38 @@ export class SemanticBrowserEngine {
     }
   }
 
-  async pressPageKey(keyName: string): Promise<{ message: string; snapshot: BrowserSemanticSnapshot }> {
-    const key = keyName.trim() || 'Enter';
-    if (this.isUsingExternalCdp()) {
-      await this.evalExternalJs(`
-        (() => {
-          const target = document.activeElement || document.body;
-          target?.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true }));
-          target?.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true }));
-        })()
-      `).catch(() => {});
-    } else {
-      const w = this.ensureWindow();
-      w.webContents.sendInputEvent({ type: 'keyDown', keyCode: key });
-      w.webContents.sendInputEvent({ type: 'keyUp', keyCode: key });
+  async pressPageKey(keyName: string, signal?: AbortSignal): Promise<BrowserActionResult> {
+    const key = keyName.trim();
+    if (!key) return { outcome: 'blocked', message: '请指定要按下的按键。', snapshot: await this.snapshot() };
+    signal?.throwIfAborted();
+    let outcome: BrowserActionResult['outcome'] = 'dispatched';
+    try {
+      if (this.isUsingExternalCdp()) {
+        const dispatched = await this.evalExternalJs(`
+          (() => {
+            const target = document.activeElement || document.body;
+            if (!target) return false;
+            target.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true }));
+            target.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true }));
+            return true;
+          })()
+        `);
+        if (!dispatched) outcome = 'blocked';
+      } else {
+        const w = this.win;
+        if (!w || w.isDestroyed()) {
+          return { outcome: 'blocked', message: '受控浏览器没有打开的网页。', snapshot: await this.snapshot() };
+        }
+        w.webContents.sendInputEvent({ type: 'keyDown', keyCode: key === 'Return' ? 'Enter' : key });
+        w.webContents.sendInputEvent({ type: 'keyUp', keyCode: key === 'Return' ? 'Enter' : key });
+      }
+    } catch {
+      outcome = 'unknown';
     }
+    signal?.throwIfAborted();
     await this.waitForPageSettle(450);
-    const snap = await this.snapshot();
-    return { message: `已在网页内按下按键「${key}」`, snapshot: snap };
+    return { outcome, message: outcome === 'dispatched' ? `已发出按键「${key}」，请核对页面反馈。` :
+      '未能确认按键是否发出，请先查看页面状态。', snapshot: await this.snapshotAfterAction() };
   }
 
   async waitForText(
@@ -1527,7 +1587,7 @@ export class SemanticBrowserEngine {
 
   async uploadFiles(ref: string | undefined, files: string[], signal?: AbortSignal): Promise<BrowserActionResult> {
     const finish = async (outcome: BrowserActionResult['outcome'], message: string) =>
-      ({ message, outcome, snapshot: await this.snapshot() });
+      ({ message, outcome, snapshot: await this.snapshotAfterAction() });
     if (!files.length || files.some((file) => !fs.statSync(file, { throwIfNoEntry: false })?.isFile())) {
       return finish('blocked', '有附件不是可用的本地文件，未选择任何文件。');
     }

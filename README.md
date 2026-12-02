@@ -48,6 +48,8 @@
 
 `npm run test:computer-use` 运行本地回归。`npm run test:assistant-real` 另外使用已安装的 LibreOffice 验证文件打开、导出和公式重算。可用 `PETPILOT_OFFICE_CLI` 指定可执行文件，用 `PETPILOT_TEST_REPORT` 指定逐项测试报告的本地路径。
 
+`npm run benchmark:computer-use` 用本机 Ollama 和独立的 Electron 用户目录运行浏览器任务。它会检查表格答案、目标字段、提交次数、弹窗和交付文件。可用 `PETPILOT_BENCH_MODEL` 换本机模型，`PETPILOT_BENCH_CASES` 选择逗号分隔的用例号，`PETPILOT_BENCH_TIMEOUT_MS` 设置每项时限，`PETPILOT_BENCH_REPORT` 保存 JSON。报告分别统计完整任务、子项通过数和误判完成，适合在同一模型和硬件上复测。
+
 ## ⌨️ 全局快捷键
 
 | 快捷键 (macOS / Windows) | 功能说明 |

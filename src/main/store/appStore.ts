@@ -404,12 +404,12 @@ export class AppStore {
     return session;
   }
 
-  upsertSession(session: AgentSession): void {
+  upsertSession(session: AgentSession, durable = false): void {
     session.updatedAt = Date.now();
     const idx = this.sessions.findIndex((s) => s.id === session.id);
     if (idx >= 0) this.sessions[idx] = session;
     else this.sessions.unshift(session);
-    this.saveSessions();
+    this.saveSessions(durable);
   }
 
   deleteSession(id: string): void {
@@ -417,7 +417,7 @@ export class AppStore {
     this.saveSessions();
   }
 
-  private saveSessions(): void {
+  private saveSessions(durable = false): void {
     const compact = this.sessions.map((s) => ({
       ...s,
       screenActions: (s.screenActions || []).map((act, idx) =>
@@ -428,6 +428,18 @@ export class AppStore {
         toolCalls: m.toolCalls?.map((tc) => ({ ...tc, screenshotDataUrl: undefined }))
       }))
     }));
-    fs.writeFileSync(this.sessionsPath, JSON.stringify(compact, null, 2), 'utf-8');
+    const temporary = this.sessionsPath + '.tmp';
+    try {
+      const descriptor = fs.openSync(temporary, 'w', 0o600);
+      try {
+        fs.writeFileSync(descriptor, JSON.stringify(compact, null, 2), 'utf-8');
+        if (durable) fs.fsyncSync(descriptor);
+      } finally {
+        fs.closeSync(descriptor);
+      }
+      fs.renameSync(temporary, this.sessionsPath);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
   }
 }

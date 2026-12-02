@@ -5,7 +5,7 @@ import type { SemanticBrowserEngine } from '../drivers/browserEngine';
 import { inspectOfficeFile, officeFormat, validateOfficeFile } from '../office/officeFile';
 import type { OSDriver } from '../drivers/osDriver';
 
-import type { BrowserCheck, DesktopCheck, TaskCheck } from '../../shared/types';
+import type { BrowserCheck, BrowserProfile, DesktopCheck, TaskCheck } from '../../shared/types';
 
 function fileVersion(info: BigIntStats): string | null {
   return info.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/') : null;
@@ -109,11 +109,14 @@ async function verifyOfficeContent(check: Extract<TaskCheck, { type: 'office_con
 export async function verifyTaskChecks(
   checks: TaskCheck[],
   browser: SemanticBrowserEngine,
-  osDriver?: OSDriver
+  osDriver?: OSDriver,
+  expectedBrowserProfile?: BrowserProfile
 ): Promise<boolean[]> {
   return Promise.all(
     checks.map(async (check) => {
       if (check.type === 'office_content') return verifyOfficeContent(check).catch(() => false);
+      if ((check.type === 'browser_download' || check.type === 'page_text' || check.type === 'input_value') &&
+          expectedBrowserProfile && expectedBrowserProfile !== browser.getState().profile) return false;
       if (check.type === 'browser_download') {
         const item = browser.getCompletedDownload(check.downloadId);
         if (!item?.filePath) return false;

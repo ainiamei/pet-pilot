@@ -1,3 +1,4 @@
+import { BROWSER_EFFECT_LABEL as EFFECT_LABEL } from './browserEffects';
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -10,7 +11,6 @@ export interface ActionPreview {
   fingerprint: string;
 }
 
-const EFFECT_LABEL = /提交|确认发送|发送|发布|立即支付|上传|删除|转账|确认订单|儲存|上傳|發送|\b(send|submit|publish|upload|pay|delete|place order)\b/i;
 const ENTER = /(?:^|\+)(enter|return)$/i;
 const displayUrl = (value?: string) => {
   try {
@@ -25,7 +25,7 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
   const action = String(args.action ?? '');
   if (name === 'browser_control' && ['click_ref', 'fill_ref', 'press_key', 'upload_files'].includes(action)) {
     if (action === 'fill_ref' && args.pressEnter !== true) return;
-    if (action === 'press_key' && !ENTER.test(String(args.key ?? args.text ?? 'Enter'))) return;
+    if (action === 'press_key' && !ENTER.test(String(args.key ?? args.text ?? ''))) return;
     const ref = String(args.ref ?? '');
     const account = typeof args.accountRef === 'string' ? args.accountRef : undefined;
     const recipient = typeof args.recipientRef === 'string' ? args.recipientRef : undefined;

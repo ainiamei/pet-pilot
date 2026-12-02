@@ -190,6 +190,13 @@ export type TaskCheck =
   | { type: 'office_content'; path: string; sheet?: string; cell?: string; slide?: number; paragraph?: number;
       expected?: string | number | boolean | null; formula?: string };
 
+export interface BrowserEffectRecord {
+  key: string;
+  kind: 'submit' | 'upload';
+  at: number;
+  receipt?: { check: BrowserCheck; confirmed: boolean };
+}
+
 export interface TaskCheckpoint {
   userMessageId: string;
   assistantMessageId: string;
@@ -199,6 +206,9 @@ export interface TaskCheckpoint {
   browserUrl?: string;
   browserTabId?: string;
   browserProfile?: BrowserProfile;
+  browserEffects?: BrowserEffectRecord[];
+  browserFields?: BrowserCheck[];
+  canVerifyBrowserFields?: boolean;
   nextStep?: string;
   recentActions: Array<{ tool: string; action?: string; status: 'pending' | 'reported' | 'unconfirmed' }>;
 }

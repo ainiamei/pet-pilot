@@ -1025,8 +1025,202 @@ test('15. desktop semantic press rejects stale refs and same-title window swaps'
   assert.deepEqual(f.calls, [['native-press', 'Test app', 'u1', 'Fixture 0', 'window-2']]);
 });
 
+test('16. refresh and task resume cannot resubmit the same form through another action', async ({ browser, origin }) => {
+  const url = origin + '/durable-submit?case=resume';
+  await browser.navigate(url);
+  const clicked = [['browser_control', { action: 'click_ref', label: '提交测试单', intent: 'submit' }]];
+  const run = orchestrate(browser, [
+    clicked,
+    [['request_user_takeover', { reason: '核对测试回执', surface: 'other', nextStep: '读取页面' }]],
+    [['browser_control', { action: 'snapshot' }]],
+    [['browser_control', { action: 'fill_ref', label: '单据备注', text: 'again', pressEnter: true }]],
+    (messages) => {
+      assert.match(messages.at(-1).content, /已拦截重复提交/);
+      return '此前已经发出，不会重复提交。';
+    }
+  ]);
+  const paused = await run.run();
+  assert.equal(status(paused), 'awaiting_user');
+  assert.equal(paused.checkpoint.browserEffects.length, 1);
+  paused.checkpoint = JSON.parse(JSON.stringify(paused.checkpoint));
+  const view = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  await browser.navigate(url);
+  assert.equal(await view.executeJavaScript('window.submits'), 1);
+  await run.orchestrator.resumeTask(paused.id, paused.checkpoint.assistantMessageId);
+  assert.equal(await view.executeJavaScript('window.submits'), 1);
+  assert.equal(await view.executeJavaScript('document.querySelector("input").value'), 'fixture');
+});
+
+test('16. a new visible receipt verifies the action without a separate check', async ({ browser, origin }) => {
+  const url = origin + '/fresh-receipt';
+  await browser.navigate(url);
+  assert.equal(await browser.verifyCheck({ type: 'page_text', url, expected: '完成回执 R-28' }), false);
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'click_ref', label: '发出单据', intent: 'submit',
+      receipt: { text: '完成回执 R-28', url } }]],
+    (messages) => {
+      assert.match(messages.at(-1).content, /核验到预期回执/);
+      return '已核对回执 R-28。';
+    }
+  ]);
+  const session = await run.run();
+  assert.equal(status(session), 'completed');
+  const view = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  assert.equal(await view.executeJavaScript('window.submits'), 1);
+  const stale = orchestrate(browser, [
+    [['browser_control', { action: 'click_ref', label: '发出单据', intent: 'submit',
+      receipt: { text: '完成回执 R-28', url } }]],
+    (messages) => {
+      assert.match(messages.at(-1).content, /操作前已经存在/);
+      return '已有回执，需人工核对。';
+    }
+  ]);
+  assert.equal(status(await stale.run()), 'needs_verification');
+  assert.equal(await view.executeJavaScript('window.submits'), 1);
+});
+
+test('16. a late receipt can verify a resumed task without dispatching again', async ({ browser, origin }) => {
+  const url = origin + '/fresh-receipt';
+  await browser.navigate(url);
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'click_ref', label: '发出单据', receipt: { text: '完成回执 R-28', url },
+      intent: 'submit', timeoutMs: 100 }]],
+    [['request_user_takeover', { reason: '测试用延迟回执', surface: 'other', nextStep: '重新核对同一页面' }]],
+    '继续核对已有回执。'
+  ]);
+  const session = await run.run();
+  assert.equal(status(session), 'awaiting_user');
+  const saved = JSON.parse(JSON.stringify(session.checkpoint));
+  assert.equal(saved.browserEffects[0].receipt.confirmed, false);
+  session.checkpoint = saved;
+  assert.equal((await browser.waitForText('完成回执 R-28', 1800, undefined, url)).found, true);
+  assert.equal(status(await run.orchestrator.resumeTask(session.id, saved.assistantMessageId)), 'completed');
+  const visible = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  assert.equal(await visible.executeJavaScript('window.submits'), 1);
+});
+
+test('16. automatic field evidence is read back at task end and cannot mask a failed field', async ({ browser, origin }) => {
+  const url = origin + '/form';
+  const writeField = (text, label = '报告名称') => [['browser_control', { action: 'fill_ref', label, text }]];
+  await browser.navigate(url);
+  const expected = '需要核对的报告';
+  const positive = orchestrate(browser, [writeField(expected), '已填写。']);
+  assert.equal(status(await positive.run()), 'completed');
+  const view = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  assert.equal(await view.executeJavaScript('document.querySelector("input").value'), expected);
+
+  const reset = orchestrate(browser, [writeField('临时值'), async () => {
+    await view.executeJavaScript('document.querySelector("input").value="服务器回滚"');
+    return '已填写。';
+  }]);
+  assert.equal(status(await reset.run()), 'needs_verification');
+
+  const partial = orchestrate(browser, [writeField('有效值'), writeField('无法写入', '不存在的字段'), '已填写两项。']);
+  assert.equal(status(await partial.run()), 'needs_verification');
+});
+
+test('16. ambiguous labels and a missing web key emit no input', async ({ browser, origin }) => {
+  const url = origin + '/durable-submit?case=ambiguous';
+  await browser.navigate(url);
+  const view = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  await view.executeJavaScript(`document.body.insertAdjacentHTML('beforeend','<button>提交测试单</button>');document.querySelector('input').focus();`);
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'click_ref', label: '提交测试单' }]],
+    (messages) => {
+      assert.match(messages.at(-1).content, /没有找到唯一/);
+      return [['browser_control', { action: 'press_key' }]];
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /指定要按下的按键/);
+      return '没有执行输入。';
+    }
+  ]);
+  await run.run();
+  assert.equal(await view.executeJavaScript('window.submits'), 0);
+});
+
+test('16. a batch can refresh a second HTML control only on the same tab', async ({ browser, origin }) => {
+  const url = origin + '/batch-fields';
+  const initial = await browser.navigate(url);
+  const run = orchestrate(browser, [
+    [
+      ['browser_control', { action: 'select_ref', ref: findRef(initial, '频率'), option: '每周' }],
+      ['browser_control', { action: 'fill_ref', ref: `[@${findRef(initial, '内部备注')}]`, text: '测试批次' }]
+    ],
+    '已设置频率和备注。'
+  ]);
+  assert.equal(status(await run.run()), 'completed');
+  const view = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  assert.deepEqual(await view.executeJavaScript('[document.querySelector("select").value, document.querySelector("textarea").value]'),
+    ['weekly', '测试批次']);
+
+  const anchors = browser.captureRefAnchors();
+  const old = findRef(await browser.snapshot(), '内部备注');
+  const source = browser.captureRefAnchors();
+  const another = await browser.newTab(url);
+  await browser.snapshot();
+  assert.equal(browser.rebindRef(old, source), undefined);
+  assert.notEqual(anchors.tab, another);
+  browser.closeTab(another);
+});
+
+test('16. a receipt in another browser identity cannot verify or rebind the task', async ({ browser, origin }) => {
+  const url = origin + '/fresh-receipt';
+  await browser.switchProfile('personal');
+  await browser.navigate(url);
+  const run = orchestrate(browser, [
+    checks({ type: 'page_text', url, expected: '完成回执 R-28' }),
+    async () => {
+      await browser.switchProfile('work');
+      const tab = browser.getState().activeTabId;
+      await browser.navigate(url);
+      const view = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url &&
+        win.webContents.session.getStoragePath()?.includes('browser-work'));
+      assert.equal(browser.getState().activeTabId, tab);
+      await view.webContents.executeJavaScript("document.querySelector('#receipt').style.opacity=1");
+      return '同网址显示了回执。';
+    }
+  ]);
+  try {
+    const interrupted = await run.run();
+    assert.equal(status(interrupted), 'needs_verification');
+    assert.equal(interrupted.checkpoint.browserProfile, 'personal');
+  } finally { await browser.switchProfile('personal'); }
+});
+
+test('16. external browser checks reject URL prefixes and hidden receipts', async ({ browser, origin }) => {
+  const live = origin + '/fresh-receipt?case=external';
+  await browser.navigate(live);
+  const view = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === live).webContents;
+  const external = new SemanticBrowserEngine();
+  external.externalCdp = { client: {
+    isOpen: () => true, close() {},
+    async send(_method, { expression }) {
+      return { result: { value: await view.executeJavaScript(expression) } };
+    }
+  } };
+  try {
+    assert.equal(await external.verifyCheck({ type: 'page_text', url: live, expected: '完成回执 R-28' }), false);
+    await view.executeJavaScript("document.querySelector('#receipt').style.opacity=1");
+    assert.equal(await external.verifyCheck({ type: 'page_text', url: origin + '/fresh', expected: '完成回执 R-28' }), false);
+    assert.equal(await external.verifyCheck({ type: 'page_text', url: live, expected: '完成回执 R-28' }), true);
+  } finally { external.destroy(); }
+});
+
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (request.url === '/batch-fields') {
+    response.end('<select aria-label="频率"><option value="daily">每天</option><option value="weekly">每周</option></select><textarea aria-label="内部备注"></textarea>');
+    return;
+  }
+  if (request.url?.startsWith('/durable-submit')) {
+    response.end('<form method="post" action="/result"><input aria-label="单据备注" value="fixture" required><button type="submit">提交测试单</button></form><p id="state">等待回执</p><script>const counterKey="durable"+location.search;window.submits=Number(sessionStorage.getItem(counterKey)||0);document.querySelector("form").onsubmit=e=>{e.preventDefault(); window.submits++; sessionStorage.setItem(counterKey,String(window.submits)); state.textContent="已接受，后台等待生成回执";};</script>');
+    return;
+  }
+  if (request.url?.startsWith('/fresh-receipt')) {
+    response.end('<button id="submit">发出单据</button><p id="receipt" style="opacity:0">完成回执 R-28</p><script>window.submits=0;document.querySelector("button").onclick=()=>{window.submits++;setTimeout(()=>receipt.style.opacity=1,650);};</script>');
+    return;
+  }
   if (request.url === '/form') {
     response.end('<label for="name">报告名称</label><input id="name" value="十一月"><p>导出准备完毕</p><div hidden>未公开回执</div>');
     return;
@@ -1101,7 +1295,7 @@ server.listen(0, '127.0.0.1', async () => {
     await app.whenReady();
     const origin = 'http://127.0.0.1:' + server.address().port;
     const browser = new SemanticBrowserEngine();
-    const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-5])$/.test(arg));
+    const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-6])$/.test(arg));
     const measurements = [];
     for (const { name, run } of cases) {
       if (stages.length && !stages.includes(name.split('.')[0])) continue;

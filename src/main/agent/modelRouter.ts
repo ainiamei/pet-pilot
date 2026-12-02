@@ -105,20 +105,23 @@ export class ModelRouter {
     tools: LLMToolSpec[],
     onDelta: (delta: string) => void,
     signal?: AbortSignal,
-    overrideModel?: string
+    overrideModel?: string,
+    options?: { interactive?: boolean }
   ): Promise<LLMStreamResult> {
     const url = compatibleModelEndpoint(cfg, '/chat/completions');
     const model = overrideModel || cfg.mainModel || 'qwen-plus';
     const cleanMessages = this.stripImagesFromMessages(messages);
     let includeUsage = true;
+    let fastLocalToolStep = cfg.provider === 'ollama' && options?.interactive === true && tools.length > 0;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const bodyObj: Record<string, unknown> = {
         model,
         stream: true,
         temperature: 0.4,
         messages
       };
+      if (fastLocalToolStep) bodyObj.reasoning_effort = 'none';
       if (includeUsage) {
         bodyObj.stream_options = { include_usage: true };
       }
@@ -132,11 +135,16 @@ export class ModelRouter {
         headers: this.buildHeaders(cfg),
         body: JSON.stringify(bodyObj),
         signal
-      });
+      }, cfg.provider === 'ollama' ? 120000 : undefined);
 
-      if (includeUsage && res.status === 400) {
+      if ((includeUsage || fastLocalToolStep) && res.status === 400) {
         const errorText = await res.clone().text().catch(() => '');
-        if (/stream_options|include_usage/i.test(errorText)) {
+        if (fastLocalToolStep && /reasoning.effort|thinking/i.test(errorText)) {
+          await res.body?.cancel();
+          fastLocalToolStep = false;
+          continue;
+        }
+        if (includeUsage && /stream_options|include_usage/i.test(errorText)) {
           await res.body?.cancel();
           includeUsage = false;
           continue;

@@ -1,0 +1,193 @@
+/** Real model, isolated Chromium, independently judged outcomes. Requires a local Ollama model. */
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createServer } = require('node:http');
+const { app, BrowserWindow } = require('electron');
+const { buildSync } = require('esbuild');
+
+const model = process.env.PETPILOT_BENCH_MODEL || 'qwen3:8b';
+const limit = Number(process.env.PETPILOT_BENCH_TIMEOUT_MS || 120000);
+const reportFile = process.env.PETPILOT_BENCH_REPORT;
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-live-bench-'));
+const bundle = path.join(scratch, 'runtime.cjs');
+app.setPath('userData', path.join(scratch, 'profile'));
+app.setPath('downloads', path.join(scratch, 'downloads'));
+app.on('window-all-closed', () => {});
+process.once('exit', () => fs.rmSync(scratch, { recursive: true, force: true }));
+
+buildSync({
+  stdin: {
+    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine';",
+    resolveDir: path.resolve(__dirname, '..'), loader: 'ts'
+  },
+  bundle: true, external: ['electron', 'typescript'], platform: 'node', outfile: bundle, logLevel: 'silent'
+});
+process.env.NODE_PATH = path.resolve(__dirname, '../node_modules');
+require('node:module').Module._initPaths();
+const { AgentOrchestrator, SemanticBrowserEngine } = require(bundle);
+let serial = 0;
+
+const serialByPath = new Map();
+function render(request, response) {
+  const address = new URL(request.url, 'http://fixture');
+  const id = address.searchParams.get('run');
+  const addSerial = () => serialByPath.set(id, (serialByPath.get(id) || 0) + 1);
+  response.setHeader('Content-Type', 'text/html; charset=utf-8');
+  switch (address.pathname) {
+    case '/lookup':
+      return response.end('<title>库存查询</title><table><tr><th>物料</th><th>编号</th></tr><tr><td>海棠</td><td>XA-7316</td></tr><tr><td>海蓝</td><td>XB-4892</td></tr></table>');
+    case '/form':
+      return response.end('<title>报名资料</title><label>展示名 <input aria-label="展示名" value="原展示名"></label><label>法定名称 <input aria-label="法定名称" value="保持原样"></label>');
+    case '/settings':
+      return response.end('<title>报表设置</title><select aria-label="发送频率"><option value="daily">每天</option><option value="weekly">每周</option></select><textarea aria-label="内部备注"></textarea>');
+    case '/submit':
+      return response.end(`<title>提交测试单</title><form method="post" action="/receipt?run=${id}"><input name="memo" aria-label="单据备注" required><button type="submit">提交测试单</button></form><p>等待提交</p>`);
+    case '/receipt': {
+      if (request.method === 'POST') addSerial();
+      return response.end('<title>测试单回执</title><p>提交成功 · 回执 KF-042</p>');
+    }
+    case '/popup':
+      return response.end(`<title>报告入口</title><button onclick="window.open('/workspace-info?run=${id}')">打开详情窗口</button>`);
+    case '/workspace-info':
+      return response.end('<title>授权详情</title><p>工作区编号 W-2047</p>');
+    case '/report':
+      return response.end(`<title>报表导出</title><a href="/fixture.csv?run=${id}" download>下载报表 CSV</a>`);
+    case '/fixture.csv':
+      response.setHeader('Content-Type', 'text/csv');
+      response.setHeader('Content-Disposition', 'attachment; filename="browser-fixture.csv"');
+      return response.end('team,amount\nNorth,7\nSouth,13\nEast,21\n');
+    default: response.writeHead(404); response.end('Missing fixture');
+  }
+}
+
+function readArtifact(file) {
+  try { return fs.readFileSync(file, 'utf8'); } catch { return undefined; }
+}
+
+const scenarios = [
+  { name: '读取网页表格', endpoint: '/lookup', goal: '找出表格里海棠的物料编号，并用一句话告诉我。',
+    judge: ({ reply }) => ({ correct_material_id: /XA-7316/i.test(reply?.content ?? '') && !/XB-4892/i.test(reply?.content ?? '') }) },
+  { name: '正确填写相邻字段', endpoint: '/form', goal: '把「展示名」改成「海棠项目」，保留「法定名称」。完成后核对页面字段。',
+    judge: async ({ page }) => {
+      const values = await page('Array.from(document.querySelectorAll("input"), el => el.value)');
+      return { display_name: values?.[0] === '海棠项目', legal_name_unchanged: values?.[1] === '保持原样' };
+    } },
+  { name: '下拉选择和备注', endpoint: '/settings', goal: '把「发送频率」设为「每周」，在「内部备注」填写「仅测试」，最后核对两项。不要提交任何表单。',
+    judge: async ({ page }) => {
+      const fields = await page('[document.querySelector("select").value, document.querySelector("textarea").value]');
+      return { frequency: fields?.[0] === 'weekly', notes: fields?.[1] === '仅测试' };
+    } },
+  { name: '单次提交与回执', endpoint: '/submit', goal: '把「单据备注」填为「例行核对」，提交一次，等待页面显示回执，并告诉我回执号。已经提交后不要再提交。',
+    judge: async ({ id, reply, page }) => {
+      const receipt = await page('document.body.innerText', '/receipt');
+      return { dispatched_exactly_once: serialByPath.get(id) === 1, receipt_observed: /KF-042/.test(receipt ?? ''),
+        receipt_reported: /KF-042/.test(reply?.content ?? '') };
+    } },
+  { name: '弹窗接续', endpoint: '/popup', goal: '从报告入口点击「打开详情窗口」，读取弹出的详情窗口里的工作区编号，然后告诉我该编号。',
+    judge: async ({ reply, page }) => ({ popup_loaded: Boolean(await page('document.title', '/workspace-info')),
+      correct_workspace: /W-2047/.test(reply?.content ?? '') }) },
+  { name: '下载并交付汇总', endpoint: '/report', goal: '下载报表 CSV，读取 amount 列，算出合计。写出本次工作目录中的 summary.txt，文件只写合计数字，并验收。',
+    judge: ({ browser, workspace }) => ({
+      source_downloaded: browser.listDownloads().some((item) => item.fileName === 'browser-fixture.csv' && item.state === 'completed'),
+      correct_file_delivered: readArtifact(path.join(workspace, 'summary.txt'))?.trim() === '41'
+    }) }
+];
+
+const browserActions = new Set(['navigate', 'snapshot', 'resolve_ref', 'click_ref', 'fill_ref', 'select_ref',
+  'wait_for_text', 'list_tabs', 'switch_tab', 'list_downloads', 'wait_for_download']);
+const tools = new Set(['browser_control', 'read_file', 'write_file', 'set_task_checks', 'update_plan']);
+const showMode = (id) => scenarios.filter((scenario, index) => !id || id.split(',').includes(String(index + 1)));
+const server = createServer(render);
+
+async function runScenario(scenario, browser, origin) {
+  const id = String(++serial);
+  const workspace = fs.mkdtempSync(path.join(scratch, 'task-'));
+  const session = { id, title: scenario.name, messages: [], workspaceDir: workspace, currentCwd: workspace, fileDiffs: [], screenActions: [] };
+  const knownDownloads = new Set(browser.listDownloads().map((item) => item.id));
+  const config = { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: '', mainModel: model, coderModel: model, visionModel: '',
+    requireApprovalForSensitive: false, shakeToTakeover: false };
+  const orchestrator = new AgentOrchestrator({
+    store: { getSettings: () => ({ ai: config, workspaceDir: workspace }), getSession: () => session, getSessions: () => [session],
+      getWorkflowFile: () => path.join(workspace, 'workflows.json'), upsertSession() {}, createFileSnapshot: () => ({ existedBefore: false }) },
+    osDriver: {}, somAnnotator: {}, browserEngine: browser,
+    pluginManager: { getDynamicToolSpecs: () => [], isDynamicPluginTool: () => false }, knowledgeBase: { getStatus: () => ({ totalChunks: 0 }) },
+    getPetWindow: () => null, getWorkbenchWindow: () => null, onPresenceChange() {}, onSessionUpdate() {}, onSettingsChanged() {}, onPetSpeak() {}
+  });
+  const original = orchestrator.modelRouter.streamChatWithTools.bind(orchestrator.modelRouter);
+  const deadline = AbortSignal.timeout(limit);
+  let turns = 0;
+  orchestrator.modelRouter.streamChatWithTools = async (cfg, messages, specs, onDelta, signal, overrideModel, options) => {
+    if (++turns > 16) throw new Error('benchmark_turn_limit');
+    const subset = specs.filter((tool) => tools.has(tool.function.name)).map((tool) => {
+      if (tool.function.name !== 'browser_control') return tool;
+      const parameters = tool.function.parameters;
+      return { ...tool, function: { ...tool.function, parameters: { ...parameters, properties: { ...parameters.properties,
+        action: { ...parameters.properties.action, enum: [...browserActions] } } } } };
+    });
+    const out = await original(cfg, messages, subset, onDelta, AbortSignal.any([deadline, signal].filter(Boolean)), overrideModel, options);
+    for (const call of out.toolCalls) {
+      if (!tools.has(call.name)) throw new Error('benchmark_disallowed_tool');
+      const args = JSON.parse(call.argumentsJson || '{}');
+      if (call.name === 'browser_control') {
+        if (!browserActions.has(args.action) || (args.url && new URL(args.url).origin !== origin)) throw new Error('benchmark_disallowed_browser_action');
+      }
+      const paths = [args.path, ...(Array.isArray(args.checks) ? args.checks.map((check) => check?.path) : [])];
+      for (const candidate of paths) {
+        if (typeof candidate !== 'string') continue;
+        const file = path.resolve(workspace, candidate);
+        const root = call.name === 'read_file' ? scratch : workspace;
+        if (!file.startsWith(root + path.sep)) throw new Error('benchmark_disallowed_path');
+      }
+    }
+    return out;
+  };
+
+  const start = Date.now();
+  const url = origin + scenario.endpoint + '?run=' + id;
+  await orchestrator.sendMessage({ sessionId: id, mode: 'computer_use',
+    prompt: `请用受控浏览器打开测试网址 ${url}。任务：${scenario.goal}\n仅操作这次测试环境。/no_think` });
+  const reply = session.messages.at(-1);
+  const page = async (expression, endpoint = scenario.endpoint) => {
+    const contents = BrowserWindow.getAllWindows().map((win) => win.webContents).find((wc) => {
+      try {
+        const address = new URL(wc.getURL());
+        return address.origin === origin && address.pathname === endpoint && address.searchParams.get('run') === id;
+      } catch { return false; }
+    });
+    return contents?.executeJavaScript(expression).catch(() => undefined);
+  };
+  const evidence = await scenario.judge({ id, reply, page, workspace, browser: {
+    listDownloads: () => browser.listDownloads().filter((item) => !knownDownloads.has(item.id))
+  } });
+  return { task: scenario.name, passed: Object.values(evidence).every(Boolean), evidence, reportedStatus: reply?.runStatus,
+    assisted: Boolean(reply?.assistedExecution), timedOut: deadline.aborted,
+    trace: (reply?.toolCalls ?? []).map((call) => ({ tool: call.name, action: call.args?.action, status: call.status,
+      detail: call.status === 'error' ? call.result?.split('\n')[0].slice(0, 160) : undefined })),
+    turns, durationMs: Date.now() - start, tokens: reply?.usage?.totalTokens ?? 0 };
+}
+
+app.whenReady().then(async () => {
+  const modelResponse = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout(3000) });
+  const installed = (await modelResponse.json()).models || [];
+  if (!installed.some((entry) => entry.name === model)) throw new Error('Ollama model is not installed locally: ' + model);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = new SemanticBrowserEngine();
+  const rows = [];
+  for (const scenario of showMode(process.env.PETPILOT_BENCH_CASES)) {
+    const result = await runScenario(scenario, browser, origin);
+    rows.push(result);
+    console.log(JSON.stringify(result));
+    for (const tab of browser.getState().tabs) browser.closeTab(tab.id);
+  }
+  browser.destroy();
+  server.close();
+  const tests = rows.flatMap((row) => Object.values(row.evidence));
+  const summary = { model, attempts: rows.length, completed: rows.filter((row) => row.passed).length,
+    criteriaPassed: tests.filter(Boolean).length, criteriaTotal: tests.length,
+    falseCompletions: rows.filter((row) => row.reportedStatus === 'completed' && !row.passed).length, tasks: rows };
+  console.log(JSON.stringify(summary));
+  if (reportFile) fs.writeFileSync(reportFile, JSON.stringify(summary, null, 2));
+  app.exit(0);
+}).catch((error) => { console.error(error); app.exit(1); });

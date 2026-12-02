@@ -4,6 +4,7 @@ import * as path from 'path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   AIModelConfig,
+  BrowserCheck,
   FileDiffRecord,
   MemoryItem,
   PlanStep,
@@ -28,6 +29,7 @@ import { summarizeExecution } from '../executionQuality';
 import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
 import { handleVisualFallback, sameDesktopWindow, type VisualActionState } from './visualControl';
 
+import { inspectBrowserEffect, type BrowserEffectJournal } from '../browserEffects';
 import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
 import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
 
@@ -64,6 +66,7 @@ export interface ToolExecutionContext {
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
   browserProgress?: BrowserProgress;
+  browserEffects?: BrowserEffectJournal;
   visualState?: VisualActionState;
   authorizeVisualAction?: (details: Record<string, unknown>) => Promise<string | undefined>;
   desktopState?: DesktopActionState;
@@ -88,6 +91,7 @@ export interface ToolExecutionContext {
 export interface ToolExecutionOutput {
   text: string;
   outcome?: 'ok' | 'blocked';
+  browserVerification?: BrowserCheck;
   data?: unknown;
   screenshotDataUrl?: string;
   targetPoint?: { x: number; y: number; w: number; h: number };
@@ -425,7 +429,9 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             type: 'string',
             description: 'fill_ref 填入的文本 / wait_for_text 等待出现的文字 / connect_external_browser 匹配的标签页标题关键字或序号'
           },
-          label: { type: 'string', description: 'resolve_ref 按可见标签精确查找唯一控件，返回结构化 ref' },
+          label: { type: 'string', description: '也可用完全匹配的可见标签点击、填写或选择控件，无需先传编号。标签必须唯一。' },
+          receipt: { type: 'object', description: '提交或上传后应新出现的可见回执，必须属于同一网站。',
+            properties: { text: { type: 'string' }, url: { type: 'string' } }, required: ['text'] },
           intent: { type: 'string', enum: ['read', 'submit', 'send', 'upload'], description: '真实操作意图；发送、提交和上传应明确标注' },
           accountRef: { type: 'string', description: '页面上可观察的当前账号控件编号，可选' },
           recipientRef: { type: 'string', description: '页面上可观察的收件对象控件编号，可选' },
@@ -1307,12 +1313,34 @@ async function handleBrowserControl(
   let note = '';
   let snap: BrowserSemanticSnapshot;
   let outcome: BrowserActionResult['outcome'] | undefined;
+  let browserVerification: BrowserCheck | undefined;
   ctx.signal.throwIfAborted();
   const ref = String(args.ref || '');
   const mutating = ['click_ref', 'fill_ref', 'upload_files', 'select_ref'].includes(action);
   const subject = ref ? ctx.browserEngine.getActionSubject(ref) : '<default>';
   const key = mutating && subject ? JSON.stringify([action, subject, args.text, args.pressEnter === true, args.files, args.option]) : undefined;
   const repeat = key ? ctx.browserProgress?.reason(key) : undefined;
+  const effect = ctx.browserEffects ? await inspectBrowserEffect(args, ctx.browserEngine) : undefined;
+  const receipt = typeof args.receipt === 'object' && args.receipt ? args.receipt as Record<string, unknown> : undefined;
+  let receiptCheck: { type: 'page_text'; url: string; expected: string } | undefined;
+  if (receipt) {
+    if (!effect || typeof receipt.text !== 'string' || !receipt.text.trim() || receipt.text.length > 800) {
+      return { text: '回执验收需要一个提交或上传动作，以及非空的回执文字。', outcome: 'blocked' };
+    }
+    const url = new URL(typeof receipt.url === 'string' ? receipt.url : effect.url);
+    if (url.origin !== new URL(effect.url).origin || url.username || url.password) {
+      return { text: '请使用当前网站内的回执地址。', outcome: 'blocked' };
+    }
+    receiptCheck = { type: 'page_text', url: url.href, expected: receipt.text.trim() };
+    if (await ctx.browserEngine.verifyCheck(receiptCheck)) {
+      return { text: '指定回执在本次操作前已经存在，无法证明新操作已完成。请先核对现有回执。', outcome: 'blocked' };
+    }
+  }
+  const reserve = () => {
+    ctx.signal.throwIfAborted();
+    if (effect) ctx.browserEffects!.reserve(effect.key, effect.kind, receiptCheck);
+  };
+
   if (action === 'navigate') {
     snap = await ctx.browserEngine.navigate(String(args.url || ''));
     note = `已打开网页：${snap.title} (${snap.url})`;
@@ -1323,18 +1351,18 @@ async function handleBrowserControl(
       outcome = 'blocked';
     } else {
       const files = Array.isArray(args.files) ? args.files.map((file) => path.resolve(ctx.currentCwd, String(file))) : [];
+      reserve();
       const result = action === 'click_ref' ? await ctx.browserEngine.clickRef(ref, ctx.signal) :
         action === 'fill_ref' ? await ctx.browserEngine.fillRef(ref, String(args.text ?? ''), args.pressEnter === true, ctx.signal) :
           action === 'select_ref' ? await ctx.browserEngine.selectOptionRef(ref, String(args.option || args.text || ''), ctx.signal) :
             await ctx.browserEngine.uploadFiles(ref || undefined, files, ctx.signal);
-      ({ message: note, snapshot: snap, outcome } = result);
+      ({ message: note, snapshot: snap, outcome, verification: browserVerification } = result);
     }
   } else if (action === 'hover_ref') {
     ({ message: note, snapshot: snap, outcome } = await ctx.browserEngine.hoverRef(ref, ctx.signal));
   } else if (action === 'press_key') {
-    const r = await ctx.browserEngine.pressPageKey(String(args.key || args.text || 'Enter'));
-    note = r.message;
-    snap = r.snapshot;
+    reserve();
+    ({ message: note, snapshot: snap, outcome } = await ctx.browserEngine.pressPageKey(String(args.key || args.text || ''), ctx.signal));
   } else if (action === 'wait_for_text' || action === 'wait_for') {
     const expected = String(args.expected ?? args.text ?? '').trim();
     const url = typeof args.url === 'string' && args.url ? new URL(args.url).href : undefined;
@@ -1350,6 +1378,18 @@ async function handleBrowserControl(
     note = `已提取当前网页语义快照`;
   }
 
+  if (effect && !repeat) {
+    if (outcome === 'blocked') ctx.browserEffects?.release(effect.key);
+    if (receiptCheck && outcome && outcome !== 'blocked') {
+      const verified = await ctx.browserEngine.waitForText(receiptCheck.expected, Math.min(Number(args.timeoutMs) || 5500, 15000),
+        ctx.signal, receiptCheck.url);
+      snap = verified.snapshot;
+      outcome = verified.found ? 'verified' : 'unknown';
+      if (verified.found) ctx.browserEffects?.confirmReceipt(effect.key);
+      note = verified.found ? '动作后核验到预期回执。' : '操作可能已经发出，回执未核验。请查询已有记录，避免再次提交。';
+    }
+  }
+  if (snap.refreshing) note += ' 页面正在切换，请获取新快照或等待回执。';
   const modeBadge = snap.mode === 'external_cdp' ? '🔗外部真实浏览器' : '🌐内置受控浏览器';
   ctx.browserProgress?.observe(snap);
   if (key && outcome && !repeat) ctx.browserProgress?.record(key, outcome);
@@ -1373,6 +1413,7 @@ async function handleBrowserControl(
       `【页面正文摘要】:\n${snap.textExcerpt.slice(0, 1800) || '(无正文)'}`,
       `【可交互 DOM 元素树 (@b 编号)】:\n${snap.elementsText || '(无可见按钮或输入框)'}`
     ].join('\n\n'),
+    browserVerification,
     outcome: outcome === 'blocked' || outcome === 'unknown' ? 'blocked' : 'ok'
   };
 }
