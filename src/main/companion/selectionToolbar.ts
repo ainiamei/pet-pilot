@@ -10,6 +10,13 @@ const COMPACT_H = 48;
 const EXPANDED_W = 410;
 const EXPANDED_H = 256;
 
+function toSafeInt(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback | 0;
+  const r = Math.round(n);
+  return Object.is(r, -0) ? 0 : r | 0;
+}
+
 const SELECTION_HTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -259,19 +266,18 @@ export class SelectionCompanionManager {
     this.currentSelectedText = text;
     this.expanded = false;
     const w = this.ensureWindow();
-    const cursor =
-      typeof mx === 'number' && typeof my === 'number'
-        ? { x: mx, y: my }
+    const rawCursor =
+      typeof mx === 'number' && Number.isFinite(mx) && typeof my === 'number' && Number.isFinite(my)
+        ? { x: toSafeInt(mx), y: toSafeInt(my) }
         : screen.getCursorScreenPoint();
+    const cursor = { x: toSafeInt(rawCursor.x), y: toSafeInt(rawCursor.y) };
     const disp = screen.getDisplayNearestPoint(cursor).workArea;
 
-    const x = Math.max(
-      disp.x + 8,
-      Math.min(disp.x + disp.width - COMPACT_W - 8, Math.round(cursor.x - COMPACT_W / 2))
+    const x = toSafeInt(
+      Math.max(disp.x + 8, Math.min(disp.x + disp.width - COMPACT_W - 8, cursor.x - COMPACT_W / 2))
     );
-    const y = Math.max(
-      disp.y + 8,
-      Math.min(disp.y + disp.height - COMPACT_H - 8, Math.round(cursor.y - COMPACT_H - 18))
+    const y = toSafeInt(
+      Math.max(disp.y + 8, Math.min(disp.y + disp.height - COMPACT_H - 8, cursor.y - COMPACT_H - 18))
     );
 
     w.setFocusable(false);
@@ -306,9 +312,9 @@ export class SelectionCompanionManager {
     const w = this.ensureWindow();
     this.expanded = true;
     const b = w.getBounds();
-    const disp = screen.getDisplayNearestPoint({ x: b.x, y: b.y }).workArea;
-    const ny = Math.min(disp.y + disp.height - EXPANDED_H - 8, b.y);
-    w.setBounds({ x: b.x, y: ny, width: EXPANDED_W, height: EXPANDED_H });
+    const disp = screen.getDisplayNearestPoint({ x: toSafeInt(b.x), y: toSafeInt(b.y) }).workArea;
+    const ny = toSafeInt(Math.min(disp.y + disp.height - EXPANDED_H - 8, b.y));
+    w.setBounds({ x: toSafeInt(b.x), y: ny, width: EXPANDED_W, height: EXPANDED_H });
     w.setFocusable(true);
 
     const promptMap: Record<string, string> = {

@@ -13,6 +13,7 @@ import {
   shell,
   Tray
 } from 'electron';
+import * as fs from 'node:fs';
 import * as path from 'path';
 import { writeFile } from 'node:fs/promises';
 import { AgentSession, AppSettings, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem } from '../shared/types';
@@ -34,6 +35,41 @@ import { VoiceAsrEngine } from './voice/voiceEngine';
 
 const PET_BASE_W = 280;
 const PET_BASE_H = 330;
+
+// Guarantee strict V8 Int32 (eliminates -0, NaN, and ±Infinity crashes in Electron C++ setPosition/setBounds!)
+function toSafeInt(value: unknown, fallback = 0): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback | 0;
+  const rounded = Math.round(num);
+  return Object.is(rounded, -0) ? 0 : rounded | 0;
+}
+
+function resolveBrandIconPath(): string {
+  const candidates = app.isPackaged
+    ? [
+        path.join(process.resourcesPath, 'icon.png'),
+        path.join(app.getAppPath(), 'build', 'icon.png')
+      ]
+    : [
+        path.join(app.getAppPath(), 'build', 'icon.png'),
+        path.resolve(__dirname, '../../build/icon.png')
+      ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return '';
+}
+
+app.setName('PetPilot');
+
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    createWorkbenchWindow(true);
+  });
+}
 
 let store: AppStore;
 let osDriver: OSDriver;
@@ -195,15 +231,28 @@ function loadRendererPage(win: BrowserWindow, entry: 'pet' | 'workbench'): void 
 }
 
 function computeFloorY(scale: number): { minX: number; maxX: number; floorY: number } {
-  const display = screen.getDisplayNearestPoint({ x: Math.round(phys.x), y: Math.round(phys.y) });
+  const safeScale = Number.isFinite(scale) && scale > 0.2 ? scale : 1;
+  const display = screen.getDisplayNearestPoint({
+    x: toSafeInt(phys.x, 400),
+    y: toSafeInt(phys.y, 400)
+  });
   const wa = display.workArea; // Automatically excludes macOS Dock & Windows Taskbar!
-  const winW = Math.round(PET_BASE_W * scale);
-  const winH = Math.round(PET_BASE_H * scale);
+  const winW = toSafeInt(PET_BASE_W * safeScale, PET_BASE_W);
+  const winH = toSafeInt(PET_BASE_H * safeScale, PET_BASE_H);
   return {
-    minX: wa.x - Math.round(20 * scale),
-    maxX: wa.x + wa.width - winW + Math.round(20 * scale),
-    floorY: wa.y + wa.height - winH + Math.round(14 * scale)
+    minX: toSafeInt(wa.x - 20 * safeScale, 0),
+    maxX: toSafeInt(wa.x + wa.width - winW + 20 * safeScale, 800),
+    floorY: toSafeInt(wa.y + wa.height - winH + 14 * safeScale, 500)
   };
+}
+
+function setPetPositionSafe(x: number, y: number): void {
+  if (!petWindow || petWindow.isDestroyed()) return;
+  const ix = toSafeInt(x, 400);
+  const iy = toSafeInt(y, 400);
+  phys.x = Number.isFinite(x) ? x : ix;
+  phys.y = Number.isFinite(y) ? y : iy;
+  petWindow.setPosition(ix, iy);
 }
 
 function createPetWindow(): void {
@@ -217,10 +266,10 @@ function createPetWindow(): void {
   phys.y = wa.y + wa.height - winH + Math.round(14 * scale);
 
   petWindow = new BrowserWindow({
-    x: Math.round(phys.x),
-    y: Math.round(phys.y),
-    width: winW,
-    height: winH,
+    x: toSafeInt(phys.x, 400),
+    y: toSafeInt(phys.y, 400),
+    width: toSafeInt(winW, PET_BASE_W),
+    height: toSafeInt(winH, PET_BASE_H),
     frame: false,
     transparent: true,
     resizable: false,
@@ -252,18 +301,24 @@ function createPetWindow(): void {
 function createWorkbenchWindow(showImmediately = true): void {
   if (workbenchWindow && !workbenchWindow.isDestroyed()) {
     if (showImmediately) {
+      if (workbenchWindow.isMinimized()) workbenchWindow.restore();
+      if (process.platform === 'darwin') {
+        app.focus({ steal: true });
+      }
       workbenchWindow.show();
       workbenchWindow.focus();
     }
     return;
   }
 
+  const iconPath = resolveBrandIconPath();
   workbenchWindow = new BrowserWindow({
     width: 1180,
     height: 760,
     minWidth: 820,
     minHeight: 600,
     title: 'PetPilot · 灵爪超级个人助手',
+    ...(iconPath ? { icon: iconPath } : {}),
     backgroundColor: store.getSettings().workbenchTheme === 'light' ? '#fff' : '#10141d',
     show: showImmediately,
     webPreferences: {
@@ -435,6 +490,122 @@ function setupTray(): void {
   });
 }
 
+function setupMacDockAndAppMenu(): void {
+  if (process.platform === 'darwin') {
+    app.setActivationPolicy('regular');
+    const iconPath = resolveBrandIconPath();
+    if (iconPath) {
+      const dockIcon = nativeImage.createFromPath(iconPath);
+      if (!dockIcon.isEmpty()) {
+        app.dock?.setIcon(dockIcon);
+      }
+    }
+    app.dock?.setMenu(
+      Menu.buildFromTemplate([
+        {
+          label: '🖥️ 打开全能主工作台',
+          click: () => createWorkbenchWindow(true)
+        },
+        {
+          label: '＋ 新建助手任务线程',
+          click: () => {
+            createWorkbenchWindow(true);
+            const sess = store.createSession('新助手任务');
+            broadcastToAll('pilot:session-updated', sess);
+            workbenchWindow?.webContents.send('pet:command', {
+              type: 'switchWorkbenchTab',
+              tab: 'tasks',
+              sessionId: sess.id
+            });
+          }
+        },
+        {
+          label: '⚡ 唤醒桌宠快捷指令 (Option+Space)',
+          click: () => {
+            if (petWindow && !petWindow.isDestroyed()) {
+              if (store.getSettings().pet.ghostMode) toggleGhostMode(false);
+              petWindow.setIgnoreMouseEvents(false);
+              petWindow.setFocusable(true);
+              petWindow.focus();
+              petWindow.webContents.send('pet:command', { type: 'openChat' });
+            }
+          }
+        },
+        { type: 'separator' },
+        {
+          label: '👻 切换幽灵鼠标穿透 (Option+G)',
+          click: () => toggleGhostMode()
+        },
+        {
+          label: '⚙️ 打开设置…',
+          click: () => openWorkbenchSettings()
+        }
+      ])
+    );
+    void app.dock?.show();
+
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        {
+          label: 'PetPilot',
+          submenu: [
+            { role: 'about', label: '关于 PetPilot 灵爪助手' },
+            { type: 'separator' },
+            { label: '设置…', accelerator: 'CmdOrCtrl+,', click: () => openWorkbenchSettings() },
+            { type: 'separator' },
+            { role: 'hide', label: '隐藏 PetPilot' },
+            { role: 'hideOthers', label: '隐藏其他应用' },
+            { role: 'unhide', label: '全部显示' },
+            { type: 'separator' },
+            {
+              label: '完全退出 PetPilot',
+              accelerator: 'CmdOrCtrl+Q',
+              click: () => {
+                isQuitting = true;
+                app.quit();
+              }
+            }
+          ]
+        },
+        {
+          label: '编辑',
+          submenu: [
+            { role: 'undo', label: '撤销' },
+            { role: 'redo', label: '重做' },
+            { type: 'separator' },
+            { role: 'cut', label: '剪切' },
+            { role: 'copy', label: '复制' },
+            { role: 'paste', label: '粘贴' },
+            { role: 'selectAll', label: '全选' }
+          ]
+        },
+        {
+          label: '窗口',
+          submenu: [
+            { label: '显示主工作台', accelerator: 'CmdOrCtrl+1', click: () => createWorkbenchWindow(true) },
+            { role: 'minimize', label: '最小化' },
+            { role: 'zoom', label: '缩放' },
+            { type: 'separator' },
+            { role: 'front', label: '前置全部窗口' }
+          ]
+        }
+      ])
+    );
+  }
+}
+
+function syncDockPresence(state: PetPresenceState): void {
+  if (process.platform !== 'darwin' || !app.dock) return;
+  if (state.phase === 'approval_needed') {
+    app.dock.setBadge('!');
+    app.dock.bounce('informational');
+  } else if (['planning', 'coding', 'browsing', 'computer_use'].includes(state.phase)) {
+    app.dock.setBadge('⚡');
+  } else {
+    app.dock.setBadge('');
+  }
+}
+
 // 60Hz cross-platform desktop pet physics & cursor gaze loop
 let stopPetSimulation: (() => void) | undefined;
 let wakePetSimulation: (() => void) | undefined;
@@ -487,13 +658,13 @@ function startPetSimulationLoop(): void {
         phys.isAirborne = false;
         petWindow.webContents.send('pet:command', { type: 'land' });
       }
-      petWindow.setPosition(Math.round(phys.x), Math.round(phys.y));
+      setPetPositionSafe(phys.x, phys.y);
     } else {
       if (mode !== 'pin' && Math.abs(phys.y - floorY) > 2) {
         if (phys.y < floorY - 8) phys.isAirborne = true;
         else {
           phys.y = floorY;
-          petWindow.setPosition(Math.round(phys.x), Math.round(phys.y));
+          setPetPositionSafe(phys.x, phys.y);
         }
       }
 
@@ -520,7 +691,7 @@ function startPetSimulationLoop(): void {
               phys.facing = diff > 0 ? 1 : -1;
               phys.x = Math.max(minX, Math.min(maxX, phys.x + phys.facing * speed * dt));
               motion = 'walk';
-              petWindow.setPosition(Math.round(phys.x), Math.round(phys.y));
+              setPetPositionSafe(phys.x, phys.y);
             } else {
               phys.roamWalking = false;
             }
@@ -533,7 +704,7 @@ function startPetSimulationLoop(): void {
             phys.facing = diff > 0 ? 1 : -1;
             phys.x = Math.max(minX, Math.min(maxX, phys.x + phys.facing * speed * dt));
             motion = 'walk';
-            petWindow.setPosition(Math.round(phys.x), Math.round(phys.y));
+            setPetPositionSafe(phys.x, phys.y);
           }
         }
       }
@@ -607,14 +778,14 @@ function registerIPC(): void {
       workbenchWindow?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#10141d' : '#fff');
     }
     if (petWindow && !petWindow.isDestroyed() && updated.pet.petScale !== prevScale) {
-      const s = updated.pet.petScale || 1;
+      const s = Number.isFinite(updated.pet.petScale) && updated.pet.petScale > 0.2 ? updated.pet.petScale : 1;
       const { floorY } = computeFloorY(s);
       phys.y = floorY;
       petWindow.setBounds({
-        x: Math.round(phys.x),
-        y: Math.round(phys.y),
-        width: Math.round(PET_BASE_W * s),
-        height: Math.round(PET_BASE_H * s)
+        x: toSafeInt(phys.x, 400),
+        y: toSafeInt(phys.y, 400),
+        width: toSafeInt(PET_BASE_W * s, PET_BASE_W),
+        height: toSafeInt(PET_BASE_H * s, PET_BASE_H)
       });
     }
     if (updated.pet.ghostMode !== prevGhost) {
@@ -1002,11 +1173,13 @@ function registerIPC(): void {
   });
 
   ipcMain.on('pet:drag-start', (_e, pt: { screenX: number; screenY: number }) => {
+    const sx = toSafeInt(pt?.screenX, toSafeInt(phys.x, 400));
+    const sy = toSafeInt(pt?.screenY, toSafeInt(phys.y, 400));
     phys.isDragging = true;
     phys.isAirborne = false;
-    phys.dragStartMouse = { x: pt.screenX, y: pt.screenY };
-    phys.dragStartWin = { x: phys.x, y: phys.y };
-    phys.lastDragMouse = { x: pt.screenX, y: pt.screenY };
+    phys.dragStartMouse = { x: sx, y: sy };
+    phys.dragStartWin = { x: toSafeInt(phys.x, 400), y: toSafeInt(phys.y, 400) };
+    phys.lastDragMouse = { x: sx, y: sy };
     phys.lastDragTs = Date.now();
     wakePetSimulation?.();
     phys.vx = 0;
@@ -1015,18 +1188,22 @@ function registerIPC(): void {
 
   ipcMain.on('pet:drag-move', (_e, pt: { screenX: number; screenY: number }) => {
     if (!phys.isDragging || !petWindow || petWindow.isDestroyed()) return;
+    if (!Number.isFinite(pt?.screenX) || !Number.isFinite(pt?.screenY)) return;
+    const sx = Number(pt.screenX);
+    const sy = Number(pt.screenY);
     const now = Date.now();
     const dt = Math.max(0.008, (now - phys.lastDragTs) / 1000);
-    phys.vx = phys.vx * 0.45 + ((pt.screenX - phys.lastDragMouse.x) / dt) * 0.55;
-    phys.vy = phys.vy * 0.45 + ((pt.screenY - phys.lastDragMouse.y) / dt) * 0.55;
+    phys.vx = phys.vx * 0.45 + ((sx - phys.lastDragMouse.x) / dt) * 0.55;
+    phys.vy = phys.vy * 0.45 + ((sy - phys.lastDragMouse.y) / dt) * 0.55;
     if (Math.abs(phys.vx) > 40) phys.facing = phys.vx > 0 ? 1 : -1;
 
-    phys.lastDragMouse = { x: pt.screenX, y: pt.screenY };
+    phys.lastDragMouse = { x: sx, y: sy };
     phys.lastDragTs = now;
 
-    phys.x = phys.dragStartWin.x + (pt.screenX - phys.dragStartMouse.x);
-    phys.y = phys.dragStartWin.y + (pt.screenY - phys.dragStartMouse.y);
-    petWindow.setPosition(Math.round(phys.x), Math.round(phys.y));
+    setPetPositionSafe(
+      phys.dragStartWin.x + (sx - phys.dragStartMouse.x),
+      phys.dragStartWin.y + (sy - phys.dragStartMouse.y)
+    );
   });
 
   ipcMain.on('pet:drag-end', () => {
@@ -1222,6 +1399,7 @@ function startAutomationDaemon(): void {
 }
 
 app.whenReady().then(() => {
+  if (!hasSingleInstanceLock) return;
   store = new AppStore();
   nativeTheme.themeSource = store.getSettings().workbenchTheme === 'light' ? 'light' : 'dark';
   osDriver = new OSDriver();
@@ -1256,6 +1434,7 @@ app.whenReady().then(() => {
     onHideTransientUi: () => selectionCompanion?.hide(),
     onPresenceChange: (state) => {
       currentPresence = { ...state, isRecordingDemo: demoRecorder.isRecording() };
+      syncDockPresence(currentPresence);
       broadcastToAll('pilot:presence', currentPresence);
     },
     onSessionUpdate: (session: AgentSession) => {
@@ -1303,11 +1482,15 @@ app.whenReady().then(() => {
   });
 
   registerIPC();
+  setupMacDockAndAppMenu();
   setupTray();
   createPetWindow();
   // Ensure initial ghost mode flag is synced cleanly
   syncPetGhostWindowFlag(Boolean(store.getSettings().pet.ghostMode));
   createWorkbenchWindow(true);
+  if (process.platform === 'darwin') {
+    app.focus({ steal: true });
+  }
   startPetSimulationLoop();
   startAutomationDaemon();
   selectionCompanion.startPolling();

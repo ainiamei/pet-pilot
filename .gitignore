@@ -5,6 +5,8 @@ node_modules/
 out/
 dist/
 release/
+.local-app/
+build/icon.iconset/
 resources/bin/mac-driver
 /main
 

@@ -454,7 +454,9 @@ export class OSDriver {
 
   resolveDisplayIndexForPoint(x: number, y: number, fallbackIndex = 0): number {
     const all = screen.getAllDisplays();
-    const nearest = screen.getDisplayNearestPoint({ x: Math.round(x), y: Math.round(y) });
+    const sx = Number.isFinite(x) ? (Object.is(Math.round(x), -0) ? 0 : Math.round(x) | 0) : 0;
+    const sy = Number.isFinite(y) ? (Object.is(Math.round(y), -0) ? 0 : Math.round(y) | 0) : 0;
+    const nearest = screen.getDisplayNearestPoint({ x: sx, y: sy });
     const found = all.findIndex((d) => d.id === nearest.id);
     return found >= 0 ? found : fallbackIndex;
   }
