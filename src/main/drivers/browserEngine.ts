@@ -25,6 +25,8 @@ interface BrowserTab {
   failedUrl?: string;
 }
 
+class SnapshotInvalidated extends Error {}
+
 const TAB_LIMIT = 16;
 const DOWNLOAD_HISTORY_LIMIT = 30;
 
@@ -232,9 +234,18 @@ class MiniCdpClient {
 
 // Reusable JS snippet injected into each frame (pierces arbitrary nested open Shadow DOMs!)
 const SHADOW_PIERCING_HELPERS_JS = `
+  function __pilotAccessibleName(el) {
+    const root = el.getRootNode();
+    const labelled = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+      .map((id) => root.getElementById(id)?.textContent || '').join(' ').trim();
+    const labels = Array.from(el.labels || [], (label) => label.innerText).join(' ').trim();
+    return labelled || el.getAttribute('aria-label') || labels || el.getAttribute('placeholder') ||
+      el.getAttribute('title') || el.getAttribute('name') || '';
+  }
+
   function __pilotIdentity(el) {
     return JSON.stringify([el.tagName, el.id, el.getAttribute('type'), el.getAttribute('role'), el.getAttribute('href'),
-      el.getAttribute('aria-label'), el.getAttribute('name'), el.getAttribute('placeholder'), el.getAttribute('title'),
+      __pilotAccessibleName(el), el.getAttribute('name'), el.getAttribute('placeholder'), el.getAttribute('title'),
       el.matches('input,textarea,select,[contenteditable]') ? '' : (el.innerText || '').trim().slice(0, 120)]);
   }
 
@@ -292,9 +303,9 @@ const SHADOW_PIERCING_HELPERS_JS = `
 
             const tag = el.tagName.toLowerCase();
             const type = el.getAttribute('type') || el.getAttribute('role') || '';
-            const aria = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '';
-            const associatedLabel = el.labels && el.labels.length ? Array.from(el.labels).map((l) => l.innerText).join(' ') : '';
-            let txt = (el.innerText || aria || associatedLabel || '').replace(/\\s+/g, ' ').trim().slice(0, 72);
+            const accessibleName = __pilotAccessibleName(el);
+            const ownText = tag === 'select' ? '' : el.innerText;
+            let txt = (tag === 'select' || !ownText?.trim() ? accessibleName : ownText).replace(/\\s+/g, ' ').trim().slice(0, 72);
             if (tag === 'input' && type === 'file' && !txt) {
               txt = '文件上传控件 (可直接调用 upload_files 静默上传)';
             }
@@ -305,10 +316,13 @@ const SHADOW_PIERCING_HELPERS_JS = `
             } else if (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true') {
               stateInfo = ' [已选中]';
             } else if (tag === 'select') {
-              const opts = Array.from(el.options || []).slice(0, 10).map((o) => (o.text || o.value).trim()).filter(Boolean);
+              const opts = Array.from(el.options || []).slice(0, 10).map((o) =>
+                JSON.stringify({ label: o.label.slice(0, 32), value: o.value.slice(0, 40), ...(o.matches(':disabled') ? { disabled: true } : {}) }));
               const curVal = el.options && el.selectedIndex >= 0 ? (el.options[el.selectedIndex].text || el.value) : el.value;
               stateInfo = (curVal ? ' value="' + String(curVal).slice(0, 32) + '"' : '') +
-                          (opts.length ? ' options=[' + opts.map((o) => '"' + o.slice(0, 20) + '"').join(',') + ']' : '');
+                          (opts.length ? ' options=[' + opts.join(',') + ']' : '');
+            } else if (el.matches('[role="combobox"],[aria-haspopup="listbox"]') && el.hasAttribute('aria-expanded')) {
+              stateInfo = el.getAttribute('aria-expanded') === 'true' ? ' [已展开]' : ' [已收起]';
             } else if ((tag === 'input' || tag === 'textarea') && type !== 'password' && type !== 'file' && el.value) {
               stateInfo = ' value="' + String(el.value).replace(/\\s+/g, ' ').slice(0, 48) + '"';
             }
@@ -381,6 +395,7 @@ export class SemanticBrowserEngine {
   private win: BrowserWindow | null = null;
   private nextRefId = 1;
   private snapshotIndex = 0;
+  private pendingSnapshot?: Promise<BrowserSemanticSnapshot>;
   private refRegistry = new Map<string, RefTarget>();
   private layout: BrowserLayout = 'side';
   private preferredLayout: BrowserLayout = 'side';
@@ -573,6 +588,8 @@ export class SemanticBrowserEngine {
     if (this.externalCdp) {
       this.externalCdp.client.close();
       this.externalCdp = undefined;
+      this.snapshotIndex++;
+      this.refRegistry.clear();
     }
   }
 
@@ -1074,11 +1091,29 @@ export class SemanticBrowserEngine {
   }
 
   // Traverses ALL frames (including cross-origin iframes via WebFrameMain.framesInSubtree!) AND nested Shadow DOMs!
-  async snapshot(): Promise<BrowserSemanticSnapshot> {
+  snapshot(): Promise<BrowserSemanticSnapshot> {
+    this.pendingSnapshot ??= this.readStableSnapshot().finally(() => { this.pendingSnapshot = undefined; });
+    return this.pendingSnapshot;
+  }
+
+  private async readStableSnapshot(): Promise<BrowserSemanticSnapshot> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { return await this.readSnapshot(); }
+      catch (error) {
+        if (!(error instanceof SnapshotInvalidated) || attempt === 2) throw error;
+      }
+    }
+    throw new SnapshotInvalidated('页面仍在切换，请重新读取快照。');
+  }
+
+  private async readSnapshot(): Promise<BrowserSemanticSnapshot> {
     this.refRegistry.clear();
     const generation = ++this.snapshotIndex;
+    const refs = new Map<string, RefTarget>();
+    const external = this.externalCdp;
+    const current = () => generation === this.snapshotIndex;
 
-    if (this.isUsingExternalCdp()) {
+    if (external && this.isUsingExternalCdp()) {
       try {
         const res = await this.evalExternalJs(`
           (() => {
@@ -1093,7 +1128,7 @@ export class SemanticBrowserEngine {
             if (globalIdx > 110) break;
             globalIdx++;
             const publicRef = `b${this.nextRefId++}`;
-            this.refRegistry.set(publicRef, {
+            refs.set(publicRef, {
               localAttrVal: it.localVal,
               identity: it.identity,
               label: it.txt,
@@ -1105,17 +1140,19 @@ export class SemanticBrowserEngine {
         }
         let previewDataUrl: string | undefined;
         try {
-          const shot = await this.externalCdp!.client.send('Page.captureScreenshot', {
+          const shot = await external.client.send('Page.captureScreenshot', {
             format: 'jpeg',
             quality: 68
           }, 3000);
           if (shot?.data) previewDataUrl = `data:image/jpeg;base64,${shot.data}`;
         } catch {}
 
-        const url = String(res?.url || this.externalCdp!.tabUrl || '');
-        const title = String(res?.title || this.externalCdp!.tabTitle || '');
-        this.externalCdp!.tabUrl = url;
-        this.externalCdp!.tabTitle = title;
+        if (!current() || this.externalCdp !== external) throw new SnapshotInvalidated('标签页已变化，请重新读取快照。');
+        const url = String(res?.url || external.tabUrl || '');
+        const title = String(res?.title || external.tabTitle || '');
+        external.tabUrl = url;
+        external.tabTitle = title;
+        this.refRegistry = refs;
         return {
           url,
           title,
@@ -1126,11 +1163,15 @@ export class SemanticBrowserEngine {
           mode: 'external_cdp'
         };
       } catch {
+        if (!current() || this.externalCdp !== external) throw new SnapshotInvalidated('浏览器快照已过期，请重新读取。');
         this.disconnectExternalBrowser();
+        throw new SnapshotInvalidated('外部浏览器连接已断开。');
       }
     }
 
     const w = this.ensureWindow();
+    const winId = w.id;
+    const navigationUrl = w.webContents.getURL();
     const frames = w.webContents.mainFrame.framesInSubtree.filter((f) => {
       const u = f.url || '';
       return u && u !== 'about:blank' && !u.startsWith('devtools://');
@@ -1162,7 +1203,7 @@ export class SemanticBrowserEngine {
             if (globalIdx > 110) break;
             globalIdx++;
             const publicRef = `b${this.nextRefId++}`;
-            this.refRegistry.set(publicRef, {
+            refs.set(publicRef, {
               frame,
               localAttrVal: it.localVal,
               identity: it.identity,
@@ -1185,8 +1226,12 @@ export class SemanticBrowserEngine {
       }
     } catch {}
 
+    if (!current() || this.win?.id !== winId || w.isDestroyed() || w.webContents.getURL() !== navigationUrl) {
+      throw new SnapshotInvalidated('浏览器快照已过期，请重新读取。');
+    }
+    this.refRegistry = refs;
     return {
-      url: w.webContents.getURL(),
+      url: navigationUrl,
       title: w.webContents.getTitle() || '',
       textExcerpt: allTextExcerpts.join('\n\n').slice(0, 3600),
       elementsText: allLines.join('\n'),
@@ -1321,92 +1366,84 @@ export class SemanticBrowserEngine {
     }
   }
 
-  async hoverRef(ref: string): Promise<{ message: string; snapshot: BrowserSemanticSnapshot }> {
-    const cleanRef = ref.replace(/^@/, '').trim();
-    const target = this.refRegistry.get(cleanRef);
-    if (!target) {
-      const snap = await this.snapshot();
-      return { message: `未找到元素 @${cleanRef}，已刷新最新 @b 列表。`, snapshot: snap };
-    }
-
-    const hovered: any = await this.runInTarget(
-      target,
-      `(() => {
-        ${SHADOW_PIERCING_HELPERS_JS}
-        const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
-        if (!el) return { ok: false, label: '' };
-        el.scrollIntoView({ block: 'center', behavior: 'instant' });
-        const r = el.getBoundingClientRect();
-        const cx = r.left + r.width / 2;
-        const cy = r.top + r.height / 2;
-        el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, clientX: cx, clientY: cy }));
-        el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: cx, clientY: cy }));
-        el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, clientX: cx, clientY: cy }));
-        const label = (el.innerText || el.getAttribute('aria-label') || el.tagName).replace(/\\s+/g, ' ').trim().slice(0, 50);
-        return { ok: true, label };
-      })()`
-    );
-
-    await new Promise((r) => setTimeout(r, 380));
-    const snap = await this.snapshot();
-    return {
-      message: hovered?.ok ? `已悬停于元素 [@${cleanRef}] "${hovered.label}"（展开悬浮菜单/提示）` : `悬停 [@${cleanRef}] 失败`,
-      snapshot: snap
-    };
+  async hoverRef(ref: string, signal?: AbortSignal): Promise<BrowserActionResult> {
+    return this.positionedAction(ref, 'hover', '', signal);
   }
 
-  async selectOptionRef(
-    ref: string,
-    optionValueOrLabel: string
-  ): Promise<{ message: string; snapshot: BrowserSemanticSnapshot }> {
-    const cleanRef = ref.replace(/^@/, '').trim();
-    const target = this.refRegistry.get(cleanRef);
-    if (!target) {
-      const snap = await this.snapshot();
-      return { message: `未找到下拉控件 @${cleanRef}，请参考最新 @b 列表。`, snapshot: snap };
+  async selectOptionRef(ref: string, option: string, signal?: AbortSignal): Promise<BrowserActionResult> {
+    return this.positionedAction(ref, 'select', option.trim(), signal);
+  }
+
+  private async positionedAction(ref: string, action: 'hover' | 'select', option: string,
+    signal?: AbortSignal): Promise<BrowserActionResult> {
+    const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
+    const finish = async (outcome: BrowserActionResult['outcome'], message: string) =>
+      ({ message, outcome, snapshot: await this.snapshot() });
+    if (!target) return finish('blocked', '控件编号已过期，请重新定位。');
+    if (action === 'select' && !option) return finish('blocked', '请提供选项的完整名称或值。');
+    signal?.throwIfAborted();
+    try {
+      const result = await this.runInTarget(target, `
+        (() => {
+          ${SHADOW_PIERCING_HELPERS_JS}
+          const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
+          if (!el || __pilotIdentity(el) !== ${JSON.stringify(target.identity)}) return { blocked: '控件已经变化，请重新定位。' };
+          const blocked = __pilotBlocked(el);
+          if (blocked) return { blocked };
+          if (${JSON.stringify(action)} === 'hover') {
+            const r = el.getBoundingClientRect();
+            const clientX = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
+            const clientY = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
+            const coords = { clientX, clientY };
+            el.dispatchEvent(new PointerEvent('pointerover', { ...coords, bubbles: true, composed: true, pointerType: 'mouse' }));
+            el.dispatchEvent(new MouseEvent('mouseover', { ...coords, bubbles: true, composed: true }));
+            el.dispatchEvent(new MouseEvent('mouseenter', coords));
+            return { dispatched: '已发出悬停事件，请查看菜单或提示是否出现。' };
+          }
+          const option = ${JSON.stringify(option)};
+          if (el.tagName === 'SELECT') {
+            if (el.multiple) return { blocked: '请使用页面上的多选控件逐项修改选择。' };
+            const matches = Array.from(el.options).filter((o) => o.value === option || o.label.trim() === option);
+            if (matches.length !== 1) return { blocked: matches.length ? '存在多个同名或同值选项，请提供唯一的选项值。' : '找不到完全匹配的选项。' };
+            const chosen = matches[0];
+            if (chosen.matches(':disabled')) return { blocked: '匹配的选项已禁用。' };
+            if (chosen.selected) return { verified: '已核对，控件当前就是该选项。' };
+            el.selectedIndex = chosen.index;
+            el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            if (!el.isConnected || el.selectedOptions[0] !== chosen) return {};
+            return { verified: '已选择并读回匹配的选项。' };
+          }
+          if (!el.matches('[role="combobox"], [aria-haspopup="listbox"]')) return { blocked: '目标没有可识别的下拉列表语义。' };
+          if (el.getAttribute('aria-expanded') !== 'true') {
+            el.click();
+            return { dispatched: '已发出展开操作，请从最新快照中查看选项。' };
+          }
+          const listIds = (el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '').split(/\\s+/).filter(Boolean);
+          const lists = listIds.map((id) => el.getRootNode().getElementById(id)).filter((list) => list?.matches('[role="listbox"]'));
+          const options = [...new Set(lists.flatMap((list) => Array.from(list.querySelectorAll('[role="option"]'))))];
+          const choices = options.filter((node) => node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
+            [node.getAttribute('aria-label'), node.innerText.trim()].includes(option));
+          if (choices.length !== 1) return { blocked: '无法在该下拉框中唯一匹配选项，请从最新快照选取明确的控件。' };
+          const choice = choices[0];
+          const unavailable = __pilotBlocked(choice);
+          if (unavailable) return { blocked: unavailable };
+          if (choice.getAttribute('aria-selected') === 'true') return { verified: '已核对，控件当前就是该选项。' };
+          choice.click();
+          return { dispatched: '已发出选择操作，请核对当前选中值。' };
+        })();
+      `);
+      if (!result || result.blocked) return finish('blocked', result?.blocked ?? '当前标签页已经变化，请重新定位。');
+      if (result.verified) return finish('verified', result.verified);
+      if (result.dispatched) {
+        if (action === 'hover') await delay(220, undefined, { signal });
+        return finish('dispatched', result.dispatched);
+      }
+      return finish('unknown', '选项结果未确认，请重新读取当前选中项。');
+    } catch {
+      signal?.throwIfAborted();
+      return finish('unknown', '操作结果未确认，请先观察当前页面。');
     }
-
-    const res: any = await this.runInTarget(
-      target,
-      `(() => {
-        ${SHADOW_PIERCING_HELPERS_JS}
-        const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
-        if (!el) return { ok: false, reason: 'not_found' };
-        const q = ${JSON.stringify(optionValueOrLabel.trim())};
-        const qLower = q.toLowerCase();
-
-        if (el.tagName === 'SELECT') {
-          const opts = Array.from(el.options || []);
-          const matched = opts.find((o) => o.value === q || (o.text || '').trim() === q)
-            || opts.find((o) => (o.text || '').toLowerCase().includes(qLower) || (o.value || '').toLowerCase().includes(qLower));
-          if (!matched) return { ok: false, reason: 'option_not_found' };
-          el.value = matched.value;
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-          return { ok: true, picked: matched.text || matched.value };
-        }
-
-        // Custom ARIA combobox/select: click to open, then match visible option
-        el.click();
-        const ariaOpts = Array.from(document.querySelectorAll('[role="option"], li, .ant-select-item-option, .el-select-dropdown__item'));
-        const found = ariaOpts.find((n) => (n.innerText || '').trim() === q)
-          || ariaOpts.find((n) => (n.innerText || '').toLowerCase().includes(qLower));
-        if (found) {
-          found.click();
-          return { ok: true, picked: (found.innerText || q).trim().slice(0, 40) };
-        }
-        return { ok: true, picked: '已展开下拉列表，请从最新 @b 选项中点击目标项' };
-      })()`
-    );
-
-    await this.waitForPageSettle(500);
-    const snap = await this.snapshot();
-    return {
-      message: res?.ok
-        ? `已在 [@${cleanRef}] 选择「${res.picked}」`
-        : `下拉选择失败（${res?.reason || '未找到匹配项'}）`,
-      snapshot: snap
-    };
   }
 
   async pressPageKey(keyName: string): Promise<{ message: string; snapshot: BrowserSemanticSnapshot }> {

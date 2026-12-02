@@ -1,7 +1,6 @@
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
 import * as path from 'path';
 import type { OSDriver } from '../drivers/osDriver';
-import type { SoMAnnotator } from '../drivers/somAnnotator';
 
 export interface SafetyDecision {
   requiresApproval: boolean;
@@ -13,7 +12,6 @@ export interface SafetyDecision {
 export interface SafetyEvalOptions {
   currentCwd?: string;
   osDriver?: OSDriver;
-  somAnnotator?: SoMAnnotator;
 }
 
 const SENSITIVE_UI_KEYWORDS = [
@@ -213,22 +211,6 @@ export async function evaluateToolSafety(
         title: '敏感界面交互确认',
         detail: `助手准备操作敏感控件（命中「${hitKw}」）：${target.slice(0, 100)}`
       };
-    }
-
-    // Check #markId label if clicking a SoM mark directly
-    if (toolName === 'visual_screen_fallback' && typeof args.markId === 'number' && opts?.somAnnotator) {
-      const mark = opts.somAnnotator.getLastMark(Math.round(args.markId));
-      if (mark) {
-        const markHit = containsSensitiveUiKeyword(mark.label);
-        if (markHit) {
-          return {
-            requiresApproval: true,
-            riskLevel: 'high',
-            title: '敏感锚点点击确认',
-            detail: `锚点 #${mark.id} 对应敏感控件：「${mark.label}」`
-          };
-        }
-      }
     }
 
     // Live pre-click coordinate hit-testing via OS Accessibility / UIAutomation!

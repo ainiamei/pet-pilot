@@ -160,7 +160,7 @@ export class SubAgentSwarmRunner {
                 pArgs,
                 workerCwd,
                 Boolean(aiConfig.requireApprovalForSensitive),
-                { currentCwd: workerCwd, osDriver: baseCtx.osDriver, somAnnotator: baseCtx.somAnnotator }
+                { currentCwd: workerCwd, osDriver: baseCtx.osDriver }
               );
               if (safety.requiresApproval) {
                 toolResultText = `安全护栏已拦截子智能体敏感操作（${safety.title}: ${safety.detail}）。请交由主控 Agent 请求用户审批。`;

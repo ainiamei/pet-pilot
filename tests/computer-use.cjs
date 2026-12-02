@@ -7,7 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { setTimeout: wait } = require('node:timers/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, nativeImage } = require('electron');
 const { buildSync } = require('esbuild');
 const JSZip = require('jszip');
 const { createOfficeFixtures } = require('./office-fixtures.cjs');
@@ -17,13 +17,13 @@ const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
 buildSync({
   stdin: {
-    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { configureTaskChecks, verifyTaskChecks } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality';",
+    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { configureTaskChecks, verifyTaskChecks } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
     resolveDir: root, loader: 'ts'
   },
   outfile: bundle, bundle: true, platform: 'node', external: ['electron'], logLevel: 'silent'
 });
 const { AgentOrchestrator, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
-  configureTaskChecks, verifyTaskChecks, WorkflowRuntime, summarizeExecution } = require(bundle);
+  configureTaskChecks, verifyTaskChecks, WorkflowRuntime, summarizeExecution, executeBuiltinTool } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -745,6 +745,286 @@ if (process.env.PETPILOT_OFFICE_CLI) {
   });
 }
 
+test('14. native select verifies the value and refuses ambiguous or disabled choices', async ({ browser, origin }) => {
+  let snap = await browser.navigate(origin + '/precision-controls');
+  const view = currentContents(origin);
+  for (const option of ['North', 'East', 'missing', '']) {
+    const result = await browser.selectOptionRef(findRef(snap, 'Report destination'), option);
+    assert.equal(result.outcome, 'blocked');
+    snap = result.snapshot;
+  }
+  assert.deepEqual(await view.executeJavaScript('[dest.value, changes]'), ['none', 0]);
+  const result = await browser.selectOptionRef(findRef(snap, 'Report destination'), 'n2');
+  assert.equal(result.outcome, 'verified');
+  assert.deepEqual(await view.executeJavaScript('[dest.value, changes]'), ['n2', 1]);
+});
+
+test('14. stale browser controls and overlays emit zero hover or select events', async ({ browser, origin }) => {
+  let snap = await browser.navigate(origin + '/precision-controls');
+  const view = currentContents(origin);
+  const oldSelect = findRef(snap, 'Report destination');
+  await view.executeJavaScript('dest.setAttribute("aria-label","Different destination")');
+  let result = await browser.selectOptionRef(oldSelect, 'n1');
+  assert.equal(result.outcome, 'blocked');
+  snap = result.snapshot;
+  const button = findRef(snap, 'Show details');
+  await view.executeJavaScript('document.querySelector("#cover").style.display="block"');
+  result = await browser.hoverRef(button);
+  assert.equal(result.outcome, 'blocked');
+  assert.deepEqual(await view.executeJavaScript('[dest.value, changes, hovers]'), ['none', 0, 0]);
+  await view.executeJavaScript('document.querySelector("#cover").style.display="none"');
+  assert.equal((await browser.hoverRef(findRef(result.snapshot, 'Show details'))).outcome, 'dispatched');
+  assert.equal(await view.executeJavaScript('hovers'), 1);
+});
+
+test('14. ARIA select targets its associated listbox and ignores unrelated options', async ({ browser, origin }) => {
+  let snap = await browser.navigate(origin + '/precision-controls');
+  const view = currentContents(origin);
+  let result = await browser.selectOptionRef(findRef(snap, 'Pick channel'), 'Daily');
+  assert.equal(result.outcome, 'dispatched');
+  assert.deepEqual(await view.executeJavaScript('choiceEvents'), [0, 0]);
+  snap = result.snapshot;
+  result = await browser.selectOptionRef(findRef(snap, 'Pick channel'), 'Daily');
+  assert.equal(result.outcome, 'dispatched');
+  assert.deepEqual(await view.executeJavaScript('choiceEvents'), [0, 1]);
+});
+
+test('14. interrupted browser snapshot loses all old-public references', async ({ browser, origin }) => {
+  const first = await browser.navigate(origin + '/controls');
+  const firstTab = browser.getState().activeTabId;
+  const secondTab = await browser.newTab(origin + '/precision-controls');
+  browser.switchTab(firstTab);
+  const view = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL() === origin + '/controls').webContents;
+  const capture = view.capturePage;
+  view.capturePage = async () => {
+    browser.switchTab(secondTab);
+    return nativeImage.createEmpty();
+  };
+  try {
+    const current = await browser.snapshot();
+    assert.equal(current.url, origin + '/precision-controls');
+    assert.match(current.elementsText, /Report destination/);
+    assert.doesNotMatch(current.elementsText, /Click counter/);
+  }
+  finally { view.capturePage = capture; }
+  const result = await browser.clickRef(findRef(first, 'Click counter'));
+  assert.equal(result.outcome, 'blocked');
+  assert.equal(result.snapshot.url, origin + '/precision-controls');
+  assert.equal(await view.executeJavaScript('window.calls'), 0);
+});
+
+function fixtureFrame(id, bounds, dirty) {
+  const width = bounds.width;
+  const height = bounds.height;
+  const pixels = Buffer.alloc(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = (y * width + x) * 4;
+      const base = dirty && x >= dirty.x && x < dirty.x + 48 && y >= dirty.y && y < dirty.y + 36 ? 220 : 35;
+      pixels.fill(base, offset, offset + 3);
+      pixels[offset + 3] = 255;
+    }
+  }
+  const dataUrl = nativeImage.createFromBitmap(pixels, { width, height }).toDataURL();
+  return { displayId: id, displayBounds: bounds, dataUrl, thumbnailWidth: width, thumbnailHeight: height };
+}
+
+function visualFixture() {
+  const driver = new OSDriver(); // Native image crop and bitmap diff run through Electron.
+  const front = { trusted: true, isSelf: false, appName: 'Test app', windowTitle: 'Fixture',
+    windowId: 'window-1', focusedRole: 'TextField', focusedId: 'field-1' };
+  const primary = { index: 0, id: 100, isPrimary: true, bounds: { x: 0, y: 0, width: 320, height: 240 } };
+  const other = { index: 1, id: 200, isPrimary: false, bounds: { x: -320, y: -40, width: 320, height: 240 } };
+  const frames = [primary, other].map(({ id, bounds }) => fixtureFrame(id, bounds));
+  const calls = [];
+  let controls = [];
+  Object.assign(driver, {
+    listDisplays: () => [primary, other],
+    observeDesktopContext: async () => ({ ...front }),
+    captureScreenClean: async (_windows, _res, index) => frames[index],
+    captureAfterUiSettle: async (baseline, _windows, index) => ({
+      shot: frames[index], diffPercent: driver.computeVisualDiffPercent(baseline, frames[index].dataUrl)
+    }),
+    inspectAppSemanticTree: async () => ({ trusted: true, elements: controls }),
+    inspectElementAtPoint: async () => ({ ok: false, trusted: false }),
+    pressVerifiedElement: async (...args) => { calls.push(['native-press', ...args]); return true; },
+    click: async (...args) => { calls.push(['click', ...args]); },
+    pressKey: async (...args) => { calls.push(['key', ...args]); },
+    pasteTextNonDestructive: async (text, _signal, validateFocus) => {
+      if (await validateFocus()) calls.push(['paste', text]);
+    }
+  });
+  const controller = new AbortController();
+  const somAnnotator = {
+    annotate: async (dataUrl, b) => ({
+      annotatedDataUrl: dataUrl, marksLegend: '#1 Sample target',
+      marks: [{ id: 1, label: 'Sample target', x: b.x + 160, y: b.y + 120 }]
+    })
+  };
+  const modelRouter = { isModelLikelyMultimodal: () => true,
+    locateTargetOnScreen: async () => ({ found: true, u: 500, v: 500 }) };
+  const ctx = { osDriver: driver, visualState: {}, somAnnotator, modelRouter, aiConfig: { mainModel: 'vision' },
+    signal: controller.signal, onScreenAction: () => {}, getPetWindow: () => null, getWorkbenchWindow: () => null };
+  const run = (action, args = {}, context = ctx) => executeBuiltinTool('visual_screen_fallback', { action, ...args }, context);
+  const screenshot = async (displayIndex = 0) => (await run('screenshot', { displayIndex })).data.observationId;
+  return { front, frames, calls, driver, primary, other, controller, ctx, run, screenshot,
+    setControls(next) { controls = next; } };
+}
+
+test('15. visual actions bind to a run and screen, preserving negative origins and the last pixel', async () => {
+  const f = visualFixture();
+  const observationId = await f.screenshot(1);
+  assert.equal((await f.run('click_mark', { observationId, markId: 1, displayIndex: 0 })).outcome, 'blocked');
+  assert.equal((await f.run('click_mark', { observationId, markId: 1 }, { ...f.ctx, visualState: {} })).outcome, 'blocked');
+  assert.equal((await f.run('click_xy', { observationId, x: null, y: 0 })).outcome, 'blocked');
+  assert.equal((await f.run('click_xy', { observationId, x: 1001, y: 400, coordSpace: 'normalized_1000' })).outcome, 'blocked');
+  assert.deepEqual(f.calls, []);
+  const click = await f.run('click_xy', { observationId, x: 1000, y: 0, coordSpace: 'normalized_1000' });
+  assert.equal(click.data.visualOutcome, 'unchanged');
+  assert.deepEqual(f.calls, [['click', -1, -40, 'left', '']]);
+  assert.equal((await f.run('click_xy', { observationId, x: -1, y: -40 })).outcome, 'blocked');
+  const fresh = await f.screenshot(1);
+  assert.equal((await f.run('click_xy', { observationId: fresh, x: -1, y: -40 })).outcome, 'blocked');
+  assert.equal(f.calls.length, 1);
+});
+
+test('15. visual controls allow unrelated activity and stop when the target or display changes', async () => {
+  const f = visualFixture();
+  let observationId = await f.screenshot();
+  f.frames[0] = fixtureFrame(f.primary.id, f.primary.bounds, { x: 12, y: 12 });
+  const dispatched = await f.run('click_mark', { observationId, markId: 1 });
+  assert.ok(['dispatched', 'unchanged'].includes(dispatched.data.visualOutcome));
+  observationId = await f.screenshot();
+  f.frames[0] = fixtureFrame(f.primary.id, f.primary.bounds, { x: 145, y: 100 });
+  const moved = await f.run('hover_xy', { observationId, x: 160, y: 120 });
+  assert.equal(moved.outcome, 'blocked');
+  assert.match(moved.text, /附近画面已变化/);
+  f.frames[0] = fixtureFrame(101, f.primary.bounds);
+  assert.equal((await f.run('click_xy', { observationId, x: 190, y: 110 })).outcome, 'blocked');
+  assert.equal(f.calls.length, 1);
+});
+
+test('15. delayed model grounding and human confirmation cannot click a moved target', async () => {
+  const f = visualFixture();
+  f.ctx.modelRouter.locateTargetOnScreen = async () => {
+    f.frames[0] = fixtureFrame(f.primary.id, f.primary.bounds, { x: 145, y: 100 });
+    return { found: true, u: 500, v: 500 };
+  };
+  const changed = await f.run('smart_click', { target: 'Ambiguous photo icon' });
+  assert.equal(changed.outcome, 'blocked');
+  const observationId = await f.screenshot();
+  f.ctx.authorizeVisualAction = async () => { f.front.windowId = 'same-title-window-2'; };
+  assert.equal((await f.run('click_mark', { observationId, markId: 1 })).outcome, 'blocked');
+  assert.deepEqual(f.calls, []);
+});
+
+test('15. visual clicks reject hidden PetPilot overlays and malformed model grounding', async () => {
+  const f = visualFixture();
+  const observationId = await f.screenshot();
+  f.driver.inspectElementAtPoint = async () => ({ ok: true, trusted: true, isSelf: true });
+  assert.match((await f.run('click_mark', { observationId, markId: 1 })).text, /遮挡/);
+  f.ctx.modelRouter.locateTargetOnScreen = async () => ({ found: true, u: NaN, v: 100 });
+  assert.equal((await f.run('smart_click', { target: 'Unknown icon' })).outcome, 'blocked');
+  f.ctx.modelRouter.locateTargetOnScreen = async () => ({ found: true, markId: 9999, u: 100, v: 100 });
+  assert.equal((await f.run('smart_click', { target: 'Unknown icon' })).outcome, 'blocked');
+  assert.deepEqual(f.calls, []);
+});
+
+test('15. visual batches report partial progress and stop on focus changes, denial or cancellation', async () => {
+  const f = visualFixture();
+  let observationId = await f.screenshot();
+  f.ctx.authorizeVisualAction = async (details) => {
+    if (details.action === 'press_hotkey') return 'Fixture approval denied.';
+  };
+  const denied = await f.run('batch_actions', { observationId, steps: [
+    { kind: 'paste_text', text: 'dummy' }, { kind: 'press_hotkey', hotkey: 'Enter' }
+  ] });
+  assert.equal(denied.outcome, 'blocked');
+  assert.equal(denied.data.completed, 1);
+  assert.deepEqual(f.calls, [['paste', 'dummy']]);
+
+  observationId = await f.screenshot();
+  f.ctx.authorizeVisualAction = async () => { f.front.focusedId = 'same-label-field-2'; };
+  assert.equal((await f.run('paste_text', { observationId, text: 'another' })).outcome, 'blocked');
+  assert.equal(f.calls.length, 1);
+
+  observationId = await f.screenshot();
+  setTimeout(() => f.controller.abort(), 30);
+  await assert.rejects(f.run('batch_actions', { observationId, steps: [
+    { kind: 'wait_ms', waitMs: 3000 }, { kind: 'press_hotkey', hotkey: 'Enter' }
+  ] }), { name: 'AbortError' });
+  assert.equal(f.calls.length, 1);
+});
+
+test('15. the normal orchestrator accepts the newest visual observation ID', async ({ browser }) => {
+  const f = visualFixture();
+  const run = orchestrate(browser, [
+    [['visual_screen_fallback', { action: 'screenshot', displayIndex: 1 }]],
+    (messages) => {
+      const tool = messages.filter((message) => message.role === 'tool').at(-1);
+      const observationId = tool.content.match(/observationId=([a-f0-9-]+)/)?.[1];
+      assert.ok(observationId);
+      return [['visual_screen_fallback', { action: 'click_mark', observationId, markId: 1 }]];
+    },
+    '已点击，尚待核对回执。'
+  ], { dependencies: { osDriver: f.driver, somAnnotator: f.ctx.somAnnotator } });
+  run.orchestrator.modelRouter.isModelLikelyMultimodal = () => true;
+  await run.run();
+  assert.deepEqual(f.calls, [['click', -160, 80, 'left', '']]);
+  assert.equal(run.session.screenActions.length, 2);
+});
+
+test('15. marked visual submissions require real orchestrator approval and revalidate before input', async ({ browser }) => {
+  const f = visualFixture();
+  f.driver.inspectElementAtPoint = async (x, y) => ({ ok: true, trusted: true, app: f.front.appName,
+    label: 'Send fixture', role: 'Button', x, y });
+  let pending;
+  const run = orchestrate(browser, [
+    [['visual_screen_fallback', { action: 'screenshot' }]],
+    (messages) => {
+      const observationId = messages.filter((message) => message.role === 'tool').at(-1)
+        .content.match(/observationId=([a-f0-9-]+)/)?.[1];
+      return [['visual_screen_fallback', { action: 'click_mark', observationId, markId: 1 }]];
+    },
+    (messages) => {
+      assert.match(messages.filter((message) => message.role === 'tool').at(-1).content, /附近画面已变化/);
+      return '目标变化，测试操作未发送。';
+    }
+  ], {
+    ai: { requireApprovalForSensitive: true },
+    dependencies: { osDriver: f.driver, somAnnotator: f.ctx.somAnnotator },
+    onPresenceChange: (event) => { pending ??= event.pendingApproval; }
+  });
+  run.orchestrator.modelRouter.isModelLikelyMultimodal = () => true;
+  const completion = run.run();
+  await until(() => pending, 'Visual approval never requested');
+  assert.match(pending.detail, /Send fixture/);
+  assert.equal(f.calls.length, 0);
+  f.frames[0] = fixtureFrame(f.primary.id, f.primary.bounds, { x: 145, y: 100 });
+  run.orchestrator.resolveApproval(pending.id, true);
+  await completion;
+  assert.equal(f.calls.length, 0);
+});
+
+test('15. desktop semantic press rejects stale refs and same-title window swaps', async () => {
+  const f = visualFixture();
+  const action = (name, selector) => executeBuiltinTool('desktop_app_control', { action: name, selector }, f.ctx);
+  f.setControls(Array.from({ length: 4 }, (_, n) => ({ ref: 'u' + (n + 1),
+    app: 'Test app', role: 'Button', label: 'Fixture ' + n, x: 80 + n * 50, y: 120, w: 40, h: 22 })));
+  let snap = await action('inspect_tree');
+  const old = snap.text.match(/@u[0-9]+/)[0];
+  snap = await action('inspect_tree');
+  const ref = snap.text.match(/@u[0-9]+/)[0];
+  assert.notEqual(old, ref);
+  assert.equal((await action('press_element', old)).outcome, 'blocked');
+  f.front.windowId = 'window-2';
+  assert.equal((await action('press_element', ref)).outcome, 'blocked');
+  assert.equal(f.calls.length, 0);
+  snap = await action('inspect_tree');
+  await action('press_element', snap.text.match(/@u[0-9]+/)[0]);
+  assert.deepEqual(f.calls, [['native-press', 'Test app', 'u1', 'Fixture 0', 'window-2']]);
+});
+
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html; charset=utf-8');
   if (request.url === '/form') {
@@ -757,6 +1037,20 @@ const server = createServer((request, response) => {
   }
   if (request.url === '/controls') {
     response.end('<button id="act">Click counter</button><button disabled>Disabled test</button><div style="position:fixed;top:0;left:0;width:95px;height:38px;background:#ccc;z-index:2"></div><script>window.calls=0; document.querySelectorAll("button").forEach(b=>b.onclick=()=>window.calls++);</script>');
+    return;
+  }
+  if (request.url === '/precision-controls') {
+    response.end(`<label for="dest">Report destination</label><select id="dest" aria-label="Report destination">
+      <option value="none">Choose</option><option value="n1">North</option><option value="n2">North</option>
+      <optgroup disabled label="Unavailable"><option value="e1">East</option></optgroup></select>
+      <button id="details">Show details</button>
+      <div id="cover" style="display:none;position:fixed;inset:0;z-index:4;background:#ccc"></div>
+      <button id="combo" role="combobox" aria-controls="owned" aria-expanded="false" aria-label="Pick channel">Pick channel</button>
+      <div role="listbox"><button role="option" id="outside">Daily</button></div>
+      <div id="owned" hidden role="listbox"><button role="option" id="inside">Daily</button></div>
+      <script>window.changes=0;window.hovers=0;window.choiceEvents=[0,0];
+      dest.onchange=()=>changes++;details.onmouseover=()=>hovers++; outside.onclick=()=>choiceEvents[0]++;
+      inside.onclick=()=>choiceEvents[1]++; combo.onclick=()=>{combo.setAttribute('aria-expanded','true');owned.hidden=false;};</script>`);
     return;
   }
   if (request.url === '/submit') {
@@ -807,7 +1101,7 @@ server.listen(0, '127.0.0.1', async () => {
     await app.whenReady();
     const origin = 'http://127.0.0.1:' + server.address().port;
     const browser = new SemanticBrowserEngine();
-    const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-3])$/.test(arg));
+    const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-5])$/.test(arg));
     const measurements = [];
     for (const { name, run } of cases) {
       if (stages.length && !stages.includes(name.split('.')[0])) continue;

@@ -298,10 +298,10 @@ export class ModelRouter {
         if (!jsonMatch) continue;
         const parsed = JSON.parse(jsonMatch[0]);
         return {
-          found: Boolean(parsed.found),
+          found: parsed.found === true,
           markId: typeof parsed.markId === 'number' ? parsed.markId : undefined,
-          u: Math.max(0, Math.min(1000, Number(parsed.u) || 0)),
-          v: Math.max(0, Math.min(1000, Number(parsed.v) || 0)),
+          u: typeof parsed.u === 'number' ? parsed.u : NaN,
+          v: typeof parsed.v === 'number' ? parsed.v : NaN,
           reason: String(parsed.reason || '')
         };
       } catch (e) {

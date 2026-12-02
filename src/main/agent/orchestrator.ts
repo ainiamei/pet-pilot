@@ -30,7 +30,8 @@ import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
 import { configureTaskChecks, verifyTaskChecks } from './taskChecks';
-import { BrowserProgress, BUILTIN_TOOL_SPECS, executeBuiltinTool, type ToolExecutionContext, type ToolExecutionOutput } from './tools/builtinTools';
+import type { VisualActionState } from './tools/visualControl';
+import { BrowserProgress, BUILTIN_TOOL_SPECS, executeBuiltinTool, type DesktopActionState, type ToolExecutionContext, type ToolExecutionOutput } from './tools/builtinTools';
 
 const MAX_AGENT_ROUNDS = 30;
 const MAX_RETAINED_SCREENSHOTS = 2;
@@ -76,7 +77,7 @@ function isResumeObservation(name: string, args: Record<string, unknown>): boole
   const action = String(args.action ?? '');
   return (name === 'browser_control' && ['snapshot', 'wait_for', 'wait_for_text', 'list_tabs', 'list_downloads', 'wait_for_download'].includes(action)) ||
     (name === 'desktop_app_control' && ['inspect_tree', 'list_apps'].includes(action)) ||
-    (name === 'visual_screen_fallback' && action === 'screenshot') ||
+    (name === 'visual_screen_fallback' && ['screenshot', 'ocr_extract'].includes(action)) ||
     (name === 'office_file' && action === 'inspect') || ['read_file', 'list_files', 'grep_search'].includes(name);
 }
 
@@ -298,7 +299,7 @@ export class AgentOrchestrator {
     const cwd = session.currentCwd || session.workspaceDir;
     const preview = enabled ? await actionPreview(name, args, cwd, this.browserEngine, this.osDriver) : undefined;
     const safety = preview ?? await evaluateToolSafety(name, args, session.workspaceDir, enabled, {
-      currentCwd: cwd, osDriver: this.osDriver, somAnnotator: this.somAnnotator
+      currentCwd: cwd, osDriver: this.osDriver
     });
     signal.throwIfAborted();
     if (!preview && !workflowPlugin && (!('requiresApproval' in safety) || !safety.requiresApproval)) return;
@@ -476,6 +477,8 @@ export class AgentOrchestrator {
         if (target && active?.openerId !== target.id) this.browserEngine.switchTab(target.id);
       }
       const browserProgress = new BrowserProgress();
+      const visualState: VisualActionState = {};
+      const desktopState: DesktopActionState = { nextOcrRef: 1, nextAxRef: 1 };
       const baseTools =
         mode === 'safe_code'
           ? BUILTIN_TOOL_SPECS.filter(
@@ -548,7 +551,7 @@ export class AgentOrchestrator {
         '打开微信、飞书或钉钉的会话时，优先使用 run_app_skill。工具返回受阻时暂停交由用户确认，避免打开首条匹配或向未核对对象发送内容。',
         '遇到登录、验证码、权限弹窗或需要用户选择的歧义目标，调用 request_user_takeover 交给用户处理。不要请求用户在聊天中输入秘密。',
         '凡是要求实际改变状态或交付文件的任务，先用 set_task_checks 登记可核验结果（支持 file_output 文件验收、page_text / input_value 网页验收、以及 desktop_text / window_title 原生桌面控件或端侧 OCR 文字验收）。普通问答无需登记。若遇到阻碍，应如实说明和保留未完成步骤。',
-        '动作受阻或画面无变化时立即改变策略：慢页面用 wait_for_text；编号过期用最新快照；自绘软件优先用 @ocr 锚点或 click_mark(#编号)；切勿对同一失效坐标重复盲点。',
+        '动作受阻或画面无变化时立即改变策略：慢页面用 wait_for_text；编号过期用最新快照；自绘软件优先用新的 OCR 锚点或带 observationId 的 click_mark；切勿对同一失效坐标重复盲点。',
         `【重要：严禁盲目靠截图猜坐标！必须严格遵循以下 4 级高可靠 Computer Use 控制铁律】：`,
         `1. **多步计划与并行子智能体**：遇到 2 步以上的任务先调用 \`update_plan\`；查最新网页资讯优先用毫秒级 \`web_search_and_read\`；设提醒/记待办用 \`todo_ops\`；遇到可拆分为多模块的大任务调用 \`dispatch_subagents\` 并行提速；发现长期偏好调用 \`memory_ops(save)\`；涉及本地资料优先调用 \`knowledge_base_search\`。`,
         `2. **第 1 优先级 — 终端 / 文件 / 原生脚本 / 无损剪贴板快捷键宏 (\`run_shell\`, \`os_script\`, \`execute_gui_macro\`)**：`,
@@ -558,8 +561,8 @@ export class AgentOrchestrator {
         `   - 网页点按钮、填表、选下拉框（\`select_ref\`）、悬停展开（\`hover_ref\`）、静默上传本地附件（\`upload_files\`），一律使用 \`browser_control\`；若需复用用户真实浏览器已登录 Cookie，可调用 \`connect_external_browser\` 接管标签页！`,
         `4. **第 3 优先级 — 有状态原生无障碍 + 端侧 OCR 融合操控 (\`desktop_app_control\`)**：`,
         `   - 通过 \`open_or_focus_app\` / \`inspect_tree\` 获取有状态 [@u1..] 控件与展开菜单树（若遇自绘界面会自动融合端侧极速 OCR 生成 [@ocr1..] 锚点），用 \`press_element\` / \`right_click_element\` / \`set_element_value\` 精准操控。`,
-        `5. **第 4 优先级（1:1 零闪烁视觉闭环）— \`visual_screen_fallback\`**：`,
-        `   - 画面上的 \`#数字\` 锚点可直接调用 \`click_mark(markId)\` 单步零误差直点；打开桌面/访达图标用 \`double_click_xy\`；陌生小图标用 \`hover_xy\` 诱发 Tooltip 或 \`zoom_click\` 局部高清放大；连续输入提交可用 \`batch_actions\`；跨屏传 \`displayIndex\`。注意 \`click_xy\` 默认接收逻辑像素坐标（若按 0..1000 网格读数请传 \`coordSpace="normalized_1000"\`）。`,
+        `5. **第 4 优先级（带验证的视觉操作）— \`visual_screen_fallback\`**：`,
+        `   - 画面上的 \`#数字\` 锚点可调用 \`click_mark(markId, observationId)\`；视觉动作使用最新观察 ID，屏幕或焦点变化后重新观察；打开桌面/访达图标用 \`double_click_xy\`；陌生小图标用 \`hover_xy\` 诱发 Tooltip 或 \`zoom_click\` 局部高清放大；同一焦点的连续输入可用 \`batch_actions\`；跨屏传 \`displayIndex\`。注意 \`click_xy\` 默认接收逻辑像素坐标（若按 0..1000 网格读数请传 \`coordSpace="normalized_1000"\`）。`,
         `回答请使用结构清晰的 GitHub 风格 Markdown（善用表格、小标题、代码块与加粗要点）。`,
         memoryBlock,
         todoBlock,
@@ -824,7 +827,7 @@ ${message.attachmentDescription}` : '';
           const mutating = changesExternalState(tc.name, parsedArgs) || dynamicTool;
           let recorded: TaskCheckpoint['recentActions'][number] | undefined;
           try {
-            const denied = await this.authorize(tc.name, parsedArgs, session, Boolean(settings.ai.requireApprovalForSensitive),
+            const denied = (tc.name === 'visual_screen_fallback' || (tc.name === 'desktop_app_control' && parsedArgs.action === 'press_element')) ? undefined : await this.authorize(tc.name, parsedArgs, session, Boolean(settings.ai.requireApprovalForSensitive),
               abortController.signal, (waiting) => {
                 callEntry.status = waiting ? 'awaiting_approval' : 'running';
                 if (waiting) assistantMsg.assistedExecution = true;
@@ -891,6 +894,24 @@ ${message.attachmentDescription}` : '';
                 somAnnotator: this.somAnnotator,
                 browserEngine: this.browserEngine,
                 browserProgress,
+                visualState,
+                desktopState,
+                authorizeDesktopPress: settings.ai.requireApprovalForSensitive ? async (selector) => {
+                  return this.authorize('desktop_app_control', { action: 'press_element', selector }, session!,
+                    true, abortController.signal, (waiting) => {
+                      callEntry.status = waiting ? 'awaiting_approval' : 'running';
+                      if (waiting) assistantMsg.assistedExecution = true;
+                    });
+                } : undefined,
+                authorizeVisualAction: settings.ai.requireApprovalForSensitive ? async (details) => {
+                  const denied = await this.authorize('visual_screen_fallback', details, session!, true,
+                    abortController.signal, (waiting) => {
+                      callEntry.status = waiting ? 'awaiting_approval' : 'running';
+                      if (waiting) assistantMsg.assistedExecution = true;
+                    });
+                  this.onPresenceChange({ phase: 'computer_use', statusText: '正在执行桌面操作', sessionId: session!.id });
+                  return denied;
+                } : undefined,
                 workspaceTools: this.workspaceTools,
                 modelRouter: this.modelRouter,
                 knowledgeBase: this.knowledgeBase,
@@ -972,7 +993,7 @@ ${message.attachmentDescription}` : '';
                   call: async (name, args) => {
                     if (mustObserve && changesExternalState(name, args)) throw new Error('恢复任务后请先观察当前状态。');
                     const plugin = this.pluginManager.isDynamicPluginTool(name);
-                    const blocked = await this.authorize(name, args, session!, Boolean(settings.ai.requireApprovalForSensitive),
+                    const blocked = (name === 'visual_screen_fallback' || (name === 'desktop_app_control' && args.action === 'press_element')) ? undefined : await this.authorize(name, args, session!, Boolean(settings.ai.requireApprovalForSensitive),
                       toolContext.signal, (waiting) => {
                         callEntry.status = waiting ? 'awaiting_approval' : 'running';
                         if (waiting) assistantMsg.assistedExecution = true;

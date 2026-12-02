@@ -835,6 +835,19 @@ func frontmostApplication() -> NSRunningApplication? {
     return NSWorkspace.shared.frontmostApplication
 }
 
+func focusedWindow(for app: NSRunningApplication) -> AXUIElement? {
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(axApp, 0.25)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &value) == .success,
+          let value else { return nil }
+    return (value as! AXUIElement)
+}
+
+func windowIdentity(_ window: AXUIElement, for app: NSRunningApplication) -> String {
+    return "\(app.processIdentifier):\(CFHash(window))"
+}
+
 func macroWindow(at point: CGPoint? = nil) -> MacroWindow? {
     let front = point == nil ? frontmostApplication() : nil
     guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
@@ -1261,6 +1274,11 @@ func handleCommand(_ cArgs: [String]) -> String {
                   cached.appName.caseInsensitiveCompare(appQuery) == .orderedSame else {
                 return "{\"ok\":false,\"error\":\"target unavailable\"}"
             }
+            if cArgs.count >= 6 {
+                guard let window = focusedWindow(for: front), windowIdentity(window, for: front) == cArgs[5] else {
+                    return "{\"ok\":false,\"error\":\"window changed\"}"
+                }
+            }
             var pid: pid_t = 0
             guard AXUIElementGetPid(cached.axElement, &pid) == .success, pid == front.processIdentifier else {
                 return "{\"ok\":false,\"error\":\"target changed\"}"
@@ -1391,6 +1409,8 @@ func handleCommand(_ cArgs: [String]) -> String {
         }
 
         var winTitle = ""
+        var windowId = ""
+        var focusedId = ""
         var focusedRole = ""
         var focusedLabel = ""
         var selectedText = ""
@@ -1399,13 +1419,14 @@ func handleCommand(_ cArgs: [String]) -> String {
         if trusted {
             let axApp = AXUIElementCreateApplication(front.processIdentifier)
             AXUIElementSetMessagingTimeout(axApp, 0.25)
-            var winRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success, let w = winRef {
-                winTitle = axString(w as! AXUIElement, kAXTitleAttribute)
+            if let window = focusedWindow(for: front) {
+                winTitle = axString(window, kAXTitleAttribute)
+                windowId = windowIdentity(window, for: front)
             }
             var focRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focRef) == .success, let f = focRef {
                 let fel = f as! AXUIElement
+                focusedId = String(CFHash(fel))
                 focusedRole = axString(fel, kAXRoleAttribute).replacingOccurrences(of: "AX", with: "")
                 let t = axString(fel, kAXTitleAttribute)
                 let desc = axString(fel, kAXDescriptionAttribute)
@@ -1420,6 +1441,8 @@ func handleCommand(_ cArgs: [String]) -> String {
             "isSelf": false,
             "appName": appName,
             "windowTitle": String(winTitle.prefix(120)),
+            "windowId": windowId,
+            "focusedId": focusedId,
             "focusedRole": focusedRole,
             "focusedLabel": String(focusedLabel.prefix(90)),
             "selectedText": selectedText,

@@ -27,11 +27,6 @@ export interface SoMAnnotatedResult {
 export class SoMAnnotator {
   private helperWin: BrowserWindow | null = null;
   private isReady = false;
-  private lastMarks: SoMMark[] = [];
-
-  getLastMark(id: number): SoMMark | undefined {
-    return this.lastMarks.find((m) => m.id === id);
-  }
 
   private async ensureHelper(): Promise<BrowserWindow> {
     if (this.helperWin && !this.helperWin.isDestroyed() && this.isReady) {
@@ -59,9 +54,9 @@ export class SoMAnnotator {
     const marks: SoMMark[] = [];
     const inDisplay = (x: number, y: number) =>
       x >= displayBounds.x &&
-      x <= displayBounds.x + displayBounds.width &&
+      x < displayBounds.x + displayBounds.width &&
       y >= displayBounds.y &&
-      y <= displayBounds.y + displayBounds.height;
+      y < displayBounds.y + displayBounds.height;
 
     const tooClose = (x: number, y: number, minDist = 18) =>
       marks.some((m) => Math.hypot(m.x - x, m.y - y) < minDist);
@@ -111,7 +106,6 @@ export class SoMAnnotator {
   ): Promise<SoMAnnotatedResult> {
     const win = await this.ensureHelper();
     const marks = this.mergeCandidates(displayBounds, axCandidates, ocrBlocks);
-    this.lastMarks = marks;
 
     const boxesPayload = marks.map((m) => ({
       id: m.id,

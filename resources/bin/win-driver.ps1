@@ -78,7 +78,7 @@ public static class PilotMacro {
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
 
     public sealed class WindowInfo {
-        public string id, title;
+        public string id, title, handle;
         public int x, y, width, height;
         public bool Contains(int px, int py) { return px >= x && py >= y && px < x + width && py < y + height; }
     }
@@ -117,7 +117,7 @@ public static class PilotMacro {
                 var title = new StringBuilder(512);
                 GetWindowText(hwnd, title, title.Capacity);
                 return new WindowInfo {
-                    id = id, title = title.ToString(), x = rect.left, y = rect.top,
+                    id = id, title = title.ToString(), handle = hwnd.ToInt64().ToString(), x = rect.left, y = rect.top,
                     width = rect.right - rect.left, height = rect.bottom - rect.top
                 };
             }
@@ -611,6 +611,7 @@ function Invoke-PilotCmd([string[]]$cArgs) {
         if ($A3 -eq "press-verified") {
             try {
                 if (-not $matched -or $matched.app -ine $A1 -or -not $A4) { return '{"ok":false,"error":"target unavailable"}' }
+                if ($A5 -and ([WinPilot]::Foreground().handle -ne $A5)) { return '{"ok":false,"error":"window changed"}' }
                 $expected = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($A4))
                 $targetEl = $matched.rawEl
                 $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
@@ -675,7 +676,9 @@ function Invoke-PilotCmd([string[]]$cArgs) {
         $role = ""
         $label = ""
         $selText = ""
+        $focusedId = ""
         if ($foc) {
+            try { $focusedId = ($foc.GetRuntimeId() -join ":") } catch {}
             $label = $foc.Current.Name
             $role = $foc.Current.ControlType.ProgrammaticName -replace "ControlType\.",""
             $proc = Get-Process -Id $foc.Current.ProcessId -ErrorAction SilentlyContinue
@@ -689,12 +692,17 @@ function Invoke-PilotCmd([string[]]$cArgs) {
             }
         }
         $front = [WinPilot]::Foreground()
-        $isSelf = ($appName -match "electron" -or $appName -match "PetPilot")
+        $isSelf = -not $front
+        if ($front -and $front.id -ine $appName) {
+            $role = ""; $label = ""; $focusedId = ""; $selText = ""
+        }
         @{
             trusted = $true
             isSelf = [bool]$isSelf
-            appName = $appName
-            windowTitle = if ($front -and $front.id -ieq $appName) { $front.title } else { "" }
+            appName = if ($front) { $front.id } else { $appName }
+            windowTitle = if ($front) { $front.title } else { "" }
+            windowId = if ($front) { $front.handle } else { "" }
+            focusedId = $focusedId
             focusedRole = $role
             focusedLabel = $label
             selectedText = $selText

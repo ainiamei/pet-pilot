@@ -36,6 +36,7 @@ export interface OcrTextBlock {
 export interface CapturedScreen {
   dataUrl: string;
   base64Jpeg: string;
+  displayId: number;
   displayBounds: { x: number; y: number; width: number; height: number };
   thumbnailWidth: number;
   thumbnailHeight: number;
@@ -48,6 +49,8 @@ export interface ObservedDesktopContext {
   isSelf: boolean;
   appName?: string;
   windowTitle?: string;
+  windowId?: string;
+  focusedId?: string;
   focusedRole?: string;
   focusedLabel?: string;
   selectedText?: string;
@@ -269,18 +272,20 @@ export class OSDriver {
     return [];
   }
 
-  async focusApp(appName: string): Promise<void> {
-    const clean = appName.replace(/["'`]/g, '').trim();
-    if (!clean) return;
+  async focusApp(appName: string, launchIfMissing = false): Promise<void> {
+    const name = appName.trim();
+    if (!name) throw new Error('请提供应用名称。');
     if (process.platform === 'darwin') {
-      await execAsync(`osascript -e 'tell application "${clean}" to activate'`, { timeout: 5000 });
+      await execFileAsync('/usr/bin/open', ['-a', name], { timeout: 5000 });
     } else if (process.platform === 'win32') {
-      await execAsync(
-        `powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).AppActivate('${clean.replace(/'/g, '')}')"`,
-        { timeout: 5000 }
-      );
+      const fallback = launchIfMissing ? 'Start-Process -FilePath $name -ErrorAction Stop' : 'throw "未找到运行中的应用"';
+      await execFileAsync('powershell.exe', ['-NoProfile', '-Command',
+        `$name = $env:PETPILOT_TARGET_APP; if (!(New-Object -ComObject WScript.Shell).AppActivate($name)) { ${fallback} }`],
+      { timeout: 5000, windowsHide: true, env: { ...process.env, PETPILOT_TARGET_APP: name } });
+    } else {
+      throw new Error('当前平台不支持激活桌面应用。');
     }
-    await new Promise((r) => setTimeout(r, 220));
+    await delay(220);
   }
 
   readClipboard(): string {
@@ -350,7 +355,7 @@ export class OSDriver {
     try {
       this.writeClipboard(text);
       await delay(45, undefined, { signal });
-      if (validateFocus && !(await validateFocus())) throw new Error('搜索框焦点已改变。');
+      if (validateFocus && !(await validateFocus())) throw new Error('粘贴前输入焦点已改变。');
       signal?.throwIfAborted();
       await this.pressKey(pasteShortcut);
       // Allow target app runloop to read NSPasteboard / Win32 Clipboard before restoring
@@ -415,9 +420,10 @@ export class OSDriver {
     }
   }
 
-  async pressVerifiedElement(app: string, ref: string, expected: string): Promise<boolean> {
+  async pressVerifiedElement(app: string, ref: string, expected: string, windowId?: string): Promise<boolean> {
     if (!/^@?u[0-9]+$/i.test(ref) || !expected.trim()) return false;
     const args = ['ax-act', app, ref, 'press-verified', Buffer.from(expected, 'utf8').toString('base64')];
+    if (windowId) args.push(windowId);
     try {
       const out = JSON.parse(await this.runNative(args, 2500));
       return out.ok === true && ['AXPress', 'UIAInvoke', 'UIASelect'].includes(out.method);
@@ -543,8 +549,8 @@ export class OSDriver {
     withOcr = false
   ): Promise<CapturedScreen> {
     const allDisplays = screen.getAllDisplays();
-    const primary = screen.getPrimaryDisplay();
-    const targetDisplay = allDisplays[displayIndex] || primary;
+    const targetDisplay = allDisplays[displayIndex];
+    if (!targetDisplay) throw new Error('目标显示器已断开，请重新列出显示器。');
     const bounds = targetDisplay.bounds;
     const aspect = bounds.height / Math.max(1, bounds.width);
     const thumbW = highRes ? Math.min(2560, Math.round(bounds.width * (targetDisplay.scaleFactor || 1))) : 1440;
@@ -565,6 +571,7 @@ export class OSDriver {
           return {
             dataUrl: `data:image/jpeg;base64,${base64Jpeg}`,
             base64Jpeg,
+            displayId: targetDisplay.id,
             displayBounds: bounds,
             thumbnailWidth: Number(parsed.width) || thumbW,
             thumbnailHeight: Number(parsed.height) || thumbH,
@@ -603,8 +610,7 @@ export class OSDriver {
 
       const matchedSource =
         sources.find((s) => s.display_id === String(targetDisplay.id)) ||
-        sources[displayIndex] ||
-        sources[0];
+        (allDisplays.length === 1 && sources.length === 1 && !sources[0].display_id ? sources[0] : undefined);
 
       if (!matchedSource) {
         throw new Error('无法获取屏幕画面（请在系统设置 -> 隐私与安全性 -> 录屏权限中授权）');
@@ -644,6 +650,7 @@ export class OSDriver {
     return {
       dataUrl: `data:image/jpeg;base64,${base64Jpeg}`,
       base64Jpeg,
+      displayId: targetDisplay.id,
       displayBounds: bounds,
       thumbnailWidth: width,
       thumbnailHeight: height,
@@ -652,24 +659,7 @@ export class OSDriver {
     };
   }
 
-  async captureZoomCrop(
-    cx: number,
-    cy: number,
-    cropLogicalW = 420,
-    cropLogicalH = 300,
-    windowsToEvade: Array<BrowserWindow | null | undefined> = [],
-    displayIndex?: number
-  ): Promise<{
-    dataUrl: string;
-    regionLogical: { x: number; y: number; width: number; height: number };
-    displayIndex: number;
-  }> {
-    const resolvedDisplayIdx =
-      typeof displayIndex === 'number' && displayIndex >= 0
-        ? displayIndex
-        : this.resolveDisplayIndexForPoint(cx, cy, 0);
-
-    const full = await this.captureScreenClean(windowsToEvade, true, resolvedDisplayIdx, false);
+  cropScreen(full: CapturedScreen, cx: number, cy: number, cropLogicalW: number, cropLogicalH: number) {
     const img = nativeImage.createFromDataURL(full.dataUrl);
     const sz = img.getSize();
     const scaleX = sz.width / Math.max(1, full.displayBounds.width);
@@ -689,8 +679,8 @@ export class OSDriver {
     const cropped = img.crop({
       x: Math.round(rx * scaleX),
       y: Math.round(ry * scaleY),
-      width: Math.max(10, Math.round(rw * scaleX)),
-      height: Math.max(10, Math.round(rh * scaleY))
+      width: Math.min(sz.width - Math.round(rx * scaleX), Math.max(1, Math.round(rw * scaleX))),
+      height: Math.min(sz.height - Math.round(ry * scaleY), Math.max(1, Math.round(rh * scaleY)))
     });
 
     const b64 = cropped.toJPEG(88).toString('base64');
@@ -701,8 +691,7 @@ export class OSDriver {
         y: full.displayBounds.y + ry,
         width: rw,
         height: rh
-      },
-      displayIndex: resolvedDisplayIdx
+      }
     };
   }
 
@@ -744,13 +733,13 @@ export class OSDriver {
     windowsToEvade: Array<BrowserWindow | null | undefined> = [],
     displayIndex = 0,
     withOcr = true,
-    opts?: { initialWaitMs?: number; maxWaitMs?: number }
+    opts?: { initialWaitMs?: number; maxWaitMs?: number; signal?: AbortSignal }
   ): Promise<{ shot: CapturedScreen; diffPercent: number }> {
     const initialWait = opts?.initialWaitMs ?? 150;
     const maxWait = opts?.maxWaitMs ?? 820;
     const started = Date.now();
 
-    await new Promise((r) => setTimeout(r, initialWait));
+    await delay(initialWait, undefined, { signal: opts?.signal });
 
     let prevProbe = await this.captureScreenClean(windowsToEvade, false, displayIndex, false).catch(() => null);
     if (!prevProbe) {
@@ -762,7 +751,7 @@ export class OSDriver {
         ? this.computeVisualDiffPercent(beforeDataUrl, prevProbe.dataUrl)
         : 1.0;
 
-      await new Promise((r) => setTimeout(r, 110));
+      await delay(110, undefined, { signal: opts?.signal });
       const nextProbe = await this.captureScreenClean(windowsToEvade, false, displayIndex, false).catch(() => null);
       if (!nextProbe) break;
 
