@@ -245,6 +245,8 @@ public static class PilotMacro {
         return result;
     }
 
+    public static WindowInfo Foreground() { return GetWindow(GetForegroundWindow()); }
+
     public static bool Focus(string id) {
         var front = GetWindow(GetForegroundWindow());
         if (front != null && String.Equals(front.id, id, StringComparison.OrdinalIgnoreCase)) return true;
@@ -606,6 +608,29 @@ function Invoke-PilotCmd([string[]]$cArgs) {
                 }
             } catch {}
         }
+        if ($A3 -eq "press-verified") {
+            try {
+                if (-not $matched -or $matched.app -ine $A1 -or -not $A4) { return '{"ok":false,"error":"target unavailable"}' }
+                $expected = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($A4))
+                $targetEl = $matched.rawEl
+                $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+                if (-not $focused -or $focused.Current.ProcessId -ne $targetEl.Current.ProcessId -or
+                    -not $targetEl.Current.IsEnabled -or $targetEl.Current.Name -cne $expected) {
+                    return '{"ok":false,"error":"target changed"}'
+                }
+                $ip = $null
+                if ($targetEl.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+                    ($ip -as [System.Windows.Automation.InvokePattern]).Invoke()
+                    return '{"ok":true,"method":"UIAInvoke"}'
+                }
+                $selection = $null
+                if ($targetEl.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
+                    ($selection -as [System.Windows.Automation.SelectionItemPattern]).Select()
+                    return '{"ok":true,"method":"UIASelect"}'
+                }
+            } catch {}
+            return '{"ok":false,"error":"target unavailable"}'
+        }
         if (-not $matched) {
             $items = Get-TargetWindowElements $A1 $true
             $matched = $items | Where-Object { $_.ref.ToLower() -eq $sel -or $_.label.ToLower() -eq $sel -or ($_.label -and $_.label.ToLower().Contains($sel)) } | Select-Object -First 1
@@ -663,12 +688,13 @@ function Invoke-PilotCmd([string[]]$cArgs) {
                 }
             }
         }
+        $front = [WinPilot]::Foreground()
         $isSelf = ($appName -match "electron" -or $appName -match "PetPilot")
         @{
             trusted = $true
             isSelf = [bool]$isSelf
             appName = $appName
-            windowTitle = $appName
+            windowTitle = if ($front -and $front.id -ieq $appName) { $front.title } else { "" }
             focusedRole = $role
             focusedLabel = $label
             selectedText = $selText

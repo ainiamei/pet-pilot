@@ -1,4 +1,4 @@
-import * as os from 'node:os';
+import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
 import * as path from 'path';
 import type { OSDriver } from '../drivers/osDriver';
 import type { SoMAnnotator } from '../drivers/somAnnotator';
@@ -183,10 +183,9 @@ export async function evaluateToolSafety(
   }
 
   if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'export_office_document') {
-    const rawPath = toolName === 'export_office_document'
-      ? String(args.outputPath || '').replace(/^~(?=$|[\\/])/, os.homedir())
-      : String(args.path || '');
-    const targetPath = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(baseCwd, rawPath);
+    const targetPath = toolName === 'export_office_document' && isDocumentFormat(args.format)
+      ? resolveOfficeOutputPath(args.outputPath, args.format, baseCwd)
+      : path.resolve(baseCwd, String(args.path || ''));
     if (isPathOutsideWorkspace(targetPath, workspaceDir)) {
       return {
         requiresApproval: true,

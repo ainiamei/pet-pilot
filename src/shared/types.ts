@@ -5,6 +5,7 @@ export type AgentPhase =
   | 'browsing'
   | 'computer_use'
   | 'approval_needed'
+  | 'awaiting_user'
   | 'needs_verification'
   | 'completed'
   | 'error';
@@ -97,6 +98,25 @@ export interface ToolCallEntry {
 
 export type BrowserLayout = 'side' | 'popup';
 
+export interface ControlledBrowserTab {
+  id: string;
+  openerId?: string;
+  title: string;
+  url: string;
+  loading: boolean;
+}
+
+export interface BrowserDownload {
+  id: string;
+  tabId: string;
+  fileName: string;
+  state: 'progressing' | 'completed' | 'cancelled' | 'interrupted';
+  receivedBytes: number;
+  totalBytes: number;
+  filePath?: string;
+  modifiedAt?: number;
+}
+
 export interface ControlledBrowserState {
   open: boolean;
   layout: BrowserLayout;
@@ -104,12 +124,18 @@ export interface ControlledBrowserState {
   loading: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
+  activeTabId?: string;
+  tabs?: ControlledBrowserTab[];
+  downloads?: BrowserDownload[];
   error?: string;
 }
 
 export type ControlledBrowserCommand =
   | { action: 'navigate'; url: string }
   | { action: 'layout'; layout: BrowserLayout }
+  | { action: 'new_tab'; url?: string }
+  | { action: 'switch_tab' | 'close_tab'; tabId: string }
+  | { action: 'reveal_download'; downloadId: string }
   | { action: 'back' | 'forward' | 'reload' | 'close' };
 
 export interface ChatMessage {
@@ -122,7 +148,7 @@ export interface ChatMessage {
   usage?: TokenUsage;
   durationMs?: number;
   failed?: boolean;
-  runStatus?: 'running' | 'answered' | 'completed' | 'needs_verification' | 'partially_completed' | 'failed' | 'stopped';
+  runStatus?: 'running' | 'answered' | 'awaiting_user' | 'completed' | 'needs_verification' | 'partially_completed' | 'failed' | 'stopped';
   executionMode?: ExecutionMode;
   toolCalls?: ToolCallEntry[];
 }
@@ -138,12 +164,37 @@ export interface SessionTokenStats extends TokenUsage {
   compactedCount?: number;
 }
 
+export type BrowserCheck =
+  | { type: 'page_text'; url: string; expected: string; label?: string }
+  | { type: 'input_value'; url: string; expected: string; label?: string };
+export type DesktopCheck =
+  | { type: 'desktop_text'; app?: string; expected: string }
+  | { type: 'window_title'; app?: string; expected: string };
+export type TaskCheck =
+  | BrowserCheck
+  | DesktopCheck
+  | { type: 'browser_download'; downloadId: string }
+  | { type: 'file_output'; path: string; baseline: string | null };
+
+export interface TaskCheckpoint {
+  userMessageId: string;
+  assistantMessageId: string;
+  checks: TaskCheck[];
+  actionAttempted: boolean;
+  reason?: string;
+  browserUrl?: string;
+  browserTabId?: string;
+  nextStep?: string;
+  recentActions: Array<{ tool: string; action?: string; status: 'pending' | 'reported' | 'unconfirmed' }>;
+}
+
 export interface AgentSession {
   id: string;
   title: string;
   workspaceDir: string;
   currentCwd?: string;
   plan?: PlanStep[];
+  checkpoint?: TaskCheckpoint;
   rollingSummary?: string;
   compactedThroughMessageId?: string;
   tokenStats?: SessionTokenStats;

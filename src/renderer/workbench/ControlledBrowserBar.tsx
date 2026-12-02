@@ -11,7 +11,7 @@ interface Props {
 export function ControlledBrowserBar({ state, onCommand }: Props) {
   const [address, setAddress] = useState(state.url);
   const [error, setError] = useState('');
-  useEffect(() => setAddress(state.url), [state.url]);
+  useEffect(() => setAddress(state.url === 'about:blank' ? '' : state.url), [state.url, state.activeTabId]);
 
   const perform = async (command: ControlledBrowserCommand) => {
     setError('');
@@ -55,6 +55,34 @@ export function ControlledBrowserBar({ state, onCommand }: Props) {
           {iconButton('close', '关闭浏览器窗口', { action: 'close' })}
         </div>
       </form>
+      <div className="browser-tabs" role="group" aria-label="浏览器标签页">
+        {state.tabs?.map((tab) => (
+          <div className={`browser-tab ${tab.id === state.activeTabId ? 'selected' : ''}`} key={tab.id}>
+            <button type="button" className="link-btn" title={tab.url || '空白页'}
+              aria-current={tab.id === state.activeTabId ? 'page' : undefined}
+              onClick={() => void perform({ action: 'switch_tab', tabId: tab.id })}>
+              {tab.title || (tab.loading ? '正在加载…' : tab.url === 'about:blank' ? '新标签页' : tab.url) || '新标签页'}
+            </button>
+            {iconButton('close', `关闭 ${tab.title || '标签页'}`, { action: 'close_tab', tabId: tab.id })}
+          </div>
+        ))}
+        {iconButton('compose', '新建浏览器标签页', { action: 'new_tab' })}
+      </div>
+      {Boolean(state.downloads?.length) && (
+        <details className="browser-downloads">
+          <summary>下载 ({state.downloads?.length})</summary>
+          {state.downloads?.map((item) => (
+            <div className="browser-download" key={item.id}>
+              <span title={item.filePath || item.fileName}>{item.fileName}</span>
+              {item.state === 'completed'
+                ? <button type="button" className="link-btn" onClick={() => void perform({ action: 'reveal_download', downloadId: item.id })}>在文件夹中显示</button>
+                : <span>{item.state === 'progressing'
+                  ? item.totalBytes > 0 ? `${Math.floor(100 * item.receivedBytes / item.totalBytes)}%` : '下载中…'
+                  : item.state === 'cancelled' ? '已取消' : '已中断'}</span>}
+            </div>
+          ))}
+        </details>
+      )}
       {(error || state.error) && <p className="browser-error" role="alert">{error || state.error}</p>}
       {state.loading && !error && !state.error && <p className="browser-loading" role="status">网页正在加载…</p>}
     </section>

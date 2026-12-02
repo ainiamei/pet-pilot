@@ -81,6 +81,7 @@ const pilotAPI = {
   deleteSession: (id: string) => ipcRenderer.invoke('pilot:delete-session', id),
   compactSession: (id: string) => ipcRenderer.invoke('pilot:compact-session', id),
   sendAgentPrompt: (params: unknown) => ipcRenderer.invoke('pilot:send-prompt', params),
+  resumeTask: (sessionId: string, assistantMessageId: string) => ipcRenderer.invoke('pilot:resume-task', { sessionId, assistantMessageId }),
   stopAgentRun: () => ipcRenderer.invoke('pilot:stop-run'),
   resolveApproval: (id: string, approved: boolean) =>
     ipcRenderer.invoke('pilot:resolve-approval', { id, approved }),

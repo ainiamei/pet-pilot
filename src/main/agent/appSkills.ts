@@ -1,59 +1,31 @@
 import { AppSkillDefinition } from '../../shared/types';
 
+export const VERIFIED_MESSAGING_SKILLS = {
+  wechat: { label: '微信', aliases: ['WeChat', '微信'], shortcut: 'f' },
+  lark: { label: '飞书', aliases: ['Lark', 'Feishu', '飞书'], shortcut: 'k' },
+  dingtalk: { label: '钉钉', aliases: ['DingTalk', '钉钉'], shortcut: 'f' }
+} as const;
+
+export type VerifiedMessagingSkill = keyof typeof VERIFIED_MESSAGING_SKILLS;
+
+function messagingSkill(id: VerifiedMessagingSkill, icon: string, keywords: string[]): AppSkillDefinition {
+  const { label } = VERIFIED_MESSAGING_SKILLS[id];
+  const playbook = [
+    `使用 run_app_skill(skill="${id}", target="<精确联系人、群名或条目标题>") 打开目标。`,
+    '等待搜索焦点、唯一匹配和打开后的抬头核对。受阻或有重名时调用 request_user_takeover 让用户选择，再观察当前界面。',
+    '操作成功后按用户要求继续。发送消息须单独确认授权，不使用自动回车绕过目标核对。'
+  ].join('\n');
+  return {
+    id: id === 'lark' ? 'skill_feishu' : `skill_${id}`, appName: label, icon, keywords,
+    summary: '等待搜索结果，核对唯一匹配，再打开目标',
+    macPlaybook: playbook, winPlaybook: playbook, builtin: true
+  };
+}
+
 export const BUILTIN_APP_SKILLS: AppSkillDefinition[] = [
-  {
-    id: 'skill_wechat',
-    appName: '微信 (WeChat)',
-    keywords: ['微信', 'wechat', '文件传输助手', '群聊', '朋友圈'],
-    icon: '💬',
-    summary: '免视觉找头像：通过全局搜索快捷键精准定位联系人/群聊并高速粘贴内容',
-    macPlaybook: [
-      '【微信 macOS 黄金操控 SOP（严禁靠肉眼在左侧列表找头像）】：',
-      '1. 调用 execute_gui_macro 一次性完成定位：',
-      '   - focus_app: "WeChat"',
-      '   - hotkey: "cmd+f"（激活左上角微信全局搜索框）',
-      '   - wait_ms: 250',
-      '   - paste_text: "<联系人或群名称，如 文件传输助手>"',
-      '   - wait_ms: 550（等待搜索下拉列表出现）',
-      '   - hotkey: "enter"（直接进入第一个匹配的聊天会话，输入框自动获得焦点！）',
-      '2. 准备消息内容：使用 paste_text 将要发送的文字粘贴进聊天输入框（注意：真正按下回车发送消息给他人属于敏感操作，除非用户明确指令立即发送，否则粘贴进输入框后先向用户确认或通过 safetyGuard 审批）。'
-    ].join('\n'),
-    winPlaybook: [
-      '【微信 Windows 黄金操控 SOP】：',
-      '1. 调用 execute_gui_macro：focus_app: "WeChat" -> hotkey: "ctrl+f" -> wait_ms: 250 -> paste_text: "<联系人或群名>" -> wait_ms: 550 -> hotkey: "enter"。',
-      '2. 进入会话后焦点自动位于输入框，使用 paste_text 粘贴内容。'
-    ].join('\n'),
-    builtin: true
-  },
-  {
-    id: 'skill_feishu',
-    appName: '飞书 / Lark',
-    keywords: ['飞书', 'feishu', 'lark', '云文档', '多维表格'],
-    icon: '🐦',
-    summary: 'Cmd/Ctrl+K 全局跳转任意联系人、群组、云文档与工作台应用',
-    macPlaybook: [
-      '【飞书 macOS 黄金操控 SOP】：',
-      '1. 调起并全局搜索：使用 execute_gui_macro 执行 focus_app: "Lark" (或 "Feishu") -> hotkey: "cmd+k" -> wait_ms: 300 -> paste_text: "<人名/群名/文档标题>" -> wait_ms: 600 -> hotkey: "enter"。',
-      '2. 若是处理飞书网页版云文档/多维表格，优先使用 browser_control 在持久化受控浏览器中直接按 @b 语义节点操作。'
-    ].join('\n'),
-    winPlaybook: [
-      '【飞书 Windows 黄金操控 SOP】：',
-      '1. 使用 execute_gui_macro 执行 focus_app: "Feishu" -> hotkey: "ctrl+k" -> wait_ms: 300 -> paste_text: "<搜索词>" -> wait_ms: 600 -> hotkey: "enter"。'
-    ].join('\n'),
-    builtin: true
-  },
-  {
-    id: 'skill_dingtalk',
-    appName: '钉钉 (DingTalk)',
-    keywords: ['钉钉', 'dingtalk'],
-    icon: '⚡',
-    summary: '全局搜索直达单聊、工作群与审批流',
-    macPlaybook:
-      '【钉钉 macOS SOP】：execute_gui_macro 执行 focus_app: "DingTalk" -> hotkey: "cmd+f" -> wait_ms: 300 -> paste_text: "<搜索目标>" -> wait_ms: 550 -> hotkey: "enter"。',
-    winPlaybook:
-      '【钉钉 Windows SOP】：execute_gui_macro 执行 focus_app: "DingTalk" -> hotkey: "ctrl+f" -> wait_ms: 300 -> paste_text: "<搜索目标>" -> wait_ms: 550 -> hotkey: "enter"。',
-    builtin: true
-  },
+  messagingSkill('wechat', '💬', ['微信', 'wechat', '文件传输助手', '群聊']),
+  messagingSkill('lark', '🐦', ['飞书', 'feishu', 'lark', '云文档', '多维表格']),
+  messagingSkill('dingtalk', '⚡', ['钉钉', 'dingtalk']),
   {
     id: 'skill_excel_wps',
     appName: 'Excel / WPS 表格',

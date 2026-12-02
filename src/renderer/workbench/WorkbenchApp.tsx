@@ -522,7 +522,7 @@ export const WorkbenchApp: React.FC = () => {
     setTimeout(() => setSaveBanner(''), 2600);
   };
 
-  const exportReply = async (markdown: string, format: 'docx' | 'pdf' | 'csv') => {
+  const exportReply = async (markdown: string, format: 'docx' | 'pdf' | 'csv' | 'pptx') => {
     try {
       const result = await window.pilotAPI.exportDocument({
         title: currentSession?.title || '灵爪助手报告', markdown, format
@@ -810,6 +810,7 @@ export const WorkbenchApp: React.FC = () => {
                             <button type="button" className="link-btn" onClick={() => void exportReply(msg.content, 'docx')}>导出 Word</button>
                             <button type="button" className="link-btn" onClick={() => void exportReply(msg.content, 'pdf')}>导出 PDF</button>
                             <button type="button" className="link-btn" onClick={() => void exportReply(msg.content, 'csv')}>导出 CSV</button>
+                            <button type="button" className="link-btn" onClick={() => void exportReply(msg.content, 'pptx')}>导出 PPT</button>
                           </div>
                         )}
                         {msg.toolCalls && msg.toolCalls.length > 0 && (
@@ -907,6 +908,18 @@ export const WorkbenchApp: React.FC = () => {
                                 </div>
                               );
                             })}
+                          </div>
+                        )}
+                        {!isBusy && currentSession.checkpoint?.assistantMessageId === msg.id && (
+                          <div className="turn-recovery">
+                            <button type="button" className="btn btn-ghost" onClick={async () => {
+                              try {
+                                const result = await window.pilotAPI.resumeTask(currentSession.id, msg.id);
+                                if (!result.ok) flashBanner(result.error);
+                              } catch (error) { flashBanner((error as Error).message); }
+                            }}>
+                              {msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
+                            </button>
                           </div>
                         )}
                         {(msg.failed || msg.runStatus === 'stopped') && currentSession.messages[index - 1]?.role === 'user' && (

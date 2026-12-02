@@ -343,13 +343,14 @@ export class OSDriver {
   /**
    * Pastes text via Cmd/Ctrl+V while losslessly preserving and restoring the user's prior clipboard!
    */
-  async pasteTextNonDestructive(text: string, signal?: AbortSignal): Promise<void> {
+  async pasteTextNonDestructive(text: string, signal?: AbortSignal, validateFocus?: () => Promise<boolean>): Promise<void> {
     signal?.throwIfAborted();
     const snap = this.captureClipboardSnapshot();
     const pasteShortcut = process.platform === 'darwin' ? 'cmd+v' : 'ctrl+v';
     try {
       this.writeClipboard(text);
       await delay(45, undefined, { signal });
+      if (validateFocus && !(await validateFocus())) throw new Error('搜索框焦点已改变。');
       signal?.throwIfAborted();
       await this.pressKey(pasteShortcut);
       // Allow target app runloop to read NSPasteboard / Win32 Clipboard before restoring
@@ -412,6 +413,15 @@ export class OSDriver {
     } catch (e: any) {
       return { ok: false, error: e?.message || 'ax-act error' };
     }
+  }
+
+  async pressVerifiedElement(app: string, ref: string, expected: string): Promise<boolean> {
+    if (!/^@?u[0-9]+$/i.test(ref) || !expected.trim()) return false;
+    const args = ['ax-act', app, ref, 'press-verified', Buffer.from(expected, 'utf8').toString('base64')];
+    try {
+      const out = JSON.parse(await this.runNative(args, 2500));
+      return out.ok === true && ['AXPress', 'UIAInvoke', 'UIASelect'].includes(out.method);
+    } catch { return false; }
   }
 
   async getMousePosition(): Promise<{ x: number; y: number }> {

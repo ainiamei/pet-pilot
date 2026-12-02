@@ -1442,3 +1442,46 @@ html, body, #root {
   gap: 12px;
   margin-top: 6px;
 }
+
+.browser-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  align-items: center;
+}
+.browser-tab {
+  display: inline-flex;
+  align-items: center;
+  max-width: 220px;
+  flex: 0 0 auto;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding-inline-start: 6px;
+}
+.browser-tab.selected {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+}
+.browser-tab .link-btn {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.browser-downloads {
+  max-height: 190px;
+  overflow-y: auto;
+  color: var(--secondary);
+  font-size: 12px;
+}
+.browser-download {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 4px;
+}
+.browser-download > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

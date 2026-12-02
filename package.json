@@ -19,7 +19,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.8.0",
-    "marked": "^18.4.0"
+    "marked": "^18.4.0",
+    "pptxgenjs": "4.0.1"
   },
   "devDependencies": {
     "@electron/notarize": "2.5.0",

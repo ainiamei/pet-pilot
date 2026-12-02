@@ -14,7 +14,7 @@ import {
   SubAgentWorkerStatus,
   TerminalLogRecord
 } from '../../../shared/types';
-import { exportMarkdownDocument, isDocumentFormat } from '../../export/documentExporter';
+import { exportMarkdownDocument, isDocumentFormat, resolveOfficeOutputPath } from '../../export/documentExporter';
 import { type BrowserActionResult, type BrowserSemanticSnapshot, SemanticBrowserEngine } from '../../drivers/browserEngine';
 import { MouseClickMode, OcrTextBlock, OSDriver, UIElementNode } from '../../drivers/osDriver';
 import { SoMAnnotator } from '../../drivers/somAnnotator';
@@ -24,6 +24,8 @@ import { AppStore } from '../../store/appStore';
 import { LLMToolSpec, ModelRouter } from '../modelRouter';
 import type { SubAgentSwarmRunner, SubAgentTaskInput } from '../subAgentSwarm';
 import { fastReadWebUrl, fastWebSearch } from './webSearchTool';
+
+import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
 
 const execAsync = promisify(exec);
 
@@ -91,6 +93,37 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
   {
     type: 'function',
     function: {
+      name: 'run_app_skill',
+      description: '打开微信、飞书或钉钉中指定的会话或搜索条目。等待并校验精确匹配；有歧义时交给用户处理。',
+      parameters: {
+        type: 'object',
+        properties: {
+          skill: { type: 'string', enum: ['wechat', 'lark', 'dingtalk'] },
+          target: { type: 'string', description: '目标联系人、群名或条目的完整名称' }
+        },
+        required: ['skill', 'target']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'request_user_takeover',
+      description: '遇到登录、验证码、权限弹窗、同名候选等需要用户亲自处理的障碍时暂停任务。用户确认后可继续。不要索要密码、验证码或其他秘密。',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', description: '需要用户完成或选择的具体事项' },
+          surface: { type: 'string', enum: ['browser', 'desktop', 'other'] },
+          nextStep: { type: 'string', description: '用户完成后首先核查的界面状态或结果' }
+        },
+        required: ['reason', 'surface', 'nextStep']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
       name: 'set_task_checks',
       description:
         '执行改变状态的操作前登记可核验的完成条件。结束时系统自动验收：file_output 验收新建或更新的非空文件；page_text / input_value 验收受控浏览器页面文字或表单值；desktop_text / window_title 验收原生桌面软件（支持无障碍树与端侧 OCR 文字核验，如计算器结果、备忘录内容、微信草稿等）。',
@@ -104,8 +137,9 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
               properties: {
                 type: {
                   type: 'string',
-                  enum: ['file_output', 'page_text', 'input_value', 'desktop_text', 'window_title']
+                  enum: ['file_output', 'page_text', 'input_value', 'desktop_text', 'window_title', 'browser_download']
                 },
+                downloadId: { type: 'string', description: 'browser_download 已跟踪的下载编号' },
                 path: { type: 'string', description: 'file_output 输出文件的预期路径' },
                 url: { type: 'string', description: 'page_text / input_value 验收页面的完整 URL' },
                 app: { type: 'string', description: 'desktop_text / window_title 的目标桌面应用名（可选，默认 auto）' },
@@ -281,10 +315,11 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
               'show_window',
               'list_external_tabs',
               'connect_external_browser',
-              'use_builtin_browser'
+              'use_builtin_browser',
+              'list_tabs', 'new_tab', 'switch_tab', 'close_tab', 'list_downloads', 'wait_for_download'
             ],
             description:
-              'navigate: 打开网址; snapshot: 刷新 @b 元素树; click_ref: 点击 @b 元素; fill_ref: 填写输入框; select_ref: 选择下拉菜单项; hover_ref: 悬停展开菜单; press_key: 网页按键(如 Escape/Tab/ArrowDown); wait_for_text: 等待页面出现指定文字; upload_files: 静默上传本地文件; connect_external_browser: 接管用户真实 Chrome/Edge 已登录标签页; use_builtin_browser: 切回内置沙箱浏览器'
+              'list_tabs/new_tab/switch_tab/close_tab 管理内置标签页；list_downloads/wait_for_download 可检查下载状态并取得已完成文件的路径。navigate: 打开网址; snapshot: 刷新 @b 元素树; click_ref: 点击 @b 元素; fill_ref: 填写输入框; select_ref: 选择下拉菜单项; hover_ref: 悬停展开菜单; press_key: 网页按键(如 Escape/Tab/ArrowDown); wait_for_text: 等待页面出现指定文字; upload_files: 静默上传本地文件; connect_external_browser: 接管用户真实 Chrome/Edge 已登录标签页; use_builtin_browser: 切回内置沙箱浏览器'
           },
           url: { type: 'string', description: 'navigate 时的网址，或 connect_external_browser 时的自定义 CDP 地址(可选)' },
           ref: {
@@ -295,6 +330,8 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             type: 'string',
             description: 'fill_ref 填入的文本 / wait_for_text 等待出现的文字 / connect_external_browser 匹配的标签页标题关键字或序号'
           },
+          tabId: { type: 'string', description: '需要切换或关闭的标签页编号' },
+          downloadId: { type: 'string', description: '需要等待的下载编号' },
           expected: { type: 'string', description: '等待出现的可见文字，也可使用 text' },
           timeoutMs: { type: 'number', description: '等待目标文字的毫秒数' },
           option: { type: 'string', description: '当 action=select_ref 时要选中的下拉选项文本或 value' },
@@ -538,19 +575,33 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'export_office_document',
       description:
-        '【正式办公文档一键直出 (.docx / .pdf / .csv)】当用户要求生成或导出正式的 Word 文档(.docx)、PDF 报告(.pdf)或 Excel 表格(.csv)时调用，自动排版标题与表格并写入本地路径。',
+        '【正式办公文档导出 (.docx / .pdf / .csv / .pptx)】当用户要求生成或导出正式的 Word 文档(.docx)、PDF 报告(.pdf)、Excel 可打开的表格(.csv)或可编辑的 PowerPoint (.pptx) 时调用，自动排版标题与表格并写入本地路径。',
       parameters: {
         type: 'object',
         properties: {
           title: { type: 'string', description: '文档标题' },
           markdown: { type: 'string', description: '完整的 Markdown 文档或表格正文内容' },
-          format: { type: 'string', enum: ['docx', 'pdf', 'csv'], description: '导出格式' },
+          format: { type: 'string', enum: ['docx', 'pdf', 'csv', 'pptx'], description: '导出格式' },
+          subtitle: { type: 'string', description: 'PPT 封面副标题，可选' },
+          slides: {
+            type: 'array',
+            description: 'PPT 内容页，可选。提供后优先于 Markdown；封面自动生成。',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                bullets: { type: 'array', items: { type: 'string' }, description: '该页的精炼要点' },
+                notes: { type: 'string', description: '演讲者备注，可选' }
+              },
+              required: ['title', 'bullets']
+            }
+          },
           outputPath: {
             type: 'string',
             description: '保存的文件路径（如 ~/Desktop/竞品分析报告.docx 或相对工作区路径）'
           }
         },
-        required: ['title', 'markdown', 'format', 'outputPath']
+        required: ['title', 'format', 'outputPath']
       }
     }
   },
@@ -819,6 +870,11 @@ export async function executeBuiltinTool(
       return { text: `已更新文件：${filePath}（已生成时光机还原快照）` };
     }
 
+    case 'run_app_skill': {
+      const result = await runVerifiedMessagingSkill(args.skill, args.target, ctx.osDriver, ctx.signal);
+      return { text: result.text, outcome: result.ok ? 'ok' : 'blocked' };
+    }
+
     case 'browser_control': {
       return await handleBrowserControl(args, ctx);
     }
@@ -988,15 +1044,13 @@ export async function executeBuiltinTool(
     case 'export_office_document': {
       const fmt = args.format;
       if (!isDocumentFormat(fmt)) return { outcome: 'blocked', text: '不支持的文档格式。' };
-      const rawOut = String(args.outputPath || `report.${fmt}`).replace(
-        /^~(?=$|\/|\\)/,
-        process.env.HOME || process.env.USERPROFILE || ctx.workspaceDir
-      );
-      const finalPath = resolvePath(rawOut);
+      const finalPath = resolveOfficeOutputPath(args.outputPath, fmt, ctx.currentCwd);
       const res = await exportMarkdownDocument({
         title: String(args.title || '灵爪助手报告'),
         markdown: String(args.markdown || ''),
         format: fmt,
+        subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,
+        slides: args.slides,
         outputPath: finalPath
       });
       if (!res.ok) return { outcome: 'blocked', text: `导出文档失败：${res.error}` };
@@ -1017,6 +1071,28 @@ async function handleBrowserControl(
   ctx: ToolExecutionContext
 ): Promise<ToolExecutionOutput> {
   const action = String(args.action || 'snapshot');
+
+  ctx.signal.throwIfAborted();
+  if (action === 'list_tabs' || action === 'new_tab' || action === 'switch_tab' || action === 'close_tab') {
+    if (action === 'new_tab') await ctx.browserEngine.newTab(typeof args.url === 'string' ? args.url : undefined);
+    if (action === 'switch_tab') ctx.browserEngine.switchTab(String(args.tabId || ''));
+    if (action === 'close_tab') ctx.browserEngine.closeTab(String(args.tabId || ''));
+    const state = ctx.browserEngine.getState();
+    return {
+      text: JSON.stringify({ activeTabId: state.activeTabId, tabs: state.tabs }) +
+        '\n切换后应先获取最新 snapshot，再使用控件编号。'
+    };
+  }
+  if (action === 'list_downloads') {
+    return { text: JSON.stringify(ctx.browserEngine.listDownloads()) };
+  }
+  if (action === 'wait_for_download') {
+    const item = await ctx.browserEngine.waitForDownload(String(args.downloadId || ''), Number(args.timeoutMs) || 15000, ctx.signal);
+    if (!item || item.state !== 'completed' || !item.filePath) {
+      return { outcome: 'blocked', text: item ? `下载 ${item.fileName} 状态为 ${item.state}。` : '下载不存在，或完成后的文件已移动或变更。' };
+    }
+    return { text: JSON.stringify(item) };
+  }
 
   if (action === 'show_window') {
     ctx.browserEngine.showInteractiveWindow(

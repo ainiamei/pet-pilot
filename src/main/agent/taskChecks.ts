@@ -4,16 +4,7 @@ import * as path from 'node:path';
 import type { SemanticBrowserEngine } from '../drivers/browserEngine';
 import type { OSDriver } from '../drivers/osDriver';
 
-export type BrowserCheck =
-  | { type: 'page_text'; url: string; expected: string; label?: string }
-  | { type: 'input_value'; url: string; expected: string; label?: string };
-export type DesktopCheck =
-  | { type: 'desktop_text'; app?: string; expected: string }
-  | { type: 'window_title'; app?: string; expected: string };
-export type TaskCheck =
-  | BrowserCheck
-  | DesktopCheck
-  | { type: 'file_output'; path: string; baseline: string | null };
+import type { BrowserCheck, DesktopCheck, TaskCheck } from '../../shared/types';
 
 function fileVersion(info: BigIntStats): string | null {
   return info.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/') : null;
@@ -24,7 +15,10 @@ export async function configureTaskChecks(raw: unknown, cwd: string): Promise<Ta
   const checks: TaskCheck[] = [];
   for (const check of raw) {
     if (!check || typeof check !== 'object') throw new Error('验收条件格式无效。');
-    if (check.type === 'file_output' && typeof check.path === 'string' && check.path.trim()) {
+    if (check.type === 'browser_download' && typeof check.downloadId === 'string' &&
+      /^[0-9a-f-]{36}$/i.test(check.downloadId)) {
+      checks.push({ type: 'browser_download', downloadId: check.downloadId });
+    } else if (check.type === 'file_output' && typeof check.path === 'string' && check.path.trim()) {
       const filePath = path.resolve(cwd, check.path.trim());
       const baseline = await stat(filePath, { bigint: true }).then(fileVersion).catch((error) => {
         if (error?.code === 'ENOENT') return null;
@@ -111,6 +105,7 @@ export async function verifyTaskChecks(
 ): Promise<boolean[]> {
   return Promise.all(
     checks.map(async (check) => {
+      if (check.type === 'browser_download') return Boolean(browser.getCompletedDownload(check.downloadId));
       if (check.type !== 'file_output') {
         if (check.type === 'desktop_text' || check.type === 'window_title') {
           return verifyDesktopCheck(check, osDriver).catch(() => false);

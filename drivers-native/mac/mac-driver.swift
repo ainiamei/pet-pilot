@@ -406,7 +406,7 @@ func collectIndexedElements(appQuery: String, updateCache: Bool = true) -> [Inde
         "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXCheckBox",
         "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXLink",
         "AXTab", "AXComboBox", "AXStaticText", "AXRow", "AXCell", "AXSlider",
-        "AXIncrementor", "AXDisclosureTriangle", "AXColorWell", "AXSegmentedControl"
+        "AXIncrementor", "AXDisclosureTriangle", "AXColorWell", "AXSegmentedControl", "AXHeading"
     ]
 
     let containerRoles: Set<String> = [
@@ -1253,6 +1253,32 @@ func handleCommand(_ cArgs: [String]) -> String {
         let selector = cArgs[2].replacingOccurrences(of: "@", with: "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let actKind = cArgs[3]
 
+        if actKind == "press-verified" {
+            guard cArgs.count >= 5, let cached = cachedElementsByRef[selector],
+                  let data = Data(base64Encoded: cArgs[4]), let expected = String(data: data, encoding: .utf8),
+                  let front = frontmostApplication(), !isSelfApp(front),
+                  cached.appName == front.localizedName,
+                  cached.appName.caseInsensitiveCompare(appQuery) == .orderedSame else {
+                return "{\"ok\":false,\"error\":\"target unavailable\"}"
+            }
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(cached.axElement, &pid) == .success, pid == front.processIdentifier else {
+                return "{\"ok\":false,\"error\":\"target changed\"}"
+            }
+            let el = cached.axElement
+            var enabled: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &enabled) == .success,
+               let value = enabled as? Bool, !value {
+                return "{\"ok\":false,\"error\":\"target disabled\"}"
+            }
+            let evidence = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXHelpAttribute, kAXValueAttribute]
+                .map { axString(el, $0) }.first { !$0.isEmpty }
+            guard evidence == expected, AXUIElementPerformAction(el, kAXPressAction as CFString) == .success else {
+                return "{\"ok\":false,\"error\":\"target changed or is not actionable\"}"
+            }
+            return jsonString(["ok": true, "method": "AXPress"])
+        }
+
         // 1. Check stateful cache first so @uN never drifts due to transient UI mutations!
         var matched: IndexedElement? = nil
         if let cached = cachedElementsByRef[selector] {
@@ -1384,7 +1410,7 @@ func handleCommand(_ cArgs: [String]) -> String {
                 let t = axString(fel, kAXTitleAttribute)
                 let desc = axString(fel, kAXDescriptionAttribute)
                 let val = axString(fel, kAXValueAttribute)
-                focusedLabel = [t, desc, String(val.prefix(60))].first { !$0.isEmpty } ?? ""
+                focusedLabel = [t, desc, axString(fel, kAXPlaceholderValueAttribute), String(val.prefix(60))].first { !$0.isEmpty } ?? ""
                 selectedText = String(axString(fel, kAXSelectedTextAttribute).prefix(1600))
             }
         }

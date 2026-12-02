@@ -1,12 +1,11 @@
-import { BrowserWindow, Rectangle, screen, WebFrameMain } from 'electron';
+import { app, BrowserWindow, type BrowserWindowConstructorOptions, type DownloadItem, Rectangle, screen, shell, type WebContents, WebFrameMain } from 'electron';
 import * as crypto from 'node:crypto';
 import * as fs from 'fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BrowserLayout, ControlledBrowserCommand, ControlledBrowserState } from '../../shared/types';
-import type { BrowserCheck } from '../agent/taskChecks';
+import { BrowserCheck, BrowserDownload, BrowserLayout, ControlledBrowserCommand, ControlledBrowserState } from '../../shared/types';
 
 export interface BrowserSemanticSnapshot {
   url: string;
@@ -17,6 +16,17 @@ export interface BrowserSemanticSnapshot {
   previewDataUrl?: string;
   mode?: 'builtin' | 'external_cdp';
 }
+
+interface BrowserTab {
+  id: string;
+  window: BrowserWindow;
+  openerId?: string;
+  error?: string;
+  failedUrl?: string;
+}
+
+const TAB_LIMIT = 16;
+const DOWNLOAD_HISTORY_LIMIT = 30;
 
 export interface BrowserActionResult {
   message: string;
@@ -374,8 +384,11 @@ export class SemanticBrowserEngine {
   private layout: BrowserLayout = 'side';
   private preferredLayout: BrowserLayout = 'side';
   private docked?: { window: BrowserWindow; previous: Rectangle; assigned: Rectangle };
-  private pageError?: string;
-  private failedUrl?: string;
+  private tabs = new Map<string, BrowserTab>();
+  private activeTabId?: string;
+  private downloads = new Map<string, BrowserDownload>();
+  private downloadsLoaded = false;
+  private downloadSession?: Electron.Session;
 
   // External real browser (Chrome/Edge/Brave/Arc) CDP session state
   private externalCdp?: {
@@ -400,14 +413,23 @@ export class SemanticBrowserEngine {
   getState(): ControlledBrowserState {
     const win = this.win;
     const contents = win && !win.isDestroyed() ? win.webContents : undefined;
+    const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
     return {
       open: Boolean(contents && win?.isVisible() && !win.isMinimized()),
       layout: this.layout,
-      url: this.failedUrl || contents?.getURL() || '',
+      url: active?.failedUrl || contents?.getURL() || '',
       loading: contents?.isLoadingMainFrame() ?? false,
       canGoBack: contents?.navigationHistory.canGoBack() ?? false,
       canGoForward: contents?.navigationHistory.canGoForward() ?? false,
-      error: this.pageError
+      error: active?.error,
+      activeTabId: active?.id,
+      tabs: [...this.tabs.values()].filter((tab) => !tab.window.isDestroyed()).map((tab) => ({
+        id: tab.id, openerId: tab.openerId,
+        title: tab.window.webContents.getTitle(),
+        url: tab.failedUrl || tab.window.webContents.getURL(),
+        loading: tab.window.webContents.isLoadingMainFrame()
+      })),
+      downloads: this.listDownloads()
     };
   }
 
@@ -568,10 +590,12 @@ export class SemanticBrowserEngine {
     return res?.result?.value;
   }
 
-  private ensureWindow(): BrowserWindow {
-    if (this.win && !this.win.isDestroyed()) return this.win;
+  getActiveTaskUrl(): string {
+    return this.isUsingExternalCdp() ? this.externalCdp?.tabUrl || '' : this.getState().url;
+  }
 
-    const win = new BrowserWindow({
+  private windowOptions(): BrowserWindowConstructorOptions {
+    return {
       width: 520,
       height: 560,
       minWidth: 340,
@@ -585,48 +609,238 @@ export class SemanticBrowserEngine {
         nodeIntegration: false,
         sandbox: true
       }
-    });
-    this.win = win;
+    };
+  }
 
-    const contents = win.webContents;
+  private ensureWindow(): BrowserWindow {
+    if (this.win && !this.win.isDestroyed()) return this.win;
+    const tab = this.registerTab(new BrowserWindow(this.windowOptions()));
+    this.activateTab(tab);
+    return tab.window;
+  }
+
+  private registerTab(window: BrowserWindow, openerId?: string): BrowserTab {
+    const tab: BrowserTab = { id: crypto.randomUUID(), window, openerId };
+    this.tabs.set(tab.id, tab);
+    const contents = window.webContents;
+    if (!this.downloadSession) {
+      this.downloadSession = contents.session;
+      contents.session.on('will-download', this.onDownload);
+    }
     contents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url)) void this.loadPage(url).catch(() => {});
-      return { action: 'deny' };
+      if (this.tabs.size >= TAB_LIMIT || !(/^https?:\/\//i.test(url) || url === 'about:blank')) {
+        return { action: 'deny' };
+      }
+      return { action: 'allow', overrideBrowserWindowOptions: this.windowOptions() };
+    });
+    contents.on('did-create-window', (popup) => {
+      if (this.tabs.size >= TAB_LIMIT) { popup.destroy(); return; }
+      const child = this.registerTab(popup, tab.id);
+      if (this.activeTabId === tab.id) this.activateTab(child);
+      else this.notify();
     });
     contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-      if (!isMainFrame || isInPlace) return;
-      this.pageError = undefined;
-      this.failedUrl = undefined;
+      if (!isMainFrame) return;
+      if (tab.id === this.activeTabId) {
+        this.snapshotIndex++;
+        this.refRegistry.clear();
+      }
+      if (!isInPlace) {
+        tab.error = undefined;
+        tab.failedUrl = undefined;
+      }
       this.notify();
     });
     contents.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
       if (!isMainFrame || code === -3) return;
-      this.pageError = `网页加载失败（${description}），请检查地址或重试。`;
-      this.failedUrl = failedUrl;
+      tab.error = `网页加载失败（${description}），请检查地址或重试。`;
+      tab.failedUrl = failedUrl;
       this.notify();
     });
     contents.on('did-start-loading', () => this.notify());
     contents.on('did-stop-loading', () => this.notify());
     contents.on('did-navigate', () => this.notify());
     contents.on('did-navigate-in-page', () => this.notify());
-    win.on('show', () => this.notify());
-    win.on('restore', () => this.notify());
-    win.on('minimize', () => {
-      this.restoreWorkbench();
+    contents.on('page-title-updated', () => this.notify());
+    window.on('show', () => this.notify());
+    window.on('restore', () => this.notify());
+    window.on('minimize', () => {
+      if (this.activeTabId === tab.id) this.restoreWorkbench();
       this.notify();
     });
-    win.on('hide', () => {
-      this.restoreWorkbench();
+    window.on('hide', () => {
+      if (this.activeTabId === tab.id) this.restoreWorkbench();
       this.notify();
     });
-    win.on('close', (event) => {
+    let closeBounds: Rectangle | undefined;
+    window.on('close', (event) => {
+      if (tab.openerId) {
+        if (window.isVisible()) closeBounds = window.getBounds();
+        return;
+      } // Includes window.close() after an authentication handoff.
       event.preventDefault();
-      this.restoreWorkbench();
-      win.hide();
+      window.hide();
     });
-
-    return win;
+    window.on('closed', () => {
+      this.tabs.delete(tab.id);
+      if (this.activeTabId === tab.id) {
+        this.win = null;
+        this.activeTabId = undefined;
+        const fallback = (tab.openerId ? this.tabs.get(tab.openerId) : undefined) ?? [...this.tabs.values()].at(-1);
+        if (fallback) {
+          this.activateTab(fallback);
+          if (closeBounds) {
+            fallback.window.setBounds(closeBounds);
+            fallback.window.showInactive();
+          }
+        } else this.restoreWorkbench();
+      }
+      this.notify();
+    });
+    return tab;
   }
+
+  private activateTab(tab: BrowserTab): void {
+    if (this.activeTabId === tab.id) return;
+    const previous = this.win && !this.win.isDestroyed() ? this.win : undefined;
+    const visible = previous?.isVisible() ?? Boolean(this.docked);
+    const bounds = previous?.getBounds();
+    const parent = previous?.getParentWindow();
+    this.activeTabId = tab.id;
+    this.win = tab.window;
+    this.snapshotIndex++;
+    this.refRegistry.clear();
+    previous?.hide();
+    if (bounds) tab.window.setBounds(bounds);
+    if (parent && parent !== tab.window && !parent.isDestroyed()) tab.window.setParentWindow(parent);
+    if (visible) tab.window.showInactive();
+    this.notify();
+  }
+
+  async newTab(url?: string): Promise<string> {
+    if (this.tabs.size >= TAB_LIMIT) throw new Error('受控浏览器标签页数量已达上限。');
+    const address = url ? httpUrl(url) : 'about:blank';
+    this.disconnectExternalBrowser();
+    const tab = this.registerTab(new BrowserWindow(this.windowOptions()));
+    this.activateTab(tab);
+    await tab.window.loadURL(address);
+    return tab.id;
+  }
+
+  switchTab(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.window.isDestroyed()) throw new Error('这个标签页已关闭。');
+    this.disconnectExternalBrowser();
+    this.activateTab(tab);
+  }
+
+  closeTab(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.window.isDestroyed()) throw new Error('这个标签页已关闭。');
+    const wasVisible = tabId === this.activeTabId && tab.window.isVisible();
+    const bounds = wasVisible ? tab.window.getBounds() : undefined;
+    // Select the opener before destroying an active popup so the browser stays visible.
+    if (tabId === this.activeTabId) {
+      const fallback = (tab.openerId ? this.tabs.get(tab.openerId) : undefined) ??
+        [...this.tabs.values()].filter((candidate) => candidate.id !== tabId).at(-1);
+      if (fallback) this.activateTab(fallback);
+    }
+    tab.window.destroy();
+    if (wasVisible && bounds && this.win && !this.win.isDestroyed()) {
+      this.win.setBounds(bounds);
+      this.win.showInactive();
+    }
+  }
+
+  private get downloadHistoryPath(): string {
+    return path.join(app.getPath('userData'), 'petpilot-browser-downloads.json');
+  }
+
+  listDownloads(): BrowserDownload[] {
+    if (!this.downloadsLoaded) {
+      this.downloadsLoaded = true;
+      try {
+        const stored: BrowserDownload[] = JSON.parse(fs.readFileSync(this.downloadHistoryPath, 'utf8'));
+        for (const item of stored.slice(0, DOWNLOAD_HISTORY_LIMIT).reverse()) {
+          if (item && typeof item.id === 'string' && item.state !== 'progressing') this.downloads.set(item.id, item);
+        }
+      } catch {}
+    }
+    return [...this.downloads.values()].reverse().slice(0, DOWNLOAD_HISTORY_LIMIT);
+  }
+
+  getCompletedDownload(id: string): BrowserDownload | undefined {
+    this.listDownloads();
+    const item = this.downloads.get(id);
+    if (item?.state !== 'completed' || !item.filePath) return;
+    try {
+      const stat = fs.statSync(item.filePath);
+      if (stat.isFile() && stat.size === item.receivedBytes &&
+        (item.modifiedAt === undefined || stat.mtimeMs === item.modifiedAt)) return item;
+    } catch {}
+  }
+
+  async waitForDownload(id: string, timeout: number, signal: AbortSignal): Promise<BrowserDownload | undefined> {
+    this.listDownloads();
+    const deadline = Date.now() + Math.max(100, Math.min(timeout, 60000));
+    while (true) {
+      signal.throwIfAborted();
+      const item = this.downloads.get(id);
+      if (item?.state !== 'progressing') {
+        return item?.state === 'completed' ? this.getCompletedDownload(id) : item;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return item;
+      await delay(Math.min(150, remaining), undefined, { signal });
+    }
+  }
+
+  private onDownload = (_event: Electron.Event, item: DownloadItem, contents: WebContents) => {
+    const tab = [...this.tabs.values()].find((candidate) => candidate.window.webContents === contents);
+    if (!tab) return;
+    const fileName = path.win32.basename(item.getFilename()).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '') || 'download';
+    const id = crypto.randomUUID();
+    const record: BrowserDownload = { id, tabId: tab.id, fileName, state: 'progressing', totalBytes: item.getTotalBytes(), receivedBytes: 0 };
+    const history = this.listDownloads();
+    for (const prior of history.slice(DOWNLOAD_HISTORY_LIMIT - 1)) {
+      if (prior.state !== 'progressing') this.downloads.delete(prior.id);
+    }
+    this.downloads.set(id, record);
+    const update = () => {
+      record.receivedBytes = item.getReceivedBytes();
+      record.totalBytes = item.getTotalBytes();
+      this.notify();
+    };
+    try {
+      const folder = path.join(app.getPath('downloads'), 'PetPilot');
+      fs.mkdirSync(folder, { recursive: true });
+      const destination = fs.mkdtempSync(path.join(folder, 'download-'));
+      const savePath = path.join(destination, fileName);
+      item.setSavePath(savePath);
+      item.on('updated', update);
+      item.once('done', (_done, state) => {
+        record.state = state;
+        if (state === 'completed') {
+          record.filePath = savePath;
+          try { record.modifiedAt = fs.statSync(savePath).mtimeMs; } catch {}
+        }
+        update();
+        try {
+          const target = this.downloadHistoryPath;
+          const final = this.listDownloads().filter((entry) => entry.state !== 'progressing');
+          fs.writeFileSync(target + '.tmp', JSON.stringify(final), { mode: 0o600 });
+          fs.renameSync(target + '.tmp', target);
+        } catch (error) {
+          console.warn('无法保存下载记录', (error as Error).message);
+        }
+      });
+      this.notify();
+    } catch {
+      record.state = 'interrupted';
+      item.cancel();
+      this.notify();
+    }
+  };
 
   private restoreWorkbench(): void {
     const docked = this.docked;
@@ -689,7 +903,7 @@ export class SemanticBrowserEngine {
 
     if (!win.isVisible()) win.showInactive();
     else if (this.layout === 'popup') win.moveTop();
-    if (!win.webContents.getURL() && !win.webContents.isLoading() && !this.failedUrl) {
+    if (!win.webContents.getURL() && !win.webContents.isLoading() && !this.getState().error) {
       void this.loadPage(defaultUrl).catch(() => {});
     }
     this.notify();
@@ -705,6 +919,15 @@ export class SemanticBrowserEngine {
       await this.loadPage(command.url);
       return;
     }
+    if (command.action === 'new_tab') { await this.newTab(command.url); return; }
+    if (command.action === 'switch_tab') { this.switchTab(command.tabId); return; }
+    if (command.action === 'close_tab') { this.closeTab(command.tabId); return; }
+    if (command.action === 'reveal_download') {
+      const item = this.getCompletedDownload(command.downloadId);
+      if (!item?.filePath) throw new Error('下载未完成或文件已移动。');
+      shell.showItemInFolder(item.filePath);
+      return;
+    }
     const win = this.win;
     if (!win || win.isDestroyed()) return;
     const history = win.webContents.navigationHistory;
@@ -716,7 +939,7 @@ export class SemanticBrowserEngine {
         if (history.canGoForward()) history.goForward();
         break;
       case 'reload':
-        if (this.failedUrl) await this.loadPage(this.failedUrl);
+        if (this.getState().error) await this.loadPage(this.getState().url);
         else win.webContents.reload();
         break;
       case 'close':
@@ -762,7 +985,7 @@ export class SemanticBrowserEngine {
     try {
       await this.ensureWindow().loadURL(url);
     } catch {
-      throw new Error(this.pageError || '网页导航未完成，请重试。');
+      throw new Error(this.getState().error || '网页导航未完成，请重试。');
     }
   }
 
@@ -974,7 +1197,7 @@ export class SemanticBrowserEngine {
     if (target.isExternalCdp) {
       return this.evalExternalJs(jsBody);
     }
-    if (!target.frame || target.frame.isDestroyed()) {
+    if (!target.frame || target.frame.isDestroyed() || !this.win?.webContents.mainFrame.framesInSubtree.includes(target.frame)) {
       return null;
     }
     return target.frame.executeJavaScript(jsBody);
@@ -1040,7 +1263,7 @@ export class SemanticBrowserEngine {
           return {};
         })();
       `);
-      if (!result) return finish('unknown', '操作期间目标发生变化，请先核对结果。');
+      if (!result) return finish('blocked', '当前标签页中的目标已经变化，请先重新定位。');
       if (result.blocked) return finish('blocked', result.blocked);
       if (result.unknown) return finish('unknown', '所填内容未核实，请重新观察。');
       if (action.type === 'click') return finish('dispatched', '已发出点击，请核对页面反馈。');
@@ -1275,11 +1498,15 @@ export class SemanticBrowserEngine {
 
   destroy(): void {
     this.disconnectExternalBrowser();
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.removeAllListeners('close');
-      this.win.removeAllListeners('hide');
-      this.win.destroy();
-    }
+    this.downloadSession?.removeListener('will-download', this.onDownload);
+    this.downloadSession = undefined;
+    const tabs = [...this.tabs.values()];
+    this.tabs.clear();
+    this.activeTabId = undefined;
     this.win = null;
+    for (const tab of tabs) {
+      if (!tab.window.isDestroyed()) tab.window.destroy();
+    }
+    this.restoreWorkbench();
   }
 }

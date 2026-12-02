@@ -26,7 +26,7 @@ import { OSDriver } from './drivers/osDriver';
 import { SoMAnnotator } from './drivers/somAnnotator';
 import { FEATURED_MCP_CATALOG, PluginManager } from './plugins/pluginManager';
 import { LocalKnowledgeBase } from './rag/localKnowledgeBase';
-import { exportMarkdownDocument, isDocumentFormat } from './export/documentExporter';
+import { exportMarkdownDocument, isDocumentFormat, type OfficeDocumentFormat } from './export/documentExporter';
 import { savePastedImage } from './store/imageAttachments';
 import { AppStore } from './store/appStore';
 import { AppUpdaterManager } from './updater/autoUpdater';
@@ -695,6 +695,16 @@ function registerIPC(): void {
     return { ok: true };
   });
 
+  ipcMain.handle('pilot:resume-task', (_e, data: { sessionId: string; assistantMessageId: string }) => {
+    if (orchestrator.isBusy() || demoRecorder.isBusy()) return { ok: false, error: '已有任务或录制正在进行。' };
+    try {
+      void orchestrator.resumeTask(data.sessionId, data.assistantMessageId).catch((error) => console.error('Resume task:', error.message));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  });
+
   ipcMain.handle('pilot:stop-run', () => {
     stopCurrentExecution();
     return true;
@@ -906,7 +916,7 @@ function registerIPC(): void {
   // Export Assistant Reply to Official Word (.docx), PDF (.pdf), or Excel (.csv)
   ipcMain.handle(
     'pilot:export-document',
-    async (_e, params: { title: string; markdown: string; format: 'docx' | 'pdf' | 'csv' }) => {
+    async (_e, params: { title: string; markdown: string; format: OfficeDocumentFormat }) => {
       const fmt = params?.format;
       if (!isDocumentFormat(fmt)) return { ok: false, error: '不支持的文档格式。' };
       const safeTitle =

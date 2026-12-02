@@ -3,6 +3,8 @@ import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Marked, Renderer } from 'marked';
+import { homedir } from 'node:os';
+import { writePresentation } from './presentationExporter';
 
 function escapeXml(s: string): string {
   return s
@@ -236,19 +238,33 @@ function extractCsvFromMarkdown(markdown: string): string {
   return `\uFEFF${csvBody}`;
 }
 
-export function isDocumentFormat(value: unknown): value is 'docx' | 'pdf' | 'csv' {
-  return value === 'docx' || value === 'pdf' || value === 'csv';
+export type OfficeDocumentFormat = 'docx' | 'pdf' | 'csv' | 'pptx';
+
+export function resolveOfficeOutputPath(input: unknown, format: OfficeDocumentFormat, cwd: string): string {
+  const raw = String(input || `report.${format}`).replace(/^~(?=$|[\\/])/, homedir());
+  const filePath = path.resolve(cwd, raw);
+  return format === 'pptx' && !filePath.toLowerCase().endsWith('.pptx') ? filePath + '.pptx' : filePath;
+}
+
+export function isDocumentFormat(value: unknown): value is OfficeDocumentFormat {
+  return value === 'docx' || value === 'pdf' || value === 'csv' || value === 'pptx';
 }
 
 export async function exportMarkdownDocument(params: {
   markdown: string;
   title: string;
-  format: 'docx' | 'pdf' | 'csv';
+  format: OfficeDocumentFormat;
+  subtitle?: string;
+  slides?: unknown;
   outputPath: string;
 }): Promise<{ ok: boolean; filePath: string; error?: string }> {
-  const outPath = path.resolve(params.outputPath);
+  const outPath = resolveOfficeOutputPath(params.outputPath, params.format, process.cwd());
   try {
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    if (params.format === 'pptx') {
+      await writePresentation({ ...params, outputPath: outPath });
+      return { ok: true, filePath: outPath };
+    }
     if (params.format === 'csv') {
       const csv = extractCsvFromMarkdown(params.markdown);
       fs.writeFileSync(outPath, csv, 'utf-8');

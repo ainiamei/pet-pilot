@@ -12,10 +12,12 @@ import {
   PetPresenceState,
   PlanStep,
   TokenUsage,
+  TaskCheckpoint,
   ToolCallEntry
 } from '../../shared/types';
 import { SemanticBrowserEngine } from '../drivers/browserEngine';
 import { OSDriver } from '../drivers/osDriver';
+import { resolveOfficeOutputPath } from '../export/documentExporter';
 import { SoMAnnotator } from '../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../drivers/statefulShell';
 import { PluginManager } from '../plugins/pluginManager';
@@ -56,7 +58,22 @@ function changesExternalState(name: string, args: Record<string, unknown>): bool
       'batch_actions'
     ].includes(String(args.action));
   }
-  return ['run_shell', 'os_script', 'execute_gui_macro', 'write_file', 'edit_file', 'export_office_document'].includes(name);
+  return ['run_shell', 'os_script', 'execute_gui_macro', 'run_app_skill', 'write_file', 'edit_file', 'export_office_document'].includes(name);
+}
+
+type TaskRequest = {
+  sessionId?: string;
+  prompt: string;
+  attachments?: string[];
+  mode?: ExecutionMode;
+};
+
+function isResumeObservation(name: string, args: Record<string, unknown>): boolean {
+  const action = String(args.action ?? '');
+  return (name === 'browser_control' && ['snapshot', 'wait_for', 'wait_for_text', 'list_tabs', 'list_downloads', 'wait_for_download'].includes(action)) ||
+    (name === 'desktop_app_control' && ['inspect_tree', 'list_apps'].includes(action)) ||
+    (name === 'visual_screen_fallback' && action === 'screenshot') ||
+    ['read_file', 'list_files', 'grep_search'].includes(name);
 }
 
 function accumulateUsage<T extends TokenUsage>(previous: T | undefined, next: TokenUsage): T {
@@ -271,7 +288,7 @@ export class AgentOrchestrator {
 
   private phaseForTool(toolName: string): AgentPhase {
     if (toolName === 'browser_control') return 'browsing';
-    if (toolName === 'desktop_app_control' || toolName === 'visual_screen_fallback' || toolName === 'os_script') {
+    if (toolName === 'desktop_app_control' || toolName === 'visual_screen_fallback' || toolName === 'os_script' || toolName === 'run_app_skill') {
       return 'computer_use';
     }
     if (toolName === 'update_plan' || toolName === 'set_task_checks') return 'planning';
@@ -302,12 +319,21 @@ export class AgentOrchestrator {
     return result;
   }
 
-  async sendMessage(params: {
-    sessionId?: string;
-    prompt: string;
-    attachments?: string[];
-    mode?: ExecutionMode;
-  }): Promise<AgentSession> {
+  sendMessage(params: TaskRequest): Promise<AgentSession> {
+    return this.runTurn(params);
+  }
+
+  resumeTask(sessionId: string, assistantMessageId: string): Promise<AgentSession> {
+    const session = this.store.getSession(sessionId);
+    const checkpoint = session?.checkpoint;
+    const original = session?.messages.find((message) => message.id === checkpoint?.userMessageId);
+    if (!checkpoint || checkpoint.assistantMessageId !== assistantMessageId || !original) {
+      throw new Error('这个任务检查点已经失效。');
+    }
+    return this.runTurn({ sessionId, prompt: '继续原任务，先核对当前状态。', mode: original.executionMode }, checkpoint);
+  }
+
+  private async runTurn(params: TaskRequest, resume?: TaskCheckpoint): Promise<AgentSession> {
     if (this.isBusy()) throw new Error('已有任务正在执行。');
 
     const settings = this.store.getSettings();
@@ -320,7 +346,10 @@ export class AgentOrchestrator {
     }
     if (!session.currentCwd) session.currentCwd = session.workspaceDir;
     if (!session.terminalLogs) session.terminalLogs = [];
-    session.plan = [];
+    if (!resume) {
+      session.plan = [];
+      delete session.checkpoint;
+    }
 
     const userMsg: ChatMessage = {
       id: randomUUID(),
@@ -341,6 +370,30 @@ export class AgentOrchestrator {
       toolCalls: []
     };
     session.messages.push(assistantMsg);
+    const original = resume ? session.messages.find((message) => message.id === resume.userMessageId)! : userMsg;
+    const checkpoint: TaskCheckpoint = {
+      userMessageId: original.id,
+      assistantMessageId: assistantMsg.id,
+      checks: resume?.checks ?? [],
+      actionAttempted: resume?.actionAttempted ?? false,
+      browserTabId: resume?.browserTabId,
+      recentActions: [...(resume?.recentActions ?? [])]
+    };
+    const saveCheckpoint = (reason?: string, browserUrl?: string, nextStep?: string) => {
+      checkpoint.reason = reason;
+      if (browserUrl) {
+        checkpoint.browserUrl = browserUrl;
+        checkpoint.browserTabId = this.browserEngine.isUsingExternalCdp() ? undefined : this.browserEngine.getState().activeTabId;
+      }
+      if (nextStep) checkpoint.nextStep = nextStep;
+      session!.checkpoint = checkpoint;
+      this.store.upsertSession(session!);
+    };
+    if (resume) {
+      checkpoint.browserUrl = resume.browserUrl;
+      saveCheckpoint(resume.reason, undefined, resume.nextStep);
+    }
+
     this.store.upsertSession(session);
     this.onSessionUpdate(session);
 
@@ -366,8 +419,15 @@ export class AgentOrchestrator {
     this.onPresenceChange({ phase: 'planning', statusText: '正在准备上下文…', sessionId: session.id });
     try {
       const mode = params.mode || 'auto';
-      let taskChecks: Awaited<ReturnType<typeof configureTaskChecks>> = [];
-      let actionAttempted = false;
+      let taskChecks = checkpoint.checks;
+      let actionAttempted = checkpoint.actionAttempted;
+      let mustObserve = Boolean(resume);
+      if (resume?.browserTabId && !this.browserEngine.isUsingExternalCdp()) {
+        const state = this.browserEngine.getState();
+        const target = state.tabs?.find((tab) => tab.id === resume.browserTabId);
+        const active = state.tabs?.find((tab) => tab.id === state.activeTabId);
+        if (target && active?.openerId !== target.id) this.browserEngine.switchTab(target.id);
+      }
       const browserProgress = new BrowserProgress();
       const baseTools =
         mode === 'safe_code'
@@ -375,7 +435,7 @@ export class AgentOrchestrator {
               (t) =>
                 t.function.name !== 'desktop_app_control' &&
                 t.function.name !== 'visual_screen_fallback' &&
-                t.function.name !== 'os_script'
+                t.function.name !== 'os_script' && t.function.name !== 'run_app_skill'
             )
           : BUILTIN_TOOL_SPECS;
       const dynamicPluginTools = this.pluginManager.getDynamicToolSpecs();
@@ -385,7 +445,7 @@ export class AgentOrchestrator {
         process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
 
       const matchedSkillPrompt = matchRelevantAppSkills(
-        params.prompt,
+        original.content,
         settings.customSkills || []
       );
 
@@ -434,6 +494,10 @@ export class AgentOrchestrator {
       const sysPrompt = [
         `你是「PetPilot 灵爪超级个人助手」（v3 零漂移混合语义 Computer Use 架构），同时是桌面右下角的具身桌面宠物伙伴。`,
         `当前操作系统：${platformName}，当前会话工作目录：${session.currentCwd}。`,
+        '浏览器打开新标签页或登录弹窗时，用 list_tabs 确认标签页与来源，切换后重新 snapshot。下载后用 list_downloads 与 wait_for_download 获取实际路径，再读写文件。仅需验收下载时，可在获得下载 ID 后登记 browser_download。',
+        '用户要写 PPT、汇报或幻灯片时，先梳理受众、主线和要点，再调用 export_office_document(format=pptx)。建议提供每页标题、要点和需要的演讲者备注，输出可编辑文件路径。',
+        '打开微信、飞书或钉钉的会话时，优先使用 run_app_skill。工具返回受阻时暂停交由用户确认，避免打开首条匹配或向未核对对象发送内容。',
+        '遇到登录、验证码、权限弹窗或需要用户选择的歧义目标，调用 request_user_takeover 交给用户处理。不要请求用户在聊天中输入秘密。',
         '凡是要求实际改变状态或交付文件的任务，先用 set_task_checks 登记可核验结果（支持 file_output 文件验收、page_text / input_value 网页验收、以及 desktop_text / window_title 原生桌面控件或端侧 OCR 文字验收）。普通问答无需登记。若遇到阻碍，应如实说明和保留未完成步骤。',
         '动作受阻或画面无变化时立即改变策略：慢页面用 wait_for_text；编号过期用最新快照；自绘软件优先用 @ocr 锚点或 click_mark(#编号)；切勿对同一失效坐标重复盲点。',
         `【重要：严禁盲目靠截图猜坐标！必须严格遵循以下 4 级高可靠 Computer Use 控制铁律】：`,
@@ -473,6 +537,23 @@ export class AgentOrchestrator {
       }
 
       const apiMessages: Record<string, any>[] = [{ role: 'system', content: sysPrompt }];
+      if (resume) {
+        apiMessages.push({ role: 'system', content: [
+          '当前是恢复一个已暂停的任务。先调用只读工具观察实际状态，再执行。不要重放已经发出的操作；先核对回执或文件。已有验收条件继续生效。',
+          '检查点资料如下，已报告的动作仍以实际状态为准。',
+          JSON.stringify({
+            reason: resume.reason,
+            browserUrl: resume.browserUrl,
+            browserTabId: resume.browserTabId,
+            nextStep: resume.nextStep,
+            plan: session.plan,
+            recentActions: resume.recentActions
+          })
+        ].join('\n') });
+        if (session.compactedThroughMessageId && !this.getActiveHistory(session).includes(original)) {
+          apiMessages.push({ role: 'user', content: original.content });
+        }
+      }
       if (session.rollingSummary) {
         apiMessages.push({ role: 'user', content: `早期会话摘要（上下文资料）：
 ${session.rollingSummary}` });
@@ -591,6 +672,8 @@ ${message.attachmentDescription}` : '';
             needs_verification: results.length ? '任务结果尚未通过验收' : '本次操作缺少可核验的完成条件',
             partially_completed: `部分完成，已通过 ${passed}/${results.length} 项结果验收`
           }[status];
+          if (status === 'completed' || status === 'answered') delete session.checkpoint;
+          else if (session.checkpoint) saveCheckpoint(statusText, this.browserEngine.getActiveTaskUrl());
           if (verify) {
             assistantMsg.content += `\n\n${statusText}。`;
           }
@@ -608,6 +691,23 @@ ${message.attachmentDescription}` : '';
               if (!this.activeAbort) this.onPresenceChange({ phase: 'idle', statusText: '' });
             }, 5000);
           }
+          break;
+        }
+
+        const takeover = streamRes.toolCalls.find((call) => call.name === 'request_user_takeover');
+        if (takeover) {
+          let args: Record<string, unknown>;
+          try { args = JSON.parse(takeover.argumentsJson || '{}') || {}; } catch { args = {}; }
+          const reason = typeof args.reason === 'string' ? args.reason.trim().slice(0, 500) : '';
+          const nextStep = typeof args.nextStep === 'string' ? args.nextStep.trim().slice(0, 250) : '';
+          const detail = reason || '请检查当前界面并处理阻碍，然后继续任务。';
+          const url = args.surface === 'browser' ? this.browserEngine.getActiveTaskUrl() : '';
+          saveCheckpoint(detail, url, nextStep);
+          assistantMsg.runStatus = 'awaiting_user';
+          assistantMsg.content += `\n\n${detail}`;
+          this.onPresenceChange({ phase: 'awaiting_user', statusText: '等待你接管', plan: session.plan, sessionId: session.id });
+          if (url && !this.browserEngine.isUsingExternalCdp()) this.browserEngine.showInteractiveWindow(this.getWorkbenchWindow());
+          this.onPetSpeak('任务已暂停，等待你接管。');
           break;
         }
 
@@ -721,15 +821,35 @@ ${message.attachmentDescription}` : '';
           });
 
           const startTs = Date.now();
+          const dynamicTool = this.pluginManager.isDynamicPluginTool(tc.name);
+          const mutating = changesExternalState(tc.name, parsedArgs) || dynamicTool;
+          let recorded: TaskCheckpoint['recentActions'][number] | undefined;
           try {
+            abortController.signal.throwIfAborted();
+            if (mutating && mustObserve) throw new Error('恢复任务后请先观察实际界面或文件状态。');
+            if (tc.name === 'export_office_document' && parsedArgs.format === 'pptx' && !taskChecks.length) {
+              const cwd = session.currentCwd || session.workspaceDir;
+              const output = resolveOfficeOutputPath(parsedArgs.outputPath, 'pptx', cwd);
+              taskChecks = await configureTaskChecks([{ type: 'file_output', path: output }], cwd);
+              checkpoint.checks = taskChecks;
+            }
+            if (mutating) {
+              actionAttempted = true;
+              checkpoint.actionAttempted = true;
+              recorded = { tool: tc.name, action: typeof parsedArgs.action === 'string' ? parsedArgs.action : undefined, status: 'pending' };
+              checkpoint.recentActions = [...checkpoint.recentActions, recorded].slice(-8);
+              saveCheckpoint(undefined, tc.name === 'browser_control' ? this.browserEngine.getActiveTaskUrl() : undefined);
+            }
             if (tc.name === 'set_task_checks') {
               if (taskChecks.length) throw new Error('本轮任务的验收条件已经登记。');
               taskChecks = await configureTaskChecks(parsedArgs.checks, session.currentCwd || session.workspaceDir);
+              checkpoint.checks = taskChecks;
+              saveCheckpoint(undefined, this.browserEngine.getActiveTaskUrl());
               callEntry.status = 'done';
               callEntry.durationMs = Date.now() - startTs;
               callEntry.result = `已登记 ${taskChecks.length} 项验收条件。结束时将重新读取实际结果。`;
               apiMessages.push({ role: 'tool', tool_call_id: tc.id, content: callEntry.result });
-            } else if (this.pluginManager.isDynamicPluginTool(tc.name)) {
+            } else if (dynamicTool) {
               const pluginText = await this.pluginManager.executeDynamicTool(
                 tc.name,
                 parsedArgs,
@@ -744,7 +864,6 @@ ${message.attachmentDescription}` : '';
                 content: pluginText
               });
             } else {
-              actionAttempted ||= changesExternalState(tc.name, parsedArgs);
               if (tc.name === 'visual_screen_fallback') this.isExecutingPhysicalMouse = true;
 
               const out = await this.modelRouter.withUsageListener((usage) => {
@@ -819,6 +938,7 @@ ${message.attachmentDescription}` : '';
               callEntry.status = out.outcome === 'blocked' ? 'error' : 'done';
               callEntry.durationMs = Date.now() - startTs;
               callEntry.result = out.text;
+              if (isResumeObservation(tc.name, parsedArgs) && out.outcome !== 'blocked') mustObserve = false;
               callEntry.screenshotDataUrl = out.screenshotDataUrl;
               callEntry.targetPoint = out.targetPoint;
 
@@ -843,6 +963,7 @@ ${message.attachmentDescription}` : '';
               content: callEntry.result
             });
           } finally {
+            if (recorded) recorded.status = !abortController.signal.aborted && callEntry.status === 'done' ? 'reported' : 'unconfirmed';
             this.isExecutingPhysicalMouse = false;
             this.store.upsertSession(session);
             this.onSessionUpdate(session);
@@ -900,6 +1021,10 @@ ${message.attachmentDescription}` : '';
       }
       this.store.upsertSession(session);
       this.onSessionUpdate(session);
+      if (session.checkpoint && (assistantMsg.runStatus === 'failed' || assistantMsg.runStatus === 'stopped')) {
+        saveCheckpoint(assistantMsg.runStatus === 'stopped' ? '任务已停止。继续前请重新核对实际状态。' :
+          '任务执行中断。继续前请核对已经发出的动作。', this.browserEngine.getActiveTaskUrl());
+      }
       if (this.activeAbort === abortController) {
         this.activeAbort = null;
         this.activeSessionId = undefined;
