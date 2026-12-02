@@ -114,6 +114,50 @@ test('1. new readable output passes, a mixed result stays partial', async ({ bro
   assert.equal(status(await partial.run()), 'partially_completed');
 });
 
+test('1. a generated text file is checked even when its expected content is registered after writing', async ({ browser }) => {
+  const output = (name, expected) => ({ ...file(name), expected });
+  const correct = orchestrate(browser, [write('late-output.txt', '41'), checks(output('late-output.txt', '41')), '已生成']);
+  assert.equal(status(await correct.run()), 'completed');
+
+  const incorrect = orchestrate(browser, [write('wrong-output.txt', '42'), checks(output('wrong-output.txt', '41')), '已生成']);
+  assert.equal(status(await incorrect.run()), 'needs_verification');
+
+  const replaced = orchestrate(browser, [checks(file('replaced-output.txt')), write('replaced-output.txt', '41'), () => {
+    fs.writeFileSync(path.join(scratch, 'replaced-output.txt'), '42');
+    return '已生成';
+  }]);
+  assert.equal(status(await replaced.run()), 'needs_verification');
+});
+
+test('1. source table aggregation writes exact decimal results and refuses invalid rows', async ({ browser }) => {
+  fs.writeFileSync(path.join(scratch, 'source-table.csv'), '\uFEFFperiod,net\r\n"North, West",0.1\r\n"line\nbreak",0.2\r\nEast,-0.04\r\nEmpty,\r\n');
+  const aggregate = (outputPath, column = 'net') => [['table_aggregate', { path: 'source-table.csv', operation: 'sum', column, outputPath }]];
+  const good = orchestrate(browser, [aggregate('table-sum.txt'), '已交付']);
+  const result = await good.run();
+  assert.equal(status(result), 'completed');
+  assert.equal(fs.readFileSync(path.join(scratch, 'table-sum.txt'), 'utf8'), '0.26');
+  assert.deepEqual(result.messages.at(-1).artifacts, [path.join(scratch, 'table-sum.txt')]);
+
+  const wrong = orchestrate(browser, [aggregate('table-altered.txt'), () => {
+    fs.writeFileSync(path.join(scratch, 'table-altered.txt'), '0.29');
+    return '已交付';
+  }]);
+  assert.equal(status(await wrong.run()), 'needs_verification');
+
+  fs.appendFileSync(path.join(scratch, 'source-table.csv'), 'Invalid,not-a-number\n');
+  const bad = orchestrate(browser, [aggregate('table-invalid.txt'), '已交付']);
+  assert.equal(status(await bad.run()), 'needs_verification');
+  assert.equal(fs.existsSync(path.join(scratch, 'table-invalid.txt')), false);
+
+  fs.writeFileSync(path.join(scratch, 'bounds.tsv'), 'label\tnet\nneg\t-1.5e2\nsmall\t.01\nmax\t1.23\nempty\t\n');
+  const bounds = orchestrate(browser, [
+    ['min', 'max', 'count'].map((operation) => ['table_aggregate', { path: 'bounds.tsv', column: 'net', operation }]),
+    '已计算'
+  ]);
+  const boundsResult = await bounds.run('auto');
+  assert.deepEqual(boundsResult.messages.at(-1).toolCalls.map((call) => JSON.parse(call.result).value), ['-150', '1.23', '3']);
+});
+
 test('1. actual DOM verification requires URL, a visible receipt and an exact field value', async ({ browser, origin }) => {
   const url = origin + '/form';
   await browser.navigate(url);
@@ -318,8 +362,9 @@ test('4. downloaded files are verified by ID, isolated per download, and survive
   const sourceTab = browser.getState().activeTabId;
   const ids = [];
   for (let n = 0; n < 2; n++) {
-    await browser.clickRef(findRef(await browser.snapshot(), 'Download fixture CSV'));
-    const item = await until(() => browser.listDownloads().find((entry) => !ids.includes(entry.id) && entry.tabId === sourceTab), 'Download not tracked');
+    const { download: item } = await browser.clickRef(findRef(await browser.snapshot(), 'Download fixture CSV'));
+    assert.ok(item && !ids.includes(item.id));
+    assert.equal(item.tabId, sourceTab);
     const done = await browser.waitForDownload(item.id, 8000, new AbortController().signal);
     assert.equal(done.state, 'completed');
     assert.equal(fs.readFileSync(done.filePath, 'utf8'), 'id,amount\n7,18\n');
@@ -452,17 +497,10 @@ test('7. handoff, browser download and local processing complete as one verified
       return [['browser_control', { action: 'navigate', url: origin + '/export' }]];
     },
     (messages) => [['browser_control', { action: 'click_ref', ref: findRef({ elementsText: messages.at(-1).content }, 'Download fixture CSV') }]],
-    async () => {
-      await until(() => browser.listDownloads().some((item) => !priorDownloads.has(item.id)), 'Agent download not observed');
-      return [['browser_control', { action: 'list_downloads' }]];
-    },
     (messages) => {
-      const download = JSON.parse(messages.at(-1).content).find((item) => !priorDownloads.has(item.id));
-      assert.ok(download);
-      return [['browser_control', { action: 'wait_for_download', downloadId: download.id }]];
-    },
-    (messages) => {
-      const item = JSON.parse(messages.at(-1).content);
+      const click = messages.at(-1).content;
+      const item = browser.listProfileDownloads().find((entry) => !priorDownloads.has(entry.id));
+      assert.ok(item && click.includes(item.id) && click.includes(item.filePath));
       assert.equal(item.state, 'completed');
       return [['read_file', { path: item.filePath }]];
     },
@@ -1162,6 +1200,61 @@ test('16. a batch can refresh a second HTML control only on the same tab', async
   assert.equal(browser.rebindRef(old, source), undefined);
   assert.notEqual(anchors.tab, another);
   browser.closeTab(another);
+});
+
+test('16. field values and option labels are verified independently of visible receipts', async ({ browser, origin }) => {
+  const url = origin + '/batch-fields';
+  const update = [
+    ['browser_control', { action: 'select_ref', label: '频率', option: '每周' }],
+    ['browser_control', { action: 'fill_ref', label: '内部备注', text: '仅测试续接' }]
+  ];
+  const declarations = checks({ type: 'page_text', expected: '每周' }, { type: 'page_text', expected: '内部备注：仅测试续接' });
+
+  await browser.navigate(url);
+  const good = orchestrate(browser, [update, declarations, '已更新']);
+  assert.equal(status(await good.run()), 'completed');
+  assert.equal(await browser.verifyCheck({ type: 'input_value', url, label: '频率', expected: '每周' }), true);
+  assert.equal(await browser.verifyCheck({ type: 'page_text', url, expected: '仅测试续接' }), false);
+
+  await browser.navigate(url);
+  const recovered = orchestrate(browser, [
+    [['browser_control', { action: 'fill_ref', label: '频率', text: '每周' }]], update, '已更新'
+  ]);
+  const session = await recovered.run();
+  assert.equal(session.messages.at(-1).toolCalls[0].status, 'error');
+  assert.equal(status(session), 'completed');
+
+  await browser.navigate(url);
+  const view = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  const changed = orchestrate(browser, [update, declarations, async () => {
+    await view.executeJavaScript('document.querySelector("select").value = "daily"');
+    return '已更新';
+  }]);
+  assert.equal(status(await changed.run()), 'partially_completed');
+});
+
+test('16. an observation-only finish gets one check against the original request', async ({ browser, origin }) => {
+  const url = origin + '/form';
+  const navigate = [['browser_control', { action: 'navigate', url }]];
+  const readonly = orchestrate(browser, [navigate, '显示导出准备完毕。', (messages) => {
+    assert.match(messages.at(-1).content, /执行器验收反馈/);
+    return checks({ type: 'page_text', expected: '导出准备完毕' });
+  }, '已核实导出准备完毕。']);
+  assert.equal(status(await readonly.run()), 'completed');
+
+  const premature = orchestrate(browser, [navigate, '已修改。', (messages) => {
+    assert.match(messages.at(-1).content, /继续执行/);
+    return [['browser_control', { action: 'fill_ref', label: '报告名称', text: '新月份' }]];
+  }, '已核对。']);
+  const result = await premature.run('computer_use', '请把报告名称改成新月份。');
+  assert.equal(status(result), 'completed');
+  assert.doesNotMatch(result.messages.at(-1).content, /已修改。/);
+
+  const unsupported = orchestrate(browser, [navigate, '已修改。', '仍未执行。']);
+  assert.equal(status(await unsupported.run()), 'needs_verification');
+
+  const blocked = orchestrate(browser, [navigate, [['browser_control', { action: 'fill_ref', label: '不存在', text: '无' }]], '已更新']);
+  assert.equal(status(await blocked.run()), 'needs_verification');
 });
 
 test('16. a receipt in another browser identity cannot verify or rebind the task', async ({ browser, origin }) => {

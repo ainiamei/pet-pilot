@@ -96,7 +96,7 @@ const scenarios = [
 
 const browserActions = new Set(['navigate', 'snapshot', 'resolve_ref', 'click_ref', 'fill_ref', 'select_ref',
   'wait_for_text', 'list_tabs', 'switch_tab', 'list_downloads', 'wait_for_download']);
-const tools = new Set(['browser_control', 'read_file', 'write_file', 'set_task_checks', 'update_plan']);
+const tools = new Set(['browser_control', 'read_file', 'write_file', 'table_aggregate', 'set_task_checks', 'update_plan']);
 const showMode = (id) => scenarios.filter((scenario, index) => !id || id.split(',').includes(String(index + 1)));
 const server = createServer(render);
 
@@ -117,6 +117,11 @@ async function runScenario(scenario, browser, origin) {
   const original = orchestrator.modelRouter.streamChatWithTools.bind(orchestrator.modelRouter);
   const deadline = AbortSignal.timeout(limit);
   let turns = 0;
+  let rejectedCall;
+  const reject = (reason, call, args) => {
+    rejectedCall = { reason, tool: call.name, action: args?.action };
+    throw new Error(reason);
+  };
   orchestrator.modelRouter.streamChatWithTools = async (cfg, messages, specs, onDelta, signal, overrideModel, options) => {
     if (++turns > 16) throw new Error('benchmark_turn_limit');
     const subset = specs.filter((tool) => tools.has(tool.function.name)).map((tool) => {
@@ -127,17 +132,18 @@ async function runScenario(scenario, browser, origin) {
     });
     const out = await original(cfg, messages, subset, onDelta, AbortSignal.any([deadline, signal].filter(Boolean)), overrideModel, options);
     for (const call of out.toolCalls) {
-      if (!tools.has(call.name)) throw new Error('benchmark_disallowed_tool');
+      if (!tools.has(call.name)) reject('benchmark_disallowed_tool', call);
       const args = JSON.parse(call.argumentsJson || '{}');
       if (call.name === 'browser_control') {
-        if (!browserActions.has(args.action) || (args.url && new URL(args.url).origin !== origin)) throw new Error('benchmark_disallowed_browser_action');
+        if (!browserActions.has(args.action) || (args.url && new URL(args.url).origin !== origin)) reject('benchmark_disallowed_browser_action', call, args);
       }
-      const paths = [args.path, ...(Array.isArray(args.checks) ? args.checks.map((check) => check?.path) : [])];
-      for (const candidate of paths) {
+      const sourceRoot = ['read_file', 'table_aggregate'].includes(call.name) ? scratch : workspace;
+      const paths = [[args.path, sourceRoot], [args.outputPath, workspace],
+        ...(Array.isArray(args.checks) ? args.checks.map((check) => [check?.path, workspace]) : [])];
+      for (const [candidate, root] of paths) {
         if (typeof candidate !== 'string') continue;
         const file = path.resolve(workspace, candidate);
-        const root = call.name === 'read_file' ? scratch : workspace;
-        if (!file.startsWith(root + path.sep)) throw new Error('benchmark_disallowed_path');
+        if (!file.startsWith(root + path.sep)) reject('benchmark_disallowed_path', call, args);
       }
     }
     return out;
@@ -161,9 +167,11 @@ async function runScenario(scenario, browser, origin) {
     listDownloads: () => browser.listDownloads().filter((item) => !knownDownloads.has(item.id))
   } });
   return { task: scenario.name, passed: Object.values(evidence).every(Boolean), evidence, reportedStatus: reply?.runStatus,
-    assisted: Boolean(reply?.assistedExecution), timedOut: deadline.aborted,
+    assisted: Boolean(reply?.assistedExecution), timedOut: deadline.aborted, rejectedCall,
+    failure: reply?.runStatus === 'failed' ? reply.content?.match(/执行中断：([^\n]+)/)?.[1] : undefined,
     trace: (reply?.toolCalls ?? []).map((call) => ({ tool: call.name, action: call.args?.action, status: call.status,
-      detail: call.status === 'error' ? call.result?.split('\n')[0].slice(0, 160) : undefined })),
+      detail: call.status === 'error' ? call.result?.split('\n')[0].slice(0, 160) : undefined,
+      checks: call.name === 'set_task_checks' ? call.args?.checks : undefined })),
     turns, durationMs: Date.now() - start, tokens: reply?.usage?.totalTokens ?? 0 };
 }
 
@@ -186,7 +194,9 @@ app.whenReady().then(async () => {
   const tests = rows.flatMap((row) => Object.values(row.evidence));
   const summary = { model, attempts: rows.length, completed: rows.filter((row) => row.passed).length,
     criteriaPassed: tests.filter(Boolean).length, criteriaTotal: tests.length,
-    falseCompletions: rows.filter((row) => row.reportedStatus === 'completed' && !row.passed).length, tasks: rows };
+    falseCompletions: rows.filter((row) => row.reportedStatus === 'completed' && !row.passed).length,
+    successfulButUnverified: rows.filter((row) => row.passed && !['completed', 'answered'].includes(row.reportedStatus)).length,
+    tasks: rows };
   console.log(JSON.stringify(summary));
   if (reportFile) fs.writeFileSync(reportFile, JSON.stringify(summary, null, 2));
   app.exit(0);

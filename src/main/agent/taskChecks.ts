@@ -1,21 +1,36 @@
 import { open, stat } from 'node:fs/promises';
 import { constants, type BigIntStats } from 'node:fs';
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import type { SemanticBrowserEngine } from '../drivers/browserEngine';
 import { inspectOfficeFile, officeFormat, validateOfficeFile } from '../office/officeFile';
 import type { OSDriver } from '../drivers/osDriver';
 
-import type { BrowserCheck, BrowserProfile, DesktopCheck, TaskCheck } from '../../shared/types';
+import type { BrowserCheck, BrowserProfile, DesktopCheck, FileOutputCheck, TaskCheck } from '../../shared/types';
 
 function fileVersion(info: BigIntStats): string | null {
   return info.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/') : null;
 }
 
-export async function configureTaskChecks(raw: unknown, cwd: string): Promise<TaskCheck[]> {
+export async function prepareFileOutput(filePath: string, expected?: string): Promise<FileOutputCheck> {
+  const baseline = await stat(filePath, { bigint: true }).then(fileVersion).catch((error) => {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  });
+  const content = expected === undefined ? undefined : fileOutputContent(expected);
+  return { type: 'file_output', path: filePath, baseline, content };
+}
+
+export function fileOutputContent(expected: string): NonNullable<FileOutputCheck['content']> {
+  return { bytes: Buffer.byteLength(expected, 'utf8'), sha256: createHash('sha256').update(expected).digest('hex') };
+}
+
+export async function configureTaskChecks(raw: unknown, cwd: string, browserUrl?: string): Promise<TaskCheck[]> {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 8) throw new Error('请提供 1 至 8 个任务验收条件。');
   const checks: TaskCheck[] = [];
   for (const check of raw) {
     if (!check || typeof check !== 'object') throw new Error('验收条件格式无效。');
+    const checkUrl = check.url == null || check.url === '' ? browserUrl : check.url;
     if (check.type === 'browser_download' && typeof check.downloadId === 'string' &&
       /^[0-9a-f-]{36}$/i.test(check.downloadId)) {
       checks.push({ type: 'browser_download', downloadId: check.downloadId });
@@ -36,21 +51,20 @@ export async function configureTaskChecks(raw: unknown, cwd: string): Promise<Ta
       } else throw new Error('Office 内容验收需要指定工作表和单元格，或页码和段落。');
     } else if (check.type === 'file_output' && typeof check.path === 'string' && check.path.trim()) {
       const filePath = path.resolve(cwd, check.path.trim());
-      const baseline = await stat(filePath, { bigint: true }).then(fileVersion).catch((error) => {
-        if (error?.code === 'ENOENT') return null;
-        throw error;
-      });
-      checks.push({ type: 'file_output', path: filePath, baseline });
+      if (check.expected !== undefined && (typeof check.expected !== 'string' || Buffer.byteLength(check.expected) > 65536)) {
+        throw new Error('文件验收的预期正文需为不超过 64 KB 的文本。');
+      }
+      checks.push(await prepareFileOutput(filePath, check.expected));
     } else if (
       (check.type === 'page_text' || check.type === 'input_value') &&
-      typeof check.url === 'string' &&
+      typeof checkUrl === 'string' && Boolean(checkUrl.trim()) &&
       typeof check.expected === 'string' &&
       check.expected.length <= 2000 &&
       (check.type === 'page_text'
         ? Boolean(check.expected.trim())
         : typeof check.label === 'string' && Boolean(check.label.trim()))
     ) {
-      const url = new URL(check.url);
+      const url = new URL(checkUrl);
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
         throw new Error('只能验收受控浏览器中的 HTTP(S) 页面。');
       }
@@ -76,6 +90,23 @@ export async function configureTaskChecks(raw: unknown, cwd: string): Promise<Ta
     }
   }
   return checks;
+}
+
+export function browserFieldChecks(checks: TaskCheck[], fields: BrowserCheck[]): TaskCheck[] {
+  if (!fields.length) return checks;
+  const normalized = checks.map((check) => {
+    if (check.type !== 'page_text') return check;
+    const matches = fields.filter((field) => field.type === 'input_value' && field.url === check.url &&
+      (field.expected === check.expected || field.displayValue === check.expected));
+    if (matches.length === 1) return matches[0];
+    const labelled = /^([^:：\n]+)\s*[:：]\s*([^\n]*)$/.exec(check.expected.trim());
+    if (labelled && fields.some((field) => field.url === check.url)) {
+      return { type: 'input_value' as const, url: check.url, label: labelled[1].trim(), expected: labelled[2] };
+    }
+    return check;
+  });
+  return [...normalized, ...fields.filter((field) => !normalized.some((check) => check === field ||
+    (check.type === 'input_value' && check.url === field.url && check.label === field.label && check.expected === field.expected)))];
 }
 
 async function verifyDesktopCheck(check: DesktopCheck, osDriver?: OSDriver): Promise<boolean> {
@@ -132,8 +163,16 @@ export async function verifyTaskChecks(
       let handle: Awaited<ReturnType<typeof open>> | undefined;
       try {
         handle = await open(check.path, constants.O_RDONLY | constants.O_NONBLOCK);
-        const version = fileVersion(await handle.stat({ bigint: true }));
+        const info = await handle.stat({ bigint: true });
+        const version = fileVersion(info);
         if (!version || version === check.baseline) return false;
+        if (check.content) {
+          if (info.size === 0n || info.size !== BigInt(check.content.bytes)) return false;
+          const buffer = Buffer.alloc(check.content.bytes);
+          return (await handle.read(buffer, 0, buffer.length, 0)).bytesRead === buffer.length &&
+            createHash('sha256').update(buffer).digest('hex') === check.content.sha256 &&
+            fileVersion(await stat(check.path, { bigint: true })) === version;
+        }
         if (officeFormat(check.path)) {
           await validateOfficeFile(check.path);
           return true;

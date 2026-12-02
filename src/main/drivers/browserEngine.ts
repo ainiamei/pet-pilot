@@ -38,6 +38,7 @@ export interface BrowserActionResult {
   snapshot: BrowserSemanticSnapshot;
   outcome: 'blocked' | 'dispatched' | 'verified' | 'unknown';
   verification?: BrowserCheck;
+  download?: BrowserDownload;
 }
 
 export interface BrowserRefAnchors {
@@ -413,6 +414,7 @@ export class SemanticBrowserEngine {
   private tabs = new Map<string, BrowserTab>();
   private activeTabId?: string;
   private downloads = new Map<string, BrowserDownload>();
+  private downloadSources = new Map<string, string>();
   private downloadsLoaded = false;
   private downloadSessions = new Set<Electron.Session>();
   private profile: BrowserProfile = 'personal';
@@ -859,6 +861,26 @@ export class SemanticBrowserEngine {
     }
   }
 
+  private async linkedDownload(tabId: string, href: string, previous: Set<string>, waitMs: number, signal: AbortSignal) {
+    const source = new URL(href);
+    source.hash = '';
+    const deadline = Date.now() + waitMs;
+    while (true) {
+      signal.throwIfAborted();
+      const matches = this.listProfileDownloads().filter((item) => item.tabId === tabId && !previous.has(item.id) &&
+        this.downloadSources.get(item.id) === source.href);
+      if (matches.length > 1) return;
+      if (matches.length === 1) {
+        const remaining = deadline - Date.now();
+        if (matches[0].state === 'progressing' && remaining <= 0) return { ...matches[0] };
+        return this.waitForDownload(matches[0].id, Math.max(100, remaining), signal);
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      await delay(Math.min(80, remaining), undefined, { signal });
+    }
+  }
+
   private onDownload = (_event: Electron.Event, item: DownloadItem, contents: WebContents) => {
     const tab = [...this.tabs.values()].find((candidate) => candidate.window.webContents === contents);
     if (!tab) return;
@@ -867,7 +889,16 @@ export class SemanticBrowserEngine {
     const record: BrowserDownload = { id, tabId: tab.id, profile: tab.profile, fileName, state: 'progressing', totalBytes: item.getTotalBytes(), receivedBytes: 0 };
     const history = this.listDownloads();
     for (const prior of history.slice(DOWNLOAD_HISTORY_LIMIT - 1)) {
-      if (prior.state !== 'progressing') this.downloads.delete(prior.id);
+      if (prior.state !== 'progressing') {
+        this.downloads.delete(prior.id);
+        this.downloadSources.delete(prior.id);
+      }
+    }
+    const sourceUrl = item.getURLChain()[0] || item.getURL();
+    if (URL.canParse(sourceUrl)) {
+      const source = new URL(sourceUrl);
+      source.hash = '';
+      this.downloadSources.set(id, source.href);
     }
     this.downloads.set(id, record);
     const update = () => {
@@ -1087,12 +1118,20 @@ export class SemanticBrowserEngine {
             }
             if (normalize(strings.join(' ')).includes(normalize(check.expected))) values.push(true);
           } else {
-            for (const el of root.querySelectorAll('input:not([type="password"]), textarea, select')) {
+            for (const el of root.querySelectorAll('input:not([type="password"]), textarea, select, [contenteditable]')) {
               if (!visible(el)) continue;
               const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
                 .map((id) => el.getRootNode().getElementById(id)?.textContent || '').join(' ');
               const labels = [el.getAttribute('aria-label'), labelledBy, el.placeholder, ...[...(el.labels || [])].map((label) => label.textContent)];
-              if (labels.some((label) => label && normalize(label) === normalize(check.label))) values.push(el.value);
+              if (!labels.some((label) => label && normalize(label) === normalize(check.label))) continue;
+              const value = el.isContentEditable ? el.innerText : el.value;
+              const matchingOptions = !check.exactValue && el.tagName === 'SELECT' && !el.multiple
+                ? Array.from(el.options).filter((option) => option.value === check.expected || option.label.trim() === check.expected)
+                : [];
+              const matched = matchingOptions.length
+                ? matchingOptions.length === 1 && matchingOptions[0].selected
+                : value === check.expected;
+              values.push(matched);
             }
           }
         }
@@ -1120,7 +1159,7 @@ export class SemanticBrowserEngine {
       if (this.activeTabId !== activeTab || this.isUsingExternalCdp() || contents.isDestroyed() ||
           contents.getURL() !== check.url || contents.mainFrame !== mainFrame) return false;
     }
-    return check.type === 'page_text' ? matches.includes(true) : matches.length === 1 && matches[0] === check.expected;
+    return check.type === 'page_text' ? matches.includes(true) : matches.length === 1 && matches[0] === true;
   }
 
   private formatSnapshotLine(publicRef: string, fIdx: number, it: any): string {
@@ -1358,14 +1397,14 @@ export class SemanticBrowserEngine {
 
   captureRefAnchors(): BrowserRefAnchors {
     return {
-      tab: this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId,
+      tab: this.getActionTabId(),
       profile: this.profile,
       subjects: new Map([...this.refRegistry].map(([ref, target]) => [ref, target.subject]))
     };
   }
 
   rebindRef(ref: string, anchors: BrowserRefAnchors): string | undefined {
-    const tab = this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId;
+    const tab = this.getActionTabId();
     const subject = anchors.subjects.get(ref);
     if (!subject || !tab || tab !== anchors.tab || this.profile !== anchors.profile) return;
     const matches = [...this.refRegistry].filter(([, target]) => target.subject === subject);
@@ -1374,6 +1413,10 @@ export class SemanticBrowserEngine {
 
   getActionSubject(ref: string): string | undefined {
     return this.refRegistry.get(ref.replace(/^@/, '').trim())?.subject;
+  }
+
+  getActionTabId(): string | undefined {
+    return this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId;
   }
 
   async clickRef(ref: string, signal?: AbortSignal): Promise<BrowserActionResult> {
@@ -1394,11 +1437,13 @@ export class SemanticBrowserEngine {
     const finish = async (outcome: BrowserActionResult['outcome'], message: string, expected?: string) =>
       ({ message, outcome, snapshot: await this.snapshotAfterAction(),
         verification: expected !== undefined && target?.label && url ? {
-          type: 'input_value' as const, label: target.label, expected, url
+          type: 'input_value' as const, label: target.label, expected, url, exactValue: true
         } : undefined });
     if (!target) return finish('blocked', '控件编号已过期，请刷新后重新定位。');
 
     signal?.throwIfAborted();
+    const clickTab = action.type === 'click' && !target.isExternalCdp ? this.activeTabId : undefined;
+    const previousDownloads = clickTab ? new Set(this.listProfileDownloads().map((item) => item.id)) : undefined;
     try {
       const result = await this.runInTarget(target, `
         (() => {
@@ -1409,8 +1454,11 @@ export class SemanticBrowserEngine {
           const blocked = __pilotBlocked(el);
           if (blocked) return { blocked };
           if (action.type === 'click') {
+            const link = el.closest('a[href]');
+            const href = link?.href;
+            const expectDownload = Boolean(link?.hasAttribute('download'));
             el.click();
-            return {};
+            return { href, expectDownload };
           }
           const edit = el.isContentEditable;
           if (!edit && !el.matches('textarea:not([readonly]), input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=button]):not([type=submit]):not([type=reset]):not([type=hidden]):not([readonly])')) {
@@ -1439,10 +1487,17 @@ export class SemanticBrowserEngine {
       if (!result) return finish('blocked', '当前标签页中的目标已经变化，请先重新定位。');
       if (result.blocked) return finish('blocked', result.blocked);
       if (result.unknown) return finish('unknown', '所填内容未核实，请重新观察。');
-      if (action.type === 'click') return finish('dispatched', '已发出点击，请核对页面反馈。');
+      if (action.type === 'click') {
+        const dispatched = await finish('dispatched', '已发出点击，请核对页面反馈。');
+        const download = clickTab && previousDownloads && typeof result.href === 'string' && URL.canParse(result.href)
+          ? await this.linkedDownload(clickTab, result.href, previousDownloads, result.expectDownload ? 1600 : 0,
+            signal ?? new AbortController().signal) : undefined;
+        return { ...dispatched, download };
+      }
       return action.pressEnter ? finish('dispatched', '已发出一次提交，请核对页面回执。') :
         finish('verified', '已写入并读回匹配的字段值。', action.text);
     } catch {
+      signal?.throwIfAborted();
       return finish('unknown', '操作结果未确认。请先观察页面，避免重复操作。');
     }
   }
@@ -1459,10 +1514,10 @@ export class SemanticBrowserEngine {
     signal?: AbortSignal): Promise<BrowserActionResult> {
     const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
     const url = this.getActiveTaskUrl();
-    const finish = async (outcome: BrowserActionResult['outcome'], message: string, expected?: string) =>
+    const finish = async (outcome: BrowserActionResult['outcome'], message: string, expected?: string, displayValue?: string) =>
       ({ message, outcome, snapshot: await this.snapshotAfterAction(),
         verification: expected !== undefined && target?.label && url ? {
-          type: 'input_value' as const, label: target.label, expected, url
+          type: 'input_value' as const, label: target.label, expected, url, displayValue, exactValue: true
         } : undefined });
     if (!target) return finish('blocked', '控件编号已过期，请重新定位。');
     if (action === 'select' && !option) return finish('blocked', '请提供选项的完整名称或值。');
@@ -1492,12 +1547,12 @@ export class SemanticBrowserEngine {
             if (matches.length !== 1) return { blocked: matches.length ? '存在多个同名或同值选项，请提供唯一的选项值。' : '找不到完全匹配的选项。' };
             const chosen = matches[0];
             if (chosen.matches(':disabled')) return { blocked: '匹配的选项已禁用。' };
-            if (chosen.selected) return { verified: '已核对，控件当前就是该选项。', value: chosen.value };
+            if (chosen.selected) return { verified: '已核对，控件当前就是该选项。', value: chosen.value, displayValue: chosen.label.trim() };
             el.selectedIndex = chosen.index;
             el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
             if (!el.isConnected || el.selectedOptions[0] !== chosen) return {};
-            return { verified: '已选择并读回匹配的选项。', value: el.value };
+            return { verified: '已选择并读回匹配的选项。', value: el.value, displayValue: chosen.label.trim() };
           }
           if (!el.matches('[role="combobox"], [aria-haspopup="listbox"]')) return { blocked: '目标没有可识别的下拉列表语义。' };
           if (el.getAttribute('aria-expanded') !== 'true') {
@@ -1519,7 +1574,7 @@ export class SemanticBrowserEngine {
         })();
       `);
       if (!result || result.blocked) return finish('blocked', result?.blocked ?? '当前标签页已经变化，请重新定位。');
-      if (result.verified) return finish('verified', result.verified, result.value);
+      if (result.verified) return finish('verified', result.verified, result.value, result.displayValue);
       if (result.dispatched) {
         if (action === 'hover') await delay(220, undefined, { signal });
         return finish('dispatched', result.dispatched);

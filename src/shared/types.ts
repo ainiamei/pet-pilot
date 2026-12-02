@@ -178,15 +178,19 @@ export interface SessionTokenStats extends TokenUsage {
 
 export type BrowserCheck =
   | { type: 'page_text'; url: string; expected: string; label?: string }
-  | { type: 'input_value'; url: string; expected: string; label?: string };
+  | { type: 'input_value'; url: string; expected: string; label?: string; displayValue?: string; exactValue?: boolean };
 export type DesktopCheck =
   | { type: 'desktop_text'; app?: string; expected: string }
   | { type: 'window_title'; app?: string; expected: string };
+export type FileOutputCheck = {
+  type: 'file_output'; path: string; baseline: string | null;
+  content?: { bytes: number; sha256: string };
+};
 export type TaskCheck =
   | BrowserCheck
   | DesktopCheck
   | { type: 'browser_download'; downloadId: string }
-  | { type: 'file_output'; path: string; baseline: string | null }
+  | FileOutputCheck
   | { type: 'office_content'; path: string; sheet?: string; cell?: string; slide?: number; paragraph?: number;
       expected?: string | number | boolean | null; formula?: string };
 
@@ -209,6 +213,8 @@ export interface TaskCheckpoint {
   browserEffects?: BrowserEffectRecord[];
   browserFields?: BrowserCheck[];
   canVerifyBrowserFields?: boolean;
+  unverifiedBrowserFields?: string[];
+  fileOutputs?: FileOutputCheck[];
   nextStep?: string;
   recentActions: Array<{ tool: string; action?: string; status: 'pending' | 'reported' | 'unconfirmed' }>;
 }

@@ -32,6 +32,7 @@ import { handleVisualFallback, sameDesktopWindow, type VisualActionState } from 
 import { inspectBrowserEffect, type BrowserEffectJournal } from '../browserEffects';
 import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
 import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
+import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 
 export class BrowserProgress {
   private lastSignature = '';
@@ -222,7 +223,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'set_task_checks',
       description:
-        '执行改变状态的操作前登记可核验的完成条件。结束时系统自动验收：file_output 验收新建或更新的非空文件；page_text / input_value 验收受控浏览器页面文字或表单值；desktop_text / window_title 验收原生桌面软件（支持无障碍树与端侧 OCR 文字核验，如计算器结果、备忘录内容、微信草稿等）。',
+        '登记任务完成条件，结束时读取实际结果。表单必须使用 input_value，网页可见正文或回执用 page_text。file_output 检查新建或更新的非空文件，可指定精确文本。desktop_text / window_title 检查原生桌面的界面或标题。',
       parameters: {
         type: 'object',
         properties: {
@@ -238,10 +239,10 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
                 sheet: { type: 'string' }, cell: { type: 'string' }, formula: { type: 'string' },
                 slide: { type: 'number' }, paragraph: { type: 'number' },
                 downloadId: { type: 'string', description: 'browser_download 已跟踪的下载编号' },
-                path: { type: 'string', description: 'file_output 输出文件的预期路径' },
-                url: { type: 'string', description: 'page_text / input_value 验收页面的完整 URL' },
+                path: { type: 'string', description: 'file_output 输出路径。在工作目录中交付时直接写相对文件名。' },
+                url: { type: 'string', description: 'page_text / input_value 的完整页面 URL。验收当前受控页面时可以省略。' },
                 app: { type: 'string', description: 'desktop_text / window_title 的目标桌面应用名（可选，默认 auto）' },
-                expected: { description: '预期的确认文字、窗口标题或字段值。Office 单元格按实际字符串、数字、布尔值或 null 提供，请勿填凭据' },
+                expected: { description: '预期的可见确认文字、窗口标题、表单值或文件完整文本。Office 单元格可用字符串、数字、布尔值或 null。' },
                 label: { type: 'string', description: 'input_value 字段的可见标签或无障碍名称' }
               },
               required: ['type']
@@ -344,7 +345,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: '读取本地文件内容。',
+      description: '读取本地文件内容。CSV/TSV 的数值聚合用 table_aggregate。',
       parameters: {
         type: 'object',
         properties: {
@@ -358,12 +359,29 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
   {
     type: 'function',
     function: {
-      name: 'write_file',
-      description: '创建或覆盖写入本地文件，并生成时光机还原快照与 Diff 记录。',
+      name: 'table_aggregate',
+      description: '精确计算 CSV/TSV 指定列的合计、最小值、最大值或非空数。可一步把结果写入工作目录的文本文件。',
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string' },
+          path: { type: 'string', description: '来源 CSV 或 TSV 的实际文件路径。' },
+          column: { type: 'string', description: '表头中的完整列名。' },
+          operation: { type: 'string', enum: [...TABLE_AGGREGATIONS] },
+          outputPath: { type: 'string', description: '可选。交付纯数字文本时传工作目录相对路径，只写计算结果。' }
+        },
+        required: ['path', 'column', 'operation']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: '创建或覆盖写入本地文件。工作目录中的交付物使用相对文件名。写入后会按实际内容验收，并保留还原快照。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '工作目录内直接传相对路径，例如 report.txt。用户明确指定其他目录时才传绝对路径。' },
           content: { type: 'string' }
         },
         required: ['path', 'content']
@@ -436,7 +454,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           accountRef: { type: 'string', description: '页面上可观察的当前账号控件编号，可选' },
           recipientRef: { type: 'string', description: '页面上可观察的收件对象控件编号，可选' },
           tabId: { type: 'string', description: '需要切换或关闭的标签页编号' },
-          downloadId: { type: 'string', description: '需要等待的下载编号' },
+          downloadId: { type: 'string', description: 'wait_for_download 只接受 click_ref 或 list_downloads 返回的真实下载 ID。' },
           expected: { type: 'string', description: '等待出现的可见文字，也可使用 text' },
           timeoutMs: { type: 'number', description: '等待目标文字的毫秒数' },
           option: { type: 'string', description: '当 action=select_ref 时要选中的下拉选项文本或 value' },
@@ -977,6 +995,21 @@ export async function executeBuiltinTool(
       return { text, data: { filePath, text } };
     }
 
+    case 'table_aggregate': {
+      const operation = TABLE_AGGREGATIONS.find((item) => item === args.operation);
+      if (typeof args.path !== 'string' || !args.path.trim() || typeof args.column !== 'string' || !operation) {
+        return { outcome: 'blocked', text: '请指定来源表格、完整列名与聚合运算。' };
+      }
+      const { value, count } = aggregateTable(resolvePath(args.path), args.column, operation);
+      ctx.signal.throwIfAborted();
+      const data = { value, count };
+      if (typeof args.outputPath !== 'string' || !args.outputPath.trim()) return { text: JSON.stringify(data), data };
+      const filePath = resolvePath(args.outputPath);
+      if (path.extname(filePath).toLowerCase() !== '.txt') return { outcome: 'blocked', text: '聚合结果可以直接交付为 .txt 文件。' };
+      const saved = await executeBuiltinTool('write_file', { path: filePath, content: value }, ctx);
+      return { text: JSON.stringify({ ...data, filePath }), data: { ...data, filePath }, outcome: saved.outcome };
+    }
+
     case 'write_file': {
       const filePath = resolvePath(args.path);
       const content = String(args.content ?? '');
@@ -1256,7 +1289,8 @@ async function handleBrowserControl(
   if (action === 'wait_for_download') {
     const item = await ctx.browserEngine.waitForDownload(String(args.downloadId || ''), Number(args.timeoutMs) || 15000, ctx.signal);
     if (!item || item.state !== 'completed' || !item.filePath) {
-      return { outcome: 'blocked', text: item ? `下载 ${item.fileName} 状态为 ${item.state}。` : '下载不存在，或完成后的文件已移动或变更。' };
+      return { outcome: 'blocked', text: item ? `下载 ${item.fileName} 状态为 ${item.state}。` :
+        '该下载 ID 不可用。调用 list_downloads 查找真实 ID 和文件路径；刷新网页不会返回下载记录。' };
     }
     return { text: JSON.stringify(item), data: item };
   }
@@ -1314,6 +1348,7 @@ async function handleBrowserControl(
   let snap: BrowserSemanticSnapshot;
   let outcome: BrowserActionResult['outcome'] | undefined;
   let browserVerification: BrowserCheck | undefined;
+  let openedDownload: BrowserActionResult['download'];
   ctx.signal.throwIfAborted();
   const ref = String(args.ref || '');
   const mutating = ['click_ref', 'fill_ref', 'upload_files', 'select_ref'].includes(action);
@@ -1352,11 +1387,11 @@ async function handleBrowserControl(
     } else {
       const files = Array.isArray(args.files) ? args.files.map((file) => path.resolve(ctx.currentCwd, String(file))) : [];
       reserve();
-      const result = action === 'click_ref' ? await ctx.browserEngine.clickRef(ref, ctx.signal) :
+      const result: BrowserActionResult = action === 'click_ref' ? await ctx.browserEngine.clickRef(ref, ctx.signal) :
         action === 'fill_ref' ? await ctx.browserEngine.fillRef(ref, String(args.text ?? ''), args.pressEnter === true, ctx.signal) :
           action === 'select_ref' ? await ctx.browserEngine.selectOptionRef(ref, String(args.option || args.text || ''), ctx.signal) :
             await ctx.browserEngine.uploadFiles(ref || undefined, files, ctx.signal);
-      ({ message: note, snapshot: snap, outcome, verification: browserVerification } = result);
+      ({ message: note, snapshot: snap, outcome, verification: browserVerification, download: openedDownload } = result);
     }
   } else if (action === 'hover_ref') {
     ({ message: note, snapshot: snap, outcome } = await ctx.browserEngine.hoverRef(ref, ctx.signal));
@@ -1405,8 +1440,12 @@ async function handleBrowserControl(
   });
 
   return {
-    data: { url: snap.url, title: snap.title, textExcerpt: snap.textExcerpt, tabId: ctx.browserEngine.getState().activeTabId },
+    data: { url: snap.url, title: snap.title, textExcerpt: snap.textExcerpt,
+      tabId: ctx.browserEngine.getState().activeTabId, download: openedDownload },
     text: [
+      ...(openedDownload ? [`本次点击的下载 ${JSON.stringify(openedDownload)}。${openedDownload.filePath
+        ? '下载已完成。需要处理内容时直接用 read_file 读取 filePath。'
+        : '处理文件前请用 wait_for_download 和这个 ID 确认完成。'}`] : []),
       `[${modeBadge}] ${note}`,
       `【页面标题】: ${snap.title}（扫描框架数: ${snap.frameCount}，含嵌套 iframe 与 Shadow DOM）`,
       `【当前网址】: ${snap.url}`,

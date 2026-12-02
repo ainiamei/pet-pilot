@@ -187,10 +187,12 @@ export async function evaluateToolSafety(
     }
   }
 
-  if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'export_office_document' || (toolName === 'office_file' && args.action === 'patch')) {
+  const writesAggregate = toolName === 'table_aggregate' && typeof args.outputPath === 'string' && args.outputPath.trim();
+  if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'export_office_document' || writesAggregate ||
+      (toolName === 'office_file' && args.action === 'patch')) {
     const targetPath = toolName === 'export_office_document' && isDocumentFormat(args.format)
       ? resolveOfficeOutputPath(args.outputPath, args.format, baseCwd)
-      : path.resolve(baseCwd, String((toolName === 'office_file' ? args.outputPath : args.path) || ''));
+      : path.resolve(baseCwd, String((toolName === 'office_file' || writesAggregate ? args.outputPath : args.path) || '').trim());
     if (isPathOutsideWorkspace(targetPath, workspaceDir)) {
       return {
         requiresApproval: true,
