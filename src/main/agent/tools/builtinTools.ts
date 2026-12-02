@@ -430,7 +430,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             description: 'fill_ref 填入的文本 / wait_for_text 等待出现的文字 / connect_external_browser 匹配的标签页标题关键字或序号'
           },
           label: { type: 'string', description: '也可用完全匹配的可见标签点击、填写或选择控件，无需先传编号。标签必须唯一。' },
-          receipt: { type: 'object', description: '提交或上传后应新出现的可见回执，必须属于同一网站。',
+          receipt: { type: 'object', description: '仅用于实际提交或上传动作。填写一段动作完成后应新出现的同站可见文字。',
             properties: { text: { type: 'string' }, url: { type: 'string' } }, required: ['text'] },
           intent: { type: 'string', enum: ['read', 'submit', 'send', 'upload'], description: '真实操作意图；发送、提交和上传应明确标注' },
           accountRef: { type: 'string', description: '页面上可观察的当前账号控件编号，可选' },
@@ -1323,9 +1323,9 @@ async function handleBrowserControl(
   const effect = ctx.browserEffects ? await inspectBrowserEffect(args, ctx.browserEngine) : undefined;
   const receipt = typeof args.receipt === 'object' && args.receipt ? args.receipt as Record<string, unknown> : undefined;
   let receiptCheck: { type: 'page_text'; url: string; expected: string } | undefined;
-  if (receipt) {
-    if (!effect || typeof receipt.text !== 'string' || !receipt.text.trim() || receipt.text.length > 800) {
-      return { text: '回执验收需要一个提交或上传动作，以及非空的回执文字。', outcome: 'blocked' };
+  if (receipt && effect) {
+    if (typeof receipt.text !== 'string' || !receipt.text.trim() || receipt.text.length > 800) {
+      return { text: '请为提交回执指定非空的可见文字。', outcome: 'blocked' };
     }
     const url = new URL(typeof receipt.url === 'string' ? receipt.url : effect.url);
     if (url.origin !== new URL(effect.url).origin || url.username || url.password) {

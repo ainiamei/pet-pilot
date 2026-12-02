@@ -1144,8 +1144,8 @@ test('16. a batch can refresh a second HTML control only on the same tab', async
   const initial = await browser.navigate(url);
   const run = orchestrate(browser, [
     [
-      ['browser_control', { action: 'select_ref', ref: findRef(initial, '频率'), option: '每周' }],
-      ['browser_control', { action: 'fill_ref', ref: `[@${findRef(initial, '内部备注')}]`, text: '测试批次' }]
+      ['browser_control', { action: 'select_ref', ref: findRef(initial, '频率'), option: '每周', receipt: {} }],
+      ['browser_control', { action: 'fill_ref', ref: `[@${findRef(initial, '内部备注')}]`, text: '测试批次', receipt: { text: '不可见回执' } }]
     ],
     '已设置频率和备注。'
   ]);
