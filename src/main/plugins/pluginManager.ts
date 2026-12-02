@@ -1,0 +1,646 @@
+import { app, shell } from 'electron';
+import { spawn } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {
+  LocalPluginManifest,
+  LocalPluginToolManifest,
+  MCPServerConfig,
+  MCPServerRuntimeStatus
+} from '../../shared/types';
+import { LLMToolSpec } from '../agent/modelRouter';
+
+interface ActiveMCPConnection {
+  config: MCPServerConfig;
+  client: Client | null;
+  transport: any;
+  status: 'connected' | 'connecting' | 'error' | 'disabled';
+  error?: string;
+  tools: Array<{
+    rawName: string;
+    exposedName: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+}
+
+export interface FeaturedMcpTemplate {
+  id: string;
+  name: string;
+  icon: string;
+  description: string;
+  transport: 'stdio' | 'sse' | 'http';
+  command?: string;
+  args?: string[];
+  envPlaceholder?: Record<string, string>;
+}
+
+export const FEATURED_MCP_CATALOG: FeaturedMcpTemplate[] = [
+  {
+    id: 'tpl_memory',
+    name: 'Official Knowledge Graph Memory',
+    icon: '🕸️',
+    description: 'Anthropic 官方知识图谱记忆插件，支持实体与关系图谱检索',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-memory']
+  },
+  {
+    id: 'tpl_filesystem',
+    name: 'Official Filesystem MCP',
+    icon: '📂',
+    description: '标准受控目录文件系统 MCP 服务（默认挂载用户文稿目录）',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-filesystem', path.join(os.homedir(), 'Documents')]
+  },
+  {
+    id: 'tpl_github',
+    name: 'GitHub Official MCP',
+    icon: '🐙',
+    description: '直接检索仓库、读取 Issue / PR、创建分支与提交代码（需填 GITHUB_PERSONAL_ACCESS_TOKEN）',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-github'],
+    envPlaceholder: { GITHUB_PERSONAL_ACCESS_TOKEN: '' }
+  },
+  {
+    id: 'tpl_feishu',
+    name: '飞书 / Lark 官方 OpenAPI MCP',
+    icon: '🐦',
+    description: '飞书官方 MCP：直接读写多维表格、云文档、日历与发送飞书消息（需填 APP_ID / APP_SECRET）',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@larksuiteoapi/lark-mcp', 'mcp'],
+    envPlaceholder: { LARK_APP_ID: '', LARK_APP_SECRET: '' }
+  },
+  {
+    id: 'tpl_fetch',
+    name: 'Web Markdown Fetcher (uvx)',
+    icon: '🌐',
+    description: '将任意网页智能清洗转换为结构化 Markdown（需本机装有 uvx）',
+    transport: 'stdio',
+    command: 'uvx',
+    args: ['mcp-server-fetch']
+  },
+  {
+    id: 'tpl_sequential',
+    name: 'Sequential Thinking 深度推理器',
+    icon: '🧩',
+    description: '官方多分支结构化思维链推理增强 MCP 插件',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-sequential-thinking']
+  }
+];
+
+function sanitizeSlug(s: string): string {
+  return s.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 24) || 'srv';
+}
+
+export class PluginManager {
+  private pluginsDir: string;
+  private mcpConnections = new Map<string, ActiveMCPConnection>();
+  private localPlugins: LocalPluginManifest[] = [];
+  private onStateChanged?: () => void;
+  private dirWatcher: fs.FSWatcher | null = null;
+  private watchDebounce: NodeJS.Timeout | null = null;
+
+  constructor(onStateChanged?: () => void) {
+    this.onStateChanged = onStateChanged;
+    this.pluginsDir = path.join(app.getPath('userData'), 'petpilot-data', 'plugins');
+    fs.mkdirSync(this.pluginsDir, { recursive: true });
+    this.ensureStarterLocalPlugin();
+    this.reloadLocalPlugins();
+    this.startWatchingPluginsDir();
+  }
+
+  private startWatchingPluginsDir(): void {
+    try {
+      this.dirWatcher = fs.watch(this.pluginsDir, { recursive: true, persistent: false }, () => {
+        if (this.watchDebounce) clearTimeout(this.watchDebounce);
+        this.watchDebounce = setTimeout(() => {
+          this.reloadLocalPlugins();
+          this.onStateChanged?.();
+        }, 700);
+      });
+    } catch {}
+  }
+
+  getPluginsDir(): string {
+    return this.pluginsDir;
+  }
+
+  openPluginsFolder(): void {
+    shell.openPath(this.pluginsDir);
+  }
+
+  // Seed a genuine, immediately usable Local Script Plugin out of the box!
+  private ensureStarterLocalPlugin(): void {
+    const sampleDir = path.join(this.pluginsDir, 'sys-network-inspector');
+    const manifestPath = path.join(sampleDir, 'plugin.json');
+    if (fs.existsSync(manifestPath)) return;
+
+    fs.mkdirSync(sampleDir, { recursive: true });
+    const manifest: LocalPluginManifest = {
+      id: 'sys-network-inspector',
+      name: '本机网络与端口速查器',
+      version: '1.0.0',
+      icon: '📡',
+      description: '示例本地脚本插件：一键查询本机局域网 IPv4 地址、主机信息或检测指定端口占用情况',
+      enabled: true,
+      tools: [
+        {
+          name: 'inspect_local_network',
+          description: '获取本机局域网 IP 列表、系统运行时长，或检查某端口是否被占用',
+          runner: 'node',
+          entry: 'index.js',
+          parameters: {
+            type: 'object',
+            properties: {
+              port: {
+                type: 'number',
+                description: '可选：需要检查连通/占用情况的本地端口号，如 3000 或 8080'
+              }
+            }
+          }
+        }
+      ]
+    };
+
+    const scriptCode = [
+      "const os = require('os');",
+      "const net = require('net');",
+      "const raw = process.env.PETPILOT_ARGS_JSON || '{}';",
+      "const args = JSON.parse(raw);",
+      "const nets = os.networkInterfaces();",
+      "const ips = [];",
+      "for (const [name, list] of Object.entries(nets)) {",
+      "  for (const it of list || []) {",
+      "    if (it.family === 'IPv4' && !it.internal) ips.push(`${name}: ${it.address}`);",
+      "  }",
+      "}",
+      "const summary = {",
+      "  hostname: os.hostname(),",
+      "  platform: `${os.type()} ${os.release()} (${os.arch()})`,",
+      "  lanIPv4: ips,",
+      "  uptimeHours: Number((os.uptime() / 3600).toFixed(2)),",
+      "  freeMemGB: Number((os.freemem() / 1073741824).toFixed(2))",
+      "};",
+      "if (args.port) {",
+      "  const sock = new net.Socket();",
+      "  sock.setTimeout(800);",
+      "  sock.on('connect', () => { summary.portCheck = `端口 ${args.port} 当前处于监听占用状态 (OPEN)`; sock.destroy(); console.log(JSON.stringify(summary, null, 2)); });",
+      "  sock.on('error', () => { summary.portCheck = `端口 ${args.port} 当前空闲未监听 (FREE)`; console.log(JSON.stringify(summary, null, 2)); });",
+      "  sock.on('timeout', () => { summary.portCheck = `端口 ${args.port} 连接超时`; sock.destroy(); console.log(JSON.stringify(summary, null, 2)); });",
+      "  sock.connect(Number(args.port), '127.0.0.1');",
+      "} else {",
+      "  console.log(JSON.stringify(summary, null, 2));",
+      "}"
+    ].join('\n');
+
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
+    fs.writeFileSync(path.join(sampleDir, 'index.js'), scriptCode, 'utf-8');
+  }
+
+  reloadLocalPlugins(): LocalPluginManifest[] {
+    const loaded: LocalPluginManifest[] = [];
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(this.pluginsDir, { withFileTypes: true });
+    } catch {
+      this.localPlugins = [];
+      return [];
+    }
+
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const dirPath = path.join(this.pluginsDir, ent.name);
+      const manifestFile = path.join(dirPath, 'plugin.json');
+      if (!fs.existsSync(manifestFile)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(manifestFile, 'utf-8')) as LocalPluginManifest;
+        if (parsed && parsed.id && Array.isArray(parsed.tools)) {
+          loaded.push({
+            ...parsed,
+            enabled: parsed.enabled !== false,
+            dirPath
+          });
+        }
+      } catch {}
+    }
+
+    this.localPlugins = loaded;
+    return loaded;
+  }
+
+  getLocalPlugins(): LocalPluginManifest[] {
+    return this.localPlugins;
+  }
+
+  toggleLocalPlugin(pluginId: string, enabled: boolean): LocalPluginManifest[] {
+    const target = this.localPlugins.find((p) => p.id === pluginId);
+    if (target && target.dirPath) {
+      target.enabled = enabled;
+      const manifestFile = path.join(target.dirPath, 'plugin.json');
+      const { dirPath, ...toSave } = target;
+      fs.writeFileSync(manifestFile, JSON.stringify(toSave, null, 2), 'utf-8');
+    }
+    return this.localPlugins;
+  }
+
+  createLocalScriptPlugin(params: {
+    name: string;
+    toolName: string;
+    description: string;
+    runner: 'node' | 'python3' | 'sh' | 'powershell';
+    scriptContent: string;
+  }): LocalPluginManifest[] {
+    const slug = `custom-${Date.now().toString(36)}`;
+    const dir = path.join(this.pluginsDir, slug);
+    fs.mkdirSync(dir, { recursive: true });
+
+    const extMap: Record<string, string> = {
+      node: 'index.js',
+      python3: 'main.py',
+      sh: 'run.sh',
+      powershell: 'run.ps1'
+    };
+    const entryFile = extMap[params.runner] || 'index.js';
+    const safeToolName = params.toolName.replace(/[^a-zA-Z0-9_]/g, '_') || 'run_custom_tool';
+
+    const manifest: LocalPluginManifest = {
+      id: slug,
+      name: params.name.trim() || '自定义脚本插件',
+      version: '1.0.0',
+      icon: '🧩',
+      description: params.description.trim() || '用户自定义本地工具插件',
+      enabled: true,
+      tools: [
+        {
+          name: safeToolName,
+          description: params.description.trim() || params.name,
+          runner: params.runner,
+          entry: entryFile,
+          parameters: {
+            type: 'object',
+            properties: {
+              input: { type: 'string', description: '传递给插件脚本的输入参数' }
+            }
+          }
+        }
+      ]
+    };
+
+    fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify(manifest, null, 2), 'utf-8');
+    fs.writeFileSync(path.join(dir, entryFile), params.scriptContent, 'utf-8');
+    return this.reloadLocalPlugins();
+  }
+
+  deleteLocalPlugin(pluginId: string): LocalPluginManifest[] {
+    const target = this.localPlugins.find((p) => p.id === pluginId);
+    if (target?.dirPath && target.dirPath.startsWith(this.pluginsDir)) {
+      fs.rmSync(target.dirPath, { recursive: true, force: true });
+    }
+    return this.reloadLocalPlugins();
+  }
+
+  // Enrich PATH for macOS/Windows GUI launches so npx / uvx / node / python3 are always found!
+  private buildRichEnv(extraEnv?: Record<string, string>): Record<string, string> {
+    const baseEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (typeof v === 'string') baseEnv[k] = v;
+    }
+    if (process.platform === 'darwin') {
+      const extraPaths = [
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        path.join(os.homedir(), '.local', 'bin'),
+        path.join(os.homedir(), '.nvm/versions/node', process.version, 'bin'),
+        path.dirname(process.execPath)
+      ];
+      baseEnv.PATH = Array.from(
+        new Set([...extraPaths, ...(baseEnv.PATH || '').split(':').filter(Boolean)])
+      ).join(':');
+    }
+    return { ...baseEnv, ...(extraEnv || {}) };
+  }
+
+  // Sync MCP Server connections with current AppSettings.mcpServers
+  async syncMcpServers(configs: MCPServerConfig[]): Promise<MCPServerRuntimeStatus[]> {
+    const desiredIds = new Set(configs.map((c) => c.id));
+
+    // Close removed servers
+    for (const [id, conn] of this.mcpConnections.entries()) {
+      if (!desiredIds.has(id)) {
+        await this.closeConnection(conn);
+        this.mcpConnections.delete(id);
+      }
+    }
+
+    // Connect or update each configured server
+    await Promise.all(
+      configs.map(async (cfg) => {
+        const existing = this.mcpConnections.get(cfg.id);
+        if (!cfg.enabled) {
+          if (existing) await this.closeConnection(existing);
+          this.mcpConnections.set(cfg.id, {
+            config: cfg,
+            client: null,
+            transport: null,
+            status: 'disabled',
+            tools: []
+          });
+          return;
+        }
+
+        // Reuse healthy connection if config unchanged
+        if (
+          existing &&
+          existing.status === 'connected' &&
+          JSON.stringify(existing.config) === JSON.stringify(cfg)
+        ) {
+          return;
+        }
+
+        if (existing) {
+          await this.closeConnection(existing);
+        }
+
+        const pendingConn: ActiveMCPConnection = {
+          config: cfg,
+          client: null,
+          transport: null,
+          status: 'connecting',
+          tools: []
+        };
+        this.mcpConnections.set(cfg.id, pendingConn);
+        this.onStateChanged?.();
+
+        try {
+          const client = new Client(
+            { name: 'PetPilot-Client', version: '1.0.0' },
+            { capabilities: {} }
+          );
+
+          let transport: any;
+          const transportType = cfg.transport || 'stdio';
+
+          if (transportType === 'stdio') {
+            if (!cfg.command) throw new Error('缺少启动命令 command');
+            transport = new StdioClientTransport({
+              command: cfg.command,
+              args: cfg.args || [],
+              env: this.buildRichEnv(cfg.env)
+            });
+          } else if (transportType === 'sse') {
+            if (!cfg.url) throw new Error('缺少远程 SSE URL');
+            transport = new SSEClientTransport(new URL(cfg.url), {
+              requestInit: cfg.headers ? { headers: cfg.headers } : undefined
+            });
+          } else {
+            if (!cfg.url) throw new Error('缺少远程 Streamable HTTP URL');
+            transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
+              requestInit: cfg.headers ? { headers: cfg.headers } : undefined
+            });
+          }
+
+          await Promise.race([
+            client.connect(transport),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error('连接 MCP 服务超时 (15s)')), 15000)
+            )
+          ]);
+
+          const listed = await client.listTools();
+          const serverSlug = sanitizeSlug(cfg.name || cfg.id);
+          const mappedTools = (listed.tools || []).map((t: any) => ({
+            rawName: String(t.name),
+            exposedName: `mcp__${serverSlug}__${sanitizeSlug(String(t.name))}`,
+            description: `[MCP插件:${cfg.name}] ${t.description || t.name}`,
+            inputSchema: (t.inputSchema as Record<string, unknown>) || {
+              type: 'object',
+              properties: {}
+            }
+          }));
+
+          pendingConn.client = client;
+          pendingConn.transport = transport;
+          pendingConn.status = 'connected';
+          pendingConn.tools = mappedTools;
+        } catch (err: any) {
+          pendingConn.status = 'error';
+          pendingConn.error = err?.message || String(err);
+        }
+        this.onStateChanged?.();
+      })
+    );
+
+    return this.getMcpStatuses();
+  }
+
+  private async closeConnection(conn: ActiveMCPConnection): Promise<void> {
+    try {
+      await conn.client?.close();
+    } catch {}
+    try {
+      await conn.transport?.close?.();
+    } catch {}
+  }
+
+  getMcpStatuses(): MCPServerRuntimeStatus[] {
+    return Array.from(this.mcpConnections.values()).map((c) => ({
+      id: c.config.id,
+      name: c.config.name,
+      transport: c.config.transport || 'stdio',
+      enabled: c.config.enabled,
+      status: c.status,
+      error: c.error,
+      tools: c.tools.map((t) => ({ name: t.rawName, description: t.description }))
+    }));
+  }
+
+  // Returns ALL dynamic LLMToolSpec definitions (Connected MCP tools + Enabled Local Script Plugin tools!)
+  getDynamicToolSpecs(): LLMToolSpec[] {
+    const specs: LLMToolSpec[] = [];
+
+    // 1. MCP Server tools
+    for (const conn of this.mcpConnections.values()) {
+      if (conn.status !== 'connected') continue;
+      for (const t of conn.tools) {
+        specs.push({
+          type: 'function',
+          function: {
+            name: t.exposedName,
+            description: t.description,
+            parameters: t.inputSchema
+          }
+        });
+      }
+    }
+
+    // 2. Local Script Plugin tools
+    for (const plug of this.localPlugins) {
+      if (!plug.enabled) continue;
+      const pSlug = sanitizeSlug(plug.id);
+      for (const tool of plug.tools) {
+        specs.push({
+          type: 'function',
+          function: {
+            name: `plugin__${pSlug}__${sanitizeSlug(tool.name)}`,
+            description: `[本地插件:${plug.name}] ${tool.description}`,
+            parameters: tool.parameters || {
+              type: 'object',
+              properties: {
+                input: { type: 'string', description: '输入参数' }
+              }
+            }
+          }
+        });
+      }
+    }
+
+    return specs;
+  }
+
+  isDynamicPluginTool(toolName: string): boolean {
+    return toolName.startsWith('mcp__') || toolName.startsWith('plugin__');
+  }
+
+  async executeDynamicTool(
+    exposedToolName: string,
+    args: Record<string, unknown>,
+    workspaceDir: string
+  ): Promise<string> {
+    // 1. Route MCP tool call
+    if (exposedToolName.startsWith('mcp__')) {
+      for (const conn of this.mcpConnections.values()) {
+        if (conn.status !== 'connected' || !conn.client) continue;
+        const found = conn.tools.find((t) => t.exposedName === exposedToolName);
+        if (found) {
+          const res = await conn.client.callTool({
+            name: found.rawName,
+            arguments: args
+          });
+          const parts = Array.isArray(res.content) ? res.content : [];
+          const texts = parts
+            .map((p: any) => {
+              if (p.type === 'text') return p.text;
+              return JSON.stringify(p);
+            })
+            .join('\n');
+          return texts || '(MCP 工具调用成功，返回为空)';
+        }
+      }
+      return `未找到已连接的 MCP 工具：${exposedToolName}`;
+    }
+
+    // 2. Route Local Script Plugin tool call
+    if (exposedToolName.startsWith('plugin__')) {
+      for (const plug of this.localPlugins) {
+        if (!plug.enabled || !plug.dirPath) continue;
+        const pSlug = sanitizeSlug(plug.id);
+        for (const t of plug.tools) {
+          const candidate = `plugin__${pSlug}__${sanitizeSlug(t.name)}`;
+          if (candidate === exposedToolName) {
+            return await this.runLocalPluginScript(plug, t, args, workspaceDir);
+          }
+        }
+      }
+      return `未找到已启用的本地插件工具：${exposedToolName}`;
+    }
+
+    return `未知插件工具：${exposedToolName}`;
+  }
+
+  private runLocalPluginScript(
+    plugin: LocalPluginManifest,
+    tool: LocalPluginToolManifest,
+    args: Record<string, unknown>,
+    workspaceDir: string
+  ): Promise<string> {
+    return new Promise((resolve) => {
+      const dir = plugin.dirPath!;
+      const scriptPath = path.join(dir, tool.entry);
+      if (!fs.existsSync(scriptPath)) {
+        resolve(`插件入口文件不存在：${scriptPath}`);
+        return;
+      }
+
+      // Note: When running inside Electron, process.execPath with ELECTRON_RUN_AS_NODE=1 acts as a universal embedded Node.js runtime even on Macs/PCs without global Node installed!
+      let cmd = 'node';
+      let cmdArgs: string[] = [scriptPath];
+      const env = this.buildRichEnv({
+        PETPILOT_ARGS_JSON: JSON.stringify(args || {}),
+        PETPILOT_WORKSPACE: workspaceDir
+      });
+
+      if (tool.runner === 'node') {
+        cmd = process.execPath;
+        env.ELECTRON_RUN_AS_NODE = '1';
+        cmdArgs = [scriptPath];
+      } else if (tool.runner === 'python3') {
+        cmd = process.platform === 'win32' ? 'python' : 'python3';
+        cmdArgs = [scriptPath];
+      } else if (tool.runner === 'powershell') {
+        cmd = 'powershell.exe';
+        cmdArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath];
+      } else if (tool.runner === 'sh') {
+        cmd = '/bin/sh';
+        cmdArgs = [scriptPath];
+      }
+
+      const child = spawn(cmd, cmdArgs, {
+        cwd: dir,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        child.kill();
+        resolve(`插件执行超时 (20s)：\n${stdout}\n${stderr}`);
+      }, 20000);
+
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString();
+      });
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        const out = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n');
+        resolve(out ? out.slice(0, 6000) : `(插件脚本退出码 ${code})`);
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        resolve(`插件启动失败：${err.message}`);
+      });
+
+      try {
+        child.stdin.write(JSON.stringify(args || {}));
+        child.stdin.end();
+      } catch {}
+    });
+  }
+
+  async destroy(): Promise<void> {
+    if (this.dirWatcher) {
+      try {
+        this.dirWatcher.close();
+      } catch {}
+      this.dirWatcher = null;
+    }
+    for (const conn of this.mcpConnections.values()) {
+      await this.closeConnection(conn);
+    }
+    this.mcpConnections.clear();
+  }
+}

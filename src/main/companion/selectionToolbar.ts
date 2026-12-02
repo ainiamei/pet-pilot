@@ -1,0 +1,343 @@
+import { BrowserWindow, screen } from 'electron';
+import * as path from 'path';
+import { AIModelConfig } from '../../shared/types';
+import { ModelRouter } from '../agent/modelRouter';
+import { OSDriver } from '../drivers/osDriver';
+import { AppStore } from '../store/appStore';
+
+const COMPACT_W = 382;
+const COMPACT_H = 48;
+const EXPANDED_W = 410;
+const EXPANDED_H = 256;
+
+const SELECTION_HTML = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; user-select: none; }
+  html, body { width: 100%; height: 100%; background: transparent; overflow: hidden; }
+  .card {
+    width: 100%; height: 100%;
+    background: rgba(15, 23, 42, 0.95);
+    border: 1.5px solid rgba(56, 189, 248, 0.65);
+    border-radius: 13px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+    color: #f8fafc;
+    display: flex; flex-direction: column;
+    padding: 6px 8px;
+  }
+  .bar { display: flex; align-items: center; gap: 5px; height: 34px; }
+  .logo { font-size: 14px; margin-right: 2px; }
+  button.act {
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(30, 41, 59, 0.92);
+    color: #e2e8f0;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  button.act:hover { background: rgba(56, 189, 248, 0.28); border-color: #38bdf8; color: #fff; }
+  button.close { margin-left: auto; background: transparent; border: none; color: #94a3b8; cursor: pointer; font-size: 13px; padding: 2px 5px; }
+  #result-pane {
+    display: none;
+    flex: 1;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(148,163,184,0.2);
+    flex-direction: column;
+    min-height: 0;
+  }
+  #result-pane.open { display: flex; }
+  #result-text {
+    flex: 1;
+    overflow-y: auto;
+    font-size: 12.5px;
+    line-height: 1.52;
+    color: #e2e8f0;
+    white-space: pre-wrap;
+    user-select: text;
+    padding-right: 4px;
+  }
+  .foot {
+    display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px;
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="bar">
+      <span class="logo">🐾</span>
+      <button class="act" data-kind="translate">🌐 翻译</button>
+      <button class="act" data-kind="polish">✨ 润色</button>
+      <button class="act" data-kind="explain">🧐 解释排错</button>
+      <button class="act" data-kind="summarize">📝 总结</button>
+      <button class="act" data-kind="memory">🧠 存记忆</button>
+      <button class="close" id="close-btn" title="关闭">✕</button>
+    </div>
+    <div id="result-pane">
+      <div id="result-text">正在思考…</div>
+      <div class="foot">
+        <button class="act" id="copy-btn">📋 复制结果</button>
+        <button class="act" id="wb-btn">🖥️ 转入工作台深聊</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    const pane = document.getElementById('result-pane');
+    const txt = document.getElementById('result-text');
+    let latestOutput = '';
+
+    document.querySelectorAll('button.act[data-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const kind = btn.getAttribute('data-kind');
+        if (kind !== 'memory') {
+          pane.classList.add('open');
+          txt.textContent = '⏳ 灵爪助手正在处理选中文本…';
+        }
+        window.pilotAPI?.runSelectionAction(kind);
+      });
+    });
+
+    document.getElementById('close-btn').addEventListener('click', () => {
+      window.pilotAPI?.hideSelectionToolbar();
+    });
+
+    document.getElementById('copy-btn').addEventListener('click', (e) => {
+      navigator.clipboard?.writeText(latestOutput || txt.textContent || '');
+      e.target.textContent = '✅ 已复制';
+      setTimeout(() => { e.target.textContent = '📋 复制结果'; }, 1200);
+    });
+
+    document.getElementById('wb-btn').addEventListener('click', () => {
+      window.pilotAPI?.sendSelectionToWorkbench();
+    });
+
+    window.pilotAPI?.onSelectionStream((payload) => {
+      if (payload?.reset) {
+        pane.classList.remove('open');
+        latestOutput = '';
+        txt.textContent = '';
+        return;
+      }
+      pane.classList.add('open');
+      latestOutput = payload?.text || '';
+      txt.textContent = latestOutput;
+    });
+  </script>
+</body>
+</html>`;
+
+export class SelectionCompanionManager {
+  private win: BrowserWindow | null = null;
+  private osDriver: OSDriver;
+  private store: AppStore;
+  private modelRouter: ModelRouter;
+  private isDemoRecording: () => boolean;
+  private onMemorySaved: (text: string) => void;
+  private onSendToWorkbench: (prompt: string) => void;
+
+  private pollTimer: NodeJS.Timeout | null = null;
+  private currentSelectedText = '';
+  private lastPoppedText = '';
+  private expanded = false;
+
+  constructor(deps: {
+    osDriver: OSDriver;
+    store: AppStore;
+    modelRouter: ModelRouter;
+    isDemoRecording: () => boolean;
+    onMemorySaved: (text: string) => void;
+    onSendToWorkbench: (prompt: string) => void;
+  }) {
+    this.osDriver = deps.osDriver;
+    this.store = deps.store;
+    this.modelRouter = deps.modelRouter;
+    this.isDemoRecording = deps.isDemoRecording;
+    this.onMemorySaved = deps.onMemorySaved;
+    this.onSendToWorkbench = deps.onSendToWorkbench;
+  }
+
+  private ensureWindow(): BrowserWindow {
+    if (this.win && !this.win.isDestroyed()) return this.win;
+
+    this.win = new BrowserWindow({
+      width: COMPACT_W,
+      height: COMPACT_H,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      focusable: false,
+      show: false,
+      hasShadow: false,
+      webPreferences: {
+        preload: path.join(__dirname, '../preload/index.js'),
+        sandbox: false,
+        contextIsolation: true
+      }
+    });
+    this.win.setAlwaysOnTop(true, 'pop-up-menu');
+    this.win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(SELECTION_HTML)}`);
+
+    this.win.on('blur', () => {
+      if (this.expanded) {
+        this.hide();
+      }
+    });
+
+    return this.win;
+  }
+
+  startPolling(): void {
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.pollTimer = setInterval(async () => {
+      const settings = this.store.getSettings();
+      if (settings.pet.selectionCompanionEnabled === false) {
+        if (this.win?.isVisible()) this.hide();
+        return;
+      }
+      if (this.isDemoRecording()) return;
+
+      const ctx = await this.osDriver.observeDesktopContext();
+      if (ctx.isSelf || ctx.mouseDown) return;
+
+      const sel = (ctx.selectedText || '').trim();
+      if (!sel || sel.length < 2) {
+        this.lastPoppedText = '';
+        if (this.win?.isVisible() && !this.expanded) {
+          // Hide compact bar if user clicked away and cleared selection
+          const cursor = screen.getCursorScreenPoint();
+          const b = this.win.getBounds();
+          const nearWin =
+            cursor.x >= b.x - 30 &&
+            cursor.x <= b.x + b.width + 30 &&
+            cursor.y >= b.y - 30 &&
+            cursor.y <= b.y + b.height + 30;
+          if (!nearWin) this.hide();
+        }
+        return;
+      }
+
+      if (sel !== this.lastPoppedText && sel.length <= 1600) {
+        this.lastPoppedText = sel;
+        this.showNearCursor(sel, ctx.mouseX, ctx.mouseY);
+      }
+    }, 700);
+  }
+
+  async summonManuallyWithHotkey(): Promise<void> {
+    const ctx = await this.osDriver.observeDesktopContext();
+    let sel = (ctx.selectedText || '').trim();
+    if (!sel) {
+      sel = this.osDriver.readClipboard().trim();
+    }
+    if (!sel) return;
+    const cursor = screen.getCursorScreenPoint();
+    this.showNearCursor(sel.slice(0, 1600), cursor.x, cursor.y);
+  }
+
+  showNearCursor(text: string, mx?: number, my?: number): void {
+    this.currentSelectedText = text;
+    this.expanded = false;
+    const w = this.ensureWindow();
+    const cursor =
+      typeof mx === 'number' && typeof my === 'number'
+        ? { x: mx, y: my }
+        : screen.getCursorScreenPoint();
+    const disp = screen.getDisplayNearestPoint(cursor).workArea;
+
+    const x = Math.max(
+      disp.x + 8,
+      Math.min(disp.x + disp.width - COMPACT_W - 8, Math.round(cursor.x - COMPACT_W / 2))
+    );
+    const y = Math.max(
+      disp.y + 8,
+      Math.min(disp.y + disp.height - COMPACT_H - 8, Math.round(cursor.y - COMPACT_H - 18))
+    );
+
+    w.setFocusable(false);
+    w.setBounds({ x, y, width: COMPACT_W, height: COMPACT_H });
+    w.webContents.send('pilot:selection-stream', { reset: true });
+    w.showInactive();
+  }
+
+  hide(): void {
+    this.expanded = false;
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.setFocusable(false);
+      this.win.hide();
+    }
+  }
+
+  getCurrentText(): string {
+    return this.currentSelectedText;
+  }
+
+  async executeAction(kind: string, aiConfig: AIModelConfig): Promise<void> {
+    const text = this.currentSelectedText.trim();
+    if (!text) return;
+
+    if (kind === 'memory') {
+      this.store.addMemory('fact', text.slice(0, 350));
+      this.hide();
+      this.onMemorySaved(text.slice(0, 48));
+      return;
+    }
+
+    const w = this.ensureWindow();
+    this.expanded = true;
+    const b = w.getBounds();
+    const disp = screen.getDisplayNearestPoint({ x: b.x, y: b.y }).workArea;
+    const ny = Math.min(disp.y + disp.height - EXPANDED_H - 8, b.y);
+    w.setBounds({ x: b.x, y: ny, width: EXPANDED_W, height: EXPANDED_H });
+    w.setFocusable(true);
+
+    const promptMap: Record<string, string> = {
+      translate: `请将以下内容精准自然地进行中英互译（中文译为地道英文，其他语言译为流畅中文），直接输出译文：\n\n${text}`,
+      polish: `请帮我润色优化以下文字，使其表达更清晰、专业、得体，直接输出润色后的文本：\n\n${text}`,
+      explain: `请简明扼要地解释以下内容（如果是代码或报错信息，请指出原因与修复办法）：\n\n${text}`,
+      summarize: `请用 3 条以内的精炼要点总结以下核心信息：\n\n${text}`
+    };
+
+    let acc = '';
+    try {
+      await this.modelRouter.streamChatWithTools(
+        aiConfig,
+        [{ role: 'user', content: promptMap[kind] || promptMap.explain }],
+        [],
+        (delta) => {
+          acc += delta;
+          if (this.win && !this.win.isDestroyed()) {
+            this.win.webContents.send('pilot:selection-stream', { text: acc });
+          }
+        }
+      );
+    } catch (err: any) {
+      if (this.win && !this.win.isDestroyed()) {
+        this.win.webContents.send('pilot:selection-stream', {
+          text: `⚠️ 请求失败：${err?.message || String(err)}`
+        });
+      }
+    }
+  }
+
+  forwardToWorkbench(): void {
+    const txt = this.currentSelectedText.trim();
+    this.hide();
+    if (txt) {
+      this.onSendToWorkbench(`请针对我划词选中的以下内容进行深入分析处理：\n\n> ${txt.replace(/\n/g, '\n> ')}`);
+    }
+  }
+
+  destroy(): void {
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.destroy();
+    }
+  }
+}

@@ -1,0 +1,68 @@
+appId: com.petpilot.assistant
+productName: PetPilot
+artifactName: ${productName}-${os}-${arch}-${version}.${ext}
+afterPack: build/afterPack.cjs
+
+directories:
+  buildResources: build
+  output: release
+
+files:
+  - out/**/*
+  - package.json
+
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - "**/*"
+
+mac:
+  category: public.app-category.productivity
+  icon: build/icon.png
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSMicrophoneUsageDescription: "PetPilot 需要访问麦克风以提供端侧离线语音指令输入。"
+    NSSpeechRecognitionUsageDescription: "PetPilot 需要系统语音识别权限以将您的语音离线转换为任务文本。"
+    NSAppleEventsUsageDescription: "PetPilot 需要自动化权限以执行原生 AppleScript 与桌面应用快捷控制。"
+    NSScreenCaptureUsageDescription: "PetPilot 在视觉兜底模式下需要屏幕录制权限以定位无语义自绘控件。"
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+
+dmg:
+  sign: false
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
+
+win:
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: PetPilot 灵爪助手
+  include: build/installer.nsh
+
+publish:
+  provider: generic
+  url: https://releases.petpilot.local/updates

@@ -1,0 +1,33 @@
+{
+  "name": "pet-pilot",
+  "version": "1.0.0",
+  "description": "PetPilot (灵爪助手) - Embodied Desktop Pet + General AI Agent & Hybrid Computer Use Client for macOS & Windows",
+  "main": "./out/main/index.js",
+  "author": "PetPilot",
+  "license": "Apache-2.0",
+  "scripts": {
+    "build:mac-driver": "swiftc drivers-native/mac/mac-driver.swift -O -target arm64-apple-macos13.0 -framework Cocoa -framework ApplicationServices -framework CoreGraphics -framework Speech -o resources/bin/mac-driver",
+    "dev": "([ \"$(uname)\" != \"Darwin\" ] || [ -f resources/bin/mac-driver ] || npm run build:mac-driver) && electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "pack:mac": "npm run build:mac-driver && npm run build && electron-builder --mac --arm64 --publish never",
+    "pack:win": "npm run build && electron-builder --win --x64 --publish never"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.8.0",
+    "marked": "^18.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^34.3.0",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^3.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}

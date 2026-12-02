@@ -1,0 +1,61 @@
+# 🐾 PetPilot（灵爪助手）— 宠助一体跨平台全能超级个人 AI 助手
+
+面向 **macOS (Apple Silicon `arm64`)** 与 **Windows (`x64`)** 的下一代桌面超级个人 AI 助手（基于 Electron + React 19 + TypeScript + 原生 Swift / PowerShell 常驻守护驱动构建）。将 **具身桌面宠物（Embodied Desktop Pet）** 与 **类 Codex 全能工作台 + 四层语义优先 Computer Use 引擎** 深度融合。
+
+---
+
+## ✨ 核心架构与能力全景
+
+### 1. 🐾 具身桌面宠物伴侣（The Pet IS the Agent）
+- **物理交互与个性工坊**：60fps 自适应降频物理模拟、7 款内置角色、可视化 DIY 捏脸、外部 PNG 像素精灵图集导入、Bongo 伴敲手速同步、萌音 TTS 播报与防遮挡幽灵穿透模式（`Option + G`）。
+- **投喂文件与粘贴截图即执行**：支持直接把本地文件拖进宠物嘴里，或在桌宠/工作台输入框按 `Cmd/Ctrl + V` 直接粘贴系统截图进行多模态看图问答。
+- **主动式情境感知“灵光灯泡”**：零 Token 本地感知剪贴板中的代码报错栈、JSON 数据、cURL/SQL 或外文段落，桌宠头顶安静亮起一键排错/解析胶囊。
+
+### 2. 🧭 四层语义优先 Computer Use 操控引擎
+1. **第 1 层 · 有状态终端 / 原生脚本 / 高频软件快捷键宏**：支持保留 `cwd` 的有状态 Shell（可选 `sandbox-exec` 内核写隔离沙箱）、`os_script`（AppleScript / JXA / PowerShell）以及微信、飞书、钉钉等高频软件快捷键连招宏（`execute_gui_macro`）。
+2. **第 2 层 · 全穿透语义 DOM 受控浏览器**：自动穿透多层嵌套跨域 `iframe` 与 `Shadow DOM` 提取 `@b1..@bN` 交互树，支持基于 CDP 的 `<input type="file">` 免弹窗静默附件上传。
+3. **第 3 层 · 免鼠标原生桌面语义直控 (`AXPress` / `UIA`)**：基于长连接常驻 `stdio` 守护驱动（单次查询 `<1ms`），直接读取外部应用 `@u1..@uN` 无障碍控件树并免鼠标触发点击与赋值。
+4. **第 4 层 · 多屏 SoM 精密标尺与悬停探针**：支持多显示器跨屏切换、`hover_xy` 悬停诱发无字图标 Tooltip 提示，以及 `[0..1000]` 十进制外框刻度尺视觉兜底。
+
+### 3. 🧠 全天候私人幕僚中心
+- **📚 本地个人知识库 (Local RAG)**：支持挂载文件夹或 PDF / Word (`.docx`/`.doc`/`.rtf`) / Markdown / CSV / 代码，采用中文双字分词 BM25 + 稠密向量混合重排，内置 `fs.watch` 单文件增量热同步。
+- **🔌 双模开放插件系统**：原生兼容 Claude / Cursor 的 **MCP 协议**（`stdio` / `sse` / `http` + JSON 批量导入 + 精选市场）与 **零编译本地脚本插件**（内置 Node 运行时免装环境 + Python / Shell / PowerShell）。
+- **🎬「看一遍就会」人类操作示范录制器 (`Option + R`)**：非侵入式记录人类窗口与 `@u` 控件操作轨迹，由大模型自动提炼为永久技能卡，并支持 **▶️ 零 Token 确定性宏极速重放**。
+- **🐝 多智能体并行协同 + Git Worktree**：支持并发派生最多 5 个后台子智能体（可选独立 Git Worktree 隔离），桌宠与工作台同步展示实时并行进度条。
+- **🎨 Artifacts 实时交互预览舱 & 办公文档直出**：右侧检视器内置 HTML / SVG / Mermaid 实时渲染沙盒、LCS 红绿 `+ / -` 行级代码 Diff 与 **⏪ 时光机文件快照一键回滚**；支持将任意回答一键导出为正式 **Word (`.docx`) / PDF (`.pdf`) / Excel (`.csv`)**。
+- **🎙️ 端侧离线语音 (`Option + V`) & ✨ 全局划词悬浮球 (`Option + Q`)**：内置 Apple Silicon `SFSpeechRecognizer` / Windows Speech 端侧离线语音转写（兼容本地 Whisper CLI），以及基于 `AXSelectedText` 零剪贴板污染的全局划词翻译/润色/解释/存记忆胶囊窗。
+- **🔐 系统级钥匙串加密 (`safeStorage`)**：API Key 与 MCP 环境变量落盘自动经由 macOS Keychain / Windows DPAPI 硬件级加密保护。
+
+---
+
+## ⌨️ 全局快捷键
+
+| 快捷键 (macOS / Windows) | 功能说明 |
+| :--- | :--- |
+| `Option + Space` / `Alt + Space` | 在桌面宠物头顶唤起快捷任务胶囊 |
+| `Option + V` / `Alt + V` | 桌面宠物端侧离线语音唤醒听写 |
+| `Option + Q` / `Alt + Q` | 在鼠标旁唤起全局划词灵爪悬浮伴侣 |
+| `Option + R` / `Alt + R` | 开始 / 结束人类操作示范录制并提炼技能卡 |
+| `Option + G` / `Alt + G` | 开启 / 关闭桌面宠物幽灵鼠标穿透模式 |
+| `Cmd + .` / `Ctrl + .` | 紧急中断当前正在执行的 Agent 任务 |
+
+---
+
+## 🚀 快速开发与双端打包
+
+```bash
+# 1. 安装依赖
+npm install
+
+# 2. 开发热更新模式（macOS 会自动编译原生常驻驱动）
+npm run dev
+
+# 3. 一键生产构建并启动桌面端（macOS）
+./start.sh
+
+# 4. 打包 macOS Apple Silicon (arm64) 正式安装包 (.dmg / .zip)
+npm run pack:mac
+
+# 5. 打包 Windows 10/11 (x64) NSIS 安装包 (.exe，含 WebView2 自动检测引导)
+npm run pack:win
+```

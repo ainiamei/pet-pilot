@@ -1,0 +1,411 @@
+import { app, safeStorage } from 'electron';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { AgentSession, AppSettings, MemoryItem, ScheduledAutomation, TodoItem } from '../../shared/types';
+
+const KEYCHAIN_PREFIX = '__KEYCHAIN_ENC__:';
+
+function encryptSecretValue(plain: string): string {
+  if (!plain || plain.startsWith(KEYCHAIN_PREFIX)) return plain;
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      const enc = safeStorage.encryptString(plain).toString('base64');
+      return `${KEYCHAIN_PREFIX}${enc}`;
+    }
+  } catch {}
+  return plain;
+}
+
+function decryptSecretValue(stored: string): string {
+  if (!stored || !stored.startsWith(KEYCHAIN_PREFIX)) return stored || '';
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      const buf = Buffer.from(stored.slice(KEYCHAIN_PREFIX.length), 'base64');
+      return safeStorage.decryptString(buf);
+    }
+  } catch {}
+  return '';
+}
+
+export class AppStore {
+  private dataDir: string;
+  private snapshotDir: string;
+  private settingsPath: string;
+  private sessionsPath: string;
+  private settings!: AppSettings;
+  private sessions: AgentSession[] = [];
+
+  constructor() {
+    this.dataDir = path.join(app.getPath('userData'), 'petpilot-data');
+    this.snapshotDir = path.join(this.dataDir, 'snapshots');
+    fs.mkdirSync(this.snapshotDir, { recursive: true });
+    this.settingsPath = path.join(this.dataDir, 'settings.json');
+    this.sessionsPath = path.join(this.dataDir, 'sessions.json');
+    this.load();
+  }
+
+  private tryImportLegacyDesktopPetConfig(): Partial<AppSettings> {
+    try {
+      const legacyPath =
+        process.platform === 'darwin'
+          ? path.join(os.homedir(), 'Library', 'Application Support', 'DesktopPet', 'config.json')
+          : path.join(app.getPath('appData'), 'DesktopPet', 'config.json');
+
+      if (!fs.existsSync(legacyPath)) return {};
+      const raw = JSON.parse(fs.readFileSync(legacyPath, 'utf-8'));
+      const legacyAi = raw.ai || {};
+      return {
+        ai: {
+          provider: legacyAi.provider === 'ollama' ? 'ollama' : 'openai',
+          baseUrl: legacyAi.baseUrl || 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          apiKey: legacyAi.apiKey || '',
+          workspaceId: legacyAi.workspaceId || '',
+          mainModel: legacyAi.model || 'qwen-plus',
+          coderModel: 'qwen3-coder-flash-2025-07-28',
+          visionModel: 'gui-plus-2026-02-26',
+          systemPrompt: legacyAi.systemPrompt || '',
+          requireApprovalForSensitive: true,
+          shakeToTakeover: true,
+          enableOsSandbox: false
+        },
+        pet: {
+          currentCharacter: raw.currentCharacter || 'cat',
+          behaviorMode: raw.behaviorMode || 'roam',
+          petScale: typeof raw.petScale === 'number' ? raw.petScale : 1.0,
+          ghostMode: false,
+          bubblesEnabled: raw.bubblesEnabled !== false,
+          keySyncEnabled: raw.keySyncEnabled !== false,
+          voiceSpeakEnabled: false,
+          selectionCompanionEnabled: true,
+          proactiveHintsEnabled: true,
+          customCharacters: Array.isArray(raw.customCharacters) ? raw.customCharacters : []
+        }
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  private load(): void {
+    const defaultWorkspace = os.homedir();
+    const imported = this.tryImportLegacyDesktopPetConfig();
+
+    const defaults: AppSettings = {
+      workspaceDir: defaultWorkspace,
+      ai: imported.ai || {
+        provider: 'openai',
+        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        apiKey: '',
+        workspaceId: '',
+        mainModel: 'qwen-plus',
+        coderModel: 'qwen3-coder-flash-2025-07-28',
+        visionModel: 'gui-plus-2026-02-26',
+        systemPrompt: '',
+        requireApprovalForSensitive: true,
+        shakeToTakeover: true,
+        enableOsSandbox: false
+      },
+      pet: imported.pet || {
+        currentCharacter: 'cat',
+        behaviorMode: 'roam',
+        petScale: 1.0,
+        ghostMode: false,
+        bubblesEnabled: true,
+        keySyncEnabled: true,
+        voiceSpeakEnabled: false,
+        selectionCompanionEnabled: true,
+        proactiveHintsEnabled: true,
+        customCharacters: []
+      },
+      customSkills: [],
+      memories: [],
+      todos: [],
+      automations: [],
+      mcpServers: []
+    };
+
+    if (fs.existsSync(this.settingsPath)) {
+      try {
+        const rawText = fs.readFileSync(this.settingsPath, 'utf-8');
+        const parsed = JSON.parse(rawText);
+        const rawApiKey = String(parsed.ai?.apiKey || '');
+        const wasPlaintext = Boolean(rawApiKey && !rawApiKey.startsWith(KEYCHAIN_PREFIX));
+
+        const decryptedMcp = Array.isArray(parsed.mcpServers)
+          ? parsed.mcpServers.map((srv: any) => {
+              if (!srv?.env || typeof srv.env !== 'object') return srv;
+              const decEnv: Record<string, string> = {};
+              for (const [k, v] of Object.entries(srv.env)) {
+                decEnv[k] = decryptSecretValue(String(v ?? ''));
+              }
+              return { ...srv, env: decEnv };
+            })
+          : [];
+
+        this.settings = {
+          ...defaults,
+          ...parsed,
+          ai: {
+            ...defaults.ai,
+            ...(parsed.ai || {}),
+            apiKey: decryptSecretValue(rawApiKey)
+          },
+          pet: { ...defaults.pet, ...(parsed.pet || {}) },
+          memories: Array.isArray(parsed.memories) ? parsed.memories : [],
+          todos: Array.isArray(parsed.todos) ? parsed.todos : [],
+          automations: Array.isArray(parsed.automations) ? parsed.automations : [],
+          mcpServers: decryptedMcp
+        };
+
+        // Automatically upgrade legacy plaintext API keys on disk to OS Keychain encryption!
+        if (wasPlaintext && safeStorage.isEncryptionAvailable()) {
+          this.saveSettings();
+        }
+      } catch {
+        this.settings = defaults;
+      }
+    } else {
+      this.settings = defaults;
+      this.saveSettings();
+    }
+
+    if (fs.existsSync(this.sessionsPath)) {
+      try {
+        this.sessions = JSON.parse(fs.readFileSync(this.sessionsPath, 'utf-8'));
+      } catch {
+        this.sessions = [];
+      }
+    }
+  }
+
+  getSettings(): AppSettings {
+    return this.settings;
+  }
+
+  updateSettings(patch: Partial<AppSettings>): AppSettings {
+    this.settings = {
+      ...this.settings,
+      ...patch,
+      ai: patch.ai ? { ...this.settings.ai, ...patch.ai } : this.settings.ai,
+      pet: patch.pet ? { ...this.settings.pet, ...patch.pet } : this.settings.pet
+    };
+    this.saveSettings();
+    return this.settings;
+  }
+
+  // Long-Term Memory CRUD
+  addMemory(category: MemoryItem['category'], content: string): MemoryItem {
+    const clean = content.trim();
+    const list = [...(this.settings.memories || [])];
+    const existingIdx = list.findIndex((m) => m.content === clean);
+    const item: MemoryItem = {
+      id: existingIdx >= 0 ? list[existingIdx].id : `mem_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      category,
+      content: clean,
+      updatedAt: Date.now()
+    };
+    if (existingIdx >= 0) list[existingIdx] = item;
+    else list.unshift(item);
+    this.settings.memories = list.slice(0, 80);
+    this.saveSettings();
+    return item;
+  }
+
+  deleteMemory(id: string): AppSettings {
+    this.settings.memories = (this.settings.memories || []).filter((m) => m.id !== id);
+    this.saveSettings();
+    return this.settings;
+  }
+
+  // Smart Todos & Due-Time Reminders CRUD
+  addTodo(params: {
+    title: string;
+    dueAt?: number;
+    priority?: TodoItem['priority'];
+  }): TodoItem {
+    const item: TodoItem = {
+      id: `todo_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      title: params.title.trim(),
+      done: false,
+      dueAt: params.dueAt,
+      notified: false,
+      priority: params.priority || 'normal',
+      createdAt: Date.now()
+    };
+    this.settings.todos = [item, ...(this.settings.todos || [])].slice(0, 100);
+    this.saveSettings();
+    return item;
+  }
+
+  toggleTodo(id: string, done?: boolean): AppSettings {
+    this.settings.todos = (this.settings.todos || []).map((t) =>
+      t.id === id ? { ...t, done: typeof done === 'boolean' ? done : !t.done } : t
+    );
+    this.saveSettings();
+    return this.settings;
+  }
+
+  markTodoNotified(id: string): AppSettings {
+    this.settings.todos = (this.settings.todos || []).map((t) =>
+      t.id === id ? { ...t, notified: true } : t
+    );
+    this.saveSettings();
+    return this.settings;
+  }
+
+  deleteTodo(id: string): AppSettings {
+    this.settings.todos = (this.settings.todos || []).filter((t) => t.id !== id);
+    this.saveSettings();
+    return this.settings;
+  }
+
+  // Scheduled Automations CRUD
+  upsertAutomation(auto: ScheduledAutomation): AppSettings {
+    const list = [...(this.settings.automations || [])];
+    const idx = list.findIndex((a) => a.id === auto.id);
+    if (idx >= 0) list[idx] = auto;
+    else list.unshift(auto);
+    this.settings.automations = list;
+    this.saveSettings();
+    return this.settings;
+  }
+
+  deleteAutomation(id: string): AppSettings {
+    this.settings.automations = (this.settings.automations || []).filter((a) => a.id !== id);
+    this.saveSettings();
+    return this.settings;
+  }
+
+  // Time-Machine File Snapshot Backup & One-Click Rollback!
+  createFileSnapshot(filePath: string): { snapshotId: string; existedBefore: boolean } {
+    const snapshotId = `snap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const existedBefore = fs.existsSync(filePath);
+    if (existedBefore) {
+      const backupFile = path.join(this.snapshotDir, `${snapshotId}.bak`);
+      fs.copyFileSync(filePath, backupFile);
+    }
+    return { snapshotId, existedBefore };
+  }
+
+  revertFileSnapshot(
+    sessionId: string,
+    diffId: string
+  ): { ok: boolean; message: string; session?: AgentSession } {
+    const session = this.getSession(sessionId);
+    if (!session) return { ok: false, message: '未找到会话记录' };
+    const diff = session.fileDiffs.find((d) => d.id === diffId);
+    if (!diff || !diff.snapshotId) return { ok: false, message: '未找到该文件的历史快照备份' };
+    if (diff.reverted) return { ok: false, message: '该改动此前已回滚' };
+
+    try {
+      if (diff.existedBefore) {
+        const backupFile = path.join(this.snapshotDir, `${diff.snapshotId}.bak`);
+        if (!fs.existsSync(backupFile)) {
+          return { ok: false, message: '快照文件已被清理，无法自动回滚' };
+        }
+        fs.mkdirSync(path.dirname(diff.filePath), { recursive: true });
+        fs.copyFileSync(backupFile, diff.filePath);
+      } else {
+        // File was newly created by AI -> remove it cleanly on revert!
+        if (fs.existsSync(diff.filePath)) {
+          fs.unlinkSync(diff.filePath);
+        }
+      }
+      diff.reverted = true;
+      this.upsertSession(session);
+      return {
+        ok: true,
+        message: diff.existedBefore
+          ? `⏪ 已将 ${path.basename(diff.filePath)} 完整还原至修改前版本`
+          : `⏪ 已撤销并移除新建文件 ${path.basename(diff.filePath)}`,
+        session
+      };
+    } catch (e: any) {
+      return { ok: false, message: `回滚失败：${e?.message || String(e)}` };
+    }
+  }
+
+  isKeychainAvailable(): boolean {
+    try {
+      return safeStorage.isEncryptionAvailable();
+    } catch {
+      return false;
+    }
+  }
+
+  private saveSettings(): void {
+    const encryptedMcp = (this.settings.mcpServers || []).map((srv) => {
+      if (!srv.env) return srv;
+      const encEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(srv.env)) {
+        encEnv[k] = encryptSecretValue(v);
+      }
+      return { ...srv, env: encEnv };
+    });
+
+    const diskCopy: AppSettings = {
+      ...this.settings,
+      ai: {
+        ...this.settings.ai,
+        apiKey: encryptSecretValue(this.settings.ai.apiKey)
+      },
+      mcpServers: encryptedMcp
+    };
+    fs.writeFileSync(this.settingsPath, JSON.stringify(diskCopy, null, 2), 'utf-8');
+  }
+
+  getSessions(): AgentSession[] {
+    return this.sessions;
+  }
+
+  getSession(id: string): AgentSession | undefined {
+    return this.sessions.find((s) => s.id === id);
+  }
+
+  createSession(title = '新助手任务', workspaceDir?: string): AgentSession {
+    const now = Date.now();
+    const session: AgentSession = {
+      id: `sess_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      workspaceDir: workspaceDir || this.settings.workspaceDir,
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+      screenActions: [],
+      terminalLogs: [],
+      fileDiffs: []
+    };
+    this.sessions.unshift(session);
+    if (this.sessions.length > 40) this.sessions = this.sessions.slice(0, 40);
+    this.saveSessions();
+    return session;
+  }
+
+  upsertSession(session: AgentSession): void {
+    session.updatedAt = Date.now();
+    const idx = this.sessions.findIndex((s) => s.id === session.id);
+    if (idx >= 0) this.sessions[idx] = session;
+    else this.sessions.unshift(session);
+    this.saveSessions();
+  }
+
+  deleteSession(id: string): void {
+    this.sessions = this.sessions.filter((s) => s.id !== id);
+    this.saveSessions();
+  }
+
+  private saveSessions(): void {
+    const compact = this.sessions.map((s) => ({
+      ...s,
+      screenActions: (s.screenActions || []).map((act, idx) =>
+        idx < 6 ? act : { ...act, screenshotDataUrl: undefined }
+      ),
+      messages: (s.messages || []).map((m) => ({
+        ...m,
+        toolCalls: m.toolCalls?.map((tc) => ({ ...tc, screenshotDataUrl: undefined }))
+      }))
+    }));
+    fs.writeFileSync(this.sessionsPath, JSON.stringify(compact, null, 2), 'utf-8');
+  }
+}

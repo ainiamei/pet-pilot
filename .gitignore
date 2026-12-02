@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build & Package Outputs
+out/
+dist/
+release/
+resources/bin/mac-driver
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.idea/
+.vscode/
+
+# Environment & Local Secrets
+.env
+.env.*
+!.env.example

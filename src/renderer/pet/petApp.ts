@@ -1,0 +1,884 @@
+import type { ApprovalRequest, PetPresenceState } from '../../shared/types';
+import { WavVoiceRecorder } from '../shared/wavRecorder';
+
+declare global {
+  interface Window {
+    pilotAPI: any;
+    PetCatalog: any;
+  }
+}
+
+const LOGICAL_W = 280;
+const LOGICAL_H = 330;
+const CENTER_X = 140;
+const GROUND_Y = 308;
+
+const hudTopEl = document.getElementById('hud-top')!;
+const canvas = document.getElementById('pet-canvas') as HTMLCanvasElement;
+const ctx = canvas.getContext('2d')!;
+
+const recBadgeEl = document.getElementById('rec-badge')!;
+const pomoBadgeEl = document.getElementById('pomo-badge')!;
+const pomoTimeEl = document.getElementById('pomo-time')!;
+const cpmBadgeEl = document.getElementById('cpm-badge')!;
+const cpmIconEl = document.getElementById('cpm-icon')!;
+const cpmTextEl = document.getElementById('cpm-text')!;
+
+const swarmBarEl = document.getElementById('swarm-bar')!;
+const swarmTitleEl = document.getElementById('swarm-title')!;
+const swarmFillEl = document.getElementById('swarm-fill')!;
+const swarmWorkersEl = document.getElementById('swarm-workers')!;
+
+const proactivePillEl = document.getElementById('proactive-pill')!;
+const proactiveRunBtn = document.getElementById('proactive-run-btn')!;
+const proactiveCloseBtn = document.getElementById('proactive-close-btn')!;
+let pendingProactivePrompt = '';
+let proactiveHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+const agentNavBarEl = document.getElementById('agent-nav-bar')!;
+const agentPhaseIconEl = document.getElementById('agent-phase-icon')!;
+const agentStatusTextEl = document.getElementById('agent-status-text')!;
+const agentOpenWbBtn = document.getElementById('agent-open-wb-btn')!;
+const agentStopBtn = document.getElementById('agent-stop-btn')!;
+
+const approvalCardEl = document.getElementById('approval-card')!;
+const apprTitleEl = document.getElementById('appr-title')!;
+const apprDetailEl = document.getElementById('appr-detail')!;
+const apprAllowBtn = document.getElementById('appr-allow-btn')!;
+const apprDenyBtn = document.getElementById('appr-deny-btn')!;
+
+const dropFeedCardEl = document.getElementById('drop-feed-card')!;
+const dropSummaryEl = document.getElementById('drop-summary')!;
+const dropCancelBtn = document.getElementById('drop-cancel-btn')!;
+
+const bubbleEl = document.getElementById('speech-bubble')!;
+const speechAiTagEl = document.getElementById('speech-ai-tag')!;
+const speechTextEl = document.getElementById('speech-text')!;
+const speechFooterEl = document.getElementById('speech-footer')!;
+const bubbleOpenWbBtn = document.getElementById('bubble-open-wb')!;
+
+const chatBarEl = document.getElementById('chat-bar')!;
+const chatMicBtn = document.getElementById('chat-mic-btn')!;
+const chatInputEl = document.getElementById('chat-input') as HTMLInputElement;
+const chatSendBtn = document.getElementById('chat-send-btn')!;
+const chatWbBtn = document.getElementById('chat-wb-btn')!;
+const chatCloseBtn = document.getElementById('chat-close-btn')!;
+const petVoiceRecorder = new WavVoiceRecorder();
+
+let viewScale = 1;
+function setupCanvas(): void {
+  const viewW = window.innerWidth || LOGICAL_W;
+  const viewH = window.innerHeight || LOGICAL_H;
+  viewScale = viewW / LOGICAL_W;
+  const dpr = Math.max(2, window.devicePixelRatio || 2);
+  canvas.width = Math.round(viewW * dpr);
+  canvas.height = Math.round(viewH * dpr);
+  ctx.setTransform(dpr * viewScale, 0, 0, dpr * viewScale, 0, 0);
+  hudTopEl.style.transform = `scale(${viewScale})`;
+}
+setupCanvas();
+window.addEventListener('resize', setupCanvas);
+
+const characters: Record<string, any> = { ...window.PetCatalog.BUILTIN_CHARACTERS };
+Object.values(characters).forEach((c) => {
+  if (c.type === 'sprite') window.PetCatalog.getSpriteImage(c);
+});
+
+const state = {
+  character: 'cat',
+  mode: 'roam',
+  motion: 'idle',
+  agentPhase: 'idle' as PetPresenceState['phase'],
+  activeSessionId: '' as string,
+  pendingApproval: null as ApprovalRequest | null,
+  droppedFiles: [] as string[],
+
+  facing: 1,
+  speed: 0,
+  vx: 0,
+  vy: 0,
+  targetLookX: 0,
+  targetLookY: 0,
+  lookX: 0,
+  lookY: 0,
+  ghost: false,
+  bubblesEnabled: true,
+  keySyncEnabled: true,
+  voiceSpeakEnabled: false,
+
+  time: 0,
+  walkPhase: 0,
+  squashX: 1,
+  squashY: 1,
+  squashVelX: 0,
+  squashVelY: 0,
+  jumpY: 0,
+  jumpVy: 0,
+  spinAngle: 0,
+  spinTarget: 0,
+  dangleAngle: 0,
+
+  blinkTimer: 2.5,
+  blinkDuration: 0,
+  happyTimer: 0,
+  dizzyTimer: 0,
+  eatTimer: 0,
+  speakingTimer: 0,
+  idleChatterTimer: 28,
+
+  tapTimestamps: [] as number[],
+  cpm: 0,
+  comboCount: 0,
+  comboResetTimer: 0,
+  activeTypingTimer: 0,
+  leftPawTap: 0,
+  rightPawTap: 0,
+  tapSequence: 0,
+
+  chatOpen: false,
+  snack: null as null | { kind: string; x: number; y: number; vy: number },
+  pomoRemaining: 25 * 60,
+  pomoActive: false,
+  particles: [] as any[]
+};
+
+function activeChar(): any {
+  return characters[state.character] || characters.cat;
+}
+
+let bubbleTimeout: ReturnType<typeof setTimeout> | null = null;
+
+function cleanBubbleMarkdown(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, '[代码片段]')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .trim();
+}
+
+function speakAloudIfEnabled(text: string): void {
+  if (!state.voiceSpeakEnabled || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(
+      text.replace(/[^\u4e00-\u9fa5a-zA-Z0-9，。！？、,.!? ]/g, '').slice(0, 90)
+    );
+    utter.lang = 'zh-CN';
+    utter.pitch = 1.25;
+    utter.rate = 1.08;
+    window.speechSynthesis.speak(utter);
+  } catch {}
+}
+
+function say(
+  text: string,
+  duration = 4000,
+  opts: { force?: boolean; isAI?: boolean; showWbLink?: boolean } = {}
+): void {
+  if (!state.bubblesEnabled && !opts.force && !opts.isAI) return;
+  const cleaned = cleanBubbleMarkdown(text);
+  bubbleEl.classList.toggle('ai-mode', Boolean(opts.isAI));
+  speechAiTagEl.classList.toggle('hidden', !opts.isAI);
+  speechFooterEl.classList.toggle('hidden', !opts.showWbLink);
+  if (opts.isAI) {
+    speechAiTagEl.textContent = `✨ ${activeChar().name} · 灵爪助手`;
+    speakAloudIfEnabled(cleaned);
+  }
+  speechTextEl.textContent = cleaned;
+  bubbleEl.classList.remove('hidden');
+
+  if (bubbleTimeout) clearTimeout(bubbleTimeout);
+  if (duration > 0) {
+    bubbleTimeout = setTimeout(() => {
+      bubbleEl.classList.add('hidden');
+    }, duration);
+  }
+}
+
+function impulseSquash(sx: number, sy: number): void {
+  state.squashX = sx;
+  state.squashY = sy;
+}
+
+function spawnParticle(type: string, x: number, y: number, opts: any = {}): void {
+  if (state.particles.length > 48) state.particles.shift();
+  state.particles.push({
+    type,
+    x,
+    y,
+    vx: opts.vx ?? (Math.random() - 0.5) * 45,
+    vy: opts.vy ?? (-35 - Math.random() * 40),
+    size: opts.size ?? (10 + Math.random() * 6),
+    life: 0,
+    maxLife: opts.maxLife ?? (0.9 + Math.random() * 0.5),
+    color: opts.color ?? '#FF6B81',
+    text: opts.text ?? '',
+    rot: (Math.random() - 0.5) * 0.5,
+    vrot: (Math.random() - 0.5) * 2.5
+  });
+}
+
+function burstHearts(count = 5): void {
+  const colors = ['#FF6B81', '#FF8FA3', '#FF4757', '#FFA502'];
+  for (let i = 0; i < count; i++) {
+    spawnParticle(
+      'heart',
+      CENTER_X + (Math.random() - 0.5) * 54,
+      GROUND_Y - 76 + (Math.random() - 0.5) * 24,
+      { color: colors[i % colors.length], vy: -42 - Math.random() * 45 }
+    );
+  }
+}
+
+function burstSparkles(count = 10): void {
+  const colors = ['#FFD32A', '#00E5FF', '#FF6B81', '#7BED9F'];
+  for (let i = 0; i < count; i++) {
+    const angle = (Math.PI * 2 * i) / count + Math.random() * 0.35;
+    const spd = 48 + Math.random() * 52;
+    spawnParticle('star', CENTER_X, GROUND_Y - 58 - state.jumpY, {
+      color: colors[i % colors.length],
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd - 20
+    });
+  }
+}
+
+function doBackflipTrick(announce = true): void {
+  if (state.jumpY === 0) {
+    state.jumpVy = 360;
+    state.spinAngle = 0;
+    state.spinTarget = state.facing * Math.PI * 2;
+    state.happyTimer = 2.0;
+    impulseSquash(0.78, 1.28);
+    burstSparkles(12);
+    if (announce) say('看招！无敌旋风 360° 后空翻！🌟', 2800);
+  }
+}
+
+// --- Dynamic Cross-Platform Click-Through Hit Testing ---
+let lastHitTestable = false;
+function isPointInPetBody(clientX: number, clientY: number): boolean {
+  const lx = clientX / viewScale;
+  const ly = clientY / viewScale;
+  return lx >= 78 && lx <= 202 && ly >= 190 && ly <= 318;
+}
+
+window.addEventListener('mousemove', (e) => {
+  if (state.ghost) return;
+  const target = e.target as HTMLElement | null;
+  const onHud = Boolean(target && target.closest('.interactive-hud'));
+  const onPet = isPointInPetBody(e.clientX, e.clientY);
+  const shouldHit = state.chatOpen || isPointerDragging || onHud || onPet;
+  if (shouldHit !== lastHitTestable) {
+    lastHitTestable = shouldHit;
+    window.pilotAPI?.setPetHitTestable(shouldHit);
+  }
+});
+
+// --- Pet Dragging, Click & Context Menu ---
+let isPointerDragging = false;
+let hasMovedDuringDrag = false;
+let dragDownScreen = { x: 0, y: 0 };
+
+canvas.addEventListener('mousedown', (e) => {
+  if (e.button === 2) {
+    window.pilotAPI?.openPetContextMenu();
+    return;
+  }
+  if (e.button !== 0 || !isPointInPetBody(e.clientX, e.clientY)) return;
+  isPointerDragging = true;
+  hasMovedDuringDrag = false;
+  dragDownScreen = { x: e.screenX, y: e.screenY };
+  window.pilotAPI?.petDragStart(e.screenX, e.screenY);
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (!isPointerDragging) return;
+  const dist = Math.hypot(e.screenX - dragDownScreen.x, e.screenY - dragDownScreen.y);
+  if (!hasMovedDuringDrag && dist > 4) {
+    hasMovedDuringDrag = true;
+    impulseSquash(0.82, 1.25);
+    say('哇啊啊被拎起来啦！>△<', 2000);
+  }
+  if (hasMovedDuringDrag) {
+    window.pilotAPI?.petDragMove(e.screenX, e.screenY);
+  }
+});
+
+window.addEventListener('mouseup', (e) => {
+  if (!isPointerDragging) return;
+  isPointerDragging = false;
+  window.pilotAPI?.petDragEnd(e.screenX, e.screenY);
+
+  if (!hasMovedDuringDrag) {
+    if (e.altKey) {
+      openChatBar();
+    } else if (e.detail >= 2) {
+      doBackflipTrick(true);
+    } else {
+      state.happyTimer = 1.6;
+      if (state.jumpY === 0) state.jumpVy = 210;
+      impulseSquash(1.2, 0.82);
+      burstHearts(5);
+      say('Option+单击我可下达 AI 任务，也可以直接把文件拖给我吃哦 📂✨', 3200);
+    }
+  }
+});
+
+canvas.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  window.pilotAPI?.openPetContextMenu();
+});
+
+// --- Drag & Feed Files Directly Into Pet's Mouth! ---
+window.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  document.body.classList.add('drag-file-hover');
+  state.eatTimer = 0.85; // Open mouth wide anticipating food/file!
+});
+
+window.addEventListener('dragleave', () => {
+  document.body.classList.remove('drag-file-hover');
+});
+
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  document.body.classList.remove('drag-file-hover');
+  const files = Array.from(e.dataTransfer?.files || []);
+  const paths = files
+    .map((f) => window.pilotAPI?.getFilePath(f) || '')
+    .filter(Boolean);
+
+  if (paths.length === 0) return;
+
+  state.droppedFiles = paths;
+  state.eatTimer = 0.65;
+  state.happyTimer = 1.8;
+  impulseSquash(1.22, 0.82);
+  burstHearts(6);
+
+  const firstBase = paths[0].split(/[\\/]/).pop() || '文件';
+  dropSummaryEl.textContent =
+    paths.length === 1
+      ? `🍽️ 啊呜吃下「${firstBase.slice(0, 14)}」！`
+      : `🍽️ 啊呜吃下 ${paths.length} 个文件！`;
+  dropFeedCardEl.classList.remove('hidden');
+  openChatBar(`请处理我投喂的文件：`);
+});
+
+dropCancelBtn.addEventListener('click', () => {
+  state.droppedFiles = [];
+  dropFeedCardEl.classList.add('hidden');
+});
+
+document.querySelectorAll('.drop-quick-btns button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const prompt = (btn as HTMLElement).dataset.action || '请分析这些文件';
+    const attachments = [...state.droppedFiles];
+    state.droppedFiles = [];
+    dropFeedCardEl.classList.add('hidden');
+    closeChatBar();
+    window.pilotAPI?.sendAgentPrompt({ prompt, attachments, mode: 'auto' });
+  });
+});
+
+// --- Quick Task / Chat Capsule ---
+function openChatBar(prefill = ''): void {
+  state.chatOpen = true;
+  chatInputEl.placeholder = `命令${activeChar().name}干活或聊天…`;
+  if (prefill) chatInputEl.value = prefill;
+  chatBarEl.classList.remove('hidden');
+  window.pilotAPI?.setPetHitTestable(true);
+  window.pilotAPI?.setPetFocusNeeded(true);
+  setTimeout(() => chatInputEl.focus(), 40);
+}
+
+function closeChatBar(): void {
+  if (!state.chatOpen) return;
+  state.chatOpen = false;
+  chatInputEl.blur();
+  chatBarEl.classList.add('hidden');
+  window.pilotAPI?.setPetFocusNeeded(false);
+}
+
+function submitTaskFromPet(): void {
+  const prompt = chatInputEl.value.trim();
+  if (!prompt) return;
+  chatInputEl.value = '';
+  const attachments = [...state.droppedFiles];
+  state.droppedFiles = [];
+  dropFeedCardEl.classList.add('hidden');
+  closeChatBar();
+
+  impulseSquash(1.14, 0.88);
+  say('收到指令！马上开工 ⚡', 2400, { force: true, isAI: true });
+  window.pilotAPI?.sendAgentPrompt({
+    sessionId: state.activeSessionId || undefined,
+    prompt,
+    attachments: attachments.length ? attachments : undefined,
+    mode: 'auto'
+  });
+}
+
+chatInputEl.addEventListener('paste', (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  for (const item of items) {
+    if (item.type.startsWith('image/')) {
+      const blob = item.getAsFile();
+      if (!blob) continue;
+      e.preventDefault();
+      const reader = new FileReader();
+      reader.onload = async (ev) => {
+        const dataUrl = ev.target?.result;
+        if (typeof dataUrl !== 'string') return;
+        const saved = await window.pilotAPI?.savePastedImage(dataUrl);
+        if (saved?.ok && saved.filePath) {
+          state.droppedFiles.push(saved.filePath);
+          state.eatTimer = 0.6;
+          say(`🖼️ 已粘贴截图（共 ${state.droppedFiles.length} 张附件），输入指令回车即可看图解答！`, 3400, { force: true });
+          if (!chatInputEl.value.trim()) {
+            chatInputEl.value = '请帮我看一下这张截图里的内容：';
+          }
+        }
+      };
+      reader.readAsDataURL(blob);
+    }
+  }
+});
+
+chatInputEl.addEventListener('keydown', (e) => {
+  e.stopPropagation();
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    submitTaskFromPet();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeChatBar();
+  }
+});
+
+async function togglePetVoiceDictation(): Promise<void> {
+  if (!state.chatOpen) {
+    openChatBar();
+  }
+  if (petVoiceRecorder.isRecording()) {
+    chatMicBtn.classList.remove('recording');
+    chatMicBtn.textContent = '⏳';
+    const wavB64 = await petVoiceRecorder.stopAndEncodeWavBase64();
+    chatMicBtn.textContent = '🎙️';
+    if (!wavB64) return;
+    say('正在端侧离线转写你的语音… 🎧', 3000, { force: true });
+    const res = await window.pilotAPI?.transcribeAudio(wavB64);
+    if (res?.ok && res.text) {
+      chatInputEl.value = (chatInputEl.value ? chatInputEl.value + ' ' : '') + res.text;
+      chatInputEl.focus();
+      say(`听清啦：「${res.text.slice(0, 38)}」✨`, 2800, { force: true });
+    } else {
+      say(`语音未识别：${res?.error || '未检测到清晰人声'}`, 3200, { force: true });
+    }
+  } else {
+    try {
+      await petVoiceRecorder.start();
+      chatMicBtn.classList.add('recording');
+      say('🎙️ 正在聆听，说完再点麦克风或按 Option+V 结束…', 8000, { force: true });
+    } catch {
+      say('⚠️ 请在系统隐私设置中允许麦克风权限哦', 3500, { force: true });
+    }
+  }
+}
+
+chatMicBtn.addEventListener('click', () => {
+  togglePetVoiceDictation();
+});
+chatSendBtn.addEventListener('click', () => submitTaskFromPet());
+chatWbBtn.addEventListener('click', () => {
+  closeChatBar();
+  window.pilotAPI?.openWorkbench('tasks', state.activeSessionId);
+});
+chatCloseBtn.addEventListener('click', () => closeChatBar());
+
+// --- Agent Presence & Approval Controls ---
+agentOpenWbBtn.addEventListener('click', () => {
+  window.pilotAPI?.openWorkbench('tasks', state.activeSessionId);
+});
+bubbleOpenWbBtn.addEventListener('click', () => {
+  window.pilotAPI?.openWorkbench('tasks', state.activeSessionId);
+});
+agentStopBtn.addEventListener('click', () => {
+  window.pilotAPI?.stopAgentRun();
+});
+
+proactiveRunBtn.addEventListener('click', () => {
+  const prompt = pendingProactivePrompt;
+  pendingProactivePrompt = '';
+  proactivePillEl.classList.add('hidden');
+  if (!prompt) return;
+  impulseSquash(1.16, 0.86);
+  say('💡 收到！正在为你智能解析剪贴板内容…', 2800, { force: true, isAI: true });
+  window.pilotAPI?.openWorkbench('tasks');
+  window.pilotAPI?.sendAgentPrompt({ prompt, mode: 'auto' });
+});
+
+proactiveCloseBtn.addEventListener('click', () => {
+  pendingProactivePrompt = '';
+  proactivePillEl.classList.add('hidden');
+});
+
+apprAllowBtn.addEventListener('click', () => {
+  if (state.pendingApproval) {
+    window.pilotAPI?.resolveApproval(state.pendingApproval.id, true);
+  }
+});
+apprDenyBtn.addEventListener('click', () => {
+  if (state.pendingApproval) {
+    window.pilotAPI?.resolveApproval(state.pendingApproval.id, false);
+  }
+});
+
+function applySettingsToPet(settings: any): void {
+  if (!settings?.pet) return;
+  const petCfg = settings.pet;
+
+  Object.keys(characters).forEach((k) => {
+    if (!window.PetCatalog.BUILTIN_CHARACTERS[k]) delete characters[k];
+  });
+  if (Array.isArray(petCfg.customCharacters)) {
+    petCfg.customCharacters.forEach((c: any) => {
+      if (c?.id) {
+        characters[c.id] = c;
+        if (c.type === 'sprite') window.PetCatalog.getSpriteImage(c);
+      }
+    });
+  }
+
+  if (petCfg.currentCharacter && characters[petCfg.currentCharacter]) {
+    state.character = petCfg.currentCharacter;
+  }
+  const wasGhost = state.ghost;
+  state.mode = petCfg.behaviorMode || 'roam';
+  state.ghost = Boolean(petCfg.ghostMode);
+  state.bubblesEnabled = petCfg.bubblesEnabled !== false;
+  state.keySyncEnabled = petCfg.keySyncEnabled !== false;
+  state.voiceSpeakEnabled = Boolean(petCfg.voiceSpeakEnabled);
+  document.body.classList.toggle('ghost-mode', state.ghost);
+
+  if (wasGhost && !state.ghost) {
+    lastHitTestable = false;
+    say('👻 已退出幽灵穿透模式，重新恢复互动啦！✨', 3200, { force: true });
+  } else if (!wasGhost && state.ghost) {
+    say('👻 已开启幽灵穿透（可在主工作台顶部或按 Option+G 随时恢复）', 3800, { force: true });
+  }
+
+  if (state.mode === 'coding') {
+    state.pomoActive = true;
+    pomoBadgeEl.classList.remove('hidden');
+  } else {
+    state.pomoActive = false;
+    pomoBadgeEl.classList.add('hidden');
+  }
+}
+
+// Subscribe to Main Process IPC
+window.pilotAPI?.getInitState().then((init: any) => {
+  if (init?.settings) applySettingsToPet(init.settings);
+});
+
+window.pilotAPI?.onSettingsUpdate((settings: any) => {
+  applySettingsToPet(settings);
+});
+
+window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
+  state.agentPhase = presence.phase;
+  if (presence.sessionId) state.activeSessionId = presence.sessionId;
+  state.pendingApproval = presence.pendingApproval || null;
+
+  const activePhases = ['planning', 'coding', 'browsing', 'computer_use'];
+  const showNav = activePhases.includes(presence.phase);
+  agentNavBarEl.classList.toggle('hidden', !showNav);
+  agentNavBarEl.classList.toggle('computer-use', presence.phase === 'computer_use');
+
+  if (showNav) {
+    const icons: Record<string, string> = {
+      planning: '🧠',
+      coding: '💻',
+      browsing: '🌐',
+      computer_use: '🧭'
+    };
+    agentPhaseIconEl.textContent = icons[presence.phase] || '⚡';
+    agentStatusTextEl.textContent = presence.statusText || '正在执行任务…';
+  }
+
+  recBadgeEl.classList.toggle('hidden', !presence.isRecordingDemo);
+
+  const workers = presence.swarmWorkers || [];
+  if (workers.length > 0) {
+    const doneCnt = workers.filter((w) => w.status === 'done' || w.status === 'error').length;
+    const pct = Math.round((doneCnt / workers.length) * 100);
+    swarmTitleEl.textContent = `🐝 多智能体并行协同 (${doneCnt}/${workers.length})`;
+    swarmFillEl.style.width = `${pct}%`;
+    swarmWorkersEl.innerHTML = workers
+      .map((w) => {
+        const icon = w.status === 'done' ? '✓' : w.status === 'error' ? '✕' : '⏳';
+        return `<span class="swarm-chip">${icon} ${w.title}</span>`;
+      })
+      .join('');
+    swarmBarEl.classList.remove('hidden');
+  } else {
+    swarmBarEl.classList.add('hidden');
+  }
+
+  if (presence.phase === 'approval_needed' && presence.pendingApproval) {
+    apprTitleEl.textContent = `⚠️ ${presence.pendingApproval.title}`;
+    apprDetailEl.textContent = presence.pendingApproval.detail;
+    approvalCardEl.classList.remove('hidden');
+    if (state.jumpY === 0) state.jumpVy = 220;
+    window.pilotAPI?.setPetHitTestable(true);
+  } else {
+    approvalCardEl.classList.add('hidden');
+  }
+});
+
+window.pilotAPI?.onPetHostTick((data: any) => {
+  if (!data) return;
+  if (data.motion) state.motion = data.motion;
+  if (data.facing) state.facing = data.facing;
+  if (typeof data.speed === 'number') state.speed = data.speed;
+  if (typeof data.vx === 'number') state.vx = data.vx;
+  if (typeof data.lookX === 'number') state.targetLookX = data.lookX;
+  if (typeof data.lookY === 'number') state.targetLookY = data.lookY;
+});
+
+window.pilotAPI?.onPetCommand((cmd: any) => {
+  if (!cmd) return;
+  if (cmd.type === 'speak') {
+    if (cmd.celebrate) doBackflipTrick(false);
+    if (cmd.isError) state.dizzyTimer = 2.0;
+    say(cmd.text, 8500, { force: true, isAI: true, showWbLink: true });
+  } else if (cmd.type === 'feed') {
+    state.eatTimer = 1.3;
+    state.snack = { kind: cmd.kind || 'fish', x: CENTER_X, y: 60, vy: 30 };
+    say('啊呜——好吃！能量加满 ✨', 2800, { force: true });
+  } else if (cmd.type === 'trick') {
+    doBackflipTrick(true);
+  } else if (cmd.type === 'openChat') {
+    openChatBar();
+  } else if (cmd.type === 'toggleVoiceChat') {
+    togglePetVoiceDictation();
+  } else if (cmd.type === 'blurChat') {
+    closeChatBar();
+  } else if (cmd.type === 'keyTap') {
+    if (!state.keySyncEnabled || state.mode === 'sleep') return;
+    state.tapTimestamps.push(state.time);
+    state.comboCount += 1;
+    state.comboResetTimer = 3.5;
+    state.activeTypingTimer = 2.0;
+    state.tapSequence += 1;
+    if (cmd.hand === 'left') state.leftPawTap = 1.0;
+    else state.rightPawTap = 1.0;
+    impulseSquash(1.04, 0.96);
+  } else if (cmd.type === 'proactiveHint') {
+    pendingProactivePrompt = cmd.prompt || '';
+    proactiveRunBtn.textContent = `${cmd.icon || '💡'} ${cmd.label || '点我智能处理'}`;
+    proactivePillEl.classList.remove('hidden');
+    if (proactiveHideTimer) clearTimeout(proactiveHideTimer);
+    proactiveHideTimer = setTimeout(() => {
+      proactivePillEl.classList.add('hidden');
+    }, 12000);
+  } else if (cmd.type === 'land') {
+    impulseSquash(1.25, 0.78);
+  }
+});
+
+// --- 60fps Render Loop ---
+let lastTs = performance.now();
+
+function drawParticles(): void {
+  for (const p of state.particles) {
+    const progress = p.life / p.maxLife;
+    const alpha = progress < 0.2 ? progress / 0.2 : 1 - (progress - 0.2) / 0.8;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    if (p.type === 'heart') {
+      ctx.fillStyle = p.color;
+      const s = p.size * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, s * 0.6);
+      ctx.bezierCurveTo(-s * 1.2, -s * 0.4, -s * 0.6, -s * 1.3, 0, -s * 0.5);
+      ctx.bezierCurveTo(s * 0.6, -s * 1.3, s * 1.2, -s * 0.4, 0, s * 0.6);
+      ctx.fill();
+    } else if (p.type === 'star') {
+      ctx.fillStyle = p.color;
+      const r = p.size * 0.55;
+      ctx.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const rad = i % 2 === 0 ? r : r * 0.4;
+        const ang = (i * Math.PI) / 4;
+        if (i === 0) ctx.moveTo(Math.cos(ang) * rad, Math.sin(ang) * rad);
+        else ctx.lineTo(Math.cos(ang) * rad, Math.sin(ang) * rad);
+      }
+      ctx.closePath();
+      ctx.fill();
+    } else if (p.type === 'text') {
+      ctx.font = `700 ${Math.round(p.size)}px -apple-system, monospace`;
+      ctx.fillStyle = p.color;
+      ctx.textAlign = 'center';
+      ctx.fillText(p.text, 0, 0);
+    }
+    ctx.restore();
+  }
+}
+
+function tick(now: number): void {
+  const dt = Math.min(0.05, (now - lastTs) / 1000);
+  lastTs = now;
+  state.time += dt;
+
+  state.lookX += (state.targetLookX - state.lookX) * Math.min(1, dt * 12);
+  state.lookY += (state.targetLookY - state.lookY) * Math.min(1, dt * 12);
+
+  state.blinkTimer -= dt;
+  if (state.blinkTimer <= 0) {
+    state.blinkDuration = 0.14;
+    state.blinkTimer = 2.5 + Math.random() * 4.0;
+  }
+  if (state.blinkDuration > 0) state.blinkDuration -= dt;
+  if (state.happyTimer > 0) state.happyTimer -= dt;
+  if (state.dizzyTimer > 0) state.dizzyTimer -= dt;
+  if (state.eatTimer > 0) state.eatTimer -= dt;
+
+  if (state.leftPawTap > 0) state.leftPawTap = Math.max(0, state.leftPawTap - dt * 7.5);
+  if (state.rightPawTap > 0) state.rightPawTap = Math.max(0, state.rightPawTap - dt * 7.5);
+  if (state.activeTypingTimer > 0) state.activeTypingTimer = Math.max(0, state.activeTypingTimer - dt);
+  if (state.comboResetTimer > 0) {
+    state.comboResetTimer -= dt;
+    if (state.comboResetTimer <= 0) state.comboCount = 0;
+  }
+
+  // Rolling CPM
+  while (state.tapTimestamps.length > 0 && state.tapTimestamps[0] < state.time - 10) {
+    state.tapTimestamps.shift();
+  }
+  state.cpm =
+    state.tapTimestamps.length === 0
+      ? 0
+      : Math.round(
+          (state.tapTimestamps.length / Math.max(2.0, state.time - state.tapTimestamps[0] + 0.35)) * 60
+        );
+
+  const showCpm = state.keySyncEnabled && state.activeTypingTimer > 0;
+  cpmBadgeEl.classList.toggle('hidden', !showCpm);
+  if (showCpm) {
+    const over = state.cpm >= 220;
+    cpmBadgeEl.classList.toggle('overdrive', over);
+    cpmIconEl.textContent = over ? '🔥' : '⌨️';
+    cpmTextEl.textContent = `${state.cpm} CPM${state.comboCount >= 10 ? ` · x${state.comboCount}` : ''}`;
+  }
+
+  if (state.motion === 'walk') {
+    state.walkPhase += dt * Math.max(8, Math.min(18, state.speed * 0.13));
+  } else {
+    state.walkPhase = 0;
+  }
+
+  const targetDangle =
+    state.motion === 'drag' ? Math.max(-0.45, Math.min(0.45, -state.vx * 0.0009)) : 0;
+  state.dangleAngle += (targetDangle - state.dangleAngle) * Math.min(1, dt * 14);
+
+  state.squashVelX += ((1 - state.squashX) * 190 - state.squashVelX * 14) * dt;
+  state.squashVelY += ((1 - state.squashY) * 190 - state.squashVelY * 14) * dt;
+  state.squashX += state.squashVelX * dt;
+  state.squashY += state.squashVelY * dt;
+
+  if (state.jumpY > 0 || state.jumpVy !== 0) {
+    state.jumpVy -= 980 * dt;
+    state.jumpY += state.jumpVy * dt;
+    if (state.jumpY <= 0) {
+      state.jumpY = 0;
+      state.jumpVy = 0;
+      state.spinAngle = 0;
+      state.spinTarget = 0;
+      impulseSquash(1.22, 0.8);
+    }
+  }
+  if (state.spinTarget !== 0) {
+    state.spinAngle += (state.spinTarget - state.spinAngle) * Math.min(1, dt * 10);
+  }
+
+  if (state.snack) {
+    state.snack.vy += 420 * dt;
+    state.snack.y += state.snack.vy * dt;
+    if (state.snack.y >= GROUND_Y - 52) {
+      state.snack = null;
+      state.eatTimer = 0.62;
+      state.happyTimer = 1.6;
+      impulseSquash(1.18, 0.85);
+      burstHearts(6);
+    }
+  }
+
+  if (state.mode === 'coding' && state.pomoActive) {
+    state.pomoRemaining = Math.max(0, state.pomoRemaining - dt);
+    const m = Math.floor(state.pomoRemaining / 60);
+    const s = Math.floor(state.pomoRemaining % 60);
+    pomoTimeEl.textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  for (let i = state.particles.length - 1; i >= 0; i--) {
+    const p = state.particles[i];
+    p.life += dt;
+    if (p.life >= p.maxLife) {
+      state.particles.splice(i, 1);
+      continue;
+    }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.rot += p.vrot * dt;
+  }
+
+  ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+  // Agent Phase Embodied Mapping:
+  // If Agent is actively coding or doing computer_use, show desk & focus glasses automatically!
+  const agentWorkingCoding =
+    state.agentPhase === 'coding' || state.agentPhase === 'computer_use';
+  const showDesk =
+    agentWorkingCoding ||
+    state.mode === 'coding' ||
+    (state.keySyncEnabled && state.activeTypingTimer > 0 && state.mode !== 'sleep');
+  const showGlasses =
+    state.agentPhase === 'planning' || agentWorkingCoding || state.mode === 'coding';
+
+  window.PetCatalog.drawCharacter(ctx, activeChar(), CENTER_X, GROUND_Y, {
+    ...state,
+    showDesk,
+    showCodingGlasses: showGlasses,
+    realTimeTapMode: state.keySyncEnabled && !agentWorkingCoding
+  });
+
+  if (state.snack) {
+    ctx.save();
+    ctx.font = "24px 'Apple Color Emoji', 'Segoe UI Emoji', sans-serif";
+    ctx.textAlign = 'center';
+    const icons: Record<string, string> = { fish: '🐟', cake: '🍰', boba: '🧋', bone: '🍖' };
+    ctx.fillText(icons[state.snack.kind] || '🍓', state.snack.x, state.snack.y);
+    ctx.restore();
+  }
+
+  drawParticles();
+  requestAnimationFrame(tick);
+}
+
+setTimeout(() => {
+  say(
+    `你好呀！我是灵爪超级助手「${activeChar().name}」，Option+单击下达任务，也可直接拖文件喂我哦 🐾`,
+    5200,
+    { force: true }
+  );
+}, 500);
+
+requestAnimationFrame(tick);

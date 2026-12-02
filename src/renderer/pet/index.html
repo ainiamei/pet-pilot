@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PetPilot Companion</title>
+  <link rel="stylesheet" href="./pet.css" />
+</head>
+<body>
+  <div id="stage">
+    <div id="hud-top">
+      <!-- Status Badges Row -->
+      <div id="badge-row">
+        <div id="rec-badge" class="hud-pill rec-pill hidden">
+          <span class="pomo-dot"></span>
+          <span id="rec-text">录制示范中…</span>
+        </div>
+        <div id="pomo-badge" class="hud-pill hidden">
+          <span class="pomo-dot"></span>
+          <span id="pomo-time">25:00</span>
+        </div>
+        <div id="cpm-badge" class="hud-pill cpm-pill hidden">
+          <span id="cpm-icon">⌨️</span>
+          <span id="cpm-text">0 CPM</span>
+        </div>
+      </div>
+
+      <!-- Proactive Context Awareness Lightbulb Pill -->
+      <div id="proactive-pill" class="interactive-hud hidden">
+        <button id="proactive-run-btn" type="button">💡 发现报错日志 · 点我排错</button>
+        <button id="proactive-close-btn" type="button" title="忽略">✕</button>
+      </div>
+
+      <!-- Multi-Agent Parallel Swarm Progress Bar -->
+      <div id="swarm-bar" class="interactive-hud hidden">
+        <div class="swarm-top">
+          <span id="swarm-title">🐝 多智能体并行协同 (0/0)</span>
+        </div>
+        <div class="swarm-track">
+          <div id="swarm-fill"></div>
+        </div>
+        <div id="swarm-workers"></div>
+      </div>
+
+      <!-- Embodied Agent Live Execution Bar (Navigator + Stop + Open Workbench) -->
+      <div id="agent-nav-bar" class="interactive-hud hidden">
+        <div class="nav-top">
+          <span id="agent-phase-icon">🧠</span>
+          <span id="agent-status-text">正在思考…</span>
+        </div>
+        <div class="nav-actions">
+          <button id="agent-open-wb-btn" type="button" title="展开主工作台">🖥️ 详情</button>
+          <button id="agent-stop-btn" type="button" class="stop-btn" title="紧急暂停 (Esc)">⏸ 停止</button>
+        </div>
+      </div>
+
+      <!-- Human-in-the-Loop Raised Approval Card -->
+      <div id="approval-card" class="interactive-hud hidden">
+        <div class="appr-title" id="appr-title">⚠️ 需要你批准操作</div>
+        <div class="appr-detail" id="appr-detail"></div>
+        <div class="appr-btns">
+          <button id="appr-allow-btn" type="button" class="allow-btn">✅ 批准执行</button>
+          <button id="appr-deny-btn" type="button" class="deny-btn">✕ 拦截</button>
+        </div>
+      </div>
+
+      <!-- Drag-and-Feed File Action Card -->
+      <div id="drop-feed-card" class="interactive-hud hidden">
+        <div class="drop-header">
+          <span id="drop-summary">🍽️ 吃下 1 个文件！想怎么处理？</span>
+          <button id="drop-cancel-btn" type="button">✕</button>
+        </div>
+        <div class="drop-quick-btns">
+          <button type="button" data-action="请帮我阅读并总结这些文件的核心要点">📊 提取总结</button>
+          <button type="button" data-action="请检查这些文件的内容并给出优化或处理建议">🔍 审查分析</button>
+          <button type="button" data-action="请根据文件内容帮我整理归类或生成报告">📂 整理报告</button>
+        </div>
+      </div>
+
+      <!-- Speech Bubble -->
+      <div id="speech-bubble" class="interactive-hud hidden">
+        <div id="speech-ai-tag" class="hidden">✨ 灵爪助手</div>
+        <div id="speech-text"></div>
+        <div id="speech-footer" class="hidden">
+          <button id="bubble-open-wb" type="button">🖥️ 在工作台查看完整执行记录 →</button>
+        </div>
+      </div>
+
+      <!-- Floating Quick Task / Chat Input Capsule -->
+      <div id="chat-bar" class="interactive-hud hidden">
+        <button id="chat-mic-btn" type="button" title="端侧离线语音输入 (Option+V)">🎙️</button>
+        <input
+          id="chat-input"
+          type="text"
+          maxlength="320"
+          placeholder="下达任务或聊天… (Enter 执行)"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button id="chat-send-btn" type="button" title="发送执行">➤</button>
+        <button id="chat-wb-btn" type="button" title="打开主工作台">🖥️</button>
+        <button id="chat-close-btn" type="button" title="收起 (Esc)">✕</button>
+      </div>
+    </div>
+
+    <canvas id="pet-canvas"></canvas>
+  </div>
+
+  <script src="../renderer.js"></script>
+  <script type="module" src="./petApp.ts"></script>
+</body>
+</html>
