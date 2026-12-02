@@ -24,7 +24,7 @@ import { RemoteGateway } from './remote/remoteGateway';
 import { RemoteChannels } from './remote/remoteSettings';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
-import { DurableTasks, type TaskInput } from './agent/durableTasks';
+import { DurableTasks, taskLane, type TaskInput } from './agent/durableTasks';
 import { recordRegression } from './agent/regressionFeedback';
 import { PersonalEvents } from './connectors/personalEvents';
 import { auditOfficeDelivery } from './office/deliveryAudit';
@@ -71,6 +71,7 @@ function resolveBrandIconPath(): string {
 }
 
 app.setName('PetPilot');
+if (process.platform === 'win32') app.setAppUserModelId('com.petpilot.assistant');
 
 // Seamlessly migrate legacy ~/Library/Application Support/pet-pilot data to PetPilot on first rebrand launch
 function migrateLegacyUserDataIfNeeded(): void {
@@ -137,6 +138,7 @@ let selectionCompanion: SelectionCompanionManager;
 let appUpdater: AppUpdaterManager;
 let sharedModelRouter: ModelRouter;
 let orchestrator: AgentOrchestrator;
+let backgroundOrchestrator: AgentOrchestrator;
 let remoteGateway: RemoteGateway;
 let remoteChannels: RemoteChannels;
 let personalAgenda: PersonalAgendaConnector;
@@ -338,6 +340,7 @@ function createPetWindow(): void {
     alwaysOnTop: true,
     skipTaskbar: true,
     focusable: false,
+    icon: resolveBrandIconPath() || undefined,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       sandbox: false,
@@ -380,7 +383,7 @@ function createWorkbenchWindow(showImmediately = true): void {
     minHeight: 600,
     title: 'PetPilot · 灵爪超级个人助手',
     ...(iconPath ? { icon: iconPath } : {}),
-    backgroundColor: store.getSettings().workbenchTheme === 'light' ? '#fff' : '#10141d',
+    backgroundColor: store.getSettings().workbenchTheme === 'dark' ? '#10141d' : '#fff',
     show: showImmediately,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
@@ -559,8 +562,9 @@ function buildSharedMenu(): Menu {
 }
 
 function setupTray(): void {
-  // Create clean empty 16x16 template image + title on macOS, or small colored icon on Windows
-  const icon = nativeImage.createEmpty();
+  const iconPath = resolveBrandIconPath();
+  const icon = process.platform === 'darwin' || !iconPath ? nativeImage.createEmpty() :
+    nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
   tray = new Tray(icon);
   tray.setTitle('🐾');
   tray.setToolTip('PetPilot · 灵爪超级助手');
@@ -575,13 +579,6 @@ function setupTray(): void {
 function setupMacDockAndAppMenu(): void {
   if (process.platform === 'darwin') {
     app.setActivationPolicy('regular');
-    const iconPath = resolveBrandIconPath();
-    if (iconPath) {
-      const dockIcon = nativeImage.createFromPath(iconPath);
-      if (!dockIcon.isEmpty()) {
-        app.dock?.setIcon(dockIcon);
-      }
-    }
     app.dock?.setMenu(
       Menu.buildFromTemplate([
         {
@@ -887,30 +884,46 @@ function createLocalBriefSession(content: string) {
   return session;
 }
 
+function stageTaskFile(sourceFile: string, directory: string) {
+  if (fs.realpathSync(sourceFile) !== sourceFile) throw new Error('来源文件已移动或变成链接。');
+  const handle = fs.openSync(sourceFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fs.fstatSync(handle);
+    if (!stat.isFile() || stat.size > 25_000_000) throw new Error('来源需要是 25 MB 以内的普通文件。');
+    const copy = path.join(directory, path.basename(sourceFile));
+    const bytes = Buffer.alloc(stat.size + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const count = fs.readSync(handle, bytes, size, bytes.length - size, size);
+      if (!count) break;
+      size += count;
+    }
+    if (size !== stat.size || fs.fstatSync(handle).mtimeMs !== stat.mtimeMs) throw new Error('来源文件正在更新，请稍后重试。');
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(copy, bytes.subarray(0, size), { flag: 'wx', mode: 0o600 });
+    return copy;
+  } finally { fs.closeSync(handle); }
+}
+
 function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string }, sourceFile?: string) {
   if (input.key && durableTasks.knows(input.key)) return;
-  const existing = input.sessionId && store.getSession(input.sessionId);
+  const isolated = taskLane(input.mode) === 'background';
+  if (input.mode === 'deep_research' && (input.attachments?.length || sourceFile)) throw new Error('深度研究使用公开网页来源。');
+  const existing = !isolated && input.sessionId && store.getSession(input.sessionId);
   if (existing && durableTasks.ownsSession(existing.id)) throw new Error('该会话已有待执行任务。可新建会话并行排队。');
-  const workspace = input.source === 'chat' ? undefined : path.join(store.getSettings().workspaceDir, 'PetPilot Tasks', randomUUID());
-  if (workspace) fs.mkdirSync(workspace, { recursive: true });
-  if (workspace && sourceFile) {
-    if (fs.realpathSync(sourceFile) !== sourceFile) throw new Error('来源文件已移动或变成链接。');
-    const handle = fs.openSync(sourceFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  const workspace = input.source === 'chat' && !isolated ? undefined : path.join(store.getSettings().workspaceDir, 'PetPilot Tasks', randomUUID());
+  if (workspace) {
+    fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
     try {
-      const stat = fs.fstatSync(handle);
-      if (!stat.isFile() || stat.size > 25_000_000) throw new Error('来源不是可复制的小文件。');
-      const copy = path.join(workspace, path.basename(sourceFile));
-      const bytes = Buffer.alloc(stat.size + 1);
-      let size = 0;
-      while (size < bytes.length) {
-        const count = fs.readSync(handle, bytes, size, bytes.length - size, size);
-        if (!count) break;
-        size += count;
+      if (sourceFile) input.attachments = [stageTaskFile(sourceFile, workspace)];
+      else if (isolated && input.attachments?.length) {
+        input.attachments = input.attachments.map((file, index) =>
+          stageTaskFile(fs.realpathSync(file), path.join(workspace, 'inputs', String(index + 1))));
       }
-      if (size !== stat.size || fs.fstatSync(handle).mtimeMs !== stat.mtimeMs) throw new Error('来源文件正在更新，请稍后重试。');
-      fs.writeFileSync(copy, bytes.subarray(0, size), { flag: 'wx', mode: 0o600 });
-      input.attachments = [copy];
-    } finally { fs.closeSync(handle); }
+    } catch (error) {
+      fs.rmSync(workspace, { recursive: true, force: true });
+      throw error;
+    }
   }
   const session = existing || store.createSession(input.label, workspace);
   const job = durableTasks.enqueue({ ...input, sessionId: session.id });
@@ -965,7 +978,7 @@ function registerIPC(): void {
     const updated = store.updateSettings(patch);
     if (patch.pet) wakePetSimulation?.();
     if (patch.workbenchTheme) {
-      nativeTheme.themeSource = updated.workbenchTheme === 'light' ? 'light' : 'dark';
+      nativeTheme.themeSource = updated.workbenchTheme === 'dark' ? 'dark' : 'light';
       workbenchWindow?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#10141d' : '#fff');
     }
     if (petWindow && !petWindow.isDestroyed() && updated.pet.petScale !== prevScale) {
@@ -1034,6 +1047,7 @@ function registerIPC(): void {
 
   ipcMain.handle('pilot:compact-session', async (_e, sessionId: string) => {
     try {
+      if (durableTasks.ownsSession(sessionId)) throw new Error('请等待当前任务结束后再压缩上下文。');
       return { ok: true, ...await orchestrator.compactSessionHistory(sessionId) };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
@@ -1102,7 +1116,7 @@ function registerIPC(): void {
       if (!prompt && !attachments.length) throw new Error('请输入任务或添加附件。');
       const job = enqueueTask({ source: 'chat', prompt, label: prompt.slice(0, 60) || '附件任务', attachments,
         sessionId: typeof params.sessionId === 'string' ? params.sessionId : undefined,
-        mode: ['auto', 'safe_code', 'computer_use', 'deep_research'].includes(params.mode) ? params.mode : 'auto',
+        mode: ['auto', 'safe_code', 'computer_use', 'deep_research', 'background'].includes(params.mode) ? params.mode : 'auto',
         browserProfile: BROWSER_PROFILES.includes(params.browserProfile) ? params.browserProfile : browserEngine.getState().profile,
         skillId: typeof params.skillId === 'string' ? params.skillId : undefined });
       return { ok: true, sessionId: job?.sessionId };
@@ -1767,13 +1781,18 @@ function startAutomationDaemon(): void {
 
 app.whenReady().then(() => {
   if (!hasSingleInstanceLock) return;
+  const iconPath = resolveBrandIconPath();
+  if (app.dock && iconPath) {
+    const icon = nativeImage.createFromPath(iconPath);
+    if (!icon.isEmpty()) app.dock.setIcon(icon);
+  }
   store = new AppStore();
-  nativeTheme.themeSource = store.getSettings().workbenchTheme === 'light' ? 'light' : 'dark';
+  nativeTheme.themeSource = store.getSettings().workbenchTheme === 'dark' ? 'dark' : 'light';
   osDriver = new OSDriver();
   somAnnotator = new SoMAnnotator();
   browserEngine = new SemanticBrowserEngine((state) => {
     if (workbenchWindow && !workbenchWindow.isDestroyed()) workbenchWindow.webContents.send('pilot:controlled-browser-state', state);
-  });
+  }, iconPath || undefined);
   sharedModelRouter = new ModelRouter();
   pluginManager = new PluginManager(() => broadcastPluginState());
   knowledgeBase = new LocalKnowledgeBase((st) => {
@@ -1868,20 +1887,32 @@ app.whenReady().then(() => {
   });
 
   personalAgenda = new PersonalAgendaConnector(osDriver);
+  backgroundOrchestrator = new AgentOrchestrator({
+    store, osDriver, somAnnotator, browserEngine: new SemanticBrowserEngine(), pluginManager, knowledgeBase,
+    getPetWindow: () => null,
+    getWorkbenchWindow: () => null,
+    onPresenceChange: () => {},
+    onSessionUpdate: (session) => broadcastToAll('pilot:session-updated', session),
+    onSettingsChanged: () => {},
+    onPetSpeak: () => {}
+  });
   const dataDir = path.join(app.getPath('userData'), 'petpilot-data');
+  const workerFor = (mode: TaskInput['mode']) => taskLane(mode) === 'background' ? backgroundOrchestrator : orchestrator;
   durableTasks = new DurableTasks(path.join(dataDir, 'tasks.json'), {
-    available: (job) => !orchestrator.isBusy() && !demoRecorder.isBusy() && (!job.owner || remoteGateway?.hasOwner(job.owner)),
+    available: (job) => !workerFor(job.mode).isBusy() && (taskLane(job.mode) === 'background' || !demoRecorder.isBusy()) &&
+      (!job.owner || remoteGateway?.hasOwner(job.owner)),
     session: (id) => store.getSession(id),
     execute: (job) => {
-      const run = () => job.resume ? orchestrator.resumeTask(job.sessionId, job.resume) : orchestrator.sendMessage({
+      const worker = workerFor(job.mode);
+      const run = () => job.resume ? worker.resumeTask(job.sessionId, job.resume) : worker.sendMessage({
         sessionId: job.sessionId, prompt: job.prompt, mode: job.mode, executionId: job.id, attachments: job.attachments,
         browserProfile: job.browserProfile, skillId: job.skillId, sourceContext: job.sourceContext,
         remote: job.source === 'remote' || job.source === 'event'
       });
-      return job.owner ? remoteGateway.runPersisted(job.owner, job.sessionId, job.createdAt, run) : run();
+      return job.owner ? remoteGateway.runPersisted(job.owner, job.sessionId, job.createdAt, run, taskLane(job.mode) === 'background') : run();
     },
     changed: (jobs) => broadcastToAll('pilot:background-updated', jobs),
-    stop: () => orchestrator.stopActiveRun()
+    stop: (job) => workerFor(job.mode).stopActiveRun()
   });
   personalEvents = new PersonalEvents(path.join(dataDir, 'event-versions.json'), {
     rules: () => store.getSettings().eventRules ?? [],

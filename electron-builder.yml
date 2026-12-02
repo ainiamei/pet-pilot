@@ -11,6 +11,8 @@ files:
   - package.json
 
 extraResources:
+  - from: build/icon.png
+    to: icon.png
   - from: resources/bin
     to: bin
     filter:

@@ -10,6 +10,7 @@
     "predev": "node build/prepare-dev.cjs",
     "dev": "electron-vite dev",
     "build": "electron-vite build",
+    "prestart": "node build/prepare-dev.cjs",
     "start": "electron-vite preview",
     "pack:mac": "node build/pack-mac.cjs",
     "verify:mac": "node build/verify-mac-dmg.cjs",

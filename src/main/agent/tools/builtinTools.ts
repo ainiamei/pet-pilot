@@ -32,11 +32,12 @@ import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
 import { handleVisualFallback, sameDesktopWindow, type VisualActionState } from './visualControl';
 
 import { inspectBrowserEffect, type BrowserEffectJournal } from '../browserEffects';
-import type { EvidenceTarget } from '../browserEvidenceReview';
+import { newSubmissionReceipts, type EvidenceTarget } from '../browserEvidenceReview';
 import { verifyDesktopCheck } from '../taskChecks';
 import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
 import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
+import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
 
 export class BrowserProgress {
   private lastSignature = '';
@@ -67,6 +68,7 @@ export interface ToolExecutionContext {
   currentCwd: string;
   setCurrentCwd: (nextCwd: string) => void;
   aiConfig: AIModelConfig;
+  publicWebOnly?: boolean;
   osDriver: OSDriver;
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
@@ -100,6 +102,7 @@ export interface ToolExecutionOutput {
   browserEvidenceTarget?: EvidenceTarget;
   observedPopup?: boolean;
   observedSubmission?: boolean;
+  clickBlockedBeforeDispatch?: boolean;
   desktopVerification?: Extract<DesktopCheck, { type: 'desktop_value' }>;
   data?: unknown;
   screenshotDataUrl?: string;
@@ -446,6 +449,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             description:
               'list_tabs/new_tab/switch_tab/close_tab 管理内置标签页；list_downloads/wait_for_download 可检查下载状态并取得已完成文件的路径。navigate: 打开网址; snapshot: 刷新 @b 元素树; click_ref: 点击 @b 元素; fill_ref: 填写输入框; select_ref: 选择下拉菜单项; hover_ref: 悬停展开菜单; press_key: 网页按键(如 Escape/Tab/ArrowDown); wait_for_text: 等待页面出现指定文字; upload_files: 静默上传本地文件; connect_external_browser: 接管用户真实 Chrome/Edge 已登录标签页; use_builtin_browser: 切回内置沙箱浏览器'
           },
+          preview: { type: 'boolean', description: 'snapshot 时同时保留网页缩略图，默认只读取语义内容' },
           url: { type: 'string', description: 'navigate 时的网址，或 connect_external_browser 时的自定义 CDP 地址(可选)' },
           ref: {
             type: 'string',
@@ -467,7 +471,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           timeoutMs: { type: 'number', description: '等待目标文字的毫秒数' },
           option: { type: 'string', description: '当 action=select_ref 时要选中的下拉选项文本或 value' },
           key: { type: 'string', description: '当 action=press_key 时的按键名（如 Escape, Enter, Tab, ArrowDown）' },
-          pressEnter: { type: 'boolean', description: '设为 true 才提交一次，默认只填写' },
+          pressEnter: { type: 'boolean', description: '只在提交字段关联的原生表单时设为 true。自定义提交在填完后执行独立操作。' },
           files: {
             type: 'array',
             items: { type: 'string' },
@@ -1148,6 +1152,16 @@ export async function executeBuiltinTool(
 
     case 'web_search_and_read': {
       const act = String(args.action || 'search');
+      if (ctx.publicWebOnly) {
+        if (act === 'read_url') {
+          const page = await readResearchSource(String(args.url ?? ''), ctx.signal);
+          return { text: `${page.title}\n${page.url}\n\n${page.text.slice(0, 8000)}` };
+        }
+        const query = String(args.query ?? '').trim();
+        if (!query) return { outcome: 'blocked', text: '搜索词不能为空。' };
+        const urls = await searchResearchWeb(query, ctx.signal);
+        return { text: urls.join('\n') || '未找到公开网页。' };
+      }
       if (act === 'read_url') {
         return { text: await fastReadWebUrl(String(args.url || '')) };
       }
@@ -1425,7 +1439,7 @@ async function handleBrowserControl(
     snap = await ctx.browserEngine.scroll(action === 'scroll_down' ? 'down' : 'up');
     note = `已向${action === 'scroll_down' ? '下' : '上'}滚动页面`;
   } else {
-    snap = await ctx.browserEngine.snapshot();
+    snap = await ctx.browserEngine.snapshot(action === 'snapshot' && args.preview === true);
     note = `已提取当前网页语义快照`;
   }
 
@@ -1439,6 +1453,20 @@ async function handleBrowserControl(
       if (verified.found) ctx.browserEffects?.confirmReceipt(effect.key);
       note = verified.found ? '动作后核验到预期回执。' : '操作可能已经发出，回执未核验。请查询已有记录，避免再次提交。';
     }
+  }
+  if (beforeSubmission && outcome === 'dispatched' && snap.url === beforeSubmission.url) {
+    // A submit handler can start navigation just after its DOM action returns.
+    // Reobserve only this tab and site while awaiting the live result.
+    const deadline = Date.now() + 750;
+    do {
+      const page = await ctx.browserEngine.readEvidencePage();
+      if (page && (page.tabId !== beforeSubmission.tabId || new URL(page.url).origin !== new URL(beforeSubmission.url).origin)) break;
+      if (page && (page.url !== snap.url || newSubmissionReceipts(beforeSubmission, page).length)) {
+        snap = await ctx.browserEngine.snapshot();
+        break;
+      }
+      await delay(100, undefined, { signal: ctx.signal });
+    } while (Date.now() < deadline && ctx.browserEngine.getActionTabId() === beforeSubmission.tabId);
   }
   if (snap.refreshing) note += ' 页面正在切换，请获取新快照或等待回执。';
   const modeBadge = snap.mode === 'external_cdp' ? '🔗外部真实浏览器' : '🌐内置受控浏览器';
@@ -1458,13 +1486,14 @@ async function handleBrowserControl(
   const state = ctx.browserEngine.getState();
   const target = snap.mode === 'builtin' && !snap.refreshing && state.activeTabId && state.url === snap.url && !state.loading
     ? { tabId: state.activeTabId, url: snap.url } : undefined;
-  const observedSubmission = Boolean(target && beforeSubmission && effect && outcome === 'dispatched' && beforeSubmission.url === effect.url);
+  const observedSubmission = Boolean(target && beforeSubmission && effect && outcome === 'dispatched' &&
+    target.tabId === beforeSubmission.tabId && beforeSubmission.url === effect.url &&
+    new URL(target.url).origin === new URL(beforeSubmission.url).origin);
   if (observedSubmission && effect && beforeSubmission && target) {
     ctx.browserEffects?.observeSubmission(effect.key, beforeSubmission, target);
   }
-  const observedPopup = Boolean(target && beforeClick?.activeTabId && outcome === 'dispatched' &&
-    !beforeClick.tabs?.some((tab) => tab.id === target.tabId) &&
-    state.tabs?.some((tab) => tab.id === target.tabId && tab.openerId === beforeClick.activeTabId));
+  const observedPopup = Boolean(beforeClick?.activeTabId && outcome === 'dispatched' && state.tabs?.some((tab) =>
+    tab.id === state.activeTabId && tab.openerId === beforeClick.activeTabId && !beforeClick.tabs?.some((prior) => prior.id === tab.id)));
   return {
     data: { url: snap.url, title: snap.title, textExcerpt: snap.textExcerpt,
       tabId: ctx.browserEngine.getState().activeTabId, download: openedDownload },
@@ -1482,6 +1511,7 @@ async function handleBrowserControl(
     browserEvidenceTarget: target,
     observedPopup,
     observedSubmission,
+    clickBlockedBeforeDispatch: action === 'click_ref' && outcome === 'blocked',
     outcome: outcome === 'blocked' || outcome === 'unknown' ? 'blocked' : 'ok'
   };
 }
@@ -1632,6 +1662,10 @@ async function handleDesktopSemanticControl(
     }
     ctx.signal.throwIfAborted();
     const inspected = await inspectTreeWithOcrFallback(appName, ctx);
+    const focused = ctx.desktopState?.front;
+    if (focused?.trusted && (focused.isSelf || focused.appName?.toLowerCase() !== appName.toLowerCase())) {
+      return { outcome: 'blocked', text: `当前无法确认「${appName}」已激活。前台应用：${focused.appName || '未知'}。请核对前台窗口后再操作。` };
+    }
     const dump = formatSemanticTree(inspected.mergedElements);
     ctx.onScreenAction({
       id: `scr_${Date.now()}`,
@@ -1644,9 +1678,10 @@ async function handleDesktopSemanticControl(
 
     if (!inspected.trusted && !inspected.usedOcrFallback) {
       return {
-        text: `已启动「${appName}」，但当前尚未开启系统辅助功能（Accessibility）权限，无法读取 @u 语义控件树。请优先尝试 os_script 脚本操控，或引导用户开启辅助功能权限。`
+        outcome: 'blocked', text: `无法读取「${appName}」的语义控件树。请检查系统辅助功能权限。`
       };
     }
+    if (!focused?.trusted || !focused.appName) return { outcome: 'blocked', text: '无法确认目标窗口仍在前台，请重新定位。' };
     return {
       text: `已启动并连接「${appName}」${inspected.usedOcrFallback ? '（检测到自绘界面，已自动融合端侧极速 OCR 文本锚点 @ocr）' : ''}，当前可操作节点列表：\n${dump}`
     };
@@ -1655,7 +1690,7 @@ async function handleDesktopSemanticControl(
   if (action === 'inspect_tree') {
     const inspected = await inspectTreeWithOcrFallback(appName, ctx);
     if (!inspected.trusted && !inspected.usedOcrFallback) {
-      return { text: '未开启辅助功能权限，无法读取 @u 语义控件树。' };
+      return { outcome: 'blocked', text: '未开启辅助功能权限，无法读取 @u 语义控件树。' };
     }
     const dump = formatSemanticTree(inspected.mergedElements);
     ctx.onScreenAction({

@@ -18,6 +18,7 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { canonicalResearchUrl, isPublicResearchAddress } from './src/main/research/publicWeb'",
   "export { queryCodeSymbols } from './src/main/agent/codeSymbols'",
   "export { DurableTasks } from './src/main/agent/durableTasks'",
+  "export { AppStore } from './src/main/store/appStore'",
   "export { PersonalEvents } from './src/main/connectors/personalEvents'",
   "export { recordRegression } from './src/main/agent/regressionFeedback'",
   "export { isMorningBriefDue, formatMorningBrief } from './src/main/connectors/personalAgenda'"
@@ -26,7 +27,8 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
 process.env.NODE_PATH = path.resolve(__dirname, '../node_modules');
 require('node:module').Module._initPaths();
 const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, runDeepResearch, queryCodeSymbols,
-  canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression } = require(bundle);
+  canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression,
+  AppStore } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -99,6 +101,13 @@ async function testRemote() {
   assert.equal(gateway.receive(telegram, input), '已接收。');
   assert.equal(gateway.receive(telegram, input), '已接收。');
   await until(() => approval, 'Approval card was not emitted');
+  const owner = { provider: 'telegram', operator: '123', recipient: '123' };
+  await gateway.runPersisted(owner, 'research-session', Date.now(), async () => ({
+    id: 'research-session', workspaceDir: workspace,
+    messages: [{ role: 'assistant', runStatus: 'completed', content: 'Independent research complete.' }]
+  }), true);
+  assert.ok(notices.some(([recipient, text]) => recipient === '123' && text.includes('Independent research complete.')));
+  assert.equal(pending, 'approve-origin');
   assert.equal(gateway.receive(feishu, { ...input, operator: '456', recipient: '789', decision: approval.yes }), '审批已处理或过期。');
   assert.equal(gateway.receive(telegram, { ...input, decision: approval.yes }), '已批准。');
   assert.equal(gateway.receive(telegram, { ...input, decision: approval.no }), '审批已处理或过期。');
@@ -276,6 +285,16 @@ function testMorning() {
   assert.match(text, /permission fixture/);
 }
 
+function testAppearance() {
+  const file = path.join(app.getPath('userData'), 'petpilot-data', 'settings.json');
+  assert.equal(new AppStore().getSettings().workbenchTheme, 'light');
+  for (const [settings, expected] of [[{}, 'light'], [{ workbenchTheme: 'unknown' }, 'light'], [{ workbenchTheme: 'dark' }, 'dark']]) {
+    fs.writeFileSync(file, JSON.stringify(settings));
+    assert.equal(new AppStore().getSettings().workbenchTheme, expected);
+  }
+  fs.rmSync(file);
+}
+
 async function testDurableTasks() {
   const file = path.join(scratch, 'durable-queue.json');
   const sessions = new Map();
@@ -306,6 +325,49 @@ async function testDurableTasks() {
   await until(() => recovered.list()[0].status === 'completed', 'Checkpoint did not resume');
   assert.equal(calls, 2);
   assert.equal(new DurableTasks(file, deps).list()[0].status, 'completed');
+  released();
+}
+
+async function testTaskLanes() {
+  const queueFile = path.join(scratch, 'parallel-queue.json');
+  const sessions = new Map();
+  const running = new Map();
+  const queue = new DurableTasks(queueFile, {
+    available: () => true,
+    session: (id) => sessions.get(id),
+    changed() {},
+    execute: async (job) => {
+      const session = sessions.get(job.sessionId);
+      const runStatus = await new Promise((resolve) => running.set(job.id, resolve));
+      session.messages.push({ id: job.id, role: 'assistant', executionId: job.id, runStatus });
+      return session;
+    },
+    stop: (job) => running.get(job.id)('stopped')
+  });
+  const add = (sessionId, mode) => {
+    sessions.set(sessionId, { messages: [] });
+    return queue.enqueue({ sessionId, source: 'chat', label: mode, prompt: 'fixture', mode });
+  };
+  const desktop = add('desktop', 'computer_use');
+  const waitingDesktop = add('desktop-next', 'auto');
+  const background = add('office', 'background');
+  const research = add('research', 'deep_research');
+  const state = (job) => queue.list().find(({ id }) => id === job.id).status;
+  queue.drain();
+  await until(() => running.has(desktop.id) && running.has(background.id), 'Expected two distinct workers');
+  assert.equal(state(waitingDesktop), 'queued');
+  assert.equal(state(research), 'queued');
+  queue.cancel(background.id);
+  await until(() => state(background) === 'cancelled', 'Background cancel did not target its worker');
+  await wait(0);
+  queue.drain();
+  await until(() => running.has(research.id), 'Research did not start while desktop was waiting');
+  running.get(research.id)('completed');
+  await until(() => state(research) === 'completed', 'Research did not finish');
+  assert.equal(state(desktop), 'running');
+  assert.equal(state(waitingDesktop), 'queued');
+  running.get(desktop.id)('completed');
+  await until(() => state(desktop) === 'completed', 'Desktop fixture did not finish');
 }
 
 async function testEventsAndFeedback() {
@@ -340,7 +402,8 @@ async function testEventsAndFeedback() {
 app.whenReady().then(async () => {
   try {
     for (const [name, run] of Object.entries({ remote: testRemote, telegram: testTelegramTransport, profiles: testProfiles,
-      research: testResearch, symbols: testSymbols, morning: testMorning, durableTasks: testDurableTasks, eventsAndFeedback: testEventsAndFeedback })) {
+      research: testResearch, symbols: testSymbols, morning: testMorning, appearance: testAppearance, durableTasks: testDurableTasks, taskLanes: testTaskLanes,
+      eventsAndFeedback: testEventsAndFeedback })) {
       await run();
       console.log('PASS ' + name);
     }

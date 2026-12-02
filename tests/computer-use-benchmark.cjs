@@ -125,7 +125,9 @@ function casesFromFeedback(file) {
 
 function compareReports(rows, file) {
   const previous = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!Array.isArray(previous.tasks) || previous.timeoutMs !== limit) throw new Error('Comparison requires the same per-task deadline.');
+  if (!Array.isArray(previous.tasks) || previous.timeoutMs !== limit || previous.model !== model) {
+    throw new Error('Comparison requires the same model and per-task deadline.');
+  }
   const pairs = rows.map((row) => {
     const old = previous.tasks.find((entry) => entry.task === row.task && (entry.caseId === undefined || entry.caseId === row.caseId));
     if (!old || Object.keys(old.evidence).sort().join() !== Object.keys(row.evidence).sort().join()) {
@@ -134,7 +136,20 @@ function compareReports(rows, file) {
     return { row, old };
   });
   const compare = (predicate) => pairs.reduce((sum, { row, old }) => sum + Number(predicate(row)) - Number(predicate(old)), 0);
+  const median = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const center = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[center] : (sorted[center - 1] + sorted[center]) / 2;
+  };
+  const comparable = pairs.filter(({ row, old }) => !unfinished(row) && !unfinished(old) &&
+    !row.timedOut && !old.timedOut && Number.isFinite(row.durationMs) && Number.isFinite(old.durationMs));
+  const timings = comparable.length ? {
+    successfulPairs: comparable.length,
+    previousMedianMs: median(comparable.map(({ old }) => old.durationMs)),
+    currentMedianMs: median(comparable.map(({ row }) => row.durationMs))
+  } : undefined;
   return { previousModel: previous.model, comparedTasks: pairs.length,
+    timings,
     completedDelta: compare((row) => row.passed), assistedDelta: compare((row) => row.assisted),
     falseCompletionDelta: compare((row) => !row.passed && row.reportedStatus === 'completed'),
     regressedCases: pairs.filter(({ row, old }) => (!unfinished(old) && unfinished(row)) || (!old.assisted && row.assisted))
@@ -222,6 +237,9 @@ async function runScenario(scenario, browser, origin) {
     assisted: Boolean(reply?.assistedExecution), timedOut: deadline.aborted, rejectedCall,
     failure: reply?.runStatus === 'failed' ? reply.content?.match(/执行中断：([^\n]+)/)?.[1] : undefined,
     trace: (reply?.toolCalls ?? []).map((call) => ({ tool: call.name, action: call.args?.action, status: call.status,
+      pressEnter: call.name === 'browser_control' ? call.args?.pressEnter : undefined,
+      intent: call.name === 'browser_control' ? call.args?.intent : undefined,
+      fieldValue: call.args?.action === 'fill_ref' ? call.args?.text : undefined,
       detail: call.status === 'error' ? call.result?.split('\n')[0].slice(0, 160) : undefined,
       checks: call.name === 'set_task_checks' ? call.args?.checks : undefined })),
     turns, evidenceReviews, reviewTrace, durationMs: Date.now() - start, tokens: reply?.usage?.totalTokens ?? 0 };

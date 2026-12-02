@@ -10,7 +10,7 @@ export type AgentPhase =
   | 'completed'
   | 'error';
 
-export type ExecutionMode = 'auto' | 'safe_code' | 'computer_use' | 'deep_research';
+export type ExecutionMode = 'auto' | 'safe_code' | 'computer_use' | 'deep_research' | 'background';
 
 export interface PlanStep {
   title: string;
@@ -188,8 +188,8 @@ export interface SessionTokenStats extends TokenUsage {
 }
 
 export type BrowserCheck =
-  | { type: 'page_text'; url: string; expected: string; label?: string }
-  | { type: 'input_value'; url: string; expected: string; label?: string; displayValue?: string; exactValue?: boolean };
+  | { type: 'page_text'; url: string; expected: string; label?: string; tabId?: string }
+  | { type: 'input_value'; url: string; expected: string; label?: string; displayValue?: string; exactValue?: boolean; tabId?: string };
 export type DesktopCheck =
   | { type: 'desktop_text'; app?: string; expected: string }
   | { type: 'window_title'; app?: string; expected: string }
@@ -231,7 +231,13 @@ export interface TaskCheckpoint {
   unverifiedBrowserFields?: string[];
   fileOutputs?: FileOutputCheck[];
   nextStep?: string;
-  recentActions: Array<{ tool: string; action?: string; status: 'pending' | 'reported' | 'unconfirmed' }>;
+  olderUnverifiedActions?: boolean;
+  recentActions: Array<{
+    tool: string;
+    action?: string;
+    status: 'pending' | 'reported' | 'unconfirmed' | 'verified';
+    proof?: FileOutputCheck | Extract<DesktopCheck, { type: 'desktop_value' }>;
+  }>;
 }
 
 export interface BackgroundTask {
@@ -242,6 +248,7 @@ export interface BackgroundTask {
   status: 'queued' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled';
   createdAt: number;
   updatedAt: number;
+  lane?: 'foreground' | 'background';
   detail?: string;
 }
 

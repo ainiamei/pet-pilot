@@ -50,7 +50,7 @@ export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
       {jobs.length === 0 && <p className="settings-hint">暂无任务。</p>}
       {jobs.slice(0, 15).map((job) => <div className="connection-actions" key={job.id}>
         <button type="button" className="link-btn" onClick={() => openSession(job.sessionId)}>{job.label}</button>
-        <span className="tier-tag">{statuses[job.status]}</span>
+        <span className="tier-tag">{job.lane === 'background' ? '后台 · ' : ''}{statuses[job.status]}</span>
         {job.detail && <span className="settings-hint">{job.detail}</span>}
         {['queued', 'waiting', 'running'].includes(job.status) && <button type="button" className="btn btn-ghost"
           onClick={() => void window.pilotAPI.cancelBackgroundTask(job.id)}>停止</button>}

@@ -167,18 +167,18 @@ export class RemoteGateway {
       (!owner.profile || settings.profile === owner.profile));
   }
 
-  async runPersisted(owner: RemoteTaskOwner, sessionId: string, createdAt: number, run: () => Promise<AgentSession>): Promise<AgentSession> {
+  async runPersisted(owner: RemoteTaskOwner, sessionId: string, createdAt: number, run: () => Promise<AgentSession>, isolated = false): Promise<AgentSession> {
     const stage = this.connections.get(owner.provider);
-    if (!stage || !this.hasOwner(owner) || this.active) throw new Error('指定远程会话未连接。');
+    if (!stage || !this.hasOwner(owner) || (!isolated && this.active)) throw new Error('指定远程会话未连接。');
     const job: Queued = { stage, text: '', research: false, at: createdAt };
-    this.active = { job, sessionId };
+    if (!isolated) this.active = { job, sessionId };
     try {
       const session = await run();
       await this.deliver(job, session).catch(() => this.deps.onDeliveryError?.(owner.provider));
       return session;
     } finally {
       for (const [id, item] of this.pending) if (item.job === job) { clearTimeout(item.expires); this.pending.delete(id); }
-      this.active = undefined;
+      if (!isolated) this.active = undefined;
     }
   }
 

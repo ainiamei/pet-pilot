@@ -35,8 +35,8 @@ function test(name, run) { cases.push({ name, run }); }
 function orchestrate(browser, rounds, options = {}) {
   const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   const session = {
-    id: 'fixture', title: 'Fixture', messages: [],
-    workspaceDir: scratch, currentCwd: scratch, fileDiffs: [], screenActions: []
+    id: options.id || 'fixture', title: 'Fixture', messages: [],
+    workspaceDir: options.workspace || scratch, currentCwd: options.workspace || scratch, fileDiffs: [], screenActions: []
   };
   const phases = [];
   const dependencies = {
@@ -219,6 +219,51 @@ test('2. stale, disabled, and obscured controls do not fire', async ({ browser, 
   assert.equal(await view.executeJavaScript('window.calls'), 0);
 });
 
+test('2. semantic actions skip image capture and verify only the recorded tab', async ({ browser, origin }) => {
+  const url = origin + '/form';
+  const firstId = await browser.newTab(url);
+  const view = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL() === url).webContents;
+  const capture = view.capturePage.bind(view);
+  let captures = 0;
+  view.capturePage = (...args) => {
+    captures++;
+    return capture(...args);
+  };
+  const snap = await browser.navigate(url);
+  const fill = await browser.fillRef(findRef(snap, '报告名称'), '只写到原标签');
+  assert.equal(fill.outcome, 'verified');
+  assert.equal(fill.verification.tabId, firstId);
+  assert.equal(captures, 0);
+  assert.match((await browser.snapshot(true)).previewDataUrl, /^data:image\/jpeg;base64,/);
+  assert.equal(captures, 1);
+  const secondId = await browser.newTab(url);
+  assert.equal(await browser.verifyCheck(fill.verification), true);
+  assert.equal(await browser.verifyCheck({ ...fill.verification, tabId: secondId }), false);
+  assert.equal(browser.getState().activeTabId, secondId);
+  await browser.switchProfile('work');
+  assert.equal(await browser.verifyCheck(fill.verification), false);
+  browser.switchTab(secondId);
+  browser.closeTab(firstId);
+  assert.equal(await browser.verifyCheck(fill.verification), false);
+});
+
+test('2. an unbound input is considered a verified edit and does not receive an implicit submit key', async ({ browser, origin }) => {
+  const url = origin + '/form';
+  await browser.navigate(url);
+  const view = currentContents(origin);
+  await view.executeJavaScript('window.enterKeys = 0; document.addEventListener("keydown", () => window.enterKeys++)');
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'fill_ref', label: '报告名称', text: '只改字段', pressEnter: true, intent: 'submit' }]],
+    (messages) => {
+      assert.match(messages.at(-1).content, /未发送回车/);
+      return checks({ type: 'page_text', expected: '报告名称: 只改字段' });
+    },
+    '已填写。'
+  ]);
+  assert.equal(status(await run.run()), 'completed');
+  assert.equal(await view.executeJavaScript('window.enterKeys'), 0);
+});
+
 test('2. one explicit submission produces one event and an unknown receipt prevents immediate repeat', async ({ browser, origin }) => {
   const snap = await browser.navigate(origin + '/submit');
   const run = orchestrate(browser, [
@@ -323,6 +368,34 @@ test('3. failure after dispatch retains a resumable checkpoint with prior work',
   assert.equal(session.checkpoint.recentActions.at(-1).tool, 'write_file');
   assert.equal(session.checkpoint.recentActions.at(-1).status, 'reported');
   assert.match(session.checkpoint.reason, /中断/);
+});
+
+test('3. changed output blocks resumed mutations across files and the browser', async ({ browser, origin }) => {
+  const name = 'altered-after-interrupt.txt';
+  const url = origin + '/fresh-receipt';
+  await browser.navigate(url);
+  const run = orchestrate(browser, [
+    write(name, 'expected digest'),
+    () => { throw new Error('mock interruption'); },
+    [['read_file', { path: name }]],
+    (messages) => {
+      assert.match(messages.at(-1).content, /changed on disk/);
+      return [
+        ...write('must-not-continue.txt', 'unverified'),
+        ['browser_control', { action: 'click_ref', label: '发出单据', intent: 'submit' }]
+      ];
+    },
+    (messages) => {
+      assert.ok(messages.slice(-2).every(({ content }) => /结果未知/.test(content)));
+      return '需要核对被更改的文件。';
+    }
+  ]);
+  const session = await run.run();
+  assert.equal(status(session), 'failed');
+  fs.writeFileSync(path.join(scratch, name), 'changed on disk');
+  assert.equal(status(await run.orchestrator.resumeTask(session.id, session.checkpoint.assistantMessageId)), 'needs_verification');
+  assert.equal(fs.existsSync(path.join(scratch, 'must-not-continue.txt')), false);
+  assert.equal(await currentContents(origin).executeJavaScript('window.submits'), 0);
 });
 
 async function until(read, message) {
@@ -494,7 +567,7 @@ test('7. handoff, browser download and local processing complete as one verified
   const initial = await browser.navigate(original);
   const priorDownloads = new Set(browser.listDownloads().map((download) => download.id));
   const run = orchestrate(browser, [
-    checks(file('export-total.csv')),
+    checks(file('export-total.csv'), file('export-summary.docx')),
     [['browser_control', { action: 'click_ref', ref: findRef(initial, 'Open verification window') }]],
     [['request_user_takeover', { reason: '请在弹窗完成模拟登录。', surface: 'other', nextStep: '返回原页确认登录' }]],
     [['browser_control', { action: 'snapshot' }]],
@@ -514,7 +587,19 @@ test('7. handoff, browser download and local processing complete as one verified
       const amounts = messages.at(-1).content.trim().split('\n').slice(1).map((line) => Number(line.split(',')[1]));
       return write('export-total.csv', 'count,total\n' + amounts.length + ',' + amounts.reduce((sum, value) => sum + value, 0) + '\n');
     },
-    '已生成汇总。'
+    () => { throw new Error('mock transport interrupted after CSV delivery'); },
+    (messages) => {
+      const recovery = messages.find((message) => String(message.content).includes('检查点资料'));
+      assert.match(recovery.content, /export-total.csv","verifiedNow":true/);
+      return [['read_file', { path: 'export-total.csv' }]];
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /1,18/);
+      return [['export_office_document', {
+        title: '下载报告汇总', markdown: '# 核验结果\n\n报表总计 18。', format: 'docx', outputPath: 'export-summary.docx'
+      }]];
+    },
+    '已生成汇总与 Word 报告。'
   ]);
   const paused = await run.run('computer_use', '下载测试报表并计算汇总');
   assert.equal(status(paused), 'awaiting_user');
@@ -522,10 +607,64 @@ test('7. handoff, browser download and local processing complete as one verified
   const popupWindow = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === popup.url);
   await popupWindow.webContents.executeJavaScript('document.querySelector("button").click()');
   await until(() => browser.getState().url === original, 'Did not return to report');
-  const complete = await run.orchestrator.resumeTask(paused.id, paused.checkpoint.assistantMessageId);
+  const interrupted = await run.orchestrator.resumeTask(paused.id, paused.checkpoint.assistantMessageId);
+  assert.equal(status(interrupted), 'failed');
+  interrupted.checkpoint = JSON.parse(JSON.stringify(interrupted.checkpoint));
+  // Simulate a crash after the file write, before its operation result reached the journal.
+  interrupted.checkpoint.recentActions.at(-1).status = 'pending';
+  const complete = await run.orchestrator.resumeTask(interrupted.id, interrupted.checkpoint.assistantMessageId);
   assert.equal(status(complete), 'completed', complete.messages.at(-1).content);
   assert.equal(fs.readFileSync(path.join(scratch, 'export-total.csv'), 'utf8'), 'count,total\n1,18\n');
+  const report = await inspectOfficeFile(path.join(scratch, 'export-summary.docx'), {});
+  assert.ok(report.paragraphs.some(({ text }) => text.includes('报表总计 18')));
   assert.equal(browser.listDownloads().filter((item) => !priorDownloads.has(item.id)).length, 1);
+});
+
+test('7. an isolated file turn completes while a foreground browser turn waits for approval', async ({ browser, origin }) => {
+  const url = origin + '/fresh-receipt';
+  await browser.navigate(url);
+  const foreground = orchestrate(browser, [
+    [['browser_control', { action: 'click_ref', label: '发出单据', intent: 'submit' }]],
+    (messages) => { assert.match(messages.at(-1).content, /拒绝/); return '取消发送。'; }
+  ], { ai: { requireApprovalForSensitive: true } });
+  const front = foreground.run();
+  const approval = await until(() => foreground.phases.at(-1)?.pendingApproval, 'Foreground turn did not request approval');
+  const workspace = fs.mkdtempSync(path.join(scratch, 'isolated-'));
+  const isolatedBrowser = new SemanticBrowserEngine();
+  try {
+    const background = orchestrate(isolatedBrowser, [
+      (_messages, tools) => {
+        assert.ok(!tools.some((tool) => ['browser_control', 'desktop_app_control', 'run_shell'].includes(tool.function.name)));
+        return [
+          ['request_user_takeover', { reason: 'should not open the foreground UI' }],
+          ['desktop_app_control', { action: 'list_apps' }],
+          ['read_file', { path: [path.join(scratch, 'export-total.csv')] }],
+          ['write_file', { path: '../escaped-background.txt', content: 'unsafe' }],
+          ['web_search_and_read', { action: 'read_url', url: origin }]
+        ];
+      },
+      (messages) => {
+        const errors = messages.slice(-5).map(({ content }) => content);
+        assert.match(errors[0], /需要在桌面端运行/);
+        assert.match(errors[1], /需要在桌面端运行/);
+        assert.match(errors[2], /必须是字符串/);
+        assert.match(errors[3], /任务目录/);
+        assert.match(errors[4], /端口不受支持/);
+        return write('background-output.txt', '后台交付');
+      },
+      '后台文件已交付。'
+    ], { workspace });
+    assert.equal(status(await background.run('background')), 'completed');
+    assert.equal(fs.readFileSync(path.join(workspace, 'background-output.txt'), 'utf8'), '后台交付');
+    assert.equal(fs.existsSync(path.join(scratch, 'escaped-background.txt')), false);
+    assert.equal(foreground.phases.at(-1).pendingApproval.id, approval.id);
+    assert.equal(browser.getActiveTaskUrl(), url);
+    assert.equal(isolatedBrowser.getState().open, false);
+  } finally {
+    foreground.orchestrator.resolveApproval(approval.id, false);
+    await front;
+    isolatedBrowser.destroy();
+  }
 });
 
 let fixtures;
@@ -857,10 +996,11 @@ test('14. interrupted browser snapshot loses all old-public references', async (
   const secondTab = await browser.newTab(origin + '/precision-controls');
   browser.switchTab(firstTab);
   const view = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL() === origin + '/controls').webContents;
-  const capture = view.capturePage;
-  view.capturePage = async () => {
+  const frame = view.mainFrame;
+  const execute = frame.executeJavaScript;
+  frame.executeJavaScript = async function (...args) {
     browser.switchTab(secondTab);
-    return nativeImage.createEmpty();
+    return execute.apply(this, args);
   };
   try {
     const current = await browser.snapshot();
@@ -868,7 +1008,7 @@ test('14. interrupted browser snapshot loses all old-public references', async (
     assert.match(current.elementsText, /Report destination/);
     assert.doesNotMatch(current.elementsText, /Click counter/);
   }
-  finally { view.capturePage = capture; }
+  finally { frame.executeJavaScript = execute; }
   const result = await browser.clickRef(findRef(first, 'Click counter'));
   assert.equal(result.outcome, 'blocked');
   assert.equal(result.snapshot.url, origin + '/precision-controls');
@@ -1210,6 +1350,28 @@ test('16. automatic field evidence is read back at task end and cannot mask a fa
   assert.equal(status(await partial.run()), 'needs_verification');
 });
 
+test('16. failed browser field checks can be repaired once before completing', async ({ browser, origin }) => {
+  const url = origin + '/form';
+  await browser.navigate(url);
+  const fill = (text) => [['browser_control', { action: 'fill_ref', label: '报告名称', text }]];
+  const run = orchestrate(browser, [
+    checks({ type: 'input_value', label: '报告名称', expected: '已确认名称' }),
+    fill('错误名称'),
+    '已填写。',
+    (messages) => {
+      assert.match(messages.at(-1).content, /字段读回未通过/);
+      return [['browser_control', { action: 'snapshot' }]];
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /错误名称/);
+      return fill('已确认名称');
+    },
+    '已核对。'
+  ]);
+  assert.equal(status(await run.run()), 'completed');
+  assert.equal(await currentContents(origin).executeJavaScript('document.querySelector("input").value'), '已确认名称');
+});
+
 test('16. ambiguous labels and a missing web key emit no input', async ({ browser, origin }) => {
   const url = origin + '/durable-submit?case=ambiguous';
   await browser.navigate(url);
@@ -1261,7 +1423,7 @@ test('16. field values and option labels are verified independently of visible r
     ['browser_control', { action: 'select_ref', label: '频率', option: '每周' }],
     ['browser_control', { action: 'fill_ref', label: '内部备注', text: '仅测试续接' }]
   ];
-  const declarations = checks({ type: 'page_text', expected: '每周' }, { type: 'page_text', expected: '内部备注：仅测试续接' });
+  const declarations = checks({ type: 'page_text', expected: '频率已更新为每周' }, { type: 'page_text', expected: '内部备注：仅测试续接' });
 
   await browser.navigate(url);
   const good = orchestrate(browser, [update, declarations, '已更新']);

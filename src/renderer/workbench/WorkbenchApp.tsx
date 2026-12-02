@@ -489,7 +489,7 @@ export const WorkbenchApp: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = settings?.workbenchTheme ?? 'dark';
+    document.documentElement.dataset.theme = settings?.workbenchTheme ?? 'light';
   }, [settings?.workbenchTheme]);
 
   useEffect(() => {
@@ -597,10 +597,11 @@ export const WorkbenchApp: React.FC = () => {
   };
 
   const handleSend = async (overridePrompt?: string) => {
-    if (!desktopAvailable || turnRunning || compacting || pastingImages || replayingSkill || submitting.current) return;
+    if (!desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current) return;
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
     if (!text) return;
+    if (turnRunning && execMode !== 'background' && execMode !== 'deep_research' && !/^\/research\s/i.test(text)) return;
     submitting.current = true;
     updateDraft({ error: '' });
     try {
@@ -643,7 +644,6 @@ export const WorkbenchApp: React.FC = () => {
         skillId: selectedSkill?.id, browserProfile: browserState?.profile
       });
       if (!result.ok) throw new Error(result.error);
-      if (result.sessionId && !currentSessionId) setCurrentSessionId(result.sessionId);
       if (!overridePrompt) {
         updateDraft((current) => ({
           prompt: current.prompt === draft.prompt ? '' : current.prompt,
@@ -652,6 +652,7 @@ export const WorkbenchApp: React.FC = () => {
           images: current.images.filter((image) => !draft.images.includes(image))
         }));
       }
+      if (result.sessionId && result.sessionId !== currentSessionId) setCurrentSessionId(result.sessionId);
     } catch (error) {
       updateDraft({ error: (error as Error).message });
     } finally {
@@ -1179,7 +1180,7 @@ export const WorkbenchApp: React.FC = () => {
                             {msg.regressionCase && <span className="tier-tag">已加入匿名回归</span>}
                           </div>
                         )}
-                        {!isBusy && currentSession.checkpoint?.assistantMessageId === msg.id && (
+                        {!turnRunning && msg.runStatus !== 'running' && currentSession.checkpoint?.assistantMessageId === msg.id && (
                           <div className="turn-recovery">
                             <button type="button" className="btn btn-ghost" onClick={async () => {
                               try {
@@ -1362,6 +1363,7 @@ export const WorkbenchApp: React.FC = () => {
                     >
                       <option value="auto">全能操控</option>
                       <option value="safe_code">代码与受控浏览器</option>
+                      <option value="background">后台文件任务</option>
                       <option value="deep_research">深度研究</option>
                     </select>
                     <button
@@ -1376,7 +1378,7 @@ export const WorkbenchApp: React.FC = () => {
                     </button>
                   </div>
                   <div>
-                    {turnRunning ? (
+                    {turnRunning && execMode !== 'background' && execMode !== 'deep_research' && !/^\/research\s/i.test(promptInput.trimStart()) ? (
                       <button
                         type="button"
                         className="btn btn-danger"
@@ -3307,9 +3309,9 @@ export const WorkbenchApp: React.FC = () => {
               <div className="theme-choices" role="group" aria-labelledby="theme-title">
                 {(['light', 'dark'] as const).map((theme) => (
                   <button key={theme} type="button" className="btn theme-choice"
-                    aria-pressed={(settings.workbenchTheme ?? 'dark') === theme}
+                    aria-pressed={(settings.workbenchTheme ?? 'light') === theme}
                     onClick={async () => {
-                      if ((settings.workbenchTheme ?? 'dark') === theme) return;
+                      if ((settings.workbenchTheme ?? 'light') === theme) return;
                       const saved = await window.pilotAPI.updateSettings({ workbenchTheme: theme });
                       setSettings((current) => current ? { ...current, workbenchTheme: saved.workbenchTheme } : saved);
                     }}>

@@ -91,7 +91,7 @@ export class AppStore {
     const imported = this.tryImportLegacyDesktopPetConfig();
 
     const defaults: AppSettings = {
-      workbenchTheme: 'dark',
+      workbenchTheme: 'light',
       workspaceDir: defaultWorkspace,
       ai: imported.ai || {
         provider: 'openai',
@@ -149,7 +149,7 @@ export class AppStore {
         this.settings = {
           ...defaults,
           ...parsed,
-          workbenchTheme: parsed.workbenchTheme === 'light' ? 'light' : 'dark',
+          workbenchTheme: parsed.workbenchTheme === 'dark' ? 'dark' : defaults.workbenchTheme,
           ai: { ...defaults.ai, ...(parsed.ai || {}), apiKey: resolvedApiKey },
           pet: { ...defaults.pet, ...(parsed.pet || {}) },
           memories: Array.isArray(parsed.memories) ? parsed.memories : [],

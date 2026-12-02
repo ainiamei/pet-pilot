@@ -19,17 +19,21 @@ export interface TaskInput {
 }
 export type StoredTask = BackgroundTask & Omit<TaskInput, 'sessionId' | 'label' | 'source'> & { resume?: string; retries?: number; retryAt?: number };
 
+export function taskLane(mode: ExecutionMode): 'foreground' | 'background' {
+  return mode === 'background' || mode === 'deep_research' ? 'background' : 'foreground';
+}
+
 export class DurableTasks {
   private jobs: StoredTask[];
   private timer?: ReturnType<typeof setInterval>;
-  private active?: StoredTask;
+  private active = new Map<ReturnType<typeof taskLane>, StoredTask>();
 
   constructor(private file: string, private deps: {
     available: (job: StoredTask) => boolean;
     session: (id: string) => AgentSession | undefined;
     execute: (job: StoredTask) => Promise<AgentSession>;
     changed: (jobs: BackgroundTask[]) => void;
-    stop: () => void;
+    stop: (job: StoredTask) => void;
   }) {
     this.jobs = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
     if (!Array.isArray(this.jobs)) throw new Error('任务队列文件格式无效。');
@@ -38,8 +42,8 @@ export class DurableTasks {
   }
 
   list(): BackgroundTask[] {
-    return this.jobs.map(({ id, sessionId, label, source, status, createdAt, updatedAt, detail }) =>
-      ({ id, sessionId, label, source, status, createdAt, updatedAt, detail })).reverse();
+    return this.jobs.map(({ id, sessionId, label, source, status, createdAt, updatedAt, detail, mode }) =>
+      ({ id, sessionId, label, source, status, createdAt, updatedAt, detail, lane: taskLane(mode) })).reverse();
   }
 
   enqueue(input: TaskInput): StoredTask {
@@ -74,7 +78,7 @@ export class DurableTasks {
   cancel(id: string) {
     const job = this.jobs.find((item) => item.id === id);
     if (!job) return;
-    if (job === this.active) this.deps.stop();
+    if (job === this.active.get(taskLane(job.mode))) this.deps.stop(job);
     else if (job.status === 'queued' || job.status === 'waiting') this.change(job, 'cancelled');
   }
 
@@ -121,10 +125,16 @@ export class DurableTasks {
   }
 
   private drain() {
-    if (this.active) return;
-    const job = this.jobs.find((entry) => entry.status === 'queued' && (entry.retryAt ?? 0) <= Date.now() && this.deps.available(entry));
-    if (!job) return;
-    this.active = job;
+    for (const lane of ['foreground', 'background'] as const) {
+      if (this.active.has(lane)) continue;
+      const job = this.jobs.find((entry) => entry.status === 'queued' && taskLane(entry.mode) === lane &&
+        (entry.retryAt ?? 0) <= Date.now() && ![...this.active.values()].some((active) => active.sessionId === entry.sessionId) && this.deps.available(entry));
+      if (job) this.launch(job, lane);
+    }
+  }
+
+  private launch(job: StoredTask, lane: ReturnType<typeof taskLane>) {
+    this.active.set(lane, job);
     this.change(job, 'running');
     void Promise.resolve().then(() => this.deps.execute(job)).then((session) => {
       const reply = this.result(session, job);
@@ -147,6 +157,6 @@ export class DurableTasks {
         job.resume = reply.id;
         this.change(job, 'waiting', '运行中断，请核对检查点。');
       } else this.change(job, 'failed', '任务执行中断。');
-    }).finally(() => { this.active = undefined; });
+    }).finally(() => { this.active.delete(lane); });
   }
 }

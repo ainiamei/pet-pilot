@@ -33,6 +33,7 @@ interface BrowserTab {
   error?: string;
   failedUrl?: string;
   profile: BrowserProfile;
+  navigationVersion: number;
 }
 
 class SnapshotInvalidated extends Error {}
@@ -437,7 +438,7 @@ export class SemanticBrowserEngine {
     client: MiniCdpClient;
   };
 
-  constructor(private onStateChange?: (state: ControlledBrowserState) => void) {}
+  constructor(private onStateChange?: (state: ControlledBrowserState) => void, private iconPath?: string) {}
 
   getBrowserWindowForEvasion(): BrowserWindow | null {
     return this.win && !this.win.isDestroyed() && this.layout === 'popup' ? this.win : null;
@@ -658,6 +659,7 @@ export class SemanticBrowserEngine {
       show: false,
       fullscreenable: false,
       title: 'PetPilot 受控浏览器',
+      icon: this.iconPath,
       webPreferences: {
         partition: profile === 'personal' ? 'persist:petpilot-browser' : `persist:petpilot-browser-${profile}`,
         contextIsolation: true,
@@ -675,7 +677,7 @@ export class SemanticBrowserEngine {
   }
 
   private registerTab(window: BrowserWindow, profile: BrowserProfile, openerId?: string): BrowserTab {
-    const tab: BrowserTab = { id: crypto.randomUUID(), window, openerId, profile };
+    const tab: BrowserTab = { id: crypto.randomUUID(), window, openerId, profile, navigationVersion: 0 };
     this.tabs.set(tab.id, tab);
     const contents = window.webContents;
     if (!this.downloadSessions.has(contents.session)) {
@@ -696,6 +698,7 @@ export class SemanticBrowserEngine {
     });
     contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
       if (!isMainFrame) return;
+      tab.navigationVersion++;
       if (tab.id === this.activeTabId) {
         this.snapshotIndex++;
         this.refRegistry.clear();
@@ -1094,7 +1097,6 @@ export class SemanticBrowserEngine {
 
   async navigate(url: string): Promise<BrowserSemanticSnapshot> {
     await this.loadPage(url);
-    await this.waitForPageSettle(950);
     return this.snapshot();
   }
 
@@ -1187,14 +1189,19 @@ export class SemanticBrowserEngine {
     `;
     const matches: Array<string | boolean> = [];
     if (this.isUsingExternalCdp()) {
+      if (check.tabId) return false;
       const connection = this.externalCdp;
       const values = await this.evalExternalJs(`location.href === ${JSON.stringify(check.url)} ? ${inspect} : []`);
       if (this.externalCdp !== connection || !Array.isArray(values)) return false;
       matches.push(...values);
     } else {
-      const contents = this.win?.webContents;
-      const activeTab = this.activeTabId;
-      if (!contents || contents.isDestroyed() || contents.getURL() !== check.url) return false;
+      const tabId = check.tabId ?? this.activeTabId;
+      const tab = tabId ? this.tabs.get(tabId) : undefined;
+      const profile = this.profile;
+      if (!tab || tab.profile !== profile || tab.window.isDestroyed()) return false;
+      const contents = tab.window.webContents;
+      if (contents.isDestroyed() || contents.isLoadingMainFrame() || contents.getURL() !== check.url) return false;
+      const navigationVersion = tab.navigationVersion;
       const mainFrame = contents.mainFrame;
       const origin = new URL(check.url).origin;
       for (const frame of mainFrame.framesInSubtree) {
@@ -1203,7 +1210,8 @@ export class SemanticBrowserEngine {
         if (!Array.isArray(values)) return false;
         matches.push(...values);
       }
-      if (this.activeTabId !== activeTab || this.isUsingExternalCdp() || contents.isDestroyed() ||
+      if ((!check.tabId && this.activeTabId !== tabId) || this.profile !== profile || this.tabs.get(tab.id) !== tab ||
+          tab.navigationVersion !== navigationVersion || this.isUsingExternalCdp() || contents.isDestroyed() ||
           contents.getURL() !== check.url || contents.mainFrame !== mainFrame) return false;
     }
     return check.type === 'page_text' ? matches.includes(true) : matches.length === 1 && matches[0] === true;
@@ -1219,9 +1227,27 @@ export class SemanticBrowserEngine {
   }
 
   // Traverses ALL frames (including cross-origin iframes via WebFrameMain.framesInSubtree!) AND nested Shadow DOMs!
-  snapshot(): Promise<BrowserSemanticSnapshot> {
+  async snapshot(includePreview = false): Promise<BrowserSemanticSnapshot> {
     this.pendingSnapshot ??= this.readStableSnapshot().finally(() => { this.pendingSnapshot = undefined; });
-    return this.pendingSnapshot;
+    const snapshot = await this.pendingSnapshot;
+    if (!includePreview) return snapshot;
+    const target = this.getActionTabId();
+    const generation = this.snapshotIndex;
+    const url = this.getActiveTaskUrl();
+    if (url !== snapshot.url) return snapshot;
+    const external = this.externalCdp;
+    let previewDataUrl: string | undefined;
+    try {
+      if (snapshot.mode === 'external_cdp' && external) {
+        const shot = await external.client.send('Page.captureScreenshot', { format: 'jpeg', quality: 68 }, 3000);
+        if (shot?.data) previewDataUrl = `data:image/jpeg;base64,${shot.data}`;
+      } else if (this.win && !this.win.isDestroyed()) {
+        const image = await this.win.webContents.capturePage();
+        if (!image.isEmpty()) previewDataUrl = `data:image/jpeg;base64,${image.resize({ width: 800 }).toJPEG(72).toString('base64')}`;
+      }
+    } catch {}
+    return previewDataUrl && generation === this.snapshotIndex && target === this.getActionTabId() &&
+      external === this.externalCdp && url === this.getActiveTaskUrl() ? { ...snapshot, previewDataUrl } : snapshot;
   }
 
   private async readStableSnapshot(): Promise<BrowserSemanticSnapshot> {
@@ -1235,6 +1261,20 @@ export class SemanticBrowserEngine {
   }
 
   private async snapshotAfterAction(): Promise<BrowserSemanticSnapshot> {
+    const contents = this.isUsingExternalCdp() || this.win?.isDestroyed() ? undefined : this.win?.webContents;
+    if (contents?.isLoadingMainFrame()) {
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timeout);
+          contents.removeListener('did-stop-loading', finish);
+          contents.removeListener('destroyed', finish);
+          resolve();
+        };
+        const timeout = setTimeout(finish, 450);
+        contents.once('did-stop-loading', finish);
+        contents.once('destroyed', finish);
+      });
+    }
     try {
       return await this.snapshot();
     } catch (error) {
@@ -1282,15 +1322,6 @@ export class SemanticBrowserEngine {
             allLines.push(this.formatSnapshotLine(publicRef, 0, it));
           }
         }
-        let previewDataUrl: string | undefined;
-        try {
-          const shot = await external.client.send('Page.captureScreenshot', {
-            format: 'jpeg',
-            quality: 68
-          }, 3000);
-          if (shot?.data) previewDataUrl = `data:image/jpeg;base64,${shot.data}`;
-        } catch {}
-
         if (!current() || this.externalCdp !== external) throw new SnapshotInvalidated('标签页已变化，请重新读取快照。');
         const url = String(res?.url || external.tabUrl || '');
         const title = String(res?.title || external.tabTitle || '');
@@ -1303,7 +1334,6 @@ export class SemanticBrowserEngine {
           textExcerpt: String(res?.bodyText || '').slice(0, 3600),
           elementsText: allLines.join('\n'),
           frameCount: 1,
-          previewDataUrl,
           mode: 'external_cdp'
         };
       } catch {
@@ -1362,14 +1392,6 @@ export class SemanticBrowserEngine {
       }
     }
 
-    let previewDataUrl: string | undefined;
-    try {
-      const img = await w.webContents.capturePage();
-      if (!img.isEmpty()) {
-        previewDataUrl = `data:image/jpeg;base64,${img.resize({ width: 800 }).toJPEG(72).toString('base64')}`;
-      }
-    } catch {}
-
     if (!current() || this.win?.id !== winId || w.isDestroyed() || w.webContents.getURL() !== navigationUrl) {
       throw new SnapshotInvalidated('浏览器快照已过期，请重新读取。');
     }
@@ -1380,7 +1402,6 @@ export class SemanticBrowserEngine {
       textExcerpt: allTextExcerpts.join('\n\n').slice(0, 3600),
       elementsText: allLines.join('\n'),
       frameCount: targetFrames.length,
-      previewDataUrl,
       mode: 'builtin'
     };
   }
@@ -1481,10 +1502,11 @@ export class SemanticBrowserEngine {
   ): Promise<BrowserActionResult> {
     const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
     const url = this.getActiveTaskUrl();
+    const tabId = target?.isExternalCdp ? undefined : this.activeTabId;
     const finish = async (outcome: BrowserActionResult['outcome'], message: string, expected?: string) =>
       ({ message, outcome, snapshot: await this.snapshotAfterAction(),
         verification: expected !== undefined && target?.label && url ? {
-          type: 'input_value' as const, label: target.label, expected, url, exactValue: true
+          type: 'input_value' as const, label: target.label, expected, url, tabId, exactValue: true
         } : undefined });
     if (!target) return finish('blocked', '控件编号已过期，请刷新后重新定位。');
 
@@ -1561,10 +1583,11 @@ export class SemanticBrowserEngine {
     signal?: AbortSignal): Promise<BrowserActionResult> {
     const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
     const url = this.getActiveTaskUrl();
+    const tabId = target?.isExternalCdp ? undefined : this.activeTabId;
     const finish = async (outcome: BrowserActionResult['outcome'], message: string, expected?: string, displayValue?: string) =>
       ({ message, outcome, snapshot: await this.snapshotAfterAction(),
         verification: expected !== undefined && target?.label && url ? {
-          type: 'input_value' as const, label: target.label, expected, url, displayValue, exactValue: true
+          type: 'input_value' as const, label: target.label, expected, url, tabId, displayValue, exactValue: true
         } : undefined });
     if (!target) return finish('blocked', '控件编号已过期，请重新定位。');
     if (action === 'select' && !option) return finish('blocked', '请提供选项的完整名称或值。');

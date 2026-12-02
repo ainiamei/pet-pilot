@@ -35,7 +35,7 @@ export async function configureTaskChecks(raw: unknown, cwd: string, browserUrl?
       /^[0-9a-f-]{36}$/i.test(check.downloadId)) {
       checks.push({ type: 'browser_download', downloadId: check.downloadId });
     } else if (check.type === 'office_content' && typeof check.path === 'string' && check.path.trim()) {
-      const file = path.resolve(cwd, check.path);
+      const file = path.resolve(cwd, check.path.trim());
       const format = officeFormat(file);
       if (format === 'xlsx' && typeof check.sheet === 'string' && typeof check.cell === 'string' &&
         (typeof check.formula === 'string' || Object.hasOwn(check, 'expected'))) {
@@ -94,19 +94,31 @@ export async function configureTaskChecks(raw: unknown, cwd: string, browserUrl?
 
 export function browserFieldChecks(checks: TaskCheck[], fields: BrowserCheck[]): TaskCheck[] {
   if (!fields.length) return checks;
+  const normalize = (value: string) => value.normalize('NFKC').replace(/\s+/g, ' ').trim();
   const normalized = checks.map((check) => {
     if (check.type !== 'page_text') return check;
-    const matches = fields.filter((field) => field.type === 'input_value' && field.url === check.url &&
-      (field.expected === check.expected || field.displayValue === check.expected));
+    const expected = normalize(check.expected);
+    const matches = fields.filter((field) => {
+      if (field.type !== 'input_value' || field.url !== check.url || field.tabId !== check.tabId) return false;
+      const label = normalize(field.label ?? '');
+      return [field.expected, field.displayValue].some((value) => {
+        if (value === undefined) return false;
+        const normalizedValue = normalize(value);
+        return expected === normalizedValue || Boolean(label && normalizedValue &&
+          ['已更新为', '已填写为', '已设为', '设置为', ' set to '].some((separator) =>
+            expected === label + separator + normalizedValue));
+      });
+    });
     if (matches.length === 1) return matches[0];
     const labelled = /^([^:：\n]+)\s*[:：]\s*([^\n]*)$/.exec(check.expected.trim());
-    if (labelled && fields.some((field) => field.url === check.url)) {
-      return { type: 'input_value' as const, url: check.url, label: labelled[1].trim(), expected: labelled[2] };
+    if (labelled && fields.some((field) => field.url === check.url && field.tabId === check.tabId)) {
+      return { type: 'input_value' as const, url: check.url, tabId: check.tabId, label: labelled[1].trim(), expected: labelled[2] };
     }
     return check;
   });
   return [...normalized, ...fields.filter((field) => !normalized.some((check) => check === field ||
-    (check.type === 'input_value' && check.url === field.url && check.label === field.label && check.expected === field.expected)))];
+    (check.type === 'input_value' && check.url === field.url && check.tabId === field.tabId &&
+      check.label === field.label && check.expected === field.expected)))];
 }
 
 export async function verifyDesktopCheck(check: DesktopCheck, osDriver?: OSDriver): Promise<boolean> {
