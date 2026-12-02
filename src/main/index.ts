@@ -20,6 +20,7 @@ import { AgentSession, AppSettings, ClipboardHistoryItem, ControlledBrowserComma
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
+import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
 import { SelectionCompanionManager } from './companion/selectionToolbar';
 import { SemanticBrowserEngine } from './drivers/browserEngine';
 import { DemoRecorder } from './drivers/demoRecorder';
@@ -31,6 +32,7 @@ import { exportMarkdownDocument, isDocumentFormat, type OfficeDocumentFormat } f
 import { savePastedImage } from './store/imageAttachments';
 import { AppStore } from './store/appStore';
 import { AppUpdaterManager } from './updater/autoUpdater';
+import { RealtimeScreenCompanion } from './voice/realtimeCompanion';
 import { VoiceAsrEngine } from './voice/voiceEngine';
 
 const PET_BASE_W = 280;
@@ -121,6 +123,8 @@ let pluginManager: PluginManager;
 let knowledgeBase: LocalKnowledgeBase;
 let demoRecorder: DemoRecorder;
 let voiceEngine: VoiceAsrEngine;
+let realtimeCompanion: RealtimeScreenCompanion;
+let parallelBoard: ParallelTaskBoardManager;
 let selectionCompanion: SelectionCompanionManager;
 let appUpdater: AppUpdaterManager;
 let sharedModelRouter: ModelRouter;
@@ -420,6 +424,27 @@ function buildSharedMenu(): Menu {
       label: '🖥️ 打开全能主工作台 (Codex 模式)',
       click: () => createWorkbenchWindow(true)
     },
+    {
+      label: '🐝 并行任务看板 (Git Worktree · Option+B)',
+      click: () => {
+        createWorkbenchWindow(true);
+        workbenchWindow?.webContents.send('pet:command', {
+          type: 'switchWorkbenchTab',
+          tab: 'parallel_board'
+        });
+      }
+    },
+    {
+      label: '🎙️ 全双工实时语音屏幕伴读 (Muse Live · Option+L)',
+      click: () => {
+        createWorkbenchWindow(true);
+        workbenchWindow?.webContents.send('pet:command', {
+          type: 'switchWorkbenchTab',
+          tab: 'voice_companion',
+          autoToggleLive: true
+        });
+      }
+    },
     { label: '设置…', click: openWorkbenchSettings },
     ...(isBusy
       ? [
@@ -573,6 +598,27 @@ function setupMacDockAndAppMenu(): void {
             }
           }
         },
+        {
+          label: '🐝 并行任务看板 (Git Worktree · Option+B)',
+          click: () => {
+            createWorkbenchWindow(true);
+            workbenchWindow?.webContents.send('pet:command', {
+              type: 'switchWorkbenchTab',
+              tab: 'parallel_board'
+            });
+          }
+        },
+        {
+          label: '🎙️ 全双工实时语音屏幕伴读 (Option+L)',
+          click: () => {
+            createWorkbenchWindow(true);
+            workbenchWindow?.webContents.send('pet:command', {
+              type: 'switchWorkbenchTab',
+              tab: 'voice_companion',
+              autoToggleLive: true
+            });
+          }
+        },
         { type: 'separator' },
         {
           label: '👻 切换幽灵鼠标穿透 (Option+G)',
@@ -641,8 +687,12 @@ function syncDockPresence(state: PetPresenceState): void {
   if (state.phase === 'approval_needed') {
     app.dock.setBadge('!');
     app.dock.bounce('informational');
+  } else if (state.parallelRunningCount && state.parallelRunningCount > 0) {
+    app.dock.setBadge(`⚡${state.parallelRunningCount}`);
   } else if (['planning', 'coding', 'browsing', 'computer_use'].includes(state.phase)) {
     app.dock.setBadge('⚡');
+  } else if (state.realtimeVoicePhase && state.realtimeVoicePhase !== 'idle') {
+    app.dock.setBadge('🎙');
   } else {
     app.dock.setBadge('');
   }
@@ -794,11 +844,20 @@ function startPetSimulationLoop(): void {
 function registerIPC(): void {
   ipcMain.handle('pilot:get-init-state', async () => {
     const permissions = await osDriver.checkPermissions();
+    const displays = screen.getAllDisplays().map((d, index) => ({
+      index,
+      id: d.id,
+      label: d.label || `显示器 #${index + 1}`,
+      isPrimary: d.id === screen.getPrimaryDisplay().id,
+      bounds: d.bounds,
+      scaleFactor: d.scaleFactor || 1
+    }));
     return {
       settings: store.getSettings(),
       sessions: store.getSessions(),
       presence: currentPresence,
       permissions,
+      displays,
       builtinSkills: BUILTIN_APP_SKILLS,
       pluginState: getPluginState(),
       kbStatus: knowledgeBase.getStatus(),
@@ -806,9 +865,22 @@ function registerIPC(): void {
       updaterState: appUpdater.getState(),
       clipboardHistory,
       keychainAvailable: store.isKeychainAvailable(),
-      controlledBrowser: browserEngine.getState()
+      controlledBrowser: browserEngine.getState(),
+      parallelBoard: parallelBoard.getState(),
+      realtimeCompanion: realtimeCompanion.getState()
     };
   });
+
+  ipcMain.handle('pilot:list-displays', () =>
+    screen.getAllDisplays().map((d, index) => ({
+      index,
+      id: d.id,
+      label: d.label || `显示器 #${index + 1}`,
+      isPrimary: d.id === screen.getPrimaryDisplay().id,
+      bounds: d.bounds,
+      scaleFactor: d.scaleFactor || 1
+    }))
+  );
 
   ipcMain.handle('pilot:update-settings', (_e, patch: Partial<AppSettings>) => {
     const prevScale = store.getSettings().pet.petScale;
@@ -1085,6 +1157,62 @@ function registerIPC(): void {
   ipcMain.handle('pilot:transcribe-audio', async (_e, wavBase64: string) => {
     return await voiceEngine.transcribeWavBase64(wavBase64, store.getSettings().ai);
   });
+
+  // P2-A: Parallel Task Board + Git Worktree Hunk Review & Commit IPC
+  ipcMain.handle('pilot:parallel-get-state', () => parallelBoard.getState());
+  ipcMain.handle('pilot:parallel-ai-split', (_e, goalPrompt: string) =>
+    parallelBoard.aiSplitGoalIntoTasks(goalPrompt)
+  );
+  ipcMain.handle('pilot:parallel-dispatch', (_e, tasks: any[]) =>
+    parallelBoard.dispatchTasks(tasks)
+  );
+  ipcMain.handle('pilot:parallel-refresh-diff', (_e, taskId: string) =>
+    parallelBoard.refreshTaskDiff(taskId)
+  );
+  ipcMain.handle(
+    'pilot:parallel-test-heal',
+    (_e, params: { taskId: string; testCommand?: string }) =>
+      parallelBoard.runManualTestAndHeal(params?.taskId, params?.testCommand)
+  );
+  ipcMain.handle(
+    'pilot:parallel-commit-hunks',
+    (_e, params: { taskId: string; selectedHunkIds: string[]; commitMessage: string }) =>
+      parallelBoard.commitSelectedHunks(params)
+  );
+  ipcMain.handle('pilot:parallel-merge', (_e, taskId: string) =>
+    parallelBoard.mergeTaskToWorkspace(taskId)
+  );
+  ipcMain.handle(
+    'pilot:parallel-push-pr',
+    (_e, params: { taskId: string; title?: string; body?: string }) =>
+      parallelBoard.pushBranchAndCreatePr(params)
+  );
+  ipcMain.handle('pilot:parallel-cancel', (_e, taskId: string) =>
+    parallelBoard.cancelTask(taskId)
+  );
+  ipcMain.handle('pilot:parallel-delete', (_e, taskId: string) =>
+    parallelBoard.deleteTask(taskId, true)
+  );
+  ipcMain.handle('pilot:parallel-clear-finished', () => parallelBoard.clearFinishedTasks());
+
+  // P2-B: Full-Duplex Realtime Voice + Live Screen Co-Reading IPC
+  ipcMain.handle('pilot:realtime-get-state', () => realtimeCompanion.getState());
+  ipcMain.handle('pilot:realtime-start', (_e, opts?: any) => realtimeCompanion.startSession(opts));
+  ipcMain.handle('pilot:realtime-stop', () => realtimeCompanion.stopSession());
+  ipcMain.handle('pilot:realtime-update-options', (_e, patch: any) =>
+    realtimeCompanion.updateOptions(patch || {})
+  );
+  ipcMain.handle('pilot:realtime-interrupt', (_e, isVoiceBargeIn = true) =>
+    realtimeCompanion.interrupt(Boolean(isVoiceBargeIn))
+  );
+  ipcMain.handle('pilot:realtime-utterance-wav', (_e, wavBase64: string) =>
+    realtimeCompanion.handleUtteranceWav(wavBase64)
+  );
+  ipcMain.handle('pilot:realtime-utterance-text', (_e, text: string) =>
+    realtimeCompanion.handleTextUtterance(text)
+  );
+  ipcMain.handle('pilot:realtime-refresh-screen', () => realtimeCompanion.refreshScreenPreview());
+  ipcMain.handle('pilot:realtime-clear-history', () => realtimeCompanion.clearHistory());
 
   // Global Selection Companion IPC
   ipcMain.on('pilot:selection-action', (_e, kind: string) => {
@@ -1460,6 +1588,52 @@ app.whenReady().then(() => {
   voiceEngine = new VoiceAsrEngine(osDriver);
   appUpdater = new AppUpdaterManager();
 
+  realtimeCompanion = new RealtimeScreenCompanion({
+    store,
+    osDriver,
+    voiceEngine,
+    modelRouter: sharedModelRouter,
+    getWindowsToEvade: () => [petWindow, selectionCompanion?.getWindow()],
+    onUpdate: (rtState) => {
+      currentPresence = {
+        ...currentPresence,
+        realtimeVoicePhase: rtState.active ? rtState.phase : undefined
+      };
+      broadcastToAll('pilot:realtime-updated', rtState);
+      broadcastToAll('pilot:presence', currentPresence);
+    },
+    onPetSpeak: (text, opts) => {
+      petWindow?.webContents.send('pet:command', {
+        type: 'speak',
+        text,
+        celebrate: opts?.celebrate,
+        isError: opts?.isError
+      });
+    }
+  });
+
+  parallelBoard = new ParallelTaskBoardManager({
+    dataDir: path.join(app.getPath('userData'), 'petpilot-data'),
+    store,
+    modelRouter: sharedModelRouter,
+    osDriver,
+    somAnnotator,
+    browserEngine,
+    pluginManager,
+    knowledgeBase,
+    getPetWindow: () => petWindow,
+    getWorkbenchWindow: () => workbenchWindow,
+    onUpdate: (boardState) => {
+      currentPresence = {
+        ...currentPresence,
+        parallelRunningCount: boardState.runningCount
+      };
+      syncDockPresence(currentPresence);
+      broadcastToAll('pilot:parallel-updated', boardState);
+      broadcastToAll('pilot:presence', currentPresence);
+    }
+  });
+
   // Connect configured MCP servers asynchronously so startup stays instant
   pluginManager.syncMcpServers(store.getSettings().mcpServers || []).catch(() => {});
 
@@ -1577,6 +1751,25 @@ app.whenReady().then(() => {
   globalShortcut.register('Alt+R', async () => {
     if (demoRecorder.isRecording()) await finishDemoRecording();
     else await startDemoRecording();
+  });
+
+  // Global Hotkey: Alt/Option + B -> Open Codex Parallel Task Board!
+  globalShortcut.register('Alt+B', () => {
+    createWorkbenchWindow(true);
+    workbenchWindow?.webContents.send('pet:command', {
+      type: 'switchWorkbenchTab',
+      tab: 'parallel_board'
+    });
+  });
+
+  // Global Hotkey: Alt/Option + L -> Toggle Muse Full-Duplex Realtime Screen Co-Reading!
+  globalShortcut.register('Alt+L', () => {
+    createWorkbenchWindow(true);
+    workbenchWindow?.webContents.send('pet:command', {
+      type: 'switchWorkbenchTab',
+      tab: 'voice_companion',
+      autoToggleLive: true
+    });
   });
 
   globalShortcut.register('CommandOrControl+.', stopCurrentExecution);

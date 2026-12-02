@@ -61,9 +61,53 @@ const pilotAPI = {
 
   // Offline Voice ASR & Global Selection Companion
   transcribeAudio: (wavBase64: string) => ipcRenderer.invoke('pilot:transcribe-audio', wavBase64),
+  listDisplays: () => ipcRenderer.invoke('pilot:list-displays'),
   runSelectionAction: (kind: string) => ipcRenderer.send('pilot:selection-action', kind),
   hideSelectionToolbar: () => ipcRenderer.send('pilot:selection-hide'),
   sendSelectionToWorkbench: () => ipcRenderer.send('pilot:selection-to-workbench'),
+
+  // P2-A: Parallel Task Board & Git Worktree Review/Commit
+  parallelGetState: () => ipcRenderer.invoke('pilot:parallel-get-state'),
+  parallelAiSplit: (goalPrompt: string) => ipcRenderer.invoke('pilot:parallel-ai-split', goalPrompt),
+  parallelDispatch: (tasks: unknown[]) => ipcRenderer.invoke('pilot:parallel-dispatch', tasks),
+  parallelRefreshDiff: (taskId: string) => ipcRenderer.invoke('pilot:parallel-refresh-diff', taskId),
+  parallelTestHeal: (taskId: string, testCommand?: string) =>
+    ipcRenderer.invoke('pilot:parallel-test-heal', { taskId, testCommand }),
+  parallelCommitHunks: (params: {
+    taskId: string;
+    selectedHunkIds: string[];
+    commitMessage: string;
+  }) => ipcRenderer.invoke('pilot:parallel-commit-hunks', params),
+  parallelMerge: (taskId: string) => ipcRenderer.invoke('pilot:parallel-merge', taskId),
+  parallelPushPr: (params: { taskId: string; title?: string; body?: string }) =>
+    ipcRenderer.invoke('pilot:parallel-push-pr', params),
+  parallelCancel: (taskId: string) => ipcRenderer.invoke('pilot:parallel-cancel', taskId),
+  parallelDelete: (taskId: string) => ipcRenderer.invoke('pilot:parallel-delete', taskId),
+  parallelClearFinished: () => ipcRenderer.invoke('pilot:parallel-clear-finished'),
+  onParallelUpdate: (cb: (state: any) => void) => {
+    const handler = (_e: any, data: any) => cb(data);
+    ipcRenderer.on('pilot:parallel-updated', handler);
+    return () => ipcRenderer.removeListener('pilot:parallel-updated', handler);
+  },
+
+  // P2-B: Full-Duplex Realtime Voice + Screen Co-Reading
+  realtimeGetState: () => ipcRenderer.invoke('pilot:realtime-get-state'),
+  realtimeStart: (opts?: unknown) => ipcRenderer.invoke('pilot:realtime-start', opts),
+  realtimeStop: () => ipcRenderer.invoke('pilot:realtime-stop'),
+  realtimeUpdateOptions: (patch: unknown) => ipcRenderer.invoke('pilot:realtime-update-options', patch),
+  realtimeInterrupt: (isVoiceBargeIn = true) =>
+    ipcRenderer.invoke('pilot:realtime-interrupt', isVoiceBargeIn),
+  realtimeUtteranceWav: (wavBase64: string) =>
+    ipcRenderer.invoke('pilot:realtime-utterance-wav', wavBase64),
+  realtimeUtteranceText: (text: string) =>
+    ipcRenderer.invoke('pilot:realtime-utterance-text', text),
+  realtimeRefreshScreen: () => ipcRenderer.invoke('pilot:realtime-refresh-screen'),
+  realtimeClearHistory: () => ipcRenderer.invoke('pilot:realtime-clear-history'),
+  onRealtimeUpdate: (cb: (state: any) => void) => {
+    const handler = (_e: any, data: any) => cb(data);
+    ipcRenderer.on('pilot:realtime-updated', handler);
+    return () => ipcRenderer.removeListener('pilot:realtime-updated', handler);
+  },
 
   // Auto-Updater & Distribution
   checkForUpdates: (feedUrl?: string) => ipcRenderer.invoke('pilot:check-updates', feedUrl),

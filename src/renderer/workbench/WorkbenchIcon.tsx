@@ -2,6 +2,8 @@ import type { ReactElement } from 'react';
 
 const icons = {
   tasks: 'M4 5h16v11H9l-5 4V5ZM8 9h8M8 13h5',
+  parallel_board: 'M6 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 4v6m0 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm12-8a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 4v2a4 4 0 0 1-4 4H8',
+  voice_companion: 'M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4',
   knowledge_base: 'M4 6a2 2 0 0 1 2-2h4v16H6a2 2 0 0 1-2-2V6Zm9-2 4-1 4 15-4 1-4-15ZM6 8h4M6 16h4',
   plugins: 'M9 3v5m6-5v5M6 8h12v3a6 6 0 0 1-12 0V8Zm6 9v4',
   memory_cron: 'M20 12a8 8 0 1 1-8-8 8 8 0 0 1 8 8Zm-8-4v4l3 2',

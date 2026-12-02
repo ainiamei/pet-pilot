@@ -623,11 +623,13 @@ window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
   state.pendingApproval = presence.pendingApproval || null;
 
   const activePhases = ['planning', 'coding', 'browsing', 'computer_use'];
-  const showNav = activePhases.includes(presence.phase);
+  const hasRealtime = Boolean(presence.realtimeVoicePhase && presence.realtimeVoicePhase !== 'idle');
+  const parallelCnt = presence.parallelRunningCount || 0;
+  const showNav = activePhases.includes(presence.phase) || hasRealtime || parallelCnt > 0;
   agentNavBarEl.classList.toggle('hidden', !showNav);
   agentNavBarEl.classList.toggle('computer-use', presence.phase === 'computer_use');
 
-  if (showNav) {
+  if (activePhases.includes(presence.phase)) {
     const icons: Record<string, string> = {
       planning: '🧠',
       coding: '💻',
@@ -636,6 +638,25 @@ window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
     };
     agentPhaseIconEl.textContent = icons[presence.phase] || '⚡';
     agentStatusTextEl.textContent = presence.statusText || '正在执行任务…';
+  } else if (hasRealtime) {
+    const rtIcons: Record<string, string> = {
+      listening: '🎙️',
+      transcribing: '🎧',
+      thinking: '👁️',
+      speaking: '🔊'
+    };
+    const rtLabels: Record<string, string> = {
+      listening: '全双工伴读倾听中…',
+      transcribing: '正在识别与伴读屏幕…',
+      thinking: '结合屏幕思考中…',
+      speaking: '正在语音解答 (开口可打断)'
+    };
+    const rp = presence.realtimeVoicePhase || 'listening';
+    agentPhaseIconEl.textContent = rtIcons[rp] || '🎙️';
+    agentStatusTextEl.textContent = rtLabels[rp] || '实时屏幕伴读中…';
+  } else if (parallelCnt > 0) {
+    agentPhaseIconEl.textContent = '🐝';
+    agentStatusTextEl.textContent = `${parallelCnt} 个 Worktree 并行研发中…`;
   }
 
   recBadgeEl.classList.toggle('hidden', !presence.isRecordingDemo);

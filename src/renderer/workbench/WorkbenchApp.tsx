@@ -7,13 +7,16 @@ import type {
   ClipboardHistoryItem,
   ControlledBrowserState,
   DemoRecorderState,
+  DisplayInfo,
   ExecutionMode,
   KnowledgeBaseStatus,
   KnowledgeChunkHit,
   LocalPluginManifest,
   MCPServerConfig,
   MCPServerRuntimeStatus,
+  ParallelBoardState,
   PetPresenceState,
+  RealtimeCompanionState,
   SystemPermissions,
   ToolCallEntry,
   UpdaterState
@@ -21,10 +24,14 @@ import type {
 import { RichMarkdownView, type PreviewArtifact } from './components/RichMarkdownView';
 import { ArtifactSandboxPane, UnifiedDiffBlock } from './components/InspectorWidgets';
 import PersonalHubTab from './tabs/PersonalHubTab';
+
+const ParallelBoardTab = React.lazy(() => import('./tabs/ParallelBoardTab'));
+const VoiceCompanionTab = React.lazy(() => import('./tabs/VoiceCompanionTab'));
 import { ControlledBrowserBar } from './ControlledBrowserBar';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import type { WorkbenchIconName } from './WorkbenchIcon';
 import { clipboardImageFiles, PastedImage, storePastedImage } from '../shared/pastedImages';
+import { RealtimeVadSession } from '../shared/realtimeVadSession';
 import { WavVoiceRecorder } from '../shared/wavRecorder';
 
 declare global {
@@ -132,6 +139,8 @@ function ToolbarButton({ icon, label, onClick, expanded, controls, disabled }: {
 
 const navigation = [
   { id: 'tasks', label: '工作台' },
+  { id: 'parallel_board', label: '并行看板' },
+  { id: 'voice_companion', label: '实时伴读' },
   { id: 'knowledge_base', label: '知识库' },
   { id: 'plugins', label: '插件与 MCP' },
   { id: 'memory_cron', label: '记忆与定时任务' },
@@ -304,6 +313,79 @@ export const WorkbenchApp: React.FC = () => {
   });
   const [updateFeedInput, setUpdateFeedInput] = useState('');
 
+  // P2-A: Codex Parallel Task Board state
+  const [parallelBoard, setParallelBoard] = useState<ParallelBoardState>({
+    tasks: [],
+    maxConcurrency: 4,
+    runningCount: 0
+  });
+  const [parallelGoalSeed, setParallelGoalSeed] = useState('');
+
+  // P2-B: Muse Full-Duplex Realtime Voice + Screen Co-Reading state
+  const [displays, setDisplays] = useState<DisplayInfo[]>([]);
+  const [realtimeState, setRealtimeState] = useState<RealtimeCompanionState>({
+    active: false,
+    phase: 'idle',
+    muted: false,
+    coReadScreen: true,
+    displayIndex: 0,
+    ttsEnabled: true,
+    ttsRate: 1.05,
+    statusText: '实时伴读待命',
+    turns: [],
+    bargeInCount: 0
+  });
+  const [micLevel, setMicLevel] = useState(0);
+  const [isUserVoicing, setIsUserVoicing] = useState(false);
+  const realtimeVadRef = useRef<RealtimeVadSession | null>(null);
+  const realtimePhaseRef = useRef<RealtimeCompanionState['phase']>('idle');
+  const realtimeActiveRef = useRef(false);
+  realtimePhaseRef.current = realtimeState.phase;
+  realtimeActiveRef.current = realtimeState.active;
+
+  const vadCallbacksRef = useRef({
+    isAssistantSpeakingOrThinking: () =>
+      realtimePhaseRef.current === 'speaking' || realtimePhaseRef.current === 'thinking',
+    onLevelChange: (lvl: number, voicing: boolean) => {
+      setMicLevel(lvl);
+      setIsUserVoicing(voicing);
+    },
+    onBargeIn: () => {
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      void window.pilotAPI?.realtimeInterrupt(true);
+    },
+    onUtteranceWav: (wavB64: string) => {
+      void window.pilotAPI?.realtimeUtteranceWav(wavB64);
+    },
+    onError: (msg: string) => {
+      setSaveBanner(msg);
+      setTimeout(() => setSaveBanner(''), 3200);
+    }
+  });
+
+  const toggleRealtimeCompanion = async (forceActive?: boolean) => {
+    const nextActive = typeof forceActive === 'boolean' ? forceActive : !realtimeActiveRef.current;
+    if (nextActive) {
+      try {
+        if (!realtimeVadRef.current) {
+          realtimeVadRef.current = new RealtimeVadSession();
+        }
+        await realtimeVadRef.current.start(vadCallbacksRef.current);
+        const st = await window.pilotAPI.realtimeStart();
+        if (st) setRealtimeState(st);
+      } catch (err: any) {
+        setSaveBanner(err?.message || '开启麦克风失败，请检查系统麦克风权限');
+        setTimeout(() => setSaveBanner(''), 3200);
+      }
+    } else {
+      await realtimeVadRef.current?.stop();
+      setMicLevel(0);
+      setIsUserVoicing(false);
+      const st = await window.pilotAPI.realtimeStop();
+      if (st) setRealtimeState(st);
+    }
+  };
+
   useEffect(() => {
     window.pilotAPI?.getInitState().then((init: any) => {
       if (init.settings) setSettings(init.settings);
@@ -316,10 +398,13 @@ export const WorkbenchApp: React.FC = () => {
         setCurrentSessionId((current) => current || init.sessions[0]?.id || '');
       }
       if (init.permissions) setPermissions(init.permissions);
+      if (Array.isArray(init.displays)) setDisplays(init.displays);
       if (init.pluginState) setPluginState(init.pluginState);
       if (init.kbStatus) setKbStatus(init.kbStatus);
       if (init.demoState) setDemoState(init.demoState);
       if (init.updaterState) setUpdaterState(init.updaterState);
+      if (init.parallelBoard) setParallelBoard(init.parallelBoard);
+      if (init.realtimeCompanion) setRealtimeState(init.realtimeCompanion);
     });
 
     const unsubPresence = window.pilotAPI?.onPresenceUpdate((p: PetPresenceState) => {
@@ -357,15 +442,28 @@ export const WorkbenchApp: React.FC = () => {
 
     const unsubClipboard = window.pilotAPI?.onClipboardUpdate(setClipboardHistory);
     const unsubBrowser = window.pilotAPI?.onControlledBrowserUpdate(setBrowserState);
+    const unsubParallel = window.pilotAPI?.onParallelUpdate((st: ParallelBoardState) => {
+      if (st) setParallelBoard(st);
+    });
+    const unsubRealtime = window.pilotAPI?.onRealtimeUpdate((st: RealtimeCompanionState) => {
+      if (st) {
+        setRealtimeState(st);
+        realtimeVadRef.current?.setMuted(Boolean(st.muted));
+      }
+    });
 
     const unsubCmd = window.pilotAPI?.onPetCommand((cmd: any) => {
       if (cmd?.type === 'switchWorkbenchTab' && cmd.tab) {
         setActiveNav(cmd.tab);
         if (cmd.sessionId) setCurrentSessionId(cmd.sessionId);
+        if (cmd.autoToggleLive) {
+          void toggleRealtimeCompanion();
+        }
       }
     });
 
     return () => {
+      void realtimeVadRef.current?.stop();
       unsubPresence?.();
       unsubSession?.();
       unsubSettings?.();
@@ -375,6 +473,8 @@ export const WorkbenchApp: React.FC = () => {
       unsubCmd?.();
       unsubBrowser?.();
       unsubClipboard?.();
+      unsubParallel?.();
+      unsubRealtime?.();
     };
   }, []);
 
@@ -588,6 +688,16 @@ export const WorkbenchApp: React.FC = () => {
               onClick={() => setActiveNav(id)}>
               <WorkbenchIcon name={id} />
               <span className="nav-label">{label}</span>
+              {id === 'parallel_board' && parallelBoard.tasks.length > 0 && (
+                <span className="nav-count">
+                  {parallelBoard.runningCount > 0
+                    ? `⚡${parallelBoard.runningCount}`
+                    : parallelBoard.tasks.length}
+                </span>
+              )}
+              {id === 'voice_companion' && realtimeState.active && (
+                <span className="nav-count">LIVE</span>
+              )}
               {id === 'plugins' && totalPluginTools > 0 && <span className="nav-count">{totalPluginTools}</span>}
             </button>
           ))}
@@ -650,7 +760,54 @@ export const WorkbenchApp: React.FC = () => {
                 }}>保存设置</button>
               </div>
             )}
+            {activeNav !== 'settings' && saveBanner && (
+              <div className="topbar-actions">
+                <span className="phase-badge" role="status">{saveBanner}</span>
+              </div>
+            )}
           </header>
+        )}
+        {activeNav === 'parallel_board' && (
+          <React.Suspense fallback={<div className="page-scroll">正在加载并行看板…</div>}>
+            <ParallelBoardTab
+              boardState={parallelBoard}
+              setBoardState={setParallelBoard}
+              workspaceDir={workspacePath}
+              initialGoalSeed={parallelGoalSeed}
+              onConsumeGoalSeed={() => setParallelGoalSeed('')}
+              flashBanner={flashBanner}
+            />
+          </React.Suspense>
+        )}
+        {activeNav === 'voice_companion' && (
+          <React.Suspense fallback={<div className="page-scroll">正在加载全双工实时伴读…</div>}>
+            <VoiceCompanionTab
+              realtimeState={realtimeState}
+              micLevel={micLevel}
+              isUserVoicing={isUserVoicing}
+              displays={displays}
+              onToggleSession={() => void toggleRealtimeCompanion()}
+              onToggleMute={() => {
+                void window.pilotAPI.realtimeUpdateOptions({ muted: !realtimeState.muted });
+              }}
+              onInterrupt={() => {
+                if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+                void window.pilotAPI.realtimeInterrupt(false);
+              }}
+              onFlushNow={() => {
+                realtimeVadRef.current?.flushNow(vadCallbacksRef.current);
+              }}
+              onSendText={async (text) => {
+                await window.pilotAPI.realtimeUtteranceText(text);
+              }}
+              onSendToParallelBoard={(seed) => {
+                setParallelGoalSeed(seed);
+                setActiveNav('parallel_board');
+                flashBanner('🐝 已将实时伴读结论导入并行任务看板');
+              }}
+              flashBanner={flashBanner}
+            />
+          </React.Suspense>
         )}
         {activeNav === 'tasks' && (
           <>

@@ -36,6 +36,8 @@ export interface PetPresenceState {
   pendingApproval?: ApprovalRequest | null;
   swarmWorkers?: SubAgentWorkerStatus[];
   isRecordingDemo?: boolean;
+  realtimeVoicePhase?: RealtimeVoicePhase;
+  parallelRunningCount?: number;
 }
 
 export interface ApprovalRequest {
@@ -433,4 +435,138 @@ export interface SystemPermissions {
   accessibility: boolean;
   screenRecording: boolean;
   inputMonitoring?: boolean;
+}
+
+// ============================================================================
+// P2-A: Codex-Style Parallel Task Board + Git Worktree Hunk Review & Commit
+// ============================================================================
+
+export interface WorktreeDiffLine {
+  type: 'context' | 'add' | 'del';
+  content: string;
+  oldLine?: number;
+  newLine?: number;
+}
+
+export interface WorktreeDiffHunk {
+  id: string;
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: WorktreeDiffLine[];
+  patchText: string;
+}
+
+export interface WorktreeFileDiff {
+  filePath: string;
+  status: 'modified' | 'added' | 'deleted';
+  additions: number;
+  deletions: number;
+  hunks: WorktreeDiffHunk[];
+  fullPatch: string;
+}
+
+export type ParallelTaskStatus =
+  | 'queued'
+  | 'running'
+  | 'testing'
+  | 'review'
+  | 'committed'
+  | 'merged'
+  | 'failed'
+  | 'cancelled';
+
+export interface ParallelTaskCreateItem {
+  title: string;
+  role?: string;
+  prompt: string;
+  useWorktree?: boolean;
+  autoTestHeal?: boolean;
+  testCommand?: string;
+}
+
+export interface ParallelTaskItem {
+  id: string;
+  title: string;
+  role: string;
+  prompt: string;
+  status: ParallelTaskStatus;
+  stepText: string;
+  workspaceDir: string;
+  repoRoot?: string;
+  worktreePath?: string;
+  branchName?: string;
+  baseCommit?: string;
+  useWorktree: boolean;
+  autoTestHeal: boolean;
+  testCommand?: string;
+  testPassed?: boolean;
+  lastTestOutput?: string;
+  healAttempts: number;
+  summary?: string;
+  streamingOutput?: string;
+  diffSource?: 'working_tree' | 'branch_commits';
+  commitSha?: string;
+  commitMessage?: string;
+  prUrl?: string;
+  error?: string;
+  plan?: PlanStep[];
+  toolCalls: ToolCallEntry[];
+  terminalLogs: TerminalLogRecord[];
+  diffs: WorktreeFileDiff[];
+  createdAt: number;
+  updatedAt: number;
+  durationMs?: number;
+}
+
+export interface ParallelBoardState {
+  tasks: ParallelTaskItem[];
+  maxConcurrency: number;
+  runningCount: number;
+}
+
+// ============================================================================
+// P2-B: Muse-Style Full-Duplex Realtime Voice + Live Screen Co-Reading
+// ============================================================================
+
+export type RealtimeVoicePhase = 'idle' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
+
+export interface RealtimeScreenContext {
+  capturedAt: number;
+  appName?: string;
+  windowTitle?: string;
+  focusedLabel?: string;
+  selectedText?: string;
+  ocrSummary?: string;
+  thumbnailDataUrl?: string;
+  displayIndex: number;
+}
+
+export interface RealtimeTurnItem {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt: number;
+  interrupted?: boolean;
+  screenApp?: string;
+  screenTitle?: string;
+  thumbnailDataUrl?: string;
+}
+
+export interface RealtimeCompanionState {
+  active: boolean;
+  phase: RealtimeVoicePhase;
+  muted: boolean;
+  coReadScreen: boolean;
+  displayIndex: number;
+  ttsEnabled: boolean;
+  ttsRate: number;
+  statusText: string;
+  liveTranscript?: string;
+  streamingReply?: string;
+  latestScreen?: RealtimeScreenContext;
+  turns: RealtimeTurnItem[];
+  bargeInCount: number;
 }
