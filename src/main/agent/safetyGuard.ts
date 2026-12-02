@@ -189,7 +189,7 @@ export async function evaluateToolSafety(
 
   const writesAggregate = toolName === 'table_aggregate' && typeof args.outputPath === 'string' && args.outputPath.trim();
   if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'export_office_document' || writesAggregate ||
-      (toolName === 'office_file' && args.action === 'patch')) {
+      (toolName === 'office_file' && typeof args.outputPath === 'string' && args.outputPath.trim())) {
     const targetPath = toolName === 'export_office_document' && isDocumentFormat(args.format)
       ? resolveOfficeOutputPath(args.outputPath, args.format, baseCwd)
       : path.resolve(baseCwd, String((toolName === 'office_file' || writesAggregate ? args.outputPath : args.path) || '').trim());

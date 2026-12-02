@@ -17,13 +17,16 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { runDeepResearch } from './src/main/research/deepResearch'",
   "export { canonicalResearchUrl, isPublicResearchAddress } from './src/main/research/publicWeb'",
   "export { queryCodeSymbols } from './src/main/agent/codeSymbols'",
+  "export { DurableTasks } from './src/main/agent/durableTasks'",
+  "export { PersonalEvents } from './src/main/connectors/personalEvents'",
+  "export { recordRegression } from './src/main/agent/regressionFeedback'",
   "export { isMorningBriefDue, formatMorningBrief } from './src/main/connectors/personalAgenda'"
 ].join(';') }, outfile: bundle, platform: 'node', bundle: true, external: ['electron', 'typescript', '@larksuiteoapi/node-sdk', '@wecom/aibot-node-sdk'], logLevel: 'silent' });
 // The compiler needs its library files next to the installation.
 process.env.NODE_PATH = path.resolve(__dirname, '../node_modules');
 require('node:module').Module._initPaths();
 const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, runDeepResearch, queryCodeSymbols,
-  canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief } = require(bundle);
+  canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -207,7 +210,8 @@ async function testResearch() {
       }
       assert.equal(input.evidence.length, 2);
       return JSON.stringify({ title: 'Fixture research report',
-        findings: [{ text: 'Counts differed by region.', evidence: [1, 2] }, { text: 'Unverified conclusion', evidence: [99] }],
+        findings: [{ text: 'Counts differed by region.', evidence: [1, 2] }, { text: 'Unverified conclusion', evidence: [99] },
+          { text: 'Claim with fabricated number 999', evidence: [1] }],
         charts: [{ title: 'Reported cases', unit: 'cases', points: [
           { label: 'North', value: 14, evidence: 1 }, { label: 'South', value: 31, evidence: 2 },
           { label: 'Invented', value: 250, evidence: 2 }
@@ -234,7 +238,7 @@ async function testResearch() {
   assert.equal(report.sources, 14);
   assert.equal(report.charts, 1);
   assert.match(report.markdown, /host0\.example/);
-  assert.doesNotMatch(report.markdown, /Unverified conclusion|Invented|250/);
+  assert.doesNotMatch(report.markdown, /Unverified conclusion|Invented|250|999/);
   assert.match(report.markdown, /\| North \| 14 cases/);
   assert.match(files.at(-1), /复核/);
   const pdf = report.artifacts.find((file) => file.endsWith('.pdf'));
@@ -272,10 +276,71 @@ function testMorning() {
   assert.match(text, /permission fixture/);
 }
 
+async function testDurableTasks() {
+  const file = path.join(scratch, 'durable-queue.json');
+  const sessions = new Map();
+  let released;
+  let calls = 0;
+  const deps = { available: () => true, session: (id) => sessions.get(id), changed() {}, stop() {}, execute: async (job) => {
+    calls++;
+    const session = sessions.get(job.sessionId);
+    if (!job.resume) await new Promise((resolve) => { released = resolve; });
+    session.messages.push({ id: 'after', role: 'assistant', executionId: job.id, runStatus: 'completed' });
+    return session;
+  } };
+  const first = new DurableTasks(file, deps);
+  const job = first.enqueue({ sessionId: 'one', source: 'remote', label: 'fixture', prompt: 'fixture', mode: 'safe_code', key: 'event-one' });
+  assert.equal(first.enqueue({ ...job }).id, job.id);
+  const reply = { id: 'before', role: 'assistant', executionId: job.id, runStatus: 'running' };
+  sessions.set('one', { messages: [reply], checkpoint: { assistantMessageId: reply.id, actionAttempted: true } });
+  first.drain();
+  await until(() => released, 'Queue did not dispatch');
+  assert.equal(JSON.parse(fs.readFileSync(file))[0].status, 'running');
+  const recovered = new DurableTasks(file, deps);
+  recovered.drain();
+  assert.equal(recovered.list()[0].status, 'waiting');
+  assert.equal(calls, 1);
+  assert.equal(recovered.resume('one', 'invalid'), false);
+  assert.equal(recovered.resume('one', 'before'), true);
+  recovered.drain();
+  await until(() => recovered.list()[0].status === 'completed', 'Checkpoint did not resume');
+  assert.equal(calls, 2);
+  assert.equal(new DurableTasks(file, deps).list()[0].status, 'completed');
+}
+
+async function testEventsAndFeedback() {
+  const folder = fs.mkdtempSync(path.join(scratch, 'watch-'));
+  const file = path.join(scratch, 'personal-versions.json');
+  const rules = ['folder', 'mail', 'calendar'].map((source) => ({ id: source, source, name: source,
+    target: source === 'folder' ? fs.realpathSync(folder) : 'selected-read-only-tool', enabled: true, includeDetails: false, prompt: 'summarize' }));
+  let emails = [{ id: 'mail-1', subject: 'private-old' }];
+  let events = [{ id: 'event-1', title: 'private-meeting', start: '2026-12-02', end: '2026-12-03', calendar: 'fixture' }];
+  const dispatched = [];
+  const deps = { rules: () => rules, agenda: async () => ({ events }), mail: async () => ({ messages: emails }),
+    enqueue: (rule, key, context) => dispatched.push({ family: rule.source, key, context }) };
+  fs.writeFileSync(path.join(folder, 'example.txt'), 'private text');
+  await new PersonalEvents(file, deps).scan();
+  assert.equal(dispatched.length, 0);
+  fs.writeFileSync(path.join(folder, 'example.txt'), 'changed private text');
+  emails = [...emails, { id: 'mail-2', subject: 'private-new' }];
+  events = [{ ...events[0], end: '2026-12-04' }];
+  const watcher = new PersonalEvents(file, deps);
+  await watcher.scan();
+  await watcher.scan();
+  assert.deepEqual(dispatched.map((entry) => entry.family).sort(), ['calendar', 'folder', 'mail']);
+  assert.ok(!JSON.stringify(dispatched).includes('private'));
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('mail-2'));
+  const sample = recordRegression({ wrongAction: true, runStatus: 'failed', content: 'private prompt', toolCalls: [
+    { name: 'browser_control', args: { action: 'fill_ref', label: 'private field', pressEnter: true }, result: 'private response' }
+  ] });
+  assert.deepEqual(sample.browserCases, [4]);
+  assert.ok(!JSON.stringify(sample).includes('private'));
+}
+
 app.whenReady().then(async () => {
   try {
     for (const [name, run] of Object.entries({ remote: testRemote, telegram: testTelegramTransport, profiles: testProfiles,
-      research: testResearch, symbols: testSymbols, morning: testMorning })) {
+      research: testResearch, symbols: testSymbols, morning: testMorning, durableTasks: testDurableTasks, eventsAndFeedback: testEventsAndFeedback })) {
       await run();
       console.log('PASS ' + name);
     }

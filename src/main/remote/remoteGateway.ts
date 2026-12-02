@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { AgentSession, ApprovalRequest, RemoteChannelSettings, RemoteProvider } from '../../shared/types';
+import type { RemoteTaskOwner } from '../agent/durableTasks';
 
 export interface IncomingRemote {
   id: string;
@@ -39,10 +40,12 @@ export class RemoteGateway {
 
   constructor(private deps: {
     available: () => boolean;
-    run: (job: Queued, attach: (id: string) => void) => Promise<AgentSession>;
+    run?: (job: Queued, attach: (id: string) => void) => Promise<AgentSession>;
     stillPending: (id: string) => boolean;
     resolve: (id: string, approved: boolean) => void;
     onDeliveryError?: (provider: RemoteProvider) => void;
+    persist?: (owner: RemoteTaskOwner, input: { id: string; text: string; research: boolean; profile: RemoteChannelSettings['profile'] }) => void;
+    command?: (owner: RemoteTaskOwner, command: 'status' | 'continue') => string;
   }) {}
 
   start() {
@@ -100,6 +103,24 @@ export class RemoteGateway {
       this.notify(stage, 'PetPilot 已连接。发送一条任务，或用 /research 问题 开始深度研究。');
       return '已连接。';
     }
+    const owner = { provider: key, recipient: input.recipient, operator: input.operator, profile: stage.settings.profile };
+    const command = /^\/(status|continue)$/i.exec(prompt)?.[1].toLowerCase();
+    if ((command === 'status' || command === 'continue') && this.deps.command) {
+      try { this.notify(stage, this.deps.command(owner, command)); }
+      catch { this.notify(stage, '当前任务状态已改变。请重新查看任务进度。'); }
+      return '已处理。';
+    }
+    if (this.deps.persist) {
+      try {
+        this.deps.persist(owner, { id: input.id, text, research, profile: stage.settings.profile });
+        this.seen.set(event, now);
+        this.notify(stage, '任务已保存并加入队列。发送 /status 查看进度。');
+        return '已接收。';
+      } catch (error) {
+        this.notify(stage, (error as Error).message);
+        return '未能排队。';
+      }
+    }
     if (this.waiting.length >= 6) {
       this.notify(stage, '任务队列已满，请稍后重新发送。');
       return '任务队列已满。';
@@ -140,8 +161,30 @@ export class RemoteGateway {
     void stage.transport.sendText(stage.settings.recipient, message).catch(() => this.deps.onDeliveryError?.(stage.settings.provider));
   }
 
+  hasOwner(owner: RemoteTaskOwner): boolean {
+    const settings = this.connections.get(owner.provider)?.settings;
+    return Boolean(settings && settings.recipient === owner.recipient && settings.operator === owner.operator &&
+      (!owner.profile || settings.profile === owner.profile));
+  }
+
+  async runPersisted(owner: RemoteTaskOwner, sessionId: string, createdAt: number, run: () => Promise<AgentSession>): Promise<AgentSession> {
+    const stage = this.connections.get(owner.provider);
+    if (!stage || !this.hasOwner(owner) || this.active) throw new Error('指定远程会话未连接。');
+    const job: Queued = { stage, text: '', research: false, at: createdAt };
+    this.active = { job, sessionId };
+    try {
+      const session = await run();
+      await this.deliver(job, session).catch(() => this.deps.onDeliveryError?.(owner.provider));
+      return session;
+    } finally {
+      for (const [id, item] of this.pending) if (item.job === job) { clearTimeout(item.expires); this.pending.delete(id); }
+      this.active = undefined;
+    }
+  }
+
   private drain() {
-    if (this.active || !this.deps.available() || !this.waiting.length) return;
+    const run = this.deps.run;
+    if (!run || this.active || !this.deps.available() || !this.waiting.length) return;
     const job = this.waiting.shift()!;
     if (Date.now() - job.at > 30 * 60_000 || this.connections.get(job.stage.settings.provider) !== job.stage) {
       this.notify(job.stage, '排队已过期，请重新发送任务。');
@@ -149,7 +192,7 @@ export class RemoteGateway {
     }
     const active: NonNullable<RemoteGateway['active']> = { job };
     this.active = active;
-    void Promise.resolve().then(() => this.deps.run(job, (id) => { active.sessionId = id; }))
+    void Promise.resolve().then(() => run(job, (id) => { active.sessionId = id; }))
       .then((session) => this.deliver(job, session))
       .catch(() => this.notify(job.stage, '执行中断或回传失败，请在 PetPilot 工作台查看记录。'))
       .finally(() => {
@@ -175,7 +218,10 @@ export class RemoteGateway {
     await transport.sendText(settings.recipient, `${status}\n\n${reply.content.slice(0, 2600)}`);
     if (reply.runStatus !== 'completed' && reply.runStatus !== 'partially_completed') return;
     const root = await fs.realpath(session.workspaceDir);
-    for (const candidate of (reply.artifacts ?? []).slice(0, 6)) {
+    const priorFiles = reply.executionId ? session.messages.filter((message) => message.executionId === reply.executionId)
+      .flatMap((message) => message.artifacts ?? []) : [];
+    const candidates = [...new Set([...(reply.artifacts ?? []), ...priorFiles])].slice(0, 6);
+    for (const candidate of candidates) {
       if (!current()) break;
       try {
         const file = await fs.realpath(candidate);

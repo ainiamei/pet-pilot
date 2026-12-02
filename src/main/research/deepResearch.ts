@@ -40,6 +40,8 @@ function parseObject(input: string): Record<string, unknown> {
 const normalize = (text: string) => text.normalize('NFKC').replace(/\s+/g, ' ').trim();
 const list = (value: unknown) => Array.isArray(value) ? value : [];
 const safeText = (value: unknown, size: number) => String(value ?? '').replace(/[<>\[\]`*_#|\r\n]/g, ' ').trim().slice(0, size);
+const numericClaims = (text: string) => (normalize(text).match(/[-−]?\d[\d,]*(?:\.\d+)?(?:\s*[%％])?/g) ?? [])
+  .map((value) => value.replace(/[\s,]/g, '').replace('−', '-'));
 
 function verifyEvidence(value: unknown, sources: Source[]): Evidence | undefined {
   if (!value || typeof value !== 'object') return;
@@ -117,7 +119,8 @@ export async function runDeepResearch(question: string, workspace: string, deps:
   const findings = list(response.findings).slice(0, 16).flatMap((entry) => {
     const text = safeText(entry?.text, 800);
     const refs = list(entry?.evidence).slice(0, 6).map(lookup).filter((item): item is Evidence => Boolean(item));
-    return text && refs.length ? [{ text, refs }] : [];
+    const quotedNumbers = new Set(refs.flatMap((ref) => numericClaims(ref.quote)));
+    return text && refs.length && numericClaims(text).every((value) => quotedNumbers.has(value)) ? [{ text, refs }] : [];
   });
   const charts: ReportChart[] = list(response.charts).slice(0, 4).flatMap((chart) => {
     const unit = safeText(chart?.unit, 44);
@@ -126,7 +129,8 @@ export async function runDeepResearch(question: string, workspace: string, deps:
       const hit = lookup(item?.evidence);
       const numbers = hit && (normalize(hit.quote).match(/-?\d[\d,]*(?:\.\d+)?/g) ?? []).map((n) => Number(n.replace(/,/g, '')));
       const label = safeText(item?.label, 50);
-      return label && typeof item?.value === 'number' && Number.isFinite(item.value) && hit && numbers?.includes(item.value)
+      return label && unit && typeof item?.value === 'number' && Number.isFinite(item.value) && hit && numbers?.includes(item.value) &&
+        normalize(hit.quote).toLowerCase().includes(normalize(unit).toLowerCase())
         ? [{ label, value: item.value, source: hit.source }] : [];
     });
     return title && unit && new Set(points.map((point) => point.label)).size === points.length && points.length >= 2

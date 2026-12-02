@@ -52,6 +52,14 @@
 
 将上一轮 JSON 的路径传给 `PETPILOT_BENCH_REPLAY`，即可在同一模型和时限下复跑失败或未被产品确认的用例。`PETPILOT_BENCH_STRICT=1` 会在仍有此类用例时返回失败退出码。报告会保留用例编号和只读复核记录。
 
+`npm run benchmark:desktop` 使用原生测试窗口和本机 Ollama，核对真实字段写入及按钮触发次数。macOS 先执行 `npm run build:mac-driver`，两端均需可交互桌面及辅助功能权限。`PETPILOT_DESKTOP_REPORT` 保存独立评分。测试只操作测试窗口。
+
+在「记忆与定时任务」查看持久任务队列及个人事件规则。文件来源只监测所选目录中的直接文件。日历来源使用 macOS 今日日历。邮件来源需要选定声明只读的 MCP 列表工具，返回有稳定 ID 的 JSON 消息列表。勾选传入详情后，任务可使用事件摘要及变更文件的副本。远程私聊可用 `/status` 或 `/continue` 查看并续接任务，应用重启时保留队列及检查点。
+
+Office 文件可从会话交付区直接核验。安装 LibreOffice 后可以真实重开并核对页数、生成 PDF 预览，或将 Excel 公式重算到新副本。`PETPILOT_OFFICE_CLI` 可指定可执行文件。
+
+任务标记误操作后，可单独确认加入匿名回归。导出的用例只含固定类别和测试编号。浏览器和原生桌面评测均可通过 `PETPILOT_BENCH_FEEDBACK` 选择对应测试。浏览器评测设置 `PETPILOT_BENCH_BASELINE` 可与同一时限和验收条件的上一份报告做比较，严格模式同时检查已有场景是否退步。
+
 ## ⌨️ 全局快捷键
 
 | 快捷键 (macOS / Windows) | 功能说明 |

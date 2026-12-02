@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   app,
   BrowserWindow,
@@ -17,13 +17,17 @@ import {
 import * as fs from 'node:fs';
 import * as path from 'path';
 import { writeFile } from 'node:fs/promises';
-import { AgentSession, AppSettings, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem, MorningBriefSettings, RemoteChannelUpdate } from '../shared/types';
+import { AgentSession, AppSettings, BROWSER_PROFILES, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem, MorningBriefSettings, RemoteChannelUpdate, type PersonalEventRule } from '../shared/types';
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, PersonalAgendaConnector } from './connectors/personalAgenda';
 import { RemoteGateway } from './remote/remoteGateway';
 import { RemoteChannels } from './remote/remoteSettings';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
+import { DurableTasks, type TaskInput } from './agent/durableTasks';
+import { recordRegression } from './agent/regressionFeedback';
+import { PersonalEvents } from './connectors/personalEvents';
+import { auditOfficeDelivery } from './office/deliveryAudit';
 import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
 import { SelectionCompanionManager } from './companion/selectionToolbar';
 import { SemanticBrowserEngine } from './drivers/browserEngine';
@@ -136,6 +140,8 @@ let orchestrator: AgentOrchestrator;
 let remoteGateway: RemoteGateway;
 let remoteChannels: RemoteChannels;
 let personalAgenda: PersonalAgendaConnector;
+let durableTasks: DurableTasks;
+let personalEvents: PersonalEvents;
 let morningBriefRunning = false;
 let morningBriefTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -881,6 +887,37 @@ function createLocalBriefSession(content: string) {
   return session;
 }
 
+function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string }, sourceFile?: string) {
+  if (input.key && durableTasks.knows(input.key)) return;
+  const existing = input.sessionId && store.getSession(input.sessionId);
+  if (existing && durableTasks.ownsSession(existing.id)) throw new Error('该会话已有待执行任务。可新建会话并行排队。');
+  const workspace = input.source === 'chat' ? undefined : path.join(store.getSettings().workspaceDir, 'PetPilot Tasks', randomUUID());
+  if (workspace) fs.mkdirSync(workspace, { recursive: true });
+  if (workspace && sourceFile) {
+    if (fs.realpathSync(sourceFile) !== sourceFile) throw new Error('来源文件已移动或变成链接。');
+    const handle = fs.openSync(sourceFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      const stat = fs.fstatSync(handle);
+      if (!stat.isFile() || stat.size > 25_000_000) throw new Error('来源不是可复制的小文件。');
+      const copy = path.join(workspace, path.basename(sourceFile));
+      const bytes = Buffer.alloc(stat.size + 1);
+      let size = 0;
+      while (size < bytes.length) {
+        const count = fs.readSync(handle, bytes, size, bytes.length - size, size);
+        if (!count) break;
+        size += count;
+      }
+      if (size !== stat.size || fs.fstatSync(handle).mtimeMs !== stat.mtimeMs) throw new Error('来源文件正在更新，请稍后重试。');
+      fs.writeFileSync(copy, bytes.subarray(0, size), { flag: 'wx', mode: 0o600 });
+      input.attachments = [copy];
+    } finally { fs.closeSync(handle); }
+  }
+  const session = existing || store.createSession(input.label, workspace);
+  const job = durableTasks.enqueue({ ...input, sessionId: session.id });
+  broadcastToAll('pilot:session-updated', session);
+  return job;
+}
+
 function registerIPC(): void {
   ipcMain.handle('pilot:get-init-state', async () => {
     const permissions = await osDriver.checkPermissions();
@@ -1008,7 +1045,7 @@ function registerIPC(): void {
   });
 
   ipcMain.handle('pilot:delete-session', (_e, id: string) => {
-    if (orchestrator.isBusy()) return false;
+    if (orchestrator.isBusy() || durableTasks.ownsSession(id)) return false;
     store.deleteSession(id);
     return true;
   });
@@ -1051,16 +1088,31 @@ function registerIPC(): void {
     shell.showItemInFolder(file);
     return true;
   });
+  ipcMain.handle('pilot:audit-artifact', async (_e, { sessionId, file }: { sessionId: string; file: string }) => {
+    try {
+      const session = store.getSession(sessionId);
+      if (!session?.messages.some((message) => message.artifacts?.includes(file))) throw new Error('该文件不属于此任务的交付物。');
+      return { ok: true, result: await auditOfficeDelivery(file, 'audit', undefined, AbortSignal.timeout(60000)) };
+    } catch (error) { return { ok: false, error: (error as Error).message }; }
+  });
   ipcMain.handle('pilot:send-prompt', (_e, params: any) => {
-    // Kick off asynchronously so UI stays responsive while streaming updates arrive
-    if (orchestrator.isBusy() || demoRecorder.isBusy()) return { ok: false, error: '已有任务或录制正在进行。' };
-    void orchestrator.sendMessage({ ...params, remote: false }).catch((error) => console.error('Agent task:', error.message));
-    return { ok: true };
+    try {
+      const prompt = typeof params?.prompt === 'string' ? params.prompt.trim() : '';
+      const attachments = Array.isArray(params?.attachments) ? params.attachments.filter((value: unknown) => typeof value === 'string').slice(0, 20) : [];
+      if (!prompt && !attachments.length) throw new Error('请输入任务或添加附件。');
+      const job = enqueueTask({ source: 'chat', prompt, label: prompt.slice(0, 60) || '附件任务', attachments,
+        sessionId: typeof params.sessionId === 'string' ? params.sessionId : undefined,
+        mode: ['auto', 'safe_code', 'computer_use', 'deep_research'].includes(params.mode) ? params.mode : 'auto',
+        browserProfile: BROWSER_PROFILES.includes(params.browserProfile) ? params.browserProfile : browserEngine.getState().profile,
+        skillId: typeof params.skillId === 'string' ? params.skillId : undefined });
+      return { ok: true, sessionId: job?.sessionId };
+    } catch (error) { return { ok: false, error: (error as Error).message }; }
   });
 
   ipcMain.handle('pilot:resume-task', (_e, data: { sessionId: string; assistantMessageId: string }) => {
-    if (orchestrator.isBusy() || demoRecorder.isBusy()) return { ok: false, error: '已有任务或录制正在进行。' };
     try {
+      if (durableTasks.resume(data.sessionId, data.assistantMessageId)) return { ok: true };
+      if (durableTasks.ownsSession(data.sessionId) || orchestrator.isBusy() || demoRecorder.isBusy()) throw new Error('已有任务或录制正在进行。');
       void orchestrator.resumeTask(data.sessionId, data.assistantMessageId).catch((error) => console.error('Resume task:', error.message));
       return { ok: true };
     } catch (error) {
@@ -1068,14 +1120,76 @@ function registerIPC(): void {
     }
   });
 
+  ipcMain.handle('pilot:background-tasks', () => durableTasks.list());
+  ipcMain.handle('pilot:cancel-background-task', (_e, id: string) => durableTasks.cancel(id));
+  ipcMain.handle('pilot:personal-event-status', () => ({ mail: pluginManager.personalMailSources(), errors: personalEvents.statuses() }));
+  ipcMain.handle('pilot:pick-event-folder', async () => {
+    const choice = await dialog.showOpenDialog({ properties: ['openDirectory'] });
+    return choice.filePaths[0] ? fs.realpathSync(choice.filePaths[0]) : undefined;
+  });
+  ipcMain.handle('pilot:save-event-rule', (_e, input: PersonalEventRule) => {
+    try {
+      const rules = store.getSettings().eventRules ?? [];
+      const id = input?.id && rules.some((rule) => rule.id === input.id) ? input.id : randomUUID();
+      if (!['folder', 'calendar', 'mail'].includes(input?.source) || !input.name?.trim() || !input.prompt?.trim()) throw new Error('请选择来源并填写任务。');
+      const rule: PersonalEventRule = { id, source: input.source, target: '', name: input.name.trim().slice(0, 80),
+        prompt: input.prompt.trim().slice(0, 6000), enabled: input.enabled === true, includeDetails: input.includeDetails === true };
+      if (rule.source === 'folder') {
+        rule.target = fs.realpathSync(input.target);
+        if (!fs.statSync(rule.target).isDirectory()) throw new Error('请选择可用目录。');
+      }
+      if (rule.source === 'calendar' && process.platform !== 'darwin') throw new Error('原生日历需要 macOS。');
+      if (rule.source === 'mail') {
+        if (!pluginManager.personalMailSources().some((tool) => tool.id === input.target) &&
+            (rule.enabled || !rules.some((saved) => saved.id === id && saved.target === input.target))) throw new Error('请选择已连接的只读邮件 MCP 工具。');
+        const args: unknown = JSON.parse(input.argumentsJson || '{}');
+        if (!args || Array.isArray(args) || typeof args !== 'object' || JSON.stringify(args).length > 6000) throw new Error('查询参数需要是 JSON 对象。');
+        rule.target = input.target;
+        rule.argumentsJson = JSON.stringify(args);
+      }
+      const next = [...rules.filter((saved) => saved.id !== id), rule];
+      if (next.length > 20) throw new Error('最多保存 20 条事件规则。');
+      const previous = rules.find((saved) => saved.id === id);
+      if (previous && (!rule.enabled || previous.target !== rule.target || previous.source !== rule.source ||
+          (previous.includeDetails && !rule.includeDetails))) durableTasks.revokeRule(id);
+      broadcastToAll('pilot:settings-updated', store.updateSettings({ eventRules: next }));
+      return { ok: true };
+    } catch (error) { return { ok: false, error: (error as Error).message }; }
+  });
+  ipcMain.handle('pilot:delete-event-rule', (_e, id: string) => {
+    durableTasks.revokeRule(id);
+    const eventRules = (store.getSettings().eventRules ?? []).filter((rule) => rule.id !== id);
+    broadcastToAll('pilot:settings-updated', store.updateSettings({ eventRules }));
+  });
+
   ipcMain.handle('pilot:flag-wrong-action', (_e, data: { sessionId: string; messageId: string; wrong: boolean }) => {
     const session = store.getSession(data?.sessionId);
     const message = session?.messages.find((item) => item.id === data?.messageId && item.role === 'assistant');
     if (!session || !message || !message.toolCalls?.length || message.runStatus === 'running') return false;
     message.wrongAction = data.wrong === true;
+    if (!message.wrongAction) delete message.regressionCase;
     store.upsertSession(session);
     broadcastToAll('pilot:session-updated', session);
     return true;
+  });
+  ipcMain.handle('pilot:record-regression', (_e, { sessionId, messageId }: { sessionId: string; messageId: string }) => {
+    try {
+      const session = store.getSession(sessionId);
+      const message = session?.messages.find((entry) => entry.id === messageId && entry.role === 'assistant');
+      if (!session || !message) throw new Error('找不到任务。');
+      message.regressionCase ??= recordRegression(message);
+      store.upsertSession(session, true);
+      broadcastToAll('pilot:session-updated', session);
+      return { ok: true };
+    } catch (error) { return { ok: false, error: (error as Error).message }; }
+  });
+  ipcMain.handle('pilot:export-regressions', async () => {
+    const cases = store.getSessions().flatMap((session) => session.messages.flatMap((message) => message.regressionCase ? [message.regressionCase] : []));
+    if (!cases.length) return { ok: false, error: '还没有经确认的匿名回归用例。' };
+    const dialogResult = await dialog.showSaveDialog({ defaultPath: 'petpilot-regressions.json', filters: [{ name: 'JSON', extensions: ['json'] }] });
+    if (dialogResult.canceled || !dialogResult.filePath) return { ok: false };
+    await fs.promises.writeFile(dialogResult.filePath, JSON.stringify({ version: 1, cases }, null, 2));
+    return { ok: true, count: cases.length };
   });
 
   ipcMain.handle('pilot:stop-run', () => {
@@ -1101,6 +1215,14 @@ function registerIPC(): void {
     const next = store.getSettings();
     broadcastToAll('pilot:settings-updated', next);
     return next;
+  });
+  ipcMain.handle('pilot:edit-memory', (_e, { id, content }: { id: string; content: string }) => {
+    const clean = typeof content === 'string' ? content.trim().slice(0, 3000) : '';
+    if (!clean) return store.getSettings();
+    const memories = (store.getSettings().memories ?? []).map((entry) => entry.id === id ? { ...entry, content: clean, updatedAt: Date.now() } : entry);
+    const settings = store.updateSettings({ memories });
+    broadcastToAll('pilot:settings-updated', settings);
+    return settings;
   });
 
   ipcMain.handle('pilot:delete-memory', (_e, id: string) => {
@@ -1621,7 +1743,6 @@ function startAutomationDaemon(): void {
   }, 3000);
 
   setInterval(() => {
-    if (orchestrator.isBusy() || demoRecorder.isBusy()) return;
     const settings = store.getSettings();
     const list = settings.automations || [];
     const now = Date.now();
@@ -1630,16 +1751,14 @@ function startAutomationDaemon(): void {
       if (!auto.enabled || !auto.prompt.trim()) continue;
       const intervalMs = Math.max(1, auto.intervalMinutes) * 60_000;
       if (!auto.lastRunAt || now - auto.lastRunAt >= intervalMs) {
+        try {
+          enqueueTask({ label: auto.name, source: 'schedule', mode: 'auto', prompt: auto.prompt,
+            key: `schedule:${auto.id}:${auto.lastRunAt ?? 0}` });
+        } catch { continue; }
         const updatedAuto = { ...auto, lastRunAt: now };
         const nextSettings = store.upsertAutomation(updatedAuto);
         broadcastToAll('pilot:settings-updated', nextSettings);
 
-        const session = store.createSession(`⏰ 定时巡检: ${auto.name}`);
-        orchestrator.sendMessage({
-          sessionId: session.id,
-          prompt: `[定时自动值守任务：${auto.name}] ${auto.prompt}`,
-          mode: 'auto'
-        });
         break;
       }
     }
@@ -1749,23 +1868,53 @@ app.whenReady().then(() => {
   });
 
   personalAgenda = new PersonalAgendaConnector(osDriver);
+  const dataDir = path.join(app.getPath('userData'), 'petpilot-data');
+  durableTasks = new DurableTasks(path.join(dataDir, 'tasks.json'), {
+    available: (job) => !orchestrator.isBusy() && !demoRecorder.isBusy() && (!job.owner || remoteGateway?.hasOwner(job.owner)),
+    session: (id) => store.getSession(id),
+    execute: (job) => {
+      const run = () => job.resume ? orchestrator.resumeTask(job.sessionId, job.resume) : orchestrator.sendMessage({
+        sessionId: job.sessionId, prompt: job.prompt, mode: job.mode, executionId: job.id, attachments: job.attachments,
+        browserProfile: job.browserProfile, skillId: job.skillId, sourceContext: job.sourceContext,
+        remote: job.source === 'remote' || job.source === 'event'
+      });
+      return job.owner ? remoteGateway.runPersisted(job.owner, job.sessionId, job.createdAt, run) : run();
+    },
+    changed: (jobs) => broadcastToAll('pilot:background-updated', jobs),
+    stop: () => orchestrator.stopActiveRun()
+  });
+  personalEvents = new PersonalEvents(path.join(dataDir, 'event-versions.json'), {
+    rules: () => store.getSettings().eventRules ?? [],
+    agenda: () => personalAgenda.list({ calendar: true, reminders: false, notes: false, ask: false }),
+    mail: (id, args, signal) => pluginManager.readPersonalMailbox(id, args, signal),
+    enqueue: (rule, key, sourceContext, sourceFile) => {
+      enqueueTask({ label: rule.name, prompt: rule.prompt, source: 'event', mode: 'safe_code', key, sourceContext, browserProfile: 'personal' }, sourceFile);
+    }
+  });
   remoteGateway = new RemoteGateway({
     available: () => !orchestrator.isBusy() && !demoRecorder.isBusy(),
     stillPending: (id) => currentPresence.pendingApproval?.id === id,
     resolve: (id, approved) => orchestrator.resolveApproval(id, approved),
     onDeliveryError: (provider) => remoteChannels.flagDeliveryError(provider),
-    run: async (job, attach) => {
-      const workspace = path.join(store.getSettings().workspaceDir, 'PetPilot Remote', randomUUID());
-      // Each remote job gets its own output directory and never inherits another chat.
-      fs.mkdirSync(workspace, { recursive: true });
-      const session = store.createSession(job.text.slice(0, 24), workspace);
-      attach(session.id);
-      return orchestrator.sendMessage({ sessionId: session.id, prompt: job.text, remote: true,
-        browserProfile: job.stage.settings.profile, mode: job.research ? 'deep_research' : 'safe_code' });
+    persist: (owner, input) => {
+      const key = 'remote:' + createHash('sha256').update(JSON.stringify([owner, input.id])).digest('hex');
+      enqueueTask({ owner, key, label: input.text.slice(0, 60), prompt: input.text, source: 'remote',
+        mode: input.research ? 'deep_research' : 'safe_code', browserProfile: input.profile });
+    },
+    command: (owner, command) => {
+      const jobs = durableTasks.forOwner(owner);
+      if (command === 'status') {
+        const status = { queued: '排队中', running: '执行中', waiting: '待继续', completed: '完成', failed: '失败', cancelled: '已停止' };
+        return jobs.slice(0, 5).map((job) => `${status[job.status]} · ${job.label}`).join('\n') || '没有任务。';
+      }
+      const waiting = jobs.find((job) => job.status === 'waiting' && job.resume);
+      return waiting?.resume && durableTasks.resume(waiting.sessionId, waiting.resume) ? '已排队续接最近的待核对任务。' : '当前没有可续接的任务。';
     }
   });
   remoteChannels = new RemoteChannels(path.join(app.getPath('userData'), 'petpilot-data', 'remote-channels.json'), remoteGateway);
   remoteChannels.start();
+  durableTasks.start();
+  personalEvents.start();
   if (process.platform === 'darwin') {
     morningBriefTimer = setInterval(() => {
       const config = store.getSettings().morningBrief;
@@ -1796,9 +1945,8 @@ app.whenReady().then(() => {
         tab: 'tasks',
         sessionId: sess.id
       });
-      if (!orchestrator.isBusy() && !demoRecorder.isBusy()) {
-        void orchestrator.sendMessage({ sessionId: sess.id, prompt, mode: 'auto' }).catch((error) => console.error('Agent task:', error.message));
-      }
+      try { enqueueTask({ source: 'chat', sessionId: sess.id, label: sess.title, prompt, mode: 'auto' }); }
+      catch (error) { console.error('Agent task:', (error as Error).message); }
     }
   });
 
@@ -1886,6 +2034,8 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   remoteChannels?.stop();
+  durableTasks?.close();
+  personalEvents?.close();
   clearInterval(morningBriefTimer);
   stopPetSimulation?.();
   isQuitting = true;

@@ -8,13 +8,14 @@ const PersonalHubTab: React.FC<{
   setClipboardHistory: (items: ClipboardHistoryItem[]) => void;
   flashBanner: (msg: string) => void;
   onJumpAsk: (prompt: string) => void;
+  children?: React.ReactNode;
 }> = ({
   settings,
   setSettings,
   clipboardHistory,
   setClipboardHistory,
   flashBanner,
-  onJumpAsk
+  onJumpAsk, children
 }) => {
   const [todoDraft, setTodoDraft] = useState({
     title: '',
@@ -22,10 +23,12 @@ const PersonalHubTab: React.FC<{
     priority: 'normal' as 'high' | 'normal' | 'low'
   });
   const [memDraft, setMemDraft] = useState({ category: 'preference', content: '' });
+  const [editedMemory, setEditedMemory] = useState<{ id: string; text: string }>();
   const [cronDraft, setCronDraft] = useState({ name: '', prompt: '', intervalMinutes: 30 });
 
   return (
     <div className="page-scroll">
+      {children}
       <div className="panel-card">
         <h3>📋 个人智能待办清单与到点闹钟提醒 (Smart Todos)</h3>
         <p style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 10 }}>
@@ -262,8 +265,16 @@ const PersonalHubTab: React.FC<{
                   <span className="tier-tag" style={{ marginRight: 8 }}>
                     {m.category}
                   </span>
-                  <span>{m.content}</span>
+                  {editedMemory?.id === m.id ? <input aria-label="编辑记忆" value={editedMemory.text}
+                    onChange={(event) => setEditedMemory({ id: m.id, text: event.target.value })} /> : <span>{m.content}</span>}
+                  {m.source && <small className="settings-hint">来源 {m.source}</small>}
                 </div>
+                <button type="button" className="link-btn" onClick={async () => {
+                  if (editedMemory?.id !== m.id) { setEditedMemory({ id: m.id, text: m.content }); return; }
+                  if (!editedMemory.text.trim()) return;
+                  setSettings(await window.pilotAPI.editMemory(m.id, editedMemory.text));
+                  setEditedMemory(undefined);
+                }}>{editedMemory?.id === m.id ? '保存' : '编辑'}</button>
                 <button
                   type="button"
                   className="link-btn"

@@ -17,6 +17,7 @@
     "pack:mac:notarized": "node build/pack-mac.cjs --notarized",
     "test:computer-use": "electron tests/computer-use.cjs",
     "benchmark:computer-use": "electron tests/computer-use-benchmark.cjs",
+    "benchmark:desktop": "electron tests/native-desktop-benchmark.cjs",
     "test:p2": "electron tests/parallel-worktree.cjs",
     "test:assistant-real": "node tests/run-office-roundtrip.cjs",
     "test:personal": "electron tests/personal-assistant.cjs"

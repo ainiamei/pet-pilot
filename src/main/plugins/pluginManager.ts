@@ -23,6 +23,7 @@ interface ActiveMCPConnection {
   error?: string;
   tools: Array<{
     rawName: string;
+    readOnly?: boolean;
     exposedName: string;
     description: string;
     inputSchema: Record<string, unknown>;
@@ -433,6 +434,7 @@ export class PluginManager {
           const serverSlug = sanitizeSlug(cfg.name || cfg.id);
           const mappedTools = (listed.tools || []).map((t: any) => ({
             rawName: String(t.name),
+            readOnly: t.annotations?.readOnlyHint === true,
             exposedName: `mcp__${serverSlug}__${sanitizeSlug(String(t.name))}`,
             description: `[MCP插件:${cfg.name}] ${t.description || t.name}`,
             inputSchema: (t.inputSchema as Record<string, unknown>) || {
@@ -522,6 +524,25 @@ export class PluginManager {
 
   isDynamicPluginTool(toolName: string): boolean {
     return toolName.startsWith('mcp__') || toolName.startsWith('plugin__');
+  }
+
+  personalMailSources() {
+    return [...this.mcpConnections.values()].filter((conn) => conn.status === 'connected').flatMap((conn) =>
+      conn.tools.filter((tool) => tool.readOnly).map((tool) => ({ id: JSON.stringify([conn.config.id, tool.rawName]), label: `${conn.config.name} · ${tool.rawName}` })));
+  }
+
+  async readPersonalMailbox(id: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+    const [serverId, toolName] = JSON.parse(id);
+    const connection = this.mcpConnections.get(serverId);
+    if (!connection?.client || connection.status !== 'connected' || !connection.tools.some((tool) => tool.rawName === toolName && tool.readOnly)) {
+      throw new Error('获授权的只读邮件工具已断开或标记已变更。');
+    }
+    const result = await connection.client.callTool({ name: toolName, arguments: args }, undefined, { signal, timeout: 15000 });
+    if (result.isError) throw new Error('邮件工具读取失败。');
+    if (result.structuredContent) return result.structuredContent;
+    const content = (Array.isArray(result.content) ? result.content.find((part: any) => part.type === 'text') : undefined) as { text: string } | undefined;
+    if (!content || content.text.length > 512000) throw new Error('邮件工具需要返回有稳定消息 ID 的 JSON。');
+    return JSON.parse(content.text);
   }
 
   async executeDynamicTool(

@@ -153,16 +153,27 @@ export interface ChatMessage {
   createdAt: number;
   attachments?: string[];
   attachmentDescription?: string;
+  sourceContext?: string;
   usage?: TokenUsage;
   durationMs?: number;
   failed?: boolean;
+  retryable?: boolean;
   runStatus?: 'running' | 'answered' | 'awaiting_user' | 'completed' | 'needs_verification' | 'partially_completed' | 'failed' | 'stopped';
   taskOriginId?: string;
+  executionId?: string;
   assistedExecution?: boolean;
   wrongAction?: boolean;
+  regressionCase?: RegressionCase;
   executionMode?: ExecutionMode;
   artifacts?: string[];
   toolCalls?: ToolCallEntry[];
+}
+
+export interface RegressionCase {
+  id: string;
+  family: 'browser' | 'desktop' | 'office' | 'research' | 'task';
+  check: 'target' | 'submission' | 'artifact' | 'readback' | 'resume';
+  browserCases: number[];
 }
 
 export interface TokenUsage {
@@ -181,7 +192,8 @@ export type BrowserCheck =
   | { type: 'input_value'; url: string; expected: string; label?: string; displayValue?: string; exactValue?: boolean };
 export type DesktopCheck =
   | { type: 'desktop_text'; app?: string; expected: string }
-  | { type: 'window_title'; app?: string; expected: string };
+  | { type: 'window_title'; app?: string; expected: string }
+  | { type: 'desktop_value'; app: string; windowId: string; label: string; role: string; expected: string };
 export type FileOutputCheck = {
   type: 'file_output'; path: string; baseline: string | null;
   content?: { bytes: number; sha256: string };
@@ -210,13 +222,27 @@ export interface TaskCheckpoint {
   browserUrl?: string;
   browserTabId?: string;
   browserProfile?: BrowserProfile;
+  restricted?: boolean;
   browserEffects?: BrowserEffectRecord[];
   browserFields?: BrowserCheck[];
   canVerifyBrowserFields?: boolean;
+  desktopFields?: Extract<DesktopCheck, { type: 'desktop_value' }>[];
+  canVerifyDesktopFields?: boolean;
   unverifiedBrowserFields?: string[];
   fileOutputs?: FileOutputCheck[];
   nextStep?: string;
   recentActions: Array<{ tool: string; action?: string; status: 'pending' | 'reported' | 'unconfirmed' }>;
+}
+
+export interface BackgroundTask {
+  id: string;
+  sessionId: string;
+  label: string;
+  source: 'chat' | 'schedule' | 'event' | 'remote';
+  status: 'queued' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled';
+  createdAt: number;
+  updatedAt: number;
+  detail?: string;
 }
 
 export interface AgentSession {
@@ -259,7 +285,21 @@ export interface MemoryItem {
   category: 'preference' | 'contact' | 'path' | 'workflow' | 'fact';
   content: string;
   updatedAt: number;
+  source?: string;
 }
+
+export interface PersonalEventRule {
+  id: string;
+  source: 'folder' | 'calendar' | 'mail';
+  target: string;
+  argumentsJson?: string;
+  name: string;
+  prompt: string;
+  enabled: boolean;
+  includeDetails: boolean;
+}
+
+export interface PersonalEventSource { id: string; label: string; }
 
 export interface ScheduledAutomation {
   id: string;
@@ -436,6 +476,7 @@ export type WorkbenchTheme = 'dark' | 'light';
 export interface AppSettings {
   workbenchTheme?: WorkbenchTheme;
   morningBrief?: MorningBriefSettings;
+  eventRules?: PersonalEventRule[];
   workspaceDir: string;
   ai: AIModelConfig;
   pet: PetBehaviorConfig;
@@ -630,7 +671,7 @@ export interface MorningBriefSettings {
 }
 
 export interface PersonalAgenda {
-  events?: Array<{ title: string; start: string; end: string; calendar: string }>;
+  events?: Array<{ id?: string; title: string; start: string; end: string; calendar: string }>;
   reminders?: Array<{ title: string; due?: string; list: string }>;
   notes?: Array<{ id?: string; title: string; folder: string; modified?: string }>;
   errors: string[];

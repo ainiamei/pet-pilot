@@ -114,6 +114,32 @@ function selectCases(explicit, replayFile) {
   }
   return indexedScenarios.filter((scenario) => !explicit || explicit.split(',').includes(String(scenario.caseId)));
 }
+
+function casesFromFeedback(file) {
+  const feedback = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (feedback.version !== 1 || !Array.isArray(feedback.cases)) throw new Error('Invalid feedback report.');
+  const known = new Set(indexedScenarios.map((item) => item.caseId));
+  return [...new Set(feedback.cases.flatMap((item) => item.family === 'browser' && Array.isArray(item.browserCases)
+    ? item.browserCases.filter((id) => known.has(id)) : []))].join(',');
+}
+
+function compareReports(rows, file) {
+  const previous = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!Array.isArray(previous.tasks) || previous.timeoutMs !== limit) throw new Error('Comparison requires the same per-task deadline.');
+  const pairs = rows.map((row) => {
+    const old = previous.tasks.find((entry) => entry.task === row.task && (entry.caseId === undefined || entry.caseId === row.caseId));
+    if (!old || Object.keys(old.evidence).sort().join() !== Object.keys(row.evidence).sort().join()) {
+      throw new Error('Comparison requires matching tasks and acceptance criteria.');
+    }
+    return { row, old };
+  });
+  const compare = (predicate) => pairs.reduce((sum, { row, old }) => sum + Number(predicate(row)) - Number(predicate(old)), 0);
+  return { previousModel: previous.model, comparedTasks: pairs.length,
+    completedDelta: compare((row) => row.passed), assistedDelta: compare((row) => row.assisted),
+    falseCompletionDelta: compare((row) => !row.passed && row.reportedStatus === 'completed'),
+    regressedCases: pairs.filter(({ row, old }) => (!unfinished(old) && unfinished(row)) || (!old.assisted && row.assisted))
+      .map(({ row }) => row.caseId) };
+}
 const server = createServer(render);
 
 async function runScenario(scenario, browser, origin) {
@@ -203,9 +229,12 @@ async function runScenario(scenario, browser, origin) {
 
 app.whenReady().then(async () => {
   const replayFile = process.env.PETPILOT_BENCH_REPLAY;
-  const selected = selectCases(process.env.PETPILOT_BENCH_CASES, replayFile);
+  const feedback = process.env.PETPILOT_BENCH_FEEDBACK;
+  if (feedback && (process.env.PETPILOT_BENCH_CASES || replayFile)) throw new Error('Use one case selector.');
+  const fromFeedback = feedback ? casesFromFeedback(feedback) : undefined;
+  const selected = feedback && !fromFeedback ? [] : selectCases(fromFeedback || process.env.PETPILOT_BENCH_CASES, replayFile);
   if (!selected.length) {
-    if (!replayFile) throw new Error('No benchmark cases selected.');
+    if (!replayFile && !feedback) throw new Error('No benchmark cases selected.');
     return finish([]);
   }
   const modelResponse = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout(3000) });
@@ -233,8 +262,9 @@ function finish(rows) {
     falseCompletions: rows.filter((row) => row.reportedStatus === 'completed' && !row.passed).length,
     successfulButUnverified: rows.filter((row) => row.passed && !['completed', 'answered'].includes(row.reportedStatus)).length,
     regressionCases: rows.filter(unfinished).map((row) => row.caseId),
+    comparison: process.env.PETPILOT_BENCH_BASELINE ? compareReports(rows, process.env.PETPILOT_BENCH_BASELINE) : undefined,
     tasks: rows };
   console.log(JSON.stringify(summary));
   if (reportFile) fs.writeFileSync(reportFile, JSON.stringify(summary, null, 2));
-  app.exit(process.env.PETPILOT_BENCH_STRICT === '1' && summary.regressionCases.length ? 1 : 0);
+  app.exit(process.env.PETPILOT_BENCH_STRICT === '1' && (summary.regressionCases.length || summary.comparison?.regressedCases.length) ? 1 : 0);
 }

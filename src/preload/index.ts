@@ -132,6 +132,21 @@ const pilotAPI = {
   compactSession: (id: string) => ipcRenderer.invoke('pilot:compact-session', id),
   sendAgentPrompt: (params: unknown) => ipcRenderer.invoke('pilot:send-prompt', params),
   resumeTask: (sessionId: string, assistantMessageId: string) => ipcRenderer.invoke('pilot:resume-task', { sessionId, assistantMessageId }),
+  backgroundTasks: () => ipcRenderer.invoke('pilot:background-tasks'),
+  onBackgroundTasks: (cb: (tasks: unknown) => void) => {
+    const listen = (_: Electron.IpcRendererEvent, tasks: unknown) => cb(tasks);
+    ipcRenderer.on('pilot:background-updated', listen);
+    return () => ipcRenderer.removeListener('pilot:background-updated', listen);
+  },
+  cancelBackgroundTask: (id: string) => ipcRenderer.invoke('pilot:cancel-background-task', id),
+  personalEventStatus: () => ipcRenderer.invoke('pilot:personal-event-status'),
+  pickEventFolder: () => ipcRenderer.invoke('pilot:pick-event-folder'),
+  saveEventRule: (rule: unknown) => ipcRenderer.invoke('pilot:save-event-rule', rule),
+  deleteEventRule: (id: string) => ipcRenderer.invoke('pilot:delete-event-rule', id),
+  recordRegression: (sessionId: string, messageId: string) => ipcRenderer.invoke('pilot:record-regression', { sessionId, messageId }),
+  exportRegressions: () => ipcRenderer.invoke('pilot:export-regressions'),
+  auditArtifact: (sessionId: string, file: string) => ipcRenderer.invoke('pilot:audit-artifact', { sessionId, file }),
+  editMemory: (id: string, content: string) => ipcRenderer.invoke('pilot:edit-memory', { id, content }),
   flagWrongAction: (sessionId: string, messageId: string, wrong: boolean) =>
     ipcRenderer.invoke('pilot:flag-wrong-action', { sessionId, messageId, wrong }),
   stopAgentRun: () => ipcRenderer.invoke('pilot:stop-run'),

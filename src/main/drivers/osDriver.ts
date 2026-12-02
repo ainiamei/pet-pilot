@@ -430,6 +430,14 @@ export class OSDriver {
     } catch { return false; }
   }
 
+  async performVerifiedSemanticAction(node: UIElementNode, windowId: string | undefined,
+    kind: 'set_value' | 'focus' | 'right_click', value = ''): Promise<{ ok: boolean; method?: string; error?: string }> {
+    if (!windowId || !/^@?u\d+$/i.test(node.ref) || !node.label.trim()) return { ok: false, error: '缺少可信目标窗口。' };
+    const target = Buffer.from(JSON.stringify({ windowId, kind, value, label: node.label, role: node.role })).toString('base64');
+    try { return JSON.parse(await this.runNative(['ax-act', node.app, node.ref, 'target-verified', target], 3500)); }
+    catch { return { ok: false, error: '原生动作结果未知。请重新读取目标窗口。' }; }
+  }
+
   async getMousePosition(): Promise<{ x: number; y: number }> {
     try {
       const pt = screen.getCursorScreenPoint();

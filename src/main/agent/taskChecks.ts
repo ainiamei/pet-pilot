@@ -3,7 +3,7 @@ import { constants, type BigIntStats } from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import type { SemanticBrowserEngine } from '../drivers/browserEngine';
-import { inspectOfficeFile, officeFormat, validateOfficeFile } from '../office/officeFile';
+import { inspectOfficeDelivery, inspectOfficeFile, officeFormat, validateOfficeFile } from '../office/officeFile';
 import type { OSDriver } from '../drivers/osDriver';
 
 import type { BrowserCheck, BrowserProfile, DesktopCheck, FileOutputCheck, TaskCheck } from '../../shared/types';
@@ -109,17 +109,24 @@ export function browserFieldChecks(checks: TaskCheck[], fields: BrowserCheck[]):
     (check.type === 'input_value' && check.url === field.url && check.label === field.label && check.expected === field.expected)))];
 }
 
-async function verifyDesktopCheck(check: DesktopCheck, osDriver?: OSDriver): Promise<boolean> {
+export async function verifyDesktopCheck(check: DesktopCheck, osDriver?: OSDriver): Promise<boolean> {
   if (!osDriver) return false;
   const normalize = (text?: string) => (text || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
   const needle = normalize(check.expected);
-  if (!needle) return false;
+  if (!needle && check.type !== 'desktop_value') return false;
   const ctx = await osDriver.observeDesktopContext();
   const app = normalize(ctx.appName);
   const target = normalize(check.app);
   if (!ctx.trusted || ctx.isSelf || !app || (target && target !== 'auto' && target !== app)) return false;
   if (check.type === 'window_title') return normalize(ctx.windowTitle).includes(needle);
   const tree = await osDriver.inspectAppSemanticTree(ctx.appName);
+  if (check.type === 'desktop_value') {
+    if (!tree.trusted || ctx.windowId !== check.windowId) return false;
+    const matches = tree.elements.filter((node) => normalize(node.app) === target && node.label === check.label && node.role === check.role);
+    const live = await osDriver.observeDesktopContext();
+    return Boolean(live.trusted && !live.isSelf && live.windowId === check.windowId && normalize(live.appName) === target &&
+      matches.length === 1 && matches[0].value === check.expected);
+  }
   return tree.trusted && tree.elements.some((el) => normalize(el.app) === app && (
     normalize(el.label).includes(needle) || normalize(el.value).includes(needle)
   ));
@@ -155,7 +162,7 @@ export async function verifyTaskChecks(
         return validateOfficeFile(item.filePath).then(() => true).catch(() => false);
       }
       if (check.type !== 'file_output') {
-        if (check.type === 'desktop_text' || check.type === 'window_title') {
+        if (check.type === 'desktop_text' || check.type === 'window_title' || check.type === 'desktop_value') {
           return verifyDesktopCheck(check, osDriver).catch(() => false);
         }
         return browser.verifyCheck(check).catch(() => false);
@@ -174,6 +181,10 @@ export async function verifyTaskChecks(
             fileVersion(await stat(check.path, { bigint: true })) === version;
         }
         if (officeFormat(check.path)) {
+          if (officeFormat(check.path) === 'pptx') {
+            const layout = await inspectOfficeDelivery(check.path);
+            return layout.pages.every((page) => page.outsideCanvas === 0);
+          }
           await validateOfficeFile(check.path);
           return true;
         }

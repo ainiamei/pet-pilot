@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   AIModelConfig,
   BrowserCheck,
+  DesktopCheck,
   FileDiffRecord,
   MemoryItem,
   PlanStep,
@@ -20,6 +21,7 @@ import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
 import { inspectOfficeFile, patchOfficeFile } from '../../office/officeFile';
+import { auditOfficeDelivery } from '../../office/deliveryAudit';
 import { AppStore } from '../../store/appStore';
 import { LLMToolSpec, ModelRouter } from '../modelRouter';
 import type { SubAgentSwarmRunner, SubAgentTaskInput } from '../subAgentSwarm';
@@ -31,6 +33,7 @@ import { handleVisualFallback, sameDesktopWindow, type VisualActionState } from 
 
 import { inspectBrowserEffect, type BrowserEffectJournal } from '../browserEffects';
 import type { EvidenceTarget } from '../browserEvidenceReview';
+import { verifyDesktopCheck } from '../taskChecks';
 import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
 import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -97,6 +100,7 @@ export interface ToolExecutionOutput {
   browserEvidenceTarget?: EvidenceTarget;
   observedPopup?: boolean;
   observedSubmission?: boolean;
+  desktopVerification?: Extract<DesktopCheck, { type: 'desktop_value' }>;
   data?: unknown;
   screenshotDataUrl?: string;
   targetPoint?: { x: number; y: number; w: number; h: number };
@@ -172,13 +176,13 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'office_file',
-      description: '读取或编辑已有 .xlsx、.docx 和 .pptx。inspect 可查工作表范围或指定页段落。patch 仅创建新副本，保留原文档结构和样式。xlsx 写值保留既有公式并标记重算。',
+      description: '读取、局部编辑、验收或重算标准 Office 文件。inspect 查看单元格或页段落；patch 创建可编辑副本；audit 逐页检查并可输出 PDF；recalculate 在新 .xlsx 副本中缓存公式计算结果。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['inspect', 'patch'] },
+          action: { type: 'string', enum: ['inspect', 'patch', 'audit', 'recalculate'] },
           path: { type: 'string', description: '现有文件路径' },
-          outputPath: { type: 'string', description: '新副本的路径，扩展名与原格式一致' },
+          outputPath: { type: 'string', description: '新副本路径。patch 与源格式一致，audit 可选 PDF，recalculate 使用 .xlsx。' },
           sheet: { type: 'string' },
           range: { type: 'string', description: 'A1 或 A1:B10' },
           slide: { type: 'number', description: 'PPT 页码，从 1 开始' },
@@ -972,6 +976,11 @@ export async function executeBuiltinTool(
     case 'office_file': {
       if (typeof args.path !== 'string' || !args.path.trim()) throw new Error('需要 Office 源文件路径。');
       const input = resolvePath(args.path);
+      if (args.action === 'audit' || args.action === 'recalculate') {
+        const output = typeof args.outputPath === 'string' && args.outputPath.trim() ? resolvePath(args.outputPath) : undefined;
+        const result = await auditOfficeDelivery(input, args.action, output, ctx.signal);
+        return { text: JSON.stringify(result), data: result, outcome: result.issues.length ? 'blocked' : 'ok' };
+      }
       if (args.action === 'inspect') {
         const result = await inspectOfficeFile(input, {
           sheet: typeof args.sheet === 'string' ? args.sheet : undefined,
@@ -1091,7 +1100,7 @@ export async function executeBuiltinTool(
         const cat = (args.category as MemoryItem['category']) || 'fact';
         const content = String(args.content || '').trim();
         if (!content) return { text: 'content 不能为空' };
-        const saved = ctx.store.addMemory(cat, content);
+        const saved = ctx.store.addMemory(cat, content, '对话');
         ctx.onSettingsChanged();
         return { text: `🧠 已存入跨会话长期记忆 [${saved.category}]：${saved.content}` };
       }
@@ -1594,9 +1603,10 @@ async function resolveDesktopTarget(selector: string, appName: string, ctx: Tool
   if (isRef && (!observed?.front || !prior || !sameDesktopWindow(observed.front, front))) return;
   const tree = await ctx.osDriver.inspectAppSemanticTree(front.appName);
   const targets = tree.elements.filter((node) => node.app.toLowerCase() === front.appName?.toLowerCase() &&
-    (prior ? node.label === prior.label && node.role === prior.role && node.x === prior.x && node.y === prior.y :
-      node.label.toLowerCase() === selector.toLowerCase()));
+    (prior ? node.label === prior.label && node.role === prior.role : node.label.toLowerCase() === selector.toLowerCase()));
   if (!tree.trusted || targets.length !== 1 || !sameDesktopWindow(front, await ctx.osDriver.observeDesktopContext())) return;
+  if (prior && (targets[0].x !== prior.x || targets[0].y !== prior.y) &&
+      (!front.windowId || observed?.nodes?.filter((node) => node.label === prior.label && node.role === prior.role).length !== 1)) return;
   ctx.signal.throwIfAborted();
   return { app: front.appName, node: targets[0], front };
 }
@@ -1707,7 +1717,7 @@ async function handleDesktopSemanticControl(
       res = { ok, method: 'Accessibility', label: target.node.label, error: ok ? undefined : '控件未接受语义触发，请观察画面后选择视觉操作',
         x: target.node.x, y: target.node.y };
     } else {
-      res = await ctx.osDriver.performSemanticAction(target.app, '@' + target.node.ref.replace(/^@/, ''),
+      res = await ctx.osDriver.performVerifiedSemanticAction(target.node, target.front.windowId,
         action === 'focus_element' ? 'focus' : 'right_click');
     }
     await delay(220, undefined, { signal: ctx.signal });
@@ -1740,8 +1750,11 @@ async function handleDesktopSemanticControl(
     const val = String(args.value ?? '');
     const target = await resolveDesktopTarget(selector, appName, ctx);
     if (!target) return { text: '输入控件已变化或无法唯一匹配，请重新读取前台窗口。', outcome: 'blocked' };
-    const res = await ctx.osDriver.performSemanticAction(target.app, '@' + target.node.ref.replace(/^@/, ''), 'set_value', val);
+    const res = await ctx.osDriver.performVerifiedSemanticAction(target.node, target.front.windowId, 'set_value', val);
     await delay(220, undefined, { signal: ctx.signal });
+    const proof = target.front.windowId ? { type: 'desktop_value' as const, app: target.app, windowId: target.front.windowId,
+      label: target.node.label, role: target.node.role, expected: val } : undefined;
+    const verified = Boolean(res.ok && proof && await verifyDesktopCheck(proof, ctx.osDriver));
     const afterTree = await inspectTreeWithOcrFallback(appName, ctx);
     const dump = formatSemanticTree(afterTree.mergedElements);
     ctx.onScreenAction({
@@ -1753,10 +1766,8 @@ async function handleDesktopSemanticControl(
       semanticDump: dump.slice(0, 1400)
     });
     return {
-      text: res.ok
-        ? `已通过 ${res.method} 向「${res.label || selector}」写入内容！当前窗口最新状态：\n${dump}`
-        : `写入失败（${res.error}）。最新节点树：\n${dump}`,
-      outcome: res.ok ? 'ok' : 'blocked'
+      text: verified ? `已写入并读回匹配的控件值。\n${dump}` : `写入结果未核验（${res.error || '读回的字段不同'}）。\n${dump}`,
+      outcome: verified ? 'ok' : 'blocked', desktopVerification: verified ? proof : undefined
     };
   }
 

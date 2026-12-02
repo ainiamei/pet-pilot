@@ -118,6 +118,53 @@ export async function validateOfficeFile(file: string): Promise<void> {
   for (const member of members) await readXml(zip, member.file, format === 'xlsx' ? 'worksheet' : 'sld');
 }
 
+export async function inspectOfficeDelivery(file: string) {
+  const { format, zip, doc, members } = await openPackage(file);
+  if (format === 'docx' && !child(doc.documentElement!, 'body')) throw new Error('Word 文档缺少正文。');
+  if (format !== 'docx' && !members.length) throw new Error('Office 文件没有可读取的工作表或幻灯片。');
+  const pages: Array<{ page: number; textBlocks: number; outsideCanvas: number }> = [];
+  let unresolvedFormulas = 0;
+  let externalContent = Object.keys(zip.files).some((entry) => /externalLinks|vbaProject|connections\.xml/i.test(entry));
+  const size = nodes(doc, 'sldSz')[0];
+  const width = Number(size?.getAttribute('cx'));
+  const height = Number(size?.getAttribute('cy'));
+  for (const [index, member] of members.entries()) {
+    const content = await readXml(zip, member.file, format === 'xlsx' ? 'worksheet' : 'sld');
+    if (format === 'xlsx') {
+      for (const cell of nodes(content, 'c')) {
+        const formula = child(cell, 'f');
+        if (!formula) continue;
+        if (!child(cell, 'v')) unresolvedFormulas++;
+        if (/\b(?:WEBSERVICE|RTD|DDE|CALL|REGISTER\.ID)\s*\(/i.test(formula.textContent || '')) externalContent = true;
+      }
+    } else if (format === 'pptx') {
+      const shapes = nodes(content, 'sp').filter((shape) => nodes(shape, 't').some((node) => node.textContent?.trim()));
+      const outsideCanvas = width > 0 && height > 0 ? shapes.filter((shape) => {
+        if (shape.parentNode && (shape.parentNode as Element).localName !== 'spTree') return false;
+        const transform = nodes(shape, 'xfrm')[0];
+        const offset = transform && child(transform, 'off');
+        const extent = transform && child(transform, 'ext');
+        if (!offset || !extent || Number(transform.getAttribute('rot'))) return false;
+        const x = Number(offset.getAttribute('x'));
+        const y = Number(offset.getAttribute('y'));
+        return x < -1000 || y < -1000 || x + Number(extent.getAttribute('cx')) > width + 1000 ||
+          y + Number(extent.getAttribute('cy')) > height + 1000;
+      }).length : 0;
+      pages.push({ page: index + 1, textBlocks: shapes.length, outsideCanvas });
+    }
+  }
+  if (!externalContent) {
+    for (const entry of Object.keys(zip.files).filter((item) => item.endsWith('.rels'))) {
+      const relationships = nodes(await readXml(zip, entry, 'Relationships'), 'Relationship');
+      if (relationships.some((item) => item.getAttribute('TargetMode') === 'External' && !item.getAttribute('Type')?.endsWith('/hyperlink'))) {
+        externalContent = true;
+        break;
+      }
+    }
+  }
+  return { format, pages, unresolvedFormulas, externalContent };
+}
+
 function address(input: unknown): { key: string; col: number; row: number } {
   const value = String(input ?? '').toUpperCase();
   const match = /^([A-Z]{1,3})([1-9]\d{0,6})$/.exec(value);

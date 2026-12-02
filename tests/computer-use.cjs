@@ -17,13 +17,13 @@ const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
 buildSync({
   stdin: {
-    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { configureTaskChecks, verifyTaskChecks } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
+    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { auditOfficeDelivery } from './src/main/office/deliveryAudit'; export { configureTaskChecks, verifyTaskChecks } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
     resolveDir: root, loader: 'ts'
   },
   outfile: bundle, bundle: true, platform: 'node', external: ['electron'], logLevel: 'silent'
 });
 const { AgentOrchestrator, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
-  configureTaskChecks, verifyTaskChecks, WorkflowRuntime, summarizeExecution, executeBuiltinTool } = require(bundle);
+  configureTaskChecks, verifyTaskChecks, WorkflowRuntime, summarizeExecution, executeBuiltinTool, auditOfficeDelivery } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -787,6 +787,24 @@ if (process.env.PETPILOT_OFFICE_CLI) {
       assert.ok(bytes.length > 1000);
     }
   });
+
+  test('13. delivery verification reopens edited slides and independently recalculates an output copy', async () => {
+    const { pptx, xlsx } = await officeFixtures();
+    const abort = new AbortController();
+    const preview = path.join(scratch, 'qa-delivery.pdf');
+    const deck = await auditOfficeDelivery(pptx, 'audit', preview, abort.signal);
+    assert.equal(deck.rendered, true);
+    assert.equal(deck.renderedPages, deck.pages.length);
+    assert.ok(deck.pages.length > 0);
+    assert.equal(fs.readFileSync(preview).subarray(0, 5).toString(), '%PDF-');
+    const edit = path.join(scratch, 'qa-calc-input.xlsx');
+    await patchOfficeFile(xlsx, edit, [{ sheet: 'Inventory', cell: 'B2', value: 16 }]);
+    const output = path.join(scratch, 'qa-calc-output.xlsx');
+    const book = await auditOfficeDelivery(edit, 'recalculate', output, abort.signal);
+    assert.equal(book.calculated, true);
+    assert.equal((await inspectOfficeFile(output, { sheet: 'Regional', range: 'A1' })).cells[0].value, 48);
+    assert.equal((await inspectOfficeFile(edit, { sheet: 'Regional', range: 'A1' })).cells[0].requiresRecalculation, true);
+  });
 }
 
 test('14. native select verifies the value and refuses ambiguous or disabled choices', async ({ browser, origin }) => {
@@ -1067,6 +1085,35 @@ test('15. desktop semantic press rejects stale refs and same-title window swaps'
   snap = await action('inspect_tree');
   await action('press_element', snap.text.match(/@u[0-9]+/)[0]);
   assert.deepEqual(f.calls, [['native-press', 'Test app', 'u1', 'Fixture 0', 'window-2']]);
+});
+
+test('16. a moved desktop field can rebind within the same window and the final value must still match', async ({ browser }) => {
+  let x = 50;
+  let value = 'old';
+  let attempts = 0;
+  const windowId = 'fixture-window';
+  const osDriver = {
+    observeDesktopContext: async () => ({ trusted: true, isSelf: false, appName: 'NativeFixture', windowTitle: 'Editor', windowId }),
+    inspectAppSemanticTree: async () => ({ trusted: true, elements: [
+      { ref: 'u1', app: 'NativeFixture', role: 'TextField', label: 'Display title', value, x, y: 10, w: 100, h: 20 }
+    ] }),
+    performVerifiedSemanticAction: async (node, id, action, next) => {
+      assert.equal(id, windowId);
+      assert.equal(node.x, 110);
+      assert.equal(action, 'set_value');
+      attempts++;
+      value = next;
+      return { ok: true, method: 'AXSetValue' };
+    }
+  };
+  const read = [['desktop_app_control', { action: 'inspect_tree', app: 'NativeFixture' }]];
+  const change = () => { x = 110; return [['desktop_app_control', { action: 'set_element_value', app: 'NativeFixture', selector: '@u1', value: 'new' }]]; };
+  const good = orchestrate(browser, [read, change, '已更新'], { dependencies: { osDriver } });
+  assert.equal(status(await good.run()), 'completed');
+  assert.equal(attempts, 1);
+  x = 50;
+  const rollback = orchestrate(browser, [read, change, () => { value = 'old'; return '已更新'; }], { dependencies: { osDriver } });
+  assert.equal(status(await rollback.run()), 'needs_verification');
 });
 
 test('16. refresh and task resume cannot resubmit the same form through another action', async ({ browser, origin }) => {

@@ -1274,6 +1274,40 @@ func handleCommand(_ cArgs: [String]) -> String {
         let selector = cArgs[2].replacingOccurrences(of: "@", with: "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let actKind = cArgs[3]
 
+        if actKind == "target-verified" {
+            guard cArgs.count >= 5, let data = Data(base64Encoded: cArgs[4]),
+                  let target = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
+                  let cached = cachedElementsByRef[selector], let front = frontmostApplication(), !isSelfApp(front),
+                  cached.appName == front.localizedName, cached.appName.caseInsensitiveCompare(appQuery) == .orderedSame,
+                  let window = focusedWindow(for: front), windowIdentity(window, for: front) == target["windowId"] else {
+                return "{\"ok\":false,\"error\":\"target window changed\"}"
+            }
+            let el = cached.axElement
+            var pid: pid_t = 0
+            var enabled: CFTypeRef?
+            let role = axString(el, kAXRoleAttribute).replacingOccurrences(of: "AX", with: "")
+            let label = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXHelpAttribute]
+                .map { axString(el, $0) }.first { !$0.isEmpty }
+            guard AXUIElementGetPid(el, &pid) == .success, pid == front.processIdentifier,
+                  AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &enabled) != .success || (enabled as? Bool) != false,
+                  role == target["role"], label == target["label"], label != nil else {
+                return "{\"ok\":false,\"error\":\"target changed or disabled\"}"
+            }
+            switch target["kind"] {
+            case "set_value":
+                guard let value = target["value"], role == "TextField" || role == "TextArea" || role == "ComboBox",
+                      AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef) == .success else {
+                    return "{\"ok\":false,\"error\":\"value pattern unavailable\"}"
+                }
+                return jsonString(["ok": true, "method": "AXSetValue"])
+            case "focus":
+                return jsonString(["ok": AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success, "method": "AXFocus"])
+            case "right_click":
+                return jsonString(["ok": AXUIElementPerformAction(el, kAXShowMenuAction as CFString) == .success, "method": "AXShowMenu"])
+            default: return "{\"ok\":false,\"error\":\"unsupported action\"}"
+            }
+        }
+
         if actKind == "press-verified" {
             guard cArgs.count >= 5, let cached = cachedElementsByRef[selector],
                   let data = Data(base64Encoded: cArgs[4]), let expected = String(data: data, encoding: .utf8),
@@ -1632,7 +1666,8 @@ func runPersonalAgenda(_ request: [String: Any]) -> String {
                 if allowed(.event) {
                     let predicate = store.predicateForEvents(withStart: from, end: until, calendars: nil)
                     result["events"] = store.events(matching: predicate).sorted { $0.startDate < $1.startDate }.prefix(30).map {
-                        ["title": $0.title ?? "", "start": iso.string(from: $0.startDate),
+                        ["id": ($0.eventIdentifier ?? "") + "@" + iso.string(from: $0.occurrenceDate ?? $0.startDate),
+                         "title": $0.title ?? "", "start": iso.string(from: $0.startDate),
                          "end": iso.string(from: $0.endDate), "calendar": $0.calendar.title]
                     }
                 } else { errors.append("日历读取权限未开启。") }

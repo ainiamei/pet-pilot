@@ -217,7 +217,7 @@ export class AppStore {
   }
 
   // Long-Term Memory CRUD
-  addMemory(category: MemoryItem['category'], content: string): MemoryItem {
+  addMemory(category: MemoryItem['category'], content: string, source = '用户保存'): MemoryItem {
     const clean = content.trim();
     const list = [...(this.settings.memories || [])];
     const existingIdx = list.findIndex((m) => m.content === clean);
@@ -225,7 +225,7 @@ export class AppStore {
       id: existingIdx >= 0 ? list[existingIdx].id : `mem_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
       category,
       content: clean,
-      updatedAt: Date.now()
+      updatedAt: Date.now(), source
     };
     if (existingIdx >= 0) list[existingIdx] = item;
     else list.unshift(item);

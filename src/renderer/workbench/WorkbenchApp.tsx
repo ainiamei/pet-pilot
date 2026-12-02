@@ -23,6 +23,7 @@ import type {
 } from '../../shared/types';
 import { commandChoices, ComposerCommands, type ComposerChoice } from './components/ComposerCommands';
 import { PersonalConnectionSettings } from './components/PersonalConnectionSettings';
+import { TaskOperationsPanel } from './components/TaskOperationsPanel';
 import { RichMarkdownView, type PreviewArtifact } from './components/RichMarkdownView';
 import { ArtifactSandboxPane, UnifiedDiffBlock } from './components/InspectorWidgets';
 import PersonalHubTab from './tabs/PersonalHubTab';
@@ -596,7 +597,7 @@ export const WorkbenchApp: React.FC = () => {
   };
 
   const handleSend = async (overridePrompt?: string) => {
-    if (!desktopAvailable || isBusy || compacting || pastingImages || replayingSkill || submitting.current) return;
+    if (!desktopAvailable || turnRunning || compacting || pastingImages || replayingSkill || submitting.current) return;
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
     if (!text) return;
@@ -642,6 +643,7 @@ export const WorkbenchApp: React.FC = () => {
         skillId: selectedSkill?.id, browserProfile: browserState?.profile
       });
       if (!result.ok) throw new Error(result.error);
+      if (result.sessionId && !currentSessionId) setCurrentSessionId(result.sessionId);
       if (!overridePrompt) {
         updateDraft((current) => ({
           prompt: current.prompt === draft.prompt ? '' : current.prompt,
@@ -1017,6 +1019,7 @@ export const WorkbenchApp: React.FC = () => {
                     {msg.role === 'user' ? (
                       <div className="msg-user">
                         <div>{msg.content}</div>
+                        {msg.sourceContext && <details><summary>已授权的事件资料</summary><pre>{msg.sourceContext}</pre></details>}
                         {msg.attachments && msg.attachments.length > 0 && (
                           <div className="attach-pills">
                             {msg.attachments.map((p) => (
@@ -1039,13 +1042,23 @@ export const WorkbenchApp: React.FC = () => {
                         )}
                         {desktopAvailable && Boolean(msg.artifacts?.length) && (
                           <div className="chat-artifact-links" aria-label="交付文件">
-                            {msg.artifacts?.map((file) => <button type="button" key={file} className="btn btn-ghost"
+                            {msg.artifacts?.map((file) => <React.Fragment key={file}><button type="button" className="btn btn-ghost"
                               onClick={async () => {
                                 const found = await window.pilotAPI.revealArtifact({ sessionId: currentSessionId, file });
                                 if (!found) flashBanner('这个文件已移动或不存在。');
                               }}>
                               <WorkbenchIcon name="folder" />{file.split(/[\\/]/).pop()}
-                            </button>)}
+                            </button>{/\.(pptx|docx|xlsx)$/i.test(file) && <button type="button" className="btn btn-ghost" onClick={async () => {
+                              flashBanner('正在复核 Office 文件。');
+                              try {
+                                const audited = await window.pilotAPI.auditArtifact(currentSession.id, file);
+                                if (!audited.ok) throw new Error(audited.error);
+                                const qa = audited.result;
+                                flashBanner(qa.issues.length ? qa.issues.slice(0, 3).join('。') : qa.rendered
+                                  ? `已重开并核验 ${qa.renderedPages} 页。${qa.unresolvedFormulas ? `有 ${qa.unresolvedFormulas} 个公式待重算。` : ''}`
+                                  : '已通过结构检查。');
+                              } catch (error) { flashBanner((error as Error).message); }
+                            }}>核验 {file.split(/[\\/]/).pop()}</button>}</React.Fragment>)}
                           </div>
                         )}
                         {msg.content && msg.runStatus !== 'running' && desktopAvailable && (
@@ -1159,6 +1172,11 @@ export const WorkbenchApp: React.FC = () => {
                               onClick={() => void window.pilotAPI.flagWrongAction(currentSession.id, msg.id, !msg.wrongAction)}>
                               {msg.wrongAction ? '取消误操作标注' : '标记误操作'}
                             </button>
+                            {msg.wrongAction && !msg.regressionCase && <button type="button" className="link-btn" onClick={async () => {
+                              const result = await window.pilotAPI.recordRegression(currentSession.id, msg.id);
+                              flashBanner(result.ok ? '已保存匿名回归类别和用例编号。' : result.error);
+                            }}>加入匿名回归</button>}
+                            {msg.regressionCase && <span className="tier-tag">已加入匿名回归</span>}
                           </div>
                         )}
                         {!isBusy && currentSession.checkpoint?.assistantMessageId === msg.id && (
@@ -1358,7 +1376,7 @@ export const WorkbenchApp: React.FC = () => {
                     </button>
                   </div>
                   <div>
-                    {isBusy ? (
+                    {turnRunning ? (
                       <button
                         type="button"
                         className="btn btn-danger"
@@ -2658,6 +2676,7 @@ export const WorkbenchApp: React.FC = () => {
         )}
 
         {activeNav === 'memory_cron' && settings && (
+          <>
           <PersonalHubTab
             settings={settings}
             setSettings={setSettings}
@@ -2665,7 +2684,11 @@ export const WorkbenchApp: React.FC = () => {
             setClipboardHistory={setClipboardHistory}
             flashBanner={flashBanner}
             onJumpAsk={(prompt) => { setActiveNav('tasks'); void handleSend(prompt); }}
-          />
+          >
+            {desktopAvailable && <TaskOperationsPanel macOS={permissions.platform === 'darwin'} rules={settings.eventRules ?? []}
+              openSession={(id) => { const session = sessions.find((entry) => entry.id === id); if (session) useSession(session); }} notify={flashBanner} />}
+          </PersonalHubTab>
+          </>
         )}
 
         {/* App Skills & Teach-by-Demonstration Recorder Tab */}

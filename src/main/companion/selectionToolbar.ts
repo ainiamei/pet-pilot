@@ -303,7 +303,7 @@ export class SelectionCompanionManager {
     if (!text) return;
 
     if (kind === 'memory') {
-      this.store.addMemory('fact', text.slice(0, 350));
+      this.store.addMemory('fact', text.slice(0, 350), '划词');
       this.hide();
       this.onMemorySaved(text.slice(0, 48));
       return;
