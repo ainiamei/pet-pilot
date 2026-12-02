@@ -10,7 +10,7 @@ export type AgentPhase =
   | 'completed'
   | 'error';
 
-export type ExecutionMode = 'auto' | 'safe_code' | 'computer_use';
+export type ExecutionMode = 'auto' | 'safe_code' | 'computer_use' | 'deep_research';
 
 export interface PlanStep {
   title: string;
@@ -99,10 +99,13 @@ export interface ToolCallEntry {
 }
 
 export type BrowserLayout = 'side' | 'popup';
+export const BROWSER_PROFILES = ['personal', 'work', 'test'] as const;
+export type BrowserProfile = typeof BROWSER_PROFILES[number];
 
 export interface ControlledBrowserTab {
   id: string;
   openerId?: string;
+  profile?: BrowserProfile;
   title: string;
   url: string;
   loading: boolean;
@@ -111,6 +114,7 @@ export interface ControlledBrowserTab {
 export interface BrowserDownload {
   id: string;
   tabId: string;
+  profile?: BrowserProfile;
   fileName: string;
   state: 'progressing' | 'completed' | 'cancelled' | 'interrupted';
   receivedBytes: number;
@@ -127,6 +131,7 @@ export interface ControlledBrowserState {
   canGoBack: boolean;
   canGoForward: boolean;
   activeTabId?: string;
+  profile?: BrowserProfile;
   tabs?: ControlledBrowserTab[];
   downloads?: BrowserDownload[];
   error?: string;
@@ -135,7 +140,8 @@ export interface ControlledBrowserState {
 export type ControlledBrowserCommand =
   | { action: 'navigate'; url: string }
   | { action: 'layout'; layout: BrowserLayout }
-  | { action: 'new_tab'; url?: string }
+  | { action: 'new_tab'; url?: string; profile?: BrowserProfile }
+  | { action: 'switch_profile'; profile: BrowserProfile }
   | { action: 'switch_tab' | 'close_tab'; tabId: string }
   | { action: 'reveal_download'; downloadId: string }
   | { action: 'back' | 'forward' | 'reload' | 'close' };
@@ -155,6 +161,7 @@ export interface ChatMessage {
   assistedExecution?: boolean;
   wrongAction?: boolean;
   executionMode?: ExecutionMode;
+  artifacts?: string[];
   toolCalls?: ToolCallEntry[];
 }
 
@@ -191,6 +198,7 @@ export interface TaskCheckpoint {
   reason?: string;
   browserUrl?: string;
   browserTabId?: string;
+  browserProfile?: BrowserProfile;
   nextStep?: string;
   recentActions: Array<{ tool: string; action?: string; status: 'pending' | 'reported' | 'unconfirmed' }>;
 }
@@ -199,6 +207,7 @@ export interface AgentSession {
   id: string;
   title: string;
   workspaceDir: string;
+  goal?: string;
   currentCwd?: string;
   plan?: PlanStep[];
   checkpoint?: TaskCheckpoint;
@@ -410,6 +419,7 @@ export type WorkbenchTheme = 'dark' | 'light';
 
 export interface AppSettings {
   workbenchTheme?: WorkbenchTheme;
+  morningBrief?: MorningBriefSettings;
   workspaceDir: string;
   ai: AIModelConfig;
   pet: PetBehaviorConfig;
@@ -503,6 +513,7 @@ export interface ParallelTaskItem {
   autoTestHeal: boolean;
   testCommand?: string;
   testPassed?: boolean;
+  testedTree?: string;
   lastTestOutput?: string;
   healAttempts: number;
   summary?: string;
@@ -569,4 +580,42 @@ export interface RealtimeCompanionState {
   latestScreen?: RealtimeScreenContext;
   turns: RealtimeTurnItem[];
   bargeInCount: number;
+}
+
+export const REMOTE_PROVIDERS = ['telegram', 'feishu', 'wecom'] as const;
+export type RemoteProvider = typeof REMOTE_PROVIDERS[number];
+
+export interface RemoteChannelSettings {
+  provider: RemoteProvider;
+  enabled: boolean;
+  appId: string;
+  recipient: string;
+  operator: string;
+  brief: boolean;
+  profile: BrowserProfile;
+}
+
+export interface RemoteChannelStatus extends RemoteChannelSettings {
+  hasSecret: boolean;
+  status: 'off' | 'connecting' | 'connected' | 'error';
+}
+
+export interface RemoteChannelUpdate extends RemoteChannelSettings {
+  secret?: string;
+}
+
+export interface MorningBriefSettings {
+  enabled: boolean;
+  time: string;
+  calendar: boolean;
+  reminders: boolean;
+  notes: boolean;
+  lastDate?: string;
+}
+
+export interface PersonalAgenda {
+  events?: Array<{ title: string; start: string; end: string; calendar: string }>;
+  reminders?: Array<{ title: string; due?: string; list: string }>;
+  notes?: Array<{ id?: string; title: string; folder: string; modified?: string }>;
+  errors: string[];
 }

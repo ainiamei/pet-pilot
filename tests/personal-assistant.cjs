@@ -1,0 +1,284 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createServer } = require('node:http');
+const { execFileSync } = require('node:child_process');
+const { setTimeout: wait } = require('node:timers/promises');
+const { app, BrowserWindow } = require('electron');
+const { buildSync } = require('esbuild');
+
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-personal-test-'));
+const bundle = path.join(scratch, 'main.cjs');
+buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', contents: [
+  "export { RemoteGateway } from './src/main/remote/remoteGateway'",
+  "export { connectRemoteTransport } from './src/main/remote/transports'",
+  "export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'",
+  "export { runDeepResearch } from './src/main/research/deepResearch'",
+  "export { canonicalResearchUrl, isPublicResearchAddress } from './src/main/research/publicWeb'",
+  "export { queryCodeSymbols } from './src/main/agent/codeSymbols'",
+  "export { isMorningBriefDue, formatMorningBrief } from './src/main/connectors/personalAgenda'"
+].join(';') }, outfile: bundle, platform: 'node', bundle: true, external: ['electron', 'typescript', '@larksuiteoapi/node-sdk', '@wecom/aibot-node-sdk'], logLevel: 'silent' });
+// The compiler needs its library files next to the installation.
+process.env.NODE_PATH = path.resolve(__dirname, '../node_modules');
+require('node:module').Module._initPaths();
+const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, runDeepResearch, queryCodeSymbols,
+  canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief } = require(bundle);
+app.setPath('userData', path.join(scratch, 'electron'));
+app.setPath('downloads', path.join(scratch, 'downloads'));
+app.on('window-all-closed', () => {});
+process.once('exit', () => fs.rmSync(scratch, { recursive: true, force: true }));
+
+async function until(predicate, message) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (predicate()) return;
+    await wait(20);
+  }
+  assert.fail(message);
+}
+
+async function testRemote() {
+  const workspace = fs.mkdtempSync(path.join(scratch, 'remote-'));
+  const good = path.join(workspace, 'slides.pptx');
+  const old = path.join(workspace, 'old.pdf');
+  const outside = path.join(scratch, 'not-for-mobile.pdf');
+  const link = path.join(workspace, 'linked.pdf');
+  fs.writeFileSync(old, 'stale');
+  fs.utimesSync(old, new Date(2000, 0, 1), new Date(2000, 0, 1));
+  fs.writeFileSync(outside, 'private');
+  fs.symlinkSync(outside, link);
+  const resolutions = [];
+  const notices = [];
+  const attachments = [];
+  let pending;
+  let unblock;
+  let approval;
+  let runs = 0;
+  let gateway;
+  const transport = {
+    async sendText(recipient, text) { notices.push([recipient, text]); },
+    async sendFile(recipient, title, data) { attachments.push([recipient, title, data.toString()]); },
+    async sendApproval(recipient, item, yes, no) { approval = { recipient, item, yes, no }; },
+    stop() {}
+  };
+  gateway = new RemoteGateway({
+    available: () => true,
+    stillPending: (id) => pending === id,
+    resolve: (id, approved) => {
+      pending = undefined;
+      resolutions.push([id, approved]);
+      unblock();
+    },
+    run: async (job, attach) => {
+      runs++;
+      assert.equal(job.research, true);
+      assert.equal(job.text, 'fixture data');
+      attach('origin-session');
+      pending = 'approve-origin';
+      const decision = new Promise((resolve) => { unblock = resolve; });
+      gateway.approval({ id: 'unrelated', sessionId: 'other-session', title: 'other' });
+      assert.equal(approval, undefined);
+      gateway.approval({ id: pending, sessionId: 'origin-session', title: 'fixture action', detail: 'same owner' });
+      await decision;
+      fs.writeFileSync(good, 'office fixture');
+      return { id: 'origin-session', workspaceDir: workspace,
+        messages: [{ role: 'assistant', runStatus: 'completed', content: 'Fixture complete.', artifacts: [good, old, outside, link] }] };
+    }
+  });
+  const telegram = { settings: { provider: 'telegram', operator: '123', recipient: '123', brief: true }, transport };
+  const feishu = { settings: { provider: 'feishu', operator: '456', recipient: '789', brief: false }, transport };
+  gateway.attach(telegram);
+  gateway.attach(feishu);
+  const input = { id: 'one', operator: '123', recipient: '123', direct: true, at: Date.now(), text: '/research fixture data' };
+  assert.equal(gateway.receive(telegram, { ...input, operator: 'hijack' }), '无权处理。');
+  assert.equal(gateway.receive(telegram, { ...input, direct: false }), '无权处理。');
+  assert.equal(gateway.receive(telegram, { ...input, at: Date.now() - 360000 }), '消息已过期。');
+  assert.equal(gateway.receive(telegram, input), '已接收。');
+  assert.equal(gateway.receive(telegram, input), '已接收。');
+  await until(() => approval, 'Approval card was not emitted');
+  assert.equal(gateway.receive(feishu, { ...input, operator: '456', recipient: '789', decision: approval.yes }), '审批已处理或过期。');
+  assert.equal(gateway.receive(telegram, { ...input, decision: approval.yes }), '已批准。');
+  assert.equal(gateway.receive(telegram, { ...input, decision: approval.no }), '审批已处理或过期。');
+  await until(() => attachments.length === 1, 'Verified artifact was not sent');
+  await gateway.sendMorningBrief('private daily brief');
+  await wait(30);
+  assert.equal(runs, 1);
+  assert.deepEqual(resolutions, [['approve-origin', true]]);
+  assert.deepEqual(attachments, [['123', 'slides.pptx', 'office fixture']]);
+  assert.deepEqual(notices.filter((entry) => entry[1] === 'private daily brief'), [['123', 'private daily brief']]);
+  gateway.stop();
+}
+
+async function testTelegramTransport() {
+  const realFetch = global.fetch;
+  const captured = [];
+  let poll = false;
+  const received = [];
+  global.fetch = async (url, init) => {
+    const method = new URL(url).pathname.split('/').at(-1);
+    if (method === 'getUpdates' && poll) return new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    });
+    captured.push([method, typeof init.body === 'string' ? JSON.parse(init.body) : init.body]);
+    const message = { from: { id: 100 }, chat: { id: 100, type: 'private' },
+      date: Math.floor(Date.now() / 1000), text: 'fixture task' };
+    const result = method === 'getUpdates' ? [{ update_id: 100, message },
+      { update_id: 101, callback_query: { id: 'callback', from: { id: 100 }, message, data: 'yes:fixture' } }] : true;
+    if (method === 'getUpdates') poll = true;
+    return new Response(JSON.stringify({ ok: true, result }));
+  };
+  const transport = connectRemoteTransport({ provider: 'telegram' }, '123:local-fixture', (event) => {
+    received.push(event);
+    return 'fixture received';
+  }, () => {});
+  try {
+    await until(() => received.length === 2, 'Telegram envelope was not decoded');
+    await transport.sendApproval('100', { title: 'fixture action', detail: 'fixture context' }, 'yes:one', 'no:one');
+    await transport.sendFile('100', 'fixture.pdf', Buffer.from('test'));
+    assert.equal(received[0].text, 'fixture task');
+    assert.equal(received[1].decision, 'yes:fixture');
+    assert.equal(captured.find(([name]) => name === 'answerCallbackQuery')[1].callback_query_id, 'callback');
+    assert.equal(captured.find(([name]) => name === 'sendMessage')[1].reply_markup.inline_keyboard[0][0].callback_data, 'yes:one');
+    assert.equal(captured.find(([name]) => name === 'sendDocument')[1].get('document').name, 'fixture.pdf');
+  } finally { transport.stop(); global.fetch = realFetch; }
+}
+
+async function testProfiles() {
+  const cookieByRoute = {};
+  const server = createServer((request, response) => {
+    cookieByRoute[request.url] = request.headers.cookie || '';
+    if (request.url.startsWith('/set/')) {
+      const profile = request.url.split('/').at(-1);
+      response.setHeader('Set-Cookie', 'identity=' + profile + '; Path=/');
+      response.end(`<title>${profile}</title><button onclick="window.open('/popup/${profile}')">Popup</button><script>localStorage.setItem("profile", "${profile}")</script>`);
+    } else response.end('<title>identity check</title>');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = new SemanticBrowserEngine();
+  const profiles = ['personal', 'work', 'test'];
+  try {
+    const tabs = await Promise.all(profiles.map((profile) => browser.newTab(origin + '/set/' + profile, profile)));
+    for (const [index, profile] of profiles.entries()) {
+      const window = BrowserWindow.getAllWindows().find((entry) => entry.webContents.getURL() === origin + '/set/' + profile);
+      assert.equal(await window.webContents.executeJavaScript('localStorage.getItem("profile")'), profile);
+      const entries = await window.webContents.session.cookies.get({ url: origin, name: 'identity' });
+      assert.deepEqual(entries.map((cookie) => cookie.value), [profile]);
+      browser.switchTab(tabs[index]);
+      assert.equal(browser.getState().profile, profile);
+      const popup = browser.snapshot();
+      await popup;
+    }
+    await browser.switchProfile('work');
+    const release = browser.leaseProfile('work');
+    try { await assert.rejects(browser.switchProfile('personal'), /尚未完成/); } finally { release(); }
+    const snapshot = await browser.snapshot();
+    const ref = snapshot.elementsText.match(/\[@(b\d+)\][^\n]*Popup/)?.[1];
+    assert.ok(ref);
+    await browser.clickRef(ref);
+    await until(() => cookieByRoute['/popup/work'], 'Work popup did not load');
+    assert.equal(cookieByRoute['/popup/work'], 'identity=work');
+    assert.equal(browser.getState().tabs.find((tab) => tab.openerId === tabs[1]).profile, 'work');
+  } finally {
+    browser.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+async function testResearch() {
+  assert.equal(canonicalResearchUrl('https://a.example/page?utm_source=x&x=1#intro'), 'https://a.example/page?x=1');
+  assert.equal(canonicalResearchUrl('http://a.example:9876/x'), undefined);
+  assert.equal(isPublicResearchAddress('127.0.0.1'), false);
+  assert.equal(isPublicResearchAddress('::ffff:192.168.0.12'), false);
+  assert.equal(isPublicResearchAddress('8.8.8.8'), true);
+  const claims = ['North reported 14 cases in 2024.', 'South reported 31 cases in 2024.'];
+  let active = 0;
+  let parallel = 0;
+  const files = [];
+  const report = await runDeepResearch('Compare fixture counts', scratch, {
+    signal: new AbortController().signal,
+    progress: (text) => files.push(text),
+    ask: async (_sys, raw) => {
+      if (raw === 'Compare fixture counts') return JSON.stringify({ queries: ['first', 'second', 'third'] });
+      const input = JSON.parse(raw);
+      if (input.text) {
+        const hit = claims.find((item) => input.text.includes(item));
+        return JSON.stringify({ quotes: hit ? [hit, 'Invented excerpt that is absent from the source.'] : [] });
+      }
+      assert.equal(input.evidence.length, 2);
+      return JSON.stringify({ title: 'Fixture research report',
+        findings: [{ text: 'Counts differed by region.', evidence: [1, 2] }, { text: 'Unverified conclusion', evidence: [99] }],
+        charts: [{ title: 'Reported cases', unit: 'cases', points: [
+          { label: 'North', value: 14, evidence: 1 }, { label: 'South', value: 31, evidence: 2 },
+          { label: 'Invented', value: 250, evidence: 2 }
+        ] }] });
+    },
+    search: async (query) => {
+      active++;
+      parallel = Math.max(parallel, active);
+      await wait(25);
+      active--;
+      const id = ['first', 'second', 'third'].indexOf(query);
+      return Promise.resolve([0, 1, 2, 3, 4].map((n) => `https://host${id + n * 4}.example/result?utm_source=fixture`));
+    },
+    read: async (url) => {
+      const index = Number(new URL(url).hostname.match(/host(\d+)/)[1]);
+      if (index === 2) return { url, title: 'Syndicated', text: claims[0] + ' ' + 'Long fixture report from the northern agency. '.repeat(5) };
+      const text = index === 0 ? claims[0] + ' ' + 'Long fixture report from the northern agency. '.repeat(5) :
+        index === 1 ? claims[1] + ' ' + 'Comparable report from a southern agency. '.repeat(5) :
+          `Additional source document ${index} with distinct text.`;
+      return { url, title: 'Source ' + index, text };
+    }
+  });
+  assert.ok(parallel >= 2);
+  assert.equal(report.sources, 14);
+  assert.equal(report.charts, 1);
+  assert.match(report.markdown, /host0\.example/);
+  assert.doesNotMatch(report.markdown, /Unverified conclusion|Invented|250/);
+  assert.match(report.markdown, /\| North \| 14 cases/);
+  assert.match(files.at(-1), /复核/);
+  const pdf = report.artifacts.find((file) => file.endsWith('.pdf'));
+  assert.equal(fs.readFileSync(pdf).subarray(0, 5).toString(), '%PDF-');
+  const result = execFileSync('pdftotext', [pdf, '-'], { encoding: 'utf8' });
+  assert.match(result, /Reported cases/);
+  assert.match(result, /14 cases/);
+}
+
+function testSymbols() {
+  const root = fs.mkdtempSync(path.join(scratch, 'symbols-'));
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true }, include: ['*.ts'] }));
+  fs.writeFileSync(path.join(root, 'model.ts'), 'export interface Item { id: number }\nexport function build(): Item { return { id: 1 }; }\n');
+  fs.writeFileSync(path.join(root, 'consumer.ts'), "import { build } from './model';\nexport function consume() { return build(); }\n");
+  fs.writeFileSync(path.join(root, 'unrelated.ts'), 'export function build() { return 10; }\n');
+  const at = queryCodeSymbols(root, { action: 'symbols', file: 'model.ts' }).items.find((item) => item.name === 'build');
+  assert.ok(at);
+  assert.ok(queryCodeSymbols(root, { ...at, action: 'references' }).references.some((item) => item.file === 'consumer.ts'));
+  assert.ok(!queryCodeSymbols(root, { ...at, action: 'rename' }).locations.some((item) => item.file === 'unrelated.ts'));
+  assert.ok(queryCodeSymbols(root, { ...at, action: 'calls' }).incoming.some((item) => item.from.name === 'consume'));
+  const definition = queryCodeSymbols(root, { action: 'definition', file: 'consumer.ts', line: 2, column: 36 });
+  assert.ok(definition.definitions.some((item) => item.file === 'model.ts'));
+}
+
+function testMorning() {
+  const cfg = { enabled: true, time: '08:30', calendar: true };
+  assert.equal(isMorningBriefDue(cfg, new Date(2026, 11, 2, 8, 29)), undefined);
+  assert.equal(isMorningBriefDue(cfg, new Date(2026, 11, 2, 8, 30)), '2026-12-02');
+  assert.equal(isMorningBriefDue({ ...cfg, lastDate: '2026-12-02' }, new Date(2026, 11, 2, 12)), undefined);
+  const text = formatMorningBrief({ events: [], reminders: [{ title: 'fixture reminder', list: 'Fixture' }],
+    notes: [{ title: 'fixture note', folder: 'Fixture' }], errors: ['permission fixture'] });
+  assert.match(text, /今天没有日历事件/);
+  assert.match(text, /fixture reminder/);
+  assert.match(text, /fixture note/);
+  assert.match(text, /permission fixture/);
+}
+
+app.whenReady().then(async () => {
+  try {
+    for (const [name, run] of Object.entries({ remote: testRemote, telegram: testTelegramTransport, profiles: testProfiles,
+      research: testResearch, symbols: testSymbols, morning: testMorning })) {
+      await run();
+      console.log('PASS ' + name);
+    }
+    app.exit(0);
+  } catch (error) { console.error(error); app.exit(1); }
+});

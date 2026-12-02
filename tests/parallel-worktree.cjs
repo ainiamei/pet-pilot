@@ -246,6 +246,11 @@ async function runAll() {
   assert.equal(afterPartial.diffs.length, 1);
   assert.equal(afterPartial.diffs[0].filePath, 'math.js');
   assert.equal(afterPartial.diffs[0].hunks.length, 1);
+  const unsafePush = await board.pushBranchAndCreatePr({ taskId: task.id });
+  assert.equal(unsafePush.ok, false, 'A partial commit must not create a PR by staging the remaining Hunk.');
+  assert.match(unsafePush.error, /未审阅|通过测试的文件版本不同/);
+  assert.match(fs.readFileSync(path.join(task.worktreePath, 'math.js'), 'utf8'), /const line20 = 200;/);
+
   console.log('PASS 3. Selective Hunk staging (git apply --cached) commits chosen hunk and preserves remaining hunk');
 
   // Commit remaining hunk and merge into main repoDir!
@@ -264,6 +269,44 @@ async function runAll() {
   assert.ok(fs.existsSync(path.join(repoDir, 'sum.js')));
   await board.deleteTask(task.id, true);
   console.log('PASS 4. Branch merge cleanly lands changes into main workspace and cleans up worktree');
+
+  const concurrentRepo = initTempGitRepo();
+  let startAccepting;
+  const gate = new Promise((resolve) => { startAccepting = resolve; });
+  let active = 0;
+  let peak = 0;
+  const concurrentBoard = new ParallelTaskBoardManager({
+    dataDir: path.join(scratch, 'parallel-slot-test'),
+    store: { getSettings: () => ({ ...mockStore.getSettings(), workspaceDir: concurrentRepo }) },
+    modelRouter: { streamChatWithTools: async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await gate;
+      active--;
+      return { content: 'Fixture task done.', toolCalls: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
+    } },
+    osDriver: {}, somAnnotator: {}, browserEngine: {},
+    pluginManager: { getDynamicToolSpecs: () => [], isDynamicPluginTool: () => false },
+    knowledgeBase: {}, getPetWindow: () => null, getWorkbenchWindow: () => null, onUpdate: () => {}
+  });
+  try {
+    await concurrentBoard.dispatchTasks(Array.from({ length: 5 }, (_, i) => ({
+      title: 'Concurrent fixture ' + i, prompt: 'Inspect isolated worktree.', useWorktree: true, autoTestHeal: false
+    })));
+    for (let attempts = 0; active !== 4 && attempts < 60; attempts++) await wait(100);
+    assert.equal(peak, 4);
+    assert.equal(concurrentBoard.getState().tasks.filter((item) => item.status === 'queued').length, 1);
+    const worktrees = concurrentBoard.getState().tasks.flatMap((item) => item.worktreePath ? [item.worktreePath] : []);
+    assert.equal(new Set(worktrees).size, 4);
+    startAccepting();
+    for (let attempts = 0; concurrentBoard.getState().tasks.some((item) =>
+      ['queued', 'running', 'testing'].includes(item.status)) && attempts < 60; attempts++) await wait(100);
+    assert.equal(concurrentBoard.getState().tasks.filter((item) => item.status === 'review').length, 5);
+    console.log('PASS 6. Four isolated Worktrees run together and release the fifth queued task');
+  } finally {
+    startAccepting();
+    for (const item of concurrentBoard.getState().tasks) await concurrentBoard.deleteTask(item.id, true);
+  }
 
   // 4. Verify RealtimeScreenCompanion: live screen OCR co-reading + mid-stream barge-in interruption!
   let resolveSlowStream;

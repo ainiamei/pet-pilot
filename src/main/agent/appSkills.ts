@@ -79,13 +79,14 @@ export const BUILTIN_APP_SKILLS: AppSkillDefinition[] = [
 export function matchRelevantAppSkills(
   userPrompt: string,
   customSkills: AppSkillDefinition[] = [],
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  requestedSkillId?: string
 ): string {
   const all = [...BUILTIN_APP_SKILLS, ...customSkills];
   const lower = userPrompt.toLowerCase();
 
   const matched = all.filter((sk) =>
-    sk.keywords.some((kw) => kw && lower.includes(kw.toLowerCase()))
+    sk.id === requestedSkillId || sk.keywords.some((kw) => kw && lower.includes(kw.toLowerCase()))
   );
 
   if (matched.length === 0) return '';

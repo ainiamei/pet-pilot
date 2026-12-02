@@ -130,6 +130,13 @@ export async function evaluateToolSafety(
     }
   }
 
+  if (toolName === 'personal_agenda' && ['event', 'reminder', 'note'].includes(String(args.action))) {
+    return {
+      requiresApproval: true, riskLevel: 'medium', title: '确认创建 macOS 个人日程或备忘录',
+      detail: [args.title, args.start, args.end, args.due].filter(Boolean).map(String).join(' · ').slice(0, 240)
+    };
+  }
+
   if (toolName === 'execute_gui_macro') {
     const app = String(args.app || '').toLowerCase();
     const steps = Array.isArray(args.steps) ? (args.steps as Array<{ kind?: string; value?: string }>) : [];

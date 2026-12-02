@@ -121,6 +121,12 @@ const pilotAPI = {
   saveArtifactFile: (params: unknown) => ipcRenderer.invoke('pilot:save-artifact-file', params),
 
   // Agent sessions & execution
+  getRemoteChannels: () => ipcRenderer.invoke('pilot:remote-channels'),
+  saveRemoteChannel: (params: import('../shared/types').RemoteChannelUpdate) => ipcRenderer.invoke('pilot:save-remote-channel', params),
+  saveMorningBrief: (params: import('../shared/types').MorningBriefSettings) => ipcRenderer.invoke('pilot:save-morning-brief', params),
+  runMorningBrief: (params?: import('../shared/types').MorningBriefSettings) => ipcRenderer.invoke('pilot:run-morning-brief', params),
+  setSessionGoal: (params: { sessionId?: string; goal: string }) => ipcRenderer.invoke('pilot:set-session-goal', params),
+  revealArtifact: (params: { sessionId: string; file: string }) => ipcRenderer.invoke('pilot:reveal-artifact', params),
   createSession: (title?: string) => ipcRenderer.invoke('pilot:create-session', title),
   deleteSession: (id: string) => ipcRenderer.invoke('pilot:delete-session', id),
   compactSession: (id: string) => ipcRenderer.invoke('pilot:compact-session', id),

@@ -28,6 +28,9 @@ import { summarizeExecution } from '../executionQuality';
 import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
 import { handleVisualFallback, sameDesktopWindow, type VisualActionState } from './visualControl';
 
+import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
+import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
+
 export class BrowserProgress {
   private lastSignature = '';
   private attempts = new Map<string, BrowserActionResult['outcome']>();
@@ -91,6 +94,41 @@ export interface ToolExecutionOutput {
 }
 
 export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'personal_agenda',
+      description: 'macOS 个人日程连接器。list 查看今日日历、到期提醒与最近备忘录；仅在用户明确要求时创建 event、reminder、note。日期必须含时区。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'event', 'reminder', 'note', 'read_note'] },
+          id: { type: 'string', description: 'read_note 时使用 list 返回的备忘录 ID' },
+          calendar: { type: 'boolean' }, reminders: { type: 'boolean' }, notes: { type: 'boolean' },
+          title: { type: 'string' }, body: { type: 'string' },
+          start: { type: 'string' }, end: { type: 'string' }, due: { type: 'string' }
+        },
+        required: ['action']
+      }
+    }
+  },
+
+  {
+    type: 'function',
+    function: {
+      name: 'code_symbols',
+      description: '在 JavaScript/TypeScript 项目中用编译器查定义、类型定义、跨文件引用、调用关系或重命名位置。先用 symbols 列出文件的声明，再传 1 起始的行列。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['symbols', 'definition', 'references', 'calls', 'rename'] },
+          file: { type: 'string' }, line: { type: 'number' }, column: { type: 'number' }
+        },
+        required: ['action', 'file']
+      }
+    }
+  },
+
   {
     type: 'function',
     function: {
@@ -859,6 +897,28 @@ export async function executeBuiltinTool(
       return { text: out };
     }
 
+    case 'personal_agenda': {
+      const connector = new PersonalAgendaConnector(ctx.osDriver);
+      const action = args.action;
+      if (action === 'list') {
+        const agenda = await connector.list({ calendar: args.calendar !== false, reminders: args.reminders !== false, notes: args.notes === true });
+        return { text: JSON.stringify(agenda), data: agenda };
+      }
+      if (action === 'read_note') {
+        const note = await connector.readNote(args.id);
+        return { text: JSON.stringify(note), data: note };
+      }
+      if (action !== 'event' && action !== 'reminder' && action !== 'note') throw new Error('未知的日程操作。');
+      ctx.signal.throwIfAborted();
+      const saved = await connector.create(action, args);
+      return { text: `已从系统中读回「${saved.title}」。`, data: { nativeAgendaVerified: true, id: saved.id } };
+    }
+
+    case 'code_symbols': {
+      const result = queryCodeSymbols(ctx.workspaceDir, args as unknown as SymbolQuery);
+      return { text: JSON.stringify(result), data: result };
+    }
+
     case 'find_files': {
       const dir = resolvePath(args.dir);
       const kw = String(args.keyword || '');
@@ -1165,17 +1225,26 @@ async function handleBrowserControl(
   }
   if (action === 'list_tabs' || action === 'new_tab' || action === 'switch_tab' || action === 'close_tab') {
     if (action === 'new_tab') await ctx.browserEngine.newTab(typeof args.url === 'string' ? args.url : undefined);
-    if (action === 'switch_tab') ctx.browserEngine.switchTab(String(args.tabId || ''));
-    if (action === 'close_tab') ctx.browserEngine.closeTab(String(args.tabId || ''));
+    if (action === 'switch_tab' || action === 'close_tab') {
+      const tabId = String(args.tabId || '');
+      const current = ctx.browserEngine.getState();
+      const tab = current.tabs?.find((entry) => entry.id === tabId);
+      if (!tab || (tab.profile || 'personal') !== (current.profile || 'personal')) {
+        return { outcome: 'blocked', text: '该标签页不在当前身份中。' };
+      }
+      if (action === 'switch_tab') ctx.browserEngine.switchTab(tabId);
+      else ctx.browserEngine.closeTab(tabId);
+    }
     const state = ctx.browserEngine.getState();
+    const tabs = state.tabs?.filter((tab) => (tab.profile ?? 'personal') === (state.profile ?? 'personal'));
     return {
-      data: { activeTabId: state.activeTabId, tabs: state.tabs },
-      text: JSON.stringify({ activeTabId: state.activeTabId, tabs: state.tabs }) +
+      data: { activeTabId: state.activeTabId, tabs },
+      text: JSON.stringify({ activeTabId: state.activeTabId, tabs }) +
         '\n切换后应先获取最新 snapshot，再使用控件编号。'
     };
   }
   if (action === 'list_downloads') {
-    const data = ctx.browserEngine.listDownloads();
+    const data = ctx.browserEngine.listProfileDownloads();
     return { text: JSON.stringify(data), data };
   }
   if (action === 'wait_for_download') {

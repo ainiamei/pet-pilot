@@ -30,6 +30,10 @@ mac:
   extendInfo:
     NSMicrophoneUsageDescription: "PetPilot 需要访问麦克风以提供端侧离线语音指令输入。"
     NSSpeechRecognitionUsageDescription: "PetPilot 需要系统语音识别权限以将您的语音离线转换为任务文本。"
+    NSCalendarsUsageDescription: "读取日历以生成日程简报，或按您的指示创建事件。"
+    NSCalendarsFullAccessUsageDescription: "读取日历以生成日程简报，或按您的指示创建事件。"
+    NSRemindersUsageDescription: "读取提醒事项以生成简报，或按您的指示创建提醒。"
+    NSRemindersFullAccessUsageDescription: "读取提醒事项以生成简报，或按您的指示创建提醒。"
     NSAppleEventsUsageDescription: "PetPilot 需要自动化权限以执行原生 AppleScript 与桌面应用快捷控制。"
     NSScreenCaptureUsageDescription: "PetPilot 在视觉兜底模式下需要屏幕录制权限以定位无语义自绘控件。"
   target:

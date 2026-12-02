@@ -21,6 +21,8 @@ import type {
   ToolCallEntry,
   UpdaterState
 } from '../../shared/types';
+import { commandChoices, ComposerCommands, type ComposerChoice } from './components/ComposerCommands';
+import { PersonalConnectionSettings } from './components/PersonalConnectionSettings';
 import { RichMarkdownView, type PreviewArtifact } from './components/RichMarkdownView';
 import { ArtifactSandboxPane, UnifiedDiffBlock } from './components/InspectorWidgets';
 import PersonalHubTab from './tabs/PersonalHubTab';
@@ -156,6 +158,7 @@ interface ComposerDraft {
   attachments: string[];
   images: PastedImage[];
   mode: ExecutionMode;
+  skillId?: string;
   error: string;
 }
 
@@ -184,6 +187,12 @@ export const WorkbenchApp: React.FC = () => {
   const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
   const draft = drafts[currentSessionId] ?? emptyDraft;
   const { prompt: promptInput, attachments, images: pastedImages, mode: execMode, error: composerError } = draft;
+  const composerInput = useRef<HTMLTextAreaElement>(null);
+  const [commandIndex, setCommandIndex] = useState(0);
+  const [commandsDismissed, setCommandsDismissed] = useState(false);
+  const availableSkills = [...builtinSkills, ...(settings?.customSkills ?? [])];
+  const commandOptions = commandsDismissed ? [] : commandChoices(promptInput, availableSkills, permissions.platform === 'darwin');
+  const selectedSkill = availableSkills.find((item) => item.id === draft.skillId);
   const submitting = useRef(false);
   const voiceSession = useRef('');
   const updateDraft = (
@@ -570,21 +579,73 @@ export const WorkbenchApp: React.FC = () => {
     }
   };
 
+  const useSession = (session: AgentSession) => {
+    setSessions((all) => [session, ...all.filter((item) => item.id !== session.id)]);
+    setCurrentSessionId(session.id);
+    setActiveNav('tasks');
+  };
+
+  const compactConversation = async () => {
+    if (!currentSession || currentSession.messages.length < 4) throw new Error('当前上下文无需压缩。');
+    setCompacting(true);
+    try {
+      const result = await window.pilotAPI.compactSession(currentSession.id);
+      if (!result.ok) throw new Error(result.error);
+      flashBanner(result.compacted ? '上下文已压缩' : '当前上下文无需压缩');
+    } finally { setCompacting(false); }
+  };
+
   const handleSend = async (overridePrompt?: string) => {
     if (!desktopAvailable || isBusy || compacting || pastingImages || replayingSkill || submitting.current) return;
-    const filePaths = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
-    const text = (overridePrompt ?? promptInput).trim() || (filePaths.length ? '请分析这些附件。' : '');
+    const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
+    let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
     if (!text) return;
     submitting.current = true;
     updateDraft({ error: '' });
     try {
+      let activeMode = execMode;
+      const slash = text.match(/^\/(goal|skill|research|new|compact|brief)(?:\s+([\s\S]+))?$/i);
+      if (slash) {
+        const action = slash[1].toLowerCase();
+        const value = slash[2]?.trim() ?? '';
+        if (action === 'goal') {
+          if (!value) throw new Error('在 /goal 后输入会话要达到的目标。');
+          useSession(await window.pilotAPI.setSessionGoal({ sessionId: currentSessionId || undefined, goal: value }));
+          updateDraft({ prompt: '' });
+          return;
+        }
+        if (action === 'skill') throw new Error('在 /skill 后搜索技能，选择后再输入任务。');
+        if (action === 'new') {
+          await handleNewSession();
+          updateDraft({ prompt: '' });
+          return;
+        }
+        if (action === 'compact') {
+          await compactConversation();
+          updateDraft({ prompt: '' });
+          return;
+        }
+        if (action === 'brief') {
+          const result = await window.pilotAPI.runMorningBrief();
+          if (!result.ok) throw new Error(result.error);
+          useSession(result.session);
+          updateDraft({ prompt: '' });
+          return;
+        }
+        if (!value) throw new Error('在 /research 后输入想研究的问题。');
+        activeMode = 'deep_research';
+        text = value;
+      }
+      if (activeMode === 'deep_research' && files.length) throw new Error('深度研究使用公开网页来源。请先移除附件或改用普通任务。');
       const result = await window.pilotAPI.sendAgentPrompt({
-        sessionId: currentSessionId || undefined, prompt: text, attachments: filePaths, mode: execMode
+        sessionId: currentSessionId || undefined, prompt: text, attachments: files, mode: activeMode,
+        skillId: selectedSkill?.id, browserProfile: browserState?.profile
       });
       if (!result.ok) throw new Error(result.error);
       if (!overridePrompt) {
         updateDraft((current) => ({
           prompt: current.prompt === draft.prompt ? '' : current.prompt,
+          skillId: undefined,
           attachments: current.attachments.filter((file) => !draft.attachments.includes(file)),
           images: current.images.filter((image) => !draft.images.includes(image))
         }));
@@ -594,6 +655,20 @@ export const WorkbenchApp: React.FC = () => {
     } finally {
       submitting.current = false;
     }
+  };
+
+  const chooseCommand = (item: ComposerChoice) => {
+    setCommandIndex(0);
+    setCommandsDismissed(false);
+    if (item.skill) {
+      updateDraft({ prompt: '', skillId: item.id, error: '' });
+    } else if (item.insert.endsWith(' ')) {
+      updateDraft({ prompt: item.insert, error: '' });
+    } else {
+      void handleSend(item.insert);
+    }
+    composerInput.current?.focus();
+    requestAnimationFrame(() => composerInput.current?.setSelectionRange(composerInput.current.value.length, composerInput.current.value.length));
   };
 
   const handleNewSession = async () => {
@@ -962,6 +1037,17 @@ export const WorkbenchApp: React.FC = () => {
                             setShowInspector(true);
                           }} />
                         )}
+                        {desktopAvailable && Boolean(msg.artifacts?.length) && (
+                          <div className="chat-artifact-links" aria-label="交付文件">
+                            {msg.artifacts?.map((file) => <button type="button" key={file} className="btn btn-ghost"
+                              onClick={async () => {
+                                const found = await window.pilotAPI.revealArtifact({ sessionId: currentSessionId, file });
+                                if (!found) flashBanner('这个文件已移动或不存在。');
+                              }}>
+                              <WorkbenchIcon name="folder" />{file.split(/[\\/]/).pop()}
+                            </button>)}
+                          </div>
+                        )}
                         {msg.content && msg.runStatus !== 'running' && desktopAvailable && (
                           <div className="reply-actions" role="group" aria-label="导出回复">
                             <button type="button" className="link-btn" onClick={() => void exportReply(msg.content, 'docx')}>导出 Word</button>
@@ -1179,9 +1265,29 @@ export const WorkbenchApp: React.FC = () => {
                     ))}
                   </div>
                 )}
+                <ComposerCommands choices={commandOptions} selected={Math.min(commandIndex, commandOptions.length - 1)} choose={chooseCommand} />
+                {(currentSession?.goal || selectedSkill) && (
+                  <div className="composer-intent">
+                    {currentSession?.goal && <span title={currentSession.goal}>
+                      <WorkbenchIcon name="tasks" /> 目标 <b>{currentSession.goal}</b>
+                      <button type="button" className="link-btn" disabled={isBusy}
+                        onClick={() => { updateDraft({ prompt: '/goal ' + currentSession.goal }); composerInput.current?.focus(); }}>编辑</button>
+                      <button type="button" className="link-btn" disabled={isBusy}
+                        onClick={async () => useSession(await window.pilotAPI.setSessionGoal({ sessionId: currentSessionId, goal: '' }))}>清除</button>
+                    </span>}
+                    {selectedSkill && <span><WorkbenchIcon name="app_skills" />{selectedSkill.appName}
+                      <button type="button" className="icon-button" aria-label="移除所选技能"
+                        onClick={() => updateDraft({ skillId: undefined })}><WorkbenchIcon name="close" /></button>
+                    </span>}
+                  </div>
+                )}
                 <textarea
+                  ref={composerInput}
                   className="composer-textarea"
-                  placeholder="下达任务、拖入文件或粘贴截图…"
+                  placeholder={selectedSkill ? '输入要交给该技能的任务…' : '下达任务，或输入 / 查看命令…'}
+                  aria-autocomplete="list"
+                  aria-controls={commandOptions.length ? 'composer-commands' : undefined}
+                  aria-activedescendant={commandOptions.length ? `composer-command-${Math.min(commandIndex, commandOptions.length - 1)}` : undefined}
                   aria-label="任务输入"
                   onPaste={async (event) => {
                     const files = clipboardImageFiles(event.clipboardData);
@@ -1208,11 +1314,24 @@ export const WorkbenchApp: React.FC = () => {
                     }
                   }}
                   value={promptInput}
-                  onChange={(e) => updateDraft({ prompt: e.target.value })}
+                  onChange={(e) => {
+                    updateDraft({ prompt: e.target.value });
+                    setCommandIndex(0);
+                    setCommandsDismissed(false);
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    if (e.nativeEvent.isComposing) return;
+                    if (commandOptions.length && ['ArrowDown', 'ArrowUp', 'Escape', 'Tab'].includes(e.key) && !e.shiftKey) {
                       e.preventDefault();
-                      handleSend();
+                      if (e.key === 'Escape') setCommandsDismissed(true);
+                      else if (e.key === 'Tab') chooseCommand(commandOptions[Math.min(commandIndex, commandOptions.length - 1)]);
+                      else setCommandIndex((index) => (index + (e.key === 'ArrowDown' ? 1 : commandOptions.length - 1)) % commandOptions.length);
+                      return;
+                    }
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      if (commandOptions.length) chooseCommand(commandOptions[Math.min(commandIndex, commandOptions.length - 1)]);
+                      else void handleSend();
                     }
                   }}
                 />
@@ -1225,6 +1344,7 @@ export const WorkbenchApp: React.FC = () => {
                     >
                       <option value="auto">全能操控</option>
                       <option value="safe_code">代码与受控浏览器</option>
+                      <option value="deep_research">深度研究</option>
                     </select>
                     <button
                       type="button"
@@ -1291,18 +1411,9 @@ export const WorkbenchApp: React.FC = () => {
                     type="button"
                     className="link-btn"
                     disabled={isBusy || compacting || currentSession.messages.length < 4}
-                    onClick={async () => {
-                      setCompacting(true);
+                    onClick={() => {
                       updateDraft({ error: '' });
-                      try {
-                        const result = await window.pilotAPI.compactSession(currentSession.id);
-                        if (!result.ok) throw new Error(result.error);
-                        flashBanner(result.compacted ? '上下文已压缩' : '当前上下文无需压缩');
-                      } catch (error) {
-                        updateDraft({ error: (error as Error).message });
-                      } finally {
-                        setCompacting(false);
-                      }
+                      void compactConversation().catch((error) => updateDraft({ error: (error as Error).message }));
                     }}
                   >
                     {compacting ? '正在压缩…' : '压缩上下文'}
@@ -3160,7 +3271,7 @@ export const WorkbenchApp: React.FC = () => {
         {activeNav === 'settings' && settings && (
           <div className="page-scroll settings-page">
             <nav className="settings-sections" aria-label="设置分组">
-              {[['settings-appearance', '外观'], ['settings-model', '模型服务'], ['settings-access', '权限与安全'], ['settings-app', '应用与更新']].map(([id, label]) => (
+              {[['settings-appearance', '外观'], ['settings-model', '模型服务'], ['settings-access', '权限与安全'], ['settings-connections', '远程与日程'], ['settings-app', '应用与更新']].map(([id, label]) => (
                 <button key={id} className="btn btn-ghost" type="button"
                   onClick={() => document.getElementById(id)?.scrollIntoView({ block: 'start' })}>{label}</button>
               ))}
@@ -3453,6 +3564,8 @@ export const WorkbenchApp: React.FC = () => {
               </div>
             </section>
 
+            <PersonalConnectionSettings macOS={permissions.platform === 'darwin'} morning={settings.morningBrief}
+              openSession={useSession} />
             <section className="panel-card" id="settings-app">
               <h2>应用与更新</h2>
               <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>

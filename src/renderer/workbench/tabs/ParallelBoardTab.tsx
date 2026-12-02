@@ -901,7 +901,9 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                           <button
                             type="button"
                             className="btn btn-ghost"
-                            disabled={busyAction !== ''}
+                            disabled={busyAction !== '' || !selectedTask.commitSha ||
+                              (Boolean(selectedTask.testCommand) && selectedTask.testPassed !== true)}
+                            title="先提交选中的 Hunk，并通过已配置的测试"
                             onClick={async () => {
                               setBusyAction('pr');
                               try {

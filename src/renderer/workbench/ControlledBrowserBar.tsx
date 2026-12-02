@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
-import type { ControlledBrowserCommand, ControlledBrowserState } from '../../shared/types';
+import { BROWSER_PROFILES, type ControlledBrowserCommand, type ControlledBrowserState } from '../../shared/types';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import type { WorkbenchIconName } from './WorkbenchIcon';
+
+const profileNames = { personal: '个人', work: '工作', test: '测试' };
 
 interface Props {
   state: ControlledBrowserState;
@@ -55,8 +57,14 @@ export function ControlledBrowserBar({ state, onCommand }: Props) {
           {iconButton('close', '关闭浏览器窗口', { action: 'close' })}
         </div>
       </form>
+      <div className="browser-profiles" role="group" aria-label="浏览器身份">
+        {BROWSER_PROFILES.map((profile) => (
+          <button key={profile} type="button" className="btn btn-ghost" aria-pressed={(state.profile ?? 'personal') === profile}
+            onClick={() => void perform({ action: 'switch_profile', profile })}>{profileNames[profile]}</button>
+        ))}
+      </div>
       <div className="browser-tabs" role="group" aria-label="浏览器标签页">
-        {state.tabs?.map((tab) => (
+        {state.tabs?.filter((tab) => (tab.profile ?? 'personal') === (state.profile ?? 'personal')).map((tab) => (
           <div className={`browser-tab ${tab.id === state.activeTabId ? 'selected' : ''}`} key={tab.id}>
             <button type="button" className="link-btn" title={tab.url || '空白页'}
               aria-current={tab.id === state.activeTabId ? 'page' : undefined}

@@ -33,6 +33,7 @@ const PARALLEL_TASK_TOOLS = new Set([
   'update_plan',
   'run_shell',
   'find_files',
+  'code_symbols',
   'grep_search',
   'read_file',
   'write_file',
@@ -704,6 +705,17 @@ export class ParallelTaskBoardManager {
     }
   }
 
+  private async readWorktreeTree(directory: string): Promise<string> {
+    const scratch = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'petpilot-test-index-'));
+    const options = { cwd: directory, timeout: 10000, env: { ...process.env, GIT_INDEX_FILE: path.join(scratch, 'index') } };
+    try {
+      await execFileAsync('git', ['read-tree', 'HEAD'], options);
+      await execFileAsync('git', ['add', '-A', '--', '.'], options);
+      const { stdout } = await execFileAsync('git', ['write-tree'], options);
+      return stdout.trim();
+    } finally { await fs.promises.rm(scratch, { force: true, recursive: true }); }
+  }
+
   private async performAutoTestAndHeal(
     task: ParallelTaskItem,
     messages: Record<string, any>[],
@@ -719,6 +731,7 @@ export class ParallelTaskBoardManager {
     for (let attempt = 0; attempt <= 2; attempt++) {
       if (signal.aborted) return;
       task.status = 'testing';
+      task.testedTree = undefined;
       task.stepText =
         attempt === 0
           ? `🧪 运行验证命令: ${cmd}`
@@ -746,6 +759,9 @@ export class ParallelTaskBoardManager {
       task.lastTestOutput = res.output.slice(0, 4000);
 
       if (res.exitCode === 0) {
+        if (task.branchName) {
+          task.testedTree = await this.readWorktreeTree(task.worktreePath || task.repoRoot || task.workspaceDir).catch(() => undefined);
+        }
         task.testPassed = true;
         task.stepText = '✅ 测试验证全部通过';
         this.emit();
@@ -1135,16 +1151,18 @@ export class ParallelTaskBoardManager {
 
     try {
       await this.refreshTaskDiff(task.id, false);
-      // Auto-commit all hunks if user hasn't committed yet
-      if (task.diffSource === 'working_tree' && task.diffs.length > 0) {
-        const allIds = task.diffs.flatMap((f) => f.hunks.map((h) => h.id));
-        const commitRes = await this.commitSelectedHunks({
-          taskId: task.id,
-          selectedHunkIds: allIds,
-          commitMessage: params.title || `feat: ${task.title}`
-        });
-        if (!commitRes.ok) return { ok: false, error: commitRes.error };
+      if (task.status === 'running' || task.status === 'testing' || task.status === 'queued') {
+        return { ok: false, error: '等待该任务结束后再创建 Pull Request。' };
       }
+      const branch = await execFileAsync('git', ['branch', '--show-current'], { cwd: targetDir, timeout: 5000 });
+      if (branch.stdout.trim() !== task.branchName) return { ok: false, error: '工作树已切换分支，请切回该任务的分支。' };
+      if (task.testCommand) {
+        const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: targetDir, timeout: 5000 });
+        if (task.testPassed !== true || task.testedTree !== stdout.trim()) {
+          return { ok: false, error: '待推送提交与通过测试的文件版本不同。请先提交所选 Hunk，再运行测试。' };
+        }
+      }
+      if (!task.commitSha) return { ok: false, error: '没有可推送的已提交变更。' };
 
       await execFileAsync('git', ['push', '-u', 'origin', task.branchName], {
         cwd: targetDir,

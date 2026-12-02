@@ -6,7 +6,7 @@
   "author": "PetPilot",
   "license": "Apache-2.0",
   "scripts": {
-    "build:mac-driver": "swiftc drivers-native/mac/mac-driver.swift -O -target arm64-apple-macos13.0 -framework Cocoa -framework ApplicationServices -framework CoreGraphics -framework Speech -framework Vision -framework ScreenCaptureKit -o resources/bin/mac-driver",
+    "build:mac-driver": "swiftc drivers-native/mac/mac-driver.swift -O -target arm64-apple-macos13.0 -framework Cocoa -framework ApplicationServices -framework CoreGraphics -framework Speech -framework Vision -framework ScreenCaptureKit -framework EventKit -o resources/bin/mac-driver",
     "predev": "node build/prepare-dev.cjs",
     "dev": "electron-vite dev",
     "build": "electron-vite build",
@@ -17,14 +17,19 @@
     "pack:mac:notarized": "node build/pack-mac.cjs --notarized",
     "test:computer-use": "electron tests/computer-use.cjs",
     "test:p2": "electron tests/parallel-worktree.cjs",
-    "test:assistant-real": "node tests/run-office-roundtrip.cjs"
+    "test:assistant-real": "node tests/run-office-roundtrip.cjs",
+    "test:personal": "electron tests/personal-assistant.cjs"
   },
   "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.77.0",
     "@modelcontextprotocol/sdk": "^1.8.0",
+    "@wecom/aibot-node-sdk": "^1.0.7",
     "@xmldom/xmldom": "0.9.12",
+    "ipaddr.js": "^2.5.0",
     "jszip": "3.10.2",
     "marked": "^18.4.0",
-    "pptxgenjs": "4.0.1"
+    "pptxgenjs": "4.0.1",
+    "typescript": "^5.9.3"
   },
   "devDependencies": {
     "@electron/notarize": "2.5.0",
@@ -38,7 +43,6 @@
     "electron-vite": "^3.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "typescript": "^5.7.3",
     "vite": "^6.1.0"
   }
 }

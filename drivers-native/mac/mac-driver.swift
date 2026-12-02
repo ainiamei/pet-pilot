@@ -4,6 +4,7 @@ import CoreGraphics
 import Speech
 import Vision
 import ScreenCaptureKit
+import EventKit
 
 // PetPilot v3 High-Precision Semantic + Zero-Flicker Vision Native Driver (macOS)
 // Capabilities:
@@ -1132,6 +1133,13 @@ func handleCommand(_ cArgs: [String]) -> String {
         }
         return runMacroStep(step)
 
+    case "personal-agenda":
+        guard cArgs.count == 2, let input = Data(base64Encoded: cArgs[1]),
+              let request = try? JSONSerialization.jsonObject(with: input) as? [String: Any] else {
+            return jsonString(["ok": false, "error": "无效的日程指令"])
+        }
+        return runPersonalAgenda(request)
+
     case "ping":
         return "{\"ok\":true}"
 
@@ -1543,4 +1551,127 @@ if cliArgs.first == "daemon" {
     CFRunLoopRun()
 } else {
     print(handleCommand(cliArgs))
+}
+
+func runPersonalAgenda(_ request: [String: Any]) -> String {
+    let store = EKEventStore()
+    let action = request["action"] as? String ?? "list"
+    let ask = request["ask"] as? Bool ?? false
+    let iso = ISO8601DateFormatter()
+    let withFraction = ISO8601DateFormatter()
+    withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    func date(_ key: String) -> Date? {
+        guard let value = request[key] as? String else { return nil }
+        return withFraction.date(from: value) ?? iso.date(from: value)
+    }
+    func allowed(_ entity: EKEntityType) -> Bool {
+        let status = EKEventStore.authorizationStatus(for: entity)
+        if #available(macOS 14, *) {
+            if status == .fullAccess { return true }
+        } else if status == .authorized { return true }
+        guard ask, status == .notDetermined else { return false }
+        let semaphore = DispatchSemaphore(value: 0)
+        let callback: (Bool, Error?) -> Void = { _, _ in semaphore.signal() }
+        if #available(macOS 14, *) {
+            if entity == .event {
+                store.requestFullAccessToEvents(completion: callback)
+            } else {
+                store.requestFullAccessToReminders(completion: callback)
+            }
+        } else {
+            store.requestAccess(to: entity, completion: callback)
+        }
+        guard semaphore.wait(timeout: .now() + 50) == .success else { return false }
+        store.reset()
+        if #available(macOS 14, *) { return EKEventStore.authorizationStatus(for: entity) == .fullAccess }
+        return EKEventStore.authorizationStatus(for: entity) == .authorized
+    }
+    let title = (request["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    do {
+        switch action {
+        case "event":
+            guard !title.isEmpty, let start = date("start"), let end = date("end"), end > start else {
+                return jsonString(["ok": false, "error": "请提供标题和带时区的开始、结束时间。"])
+            }
+            guard allowed(.event), let calendar = store.defaultCalendarForNewEvents else {
+                return jsonString(["ok": false, "error": "日历权限未开启或没有可写的默认日历。"])
+            }
+            let event = EKEvent(eventStore: store)
+            event.calendar = calendar
+            event.title = title
+            event.startDate = start
+            event.endDate = end
+            try store.save(event, span: .thisEvent, commit: true)
+            guard let id = event.eventIdentifier, store.event(withIdentifier: id)?.title == title else {
+                return jsonString(["ok": false, "error": "事件保存后未能读回，请在日历中核对。"])
+            }
+            return jsonString(["ok": true, "id": id, "title": title])
+        case "reminder":
+            guard !title.isEmpty else { return jsonString(["ok": false, "error": "请提供提醒标题。"]) }
+            guard allowed(.reminder), let calendar = store.defaultCalendarForNewReminders() else {
+                return jsonString(["ok": false, "error": "提醒事项权限未开启或没有可写的默认列表。"])
+            }
+            let reminder = EKReminder(eventStore: store)
+            reminder.calendar = calendar
+            reminder.title = title
+            if let due = date("due") {
+                reminder.dueDateComponents = Calendar.current.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: due)
+            }
+            try store.save(reminder, commit: true)
+            let id = reminder.calendarItemIdentifier
+            guard store.calendarItem(withIdentifier: id)?.title == title else {
+                return jsonString(["ok": false, "error": "提醒保存后未能读回，请在提醒事项中核对。"])
+            }
+            return jsonString(["ok": true, "id": id, "title": title])
+        case "list":
+            let from = date("start") ?? Calendar.current.startOfDay(for: Date())
+            let until = date("end") ?? Calendar.current.date(byAdding: .day, value: 1, to: from)!
+            var result: [String: Any] = ["ok": true]
+            var errors: [String] = []
+            if request["calendar"] as? Bool == true {
+                if allowed(.event) {
+                    let predicate = store.predicateForEvents(withStart: from, end: until, calendars: nil)
+                    result["events"] = store.events(matching: predicate).sorted { $0.startDate < $1.startDate }.prefix(30).map {
+                        ["title": $0.title ?? "", "start": iso.string(from: $0.startDate),
+                         "end": iso.string(from: $0.endDate), "calendar": $0.calendar.title]
+                    }
+                } else { errors.append("日历读取权限未开启。") }
+            }
+            if request["reminders"] as? Bool == true {
+                if allowed(.reminder) {
+                    let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: until, calendars: nil)
+                    let lock = NSLock()
+                    let semaphore = DispatchSemaphore(value: 0)
+                    var fetched: [EKReminder]?
+                    let completion = store.fetchReminders(matching: predicate) { items in
+                        lock.lock()
+                        fetched = items
+                        lock.unlock()
+                        semaphore.signal()
+                    }
+                    if semaphore.wait(timeout: .now() + 6) == .success {
+                        lock.lock()
+                        let items = fetched ?? []
+                        lock.unlock()
+                        result["reminders"] = items.sorted {
+                            ($0.dueDateComponents?.date ?? .distantFuture) < ($1.dueDateComponents?.date ?? .distantFuture)
+                        }.prefix(30).map { item -> [String: Any] in
+                            var value = ["title": item.title ?? "", "list": item.calendar.title]
+                            if let due = item.dueDateComponents?.date { value["due"] = iso.string(from: due) }
+                            return value
+                        }
+                    } else {
+                        store.cancelFetchRequest(completion)
+                        errors.append("提醒事项读取超时。")
+                    }
+                } else { errors.append("提醒事项读取权限未开启。") }
+            }
+            result["errors"] = errors
+            return jsonString(result)
+        default:
+            return jsonString(["ok": false, "error": "未知的日程操作。"])
+        }
+    } catch {
+        return jsonString(["ok": false, "error": error.localizedDescription])
+    }
 }

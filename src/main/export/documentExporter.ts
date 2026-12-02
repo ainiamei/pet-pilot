@@ -160,7 +160,29 @@ printRenderer.html = ({ text }) => escapeXml(text);
 printRenderer.image = ({ text }) => escapeXml(text);
 const printMarkdown = new Marked({ renderer: printRenderer });
 
-function buildStyledPrintHtml(markdown: string, title: string): string {
+export interface ReportChart {
+  title: string;
+  unit: string;
+  points: Array<{ label: string; value: number; source: number }>;
+}
+
+function renderReportCharts(charts: ReportChart[]): string {
+  if (!charts.length) return '';
+  return '<h2>数据图表</h2>' + charts.map(({ title, unit, points }) => {
+    const min = Math.min(0, ...points.map((point) => point.value));
+    const max = Math.max(0, ...points.map((point) => point.value));
+    const range = max - min || 1;
+    const origin = 100 * -min / range;
+    const rows = points.map(({ label, value, source }) => {
+      const left = 100 * (Math.min(0, value) - min) / range;
+      const length = 100 * Math.abs(value) / range;
+      return `<div class="chart-row"><span>${escapeXml(label)}</span><div class="chart-track"><i style="left:${origin}%"></i><b style="left:${left}%;width:${length}%"></b></div><span>${value} ${escapeXml(unit)} [${source}]</span></div>`;
+    });
+    return `<figure class="report-chart"><figcaption>${escapeXml(title)}</figcaption>${rows.join('')}</figure>`;
+  }).join('');
+}
+
+function buildStyledPrintHtml(markdown: string, title: string, charts: ReportChart[] = []): string {
   const bodyHtml = printMarkdown.parse(markdown, { gfm: true, breaks: true, async: false }) as string;
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -185,6 +207,13 @@ function buildStyledPrintHtml(markdown: string, title: string): string {
   pre { background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px 12px; overflow-x: auto; font-size: 12px; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   blockquote { border-left: 4px solid #38bdf8; margin: 10px 0; padding: 4px 12px; color: #475569; background: #f8fafc; }
+  .report-chart { break-inside: avoid; margin: 14px 0; border: 1px solid #cbd5e1; padding: 12px; }
+  .report-chart figcaption { font-weight: 700; margin-bottom: 8px; }
+  .chart-row { display:grid; grid-template-columns: 1.3fr 2fr 1fr; gap: 8px; align-items: center; font-size: 11px; }
+  .chart-track { height: 11px; background:#eef2f8; position: relative; }
+  .chart-track b, .chart-track i { position: absolute; inset-block: 0; }
+  .chart-track b { background:#2563a3; }
+  .chart-track i { width: 1px; background: #64748b; }
   .doc-meta { font-size: 11px; color: #64748b; margin-bottom: 18px; }
 </style>
 </head>
@@ -192,6 +221,7 @@ function buildStyledPrintHtml(markdown: string, title: string): string {
   <h1>${escapeXml(title)}</h1>
   <div class="doc-meta">由 PetPilot 灵爪超级助手生成 · ${new Date().toLocaleString()}</div>
   ${bodyHtml}
+  ${renderReportCharts(charts)}
 </body>
 </html>`;
 }
@@ -256,6 +286,7 @@ export async function exportMarkdownDocument(params: {
   format: OfficeDocumentFormat;
   subtitle?: string;
   slides?: unknown;
+  charts?: ReportChart[];
   outputPath: string;
 }): Promise<{ ok: boolean; filePath: string; error?: string }> {
   const outPath = resolveOfficeOutputPath(params.outputPath, params.format, process.cwd());
@@ -271,7 +302,7 @@ export async function exportMarkdownDocument(params: {
       return { ok: true, filePath: outPath };
     }
 
-    const html = buildStyledPrintHtml(params.markdown, params.title);
+    const html = buildStyledPrintHtml(params.markdown, params.title, params.charts);
 
     if (params.format === 'docx') {
       if (process.platform === 'darwin') {

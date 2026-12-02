@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   app,
   BrowserWindow,
@@ -16,8 +17,11 @@ import {
 import * as fs from 'node:fs';
 import * as path from 'path';
 import { writeFile } from 'node:fs/promises';
-import { AgentSession, AppSettings, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem } from '../shared/types';
+import { AgentSession, AppSettings, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem, MorningBriefSettings, RemoteChannelUpdate } from '../shared/types';
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
+import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, PersonalAgendaConnector } from './connectors/personalAgenda';
+import { RemoteGateway } from './remote/remoteGateway';
+import { RemoteChannels } from './remote/remoteSettings';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
 import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
@@ -129,6 +133,11 @@ let selectionCompanion: SelectionCompanionManager;
 let appUpdater: AppUpdaterManager;
 let sharedModelRouter: ModelRouter;
 let orchestrator: AgentOrchestrator;
+let remoteGateway: RemoteGateway;
+let remoteChannels: RemoteChannels;
+let personalAgenda: PersonalAgendaConnector;
+let morningBriefRunning = false;
+let morningBriefTimer: ReturnType<typeof setInterval> | undefined;
 
 let petWindow: BrowserWindow | null = null;
 let workbenchWindow: BrowserWindow | null = null;
@@ -841,6 +850,37 @@ function startPetSimulationLoop(): void {
   wake();
 }
 
+async function produceMorningBrief(config: MorningBriefSettings, prompt: boolean, date?: string) {
+  if (process.platform !== 'darwin') throw new Error('晨间简报需要 macOS 原生连接器。');
+  if (morningBriefRunning) throw new Error('正在读取个人日程。');
+  morningBriefRunning = true;
+  try {
+    const agenda = await personalAgenda.list({ ...config, ask: prompt });
+    const text = formatMorningBrief(agenda);
+    if (!date) return { agenda, text };
+    const live = store.getSettings().morningBrief;
+    if (!live?.enabled || live.lastDate === date || live.time !== config.time ||
+        live.calendar !== config.calendar || live.reminders !== config.reminders || live.notes !== config.notes) return { agenda, text };
+    const session = store.createSession(`晨间简报 · ${date}`);
+    session.messages.push({ id: randomUUID(), role: 'assistant', content: text, createdAt: Date.now(), runStatus: 'answered' });
+    store.upsertSession(session);
+    const settings = store.updateSettings({ morningBrief: { ...live, lastDate: date } });
+    broadcastToAll('pilot:settings-updated', settings);
+    broadcastToAll('pilot:session-updated', session);
+    if (Notification.isSupported()) new Notification({ title: 'PetPilot 晨间简报', body: '今天的个人日程已汇总到工作台。' }).show();
+    await remoteGateway.sendMorningBrief(text.slice(0, 2600));
+    return { agenda, text };
+  } finally { morningBriefRunning = false; }
+}
+
+function createLocalBriefSession(content: string) {
+  const session = store.createSession('晨间简报');
+  session.messages.push({ id: randomUUID(), role: 'assistant', content, createdAt: Date.now(), runStatus: 'answered' });
+  store.upsertSession(session);
+  broadcastToAll('pilot:session-updated', session);
+  return session;
+}
+
 function registerIPC(): void {
   ipcMain.handle('pilot:get-init-state', async () => {
     const permissions = await osDriver.checkPermissions();
@@ -973,10 +1013,48 @@ function registerIPC(): void {
     return true;
   });
 
+  ipcMain.handle('pilot:remote-channels', () => remoteChannels.list());
+  ipcMain.handle('pilot:save-remote-channel', async (_e, input: RemoteChannelUpdate) => {
+    try { return { ok: true, channels: await remoteChannels.save(input) }; }
+    catch (error) { return { ok: false, error: (error as Error).message }; }
+  });
+  ipcMain.handle('pilot:save-morning-brief', (_e, input: MorningBriefSettings) => {
+    if (process.platform !== 'darwin' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.time) ||
+        (input.enabled && !input.calendar && !input.reminders && !input.notes)) {
+      return { ok: false, error: '请核对设备、时间和要使用的来源。' };
+    }
+    const saved = { ...defaultMorningBrief, enabled: input.enabled === true, time: input.time,
+      calendar: input.calendar === true, reminders: input.reminders === true, notes: input.notes === true,
+      lastDate: store.getSettings().morningBrief?.lastDate };
+    const settings = store.updateSettings({ morningBrief: saved });
+    broadcastToAll('pilot:settings-updated', settings);
+    return { ok: true, settings: saved };
+  });
+  ipcMain.handle('pilot:run-morning-brief', async (_e, input?: MorningBriefSettings) => {
+    try {
+      const result = await produceMorningBrief(input ?? store.getSettings().morningBrief ?? defaultMorningBrief, true);
+      return { ok: true, session: createLocalBriefSession(result!.text) };
+    } catch (error) { return { ok: false, error: (error as Error).message }; }
+  });
+  ipcMain.handle('pilot:set-session-goal', (_e, { sessionId, goal }: { sessionId?: string; goal: string }) => {
+    const text = String(goal ?? '').trim().slice(0, 1600);
+    const session = (sessionId && store.getSession(sessionId)) || store.createSession('目标会话');
+    session.goal = text || undefined;
+    store.upsertSession(session);
+    broadcastToAll('pilot:session-updated', session);
+    return session;
+  });
+  ipcMain.handle('pilot:reveal-artifact', async (_e, { sessionId, file }: { sessionId: string; file: string }) => {
+    const session = store.getSession(sessionId);
+    if (!session?.messages.some((message) => message.artifacts?.includes(file))) return false;
+    if (!await fs.promises.stat(file).then((entry) => entry.isFile()).catch(() => false)) return false;
+    shell.showItemInFolder(file);
+    return true;
+  });
   ipcMain.handle('pilot:send-prompt', (_e, params: any) => {
     // Kick off asynchronously so UI stays responsive while streaming updates arrive
     if (orchestrator.isBusy() || demoRecorder.isBusy()) return { ok: false, error: '已有任务或录制正在进行。' };
-    void orchestrator.sendMessage(params).catch((error) => console.error('Agent task:', error.message));
+    void orchestrator.sendMessage({ ...params, remote: false }).catch((error) => console.error('Agent task:', error.message));
     return { ok: true };
   });
 
@@ -1652,6 +1730,7 @@ app.whenReady().then(() => {
       currentPresence = { ...state, isRecordingDemo: demoRecorder.isRecording() };
       syncDockPresence(currentPresence);
       broadcastToAll('pilot:presence', currentPresence);
+      if (state.pendingApproval) remoteGateway?.approval(state.pendingApproval);
     },
     onSessionUpdate: (session: AgentSession) => {
       broadcastToAll('pilot:session-updated', session);
@@ -1668,6 +1747,32 @@ app.whenReady().then(() => {
       });
     }
   });
+
+  personalAgenda = new PersonalAgendaConnector(osDriver);
+  remoteGateway = new RemoteGateway({
+    available: () => !orchestrator.isBusy() && !demoRecorder.isBusy(),
+    stillPending: (id) => currentPresence.pendingApproval?.id === id,
+    resolve: (id, approved) => orchestrator.resolveApproval(id, approved),
+    onDeliveryError: (provider) => remoteChannels.flagDeliveryError(provider),
+    run: async (job, attach) => {
+      const workspace = path.join(store.getSettings().workspaceDir, 'PetPilot Remote', randomUUID());
+      // Each remote job gets its own output directory and never inherits another chat.
+      fs.mkdirSync(workspace, { recursive: true });
+      const session = store.createSession(job.text.slice(0, 24), workspace);
+      attach(session.id);
+      return orchestrator.sendMessage({ sessionId: session.id, prompt: job.text, remote: true,
+        browserProfile: job.stage.settings.profile, mode: job.research ? 'deep_research' : 'safe_code' });
+    }
+  });
+  remoteChannels = new RemoteChannels(path.join(app.getPath('userData'), 'petpilot-data', 'remote-channels.json'), remoteGateway);
+  remoteChannels.start();
+  if (process.platform === 'darwin') {
+    morningBriefTimer = setInterval(() => {
+      const config = store.getSettings().morningBrief;
+      const date = config && isMorningBriefDue(config, new Date());
+      if (date && config && !morningBriefRunning) void produceMorningBrief(config, false, date).catch(() => {});
+    }, 20000);
+  }
 
   selectionCompanion = new SelectionCompanionManager({
     osDriver,
@@ -1780,6 +1885,8 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  remoteChannels?.stop();
+  clearInterval(morningBriefTimer);
   stopPetSimulation?.();
   isQuitting = true;
   demoRecorder?.stopReplay();

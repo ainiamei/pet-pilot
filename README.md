@@ -93,3 +93,23 @@ npm run test:computer-use
 3. 可用 `npm run verify:mac -- /path/to/PetPilot.dmg` 验证 DMG 以及挂载、复制后的 App 签名。把输出的 SHA-256 与安装包旁的 `SHA256SUMS.txt` 比对。
 
 `npm run pack:mac` 使用 Ad-hoc 签名。`npm run pack:mac:notarized` 需要钥匙串中的 Developer ID Application 证书及私钥（或 `CSC_LINK` 和 `CSC_KEY_PASSWORD`），以及 `APPLE_KEYCHAIN_PROFILE` 对应的公证凭据。也支持 Apple ID 或 App Store Connect API Key 公证凭据。公证包输出到 `release/macos-arm64-notarized/<version>/`，验证时加 `--notarized`。
+
+### 远程派单与晨间简报
+
+在工作台打开 **设置 → 远程与日程**。只绑定自己的私聊身份。机器人凭据通过操作系统密钥库加密保存。PetPilot 需要保持运行并联网；锁屏时可执行网页、研究和文档任务，需要桌面接管的步骤可回到工作台处理。
+
+- **Telegram** 填写 Bot Token 和自己的私聊用户 ID。使用长轮询时，同一 Bot 不能同时接收 webhook 或被另一个服务轮询。可先在私聊发送 `/start`。 [Telegram Bot API](https://core.telegram.org/bots/api#getupdates)
+- **飞书** 使用自建应用的 App ID、App Secret、单聊 Chat ID（`oc_…`）和自己的 Open ID（`ou_…`）。启用机器人，选长连接订阅 `im.message.receive_v1` 和 `card.action.trigger`，并给应用开通消息发送与文件上传权限。 [飞书长连接与事件](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/server-side-sdk/nodejs-sdk/handling-events)
+- **企业微信** 使用支持长连接的智能机器人 ID、Secret 和自己的成员 User ID。 [企业微信智能机器人 SDK](https://github.com/WecomTeam/aibot-node-sdk)
+
+任务审批卡会发给发起任务的私聊，有效期十分钟。报告和办公文件从该任务自己的输出目录回传。想从手机发起研究，可以发送 `/research 研究问题`。
+
+macOS 的 **晨间简报** 可选择日历、提醒事项和备忘录。先点「读取并预览」授予系统权限，再保存本地发送时间。每天的简报保存在工作台；仅对勾选接收的已连接私聊转发。 [Apple EventKit 权限](https://developer.apple.com/documentation/eventkit/accessing-the-event-store)
+
+### 聊天、研究与浏览器身份
+
+在输入框键入 `/` 可用方向键和回车选择命令。`/goal 目标` 保存会话目标，`/skill` 选择下一条任务使用的技能，`/research 研究问题` 生成 Markdown 和 PDF 研报。报告列出有效来源数。只有可从原文核对的数据才会进入图表。遇到 VPN 虚拟地址时，只对待获取的公网域名使用 [DNS over HTTPS](https://developers.google.com/speed/public-dns/docs/doh/json) 复核。
+
+受控浏览器的「个人」「工作」「测试」各有独立的 Cookie 与站点存储。个人身份沿用原有登录状态。浏览器任务绑定发起时所选的身份。
+
+代码任务可用编译器驱动的 `code_symbols` 查询 JavaScript 和 TypeScript 的定义、类型、引用、调用层次及重命名位置。并行看板支持独立 Worktree、自愈测试和按 Hunk 提交。配置了测试的任务须先验证要推送的文件版本。桌面安装 GitHub CLI 并登录后，可从看板建立 PR。

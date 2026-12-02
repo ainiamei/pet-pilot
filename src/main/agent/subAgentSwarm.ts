@@ -22,6 +22,7 @@ export interface SubAgentTaskInput {
 const SUBAGENT_ALLOWED_TOOLS = new Set([
   'run_shell',
   'find_files',
+  'code_symbols',
   'grep_search',
   'read_file',
   'write_file',

@@ -8,6 +8,7 @@ import {
   AgentSession,
   ApprovalRequest,
   ChatMessage,
+  BrowserProfile,
   ExecutionMode,
   PetPresenceState,
   PlanStep,
@@ -17,7 +18,6 @@ import {
 } from '../../shared/types';
 import { SemanticBrowserEngine } from '../drivers/browserEngine';
 import { OSDriver } from '../drivers/osDriver';
-import { resolveOfficeOutputPath } from '../export/documentExporter';
 import { SoMAnnotator } from '../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../drivers/statefulShell';
 import { PluginManager } from '../plugins/pluginManager';
@@ -26,6 +26,8 @@ import { AppStore } from '../store/appStore';
 import { matchRelevantAppSkills } from './appSkills';
 import { ModelRouter } from './modelRouter';
 import { actionPreview } from './actionApproval';
+import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
+import { runDeepResearch } from '../research/deepResearch';
 import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
@@ -38,6 +40,7 @@ const MAX_RETAINED_SCREENSHOTS = 2;
 const RECENT_MESSAGES = 6;
 
 function changesExternalState(name: string, args: Record<string, unknown>): boolean {
+  if (name === 'personal_agenda') return ['event', 'reminder', 'note'].includes(String(args.action));
   if (name === 'office_file') return args.action === 'patch';
   if (name === 'workflow_ops') return args.action === 'run';
   if (name === 'browser_control') {
@@ -71,7 +74,35 @@ type TaskRequest = {
   prompt: string;
   attachments?: string[];
   mode?: ExecutionMode;
+  browserProfile?: BrowserProfile;
+  skillId?: string;
+  remote?: boolean;
 };
+
+function assertTaskPath(workspace: string, candidate: string) {
+  const lexicalRoot = path.resolve(workspace);
+  const root = fs.realpathSync(workspace);
+  const boundary = (target: string) => {
+    const relative = path.relative(root, target);
+    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+      throw new Error('远程任务只可处理本次任务目录中的文件。');
+    }
+  };
+  const lexicalTarget = path.resolve(lexicalRoot, candidate);
+  const lexicalRelative = path.relative(lexicalRoot, lexicalTarget);
+  let current = path.resolve(root, lexicalRelative);
+  if (path.isAbsolute(lexicalRelative)) throw new Error('远程任务只可处理本次任务目录中的文件。');
+  boundary(current);
+  while (!fs.existsSync(current)) {
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) throw new Error('远程任务路径不能使用悬空符号链接。');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    current = path.dirname(current);
+  }
+  boundary(fs.realpathSync(current));
+}
 
 function isResumeObservation(name: string, args: Record<string, unknown>): boolean {
   const action = String(args.action ?? '');
@@ -379,7 +410,8 @@ export class AgentOrchestrator {
   private async runTurn(params: TaskRequest, resume?: TaskCheckpoint): Promise<AgentSession> {
     if (this.isBusy()) throw new Error('已有任务正在执行。');
 
-    const settings = this.store.getSettings();
+    const stored = this.store.getSettings();
+    const settings = params.remote ? { ...stored, ai: { ...stored.ai, requireApprovalForSensitive: true } } : stored;
     let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
     if (!session) {
       const shortTitle = params.prompt.trim().slice(0, 24) || '新助手会话';
@@ -424,13 +456,16 @@ export class AgentOrchestrator {
       checks: resume?.checks ?? [],
       actionAttempted: resume?.actionAttempted ?? false,
       browserTabId: resume?.browserTabId,
+      browserProfile: resume?.browserProfile ?? params.browserProfile,
       recentActions: [...(resume?.recentActions ?? [])]
     };
     const saveCheckpoint = (reason?: string, browserUrl?: string, nextStep?: string) => {
       checkpoint.reason = reason;
       if (browserUrl) {
         checkpoint.browserUrl = browserUrl;
-        checkpoint.browserTabId = this.browserEngine.isUsingExternalCdp() ? undefined : this.browserEngine.getState().activeTabId;
+        const state = this.browserEngine.getState();
+        checkpoint.browserTabId = this.browserEngine.isUsingExternalCdp() ? undefined : state.activeTabId;
+        checkpoint.browserProfile = state.profile;
       }
       if (nextStep) checkpoint.nextStep = nextStep;
       session!.checkpoint = checkpoint;
@@ -466,10 +501,33 @@ export class AgentOrchestrator {
     this.onPresenceChange({ phase: 'planning', statusText: '正在准备上下文…', sessionId: session.id });
     try {
       const mode = params.mode || 'auto';
+      if (mode === 'deep_research') {
+        const result = await runDeepResearch(params.prompt, session.workspaceDir, {
+          signal: abortController.signal,
+          progress: (statusText) => this.onPresenceChange({ phase: 'browsing', statusText, sessionId: session!.id }),
+          ask: async (system, content, signal) => {
+            const answer = await this.modelRouter.streamChatWithTools(settings.ai,
+              [{ role: 'system', content: system }, { role: 'user', content }], [], () => {}, signal);
+            assistantMsg.usage = accumulateUsage(assistantMsg.usage, answer.usage);
+            session!.tokenStats = accumulateUsage(session!.tokenStats, answer.usage);
+            return answer.content;
+          }
+        });
+        assistantMsg.content = [`## ${result.title}`, ...result.findings,
+          `已核对 ${result.sources} 个去重后来源，生成 ${result.charts} 张图表。`].join('\n\n');
+        assistantMsg.artifacts = result.artifacts;
+        assistantMsg.runStatus = 'completed';
+        this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+        return session;
+      }
+      const pinnedProfile = resume?.browserProfile ?? params.browserProfile ?? this.browserEngine.getState().profile;
+      if (params.remote) this.browserEngine.disconnectExternalBrowser();
+      if (pinnedProfile && this.browserEngine.getState().profile !== pinnedProfile) await this.browserEngine.switchProfile(pinnedProfile);
       let taskChecks = checkpoint.checks;
       let actionAttempted = checkpoint.actionAttempted;
       let mustObserve = Boolean(resume);
       let workflowVerification: boolean | undefined;
+      const agendaResults: boolean[] = [];
       if (resume?.browserTabId && !this.browserEngine.isUsingExternalCdp()) {
         const state = this.browserEngine.getState();
         const target = state.tabs?.find((tab) => tab.id === resume.browserTabId);
@@ -488,16 +546,15 @@ export class AgentOrchestrator {
                 t.function.name !== 'os_script' && t.function.name !== 'run_app_skill'
             )
           : BUILTIN_TOOL_SPECS;
-      const dynamicPluginTools = this.pluginManager.getDynamicToolSpecs();
-      const availableTools = [...baseTools, ...dynamicPluginTools];
+      const dynamicPluginTools = params.remote ? [] : this.pluginManager.getDynamicToolSpecs();
+      const remoteTools = new Set(['update_plan', 'set_task_checks', 'read_file', 'find_files', 'write_file', 'edit_file',
+        'office_file', 'export_office_document', 'web_search_and_read', 'browser_control', 'request_user_takeover']);
+      const availableTools = [...(params.remote ? baseTools.filter((tool) => remoteTools.has(tool.function.name)) : baseTools), ...dynamicPluginTools];
 
       const platformName =
         process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
 
-      const matchedSkillPrompt = matchRelevantAppSkills(
-        original.content,
-        settings.customSkills || []
-      );
+      const matchedSkillPrompt = matchRelevantAppSkills(original.content, settings.customSkills || [], process.platform, params.skillId);
 
       const memories = settings.memories || [];
       const memoryBlock =
@@ -568,6 +625,9 @@ export class AgentOrchestrator {
         todoBlock,
         ragBlock,
         pluginHintBlock,
+        params.remote ? '这是已授权单聊发起的远程任务。使用本次任务目录中的相对路径生成报告和办公文件，执行后按实际回执确认。需要桌面接管时告知用户。' : '',
+        session.goal ? `会话当前目标（用户设置）
+${session.goal}` : '',
         matchedSkillPrompt,
         settings.ai.systemPrompt || ''
       ]
@@ -715,6 +775,7 @@ ${message.attachmentDescription}` : '';
           const results = verify ? await verifyTaskChecks(taskChecks, this.browserEngine, this.osDriver) : [];
           if (abortController.signal.aborted) break;
           if (workflowVerification !== undefined) results.push(workflowVerification);
+          results.push(...agendaResults);
           const passed = results.filter(Boolean).length;
           const status = !verify ? 'answered' : !passed ? 'needs_verification' :
             passed === results.length ? 'completed' : 'partially_completed';
@@ -826,7 +887,31 @@ ${message.attachmentDescription}` : '';
           const dynamicTool = this.pluginManager.isDynamicPluginTool(tc.name);
           const mutating = changesExternalState(tc.name, parsedArgs) || dynamicTool;
           let recorded: TaskCheckpoint['recentActions'][number] | undefined;
+          let releaseProfile: (() => void) | undefined;
           try {
+            if (params.remote && !remoteTools.has(tc.name)) throw new Error('该工具需要在桌面端运行。');
+            if (pinnedProfile && tc.name === 'browser_control') {
+              releaseProfile = this.browserEngine.leaseProfile(pinnedProfile);
+              if (pinnedProfile !== 'personal' && parsedArgs.action === 'connect_external_browser') {
+                throw new Error('外部浏览器不属于该隔离身份。');
+              }
+            }
+            if (params.remote && tc.name === 'browser_control') {
+              const action = String(parsedArgs.action ?? '');
+              if (this.browserEngine.isUsingExternalCdp() || ['connect_external_browser', 'scan_external_browsers', 'switch_tab'].includes(action)) {
+                throw new Error('远程任务使用绑定的受控浏览器身份。');
+              }
+            }
+            if (params.remote) {
+              const candidates = [parsedArgs.path, parsedArgs.outputPath, parsedArgs.dir,
+                ...(Array.isArray(parsedArgs.files) ? parsedArgs.files : [])];
+              for (const candidate of candidates) {
+                if (typeof candidate === 'string' && candidate.trim()) assertTaskPath(session.workspaceDir, candidate);
+              }
+              if (tc.name === 'export_office_document' && isDocumentFormat(parsedArgs.format)) {
+                assertTaskPath(session.workspaceDir, resolveOfficeOutputPath(parsedArgs.outputPath, parsedArgs.format, session.workspaceDir));
+              }
+            }
             const denied = (tc.name === 'visual_screen_fallback' || (tc.name === 'desktop_app_control' && parsedArgs.action === 'press_element')) ? undefined : await this.authorize(tc.name, parsedArgs, session, Boolean(settings.ai.requireApprovalForSensitive),
               abortController.signal, (waiting) => {
                 callEntry.status = waiting ? 'awaiting_approval' : 'running';
@@ -835,12 +920,12 @@ ${message.attachmentDescription}` : '';
             if (denied) throw new Error(denied);
             abortController.signal.throwIfAborted();
             if (mutating && mustObserve && tc.name !== 'workflow_ops') throw new Error('恢复任务后请先观察实际界面或文件状态。');
-            if (((tc.name === 'export_office_document' && parsedArgs.format === 'pptx') ||
-              (tc.name === 'office_file' && parsedArgs.action === 'patch' && typeof parsedArgs.outputPath === 'string' && parsedArgs.outputPath.trim())) && !taskChecks.length) {
-              const cwd = session.currentCwd || session.workspaceDir;
-              const output = tc.name === 'office_file' ? path.resolve(cwd, String(parsedArgs.outputPath)) :
-                resolveOfficeOutputPath(parsedArgs.outputPath, 'pptx', cwd);
-              taskChecks = await configureTaskChecks([{ type: 'file_output', path: output }], cwd);
+            const outputFile = tc.name === 'export_office_document' && isDocumentFormat(parsedArgs.format)
+              ? resolveOfficeOutputPath(parsedArgs.outputPath, parsedArgs.format, session.currentCwd || session.workspaceDir)
+              : tc.name === 'office_file' && parsedArgs.action === 'patch' && typeof parsedArgs.outputPath === 'string'
+                ? path.resolve(session.currentCwd || session.workspaceDir, parsedArgs.outputPath) : undefined;
+            if (outputFile && !taskChecks.some((check) => (check.type === 'file_output' || check.type === 'office_content') && check.path === outputFile)) {
+              taskChecks = [...taskChecks, ...await configureTaskChecks([{ type: 'file_output', path: outputFile }], session.workspaceDir)];
               checkpoint.checks = taskChecks;
             }
             if (mutating) {
@@ -1030,6 +1115,17 @@ ${message.attachmentDescription}` : '';
               callEntry.screenshotDataUrl = out.screenshotDataUrl;
               callEntry.targetPoint = out.targetPoint;
 
+              if (tc.name === 'personal_agenda' && mutating) {
+                agendaResults.push(out.outcome !== 'blocked' && Boolean(
+                  out.data && typeof out.data === 'object' && 'nativeAgendaVerified' in out.data && out.data.nativeAgendaVerified));
+              }
+              const file = out.data && typeof out.data === 'object' && 'filePath' in out.data ? out.data.filePath : undefined;
+              if (out.outcome !== 'blocked' && typeof file === 'string' &&
+                  ['export_office_document', 'office_file', 'write_file'].includes(tc.name) &&
+                  (tc.name !== 'office_file' || parsedArgs.action === 'patch')) {
+                assistantMsg.artifacts = [...new Set([...(assistantMsg.artifacts ?? []), file])].slice(-12);
+              }
+
               if (tc.name === 'visual_screen_fallback' && out.screenshotDataUrl) {
                 latestFallbackScreenshot = out.screenshotDataUrl;
                 latestActionDesc = briefLabel;
@@ -1051,6 +1147,7 @@ ${message.attachmentDescription}` : '';
               content: callEntry.result
             });
           } finally {
+            releaseProfile?.();
             if (recorded) recorded.status = !abortController.signal.aborted && callEntry.status === 'done' ? 'reported' : 'unconfirmed';
             this.isExecutingPhysicalMouse = false;
             this.store.upsertSession(session);

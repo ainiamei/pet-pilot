@@ -1485,3 +1485,75 @@ html, body, #root {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Chat command palette, browser identities and personal connections */
+.composer-box { position: relative; }
+.composer-commands {
+  position: absolute;
+  z-index: 12;
+  inset-inline-start: 0;
+  inset-block-end: calc(100% + 8px);
+  width: min(27rem, 100%);
+  max-height: min(21rem, 48vh);
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 12px;
+  background: var(--raised);
+  box-shadow: 0 12px 32px var(--overlay-shadow);
+}
+.composer-command {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 1rem minmax(0, 1fr) auto;
+  gap: 10px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  color: var(--text);
+  cursor: pointer;
+}
+.composer-command:hover, .composer-command[aria-selected='true'] { background: var(--accent-bg); }
+.composer-command > span { display: grid; gap: 2px; }
+.composer-command b { font-size: 13px; font-weight: 620; }
+.composer-command small { color: var(--muted); font-size: 11px; }
+.composer-command code { color: var(--accent-text); font-size: 11px; }
+.composer-command .wb-icon, .composer-intent .wb-icon { width: 15px; height: 15px; }
+.composer-intent, .chat-artifact-links { display: flex; gap: 6px; flex-wrap: wrap; margin-block: 5px 9px; }
+.composer-intent > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--accent-bg);
+  border-radius: 6px;
+  color: var(--accent-text);
+  font-size: 12px;
+}
+.composer-intent b { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.composer-intent button { flex-shrink: 0; }
+.composer-intent .icon-button { width: 22px; height: 22px; min-height: 22px; }
+.chat-artifact-links button { max-width: 100%; overflow-wrap: anywhere; }
+.browser-profiles, .connection-providers, .connection-actions, .connection-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.browser-profiles { padding: 2px 0; }
+.browser-profiles [aria-pressed='true'], .connection-providers [aria-pressed='true'] {
+  color: var(--accent-text);
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+}
+.settings-connections h3 { margin-top: 15px; font-size: 15px; }
+.connection-providers { margin: 8px 0 12px; }
+.connections-form, .morning-settings { display: grid; gap: 12px; }
+.connections-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 10px; }
+.connections-fields .form-field { display: grid; align-content: start; gap: 5px; }
+.connection-heading { justify-content: space-between; }
+.connection-actions label, .connection-heading label { display: inline-flex; align-items: center; gap: 5px; }
+.connection-actions input[type='time'] { color: var(--text); background: var(--input); border: 1px solid var(--line); border-radius: 5px; padding: 4px; }
+.morning-settings { margin-top: 20px; padding-top: 5px; border-top: 1px solid var(--line); }
+.connection-status { color: var(--muted); }
+.connection-error { color: var(--danger-text); }

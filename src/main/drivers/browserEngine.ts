@@ -1,3 +1,4 @@
+import { BROWSER_PROFILES, type BrowserProfile } from '../../shared/types';
 import { app, BrowserWindow, type BrowserWindowConstructorOptions, type DownloadItem, Rectangle, screen, shell, type WebContents, WebFrameMain } from 'electron';
 import * as crypto from 'node:crypto';
 import * as fs from 'fs';
@@ -23,6 +24,7 @@ interface BrowserTab {
   openerId?: string;
   error?: string;
   failedUrl?: string;
+  profile: BrowserProfile;
 }
 
 class SnapshotInvalidated extends Error {}
@@ -404,7 +406,9 @@ export class SemanticBrowserEngine {
   private activeTabId?: string;
   private downloads = new Map<string, BrowserDownload>();
   private downloadsLoaded = false;
-  private downloadSession?: Electron.Session;
+  private downloadSessions = new Set<Electron.Session>();
+  private profile: BrowserProfile = 'personal';
+  private profileLease?: { profile: BrowserProfile; owner: symbol };
 
   // External real browser (Chrome/Edge/Brave/Arc) CDP session state
   private externalCdp?: {
@@ -426,6 +430,21 @@ export class SemanticBrowserEngine {
     return Boolean(this.externalCdp?.client.isOpen());
   }
 
+  leaseProfile(profile: BrowserProfile): () => void {
+    if (this.profile !== profile || this.profileLease) throw new Error('受控浏览器身份已变化或正在执行其他操作。');
+    const owner = Symbol();
+    this.profileLease = { profile, owner };
+    return () => {
+      if (this.profileLease?.owner === owner) this.profileLease = undefined;
+    };
+  }
+
+  private assertProfileAccess(profile: BrowserProfile) {
+    if (this.profileLease && this.profileLease.profile !== profile) {
+      throw new Error('当前浏览器操作尚未完成，请稍后切换身份。');
+    }
+  }
+
   getState(): ControlledBrowserState {
     const win = this.win;
     const contents = win && !win.isDestroyed() ? win.webContents : undefined;
@@ -439,13 +458,14 @@ export class SemanticBrowserEngine {
       canGoForward: contents?.navigationHistory.canGoForward() ?? false,
       error: active?.error,
       activeTabId: active?.id,
+      profile: this.profile,
       tabs: [...this.tabs.values()].filter((tab) => !tab.window.isDestroyed()).map((tab) => ({
-        id: tab.id, openerId: tab.openerId,
+        id: tab.id, openerId: tab.openerId, profile: tab.profile,
         title: tab.window.webContents.getTitle(),
         url: tab.failedUrl || tab.window.webContents.getURL(),
         loading: tab.window.webContents.isLoadingMainFrame()
       })),
-      downloads: this.listDownloads()
+      downloads: this.listDownloads().filter((item) => (item.profile || 'personal') === this.profile)
     };
   }
 
@@ -612,7 +632,7 @@ export class SemanticBrowserEngine {
     return this.isUsingExternalCdp() ? this.externalCdp?.tabUrl || '' : this.getState().url;
   }
 
-  private windowOptions(): BrowserWindowConstructorOptions {
+  private windowOptions(profile: BrowserProfile): BrowserWindowConstructorOptions {
     return {
       width: 520,
       height: 560,
@@ -622,7 +642,7 @@ export class SemanticBrowserEngine {
       fullscreenable: false,
       title: 'PetPilot 受控浏览器',
       webPreferences: {
-        partition: 'persist:petpilot-browser',
+        partition: profile === 'personal' ? 'persist:petpilot-browser' : `persist:petpilot-browser-${profile}`,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true
@@ -632,28 +652,28 @@ export class SemanticBrowserEngine {
 
   private ensureWindow(): BrowserWindow {
     if (this.win && !this.win.isDestroyed()) return this.win;
-    const tab = this.registerTab(new BrowserWindow(this.windowOptions()));
+    const tab = this.registerTab(new BrowserWindow(this.windowOptions(this.profile)), this.profile);
     this.activateTab(tab);
     return tab.window;
   }
 
-  private registerTab(window: BrowserWindow, openerId?: string): BrowserTab {
-    const tab: BrowserTab = { id: crypto.randomUUID(), window, openerId };
+  private registerTab(window: BrowserWindow, profile: BrowserProfile, openerId?: string): BrowserTab {
+    const tab: BrowserTab = { id: crypto.randomUUID(), window, openerId, profile };
     this.tabs.set(tab.id, tab);
     const contents = window.webContents;
-    if (!this.downloadSession) {
-      this.downloadSession = contents.session;
+    if (!this.downloadSessions.has(contents.session)) {
+      this.downloadSessions.add(contents.session);
       contents.session.on('will-download', this.onDownload);
     }
     contents.setWindowOpenHandler(({ url }) => {
       if (this.tabs.size >= TAB_LIMIT || !(/^https?:\/\//i.test(url) || url === 'about:blank')) {
         return { action: 'deny' };
       }
-      return { action: 'allow', overrideBrowserWindowOptions: this.windowOptions() };
+      return { action: 'allow', overrideBrowserWindowOptions: this.windowOptions(profile) };
     });
     contents.on('did-create-window', (popup) => {
       if (this.tabs.size >= TAB_LIMIT) { popup.destroy(); return; }
-      const child = this.registerTab(popup, tab.id);
+      const child = this.registerTab(popup, profile, tab.id);
       if (this.activeTabId === tab.id) this.activateTab(child);
       else this.notify();
     });
@@ -704,7 +724,8 @@ export class SemanticBrowserEngine {
       if (this.activeTabId === tab.id) {
         this.win = null;
         this.activeTabId = undefined;
-        const fallback = (tab.openerId ? this.tabs.get(tab.openerId) : undefined) ?? [...this.tabs.values()].at(-1);
+        const candidates = [...this.tabs.values()].filter((item) => item.profile === tab.profile);
+        const fallback = (tab.openerId ? this.tabs.get(tab.openerId) : undefined) ?? candidates.at(-1);
         if (fallback) {
           this.activateTab(fallback);
           if (closeBounds) {
@@ -725,6 +746,7 @@ export class SemanticBrowserEngine {
     const bounds = previous?.getBounds();
     const parent = previous?.getParentWindow();
     this.activeTabId = tab.id;
+    this.profile = tab.profile;
     this.win = tab.window;
     this.snapshotIndex++;
     this.refRegistry.clear();
@@ -735,19 +757,30 @@ export class SemanticBrowserEngine {
     this.notify();
   }
 
-  async newTab(url?: string): Promise<string> {
+  async newTab(url?: string, profile = this.profile): Promise<string> {
+    this.assertProfileAccess(profile);
+    if (!BROWSER_PROFILES.includes(profile)) throw new Error('未知的浏览器身份。');
     if (this.tabs.size >= TAB_LIMIT) throw new Error('受控浏览器标签页数量已达上限。');
     const address = url ? httpUrl(url) : 'about:blank';
     this.disconnectExternalBrowser();
-    const tab = this.registerTab(new BrowserWindow(this.windowOptions()));
+    const tab = this.registerTab(new BrowserWindow(this.windowOptions(profile)), profile);
     this.activateTab(tab);
     await tab.window.loadURL(address);
     return tab.id;
   }
 
+  async switchProfile(profile: BrowserProfile): Promise<void> {
+    this.assertProfileAccess(profile);
+    if (!BROWSER_PROFILES.includes(profile)) throw new Error('未知的浏览器身份。');
+    const existing = [...this.tabs.values()].filter((tab) => tab.profile === profile && !tab.window.isDestroyed()).at(-1);
+    if (existing) this.switchTab(existing.id);
+    else await this.newTab(undefined, profile);
+  }
+
   switchTab(tabId: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.window.isDestroyed()) throw new Error('这个标签页已关闭。');
+    this.assertProfileAccess(tab.profile);
     this.disconnectExternalBrowser();
     this.activateTab(tab);
   }
@@ -760,7 +793,7 @@ export class SemanticBrowserEngine {
     // Select the opener before destroying an active popup so the browser stays visible.
     if (tabId === this.activeTabId) {
       const fallback = (tab.openerId ? this.tabs.get(tab.openerId) : undefined) ??
-        [...this.tabs.values()].filter((candidate) => candidate.id !== tabId).at(-1);
+        [...this.tabs.values()].filter((candidate) => candidate.id !== tabId && candidate.profile === tab.profile).at(-1);
       if (fallback) this.activateTab(fallback);
     }
     tab.window.destroy();
@@ -787,10 +820,14 @@ export class SemanticBrowserEngine {
     return [...this.downloads.values()].reverse().slice(0, DOWNLOAD_HISTORY_LIMIT);
   }
 
+  listProfileDownloads() {
+    return this.listDownloads().filter((item) => (item.profile || 'personal') === this.profile);
+  }
+
   getCompletedDownload(id: string): BrowserDownload | undefined {
     this.listDownloads();
     const item = this.downloads.get(id);
-    if (item?.state !== 'completed' || !item.filePath) return;
+    if (item?.state !== 'completed' || !item.filePath || (item.profile || 'personal') !== this.profile) return;
     try {
       const stat = fs.statSync(item.filePath);
       if (stat.isFile() && stat.size === item.receivedBytes &&
@@ -804,6 +841,7 @@ export class SemanticBrowserEngine {
     while (true) {
       signal.throwIfAborted();
       const item = this.downloads.get(id);
+      if (item && (item.profile || 'personal') !== this.profile) return;
       if (item?.state !== 'progressing') {
         return item?.state === 'completed' ? this.getCompletedDownload(id) : item;
       }
@@ -818,7 +856,7 @@ export class SemanticBrowserEngine {
     if (!tab) return;
     const fileName = path.win32.basename(item.getFilename()).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '') || 'download';
     const id = crypto.randomUUID();
-    const record: BrowserDownload = { id, tabId: tab.id, fileName, state: 'progressing', totalBytes: item.getTotalBytes(), receivedBytes: 0 };
+    const record: BrowserDownload = { id, tabId: tab.id, profile: tab.profile, fileName, state: 'progressing', totalBytes: item.getTotalBytes(), receivedBytes: 0 };
     const history = this.listDownloads();
     for (const prior of history.slice(DOWNLOAD_HISTORY_LIMIT - 1)) {
       if (prior.state !== 'progressing') this.downloads.delete(prior.id);
@@ -937,7 +975,8 @@ export class SemanticBrowserEngine {
       await this.loadPage(command.url);
       return;
     }
-    if (command.action === 'new_tab') { await this.newTab(command.url); return; }
+    if (command.action === 'new_tab') { await this.newTab(command.url, command.profile); return; }
+    if (command.action === 'switch_profile') { await this.switchProfile(command.profile); return; }
     if (command.action === 'switch_tab') { this.switchTab(command.tabId); return; }
     if (command.action === 'close_tab') { this.closeTab(command.tabId); return; }
     if (command.action === 'reveal_download') {
@@ -1582,8 +1621,8 @@ export class SemanticBrowserEngine {
 
   destroy(): void {
     this.disconnectExternalBrowser();
-    this.downloadSession?.removeListener('will-download', this.onDownload);
-    this.downloadSession = undefined;
+    for (const session of this.downloadSessions) session.removeListener('will-download', this.onDownload);
+    this.downloadSessions.clear();
     const tabs = [...this.tabs.values()];
     this.tabs.clear();
     this.activeTabId = undefined;

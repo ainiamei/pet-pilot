@@ -173,7 +173,7 @@ export class OSDriver {
   }
 
   private async runNative(args: string[], timeoutMs = 8000): Promise<string> {
-    if (args[0] === 'transcribe-wav' || args[0] === 'request-permissions') {
+    if (args[0] === 'transcribe-wav' || args[0] === 'request-permissions' || args[0] === 'personal-agenda') {
       return this.runNativeOneShot(args, timeoutMs);
     }
     if (!['darwin', 'win32'].includes(process.platform)) throw new Error('当前平台不支持原生桌面驱动');
@@ -530,6 +530,13 @@ export class OSDriver {
     } catch {
       return { trusted: false, isSelf: true };
     }
+  }
+
+  async personalAgenda(input: Record<string, unknown>): Promise<{
+    ok: boolean; error?: string; errors?: string[]; id?: string; title?: string;
+  }> {
+    const encoded = Buffer.from(JSON.stringify(input), 'utf8').toString('base64');
+    return JSON.parse(await this.runNative(['personal-agenda', encoded], input.ask ? 115000 : 10000));
   }
 
   async transcribeWavNative(

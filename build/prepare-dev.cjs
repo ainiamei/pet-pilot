@@ -65,6 +65,11 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
       setPlist('CFBundleDisplayName', 'PetPilot');
       setPlist('CFBundleIdentifier', bundleId);
       setPlist('CFBundleIconFile', 'icon.icns');
+      setPlist('NSCalendarsUsageDescription', 'PetPilot can read your calendar for the morning brief.');
+      setPlist('NSCalendarsFullAccessUsageDescription', 'PetPilot can read your calendar and create events you request.');
+      setPlist('NSRemindersUsageDescription', 'PetPilot can read reminders for the morning brief.');
+      setPlist('NSRemindersFullAccessUsageDescription', 'PetPilot can read and create reminders you request.');
+      setPlist('NSAppleEventsUsageDescription', 'PetPilot can read and create notes you request in Apple Notes.');
       fs.writeFileSync(path.join(resDir, '.petpilot-brand-stamp'), expectedStamp, 'utf-8');
 
       // Re-seal ad-hoc signature so macOS TCC (Accessibility / Screen Recording) validates the modified bundle
@@ -83,7 +88,7 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
 
   if (fs.existsSync(srcElectronApp) && fs.existsSync(icnsPath)) {
     const icnsStat = fs.statSync(icnsPath);
-    const stamp = `${icnsStat.size}:${Math.floor(icnsStat.mtimeMs)}`;
+    const stamp = `${icnsStat.size}:${Math.floor(icnsStat.mtimeMs)}:personal-agenda-v1`;
 
     if (!isBundleHealthyAndBranded(srcElectronApp, `${stamp}:dev`)) {
       applyBrandingToBundle(srcElectronApp, 'com.petpilot.assistant.dev', `${stamp}:dev`);
