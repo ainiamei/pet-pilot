@@ -27,11 +27,25 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
   }
 
   // 3. Brand local dev Electron.app AND create dedicated .local-app/PetPilot.app so Dock & Cmd+Tab NEVER show generic Electron!
+  //    Preserves valid ad-hoc code signature (required by macOS TCC Accessibility / Screen Recording) and skips re-signing once valid.
   const srcElectronApp = path.join(root, 'node_modules/electron/dist/Electron.app');
   const localAppDir = path.join(root, '.local-app');
   const petPilotDevApp = path.join(localAppDir, 'PetPilot.app');
 
-  function applyBrandingToBundle(appBundlePath, bundleId) {
+  function isBundleHealthyAndBranded(appBundlePath, expectedStamp) {
+    if (!fs.existsSync(appBundlePath)) return false;
+    const stampFile = path.join(appBundlePath, 'Contents/Resources/.petpilot-brand-stamp');
+    if (!fs.existsSync(stampFile)) return false;
+    try {
+      if (fs.readFileSync(stampFile, 'utf-8').trim() !== expectedStamp) return false;
+      const check = spawnSync('/usr/bin/codesign', ['-v', appBundlePath], { stdio: 'ignore' });
+      return check.status === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function applyBrandingToBundle(appBundlePath, bundleId, expectedStamp) {
     if (!fs.existsSync(appBundlePath) || !fs.existsSync(icnsPath)) return;
     const plist = path.join(appBundlePath, 'Contents/Info.plist');
     const resDir = path.join(appBundlePath, 'Contents/Resources');
@@ -51,7 +65,12 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
       setPlist('CFBundleDisplayName', 'PetPilot');
       setPlist('CFBundleIdentifier', bundleId);
       setPlist('CFBundleIconFile', 'icon.icns');
-      // Touch bundle so macOS Dock refreshes cached icon immediately
+      fs.writeFileSync(path.join(resDir, '.petpilot-brand-stamp'), expectedStamp, 'utf-8');
+
+      // Re-seal ad-hoc signature so macOS TCC (Accessibility / Screen Recording) validates the modified bundle
+      spawnSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', appBundlePath], { stdio: 'ignore' });
+
+      // Touch bundle & register with LaunchServices so macOS Dock refreshes cached icon immediately
       const now = new Date();
       fs.utimesSync(appBundlePath, now, now);
       const lsregister =
@@ -63,11 +82,18 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
   }
 
   if (fs.existsSync(srcElectronApp) && fs.existsSync(icnsPath)) {
-    if (!fs.existsSync(petPilotDevApp)) {
-      fs.mkdirSync(localAppDir, { recursive: true });
-      spawnSync('/bin/cp', ['-R', srcElectronApp, petPilotDevApp]);
+    const icnsStat = fs.statSync(icnsPath);
+    const stamp = `${icnsStat.size}:${Math.floor(icnsStat.mtimeMs)}`;
+
+    if (!isBundleHealthyAndBranded(srcElectronApp, `${stamp}:dev`)) {
+      applyBrandingToBundle(srcElectronApp, 'com.petpilot.assistant.dev', `${stamp}:dev`);
     }
-    applyBrandingToBundle(petPilotDevApp, 'com.petpilot.assistant');
-    applyBrandingToBundle(srcElectronApp, 'com.petpilot.assistant.dev');
+
+    if (!isBundleHealthyAndBranded(petPilotDevApp, `${stamp}:app`)) {
+      fs.mkdirSync(localAppDir, { recursive: true });
+      fs.rmSync(petPilotDevApp, { recursive: true, force: true });
+      spawnSync('/usr/bin/ditto', [srcElectronApp, petPilotDevApp]);
+      applyBrandingToBundle(petPilotDevApp, 'com.petpilot.assistant', `${stamp}:app`);
+    }
   }
 }

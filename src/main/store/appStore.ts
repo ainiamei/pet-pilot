@@ -141,18 +141,23 @@ export class AppStore {
             })
           : [];
 
+        const decryptedKey = decryptSecretValue(rawApiKey);
+        const resolvedApiKey = decryptedKey || defaults.ai.apiKey || '';
+        const shouldResaveKey =
+          (wasPlaintext || (!decryptedKey && Boolean(resolvedApiKey))) && this.isKeychainAvailable();
+
         this.settings = {
           ...defaults,
           ...parsed,
           workbenchTheme: parsed.workbenchTheme === 'light' ? 'light' : 'dark',
-          ai: { ...defaults.ai, ...(parsed.ai || {}), apiKey: decryptSecretValue(rawApiKey) },
+          ai: { ...defaults.ai, ...(parsed.ai || {}), apiKey: resolvedApiKey },
           pet: { ...defaults.pet, ...(parsed.pet || {}) },
           memories: Array.isArray(parsed.memories) ? parsed.memories : [],
           todos: Array.isArray(parsed.todos) ? parsed.todos : [],
           automations: Array.isArray(parsed.automations) ? parsed.automations : [],
           mcpServers: decryptedMcp
         };
-        if (wasPlaintext && this.isKeychainAvailable()) this.saveSettings();
+        if (shouldResaveKey) this.saveSettings();
       } catch {
         this.settings = defaults;
       }

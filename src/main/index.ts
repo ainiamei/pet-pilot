@@ -62,6 +62,48 @@ function resolveBrandIconPath(): string {
 
 app.setName('PetPilot');
 
+// Seamlessly migrate legacy ~/Library/Application Support/pet-pilot data to PetPilot on first rebrand launch
+function migrateLegacyUserDataIfNeeded(): void {
+  try {
+    const appDataDir = app.getPath('appData');
+    const currentUserData = app.getPath('userData');
+    const legacyUserData = path.join(appDataDir, 'pet-pilot');
+    if (legacyUserData === currentUserData || !fs.existsSync(legacyUserData)) return;
+
+    const currentDataDir = path.join(currentUserData, 'petpilot-data');
+    const legacyDataDir = path.join(legacyUserData, 'petpilot-data');
+    const markerPath = path.join(currentDataDir, '.migrated-from-pet-pilot');
+    if (fs.existsSync(markerPath)) return;
+
+    if (fs.existsSync(legacyDataDir)) {
+      fs.mkdirSync(currentDataDir, { recursive: true });
+      const hadSessions = fs.existsSync(path.join(currentDataDir, 'sessions.json'));
+      const legacyHasSessions = fs.existsSync(path.join(legacyDataDir, 'sessions.json'));
+
+      for (const entry of fs.readdirSync(legacyDataDir)) {
+        const src = path.join(legacyDataDir, entry);
+        const dst = path.join(currentDataDir, entry);
+        if (entry === 'settings.json' && !hadSessions && legacyHasSessions) {
+          // Overwrite freshly generated default settings.json if sessions hadn't been migrated yet
+          fs.copyFileSync(src, dst);
+        } else if (!fs.existsSync(dst)) {
+          fs.cpSync(src, dst, { recursive: true, force: false });
+        }
+      }
+      fs.writeFileSync(markerPath, new Date().toISOString(), 'utf-8');
+    }
+
+    const legacyDownloads = path.join(legacyUserData, 'petpilot-browser-downloads.json');
+    const currentDownloads = path.join(currentUserData, 'petpilot-browser-downloads.json');
+    if (fs.existsSync(legacyDownloads) && !fs.existsSync(currentDownloads)) {
+      fs.mkdirSync(currentUserData, { recursive: true });
+      fs.copyFileSync(legacyDownloads, currentDownloads);
+    }
+  } catch {}
+}
+
+migrateLegacyUserDataIfNeeded();
+
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
   app.quit();
