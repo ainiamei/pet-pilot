@@ -59,6 +59,12 @@ function orchestrate(browser, rounds, options = {}) {
   const orchestrator = new AgentOrchestrator(dependencies);
   let current = 0;
   orchestrator.modelRouter.streamChatWithTools = async (_config, messages, tools, onDelta) => {
+    if (tools.length === 1 && tools[0].function.name === 'report_browser_evidence') {
+      const input = JSON.parse(messages.at(-1).content);
+      const proposal = await options.browserReview?.(input, tools);
+      return { content: '', usage, toolCalls: proposal ? [{ id: 'test-review', name: proposal.name || 'report_browser_evidence',
+        argumentsJson: JSON.stringify(proposal) }] : [] };
+    }
     const next = rounds[current++];
     if (next === undefined) throw new Error('Unexpected model request at round ' + current);
     const reply = typeof next === 'function' ? await next(messages, tools) : next;
@@ -1300,8 +1306,94 @@ test('16. external browser checks reject URL prefixes and hidden receipts', asyn
   } finally { external.destroy(); }
 });
 
+test('16. read-only browser review checks exact live table evidence and rejects a partial identifier', async ({ browser, origin }) => {
+  const navigate = [['browser_control', { action: 'navigate', url: origin + '/evidence-table' }]];
+  const makeReview = (answer) => ({ lines }, tools) => {
+    assert.deepEqual(tools.map((tool) => tool.function.name), ['report_browser_evidence']);
+    assert.ok(!lines.some(({ text }) => text.includes('HIDDEN')));
+    const row = lines.find(({ text }) => text === '海棠 K-507');
+    assert.ok(row);
+    return { index: row.index, answer };
+  };
+  const goal = '读取海棠的编号并告诉我。';
+  const correct = orchestrate(browser, [navigate, checks({ type: 'page_text', expected: '海棠的编号是 K-507。' }), '海棠的编号是 K-507。'],
+    { browserReview: makeReview('K-507') });
+  assert.equal(status(await correct.run('computer_use', goal)), 'completed');
+
+  const truncated = orchestrate(browser, [navigate, checks({ type: 'page_text', expected: '海棠的编号是 K-50。' }), '海棠的编号是 K-50。'],
+    { browserReview: makeReview('K-50') });
+  assert.equal(status(await truncated.run('computer_use', goal)), 'needs_verification');
+});
+
+test('16. popup evidence is tied to its opener and must still exist after review', async ({ browser, origin }) => {
+  const navigate = [['browser_control', { action: 'navigate', url: origin + '/evidence-popup' }]];
+  const click = [['browser_control', { action: 'click_ref', label: '打开详情' }]];
+  const response = '工作区编号是 W-671。';
+  const goal = '打开详情弹窗，告诉我工作区编号。';
+  const choose = ({ lines }) => ({ index: lines.find(({ text }) => text.includes('W-671')).index, answer: '工作区编号 W-671' });
+  const good = orchestrate(browser, [navigate, click, response], { browserReview: choose });
+  assert.equal(status(await good.run('computer_use', goal)), 'completed');
+  browser.closeTab(browser.getState().activeTabId);
+
+  const changed = orchestrate(browser, [navigate, click, response], { browserReview: async (input) => {
+    const tab = browser.getState().tabs.find((item) => item.id === browser.getState().activeTabId);
+    browser.switchTab(tab.openerId);
+    return choose(input);
+  } });
+  assert.equal(status(await changed.run('computer_use', goal)), 'needs_verification');
+});
+
+test('16. only an actual new positive receipt can verify a submission and review cannot repeat it', async ({ browser, origin }) => {
+  for (const scenario of ['new', 'preexisting', 'failure', 'malformed-proposal']) {
+    const navigate = [['browser_control', { action: 'navigate', url: origin + '/evidence-submit?scenario=' + scenario }]];
+    const click = [['browser_control', { action: 'click_ref', label: '提交表单' }]];
+    let reviews = 0;
+    const run = orchestrate(browser, [navigate, click, '回执编号 R-304。'], { browserReview: ({ lines }) => {
+      reviews++;
+      return { index: lines[0].index, answer: 'R-304',
+        name: scenario === 'malformed-proposal' ? 'browser_control' : undefined, action: 'click_ref', label: '提交表单' };
+    } });
+    const result = await run.run('computer_use', '提交表单一次并告诉我回执编号。');
+    assert.equal(status(result), scenario === 'new' ? 'completed' : 'needs_verification', scenario);
+    assert.equal(reviews, ['new', 'malformed-proposal'].includes(scenario) ? 1 : 0, scenario);
+    const view = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL() === origin + '/evidence-submit?scenario=' + scenario).webContents;
+    assert.equal(await view.executeJavaScript('window.submitCount'), 1);
+  }
+});
+
+test('16. a receipt already visible before dispatch cannot pass even when registered afterwards', async ({ browser, origin }) => {
+  const url = origin + '/evidence-submit?scenario=preexisting';
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'navigate', url }]],
+    [['browser_control', { action: 'click_ref', label: '提交表单' }]],
+    checks({ type: 'page_text', expected: 'R-304' }),
+    '回执编号 R-304。'
+  ]);
+  assert.equal(status(await run.run('computer_use', '提交表单一次并告诉我回执编号。')), 'needs_verification');
+});
+
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (request.url === '/evidence-table') {
+    response.end('<table><tr><td>海棠</td><td>K-507</td></tr><tr><td>海蓝</td><td>K-509</td></tr></table><p style="opacity:0">HIDDEN</p>');
+    return;
+  }
+  if (request.url === '/evidence-popup') {
+    response.end('<button onclick="window.open(\'/evidence-popup-child\')">打开详情</button>');
+    return;
+  }
+  if (request.url === '/evidence-popup-child') {
+    response.end('<p>工作区编号 W-671</p>');
+    return;
+  }
+  if (request.url?.startsWith('/evidence-submit?')) {
+    const scenario = new URL(request.url, 'http://fixture').searchParams.get('scenario');
+    const receipt = '提交成功 · 回执 R-304';
+    const initial = scenario === 'preexisting' ? receipt : '等待提交';
+    const final = scenario === 'failure' ? '<p>提交失败，记录无效</p><p>' + receipt + '</p>' : '<p>' + receipt + '</p>';
+    response.end(`<form><button>提交表单</button></form><div id="receipt"><p>${initial}</p></div><script>window.submitCount=0; document.querySelector('form').onsubmit=e=>{e.preventDefault();window.submitCount++;document.querySelector('#receipt').innerHTML=${JSON.stringify(final)};};</script>`);
+    return;
+  }
   if (request.url === '/batch-fields') {
     response.end('<select aria-label="频率"><option value="daily">每天</option><option value="weekly">每周</option></select><textarea aria-label="内部备注"></textarea>');
     return;

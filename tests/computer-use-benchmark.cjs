@@ -97,7 +97,23 @@ const scenarios = [
 const browserActions = new Set(['navigate', 'snapshot', 'resolve_ref', 'click_ref', 'fill_ref', 'select_ref',
   'wait_for_text', 'list_tabs', 'switch_tab', 'list_downloads', 'wait_for_download']);
 const tools = new Set(['browser_control', 'read_file', 'write_file', 'table_aggregate', 'set_task_checks', 'update_plan']);
-const showMode = (id) => scenarios.filter((scenario, index) => !id || id.split(',').includes(String(index + 1)));
+const indexedScenarios = scenarios.map((scenario, index) => ({ ...scenario, caseId: index + 1 }));
+const unfinished = (row) => !row.passed || !['completed', 'answered'].includes(row.reportedStatus);
+function selectCases(explicit, replayFile) {
+  if (explicit && replayFile) throw new Error('Select cases or replay a report, not both.');
+  if (replayFile) {
+    const previous = JSON.parse(fs.readFileSync(replayFile, 'utf8'));
+    if (previous.model !== model || (previous.timeoutMs !== undefined && previous.timeoutMs !== limit) || !Array.isArray(previous.tasks)) {
+      throw new Error('Replay requires a report with the same model and task deadline.');
+    }
+    const regressions = previous.tasks.filter(unfinished);
+    const selected = indexedScenarios.filter((scenario) => regressions.some((row) =>
+      row.task === scenario.name && (row.caseId === undefined || row.caseId === scenario.caseId)));
+    if (selected.length !== regressions.length) throw new Error('Replay report contains unknown or duplicate benchmark cases.');
+    return selected;
+  }
+  return indexedScenarios.filter((scenario) => !explicit || explicit.split(',').includes(String(scenario.caseId)));
+}
 const server = createServer(render);
 
 async function runScenario(scenario, browser, origin) {
@@ -117,6 +133,8 @@ async function runScenario(scenario, browser, origin) {
   const original = orchestrator.modelRouter.streamChatWithTools.bind(orchestrator.modelRouter);
   const deadline = AbortSignal.timeout(limit);
   let turns = 0;
+  let evidenceReviews = 0;
+  const reviewTrace = [];
   let rejectedCall;
   const reject = (reason, call, args) => {
     rejectedCall = { reason, tool: call.name, action: args?.action };
@@ -124,14 +142,22 @@ async function runScenario(scenario, browser, origin) {
   };
   orchestrator.modelRouter.streamChatWithTools = async (cfg, messages, specs, onDelta, signal, overrideModel, options) => {
     if (++turns > 16) throw new Error('benchmark_turn_limit');
-    const subset = specs.filter((tool) => tools.has(tool.function.name)).map((tool) => {
+    const reviewing = specs.length === 1 && specs[0].function.name === 'report_browser_evidence';
+    if (reviewing) evidenceReviews++;
+    const subset = (reviewing ? specs : specs.filter((tool) => tools.has(tool.function.name))).map((tool) => {
       if (tool.function.name !== 'browser_control') return tool;
       const parameters = tool.function.parameters;
       return { ...tool, function: { ...tool.function, parameters: { ...parameters, properties: { ...parameters.properties,
         action: { ...parameters.properties.action, enum: [...browserActions] } } } } };
     });
     const out = await original(cfg, messages, subset, onDelta, AbortSignal.any([deadline, signal].filter(Boolean)), overrideModel, options);
+    if (reviewing) reviewTrace.push({ calls: out.toolCalls.map(({ name, argumentsJson }) => ({ name, argumentsJson })),
+      reply: out.content.slice(0, 200) });
     for (const call of out.toolCalls) {
+      if (reviewing) {
+        if (call.name !== 'report_browser_evidence') reject('benchmark_invalid_evidence_tool', call);
+        continue;
+      }
       if (!tools.has(call.name)) reject('benchmark_disallowed_tool', call);
       const args = JSON.parse(call.argumentsJson || '{}');
       if (call.name === 'browser_control') {
@@ -166,16 +192,22 @@ async function runScenario(scenario, browser, origin) {
   const evidence = await scenario.judge({ id, reply, page, workspace, browser: {
     listDownloads: () => browser.listDownloads().filter((item) => !knownDownloads.has(item.id))
   } });
-  return { task: scenario.name, passed: Object.values(evidence).every(Boolean), evidence, reportedStatus: reply?.runStatus,
+  return { caseId: scenario.caseId, task: scenario.name, passed: Object.values(evidence).every(Boolean), evidence, reportedStatus: reply?.runStatus,
     assisted: Boolean(reply?.assistedExecution), timedOut: deadline.aborted, rejectedCall,
     failure: reply?.runStatus === 'failed' ? reply.content?.match(/执行中断：([^\n]+)/)?.[1] : undefined,
     trace: (reply?.toolCalls ?? []).map((call) => ({ tool: call.name, action: call.args?.action, status: call.status,
       detail: call.status === 'error' ? call.result?.split('\n')[0].slice(0, 160) : undefined,
       checks: call.name === 'set_task_checks' ? call.args?.checks : undefined })),
-    turns, durationMs: Date.now() - start, tokens: reply?.usage?.totalTokens ?? 0 };
+    turns, evidenceReviews, reviewTrace, durationMs: Date.now() - start, tokens: reply?.usage?.totalTokens ?? 0 };
 }
 
 app.whenReady().then(async () => {
+  const replayFile = process.env.PETPILOT_BENCH_REPLAY;
+  const selected = selectCases(process.env.PETPILOT_BENCH_CASES, replayFile);
+  if (!selected.length) {
+    if (!replayFile) throw new Error('No benchmark cases selected.');
+    return finish([]);
+  }
   const modelResponse = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout(3000) });
   const installed = (await modelResponse.json()).models || [];
   if (!installed.some((entry) => entry.name === model)) throw new Error('Ollama model is not installed locally: ' + model);
@@ -183,7 +215,7 @@ app.whenReady().then(async () => {
   const origin = 'http://127.0.0.1:' + server.address().port;
   const browser = new SemanticBrowserEngine();
   const rows = [];
-  for (const scenario of showMode(process.env.PETPILOT_BENCH_CASES)) {
+  for (const scenario of selected) {
     const result = await runScenario(scenario, browser, origin);
     rows.push(result);
     console.log(JSON.stringify(result));
@@ -191,13 +223,18 @@ app.whenReady().then(async () => {
   }
   browser.destroy();
   server.close();
+  finish(rows);
+}).catch((error) => { console.error(error); app.exit(1); });
+
+function finish(rows) {
   const tests = rows.flatMap((row) => Object.values(row.evidence));
-  const summary = { model, attempts: rows.length, completed: rows.filter((row) => row.passed).length,
+  const summary = { model, timeoutMs: limit, attempts: rows.length, completed: rows.filter((row) => row.passed).length,
     criteriaPassed: tests.filter(Boolean).length, criteriaTotal: tests.length,
     falseCompletions: rows.filter((row) => row.reportedStatus === 'completed' && !row.passed).length,
     successfulButUnverified: rows.filter((row) => row.passed && !['completed', 'answered'].includes(row.reportedStatus)).length,
+    regressionCases: rows.filter(unfinished).map((row) => row.caseId),
     tasks: rows };
   console.log(JSON.stringify(summary));
   if (reportFile) fs.writeFileSync(reportFile, JSON.stringify(summary, null, 2));
-  app.exit(0);
-}).catch((error) => { console.error(error); app.exit(1); });
+  app.exit(process.env.PETPILOT_BENCH_STRICT === '1' && summary.regressionCases.length ? 1 : 0);
+}

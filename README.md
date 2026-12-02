@@ -50,6 +50,8 @@
 
 `npm run benchmark:computer-use` 用本机 Ollama 和独立的 Electron 用户目录运行浏览器任务。它会检查表格答案、目标字段、提交次数、弹窗和交付文件。可用 `PETPILOT_BENCH_MODEL` 换本机模型，`PETPILOT_BENCH_CASES` 选择逗号分隔的用例号，`PETPILOT_BENCH_TIMEOUT_MS` 设置每项时限，`PETPILOT_BENCH_REPORT` 保存 JSON。报告分别统计完整任务、子项通过数和误判完成，适合在同一模型和硬件上复测。
 
+将上一轮 JSON 的路径传给 `PETPILOT_BENCH_REPLAY`，即可在同一模型和时限下复跑失败或未被产品确认的用例。`PETPILOT_BENCH_STRICT=1` 会在仍有此类用例时返回失败退出码。报告会保留用例编号和只读复核记录。
+
 ## ⌨️ 全局快捷键
 
 | 快捷键 (macOS / Windows) | 功能说明 |

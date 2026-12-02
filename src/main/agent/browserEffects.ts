@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { SemanticBrowserEngine } from '../drivers/browserEngine';
+import type { BrowserEvidencePage, SemanticBrowserEngine } from '../drivers/browserEngine';
 import type { BrowserCheck, BrowserEffectRecord, BrowserProfile } from '../../shared/types';
+import { newSubmissionReceipts, sameEvidenceTarget, type EvidenceTarget } from './browserEvidenceReview';
 
 export const BROWSER_EFFECT_LABEL = /提交|确认发送|发送|发布|立即支付|上传|删除|转账|确认订单|儲存|上傳|發送|\b(send|submit|publish|upload|pay|delete|place order)\b/i;
 export const BROWSER_ENTER = /(?:^|\+)(?:enter|return)$/i;
@@ -30,6 +31,8 @@ export async function inspectBrowserEffect(args: Record<string, unknown>, browse
 }
 
 export class BrowserEffectJournal {
+  private observedSubmission?: { key: string; before: BrowserEvidencePage; after: EvidenceTarget };
+
   constructor(private records: BrowserEffectRecord[], private save: () => void) {}
 
   repeated(key: string) {
@@ -47,6 +50,33 @@ export class BrowserEffectJournal {
     const record = this.records.find((entry) => entry.key === key);
     if (!record?.receipt || record.receipt.confirmed) return;
     record.receipt.confirmed = true;
+    this.save();
+  }
+
+  observeSubmission(key: string, before: BrowserEvidencePage, after: EvidenceTarget) {
+    if (before.tabId !== after.tabId || new URL(before.url).origin !== new URL(after.url).origin) return;
+    this.observedSubmission = { key, before, after };
+  }
+
+  reviewableReceipt(page: BrowserEvidencePage) {
+    const observed = this.observedSubmission;
+    const record = this.records.length === 1 ? this.records[0] : undefined;
+    if (!observed || record?.key !== observed.key || record.receipt || !sameEvidenceTarget(observed.after, page)) return;
+    const lines = newSubmissionReceipts(observed.before, page);
+    if (lines.length) return { key: record.key, lines };
+  }
+
+  predatesSubmission(check: BrowserCheck, tabId: string | undefined) {
+    const observed = this.observedSubmission;
+    if (check.type !== 'page_text' || !observed || observed.after.tabId !== tabId || observed.after.url !== check.url) return false;
+    const expected = check.expected.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    return Boolean(expected && observed.before.lines.join(' ').includes(expected));
+  }
+
+  recordReviewedReceipt(key: string, url: string, line: string) {
+    const record = this.records.find((entry) => entry.key === key);
+    if (!record || record.receipt) return;
+    record.receipt = { check: { type: 'page_text', url, expected: line }, confirmed: true };
     this.save();
   }
 

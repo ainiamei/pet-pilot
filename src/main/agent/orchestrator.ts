@@ -27,6 +27,7 @@ import { matchRelevantAppSkills } from './appSkills';
 import { ModelRouter } from './modelRouter';
 import { actionPreview } from './actionApproval';
 import { BrowserEffectJournal, inspectBrowserEffect } from './browserEffects';
+import { reviewBrowserEvidence, sameEvidenceTarget, type EvidenceTarget } from './browserEvidenceReview';
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
 import { runDeepResearch } from '../research/deepResearch';
 import { WorkflowRuntime } from './workflowRuntime';
@@ -565,6 +566,9 @@ export class AgentOrchestrator {
         }
       };
       const browserProgress = new BrowserProgress();
+      let browserEvidenceTarget: EvidenceTarget | undefined;
+      const observedPopups = new Set<string>();
+      const observedSubmissions = new Set<string>();
       const visualState: VisualActionState = {};
       const desktopState: DesktopActionState = { nextOcrRef: 1, nextAxRef: 1 };
       const baseTools =
@@ -745,6 +749,7 @@ ${message.attachmentDescription}` : '';
       apiMessages.push(...await buildConversation(canSeeImages));
 
       let checkedPrematureFinish = false;
+      let browserReviewUsed = false;
       for (let round = 1; round <= MAX_AGENT_ROUNDS; round++) {
         if (abortController.signal.aborted) break;
 
@@ -793,17 +798,8 @@ ${message.attachmentDescription}` : '';
         if (streamRes.toolCalls.length === 0) {
           const observedBrowser = assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' && call.status === 'done' &&
             ['navigate', 'snapshot', 'wait_for_text', 'wait_for'].includes(String(call.args?.action)));
-          const requestedMutation = assistantMsg.toolCalls?.some((call) => changesExternalState(call.name, call.args ?? {}));
-          if (mode === 'computer_use' && observedBrowser && !actionAttempted && !requestedMutation && !taskChecks.length &&
-              !checkedPrematureFinish && round < MAX_AGENT_ROUNDS) {
-            checkedPrematureFinish = true;
-            if (streamRes.content) apiMessages.push({ role: 'assistant', content: streamRes.content });
-            assistantMsg.content = assistantMsg.content.slice(0, draftStart);
-            apiMessages.push({ role: 'user', content: '[执行器验收反馈] 这一轮只观察了网页，没有登记验收条件。请重新对照用户原任务。若用户要求改动或交付，继续执行还没做的动作。若只需获取网页信息，请按真实观察登记 page_text 验收。无法完成时如实说明。' });
-            this.onSessionUpdate(session);
-            continue;
-          }
-          const verify = mode === 'computer_use' || actionAttempted || requestedMutation || taskChecks.length > 0 ||
+          const mutations = (assistantMsg.toolCalls ?? []).filter((call) => changesExternalState(call.name, call.args ?? {}));
+          const verify = mode === 'computer_use' || actionAttempted || mutations.length > 0 || taskChecks.length > 0 ||
             Boolean(checkpoint.fileOutputs?.length) ||
             Boolean(session.plan?.some((step) => step.status !== 'done')) || workflowVerification !== undefined;
           const checks = checkpoint.canVerifyBrowserFields && !checkpoint.unverifiedBrowserFields?.length
@@ -816,9 +812,61 @@ ${message.attachmentDescription}` : '';
           }
           const results = verify ? await verifyTaskChecks(checks, this.browserEngine, this.osDriver, pinnedProfile) : [];
           if (abortController.signal.aborted) break;
+          const receipts = await browserEffects.verifyReceipts(this.browserEngine, pinnedProfile);
+          const finalTab = this.browserEngine.getActionTabId();
+          const visibleChecks = checks.flatMap((check, index) => results[index] && check.type === 'page_text' ? [{ check, index }] : []);
+          if (!receipts.some(Boolean) && visibleChecks.length && visibleChecks.every(({ check }) =>
+            browserEffects.predatesSubmission(check, finalTab))) {
+            for (const { index } of visibleChecks) results[index] = false;
+          }
           if (workflowVerification !== undefined) results.push(workflowVerification);
-          results.push(...agendaResults, ...await browserEffects.verifyReceipts(this.browserEngine, pinnedProfile));
+          results.push(...agendaResults, ...receipts);
           if (abortController.signal.aborted) break;
+          const browserOnly = assistantMsg.toolCalls?.every((call) => ['browser_control', 'set_task_checks', 'update_plan'].includes(call.name));
+          const fallbackAllowed = verify && !browserReviewUsed && browserEvidenceTarget && browserOnly &&
+            !results.some(Boolean) && !session.plan?.some((step) => step.status !== 'done') &&
+            !resume && this.browserEngine.getState().profile === pinnedProfile;
+          if (fallbackAllowed && browserEvidenceTarget) {
+            const page = await this.browserEngine.readEvidencePage();
+            if (page && sameEvidenceTarget(browserEvidenceTarget, page)) {
+              const receipt = !checks.length && mutations.some((call) => observedSubmissions.has(call.id)) &&
+                mutations.every((call) => observedSubmissions.has(call.id) || (call.status === 'done' &&
+                  call.name === 'browser_control' && (call.args?.action === 'select_ref' ||
+                    (call.args?.action === 'fill_ref' && call.args.pressEnter !== true))))
+                ? browserEffects.reviewableReceipt(page) : undefined;
+              const readOnly = !checkpoint.browserEffects?.length && (observedBrowser || observedPopups.size > 0) &&
+                mutations.every((call) => observedPopups.has(call.id)) && checks.length <= 1 &&
+                checks.every((check) => check.type === 'page_text' && check.url === page.url);
+              if (receipt || readOnly) {
+                browserReviewUsed = true;
+                this.onPresenceChange({ phase: 'browsing', statusText: '正在只读复核网页结果…', sessionId: session.id });
+                const review = await reviewBrowserEvidence(this.modelRouter, settings.ai, original.content, streamRes.content,
+                  receipt?.lines ?? page.lines, receipt ? 'receipt' : 'answer', abortController.signal).catch(() => undefined);
+                if (review) {
+                  assistantMsg.usage = accumulateUsage(assistantMsg.usage, review.usage);
+                  session.tokenStats = accumulateUsage(session.tokenStats, review.usage);
+                }
+                if (abortController.signal.aborted) break;
+                const live = review?.line && this.browserEngine.getState().profile === pinnedProfile
+                  ? await this.browserEngine.readEvidencePage() : undefined;
+                if (review?.line && live && sameEvidenceTarget(page, live) && live.lines.includes(review.line) &&
+                    (!receipt || browserEffects.reviewableReceipt(live)?.lines.includes(review.line))) {
+                  if (receipt) browserEffects.recordReviewedReceipt(receipt.key, live.url, review.line);
+                  results.splice(0, results.length, true);
+                }
+              }
+            }
+          }
+          if (abortController.signal.aborted) break;
+          if (mode === 'computer_use' && !results.length && observedBrowser && !actionAttempted && !mutations.length &&
+              !taskChecks.length && !checkedPrematureFinish && round < MAX_AGENT_ROUNDS) {
+            checkedPrematureFinish = true;
+            if (streamRes.content) apiMessages.push({ role: 'assistant', content: streamRes.content });
+            assistantMsg.content = assistantMsg.content.slice(0, draftStart);
+            apiMessages.push({ role: 'user', content: '[执行器验收反馈] 这一轮只观察了网页，没有登记验收条件。请重新对照用户原任务。若用户要求改动或交付，继续执行还没做的动作。若只需获取网页信息，请按真实观察登记 page_text 验收。无法完成时如实说明。' });
+            this.onSessionUpdate(session);
+            continue;
+          }
           const passed = results.filter(Boolean).length;
           const status = !verify ? 'answered' : !passed ? 'needs_verification' :
             passed === results.length ? 'completed' : 'partially_completed';
@@ -1190,6 +1238,11 @@ ${message.attachmentDescription}` : '';
               if (isResumeObservation(tc.name, parsedArgs) && out.outcome !== 'blocked') mustObserve = false;
               callEntry.screenshotDataUrl = out.screenshotDataUrl;
               callEntry.targetPoint = out.targetPoint;
+              if (tc.name === 'browser_control' && out.browserEvidenceTarget && out.outcome !== 'blocked') {
+                browserEvidenceTarget = out.browserEvidenceTarget;
+                if (out.observedPopup) observedPopups.add(callEntry.id);
+                if (out.observedSubmission) observedSubmissions.add(callEntry.id);
+              }
 
               if (browserField && checkpoint.canVerifyBrowserFields) {
                 const evidence = out.browserVerification;

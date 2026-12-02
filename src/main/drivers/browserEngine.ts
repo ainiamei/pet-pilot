@@ -19,6 +19,13 @@ export interface BrowserSemanticSnapshot {
   mode?: 'builtin' | 'external_cdp';
 }
 
+export interface BrowserEvidencePage {
+  tabId: string;
+  url: string;
+  lines: string[];
+  complete: boolean;
+}
+
 interface BrowserTab {
   id: string;
   window: BrowserWindow;
@@ -1089,6 +1096,46 @@ export class SemanticBrowserEngine {
     await this.loadPage(url);
     await this.waitForPageSettle(950);
     return this.snapshot();
+  }
+
+  async readEvidencePage(): Promise<BrowserEvidencePage | undefined> {
+    if (this.isUsingExternalCdp() || !this.activeTabId || !this.win || this.win.isDestroyed()) return;
+    const tabId = this.activeTabId;
+    const contents = this.win.webContents;
+    const url = contents.getURL();
+    if (!/^https?:\/\//.test(url) || contents.isLoadingMainFrame()) return;
+    const frame = contents.mainFrame;
+    const result = await contents.executeJavaScriptInIsolatedWorld(1002, [{ code: `
+      (() => {
+        const lines = [];
+        const roots = [document.body];
+        const visible = (el) => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+        let remaining = 16000;
+        for (const root of roots) {
+          if (!root) continue;
+          for (const el of root.querySelectorAll('*')) if (el.shadowRoot && visible(el)) roots.push(el.shadowRoot);
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          let node, previous, parts = [];
+          while ((node = walker.nextNode())) {
+            const el = node.parentElement;
+            if (!el || el.closest('script,style,noscript,template,textarea,select') || !visible(el)) continue;
+            const text = node.textContent.normalize('NFKC').replace(/\\s+/g, ' ').trim();
+            if (!text) continue;
+            remaining -= text.length + 1;
+            if (remaining < 0) return { lines, complete: false };
+            const block = el.closest('tr,p,li,h1,h2,h3,h4,h5,h6,pre,[role="status"],[role="alert"],div') || root;
+            if (block !== previous && parts.length) { lines.push(parts.join(' ')); parts = []; }
+            previous = block;
+            parts.push(text);
+          }
+          if (parts.length) lines.push(parts.join(' '));
+        }
+        return { lines, complete: !document.querySelector('iframe,frame') };
+      })()
+    ` }]).catch(() => undefined) as Pick<BrowserEvidencePage, 'lines' | 'complete'> | undefined;
+    if (!result || this.isUsingExternalCdp() || this.activeTabId !== tabId || contents.isDestroyed() ||
+        contents.getURL() !== url || contents.mainFrame !== frame || contents.isLoadingMainFrame()) return;
+    return { tabId, url, ...result };
   }
 
   async verifyCheck(check: BrowserCheck): Promise<boolean> {

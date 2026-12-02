@@ -30,6 +30,7 @@ import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
 import { handleVisualFallback, sameDesktopWindow, type VisualActionState } from './visualControl';
 
 import { inspectBrowserEffect, type BrowserEffectJournal } from '../browserEffects';
+import type { EvidenceTarget } from '../browserEvidenceReview';
 import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
 import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -93,6 +94,9 @@ export interface ToolExecutionOutput {
   text: string;
   outcome?: 'ok' | 'blocked';
   browserVerification?: BrowserCheck;
+  browserEvidenceTarget?: EvidenceTarget;
+  observedPopup?: boolean;
+  observedSubmission?: boolean;
   data?: unknown;
   screenshotDataUrl?: string;
   targetPoint?: { x: number; y: number; w: number; h: number };
@@ -1357,6 +1361,7 @@ async function handleBrowserControl(
   const repeat = key ? ctx.browserProgress?.reason(key) : undefined;
   const effect = ctx.browserEffects ? await inspectBrowserEffect(args, ctx.browserEngine) : undefined;
   const receipt = typeof args.receipt === 'object' && args.receipt ? args.receipt as Record<string, unknown> : undefined;
+  const beforeClick = action === 'click_ref' && !effect ? ctx.browserEngine.getState() : undefined;
   let receiptCheck: { type: 'page_text'; url: string; expected: string } | undefined;
   if (receipt && effect) {
     if (typeof receipt.text !== 'string' || !receipt.text.trim() || receipt.text.length > 800) {
@@ -1375,6 +1380,8 @@ async function handleBrowserControl(
     ctx.signal.throwIfAborted();
     if (effect) ctx.browserEffects!.reserve(effect.key, effect.kind, receiptCheck);
   };
+  const beforeSubmission = effect?.kind === 'submit' && !receiptCheck && !repeat
+    ? await ctx.browserEngine.readEvidencePage() : undefined;
 
   if (action === 'navigate') {
     snap = await ctx.browserEngine.navigate(String(args.url || ''));
@@ -1439,6 +1446,16 @@ async function handleBrowserControl(
     semanticDump: snap.elementsText.slice(0, 1200)
   });
 
+  const state = ctx.browserEngine.getState();
+  const target = snap.mode === 'builtin' && !snap.refreshing && state.activeTabId && state.url === snap.url && !state.loading
+    ? { tabId: state.activeTabId, url: snap.url } : undefined;
+  const observedSubmission = Boolean(target && beforeSubmission && effect && outcome === 'dispatched' && beforeSubmission.url === effect.url);
+  if (observedSubmission && effect && beforeSubmission && target) {
+    ctx.browserEffects?.observeSubmission(effect.key, beforeSubmission, target);
+  }
+  const observedPopup = Boolean(target && beforeClick?.activeTabId && outcome === 'dispatched' &&
+    !beforeClick.tabs?.some((tab) => tab.id === target.tabId) &&
+    state.tabs?.some((tab) => tab.id === target.tabId && tab.openerId === beforeClick.activeTabId));
   return {
     data: { url: snap.url, title: snap.title, textExcerpt: snap.textExcerpt,
       tabId: ctx.browserEngine.getState().activeTabId, download: openedDownload },
@@ -1453,6 +1470,9 @@ async function handleBrowserControl(
       `【可交互 DOM 元素树 (@b 编号)】:\n${snap.elementsText || '(无可见按钮或输入框)'}`
     ].join('\n\n'),
     browserVerification,
+    browserEvidenceTarget: target,
+    observedPopup,
+    observedSubmission,
     outcome: outcome === 'blocked' || outcome === 'unknown' ? 'blocked' : 'ok'
   };
 }
