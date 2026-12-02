@@ -2,7 +2,7 @@ import { BrowserWindow } from 'electron';
 import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { marked } from 'marked';
+import { Marked, Renderer } from 'marked';
 
 function escapeXml(s: string): string {
   return s
@@ -153,8 +153,13 @@ function buildPureOpenXmlDocx(markdown: string, title: string): Buffer {
   ]);
 }
 
+const printRenderer = new Renderer();
+printRenderer.html = ({ text }) => escapeXml(text);
+printRenderer.image = ({ text }) => escapeXml(text);
+const printMarkdown = new Marked({ renderer: printRenderer });
+
 function buildStyledPrintHtml(markdown: string, title: string): string {
-  const bodyHtml = marked.parse(markdown, { gfm: true, breaks: true, async: false }) as string;
+  const bodyHtml = printMarkdown.parse(markdown, { gfm: true, breaks: true, async: false }) as string;
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -231,6 +236,10 @@ function extractCsvFromMarkdown(markdown: string): string {
   return `\uFEFF${csvBody}`;
 }
 
+export function isDocumentFormat(value: unknown): value is 'docx' | 'pdf' | 'csv' {
+  return value === 'docx' || value === 'pdf' || value === 'csv';
+}
+
 export async function exportMarkdownDocument(params: {
   markdown: string;
   title: string;
@@ -238,9 +247,8 @@ export async function exportMarkdownDocument(params: {
   outputPath: string;
 }): Promise<{ ok: boolean; filePath: string; error?: string }> {
   const outPath = path.resolve(params.outputPath);
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-
   try {
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
     if (params.format === 'csv') {
       const csv = extractCsvFromMarkdown(params.markdown);
       fs.writeFileSync(outPath, csv, 'utf-8');
@@ -263,6 +271,7 @@ export async function exportMarkdownDocument(params: {
           ]);
           proc.on('close', (code) => resolve(code === 0 && fs.existsSync(outPath)));
           proc.on('error', () => resolve(false));
+          proc.stdin.on('error', () => resolve(false));
           proc.stdin.write(html);
           proc.stdin.end();
         });
@@ -279,7 +288,7 @@ export async function exportMarkdownDocument(params: {
       width: 860,
       height: 1100,
       show: false,
-      webPreferences: { sandbox: true }
+      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, javascript: false }
     });
     try {
       await pdfWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);

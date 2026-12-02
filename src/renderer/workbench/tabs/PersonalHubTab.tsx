@@ -28,7 +28,7 @@ const PersonalHubTab: React.FC<{
     <div className="page-scroll">
       <div className="panel-card">
         <h3>📋 个人智能待办清单与到点闹钟提醒 (Smart Todos)</h3>
-        <p style={{ color: '#94a3b8', fontSize: 12, marginBottom: 10 }}>
+        <p style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 10 }}>
           直接在此添加，或在对话中对灵爪说“提醒我 20 分钟后开会 / 把写周报加入待办”；到点时桌面宠物会在右下角翻跟头并弹窗提醒你！
         </p>
         <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
@@ -129,7 +129,7 @@ const PersonalHubTab: React.FC<{
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
           <div>
             <h3 style={{ margin: 0 }}>📎 剪贴板历史百宝箱 (Clipboard History Vault)</h3>
-            <div style={{ color: '#94a3b8', fontSize: 12, marginTop: 3 }}>
+            <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 3 }}>
               自动静默收纳最近复制过的 25 条文本/代码片段（复制报错或 JSON 时桌面宠物头顶会自动亮起 💡 灵光灯泡提示）。
             </div>
           </div>
@@ -356,7 +356,7 @@ const PersonalHubTab: React.FC<{
                 <span style={{ marginLeft: 8, fontSize: 11.5, color: '#38bdf8' }}>
                   每 {auto.intervalMinutes} 分钟
                 </span>
-                <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2 }}>指令：{auto.prompt}</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>指令：{auto.prompt}</div>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button

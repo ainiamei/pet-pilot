@@ -7,6 +7,7 @@ import { AIModelConfig, SubAgentWorkerStatus } from '../../shared/types';
 import { PluginManager } from '../plugins/pluginManager';
 import { LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import { ModelRouter } from './modelRouter';
+import { evaluateToolSafety } from './safetyGuard';
 import { BUILTIN_TOOL_SPECS, executeBuiltinTool, ToolExecutionContext } from './tools/builtinTools';
 
 const execFileAsync = promisify(execFile);
@@ -154,7 +155,16 @@ export class SubAgentSwarmRunner {
               onProgress([...workers]);
 
               let toolResultText = '';
-              if (this.pluginManager.isDynamicPluginTool(tc.name)) {
+              const safety = await evaluateToolSafety(
+                tc.name,
+                pArgs,
+                workerCwd,
+                Boolean(aiConfig.requireApprovalForSensitive),
+                { currentCwd: workerCwd, osDriver: baseCtx.osDriver, somAnnotator: baseCtx.somAnnotator }
+              );
+              if (safety.requiresApproval) {
+                toolResultText = `安全护栏已拦截子智能体敏感操作（${safety.title}: ${safety.detail}）。请交由主控 Agent 请求用户审批。`;
+              } else if (this.pluginManager.isDynamicPluginTool(tc.name)) {
                 toolResultText = await this.pluginManager.executeDynamicTool(
                   tc.name,
                   pArgs,

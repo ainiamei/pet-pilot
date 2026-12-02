@@ -6,6 +6,7 @@ out/
 dist/
 release/
 resources/bin/mac-driver
+/main
 
 # OS & Editor Artifacts
 .DS_Store

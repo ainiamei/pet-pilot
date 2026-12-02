@@ -78,7 +78,6 @@ export class AppStore {
           keySyncEnabled: raw.keySyncEnabled !== false,
           voiceSpeakEnabled: false,
           selectionCompanionEnabled: true,
-          proactiveHintsEnabled: true,
           customCharacters: Array.isArray(raw.customCharacters) ? raw.customCharacters : []
         }
       };
@@ -92,6 +91,7 @@ export class AppStore {
     const imported = this.tryImportLegacyDesktopPetConfig();
 
     const defaults: AppSettings = {
+      workbenchTheme: 'dark',
       workspaceDir: defaultWorkspace,
       ai: imported.ai || {
         provider: 'openai',
@@ -115,7 +115,6 @@ export class AppStore {
         keySyncEnabled: true,
         voiceSpeakEnabled: false,
         selectionCompanionEnabled: true,
-        proactiveHintsEnabled: true,
         customCharacters: []
       },
       customSkills: [],
@@ -127,8 +126,7 @@ export class AppStore {
 
     if (fs.existsSync(this.settingsPath)) {
       try {
-        const rawText = fs.readFileSync(this.settingsPath, 'utf-8');
-        const parsed = JSON.parse(rawText);
+        const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf-8'));
         const rawApiKey = String(parsed.ai?.apiKey || '');
         const wasPlaintext = Boolean(rawApiKey && !rawApiKey.startsWith(KEYCHAIN_PREFIX));
 
@@ -146,22 +144,15 @@ export class AppStore {
         this.settings = {
           ...defaults,
           ...parsed,
-          ai: {
-            ...defaults.ai,
-            ...(parsed.ai || {}),
-            apiKey: decryptSecretValue(rawApiKey)
-          },
+          workbenchTheme: parsed.workbenchTheme === 'light' ? 'light' : 'dark',
+          ai: { ...defaults.ai, ...(parsed.ai || {}), apiKey: decryptSecretValue(rawApiKey) },
           pet: { ...defaults.pet, ...(parsed.pet || {}) },
           memories: Array.isArray(parsed.memories) ? parsed.memories : [],
           todos: Array.isArray(parsed.todos) ? parsed.todos : [],
           automations: Array.isArray(parsed.automations) ? parsed.automations : [],
           mcpServers: decryptedMcp
         };
-
-        // Automatically upgrade legacy plaintext API keys on disk to OS Keychain encryption!
-        if (wasPlaintext && safeStorage.isEncryptionAvailable()) {
-          this.saveSettings();
-        }
+        if (wasPlaintext && this.isKeychainAvailable()) this.saveSettings();
       } catch {
         this.settings = defaults;
       }
@@ -173,6 +164,28 @@ export class AppStore {
     if (fs.existsSync(this.sessionsPath)) {
       try {
         this.sessions = JSON.parse(fs.readFileSync(this.sessionsPath, 'utf-8'));
+        let interrupted = false;
+        for (const session of this.sessions) {
+          for (const message of session.messages ?? []) {
+            if (message.runStatus !== 'running') continue;
+            message.runStatus = 'stopped';
+            message.failed = true;
+            message.content += '\n应用关闭时，本轮任务尚未完成。';
+            for (const call of message.toolCalls ?? []) {
+              if (call.status !== 'running' && call.status !== 'awaiting_approval') continue;
+              call.status = 'error';
+              call.result = '应用关闭前未确认此步骤的结果。';
+            }
+            interrupted = true;
+          }
+        }
+        if (interrupted) {
+          try {
+            this.saveSessions();
+          } catch (error) {
+            console.warn('无法保存任务中断状态', (error as Error).message);
+          }
+        }
       } catch {
         this.sessions = [];
       }

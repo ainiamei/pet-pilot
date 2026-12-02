@@ -107,9 +107,10 @@ export class PluginManager {
   private pluginsDir: string;
   private mcpConnections = new Map<string, ActiveMCPConnection>();
   private localPlugins: LocalPluginManifest[] = [];
+  private pluginWatcher?: fs.FSWatcher;
+  private pluginWatchTimer?: NodeJS.Timeout;
+  private changedPlugins = new Set<string>();
   private onStateChanged?: () => void;
-  private dirWatcher: fs.FSWatcher | null = null;
-  private watchDebounce: NodeJS.Timeout | null = null;
 
   constructor(onStateChanged?: () => void) {
     this.onStateChanged = onStateChanged;
@@ -117,19 +118,7 @@ export class PluginManager {
     fs.mkdirSync(this.pluginsDir, { recursive: true });
     this.ensureStarterLocalPlugin();
     this.reloadLocalPlugins();
-    this.startWatchingPluginsDir();
-  }
-
-  private startWatchingPluginsDir(): void {
-    try {
-      this.dirWatcher = fs.watch(this.pluginsDir, { recursive: true, persistent: false }, () => {
-        if (this.watchDebounce) clearTimeout(this.watchDebounce);
-        this.watchDebounce = setTimeout(() => {
-          this.reloadLocalPlugins();
-          this.onStateChanged?.();
-        }, 700);
-      });
-    } catch {}
+    this.watchLocalPlugins();
   }
 
   getPluginsDir(): string {
@@ -208,35 +197,58 @@ export class PluginManager {
     fs.writeFileSync(path.join(sampleDir, 'index.js'), scriptCode, 'utf-8');
   }
 
-  reloadLocalPlugins(): LocalPluginManifest[] {
-    const loaded: LocalPluginManifest[] = [];
-    let entries: fs.Dirent[] = [];
+  private readLocalPlugin(directory: string): LocalPluginManifest | undefined {
+    const dirPath = path.join(this.pluginsDir, directory);
+    if (!fs.lstatSync(dirPath, { throwIfNoEntry: false })?.isDirectory()) return;
     try {
-      entries = fs.readdirSync(this.pluginsDir, { withFileTypes: true });
-    } catch {
-      this.localPlugins = [];
-      return [];
-    }
+      const manifest = JSON.parse(fs.readFileSync(path.join(dirPath, 'plugin.json'), 'utf-8')) as LocalPluginManifest;
+      if (manifest?.id && Array.isArray(manifest.tools)) {
+        return { ...manifest, enabled: manifest.enabled !== false, dirPath };
+      }
+    } catch {}
+  }
 
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      const dirPath = path.join(this.pluginsDir, ent.name);
-      const manifestFile = path.join(dirPath, 'plugin.json');
-      if (!fs.existsSync(manifestFile)) continue;
-      try {
-        const parsed = JSON.parse(fs.readFileSync(manifestFile, 'utf-8')) as LocalPluginManifest;
-        if (parsed && parsed.id && Array.isArray(parsed.tools)) {
-          loaded.push({
-            ...parsed,
-            enabled: parsed.enabled !== false,
-            dirPath
-          });
-        }
-      } catch {}
-    }
+  reloadLocalPlugins(): LocalPluginManifest[] {
+    const entries = fs.existsSync(this.pluginsDir)
+      ? fs.readdirSync(this.pluginsDir, { withFileTypes: true }) : [];
+    this.localPlugins = entries.filter((entry) => entry.isDirectory())
+      .map((entry) => this.readLocalPlugin(entry.name))
+      .filter((plugin): plugin is LocalPluginManifest => Boolean(plugin));
+    return this.localPlugins;
+  }
 
-    this.localPlugins = loaded;
-    return loaded;
+  private watchLocalPlugins(): void {
+    try {
+      this.pluginWatcher = fs.watch(this.pluginsDir, { recursive: true, persistent: false }, (_event, filename) => {
+        const parts = filename?.split(/[\\/]/) ?? [];
+        if (parts.length > 1 && (parts.length !== 2 || parts[1] !== 'plugin.json')) return;
+        if (parts[0]?.startsWith('.')) return;
+        this.changedPlugins.add(parts[0] || '');
+        clearTimeout(this.pluginWatchTimer);
+        this.pluginWatchTimer = setTimeout(() => {
+          const previous = JSON.stringify(this.localPlugins);
+          const names = [...this.changedPlugins];
+          this.changedPlugins.clear();
+          try {
+            if (names.includes('')) this.reloadLocalPlugins();
+            else {
+              const changed = new Set(names.map((name) => path.join(this.pluginsDir, name)));
+              this.localPlugins = this.localPlugins.filter((plugin) => !changed.has(plugin.dirPath || ''));
+              for (const name of names) {
+                const plugin = this.readLocalPlugin(name);
+                if (plugin) this.localPlugins.push(plugin);
+              }
+            }
+            if (previous !== JSON.stringify(this.localPlugins)) this.onStateChanged?.();
+          } catch (error) {
+            console.warn('本地插件同步失败', (error as Error).message);
+          }
+        }, 220);
+      });
+      this.pluginWatcher.on('error', (error) => console.warn('本地插件监听失败', error.message));
+    } catch (error) {
+      console.warn('无法监听本地插件', (error as Error).message);
+    }
   }
 
   getLocalPlugins(): LocalPluginManifest[] {
@@ -632,12 +644,8 @@ export class PluginManager {
   }
 
   async destroy(): Promise<void> {
-    if (this.dirWatcher) {
-      try {
-        this.dirWatcher.close();
-      } catch {}
-      this.dirWatcher = null;
-    }
+    this.pluginWatcher?.close();
+    clearTimeout(this.pluginWatchTimer);
     for (const conn of this.mcpConnections.values()) {
       await this.closeConnection(conn);
     }

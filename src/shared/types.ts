@@ -5,6 +5,7 @@ export type AgentPhase =
   | 'browsing'
   | 'computer_use'
   | 'approval_needed'
+  | 'needs_verification'
   | 'completed'
   | 'error';
 
@@ -94,19 +95,46 @@ export interface ToolCallEntry {
   targetPoint?: { x: number; y: number; w: number; h: number };
 }
 
+export type BrowserLayout = 'side' | 'popup';
+
+export interface ControlledBrowserState {
+  open: boolean;
+  layout: BrowserLayout;
+  url: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  error?: string;
+}
+
+export type ControlledBrowserCommand =
+  | { action: 'navigate'; url: string }
+  | { action: 'layout'; layout: BrowserLayout }
+  | { action: 'back' | 'forward' | 'reload' | 'close' };
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   createdAt: number;
   attachments?: string[];
+  attachmentDescription?: string;
+  usage?: TokenUsage;
+  durationMs?: number;
+  failed?: boolean;
+  runStatus?: 'running' | 'answered' | 'completed' | 'needs_verification' | 'partially_completed' | 'failed' | 'stopped';
+  executionMode?: ExecutionMode;
   toolCalls?: ToolCallEntry[];
 }
 
-export interface SessionTokenStats {
+export interface TokenUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  estimated?: boolean;
+}
+
+export interface SessionTokenStats extends TokenUsage {
   compactedCount?: number;
 }
 
@@ -117,6 +145,7 @@ export interface AgentSession {
   currentCwd?: string;
   plan?: PlanStep[];
   rollingSummary?: string;
+  compactedThroughMessageId?: string;
   tokenStats?: SessionTokenStats;
   createdAt: number;
   updatedAt: number;
@@ -191,9 +220,18 @@ export interface PetBehaviorConfig {
 }
 
 export interface DeterministicMacroStep {
-  kind: 'focus_app' | 'hotkey' | 'paste_text' | 'type_text' | 'wait_ms' | 'ax_press';
-  value: string;
-  app?: string;
+  kind: 'left' | 'right' | 'scroll' | 'drag' | 'key';
+  window: { id: string; title: string; x: number; y: number; width: number; height: number };
+  at: number;
+  x?: number;
+  y?: number;
+  x2?: number;
+  y2?: number;
+  key?: number;
+  flags?: number;
+  count?: number;
+  dx?: number;
+  dy?: number;
 }
 
 export interface AppSkillDefinition {
@@ -205,6 +243,7 @@ export interface AppSkillDefinition {
   macPlaybook: string;
   winPlaybook: string;
   macroSteps?: DeterministicMacroStep[];
+  macroPlatform?: 'darwin' | 'win32';
   builtin?: boolean;
 }
 
@@ -295,6 +334,7 @@ export interface DemoRecorderState {
   events: RecordedDemoEvent[];
   synthesizing?: boolean;
   lastGeneratedSkill?: AppSkillDefinition;
+  macroStatus?: string;
 }
 
 export interface UpdaterState {
@@ -308,7 +348,10 @@ export interface UpdaterState {
   statusMessage: string;
 }
 
+export type WorkbenchTheme = 'dark' | 'light';
+
 export interface AppSettings {
+  workbenchTheme?: WorkbenchTheme;
   workspaceDir: string;
   ai: AIModelConfig;
   pet: PetBehaviorConfig;
@@ -333,4 +376,5 @@ export interface SystemPermissions {
   platform: 'darwin' | 'win32' | 'linux';
   accessibility: boolean;
   screenRecording: boolean;
+  inputMonitoring?: boolean;
 }

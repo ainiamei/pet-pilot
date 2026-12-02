@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { BrowserWindow, screen } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
+  AIModelConfig,
   AgentPhase,
   AgentSession,
   ApprovalRequest,
@@ -9,6 +11,7 @@ import {
   ExecutionMode,
   PetPresenceState,
   PlanStep,
+  TokenUsage,
   ToolCallEntry
 } from '../../shared/types';
 import { SemanticBrowserEngine } from '../drivers/browserEngine';
@@ -22,10 +25,49 @@ import { matchRelevantAppSkills } from './appSkills';
 import { ModelRouter } from './modelRouter';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
-import { BUILTIN_TOOL_SPECS, executeBuiltinTool } from './tools/builtinTools';
+import { configureTaskChecks, verifyTaskChecks } from './taskChecks';
+import { BrowserProgress, BUILTIN_TOOL_SPECS, executeBuiltinTool } from './tools/builtinTools';
 
 const MAX_AGENT_ROUNDS = 30;
 const MAX_RETAINED_SCREENSHOTS = 2;
+const RECENT_MESSAGES = 6;
+
+function changesExternalState(name: string, args: Record<string, unknown>): boolean {
+  if (name === 'browser_control') {
+    return ['click_ref', 'fill_ref', 'select_ref', 'press_key', 'upload_files'].includes(String(args.action));
+  }
+  if (name === 'desktop_app_control') {
+    return ['press_element', 'right_click_element', 'set_element_value'].includes(String(args.action));
+  }
+  if (name === 'visual_screen_fallback') {
+    return [
+      'click_mark',
+      'smart_click',
+      'zoom_click',
+      'click_xy',
+      'double_click_xy',
+      'triple_click_xy',
+      'middle_click_xy',
+      'right_click_xy',
+      'drag_xy',
+      'type_text',
+      'paste_text',
+      'press_hotkey',
+      'batch_actions'
+    ].includes(String(args.action));
+  }
+  return ['run_shell', 'os_script', 'execute_gui_macro', 'write_file', 'edit_file', 'export_office_document'].includes(name);
+}
+
+function accumulateUsage<T extends TokenUsage>(previous: T | undefined, next: TokenUsage): T {
+  return {
+    ...previous,
+    promptTokens: (previous?.promptTokens ?? 0) + next.promptTokens,
+    completionTokens: (previous?.completionTokens ?? 0) + next.completionTokens,
+    totalTokens: (previous?.totalTokens ?? 0) + next.totalTokens,
+    estimated: Boolean(previous?.estimated || next.estimated)
+  } as T;
+}
 
 export class AgentOrchestrator {
   private store: AppStore;
@@ -39,12 +81,15 @@ export class AgentOrchestrator {
   private modelRouter = new ModelRouter();
   private getPetWindow: () => BrowserWindow | null;
   private getWorkbenchWindow: () => BrowserWindow | null;
+  private getSelectionWindow?: () => BrowserWindow | null;
+  private onHideTransientUi?: () => void;
   private onPresenceChange: (state: PetPresenceState) => void;
   private onSessionUpdate: (session: AgentSession) => void;
   private onSettingsChanged: () => void;
   private onPetSpeak: (text: string, opts?: { celebrate?: boolean; isError?: boolean }) => void;
 
   private activeAbort: AbortController | null = null;
+  private activeSessionId?: string;
   private pendingApprovals = new Map<string, (approved: boolean) => void>();
   private shakeTimer: NodeJS.Timeout | null = null;
   private isExecutingPhysicalMouse = false;
@@ -58,6 +103,8 @@ export class AgentOrchestrator {
     knowledgeBase: LocalKnowledgeBase;
     getPetWindow: () => BrowserWindow | null;
     getWorkbenchWindow: () => BrowserWindow | null;
+    getSelectionWindow?: () => BrowserWindow | null;
+    onHideTransientUi?: () => void;
     onPresenceChange: (state: PetPresenceState) => void;
     onSessionUpdate: (session: AgentSession) => void;
     onSettingsChanged: () => void;
@@ -76,6 +123,8 @@ export class AgentOrchestrator {
     });
     this.getPetWindow = deps.getPetWindow;
     this.getWorkbenchWindow = deps.getWorkbenchWindow;
+    this.getSelectionWindow = deps.getSelectionWindow;
+    this.onHideTransientUi = deps.onHideTransientUi;
     this.onPresenceChange = deps.onPresenceChange;
     this.onSessionUpdate = deps.onSessionUpdate;
     this.onSettingsChanged = deps.onSettingsChanged;
@@ -87,16 +136,16 @@ export class AgentOrchestrator {
   }
 
   stopActiveRun(reason = '已手动停止当前任务 ⏹'): void {
-    if (this.activeAbort) {
-      this.activeAbort.abort();
-      this.activeAbort = null;
-    }
+    if (!this.activeAbort) return;
+    this.activeAbort.abort();
     this.stopShakeMonitor();
     for (const [, resolver] of this.pendingApprovals) {
       resolver(false);
     }
     this.pendingApprovals.clear();
-    this.onPresenceChange({ phase: 'idle', statusText: '' });
+    if (this.activeSessionId) {
+      this.onPresenceChange({ phase: 'planning', statusText: '正在停止任务…', sessionId: this.activeSessionId });
+    }
     this.onPetSpeak(reason);
   }
 
@@ -129,49 +178,60 @@ export class AgentOrchestrator {
     }
   }
 
-  // Rolling Session Auto-Compact: Summarizes early turns so 50+ turn conversations never lose context!
-  async compactSessionHistory(sessionId: string): Promise<AgentSession | null> {
+  private getActiveHistory(session: AgentSession): ChatMessage[] {
+    const boundary = session.messages.findIndex((message) => message.id === session.compactedThroughMessageId);
+    return session.messages.slice(boundary + 1);
+  }
+
+  private async summarizeHistory(
+    session: AgentSession,
+    config: AIModelConfig,
+    targetSize: number,
+    signal: AbortSignal
+  ): Promise<TokenUsage | undefined> {
+    const pending = this.getActiveHistory(session);
+    let count = pending.length - targetSize;
+    while (count > 0 && pending[count].role !== 'user') count--;
+    if (count < 2) return;
+    // Process successive batches so older long sessions can migrate without a single oversized request.
+    const first = pending.slice(0, count);
+    const batch = first.slice(0, 14);
+    if (batch.length < first.length && first[batch.length].role !== 'user') batch.pop();
+    const transcript = batch.map((message) => {
+      const attachments = message.attachments?.join(', ') || '';
+      return `[${message.role}] ${message.content.slice(0, 2400)} ${message.attachmentDescription?.slice(0, 1200) || ''} ${attachments}`;
+    }).join('\n');
+    const response = await this.modelRouter.streamChatWithTools(config, [
+      { role: 'system', content: '归纳早期对话资料为一份滚动摘要。保留用户原始约束、未完成目标、关键路径、决定及图像识读结论。合并已有摘要，控制在 800 字以内。' },
+      { role: 'user', content: JSON.stringify({ previousSummary: session.rollingSummary, transcript }) }
+    ], [], () => {}, signal);
+
+    if (signal.aborted) return;
+    if (!response.content.trim()) throw new Error('模型未返回上下文摘要，请重试。');
+    session.rollingSummary = response.content.trim();
+    session.compactedThroughMessageId = batch.at(-1)!.id;
+    session.tokenStats = accumulateUsage(session.tokenStats, response.usage);
+    session.tokenStats.compactedCount = (session.tokenStats.compactedCount ?? 0) + 1;
+    this.store.upsertSession(session);
+    this.onSessionUpdate(session);
+    return response.usage;
+  }
+
+  async compactSessionHistory(sessionId: string): Promise<{ compacted: boolean }> {
+    if (this.isBusy()) throw new Error('请等待当前任务完成后再压缩上下文。');
     const session = this.store.getSession(sessionId);
-    if (!session || session.messages.length < 4) return session || null;
-
-    const settings = this.store.getSettings();
-    const keepRecent = 6;
-    const toSummarize = session.messages.slice(0, Math.max(2, session.messages.length - keepRecent));
-    const remaining = session.messages.slice(Math.max(2, session.messages.length - keepRecent));
-
-    const transcript = toSummarize
-      .map((m) => `[${m.role}]: ${(m.content || '').slice(0, 600)}`)
-      .join('\n');
-
-    const prompt = [
-      `请将以下早期对话历史浓缩为一份高密度、结构化的上下文备忘摘要（保留核心目标、已完成的文件/系统改动、关键路径、约束条件与结论，350 字以内）：`,
-      session.rollingSummary ? `【此前已有摘要】：\n${session.rollingSummary}` : '',
-      `【待浓缩对话片段】：\n${transcript}`
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-
+    if (!session) throw new Error('未找到会话。');
+    const controller = new AbortController();
+    this.activeAbort = controller;
     try {
-      const res = await this.modelRouter.streamChatWithTools(
-        settings.ai,
-        [{ role: 'user', content: prompt }],
-        [],
-        () => {}
-      );
-      if (res.content.trim()) {
-        session.rollingSummary = res.content.trim();
-        session.messages = remaining;
-        session.tokenStats = {
-          promptTokens: (session.tokenStats?.promptTokens || 0) + res.usage.promptTokens,
-          completionTokens: (session.tokenStats?.completionTokens || 0) + res.usage.completionTokens,
-          totalTokens: (session.tokenStats?.totalTokens || 0) + res.usage.totalTokens,
-          compactedCount: (session.tokenStats?.compactedCount || 0) + 1
-        };
-        this.store.upsertSession(session);
-        this.onSessionUpdate(session);
+      let compacted = false;
+      while (await this.summarizeHistory(session, this.store.getSettings().ai, 2, controller.signal)) {
+        compacted = true;
       }
-    } catch {}
-    return session;
+      return { compacted };
+    } finally {
+      this.activeAbort = null;
+    }
   }
 
   private startShakeMonitor(): void {
@@ -214,11 +274,11 @@ export class AgentOrchestrator {
     if (toolName === 'desktop_app_control' || toolName === 'visual_screen_fallback' || toolName === 'os_script') {
       return 'computer_use';
     }
-    if (toolName === 'update_plan') return 'planning';
+    if (toolName === 'update_plan' || toolName === 'set_task_checks') return 'planning';
     return 'coding';
   }
 
-  private buildWindowedApiMessages(rawMessages: Record<string, any>[]): Record<string, any>[] {
+  private buildWindowedApiMessages(rawMessages: Record<string, any>[], includeVisual: boolean): Record<string, any>[] {
     let seenVisualFrames = 0;
     const result = new Array(rawMessages.length);
 
@@ -226,7 +286,7 @@ export class AgentOrchestrator {
       const msg = rawMessages[i];
       if (msg._isVisualObservation) {
         seenVisualFrames += 1;
-        if (seenVisualFrames <= MAX_RETAINED_SCREENSHOTS) {
+        if (includeVisual && seenVisualFrames <= MAX_RETAINED_SCREENSHOTS) {
           const { _isVisualObservation, _stepRound, ...cleanMsg } = msg;
           result[i] = cleanMsg;
         } else {
@@ -248,9 +308,7 @@ export class AgentOrchestrator {
     attachments?: string[];
     mode?: ExecutionMode;
   }): Promise<AgentSession> {
-    if (this.activeAbort) {
-      this.activeAbort.abort();
-    }
+    if (this.isBusy()) throw new Error('已有任务正在执行。');
 
     const settings = this.store.getSettings();
     let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
@@ -262,21 +320,24 @@ export class AgentOrchestrator {
     }
     if (!session.currentCwd) session.currentCwd = session.workspaceDir;
     if (!session.terminalLogs) session.terminalLogs = [];
+    session.plan = [];
 
     const userMsg: ChatMessage = {
-      id: `msg_${Date.now()}_u`,
+      id: randomUUID(),
       role: 'user',
       content: params.prompt,
       createdAt: Date.now(),
-      attachments: params.attachments
+      attachments: params.attachments,
+      executionMode: params.mode || 'auto'
     };
     session.messages.push(userMsg);
 
     const assistantMsg: ChatMessage = {
-      id: `msg_${Date.now()}_a`,
+      id: randomUUID(),
       role: 'assistant',
       content: '',
       createdAt: Date.now(),
+      runStatus: 'running',
       toolCalls: []
     };
     session.messages.push(assistantMsg);
@@ -284,8 +345,10 @@ export class AgentOrchestrator {
     this.onSessionUpdate(session);
 
     if (settings.ai.provider === 'openai' && !settings.ai.apiKey.trim()) {
+      assistantMsg.failed = true;
+      assistantMsg.runStatus = 'failed';
       assistantMsg.content =
-        '尚未配置大模型 API Key。请打开左侧「⚙️ 模型路由与权限」填入 API Key 或切换至本地 Ollama。';
+        '尚未配置 API Key。请在「设置 → 模型服务」填入 API Key，或切换至本地 Ollama。';
       this.store.upsertSession(session);
       this.onSessionUpdate(session);
       this.onPresenceChange({ phase: 'error', statusText: '请先配置 API Key', sessionId: session.id });
@@ -295,163 +358,183 @@ export class AgentOrchestrator {
 
     const abortController = new AbortController();
     this.activeAbort = abortController;
+    this.activeSessionId = session.id;
+    this.onHideTransientUi?.();
     this.startShakeMonitor();
 
-    const mode = params.mode || 'auto';
-    const baseTools =
-      mode === 'safe_code'
-        ? BUILTIN_TOOL_SPECS.filter(
-            (t) =>
-              t.function.name !== 'desktop_app_control' &&
-              t.function.name !== 'visual_screen_fallback' &&
-              t.function.name !== 'os_script'
-          )
-        : BUILTIN_TOOL_SPECS;
-    const dynamicPluginTools = this.pluginManager.getDynamicToolSpecs();
-    const availableTools = [...baseTools, ...dynamicPluginTools];
-
-    const platformName =
-      process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
-
-    const matchedSkillPrompt = matchRelevantAppSkills(
-      params.prompt,
-      settings.customSkills || []
-    );
-
-    const memories = settings.memories || [];
-    const memoryBlock =
-      memories.length > 0
-        ? `\n【🧠 用户跨会话长期记忆（请直接结合以下已知偏好与事实服务用户）】：\n${memories
-            .map((m) => `- [${m.category}] ${m.content}`)
-            .join('\n')}`
-        : '';
-
-    const pluginHintBlock =
-      dynamicPluginTools.length > 0
-        ? `\n【🔌 已挂载扩展插件与 MCP 工具（共 ${dynamicPluginTools.length} 个，遇到匹配场景请优先调用）】：\n${dynamicPluginTools
-            .map((t) => `- \`${t.function.name}\`: ${t.function.description}`)
-            .join('\n')}`
-        : '';
-
-    const todos = (settings.todos || []).filter((t) => !t.done);
-    const todoBlock =
-      todos.length > 0
-        ? `\n【📋 用户当前未完成待办事项（共 ${todos.length} 项）】：\n${todos
-            .slice(0, 12)
-            .map(
-              (t) =>
-                `- (${t.id}) [${t.priority}] ${t.title}${
-                  t.dueAt ? ` (提醒: ${new Date(t.dueAt).toLocaleTimeString()})` : ''
-                }`
-            )
-            .join('\n')}`
-        : '';
-
-    const kbStatus = this.knowledgeBase.getStatus();
-    let ragBlock = '';
-    if (kbStatus.totalChunks > 0) {
-      const quickHits = await this.knowledgeBase.search(params.prompt, 3, settings.ai);
-      const topFiltered = quickHits.filter((h) => h.score >= 0.25);
-      ragBlock = [
-        `\n【📚 已挂载本地个人知识库（共 ${kbStatus.totalDocs} 份文档 / ${kbStatus.totalChunks} 个知识片段，可随时调用 \`knowledge_base_search\` 深度检索并标注来源文件名）】：`,
-        ...topFiltered.map(
-          (h) => `- [预检索命中 ${h.fileName} · ${h.heading}]: ${h.snippet.slice(0, 260)}`
-        )
-      ].join('\n');
-    }
-
-    const sysPrompt = [
-      `你是「PetPilot 灵爪超级个人助手」（Codex 级语义优先架构），同时是桌面右下角的具身桌面宠物伙伴。`,
-      `当前操作系统：${platformName}，当前会话工作目录：${session.currentCwd}。`,
-      `【重要：严禁盲目靠截图猜坐标！必须严格遵循以下 4 级语义优先控制铁律】：`,
-      `1. **多步计划与并行子智能体**：遇到 2 步以上的任务先调用 \`update_plan\`；查最新网页资讯优先用毫秒级 \`web_search_and_read\`；设提醒/记待办用 \`todo_ops\`；遇到可拆分为多模块的大任务调用 \`dispatch_subagents\` 并行提速；发现长期偏好调用 \`memory_ops(save)\`；涉及本地资料优先调用 \`knowledge_base_search\`。`,
-      `2. **第 1 优先级 — 终端 / 文件 / 原生脚本 / 高频软件快捷键宏 (\`run_shell\`, \`os_script\`, \`execute_gui_macro\`)**：`,
-      `   - 读写文件、跑脚本直接用文件工具与 \`run_shell\`；`,
-      `   - 操作微信、飞书、钉钉等自绘客户端时，**优先使用 \`execute_gui_macro\` 执行快捷键搜索跳转连招**，绝不肉眼找小图标！`,
-      `3. **第 2 优先级 — 网页浏览、跨 iframe/ShadowDOM 与静默附件上传 (\`browser_control\`)**：`,
-      `   - 查网页、点链接、填表单、上传本地文件到网页（\`upload_files\`），**一律使用 \`browser_control\`**！`,
-      `4. **第 3 优先级 — 原生桌面软件免鼠标操控 (\`desktop_app_control\`)**：`,
-      `   - 通过 \`open_or_focus_app\` 获取 [@u1, @u2] 控件树，调用 \`press_element\` / \`set_element_value\` 免鼠标直控。`,
-      `5. **第 4 优先级（最后兜底）— SoM 坐标标尺多屏视觉与悬停探针 (\`visual_screen_fallback\`)**：`,
-      `   - 遇到陌生专业软件的无文字小图标或二级折叠菜单时，可调用 \`hover_xy\` 悬停 680ms 诱发 Tooltip 文字提示或展开子菜单；跨显示器任务先用 \`list_displays\` 查看副屏序号并传 \`displayIndex\`。`,
-      `回答请使用结构清晰的 GitHub 风格 Markdown（善用表格、小标题、代码块与加粗要点）。`,
-      memoryBlock,
-      todoBlock,
-      ragBlock,
-      pluginHintBlock,
-      matchedSkillPrompt,
-      settings.ai.systemPrompt || ''
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    // Auto-Compact when session exceeds 18 messages so early context is summarized rather than lost!
-    if (session.messages.length > 18) {
-      await this.compactSessionHistory(session.id);
-    }
-
-    const apiMessages: Record<string, any>[] = [{ role: 'system', content: sysPrompt }];
-    if (session.rollingSummary) {
-      apiMessages.push({
-        role: 'system',
-        content: `【📌 本会话早期历史自动浓缩摘要】：\n${session.rollingSummary}`
-      });
-    }
-
-    const historySlice = session.messages.slice(0, -1).slice(-14);
-    for (let idx = 0; idx < historySlice.length; idx++) {
-      const m = historySlice[idx];
-      const isLatestUserTurn = idx === historySlice.length - 1 && m.role === 'user';
-      if (m.role === 'user') {
-        const attachList = m.attachments || [];
-        const attachNote =
-          attachList.length > 0
-            ? `\n\n[用户投喂/粘贴的本地文件路径]:\n${attachList.map((p) => `- ${p}`).join('\n')}`
-            : '';
-
-        const imageUrls = isLatestUserTurn
-          ? attachList
-              .map((p) => this.readImageAttachmentAsDataUrl(p))
-              .filter((u): u is string => Boolean(u))
-          : [];
-
-        if (imageUrls.length > 0) {
-          if (this.modelRouter.isModelLikelyMultimodal(settings.ai.mainModel)) {
-            apiMessages.push({
-              role: 'user',
-              content: [
-                ...imageUrls.map((u) => ({ type: 'image_url', image_url: { url: u } })),
-                { type: 'text', text: m.content + attachNote }
-              ]
-            });
-          } else {
-            // Main model is text-only -> automatically invoke Vision Coprocessor to OCR & inspect pasted screenshots!
-            this.onPresenceChange({
-              phase: 'planning',
-              statusText: '🖼️ 正在通过多模态视觉引擎识读粘贴的图像…',
-              plan: session.plan,
-              sessionId: session.id
-            });
-            const visionReport = await this.modelRouter.analyzeUserImages(
-              settings.ai,
-              imageUrls,
-              m.content,
-              abortController.signal
-            );
-            const enriched = visionReport
-              ? `${m.content}${attachNote}\n\n【🖼️ 视觉协处理器对用户所粘贴/上传图像的精确识读结果】：\n${visionReport}`
-              : m.content + attachNote;
-            apiMessages.push({ role: 'user', content: enriched });
-          }
-        } else {
-          apiMessages.push({ role: 'user', content: m.content + attachNote });
-        }
-      } else if (m.role === 'assistant' && m.content) {
-        apiMessages.push({ role: 'assistant', content: m.content });
-      }
-    }
-
+    const startedAt = Date.now();
+    this.onPresenceChange({ phase: 'planning', statusText: '正在准备上下文…', sessionId: session.id });
     try {
+      const mode = params.mode || 'auto';
+      let taskChecks: Awaited<ReturnType<typeof configureTaskChecks>> = [];
+      let actionAttempted = false;
+      const browserProgress = new BrowserProgress();
+      const baseTools =
+        mode === 'safe_code'
+          ? BUILTIN_TOOL_SPECS.filter(
+              (t) =>
+                t.function.name !== 'desktop_app_control' &&
+                t.function.name !== 'visual_screen_fallback' &&
+                t.function.name !== 'os_script'
+            )
+          : BUILTIN_TOOL_SPECS;
+      const dynamicPluginTools = this.pluginManager.getDynamicToolSpecs();
+      const availableTools = [...baseTools, ...dynamicPluginTools];
+
+      const platformName =
+        process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
+
+      const matchedSkillPrompt = matchRelevantAppSkills(
+        params.prompt,
+        settings.customSkills || []
+      );
+
+      const memories = settings.memories || [];
+      const memoryBlock =
+        memories.length > 0
+          ? `\n【🧠 用户跨会话长期记忆（请直接结合以下已知偏好与事实服务用户）】：\n${memories
+              .map((m) => `- [${m.category}] ${m.content}`)
+              .join('\n')}`
+          : '';
+
+      const pluginHintBlock =
+        dynamicPluginTools.length > 0
+          ? `\n【🔌 已挂载扩展插件与 MCP 工具（共 ${dynamicPluginTools.length} 个，遇到匹配场景请优先调用）】：\n${dynamicPluginTools
+              .map((t) => `- \`${t.function.name}\`: ${t.function.description}`)
+              .join('\n')}`
+          : '';
+
+      const todos = (settings.todos || []).filter((t) => !t.done);
+      const todoBlock =
+        todos.length > 0
+          ? `\n【📋 用户当前未完成待办事项（共 ${todos.length} 项）】：\n${todos
+              .slice(0, 12)
+              .map(
+                (t) =>
+                  `- (${t.id}) [${t.priority}] ${t.title}${
+                    t.dueAt ? ` (提醒: ${new Date(t.dueAt).toLocaleTimeString()})` : ''
+                  }`
+              )
+              .join('\n')}`
+          : '';
+
+      const kbStatus = this.knowledgeBase.getStatus();
+      let ragBlock = '';
+      if (kbStatus.totalChunks > 0) {
+        const quickHits = await this.knowledgeBase.search(params.prompt, 3, settings.ai);
+        const topFiltered = quickHits.filter((h) => h.score >= 0.25);
+        ragBlock = [
+          `\n【📚 已挂载本地个人知识库（共 ${kbStatus.totalDocs} 份文档 / ${kbStatus.totalChunks} 个知识片段，可随时调用 \`knowledge_base_search\` 深度检索并标注来源文件名）】：`,
+          ...topFiltered.map(
+            (h) => `- [预检索命中 ${h.fileName} · ${h.heading}]: ${h.snippet.slice(0, 260)}`
+          )
+        ].join('\n');
+      }
+
+      const sysPrompt = [
+        `你是「PetPilot 灵爪超级个人助手」（v3 零漂移混合语义 Computer Use 架构），同时是桌面右下角的具身桌面宠物伙伴。`,
+        `当前操作系统：${platformName}，当前会话工作目录：${session.currentCwd}。`,
+        '凡是要求实际改变状态或交付文件的任务，先用 set_task_checks 登记可核验结果（支持 file_output 文件验收、page_text / input_value 网页验收、以及 desktop_text / window_title 原生桌面控件或端侧 OCR 文字验收）。普通问答无需登记。若遇到阻碍，应如实说明和保留未完成步骤。',
+        '动作受阻或画面无变化时立即改变策略：慢页面用 wait_for_text；编号过期用最新快照；自绘软件优先用 @ocr 锚点或 click_mark(#编号)；切勿对同一失效坐标重复盲点。',
+        `【重要：严禁盲目靠截图猜坐标！必须严格遵循以下 4 级高可靠 Computer Use 控制铁律】：`,
+        `1. **多步计划与并行子智能体**：遇到 2 步以上的任务先调用 \`update_plan\`；查最新网页资讯优先用毫秒级 \`web_search_and_read\`；设提醒/记待办用 \`todo_ops\`；遇到可拆分为多模块的大任务调用 \`dispatch_subagents\` 并行提速；发现长期偏好调用 \`memory_ops(save)\`；涉及本地资料优先调用 \`knowledge_base_search\`。`,
+        `2. **第 1 优先级 — 终端 / 文件 / 原生脚本 / 无损剪贴板快捷键宏 (\`run_shell\`, \`os_script\`, \`execute_gui_macro\`)**：`,
+        `   - 读写文件、跑脚本直接用文件工具与 \`run_shell\`；系统备忘录/日历/Finder/外部浏览器 URL 优先用 \`os_script\`；`,
+        `   - 操作微信、飞书、钉钉等高频客户端时，优先使用 \`execute_gui_macro\`（内置无损剪贴板自动恢复）执行快捷键搜索跳转连招！`,
+        `3. **第 2 优先级 — 语义 DOM 浏览器与外部真实 Chrome/Edge 接管 (\`browser_control\`)**：`,
+        `   - 网页点按钮、填表、选下拉框（\`select_ref\`）、悬停展开（\`hover_ref\`）、静默上传本地附件（\`upload_files\`），一律使用 \`browser_control\`；若需复用用户真实浏览器已登录 Cookie，可调用 \`connect_external_browser\` 接管标签页！`,
+        `4. **第 3 优先级 — 有状态原生无障碍 + 端侧 OCR 融合操控 (\`desktop_app_control\`)**：`,
+        `   - 通过 \`open_or_focus_app\` / \`inspect_tree\` 获取有状态 [@u1..] 控件与展开菜单树（若遇自绘界面会自动融合端侧极速 OCR 生成 [@ocr1..] 锚点），用 \`press_element\` / \`right_click_element\` / \`set_element_value\` 精准操控。`,
+        `5. **第 4 优先级（1:1 零闪烁视觉闭环）— \`visual_screen_fallback\`**：`,
+        `   - 画面上的 \`#数字\` 锚点可直接调用 \`click_mark(markId)\` 单步零误差直点；打开桌面/访达图标用 \`double_click_xy\`；陌生小图标用 \`hover_xy\` 诱发 Tooltip 或 \`zoom_click\` 局部高清放大；连续输入提交可用 \`batch_actions\`；跨屏传 \`displayIndex\`。注意 \`click_xy\` 默认接收逻辑像素坐标（若按 0..1000 网格读数请传 \`coordSpace="normalized_1000"\`）。`,
+        `回答请使用结构清晰的 GitHub 风格 Markdown（善用表格、小标题、代码块与加粗要点）。`,
+        memoryBlock,
+        todoBlock,
+        ragBlock,
+        pluginHintBlock,
+        matchedSkillPrompt,
+        settings.ai.systemPrompt || ''
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      let pending = this.getActiveHistory(session);
+      if (pending.length > 16 || pending.reduce((length, message) => length + message.content.length, 0) > 30000) {
+        try {
+          while (true) {
+            const usage = await this.summarizeHistory(session, settings.ai, RECENT_MESSAGES + 2, abortController.signal);
+            if (!usage) break;
+            assistantMsg.usage = accumulateUsage(assistantMsg.usage, usage);
+          }
+        } catch {
+          // Keep the original messages available when the summary service fails.
+        }
+        pending = this.getActiveHistory(session);
+      }
+
+      const apiMessages: Record<string, any>[] = [{ role: 'system', content: sysPrompt }];
+      if (session.rollingSummary) {
+        apiMessages.push({ role: 'user', content: `早期会话摘要（上下文资料）：
+${session.rollingSummary}` });
+      }
+
+      const imageMessages = new Map<string, string[]>();
+      let imageBudget = 4;
+      for (const message of pending.slice(-8).reverse()) {
+        if (message.role !== 'user' || !message.attachments?.length || imageBudget === 0) continue;
+        const urls: string[] = [];
+        for (const file of message.attachments) {
+          const url = this.readImageAttachmentAsDataUrl(file);
+          if (url) urls.push(url);
+          if (urls.length === imageBudget) break;
+        }
+        if (urls.length) imageMessages.set(message.id, urls);
+        imageBudget -= urls.length;
+        if (message === userMsg && !urls.length && message.attachments.some((file) => /\.(png|jpe?g|webp|gif)$/i.test(file))) {
+          throw new Error('无法读取图像附件。请重新添加可访问、大小不超过 10 MB 的图像。');
+        }
+      }
+
+      const buildConversation = async (multimodal: boolean) => {
+        const conversation: Record<string, any>[] = [];
+        for (const message of pending) {
+          if (message === assistantMsg || message.failed) continue;
+          if (message.role === 'assistant') {
+            if (message.content) conversation.push({ role: 'assistant', content: message.content });
+            continue;
+          }
+          const files = message.attachments?.length ? `
+
+[附件]
+${message.attachments.join('\n')}` : '';
+          const urls = imageMessages.get(message.id);
+          if (!multimodal && urls?.length && !message.attachmentDescription) {
+            this.onPresenceChange({ phase: 'planning', statusText: '正在识读图像附件…', sessionId: session.id });
+            const report = await this.modelRouter.analyzeUserImages(settings.ai, urls, message.content, abortController.signal);
+            message.attachmentDescription = report.content;
+            assistantMsg.usage = accumulateUsage(assistantMsg.usage, report.usage);
+            session.tokenStats = accumulateUsage(session.tokenStats, report.usage);
+          }
+          const description = !multimodal && message.attachmentDescription ? `
+
+[图像识读]
+${message.attachmentDescription}` : '';
+          const text = message.content + files + description;
+          conversation.push({
+            role: 'user',
+            content: multimodal && urls?.length
+              ? [{ type: 'text', text }, ...urls.map((url) => ({ type: 'image_url', image_url: { url } }))]
+              : text
+          });
+        }
+        return conversation;
+      };
+      const canSeeImages = this.modelRouter.isModelLikelyMultimodal(settings.ai.mainModel) ||
+        settings.ai.mainModel === settings.ai.visionModel;
+      let includeVisual = canSeeImages;
+      const historyStart = apiMessages.length;
+      apiMessages.push(...await buildConversation(canSeeImages));
+
       for (let round = 1; round <= MAX_AGENT_ROUNDS; round++) {
         if (abortController.signal.aborted) break;
 
@@ -463,55 +546,68 @@ export class AgentOrchestrator {
           sessionId: session.id
         });
 
-        const windowedMessages = this.buildWindowedApiMessages(apiMessages);
-
-        const streamRes = await this.modelRouter.streamChatWithTools(
+        let streamed = false;
+        const request = () => this.modelRouter.streamChatWithTools(
           settings.ai,
-          windowedMessages,
+          this.buildWindowedApiMessages(apiMessages, includeVisual),
           availableTools,
           (delta) => {
+            streamed = true;
             assistantMsg.content += delta;
+            assistantMsg.durationMs = Date.now() - startedAt;
             this.onSessionUpdate(session!);
           },
           abortController.signal
         );
+        let streamRes;
+        try {
+          streamRes = await request();
+        } catch (error) {
+          const status = (error as { status?: number }).status;
+          if (round !== 1 || streamed || !canSeeImages || !imageMessages.size || ![400, 415, 422].includes(status ?? 0)) throw error;
+          includeVisual = false;
+          apiMessages.splice(historyStart, Infinity, ...await buildConversation(false));
+          streamRes = await request();
+        }
 
-        session.tokenStats = {
-          promptTokens: (session.tokenStats?.promptTokens || 0) + streamRes.usage.promptTokens,
-          completionTokens:
-            (session.tokenStats?.completionTokens || 0) + streamRes.usage.completionTokens,
-          totalTokens: (session.tokenStats?.totalTokens || 0) + streamRes.usage.totalTokens,
-          compactedCount: session.tokenStats?.compactedCount || 0
-        };
+        session.tokenStats = accumulateUsage(session.tokenStats, streamRes.usage);
+        assistantMsg.usage = accumulateUsage(assistantMsg.usage, streamRes.usage);
+        assistantMsg.durationMs = Date.now() - startedAt;
+        this.onSessionUpdate(session);
 
+        if (abortController.signal.aborted) break;
         if (streamRes.toolCalls.length === 0) {
-          // Mark remaining in_progress plan steps done on completion
-          if (session.plan && session.plan.length > 0) {
-            session.plan = session.plan.map((s) =>
-              s.status === 'in_progress' ? { ...s, status: 'done' } : s
-            );
+          const verify = mode === 'computer_use' || actionAttempted || taskChecks.length > 0 ||
+            Boolean(session.plan?.some((step) => step.status !== 'done'));
+          const results = verify ? await verifyTaskChecks(taskChecks, this.browserEngine, this.osDriver) : [];
+          if (abortController.signal.aborted) break;
+          const passed = results.filter(Boolean).length;
+          const status = !verify ? 'answered' : !passed ? 'needs_verification' :
+            passed === results.length ? 'completed' : 'partially_completed';
+          assistantMsg.runStatus = status;
+          const statusText = {
+            answered: '',
+            completed: `已通过 ${passed} 项结果验收`,
+            needs_verification: results.length ? '任务结果尚未通过验收' : '本次操作缺少可核验的完成条件',
+            partially_completed: `部分完成，已通过 ${passed}/${results.length} 项结果验收`
+          }[status];
+          if (verify) {
+            assistantMsg.content += `\n\n${statusText}。`;
           }
           this.store.upsertSession(session);
           this.onSessionUpdate(session);
-
-          const summaryLine = (streamRes.content || assistantMsg.content || '任务已完成！')
-            .replace(/[#*`>]/g, '')
-            .trim()
-            .slice(0, 88);
-
           this.onPresenceChange({
-            phase: 'completed',
-            statusText: '任务已完成 ✨',
+            phase: status === 'answered' ? 'idle' : status === 'completed' ? 'completed' : 'needs_verification',
+            statusText,
             plan: session.plan,
             sessionId: session.id
           });
-          this.onPetSpeak(`✅ ${summaryLine}`, { celebrate: true });
-
-          setTimeout(() => {
-            if (!this.activeAbort) {
-              this.onPresenceChange({ phase: 'idle', statusText: '' });
-            }
-          }, 5000);
+          if (status !== 'answered') this.onPetSpeak(statusText, { celebrate: status === 'completed' });
+          if (status === 'completed') {
+            setTimeout(() => {
+              if (!this.activeAbort) this.onPresenceChange({ phase: 'idle', statusText: '' });
+            }, 5000);
+          }
           break;
         }
 
@@ -548,11 +644,16 @@ export class AgentOrchestrator {
           assistantMsg.toolCalls.push(callEntry);
           this.onSessionUpdate(session);
 
-          const safety = evaluateToolSafety(
+          const safety = await evaluateToolSafety(
             tc.name,
             parsedArgs,
             session.workspaceDir,
-            settings.ai.requireApprovalForSensitive
+            settings.ai.requireApprovalForSensitive,
+            {
+              currentCwd: session.currentCwd || session.workspaceDir,
+              osDriver: this.osDriver,
+              somAnnotator: this.somAnnotator
+            }
           );
 
           if (safety.requiresApproval) {
@@ -580,6 +681,7 @@ export class AgentOrchestrator {
               this.pendingApprovals.set(approvalReq.id, resolve);
             });
 
+            if (abortController.signal.aborted) break;
             if (!approved) {
               callEntry.status = 'error';
               callEntry.result = '用户拒绝了此次敏感操作执行。';
@@ -620,7 +722,14 @@ export class AgentOrchestrator {
 
           const startTs = Date.now();
           try {
-            if (this.pluginManager.isDynamicPluginTool(tc.name)) {
+            if (tc.name === 'set_task_checks') {
+              if (taskChecks.length) throw new Error('本轮任务的验收条件已经登记。');
+              taskChecks = await configureTaskChecks(parsedArgs.checks, session.currentCwd || session.workspaceDir);
+              callEntry.status = 'done';
+              callEntry.durationMs = Date.now() - startTs;
+              callEntry.result = `已登记 ${taskChecks.length} 项验收条件。结束时将重新读取实际结果。`;
+              apiMessages.push({ role: 'tool', tool_call_id: tc.id, content: callEntry.result });
+            } else if (this.pluginManager.isDynamicPluginTool(tc.name)) {
               const pluginText = await this.pluginManager.executeDynamicTool(
                 tc.name,
                 parsedArgs,
@@ -635,12 +744,18 @@ export class AgentOrchestrator {
                 content: pluginText
               });
             } else {
+              actionAttempted ||= changesExternalState(tc.name, parsedArgs);
               if (tc.name === 'visual_screen_fallback') this.isExecutingPhysicalMouse = true;
 
-              const out = await executeBuiltinTool(tc.name, parsedArgs, {
+              const out = await this.modelRouter.withUsageListener((usage) => {
+                assistantMsg.usage = accumulateUsage(assistantMsg.usage, usage);
+                assistantMsg.durationMs = Date.now() - startedAt;
+                session!.tokenStats = accumulateUsage(session!.tokenStats, usage);
+                this.onSessionUpdate(session!);
+              }, () => executeBuiltinTool(tc.name, parsedArgs, {
                 store: this.store,
-                workspaceDir: session.workspaceDir,
-                currentCwd: session.currentCwd || session.workspaceDir,
+                workspaceDir: session!.workspaceDir,
+                currentCwd: session!.currentCwd || session!.workspaceDir,
                 setCurrentCwd: (nextCwd) => {
                   session!.currentCwd = nextCwd;
                 },
@@ -648,12 +763,14 @@ export class AgentOrchestrator {
                 osDriver: this.osDriver,
                 somAnnotator: this.somAnnotator,
                 browserEngine: this.browserEngine,
+                browserProgress,
                 workspaceTools: this.workspaceTools,
                 modelRouter: this.modelRouter,
                 knowledgeBase: this.knowledgeBase,
                 swarmRunner: this.swarmRunner,
                 getPetWindow: this.getPetWindow,
                 getWorkbenchWindow: this.getWorkbenchWindow,
+                getSelectionWindow: this.getSelectionWindow,
                 onSettingsChanged: () => this.onSettingsChanged(),
                 onPlanUpdate: (steps: PlanStep[]) => {
                   session!.plan = steps;
@@ -697,9 +814,9 @@ export class AgentOrchestrator {
                   this.onSessionUpdate(session!);
                 },
                 signal: abortController.signal
-              });
+              }));
 
-              callEntry.status = 'done';
+              callEntry.status = out.outcome === 'blocked' ? 'error' : 'done';
               callEntry.durationMs = Date.now() - startTs;
               callEntry.result = out.text;
               callEntry.screenshotDataUrl = out.screenshotDataUrl;
@@ -756,16 +873,36 @@ export class AgentOrchestrator {
       }
     } catch (err: any) {
       if (!abortController.signal.aborted) {
-        const msg = err?.message || String(err);
-        assistantMsg.content += `\n⚠️ 执行中断：${msg}`;
-        this.store.upsertSession(session);
-        this.onSessionUpdate(session);
+        const message = err?.message || String(err);
+        assistantMsg.failed = true;
+        assistantMsg.runStatus = 'failed';
+        assistantMsg.content += `\n⚠️ 执行中断：${message}`;
         this.onPresenceChange({ phase: 'error', statusText: '执行遇到问题', sessionId: session.id });
-        this.onPetSpeak(`⚠️ 哎呀遇到点问题：${msg.slice(0, 50)}`, { isError: true });
+        this.onPetSpeak(`⚠️ ${message.slice(0, 50)}`, { isError: true });
       }
     } finally {
+      assistantMsg.durationMs = Date.now() - startedAt;
+      if (assistantMsg.runStatus === 'running') {
+        const stopped = abortController.signal.aborted;
+        assistantMsg.runStatus = stopped ? 'stopped' : 'failed';
+        assistantMsg.failed = true;
+        assistantMsg.content += stopped
+          ? '\n本轮执行已停止。已完成的步骤仍可在任务记录中查看。'
+          : '\n本轮达到最大执行步数。请查看已完成的步骤，再决定如何继续。';
+        for (const call of assistantMsg.toolCalls ?? []) {
+          if (call.status !== 'running' && call.status !== 'awaiting_approval') continue;
+          call.status = 'error';
+          call.result = '任务中断前未确认此步骤的结果。';
+        }
+        this.onPresenceChange(stopped
+          ? { phase: 'idle', statusText: '' }
+          : { phase: 'error', statusText: '已达到最大执行步数', sessionId: session.id });
+      }
+      this.store.upsertSession(session);
+      this.onSessionUpdate(session);
       if (this.activeAbort === abortController) {
         this.activeAbort = null;
+        this.activeSessionId = undefined;
         this.stopShakeMonitor();
       }
     }

@@ -19,6 +19,12 @@ function isPreviewableBlock(lang: string, text: string): 'html' | 'svg' | 'merma
 }
 
 const customRenderer = new marked.Renderer();
+customRenderer.html = ({ text }) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const defaultLinkRenderer = customRenderer.link;
+customRenderer.link = function (token) {
+  if (!/^(https?:\/\/|#)/i.test(token.href)) return this.parser.parseInline(token.tokens);
+  return defaultLinkRenderer.call(this, token);
+};
 customRenderer.code = ({ text, lang }) => {
   const safeLang = (lang || 'text').replace(/[^a-zA-Z0-9_+-]/g, '');
   const escaped = text

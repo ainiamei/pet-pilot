@@ -1,4 +1,6 @@
-import { AIModelConfig } from '../../shared/types';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { assertModelResponse, compatibleModelEndpoint, modelBaseUrl, modelFetch } from './modelTransport';
+import { AIModelConfig, TokenUsage } from '../../shared/types';
 
 export interface LLMToolSpec {
   type: 'function';
@@ -18,18 +20,30 @@ export interface LLMToolCall {
 export interface LLMStreamResult {
   content: string;
   toolCalls: LLMToolCall[];
-  usage: {
-    promptTokens: number;
-    completionTokens: number;
-    totalTokens: number;
-  };
+  usage: TokenUsage;
 }
 
 export class ModelRouter {
-  private textOnlyFallbackModels = new Set<string>();
+  private usageListener = new AsyncLocalStorage<(usage: TokenUsage) => void>();
+
+  withUsageListener<T>(listener: (usage: TokenUsage) => void, run: () => Promise<T>): Promise<T> {
+    return this.usageListener.run(listener, run);
+  }
+
+  private nonStreamingUsage(data: Record<string, any>, prompt: string, reply: string): TokenUsage {
+    const promptTokens = data.usage?.prompt_tokens ?? Math.ceil(prompt.length / 3.2);
+    const completionTokens = data.usage?.completion_tokens ?? Math.ceil(reply.length / 2.8);
+    const usage = {
+      promptTokens,
+      completionTokens,
+      totalTokens: data.usage?.total_tokens ?? promptTokens + completionTokens,
+      estimated: data.usage?.prompt_tokens === undefined || data.usage?.completion_tokens === undefined
+    };
+    this.usageListener.getStore()?.(usage);
+    return usage;
+  }
 
   isModelLikelyMultimodal(modelName: string): boolean {
-    if (this.textOnlyFallbackModels.has(modelName)) return false;
     const m = (modelName || '').toLowerCase();
     return (
       m.includes('vl') ||
@@ -37,6 +51,9 @@ export class ModelRouter {
       m.includes('omni') ||
       m.includes('gpt-4o') ||
       m.includes('gpt-4.1') ||
+      m.includes('gpt-5') ||
+      m.includes('llava') ||
+      m.includes('gemma3') ||
       m.includes('claude-3') ||
       m.includes('claude-sonnet') ||
       m.includes('claude-opus') ||
@@ -56,17 +73,6 @@ export class ModelRouter {
     });
   }
 
-  private resolveChatEndpoint(cfg: AIModelConfig): string {
-    let base = (cfg.baseUrl || '').trim().replace(/\/+$/, '');
-    if (cfg.provider === 'ollama') {
-      base = base || 'http://127.0.0.1:11434';
-      return `${base}/v1/chat/completions`;
-    }
-    base = base || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
-    if (base.endsWith('/chat/completions')) return base;
-    return `${base}/chat/completions`;
-  }
-
   private buildHeaders(cfg: AIModelConfig): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json'
@@ -80,6 +86,19 @@ export class ModelRouter {
     return headers;
   }
 
+  async detectModels(config: AIModelConfig): Promise<string[]> {
+    const base = modelBaseUrl(config);
+    const isLocal = config.provider === 'ollama';
+    if (isLocal) base.pathname = base.pathname.replace(/\/$|\/v1$/g, '') + '/api/tags';
+    const res = await modelFetch(isLocal ? base.href : compatibleModelEndpoint(config, '/models'), {
+      headers: this.buildHeaders(config)
+    }, 12000);
+    await assertModelResponse(res);
+    const data = await res.json() as { models?: { name?: string }[]; data?: { id?: string }[] };
+    return (isLocal ? data.models?.map((m) => m.name) : data.data?.map((m) => m.id))
+      ?.filter((name): name is string => Boolean(name)) ?? [];
+  }
+
   async streamChatWithTools(
     cfg: AIModelConfig,
     messages: any[],
@@ -88,28 +107,19 @@ export class ModelRouter {
     signal?: AbortSignal,
     overrideModel?: string
   ): Promise<LLMStreamResult> {
-    const url = this.resolveChatEndpoint(cfg);
+    const url = compatibleModelEndpoint(cfg, '/chat/completions');
     const model = overrideModel || cfg.mainModel || 'qwen-plus';
-    const hasImages = messages.some(
-      (m) => Array.isArray(m?.content) && m.content.some((p: any) => p?.type === 'image_url')
-    );
-
-    const preparedMessages =
-      hasImages && !this.isModelLikelyMultimodal(model)
-        ? this.stripImagesFromMessages(messages)
-        : messages;
-
-    let currentMessages = preparedMessages;
-    let lastError: unknown;
+    const cleanMessages = this.stripImagesFromMessages(messages);
+    let includeUsage = true;
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const bodyObj: Record<string, unknown> = {
         model,
         stream: true,
         temperature: 0.4,
-        messages: currentMessages
+        messages
       };
-      if (cfg.provider === 'openai' && attempt === 0) {
+      if (includeUsage) {
         bodyObj.stream_options = { include_usage: true };
       }
       if (tools.length > 0) {
@@ -117,122 +127,116 @@ export class ModelRouter {
         bodyObj.tool_choice = 'auto';
       }
 
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: this.buildHeaders(cfg),
-          body: JSON.stringify(bodyObj),
-          signal
-        });
+      const res = await modelFetch(url, {
+        method: 'POST',
+        headers: this.buildHeaders(cfg),
+        body: JSON.stringify(bodyObj),
+        signal
+      });
 
-        if (!res.ok) {
-          const errText = await res.text().catch(() => '');
-          // If model rejected multimodal image_url blocks, automatically downgrade to text-only & retry immediately!
-          if (res.status === 400 && hasImages && !this.textOnlyFallbackModels.has(model)) {
-            this.textOnlyFallbackModels.add(model);
-            currentMessages = this.stripImagesFromMessages(messages);
-            continue;
-          }
-          throw new Error(`HTTP ${res.status}: ${errText.slice(0, 200)}`);
-        }
-
-        if (!res.body) {
-          throw new Error('Empty response stream');
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-        let fullContent = '';
-        const toolCallMap = new Map<number, LLMToolCall>();
-        let reportedPromptTokens = 0;
-        let reportedCompletionTokens = 0;
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-
-          for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line.startsWith('data:')) continue;
-            const payload = line.slice(5).trim();
-            if (payload === '[DONE]') break;
-
-            try {
-              const parsed = JSON.parse(payload);
-              if (parsed.usage) {
-                reportedPromptTokens = Number(parsed.usage.prompt_tokens) || reportedPromptTokens;
-                reportedCompletionTokens =
-                  Number(parsed.usage.completion_tokens) || reportedCompletionTokens;
-              }
-              const choice = parsed.choices?.[0];
-              if (!choice) continue;
-
-              const delta = choice.delta || choice.message || {};
-              if (typeof delta.content === 'string' && delta.content.length > 0) {
-                fullContent += delta.content;
-                onDelta(delta.content);
-              }
-
-              if (Array.isArray(delta.tool_calls)) {
-                for (const tc of delta.tool_calls) {
-                  const idx = typeof tc.index === 'number' ? tc.index : 0;
-                  const existing = toolCallMap.get(idx) || {
-                    id: tc.id || `call_${Date.now()}_${idx}`,
-                    name: '',
-                    argumentsJson: ''
-                  };
-                  if (tc.id) existing.id = tc.id;
-                  if (tc.function?.name) existing.name += tc.function.name;
-                  if (tc.function?.arguments) existing.argumentsJson += tc.function.arguments;
-                  toolCallMap.set(idx, existing);
-                }
-              }
-            } catch {
-              // Ignore partial SSE comment lines
-            }
-          }
-        }
-
-        const estPrompt =
-          reportedPromptTokens ||
-          Math.max(20, Math.ceil(JSON.stringify(currentMessages).length / 3.2));
-        const estComp =
-          reportedCompletionTokens ||
-          Math.max(
-            5,
-            Math.ceil(
-              (fullContent.length +
-                Array.from(toolCallMap.values()).reduce(
-                  (a, t) => a + t.argumentsJson.length,
-                  0
-                )) /
-                2.8
-            )
-          );
-
-        return {
-          content: fullContent,
-          toolCalls: Array.from(toolCallMap.values()).filter((t) => t.name.length > 0),
-          usage: {
-            promptTokens: estPrompt,
-            completionTokens: estComp,
-            totalTokens: estPrompt + estComp
-          }
-        };
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        lastError = err;
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 350));
+      if (includeUsage && res.status === 400) {
+        const errorText = await res.clone().text().catch(() => '');
+        if (/stream_options|include_usage/i.test(errorText)) {
+          await res.body?.cancel();
+          includeUsage = false;
+          continue;
         }
       }
+      await assertModelResponse(res);
+
+      if (!res.body) {
+        throw new Error('Empty response stream');
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let fullContent = '';
+      const toolCallMap = new Map<number, LLMToolCall>();
+      let reportedPromptTokens: number | undefined;
+      let reportedCompletionTokens: number | undefined;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') break;
+
+          try {
+            const parsed = JSON.parse(payload);
+            if (parsed.usage) {
+              reportedPromptTokens = parsed.usage.prompt_tokens ?? reportedPromptTokens;
+              reportedCompletionTokens =
+                parsed.usage.completion_tokens ?? reportedCompletionTokens;
+            }
+            const choice = parsed.choices?.[0];
+            if (!choice) continue;
+
+            const delta = choice.delta || choice.message || {};
+            if (typeof delta.content === 'string' && delta.content.length > 0) {
+              fullContent += delta.content;
+              onDelta(delta.content);
+            }
+
+            if (Array.isArray(delta.tool_calls)) {
+              for (const tc of delta.tool_calls) {
+                const idx = typeof tc.index === 'number' ? tc.index : 0;
+                const existing = toolCallMap.get(idx) || {
+                  id: tc.id || `call_${Date.now()}_${idx}`,
+                  name: '',
+                  argumentsJson: ''
+                };
+                if (tc.id) existing.id = tc.id;
+                if (tc.function?.name) existing.name += tc.function.name;
+                if (tc.function?.arguments) existing.argumentsJson += tc.function.arguments;
+                toolCallMap.set(idx, existing);
+              }
+            }
+          } catch {
+            // Ignore partial SSE comment lines
+          }
+        }
+        if (done) break;
+      }
+
+      const estPrompt =
+        reportedPromptTokens ??
+        Math.ceil(JSON.stringify([cleanMessages, tools]).length / 3.2);
+      const estComp =
+        reportedCompletionTokens ??
+        Math.max(
+          5,
+          Math.ceil(
+            (fullContent.length +
+              Array.from(toolCallMap.values()).reduce(
+                (a, t) => a + t.argumentsJson.length,
+                0
+              )) /
+              2.8
+          )
+        );
+
+      const usage: TokenUsage = {
+        promptTokens: estPrompt,
+        completionTokens: estComp,
+        totalTokens: estPrompt + estComp,
+        estimated: reportedPromptTokens === undefined || reportedCompletionTokens === undefined
+      };
+      this.usageListener.getStore()?.(usage);
+      return {
+        content: fullContent,
+        toolCalls: Array.from(toolCallMap.values()).filter((t) => t.name.length > 0),
+        usage
+      };
     }
-    throw lastError;
+    throw new Error('模型服务不支持流式请求。');
   }
 
   // Tier 4 Set-of-Mark (SoM) + Decimal Ruler Vision Grounding:
@@ -244,16 +248,16 @@ export class ModelRouter {
     signal?: AbortSignal,
     hasOuterRuler = true
   ): Promise<{ found: boolean; markId?: number; u: number; v: number; reason: string }> {
-    const url = this.resolveChatEndpoint(cfg);
+    const url = compatibleModelEndpoint(cfg, '/chat/completions');
     const candidateModels = Array.from(
       new Set([cfg.visionModel, 'qwen-vl-max', 'qwen-vl-plus', cfg.mainModel].filter(Boolean))
     );
 
     const rulerNote = hasOuterRuler
       ? [
-          '【重要读数规则 — Set-of-Mark 标尺校准】：',
-          '1. 图像四周黑边上绘制了精确的 [0..1000] 刻度尺（上下黄色为横轴 u，左右青色为纵轴 v），画面内部每 100 单位有虚线网格与 (u,v) 参考点（如 400,200）。请直接对照目标元素与网格线/刻度尺的交点读取内部画面坐标 (u, v)，不要把外圈黑边算进 [0..1000]！',
-          '2. 画面中部分控件带有玫红色边框和 `#数字` 角标（如 `#3`、`#12`）。如果目标元素恰好被某个 `#数字` 框住，请优先在 JSON 中返回 `"markId": 数字`！'
+          '【重要读数规则 — 1:1 零畸变 Set-of-Mark + OCR 锚点校准】：',
+          '1. 图像尺寸与真实屏幕显示区域 1:1 严格对齐（无任何外框黑边！整图左上角即为 (0,0)，右下角为 (1000,1000)），画面内绘有 100..900 虚线网格与刻度参考点（黄色横轴 u，青色纵轴 v）。',
+          '2. 画面中控件与文字带有玫红色（无障碍控件）或翠绿色（端侧 OCR 文本）边框及 `#数字` 角标（如 `#3`、`#18`）。如果目标元素恰好被某个 `#数字` 框住，请务必优先在 JSON 中返回 `"markId": 数字`！'
         ].join('\n')
       : '请将整张截图左上角视为 (0, 0)，右下角视为 (1000, 1000)，计算目标中心点整数坐标 (u, v)。';
 
@@ -267,7 +271,7 @@ export class ModelRouter {
 
     for (const modelName of candidateModels) {
       try {
-        const res = await fetch(url, {
+        const res = await modelFetch(url, {
           method: 'POST',
           headers: this.buildHeaders(cfg),
           body: JSON.stringify({
@@ -289,6 +293,7 @@ export class ModelRouter {
         if (!res.ok) continue;
         const data = (await res.json()) as Record<string, any>;
         const text: string = data.choices?.[0]?.message?.content || '';
+        this.nonStreamingUsage(data, prompt, text);
         const jsonMatch = text.match(/\{[\s\S]*\}/);
         if (!jsonMatch) continue;
         const parsed = JSON.parse(jsonMatch[0]);
@@ -320,7 +325,7 @@ export class ModelRouter {
     actionDescription: string,
     signal?: AbortSignal
   ): Promise<string> {
-    const url = this.resolveChatEndpoint(cfg);
+    const url = compatibleModelEndpoint(cfg, '/chat/completions');
     // Prefer general VLM (qwen-vl-max / qwen-vl-plus) first for rich state description, then configured visionModel
     const candidates = Array.from(
       new Set(['qwen-vl-max', 'qwen-vl-plus', cfg.visionModel].filter(Boolean))
@@ -336,7 +341,7 @@ export class ModelRouter {
 
     for (const modelName of candidates) {
       try {
-        const res = await fetch(url, {
+        const res = await modelFetch(url, {
           method: 'POST',
           headers: this.buildHeaders(cfg),
           body: JSON.stringify({
@@ -357,6 +362,7 @@ export class ModelRouter {
         if (!res.ok) continue;
         const data = (await res.json()) as Record<string, any>;
         const reply = (data.choices?.[0]?.message?.content || '').trim();
+        this.nonStreamingUsage(data, prompt, reply);
         if (reply) return reply;
       } catch (e) {
         if (signal?.aborted) throw e;
@@ -372,11 +378,10 @@ export class ModelRouter {
     imageDataUrls: string[],
     userPrompt: string,
     signal?: AbortSignal
-  ): Promise<string> {
-    if (imageDataUrls.length === 0) return '';
-    const url = this.resolveChatEndpoint(cfg);
+  ): Promise<{ content: string; usage: TokenUsage }> {
+    const url = compatibleModelEndpoint(cfg, '/chat/completions');
     const candidates = Array.from(
-      new Set(['qwen-vl-max', 'qwen-vl-plus', cfg.visionModel, cfg.mainModel].filter(Boolean))
+      new Set([cfg.visionModel, cfg.mainModel, ...(new URL(url).hostname.endsWith('.aliyuncs.com') ? ['qwen-vl-max'] : [])].filter(Boolean))
     );
 
     const contentParts: any[] = imageDataUrls.slice(0, 4).map((u) => ({
@@ -388,9 +393,10 @@ export class ModelRouter {
       text: `请全面准确地识读用户粘贴/上传的图像内容（完整提取图中的文字/表格/代码报错/界面状态），以便回答用户请求：「${userPrompt}」。`
     });
 
+    let lastError: unknown;
     for (const modelName of candidates) {
       try {
-        const res = await fetch(url, {
+        const res = await modelFetch(url, {
           method: 'POST',
           headers: this.buildHeaders(cfg),
           body: JSON.stringify({
@@ -400,14 +406,17 @@ export class ModelRouter {
           }),
           signal
         });
-        if (!res.ok) continue;
+        await assertModelResponse(res);
         const data = (await res.json()) as Record<string, any>;
         const reply = (data.choices?.[0]?.message?.content || '').trim();
-        if (reply) return reply;
+        const usage = this.nonStreamingUsage(data, userPrompt, reply);
+        if (reply) return { content: reply, usage };
       } catch (e) {
         if (signal?.aborted) throw e;
+        lastError = e;
+        if (typeof (e as { status?: number }).status !== 'number' || [401, 429].includes((e as { status: number }).status)) throw e;
       }
     }
-    return '';
+    throw lastError ?? new Error('视觉模型未返回图像识读结果，请检查设置中的视觉模型。');
   }
 }

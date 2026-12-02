@@ -14,7 +14,7 @@
 ### 2. 🧭 四层语义优先 Computer Use 操控引擎
 1. **第 1 层 · 有状态终端 / 原生脚本 / 高频软件快捷键宏**：支持保留 `cwd` 的有状态 Shell（可选 `sandbox-exec` 内核写隔离沙箱）、`os_script`（AppleScript / JXA / PowerShell）以及微信、飞书、钉钉等高频软件快捷键连招宏（`execute_gui_macro`）。
 2. **第 2 层 · 全穿透语义 DOM 受控浏览器**：自动穿透多层嵌套跨域 `iframe` 与 `Shadow DOM` 提取 `@b1..@bN` 交互树，支持基于 CDP 的 `<input type="file">` 免弹窗静默附件上传。
-3. **第 3 层 · 免鼠标原生桌面语义直控 (`AXPress` / `UIA`)**：基于长连接常驻 `stdio` 守护驱动（单次查询 `<1ms`），直接读取外部应用 `@u1..@uN` 无障碍控件树并免鼠标触发点击与赋值。
+3. **第 3 层 · 免鼠标原生桌面语义直控 (`AXPress` / `UIA`)**：基于长连接常驻 `stdio` 守护驱动，直接读取外部应用 `@u1..@uN` 无障碍控件树并免鼠标触发点击与赋值。
 4. **第 4 层 · 多屏 SoM 精密标尺与悬停探针**：支持多显示器跨屏切换、`hover_xy` 悬停诱发无字图标 Tooltip 提示，以及 `[0..1000]` 十进制外框刻度尺视觉兜底。
 
 ### 3. 🧠 全天候私人幕僚中心
@@ -25,6 +25,13 @@
 - **🎨 Artifacts 实时交互预览舱 & 办公文档直出**：右侧检视器内置 HTML / SVG / Mermaid 实时渲染沙盒、LCS 红绿 `+ / -` 行级代码 Diff 与 **⏪ 时光机文件快照一键回滚**；支持将任意回答一键导出为正式 **Word (`.docx`) / PDF (`.pdf`) / Excel (`.csv`)**。
 - **🎙️ 端侧离线语音 (`Option + V`) & ✨ 全局划词悬浮球 (`Option + Q`)**：内置 Apple Silicon `SFSpeechRecognizer` / Windows Speech 端侧离线语音转写（兼容本地 Whisper CLI），以及基于 `AXSelectedText` 零剪贴板污染的全局划词翻译/润色/解释/存记忆胶囊窗。
 - **🔐 系统级钥匙串加密 (`safeStorage`)**：API Key 与 MCP 环境变量落盘自动经由 macOS Keychain / Windows DPAPI 硬件级加密保护。
+
+### 4. 工作台与执行可靠性
+
+- 工作台支持浅色和深色主题。受控浏览器可停靠在工作台右侧，也可独立打开。
+- 执行任务时可登记输出文件、网页文字、表单值或桌面状态作为验收条件。结果未通过验收时，界面会显示待核验或部分完成。
+- 网页操作拒绝过期、禁用或被遮挡的控件。表单可只填写，通过显式选项提交一次，并可按可见文字等待页面更新。
+- 已启用本机调试端口的 Chromium 浏览器支持外部标签页接管。普通任务可继续使用内置受控浏览器。
 
 ---
 
@@ -53,9 +60,23 @@ npm run dev
 # 3. 一键生产构建并启动桌面端（macOS）
 ./start.sh
 
-# 4. 打包 macOS Apple Silicon (arm64) 正式安装包 (.dmg / .zip)
+# 4. 构建 macOS Apple Silicon (arm64) 安装包
 npm run pack:mac
 
-# 5. 打包 Windows 10/11 (x64) NSIS 安装包 (.exe，含 WebView2 自动检测引导)
+# 5. 使用 Developer ID 签名并进行 Apple 公证
+npm run pack:mac:notarized
+
+# 6. 打包 Windows (x64) 安装包
 npm run pack:win
+
+# 7. 运行 Computer Use 回归测试
+npm run test:computer-use
 ```
+
+### 安装及验证 macOS 版本
+
+1. 打开 `release/macos-arm64/<version>/` 中的 DMG，将 PetPilot 拖到「应用程序」。
+2. 双击打开一次。如果 macOS 提示无法验证开发者，在「系统设置 → 隐私与安全性」底部选择「仍要打开」，再确认。
+3. 可用 `npm run verify:mac -- /path/to/PetPilot.dmg` 验证 DMG 以及挂载、复制后的 App 签名。把输出的 SHA-256 与安装包旁的 `SHA256SUMS.txt` 比对。
+
+`npm run pack:mac` 使用 Ad-hoc 签名。`npm run pack:mac:notarized` 需要钥匙串中的 Developer ID Application 证书及私钥（或 `CSC_LINK` 和 `CSC_KEY_PASSWORD`），以及 `APPLE_KEYCHAIN_PROFILE` 对应的公证凭据。也支持 Apple ID 或 App Store Connect API Key 公证凭据。公证包输出到 `release/macos-arm64-notarized/<version>/`，验证时加 `--notarized`。

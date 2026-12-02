@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import type { ControlledBrowserCommand, ControlledBrowserState } from '../shared/types';
 
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
@@ -10,14 +11,23 @@ const pilotAPI = {
     }
   },
 
+  savePastedImage: (bytes: Uint8Array) => ipcRenderer.invoke('pilot:save-pasted-image', bytes),
+
   // App state & settings
   getInitState: () => ipcRenderer.invoke('pilot:get-init-state'),
   updateSettings: (patch: unknown) => ipcRenderer.invoke('pilot:update-settings', patch),
   pickWorkspaceDir: () => ipcRenderer.invoke('pilot:pick-workspace'),
   checkPermissions: () => ipcRenderer.invoke('pilot:check-permissions'),
   requestPermissions: () => ipcRenderer.invoke('pilot:request-permissions'),
+  openInputMonitoringSettings: () => ipcRenderer.invoke('pilot:input-monitoring-settings'),
   detectModels: (params: unknown) => ipcRenderer.invoke('pilot:detect-models', params),
   openControlledBrowser: () => ipcRenderer.invoke('pilot:open-controlled-browser'),
+  controlledBrowserAction: (command: ControlledBrowserCommand) => ipcRenderer.invoke('pilot:controlled-browser-action', command),
+  onControlledBrowserUpdate: (callback: (state: ControlledBrowserState) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: ControlledBrowserState) => callback(status);
+    ipcRenderer.on('pilot:controlled-browser-state', handler);
+    return () => ipcRenderer.removeListener('pilot:controlled-browser-state', handler);
+  },
   revertFileSnapshot: (sessionId: string, diffId: string) =>
     ipcRenderer.invoke('pilot:revert-snapshot', { sessionId, diffId }),
   addMemory: (category: string, content: string) =>
@@ -47,6 +57,7 @@ const pilotAPI = {
   demoStart: () => ipcRenderer.invoke('pilot:demo-start'),
   demoAddNote: (note: string) => ipcRenderer.invoke('pilot:demo-note', note),
   demoStop: (taskHint?: string) => ipcRenderer.invoke('pilot:demo-stop', taskHint),
+  demoReplay: (skillId: string) => ipcRenderer.invoke('pilot:demo-replay', skillId),
 
   // Offline Voice ASR & Global Selection Companion
   transcribeAudio: (wavBase64: string) => ipcRenderer.invoke('pilot:transcribe-audio', wavBase64),
@@ -58,10 +69,6 @@ const pilotAPI = {
   checkForUpdates: (feedUrl?: string) => ipcRenderer.invoke('pilot:check-updates', feedUrl),
   openDistFolder: () => ipcRenderer.invoke('pilot:open-dist-folder'),
 
-  // Multimodal Paste, Compact, Macro Replay, Todos & Clipboard Vault
-  savePastedImage: (dataUrl: string) => ipcRenderer.invoke('pilot:save-pasted-image', dataUrl),
-  compactSession: (sessionId: string) => ipcRenderer.invoke('pilot:compact-session', sessionId),
-  replaySkillMacro: (steps: unknown) => ipcRenderer.invoke('pilot:replay-skill-macro', steps),
   todoAdd: (params: unknown) => ipcRenderer.invoke('pilot:todo-add', params),
   todoToggle: (id: string) => ipcRenderer.invoke('pilot:todo-toggle', id),
   todoDelete: (id: string) => ipcRenderer.invoke('pilot:todo-delete', id),
@@ -72,6 +79,7 @@ const pilotAPI = {
   // Agent sessions & execution
   createSession: (title?: string) => ipcRenderer.invoke('pilot:create-session', title),
   deleteSession: (id: string) => ipcRenderer.invoke('pilot:delete-session', id),
+  compactSession: (id: string) => ipcRenderer.invoke('pilot:compact-session', id),
   sendAgentPrompt: (params: unknown) => ipcRenderer.invoke('pilot:send-prompt', params),
   stopAgentRun: () => ipcRenderer.invoke('pilot:stop-run'),
   resolveApproval: (id: string, approved: boolean) =>
@@ -128,15 +136,15 @@ const pilotAPI = {
     ipcRenderer.on('pilot:selection-stream', handler);
     return () => ipcRenderer.removeListener('pilot:selection-stream', handler);
   },
-  onClipboardUpdate: (cb: (items: any[]) => void) => {
-    const handler = (_e: any, data: any) => cb(data);
-    ipcRenderer.on('pilot:clipboard-updated', handler);
-    return () => ipcRenderer.removeListener('pilot:clipboard-updated', handler);
-  },
   onPetHostTick: (cb: (tick: any) => void) => {
     const handler = (_e: any, data: any) => cb(data);
     ipcRenderer.on('pet:host-tick', handler);
     return () => ipcRenderer.removeListener('pet:host-tick', handler);
+  },
+  onClipboardUpdate: (cb: (items: any[]) => void) => {
+    const handler = (_e: any, data: any) => cb(data);
+    ipcRenderer.on('pilot:clipboard-updated', handler);
+    return () => ipcRenderer.removeListener('pilot:clipboard-updated', handler);
   },
   onPetCommand: (cb: (cmd: any) => void) => {
     const handler = (_e: any, data: any) => cb(data);

@@ -1,5 +1,12 @@
-import { BrowserWindow, WebFrameMain } from 'electron';
+import { BrowserWindow, Rectangle, screen, WebFrameMain } from 'electron';
+import * as crypto from 'node:crypto';
 import * as fs from 'fs';
+import * as http from 'node:http';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { BrowserLayout, ControlledBrowserCommand, ControlledBrowserState } from '../../shared/types';
+import type { BrowserCheck } from '../agent/taskChecks';
 
 export interface BrowserSemanticSnapshot {
   url: string;
@@ -8,34 +15,254 @@ export interface BrowserSemanticSnapshot {
   elementsText: string;
   frameCount: number;
   previewDataUrl?: string;
+  mode?: 'builtin' | 'external_cdp';
+}
+
+export interface BrowserActionResult {
+  message: string;
+  snapshot: BrowserSemanticSnapshot;
+  outcome: 'blocked' | 'dispatched' | 'verified' | 'unknown';
 }
 
 interface RefTarget {
-  frame: WebFrameMain;
+  frame?: WebFrameMain;
   localAttrVal: string;
+  identity: string;
+  subject: string;
+  isExternalCdp?: boolean;
+}
+
+export interface ExternalCdpTab {
+  id: string;
+  title: string;
+  url: string;
+  webSocketDebuggerUrl: string;
+  type: string;
+}
+
+/**
+ * Lightweight zero-dependency RFC-6455 WebSocket client for localhost Chrome DevTools Protocol (CDP).
+ */
+class MiniCdpClient {
+  private socket?: import('node:stream').Duplex;
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  private rxBuf: Buffer = Buffer.alloc(0);
+  private closed = false;
+
+  static async connect(wsUrl: string, timeoutMs = 4000): Promise<MiniCdpClient> {
+    const client = new MiniCdpClient();
+    await client.open(wsUrl, timeoutMs);
+    return client;
+  }
+
+  private open(wsUrl: string, timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(wsUrl);
+      const key = crypto.randomBytes(16).toString('base64');
+      const req = http.request({
+        hostname: parsed.hostname || '127.0.0.1',
+        port: Number(parsed.port) || 9222,
+        path: parsed.pathname + parsed.search,
+        method: 'GET',
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Key': key,
+          'Sec-WebSocket-Version': '13'
+        },
+        timeout: timeoutMs
+      });
+
+      req.on('upgrade', (_res, socket, head) => {
+        this.socket = socket;
+        if (head && head.length > 0) {
+          this.onData(head);
+        }
+        socket.on('data', (chunk: Buffer) => this.onData(chunk));
+        socket.on('error', (err) => this.closeWithError(err));
+        socket.on('close', () => this.closeWithError(new Error('CDP WebSocket closed')));
+        resolve();
+      });
+
+      req.on('timeout', () => {
+        req.destroy();
+        reject(new Error('连接外部浏览器 CDP 超时'));
+      });
+      req.on('error', (err) => reject(err));
+      req.end();
+    });
+  }
+
+  private onData(chunk: Buffer): void {
+    this.rxBuf = Buffer.concat([this.rxBuf, chunk]);
+    while (this.rxBuf.length >= 2) {
+      const firstByte = this.rxBuf[0];
+      const secondByte = this.rxBuf[1];
+      const opcode = firstByte & 0x0f;
+      const masked = (secondByte & 0x80) !== 0;
+      let payloadLen = secondByte & 0x7f;
+      let offset = 2;
+
+      if (payloadLen === 126) {
+        if (this.rxBuf.length < 4) return;
+        payloadLen = this.rxBuf.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (this.rxBuf.length < 10) return;
+        payloadLen = Number(this.rxBuf.readBigUInt64BE(2));
+        offset = 10;
+      }
+
+      const maskLen = masked ? 4 : 0;
+      if (this.rxBuf.length < offset + maskLen + payloadLen) return;
+
+      let payload = this.rxBuf.subarray(offset + maskLen, offset + maskLen + payloadLen);
+      if (masked) {
+        const mask = this.rxBuf.subarray(offset, offset + 4);
+        const unmasked = Buffer.allocUnsafe(payload.length);
+        for (let i = 0; i < payload.length; i++) {
+          unmasked[i] = payload[i] ^ mask[i % 4];
+        }
+        payload = unmasked;
+      }
+      this.rxBuf = this.rxBuf.subarray(offset + maskLen + payloadLen);
+
+      if (opcode === 0x8) {
+        this.closeWithError(new Error('CDP Peer closed connection'));
+        return;
+      }
+      if (opcode === 0x9) {
+        this.sendFrame(0x0a, payload); // Pong
+        continue;
+      }
+      if (opcode === 0x1) {
+        try {
+          const msg = JSON.parse(payload.toString('utf-8'));
+          if (typeof msg.id === 'number') {
+            const entry = this.pending.get(msg.id);
+            if (entry) {
+              this.pending.delete(msg.id);
+              clearTimeout(entry.timer);
+              if (msg.error) entry.reject(new Error(msg.error.message || 'CDP command error'));
+              else entry.resolve(msg.result);
+            }
+          }
+        } catch {}
+      }
+    }
+  }
+
+  private sendFrame(opcode: number, data: Buffer): void {
+    if (!this.socket || this.closed) return;
+    const mask = crypto.randomBytes(4);
+    const len = data.length;
+    let header: Buffer;
+    if (len < 126) {
+      header = Buffer.allocUnsafe(2);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | len;
+    } else if (len < 65536) {
+      header = Buffer.allocUnsafe(4);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      header = Buffer.allocUnsafe(10);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    const maskedPayload = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i++) {
+      maskedPayload[i] = data[i] ^ mask[i % 4];
+    }
+    this.socket.write(Buffer.concat([header, mask, maskedPayload]));
+  }
+
+  send(method: string, params: Record<string, unknown> = {}, timeoutMs = 7000): Promise<any> {
+    if (!this.socket || this.closed) {
+      return Promise.reject(new Error('CDP 未连接'));
+    }
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP 指令超时 (${method})`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      const raw = Buffer.from(JSON.stringify({ id, method, params }), 'utf-8');
+      this.sendFrame(0x1, raw);
+    });
+  }
+
+  private closeWithError(err: Error): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    this.pending.clear();
+    try {
+      this.socket?.destroy();
+    } catch {}
+    this.socket = undefined;
+  }
+
+  isOpen(): boolean {
+    return Boolean(this.socket && !this.closed);
+  }
+
+  close(): void {
+    this.closeWithError(new Error('closed'));
+  }
 }
 
 // Reusable JS snippet injected into each frame (pierces arbitrary nested open Shadow DOMs!)
 const SHADOW_PIERCING_HELPERS_JS = `
+  function __pilotIdentity(el) {
+    return JSON.stringify([el.tagName, el.id, el.getAttribute('type'), el.getAttribute('role'), el.getAttribute('href'),
+      el.getAttribute('aria-label'), el.getAttribute('name'), el.getAttribute('placeholder'), el.getAttribute('title'),
+      el.matches('input,textarea,select,[contenteditable]') ? '' : (el.innerText || '').trim().slice(0, 120)]);
+  }
+
+  function __pilotBlocked(el) {
+    if (el.matches(':disabled') || el.closest('[aria-disabled="true"], [inert]')) return '控件已禁用';
+    if (!el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return '控件不可见';
+    el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    const r = el.getBoundingClientRect();
+    const root = el.getRootNode();
+    const hit = root.elementFromPoint(
+      (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2,
+      (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2
+    );
+    return !hit || (hit !== el && !el.contains(hit)) ? '控件被遮挡或不在视口' : '';
+  }
+
   function __pilotCollectInteractive(framePrefix, startCounter) {
     let counter = startCounter;
     const items = [];
     const textChunks = [];
 
     const isVis = (el) => {
-      if (el.tagName === 'INPUT' && el.type === 'file') return true; // Always expose hidden <input type="file"> for silent upload!
+      if (el.tagName === 'INPUT' && el.type === 'file') return true;
       const rect = el.getBoundingClientRect();
       if (rect.width < 3 || rect.height < 3) return false;
-      if (rect.bottom < -50 || rect.top > window.innerHeight + 260) return false;
+      if (rect.bottom < -80 || rect.top > window.innerHeight + 480) return false;
       const st = window.getComputedStyle(el);
       return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.02;
     };
 
-    const interactiveSel = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="combobox"], [contenteditable="true"]';
+    const interactiveSel = [
+      'a[href]', 'button', 'input', 'textarea', 'select', 'summary',
+      '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]',
+      '[role="option"]', '[role="combobox"]', '[role="switch"]', '[role="checkbox"]',
+      '[role="radio"]', '[contenteditable="true"]', '[onclick]'
+    ].join(', ');
 
     function walkRoot(root) {
       if (!root) return;
-      // Clear stale markers in this root
       try {
         root.querySelectorAll('[data-pilot-ref]').forEach((n) => n.removeAttribute('data-pilot-ref'));
       } catch {}
@@ -47,20 +274,37 @@ const SHADOW_PIERCING_HELPERS_JS = `
         if (el.nodeType === 1) {
           let matches = false;
           try { matches = el.matches && el.matches(interactiveSel); } catch {}
-          if (matches && items.length < 85 && isVis(el)) {
+          if (matches && items.length < 110 && isVis(el)) {
             const localVal = framePrefix + '_' + counter;
             counter += 1;
             el.setAttribute('data-pilot-ref', localVal);
 
             const tag = el.tagName.toLowerCase();
-            const type = el.getAttribute('type') || '';
+            const type = el.getAttribute('type') || el.getAttribute('role') || '';
             const aria = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '';
-            let txt = (el.innerText || el.value || aria || '').replace(/\\s+/g, ' ').trim().slice(0, 68);
+            const associatedLabel = el.labels && el.labels.length ? Array.from(el.labels).map((l) => l.innerText).join(' ') : '';
+            let txt = (el.innerText || aria || associatedLabel || '').replace(/\\s+/g, ' ').trim().slice(0, 72);
             if (tag === 'input' && type === 'file' && !txt) {
               txt = '文件上传控件 (可直接调用 upload_files 静默上传)';
             }
+
+            let stateInfo = '';
+            if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+              stateInfo = el.checked ? ' [已勾选]' : ' [未勾选]';
+            } else if (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true') {
+              stateInfo = ' [已选中]';
+            } else if (tag === 'select') {
+              const opts = Array.from(el.options || []).slice(0, 10).map((o) => (o.text || o.value).trim()).filter(Boolean);
+              const curVal = el.options && el.selectedIndex >= 0 ? (el.options[el.selectedIndex].text || el.value) : el.value;
+              stateInfo = (curVal ? ' value="' + String(curVal).slice(0, 32) + '"' : '') +
+                          (opts.length ? ' options=[' + opts.map((o) => '"' + o.slice(0, 20) + '"').join(',') + ']' : '');
+            } else if ((tag === 'input' || tag === 'textarea') && type !== 'password' && type !== 'file' && el.value) {
+              stateInfo = ' value="' + String(el.value).replace(/\\s+/g, ' ').slice(0, 48) + '"';
+            }
+
             const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 55) : '';
-            items.push({ localVal, tag, type, txt, href });
+            const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true' ? ' [disabled]' : '';
+            items.push({ localVal, tag, type, txt, stateInfo, disabled, href, identity: __pilotIdentity(el) });
           }
 
           if (el.shadowRoot) {
@@ -72,10 +316,10 @@ const SHADOW_PIERCING_HELPERS_JS = `
     }
 
     walkRoot(document);
-    const rawBody = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 2400);
+    const rawBody = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 2600);
     if (rawBody) textChunks.push(rawBody);
 
-    return { items, bodyText: textChunks.join('\\n'), nextCounter: counter };
+    return { items, bodyText: textChunks.join('\\n'), title: document.title || '', url: location.href, nextCounter: counter };
   }
 
   function __pilotFindByRefDeep(root, targetVal) {
@@ -96,89 +340,572 @@ const SHADOW_PIERCING_HELPERS_JS = `
     return null;
   }
 
-  function __pilotFindFirstFileInputDeep(root) {
-    if (!root) return null;
-    try {
-      const direct = root.querySelector('input[type="file"]');
-      if (direct) return direct;
-    } catch {}
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-    let n = walker.currentNode;
-    while (n) {
-      if (n.shadowRoot) {
-        const found = __pilotFindFirstFileInputDeep(n.shadowRoot);
-        if (found) return found;
-      }
-      n = walker.nextNode();
+  function __pilotFindFileInputs(root) {
+    const result = [...root.querySelectorAll('input[type="file"]')];
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) result.push(...__pilotFindFileInputs(el.shadowRoot));
     }
-    return null;
+    return result;
   }
 `;
 
+const WORKBENCH_MIN_WIDTH = 820;
+const BROWSER_MIN_WIDTH = 380;
+const WINDOW_GAP = 12;
+const BROWSER_HOME = 'https://www.baidu.com';
+
+function httpUrl(input: string): string {
+  const address = input.trim();
+  try {
+    if (!address || /\s/.test(address)) throw new Error();
+    const url = new URL(address.includes('://') ? address : 'https://' + address);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error();
+    return url.href;
+  } catch {
+    throw new Error('请输入有效的 HTTP 或 HTTPS 网页地址。');
+  }
+}
+
 export class SemanticBrowserEngine {
   private win: BrowserWindow | null = null;
+  private nextRefId = 1;
+  private snapshotIndex = 0;
   private refRegistry = new Map<string, RefTarget>();
+  private layout: BrowserLayout = 'side';
+  private preferredLayout: BrowserLayout = 'side';
+  private docked?: { window: BrowserWindow; previous: Rectangle; assigned: Rectangle };
+  private pageError?: string;
+  private failedUrl?: string;
 
-  private ensureWindow(showWindow = false): BrowserWindow {
-    if (this.win && !this.win.isDestroyed()) {
-      if (showWindow && !this.win.isVisible()) {
-        this.win.show();
-        this.win.focus();
-      }
-      return this.win;
+  // External real browser (Chrome/Edge/Brave/Arc) CDP session state
+  private externalCdp?: {
+    endpointBase: string;
+    tabId: string;
+    tabTitle: string;
+    tabUrl: string;
+    wsUrl: string;
+    client: MiniCdpClient;
+  };
+
+  constructor(private onStateChange?: (state: ControlledBrowserState) => void) {}
+
+  getBrowserWindowForEvasion(): BrowserWindow | null {
+    return this.win && !this.win.isDestroyed() && this.layout === 'popup' ? this.win : null;
+  }
+
+  isUsingExternalCdp(): boolean {
+    return Boolean(this.externalCdp?.client.isOpen());
+  }
+
+  getState(): ControlledBrowserState {
+    const win = this.win;
+    const contents = win && !win.isDestroyed() ? win.webContents : undefined;
+    return {
+      open: Boolean(contents && win?.isVisible() && !win.isMinimized()),
+      layout: this.layout,
+      url: this.failedUrl || contents?.getURL() || '',
+      loading: contents?.isLoadingMainFrame() ?? false,
+      canGoBack: contents?.navigationHistory.canGoBack() ?? false,
+      canGoForward: contents?.navigationHistory.canGoForward() ?? false,
+      error: this.pageError
+    };
+  }
+
+  private notify(): void {
+    this.onStateChange?.(this.getState());
+  }
+
+  private discoverCandidateCdpEndpoints(explicitEndpoint?: string): string[] {
+    const candidates: string[] = [];
+    if (explicitEndpoint?.trim()) {
+      const clean = explicitEndpoint.trim().replace(/\/$/, '');
+      candidates.push(clean.startsWith('http') ? clean : `http://${clean}`);
+    }
+    candidates.push('http://127.0.0.1:9222', 'http://127.0.0.1:9223', 'http://127.0.0.1:9333');
+
+    // Also inspect Chrome / Edge / Brave / Arc DevToolsActivePort files if present
+    const home = os.homedir();
+    const portFiles =
+      process.platform === 'darwin'
+        ? [
+            path.join(home, 'Library/Application Support/Google/Chrome/DevToolsActivePort'),
+            path.join(home, 'Library/Application Support/Microsoft Edge/DevToolsActivePort'),
+            path.join(home, 'Library/Application Support/Arc/User Data/DevToolsActivePort'),
+            path.join(home, 'Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort')
+          ]
+        : process.platform === 'win32'
+          ? [
+              path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/User Data/DevToolsActivePort'),
+              path.join(process.env.LOCALAPPDATA || '', 'Microsoft/Edge/User Data/DevToolsActivePort')
+            ]
+          : [];
+
+    for (const pf of portFiles) {
+      try {
+        if (pf && fs.existsSync(pf)) {
+          const firstLine = fs.readFileSync(pf, 'utf-8').split(/\r?\n/)[0]?.trim();
+          const port = Number(firstLine);
+          if (port > 1024 && port < 65536) {
+            candidates.push(`http://127.0.0.1:${port}`);
+          }
+        }
+      } catch {}
     }
 
-    this.win = new BrowserWindow({
-      width: 1220,
-      height: 840,
-      show: showWindow,
-      title: 'PetPilot 受控浏览器（支持跨 iframe / Shadow DOM 穿透与静默文件上传）',
+    return Array.from(new Set(candidates));
+  }
+
+  async listExternalTabs(explicitEndpoint?: string): Promise<{ endpoint: string; tabs: ExternalCdpTab[] } | null> {
+    const endpoints = this.discoverCandidateCdpEndpoints(explicitEndpoint);
+    for (const ep of endpoints) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 1500);
+        const res = await fetch(`${ep}/json/list`, { signal: ctrl.signal }).finally(() => clearTimeout(timer));
+        if (!res.ok) continue;
+        const list = (await res.json()) as any[];
+        const pages: ExternalCdpTab[] = list
+          .filter(
+            (t) =>
+              t?.type === 'page' &&
+              t?.webSocketDebuggerUrl &&
+              typeof t.url === 'string' &&
+              !t.url.startsWith('devtools://') &&
+              !t.url.startsWith('chrome-extension://')
+          )
+          .map((t) => ({
+            id: String(t.id),
+            title: String(t.title || ''),
+            url: String(t.url || ''),
+            webSocketDebuggerUrl: String(t.webSocketDebuggerUrl),
+            type: String(t.type)
+          }));
+        if (pages.length > 0) {
+          return { endpoint: ep, tabs: pages };
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  async connectExternalBrowser(
+    tabQueryOrIndex?: string,
+    explicitEndpoint?: string
+  ): Promise<{ ok: boolean; message: string; snapshot?: BrowserSemanticSnapshot }> {
+    const found = await this.listExternalTabs(explicitEndpoint);
+    if (!found || found.tabs.length === 0) {
+      return {
+        ok: false,
+        message:
+          '未检测到开启远程调试端口的外部 Chrome/Edge 浏览器。如需直接复用真实浏览器登录态，可在 Chrome 地址栏打开 `chrome://inspect/#remote-debugging` 开启调试，或用终端启动带 `--remote-debugging-port=9222` 的浏览器实例；当前可继续使用内置受控浏览器或 `os_script` 控制外部浏览器。'
+      };
+    }
+
+    let target = found.tabs[0];
+    const q = (tabQueryOrIndex || '').trim().toLowerCase();
+    if (q) {
+      const asIdx = Number(q);
+      if (Number.isInteger(asIdx) && asIdx >= 0 && asIdx < found.tabs.length) {
+        target = found.tabs[asIdx];
+      } else {
+        const matched = found.tabs.find(
+          (t) =>
+            t.id.toLowerCase() === q ||
+            t.title.toLowerCase().includes(q) ||
+            t.url.toLowerCase().includes(q)
+        );
+        if (matched) target = matched;
+      }
+    }
+
+    try {
+      this.disconnectExternalBrowser();
+      const client = await MiniCdpClient.connect(target.webSocketDebuggerUrl);
+      await client.send('Page.enable').catch(() => {});
+      await client.send('Runtime.enable').catch(() => {});
+      await client.send('DOM.enable').catch(() => {});
+      this.externalCdp = {
+        endpointBase: found.endpoint,
+        tabId: target.id,
+        tabTitle: target.title,
+        tabUrl: target.url,
+        wsUrl: target.webSocketDebuggerUrl,
+        client
+      };
+      const snap = await this.snapshot();
+      return {
+        ok: true,
+        message: `🔗 已成功接管用户外部真实浏览器标签页：「${snap.title || target.title}」(${snap.url})，可直接复用已登录 Cookie 与扩展态操控 @b 元素！`,
+        snapshot: snap
+      };
+    } catch (e: any) {
+      return {
+        ok: false,
+        message: `连接外部浏览器标签页失败：${e?.message || String(e)}`
+      };
+    }
+  }
+
+  disconnectExternalBrowser(): void {
+    if (this.externalCdp) {
+      this.externalCdp.client.close();
+      this.externalCdp = undefined;
+    }
+  }
+
+  private async evalExternalJs(expression: string): Promise<any> {
+    if (!this.externalCdp?.client.isOpen()) {
+      throw new Error('外部浏览器 CDP 连接已断开');
+    }
+    const res = await this.externalCdp.client.send('Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: true
+    });
+    if (res?.exceptionDetails) {
+      throw new Error(res.exceptionDetails.text || 'External page JS evaluation failed');
+    }
+    return res?.result?.value;
+  }
+
+  private ensureWindow(): BrowserWindow {
+    if (this.win && !this.win.isDestroyed()) return this.win;
+
+    const win = new BrowserWindow({
+      width: 520,
+      height: 560,
+      minWidth: 340,
+      minHeight: 290,
+      show: false,
+      fullscreenable: false,
+      title: 'PetPilot 受控浏览器',
       webPreferences: {
         partition: 'persist:petpilot-browser',
         contextIsolation: true,
-        nodeIntegration: false
+        nodeIntegration: false,
+        sandbox: true
       }
     });
+    this.win = win;
 
-    this.win.webContents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url)) {
-        this.win?.loadURL(url);
-      }
+    const contents = win.webContents;
+    contents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url)) void this.loadPage(url).catch(() => {});
       return { action: 'deny' };
     });
-
-    this.win.on('close', (e) => {
-      if (this.win && !this.win.isDestroyed() && this.win.isVisible()) {
-        e.preventDefault();
-        this.win.hide();
-      }
+    contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+      if (!isMainFrame || isInPlace) return;
+      this.pageError = undefined;
+      this.failedUrl = undefined;
+      this.notify();
+    });
+    contents.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
+      if (!isMainFrame || code === -3) return;
+      this.pageError = `网页加载失败（${description}），请检查地址或重试。`;
+      this.failedUrl = failedUrl;
+      this.notify();
+    });
+    contents.on('did-start-loading', () => this.notify());
+    contents.on('did-stop-loading', () => this.notify());
+    contents.on('did-navigate', () => this.notify());
+    contents.on('did-navigate-in-page', () => this.notify());
+    win.on('show', () => this.notify());
+    win.on('restore', () => this.notify());
+    win.on('minimize', () => {
+      this.restoreWorkbench();
+      this.notify();
+    });
+    win.on('hide', () => {
+      this.restoreWorkbench();
+      this.notify();
+    });
+    win.on('close', (event) => {
+      event.preventDefault();
+      this.restoreWorkbench();
+      win.hide();
     });
 
-    return this.win;
+    return win;
   }
 
-  showInteractiveWindow(defaultUrl = 'https://www.baidu.com'): void {
-    const w = this.ensureWindow(true);
-    if (!w.webContents.getURL() || w.webContents.getURL() === 'about:blank') {
-      w.loadURL(defaultUrl);
+  private restoreWorkbench(): void {
+    const docked = this.docked;
+    this.docked = undefined;
+    if (!docked || docked.window.isDestroyed() || docked.window.isFullScreen() || docked.window.isMaximized()) return;
+    const current = docked.window.getBounds();
+    const { assigned, previous } = docked;
+    if (
+      current.x === assigned.x &&
+      current.y === assigned.y &&
+      current.width === assigned.width &&
+      current.height === assigned.height
+    ) {
+      docked.window.setBounds(previous);
     }
-    w.show();
-    w.focus();
+  }
+
+  showInteractiveWindow(owner?: BrowserWindow | null, preferred = this.preferredLayout, defaultUrl = BROWSER_HOME): void {
+    const win = this.ensureWindow();
+    const workbench = owner && !owner.isDestroyed() ? owner : undefined;
+    const display = workbench ? screen.getDisplayMatching(workbench.getBounds()) : screen.getPrimaryDisplay();
+    const area = display.workArea;
+    const split =
+      preferred === 'side' &&
+      workbench &&
+      !workbench.isFullScreen() &&
+      !workbench.isMaximized() &&
+      area.width >= WORKBENCH_MIN_WIDTH + BROWSER_MIN_WIDTH + WINDOW_GAP;
+    this.layout = split ? 'side' : 'popup';
+
+    if (win.isMinimized()) win.restore();
+    if (win.isMaximized()) win.unmaximize();
+
+    if (split && workbench) {
+      if (this.docked && this.docked.window !== workbench) this.restoreWorkbench();
+      const previous = this.docked?.previous ?? workbench.getBounds();
+      const browserWidth = Math.min(
+        660,
+        Math.max(BROWSER_MIN_WIDTH, Math.round(area.width * 0.37)),
+        area.width - WORKBENCH_MIN_WIDTH - WINDOW_GAP
+      );
+      const workbenchWidth = area.width - browserWidth - WINDOW_GAP;
+      win.setParentWindow(null);
+      workbench.setBounds({ ...area, width: workbenchWidth });
+      this.docked = { window: workbench, previous, assigned: workbench.getBounds() };
+      win.setBounds({ ...area, x: area.x + workbenchWidth + WINDOW_GAP, width: browserWidth });
+    } else {
+      this.restoreWorkbench();
+      win.setParentWindow(workbench?.isFullScreen() ? workbench : null);
+      const width = Math.min(540, Math.max(360, Math.round(area.width * 0.45)));
+      const height = Math.min(540, Math.max(300, Math.round(area.height * 0.6)));
+      const anchor = workbench?.getBounds() ?? area;
+      win.setBounds({
+        x: Math.max(area.x, Math.min(area.x + area.width - width, anchor.x + anchor.width - width - WINDOW_GAP)),
+        y: Math.max(area.y, Math.min(area.y + area.height - height, anchor.y + WINDOW_GAP)),
+        width,
+        height
+      });
+    }
+
+    if (!win.isVisible()) win.showInactive();
+    else if (this.layout === 'popup') win.moveTop();
+    if (!win.webContents.getURL() && !win.webContents.isLoading() && !this.failedUrl) {
+      void this.loadPage(defaultUrl).catch(() => {});
+    }
+    this.notify();
+  }
+
+  async control(command: ControlledBrowserCommand, owner?: BrowserWindow | null): Promise<void> {
+    if (command.action === 'layout') {
+      this.preferredLayout = command.layout;
+      this.showInteractiveWindow(owner, command.layout);
+      return;
+    }
+    if (command.action === 'navigate') {
+      await this.loadPage(command.url);
+      return;
+    }
+    const win = this.win;
+    if (!win || win.isDestroyed()) return;
+    const history = win.webContents.navigationHistory;
+    switch (command.action) {
+      case 'back':
+        if (history.canGoBack()) history.goBack();
+        break;
+      case 'forward':
+        if (history.canGoForward()) history.goForward();
+        break;
+      case 'reload':
+        if (this.failedUrl) await this.loadPage(this.failedUrl);
+        else win.webContents.reload();
+        break;
+      case 'close':
+        this.restoreWorkbench();
+        win.hide();
+        break;
+    }
+  }
+
+  private async waitForPageSettle(maxMs = 900): Promise<void> {
+    const start = Date.now();
+    if (this.isUsingExternalCdp()) {
+      await new Promise((r) => setTimeout(r, 180));
+      while (Date.now() - start < maxMs) {
+        try {
+          const readyState = await this.evalExternalJs('document.readyState');
+          if (readyState === 'complete' || readyState === 'interactive') break;
+        } catch {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      await new Promise((r) => setTimeout(r, 140));
+      return;
+    }
+
+    const w = this.win;
+    if (!w || w.isDestroyed()) return;
+    await new Promise((r) => setTimeout(r, 150));
+    while (w.webContents.isLoadingMainFrame() && Date.now() - start < maxMs) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await new Promise((r) => setTimeout(r, 140));
+  }
+
+  private async loadPage(input: string): Promise<void> {
+    const url = httpUrl(input);
+    if (this.isUsingExternalCdp()) {
+      await this.externalCdp!.client.send('Page.navigate', { url });
+      await this.waitForPageSettle(1800);
+      return;
+    }
+    try {
+      await this.ensureWindow().loadURL(url);
+    } catch {
+      throw new Error(this.pageError || '网页导航未完成，请重试。');
+    }
   }
 
   async navigate(url: string): Promise<BrowserSemanticSnapshot> {
-    const w = this.ensureWindow(false);
-    const normalized = /^https?:\/\//i.test(url) ? url : `https://${url}`;
-    await w.loadURL(normalized).catch(() => {});
-    await new Promise((r) => setTimeout(r, 750));
-    return await this.snapshot();
+    await this.loadPage(url);
+    await this.waitForPageSettle(950);
+    return this.snapshot();
+  }
+
+  async verifyCheck(check: BrowserCheck): Promise<boolean> {
+    if (this.isUsingExternalCdp()) {
+      try {
+        const res = await this.evalExternalJs(`
+          (() => {
+            const check = ${JSON.stringify(check)};
+            if (location.href !== check.url && !location.href.startsWith(check.url)) return false;
+            const normalize = (t) => (t || '').replace(/\\s+/g, ' ').trim();
+            if (check.type === 'page_text') {
+              return normalize(document.body?.innerText || '').includes(normalize(check.expected));
+            }
+            const inputs = Array.from(document.querySelectorAll('input:not([type="password"]), textarea, select'));
+            const matched = inputs.filter((el) => {
+              const labels = [el.getAttribute('aria-label'), el.placeholder, ...Array.from(el.labels || []).map((l) => l.textContent)];
+              return labels.some((l) => l && normalize(l) === normalize(check.label));
+            });
+            return matched.length === 1 && matched[0].value === check.expected;
+          })();
+        `);
+        return Boolean(res);
+      } catch {
+        return false;
+      }
+    }
+
+    const contents = this.win?.webContents;
+    if (!contents || contents.isDestroyed() || contents.getURL() !== check.url) return false;
+    const mainFrame = contents.mainFrame;
+    const origin = new URL(check.url).origin;
+    const matches: Array<string | boolean> = [];
+    for (const frame of mainFrame.framesInSubtree) {
+      if (!frame.url || new URL(frame.url).origin !== origin) continue;
+      const result = await frame.executeJavaScript(`
+        (() => {
+          const check = ${JSON.stringify(check)};
+          const visible = (el) => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+          const normalize = (text) => text.replace(/\\s+/g, ' ').trim();
+          const roots = [document];
+          const matches = [];
+          for (const root of roots) {
+            for (const el of root.querySelectorAll('*')) {
+              if (el.shadowRoot) roots.push(el.shadowRoot);
+            }
+            if (check.type === 'page_text') {
+              const text = root === document ? document.body?.innerText : [...root.children]
+                .filter(visible).map((el) => el.innerText).join(' ');
+              if (normalize(text || '').includes(normalize(check.expected))) matches.push(true);
+              continue;
+            }
+            for (const el of root.querySelectorAll('input:not([type="password"]), textarea, select')) {
+              if (!visible(el)) continue;
+              const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+                .map((id) => root.getElementById(id)?.textContent || '').join(' ');
+              const labels = [el.getAttribute('aria-label'), labelledBy, el.placeholder,
+                ...[...(el.labels || [])].map((label) => label.textContent)];
+              if (labels.some((label) => label && normalize(label) === normalize(check.label))) matches.push(el.value);
+            }
+          }
+          return matches;
+        })();
+      `);
+      if (!Array.isArray(result)) return false;
+      matches.push(...result);
+    }
+    if (contents.isDestroyed() || contents.getURL() !== check.url || contents.mainFrame !== mainFrame) return false;
+    return check.type === 'page_text' ? matches.includes(true) : matches.length === 1 && matches[0] === check.expected;
+  }
+
+  private formatSnapshotLine(publicRef: string, fIdx: number, it: any): string {
+    const frameBadge = fIdx > 0 ? ` [iframe#${fIdx}]` : '';
+    const typePart = it.type ? `:${it.type}` : '';
+    const hrefPart = it.href ? ` -> ${it.href}` : '';
+    const statePart = it.stateInfo || '';
+    const disabledPart = it.disabled || '';
+    return `[@${publicRef}]${frameBadge} <${it.tag}${typePart}> "${it.txt}"${statePart}${disabledPart}${hrefPart}`;
   }
 
   // Traverses ALL frames (including cross-origin iframes via WebFrameMain.framesInSubtree!) AND nested Shadow DOMs!
   async snapshot(): Promise<BrowserSemanticSnapshot> {
-    const w = this.ensureWindow(false);
     this.refRegistry.clear();
+    const generation = ++this.snapshotIndex;
 
+    if (this.isUsingExternalCdp()) {
+      try {
+        const res = await this.evalExternalJs(`
+          (() => {
+            ${SHADOW_PIERCING_HELPERS_JS}
+            return __pilotCollectInteractive('s${generation}_ext0', 1);
+          })();
+        `);
+        const allLines: string[] = [];
+        let globalIdx = 1;
+        if (Array.isArray(res?.items)) {
+          for (const it of res.items) {
+            if (globalIdx > 110) break;
+            globalIdx++;
+            const publicRef = `b${this.nextRefId++}`;
+            this.refRegistry.set(publicRef, {
+              localAttrVal: it.localVal,
+              identity: it.identity,
+              subject: JSON.stringify([res.url, 'external', it.identity]),
+              isExternalCdp: true
+            });
+            allLines.push(this.formatSnapshotLine(publicRef, 0, it));
+          }
+        }
+        let previewDataUrl: string | undefined;
+        try {
+          const shot = await this.externalCdp!.client.send('Page.captureScreenshot', {
+            format: 'jpeg',
+            quality: 68
+          }, 3000);
+          if (shot?.data) previewDataUrl = `data:image/jpeg;base64,${shot.data}`;
+        } catch {}
+
+        const url = String(res?.url || this.externalCdp!.tabUrl || '');
+        const title = String(res?.title || this.externalCdp!.tabTitle || '');
+        this.externalCdp!.tabUrl = url;
+        this.externalCdp!.tabTitle = title;
+        return {
+          url,
+          title,
+          textExcerpt: String(res?.bodyText || '').slice(0, 3600),
+          elementsText: allLines.join('\n'),
+          frameCount: 1,
+          previewDataUrl,
+          mode: 'external_cdp'
+        };
+      } catch {
+        this.disconnectExternalBrowser();
+      }
+    }
+
+    const w = this.ensureWindow();
     const frames = w.webContents.mainFrame.framesInSubtree.filter((f) => {
       const u = f.url || '';
       return u && u !== 'about:blank' && !u.startsWith('devtools://');
@@ -195,7 +922,7 @@ export class SemanticBrowserEngine {
         const res: any = await frame.executeJavaScript(`
           (() => {
             ${SHADOW_PIERCING_HELPERS_JS}
-            return __pilotCollectInteractive('f${fIdx}', 1);
+            return __pilotCollectInteractive('s${generation}_f${fIdx}', 1);
           })();
         `);
 
@@ -207,17 +934,16 @@ export class SemanticBrowserEngine {
 
         if (Array.isArray(res?.items)) {
           for (const it of res.items) {
-            if (globalIdx > 95) break;
-            const publicRef = `b${globalIdx}`;
-            globalIdx += 1;
+            if (globalIdx > 110) break;
+            globalIdx++;
+            const publicRef = `b${this.nextRefId++}`;
             this.refRegistry.set(publicRef, {
               frame,
-              localAttrVal: it.localVal
+              localAttrVal: it.localVal,
+              identity: it.identity,
+              subject: JSON.stringify([frame.url, fIdx, it.identity])
             });
-            const frameBadge = fIdx > 0 ? ` [iframe#${fIdx}]` : '';
-            const typePart = it.type ? `:${it.type}` : '';
-            const hrefPart = it.href ? ` -> ${it.href}` : '';
-            allLines.push(`[@${publicRef}]${frameBadge} <${it.tag}${typePart}> "${it.txt}"${hrefPart}`);
+            allLines.push(this.formatSnapshotLine(publicRef, fIdx, it));
           }
         }
       } catch {
@@ -236,257 +962,322 @@ export class SemanticBrowserEngine {
     return {
       url: w.webContents.getURL(),
       title: w.webContents.getTitle() || '',
-      textExcerpt: allTextExcerpts.join('\n\n').slice(0, 3400),
+      textExcerpt: allTextExcerpts.join('\n\n').slice(0, 3600),
       elementsText: allLines.join('\n'),
       frameCount: targetFrames.length,
-      previewDataUrl
+      previewDataUrl,
+      mode: 'builtin'
     };
   }
 
-  async clickRef(ref: string): Promise<{ message: string; snapshot: BrowserSemanticSnapshot }> {
+  private async runInTarget(target: Pick<RefTarget, 'frame' | 'isExternalCdp'>, jsBody: string): Promise<any> {
+    if (target.isExternalCdp) {
+      return this.evalExternalJs(jsBody);
+    }
+    if (!target.frame || target.frame.isDestroyed()) {
+      return null;
+    }
+    return target.frame.executeJavaScript(jsBody);
+  }
+
+  getActionSubject(ref: string): string | undefined {
+    return this.refRegistry.get(ref.replace(/^@/, '').trim())?.subject;
+  }
+
+  async clickRef(ref: string, signal?: AbortSignal): Promise<BrowserActionResult> {
+    return this.actOnRef(ref, { type: 'click' }, signal);
+  }
+
+  async fillRef(ref: string, text: string, pressEnter = false, signal?: AbortSignal): Promise<BrowserActionResult> {
+    return this.actOnRef(ref, { type: 'fill', text, pressEnter }, signal);
+  }
+
+  private async actOnRef(
+    ref: string,
+    action: { type: 'click' } | { type: 'fill'; text: string; pressEnter: boolean },
+    signal?: AbortSignal
+  ): Promise<BrowserActionResult> {
+    const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
+    const finish = async (outcome: BrowserActionResult['outcome'], message: string) =>
+      ({ message, outcome, snapshot: await this.snapshot() });
+    if (!target) return finish('blocked', '控件编号已过期，请刷新后重新定位。');
+
+    signal?.throwIfAborted();
+    try {
+      const result = await this.runInTarget(target, `
+        (() => {
+          ${SHADOW_PIERCING_HELPERS_JS}
+          const action = ${JSON.stringify(action)};
+          const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
+          if (!el || __pilotIdentity(el) !== ${JSON.stringify(target.identity)}) return { blocked: '控件已经变化，请重新定位。' };
+          const blocked = __pilotBlocked(el);
+          if (blocked) return { blocked };
+          if (action.type === 'click') {
+            el.click();
+            return {};
+          }
+          const edit = el.isContentEditable;
+          if (!edit && !el.matches('textarea:not([readonly]), input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=button]):not([type=submit]):not([type=reset]):not([type=hidden]):not([readonly])')) {
+            return { blocked: '目标不是可填写的文本字段。' };
+          }
+          const readValue = () => edit ? el.innerText : el.value;
+          el.focus();
+          if (edit) el.innerText = action.text;
+          else {
+            const prototype = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, action.text);
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          if (!el.isConnected || readValue() !== action.text) return { unknown: true };
+          if (action.pressEnter) {
+            if (el.form && !el.form.noValidate && ![...el.form.elements].every((control) => !control.willValidate || control.validity.valid)) {
+              return { blocked: '表单校验未通过，尚未提交。' };
+            }
+            if (el.form) HTMLFormElement.prototype.requestSubmit.call(el.form);
+            else el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+          }
+          return {};
+        })();
+      `);
+      if (!result) return finish('unknown', '操作期间目标发生变化，请先核对结果。');
+      if (result.blocked) return finish('blocked', result.blocked);
+      if (result.unknown) return finish('unknown', '所填内容未核实，请重新观察。');
+      if (action.type === 'click') return finish('dispatched', '已发出点击，请核对页面反馈。');
+      return action.pressEnter ? finish('dispatched', '已发出一次提交，请核对页面回执。') :
+        finish('verified', '已写入并读回匹配的字段值。');
+    } catch {
+      return finish('unknown', '操作结果未确认。请先观察页面，避免重复操作。');
+    }
+  }
+
+  async hoverRef(ref: string): Promise<{ message: string; snapshot: BrowserSemanticSnapshot }> {
     const cleanRef = ref.replace(/^@/, '').trim();
     const target = this.refRegistry.get(cleanRef);
-
-    if (!target || target.frame.isDestroyed()) {
+    if (!target) {
       const snap = await this.snapshot();
-      return {
-        message: `未找到或已刷新的元素 @${cleanRef}，已重新扫描全页（含 iframe 与 Shadow DOM），请使用最新 @b 编号。`,
-        snapshot: snap
-      };
+      return { message: `未找到元素 @${cleanRef}，已刷新最新 @b 列表。`, snapshot: snap };
     }
 
-    const clicked: any = await target.frame.executeJavaScript(`
-      (() => {
+    const hovered: any = await this.runInTarget(
+      target,
+      `(() => {
         ${SHADOW_PIERCING_HELPERS_JS}
         const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
         if (!el) return { ok: false, label: '' };
         el.scrollIntoView({ block: 'center', behavior: 'instant' });
-        const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.tagName).replace(/\\s+/g, ' ').trim().slice(0, 50);
-        el.focus();
-        el.click();
+        const r = el.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, clientX: cx, clientY: cy }));
+        el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: cx, clientY: cy }));
+        el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, clientX: cx, clientY: cy }));
+        const label = (el.innerText || el.getAttribute('aria-label') || el.tagName).replace(/\\s+/g, ' ').trim().slice(0, 50);
         return { ok: true, label };
-      })();
-    `);
+      })()`
+    );
 
-    await new Promise((r) => setTimeout(r, 650));
+    await new Promise((r) => setTimeout(r, 380));
     const snap = await this.snapshot();
     return {
-      message: clicked?.ok
-        ? `已穿透点击元素 [@${cleanRef}] "${clicked.label}"`
-        : `元素 [@${cleanRef}] 已不在当前视图中`,
+      message: hovered?.ok ? `已悬停于元素 [@${cleanRef}] "${hovered.label}"（展开悬浮菜单/提示）` : `悬停 [@${cleanRef}] 失败`,
       snapshot: snap
     };
   }
 
-  async fillRef(
+  async selectOptionRef(
     ref: string,
-    text: string,
-    pressEnter = true
+    optionValueOrLabel: string
   ): Promise<{ message: string; snapshot: BrowserSemanticSnapshot }> {
     const cleanRef = ref.replace(/^@/, '').trim();
     const target = this.refRegistry.get(cleanRef);
-    const w = this.ensureWindow(false);
-
-    if (!target || target.frame.isDestroyed()) {
+    if (!target) {
       const snap = await this.snapshot();
-      return { message: `未找到输入框 @${cleanRef}，请参考最新 @b 列表。`, snapshot: snap };
+      return { message: `未找到下拉控件 @${cleanRef}，请参考最新 @b 列表。`, snapshot: snap };
     }
 
-    const res: any = await target.frame.executeJavaScript(`
-      (() => {
+    const res: any = await this.runInTarget(
+      target,
+      `(() => {
         ${SHADOW_PIERCING_HELPERS_JS}
         const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
-        if (!el) return { ok: false };
-        el.scrollIntoView({ block: 'center', behavior: 'instant' });
-        el.focus();
+        if (!el) return { ok: false, reason: 'not_found' };
+        const q = ${JSON.stringify(optionValueOrLabel.trim())};
+        const qLower = q.toLowerCase();
 
-        if (el.isContentEditable) {
-          el.innerText = ${JSON.stringify(text)};
-        } else {
-          const proto = el.tagName === 'TEXTAREA'
-            ? window.HTMLTextAreaElement.prototype
-            : window.HTMLInputElement.prototype;
-          const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-          if (nativeSetter) nativeSetter.call(el, ${JSON.stringify(text)});
-          else el.value = ${JSON.stringify(text)};
+        if (el.tagName === 'SELECT') {
+          const opts = Array.from(el.options || []);
+          const matched = opts.find((o) => o.value === q || (o.text || '').trim() === q)
+            || opts.find((o) => (o.text || '').toLowerCase().includes(qLower) || (o.value || '').toLowerCase().includes(qLower));
+          if (!matched) return { ok: false, reason: 'option_not_found' };
+          el.value = matched.value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: true, picked: matched.text || matched.value };
         }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
 
-        if (${pressEnter ? 'true' : 'false'}) {
-          el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-          if (el.form) {
-            try { el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); } catch {}
-          }
+        // Custom ARIA combobox/select: click to open, then match visible option
+        el.click();
+        const ariaOpts = Array.from(document.querySelectorAll('[role="option"], li, .ant-select-item-option, .el-select-dropdown__item'));
+        const found = ariaOpts.find((n) => (n.innerText || '').trim() === q)
+          || ariaOpts.find((n) => (n.innerText || '').toLowerCase().includes(qLower));
+        if (found) {
+          found.click();
+          return { ok: true, picked: (found.innerText || q).trim().slice(0, 40) };
         }
-        return { ok: true };
-      })();
-    `);
+        return { ok: true, picked: '已展开下拉列表，请从最新 @b 选项中点击目标项' };
+      })()`
+    );
 
-    if (pressEnter) {
-      w.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-      w.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-    }
-
-    await new Promise((r) => setTimeout(r, 700));
+    await this.waitForPageSettle(500);
     const snap = await this.snapshot();
     return {
       message: res?.ok
-        ? `已在 [@${cleanRef}] 填入「${text}」${pressEnter ? '并提交' : ''}`
-        : `填写 [@${cleanRef}] 失败`,
+        ? `已在 [@${cleanRef}] 选择「${res.picked}」`
+        : `下拉选择失败（${res?.reason || '未找到匹配项'}）`,
       snapshot: snap
     };
   }
 
-  // Silent Native Local File Upload via CDP DOM.setFileInputFiles (pierces iframes & Shadow DOMs with ZERO OS dialog!)
-  async uploadFiles(
-    ref: string | undefined,
-    filePaths: string[]
-  ): Promise<{ message: string; snapshot: BrowserSemanticSnapshot }> {
-    const validFiles = filePaths.filter((p) => p && fs.existsSync(p));
-    if (validFiles.length === 0) {
-      const snap = await this.snapshot();
-      return {
-        message: `上传失败：未找到有效的本地文件路径（传入：${filePaths.join(', ')}）`,
-        snapshot: snap
-      };
+  async pressPageKey(keyName: string): Promise<{ message: string; snapshot: BrowserSemanticSnapshot }> {
+    const key = keyName.trim() || 'Enter';
+    if (this.isUsingExternalCdp()) {
+      await this.evalExternalJs(`
+        (() => {
+          const target = document.activeElement || document.body;
+          target?.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true }));
+          target?.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true }));
+        })()
+      `).catch(() => {});
+    } else {
+      const w = this.ensureWindow();
+      w.webContents.sendInputEvent({ type: 'keyDown', keyCode: key });
+      w.webContents.sendInputEvent({ type: 'keyUp', keyCode: key });
     }
+    await this.waitForPageSettle(450);
+    const snap = await this.snapshot();
+    return { message: `已在网页内按下按键「${key}」`, snapshot: snap };
+  }
 
-    const w = this.ensureWindow(false);
+  async waitForText(
+    expectedText: string, timeoutMs = 5000, signal?: AbortSignal, expectedUrl?: string
+  ): Promise<{ found: boolean; snapshot: BrowserSemanticSnapshot }> {
+    const expected = expectedText.trim();
+    const url = expectedUrl || (this.isUsingExternalCdp()
+      ? String(await this.evalExternalJs('location.href'))
+      : this.win?.webContents.getURL() || '');
+    const deadline = Date.now() + Math.min(15000, Math.max(100, timeoutMs));
+    while (expected && url) {
+      signal?.throwIfAborted();
+      if (await this.verifyCheck({ type: 'page_text', url, expected }).catch(() => false)) {
+        return { found: true, snapshot: await this.snapshot() };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(125, remaining), undefined, { signal });
+    }
+    return { found: false, snapshot: await this.snapshot() };
+  }
+
+  async uploadFiles(ref: string | undefined, files: string[], signal?: AbortSignal): Promise<BrowserActionResult> {
+    const finish = async (outcome: BrowserActionResult['outcome'], message: string) =>
+      ({ message, outcome, snapshot: await this.snapshot() });
+    if (!files.length || files.some((file) => !fs.statSync(file, { throwIfNoEntry: false })?.isFile())) {
+      return finish('blocked', '有附件不是可用的本地文件，未选择任何文件。');
+    }
     const cleanRef = (ref || '').replace(/^@/, '').trim();
-    const targetEntry = cleanRef ? this.refRegistry.get(cleanRef) : undefined;
-    const candidateFrames = targetEntry && !targetEntry.frame.isDestroyed()
-      ? [targetEntry.frame, ...w.webContents.mainFrame.framesInSubtree]
-      : w.webContents.mainFrame.framesInSubtree;
-
-    const uploadMarker = `pilot_up_${Date.now()}`;
-    let markedFrame: WebFrameMain | null = null;
-
-    for (const frame of candidateFrames) {
-      try {
-        const marked = await frame.executeJavaScript(`
+    const target = this.refRegistry.get(cleanRef);
+    if (cleanRef && !target) return finish('blocked', '上传控件编号已过期。');
+    const external = this.isUsingExternalCdp() ? this.externalCdp!.client : undefined;
+    const win = external ? undefined : this.ensureWindow();
+    const contexts = target ? [target] : external ? [{ isExternalCdp: true }] :
+      win!.webContents.mainFrame.framesInSubtree.map((frame) => ({ frame }));
+    const marker = crypto.randomUUID();
+    const marked: Array<Pick<RefTarget, 'frame' | 'isExternalCdp'>> = [];
+    const dbg = win?.webContents.debugger;
+    let attachedHere = false;
+    let dispatched = false;
+    try {
+      let count = 0;
+      for (const context of contexts) {
+        signal?.throwIfAborted();
+        const found = await this.runInTarget(context, `
           (() => {
             ${SHADOW_PIERCING_HELPERS_JS}
-            let inputEl = null;
-            const refVal = ${JSON.stringify(targetEntry?.localAttrVal || '')};
-            if (refVal) {
-              const byRef = __pilotFindByRefDeep(document, refVal);
-              if (byRef) {
-                if (byRef.tagName === 'INPUT' && byRef.type === 'file') {
-                  inputEl = byRef;
-                } else {
-                  inputEl = byRef.querySelector?.('input[type="file"]') || byRef.closest?.('form,div,label')?.querySelector?.('input[type="file"]');
-                }
-              }
-            }
-            if (!inputEl) {
-              inputEl = __pilotFindFirstFileInputDeep(document);
-            }
-            if (!inputEl) return false;
-            inputEl.setAttribute('data-pilot-upload-marker', ${JSON.stringify(uploadMarker)});
-            return true;
+            const target = ${JSON.stringify(target ? [target.localAttrVal, target.identity] : null)};
+            const el = target ? __pilotFindByRefDeep(document, target[0]) : null;
+            if (target && (!el || __pilotIdentity(el) !== target[1])) return 0;
+            const candidates = __pilotFindFileInputs(document).filter((item) =>
+              !item.matches(':disabled') && !item.closest('[aria-disabled="true"],[inert]') &&
+              (item.multiple || ${files.length} === 1) && (!el || el === item || el.contains(item) || el.control === item));
+            if (candidates.length === 1) candidates[0].dataset.pilotUploadMarker = ${JSON.stringify(marker)};
+            return candidates.length;
           })();
-        `);
-        if (marked) {
-          markedFrame = frame;
-          break;
-        }
-      } catch {}
-    }
+        `).catch(() => 0);
+        if (found === 1) marked.push(context);
+        count += Number(found) || 0;
+      }
+      if (count !== 1) return finish('blocked', count > 1 ? '有多个匹配的上传控件，请指定一个。' : '指定控件不可用，未改用其他控件。');
 
-    if (!markedFrame) {
-      const snap = await this.snapshot();
-      return {
-        message: '未在当前网页（含所有 iframe 与 Shadow DOM）中找到 <input type="file"> 上传控件。如果该页面需先点击按钮动态创建上传框，请先 click_ref 对应按钮再调用 upload_files。',
-        snapshot: snap
-      };
-    }
-
-    const dbg = w.webContents.debugger;
-    let attachedHere = false;
-    try {
-      if (!dbg.isAttached()) {
+      if (dbg && !dbg.isAttached()) {
         dbg.attach('1.3');
         attachedHere = true;
       }
-      await dbg.sendCommand('DOM.enable');
-      // DOM.getFlattenedDocument with depth:-1 and pierce:true natively pierces ALL iframes & Shadow DOMs in Blink!
-      const { nodes } = await dbg.sendCommand('DOM.getFlattenedDocument', {
-        depth: -1,
-        pierce: true
-      });
-
-      const targetNode = (nodes as any[]).find((n) => {
-        const attrs: string[] = n.attributes || [];
-        for (let i = 0; i < attrs.length; i += 2) {
-          if (attrs[i] === 'data-pilot-upload-marker' && attrs[i + 1] === uploadMarker) {
-            return true;
-          }
-        }
-        return false;
-      });
-
-      if (!targetNode?.backendNodeId) {
-        throw new Error('CDP 未能定位到上传控件节点');
-      }
-
-      await dbg.sendCommand('DOM.setFileInputFiles', {
-        files: validFiles,
-        backendNodeId: targetNode.backendNodeId
-      });
-
-      // Trigger standard input & change events so React / Vue / AntD / ElementPlus uploaders react immediately!
-      await markedFrame.executeJavaScript(`
+      const command = (method: string, args?: Record<string, unknown>) =>
+        external ? external.send(method, args) : dbg!.sendCommand(method, args);
+      await command('DOM.enable');
+      const { nodes } = await command('DOM.getFlattenedDocument', { depth: -1, pierce: true });
+      const node = nodes.find((entry: { attributes?: string[] }) => entry.attributes?.some(
+        (attribute, i) => i % 2 === 0 && attribute === 'data-pilot-upload-marker' && entry.attributes?.[i + 1] === marker
+      ));
+      if (!node?.backendNodeId) return finish('blocked', '上传控件已经变化，请重新定位。');
+      signal?.throwIfAborted();
+      dispatched = true;
+      await command('DOM.setFileInputFiles', { files, backendNodeId: node.backendNodeId });
+      const names = await this.runInTarget(marked[0], `
         (() => {
           ${SHADOW_PIERCING_HELPERS_JS}
-          const walker = document.createTreeWalker(document, NodeFilter.SHOW_ELEMENT);
-          const findMarked = (root) => {
-            const d = root.querySelector?.('[data-pilot-upload-marker="${uploadMarker}"]');
-            if (d) return d;
-            const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-            let cur = w.currentNode;
-            while (cur) {
-              if (cur.shadowRoot) {
-                const sub = findMarked(cur.shadowRoot);
-                if (sub) return sub;
-              }
-              cur = w.nextNode();
-            }
-            return null;
-          };
-          const el = findMarked(document);
-          if (el) {
-            el.removeAttribute('data-pilot-upload-marker');
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-          }
+          const el = __pilotFindFileInputs(document).find((item) => item.dataset.pilotUploadMarker === ${JSON.stringify(marker)});
+          return el ? [...el.files].map((file) => file.name) : null;
         })();
       `);
+      return JSON.stringify(names) === JSON.stringify(files.map((file) => path.basename(file)))
+        ? finish('verified', '已核实目标控件选定的文件。请查询页面回执确认服务端接收。')
+        : finish('unknown', '没有保留可核实的附件选择状态。请查询回执，避免重新上传。');
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return finish(dispatched ? 'unknown' : 'blocked', dispatched ? '附件选择结果未知，请先查询回执。' : '未能选择文件。');
     } finally {
-      if (attachedHere && dbg.isAttached()) {
+      if (attachedHere && dbg?.isAttached()) {
         try { dbg.detach(); } catch {}
       }
+      await Promise.all(marked.map((context) => this.runInTarget(context, `
+        (() => {
+          ${SHADOW_PIERCING_HELPERS_JS}
+          __pilotFindFileInputs(document).find((item) => item.dataset.pilotUploadMarker === ${JSON.stringify(marker)})?.removeAttribute('data-pilot-upload-marker');
+        })();
+      `).catch(() => {})));
     }
-
-    await new Promise((r) => setTimeout(r, 750));
-    const snap = await this.snapshot();
-    return {
-      message: `✅ 已通过 CDP 免弹窗静默上传 ${validFiles.length} 个本地文件：${validFiles.map((f) => f.split(/[\\/]/).pop()).join(', ')}`,
-      snapshot: snap
-    };
   }
 
   async scroll(direction: 'down' | 'up'): Promise<BrowserSemanticSnapshot> {
-    const w = this.ensureWindow(false);
-    const dy = direction === 'down' ? 620 : -620;
+    const dy = direction === 'down' ? 640 : -640;
+    if (this.isUsingExternalCdp()) {
+      await this.evalExternalJs(`window.scrollBy({ top: ${dy}, behavior: 'instant' });`);
+      await new Promise((r) => setTimeout(r, 220));
+      return this.snapshot();
+    }
+    const w = this.ensureWindow();
     await w.webContents.executeJavaScript(`window.scrollBy(0, ${dy});`);
-    await new Promise((r) => setTimeout(r, 300));
-    return await this.snapshot();
+    await new Promise((r) => setTimeout(r, 220));
+    return this.snapshot();
   }
 
   destroy(): void {
+    this.disconnectExternalBrowser();
     if (this.win && !this.win.isDestroyed()) {
       this.win.removeAllListeners('close');
+      this.win.removeAllListeners('hide');
       this.win.destroy();
     }
     this.win = null;

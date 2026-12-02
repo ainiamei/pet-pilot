@@ -1,10 +1,11 @@
-﻿# PetPilot v2 Semantic Native Driver (Windows 10/11 - UIAutomation InvokePattern + ValuePattern + Win32)
+﻿# PetPilot v3 Semantic Native Driver (Windows 10/11 - Stateful UIAutomation + Win32 + Pre-Click HitTest)
 param(
     [Parameter(Position=0)][string]$Cmd = "help",
     [Parameter(Position=1)][string]$A1 = "",
     [Parameter(Position=2)][string]$A2 = "",
     [Parameter(Position=3)][string]$A3 = "",
-    [Parameter(Position=4)][string]$A4 = ""
+    [Parameter(Position=4)][string]$A4 = "",
+    [Parameter(Position=5)][string]$A5 = ""
 )
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -20,6 +21,7 @@ public class WinPilot {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
@@ -28,13 +30,323 @@ public class WinPilot {
     public const uint MOUSEEVENTF_LEFTUP = 0x0004;
     public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
     public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+    public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     public const uint MOUSEEVENTF_WHEEL = 0x0800;
+    public const uint MOUSEEVENTF_HWHEEL = 0x1000;
+    public const uint KEYEVENTF_KEYUP = 0x0002;
 }
 "@
 
+function Initialize-PilotMacro {
+    if (-not ('PilotMacro' -as [type])) {
+        Add-Type @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class PilotMacro {
+    [StructLayout(LayoutKind.Sequential)] private struct Point { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)] private struct Rect { public int left, top, right, bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct Mouse { public Point point; public uint data, flags, time; public UIntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] private struct Key { public uint key, scan, flags, time; public UIntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] private struct Message {
+        public IntPtr window; public uint message; public UIntPtr wparam; public IntPtr lparam; public uint time; public Point point; public uint reserved;
+    }
+    private delegate IntPtr Hook(int code, IntPtr message, IntPtr data);
+    [DllImport("user32.dll", SetLastError=true)] private static extern IntPtr SetWindowsHookEx(int id, Hook call, IntPtr module, uint thread);
+    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+    [DllImport("user32.dll")] private static extern int GetMessage(out Message msg, IntPtr hwnd, uint min, uint max);
+    [DllImport("user32.dll")] private static extern bool PeekMessage(out Message msg, IntPtr hwnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint thread, uint message, UIntPtr wparam, IntPtr lparam);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string name);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder buf, int size);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+
+    public sealed class WindowInfo {
+        public string id, title;
+        public int x, y, width, height;
+        public bool Contains(int px, int py) { return px >= x && py >= y && px < x + width && py < y + height; }
+    }
+    public sealed class Step {
+        public string kind;
+        public WindowInfo window;
+        public double at;
+        public int x, y, x2, y2, key, flags, dx, dy;
+    }
+    public sealed class Result {
+        public bool ok, incomplete;
+        public Step[] steps;
+        public string error;
+    }
+
+    private static readonly object gate = new object();
+    private static readonly List<Step> steps = new List<Step>();
+    private static readonly Hook mouseHook = OnMouse;
+    private static readonly Hook keyHook = OnKey;
+    private static Thread worker;
+    private static uint workerId;
+    private static bool active, incomplete;
+    private static Step pressed;
+
+    private static WindowInfo GetWindow(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return null;
+        int pid;
+        Rect rect;
+        GetWindowThreadProcessId(hwnd, out pid);
+        if (pid == 0 || !GetWindowRect(hwnd, out rect)) return null;
+        try {
+            using (var process = Process.GetProcessById(pid)) {
+                string id = process.ProcessName;
+                if (id.Equals("electron", StringComparison.OrdinalIgnoreCase) ||
+                    id.IndexOf("petpilot", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+                var title = new StringBuilder(512);
+                GetWindowText(hwnd, title, title.Capacity);
+                return new WindowInfo {
+                    id = id, title = title.ToString(), x = rect.left, y = rect.top,
+                    width = rect.right - rect.left, height = rect.bottom - rect.top
+                };
+            }
+        } catch { return null; }
+    }
+
+    private static bool Held(int key) { return GetAsyncKeyState(key) < 0; }
+    private static int Modifiers() { return (Held(17) ? 1 : 0) | (Held(18) ? 2 : 0) | (Held(16) ? 4 : 0); }
+    private static bool Allowed(uint key, int flags) {
+        bool navigation = key == 8 || key == 9 || key == 13 || key == 27 ||
+                          (key >= 33 && key <= 40) || key == 45 || key == 46 || (key >= 112 && key <= 123);
+        bool shortcut = (flags & 3) != 0 && ((key >= 48 && key <= 90) || (key >= 186 && key <= 222));
+        return navigation || shortcut;
+    }
+
+    private static IntPtr OnMouse(int code, IntPtr message, IntPtr data) {
+        if (code >= 0 && message.ToInt64() != 0x200) {
+            lock (gate) {
+                try { if (active) RecordMouse(message.ToInt32(), Marshal.PtrToStructure<Mouse>(data)); }
+                catch { incomplete = true; }
+            }
+        }
+        return CallNextHookEx(IntPtr.Zero, code, message, data);
+    }
+
+    private static void Add(Step step) {
+        if (steps.Count < 250) steps.Add(step);
+        else incomplete = true;
+    }
+
+    private static void RecordMouse(int message, Mouse mouse) {
+        if ((mouse.flags & 1) != 0) return;
+        if (message == 0x202 || message == 0x205) {
+            if (pressed == null) return;
+            var step = pressed;
+            pressed = null;
+            if (Math.Abs(step.x - mouse.point.x) > 4 || Math.Abs(step.y - mouse.point.y) > 4) {
+                if (step.kind != "left" || step.flags != 0 || !step.window.Contains(mouse.point.x, mouse.point.y)) {
+                    incomplete = true;
+                    return;
+                }
+                step.kind = "drag";
+                step.x2 = mouse.point.x;
+                step.y2 = mouse.point.y;
+            }
+            Add(step);
+            return;
+        }
+        var window = GetWindow(GetAncestor(WindowFromPoint(mouse.point), 2));
+        if (window == null) return;
+        var input = new Step { window = window, at = mouse.time, x = mouse.point.x, y = mouse.point.y, flags = Modifiers() };
+        switch (message) {
+        case 0x201: case 0x204:
+            input.kind = message == 0x201 ? "left" : "right";
+            pressed = input;
+            break;
+        case 0x20A: case 0x20E:
+            input.kind = "scroll";
+            int delta = unchecked((short)(mouse.data >> 16));
+            if (message == 0x20A) input.dy = delta;
+            else input.dx = delta;
+            Add(input);
+            break;
+        case 0x207: case 0x20B:
+            incomplete = true;
+            break;
+        }
+    }
+
+    private static IntPtr OnKey(int code, IntPtr message, IntPtr data) {
+        if (code >= 0 && (message.ToInt64() == 0x100 || message.ToInt64() == 0x104)) {
+            lock (gate) {
+                try {
+                    Key key = Marshal.PtrToStructure<Key>(data);
+                    if (active && (key.flags & 16) == 0 && !(key.key >= 160 && key.key <= 165)) {
+                        var window = GetWindow(GetForegroundWindow());
+                        if (window != null) {
+                            int flags = Modifiers();
+                            if (key.key == 82 && flags == 2) return CallNextHookEx(IntPtr.Zero, code, message, data);
+                            if (Allowed(key.key, flags)) Add(new Step { kind = "key", window = window, at = key.time, key = (int)key.key, flags = flags });
+                            else incomplete = true;
+                        }
+                    }
+                } catch { incomplete = true; }
+            }
+        }
+        return CallNextHookEx(IntPtr.Zero, code, message, data);
+    }
+
+    public static bool Start() {
+        if (worker != null && worker.IsAlive) return false;
+        using (var ready = new ManualResetEvent(false)) {
+            lock (gate) { steps.Clear(); incomplete = false; pressed = null; }
+            worker = new Thread(() => {
+                workerId = GetCurrentThreadId();
+                Message msg;
+                PeekMessage(out msg, IntPtr.Zero, 0, 0, 0);
+                IntPtr module = GetModuleHandle(null);
+                IntPtr mouse = SetWindowsHookEx(14, mouseHook, module, 0);
+                IntPtr key = SetWindowsHookEx(13, keyHook, module, 0);
+                lock (gate) { active = mouse != IntPtr.Zero && key != IntPtr.Zero; }
+                ready.Set();
+                if (mouse != IntPtr.Zero && key != IntPtr.Zero) while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) {}
+                if (mouse != IntPtr.Zero) UnhookWindowsHookEx(mouse);
+                if (key != IntPtr.Zero) UnhookWindowsHookEx(key);
+            });
+            worker.IsBackground = true;
+            worker.Start();
+            ready.WaitOne();
+        }
+        return active;
+    }
+
+    public static Result Stop() {
+        Result result;
+        lock (gate) {
+            if (!active) return new Result { error = "Macro recording is not active." };
+            active = false;
+            result = new Result { ok = true, incomplete = incomplete || pressed != null, steps = steps.ToArray() };
+            steps.Clear();
+            pressed = null;
+        }
+        PostThreadMessage(workerId, 0x12, UIntPtr.Zero, IntPtr.Zero);
+        worker.Join(500);
+        return result;
+    }
+
+    public static bool Focus(string id) {
+        var front = GetWindow(GetForegroundWindow());
+        if (front != null && String.Equals(front.id, id, StringComparison.OrdinalIgnoreCase)) return true;
+        foreach (var process in Process.GetProcessesByName(id)) {
+            using (process) if (process.MainWindowHandle != IntPtr.Zero && SetForegroundWindow(process.MainWindowHandle)) return true;
+        }
+        return false;
+    }
+
+    private static bool MatchesApp(WindowInfo actual, WindowInfo expected) {
+        return actual != null && String.Equals(actual.id, expected.id, StringComparison.OrdinalIgnoreCase) &&
+               actual.width > 40 && actual.height > 40;
+    }
+
+    private static int Project(int val, int recOrigin, int recSpan, int liveOrigin, int liveSpan) {
+        double norm = (double)(val - recOrigin) / Math.Max(1, recSpan);
+        return (int)Math.Round(liveOrigin + norm * liveSpan);
+    }
+
+    public static string Play(string kind, string id, string title, int wx, int wy, int w, int h,
+                              int x, int y, int x2, int y2, int key, int flags, int dx, int dy) {
+        var expected = new WindowInfo { id = id, title = title, x = wx, y = wy, width = w, height = h };
+        var live = GetWindow(GetForegroundWindow());
+        if (!MatchesApp(live, expected)) return "target_changed";
+        bool isKey = kind == "key";
+        int px = isKey ? 0 : Project(x, wx, w, live.x, live.width);
+        int py = isKey ? 0 : Project(y, wy, h, live.y, live.height);
+        int px2 = kind == "drag" ? Project(x2, wx, w, live.x, live.width) : 0;
+        int py2 = kind == "drag" ? Project(y2, wy, h, live.y, live.height) : 0;
+
+        if (isKey ? !Allowed((uint)key, flags) :
+            !MatchesApp(GetWindow(GetAncestor(WindowFromPoint(new Point { x = px, y = py }), 2)), expected))
+            return isKey ? "unsupported" : "target_changed";
+        if (kind == "drag" && !live.Contains(px2, py2)) return "target_changed";
+        int[] modifierKeys = { 17, 18, 16 };
+        for (int i = 0; i < modifierKeys.Length; i++)
+            if ((flags & (1 << i)) != 0) keybd_event((byte)modifierKeys[i], 0, 0, UIntPtr.Zero);
+        try {
+            if (isKey) {
+                uint extended = ((key >= 33 && key <= 40) || key == 45 || key == 46) ? 1u : 0u;
+                keybd_event((byte)key, 0, extended, UIntPtr.Zero);
+                keybd_event((byte)key, 0, extended | 2u, UIntPtr.Zero);
+                return null;
+            }
+            if (!SetCursorPos(px, py)) return "input_failed";
+            switch (kind) {
+            case "left": case "right": case "drag":
+                mouse_event(kind == "right" ? 0x08u : 0x02u, 0, 0, 0, UIntPtr.Zero);
+                if (kind == "drag") {
+                    for (int part = 1; part <= 12; part++) {
+                        SetCursorPos(px + (px2 - px) * part / 12, py + (py2 - py) * part / 12);
+                        Thread.Sleep(12);
+                    }
+                }
+                mouse_event(kind == "right" ? 0x10u : 0x04u, 0, 0, 0, UIntPtr.Zero);
+                return null;
+            case "scroll":
+                if (dy != 0) mouse_event(0x0800, 0, 0, dy, UIntPtr.Zero);
+                if (dx != 0) mouse_event(0x1000, 0, 0, dx, UIntPtr.Zero);
+                return null;
+            default:
+                return "unsupported";
+            }
+        } finally {
+            for (int i = modifierKeys.Length - 1; i >= 0; i--)
+                if ((flags & (1 << i)) != 0) keybd_event((byte)modifierKeys[i], 0, 2, UIntPtr.Zero);
+        }
+    }
+}
+'@
+    }
+}
+
 [WinPilot]::SetProcessDPIAware() | Out-Null
 
-function Get-TargetWindowElements([string]$appQuery) {
+$script:CachedElementsByRef = @{}
+
+function Set-ModifierState([string]$modsRaw, [bool]$down) {
+    if (-not $modsRaw) { return }
+    $flags = if ($down) { 0u } else { [WinPilot]::KEYEVENTF_KEYUP }
+    $parts = $modsRaw.ToLower() -split "\+"
+    foreach ($p in $parts) {
+        switch ($p.Trim()) {
+            { $_ -in @("ctrl", "control", "cmd", "command") } { [WinPilot]::keybd_event(0x11, 0, $flags, [UIntPtr]::Zero) }
+            { $_ -in @("alt", "opt", "option") } { [WinPilot]::keybd_event(0x12, 0, $flags, [UIntPtr]::Zero) }
+            "shift" { [WinPilot]::keybd_event(0x10, 0, $flags, [UIntPtr]::Zero) }
+        }
+    }
+}
+
+function Get-ElementValueString($el) {
+    try {
+        $vp = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+            $v = ($vp -as [System.Windows.Automation.ValuePattern]).Current.Value
+            if ($v) { return [string]$v }
+        }
+    } catch {}
+    return ""
+}
+
+function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true) {
     $root = [System.Windows.Automation.AutomationElement]::RootElement
     $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
     $collected = @()
@@ -47,27 +359,39 @@ function Get-TargetWindowElements([string]$appQuery) {
 
         $els = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
         foreach ($el in $els) {
-            if ($collected.Count -ge 85) { break }
-            $name = $el.Current.Name
-            $rect = $el.Current.BoundingRectangle
-            if ($name -and $rect.Width -ge 4 -and $rect.Height -ge 4) {
+            if ($collected.Count -ge 120) { break }
+            try {
+                if ($el.Current.IsOffscreen) { continue }
+                $name = $el.Current.Name
+                $rect = $el.Current.BoundingRectangle
                 $role = $el.Current.ControlType.ProgrammaticName -replace "ControlType\.",""
-                $collected += [PSCustomObject]@{
-                    ref = "u$idx"
-                    app = $wName
-                    role = $role
-                    label = $name
-                    value = ""
-                    x = [int]($rect.Left + $rect.Width / 2)
-                    y = [int]($rect.Top + $rect.Height / 2)
-                    w = [int]$rect.Width
-                    h = [int]$rect.Height
-                    rawEl = $el
+                $valStr = Get-ElementValueString $el
+                if (($name -or $valStr -or $role -match "Edit|Document|ComboBox") -and $rect.Width -ge 4 -and $rect.Height -ge 4) {
+                    $item = [PSCustomObject]@{
+                        ref = "u$idx"
+                        app = $wName
+                        role = $role
+                        label = if ($name) { $name.Substring(0, [Math]::Min(90, $name.Length)) } else { "" }
+                        value = if ($valStr) { $valStr.Substring(0, [Math]::Min(140, $valStr.Length)) } else { "" }
+                        x = [int]($rect.Left + $rect.Width / 2)
+                        y = [int]($rect.Top + $rect.Height / 2)
+                        w = [int]$rect.Width
+                        h = [int]$rect.Height
+                        rawEl = $el
+                    }
+                    $collected += $item
+                    $idx++
                 }
-                $idx++
-            }
+            } catch {}
         }
         if ($collected.Count -gt 0) { break }
+    }
+
+    if ($updateCache) {
+        $script:CachedElementsByRef = @{}
+        foreach ($it in $collected) {
+            $script:CachedElementsByRef[$it.ref.ToLower()] = $it
+        }
     }
     return $collected
 }
@@ -78,8 +402,32 @@ function Invoke-PilotCmd([string[]]$cArgs) {
     $A2  = if ($cArgs.Count -ge 3) { $cArgs[2] } else { "" }
     $A3  = if ($cArgs.Count -ge 4) { $cArgs[3] } else { "" }
     $A4  = if ($cArgs.Count -ge 5) { $cArgs[4] } else { "" }
+    $A5  = if ($cArgs.Count -ge 6) { $cArgs[5] } else { "" }
 
     $out = switch ($Cmd) {
+    "ping" { '{"ok":true}' }
+    "macro-start" {
+        Initialize-PilotMacro
+        @{ ok = [PilotMacro]::Start(); error = '无法监听桌面输入' } | ConvertTo-Json -Compress
+    }
+    "macro-stop" {
+        Initialize-PilotMacro
+        [PilotMacro]::Stop() | ConvertTo-Json -Compress -Depth 6
+    }
+    "macro-focus" {
+        Initialize-PilotMacro
+        @{ ok = [PilotMacro]::Focus($A1); error = '无法激活目标应用，请将录制窗口切到前台' } | ConvertTo-Json -Compress
+    }
+    "macro-step" {
+        Initialize-PilotMacro
+        $step = $A1 | ConvertFrom-Json
+        $w = $step.window
+        $errorCode = [PilotMacro]::Play($step.kind, $w.id, $w.title, $w.x, $w.y, $w.width, $w.height,
+            [int]$step.x, [int]$step.y, [int]$step.x2, [int]$step.y2, [int]$step.key, [int]$step.flags,
+            [int]$step.dx, [int]$step.dy)
+        @{ ok = -not $errorCode; code = $errorCode; error = '目标窗口已变化、被遮挡，或系统无法发送该动作' } |
+            ConvertTo-Json -Compress
+    }
     "permissions" { Write-Output '{"accessibility":true,"screenRecording":true}' }
     "mouse-pos" {
         $pt = New-Object WinPilot+POINT
@@ -92,76 +440,206 @@ function Invoke-PilotCmd([string[]]$cArgs) {
     }
     "click" {
         $x = [int][double]$A1; $y = [int][double]$A2
+        $mode = if ($A3) { $A3.ToLower() } else { "left" }
+        $mods = $A4
         [WinPilot]::SetCursorPos($x, $y) | Out-Null
-        Start-Sleep -Milliseconds 20
-        if ($A3 -eq "right") {
-            [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, [UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 20
-            [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_RIGHTUP, 0, 0, 0, [UIntPtr]::Zero)
-        } else {
-            $clicks = if ($A3 -eq "double") { 2 } else { 1 }
-            for ($i = 0; $i -lt $clicks; $i++) {
-                [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
-                Start-Sleep -Milliseconds 20
-                [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 18
+        if ($mods) { Set-ModifierState $mods $true; Start-Sleep -Milliseconds 10 }
+        try {
+            if ($mode -eq "right") {
+                [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 22
+                [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_RIGHTUP, 0, 0, 0, [UIntPtr]::Zero)
+            } elseif ($mode -eq "middle") {
+                [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0, [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 22
+                [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_MIDDLEUP, 0, 0, 0, [UIntPtr]::Zero)
+            } else {
+                $clicks = switch ($mode) { "double" { 2 } "triple" { 3 } default { 1 } }
+                for ($i = 0; $i -lt $clicks; $i++) {
+                    [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+                    Start-Sleep -Milliseconds 22
+                    [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+                    if ($i -lt ($clicks - 1)) { Start-Sleep -Milliseconds 30 }
+                }
             }
+        } finally {
+            if ($mods) { Start-Sleep -Milliseconds 10; Set-ModifierState $mods $false }
+        }
+        Write-Output '{"ok":true}'
+    }
+    "drag" {
+        $x1 = [int][double]$A1; $y1 = [int][double]$A2
+        $x2 = [int][double]$A3; $y2 = [int][double]$A4
+        $mods = $A5
+        [WinPilot]::SetCursorPos($x1, $y1) | Out-Null
+        Start-Sleep -Milliseconds 25
+        if ($mods) { Set-ModifierState $mods $true; Start-Sleep -Milliseconds 10 }
+        try {
+            [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 25
+            for ($step = 1; $step -le 14; $step++) {
+                $cx = [int]($x1 + ($x2 - $x1) * $step / 14.0)
+                $cy = [int]($y1 + ($y2 - $y1) * $step / 14.0)
+                [WinPilot]::SetCursorPos($cx, $cy) | Out-Null
+                Start-Sleep -Milliseconds 10
+            }
+            Start-Sleep -Milliseconds 25
+            [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+        } finally {
+            if ($mods) { Start-Sleep -Milliseconds 10; Set-ModifierState $mods $false }
         }
         Write-Output '{"ok":true}'
     }
     "scroll" {
         [WinPilot]::SetCursorPos([int][double]$A1, [int][double]$A2) | Out-Null
-        [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_WHEEL, 0, 0, ([int]$A3) * 120, [UIntPtr]::Zero)
+        $dy = [int]$A3
+        $dx = if ($A4) { [int]$A4 } else { 0 }
+        if ($dy -ne 0) {
+            [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_WHEEL, 0, 0, $dy * 120, [UIntPtr]::Zero)
+        }
+        if ($dx -ne 0) {
+            [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_HWHEEL, 0, 0, $dx * 120, [UIntPtr]::Zero)
+        }
         Write-Output '{"ok":true}'
     }
     "type-b64" {
         $text = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($A1))
+        $prevText = $null
+        try {
+            if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+                $prevText = [System.Windows.Forms.Clipboard]::GetText()
+            }
+        } catch {}
         [System.Windows.Forms.Clipboard]::SetText($text)
+        Start-Sleep -Milliseconds 25
         [System.Windows.Forms.SendKeys]::SendWait("^v")
+        Start-Sleep -Milliseconds 90
+        try {
+            if ($null -ne $prevText) { [System.Windows.Forms.Clipboard]::SetText($prevText) }
+        } catch {}
         Write-Output '{"ok":true}'
     }
     "key" {
-        $combo = $A1.ToLower() -replace "cmd","ctrl"
+        $combo = $A1.ToLower() -replace "cmd","ctrl" -replace "command","ctrl" -replace "option","alt" -replace "opt","alt"
+        $parts = @($combo -split "\+" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($parts.Count -eq 0) { return '{"ok":false,"error":"empty key"}' }
         $send = ""
-        if ($combo -match "ctrl\+") { $send += "^" }
-        if ($combo -match "alt\+") { $send += "%" }
-        if ($combo -match "shift\+") { $send += "+" }
-        $last = ($combo -split "\+")[-1]
-        $map = @{ "enter"="{ENTER}"; "return"="{ENTER}"; "esc"="{ESC}"; "escape"="{ESC}"; "tab"="{TAB}"; "backspace"="{BACKSPACE}" }
-        $send += if ($map.ContainsKey($last)) { $map[$last] } else { $last }
+        $mainToken = ""
+        foreach ($p in $parts) {
+            switch ($p) {
+                "ctrl" { $send += "^" }
+                "control" { $send += "^" }
+                "alt" { $send += "%" }
+                "shift" { $send += "+" }
+                default { $mainToken = $p }
+            }
+        }
+        $map = @{
+            "enter"="{ENTER}"; "return"="{ENTER}"; "esc"="{ESC}"; "escape"="{ESC}";
+            "tab"="{TAB}"; "backspace"="{BACKSPACE}"; "delete"="{DEL}"; "forwarddelete"="{DEL}"; "del"="{DEL}";
+            "space"=" "; "spacebar"=" ";
+            "up"="{UP}"; "arrowup"="{UP}"; "down"="{DOWN}"; "arrowdown"="{DOWN}";
+            "left"="{LEFT}"; "arrowleft"="{LEFT}"; "right"="{RIGHT}"; "arrowright"="{RIGHT}";
+            "home"="{HOME}"; "end"="{END}"; "pageup"="{PGUP}"; "pgup"="{PGUP}"; "pagedown"="{PGDN}"; "pgdn"="{PGDN}";
+            "f1"="{F1}"; "f2"="{F2}"; "f3"="{F3}"; "f4"="{F4}"; "f5"="{F5}"; "f6"="{F6}";
+            "f7"="{F7}"; "f8"="{F8}"; "f9"="{F9}"; "f10"="{F10}"; "f11"="{F11}"; "f12"="{F12}"
+        }
+        if ($map.ContainsKey($mainToken)) {
+            $send += $map[$mainToken]
+        } elseif ($mainToken.Length -eq 1) {
+            if ($mainToken -match '[\+\^\%\~\(\)\{\}\[\]]') {
+                $send += "{$mainToken}"
+            } else {
+                $send += $mainToken
+            }
+        } else {
+            return (@{ ok = $false; error = "unsupported key: $mainToken" } | ConvertTo-Json -Compress)
+        }
         [System.Windows.Forms.SendKeys]::SendWait($send)
         Write-Output '{"ok":true}'
     }
+    "element-at" {
+        try {
+            $pt = New-Object System.Windows.Point([double]$A1, [double]$A2)
+            $el = [System.Windows.Automation.AutomationElement]::FromPoint($pt)
+            if (-not $el) { return '{"ok":false,"trusted":true}' }
+            $proc = Get-Process -Id $el.Current.ProcessId -ErrorAction SilentlyContinue
+            $appName = if ($proc) { $proc.ProcessName } else { "" }
+            if ($appName -match "electron|PetPilot") { return '{"ok":false,"trusted":true,"isSelf":true}' }
+            $role = $el.Current.ControlType.ProgrammaticName -replace "ControlType\.",""
+            $label = $el.Current.Name
+            $val = Get-ElementValueString $el
+            $rect = $el.Current.BoundingRectangle
+            @{
+                ok = $true
+                trusted = $true
+                app = $appName
+                role = $role
+                label = if ($label) { $label } else { "" }
+                value = $val
+                x = [int]($rect.Left + $rect.Width / 2)
+                y = [int]($rect.Top + $rect.Height / 2)
+                w = [int]$rect.Width
+                h = [int]$rect.Height
+            } | ConvertTo-Json -Compress
+        } catch {
+            '{"ok":false,"trusted":true}'
+        }
+    }
     "ax-tree" {
-        $items = Get-TargetWindowElements $A1
+        $items = Get-TargetWindowElements $A1 $true
         $clean = $items | Select-Object ref, app, role, label, value, x, y, w, h
         @{ trusted = $true; elements = @($clean) } | ConvertTo-Json -Compress -Depth 4
     }
     "ax-act" {
-        $items = Get-TargetWindowElements $A1
-        $sel = ($A2 -replace "@","").ToLower()
-        $matched = $items | Where-Object { $_.ref.ToLower() -eq $sel -or $_.label.ToLower() -eq $sel -or $_.label.ToLower().Contains($sel) } | Select-Object -First 1
-        if (-not $matched) { Write-Output '{"ok":false,"error":"element not found"}'; exit }
+        $sel = ($A2 -replace "@","").Trim().ToLower()
+        $matched = $null
+        if ($script:CachedElementsByRef.ContainsKey($sel)) {
+            $cand = $script:CachedElementsByRef[$sel]
+            try {
+                $r = $cand.rawEl.Current.BoundingRectangle
+                if ($r.Width -ge 2) {
+                    $cand.x = [int]($r.Left + $r.Width / 2)
+                    $cand.y = [int]($r.Top + $r.Height / 2)
+                    $matched = $cand
+                }
+            } catch {}
+        }
+        if (-not $matched) {
+            $items = Get-TargetWindowElements $A1 $true
+            $matched = $items | Where-Object { $_.ref.ToLower() -eq $sel -or $_.label.ToLower() -eq $sel -or ($_.label -and $_.label.ToLower().Contains($sel)) } | Select-Object -First 1
+        }
+        if (-not $matched) { return '{"ok":false,"error":"element not found"}' }
         $el = $matched.rawEl
         if ($A3 -eq "set-value-b64") {
             $valStr = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($A4))
             $vp = $null
             if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
                 ($vp -as [System.Windows.Automation.ValuePattern]).SetValue($valStr)
-                Write-Output '{"ok":true,"method":"UIAValuePattern"}'
-                exit
+                return (@{ ok = $true; method = 'UIAValuePattern'; label = $matched.label; x = $matched.x; y = $matched.y } | ConvertTo-Json -Compress)
             }
+        } elseif ($A3 -in @("right-click", "show-menu")) {
+            [WinPilot]::SetCursorPos($matched.x, $matched.y) | Out-Null
+            Start-Sleep -Milliseconds 18
+            [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 20
+            [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_RIGHTUP, 0, 0, 0, [UIntPtr]::Zero)
+            return (@{ ok = $true; method = 'RightClick'; label = $matched.label; x = $matched.x; y = $matched.y } | ConvertTo-Json -Compress)
+        } elseif ($A3 -eq "focus") {
+            try { $el.SetFocus(); return (@{ ok = $true; method = 'UIAFocus'; label = $matched.label } | ConvertTo-Json -Compress) } catch {}
         } else {
             $ip = $null
             if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
                 ($ip -as [System.Windows.Automation.InvokePattern]).Invoke()
-                Write-Output "{`"ok`":true,`"method`":`"UIAInvoke`",`"label`":`"$($matched.label)`"}"
-                exit
+                return (@{ ok = $true; method = 'UIAInvoke'; label = $matched.label; x = $matched.x; y = $matched.y } | ConvertTo-Json -Compress)
             }
         }
         [WinPilot]::SetCursorPos($matched.x, $matched.y) | Out-Null
         [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 20
         [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
-        Write-Output "{`"ok`":true,`"method`":`"CoordinateFallback`",`"label`":`"$($matched.label)`"}"
+        @{ ok = $true; method = 'CoordinateFallback'; label = $matched.label; x = $matched.x; y = $matched.y } | ConvertTo-Json -Compress
     }
     "observe-context" {
         $pt = New-Object WinPilot+POINT
@@ -222,18 +700,22 @@ function Invoke-PilotCmd([string[]]$cArgs) {
 }
 
 if ($Cmd -eq "daemon") {
-    [Console]::InputEncoding = [System.Text.Encoding]::UTF8
-    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
     while ($null -ne ($line = [Console]::In.ReadLine())) {
         if (-not $line.Trim()) { continue }
+        $req = $null
+        try { $req = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
         try {
-            $req = $line | ConvertFrom-Json
-            $raw = Invoke-PilotCmd @($req.args)
-            $resp = @{ id = $req.id; raw = $raw } | ConvertTo-Json -Compress
-            [Console]::Out.WriteLine($resp)
-            [Console]::Out.Flush()
-        } catch {}
+            $ErrorActionPreference = 'Stop'
+            $raw = Invoke-PilotCmd -cArgs @($req.args)
+        } catch {
+            $raw = @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
+        }
+        $resp = @{ id = $req.id; raw = $raw } | ConvertTo-Json -Compress
+        [Console]::Out.WriteLine($resp)
+        [Console]::Out.Flush()
     }
 } else {
-    Write-Output (Invoke-PilotCmd @($Cmd, $A1, $A2, $A3, $A4))
+    Write-Output (Invoke-PilotCmd @($Cmd, $A1, $A2, $A3, $A4, $A5))
 }

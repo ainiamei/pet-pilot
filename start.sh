@@ -9,7 +9,7 @@ pkill -x "DesktopPet" 2>/dev/null || true
 pkill -f "pet-pilot/node_modules/electron" 2>/dev/null || true
 sleep 0.2
 
-if [[ ! -f "$SCRIPT_DIR/resources/bin/mac-driver" ]]; then
+if [[ ! -f "$SCRIPT_DIR/resources/bin/mac-driver" || "$SCRIPT_DIR/drivers-native/mac/mac-driver.swift" -nt "$SCRIPT_DIR/resources/bin/mac-driver" ]]; then
   npm run build:mac-driver
 fi
 

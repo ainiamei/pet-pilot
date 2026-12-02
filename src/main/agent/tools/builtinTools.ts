@@ -1,7 +1,8 @@
-import { BrowserWindow, shell } from 'electron';
+import { BrowserWindow } from 'electron';
 import { exec } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'util';
 import {
   AIModelConfig,
@@ -13,11 +14,11 @@ import {
   SubAgentWorkerStatus,
   TerminalLogRecord
 } from '../../../shared/types';
-import { SemanticBrowserEngine } from '../../drivers/browserEngine';
-import { OSDriver } from '../../drivers/osDriver';
+import { exportMarkdownDocument, isDocumentFormat } from '../../export/documentExporter';
+import { type BrowserActionResult, type BrowserSemanticSnapshot, SemanticBrowserEngine } from '../../drivers/browserEngine';
+import { MouseClickMode, OcrTextBlock, OSDriver, UIElementNode } from '../../drivers/osDriver';
 import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
-import { exportMarkdownDocument } from '../../export/documentExporter';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
 import { AppStore } from '../../store/appStore';
 import { LLMToolSpec, ModelRouter } from '../modelRouter';
@@ -25,6 +26,33 @@ import type { SubAgentSwarmRunner, SubAgentTaskInput } from '../subAgentSwarm';
 import { fastReadWebUrl, fastWebSearch } from './webSearchTool';
 
 const execAsync = promisify(exec);
+
+// Session-level transient OCR anchor cache so desktop_app_control can press @ocr1..@ocrN on self-drawn apps!
+let lastDesktopOcrNodes: UIElementNode[] = [];
+let lastVisualFrameDataUrl: string | undefined;
+
+export class BrowserProgress {
+  private lastSignature = '';
+  private attempts = new Map<string, BrowserActionResult['outcome']>();
+
+  observe(snapshot: BrowserSemanticSnapshot): void {
+    const signature = JSON.stringify([snapshot.mode, snapshot.url, snapshot.title, snapshot.textExcerpt,
+      snapshot.elementsText.replace(/\[@b\d+\]/g, '')]);
+    if (signature !== this.lastSignature) this.attempts.clear();
+    this.lastSignature = signature;
+  }
+
+  reason(key: string): string | undefined {
+    const outcome = this.attempts.get(key);
+    if (!outcome) return;
+    return outcome === 'blocked' ? '同一操作已受阻，请先等待页面变化或更换路径。' :
+      '重复操作已拦截，上次结果仍待确认。请先查询回执或重新观察。';
+  }
+
+  record(key: string, outcome: BrowserActionResult['outcome']): void {
+    if (outcome !== 'verified') this.attempts.set(key, outcome);
+  }
+}
 
 export interface ToolExecutionContext {
   store: AppStore;
@@ -35,12 +63,14 @@ export interface ToolExecutionContext {
   osDriver: OSDriver;
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
+  browserProgress?: BrowserProgress;
   workspaceTools: StatefulWorkspaceTools;
   modelRouter: ModelRouter;
   knowledgeBase?: LocalKnowledgeBase;
   swarmRunner?: SubAgentSwarmRunner;
   getPetWindow: () => BrowserWindow | null;
   getWorkbenchWindow: () => BrowserWindow | null;
+  getSelectionWindow?: () => BrowserWindow | null;
   onSettingsChanged: () => void;
   onPlanUpdate: (steps: PlanStep[]) => void;
   onSwarmProgress?: (workers: SubAgentWorkerStatus[]) => void;
@@ -52,6 +82,7 @@ export interface ToolExecutionContext {
 
 export interface ToolExecutionOutput {
   text: string;
+  outcome?: 'ok' | 'blocked';
   screenshotDataUrl?: string;
   targetPoint?: { x: number; y: number; w: number; h: number };
 }
@@ -60,8 +91,40 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
   {
     type: 'function',
     function: {
+      name: 'set_task_checks',
+      description:
+        '执行改变状态的操作前登记可核验的完成条件。结束时系统自动验收：file_output 验收新建或更新的非空文件；page_text / input_value 验收受控浏览器页面文字或表单值；desktop_text / window_title 验收原生桌面软件（支持无障碍树与端侧 OCR 文字核验，如计算器结果、备忘录内容、微信草稿等）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          checks: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                type: {
+                  type: 'string',
+                  enum: ['file_output', 'page_text', 'input_value', 'desktop_text', 'window_title']
+                },
+                path: { type: 'string', description: 'file_output 输出文件的预期路径' },
+                url: { type: 'string', description: 'page_text / input_value 验收页面的完整 URL' },
+                app: { type: 'string', description: 'desktop_text / window_title 的目标桌面应用名（可选，默认 auto）' },
+                expected: { type: 'string', description: '预期的确认文字、窗口标题或字段值，请勿填密码凭据' },
+                label: { type: 'string', description: 'input_value 字段的可见标签或无障碍名称' }
+              },
+              required: ['type']
+            }
+          }
+        },
+        required: ['checks']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
       name: 'update_plan',
-      description: '更新多步任务执行计划清单（类似 Codex / Claude Code 的实时步骤进度条），在执行超过 2 步的任务时调用以同步进度。',
+      description: '更新多步任务执行计划清单（实时步骤进度条），在执行超过 2 步的任务时调用以同步进度。',
       parameters: {
         type: 'object',
         properties: {
@@ -164,7 +227,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: '创建或覆盖写入本地文件，并生成 Diff 记录。',
+      description: '创建或覆盖写入本地文件，并生成时光机还原快照与 Diff 记录。',
       parameters: {
         type: 'object',
         properties: {
@@ -196,7 +259,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'browser_control',
       description:
-        '【第2层·全穿透语义 DOM 浏览器引擎】自动穿透多层嵌套 iframe（含跨域）与 Shadow DOM 提取 [@b1, @b2...] 交互元素，支持免弹窗静默上传本地附件 upload_files！',
+        '【第2层·全穿透语义 DOM 浏览器引擎 + 外部真实浏览器 CDP 接管】支持穿透 iframe 与 Shadow DOM 提取 [@b1, @b2...] 元素；支持 connect_external_browser 直接接管用户已开启远程调试的真实 Chrome/Edge 标签页（复用登录态与 Cookie）；支持下拉选择 select_ref、悬停 hover_ref 与免弹窗静默上传 upload_files！',
       parameters: {
         type: 'object',
         properties: {
@@ -207,21 +270,36 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
               'snapshot',
               'click_ref',
               'fill_ref',
+              'select_ref',
+              'hover_ref',
+              'press_key',
+              'wait_for_text',
+              'wait_for',
               'upload_files',
               'scroll_down',
               'scroll_up',
-              'show_window'
+              'show_window',
+              'list_external_tabs',
+              'connect_external_browser',
+              'use_builtin_browser'
             ],
             description:
-              'navigate: 打开网址并返回全框架 @b 元素树; snapshot: 刷新元素树; click_ref: 点击 @b 元素; fill_ref: 填写输入框; upload_files: 通过 CDP 免弹窗静默向网页上传本地文件; show_window: 弹出受控浏览器窗口'
+              'navigate: 打开网址; snapshot: 刷新 @b 元素树; click_ref: 点击 @b 元素; fill_ref: 填写输入框; select_ref: 选择下拉菜单项; hover_ref: 悬停展开菜单; press_key: 网页按键(如 Escape/Tab/ArrowDown); wait_for_text: 等待页面出现指定文字; upload_files: 静默上传本地文件; connect_external_browser: 接管用户真实 Chrome/Edge 已登录标签页; use_builtin_browser: 切回内置沙箱浏览器'
           },
-          url: { type: 'string', description: '当 action=navigate 时的网址' },
+          url: { type: 'string', description: 'navigate 时的网址，或 connect_external_browser 时的自定义 CDP 地址(可选)' },
           ref: {
             type: 'string',
-            description: '当 click_ref / fill_ref / upload_files 时的元素编号（如 b1 或 @b1；upload_files 留空则自动匹配首个上传控件）'
+            description: 'click_ref / fill_ref / select_ref / hover_ref / upload_files 时的元素编号（如 b1 或 @b1）'
           },
-          text: { type: 'string', description: '当 action=fill_ref 时填入的文本' },
-          pressEnter: { type: 'boolean', description: 'fill_ref 后是否回车提交，默认 true' },
+          text: {
+            type: 'string',
+            description: 'fill_ref 填入的文本 / wait_for_text 等待出现的文字 / connect_external_browser 匹配的标签页标题关键字或序号'
+          },
+          expected: { type: 'string', description: '等待出现的可见文字，也可使用 text' },
+          timeoutMs: { type: 'number', description: '等待目标文字的毫秒数' },
+          option: { type: 'string', description: '当 action=select_ref 时要选中的下拉选项文本或 value' },
+          key: { type: 'string', description: '当 action=press_key 时的按键名（如 Escape, Enter, Tab, ArrowDown）' },
+          pressEnter: { type: 'boolean', description: '设为 true 才提交一次，默认只填写' },
           files: {
             type: 'array',
             items: { type: 'string' },
@@ -237,7 +315,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'execute_gui_macro',
       description:
-        '【高频自绘软件杀手锏 · 快捷键批处理宏】针对微信、飞书、钉钉、WPS/Excel 等软件，一次性连续执行「激活窗口 -> 快捷键(如 cmd+f / ctrl+k) -> 剪贴板秒粘搜索词 -> 回车跳转」组合连招，速度极快且成功率 95%+！',
+        '【高频自绘软件杀手锏 · 无损剪贴板快捷键批处理宏】针对微信、飞书、钉钉、WPS/Excel 等软件，一次性连续执行「激活窗口 -> 快捷键(如 cmd+f / ctrl+k) -> 无损剪贴板秒粘搜索词(自动恢复用户原剪贴板!) -> 回车跳转」组合连招！',
       parameters: {
         type: 'object',
         properties: {
@@ -254,7 +332,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
                 },
                 value: {
                   type: 'string',
-                  description: 'focus_app填应用名; hotkey填如 cmd+f / enter / down; paste_text填要通过剪贴板秒粘的文本; wait_ms填毫秒数如 "400"'
+                  description: 'focus_app填应用名; hotkey填如 cmd+f / enter / down / f5; paste_text填要秒粘的文本(不破坏用户原剪贴板); wait_ms填毫秒数'
                 }
               },
               required: ['kind', 'value']
@@ -270,15 +348,23 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'desktop_app_control',
       description:
-        '【第3层·免鼠标原生桌面语义操控 (AXPress / UIA)】直接按应用名称连接桌面软件底层无障碍树（自动排除 PetPilot 自身窗口），返回带 [@u1, @u2...] 编号的按钮/输入框/数值列表，并通过系统 AXPress / AXValue 直接点击按钮或填入内容——无需截图、不抢用户鼠标、像素零误差！',
+        '【第3层·免鼠标有状态原生语义操控 (AX / UIA + 自绘软件端侧 OCR 自动融合)】连接桌面软件底层无障碍树（含已展开菜单栏与右键菜单，缓存 @u1..@uN 句柄防漂移；若遇微信/飞书/WPS 等无障碍为空的自绘窗口，自动启动端侧极速 OCR 生成 @ocr1..@ocrN 可点击文本节点！），支持免鼠标点击、右键弹出菜单与直接填值！',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['list_apps', 'open_or_focus_app', 'inspect_tree', 'press_element', 'set_element_value'],
+            enum: [
+              'list_apps',
+              'open_or_focus_app',
+              'inspect_tree',
+              'press_element',
+              'right_click_element',
+              'focus_element',
+              'set_element_value'
+            ],
             description:
-              'list_apps: 列出运行中的桌面应用; open_or_focus_app: 启动应用并返回其 @u 控件树; inspect_tree: 读取指定应用的 @u 控件树与显示文本; press_element: 免鼠标直接触发指定 @u 编号或按钮名点击，并返回点击后的新控件树; set_element_value: 直接向指定 @u 输入框写入值'
+              'list_apps: 列出运行中的桌面应用; open_or_focus_app: 激活应用并返回 @u/@ocr 语义树; inspect_tree: 读取最新控件与展开菜单树; press_element: 触发 @u / @ocr 编号或按钮名点击; right_click_element: 对指定 @u / @ocr 元素弹出右键上下文菜单并返回菜单项列表; focus_element: 聚焦输入框; set_element_value: 直接向 @u 输入框写入值'
           },
           app: {
             type: 'string',
@@ -286,7 +372,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           },
           selector: {
             type: 'string',
-            description: '当 press_element 或 set_element_value 时，传入 @u 编号（如 u5）或按钮精确名称（如 "8"、"等号"）'
+            description: '传入 @u 编号（如 u5）、@ocr 编号（如 ocr3）或控件精确文字'
           },
           value: {
             type: 'string',
@@ -473,7 +559,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'visual_screen_fallback',
       description:
-        '【第4层·SoM标尺多屏视觉与悬停识图标】支持多显示器跨屏切换(displayIndex)、鼠标悬停(hover_xy)展开级联菜单或诱发陌生无字小图标弹出文字 Tooltip 后放大识别！',
+        '【第4层·1:1 零闪烁 SoM+OCR 视觉操控引擎】支持 #markId 锚点零误差单步直点(click_mark)、端侧极速文字提取(ocr_extract)、多屏切换(displayIndex)、双击/三击/中键/右键/带修饰键点击(modifiers 如 cmd 或 shift)、平滑拖拽、二维滚轮及复合微动作批处理(batch_actions)！注意：x, y 默认是逻辑屏幕像素坐标；若读取截图上的 [0..1000] 刻度尺，请传 coordSpace="normalized_1000" 或优先直接传 markId！',
       parameters: {
         type: 'object',
         properties: {
@@ -482,29 +568,75 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             enum: [
               'list_displays',
               'screenshot',
+              'ocr_extract',
+              'click_mark',
               'smart_click',
               'zoom_click',
               'hover_xy',
               'click_xy',
+              'double_click_xy',
+              'triple_click_xy',
+              'middle_click_xy',
               'right_click_xy',
               'drag_xy',
               'type_text',
+              'paste_text',
               'press_hotkey',
-              'scroll_wheel'
+              'scroll_wheel',
+              'batch_actions'
             ]
           },
           displayIndex: {
             type: 'number',
             description: '目标显示器序号（默认 0 为主屏，外接副屏传 1、2…）'
           },
-          target: { type: 'string' },
+          markId: {
+            type: 'number',
+            description: '当画面中目标带有 #数字 角标时（如 #12），直接传 markId: 12 即可零误差命中中心坐标！'
+          },
+          coordSpace: {
+            type: 'string',
+            enum: ['logical_px', 'normalized_1000'],
+            description: 'x/y 坐标类型：默认 logical_px 为系统逻辑像素；若按图上 0..1000 网格刻度读数则必须设为 normalized_1000'
+          },
+          modifiers: {
+            type: 'string',
+            description: '可选：点击或拖拽时按住的修饰键，如 "cmd"、"shift"、"alt"、"cmd+shift"'
+          },
+          button: {
+            type: 'string',
+            enum: ['left', 'right', 'double', 'triple', 'middle'],
+            description: '当 action=click_mark 时的点击方式，默认 left'
+          },
+          target: { type: 'string', description: 'smart_click / zoom_click 时要寻找的目标文字或图标描述' },
           x: { type: 'number' },
           y: { type: 'number' },
           toX: { type: 'number' },
           toY: { type: 'number' },
           text: { type: 'string' },
           hotkey: { type: 'string' },
-          deltaY: { type: 'number' }
+          deltaY: { type: 'number', description: '垂直滚动量（负数向下滚，正数向上滚）' },
+          deltaX: { type: 'number', description: '水平滚动量' },
+          steps: {
+            type: 'array',
+            description: '当 action=batch_actions 时连续执行的微动作数组（如先点击输入框 -> 粘贴文字 -> 按回车）',
+            items: {
+              type: 'object',
+              properties: {
+                kind: {
+                  type: 'string',
+                  enum: ['click_mark', 'click_xy', 'double_click_xy', 'paste_text', 'type_text', 'press_hotkey', 'wait_ms']
+                },
+                markId: { type: 'number' },
+                x: { type: 'number' },
+                y: { type: 'number' },
+                text: { type: 'string' },
+                hotkey: { type: 'string' },
+                waitMs: { type: 'number' }
+              },
+              required: ['kind']
+            }
+          }
         },
         required: ['action']
       }
@@ -512,15 +644,40 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
   }
 ];
 
-function formatSemanticTree(elements: Array<{ ref: string; app: string; role: string; label: string; value: string; x: number; y: number }>): string {
+function formatSemanticTree(elements: UIElementNode[]): string {
   if (elements.length === 0) return '(未读取到无障碍控件节点)';
   return elements
     .map((el) => {
       const lbl = el.label ? `"${el.label}"` : '';
       const val = el.value ? ` value="${el.value}"` : '';
-      return `[@${el.ref}] [${el.app} · ${el.role}] ${lbl}${val} @(${el.x},${el.y})`;
+      const tag = el.source === 'ocr' ? `${el.app || 'Screen'} · OCR文本` : `${el.app} · ${el.role}`;
+      return `[@${el.ref}] [${tag}] ${lbl}${val} @(${el.x},${el.y})`;
     })
     .join('\n');
+}
+
+function ocrBlocksToSemanticNodes(ocrBlocks: OcrTextBlock[], appLabel = '前台画面'): UIElementNode[] {
+  return ocrBlocks.slice(0, 75).map((b, idx) => ({
+    ref: `ocr${idx + 1}`,
+    app: appLabel,
+    role: 'OCRText',
+    label: b.text,
+    value: '',
+    x: b.x,
+    y: b.y,
+    w: b.w,
+    h: b.h,
+    source: 'ocr'
+  }));
+}
+
+function getEvadeWindows(ctx: ToolExecutionContext): Array<BrowserWindow | null | undefined> {
+  return [
+    ctx.getPetWindow(),
+    ctx.getWorkbenchWindow(),
+    ctx.getSelectionWindow?.(),
+    ctx.browserEngine.getBrowserWindowForEvasion()
+  ];
 }
 
 export async function executeBuiltinTool(
@@ -829,7 +986,8 @@ export async function executeBuiltinTool(
     }
 
     case 'export_office_document': {
-      const fmt = (args.format as 'docx' | 'pdf' | 'csv') || 'docx';
+      const fmt = args.format;
+      if (!isDocumentFormat(fmt)) return { outcome: 'blocked', text: '不支持的文档格式。' };
       const rawOut = String(args.outputPath || `report.${fmt}`).replace(
         /^~(?=$|\/|\\)/,
         process.env.HOME || process.env.USERPROFILE || ctx.workspaceDir
@@ -841,7 +999,7 @@ export async function executeBuiltinTool(
         format: fmt,
         outputPath: finalPath
       });
-      if (!res.ok) return { text: `导出文档失败：${res.error}` };
+      if (!res.ok) return { outcome: 'blocked', text: `导出文档失败：${res.error}` };
       return { text: `📄 已成功导出正式 ${fmt.toUpperCase()} 办公文档：${res.filePath}` };
     }
 
@@ -861,39 +1019,100 @@ async function handleBrowserControl(
   const action = String(args.action || 'snapshot');
 
   if (action === 'show_window') {
-    ctx.browserEngine.showInteractiveWindow(String(args.url || 'https://www.baidu.com'));
+    ctx.browserEngine.showInteractiveWindow(
+      ctx.getWorkbenchWindow(),
+      undefined,
+      String(args.url || 'https://www.baidu.com')
+    );
     return { text: '已弹出受控浏览器可视化窗口。' };
   }
 
+  if (action === 'list_external_tabs') {
+    const found = await ctx.browserEngine.listExternalTabs(args.url ? String(args.url) : undefined);
+    if (!found || found.tabs.length === 0) {
+      return {
+        text: '未探测到开启远程调试端口的外部 Chrome/Edge 标签页（可在 Chrome 打开 chrome://inspect/#remote-debugging 启用，或使用 --remote-debugging-port=9222 启动）。'
+      };
+    }
+    return {
+      text: [
+        `探测到外部浏览器 (${found.endpoint}) 共 ${found.tabs.length} 个打开的标签页：`,
+        ...found.tabs.map((t, i) => `[#${i}] "${t.title}" — ${t.url}`)
+      ].join('\n')
+    };
+  }
+
+  if (action === 'connect_external_browser') {
+    const conn = await ctx.browserEngine.connectExternalBrowser(
+      args.text ? String(args.text) : undefined,
+      args.url ? String(args.url) : undefined
+    );
+    if (!conn.ok || !conn.snapshot) {
+      return { text: conn.message };
+    }
+    const snap = conn.snapshot;
+    return {
+      text: [
+        conn.message,
+        `【页面标题】: ${snap.title}`,
+        `【当前网址】: ${snap.url}`,
+        `【页面正文摘要】:\n${snap.textExcerpt.slice(0, 1800) || '(无正文)'}`,
+        `【可交互 DOM 元素树 (@b 编号)】:\n${snap.elementsText || '(无可见按钮或输入框)'}`
+      ].join('\n\n')
+    };
+  }
+
+  if (action === 'use_builtin_browser') {
+    ctx.browserEngine.disconnectExternalBrowser();
+    return { text: '已断开外部浏览器 CDP 接管，切回内置持久化受控浏览器引擎。' };
+  }
+
   let note = '';
-  let snap;
+  let snap: BrowserSemanticSnapshot;
+  let outcome: BrowserActionResult['outcome'] | undefined;
+  ctx.signal.throwIfAborted();
+  const ref = String(args.ref || '');
+  const mutating = ['click_ref', 'fill_ref', 'upload_files'].includes(action);
+  const subject = ref ? ctx.browserEngine.getActionSubject(ref) : '<default>';
+  const key = mutating && subject ? JSON.stringify([action, subject, args.text, args.pressEnter === true, args.files]) : undefined;
+  const repeat = key ? ctx.browserProgress?.reason(key) : undefined;
   if (action === 'navigate') {
-    const url = String(args.url || '');
-    snap = await ctx.browserEngine.navigate(url);
+    snap = await ctx.browserEngine.navigate(String(args.url || ''));
     note = `已打开网页：${snap.title} (${snap.url})`;
-  } else if (action === 'click_ref') {
-    const r = await ctx.browserEngine.clickRef(String(args.ref || ''));
-    note = r.message;
-    snap = r.snapshot;
-  } else if (action === 'fill_ref') {
-    const r = await ctx.browserEngine.fillRef(
+  } else if (mutating) {
+    if (repeat) {
+      note = repeat;
+      snap = await ctx.browserEngine.snapshot();
+      outcome = 'blocked';
+    } else {
+      const files = Array.isArray(args.files) ? args.files.map((file) => path.resolve(ctx.currentCwd, String(file))) : [];
+      const result = action === 'click_ref' ? await ctx.browserEngine.clickRef(ref, ctx.signal) :
+        action === 'fill_ref' ? await ctx.browserEngine.fillRef(ref, String(args.text ?? ''), args.pressEnter === true, ctx.signal) :
+          await ctx.browserEngine.uploadFiles(ref || undefined, files, ctx.signal);
+      ({ message: note, snapshot: snap, outcome } = result);
+    }
+  } else if (action === 'select_ref') {
+    const r = await ctx.browserEngine.selectOptionRef(
       String(args.ref || ''),
-      String(args.text || ''),
-      args.pressEnter !== false
+      String(args.option || args.text || '')
     );
     note = r.message;
     snap = r.snapshot;
-  } else if (action === 'upload_files') {
-    const rawFiles = Array.isArray(args.files) ? args.files.map(String) : [];
-    const resolved = rawFiles.map((f) =>
-      path.isAbsolute(f) ? f : path.resolve(ctx.currentCwd, f)
-    );
-    const r = await ctx.browserEngine.uploadFiles(
-      args.ref ? String(args.ref) : undefined,
-      resolved
-    );
+  } else if (action === 'hover_ref') {
+    const r = await ctx.browserEngine.hoverRef(String(args.ref || ''));
     note = r.message;
     snap = r.snapshot;
+  } else if (action === 'press_key') {
+    const r = await ctx.browserEngine.pressPageKey(String(args.key || args.text || 'Enter'));
+    note = r.message;
+    snap = r.snapshot;
+  } else if (action === 'wait_for_text' || action === 'wait_for') {
+    const expected = String(args.expected ?? args.text ?? '').trim();
+    const url = typeof args.url === 'string' && args.url ? new URL(args.url).href : undefined;
+    const result = await ctx.browserEngine.waitForText(expected, Number(args.timeoutMs) || 5500, ctx.signal, url);
+    note = result.found ? '页面已出现预期文字。' : '等待超时，未出现预期文字。';
+    outcome = result.found ? 'verified' : 'blocked';
+    snap = result.snapshot;
   } else if (action === 'scroll_down' || action === 'scroll_up') {
     snap = await ctx.browserEngine.scroll(action === 'scroll_down' ? 'down' : 'up');
     note = `已向${action === 'scroll_down' ? '下' : '上'}滚动页面`;
@@ -902,11 +1121,15 @@ async function handleBrowserControl(
     note = `已提取当前网页语义快照`;
   }
 
+  const modeBadge = snap.mode === 'external_cdp' ? '🔗外部真实浏览器' : '🌐内置受控浏览器';
+  ctx.browserProgress?.observe(snap);
+  if (key && outcome && !repeat) ctx.browserProgress?.record(key, outcome);
+
   ctx.onScreenAction({
     id: `scr_${Date.now()}`,
     timestamp: Date.now(),
     action: `browser:${action}`,
-    description: `${note}`,
+    description: `[${modeBadge}] ${note}`,
     tier: 'tier2_browser_dom',
     screenshotDataUrl: snap.previewDataUrl,
     semanticDump: snap.elementsText.slice(0, 1200)
@@ -914,12 +1137,13 @@ async function handleBrowserControl(
 
   return {
     text: [
-      note,
+      `[${modeBadge}] ${note}`,
       `【页面标题】: ${snap.title}（扫描框架数: ${snap.frameCount}，含嵌套 iframe 与 Shadow DOM）`,
       `【当前网址】: ${snap.url}`,
       `【页面正文摘要】:\n${snap.textExcerpt.slice(0, 1800) || '(无正文)'}`,
       `【可交互 DOM 元素树 (@b 编号)】:\n${snap.elementsText || '(无可见按钮或输入框)'}`
-    ].join('\n\n')
+    ].join('\n\n'),
+    outcome: outcome === 'blocked' || outcome === 'unknown' ? 'blocked' : 'ok'
   };
 }
 
@@ -930,7 +1154,6 @@ async function handleGuiMacro(
   const targetApp = String(args.app || '').trim();
   const steps = Array.isArray(args.steps) ? (args.steps as Array<{ kind: string; value: string }>) : [];
   const logLines: string[] = [];
-  const pasteShortcut = process.platform === 'darwin' ? 'cmd+v' : 'ctrl+v';
 
   if (targetApp) {
     if (process.platform === 'darwin') {
@@ -941,7 +1164,7 @@ async function handleGuiMacro(
   }
 
   for (const st of steps) {
-    if (ctx.signal.aborted) break;
+    ctx.signal.throwIfAborted();
     const kind = String(st?.kind || '');
     const val = String(st?.value ?? '');
     if (kind === 'focus_app') {
@@ -949,26 +1172,25 @@ async function handleGuiMacro(
       logLines.push(`focus_app(${val})`);
     } else if (kind === 'hotkey') {
       await ctx.osDriver.pressKey(val);
-      await new Promise((r) => setTimeout(r, 140));
+      await delay(130, undefined, { signal: ctx.signal });
       logLines.push(`hotkey(${val})`);
     } else if (kind === 'paste_text') {
-      ctx.osDriver.writeClipboard(val);
-      await new Promise((r) => setTimeout(r, 60));
-      await ctx.osDriver.pressKey(pasteShortcut);
-      await new Promise((r) => setTimeout(r, 180));
+      // Lossless paste: snapshots & restores user's original clipboard automatically!
+      await ctx.osDriver.pasteTextNonDestructive(val, ctx.signal);
       logLines.push(`paste("${val.slice(0, 24)}")`);
     } else if (kind === 'type_text') {
       await ctx.osDriver.typeText(val);
-      await new Promise((r) => setTimeout(r, 150));
+      await delay(140, undefined, { signal: ctx.signal });
       logLines.push(`type("${val.slice(0, 24)}")`);
     } else if (kind === 'wait_ms') {
-      const ms = Math.max(50, Math.min(4000, Number(val) || 300));
-      await new Promise((r) => setTimeout(r, ms));
+      const ms = Math.max(40, Math.min(4000, Number(val) || 300));
+      await delay(ms, undefined, { signal: ctx.signal });
     }
   }
 
-  const tree = await ctx.osDriver.inspectAppSemanticTree(targetApp || 'auto');
-  const dump = formatSemanticTree(tree.elements);
+  ctx.signal.throwIfAborted();
+  const tree = await inspectTreeWithOcrFallback(targetApp || 'auto', ctx);
+  const dump = formatSemanticTree(tree.mergedElements);
 
   ctx.onScreenAction({
     id: `scr_${Date.now()}`,
@@ -980,8 +1202,51 @@ async function handleGuiMacro(
   });
 
   return {
-    text: `已执行快捷键连招 [${logLines.join(' → ')}]。\n当前窗口可识别控件快照：\n${dump.slice(0, 2400)}`
+    text: `已执行无损剪贴板快捷键连招 [${logLines.join(' → ')}]。\n当前窗口可识别语义/OCR 节点快照：\n${dump.slice(0, 2600)}`
   };
+}
+
+async function inspectTreeWithOcrFallback(
+  appName: string,
+  ctx: ToolExecutionContext
+): Promise<{ trusted: boolean; mergedElements: UIElementNode[]; usedOcrFallback: boolean }> {
+  const tree = await ctx.osDriver.inspectAppSemanticTree(appName);
+  const interactiveAxCount = tree.elements.filter((e) => e.role !== 'StaticText').length;
+
+  // If the target app is a custom/self-drawn canvas (e.g. WeChat, Feishu, DingTalk, WPS, Figma) with very few AX controls,
+  // automatically fuse fast on-device Vision OCR text coordinates as @ocr1..@ocrN!
+  if (interactiveAxCount < 4) {
+    try {
+      const shot = await ctx.osDriver.captureScreenClean(getEvadeWindows(ctx), false, 0, true);
+      if (shot.ocrBlocks && shot.ocrBlocks.length > 0) {
+        const ocrNodes = ocrBlocksToSemanticNodes(shot.ocrBlocks, appName === 'auto' ? '前台自绘窗口' : appName);
+        lastDesktopOcrNodes = ocrNodes;
+        return {
+          trusted: tree.trusted,
+          mergedElements: [...tree.elements, ...ocrNodes],
+          usedOcrFallback: true
+        };
+      }
+    } catch {}
+  }
+
+  return {
+    trusted: tree.trusted,
+    mergedElements: tree.elements,
+    usedOcrFallback: false
+  };
+}
+
+function findMatchingOcrNode(selector: string): UIElementNode | undefined {
+  const clean = selector.replace(/^@/, '').trim().toLowerCase();
+  if (!clean) return undefined;
+  if (clean.startsWith('ocr')) {
+    return lastDesktopOcrNodes.find((n) => n.ref.toLowerCase() === clean);
+  }
+  return (
+    lastDesktopOcrNodes.find((n) => n.label.toLowerCase() === clean) ||
+    lastDesktopOcrNodes.find((n) => n.label.toLowerCase().includes(clean))
+  );
 }
 
 async function handleDesktopSemanticControl(
@@ -1003,70 +1268,120 @@ async function handleDesktopSemanticControl(
       await execAsync(`powershell -NoProfile -Command "Start-Process '${appName.replace(/'/g, '')}'"`).catch(() => {});
     }
     await ctx.osDriver.focusApp(appName).catch(() => {});
-    await new Promise((r) => setTimeout(r, 450));
+    await new Promise((r) => setTimeout(r, 380));
 
-    const tree = await ctx.osDriver.inspectAppSemanticTree(appName);
-    const dump = formatSemanticTree(tree.elements);
+    const inspected = await inspectTreeWithOcrFallback(appName, ctx);
+    const dump = formatSemanticTree(inspected.mergedElements);
     ctx.onScreenAction({
       id: `scr_${Date.now()}`,
       timestamp: Date.now(),
       action: `focus_app(${appName})`,
-      description: `已启动/连接「${appName}」语义控件树（共 ${tree.elements.length} 个节点）`,
+      description: `已连接「${appName}」语义树（共 ${inspected.mergedElements.length} 个节点${inspected.usedOcrFallback ? '，已自动融合端侧 OCR 文本坐标' : ''}）`,
       tier: 'tier3_ax_press',
-      semanticDump: dump.slice(0, 1400)
+      semanticDump: dump.slice(0, 1500)
     });
 
-    if (!tree.trusted) {
+    if (!inspected.trusted && !inspected.usedOcrFallback) {
       return {
-        text: `已启动「${appName}」，但当前尚未开启系统辅助功能（Accessibility）权限，无法直接读取 @u 语义控件树。请优先尝试 os_script 脚本操控，或引导用户开启辅助功能权限。`
+        text: `已启动「${appName}」，但当前尚未开启系统辅助功能（Accessibility）权限，无法读取 @u 语义控件树。请优先尝试 os_script 脚本操控，或引导用户开启辅助功能权限。`
       };
     }
     return {
-      text: `已启动并连接「${appName}」，当前语义控件树（可直接用 press_element 传入 @u 编号免鼠标点击）：\n${dump}`
+      text: `已启动并连接「${appName}」${inspected.usedOcrFallback ? '（检测到自绘界面，已自动融合端侧极速 OCR 文本锚点 @ocr）' : ''}，当前可操作节点列表：\n${dump}`
     };
   }
 
   if (action === 'inspect_tree') {
-    const tree = await ctx.osDriver.inspectAppSemanticTree(appName);
-    if (!tree.trusted) {
+    const inspected = await inspectTreeWithOcrFallback(appName, ctx);
+    if (!inspected.trusted && !inspected.usedOcrFallback) {
       return { text: '未开启辅助功能权限，无法读取 @u 语义控件树。' };
     }
-    const dump = formatSemanticTree(tree.elements);
+    const dump = formatSemanticTree(inspected.mergedElements);
     ctx.onScreenAction({
       id: `scr_${Date.now()}`,
       timestamp: Date.now(),
       action: `inspect_tree(${appName})`,
-      description: `读取「${appName}」语义控件树（${tree.elements.length} 项）`,
+      description: `读取「${appName}」控件与菜单树（${inspected.mergedElements.length} 项）`,
       tier: 'tier3_ax_press',
-      semanticDump: dump.slice(0, 1400)
+      semanticDump: dump.slice(0, 1500)
     });
-    return { text: `「${appName}」最新语义控件树：\n${dump}` };
+    return { text: `「${appName}」最新语义与菜单节点树：\n${dump}` };
   }
 
-  if (action === 'press_element') {
+  if (action === 'press_element' || action === 'right_click_element' || action === 'focus_element') {
     const selector = String(args.selector || '').trim();
-    if (!selector) return { text: 'press_element 需要传入 selector（如 @u3 或按钮名）。' };
-    const res = await ctx.osDriver.performSemanticAction(appName, selector, 'press');
+    if (!selector) return { text: `${action} 需要传入 selector（如 @u3、@ocr2 或按钮文字）。` };
+
+    const cleanSel = selector.replace(/^@/, '').toLowerCase();
+    // Direct hit on @ocrN node for self-drawn apps!
+    if (cleanSel.startsWith('ocr')) {
+      const ocrNode = findMatchingOcrNode(cleanSel);
+      if (ocrNode) {
+        const mode: MouseClickMode = action === 'right_click_element' ? 'right' : 'left';
+        await ctx.osDriver.click(ocrNode.x, ocrNode.y, mode);
+        await new Promise((r) => setTimeout(r, 240));
+        const after = await inspectTreeWithOcrFallback(appName, ctx);
+        const dump = formatSemanticTree(after.mergedElements);
+        ctx.onScreenAction({
+          id: `scr_${Date.now()}`,
+          timestamp: Date.now(),
+          action: `ocr_${mode}(${selector})`,
+          description: `[端侧 OCR 零误差锚点] ${mode === 'right' ? '右键' : '点击'}「${ocrNode.label}」@(${ocrNode.x},${ocrNode.y})`,
+          tier: 'tier3_ax_press',
+          x: ocrNode.x,
+          y: ocrNode.y,
+          semanticDump: dump.slice(0, 1400)
+        });
+        return {
+          text: `已精准${mode === 'right' ? '右键点击' : '点击'}端侧 OCR 锚点 [@${ocrNode.ref}] "${ocrNode.label}" @(${ocrNode.x},${ocrNode.y})！动作后最新窗口节点：\n${dump}`
+        };
+      }
+    }
+
+    const kindMap = {
+      press_element: 'press',
+      right_click_element: 'right_click',
+      focus_element: 'focus'
+    } as const;
+    const res = await ctx.osDriver.performSemanticAction(appName, selector, kindMap[action]);
+
+    // If AX selector missed and we have a matching OCR text label, fall back seamlessly!
+    if (!res.ok) {
+      const fallbackOcr = findMatchingOcrNode(selector);
+      if (fallbackOcr) {
+        const mode: MouseClickMode = action === 'right_click_element' ? 'right' : 'left';
+        await ctx.osDriver.click(fallbackOcr.x, fallbackOcr.y, mode);
+        await new Promise((r) => setTimeout(r, 240));
+        const after = await inspectTreeWithOcrFallback(appName, ctx);
+        const dump = formatSemanticTree(after.mergedElements);
+        return {
+          text: `无障碍节点未命中，已自动通过端侧 OCR 精准匹配并${mode === 'right' ? '右键' : '点击'}「${fallbackOcr.label}」@(${fallbackOcr.x},${fallbackOcr.y})！最新状态：\n${dump}`
+        };
+      }
+    }
+
     await new Promise((r) => setTimeout(r, 220));
-    const afterTree = await ctx.osDriver.inspectAppSemanticTree(appName);
-    const dump = formatSemanticTree(afterTree.elements);
+    const afterTree = await inspectTreeWithOcrFallback(appName, ctx);
+    const dump = formatSemanticTree(afterTree.mergedElements);
 
     ctx.onScreenAction({
       id: `scr_${Date.now()}`,
       timestamp: Date.now(),
-      action: `ax_press(${selector})`,
+      action: `${action}(${selector})`,
       description: res.ok
-        ? `[${res.method}] 免鼠标精准触发「${res.label || selector}」`
+        ? `[${res.method}] 精准触发「${res.label || selector}」`
         : `未找到控件 ${selector}`,
       tier: 'tier3_ax_press',
+      x: res.x,
+      y: res.y,
       semanticDump: dump.slice(0, 1400)
     });
 
     if (!res.ok) {
-      return { text: `未能触发控件「${selector}」（${res.error || '未匹配'}）。当前最新控件树如下：\n${dump}` };
+      return { text: `未能触发控件「${selector}」（${res.error || '未匹配'}）。当前最新节点树如下：\n${dump}` };
     }
     return {
-      text: `已通过 ${res.method} 免鼠标精准触发「${res.label || selector}」！动作后最新窗口控件与数值状态：\n${dump}`
+      text: `已通过 ${res.method} 精准执行 ${action}「${res.label || selector}」！动作后最新窗口控件与弹出菜单状态：\n${dump}`
     };
   }
 
@@ -1075,8 +1390,8 @@ async function handleDesktopSemanticControl(
     const val = String(args.value ?? '');
     const res = await ctx.osDriver.performSemanticAction(appName, selector, 'set_value', val);
     await new Promise((r) => setTimeout(r, 220));
-    const afterTree = await ctx.osDriver.inspectAppSemanticTree(appName);
-    const dump = formatSemanticTree(afterTree.elements);
+    const afterTree = await inspectTreeWithOcrFallback(appName, ctx);
+    const dump = formatSemanticTree(afterTree.mergedElements);
     ctx.onScreenAction({
       id: `scr_${Date.now()}`,
       timestamp: Date.now(),
@@ -1088,43 +1403,110 @@ async function handleDesktopSemanticControl(
     return {
       text: res.ok
         ? `已通过 ${res.method} 向「${res.label || selector}」写入内容！当前窗口最新状态：\n${dump}`
-        : `写入失败（${res.error}）。最新控件树：\n${dump}`
+        : `写入失败（${res.error}）。最新节点树：\n${dump}`
     };
   }
 
   return { text: `未知 desktop_app_control 动作：${action}` };
 }
 
-// Layer 4: Visual fallback — auto-hides BOTH PetWindow & WorkbenchWindow so PetPilot NEVER covers the screen!
+function resolveLogicalCoordinates(
+  args: Record<string, unknown>,
+  displayBounds: { x: number; y: number; width: number; height: number },
+  somAnnotator: SoMAnnotator
+): { x: number; y: number; matchedMarkLabel?: string } {
+  if (typeof args.markId === 'number' && Number.isFinite(args.markId)) {
+    const mark = somAnnotator.getLastMark(Math.round(args.markId));
+    if (mark) {
+      return { x: mark.x, y: mark.y, matchedMarkLabel: `#${mark.id} "${mark.label}"` };
+    }
+  }
+
+  const rawX = Number(args.x) || 0;
+  const rawY = Number(args.y) || 0;
+  if (args.coordSpace === 'normalized_1000') {
+    const u = Math.max(0, Math.min(1000, rawX));
+    const v = Math.max(0, Math.min(1000, rawY));
+    return {
+      x: Math.round(displayBounds.x + (u / 1000) * displayBounds.width),
+      y: Math.round(displayBounds.y + (v / 1000) * displayBounds.height)
+    };
+  }
+  return { x: Math.round(rawX), y: Math.round(rawY) };
+}
+
+// Layer 4: Zero-Flicker 1:1 SoM + Vision OCR Visual Engine with Adaptive UI Settle & No-Op Detection!
 async function handleVisualFallback(
   args: Record<string, unknown>,
   ctx: ToolExecutionContext
 ): Promise<ToolExecutionOutput> {
   const action = String(args.action || 'screenshot');
   const displayIdx = Math.max(0, Number(args.displayIndex) || 0);
-  const evadeList = [ctx.getPetWindow(), ctx.getWorkbenchWindow()];
+  const evadeList = getEvadeWindows(ctx);
+  const displays = ctx.osDriver.listDisplays();
+  const targetDisplay = displays[displayIdx] || displays[0];
+  const dispBounds = targetDisplay?.bounds || { x: 0, y: 0, width: 1440, height: 900 };
 
   if (action === 'list_displays') {
-    const displays = ctx.osDriver.listDisplays();
     return {
       text: displays
         .map(
           (d) =>
-            `显示器 #${d.index}${d.isPrimary ? ' (主屏)' : ''}: "${d.label}" 逻辑边界=(${d.bounds.x},${d.bounds.y}) ${d.bounds.width}×${d.bounds.height} 缩放=${d.scaleFactor}x`
+            `显示器 #${d.index}${d.isPrimary ? ' (主屏)' : ''}: "${d.label}" 逻辑像素范围 X=[${d.bounds.x}..${d.bounds.x + d.bounds.width}], Y=[${d.bounds.y}..${d.bounds.y + d.bounds.height}] (${d.bounds.width}×${d.bounds.height}, 缩放=${d.scaleFactor}x)`
         )
         .join('\n')
     };
   }
 
-  const verifyAfter = async (label: string, pt?: { x: number; y: number }): Promise<ToolExecutionOutput> => {
-    const shot = await ctx.osDriver.captureScreenClean(evadeList, false, displayIdx).catch(() => null);
-    if (!shot) return { text: `${label}（未开启屏幕录制权限，无截图）` };
+  if (action === 'ocr_extract') {
+    const shot = await ctx.osDriver.captureScreenClean(evadeList, false, displayIdx, true);
+    const blocks = shot.ocrBlocks || [];
+    if (blocks.length === 0) {
+      return { text: `显示器 #${displayIdx} 未提取到端侧 OCR 文本（可能非 macOS 14+ 或画面全空），建议调用 screenshot 查看画面。` };
+    }
+    lastDesktopOcrNodes = ocrBlocksToSemanticNodes(blocks, `显示器#${displayIdx}`);
+    const lines = blocks
+      .map((b, i) => `[@ocr${i + 1}] "${b.text}" 逻辑中心坐标=(${b.x}, ${b.y}) 尺寸=${b.w}×${b.h}`)
+      .join('\n');
+    return {
+      text: `🔍 显示器 #${displayIdx} 端侧极速 OCR 共识别出 ${blocks.length} 处屏幕文字与精确逻辑像素坐标（可直接传给 click_xy 或 desktop_app_control）：\n${lines}`
+    };
+  }
 
-    // Overlay Set-of-Mark (SoM) [0..1000] decimal coordinate rulers + #N candidate badges!
+  const verifyAfter = async (
+    label: string,
+    pt?: { x: number; y: number },
+    expectChange = false,
+    baselineUrl?: string
+  ): Promise<ToolExecutionOutput> => {
+    let shot;
+    let diffPercent = 100;
+    try {
+      if (expectChange) {
+        const settled = await ctx.osDriver.captureAfterUiSettle(
+          baselineUrl || lastVisualFrameDataUrl,
+          evadeList,
+          displayIdx,
+          true
+        );
+        shot = settled.shot;
+        diffPercent = settled.diffPercent;
+      } else {
+        shot = await ctx.osDriver.captureScreenClean(evadeList, false, displayIdx, true);
+      }
+    } catch {
+      return { text: `${label}（未开启屏幕录制权限，无截图）` };
+    }
+
+    lastVisualFrameDataUrl = shot.dataUrl;
+    if (shot.ocrBlocks?.length) {
+      lastDesktopOcrNodes = ocrBlocksToSemanticNodes(shot.ocrBlocks, `显示器#${displayIdx}`);
+    }
+
     const axTree = await ctx.osDriver.inspectAppSemanticTree('auto').catch(() => ({ trusted: false, elements: [] }));
     const som = await ctx.somAnnotator
-      .annotate(shot.dataUrl, shot.displayBounds, axTree.elements)
-      .catch(() => ({ annotatedDataUrl: shot.dataUrl, marks: [] }));
+      .annotate(shot.dataUrl, shot.displayBounds, axTree.elements, shot.ocrBlocks || [])
+      .catch(() => ({ annotatedDataUrl: shot.dataUrl, marks: [], marksLegend: '' }));
 
     const rx = pt ? pt.x - shot.displayBounds.x : undefined;
     const ry = pt ? pt.y - shot.displayBounds.y : undefined;
@@ -1133,14 +1515,26 @@ async function handleVisualFallback(
       id: `scr_${Date.now()}`,
       timestamp: Date.now(),
       action,
-      description: `${label} [已叠加 SoM 精密标尺与 ${som.marks.length} 个锚点]`,
+      description: `${label} [${shot.zeroFlicker ? '零闪烁截屏 · ' : ''}${som.marks.length} 个 AX+OCR 锚点]`,
       tier: 'tier4_vision',
       x: rx,
       y: ry,
       displayWidth: shot.displayBounds.width,
       displayHeight: shot.displayBounds.height,
-      screenshotDataUrl: som.annotatedDataUrl
+      screenshotDataUrl: som.annotatedDataUrl,
+      semanticDump: som.marksLegend.slice(0, 1400)
     });
+
+    const coordHeader = `\n[📐 坐标系提示]: 显示器 #${displayIdx} 逻辑像素范围 X=[${shot.displayBounds.x}..${shot.displayBounds.x + shot.displayBounds.width}], Y=[${shot.displayBounds.y}..${shot.displayBounds.y + shot.displayBounds.height}]。优先使用 click_mark(markId) 直接点 #编号（零误差）！`;
+
+    const legendBlock = som.marksLegend
+      ? `\n[🎯 当前画面可直点 #markId 锚点清单（前 ${Math.min(50, som.marks.length)} 项）]:\n${som.marksLegend}`
+      : '';
+
+    let noOpWarning = '';
+    if (expectChange && diffPercent < 0.12) {
+      noOpWarning = `\n⚠️ [闭环无变化告警]: 本次动作后屏幕画面变化率仅 ${diffPercent}%（几乎未发生任何响应）！请勿原样重复点击同一坐标——常见原因：文件夹/图标需用 double_click_xy 双击、目标窗口未激活、有模态框阻塞，或应改用 click_mark / zoom_click / 快捷键！`;
+    }
 
     let visionNote = '';
     if (!ctx.modelRouter.isModelLikelyMultimodal(ctx.aiConfig.mainModel)) {
@@ -1150,10 +1544,11 @@ async function handleVisualFallback(
         label,
         ctx.signal
       );
-      if (v) visionNote = `\n[SoM 视觉兜底核验]: ${v}`;
+      if (v) visionNote = `\n[SoM 视觉协处理器核验]: ${v}`;
     }
+
     return {
-      text: `${label}${visionNote}`,
+      text: `${label}${noOpWarning}${coordHeader}${legendBlock}${visionNote}`,
       screenshotDataUrl: som.annotatedDataUrl,
       targetPoint:
         rx !== undefined && ry !== undefined
@@ -1163,14 +1558,65 @@ async function handleVisualFallback(
   };
 
   if (action === 'screenshot') {
-    return await verifyAfter('截取已避让主窗口的 SoM 坐标标尺桌面画面');
+    return await verifyAfter('截取 1:1 零偏移 SoM+OCR 桌面画面', undefined, false);
+  }
+
+  const baselineFrame =
+    lastVisualFrameDataUrl ||
+    (await ctx.osDriver
+      .captureScreenClean(evadeList, false, displayIdx, false)
+      .then((s) => s.dataUrl)
+      .catch(() => undefined));
+
+  if (action === 'click_mark') {
+    const id = Math.round(Number(args.markId) || 0);
+    const mark = ctx.somAnnotator.getLastMark(id);
+    if (!mark) {
+      return await verifyAfter(
+        `未找到锚点 #${id}（已重新扫描当前屏幕并刷新 #markId 清单，请根据最新编号重试）`,
+        undefined,
+        false
+      );
+    }
+    const mode = (['left', 'right', 'double', 'triple', 'middle'].includes(String(args.button))
+      ? String(args.button)
+      : 'left') as MouseClickMode;
+    const mods = String(args.modifiers || '');
+    await ctx.osDriver.click(mark.x, mark.y, mode, mods);
+    return await verifyAfter(
+      `[🎯 #${mark.id} 锚点零误差命中] ${mods ? `${mods}+` : ''}${mode} 点击「${mark.label}」@(${mark.x}, ${mark.y})`,
+      { x: mark.x, y: mark.y },
+      true,
+      baselineFrame
+    );
   }
 
   if (action === 'smart_click') {
-    const targetDesc = String(args.target || '');
-    const before = await ctx.osDriver.captureScreenClean(evadeList, false, displayIdx);
+    const targetDesc = String(args.target || '').trim();
+    const before = await ctx.osDriver.captureScreenClean(evadeList, false, displayIdx, true);
     const axTree = await ctx.osDriver.inspectAppSemanticTree('auto').catch(() => ({ trusted: false, elements: [] }));
-    const som = await ctx.somAnnotator.annotate(before.dataUrl, before.displayBounds, axTree.elements);
+    const som = await ctx.somAnnotator.annotate(
+      before.dataUrl,
+      before.displayBounds,
+      axTree.elements,
+      before.ocrBlocks || []
+    );
+
+    // Fast path: exact/unique substring hit in AX+OCR marks avoids a 2s remote VLM call!
+    const exactMarks = targetDesc
+      ? som.marks.filter((m) => m.label.toLowerCase() === targetDesc.toLowerCase())
+      : [];
+    if (exactMarks.length === 1) {
+      const m = exactMarks[0];
+      const mods = String(args.modifiers || '');
+      await ctx.osDriver.click(m.x, m.y, 'left', mods);
+      return await verifyAfter(
+        `[⚡ 端侧 AX/OCR 毫秒级直中 #${m.id}] 点击「${m.label}」@(${m.x}, ${m.y})`,
+        { x: m.x, y: m.y },
+        true,
+        before.dataUrl
+      );
+    }
 
     const loc = await ctx.modelRouter.locateTargetOnScreen(
       ctx.aiConfig,
@@ -1184,14 +1630,13 @@ async function handleVisualFallback(
         id: `scr_${Date.now()}`,
         timestamp: Date.now(),
         action: 'som_miss',
-        description: `SoM 标尺画面未找到「${targetDesc}」`,
+        description: `SoM+OCR 画面未找到「${targetDesc}」`,
         tier: 'tier4_vision',
         screenshotDataUrl: som.annotatedDataUrl
       });
-      return { text: `SoM 视觉兜底未找到「${targetDesc}」（${loc.reason}）`, screenshotDataUrl: som.annotatedDataUrl };
+      return { text: `视觉定位未找到「${targetDesc}」（${loc.reason}）`, screenshotDataUrl: som.annotatedDataUrl };
     }
 
-    // If VLM matched a #markId badge directly, use its exact 0-drift center coordinate!
     let lx: number;
     let ly: number;
     const matchedMark = loc.markId ? som.marks.find((m) => m.id === loc.markId) : undefined;
@@ -1203,78 +1648,159 @@ async function handleVisualFallback(
       ly = Math.round(before.displayBounds.y + (loc.v / 1000) * before.displayBounds.height);
     }
 
-    await ctx.osDriver.click(lx, ly, 'left');
-    await new Promise((r) => setTimeout(r, 380));
+    const mods = String(args.modifiers || '');
+    await ctx.osDriver.click(lx, ly, 'left', mods);
     return await verifyAfter(
       matchedMark
         ? `[SoM #${matchedMark.id} 锚点命中] 点击「${targetDesc}」(${lx}, ${ly})`
-        : `[SoM 标尺校准 (${loc.u},${loc.v})] 点击「${targetDesc}」(${lx}, ${ly})`,
-      { x: lx, y: ly }
+        : `[1:1 视觉坐标 (${loc.u},${loc.v})] 点击「${targetDesc}」(${lx}, ${ly})`,
+      { x: lx, y: ly },
+      true,
+      before.dataUrl
     );
   }
 
   if (action === 'zoom_click') {
-    const cx = Number(args.x) || 400;
-    const cy = Number(args.y) || 300;
+    const resolvedCenter = resolveLogicalCoordinates(args, dispBounds, ctx.somAnnotator);
     const targetDesc = String(args.target || '');
-    const crop = await ctx.osDriver.captureZoomCrop(cx, cy, 420, 300, evadeList);
-    const loc = await ctx.modelRouter.locateTargetOnScreen(ctx.aiConfig, crop.dataUrl, targetDesc, ctx.signal);
-    if (!loc.found) return { text: `局部放大区域未找到「${targetDesc}」` };
+    const crop = await ctx.osDriver.captureZoomCrop(
+      resolvedCenter.x || dispBounds.x + 400,
+      resolvedCenter.y || dispBounds.y + 300,
+      440,
+      320,
+      evadeList,
+      args.displayIndex !== undefined ? displayIdx : undefined
+    );
+    const loc = await ctx.modelRouter.locateTargetOnScreen(ctx.aiConfig, crop.dataUrl, targetDesc, ctx.signal, false);
+    if (!loc.found) return { text: `局部高清放大区域未找到「${targetDesc}」` };
     const ex = Math.round(crop.regionLogical.x + (loc.u / 1000) * crop.regionLogical.width);
     const ey = Math.round(crop.regionLogical.y + (loc.v / 1000) * crop.regionLogical.height);
-    await ctx.osDriver.click(ex, ey, 'left');
-    await new Promise((r) => setTimeout(r, 380));
-    return await verifyAfter(`局部放大点击「${targetDesc}」(${ex}, ${ey})`, { x: ex, y: ey });
+    await ctx.osDriver.click(ex, ey, 'left', String(args.modifiers || ''));
+    return await verifyAfter(`局部高清放大点击「${targetDesc}」(${ex}, ${ey})`, { x: ex, y: ey }, true, baselineFrame);
   }
 
   if (action === 'hover_xy') {
-    const x = Number(args.x) || 0;
-    const y = Number(args.y) || 0;
+    const { x, y } = resolveLogicalCoordinates(args, dispBounds, ctx.somAnnotator);
     await ctx.osDriver.hover(x, y, 680);
     return await verifyAfter(
-      `鼠标悬停于 (${Math.round(x)}, ${Math.round(y)}) 680ms（用于展开级联子菜单或诱发陌生小图标弹出 Tooltip 提示）`,
-      { x, y }
+      `鼠标悬停于 (${x}, ${y}) 680ms（展开级联子菜单或诱发 Tooltip 文字提示）`,
+      { x, y },
+      false
     );
   }
 
-  if (action === 'click_xy' || action === 'right_click_xy') {
-    const x = Number(args.x) || 0;
-    const y = Number(args.y) || 0;
-    const btn = action === 'right_click_xy' ? 'right' : 'left';
-    await ctx.osDriver.click(x, y, btn);
-    await new Promise((r) => setTimeout(r, 350));
-    return await verifyAfter(`鼠标 ${btn} 点击坐标 (${x}, ${y})`, { x, y });
+  if (
+    action === 'click_xy' ||
+    action === 'double_click_xy' ||
+    action === 'triple_click_xy' ||
+    action === 'middle_click_xy' ||
+    action === 'right_click_xy'
+  ) {
+    const { x, y, matchedMarkLabel } = resolveLogicalCoordinates(args, dispBounds, ctx.somAnnotator);
+    const modeMap: Record<string, MouseClickMode> = {
+      click_xy: 'left',
+      double_click_xy: 'double',
+      triple_click_xy: 'triple',
+      middle_click_xy: 'middle',
+      right_click_xy: 'right'
+    };
+    const mode = modeMap[action] || 'left';
+    const mods = String(args.modifiers || '');
+    await ctx.osDriver.click(x, y, mode, mods);
+    return await verifyAfter(
+      `鼠标 ${mods ? `${mods}+` : ''}${mode} 点击${matchedMarkLabel ? ` ${matchedMarkLabel}` : ''} (${x}, ${y})`,
+      { x, y },
+      true,
+      baselineFrame
+    );
   }
 
   if (action === 'drag_xy') {
-    const x1 = Number(args.x) || 0;
-    const y1 = Number(args.y) || 0;
-    const x2 = Number(args.toX) || x1;
-    const y2 = Number(args.toY) || y1;
-    await ctx.osDriver.drag(x1, y1, x2, y2);
-    await new Promise((r) => setTimeout(r, 350));
-    return await verifyAfter(`拖拽 (${x1},${y1}) -> (${x2},${y2})`, { x: x2, y: y2 });
+    const start = resolveLogicalCoordinates(args, dispBounds, ctx.somAnnotator);
+    const end = resolveLogicalCoordinates(
+      { x: args.toX ?? start.x, y: args.toY ?? start.y, coordSpace: args.coordSpace },
+      dispBounds,
+      ctx.somAnnotator
+    );
+    const mods = String(args.modifiers || '');
+    await ctx.osDriver.drag(start.x, start.y, end.x, end.y, mods);
+    return await verifyAfter(
+      `平滑拖拽 (${start.x},${start.y}) -> (${end.x},${end.y})`,
+      { x: end.x, y: end.y },
+      true,
+      baselineFrame
+    );
+  }
+
+  if (action === 'paste_text') {
+    const txt = String(args.text || '');
+    await ctx.osDriver.pasteTextNonDestructive(txt);
+    return await verifyAfter(`无损剪贴板粘贴文本「${txt.slice(0, 24)}」`, undefined, true, baselineFrame);
   }
 
   if (action === 'type_text') {
     const txt = String(args.text || '');
     await ctx.osDriver.typeText(txt);
-    await new Promise((r) => setTimeout(r, 300));
-    return await verifyAfter(`键入文本「${txt.slice(0, 24)}」`);
+    return await verifyAfter(`键入文本「${txt.slice(0, 24)}」`, undefined, true, baselineFrame);
   }
 
   if (action === 'press_hotkey') {
     const hk = String(args.hotkey || 'enter');
     await ctx.osDriver.pressKey(hk);
-    await new Promise((r) => setTimeout(r, 320));
-    return await verifyAfter(`按下快捷键 ${hk}`);
+    return await verifyAfter(`按下快捷键 ${hk}`, undefined, true, baselineFrame);
   }
 
   if (action === 'scroll_wheel') {
     const pos = await ctx.osDriver.getMousePosition();
-    await ctx.osDriver.scroll(Number(args.x ?? pos.x), Number(args.y ?? pos.y), Number(args.deltaY || -5));
-    await new Promise((r) => setTimeout(r, 320));
-    return await verifyAfter('滚动屏幕滚轮');
+    const sx = args.x !== undefined ? Number(args.x) : pos.x;
+    const sy = args.y !== undefined ? Number(args.y) : pos.y;
+    const dy = Number(args.deltaY ?? -5);
+    const dx = Number(args.deltaX ?? 0);
+    await ctx.osDriver.scroll(sx, sy, dy, dx);
+    return await verifyAfter(`滚动滚轮 (deltaY=${dy}, deltaX=${dx}) @(${Math.round(sx)},${Math.round(sy)})`, undefined, true, baselineFrame);
+  }
+
+  if (action === 'batch_actions') {
+    const steps = Array.isArray(args.steps) ? (args.steps as Array<Record<string, any>>) : [];
+    const logs: string[] = [];
+    let lastPt: { x: number; y: number } | undefined;
+
+    for (const st of steps.slice(0, 10)) {
+      if (ctx.signal.aborted) break;
+      const kind = String(st?.kind || '');
+      if (kind === 'click_mark' && st.markId !== undefined) {
+        const m = ctx.somAnnotator.getLastMark(Math.round(Number(st.markId)));
+        if (!m) {
+          logs.push(`中断: 未找到 #${st.markId}`);
+          break;
+        }
+        await ctx.osDriver.click(m.x, m.y, 'left');
+        lastPt = { x: m.x, y: m.y };
+        logs.push(`click(#${m.id} "${m.label}")`);
+      } else if (kind === 'click_xy' || kind === 'double_click_xy') {
+        const pt = resolveLogicalCoordinates({ ...st, coordSpace: args.coordSpace }, dispBounds, ctx.somAnnotator);
+        await ctx.osDriver.click(pt.x, pt.y, kind === 'double_click_xy' ? 'double' : 'left');
+        lastPt = { x: pt.x, y: pt.y };
+        logs.push(`${kind}(${pt.x},${pt.y})`);
+      } else if (kind === 'paste_text') {
+        const t = String(st.text || '');
+        await ctx.osDriver.pasteTextNonDestructive(t);
+        logs.push(`paste("${t.slice(0, 18)}")`);
+      } else if (kind === 'type_text') {
+        const t = String(st.text || '');
+        await ctx.osDriver.typeText(t);
+        logs.push(`type("${t.slice(0, 18)}")`);
+      } else if (kind === 'press_hotkey') {
+        const hk = String(st.hotkey || 'enter');
+        await ctx.osDriver.pressKey(hk);
+        logs.push(`key(${hk})`);
+      } else if (kind === 'wait_ms') {
+        await new Promise((r) => setTimeout(r, Math.max(40, Math.min(3000, Number(st.waitMs) || 200))));
+      }
+      await new Promise((r) => setTimeout(r, 90));
+    }
+
+    return await verifyAfter(`执行复合视觉微动作连招 [${logs.join(' → ')}]`, lastPt, true, baselineFrame);
   }
 
   return { text: `不支持的动作：${action}` };

@@ -136,10 +136,11 @@ export class SelectionCompanionManager {
   private osDriver: OSDriver;
   private store: AppStore;
   private modelRouter: ModelRouter;
-  private isDemoRecording: () => boolean;
+  private shouldSuppressPolling: () => boolean;
   private onMemorySaved: (text: string) => void;
   private onSendToWorkbench: (prompt: string) => void;
 
+  private polling = false;
   private pollTimer: NodeJS.Timeout | null = null;
   private currentSelectedText = '';
   private lastPoppedText = '';
@@ -156,9 +157,13 @@ export class SelectionCompanionManager {
     this.osDriver = deps.osDriver;
     this.store = deps.store;
     this.modelRouter = deps.modelRouter;
-    this.isDemoRecording = deps.isDemoRecording;
+    this.shouldSuppressPolling = deps.isDemoRecording;
     this.onMemorySaved = deps.onMemorySaved;
     this.onSendToWorkbench = deps.onSendToWorkbench;
+  }
+
+  getWindow(): BrowserWindow | null {
+    return this.win && !this.win.isDestroyed() ? this.win : null;
   }
 
   private ensureWindow(): BrowserWindow {
@@ -201,9 +206,18 @@ export class SelectionCompanionManager {
         if (this.win?.isVisible()) this.hide();
         return;
       }
-      if (this.isDemoRecording()) return;
+      if (this.shouldSuppressPolling()) {
+        if (this.win?.isVisible()) this.hide();
+        return;
+      }
+      if (this.polling) return;
 
-      const ctx = await this.osDriver.observeDesktopContext();
+      this.polling = true;
+      const ctx = await this.osDriver.observeDesktopContext().finally(() => { this.polling = false; });
+      if (this.shouldSuppressPolling() || this.store.getSettings().pet.selectionCompanionEnabled === false) {
+        if (this.win?.isVisible()) this.hide();
+        return;
+      }
       if (ctx.isSelf || ctx.mouseDown) return;
 
       const sel = (ctx.selectedText || '').trim();

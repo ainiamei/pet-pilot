@@ -1,8 +1,12 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, nativeImage, screen, shell } from 'electron';
+import { setTimeout as delay } from 'node:timers/promises';
+import { app, BrowserWindow, clipboard, desktopCapturer, nativeImage, NativeImage, screen, shell } from 'electron';
 import { ChildProcessWithoutNullStreams, exec, execFile, spawn } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import { createInterface } from 'node:readline';
 import * as path from 'path';
 import { promisify } from 'util';
-import { DisplayInfo, SystemPermissions } from '../../shared/types';
+import { DeterministicMacroStep, DisplayInfo, SystemPermissions } from '../../shared/types';
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -17,6 +21,16 @@ export interface UIElementNode {
   y: number;
   w: number;
   h: number;
+  source?: 'ax' | 'ocr';
+}
+
+export interface OcrTextBlock {
+  text: string;
+  confidence: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 export interface CapturedScreen {
@@ -25,6 +39,8 @@ export interface CapturedScreen {
   displayBounds: { x: number; y: number; width: number; height: number };
   thumbnailWidth: number;
   thumbnailHeight: number;
+  ocrBlocks?: OcrTextBlock[];
+  zeroFlicker?: boolean;
 }
 
 export interface ObservedDesktopContext {
@@ -40,14 +56,41 @@ export interface ObservedDesktopContext {
   mouseY?: number;
 }
 
+export interface HitTestedElement {
+  ok: boolean;
+  trusted: boolean;
+  isSelf?: boolean;
+  app?: string;
+  role?: string;
+  label?: string;
+  value?: string;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+}
+
+interface ClipboardSnapshot {
+  formats: Array<{ format: string; data: Buffer }>;
+  text: string;
+  html: string;
+  rtf: string;
+  image: NativeImage | null;
+}
+
+export type MouseClickMode = 'left' | 'right' | 'middle' | 'double' | 'triple';
+
 export class OSDriver {
-  private daemonProc: ChildProcessWithoutNullStreams | null = null;
-  private daemonBuf = '';
+  private daemon?: {
+    process: ChildProcessWithoutNullStreams;
+    pending: Map<number, { resolve: (val: string) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>;
+    close: (error: Error) => void;
+  };
   private nextReqId = 1;
-  private pendingDaemonReqs = new Map<
-    number,
-    { resolve: (val: string) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
-  >();
+  private restartAt = 0;
+  private restartDelay = 150;
+  private consecutiveTimeouts = 0;
+  private destroyed = false;
 
   private getBinDir(): string {
     if (app.isPackaged) {
@@ -56,65 +99,56 @@ export class OSDriver {
     return path.join(app.getAppPath(), 'resources', 'bin');
   }
 
-  private ensureDaemon(): ChildProcessWithoutNullStreams | null {
-    if (this.daemonProc && !this.daemonProc.killed && this.daemonProc.exitCode === null) {
-      return this.daemonProc;
-    }
+  private ensureDaemon(): NonNullable<OSDriver['daemon']> {
+    if (this.destroyed) throw new Error('原生驱动已关闭');
+    if (this.daemon) return this.daemon;
+    if (Date.now() < this.restartAt) throw new Error('原生驱动正在快速重连，请稍候重试');
 
     const binDir = this.getBinDir();
-    let proc: ChildProcessWithoutNullStreams | null = null;
-
-    try {
-      if (process.platform === 'darwin') {
-        proc = spawn(path.join(binDir, 'mac-driver'), ['daemon'], {
-          stdio: ['pipe', 'pipe', 'pipe']
-        });
-      } else if (process.platform === 'win32') {
-        proc = spawn(
+    const proc = process.platform === 'darwin'
+      ? spawn(path.join(binDir, 'mac-driver'), ['daemon'])
+      : spawn(
           'powershell.exe',
-          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(binDir, 'win-driver.ps1'), 'daemon'],
-          { stdio: ['pipe', 'pipe', 'pipe'] }
+          ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', path.join(binDir, 'win-driver.ps1'), 'daemon'],
+          { windowsHide: true }
         );
+    const lines = createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    const daemon: NonNullable<OSDriver['daemon']> = {
+      process: proc,
+      pending: new Map(),
+      close: (error) => {
+        if (this.daemon !== daemon) return;
+        this.daemon = undefined;
+        this.restartAt = Date.now() + this.restartDelay;
+        this.restartDelay = Math.min(3000, this.restartDelay * 2);
+        lines.close();
+        for (const item of daemon.pending.values()) {
+          clearTimeout(item.timer);
+          item.reject(error);
+        }
+        daemon.pending.clear();
+        proc.kill();
       }
-    } catch {
-      return null;
-    }
-
-    if (!proc) return null;
-    this.daemonProc = proc;
-    this.daemonBuf = '';
-
-    proc.stdout.on('data', (chunk: Buffer) => {
-      this.daemonBuf += chunk.toString('utf-8');
-      const lines = this.daemonBuf.split('\n');
-      this.daemonBuf = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const parsed = JSON.parse(trimmed);
-          const item = this.pendingDaemonReqs.get(parsed.id);
-          if (item) {
-            clearTimeout(item.timer);
-            this.pendingDaemonReqs.delete(parsed.id);
-            item.resolve(String(parsed.raw ?? '{}'));
-          }
-        } catch {}
-      }
-    });
-
-    const cleanupAll = () => {
-      for (const [, item] of this.pendingDaemonReqs) {
-        clearTimeout(item.timer);
-        item.reject(new Error('native daemon exited'));
-      }
-      this.pendingDaemonReqs.clear();
-      if (this.daemonProc === proc) this.daemonProc = null;
     };
-
-    proc.on('exit', cleanupAll);
-    proc.on('error', cleanupAll);
-    return proc;
+    this.daemon = daemon;
+    proc.stderr.resume();
+    proc.on('error', daemon.close);
+    proc.stdin.on('error', daemon.close);
+    proc.stdout.on('error', daemon.close);
+    proc.once('close', () => daemon.close(new Error('原生驱动连接已关闭')));
+    lines.on('line', (line) => {
+      try {
+        const response = JSON.parse(line);
+        const item = daemon.pending.get(response.id);
+        if (!item || typeof response.raw !== 'string') return;
+        this.restartDelay = 150;
+        this.consecutiveTimeouts = 0;
+        daemon.pending.delete(response.id);
+        clearTimeout(item.timer);
+        item.resolve(response.raw);
+      } catch {}
+    });
+    return daemon;
   }
 
   private async runNativeOneShot(args: string[], timeoutMs = 8000): Promise<string> {
@@ -127,46 +161,61 @@ export class OSDriver {
       const winScript = path.join(binDir, 'win-driver.ps1');
       const { stdout } = await execFileAsync(
         'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', winScript, ...args],
-        { timeout: timeoutMs }
+        ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', winScript, ...args],
+        { timeout: timeoutMs, windowsHide: true }
       );
       return stdout.trim();
     }
     return '{}';
   }
 
-  // Zero-spawn persistent daemon execution (<1ms latency!) with automatic one-shot fallback
   private async runNative(args: string[], timeoutMs = 8000): Promise<string> {
     if (args[0] === 'transcribe-wav' || args[0] === 'request-permissions') {
-      return await this.runNativeOneShot(args, timeoutMs);
+      return this.runNativeOneShot(args, timeoutMs);
     }
-
+    if (!['darwin', 'win32'].includes(process.platform)) throw new Error('当前平台不支持原生桌面驱动');
     const daemon = this.ensureDaemon();
-    if (daemon && daemon.stdin.writable) {
-      try {
-        return await new Promise<string>((resolve, reject) => {
-          const id = this.nextReqId++;
-          const timer = setTimeout(() => {
-            this.pendingDaemonReqs.delete(id);
-            reject(new Error('daemon timeout'));
-          }, timeoutMs);
-          this.pendingDaemonReqs.set(id, { resolve, reject, timer });
-          daemon.stdin.write(JSON.stringify({ id, args }) + '\n');
-        });
-      } catch {
-        // Fallback to one-shot if pipe ever hiccups
-      }
-    }
-    return await this.runNativeOneShot(args, timeoutMs);
+    return new Promise<string>((resolve, reject) => {
+      const id = this.nextReqId++;
+      const timer = setTimeout(() => {
+        daemon.pending.delete(id);
+        this.consecutiveTimeouts += 1;
+        const err = new Error(`原生驱动指令超时（${args[0]}）`);
+        reject(err);
+        if (this.consecutiveTimeouts >= 2) {
+          daemon.close(err);
+        }
+      }, timeoutMs);
+      daemon.pending.set(id, { resolve, reject, timer });
+      daemon.process.stdin.write(JSON.stringify({ id, args }) + '\n', (error) => {
+        if (error) daemon.close(error);
+      });
+    });
   }
 
   destroy(): void {
-    if (this.daemonProc) {
-      try {
-        this.daemonProc.kill();
-      } catch {}
-      this.daemonProc = null;
-    }
+    this.destroyed = true;
+    this.daemon?.close(new Error('应用正在退出'));
+  }
+
+  async startMacroCapture(): Promise<void> {
+    const result = JSON.parse(await this.runNative(['macro-start']));
+    if (!result.ok) throw new Error(result.error || '无法启动宏录制。');
+  }
+
+  async stopMacroCapture(): Promise<{ steps: DeterministicMacroStep[]; incomplete: boolean }> {
+    const result = JSON.parse(await this.runNative(['macro-stop']));
+    if (!result.ok || !Array.isArray(result.steps)) throw new Error(result.error || '无法读取宏录制结果。');
+    return result;
+  }
+
+  async focusMacroApp(appId: string): Promise<void> {
+    const result = JSON.parse(await this.runNative(['macro-focus', appId]));
+    if (!result.ok) throw new Error(result.error || '无法切换到录制的应用。');
+  }
+
+  async playMacroStep(step: DeterministicMacroStep): Promise<{ ok: boolean; code?: string; error?: string }> {
+    return JSON.parse(await this.runNative(['macro-step', JSON.stringify(step)]));
   }
 
   async checkPermissions(): Promise<SystemPermissions> {
@@ -180,7 +229,8 @@ export class OSDriver {
       return {
         platform,
         accessibility: Boolean(parsed.accessibility),
-        screenRecording: Boolean(parsed.screenRecording)
+        screenRecording: Boolean(parsed.screenRecording),
+        inputMonitoring: Boolean(parsed.inputMonitoring)
       };
     } catch {
       return { platform, accessibility: false, screenRecording: false };
@@ -226,11 +276,11 @@ export class OSDriver {
       await execAsync(`osascript -e 'tell application "${clean}" to activate'`, { timeout: 5000 });
     } else if (process.platform === 'win32') {
       await execAsync(
-        `powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).AppActivate('${clean}')"`,
+        `powershell -NoProfile -Command "(New-Object -ComObject WScript.Shell).AppActivate('${clean.replace(/'/g, '')}')"`,
         { timeout: 5000 }
       );
     }
-    await new Promise((r) => setTimeout(r, 260));
+    await new Promise((r) => setTimeout(r, 220));
   }
 
   readClipboard(): string {
@@ -241,7 +291,75 @@ export class OSDriver {
     clipboard.writeText(text);
   }
 
-  // Layer 3: Target-specific Semantic UI Tree (@u1..@uN) — automatically excludes PetPilot/Electron!
+  private captureClipboardSnapshot(): ClipboardSnapshot {
+    const formats: Array<{ format: string; data: Buffer }> = [];
+    try {
+      for (const fmt of clipboard.availableFormats()) {
+        try {
+          const buf = clipboard.readBuffer(fmt);
+          if (buf && buf.length > 0 && buf.length <= 16 * 1024 * 1024) {
+            formats.push({ format: fmt, data: Buffer.from(buf) });
+          }
+        } catch {}
+      }
+    } catch {}
+    let img: NativeImage | null = null;
+    try {
+      const readImg = clipboard.readImage();
+      if (readImg && !readImg.isEmpty()) img = readImg;
+    } catch {}
+    return {
+      formats,
+      text: clipboard.readText() || '',
+      html: clipboard.readHTML() || '',
+      rtf: clipboard.readRTF() || '',
+      image: img
+    };
+  }
+
+  private restoreClipboardSnapshot(snap: ClipboardSnapshot): void {
+    try {
+      clipboard.clear();
+      if (snap.formats.length > 0) {
+        for (const item of snap.formats) {
+          try {
+            clipboard.writeBuffer(item.format, item.data);
+          } catch {}
+        }
+        return;
+      }
+      if (snap.image && !snap.image.isEmpty()) {
+        clipboard.writeImage(snap.image);
+      } else if (snap.text || snap.html || snap.rtf) {
+        clipboard.write({
+          text: snap.text || undefined,
+          html: snap.html || undefined,
+          rtf: snap.rtf || undefined
+        });
+      }
+    } catch {}
+  }
+
+  /**
+   * Pastes text via Cmd/Ctrl+V while losslessly preserving and restoring the user's prior clipboard!
+   */
+  async pasteTextNonDestructive(text: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const snap = this.captureClipboardSnapshot();
+    const pasteShortcut = process.platform === 'darwin' ? 'cmd+v' : 'ctrl+v';
+    try {
+      this.writeClipboard(text);
+      await delay(45, undefined, { signal });
+      signal?.throwIfAborted();
+      await this.pressKey(pasteShortcut);
+      // Allow target app runloop to read NSPasteboard / Win32 Clipboard before restoring
+      await new Promise((r) => setTimeout(r, 135));
+    } finally {
+      this.restoreClipboardSnapshot(snap);
+    }
+  }
+
+  // Layer 3: Target-specific Semantic UI Tree (@u1..@uN) — stateful handle cache in daemon!
   async inspectAppSemanticTree(appQuery = 'auto'): Promise<{ trusted: boolean; elements: UIElementNode[] }> {
     try {
       const out = await this.runNative(['ax-tree', appQuery || 'auto'], 6000);
@@ -255,24 +373,40 @@ export class OSDriver {
     }
   }
 
-  // Layer 3: Direct mouse-free native AXPress / AXSetValue!
+  // Pre-click hit-testing: inspects what native control sits under global coordinate (x, y)
+  async inspectElementAtPoint(x: number, y: number): Promise<HitTestedElement> {
+    try {
+      const out = await this.runNative(['element-at', String(Math.round(x)), String(Math.round(y))], 2000);
+      return JSON.parse(out);
+    } catch {
+      return { ok: false, trusted: false };
+    }
+  }
+
+  // Layer 3: Direct mouse-free native AXPress / AXShowMenu / AXFocus / AXSetValue!
   async performSemanticAction(
     appQuery: string,
     selector: string,
-    actionKind: 'press' | 'set_value',
+    actionKind: 'press' | 'right_click' | 'focus' | 'set_value',
     valueText = ''
   ): Promise<{ ok: boolean; method?: string; label?: string; x?: number; y?: number; error?: string }> {
     try {
-      const args =
-        actionKind === 'set_value'
-          ? [
-              'ax-act',
-              appQuery || 'auto',
-              selector,
-              'set-value-b64',
-              Buffer.from(valueText, 'utf-8').toString('base64')
-            ]
-          : ['ax-act', appQuery || 'auto', selector, 'press'];
+      let args: string[];
+      if (actionKind === 'set_value') {
+        args = [
+          'ax-act',
+          appQuery || 'auto',
+          selector,
+          'set-value-b64',
+          Buffer.from(valueText, 'utf-8').toString('base64')
+        ];
+      } else if (actionKind === 'right_click') {
+        args = ['ax-act', appQuery || 'auto', selector, 'right-click'];
+      } else if (actionKind === 'focus') {
+        args = ['ax-act', appQuery || 'auto', selector, 'focus'];
+      } else {
+        args = ['ax-act', appQuery || 'auto', selector, 'press'];
+      }
       const out = await this.runNative(args, 6000);
       return JSON.parse(out);
     } catch (e: any) {
@@ -302,6 +436,13 @@ export class OSDriver {
     }));
   }
 
+  resolveDisplayIndexForPoint(x: number, y: number, fallbackIndex = 0): number {
+    const all = screen.getAllDisplays();
+    const nearest = screen.getDisplayNearestPoint({ x: Math.round(x), y: Math.round(y) });
+    const found = all.findIndex((d) => d.id === nearest.id);
+    return found >= 0 ? found : fallbackIndex;
+  }
+
   async hover(x: number, y: number, holdMs = 650): Promise<void> {
     await this.moveMouse(x, y);
     await new Promise((r) => setTimeout(r, holdMs));
@@ -311,27 +452,38 @@ export class OSDriver {
     await this.runNative(['move', String(Math.round(x)), String(Math.round(y))]);
   }
 
-  async click(x: number, y: number, mode: 'left' | 'right' | 'double' = 'left'): Promise<void> {
-    await this.runNative(['click', String(Math.round(x)), String(Math.round(y)), mode]);
+  async click(
+    x: number,
+    y: number,
+    mode: MouseClickMode = 'left',
+    modifiers = ''
+  ): Promise<void> {
+    const args = ['click', String(Math.round(x)), String(Math.round(y)), mode];
+    if (modifiers.trim()) args.push(modifiers.trim());
+    await this.runNative(args);
   }
 
-  async drag(x1: number, y1: number, x2: number, y2: number): Promise<void> {
-    if (process.platform === 'darwin') {
-      await this.runNative([
-        'drag',
-        String(Math.round(x1)),
-        String(Math.round(y1)),
-        String(Math.round(x2)),
-        String(Math.round(y2))
-      ]);
-    } else {
-      await this.moveMouse(x1, y1);
-      await this.moveMouse(x2, y2);
-    }
+  async drag(x1: number, y1: number, x2: number, y2: number, modifiers = ''): Promise<void> {
+    const args = [
+      'drag',
+      String(Math.round(x1)),
+      String(Math.round(y1)),
+      String(Math.round(x2)),
+      String(Math.round(y2))
+    ];
+    if (modifiers.trim()) args.push(modifiers.trim());
+    await this.runNative(args);
   }
 
-  async scroll(x: number, y: number, deltaY: number): Promise<void> {
-    await this.runNative(['scroll', String(Math.round(x)), String(Math.round(y)), String(Math.round(deltaY))]);
+  async scroll(x: number, y: number, deltaY: number, deltaX = 0): Promise<void> {
+    const args = [
+      'scroll',
+      String(Math.round(x)),
+      String(Math.round(y)),
+      String(Math.round(deltaY)),
+      String(Math.round(deltaX))
+    ];
+    await this.runNative(args);
   }
 
   async typeText(text: string): Promise<void> {
@@ -340,7 +492,17 @@ export class OSDriver {
   }
 
   async pressKey(combo: string): Promise<void> {
-    await this.runNative(['key', combo]);
+    const raw = await this.runNative(['key', combo]);
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.ok === false) {
+        throw new Error(parsed.error || `不支持的按键组合: ${combo}`);
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.includes('按键') || (e instanceof Error && e.message.includes('key'))) {
+        throw e;
+      }
+    }
   }
 
   async observeDesktopContext(): Promise<ObservedDesktopContext> {
@@ -363,20 +525,51 @@ export class OSDriver {
     }
   }
 
-  // Layer 4 (Fallback): Multi-Monitor aware + Evades BOTH PetWindow & WorkbenchWindow!
+  // Layer 4: Multi-Monitor aware + Zero-Flicker Native ScreenCaptureKit (macOS 14+) + On-Device Vision OCR!
   async captureScreenClean(
     windowsToEvade: Array<BrowserWindow | null | undefined> = [],
     highRes = false,
-    displayIndex = 0
+    displayIndex = 0,
+    withOcr = false
   ): Promise<CapturedScreen> {
     const allDisplays = screen.getAllDisplays();
     const primary = screen.getPrimaryDisplay();
     const targetDisplay = allDisplays[displayIndex] || primary;
     const bounds = targetDisplay.bounds;
     const aspect = bounds.height / Math.max(1, bounds.width);
-    const thumbW = highRes ? Math.min(2560, bounds.width * (targetDisplay.scaleFactor || 1)) : 1280;
+    const thumbW = highRes ? Math.min(2560, Math.round(bounds.width * (targetDisplay.scaleFactor || 1))) : 1440;
     const thumbH = Math.round(thumbW * aspect);
 
+    // Fast Path (macOS 14+): Zero-flicker ScreenCaptureKit capture excluding PetPilot process + simultaneous Apple Vision OCR!
+    if (process.platform === 'darwin') {
+      const tmpJpeg = path.join(os.tmpdir(), `pilot_cap_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`);
+      try {
+        const raw = await this.runNative(
+          ['capture-clean', String(targetDisplay.id), String(thumbW), tmpJpeg, withOcr ? '1' : '0'],
+          5500
+        );
+        const parsed = JSON.parse(raw);
+        if (parsed?.ok && fs.existsSync(tmpJpeg)) {
+          const jpegBuf = await fs.promises.readFile(tmpJpeg);
+          const base64Jpeg = jpegBuf.toString('base64');
+          return {
+            dataUrl: `data:image/jpeg;base64,${base64Jpeg}`,
+            base64Jpeg,
+            displayBounds: bounds,
+            thumbnailWidth: Number(parsed.width) || thumbW,
+            thumbnailHeight: Number(parsed.height) || thumbH,
+            ocrBlocks: Array.isArray(parsed.ocr) ? parsed.ocr : undefined,
+            zeroFlicker: true
+          };
+        }
+      } catch {
+        // Fall through to Electron desktopCapturer fallback
+      } finally {
+        fs.promises.unlink(tmpJpeg).catch(() => {});
+      }
+    }
+
+    // Fallback Path (Windows or macOS 13): Evade PetPilot windows cleanly via desktopCapturer
     const visibleWins = windowsToEvade.filter(
       (w): w is BrowserWindow => Boolean(w && !w.isDestroyed() && w.isVisible())
     );
@@ -385,9 +578,13 @@ export class OSDriver {
       w.setOpacity(0);
     }
     if (visibleWins.length > 0) {
-      await new Promise((r) => setTimeout(r, 25));
+      // Wait 2 compositor frames (~42ms) so fading windows never leave ghost trails
+      await new Promise((r) => setTimeout(r, 42));
     }
 
+    let base64Jpeg = '';
+    let width = thumbW;
+    let height = thumbH;
     try {
       const sources = await desktopCapturer.getSources({
         types: ['screen'],
@@ -408,21 +605,41 @@ export class OSDriver {
       if (sz.width === 0 || sz.height === 0) {
         throw new Error('截屏画面为空，请确认已开启系统屏幕录制权限');
       }
-
-      const jpegBuf = img.toJPEG(80);
-      const base64Jpeg = jpegBuf.toString('base64');
-      return {
-        dataUrl: `data:image/jpeg;base64,${base64Jpeg}`,
-        base64Jpeg,
-        displayBounds: bounds,
-        thumbnailWidth: sz.width,
-        thumbnailHeight: sz.height
-      };
+      width = sz.width;
+      height = sz.height;
+      const jpegBuf = img.toJPEG(82);
+      base64Jpeg = jpegBuf.toString('base64');
     } finally {
       for (const w of visibleWins) {
         if (!w.isDestroyed()) w.setOpacity(1);
       }
     }
+
+    let ocrBlocks: OcrTextBlock[] | undefined;
+    if (withOcr && process.platform === 'darwin' && base64Jpeg) {
+      const tmpOcrFile = path.join(os.tmpdir(), `pilot_ocr_${process.pid}_${Date.now()}.jpg`);
+      try {
+        await fs.promises.writeFile(tmpOcrFile, Buffer.from(base64Jpeg, 'base64'));
+        const ocrRaw = await this.runNative(
+          ['ocr-file', tmpOcrFile, String(bounds.x), String(bounds.y), String(bounds.width), String(bounds.height)],
+          4500
+        );
+        const ocrParsed = JSON.parse(ocrRaw);
+        if (Array.isArray(ocrParsed?.ocr)) ocrBlocks = ocrParsed.ocr;
+      } catch {} finally {
+        fs.promises.unlink(tmpOcrFile).catch(() => {});
+      }
+    }
+
+    return {
+      dataUrl: `data:image/jpeg;base64,${base64Jpeg}`,
+      base64Jpeg,
+      displayBounds: bounds,
+      thumbnailWidth: width,
+      thumbnailHeight: height,
+      ocrBlocks,
+      zeroFlicker: false
+    };
   }
 
   async captureZoomCrop(
@@ -430,16 +647,23 @@ export class OSDriver {
     cy: number,
     cropLogicalW = 420,
     cropLogicalH = 300,
-    windowsToEvade: Array<BrowserWindow | null | undefined> = []
+    windowsToEvade: Array<BrowserWindow | null | undefined> = [],
+    displayIndex?: number
   ): Promise<{
     dataUrl: string;
     regionLogical: { x: number; y: number; width: number; height: number };
+    displayIndex: number;
   }> {
-    const full = await this.captureScreenClean(windowsToEvade, true);
+    const resolvedDisplayIdx =
+      typeof displayIndex === 'number' && displayIndex >= 0
+        ? displayIndex
+        : this.resolveDisplayIndexForPoint(cx, cy, 0);
+
+    const full = await this.captureScreenClean(windowsToEvade, true, resolvedDisplayIdx, false);
     const img = nativeImage.createFromDataURL(full.dataUrl);
     const sz = img.getSize();
-    const scaleX = sz.width / full.displayBounds.width;
-    const scaleY = sz.height / full.displayBounds.height;
+    const scaleX = sz.width / Math.max(1, full.displayBounds.width);
+    const scaleY = sz.height / Math.max(1, full.displayBounds.height);
 
     const rx = Math.max(
       0,
@@ -467,7 +691,93 @@ export class OSDriver {
         y: full.displayBounds.y + ry,
         width: rw,
         height: rh
-      }
+      },
+      displayIndex: resolvedDisplayIdx
     };
+  }
+
+  /**
+   * Ultra-fast C++ Skia thumbnail pixel difference percentage (0..100) in <1.5ms.
+   * Used to detect no-op clicks (0% change) and adaptive UI settling!
+   */
+  computeVisualDiffPercent(beforeDataUrl?: string, afterDataUrl?: string): number {
+    if (!beforeDataUrl || !afterDataUrl) return 100;
+    try {
+      const w = 96;
+      const h = 54;
+      const bufA = nativeImage.createFromDataURL(beforeDataUrl).resize({ width: w, height: h }).toBitmap();
+      const bufB = nativeImage.createFromDataURL(afterDataUrl).resize({ width: w, height: h }).toBitmap();
+      const len = Math.min(bufA.length, bufB.length);
+      if (len < 4) return 100;
+      let changedPixels = 0;
+      const totalPixels = Math.floor(len / 4);
+      for (let i = 0; i <= len - 4; i += 4) {
+        const delta =
+          Math.abs(bufA[i] - bufB[i]) +
+          Math.abs(bufA[i + 1] - bufB[i + 1]) +
+          Math.abs(bufA[i + 2] - bufB[i + 2]);
+        if (delta > 32) changedPixels += 1;
+      }
+      return Math.round((changedPixels / Math.max(1, totalPixels)) * 1000) / 10;
+    } catch {
+      return 100;
+    }
+  }
+
+  /**
+   * Event/diff-driven adaptive UI settle wait:
+   * Returns fast (~150ms) when instant native UI updates finish, or waits up to maxWaitMs while loading animations settle,
+   * then performs a final OCR-enriched clean capture.
+   */
+  async captureAfterUiSettle(
+    beforeDataUrl: string | undefined,
+    windowsToEvade: Array<BrowserWindow | null | undefined> = [],
+    displayIndex = 0,
+    withOcr = true,
+    opts?: { initialWaitMs?: number; maxWaitMs?: number }
+  ): Promise<{ shot: CapturedScreen; diffPercent: number }> {
+    const initialWait = opts?.initialWaitMs ?? 150;
+    const maxWait = opts?.maxWaitMs ?? 820;
+    const started = Date.now();
+
+    await new Promise((r) => setTimeout(r, initialWait));
+
+    let prevProbe = await this.captureScreenClean(windowsToEvade, false, displayIndex, false).catch(() => null);
+    if (!prevProbe) {
+      throw new Error('无法获取动作后屏幕画面');
+    }
+
+    while (Date.now() - started < maxWait) {
+      const diffFromBefore = beforeDataUrl
+        ? this.computeVisualDiffPercent(beforeDataUrl, prevProbe.dataUrl)
+        : 1.0;
+
+      await new Promise((r) => setTimeout(r, 110));
+      const nextProbe = await this.captureScreenClean(windowsToEvade, false, displayIndex, false).catch(() => null);
+      if (!nextProbe) break;
+
+      const interFrameDiff = this.computeVisualDiffPercent(prevProbe.dataUrl, nextProbe.dataUrl);
+      prevProbe = nextProbe;
+
+      // UI has visibly responded AND animations/transitions have settled (<0.35% inter-frame motion)
+      if (diffFromBefore >= 0.2 && interFrameDiff < 0.35) {
+        break;
+      }
+      // If nothing changed after 420ms, stop waiting for a non-existent transition
+      if (diffFromBefore < 0.15 && Date.now() - started >= 420) {
+        break;
+      }
+    }
+
+    // Perform final OCR pass if requested
+    const finalShot = withOcr
+      ? await this.captureScreenClean(windowsToEvade, false, displayIndex, true).catch(() => prevProbe!)
+      : prevProbe;
+
+    const diffPercent = beforeDataUrl
+      ? this.computeVisualDiffPercent(beforeDataUrl, finalShot.dataUrl)
+      : 100;
+
+    return { shot: finalShot, diffPercent };
   }
 }

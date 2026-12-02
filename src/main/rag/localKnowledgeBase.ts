@@ -4,6 +4,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
 import * as zlib from 'zlib';
+import { randomUUID } from 'node:crypto';
+import { compatibleModelEndpoint, modelBaseUrl, modelFetch } from '../agent/modelTransport';
 import {
   AIModelConfig,
   KnowledgeBaseStatus,
@@ -27,6 +29,7 @@ interface StoredChunk {
 interface PersistedRagIndex {
   sources: KnowledgeSource[];
   chunks: StoredChunk[];
+  fileVersions?: Record<string, Record<string, string>>;
 }
 
 const TEXT_EXTS = new Set([
@@ -56,6 +59,17 @@ const TEXT_EXTS = new Set([
 ]);
 
 const RICH_DOC_EXTS = new Set(['.docx', '.doc', '.rtf', '.pdf']);
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'out', '.next', 'Library', '__pycache__']);
+const MAX_SOURCE_FILES = 180;
+const MAX_FILE_BYTES = 15 * 1024 * 1024;
+const MAX_CHUNKS = 3500;
+
+function fileVersion(filePath: string): string | undefined {
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  const ext = path.extname(filePath).toLowerCase();
+  if (!stat?.isFile() || stat.size === 0 || stat.size > MAX_FILE_BYTES || !(TEXT_EXTS.has(ext) || RICH_DOC_EXTS.has(ext))) return;
+  return `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+}
 
 // Tokenize English words + CJK unigrams & bigrams for high-recall local BM25 retrieval!
 function tokenizeForBM25(input: string): string[] {
@@ -169,115 +183,23 @@ export class LocalKnowledgeBase {
   private chunks: StoredChunk[] = [];
   private indexing = false;
   private progressText = '';
+  private versions = new Map<string, Map<string, string>>();
+  private watchers = new Map<string, { handles: fs.FSWatcher[]; pending: Set<string>; timer?: NodeJS.Timeout }>();
+  private indexQueue: Promise<unknown> = Promise.resolve();
+  private closed = false;
+  private getAiConfig?: () => AIModelConfig;
   private onStatusChange?: (st: KnowledgeBaseStatus) => void;
-  private watchers = new Map<string, fs.FSWatcher>();
-  private pendingFileTimers = new Map<string, NodeJS.Timeout>();
-  private lastAiConfig?: AIModelConfig;
 
-  constructor(onStatusChange?: (st: KnowledgeBaseStatus) => void) {
+  constructor(onStatusChange?: (st: KnowledgeBaseStatus) => void, getAiConfig?: () => AIModelConfig) {
+    this.getAiConfig = getAiConfig;
     this.onStatusChange = onStatusChange;
     const dataDir = path.join(app.getPath('userData'), 'petpilot-data');
     fs.mkdirSync(dataDir, { recursive: true });
     this.indexPath = path.join(dataDir, 'rag-index.json');
     this.load();
-    for (const src of this.sources) this.attachWatcher(src);
-  }
-
-  setAiConfig(cfg: AIModelConfig): void {
-    this.lastAiConfig = cfg;
-  }
-
-  // Debounced fs.watch: re-index ONLY the single changed document within ~1s of saving!
-  private attachWatcher(src: KnowledgeSource): void {
-    if (this.watchers.has(src.id) || !fs.existsSync(src.path)) return;
-    try {
-      const isDir = src.kind === 'folder';
-      const watcher = fs.watch(
-        src.path,
-        { recursive: isDir, persistent: false },
-        (_evt, fileName) => {
-          const changedPath = isDir
-            ? fileName
-              ? path.join(src.path, fileName.toString())
-              : ''
-            : src.path;
-          if (!changedPath) return;
-          const ext = path.extname(changedPath).toLowerCase();
-          if (!TEXT_EXTS.has(ext) && !RICH_DOC_EXTS.has(ext)) return;
-          if (/[\\/](node_modules|\.git)[\\/]/.test(changedPath)) return;
-          if (path.basename(changedPath).startsWith('.') || path.basename(changedPath).startsWith('~$')) return;
-
-          const prev = this.pendingFileTimers.get(changedPath);
-          if (prev) clearTimeout(prev);
-          this.pendingFileTimers.set(
-            changedPath,
-            setTimeout(() => {
-              this.pendingFileTimers.delete(changedPath);
-              this.reindexSingleFile(src.id, changedPath).catch(() => {});
-            }, 900)
-          );
-        }
-      );
-      this.watchers.set(src.id, watcher);
-    } catch {}
-  }
-
-  private detachWatcher(sourceId: string): void {
-    const w = this.watchers.get(sourceId);
-    if (w) {
-      try {
-        w.close();
-      } catch {}
-      this.watchers.delete(sourceId);
+    for (const source of this.sources) {
+      this.watchSource(source, true);
     }
-  }
-
-  async reindexSingleFile(sourceId: string, filePath: string): Promise<void> {
-    const src = this.sources.find((s) => s.id === sourceId);
-    if (!src) return;
-
-    const hadBefore = this.chunks.some((c) => c.sourcePath === filePath);
-    this.chunks = this.chunks.filter((c) => c.sourcePath !== filePath);
-
-    let added: StoredChunk[] = [];
-    if (fs.existsSync(filePath)) {
-      const text = await this.extractDocumentText(filePath);
-      if (text.trim()) {
-        added = this.splitIntoChunks(`${sourceId}_${Date.now().toString(36)}`, filePath, text).map(
-          (c) => ({ ...c, sourceId })
-        );
-        if (src.hasVectors && this.lastAiConfig && added.length > 0) {
-          const slice = added.slice(0, 20);
-          const vecs = await this.fetchEmbeddingsBatch(
-            slice.map((c) => `${c.heading}\n${c.text}`),
-            this.lastAiConfig
-          );
-          if (vecs) slice.forEach((c, i) => vecs[i] && (c.vector = vecs[i]));
-        }
-        this.chunks.push(...added);
-      }
-    }
-
-    const srcChunks = this.chunks.filter((c) => c.sourceId === sourceId);
-    src.chunkCount = srcChunks.length;
-    src.docCount = new Set(srcChunks.map((c) => c.sourcePath)).size;
-    src.indexedAt = Date.now();
-
-    if (hadBefore || added.length > 0) {
-      this.progressText = `⚡ 已增量同步：${path.basename(filePath)}`;
-      this.save();
-      this.notify();
-      setTimeout(() => {
-        if (!this.indexing) {
-          this.progressText = '';
-          this.notify();
-        }
-      }, 2500);
-    }
-  }
-
-  destroy(): void {
-    for (const id of Array.from(this.watchers.keys())) this.detachWatcher(id);
   }
 
   private load(): void {
@@ -286,6 +208,7 @@ export class LocalKnowledgeBase {
       const parsed = JSON.parse(fs.readFileSync(this.indexPath, 'utf-8')) as PersistedRagIndex;
       this.sources = Array.isArray(parsed.sources) ? parsed.sources : [];
       this.chunks = Array.isArray(parsed.chunks) ? parsed.chunks : [];
+      this.versions = new Map(Object.entries(parsed.fileVersions || {}).map(([id, files]) => [id, new Map(Object.entries(files))]));
     } catch {
       this.sources = [];
       this.chunks = [];
@@ -295,9 +218,11 @@ export class LocalKnowledgeBase {
   private save(): void {
     const payload: PersistedRagIndex = {
       sources: this.sources,
-      chunks: this.chunks
+      chunks: this.chunks,
+      fileVersions: Object.fromEntries([...this.versions].map(([id, files]) => [id, Object.fromEntries(files)]))
     };
-    fs.writeFileSync(this.indexPath, JSON.stringify(payload), 'utf-8');
+    fs.writeFileSync(this.indexPath + '.tmp', JSON.stringify(payload), 'utf-8');
+    fs.renameSync(this.indexPath + '.tmp', this.indexPath);
   }
 
   getStatus(): KnowledgeBaseStatus {
@@ -321,7 +246,7 @@ export class LocalKnowledgeBase {
     const ext = path.extname(filePath).toLowerCase();
     try {
       if (TEXT_EXTS.has(ext)) {
-        const raw = fs.readFileSync(filePath, 'utf-8');
+        const raw = await fs.promises.readFile(filePath, 'utf-8');
         if (ext === '.html' || ext === '.htm') {
           return raw
             .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -369,53 +294,142 @@ export class LocalKnowledgeBase {
     return '';
   }
 
-  private collectCandidateFiles(targetPath: string, maxFiles = 180): string[] {
-    if (!fs.existsSync(targetPath)) return [];
-    const stat = fs.statSync(targetPath);
-    if (stat.isFile()) return [targetPath];
-
+  private collectCandidateFiles(targetPath: string): string[] {
+    const stat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+    if (!stat?.isDirectory()) return fileVersion(targetPath) ? [targetPath] : [];
     const results: string[] = [];
-    const skipDirs = new Set([
-      'node_modules',
-      '.git',
-      'dist',
-      'build',
-      'out',
-      '.next',
-      'Library',
-      '__pycache__'
-    ]);
-
     const walk = (dir: string, depth: number) => {
-      if (depth > 5 || results.length >= maxFiles) return;
-      let entries: fs.Dirent[] = [];
+      if (depth > 5) return;
+      let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const ent of entries) {
-        if (results.length >= maxFiles) break;
-        if (ent.name.startsWith('.')) continue;
-        const full = path.join(dir, ent.name);
-        if (ent.isDirectory()) {
-          if (!skipDirs.has(ent.name)) walk(full, depth + 1);
-        } else if (ent.isFile()) {
-          const ext = path.extname(ent.name).toLowerCase();
-          if (TEXT_EXTS.has(ext) || RICH_DOC_EXTS.has(ext)) {
-            try {
-              const sz = fs.statSync(full).size;
-              if (sz > 0 && sz <= 15 * 1024 * 1024) {
-                results.push(full);
-              }
-            } catch {}
-          }
-        }
+      } catch { return; }
+      for (const entry of entries) {
+        if (results.length >= MAX_SOURCE_FILES) break;
+        if (entry.name.startsWith('.')) continue;
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory() && !SKIP_DIRS.has(entry.name)) walk(file, depth + 1);
+        if (entry.isFile() && fileVersion(file)) results.push(file);
       }
     };
-
     walk(targetPath, 0);
     return results;
+  }
+
+  private enqueue<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.indexQueue.then(run);
+    this.indexQueue = next.catch(() => {});
+    return next;
+  }
+
+  private closeWatcher(sourceId: string): void {
+    const watcher = this.watchers.get(sourceId);
+    if (!watcher) return;
+    clearTimeout(watcher.timer);
+    watcher.handles.forEach((handle) => handle.close());
+    this.watchers.delete(sourceId);
+  }
+
+  destroy(): void {
+    this.closed = true;
+    for (const id of this.watchers.keys()) this.closeWatcher(id);
+  }
+
+  private watchSource(source: KnowledgeSource, refresh = false): void {
+    if (this.closed || this.watchers.has(source.id)) return;
+    const watcher: NonNullable<ReturnType<typeof this.watchers.get>> = { handles: [], pending: new Set() };
+    this.watchers.set(source.id, watcher);
+    const schedule = (file: string) => {
+      if (this.watchers.get(source.id) !== watcher) return;
+      watcher.pending.add(file);
+      clearTimeout(watcher.timer);
+      watcher.timer = setTimeout(() => {
+        const changes = new Set(watcher.pending);
+        watcher.pending.clear();
+        void this.enqueue(async () => {
+          if (this.watchers.get(source.id) !== watcher) return;
+          if (changes.has(source.path) && source.kind === 'folder') {
+            this.closeWatcher(source.id);
+            this.watchSource(source);
+          }
+          await this.syncChangedFiles(source, changes);
+        }).catch((error) => console.warn('知识库文件同步失败', error.message));
+      }, 220);
+    };
+    const watch = (directory: string, recursive: boolean, listener: (event: string, filename: string | null) => void) => {
+      try {
+        const handle = fs.watch(directory, { recursive, persistent: false }, listener);
+        handle.on('error', () => {
+          handle.close();
+          schedule(source.path);
+        });
+        watcher.handles.push(handle);
+      } catch {}
+    };
+    watch(path.dirname(source.path), false, (event, filename) => {
+      if (!filename || (filename === path.basename(source.path) && (source.kind === 'file' || event === 'rename'))) schedule(source.path);
+    });
+    if (source.kind === 'folder') {
+      watch(source.path, true, (_event, filename) => {
+        const pieces = filename?.split(/[\\/]/) ?? [];
+        if (pieces.length > 6 || pieces.some((part) => part.startsWith('.') || SKIP_DIRS.has(part))) return;
+        schedule(filename ? path.resolve(source.path, filename) : source.path);
+      });
+    }
+    if (refresh) schedule(source.path);
+  }
+
+  private async syncChangedFiles(source: KnowledgeSource, changes: Set<string>): Promise<void> {
+    if (this.closed || !this.sources.includes(source)) return;
+    const versions = this.versions.get(source.id) ?? new Map(
+      this.chunks.filter((chunk) => chunk.sourceId === source.id).map((chunk) => [chunk.sourcePath, ''])
+    );
+    const reconcile = changes.has(source.path) || [...changes].some((file) =>
+      fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory() ||
+      [...versions.keys()].some((known) => known.startsWith(file + path.sep))
+    );
+    if (reconcile) {
+      changes = new Set([...versions.keys(), ...this.collectCandidateFiles(source.path)]);
+    }
+    const updated = new Map<string, StoredChunk[]>();
+    for (const file of changes) {
+      const version = fileVersion(file);
+      if (version === versions.get(file)) continue;
+      if (!version) {
+        if (versions.delete(file)) updated.set(file, []);
+      } else if (versions.has(file) || versions.size < MAX_SOURCE_FILES) {
+        const chunks = this.splitIntoChunks(source.id, file, await this.extractDocumentText(file));
+        versions.set(file, version);
+        updated.set(file, chunks);
+      }
+    }
+    if (!updated.size || this.closed || !this.sources.includes(source)) return;
+    this.versions.set(source.id, versions);
+    const retained = this.chunks.filter((chunk) => chunk.sourceId !== source.id || !updated.has(chunk.sourcePath));
+    const fresh = [...updated.values()].flat().slice(0, Math.max(0, MAX_CHUNKS - retained.length));
+    this.chunks = [...retained, ...fresh];
+    this.updateSourceCounts(source);
+    this.save();
+    this.notify();
+
+    // Keyword search updates immediately. Embedding failures leave the fresh text searchable.
+    const config = this.getAiConfig?.();
+    if (config && fresh.length) {
+      void this.embedChunks(fresh, config).then(() => {
+        if (this.closed || !this.sources.includes(source) || !fresh.some((chunk) => this.chunks.includes(chunk))) return;
+        this.updateSourceCounts(source);
+        this.save();
+        this.notify();
+      }).catch((error) => console.warn('知识库向量同步失败', error.message));
+    }
+  }
+
+  private updateSourceCounts(source: KnowledgeSource): void {
+    const chunks = this.chunks.filter((chunk) => chunk.sourceId === source.id);
+    source.docCount = new Set(chunks.map((chunk) => chunk.sourcePath)).size;
+    source.chunkCount = chunks.length;
+    source.hasVectors = chunks.some((chunk) => Boolean(chunk.vector?.length));
+    source.indexedAt = Date.now();
   }
 
   private splitIntoChunks(
@@ -480,15 +494,16 @@ export class LocalKnowledgeBase {
     if (!aiConfig || texts.length === 0) return null;
     try {
       if (aiConfig.provider === 'ollama') {
-        const base = (aiConfig.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+        const base = modelBaseUrl(aiConfig);
+        base.pathname = base.pathname.replace(/\/$|\/v1$/g, '') + '/api/embeddings';
         const model = aiConfig.embeddingModel || 'nomic-embed-text';
         const vectors: number[][] = [];
         for (const t of texts) {
-          const r = await fetch(`${base}/api/embeddings`, {
+          const r = await modelFetch(base.href, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ model, prompt: t.slice(0, 1500) })
-          });
+          }, 2500);
           if (!r.ok) return null;
           const data = (await r.json()) as any;
           if (!Array.isArray(data.embedding)) return null;
@@ -498,10 +513,6 @@ export class LocalKnowledgeBase {
       }
 
       if (!aiConfig.apiKey?.trim()) return null;
-      const base = (aiConfig.baseUrl || 'https://dashscope.aliyuncs.com/compatible-mode/v1').replace(
-        /\/+$/,
-        ''
-      );
       const model = aiConfig.embeddingModel || 'text-embedding-v3';
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -511,14 +522,14 @@ export class LocalKnowledgeBase {
         headers['X-DashScope-WorkSpace'] = aiConfig.workspaceId;
       }
 
-      const resp = await fetch(`${base}/embeddings`, {
+      const resp = await modelFetch(compatibleModelEndpoint(aiConfig, '/embeddings'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
           model,
           input: texts.map((t) => t.slice(0, 1500))
         })
-      });
+      }, 2500);
       if (!resp.ok) return null;
       const json = (await resp.json()) as any;
       if (!Array.isArray(json.data)) return null;
@@ -530,91 +541,67 @@ export class LocalKnowledgeBase {
     }
   }
 
-  async addAndIndexSource(targetPath: string, aiConfig?: AIModelConfig): Promise<KnowledgeBaseStatus> {
-    const resolved = path.resolve(targetPath);
-    if (!fs.existsSync(resolved)) {
-      return this.getStatus();
+  private async embedChunks(chunks: StoredChunk[], config: AIModelConfig): Promise<void> {
+    for (let offset = 0; offset < Math.min(chunks.length, 96); offset += 10) {
+      if (this.closed) return;
+      const batch = chunks.slice(offset, Math.min(offset + 10, 96));
+      const vectors = await this.fetchEmbeddingsBatch(batch.map((chunk) => `${chunk.heading}\n${chunk.text}`), config);
+      if (!vectors) return;
+      batch.forEach((chunk, index) => { chunk.vector = vectors[index]; });
     }
+  }
 
-    this.indexing = true;
-    this.progressText = `正在扫描 ${path.basename(resolved)}…`;
-    this.notify();
-
-    try {
-      // Remove previous index for same path if re-indexing
-      const existing = this.sources.find((s) => s.path === resolved);
-      const sourceId = existing?.id || `rag_${Date.now().toString(36)}`;
-      this.sources = this.sources.filter((s) => s.id !== sourceId);
-      this.chunks = this.chunks.filter((c) => c.sourceId !== sourceId);
-
-      const files = this.collectCandidateFiles(resolved);
-      const newChunks: StoredChunk[] = [];
-      let docCount = 0;
-
-      for (let i = 0; i < files.length; i++) {
-        const fp = files[i];
-        this.progressText = `正在解析 (${i + 1}/${files.length}): ${path.basename(fp)}`;
-        this.notify();
-        const text = await this.extractDocumentText(fp);
-        if (!text.trim()) continue;
-        docCount += 1;
-        const fileChunks = this.splitIntoChunks(sourceId, fp, text);
-        newChunks.push(...fileChunks);
-        if (this.chunks.length + newChunks.length >= 3500) break;
-      }
-
-      // Compute dense vector embeddings for up to 96 chunks per source so indexing stays snappy!
-      let hasVectors = false;
-      if (newChunks.length > 0 && aiConfig) {
-        this.progressText = `正在生成语义向量索引 (${Math.min(newChunks.length, 96)} 个片段)…`;
-        this.notify();
-        const batchSize = 10;
-        const limit = Math.min(newChunks.length, 96);
-        for (let offset = 0; offset < limit; offset += batchSize) {
-          const slice = newChunks.slice(offset, offset + batchSize);
-          const vecs = await this.fetchEmbeddingsBatch(
-            slice.map((c) => `${c.heading}\n${c.text}`),
-            aiConfig
-          );
-          if (!vecs) break;
-          hasVectors = true;
-          slice.forEach((c, idx) => {
-            if (vecs[idx]) c.vector = vecs[idx];
-          });
-        }
-      }
-
-      const stat = fs.statSync(resolved);
-      const srcRecord: KnowledgeSource = {
-        id: sourceId,
-        path: resolved,
-        name: path.basename(resolved),
-        kind: stat.isDirectory() ? 'folder' : 'file',
-        docCount,
-        chunkCount: newChunks.length,
-        indexedAt: Date.now(),
-        hasVectors
-      };
-
-      this.sources.unshift(srcRecord);
-      this.chunks.push(...newChunks);
-      this.save();
-      if (aiConfig) this.lastAiConfig = aiConfig;
-      this.detachWatcher(sourceId);
-      this.attachWatcher(srcRecord);
-    } finally {
-      this.indexing = false;
-      this.progressText = '';
+  addAndIndexSource(targetPath: string, aiConfig?: AIModelConfig): Promise<KnowledgeBaseStatus> {
+    return this.enqueue(async () => {
+      const resolved = path.resolve(targetPath);
+      const stat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+      if (this.closed || !stat || (!stat.isDirectory() && !fileVersion(resolved))) return this.getStatus();
+      const previous = this.sources.find((source) => source.path === resolved);
+      const id = previous?.id ?? randomUUID();
+      this.indexing = true;
+      this.progressText = `正在扫描 ${path.basename(resolved)}…`;
       this.notify();
-    }
-
-    return this.getStatus();
+      try {
+        const source: KnowledgeSource = {
+          id, path: resolved, name: path.basename(resolved),
+          kind: stat.isDirectory() ? 'folder' : 'file',
+          docCount: 0, chunkCount: 0, indexedAt: Date.now(), hasVectors: false
+        };
+        const versions = new Map<string, string>();
+        const chunks: StoredChunk[] = [];
+        if (!previous) {
+          this.sources.unshift(source);
+          this.watchSource(source);
+        }
+        const files = this.collectCandidateFiles(resolved);
+        const limit = Math.max(0, MAX_CHUNKS - this.chunks.filter((chunk) => chunk.sourceId !== id).length);
+        for (const file of files) {
+          const version = fileVersion(file);
+          if (!version) continue;
+          chunks.push(...this.splitIntoChunks(id, file, await this.extractDocumentText(file)));
+          versions.set(file, version);
+          if (chunks.length >= limit) break;
+        }
+        if (aiConfig) await this.embedChunks(chunks.slice(0, limit), aiConfig);
+        if (this.closed || !this.sources.includes(previous ?? source)) return this.getStatus();
+        this.chunks = this.chunks.filter((chunk) => chunk.sourceId !== id).concat(chunks.slice(0, limit));
+        this.versions.set(id, versions);
+        this.updateSourceCounts(previous ?? source);
+        this.save();
+      } finally {
+        this.indexing = false;
+        this.progressText = '';
+        this.notify();
+      }
+      return this.getStatus();
+    });
   }
 
   removeSource(sourceId: string): KnowledgeBaseStatus {
-    this.detachWatcher(sourceId);
-    this.sources = this.sources.filter((s) => s.id !== sourceId);
-    this.chunks = this.chunks.filter((c) => c.sourceId !== sourceId);
+    this.closeWatcher(sourceId);
+    this.versions.delete(sourceId);
+    this.sources = this.sources.filter((source) => source.id !== sourceId);
+    this.chunks = this.chunks.filter((chunk) => chunk.sourceId !== sourceId);
     this.save();
     this.notify();
     return this.getStatus();
@@ -626,17 +613,18 @@ export class LocalKnowledgeBase {
     topK = 5,
     aiConfig?: AIModelConfig
   ): Promise<KnowledgeChunkHit[]> {
-    if (!query.trim() || this.chunks.length === 0) return [];
+    const chunks = this.chunks;
+    if (!query.trim() || chunks.length === 0) return [];
 
     const qTokens = Array.from(new Set(tokenizeForBM25(query)));
-    const N = this.chunks.length;
+    const N = chunks.length;
     const avgDl =
-      this.chunks.reduce((acc, c) => acc + (c.tokens.length || 1), 0) / Math.max(1, N);
+      chunks.reduce((acc, c) => acc + (c.tokens.length || 1), 0) / Math.max(1, N);
 
     // Document frequency per query token
     const df = new Map<string, number>();
     for (const qt of qTokens) df.set(qt, 0);
-    for (const c of this.chunks) {
+    for (const c of chunks) {
       const seen = new Set(c.tokens);
       for (const qt of qTokens) {
         if (seen.has(qt)) df.set(qt, (df.get(qt) || 0) + 1);
@@ -650,7 +638,7 @@ export class LocalKnowledgeBase {
     let maxBm25 = 0;
 
     for (let i = 0; i < N; i++) {
-      const c = this.chunks[i];
+      const c = chunks[i];
       const dl = c.tokens.length || 1;
       const tfMap = new Map<string, number>();
       for (const t of c.tokens) {
@@ -668,7 +656,7 @@ export class LocalKnowledgeBase {
 
     // Optional Query Vector if indexed chunks contain vectors
     let queryVec: number[] | null = null;
-    const anyVector = this.chunks.some((c) => c.vector && c.vector.length > 0);
+    const anyVector = chunks.some((c) => c.vector && c.vector.length > 0);
     if (anyVector && aiConfig) {
       const vecBatch = await this.fetchEmbeddingsBatch([query], aiConfig);
       if (vecBatch && vecBatch[0]) queryVec = vecBatch[0];
@@ -676,7 +664,7 @@ export class LocalKnowledgeBase {
 
     const scored: KnowledgeChunkHit[] = [];
     for (let i = 0; i < N; i++) {
-      const c = this.chunks[i];
+      const c = chunks[i];
       const normBm25 = maxBm25 > 0 ? bm25Raw[i] / maxBm25 : 0;
       const vecSim =
         queryVec && c.vector && c.vector.length === queryVec.length

@@ -2,38 +2,32 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  Notification,
   dialog,
   globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
-  Notification,
+  nativeTheme,
   screen,
   shell,
   Tray
 } from 'electron';
-import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
-import {
-  AgentSession,
-  AppSettings,
-  ClipboardHistoryItem,
-  DeterministicMacroStep,
-  MCPServerConfig,
-  PetPresenceState
-} from '../shared/types';
+import { writeFile } from 'node:fs/promises';
+import { AgentSession, AppSettings, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem } from '../shared/types';
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
 import { SelectionCompanionManager } from './companion/selectionToolbar';
 import { SemanticBrowserEngine } from './drivers/browserEngine';
-import { DemoRecorder, replayDeterministicMacro } from './drivers/demoRecorder';
+import { DemoRecorder } from './drivers/demoRecorder';
 import { OSDriver } from './drivers/osDriver';
 import { SoMAnnotator } from './drivers/somAnnotator';
-import { exportMarkdownDocument } from './export/documentExporter';
 import { FEATURED_MCP_CATALOG, PluginManager } from './plugins/pluginManager';
 import { LocalKnowledgeBase } from './rag/localKnowledgeBase';
+import { exportMarkdownDocument, isDocumentFormat } from './export/documentExporter';
+import { savePastedImage } from './store/imageAttachments';
 import { AppStore } from './store/appStore';
 import { AppUpdaterManager } from './updater/autoUpdater';
 import { VoiceAsrEngine } from './voice/voiceEngine';
@@ -80,7 +74,6 @@ const phys = {
 let currentPresence: PetPresenceState = { phase: 'idle', statusText: '' };
 let clipboardHistory: ClipboardHistoryItem[] = [];
 let lastTrackedClipText = '';
-let lastSimCursor = { x: -1, y: -1 };
 
 function broadcastToAll(channel: string, payload: unknown): void {
   if (petWindow && !petWindow.isDestroyed()) {
@@ -268,15 +261,23 @@ function createWorkbenchWindow(showImmediately = true): void {
   workbenchWindow = new BrowserWindow({
     width: 1180,
     height: 760,
-    minWidth: 920,
+    minWidth: 820,
     minHeight: 600,
     title: 'PetPilot · 灵爪超级个人助手',
-    backgroundColor: '#0b1120',
+    backgroundColor: store.getSettings().workbenchTheme === 'light' ? '#fff' : '#10141d',
     show: showImmediately,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       sandbox: false,
       contextIsolation: true
+    }
+  });
+
+  workbenchWindow.webContents.on('before-input-event', (event, input) => {
+    const modifier = process.platform === 'darwin' ? input.meta : input.control;
+    if (input.type === 'keyDown' && modifier && input.key === ',') {
+      event.preventDefault();
+      openWorkbenchSettings();
     }
   });
 
@@ -289,6 +290,15 @@ function createWorkbenchWindow(showImmediately = true): void {
   });
 
   loadRendererPage(workbenchWindow, 'workbench');
+}
+
+function openWorkbenchSettings(): void {
+  createWorkbenchWindow(true);
+  const contents = workbenchWindow?.webContents;
+  if (!contents) return;
+  const navigate = () => contents.send('pet:command', { type: 'switchWorkbenchTab', tab: 'settings' });
+  if (contents.isLoadingMainFrame()) contents.once('did-finish-load', navigate);
+  else navigate();
 }
 
 function buildSharedMenu(): Menu {
@@ -313,11 +323,12 @@ function buildSharedMenu(): Menu {
       label: '🖥️ 打开全能主工作台 (Codex 模式)',
       click: () => createWorkbenchWindow(true)
     },
+    { label: '设置…', click: openWorkbenchSettings },
     ...(isBusy
       ? [
           {
             label: '⏹ 紧急停止当前任务',
-            click: () => orchestrator.stopActiveRun()
+            click: stopCurrentExecution
           }
         ]
       : []),
@@ -367,6 +378,7 @@ function buildSharedMenu(): Menu {
           const next = store.updateSettings({
             pet: { ...settings.pet, behaviorMode: mode }
           });
+          wakePetSimulation?.();
           broadcastToAll('pilot:settings-updated', next);
         }
       }))
@@ -424,22 +436,26 @@ function setupTray(): void {
 }
 
 // 60Hz cross-platform desktop pet physics & cursor gaze loop
+let stopPetSimulation: (() => void) | undefined;
+let wakePetSimulation: (() => void) | undefined;
+
 function startPetSimulationLoop(): void {
   let lastTs = Date.now();
-  let tickCount = 0;
-
-  setInterval(() => {
+  let lastTick = '';
+  let lastPush = 0;
+  let timer: NodeJS.Timeout | undefined;
+  const tick = () => {
+    timer = undefined;
     if (!petWindow || petWindow.isDestroyed()) return;
     const now = Date.now();
     const dt = Math.min(0.05, Math.max(0.005, (now - lastTs) / 1000));
     lastTs = now;
-    tickCount += 1;
 
     const settings = store.getSettings();
     const scale = settings.pet.petScale || 1;
     const mode = settings.pet.behaviorMode;
     const { minX, maxX, floorY } = computeFloorY(scale);
-    const cursor = screen.getCursorScreenPoint();
+    const cursor = mode === 'sleep' ? null : screen.getCursorScreenPoint();
     const winW = Math.round(PET_BASE_W * scale);
 
     let motion = 'idle';
@@ -509,7 +525,7 @@ function startPetSimulationLoop(): void {
               phys.roamWalking = false;
             }
           }
-        } else if (mode === 'chase') {
+        } else if (mode === 'chase' && cursor) {
           const targetX = Math.max(minX, Math.min(maxX, cursor.x - winW * 0.5));
           const diff = targetX - phys.x;
           if (Math.abs(diff) > 36 * scale) {
@@ -523,27 +539,43 @@ function startPetSimulationLoop(): void {
       }
     }
 
-    const cursorMoved =
-      Math.abs(cursor.x - lastSimCursor.x) > 1 || Math.abs(cursor.y - lastSimCursor.y) > 1;
-    lastSimCursor = { x: cursor.x, y: cursor.y };
-    // Adaptive idle power-saving: 30Hz when moving/gazing, 5Hz when resting still!
-    const tickStride = motion !== 'idle' || phys.isAirborne || cursorMoved ? 2 : 12;
-
-    if (tickCount % tickStride === 0) {
-      const petCenterX = phys.x + winW * 0.5;
-      const petHeadY = phys.y + 240 * scale;
-      const lookX = Math.max(-1, Math.min(1, (cursor.x - petCenterX) / 220));
-      const lookY = Math.max(-1, Math.min(1, (petHeadY - cursor.y) / 220));
-      petWindow.webContents.send('pet:host-tick', {
-        motion,
-        facing: phys.facing,
-        speed,
-        vx: phys.vx,
-        lookX,
-        lookY
-      });
+    const limit = (value: number) => Math.round(Math.max(-1, Math.min(1, value)) * 100) / 100;
+    const payload = {
+      motion,
+      facing: phys.facing,
+      speed: Math.round(speed),
+      vx: Math.round(phys.vx),
+      lookX: cursor ? limit((cursor.x - phys.x - winW * 0.5) / 220) : 0,
+      lookY: cursor ? limit((phys.y + 240 * scale - cursor.y) / 220) : 0
+    };
+    const signature = JSON.stringify(payload);
+    if (signature !== lastTick && (now - lastPush >= 32 || motion === 'idle')) {
+      lastPush = now;
+      lastTick = signature;
+      petWindow.webContents.send('pet:host-tick', payload);
     }
-  }, 1000 / 60);
+    const moving = phys.isDragging || (phys.isAirborne && mode !== 'pin') || motion === 'walk';
+    if (moving || mode !== 'sleep') {
+      timer = setTimeout(tick, moving || mode === 'roam' ? 1000 / 60 : 90);
+    }
+  };
+  const wake = () => {
+    clearTimeout(timer);
+    timer = setTimeout(tick, 0);
+  };
+  const rendererReady = () => { lastTick = ''; wake(); };
+  petWindow?.webContents.on('did-finish-load', rendererReady);
+  screen.on('display-metrics-changed', wake);
+  screen.on('display-added', wake);
+  screen.on('display-removed', wake);
+  wakePetSimulation = wake;
+  stopPetSimulation = () => {
+    clearTimeout(timer);
+    screen.off('display-metrics-changed', wake);
+    screen.off('display-added', wake);
+    screen.off('display-removed', wake);
+  };
+  wake();
 }
 
 function registerIPC(): void {
@@ -560,7 +592,8 @@ function registerIPC(): void {
       demoState: demoRecorder.getState(),
       updaterState: appUpdater.getState(),
       clipboardHistory,
-      keychainAvailable: store.isKeychainAvailable()
+      keychainAvailable: store.isKeychainAvailable(),
+      controlledBrowser: browserEngine.getState()
     };
   });
 
@@ -568,6 +601,11 @@ function registerIPC(): void {
     const prevScale = store.getSettings().pet.petScale;
     const prevGhost = store.getSettings().pet.ghostMode;
     const updated = store.updateSettings(patch);
+    if (patch.pet) wakePetSimulation?.();
+    if (patch.workbenchTheme) {
+      nativeTheme.themeSource = updated.workbenchTheme === 'light' ? 'light' : 'dark';
+      workbenchWindow?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#10141d' : '#fff');
+    }
     if (petWindow && !petWindow.isDestroyed() && updated.pet.petScale !== prevScale) {
       const s = updated.pet.petScale || 1;
       const { floorY } = computeFloorY(s);
@@ -582,7 +620,6 @@ function registerIPC(): void {
     if (updated.pet.ghostMode !== prevGhost) {
       syncPetGhostWindowFlag(updated.pet.ghostMode);
     }
-    knowledgeBase.setAiConfig(updated.ai);
     broadcastToAll('pilot:settings-updated', updated);
     return updated;
   });
@@ -600,31 +637,44 @@ function registerIPC(): void {
 
   ipcMain.handle('pilot:check-permissions', () => osDriver.checkPermissions());
   ipcMain.handle('pilot:request-permissions', () => osDriver.requestPermissions());
+  ipcMain.handle('pilot:input-monitoring-settings', () => {
+    if (process.platform === 'darwin') return shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent');
+  });
   ipcMain.handle('pilot:open-controlled-browser', () => {
-    browserEngine.showInteractiveWindow();
+    browserEngine.showInteractiveWindow(workbenchWindow);
     return true;
   });
 
-  ipcMain.handle('pilot:detect-models', async (_e, aiCfg: any) => {
+  ipcMain.handle('pilot:controlled-browser-action', async (_e, command: ControlledBrowserCommand) => {
     try {
-      if (aiCfg?.provider === 'ollama') {
-        const base = (aiCfg.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
-        const r = await fetch(`${base}/api/tags`);
-        const data = (await r.json()) as any;
-        return (data.models || []).map((m: any) => m.name).filter(Boolean);
-      }
-      const base = (aiCfg?.baseUrl || 'https://dashscope.aliyuncs.com/compatible-mode/v1').replace(
-        /\/+$/,
-        ''
-      );
-      const headers: Record<string, string> = {};
-      if (aiCfg?.apiKey) headers['Authorization'] = `Bearer ${aiCfg.apiKey}`;
-      if (aiCfg?.workspaceId) headers['X-DashScope-WorkSpace'] = aiCfg.workspaceId;
-      const r = await fetch(`${base}/models`, { headers });
-      const data = (await r.json()) as any;
-      return (data.data || []).map((m: any) => m.id).filter(Boolean);
-    } catch {
-      return [];
+      await browserEngine.control(command, workbenchWindow);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  });
+
+  ipcMain.handle('pilot:detect-models', async (_e, config: AppSettings['ai']) => {
+    try {
+      return { ok: true, models: await sharedModelRouter.detectModels(config) };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  });
+
+  ipcMain.handle('pilot:save-pasted-image', async (_e, bytes: Uint8Array) => {
+    try {
+      return { ok: true, image: await savePastedImage(bytes) };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  });
+
+  ipcMain.handle('pilot:compact-session', async (_e, sessionId: string) => {
+    try {
+      return { ok: true, ...await orchestrator.compactSessionHistory(sessionId) };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
     }
   });
 
@@ -633,18 +683,20 @@ function registerIPC(): void {
   });
 
   ipcMain.handle('pilot:delete-session', (_e, id: string) => {
+    if (orchestrator.isBusy()) return false;
     store.deleteSession(id);
     return true;
   });
 
   ipcMain.handle('pilot:send-prompt', (_e, params: any) => {
     // Kick off asynchronously so UI stays responsive while streaming updates arrive
-    orchestrator.sendMessage(params);
-    return true;
+    if (orchestrator.isBusy() || demoRecorder.isBusy()) return { ok: false, error: '已有任务或录制正在进行。' };
+    void orchestrator.sendMessage(params).catch((error) => console.error('Agent task:', error.message));
+    return { ok: true };
   });
 
   ipcMain.handle('pilot:stop-run', () => {
-    orchestrator.stopActiveRun();
+    stopCurrentExecution();
     return true;
   });
 
@@ -777,43 +829,23 @@ function registerIPC(): void {
     return await knowledgeBase.search(query, 6, store.getSettings().ai);
   });
 
-  // Teach-by-Demonstration Recorder IPC
-  ipcMain.handle('pilot:demo-start', () => {
-    const st = demoRecorder.startRecording();
-    currentPresence = { ...currentPresence, isRecordingDemo: true };
-    broadcastToAll('pilot:presence', currentPresence);
-    petWindow?.webContents.send('pet:command', {
-      type: 'speak',
-      text: '🎬 已开始录制你的操作示范！请直接切换到目标软件操作，完成后点击停止即可提炼技能卡 ✨'
-    });
-    return st;
-  });
-
-  ipcMain.handle('pilot:demo-note', (_e, note: string) => {
-    return demoRecorder.addManualNote(note);
-  });
-
-  ipcMain.handle('pilot:demo-stop', async (_e, taskHint?: string) => {
-    currentPresence = { ...currentPresence, isRecordingDemo: false };
-    broadcastToAll('pilot:presence', currentPresence);
-    const out = await demoRecorder.stopAndSynthesize(
-      store.getSettings().ai,
-      sharedModelRouter,
-      taskHint || ''
-    );
-    if (out.ok && out.skill) {
-      const cur = store.getSettings();
-      const updated = store.updateSettings({
-        customSkills: [out.skill, ...(cur.customSkills || [])]
-      });
-      broadcastToAll('pilot:settings-updated', updated);
-      petWindow?.webContents.send('pet:command', {
-        type: 'speak',
-        text: `🎉 学会啦！已自动提炼并保存「${out.skill.appName}」专属技能卡！`,
-        celebrate: true
-      });
+  ipcMain.handle('pilot:demo-start', () => startDemoRecording());
+  ipcMain.handle('pilot:demo-note', (_e, note: string) => demoRecorder.addManualNote(note));
+  ipcMain.handle('pilot:demo-stop', (_e, taskHint?: string) => finishDemoRecording(taskHint));
+  ipcMain.handle('pilot:demo-replay', async (_e, skillId: string) => {
+    const skill = store.getSettings().customSkills?.find((item) => item.id === skillId);
+    if (!skill || orchestrator.isBusy() || demoRecorder.isBusy()) {
+      return { ok: false, completed: 0, error: '技能不可用，或已有任务/录制正在进行。' };
     }
-    return out;
+    selectionCompanion.hide();
+    currentPresence = { phase: 'computer_use', statusText: '正在回放桌面宏…' };
+    broadcastToAll('pilot:presence', currentPresence);
+    try {
+      return await demoRecorder.replay(skill);
+    } finally {
+      currentPresence = { phase: 'idle', statusText: '' };
+      broadcastToAll('pilot:presence', currentPresence);
+    }
   });
 
   // Offline / Local Voice ASR IPC
@@ -840,47 +872,14 @@ function registerIPC(): void {
     return appUpdater.openDistFolder();
   });
 
-  // Clipboard Screenshot Paste -> Local Temp PNG for Multimodal Q&A
-  ipcMain.handle('pilot:save-pasted-image', (_e, dataUrl: string) => {
-    try {
-      const m = String(dataUrl || '').match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
-      if (!m) return { ok: false, error: 'invalid image dataUrl' };
-      const ext = m[1] === 'jpeg' ? 'jpg' : m[1].replace(/[^a-z0-9]/gi, '') || 'png';
-      const pasteDir = path.join(os.tmpdir(), 'petpilot-pasted');
-      fs.mkdirSync(pasteDir, { recursive: true });
-      const filePath = path.join(pasteDir, `screenshot_${Date.now()}.${ext}`);
-      fs.writeFileSync(filePath, Buffer.from(m[2], 'base64'));
-      return { ok: true, filePath };
-    } catch (e: any) {
-      return { ok: false, error: e?.message || String(e) };
-    }
-  });
-
-  // Manual Session Auto-Compact
-  ipcMain.handle('pilot:compact-session', async (_e, sessionId: string) => {
-    return await orchestrator.compactSessionHistory(sessionId);
-  });
-
-  // Zero-Token Deterministic Skill Macro Replay
-  ipcMain.handle('pilot:replay-skill-macro', async (_e, steps: DeterministicMacroStep[]) => {
-    petWindow?.webContents.send('pet:command', {
-      type: 'speak',
-      text: `▶️ 正在零 Token 极速重放宏动作（共 ${steps.length} 步）…`
-    });
-    const res = await replayDeterministicMacro(osDriver, steps || []);
-    petWindow?.webContents.send('pet:command', {
-      type: 'speak',
-      text: `✅ 零 Token 宏重放完成！`,
-      celebrate: true
-    });
-    return res;
-  });
-
   // Personal Todos & Clipboard History Vault IPC
-  ipcMain.handle('pilot:todo-add', (_e, params: { title: string; dueInMinutes?: number; priority?: any }) => {
+  ipcMain.handle('pilot:todo-add', (_e, params: { title: string; dueInMinutes?: number; priority?: TodoItem['priority'] }) => {
     const mins = Number(params?.dueInMinutes);
     const dueAt = mins > 0 ? Date.now() + Math.round(mins * 60_000) : undefined;
-    store.addTodo({ title: params.title, dueAt, priority: params.priority || 'normal' });
+    const title = String(params?.title || '').trim();
+    if (!title) return store.getSettings();
+    const priority = params.priority === 'high' || params.priority === 'low' ? params.priority : 'normal';
+    store.addTodo({ title, dueAt, priority });
     const next = store.getSettings();
     broadcastToAll('pilot:settings-updated', next);
     return next;
@@ -908,7 +907,8 @@ function registerIPC(): void {
   ipcMain.handle(
     'pilot:export-document',
     async (_e, params: { title: string; markdown: string; format: 'docx' | 'pdf' | 'csv' }) => {
-      const fmt = params.format || 'docx';
+      const fmt = params?.format;
+      if (!isDocumentFormat(fmt)) return { ok: false, error: '不支持的文档格式。' };
       const safeTitle =
         (params.title || '灵爪助手报告').replace(/[\\/:*?"<>|]/g, '_').slice(0, 32) || '报告';
       const res = await dialog.showSaveDialog({
@@ -943,9 +943,13 @@ function registerIPC(): void {
         filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
       });
       if (res.canceled || !res.filePath) return { ok: false, canceled: true };
-      fs.writeFileSync(res.filePath, params.content, 'utf-8');
-      shell.showItemInFolder(res.filePath);
-      return { ok: true, filePath: res.filePath };
+      try {
+        await writeFile(res.filePath, params.content, 'utf-8');
+        shell.showItemInFolder(res.filePath);
+        return { ok: true, filePath: res.filePath };
+      } catch (error) {
+        return { ok: false, error: (error as Error).message };
+      }
     }
   );
 
@@ -984,6 +988,7 @@ function registerIPC(): void {
     phys.dragStartWin = { x: phys.x, y: phys.y };
     phys.lastDragMouse = { x: pt.screenX, y: pt.screenY };
     phys.lastDragTs = Date.now();
+    wakePetSimulation?.();
     phys.vx = 0;
     phys.vy = 0;
   });
@@ -1032,6 +1037,36 @@ function registerIPC(): void {
       }, 150);
     }
   });
+}
+
+async function startDemoRecording() {
+  if (orchestrator.isBusy() || demoRecorder.isBusy()) return demoRecorder.getState();
+  selectionCompanion.hide();
+  const state = await demoRecorder.startRecording();
+  currentPresence = { ...currentPresence, isRecordingDemo: state.recording };
+  broadcastToAll('pilot:presence', currentPresence);
+  return state;
+}
+
+async function finishDemoRecording(taskHint?: string) {
+  const result = demoRecorder.stopAndSynthesize(store.getSettings().ai, sharedModelRouter, taskHint);
+  currentPresence = { ...currentPresence, isRecordingDemo: false };
+  broadcastToAll('pilot:presence', currentPresence);
+  const output = await result;
+  if (output.ok && output.skill) {
+    const current = store.getSettings();
+    const updated = store.updateSettings({ customSkills: [output.skill, ...(current.customSkills || [])] });
+    broadcastToAll('pilot:settings-updated', updated);
+    petWindow?.webContents.send('pet:command', {
+      type: 'speak', text: `已保存「${output.skill.appName}」技能卡`, celebrate: true
+    });
+  }
+  return output;
+}
+
+function stopCurrentExecution(): void {
+  if (demoRecorder.isReplaying()) demoRecorder.stopReplay();
+  else if (orchestrator.isBusy()) orchestrator.stopActiveRun();
 }
 
 function detectProactiveClipboardHint(
@@ -1097,12 +1132,13 @@ function startAutomationDaemon(): void {
           { id: `clip_${Date.now()}`, text: txt, copiedAt: Date.now() },
           ...clipboardHistory.filter((c) => c.text !== txt)
         ].slice(0, 25);
-        broadcastToAll('pilot:clipboard-updated', clipboardHistory);
+        workbenchWindow?.webContents.send('pilot:clipboard-updated', clipboardHistory);
 
         // Trigger non-intrusive Proactive Lightbulb on Desktop Pet when user copies a new actionable snippet!
         const curSettings = store.getSettings();
         if (
           hadPrev &&
+          !demoRecorder.isBusy() &&
           curSettings.pet.proactiveHintsEnabled !== false &&
           !orchestrator.isBusy() &&
           !curSettings.pet.ghostMode
@@ -1139,9 +1175,8 @@ function startAutomationDaemon(): void {
     } catch {}
   }, 3000);
 
-  // 2. Scheduled Background Cron Daemon (every 20s)
   setInterval(() => {
-    if (orchestrator.isBusy()) return;
+    if (orchestrator.isBusy() || demoRecorder.isBusy()) return;
     const settings = store.getSettings();
     const list = settings.automations || [];
     const now = Date.now();
@@ -1168,15 +1203,17 @@ function startAutomationDaemon(): void {
 
 app.whenReady().then(() => {
   store = new AppStore();
+  nativeTheme.themeSource = store.getSettings().workbenchTheme === 'light' ? 'light' : 'dark';
   osDriver = new OSDriver();
   somAnnotator = new SoMAnnotator();
-  browserEngine = new SemanticBrowserEngine();
+  browserEngine = new SemanticBrowserEngine((state) => {
+    if (workbenchWindow && !workbenchWindow.isDestroyed()) workbenchWindow.webContents.send('pilot:controlled-browser-state', state);
+  });
   sharedModelRouter = new ModelRouter();
   pluginManager = new PluginManager(() => broadcastPluginState());
   knowledgeBase = new LocalKnowledgeBase((st) => {
     broadcastToAll('pilot:kb-updated', st);
-  });
-  knowledgeBase.setAiConfig(store.getSettings().ai);
+  }, () => store.getSettings().ai);
   demoRecorder = new DemoRecorder(osDriver, (st) => {
     broadcastToAll('pilot:demo-updated', st);
   });
@@ -1195,6 +1232,8 @@ app.whenReady().then(() => {
     knowledgeBase,
     getPetWindow: () => petWindow,
     getWorkbenchWindow: () => workbenchWindow,
+    getSelectionWindow: () => selectionCompanion?.getWindow() ?? null,
+    onHideTransientUi: () => selectionCompanion?.hide(),
     onPresenceChange: (state) => {
       currentPresence = { ...state, isRecordingDemo: demoRecorder.isRecording() };
       broadcastToAll('pilot:presence', currentPresence);
@@ -1219,7 +1258,7 @@ app.whenReady().then(() => {
     osDriver,
     store,
     modelRouter: sharedModelRouter,
-    isDemoRecording: () => demoRecorder.isRecording(),
+    isDemoRecording: () => orchestrator.isBusy() || demoRecorder.isRecording() || demoRecorder.isReplaying(),
     onMemorySaved: (snippet) => {
       broadcastToAll('pilot:settings-updated', store.getSettings());
       petWindow?.webContents.send('pet:command', {
@@ -1237,7 +1276,9 @@ app.whenReady().then(() => {
         tab: 'tasks',
         sessionId: sess.id
       });
-      orchestrator.sendMessage({ sessionId: sess.id, prompt, mode: 'auto' });
+      if (!orchestrator.isBusy() && !demoRecorder.isBusy()) {
+        void orchestrator.sendMessage({ sessionId: sess.id, prompt, mode: 'auto' }).catch((error) => console.error('Agent task:', error.message));
+      }
     }
   });
 
@@ -1289,39 +1330,11 @@ app.whenReady().then(() => {
 
   // Global Hotkey: Alt/Option + R -> Start/Stop Teach-by-Demonstration Recording!
   globalShortcut.register('Alt+R', async () => {
-    if (!demoRecorder.isRecording()) {
-      demoRecorder.startRecording();
-      currentPresence = { ...currentPresence, isRecordingDemo: true };
-      broadcastToAll('pilot:presence', currentPresence);
-      petWindow?.webContents.send('pet:command', {
-        type: 'speak',
-        text: '🔴 已开启操作示范录制（再按 Option+R 自动提炼技能卡）'
-      });
-    } else {
-      currentPresence = { ...currentPresence, isRecordingDemo: false };
-      broadcastToAll('pilot:presence', currentPresence);
-      const out = await demoRecorder.stopAndSynthesize(store.getSettings().ai, sharedModelRouter);
-      if (out.ok && out.skill) {
-        const cur = store.getSettings();
-        const updated = store.updateSettings({
-          customSkills: [out.skill, ...(cur.customSkills || [])]
-        });
-        broadcastToAll('pilot:settings-updated', updated);
-        petWindow?.webContents.send('pet:command', {
-          type: 'speak',
-          text: `🎉 已提炼保存「${out.skill.appName}」技能卡！`,
-          celebrate: true
-        });
-      }
-    }
+    if (demoRecorder.isRecording()) await finishDemoRecording();
+    else await startDemoRecording();
   });
 
-  // Global Emergency Stop Hotkey: Cmd/Ctrl + .
-  globalShortcut.register('CommandOrControl+.', () => {
-    if (currentPresence.phase !== 'idle') {
-      orchestrator.stopActiveRun('⏹ 已通过全局快捷键紧急中断任务');
-    }
-  });
+  globalShortcut.register('CommandOrControl+.', stopCurrentExecution);
 
   app.on('activate', () => {
     createWorkbenchWindow(true);
@@ -1329,7 +1342,9 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  stopPetSimulation?.();
   isQuitting = true;
+  demoRecorder?.stopReplay();
   osDriver?.destroy();
   somAnnotator?.destroy();
   browserEngine?.destroy();

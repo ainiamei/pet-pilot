@@ -437,3 +437,27 @@ body.ghost-mode #stage {
 .hidden {
   display: none !important;
 }
+
+#chat-image-previews {
+  display: flex;
+  max-width: 256px;
+  gap: 4px;
+}
+
+#chat-image-previews button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  color: #f8fafc;
+  background: #0f172a;
+  border: 1px solid #64748b;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+#chat-image-previews img {
+  width: 34px;
+  height: 26px;
+  object-fit: contain;
+}

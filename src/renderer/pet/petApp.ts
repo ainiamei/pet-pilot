@@ -1,4 +1,5 @@
 import type { ApprovalRequest, PetPresenceState } from '../../shared/types';
+import { clipboardImageFiles, PastedImage, storePastedImage } from '../shared/pastedImages';
 import { WavVoiceRecorder } from '../shared/wavRecorder';
 
 declare global {
@@ -56,6 +57,30 @@ const speechAiTagEl = document.getElementById('speech-ai-tag')!;
 const speechTextEl = document.getElementById('speech-text')!;
 const speechFooterEl = document.getElementById('speech-footer')!;
 const bubbleOpenWbBtn = document.getElementById('bubble-open-wb')!;
+
+const chatImagePreviews = document.getElementById('chat-image-previews')!;
+const petImages: PastedImage[] = [];
+let petPasting = false;
+
+function renderPetImagePreviews(): void {
+  chatImagePreviews.replaceChildren(...petImages.map((image, index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.title = '移除剪贴板截图';
+    button.setAttribute('aria-label', button.title);
+    const thumbnail = document.createElement('img');
+    thumbnail.src = image.preview;
+    thumbnail.alt = '';
+    button.append(thumbnail, '×');
+    button.addEventListener('click', () => {
+      petImages.splice(index, 1);
+      renderPetImagePreviews();
+      chatInputEl.focus();
+    });
+    return button;
+  }));
+  chatImagePreviews.classList.toggle('hidden', !state.chatOpen || petImages.length === 0);
+}
 
 const chatBarEl = document.getElementById('chat-bar')!;
 const chatMicBtn = document.getElementById('chat-mic-btn')!;
@@ -381,13 +406,16 @@ document.querySelectorAll('.drop-quick-btns button').forEach((btn) => {
     state.droppedFiles = [];
     dropFeedCardEl.classList.add('hidden');
     closeChatBar();
-    window.pilotAPI?.sendAgentPrompt({ prompt, attachments, mode: 'auto' });
+    void window.pilotAPI?.sendAgentPrompt({ prompt, attachments, mode: 'auto' }).then((result: { ok: boolean; error: string }) => {
+      if (!result.ok) say(result.error, 3000, { force: true, isAI: true });
+    });
   });
 });
 
 // --- Quick Task / Chat Capsule ---
 function openChatBar(prefill = ''): void {
   state.chatOpen = true;
+  renderPetImagePreviews();
   chatInputEl.placeholder = `命令${activeChar().name}干活或聊天…`;
   if (prefill) chatInputEl.value = prefill;
   chatBarEl.classList.remove('hidden');
@@ -399,53 +427,52 @@ function openChatBar(prefill = ''): void {
 function closeChatBar(): void {
   if (!state.chatOpen) return;
   state.chatOpen = false;
+  renderPetImagePreviews();
   chatInputEl.blur();
   chatBarEl.classList.add('hidden');
   window.pilotAPI?.setPetFocusNeeded(false);
 }
 
-function submitTaskFromPet(): void {
-  const prompt = chatInputEl.value.trim();
+async function submitTaskFromPet(): Promise<void> {
+  if (petPasting) return;
+  const attachments = [...state.droppedFiles, ...petImages.map((image) => image.path)];
+  const prompt = chatInputEl.value.trim() || (attachments.length ? '请分析这些附件。' : '');
   if (!prompt) return;
+  const result = await window.pilotAPI?.sendAgentPrompt({
+    sessionId: state.activeSessionId || undefined,
+    prompt, attachments, mode: 'auto'
+  });
+  if (result && !result.ok) {
+    say(result.error, 3000, { force: true, isAI: true });
+    return;
+  }
   chatInputEl.value = '';
-  const attachments = [...state.droppedFiles];
+  petImages.length = 0;
   state.droppedFiles = [];
   dropFeedCardEl.classList.add('hidden');
   closeChatBar();
-
   impulseSquash(1.14, 0.88);
-  say('收到指令！马上开工 ⚡', 2400, { force: true, isAI: true });
-  window.pilotAPI?.sendAgentPrompt({
-    sessionId: state.activeSessionId || undefined,
-    prompt,
-    attachments: attachments.length ? attachments : undefined,
-    mode: 'auto'
-  });
 }
 
-chatInputEl.addEventListener('paste', (e) => {
-  const items = Array.from(e.clipboardData?.items || []);
-  for (const item of items) {
-    if (item.type.startsWith('image/')) {
-      const blob = item.getAsFile();
-      if (!blob) continue;
-      e.preventDefault();
-      const reader = new FileReader();
-      reader.onload = async (ev) => {
-        const dataUrl = ev.target?.result;
-        if (typeof dataUrl !== 'string') return;
-        const saved = await window.pilotAPI?.savePastedImage(dataUrl);
-        if (saved?.ok && saved.filePath) {
-          state.droppedFiles.push(saved.filePath);
-          state.eatTimer = 0.6;
-          say(`🖼️ 已粘贴截图（共 ${state.droppedFiles.length} 张附件），输入指令回车即可看图解答！`, 3400, { force: true });
-          if (!chatInputEl.value.trim()) {
-            chatInputEl.value = '请帮我看一下这张截图里的内容：';
-          }
-        }
-      };
-      reader.readAsDataURL(blob);
+chatInputEl.addEventListener('paste', async (event) => {
+  const files = clipboardImageFiles(event.clipboardData);
+  if (!files.length) return;
+  event.preventDefault();
+  if (petPasting) return;
+  petPasting = true;
+  try {
+    for (const file of files) {
+      if (petImages.length >= 4) {
+        say('每次最多添加 4 张截图。', 3000, { force: true, isAI: true });
+        break;
+      }
+      petImages.push(await storePastedImage(file));
+      renderPetImagePreviews();
     }
+  } catch (error) {
+    say((error as Error).message, 3000, { force: true, isAI: true });
+  } finally {
+    petPasting = false;
   }
 });
 

@@ -1,7 +1,6 @@
 appId: com.petpilot.assistant
 productName: PetPilot
 artifactName: ${productName}-${os}-${arch}-${version}.${ext}
-afterPack: build/afterPack.cjs
 
 directories:
   buildResources: build
@@ -20,7 +19,11 @@ extraResources:
 mac:
   category: public.app-category.productivity
   icon: build/icon.png
+  type: distribution
   hardenedRuntime: true
+  notarize: true
+  binaries:
+    - Contents/Resources/bin/mac-driver
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
@@ -38,7 +41,8 @@ mac:
         - arm64
 
 dmg:
-  sign: false
+  sign: true
+  writeUpdateInfo: false
   contents:
     - x: 130
       y: 220
