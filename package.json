@@ -15,10 +15,13 @@
     "verify:mac": "node build/verify-mac-dmg.cjs",
     "pack:win": "npm run build && electron-builder --win --x64 --publish never",
     "pack:mac:notarized": "node build/pack-mac.cjs --notarized",
-    "test:computer-use": "electron tests/computer-use.cjs"
+    "test:computer-use": "electron tests/computer-use.cjs",
+    "test:assistant-real": "node tests/run-office-roundtrip.cjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.8.0",
+    "@xmldom/xmldom": "0.9.12",
+    "jszip": "3.10.2",
     "marked": "^18.4.0",
     "pptxgenjs": "4.0.1"
   },

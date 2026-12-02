@@ -182,10 +182,10 @@ export async function evaluateToolSafety(
     }
   }
 
-  if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'export_office_document') {
+  if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'export_office_document' || (toolName === 'office_file' && args.action === 'patch')) {
     const targetPath = toolName === 'export_office_document' && isDocumentFormat(args.format)
       ? resolveOfficeOutputPath(args.outputPath, args.format, baseCwd)
-      : path.resolve(baseCwd, String(args.path || ''));
+      : path.resolve(baseCwd, String((toolName === 'office_file' ? args.outputPath : args.path) || ''));
     if (isPathOutsideWorkspace(targetPath, workspaceDir)) {
       return {
         requiresApproval: true,

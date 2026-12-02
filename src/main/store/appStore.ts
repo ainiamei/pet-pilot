@@ -192,6 +192,10 @@ export class AppStore {
     }
   }
 
+  getWorkflowFile(): string {
+    return path.join(this.dataDir, "workflows.json");
+  }
+
   getSettings(): AppSettings {
     return this.settings;
   }

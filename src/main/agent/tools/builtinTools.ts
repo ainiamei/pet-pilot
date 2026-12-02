@@ -20,11 +20,13 @@ import { MouseClickMode, OcrTextBlock, OSDriver, UIElementNode } from '../../dri
 import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
+import { inspectOfficeFile, patchOfficeFile } from '../../office/officeFile';
 import { AppStore } from '../../store/appStore';
 import { LLMToolSpec, ModelRouter } from '../modelRouter';
 import type { SubAgentSwarmRunner, SubAgentTaskInput } from '../subAgentSwarm';
 import { fastReadWebUrl, fastWebSearch } from './webSearchTool';
 
+import { summarizeExecution } from '../executionQuality';
 import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
 
 const execAsync = promisify(exec);
@@ -74,6 +76,7 @@ export interface ToolExecutionContext {
   getWorkbenchWindow: () => BrowserWindow | null;
   getSelectionWindow?: () => BrowserWindow | null;
   onSettingsChanged: () => void;
+  confirmMacroSubmit?: () => Promise<string | undefined>;
   onPlanUpdate: (steps: PlanStep[]) => void;
   onSwarmProgress?: (workers: SubAgentWorkerStatus[]) => void;
   onScreenAction: (rec: ScreenActionRecord) => void;
@@ -85,11 +88,65 @@ export interface ToolExecutionContext {
 export interface ToolExecutionOutput {
   text: string;
   outcome?: 'ok' | 'blocked';
+  data?: unknown;
   screenshotDataUrl?: string;
   targetPoint?: { x: number; y: number; w: number; h: number };
 }
 
 export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'execution_report',
+      description: '统计本机有记录的实际任务，区分自主完成、用户介入后完成、待接管、未完成以及用户标注的误操作。仅在用户要看任务运行质量时调用。',
+      parameters: {
+        type: 'object',
+        properties: { days: { type: 'number', description: '统计最近多少天，默认 30 天' } }
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'workflow_ops',
+      description: '按用户请求保存、列出并执行可复用的通用流程。参数和结果引用是 JSON 对象，写入或外部动作需设验收条件。使用相同参数和 runKey 继续此前运行。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['define', 'list', 'run', 'status'] },
+          workflowId: { type: 'string' },
+          runId: { type: 'string' },
+          runKey: { type: 'string', description: '可选。只有用户要求重复产生一次效果时使用新的运行标识' },
+          inputs: { type: 'object', description: '运行时参数。不要提供认证秘密' },
+          definition: { type: 'object', description: '字段 id、title、inputs（名称数组）和 steps。每步 id、tool、args，以及可选 checks 和 when（value、equals）。参数可用 {"$input":"名字"} 或 {"$step":"步骤ID","path":["字段",0]}，也可用 {"$text":["前缀",参数或结果引用]} 组合为字符串。checks 使用 set_task_checks 的结构。' }
+        },
+        required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'office_file',
+      description: '读取或编辑已有 .xlsx、.docx 和 .pptx。inspect 可查工作表范围或指定页段落。patch 仅创建新副本，保留原文档结构和样式。xlsx 写值保留既有公式并标记重算。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['inspect', 'patch'] },
+          path: { type: 'string', description: '现有文件路径' },
+          outputPath: { type: 'string', description: '新副本的路径，扩展名与原格式一致' },
+          sheet: { type: 'string' },
+          range: { type: 'string', description: 'A1 或 A1:B10' },
+          slide: { type: 'number', description: 'PPT 页码，从 1 开始' },
+          start: { type: 'number', description: '返回的第一个段落或非空单元格，从 1 开始' },
+          limit: { type: 'number' },
+          edits: { type: 'array', items: { type: 'object' },
+            description: 'Excel 每项提供 sheet、cell、value，可选 expected 核对原值。Word 或 PPT 每项提供 paragraph、from、to，PPT 还需 slide。修改前用 inspect 取得实际编号。' }
+        },
+        required: ['action', 'path']
+      }
+    }
+  },
   {
     type: 'function',
     function: {
@@ -137,13 +194,15 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
               properties: {
                 type: {
                   type: 'string',
-                  enum: ['file_output', 'page_text', 'input_value', 'desktop_text', 'window_title', 'browser_download']
+                  enum: ['file_output', 'page_text', 'input_value', 'desktop_text', 'window_title', 'browser_download', 'office_content']
                 },
+                sheet: { type: 'string' }, cell: { type: 'string' }, formula: { type: 'string' },
+                slide: { type: 'number' }, paragraph: { type: 'number' },
                 downloadId: { type: 'string', description: 'browser_download 已跟踪的下载编号' },
                 path: { type: 'string', description: 'file_output 输出文件的预期路径' },
                 url: { type: 'string', description: 'page_text / input_value 验收页面的完整 URL' },
                 app: { type: 'string', description: 'desktop_text / window_title 的目标桌面应用名（可选，默认 auto）' },
-                expected: { type: 'string', description: '预期的确认文字、窗口标题或字段值，请勿填密码凭据' },
+                expected: { description: '预期的确认文字、窗口标题或字段值。Office 单元格按实际字符串、数字、布尔值或 null 提供，请勿填凭据' },
                 label: { type: 'string', description: 'input_value 字段的可见标签或无障碍名称' }
               },
               required: ['type']
@@ -302,6 +361,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             enum: [
               'navigate',
               'snapshot',
+              'resolve_ref',
               'click_ref',
               'fill_ref',
               'select_ref',
@@ -330,6 +390,10 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             type: 'string',
             description: 'fill_ref 填入的文本 / wait_for_text 等待出现的文字 / connect_external_browser 匹配的标签页标题关键字或序号'
           },
+          label: { type: 'string', description: 'resolve_ref 按可见标签精确查找唯一控件，返回结构化 ref' },
+          intent: { type: 'string', enum: ['read', 'submit', 'send', 'upload'], description: '真实操作意图；发送、提交和上传应明确标注' },
+          accountRef: { type: 'string', description: '页面上可观察的当前账号控件编号，可选' },
+          recipientRef: { type: 'string', description: '页面上可观察的收件对象控件编号，可选' },
           tabId: { type: 'string', description: '需要切换或关闭的标签页编号' },
           downloadId: { type: 'string', description: '需要等待的下载编号' },
           expected: { type: 'string', description: '等待出现的可见文字，也可使用 text' },
@@ -743,6 +807,12 @@ export async function executeBuiltinTool(
   };
 
   switch (name) {
+    case 'execution_report': {
+      const days = Math.min(365, Math.max(1, Number(args.days) || 30));
+      const data = summarizeExecution(ctx.store.getSessions(), Date.now() - days * 86400000);
+      return { text: JSON.stringify({ days, ...data }), data };
+    }
+
     case 'update_plan': {
       const rawSteps = Array.isArray(args.steps) ? args.steps : [];
       const steps: PlanStep[] = rawSteps.map((s: any) => ({
@@ -816,14 +886,34 @@ export async function executeBuiltinTool(
       };
     }
 
+    case 'office_file': {
+      if (typeof args.path !== 'string' || !args.path.trim()) throw new Error('需要 Office 源文件路径。');
+      const input = resolvePath(args.path);
+      if (args.action === 'inspect') {
+        const result = await inspectOfficeFile(input, {
+          sheet: typeof args.sheet === 'string' ? args.sheet : undefined,
+          range: typeof args.range === 'string' ? args.range : undefined,
+          slide: typeof args.slide === 'number' ? args.slide : undefined,
+          start: Number(args.start), limit: Number(args.limit)
+        });
+        return { text: JSON.stringify(result), data: result };
+      }
+      if (args.action !== 'patch' || typeof args.outputPath !== 'string' || !args.outputPath.trim()) {
+        throw new Error('修改 Office 文件需要指定新副本路径和编辑操作。');
+      }
+      const result = await patchOfficeFile(input, resolvePath(args.outputPath), args.edits, ctx.signal);
+      return { text: JSON.stringify(result), data: result };
+    }
+
     case 'read_file': {
       const filePath = resolvePath(args.path);
-      if (!fs.existsSync(filePath)) return { text: `文件不存在：${filePath}` };
+      if (!fs.existsSync(filePath)) return { outcome: 'blocked', text: `文件不存在：${filePath}` };
       const maxLines = Math.min(600, Math.max(20, Number(args.maxLines) || 220));
       const lines = fs.readFileSync(filePath, 'utf-8').split('\n');
       const sliced = lines.slice(0, maxLines).join('\n');
       const suffix = lines.length > maxLines ? `\n... (其余 ${lines.length - maxLines} 行已省略)` : '';
-      return { text: sliced.slice(0, 9000) + suffix };
+      const text = sliced.slice(0, 9000) + suffix;
+      return { text, data: { filePath, text } };
     }
 
     case 'write_file': {
@@ -843,17 +933,17 @@ export async function executeBuiltinTool(
         beforeSnippet: before.slice(0, 800),
         afterSnippet: content.slice(0, 800)
       });
-      return { text: `已写入文件：${filePath} (${content.length} 字符，已生成时光机还原快照)` };
+      return { text: `已写入文件：${filePath} (${content.length} 字符，已生成时光机还原快照)`, data: { filePath } };
     }
 
     case 'edit_file': {
       const filePath = resolvePath(args.path);
-      if (!fs.existsSync(filePath)) return { text: `文件不存在：${filePath}` };
+      if (!fs.existsSync(filePath)) return { outcome: 'blocked', text: `文件不存在：${filePath}` };
       const target = String(args.target || '');
       const replacement = String(args.replacement ?? '');
       const before = fs.readFileSync(filePath, 'utf-8');
       if (!before.includes(target)) {
-        return { text: `未在文件 ${filePath} 中找到匹配的 target 文本片段。` };
+        return { outcome: 'blocked', text: `未在文件 ${filePath} 中找到匹配的 target 文本片段。` };
       }
       const snap = ctx.store.createFileSnapshot(filePath);
       fs.writeFileSync(filePath, before.replace(target, replacement), 'utf-8');
@@ -867,7 +957,7 @@ export async function executeBuiltinTool(
         beforeSnippet: target.slice(0, 600),
         afterSnippet: replacement.slice(0, 600)
       });
-      return { text: `已更新文件：${filePath}（已生成时光机还原快照）` };
+      return { text: `已更新文件：${filePath}（已生成时光机还原快照）`, data: { filePath } };
     }
 
     case 'run_app_skill': {
@@ -1054,7 +1144,7 @@ export async function executeBuiltinTool(
         outputPath: finalPath
       });
       if (!res.ok) return { outcome: 'blocked', text: `导出文档失败：${res.error}` };
-      return { text: `📄 已成功导出正式 ${fmt.toUpperCase()} 办公文档：${res.filePath}` };
+      return { text: `📄 已成功导出正式 ${fmt.toUpperCase()} 办公文档：${res.filePath}`, data: { filePath: res.filePath, format: fmt } };
     }
 
     case 'visual_screen_fallback': {
@@ -1073,25 +1163,32 @@ async function handleBrowserControl(
   const action = String(args.action || 'snapshot');
 
   ctx.signal.throwIfAborted();
+  if (action === 'resolve_ref') {
+    if (typeof args.label !== 'string' || !args.label.trim()) throw new Error('请指定精确的控件标签。');
+    const data = await ctx.browserEngine.findRefByLabel(args.label);
+    return { text: JSON.stringify(data), data, outcome: data.ref ? 'ok' : 'blocked' };
+  }
   if (action === 'list_tabs' || action === 'new_tab' || action === 'switch_tab' || action === 'close_tab') {
     if (action === 'new_tab') await ctx.browserEngine.newTab(typeof args.url === 'string' ? args.url : undefined);
     if (action === 'switch_tab') ctx.browserEngine.switchTab(String(args.tabId || ''));
     if (action === 'close_tab') ctx.browserEngine.closeTab(String(args.tabId || ''));
     const state = ctx.browserEngine.getState();
     return {
+      data: { activeTabId: state.activeTabId, tabs: state.tabs },
       text: JSON.stringify({ activeTabId: state.activeTabId, tabs: state.tabs }) +
         '\n切换后应先获取最新 snapshot，再使用控件编号。'
     };
   }
   if (action === 'list_downloads') {
-    return { text: JSON.stringify(ctx.browserEngine.listDownloads()) };
+    const data = ctx.browserEngine.listDownloads();
+    return { text: JSON.stringify(data), data };
   }
   if (action === 'wait_for_download') {
     const item = await ctx.browserEngine.waitForDownload(String(args.downloadId || ''), Number(args.timeoutMs) || 15000, ctx.signal);
     if (!item || item.state !== 'completed' || !item.filePath) {
       return { outcome: 'blocked', text: item ? `下载 ${item.fileName} 状态为 ${item.state}。` : '下载不存在，或完成后的文件已移动或变更。' };
     }
-    return { text: JSON.stringify(item) };
+    return { text: JSON.stringify(item), data: item };
   }
 
   if (action === 'show_window') {
@@ -1212,6 +1309,7 @@ async function handleBrowserControl(
   });
 
   return {
+    data: { url: snap.url, title: snap.title, textExcerpt: snap.textExcerpt, tabId: ctx.browserEngine.getState().activeTabId },
     text: [
       `[${modeBadge}] ${note}`,
       `【页面标题】: ${snap.title}（扫描框架数: ${snap.frameCount}，含嵌套 iframe 与 Shadow DOM）`,
@@ -1247,6 +1345,11 @@ async function handleGuiMacro(
       await ctx.osDriver.focusApp(val);
       logLines.push(`focus_app(${val})`);
     } else if (kind === 'hotkey') {
+      if (/(?:^|\+)(enter|return)$/i.test(val) && ctx.confirmMacroSubmit) {
+        const denied = await ctx.confirmMacroSubmit();
+        if (denied) return { text: denied, outcome: 'blocked' };
+      }
+      ctx.signal.throwIfAborted();
       await ctx.osDriver.pressKey(val);
       await delay(130, undefined, { signal: ctx.signal });
       logLines.push(`hotkey(${val})`);

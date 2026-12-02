@@ -910,6 +910,14 @@ export const WorkbenchApp: React.FC = () => {
                             })}
                           </div>
                         )}
+                        {desktopAvailable && Boolean(msg.toolCalls?.length) && msg.runStatus !== 'running' && (
+                          <div className="turn-recovery">
+                            <button type="button" className="link-btn" aria-pressed={Boolean(msg.wrongAction)}
+                              onClick={() => void window.pilotAPI.flagWrongAction(currentSession.id, msg.id, !msg.wrongAction)}>
+                              {msg.wrongAction ? '取消误操作标注' : '标记误操作'}
+                            </button>
+                          </div>
+                        )}
                         {!isBusy && currentSession.checkpoint?.assistantMessageId === msg.id && (
                           <div className="turn-recovery">
                             <button type="button" className="btn btn-ghost" onClick={async () => {
@@ -941,7 +949,7 @@ export const WorkbenchApp: React.FC = () => {
                                 <div
                                   style={{
                                     fontSize: 12,
-                                    color: 'var(--secondary)'
+                                    color: 'var(--secondary)', whiteSpace: 'pre-wrap'
                                   }}
                                 >
                                   {presence.pendingApproval.detail}

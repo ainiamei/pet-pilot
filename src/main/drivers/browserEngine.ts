@@ -35,6 +35,7 @@ export interface BrowserActionResult {
 }
 
 interface RefTarget {
+  label: string;
   frame?: WebFrameMain;
   localAttrVal: string;
   identity: string;
@@ -1095,6 +1096,7 @@ export class SemanticBrowserEngine {
             this.refRegistry.set(publicRef, {
               localAttrVal: it.localVal,
               identity: it.identity,
+              label: it.txt,
               subject: JSON.stringify([res.url, 'external', it.identity]),
               isExternalCdp: true
             });
@@ -1164,6 +1166,7 @@ export class SemanticBrowserEngine {
               frame,
               localAttrVal: it.localVal,
               identity: it.identity,
+              label: it.txt,
               subject: JSON.stringify([frame.url, fIdx, it.identity])
             });
             allLines.push(this.formatSnapshotLine(publicRef, fIdx, it));
@@ -1201,6 +1204,50 @@ export class SemanticBrowserEngine {
       return null;
     }
     return target.frame.executeJavaScript(jsBody);
+  }
+
+  async describeActionTarget(ref: string, accountRef?: string, recipientRef?: string) {
+    const target = ref ? this.refRegistry.get(ref.replace(/^@/, '').trim()) : undefined;
+    if (ref && !target) return;
+    const context = target ?? (this.isUsingExternalCdp() ? { isExternalCdp: true } : { frame: this.win?.webContents.mainFrame });
+    const extra = [accountRef, recipientRef].map((id) => id ? this.refRegistry.get(id.replace(/^@/, '').trim()) : undefined);
+    const looks = extra.map((item) => item && item.frame === context.frame && item.isExternalCdp === context.isExternalCdp ?
+      { marker: item.localAttrVal, identity: item.identity } : null);
+    const observed = await this.runInTarget(context, `
+      (() => {
+        ${SHADOW_PIERCING_HELPERS_JS}
+        const ref = ${JSON.stringify(target?.localAttrVal ?? '')};
+        const target = ref ? __pilotFindByRefDeep(document, ref) : document.activeElement;
+        if (ref && (!target || __pilotIdentity(target) !== ${JSON.stringify(target?.identity ?? '')})) return null;
+        const text = (el) => (el?.innerText || el?.getAttribute('aria-label') || el?.getAttribute('name') || el?.title || '').trim().slice(0, 130);
+        const contextual = ${JSON.stringify(looks)}.map((entry) => {
+          const el = entry ? __pilotFindByRefDeep(document, entry.marker) : null;
+          return el && __pilotIdentity(el) === entry.identity && el.checkVisibility({ visibilityProperty: true }) ? text(el) : '';
+        });
+        const form = target?.form || target?.closest('form');
+        const submit = Boolean(form && ['submit','image'].includes(target?.type));
+        const destination = target?.hasAttribute('formaction') ? target.formAction : form?.action;
+        return { url: location.href, title: document.title, label: text(target), destination, submit,
+          formMethod: target?.getAttribute('formmethod') || form?.method || '', account: contextual[0],
+          recipient: contextual[1], target: target ? __pilotIdentity(target) : '' };
+      })();
+    `).catch(() => null);
+    if (!observed) return;
+    return { ...observed, tab: this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId } as {
+      url: string; title: string; label: string; destination?: string; submit: boolean; formMethod: string;
+      account: string; recipient: string; target: string; tab?: string;
+    };
+  }
+
+  async findRefByLabel(label: string) {
+    const snapshot = await this.snapshot();
+    const normalized = label.trim();
+    const matches = [...this.refRegistry].filter(([, target]) => target.label === normalized);
+    return {
+      url: snapshot.url,
+      count: matches.length,
+      ref: matches.length === 1 ? matches[0][0] : undefined
+    };
   }
 
   getActionSubject(ref: string): string | undefined {

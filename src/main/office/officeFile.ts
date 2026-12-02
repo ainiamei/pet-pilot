@@ -1,0 +1,348 @@
+import { DOMParser, XMLSerializer, type Document, type Element } from '@xmldom/xmldom';
+import { randomUUID } from 'node:crypto';
+import { link, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import * as path from 'node:path';
+import JSZip from 'jszip';
+
+type Format = 'xlsx' | 'docx' | 'pptx';
+type CellValue = string | number | boolean | null;
+type CellEdit = { sheet: string; cell: string; value: CellValue; expected?: CellValue };
+type TextEdit = { paragraph: number; slide?: number; from: string; to: string };
+type OfficeEdit = CellEdit | TextEdit;
+
+const MAX_PACKAGE = 80 * 1024 * 1024;
+const MAX_XML = 16 * 1024 * 1024;
+const MAIN_PARTS: Record<Format, [string, string]> = {
+  xlsx: ['xl/workbook.xml', 'workbook'],
+  docx: ['word/document.xml', 'document'],
+  pptx: ['ppt/presentation.xml', 'presentation']
+};
+const XML_SPACE = 'http://www.w3.org/XML/1998/namespace';
+const serialize = new XMLSerializer();
+const parser = new DOMParser({ onError: (level, message) => {
+  if (level !== 'warning') throw new Error(message);
+} });
+
+export function officeFormat(file: string): Format | undefined {
+  const ext = path.extname(file).slice(1).toLowerCase();
+  if (ext === 'xlsx' || ext === 'docx' || ext === 'pptx') return ext;
+}
+
+function nodes(parent: Document | Element, local: string): Element[] {
+  return Array.from(parent.getElementsByTagNameNS('*', local));
+}
+
+function child(parent: Element, local: string): Element | undefined {
+  return Array.from(parent.childNodes).find((node): node is Element =>
+    node.nodeType === 1 && (node as Element).localName === local);
+}
+
+function make(parent: Element, local: string): Element {
+  return parent.ownerDocument!.createElementNS(parent.namespaceURI,
+    parent.prefix ? parent.prefix + ':' + local : local);
+}
+
+async function readXml(zip: JSZip, entry: string, root?: string): Promise<Document> {
+  const file = zip.file(entry);
+  if (!file) throw new Error(`文件缺少 ${entry}。`);
+  const text = await new Promise<string>((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    const source = file.nodeStream('nodebuffer');
+    source.on('data', (part: Buffer) => {
+      size += part.length;
+      if (size > MAX_XML) {
+        source.pause();
+        reject(new Error('Office 文件的内部 XML 超过处理上限。'));
+        return;
+      }
+      chunks.push(part);
+    });
+    source.on('error', reject);
+    source.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    source.resume();
+  });
+  if (/<!DOCTYPE|<!ENTITY/i.test(text)) throw new Error('Office 文件包含不支持的 XML 声明。');
+  const document = parser.parseFromString(text, 'application/xml');
+  if (!document.documentElement || (root && document.documentElement.localName !== root)) {
+    throw new Error(`无效的 Office 文件部件 ${entry}。`);
+  }
+  return document;
+}
+
+function relId(node: Element): string | undefined {
+  return Array.from(node.attributes).find((a) => a.localName === 'id' && !!a.namespaceURI)?.value;
+}
+
+async function parts(zip: JSZip, main: string, doc: Document, tag: string, type: string) {
+  const relPath = path.posix.join(path.posix.dirname(main), '_rels', path.posix.basename(main) + '.rels');
+  const refs = nodes(doc, tag);
+  if (!refs.length) return [];
+  const relationships = nodes(await readXml(zip, relPath, 'Relationships'), 'Relationship');
+  return refs.map((node) => {
+    const id = relId(node);
+    const target = relationships.find((rel) => rel.getAttribute('Id') === id &&
+      rel.getAttribute('Type')?.endsWith('/' + type));
+    const raw = target?.getAttribute('Target');
+    if (!raw || target?.getAttribute('TargetMode') === 'External') throw new Error('Office 部件引用缺失或位于包外。');
+    const file = path.posix.normalize(raw.startsWith('/') ? raw.slice(1) : path.posix.join(path.posix.dirname(main), raw));
+    if (file.startsWith('../') || file.includes('\\') || !zip.file(file)) throw new Error('Office 部件路径无效。');
+    return { file, name: node.getAttribute('name') || '' };
+  });
+}
+
+async function openPackage(file: string) {
+  const format = officeFormat(file);
+  if (!format) throw new Error('支持标准 .xlsx、.docx 和 .pptx 文件。');
+  const info = await stat(file);
+  if (!info.isFile() || info.size > MAX_PACKAGE) throw new Error('Office 文件不可用或超过 80 MB。');
+  const zip = await JSZip.loadAsync(await readFile(file));
+  if (Object.keys(zip.files).length > 6000) throw new Error('Office 文件部件过多。');
+  const [main, root] = MAIN_PARTS[format];
+  const types = await readXml(zip, '[Content_Types].xml', 'Types');
+  if (!nodes(types, 'Override').some((node) => node.getAttribute('PartName') === '/' + main &&
+    node.getAttribute('ContentType')?.endsWith('.main+xml'))) throw new Error('Office 主文档没有有效的类型声明。');
+  const doc = await readXml(zip, main, root);
+  const members = format === 'xlsx' ? await parts(zip, main, doc, 'sheet', 'worksheet') :
+    format === 'pptx' ? await parts(zip, main, doc, 'sldId', 'slide') : [];
+  return { format, zip, main, doc, members };
+}
+
+export async function validateOfficeFile(file: string): Promise<void> {
+  const { format, zip, doc, members } = await openPackage(file);
+  if (format === 'docx') {
+    if (!child(doc.documentElement!, 'body')) throw new Error('Word 文档缺少正文。');
+    return;
+  }
+  if (!members.length) throw new Error('Office 文件没有可读取的工作表或幻灯片。');
+  for (const member of members) await readXml(zip, member.file, format === 'xlsx' ? 'worksheet' : 'sld');
+}
+
+function address(input: unknown): { key: string; col: number; row: number } {
+  const value = String(input ?? '').toUpperCase();
+  const match = /^([A-Z]{1,3})([1-9]\d{0,6})$/.exec(value);
+  if (!match) throw new Error('单元格需使用 A1 地址。');
+  const col = [...match[1]].reduce((index, char) => index * 26 + char.charCodeAt(0) - 64, 0);
+  const row = Number(match[2]);
+  if (col > 16384 || row > 1048576) throw new Error('单元格超出 Excel 地址范围。');
+  return { key: value, col, row };
+}
+
+function cellKey(col: number, row: number): string {
+  let letters = '';
+  for (let index = col; index > 0; index = Math.floor((index - 1) / 26)) {
+    letters = String.fromCharCode(65 + (index - 1) % 26) + letters;
+  }
+  return letters + row;
+}
+
+async function readStrings(zip: JSZip): Promise<string[]> {
+  if (!zip.file('xl/sharedStrings.xml')) return [];
+  return nodes(await readXml(zip, 'xl/sharedStrings.xml', 'sst'), 'si')
+    .map((entry) => nodes(entry, 't').filter((text) => text.parentNode?.nodeName?.split(':').at(-1) !== 'rPh')
+      .map((node) => node.textContent ?? '').join(''));
+}
+
+function cellValue(node: Element, shared: string[]): CellValue {
+  const value = child(node, 'v')?.textContent;
+  const type = node.getAttribute('t');
+  if (type === 'inlineStr') return nodes(child(node, 'is') ?? node, 't').map((item) => item.textContent || '').join('');
+  if (value === null || value === undefined || value === '') return null;
+  if (type === 's') return shared[Number(value)] ?? null;
+  if (type === 'b') return value === '1';
+  if (type === 'str' || type === 'd' || type === 'e') return value;
+  return Number.isFinite(Number(value)) ? Number(value) : value;
+}
+
+function paragraphs(doc: Document, format: Format) {
+  return nodes(doc, 'p').filter((node) => format === 'docx' ? node.namespaceURI?.includes('wordprocessingml') :
+    node.namespaceURI?.includes('drawingml'));
+}
+
+function paragraphText(node: Element) {
+  return nodes(node, 't').filter((text) => text.namespaceURI === node.namespaceURI);
+}
+
+export async function inspectOfficeFile(file: string, query: { sheet?: string; range?: string; slide?: number; start?: number; limit?: number } = {}) {
+  const { format, zip, doc, members } = await openPackage(file);
+  const start = Math.max(1, Math.trunc(query.start || 1));
+  const limit = Math.min(150, Math.max(1, Math.trunc(query.limit || 50)));
+  if (format === 'xlsx') {
+    if (!query.sheet && !query.range) return { format, sheets: members.map((item) => item.name) };
+    const member = query.sheet ? members.find((item) => item.name === query.sheet) : members[0];
+    if (!member) throw new Error('指定工作表不存在。');
+    const grid = await readXml(zip, member.file, 'worksheet');
+    const shared = await readStrings(zip);
+    const [first, end, ...more] = (query.range || 'A1:XFD1048576').split(':');
+    if (more.length) throw new Error('区域需使用 A1 或 A1:B5 格式。');
+    const top = address(first);
+    const bottom = address(end ?? first);
+    if (top.row > bottom.row || top.col > bottom.col) throw new Error('单元格区域方向无效。');
+    const items = nodes(grid, 'c').flatMap((node) => {
+      const addr = address(node.getAttribute('r'));
+      if (addr.row < top.row || addr.row > bottom.row || addr.col < top.col || addr.col > bottom.col) return [];
+      const formula = child(node, 'f');
+      return [{
+        cell: addr.key, value: cellValue(node, shared),
+        formula: formula ? formula.textContent || '' : undefined,
+        requiresRecalculation: !!formula && child(node, 'v') == null
+      }];
+    });
+    return { format, sheet: member.name, total: items.length, cells: items.slice(start - 1, start - 1 + limit) };
+  }
+  if (format === 'pptx' && query.slide === undefined) {
+    return { format, slideCount: members.length };
+  }
+  const member = format === 'pptx' ? members[(query.slide ?? 0) - 1] : undefined;
+  if (format === 'pptx' && !member) throw new Error('页码超出范围。');
+  const view = member ? await readXml(zip, member.file, 'sld') : doc;
+  const items = paragraphs(view, format);
+  return { format, slide: query.slide, total: items.length, paragraphs: items.slice(start - 1, start - 1 + limit)
+    .map((node, index) => ({ index: index + start, text: paragraphText(node).map((part) => part.textContent || '').join('').slice(0, 5000) })) };
+}
+
+function setCell(doc: Document, edit: CellEdit, shared: string[]) {
+  const target = address(edit.cell);
+  const grid = child(doc.documentElement!, 'sheetData');
+  if (!grid) throw new Error('工作表没有可编辑数据。');
+  const all = nodes(grid, 'row');
+  let row = all.find((item) => Number(item.getAttribute('r')) === target.row);
+  if (!row) {
+    row = make(grid, 'row');
+    row.setAttribute('r', String(target.row));
+    grid.insertBefore(row, all.find((item) => Number(item.getAttribute('r')) > target.row) ?? null);
+  }
+  const rowCells = nodes(row, 'c');
+  let cell = rowCells.find((item) => item.getAttribute('r') === target.key);
+  if (cell && child(cell, 'f')) throw new Error(`${edit.sheet}!${edit.cell} 是公式单元格，不能用数值覆盖。`);
+  if (Object.hasOwn(edit, 'expected') && (cell ? cellValue(cell, shared) : null) !== edit.expected) {
+    throw new Error(`${edit.sheet}!${edit.cell} 已变化，需重新读取。`);
+  }
+  if (!cell) {
+    const dimension = child(doc.documentElement!, 'dimension');
+    const old = dimension?.getAttribute('ref');
+    if (dimension && old) {
+      const [start, end] = old.split(':');
+      const top = address(start);
+      const bottom = address(end ?? start);
+      const first = cellKey(Math.min(top.col, target.col), Math.min(top.row, target.row));
+      const last = cellKey(Math.max(bottom.col, target.col), Math.max(bottom.row, target.row));
+      dimension.setAttribute('ref', first === last ? first : first + ':' + last);
+    }
+    cell = make(row, 'c');
+    cell.setAttribute('r', target.key);
+    row.insertBefore(cell, rowCells.find((item) => address(item.getAttribute('r')).col > target.col) ?? null);
+  }
+  for (const local of ['v', 'is']) {
+    const previous = child(cell, local);
+    if (previous) cell.removeChild(previous);
+  }
+  cell.removeAttribute('t');
+  if (edit.value === null) return;
+  if (typeof edit.value === 'string') {
+    if (edit.value.length > 32767) throw new Error('Excel 单元格文本超过长度上限。');
+    cell.setAttribute('t', 'inlineStr');
+    const inline = make(cell, 'is');
+    const value = make(inline, 't');
+    inline.appendChild(value);
+    cell.appendChild(inline);
+    value.setAttributeNS(XML_SPACE, 'xml:space', 'preserve');
+    value.textContent = edit.value;
+  } else {
+    if (typeof edit.value === 'boolean') cell.setAttribute('t', 'b');
+    cell.appendChild(make(cell, 'v')).textContent = typeof edit.value === 'boolean' ? String(Number(edit.value)) : String(edit.value);
+  }
+}
+
+function replaceParagraph(node: Element, edit: TextEdit) {
+  const runs = paragraphText(node);
+  const entire = runs.map((run) => run.textContent ?? '').join('');
+  const start = entire.indexOf(edit.from);
+  if (start < 0 || entire.indexOf(edit.from, start + 1) >= 0) throw new Error('指定段落没有唯一匹配文字。');
+  const end = start + edit.from.length;
+  let offset = 0;
+  let inserted = false;
+  for (const part of runs) {
+    const text = part.textContent ?? '';
+    const left = Math.max(0, start - offset);
+    const right = Math.min(text.length, end - offset);
+    if (right > left) {
+      const replacement = inserted ? '' : edit.to;
+      part.textContent = text.slice(0, left) + replacement + text.slice(right);
+      part.setAttributeNS(XML_SPACE, 'xml:space', 'preserve');
+      inserted = true;
+    }
+    offset += text.length;
+  }
+}
+
+export async function patchOfficeFile(input: string, output: string, rawEdits: unknown, signal?: AbortSignal) {
+  if (officeFormat(input) !== officeFormat(output)) throw new Error('输出须与原文件格式一致。');
+  if (!Array.isArray(rawEdits) || !rawEdits.length || rawEdits.length > 100) throw new Error('需要 1 至 100 个编辑操作。');
+  const { format, zip, doc, main, members } = await openPackage(input);
+  const changed = new Map<string, Document>();
+  const load = async (part: string, root: string) => {
+    let current = changed.get(part);
+    if (!current) { current = await readXml(zip, part, root); changed.set(part, current); }
+    return current;
+  };
+  if (format === 'xlsx') {
+    const shared = await readStrings(zip);
+    for (const operation of rawEdits as OfficeEdit[]) {
+      signal?.throwIfAborted();
+      if (!operation || typeof operation !== 'object' || !('cell' in operation) || !['string', 'boolean', 'number'].includes(typeof operation.value) && operation.value !== null ||
+        (typeof operation.value === 'number' && !Number.isFinite(operation.value))) throw new Error('工作表编辑需要指定工作表、单元格和值。');
+      const part = members.find((member) => member.name === operation.sheet);
+      if (!part) throw new Error('编辑所指定的工作表不存在。');
+      setCell(await load(part.file, 'worksheet'), operation, shared);
+    }
+    const root = doc.documentElement!;
+    let calc = child(root, 'calcPr');
+    if (!calc) {
+      const later = ['oleSize', 'customWorkbookViews', 'pivotCaches', 'smartTagPr', 'smartTagTypes',
+        'webPublishing', 'fileRecoveryPr', 'webPublishObjects', 'extLst'];
+      calc = make(root, 'calcPr');
+      root.insertBefore(calc, Array.from(root.childNodes).find((node) =>
+        node.nodeType === 1 && later.includes((node as Element).localName || '')) ?? null);
+    }
+    calc.setAttribute('calcMode', 'auto');
+    calc.setAttribute('fullCalcOnLoad', '1');
+    changed.set(main, doc);
+    for (const member of members) {
+      const current = changed.get(member.file) ?? await readXml(zip, member.file, 'worksheet');
+      for (const cell of nodes(current, 'c')) {
+        const cache = child(cell, 'v');
+        if (child(cell, 'f') && cache) {
+          cell.removeChild(cache);
+          changed.set(member.file, current);
+        }
+      }
+    }
+  } else {
+    for (const operation of rawEdits as OfficeEdit[]) {
+      signal?.throwIfAborted();
+      if (!operation || typeof operation !== 'object' || !('paragraph' in operation) || !Number.isInteger(operation.paragraph) ||
+        typeof operation.from !== 'string' || !operation.from || typeof operation.to !== 'string') throw new Error('文档编辑需要指定段落、原文字和替换文字。');
+      const member = format === 'pptx' ? members[(operation.slide ?? 0) - 1] : undefined;
+      if (format === 'pptx' && !member) throw new Error('编辑页码超出范围。');
+      const current = member ? await load(member.file, 'sld') : doc;
+      const node = paragraphs(current, format)[operation.paragraph - 1];
+      if (!node) throw new Error('段落编号超出范围。');
+      replaceParagraph(node, operation);
+      if (!member) changed.set(main, doc);
+    }
+  }
+  for (const [part, xml] of changed) zip.file(part, serialize.serializeToString(xml));
+  signal?.throwIfAborted();
+  await mkdir(path.dirname(output), { recursive: true });
+  const staged = path.join(path.dirname(output), `.petpilot-${randomUUID()}${path.extname(output)}`);
+  try {
+    await writeFile(staged, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), { flag: 'wx' });
+    await validateOfficeFile(staged);
+    signal?.throwIfAborted();
+    await link(staged, output);
+  } finally {
+    await rm(staged, { force: true }).catch(() => {});
+  }
+  return { format, filePath: output, edits: rawEdits.length };
+}

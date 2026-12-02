@@ -149,6 +149,9 @@ export interface ChatMessage {
   durationMs?: number;
   failed?: boolean;
   runStatus?: 'running' | 'answered' | 'awaiting_user' | 'completed' | 'needs_verification' | 'partially_completed' | 'failed' | 'stopped';
+  taskOriginId?: string;
+  assistedExecution?: boolean;
+  wrongAction?: boolean;
   executionMode?: ExecutionMode;
   toolCalls?: ToolCallEntry[];
 }
@@ -174,7 +177,9 @@ export type TaskCheck =
   | BrowserCheck
   | DesktopCheck
   | { type: 'browser_download'; downloadId: string }
-  | { type: 'file_output'; path: string; baseline: string | null };
+  | { type: 'file_output'; path: string; baseline: string | null }
+  | { type: 'office_content'; path: string; sheet?: string; cell?: string; slide?: number; paragraph?: number;
+      expected?: string | number | boolean | null; formula?: string };
 
 export interface TaskCheckpoint {
   userMessageId: string;

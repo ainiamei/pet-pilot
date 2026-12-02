@@ -1,25 +1,29 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { createServer } = require('node:http');
-const { createRequire } = require('node:module');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const { pathToFileURL } = require('node:url');
 const { setTimeout: wait } = require('node:timers/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { app, BrowserWindow } = require('electron');
 const { buildSync } = require('esbuild');
-const JSZip = createRequire(require.resolve('pptxgenjs'))('jszip');
+const JSZip = require('jszip');
+const { createOfficeFixtures } = require('./office-fixtures.cjs');
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-computer-test-'));
 const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
 buildSync({
   stdin: {
-    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter';",
+    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { configureTaskChecks, verifyTaskChecks } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality';",
     resolveDir: root, loader: 'ts'
   },
   outfile: bundle, bundle: true, platform: 'node', external: ['electron'], logLevel: 'silent'
 });
-const { AgentOrchestrator, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument } = require(bundle);
+const { AgentOrchestrator, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
+  configureTaskChecks, verifyTaskChecks, WorkflowRuntime, summarizeExecution } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -37,8 +41,10 @@ function orchestrate(browser, rounds, options = {}) {
   const phases = [];
   const dependencies = {
     store: {
-      getSettings: () => ({ ai: { provider: 'mock', mainModel: 'mock', visionModel: 'mock-vision' }, workspaceDir: scratch }),
+      getSettings: () => ({ ai: { provider: 'mock', mainModel: 'mock', visionModel: 'mock-vision', ...options.ai }, workspaceDir: scratch }),
       getSession: () => session,
+      getSessions: () => [session],
+      getWorkflowFile: () => options.workflowFile || path.join(scratch, 'workflows-fixture.json'),
       upsertSession: () => {},
       createFileSnapshot: () => ({ existedBefore: false })
     },
@@ -478,6 +484,267 @@ test('7. handoff, browser download and local processing complete as one verified
   assert.equal(browser.listDownloads().filter((item) => !priorDownloads.has(item.id)).length, 1);
 });
 
+let fixtures;
+const officeFixtures = () => fixtures ??= createOfficeFixtures(path.join(scratch, 'samples'));
+const readZip = async (file, part) => (await JSZip.loadAsync(fs.readFileSync(file))).file(part).async('string');
+
+test('8. Excel edit preserves styles, both formulas and the source workbook', async () => {
+  const { xlsx } = await officeFixtures();
+  const original = fs.readFileSync(xlsx);
+  const output = path.join(scratch, 'edited-catalog.xlsx');
+  const sheet = await inspectOfficeFile(xlsx, { sheet: 'Inventory', range: 'B2:C2' });
+  assert.equal(sheet.cells[0].value, 7);
+  await patchOfficeFile(xlsx, output, [{ sheet: 'Inventory', cell: 'B2', expected: 7, value: 12 }]);
+  assert.deepEqual(fs.readFileSync(xlsx), original);
+  assert.equal(await readZip(output, 'xl/styles.xml'), await readZip(xlsx, 'xl/styles.xml'));
+  assert.match(await readZip(output, 'xl/worksheets/sheet1.xml'), /r="B2" s="1"/);
+  const local = await inspectOfficeFile(output, { sheet: 'Inventory', range: 'B2:C2' });
+  assert.deepEqual(local.cells.map((cell) => [cell.value, cell.formula, cell.requiresRecalculation]), [[12, undefined, false], [null, 'B2*3', true]]);
+  const linked = await inspectOfficeFile(output, { sheet: 'Regional', range: 'A1' });
+  assert.equal(linked.cells[0].formula, 'Inventory!C2');
+  assert.equal(linked.cells[0].requiresRecalculation, true);
+  await assert.rejects(patchOfficeFile(xlsx, output, [{ sheet: 'Inventory', cell: 'B2', value: 99 }]), /EEXIST/);
+  await assert.rejects(patchOfficeFile(xlsx, path.join(scratch, 'no-overwrite.xlsx'),
+    [{ sheet: 'Inventory', cell: 'C2', value: 99 }]), /公式/);
+});
+
+test('8. Word split runs and PowerPoint template edits preserve layout and other parts', async () => {
+  const { docx, pptx } = await officeFixtures();
+  const editedWord = path.join(scratch, 'meeting-v2.docx');
+  const editedDeck = path.join(scratch, 'briefing-v2.pptx');
+  await patchOfficeFile(docx, editedWord, [{ paragraph: 1, from: 'Next review', to: 'Final review' },
+    { paragraph: 2, from: 'Team A', to: 'Team B' }]);
+  const word = await inspectOfficeFile(editedWord);
+  assert.deepEqual(word.paragraphs.map((p) => p.text), ['Final review', 'Team B']);
+  assert.match(await readZip(editedWord, 'word/document.xml'), /<w:b\/>/);
+  assert.match(await readZip(editedWord, 'word/document.xml'), /<w:tbl>/);
+  await patchOfficeFile(pptx, editedDeck, [{ slide: 1, paragraph: 1, from: '{{capacity}}', to: '12' }]);
+  const firstSlide = await inspectOfficeFile(editedDeck, { slide: 1 });
+  assert.equal(firstSlide.paragraphs[0].text, 'Planned capacity: 12');
+  for (const part of ['ppt/slides/slide2.xml', 'ppt/slideMasters/slideMaster1.xml', 'ppt/notesSlides/notesSlide1.xml']) {
+    assert.equal(await readZip(editedDeck, part), await readZip(pptx, part));
+  }
+});
+
+test('9. result acceptance rejects disguised Office, wrong windows and stale formulas', async ({ browser }) => {
+  const fake = path.join(scratch, 'fake.pptx');
+  const { xlsx } = await officeFixtures();
+  const output = path.join(scratch, 'for-verification.xlsx');
+  const checks = await configureTaskChecks([
+    { type: 'file_output', path: fake },
+    { type: 'window_title', app: 'Target App', expected: 'Expected title' },
+    { type: 'file_output', path: output },
+    { type: 'office_content', path: output, sheet: 'Inventory', cell: 'B2', expected: 9 },
+    { type: 'office_content', path: output, sheet: 'Inventory', cell: 'C2', formula: 'B2*3' },
+    { type: 'office_content', path: output, sheet: 'Inventory', cell: 'C2', expected: 21 }
+  ], scratch);
+  fs.writeFileSync(fake, 'this is not an Office document');
+  await patchOfficeFile(xlsx, output, [{ sheet: 'Inventory', cell: 'B2', value: 9 }]);
+  const wrong = { observeDesktopContext: async () => ({ trusted: true, appName: 'Wrong App', windowTitle: 'Expected title' }),
+    listRunningApps: async () => ['Expected title'] };
+  assert.deepEqual(await verifyTaskChecks(checks, browser, wrong), [false, false, true, true, true, false]);
+  const correct = { observeDesktopContext: async () => ({ trusted: true, appName: 'Target App', windowTitle: 'Expected title' }) };
+  assert.deepEqual(await verifyTaskChecks(checks.slice(1, 2), browser, correct), [true]);
+});
+
+test('9. Office editing is available through the regular assistant tool and verifies output', async ({ browser }) => {
+  const { docx } = await officeFixtures();
+  const model = orchestrate(browser, [[['office_file', {
+    action: 'patch', path: docx, outputPath: 'regular-tool.docx', edits: [{ paragraph: 2, from: 'Team A', to: 'Team C' }]
+  }]], '文档已更新']);
+  assert.equal(status(await model.run('auto')), 'completed');
+  const result = await inspectOfficeFile(path.join(scratch, 'regular-tool.docx'));
+  assert.equal(result.paragraphs[1].text, 'Team C');
+});
+
+test('10. workflow combines user parameters, one tool result and a condition in normal agent execution', async ({ browser }) => {
+  const { xlsx, pptx } = await officeFixtures();
+  const definition = { id: 'capacity-from-source', title: '绑定来源数值', inputs: ['source', 'deck', 'output', 'apply'], steps: [
+    { id: 'values', tool: 'office_file', args: { action: 'inspect', path: { $input: 'source' }, sheet: 'Inventory', range: 'B2' } },
+    { id: 'local-copy', tool: 'office_file',
+      when: { value: { $input: 'apply' }, equals: true },
+      args: { action: 'patch', path: { $input: 'deck' }, outputPath: { $input: 'output' },
+        edits: [{ slide: 1, paragraph: 1, from: '{{capacity}}', to: { $text: [{ $step: 'values', path: ['cells', 0, 'value'] }] } }] },
+      checks: [{ type: 'file_output', path: { $input: 'output' } },
+        { type: 'office_content', path: { $input: 'output' }, slide: 1, paragraph: 1, expected: { $text: ['Planned capacity: ', { $step: 'values', path: ['cells', 0, 'value'] }] } }] }
+  ] };
+  const inputs = { source: xlsx, deck: pptx, output: path.join(scratch, 'generic-flow.pptx'), apply: true };
+  const first = orchestrate(browser, [[['workflow_ops', { action: 'define', definition }]],
+    [['workflow_ops', { action: 'run', workflowId: definition.id, inputs }]], '完成']);
+  const result = await first.run('auto');
+  assert.equal(status(result), 'completed', result.messages.at(-1).content);
+  const before = fs.statSync(inputs.output).mtimeMs;
+  const retry = orchestrate(browser, [[['workflow_ops', { action: 'run', workflowId: definition.id, inputs }]], '完成']);
+  assert.equal(status(await retry.run('auto')), 'completed');
+  assert.equal(fs.statSync(inputs.output).mtimeMs, before);
+});
+
+test('10. persisted workflow resumes only retryable reads and refuses an altered prior artifact', async ({ browser }) => {
+  const store = path.join(scratch, 'runtime-resume.json');
+  const output = path.join(scratch, 'committed.txt');
+  const definitions = { id: 'arbitrary-steps', title: '任意步骤', inputs: ['name'],
+    steps: [
+      { id: 'prepare', tool: 'write_file', args: { path: { $input: 'name' } }, checks: [{ type: 'file_output', path: { $input: 'name' } }] },
+      { id: 'review', tool: 'read_file', args: { path: { $step: 'prepare', path: ['filePath'] } } }
+    ] };
+  let firstRead = true;
+  let writes = 0;
+  const execution = { cwd: scratch, tools: new Set(['read_file', 'write_file']), signal: new AbortController().signal,
+    verify: (checks) => verifyTaskChecks(checks, browser),
+    call: async (tool, args) => {
+      if (tool === 'write_file') { writes++; fs.writeFileSync(args.path, 'completed'); return { text: 'saved', data: { filePath: args.path } }; }
+      if (firstRead) { firstRead = false; throw new Error('Temporary fixture interruption'); }
+      return { text: fs.readFileSync(args.path, 'utf8') };
+    } };
+  const before = new WorkflowRuntime(store);
+  before.define(definitions);
+  const first = await before.run(definitions.id, { name: output }, undefined, execution);
+  assert.equal(first.state, 'blocked');
+  const reload = new WorkflowRuntime(store);
+  const second = await reload.run(definitions.id, { name: output }, undefined, execution);
+  assert.equal(second.state, 'completed');
+  assert.equal(second.id, first.id);
+  assert.equal(writes, 1);
+  fs.writeFileSync(output, 'different content');
+  assert.equal((await reload.run(definitions.id, { name: output }, undefined, execution)).state, 'blocked');
+  assert.equal(writes, 1);
+});
+
+test('11. approval shows live account and recipient, then refuses a changed destination', async ({ browser, origin }) => {
+  const url = origin + '/approval';
+  const snap = await browser.navigate(url);
+  const args = { action: 'click_ref', ref: findRef(snap, 'Send draft fixture'), accountRef: findRef(snap, 'Account North'),
+    recipientRef: findRef(snap, 'Recipient Green'), intent: 'send' };
+  let pending;
+  const run = orchestrate(browser, [[['browser_control', args]], (messages) => {
+    assert.match(messages.at(-1).content, /对象或附件已变化/);
+    return '目标发生变化';
+  }], { ai: { requireApprovalForSensitive: true }, onPresenceChange: (event) => { if (event.pendingApproval) pending = event.pendingApproval; } });
+  const completion = run.run();
+  await until(() => pending, 'Approval never requested');
+  assert.match(pending.detail, /Account North/);
+  assert.match(pending.detail, /Recipient Green/);
+  assert.match(pending.detail, /\/fixture-send/);
+  const page = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  await page.executeJavaScript('document.querySelector("#recipient").textContent="Recipient Blue"');
+  run.orchestrator.resolveApproval(pending.id, true);
+  assert.equal(status(await completion), 'needs_verification');
+  assert.equal(await page.executeJavaScript('window.sends'), 0);
+});
+
+test('11. an unchanged approved submit reaches the intended page exactly once', async ({ browser, origin }) => {
+  const url = origin + '/approval';
+  const snap = await browser.navigate(url);
+  const run = orchestrate(browser, [checks({ type: 'page_text', url, expected: 'Fixture sent' }),
+    [['browser_control', { action: 'click_ref', ref: findRef(snap, 'Send draft fixture') }]], '已提交'],
+    { ai: { requireApprovalForSensitive: true }, onPresenceChange: (event) => {
+      if (event.pendingApproval) run.orchestrator.resolveApproval(event.pendingApproval.id, true);
+    } });
+  assert.equal(status(await run.run()), 'completed');
+  const page = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  assert.equal(await page.executeJavaScript('window.sends'), 1);
+});
+
+test('11. approval binds the on-disk attachment version before upload', async ({ browser, origin }) => {
+  const url = origin + '/upload-for-review';
+  const snap = await browser.navigate(url);
+  const input = path.join(scratch, 'approved-draft.txt');
+  fs.writeFileSync(input, 'first');
+  const args = { action: 'upload_files', ref: findRef(snap, 'Attachment to approve'), files: [input] };
+  let pending;
+  const run = orchestrate(browser, [[['browser_control', args]], (messages) => {
+    assert.match(messages.at(-1).content, /附件已变化/);
+    return '文件版本已变化';
+  }], { ai: { requireApprovalForSensitive: true }, onPresenceChange: (event) => { if (event.pendingApproval) pending = event.pendingApproval; } });
+  const completion = run.run();
+  await until(() => pending, 'Upload approval never requested');
+  assert.match(pending.detail, /approved-draft.txt/);
+  assert.match(pending.detail, /5 字节/);
+  fs.writeFileSync(input, 'other');
+  const changed = new Date(Date.now() + 10000);
+  fs.utimesSync(input, changed, changed);
+  run.orchestrator.resolveApproval(pending.id, true);
+  assert.equal(status(await completion), 'needs_verification');
+  const page = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === url).webContents;
+  assert.equal(await page.executeJavaScript('document.querySelector("input").files.length'), 0);
+});
+
+test('10. a non-Office workflow binds live browser controls and files without a preset', async ({ browser, origin }) => {
+  const input = { page: origin + '/generic-action', button: 'Run sample', output: path.join(scratch, 'generic-browser.txt') };
+  const definition = { id: 'browser-and-local', title: '读取网页结果', inputs: Object.keys(input), steps: [
+    { id: 'visit', tool: 'browser_control', args: { action: 'navigate', url: { $input: 'page' } } },
+    { id: 'lookup', tool: 'browser_control', args: { action: 'resolve_ref', label: { $input: 'button' } } },
+    { id: 'observe', tool: 'browser_control', args: { action: 'click_ref', ref: { $step: 'lookup', path: ['ref'] } },
+      checks: [{ type: 'page_text', url: { $input: 'page' }, expected: 'Fixture operation confirmed' }] },
+    { id: 'record', tool: 'write_file', args: { path: { $input: 'output' }, content: 'Confirmed' },
+      checks: [{ type: 'file_output', path: { $input: 'output' } }] }
+  ] };
+  const run = orchestrate(browser, [[['workflow_ops', { action: 'define', definition }]], [['workflow_ops', {
+    action: 'run', workflowId: definition.id, inputs: input
+  }]], '完成']);
+  assert.equal(status(await run.run()), 'completed');
+  const view = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL() === input.page).webContents;
+  assert.equal(await view.executeJavaScript('window.calls'), 1);
+  assert.equal(fs.readFileSync(input.output, 'utf8'), 'Confirmed');
+});
+
+test('12. execution report deduplicates resumed turns and separates assisted work and reported mistakes', async () => {
+  const task = (id, role, extra) => ({ id, role, content: id, createdAt: 100, ...extra });
+  const toolCalls = [{ name: 'read_file' }];
+  const records = [{ id: 'first', messages: [
+    task('u1', 'user', { executionMode: 'computer_use' }),
+    task('a1', 'assistant', { runStatus: 'awaiting_user', wrongAction: true, toolCalls }),
+    task('u2', 'user', { executionMode: 'computer_use' }),
+    task('a2', 'assistant', { runStatus: 'completed', taskOriginId: 'u1', toolCalls }),
+    task('u3', 'user', {}),
+    task('a3', 'assistant', { runStatus: 'completed', toolCalls }),
+    task('u4', 'user', {}),
+    task('a4', 'assistant', { runStatus: 'failed', toolCalls }),
+    task('u5', 'user', {}),
+    task('a5', 'assistant', { runStatus: 'answered' })
+  ] }];
+  assert.deepEqual(summarizeExecution(records, 0), {
+    attempts: 3, autonomousCompleted: 1, assistedCompleted: 1, awaitingUser: 0, incomplete: 1, reportedWrongActions: 1
+  });
+  assert.equal(summarizeExecution(records, 101).attempts, 0);
+});
+
+if (process.env.PETPILOT_OFFICE_CLI) {
+  const convert = async (input, format, outputDir) => {
+    fs.mkdirSync(outputDir, { recursive: true });
+    const profile = pathToFileURL(path.join(scratch, 'office-roundtrip-profile')).href;
+    await promisify(execFile)(process.env.PETPILOT_OFFICE_CLI, [
+      '-env:UserInstallation=' + profile, '--headless', '--convert-to', format, '--outdir', outputDir, input
+    ], { timeout: 25000 });
+    return path.join(outputDir, path.basename(input, path.extname(input)) + '.' + format.split(':')[0]);
+  };
+
+  test('13. real Calc reopens the edited Excel file and recalculates linked sheet formulas', async () => {
+    const { xlsx } = await officeFixtures();
+    const edited = path.join(scratch, 'calc-reopen.xlsx');
+    await patchOfficeFile(xlsx, edited, [{ sheet: 'Inventory', cell: 'B2', value: 14 },
+      { sheet: 'Inventory', cell: 'D4', value: 'new field' }]);
+    const readable = await convert(edited, 'xlsx', path.join(scratch, 'actual-calc'));
+    assert.equal((await inspectOfficeFile(readable, { sheet: 'Inventory', range: 'C2' })).cells[0].value, 42);
+    assert.equal((await inspectOfficeFile(readable, { sheet: 'Regional', range: 'A1' })).cells[0].value, 42);
+    assert.equal((await inspectOfficeFile(readable, { sheet: 'Inventory', range: 'D4' })).cells[0].value, 'new field');
+  });
+
+  test('13. real Writer and Impress open edited files and export PDF', async () => {
+    const { docx, pptx } = await officeFixtures();
+    const doc = path.join(scratch, 'writer-reopen.docx');
+    const ppt = path.join(scratch, 'impress-reopen.pptx');
+    await patchOfficeFile(docx, doc, [{ paragraph: 1, from: 'review', to: 'briefing' }]);
+    await patchOfficeFile(pptx, ppt, [{ slide: 1, paragraph: 1, from: '{{capacity}}', to: '14' }]);
+    for (const input of [doc, ppt]) {
+      const pdf = await convert(input, 'pdf', path.join(scratch, 'real-document-reader'));
+      const bytes = fs.readFileSync(pdf);
+      assert.equal(bytes.subarray(0, 5).toString(), '%PDF-');
+      assert.ok(bytes.length > 1000);
+    }
+  });
+}
+
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html; charset=utf-8');
   if (request.url === '/form') {
@@ -520,6 +787,18 @@ const server = createServer((request, response) => {
     response.end(body);
     return;
   }
+  if (request.url === '/approval') {
+    response.end('<button id="account" type="button">Account North</button><button id="recipient" type="button">Recipient Green</button><form method="post" action="/fixture-send"><button type="submit">Send draft fixture</button></form><p id="state">Ready</p><script>window.sends=0; document.querySelector("form").onsubmit=e=>{e.preventDefault();window.sends++;state.textContent="Fixture sent";}</script>');
+    return;
+  }
+  if (request.url === '/generic-action') {
+    response.end('<button onclick="window.calls++;document.querySelector(\'#state\').textContent=\'Fixture operation confirmed\'">Run sample</button><p id="state">Ready</p><script>window.calls=0</script>');
+    return;
+  }
+  if (request.url === '/upload-for-review') {
+    response.end('<form method="post" action="/fixture-files"><input type="file" aria-label="Attachment to approve"></form>');
+    return;
+  }
   response.end('<p>Fixture</p>');
 });
 
@@ -528,11 +807,23 @@ server.listen(0, '127.0.0.1', async () => {
     await app.whenReady();
     const origin = 'http://127.0.0.1:' + server.address().port;
     const browser = new SemanticBrowserEngine();
-    const stages = process.argv.filter((arg) => /^[1-7]$/.test(arg));
+    const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-3])$/.test(arg));
+    const measurements = [];
     for (const { name, run } of cases) {
-      if (stages.length && !stages.includes(name[0])) continue;
-      await run({ browser, origin });
-      console.log('PASS ' + name);
+      if (stages.length && !stages.includes(name.split('.')[0])) continue;
+      const started = Date.now();
+      try {
+        await run({ browser, origin });
+        measurements.push({ task: name, result: 'pass', durationMs: Date.now() - started });
+        console.log('PASS ' + name);
+      } catch (error) {
+        measurements.push({ task: name, result: 'fail', durationMs: Date.now() - started });
+        console.error('FAIL ' + name, error);
+        process.exitCode = 1;
+      }
+    }
+    if (process.env.PETPILOT_TEST_REPORT) {
+      fs.writeFileSync(process.env.PETPILOT_TEST_REPORT, JSON.stringify(measurements, null, 2));
     }
   } catch (error) {
     console.error(error);

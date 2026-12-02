@@ -705,6 +705,16 @@ function registerIPC(): void {
     }
   });
 
+  ipcMain.handle('pilot:flag-wrong-action', (_e, data: { sessionId: string; messageId: string; wrong: boolean }) => {
+    const session = store.getSession(data?.sessionId);
+    const message = session?.messages.find((item) => item.id === data?.messageId && item.role === 'assistant');
+    if (!session || !message || !message.toolCalls?.length || message.runStatus === 'running') return false;
+    message.wrongAction = data.wrong === true;
+    store.upsertSession(session);
+    broadcastToAll('pilot:session-updated', session);
+    return true;
+  });
+
   ipcMain.handle('pilot:stop-run', () => {
     stopCurrentExecution();
     return true;
