@@ -148,13 +148,14 @@ async function runGestures(front) {
       x: row.x, y: row.y, direction: 'down', targetText: 'Find row twenty' });
     const fixture = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     const dispatched = scrolled.data?.count;
-    const pages = platform === 'win32' ? fixture.scrollPages : dispatched;
+    // WinForms can adjust its offset in partial steps. Measure the target's actual viewport displacement.
+    const pages = platform === 'win32' ? fixture.scrollOffset / fixture.pageHeight : dispatched;
     const evidence = { clicked_menu_once: fixture.menuClicks === 1, target_found: Boolean(scrolled.data?.found),
       reached_after_four_pages: pages === 4, stayed_within_dispatch_limit: dispatched >= 4 && dispatched <= 8 };
     return { caseId: 3, task: '原生菜单悬停连点与滚动寻标', passed: Object.values(evidence).every(Boolean), evidence,
       status: 'evaluated', toolResults: [opened.text.split('\n')[0], scrolled.text.split('\n')[0]],
       scrollPages: pages, scrollDispatches: dispatched,
-      viewportHeight: fixture.pageHeight, scrollOffset: fixture.scrollOffset,
+      viewportHeight: fixture.pageHeight, scrollOffset: fixture.scrollOffset, offsetChanges: fixture.scrollPages,
       observations: observed.filter((row) => !row[0] || !row[1] || !row[2] || row[3]) };
   } finally { driver.observeDesktopContext = observe; }
 }
