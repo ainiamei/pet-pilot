@@ -42,6 +42,7 @@ import { auditOfficeDelivery } from './office/deliveryAudit';
 import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
 import { SelectionCompanionManager } from './companion/selectionToolbar';
 import { CustomPets, PET_IMAGE_SCHEME } from './companion/customPet';
+import { parsePetMotion } from '../shared/petMotion';
 import { SemanticBrowserEngine } from './drivers/browserEngine';
 import { DemoRecorder } from './drivers/demoRecorder';
 import { OSDriver } from './drivers/osDriver';
@@ -1115,17 +1116,20 @@ function registerIPC(): void {
     return updated;
   });
 
-  ipcMain.handle('pilot:generate-custom-pet', (event, prompt: unknown) => {
+  ipcMain.handle('pilot:generate-custom-pet', (event, prompt: unknown, requestId: unknown) => {
     if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊生成宠物。');
-    return customPets.generate(prompt, store.getSettings().ai);
+    if (typeof requestId !== 'string' || !/^[0-9a-f-]{36}$/.test(requestId)) throw new Error('生成请求无效。');
+    return customPets.generate(prompt, store.getSettings().ai, requestId, (progress) => {
+      if (!event.sender.isDestroyed()) event.sender.send('pilot:custom-pet-progress', progress);
+    });
   });
-  ipcMain.handle('pilot:cancel-custom-pet', (event) => {
-    if (event.sender === workbenchWindow?.webContents) customPets.cancel();
+  ipcMain.handle('pilot:cancel-custom-pet', (event, requestId: unknown) => {
+    if (event.sender === workbenchWindow?.webContents && typeof requestId === 'string') customPets.cancel(requestId);
   });
-  ipcMain.handle('pilot:save-custom-pet', async (event, id: unknown, name: unknown, use: boolean) => {
+  ipcMain.handle('pilot:save-custom-pet', async (event, id: unknown, name: unknown, use: boolean, motion: unknown) => {
     if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊保存宠物。');
     const activate = use === true;
-    const next = await customPets.save(id, name, (character) => {
+    const next = await customPets.save(id, name, motion, (character) => {
       const pet = store.getSettings().pet;
       return store.updateSettings({ pet: {
         ...pet,
@@ -1136,6 +1140,31 @@ function registerIPC(): void {
     if (activate) syncPetVisibility(true);
     broadcastToAll('pilot:settings-updated', next);
     return next;
+  });
+
+  const animationCharacter = (id: unknown) => {
+    const character = store.getSettings().pet.customCharacters.find((entry) => entry.id === id);
+    if (!character || character.cutout !== true || typeof character.spriteUrl !== 'string' ||
+        !character.spriteUrl.startsWith(`${PET_IMAGE_SCHEME}://sprite/`)) throw new Error('没有找到可编辑的宠物。');
+    return character;
+  };
+  ipcMain.handle('pilot:edit-saved-pet-motion', (event, id: unknown) => {
+    if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊编辑宠物。');
+    return customPets.editMotion(animationCharacter(id));
+  });
+  ipcMain.handle('pilot:update-saved-pet-motion', (event, id: unknown, rawMotion: unknown) => {
+    if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊编辑宠物。');
+    const original = animationCharacter(id);
+    const pet = store.getSettings().pet;
+    const motion = parsePetMotion(rawMotion);
+    const next = store.updateSettings({ pet: { ...pet, customCharacters: pet.customCharacters.map((entry) =>
+      entry === original ? { ...entry, motion } : entry) } });
+    broadcastToAll('pilot:settings-updated', next);
+    return next;
+  });
+  ipcMain.handle('pilot:pet-motion-image', (event, id: unknown) => {
+    if (event.sender !== petWindow?.webContents) throw new Error('请在桌面宠物窗口读取动画。');
+    return customPets.loadMotionImage(animationCharacter(id));
   });
 
   ipcMain.handle('pilot:remove-saved-pet-background', async (event, id: string) => {

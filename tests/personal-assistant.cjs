@@ -35,6 +35,7 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { CanvasStore } from './src/main/store/canvasStore'",
   "export { DemoRecorder } from './src/main/drivers/demoRecorder'",
   "export { cutOutPet } from './src/main/companion/petCutout'",
+  "export { trackDiffusionSampling } from './src/main/models/diffusionProgress'",
   "export { offlineBrowserField, readLabelledPageValue } from './src/main/agent/offlineBrowserField'",
   "export { parameterizeMacro } from './src/main/drivers/macroParameters'"
 ].join(';') }, outfile: bundle, platform: 'node', bundle: true, external: ['electron', 'typescript', '@larksuiteoapi/node-sdk', '@wecom/aibot-node-sdk'], logLevel: 'silent' });
@@ -47,7 +48,7 @@ const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPri
   AppStore, AppUpdaterManager, collectHarnessEvidence, learnHarness, HarnessMemory, extractPathMemory, extractModelMemories, containsMemorySecret,
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
   MailConnector, readIcsEvents, WinAgendaConnector, inspectOfficeFile, CanvasStore, DemoRecorder, parameterizeMacro, cutOutPet,
-  offlineBrowserField, readLabelledPageValue } = require(bundle);
+  offlineBrowserField, readLabelledPageValue, trackDiffusionSampling } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -940,6 +941,103 @@ function testPetCutouts() {
     'a blank render is rejected');
 }
 
+function testPetSamplingProgress() {
+  const samples = [];
+  const reader = trackDiffusionSampling(14, (sample) => samples.push(sample));
+  const stdout = reader();
+  const stderr = reader();
+  stdout('  |############| 14/14 - 1MB/s\r');
+  stdout('  |=>       | 1/1');
+  stdout('4 - 5.2s/it\r  |===>     | 3/14 - 2.4s/it\u001b[K\n');
+  stderr('  |===>     | 3/14 - 2.4s/it\r  |==========| 14/14 - 2.6it/s');
+  stderr('\n');
+  assert.deepEqual(samples, [{ step: 1, total: 14 }, { step: 3, total: 14 }, { step: 14, total: 14 }]);
+}
+
+async function testPetPartMotion() {
+  const script = buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', contents: `
+    import { PetMotionPlayer } from './src/renderer/shared/petMotionPlayer';
+    import { parsePetMotion } from './src/shared/petMotion';
+    globalThis.motionFixture = { PetMotionPlayer, parsePetMotion };
+  ` }, platform: 'browser', bundle: true, write: false }).outputFiles[0].text;
+  const window = new BrowserWindow({ show: false });
+  try {
+    await window.loadURL('about:blank');
+    await window.webContents.executeJavaScript(script);
+    const result = await window.webContents.executeJavaScript(`(async () => {
+      const { PetMotionPlayer, parsePetMotion } = globalThis.motionFixture;
+      const source = document.createElement('canvas');
+      source.width = source.height = 120;
+      const ctx = source.getContext('2d');
+      ctx.fillStyle = '#ebad81';
+      ctx.fillRect(20, 14, 74, 87);
+      ctx.fillStyle = '#3c2034';
+      ctx.beginPath();
+      ctx.ellipse(45, 42, 7, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#398453';
+      ctx.fillRect(95, 30, 16, 65);
+      ctx.fillStyle = '#376384';
+      ctx.fillRect(48, 92, 20, 27);
+      const image = new Image();
+      image.src = source.toDataURL();
+      await image.decode();
+      const boxes = {
+        eye: [305, 255, 445, 445], tail: [760, 230, 970, 815],
+        leaf: [760, 230, 970, 815], arm: [760, 230, 970, 815], leg: [360, 720, 610, 1000]
+      };
+      const measure = (kind, pose) => {
+        const player = new PetMotionPlayer(image, [{ kind, box: boxes[kind] }]);
+        const probe = player.canvas.getContext('2d');
+        const at = (pose) => {
+          player.render(pose);
+          return probe.getImageData(0, 0, 120, 120).data;
+        };
+        const still = at({ time: 0, reducedMotion: true });
+        const moving = at({ time: 1.15, ...pose });
+        let pixels = 0;
+        let changedOutside = 0;
+        let darkBefore = 0;
+        let darkAfter = 0;
+        for (let y = 0; y < 120; y++) {
+          for (let x = 0; x < 120; x++) {
+            const p = (x + y * 120) * 4;
+            if (x >= 33 && x < 58 && y >= 27 && y < 56) {
+              if (still[p] < 95 && still[p + 3] > 220) darkBefore++;
+              if (moving[p] < 95 && moving[p + 3] > 220) darkAfter++;
+            }
+            if (Math.max(...[0, 1, 2, 3].map((channel) => Math.abs(still[p + channel] - moving[p + channel]))) > 12) {
+              pixels++;
+              if (x < 13 || y < 10) changedOutside++;
+            }
+          }
+        }
+        return { pixels, changedOutside, darkBefore, darkAfter, transparentCorner: moving[3] === 0 };
+      };
+      return {
+        eye: measure('eye', { blinkDuration: 0.07 }),
+        tail: measure('tail', { motion: 'idle' }),
+        leaf: measure('leaf', { motion: 'idle' }),
+        arm: measure('arm', { motion: 'idle', rightPawTap: 1 }),
+        leg: measure('leg', { motion: 'walk', walkPhase: 1.5 }),
+        reduced: measure('tail', { reducedMotion: true }),
+        validated: parsePetMotion([{ kind: 'eye', box: boxes.eye }, { kind: 'eye', box: boxes.eye },
+          { kind: 'fake', box: boxes.tail }, { kind: 'leg', box: [1, 2, 3, 4] }]).length === 1
+      };
+    })()`);
+    assert.ok(result.validated);
+    assert.equal(result.reduced.pixels, 0);
+    assert.ok(result.eye.darkAfter < result.eye.darkBefore * 0.65, 'the eye actually closes');
+    for (const part of ['eye', 'tail', 'leaf', 'arm', 'leg']) {
+      assert.ok(result[part].pixels > 10, part + ' moves independently');
+      assert.equal(result[part].changedOutside, 0);
+      assert.equal(result[part].transparentCorner, true);
+    }
+  } finally {
+    window.destroy();
+  }
+}
+
 function testOfflineBrowserRead() {
   const url = 'https://example.invalid/orders/123';
   const sample = `请使用 browser_control 的 navigate 打开 ${url}，读取页面上显示的 Reference number，仅返回该编号。只访问这一网址。`;
@@ -957,7 +1055,7 @@ app.whenReady().then(async () => {
   try {
     for (const [name, run] of Object.entries({ remote: testRemote, telegram: testTelegramTransport, profiles: testProfiles,
       research: testResearch, privateResearch: testPrivateResearch, symbols: testSymbols, morning: testMorning,
-      mailAndWindowsAgenda: testMailAndWindowsAgenda, appearance: testAppearance, petCutouts: testPetCutouts,
+      mailAndWindowsAgenda: testMailAndWindowsAgenda, appearance: testAppearance, petCutouts: testPetCutouts, petPartMotion: testPetPartMotion, petSampling: testPetSamplingProgress,
       offlineBrowserRead: testOfflineBrowserRead,
       grounderSettings: testGrounderSettings, updater: testUpdater,
       durableTasks: testDurableTasks, taskLanes: testTaskLanes, taskSessionRetention: testTaskSessionRetention,

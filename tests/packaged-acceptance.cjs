@@ -237,8 +237,16 @@ async function verifyCustomPet(fixture, workbench, restart) {
   const before = fixture.counts().apiRequests;
   const priorCharacterCount = (await setting()).customCharacters.length;
   const name = '橘围巾小猫';
-  await fill('custom-pet-prompt', '一只戴橙色围巾、坐着的白色小猫，卡通风格');
+  await evaluate(`(() => {
+    window.fixturePetProgress = [];
+    window.pilotAPI.onCustomPetProgress((event) => window.fixturePetProgress.push(event));
+  })()`);
+  await fill('custom-pet-prompt', '一只戴橙色围巾的卡通白色小猫，睁着大眼睛，前爪和弯曲的尾巴都清楚可见，全身');
   await click('生成宠物');
+  const elapsedVisible = await poll(() => evaluate(`(() => {
+    const time = document.querySelector('.pet-generation-progress time');
+    return Number(time?.dateTime.slice(2, -1)) >= 1;
+  })()`), 20_000, 'pet_generation_elapsed_missing');
   const preview = await poll(() => evaluate(`(() => {
     const image = document.querySelector('.pet-creator-preview img');
     if (image?.naturalWidth) {
@@ -260,6 +268,13 @@ async function verifyCustomPet(fixture, workbench, restart) {
     return document.querySelector('.pet-creator [role=alert]') ? { valid: false } : null;
   })()`), 620_000, 'offline_pet_preview_timeout');
   if (!preview.valid) return { status: 'offline_pet_preview_invalid', evidence: { validPreview: false } };
+  const progress = await evaluate('window.fixturePetProgress');
+  const phases = [...new Set(progress.map(({ stage }) => stage))];
+  const sampling = progress.flatMap((event) => event.sampling ?? []);
+  const liveStages = elapsedVisible && phases.join(',') === 'preparing,drawing,cutout,motion' &&
+    new Set(progress.map(({ requestId }) => requestId)).size === 1;
+  const realSampling = sampling.length >= 2 && sampling.at(-1).step === sampling.at(-1).total &&
+    sampling.every(({ step }, index) => index === 0 || step > sampling[index - 1].step);
   const previewStaysUnsaved = (await setting()).customCharacters.length === priorCharacterCount;
   await fill('custom-pet-name', name);
   await click('保存并使用');
@@ -272,6 +287,27 @@ async function verifyCustomPet(fixture, workbench, restart) {
     const character = settings.pet.customCharacters.find((item) => item.id === ${JSON.stringify(id)});
     return window.PetCatalog.getSpriteImage(character)?.loaded === true;
   })`), 12_000, 'custom_pet_sprite_not_loaded');
+  // Compare the texture submitted to drawImage, independently of position, jumping, and scaling.
+  const desktopMotion = () => workbench.evaluatePet(`new Promise((resolve) => {
+    const nativeDraw = CanvasRenderingContext2D.prototype.drawImage;
+    let first;
+    const timeout = setTimeout(() => finish(false), 7000);
+    const finish = (changed) => {
+      clearTimeout(timeout);
+      CanvasRenderingContext2D.prototype.drawImage = nativeDraw;
+      resolve(changed);
+    };
+    CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
+      if (this.canvas.id === 'pet-canvas' && source instanceof HTMLCanvasElement) {
+        const pixels = source.getContext('2d').getImageData(0, 0, source.width, source.height).data;
+        if (!first) first = pixels;
+        else if (pixels.some((value, index) => Math.abs(value - first[index]) >= 12)) finish(true);
+      }
+      return nativeDraw.call(this, source, ...args);
+    };
+  })`);
+  const automaticMotion = (await setting()).customCharacters.find((character) => character.id === id)?.motion ?? [];
+  const changedOnDesktop = await desktopMotion();
   await toggle();
   await visibility('hidden');
   workbench = await restart();
@@ -282,7 +318,38 @@ async function verifyCustomPet(fixture, workbench, restart) {
     .some((image) => Boolean(image.naturalWidth))`), 12_000, 'custom_pet_thumbnail_not_loaded');
   await toggle();
   await visibility('visible');
+  const motionAfterRestart = await desktopMotion();
+  // Reopen and save an already-created static cutout using its original image asset.
+  const previouslySaved = reloaded.customCharacters.find((character) => character.id === id);
+  await evaluate(`window.pilotAPI.updateSettings({ pet: { customCharacters: ${JSON.stringify(
+    reloaded.customCharacters.map((character) => {
+      if (character.id !== id) return character;
+      const { motion, ...staticPet } = character;
+      return staticPet;
+    }))} } })`);
+  const edit = await poll(() => evaluate(`(() => {
+    const button = [...document.querySelectorAll('button')].find((item) => item.textContent === '为当前宠物生成动画');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  })()`), 8000, 'saved_pet_motion_upgrade_missing');
+  await poll(() => evaluate(`[...document.querySelectorAll('.pet-saved-motion button')].some((item) =>
+    item.textContent === '保存动画' && !item.disabled)`), 230_000, 'saved_pet_motion_upgrade_timeout');
+  await evaluate(`[...document.querySelectorAll('.pet-saved-motion button')].find((item) =>
+    item.textContent === '保存动画').click()`);
+  const upgraded = await poll(async () => {
+    const updated = (await setting()).customCharacters.find((character) => character.id === id);
+    return Array.isArray(updated?.motion) && updated;
+  }, 8000, 'saved_pet_motion_upgrade_not_saved');
+  await click('生成宠物');
+  await click('取消生成');
+  const cancelledGeneration = await poll(() => evaluate(`document.querySelector('.pet-creator-hint')?.textContent === '已取消生成。'
+    && !document.querySelector('.pet-generation-progress')`), 60_000, 'pet_generation_did_not_cancel');
   return { status: 'offline_pet_verified', evidence: {
+    liveStages, realSampling, cancelledGeneration,
+    animatedAutomatically: automaticMotion.length > 0,
+    changedOnDesktop, motionAfterRestart,
+    upgradedWithoutRedrawing: edit && upgraded.motion.length > 0 && upgraded.spriteUrl === previouslySaved.spriteUrl,
     hidden, validPreview: preview.valid, previewStaysUnsaved, loadedThumbnail,
     restoredCharacter: reloaded.currentCharacter === id && reloaded.customCharacters.length === priorCharacterCount + 1 &&
       reloaded.customCharacters.some((character) => character.id === id && character.cutout === true),
@@ -573,7 +640,7 @@ async function main() {
       workbench = await launchWorkbench(await installBundle(previous, install), scratch);
       await workbench.settings({ provider: 'openai', apiKey: fixture.token, modelMode: 'configured',
         baseUrl: fixture.origin + '/api/v1', mainModel: model });
-      fixture.script([{ text: 'PetPilot release migration fixture' }]);
+      fixture.script([{ text: 'PetPilot 安装升级验收记录' }]);
       previousSession = await workbench.send('你好', 'chat', config.timeoutMs);
       if (previousSession.status !== 'answered') throw new Error('previous_version_did_not_launch');
       await workbench.close();
@@ -585,7 +652,7 @@ async function main() {
       id: previous ? 'clean-install-and-overwrite-upgrade' : 'clean-install',
       route: 'distribution', status: 'installed', outcome: 'verification', assisted: false, tookOver: false,
       falseCompletion: false, duplicateSubmissions: 0, durationMs: Math.round(performance.now() - beforeUpgrade),
-      passed: !previousSession || await workbench.sessionContains(previousSession.sessionId, 'PetPilot release migration fixture')
+      passed: !previousSession || await workbench.sessionContains(previousSession.sessionId, 'PetPilot 安装升级验收记录')
     });
     const readiness = await workbench.modelStatus();
     if (!readiness?.textReady || !readiness?.imageReady) throw new Error('packaged_engines_unavailable');

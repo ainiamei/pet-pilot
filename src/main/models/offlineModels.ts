@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { app, nativeImage, net } from 'electron';
 import type { AIModelConfig } from '../../shared/types';
 import { ModelVersionStore, type ManagedModelKind } from './modelVersionStore';
+import { trackDiffusionSampling, type DiffusionSampling } from './diffusionProgress';
 
 const run = promisify(execFile);
 const textModel = 'Qwen3-4B';
@@ -313,7 +314,7 @@ async function withImageJob<T>(signal: AbortSignal, render: (signal: AbortSignal
 
 async function renderImage(
   executable: string, weight: string, prompt: string, output: string,
-  options: { size: number; steps: number; timeout: number; signal: AbortSignal; negativePrompt?: string }
+  options: { size: number; steps: number; timeout: number; signal: AbortSignal; negativePrompt?: string; onSampling?: (sampling: DiffusionSampling) => void }
 ) {
   const { size, steps, timeout, signal } = options;
   const args = ['-m', weight, '-p', prompt, '-W', String(size), '-H', String(size),
@@ -321,10 +322,19 @@ async function renderImage(
   if (options.negativePrompt) args.push('-n', options.negativePrompt);
   if (bundledCpu) args.push('--backend', 'cpu', '--threads', bundledCpuThreads, '--mmap');
   if (constrainedMac) args.push('--type', 'f16');
-  await run(executable, args, {
+  const drawing = run(executable, args, {
     cwd: path.dirname(executable), windowsHide: true, timeout, signal,
     env: nativeEnv(), maxBuffer: 4 * 1024 * 1024
-  }).catch((error) => {
+  });
+  if (options.onSampling) {
+    const reader = trackDiffusionSampling(steps, options.onSampling);
+    for (const stream of [drawing.child.stdout, drawing.child.stderr]) {
+      const read = reader();
+      stream?.on('data', (chunk) => read(chunk.toString()));
+      stream?.once('end', () => read('\n'));
+    }
+  }
+  await drawing.catch((error) => {
     signal.throwIfAborted();
     throw new Error(error.killed ? '本地绘图引擎超过等待时限。' :
       `本地绘图引擎运行失败（${error.code || '未知错误'}）。请检查可用内存和离线模型文件。`);
@@ -339,7 +349,7 @@ async function renderImage(
 
 export async function generateLocalImage(
   prompt: string, workspace: string, signal: AbortSignal, config: ModelPaths = {},
-  options: { negativePrompt?: string; size?: number; steps?: number } = {}
+  options: { negativePrompt?: string; size?: number; steps?: number; onSampling?: (sampling: DiffusionSampling) => void } = {}
 ): Promise<string> {
   if (!prompt.trim() || prompt.length > 2000) throw new Error('请输入 1 至 2000 字的画面描述。');
   const { diffusion, image } = files(config);
@@ -352,7 +362,7 @@ export async function generateLocalImage(
       const inferenceSize = bundledCpu ? Math.min(384, size) : size;
       await renderImage(diffusion, image, prompt.trim(), output, {
         size: inferenceSize, steps: options.steps ?? (inferenceSize < size ? 12 : 20), timeout: 600000, signal: activeSignal,
-        negativePrompt: options.negativePrompt
+        negativePrompt: options.negativePrompt, onSampling: options.onSampling
       });
       const destination = path.join(workspace, `PetPilot-${randomUUID().slice(0, 12)}.png`);
       if (inferenceSize !== size) {

@@ -1,3 +1,4 @@
+import type { PetMotionPart } from './petMotion';
 export type AgentPhase =
   | 'idle'
   | 'planning'
@@ -444,9 +445,16 @@ export interface PetBehaviorConfig {
   customCharacters: Record<string, unknown>[];
 }
 
+export interface CustomPetProgress {
+  requestId: string;
+  stage: 'preparing' | 'drawing' | 'cutout' | 'motion';
+  sampling?: { step: number; total: number };
+}
+
 export interface CustomPetDraft {
   id: string;
   previewUrl: string;
+  motion: PetMotionPart[];
 }
 
 export interface DeterministicMacroStep {

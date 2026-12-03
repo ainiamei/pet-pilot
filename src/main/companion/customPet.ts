@@ -3,15 +3,24 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { nativeImage, type NativeImage } from 'electron';
-import type { AIModelConfig, CustomPetDraft } from '../../shared/types';
+import type { AIModelConfig, CustomPetDraft, CustomPetProgress } from '../../shared/types';
 import { generateLocalImage } from '../models/offlineModels';
 import type { ModelRouter } from '../agent/modelRouter';
 import { cutOutPet } from './petCutout';
 import { segmentPet } from './petSegmentation';
+import { detectPetMotion } from './petMotionDetection';
+import { parsePetMotion } from '../../shared/petMotion';
 
 export const PET_IMAGE_SCHEME = 'petpilot-pet';
 const validId = /^ai_[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const spriteUrl = (asset: string) => `${PET_IMAGE_SCHEME}://sprite/${asset}.png`;
+const dataUrl = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
+
+function spriteAsset(url: unknown) {
+  if (typeof url !== 'string') return;
+  const asset = /^petpilot-pet:\/\/sprite\/([a-z0-9_-]+)\.png$/.exec(url)?.[1];
+  if (asset && validId.test(asset.replace(/-cutout-[a-f0-9]{8}$/, ''))) return asset;
+}
 
 async function prepareSprite(source: NativeImage, signal?: AbortSignal): Promise<Buffer> {
   if (source.isEmpty()) throw new Error('没有生成可预览的宠物图片。');
@@ -30,20 +39,25 @@ async function prepareSprite(source: NativeImage, signal?: AbortSignal): Promise
 }
 
 export class CustomPets {
-  private controller?: AbortController;
+  private active?: { requestId: string; controller: AbortController };
   private draft?: { id: string; png: Buffer };
 
   constructor(private readonly directory: string, private readonly router: ModelRouter) {}
 
-  async generate(rawPrompt: unknown, config: AIModelConfig): Promise<CustomPetDraft> {
+  async generate(rawPrompt: unknown, config: AIModelConfig, requestId: string,
+    emit: (event: CustomPetProgress) => void): Promise<CustomPetDraft> {
     const prompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
     if (!prompt || prompt.length > 600) throw new Error('请输入 1 至 600 字的宠物描述。');
-    if (this.controller) throw new Error('正在生成宠物，请等待或取消当前生成。');
+    if (this.active) throw new Error('正在生成宠物，请等待或取消当前生成。');
     const controller = new AbortController();
-    this.controller = controller;
+    this.active = { requestId, controller };
     const { signal } = controller;
+    const report = (stage: CustomPetProgress['stage'], sampling?: CustomPetProgress['sampling']) => {
+      if (!signal.aborted) emit({ requestId, stage, sampling });
+    };
     let directory: string | undefined;
     try {
+      report('preparing');
       const visual = /[^\u0000-\u007f]/.test(prompt)
         ? (await this.router.streamChatWithTools({ ...config, modelMode: 'bundled' }, [
           { role: 'system', content: 'Translate the desktop character description into a concise English prompt. Keep the requested person, animal, cartoon character, plant or other subject, and preserve the requested pose, colors, clothing, accessories and art style. Do not describe a background. Output only the English description.' },
@@ -57,34 +71,60 @@ export class CustomPets {
       const backdrop = greenSubject ? 'vivid magenta' : 'vivid green';
       const style = `isolated single complete subject, clean silhouette, entire subject in frame with clear margins, solid flat ${backdrop} background`;
       const negative = 'scenery, textured background, landscape, backdrop gradient, floor, ground shadow, frame, border, panel, text, cropped, close-up, extra subjects';
+      report('drawing');
       const file = await generateLocalImage(`${style}, ${visual}`, directory, signal, config,
-        { negativePrompt: negative, size: 384, steps: 14 });
+        { negativePrompt: negative, size: 384, steps: 14, onSampling: (sampling) => report('drawing', sampling) });
+      report('cutout');
       const png = await prepareSprite(nativeImage.createFromPath(file), signal);
       signal.throwIfAborted();
       const id = `ai_${randomUUID()}`;
+      report('motion');
+      const motion = await detectPetMotion(png, signal);
+      signal.throwIfAborted();
       this.draft = { id, png };
-      return { id, previewUrl: `data:image/png;base64,${png.toString('base64')}` };
+      return { id, previewUrl: dataUrl(png), motion };
     } finally {
       if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
-      this.controller = undefined;
+      this.active = undefined;
     }
   }
 
-  cancel(): void {
-    this.controller?.abort(new Error('已取消生成。'));
+  cancel(requestId?: string): void {
+    if (this.active && (requestId === undefined || this.active.requestId === requestId)) {
+      this.active.controller.abort(new Error('已取消生成。'));
+    }
   }
 
-  async save<T>(id: unknown, rawName: unknown, update: (character: Record<string, unknown>) => T): Promise<T> {
+  async save<T>(id: unknown, rawName: unknown, motion: unknown, update: (character: Record<string, unknown>) => T): Promise<T> {
     const draft = this.draft;
     if (!draft || draft.id !== id) throw new Error('预览已失效，请重新生成宠物。');
     const name = typeof rawName === 'string' ? rawName.trim() : '';
     if (!name || name.length > 30) throw new Error('请输入 1 至 30 字的宠物名称。');
     const result = await this.saveAsset(draft.id, draft.png, () => update({
       id: draft.id, type: 'sprite', name, emoji: '🐾', subtitle: '离线 AI 生成',
-      spriteUrl: spriteUrl(draft.id), rows: 1, cols: 1, cutout: true
+      spriteUrl: spriteUrl(draft.id), rows: 1, cols: 1, cutout: true, motion: parsePetMotion(motion)
     }));
     if (this.draft === draft) this.draft = undefined;
     return result;
+  }
+
+  async loadMotionImage(character: Record<string, unknown>): Promise<string> {
+    return dataUrl(await this.readCharacterImage(character));
+  }
+
+  async editMotion(character: Record<string, unknown>): Promise<CustomPetDraft> {
+    if (typeof character.id !== 'string') throw new Error('没有找到可编辑的宠物。');
+    const png = await this.readCharacterImage(character);
+    const motion = Array.isArray(character.motion) ? parsePetMotion(character.motion) : await detectPetMotion(png);
+    return { id: character.id, previewUrl: dataUrl(png), motion };
+  }
+
+  private async readCharacterImage(character: Record<string, unknown>) {
+    const asset = spriteAsset(character.spriteUrl);
+    if (!asset || character.cutout !== true || !asset.startsWith(String(character.id))) {
+      throw new Error('请先为这个角色去除背景。');
+    }
+    return readFile(path.join(this.directory, `${asset}.png`));
   }
 
   async removeSavedBackground<T>(id: string, update: (url: string) => T): Promise<T> {

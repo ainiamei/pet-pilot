@@ -885,17 +885,11 @@
     ctx.scale(dir * (st.squashX || 1), st.squashY || 1);
 
     ctx.imageSmoothingEnabled = c.cutout === true;
-    ctx.drawImage(
-      img,
-      colIdx * cellW,
-      rowIdx * cellH,
-      cellW,
-      cellH,
-      -drawW * 0.5,
-      -drawH + 4,
-      drawW,
-      drawH
-    );
+    if (st.animationFrame) {
+      ctx.drawImage(st.animationFrame, -drawW * 0.5, -drawH + 4, drawW, drawH);
+    } else {
+      ctx.drawImage(img, colIdx * cellW, rowIdx * cellH, cellW, cellH, -drawW * 0.5, -drawH + 4, drawW, drawH);
+    }
 
     if (c.accessory && c.accessory !== "none") {
       ctx.imageSmoothingEnabled = true;

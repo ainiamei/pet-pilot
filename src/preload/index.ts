@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { AppSettings, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft } from '../shared/types';
+import type { AppSettings, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress } from '../shared/types';
 
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
@@ -16,10 +16,20 @@ const pilotAPI = {
   // App state & settings
   getInitState: () => ipcRenderer.invoke('pilot:get-init-state'),
   updateSettings: (patch: unknown) => ipcRenderer.invoke('pilot:update-settings', patch),
-  generateCustomPet: (prompt: string): Promise<CustomPetDraft> => ipcRenderer.invoke('pilot:generate-custom-pet', prompt),
-  cancelCustomPet: (): Promise<void> => ipcRenderer.invoke('pilot:cancel-custom-pet'),
-  saveCustomPet: (id: string, name: string, use: boolean): Promise<AppSettings> =>
-    ipcRenderer.invoke('pilot:save-custom-pet', id, name, use),
+  generateCustomPet: (prompt: string, requestId: string): Promise<CustomPetDraft> =>
+    ipcRenderer.invoke('pilot:generate-custom-pet', prompt, requestId),
+  cancelCustomPet: (requestId: string): Promise<void> => ipcRenderer.invoke('pilot:cancel-custom-pet', requestId),
+  onCustomPetProgress: (callback: (progress: CustomPetProgress) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: CustomPetProgress) => callback(progress);
+    ipcRenderer.on('pilot:custom-pet-progress', handler);
+    return () => ipcRenderer.removeListener('pilot:custom-pet-progress', handler);
+  },
+  saveCustomPet: (id: string, name: string, use: boolean, motion: unknown): Promise<AppSettings> =>
+    ipcRenderer.invoke('pilot:save-custom-pet', id, name, use, motion),
+  editSavedPetMotion: (id: string): Promise<CustomPetDraft> => ipcRenderer.invoke('pilot:edit-saved-pet-motion', id),
+  updateSavedPetMotion: (id: string, motion: unknown): Promise<AppSettings> =>
+    ipcRenderer.invoke('pilot:update-saved-pet-motion', id, motion),
+  petMotionImage: (id: string): Promise<string> => ipcRenderer.invoke('pilot:pet-motion-image', id),
   removeSavedPetBackground: (id: string): Promise<AppSettings> => ipcRenderer.invoke('pilot:remove-saved-pet-background', id),
   pickWorkspaceDir: () => ipcRenderer.invoke('pilot:pick-workspace'),
   checkPermissions: () => ipcRenderer.invoke('pilot:check-permissions'),

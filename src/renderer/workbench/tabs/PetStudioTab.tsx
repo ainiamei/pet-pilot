@@ -1,5 +1,37 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { CustomPetDraft, CustomPetProgress } from '../../../shared/types';
+import PetMotionEditor from './PetMotionEditor';
 import type { WorkbenchState } from '../useWorkbenchState';
+
+const progressLabel: Record<CustomPetProgress['stage'], string> = {
+  preparing: '正在准备绘图提示词',
+  drawing: '正在加载绘图模型',
+  cutout: '正在分离角色轮廓',
+  motion: '正在识别可动部位'
+};
+
+function PetGenerationProgress({ startedAt, progress, cancelling }: {
+  startedAt: number; progress?: CustomPetProgress; cancelling?: boolean;
+}) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const update = () => setSeconds(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+  const sampling = progress?.sampling;
+  const title = cancelling ? '正在取消生成' : sampling ? `正在绘图 · 第 ${sampling.step} / ${sampling.total} 步`
+    : progressLabel[progress?.stage ?? 'preparing'];
+  const elapsed = seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  return <div className="pet-generation-progress" data-stage={progress?.stage ?? 'preparing'}>
+    <div className="pet-generation-label">
+      <span role="status">{title}</span>
+      <time dateTime={`PT${seconds}S`} aria-hidden="true">已用 ${elapsed}</time>
+    </div>
+    <progress max={sampling?.total ?? 1} value={sampling?.step} aria-label="本地宠物生成进度" />
+  </div>;
+}
 
 export default function PetStudioTab({ model }: { model: WorkbenchState }) {
   const {
@@ -7,14 +39,43 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
     settings, spriteDraft, petCreation, setPetCreation,
   } = model;
   const [removingBackground, setRemovingBackground] = useState(false);
+  const [motionDraft, setMotionDraft] = useState<CustomPetDraft>();
+  const [motionBusy, setMotionBusy] = useState(false);
   if (!settings) return null;
 
-  const { prompt, name, draft, status, error } = petCreation;
+  const { prompt, name, draft, status, request, error, notice } = petCreation;
   const busy = status !== 'idle';
   const visible = settings.pet.visible !== false;
   const legacyPet = settings.pet.customCharacters.find((character) =>
     character.id === settings.pet.currentCharacter && typeof character.spriteUrl === 'string' &&
     character.spriteUrl.startsWith('petpilot-pet://') && character.cutout !== true);
+  const selectedGenerated = settings.pet.customCharacters.find((character) =>
+    character.id === settings.pet.currentCharacter && character.cutout === true &&
+    typeof character.spriteUrl === 'string' && character.spriteUrl.startsWith('petpilot-pet://'));
+  const editMotion = async () => {
+    if (typeof selectedGenerated?.id !== 'string') return;
+    setMotionBusy(true);
+    try {
+      setMotionDraft(await window.pilotAPI.editSavedPetMotion(selectedGenerated.id));
+    } catch (failure) {
+      flashBanner((failure as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, ''));
+    } finally {
+      setMotionBusy(false);
+    }
+  };
+  const saveMotion = async () => {
+    if (!motionDraft) return;
+    setMotionBusy(true);
+    try {
+      setSettings(await window.pilotAPI.updateSavedPetMotion(motionDraft.id, motionDraft.motion));
+      setMotionDraft(undefined);
+      flashBanner('桌面宠物的动画已更新。');
+    } catch (failure) {
+      flashBanner((failure as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, ''));
+    } finally {
+      setMotionBusy(false);
+    }
+  };
   const removeBackground = async () => {
     if (typeof legacyPet?.id !== 'string') return;
     setRemovingBackground(true);
@@ -29,13 +90,30 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
     }
   };
   const generatePet = async () => {
-    setPetCreation((previous) => ({ ...previous, status: 'generating', error: undefined }));
+    const id = crypto.randomUUID();
+    setPetCreation((previous) => ({ ...previous, status: 'generating', error: undefined, notice: undefined,
+      request: { id, startedAt: Date.now() } }));
     try {
-      const next = await window.pilotAPI.generateCustomPet(prompt);
-      setPetCreation((previous) => ({ ...previous, draft: next, status: 'idle' }));
+      const next = await window.pilotAPI.generateCustomPet(prompt, id);
+      setPetCreation((previous) => previous.request?.id === id
+        ? { ...previous, draft: next, request: undefined, status: 'idle' } : previous);
     } catch (failure) {
       const message = (failure as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '');
-      setPetCreation((previous) => ({ ...previous, status: 'idle', error: message }));
+      const cancelled = message === '已取消生成。';
+      setPetCreation((previous) => previous.request?.id === id
+        ? { ...previous, request: undefined, status: 'idle', ...(cancelled ? { notice: message } : { error: message }) } : previous);
+    }
+  };
+
+  const cancelGeneration = async () => {
+    if (!request) return;
+    setPetCreation((previous) => previous.request?.id === request.id
+      ? { ...previous, request: { ...previous.request, cancelling: true } } : previous);
+    try {
+      await window.pilotAPI.cancelCustomPet(request.id);
+    } catch {
+      setPetCreation((previous) => previous.request?.id === request.id
+        ? { ...previous, request: { ...previous.request, cancelling: false }, error: '暂时无法取消，请重试。' } : previous);
     }
   };
 
@@ -43,7 +121,7 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
     if (!draft) return;
     setPetCreation((previous) => ({ ...previous, status: 'saving', error: undefined }));
     try {
-      setSettings(await window.pilotAPI.saveCustomPet(draft.id, name, activate));
+      setSettings(await window.pilotAPI.saveCustomPet(draft.id, name, activate, draft.motion));
       setPetCreation((previous) => ({ ...previous, draft: undefined, name: '', status: 'idle' }));
       flashBanner(activate ? '宠物已保存并显示在桌面。' : '宠物已保存。');
     } catch (failure) {
@@ -94,6 +172,18 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
             </button>
           ))}
         </div>
+        {selectedGenerated && !motionDraft && <button type="button" className="btn pet-remove-background"
+          disabled={motionBusy || busy} onClick={editMotion}>
+          {motionBusy ? '正在识别可动部位…' : Array.isArray(selectedGenerated.motion) ? '调整当前宠物动画' : '为当前宠物生成动画'}
+        </button>}
+        {motionDraft && <div className="pet-saved-motion">
+          <PetMotionEditor key={motionDraft.id} src={motionDraft.previewUrl} parts={motionDraft.motion}
+            onChange={(motion) => setMotionDraft({ ...motionDraft, motion })} />
+          <div className="pet-creator-actions">
+            <button type="button" className="btn" disabled={motionBusy} onClick={() => setMotionDraft(undefined)}>取消</button>
+            <button type="button" className="btn btn-primary" disabled={motionBusy} onClick={saveMotion}>保存动画</button>
+          </div>
+        </div>}
         {legacyPet && <button type="button" className="btn pet-remove-background"
           disabled={removingBackground} onClick={removeBackground}>
           {removingBackground ? '正在去除背景…' : '去除当前宠物的背景'}
@@ -116,22 +206,20 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
               />
             </div>
             <div className="pet-creator-actions">
-              <button type="button" className="btn btn-primary" disabled={busy || !prompt.trim()} onClick={generatePet}>
+              <button type="button" className="btn btn-primary" disabled={busy || motionBusy || !prompt.trim()} onClick={generatePet}>
                 {status === 'generating' ? '正在生成…' : draft ? '重新生成' : '生成宠物'}
               </button>
-              {status === 'generating' && <button type="button" className="btn" onClick={() => void window.pilotAPI.cancelCustomPet()}>
+              {request && <button type="button" className="btn" disabled={request.cancelling} onClick={cancelGeneration}>
                 取消生成
               </button>}
             </div>
-            <p className="pet-creator-hint" role="status">
-              {status === 'generating' ? '本地模型正在绘图，耗时因设备而异。' : '在此设备上生成，无需网络或 API Key。'}
-            </p>
+            {request ? <PetGenerationProgress {...request} />
+              : <p className="pet-creator-hint" role="status">{notice || '在此设备上生成，无需网络或 API Key。'}</p>}
             {error && <p className="pet-creator-error" role="alert">{error}</p>}
           </div>
           {draft && <div className="pet-creator-preview">
-            <div className="pet-preview-matte">
-              <img src={draft.previewUrl} alt="生成角色的透明背景预览" />
-            </div>
+            <PetMotionEditor key={draft.id} src={draft.previewUrl} parts={draft.motion}
+              onChange={(motion) => setPetCreation((previous) => ({ ...previous, draft: { ...draft, motion } }))} />
             <div className="form-field">
               <label htmlFor="custom-pet-name">宠物名称</label>
               <input type="text" id="custom-pet-name" value={name} maxLength={30} disabled={busy}

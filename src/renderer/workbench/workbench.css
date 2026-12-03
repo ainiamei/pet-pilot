@@ -750,14 +750,17 @@ html, body, #root {
 .pet-creator textarea { resize: vertical; }
 .pet-creator-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .pet-creator-hint { margin-top: 8px; color: var(--muted); font-size: 12px; }
+.pet-generation-progress { display: grid; gap: 6px; margin-top: 12px; }
+.pet-generation-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: 12px; }
+.pet-generation-label time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.pet-generation-progress progress { width: 100%; height: 7px; accent-color: var(--accent); }
 .pet-creator-error { margin-top: 8px; color: var(--danger-text); }
 
 .pet-creator-preview {
   padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--canvas);
 }
+
+.pet-saved-motion { max-width: 360px; margin-top: 14px; }
 
 .pet-preview-matte {
   margin-bottom: 10px;
@@ -766,12 +769,25 @@ html, body, #root {
   background: conic-gradient(var(--raised) 25%, var(--canvas) 0 50%, var(--raised) 0 75%, var(--canvas) 0) 0 0 / 14px 14px;
 }
 
-.pet-preview-matte img {
-  display: block;
-  width: 100%;
-  height: 144px;
-  object-fit: contain;
+.pet-motion-image {
+  position: relative;
+  max-width: 100%;
+  margin-inline: auto;
 }
+
+.pet-motion-image img { display: block; width: 100%; height: auto; max-height: 168px; object-fit: contain; }
+.pet-motion-image canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.pet-motion-image:has(canvas[data-ready]) img { visibility: hidden; }
+.pet-motion-image.is-editing { cursor: crosshair; touch-action: none; }
+.pet-motion-image:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.pet-motion-mark, .pet-motion-cursor { position: absolute; pointer-events: none; }
+.pet-motion-mark { border: 1px solid var(--accent); box-shadow: 0 0 0 1px var(--canvas); }
+.pet-motion-mark.is-selection { border-style: dashed; border-width: 2px; }
+.pet-motion-cursor { min-width: 6px; min-height: 6px; background: var(--accent); border: 1px solid var(--canvas); }
+.pet-motion-controls { margin-bottom: 10px; }
+.pet-motion-controls button[aria-pressed="true"] { border-color: var(--accent); }
+.pet-motion-kind { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pet-motion-parts { display: flex; flex-wrap: wrap; gap: 5px; list-style: none; margin: 6px 0 12px; padding: 0; }
 
 .studio-row {
   display: grid;

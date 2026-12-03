@@ -8,6 +8,7 @@ ChatMessage,
 ClipboardHistoryItem,
 ControlledBrowserState,
 CustomPetDraft,
+CustomPetProgress,
 DemoRecorderState,
 DisplayInfo,
 ExecutionMode,
@@ -346,7 +347,9 @@ export function useWorkbenchState() {
     name: string;
     draft?: CustomPetDraft;
     status: 'idle' | 'generating' | 'saving';
+    request?: { id: string; startedAt: number; progress?: CustomPetProgress; cancelling?: boolean };
     error?: string;
+    notice?: string;
   }>({ prompt: '', name: '', status: 'idle' });
 
   const voiceRecRef = useRef<WavVoiceRecorder | null>(null);
@@ -510,6 +513,11 @@ export function useWorkbenchState() {
       setSettings(next);
     });
 
+    const unsubPetProgress = window.pilotAPI?.onCustomPetProgress?.((progress: CustomPetProgress) => {
+      setPetCreation((current) => current.request?.id === progress.requestId && !current.request.cancelling
+        ? { ...current, request: { ...current.request, progress } } : current);
+    });
+
     const unsubPlugins = window.pilotAPI?.onPluginsUpdate((ps: any) => {
       if (ps) setPluginState(ps);
     });
@@ -551,6 +559,7 @@ export function useWorkbenchState() {
       unsubSession?.();
       unsubTasks?.();
       unsubSettings?.();
+      unsubPetProgress?.();
       unsubPlugins?.();
       unsubKb?.();
       unsubDemo?.();

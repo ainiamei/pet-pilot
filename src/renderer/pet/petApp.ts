@@ -1,3 +1,5 @@
+import { parsePetMotion } from '../../shared/petMotion';
+import { PetMotionPlayer } from '../shared/petMotionPlayer';
 import type { ApprovalRequest, PetPresenceState } from '../../shared/types';
 import { clipboardImageFiles, PastedImage, storePastedImage } from '../shared/pastedImages';
 import { WavVoiceRecorder } from '../shared/wavRecorder';
@@ -799,6 +801,32 @@ function drawParticles(): void {
   }
 }
 
+const reducedPetMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+let currentPetRig: { key: string; player?: PetMotionPlayer } | undefined;
+
+function animateCustomPet(character: any) {
+  if (!character?.motion?.length || typeof character.spriteUrl !== 'string' ||
+      !character.spriteUrl.startsWith('petpilot-pet://')) {
+    currentPetRig = undefined;
+    return;
+  }
+  const key = character.spriteUrl + JSON.stringify(character.motion);
+  if (currentPetRig?.key !== key) {
+    const pending = currentPetRig = { key, player: undefined as PetMotionPlayer | undefined };
+    const parts = parsePetMotion(character.motion);
+    if (parts.length) {
+      void (async () => {
+        const source: string = await window.pilotAPI.petMotionImage(character.id);
+        const image = new Image();
+        image.src = source;
+        await image.decode();
+        if (currentPetRig === pending) pending.player = new PetMotionPlayer(image, parts);
+      })().catch((error) => console.warn('Custom pet animation:', error.message));
+    }
+  }
+  return currentPetRig.player?.render({ ...state, reducedMotion: reducedPetMotion.matches });
+}
+
 function tick(now: number): void {
   const dt = Math.min(0.05, (now - lastTs) / 1000);
   lastTs = now;
@@ -919,8 +947,10 @@ function tick(now: number): void {
   const showGlasses =
     state.agentPhase === 'planning' || agentWorkingCoding || state.mode === 'coding';
 
-  window.PetCatalog.drawCharacter(ctx, activeChar(), CENTER_X, GROUND_Y, {
+  const character = activeChar();
+  window.PetCatalog.drawCharacter(ctx, character, CENTER_X, GROUND_Y, {
     ...state,
+    animationFrame: animateCustomPet(character),
     showDesk,
     showCodingGlasses: showGlasses,
     realTimeTapMode: state.keySyncEnabled && !agentWorkingCoding
