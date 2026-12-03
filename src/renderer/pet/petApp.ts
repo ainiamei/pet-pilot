@@ -1,3 +1,4 @@
+import { actionFrame, parsePetActions, type PetActionId } from '../../shared/petActions';
 import { parsePetMotion } from '../../shared/petMotion';
 import { PetMotionPlayer } from '../shared/petMotionPlayer';
 import type { ApprovalRequest, PetPresenceState } from '../../shared/types';
@@ -347,7 +348,7 @@ window.addEventListener('mouseup', (e) => {
     if (e.altKey) {
       openChatBar();
     } else if (e.detail >= 2) {
-      doBackflipTrick(true);
+      if (!performPetAction()) doBackflipTrick(true);
     } else {
       state.happyTimer = 1.6;
       if (state.jumpY === 0) state.jumpVy = 210;
@@ -730,7 +731,9 @@ window.pilotAPI?.onPetCommand((cmd: any) => {
     state.snack = { kind: cmd.kind || 'fish', x: CENTER_X, y: 60, vy: 30 };
     say('啊呜——好吃！能量加满 ✨', 2800, { force: true });
   } else if (cmd.type === 'trick') {
-    doBackflipTrick(true);
+    if (!performPetAction()) doBackflipTrick(true);
+  } else if (cmd.type === 'petAction') {
+    performPetAction(cmd.action);
   } else if (cmd.type === 'openChat') {
     openChatBar();
   } else if (cmd.type === 'toggleVoiceChat') {
@@ -801,10 +804,20 @@ function drawParticles(): void {
   }
 }
 
+let performing: { id: string; action: PetActionId; start: number } | undefined;
+function performPetAction(requested?: PetActionId) {
+  const character = activeChar();
+  const available = parsePetActions(character.actions);
+  const action = requested ?? available[0];
+  if (!action || !available.includes(action)) return false;
+  performing = { id: character.id, action, start: state.time };
+  return true;
+}
+
 const reducedPetMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let currentPetRig: { key: string; player?: PetMotionPlayer } | undefined;
 
-function animateCustomPet(character: any) {
+function animateCustomPet(character: any, parts?: ReturnType<typeof actionFrame>['parts']) {
   if (!character?.motion?.length || typeof character.spriteUrl !== 'string' ||
       !character.spriteUrl.startsWith('petpilot-pet://')) {
     currentPetRig = undefined;
@@ -824,7 +837,7 @@ function animateCustomPet(character: any) {
       })().catch((error) => console.warn('Custom pet animation:', error.message));
     }
   }
-  return currentPetRig.player?.render({ ...state, reducedMotion: reducedPetMotion.matches });
+  return currentPetRig.player?.render({ ...state, partPose: parts, reducedMotion: reducedPetMotion.matches });
 }
 
 function tick(now: number): void {
@@ -948,9 +961,22 @@ function tick(now: number): void {
     state.agentPhase === 'planning' || agentWorkingCoding || state.mode === 'coding';
 
   const character = activeChar();
+  let scene: ReturnType<typeof actionFrame> | undefined;
+  if (performing && performing.id === character.id && state.motion !== 'drag') {
+    const elapsed = state.time - performing.start;
+    const frame = actionFrame(performing.action, elapsed);
+    if (elapsed < frame.duration && !reducedPetMotion.matches) scene = frame;
+    if (elapsed >= frame.duration) performing = undefined;
+  } else {
+    performing = undefined;
+  }
   window.PetCatalog.drawCharacter(ctx, character, CENTER_X, GROUND_Y, {
     ...state,
-    animationFrame: animateCustomPet(character),
+    animationFrame: animateCustomPet(character, scene?.parts),
+    petActionGlow: scene?.glow,
+    jumpY: state.jumpY + (scene?.lift ?? 0),
+    spinAngle: state.spinAngle + (scene?.angle ?? 0),
+    squashY: state.squashY * (scene?.scaleY ?? 1),
     showDesk,
     showCodingGlasses: showGlasses,
     realTimeTapMode: state.keySyncEnabled && !agentWorkingCoding

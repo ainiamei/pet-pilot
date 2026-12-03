@@ -43,6 +43,8 @@ import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
 import { SelectionCompanionManager } from './companion/selectionToolbar';
 import { CustomPets, PET_IMAGE_SCHEME } from './companion/customPet';
 import { parsePetMotion } from '../shared/petMotion';
+import { PET_ACTIONS, choosePetActions, parsePetActions } from '../shared/petActions';
+import type { CustomPetProgress } from '../shared/types';
 import { SemanticBrowserEngine } from './drivers/browserEngine';
 import { DemoRecorder } from './drivers/demoRecorder';
 import { OSDriver } from './drivers/osDriver';
@@ -478,6 +480,8 @@ function toggleWorkbenchSidebar(): void {
 
 function buildSharedMenu(): Menu {
   const settings = store.getSettings();
+  const selectedPet = settings.pet.customCharacters.find((entry) => entry.id === settings.pet.currentCharacter);
+  const actions = parsePetActions(selectedPet?.actions);
   const isBusy = currentPresence.phase !== 'idle' && currentPresence.phase !== 'completed';
 
   return Menu.buildFromTemplate([
@@ -535,10 +539,17 @@ function buildSharedMenu(): Menu {
       label: '🧋 投喂珍珠奶茶',
       click: () => petWindow?.webContents.send('pet:command', { type: 'feed', kind: 'boba' })
     },
-    {
+    ...(actions.length ? [{
+      label: '角色动作',
+      enabled: settings.pet.visible !== false,
+      submenu: actions.map((action) => ({
+        label: PET_ACTIONS[action],
+        click: () => petWindow?.webContents.send('pet:command', { type: 'petAction', action })
+      }))
+    }] : [{
       label: '🤸 表演 360° 后空翻',
       click: () => petWindow?.webContents.send('pet:command', { type: 'trick' })
-    },
+    }]),
     { type: 'separator' },
     {
       label: '🎭 宠物工坊…',
@@ -1116,12 +1127,20 @@ function registerIPC(): void {
     return updated;
   });
 
-  ipcMain.handle('pilot:generate-custom-pet', (event, prompt: unknown, requestId: unknown) => {
-    if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊生成宠物。');
-    if (typeof requestId !== 'string' || !/^[0-9a-f-]{36}$/.test(requestId)) throw new Error('生成请求无效。');
-    return customPets.generate(prompt, store.getSettings().ai, requestId, (progress) => {
+  const petGenerationProgress = (event: Electron.IpcMainInvokeEvent, requestId: unknown) => {
+    if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊制作宠物。');
+    if (typeof requestId !== 'string' || !/^[0-9a-f-]{36}$/.test(requestId)) throw new Error('制作请求无效。');
+    return (progress: CustomPetProgress) => {
       if (!event.sender.isDestroyed()) event.sender.send('pilot:custom-pet-progress', progress);
-    });
+    };
+  };
+  ipcMain.handle('pilot:generate-custom-pet', (event, prompt: unknown, requestId: string) => {
+    const send = petGenerationProgress(event, requestId);
+    return customPets.generate(prompt, store.getSettings().ai, requestId, send);
+  });
+  ipcMain.handle('pilot:import-custom-pet', (event, bytes: unknown, description: unknown, requestId: string) => {
+    const send = petGenerationProgress(event, requestId);
+    return customPets.importImage(bytes, description, requestId, send);
   });
   ipcMain.handle('pilot:cancel-custom-pet', (event, requestId: unknown) => {
     if (event.sender === workbenchWindow?.webContents && typeof requestId === 'string') customPets.cancel(requestId);
@@ -1158,9 +1177,17 @@ function registerIPC(): void {
     const pet = store.getSettings().pet;
     const motion = parsePetMotion(rawMotion);
     const next = store.updateSettings({ pet: { ...pet, customCharacters: pet.customCharacters.map((entry) =>
-      entry === original ? { ...entry, motion } : entry) } });
+      entry === original ? { ...entry, motion, actions: choosePetActions(entry.actions, '', motion) } : entry) } });
     broadcastToAll('pilot:settings-updated', next);
     return next;
+  });
+  ipcMain.handle('pilot:play-pet-action', (event, action: unknown) => {
+    if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊播放动作。');
+    const pet = store.getSettings().pet;
+    const active = pet.customCharacters.find((entry) => entry.id === pet.currentCharacter);
+    if (!active || pet.visible === false || !parsePetActions(active.actions).some((item) => item === action)) return false;
+    petWindow?.webContents.send('pet:command', { type: 'petAction', action });
+    return Boolean(petWindow && !petWindow.isDestroyed());
   });
   ipcMain.handle('pilot:pet-motion-image', (event, id: unknown) => {
     if (event.sender !== petWindow?.webContents) throw new Error('请在桌面宠物窗口读取动画。');

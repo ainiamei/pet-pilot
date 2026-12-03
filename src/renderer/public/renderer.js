@@ -885,6 +885,15 @@
     ctx.scale(dir * (st.squashX || 1), st.squashY || 1);
 
     ctx.imageSmoothingEnabled = c.cutout === true;
+    if (st.petActionGlow > 0) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(182, 134, 246, " + (st.petActionGlow * 0.65) + ")";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(0, -drawH * 0.45, drawW * 0.58 + 5, drawH * 0.44, -0.2, -Math.PI, 0.7 + st.petActionGlow);
+      ctx.stroke();
+      ctx.restore();
+    }
     if (st.animationFrame) {
       ctx.drawImage(st.animationFrame, -drawW * 0.5, -drawH + 4, drawW, drawH);
     } else {

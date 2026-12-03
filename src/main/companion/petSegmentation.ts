@@ -6,7 +6,7 @@ import { cropPetAlpha } from './petCutout';
 const size = 320;
 const channelSize = size * size;
 
-export async function segmentPet(source: NativeImage, signal?: AbortSignal) {
+export async function segmentPet(source: NativeImage, signal?: AbortSignal, variant: 'segment' | 'tight' = 'segment') {
   const root = app.isPackaged ? path.join(process.resourcesPath, 'offline')
     : path.join(app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
   const weights = await readFile(path.join(root, 'segmentation', 'u2netp.onnx'));
@@ -38,6 +38,7 @@ export async function segmentPet(source: NativeImage, signal?: AbortSignal) {
     }
     if (high - low < 0.2) return;
     signal?.throwIfAborted();
+    const threshold = variant === 'tight' ? 0.54 : 0.43;
     const { width, height } = source.getSize();
     const pixels = source.toBitmap();
     for (let y = 0; y < height; y++) {
@@ -51,7 +52,7 @@ export async function segmentPet(source: NativeImage, signal?: AbortSignal) {
         const top = probabilities[y0 * size + x0] * (1 - px + x0) + probabilities[y0 * size + x1] * (px - x0);
         const bottom = probabilities[y1 * size + x0] * (1 - px + x0) + probabilities[y1 * size + x1] * (px - x0);
         const confidence = (top * (1 - py + y0) + bottom * (py - y0) - low) / (high - low);
-        const alpha = Math.max(0, Math.min(1, (confidence - 0.43) / 0.43));
+        const alpha = Math.max(0, Math.min(1, (confidence - threshold) / (0.86 - threshold)));
         const offset = (y * width + x) * 4;
         for (let channel = 0; channel < 4; channel++) pixels[offset + channel] = Math.round(pixels[offset + channel] * alpha);
       }

@@ -57,6 +57,10 @@ export function stopBundledVision() {
   active?.child?.kill();
 }
 
+export function releaseIdleBundledVision(): void {
+  if (server?.users === 0) stopBundledVision();
+}
+
 function loopbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const socket = createServer();

@@ -270,14 +270,26 @@ async function verifyCustomPet(fixture, workbench, restart) {
   if (!preview.valid) return { status: 'offline_pet_preview_invalid', evidence: { validPreview: false } };
   const progress = await evaluate('window.fixturePetProgress');
   const phases = [...new Set(progress.map(({ stage }) => stage))];
-  const sampling = progress.flatMap((event) => event.sampling ?? []);
-  const liveStages = elapsedVisible && phases.join(',') === 'preparing,drawing,cutout,motion' &&
+  const sampling = [];
+  for (const event of progress) {
+    if (event.stage !== 'drawing') continue;
+    if (event.sampling) sampling.at(-1)?.push(event.sampling);
+    else sampling.push([]);
+  }
+  const liveStages = elapsedVisible && phases[0] === 'preparing' && phases.includes('drawing') &&
+    phases.includes('cutout') && phases.includes('motion') && phases.includes('review') &&
     new Set(progress.map(({ requestId }) => requestId)).size === 1;
-  const realSampling = sampling.length >= 2 && sampling.at(-1).step === sampling.at(-1).total &&
-    sampling.every(({ step }, index) => index === 0 || step > sampling[index - 1].step);
+  const realSampling = sampling.some((samples) => samples.length >= 2 &&
+    samples.at(-1).step === samples.at(-1).total && samples.every(({ step }, index) => index === 0 || step > samples[index - 1].step));
+  const visibleReview = await evaluate("Boolean(document.querySelector('.pet-review summary'))");
   const previewStaysUnsaved = (await setting()).customCharacters.length === priorCharacterCount;
   await fill('custom-pet-name', name);
-  await click('保存并使用');
+  await poll(() => evaluate(`(() => {
+    const action = document.getElementById('custom-pet-save-and-use');
+    if (!action || action.disabled) return false;
+    action.click();
+    return true;
+  })()`), 8000, 'custom_pet_save_unavailable');
   const id = await poll(async () => {
     const settings = await setting();
     return settings.customCharacters.find((item) => item.name === name && item.id === settings.currentCharacter)?.id;
@@ -347,7 +359,7 @@ async function verifyCustomPet(fixture, workbench, restart) {
   const cancelledGeneration = await poll(() => evaluate(`document.querySelector('.pet-creator-hint')?.textContent === '已取消生成。'
     && !document.querySelector('.pet-generation-progress')`), 60_000, 'pet_generation_did_not_cancel');
   return { status: 'offline_pet_verified', evidence: {
-    liveStages, realSampling, cancelledGeneration,
+    liveStages, realSampling, cancelledGeneration, visibleReview,
     animatedAutomatically: automaticMotion.length > 0,
     changedOnDesktop, motionAfterRestart,
     upgradedWithoutRedrawing: edit && upgraded.motion.length > 0 && upgraded.spriteUrl === previouslySaved.spriteUrl,
@@ -356,6 +368,94 @@ async function verifyCustomPet(fixture, workbench, restart) {
       reloaded.customCharacters.some((character) => character.id === id && character.cutout === true),
     restoredHidden: reloaded.visible === false, restoredWindow: (await setting()).visible === true,
     noProviderRequest: fixture.counts().apiRequests === before
+  } };
+}
+
+async function verifyPetImageImport(fixture, workbench) {
+  const evaluate = (script) => workbench.evaluate(script);
+  const settings = () => workbench.call('getInitState').then((value) => value.settings.pet);
+  const first = await settings();
+  const before = fixture.counts().apiRequests;
+  await evaluate(`document.querySelector('button[aria-label="宠物工坊"]').click()`);
+  await poll(() => evaluate("Boolean(document.getElementById('custom-pet-upload'))"), 8000, 'pet_upload_missing');
+  await evaluate(`(async () => {
+    const prompt = document.getElementById('custom-pet-prompt');
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(prompt), 'value').set.call(prompt, '人物，标志动作是变身');
+    prompt.dispatchEvent(new Event('input', { bubbles: true }));
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 360;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ede8e0';
+    ctx.fillRect(0, 0, 320, 360);
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 32;
+    ctx.strokeStyle = '#223c57';
+    ctx.beginPath();
+    ctx.moveTo(126, 210); ctx.lineTo(116, 318);
+    ctx.moveTo(190, 210); ctx.lineTo(196, 318);
+    ctx.stroke();
+    ctx.strokeStyle = '#4f78b0';
+    ctx.beginPath();
+    ctx.moveTo(130, 171); ctx.lineTo(68, 213);
+    ctx.moveTo(190, 171); ctx.lineTo(254, 197);
+    ctx.stroke();
+    ctx.fillStyle = '#4f78b0';
+    ctx.fillRect(110, 136, 104, 104);
+    ctx.fillStyle = '#f2b594';
+    ctx.beginPath(); ctx.ellipse(160, 90, 62, 65, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#231b38';
+    for (const x of [132, 184]) {
+      ctx.beginPath(); ctx.ellipse(x, 84, 9, 12, 0, 0, Math.PI * 2); ctx.fill();
+    }
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.96));
+    const input = document.getElementById('custom-pet-upload');
+    const files = new DataTransfer();
+    files.items.add(new File([blob], '变身角色.webp', { type: 'image/webp' }));
+    input.files = files.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const preview = await poll(() => evaluate(`(() => {
+    const image = document.querySelector('.pet-creator-preview img');
+    if (!image?.naturalWidth) return document.querySelector('.pet-creator [role=alert]')?.textContent
+      ? { error: document.querySelector('.pet-creator [role=alert]').textContent } : null;
+    const c = document.createElement('canvas');
+    c.width = image.naturalWidth;
+    c.height = image.naturalHeight;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    const pixels = ctx.getImageData(0, 0, c.width, c.height).data;
+    let transparent = 0;
+    for (let i = 3; i < pixels.length; i += 4) if (!pixels[i]) transparent++;
+    return { transparent: transparent >= c.width * c.height * 0.12,
+      action: [...document.querySelectorAll('.pet-creator-preview button')].some((item) => item.textContent === '变身'),
+      review: Boolean(document.querySelector('.pet-review summary')) };
+  })()`), 350_000, 'pet_upload_did_not_finish');
+  if (preview.error) return { status: 'pet_upload_error', evidence: { valid: false } };
+  await evaluate("document.getElementById('custom-pet-save-and-use').click()");
+  const saved = await poll(async () => {
+    const state = await settings();
+    return state.customCharacters.find((item) => item.id === state.currentCharacter && item.name === '变身角色');
+  }, 8000, 'pet_upload_did_not_save');
+  const watching = workbench.evaluatePet(`new Promise((resolve) => {
+    const original = window.PetCatalog.drawCharacter;
+    const finish = (value) => { window.PetCatalog.drawCharacter = original; resolve(value); };
+    window.PetCatalog.drawCharacter = (ctx, character, x, y, state) => {
+      if (character.id === ${JSON.stringify(saved.id)} && state.animationFrame && state.petActionGlow > 0.1) finish(true);
+      return original(ctx, character, x, y, state);
+    };
+    setTimeout(() => finish(false), 9000);
+  })`).then(Boolean);
+  await poll(() => evaluate(`[...document.querySelectorAll('[aria-label="在桌面播放角色动作"] button')]
+    .find((item) => item.textContent === '变身')?.textContent`), 7000, 'saved_action_button_missing');
+  await evaluate(`[...document.querySelectorAll('[aria-label="在桌面播放角色动作"] button')]
+    .find((item) => item.textContent === '变身').click()`);
+  const played = await watching;
+  await workbench.call('updateSettings', { pet: { currentCharacter: first.currentCharacter } });
+  return { status: 'pet_image_import_verified', evidence: {
+    transparent: preview.transparent, previewAction: preview.action, qualityReview: preview.review,
+    animatedAndSaved: saved.subtitle === '图片制作' && saved.motion.length > 0 && saved.actions.includes('transform'),
+    played, local: fixture.counts().apiRequests === before
   } };
 }
 
@@ -584,6 +684,8 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
         correct: /(?:^|\D)32(?:\D|$)/.test(reply.content), configuredRoute: !reply.bundled } };
     } }] : []),
     { id: 'sidebar-toggle', route: 'workbench', expected: 'verification', run: () => verifySidebar(workbench) },
+    { id: 'offline-pet-image-import', route: 'bundled', expected: 'verification',
+      run: () => verifyPetImageImport(fixture, workbench) },
     { id: 'offline-custom-pet', route: 'bundled', expected: 'verification',
       run: () => verifyCustomPet(fixture, workbench, restart) }
   ];

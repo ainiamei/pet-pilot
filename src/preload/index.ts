@@ -18,6 +18,9 @@ const pilotAPI = {
   updateSettings: (patch: unknown) => ipcRenderer.invoke('pilot:update-settings', patch),
   generateCustomPet: (prompt: string, requestId: string): Promise<CustomPetDraft> =>
     ipcRenderer.invoke('pilot:generate-custom-pet', prompt, requestId),
+  importCustomPet: (bytes: Uint8Array, description: string, requestId: string): Promise<CustomPetDraft> =>
+    ipcRenderer.invoke('pilot:import-custom-pet', bytes, description, requestId),
+  playPetAction: (action: string): Promise<boolean> => ipcRenderer.invoke('pilot:play-pet-action', action),
   cancelCustomPet: (requestId: string): Promise<void> => ipcRenderer.invoke('pilot:cancel-custom-pet', requestId),
   onCustomPetProgress: (callback: (progress: CustomPetProgress) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, progress: CustomPetProgress) => callback(progress);

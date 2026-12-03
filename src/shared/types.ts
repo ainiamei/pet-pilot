@@ -1,3 +1,4 @@
+import type { PetActionId } from './petActions';
 import type { PetMotionPart } from './petMotion';
 export type AgentPhase =
   | 'idle'
@@ -447,14 +448,29 @@ export interface PetBehaviorConfig {
 
 export interface CustomPetProgress {
   requestId: string;
-  stage: 'preparing' | 'drawing' | 'cutout' | 'motion';
+  stage: 'preparing' | 'drawing' | 'cutout' | 'motion' | 'review' | 'repair';
+  revision?: string;
   sampling?: { step: number; total: number };
+}
+
+export const PET_QUALITY_ISSUES = ['subject', 'anatomy', 'framing', 'background', 'halo', 'fragmented', 'motion', 'deformation', 'review_unavailable'] as const;
+export type PetQualityIssue = typeof PET_QUALITY_ISSUES[number];
+
+export interface PetQualityReport {
+  status: 'passed' | 'needs_review';
+  attempts: number;
+  issues: PetQualityIssue[];
+  advice: string;
+  revisions: string[];
 }
 
 export interface CustomPetDraft {
   id: string;
   previewUrl: string;
   motion: PetMotionPart[];
+  source?: 'generated' | 'imported';
+  quality?: PetQualityReport;
+  actions?: PetActionId[];
 }
 
 export interface DeterministicMacroStep {

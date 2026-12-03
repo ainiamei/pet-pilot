@@ -347,7 +347,7 @@ export function useWorkbenchState() {
     name: string;
     draft?: CustomPetDraft;
     status: 'idle' | 'generating' | 'saving';
-    request?: { id: string; startedAt: number; progress?: CustomPetProgress; cancelling?: boolean };
+    request?: { id: string; startedAt: number; source: 'generated' | 'imported'; progress?: CustomPetProgress; cancelling?: boolean };
     error?: string;
     notice?: string;
   }>({ prompt: '', name: '', status: 'idle' });

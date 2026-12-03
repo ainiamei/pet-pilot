@@ -1,17 +1,39 @@
-import { useEffect, useState } from 'react';
-import type { CustomPetDraft, CustomPetProgress } from '../../../shared/types';
+import { useEffect, useRef, useState } from 'react';
+import type { CustomPetDraft, CustomPetProgress, PetQualityIssue } from '../../../shared/types';
 import PetMotionEditor from './PetMotionEditor';
+import { PET_ACTIONS, parsePetActions } from '../../../shared/petActions';
+import { preparePetUpload } from './petUpload';
 import type { WorkbenchState } from '../useWorkbenchState';
 
 const progressLabel: Record<CustomPetProgress['stage'], string> = {
   preparing: '正在准备绘图提示词',
   drawing: '正在加载绘图模型',
   cutout: '正在分离角色轮廓',
-  motion: '正在识别可动部位'
+  motion: '正在识别可动部位并编排动作',
+  review: '正在复核成图、轮廓和实际动作帧',
+  repair: '正在按复核结果优化'
 };
 
-function PetGenerationProgress({ startedAt, progress, cancelling }: {
-  startedAt: number; progress?: CustomPetProgress; cancelling?: boolean;
+const issueText: Record<PetQualityIssue, string> = {
+  subject: '主体或配色', anatomy: '角色结构', framing: '角色完整性', background: '背景残留',
+  halo: '轮廓色边', fragmented: '轮廓碎片', motion: '动作部位', deformation: '动作变形',
+  review_unavailable: '视觉复核暂未完成'
+};
+const preparation = ['准备输入', '绘制角色', '分离轮廓', '编排动作', '复核成品'] as const;
+const stageOrder = ['preparing', 'drawing', 'cutout', 'motion', 'review'] as const;
+
+function PetReview({ quality }: { quality: NonNullable<CustomPetDraft['quality']> }) {
+  return <details className="pet-review" open={quality.status === 'needs_review'}>
+    <summary>{quality.status === 'passed' ? '质量复核通过' : '有待确认的细节'} · {quality.attempts} 轮检查</summary>
+    {quality.issues.length > 0 && <p>{quality.issues.map((issue) => issueText[issue]).join('、')}</p>}
+    {quality.advice && <p>{quality.advice}</p>}
+    {quality.revisions.length > 0 && <ul>{quality.revisions.map((revision, index) =>
+      <li key={index}>{revision}</li>)}</ul>}
+  </details>;
+}
+
+function PetGenerationProgress({ startedAt, source, progress, cancelling }: {
+  startedAt: number; source: 'generated' | 'imported'; progress?: CustomPetProgress; cancelling?: boolean;
 }) {
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
@@ -22,9 +44,15 @@ function PetGenerationProgress({ startedAt, progress, cancelling }: {
   }, [startedAt]);
   const sampling = progress?.sampling;
   const title = cancelling ? '正在取消生成' : sampling ? `正在绘图 · 第 ${sampling.step} / ${sampling.total} 步`
-    : progressLabel[progress?.stage ?? 'preparing'];
+    : progress?.revision || (source === 'imported' && progress?.stage === 'preparing' ? '正在读取参考图'
+      : progressLabel[progress?.stage ?? 'preparing']);
   const elapsed = seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  const current = progress?.stage === 'repair' ? 4 : stageOrder.indexOf(progress?.stage ?? 'preparing');
   return <div className="pet-generation-progress" data-stage={progress?.stage ?? 'preparing'}>
+    <ol className="pet-generation-plan" aria-label="制作步骤">
+      {preparation.map((step, index) => (source === 'generated' || index !== 1) &&
+        <li key={step} aria-current={index === current ? 'step' : undefined} data-done={index < current}>{step}</li>)}
+    </ol>
     <div className="pet-generation-label">
       <span role="status">{title}</span>
       <time dateTime={`PT${seconds}S`} aria-hidden="true">已用 {elapsed}</time>
@@ -41,11 +69,13 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
   const [removingBackground, setRemovingBackground] = useState(false);
   const [motionDraft, setMotionDraft] = useState<CustomPetDraft>();
   const [motionBusy, setMotionBusy] = useState(false);
+  const uploadInput = useRef<HTMLInputElement>(null);
   if (!settings) return null;
 
   const { prompt, name, draft, status, request, error, notice } = petCreation;
   const busy = status !== 'idle';
   const visible = settings.pet.visible !== false;
+  const reviewPending = draft?.quality?.status === 'needs_review';
   const legacyPet = settings.pet.customCharacters.find((character) =>
     character.id === settings.pet.currentCharacter && typeof character.spriteUrl === 'string' &&
     character.spriteUrl.startsWith('petpilot-pet://') && character.cutout !== true);
@@ -89,14 +119,17 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
       setRemovingBackground(false);
     }
   };
-  const generatePet = async () => {
+  const makePet = async (file?: File) => {
     const id = crypto.randomUUID();
+    const source = file ? 'imported' : 'generated';
     setPetCreation((previous) => ({ ...previous, status: 'generating', error: undefined, notice: undefined,
-      request: { id, startedAt: Date.now() } }));
+      request: { id, startedAt: Date.now(), source } }));
     try {
-      const next = await window.pilotAPI.generateCustomPet(prompt, id);
+      const next = file ? await window.pilotAPI.importCustomPet(await preparePetUpload(file), prompt, id)
+        : await window.pilotAPI.generateCustomPet(prompt, id);
       setPetCreation((previous) => previous.request?.id === id
-        ? { ...previous, draft: next, request: undefined, status: 'idle' } : previous);
+        ? { ...previous, draft: next, request: undefined, status: 'idle',
+          name: file && !previous.name ? file.name.replace(/\.[^.]+$/, '').slice(0, 30) : previous.name } : previous);
     } catch (failure) {
       const message = (failure as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '');
       const cancelled = message === '已取消生成。';
@@ -176,8 +209,13 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
           disabled={motionBusy || busy} onClick={editMotion}>
           {motionBusy ? '正在识别可动部位…' : Array.isArray(selectedGenerated.motion) ? '调整当前宠物动画' : '为当前宠物生成动画'}
         </button>}
+        {selectedGenerated && visible && parsePetActions(selectedGenerated.actions).length > 0 &&
+          <div className="pet-creator-actions" aria-label="在桌面播放角色动作">
+            {parsePetActions(selectedGenerated.actions).map((action) => <button type="button" className="btn" key={action}
+              onClick={() => void window.pilotAPI.playPetAction(action)}>{PET_ACTIONS[action]}</button>)}
+          </div>}
         {motionDraft && <div className="pet-saved-motion">
-          <PetMotionEditor key={motionDraft.id} src={motionDraft.previewUrl} parts={motionDraft.motion}
+          <PetMotionEditor key={motionDraft.id} src={motionDraft.previewUrl} parts={motionDraft.motion} actions={motionDraft.actions}
             onChange={(motion) => setMotionDraft({ ...motionDraft, motion })} />
           <div className="pet-creator-actions">
             <button type="button" className="btn" disabled={motionBusy} onClick={() => setMotionDraft(undefined)}>取消</button>
@@ -191,14 +229,14 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
       </div>
 
       <section className="panel-card" aria-labelledby="generate-pet-heading">
-        <h3 id="generate-pet-heading">离线 AI 生成宠物</h3>
+        <h3 id="generate-pet-heading">离线制作宠物</h3>
         <div className="pet-creator">
           <div>
             <div className="form-field">
-              <label htmlFor="custom-pet-prompt">描述你的桌面角色</label>
+              <label htmlFor="custom-pet-prompt">描述角色和想要的动作</label>
               <textarea id="custom-pet-prompt" rows={4} maxLength={600}
                 value={prompt} disabled={busy}
-                placeholder="例如，穿黄色雨衣的人物、戴围巾的小猫，或一株多肉植物"
+                placeholder="例如，戴围巾的小猫，平时摇尾巴，互动时扑跃"
                 onChange={(event) => {
                   const value = event.target.value;
                   setPetCreation((previous) => ({ ...previous, prompt: value }));
@@ -206,20 +244,31 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
               />
             </div>
             <div className="pet-creator-actions">
-              <button type="button" className="btn btn-primary" disabled={busy || motionBusy || !prompt.trim()} onClick={generatePet}>
-                {status === 'generating' ? '正在生成…' : draft ? '重新生成' : '生成宠物'}
+              <button type="button" className="btn btn-primary" disabled={busy || motionBusy || !prompt.trim()} onClick={() => void makePet()}>
+                {status === 'generating' && request?.source === 'generated' ? '正在生成…' : draft?.source === 'generated' ? '重新生成' : '生成宠物'}
               </button>
-              {request && <button type="button" className="btn" disabled={request.cancelling} onClick={cancelGeneration}>
+              <button type="button" className="btn" disabled={busy || motionBusy} onClick={() => uploadInput.current?.click()}>
+                上传图片
+              </button>
+              <input type="file" id="custom-pet-upload" aria-label="上传本地宠物图片" ref={uploadInput} hidden
+                accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                onChange={(event) => {
+                  const file = event.currentTarget.files?.[0];
+                  event.currentTarget.value = '';
+                  if (file && !busy && !motionBusy) void makePet(file);
+                }} />
+              {request && <button type="button" className="btn" disabled={request.cancelling || request.source === 'imported' && !request.progress} onClick={cancelGeneration}>
                 取消生成
               </button>}
             </div>
             {request ? <PetGenerationProgress {...request} />
-              : <p className="pet-creator-hint" role="status">{notice || '在此设备上生成，无需网络或 API Key。'}</p>}
+              : <p className="pet-creator-hint" role="status">{notice || '支持 PNG、JPG、WebP。上传时可只描述动作，图片在本机处理。'}</p>}
             {error && <p className="pet-creator-error" role="alert">{error}</p>}
           </div>
           {draft && <div className="pet-creator-preview">
-            <PetMotionEditor key={draft.id} src={draft.previewUrl} parts={draft.motion}
+            <PetMotionEditor key={draft.id} src={draft.previewUrl} parts={draft.motion} actions={draft.actions}
               onChange={(motion) => setPetCreation((previous) => ({ ...previous, draft: { ...draft, motion } }))} />
+            {draft.quality && <PetReview quality={draft.quality} />}
             <div className="form-field">
               <label htmlFor="custom-pet-name">宠物名称</label>
               <input type="text" id="custom-pet-name" value={name} maxLength={30} disabled={busy}
@@ -230,9 +279,12 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
               />
             </div>
             <div className="pet-creator-actions">
-              <button type="button" className="btn" disabled={busy || !name.trim()} onClick={() => void savePet(false)}>保存</button>
-              <button type="button" className="btn btn-primary" disabled={busy || !name.trim()} onClick={() => void savePet(true)}>
-                保存并使用
+              <button type="button" className="btn" disabled={busy || !name.trim()} onClick={() => void savePet(false)}>
+                {reviewPending ? '保存待确认稿' : '保存'}
+              </button>
+              <button type="button" id="custom-pet-save-and-use" className="btn btn-primary" disabled={busy || !name.trim()}
+                onClick={() => void savePet(true)}>
+                {reviewPending ? '使用当前预览' : '保存并使用'}
               </button>
             </div>
           </div>}

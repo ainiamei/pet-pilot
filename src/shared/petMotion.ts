@@ -1,10 +1,11 @@
 // Coordinates describe the cropped image, scaled from 0 to 1000 on each axis.
-export const PET_PART_KINDS = ['eye', 'arm', 'leg', 'tail', 'leaf', 'ear'] as const;
+export const PET_PART_KINDS = ['eye', 'arm', 'leg', 'tail', 'leaf', 'ear', 'wing'] as const;
 export type PetPartKind = typeof PET_PART_KINDS[number];
 export type PetPartBox = [number, number, number, number];
 export interface PetMotionPart {
   kind: PetPartKind;
   box: PetPartBox;
+  strength?: number;
 }
 export const MAX_PET_PARTS = 12;
 
@@ -21,7 +22,9 @@ export function parsePetMotion(value: unknown): PetMotionPart[] {
         (item.kind === 'eye' && (right - left > 250 || bottom - top > 250))) continue;
     if (parts.some((part) => part.kind === item.kind &&
         part.box.every((coordinate, index) => Math.abs(coordinate - box[index]) < 24))) continue;
-    parts.push({ kind: item.kind, box });
+    const strength = typeof item.strength === 'number' && Number.isFinite(item.strength)
+      ? Math.max(0.25, Math.min(1, item.strength)) : undefined;
+    parts.push({ kind: item.kind, box, ...(strength !== undefined ? { strength } : {}) });
     if (parts.length === MAX_PET_PARTS) break;
   }
   return parts;

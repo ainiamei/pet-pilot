@@ -35,6 +35,9 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { CanvasStore } from './src/main/store/canvasStore'",
   "export { DemoRecorder } from './src/main/drivers/demoRecorder'",
   "export { cutOutPet } from './src/main/companion/petCutout'",
+  "export { PetQualityMemory } from './src/main/companion/petQualityMemory'",
+  "export { measureMask, selectPetRevision } from './src/main/companion/petQuality'",
+  "export { actionFrame, choosePetActions } from './src/shared/petActions'",
   "export { trackDiffusionSampling } from './src/main/models/diffusionProgress'",
   "export { offlineBrowserField, readLabelledPageValue } from './src/main/agent/offlineBrowserField'",
   "export { parameterizeMacro } from './src/main/drivers/macroParameters'"
@@ -48,7 +51,8 @@ const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPri
   AppStore, AppUpdaterManager, collectHarnessEvidence, learnHarness, HarnessMemory, extractPathMemory, extractModelMemories, containsMemorySecret,
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
   MailConnector, readIcsEvents, WinAgendaConnector, inspectOfficeFile, CanvasStore, DemoRecorder, parameterizeMacro, cutOutPet,
-  offlineBrowserField, readLabelledPageValue, trackDiffusionSampling } = require(bundle);
+  offlineBrowserField, readLabelledPageValue, trackDiffusionSampling, PetQualityMemory,
+  measureMask, selectPetRevision, actionFrame, choosePetActions } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -954,6 +958,45 @@ function testPetSamplingProgress() {
   assert.deepEqual(samples, [{ step: 1, total: 14 }, { step: 3, total: 14 }, { step: 14, total: 14 }]);
 }
 
+async function testPetQualityHarness() {
+  const file = path.join(scratch, 'pet-mask-observations.json');
+  let memory = new PetQualityMemory(file);
+  const record = (value, win = true) => memory.observe('imported', 'segment', 'tight', Buffer.from(value), win);
+  await record('image-1');
+  await record('image-1');
+  await record('image-2');
+  await record('image-3');
+  assert.equal(await memory.preferred('imported', 'segment'), 'segment', 'repeated or unconfirmed recipes stay inactive');
+  await record('image-4');
+  memory = new PetQualityMemory(file);
+  assert.equal(await memory.preferred('imported', 'segment'), 'tight');
+  assert.equal(await memory.preferred('generated', 'segment'), 'segment');
+  await record('image-5', false);
+  assert.equal(await memory.preferred('imported', 'segment'), 'segment', 'a regression revokes the preference');
+  for (const example of ['pose-1', 'pose-2', 'pose-3', 'pose-4']) {
+    await memory.observe('imported:arm-leg', 'standard', 'gentle', Buffer.from(example), true);
+  }
+  assert.equal(await memory.preferredMotion('imported:arm-leg'), 'gentle');
+  assert.equal(await memory.preferredMotion('imported:leaf'), 'standard');
+
+  assert.equal(selectPetRevision(['anatomy', 'motion'], true, new Set()), 'redraw');
+  assert.equal(selectPetRevision(['background'], false, new Set()), 'mask');
+  assert.equal(selectPetRevision(['deformation'], false, new Set()), 'rig');
+  assert.equal(selectPetRevision(['motion'], false, new Set(['rig'])), undefined);
+  const subjects = Buffer.alloc(90 * 90 * 4);
+  for (let y = 10; y < 65; y++) for (let x = 6; x < 31; x++) subjects[(y * 90 + x) * 4 + 3] = 255;
+  const connected = measureMask(subjects, 90, 90);
+  for (let y = 17; y < 68; y++) for (let x = 55; x < 83; x++) subjects[(y * 90 + x) * 4 + 3] = 255;
+  assert.ok(measureMask(subjects, 90, 90).isolation < connected.isolation - 0.35);
+
+  assert.deepEqual(choosePetActions(['wave', 'pounce'], '绿叶植物', [{ kind: 'leaf' }]), ['sway', 'bloom']);
+  assert.equal(choosePetActions(['wave'], '美少女战士，角色的招牌动作是变身', [{ kind: 'arm' }])[0], 'transform');
+  assert.equal(choosePetActions([], '橘猫', [{ kind: 'tail' }, { kind: 'leg' }])[0], 'wag');
+  const start = actionFrame('transform', 0), middle = actionFrame('transform', 1), end = actionFrame('transform', 2.5);
+  assert.ok(start.lift === 0 && start.glow === 0 && middle.lift > 0 && middle.parts.arm < 0 &&
+    Math.abs(end.lift) < 0.001 && Math.abs(end.glow) < 0.001);
+}
+
 async function testPetPartMotion() {
   const script = buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', contents: `
     import { PetMotionPlayer } from './src/renderer/shared/petMotionPlayer';
@@ -997,11 +1040,13 @@ async function testPetPartMotion() {
         const moving = at({ time: 1.15, ...pose });
         let pixels = 0;
         let changedOutside = 0;
+        let changedAlpha = 0;
         let darkBefore = 0;
         let darkAfter = 0;
         for (let y = 0; y < 120; y++) {
           for (let x = 0; x < 120; x++) {
             const p = (x + y * 120) * 4;
+            if (still[p + 3] !== moving[p + 3]) changedAlpha++;
             if (x >= 33 && x < 58 && y >= 27 && y < 56) {
               if (still[p] < 95 && still[p + 3] > 220) darkBefore++;
               if (moving[p] < 95 && moving[p + 3] > 220) darkAfter++;
@@ -1012,10 +1057,16 @@ async function testPetPartMotion() {
             }
           }
         }
-        return { pixels, changedOutside, darkBefore, darkAfter, transparentCorner: moving[3] === 0 };
+        return { pixels, changedOutside, changedAlpha, darkBefore, darkAfter, transparentCorner: moving[3] === 0 };
       };
       return {
         eye: measure('eye', { blinkDuration: 0.07 }),
+        edgeEye: (() => {
+          boxes.eye = [125, 70, 280, 250];
+          const result = measure('eye', { blinkDuration: 0.07 });
+          boxes.eye = [305, 255, 445, 445];
+          return result;
+        })(),
         tail: measure('tail', { motion: 'idle' }),
         leaf: measure('leaf', { motion: 'idle' }),
         arm: measure('arm', { motion: 'idle', rightPawTap: 1 }),
@@ -1027,6 +1078,8 @@ async function testPetPartMotion() {
     })()`);
     assert.ok(result.validated);
     assert.equal(result.reduced.pixels, 0);
+    assert.equal(result.eye.changedAlpha, 0);
+    assert.equal(result.edgeEye.changedAlpha, 0);
     assert.ok(result.eye.darkAfter < result.eye.darkBefore * 0.65, 'the eye actually closes');
     for (const part of ['eye', 'tail', 'leaf', 'arm', 'leg']) {
       assert.ok(result[part].pixels > 10, part + ' moves independently');
@@ -1055,7 +1108,7 @@ app.whenReady().then(async () => {
   try {
     for (const [name, run] of Object.entries({ remote: testRemote, telegram: testTelegramTransport, profiles: testProfiles,
       research: testResearch, privateResearch: testPrivateResearch, symbols: testSymbols, morning: testMorning,
-      mailAndWindowsAgenda: testMailAndWindowsAgenda, appearance: testAppearance, petCutouts: testPetCutouts, petPartMotion: testPetPartMotion, petSampling: testPetSamplingProgress,
+      mailAndWindowsAgenda: testMailAndWindowsAgenda, appearance: testAppearance, petCutouts: testPetCutouts, petPartMotion: testPetPartMotion, petSampling: testPetSamplingProgress, petQualityHarness: testPetQualityHarness,
       offlineBrowserRead: testOfflineBrowserRead,
       grounderSettings: testGrounderSettings, updater: testUpdater,
       durableTasks: testDurableTasks, taskLanes: testTaskLanes, taskSessionRetention: testTaskSessionRetention,

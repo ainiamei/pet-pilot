@@ -1,5 +1,5 @@
 import { nativeImage } from 'electron';
-import { MAX_PET_PARTS, PET_PART_KINDS, parsePetMotion, type PetMotionPart, type PetPartBox } from '../../shared/petMotion';
+import { MAX_PET_PARTS, PET_PART_KINDS, parsePetMotion, type PetMotionPart, type PetPartBox, type PetPartKind } from '../../shared/petMotion';
 import { askBundledVision } from '../models/offlineVision';
 
 const schema = {
@@ -58,13 +58,14 @@ function refineEyeBoxes(parts: PetMotionPart[], bitmap: Buffer, width: number, h
   });
 }
 
-export async function detectPetMotion(png: Buffer, signal?: AbortSignal): Promise<PetMotionPart[]> {
+export async function detectPetMotion(png: Buffer, signal?: AbortSignal, focus: PetPartKind[] = []): Promise<PetMotionPart[]> {
   const data = 'data:image/png;base64,' + png.toString('base64');
   const prompt = [
     'Locate the visible moving parts of this single character. Output JSON only.',
-    'For each visible eye, arm or front paw, leg or hind paw, tail, separate plant leaf or flexible stem, and ear, return one tight box.',
-    'Use labels eye, arm, leg, tail, leaf, ear. Include each visible eye separately. Include a tail only if you see one. A plain plant has no eyes or limbs.',
-    'Boxes are [left, top, right, bottom] on a 0–1000 normalized coordinate grid across the entire image. Exclude the torso, face as a whole, background, and anything hidden.'
+    'For each visible eye, arm or front paw, leg or hind paw, tail, separate plant leaf, flexible stem or petal group, ear, and wing, return one tight box.',
+    'Use labels eye, arm, leg, tail, leaf, ear, wing. Include each visible eye separately. Include a tail only if you see one. A plain plant has no eyes or limbs.',
+    'Boxes are [left, top, right, bottom] on a 0–1000 normalized coordinate grid across the entire image. Exclude the torso, face as a whole, background, and anything hidden.',
+    focus.length ? 'Recheck these labels carefully, including small or partly occluded parts: ' + focus.join(', ') : ''
   ].join(' ');
   let result: PetMotionPart[];
   try {

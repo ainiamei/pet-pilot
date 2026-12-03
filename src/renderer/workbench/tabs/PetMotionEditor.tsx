@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { MAX_PET_PARTS, PET_PART_KINDS, parsePetMotion, type PetMotionPart, type PetPartBox, type PetPartKind } from '../../../shared/petMotion';
+import { actionFrame, PET_ACTIONS, type PetActionId } from '../../../shared/petActions';
 import { PetMotionPlayer } from '../../shared/petMotionPlayer';
 
 const partNames: Record<PetPartKind, string> = {
-  eye: '眼睛', arm: '手臂或前爪', leg: '腿或后爪', tail: '尾巴', leaf: '叶片或枝条', ear: '耳朵'
+  eye: '眼睛', arm: '手臂或前爪', leg: '腿或后爪', tail: '尾巴', leaf: '叶片或枝条', ear: '耳朵', wing: '翅膀'
 };
 type Point = [number, number];
 const previewModes = [['idle', '待机'], ['walk', '行走'], ['happy', '互动']] as const;
 type PreviewMode = typeof previewModes[number][0];
 
-export default function PetMotionEditor({ src, parts, onChange }: {
+export default function PetMotionEditor({ src, parts, actions, onChange }: {
   src: string;
   parts: PetMotionPart[];
+  actions?: PetActionId[];
   onChange: (parts: PetMotionPart[]) => void;
 }) {
   const image = useRef<HTMLImageElement>(null);
@@ -19,6 +21,8 @@ export default function PetMotionEditor({ src, parts, onChange }: {
   const start = useRef<Point | undefined>(undefined);
   const [size, setSize] = useState<[number, number]>();
   const [mode, setMode] = useState<PreviewMode>('idle');
+  const [action, setAction] = useState<PetActionId>();
+  const [playback, setPlayback] = useState(0);
   const [editing, setEditing] = useState(false);
   const [kind, setKind] = useState<PetPartKind>('eye');
   const [cursor, setCursor] = useState<Point>();
@@ -35,31 +39,48 @@ export default function PetMotionEditor({ src, parts, onChange }: {
     output.width = motion.canvas.width;
     output.height = motion.canvas.height;
     const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
-    let frame = 0;
+    let raf = 0;
     let began = 0;
     const animate = (now: number) => {
       began ||= now;
       const time = (now - began) / 1000;
       const elapsedBlink = (time + 2.3) % 3.8;
+      const sequence = action && !reduce.matches ? actionFrame(action, time) : undefined;
+      const frame = sequence && time < sequence.duration ? sequence : undefined;
       const posed = motion.render({
         time, motion: mode === 'walk' ? 'walk' : 'idle', happyTimer: mode === 'happy' ? 1 : 0,
-        blinkDuration: Math.max(0, 0.14 - elapsedBlink), reducedMotion: reduce.matches
+        blinkDuration: Math.max(0, 0.14 - elapsedBlink), partPose: frame?.parts, reducedMotion: reduce.matches
       });
       context.clearRect(0, 0, output.width, output.height);
+      context.save();
+      if (frame) {
+        context.translate(output.width / 2, output.height / 2 - frame.lift * output.height / 170);
+        context.rotate(frame.angle);
+        context.scale(0.83, 0.83 * frame.scaleY);
+        if (frame.glow > 0) {
+          context.strokeStyle = `rgba(145, 92, 212, ${frame.glow})`;
+          context.lineWidth = 2;
+          context.beginPath();
+          context.ellipse(0, 0, output.width * 0.5, output.height * 0.49, 0, -Math.PI, 1.8 * frame.glow);
+          context.stroke();
+        }
+        context.translate(-output.width / 2, -output.height / 2);
+      }
       context.drawImage(posed, 0, 0);
+      context.restore();
       output.dataset.ready = 'true';
-      if (!reduce.matches) frame = requestAnimationFrame(animate);
+      if (!reduce.matches) raf = requestAnimationFrame(animate);
     };
     const observer = new IntersectionObserver(([entry]) => {
-      cancelAnimationFrame(frame);
-      if (entry.isIntersecting) frame = requestAnimationFrame(animate);
+      cancelAnimationFrame(raf);
+      if (entry.isIntersecting) raf = requestAnimationFrame(animate);
     });
     observer.observe(output);
     return () => {
       observer.disconnect();
-      cancelAnimationFrame(frame);
+      cancelAnimationFrame(raf);
     };
-  }, [editing, mode, parts, size, src]);
+  }, [action, editing, mode, parts, playback, size, src]);
 
   const boxBetween = (a: Point, b: Point): PetPartBox =>
     [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
@@ -128,8 +149,8 @@ export default function PetMotionEditor({ src, parts, onChange }: {
       </div>
       <div className="pet-creator-actions pet-motion-controls">
         {!editing && parts.length > 0 && previewModes.map(([value, label]) =>
-          <button type="button" className="btn" key={value} aria-pressed={mode === value}
-            onClick={() => setMode(value)}>{label}</button>)}
+          <button type="button" className="btn" key={value} aria-pressed={!action && mode === value}
+            onClick={() => { setAction(undefined); setMode(value); }}>{label}</button>)}
         <button type="button" className="btn" aria-pressed={editing} onClick={() => {
           start.current = undefined;
           setCursor(undefined);
@@ -138,6 +159,10 @@ export default function PetMotionEditor({ src, parts, onChange }: {
           setEditing(!editing);
         }}>{editing ? '预览动作' : '校准部位'}</button>
       </div>
+      {!editing && parts.length > 0 && actions && actions.length > 0 && <div className="pet-creator-actions pet-motion-controls" aria-label="标志动作预览">
+        {actions.map((value) => <button type="button" className="btn" key={value} aria-pressed={action === value}
+          onClick={() => { setAction(value); setPlayback(playback + 1); }}>{PET_ACTIONS[value]}</button>)}
+      </div>}
       {!parts.length && !editing && <p className="pet-creator-hint">未识别到可动部位，可手动标记。</p>}
       {editing && <>
         <label className="pet-motion-kind">新增部位
