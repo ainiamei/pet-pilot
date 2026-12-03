@@ -64,8 +64,8 @@ function requestsImageGeneration(text: string): boolean {
 }
 
 function requestsImageText(text: string): boolean {
-  return /OCR|识读|识别|提取|读取|读出|抄录|转录|转写|\b(?:read|recognize|transcribe|extract)\b/i.test(text) &&
-    /OCR|文字|文本|字[符母]|数字|号码|代码|编号|\b(?:text|digits?|numbers?|characters?|code)\b/i.test(text);
+  return /OCR|识读|識讀|识别|識別|提取|擷取|读取|讀取|读出|讀出|抄录|抄錄|转录|轉錄|转写|轉寫|\b(?:read|recognize|transcribe|extract)\b/i.test(text) &&
+    /OCR|文字|文本|字[符母]|数字|數字|号码|號碼|代码|代碼|编号|編號|\b(?:text|digits?|numbers?|characters?|code)\b/i.test(text);
 }
 
 function isImageQuestion(text: string): boolean {
@@ -1329,7 +1329,7 @@ ${message.attachments.join('\n')}` : '';
             if (this.modelRouter.usesBundledText(settings.ai) && requestsImageText(message.content)) {
               for (const file of images.files) {
                 abortController.signal.throwIfAborted();
-                const read = await this.osDriver.recognizeImageText?.(file, digitCount, abortController.signal);
+                const read = await this.osDriver.recognizeImageText?.(file, digitCount, abortController.signal, message.content);
                 if (read?.trim()) localText.push(read.trim());
               }
             }

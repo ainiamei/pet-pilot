@@ -4,12 +4,13 @@ import path from 'node:path';
 import { app, nativeImage } from 'electron';
 import type { Worker } from 'tesseract.js';
 
-export async function recognizeOfflineText(file: string, digits: boolean, signal?: AbortSignal): Promise<string> {
+export async function recognizeOfflineText(file: string, digits: boolean, signal?: AbortSignal, languageHint = ''): Promise<string> {
   const deadline = AbortSignal.any([AbortSignal.timeout(25000), ...(signal ? [signal] : [])]);
   const root = app.isPackaged ? path.join(process.resourcesPath, 'offline')
     : path.join(app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
   const langPath = path.join(root, 'ocr');
-  const languages = digits ? ['eng'] : ['eng', 'chi_sim', 'chi_tra'];
+  const chinese = /繁[体體]|正體|[這讀識圖擷]|traditional chinese/i.test(languageHint) ? 'chi_tra' : 'chi_sim';
+  const languages = digits ? ['eng'] : [chinese, 'eng'];
   let worker: Worker | undefined;
   let listener: ReturnType<typeof addAbortListener> | undefined;
   let abandoned = false;
@@ -40,8 +41,15 @@ export async function recognizeOfflineText(file: string, digits: boolean, signal
         return '';
       }
       worker = active;
-      await active.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
-      const { data } = await active.recognize(image.toPNG());
+      const png = image.toPNG();
+      await active.setParameters({ tessedit_pageseg_mode: digits ? PSM.SPARSE_TEXT : PSM.AUTO });
+      let { data } = await active.recognize(png);
+      if (!digits && data.confidence < 88) {
+        deadline.throwIfAborted();
+        await active.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK });
+        const block = await active.recognize(png);
+        if (block.data.confidence > data.confidence) data = block.data;
+      }
       return data.confidence >= 38 ? data.text.trim().slice(0, 12000) : '';
     })();
     return await Promise.race([reading, finished, workerFailure]);

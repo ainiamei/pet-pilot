@@ -695,10 +695,10 @@ export class OSDriver {
     return Array.isArray(data.ocr) ? data.ocr : [];
   }
 
-  async recognizeImageText(file: string, digitCount?: number, signal?: AbortSignal): Promise<string> {
+  async recognizeImageText(file: string, digitCount?: number, signal?: AbortSignal, languageHint?: string): Promise<string> {
     signal?.throwIfAborted();
     if (process.platform !== 'darwin' || digitCount) {
-      const text = await recognizeOfflineText(file, Boolean(digitCount), signal);
+      const text = await recognizeOfflineText(file, Boolean(digitCount), signal, languageHint);
       if (process.platform !== 'darwin' ||
           (text.normalize('NFKC').match(/[0-9]+/g) ?? []).some((item) => item.length === digitCount)) return text;
     }
@@ -714,7 +714,7 @@ export class OSDriver {
       if (found.size === 1) return fast;
     }
     const text = await read('cpu', 24000);
-    return text || (digitCount ? '' : recognizeOfflineText(file, false, signal));
+    return text || (digitCount ? '' : recognizeOfflineText(file, false, signal, languageHint));
   }
 
   private async captureMacScreen(displayId: number, bounds: CapturedScreen['displayBounds'], width: number, withOcr: boolean) {
