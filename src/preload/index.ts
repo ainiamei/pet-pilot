@@ -132,6 +132,8 @@ const pilotAPI = {
   compactSession: (id: string) => ipcRenderer.invoke('pilot:compact-session', id),
   sendAgentPrompt: (params: unknown) => ipcRenderer.invoke('pilot:send-prompt', params),
   resumeTask: (sessionId: string, assistantMessageId: string) => ipcRenderer.invoke('pilot:resume-task', { sessionId, assistantMessageId }),
+  reopenCheckpointPage: (sessionId: string, assistantMessageId: string) =>
+    ipcRenderer.invoke('pilot:reopen-checkpoint-page', { sessionId, assistantMessageId }),
   backgroundTasks: () => ipcRenderer.invoke('pilot:background-tasks'),
   onBackgroundTasks: (cb: (tasks: unknown) => void) => {
     const listen = (_: Electron.IpcRendererEvent, tasks: unknown) => cb(tasks);

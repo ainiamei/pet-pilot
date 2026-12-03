@@ -422,16 +422,46 @@ export class AgentOrchestrator {
       executionId: original.executionId, remote: checkpoint.restricted }, checkpoint);
   }
 
+  async reopenCheckpointPage(sessionId: string, assistantMessageId: string): Promise<void> {
+    if (this.isBusy()) throw new Error('请等待当前前台任务结束。');
+    const session = this.store.getSession(sessionId);
+    const checkpoint = session?.checkpoint;
+    if (!session || !checkpoint || checkpoint.assistantMessageId !== assistantMessageId ||
+        !checkpoint.browserTabId || !checkpoint.browserUrl || !checkpoint.browserProfile) {
+      throw new Error('找不到该任务的受控浏览器检查点。');
+    }
+    const controller = new AbortController();
+    this.activeAbort = controller;
+    try {
+      const state = this.browserEngine.getState();
+      const savedTab = state.tabs?.find((tab) => tab.id === checkpoint.browserRecoveryTabId ||
+        (tab.id === checkpoint.browserTabId && tab.url === checkpoint.browserUrl));
+      if (savedTab?.profile === checkpoint.browserProfile) this.browserEngine.switchTab(savedTab.id);
+      else {
+        const tabId = await this.browserEngine.newTab(checkpoint.browserUrl, checkpoint.browserProfile);
+        controller.signal.throwIfAborted();
+        checkpoint.browserRecoveryTabId = tabId;
+        this.store.upsertSession(session, true);
+        this.onSessionUpdate(session);
+      }
+      this.browserEngine.showInteractiveWindow(this.getWorkbenchWindow());
+    } finally {
+      if (this.activeAbort === controller) this.activeAbort = null;
+    }
+  }
+
   private async runTurn(params: TaskRequest, resume?: TaskCheckpoint): Promise<AgentSession> {
     if (this.isBusy()) throw new Error('已有任务正在执行。');
 
     const mode = params.mode || 'auto';
     const isolated = mode === 'background';
     const restricted = isolated || params.remote === true;
+    const verificationDriver = restricted || mode === 'safe_code' ? undefined : this.osDriver;
     const stored = this.store.getSettings();
     const settings = restricted ? { ...stored, ai: { ...stored.ai, requireApprovalForSensitive: true } } : stored;
     let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
     if (!session) {
+      if (params.sessionId || restricted) throw new Error('原任务会话及其工作目录已不存在。');
       const shortTitle = params.prompt.trim().slice(0, 24) || '新助手会话';
       session = this.store.createSession(shortTitle, settings.workspaceDir);
     } else if (session.messages.length === 0) {
@@ -477,6 +507,8 @@ export class AgentOrchestrator {
       checks: resume?.checks ?? [],
       actionAttempted: resume?.actionAttempted ?? false,
       browserTabId: resume?.browserTabId,
+      browserRecoveryTabId: resume?.browserRecoveryTabId,
+      browserEffectsNeedReview: resume?.browserEffectsNeedReview,
       browserProfile: resume?.browserProfile ?? params.browserProfile,
       restricted,
       browserEffects: [...(resume?.browserEffects ?? [])],
@@ -562,11 +594,34 @@ export class AgentOrchestrator {
       let mustObserve = Boolean(resume);
       let workflowVerification: boolean | undefined;
       const agendaResults: boolean[] = [];
-      if (!isolated && resume?.browserTabId && !this.browserEngine.isUsingExternalCdp()) {
+      if (!isolated && resume) {
         const state = this.browserEngine.getState();
-        const target = state.tabs?.find((tab) => tab.id === resume.browserTabId);
-        const active = state.tabs?.find((tab) => tab.id === state.activeTabId);
+        const external = this.browserEngine.isUsingExternalCdp();
+        const tabs = external ? [] : (state.tabs ?? []).filter((tab) => tab.profile === pinnedProfile);
+        const target = tabs.find((tab) => tab.id === resume.browserTabId);
+        const active = tabs.find((tab) => tab.id === state.activeTabId);
         if (target && active?.openerId !== target.id) this.browserEngine.switchTab(target.id);
+        const currentExternalTab = external ? this.browserEngine.getActionTabId() : undefined;
+        const lostReceiptContext = checkpoint.browserEffects!.some((effect) => {
+          if (effect.receipt?.confirmed) return false;
+          if (!effect.originTabId) return !target && !currentExternalTab;
+          return effect.originTabId !== currentExternalTab &&
+            !tabs.some((tab) => tab.id === effect.originTabId || tab.openerId === effect.originTabId);
+        });
+        if (lostReceiptContext) {
+          checkpoint.browserEffectsNeedReview = true;
+        }
+        const replacement = target?.url !== resume.browserUrl &&
+          tabs.find((tab) => tab.id === resume.browserRecoveryTabId && tab.url === resume.browserUrl);
+        if (replacement && !resume.actionAttempted && !checkpoint.browserEffects!.length) {
+          this.browserEngine.switchTab(replacement.id);
+          taskChecks = taskChecks.map((check) =>
+            (check.type === 'page_text' || check.type === 'input_value') && check.tabId === resume.browserTabId &&
+            check.url === replacement.url ? { ...check, tabId: replacement.id } : check);
+          checkpoint.checks = taskChecks;
+          checkpoint.browserTabId = replacement.id;
+          checkpoint.browserRecoveryTabId = undefined;
+        }
       }
       const browserEffects = new BrowserEffectJournal(checkpoint.browserEffects!, () => saveCheckpoint(undefined, undefined, undefined, true));
       const prepareBrowserAction = async (args: Record<string, unknown>, anchors?: BrowserRefAnchors) => {
@@ -605,7 +660,7 @@ export class AgentOrchestrator {
               (t) =>
                 t.function.name !== 'desktop_app_control' &&
                 t.function.name !== 'visual_screen_fallback' &&
-                t.function.name !== 'os_script' && t.function.name !== 'run_app_skill'
+                t.function.name !== 'os_script' && t.function.name !== 'run_app_skill' && t.function.name !== 'execute_gui_macro'
             )
           : BUILTIN_TOOL_SPECS;
       const dynamicPluginTools = restricted ? [] : this.pluginManager.getDynamicToolSpecs();
@@ -616,6 +671,7 @@ export class AgentOrchestrator {
         restrictedTools.add('request_user_takeover');
       }
       const availableTools = [...(restricted ? baseTools.filter((tool) => restrictedTools.has(tool.function.name)) : baseTools), ...dynamicPluginTools];
+      const allowedTools = new Set(availableTools.map((tool) => tool.function.name));
 
       const platformName =
         process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
@@ -710,7 +766,7 @@ ${session.goal}` : '',
           if (proof.type === 'file_output' && restricted) {
             try { assertTaskPath(session.workspaceDir, proof.path); } catch { return false; }
           }
-          const [matches] = await verifyTaskChecks([proof], this.browserEngine, isolated ? undefined : this.osDriver, pinnedProfile);
+          const [matches] = await verifyTaskChecks([proof], this.browserEngine, verificationDriver, pinnedProfile);
           // Only an exact pre-recorded file digest proves a write interrupted before it could report success.
           if (matches && (entry.status === 'reported' || (proof.type === 'file_output' && proof.content))) {
             entry.status = 'verified';
@@ -721,7 +777,7 @@ ${session.goal}` : '',
         withProof.forEach((entry, index) => {
           if (entry.proof?.type === 'file_output') latestFiles.set(entry.proof.path, liveProofs[index]);
         });
-        unresolvedExternalAction = Boolean(checkpoint.olderUnverifiedActions || checkpoint.recentActions.some(blocksMutationRecovery) ||
+        unresolvedExternalAction = Boolean(checkpoint.browserEffectsNeedReview || checkpoint.olderUnverifiedActions || checkpoint.recentActions.some(blocksMutationRecovery) ||
           [...latestFiles.values()].includes(false));
         saveCheckpoint(resume.reason, undefined, resume.nextStep, true);
         apiMessages.push({ role: 'system', content: [
@@ -740,7 +796,8 @@ ${session.goal}` : '',
                 verifiedNow: liveProofs[withProof.findIndex((action) => action.proof === proof)]
               } : undefined
             })),
-            unresolvedExternalAction
+            unresolvedExternalAction,
+            browserEffectsNeedReview: checkpoint.browserEffectsNeedReview
           })
         ].join('\n') });
         if (session.compactedThroughMessageId && !this.getActiveHistory(session).includes(original)) {
@@ -874,9 +931,9 @@ ${message.attachmentDescription}` : '';
             if (check?.type === 'file_output') checks[index] = { ...check, content: check.content ?? output.content };
             else if (!checks.some((item) => item.type === 'office_content' && item.path === output.path)) checks.push(output);
           }
-          const results = verify ? await verifyTaskChecks(checks, this.browserEngine, this.osDriver, pinnedProfile) : [];
+          const results = verify ? await verifyTaskChecks(checks, this.browserEngine, verificationDriver, pinnedProfile) : [];
           if (abortController.signal.aborted) break;
-          const receipts = await browserEffects.verifyReceipts(this.browserEngine, pinnedProfile);
+          const receipts = await browserEffects.verifyReceipts(this.browserEngine, pinnedProfile, checkpoint.browserEffectsNeedReview);
           const finalTab = this.browserEngine.getActionTabId();
           const visibleChecks = checks.flatMap((check, index) => results[index] && check.type === 'page_text' ? [{ check, index }] : []);
           if (!receipts.some(Boolean) && visibleChecks.length && visibleChecks.every(({ check }) =>
@@ -885,6 +942,7 @@ ${message.attachmentDescription}` : '';
           }
           if (workflowVerification !== undefined) results.push(workflowVerification);
           results.push(...agendaResults, ...receipts);
+          if (checkpoint.browserEffectsNeedReview) results.push(false);
           if (abortController.signal.aborted) break;
           const browserOnly = assistantMsg.toolCalls?.every((call) => ['browser_control', 'set_task_checks', 'update_plan'].includes(call.name));
           const fallbackAllowed = verify && !browserReviewUsed && browserEvidenceTarget && browserOnly &&
@@ -981,7 +1039,7 @@ ${message.attachmentDescription}` : '';
           break;
         }
 
-        const takeover = !isolated && streamRes.toolCalls.find((call) => call.name === 'request_user_takeover');
+        const takeover = allowedTools.has('request_user_takeover') && streamRes.toolCalls.find((call) => call.name === 'request_user_takeover');
         if (takeover) {
           let args: Record<string, unknown>;
           try { args = JSON.parse(takeover.argumentsJson || '{}') || {}; } catch { args = {}; }
@@ -1074,10 +1132,14 @@ ${message.attachmentDescription}` : '';
             } else checkpoint.canVerifyBrowserFields = false;
           };
           try {
-            if (restricted && !restrictedTools.has(tc.name)) throw new Error('该工具需要在桌面端运行。');
+            if (!allowedTools.has(tc.name)) throw new Error(restricted ? '该工具需要在桌面端运行。' : '当前执行模式未开放该工具。');
             if (isolated && tc.name === 'set_task_checks' && Array.isArray(parsedArgs.checks) &&
                 parsedArgs.checks.some((check) => !['file_output', 'office_content'].includes(check?.type))) {
               throw new Error('后台任务只可以验收工作目录内的文件。');
+            }
+            if ((restricted || mode === 'safe_code') && tc.name === 'set_task_checks' && Array.isArray(parsedArgs.checks) &&
+                parsedArgs.checks.some((check) => ['desktop_text', 'window_title', 'desktop_value'].includes(check?.type))) {
+              throw new Error('当前执行模式无法读取桌面窗口作为验收条件。');
             }
             if (pinnedProfile && tc.name === 'browser_control') {
               releaseProfile = this.browserEngine.leaseProfile(pinnedProfile);
@@ -1305,9 +1367,9 @@ ${message.attachmentDescription}` : '';
                 workflowVerification = false;
                 const run = await runtime.run(String(parsedArgs.workflowId || ''), parsedArgs.inputs, parsedArgs.runKey, {
                   cwd: toolContext.currentCwd,
-                  tools: new Set(availableTools.map((spec) => spec.function.name)),
+                  tools: allowedTools,
                   signal: toolContext.signal,
-                  verify: (checks) => verifyTaskChecks(checks, this.browserEngine, this.osDriver, pinnedProfile),
+                  verify: (checks) => verifyTaskChecks(checks, this.browserEngine, verificationDriver, pinnedProfile),
                   call: async (name, args) => {
                     if (mustObserve && changesExternalState(name, args)) throw new Error('恢复任务后请先观察当前状态。');
                     const plugin = this.pluginManager.isDynamicPluginTool(name);

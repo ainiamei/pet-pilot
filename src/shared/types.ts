@@ -210,6 +210,7 @@ export interface BrowserEffectRecord {
   key: string;
   kind: 'submit' | 'upload';
   at: number;
+  originTabId?: string;
   receipt?: { check: BrowserCheck; confirmed: boolean };
 }
 
@@ -221,6 +222,8 @@ export interface TaskCheckpoint {
   reason?: string;
   browserUrl?: string;
   browserTabId?: string;
+  browserRecoveryTabId?: string;
+  browserEffectsNeedReview?: boolean;
   browserProfile?: BrowserProfile;
   restricted?: boolean;
   browserEffects?: BrowserEffectRecord[];

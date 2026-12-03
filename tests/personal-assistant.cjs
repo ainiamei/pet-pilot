@@ -19,6 +19,7 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { queryCodeSymbols } from './src/main/agent/codeSymbols'",
   "export { DurableTasks } from './src/main/agent/durableTasks'",
   "export { AppStore } from './src/main/store/appStore'",
+  "export { AppUpdaterManager } from './src/main/updater/autoUpdater'",
   "export { PersonalEvents } from './src/main/connectors/personalEvents'",
   "export { recordRegression } from './src/main/agent/regressionFeedback'",
   "export { isMorningBriefDue, formatMorningBrief } from './src/main/connectors/personalAgenda'"
@@ -28,7 +29,7 @@ process.env.NODE_PATH = path.resolve(__dirname, '../node_modules');
 require('node:module').Module._initPaths();
 const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, runDeepResearch, queryCodeSymbols,
   canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression,
-  AppStore } = require(bundle);
+  AppStore, AppUpdaterManager } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -295,6 +296,77 @@ function testAppearance() {
   fs.rmSync(file);
 }
 
+async function testUpdater() {
+  const manifests = {
+    '/older': { version: '1.9.9' },
+    '/same': { version: '1.10.0+fixture' },
+    '/newer': { tag_name: 'v1.11.0', html_url: 'https://example.test/release' },
+    '/beta': { version: '2.0.0-beta.2' },
+    '/invalid': { version: 'latest' }
+  };
+  const server = createServer(async (request, response) => {
+    if (request.url === '/slow') await wait(80);
+    response.end(JSON.stringify(manifests[request.url] || manifests['/newer']));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const updater = new AppUpdaterManager('1.10.0');
+  const input = (route) => updater.checkForUpdates(origin + route);
+  try {
+    assert.match((await updater.checkForUpdates()).statusMessage, /尚未配置/);
+    assert.match((await input('/older')).statusMessage, /高于更新源/);
+    assert.equal((await input('/same')).updateAvailable, false);
+    assert.equal((await input('/newer')).downloadUrl, 'https://example.test/release');
+    assert.equal((await input('/beta')).updateAvailable, false);
+    const invalid = await input('/invalid');
+    assert.match(invalid.statusMessage, /版本格式无效/);
+    assert.equal(invalid.downloadUrl, undefined);
+    const slow = input('/slow');
+    await input('/same');
+    assert.equal((await slow).latestVersion, '1.10.0');
+  } finally { await new Promise((resolve) => server.close(resolve)); }
+}
+
+async function testTaskSessionRetention() {
+  let store = new AppStore();
+  const file = path.join(scratch, 'retention-queue.json');
+  const workspaceDir = path.join(scratch, 'isolated-task');
+  fs.mkdirSync(workspaceDir);
+  const pendingSession = store.createSession('待执行任务', workspaceDir);
+  let executions = 0;
+  const dependencies = {
+    available: () => true,
+    session: (id) => store.getSession(id),
+    changed() {}, stop() {},
+    execute: async (job) => {
+      executions++;
+      const session = store.getSession(job.sessionId);
+      assert.equal(session.workspaceDir, workspaceDir);
+      session.messages.push({ role: 'assistant', executionId: job.id, runStatus: 'completed' });
+      return session;
+    }
+  };
+  let queue = new DurableTasks(file, dependencies);
+  store.preserveTaskSessions((id) => queue.ownsSession(id));
+  const enqueue = (id) => queue.enqueue({ sessionId: id, source: 'chat', prompt: 'fixture', label: 'fixture', mode: 'background', workspaceDir });
+  const task = enqueue(pendingSession.id);
+  for (let index = 0; index < 46; index++) store.createSession('普通会话 ' + index);
+  store = new AppStore();
+  queue = new DurableTasks(file, dependencies);
+  store.preserveTaskSessions((id) => queue.ownsSession(id));
+  assert.equal(store.getSession(pendingSession.id).workspaceDir, workspaceDir);
+  const changed = enqueue(store.createSession('changed', scratch).id);
+  const missing = enqueue('missing');
+  const status = (job) => queue.list().find((item) => item.id === job.id);
+  queue.drain();
+  await until(() => status(task).status === 'completed', 'Retained task did not run after restart');
+  queue.drain();
+  assert.match(status(changed).detail, /任务目录已变更/);
+  queue.drain();
+  assert.match(status(missing).detail, /原会话已丢失/);
+  assert.equal(executions, 1);
+}
+
 async function testDurableTasks() {
   const file = path.join(scratch, 'durable-queue.json');
   const sessions = new Map();
@@ -402,7 +474,8 @@ async function testEventsAndFeedback() {
 app.whenReady().then(async () => {
   try {
     for (const [name, run] of Object.entries({ remote: testRemote, telegram: testTelegramTransport, profiles: testProfiles,
-      research: testResearch, symbols: testSymbols, morning: testMorning, appearance: testAppearance, durableTasks: testDurableTasks, taskLanes: testTaskLanes,
+      research: testResearch, symbols: testSymbols, morning: testMorning, appearance: testAppearance, updater: testUpdater,
+      durableTasks: testDurableTasks, taskLanes: testTaskLanes, taskSessionRetention: testTaskSessionRetention,
       eventsAndFeedback: testEventsAndFeedback })) {
       await run();
       console.log('PASS ' + name);

@@ -6,6 +6,13 @@ import { newSubmissionReceipts, sameEvidenceTarget, type EvidenceTarget } from '
 export const BROWSER_EFFECT_LABEL = /提交|确认发送|发送|发布|立即支付|上传|删除|转账|确认订单|儲存|上傳|發送|\b(send|submit|publish|upload|pay|delete|place order)\b/i;
 export const BROWSER_ENTER = /(?:^|\+)(?:enter|return)$/i;
 
+export function isReceiptTab(browser: SemanticBrowserEngine, originTabId?: string): boolean {
+  if (!originTabId) return true;
+  const active = browser.getActionTabId();
+  return active === originTabId || (!browser.isUsingExternalCdp() &&
+    Boolean(browser.getState().tabs?.some((tab) => tab.id === active && tab.openerId === originTabId)));
+}
+
 export async function inspectBrowserEffect(args: Record<string, unknown>, browser: SemanticBrowserEngine) {
   const action = String(args.action ?? '');
   const key = typeof args.key === 'string' ? args.key.trim() : typeof args.text === 'string' ? args.text.trim() : '';
@@ -39,10 +46,10 @@ export class BrowserEffectJournal {
     return this.records.some((record) => record.key === key);
   }
 
-  reserve(key: string, kind: BrowserEffectRecord['kind'], receipt?: BrowserCheck) {
+  reserve(key: string, kind: BrowserEffectRecord['kind'], receipt?: BrowserCheck, originTabId?: string) {
     if (this.repeated(key)) throw new Error('上次操作结果仍待确认，已拦截重复提交或上传。请查阅回执或历史记录。');
     if (this.records.length >= 128) throw new Error('本次任务的提交记录过多，请核对结果后继续。');
-    this.records.push({ key, kind, at: Date.now(), receipt: receipt ? { check: receipt, confirmed: false } : undefined });
+    this.records.push({ key, kind, at: Date.now(), originTabId, receipt: receipt ? { check: receipt, confirmed: false } : undefined });
     this.save();
   }
 
@@ -80,13 +87,14 @@ export class BrowserEffectJournal {
     this.save();
   }
 
-  async verifyReceipts(browser: SemanticBrowserEngine, profile?: BrowserProfile): Promise<boolean[]> {
+  async verifyReceipts(browser: SemanticBrowserEngine, profile?: BrowserProfile, needsManualReview = false): Promise<boolean[]> {
     const withReceipts = this.records.filter((entry) => entry.receipt);
     return Promise.all(withReceipts.map(async (entry) => {
       const receipt = entry.receipt!;
       if (receipt.confirmed) return true;
       if (profile && profile !== browser.getState().profile) return false;
-      if (!await browser.verifyCheck(receipt.check).catch(() => false)) return false;
+      if (needsManualReview || !isReceiptTab(browser, entry.originTabId)) return false;
+      if (!await browser.verifyCheck(receipt.check).catch(() => false) || !isReceiptTab(browser, entry.originTabId)) return false;
       this.confirmReceipt(entry.key);
       return true;
     }));

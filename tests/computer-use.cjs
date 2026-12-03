@@ -34,7 +34,7 @@ function test(name, run) { cases.push({ name, run }); }
 
 function orchestrate(browser, rounds, options = {}) {
   const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-  const session = {
+  const session = options.session ?? {
     id: options.id || 'fixture', title: 'Fixture', messages: [],
     workspaceDir: options.workspace || scratch, currentCwd: options.workspace || scratch, fileDiffs: [], screenActions: []
   };
@@ -93,6 +93,39 @@ test('1. ordinary chat does not announce an executed task', async ({ browser }) 
   const run = orchestrate(browser, ['你好']);
   assert.equal(status(await run.run('auto', '你好')), 'answered');
   assert.equal(run.phases.at(-1).phase, 'idle');
+});
+
+test('1. a queued run with a missing explicit session cannot create a default workspace', async ({ browser }) => {
+  let recreated = false;
+  const run = orchestrate(browser, [], { dependencies: { store: {
+    getSettings: () => ({ ai: {}, workspaceDir: scratch }),
+    getSession: () => undefined,
+    createSession: () => { recreated = true; }
+  } } });
+  await assert.rejects(run.run('background'), /原任务会话及其工作目录已不存在/);
+  assert.equal(recreated, false);
+});
+
+test('1. code mode rejects hidden desktop operations at dispatch', async ({ browser }) => {
+  let desktopCalls = 0;
+  const run = orchestrate(browser, [
+    (_messages, tools) => {
+      assert.ok(!tools.some((tool) => ['execute_gui_macro', 'desktop_app_control'].includes(tool.function.name)));
+      return [
+        ['desktop_app_control', { action: 'list_apps' }],
+        ['execute_gui_macro', { steps: [] }],
+        ['set_task_checks', { checks: [{ type: 'window_title', expected: 'Fixture' }] }]
+      ];
+    },
+    (messages) => {
+      assert.ok(messages.slice(-3, -1).every(({ content }) => /当前执行模式未开放/.test(content)));
+      assert.match(messages.at(-1).content, /无法读取桌面窗口/);
+      return '当前模式只执行代码与网页工具。';
+    }
+  ], { dependencies: { osDriver: { listRunningApps: () => { desktopCalls++; return []; } } } });
+  const result = (await run.run('safe_code')).messages.at(-1);
+  assert.equal(result.toolCalls.filter((entry) => entry.status === 'error').length, 3);
+  assert.equal(desktopCalls, 0);
 });
 
 test('1. a verbal failure cannot complete an open plan', async ({ browser }) => {
@@ -396,6 +429,66 @@ test('3. changed output blocks resumed mutations across files and the browser', 
   assert.equal(status(await run.orchestrator.resumeTask(session.id, session.checkpoint.assistantMessageId)), 'needs_verification');
   assert.equal(fs.existsSync(path.join(scratch, 'must-not-continue.txt')), false);
   assert.equal(await currentContents(origin).executeJavaScript('window.submits'), 0);
+});
+
+test('3. a read-only checkpoint can reattach to an explicitly reopened page after restart', async ({ origin }) => {
+  const url = origin + '/form';
+  const originalBrowser = new SemanticBrowserEngine();
+  const newBrowser = new SemanticBrowserEngine();
+  newBrowser.showInteractiveWindow = () => {};
+  try {
+    const first = orchestrate(originalBrowser, [
+      [['browser_control', { action: 'navigate', url }]],
+      checks({ type: 'page_text', url, expected: '导出准备完毕' }),
+      [['request_user_takeover', { reason: '请确认登录状态。', surface: 'other' }]]
+    ]);
+    const paused = await first.run();
+    assert.equal(status(paused), 'awaiting_user');
+    const session = JSON.parse(JSON.stringify(paused));
+    const prior = session.checkpoint.browserTabId;
+    originalBrowser.destroy();
+    const recovery = orchestrate(newBrowser, [[['browser_control', { action: 'snapshot' }]], '已核对页面。'], { session });
+    const assistantId = session.checkpoint.assistantMessageId;
+    await recovery.orchestrator.reopenCheckpointPage(session.id, assistantId);
+    assert.notEqual(newBrowser.getState().activeTabId, prior);
+    assert.equal(newBrowser.getState().url, url);
+    assert.equal(status(await recovery.orchestrator.resumeTask(session.id, assistantId)), 'completed');
+  } finally { originalBrowser.destroy(); newBrowser.destroy(); }
+});
+
+test('3. a replacement tab never confirms an unknown earlier submission after restart', async ({ origin }) => {
+  const url = origin + '/fresh-receipt?case=replacement';
+  const originalBrowser = new SemanticBrowserEngine();
+  const newBrowser = new SemanticBrowserEngine();
+  newBrowser.showInteractiveWindow = () => {};
+  try {
+    const first = orchestrate(originalBrowser, [
+      [['browser_control', { action: 'navigate', url }]],
+      [['browser_control', { action: 'click_ref', label: '发出单据', intent: 'submit', timeoutMs: 100,
+        receipt: { url, text: '完成回执 R-28' } }]],
+      [['request_user_takeover', { reason: '请核对待确认回执。', surface: 'other' }]]
+    ]);
+    const paused = await first.run();
+    assert.equal(status(paused), 'awaiting_user');
+    const session = JSON.parse(JSON.stringify(paused));
+    assert.equal(session.checkpoint.browserEffects[0].receipt.confirmed, false);
+    originalBrowser.destroy();
+    const recovery = orchestrate(newBrowser, [
+      [['browser_control', { action: 'snapshot' }]],
+      [['browser_control', { action: 'click_ref', label: '发出单据', intent: 'submit' }]],
+      (messages) => {
+        assert.match(messages.at(-1).content, /结果未知/);
+        return '请核对原提交记录。';
+      }
+    ], { session });
+    const assistantId = session.checkpoint.assistantMessageId;
+    await recovery.orchestrator.reopenCheckpointPage(session.id, assistantId);
+    const view = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL() === url).webContents;
+    await view.executeJavaScript('document.body.append("完成回执 R-28")');
+    assert.equal(status(await recovery.orchestrator.resumeTask(session.id, assistantId)), 'needs_verification');
+    assert.equal(await view.executeJavaScript('window.submits'), 0);
+    assert.equal(session.checkpoint.browserEffects[0].receipt.confirmed, false);
+  } finally { originalBrowser.destroy(); newBrowser.destroy(); }
 });
 
 async function until(read, message) {
@@ -1372,6 +1465,20 @@ test('16. failed browser field checks can be repaired once before completing', a
   assert.equal(await currentContents(origin).executeJavaScript('document.querySelector("input").value'), '已确认名称');
 });
 
+test('16. a field-write request can select an exact native option in the same turn', async ({ browser, origin }) => {
+  const url = origin + '/batch-fields';
+  await browser.navigate(url);
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'fill_ref', label: '频率', text: '每周' }]],
+    '已核对频率。'
+  ]);
+  const result = (await run.run()).messages.at(-1);
+  assert.equal(result.runStatus, 'completed');
+  assert.equal(result.toolCalls.length, 1);
+  assert.equal(result.toolCalls[0].status, 'done');
+  assert.equal(await currentContents(origin).executeJavaScript('document.querySelector("select").value'), 'weekly');
+});
+
 test('16. ambiguous labels and a missing web key emit no input', async ({ browser, origin }) => {
   const url = origin + '/durable-submit?case=ambiguous';
   await browser.navigate(url);
@@ -1433,7 +1540,7 @@ test('16. field values and option labels are verified independently of visible r
 
   await browser.navigate(url);
   const recovered = orchestrate(browser, [
-    [['browser_control', { action: 'fill_ref', label: '频率', text: '每周' }]], update, '已更新'
+    [['browser_control', { action: 'fill_ref', label: '频率', text: '不存在的选项' }]], update, '已更新'
   ]);
   const session = await recovered.run();
   assert.equal(session.messages.at(-1).toolCalls[0].status, 'error');

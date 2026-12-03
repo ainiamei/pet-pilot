@@ -35,6 +35,7 @@ export class AppStore {
   private sessionsPath: string;
   private settings!: AppSettings;
   private sessions: AgentSession[] = [];
+  private keepSession?: (id: string) => boolean;
 
   constructor() {
     this.dataDir = path.join(app.getPath('userData'), 'petpilot-data');
@@ -385,6 +386,10 @@ export class AppStore {
     return this.sessions.find((s) => s.id === id);
   }
 
+  preserveTaskSessions(keepSession: (id: string) => boolean): void {
+    this.keepSession = keepSession;
+  }
+
   createSession(title = '新助手任务', workspaceDir?: string): AgentSession {
     const now = Date.now();
     const session: AgentSession = {
@@ -399,7 +404,10 @@ export class AppStore {
       fileDiffs: []
     };
     this.sessions.unshift(session);
-    if (this.sessions.length > 40) this.sessions = this.sessions.slice(0, 40);
+    if (this.sessions.length > 40) {
+      let historySlots = 40;
+      this.sessions = this.sessions.filter((entry) => this.keepSession?.(entry.id) || historySlots-- > 0);
+    }
     this.saveSessions();
     return session;
   }

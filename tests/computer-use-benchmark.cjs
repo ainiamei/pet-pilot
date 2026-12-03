@@ -18,14 +18,14 @@ process.once('exit', () => fs.rmSync(scratch, { recursive: true, force: true }))
 
 buildSync({
   stdin: {
-    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine';",
+    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { inspectOfficeFile } from './src/main/office/officeFile';",
     resolveDir: path.resolve(__dirname, '..'), loader: 'ts'
   },
   bundle: true, external: ['electron', 'typescript'], platform: 'node', outfile: bundle, logLevel: 'silent'
 });
 process.env.NODE_PATH = path.resolve(__dirname, '../node_modules');
 require('node:module').Module._initPaths();
-const { AgentOrchestrator, SemanticBrowserEngine } = require(bundle);
+const { AgentOrchestrator, SemanticBrowserEngine, inspectOfficeFile } = require(bundle);
 let serial = 0;
 
 const serialByPath = new Map();
@@ -91,7 +91,19 @@ const scenarios = [
     judge: ({ browser, workspace }) => ({
       source_downloaded: browser.listDownloads().some((item) => item.fileName === 'browser-fixture.csv' && item.state === 'completed'),
       correct_file_delivered: readArtifact(path.join(workspace, 'summary.txt'))?.trim() === '41'
-    }) }
+    }) },
+  { name: '网页下载后交付 Word', endpoint: '/report', extended: true,
+    additionalTools: ['export_office_document'],
+    goal: '从网页下载报表 CSV，计算 amount 列的合计。生成可编辑的 Word 报告 report.docx，包含标题「报表复核」及正文行「金额合计：数字」，最后验收文件。',
+    judge: async ({ browser, workspace, reply }) => {
+      const output = path.join(workspace, 'report.docx');
+      const report = await inspectOfficeFile(output, { limit: 24 }).catch(() => undefined);
+      const content = (report?.paragraphs ?? []).map(({ text }) => text).join('\n');
+      return { source_downloaded: browser.listDownloads().some((item) => item.state === 'completed'),
+        editable_report: Boolean(report && /报表复核/.test(content)),
+        correct_amount: /金额合计\s*[:：]\s*41(?:[^\d.]|$)/.test(content),
+        attached: Boolean(reply?.artifacts?.includes(output)) };
+    } }
 ];
 
 const browserActions = new Set(['navigate', 'snapshot', 'resolve_ref', 'click_ref', 'fill_ref', 'select_ref',
@@ -112,7 +124,7 @@ function selectCases(explicit, replayFile) {
     if (selected.length !== regressions.length) throw new Error('Replay report contains unknown or duplicate benchmark cases.');
     return selected;
   }
-  return indexedScenarios.filter((scenario) => !explicit || explicit.split(',').includes(String(scenario.caseId)));
+  return indexedScenarios.filter((scenario) => explicit ? explicit.split(',').includes(String(scenario.caseId)) : !scenario.extended);
 }
 
 function casesFromFeedback(file) {
@@ -158,6 +170,7 @@ function compareReports(rows, file) {
 const server = createServer(render);
 
 async function runScenario(scenario, browser, origin) {
+  const allowedTools = new Set([...tools, ...(scenario.additionalTools ?? [])]);
   const id = String(++serial);
   const workspace = fs.mkdtempSync(path.join(scratch, 'task-'));
   const session = { id, title: scenario.name, messages: [], workspaceDir: workspace, currentCwd: workspace, fileDiffs: [], screenActions: [] };
@@ -174,6 +187,7 @@ async function runScenario(scenario, browser, origin) {
   const original = orchestrator.modelRouter.streamChatWithTools.bind(orchestrator.modelRouter);
   const deadline = AbortSignal.timeout(limit);
   let turns = 0;
+  let modelDurationMs = 0;
   let evidenceReviews = 0;
   const reviewTrace = [];
   let rejectedCall;
@@ -185,13 +199,15 @@ async function runScenario(scenario, browser, origin) {
     if (++turns > 16) throw new Error('benchmark_turn_limit');
     const reviewing = specs.length === 1 && specs[0].function.name === 'report_browser_evidence';
     if (reviewing) evidenceReviews++;
-    const subset = (reviewing ? specs : specs.filter((tool) => tools.has(tool.function.name))).map((tool) => {
+    const subset = (reviewing ? specs : specs.filter((tool) => allowedTools.has(tool.function.name))).map((tool) => {
       if (tool.function.name !== 'browser_control') return tool;
       const parameters = tool.function.parameters;
       return { ...tool, function: { ...tool.function, parameters: { ...parameters, properties: { ...parameters.properties,
         action: { ...parameters.properties.action, enum: [...browserActions] } } } } };
     });
-    const out = await original(cfg, messages, subset, onDelta, AbortSignal.any([deadline, signal].filter(Boolean)), overrideModel, options);
+    const modelStart = performance.now();
+    const out = await original(cfg, messages, subset, onDelta, AbortSignal.any([deadline, signal].filter(Boolean)), overrideModel, options)
+      .finally(() => { modelDurationMs += performance.now() - modelStart; });
     if (reviewing) reviewTrace.push({ calls: out.toolCalls.map(({ name, argumentsJson }) => ({ name, argumentsJson })),
       reply: out.content.slice(0, 200) });
     for (const call of out.toolCalls) {
@@ -199,7 +215,7 @@ async function runScenario(scenario, browser, origin) {
         if (call.name !== 'report_browser_evidence') reject('benchmark_invalid_evidence_tool', call);
         continue;
       }
-      if (!tools.has(call.name)) reject('benchmark_disallowed_tool', call);
+      if (!allowedTools.has(call.name)) reject('benchmark_disallowed_tool', call);
       const args = JSON.parse(call.argumentsJson || '{}');
       if (call.name === 'browser_control') {
         if (!browserActions.has(args.action) || (args.url && new URL(args.url).origin !== origin)) reject('benchmark_disallowed_browser_action', call, args);
@@ -242,7 +258,9 @@ async function runScenario(scenario, browser, origin) {
       fieldValue: call.args?.action === 'fill_ref' ? call.args?.text : undefined,
       detail: call.status === 'error' ? call.result?.split('\n')[0].slice(0, 160) : undefined,
       checks: call.name === 'set_task_checks' ? call.args?.checks : undefined })),
-    turns, evidenceReviews, reviewTrace, durationMs: Date.now() - start, tokens: reply?.usage?.totalTokens ?? 0 };
+    turns, evidenceReviews, reviewTrace, durationMs: Date.now() - start, modelDurationMs: Math.round(modelDurationMs),
+    toolDurationMs: (reply?.toolCalls ?? []).reduce((total, call) => total + (call.durationMs ?? 0), 0),
+    tokens: reply?.usage?.totalTokens ?? 0 };
 }
 
 app.whenReady().then(async () => {

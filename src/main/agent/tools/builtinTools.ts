@@ -31,7 +31,7 @@ import { summarizeExecution } from '../executionQuality';
 import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
 import { handleVisualFallback, sameDesktopWindow, type VisualActionState } from './visualControl';
 
-import { inspectBrowserEffect, type BrowserEffectJournal } from '../browserEffects';
+import { inspectBrowserEffect, isReceiptTab, type BrowserEffectJournal } from '../browserEffects';
 import { newSubmissionReceipts, type EvidenceTarget } from '../browserEvidenceReview';
 import { verifyDesktopCheck } from '../taskChecks';
 import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
@@ -1383,6 +1383,7 @@ async function handleBrowserControl(
   const key = mutating && subject ? JSON.stringify([action, subject, args.text, args.pressEnter === true, args.files, args.option]) : undefined;
   const repeat = key ? ctx.browserProgress?.reason(key) : undefined;
   const effect = ctx.browserEffects ? await inspectBrowserEffect(args, ctx.browserEngine) : undefined;
+  const originTabId = effect ? ctx.browserEngine.getActionTabId() : undefined;
   const receipt = typeof args.receipt === 'object' && args.receipt ? args.receipt as Record<string, unknown> : undefined;
   const beforeClick = action === 'click_ref' && !effect ? ctx.browserEngine.getState() : undefined;
   let receiptCheck: { type: 'page_text'; url: string; expected: string } | undefined;
@@ -1401,7 +1402,7 @@ async function handleBrowserControl(
   }
   const reserve = () => {
     ctx.signal.throwIfAborted();
-    if (effect) ctx.browserEffects!.reserve(effect.key, effect.kind, receiptCheck);
+    if (effect) ctx.browserEffects!.reserve(effect.key, effect.kind, receiptCheck, originTabId);
   };
   const beforeSubmission = effect?.kind === 'submit' && !receiptCheck && !repeat
     ? await ctx.browserEngine.readEvidencePage() : undefined;
@@ -1449,9 +1450,10 @@ async function handleBrowserControl(
       const verified = await ctx.browserEngine.waitForText(receiptCheck.expected, Math.min(Number(args.timeoutMs) || 5500, 15000),
         ctx.signal, receiptCheck.url);
       snap = verified.snapshot;
-      outcome = verified.found ? 'verified' : 'unknown';
-      if (verified.found) ctx.browserEffects?.confirmReceipt(effect.key);
-      note = verified.found ? '动作后核验到预期回执。' : '操作可能已经发出，回执未核验。请查询已有记录，避免再次提交。';
+      const confirmed = verified.found && isReceiptTab(ctx.browserEngine, originTabId);
+      outcome = confirmed ? 'verified' : 'unknown';
+      if (confirmed) ctx.browserEffects?.confirmReceipt(effect.key);
+      note = confirmed ? '动作后核验到预期回执。' : '操作可能已经发出，回执未核验。请查询已有记录，避免再次提交。';
     }
   }
   if (beforeSubmission && outcome === 'dispatched' && snap.url === beforeSubmission.url) {
@@ -1499,7 +1501,7 @@ async function handleBrowserControl(
       tabId: ctx.browserEngine.getState().activeTabId, download: openedDownload },
     text: [
       ...(openedDownload ? [`本次点击的下载 ${JSON.stringify(openedDownload)}。${openedDownload.filePath
-        ? '下载已完成。需要处理内容时直接用 read_file 读取 filePath。'
+        ? '下载已完成。已知 CSV/TSV 的列名和聚合规则时可直接传 filePath 给 table_aggregate；其他操作可用 read_file 查看。'
         : '处理文件前请用 wait_for_download 和这个 ID 确认完成。'}`] : []),
       `[${modeBadge}] ${note}`,
       `【页面标题】: ${snap.title}（扫描框架数: ${snap.frameCount}，含嵌套 iframe 与 Shadow DOM）`,

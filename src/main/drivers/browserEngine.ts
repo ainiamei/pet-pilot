@@ -57,6 +57,7 @@ export interface BrowserRefAnchors {
 
 interface RefTarget {
   label: string;
+  tag: string;
   frame?: WebFrameMain;
   localAttrVal: string;
   identity: string;
@@ -1316,6 +1317,7 @@ export class SemanticBrowserEngine {
               localAttrVal: it.localVal,
               identity: it.identity,
               label: it.txt,
+              tag: it.tag,
               subject: JSON.stringify([res.url, 'external', it.identity]),
               isExternalCdp: true
             });
@@ -1382,6 +1384,7 @@ export class SemanticBrowserEngine {
               localAttrVal: it.localVal,
               identity: it.identity,
               label: it.txt,
+              tag: it.tag,
               subject: JSON.stringify([frame.url, fIdx, it.identity])
             });
             allLines.push(this.formatSnapshotLine(publicRef, fIdx, it));
@@ -1492,6 +1495,9 @@ export class SemanticBrowserEngine {
   }
 
   async fillRef(ref: string, text: string, pressEnter = false, signal?: AbortSignal): Promise<BrowserActionResult> {
+    if (!pressEnter && this.refRegistry.get(ref.replace(/^@/, '').trim())?.tag === 'select') {
+      return this.selectOptionRef(ref, text, signal);
+    }
     return this.actOnRef(ref, { type: 'fill', text, pressEnter }, signal);
   }
 

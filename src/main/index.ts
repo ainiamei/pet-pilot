@@ -910,6 +910,7 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
   const isolated = taskLane(input.mode) === 'background';
   if (input.mode === 'deep_research' && (input.attachments?.length || sourceFile)) throw new Error('深度研究使用公开网页来源。');
   const existing = !isolated && input.sessionId && store.getSession(input.sessionId);
+  if (!isolated && input.sessionId && !existing) throw new Error('原会话已不存在，请在新会话重新派单。');
   if (existing && durableTasks.ownsSession(existing.id)) throw new Error('该会话已有待执行任务。可新建会话并行排队。');
   const workspace = input.source === 'chat' && !isolated ? undefined : path.join(store.getSettings().workspaceDir, 'PetPilot Tasks', randomUUID());
   if (workspace) {
@@ -926,7 +927,7 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
     }
   }
   const session = existing || store.createSession(input.label, workspace);
-  const job = durableTasks.enqueue({ ...input, sessionId: session.id });
+  const job = durableTasks.enqueue({ ...input, sessionId: session.id, workspaceDir: session.workspaceDir });
   broadcastToAll('pilot:session-updated', session);
   return job;
 }
@@ -1132,6 +1133,13 @@ function registerIPC(): void {
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
+  });
+  ipcMain.handle('pilot:reopen-checkpoint-page', async (_e, data: { sessionId: string; assistantMessageId: string }) => {
+    try {
+      if (demoRecorder.isBusy()) throw new Error('请等待当前录制或重放结束。');
+      await orchestrator.reopenCheckpointPage(data.sessionId, data.assistantMessageId);
+      return { ok: true };
+    } catch (error) { return { ok: false, error: (error as Error).message }; }
   });
 
   ipcMain.handle('pilot:background-tasks', () => durableTasks.list());
@@ -1914,6 +1922,7 @@ app.whenReady().then(() => {
     changed: (jobs) => broadcastToAll('pilot:background-updated', jobs),
     stop: (job) => workerFor(job.mode).stopActiveRun()
   });
+  store.preserveTaskSessions((id) => durableTasks.ownsSession(id));
   personalEvents = new PersonalEvents(path.join(dataDir, 'event-versions.json'), {
     rules: () => store.getSettings().eventRules ?? [],
     agenda: () => personalAgenda.list({ calendar: true, reminders: false, notes: false, ask: false }),

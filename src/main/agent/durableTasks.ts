@@ -6,6 +6,7 @@ import type { AgentSession, BackgroundTask, BrowserProfile, ExecutionMode, Remot
 export interface RemoteTaskOwner { provider: RemoteProvider; recipient: string; operator: string; profile?: BrowserProfile; }
 export interface TaskInput {
   sessionId: string;
+  workspaceDir?: string;
   label: string;
   source: BackgroundTask['source'];
   prompt: string;
@@ -103,6 +104,11 @@ export class DurableTasks {
 
   private recover(job: StoredTask) {
     const session = this.deps.session(job.sessionId);
+    const problem = this.sessionProblem(job, session);
+    if (problem) {
+      Object.assign(job, { status: 'failed', detail: problem, updatedAt: Date.now() });
+      return;
+    }
     const result = this.result(session, job);
     if (result?.runStatus === 'completed' || result?.runStatus === 'answered') {
       job.status = 'completed';
@@ -124,6 +130,11 @@ export class DurableTasks {
     return session?.messages.slice().reverse().find((entry) => entry.role === 'assistant' && entry.executionId === job.id);
   }
 
+  private sessionProblem(job: StoredTask, session: AgentSession | undefined): string | undefined {
+    if (!session) return '任务的原会话已丢失。请从原始输入重新派单。';
+    if (job.workspaceDir !== undefined && job.workspaceDir !== session.workspaceDir) return '任务目录已变更。请核对目录后重新派单。';
+  }
+
   private drain() {
     for (const lane of ['foreground', 'background'] as const) {
       if (this.active.has(lane)) continue;
@@ -134,6 +145,11 @@ export class DurableTasks {
   }
 
   private launch(job: StoredTask, lane: ReturnType<typeof taskLane>) {
+    const problem = this.sessionProblem(job, this.deps.session(job.sessionId));
+    if (problem) {
+      this.change(job, 'failed', problem);
+      return;
+    }
     this.active.set(lane, job);
     this.change(job, 'running');
     void Promise.resolve().then(() => this.deps.execute(job)).then((session) => {

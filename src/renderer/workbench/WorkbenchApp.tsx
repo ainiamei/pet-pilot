@@ -1182,6 +1182,14 @@ export const WorkbenchApp: React.FC = () => {
                         )}
                         {!turnRunning && msg.runStatus !== 'running' && currentSession.checkpoint?.assistantMessageId === msg.id && (
                           <div className="turn-recovery">
+                            {currentSession.checkpoint.browserTabId && currentSession.checkpoint.browserUrl && currentSession.checkpoint.browserProfile && (
+                              <button type="button" className="link-btn" onClick={async () => {
+                                try {
+                                  const result = await window.pilotAPI.reopenCheckpointPage(currentSession.id, msg.id);
+                                  if (!result.ok) flashBanner(result.error);
+                                } catch (error) { flashBanner((error as Error).message); }
+                              }}>打开检查点网页</button>
+                            )}
                             <button type="button" className="btn btn-ghost" onClick={async () => {
                               try {
                                 const result = await window.pilotAPI.resumeTask(currentSession.id, msg.id);
@@ -3604,7 +3612,7 @@ export const WorkbenchApp: React.FC = () => {
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   type="text"
-                  placeholder="可选：私有/GitHub Releases 更新源 JSON URL（留空检查默认通道）"
+                  placeholder="更新清单 JSON 地址"
                   value={updateFeedInput}
                   onChange={(e) => setUpdateFeedInput(e.target.value)}
                 />
