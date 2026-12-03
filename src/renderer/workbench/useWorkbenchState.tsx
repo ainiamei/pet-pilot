@@ -7,6 +7,7 @@ BackgroundTask,
 ChatMessage,
 ClipboardHistoryItem,
 ControlledBrowserState,
+CustomPetDraft,
 DemoRecorderState,
 DisplayInfo,
 ExecutionMode,
@@ -337,6 +338,13 @@ export function useWorkbenchState() {
     fps: 7,
     spriteScale: 2.75
   });
+  const [petCreation, setPetCreation] = useState<{
+    prompt: string;
+    name: string;
+    draft?: CustomPetDraft;
+    status: 'idle' | 'generating' | 'saving';
+    error?: string;
+  }>({ prompt: '', name: '', status: 'idle' });
 
   const voiceRecRef = useRef<WavVoiceRecorder | null>(null);
 
@@ -882,13 +890,13 @@ export function useWorkbenchState() {
     inspectorTab, isBusy, isRecordingVoice, isSyncingMcp, isUserVoicing, kbHits, kbQuery, kbStatus,
     latestTurn, localPluginDraft, macroFeedback, macroParameters, mcpJsonDraft, micLevel,
     newMcpDraft, newSkillDraft, parallelBoard, parallelGoalSeed, pastedImages, pastingImages, pendingTurn,
-    permissions, pluginState, presence, promptInput, realtimeState, realtimeVadRef, replaySkill,
+    permissions, petCreation, pluginState, presence, promptInput, realtimeState, realtimeVadRef, replaySkill,
     replayingSkill, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner,
     scheduledTurn, selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
     setCommandIndex, setCommandsDismissed, setConnectionError, setCurrentSessionId, setDemoHint,
     setDemoNoteInput, setDemoState, setDetectedModels, setDiyDraft,
     setInspectorTab, setIsSyncingMcp, setKbHits, setKbQuery, setKbStatus, setLocalPluginDraft,
-    setMacroParameters, setMcpJsonDraft, setNewMcpDraft, setNewSkillDraft, setParallelBoard,
+    setMacroParameters, setMcpJsonDraft, setNewMcpDraft, setNewSkillDraft, setParallelBoard, setPetCreation,
     setParallelGoalSeed, setPastingImages, setPermissions, setPluginState, setResearchPlan,
     setResearchSelection, setSessions, setSettings, setShowInspector, setShowJsonImport,
     setSpriteDraft, setUpdateFeedInput, setUpdaterState, settings, showInspector, showJsonImport,

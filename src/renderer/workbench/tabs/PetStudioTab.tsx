@@ -3,37 +3,132 @@ import type { WorkbenchState } from '../useWorkbenchState';
 export default function PetStudioTab({ model }: { model: WorkbenchState }) {
   const {
     builtinChars, diyCanvasRef, diyDraft, flashBanner, setDiyDraft, setSettings, setSpriteDraft,
-    settings, spriteDraft,
+    settings, spriteDraft, petCreation, setPetCreation,
   } = model;
   if (!settings) return null;
+
+  const { prompt, name, draft, status, error } = petCreation;
+  const busy = status !== 'idle';
+  const visible = settings.pet.visible !== false;
+  const generatePet = async () => {
+    setPetCreation((previous) => ({ ...previous, status: 'generating', error: undefined }));
+    try {
+      const next = await window.pilotAPI.generateCustomPet(prompt);
+      setPetCreation((previous) => ({ ...previous, draft: next, status: 'idle' }));
+    } catch (failure) {
+      const message = (failure as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '');
+      setPetCreation((previous) => ({ ...previous, status: 'idle', error: message }));
+    }
+  };
+
+  const savePet = async (activate: boolean) => {
+    if (!draft) return;
+    setPetCreation((previous) => ({ ...previous, status: 'saving', error: undefined }));
+    try {
+      setSettings(await window.pilotAPI.saveCustomPet(draft.id, name, activate));
+      setPetCreation((previous) => ({ ...previous, draft: undefined, name: '', status: 'idle' }));
+      flashBanner(activate ? '宠物已保存并显示在桌面。' : '宠物已保存。');
+    } catch (failure) {
+      const message = (failure as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '');
+      setPetCreation((previous) => ({ ...previous, status: 'idle', error: message }));
+    }
+  };
 
   return (
     <div className="page-scroll">
       <div className="panel-card">
-        <h3>🎭 切换桌面宠物化身（支持语音播报任务结果）</h3>
+        <div className="pet-studio-heading">
+          <h3>桌面宠物</h3>
+          <label>
+            <input type="checkbox" checked={visible} onChange={async (event) => {
+              try {
+                setSettings(await window.pilotAPI.updateSettings({ pet: { visible: event.target.checked } }));
+              } catch {
+                flashBanner('无法更新宠物显示状态，请重试。');
+              }
+            }} />
+            显示桌面宠物
+          </label>
+        </div>
         <div className="char-grid">
           {[...builtinChars, ...(settings.pet.customCharacters || [])].map((c: any) => (
-            <div
+            <button
+              type="button"
               key={c.id}
+              aria-pressed={settings.pet.currentCharacter === c.id}
               className={`char-tile ${settings.pet.currentCharacter === c.id ? 'active' : ''}`}
               onClick={async () => {
                 const next = await window.pilotAPI.updateSettings({
-                  pet: { ...settings.pet, currentCharacter: c.id }
+                  pet: { currentCharacter: c.id }
                 });
                 setSettings(next);
               }}
             >
-              <span style={{ fontSize: 22 }}>{c.emoji || '🐾'}</span>
-              <div>
-                <div style={{ fontWeight: 700 }}>{c.name}</div>
-                <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-                  {c.type === 'sprite' ? '像素精灵图集' : c.subtitle || '自定义萌宠'}
-                </div>
-              </div>
-            </div>
+              {typeof c.spriteUrl === 'string' && c.spriteUrl.startsWith('petpilot-pet://')
+                ? <img className="pet-char-thumbnail" src={c.spriteUrl} alt="" loading="lazy" />
+                : <span style={{ fontSize: 22 }} aria-hidden="true">{c.emoji || '🐾'}</span>}
+              <span className="pet-char-description">
+                <strong>{c.name}</strong>
+                <span>
+                  {c.subtitle || (c.type === 'sprite' ? '像素精灵图集' : '自定义萌宠')}
+                </span>
+              </span>
+            </button>
           ))}
         </div>
+      </div>
 
+      <section className="panel-card" aria-labelledby="generate-pet-heading">
+        <h3 id="generate-pet-heading">离线 AI 生成宠物</h3>
+        <div className="pet-creator">
+          <div>
+            <div className="form-field">
+              <label htmlFor="custom-pet-prompt">描述你的宠物</label>
+              <textarea id="custom-pet-prompt" rows={4} maxLength={600}
+                value={prompt} disabled={busy}
+                placeholder="例如，一只戴橙色围巾、坐着摇尾巴的白色小猫"
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setPetCreation((previous) => ({ ...previous, prompt: value }));
+                }}
+              />
+            </div>
+            <div className="pet-creator-actions">
+              <button type="button" className="btn btn-primary" disabled={busy || !prompt.trim()} onClick={generatePet}>
+                {status === 'generating' ? '正在生成…' : draft ? '重新生成' : '生成宠物'}
+              </button>
+              {status === 'generating' && <button type="button" className="btn" onClick={() => void window.pilotAPI.cancelCustomPet()}>
+                取消生成
+              </button>}
+            </div>
+            <p className="pet-creator-hint" role="status">
+              {status === 'generating' ? '本地模型正在绘图，耗时因设备而异。' : '在此设备上生成，无需网络或 API Key。'}
+            </p>
+            {error && <p className="pet-creator-error" role="alert">{error}</p>}
+          </div>
+          {draft && <div className="pet-creator-preview">
+            <img src={draft.previewUrl} alt="生成的桌面宠物预览" />
+            <div className="form-field">
+              <label htmlFor="custom-pet-name">宠物名称</label>
+              <input type="text" id="custom-pet-name" value={name} maxLength={30} disabled={busy}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setPetCreation((previous) => ({ ...previous, name: value }));
+                }}
+              />
+            </div>
+            <div className="pet-creator-actions">
+              <button type="button" className="btn" disabled={busy || !name.trim()} onClick={() => void savePet(false)}>保存</button>
+              <button type="button" className="btn btn-primary" disabled={busy || !name.trim()} onClick={() => void savePet(true)}>
+                保存并使用
+              </button>
+            </div>
+          </div>}
+        </div>
+      </section>
+
+      <div className="panel-card">
+        <h3>行为与提示</h3>
         <div className="grid-3" style={{ marginTop: 12 }}>
           <div className="form-field">
             <label>日常待机行为模式</label>

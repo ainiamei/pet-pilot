@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { ControlledBrowserCommand, ControlledBrowserState } from '../shared/types';
+import type { AppSettings, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft } from '../shared/types';
 
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
@@ -16,6 +16,10 @@ const pilotAPI = {
   // App state & settings
   getInitState: () => ipcRenderer.invoke('pilot:get-init-state'),
   updateSettings: (patch: unknown) => ipcRenderer.invoke('pilot:update-settings', patch),
+  generateCustomPet: (prompt: string): Promise<CustomPetDraft> => ipcRenderer.invoke('pilot:generate-custom-pet', prompt),
+  cancelCustomPet: (): Promise<void> => ipcRenderer.invoke('pilot:cancel-custom-pet'),
+  saveCustomPet: (id: string, name: string, use: boolean): Promise<AppSettings> =>
+    ipcRenderer.invoke('pilot:save-custom-pet', id, name, use),
   pickWorkspaceDir: () => ipcRenderer.invoke('pilot:pick-workspace'),
   checkPermissions: () => ipcRenderer.invoke('pilot:check-permissions'),
   requestPermissions: () => ipcRenderer.invoke('pilot:request-permissions'),

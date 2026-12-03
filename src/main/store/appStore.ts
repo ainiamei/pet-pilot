@@ -228,15 +228,16 @@ export class AppStore {
     if (mailPassword && mailPassword !== this.settings.mail?.appPassword && !encryptPrivateCredential(mailPassword)) {
       throw new Error('系统钥匙串不可用，无法保存邮箱授权码。');
     }
-    this.settings = {
+    const next = {
       ...this.settings,
       ...patch,
       memories: patch.memories ? patch.memories.filter((item) => !containsMemorySecret(item.content)) : this.settings.memories,
       ai: patch.ai ? { ...this.settings.ai, ...patch.ai } : this.settings.ai,
       pet: patch.pet ? { ...this.settings.pet, ...patch.pet } : this.settings.pet
     };
-    this.saveSettings();
-    return this.settings;
+    this.saveSettings(next);
+    this.settings = next;
+    return next;
   }
 
   // Long-Term Memory CRUD
@@ -380,8 +381,8 @@ export class AppStore {
     }
   }
 
-  private saveSettings(): void {
-    const encryptedMcp = (this.settings.mcpServers || []).map((srv) => {
+  private saveSettings(settings = this.settings): void {
+    const encryptedMcp = (settings.mcpServers || []).map((srv) => {
       if (!srv.env) return srv;
       const encEnv: Record<string, string> = {};
       for (const [k, v] of Object.entries(srv.env)) {
@@ -391,13 +392,13 @@ export class AppStore {
     });
 
     const diskCopy: AppSettings = {
-      ...this.settings,
+      ...settings,
       ai: {
-        ...this.settings.ai,
-        apiKey: encryptSecretValue(this.settings.ai.apiKey),
-        grounderApiKey: encryptPrivateCredential(this.settings.ai.grounderApiKey)
+        ...settings.ai,
+        apiKey: encryptSecretValue(settings.ai.apiKey),
+        grounderApiKey: encryptPrivateCredential(settings.ai.grounderApiKey)
       },
-      mail: this.settings.mail ? { ...this.settings.mail, appPassword: encryptPrivateCredential(this.settings.mail.appPassword) } : undefined,
+      mail: settings.mail ? { ...settings.mail, appPassword: encryptPrivateCredential(settings.mail.appPassword) } : undefined,
       mcpServers: encryptedMcp
     };
     fs.writeFileSync(this.settingsPath, JSON.stringify(diskCopy, null, 2), 'utf-8');

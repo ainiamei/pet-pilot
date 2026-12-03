@@ -175,7 +175,89 @@ function step(name, args) {
   return { calls: [[name, args]] };
 }
 
-function getScenarios(fixture, workbench, scratch, config, live, readiness) {
+async function verifyCustomPet(fixture, workbench, restart) {
+  const evaluate = (script) => workbench.evaluate(script);
+  const studio = () => poll(() => evaluate(`(() => {
+    const input = document.querySelector('#custom-pet-prompt');
+    if (input) return true;
+    document.querySelector('button[aria-label="宠物工坊"]')?.click();
+    return false;
+  })()`), 12_000, 'pet_studio_missing');
+  const setting = () => evaluate('window.pilotAPI.getInitState().then(({settings}) => settings.pet)');
+  const toggle = () => evaluate("document.querySelector('.pet-studio-heading input').click()");
+  const visibility = (state) => poll(() => workbench.evaluatePet('document.visibilityState').then((value) => value === state),
+    12_000, state === 'hidden' ? 'pet_did_not_hide' : 'pet_did_not_show');
+  const fill = (id, value) => evaluate(`(() => {
+    const input = document.getElementById(${JSON.stringify(id)});
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const click = (label) => evaluate(`[...document.querySelectorAll('.pet-creator button')]
+    .find((button) => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
+
+  await studio();
+  await visibility('visible');
+  await toggle();
+  await visibility('hidden');
+  const hidden = (await setting()).visible === false;
+  await workbench.settings({ modelMode: 'configured', baseUrl: fixture.origin + '/api/v1',
+    apiKey: '', mainModel: model });
+  const before = fixture.counts().apiRequests;
+  const priorCharacterCount = (await setting()).customCharacters.length;
+  const name = '橘围巾小猫';
+  await fill('custom-pet-prompt', '一只戴橙色围巾、坐着的白色小猫，卡通风格');
+  await click('生成宠物');
+  const preview = await poll(() => evaluate(`(() => {
+    const image = document.querySelector('.pet-creator-preview img');
+    if (image?.naturalWidth) {
+      const canvas = document.createElement('canvas');
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(image, 0, 0);
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let transparent = 0;
+      let opaque = 0;
+      for (let i = 3; i < pixels.length; i += 4) {
+        if (pixels[i] === 0) transparent++;
+        if (pixels[i] === 255) opaque++;
+      }
+      return { valid: image.src.startsWith('data:image/png;base64,') && transparent > 20 && opaque > 1000 };
+    }
+    return document.querySelector('.pet-creator [role=alert]') ? { valid: false } : null;
+  })()`), 620_000, 'offline_pet_preview_timeout');
+  if (!preview.valid) return { status: 'offline_pet_preview_invalid', evidence: { validPreview: false } };
+  const previewStaysUnsaved = (await setting()).customCharacters.length === priorCharacterCount;
+  await fill('custom-pet-name', name);
+  await click('保存并使用');
+  const id = await poll(async () => {
+    const settings = await setting();
+    return settings.customCharacters.find((item) => item.name === name && item.id === settings.currentCharacter)?.id;
+  }, 12_000, 'custom_pet_not_saved');
+  await visibility('visible');
+  await poll(() => workbench.evaluatePet(`window.pilotAPI.getInitState().then(({settings}) => {
+    const character = settings.pet.customCharacters.find((item) => item.id === ${JSON.stringify(id)});
+    return window.PetCatalog.getSpriteImage(character)?.loaded === true;
+  })`), 12_000, 'custom_pet_sprite_not_loaded');
+  await toggle();
+  await visibility('hidden');
+  workbench = await restart();
+  await visibility('hidden');
+  await studio();
+  const reloaded = await setting();
+  const loadedThumbnail = await poll(() => evaluate(`[...document.querySelectorAll('.char-tile[aria-pressed=true] img')]
+    .some((image) => Boolean(image.naturalWidth))`), 12_000, 'custom_pet_thumbnail_not_loaded');
+  await toggle();
+  await visibility('visible');
+  return { status: 'offline_pet_verified', evidence: {
+    hidden, validPreview: preview.valid, previewStaysUnsaved, loadedThumbnail,
+    restoredCharacter: reloaded.currentCharacter === id && reloaded.customCharacters.length === priorCharacterCount + 1,
+    restoredHidden: reloaded.visible === false, restoredWindow: (await setting()).visible === true,
+    noProviderRequest: fixture.counts().apiRequests === before
+  } };
+}
+
+function getScenarios(fixture, workbench, scratch, config, live, readiness, restart) {
   const say = (text) => ({ text });
   const browser = (action, args) => step('browser_control', { action, ...args });
   const checks = (...assertions) => step('set_task_checks', { checks: assertions });
@@ -385,7 +467,9 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness) {
       const reply = await run('What is 17 plus 15? Reply with the number only.');
       return { reply, evidence: { liveTransportUsed: fixture.counts().liveRequests === before + 1,
         correct: /(?:^|\D)32(?:\D|$)/.test(reply.content), configuredRoute: !reply.bundled } };
-    } }] : [])
+    } }] : []),
+    { id: 'offline-custom-pet', route: 'bundled', expected: 'verification',
+      run: () => verifyCustomPet(fixture, workbench, restart) }
   ];
 }
 
@@ -457,7 +541,13 @@ async function main() {
     });
     const readiness = await workbench.modelStatus();
     if (!readiness?.textReady || !readiness?.imageReady) throw new Error('packaged_engines_unavailable');
-    const scenarios = getScenarios(fixture, workbench, scratch, config, live, readiness);
+    const scenarios = getScenarios(fixture, workbench, scratch, config, live, readiness, async () => {
+      await workbench.close();
+      workbench = undefined;
+      workbench = await launchWorkbench(path.join(install, process.platform === 'darwin' ? 'PetPilot.app' : 'PetPilot.exe'),
+        scratch, { preserveProfile: true });
+      return workbench;
+    });
     if (config.cases && [...config.cases].some((id) => !scenarios.some((scenario) => scenario.id === id))) throw new Error('unknown_scenario');
     for (const scenario of scenarios.filter(({ id }) => !config.cases || config.cases.has(id))) {
       const started = performance.now();

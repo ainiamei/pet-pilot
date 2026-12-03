@@ -165,7 +165,16 @@ async function launchWorkbench(location, scratch, { preserveProfile = false } = 
     }
 
     return {
-      resources, workspace, call, awaitTurn,
+      resources, workspace, call, awaitTurn, evaluate: devtools.evaluate,
+      async evaluatePet(expression) {
+        const views = await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(2000) })
+          .then((result) => result.json());
+        const view = views.find((entry) => entry.type === 'page' && entry.url.startsWith('file:') && entry.url.includes('/pet/'));
+        if (!view) return;
+        const connection = await connect(new URL(view.webSocketDebuggerUrl));
+        try { return await connection.evaluate(expression); }
+        finally { connection.close(); }
+      },
       pendingApproval: () => devtools.evaluate('window.pilotAPI.getInitState().then(({presence}) => presence?.pendingApproval)'),
       async sessionContains(id, expected) {
         return devtools.evaluate(`window.pilotAPI.getInitState().then(({sessions}) => sessions.some((session) =>

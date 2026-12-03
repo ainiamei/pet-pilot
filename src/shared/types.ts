@@ -432,6 +432,7 @@ export interface AIModelConfig {
 
 export interface PetBehaviorConfig {
   currentCharacter: string;
+  visible?: boolean;
   behaviorMode: 'roam' | 'chase' | 'coding' | 'sleep' | 'pin';
   petScale: number;
   ghostMode: boolean;
@@ -441,6 +442,11 @@ export interface PetBehaviorConfig {
   selectionCompanionEnabled?: boolean;
   proactiveHintsEnabled?: boolean;
   customCharacters: Record<string, unknown>[];
+}
+
+export interface CustomPetDraft {
+  id: string;
+  previewUrl: string;
 }
 
 export interface DeterministicMacroStep {

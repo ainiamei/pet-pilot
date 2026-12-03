@@ -10,6 +10,7 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  protocol,
   screen,
   shell,
   Tray
@@ -40,6 +41,7 @@ import { PersonalEvents } from './connectors/personalEvents';
 import { auditOfficeDelivery } from './office/deliveryAudit';
 import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
 import { SelectionCompanionManager } from './companion/selectionToolbar';
+import { CustomPets, PET_IMAGE_SCHEME } from './companion/customPet';
 import { SemanticBrowserEngine } from './drivers/browserEngine';
 import { DemoRecorder } from './drivers/demoRecorder';
 import { OSDriver } from './drivers/osDriver';
@@ -57,6 +59,8 @@ import { VoiceAsrEngine } from './voice/voiceEngine';
 
 const PET_BASE_W = 280;
 const PET_BASE_H = 330;
+protocol.registerSchemesAsPrivileged([{ scheme: PET_IMAGE_SCHEME, privileges: { standard: true, secure: true } }]);
+let customPets: CustomPets;
 
 // Guarantee strict V8 Int32 (eliminates -0, NaN, and ±Infinity crashes in Electron C++ setPosition/setBounds!)
 function toSafeInt(value: unknown, fallback = 0): number {
@@ -237,6 +241,34 @@ function toggleGhostMode(forceVal?: boolean): AppSettings {
   return updated;
 }
 
+function syncPetVisibility(visible: boolean): void {
+  if (!petWindow || petWindow.isDestroyed()) return;
+  if (visible) {
+    petWindow.showInactive();
+  } else {
+    phys.isDragging = false;
+    petWindow.webContents.send('pet:command', { type: 'blurChat' });
+    petWindow.setFocusable(false);
+    petWindow.hide();
+  }
+  wakePetSimulation?.();
+}
+
+function openPetPrompt(type: 'openChat' | 'toggleVoiceChat'): void {
+  if (store.getSettings().pet.visible === false || !petWindow || petWindow.isDestroyed()) {
+    createWorkbenchWindow(true);
+    workbenchWindow?.webContents.send('pet:command', {
+      type: 'switchWorkbenchTab', tab: type === 'toggleVoiceChat' ? 'voice_companion' : 'tasks'
+    });
+    return;
+  }
+  if (store.getSettings().pet.ghostMode) toggleGhostMode(false);
+  petWindow.setIgnoreMouseEvents(false);
+  petWindow.setFocusable(true);
+  petWindow.focus();
+  petWindow.webContents.send('pet:command', { type });
+}
+
 function parseMcpServersJson(rawJson: string): MCPServerConfig[] {
   const parsed = JSON.parse(rawJson);
   if (Array.isArray(parsed)) {
@@ -352,6 +384,8 @@ function createPetWindow(): void {
     frame: false,
     transparent: true,
     resizable: false,
+    show: settings.pet.visible !== false,
+    paintWhenInitiallyHidden: settings.pet.visible !== false,
     hasShadow: false,
     alwaysOnTop: true,
     skipTaskbar: true,
@@ -444,15 +478,8 @@ function buildSharedMenu(): Menu {
     { label: '🐾 PetPilot · 灵爪超级助手', enabled: false },
     { type: 'separator' },
     {
-      label: '⚡ 在宠物头顶下达任务… (Alt+Space)',
-      click: () => {
-        if (petWindow && !petWindow.isDestroyed()) {
-          petWindow.setIgnoreMouseEvents(false);
-          petWindow.setFocusable(true);
-          petWindow.focus();
-          petWindow.webContents.send('pet:command', { type: 'openChat' });
-        }
-      }
+      label: '⚡ 下达任务… (Alt+Space)',
+      click: () => openPetPrompt('openChat')
     },
     {
       label: '🖥️ 打开全能主工作台 (Codex 模式)',
@@ -507,13 +534,23 @@ function buildSharedMenu(): Menu {
     },
     { type: 'separator' },
     {
-      label: '🎭 切换宠物角色 / 捏脸与像素图集…',
+      label: '🎭 宠物工坊…',
       click: () => {
         createWorkbenchWindow(true);
         workbenchWindow?.webContents.send('pet:command', {
           type: 'switchWorkbenchTab',
           tab: 'pet_studio'
         });
+      }
+    },
+    {
+      label: settings.pet.visible === false ? '显示桌面宠物' : '隐藏桌面宠物',
+      click: () => {
+        const pet = store.getSettings().pet;
+        const visible = pet.visible === false;
+        const next = store.updateSettings({ pet: { ...pet, visible } });
+        syncPetVisibility(visible);
+        broadcastToAll('pilot:settings-updated', next);
       }
     },
     {
@@ -615,16 +652,8 @@ function setupMacDockAndAppMenu(): void {
           }
         },
         {
-          label: '⚡ 唤醒桌宠快捷指令 (Option+Space)',
-          click: () => {
-            if (petWindow && !petWindow.isDestroyed()) {
-              if (store.getSettings().pet.ghostMode) toggleGhostMode(false);
-              petWindow.setIgnoreMouseEvents(false);
-              petWindow.setFocusable(true);
-              petWindow.focus();
-              petWindow.webContents.send('pet:command', { type: 'openChat' });
-            }
-          }
+          label: '⚡ 下达任务… (Option+Space)',
+          click: () => openPetPrompt('openChat')
         },
         {
           label: '🐝 并行任务看板 (Git Worktree · Option+B)',
@@ -737,7 +766,10 @@ function startPetSimulationLoop(): void {
   let timer: NodeJS.Timeout | undefined;
   const tick = () => {
     timer = undefined;
-    if (!petWindow || petWindow.isDestroyed()) return;
+    if (!petWindow || petWindow.isDestroyed() || store.getSettings().pet.visible === false) {
+      lastTick = '';
+      return;
+    }
     const now = Date.now();
     const dt = Math.min(0.05, Math.max(0.005, (now - lastTs) / 1000));
     lastTs = now;
@@ -1049,6 +1081,7 @@ function registerIPC(): void {
   ipcMain.handle('pilot:update-settings', (_e, patch: Partial<AppSettings>) => {
     const prevScale = store.getSettings().pet.petScale;
     const prevGhost = store.getSettings().pet.ghostMode;
+    const wasVisible = store.getSettings().pet.visible !== false;
     const updated = store.updateSettings(patch);
     if (patch.pet) wakePetSimulation?.();
     if (patch.workbenchTheme) {
@@ -1069,8 +1102,33 @@ function registerIPC(): void {
     if (updated.pet.ghostMode !== prevGhost) {
       syncPetGhostWindowFlag(updated.pet.ghostMode);
     }
+    const visible = updated.pet.visible !== false;
+    if (visible !== wasVisible) syncPetVisibility(visible);
     broadcastToAll('pilot:settings-updated', updated);
     return updated;
+  });
+
+  ipcMain.handle('pilot:generate-custom-pet', (event, prompt: unknown) => {
+    if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊生成宠物。');
+    return customPets.generate(prompt, store.getSettings().ai);
+  });
+  ipcMain.handle('pilot:cancel-custom-pet', (event) => {
+    if (event.sender === workbenchWindow?.webContents) customPets.cancel();
+  });
+  ipcMain.handle('pilot:save-custom-pet', async (event, id: unknown, name: unknown, use: boolean) => {
+    if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊保存宠物。');
+    const activate = use === true;
+    const next = await customPets.save(id, name, (character) => {
+      const pet = store.getSettings().pet;
+      return store.updateSettings({ pet: {
+        ...pet,
+        customCharacters: [...pet.customCharacters, character],
+        ...(activate ? { currentCharacter: String(character.id), visible: true } : {})
+      } });
+    });
+    if (activate) syncPetVisibility(true);
+    broadcastToAll('pilot:settings-updated', next);
+    return next;
   });
 
   ipcMain.handle('pilot:pick-workspace', async () => {
@@ -1817,7 +1875,7 @@ function registerIPC(): void {
   });
 
   ipcMain.on('pet:set-focusable', (_e, focusable: boolean) => {
-    if (!petWindow || petWindow.isDestroyed()) return;
+    if (!petWindow || petWindow.isDestroyed() || store.getSettings().pet.visible === false) return;
     petWindow.setFocusable(focusable);
     if (focusable) {
       petWindow.focus();
@@ -2073,6 +2131,8 @@ app.whenReady().then(() => {
     if (workbenchWindow && !workbenchWindow.isDestroyed()) workbenchWindow.webContents.send('pilot:controlled-browser-state', state);
   }, iconPath || undefined);
   sharedModelRouter = new ModelRouter();
+  customPets = new CustomPets(path.join(dataDir, 'custom-pets'), sharedModelRouter);
+  protocol.handle(PET_IMAGE_SCHEME, (request) => customPets.image(request));
   pluginManager = new PluginManager(() => broadcastPluginState());
   knowledgeBase = new LocalKnowledgeBase((st) => {
     broadcastToAll('pilot:kb-updated', st);
@@ -2338,17 +2398,7 @@ app.whenReady().then(() => {
   selectionCompanion.startPolling();
 
   // Global Hotkey: Alt/Option + Space -> Summon Quick Task Bar right on the Desktop Pet!
-  globalShortcut.register('Alt+Space', () => {
-    if (petWindow && !petWindow.isDestroyed()) {
-      if (store.getSettings().pet.ghostMode) {
-        toggleGhostMode(false);
-      }
-      petWindow.setIgnoreMouseEvents(false);
-      petWindow.setFocusable(true);
-      petWindow.focus();
-      petWindow.webContents.send('pet:command', { type: 'openChat' });
-    }
-  });
+  globalShortcut.register('Alt+Space', () => openPetPrompt('openChat'));
 
   // Global Hotkey: Alt/Option + G -> Toggle Pet Ghost Click-Through Mode anytime!
   globalShortcut.register('Alt+G', () => {
@@ -2356,17 +2406,7 @@ app.whenReady().then(() => {
   });
 
   // Global Hotkey: Alt/Option + V -> Offline Voice Wake on Desktop Pet!
-  globalShortcut.register('Alt+V', () => {
-    if (petWindow && !petWindow.isDestroyed()) {
-      if (store.getSettings().pet.ghostMode) {
-        toggleGhostMode(false);
-      }
-      petWindow.setIgnoreMouseEvents(false);
-      petWindow.setFocusable(true);
-      petWindow.focus();
-      petWindow.webContents.send('pet:command', { type: 'toggleVoiceChat' });
-    }
-  });
+  globalShortcut.register('Alt+V', () => openPetPrompt('toggleVoiceChat'));
 
   // Global Hotkey: Alt/Option + Q -> Summon Global Selection Companion near cursor!
   globalShortcut.register('Alt+Q', () => {
@@ -2406,6 +2446,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  customPets?.cancel();
   stopBundledVision();
   stopOfflineModels();
   remoteChannels?.stop();
