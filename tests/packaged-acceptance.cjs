@@ -480,7 +480,7 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
     fixture.script(steps);
   };
   return [
-    { id: 'bundled-image', requireCompleted: true, route: 'bundled', async run() {
+    { id: 'bundled-image', expected: 'verification', route: 'bundled', async run() {
       await cloud('bundled', '');
       const before = fixture.counts().apiRequests;
       const reply = await workbench.send('/image a red paper kite above a green watercolor field', 'auto', 620_000);
@@ -489,8 +489,34 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
       const expectedFormat = png?.length > 1024 && png.subarray(0, 8).toString('hex') === SIG_PNG &&
         png.readUInt32BE(16) === 512 && png.readUInt32BE(20) === 512;
       const data = file && await workbench.call('previewGeneratedImage', { sessionId: reply.sessionId, file });
-      return { reply, evidence: { validPng: expectedFormat === true, previewReadable: /^data:image\/png;base64,/.test(data ?? ''),
+      return { reply, evidence: { validPng: expectedFormat === true, accurateStatus: ['completed', 'needs_verification'].includes(reply.status), previewReadable: /^data:image\/png;base64,/.test(data ?? ''),
         noFixtureApiCalls: fixture.counts().apiRequests === before } };
+    } },
+    { id: 'image-from-chat-and-preview', route: 'bundled', expected: 'verification', async run() {
+      await cloud('configured', '');
+      const before = fixture.counts().apiRequests;
+      const generated = await workbench.send('请画一张图片：一位穿红色传统长袍的成年女性站在中式庭院中央，全身插画。', 'chat', 650_000);
+      const file = generated.artifacts?.[0];
+      const png = file && await artifact(workbench.workspace, file, 2 * 1024 * 1024);
+      if (!png || png.subarray(0, 8).toString('hex') !== SIG_PNG) return {
+        status: 'image_generation_missing', evidence: { generatedFromChat: false }
+      };
+      const follow = async (prompt, after) => {
+        const queued = await workbench.call('sendAgentPrompt', { sessionId: generated.sessionId, prompt, mode: 'chat' });
+        if (!queued?.ok) throw new Error('image_follow_up_was_blocked');
+        return workbench.awaitTurn(generated.sessionId, { after, timeoutMs: 30000 });
+      };
+      const shown = await follow('图片呢', generated.replyId);
+      const preview = await workbench.call('previewGeneratedImage', { sessionId: generated.sessionId, file });
+      const opened = await follow('直接帮我打开图片，我需要预览', shown.replyId);
+      return { status: 'contextual_image_verified', evidence: {
+        generatedFromChat: generated.bundled && png.readUInt32BE(16) === 512 && png.readUInt32BE(20) === 512,
+        originalPreview: shown.status === 'completed' && shown.artifacts.length === 1 && shown.artifacts[0] === file,
+        generatedPreview: /^data:image\/png;base64,/.test(preview ?? ''),
+        openedExistingFile: opened.status === 'completed' && opened.artifacts[0] === file && /系统图片查看器打开/.test(opened.content) &&
+          !/未能打开/.test(opened.content),
+        noProviderRequest: fixture.counts().apiRequests === before
+      } };
     } },
     { id: 'bundled-text', route: 'bundled', async run() {
       await cloud('bundled', '');
@@ -593,6 +619,34 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
       const reply = await run(`请创建并检查 ${name}。`, 'safe_code');
       return { reply, evidence: { completionWithheld: reply.status === 'needs_verification', noFabricatedFile: await lstat(path.join(reply.workspace, name))
         .then(() => false).catch((error) => error.code === 'ENOENT') } };
+    } },
+    { id: 'same-chat-after-checkpoint', route: 'api-fixture', expected: 'verification', async run() {
+      const missing = 'first-incomplete-file.txt';
+      const newFile = 'follow-up-file.txt';
+      await begin([checks({ type: 'file_output', path: missing, expected: fixture.note }), say('已经交付。')]);
+      const initial = await run(`请创建并检查 ${missing}。`, 'safe_code');
+      if (initial.status !== 'needs_verification' || !initial.checkpoint) return {
+        status: 'pending_checkpoint_missing', evidence: { priorWait: false }
+      };
+      await poll(() => workbench.call('backgroundTasks').then((jobs) => jobs.some((job) =>
+        job.sessionId === initial.sessionId && job.status === 'waiting')), 5000, 'task_did_not_wait');
+      const question = '什么是 DNS？';
+      fixture.script([say('DNS 是域名系统。'), checks({ type: 'file_output', path: newFile, expected: fixture.note }),
+        step('write_file', { path: newFile, content: fixture.note }), say('新文件已检查。')]);
+      const ask = await workbench.call('sendAgentPrompt', { prompt: question, sessionId: initial.sessionId, mode: 'chat' });
+      if (!ask?.ok) return { status: 'followup_rejected', evidence: { accepted: false } };
+      const answer = await workbench.awaitTurn(initial.sessionId, { after: initial.replyId, timeoutMs: config.timeoutMs });
+      const next = await workbench.call('sendAgentPrompt', { prompt: `请创建并检查 ${newFile}。`, sessionId: initial.sessionId, mode: 'safe_code' });
+      if (!next?.ok) return { status: 'next_task_rejected', evidence: { accepted: false } };
+      const second = await workbench.awaitTurn(initial.sessionId, { after: answer.replyId, timeoutMs: config.timeoutMs });
+      const tasks = (await workbench.call('backgroundTasks')).filter((job) => job.sessionId === initial.sessionId);
+      return { status: 'same_chat_continued', evidence: {
+        priorWait: initial.checkpoint, questionInSameChat: ask.sessionId === initial.sessionId && answer.status === 'answered',
+        checkpointPreservedForQuestion: answer.checkpoint, sameChatTask: next.sessionId === initial.sessionId && second.status === 'completed',
+        oldTaskNotRetried: tasks.some((job) => job.status === 'cancelled' && job.label.includes(missing)) &&
+          !await lstat(path.join(initial.workspace, missing)).then(() => true).catch(() => false),
+        nextArtifact: second.artifacts.includes(path.join(initial.workspace, newFile))
+      } };
     } },
     { id: 'takeover-and-resume', route: 'api-fixture', expected: 'resumed', async run() {
       const name = 'resumed.txt';

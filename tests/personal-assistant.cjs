@@ -20,6 +20,7 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { canonicalResearchUrl, isPublicResearchAddress } from './src/main/research/publicWeb'",
   "export { queryCodeSymbols } from './src/main/agent/codeSymbols'",
   "export { DurableTasks } from './src/main/agent/durableTasks'",
+  "export { directImageDescription, imagePreviewIntent, imageRevisionIntent, selectGeneratedImage, generatedImagePrompt } from './src/main/agent/imageRequests'",
   "export { AppStore } from './src/main/store/appStore'",
   "export { extractPathMemory, extractModelMemories, containsMemorySecret, reconcileMemories, restoreMemory, recallMemory } from './src/main/memory/memoryEngine'",
   "export { AppUpdaterManager } from './src/main/updater/autoUpdater'",
@@ -52,7 +53,8 @@ const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPri
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
   MailConnector, readIcsEvents, WinAgendaConnector, inspectOfficeFile, CanvasStore, DemoRecorder, parameterizeMacro, cutOutPet,
   offlineBrowserField, readLabelledPageValue, trackDiffusionSampling, PetQualityMemory,
-  measureMask, selectPetRevision, actionFrame, choosePetActions, describedPetParts } = require(bundle);
+  measureMask, selectPetRevision, actionFrame, choosePetActions, describedPetParts,
+  directImageDescription, imagePreviewIntent, imageRevisionIntent, selectGeneratedImage, generatedImagePrompt } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -725,6 +727,86 @@ async function testDurableTasks() {
   released();
 }
 
+function testImageRequests() {
+  const direct = (prompt, rest = {}) => directImageDescription({ prompt, ...rest });
+  assert.equal(direct('画一张图片：一位穿深红古装的女性站在庭院中央。', { mode: 'chat' }),
+    '一位穿深红古装的女性站在庭院中央。');
+  assert.equal(direct('请帮我画一只白猫'), '白猫');
+  assert.equal(direct('/image a red kite'), 'a red kite');
+  assert.equal(direct('帮我生成一张图片'), '');
+  assert.equal(direct('绘制的图片完全不符合我的要求'), undefined);
+  assert.equal(direct('为什么明明有视觉模型却不能画图？'), undefined);
+  assert.equal(direct('画一张猫的图片并上传'), undefined);
+  assert.equal(direct('画一张图并且保存到桌面'), undefined);
+  assert.equal(direct('画两张图片'), undefined);
+  assert.equal(direct('画一个项目架构图'), undefined);
+  assert.equal(direct('帮我画一只猫', { attachments: ['/tmp/reference.png'] }), undefined);
+  assert.equal(direct('帮我画一只猫', { skillId: 'poster-workflow' }), undefined);
+  assert.equal(direct('帮我画一只猫', { remote: true }), undefined);
+  assert.equal(imagePreviewIntent({ prompt: '图片呢' }).open, false);
+  assert.equal(imagePreviewIntent({ prompt: '直接帮我打开图片，我需要预览' }).open, true);
+  assert.equal(imagePreviewIntent({ prompt: '给我看刚才生成的图片' }).open, false);
+  assert.equal(imagePreviewIntent({ prompt: '打开图片生成器' }), undefined);
+  assert.equal(imagePreviewIntent({ prompt: '如何打开图片' }), undefined);
+  assert.equal(imageRevisionIntent({ prompt: '绘制的图片完全不符合我的要求' }), true);
+  assert.equal(imageRevisionIntent({ prompt: 'Please redraw the image' }), true);
+  const file = path.join(scratch, 'PetPilot-c24f9c2a-d83.png');
+  const linked = [
+    { role: 'user', content: '画一张图片：红色的花' },
+    { role: 'assistant', artifacts: [file], runStatus: 'completed' },
+    { role: 'assistant', content: '模型说它保存了 PetPilot-1e23fd6a-1cd.png，但未验证。' }
+  ];
+  assert.equal(selectGeneratedImage(linked, { open: true }), file);
+  assert.equal(selectGeneratedImage(linked, { open: true, fileName: 'PetPilot-1e23fd6a-1cd.png' }), undefined);
+  assert.equal(generatedImagePrompt(linked, file), '红色的花');
+}
+
+async function testSameSessionFollowUp() {
+  const file = path.join(scratch, 'same-session-queue.json');
+  const session = { id: 'same-session', messages: [] };
+  const running = new Map();
+  const queue = new DurableTasks(file, {
+    available: () => true, session: () => session, changed() {}, stop() {}, execute: async (job) => {
+      const status = await new Promise((resolve) => running.set(job.id, resolve));
+      const reply = { id: job.id, role: 'assistant', executionId: job.id, runStatus: status };
+      session.messages.push(reply);
+      if (status === 'needs_verification') session.checkpoint = { assistantMessageId: reply.id, actionAttempted: true };
+      return session;
+    }
+  });
+  const add = (prompt, mode) => queue.enqueue({ sessionId: session.id, source: 'chat', prompt, label: prompt, mode });
+  const state = (job) => queue.list().find(({ id }) => id === job.id).status;
+  const first = add('原来的文件任务', 'auto');
+  queue.drain();
+  await until(() => running.has(first.id), 'first task did not start');
+  const ask = add('什么是 DNS？', 'chat');
+  const preview = add('图片呢', 'auto');
+  const next = add('请写另一份文件', 'auto');
+  queue.drain();
+  assert.deepEqual([state(ask), state(preview), state(next)], ['queued', 'queued', 'queued']);
+  running.get(first.id)('needs_verification');
+  await until(() => state(first) === 'waiting', 'partial task did not settle at checkpoint');
+  queue.drain();
+  await until(() => running.has(ask.id), 'follow-up question was blocked');
+  assert.equal(state(first), 'waiting');
+  assert.equal(state(preview), 'queued');
+  running.get(ask.id)('answered');
+  await until(() => state(ask) === 'completed', 'follow-up question never finished');
+  queue.drain();
+  await until(() => running.has(preview.id), 'image preview was blocked');
+  assert.equal(state(first), 'waiting');
+  assert.equal(state(next), 'queued');
+  running.get(preview.id)('completed');
+  await until(() => state(preview) === 'completed', 'image preview never finished');
+  queue.drain();
+  await until(() => running.has(next.id), 'new execution was blocked by old checkpoint');
+  assert.equal(state(first), 'cancelled');
+  assert.equal(queue.resume(session.id, first.id), false);
+  running.get(next.id)('completed');
+  await until(() => state(next) === 'completed', 'new execution did not finish');
+  assert.deepEqual(session.messages.map(({ id }) => id), [first.id, ask.id, preview.id, next.id]);
+}
+
 async function testTaskLanes() {
   const queueFile = path.join(scratch, 'parallel-queue.json');
   const sessions = new Map();
@@ -1115,7 +1197,7 @@ app.whenReady().then(async () => {
       mailAndWindowsAgenda: testMailAndWindowsAgenda, appearance: testAppearance, petCutouts: testPetCutouts, petPartMotion: testPetPartMotion, petSampling: testPetSamplingProgress, petQualityHarness: testPetQualityHarness,
       offlineBrowserRead: testOfflineBrowserRead,
       grounderSettings: testGrounderSettings, updater: testUpdater,
-      durableTasks: testDurableTasks, taskLanes: testTaskLanes, taskSessionRetention: testTaskSessionRetention,
+      durableTasks: testDurableTasks, imageRequests: testImageRequests, sameSessionFollowUp: testSameSessionFollowUp, taskLanes: testTaskLanes, taskSessionRetention: testTaskSessionRetention,
       eventsAndFeedback: testEventsAndFeedback, harnessFeedback: testHarnessFeedback, longHarnessExperience: testLongHarnessExperience, autoMemory: testAutoMemory, remoteCommandsAndVoice: testRemoteCommandsAndVoice,
       macroParametersAndCanvas: testMacroParametersAndCanvas })) {
       await run();

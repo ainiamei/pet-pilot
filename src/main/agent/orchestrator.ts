@@ -1,14 +1,16 @@
 import { canonicalResearchUrl, searchResearchWeb } from '../research/publicWeb';
-import { generateLocalImage, offlineModelStatus } from '../models/offlineModels';
+import { offlineModelStatus } from '../models/offlineModels';
 import { ActionObservations, ObservationRequired } from './actionObservations';
 import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
 import { isOrdinaryChat } from './quickChat';
+import { directImageDescription, generatedImagePrompt, imagePreviewIntent, imageRevisionIntent, selectGeneratedImage } from './imageRequests';
+import { readGeneratedImage, runLocalImageTurn } from './localImageTurn';
 import { DEFAULT_REPLY_LANGUAGE, needsChineseReply, replyLanguageCue } from './replyLanguage';
 import { createHash, randomUUID } from 'node:crypto';
-import { BrowserWindow, net, screen } from 'electron';
+import { BrowserWindow, net, screen, shell } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -657,7 +659,15 @@ export class AgentOrchestrator {
     if (this.isBusy()) throw new Error('已有任务正在执行。');
 
     const mode = params.mode || 'auto';
-    if (this.readOnlyChatWorker && (mode !== 'chat' || resume || params.remote || /^\/(?:image|search)(?:\s|$)/i.test(params.prompt.trim()))) {
+    let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
+    const imagePreview = resume ? undefined : imagePreviewIntent(params);
+    const revisionFile = !resume && session && imageRevisionIntent(params)
+      ? selectGeneratedImage(session.messages, { open: false }) : undefined;
+    const previousPrompt = revisionFile && session ? generatedImagePrompt(session.messages, revisionFile) : undefined;
+    const imageDescription = resume ? undefined : previousPrompt?.slice(0, 2000) ?? directImageDescription(params);
+    const imageRequest = imageDescription !== undefined;
+    if (this.readOnlyChatWorker && (mode !== 'chat' || resume || params.remote || imageRequest || imagePreview?.open ||
+        /^\/search(?:\s|$)/i.test(params.prompt.trim()))) {
       throw new Error('独立问答通道只处理纯对话。');
     }
     const isolated = mode === 'background';
@@ -665,9 +675,7 @@ export class AgentOrchestrator {
     const verificationDriver = restricted || mode === 'safe_code' ? undefined : this.osDriver;
     const stored = this.store.getSettings();
     const settings = { ...stored, ai: { ...stored.ai, requireApprovalForSensitive: restricted || stored.ai.requireApprovalForSensitive } };
-    const imageRequest = !resume && /^\/image(?:\s+([\s\S]+))?$/i.exec(params.prompt.trim());
     const searchRequest = !resume && /^\/search(?:\s+([\s\S]+))?$/i.exec(params.prompt.trim());
-    let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
     if (!session) {
       if (params.sessionId || restricted) throw new Error('原任务会话及其工作目录已不存在。');
       const shortTitle = params.prompt.trim().slice(0, 24) || '新助手会话';
@@ -682,10 +690,10 @@ export class AgentOrchestrator {
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
     const ordinaryQuestion = !params.attachments?.length && isOrdinaryChat(params.prompt);
-    const chatOnly = !resume && !restricted && !imageRequest && !searchRequest &&
+    const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || mode === 'auto' && ordinaryQuestion && !params.skillId && !params.sourceContext &&
         !session.checkpoint && !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
-    if (!resume && !chatOnly) {
+    if (!resume && !chatOnly && !imagePreview) {
       session.plan = [];
       delete session.checkpoint;
     }
@@ -773,7 +781,7 @@ export class AgentOrchestrator {
     this.store.upsertSession(session);
     this.onSessionUpdate(session);
 
-    if (!imageRequest && !searchRequest && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
+    if (!imageRequest && !imagePreview && !searchRequest && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
       assistantMsg.failed = true;
       assistantMsg.runStatus = 'failed';
       assistantMsg.content =
@@ -789,7 +797,7 @@ export class AgentOrchestrator {
     let recalledMemoryIds: string[] = [];
     this.activeAbort = abortController;
     this.activeSessionId = session.id;
-    if (!chatOnly && !imageRequest && !searchRequest && !isolated && mode !== 'deep_research') {
+    if (!chatOnly && !imageRequest && !imagePreview && !searchRequest && !isolated && mode !== 'deep_research') {
       this.onHideTransientUi?.();
       this.startShakeMonitor();
     }
@@ -926,13 +934,50 @@ export class AgentOrchestrator {
         this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
         return session;
       }
+      if (imagePreview) {
+        const file = selectGeneratedImage(session.messages, imagePreview);
+        if (!file) {
+          assistantMsg.content = '当前会话中没有找到这张已生成的图片。你可以告诉我想画的画面。';
+          assistantMsg.runStatus = 'answered';
+        } else if (!await readGeneratedImage(file)) {
+          assistantMsg.content = '这张图片的文件已移动、删除或无法读取。';
+          assistantMsg.runStatus = 'needs_verification';
+        } else {
+          abortController.signal.throwIfAborted();
+          assistantMsg.artifacts = [file];
+          if (imagePreview.open) {
+            const failure = await shell.openPath(file).catch(() => '无法打开');
+            assistantMsg.content = failure ? '已在会话里显示图片。系统图片查看器未能打开。' : '已用系统图片查看器打开。这里也显示了原图。';
+          } else {
+            assistantMsg.content = '这是当前会话里生成的图片。';
+          }
+          assistantMsg.runStatus = 'completed';
+        }
+        this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+        return session;
+      }
       if (imageRequest) {
         if (params.attachments?.length) throw new Error('文生图使用文字描述。请移除附件后重试。');
-        this.onPresenceChange({ phase: 'planning', statusText: '正在本机绘图…', sessionId: session.id });
-        const file = await generateLocalImage(imageRequest[1] ?? '', session.workspaceDir, abortController.signal, settings.ai);
-        assistantMsg.content = '已在本机生成 512 × 512 PNG。点击交付文件可查看保存位置。';
-        assistantMsg.artifacts = [file];
-        assistantMsg.runStatus = 'completed';
+        const result = await runLocalImageTurn(imageDescription, session.workspaceDir, settings.ai, this.modelRouter,
+          abortController.signal, (statusText) => this.onPresenceChange({ phase: 'planning', statusText, sessionId: session.id }),
+          revisionFile && previousPrompt ? { file: revisionFile, feedback: params.prompt } : undefined);
+        assistantMsg.artifacts = [result.file];
+        assistantMsg.imagePrompt = result.imagePrompt;
+        assistantMsg.bundledInference = true;
+        if (result.usage) {
+          assistantMsg.usage = accumulateUsage(assistantMsg.usage, result.usage);
+          session.tokenStats = accumulateUsage(session.tokenStats, result.usage);
+        }
+        if (result.verdict === 'mismatch') {
+          assistantMsg.content = (result.redrawn ? '已尝试重画。' : '图片已生成。') +
+            '复核发现画面与要求仍有差异。' + (result.observation ? '\n\n' + result.observation : '');
+          assistantMsg.runStatus = 'needs_verification';
+        } else {
+          assistantMsg.content = result.redrawn && result.verdict === 'match'
+            ? '第一张图的主体与描述不符，已重画并复核。'
+            : result.verdict === 'uncertain' ? '已在本机生成图片，画面效果请预览确认。' : '已在本机生成图片。';
+          assistantMsg.runStatus = 'completed';
+        }
         this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
         this.onPetSpeak('图片已生成，可以在工作台查看。');
         return session;
@@ -2256,7 +2301,7 @@ ${message.attachmentDescription}` : '';
       }
       this.store.upsertSession(session);
       this.onSessionUpdate(session);
-      if (!chatOnly && session.checkpoint && (assistantMsg.runStatus === 'failed' || assistantMsg.runStatus === 'stopped')) {
+      if (!chatOnly && !imagePreview && session.checkpoint && (assistantMsg.runStatus === 'failed' || assistantMsg.runStatus === 'stopped')) {
         saveCheckpoint(assistantMsg.runStatus === 'stopped' ? '任务已停止。继续前请重新核对实际状态。' :
           '任务执行中断。继续前请核对已经发出的动作。');
       }
@@ -2265,7 +2310,7 @@ ${message.attachmentDescription}` : '';
         this.activeSessionId = undefined;
         this.stopShakeMonitor();
       }
-      if (!imageRequest && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
+      if (!imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
         this.learnAfterTurn(session.id, original, recalledMemoryIds);
       }
     }

@@ -682,7 +682,6 @@ export function useWorkbenchState() {
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
     if (!text) return;
-    if (turnRunning && execMode !== 'background' && execMode !== 'deep_research' && !/^\/(?:new|research)(?:\s|$)/i.test(text)) return;
     const revision = selectionRevision.current;
     submitting.current = draftId;
     updateDraft({ error: '' });
@@ -841,8 +840,9 @@ export function useWorkbenchState() {
   };
 
   const builtinChars = window.PetCatalog ? Object.values(window.PetCatalog.BUILTIN_CHARACTERS) : [];
-  const scheduledTurn = backgroundTasks.find((task) => task.sessionId === currentSessionId &&
-    (task.status === 'queued' || task.status === 'running'));
+  const sessionTasks = backgroundTasks.filter((task) => task.sessionId === currentSessionId);
+  const queuedTurns = sessionTasks.filter((task) => task.status === 'queued');
+  const scheduledTurn = sessionTasks.find((task) => task.status === 'running') ?? queuedTurns.at(-1);
   const runningElsewhere = isBusy && presence.sessionId && presence.sessionId !== currentSessionId;
   const lastMessage = currentSession?.messages.at(-1);
   const latestTurn = lastMessage?.role === 'assistant' ? lastMessage : undefined;
@@ -905,7 +905,7 @@ export function useWorkbenchState() {
     newMcpDraft, newSkillDraft, parallelBoard, parallelGoalSeed, pastedImages, pastingImages, pendingTurn,
     permissions, petCreation, pluginState, presence, promptInput, realtimeState, realtimeVadRef, replaySkill,
     replayingSkill, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner,
-    scheduledTurn, selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
+    queuedTurnCount: queuedTurns.length, scheduledTurn, selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
     setCommandIndex, setCommandsDismissed, setConnectionError, setCurrentSessionId, setDemoHint,
     setDemoNoteInput, setDemoState, setDetectedModels, setDiyDraft,
     setInspectorTab, setIsSyncingMcp, setKbHits, setKbQuery, setKbStatus, setLocalPluginDraft,

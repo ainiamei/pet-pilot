@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AgentSession, BackgroundTask, BrowserProfile, ExecutionMode, RemoteProvider, ResearchOptions } from '../../shared/types';
+import { imagePreviewIntent } from './imageRequests';
 
 export interface RemoteTaskOwner { provider: RemoteProvider; recipient: string; operator: string; profile?: BrowserProfile; }
 export interface TaskInput {
@@ -90,6 +91,9 @@ export class DurableTasks {
     });
   }
   ownsSession(id: string) { return this.jobs.some((job) => job.sessionId === id && ['queued', 'running', 'waiting'].includes(job.status)); }
+  hasExternalOwner(id: string) {
+    return this.jobs.some((job) => job.sessionId === id && job.source !== 'chat' && ['queued', 'running', 'waiting'].includes(job.status));
+  }
   knows(key: string) { return this.jobs.some((job) => job.key === key); }
   forOwner(owner: RemoteTaskOwner) {
     return this.jobs.filter((job) => job.owner?.provider === owner.provider && job.owner.recipient === owner.recipient &&
@@ -168,8 +172,10 @@ export class DurableTasks {
   private drain() {
     for (const lane of lanes) {
       if (this.active.has(lane)) continue;
-      const job = this.jobs.find((entry) => entry.status === 'queued' && taskLane(entry.mode) === lane &&
-        (entry.retryAt ?? 0) <= Date.now() && ![...this.active.values()].some((active) => active.sessionId === entry.sessionId) && this.deps.available(entry));
+      const job = this.jobs.find((entry, index) => entry.status === 'queued' && taskLane(entry.mode) === lane &&
+        (entry.retryAt ?? 0) <= Date.now() && ![...this.active.values()].some((active) => active.sessionId === entry.sessionId) &&
+        !this.jobs.slice(0, index).some((older) => older.sessionId === entry.sessionId && older.status === 'queued') &&
+        this.deps.available(entry));
       if (job) this.launch(job, lane);
     }
   }
@@ -179,6 +185,14 @@ export class DurableTasks {
     if (problem) {
       this.change(job, 'failed', problem);
       return;
+    }
+    if (job.source === 'chat' && job.mode !== 'chat' && !job.resume && !imagePreviewIntent(job)) {
+      for (const older of this.jobs) {
+        if (older.sessionId !== job.sessionId || older.source !== 'chat' || older.status !== 'waiting') continue;
+        older.status = 'cancelled';
+        older.updatedAt = Date.now();
+        older.detail = '用户在同会话中发起了新任务，保留原有执行记录。';
+      }
     }
     this.active.set(lane, job);
     this.change(job, 'running');
@@ -195,6 +209,8 @@ export class DurableTasks {
       else if (reply && session.checkpoint?.assistantMessageId === reply.id) {
         job.resume = reply.id;
         this.change(job, 'waiting', session.checkpoint.reason);
+      } else if (reply?.runStatus === 'needs_verification') {
+        this.change(job, 'failed', '交付已保留，有待确认项。');
       } else this.change(job, 'failed', '没有可继续的检查点。');
     }).catch(() => {
       const session = this.deps.session(job.sessionId);

@@ -177,7 +177,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
     compactConversation, compacting, composerError, composerInput, currentSession, currentSessionId,
     desktopAvailable, execMode, flashBanner, handleSend, isBusy,
     isRecordingVoice, latestTurn, pastedImages, pastingImages, pendingTurn, presence, promptInput, replayingSkill,
-    researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner, scheduledTurn, selectedSkill,
+    queuedTurnCount, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner, scheduledTurn, selectedSkill,
     setActiveArtifact, setCommandIndex, setCommandsDismissed, setCurrentSessionId,
     setInspectorTab, setPastingImages, setResearchPlan, setResearchSelection, setSettings,
     setShowInspector, settings, showInspector, stopTurnId, stopTurn, toggleVoiceInput, toolbarNavigation,
@@ -192,7 +192,6 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const activeWorkers = currentPresence?.swarmWorkers ?? [];
   const runStatusText = approval ? '等待你的审批' : (isBusy && currentPresence?.statusText) ||
     (latestTurn?.content ? '正在回复…' : '正在准备回复…');
-  const canSendParallel = execMode === 'background' || execMode === 'deep_research' || /^\/research\s/i.test(promptInput.trimStart());
   const submitPending = Boolean(pendingTurn && !pendingTurn.executionId);
 
   const followLatest = () => {
@@ -397,9 +396,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           </WindowedMessage>
         ))}
         {pendingTurn && <div className="msg-block"><ChatPrompt content={pendingTurn.prompt} attachments={pendingTurn.attachments} /></div>}
-        {(pendingTurn || (scheduledTurn && latestTurn?.runStatus !== 'running')) && <div className="msg-block">
+        {(pendingTurn || queuedTurnCount > 0 || (scheduledTurn && latestTurn?.runStatus !== 'running')) && <div className="msg-block">
           <ResponseStatus text={!pendingTurn?.executionId && pendingTurn ? '正在提交…' :
-            scheduledTurn?.status === 'running' ? '正在准备回复…' : '已排队，等待开始…'} />
+            queuedTurnCount ? `还有 ${queuedTurnCount} 条消息排队，当前轮结束后继续。` : '正在准备回复…'} />
         </div>}
         {approval && <div className="inline-approval" aria-label="操作审批">
           <div>
@@ -568,11 +567,10 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   {stopping === stopTurnId ? '正在停止…' : '停止'}
                 </button>
               )}
-              {(!turnRunning || canSendParallel || submitPending || !stopTurn) && (
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={!desktopAvailable || submitPending || (turnRunning && !canSendParallel) ||
+                  disabled={!desktopAvailable || submitPending ||
                     (!promptInput.trim() && !attachments.length && !pastedImages.length) || pastingImages || compacting || Boolean(replayingSkill)}
                   onClick={() => {
                     composerInput.current?.focus({ preventScroll: true });
@@ -582,7 +580,6 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   <span>{submitPending ? '正在提交…' : '发送'}</span>
                   <WorkbenchIcon name="send" />
                 </button>
-              )}
             </div>
           </div>
         </div>

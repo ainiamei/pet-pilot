@@ -215,6 +215,7 @@ export interface ChatMessage {
   harnessRetained?: boolean;
   harnessForgotten?: boolean;
   executionMode?: ExecutionMode;
+  imagePrompt?: string;
   artifacts?: string[];
   toolCalls?: ToolCallEntry[];
   morningActions?: MorningBriefAction[];

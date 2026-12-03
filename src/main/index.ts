@@ -35,6 +35,8 @@ import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type TaskIn
 import { recordRegression } from './agent/regressionFeedback';
 import { queueHarnessReplay } from './agent/harnessLearning';
 import { isOrdinaryChat } from './agent/quickChat';
+import { directImageDescription, imagePreviewIntent, imageRevisionIntent, selectGeneratedImage } from './agent/imageRequests';
+import { readGeneratedImage } from './agent/localImageTurn';
 import { HarnessMemory } from './agent/harnessMemory';
 import { HarnessReplayGate } from './agent/harnessReplay';
 import { PersonalEvents } from './connectors/personalEvents';
@@ -1023,11 +1025,15 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
   if (input.key && durableTasks.knows(input.key)) return;
   const isolated = isolatedTask(input.mode);
   const sessionContext = input.sessionId ? store.getSession(input.sessionId) : undefined;
-  const command = /^\/(?:image|search)(?:\s|$)/i.test(input.prompt);
+  const directImage = !sourceFile && directImageDescription(input) !== undefined;
+  const previewImage = !sourceFile && imagePreviewIntent(input);
+  const reviseImage = !sourceFile && sessionContext && imageRevisionIntent(input) &&
+    Boolean(selectGeneratedImage(sessionContext.messages, { open: false }));
+  const command = directImage || Boolean(previewImage) || reviseImage || /^\/search(?:\s|$)/i.test(input.prompt);
   if (input.source === 'chat') {
     if (input.mode === 'chat' && (command || input.skillId)) input = { ...input, mode: 'auto' };
-    else if (input.mode === 'auto' && !input.skillId && !sourceFile && !input.attachments?.length &&
-        !input.sourceContext && !sessionContext?.goal && !sessionContext?.checkpoint &&
+    else if (!command && input.mode === 'auto' && !input.skillId && !sourceFile && !input.attachments?.length &&
+        !input.sourceContext && !sessionContext?.goal &&
         !sessionContext?.plan?.some((step) => step.status !== 'done') && isOrdinaryChat(input.prompt)) {
       input = { ...input, mode: 'chat' };
     }
@@ -1035,7 +1041,9 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
   if (input.mode === 'deep_research' && (input.attachments?.length || sourceFile)) throw new Error('深度研究使用公开网页来源。');
   const existing = !isolated && input.sessionId && store.getSession(input.sessionId);
   if (!isolated && input.sessionId && !existing) throw new Error('原会话已不存在，请在新会话重新派单。');
-  if (existing && durableTasks.ownsSession(existing.id)) throw new Error('该会话已有待执行任务。可新建会话并行排队。');
+  if (existing && (input.source !== 'chat' ? durableTasks.ownsSession(existing.id) : durableTasks.hasExternalOwner(existing.id))) {
+    throw new Error('该会话由其他任务通道使用。请在本地会话发送新问题。');
+  }
   const workspace = input.source === 'chat' && !isolated ? undefined : path.join(store.getSettings().workspaceDir, 'PetPilot Tasks', randomUUID());
   if (workspace) {
     fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
@@ -1404,12 +1412,8 @@ function registerIPC(): void {
   });
   ipcMain.handle('pilot:preview-generated-image', async (_e, { sessionId, file }: { sessionId: string; file: string }) => {
     const session = store.getSession(sessionId);
-    if (typeof file !== 'string' || !/^PetPilot-[a-f0-9-]{12}\.png$/.test(path.basename(file)) ||
-        !session?.messages.some((message) => message.artifacts?.includes(file))) return null;
-    const info = await fs.promises.lstat(file).catch(() => undefined);
-    if (!info?.isFile() || info.size > 2 * 1024 * 1024) return null;
-    const image = nativeImage.createFromPath(file);
-    return image.isEmpty() ? null : image.toDataURL();
+    if (!session?.messages.some((message) => message.artifacts?.includes(file))) return null;
+    return readGeneratedImage(file);
   });
 
   ipcMain.handle('pilot:audit-artifact', async (_e, { sessionId, file }: { sessionId: string; file: string }) => {
