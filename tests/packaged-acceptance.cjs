@@ -333,7 +333,7 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
     { id: 'bundled-reply-language', route: 'bundled', expected: 'verification', async run() {
       await cloud('bundled', '');
       const before = fixture.counts().apiRequests;
-      const chinese = await workbench.send('Hello', 'chat', config.timeoutMs);
+      const chinese = await workbench.send('What is DNS?', 'chat', config.timeoutMs);
       const english = await workbench.send('Please answer in English: hello', 'chat', config.timeoutMs);
       const hasChinese = /\p{Script=Han}/u;
       return { status: 'reply_language_verified', evidence: {

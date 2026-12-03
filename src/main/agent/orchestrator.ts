@@ -6,7 +6,7 @@ import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from '.
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
 import { isOrdinaryChat } from './quickChat';
-import { DEFAULT_REPLY_LANGUAGE } from './replyLanguage';
+import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from './replyLanguage';
 import { createHash, randomUUID } from 'node:crypto';
 import { BrowserWindow, net, screen } from 'electron';
 import * as fs from 'fs';
@@ -881,7 +881,7 @@ export class AgentOrchestrator {
         }
         const prompt = [userMsg.content, attachments.context ? '用户提供的附件资料：\n' + attachments.context : ''].filter(Boolean).join('\n\n');
         messages.unshift({ role: 'system', content: system });
-        messages.push({ role: 'user', content: prompt });
+        messages.push({ role: 'user', content: [prompt, replyLanguageCue(userMsg.content, settings.ai.systemPrompt)].filter(Boolean).join('\n\n') });
         this.onPresenceChange({ phase: 'planning', statusText: '正在连接模型…', sessionId: session.id });
         const request = () => this.modelRouter.streamChatWithTools(settings.ai, messages, [], appendReply,
           abortController.signal, undefined, { fastReply: ordinaryQuestion });
@@ -1353,7 +1353,8 @@ ${message.attachments.join('\n')}` : '';
 
 [图像识读]
 ${message.attachmentDescription}` : '';
-          const text = message.content + files + description;
+          const cue = message === userMsg ? replyLanguageCue(message.content, settings.ai.systemPrompt) : '';
+          const text = [message.content + files + description, cue].filter(Boolean).join('\n\n');
           conversation.push({
             role: 'user',
             content: multimodal && urls?.length

@@ -8,7 +8,7 @@ import {
   RealtimeVoicePhase
 } from '../../shared/types';
 import { ModelRouter } from '../agent/modelRouter';
-import { DEFAULT_REPLY_LANGUAGE } from '../agent/replyLanguage';
+import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from '../agent/replyLanguage';
 import { ObservedDesktopContext, OSDriver } from '../drivers/osDriver';
 import { AppStore } from '../store/appStore';
 import { VoiceAsrEngine } from './voiceEngine';
@@ -432,10 +432,10 @@ export class RealtimeScreenCompanion {
       }
     }
 
-    const enrichedText =
-      screenFacts.length > 0
-        ? `【当前实时伴读屏幕上下文】\n${screenFacts.join('\n')}\n\n【用户刚刚语音说】\n${userText}`
-        : userText;
+    const spokenRequest = screenFacts.length > 0
+      ? `【当前实时伴读屏幕上下文】\n${screenFacts.join('\n')}\n\n【用户刚刚语音说】\n${userText}`
+      : userText;
+    const enrichedText = [spokenRequest, replyLanguageCue(userText, aiConfig.systemPrompt)].filter(Boolean).join('\n\n');
 
     const chosenModel = aiConfig.mainModel || 'qwen-plus';
     const supportsVision = this.modelRouter.isModelLikelyMultimodal(chosenModel);
