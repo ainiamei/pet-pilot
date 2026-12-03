@@ -154,6 +154,7 @@ async function runGestures(front) {
     return { caseId: 3, task: '原生菜单悬停连点与滚动寻标', passed: Object.values(evidence).every(Boolean), evidence,
       status: 'evaluated', toolResults: [opened.text.split('\n')[0], scrolled.text.split('\n')[0]],
       scrollPages: pages, scrollDispatches: dispatched,
+      viewportHeight: fixture.pageHeight, scrollOffset: fixture.scrollOffset,
       observations: observed.filter((row) => !row[0] || !row[1] || !row[2] || row[3]) };
   } finally { driver.observeDesktopContext = observe; }
 }

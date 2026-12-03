@@ -57,7 +57,6 @@ $scroll.AutoScroll = $true
 for ($row = 0; $row -lt 25; $row++) {
     $item = New-Object Windows.Forms.Button
     $item.Text = if ($row -eq 20) { 'Find row twenty' } else { "Fixture row $row" }
-    $item.SetBounds(10, 7 + $row * 49, 174, 38)
     $scroll.Controls.Add($item)
 }
 $timer = New-Object Windows.Forms.Timer
@@ -68,10 +67,22 @@ $timer.Add_Tick({
     if ($child.Visible -and -not $menuBounds.Contains($form.PointToClient([Windows.Forms.Control]::MousePosition))) {
         $child.Visible = $false
     }
-    $state = @{ display = $display.Text; legal = $legal.Text; clicks = $script:clicks; menuClicks = $script:menuClicks; scrollPages = $wheel.PageChanges } | ConvertTo-Json -Compress
+    $state = @{ display = $display.Text; legal = $legal.Text; clicks = $script:clicks; menuClicks = $script:menuClicks;
+        scrollPages = $wheel.PageChanges; pageHeight = $scroll.ClientSize.Height; scrollOffset = -$scroll.AutoScrollPosition.Y } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($OutputFile, $state)
 })
 $form.Controls.AddRange(@($display, $legal, $button, $hover, $child, $scroll))
 [Windows.Forms.Application]::AddMessageFilter($wheel)
-$form.Add_Shown({ $form.Activate(); $timer.Start() })
+$form.Add_Shown({
+    # Place the target near the middle of the fourth scrolled viewport, using the final DPI-adjusted dimensions.
+    $pageHeight = $scroll.ClientSize.Height
+    $spacing = $pageHeight * 4.4 / 20
+    $width = $scroll.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 20
+    $height = [Math]::Min(38, [int]($spacing * 0.75))
+    for ($row = 0; $row -lt $scroll.Controls.Count; $row++) {
+        $scroll.Controls[$row].SetBounds(10, [int]($row * $spacing), $width, $height)
+    }
+    $form.Activate()
+    $timer.Start()
+})
 [Windows.Forms.Application]::Run($form)

@@ -291,8 +291,8 @@ flowchart LR
    - 在 [package.json](../package.json) 中新增脚本 `"verify:all"`，依次执行 `tsc --noEmit`、`npm run build`、`npm run test:computer-use`、`npm run test:p2`、`npm run test:personal`，供每次多端推送前一键全检。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] `wc -l src/renderer/workbench/WorkbenchApp.tsx` 小于等于 `650` 行；深色/浅色主题切换、快捷键、受控浏览器侧栏、所有 Tab 交互与重构前 100% 一致。
-- [x] 主渲染包 `workbench-*.js` 构建体积下降约 17%，非首屏 Tab 拆分为独立 chunk。
+- [x] `WorkbenchApp.tsx` 从 3,791 行减至 191 行。以拆分前的 `a411e8e` 为基线，两版实际渲染均通过既有 9 个页面、浅深主题切换、设置快捷键、新建会话以及浏览器并排、浮窗和关闭测试。当前版本新增画布页也通过，渲染错误为 0。
+- [x] 主渲染包 `workbench-*.js` 从 983.32 kB 缩减至 829.22 kB，减少 15.7%。非首屏 Tab 拆分为独立 chunk。
 - [x] macOS arm64 与 Windows x64 上的 `npm run verify:all` 均通过。macOS 的原生截屏附加用例单独复测通过。[Windows 验收记录](https://github.com/ainiamei/pet-pilot/actions/runs/47034164941)
 
 ---

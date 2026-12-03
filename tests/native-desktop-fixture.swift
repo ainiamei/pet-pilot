@@ -98,9 +98,8 @@ final class Fixture: NSObject, NSApplicationDelegate {
     }
 
     func show() {
-        if ProcessInfo.processInfo.environment["PETPILOT_DESKTOP_GESTURES"] == "1",
-           let visible = NSScreen.main?.visibleFrame {
-            // Keep gesture targets away from system dialogs, which tend to occupy the center.
+        if let visible = NSScreen.main?.visibleFrame {
+            // Keep fixture targets away from system dialogs at the screen center.
             window.setFrameOrigin(NSPoint(x: visible.minX + 32, y: visible.minY + 36))
         } else {
             window.center()
