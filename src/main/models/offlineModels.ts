@@ -4,7 +4,7 @@ import { addAbortListener } from 'node:events';
 import { statSync } from 'node:fs';
 import { mkdtemp, open, readFile, rename, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { tmpdir, totalmem } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -16,6 +16,7 @@ const run = promisify(execFile);
 const textModel = 'Qwen3-4B';
 const imageModel = 'Stable Diffusion 1.5';
 const exe = process.platform === 'win32' ? '.exe' : '';
+export const constrainedMac = process.platform === 'darwin' && totalmem() <= 8 * 2 ** 30;
 
 type ModelPaths = Pick<AIModelConfig, 'localTextModelPath' | 'localImageModelPath'>;
 
@@ -140,12 +141,14 @@ async function startServer(instance: LocalServer, server: string, text: string, 
   if (!isCurrent()) throw new Error('本地模型服务已停止。');
   const baseUrl = `http://127.0.0.1:${port}`;
   const apiKey = randomBytes(24).toString('hex');
+  const contextSize = embeddings ? '512' : constrainedMac ? '8192' : '16384';
   const args = ['--model', text, '--alias', model, '--host', '127.0.0.1', '--port', String(port),
-    '--ctx-size', embeddings ? '512' : '16384', '--parallel', '1', '--no-webui'];
+    '--ctx-size', contextSize, '--parallel', '1', '--no-webui'];
   if (embeddings) args.push('--embedding', '--pooling', 'cls', '--n-gpu-layers', '0');
   else {
     args.push('--jinja');
-    if (process.platform === 'darwin') args.push('--n-gpu-layers', '99');
+    if (process.platform === 'darwin') args.push('--n-gpu-layers', constrainedMac ? '0' : '99');
+    if (constrainedMac) args.push('--batch-size', '256', '--ubatch-size', '128');
   }
   const child = spawn(server, args, { cwd: path.dirname(server), windowsHide: true,
     env: { ...nativeEnv(), LLAMA_API_KEY: apiKey }, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -291,6 +294,11 @@ async function withImageJob<T>(signal: AbortSignal, render: (signal: AbortSignal
   signal.throwIfAborted();
   const controller = new AbortController();
   imageJob = controller;
+  if (constrainedMac && activeServer?.users === 0) {
+    const idle = activeServer;
+    activeServer = undefined;
+    idle.child?.kill();
+  }
   try {
     return await render(AbortSignal.any([signal, controller.signal]));
   } finally {
@@ -303,8 +311,10 @@ async function renderImage(
   options: { size: number; steps: number; timeout: number; signal: AbortSignal }
 ) {
   const { size, steps, timeout, signal } = options;
-  await run(executable, ['-m', weight, '-p', prompt, '-W', String(size), '-H', String(size),
-    '--steps', String(steps), '-o', output], {
+  const args = ['-m', weight, '-p', prompt, '-W', String(size), '-H', String(size),
+    '--steps', String(steps), '-o', output];
+  if (constrainedMac) args.push('--backend', 'cpu', '--type', 'f16', '--mmap');
+  await run(executable, args, {
     cwd: path.dirname(executable), windowsHide: true, timeout, signal,
     env: nativeEnv(), maxBuffer: 4 * 1024 * 1024
   }).catch((error) => {

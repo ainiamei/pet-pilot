@@ -696,8 +696,10 @@ export class OSDriver {
 
   async recognizeImageText(file: string): Promise<string> {
     if (process.platform !== 'darwin') return '';
-    const blocks = await this.ocrImageFile(file, { x: 0, y: 0, width: 1000, height: 1000 }).catch(() => []);
-    return blocks.map((entry) => entry.text).join('\n').slice(0, 12_000);
+    // Keep attachment OCR separate from the interactive driver queue and any GPU inference.
+    const data = await this.runNativeOneShot(['ocr-file', file, '0', '0', '1000', '1000', 'cpu'], 12000)
+      .then((raw) => JSON.parse(raw) as { ocr?: OcrTextBlock[] }).catch(() => undefined);
+    return (data?.ocr ?? []).map((entry) => entry.text).join('\n').slice(0, 12_000);
   }
 
   private async captureMacScreen(displayId: number, bounds: CapturedScreen['displayBounds'], width: number, withOcr: boolean) {

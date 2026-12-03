@@ -13,7 +13,7 @@ const SIG_PNG = '89504e470d0a1a0a';
 const model = 'petpilot-openai-compatible-fixture';
 
 function options(args) {
-  const result = { cases: undefined, timeoutMs: process.platform === 'win32' ? 300_000 : 150_000, nativeRequired: false, requireVision: false, liveApi: false };
+  const result = { cases: undefined, timeoutMs: 300_000, nativeRequired: false, requireVision: false, liveApi: false };
   const flags = new Map([['--app', 'app'], ['--previous', 'previous'], ['--report', 'report'], ['--cases', 'cases'], ['--timeout-ms', 'timeoutMs']]);
   for (let index = 0; index < args.length; index++) {
     const flag = args[index];

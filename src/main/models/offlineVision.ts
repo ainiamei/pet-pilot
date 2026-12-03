@@ -7,6 +7,7 @@ import { totalmem } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { app, nativeImage } from 'electron';
+import { constrainedMac } from './offlineModels';
 
 export const OFFLINE_VISION_MODEL = 'Qwen3-VL-2B-Instruct';
 const idleMs = totalmem() <= 12 * 2 ** 30 ? 8000 : 45000;
@@ -77,9 +78,10 @@ async function start(active: VisionServer): Promise<Connection> {
   const baseUrl = `http://127.0.0.1:${port}`;
   const apiKey = randomBytes(24).toString('hex');
   const args = ['--model', model, '--mmproj', projector, '--alias', OFFLINE_VISION_MODEL,
-    '--host', '127.0.0.1', '--port', String(port), '--ctx-size', '8192', '--parallel', '1',
+    '--host', '127.0.0.1', '--port', String(port), '--ctx-size', constrainedMac ? '4096' : '8192', '--parallel', '1',
     '--batch-size', '256', '--ubatch-size', '256', '--image-max-tokens', '1024', '--jinja', '--no-webui'];
-  if (process.platform === 'darwin') args.push('--n-gpu-layers', '99');
+  if (process.platform === 'darwin') args.push('--n-gpu-layers', constrainedMac ? '0' : '99');
+  if (constrainedMac) args.push('--no-mmproj-offload');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(LLAMA|GGML)_/i.test(key)));
   const child = spawn(engine, args, {
     cwd: path.dirname(engine), windowsHide: true, env: { ...env, LLAMA_API_KEY: apiKey }, stdio: 'ignore'
@@ -157,7 +159,7 @@ export async function askBundledVision(images: string[], prompt: string, options
     ]) : startup);
     abort?.[Symbol.dispose]();
     signal?.throwIfAborted();
-    const timeout = AbortSignal.timeout(75000);
+    const timeout = AbortSignal.timeout(constrainedMac ? 120000 : 75000);
     const response = await fetch(baseUrl + '/v1/chat/completions', {
       method: 'POST', headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
       signal: signal ? AbortSignal.any([timeout, signal]) : timeout, redirect: 'error',

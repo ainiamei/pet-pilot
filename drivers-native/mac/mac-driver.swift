@@ -1,6 +1,7 @@
 import Cocoa
 import ApplicationServices
 import CoreGraphics
+import CoreML
 import Speech
 import Vision
 import ScreenCaptureKit
@@ -643,11 +644,18 @@ func inspectElementAtPoint(x: Double, y: Double) -> [String: Any] {
 }
 
 // Fast on-device Apple Vision OCR (maps Vision bottom-left [0..1] coords to screen top-left logical coords!)
-func performVisionOCR(cgImage: CGImage, displayBounds: CGRect, maxItems: Int = 90) -> [[String: Any]] {
+func performVisionOCR(cgImage: CGImage, displayBounds: CGRect, maxItems: Int = 90, useCPU: Bool = false) -> [[String: Any]] {
     let req = VNRecognizeTextRequest()
     req.recognitionLevel = .accurate
     req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
     req.usesLanguageCorrection = true
+    if useCPU, #available(macOS 14.0, *), let stages = try? req.supportedComputeStageDevices {
+        for (stage, devices) in stages {
+            if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+                req.setComputeDevice(cpu, for: stage)
+            }
+        }
+    }
 
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
     do {
@@ -1365,7 +1373,7 @@ func handleCommand(_ cArgs: [String]) -> String {
                 return "{\"ok\":false,\"ocr\":[]}"
             }
             let bounds = CGRect(x: dx, y: dy, width: dw, height: dh)
-            let ocr = performVisionOCR(cgImage: cgImg, displayBounds: bounds)
+            let ocr = performVisionOCR(cgImage: cgImg, displayBounds: bounds, useCPU: cArgs.dropFirst(6).first == "cpu")
             return jsonString(["ok": true, "ocr": ocr])
         }
         return "{\"ok\":false,\"ocr\":[]}"
