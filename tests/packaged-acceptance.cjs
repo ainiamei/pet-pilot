@@ -350,7 +350,7 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness) {
       const selected = hits?.[0];
       return { status: 'semantic_source_verified', evidence: {
         orderedFirst: selected?.fileName === '出行制度.md', modelUsed: selected?.matchMode === 'hybrid_vector_bm25',
-        exactSource: selected?.sourcePath === source, noProviderRequest: fixture.counts().apiRequests === before
+        exactSource: Boolean(selected?.sourcePath && await realpath(selected.sourcePath) === await realpath(source)), noProviderRequest: fixture.counts().apiRequests === before
       } };
     } },
     { id: 'chat-while-desktop-waits', route: 'api-fixture', expected: 'verification', async run() {

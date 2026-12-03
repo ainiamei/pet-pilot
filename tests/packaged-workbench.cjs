@@ -100,7 +100,7 @@ async function launchWorkbench(location, scratch, { preserveProfile = false } = 
   const profile = path.join(scratch, 'profile');
   const data = path.join(profile, 'petpilot-data');
   const workspace = path.join(scratch, 'workspace');
-  await Promise.all([mkdir(data, { recursive: true }), mkdir(workspace)]);
+  await Promise.all([mkdir(data, { recursive: true }), mkdir(workspace, { recursive: true })]);
   await writeFile(path.join(data, '.migrated-from-pet-pilot'), '');
   if (!preserveProfile) {
     await writeFile(path.join(data, 'settings.json'), JSON.stringify({

@@ -719,6 +719,7 @@ export class LocalKnowledgeBase {
       if (vecBatch && vecBatch[0]) queryVec = vecBatch[0];
     }
 
+    const specificTokens = qTokens.filter((token) => [...token].length > 1);
     const scored: KnowledgeChunkHit[] = [];
     for (let i = 0; i < N; i++) {
       const c = chunks[i];
@@ -729,7 +730,11 @@ export class LocalKnowledgeBase {
           : 0;
 
       const usedHybrid = Boolean(queryVec && c.vectorModel === model && c.vector?.length === queryVec.length);
-      const finalScore = usedHybrid ? vecSim * 0.55 + normBm25 * 0.45 : normBm25;
+      const keywordCoverage = usedHybrid && model === localEmbeddingVersion
+        ? specificTokens.filter((token) => c.tokens.includes(token)).length / Math.max(1, specificTokens.length)
+        : 1;
+      const finalScore = usedHybrid && model === localEmbeddingVersion ? vecSim * 0.78 + normBm25 * keywordCoverage * 0.22
+        : usedHybrid ? vecSim * 0.55 + normBm25 * 0.45 : normBm25;
 
       if (finalScore > 0.05) {
         scored.push({
