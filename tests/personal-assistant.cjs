@@ -774,9 +774,16 @@ async function testEventsAndFeedback() {
   const watcher = new PersonalEvents(file, deps);
   await watcher.scan();
   await watcher.scan();
-  assert.deepEqual(dispatched.map((entry) => entry.family).sort(), ['calendar', 'folder', 'mail']);
+  assert.deepEqual(dispatched.map((entry) => entry.family).sort(), ['calendar', 'folder', 'mail'], JSON.stringify(watcher.statuses()));
   assert.ok(!JSON.stringify(dispatched).includes('private'));
   assert.ok(!fs.readFileSync(file, 'utf8').includes('mail-2'));
+  const replacement = fs.mkdtempSync(path.join(scratch, 'outside-watch-'));
+  fs.writeFileSync(path.join(replacement, 'outside.txt'), 'outside the authorized folder');
+  fs.renameSync(folder, `${folder}-original`);
+  fs.symlinkSync(replacement, folder, process.platform === 'win32' ? 'junction' : 'dir');
+  await watcher.scan();
+  assert.match(watcher.statuses().folder, /授权目录已变化/);
+  assert.equal(dispatched.length, 3);
   const sample = recordRegression({ wrongAction: true, runStatus: 'failed', content: 'private prompt', toolCalls: [
     { name: 'browser_control', args: { action: 'fill_ref', label: 'private field', pressEnter: true }, result: 'private response' }
   ] });

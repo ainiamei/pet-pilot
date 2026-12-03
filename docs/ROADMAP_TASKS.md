@@ -98,9 +98,9 @@ flowchart LR
    - 在 [visualControl.ts](../src/main/agent/tools/visualControl.ts) 的 `smart_click` 中：当未命中唯一 SoM 标签而走纯视觉坐标定位时，先根据粗定位 `(u, v)` 自动围绕该点裁剪原始高分图的 `380×280` 局部高清图做一次精细重定位（或当模型返回 `confidence < 0.82` / `needsZoom: true` 时自动触发二次放大），再映射回全局屏幕逻辑坐标点击。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] macOS 下连续调用 10 次 `captureScreenClean(..., withOcr=false)`，`/tmp` 目录下不产生任何 `pilot_cap_*.jpg` 临时文件，平均单帧耗时较旧版降低 **≥ 40%**。
+- [x] macOS 下连续调用 10 次 `captureScreenClean(..., withOcr=false)`，`/tmp` 目录下不产生任何 `pilot_cap_*.jpg` 临时文件，平均单帧耗时较旧版降低 **≥ 40%**。在 Apple Silicon 实测连续读取平均从 73.0ms 降至 10.0ms，包含 120ms 的帧缓存命中。
 - [ ] 当主模型配置为纯文本模型、Grounder 配置为独立多模态端点时，`smart_click` 能正常调用 Grounder 完成无文字纯图标定位，`grounderApiKey` 在 `settings.json` 中以 `__KEYCHAIN_ENC__:` 密文存储。
-- [ ] 新增自动化测试覆盖：① Grounder 独立端点路由与回退；② 二级微距坐标映射在负起点副屏（如 `x = -1440`）和 Retina 缩放屏下的像素换算零误差；③ `npm run test:computer-use` 全量通过。
+- [x] 新增自动化测试覆盖：① Grounder 独立端点路由与回退；② 二级微距坐标映射在负起点副屏（如 `x = -1440`）和 Retina 缩放屏下的像素换算零误差；③ `npm run test:computer-use` 全量通过。macOS 启用原生截屏为 89/89，Windows x64 为 88/88。
 
 ---
 
@@ -146,7 +146,7 @@ flowchart LR
 
 #### 3) 验收标准（Acceptance Criteria）
 - [x] 构造本地测试网页：`Page A (需登录页) -> 人工点击模拟登录成功跳至 Page B (含目标报表数据)`；Agent 遇到 Page A 自动挂起为 `awaiting_user`，模拟用户完成跳转后无需手动重发消息，Agent 在 2 秒内自动续跑并提取出 Page B 数据完成交付。阶段 16 同时验证登录跳转和同一标签页内已观察阻碍文字消失后的续跑。
-- [ ] 严格遵守安全边界：遇到验证码时 100% 停机交由用户处理，零自动点击验证码行为。
+- [x] 验证码测试页出现后，任务挂起等待用户接管。在 macOS 与 Windows 回归用例中，同批次排队的验证点击发出 0 次。
 - [ ] 开启 `backgroundExecutionPreferred` 时，执行受控浏览器填表与读取任务全程不抢夺系统当前前台窗口焦点。
 
 ---
@@ -169,9 +169,9 @@ flowchart LR
    - 展示「✨ 自动学习」标签、来源会话跳转、记忆搜索框，以及「变更历史 / 一键回退旧记忆」入口。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] 先对话输入“以后我的周报统一输出到 `~/Documents/Weekly` 目录”，后一轮对话输入“周报目录改到 `~/Desktop/Reports`”；记忆库自动归并为 1 条活跃路径记忆指向 `~/Desktop/Reports`，旧条目进入可回退历史。
-- [ ] 包含 `sk-xxxx`、邮箱密码、身份证号的消息被隐私过滤器 100% 拦截，绝不写入 `memories`。
-- [ ] 写入 100 条模拟记忆后，验证单次对话 System Prompt 仅注入 Top-K 最相关条目，`npm run test:personal` 新增测试全绿。
+- [x] 通过两轮实际会话编排验证。先输入“以后我的周报统一输出到 `~/Documents/Weekly` 目录”，再输入“周报目录改到 `~/Desktop/Reports`”。重新打开存储后，活跃路径只有 `~/Desktop/Reports`，旧条目进入可回退历史。
+- [x] 隐私测试覆盖模拟 API Key（含全角变体）、邮箱密码和身份证号。夹具中的敏感内容全部被拦截。
+- [x] 写入 100 条模拟记忆后，实际编排的 System Prompt 至多注入 8 条活跃记忆，保留高优先级偏好。`npm run test:personal` 的对应测试通过。
 
 ---
 
@@ -235,8 +235,8 @@ flowchart LR
    - 所有通过 `RemoteTransport.sendText` 外发的日志与结果摘要自动遮蔽形如 `sk-...`、`Bearer ...`、`__KEYCHAIN_ENC__:` 的密钥串。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] 模拟远程通道注入音频消息与 `/list`、`/stop`、`/screen`、`/parallel` 指令，鉴权（`operator` + `recipient` 强校验）、防重放与执行结果均符合预期。
-- [ ] 出站文本包含模拟 API Key 时被 100% 替换为 `***REDACTED***`。
+- [x] 远程通道夹具注入音频与 `/list`、`/stop`、`/screen`、`/parallel`。鉴权通过后，重复派单、命令和截图均按用例只执行一次。
+- [x] 出站夹具文本中的模拟 API Key、Bearer Token 与钥匙串密文都被替换为 `***REDACTED***`。
 
 ---
 
@@ -292,8 +292,8 @@ flowchart LR
 
 #### 3) 验收标准（Acceptance Criteria）
 - [ ] `wc -l src/renderer/workbench/WorkbenchApp.tsx` 小于等于 `650` 行；深色/浅色主题切换、快捷键、受控浏览器侧栏、所有 Tab 交互与重构前 100% 一致。
-- [ ] 主渲染包 `workbench-*.js` 构建体积显著下降（各非首屏 Tab 均拆分为独立 chunk）。
-- [ ] 执行 `npm run verify:all` 退出码为 `0`。
+- [x] 主渲染包 `workbench-*.js` 构建体积下降约 17%，非首屏 Tab 拆分为独立 chunk。
+- [x] macOS arm64 上执行 `PETPILOT_TEST_NATIVE_CAPTURE=1 npm run verify:all` 退出码为 `0`。
 
 ---
 

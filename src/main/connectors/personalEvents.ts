@@ -1,12 +1,16 @@
 import { createHash } from 'node:crypto';
+import { realpath } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { PersonalAgenda, PersonalEventRule } from '../../shared/types';
 
 interface Item { id: string; version: string; context: string; sourceFile?: string; }
 type Snapshot = { config: string; items: Record<string, string> };
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const brief = (data: unknown) => JSON.stringify(data).slice(0, 4000);
+// Use the same path resolver as realpathSync when saving a rule. The native resolver can return a different Windows path spelling.
+const resolveRuleTarget = promisify(realpath);
 
 export function mailboxItems(input: unknown, details: boolean): Item[] {
   const record = input && typeof input === 'object' ? input as Record<string, unknown> : undefined;
@@ -89,7 +93,7 @@ export class PersonalEvents {
       return agenda.events.map((event) => ({ id: event.id || JSON.stringify([event.calendar, event.title, event.start]),
         version: JSON.stringify(event), context: brief(rule.includeDetails ? event : { event: '日程变化' }) }));
     }
-    if (await fs.realpath(rule.target) !== rule.target) throw new Error('授权目录已变化，请重新选择。');
+    if (await resolveRuleTarget(rule.target) !== rule.target) throw new Error('授权目录已变化，请重新选择。');
     const entries = await fs.readdir(rule.target, { withFileTypes: true });
     if (entries.length > 1000) throw new Error('请选择少于 1000 个条目的直接目录。');
     const items: Item[] = [];
