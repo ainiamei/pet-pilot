@@ -8,6 +8,7 @@ using System.Windows.Forms;
 
 public sealed class FixturePageWheel : IMessageFilter {
     private readonly Panel panel;
+    public int PageChanges { get; private set; }
 
     public FixturePageWheel(Panel target) { panel = target; }
 
@@ -15,8 +16,10 @@ public sealed class FixturePageWheel : IMessageFilter {
         if (message.Msg != 0x020A || !panel.RectangleToScreen(panel.ClientRectangle).Contains(Control.MousePosition)) return false;
         int delta = (short)(message.WParam.ToInt64() >> 16);
         int maxScroll = Math.Max(0, panel.DisplayRectangle.Height - panel.ClientSize.Height);
-        int offset = -panel.AutoScrollPosition.Y - Math.Sign(delta) * panel.ClientSize.Height;
-        panel.AutoScrollPosition = new Point(0, Math.Max(0, Math.Min(maxScroll, offset)));
+        int previous = -panel.AutoScrollPosition.Y;
+        int offset = Math.Max(0, Math.Min(maxScroll, previous - Math.Sign(delta) * panel.ClientSize.Height));
+        panel.AutoScrollPosition = new Point(0, offset);
+        if (-panel.AutoScrollPosition.Y != previous) PageChanges++;
         return true;
     }
 }
@@ -54,20 +57,21 @@ $scroll.AutoScroll = $true
 for ($row = 0; $row -lt 25; $row++) {
     $item = New-Object Windows.Forms.Button
     $item.Text = if ($row -eq 20) { 'Find row twenty' } else { "Fixture row $row" }
-    $item.SetBounds(10, 7 + $row * 47, 174, 38)
+    $item.SetBounds(10, 7 + $row * 49, 174, 38)
     $scroll.Controls.Add($item)
 }
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 100
+$wheel = [FixturePageWheel]::new($scroll)
 $timer.Add_Tick({
     $menuBounds = [Drawing.Rectangle]::Union($hover.Bounds, $child.Bounds)
     if ($child.Visible -and -not $menuBounds.Contains($form.PointToClient([Windows.Forms.Control]::MousePosition))) {
         $child.Visible = $false
     }
-    $state = @{ display = $display.Text; legal = $legal.Text; clicks = $script:clicks; menuClicks = $script:menuClicks } | ConvertTo-Json -Compress
+    $state = @{ display = $display.Text; legal = $legal.Text; clicks = $script:clicks; menuClicks = $script:menuClicks; scrollPages = $wheel.PageChanges } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($OutputFile, $state)
 })
 $form.Controls.AddRange(@($display, $legal, $button, $hover, $child, $scroll))
-[Windows.Forms.Application]::AddMessageFilter([FixturePageWheel]::new($scroll))
+[Windows.Forms.Application]::AddMessageFilter($wheel)
 $form.Add_Shown({ $form.Activate(); $timer.Start() })
 [Windows.Forms.Application]::Run($form)

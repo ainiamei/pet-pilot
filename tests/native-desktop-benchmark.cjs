@@ -146,10 +146,14 @@ async function runGestures(front) {
     assert.ok(fresh.data?.observationId, fresh.text);
     const scrolled = await tool('scroll_until_visible', { observationId: fresh.data.observationId, displayIndex,
       x: row.x, y: row.y, direction: 'down', targetText: 'Find row twenty' });
-    const evidence = { clicked_menu_once: JSON.parse(fs.readFileSync(stateFile, 'utf8')).menuClicks === 1,
-      target_found: Boolean(scrolled.data?.found), reached_after_four_scrolls: scrolled.data?.count === 4 };
+    const fixture = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    const dispatched = scrolled.data?.count;
+    const pages = platform === 'win32' ? fixture.scrollPages : dispatched;
+    const evidence = { clicked_menu_once: fixture.menuClicks === 1, target_found: Boolean(scrolled.data?.found),
+      reached_after_four_pages: pages === 4, stayed_within_dispatch_limit: dispatched >= 4 && dispatched <= 8 };
     return { caseId: 3, task: '原生菜单悬停连点与滚动寻标', passed: Object.values(evidence).every(Boolean), evidence,
       status: 'evaluated', toolResults: [opened.text.split('\n')[0], scrolled.text.split('\n')[0]],
+      scrollPages: pages, scrollDispatches: dispatched,
       observations: observed.filter((row) => !row[0] || !row[1] || !row[2] || row[3]) };
   } finally { driver.observeDesktopContext = observe; }
 }

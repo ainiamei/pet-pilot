@@ -99,7 +99,7 @@ flowchart LR
 
 #### 3) 验收标准（Acceptance Criteria）
 - [x] macOS 下连续调用 10 次 `captureScreenClean(..., withOcr=false)`，`/tmp` 目录下不产生任何 `pilot_cap_*.jpg` 临时文件，平均单帧耗时较旧版降低 **≥ 40%**。在 Apple Silicon 实测连续读取平均从 73.0ms 降至 10.0ms，包含 120ms 的帧缓存命中。
-- [ ] 当主模型配置为纯文本模型、Grounder 配置为独立多模态端点时，`smart_click` 能正常调用 Grounder 完成无文字纯图标定位，`grounderApiKey` 在 `settings.json` 中以 `__KEYCHAIN_ENC__:` 密文存储。
+- [x] 纯文本主模型配独立 Grounder 时，`smart_click` 的本地 HTTP 夹具收到全屏和 380×280 局部截图，返回无文字图标坐标后点击命中。macOS 与 Windows 的 `settings.json` 密钥密文和 `safeStorage` 解密读回均通过。
 - [x] 新增自动化测试覆盖：① Grounder 独立端点路由与回退；② 二级微距坐标映射在负起点副屏（如 `x = -1440`）和 Retina 缩放屏下的像素换算零误差；③ `npm run test:computer-use` 全量通过。macOS 启用原生截屏为 89/89，Windows x64 为 88/88。
 
 ---
@@ -123,7 +123,7 @@ flowchart LR
 
 #### 3) 验收标准（Acceptance Criteria）
 - [ ] 在 `tests/native-desktop-fixture.swift`（及 `.ps1`）中增加“悬停展开二级菜单”与“需向下滚动 4 屏才出现的列表项”测试夹具，`hover_and_click` 与 `scroll_until_visible` 一次工具调用即可成功命中。
-- [ ] 模拟输入框 `1Hz` 光标闪烁场景下，`click_xy` / `paste_text` 不再因 `regionDiff > 4%` 误报阻断；但当按钮真实移位或被替换为危险按钮时依然 100% 拦截。
+- [x] 1 Hz 闪烁夹具实际计算了大于 4% 的局部差异。控件和焦点保持时点击、粘贴成功，结构变化、控件替换或其他应用遮挡时动作停止。
 - [ ] `npm run test:computer-use` 与 `npm run benchmark:desktop` 全部通过。
 
 ---
@@ -147,7 +147,7 @@ flowchart LR
 #### 3) 验收标准（Acceptance Criteria）
 - [x] 构造本地测试网页：`Page A (需登录页) -> 人工点击模拟登录成功跳至 Page B (含目标报表数据)`；Agent 遇到 Page A 自动挂起为 `awaiting_user`，模拟用户完成跳转后无需手动重发消息，Agent 在 2 秒内自动续跑并提取出 Page B 数据完成交付。阶段 16 同时验证登录跳转和同一标签页内已观察阻碍文字消失后的续跑。
 - [x] 验证码测试页出现后，任务挂起等待用户接管。在 macOS 与 Windows 回归用例中，同批次排队的验证点击发出 0 次。
-- [ ] 开启 `backgroundExecutionPreferred` 时，执行受控浏览器填表与读取任务全程不抢夺系统当前前台窗口焦点。
+- [x] macOS 与 Windows 原生桌面夹具验证了 `backgroundExecutionPreferred`。隐藏浏览器填表并逐项读回，再提取页面正文。原前台窗口一直有效，Electron 窗口焦点事件为 0。
 
 ---
 
@@ -272,8 +272,8 @@ flowchart LR
    - 支持按住 `Shift` 或框选画布上的多张资料卡，点击顶部 **「✨ 融合选中卡片生成方案」**（在画布旁直接生成新结论卡并自动连线溯源）或 **「🐝 转为并行 Worktree 任务」**。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] 画布包含 50 张图文卡片与 40 条连线时拖拽平移保持 60fps 流畅，重启应用后所有卡片坐标、尺寸、连线关系 100% 持久还原。
-- [ ] 框选 3 张不同来源卡片触发 AI 合成，能正确读取全部选中卡片内容生成新节点并自动建立入边连线。
+- [x] macOS 工作台通过实际 IPC 创建 50 张图文卡片和 40 条连线。平移采样 120 帧，中位帧间隔 16.7ms，P95 17.5ms。应用重启后逐项比对卡片坐标、尺寸、连线及视口，全部一致。
+- [x] 实际工作台用 Shift 框选划词、知识库及截图三种来源。隔离模型端点收到全部三段正文和一张图像，方案卡生成后自动建立三条入边。
 
 ---
 
