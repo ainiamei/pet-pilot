@@ -9,6 +9,9 @@ const comparison = /^(?:[\p{L}\p{N} .()_-]{1,40}\s*(?:和|与|跟)\s*[\p{L}\p{N}
 export function isOrdinaryChat(prompt: string): boolean {
   const text = prompt.trim().normalize('NFKC');
   if (!text || text.length > 180 || /[\r\n/\\`@]|https?:/i.test(text) || liveContext.test(text)) return false;
-  const words = text.replace(/[。.!?！？~～\s]+$/u, '');
+  const words = text
+    .replace(/^(?:请)?(?:直接|简短)回答\s*[:：]\s*/, '')
+    .replace(/[。.!?！？~～;；\s]*(?:请)?(?:只|仅)(?:回复|输出|回答)(?:数字|答案)[。.!?！？~～\s]*$/u, '')
+    .replace(/[。.!?！？~～\s]+$/u, '');
   return greeting.test(words) || arithmetic.test(words) || definition.test(words) || explanation.test(words) || comparison.test(words);
 }

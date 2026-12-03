@@ -57,7 +57,8 @@ export class CustomPets {
       const backdrop = greenSubject ? 'vivid magenta' : 'vivid green';
       const style = `isolated single complete subject, clean silhouette, entire subject in frame with clear margins, solid flat ${backdrop} background`;
       const negative = 'scenery, textured background, landscape, backdrop gradient, floor, ground shadow, frame, border, panel, text, cropped, close-up, extra subjects';
-      const file = await generateLocalImage(`${style}, ${visual}`, directory, signal, config, negative);
+      const file = await generateLocalImage(`${style}, ${visual}`, directory, signal, config,
+        { negativePrompt: negative, size: 384, steps: 14 });
       const png = await prepareSprite(nativeImage.createFromPath(file), signal);
       signal.throwIfAborted();
       const id = `ai_${randomUUID()}`;

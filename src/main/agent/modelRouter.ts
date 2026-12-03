@@ -179,6 +179,7 @@ export class ModelRouter {
         messages: bundled ? cleanMessages : messages
       };
       if (bundled) bodyObj.chat_template_kwargs = { enable_thinking: tools.length === 0 && options?.fastReply !== true };
+      if (bundled && options?.fastReply) bodyObj.max_tokens = 384;
       if (disableOllamaThinking) bodyObj.reasoning_effort = 'none';
       if (includeUsage) {
         bodyObj.stream_options = { include_usage: true };

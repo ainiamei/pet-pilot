@@ -331,7 +331,10 @@ async function renderImage(
   }
 }
 
-export async function generateLocalImage(prompt: string, workspace: string, signal: AbortSignal, config: ModelPaths = {}, negativePrompt?: string): Promise<string> {
+export async function generateLocalImage(
+  prompt: string, workspace: string, signal: AbortSignal, config: ModelPaths = {},
+  options: { negativePrompt?: string; size?: number; steps?: number } = {}
+): Promise<string> {
   if (!prompt.trim() || prompt.length > 2000) throw new Error('请输入 1 至 2000 字的画面描述。');
   const { diffusion, image } = files(config);
   if (!fileInfo(diffusion) || !fileInfo(image)) throw new Error('没有找到内置绘图模型，请安装包含模型的离线版。');
@@ -340,7 +343,8 @@ export async function generateLocalImage(prompt: string, workspace: string, sign
     try {
       const output = path.join(stage, 'image.png');
       await renderImage(diffusion, image, prompt.trim(), output, {
-        size: 512, steps: 20, timeout: 600000, signal: activeSignal, negativePrompt
+        size: options.size ?? 512, steps: options.steps ?? 20, timeout: 600000, signal: activeSignal,
+        negativePrompt: options.negativePrompt
       });
       const destination = path.join(workspace, `PetPilot-${randomUUID().slice(0, 12)}.png`);
       await rename(output, destination);
