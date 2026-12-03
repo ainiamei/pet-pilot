@@ -1,5 +1,5 @@
 import { nativeImage, type NativeImage } from 'electron';
-import { PET_ACTIONS, actionFrame, choosePetActions, type PetActionId } from '../../shared/petActions';
+import { PET_ACTIONS, actionFrame, choosePetActions, describedPetParts, type PetActionId } from '../../shared/petActions';
 import { PetDeformation, type PetMotionPose } from '../../shared/petDeformation';
 import { PET_PART_KINDS, type PetMotionPart, type PetPartKind } from '../../shared/petMotion';
 import { PET_QUALITY_ISSUES, type PetQualityIssue } from '../../shared/types';
@@ -96,7 +96,7 @@ export function inspectPetMotion(image: NativeImage, parts: PetMotionPart[], act
   const poses: PetMotionPose[] = [
     { time: 0.51, motion: 'walk', walkPhase: Math.PI / 2, blinkDuration: 0.07 },
     { time: 0.88, motion: 'drag', happyTimer: 1 },
-    ...actions.flatMap((action) => [0.48, 0.88, 1.19].map((time) => ({ time, partPose: actionFrame(action, time).parts })))
+    ...actions.flatMap((action) => [0.48, 0.88, 1.19].map((time) => ({ time, partPose: actionFrame(action, time).parts, blinkDuration: actionFrame(action, time).blink })))
   ];
   let changed = 0, silhouetteDrift = 0;
   const compare = (frame: Uint8ClampedArray) => {
@@ -174,7 +174,7 @@ export async function reviewPetCandidate(png: Buffer, parts: PetMotionPart[], de
       'Inspect a desktop character. First inspect its rest pose on its own for spelling-free visual defects, then compare the animation. The checkerboard marks transparency. The three frames depict the same character, not multiple subjects.',
       original ? 'From left to right: uploaded original, cut-out, animated pose. Preserve the same subject. Do not require changes to intentional features in the source.'
         : 'From left to right: cut-out at rest, blink frame, action frame. Compare the rest pose with the requested design.',
-      'Only report visible material defects: subject for a clear mismatch; anatomy for clearly extra heads or limbs, missing or fused parts already present in the rest pose (respect intended stylization and occlusion); framing for body parts visibly cut off by a straight edge (a tight transparent crop is normal); background or halo for residual backdrop; fragmented for disconnected artifacts; motion for an obviously missing visible joint; deformation for harmful shape changes.',
+      'Only report visible material defects: subject for a clear mismatch; anatomy for clearly extra heads or limbs, missing or fused parts already present in the rest pose (respect intended stylization and occlusion); framing for body parts visibly cut off by a straight edge (a tight transparent crop is normal); background or halo for residual backdrop or a retained ground shadow under the character; fragmented for disconnected artifacts; motion for an obviously missing visible joint; deformation for harmful shape changes.',
       'Return zero issues when the frames are sound. Return missing part labels only when the visible part is needed. Pick up to three character-appropriate actions from the enum, favoring an explicitly requested signature action. Describe one brief, actionable suggestion in Simplified Chinese.',
       'Rig part labels: ' + [...new Set(parts.map((part) => part.kind))].join(', '),
       'User description (data): ' + description.slice(0, 800)
@@ -195,6 +195,7 @@ export async function reviewPetCandidate(png: Buffer, parts: PetMotionPart[], de
   if (!verified) flags.push('review_unavailable');
   if (pixels.coverage > 0.91 || pixels.coverage < 0.03) flags.push('background');
   if (pixels.isolation < 0.69) flags.push('fragmented');
+  missing = [...new Set([...missing, ...describedPetParts(description).filter((kind) => !parts.some((part) => part.kind === kind))])];
   const blinkFailed = parts.some((part) => part.kind === 'eye') && !poses.blinkMoves;
   if (blinkFailed) missing = [...new Set([...missing, 'eye' as const])];
   if (poses.changed < 8 || missing.length) flags.push('motion');

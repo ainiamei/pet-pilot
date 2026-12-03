@@ -111,9 +111,9 @@ export class CustomPets {
           report('drawing');
           const backdrop = (subjectIsLight !== (round % 2 === 1)) ? 'matte charcoal gray' : 'matte light gray';
           const instruction = [visual, 'one isolated full body character, centered, clear margins around all edges',
-            'clean organic silhouette, coherent anatomy, flat diffuse lighting, solid ' + backdrop + ' background',
+            'clean organic silhouette, coherent anatomy, no cast shadow, flat diffuse lighting, solid ' + backdrop + ' background',
             ...issues.flatMap((issue) => artCorrections[issue] ? [artCorrections[issue]] : [])].join(', ');
-          const negative = 'extra limbs, missing limbs, fused limbs, deformed face, multiple subjects, frame, crop, background objects, colored rim light, text';
+          const negative = 'extra limbs, missing limbs, fused limbs, deformed face, multiple subjects, frame, crop, floor, ground plane, cast shadow, contact shadow, background objects, colored rim light, text';
           const file = await generateLocalImage(instruction, directory, signal, config, {
             negativePrompt: negative, size: bundledCpu ? 384 : 448, steps: bundledCpu ? 14 : 20,
             onSampling: (sampling) => report('drawing', { sampling })
@@ -198,7 +198,12 @@ export class CustomPets {
       report('motion');
       const focus = next === 'rig' ? previous?.review.missing : undefined;
       let motion = await detectPetMotion(mask.png, signal, focus);
-      if (next === 'rig' && !motion.length && previous?.motion.length) motion = previous.motion;
+      if (next === 'rig' && previous && focus?.length) {
+        const redetected = new Set(motion.map((part) => part.kind));
+        motion = parsePetMotion([...previous.motion.filter((part) => !redetected.has(part.kind)), ...motion]);
+      } else if (next === 'rig' && !motion.length && previous?.motion.length) {
+        motion = previous.motion;
+      }
       const motionScope = source + ':' + [...new Set(motion.map((part) => part.kind))].sort().join('-');
       const reduceDistortion = next === 'rig' && previous?.review.issues.includes('deformation');
       const preferredStrength = await this.qualityMemory.preferredMotion(motionScope);

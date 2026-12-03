@@ -65,12 +65,12 @@ export async function detectPetMotion(png: Buffer, signal?: AbortSignal, focus: 
     'For each visible eye, arm or front paw, leg or hind paw, tail, separate plant leaf, flexible stem or petal group, ear, and wing, return one tight box.',
     'Use labels eye, arm, leg, tail, leaf, ear, wing. Include each visible eye separately. Include a tail only if you see one. A plain plant has no eyes or limbs.',
     'Boxes are [left, top, right, bottom] on a 0–1000 normalized coordinate grid across the entire image. Exclude the torso, face as a whole, background, and anything hidden.',
-    focus.length ? 'Recheck these labels carefully, including small or partly occluded parts: ' + focus.join(', ') : ''
+    focus.length ? 'For this second pass return only these visible part labels. Pay attention to thin tails next to or behind the legs and small visible paws. Report each matching part separately: ' + focus.join(', ') : ''
   ].join(' ');
   let result: PetMotionPart[];
   try {
     const answer = await askBundledVision([data], prompt, { signal, schema, maxTokens: 450 });
-    result = parsePetMotion(JSON.parse(answer.content));
+    result = parsePetMotion(JSON.parse(answer.content)).filter((part) => !focus.length || focus.includes(part.kind));
   } catch (error) {
     signal?.throwIfAborted();
     console.warn('Pet animation landmark detection:', (error as Error).message);

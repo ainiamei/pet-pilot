@@ -37,7 +37,7 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { cutOutPet } from './src/main/companion/petCutout'",
   "export { PetQualityMemory } from './src/main/companion/petQualityMemory'",
   "export { measureMask, selectPetRevision } from './src/main/companion/petQuality'",
-  "export { actionFrame, choosePetActions } from './src/shared/petActions'",
+  "export { actionFrame, choosePetActions, describedPetParts } from './src/shared/petActions'",
   "export { trackDiffusionSampling } from './src/main/models/diffusionProgress'",
   "export { offlineBrowserField, readLabelledPageValue } from './src/main/agent/offlineBrowserField'",
   "export { parameterizeMacro } from './src/main/drivers/macroParameters'"
@@ -52,7 +52,7 @@ const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPri
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
   MailConnector, readIcsEvents, WinAgendaConnector, inspectOfficeFile, CanvasStore, DemoRecorder, parameterizeMacro, cutOutPet,
   offlineBrowserField, readLabelledPageValue, trackDiffusionSampling, PetQualityMemory,
-  measureMask, selectPetRevision, actionFrame, choosePetActions } = require(bundle);
+  measureMask, selectPetRevision, actionFrame, choosePetActions, describedPetParts } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -992,6 +992,10 @@ async function testPetQualityHarness() {
   assert.deepEqual(choosePetActions(['wave', 'pounce'], '绿叶植物', [{ kind: 'leaf' }]), ['sway', 'bloom']);
   assert.equal(choosePetActions(['wave'], '美少女战士，角色的招牌动作是变身', [{ kind: 'arm' }])[0], 'transform');
   assert.equal(choosePetActions([], '橘猫', [{ kind: 'tail' }, { kind: 'leg' }])[0], 'wag');
+  assert.equal(choosePetActions([], '圆脸猫咪', [{ kind: 'eye' }])[0], 'look');
+  assert.deepEqual(describedPetParts('眼睛清楚可见，不要尾巴'), ['eye']);
+  assert.deepEqual(describedPetParts('画出小猫的前爪、尾巴和眼睛'), ['eye', 'tail', 'arm']);
+  assert.ok(actionFrame('look', 0.72).blink > 0);
   const start = actionFrame('transform', 0), middle = actionFrame('transform', 1), end = actionFrame('transform', 2.5);
   assert.ok(start.lift === 0 && start.glow === 0 && middle.lift > 0 && middle.parts.arm < 0 &&
     Math.abs(end.lift) < 0.001 && Math.abs(end.glow) < 0.001);

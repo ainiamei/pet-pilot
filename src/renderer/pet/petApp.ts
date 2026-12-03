@@ -817,7 +817,7 @@ function performPetAction(requested?: PetActionId) {
 const reducedPetMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let currentPetRig: { key: string; player?: PetMotionPlayer } | undefined;
 
-function animateCustomPet(character: any, parts?: ReturnType<typeof actionFrame>['parts']) {
+function animateCustomPet(character: any, action?: ReturnType<typeof actionFrame>) {
   if (!character?.motion?.length || typeof character.spriteUrl !== 'string' ||
       !character.spriteUrl.startsWith('petpilot-pet://')) {
     currentPetRig = undefined;
@@ -837,7 +837,8 @@ function animateCustomPet(character: any, parts?: ReturnType<typeof actionFrame>
       })().catch((error) => console.warn('Custom pet animation:', error.message));
     }
   }
-  return currentPetRig.player?.render({ ...state, partPose: parts, reducedMotion: reducedPetMotion.matches });
+  return currentPetRig.player?.render({ ...state, partPose: action?.parts,
+    blinkDuration: action?.blink || state.blinkDuration, reducedMotion: reducedPetMotion.matches });
 }
 
 function tick(now: number): void {
@@ -972,7 +973,7 @@ function tick(now: number): void {
   }
   window.PetCatalog.drawCharacter(ctx, character, CENTER_X, GROUND_Y, {
     ...state,
-    animationFrame: animateCustomPet(character, scene?.parts),
+    animationFrame: animateCustomPet(character, scene),
     petActionGlow: scene?.glow,
     jumpY: state.jumpY + (scene?.lift ?? 0),
     spinAngle: state.spinAngle + (scene?.angle ?? 0),

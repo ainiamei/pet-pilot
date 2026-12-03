@@ -282,6 +282,7 @@ async function verifyCustomPet(fixture, workbench, restart) {
   const realSampling = sampling.some((samples) => samples.length >= 2 &&
     samples.at(-1).step === samples.at(-1).total && samples.every(({ step }, index) => index === 0 || step > samples[index - 1].step));
   const visibleReview = await evaluate("Boolean(document.querySelector('.pet-review summary'))");
+  const signaturePreview = await evaluate("Boolean(document.querySelector('[aria-label=标志动作预览] button'))");
   const previewStaysUnsaved = (await setting()).customCharacters.length === priorCharacterCount;
   await fill('custom-pet-name', name);
   await poll(() => evaluate(`(() => {
@@ -359,7 +360,7 @@ async function verifyCustomPet(fixture, workbench, restart) {
   const cancelledGeneration = await poll(() => evaluate(`document.querySelector('.pet-creator-hint')?.textContent === '已取消生成。'
     && !document.querySelector('.pet-generation-progress')`), 60_000, 'pet_generation_did_not_cancel');
   return { status: 'offline_pet_verified', evidence: {
-    liveStages, realSampling, cancelledGeneration, visibleReview,
+    liveStages, realSampling, cancelledGeneration, visibleReview, signaturePreview,
     animatedAutomatically: automaticMotion.length > 0,
     changedOnDesktop, motionAfterRestart,
     upgradedWithoutRedrawing: edit && upgraded.motion.length > 0 && upgraded.spriteUrl === previouslySaved.spriteUrl,

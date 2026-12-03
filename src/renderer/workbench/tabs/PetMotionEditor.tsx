@@ -49,7 +49,7 @@ export default function PetMotionEditor({ src, parts, actions, onChange }: {
       const frame = sequence && time < sequence.duration ? sequence : undefined;
       const posed = motion.render({
         time, motion: mode === 'walk' ? 'walk' : 'idle', happyTimer: mode === 'happy' ? 1 : 0,
-        blinkDuration: Math.max(0, 0.14 - elapsedBlink), partPose: frame?.parts, reducedMotion: reduce.matches
+        blinkDuration: frame?.blink || Math.max(0, 0.14 - elapsedBlink), partPose: frame?.parts, reducedMotion: reduce.matches
       });
       context.clearRect(0, 0, output.width, output.height);
       context.save();
