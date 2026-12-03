@@ -7,10 +7,10 @@ import { totalmem } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { app, nativeImage } from 'electron';
-import { constrainedMac } from './offlineModels';
+import { bundledCpu, bundledCpuThreads, releaseIdleBundledText } from './offlineModels';
 
 export const OFFLINE_VISION_MODEL = 'Qwen3-VL-2B-Instruct';
-const idleMs = totalmem() <= 12 * 2 ** 30 ? 8000 : 45000;
+const idleMs = bundledCpu || totalmem() <= 12 * 2 ** 30 ? 8000 : 45000;
 
 function visionFiles() {
   const root = app.isPackaged
@@ -78,10 +78,10 @@ async function start(active: VisionServer): Promise<Connection> {
   const baseUrl = `http://127.0.0.1:${port}`;
   const apiKey = randomBytes(24).toString('hex');
   const args = ['--model', model, '--mmproj', projector, '--alias', OFFLINE_VISION_MODEL,
-    '--host', '127.0.0.1', '--port', String(port), '--ctx-size', constrainedMac ? '4096' : '8192', '--parallel', '1',
-    '--batch-size', '256', '--ubatch-size', '256', '--image-max-tokens', '1024', '--jinja', '--no-webui'];
-  if (process.platform === 'darwin') args.push('--n-gpu-layers', constrainedMac ? '0' : '99');
-  if (constrainedMac) args.push('--no-mmproj-offload');
+    '--host', '127.0.0.1', '--port', String(port), '--ctx-size', bundledCpu ? '4096' : '8192', '--parallel', '1',
+    '--batch-size', '256', '--ubatch-size', '128', '--image-max-tokens', bundledCpu ? '512' : '1024', '--jinja', '--no-webui'];
+  if (process.platform === 'darwin') args.push('--n-gpu-layers', bundledCpu ? '0' : '99');
+  if (bundledCpu) args.push('--threads', bundledCpuThreads, '--image-min-tokens', '64', '--no-mmproj-offload', '--no-warmup');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(LLAMA|GGML)_/i.test(key)));
   const child = spawn(engine, args, {
     cwd: path.dirname(engine), windowsHide: true, env: { ...env, LLAMA_API_KEY: apiKey }, stdio: 'ignore'
@@ -94,7 +94,7 @@ async function start(active: VisionServer): Promise<Connection> {
     if (server === active) stopBundledVision();
   });
 
-  const deadline = Date.now() + 75000;
+  const deadline = Date.now() + (bundledCpu ? 95000 : 75000);
   while (!failure && server === active && Date.now() < deadline) {
     const probe = await fetch(baseUrl + '/health', {
       headers: { Authorization: 'Bearer ' + apiKey }, signal: AbortSignal.timeout(1200), redirect: 'error'
@@ -147,6 +147,7 @@ export async function askBundledVision(images: string[], prompt: string, options
   if (active.users >= 2) throw new Error('本地视觉服务正忙，请稍后再试。');
   clearTimeout(active.idle);
   active.users++;
+  if (bundledCpu) releaseIdleBundledText();
   const startup = active.ready ??= start(active).catch((error) => {
     if (server === active) stopBundledVision();
     throw error;
@@ -159,7 +160,7 @@ export async function askBundledVision(images: string[], prompt: string, options
     ]) : startup);
     abort?.[Symbol.dispose]();
     signal?.throwIfAborted();
-    const timeout = AbortSignal.timeout(constrainedMac ? 120000 : 75000);
+    const timeout = AbortSignal.timeout(bundledCpu ? 120000 : 75000);
     const response = await fetch(baseUrl + '/v1/chat/completions', {
       method: 'POST', headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
       signal: signal ? AbortSignal.any([timeout, signal]) : timeout, redirect: 'error',

@@ -12,6 +12,7 @@ files:
 
 asarUnpack:
   - node_modules/onnxruntime-web/dist/**/*
+  - node_modules/{tesseract.js,tesseract.js-core,bmp-js,idb-keyval,is-url,node-fetch,whatwg-url,tr46,webidl-conversions,regenerator-runtime,wasm-feature-detect,zlibjs}/**/*
 
 extraResources:
   - from: build/icon.png

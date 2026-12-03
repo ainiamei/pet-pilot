@@ -2,9 +2,9 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { statSync } from 'node:fs';
-import { mkdtemp, open, readFile, rename, rm } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir, totalmem } from 'node:os';
+import { availableParallelism, tmpdir, totalmem } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -17,6 +17,8 @@ const textModel = 'Qwen3-4B';
 const imageModel = 'Stable Diffusion 1.5';
 const exe = process.platform === 'win32' ? '.exe' : '';
 export const constrainedMac = process.platform === 'darwin' && totalmem() <= 8 * 2 ** 30;
+export const bundledCpu = process.platform !== 'darwin' || constrainedMac;
+export const bundledCpuThreads = String(Math.min(8, availableParallelism()));
 
 type ModelPaths = Pick<AIModelConfig, 'localTextModelPath' | 'localImageModelPath'>;
 
@@ -148,7 +150,7 @@ async function startServer(instance: LocalServer, server: string, text: string, 
   else {
     args.push('--jinja');
     if (process.platform === 'darwin') args.push('--n-gpu-layers', constrainedMac ? '0' : '99');
-    if (constrainedMac) args.push('--batch-size', '256', '--ubatch-size', '128');
+    if (bundledCpu) args.push('--threads', bundledCpuThreads, '--batch-size', '256', '--ubatch-size', '128', '--no-warmup');
   }
   const child = spawn(server, args, { cwd: path.dirname(server), windowsHide: true,
     env: { ...nativeEnv(), LLAMA_API_KEY: apiKey }, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -289,16 +291,19 @@ export function stopOfflineModels() {
 
 let imageJob: AbortController | undefined;
 
+export function releaseIdleBundledText(): void {
+  if (activeServer?.users !== 0) return;
+  const idle = activeServer;
+  activeServer = undefined;
+  idle.child?.kill();
+}
+
 async function withImageJob<T>(signal: AbortSignal, render: (signal: AbortSignal) => Promise<T>): Promise<T> {
   if (quitting || imageJob) throw new Error('本地绘图引擎正忙。');
   signal.throwIfAborted();
   const controller = new AbortController();
   imageJob = controller;
-  if (constrainedMac && activeServer?.users === 0) {
-    const idle = activeServer;
-    activeServer = undefined;
-    idle.child?.kill();
-  }
+  if (bundledCpu) releaseIdleBundledText();
   try {
     return await render(AbortSignal.any([signal, controller.signal]));
   } finally {
@@ -314,7 +319,8 @@ async function renderImage(
   const args = ['-m', weight, '-p', prompt, '-W', String(size), '-H', String(size),
     '--steps', String(steps), '-o', output];
   if (options.negativePrompt) args.push('-n', options.negativePrompt);
-  if (constrainedMac) args.push('--backend', 'cpu', '--type', 'f16', '--mmap');
+  if (bundledCpu) args.push('--backend', 'cpu', '--threads', bundledCpuThreads, '--mmap');
+  if (constrainedMac) args.push('--type', 'f16');
   await run(executable, args, {
     cwd: path.dirname(executable), windowsHide: true, timeout, signal,
     env: nativeEnv(), maxBuffer: 4 * 1024 * 1024
@@ -342,11 +348,18 @@ export async function generateLocalImage(
     const stage = await mkdtemp(path.join(workspace, '.petpilot-image-'));
     try {
       const output = path.join(stage, 'image.png');
+      const size = options.size ?? 512;
+      const inferenceSize = bundledCpu ? Math.min(384, size) : size;
       await renderImage(diffusion, image, prompt.trim(), output, {
-        size: options.size ?? 512, steps: options.steps ?? 20, timeout: 600000, signal: activeSignal,
+        size: inferenceSize, steps: options.steps ?? (inferenceSize < size ? 12 : 20), timeout: 600000, signal: activeSignal,
         negativePrompt: options.negativePrompt
       });
       const destination = path.join(workspace, `PetPilot-${randomUUID().slice(0, 12)}.png`);
+      if (inferenceSize !== size) {
+        const image = nativeImage.createFromPath(output).resize({ width: size, height: size, quality: 'best' });
+        await writeFile(output, image.toPNG());
+      }
+      activeSignal.throwIfAborted();
       await rename(output, destination);
       return destination;
     } finally {

@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import * as path from 'path';
 import { promisify } from 'util';
 import { DeterministicMacroStep, DisplayInfo, SystemPermissions } from '../../shared/types';
+import { recognizeOfflineText } from '../models/offlineOcr';
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -694,8 +695,13 @@ export class OSDriver {
     return Array.isArray(data.ocr) ? data.ocr : [];
   }
 
-  async recognizeImageText(file: string, digitCount?: number): Promise<string> {
-    if (process.platform !== 'darwin') return '';
+  async recognizeImageText(file: string, digitCount?: number, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
+    if (process.platform !== 'darwin' || digitCount) {
+      const text = await recognizeOfflineText(file, Boolean(digitCount), signal);
+      if (process.platform !== 'darwin' ||
+          (text.normalize('NFKC').match(/[0-9]+/g) ?? []).some((item) => item.length === digitCount)) return text;
+    }
     // Keep attachment OCR separate from the interactive driver queue and any GPU inference.
     const read = async (mode: 'cpu' | 'digits', timeout: number) => {
       const data = await this.runNativeOneShot(['ocr-file', file, '0', '0', '1000', '1000', mode], timeout)
@@ -707,7 +713,8 @@ export class OSDriver {
       const found = new Set((fast.normalize('NFKC').match(/[0-9]+/g) ?? []).filter((item) => item.length === digitCount));
       if (found.size === 1) return fast;
     }
-    return read('cpu', 24000);
+    const text = await read('cpu', 24000);
+    return text || (digitCount ? '' : recognizeOfflineText(file, false, signal));
   }
 
   private async captureMacScreen(displayId: number, bounds: CapturedScreen['displayBounds'], width: number, withOcr: boolean) {

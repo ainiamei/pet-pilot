@@ -18,7 +18,8 @@ const sources = {
   llama: 'https://github.com/ggml-org/llama.cpp/releases/download/b12939/',
   diffusion: 'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1173-95bb623/',
   text: 'https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/',
-  image: 'https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/451f4fe16113bff5a5d2269ed5ad43b0592e9a14/'
+  image: 'https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/451f4fe16113bff5a5d2269ed5ad43b0592e9a14/',
+  ocr: 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/'
 };
 const weights = [
   ['models/text.gguf', sources.text + 'Qwen3-4B-Q4_K_M.gguf', '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'],
@@ -34,6 +35,10 @@ const weights = [
     '309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8'],
   ['licenses/U-2-Net.txt', 'https://raw.githubusercontent.com/xuebinqin/U-2-Net/ac7e1c817ecab7c7dff5ce6b1abba61cd213ff29/LICENSE',
     'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4'],
+  ['ocr/eng.traineddata', sources.ocr + 'eng.traineddata', '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2'],
+  ['ocr/chi_sim.traineddata', sources.ocr + 'chi_sim.traineddata', 'a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730'],
+  ['ocr/chi_tra.traineddata', sources.ocr + 'chi_tra.traineddata', '529c5b5797d64b126065cd55f2bb4c7fd7b15790798091b1ff259941a829330b'],
+  ['licenses/Tesseract-data.txt', sources.ocr + 'LICENSE', 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'],
   ...require('./offline-vision-assets.cjs')
 ];
 const nativePlatform = `${process.platform}-${process.arch}`;
@@ -119,7 +124,7 @@ async function offlineResources(platform = nativePlatform) {
     if (marker !== spec[folder][1] || !file?.isFile()) throw new Error('请先运行 npm run prepare:offline。缺少 ' + binary);
   }
   await verifyOfflineWeights(root);
-  return { from: root, to: 'offline', filter: ['llama/**/*', 'diffusion/**/*', 'models/**/*', 'segmentation/**/*', 'licenses/**/*', '!**/.archive-sha256'] };
+  return { from: root, to: 'offline', filter: ['llama/**/*', 'diffusion/**/*', 'models/**/*', 'segmentation/**/*', 'ocr/**/*', 'licenses/**/*', '!**/.archive-sha256'] };
 }
 
 async function verifyOfflineWeights(root) {

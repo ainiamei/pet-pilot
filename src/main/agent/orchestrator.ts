@@ -41,6 +41,7 @@ import { ModelRouter } from './modelRouter';
 import { actionPreview } from './actionApproval';
 import { BrowserEffectJournal, browserDraftOnly, draftFieldInstruction, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect } from './browserEffects';
 import { reviewBrowserEvidence, sameEvidenceTarget, type EvidenceTarget } from './browserEvidenceReview';
+import { offlineBrowserField, readLabelledPageValue } from './offlineBrowserField';
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
 import { collectPrivateResearchSources, runDeepResearch } from '../research/deepResearch';
 import { browserAuthGate, browserBlockerGate, browserTakeoverResolved, TakeoverRequired, takeoverMessage } from './takeoverDetector';
@@ -65,6 +66,13 @@ function requestsImageGeneration(text: string): boolean {
 function requestsImageText(text: string): boolean {
   return /OCR|识读|识别|提取|读取|读出|抄录|转录|转写|\b(?:read|recognize|transcribe|extract)\b/i.test(text) &&
     /OCR|文字|文本|字[符母]|数字|号码|代码|编号|\b(?:text|digits?|numbers?|characters?|code)\b/i.test(text);
+}
+
+function isImageQuestion(text: string): boolean {
+  const prompt = text.trim();
+  if (prompt.length > 500 || /生成|绘制|制作|写入|另存|保存|导出|发送|上传|点击|打开|编辑|修改|删除|执行|运行|\b(?:generate|create|write|save|export|send|upload|click|open|edit|delete|run|execute)\b/i.test(prompt)) return false;
+  return /图(?:片|像|中|里|上)|截图|\b(?:image|picture|screenshot|photo)\b/i.test(prompt) &&
+    (requestsImageText(prompt) || /[?？]|^(?:请)?(?:描述|解释|概括|判断)|^(?:please\s+)?(?:describe|summarize|identify)\b/i.test(prompt));
 }
 
 function exactImageDigitCount(prompt: string): number | undefined {
@@ -668,6 +676,10 @@ export class AgentOrchestrator {
     }
     if (!session.currentCwd) session.currentCwd = session.workspaceDir;
     if (!session.terminalLogs) session.terminalLogs = [];
+    const imageDigitCount = params.attachments?.length === 1 ? exactImageDigitCount(params.prompt) : undefined;
+    const imageQuestion = !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal && !session.checkpoint &&
+      (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
+      (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
     const ordinaryQuestion = !params.attachments?.length && isOrdinaryChat(params.prompt);
     const chatOnly = !resume && !restricted && !imageRequest && !searchRequest &&
       (mode === 'chat' || mode === 'auto' && ordinaryQuestion && !params.skillId && !params.sourceContext &&
@@ -802,6 +814,34 @@ export class AgentOrchestrator {
     };
     this.onPresenceChange({ phase: 'planning', statusText: chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
+      if (imageQuestion && this.modelRouter.usesBundledText(settings.ai)) {
+        const file = params.attachments![0];
+        const image = this.readImageAttachmentAsDataUrl(file);
+        if (image) {
+          const signal = abortController.signal;
+          this.onPresenceChange({ phase: 'planning', statusText: '正在本机识读图片…', sessionId: session.id });
+          const digitCount = imageDigitCount;
+          const printed = digitCount ? await this.osDriver.recognizeImageText?.(file, digitCount, signal) : '';
+          const extracted = exactImageDigits(digitCount, printed || '');
+          if (extracted) {
+            userMsg.attachmentDescription = printed;
+            assistantMsg.content = extracted;
+          } else {
+            const answer = await this.modelRouter.answerBundledImage(image, params.prompt, signal);
+            const content = digitCount ? exactImageDigits(digitCount, answer.content) : answer.content;
+            if (!content) throw new Error('未能从图片确认唯一的数字，请尝试清晰的截图。');
+            assistantMsg.content = content;
+            userMsg.attachmentDescription = answer.content;
+            assistantMsg.usage = accumulateUsage(assistantMsg.usage, answer.usage);
+            session.tokenStats = accumulateUsage(session.tokenStats, answer.usage);
+          }
+          signal.throwIfAborted();
+          assistantMsg.runStatus = 'answered';
+          assistantMsg.bundledInference = true;
+          this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+          return session;
+        }
+      }
       if (chatOnly) {
         let history = this.getActiveHistory(session);
         if (history.length > 16 || history.reduce((length, message) => length + message.content.length, 0) > 30000) {
@@ -924,6 +964,61 @@ export class AgentOrchestrator {
       const requirements = checkpoint.requirements ?? await captureTaskRequirements(original.content, session.workspaceDir, session.currentCwd);
       checkpoint.requirements = requirements;
       const hasRequirements = hasTaskRequirements(requirements);
+      const fieldRead = !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal &&
+        !params.attachments?.length && !hasRequirements && (mode === 'auto' || mode === 'computer_use') &&
+        !this.browserEngine.isUsingExternalCdp() && this.modelRouter.usesBundledText(settings.ai)
+        ? offlineBrowserField(original.content) : undefined;
+      if (fieldRead && pinnedProfile) {
+        const call: ToolCallEntry = {
+          id: randomUUID(), name: 'browser_control', args: { action: 'navigate', url: fieldRead.url }, status: 'running'
+        };
+        assistantMsg.toolCalls!.push(call);
+        const start = Date.now();
+        this.onPresenceChange({ phase: 'browsing', statusText: '正在读取指定网页字段…', sessionId: session.id });
+        publishReply();
+        try {
+          await this.browserEngine.navigate(fieldRead.url);
+          abortController.signal.throwIfAborted();
+          call.status = 'done';
+        } catch (error) {
+          call.status = 'error';
+          throw error;
+        } finally {
+          call.durationMs = Date.now() - start;
+        }
+        const tab = this.browserEngine.getActionTabId();
+        const samePage = () => this.browserEngine.getState().profile === pinnedProfile &&
+          Boolean(tab) && this.browserEngine.getActionTabId() === tab && this.browserEngine.getActiveTaskUrl() === fieldRead.url;
+        if (tab && samePage()) {
+          const gate = browserAuthGate(await this.browserEngine.readAuthSurface(tab));
+          if (gate && samePage()) {
+            pauseForTakeover(takeoverMessage(gate), fieldRead.url, undefined, gate);
+            return session;
+          }
+          const page = await this.browserEngine.readEvidencePage(tab);
+          const value = page?.complete && samePage() && page.url === fieldRead.url
+            ? readLabelledPageValue(page.lines, fieldRead.label) : undefined;
+          const live = value ? await this.browserEngine.readEvidencePage(tab) : undefined;
+          if (value && live?.complete && live.url === fieldRead.url && readLabelledPageValue(live.lines, fieldRead.label) === value &&
+              samePage() && !abortController.signal.aborted) {
+            call.result = '已读取并复核所请求的网页字段。';
+            assistantMsg.content = value;
+            assistantMsg.bundledInference = true;
+            assistantMsg.runStatus = 'completed';
+            this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+            return session;
+          }
+        }
+        abortController.signal.throwIfAborted();
+        const reason = `未能在指定网页核实唯一的「${fieldRead.label}」字段值。`;
+        call.result = reason;
+        assistantMsg.content = reason;
+        assistantMsg.runStatus = 'needs_verification';
+        assistantMsg.bundledInference = true;
+        saveCheckpoint(reason, samePage() ? fieldRead.url : undefined, undefined, true);
+        this.onPresenceChange({ phase: 'needs_verification', statusText: reason, sessionId: session.id });
+        return session;
+      }
       let taskChecks = checkpoint.checks;
       let actionAttempted = checkpoint.actionAttempted;
       const harnessEnabled = !restricted && settings.ai.harnessLearningEnabled !== false;
@@ -1234,7 +1329,7 @@ ${message.attachments.join('\n')}` : '';
             if (this.modelRouter.usesBundledText(settings.ai) && requestsImageText(message.content)) {
               for (const file of images.files) {
                 abortController.signal.throwIfAborted();
-                const read = await this.osDriver.recognizeImageText?.(file, digitCount);
+                const read = await this.osDriver.recognizeImageText?.(file, digitCount, abortController.signal);
                 if (read?.trim()) localText.push(read.trim());
               }
             }
