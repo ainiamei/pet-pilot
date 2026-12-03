@@ -115,9 +115,10 @@ async function runGestures(front) {
   const row = observation.find((element) => element.label === 'Fixture row 2');
   if (!menu || !row) throw new Error('benchmark_gesture_controls_not_found');
   const context = { osDriver: driver, visualState: {}, somAnnotator: new SoMAnnotator(),
-    aiConfig: config, modelRouter: { isModelLikelyMultimodal: () => true }, signal: AbortSignal.timeout(20000),
+    aiConfig: config, modelRouter: { isModelLikelyMultimodal: () => true },
     onScreenAction() {}, getPetWindow: () => null, getWorkbenchWindow: () => null };
-  const tool = (action, args = {}) => executeBuiltinTool('visual_screen_fallback', { action, ...args }, context);
+  const tool = (action, args = {}) => executeBuiltinTool('visual_screen_fallback', { action, ...args },
+    { ...context, signal: AbortSignal.timeout(30000) });
   const displayIndex = driver.resolveDisplayIndexForPoint(menu.x, menu.y);
   const observed = [];
   const observe = driver.observeDesktopContext.bind(driver);

@@ -1,9 +1,10 @@
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const CWD_SENTINEL = '__PETPILOT_CWD_MARKER__';
 
 export interface ShellRunResult {
@@ -27,11 +28,20 @@ export class StatefulWorkspaceTools {
     const wsRoot = workspaceRoot && fs.existsSync(workspaceRoot) ? workspaceRoot : safeCwd;
 
     if (process.platform === 'win32') {
-      const wrapped = `${command}; Write-Output "${CWD_SENTINEL}$((Get-Location).Path)"`;
+      const wrapped = [
+        '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+        '$global:LASTEXITCODE = 0',
+        command,
+        '$pilotSuccess = $?',
+        '$pilotExitCode = if ($pilotSuccess) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }',
+        `Write-Output "${CWD_SENTINEL}$((Get-Location).Path)"`,
+        'exit $pilotExitCode'
+      ].join('\n');
+      const encoded = Buffer.from(wrapped, 'utf16le').toString('base64');
       try {
-        const { stdout, stderr } = await execAsync(wrapped, {
+        const { stdout, stderr } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
           cwd: safeCwd,
-          shell: 'powershell.exe',
+          windowsHide: true,
           timeout: 45000,
           maxBuffer: 4 * 1024 * 1024
         });
@@ -105,7 +115,7 @@ export class StatefulWorkspaceTools {
 
     const merged = [cleanLines.join('\n').trim(), stderr.trim()].filter(Boolean).join('\n');
     return {
-      output: merged ? merged.slice(0, 6000) : '(命令执行完毕，退出码 0)',
+      output: merged ? merged.slice(0, 6000) : `(命令执行完毕，退出码 ${exitCode})`,
       exitCode,
       newCwd: detectedCwd,
       durationMs: Date.now() - startTs,

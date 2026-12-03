@@ -1,6 +1,26 @@
 param([Parameter(Mandatory=$true)][string]$OutputFile)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+public sealed class FixturePageWheel : IMessageFilter {
+    private readonly Panel panel;
+
+    public FixturePageWheel(Panel target) { panel = target; }
+
+    public bool PreFilterMessage(ref Message message) {
+        if (message.Msg != 0x020A || !panel.RectangleToScreen(panel.ClientRectangle).Contains(Control.MousePosition)) return false;
+        int delta = (short)(message.WParam.ToInt64() >> 16);
+        int maxScroll = Math.Max(0, panel.DisplayRectangle.Height - panel.ClientSize.Height);
+        int offset = -panel.AutoScrollPosition.Y - Math.Sign(delta) * panel.ClientSize.Height;
+        panel.AutoScrollPosition = new Point(0, Math.Max(0, Math.Min(maxScroll, offset)));
+        return true;
+    }
+}
+'@
 $form = New-Object Windows.Forms.Form
 $form.Text = 'Pilot desktop fixture'
 $form.Size = New-Object Drawing.Size(610, 335)
@@ -44,5 +64,6 @@ $timer.Add_Tick({
     [IO.File]::WriteAllText($OutputFile, $state)
 })
 $form.Controls.AddRange(@($display, $legal, $button, $hover, $child, $scroll))
+[Windows.Forms.Application]::AddMessageFilter([FixturePageWheel]::new($scroll))
 $form.Add_Shown({ $form.Activate(); $timer.Start() })
 [Windows.Forms.Application]::Run($form)
