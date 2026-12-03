@@ -53,6 +53,9 @@ export async function configureTaskChecks(raw: unknown, cwd: string, browserUrl?
       } else throw new Error('Office 内容验收需要指定工作表和单元格，或页码和段落。');
     } else if (check.type === 'file_output' && typeof check.path === 'string' && check.path.trim()) {
       const filePath = path.resolve(cwd, check.path.trim());
+      if (officeFormat(filePath) && check.expected !== undefined) {
+        throw new Error('Office 文件用 file_output 检查格式，用 office_content 指定段落或单元格来核验正文。');
+      }
       if (check.expected !== undefined && (typeof check.expected !== 'string' || Buffer.byteLength(check.expected) > 65536)) {
         throw new Error('文件验收的预期正文需为不超过 64 KB 的文本。');
       }
@@ -197,6 +200,13 @@ export async function verifyTaskChecks(
         const info = await handle.stat({ bigint: true });
         const version = fileVersion(info);
         if (!version || version === check.baseline) return false;
+        const format = officeFormat(check.path);
+        if (format === 'pptx') {
+          const layout = await inspectOfficeDelivery(check.path);
+          if (layout.pages.some((page) => page.outsideCanvas !== 0)) return false;
+        } else if (format) {
+          await validateOfficeFile(check.path);
+        }
         if (check.content) {
           if (info.size === 0n || info.size !== BigInt(check.content.bytes)) return false;
           const buffer = Buffer.alloc(check.content.bytes);
@@ -204,14 +214,7 @@ export async function verifyTaskChecks(
             createHash('sha256').update(buffer).digest('hex') === check.content.sha256 &&
             fileVersion(await stat(check.path, { bigint: true })) === version;
         }
-        if (officeFormat(check.path)) {
-          if (officeFormat(check.path) === 'pptx') {
-            const layout = await inspectOfficeDelivery(check.path);
-            return layout.pages.every((page) => page.outsideCanvas === 0);
-          }
-          await validateOfficeFile(check.path);
-          return true;
-        }
+        if (format) return fileVersion(await stat(check.path, { bigint: true })) === version;
         const buffer = Buffer.alloc(1);
         return (await handle.read(buffer, 0, 1, 0)).bytesRead === 1;
       } catch {

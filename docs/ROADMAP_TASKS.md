@@ -191,9 +191,9 @@ flowchart LR
    - 在 Windows 平台下支持通过 PowerShell 读取本地 Outlook Calendar/Tasks（若已安装）或自动回退读写工作区/个人目录标准 `.ics` 日历与 PetPilot 本地 `todos`，消除 Windows 端直接报错不可用的割裂感。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] IMAP 授权码加密存储测试通过；邮件正文中的恶意 HTML / Script 与隐藏 Prompt Injection 样式文本被安全清洗。
-- [ ] 输入包含时间重叠的两条日历事件，晨间简报能准确高亮标出冲突时间段并渲染快捷操作项。
-- [ ] 在模拟 Windows 与 macOS 环境下跑通 `npm run test:personal` 新增的邮件摘要、草稿创建与冲突检测测试。
+- [x] IMAP 模拟授权码加密写入，读回与原值一致。邮件清洗夹具过滤脚本、隐藏样式和内嵌操作指令。
+- [x] 两场测试会议的重叠区间 `10:30–11:00` 已标出，并生成创建会前纪要与总结隔夜邮件的动作项。
+- [x] macOS arm64 与 Windows x64 的 `npm run test:personal` 通过邮件摘要、草稿创建与冲突检测夹具。
 
 ---
 

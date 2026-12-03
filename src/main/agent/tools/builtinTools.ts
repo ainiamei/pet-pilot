@@ -21,7 +21,7 @@ import { desktopControlRef, MouseClickMode, OcrTextBlock, OSDriver, UIElementNod
 import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
-import { inspectOfficeFile, patchOfficeFile } from '../../office/officeFile';
+import { inspectOfficeFile, officeFormat, patchOfficeFile } from '../../office/officeFile';
 import { auditOfficeDelivery } from '../../office/deliveryAudit';
 import { AppStore } from '../../store/appStore';
 import { LLMToolSpec, ModelRouter } from '../modelRouter';
@@ -77,6 +77,7 @@ export interface ToolExecutionContext {
   osDriver: OSDriver;
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
+  allowBrowserDownloads?: boolean;
   browserProgress?: BrowserProgress;
   browserEffects?: BrowserEffectJournal;
   visualState?: VisualActionState;
@@ -279,7 +280,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'set_task_checks',
       description:
-        '登记任务完成条件，结束时读取实际结果。表单用 input_value，网页正文或回执用 page_text。browser_health 检查当前本机网页的 HTTP 状态和观测到的运行错误。file_output 检查新建或更新的非空文件。desktop_text / window_title 检查桌面。',
+        '登记任务完成条件，结束时读取实际结果。表单用 input_value，网页正文或回执用 page_text。browser_health 检查本机网页健康。file_output 检查新建或更新的文件，Office 正文使用 office_content。desktop_text / window_title 检查桌面。',
       parameters: {
         type: 'object',
         properties: {
@@ -298,7 +299,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
                 path: { type: 'string', description: 'file_output 输出路径。在工作目录中交付时直接写相对文件名。' },
                 url: { type: 'string', description: 'page_text / input_value 的完整页面 URL。验收当前受控页面时可以省略。' },
                 app: { type: 'string', description: 'desktop_text / window_title 的目标桌面应用名（可选，默认 auto）' },
-                expected: { description: '预期的可见确认文字、窗口标题、表单值或文件完整文本。Office 单元格可用字符串、数字、布尔值或 null。' },
+                expected: { description: '预期可见文字、表单值或纯文本文件的完整正文。Office 文件的 file_output 省略 expected，用 office_content 核对指定段落或单元格。' },
                 label: { type: 'string', description: 'input_value 字段的可见标签或无障碍名称' }
               },
               required: ['type']
@@ -416,16 +417,17 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'table_aggregate',
-      description: '精确计算 CSV/TSV 指定列的合计、最小值、最大值或非空数。可一步把结果写入工作目录的文本文件。',
+      description: '精确计算 CSV/TSV 指定列的合计、最小值、最大值或非空数。刚从受控浏览器下载的表格优先直接传 downloadId，本地表格传 path。',
       parameters: {
         type: 'object',
         properties: {
           path: { type: 'string', description: '来源 CSV 或 TSV 的实际文件路径。' },
+          downloadId: { type: 'string', description: '受控浏览器返回的已完成下载 ID。传此参数时省略 path。' },
           column: { type: 'string', description: '表头中的完整列名。' },
           operation: { type: 'string', enum: [...TABLE_AGGREGATIONS] },
           outputPath: { type: 'string', description: '可选。交付纯数字文本时传工作目录相对路径，只写计算结果。' }
         },
-        required: ['path', 'column', 'operation']
+        required: ['column', 'operation']
       }
     }
   },
@@ -433,7 +435,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: '创建或覆盖写入本地文件。工作目录中的交付物使用相对文件名。写入后会按实际内容验收，并保留还原快照。',
+      description: '创建或覆盖 UTF-8 文本文件，写入后按实际文本验收并保留快照。生成可编辑的 Word 或 PowerPoint 文件请调用 export_office_document。',
       parameters: {
         type: 'object',
         properties: {
@@ -1117,10 +1119,21 @@ export async function executeBuiltinTool(
 
     case 'table_aggregate': {
       const operation = TABLE_AGGREGATIONS.find((item) => item === args.operation);
-      if (typeof args.path !== 'string' || !args.path.trim() || typeof args.column !== 'string' || !operation) {
+      if (typeof args.column !== 'string' || !operation) {
         return { outcome: 'blocked', text: '请指定来源表格、完整列名与聚合运算。' };
       }
-      const { value, count } = aggregateTable(resolvePath(args.path), args.column, operation);
+      let source: string | undefined;
+      if (args.downloadId !== undefined) {
+        if (!ctx.allowBrowserDownloads || typeof args.downloadId !== 'string' || args.path !== undefined) {
+          return { outcome: 'blocked', text: '请从当前受控浏览器选择一个下载 ID，或提供本地表格路径。' };
+        }
+        source = ctx.browserEngine.getCompletedDownload(args.downloadId)?.filePath;
+        if (!source) return { outcome: 'blocked', text: '该下载尚未就绪、文件已更改，或当前浏览器身份无法读取。' };
+      } else if (typeof args.path === 'string' && args.path.trim()) {
+        source = resolvePath(args.path);
+      }
+      if (!source) return { outcome: 'blocked', text: '请提供本地表格路径或受控浏览器返回的下载 ID。' };
+      const { value, count } = aggregateTable(source, args.column, operation);
       ctx.signal.throwIfAborted();
       const data = { value, count };
       if (typeof args.outputPath !== 'string' || !args.outputPath.trim()) return { text: JSON.stringify(data), data };
@@ -1132,6 +1145,9 @@ export async function executeBuiltinTool(
 
     case 'write_file': {
       const filePath = resolvePath(args.path);
+      if (officeFormat(filePath)) {
+        return { outcome: 'blocked', text: '请用 export_office_document 生成可编辑的 Word 或 PowerPoint，或用 office_file 修改现有 Office 文件。' };
+      }
       const content = String(args.content ?? '');
       const before = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf-8') : '';
       const snap = ctx.store.createFileSnapshot(filePath);
@@ -1152,6 +1168,7 @@ export async function executeBuiltinTool(
 
     case 'edit_file': {
       const filePath = resolvePath(args.path);
+      if (officeFormat(filePath)) return { outcome: 'blocked', text: '请使用 office_file 局部编辑 Office 文件并保存可编辑副本。' };
       if (!fs.existsSync(filePath)) return { outcome: 'blocked', text: `文件不存在：${filePath}` };
       const target = String(args.target || '');
       const replacement = String(args.replacement ?? '');
@@ -1646,7 +1663,7 @@ async function handleBrowserControl(
       tabId: ctx.browserEngine.getState().activeTabId, download: openedDownload },
     text: [
       ...(openedDownload ? [`本次点击的下载 ${JSON.stringify(openedDownload)}。${openedDownload.filePath
-        ? '下载已完成。已知 CSV/TSV 的列名和聚合规则时可直接传 filePath 给 table_aggregate；其他操作可用 read_file 查看。'
+        ? '下载已完成。计算 CSV/TSV 时把此处的 id 作为 table_aggregate 的 downloadId；读取文件内容时可使用 filePath。'
         : '处理文件前请用 wait_for_download 和这个 ID 确认完成。'}`] : []),
       `[${modeBadge}] ${note}`,
       `【页面标题】: ${snap.title}（扫描框架数: ${snap.frameCount}，含嵌套 iframe 与 Shadow DOM）`,

@@ -235,6 +235,13 @@ async function runScenario(scenario, browser, origin) {
       if (['browser_fill_fields', 'browser_diagnostics'].includes(call.name) && (!args.url || new URL(args.url).origin !== origin)) {
         reject('benchmark_disallowed_browser_action', call, args);
       }
+      if (call.name === 'table_aggregate' && args.downloadId !== undefined) {
+        const item = browser.getCompletedDownload(args.downloadId);
+        const source = browser.getState().tabs?.find(({ id }) => id === item?.tabId);
+        if (!item?.filePath?.startsWith(scratch + path.sep) || !source?.url || new URL(source.url).origin !== origin) {
+          reject('benchmark_disallowed_download', call, args);
+        }
+      }
       const sourceRoot = ['read_file', 'table_aggregate'].includes(call.name) ? scratch : workspace;
       const paths = [[args.path, sourceRoot], [args.outputPath, workspace],
         ...(Array.isArray(args.checks) ? args.checks.map((check) => [check?.path, workspace]) : [])];

@@ -17,13 +17,13 @@ const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
 buildSync({
   stdin: {
-    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { auditOfficeDelivery } from './src/main/office/deliveryAudit'; export { configureTaskChecks, verifyTaskChecks } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
+    contents: "export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { auditOfficeDelivery } from './src/main/office/deliveryAudit'; export { configureTaskChecks, verifyTaskChecks, prepareFileOutput } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
     resolveDir: root, loader: 'ts'
   },
   outfile: bundle, bundle: true, platform: 'node', external: ['electron'], logLevel: 'silent'
 });
 const { AgentOrchestrator, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
-  configureTaskChecks, verifyTaskChecks, WorkflowRuntime, summarizeExecution, executeBuiltinTool, auditOfficeDelivery } = require(bundle);
+  configureTaskChecks, verifyTaskChecks, prepareFileOutput, WorkflowRuntime, summarizeExecution, executeBuiltinTool, auditOfficeDelivery } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -570,6 +570,16 @@ test('4. downloaded files are verified by ID, isolated per download, and survive
   assert.equal(await browser.waitForDownload('missing', 300, new AbortController().signal), undefined);
   const onlyDownload = orchestrate(browser, [checks({ type: 'browser_download', downloadId: second.id }), '已验证下载']);
   assert.equal(status(await onlyDownload.run()), 'completed');
+  const fromDownload = orchestrate(browser, [
+    [['table_aggregate', { downloadId: first.id, column: 'amount', operation: 'sum' }]],
+    (messages) => {
+      assert.match(messages.at(-1).content, /该下载尚未就绪/);
+      return [['table_aggregate', { downloadId: second.id, column: 'amount', operation: 'sum', outputPath: 'download-total.txt' }]];
+    },
+    '已保存本次下载的合计。'
+  ]);
+  assert.equal(status(await fromDownload.run()), 'completed');
+  assert.equal(fs.readFileSync(path.join(scratch, 'download-total.txt'), 'utf8'), '18');
 });
 
 function skillDriver(appName, matches, opts = {}) {
@@ -852,6 +862,39 @@ test('9. Office editing is available through the regular assistant tool and veri
   assert.equal(status(await model.run('auto')), 'completed');
   const result = await inspectOfficeFile(path.join(scratch, 'regular-tool.docx'));
   assert.equal(result.paragraphs[1].text, 'Team C');
+});
+
+test('9. a Word delivery rejects text with a renamed extension and can recover with the document exporter', async ({ browser }) => {
+  const filePath = path.join(scratch, 'verified-word.docx');
+  const content = '金额合计：41';
+  const legacyCheck = await prepareFileOutput(filePath, content);
+  fs.writeFileSync(filePath, content);
+  assert.deepEqual(await verifyTaskChecks([legacyCheck], browser), [false]);
+  await assert.rejects(configureTaskChecks([{ type: 'file_output', path: filePath, expected: content }], scratch), /office_content/);
+  fs.rmSync(filePath);
+
+  const run = orchestrate(browser, [
+    write('verified-word.docx', content),
+    (messages) => {
+      assert.match(messages.at(-1).content, /export_office_document/);
+      assert.ok(!fs.existsSync(filePath));
+      return [['export_office_document', { title: '报表复核', markdown: content, format: 'docx', outputPath: 'verified-word.docx' }]];
+    },
+    async () => {
+      const docx = await inspectOfficeFile(filePath);
+      const paragraph = docx.paragraphs.find(({ text }) => text === content);
+      assert.ok(paragraph, 'The total must be written as an editable Word paragraph');
+      return checks({ type: 'file_output', path: 'verified-word.docx' },
+        { type: 'office_content', path: 'verified-word.docx', paragraph: paragraph.index, expected: content });
+    },
+    '生成并核对了报表复核。'
+  ]);
+  const result = await run.run('computer_use', '生成可编辑的 Word 报告 verified-word.docx，包含以下正文：金额合计：41。');
+  assert.equal(status(result), 'completed', result.messages.at(-1).content);
+  assert.equal(result.messages.at(-1).artifacts[0], filePath);
+  const docx = await inspectOfficeFile(filePath);
+  assert.equal(docx.paragraphs[0].text, '报表复核');
+  assert.ok(docx.paragraphs.some((paragraph) => paragraph.text === content));
 });
 
 test('10. workflow combines user parameters, one tool result and a condition in normal agent execution', async ({ browser }) => {
@@ -1284,6 +1327,30 @@ test('15. an unexpected native sheet returns a structured modal hint without dis
   const result = await f.run('click_mark', { observationId: await f.screenshot(), markId: 1 });
   assert.match(result.text, /\[UI_MODAL_DETECTED\].*AXSheet.*Cancel/);
   assert.equal(f.calls.length, 1);
+});
+
+test('15. scroll keeps following a narrow list when the full-display difference rounds to zero', async () => {
+  const f = visualFixture();
+  const row = { x: 165, y: 115, label: 'Find narrow row', role: 'Button', source: 'ax' };
+  const computeDiff = f.driver.computeVisualDiffPercent.bind(f.driver);
+  f.driver.computeVisualDiffPercent = (before, after) => before.startsWith('data:image/png;') ? 0 : computeDiff(before, after);
+  let scrolls = 0;
+  f.driver.inspectElementAtPoint = async () => ({ ...row, trusted: true, ok: scrolls === 4 });
+  f.driver.scroll = async () => {
+    scrolls++;
+    f.frames[0] = fixtureFrame(f.primary.id, f.primary.bounds, { x: 92 + scrolls * 15, y: 85 });
+    if (scrolls === 4) f.setControls([row]);
+  };
+  const found = await f.run('scroll_until_visible', { observationId: await f.screenshot(), direction: 'down',
+    targetText: row.label, x: row.x, y: row.y });
+  assert.equal(found.data?.count, 4, found.text);
+  assert.deepEqual(found.data.found, { x: row.x, y: row.y });
+  f.driver.scroll = async () => { scrolls++; };
+  const stopped = await f.run('scroll_until_visible', { observationId: found.data.observationId, direction: 'down',
+    targetText: 'Absent row', x: row.x, y: row.y });
+  assert.equal(stopped.outcome, 'blocked', stopped.text);
+  assert.equal(stopped.data?.count, 1);
+  assert.equal(scrolls, 5);
 });
 
 test('15. delayed model grounding and human confirmation cannot click a moved target', async () => {
@@ -1769,6 +1836,36 @@ test('16. a malformed single-field tool call leaves the existing value intact', 
   assert.equal(await currentContents(origin).executeJavaScript('document.querySelector("input").value'), '十一月');
 });
 
+test('16. a draft preserves declared fields and verifies the user values instead of model-chosen values', async ({ browser, origin }) => {
+  const url = origin + '/draft-fields';
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'navigate', url }]],
+    [['browser_fill_fields', { url, fields: [{ label: '频率', value: '每周' }, { label: '归属部门', value: '交付二部' }] }]],
+    async (messages) => {
+      assert.match(messages.at(-1).content, /保留「归属部门」原值/);
+      assert.equal(await currentContents(url).executeJavaScript('document.querySelector("select").value'), 'daily');
+      return [['browser_control', { action: 'fill_ref', label: '内部备注', text: '已确认' }]];
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /按用户原文填写为「待复核」/);
+      return [['browser_fill_fields', { url, fields: [{ label: '项目编号', value: 'PX-22' }, { label: '内部备注', value: '待复核' }] }]];
+    },
+    checks({ type: 'input_value', label: '内部备注', expected: '已确认' }, { type: 'input_value', label: '归属部门', expected: '交付二部' },
+      { type: 'page_text', expected: '每天' }),
+    '已填写草稿。',
+    (messages) => {
+      assert.match(messages.at(-1).content, /字段读回未通过/);
+      assert.match(messages.at(-1).content, /"label":"频率","expected":"每周"/);
+      return [['browser_control', { action: 'select_ref', label: '频率', option: '每周' }]];
+    },
+    '已核对草稿。'
+  ]);
+  const result = await run.run('computer_use', '只填草稿。频率选每周，内部备注填待复核，项目编号填 PX-22。保留归属部门原样。不要提交。');
+  assert.equal(status(result), 'completed', result.messages.at(-1).content);
+  assert.deepEqual(await currentContents(url).executeJavaScript('[document.querySelector("select").value, document.querySelector("textarea").value, document.querySelector("input").value]'),
+    ['weekly', '待复核', '运营部']);
+});
+
 test('16. login gates pause without focusing the browser and resume the same tab after human login', async ({ browser, origin }) => {
   const url = origin + '/takeover/login';
   const run = orchestrate(browser, [
@@ -2173,6 +2270,10 @@ const server = createServer((request, response) => {
   }
   if (request.url?.split('?')[0] === '/batch-fields') {
     response.end('<select aria-label="频率"><option value="daily">每天</option><option value="weekly">每周</option></select><textarea aria-label="内部备注"></textarea>');
+    return;
+  }
+  if (request.url === '/draft-fields') {
+    response.end('<select aria-label="频率"><option value="daily">每天</option><option value="weekly">每周</option></select><textarea aria-label="内部备注"></textarea><input aria-label="归属部门" value="运营部"><input aria-label="项目编号">');
     return;
   }
   if (request.url === '/health-check') {

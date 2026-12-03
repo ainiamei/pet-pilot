@@ -165,9 +165,9 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
     return front;
   }
 
-  function regionDiff(before: CapturedScreen, after: CapturedScreen, target: Point) {
-    const a = driver.cropScreen(before, target.x, target.y, 64, 48).dataUrl;
-    const b = driver.cropScreen(after, target.x, target.y, 64, 48).dataUrl;
+  function regionDiff(before: CapturedScreen, after: CapturedScreen, target: Point, width = 64, height = 48) {
+    const a = driver.cropScreen(before, target.x, target.y, width, height).dataUrl;
+    const b = driver.cropScreen(after, target.x, target.y, width, height).dataUrl;
     return driver.computeVisualDiffPercent(a, b);
   }
 
@@ -397,7 +397,8 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
           }
           count++;
           found = await locateVisibleLabel(observation, targetText);
-          if (driver.computeVisualDiffPercent(previous.shot.dataUrl, observation.shot.dataUrl) < 0.1) break;
+          if (!found && driver.computeVisualDiffPercent(previous.shot.dataUrl, observation.shot.dataUrl) < 0.1 &&
+              regionDiff(previous.shot, observation.shot, start, 192, 144) < 0.1) break;
         }
         if (count) await addMarks(observation);
         const markId = found && observation.som.marks.find((mark) => sameLabel(mark.label, targetText) && near(found, mark.x, mark.y))?.id;

@@ -79,6 +79,7 @@ export interface BrowserRefAnchors {
 interface RefTarget {
   label: string;
   tag: string;
+  choices?: string[];
   frame?: WebFrameMain;
   localAttrVal: string;
   identity: string;
@@ -352,16 +353,18 @@ const SHADOW_PIERCING_HELPERS_JS = `
             }
 
             let stateInfo = '';
+            let choices;
             if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
               stateInfo = el.checked ? ' [已勾选]' : ' [未勾选]';
             } else if (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true') {
               stateInfo = ' [已选中]';
             } else if (tag === 'select') {
               const opts = Array.from(el.options || []).slice(0, 10).map((o) =>
-                JSON.stringify({ label: o.label.slice(0, 32), value: o.value.slice(0, 40), ...(o.matches(':disabled') ? { disabled: true } : {}) }));
+                ({ label: o.label.slice(0, 32), value: o.value.slice(0, 40), ...(o.matches(':disabled') ? { disabled: true } : {}) }));
+              choices = opts.map(({ label }) => label);
               const curVal = el.options && el.selectedIndex >= 0 ? (el.options[el.selectedIndex].text || el.value) : el.value;
               stateInfo = (curVal ? ' value="' + String(curVal).slice(0, 32) + '"' : '') +
-                          (opts.length ? ' options=[' + opts.join(',') + ']' : '');
+                          (opts.length ? ' options=' + JSON.stringify(opts) : '');
             } else if (el.matches('[role="combobox"],[aria-haspopup="listbox"]') && el.hasAttribute('aria-expanded')) {
               stateInfo = el.getAttribute('aria-expanded') === 'true' ? ' [已展开]' : ' [已收起]';
             } else if ((tag === 'input' || tag === 'textarea') && type !== 'password' && type !== 'file' && el.value) {
@@ -370,7 +373,7 @@ const SHADOW_PIERCING_HELPERS_JS = `
 
             const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 55) : '';
             const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true' ? ' [disabled]' : '';
-            items.push({ localVal, tag, type, txt, stateInfo, disabled, href, identity: __pilotIdentity(el) });
+            items.push({ localVal, tag, type, txt, choices, stateInfo, disabled, href, identity: __pilotIdentity(el) });
           }
 
           if (el.shadowRoot) {
@@ -1474,6 +1477,7 @@ export class SemanticBrowserEngine {
               identity: it.identity,
               label: it.txt,
               tag: it.tag,
+              choices: it.choices,
               subject: JSON.stringify([res.url, 'external', it.identity]),
               isExternalCdp: true
             });
@@ -1541,6 +1545,7 @@ export class SemanticBrowserEngine {
               identity: it.identity,
               label: it.txt,
               tag: it.tag,
+              choices: it.choices,
               subject: JSON.stringify([frame.url, fIdx, it.identity])
             });
             allLines.push(this.formatSnapshotLine(publicRef, fIdx, it));
@@ -1653,10 +1658,18 @@ export class SemanticBrowserEngine {
 
   hasMultipleNamedFields(): boolean {
     if (this.isUsingExternalCdp()) return false;
-    const labels = new Set([...this.refRegistry.values()]
-      .filter((target) => target.label && ['input', 'textarea', 'select'].includes(target.tag))
-      .map((target) => target.label));
-    return labels.size >= 2;
+    return new Set(this.listNamedFields().map(({ label }) => label)).size >= 2;
+  }
+
+  listNamedFields() {
+    return [...this.refRegistry]
+      .filter(([, target]) => target.label && ['input', 'textarea', 'select'].includes(target.tag))
+      .map(([ref, target]) => ({ ref, label: target.label }));
+  }
+
+  listFormControlText(): Set<string> {
+    return new Set([...this.refRegistry.values()].flatMap(({ tag, label, choices }) =>
+      tag === 'button' ? [label] : choices ?? []));
   }
 
   readPageDiagnostics(url: string, tabId?: string) {

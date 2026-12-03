@@ -16,6 +16,27 @@ export function browserDraftOnly(request: string): boolean {
 
 export const DRAFT_SUBMISSION_BLOCKED = '用户明确要求只填写草稿或禁止提交。已拦截提交操作，可以继续填写并核对字段。';
 
+export function draftFieldInstruction(request: string, label: string): { preserve: true } | { expected: string } | undefined {
+  const field = label.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!field) return;
+  const named = `[「『“"']?${field}[」』”"']?`;
+  const preserve = new RegExp([
+    `(?:保留|保持)\\s*${named}\\s*(?:原样|不变|原值)`,
+    `${named}\\s*(?:保持不变|保留原样)`,
+    `\\b(?:leave|keep)\\s+(?:the\\s+)?${named}\\s+(?:unchanged|as is)\\b`
+  ].join('|'), 'i');
+  if (preserve.test(request)) return { preserve: true };
+  const start = '(?:^|[，、；。！？,;!?\\n]|\\.\\s)\\s*';
+  const chinese = `${named}\\s*(?:填写为|填入|填为|填写|填|选择|选|设为|改为|输入)`;
+  const english = `(?:set|change|fill)\\s+(?:the\\s+)?${named}\\s+(?:to|with)`;
+  const quoted = `[「『“"']([^\\r\\n]+?)[」』”"']`;
+  const unquoted = '([^\\r\\n]+?)(?=\\s*(?:[，、；。！？;!?\\n]|[,\\.]\\s|\\.$|$))';
+  const assignment = new RegExp(`${start}(?:${chinese}|${english})\\s*(?:${quoted}|${unquoted})`, 'i');
+  const match = assignment.exec(request);
+  const value = (match?.[1] ?? match?.[2])?.trim();
+  return value ? { expected: value } : undefined;
+}
+
 export function isReceiptTab(browser: SemanticBrowserEngine, originTabId?: string): boolean {
   if (!originTabId) return true;
   const active = browser.getActionTabId();

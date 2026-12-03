@@ -13,6 +13,7 @@ import {
   PetPresenceState,
   PlanStep,
   TokenUsage,
+  TaskCheck,
   TaskCheckpoint,
   TakeoverGate,
   ResearchOptions,
@@ -28,7 +29,7 @@ import { AppStore } from '../store/appStore';
 import { matchRelevantAppSkills } from './appSkills';
 import { ModelRouter } from './modelRouter';
 import { actionPreview } from './actionApproval';
-import { BrowserEffectJournal, browserDraftOnly, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect } from './browserEffects';
+import { BrowserEffectJournal, browserDraftOnly, draftFieldInstruction, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect } from './browserEffects';
 import { reviewBrowserEvidence, sameEvidenceTarget, type EvidenceTarget } from './browserEvidenceReview';
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
 import { collectPrivateResearchSources, runDeepResearch } from '../research/deepResearch';
@@ -734,6 +735,14 @@ export class AgentOrchestrator {
       }
       const browserEffects = new BrowserEffectJournal(checkpoint.browserEffects!, () => saveCheckpoint(undefined, undefined, undefined, true),
         browserDraftOnly(original.content));
+      const validateDraftField = (label: unknown, value: unknown) => {
+        if (typeof label !== 'string' || !label) return;
+        const instruction = draftFieldInstruction(original.content, label);
+        if (instruction && 'preserve' in instruction) throw new Error(`用户要求保留「${label}」原值，已拦截修改。`);
+        if (instruction && 'expected' in instruction && value !== instruction.expected) {
+          throw new Error(`「${label}」应按用户原文填写为「${instruction.expected}」。`);
+        }
+      };
       const prepareBrowserAction = async (args: Record<string, unknown>, anchors?: BrowserRefAnchors) => {
         if (changesExternalState('browser_control', args)) {
           const gate = browserAuthGate(await this.browserEngine.readAuthSurface());
@@ -751,6 +760,15 @@ export class AgentOrchestrator {
           const { ref } = await this.browserEngine.findRefByLabel(args.label);
           if (!ref) throw new Error('没有找到唯一的同名控件，请先查看页面并使用编号。');
           args.ref = ref;
+        }
+        if (browserEffects.draftOnly) {
+          if ((args.action === 'fill_ref' || args.action === 'select_ref') && typeof args.ref === 'string') {
+            const field = this.browserEngine.listNamedFields().find(({ ref }) => ref === args.ref);
+            validateDraftField(field?.label, args.action === 'select_ref' ? args.option || args.text : args.text);
+          }
+          if (args.action === 'fill_fields' && Array.isArray(args.fields)) {
+            for (const field of args.fields) validateDraftField(field?.label, field?.value);
+          }
         }
         if (args.action === 'fill_ref' && args.pressEnter === true && typeof args.ref === 'string') {
           if (browserEffects.draftOnly) args.pressEnter = false;
@@ -1054,8 +1072,27 @@ ${message.attachmentDescription}` : '';
           const verify = mode === 'computer_use' || actionAttempted || mutations.length > 0 || taskChecks.length > 0 ||
             Boolean(checkpoint.fileOutputs?.length) ||
             Boolean(session.plan?.some((step) => step.status !== 'done')) || workflowVerification !== undefined;
-          const checks = checkpoint.canVerifyBrowserFields && !checkpoint.unverifiedBrowserFields?.length
+          let checks = checkpoint.canVerifyBrowserFields && !checkpoint.unverifiedBrowserFields?.length
             ? browserFieldChecks(taskChecks, checkpoint.browserFields ?? []) : [...taskChecks];
+          const draftChecks: TaskCheck[] = [];
+          if (browserEffects.draftOnly && this.browserEngine.getState().profile === pinnedProfile) {
+            const tabId = this.browserEngine.getActionTabId();
+            const url = this.browserEngine.getActiveTaskUrl();
+            if (tabId && url) {
+              const fields = new Map(this.browserEngine.listNamedFields().map(({ label }) => [label, draftFieldInstruction(original.content, label)]));
+              for (const [label, instruction] of fields) {
+                if (instruction && 'expected' in instruction) draftChecks.push({ type: 'input_value', tabId, url, label, expected: instruction.expected });
+              }
+              const controlText = this.browserEngine.listFormControlText();
+              const askedForControlText = /(?:读取|列出|查看|核对|确认|检查|告诉我)[^。；！？\n]{0,25}(?:按钮|选项)|\b(?:read|list|check|verify|report)\b[^.!?\n]{0,40}\b(?:buttons?|options?)\b/i.test(original.content);
+              checks = checks.filter((check) => {
+                if ((check.type !== 'input_value' && check.type !== 'page_text') || check.url !== url || check.tabId !== tabId) return true;
+                if (check.type === 'input_value') return !fields.get(check.label ?? '');
+                return !draftChecks.length || askedForControlText || !controlText.has(check.expected.trim());
+              });
+              checks.push(...draftChecks);
+            }
+          }
           if (checkpoint.canVerifyDesktopFields) checks.push(...(checkpoint.desktopFields ?? []));
           for (const output of checkpoint.fileOutputs ?? []) {
             const index = checks.findIndex((check) => check.type === 'file_output' && check.path === output.path);
@@ -1114,10 +1151,11 @@ ${message.attachmentDescription}` : '';
           if (abortController.signal.aborted) break;
           if (!retriedFields && mode === 'computer_use' && !resume && finalTab && mutations.length &&
               !checkpoint.browserEffects?.length && mutations.every((call) => call.name === 'browser_control' &&
-                (call.args?.action === 'select_ref' || (call.args?.action === 'fill_ref' && call.args.pressEnter !== true))) &&
+                (call.args?.action === 'select_ref' || (call.args?.action === 'fill_ref' && call.args.pressEnter !== true) ||
+                  (browserEffects.draftOnly && call.args?.action === 'fill_fields'))) &&
               round < MAX_AGENT_ROUNDS) {
             const failedFields = checks.flatMap((check, index) => !results[index] && check.type === 'input_value' &&
-              check.tabId === finalTab && taskChecks.includes(check) ? [{ label: check.label, expected: check.expected }] : []);
+              check.tabId === finalTab && (taskChecks.includes(check) || draftChecks.includes(check)) ? [{ label: check.label, expected: check.expected }] : []);
             if (failedFields.length) {
               retriedFields = true;
               if (streamRes.content) apiMessages.push({ role: 'assistant', content: streamRes.content });
@@ -1280,7 +1318,8 @@ ${message.attachmentDescription}` : '';
                 parsedArgs.checks.some((check) => ['desktop_text', 'window_title', 'desktop_value'].includes(check?.type))) {
               throw new Error('当前执行模式无法读取桌面窗口作为验收条件。');
             }
-            if (pinnedProfile && tc.name === 'browser_control') {
+            const readsDownload = tc.name === 'table_aggregate' && parsedArgs.downloadId !== undefined;
+            if (pinnedProfile && (tc.name === 'browser_control' || (readsDownload && !restricted))) {
               releaseProfile = this.browserEngine.leaseProfile(pinnedProfile);
               if (pinnedProfile !== 'personal' && parsedArgs.action === 'connect_external_browser') {
                 throw new Error('外部浏览器不属于该隔离身份。');
@@ -1430,6 +1469,7 @@ ${message.attachmentDescription}` : '';
                 osDriver: this.osDriver,
                 somAnnotator: this.somAnnotator,
                 browserEngine: this.browserEngine,
+                allowBrowserDownloads: readsDownload && !restricted && Boolean(releaseProfile),
                 browserProgress,
                 browserEffects,
                 visualState,
