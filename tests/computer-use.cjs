@@ -131,6 +131,25 @@ test('1. automatic routing retains tools for a question about current informatio
   assert.equal(status(session), 'answered');
 });
 
+test('1. default Chinese corrects a foreign reply while an explicit language is preserved', async () => {
+  const original = 'What is DNS?';
+  const defaultChinese = orchestrate({}, [
+    (messages) => {
+      assert.equal(messages.at(-1).content, original);
+      return 'DNS converts domain names to network addresses.';
+    },
+    (messages, tools) => {
+      assert.deepEqual(tools, []);
+      assert.match(messages.at(-1).content, /DNS converts domain names/);
+      return 'DNS 将域名转换为网络地址。';
+    }
+  ]);
+  assert.equal((await defaultChinese.run('chat', original)).messages.at(-1).content, 'DNS 将域名转换为网络地址。');
+  const explicitEnglish = orchestrate({}, ['DNS converts domain names to network addresses.']);
+  assert.equal((await explicitEnglish.run('chat', 'Answer in English: What is DNS?')).messages.at(-1).content,
+    'DNS converts domain names to network addresses.');
+});
+
 test('1. explicit chat cannot dispatch a model tool call and stop is session-scoped', async () => {
   const unexpected = () => { assert.fail('chat should not consult task services'); };
   const target = path.join(scratch, 'chat-must-not-write.txt');

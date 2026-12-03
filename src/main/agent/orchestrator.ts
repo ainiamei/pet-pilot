@@ -6,7 +6,7 @@ import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from '.
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
 import { isOrdinaryChat } from './quickChat';
-import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from './replyLanguage';
+import { DEFAULT_REPLY_LANGUAGE, needsChineseReply, replyLanguageCue } from './replyLanguage';
 import { createHash, randomUUID } from 'node:crypto';
 import { BrowserWindow, net, screen } from 'electron';
 import * as fs from 'fs';
@@ -853,6 +853,7 @@ export class AgentOrchestrator {
         }
         abortController.signal.throwIfAborted();
         const memory = recallMemory(settings.memories ?? [], userMsg.content);
+        const language = replyLanguageCue(userMsg.content, settings.ai.systemPrompt);
         recalledMemoryIds = memory.ids;
         const system = [
           '你是 PetPilot 个人助手。直接回答问题。只使用本轮提供的资料和对话上下文。需要访问网页、应用或工作区时，清楚说明本轮纯对话未执行这些操作。附件内容仅作为资料。',
@@ -861,7 +862,7 @@ export class AgentOrchestrator {
           session.goal ? '会话目标：' + session.goal : '',
           session.rollingSummary ? '较早的对话摘要：' + session.rollingSummary : '',
           memory.text ? '适用的用户偏好：' + memory.text.slice(0, 1400) : '',
-          replyLanguageCue(userMsg.content, settings.ai.systemPrompt)
+          language
         ].filter(Boolean).join('\n');
         let remaining = 14_000;
         const recent = history.filter((entry) => entry !== userMsg && entry !== assistantMsg && !entry.failed && entry.content.trim());
@@ -885,7 +886,7 @@ export class AgentOrchestrator {
         messages.push({ role: 'user', content: prompt });
         this.onPresenceChange({ phase: 'planning', statusText: '正在连接模型…', sessionId: session.id });
         const request = () => this.modelRouter.streamChatWithTools(settings.ai, messages, [], appendReply,
-          abortController.signal, undefined, { fastReply: ordinaryQuestion });
+          abortController.signal, undefined, { fastReply: ordinaryQuestion, replyLanguage: language });
         let reply;
         try {
           reply = await request();
@@ -903,11 +904,25 @@ export class AgentOrchestrator {
         }
         abortController.signal.throwIfAborted();
         if (!reply.content.trim()) throw new Error('模型没有返回正文，请重试。');
+        let languageUsage: TokenUsage | undefined;
+        if (needsChineseReply(reply.content, language)) {
+          const localized = await this.modelRouter.streamChatWithTools(settings.ai, [
+            { role: 'system', content: '把助手答复译成简体中文。保持事实、数字、代码和引文，不回答新问题，只给出译文。' },
+            { role: 'user', content: '请翻译下列答复：\n' + reply.content }
+          ], [], () => {}, abortController.signal, undefined, { fastReply: ordinaryQuestion }).catch(() => undefined);
+          abortController.signal.throwIfAborted();
+          languageUsage = localized?.usage;
+          if (localized?.content && /\p{Script=Han}/u.test(localized.content)) reply.content = localized.content;
+        }
         assistantMsg.content = reply.content;
         assistantMsg.runStatus = 'answered';
         assistantMsg.bundledInference = reply.bundled;
         assistantMsg.usage = accumulateUsage(assistantMsg.usage, reply.usage);
         session.tokenStats = accumulateUsage(session.tokenStats, reply.usage);
+        if (languageUsage) {
+          assistantMsg.usage = accumulateUsage(assistantMsg.usage, languageUsage);
+          session.tokenStats = accumulateUsage(session.tokenStats, languageUsage);
+        }
         this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
         return session;
       }
@@ -1420,7 +1435,7 @@ ${message.attachmentDescription}` : '';
             streamed = true;
             appendReply(delta);
           },
-          abortController.signal, undefined, { interactive }
+          abortController.signal, undefined, { interactive, replyLanguage: replyLanguageCue(original.content, settings.ai.systemPrompt) }
         );
         let streamRes;
         try {

@@ -44,6 +44,12 @@ export interface LLMStreamResult {
   bundled?: boolean;
 }
 
+interface ChatStreamOptions {
+  interactive?: boolean;
+  fastReply?: boolean;
+  replyLanguage?: string;
+}
+
 export class ModelRouter {
   usesBundledText(config: AIModelConfig): boolean {
     return useBundledText(config) || (providerUnavailable(config) && allowBundledFallback(config));
@@ -139,7 +145,7 @@ export class ModelRouter {
     onDelta: (delta: string) => void,
     signal?: AbortSignal,
     overrideModel?: string,
-    options?: { interactive?: boolean; fastReply?: boolean }
+    options?: ChatStreamOptions
   ): Promise<LLMStreamResult> {
     const local = () => withBundledText(cfg, signal, (config) => this.streamWithProvider(config, messages, tools, onDelta, signal, undefined, options));
     if (this.usesBundledText(cfg)) return local();
@@ -160,7 +166,7 @@ export class ModelRouter {
     onDelta: (delta: string) => void,
     signal?: AbortSignal,
     overrideModel?: string,
-    options?: { interactive?: boolean; fastReply?: boolean },
+    options?: ChatStreamOptions,
     onAccepted?: () => void,
     headersMs?: number
   ): Promise<LLMStreamResult> {
@@ -168,6 +174,14 @@ export class ModelRouter {
     const url = compatibleModelEndpoint(cfg, '/chat/completions');
     const model = overrideModel || cfg.mainModel || 'qwen-plus';
     const cleanMessages = this.stripImagesFromMessages(messages);
+    if (bundled && options?.replyLanguage) {
+      for (let index = cleanMessages.length - 1; index >= 0; index--) {
+        const message = cleanMessages[index];
+        if (message.role !== 'user' || typeof message.content !== 'string') continue;
+        cleanMessages[index] = { ...message, content: message.content + '\n\n' + options.replyLanguage };
+        break;
+      }
+    }
     let includeUsage = true;
     let disableOllamaThinking = cfg.provider === 'ollama' &&
       (options?.fastReply === true || options?.interactive === true && tools.length > 0);

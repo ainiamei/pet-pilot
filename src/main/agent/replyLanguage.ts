@@ -7,3 +7,10 @@ export function replyLanguageCue(request: string, customInstructions = ''): stri
   return userChoosesLanguage.test(request + '\n' + customInstructions) || preserveWording.test(request)
     ? '' : '请直接用简体中文回答，保留代码、数字和原文引用。';
 }
+
+export function needsChineseReply(reply: string, cue: string): boolean {
+  if (!cue) return false;
+  const prose = reply.replace(/```[\s\S]*?```|`[^`]*`|https?:\/\/\S+|[^\s]+[-_][^\s]+/g, ' ');
+  return !/\p{Script=Han}/u.test(prose) &&
+    ((prose.match(/[\p{L}\p{M}]{2,}/gu)?.length ?? 0) >= 2 || /^\s*(?:hello|hi|hey)[!.,?\s]*$/i.test(prose));
+}
