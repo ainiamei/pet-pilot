@@ -20,6 +20,14 @@ const pilotAPI = {
   checkPermissions: () => ipcRenderer.invoke('pilot:check-permissions'),
   requestPermissions: () => ipcRenderer.invoke('pilot:request-permissions'),
   openInputMonitoringSettings: () => ipcRenderer.invoke('pilot:input-monitoring-settings'),
+  offlineModelStatus: (config?: { localTextModelPath?: string; localImageModelPath?: string }) =>
+    ipcRenderer.invoke('pilot:offline-model-status', config),
+  chooseOfflineModel: (kind: 'text' | 'image') => ipcRenderer.invoke('pilot:choose-offline-model', kind),
+  modelVersionStatus: () => ipcRenderer.invoke('pilot:model-version-status'),
+  installModelVersion: () => ipcRenderer.invoke('pilot:install-model-version'),
+  cancelModelVersion: () => ipcRenderer.invoke('pilot:cancel-model-version'),
+  changeModelVersion: (kind: 'text' | 'image', action: 'rollback' | 'bundled') =>
+    ipcRenderer.invoke('pilot:change-model-version', kind, action),
   detectModels: (params: unknown) => ipcRenderer.invoke('pilot:detect-models', params),
   testGrounder: (params: unknown) => ipcRenderer.invoke('pilot:test-grounder', params),
   openControlledBrowser: () => ipcRenderer.invoke('pilot:open-controlled-browser'),
@@ -129,6 +137,7 @@ const pilotAPI = {
   getMailConnection: () => ipcRenderer.invoke('pilot:mail-connection'),
   saveMailConnection: (input: import('../shared/types').MailConnectorSettings) => ipcRenderer.invoke('pilot:save-mail-connection', input),
   setSessionGoal: (params: { sessionId?: string; goal: string }) => ipcRenderer.invoke('pilot:set-session-goal', params),
+  previewGeneratedImage: (params: { sessionId: string; file: string }) => ipcRenderer.invoke('pilot:preview-generated-image', params),
   revealArtifact: (params: { sessionId: string; file: string }) => ipcRenderer.invoke('pilot:reveal-artifact', params),
   createSession: (title?: string) => ipcRenderer.invoke('pilot:create-session', title),
   deleteSession: (id: string) => ipcRenderer.invoke('pilot:delete-session', id),
@@ -163,9 +172,9 @@ const pilotAPI = {
   auditArtifact: (sessionId: string, file: string) => ipcRenderer.invoke('pilot:audit-artifact', { sessionId, file }),
   editMemory: (id: string, content: string) => ipcRenderer.invoke('pilot:edit-memory', { id, content }),
   restoreMemory: (id: string) => ipcRenderer.invoke('pilot:restore-memory', id),
-  flagWrongAction: (sessionId: string, messageId: string, wrong: boolean) =>
-    ipcRenderer.invoke('pilot:flag-wrong-action', { sessionId, messageId, wrong }),
-  stopAgentRun: () => ipcRenderer.invoke('pilot:stop-run'),
+  flagWrongAction: (sessionId: string, messageId: string, wrong: boolean, toolCallId?: string) =>
+    ipcRenderer.invoke('pilot:flag-wrong-action', { sessionId, messageId, wrong, toolCallId }),
+  stopAgentRun: (sessionId?: string): Promise<boolean> => ipcRenderer.invoke('pilot:stop-run', sessionId),
   resolveApproval: (id: string, approved: boolean) =>
     ipcRenderer.invoke('pilot:resolve-approval', { id, approved }),
 

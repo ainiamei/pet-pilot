@@ -1,3 +1,4 @@
+const { offlineMacBinaries } = require('./offline-assets.cjs');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const path = require('node:path');
@@ -11,6 +12,10 @@ module.exports = async function afterPack(context) {
 
   const bundle = path.join(context.appOutDir, context.packager.appInfo.productFilename + '.app');
   const driver = path.join(bundle, 'Contents', 'Resources', 'bin', 'mac-driver');
+  const offline = path.join(bundle, 'Contents', 'Resources', 'offline');
+  const offlineBinaries = await offlineMacBinaries(offline, offline);
+  const engines = offlineBinaries.filter((file) => ['llama-server', 'sd-cli'].includes(path.basename(file)));
+  const engineEntitlements = path.resolve(__dirname, 'entitlements.offline.mac.plist');
   const identity = context.packager.appInfo.id;
   const entitlements = path.resolve(__dirname, 'entitlements.mac.plist');
   await signAsync({
@@ -19,16 +24,24 @@ module.exports = async function afterPack(context) {
     identity: '-',
     identityValidation: false,
     preAutoEntitlements: false,
-    binaries: [driver],
+    binaries: [driver, ...offlineBinaries],
     optionsForFile(file) {
       return {
         timestamp: 'none',
-        entitlements: file === driver || file === bundle || file.endsWith('.app') ? entitlements : undefined,
+        entitlements: engines.includes(file) ? engineEntitlements
+          : file === driver || file === bundle || file.endsWith('.app') ? entitlements : undefined,
         additionalArguments: file === bundle || file === driver
           ? ['--identifier', file === bundle ? identity : identity + '.driver'] : []
       };
     }
   });
   await run('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle]);
+  for (const engine of engines) {
+    try {
+      await run(engine, ['--help'], { cwd: path.dirname(engine), timeout: 60000 });
+    } catch (error) {
+      throw new Error(`离线引擎 ${path.basename(engine)} 无法启动（${error.signal || error.code || '未知原因'}）。${error.stderr?.trim() ?? ''}`);
+    }
+  }
   console.log('Verified ad-hoc signature for ' + identity);
 };

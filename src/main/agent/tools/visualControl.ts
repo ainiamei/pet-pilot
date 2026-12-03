@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { CapturedScreen, HitTestedElement, MouseClickMode, ObservedDesktopContext, UIElementNode } from '../../drivers/osDriver';
 import type { SoMAnnotatedResult } from '../../drivers/somAnnotator';
 import type { ToolExecutionContext, ToolExecutionOutput } from './builtinTools';
+import type { ScreenLocation } from '../grounding';
 import { desktopAuthGate, TakeoverRequired } from '../takeoverDetector';
 
 interface Point { x: number; y: number }
@@ -151,7 +152,8 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
   }
 
   async function describeForTextModel(output: ToolExecutionOutput, label: string) {
-    if (output.screenshotDataUrl && !ctx.modelRouter.isModelLikelyMultimodal(ctx.aiConfig.mainModel)) {
+    if (output.screenshotDataUrl && (ctx.modelRouter.usesBundledText?.(ctx.aiConfig) ||
+        !ctx.modelRouter.isModelLikelyMultimodal(ctx.aiConfig.mainModel))) {
       const note = await ctx.modelRouter.verifyPostActionScreen(ctx.aiConfig, output.screenshotDataUrl, label, signal);
       if (note) output.text += `\n视觉模型观察：${note}`;
     }
@@ -257,6 +259,13 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
     if (blocks.length > 1) throw new VisualBlocked(`发现多个「${label}」，请缩小范围。`);
   }
 
+  function requireUnambiguousLocation(location: ScreenLocation, observation: VisualObservation) {
+    if (location.ambiguous) {
+      state.observation = undefined;
+      throw new TakeoverRequired({ kind: 'ambiguous_target', surface: 'desktop', appName: observation.front.appName });
+    }
+  }
+
   async function keyboard(input: Record<string, unknown>, kind: string, observation: VisualObservation, focus?: ObservedDesktopContext) {
     if (kind === 'press_hotkey' && (typeof input.hotkey !== 'string' || !input.hotkey.trim())) {
       throw new VisualBlocked('请指定要按下的快捷键。');
@@ -285,7 +294,8 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
       const blocks = action === 'ocr_extract' ? observation.shot.ocrBlocks ?? [] : [];
       const transcript = blocks.slice(0, 80).map((b) => `"${b.text}" (${b.x}, ${b.y})`).join('\n');
       const label = action === 'ocr_extract' ? `端侧 OCR 识别到 ${blocks.length} 处文字。` : '当前桌面画面。';
-      return describeForTextModel(reply(observation, label, 'observed', undefined, transcript), label);
+      const result = reply(observation, label, 'observed', undefined, transcript);
+      return blocks.length ? result : describeForTextModel(result, label);
     }
 
     let observation = latest;
@@ -306,6 +316,7 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
         at = targetPoint({ markId: matches[0].id }, observation, true).target;
       } else {
         const loc = await ctx.modelRouter.locateTargetOnScreen(ctx.aiConfig, observation.som.annotatedDataUrl, target, signal, true);
+        requireUnambiguousLocation(loc, observation);
         if (!loc.found) return { ...reply(observation, `未找到「${target}」。`, 'observed'), outcome: 'blocked' };
         if (loc.markId !== undefined) {
           at = targetPoint({ markId: loc.markId }, observation, true).target;
@@ -314,6 +325,7 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
           await verifyWindow(observation);
           const crop = driver.cropScreen(observation.shot, coarse.x, coarse.y, 380, 280);
           const precise = await ctx.modelRouter.locateTargetOnScreen(ctx.aiConfig, crop.dataUrl, target, signal, false);
+          requireUnambiguousLocation(precise, observation);
           if (!precise.found || precise.needsZoom || (precise.confidence !== undefined && precise.confidence < 0.82)) {
             throw new VisualBlocked(`局部画面无法确认「${target}」的位置。请重新观察界面。`);
           }
@@ -335,7 +347,10 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
         const current = await verifyPoints(observation, [center]);
         const crop = driver.cropScreen(current, center.x, center.y, 440, 320);
         const loc = await ctx.modelRouter.locateTargetOnScreen(ctx.aiConfig, crop.dataUrl, target, signal, false);
-        if (!loc.found) throw new VisualBlocked(`局部画面未找到「${target}」。`);
+        requireUnambiguousLocation(loc, observation);
+        if (!loc.found || loc.needsZoom || (loc.confidence !== undefined && loc.confidence < 0.82)) {
+          throw new VisualBlocked(`局部画面无法确认「${target}」的位置。`);
+        }
         at = point(loc.u, loc.v, crop.regionLogical, 'normalized_1000');
         ({ key: clickKey, before } = await click({ ...observation, shot: current }, at, 'left', target, String(args.modifiers || '')));
         label = `已点击局部画面中的「${target}」。`;

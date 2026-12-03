@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
 AgentSession,
 AppSettings,
 AppSkillDefinition,
+BackgroundTask,
 ChatMessage,
 ClipboardHistoryItem,
 ControlledBrowserState,
@@ -168,6 +169,12 @@ interface ComposerDraft {
 
 const emptyDraft: ComposerDraft = { prompt: '', attachments: [], images: [], mode: 'auto', error: '' };
 
+interface SubmittedTurn {
+  prompt: string;
+  attachments: string[];
+  executionId?: string;
+}
+
 export function useWorkbenchState() {
 
   const desktopAvailable = Boolean(window.pilotAPI);
@@ -181,7 +188,11 @@ export function useWorkbenchState() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [builtinSkills, setBuiltinSkills] = useState<AppSkillDefinition[]>([]);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
-  const [currentSessionId, setCurrentSessionId] = useState<string>('');
+  const [currentSessionId, selectSession] = useState('');
+  const [blankDraftId, setBlankDraftId] = useState('draft-0');
+  const selectionRevision = useRef(0);
+  const [submittedTurns, setSubmittedTurns] = useState<Record<string, SubmittedTurn>>({});
+  const [backgroundTasks, setBackgroundTasks] = useState<BackgroundTask[]>([]);
   const [presence, setPresence] = useState<PetPresenceState>({ phase: 'idle', statusText: '' });
   const [permissions, setPermissions] = useState<SystemPermissions>({
     platform: 'darwin',
@@ -190,7 +201,8 @@ export function useWorkbenchState() {
   });
 
   const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
-  const draft = drafts[currentSessionId] ?? emptyDraft;
+  const draftId = currentSessionId || blankDraftId;
+  const draft = drafts[draftId] ?? emptyDraft;
   const { prompt: promptInput, attachments, images: pastedImages, mode: execMode, error: composerError } = draft;
   const composerInput = useRef<HTMLTextAreaElement>(null);
   const [commandIndex, setCommandIndex] = useState(0);
@@ -198,29 +210,57 @@ export function useWorkbenchState() {
   const availableSkills = [...builtinSkills, ...(settings?.customSkills ?? [])];
   const commandOptions = commandsDismissed ? [] : commandChoices(promptInput, availableSkills, permissions.platform === 'darwin');
   const selectedSkill = availableSkills.find((item) => item.id === draft.skillId);
-  const submitting = useRef(false);
+  const submitting = useRef('');
   const voiceSession = useRef('');
   const updateDraft = (
     change: Partial<ComposerDraft> | ((value: ComposerDraft) => Partial<ComposerDraft>),
-    sessionId = currentSessionId
+    id = draftId
   ) => {
     setDrafts((all) => {
-      const current = all[sessionId] ?? emptyDraft;
-      return { ...all, [sessionId]: { ...current, ...(typeof change === 'function' ? change(current) : change) } };
+      const current = all[id] ?? emptyDraft;
+      return { ...all, [id]: { ...current, ...(typeof change === 'function' ? change(current) : change) } };
     });
   };
   const [browserState, setBrowserState] = useState<ControlledBrowserState>();
   const [researchSelection, setResearchSelection] = useState<ResearchSelection>({ reviewPlan: false, includeKnowledge: false, tabIds: [] });
   const [researchPlan, setResearchPlan] = useState<{ question: string; queries: string }>();
+  const setCurrentSessionId = useCallback((id: string) => {
+    selectionRevision.current++;
+    selectSession(id);
+    setResearchPlan(undefined);
+    setCommandIndex(0);
+    setCommandsDismissed(false);
+  }, []);
+
+  const handleNewSession = useCallback(() => {
+    if (!desktopAvailable) return;
+    if (!currentSessionId && submitting.current === draftId) {
+      setBlankDraftId(`draft-${selectionRevision.current + 1}`);
+    }
+    setCurrentSessionId('');
+    setActiveNav('tasks');
+    requestAnimationFrame(() => composerInput.current?.focus());
+  }, [currentSessionId, desktopAvailable, draftId, setCurrentSessionId]);
+
+  useEffect(() => {
+    if (!desktopAvailable) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey ||
+        (!event.metaKey && !event.ctrlKey) || event.key.toLowerCase() !== 'n') return;
+      event.preventDefault();
+      handleNewSession();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [desktopAvailable, handleNewSession]);
+
   const [pastingImages, setPastingImages] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [connectionError, setConnectionError] = useState('');
   const [checkingModel, setCheckingModel] = useState(false);
-  const [turnNow, setTurnNow] = useState(Date.now);
   const [replayingSkill, setReplayingSkill] = useState('');
   const [macroParameters, setMacroParameters] = useState<{ id: string; values: Record<string, string> }>();
   const [macroFeedback, setMacroFeedback] = useState<{ id: string; text: string } | null>(null);
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [detectedModels, setDetectedModels] = useState<string[]>([]);
   const [saveBanner, setSaveBanner] = useState('');
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
@@ -298,7 +338,6 @@ export function useWorkbenchState() {
     spriteScale: 2.75
   });
 
-  const chatEndRef = useRef<HTMLDivElement | null>(null);
   const voiceRecRef = useRef<WavVoiceRecorder | null>(null);
 
   // Local RAG Knowledge Base state
@@ -412,7 +451,7 @@ export function useWorkbenchState() {
       if (Array.isArray(init.builtinSkills)) setBuiltinSkills(init.builtinSkills);
       if (Array.isArray(init.sessions)) {
         setSessions(init.sessions);
-        setCurrentSessionId((current) => current || init.sessions[0]?.id || '');
+        if (selectionRevision.current === 0) selectSession(init.sessions[0]?.id || '');
       }
       if (init.permissions) setPermissions(init.permissions);
       if (Array.isArray(init.displays)) setDisplays(init.displays);
@@ -438,8 +477,23 @@ export function useWorkbenchState() {
         }
         return [updated, ...prev];
       });
-      setCurrentSessionId((cur) => cur || updated.id);
+      setSubmittedTurns((all) => {
+        const turn = all[updated.id];
+        if (!turn?.executionId || !updated.messages.some((message) => message.executionId === turn.executionId)) return all;
+        const next = { ...all };
+        delete next[updated.id];
+        return next;
+      });
     });
+
+    let tasksChanged = false;
+    const unsubTasks = window.pilotAPI?.onBackgroundTasks?.((tasks: BackgroundTask[]) => {
+      tasksChanged = true;
+      setBackgroundTasks(tasks);
+    });
+    void window.pilotAPI?.backgroundTasks?.().then((tasks: BackgroundTask[]) => {
+      if (!tasksChanged) setBackgroundTasks(tasks);
+    }).catch(() => {});
 
     const unsubSettings = window.pilotAPI?.onSettingsUpdate((next: AppSettings) => {
       setSettings(next);
@@ -483,6 +537,7 @@ export function useWorkbenchState() {
       void realtimeVadRef.current?.stop();
       unsubPresence?.();
       unsubSession?.();
+      unsubTasks?.();
       unsubSettings?.();
       unsubPlugins?.();
       unsubKb?.();
@@ -493,7 +548,7 @@ export function useWorkbenchState() {
       unsubParallel?.();
       unsubRealtime?.();
     };
-  }, []);
+  }, [setCurrentSessionId]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = settings?.workbenchTheme ?? 'light';
@@ -508,9 +563,6 @@ export function useWorkbenchState() {
   }, [activeNav]);
 
   const currentSession = sessions.find((s) => s.id === currentSessionId) || null;
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [currentSession?.messages.length, currentSession?.messages.at(-1)?.content]);
 
   useEffect(() => {
     if (activeNav !== 'pet_studio') return;
@@ -578,7 +630,7 @@ export function useWorkbenchState() {
     }
 
     try {
-      voiceSession.current = currentSessionId;
+      voiceSession.current = draftId;
       await rec.start();
       setIsRecordingVoice(true);
       flashBanner('🎙️ 正在录音，说完再次点击「聆听中…」即可离线转写');
@@ -587,8 +639,9 @@ export function useWorkbenchState() {
     }
   };
 
-  const useSession = (session: AgentSession) => {
+  const useSession = (session: AgentSession, revision = selectionRevision.current) => {
     setSessions((all) => [session, ...all.filter((item) => item.id !== session.id)]);
+    if (revision !== selectionRevision.current) return;
     setCurrentSessionId(session.id);
     setActiveNav('tasks');
   };
@@ -608,25 +661,27 @@ export function useWorkbenchState() {
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
     if (!text) return;
-    if (turnRunning && execMode !== 'background' && execMode !== 'deep_research' && !/^\/research\s/i.test(text)) return;
-    submitting.current = true;
+    if (turnRunning && execMode !== 'background' && execMode !== 'deep_research' && !/^\/(?:new|research)(?:\s|$)/i.test(text)) return;
+    const revision = selectionRevision.current;
+    submitting.current = draftId;
     updateDraft({ error: '' });
     try {
       let activeMode = approvedQueries ? 'deep_research' : execMode;
-      const slash = text.match(/^\/(goal|skill|research|new|compact|brief)(?:\s+([\s\S]+))?$/i);
+      const slash = text.match(/^\/(goal|skill|research|new|compact|brief|image|search)(?:\s+([\s\S]+))?$/i);
       if (slash) {
         const action = slash[1].toLowerCase();
         const value = slash[2]?.trim() ?? '';
         if (action === 'goal') {
           if (!value) throw new Error('在 /goal 后输入会话要达到的目标。');
-          useSession(await window.pilotAPI.setSessionGoal({ sessionId: currentSessionId || undefined, goal: value }));
+          useSession(await window.pilotAPI.setSessionGoal({ sessionId: currentSessionId || undefined, goal: value }), revision);
           updateDraft({ prompt: '' });
           return;
         }
         if (action === 'skill') throw new Error('在 /skill 后搜索技能，选择后再输入任务。');
         if (action === 'new') {
-          await handleNewSession();
           updateDraft({ prompt: '' });
+          submitting.current = '';
+          handleNewSession();
           return;
         }
         if (action === 'compact') {
@@ -637,14 +692,21 @@ export function useWorkbenchState() {
         if (action === 'brief') {
           const result = await window.pilotAPI.runMorningBrief();
           if (!result.ok) throw new Error(result.error);
-          useSession(result.session);
+          useSession(result.session, revision);
           updateDraft({ prompt: '' });
           return;
         }
-        if (!value) throw new Error('在 /research 后输入想研究的问题。');
-        activeMode = 'deep_research';
-        text = value;
+        if (action === 'image' || action === 'search') {
+          if (!value) throw new Error(action === 'image' ? '在 /image 后输入画面描述。' : '在 /search 后输入搜索词。');
+          if (files.length) throw new Error('请移除附件后再执行这条命令。');
+          activeMode = 'auto';
+        } else {
+          if (!value) throw new Error('在 /research 后输入想研究的问题。');
+          activeMode = 'deep_research';
+          text = value;
+        }
       }
+      if (activeMode === 'chat' && selectedSkill) throw new Error('请切换到自动模式后使用所选技能。');
       if (activeMode === 'deep_research' && files.length) throw new Error('请先将研究资料挂载到本地知识库，再选择「联合本地知识库」。');
       const research = activeMode === 'deep_research' ? {
         includeKnowledge: researchSelection.includeKnowledge, tabIds: researchSelection.tabIds, approvedQueries
@@ -652,28 +714,53 @@ export function useWorkbenchState() {
       if (research && researchSelection.reviewPlan && !approvedQueries) {
         const result = await window.pilotAPI.planResearch(text);
         if (!result.ok) throw new Error(result.error);
-        setResearchPlan({ question: text, queries: result.queries.join('\n') });
+        if (selectionRevision.current === revision) setResearchPlan({ question: text, queries: result.queries.join('\n') });
         return;
       }
+      setSubmittedTurns((all) => ({ ...all, [draftId]: { prompt: text, attachments: files } }));
       const result = await window.pilotAPI.sendAgentPrompt({
         sessionId: currentSessionId || undefined, prompt: text, attachments: files, mode: activeMode,
         skillId: selectedSkill?.id, browserProfile: browserState?.profile, research
       });
       if (!result.ok) throw new Error(result.error);
-      if (approvedQueries) setResearchPlan(undefined);
+      const stillSelected = selectionRevision.current === revision;
+      const destination = result.sessionId as string | undefined;
+      const handoff = stillSelected && !!destination && destination !== currentSessionId;
+      if (approvedQueries && stillSelected) setResearchPlan(undefined);
       if (!overridePrompt || approvedQueries) {
-        updateDraft((current) => ({
-          prompt: current.prompt === draft.prompt ? '' : current.prompt,
-          skillId: undefined,
-          attachments: current.attachments.filter((file) => !draft.attachments.includes(file)),
-          images: current.images.filter((image) => !draft.images.includes(image))
-        }));
+        setDrafts((all) => {
+          const current = all[draftId] ?? emptyDraft;
+          const next = {
+            ...current,
+            prompt: current.prompt === draft.prompt ? '' : current.prompt,
+            skillId: current.skillId === draft.skillId ? undefined : current.skillId,
+            attachments: current.attachments.filter((file) => !draft.attachments.includes(file)),
+            images: current.images.filter((image) => !draft.images.includes(image))
+          };
+          if (!currentSessionId && handoff) {
+            return { ...all, [draftId]: emptyDraft, [destination]: next };
+          }
+          return { ...all, [draftId]: next };
+        });
       }
-      if (result.sessionId && result.sessionId !== currentSessionId) setCurrentSessionId(result.sessionId);
+      setSubmittedTurns((all) => {
+        const next = { ...all };
+        delete next[draftId];
+        if (destination && result.executionId) {
+          next[destination] = { prompt: text, attachments: files, executionId: result.executionId };
+        }
+        return next;
+      });
+      if (handoff) setCurrentSessionId(destination);
     } catch (error) {
+      setSubmittedTurns((all) => {
+        const next = { ...all };
+        delete next[draftId];
+        return next;
+      });
       updateDraft({ error: (error as Error).message });
     } finally {
-      submitting.current = false;
+      submitting.current = '';
     }
   };
 
@@ -696,7 +783,7 @@ export function useWorkbenchState() {
     setCommandIndex(0);
     setCommandsDismissed(false);
     if (item.skill) {
-      updateDraft({ prompt: '', skillId: item.id, error: '' });
+      updateDraft({ prompt: '', skillId: item.id, mode: execMode === 'chat' ? 'auto' : execMode, error: '' });
     } else if (item.insert.endsWith(' ')) {
       updateDraft({ prompt: item.insert, error: '' });
     } else {
@@ -706,25 +793,13 @@ export function useWorkbenchState() {
     requestAnimationFrame(() => composerInput.current?.setSelectionRange(composerInput.current.value.length, composerInput.current.value.length));
   };
 
-  const handleNewSession = async () => {
-    if (!desktopAvailable) return;
-    try {
-      const created: AgentSession = await window.pilotAPI.createSession('新助手任务');
-      setSessions((prev) => [created, ...prev]);
-      setCurrentSessionId(created.id);
-      setActiveNav('tasks');
-    } catch (error) {
-      flashBanner((error as Error).message);
-    }
-  };
-
   const restorePrompt = (message: ChatMessage) => {
     if (promptInput.trim() || attachments.length || pastedImages.length) {
       updateDraft({ error: '当前输入框已有草稿，请先处理草稿，再恢复这条指令。' });
       return;
     }
     updateDraft({ prompt: message.content, attachments: message.attachments ?? [], mode: message.executionMode ?? execMode, error: '' });
-    document.querySelector<HTMLTextAreaElement>('.composer-textarea')?.focus();
+    composerInput.current?.focus();
   };
 
   const flashBanner = (msg: string) => {
@@ -745,17 +820,32 @@ export function useWorkbenchState() {
   };
 
   const builtinChars = window.PetCatalog ? Object.values(window.PetCatalog.BUILTIN_CHARACTERS) : [];
-  useEffect(() => {
-    if (!isBusy) return;
-    setTurnNow(Date.now());
-    const timer = window.setInterval(() => setTurnNow(Date.now()), 200);
-    return () => window.clearInterval(timer);
-  }, [isBusy]);
-
-  const turnRunning = isBusy && Boolean(currentSession && presence.sessionId === currentSession.id);
+  const scheduledTurn = backgroundTasks.find((task) => task.sessionId === currentSessionId &&
+    (task.status === 'queued' || task.status === 'running'));
   const runningElsewhere = isBusy && presence.sessionId && presence.sessionId !== currentSessionId;
-  const latestTurn = currentSession?.messages.at(-1);
-  const activePlan = currentSession?.plan || (turnRunning ? presence.plan : undefined) || [];
+  const lastMessage = currentSession?.messages.at(-1);
+  const latestTurn = lastMessage?.role === 'assistant' ? lastMessage : undefined;
+  const pendingEntry = submittedTurns[draftId];
+  const pendingTurn = pendingEntry && (!pendingEntry.executionId || (
+    !currentSession?.messages.some((message) => message.executionId === pendingEntry.executionId) &&
+    !backgroundTasks.some((task) => task.id === pendingEntry.executionId &&
+      ['cancelled', 'completed', 'failed', 'waiting'].includes(task.status))
+  )) ? pendingEntry : undefined;
+  const turnRunning = latestTurn?.runStatus === 'running' || Boolean(scheduledTurn || pendingTurn);
+  const activePlan = presence.sessionId === currentSessionId ? presence.plan || currentSession?.plan || [] : currentSession?.plan || [];
+  const stopExecutionId = scheduledTurn?.id || pendingTurn?.executionId || (latestTurn?.runStatus === 'running' ? latestTurn.executionId : undefined);
+  const directTurn = isBusy && presence.sessionId === currentSessionId && latestTurn?.runStatus === 'running' ? latestTurn.id : undefined;
+  const stopTurnId = stopExecutionId || directTurn;
+  const stopTurn = stopTurnId ? async () => {
+    try {
+      if (stopExecutionId) await window.pilotAPI.cancelBackgroundTask(stopExecutionId);
+      else if (!await window.pilotAPI.stopAgentRun(currentSessionId)) return false;
+      return true;
+    } catch (error) {
+      flashBanner((error as Error).message);
+      return false;
+    }
+  } : undefined;
   const activeMcpToolCount = pluginState.mcpStatuses
     .filter((s) => s.status === 'connected')
     .reduce((acc, s) => acc + (s.tools?.length || 0), 0);
@@ -777,30 +867,33 @@ export function useWorkbenchState() {
     <div className="toolbar-navigation" role="group" aria-label="工作台操作">
       <ToolbarButton icon="sidebar" label={sidebarOpen ? '收起侧栏' : '展开侧栏'}
         controls="workbench-sidebar" expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)} />
-      <ToolbarButton icon="compose" label="新建会话" disabled={!desktopAvailable} onClick={handleNewSession} />
+      {!sidebarOpen && <button type="button" className="new-chat-button" disabled={!desktopAvailable}
+        aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+N' : 'Control+N'} onClick={handleNewSession}>
+        <WorkbenchIcon name="compose" /><span>新聊天</span>
+      </button>}
     </div>
   );
   return {
     activeArtifact, activeNav, activePlan, attachments, browserState, builtinChars, builtinSkills,
-    chatEndRef, checkingModel, chooseCommand, clipboardHistory, commandIndex, commandOptions,
+    checkingModel, chooseCommand, clipboardHistory, commandIndex, commandOptions,
     compactConversation, compacting, composerError, composerInput, connectionError, currentSession,
     currentSessionId, demoHint, demoNoteInput, demoState, desktopAvailable, detectedModels, displays,
-    diyCanvasRef, diyDraft, execMode, expandedTools, exportReply, flashBanner, handleSend,
+    diyCanvasRef, diyDraft, execMode, exportReply, flashBanner, handleNewSession, handleSend,
     inspectorTab, isBusy, isRecordingVoice, isSyncingMcp, isUserVoicing, kbHits, kbQuery, kbStatus,
     latestTurn, localPluginDraft, macroFeedback, macroParameters, mcpJsonDraft, micLevel,
-    newMcpDraft, newSkillDraft, parallelBoard, parallelGoalSeed, pastedImages, pastingImages,
+    newMcpDraft, newSkillDraft, parallelBoard, parallelGoalSeed, pastedImages, pastingImages, pendingTurn,
     permissions, pluginState, presence, promptInput, realtimeState, realtimeVadRef, replaySkill,
     replayingSkill, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner,
-    selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
+    scheduledTurn, selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
     setCommandIndex, setCommandsDismissed, setConnectionError, setCurrentSessionId, setDemoHint,
-    setDemoNoteInput, setDemoState, setDetectedModels, setDiyDraft, setExpandedTools,
+    setDemoNoteInput, setDemoState, setDetectedModels, setDiyDraft,
     setInspectorTab, setIsSyncingMcp, setKbHits, setKbQuery, setKbStatus, setLocalPluginDraft,
     setMacroParameters, setMcpJsonDraft, setNewMcpDraft, setNewSkillDraft, setParallelBoard,
     setParallelGoalSeed, setPastingImages, setPermissions, setPluginState, setResearchPlan,
     setResearchSelection, setSessions, setSettings, setShowInspector, setShowJsonImport,
     setSpriteDraft, setUpdateFeedInput, setUpdaterState, settings, showInspector, showJsonImport,
-    sidebarOpen, spriteDraft, tierLabelMap, toggleRealtimeCompanion, toggleVoiceInput,
-    toolbarNavigation, totalPluginTools, turnNow, turnRunning, updateDraft, updateFeedInput,
+    sidebarOpen, spriteDraft, stopTurn, stopTurnId, tierLabelMap, toggleRealtimeCompanion, toggleVoiceInput,
+    toolbarNavigation, totalPluginTools, turnRunning, updateDraft, updateFeedInput,
     updaterState, useSession, vadCallbacksRef, workspaceName, workspacePath,
   };
 }

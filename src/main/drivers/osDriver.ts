@@ -669,12 +669,7 @@ export class OSDriver {
       const tmpOcrFile = path.join(os.tmpdir(), `pilot_ocr_${process.pid}_${Date.now()}.jpg`);
       try {
         await fs.promises.writeFile(tmpOcrFile, Buffer.from(base64Jpeg, 'base64'));
-        const ocrRaw = await this.runNative(
-          ['ocr-file', tmpOcrFile, String(bounds.x), String(bounds.y), String(bounds.width), String(bounds.height)],
-          4500
-        );
-        const ocrParsed = JSON.parse(ocrRaw);
-        if (Array.isArray(ocrParsed?.ocr)) ocrBlocks = ocrParsed.ocr;
+        ocrBlocks = await this.ocrImageFile(tmpOcrFile, bounds);
       } catch {} finally {
         fs.promises.unlink(tmpOcrFile).catch(() => {});
       }
@@ -690,6 +685,19 @@ export class OSDriver {
       ocrBlocks,
       zeroFlicker: false
     };
+  }
+
+  private async ocrImageFile(file: string, bounds: { x: number; y: number; width: number; height: number }): Promise<OcrTextBlock[]> {
+    const data = JSON.parse(await this.runNative(
+      ['ocr-file', file, String(bounds.x), String(bounds.y), String(bounds.width), String(bounds.height)], 4500
+    )) as { ocr?: OcrTextBlock[] };
+    return Array.isArray(data.ocr) ? data.ocr : [];
+  }
+
+  async recognizeImageText(file: string): Promise<string> {
+    if (process.platform !== 'darwin') return '';
+    const blocks = await this.ocrImageFile(file, { x: 0, y: 0, width: 1000, height: 1000 }).catch(() => []);
+    return blocks.map((entry) => entry.text).join('\n').slice(0, 12_000);
   }
 
   private async captureMacScreen(displayId: number, bounds: CapturedScreen['displayBounds'], width: number, withOcr: boolean) {

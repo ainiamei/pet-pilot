@@ -10,7 +10,7 @@ export type AgentPhase =
   | 'completed'
   | 'error';
 
-export type ExecutionMode = 'auto' | 'safe_code' | 'computer_use' | 'deep_research' | 'background';
+export type ExecutionMode = 'auto' | 'chat' | 'safe_code' | 'computer_use' | 'deep_research' | 'background';
 
 export interface PlanStep {
   title: string;
@@ -89,11 +89,16 @@ export interface FileDiffRecord {
   afterSnippet: string;
 }
 
+export type HarnessVerification = 'readback' | 'artifact' | 'receipt';
+export type HarnessFailure = 'observation_required' | 'readback_failed' | 'duplicate_risk';
+
 export interface ToolCallEntry {
   id: string;
   name: string;
   args: Record<string, unknown>;
   status: 'running' | 'awaiting_approval' | 'done' | 'error';
+  verification?: HarnessVerification;
+  harnessFailure?: HarnessFailure;
   result?: string;
   durationMs?: number;
   screenshotDataUrl?: string;
@@ -188,9 +193,11 @@ export interface ChatMessage {
   createdAt: number;
   attachments?: string[];
   attachmentDescription?: string;
+  bundledInference?: boolean;
   sourceContext?: string;
   usage?: TokenUsage;
   durationMs?: number;
+  firstTokenMs?: number;
   failed?: boolean;
   retryable?: boolean;
   runStatus?: 'running' | 'answered' | 'awaiting_user' | 'completed' | 'needs_verification' | 'partially_completed' | 'failed' | 'stopped';
@@ -198,7 +205,9 @@ export interface ChatMessage {
   executionId?: string;
   assistedExecution?: boolean;
   wrongAction?: boolean;
+  wrongActionToolId?: string;
   regressionCase?: RegressionCase;
+  harnessBrowserProfile?: BrowserProfile;
   executionMode?: ExecutionMode;
   artifacts?: string[];
   toolCalls?: ToolCallEntry[];
@@ -210,6 +219,11 @@ export interface RegressionCase {
   family: 'browser' | 'desktop' | 'office' | 'research' | 'task';
   check: 'target' | 'submission' | 'artifact' | 'readback' | 'resume';
   browserCases: number[];
+  evidence?: {
+    reason: HarnessFailure | 'reported_wrong_action' | 'action_failed' | 'verification_missing' | 'verified_result';
+    recovery: 'none' | 'reobserve' | 'verified_retry' | 'resumed';
+    verification: 'none' | 'inferred' | HarnessVerification;
+  };
 }
 
 export interface TokenUsage {
@@ -273,6 +287,7 @@ export interface TaskCheckpoint {
   nextStep?: string;
   takeoverGate?: TakeoverGate;
   olderUnverifiedActions?: boolean;
+  operationIds?: string[];
   recentActions: Array<{
     tool: string;
     action?: string;
@@ -282,7 +297,7 @@ export interface TaskCheckpoint {
 }
 
 export interface TakeoverGate {
-  kind: 'login' | 'verification' | 'visible_blocker';
+  kind: 'login' | 'verification' | 'visible_blocker' | 'ambiguous_target';
   surface: 'browser' | 'desktop';
   url?: string;
   tabId?: string;
@@ -376,6 +391,10 @@ export interface ScheduledAutomation {
 }
 
 export interface AIModelConfig {
+  modelMode?: 'auto' | 'bundled' | 'configured';
+  harnessLearningEnabled?: boolean;
+  localTextModelPath?: string;
+  localImageModelPath?: string;
   provider: 'openai' | 'ollama';
   baseUrl: string;
   apiKey: string;

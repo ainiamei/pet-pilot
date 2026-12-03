@@ -17,10 +17,10 @@ const SessionInspector = React.lazy(() => import('./components/SessionInspector'
 export const WorkbenchApp: React.FC = () => {
   const model = useWorkbenchState();
   const {
-    activeNav, currentSessionId, desktopAvailable, displays, flashBanner, isBusy, isUserVoicing,
+    activeNav, currentSessionId, desktopAvailable, displays, flashBanner, handleNewSession, isBusy, isUserVoicing,
     micLevel, parallelBoard, parallelGoalSeed, realtimeState, realtimeVadRef, saveBanner, sessions,
     setActiveNav, setCurrentSessionId, setParallelBoard, setParallelGoalSeed, setSessions,
-    setSettings, settings, showInspector, sidebarOpen, toggleRealtimeCompanion, toolbarNavigation,
+    permissions, setSettings, settings, showInspector, sidebarOpen, toggleRealtimeCompanion, toolbarNavigation,
     totalPluginTools, vadCallbacksRef, workspaceName, workspacePath,
   } = model;
 
@@ -32,6 +32,14 @@ export const WorkbenchApp: React.FC = () => {
           <span className="wb-brand-title">PetPilot</span>
           <span className={`presence-dot ${isBusy ? 'busy' : ''}`} title={isBusy ? '正在运行' : '空闲'} />
         </div>
+
+        <button type="button" className="new-chat-button sidebar-new-chat" aria-label="新聊天" title="新聊天"
+          aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+N' : 'Control+N'}
+          disabled={!desktopAvailable} onClick={handleNewSession}>
+          <WorkbenchIcon name="compose" />
+          <span>新聊天</span>
+          <kbd aria-hidden="true">{permissions.platform === 'darwin' ? '⌘ N' : 'Ctrl N'}</kbd>
+        </button>
 
         <nav className="nav-tabs" aria-label="工作台导航">
           {navigation.filter(({ id }) => id !== 'settings').map(({ id, label }) => (
@@ -70,7 +78,7 @@ export const WorkbenchApp: React.FC = () => {
                 onClick={async () => {
                   if (!await window.pilotAPI.deleteSession(sess.id)) return;
                   setSessions((prev) => prev.filter((item) => item.id !== sess.id));
-                  if (currentSessionId === sess.id) setCurrentSessionId('');
+                  if (currentSessionId === sess.id) handleNewSession();
                 }}>
                 <WorkbenchIcon name="close" />
               </button>

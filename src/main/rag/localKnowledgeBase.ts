@@ -5,6 +5,8 @@ import * as path from 'path';
 import { promisify } from 'util';
 import * as zlib from 'zlib';
 import { randomUUID } from 'node:crypto';
+import { allowBundledFallback, useBundledText } from '../models/offlineModels';
+import { providerUnavailable } from '../agent/modelAvailability';
 import { compatibleModelEndpoint, modelBaseUrl, modelFetch } from '../agent/modelTransport';
 import {
   AIModelConfig,
@@ -242,7 +244,7 @@ export class LocalKnowledgeBase {
     this.onStatusChange?.(this.getStatus());
   }
 
-  private async extractDocumentText(filePath: string): Promise<string> {
+  async extractDocumentText(filePath: string): Promise<string> {
     const ext = path.extname(filePath).toLowerCase();
     try {
       if (TEXT_EXTS.has(ext)) {
@@ -491,7 +493,8 @@ export class LocalKnowledgeBase {
     texts: string[],
     aiConfig?: AIModelConfig
   ): Promise<number[][] | null> {
-    if (!aiConfig || texts.length === 0) return null;
+    if (!aiConfig || texts.length === 0 || useBundledText(aiConfig) ||
+        (allowBundledFallback(aiConfig) && providerUnavailable(aiConfig))) return null;
     try {
       if (aiConfig.provider === 'ollama') {
         const base = modelBaseUrl(aiConfig);

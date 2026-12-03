@@ -343,7 +343,7 @@ export class DemoRecorder {
     }
 
     try {
-      if (aiConfig.provider === 'openai' && !aiConfig.apiKey.trim()) throw new Error('No model configured');
+      if (aiConfig.provider === 'openai' && !aiConfig.apiKey.trim() && !modelRouter.usesBundledText(aiConfig)) throw new Error('No model configured');
       const prompt = [
         `你是一名桌面自动化 RPA 与 Computer Use 技能提炼专家。`,
         `用户刚刚在电脑上亲手操作演示了一遍软件流程，以下是底层无障碍树捕获到的真实操作轨迹：`,

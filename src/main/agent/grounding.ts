@@ -2,6 +2,7 @@ import type { AIModelConfig } from '../../shared/types';
 
 export interface ScreenLocation {
   found: boolean;
+  ambiguous?: boolean;
   markId?: number;
   u: number;
   v: number;

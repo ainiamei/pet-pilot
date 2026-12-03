@@ -5,6 +5,7 @@ const { promisify } = require('node:util');
 const { Arch, Platform, build } = require('electron-builder');
 const { notarize } = require('@electron/notarize');
 const { verifyMacDmg, verifyDeveloperIdentity, sha256 } = require('./verify-mac-dmg.cjs');
+const { offlineMacBinaries, offlineResources } = require('./offline-assets.cjs');
 const { version } = require('../package.json');
 
 const run = promisify(execFile);
@@ -53,9 +54,17 @@ function runNpm(script) {
 
 async function pack() {
   if (process.platform !== 'darwin') throw new Error('macOS 打包需要在 macOS 上运行。');
-  const local = process.argv[2] !== '--notarized';
+  const local = !process.argv.includes('--notarized');
+  const dirOnly = process.argv.includes('--dir');
+  if (dirOnly && !local) throw new Error('--dir 适用于本地 .app 构建。');
+  const resource = await offlineResources('darwin-arm64');
+  const offlineOptions = {
+    extraResources: [{ ...resource, filter: [...resource.filter, '!models/**/*'] }],
+    minimumSystemVersion: '26.0'
+  };
   const credentials = local ? undefined : await verifyReleasePrerequisites();
-  const releaseDir = path.join(root, 'release', local ? 'macos-arm64' : 'macos-arm64-notarized');
+  const releaseRoot = process.env.PETPILOT_RELEASE_ROOT ? path.resolve(process.env.PETPILOT_RELEASE_ROOT) : path.join(root, 'release');
+  const releaseDir = path.join(releaseRoot, local ? 'macos-arm64' : 'macos-arm64-notarized') + '-offline' + (dirOnly ? '-app' : '');
   const output = path.join(releaseDir, version);
   await fs.mkdir(releaseDir, { recursive: true });
   const staging = await fs.mkdtemp(path.join(releaseDir, '.building-'));
@@ -65,19 +74,41 @@ async function pack() {
 
     const files = await build({
       projectDir: root,
-      targets: Platform.MAC.createTarget(local ? ['dmg'] : ['dmg', 'zip'], Arch.arm64),
+      targets: Platform.MAC.createTarget(dirOnly ? ['dir'] : local ? ['dmg'] : ['dmg', 'zip'], Arch.arm64),
       publish: 'never',
       config: {
         extends: path.join(root, 'electron-builder.yml'),
         directories: { output: staging },
         forceCodeSigning: !local,
-        ...(local ? {
-          afterPack: require('./afterPack.cjs'),
-          mac: { identity: null, notarize: false },
-          dmg: { sign: false }
-        } : {})
+        artifactName: '${productName}-Offline-${os}-${arch}-${version}.${ext}',
+        mac: {
+          ...offlineOptions,
+          ...(local ? { identity: null, notarize: false } : {}),
+          ...(!local ? {
+            binaries: ['Contents/Resources/bin/mac-driver', ...await offlineMacBinaries(resource.from, 'Contents/Resources/offline')]
+          } : {})
+        },
+        afterPack: async (context) => {
+          const target = path.join(context.appOutDir, context.packager.appInfo.productFilename + '.app', 'Contents', 'Resources', 'offline', 'models');
+          await fs.mkdir(target, { recursive: true });
+          // Keep build inputs and the App independent while sharing APFS blocks when available.
+          const modelFiles = ['text.gguf', 'image.safetensors', 'vision.gguf', 'vision-projector.gguf'];
+          for (const file of modelFiles) {
+            await run('/bin/cp', ['-c', path.join(resource.from, 'models', file), path.join(target, file)]);
+          }
+          if (local) await require('./afterPack.cjs')(context);
+        },
+        ...(local ? { dmg: { sign: false } } : {})
       }
     });
+    if (dirOnly) {
+      const bundle = path.join('mac-arm64', 'PetPilot.app');
+      await fs.stat(path.join(staging, bundle));
+      await fs.rename(staging, output);
+      console.log('已验证本地 App 签名完整性。');
+      console.log(path.join(output, bundle));
+      return;
+    }
     const dmg = files.find((file) => file.endsWith('.dmg'));
     const zip = files.find((file) => file.endsWith('.zip'));
     if (!dmg || (!local && !zip)) throw new Error('打包未生成预期的 macOS 产物。');

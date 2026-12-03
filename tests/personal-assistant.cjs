@@ -25,6 +25,8 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { AppUpdaterManager } from './src/main/updater/autoUpdater'",
   "export { PersonalEvents } from './src/main/connectors/personalEvents'",
   "export { recordRegression } from './src/main/agent/regressionFeedback'",
+  "export { collectHarnessEvidence } from './src/main/agent/harnessEvidence'",
+  "export { learnHarness } from './src/main/agent/harnessLearning'",
   "export { isMorningBriefDue, formatMorningBrief, morningBriefActions } from './src/main/connectors/personalAgenda'",
   "export { cleanMailHtml, MailConnector } from './src/main/connectors/mailConnector'",
   "export { readIcsEvents, WinAgendaConnector } from './src/main/connectors/winAgenda'",
@@ -39,7 +41,7 @@ require('node:module').Module._initPaths();
 const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPrivateResearchSources, runDeepResearch, LocalKnowledgeBase,
   AgentOrchestrator, queryCodeSymbols,
   canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression,
-  AppStore, AppUpdaterManager, extractPathMemory, extractModelMemories, containsMemorySecret,
+  AppStore, AppUpdaterManager, collectHarnessEvidence, learnHarness, extractPathMemory, extractModelMemories, containsMemorySecret,
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
   MailConnector, readIcsEvents, WinAgendaConnector, inspectOfficeFile, CanvasStore, DemoRecorder, parameterizeMacro } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
@@ -789,7 +791,75 @@ async function testEventsAndFeedback() {
     { name: 'browser_control', args: { action: 'fill_ref', label: 'private field', pressEnter: true }, result: 'private response' }
   ] });
   assert.deepEqual(sample.browserCases, [4]);
+  assert.deepEqual(sample.evidence, { reason: 'reported_wrong_action', recovery: 'none', verification: 'none' });
   assert.ok(!JSON.stringify(sample).includes('private'));
+  const correction = recordRegression({ wrongAction: true, wrongActionToolId: 'wrong-step', runStatus: 'completed', toolCalls: [
+    { id: 'other-step', name: 'desktop_app_control', args: { action: 'inspect_tree' } },
+    { id: 'wrong-step', name: 'browser_control', args: { action: 'select_ref', option: 'private choice' } }
+  ] });
+  assert.deepEqual(correction.browserCases, [3]);
+  assert.equal(correction.family, 'browser');
+  assert.ok(!JSON.stringify(correction).includes('private'));
+}
+
+
+function testHarnessFeedback() {
+  const workspace = path.join(scratch, 'harness-workspace');
+  const prompt = '在报表设置页填写发送频率与内部备注，然后核对字段';
+  const privateText = 'fixture-private-value';
+  const fields = [{ label: '内部备注', value: privateText }];
+  const operations = [
+    { name: 'browser_fill_fields', args: { url: 'https://fixture.invalid/' + privateText, fields } },
+    { name: 'browser_control', args: { action: 'fill_fields', url: 'https://fixture.invalid/' + privateText, fields } }
+  ];
+  for (const operation of operations) {
+    const tool = { ...operation, id: 'fixture-step', status: 'done', result: '未证实的正文 ' + privateText };
+    const reply = { id: 'fixture-reply', role: 'assistant', content: privateText, runStatus: 'completed', toolCalls: [tool] };
+    const prior = { id: 'fixture-session', workspaceDir: workspace, messages: [
+      { id: 'fixture-user', role: 'user', content: prompt },
+      reply
+    ] };
+    const replay = { check: () => 'passed' };
+    const learn = (directory = workspace, question = prompt, messageId = 'new-user') =>
+      learnHarness([prior], directory, question, messageId, { replay, browserProfile: 'personal' });
+    const legacy = collectHarnessEvidence(reply);
+    assert.deepEqual([legacy?.action, legacy?.operation, legacy?.verification, legacy?.outcome],
+      ['browser_fields', 'fill_fields', 'inferred', 'unconfirmed']);
+    assert.ok(learn().hints.length, 'legacy batch history is recognized');
+    assert.equal(learn().observeFirst, false, 'legacy completion prose is not verification');
+    assert.ok(!JSON.stringify(legacy).includes(privateText));
+    assert.ok(!JSON.stringify(learn().hints).includes(privateText));
+
+    reply.wrongAction = true;
+    reply.wrongActionToolId = tool.id;
+    reply.regressionCase = recordRegression(reply);
+    assert.equal(reply.regressionCase.family, 'browser');
+    assert.equal(reply.regressionCase.check, 'readback');
+    assert.deepEqual(reply.regressionCase.browserCases, [8]);
+    assert.ok(!JSON.stringify(reply.regressionCase).includes(privateText));
+    assert.equal(learn().surfaces.has('browser'), true);
+    assert.equal(learn(path.dirname(workspace)).surfaces.has('browser'), false, 'feedback is workspace scoped');
+    assert.equal(learn(workspace, '创建季度预算文档').surfaces.has('browser'), false, 'feedback is task scoped');
+    assert.equal(learn(workspace, prompt, 'fixture-user').surfaces.has('browser'), false, 'current task cannot train itself');
+
+    reply.wrongAction = false;
+    assert.equal(learn().surfaces.has('browser'), false, 'revocation wins over a stale saved regression case');
+
+    const failed = { ...tool, status: 'error', harnessFailure: 'observation_required' };
+    const observed = { name: 'browser_control', args: { action: 'snapshot' }, status: 'done' };
+    const corrected = { ...tool, id: 'corrected', verification: 'readback' };
+    const recovered = { ...reply, wrongAction: false, toolCalls: [failed, observed, corrected] };
+    const verified = collectHarnessEvidence(recovered);
+    assert.deepEqual([verified?.outcome, verified?.reason, verified?.recovery, verified?.verification],
+      ['verified', 'observation_required', 'verified_retry', 'readback']);
+    assert.ok(!JSON.stringify(verified).includes(privateText));
+
+    const changedTarget = { ...corrected, args: { ...corrected.args, url: 'https://other-fixture.invalid/' } };
+    assert.equal(collectHarnessEvidence({ ...recovered, toolCalls: [failed, observed, changedTarget] })?.recovery,
+      'none', 'a successful operation on a different target does not prove a verified recovery');
+    assert.equal(collectHarnessEvidence({ ...recovered, runStatus: 'partially_completed' })?.outcome,
+      'unconfirmed', 'partial completion cannot promote a recovery');
+  }
 }
 
 app.whenReady().then(async () => {
@@ -799,7 +869,7 @@ app.whenReady().then(async () => {
       mailAndWindowsAgenda: testMailAndWindowsAgenda, appearance: testAppearance,
       grounderSettings: testGrounderSettings, updater: testUpdater,
       durableTasks: testDurableTasks, taskLanes: testTaskLanes, taskSessionRetention: testTaskSessionRetention,
-      eventsAndFeedback: testEventsAndFeedback, autoMemory: testAutoMemory, remoteCommandsAndVoice: testRemoteCommandsAndVoice,
+      eventsAndFeedback: testEventsAndFeedback, harnessFeedback: testHarnessFeedback, autoMemory: testAutoMemory, remoteCommandsAndVoice: testRemoteCommandsAndVoice,
       macroParametersAndCanvas: testMacroParametersAndCanvas })) {
       await run();
       console.log('PASS ' + name);

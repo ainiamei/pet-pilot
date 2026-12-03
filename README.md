@@ -101,26 +101,54 @@ npm run dev
 # 3. 一键生产构建并启动桌面端（macOS）
 ./start.sh
 
-# 4. 构建 macOS Apple Silicon (arm64) 安装包
+# 4. 准备打包所需的离线模型和引擎
+npm run prepare:offline
+
+# 5. 构建 macOS Apple Silicon (arm64) 安装包
 npm run pack:mac
 
-# 5. 使用 Developer ID 签名并进行 Apple 公证
+# 6. 使用 Developer ID 签名并进行 Apple 公证
 npm run pack:mac:notarized
 
-# 6. 打包 Windows (x64) 安装包
+# 7. 打包 Windows (x64) 离线 ZIP
 npm run pack:win
 
-# 7. 运行 Computer Use 回归测试
+# 8. 运行 Computer Use 回归测试
 npm run test:computer-use
 ```
 
+### 内置模型与联网搜索
+
+离线版随客户端交付 Qwen3-4B Q4_K_M 推理模型、Qwen3-VL-2B 视觉模型及 Stable Diffusion 1.5 绘图模型。首次启动可在本机问答、识图和绘图，模型权重合计约 8.3 GB。Apple Silicon 离线版的预编译绘图引擎要求 macOS 26；Windows x64 离线版使用 CPU 引擎。构建加速方式和模型许可见上游说明。[Qwen3-4B GGUF](https://huggingface.co/Qwen/Qwen3-4B-GGUF) · [Stable Diffusion 1.5](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5) · [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
+
+- **设置 → 模型服务** 选择自动、仅用内置推理模型或仅用已配置服务。自动模式优先使用现有 API。缺少 Key、连接失败或服务明确返回额度不足时，切换到本地模型。相同 API 配置的会话短期共享故障状态。推理中断时丢弃不完整的模型输出并保留已经执行的步骤。
+- **`/image 画面描述`** 使用本机绘图引擎生成 512 × 512 PNG。预览显示在会话，文件保存在会话工作目录。本地模式可用内置模型理解截图，macOS 的截图文字提取优先用端侧 OCR。定位控件时先读取系统可用的无障碍树或 OCR，目标存在歧义时暂停等待确认。
+- **`/search 搜索词`** 联网查找公开网页链接。更深入的网页核验可用 `/research 研究问题`。联网检索与推理服务的选择独立。
+- **更换本机权重** 可在模型服务中选择其他 llama.cpp 支持的 GGUF 或兼容 Stable Diffusion 的完整 SafeTensors 权重，保存设置后生效。可恢复内置版本。文件移动或删除后使用内置权重。
+- **独立升级模型** 在「本地模型版本」导入 JSON 清单。清单使用 `schemaVersion: 1`，指定 `kind`（`text` 或 `image`）、`version`、`bytes`、`sha256` 和 `source`。来源可用清单同目录下的 `file` 或允许的 Hugging Face、GitHub 模型发行地址 `url`。客户端校验并试跑后才启用新权重，保留上一版本和安装包里的出厂权重。视觉模型和对应的投影文件随客户端一起更新。
+- **核验经验** 启用后，PetPilot 会从同工作目录的核验结果和误操作反馈中学习。浏览器经验也按受控身份隔离。自动规则先用本机合成样例回放，只有独立样例通过且没有误操作或重复执行回归，才用于之后的相似任务。展开步骤可标记误操作，撤销标记会撤销该条反馈。可在模型服务中关闭经验学习。运行 `npm run test:harness` 可查看基线与候选对照，应用也会在本机数据目录保存 `harness-replay.json`。
+
+在对应系统准备锁定版本及 SHA-256 校验过的引擎、权重和许可证。这一步需要联网，运行已构建的离线包无需下载模型。
+
+```bash
+npm run prepare:offline
+npm run test:offline -- --web
+npm run pack:mac
+npm run pack:mac -- --dir
+npm run pack:win
+```
+
+macOS 生成 DMG，`--dir` 只生成可直接运行的已签名 App 目录。Windows 生成包含客户端与模型的 ZIP，完整解压后运行 PetPilot.exe。准备模型及原生引擎需要约 9 GB，生成归档需要额外空间。面向其他用户分发时随包保留第三方许可证和适用的使用条件。macOS 正式分发可运行 `npm run pack:mac -- --notarized`。
+
+双平台工作流 `Packaged desktop acceptance` 会直接启动分发版客户端。也可传入已打包的 `.app` 或 `.exe` 运行 `npm run test:packaged -- --app <路径> --require-vision --report packaged-acceptance.json`。交互式真机用 `--native-required` 将原生窗口场景纳入通过条件。报告记录独立验收结果、误报完成、重复操作、接管和 P95 耗时。API 测试默认使用本机协议夹具。
+
 ### 安装及验证 macOS 版本
 
-1. 打开 `release/macos-arm64/<version>/` 中的 DMG，将 PetPilot 拖到「应用程序」。
+1. 打开 `release/macos-arm64-offline/<version>/` 中的 DMG，将 PetPilot 拖到「应用程序」。
 2. 双击打开一次。如果 macOS 提示无法验证开发者，在「系统设置 → 隐私与安全性」底部选择「仍要打开」，再确认。
 3. 可用 `npm run verify:mac -- /path/to/PetPilot.dmg` 验证 DMG 以及挂载、复制后的 App 签名。把输出的 SHA-256 与安装包旁的 `SHA256SUMS.txt` 比对。
 
-`npm run pack:mac` 使用 Ad-hoc 签名。`npm run pack:mac:notarized` 需要钥匙串中的 Developer ID Application 证书及私钥（或 `CSC_LINK` 和 `CSC_KEY_PASSWORD`），以及 `APPLE_KEYCHAIN_PROFILE` 对应的公证凭据。也支持 Apple ID 或 App Store Connect API Key 公证凭据。公证包输出到 `release/macos-arm64-notarized/<version>/`，验证时加 `--notarized`。
+`npm run pack:mac` 使用 Ad-hoc 签名。`npm run pack:mac:notarized` 需要钥匙串中的 Developer ID Application 证书及私钥（或 `CSC_LINK` 和 `CSC_KEY_PASSWORD`），以及 `APPLE_KEYCHAIN_PROFILE` 对应的公证凭据。也支持 Apple ID 或 App Store Connect API Key 公证凭据。公证包输出到 `release/macos-arm64-notarized-offline/<version>/`，验证时加 `--notarized`。
 
 ### 远程派单与晨间简报
 

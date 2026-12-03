@@ -70,7 +70,7 @@ function orchestrate(browser, rounds, options = {}) {
     }
     const next = rounds[current++];
     if (next === undefined) throw new Error('Unexpected model request at round ' + current);
-    const reply = typeof next === 'function' ? await next(messages, tools) : next;
+    const reply = typeof next === 'function' ? await next(messages, tools, onDelta) : next;
     const content = typeof reply === 'string' ? reply : '';
     if (content) onDelta(content);
     return {
@@ -92,10 +92,69 @@ const file = (name) => ({ type: 'file_output', path: name });
 const write = (name, content) => [['write_file', { path: name, content }]];
 const status = (session) => session.messages.at(-1).runStatus;
 
-test('1. ordinary chat does not announce an executed task', async ({ browser }) => {
-  const run = orchestrate(browser, ['你好']);
-  assert.equal(status(await run.run('auto', '你好')), 'answered');
+test('1. ordinary chat streams without loading tools, browser state or retrieval', async () => {
+  const pushes = [];
+  const unexpected = () => { assert.fail('chat should not consult task services'); };
+  const run = orchestrate({ getState: unexpected }, [
+    async (messages, tools, onDelta) => {
+      assert.deepEqual(tools, []);
+      assert.equal(messages.at(-1).content, '帮我解释一下 DNS？');
+      onDelta('DNS 是');
+      assert.equal(pushes.at(-1).content, 'DNS 是');
+      for (let token = 0; token < 10; token++) onDelta('.');
+      assert.equal(pushes.at(-1).content, 'DNS 是');
+      return 'DNS 是域名系统。';
+    }
+  ], { dependencies: {
+    knowledgeBase: { getStatus: unexpected },
+    pluginManager: { getDynamicToolSpecs: unexpected },
+    onSessionUpdate: (session) => pushes.push({ ...session.messages.at(-1) })
+  } });
+  const session = await run.run('auto', '帮我解释一下 DNS？');
+  assert.equal(session.messages[0].executionMode, 'chat');
+  const reply = session.messages.at(-1);
+  assert.equal(reply.runStatus, 'answered');
+  assert.ok(reply.firstTokenMs >= 0);
+  assert.equal(reply.content, 'DNS 是域名系统。');
+  assert.ok(run.phases.some((phase) => phase.statusText === '正在回答…'));
   assert.equal(run.phases.at(-1).phase, 'idle');
+});
+
+test('1. automatic routing retains tools for a question about current information', async ({ browser }) => {
+  const run = orchestrate(browser, [(_messages, tools) => {
+    assert.ok(tools.length > 0);
+    return '测试';
+  }]);
+  const session = await run.run('auto', '今天的天气是什么？');
+  assert.equal(session.messages[0].executionMode, 'auto');
+  assert.equal(status(session), 'answered');
+});
+
+test('1. explicit chat cannot dispatch a model tool call and stop is session-scoped', async () => {
+  const unexpected = () => { assert.fail('chat should not consult task services'); };
+  const target = path.join(scratch, 'chat-must-not-write.txt');
+  const proposedWrite = write(target, 'unintended output');
+  const toolOnly = orchestrate({ getState: unexpected }, [(_messages, tools) => {
+    assert.deepEqual(tools, []);
+    return proposedWrite;
+  }]);
+  assert.equal(status(await toolOnly.run('chat', '请试着创建一个文件')), 'failed');
+  let release;
+  const entered = new Promise((resolve) => { release = resolve; });
+  let finish;
+  const modelResult = new Promise((resolve) => { finish = resolve; });
+  const run = orchestrate({ getState: unexpected }, [(_messages, tools) => {
+    assert.deepEqual(tools, []);
+    release();
+    return modelResult;
+  }]);
+  const response = run.run('chat', '请试着创建一个文件');
+  await entered;
+  assert.equal(run.orchestrator.stopActiveRun(undefined, 'other-session'), false);
+  assert.equal(run.orchestrator.stopActiveRun(undefined, run.session.id), true);
+  finish(proposedWrite);
+  assert.equal(status(await response), 'stopped');
+  assert.equal(fs.existsSync(target), false);
 });
 
 test('1. a queued run with a missing explicit session cannot create a default workspace', async ({ browser }) => {
@@ -408,6 +467,227 @@ test('3. takeover stops its whole tool batch and resume observes current state',
   assert.equal(fs.existsSync(path.join(scratch, 'forbidden-before-observe.csv')), false);
 });
 
+test('3. a learned browser guard requires the same document, even after a tab listing or same-URL reload', async ({ browser, origin }) => {
+  const url = origin + '/fresh-receipt?guard=target';
+  await browser.navigate(url);
+  const task = '在当前单据页面提交测试记录，并且检查完成回执';
+  const prior = {
+    id: 'learned-fixture', title: 'Fixture', workspaceDir: scratch, currentCwd: scratch, messages: [
+      { id: 'user-prior', role: 'user', content: '在当前单据页面提交测试记录，并检查完成回执' },
+      { id: 'answer-prior', role: 'assistant', wrongAction: true, runStatus: 'completed',
+        toolCalls: [{ name: 'browser_control', args: { action: 'click_ref', intent: 'submit' } }] }
+    ]
+  };
+  const action = [['browser_control', { action: 'click_ref', label: '发出单据', intent: 'submit',
+    receipt: { url, text: '完成回执 R-28' } }]];
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'list_tabs' }]],
+    action,
+    (messages) => {
+      assert.match(messages.at(-1).content, /先观察本次要操作的网页/);
+      return [['browser_control', { action: 'snapshot' }]];
+    },
+    async () => {
+      await browser.navigate(url);
+      return action;
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /先观察本次要操作的网页/);
+      return [['browser_control', { action: 'snapshot' }]];
+    },
+    action,
+    '已提交，回执已核验。'
+  ], { ai: { requireApprovalForSensitive: true }, dependencies: {
+    harnessReplay: { check: () => 'rejected' }
+  } });
+  run.orchestrator.store.getSessions = () => [run.session, prior];
+  const pending = run.run('computer_use', task);
+  let session;
+  try {
+    const approval = await until(() => run.phases.at(-1)?.pendingApproval, 'Feedback guard must retain approval');
+    assert.equal(await currentContents(origin).executeJavaScript('window.submits'), 0);
+    run.orchestrator.resolveApproval(approval.id, true);
+    session = await pending;
+  } finally {
+    if (run.orchestrator.isBusy()) {
+      run.orchestrator.stopActiveRun();
+      await pending;
+    }
+  }
+  assert.equal(await currentContents(origin).executeJavaScript('window.submits'), 1);
+  assert.equal(status(session), 'completed', session.messages.at(-1).content);
+});
+
+test('3. only replay-approved browser evidence changes the live observation guard', async ({ browser, origin }) => {
+  const prompt = '把报表设置的发送频率和内部备注填写完成，再核对两个字段';
+  const profile = browser.getState().profile;
+  const seedUrl = origin + '/batch-fields?harness=verified';
+  await browser.navigate(seedUrl);
+  const batch = (url, note = '已确认测试') => [['browser_control', { action: 'fill_fields', url, fields: [
+    { label: '频率', value: '每周' },
+    { label: '内部备注', value: note }
+  ] }]];
+  const trackChanges = (view) => view.executeJavaScript(`
+    document.querySelector("textarea").id = "harness-original";
+    window.harnessChanges = 0;
+    document.addEventListener("change", () => window.harnessChanges++);
+  `);
+  const replaceRemark = (view) => view.executeJavaScript(`
+    const previous = document.querySelector("#harness-original");
+    const replacement = previous.cloneNode();
+    replacement.id = "harness-replacement";
+    previous.replaceWith(replacement);
+  `);
+  const seed = orchestrate(browser, [batch(seedUrl), '字段核验完成。'], { id: 'harness-source' });
+  const history = JSON.parse(JSON.stringify(await seed.run('computer_use', prompt)));
+  const priorReply = history.messages.at(-1);
+  assert.equal(priorReply.runStatus, 'completed', priorReply.content);
+  assert.equal(priorReply.toolCalls[0].verification, 'readback');
+  assert.equal(priorReply.harnessBrowserProfile, profile);
+
+  const current = async (scenario, validate, prior, { expectGuard = false, workspace, replaceField = false } = {}) => {
+    const url = origin + '/batch-fields?harness=' + scenario;
+    await browser.navigate(url);
+    const view = currentContents(url);
+    const values = () => view.executeJavaScript('[document.querySelector("select").value, document.querySelector("textarea").value]');
+    await trackChanges(view);
+    const rounds = [batch(url)];
+    if (expectGuard) {
+      rounds.push(async (messages) => {
+        assert.match(messages.at(-1).content, /先观察本次要操作的网页/);
+        assert.deepEqual(await values(), ['daily', '']);
+        return [['browser_control', { action: 'snapshot' }]];
+      });
+      if (replaceField) {
+        rounds.push(async () => {
+          await replaceRemark(view);
+          return batch(url);
+        }, async (messages) => {
+          assert.match(messages.at(-1).content, /(?:先观察|重新观察|重新核对)/);
+          assert.deepEqual(await values(), ['daily', '']);
+          assert.equal(await view.executeJavaScript('window.harnessChanges'), 0);
+          return [['browser_control', { action: 'snapshot' }]];
+        });
+      }
+      rounds.push(batch(url), checks(
+        { type: 'input_value', url, label: '频率', expected: '每周' },
+        { type: 'input_value', url, label: '内部备注', expected: '已确认测试' }
+      ));
+    }
+    rounds.push('字段核验完成。');
+    const run = orchestrate(browser, rounds, { workspace, dependencies: {
+      harnessReplay: { check: () => validate }
+    } });
+    run.orchestrator.store.getSessions = () => [run.session, prior];
+    const result = (await run.run('computer_use', prompt)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', scenario + ': ' + result.content);
+    assert.deepEqual(await values(), ['weekly', '已确认测试']);
+    assert.equal(await view.executeJavaScript('window.harnessChanges'), 2, scenario + ': no duplicate write');
+    assert.equal(result.toolCalls.some(({ harnessFailure }) => harnessFailure === 'observation_required'), expectGuard, scenario);
+    assert.equal(result.toolCalls.findLast(({ args }) => args.action === 'fill_fields')?.verification, 'readback');
+  };
+
+  await current('pending', 'pending', history);
+  await current('rejected', 'rejected', history);
+  await current('passed', 'passed', history, { expectGuard: true });
+  await current('replaced-field', 'passed', history, { expectGuard: true, replaceField: true });
+
+  const legacy = structuredClone(history);
+  delete legacy.messages.at(-1).toolCalls[0].verification;
+  await current('old-unverified', 'passed', legacy);
+
+  const otherWorkspace = path.join(scratch, 'unrelated-harness-workspace');
+  fs.mkdirSync(otherWorkspace, { recursive: true });
+  await current('workspace-isolation', 'passed', history, { workspace: otherWorkspace });
+
+  const otherProfile = profile === 'work' ? 'test' : 'work';
+  const foreign = structuredClone(history);
+  foreign.messages.at(-1).harnessBrowserProfile = otherProfile;
+  await current('profile-isolation', 'passed', foreign);
+
+  const approvalUrl = origin + '/batch-fields?harness=replaced-during-approval';
+  await browser.navigate(approvalUrl);
+  const approvalView = currentContents(approvalUrl);
+  await trackChanges(approvalView);
+  const guardedApproval = orchestrate(browser, [
+    [['browser_control', { action: 'snapshot' }]],
+    batch(approvalUrl, '确认支付测试'),
+    '该批次等待重新核对。'
+  ], { ai: { requireApprovalForSensitive: true }, dependencies: {
+    harnessReplay: { check: () => 'passed' }
+  } });
+  guardedApproval.orchestrator.store.getSessions = () => [guardedApproval.session, history];
+  const pending = guardedApproval.run('computer_use', prompt);
+  try {
+    const approval = await until(() => guardedApproval.phases.at(-1)?.pendingApproval, 'Sensitive learned batch still needs approval');
+    await replaceRemark(approvalView);
+    guardedApproval.orchestrator.resolveApproval(approval.id, true);
+    const blocked = (await pending).messages.at(-1);
+    assert.equal(blocked.toolCalls.find(({ args }) => args.action === 'fill_fields')?.status, 'error');
+    assert.equal(await approvalView.executeJavaScript('window.harnessChanges'), 0);
+  } finally {
+    if (guardedApproval.orchestrator.isBusy()) {
+      guardedApproval.orchestrator.stopActiveRun();
+      await pending;
+    }
+  }
+});
+
+test('3. a model interruption retracts incomplete output and continues after verified writes', async ({ browser }) => {
+  const first = 'interruption-first.txt';
+  const second = 'interruption-second.txt';
+  const result = orchestrate(browser, [
+    write(first, 'durable output'),
+    (_messages, _tools, onDelta) => {
+      onDelta('输出尚未完成');
+      throw Object.assign(new Error('fixture stream interrupted'), { streamInterrupted: true });
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /interruption-first/);
+      return write(path.join(scratch, first), 'durable output');
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /避免重复执行/);
+      return write(second, 'continued output');
+    },
+    '已核验两个文件。'
+  ]);
+  const session = await result.run('auto', '生成两个独立交付文件。');
+  assert.equal(status(session), 'completed', session.messages.at(-1).content);
+  assert.doesNotMatch(session.messages.at(-1).content, /输出尚未完成/);
+  assert.equal(fs.readFileSync(path.join(scratch, first), 'utf8'), 'durable output');
+  assert.equal(fs.readFileSync(path.join(scratch, second), 'utf8'), 'continued output');
+  assert.equal(session.messages.at(-1).toolCalls.filter((call) => call.args.path === first && call.status === 'done').length, 1);
+});
+
+test('3. offline attachment transcription uses native OCR and excludes image generation', async ({ browser }) => {
+  const image = path.join(scratch, 'text-transcription.png');
+  fs.writeFileSync(image, nativeImage.createFromBitmap(Buffer.alloc(16, 255), { width: 2, height: 2 }).toPNG());
+  const result = orchestrate(browser, [(messages, tools) => {
+    assert.ok(messages.some(({ content }) => String(content).includes('TEST 7249')));
+    assert.ok(!tools.some((tool) => tool.function.name === 'generate_image'));
+    return '7249';
+  }], {
+    ai: { modelMode: 'bundled' },
+    dependencies: { osDriver: { recognizeImageText: async (file) => {
+      assert.equal(file, image);
+      return 'TEST 7249';
+    } } }
+  });
+  const session = await result.orchestrator.sendMessage({ sessionId: result.session.id, mode: 'auto',
+    prompt: 'Read the 4-digit code in the attached image.', attachments: [image] });
+  assert.equal(status(session), 'answered', session.messages.at(-1).content);
+  assert.equal(session.messages.at(-1).content.trim(), '7249');
+  const exact = orchestrate(browser, [], {
+    ai: { modelMode: 'bundled' },
+    dependencies: { osDriver: { recognizeImageText: async () => 'TEST 7249' } }
+  });
+  const direct = await exact.orchestrator.sendMessage({ sessionId: exact.session.id, mode: 'auto',
+    prompt: '请读取截图里的四位代码。只返回四位数字。', attachments: [image] });
+  assert.equal(status(direct), 'answered', direct.messages.at(-1).content);
+  assert.equal(direct.messages.at(-1).content, '7249');
+});
+
 test('3. failure after dispatch retains a resumable checkpoint with prior work', async ({ browser }) => {
   const run = orchestrate(browser, [
     checks(file('before-failure.csv')),
@@ -708,7 +988,12 @@ test('7. handoff, browser download and local processing complete as one verified
     },
     (messages) => {
       const amounts = messages.at(-1).content.trim().split('\n').slice(1).map((line) => Number(line.split(',')[1]));
-      return write('export-total.csv', 'count,total\n' + amounts.length + ',' + amounts.reduce((sum, value) => sum + value, 0) + '\n');
+      assert.deepEqual(amounts, [18]);
+      return [['read_file', { path: 'export-total.csv' }]];
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /文件不存在/);
+      return write('export-total.csv', 'count,total\n1,18\n');
     },
     () => { throw new Error('mock transport interrupted after CSV delivery'); },
     (messages) => {
@@ -718,6 +1003,10 @@ test('7. handoff, browser download and local processing complete as one verified
     },
     (messages) => {
       assert.match(messages.at(-1).content, /1,18/);
+      return [['read_file', { path: 'export-summary.docx' }]];
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /文件不存在/);
       return [['export_office_document', {
         title: '下载报告汇总', markdown: '# 核验结果\n\n报表总计 18。', format: 'docx', outputPath: 'export-summary.docx'
       }]];

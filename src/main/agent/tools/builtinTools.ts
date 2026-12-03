@@ -41,6 +41,7 @@ import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
 import { MailConnector } from '../../connectors/mailConnector';
 import { WinAgendaConnector } from '../../connectors/winAgenda';
 import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
+import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
 
@@ -77,6 +78,7 @@ export interface ToolExecutionContext {
   osDriver: OSDriver;
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
+  observedBatchSubjects?: ReadonlyMap<string, string>;
   allowBrowserDownloads?: boolean;
   browserProgress?: BrowserProgress;
   browserEffects?: BrowserEffectJournal;
@@ -108,6 +110,7 @@ export interface ToolExecutionOutput {
   browserVerification?: BrowserCheck;
   browserVerifications?: BrowserCheck[];
   browserEvidenceTarget?: EvidenceTarget;
+  browserObservation?: { documentId: string; url: string; subjects: string[] };
   observedPopup?: boolean;
   observedSubmission?: boolean;
   clickBlockedBeforeDispatch?: boolean;
@@ -118,6 +121,14 @@ export interface ToolExecutionOutput {
 }
 
 export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'generate_image',
+      description: '仅在用户明确要求画图时，将画面描述传给本地绘图引擎，生成可交付的 512 × 512 PNG。',
+      parameters: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'], additionalProperties: false }
+    }
+  },
   {
     type: 'function',
     function: {
@@ -978,6 +989,11 @@ export async function executeBuiltinTool(
   };
 
   switch (name) {
+    case 'generate_image': {
+      if (typeof args.prompt !== 'string') return { outcome: 'blocked', text: '请提供画面描述。' };
+      const filePath = await generateLocalImage(args.prompt, ctx.workspaceDir, ctx.signal, ctx.aiConfig);
+      return { text: `已核验并保存 512 × 512 PNG 到 ${filePath}`, data: { filePath } };
+    }
     case 'execution_report': {
       const days = Math.min(365, Math.max(1, Number(args.days) || 30));
       const data = summarizeExecution(ctx.store.getSessions(), Date.now() - days * 86400000);
@@ -1579,7 +1595,7 @@ async function handleBrowserControl(
     if (new Set(edits.map((edit) => edit.label)).size !== edits.length) {
       return { text: '批量填写包含重复字段，请核对标签。', outcome: 'blocked' };
     }
-    const result = await ctx.browserEngine.fillFields(args.url, edits, ctx.signal);
+    const result = await ctx.browserEngine.fillFields(args.url, edits, ctx.signal, ctx.observedBatchSubjects);
     ({ message: note, snapshot: snap, outcome } = result);
     if (outcome === 'verified') browserVerifications = result.verifications;
   } else if (mutating) {
@@ -1684,6 +1700,9 @@ async function handleBrowserControl(
     browserVerification,
     browserVerifications,
     browserEvidenceTarget: target,
+    browserObservation: snap.documentId && !snap.refreshing ? {
+      documentId: snap.documentId, url: snap.url, subjects: [...ctx.browserEngine.captureRefAnchors().subjects.values()]
+    } : undefined,
     observedPopup,
     observedSubmission,
     clickBlockedBeforeDispatch: action === 'click_ref' && outcome === 'blocked',

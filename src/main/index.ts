@@ -26,10 +26,14 @@ import { WinAgendaConnector } from './connectors/winAgenda';
 import type { CanvasChange, MailConnectorSettings, MorningBriefAction } from '../shared/types';
 import { RemoteGateway } from './remote/remoteGateway';
 import { RemoteChannels } from './remote/remoteSettings';
+import { checkOfflineModelFile, managedOfflineModels, offlineModelStatus, stopOfflineModels, useBundledText } from './models/offlineModels';
+import { offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
 import { DurableTasks, taskLane, type RemoteTaskOwner, type TaskInput } from './agent/durableTasks';
 import { recordRegression } from './agent/regressionFeedback';
+import { queueHarnessReplay } from './agent/harnessLearning';
+import { HarnessReplayGate } from './agent/harnessReplay';
 import { PersonalEvents } from './connectors/personalEvents';
 import { auditOfficeDelivery } from './office/deliveryAudit';
 import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
@@ -147,6 +151,7 @@ let appUpdater: AppUpdaterManager;
 let sharedModelRouter: ModelRouter;
 let orchestrator: AgentOrchestrator;
 let backgroundOrchestrator: AgentOrchestrator;
+let harnessReplay: HarnessReplayGate;
 let remoteGateway: RemoteGateway;
 let remoteChannels: RemoteChannels;
 let personalAgenda: PersonalAgendaConnector;
@@ -1085,9 +1090,63 @@ function registerIPC(): void {
     }
   });
 
+  ipcMain.handle('pilot:offline-model-status', (_e, config) => ({
+    ...offlineModelStatus(config ?? store.getSettings().ai),
+    visionReady: offlineVisionReady(),
+    visionModel: OFFLINE_VISION_MODEL
+  }));
+  ipcMain.handle('pilot:model-version-status', () => managedOfflineModels().status());
+  ipcMain.handle('pilot:cancel-model-version', () => managedOfflineModels().cancel());
+  ipcMain.handle('pilot:install-model-version', async () => {
+    try {
+      const options = {
+        properties: ['openFile'] as ['openFile'],
+        title: '选择模型版本清单',
+        filters: [{ name: 'JSON', extensions: ['json'] }]
+      };
+      const picker = workbenchWindow && !workbenchWindow.isDestroyed()
+        ? await dialog.showOpenDialog(workbenchWindow, options) : await dialog.showOpenDialog(options);
+      const file = picker.filePaths[0];
+      if (picker.canceled || !file) return { ok: true, installed: false };
+      await managedOfflineModels().install(file);
+      return { ok: true, installed: true };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  });
+  ipcMain.handle('pilot:change-model-version', async (_e, kind: 'text' | 'image', action: 'rollback' | 'bundled') => {
+    try {
+      if (kind !== 'text' && kind !== 'image') throw new Error('未知模型类型。');
+      if (action === 'rollback') await managedOfflineModels().rollback(kind);
+      else if (action === 'bundled') await managedOfflineModels().useBundled(kind);
+      else throw new Error('未知模型版本操作。');
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  });
+  ipcMain.handle('pilot:choose-offline-model', async (_e, kind: 'text' | 'image') => {
+    try {
+      if (kind !== 'text' && kind !== 'image') throw new Error('未知模型类型。');
+      const options = {
+        properties: ['openFile'] as ['openFile'],
+        title: kind === 'text' ? '选择本地推理权重' : '选择本地绘图权重',
+        filters: [{ name: kind === 'text' ? 'GGUF' : 'SafeTensors', extensions: [kind === 'text' ? 'gguf' : 'safetensors'] }]
+      };
+      const picker = workbenchWindow && !workbenchWindow.isDestroyed()
+        ? await dialog.showOpenDialog(workbenchWindow, options) : await dialog.showOpenDialog(options);
+      const file = picker.filePaths[0];
+      if (picker.canceled || !file) return { ok: true };
+      await checkOfflineModelFile(file, kind);
+      return { ok: true, file };
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  });
+
   ipcMain.handle('pilot:detect-models', async (_e, config: AppSettings['ai']) => {
     try {
-      return { ok: true, models: await sharedModelRouter.detectModels(config) };
+      return { ok: true, bundled: useBundledText(config), models: await sharedModelRouter.detectModels(config) };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
@@ -1193,6 +1252,16 @@ function registerIPC(): void {
     shell.showItemInFolder(file);
     return true;
   });
+  ipcMain.handle('pilot:preview-generated-image', async (_e, { sessionId, file }: { sessionId: string; file: string }) => {
+    const session = store.getSession(sessionId);
+    if (typeof file !== 'string' || !/^PetPilot-[a-f0-9-]{12}\.png$/.test(path.basename(file)) ||
+        !session?.messages.some((message) => message.artifacts?.includes(file))) return null;
+    const info = await fs.promises.lstat(file).catch(() => undefined);
+    if (!info?.isFile() || info.size > 2 * 1024 * 1024) return null;
+    const image = nativeImage.createFromPath(file);
+    return image.isEmpty() ? null : image.toDataURL();
+  });
+
   ipcMain.handle('pilot:audit-artifact', async (_e, { sessionId, file }: { sessionId: string; file: string }) => {
     try {
       const session = store.getSession(sessionId);
@@ -1216,10 +1285,10 @@ function registerIPC(): void {
       } : undefined;
       const job = enqueueTask({ source: 'chat', prompt, label: prompt.slice(0, 60) || '附件任务', attachments,
         sessionId: typeof params.sessionId === 'string' ? params.sessionId : undefined,
-        mode: ['auto', 'safe_code', 'computer_use', 'deep_research', 'background'].includes(params.mode) ? params.mode : 'auto',
+        mode: ['auto', 'chat', 'safe_code', 'computer_use', 'deep_research', 'background'].includes(params.mode) ? params.mode : 'auto',
         browserProfile: BROWSER_PROFILES.includes(params.browserProfile) ? params.browserProfile : browserEngine.getState().profile,
         skillId: typeof params.skillId === 'string' ? params.skillId : undefined, research });
-      return { ok: true, sessionId: job?.sessionId };
+      return { ok: true, sessionId: job?.sessionId, executionId: job?.id };
     } catch (error) { return { ok: false, error: (error as Error).message }; }
   });
 
@@ -1296,13 +1365,18 @@ function registerIPC(): void {
     broadcastToAll('pilot:settings-updated', store.updateSettings({ eventRules }));
   });
 
-  ipcMain.handle('pilot:flag-wrong-action', (_e, data: { sessionId: string; messageId: string; wrong: boolean }) => {
+  ipcMain.handle('pilot:flag-wrong-action', (_e, data: { sessionId: string; messageId: string; wrong: boolean; toolCallId?: string }) => {
     const session = store.getSession(data?.sessionId);
     const message = session?.messages.find((item) => item.id === data?.messageId && item.role === 'assistant');
     if (!session || !message || !message.toolCalls?.length || message.runStatus === 'running') return false;
+    if (data.toolCallId && !message.toolCalls.some((call) => call.id === data.toolCallId)) return false;
     message.wrongAction = data.wrong === true;
-    if (!message.wrongAction) delete message.regressionCase;
-    store.upsertSession(session);
+    const toolCallId = message.wrongAction ? data.toolCallId : undefined;
+    if (!message.wrongAction || message.wrongActionToolId !== toolCallId) delete message.regressionCase;
+    message.wrongActionToolId = toolCallId;
+    if (toolCallId || message.regressionCase) message.regressionCase = recordRegression(message);
+    store.upsertSession(session, true);
+    if (message.wrongAction && store.getSettings().ai.harnessLearningEnabled !== false) queueHarnessReplay(message, harnessReplay);
     broadcastToAll('pilot:session-updated', session);
     return true;
   });
@@ -1311,14 +1385,17 @@ function registerIPC(): void {
       const session = store.getSession(sessionId);
       const message = session?.messages.find((entry) => entry.id === messageId && entry.role === 'assistant');
       if (!session || !message) throw new Error('找不到任务。');
-      message.regressionCase ??= recordRegression(message);
+      message.regressionCase = recordRegression(message);
       store.upsertSession(session, true);
+      if (store.getSettings().ai.harnessLearningEnabled !== false) queueHarnessReplay(message, harnessReplay);
       broadcastToAll('pilot:session-updated', session);
       return { ok: true };
     } catch (error) { return { ok: false, error: (error as Error).message }; }
   });
   ipcMain.handle('pilot:export-regressions', async () => {
-    const cases = store.getSessions().flatMap((session) => session.messages.flatMap((message) => message.regressionCase ? [message.regressionCase] : []));
+    const cases = store.getSessions().flatMap((session) => session.messages.flatMap((message) =>
+      message.wrongAction && message.regressionCase && message.toolCalls?.length && message.runStatus !== 'running'
+        ? [recordRegression(message)] : []));
     if (!cases.length) return { ok: false, error: '还没有经确认的匿名回归用例。' };
     const dialogResult = await dialog.showSaveDialog({ defaultPath: 'petpilot-regressions.json', filters: [{ name: 'JSON', extensions: ['json'] }] });
     if (dialogResult.canceled || !dialogResult.filePath) return { ok: false };
@@ -1326,7 +1403,8 @@ function registerIPC(): void {
     return { ok: true, count: cases.length };
   });
 
-  ipcMain.handle('pilot:stop-run', () => {
+  ipcMain.handle('pilot:stop-run', (_e, sessionId?: string) => {
+    if (typeof sessionId === 'string') return orchestrator.stopActiveRun(undefined, sessionId);
     stopCurrentExecution();
     return true;
   });
@@ -1935,7 +2013,15 @@ app.whenReady().then(() => {
     if (!icon.isEmpty()) app.dock.setIcon(icon);
   }
   store = new AppStore();
-  canvasStore = new CanvasStore(path.join(app.getPath('userData'), 'petpilot-data'));
+  const dataDir = path.join(app.getPath('userData'), 'petpilot-data');
+  canvasStore = new CanvasStore(dataDir);
+  harnessReplay = new HarnessReplayGate(path.join(dataDir, 'harness-replay.json'));
+  setImmediate(() => {
+    if (store.getSettings().ai.harnessLearningEnabled === false) return;
+    for (const session of store.getSessions().slice(0, 25)) {
+      for (const message of session.messages.slice(-80)) queueHarnessReplay(message, harnessReplay);
+    }
+  });
   nativeTheme.themeSource = store.getSettings().workbenchTheme === 'dark' ? 'dark' : 'light';
   osDriver = new OSDriver();
   somAnnotator = new SoMAnnotator();
@@ -2022,6 +2108,7 @@ app.whenReady().then(() => {
     getWorkbenchWindow: () => workbenchWindow,
     getSelectionWindow: () => selectionCompanion?.getWindow() ?? null,
     replayRecordedSkill: replayAndUpdateSkill,
+    harnessReplay,
     onHideTransientUi: () => selectionCompanion?.hide(),
     onTakeoverReady: (sessionId, messageId) => {
       if (demoRecorder.isBusy()) return false;
@@ -2069,7 +2156,6 @@ app.whenReady().then(() => {
     onSettingsChanged: () => {},
     onPetSpeak: () => {}
   });
-  const dataDir = path.join(app.getPath('userData'), 'petpilot-data');
   const workerFor = (mode: TaskInput['mode']) => taskLane(mode) === 'background' ? backgroundOrchestrator : orchestrator;
   durableTasks = new DurableTasks(path.join(dataDir, 'tasks.json'), {
     available: (job) => !workerFor(job.mode).isBusy() && (taskLane(job.mode) === 'background' || !demoRecorder.isBusy()) &&
@@ -2086,7 +2172,7 @@ app.whenReady().then(() => {
       return job.owner ? remoteGateway.runPersisted(job.owner, job.sessionId, job.createdAt, run, taskLane(job.mode) === 'background') : run();
     },
     changed: (jobs) => broadcastToAll('pilot:background-updated', jobs),
-    stop: (job) => workerFor(job.mode).stopActiveRun()
+    stop: (job) => workerFor(job.mode).stopActiveRun(undefined, job.sessionId)
   });
   store.preserveTaskSessions((id) => durableTasks.ownsSession(id));
   personalEvents = new PersonalEvents(path.join(dataDir, 'event-versions.json'), {
@@ -2271,6 +2357,8 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  stopBundledVision();
+  stopOfflineModels();
   remoteChannels?.stop();
   durableTasks?.close();
   personalEvents?.close();

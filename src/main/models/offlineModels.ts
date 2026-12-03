@@ -1,0 +1,322 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
+import { statSync } from 'node:fs';
+import { mkdtemp, open, readFile, rename, rm } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { app, nativeImage, net } from 'electron';
+import type { AIModelConfig } from '../../shared/types';
+import { ModelVersionStore, type ManagedModelKind } from './modelVersionStore';
+
+const run = promisify(execFile);
+const textModel = 'Qwen3-4B';
+const imageModel = 'Stable Diffusion 1.5';
+const exe = process.platform === 'win32' ? '.exe' : '';
+
+type ModelPaths = Pick<AIModelConfig, 'localTextModelPath' | 'localImageModelPath'>;
+
+let versionsRoot: string | undefined;
+let versions: ModelVersionStore | undefined;
+
+export function managedOfflineModels(): ModelVersionStore {
+  const root = path.join(app.getPath('userData'), 'offline-models');
+  if (!versions || versionsRoot !== root) {
+    versionsRoot = root;
+    versions = new ModelVersionStore(root, { probe: probeOfflineModel });
+  }
+  return versions;
+}
+
+function files(config: ModelPaths = {}) {
+  const root = app.isPackaged
+    ? path.join(process.resourcesPath, 'offline')
+    : path.join(app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
+  const registry = managedOfflineModels();
+  const managedText = registry.selectedWeight('text');
+  const managedImage = registry.selectedWeight('image');
+  const selectedText = modelPath(config.localTextModelPath, '.gguf');
+  const selectedImage = modelPath(config.localImageModelPath, '.safetensors');
+  return {
+    server: path.join(root, 'llama', 'llama-server' + exe),
+    diffusion: path.join(root, 'diffusion', 'sd-cli' + exe),
+    text: managedText?.file ?? selectedText ?? path.join(root, 'models', 'text.gguf'),
+    image: managedImage?.file ?? selectedImage ?? path.join(root, 'models', 'image.safetensors'),
+    textAlias: managedText ? 'PetPilot-Managed' : selectedText ? 'PetPilot-Local' : textModel,
+    textName: managedText?.version ?? (selectedText ? path.basename(selectedText) : textModel),
+    imageName: managedImage?.version ?? (selectedImage ? path.basename(selectedImage) : imageModel)
+  };
+}
+
+function fileInfo(file: string) {
+  try {
+    const stat = statSync(file, { throwIfNoEntry: false });
+    return stat?.isFile() && stat.size > 0 ? stat : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function modelPath(file: unknown, extension: string): string | undefined {
+  return typeof file === 'string' && path.isAbsolute(file) && path.extname(file).toLowerCase() === extension && fileInfo(file)
+    ? file : undefined;
+}
+
+export async function checkOfflineModelFile(file: string, kind: 'text' | 'image') {
+  const supported = modelPath(file, kind === 'text' ? '.gguf' : '.safetensors');
+  if (!supported) throw new Error('请选择可读取的本机模型文件。');
+  const handle = await open(supported, 'r');
+  try {
+    const header = Buffer.alloc(9);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    const size = (await handle.stat()).size;
+    const valid = kind === 'text'
+      ? size > 24 && header.toString('ascii', 0, 4) === 'GGUF'
+      : header[8] === 0x7b && header.readBigUInt64LE() > 2n && header.readBigUInt64LE() <= BigInt(Math.max(0, size - 8));
+    if (bytesRead !== header.length || !valid) throw new Error(kind === 'text' ? '文件不是有效的 GGUF 模型。' : '文件不是有效的 safetensors 模型。');
+  } finally {
+    await handle.close();
+  }
+}
+
+export function offlineModelStatus(config: ModelPaths = {}) {
+  const { server, text, diffusion, image, textName, imageName } = files(config);
+  return {
+    textReady: Boolean(fileInfo(server) && fileInfo(text)),
+    imageReady: Boolean(fileInfo(diffusion) && fileInfo(image)),
+    textModel: textName,
+    imageModel: imageName
+  };
+}
+
+export function useBundledText(config: AIModelConfig): boolean {
+  if (config.modelMode === 'bundled') return true;
+  return config.modelMode !== 'configured' && config.provider === 'openai' &&
+    (!config.apiKey?.trim() || !net.isOnline()) && offlineModelStatus(config).textReady;
+}
+
+export function allowBundledFallback(config: AIModelConfig): boolean {
+  return config.modelMode !== 'configured' && config.provider === 'openai' && offlineModelStatus(config).textReady;
+}
+
+const nativeEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^LLAMA_|^GGML_/i.test(key)));
+
+async function localPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      server.close((error) => {
+        if (error) reject(error);
+        else if (address && typeof address !== 'string') resolve(address.port);
+        else reject(new Error('无法分配本地模型服务端口。'));
+      });
+    });
+  });
+}
+
+interface LocalServer {
+  identity: string;
+  users: number;
+  child?: ChildProcess;
+  ready?: Promise<{ baseUrl: string; apiKey: string; model: string }>;
+}
+
+let activeServer: LocalServer | undefined;
+let probeServer: LocalServer | undefined;
+let quitting = false;
+
+async function startServer(instance: LocalServer, server: string, text: string, model: string, signal?: AbortSignal) {
+  const isCurrent = () => !quitting && !signal?.aborted && (activeServer === instance || probeServer === instance);
+  const port = await localPort();
+  signal?.throwIfAborted();
+  if (!isCurrent()) throw new Error('本地模型服务已停止。');
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const apiKey = randomBytes(24).toString('hex');
+  const args = ['--model', text, '--alias', model, '--host', '127.0.0.1', '--port', String(port),
+    '--ctx-size', '16384', '--parallel', '1', '--jinja', '--no-webui'];
+  if (process.platform === 'darwin') args.push('--n-gpu-layers', '99');
+  const child = spawn(server, args, { cwd: path.dirname(server), windowsHide: true,
+    env: { ...nativeEnv(), LLAMA_API_KEY: apiKey }, stdio: ['ignore', 'ignore', 'pipe'] });
+  instance.child = child;
+
+  let failure: Error | undefined;
+  let diagnostics = '';
+  child.stderr?.on('data', (data: Buffer) => { diagnostics = (diagnostics + data.toString()).slice(-1200); });
+  child.once('error', (error) => { failure = error; });
+  child.once('exit', (code) => {
+    failure ??= new Error(`退出状态 ${code}`);
+    if (activeServer === instance) activeServer = undefined;
+  });
+
+  try {
+    const deadline = Date.now() + 90000;
+    while (!failure && isCurrent() && Date.now() < deadline) {
+      const timeout = AbortSignal.timeout(1000);
+      // Node fetch talks directly to loopback regardless of the Electron/system proxy.
+      const probe = await fetch(baseUrl + '/v1/models', {
+        headers: { Authorization: 'Bearer ' + apiKey },
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'error'
+      }).catch(() => undefined);
+      if (probe?.ok) {
+        const body = await probe.json() as { data?: { id?: string }[] };
+        if (body.data?.some((entry) => entry.id === model)) return { baseUrl: baseUrl + '/v1', apiKey, model };
+      } else {
+        await probe?.body?.cancel().catch(() => {});
+      }
+      await delay(250, undefined, { signal });
+    }
+    signal?.throwIfAborted();
+    throw new Error(`内置推理服务启动失败（${failure?.message || '加载超时'}）。${diagnostics.trim().split('\n').slice(-2).join(' ')}`);
+  } catch (error) {
+    child.kill();
+    throw error;
+  }
+}
+
+export async function withBundledText<T>(
+  config: AIModelConfig,
+  signal: AbortSignal | undefined,
+  runInference: (resolved: AIModelConfig) => Promise<T>
+): Promise<T> {
+  signal?.throwIfAborted();
+  const { server, text, textAlias } = files(config);
+  const info = fileInfo(text);
+  if (!info || !fileInfo(server)) throw new Error('没有找到内置推理引擎或模型，请安装包含模型的离线版。');
+  if (quitting) throw new Error('应用正在退出。');
+
+  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size].join('\n');
+  if (activeServer && activeServer.identity !== identity) {
+    if (activeServer.users) throw new Error('正在使用原模型。请在推理结束后切换模型。');
+    activeServer.child?.kill();
+    activeServer = undefined;
+  }
+  const instance = activeServer ??= { identity, users: 0 };
+  const startup = instance.ready ??= startServer(instance, server, text, textAlias).catch((error) => {
+    if (activeServer === instance) activeServer = undefined;
+    throw error;
+  });
+  let abort: ReturnType<typeof addAbortListener> | undefined;
+  instance.users++;
+  try {
+    const { model, ...connection } = await (signal ? Promise.race([
+      startup,
+      new Promise<never>((_, reject) => { abort = addAbortListener(signal, () => reject(signal.reason)); })
+    ]) : startup);
+    abort?.[Symbol.dispose]();
+    signal?.throwIfAborted();
+    return await runInference({ ...config, ...connection, modelMode: 'bundled', provider: 'openai', workspaceId: undefined,
+      mainModel: model, coderModel: model, visionModel: '', grounderModel: '' });
+  } finally {
+    abort?.[Symbol.dispose]();
+    instance.users--;
+  }
+}
+
+export function stopOfflineModels() {
+  quitting = true;
+  versions?.cancel();
+  activeServer?.child?.kill();
+  probeServer?.child?.kill();
+  imageJob?.abort();
+}
+
+let imageJob: AbortController | undefined;
+
+async function withImageJob<T>(signal: AbortSignal, render: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  if (quitting || imageJob) throw new Error('本地绘图引擎正忙。');
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  imageJob = controller;
+  try {
+    return await render(AbortSignal.any([signal, controller.signal]));
+  } finally {
+    if (imageJob === controller) imageJob = undefined;
+  }
+}
+
+async function renderImage(
+  executable: string, weight: string, prompt: string, output: string,
+  options: { size: number; steps: number; timeout: number; signal: AbortSignal }
+) {
+  const { size, steps, timeout, signal } = options;
+  await run(executable, ['-m', weight, '-p', prompt, '-W', String(size), '-H', String(size),
+    '--steps', String(steps), '-o', output], {
+    cwd: path.dirname(executable), windowsHide: true, timeout, signal,
+    env: nativeEnv(), maxBuffer: 4 * 1024 * 1024
+  }).catch((error) => {
+    signal.throwIfAborted();
+    throw new Error(error.killed ? '本地绘图引擎超过等待时限。' :
+      `本地绘图引擎运行失败（${error.code || '未知错误'}）。请检查可用内存和离线模型文件。`);
+  });
+  signal.throwIfAborted();
+  const data = await readFile(output);
+  const actualSize = nativeImage.createFromBuffer(data).getSize();
+  if (data.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' || actualSize.width !== size || actualSize.height !== size) {
+    throw new Error(`绘图引擎没有输出可读取的 ${size} × ${size} PNG。`);
+  }
+}
+
+export async function generateLocalImage(prompt: string, workspace: string, signal: AbortSignal, config: ModelPaths = {}): Promise<string> {
+  if (!prompt.trim() || prompt.length > 2000) throw new Error('请输入 1 至 2000 字的画面描述。');
+  const { diffusion, image } = files(config);
+  if (!fileInfo(diffusion) || !fileInfo(image)) throw new Error('没有找到内置绘图模型，请安装包含模型的离线版。');
+  return withImageJob(signal, async (activeSignal) => {
+    const stage = await mkdtemp(path.join(workspace, '.petpilot-image-'));
+    try {
+      const output = path.join(stage, 'image.png');
+      await renderImage(diffusion, image, prompt.trim(), output, { size: 512, steps: 20, timeout: 600000, signal: activeSignal });
+      const destination = path.join(workspace, `PetPilot-${randomUUID().slice(0, 12)}.png`);
+      await rename(output, destination);
+      return destination;
+    } finally {
+      await rm(stage, { recursive: true, force: true });
+    }
+  });
+}
+
+export async function probeOfflineModel(kind: ManagedModelKind, candidate: string, signal: AbortSignal): Promise<void> {
+  await checkOfflineModelFile(candidate, kind);
+  signal.throwIfAborted();
+  const { server, diffusion } = files();
+  if (kind === 'image') {
+    if (!fileInfo(diffusion)) throw new Error('没有找到本地绘图引擎。');
+    return withImageJob(signal, async (activeSignal) => {
+      const stage = await mkdtemp(path.join(tmpdir(), 'petpilot-image-probe-'));
+      try {
+        await renderImage(diffusion, candidate, 'A red square', path.join(stage, 'probe.png'),
+          { size: 128, steps: 1, timeout: 180000, signal: activeSignal });
+      } finally {
+        await rm(stage, { recursive: true, force: true });
+      }
+    });
+  }
+  if (!fileInfo(server) || quitting) throw new Error('没有找到本地推理引擎。');
+  if (probeServer) throw new Error('已有模型正在试运行。');
+  const instance: LocalServer = { identity: candidate, users: 0 };
+  probeServer = instance;
+  try {
+    const endpoint = await startServer(instance, server, candidate, 'PetPilot-Upgrade-Probe', signal);
+    const response = await fetch(endpoint.baseUrl + '/completions', {
+      method: 'POST', redirect: 'error',
+      headers: { Authorization: 'Bearer ' + endpoint.apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: endpoint.model, prompt: 'Hello', max_tokens: 1, stream: false }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(60000)])
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error('新模型未完成试运行。');
+    }
+    const result = await response.json() as { choices?: Array<{ text?: string }>; usage?: { completion_tokens?: number } };
+    if (typeof result.choices?.[0]?.text !== 'string' || (result.usage?.completion_tokens ?? 0) < 1) {
+      throw new Error('新模型没有产生有效的试运行结果。');
+    }
+  } finally {
+    probeServer = undefined;
+    instance.child?.kill();
+  }
+}

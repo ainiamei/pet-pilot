@@ -17,6 +17,7 @@ export interface BrowserSemanticSnapshot {
   frameCount: number;
   previewDataUrl?: string;
   refreshing?: boolean;
+  documentId?: string;
   mode?: 'builtin' | 'external_cdp';
 }
 
@@ -1462,7 +1463,7 @@ export class SemanticBrowserEngine {
         const res = await this.evalExternalJs(`
           (() => {
             ${SHADOW_PIERCING_HELPERS_JS}
-            return __pilotCollectInteractive('s${generation}_ext0', 1);
+            return { ...__pilotCollectInteractive('s${generation}_ext0', 1), timeOrigin: performance.timeOrigin };
           })();
         `);
         const allLines: string[] = [];
@@ -1496,6 +1497,7 @@ export class SemanticBrowserEngine {
           textExcerpt: String(res?.bodyText || '').slice(0, 3600),
           elementsText: allLines.join('\n'),
           frameCount: 1,
+          documentId: typeof res?.timeOrigin === 'number' ? external.tabId + ':' + JSON.stringify([url, res.timeOrigin]) : undefined,
           mode: 'external_cdp'
         };
       } catch {
@@ -1562,6 +1564,7 @@ export class SemanticBrowserEngine {
     this.refRegistry = refs;
     return {
       url: navigationUrl,
+      documentId: this.getActiveDocumentId(),
       title: w.webContents.getTitle() || '',
       textExcerpt: allTextExcerpts.join('\n\n').slice(0, 3600),
       elementsText: allLines.join('\n'),
@@ -1656,6 +1659,13 @@ export class SemanticBrowserEngine {
     return tab ? `${tab.id}:${tab.navigationVersion}` : undefined;
   }
 
+  async readActionDocumentId(): Promise<string | undefined> {
+    if (!this.isUsingExternalCdp()) return this.getState().loading ? undefined : this.getActiveDocumentId();
+    const external = this.externalCdp;
+    const document = await this.evalExternalJs("JSON.stringify([location.href, performance.timeOrigin])").catch(() => undefined);
+    if (external && external === this.externalCdp && typeof document === 'string') return external.tabId + ':' + document;
+  }
+
   hasMultipleNamedFields(): boolean {
     if (this.isUsingExternalCdp()) return false;
     return new Set(this.listNamedFields().map(({ label }) => label)).size >= 2;
@@ -1691,7 +1701,7 @@ export class SemanticBrowserEngine {
     return this.actOnRef(ref, { type: 'fill', text, pressEnter }, signal);
   }
 
-  async fillFields(url: string, edits: BrowserFieldEdit[], signal: AbortSignal) {
+  async fillFields(url: string, edits: BrowserFieldEdit[], signal: AbortSignal, observedSubjects?: ReadonlyMap<string, string>) {
     const originTab = this.getActionTabId();
     const window = this.win;
     const tab = originTab ? this.tabs.get(originTab) : undefined;
@@ -1717,6 +1727,9 @@ export class SemanticBrowserEngine {
       const matches = [...this.refRegistry].filter(([, target]) => target.label === edit.label);
       if (matches.length !== 1) return finish(`字段「${edit.label}」未能唯一定位，尚未填写任何字段。`);
       const [ref, target] = matches[0];
+      if (observedSubjects && target.subject !== observedSubjects.get(edit.label)) {
+        return finish(`字段「${edit.label}」的控件在观察后已变化，尚未填写任何字段。请重新观察后再试。`);
+      }
       if (!target.frame?.url || !URL.canParse(target.frame.url) || new URL(target.frame.url).origin !== new URL(url).origin) {
         return finish(`字段「${edit.label}」位于其他站点的子页面，请单独核对该字段。`);
       }

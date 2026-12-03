@@ -28,6 +28,7 @@ export function taskLane(mode: ExecutionMode): 'foreground' | 'background' {
 export class DurableTasks {
   private jobs: StoredTask[];
   private timer?: ReturnType<typeof setInterval>;
+  private wake?: ReturnType<typeof setImmediate>;
   private active = new Map<ReturnType<typeof taskLane>, StoredTask>();
 
   constructor(private file: string, private deps: {
@@ -56,11 +57,29 @@ export class DurableTasks {
     const job: StoredTask = { ...input, id: randomUUID(), status: 'queued', createdAt: at, updatedAt: at };
     this.jobs.push(job);
     this.save();
+    this.requestDrain();
     return job;
   }
 
-  start() { this.timer ??= setInterval(() => this.drain(), 750); }
-  close() { clearInterval(this.timer); this.timer = undefined; }
+  start() {
+    this.timer ??= setInterval(() => this.drain(), 750);
+    this.requestDrain();
+  }
+
+  close() {
+    clearInterval(this.timer);
+    clearImmediate(this.wake);
+    this.timer = undefined;
+    this.wake = undefined;
+  }
+
+  private requestDrain() {
+    if (!this.timer || this.wake) return;
+    this.wake = setImmediate(() => {
+      this.wake = undefined;
+      if (this.timer) this.drain();
+    });
+  }
   ownsSession(id: string) { return this.jobs.some((job) => job.sessionId === id && ['queued', 'running', 'waiting'].includes(job.status)); }
   knows(key: string) { return this.jobs.some((job) => job.key === key); }
   forOwner(owner: RemoteTaskOwner) {
@@ -74,6 +93,7 @@ export class DurableTasks {
     const session = this.deps.session(sessionId);
     if (session?.checkpoint?.assistantMessageId !== assistantId) throw new Error('任务检查点已变化。');
     this.change(job, 'queued');
+    this.requestDrain();
     return true;
   }
 
@@ -174,6 +194,9 @@ export class DurableTasks {
         job.resume = reply.id;
         this.change(job, 'waiting', '运行中断，请核对检查点。');
       } else this.change(job, 'failed', '任务执行中断。');
-    }).finally(() => { this.active.delete(lane); });
+    }).finally(() => {
+      this.active.delete(lane);
+      this.requestDrain();
+    });
   }
 }

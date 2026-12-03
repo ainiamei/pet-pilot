@@ -33,6 +33,7 @@ export function desktopAuthGate(labels: string[], appName?: string): TakeoverGat
 }
 
 export function takeoverMessage(gate: TakeoverGate): string {
+  if (gate.kind === 'ambiguous_target') return '当前界面有多个可能的目标。请在目标窗口确认并操作，再继续任务。';
   if (gate.kind === 'visible_blocker') return '请在目标网页完成接管操作。任务会等待页面阻碍消失。';
   return gate.kind === 'login' ? '目标界面需要登录。请亲自在目标窗口登录，任务会等待你的操作。'
     : '目标界面需要身份验证。请亲自在目标窗口完成验证码、扫码或其他验证。';

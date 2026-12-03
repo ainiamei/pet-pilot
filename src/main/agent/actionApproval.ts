@@ -46,11 +46,12 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
     const ref = String(args.ref ?? '');
     const account = typeof args.accountRef === 'string' ? args.accountRef : undefined;
     const recipient = typeof args.recipientRef === 'string' ? args.recipientRef : undefined;
+    const documentId = await browser.readActionDocumentId();
     const probe = await browser.describeActionTarget?.(ref, account, recipient);
     const explicit = ['submit', 'send', 'upload'].includes(String(args.intent));
     const outbound = explicit || action !== 'click_ref' || probe?.submit || EFFECT_LABEL.test(probe?.label || '');
     if (!outbound) return;
-    if (!probe || (account && !probe.account) || (recipient && !probe.recipient) ||
+    if (!documentId || documentId !== await browser.readActionDocumentId() || !probe || (account && !probe.account) || (recipient && !probe.recipient) ||
       (action === 'upload_files' && !ref)) throw new Error('目标、账号或附件控件未能在当前页面重新核对。');
     const files = action === 'upload_files' && Array.isArray(args.files)
       ? await Promise.all(args.files.map(async (file) => {
@@ -72,7 +73,7 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
         probe.recipient && '接收对象  ' + probe.recipient,
         ...files.map((file) => `附件  ${file.path}，${file.bytes} 字节，更新于 ${file.modified}`)
       ].filter(Boolean).join('\n'),
-      fingerprint: hash([probe, files])
+      fingerprint: hash([documentId, probe, files])
     };
   }
 
@@ -91,7 +92,7 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
     return {
       title: '确认桌面提交',
       detail: [`应用  ${front.appName}`, `窗口  ${front.windowTitle || '请在应用中核对'}`, `目标控件  ${hit.label}`].join('\n'),
-      fingerprint: hash([front.appName, front.windowTitle, hit.app, hit.label, hit.role, hit.ref])
+      fingerprint: hash([front.appName, front.windowId, front.windowTitle, hit.app, hit.label, hit.role, hit.ref])
     };
   }
   if (name === 'visual_screen_fallback' && ['click_xy', 'double_click_xy', 'triple_click_xy', 'drag_path'].includes(action) &&
@@ -105,7 +106,7 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
     return {
       title: action === 'drag_path' ? '确认拖拽涉及的敏感控件' : '确认屏幕上的提交操作',
       detail: [`应用  ${front.appName}`, `窗口  ${front.windowTitle || '请在应用中核对'}`, `目标控件  ${resolved.label}`].join('\n'),
-      fingerprint: hash([front.appName, front.windowTitle, resolved.label, resolved.role, resolved.x, resolved.y])
+      fingerprint: hash([front.appName, front.windowId, front.windowTitle, resolved.label, resolved.role, resolved.x, resolved.y])
     };
   }
   if (name === 'visual_screen_fallback' && action === 'press_hotkey' &&
@@ -116,7 +117,7 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
       title: '确认窗口中的回车操作',
       detail: [`应用  ${front.appName}`, `窗口  ${front.windowTitle || '请在应用中核对'}`,
         front.focusedLabel && '焦点  ' + front.focusedLabel].filter(Boolean).join('\n'),
-      fingerprint: hash([front.appName, front.windowTitle, front.focusedRole, front.focusedLabel])
+      fingerprint: hash([front.appName, front.windowId, front.windowTitle, front.focusedId, front.focusedRole, front.focusedLabel])
     };
   }
 }

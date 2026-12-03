@@ -1,8 +1,10 @@
+import { useEffect, useState } from 'react';
 import type {
 AppSettings
 } from '../../../shared/types';
 import { PersonalConnectionSettings } from '../components/PersonalConnectionSettings';
 import { GrounderSettings } from '../components/GrounderSettings';
+import { ModelVersionSettings } from '../components/ModelVersionSettings';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import type { WorkbenchState } from '../useWorkbenchState';
 
@@ -12,6 +14,20 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
     setConnectionError, setDetectedModels, setPermissions, setSettings, settings, setUpdateFeedInput,
     setUpdaterState, updateFeedInput, updaterState, useSession,
   } = model;
+  const [offline, setOffline] = useState<{
+    textReady: boolean; imageReady: boolean; visionReady: boolean;
+    textModel: string; imageModel: string; visionModel: string;
+  }>();
+  const [offlineRevision, setOfflineRevision] = useState(0);
+  const localTextModelPath = settings?.ai.localTextModelPath;
+  const localImageModelPath = settings?.ai.localImageModelPath;
+  useEffect(() => {
+    let active = true;
+    window.pilotAPI?.offlineModelStatus({ localTextModelPath, localImageModelPath }).then((status: typeof offline) => {
+      if (active) setOffline(status);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [localTextModelPath, localImageModelPath, offlineRevision]);
   if (!settings) return null;
 
   return (
@@ -44,7 +60,58 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
       </section>
       <section id="settings-model" className="panel-card">
         <h2>模型服务</h2>
-        <p className="settings-hint">配置聊天、视觉和知识库使用的模型。</p>
+        <p className="settings-hint">选择本机推理或已配置的模型服务。文生图可在会话里用 /image。</p>
+        <div className="grid-2">
+          <div className="form-field">
+            <label htmlFor="model-mode">推理模式</label>
+            <select id="model-mode" value={settings.ai.modelMode || 'auto'} onChange={(event) => {
+              const modelMode = event.target.value as AppSettings['ai']['modelMode'];
+              setSettings({ ...settings, ai: { ...settings.ai, modelMode } });
+              setDetectedModels([]);
+              setConnectionError('');
+            }}>
+              <option value="auto">自动 · API 优先，内置模型兜底</option>
+              <option value="bundled">仅用内置推理模型</option>
+              <option value="configured">仅用已配置的服务</option>
+            </select>
+          </div>
+          {offline && <p className="settings-hint" role="status">
+            本地推理 {offline.textReady ? offline.textModel + ' 已就绪' : '需要离线版'}<br />
+            本地绘图 {offline.imageReady ? offline.imageModel + ' 已就绪' : '需要离线版'}<br />
+            本地视觉 {offline.visionReady ? offline.visionModel + ' 已就绪' : '需要包含视觉权重的离线版'}
+          </p>}
+        </div>
+        <div className="grid-2">
+          {(['text', 'image'] as const).map((kind) => {
+            const field = kind === 'text' ? 'localTextModelPath' : 'localImageModelPath';
+            const selected = settings.ai[field];
+            return (
+              <div className="form-field" key={kind}>
+                <label>{kind === 'text' ? '本地推理权重' : '本地绘图权重'}</label>
+                <small className="settings-hint" title={selected}>{selected?.split(/[\\/]/).pop() || '使用内置模型'}</small>
+                <div className="theme-choices">
+                  <button type="button" className="btn btn-ghost" onClick={async () => {
+                    try {
+                      const result = await window.pilotAPI.chooseOfflineModel(kind);
+                      if (!result.ok) throw new Error(result.error);
+                      if (!result.file) return;
+                      setSettings((current) => current ? { ...current, ai: { ...current.ai, [field]: result.file } } : current);
+                    } catch (error) {
+                      flashBanner((error as Error).message);
+                    }
+                  }}>{kind === 'text' ? '选择 GGUF' : '选择 SafeTensors'}</button>
+                  {selected && <button type="button" className="btn btn-ghost" onClick={() =>
+                    setSettings((current) => current ? { ...current, ai: { ...current.ai, [field]: undefined } } : current)
+                  }>恢复内置</button>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <ModelVersionSettings onVersionChanged={() => {
+          setOfflineRevision((value) => value + 1);
+          setDetectedModels([]);
+        }} />
         <div className="grid-2" style={{ marginTop: 8 }}>
           <div className="form-field">
             <label>接口协议</label>
@@ -135,8 +202,8 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
                     const result = await window.pilotAPI.detectModels(settings.ai);
                     if (!result.ok) setConnectionError(result.error);
                     else if (result.models.length) {
-                      setDetectedModels(result.models);
-                      flashBanner(`已检测到 ${result.models.length} 个模型`);
+                      if (!result.bundled) setDetectedModels(result.models);
+                      flashBanner(result.bundled ? `内置模型 ${result.models[0]} 已就绪` : `已检测到 ${result.models.length} 个模型`);
                     } else {
                       setConnectionError('服务已连接，模型列表为空。可手动填写可用模型名称。');
                     }
@@ -186,6 +253,11 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
           </div>
         </div>
 
+        <label className="settings-hint">
+          <input type="checkbox" checked={settings.ai.harnessLearningEnabled !== false}
+            onChange={(event) => setSettings({ ...settings, ai: { ...settings.ai, harnessLearningEnabled: event.target.checked } })} />
+          {' '}从核验结果和误操作反馈中学习
+        </label>
         <GrounderSettings config={settings.ai} onChange={(patch) => setSettings({ ...settings, ai: { ...settings.ai, ...patch } })} />
 
         <div className="grid-2" style={{ marginTop: 10 }}>

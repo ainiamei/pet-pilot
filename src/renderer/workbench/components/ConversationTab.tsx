@@ -1,7 +1,5 @@
-import React from 'react';
-import type {
-ExecutionMode
-} from '../../../shared/types';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorkerStatus, ToolCallEntry } from '../../../shared/types';
 import { ComposerCommands } from './ComposerCommands';
 import { ResearchOptionsPanel } from './ResearchOptionsPanel';
 import { RichMarkdownView } from './RichMarkdownView';
@@ -12,18 +10,200 @@ import type { WorkbenchState } from '../useWorkbenchState';
 import { ToolbarButton, describeToolCall } from '../useWorkbenchState';
 import { WindowedMessage } from './WindowedMessage';
 
+function GeneratedImage({ sessionId, file }: { sessionId: string; file: string }) {
+  const [src, setSrc] = useState<string>();
+  useEffect(() => {
+    let active = true;
+    window.pilotAPI.previewGeneratedImage({ sessionId, file }).then((data: string | null) => {
+      if (active && data) setSrc(data);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [sessionId, file]);
+  return src ? <img className="generated-image" src={src} alt="本地生成的图片" loading="lazy" /> : null;
+}
+
+function ChatPrompt({ content, attachments, sourceContext }: Pick<ChatMessage, 'content' | 'attachments' | 'sourceContext'>) {
+  return <div className="msg-user">
+    <div>{content}</div>
+    {sourceContext && <details><summary>已授权的事件资料</summary><pre>{sourceContext}</pre></details>}
+    {Boolean(attachments?.length) && <div className="attach-pills">
+      {attachments?.map((file) => <span className="attach-pill" key={file}>
+        {file.split(/[\\/]/).pop()?.replace(/^截图-[0-9a-f-]+\.png$/, '剪贴板截图')}
+      </span>)}
+    </div>}
+  </div>;
+}
+
+function ResponseStatus({ text, waiting = true }: { text: string; waiting?: boolean }) {
+  return <div className="response-status" role="status" aria-atomic="true">
+    <span className={waiting ? 'response-indicator' : 'response-indicator paused'} aria-hidden="true" />
+    <span>{text}</span>
+  </div>;
+}
+
+function ElapsedTime({ startedAt }: { startedAt: number }) {
+  const [elapsed, setElapsed] = useState(() => Date.now() - startedAt);
+  useEffect(() => {
+    const update = () => setElapsed(Date.now() - startedAt);
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+  return <span>{Math.floor(Math.max(0, elapsed) / 1000)} 秒</span>;
+}
+
+function ReplyActions({ message, session, model }: { message: ChatMessage; session: AgentSession; model: WorkbenchState }) {
+  const menu = useRef<HTMLDetailsElement>(null);
+  const { desktopAvailable, exportReply, flashBanner } = model;
+  const closeMenu = () => {
+    if (!menu.current) return;
+    menu.current.open = false;
+    menu.current.querySelector('summary')?.focus();
+  };
+  return <div className="reply-actions" role="group" aria-label="回复操作">
+    <ToolbarButton icon="copy" label="复制回复" onClick={async () => {
+      try {
+        await navigator.clipboard.writeText(message.content);
+        flashBanner('已复制回复');
+      } catch {
+        flashBanner('复制失败，可选中回复文本手动复制。');
+      }
+    }} />
+    {desktopAvailable && <details ref={menu} className="reply-menu" onKeyDown={(event) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      closeMenu();
+    }}>
+      <summary className="icon-button" aria-label="更多回复操作" title="更多回复操作"><WorkbenchIcon name="more" /></summary>
+      <div className="reply-menu-items">
+        <button type="button" className="link-btn" onClick={async () => {
+          closeMenu();
+          try {
+            await window.pilotAPI.changeCanvas({ type: 'pin', card: { kind: 'answer', title: session.title,
+              source: '工作台回复', text: message.content } });
+            flashBanner('已钉入灵感画布');
+          } catch (error) { flashBanner((error as Error).message); }
+        }}>钉入灵感画布</button>
+        {([['docx', 'Word'], ['pdf', 'PDF'], ['csv', 'CSV'], ['pptx', 'PPT']] as const).map(([format, label]) => (
+          <button key={format} type="button" className="link-btn" onClick={() => {
+            closeMenu();
+            void exportReply(message.content, format);
+          }}>导出 {label}</button>
+        ))}
+      </div>
+    </details>}
+  </div>;
+}
+
+function ToolRecord({ tool, message, sessionId, model }: { tool: ToolCallEntry; message: ChatMessage; sessionId: string; model: WorkbenchState }) {
+  const [open, setOpen] = useState(false);
+  const { badge, summary } = describeToolCall(tool);
+  const status = tool.status === 'running' ? '执行中' : tool.status === 'awaiting_approval' ? '待审批' :
+    tool.status === 'error' ? '失败' : '完成';
+  return <details className="tool-card" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary className="tool-header">
+      <WorkbenchIcon name={tool.status === 'error' ? 'alert' : tool.status === 'running' ? 'activity' : 'check'} />
+      <span className="tool-name">{badge.replace(/^(?:\p{Extended_Pictographic}|\uFE0F|\s)+/u, '')}</span>
+      {summary && <span className="tool-summary-arg" title={summary}>{summary}</span>}
+      <span className="tool-meta">{status}{tool.durationMs !== undefined ? ` · ${tool.durationMs} ms` : ''}</span>
+      <WorkbenchIcon name="down" />
+    </summary>
+    {open && <div className="tool-body">
+      <strong>调用参数</strong>
+      <pre>{JSON.stringify(tool.args, null, 2)}</pre>
+      {tool.result && <><strong>执行返回</strong><pre>{tool.result}</pre></>}
+      {model.desktopAvailable && message.runStatus !== 'running' && (
+        <button type="button" className="link-btn" aria-pressed={message.wrongActionToolId === tool.id} onClick={async () => {
+          try {
+            const flag = message.wrongActionToolId !== tool.id;
+            const saved = await window.pilotAPI.flagWrongAction(sessionId, message.id, flag, tool.id);
+            if (saved) model.flashBanner(flag ? '已记录这一步的反馈。' : '已撤销这一步的反馈。');
+          } catch (error) { model.flashBanner((error as Error).message); }
+        }}>{message.wrongActionToolId === tool.id ? '撤销这一步的反馈' : '标记这一步误操作'}</button>
+      )}
+    </div>}
+  </details>;
+}
+
+function TurnActivity({ message, sessionId, plan, workers, model }: {
+  message: ChatMessage; sessionId: string; plan: PlanStep[]; workers: SubAgentWorkerStatus[]; model: WorkbenchState;
+}) {
+  const [open, setOpen] = useState(false);
+  const count = message.toolCalls?.length ?? 0;
+  const running = message.runStatus === 'running';
+  if (!count && !plan.length && !workers.length) return null;
+  return <details className="turn-activity" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>
+      <WorkbenchIcon name="activity" />
+      <span>{running ? '查看执行进度' : '执行记录'}</span>
+      {count > 0 && <span className="activity-meta">{count} 次工具调用</span>}
+      <WorkbenchIcon name="down" />
+    </summary>
+    {open && <div className="activity-details">
+      {plan.length > 0 && <ol className="activity-plan" aria-label="执行计划">{plan.map((step, index) => (
+        <li key={index}>{step.title} <span>{step.status === 'done' ? '完成' : step.status === 'in_progress' ? '执行中' : '待执行'}</span></li>
+      ))}</ol>}
+      {workers.length > 0 && <ul className="activity-workers" aria-label="并行任务">{workers.map((worker) => (
+        <li key={worker.id}>{worker.title} <span>{worker.stepText}</span></li>
+      ))}</ul>}
+      {message.toolCalls?.map((tool) => <ToolRecord key={tool.id} tool={tool} message={message} sessionId={sessionId} model={model} />)}
+      {model.desktopAvailable && count > 0 && !running && <div className="turn-recovery">
+        <button type="button" className="link-btn" aria-pressed={Boolean(message.wrongAction)} onClick={async () => {
+          try {
+            await window.pilotAPI.flagWrongAction(sessionId, message.id, !message.wrongAction);
+          } catch (error) { model.flashBanner((error as Error).message); }
+        }}>{message.wrongAction ? '取消误操作标注' : '标记误操作'}</button>
+        {message.wrongAction && !message.regressionCase && <button type="button" className="link-btn" onClick={async () => {
+          try {
+            const result = await window.pilotAPI.recordRegression(sessionId, message.id);
+            model.flashBanner(result.ok ? '已保存匿名回归类别和用例编号。' : result.error);
+          } catch (error) { model.flashBanner((error as Error).message); }
+        }}>加入匿名回归</button>}
+        {message.regressionCase && <span className="tier-tag">已加入匿名回归</span>}
+      </div>}
+    </div>}
+  </details>;
+}
+
 export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const {
-    activePlan, attachments, browserState, chatEndRef, chooseCommand, commandIndex, commandOptions,
+    activePlan, attachments, browserState, chooseCommand, commandIndex, commandOptions,
     compactConversation, compacting, composerError, composerInput, currentSession, currentSessionId,
-    desktopAvailable, execMode, expandedTools, exportReply, flashBanner, handleSend, isBusy,
-    isRecordingVoice, latestTurn, pastedImages, pastingImages, presence, promptInput, replayingSkill,
-    researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner, selectedSkill,
-    setActiveArtifact, setCommandIndex, setCommandsDismissed, setCurrentSessionId, setExpandedTools,
+    desktopAvailable, execMode, flashBanner, handleSend, isBusy,
+    isRecordingVoice, latestTurn, pastedImages, pastingImages, pendingTurn, presence, promptInput, replayingSkill,
+    researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner, scheduledTurn, selectedSkill,
+    setActiveArtifact, setCommandIndex, setCommandsDismissed, setCurrentSessionId,
     setInspectorTab, setPastingImages, setResearchPlan, setResearchSelection, setSettings,
-    setShowInspector, settings, showInspector, toggleVoiceInput, toolbarNavigation, turnNow,
+    setShowInspector, settings, showInspector, stopTurnId, stopTurn, toggleVoiceInput, toolbarNavigation,
     turnRunning, updateDraft, useSession,
   } = model;
+  const scroller = useRef<HTMLDivElement>(null);
+  const followTail = useRef(true);
+  const [awayFromTail, setAwayFromTail] = useState(false);
+  const [stopping, setStopping] = useState('');
+  const currentPresence = presence.sessionId === currentSessionId ? presence : undefined;
+  const approval = currentPresence?.phase === 'approval_needed' ? currentPresence.pendingApproval : undefined;
+  const activeWorkers = currentPresence?.swarmWorkers ?? [];
+  const runStatusText = approval ? '等待你的审批' : (isBusy && currentPresence?.statusText) ||
+    (latestTurn?.content ? '正在回复…' : '正在准备回复…');
+  const canSendParallel = execMode === 'background' || execMode === 'deep_research' || /^\/research\s/i.test(promptInput.trimStart());
+  const submitPending = Boolean(pendingTurn && !pendingTurn.executionId);
+
+  const followLatest = () => {
+    followTail.current = true;
+    setAwayFromTail(false);
+    const viewport = scroller.current;
+    if (viewport) viewport.scrollTop = viewport.scrollHeight;
+  };
+  useLayoutEffect(followLatest, [currentSessionId]);
+  useLayoutEffect(() => {
+    if (!followTail.current) return;
+    const frame = requestAnimationFrame(() => {
+      const viewport = scroller.current;
+      if (followTail.current && viewport) viewport.scrollTop = viewport.scrollHeight;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [currentSession?.messages, pendingTurn, scheduledTurn, approval, runStatusText]);
 
   return (
     <>
@@ -31,11 +211,8 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         <div className="topbar-start">
           {toolbarNavigation}
           <div className="topbar-title">
-            <span title={currentSession?.title}>{currentSession?.title || '工作台'}</span>
+            <span title={currentSession?.title}>{currentSession?.title || '新聊天'}</span>
             {saveBanner && <span className="phase-badge" role="status">{saveBanner}</span>}
-            {presence.phase !== 'idle' && presence.sessionId === currentSessionId && (
-              <span className="phase-badge" title={presence.statusText}>{presence.statusText || presence.phase}</span>
-            )}
           </div>
         </div>
         <div className="topbar-actions" role="group" aria-label="窗口工具">
@@ -66,53 +243,6 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
       {browserState?.open && (
         <ControlledBrowserBar state={browserState} onCommand={(command) => window.pilotAPI.controlledBrowserAction(command)} />
       )}
-      {activePlan.length > 0 && (
-        <div className="plan-banner">
-          <div className="plan-banner-title">{'📋 任务执行计划 (Codex Plan Tracker)'}</div>
-          <div className="plan-steps-row">
-            {activePlan.map((step, i) => (
-              <span className={`plan-chip ${step.status}`} key={i}>
-                {step.status === 'done' ? '✓ ' : step.status === 'in_progress' ? '⏳ ' : '○ '}
-                {step.title}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-      {turnRunning && presence.swarmWorkers && presence.swarmWorkers.length > 0 && (
-        <div
-          className="plan-banner"
-          style={{
-            borderColor: 'rgba(167, 139, 250, 0.45)'
-          }}
-        >
-          <div
-            className="plan-banner-title"
-            style={{
-              color: 'var(--accent-text)'
-            }}
-          >
-            {'🐝 多智能体并行协同集群 ('}
-            {presence.swarmWorkers.filter((w) => w.status === 'done').length}
-            {'/'}
-            {presence.swarmWorkers.length}
-            {' 完成 · 桌面宠物同步展示进度条)'}
-          </div>
-          <div className="plan-steps-row">
-            {presence.swarmWorkers.map((w) => (
-              <span
-                className={`plan-chip ${w.status === 'done' ? 'done' : w.status === 'error' ? 'failed' : 'in_progress'}`}
-                key={w.id}
-              >
-                {w.status === 'done' ? '✓ ' : w.status === 'error' ? '✕ ' : '⏳ '}
-                {w.title}
-                {' · '}
-                {w.stepText}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
       {currentSession?.checkpoint && currentSession.messages.some((message) =>
         message.id === currentSession.checkpoint?.assistantMessageId && message.runStatus === 'awaiting_user') && !turnRunning && (
         <section className="takeover-banner" aria-label="需要接管">
@@ -127,8 +257,16 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           }}>我已完成，立即继续</button>
         </section>
       )}
-      <div
+      <div className="chat-viewport">
+      <div ref={scroller}
         className="chat-scroll"
+        onScroll={(event) => {
+          const viewport = event.currentTarget;
+          const nearTail = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 56;
+          if (followTail.current === nearTail) return;
+          followTail.current = nearTail;
+          setAwayFromTail(!nearTail);
+        }}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
@@ -145,289 +283,124 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             <div>{currentSession.rollingSummary}</div>
           </details>
         )}
-        {!currentSession || currentSession.messages.length === 0 ? (
+        {!currentSession?.messages.length && !pendingTurn && !scheduledTurn && (
           <div className="empty-hero">
             <h2>今天想处理什么？</h2>
-            <p>写下任务，拖入文件，或粘贴截图后提问。</p>
             <div className="starter-grid">
-              {[
-                ['tasks', '计算结果', '用系统计算器计算 256 × 64，并告诉我结果。'],
-                ['settings', '查看系统状态', '用表格整理当前系统音量、外观和前台应用。'],
-                ['globe', '总结网页', '打开 Hacker News，概括首页第一条新闻的要点。'],
-                ['folder', '梳理工作目录', '列出当前工作目录的主要文件夹，概括各自用途。']
-              ].map(([icon, label, hint]) => (
+              {([
+                ['tasks', '解释一个概念', '用一个简单例子解释什么是复利。'],
+                ['globe', '搜索并整理资料', '/search 今天值得关注的科技新闻'],
+                ['folder', '梳理工作目录', '列出当前工作目录的主要文件夹并概括各自用途。']
+              ] as const).map(([icon, label, hint]) => (
                 <button key={label} type="button" className="starter-card" onClick={() => {
                   updateDraft({ prompt: hint });
-                  document.querySelector<HTMLTextAreaElement>('.composer-textarea')?.focus();
+                  composerInput.current?.focus();
                 }}>
-                  <WorkbenchIcon name={icon as 'tasks' | 'settings' | 'globe' | 'folder'} />
-                  <span><strong>{label}</strong><span>{hint}</span></span>
+                  <WorkbenchIcon name={icon} />
+                  <span>{label}</span>
                 </button>
               ))}
             </div>
           </div>
-        ) : (
-          currentSession.messages.map((msg, index, history) => (
-            <WindowedMessage key={msg.id} defer={history.length > 80 && index < history.length - 12}
-              estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19 + (msg.toolCalls?.length ?? 0) * 32)}>
-            {() => <>
-              {msg.role === 'user' ? (
-                <div className="msg-user">
-                  <div>{msg.content}</div>
-                  {msg.sourceContext && <details><summary>已授权的事件资料</summary><pre>{msg.sourceContext}</pre></details>}
-                  {msg.attachments && msg.attachments.length > 0 && (
-                    <div className="attach-pills">
-                      {msg.attachments.map((p) => (
-                        <span className="attach-pill" key={p}>
-                          {'📎 '}
-                          {p.split(/[\\/]/).pop()?.replace(/^截图-[0-9a-f-]+\.png$/, '剪贴板截图')}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="msg-assistant">
-                  {msg.content && (
-                    <RichMarkdownView text={msg.content} onOpenPreview={(item) => {
-                      setActiveArtifact({ sessionId: currentSession.id, item });
-                      setInspectorTab('artifacts');
-                      setShowInspector(true);
-                    }} />
-                  )}
-                  {desktopAvailable && msg.content && msg.runStatus !== 'running' && (
-                    <button type="button" className="link-btn" onClick={async () => {
+        )}
+        {currentSession?.messages.map((msg, index, history) => (
+          <WindowedMessage key={msg.id} defer={history.length > 80 && index < history.length - 12}
+            estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
+            {() => msg.role === 'user' ? <ChatPrompt {...msg} /> : (
+              <div className="msg-assistant">
+                {msg.runStatus === 'running' && (
+                  <ResponseStatus text={runStatusText} waiting={!approval} />
+                )}
+                <TurnActivity message={msg} sessionId={currentSession.id} model={model}
+                  plan={msg.id === latestTurn?.id && msg.runStatus === 'running' ? activePlan : []}
+                  workers={msg.id === latestTurn?.id && msg.runStatus === 'running' ? activeWorkers : []} />
+                {msg.content && (
+                  <RichMarkdownView text={msg.content} onOpenPreview={(item) => {
+                    setActiveArtifact({ sessionId: currentSession.id, item });
+                    setInspectorTab('artifacts');
+                    setShowInspector(true);
+                  }} />
+                )}
+                {desktopAvailable && Boolean(msg.morningActions?.length) && <div className="chat-artifact-links" aria-label="晨间简报操作">
+                  {msg.morningActions?.map((action) => <button type="button" key={action.id} className="btn btn-ghost"
+                    disabled={turnRunning} onClick={() => void handleSend(action.prompt)}>{action.label}</button>)}
+                </div>}
+                {desktopAvailable && msg.artifacts?.filter((file) => /(?:^|[\\/])PetPilot-[a-f0-9-]{12}\.png$/.test(file))
+                  .map((file) => <GeneratedImage key={file} sessionId={currentSession.id} file={file} />)}
+                {desktopAvailable && Boolean(msg.artifacts?.length) && (
+                  <div className="chat-artifact-links" aria-label="交付文件">
+                    {msg.artifacts?.map((file) => <React.Fragment key={file}><button type="button" className="btn btn-ghost"
+                      onClick={async () => {
+                        const found = await window.pilotAPI.revealArtifact({ sessionId: currentSessionId, file });
+                        if (!found) flashBanner('这个文件已移动或不存在。');
+                      }}>
+                      <WorkbenchIcon name="folder" />{file.split(/[\\/]/).pop()}
+                    </button>{/\.(pptx|docx|xlsx)$/i.test(file) && <button type="button" className="btn btn-ghost" onClick={async () => {
+                      flashBanner('正在复核 Office 文件。');
                       try {
-                        await window.pilotAPI.changeCanvas({ type: 'pin', card: { kind: 'answer', title: currentSession.title,
-                          source: '工作台回复', text: msg.content } });
-                        flashBanner('已钉入灵感画布。');
+                        const audited = await window.pilotAPI.auditArtifact(currentSession.id, file);
+                        if (!audited.ok) throw new Error(audited.error);
+                        const qa = audited.result;
+                        flashBanner(qa.issues.length ? qa.issues.slice(0, 3).join('。') : qa.rendered
+                          ? `已重开并核验 ${qa.renderedPages} 页。${qa.unresolvedFormulas ? `有 ${qa.unresolvedFormulas} 个公式待重算。` : ''}`
+                          : '已通过结构检查。');
                       } catch (error) { flashBanner((error as Error).message); }
-                    }}>钉入灵感画布</button>
-                  )}
-                  {desktopAvailable && Boolean(msg.morningActions?.length) && <div className="chat-artifact-links" aria-label="晨间简报操作">
-                    {msg.morningActions?.map((action) => <button type="button" key={action.id} className="btn btn-ghost"
-                      disabled={turnRunning} onClick={() => void handleSend(action.prompt)}>{action.label}</button>)}
-                  </div>}
-                  {desktopAvailable && Boolean(msg.artifacts?.length) && (
-                    <div className="chat-artifact-links" aria-label="交付文件">
-                      {msg.artifacts?.map((file) => <React.Fragment key={file}><button type="button" className="btn btn-ghost"
-                        onClick={async () => {
-                          const found = await window.pilotAPI.revealArtifact({ sessionId: currentSessionId, file });
-                          if (!found) flashBanner('这个文件已移动或不存在。');
-                        }}>
-                        <WorkbenchIcon name="folder" />{file.split(/[\\/]/).pop()}
-                      </button>{/\.(pptx|docx|xlsx)$/i.test(file) && <button type="button" className="btn btn-ghost" onClick={async () => {
-                        flashBanner('正在复核 Office 文件。');
+                    }}>核验 {file.split(/[\\/]/).pop()}</button>}</React.Fragment>)}
+                  </div>
+                )}
+                {msg.content && msg.runStatus !== 'running' && <ReplyActions message={msg} session={currentSession} model={model} />}
+                {!turnRunning && msg.runStatus !== 'running' && currentSession.checkpoint?.assistantMessageId === msg.id && (
+                  <div className="turn-recovery">
+                    {currentSession.checkpoint.browserTabId && currentSession.checkpoint.browserUrl && currentSession.checkpoint.browserProfile && (
+                      <button type="button" className="link-btn" onClick={async () => {
                         try {
-                          const audited = await window.pilotAPI.auditArtifact(currentSession.id, file);
-                          if (!audited.ok) throw new Error(audited.error);
-                          const qa = audited.result;
-                          flashBanner(qa.issues.length ? qa.issues.slice(0, 3).join('。') : qa.rendered
-                            ? `已重开并核验 ${qa.renderedPages} 页。${qa.unresolvedFormulas ? `有 ${qa.unresolvedFormulas} 个公式待重算。` : ''}`
-                            : '已通过结构检查。');
-                        } catch (error) { flashBanner((error as Error).message); }
-                      }}>核验 {file.split(/[\\/]/).pop()}</button>}</React.Fragment>)}
-                    </div>
-                  )}
-                  {msg.content && msg.runStatus !== 'running' && desktopAvailable && (
-                    <div className="reply-actions" role="group" aria-label="导出回复">
-                      <button type="button" className="link-btn" onClick={() => void exportReply(msg.content, 'docx')}>导出 Word</button>
-                      <button type="button" className="link-btn" onClick={() => void exportReply(msg.content, 'pdf')}>导出 PDF</button>
-                      <button type="button" className="link-btn" onClick={() => void exportReply(msg.content, 'csv')}>导出 CSV</button>
-                      <button type="button" className="link-btn" onClick={() => void exportReply(msg.content, 'pptx')}>导出 PPT</button>
-                    </div>
-                  )}
-                  {msg.toolCalls && msg.toolCalls.length > 0 && (
-                    <div className="tool-list">
-                      {msg.toolCalls.map((tc) => {
-                        const open = Boolean(expandedTools[tc.id]);
-                        const { badge, summary } = describeToolCall(tc);
-                        const statusIcon =
-                          tc.status === 'running'
-                            ? '⏳'
-                            : tc.status === 'awaiting_approval'
-                              ? '⚠️'
-                              : tc.status === 'error'
-                                ? '❌'
-                                : '✅';
-                        return (
-                          <div
-                            className={`tool-card ${tc.name === 'desktop_app_control' || tc.name === 'browser_control' || tc.name === 'execute_gui_macro' || tc.name.startsWith('mcp__') || tc.name.startsWith('plugin__') ? 'computer' : ''}`}
-                            key={tc.id}
-                          >
-                            <div
-                              className="tool-header"
-                              onClick={() =>
-                                setExpandedTools((p) => ({
-                                  ...p,
-                                  [tc.id]: !open
-                                }))
-                              }
-                            >
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  minWidth: 0
-                                }}
-                              >
-                                <span
-                                  style={{
-                                    marginRight: 6
-                                  }}
-                                >
-                                  {statusIcon}
-                                </span>
-                                <span className="tool-badge-pill">{badge}</span>
-                                <span
-                                  className="tool-summary-arg"
-                                  style={{
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap'
-                                  }}
-                                >
-                                  {summary}
-                                </span>
-                              </div>
-                              <span
-                                className="tool-meta"
-                                style={{
-                                  flexShrink: 0
-                                }}
-                              >
-                                {tc.durationMs !== void 0 ? `${tc.durationMs}ms · ` : ''}
-                                {open ? '收起 ▲' : '详情 ▼'}
-                              </span>
-                            </div>
-                            {open && (
-                              <div className="tool-body">
-                                <div
-                                  style={{
-                                    color: 'var(--muted)'
-                                  }}
-                                >
-                                  {'调用参数: '}
-                                  {JSON.stringify(tc.args, null, 2)}
-                                </div>
-                                {tc.result && (
-                                  <div
-                                    style={{
-                                      marginTop: 8,
-                                      color: 'var(--accent-text)'
-                                    }}
-                                  >
-                                    {'执行返回:'}
-                                    <div
-                                      style={{
-                                        marginTop: 4
-                                      }}
-                                    >
-                                      {tc.result}
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                  {desktopAvailable && Boolean(msg.toolCalls?.length) && msg.runStatus !== 'running' && (
-                    <div className="turn-recovery">
-                      <button type="button" className="link-btn" aria-pressed={Boolean(msg.wrongAction)}
-                        onClick={() => void window.pilotAPI.flagWrongAction(currentSession.id, msg.id, !msg.wrongAction)}>
-                        {msg.wrongAction ? '取消误操作标注' : '标记误操作'}
-                      </button>
-                      {msg.wrongAction && !msg.regressionCase && <button type="button" className="link-btn" onClick={async () => {
-                        const result = await window.pilotAPI.recordRegression(currentSession.id, msg.id);
-                        flashBanner(result.ok ? '已保存匿名回归类别和用例编号。' : result.error);
-                      }}>加入匿名回归</button>}
-                      {msg.regressionCase && <span className="tier-tag">已加入匿名回归</span>}
-                    </div>
-                  )}
-                  {!turnRunning && msg.runStatus !== 'running' && currentSession.checkpoint?.assistantMessageId === msg.id && (
-                    <div className="turn-recovery">
-                      {currentSession.checkpoint.browserTabId && currentSession.checkpoint.browserUrl && currentSession.checkpoint.browserProfile && (
-                        <button type="button" className="link-btn" onClick={async () => {
-                          try {
-                            const result = await window.pilotAPI.reopenCheckpointPage(currentSession.id, msg.id);
-                            if (!result.ok) flashBanner(result.error);
-                          } catch (error) { flashBanner((error as Error).message); }
-                        }}>打开检查点网页</button>
-                      )}
-                      <button type="button" className="btn btn-ghost" onClick={async () => {
-                        try {
-                          const result = await window.pilotAPI.resumeTask(currentSession.id, msg.id);
+                          const result = await window.pilotAPI.reopenCheckpointPage(currentSession.id, msg.id);
                           if (!result.ok) flashBanner(result.error);
                         } catch (error) { flashBanner((error as Error).message); }
-                      }}>
-                        {msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
-                      </button>
-                    </div>
-                  )}
-                  {(msg.failed || msg.runStatus === 'stopped') && currentSession.messages[index - 1]?.role === 'user' && (
-                    <div className="turn-recovery">
-                      <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1])}>
-                        恢复指令到输入框
-                      </button>
-                    </div>
-                  )}
-                  {presence.phase === 'approval_needed' &&
-                    presence.pendingApproval &&
-                    presence.sessionId === currentSession.id && (
-                      <div className="inline-approval">
-                        <div>
-                          <strong>
-                            {'⚠️ '}
-                            {presence.pendingApproval.title}
-                          </strong>
-                          <div
-                            style={{
-                              fontSize: 12,
-                              color: 'var(--secondary)', whiteSpace: 'pre-wrap'
-                            }}
-                          >
-                            {presence.pendingApproval.detail}
-                          </div>
-                        </div>
-                        <div
-                          style={{
-                            display: 'flex',
-                            gap: 8
-                          }}
-                        >
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            onClick={() =>
-                              window.pilotAPI.resolveApproval(presence.pendingApproval!.id, true)
-                            }
-                          >
-                            {'✅ 批准执行'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-danger"
-                            onClick={() =>
-                              window.pilotAPI.resolveApproval(presence.pendingApproval!.id, false)
-                            }
-                          >
-                            {'✕ 拦截'}
-                          </button>
-                        </div>
-                      </div>
+                      }}>打开检查点网页</button>
                     )}
-                </div>
-              )}
-            </>}
-            </WindowedMessage>
-          ))
-        )}
-        <div ref={chatEndRef} />
+                    <button type="button" className="btn btn-ghost" onClick={async () => {
+                      try {
+                        const result = await window.pilotAPI.resumeTask(currentSession.id, msg.id);
+                        if (!result.ok) flashBanner(result.error);
+                      } catch (error) { flashBanner((error as Error).message); }
+                    }}>
+                      {msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
+                    </button>
+                  </div>
+                )}
+                {(msg.failed || msg.runStatus === 'stopped') && currentSession.messages[index - 1]?.role === 'user' && (
+                  <div className="turn-recovery">
+                    <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1])}>
+                      恢复指令到输入框
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </WindowedMessage>
+        ))}
+        {pendingTurn && <div className="msg-block"><ChatPrompt content={pendingTurn.prompt} attachments={pendingTurn.attachments} /></div>}
+        {(pendingTurn || (scheduledTurn && latestTurn?.runStatus !== 'running')) && <div className="msg-block">
+          <ResponseStatus text={!pendingTurn?.executionId && pendingTurn ? '正在提交…' :
+            scheduledTurn?.status === 'running' ? '正在准备回复…' : '已排队，等待开始…'} />
+        </div>}
+        {approval && <div className="inline-approval" aria-label="操作审批">
+          <div>
+            <strong>{approval.title}</strong>
+            <div className="approval-detail">{approval.detail}</div>
+          </div>
+          <div className="approval-actions">
+            <button type="button" className="btn btn-primary" onClick={() => void window.pilotAPI.resolveApproval(approval.id, true)}>批准执行</button>
+            <button type="button" className="btn btn-danger" onClick={() => void window.pilotAPI.resolveApproval(approval.id, false)}>拦截</button>
+          </div>
+        </div>}
       </div>
-      <div className="composer-wrap">
+      {awayFromTail && <button type="button" className="chat-jump" onClick={followLatest}>
+        <WorkbenchIcon name="down" /> 回到最新
+      </button>}
+      </div>
+      <div className="composer-wrap chat-composer">
         <div className="composer-box">
           {(attachments.length > 0 || pastedImages.length > 0) && (
             <div className="attach-pills composer-attachments">
@@ -479,7 +452,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           <textarea
             ref={composerInput}
             className="composer-textarea"
-            placeholder={selectedSkill ? '输入要交给该技能的任务…' : '下达任务，或输入 / 查看命令…'}
+            placeholder={selectedSkill ? '输入要交给该技能的任务…' : '提问、交代任务，或输入 / 查看命令…'}
             aria-autocomplete="list"
             aria-controls={commandOptions.length ? 'composer-commands' : undefined}
             aria-activedescendant={commandOptions.length ? `composer-command-${Math.min(commandIndex, commandOptions.length - 1)}` : undefined}
@@ -542,10 +515,12 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             <div className="composer-left">
               <select
                 className="mode-select"
+                aria-label="回复模式"
                 value={execMode}
                 onChange={(e) => updateDraft({ mode: e.target.value as ExecutionMode })}
               >
-                <option value="auto">全能操控</option>
+                <option value="auto">自动</option>
+                <option value="chat">纯对话</option>
                 <option value="safe_code">代码与受控浏览器</option>
                 <option value="background">后台文件任务</option>
                 <option value="deep_research">深度研究</option>
@@ -561,23 +536,34 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 <span>{isRecordingVoice ? '聆听中…' : '语音'}</span>
               </button>
             </div>
-            <div>
-              {turnRunning && execMode !== 'background' && execMode !== 'deep_research' && !/^\/research\s/i.test(promptInput.trimStart()) ? (
+            <div className="composer-actions">
+              {stopTurn && (
                 <button
                   type="button"
-                  className="btn btn-danger"
-                  onClick={() => window.pilotAPI.stopAgentRun()}
+                  className="btn stop-turn-button"
+                  disabled={stopping === stopTurnId}
+                  onClick={async () => {
+                    composerInput.current?.focus({ preventScroll: true });
+                    setStopping(stopTurnId ?? '');
+                    if (!await stopTurn()) setStopping('');
+                  }}
                 >
-                  {'⏹ 停止执行 (Cmd+.)'}
+                  <WorkbenchIcon name="stop" />
+                  {stopping === stopTurnId ? '正在停止…' : '停止'}
                 </button>
-              ) : (
+              )}
+              {(!turnRunning || canSendParallel || submitPending || !stopTurn) && (
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={!desktopAvailable || pastingImages || compacting || Boolean(replayingSkill)}
-                  onClick={() => handleSend()}
+                  disabled={!desktopAvailable || submitPending || (turnRunning && !canSendParallel) ||
+                    (!promptInput.trim() && !attachments.length && !pastedImages.length) || pastingImages || compacting || Boolean(replayingSkill)}
+                  onClick={() => {
+                    composerInput.current?.focus({ preventScroll: true });
+                    void handleSend();
+                  }}
                 >
-                  <span>发送</span>
+                  <span>{submitPending ? '正在提交…' : '发送'}</span>
                   <WorkbenchIcon name="send" />
                 </button>
               )}
@@ -592,6 +578,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         {currentSession && currentSession.messages.length > 0 && (
           <div className="conversation-usage">
             <div className="usage-numbers" aria-label="Token 用量">
+              {latestTurn?.bundledInference && <span>本地推理</span>}
               {latestTurn?.usage && (
                 <span
                   title={latestTurn.usage.estimated ? '部分用量由客户端估算' : '服务商返回的用量'}
@@ -601,9 +588,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   {latestTurn.usage.completionTokens.toLocaleString()} 输出
                 </span>
               )}
-              {latestTurn && (turnRunning || latestTurn.durationMs !== undefined) && (
-                <span>{((turnRunning ? Math.max(0, turnNow - latestTurn.createdAt) : latestTurn.durationMs ?? 0) / 1000).toFixed(1)} 秒</span>
-              )}
+              {latestTurn?.firstTokenMs !== undefined && <span title="从开始执行到收到首段文字">首字 {(latestTurn.firstTokenMs / 1000).toFixed(1)} 秒</span>}
+              {latestTurn?.runStatus === 'running' ? <ElapsedTime startedAt={latestTurn.createdAt} /> :
+                latestTurn?.durationMs !== undefined && <span>用时 {(latestTurn.durationMs / 1000).toFixed(1)} 秒</span>}
               {currentSession.tokenStats && (
                 <span>
                   累计 {currentSession.tokenStats.estimated ? '约 ' : ''}
@@ -614,7 +601,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             <button
               type="button"
               className="link-btn"
-              disabled={isBusy || compacting || currentSession.messages.length < 4}
+              disabled={isBusy || turnRunning || compacting || currentSession.messages.length < 4}
               onClick={() => {
                 updateDraft({ error: '' });
                 void compactConversation().catch((error) => updateDraft({ error: (error as Error).message }));
