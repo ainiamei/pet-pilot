@@ -180,7 +180,10 @@ export function useWorkbenchState() {
 
   const desktopAvailable = Boolean(window.pilotAPI);
   const [activeNav, setActiveNav] = useState<Page>('tasks');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.localStorage.getItem('petpilot-sidebar-open') !== 'false');
+  useEffect(() => {
+    window.localStorage.setItem('petpilot-sidebar-open', String(sidebarOpen));
+  }, [sidebarOpen]);
   const [inspectorTab, setInspectorTab] = useState<'semantic' | 'terminal' | 'diffs' | 'artifacts'>('semantic');
   const [showInspector, setShowInspector] = useState(() => window.innerWidth >= 1280);
 
@@ -532,6 +535,7 @@ export function useWorkbenchState() {
     });
 
     const unsubCmd = window.pilotAPI?.onPetCommand((cmd: any) => {
+      if (cmd?.type === 'toggleWorkbenchSidebar') setSidebarOpen((open) => !open);
       if (cmd?.type === 'switchWorkbenchTab' && cmd.tab) {
         setActiveNav(cmd.tab);
         if (cmd.sessionId) setCurrentSessionId(cmd.sessionId);
@@ -873,7 +877,7 @@ export function useWorkbenchState() {
   const workspaceName = workspacePath.split(/[\\/]/).filter(Boolean).at(-1) || workspacePath;
   const toolbarNavigation = (
     <div className="toolbar-navigation" role="group" aria-label="工作台操作">
-      <ToolbarButton icon="sidebar" label={sidebarOpen ? '收起侧栏' : '展开侧栏'}
+      <ToolbarButton icon="sidebar" label={sidebarOpen ? '隐藏侧边栏' : '显示侧边栏'}
         controls="workbench-sidebar" expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)} />
       {!sidebarOpen && <button type="button" className="new-chat-button" disabled={!desktopAvailable}
         aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+N' : 'Control+N'} onClick={handleNewSession}>

@@ -10,6 +10,9 @@ files:
   - out/**/*
   - package.json
 
+asarUnpack:
+  - node_modules/onnxruntime-web/dist/**/*
+
 extraResources:
   - from: build/icon.png
     to: icon.png

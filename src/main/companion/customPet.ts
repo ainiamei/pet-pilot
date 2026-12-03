@@ -6,73 +6,27 @@ import { nativeImage, type NativeImage } from 'electron';
 import type { AIModelConfig, CustomPetDraft } from '../../shared/types';
 import { generateLocalImage } from '../models/offlineModels';
 import type { ModelRouter } from '../agent/modelRouter';
+import { cutOutPet } from './petCutout';
+import { segmentPet } from './petSegmentation';
 
 export const PET_IMAGE_SCHEME = 'petpilot-pet';
 const validId = /^ai_[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const spriteUrl = (asset: string) => `${PET_IMAGE_SCHEME}://sprite/${asset}.png`;
 
-function prepareSprite(source: NativeImage, magenta: boolean): Buffer {
+async function prepareSprite(source: NativeImage, signal?: AbortSignal): Promise<Buffer> {
+  if (source.isEmpty()) throw new Error('没有生成可预览的宠物图片。');
   const { width, height } = source.getSize();
-  if (!width || !height) throw new Error('没有生成可预览的宠物图片。');
-  const pixels = source.toBitmap();
-  const total = width * height;
-  const visited = new Uint8Array(total);
-  const queue = new Int32Array(total);
-  let end = 0;
-  const visit = (pixel: number) => {
-    if (visited[pixel]) return;
-    visited[pixel] = 1;
-    const offset = pixel * 4;
-    const blue = pixels[offset], green = pixels[offset + 1], red = pixels[offset + 2];
-    const matte = magenta ? Math.min(red, blue) > 90 && Math.min(red, blue) - green > 40
-      : green > 90 && green - Math.max(red, blue) > 45;
-    if (!pixels[offset + 3] || matte) queue[end++] = pixel;
-  };
-
-  for (let x = 0; x < width; x++) {
-    visit(x);
-    visit((height - 1) * width + x);
-  }
-  for (let y = 0; y < height; y++) {
-    visit(y * width);
-    visit(y * width + width - 1);
-  }
-  for (let i = 0; i < end; i++) {
-    const pixel = queue[i];
-    if (pixel % width > 0) visit(pixel - 1);
-    if (pixel % width < width - 1) visit(pixel + 1);
-    if (pixel >= width) visit(pixel - width);
-    if (pixel < total - width) visit(pixel + width);
-  }
-
-  // A rounded portrait is still usable if the model ignores the solid background.
-  if (end < total * 0.12 || end > total * 0.96) {
-    const radius = Math.round(Math.min(width, height) * 0.22);
-    for (let y = 0; y < height; y++) {
-      const dy = Math.max(radius - y, y - (height - 1 - radius), 0);
-      for (let x = 0; x < width; x++) {
-        const dx = Math.max(radius - x, x - (width - 1 - radius), 0);
-        if (dx * dx + dy * dy > radius * radius) pixels.fill(0, (y * width + x) * 4, (y * width + x + 1) * 4);
-      }
-    }
-    return nativeImage.createFromBitmap(pixels, { width, height }).toPNG();
-  }
-
-  for (let i = 0; i < end; i++) pixels.fill(0, queue[i] * 4, queue[i] * 4 + 4);
-  let left = width;
-  let top = height;
-  let right = 0;
-  let bottom = 0;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (!pixels[(y * width + x) * 4 + 3]) continue;
-      left = Math.min(left, x);
-      right = Math.max(right, x);
-      top = Math.min(top, y);
-      bottom = Math.max(bottom, y);
+  let cutout = cutOutPet(source.toBitmap(), width, height);
+  if (!cutout) {
+    try {
+      cutout = await segmentPet(source, signal);
+    } catch {
+      signal?.throwIfAborted();
+      throw new Error('本地轮廓模型无法运行。请检查是否已安装完整离线版。');
     }
   }
-  return nativeImage.createFromBitmap(pixels, { width, height })
-    .crop({ x: left, y: top, width: right - left + 1, height: bottom - top + 1 }).toPNG();
+  if (!cutout) throw new Error('未能分离角色轮廓。请让角色与背景颜色形成对比，并尝试重新生成。');
+  return nativeImage.createFromBitmap(cutout.pixels, { width, height }).crop(cutout.crop).toPNG();
 }
 
 export class CustomPets {
@@ -92,17 +46,19 @@ export class CustomPets {
     try {
       const visual = /[^\u0000-\u007f]/.test(prompt)
         ? (await this.router.streamChatWithTools({ ...config, modelMode: 'bundled' }, [
-          { role: 'system', content: 'Translate the pet description into a short English image prompt. Preserve species, pose, colors and accessories. Output one brief English phrase only, with no notes.' },
+          { role: 'system', content: 'Translate the desktop character description into a concise English prompt. Keep the requested person, animal, cartoon character, plant or other subject, and preserve the requested pose, colors, clothing, accessories and art style. Do not describe a background. Output only the English description.' },
           { role: 'user', content: prompt }
         ], [], () => {}, signal, undefined, { fastReply: true })).content.trim().slice(0, 800)
         : prompt;
       if (!visual) throw new Error('本地模型没有生成绘图提示词，请调整描述后重试。');
       directory = await mkdtemp(path.join(tmpdir(), 'petpilot-custom-pet-'));
-      const magenta = /\b(?:green|emerald|lime|olive|jade)\b|绿/.test(`${prompt} ${visual}`.toLowerCase());
-      const backdrop = magenta ? 'magenta' : 'green';
-      const style = `single cartoon desktop mascot, full body, centered, clear silhouette, blank solid chroma ${backdrop} background, no ground or text`;
-      const file = await generateLocalImage(`${visual}, ${style}`, directory, signal, config);
-      const png = prepareSprite(nativeImage.createFromPath(file), magenta);
+      const greenSubject = /\b(?:green|emerald|lime|olive|jade|plant|foliage|fern|cactus|leaves|leafy)\b|绿|植物|叶|仙人掌|盆栽/i
+        .test(`${prompt} ${visual}`);
+      const backdrop = greenSubject ? 'vivid magenta' : 'vivid green';
+      const style = `isolated single complete subject, clean silhouette, entire subject in frame with clear margins, solid flat ${backdrop} background`;
+      const negative = 'scenery, textured background, landscape, backdrop gradient, floor, ground shadow, frame, border, panel, text, cropped, close-up, extra subjects';
+      const file = await generateLocalImage(`${style}, ${visual}`, directory, signal, config, negative);
+      const png = await prepareSprite(nativeImage.createFromPath(file), signal);
       signal.throwIfAborted();
       const id = `ai_${randomUUID()}`;
       this.draft = { id, png };
@@ -122,16 +78,28 @@ export class CustomPets {
     if (!draft || draft.id !== id) throw new Error('预览已失效，请重新生成宠物。');
     const name = typeof rawName === 'string' ? rawName.trim() : '';
     if (!name || name.length > 30) throw new Error('请输入 1 至 30 字的宠物名称。');
+    const result = await this.saveAsset(draft.id, draft.png, () => update({
+      id: draft.id, type: 'sprite', name, emoji: '🐾', subtitle: '离线 AI 生成',
+      spriteUrl: spriteUrl(draft.id), rows: 1, cols: 1, cutout: true
+    }));
+    if (this.draft === draft) this.draft = undefined;
+    return result;
+  }
+
+  async removeSavedBackground<T>(id: string, update: (url: string) => T): Promise<T> {
+    if (!validId.test(id)) throw new Error('没有找到可去除背景的宠物。');
+    const input = await readFile(path.join(this.directory, `${id}.png`));
+    const cleaned = await prepareSprite(nativeImage.createFromBuffer(input));
+    const asset = `${id}-cutout-${randomUUID().slice(0, 8)}`;
+    return this.saveAsset(asset, cleaned, () => update(spriteUrl(asset)));
+  }
+
+  private async saveAsset<T>(asset: string, png: Buffer, update: () => T): Promise<T> {
     await mkdir(this.directory, { recursive: true });
-    const file = path.join(this.directory, `${draft.id}.png`);
-    await writeFile(file, draft.png, { flag: 'wx', mode: 0o600 });
+    const file = path.join(this.directory, `${asset}.png`);
+    await writeFile(file, png, { flag: 'wx', mode: 0o600 });
     try {
-      const result = update({
-        id: draft.id, type: 'sprite', name, emoji: '🐾', subtitle: '离线 AI 生成',
-        spriteUrl: `${PET_IMAGE_SCHEME}://sprite/${draft.id}.png`, cols: 1, rows: 1
-      });
-      if (this.draft === draft) this.draft = undefined;
-      return result;
+      return update();
     } catch (error) {
       await rm(file, { force: true }).catch(() => {});
       throw error;
@@ -140,10 +108,11 @@ export class CustomPets {
 
   async image(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const id = url.pathname.slice(1, -4);
-    if (request.method !== 'GET' || url.host !== 'sprite' || url.pathname !== `/${id}.png` ||
+    const asset = url.pathname.slice(1, -4);
+    const id = asset.replace(/-cutout-[a-f0-9]{8}$/, '');
+    if (request.method !== 'GET' || url.host !== 'sprite' || url.pathname !== `/${asset}.png` ||
         url.search || url.hash || !validId.test(id)) return new Response(null, { status: 404 });
-    const png = await readFile(path.join(this.directory, `${id}.png`)).catch(() => undefined);
+    const png = await readFile(path.join(this.directory, `${asset}.png`)).catch(() => undefined);
     return png ? new Response(new Uint8Array(png), { headers: { 'Content-Type': 'image/png' } })
       : new Response(null, { status: 404 });
   }

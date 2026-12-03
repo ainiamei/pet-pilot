@@ -20,6 +20,7 @@ const pilotAPI = {
   cancelCustomPet: (): Promise<void> => ipcRenderer.invoke('pilot:cancel-custom-pet'),
   saveCustomPet: (id: string, name: string, use: boolean): Promise<AppSettings> =>
     ipcRenderer.invoke('pilot:save-custom-pet', id, name, use),
+  removeSavedPetBackground: (id: string): Promise<AppSettings> => ipcRenderer.invoke('pilot:remove-saved-pet-background', id),
   pickWorkspaceDir: () => ipcRenderer.invoke('pilot:pick-workspace'),
   checkPermissions: () => ipcRenderer.invoke('pilot:check-permissions'),
   requestPermissions: () => ipcRenderer.invoke('pilot:request-permissions'),

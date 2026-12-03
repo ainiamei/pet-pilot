@@ -49,14 +49,14 @@ async function connect(url) {
 
   return {
     close: () => socket.close(),
-    async evaluate(expression) {
+    async evaluate(expression, timeoutMs = 18_000) {
       if (socket.readyState !== WebSocket.OPEN) throw new Error('workbench_disconnected');
       const id = ++nextId;
       const result = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error('workbench_call_timeout'));
-        }, 18_000);
+        }, timeoutMs);
         pending.set(id, { resolve, reject, timer });
         socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
       });
@@ -145,7 +145,8 @@ async function launchWorkbench(location, scratch, { preserveProfile = false } = 
       if (error.message !== 'workbench_context_reloaded') throw error;
     }), 20_000, 'packaged_preload_not_found');
 
-    const call = (method, ...args) => devtools.evaluate(`window.pilotAPI[${JSON.stringify(method)}](...${JSON.stringify(args)})`);
+    const call = (method, ...args) => devtools.evaluate(`window.pilotAPI[${JSON.stringify(method)}](...${JSON.stringify(args)})`,
+      method === 'kbAddPath' || method === 'kbSearch' ? 60_000 : undefined);
 
     async function awaitTurn(sessionId, { timeoutMs = 150_000, after } = {}) {
       const session = JSON.stringify(sessionId);

@@ -34,6 +34,7 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { inspectOfficeFile } from './src/main/office/officeFile'",
   "export { CanvasStore } from './src/main/store/canvasStore'",
   "export { DemoRecorder } from './src/main/drivers/demoRecorder'",
+  "export { cutOutPet } from './src/main/companion/petCutout'",
   "export { parameterizeMacro } from './src/main/drivers/macroParameters'"
 ].join(';') }, outfile: bundle, platform: 'node', bundle: true, external: ['electron', 'typescript', '@larksuiteoapi/node-sdk', '@wecom/aibot-node-sdk'], logLevel: 'silent' });
 // The compiler needs its library files next to the installation.
@@ -44,7 +45,7 @@ const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPri
   canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression,
   AppStore, AppUpdaterManager, collectHarnessEvidence, learnHarness, HarnessMemory, extractPathMemory, extractModelMemories, containsMemorySecret,
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
-  MailConnector, readIcsEvents, WinAgendaConnector, inspectOfficeFile, CanvasStore, DemoRecorder, parameterizeMacro } = require(bundle);
+  MailConnector, readIcsEvents, WinAgendaConnector, inspectOfficeFile, CanvasStore, DemoRecorder, parameterizeMacro, cutOutPet } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
@@ -898,11 +899,50 @@ function testLongHarnessExperience() {
   assert.equal(new HarnessMemory(file).remember({ workspaceDir: workspace }, original, reply), false);
 }
 
+function testPetCutouts() {
+  const size = 96;
+  const oval = (x, y, cx, cy, width, height) => ((x - cx) / width) ** 2 + ((y - cy) / height) ** 2 <= 1;
+  const subjectMasks = [
+    (x, y) => oval(x, y, 48, 27, 12, 15) || oval(x, y, 48, 52, 16, 17) ||
+      (x >= 24 && x <= 72 && y >= 40 && y <= 46) || ((x < 46 || x > 50) && x > 37 && x < 59 && y >= 58 && y <= 82),
+    (x, y) => oval(x, y, 52, 52, 20, 30) || (x > 38 && x < 45 && y > 18 && y < 32) ||
+      (x > 59 && x < 66 && y > 18 && y < 32) || oval(x, y, 27, 74, 15, 5),
+    (x, y) => (x >= 45 && x <= 47 && y >= 16 && y <= 79) || oval(x, y, 32, 30, 14, 6) ||
+      oval(x, y, 59, 42, 14, 7) || oval(x, y, 36, 57, 13, 7) || (x > 30 && x < 64 && y >= 72 && y <= 82)
+  ];
+  for (const [index, subject] of subjectMasks.entries()) {
+    const pixels = Buffer.alloc(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const i = (y * size + x) * 4;
+        const shade = Math.round((x + y) / 16);
+        // The olive plate comes from the round-corner style of earlier generated pets.
+        const backdrop = index === 2 ? [146, 35 + shade, 173, 255] : [15, 76 + shade, 73, 255];
+        const foreground = index === 2 ? [33, 175, 18, 255] : [227, 234, 247, 255];
+        pixels.set(subject(x, y) ? foreground : backdrop, i);
+        if (index === 1 && Math.hypot(Math.max(14 - x, x - 81, 0), Math.max(14 - y, y - 81, 0)) > 14) {
+          pixels.fill(0, i, i + 4);
+        }
+      }
+    }
+    const cutout = cutOutPet(pixels, size, size);
+    assert.ok(cutout, 'the full figure, cartoon, and plant can each be isolated');
+    assert.ok(cutout.crop.width < size && cutout.crop.height < size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        assert.equal(cutout.pixels[(y * size + x) * 4 + 3], subject(x, y) ? 255 : 0);
+      }
+    }
+  }
+  assert.equal(cutOutPet(Buffer.alloc(size * size * 4, 255), size, size), undefined,
+    'a blank render is rejected');
+}
+
 app.whenReady().then(async () => {
   try {
     for (const [name, run] of Object.entries({ remote: testRemote, telegram: testTelegramTransport, profiles: testProfiles,
       research: testResearch, privateResearch: testPrivateResearch, symbols: testSymbols, morning: testMorning,
-      mailAndWindowsAgenda: testMailAndWindowsAgenda, appearance: testAppearance,
+      mailAndWindowsAgenda: testMailAndWindowsAgenda, appearance: testAppearance, petCutouts: testPetCutouts,
       grounderSettings: testGrounderSettings, updater: testUpdater,
       durableTasks: testDurableTasks, taskLanes: testTaskLanes, taskSessionRetention: testTaskSessionRetention,
       eventsAndFeedback: testEventsAndFeedback, harnessFeedback: testHarnessFeedback, longHarnessExperience: testLongHarnessExperience, autoMemory: testAutoMemory, remoteCommandsAndVoice: testRemoteCommandsAndVoice,

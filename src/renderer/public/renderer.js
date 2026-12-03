@@ -867,7 +867,7 @@
 
     // Add gentle hop if 1-row sheet doesn't have dedicated walk row
     const extraWalkBob = (isWalking && !map.walk) ? Math.abs(Math.sin(st.walkPhase || 0)) * 6 : 0;
-    const targetH = 88 * (Number(c.spriteScale) ? Number(c.spriteScale) / 2.75 : 1);
+    const targetH = c.cutout === true ? Math.min(88, 126 * cellH / cellW) : 88;
     const drawH = cellH * (Number(c.spriteScale) || (targetH / Math.max(16, cellH)));
     const drawW = cellW * (drawH / cellH);
     const offY = Number(c.offsetY) || 0;
@@ -884,7 +884,7 @@
     const dir = (st.facing || 1) * (c.flipDefault ? -1 : 1);
     ctx.scale(dir * (st.squashX || 1), st.squashY || 1);
 
-    ctx.imageSmoothingEnabled = false;
+    ctx.imageSmoothingEnabled = c.cutout === true;
     ctx.drawImage(
       img,
       colIdx * cellW,

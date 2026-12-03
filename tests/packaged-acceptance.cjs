@@ -175,6 +175,33 @@ function step(name, args) {
   return { calls: [[name, args]] };
 }
 
+async function verifySidebar(workbench) {
+  const state = () => workbench.evaluate(`(() => {
+    const sidebar = document.getElementById('workbench-sidebar');
+    const toggle = document.querySelector('button[aria-controls="workbench-sidebar"]');
+    return sidebar && toggle ? { hidden: sidebar.hidden, label: toggle.getAttribute('aria-label'),
+      expanded: toggle.getAttribute('aria-expanded'), preference: localStorage.getItem('petpilot-sidebar-open') } : null;
+  })()`);
+  const toggle = () => workbench.evaluate("document.querySelector('button[aria-controls=workbench-sidebar]').click()");
+  const before = await poll(state, 10_000, 'sidebar_control_not_ready');
+  if (before.hidden) await toggle();
+  await poll(async () => (await state())?.hidden === false, 3000, 'sidebar_initially_closed');
+  await toggle();
+  const hidden = await poll(async () => {
+    const value = await state();
+    return value?.hidden && value.preference === 'false' ? value : undefined;
+  }, 3000, 'sidebar_not_hidden');
+  await toggle();
+  const shown = await poll(async () => {
+    const value = await state();
+    return value?.hidden === false && value.preference === 'true' ? value : undefined;
+  }, 3000, 'sidebar_not_shown');
+  return { status: 'sidebar_toggle_verified', evidence: {
+    hidden: hidden.expanded === 'false' && hidden.label === '显示侧边栏',
+    shown: shown.expanded === 'true' && shown.label === '隐藏侧边栏'
+  } };
+}
+
 async function verifyCustomPet(fixture, workbench, restart) {
   const evaluate = (script) => workbench.evaluate(script);
   const studio = () => poll(() => evaluate(`(() => {
@@ -192,8 +219,13 @@ async function verifyCustomPet(fixture, workbench, restart) {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)});
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  const click = (label) => evaluate(`[...document.querySelectorAll('.pet-creator button')]
-    .find((button) => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
+  const click = (label) => poll(() => evaluate(`(() => {
+    const button = [...document.querySelectorAll('.pet-creator button')]
+      .find((item) => item.textContent.trim() === ${JSON.stringify(label)});
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  })()`), 8000, 'pet_studio_action_unavailable');
 
   await studio();
   await visibility('visible');
@@ -222,7 +254,8 @@ async function verifyCustomPet(fixture, workbench, restart) {
         if (pixels[i] === 0) transparent++;
         if (pixels[i] === 255) opaque++;
       }
-      return { valid: image.src.startsWith('data:image/png;base64,') && transparent > 20 && opaque > 1000 };
+      const area = canvas.width * canvas.height;
+      return { valid: image.src.startsWith('data:image/png;base64,') && transparent >= area * 0.1 && opaque > 1000 };
     }
     return document.querySelector('.pet-creator [role=alert]') ? { valid: false } : null;
   })()`), 620_000, 'offline_pet_preview_timeout');
@@ -251,7 +284,8 @@ async function verifyCustomPet(fixture, workbench, restart) {
   await visibility('visible');
   return { status: 'offline_pet_verified', evidence: {
     hidden, validPreview: preview.valid, previewStaysUnsaved, loadedThumbnail,
-    restoredCharacter: reloaded.currentCharacter === id && reloaded.customCharacters.length === priorCharacterCount + 1,
+    restoredCharacter: reloaded.currentCharacter === id && reloaded.customCharacters.length === priorCharacterCount + 1 &&
+      reloaded.customCharacters.some((character) => character.id === id && character.cutout === true),
     restoredHidden: reloaded.visible === false, restoredWindow: (await setting()).visible === true,
     noProviderRequest: fixture.counts().apiRequests === before
   } };
@@ -468,6 +502,7 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
       return { reply, evidence: { liveTransportUsed: fixture.counts().liveRequests === before + 1,
         correct: /(?:^|\D)32(?:\D|$)/.test(reply.content), configuredRoute: !reply.bundled } };
     } }] : []),
+    { id: 'sidebar-toggle', route: 'workbench', expected: 'verification', run: () => verifySidebar(workbench) },
     { id: 'offline-custom-pet', route: 'bundled', expected: 'verification',
       run: () => verifyCustomPet(fixture, workbench, restart) }
   ];

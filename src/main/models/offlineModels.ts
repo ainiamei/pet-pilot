@@ -308,11 +308,12 @@ async function withImageJob<T>(signal: AbortSignal, render: (signal: AbortSignal
 
 async function renderImage(
   executable: string, weight: string, prompt: string, output: string,
-  options: { size: number; steps: number; timeout: number; signal: AbortSignal }
+  options: { size: number; steps: number; timeout: number; signal: AbortSignal; negativePrompt?: string }
 ) {
   const { size, steps, timeout, signal } = options;
   const args = ['-m', weight, '-p', prompt, '-W', String(size), '-H', String(size),
     '--steps', String(steps), '-o', output];
+  if (options.negativePrompt) args.push('-n', options.negativePrompt);
   if (constrainedMac) args.push('--backend', 'cpu', '--type', 'f16', '--mmap');
   await run(executable, args, {
     cwd: path.dirname(executable), windowsHide: true, timeout, signal,
@@ -330,7 +331,7 @@ async function renderImage(
   }
 }
 
-export async function generateLocalImage(prompt: string, workspace: string, signal: AbortSignal, config: ModelPaths = {}): Promise<string> {
+export async function generateLocalImage(prompt: string, workspace: string, signal: AbortSignal, config: ModelPaths = {}, negativePrompt?: string): Promise<string> {
   if (!prompt.trim() || prompt.length > 2000) throw new Error('请输入 1 至 2000 字的画面描述。');
   const { diffusion, image } = files(config);
   if (!fileInfo(diffusion) || !fileInfo(image)) throw new Error('没有找到内置绘图模型，请安装包含模型的离线版。');
@@ -338,7 +339,9 @@ export async function generateLocalImage(prompt: string, workspace: string, sign
     const stage = await mkdtemp(path.join(workspace, '.petpilot-image-'));
     try {
       const output = path.join(stage, 'image.png');
-      await renderImage(diffusion, image, prompt.trim(), output, { size: 512, steps: 20, timeout: 600000, signal: activeSignal });
+      await renderImage(diffusion, image, prompt.trim(), output, {
+        size: 512, steps: 20, timeout: 600000, signal: activeSignal, negativePrompt
+      });
       const destination = path.join(workspace, `PetPilot-${randomUUID().slice(0, 12)}.png`);
       await rename(output, destination);
       return destination;

@@ -738,6 +738,7 @@ html, body, #root {
 .pet-char-thumbnail { width: 32px; height: 32px; object-fit: contain; }
 .pet-char-description { min-width: 0; display: grid; overflow-wrap: anywhere; }
 .pet-char-description span { font-size: 11px; color: var(--muted); }
+.pet-remove-background { margin-top: 10px; }
 
 .pet-creator {
   display: grid;
@@ -758,12 +759,18 @@ html, body, #root {
   background: var(--canvas);
 }
 
-.pet-creator-preview img {
+.pet-preview-matte {
+  margin-bottom: 10px;
+  padding: 8px;
+  border-radius: 6px;
+  background: conic-gradient(var(--raised) 25%, var(--canvas) 0 50%, var(--raised) 0 75%, var(--canvas) 0) 0 0 / 14px 14px;
+}
+
+.pet-preview-matte img {
   display: block;
   width: 100%;
   height: 144px;
   object-fit: contain;
-  margin-bottom: 10px;
 }
 
 .studio-row {

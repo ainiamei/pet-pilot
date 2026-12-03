@@ -470,6 +470,11 @@ function openWorkbenchSettings(): void {
   else navigate();
 }
 
+function toggleWorkbenchSidebar(): void {
+  createWorkbenchWindow(true);
+  workbenchWindow?.webContents.send('pet:command', { type: 'toggleWorkbenchSidebar' });
+}
+
 function buildSharedMenu(): Menu {
   const settings = store.getSettings();
   const isBusy = currentPresence.phase !== 'idle' && currentPresence.phase !== 'completed';
@@ -485,6 +490,7 @@ function buildSharedMenu(): Menu {
       label: '🖥️ 打开全能主工作台 (Codex 模式)',
       click: () => createWorkbenchWindow(true)
     },
+    { label: '显示/隐藏侧边栏', click: toggleWorkbenchSidebar },
     {
       label: '🐝 并行任务看板 (Git Worktree · Option+B)',
       click: () => {
@@ -728,6 +734,7 @@ function setupMacDockAndAppMenu(): void {
           label: '窗口',
           submenu: [
             { label: '显示主工作台', accelerator: 'CmdOrCtrl+1', click: () => createWorkbenchWindow(true) },
+            { label: '显示/隐藏侧边栏', click: toggleWorkbenchSidebar },
             { role: 'minimize', label: '最小化' },
             { role: 'zoom', label: '缩放' },
             { type: 'separator' },
@@ -1127,6 +1134,22 @@ function registerIPC(): void {
       } });
     });
     if (activate) syncPetVisibility(true);
+    broadcastToAll('pilot:settings-updated', next);
+    return next;
+  });
+
+  ipcMain.handle('pilot:remove-saved-pet-background', async (event, id: string) => {
+    if (event.sender !== workbenchWindow?.webContents) throw new Error('请在宠物工坊编辑宠物。');
+    const original = store.getSettings().pet.customCharacters.find((character) => character.id === id);
+    if (original?.spriteUrl !== `${PET_IMAGE_SCHEME}://sprite/${id}.png` || original.cutout === true) {
+      throw new Error('该宠物无需去除背景。');
+    }
+    const next = await customPets.removeSavedBackground(id, (url) => {
+      const pet = store.getSettings().pet;
+      if (!pet.customCharacters.includes(original)) throw new Error('宠物已修改，请重试。');
+      return store.updateSettings({ pet: { ...pet, customCharacters: pet.customCharacters.map((character) =>
+        character === original ? { ...character, spriteUrl: url, cutout: true } : character) } });
+    });
     broadcastToAll('pilot:settings-updated', next);
     return next;
   });

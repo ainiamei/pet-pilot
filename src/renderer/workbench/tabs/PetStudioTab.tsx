@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { WorkbenchState } from '../useWorkbenchState';
 
 export default function PetStudioTab({ model }: { model: WorkbenchState }) {
@@ -5,11 +6,28 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
     builtinChars, diyCanvasRef, diyDraft, flashBanner, setDiyDraft, setSettings, setSpriteDraft,
     settings, spriteDraft, petCreation, setPetCreation,
   } = model;
+  const [removingBackground, setRemovingBackground] = useState(false);
   if (!settings) return null;
 
   const { prompt, name, draft, status, error } = petCreation;
   const busy = status !== 'idle';
   const visible = settings.pet.visible !== false;
+  const legacyPet = settings.pet.customCharacters.find((character) =>
+    character.id === settings.pet.currentCharacter && typeof character.spriteUrl === 'string' &&
+    character.spriteUrl.startsWith('petpilot-pet://') && character.cutout !== true);
+  const removeBackground = async () => {
+    if (typeof legacyPet?.id !== 'string') return;
+    setRemovingBackground(true);
+    try {
+      setSettings(await window.pilotAPI.removeSavedPetBackground(legacyPet.id));
+      flashBanner('已沿角色轮廓去除背景。');
+    } catch (failure) {
+      const message = (failure as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '');
+      flashBanner(message);
+    } finally {
+      setRemovingBackground(false);
+    }
+  };
   const generatePet = async () => {
     setPetCreation((previous) => ({ ...previous, status: 'generating', error: undefined }));
     try {
@@ -76,6 +94,10 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
             </button>
           ))}
         </div>
+        {legacyPet && <button type="button" className="btn pet-remove-background"
+          disabled={removingBackground} onClick={removeBackground}>
+          {removingBackground ? '正在去除背景…' : '去除当前宠物的背景'}
+        </button>}
       </div>
 
       <section className="panel-card" aria-labelledby="generate-pet-heading">
@@ -83,10 +105,10 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
         <div className="pet-creator">
           <div>
             <div className="form-field">
-              <label htmlFor="custom-pet-prompt">描述你的宠物</label>
+              <label htmlFor="custom-pet-prompt">描述你的桌面角色</label>
               <textarea id="custom-pet-prompt" rows={4} maxLength={600}
                 value={prompt} disabled={busy}
-                placeholder="例如，一只戴橙色围巾、坐着摇尾巴的白色小猫"
+                placeholder="例如，穿黄色雨衣的人物、戴围巾的小猫，或一株多肉植物"
                 onChange={(event) => {
                   const value = event.target.value;
                   setPetCreation((previous) => ({ ...previous, prompt: value }));
@@ -107,7 +129,9 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
             {error && <p className="pet-creator-error" role="alert">{error}</p>}
           </div>
           {draft && <div className="pet-creator-preview">
-            <img src={draft.previewUrl} alt="生成的桌面宠物预览" />
+            <div className="pet-preview-matte">
+              <img src={draft.previewUrl} alt="生成角色的透明背景预览" />
+            </div>
             <div className="form-field">
               <label htmlFor="custom-pet-name">宠物名称</label>
               <input type="text" id="custom-pet-name" value={name} maxLength={30} disabled={busy}

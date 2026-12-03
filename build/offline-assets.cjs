@@ -30,6 +30,10 @@ const weights = [
     '5a88d266870fbd27c6f329df60de80e2d4cf3bbd5e6f080bd5c1b2e5abb12039'],
   ['licenses/BGE.txt', 'https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE',
     '587a673933425dbc36ec61268d3b954051b2d3ef3c9b322ede357976055ffdd5'],
+  ['segmentation/u2netp.onnx', 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx',
+    '309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8'],
+  ['licenses/U-2-Net.txt', 'https://raw.githubusercontent.com/xuebinqin/U-2-Net/ac7e1c817ecab7c7dff5ce6b1abba61cd213ff29/LICENSE',
+    'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4'],
   ...require('./offline-vision-assets.cjs')
 ];
 const nativePlatform = `${process.platform}-${process.arch}`;
@@ -115,7 +119,7 @@ async function offlineResources(platform = nativePlatform) {
     if (marker !== spec[folder][1] || !file?.isFile()) throw new Error('请先运行 npm run prepare:offline。缺少 ' + binary);
   }
   await verifyOfflineWeights(root);
-  return { from: root, to: 'offline', filter: ['llama/**/*', 'diffusion/**/*', 'models/**/*', 'licenses/**/*', '!**/.archive-sha256'] };
+  return { from: root, to: 'offline', filter: ['llama/**/*', 'diffusion/**/*', 'models/**/*', 'segmentation/**/*', 'licenses/**/*', '!**/.archive-sha256'] };
 }
 
 async function verifyOfflineWeights(root) {
