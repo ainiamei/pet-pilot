@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { ResearchOptions } from '../../shared/types';
+import type { SemanticBrowserEngine } from '../drivers/browserEngine';
+import type { LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import { exportMarkdownDocument, type ReportChart } from '../export/documentExporter';
 import { canonicalResearchUrl, readResearchSource, searchResearchWeb } from './publicWeb';
 import { writePresentation } from '../export/presentationExporter';
@@ -44,8 +47,10 @@ function parseObject(input: string): Record<string, unknown> {
 }
 
 const normalize = (text: string) => text.normalize('NFKC').replace(/\s+/g, ' ').trim();
+const normalizeWhitespace = (text: string) => text.replace(/\s+/g, ' ').trim();
 const list = (value: unknown) => Array.isArray(value) ? value : [];
 const safeText = (value: unknown, size: number) => String(value ?? '').replace(/[<>\[\]`*_#|\r\n]/g, ' ').trim().slice(0, size);
+const quoteMarkdown = (value: string) => value.replace(/[\\`*_{}\[\]<>|]/g, '\\$&');
 const numericClaims = (text: string) => (normalize(text).match(/[-−]?\d[\d,]*(?:\.\d+)?(?:\s*[%％])?/g) ?? [])
   .map((value) => value.replace(/[\s,]/g, '').replace('−', '-'));
 
@@ -53,8 +58,24 @@ function verifyEvidence(value: unknown, sources: Source[]): Evidence | undefined
   if (!value || typeof value !== 'object') return;
   const { source, quote } = value as Evidence;
   if (!Number.isInteger(source) || !sources[source - 1] || typeof quote !== 'string' || quote.length < 14 || quote.length > 400) return;
-  if (!normalize(sources[source - 1].text).includes(normalize(quote))) return;
-  return { source, quote };
+  const excerpt = normalizeWhitespace(quote);
+  if (excerpt.length < 14 || !normalizeWhitespace(sources[source - 1].text).includes(excerpt)) return;
+  return { source, quote: excerpt };
+}
+
+function quoteSupportsMeasurement(quote: string, label: string, unit: string, value: number) {
+  const text = normalize(quote).toLowerCase();
+  const unitText = normalize(unit).toLowerCase();
+  if (!text.includes(normalize(label).toLowerCase())) return false;
+  const beginsWithLetter = /^[a-z]/.test(unitText);
+  const endsWithLetter = /[a-z]$/.test(unitText);
+  return [...text.matchAll(/[-−]?\d[\d,]*(?:\.\d+)?/g)].some((match) => {
+    if (Number(match[0].replace(/,/g, '').replace('−', '-')) !== value) return false;
+    const before = text.slice(0, match.index).trimEnd();
+    const after = text.slice(match.index + match[0].length).trimStart();
+    return (after.startsWith(unitText) && (!endsWithLetter || !/[a-z]/.test(after.charAt(unitText.length)))) ||
+      (before.endsWith(unitText) && (!beginsWithLetter || !/[a-z]/.test(before.charAt(before.length - unitText.length - 1))));
+  });
 }
 
 function isNearCopy(a: string, b: string) {
@@ -62,6 +83,26 @@ function isNearCopy(a: string, b: string) {
   const shingles = new Set(a.match(/.{28}/gu) ?? []);
   const other = b.match(/.{28}/gu) ?? [];
   return other.length > 5 && other.filter((item) => shingles.has(item)).length / other.length > 0.82;
+}
+
+export async function collectPrivateResearchSources(question: string, queries: string[], options: ResearchOptions,
+  knowledge: LocalKnowledgeBase, browser: SemanticBrowserEngine | undefined, signal: AbortSignal): Promise<PrivateResearchSource[]> {
+  const localQueries = [...new Set([question, ...queries])];
+  const [groups, tabs] = await Promise.all([
+    options.includeKnowledge ? boundedMap(localQueries, 3, signal, (query) => knowledge.search(query, 8)) : [],
+    boundedMap(options.tabs ?? [], 4, signal, (anchor) => browser?.readResearchTab(anchor) ?? Promise.resolve(undefined))
+  ]);
+  signal.throwIfAborted();
+  const ranked = groups.flatMap((group) => group ?? []).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score);
+  const seen = new Set<string>();
+  const local: PrivateResearchSource[] = [];
+  for (const hit of ranked) {
+    if (seen.has(hit.chunkId)) continue;
+    seen.add(hit.chunkId);
+    local.push({ kind: 'local', title: hit.fileName, text: hit.snippet });
+    if (local.length === 8) break;
+  }
+  return local.concat(tabs.flatMap((tab) => tab ? [{ kind: 'browser', ...tab }] : []));
 }
 
 export function normalizeResearchQueries(value: unknown): string[] {
@@ -161,10 +202,9 @@ export async function runDeepResearch(question: string, workspace: string, deps:
     const title = safeText(chart?.title, 110);
     const points = list(chart?.points).slice(0, 10).flatMap((item) => {
       const hit = lookup(item?.evidence);
-      const numbers = hit && (normalize(hit.quote).match(/-?\d[\d,]*(?:\.\d+)?/g) ?? []).map((n) => Number(n.replace(/,/g, '')));
       const label = safeText(item?.label, 50);
-      return label && unit && typeof item?.value === 'number' && Number.isFinite(item.value) && hit && numbers?.includes(item.value) &&
-        normalize(hit.quote).toLowerCase().includes(normalize(unit).toLowerCase())
+      return label && unit && typeof item?.value === 'number' && Number.isFinite(item.value) && hit &&
+        quoteSupportsMeasurement(hit.quote, label, unit, item.value)
         ? [{ label, value: item.value, source: hit.source }] : [];
     });
     return title && unit && new Set(points.map((point) => point.label)).size === points.length && points.length >= 2
@@ -179,7 +219,7 @@ export async function runDeepResearch(question: string, workspace: string, deps:
     '## 研究问题', safeText(question, 1000),
     '## 结论与证据',
     ...findings.flatMap(({ text, refs }) => [`${text} ${citations(refs)}`, '',
-      ...refs.map((ref) => `> ${safeText(ref.quote, 400)} ${citations([ref])}`), '']),
+      ...refs.map((ref) => `> ${quoteMarkdown(ref.quote)} ${citations([ref])}`), '']),
     ...(charts.length ? ['## 数据', ...charts.flatMap((chart) => [
       `### ${chart.title}`, ['| 项目 | 数值 | 来源 |', '| --- | ---: | --- |',
         ...chart.points.map((point) => `| ${point.label} | ${point.value} ${chart.unit} | ${citation(point.source)} |`)].join('\n'), ''

@@ -2244,10 +2244,11 @@ const server = createServer((request, response) => {
 });
 
 server.listen(0, '127.0.0.1', async () => {
+  let browser;
   try {
     await app.whenReady();
     const origin = 'http://127.0.0.1:' + server.address().port;
-    const browser = new SemanticBrowserEngine();
+    browser = new SemanticBrowserEngine();
     const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-6])$/.test(arg));
     const measurements = [];
     for (const { name, run } of cases) {
@@ -2270,8 +2271,15 @@ server.listen(0, '127.0.0.1', async () => {
     console.error(error);
     process.exitCode = 1;
   } finally {
-    for (const window of BrowserWindow.getAllWindows()) window.destroy();
-    server.close();
-    app.exit(process.exitCode ?? 0);
+    try {
+      browser?.destroy();
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) window.destroy();
+      }
+    } finally {
+      server.closeAllConnections();
+      server.close();
+      app.exit(process.exitCode ?? 0);
+    }
   }
 });

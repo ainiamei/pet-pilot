@@ -14,7 +14,8 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { RemoteGateway } from './src/main/remote/remoteGateway'",
   "export { connectRemoteTransport } from './src/main/remote/transports'",
   "export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'",
-  "export { runDeepResearch } from './src/main/research/deepResearch'",
+  "export { collectPrivateResearchSources, runDeepResearch } from './src/main/research/deepResearch'",
+  "export { LocalKnowledgeBase } from './src/main/rag/localKnowledgeBase'",
   "export { canonicalResearchUrl, isPublicResearchAddress } from './src/main/research/publicWeb'",
   "export { queryCodeSymbols } from './src/main/agent/codeSymbols'",
   "export { DurableTasks } from './src/main/agent/durableTasks'",
@@ -34,7 +35,7 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
 // The compiler needs its library files next to the installation.
 process.env.NODE_PATH = path.resolve(__dirname, '../node_modules');
 require('node:module').Module._initPaths();
-const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, runDeepResearch, queryCodeSymbols,
+const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPrivateResearchSources, runDeepResearch, LocalKnowledgeBase, queryCodeSymbols,
   canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression,
   AppStore, AppUpdaterManager, extractPathMemory, extractModelMemories, containsMemorySecret,
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
@@ -233,7 +234,9 @@ async function testResearch() {
           { text: 'Claim with fabricated number 999', evidence: [1] }],
         charts: [{ title: 'Reported cases', unit: 'cases', points: [
           { label: 'North', value: 14, evidence: 1 }, { label: 'South', value: 31, evidence: 2 },
-          { label: 'Invented', value: 250, evidence: 2 }
+          { label: 'Invented', value: 250, evidence: 2 },
+          { label: 'North 2024', value: 2024, evidence: 1 },
+          { label: 'East', value: 31, evidence: 2 }
         ] }] });
     },
     search: async (query) => {
@@ -258,6 +261,7 @@ async function testResearch() {
   assert.equal(report.charts, 1);
   assert.match(report.markdown, /host0\.example/);
   assert.doesNotMatch(report.markdown, /Unverified conclusion|Invented|250|999/);
+  assert.doesNotMatch(report.markdown, /\| (North 2024|East) \|/);
   assert.match(report.markdown, /\| North \| 14 cases/);
   assert.match(files.at(-1), /复核/);
   const pdf = report.artifacts.find((file) => file.endsWith('.pdf'));
@@ -268,32 +272,72 @@ async function testResearch() {
   const presentation = report.artifacts.find((file) => file.endsWith('.pptx'));
   const deck = await inspectOfficeFile(presentation);
   assert.equal(deck.format, 'pptx');
+  assert.equal(deck.slideCount, 3);
+  for (const [index, expected] of ['Fixture research report', '研究结论 1', 'Reported cases（cases）'].entries()) {
+    const slide = await inspectOfficeFile(presentation, { slide: index + 1 });
+    assert.ok(slide.paragraphs.some(({ text }) => text === expected), `Missing title on research slide ${index + 1}`);
+  }
   const archive = await require('jszip').loadAsync(fs.readFileSync(presentation));
   assert.match(await archive.file('ppt/charts/chart1.xml').async('string'), /Reported|North/);
   assert.match(fs.readFileSync(report.artifacts.find((file) => file.endsWith('.html')), 'utf8'), /<details>.*?Counts differed/);
 }
 
 async function testPrivateResearch() {
-  const source = ['Public survey recorded 27 trials.', 'Internal audit recorded 21 trials.', 'Authenticated workspace recorded 18 trials.'];
-  const queried = [];
-  const report = await runDeepResearch('Compare fixture findings', scratch, {
-    signal: AbortSignal.timeout(20_000), approvedQueries: ['public studies'],
-    search: async (query) => { queried.push(query); return ['https://research.example/public']; },
-    read: async (url) => ({ title: 'Public survey', url, text: source[0] }),
-    privateSources: async () => [{ kind: 'local', title: 'internal.md', text: source[1] },
-      { kind: 'browser', title: 'Controlled report', text: source[2] }],
-    ask: async (_instructions, raw) => {
-      const data = JSON.parse(raw);
-      if (data.text) return JSON.stringify({ quotes: [data.text, 'Fabricated statement with 55 trials.'] });
-      assert.deepEqual(data.evidence.map((item) => item.quote), source);
-      return JSON.stringify({ title: 'Three independent sources', findings: [{ text: 'The sources report 27, 21 and 18 trials.', evidence: [1, 2, 3] }] });
+  const quotes = ['Public survey recorded 27 trials.', 'Zephyr internal audit recorded 21 trials.', 'Authenticated workspace recorded 18 trials.'];
+  const directory = fs.mkdtempSync(path.join(scratch, 'private-research-'));
+  fs.writeFileSync(path.join(directory, 'internal.md'), `# Internal research\n\n${quotes[1]}\n`);
+  const knowledge = new LocalKnowledgeBase();
+  const browser = new SemanticBrowserEngine();
+  const server = createServer((request, response) => {
+    if (request.url === '/fixture-login') {
+      response.writeHead(302, { 'Set-Cookie': 'research_fixture=authorized; HttpOnly; SameSite=Strict', Location: '/private-report' });
+      response.end();
+    } else if (request.url === '/private-report' && request.headers.cookie?.split(/;\s*/).includes('research_fixture=authorized')) {
+      response.end(`<!doctype html><meta charset="utf-8"><title>Controlled report</title><p>${quotes[2]}</p>`);
+    } else {
+      response.end('<title>Public tab</title><p>Unselected public tab content.</p>');
     }
   });
-  assert.deepEqual(queried, ['public studies']);
-  assert.match(report.markdown, /Web #1/);
-  assert.match(report.markdown, /Local #2 internal\.md/);
-  assert.match(report.markdown, /Browser #3 Controlled report/);
-  assert.doesNotMatch(report.markdown, /55 trials/);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    assert.equal((await knowledge.addAndIndexSource(directory)).totalDocs, 1);
+    await browser.switchProfile('work');
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const tab = await browser.newTab(origin + '/fixture-login', 'work');
+    await until(() => Boolean(browser.researchTabAnchor(tab)), 'authenticated report should finish loading');
+    const options = { includeKnowledge: true, tabs: [browser.researchTabAnchor(tab)] };
+    const foreground = await browser.newTab(origin, 'work');
+    const question = 'Compare independent findings';
+    assert.ok((await knowledge.search(question)).every(({ score }) => score <= 0));
+
+    const queried = [];
+    const report = await runDeepResearch(question, scratch, {
+      signal: AbortSignal.timeout(20_000), approvedQueries: ['Zephyr', 'public studies'],
+      search: async (query) => { queried.push(query); return ['https://research.example/public']; },
+      read: async (url) => ({ title: 'Public survey', url, text: quotes[0] }),
+      privateSources: (queries, signal) => collectPrivateResearchSources(question, queries, options, knowledge, browser, signal),
+      ask: async (_instructions, raw) => {
+        const data = JSON.parse(raw);
+        if (data.text) {
+          const quote = quotes.find((item) => data.text.includes(item));
+          return JSON.stringify({ quotes: [quote, 'Fabricated statement with 55 trials.'].filter(Boolean) });
+        }
+        assert.deepEqual(data.evidence.map((item) => item.quote), quotes);
+        return JSON.stringify({ title: 'Three independent sources', findings: [{ text: 'The sources report 27, 21 and 18 trials.', evidence: [1, 2, 3] }] });
+      }
+    });
+    assert.equal(browser.getState().activeTabId, foreground);
+    assert.deepEqual(queried, ['Zephyr', 'public studies']);
+    assert.match(report.markdown, /Web #1/);
+    assert.match(report.markdown, /Local #2 internal\.md/);
+    assert.match(report.markdown, /Browser #3 Controlled report/);
+    for (const quote of quotes) assert.ok(report.markdown.includes(quote));
+    assert.doesNotMatch(report.markdown, /55 trials|Unselected public tab/);
+  } finally {
+    knowledge.destroy();
+    browser.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  }
 }
 
 async function testRemoteCommandsAndVoice() {

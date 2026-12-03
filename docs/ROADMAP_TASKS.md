@@ -212,8 +212,8 @@ flowchart LR
    - 复用并联动 [presentationExporter.ts](../src/main/export/presentationExporter.ts) 与 Artifact 生成器：深研完成后支持一键将核心结论、对比表格与量化图表同步导出为正式 `.pptx` 演示文稿及可离线打开的单文件交互式 `.html` 数据仪表盘。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] 当本地知识库挂载了包含特定内部指标数据的 Markdown/Docx 文档、同时结合公网检索时，最终报告能同时准确引用本地文档与公网来源，且引文逐字核验 100% 通过。
-- [ ] 导出的 `.pptx` 文件页数、标题层级、数据图表通过 `inspectOfficeFile` 自动化结构校验无空白损坏页。
+- [x] 当本地知识库挂载了包含特定内部指标数据的 Markdown/Docx 文档、同时结合公网检索时，最终报告能同时准确引用本地文档与公网来源，且引文逐字核验 100% 通过。`npm run test:personal` 的三源用例实际挂载 Markdown 并读取带登录 Cookie 的指定标签。
+- [x] 导出的 `.pptx` 文件页数、标题层级、数据图表通过 `inspectOfficeFile` 自动化结构校验无空白损坏页。`npm run test:personal` 核对三页标题和可编辑图表数据。
 
 ---
 

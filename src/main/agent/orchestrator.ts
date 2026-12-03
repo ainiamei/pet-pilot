@@ -31,7 +31,7 @@ import { actionPreview } from './actionApproval';
 import { BrowserEffectJournal, browserDraftOnly, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect } from './browserEffects';
 import { reviewBrowserEvidence, sameEvidenceTarget, type EvidenceTarget } from './browserEvidenceReview';
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
-import { runDeepResearch } from '../research/deepResearch';
+import { collectPrivateResearchSources, runDeepResearch } from '../research/deepResearch';
 import { browserAuthGate, browserTakeoverResolved, TakeoverRequired, takeoverMessage } from './takeoverDetector';
 import { extractModelMemories, extractPathMemory, hasMemoryIntent, recallMemory, reconcileMemories } from '../memory/memoryEngine';
 import { mailAccountIdentity } from '../connectors/mailConnector';
@@ -672,19 +672,12 @@ export class AgentOrchestrator {
     this.onPresenceChange({ phase: 'planning', statusText: '正在准备上下文…', sessionId: session.id });
     try {
       if (mode === 'deep_research') {
+        const research = params.remote ? undefined : params.research;
         const result = await runDeepResearch(original.content, session.workspaceDir, {
           signal: abortController.signal,
           approvedQueries: params.research?.approvedQueries,
-          privateSources: params.remote || !params.research ? undefined : async (_queries, signal) => {
-            const pending = params.research!;
-            const [hits, tabs] = await Promise.all([
-              pending.includeKnowledge ? this.knowledgeBase.search(original.content, 8) : [],
-              Promise.all((pending.tabs ?? []).map((anchor) => this.researchBrowser?.readResearchTab(anchor)))
-            ]);
-            signal.throwIfAborted();
-            return [...hits.filter(({ score }) => score > 0).map((hit) => ({ kind: 'local' as const, title: hit.fileName, text: hit.snippet })),
-              ...tabs.flatMap((tab) => tab ? [{ kind: 'browser' as const, ...tab }] : [])];
-          },
+          privateSources: research ? (queries, signal) => collectPrivateResearchSources(original.content, queries, research,
+            this.knowledgeBase, this.researchBrowser, signal) : undefined,
           progress: (statusText) => this.onPresenceChange({ phase: 'browsing', statusText, sessionId: session!.id }),
           ask: async (system, content, signal) => {
             const answer = await this.modelRouter.streamChatWithTools(settings.ai,
