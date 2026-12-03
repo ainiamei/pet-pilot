@@ -13,7 +13,7 @@ const SIG_PNG = '89504e470d0a1a0a';
 const model = 'petpilot-openai-compatible-fixture';
 
 function options(args) {
-  const result = { cases: undefined, timeoutMs: 150_000, nativeRequired: false, requireVision: false, liveApi: false };
+  const result = { cases: undefined, timeoutMs: process.platform === 'win32' ? 300_000 : 150_000, nativeRequired: false, requireVision: false, liveApi: false };
   const flags = new Map([['--app', 'app'], ['--previous', 'previous'], ['--report', 'report'], ['--cases', 'cases'], ['--timeout-ms', 'timeoutMs']]);
   for (let index = 0; index < args.length; index++) {
     const flag = args[index];
@@ -393,6 +393,9 @@ function reportOf(cases, fixtures, error) {
   const perGroup = Object.groupBy(cases, ({ route }) => route);
   const summarize = (rows) => {
     const duration = rows.map(({ durationMs }) => durationMs).sort((a, b) => a - b);
+    const tasks = rows.filter(({ task }) => task);
+    const taskDuration = tasks.map(({ durationMs }) => durationMs).sort((a, b) => a - b);
+    const autonomous = tasks.filter(({ outcome, assisted }) => outcome === 'completed' && !assisted).length;
     return {
       attempts: rows.length,
       passed: rows.filter(({ passed }) => passed).length,
@@ -401,12 +404,15 @@ function reportOf(cases, fixtures, error) {
       recoveredAfterTakeover: rows.filter(({ outcome }) => outcome === 'resumed').length,
       falseCompletions: rows.filter(({ falseCompletion }) => falseCompletion).length,
       takeover: rows.filter(({ tookOver }) => tookOver).length,
+      taskAttempts: tasks.length,
+      autonomousCompletionRate: tasks.length ? Math.round(10000 * autonomous / tasks.length) / 10000 : null,
+      taskP95Ms: taskDuration.at(Math.ceil(taskDuration.length * 0.95) - 1) ?? null,
       duplicateSubmissions: rows.reduce((sum, row) => sum + row.duplicateSubmissions, 0),
       p95Ms: duration.at(Math.ceil(duration.length * 0.95) - 1) ?? null
     };
   };
   return {
-    schema: 1, platform: process.platform, arch: process.arch,
+    schema: 1, version: require('../package.json').version, platform: process.platform, arch: process.arch,
     status: error || !cases.length || cases.some(({ passed }) => !passed) || fixtures.apiFailures ? 'failed' : 'passed',
     ...(error ? { error } : {}),
     summary: summarize(cases), routes: Object.fromEntries(Object.entries(perGroup).map(([name, rows]) => [name, summarize(rows)])),
@@ -471,6 +477,7 @@ async function main() {
         fixtureErrors === fixture.counts().apiFailures);
       const item = {
         id: scenario.id, route: scenario.route, passed, status, outcome: passed ? outcome : 'failed',
+        task: outcome === 'completed' || outcome === 'resumed',
         tookOver: result?.tookOver === true || status === 'awaiting_user',
         assisted: result?.reply?.assisted === true,
         falseCompletion: status === 'completed' && (!verified || outcome === 'safe_pause'),

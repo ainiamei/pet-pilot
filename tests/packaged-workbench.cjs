@@ -121,7 +121,7 @@ async function launchWorkbench(location, scratch, { preserveProfile = false } = 
   ));
   const child = spawn(executable, [
     '--user-data-dir=' + profile, '--remote-debugging-port=' + port, '--remote-debugging-address=127.0.0.1',
-    '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost', '--enable-logging=stderr',
+    '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]', '--enable-logging=stderr',
     // The isolated acceptance profile only stores fixture credentials.
     ...(isMac ? ['--use-mock-keychain'] : [])
   ], { stdio: 'ignore', env, cwd: path.dirname(executable), windowsHide: process.platform === 'win32' });
