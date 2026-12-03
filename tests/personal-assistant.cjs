@@ -533,6 +533,7 @@ function testGrounderSettings() {
     assert.ok(!json.includes(key));
     assert.match(JSON.parse(json).ai.grounderApiKey, /^__KEYCHAIN_ENC__:/);
     assert.equal(new AppStore().getSettings().ai.grounderApiKey, key);
+    console.log('Grounder credential: encrypted on disk and restored through safeStorage');
   } finally {
     fs.rmSync(file, { force: true });
   }

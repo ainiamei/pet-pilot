@@ -620,7 +620,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           },
           selector: {
             type: 'string',
-            description: '优先传入唯一的控件完整标签。标签有歧义时使用最新一次节点树给出的 @u 或 @ocr 编号，每次读取节点树后上一份编号失效。'
+            description: '传入完整控件标签或最新树中的 @u/@ocr 编号，例如 Display name 或 @u2。标签有歧义时使用编号，重新读取后上一份编号失效。'
           },
           value: {
             type: 'string',
@@ -920,14 +920,24 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
   }
 ];
 
+function semanticNodeTag(node: UIElementNode): string {
+  return node.source === 'ocr' ? `${node.app || 'Screen'} · OCR文本` : `${node.app} · ${node.role}`;
+}
+
+function matchesDesktopLabel(node: UIElementNode, selector: string): boolean {
+  if (!node.label) return false;
+  const requested = selector.toLowerCase();
+  const quoted = `"${node.label}"`;
+  return [node.label, quoted, `[${semanticNodeTag(node)}] ${quoted}`].some((label) => label.toLowerCase() === requested);
+}
+
 function formatSemanticTree(elements: UIElementNode[]): string {
   if (elements.length === 0) return '(未读取到无障碍控件节点)';
   return elements
     .map((el) => {
       const lbl = el.label ? `"${el.label}"` : '';
       const val = el.value ? ` value="${el.value}"` : '';
-      const tag = el.source === 'ocr' ? `${el.app || 'Screen'} · OCR文本` : `${el.app} · ${el.role}`;
-      return `[@${el.ref}] [${tag}] ${lbl}${val} @(${el.x},${el.y})`;
+      return `[@${el.ref}] [${semanticNodeTag(el)}] ${lbl}${val} @(${el.x},${el.y})`;
     })
     .join('\n');
 }
@@ -1812,7 +1822,7 @@ async function resolveDesktopTarget(selector: string, appName: string, ctx: Tool
   if (isRef && (!observed?.front || !prior || !sameDesktopWindow(observed.front, front))) return;
   const tree = await ctx.osDriver.inspectAppSemanticTree(front.appName);
   const targets = tree.elements.filter((node) => node.app.toLowerCase() === front.appName?.toLowerCase() &&
-    (prior ? node.label === prior.label && node.role === prior.role : node.label.toLowerCase() === selector.toLowerCase()));
+    (prior ? node.label === prior.label && node.role === prior.role : matchesDesktopLabel(node, selector)));
   if (!tree.trusted || targets.length !== 1 || !sameDesktopWindow(front, await ctx.osDriver.observeDesktopContext())) return;
   if (prior && (targets[0].x !== prior.x || targets[0].y !== prior.y) &&
       (!front.windowId || observed?.nodes?.filter((node) => node.label === prior.label && node.role === prior.role).length !== 1)) return;
@@ -1898,7 +1908,7 @@ async function handleDesktopSemanticControl(
     const background = ctx.desktopState?.background;
     if (background && appName.toLowerCase() === background.app.toLowerCase() && action === 'press_element' &&
         ctx.aiConfig.backgroundExecutionPreferred !== false) {
-      const prior = ctx.desktopState?.nodes?.filter((node) => node.ref.toLowerCase() === cleanSel || node.label.toLowerCase() === cleanSel) ?? [];
+      const prior = ctx.desktopState?.nodes?.filter((node) => node.ref.toLowerCase() === cleanSel || matchesDesktopLabel(node, selector)) ?? [];
       if (prior.length !== 1) return { outcome: 'blocked', text: '后台窗口中没有唯一可确认的控件。' };
       const label = prior[0].label;
       if (!label || BROWSER_EFFECT_LABEL.test(label) || containsSensitiveUiKeyword(label)) {

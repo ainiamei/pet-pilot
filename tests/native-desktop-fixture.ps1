@@ -60,6 +60,10 @@ for ($row = 0; $row -lt 25; $row++) {
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 100
 $timer.Add_Tick({
+    $menuBounds = [Drawing.Rectangle]::Union($hover.Bounds, $child.Bounds)
+    if ($child.Visible -and -not $menuBounds.Contains($form.PointToClient([Windows.Forms.Control]::MousePosition))) {
+        $child.Visible = $false
+    }
     $state = @{ display = $display.Text; legal = $legal.Text; clicks = $script:clicks; menuClicks = $script:menuClicks } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($OutputFile, $state)
 })

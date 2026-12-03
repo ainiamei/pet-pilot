@@ -2,12 +2,27 @@ import Cocoa
 
 final class HoverArea: NSView {
     var onEnter: (() -> Void)?
+    var onLeave: (() -> Void)?
+    private var triggerArea: NSTrackingArea?
+    private var menuArea: NSTrackingArea?
+
     override func updateTrackingAreas() {
         for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+        let options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeInKeyWindow]
+        let trigger = NSTrackingArea(rect: NSRect(x: 0, y: 0, width: 126, height: bounds.height), options: options, owner: self)
+        let menu = NSTrackingArea(rect: bounds, options: options, owner: self)
+        triggerArea = trigger
+        menuArea = menu
+        addTrackingArea(trigger)
+        addTrackingArea(menu)
         super.updateTrackingAreas()
     }
-    override func mouseEntered(with event: NSEvent) { onEnter?() }
+    override func mouseEntered(with event: NSEvent) {
+        if event.trackingArea === triggerArea { onEnter?() }
+    }
+    override func mouseExited(with event: NSEvent) {
+        if event.trackingArea === menuArea { onLeave?() }
+    }
 }
 
 final class PageScroll: NSScrollView {
@@ -58,14 +73,16 @@ final class Fixture: NSObject, NSApplicationDelegate {
         button.frame = NSRect(x: 24, y: 55, width: 170, height: 32)
         let check = NSButton(checkboxWithTitle: "Fixture option", target: nil, action: nil)
         check.frame = NSRect(x: 24, y: 88, width: 170, height: 26)
-        let hover = HoverArea(frame: NSRect(x: 24, y: 248, width: 126, height: 34))
+        let hover = HoverArea(frame: NSRect(x: 24, y: 248, width: 292, height: 34))
         let trigger = NSTextField(labelWithString: "Hover menu fixture")
         trigger.frame = NSRect(x: 4, y: 6, width: 118, height: 22)
         hover.addSubview(trigger)
         let child = NSButton(title: "Choose hover child", target: self, action: #selector(chooseChild))
-        child.frame = NSRect(x: 156, y: 248, width: 160, height: 34)
+        child.frame = NSRect(x: 132, y: 0, width: 160, height: 34)
         child.isHidden = true
         hover.onEnter = { child.isHidden = false }
+        hover.onLeave = { child.isHidden = true }
+        hover.addSubview(child)
         let scroll = PageScroll(frame: NSRect(x: 365, y: 32, width: 215, height: 236))
         let document = TopDownView(frame: NSRect(x: 0, y: 0, width: 194, height: 1180))
         for row in 0..<25 {
@@ -76,12 +93,18 @@ final class Fixture: NSObject, NSApplicationDelegate {
         }
         scroll.hasVerticalScroller = true
         scroll.documentView = document
-        for view in [display, legal, button, check, hover, child, scroll] as [NSView] { window.contentView?.addSubview(view) }
+        for view in [display, legal, button, check, hover, scroll] as [NSView] { window.contentView?.addSubview(view) }
         show()
     }
 
     func show() {
-        window.center()
+        if ProcessInfo.processInfo.environment["PETPILOT_DESKTOP_GESTURES"] == "1",
+           let visible = NSScreen.main?.visibleFrame {
+            // Keep gesture targets away from system dialogs, which tend to occupy the center.
+            window.setFrameOrigin(NSPoint(x: visible.minX + 32, y: visible.minY + 36))
+        } else {
+            window.center()
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }

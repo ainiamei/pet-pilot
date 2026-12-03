@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { CapturedScreen, MouseClickMode, ObservedDesktopContext, UIElementNode } from '../../drivers/osDriver';
+import type { CapturedScreen, HitTestedElement, MouseClickMode, ObservedDesktopContext, UIElementNode } from '../../drivers/osDriver';
 import type { SoMAnnotatedResult } from '../../drivers/somAnnotator';
 import type { ToolExecutionContext, ToolExecutionOutput } from './builtinTools';
 import { desktopAuthGate, TakeoverRequired } from '../takeoverDetector';
@@ -37,6 +37,10 @@ function sameFocus(before: ObservedDesktopContext, after: ObservedDesktopContext
 
 function sameLabel(a: string | undefined, b: string | undefined): boolean {
   return Boolean(a?.trim() && b?.trim() && a.trim().normalize('NFKC').toLowerCase() === b.trim().normalize('NFKC').toLowerCase());
+}
+
+function belongsToOtherApp(hit: HitTestedElement, front: ObservedDesktopContext): boolean {
+  return Boolean(hit.trusted && hit.ok && hit.app?.trim() && front.appName?.trim() && !sameLabel(hit.app, front.appName));
 }
 
 function near(target: Point, x: unknown, y: unknown, tolerance = 6): boolean {
@@ -178,6 +182,9 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
     for (const target of targets) {
       const hit = await driver.inspectElementAtPoint(target.x, target.y);
       if (hit.isSelf) throw new VisualBlocked('PetPilot 窗口遮挡了目标。请移开窗口后重新截图。');
+      if (belongsToOtherApp(hit, observation.front)) {
+        throw new VisualBlocked('目标位置被其他应用的窗口遮挡。请移开遮挡后重新截图。');
+      }
       const anchors = observation.elements.filter((element) => element.label && element.source !== 'ocr' &&
         near(target, element.x, element.y));
       const anchor = anchors.length === 1 ? anchors[0] : undefined;
@@ -236,13 +243,17 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
     const visible = [];
     for (const candidate of candidates) {
       const hit = await driver.inspectElementAtPoint(candidate.x, candidate.y);
-      if (hit.trusted && hit.ok && !hit.isSelf && hit.role === candidate.role && sameLabel(hit.label, candidate.label) &&
-          near(candidate, hit.x, hit.y)) visible.push(candidate);
+      if (hit.trusted && hit.ok && !hit.isSelf && !belongsToOtherApp(hit, observation.front) &&
+          hit.role === candidate.role && sameLabel(hit.label, candidate.label) && near(candidate, hit.x, hit.y)) visible.push(candidate);
     }
     if (visible.length === 1) return point(visible[0].x, visible[0].y, bounds);
     if (visible.length > 1) throw new VisualBlocked(`发现多个「${label}」，请缩小范围。`);
     const blocks = observation.shot.ocrBlocks?.filter((block) => sameLabel(block.text, label) && inScope(block)) ?? [];
-    if (blocks.length === 1) return point(blocks[0].x, blocks[0].y, bounds);
+    if (blocks.length === 1) {
+      const target = point(blocks[0].x, blocks[0].y, bounds);
+      const hit = await driver.inspectElementAtPoint(target.x, target.y);
+      if (!hit.isSelf && !belongsToOtherApp(hit, observation.front)) return target;
+    }
     if (blocks.length > 1) throw new VisualBlocked(`发现多个「${label}」，请缩小范围。`);
   }
 
@@ -349,6 +360,7 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
         await delay(holdMs, undefined, { signal });
         await verifyWindow(observation);
         const opened = (await observe(display.index)).observation;
+        if (!sameDesktopWindow(observation.front, opened.front)) throw new VisualBlocked('菜单打开期间目标窗口已变化。');
         if (!sameDisplay(observation.shot, opened.shot)) throw new VisualBlocked('菜单打开期间显示器布局已变化。');
         at = subTarget ? await locateVisibleLabel(opened, subTarget, start) : offset;
         if (!at || regionDiff(observation.shot, opened.shot, at) <= 4) {

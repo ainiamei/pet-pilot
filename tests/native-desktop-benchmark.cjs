@@ -3,8 +3,9 @@ const assert = require('node:assert/strict');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
+const { createServer } = require('node:http');
 const { setTimeout: wait } = require('node:timers/promises');
-const { app } = require('electron');
+const { app, BrowserWindow } = require('electron');
 const { buildSync } = require('esbuild');
 
 const root = path.resolve(__dirname, '..');
@@ -84,7 +85,7 @@ async function run(scenario, front) {
       if (call.name === 'desktop_app_control') {
         trace.push({ action: args.action, app: args.app, selector: args.selector, value: args.value });
         const requestedApp = String(args.app || 'auto').toLowerCase();
-        if (!['inspect_tree', 'open_or_focus_app', 'set_element_value', 'press_element'].includes(args.action) ||
+        if (!['inspect_tree', 'open_or_focus_app', 'focus_element', 'set_element_value', 'press_element'].includes(args.action) ||
             !['auto', front.appName.toLowerCase()].includes(requestedApp)) throw new Error('benchmark_disallowed_desktop_action');
         args.app = front.appName;
         if (args.action === 'open_or_focus_app') args.action = 'inspect_tree';
@@ -113,7 +114,14 @@ async function runGestures(front) {
   const observation = (await driver.inspectAppSemanticTree(front.appName)).elements;
   const menu = observation.find((element) => [element.label, element.value].includes('Hover menu fixture'));
   const row = observation.find((element) => element.label === 'Fixture row 2');
-  if (!menu || !row) throw new Error('benchmark_gesture_controls_not_found');
+  const rest = observation.find((element) => element.label === 'Confirm fixture');
+  if (!menu || !row || !rest) throw new Error('benchmark_gesture_controls_not_found');
+  // Start with the pointer inside the fixture but outside the menu, even if a prior run left it on the trigger.
+  const hit = await driver.inspectElementAtPoint(rest.x, rest.y);
+  assert.ok(hit.trusted && hit.ok && hit.app === front.appName && hit.label === rest.label &&
+    (await driver.observeDesktopContext()).windowId === front.windowId, 'Fixture neutral pointer location is covered');
+  await driver.moveMouse(rest.x, rest.y);
+  await wait(180);
   const context = { osDriver: driver, visualState: {}, somAnnotator: new SoMAnnotator(),
     aiConfig: config, modelRouter: { isModelLikelyMultimodal: () => true },
     onScreenAction() {}, getPetWindow: () => null, getWorkbenchWindow: () => null };
@@ -129,20 +137,61 @@ async function runGestures(front) {
     return state;
   };
   try {
-  const initial = await tool('screenshot', { displayIndex });
-  assert.ok(initial.data?.observationId, initial.text);
-  const opened = await tool('hover_and_click', { observationId: initial.data.observationId, displayIndex,
-    hoverX: menu.x, hoverY: menu.y, subTarget: 'Choose hover child' });
-  const fresh = await tool('screenshot', { displayIndex });
-  assert.ok(fresh.data?.observationId, fresh.text);
-  const scrolled = await tool('scroll_until_visible', { observationId: fresh.data.observationId, displayIndex,
-    x: row.x, y: row.y, direction: 'down', targetText: 'Find row twenty' });
-  const evidence = { clicked_menu_once: JSON.parse(fs.readFileSync(stateFile, 'utf8')).menuClicks === 1,
-    target_found: Boolean(scrolled.data?.found), reached_within_limit: scrolled.data?.count >= 4 && scrolled.data?.count <= 8 };
-  return { caseId: 3, task: '原生菜单悬停连点与滚动寻标', passed: Object.values(evidence).every(Boolean), evidence,
-    status: 'evaluated', toolResults: [opened.text.split('\n')[0], scrolled.text.split('\n')[0]],
-    observations: observed.filter((row) => !row[0] || !row[1] || !row[2] || row[3]) };
+    const initial = await tool('screenshot', { displayIndex });
+    assert.ok(initial.data?.observationId, initial.text);
+    assert.ok(!context.visualState.observation.elements.some(({ label }) => label === 'Choose hover child'), 'Fixture menu must start closed');
+    const opened = await tool('hover_and_click', { observationId: initial.data.observationId, displayIndex,
+      hoverX: menu.x, hoverY: menu.y, subTarget: 'Choose hover child' });
+    const fresh = await tool('screenshot', { displayIndex });
+    assert.ok(fresh.data?.observationId, fresh.text);
+    const scrolled = await tool('scroll_until_visible', { observationId: fresh.data.observationId, displayIndex,
+      x: row.x, y: row.y, direction: 'down', targetText: 'Find row twenty' });
+    const evidence = { clicked_menu_once: JSON.parse(fs.readFileSync(stateFile, 'utf8')).menuClicks === 1,
+      target_found: Boolean(scrolled.data?.found), reached_after_four_scrolls: scrolled.data?.count === 4 };
+    return { caseId: 3, task: '原生菜单悬停连点与滚动寻标', passed: Object.values(evidence).every(Boolean), evidence,
+      status: 'evaluated', toolResults: [opened.text.split('\n')[0], scrolled.text.split('\n')[0]],
+      observations: observed.filter((row) => !row[0] || !row[1] || !row[2] || row[3]) };
   } finally { driver.observeDesktopContext = observe; }
+}
+
+async function runBackgroundBrowser(front) {
+  const workbench = new BrowserWindow({ show: false });
+  const server = createServer((_request, response) => {
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end('<title>Background fixture</title><input aria-label="Name"><textarea aria-label="Memo"></textarea><p>Local report ready</p>');
+  });
+  let focusEvents = 0;
+  const onFocus = () => focusEvents++;
+  app.on('browser-window-focus', onFocus);
+  const stillForeground = async () => {
+    const live = await driver.observeDesktopContext();
+    return live.trusted && live.windowId === front.windowId;
+  };
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${server.address().port}/`;
+    const ctx = { browserEngine: browser, osDriver: driver, getWorkbenchWindow: () => workbench,
+      aiConfig: { ...config, backgroundExecutionPreferred: true }, onScreenAction() {}, signal: AbortSignal.timeout(12000) };
+    const tool = (action, args = {}) => executeBuiltinTool('browser_control', { action, ...args }, ctx);
+    let unchanged = await stillForeground();
+    await tool('navigate', { url });
+    unchanged = await stillForeground() && unchanged;
+    const fields = [{ label: 'Name', value: 'Background entry' }, { label: 'Memo', value: 'Preserve desktop focus' }];
+    const filled = await tool('fill_fields', { url, fields });
+    unchanged = await stillForeground() && unchanged;
+    const page = await tool('snapshot');
+    const readback = await Promise.all(fields.map(({ label, value }) => browser.verifyCheck({ type: 'input_value', url, label, expected: value })));
+    unchanged = await stillForeground() && unchanged;
+    const evidence = { foreground_unchanged: unchanged, focus_events: focusEvents === 0, browser_hidden: !browser.getState().open,
+      form_values_verified: filled.browserVerifications?.length === fields.length && readback.every(Boolean),
+      report_read: page.text.includes('Local report ready') };
+    return { caseId: 6, task: '后台浏览器填表与读取保留系统前台窗口', passed: Object.values(evidence).every(Boolean), status: 'evaluated', evidence };
+  } finally {
+    app.off('browser-window-focus', onFocus);
+    server.closeAllConnections();
+    server.close();
+    workbench.destroy();
+  }
 }
 
 async function runMacro(front) {
@@ -294,6 +343,7 @@ app.whenReady().then(async () => {
       try { results.push(await runGestures(front)); }
       catch (error) { results.push({ caseId: 3, task: '原生菜单悬停连点与滚动寻标', passed: false, status: 'failed', failure: error.message }); }
       if (platform === 'win32' && process.env.PETPILOT_DESKTOP_GESTURES_ONLY === '1') results.push(await runWindowsSemantic(front));
+      results.push(await runBackgroundBrowser(front));
     }
     if (!macroOnly && process.env.PETPILOT_DESKTOP_GESTURES_ONLY !== '1') {
       const capture = driver.captureScreenClean;

@@ -1176,10 +1176,12 @@ function fixtureFrame(id, bounds, dirty, scale = 1) {
   const width = bounds.width * scale;
   const height = bounds.height * scale;
   const pixels = Buffer.alloc(width * height * 4);
+  const dirtyWidth = dirty?.width ?? 48;
+  const dirtyHeight = dirty?.height ?? 36;
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const offset = (y * width + x) * 4;
-      const base = dirty && x >= dirty.x && x < dirty.x + 48 && y >= dirty.y && y < dirty.y + 36 ? 220 : 35;
+      const base = dirty && x >= dirty.x && x < dirty.x + dirtyWidth && y >= dirty.y && y < dirty.y + dirtyHeight ? 220 : 35;
       pixels.fill(base, offset, offset + 3);
       pixels[offset + 3] = 255;
     }
@@ -1263,22 +1265,52 @@ test('15. visual controls allow unrelated activity and stop when the target or d
   assert.equal(f.calls.length, 1);
 });
 
-test('15. stable native anchors tolerate local motion but reject a replaced control', async () => {
+test('15. a 1 Hz caret permits pointer and paste actions but structural changes stop clicks', async () => {
   const f = visualFixture();
   const target = { x: 160, y: 120, label: 'Search', role: 'TextField', source: 'ax' };
   f.setControls([target]);
   let hit = { ...target, trusted: true, ok: true };
   f.driver.inspectElementAtPoint = async () => hit;
+  const blinkAt = (ms) => fixtureFrame(f.primary.id, f.primary.bounds, ms % 1000 < 500
+    ? undefined : { x: 155, y: 106, width: 10, height: 28 });
+  f.frames[0] = blinkAt(0);
   let observationId = await f.screenshot();
-  f.driver.computeVisualDiffPercent = () => 12;
+  f.frames[0] = blinkAt(500);
+  const crop = (frame) => f.driver.cropScreen(frame, target.x, target.y, 64, 48).dataUrl;
+  const blinkDiff = f.driver.computeVisualDiffPercent(crop(blinkAt(0)), crop(f.frames[0]));
+  assert.ok(blinkDiff > 4 && blinkDiff <= 18, `Fixture caret difference was ${blinkDiff}%`);
   const active = await f.run('click_xy', { observationId, x: 160, y: 120 });
   assert.notEqual(active.outcome, 'blocked');
   observationId = await f.screenshot();
+  f.frames[0] = blinkAt(1000);
+  const pasted = await f.run('paste_text', { observationId, text: 'Blinking field' });
+  assert.notEqual(pasted.outcome, 'blocked');
+  assert.deepEqual(f.calls.at(-1), ['paste', 'Blinking field']);
+  observationId = await f.screenshot();
+  f.frames[0] = fixtureFrame(f.primary.id, f.primary.bounds, { x: 136, y: 102 });
+  assert.equal((await f.run('click_xy', { observationId, x: 160, y: 120 })).outcome, 'blocked');
+  observationId = await f.screenshot();
   hit = { ...hit, label: 'Delete', role: 'Button' };
-  f.driver.computeVisualDiffPercent = () => 0;
   const moved = await f.run('click_xy', { observationId, x: 160, y: 120 });
   assert.equal(moved.outcome, 'blocked');
   assert.equal(f.calls.filter(([name]) => name === 'click').length, 1);
+});
+
+test('15. a floating window from another app blocks pointer actions with the original window still active', async () => {
+  const f = visualFixture();
+  const target = { x: 160, y: 120, label: 'Details', role: 'Button', source: 'ax' };
+  f.setControls([{ ...target, app: f.front.appName }]);
+  f.driver.inspectElementAtPoint = async () => ({ ...target, app: 'Floating panel', ok: true, trusted: true });
+  f.driver.scroll = async () => f.calls.push(['scroll']);
+  const observationId = await f.screenshot();
+  const action = await f.run('click_xy', { observationId, x: 160, y: 120 });
+  assert.equal(action.outcome, 'blocked');
+  assert.match(action.text, /其他应用的窗口遮挡/);
+  const scroll = await f.run('scroll_until_visible', {
+    observationId, targetText: 'Details', direction: 'down', x: 160, y: 120
+  });
+  assert.equal(scroll.outcome, 'blocked');
+  assert.deepEqual(f.calls, []);
 });
 
 test('15. compound visual gestures resolve fresh menu anchors, scroll only as needed, and drive one path', async () => {
@@ -1387,6 +1419,7 @@ test('15. Grounder routes images with independent model and credentials and can 
   const { orchestrator } = orchestrate(browser, []);
   const router = orchestrator.modelRouter;
   const calls = [];
+  const iconFrames = [];
   let rejectGrounder = false;
   const fixture = createServer(async (request, response) => {
     const chunks = [];
@@ -1399,8 +1432,12 @@ test('15. Grounder routes images with independent model and credentials and can 
       response.writeHead(503).end();
       return;
     }
+    const prompt = body.messages[0].content[1].text;
+    const icon = prompt.includes('Icon without text') && prompt.includes('高精度桌面');
+    if (icon) iconFrames.push(nativeImage.createFromDataURL(body.messages[0].content[0].image_url.url).getSize());
     const content = request.url.startsWith('/planner') ? '{"found":true,"point":[100,200]}'
-      : calls.length === 2 ? 'Fixture UI OK' : 'Action: click(start_box=\'<|box_start|>(430,720)<|box_end|>\')';
+      : prompt.includes('刚刚在电脑桌面上执行了动作') ? 'Fixture UI OK'
+        : icon ? '{"found":true,"point":[500,500],"confidence":0.94}' : 'Action: click(start_box=\'<|box_start|>(430,720)<|box_end|>\')';
     response.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   await new Promise((resolve) => fixture.listen(0, '127.0.0.1', resolve));
@@ -1422,6 +1459,20 @@ test('15. Grounder routes images with independent model and credentials and can 
       { route: '/planner/chat/completions', model: 'fixture-vision', authorization: 'Bearer fixture-planner-key',
         workspace: 'fixture-workspace', image: 'image_url' }
     ]);
+    rejectGrounder = false;
+    calls.length = 0;
+    const f = visualFixture();
+    Object.assign(f.primary.bounds, { width: 640, height: 480 });
+    f.frames[0] = fixtureFrame(f.primary.id, f.primary.bounds, { x: 296, y: 222 });
+    f.ctx.aiConfig = cfg;
+    f.ctx.modelRouter = router;
+    const clicked = await f.run('smart_click', { target: 'Icon without text' });
+    assert.notEqual(clicked.outcome, 'blocked', clicked.text);
+    assert.deepEqual(f.calls, [['click', 320, 240, 'left', '']]);
+    assert.deepEqual(iconFrames, [{ width: 640, height: 480 }, { width: 380, height: 280 }]);
+    assert.equal(calls.length, 3);
+    assert.ok(calls.every(({ route, model, authorization }) => route === '/grounder/chat/completions' &&
+      model === 'fixture-grounder' && authorization === 'Bearer fixture-grounder-key'));
   } finally {
     fixture.close();
   }
@@ -1616,6 +1667,15 @@ test('16. a moved desktop field can rebind within the same window and the final 
   const good = orchestrate(browser, [read, change, '已更新'], { dependencies: { osDriver } });
   assert.equal(status(await good.run()), 'completed');
   assert.equal(attempts, 1);
+  const qualified = (role, value) => [['desktop_app_control', {
+    action: 'set_element_value', app: 'NativeFixture', selector: `[NativeFixture · ${role}] "Display title"`, value
+  }]];
+  const wrongRole = orchestrate(browser, [read, qualified('Button', 'wrong'), '跳过写入。'], { dependencies: { osDriver } });
+  assert.equal((await wrongRole.run()).messages.at(-1).toolCalls[1].status, 'error');
+  assert.equal(value, 'new');
+  const byLabel = orchestrate(browser, [read, qualified('TextField', 'qualified'), '已更新'], { dependencies: { osDriver } });
+  assert.equal(status(await byLabel.run()), 'completed');
+  assert.equal(value, 'qualified');
   x = 50;
   const rollback = orchestrate(browser, [read, change, () => { value = 'old'; return '已更新'; }], { dependencies: { osDriver } });
   assert.equal(status(await rollback.run()), 'needs_verification');
