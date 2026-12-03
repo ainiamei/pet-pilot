@@ -47,6 +47,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 
 public static class PilotMacro {
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int x, y; }
@@ -73,6 +74,10 @@ public static class PilotMacro {
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern bool GetKeyboardState(byte[] state);
+    [DllImport("user32.dll")] private static extern IntPtr GetKeyboardLayout(uint threadId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int ToUnicodeEx(uint key, uint scan,
+        byte[] state, StringBuilder output, int size, uint flags, IntPtr layout);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
@@ -84,9 +89,39 @@ public static class PilotMacro {
     }
     public sealed class Step {
         public string kind;
+        public string text;
+        public Anchor semanticAnchor;
         public WindowInfo window;
         public double at;
         public int x, y, x2, y2, key, flags, dx, dy;
+    }
+    public sealed class Anchor { public string role, label; }
+
+    private static Anchor Describe(AutomationElement element, bool forText) {
+        try {
+            if (element == null || (forText && element.Current.IsPassword)) return null;
+            var type = element.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
+            if (forText && type != "Edit" && type != "Document" && type != "ComboBox") return null;
+            return new Anchor { role = type, label = element.Current.Name };
+        } catch { return null; }
+    }
+
+    private static string ReadText(Key key, int flags) {
+        if (key.key == 86 && flags == 1) {
+            return System.Windows.Forms.Clipboard.ContainsText() ? System.Windows.Forms.Clipboard.GetText() : null;
+        }
+        if ((flags & 3) != 0) return null;
+        byte[] state = new byte[256];
+        if (!GetKeyboardState(state)) return null;
+        if ((flags & 4) != 0) state[16] |= 0x80;
+        int pid;
+        var layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), out pid));
+        var output = new StringBuilder(8);
+        int length = ToUnicodeEx(key.key, key.scan, state, output, output.Capacity, 4, layout);
+        if (length <= 0) return null;
+        string text = output.ToString();
+        foreach (char character in text) if (Char.IsControl(character)) return null;
+        return text;
     }
     public sealed class Result {
         public bool ok, incomplete;
@@ -172,6 +207,7 @@ public static class PilotMacro {
         switch (message) {
         case 0x201: case 0x204:
             input.kind = message == 0x201 ? "left" : "right";
+            input.semanticAnchor = Describe(AutomationElement.FromPoint(new System.Windows.Point(input.x, input.y)), false);
             pressed = input;
             break;
         case 0x20A: case 0x20E:
@@ -197,8 +233,16 @@ public static class PilotMacro {
                         if (window != null) {
                             int flags = Modifiers();
                             if (key.key == 82 && flags == 2) return CallNextHookEx(IntPtr.Zero, code, message, data);
-                            if (Allowed(key.key, flags)) Add(new Step { kind = "key", window = window, at = key.time, key = (int)key.key, flags = flags });
-                            else incomplete = true;
+                            bool paste = key.key == 86 && flags == 1;
+                            if (Allowed(key.key, flags) && !paste) {
+                                Add(new Step { kind = "key", window = window, at = key.time, key = (int)key.key, flags = flags });
+                            } else {
+                                var target = Describe(AutomationElement.FocusedElement, true);
+                                var text = target == null ? null : ReadText(key, flags);
+                                if (String.IsNullOrEmpty(text)) incomplete = true;
+                                else Add(new Step { kind = "text", window = window, at = key.time,
+                                    text = text.Substring(0, Math.Min(4000, text.Length)), semanticAnchor = target });
+                            }
                         }
                     }
                 } catch { incomplete = true; }
@@ -225,6 +269,7 @@ public static class PilotMacro {
                 if (key != IntPtr.Zero) UnhookWindowsHookEx(key);
             });
             worker.IsBackground = true;
+            worker.SetApartmentState(ApartmentState.STA);
             worker.Start();
             ready.WaitOne();
         }
@@ -267,7 +312,7 @@ public static class PilotMacro {
     }
 
     public static string Play(string kind, string id, string title, int wx, int wy, int w, int h,
-                              int x, int y, int x2, int y2, int key, int flags, int dx, int dy) {
+                              int x, int y, int x2, int y2, int key, int flags, int dx, int dy, string anchorRole, string anchorLabel) {
         var expected = new WindowInfo { id = id, title = title, x = wx, y = wy, width = w, height = h };
         var live = GetWindow(GetForegroundWindow());
         if (!MatchesApp(live, expected)) return "target_changed";
@@ -276,6 +321,10 @@ public static class PilotMacro {
         int py = isKey ? 0 : Project(y, wy, h, live.y, live.height);
         int px2 = kind == "drag" ? Project(x2, wx, w, live.x, live.width) : 0;
         int py2 = kind == "drag" ? Project(y2, wy, h, live.y, live.height) : 0;
+        if (!isKey && !String.IsNullOrEmpty(anchorRole) && !String.IsNullOrEmpty(anchorLabel)) {
+            var hit = Describe(AutomationElement.FromPoint(new System.Windows.Point(px, py)), false);
+            if (live.title != title || hit == null || hit.role != anchorRole || hit.label != anchorLabel) return "target_changed";
+        }
 
         if (isKey ? !Allowed((uint)key, flags) :
             !MatchesApp(GetWindow(GetAncestor(WindowFromPoint(new Point { x = px, y = py }), 2)), expected))
@@ -316,7 +365,9 @@ public static class PilotMacro {
         }
     }
 }
-'@
+'@ -ReferencedAssemblies @('System.dll', [System.Windows.Forms.Clipboard].Assembly.Location,
+    [System.Windows.Automation.AutomationElement].Assembly.Location,
+    [System.Windows.Automation.ControlType].Assembly.Location, [System.Windows.Point].Assembly.Location)
     }
 }
 
@@ -416,6 +467,11 @@ function Invoke-PilotCmd([string[]]$cArgs) {
         Initialize-PilotMacro
         [PilotMacro]::Stop() | ConvertTo-Json -Compress -Depth 6
     }
+    "macro-current" {
+        Initialize-PilotMacro
+        $target = [PilotMacro]::Foreground()
+        @{ ok = [bool]$target; window = $target } | ConvertTo-Json -Compress -Depth 4
+    }
     "macro-focus" {
         Initialize-PilotMacro
         @{ ok = [PilotMacro]::Focus($A1); error = '无法激活目标应用，请将录制窗口切到前台' } | ConvertTo-Json -Compress
@@ -426,7 +482,7 @@ function Invoke-PilotCmd([string[]]$cArgs) {
         $w = $step.window
         $errorCode = [PilotMacro]::Play($step.kind, $w.id, $w.title, $w.x, $w.y, $w.width, $w.height,
             [int]$step.x, [int]$step.y, [int]$step.x2, [int]$step.y2, [int]$step.key, [int]$step.flags,
-            [int]$step.dx, [int]$step.dy)
+            [int]$step.dx, [int]$step.dy, [string]$step.semanticAnchor.role, [string]$step.semanticAnchor.label)
         @{ ok = -not $errorCode; code = $errorCode; error = '目标窗口已变化、被遮挡，或系统无法发送该动作' } |
             ConvertTo-Json -Compress
     }
@@ -490,6 +546,36 @@ function Invoke-PilotCmd([string[]]$cArgs) {
             [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
         } finally {
             if ($mods) { Start-Sleep -Milliseconds 10; Set-ModifierState $mods $false }
+        }
+        Write-Output '{"ok":true}'
+    }
+    "drag-path" {
+        try { $points = @($A1 | ConvertFrom-Json -ErrorAction Stop); $duration = [int]$A2 }
+        catch { Write-Output '{"ok":false}'; break }
+        if ($points.Count -lt 2 -or $points.Count -gt 8 -or $duration -lt 80 -or $duration -gt 1600 -or
+            ($points | Where-Object { $_.Count -ne 2 })) {
+            Write-Output '{"ok":false}'; break
+        }
+        $mods = $A3
+        $steps = [int][Math]::Ceiling($duration / (16.0 * ($points.Count - 1)))
+        $interval = [int][Math]::Round($duration / ($steps * ($points.Count - 1)))
+        [WinPilot]::SetCursorPos([int]$points[0][0], [int]$points[0][1]) | Out-Null
+        if ($mods) { Set-ModifierState $mods $true }
+        [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+        try {
+            for ($segment = 1; $segment -lt $points.Count; $segment++) {
+                $from = $points[$segment - 1]
+                $to = $points[$segment]
+                for ($step = 1; $step -le $steps; $step++) {
+                    Start-Sleep -Milliseconds $interval
+                    $x = [int]($from[0] + ($to[0] - $from[0]) * $step / $steps)
+                    $y = [int]($from[1] + ($to[1] - $from[1]) * $step / $steps)
+                    [WinPilot]::SetCursorPos($x, $y) | Out-Null
+                }
+            }
+        } finally {
+            [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+            if ($mods) { Set-ModifierState $mods $false }
         }
         Write-Output '{"ok":true}'
     }
@@ -692,6 +778,16 @@ function Invoke-PilotCmd([string[]]$cArgs) {
             }
         }
         $front = [WinPilot]::Foreground()
+        $modalRole = ""
+        if ($front -and $front.handle) {
+            try {
+                $window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$front.handle)
+                $pattern = $null
+                if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$pattern) -and $pattern.Current.IsModal) {
+                    $modalRole = "Dialog"
+                }
+            } catch {}
+        }
         $isSelf = -not $front
         if ($front -and $front.id -ine $appName) {
             $role = ""; $label = ""; $focusedId = ""; $selText = ""
@@ -703,7 +799,9 @@ function Invoke-PilotCmd([string[]]$cArgs) {
             windowTitle = if ($front) { $front.title } else { "" }
             windowId = if ($front) { $front.handle } else { "" }
             focusedId = $focusedId
+            modalRole = $modalRole
             focusedRole = $role
+            focusedSensitive = [bool]($foc -and $foc.Current.IsPassword)
             focusedLabel = $label
             selectedText = $selText
             mouseDown = [bool]$mDown

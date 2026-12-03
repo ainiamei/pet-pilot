@@ -1,80 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
-import type { AppSettings } from '../../../shared/types';
+import type { WorkbenchState } from '../useWorkbenchState';
 
-const PetStudioTab: React.FC<{
-  settings: AppSettings;
-  setSettings: (s: AppSettings) => void;
-  flashBanner: (msg: string) => void;
-}> = ({ settings, setSettings, flashBanner }) => {
-  const diyCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [diyDraft, setDiyDraft] = useState({
-    name: '星云奶兔',
-    emoji: '🐰',
-    baseShape: 'bunny',
-    accessory: 'crown',
-    primary: '#FFAEC9',
-    belly: '#FFF7FA',
-    earInner: '#FF7597',
-    eyeColor: '#381626',
-    outline: '#4A2033'
-  });
-
-  const [spriteDraft, setSpriteDraft] = useState({
-    name: '外部像素精灵',
-    emoji: '👾',
-    imageDataUrl: '',
-    rows: 4,
-    cols: 4,
-    fps: 7,
-    spriteScale: 2.75
-  });
-
-  const builtinChars = window.PetCatalog ? Object.values(window.PetCatalog.BUILTIN_CHARACTERS) : [];
-
-  useEffect(() => {
-    let raf = 0;
-    const cv = diyCanvasRef.current;
-    if (!cv || !window.PetCatalog) return;
-    const dpr = Math.max(2, window.devicePixelRatio || 2);
-    cv.width = 200 * dpr;
-    cv.height = 200 * dpr;
-    const c = cv.getContext('2d')!;
-    c.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    const start = performance.now();
-    const render = (now: number) => {
-      const t = (now - start) / 1000;
-      c.clearRect(0, 0, 200, 200);
-      window.PetCatalog.drawCharacter(
-        c,
-        {
-          type: 'procedural',
-          ...diyDraft,
-          secondary: diyDraft.primary,
-          accent: diyDraft.earInner,
-          blush: 'rgba(255, 112, 148, 0.48)'
-        },
-        100,
-        178,
-        {
-          time: t,
-          mode: 'roam',
-          motion: 'idle',
-          facing: 1,
-          lookX: Math.sin(t * 1.4) * 0.45,
-          lookY: 0.1
-        }
-      );
-      raf = requestAnimationFrame(render);
-    };
-    raf = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(raf);
-  }, [diyDraft]);
+export default function PetStudioTab({ model }: { model: WorkbenchState }) {
+  const {
+    builtinChars, diyCanvasRef, diyDraft, flashBanner, setDiyDraft, setSettings, setSpriteDraft,
+    settings, spriteDraft,
+  } = model;
+  if (!settings) return null;
 
   return (
     <div className="page-scroll">
       <div className="panel-card">
-        <h3>🎭 切换桌面宠物化身与智能感知开关</h3>
+        <h3>🎭 切换桌面宠物化身（支持语音播报任务结果）</h3>
         <div className="char-grid">
           {[...builtinChars, ...(settings.pet.customCharacters || [])].map((c: any) => (
             <div
@@ -90,7 +26,7 @@ const PetStudioTab: React.FC<{
               <span style={{ fontSize: 22 }}>{c.emoji || '🐾'}</span>
               <div>
                 <div style={{ fontWeight: 700 }}>{c.name}</div>
-                <div style={{ fontSize: 11, color: '#94a3b8' }}>
+                <div style={{ fontSize: 11, color: 'var(--muted)' }}>
                   {c.type === 'sprite' ? '像素精灵图集' : c.subtitle || '自定义萌宠'}
                 </div>
               </div>
@@ -133,18 +69,18 @@ const PetStudioTab: React.FC<{
             </select>
           </div>
           <div className="form-field">
-            <label>💡 主动情境感知“灵光灯泡”</label>
+            <label>伴敲手速同步</label>
             <select
-              value={settings.pet.proactiveHintsEnabled !== false ? 'on' : 'off'}
+              value={settings.pet.keySyncEnabled ? 'on' : 'off'}
               onChange={async (e) => {
                 const next = await window.pilotAPI.updateSettings({
-                  pet: { ...settings.pet, proactiveHintsEnabled: e.target.value === 'on' }
+                  pet: { ...settings.pet, keySyncEnabled: e.target.value === 'on' }
                 });
                 setSettings(next);
               }}
             >
-              <option value="on">💡 开启（复制报错/JSON/外文时亮灯提示）</option>
-              <option value="off">关闭主动灯泡提示</option>
+              <option value="on">⌨️ 开启伴敲</option>
+              <option value="off">关闭伴敲</option>
             </select>
           </div>
         </div>
@@ -172,6 +108,18 @@ const PetStudioTab: React.FC<{
             </select>
           </div>
 
+          <div className="settings-field">
+            <label htmlFor="proactive-clipboard">剪贴板智能提示</label>
+            <select id="proactive-clipboard" value={settings.pet.proactiveHintsEnabled === false ? 'off' : 'on'}
+              onChange={async (event) => {
+                setSettings(await window.pilotAPI.updateSettings({
+                  pet: { ...settings.pet, proactiveHintsEnabled: event.target.value === 'on' }
+                }));
+              }}>
+              <option value="on">开启</option>
+              <option value="off">关闭</option>
+            </select>
+          </div>
           <div className="form-field">
             <label>✨ 全局划词灵爪悬浮伴侣（Option+Q）</label>
             <select
@@ -186,7 +134,7 @@ const PetStudioTab: React.FC<{
                 setSettings(next);
               }}
             >
-              <option value="on">✨ 选中外部文字自动弹出</option>
+              <option value="on">✨ 选中外部文字自动弹出（翻译/润色/解释/存记忆）</option>
               <option value="off">仅按 Option+Q 手动唤醒</option>
             </select>
           </div>
@@ -214,7 +162,7 @@ const PetStudioTab: React.FC<{
       <div className="panel-card">
         <h3>🎨 可视化捏脸定制新形象</h3>
         <div className="studio-row">
-          <div style={{ textAlign: 'center', background: '#0b1120', borderRadius: 12, padding: 8 }}>
+          <div style={{ textAlign: 'center', background: 'var(--canvas)', borderRadius: 12, padding: 8 }}>
             <canvas ref={diyCanvasRef} style={{ width: 200, height: 200 }} />
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -407,6 +355,4 @@ const PetStudioTab: React.FC<{
       </div>
     </div>
   );
-};
-
-export default PetStudioTab;
+}

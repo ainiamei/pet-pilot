@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertModelResponse, compatibleModelEndpoint, modelBaseUrl, modelFetch } from './modelTransport';
 import { AIModelConfig, TokenUsage } from '../../shared/types';
+import { independentGrounder, parseScreenLocation, type ScreenLocation } from './grounding';
 
 export interface LLMToolSpec {
   type: 'function';
@@ -249,17 +250,37 @@ export class ModelRouter {
 
   // Tier 4 Set-of-Mark (SoM) + Decimal Ruler Vision Grounding:
   // Supports returning either an exact #markId badge OR reading [0..1000] coordinates directly from the outer yellow/cyan rulers!
+  private screenModelCandidates(config: AIModelConfig, models: string[]) {
+    const grounder = independentGrounder(config);
+    // A designated Grounder has separate credentials. Its failure can fall back to the configured vision model.
+    const fallback = Array.from(new Set((grounder ? [config.visionModel] : models).filter(Boolean)))
+      .map((model) => ({ config, model }));
+    return grounder ? [grounder, ...fallback] : fallback;
+  }
+
+  async testGrounderConnection(config: AIModelConfig, image: string): Promise<void> {
+    const grounder = independentGrounder(config);
+    if (!grounder) throw new Error('请选择独立视觉定位模型。');
+    const response = await modelFetch(compatibleModelEndpoint(grounder.config, '/chat/completions'), {
+      method: 'POST', headers: this.buildHeaders(grounder.config), body: JSON.stringify({
+        model: grounder.model,
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: image } },
+          { type: 'text', text: 'Locate the black square in this image. Return its center as a normalized [x,y] pair (0–1000).' }] }]
+      })
+    }, 20000);
+    await assertModelResponse(response);
+    const body = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+    if (!body.choices?.[0]?.message?.content?.trim()) throw new Error('接口没有返回视觉响应，请检查模型名称和图片支持。');
+  }
+
   async locateTargetOnScreen(
     cfg: AIModelConfig,
     somAnnotatedDataUrl: string,
     targetDescription: string,
     signal?: AbortSignal,
     hasOuterRuler = true
-  ): Promise<{ found: boolean; markId?: number; u: number; v: number; reason: string }> {
-    const url = compatibleModelEndpoint(cfg, '/chat/completions');
-    const candidateModels = Array.from(
-      new Set([cfg.visionModel, 'qwen-vl-max', 'qwen-vl-plus', cfg.mainModel].filter(Boolean))
-    );
+  ): Promise<ScreenLocation> {
+    const candidates = this.screenModelCandidates(cfg, [cfg.visionModel, 'qwen-vl-max', 'qwen-vl-plus', cfg.mainModel]);
 
     const rulerNote = hasOuterRuler
       ? [
@@ -273,17 +294,17 @@ export class ModelRouter {
       `你是一个高精度桌面 GUI 视觉定位专家。请在画面中找到目标元素：「${targetDescription}」。`,
       rulerNote,
       '只输出严格的 JSON 对象，不要包含 Markdown 代码块，格式如下：',
-      '{"found":true,"markId":null,"u":520,"v":340,"reason":"参照网格线 (400,200) 右下方读取刻度"}',
+      '{"found":true,"markId":null,"u":520,"v":340,"confidence":0.9,"needsZoom":false,"reason":"目标在屏幕中部"}',
       '如果画面中确实不存在该目标，返回 {"found":false,"markId":null,"u":0,"v":0,"reason":"未找到目标"}。'
     ].join('\n');
 
-    for (const modelName of candidateModels) {
+    for (const { config, model } of candidates) {
       try {
-        const res = await modelFetch(url, {
+        const res = await modelFetch(compatibleModelEndpoint(config, '/chat/completions'), {
           method: 'POST',
-          headers: this.buildHeaders(cfg),
+          headers: this.buildHeaders(config),
           body: JSON.stringify({
-            model: modelName,
+            model,
             temperature: 0.1,
             messages: [
               {
@@ -302,16 +323,8 @@ export class ModelRouter {
         const data = (await res.json()) as Record<string, any>;
         const text: string = data.choices?.[0]?.message?.content || '';
         this.nonStreamingUsage(data, prompt, text);
-        const jsonMatch = text.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) continue;
-        const parsed = JSON.parse(jsonMatch[0]);
-        return {
-          found: parsed.found === true,
-          markId: typeof parsed.markId === 'number' ? parsed.markId : undefined,
-          u: typeof parsed.u === 'number' ? parsed.u : NaN,
-          v: typeof parsed.v === 'number' ? parsed.v : NaN,
-          reason: String(parsed.reason || '')
-        };
+        const location = parseScreenLocation(text, hasOuterRuler);
+        if (location) return location;
       } catch (e) {
         if (signal?.aborted) throw e;
       }
@@ -333,11 +346,7 @@ export class ModelRouter {
     actionDescription: string,
     signal?: AbortSignal
   ): Promise<string> {
-    const url = compatibleModelEndpoint(cfg, '/chat/completions');
-    // Prefer general VLM (qwen-vl-max / qwen-vl-plus) first for rich state description, then configured visionModel
-    const candidates = Array.from(
-      new Set(['qwen-vl-max', 'qwen-vl-plus', cfg.visionModel].filter(Boolean))
-    );
+    const candidates = this.screenModelCandidates(cfg, [cfg.visionModel, 'qwen-vl-max', 'qwen-vl-plus']);
 
     const prompt = [
       `刚刚在电脑桌面上执行了动作：「${actionDescription}」。`,
@@ -347,13 +356,13 @@ export class ModelRouter {
       '3. 【纠错提示】：如果未生效，建议下一步怎么调整（如先激活窗口、点哪个位置或按什么快捷键）？'
     ].join('\n');
 
-    for (const modelName of candidates) {
+    for (const { config, model } of candidates) {
       try {
-        const res = await modelFetch(url, {
+        const res = await modelFetch(compatibleModelEndpoint(config, '/chat/completions'), {
           method: 'POST',
-          headers: this.buildHeaders(cfg),
+          headers: this.buildHeaders(config),
           body: JSON.stringify({
-            model: modelName,
+            model,
             temperature: 0.2,
             messages: [
               {

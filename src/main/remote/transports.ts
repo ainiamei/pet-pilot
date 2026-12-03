@@ -2,14 +2,17 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createLarkChannel, LoggerLevel } from '@larksuiteoapi/node-sdk';
 import { WSClient, TemplateCardType } from '@wecom/aibot-node-sdk';
 import type { ApprovalRequest, RemoteChannelSettings, RemoteChannelStatus } from '../../shared/types';
-import type { IncomingRemote, RemoteTransport } from './remoteGateway';
+import { REMOTE_AUDIO_LIMIT, type IncomingRemote, type RemoteTransport } from './remoteGateway';
+import { scrubOutbound } from './scrubOutbound';
 
 type State = RemoteChannelStatus['status'];
 type Incoming = (input: IncomingRemote) => string;
 const silent = { debug() {}, info() {}, warn() {}, error() {}, trace() {} };
 
 type TelegramUser = { id: number; is_bot?: boolean };
-type TelegramMessage = { from?: TelegramUser; chat: { id: number; type: string }; date: number; text?: string };
+type TelegramAudio = { file_id: string; file_size?: number; duration?: number };
+type TelegramMessage = { from?: TelegramUser; chat: { id: number; type: string }; date: number; text?: string;
+  voice?: TelegramAudio; audio?: TelegramAudio };
 type TelegramUpdate = {
   update_id: number;
   message?: TelegramMessage;
@@ -36,6 +39,28 @@ function telegram(token: string, receive: Incoming, setStatus: (state: State) =>
     if (!response.ok || !result.ok) throw new Error(`Telegram 请求失败（${response.status}）。`);
     return result.result as T;
   }
+  async function downloadAudio(audio: TelegramAudio): Promise<Buffer> {
+    if ((audio.file_size ?? 0) > REMOTE_AUDIO_LIMIT || (audio.duration ?? 0) > 180) throw new Error('语音过长。');
+    const data = await call<{ file_path: string; file_size?: number }>('getFile', { file_id: audio.file_id });
+    if (!(data?.file_path && /^[a-z0-9_/-]+\.[a-z0-9]{2,8}$/i.test(data.file_path)) || (data.file_size ?? 0) > REMOTE_AUDIO_LIMIT) {
+      throw new Error('语音文件无效。');
+    }
+    const response = await fetch(`https://api.telegram.org/file/bot${token}/${data.file_path}`, { redirect: 'error',
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]) });
+    if (!response.ok || !response.body) throw new Error('语音下载失败。');
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) return Buffer.concat(chunks, total);
+        total += next.value.length;
+        if (total > REMOTE_AUDIO_LIMIT) throw new Error('语音文件过大。');
+        chunks.push(next.value);
+      }
+    } finally { await reader.cancel().catch(() => {}); }
+  }
   void (async () => {
     let offset = 0;
     while (!controller.signal.aborted) {
@@ -49,9 +74,10 @@ function telegram(token: string, receive: Incoming, setStatus: (state: State) =>
           const message = callback?.message ?? update.message;
           const user = callback?.from ?? message?.from;
           if (!message || !user || user.is_bot) continue;
+          const audio = callback ? undefined : message.voice ?? message.audio;
           const answer = receive({ id: String(update.update_id), recipient: String(message.chat.id), operator: String(user.id),
             direct: message.chat.type === 'private', at: callback ? undefined : message.date * 1000,
-            text: callback ? undefined : message.text, decision: callback?.data });
+            text: callback ? undefined : message.text, decision: callback?.data, audio: audio ? () => downloadAudio(audio) : undefined });
           if (callback) {
             void call('answerCallbackQuery', { callback_query_id: callback.id, text: answer.slice(0, 150) }).catch(() => {});
           }
@@ -65,7 +91,7 @@ function telegram(token: string, receive: Incoming, setStatus: (state: State) =>
     }
   })();
   return {
-    async sendText(recipient, text) { await call('sendMessage', { chat_id: recipient, text }); },
+    async sendText(recipient, text) { await call('sendMessage', { chat_id: recipient, text: scrubOutbound(text) }); },
     async sendApproval(recipient, approval, approve, deny) {
       await call('sendMessage', { chat_id: recipient, text: approvalText(approval), reply_markup: {
         inline_keyboard: [[{ text: '批准', callback_data: approve }, { text: '拒绝', callback_data: deny }]]
@@ -92,9 +118,25 @@ function feishu(settings: RemoteChannelSettings, secret: string, receive: Incomi
     safety: { staleMessageWindowMs: 300000, batch: { text: { delayMs: 0 } } }
   });
   channel.on('message', (event) => {
-    if (event.rawContentType !== 'text') return;
+    const audio = event.rawContentType === 'audio' ? event.resources.find((resource) => resource.type === 'audio') : undefined;
+    if (event.rawContentType !== 'text' && !audio) return;
     receive({ id: event.messageId, recipient: event.chatId, operator: event.senderId,
-      direct: event.chatType === 'p2p', text: event.content, at: event.createTime });
+      direct: event.chatType === 'p2p', text: event.content, at: event.createTime,
+      audio: audio ? async () => {
+        if ((audio.durationMs ?? 0) > 180_000) throw new Error('语音过长。');
+        const resource = await channel.rawClient.im.v1.messageResource.get({ path: {
+          message_id: event.messageId, file_key: audio.fileKey
+        }, params: { type: 'file' } });
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const item of resource.getReadableStream()) {
+          const chunk = Buffer.from(item);
+          total += chunk.length;
+          if (total > REMOTE_AUDIO_LIMIT) throw new Error('语音文件过大。');
+          chunks.push(chunk);
+        }
+        return Buffer.concat(chunks, total);
+      } : undefined });
   });
   channel.on('cardAction', (event) => {
     const decision = (event.action.value as { petpilot?: unknown } | null)?.petpilot;
@@ -111,7 +153,7 @@ function feishu(settings: RemoteChannelSettings, secret: string, receive: Incomi
   channel.on('reconnected', () => setStatus('connected'));
   void channel.connect().then(() => setStatus('connected')).catch(() => setStatus('error'));
   return {
-    async sendText(recipient, text) { await channel.send(recipient, { text }); },
+    async sendText(recipient, text) { await channel.send(recipient, { text: scrubOutbound(text) }); },
     async sendApproval(recipient, approval, approve, deny) {
       const buttons = [[approve, '批准', 'primary'], [deny, '拒绝', 'default']] as const;
       await channel.send(recipient, { card: {
@@ -157,7 +199,7 @@ function wecom(botId: string, secret: string, receive: Incoming, setStatus: (sta
   const sendText: RemoteTransport['sendText'] = async (recipient, text) => {
     let part = '';
     let size = 0;
-    for (const char of text) {
+    for (const char of scrubOutbound(text)) {
       const bytes = Buffer.byteLength(char);
       if (size + bytes > 3600) {
         await client.sendMessage(recipient, { msgtype: 'markdown', markdown: { content: part } });

@@ -1208,6 +1208,58 @@ html, body, #root {
   margin-top: 18px;
 }
 
+.settings-grounder {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.settings-grounder summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.settings-grounder .settings-hint {
+  margin-top: 8px;
+}
+
+.takeover-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.takeover-banner [role='status'] {
+  flex: 1 1 260px;
+}
+
+.memory-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 10px 0 14px;
+}
+
+.research-options {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.research-options summary { cursor: pointer; }
+.research-option-row, .research-plan { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.research-plan .form-field { width: 100%; }
+.research-options fieldset { display: grid; gap: 4px; padding: 5px 10px; margin: 8px 0; border: 1px solid var(--line); }
+
+.macro-parameter-form { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+.macro-parameter-form .form-field { width: 100%; }
+
 .settings-page input[type='checkbox'] {
   accent-color: var(--accent);
 }

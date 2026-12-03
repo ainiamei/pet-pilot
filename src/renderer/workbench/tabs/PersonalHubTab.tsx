@@ -8,6 +8,7 @@ const PersonalHubTab: React.FC<{
   setClipboardHistory: (items: ClipboardHistoryItem[]) => void;
   flashBanner: (msg: string) => void;
   onJumpAsk: (prompt: string) => void;
+  onOpenSession: (id: string) => void;
   children?: React.ReactNode;
 }> = ({
   settings,
@@ -15,7 +16,7 @@ const PersonalHubTab: React.FC<{
   clipboardHistory,
   setClipboardHistory,
   flashBanner,
-  onJumpAsk, children
+  onJumpAsk, onOpenSession, children
 }) => {
   const [todoDraft, setTodoDraft] = useState({
     title: '',
@@ -24,7 +25,11 @@ const PersonalHubTab: React.FC<{
   });
   const [memDraft, setMemDraft] = useState({ category: 'preference', content: '' });
   const [editedMemory, setEditedMemory] = useState<{ id: string; text: string }>();
+  const [memoryQuery, setMemoryQuery] = useState('');
+  const [memoryHistory, setMemoryHistory] = useState(false);
   const [cronDraft, setCronDraft] = useState({ name: '', prompt: '', intervalMinutes: 30 });
+  const visibleMemories = (settings.memories ?? []).filter((memory) => Boolean(memory.supersededBy) === memoryHistory &&
+    memory.content.toLowerCase().includes(memoryQuery.trim().toLowerCase()));
 
   return (
     <div className="page-scroll">
@@ -208,7 +213,17 @@ const PersonalHubTab: React.FC<{
       </div>
 
       <div className="panel-card">
-        <h3>🧠 跨会话长期记忆库 (Long-Term Memory)</h3>
+        <h3>跨会话记忆</h3>
+        <div className="memory-controls">
+          <label><input type="checkbox" checked={settings.ai.autoMemoryEnabled !== false} onChange={async (event) => {
+            try {
+              setSettings(await window.pilotAPI.updateSettings({ ai: { autoMemoryEnabled: event.target.checked } }));
+            } catch (error) { flashBanner((error as Error).message); }
+          }} /> 自动学习长期偏好</label>
+          <input type="search" value={memoryQuery} aria-label="搜索记忆" placeholder="搜索记忆" onChange={(event) => setMemoryQuery(event.target.value)} />
+          <button type="button" className="btn btn-ghost" aria-pressed={memoryHistory}
+            onClick={() => setMemoryHistory((current) => !current)}>{memoryHistory ? '当前记忆' : '变更历史'}</button>
+        </div>
         <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
           <select
             style={{ width: 130 }}
@@ -232,12 +247,10 @@ const PersonalHubTab: React.FC<{
             className="btn btn-primary"
             onClick={async () => {
               if (!memDraft.content.trim()) return;
-              const next = await window.pilotAPI.addMemory(
-                memDraft.category,
-                memDraft.content.trim()
-              );
-              setSettings(next);
-              setMemDraft({ ...memDraft, content: '' });
+              try {
+                setSettings(await window.pilotAPI.addMemory(memDraft.category, memDraft.content.trim()));
+                setMemDraft({ ...memDraft, content: '' });
+              } catch (error) { flashBanner((error as Error).message); }
             }}
           >
             ＋ 添加记忆
@@ -245,17 +258,17 @@ const PersonalHubTab: React.FC<{
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {(settings.memories || []).length === 0 ? (
-            <div style={{ color: '#64748b', fontSize: 12 }}>暂无长期记忆条目</div>
+          {visibleMemories.length === 0 ? (
+            <div className="settings-hint">{memoryQuery ? '没有匹配的记忆。' : memoryHistory ? '暂无变更历史。' : '暂无长期记忆。'}</div>
           ) : (
-            (settings.memories || []).map((m) => (
+            visibleMemories.map((m) => (
               <div
                 key={m.id}
                 style={{
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
-                  background: '#0b1120',
+                  background: 'var(--surface)',
                   padding: '8px 12px',
                   borderRadius: 8,
                   border: '1px solid rgba(148,163,184,0.16)'
@@ -267,14 +280,20 @@ const PersonalHubTab: React.FC<{
                   </span>
                   {editedMemory?.id === m.id ? <input aria-label="编辑记忆" value={editedMemory.text}
                     onChange={(event) => setEditedMemory({ id: m.id, text: event.target.value })} /> : <span>{m.content}</span>}
-                  {m.source && <small className="settings-hint">来源 {m.source}</small>}
+                  {m.source && <small className="settings-hint"> {m.source}</small>}
+                  {m.sourceSessionId && <button type="button" className="link-btn" onClick={() => onOpenSession(m.sourceSessionId!)}>查看来源会话</button>}
                 </div>
-                <button type="button" className="link-btn" onClick={async () => {
+                {m.supersededBy ? <button type="button" className="link-btn" onClick={async () => {
+                  setSettings(await window.pilotAPI.restoreMemory(m.id));
+                  flashBanner('已恢复该记忆。');
+                }}>恢复旧记忆</button> : <button type="button" className="link-btn" onClick={async () => {
                   if (editedMemory?.id !== m.id) { setEditedMemory({ id: m.id, text: m.content }); return; }
                   if (!editedMemory.text.trim()) return;
-                  setSettings(await window.pilotAPI.editMemory(m.id, editedMemory.text));
-                  setEditedMemory(undefined);
-                }}>{editedMemory?.id === m.id ? '保存' : '编辑'}</button>
+                  try {
+                    setSettings(await window.pilotAPI.editMemory(m.id, editedMemory.text));
+                    setEditedMemory(undefined);
+                  } catch (error) { flashBanner((error as Error).message); }
+                }}>{editedMemory?.id === m.id ? '保存' : '编辑'}</button>}
                 <button
                   type="button"
                   className="link-btn"

@@ -83,6 +83,7 @@ const SELECTION_HTML = `<!DOCTYPE html>
       <button class="act" data-kind="explain">🧐 解释排错</button>
       <button class="act" data-kind="summarize">📝 总结</button>
       <button class="act" data-kind="memory">🧠 存记忆</button>
+      <button class="act" data-kind="canvas">钉入画布</button>
       <button class="close" id="close-btn" title="关闭">✕</button>
     </div>
     <div id="result-pane">
@@ -101,7 +102,7 @@ const SELECTION_HTML = `<!DOCTYPE html>
     document.querySelectorAll('button.act[data-kind]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const kind = btn.getAttribute('data-kind');
-        if (kind !== 'memory') {
+        if (kind !== 'memory' && kind !== 'canvas') {
           pane.classList.add('open');
           txt.textContent = '⏳ 灵爪助手正在处理选中文本…';
         }

@@ -3,7 +3,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $form = New-Object Windows.Forms.Form
 $form.Text = 'Pilot desktop fixture'
-$form.Size = New-Object Drawing.Size(420, 240)
+$form.Size = New-Object Drawing.Size(610, 335)
 $form.StartPosition = 'CenterScreen'
 $display = New-Object Windows.Forms.TextBox
 $display.Text = 'Original'
@@ -17,13 +17,32 @@ $button = New-Object Windows.Forms.Button
 $button.Text = 'Confirm fixture'
 $button.SetBounds(24, 120, 170, 32)
 $script:clicks = 0
+$script:menuClicks = 0
 $button.Add_Click({ $script:clicks++; $form.Text = 'Pilot desktop fixture RT-42' })
+$hover = New-Object Windows.Forms.Label
+$hover.Text = 'Hover menu fixture'
+$hover.SetBounds(24, 205, 120, 34)
+$child = New-Object Windows.Forms.Button
+$child.Text = 'Choose hover child'
+$child.SetBounds(151, 205, 160, 34)
+$child.Visible = $false
+$hover.Add_MouseEnter({ $child.Visible = $true })
+$child.Add_Click({ $script:menuClicks++ })
+$scroll = New-Object Windows.Forms.Panel
+$scroll.SetBounds(365, 20, 215, 236)
+$scroll.AutoScroll = $true
+for ($row = 0; $row -lt 25; $row++) {
+    $item = New-Object Windows.Forms.Button
+    $item.Text = if ($row -eq 20) { 'Find row twenty' } else { "Fixture row $row" }
+    $item.SetBounds(10, 7 + $row * 47, 174, 38)
+    $scroll.Controls.Add($item)
+}
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 100
 $timer.Add_Tick({
-    $state = @{ display = $display.Text; legal = $legal.Text; clicks = $script:clicks } | ConvertTo-Json -Compress
+    $state = @{ display = $display.Text; legal = $legal.Text; clicks = $script:clicks; menuClicks = $script:menuClicks } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($OutputFile, $state)
 })
-$form.Controls.AddRange(@($display, $legal, $button))
+$form.Controls.AddRange(@($display, $legal, $button, $hover, $child, $scroll))
 $form.Add_Shown({ $form.Activate(); $timer.Start() })
 [Windows.Forms.Application]::Run($form)

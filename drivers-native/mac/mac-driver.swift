@@ -167,42 +167,43 @@ func clickMouse(at pt: CGPoint, button: String, count: Int, modifiersRaw: String
     }
 }
 
-func dragMouse(from p1: CGPoint, to p2: CGPoint, modifiersRaw: String = "") {
-    moveMouse(to: p1)
+func dragMouse(along points: [CGPoint], durationMs: Int, modifiersRaw: String = "") {
+    guard let start = points.first, let end = points.last, points.count >= 2 else { return }
+    moveMouse(to: start)
     usleep(25_000)
     let (flags, modCodes) = parseModifierFlags(modifiersRaw)
     if !modCodes.isEmpty {
         postModifierFlags(modCodes, flags: flags, down: true)
         usleep(10_000)
     }
-    guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left) else {
+    guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left),
+          let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) else {
         if !modCodes.isEmpty { postModifierFlags(modCodes, flags: flags, down: false) }
         return
     }
     down.flags = flags
     down.post(tap: .cghidEventTap)
-    usleep(25_000)
-
-    let steps = 16
-    for i in 1...steps {
-        let linear = CGFloat(i) / CGFloat(steps)
-        // Smoothstep easing prevents fast-drag overshoot in Kanban/Canvas/Finder apps
-        let t = linear * linear * (3.0 - 2.0 * linear)
-        let cur = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
-        if let drag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: cur, mouseButton: .left) {
-            drag.flags = flags
-            drag.post(tap: .cghidEventTap)
-        }
-        usleep(10_000)
-    }
-    usleep(25_000)
-    if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left) {
+    defer {
         up.flags = flags
         up.post(tap: .cghidEventTap)
+        if !modCodes.isEmpty { postModifierFlags(modCodes, flags: flags, down: false) }
     }
-    if !modCodes.isEmpty {
-        usleep(10_000)
-        postModifierFlags(modCodes, flags: flags, down: false)
+
+    let segmentMs = Double(durationMs) / Double(points.count - 1)
+    let steps = max(1, Int(ceil(segmentMs / 16)))
+    let interval = useconds_t(segmentMs * 1000 / Double(steps))
+    for index in 1..<points.count {
+        let from = points[index - 1]
+        let to = points[index]
+        for step in 1...steps {
+            usleep(interval)
+            let t = CGFloat(step) / CGFloat(steps)
+            let position = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+            if let event = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: position, mouseButton: .left) {
+                event.flags = flags
+                event.post(tap: .cghidEventTap)
+            }
+        }
     }
 }
 
@@ -211,9 +212,11 @@ func scrollAt(pt: CGPoint, deltaY: Int32, deltaX: Int32 = 0) {
     usleep(15_000)
     if deltaX != 0 {
         if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) {
+            ev.location = pt
             ev.post(tap: .cghidEventTap)
         }
     } else if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: deltaY, wheel2: 0, wheel3: 0) {
+        ev.location = pt
         ev.post(tap: .cghidEventTap)
     }
 }
@@ -684,21 +687,8 @@ func performVisionOCR(cgImage: CGImage, displayBounds: CGRect, maxItems: Int = 9
     return items
 }
 
-func saveCGImageAsJpeg(_ cgImage: CGImage, toPath outPath: String, quality: CGFloat = 0.82) -> Bool {
-    let rep = NSBitmapImageRep(cgImage: cgImage)
-    guard let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: quality]) else {
-        return false
-    }
-    do {
-        try jpegData.write(to: URL(fileURLWithPath: outPath), options: .atomic)
-        return true
-    } catch {
-        return false
-    }
-}
-
 @available(macOS 14.0, *)
-func captureCleanDisplaySC(displayId: UInt32, maxWidth: Int, outPath: String, withOcr: Bool) -> [String: Any] {
+func captureCleanDisplaySC(displayId: UInt32, maxWidth: Int, outPath: String?, withOcr: Bool) -> [String: Any] {
     guard CGPreflightScreenCaptureAccess() else {
         return ["ok": false, "error": "screen_recording_denied"]
     }
@@ -707,19 +697,19 @@ func captureCleanDisplaySC(displayId: UInt32, maxWidth: Int, outPath: String, wi
         var cgImage: CGImage?
         var bounds: CGRect = .zero
         var errMsg: String?
-        var finished = false
+        let finished = DispatchSemaphore(value: 0)
     }
     let box = CaptureBox()
 
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, err in
         guard let content = content else {
             box.errMsg = err?.localizedDescription ?? "shareable_content_unavailable"
-            box.finished = true
+            box.finished.signal()
             return
         }
-        guard let targetDisp = content.displays.first(where: { $0.displayID == displayId }) ?? content.displays.first else {
+        guard let targetDisp = content.displays.first(where: { $0.displayID == displayId }) else {
             box.errMsg = "display_not_found"
-            box.finished = true
+            box.finished.signal()
             return
         }
 
@@ -749,24 +739,26 @@ func captureCleanDisplaySC(displayId: UInt32, maxWidth: Int, outPath: String, wi
             if let capErr = capErr {
                 box.errMsg = capErr.localizedDescription
             }
-            box.finished = true
+            box.finished.signal()
         }
     }
 
     let deadline = Date().addingTimeInterval(3.5)
-    while !box.finished && Date() < deadline {
+    while box.finished.wait(timeout: .now()) != .success {
+        if Date() >= deadline { return ["ok": false, "error": "capture_timeout"] }
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
     }
 
     guard let img = box.cgImage else {
         return ["ok": false, "error": box.errMsg ?? "capture_timeout"]
     }
-    guard saveCGImageAsJpeg(img, toPath: outPath, quality: 0.82) else {
-        return ["ok": false, "error": "write_jpeg_failed"]
+    let bitmap = NSBitmapImageRep(cgImage: img)
+    guard let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.82]) else {
+        return ["ok": false, "error": "encode_jpeg_failed"]
     }
 
     let ocrItems = withOcr ? performVisionOCR(cgImage: img, displayBounds: box.bounds) : []
-    return [
+    var result: [String: Any] = [
         "ok": true,
         "width": img.width,
         "height": img.height,
@@ -778,6 +770,16 @@ func captureCleanDisplaySC(displayId: UInt32, maxWidth: Int, outPath: String, wi
         ],
         "ocr": ocrItems
     ]
+    if let outPath = outPath {
+        do {
+            try jpeg.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+        } catch {
+            return ["ok": false, "error": "write_jpeg_failed"]
+        }
+    } else {
+        result["jpegBase64"] = jpeg.base64EncodedString()
+    }
+    return result
 }
 
 func jsonString(_ obj: [String: Any], fallback: String = "{}") -> String {
@@ -819,6 +821,14 @@ struct MacroInput: Codable {
     var count: Int?
     var dx: Int32?
     var dy: Int32?
+    var text: String?
+    var semanticAnchor: MacroAnchor?
+}
+
+struct MacroAnchor: Codable {
+    let role: String?
+    let label: String?
+    let textTemplate: String?
 }
 
 func frontmostApplication() -> NSRunningApplication? {
@@ -847,6 +857,32 @@ func focusedWindow(for app: NSRunningApplication) -> AXUIElement? {
 
 func windowIdentity(_ window: AXUIElement, for app: NSRunningApplication) -> String {
     return "\(app.processIdentifier):\(CFHash(window))"
+}
+
+func exactBackgroundApp(_ name: String) -> NSRunningApplication? {
+    let candidates = resolveTargetApps(appQuery: name).filter { app in
+        app.localizedName?.caseInsensitiveCompare(name) == .orderedSame || app.bundleIdentifier?.caseInsensitiveCompare(name) == .orderedSame
+    }
+    return candidates.count == 1 ? candidates[0] : nil
+}
+
+func backgroundWindow(for app: NSRunningApplication) -> AXUIElement? {
+    if let focused = focusedWindow(for: app) { return focused }
+    let element = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(element, 0.25)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXMainWindowAttribute as CFString, &value) == .success,
+          let value else { return nil }
+    return (value as! AXUIElement)
+}
+
+func belongsToWindow(_ element: AXUIElement, _ window: AXUIElement, _ app: NSRunningApplication) -> Bool {
+    var pid: pid_t = 0
+    var value: CFTypeRef?
+    guard AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier else { return false }
+    if CFEqual(element, window) { return true }
+    return AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &value) == .success &&
+        value.map { CFEqual($0, window) } == true
 }
 
 func macroWindow(at point: CGPoint? = nil) -> MacroWindow? {
@@ -879,6 +915,33 @@ let macroModifierFlags: CGEventFlags = [.maskCommand, .maskControl, .maskAlterna
 let macroNavigationKeys: Set<UInt16> = [36, 48, 51, 53, 76, 114, 115, 116, 117, 119, 121, 123, 124, 125, 126]
 let macroFunctionKeys: Set<UInt16> = [96, 97, 98, 99, 100, 101, 103, 105, 106, 107, 109, 111, 118, 120, 122]
 let macroShortcutKeys = Set(keyMap.values)
+
+func macroTextTarget() -> MacroAnchor? {
+    guard AXIsProcessTrusted(), let front = frontmostApplication(), !isSelfApp(front) else { return nil }
+    let app = AXUIElementCreateApplication(front.processIdentifier)
+    AXUIElementSetMessagingTimeout(app, 0.2)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+          let value else { return nil }
+    let element = value as! AXUIElement
+    let role = axString(element, kAXRoleAttribute)
+    let subrole = axString(element, kAXSubroleAttribute)
+    guard ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role),
+          !subrole.localizedCaseInsensitiveContains("secure") else { return nil }
+    let label = [axString(element, kAXTitleAttribute), axString(element, kAXDescriptionAttribute),
+                 axString(element, kAXPlaceholderValueAttribute)].first { !$0.isEmpty }
+    return MacroAnchor(role: role.replacingOccurrences(of: "AX", with: ""), label: label, textTemplate: nil)
+}
+
+func macroText(_ event: CGEvent, key: UInt16, modifiers: CGEventFlags) -> String? {
+    if key == 9 && modifiers == .maskCommand { return NSPasteboard.general.string(forType: .string) }
+    guard modifiers.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty else { return nil }
+    var characters = [UniChar](repeating: 0, count: 8)
+    var length = 0
+    event.keyboardGetUnicodeString(maxStringLength: characters.count, actualStringLength: &length, unicodeString: &characters)
+    let text = String(decoding: characters.prefix(length), as: UTF16.self)
+    return !text.isEmpty && !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) ? text : nil
+}
 
 func macroKeyAllowed(_ key: UInt16, flags: CGEventFlags) -> Bool {
     let shortcut = !flags.intersection([.maskCommand, .maskControl]).isEmpty
@@ -961,10 +1024,17 @@ final class MacroCapture: @unchecked Sendable {
             guard let window = macroWindow() else { return }
             let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             if key == 15 && modifiers == .maskAlternate { return }
+            if (key == 9 && modifiers == .maskCommand) || !macroKeyAllowed(key, flags: modifiers) {
+                if let target = macroTextTarget(), let text = macroText(event, key: key, modifiers: modifiers), !text.isEmpty {
+                    events.append(MacroInput(kind: "text", window: window, at: time, text: String(text.prefix(4000)), semanticAnchor: target))
+                    return
+                }
+            }
             guard macroKeyAllowed(key, flags: modifiers) else {
                 incomplete = true
                 return
             }
+            if key == 9 && modifiers == .maskCommand { incomplete = true; return }
             events.append(MacroInput(kind: "key", window: window, at: time, key: key, flags: modifiers.rawValue))
             return
         }
@@ -1000,9 +1070,14 @@ final class MacroCapture: @unchecked Sendable {
                 }
             }
         } else if type == .leftMouseDown || type == .rightMouseDown {
+            let target = inspectElementAtPoint(x: point.x, y: point.y)
+            let role = target["role"] as? String
+            let label = target["label"] as? String
+            let anchor = (target["ok"] as? Bool == true && role?.isEmpty == false && label?.isEmpty == false)
+                ? MacroAnchor(role: role, label: label, textTemplate: nil) : nil
             mouseDown = MacroInput(kind: type == .leftMouseDown ? "left" : "right", window: window, at: time,
                                    x: Int(point.x), y: Int(point.y), flags: modifiers.rawValue,
-                                   count: Int(event.getIntegerValueField(.mouseEventClickState)))
+                                   count: Int(event.getIntegerValueField(.mouseEventClickState)), semanticAnchor: anchor)
         } else {
             incomplete = true
         }
@@ -1042,6 +1117,15 @@ func runMacroStep(_ step: MacroInput) -> String {
         return "{\"ok\":false,\"code\":\"target_changed\",\"error\":\"目标应用窗口尚未置于前台\"}"
     }
     let flags = CGEventFlags(rawValue: step.flags ?? 0).intersection(macroModifierFlags)
+    if step.kind == "text", let text = step.text, text.count <= 4000 {
+        guard let target = macroTextTarget(), window.title == step.window.title,
+              step.semanticAnchor?.role == nil || step.semanticAnchor?.role == target.role,
+              step.semanticAnchor?.label == nil || step.semanticAnchor?.label == target.label else {
+            return "{\"ok\":false,\"code\":\"target_changed\",\"error\":\"录制文本输入框没有焦点\"}"
+        }
+        typeUnicodeText(text)
+        return "{\"ok\":true}"
+    }
     if step.kind == "key", let key = step.key, macroKeyAllowed(key, flags: flags),
        let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
        let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) {
@@ -1056,6 +1140,13 @@ func runMacroStep(_ step: MacroInput) -> String {
     let point = projectRecordedPoint(px: x, py: y, recorded: step.window, live: window)
     guard let hit = macroWindow(at: point), hit.id == window.id else {
         return "{\"ok\":false,\"error\":\"目标坐标已被其他窗口遮挡\"}"
+    }
+    if let anchor = step.semanticAnchor, let role = anchor.role, let label = anchor.label {
+        let target = inspectElementAtPoint(x: point.x, y: point.y)
+        guard hit.title == window.title, target["ok"] as? Bool == true,
+              target["role"] as? String == role, target["label"] as? String == label else {
+            return "{\"ok\":false,\"code\":\"target_changed\",\"error\":\"原控件已变化\"}"
+        }
     }
     switch step.kind {
     case "left", "right":
@@ -1092,7 +1183,7 @@ func runMacroStep(_ step: MacroInput) -> String {
         guard window.contains(endPt) else {
             return "{\"ok\":false,\"error\":\"拖动终点不在目标窗口内\"}"
         }
-        dragMouse(from: point, to: endPt)
+        dragMouse(along: [point, endPt], durationMs: 210)
     default:
         return "{\"ok\":false,\"error\":\"无效的宏动作\"}"
     }
@@ -1120,6 +1211,11 @@ func handleCommand(_ cArgs: [String]) -> String {
 
     case "macro-stop":
         return macroCapture.stop()
+
+    case "macro-current":
+        guard let window = macroWindow(), let data = try? JSONEncoder().encode(window),
+              let object = try? JSONSerialization.jsonObject(with: data) else { return "{\"ok\":false}" }
+        return jsonString(["ok": true, "window": object])
 
     case "macro-focus":
         guard cArgs.count == 2, let target = NSRunningApplication.runningApplications(withBundleIdentifier: cArgs[1]).first
@@ -1177,10 +1273,21 @@ func handleCommand(_ cArgs: [String]) -> String {
            let x1 = Double(cArgs[1]), let y1 = Double(cArgs[2]),
            let x2 = Double(cArgs[3]), let y2 = Double(cArgs[4]) {
             let mods = cArgs.count >= 6 ? cArgs[5] : ""
-            dragMouse(from: CGPoint(x: x1, y: y1), to: CGPoint(x: x2, y: y2), modifiersRaw: mods)
+            dragMouse(along: [CGPoint(x: x1, y: y1), CGPoint(x: x2, y: y2)], durationMs: 210, modifiersRaw: mods)
             return "{\"ok\":true}"
         }
         return "{\"ok\":false}"
+
+    case "drag-path":
+        guard cArgs.count >= 3, let data = cArgs[1].data(using: .utf8),
+              let pairs = try? JSONDecoder().decode([[Int32]].self, from: data),
+              (2...8).contains(pairs.count), pairs.allSatisfy({ $0.count == 2 }),
+              let duration = Int(cArgs[2]), (80...1600).contains(duration) else {
+            return "{\"ok\":false,\"error\":\"invalid drag path\"}"
+        }
+        let mods = cArgs.count >= 4 ? cArgs[3] : ""
+        dragMouse(along: pairs.map { CGPoint(x: Int($0[0]), y: Int($0[1])) }, durationMs: duration, modifiersRaw: mods)
+        return "{\"ok\":true}"
 
     case "scroll":
         if cArgs.count >= 4, let x = Double(cArgs[1]), let y = Double(cArgs[2]), let dy = Int32(cArgs[3]) {
@@ -1214,6 +1321,15 @@ func handleCommand(_ cArgs: [String]) -> String {
         }
         return "{\"ok\":false}"
 
+    case "capture-memory":
+        if cArgs.count >= 4, let dispId = UInt32(cArgs[1]), let maxW = Int(cArgs[2]) {
+            if #available(macOS 14.0, *) {
+                return jsonString(captureCleanDisplaySC(displayId: dispId, maxWidth: maxW, outPath: nil, withOcr: cArgs[3] == "1"))
+            }
+            return "{\"ok\":false,\"error\":\"requires_macos_14\"}"
+        }
+        return "{\"ok\":false,\"error\":\"invalid_args\"}"
+
     case "capture-clean":
         if cArgs.count >= 4,
            let dispId = UInt32(cArgs[1]),
@@ -1245,12 +1361,29 @@ func handleCommand(_ cArgs: [String]) -> String {
         }
         return "{\"ok\":false,\"ocr\":[]}"
 
-    case "ax-tree":
+    case "ax-background-press":
+        guard AXIsProcessTrusted(), cArgs.count == 5, let app = exactBackgroundApp(cArgs[1]),
+              let window = backgroundWindow(for: app), windowIdentity(window, for: app) == cArgs[2],
+              let item = cachedElementsByRef[cArgs[3]], belongsToWindow(item.axElement, window, app),
+              let bytes = Data(base64Encoded: cArgs[4]), let expected = String(data: bytes, encoding: .utf8),
+              item.label == expected else { return "{\"ok\":false}" }
+        let live = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXHelpAttribute]
+            .map { axString(item.axElement, $0) }.first { !$0.isEmpty }
+        guard let live, live == expected else { return "{\"ok\":false}" }
+        return jsonString(["ok": AXUIElementPerformAction(item.axElement, kAXPressAction as CFString) == .success])
+
+    case "ax-background-tree", "ax-tree":
         let appQuery = cArgs.count >= 2 ? cArgs[1] : "auto"
         guard AXIsProcessTrusted() else {
             return "{\"trusted\":false,\"elements\":[]}"
         }
-        let items = collectIndexedElements(appQuery: appQuery, updateCache: true)
+        let backgroundApp = cmd == "ax-background-tree" ? exactBackgroundApp(appQuery) : nil
+        let window = backgroundApp.flatMap { backgroundWindow(for: $0) }
+        if cmd == "ax-background-tree", window == nil { return "{\"trusted\":false,\"elements\":[]}" }
+        let items = collectIndexedElements(appQuery: appQuery, updateCache: true).filter { item in
+            guard let backgroundApp, let window else { return true }
+            return belongsToWindow(item.axElement, window, backgroundApp)
+        }
         let serialized: [[String: Any]] = items.map { it in
             [
                 "ref": it.refId,
@@ -1264,7 +1397,12 @@ func handleCommand(_ cArgs: [String]) -> String {
                 "h": it.h
             ]
         }
-        return jsonString(["trusted": true, "elements": serialized], fallback: "{\"trusted\":true,\"elements\":[]}")
+        var result: [String: Any] = ["trusted": true, "elements": serialized]
+        if let backgroundApp, let window {
+            result["windowId"] = windowIdentity(window, for: backgroundApp)
+            result["windowTitle"] = axString(window, kAXTitleAttribute)
+        }
+        return jsonString(result, fallback: "{\"trusted\":true,\"elements\":[]}")
 
     case "ax-act":
         guard AXIsProcessTrusted(), cArgs.count >= 4 else {
@@ -1452,6 +1590,7 @@ func handleCommand(_ cArgs: [String]) -> String {
 
         var winTitle = ""
         var windowId = ""
+        var modalRole = ""
         var focusedId = ""
         var focusedRole = ""
         var focusedLabel = ""
@@ -1464,10 +1603,24 @@ func handleCommand(_ cArgs: [String]) -> String {
             if let window = focusedWindow(for: front) {
                 winTitle = axString(window, kAXTitleAttribute)
                 windowId = windowIdentity(window, for: front)
+                let role = axString(window, kAXRoleAttribute)
+                let subrole = axString(window, kAXSubroleAttribute)
+                if ["AXSheet", "AXDialog", "AXSystemDialog"].contains(role) { modalRole = role }
+                else if ["AXSheet", "AXDialog", "AXSystemDialog"].contains(subrole) { modalRole = subrole }
             }
             var focRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focRef) == .success, let f = focRef {
                 let fel = f as! AXUIElement
+                var ancestor = fel
+                for _ in 0..<10 where modalRole.isEmpty {
+                    let role = axString(ancestor, kAXRoleAttribute)
+                    if ["AXSheet", "AXDialog", "AXSystemDialog"].contains(role) { modalRole = role; break }
+                    if role == "AXWindow" { break }
+                    var parent: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(ancestor, kAXParentAttribute as CFString, &parent) == .success,
+                          let parent = parent else { break }
+                    ancestor = parent as! AXUIElement
+                }
                 focusedId = String(CFHash(fel))
                 focusedRole = axString(fel, kAXRoleAttribute).replacingOccurrences(of: "AX", with: "")
                 let t = axString(fel, kAXTitleAttribute)
@@ -1484,6 +1637,7 @@ func handleCommand(_ cArgs: [String]) -> String {
             "appName": appName,
             "windowTitle": String(winTitle.prefix(120)),
             "windowId": windowId,
+            "modalRole": modalRole,
             "focusedId": focusedId,
             "focusedRole": focusedRole,
             "focusedLabel": String(focusedLabel.prefix(90)),

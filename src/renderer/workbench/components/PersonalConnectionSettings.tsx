@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BROWSER_PROFILES, REMOTE_PROVIDERS, type AgentSession, type BrowserProfile, type MorningBriefSettings,
+import { BROWSER_PROFILES, REMOTE_PROVIDERS, type AgentSession, type BrowserProfile, type MailConnectorSettings, type MorningBriefSettings,
   type RemoteChannelStatus, type RemoteChannelUpdate, type RemoteProvider } from '../../../shared/types';
 
 const titles = { telegram: 'Telegram', feishu: '飞书', wecom: '企业微信' };
@@ -59,6 +59,8 @@ function ChannelForm({ channel, onSave }: {
     </div>
     <div className="connection-actions">
       <label><input type="checkbox" checked={draft.brief} onChange={(e) => setDraft({ ...draft, brief: e.target.checked })} /> 在此渠道接收晨间简报</label>
+      <label><input type="checkbox" checked={draft.progressScreens === true}
+        onChange={(event) => setDraft({ ...draft, progressScreens: event.target.checked })} /> 接收远程网页任务的脱敏进度截图</label>
       <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? '正在保存…' : '保存渠道'}</button>
     </div>
     {error && <p className="connection-error" role="alert">{error}</p>}
@@ -66,8 +68,48 @@ function ChannelForm({ channel, onSave }: {
   </form>;
 }
 
-export function PersonalConnectionSettings({ macOS, morning, openSession }: {
+function MailSettings({ macOS }: { macOS: boolean }) {
+  const [connection, setConnection] = useState<MailConnectorSettings & { hasPassword?: boolean }>({ provider: 'off', port: 993 });
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { void window.pilotAPI.getMailConnection().then(setConnection).catch((error: Error) => setNotice(error.message)); }, []);
+  return <form className="connections-form" onSubmit={async (event) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const result = await window.pilotAPI.saveMailConnection(connection);
+      if (!result.ok) throw new Error(result.error);
+      setConnection(result.connection);
+      setNotice('邮件连接已保存。');
+    } catch (error) { setNotice((error as Error).message); }
+    finally { setBusy(false); }
+  }}>
+    <h3>邮件连接器</h3>
+    <div className="connections-fields">
+      <label className="form-field">邮箱来源<select value={connection.provider} onChange={(event) =>
+        setConnection({ ...connection, provider: event.target.value as MailConnectorSettings['provider'] })}>
+        <option value="off">停用</option>
+        {macOS && <option value="apple">Apple Mail</option>}
+        <option value="imap">IMAP over TLS</option>
+      </select></label>
+      {connection.provider === 'imap' && <>
+        <label className="form-field">IMAP 主机<input required value={connection.host ?? ''} onChange={(event) => setConnection({ ...connection, host: event.target.value })} /></label>
+        <label className="form-field">端口<input type="number" min="1" max="65535" value={connection.port ?? 993}
+          onChange={(event) => setConnection({ ...connection, port: event.target.valueAsNumber })} /></label>
+        <label className="form-field">用户名<input required value={connection.user ?? ''} onChange={(event) => setConnection({ ...connection, user: event.target.value })} /></label>
+        <label className="form-field">应用授权码<input type="password" autoComplete="new-password" value={connection.appPassword ?? ''}
+          placeholder={connection.hasPassword ? '已保存，填写可更换' : undefined}
+          onChange={(event) => setConnection({ ...connection, appPassword: event.target.value })} /></label>
+      </>}
+    </div>
+    <button type="submit" className="btn btn-ghost" disabled={busy}>{busy ? '保存中…' : '保存邮件连接'}</button>
+    <p className="settings-hint" role="status">{notice}</p>
+  </form>;
+}
+
+export function PersonalConnectionSettings({ macOS, windows, morning, openSession }: {
   macOS: boolean;
+  windows: boolean;
   morning?: MorningBriefSettings;
   openSession: (session: AgentSession) => void;
 }) {
@@ -115,16 +157,18 @@ export function PersonalConnectionSettings({ macOS, morning, openSession }: {
     </div>
     {loadError && <p className="connection-error" role="alert">{loadError}</p>}
     {channel && <ChannelForm key={channel.provider} channel={channel} onSave={setChannels} />}
-    {macOS && <div className="morning-settings">
+    {(macOS || windows) && <MailSettings macOS={macOS} />}
+    {(macOS || windows) && <div className="morning-settings">
       <h3>晨间简报</h3>
-      <p className="settings-hint">第一次使用时，点「读取并预览」授予所选的 macOS 权限。</p>
+      {macOS && <p className="settings-hint">第一次使用时，点「读取并预览」授予所选的 macOS 权限。</p>}
       <div className="connection-actions">
         <label><input type="checkbox" checked={brief.enabled}
           onChange={(e) => setBrief({ ...brief, enabled: e.target.checked })} /> 每天生成</label>
         <label>本地时间 <input type="time" value={brief.time} onChange={(e) => setBrief({ ...brief, time: e.target.value })} /></label>
       </div>
       <div className="connection-actions">
-        {([['calendar', '日历'], ['reminders', '提醒事项'], ['notes', '备忘录']] as const).map(([key, text]) =>
+        {([['calendar', '日历'], ['reminders', '提醒事项'], ['notes', '备忘录'], ['mail', '未读邮件']] as const)
+          .filter(([key]) => key !== 'notes' || macOS).map(([key, text]) =>
           <label key={key}><input type="checkbox" checked={brief[key]} onChange={(e) => setBrief({ ...brief, [key]: e.target.checked })} /> {text}</label>)}
       </div>
       <div className="connection-actions">

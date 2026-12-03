@@ -8,6 +8,7 @@ import {
 } from '../../shared/types';
 import { ModelRouter } from '../agent/modelRouter';
 import { OSDriver } from './osDriver';
+import { bindMacroParameters, parameterizeMacro } from './macroParameters';
 
 export class DemoRecorder {
   private osDriver: OSDriver;
@@ -24,6 +25,7 @@ export class DemoRecorder {
   private pollPending = false;
   private macroStatus = '';
   private replayAbort?: AbortController;
+  private healedTargets = new Map<string, { x: number; y: number }>();
 
   private lastApp = '';
   private lastWinTitle = '';
@@ -66,19 +68,23 @@ export class DemoRecorder {
     this.replayAbort?.abort();
   }
 
-  async replay(skill: AppSkillDefinition): Promise<{ ok: boolean; completed: number; error?: string }> {
+  async replay(skill: AppSkillDefinition, parameters?: unknown, outerSignal?: AbortSignal): Promise<{
+    ok: boolean; completed: number; error?: string; learnedSteps?: DeterministicMacroStep[];
+  }> {
     const steps = skill.macroSteps;
     if (this.isBusy() || !steps?.length || steps.length > 250 || skill.macroPlatform !== process.platform) {
       return { ok: false, completed: 0, error: '当前平台或录制状态无法运行此宏。' };
     }
     const controller = new AbortController();
     this.replayAbort = controller;
-    const signal = controller.signal;
+    const signal = outerSignal ? AbortSignal.any([controller.signal, outerSignal]) : controller.signal;
     let completed = 0;
     try {
+      const bound = bindMacroParameters(skill, parameters);
+      const repairs = new Map<number, { x: number; y: number }>();
       let appId = '';
       let previousAt = steps[0].at;
-      for (const step of steps) {
+      for (const [index, step] of bound.entries()) {
         signal.throwIfAborted();
         const delay = Math.max(0, Math.min(5000, step.at - previousAt));
         if (delay) await wait(delay, undefined, { signal });
@@ -91,7 +97,11 @@ export class DemoRecorder {
         let result;
         do {
           signal.throwIfAborted();
-          result = await this.osDriver.playMacroStep(step);
+          const target = await this.rebindMacroTarget(step);
+          signal.throwIfAborted();
+          result = target ? await this.dispatchMacroStep(target.step, signal) :
+            { ok: false, code: 'target_changed', error: '无法在同一窗口中核验录制的控件。' };
+          if (result.ok && target?.repair) repairs.set(index, target.repair);
           if (result.ok || result.code !== 'target_changed' || Date.now() >= deadline) break;
           await wait(125, undefined, { signal });
         } while (true);
@@ -99,12 +109,70 @@ export class DemoRecorder {
         completed++;
         previousAt = step.at;
       }
-      return { ok: true, completed };
+      let learned = false;
+      const learnedSteps = steps.map((step, index) => {
+        const updated = repairs.get(index);
+        if (!updated) return step;
+        const key = `${skill.id}:${index}:${step.semanticAnchor?.role}:${step.semanticAnchor?.label}`;
+        const previous = this.healedTargets.get(key);
+        this.healedTargets.set(key, updated);
+        if (!previous || Math.hypot(previous.x - updated.x, previous.y - updated.y) > 5) return step;
+        learned = true;
+        this.healedTargets.delete(key);
+        return { ...step, ...updated };
+      });
+      if (learned) { this.macroStatus = '技能已自动适应新版界面布局。'; this.emit(); }
+      return { ok: true, completed, learnedSteps: learned ? learnedSteps : undefined };
     } catch (error) {
       return { ok: false, completed, error: signal.aborted ? '回放已停止。' : (error as Error).message };
     } finally {
       this.replayAbort = undefined;
     }
+  }
+
+  private async dispatchMacroStep(step: DeterministicMacroStep, signal: AbortSignal): Promise<{ ok: boolean; code?: string; error?: string }> {
+    if (process.platform !== 'win32' || step.kind !== 'text') return this.osDriver.playMacroStep(step);
+    const accepts = async () => {
+      const live = await this.osDriver.macroWindow();
+      const context = await this.osDriver.observeDesktopContext();
+      return Boolean(live && live.id.toLowerCase() === step.window.id.toLowerCase() && live.title === step.window.title &&
+        context.trusted && !context.focusedSensitive && !context.isSelf && context.focusedRole &&
+        ['Edit', 'Document', 'ComboBox'].includes(context.focusedRole) &&
+        (!step.semanticAnchor?.role || context.focusedRole === step.semanticAnchor.role) &&
+        (!step.semanticAnchor?.label || context.focusedLabel === step.semanticAnchor.label));
+    };
+    if (typeof step.text !== 'string' || !await accepts()) return { ok: false, code: 'target_changed', error: '录制文本输入框没有焦点。' };
+    await this.osDriver.pasteTextNonDestructive(step.text, signal, accepts);
+    return { ok: true };
+  }
+
+  private async rebindMacroTarget(step: DeterministicMacroStep): Promise<{
+    step: DeterministicMacroStep; repair?: { x: number; y: number };
+  } | undefined> {
+    const anchor = step.semanticAnchor;
+    if (!anchor?.role || !anchor.label || (step.kind !== 'left' && step.kind !== 'right')) return { step };
+    const live = await this.osDriver.macroWindow();
+    if (!live || live.id !== step.window.id || (step.window.title && live.title !== step.window.title) ||
+        typeof step.x !== 'number' || typeof step.y !== 'number' || step.window.width < 1 || step.window.height < 1) return;
+    const x = Math.round(live.x + (step.x - step.window.x) * live.width / step.window.width);
+    const y = Math.round(live.y + (step.y - step.window.y) * live.height / step.window.height);
+    const matches = (hit: { role?: string; label?: string }) => hit.role === anchor.role && hit.label === anchor.label;
+    const observed = await this.osDriver.inspectElementAtPoint(x, y);
+    if (observed.ok && observed.trusted && !observed.isSelf && matches(observed)) return { step };
+    const foreground = await this.osDriver.observeDesktopContext();
+    if (!foreground.trusted || foreground.isSelf || !foreground.appName) return;
+    const tree = await this.osDriver.inspectAppSemanticTree(foreground.appName);
+    const candidates = tree.elements.filter((node) => matches(node) && node.x >= live.x && node.y >= live.y &&
+      node.x < live.x + live.width && node.y < live.y + live.height);
+    if (!tree.trusted || candidates.length !== 1) return;
+    const target = candidates[0];
+    const hit = await this.osDriver.inspectElementAtPoint(target.x, target.y);
+    if (!hit.ok || !hit.trusted || hit.isSelf || !matches(hit)) return;
+    const repair = {
+      x: Math.round(step.window.x + (target.x - live.x) * step.window.width / live.width),
+      y: Math.round(step.window.y + (target.y - live.y) * step.window.height / live.height)
+    };
+    return { step: { ...step, window: live, x: target.x, y: target.y }, repair };
   }
 
   async startRecording(): Promise<DemoRecorderState> {
@@ -249,12 +317,14 @@ export class DemoRecorder {
       .map((e, i) => `${i + 1}. [${e.app}] (${e.kind}) ${e.detail}`)
       .join('\n');
 
+    const parameterized = macroSteps ? parameterizeMacro(macroSteps) : undefined;
     const fallbackSkill: AppSkillDefinition = {
       id: `demo_skill_${Date.now()}`,
       appName: `${primaryApp} 示范技能`,
       keywords: [primaryApp.toLowerCase(), primaryApp],
       icon: '🎬',
-      macroSteps,
+      macroSteps: parameterized?.macroSteps,
+      parameters: parameterized?.parameters.length ? parameterized.parameters : undefined,
       macroPlatform: macroSteps ? process.platform as AppSkillDefinition['macroPlatform'] : undefined,
       summary: taskHint.trim() || `由人类操作示范自动录制提炼的「${primaryApp}」操作流程`,
       macPlaybook: `1. 调用 desktop_app_control(open_or_focus_app, app="${primaryApp}") 激活应用并读取 @u 控件树；\n2. 参考人类示范轨迹逐步执行 press_element / execute_gui_macro：\n${traceLines}`,

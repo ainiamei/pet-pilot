@@ -1,0 +1,809 @@
+import { useEffect, useRef, useState } from 'react';
+import type {
+AgentSession,
+AppSettings,
+AppSkillDefinition,
+ChatMessage,
+ClipboardHistoryItem,
+ControlledBrowserState,
+DemoRecorderState,
+DisplayInfo,
+ExecutionMode,
+KnowledgeBaseStatus,
+KnowledgeChunkHit,
+LocalPluginManifest, MCPServerRuntimeStatus,
+ParallelBoardState,
+PetPresenceState,
+RealtimeCompanionState,
+SystemPermissions,
+ToolCallEntry,
+UpdaterState
+} from '../../shared/types';
+import { commandChoices, type ComposerChoice } from './components/ComposerCommands';
+
+
+import { type ResearchSelection } from './components/ResearchOptionsPanel';
+
+import { type PreviewArtifact } from './components/RichMarkdownView';
+
+
+
+
+
+
+
+import { WorkbenchIcon } from './WorkbenchIcon';
+import type { WorkbenchIconName } from './WorkbenchIcon';
+
+import { RealtimeVadSession } from '../shared/realtimeVadSession';
+import type { PastedImage } from '../shared/pastedImages';
+import { WavVoiceRecorder } from '../shared/wavRecorder';
+
+declare global {
+  interface Window {
+    pilotAPI: any;
+    PetCatalog: any;
+    webkitSpeechRecognition?: any;
+    SpeechRecognition?: any;
+  }
+}
+
+// Human-friendly semantic formatting for Tool Call headers
+function describeToolCall(tc: ToolCallEntry): { badge: string; summary: string } {
+  const a = tc.args || {};
+  switch (tc.name) {
+    case 'update_plan':
+      return {
+        badge: '📋 更新计划',
+        summary: `共 ${Array.isArray(a.steps) ? a.steps.length : 0} 个执行步骤`
+      };
+    case 'run_shell':
+      return { badge: '💻 终端执行', summary: `$ ${String(a.command || '').slice(0, 68)}` };
+    case 'os_script':
+      return { badge: '⚡ 系统原生脚本', summary: `${String(a.language || 'script')}` };
+    case 'execute_gui_macro':
+      return {
+        badge: '🚀 快捷键连招宏',
+        summary: `${String(a.app || '前台应用')} (${Array.isArray(a.steps) ? a.steps.length : 0} 步连招)`
+      };
+    case 'browser_control':
+      return {
+        badge: '🌐 受控浏览器',
+        summary: `${String(a.action || '')} ${String(a.url || a.ref || '')}`.trim()
+      };
+    case 'desktop_app_control':
+      return {
+        badge: '🎯 桌面语义直控',
+        summary: `${String(a.app || '')} · ${String(a.action || '')} ${String(a.selector || '')}`.trim()
+      };
+    case 'visual_screen_fallback':
+      return {
+        badge: '👁️ SoM 视觉操控',
+        summary: `${String(a.action || '')} ${String(a.target || '')}`.trim()
+      };
+    case 'read_file':
+      return { badge: '📖 读取文件', summary: String(a.path || '') };
+    case 'write_file':
+      return { badge: '📝 写入文件', summary: String(a.path || '') };
+    case 'edit_file':
+      return { badge: '✏️ 修改文件', summary: String(a.path || '') };
+    case 'find_files':
+      return { badge: '🔍 查找文件', summary: String(a.keyword || a.dir || '工作区') };
+    case 'grep_search':
+      return { badge: '🔎 全文搜索', summary: String(a.query || '') };
+    case 'memory_ops':
+      return { badge: '🧠 长期记忆', summary: `${String(a.action || '')} ${String(a.content || '').slice(0, 36)}` };
+    case 'schedule_automation':
+      return { badge: '⏰ 定时值守', summary: `${String(a.action || '')} ${String(a.name || '')}` };
+    case 'knowledge_base_search':
+      return { badge: '📚 本地知识库检索', summary: String(a.query || '') };
+    case 'dispatch_subagents':
+      return {
+        badge: '🐝 并行子智能体集群',
+        summary: `并发派生 ${Array.isArray(a.tasks) ? a.tasks.length : 0} 个子智能体协同工作`
+      };
+    default:
+      if (tc.name.startsWith('mcp__')) {
+        return {
+          badge: '🔌 MCP 插件',
+          summary: tc.name.replace(/^mcp__/, '').replace(/__/g, ' · ')
+        };
+      }
+      if (tc.name.startsWith('plugin__')) {
+        return {
+          badge: '🧩 本地插件',
+          summary: tc.name.replace(/^plugin__/, '').replace(/__/g, ' · ')
+        };
+      }
+      return { badge: `🔧 ${tc.name}`, summary: '' };
+  }
+}
+
+const SCRIPT_TEMPLATES: Record<'node' | 'python3' | 'sh' | 'powershell', string> = {
+  node: "const args = JSON.parse(process.env.PETPILOT_ARGS_JSON || '{}');\nconsole.log(JSON.stringify({ ok: true, input: args.input || '', now: new Date().toLocaleString() }, null, 2));",
+  python3: "import os, json, platform\nargs = json.loads(os.environ.get('PETPILOT_ARGS_JSON', '{}'))\nprint(json.dumps({'ok': True, 'python': platform.python_version(), 'args': args}, ensure_ascii=False, indent=2))",
+  sh: "#!/bin/sh\necho \"Workspace: $PETPILOT_WORKSPACE\"\necho \"Args: $PETPILOT_ARGS_JSON\"",
+  powershell: "$argsObj = $env:PETPILOT_ARGS_JSON | ConvertFrom-Json\nWrite-Output \"PowerShell Plugin Executed: $($argsObj.input)\""
+};
+
+function ToolbarButton({ icon, label, onClick, expanded, controls, disabled }: {
+  icon: WorkbenchIconName;
+  label: string;
+  onClick: () => void;
+  expanded?: boolean;
+  controls?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button type="button" className="icon-button toolbar-button" aria-label={label} title={label}
+      aria-expanded={expanded} aria-controls={controls} disabled={disabled} onClick={onClick}>
+      <WorkbenchIcon name={icon} />
+    </button>
+  );
+}
+
+const navigation = [
+  { id: 'tasks', label: '工作台' },
+  { id: 'parallel_board', label: '并行看板' },
+  { id: 'voice_companion', label: '实时伴读' },
+  { id: 'knowledge_base', label: '知识库' },
+  { id: 'canvas', label: '灵感画布' },
+  { id: 'plugins', label: '插件与 MCP' },
+  { id: 'memory_cron', label: '记忆与定时任务' },
+  { id: 'app_skills', label: '技能与录制' },
+  { id: 'pet_studio', label: '宠物工坊' },
+  { id: 'settings', label: '设置' }
+] as const;
+
+type Page = typeof navigation[number]['id'];
+
+interface ComposerDraft {
+  prompt: string;
+  attachments: string[];
+  images: PastedImage[];
+  mode: ExecutionMode;
+  skillId?: string;
+  error: string;
+}
+
+const emptyDraft: ComposerDraft = { prompt: '', attachments: [], images: [], mode: 'auto', error: '' };
+
+export function useWorkbenchState() {
+
+  const desktopAvailable = Boolean(window.pilotAPI);
+  const [activeNav, setActiveNav] = useState<Page>('tasks');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<'semantic' | 'terminal' | 'diffs' | 'artifacts'>('semantic');
+  const [showInspector, setShowInspector] = useState(() => window.innerWidth >= 1280);
+
+  const [activeArtifact, setActiveArtifact] = useState<{ sessionId: string; item: PreviewArtifact }>();
+  const [clipboardHistory, setClipboardHistory] = useState<ClipboardHistoryItem[]>([]);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [builtinSkills, setBuiltinSkills] = useState<AppSkillDefinition[]>([]);
+  const [sessions, setSessions] = useState<AgentSession[]>([]);
+  const [currentSessionId, setCurrentSessionId] = useState<string>('');
+  const [presence, setPresence] = useState<PetPresenceState>({ phase: 'idle', statusText: '' });
+  const [permissions, setPermissions] = useState<SystemPermissions>({
+    platform: 'darwin',
+    accessibility: false,
+    screenRecording: false
+  });
+
+  const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
+  const draft = drafts[currentSessionId] ?? emptyDraft;
+  const { prompt: promptInput, attachments, images: pastedImages, mode: execMode, error: composerError } = draft;
+  const composerInput = useRef<HTMLTextAreaElement>(null);
+  const [commandIndex, setCommandIndex] = useState(0);
+  const [commandsDismissed, setCommandsDismissed] = useState(false);
+  const availableSkills = [...builtinSkills, ...(settings?.customSkills ?? [])];
+  const commandOptions = commandsDismissed ? [] : commandChoices(promptInput, availableSkills, permissions.platform === 'darwin');
+  const selectedSkill = availableSkills.find((item) => item.id === draft.skillId);
+  const submitting = useRef(false);
+  const voiceSession = useRef('');
+  const updateDraft = (
+    change: Partial<ComposerDraft> | ((value: ComposerDraft) => Partial<ComposerDraft>),
+    sessionId = currentSessionId
+  ) => {
+    setDrafts((all) => {
+      const current = all[sessionId] ?? emptyDraft;
+      return { ...all, [sessionId]: { ...current, ...(typeof change === 'function' ? change(current) : change) } };
+    });
+  };
+  const [browserState, setBrowserState] = useState<ControlledBrowserState>();
+  const [researchSelection, setResearchSelection] = useState<ResearchSelection>({ reviewPlan: false, includeKnowledge: false, tabIds: [] });
+  const [researchPlan, setResearchPlan] = useState<{ question: string; queries: string }>();
+  const [pastingImages, setPastingImages] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const [connectionError, setConnectionError] = useState('');
+  const [checkingModel, setCheckingModel] = useState(false);
+  const [turnNow, setTurnNow] = useState(Date.now);
+  const [replayingSkill, setReplayingSkill] = useState('');
+  const [macroParameters, setMacroParameters] = useState<{ id: string; values: Record<string, string> }>();
+  const [macroFeedback, setMacroFeedback] = useState<{ id: string; text: string } | null>(null);
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [detectedModels, setDetectedModels] = useState<string[]>([]);
+  const [saveBanner, setSaveBanner] = useState('');
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+
+  // Memory & Cron drafts
+
+  // App Skill draft
+  const [newSkillDraft, setNewSkillDraft] = useState({
+    appName: '',
+    keywords: '',
+    icon: '🚀',
+    playbook: ''
+  });
+
+  // Plugin & MCP Marketplace state
+  const [pluginState, setPluginState] = useState<{
+    mcpStatuses: MCPServerRuntimeStatus[];
+    localPlugins: LocalPluginManifest[];
+    featuredMcp: any[];
+    pluginsDir: string;
+  }>({ mcpStatuses: [], localPlugins: [], featuredMcp: [], pluginsDir: '' });
+  const [showJsonImport, setShowJsonImport] = useState(false);
+  const [mcpJsonDraft, setMcpJsonDraft] = useState('');
+  const [isSyncingMcp, setIsSyncingMcp] = useState(false);
+  const [newMcpDraft, setNewMcpDraft] = useState<{
+    name: string;
+    transport: 'stdio' | 'sse' | 'http';
+    command: string;
+    argsText: string;
+    url: string;
+    envText: string;
+  }>({
+    name: '',
+    transport: 'stdio',
+    command: 'npx',
+    argsText: '-y @modelcontextprotocol/server-memory',
+    url: '',
+    envText: ''
+  });
+  const [localPluginDraft, setLocalPluginDraft] = useState<{
+    name: string;
+    toolName: string;
+    description: string;
+    runner: 'node' | 'python3' | 'sh' | 'powershell';
+    scriptContent: string;
+  }>({
+    name: '',
+    toolName: 'my_custom_tool',
+    description: '',
+    runner: 'node',
+    scriptContent: SCRIPT_TEMPLATES.node
+  });
+
+  // Pet Studio drafts
+  const diyCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [diyDraft, setDiyDraft] = useState({
+    name: '星云奶兔',
+    emoji: '🐰',
+    baseShape: 'bunny',
+    accessory: 'crown',
+    primary: '#FFAEC9',
+    belly: '#FFF7FA',
+    earInner: '#FF7597',
+    eyeColor: '#381626',
+    outline: '#4A2033'
+  });
+
+  const [spriteDraft, setSpriteDraft] = useState({
+    name: '外部像素精灵',
+    emoji: '👾',
+    imageDataUrl: '',
+    rows: 4,
+    cols: 4,
+    fps: 7,
+    spriteScale: 2.75
+  });
+
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const voiceRecRef = useRef<WavVoiceRecorder | null>(null);
+
+  // Local RAG Knowledge Base state
+  const [kbStatus, setKbStatus] = useState<KnowledgeBaseStatus>({
+    sources: [],
+    totalDocs: 0,
+    totalChunks: 0,
+    vectorCount: 0,
+    indexing: false
+  });
+  const [kbQuery, setKbQuery] = useState('');
+  const [kbHits, setKbHits] = useState<KnowledgeChunkHit[]>([]);
+
+  // Teach-by-Demonstration Recorder state
+  const [demoState, setDemoState] = useState<DemoRecorderState>({
+    recording: false,
+    events: []
+  });
+  const [demoHint, setDemoHint] = useState('');
+  const [demoNoteInput, setDemoNoteInput] = useState('');
+
+  // Auto-Updater & Packaging state
+  const [updaterState, setUpdaterState] = useState<UpdaterState>({
+    currentVersion: '1.0.0',
+    platformArch: 'darwin-arm64',
+    checking: false,
+    updateAvailable: false,
+    statusMessage: ''
+  });
+  const [updateFeedInput, setUpdateFeedInput] = useState('');
+
+  // P2-A: Codex Parallel Task Board state
+  const [parallelBoard, setParallelBoard] = useState<ParallelBoardState>({
+    tasks: [],
+    maxConcurrency: 4,
+    runningCount: 0
+  });
+  const [parallelGoalSeed, setParallelGoalSeed] = useState('');
+
+  // P2-B: Muse Full-Duplex Realtime Voice + Screen Co-Reading state
+  const [displays, setDisplays] = useState<DisplayInfo[]>([]);
+  const [realtimeState, setRealtimeState] = useState<RealtimeCompanionState>({
+    active: false,
+    phase: 'idle',
+    muted: false,
+    coReadScreen: true,
+    displayIndex: 0,
+    ttsEnabled: true,
+    ttsRate: 1.05,
+    statusText: '实时伴读待命',
+    turns: [],
+    bargeInCount: 0
+  });
+  const [micLevel, setMicLevel] = useState(0);
+  const [isUserVoicing, setIsUserVoicing] = useState(false);
+  const realtimeVadRef = useRef<RealtimeVadSession | null>(null);
+  const realtimePhaseRef = useRef<RealtimeCompanionState['phase']>('idle');
+  const realtimeActiveRef = useRef(false);
+  realtimePhaseRef.current = realtimeState.phase;
+  realtimeActiveRef.current = realtimeState.active;
+
+  const vadCallbacksRef = useRef({
+    isAssistantSpeakingOrThinking: () =>
+      realtimePhaseRef.current === 'speaking' || realtimePhaseRef.current === 'thinking',
+    onLevelChange: (lvl: number, voicing: boolean) => {
+      setMicLevel(lvl);
+      setIsUserVoicing(voicing);
+    },
+    onBargeIn: () => {
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      void window.pilotAPI?.realtimeInterrupt(true);
+    },
+    onUtteranceWav: (wavB64: string) => {
+      void window.pilotAPI?.realtimeUtteranceWav(wavB64);
+    },
+    onError: (msg: string) => {
+      setSaveBanner(msg);
+      setTimeout(() => setSaveBanner(''), 3200);
+    }
+  });
+
+  const toggleRealtimeCompanion = async (forceActive?: boolean) => {
+    const nextActive = typeof forceActive === 'boolean' ? forceActive : !realtimeActiveRef.current;
+    if (nextActive) {
+      try {
+        if (!realtimeVadRef.current) {
+          realtimeVadRef.current = new RealtimeVadSession();
+        }
+        await realtimeVadRef.current.start(vadCallbacksRef.current);
+        const st = await window.pilotAPI.realtimeStart();
+        if (st) setRealtimeState(st);
+      } catch (err: any) {
+        setSaveBanner(err?.message || '开启麦克风失败，请检查系统麦克风权限');
+        setTimeout(() => setSaveBanner(''), 3200);
+      }
+    } else {
+      await realtimeVadRef.current?.stop();
+      setMicLevel(0);
+      setIsUserVoicing(false);
+      const st = await window.pilotAPI.realtimeStop();
+      if (st) setRealtimeState(st);
+    }
+  };
+
+  useEffect(() => {
+    window.pilotAPI?.getInitState().then((init: any) => {
+      if (init.settings) setSettings(init.settings);
+      if (init.presence) setPresence(init.presence);
+      if (init.controlledBrowser) setBrowserState(init.controlledBrowser);
+      if (Array.isArray(init.clipboardHistory)) setClipboardHistory(init.clipboardHistory);
+      if (Array.isArray(init.builtinSkills)) setBuiltinSkills(init.builtinSkills);
+      if (Array.isArray(init.sessions)) {
+        setSessions(init.sessions);
+        setCurrentSessionId((current) => current || init.sessions[0]?.id || '');
+      }
+      if (init.permissions) setPermissions(init.permissions);
+      if (Array.isArray(init.displays)) setDisplays(init.displays);
+      if (init.pluginState) setPluginState(init.pluginState);
+      if (init.kbStatus) setKbStatus(init.kbStatus);
+      if (init.demoState) setDemoState(init.demoState);
+      if (init.updaterState) setUpdaterState(init.updaterState);
+      if (init.parallelBoard) setParallelBoard(init.parallelBoard);
+      if (init.realtimeCompanion) setRealtimeState(init.realtimeCompanion);
+    });
+
+    const unsubPresence = window.pilotAPI?.onPresenceUpdate((p: PetPresenceState) => {
+      setPresence(p);
+    });
+
+    const unsubSession = window.pilotAPI?.onSessionUpdate((updated: AgentSession) => {
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.id === updated.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = updated;
+          return copy;
+        }
+        return [updated, ...prev];
+      });
+      setCurrentSessionId((cur) => cur || updated.id);
+    });
+
+    const unsubSettings = window.pilotAPI?.onSettingsUpdate((next: AppSettings) => {
+      setSettings(next);
+    });
+
+    const unsubPlugins = window.pilotAPI?.onPluginsUpdate((ps: any) => {
+      if (ps) setPluginState(ps);
+    });
+
+    const unsubKb = window.pilotAPI?.onKbUpdate((st: KnowledgeBaseStatus) => {
+      if (st) setKbStatus(st);
+    });
+
+    const unsubDemo = window.pilotAPI?.onDemoUpdate((st: DemoRecorderState) => {
+      if (st) setDemoState(st);
+    });
+
+    const unsubClipboard = window.pilotAPI?.onClipboardUpdate(setClipboardHistory);
+    const unsubBrowser = window.pilotAPI?.onControlledBrowserUpdate(setBrowserState);
+    const unsubParallel = window.pilotAPI?.onParallelUpdate((st: ParallelBoardState) => {
+      if (st) setParallelBoard(st);
+    });
+    const unsubRealtime = window.pilotAPI?.onRealtimeUpdate((st: RealtimeCompanionState) => {
+      if (st) {
+        setRealtimeState(st);
+        realtimeVadRef.current?.setMuted(Boolean(st.muted));
+      }
+    });
+
+    const unsubCmd = window.pilotAPI?.onPetCommand((cmd: any) => {
+      if (cmd?.type === 'switchWorkbenchTab' && cmd.tab) {
+        setActiveNav(cmd.tab);
+        if (cmd.sessionId) setCurrentSessionId(cmd.sessionId);
+        if (cmd.autoToggleLive) {
+          void toggleRealtimeCompanion();
+        }
+      }
+    });
+
+    return () => {
+      void realtimeVadRef.current?.stop();
+      unsubPresence?.();
+      unsubSession?.();
+      unsubSettings?.();
+      unsubPlugins?.();
+      unsubKb?.();
+      unsubDemo?.();
+      unsubCmd?.();
+      unsubBrowser?.();
+      unsubClipboard?.();
+      unsubParallel?.();
+      unsubRealtime?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = settings?.workbenchTheme ?? 'light';
+  }, [settings?.workbenchTheme]);
+
+  useEffect(() => {
+    if (activeNav === 'settings') {
+      window.pilotAPI?.checkPermissions().then((result: SystemPermissions) => {
+        if (result) setPermissions(result);
+      });
+    }
+  }, [activeNav]);
+
+  const currentSession = sessions.find((s) => s.id === currentSessionId) || null;
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [currentSession?.messages.length, currentSession?.messages.at(-1)?.content]);
+
+  useEffect(() => {
+    if (activeNav !== 'pet_studio') return;
+    let raf = 0;
+    const cv = diyCanvasRef.current;
+    if (!cv || !window.PetCatalog) return;
+    const dpr = Math.max(2, window.devicePixelRatio || 2);
+    cv.width = 200 * dpr;
+    cv.height = 200 * dpr;
+    const c = cv.getContext('2d')!;
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const start = performance.now();
+    const render = (now: number) => {
+      const t = (now - start) / 1000;
+      c.clearRect(0, 0, 200, 200);
+      window.PetCatalog.drawCharacter(
+        c,
+        {
+          type: 'procedural',
+          ...diyDraft,
+          secondary: diyDraft.primary,
+          accent: diyDraft.earInner,
+          blush: 'rgba(255, 112, 148, 0.48)'
+        },
+        100,
+        178,
+        {
+          time: t,
+          mode: 'roam',
+          motion: 'idle',
+          facing: 1,
+          lookX: Math.sin(t * 1.4) * 0.45,
+          lookY: 0.1
+        }
+      );
+      raf = requestAnimationFrame(render);
+    };
+    raf = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(raf);
+  }, [activeNav, diyDraft]);
+
+  const isBusy = ['planning', 'coding', 'browsing', 'computer_use', 'approval_needed'].includes(
+    presence.phase
+  );
+
+  const toggleVoiceInput = async () => {
+    if (!voiceRecRef.current) {
+      voiceRecRef.current = new WavVoiceRecorder();
+    }
+    const rec = voiceRecRef.current;
+    if (rec.isRecording()) {
+      setIsRecordingVoice(false);
+      flashBanner('🎧 正在端侧离线转写你的语音…');
+      const wavB64 = await rec.stopAndEncodeWavBase64();
+      if (!wavB64) return;
+      const res = await window.pilotAPI?.transcribeAudio(wavB64);
+      if (res?.ok && res.text) {
+        updateDraft(({ prompt }) => ({ prompt: prompt ? `${prompt} ${res.text}` : res.text }), voiceSession.current);
+        flashBanner(`✅ 语音识别完成 (${res.engine || 'offline'})`);
+      } else {
+        flashBanner(`⚠️ ${res?.error || '未识别到清晰人声'}`);
+      }
+      return;
+    }
+
+    try {
+      voiceSession.current = currentSessionId;
+      await rec.start();
+      setIsRecordingVoice(true);
+      flashBanner('🎙️ 正在录音，说完再次点击「聆听中…」即可离线转写');
+    } catch {
+      flashBanner('⚠️ 无法开启麦克风，请在系统隐私设置中允许麦克风权限');
+    }
+  };
+
+  const useSession = (session: AgentSession) => {
+    setSessions((all) => [session, ...all.filter((item) => item.id !== session.id)]);
+    setCurrentSessionId(session.id);
+    setActiveNav('tasks');
+  };
+
+  const compactConversation = async () => {
+    if (!currentSession || currentSession.messages.length < 4) throw new Error('当前上下文无需压缩。');
+    setCompacting(true);
+    try {
+      const result = await window.pilotAPI.compactSession(currentSession.id);
+      if (!result.ok) throw new Error(result.error);
+      flashBanner(result.compacted ? '上下文已压缩' : '当前上下文无需压缩');
+    } finally { setCompacting(false); }
+  };
+
+  const handleSend = async (overridePrompt?: string, approvedQueries?: string[]) => {
+    if (!desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current) return;
+    const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
+    let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
+    if (!text) return;
+    if (turnRunning && execMode !== 'background' && execMode !== 'deep_research' && !/^\/research\s/i.test(text)) return;
+    submitting.current = true;
+    updateDraft({ error: '' });
+    try {
+      let activeMode = approvedQueries ? 'deep_research' : execMode;
+      const slash = text.match(/^\/(goal|skill|research|new|compact|brief)(?:\s+([\s\S]+))?$/i);
+      if (slash) {
+        const action = slash[1].toLowerCase();
+        const value = slash[2]?.trim() ?? '';
+        if (action === 'goal') {
+          if (!value) throw new Error('在 /goal 后输入会话要达到的目标。');
+          useSession(await window.pilotAPI.setSessionGoal({ sessionId: currentSessionId || undefined, goal: value }));
+          updateDraft({ prompt: '' });
+          return;
+        }
+        if (action === 'skill') throw new Error('在 /skill 后搜索技能，选择后再输入任务。');
+        if (action === 'new') {
+          await handleNewSession();
+          updateDraft({ prompt: '' });
+          return;
+        }
+        if (action === 'compact') {
+          await compactConversation();
+          updateDraft({ prompt: '' });
+          return;
+        }
+        if (action === 'brief') {
+          const result = await window.pilotAPI.runMorningBrief();
+          if (!result.ok) throw new Error(result.error);
+          useSession(result.session);
+          updateDraft({ prompt: '' });
+          return;
+        }
+        if (!value) throw new Error('在 /research 后输入想研究的问题。');
+        activeMode = 'deep_research';
+        text = value;
+      }
+      if (activeMode === 'deep_research' && files.length) throw new Error('请先将研究资料挂载到本地知识库，再选择「联合本地知识库」。');
+      const research = activeMode === 'deep_research' ? {
+        includeKnowledge: researchSelection.includeKnowledge, tabIds: researchSelection.tabIds, approvedQueries
+      } : undefined;
+      if (research && researchSelection.reviewPlan && !approvedQueries) {
+        const result = await window.pilotAPI.planResearch(text);
+        if (!result.ok) throw new Error(result.error);
+        setResearchPlan({ question: text, queries: result.queries.join('\n') });
+        return;
+      }
+      const result = await window.pilotAPI.sendAgentPrompt({
+        sessionId: currentSessionId || undefined, prompt: text, attachments: files, mode: activeMode,
+        skillId: selectedSkill?.id, browserProfile: browserState?.profile, research
+      });
+      if (!result.ok) throw new Error(result.error);
+      if (approvedQueries) setResearchPlan(undefined);
+      if (!overridePrompt || approvedQueries) {
+        updateDraft((current) => ({
+          prompt: current.prompt === draft.prompt ? '' : current.prompt,
+          skillId: undefined,
+          attachments: current.attachments.filter((file) => !draft.attachments.includes(file)),
+          images: current.images.filter((image) => !draft.images.includes(image))
+        }));
+      }
+      if (result.sessionId && result.sessionId !== currentSessionId) setCurrentSessionId(result.sessionId);
+    } catch (error) {
+      updateDraft({ error: (error as Error).message });
+    } finally {
+      submitting.current = false;
+    }
+  };
+
+  const replaySkill = async (skill: AppSkillDefinition, values?: Record<string, string>) => {
+    setReplayingSkill(skill.id);
+    try {
+      const result = await window.pilotAPI.demoReplay(skill.id, values);
+      setMacroFeedback({ id: skill.id, text: result.ok
+        ? `已回放 ${result.completed} 个动作${result.adapted ? '，技能已自动适应新版界面布局。' : '。'}`
+        : `已完成 ${result.completed} 个动作。${result.error}` });
+      if (result.ok) setMacroParameters(undefined);
+    } catch (error) {
+      setMacroFeedback({ id: skill.id, text: (error as Error).message });
+    } finally {
+      setReplayingSkill('');
+    }
+  };
+
+  const chooseCommand = (item: ComposerChoice) => {
+    setCommandIndex(0);
+    setCommandsDismissed(false);
+    if (item.skill) {
+      updateDraft({ prompt: '', skillId: item.id, error: '' });
+    } else if (item.insert.endsWith(' ')) {
+      updateDraft({ prompt: item.insert, error: '' });
+    } else {
+      void handleSend(item.insert);
+    }
+    composerInput.current?.focus();
+    requestAnimationFrame(() => composerInput.current?.setSelectionRange(composerInput.current.value.length, composerInput.current.value.length));
+  };
+
+  const handleNewSession = async () => {
+    if (!desktopAvailable) return;
+    try {
+      const created: AgentSession = await window.pilotAPI.createSession('新助手任务');
+      setSessions((prev) => [created, ...prev]);
+      setCurrentSessionId(created.id);
+      setActiveNav('tasks');
+    } catch (error) {
+      flashBanner((error as Error).message);
+    }
+  };
+
+  const restorePrompt = (message: ChatMessage) => {
+    if (promptInput.trim() || attachments.length || pastedImages.length) {
+      updateDraft({ error: '当前输入框已有草稿，请先处理草稿，再恢复这条指令。' });
+      return;
+    }
+    updateDraft({ prompt: message.content, attachments: message.attachments ?? [], mode: message.executionMode ?? execMode, error: '' });
+    document.querySelector<HTMLTextAreaElement>('.composer-textarea')?.focus();
+  };
+
+  const flashBanner = (msg: string) => {
+    setSaveBanner(msg);
+    setTimeout(() => setSaveBanner(''), 2600);
+  };
+
+  const exportReply = async (markdown: string, format: 'docx' | 'pdf' | 'csv' | 'pptx') => {
+    try {
+      const result = await window.pilotAPI.exportDocument({
+        title: currentSession?.title || '灵爪助手报告', markdown, format
+      });
+      if (result?.ok) flashBanner(`已导出 ${format.toUpperCase()} 文档`);
+      else if (result?.error) flashBanner(result.error);
+    } catch (error) {
+      flashBanner((error as Error).message);
+    }
+  };
+
+  const builtinChars = window.PetCatalog ? Object.values(window.PetCatalog.BUILTIN_CHARACTERS) : [];
+  useEffect(() => {
+    if (!isBusy) return;
+    setTurnNow(Date.now());
+    const timer = window.setInterval(() => setTurnNow(Date.now()), 200);
+    return () => window.clearInterval(timer);
+  }, [isBusy]);
+
+  const turnRunning = isBusy && Boolean(currentSession && presence.sessionId === currentSession.id);
+  const runningElsewhere = isBusy && presence.sessionId && presence.sessionId !== currentSessionId;
+  const latestTurn = currentSession?.messages.at(-1);
+  const activePlan = currentSession?.plan || (turnRunning ? presence.plan : undefined) || [];
+  const activeMcpToolCount = pluginState.mcpStatuses
+    .filter((s) => s.status === 'connected')
+    .reduce((acc, s) => acc + (s.tools?.length || 0), 0);
+  const activeLocalToolCount = pluginState.localPlugins
+    .filter((p) => p.enabled)
+    .reduce((acc, p) => acc + (p.tools?.length || 0), 0);
+  const totalPluginTools = activeMcpToolCount + activeLocalToolCount;
+
+  const tierLabelMap: Record<string, string> = {
+    tier1_os_script: '⚡ 第1层：系统脚本 / 快捷键宏直控',
+    tier2_browser_dom: '🌐 第2层：全穿透浏览器 @b 语义 DOM',
+    tier3_ax_press: '🎯 第3层：免鼠标 AXPress 桌面语义树',
+    tier4_vision: '👁️ 第4层：SoM 精密标尺与悬停视觉'
+  };
+
+  const workspacePath = currentSession?.currentCwd || settings?.workspaceDir || '~';
+  const workspaceName = workspacePath.split(/[\\/]/).filter(Boolean).at(-1) || workspacePath;
+  const toolbarNavigation = (
+    <div className="toolbar-navigation" role="group" aria-label="工作台操作">
+      <ToolbarButton icon="sidebar" label={sidebarOpen ? '收起侧栏' : '展开侧栏'}
+        controls="workbench-sidebar" expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)} />
+      <ToolbarButton icon="compose" label="新建会话" disabled={!desktopAvailable} onClick={handleNewSession} />
+    </div>
+  );
+  return {
+    activeArtifact, activeNav, activePlan, attachments, browserState, builtinChars, builtinSkills,
+    chatEndRef, checkingModel, chooseCommand, clipboardHistory, commandIndex, commandOptions,
+    compactConversation, compacting, composerError, composerInput, connectionError, currentSession,
+    currentSessionId, demoHint, demoNoteInput, demoState, desktopAvailable, detectedModels, displays,
+    diyCanvasRef, diyDraft, execMode, expandedTools, exportReply, flashBanner, handleSend,
+    inspectorTab, isBusy, isRecordingVoice, isSyncingMcp, isUserVoicing, kbHits, kbQuery, kbStatus,
+    latestTurn, localPluginDraft, macroFeedback, macroParameters, mcpJsonDraft, micLevel,
+    newMcpDraft, newSkillDraft, parallelBoard, parallelGoalSeed, pastedImages, pastingImages,
+    permissions, pluginState, presence, promptInput, realtimeState, realtimeVadRef, replaySkill,
+    replayingSkill, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner,
+    selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
+    setCommandIndex, setCommandsDismissed, setConnectionError, setCurrentSessionId, setDemoHint,
+    setDemoNoteInput, setDemoState, setDetectedModels, setDiyDraft, setExpandedTools,
+    setInspectorTab, setIsSyncingMcp, setKbHits, setKbQuery, setKbStatus, setLocalPluginDraft,
+    setMacroParameters, setMcpJsonDraft, setNewMcpDraft, setNewSkillDraft, setParallelBoard,
+    setParallelGoalSeed, setPastingImages, setPermissions, setPluginState, setResearchPlan,
+    setResearchSelection, setSessions, setSettings, setShowInspector, setShowJsonImport,
+    setSpriteDraft, setUpdateFeedInput, setUpdaterState, settings, showInspector, showJsonImport,
+    sidebarOpen, spriteDraft, tierLabelMap, toggleRealtimeCompanion, toggleVoiceInput,
+    toolbarNavigation, totalPluginTools, turnNow, turnRunning, updateDraft, updateFeedInput,
+    updaterState, useSession, vadCallbacksRef, workspaceName, workspacePath,
+  };
+}
+
+export type WorkbenchState = ReturnType<typeof useWorkbenchState>;
+export { navigation, ToolbarButton, describeToolCall, SCRIPT_TEMPLATES, emptyDraft };

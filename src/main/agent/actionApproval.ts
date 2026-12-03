@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { SemanticBrowserEngine } from '../drivers/browserEngine';
-import type { OSDriver } from '../drivers/osDriver';
+import { desktopControlRef, type OSDriver } from '../drivers/osDriver';
+import { containsSensitiveUiKeyword } from './safetyGuard';
 
 export interface ActionPreview {
   title: string;
@@ -23,6 +24,22 @@ const hash = (input: unknown) => createHash('sha256').update(JSON.stringify(inpu
 export async function actionPreview(name: string, args: Record<string, unknown>, cwd: string,
   browser: SemanticBrowserEngine, driver: OSDriver): Promise<ActionPreview | undefined> {
   const action = String(args.action ?? '');
+  if (name === 'personal_mail' && action === 'create_draft') {
+    const subject = String(args.subject ?? '').trim().slice(0, 250);
+    const recipient = String(args.to ?? '').trim() || '未填写';
+    return { title: '确认保存未发送邮件草稿', detail: `邮箱 ${String(args.mailAccount ?? '')}\n收件人 ${recipient}\n主题 ${subject}`, fingerprint: hash(args) };
+  }
+  if (name === 'browser_control' && action === 'fill_fields' && Array.isArray(args.fields)) {
+    const labels = args.fields.filter((field) => [field?.label, field?.value]
+      .some((value) => typeof value === 'string' && containsSensitiveUiKeyword(value)))
+      .flatMap((field) => typeof field.label === 'string' ? [field.label.slice(0, 100)] : []);
+    if (!labels.length) return;
+    const documentId = browser.getActiveDocumentId();
+    const url = browser.getActiveTaskUrl();
+    if (!documentId || url !== args.url) throw new Error('审批前需要核对批量填写的原网页。');
+    return { title: '确认批量修改敏感字段', detail: [displayUrl(url), ...labels].join('\n'),
+      fingerprint: hash([documentId, url, args.fields]) };
+  }
   if (name === 'browser_control' && ['click_ref', 'fill_ref', 'press_key', 'upload_files'].includes(action)) {
     if (action === 'fill_ref' && args.pressEnter !== true) return;
     if (action === 'press_key' && !ENTER.test(String(args.key ?? args.text ?? ''))) return;
@@ -64,9 +81,10 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
     if (!front.trusted || front.isSelf || !front.appName) return;
     const selector = String(args.selector ?? '').trim();
     if (!selector) return;
+    const ref = desktopControlRef(selector);
     const tree = await driver.inspectAppSemanticTree(front.appName);
     const hits = tree.elements.filter((el) => el.app.toLowerCase() === front.appName?.toLowerCase() &&
-      (el.ref.toLowerCase() === selector.replace(/^@/, '').toLowerCase() || el.label === selector));
+      (el.ref.toLowerCase() === ref || el.label === selector));
     if (!hits.some((hit) => EFFECT_LABEL.test(hit.label)) && !EFFECT_LABEL.test(selector)) return;
     if (!tree.trusted || hits.length !== 1) throw new Error('桌面提交按钮尚无可核实的唯一目标。');
     const hit = hits[0];
@@ -76,7 +94,7 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
       fingerprint: hash([front.appName, front.windowTitle, hit.app, hit.label, hit.role, hit.ref])
     };
   }
-  if (name === 'visual_screen_fallback' && ['click_xy', 'double_click_xy', 'triple_click_xy'].includes(action) &&
+  if (name === 'visual_screen_fallback' && ['click_xy', 'double_click_xy', 'triple_click_xy', 'drag_path'].includes(action) &&
       args.coordSpace !== 'normalized_1000' && typeof args.x === 'number' && typeof args.y === 'number') {
     const resolved = await driver.inspectElementAtPoint(args.x, args.y);
     if (!resolved.ok || resolved.isSelf || !EFFECT_LABEL.test(resolved.label || '')) return;
@@ -85,7 +103,7 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
       throw new Error('提交前需要核对当前窗口和控件。');
     }
     return {
-      title: '确认屏幕上的提交操作',
+      title: action === 'drag_path' ? '确认拖拽涉及的敏感控件' : '确认屏幕上的提交操作',
       detail: [`应用  ${front.appName}`, `窗口  ${front.windowTitle || '请在应用中核对'}`, `目标控件  ${resolved.label}`].join('\n'),
       fingerprint: hash([front.appName, front.windowTitle, resolved.label, resolved.role, resolved.x, resolved.y])
     };

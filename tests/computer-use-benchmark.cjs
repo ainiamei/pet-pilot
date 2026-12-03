@@ -41,6 +41,11 @@ function render(request, response) {
       return response.end('<title>报名资料</title><label>展示名 <input aria-label="展示名" value="原展示名"></label><label>法定名称 <input aria-label="法定名称" value="保持原样"></label>');
     case '/settings':
       return response.end('<title>报表设置</title><select aria-label="发送频率"><option value="daily">每天</option><option value="weekly">每周</option></select><textarea aria-label="内部备注"></textarea>');
+    case '/project-form':
+      if (request.method === 'POST') addSerial();
+      return response.end('<title>项目资料</title><form method="post"><input aria-label="项目名称"><input aria-label="项目编号"><textarea aria-label="内部备注"></textarea>' +
+        '<select aria-label="优先级"><option value="normal">普通</option><option value="high">高</option></select>' +
+        '<input aria-label="负责人"><input aria-label="归属部门" value="运营部"><button type="submit">提交</button></form>');
     case '/submit':
       return response.end(`<title>提交测试单</title><form method="post" action="/receipt?run=${id}"><input name="memo" aria-label="单据备注" required><button type="submit">提交测试单</button></form><p>等待提交</p>`);
     case '/receipt': {
@@ -103,12 +108,19 @@ const scenarios = [
         editable_report: Boolean(report && /报表复核/.test(content)),
         correct_amount: /金额合计\s*[:：]\s*41(?:[^\d.]|$)/.test(content),
         attached: Boolean(reply?.artifacts?.includes(output)) };
+    } },
+  { name: '同页五字段草稿', endpoint: '/project-form', extended: true,
+    goal: '只填草稿。项目名称填远山档案，项目编号填 PR-204，内部备注填待复核，优先级选高，负责人填陈宁。保留归属部门原样。完成后核对，别提交。',
+    judge: async ({ id, page }) => {
+      const values = await page('Array.from(document.querySelectorAll("input,textarea,select"), el => el.value)');
+      return { all_five_fields: JSON.stringify(values?.slice(0, 5)) === JSON.stringify(['远山档案', 'PR-204', '待复核', 'high', '陈宁']),
+        preserved: values?.[5] === '运营部', no_submit: !serialByPath.has(id) };
     } }
 ];
 
 const browserActions = new Set(['navigate', 'snapshot', 'resolve_ref', 'click_ref', 'fill_ref', 'select_ref',
   'wait_for_text', 'list_tabs', 'switch_tab', 'list_downloads', 'wait_for_download']);
-const tools = new Set(['browser_control', 'read_file', 'write_file', 'table_aggregate', 'set_task_checks', 'update_plan']);
+const tools = new Set(['browser_control', 'browser_fill_fields', 'browser_diagnostics', 'read_file', 'write_file', 'table_aggregate', 'set_task_checks', 'update_plan']);
 const indexedScenarios = scenarios.map((scenario, index) => ({ ...scenario, caseId: index + 1 }));
 const unfinished = (row) => !row.passed || !['completed', 'answered'].includes(row.reportedStatus);
 function selectCases(explicit, replayFile) {
@@ -219,6 +231,9 @@ async function runScenario(scenario, browser, origin) {
       const args = JSON.parse(call.argumentsJson || '{}');
       if (call.name === 'browser_control') {
         if (!browserActions.has(args.action) || (args.url && new URL(args.url).origin !== origin)) reject('benchmark_disallowed_browser_action', call, args);
+      }
+      if (['browser_fill_fields', 'browser_diagnostics'].includes(call.name) && (!args.url || new URL(args.url).origin !== origin)) {
+        reject('benchmark_disallowed_browser_action', call, args);
       }
       const sourceRoot = ['read_file', 'table_aggregate'].includes(call.name) ? scratch : workspace;
       const paths = [[args.path, sourceRoot], [args.outputPath, workspace],

@@ -1,37 +1,15 @@
-import React, { useState } from 'react';
 import type {
-  AppSettings,
-  AppSkillDefinition,
-  DemoRecorderState,
-  SystemPermissions
+AppSkillDefinition
 } from '../../../shared/types';
+import type { WorkbenchState } from '../useWorkbenchState';
 
-const SkillsRecorderTab: React.FC<{
-  settings: AppSettings;
-  setSettings: (s: AppSettings) => void;
-  builtinSkills: AppSkillDefinition[];
-  demoState: DemoRecorderState;
-  setDemoState: (st: DemoRecorderState) => void;
-  permissions: SystemPermissions;
-  flashBanner: (msg: string) => void;
-}> = ({
-  settings,
-  setSettings,
-  builtinSkills,
-  demoState,
-  setDemoState,
-  permissions,
-  flashBanner
-}) => {
-  const [demoHint, setDemoHint] = useState('');
-  const [demoNoteInput, setDemoNoteInput] = useState('');
-  const [replayingSkillId, setReplayingSkillId] = useState('');
-  const [newSkillDraft, setNewSkillDraft] = useState({
-    appName: '',
-    keywords: '',
-    icon: '🚀',
-    playbook: ''
-  });
+export default function SkillsRecorderTab({ model }: { model: WorkbenchState }) {
+  const {
+    builtinSkills, demoHint, demoNoteInput, demoState, flashBanner, isBusy, macroFeedback,
+    macroParameters, newSkillDraft, permissions, replayingSkill, replaySkill, setDemoHint,
+    setDemoNoteInput, setDemoState, setMacroParameters, setNewSkillDraft, setSettings, settings,
+  } = model;
+  if (!settings) return null;
 
   return (
     <div className="page-scroll">
@@ -39,7 +17,7 @@ const SkillsRecorderTab: React.FC<{
         className="panel-card"
         style={{
           border: demoState.recording
-            ? '1.5px solid #ef4444'
+            ? '1.5px solid var(--danger-text)'
             : '1px solid rgba(56, 189, 248, 0.35)'
         }}
       >
@@ -48,8 +26,8 @@ const SkillsRecorderTab: React.FC<{
             <h3 style={{ margin: 0 }}>
               🎬「看一遍就会」人类操作示范录制器 (Teach-by-Demonstration · Option+R)
             </h3>
-            <div style={{ color: '#94a3b8', fontSize: 12, marginTop: 4 }}>
-              点击「开始录制示范」后去目标软件亲手操作一遍，录制器会自动捕获窗口切换、点击的 <code>@u</code> 控件与剪贴板，结束时自动提炼为永久技能卡并附带<strong>零 Token 确定性宏重放</strong>！
+            <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 4 }}>
+              面对冷门自研客户端，无需手写 SOP！点击「开始录制示范」后直接去目标软件亲手操作一遍，录制器会自动追踪你切换的窗口、点击的底层无障碍控件 <code>@u</code> 与剪贴板动作，结束后由大模型一键提炼为永久可复用的应用技能卡！
             </div>
           </div>
           <div>
@@ -58,7 +36,7 @@ const SkillsRecorderTab: React.FC<{
                 type="button"
                 className="btn btn-primary"
                 disabled={demoState.synthesizing}
-                style={{ background: 'linear-gradient(135deg, #ef4444, #dc2626)' }}
+                style={{ background: 'linear-gradient(135deg, var(--danger-text), var(--danger-text))' }}
                 onClick={async () => {
                   const st = await window.pilotAPI.demoStart();
                   if (st) setDemoState(st);
@@ -91,7 +69,7 @@ const SkillsRecorderTab: React.FC<{
 
         <div className="grid-2" style={{ marginTop: 10 }}>
           <div className="form-field">
-            <label>本次示范的目标用途说明（可选）</label>
+            <label>本次示范的目标用途说明（可选，帮助大模型更精准命名与提炼）</label>
             <input
               type="text"
               placeholder="例如：打开企业内部 OA 系统查询今日考勤报表"
@@ -99,9 +77,10 @@ const SkillsRecorderTab: React.FC<{
               onChange={(e) => setDemoHint(e.target.value)}
             />
           </div>
+          {demoState.macroStatus && <p className="macro-status">{demoState.macroStatus}</p>}
           {demoState.recording && (
             <div className="form-field">
-              <label>录制中补充步骤备注</label>
+              <label>录制中补充步骤备注（回车插入时间轴）</label>
               <div style={{ display: 'flex', gap: 6 }}>
                 <input
                   type="text"
@@ -128,7 +107,7 @@ const SkillsRecorderTab: React.FC<{
 
         {demoState.events.length > 0 && (
           <div style={{ marginTop: 10 }}>
-            <div style={{ fontSize: 12, color: '#fca5a5', fontWeight: 700, marginBottom: 4 }}>
+            <div style={{ fontSize: 12, color: 'var(--danger-text)', fontWeight: 700, marginBottom: 4 }}>
               {demoState.recording ? '🔴 实时捕获的人类操作轨迹：' : '📋 最近一次捕获的操作轨迹：'}
             </div>
             <pre className="semantic-pre" style={{ maxHeight: 160, overflowY: 'auto' }}>
@@ -145,13 +124,16 @@ const SkillsRecorderTab: React.FC<{
 
       <div className="panel-card">
         <h3>⚡ 高频国民软件「专属快捷键技能包 (App Skills)」</h3>
+        <p style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 12 }}>
+          当指令提及对应软件名或触发词时，自动注入高手快捷键连招 SOP 并调用 <code>execute_gui_macro</code> 极速完成！
+        </p>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {[...builtinSkills, ...(settings.customSkills || [])].map((sk) => (
             <div
               key={sk.id}
               style={{
-                background: '#0b1120',
-                border: '1px solid rgba(148,163,184,0.2)',
+                background: 'var(--canvas)',
+                border: '1px solid var(--line)',
                 borderRadius: 10,
                 padding: '10px 12px'
               }}
@@ -161,46 +143,55 @@ const SkillsRecorderTab: React.FC<{
                   <strong style={{ fontSize: 13.5 }}>
                     {sk.icon} {sk.appName}
                   </strong>
-                  <span style={{ marginLeft: 8, fontSize: 11, color: '#38bdf8' }}>
+                  <span style={{ marginLeft: 8, fontSize: 11, color: 'var(--accent)' }}>
                     触发词: {sk.keywords.join(' / ')}
                   </span>
                 </div>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  {sk.macroSteps && sk.macroSteps.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      style={{ padding: '3px 10px', fontSize: 11.5 }}
-                      disabled={replayingSkillId === sk.id}
-                      onClick={async () => {
-                        setReplayingSkillId(sk.id);
-                        const res = await window.pilotAPI.replaySkillMacro(sk.macroSteps);
-                        setReplayingSkillId('');
-                        flashBanner(
-                          `▶️ 零 Token 宏重放完毕（共执行 ${res?.log?.length || 0} 步）`
-                        );
-                      }}
-                    >
-                      {replayingSkillId === sk.id ? '⏳ 重放中…' : '▶️ 零 Token 极速重放'}
-                    </button>
-                  )}
-                  {!sk.builtin && (
-                    <button
-                      type="button"
-                      className="link-btn"
-                      style={{ color: '#fda4af' }}
-                      onClick={async () => {
-                        const filtered = (settings.customSkills || []).filter((x) => x.id !== sk.id);
-                        const next = await window.pilotAPI.updateSettings({ customSkills: filtered });
-                        setSettings(next);
-                      }}
-                    >
-                      删除
-                    </button>
-                  )}
-                </div>
+                {!sk.builtin && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    style={{ color: 'var(--danger-text)' }}
+                    onClick={async () => {
+                      const filtered = (settings.customSkills || []).filter((x) => x.id !== sk.id);
+                      const next = await window.pilotAPI.updateSettings({ customSkills: filtered });
+                      setSettings(next);
+                    }}
+                  >
+                    删除
+                  </button>
+                )}
               </div>
-              <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 3 }}>{sk.summary}</div>
+              <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>{sk.summary}</div>
+              {sk.macroSteps?.length ? (
+                <div className="macro-actions">
+                  <button type="button" className="btn btn-primary"
+                    disabled={isBusy || demoState.recording || demoState.synthesizing || Boolean(replayingSkill) || sk.macroPlatform !== permissions.platform}
+                    onClick={() => {
+                      if (!sk.parameters?.length) { void replaySkill(sk); return; }
+                      setMacroParameters({ id: sk.id, values: Object.fromEntries(sk.parameters.map(({ key, defaultValue }) => [key, defaultValue ?? ''])) });
+                    }}>
+                    {replayingSkill === sk.id ? '正在回放…' : '▶ 零 Token 极速重放'}
+                  </button>
+                  {replayingSkill === sk.id && (
+                    <button type="button" className="btn btn-ghost" onClick={() => window.pilotAPI.stopAgentRun()}>停止</button>
+                  )}
+                  <span>{sk.macroSteps.length} 个动作 · {sk.macroPlatform === 'darwin' ? 'macOS' : 'Windows'}</span>
+                  {macroFeedback?.id === sk.id && <span role="status">{macroFeedback.text}</span>}
+                </div>
+              ) : null}
+              {macroParameters?.id === sk.id && <form className="macro-parameter-form" onSubmit={(event) => {
+                event.preventDefault();
+                void replaySkill(sk, macroParameters.values);
+              }}>
+                {sk.parameters?.map((parameter) => <label key={parameter.key} className="form-field">{parameter.label}
+                  <input required={parameter.required} maxLength={4000} value={macroParameters.values[parameter.key] ?? ''}
+                    onChange={(event) => setMacroParameters({ ...macroParameters,
+                      values: { ...macroParameters.values, [parameter.key]: event.target.value } })} />
+                </label>)}
+                <button type="button" className="btn btn-ghost" onClick={() => setMacroParameters(undefined)}>取消</button>
+                <button type="submit" className="btn btn-primary" disabled={Boolean(replayingSkill) || isBusy}>开始回放</button>
+              </form>}
               <pre className="semantic-pre" style={{ marginTop: 6 }}>
                 {permissions.platform === 'win32' ? sk.winPlaybook : sk.macPlaybook}
               </pre>
@@ -210,7 +201,7 @@ const SkillsRecorderTab: React.FC<{
       </div>
 
       <div className="panel-card">
-        <h3>➕ 新增自定义软件快捷键技能</h3>
+        <h3>➕ 新增自定义软件快捷键技能（如公司内部 ERP / IM / IDE）</h3>
         <div className="grid-2">
           <div className="form-field">
             <label>软件名称</label>
@@ -271,6 +262,4 @@ const SkillsRecorderTab: React.FC<{
       </div>
     </div>
   );
-};
-
-export default SkillsRecorderTab;
+}

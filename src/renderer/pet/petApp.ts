@@ -57,6 +57,9 @@ const speechAiTagEl = document.getElementById('speech-ai-tag')!;
 const speechTextEl = document.getElementById('speech-text')!;
 const speechFooterEl = document.getElementById('speech-footer')!;
 const bubbleOpenWbBtn = document.getElementById('bubble-open-wb')!;
+const bubbleTakeoverOpen = document.getElementById('bubble-takeover-open')!;
+const bubbleTakeoverResume = document.getElementById('bubble-takeover-resume')!;
+let takeover: { sessionId: string; messageId: string } | undefined;
 
 const chatImagePreviews = document.getElementById('chat-image-previews')!;
 const petImages: PastedImage[] = [];
@@ -534,6 +537,16 @@ agentOpenWbBtn.addEventListener('click', () => {
 bubbleOpenWbBtn.addEventListener('click', () => {
   window.pilotAPI?.openWorkbench('tasks', state.activeSessionId);
 });
+bubbleTakeoverOpen.addEventListener('click', async () => {
+  if (!takeover) return;
+  const result = await window.pilotAPI?.reopenCheckpointPage(takeover.sessionId, takeover.messageId);
+  if (result && !result.ok) say(result.error, 7000, { force: true, showWbLink: true });
+});
+bubbleTakeoverResume.addEventListener('click', async () => {
+  if (!takeover) return;
+  const result = await window.pilotAPI?.resumeTask(takeover.sessionId, takeover.messageId);
+  if (result && !result.ok) say(result.error, 7000, { force: true, showWbLink: true });
+});
 agentStopBtn.addEventListener('click', () => {
   window.pilotAPI?.stopAgentRun();
 });
@@ -621,6 +634,11 @@ window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
   state.agentPhase = presence.phase;
   if (presence.sessionId) state.activeSessionId = presence.sessionId;
   state.pendingApproval = presence.pendingApproval || null;
+  takeover = presence.phase === 'awaiting_user' && presence.sessionId && presence.takeoverMessageId
+    ? { sessionId: presence.sessionId, messageId: presence.takeoverMessageId } : undefined;
+  bubbleTakeoverOpen.classList.toggle('hidden', !takeover || !presence.takeoverTargetAvailable);
+  bubbleTakeoverResume.classList.toggle('hidden', !takeover);
+  if (takeover) say('请协助完成目标窗口中的登录或验证。', 0, { force: true, showWbLink: true });
 
   const activePhases = ['planning', 'coding', 'browsing', 'computer_use'];
   const hasRealtime = Boolean(presence.realtimeVoicePhase && presence.realtimeVoicePhase !== 'idle');

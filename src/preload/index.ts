@@ -21,6 +21,7 @@ const pilotAPI = {
   requestPermissions: () => ipcRenderer.invoke('pilot:request-permissions'),
   openInputMonitoringSettings: () => ipcRenderer.invoke('pilot:input-monitoring-settings'),
   detectModels: (params: unknown) => ipcRenderer.invoke('pilot:detect-models', params),
+  testGrounder: (params: unknown) => ipcRenderer.invoke('pilot:test-grounder', params),
   openControlledBrowser: () => ipcRenderer.invoke('pilot:open-controlled-browser'),
   controlledBrowserAction: (command: ControlledBrowserCommand) => ipcRenderer.invoke('pilot:controlled-browser-action', command),
   onControlledBrowserUpdate: (callback: (state: ControlledBrowserState) => void) => {
@@ -57,7 +58,7 @@ const pilotAPI = {
   demoStart: () => ipcRenderer.invoke('pilot:demo-start'),
   demoAddNote: (note: string) => ipcRenderer.invoke('pilot:demo-note', note),
   demoStop: (taskHint?: string) => ipcRenderer.invoke('pilot:demo-stop', taskHint),
-  demoReplay: (skillId: string) => ipcRenderer.invoke('pilot:demo-replay', skillId),
+  demoReplay: (skillId: string, values?: Record<string, string>) => ipcRenderer.invoke('pilot:demo-replay', skillId, values),
 
   // Offline Voice ASR & Global Selection Companion
   transcribeAudio: (wavBase64: string) => ipcRenderer.invoke('pilot:transcribe-audio', wavBase64),
@@ -125,12 +126,24 @@ const pilotAPI = {
   saveRemoteChannel: (params: import('../shared/types').RemoteChannelUpdate) => ipcRenderer.invoke('pilot:save-remote-channel', params),
   saveMorningBrief: (params: import('../shared/types').MorningBriefSettings) => ipcRenderer.invoke('pilot:save-morning-brief', params),
   runMorningBrief: (params?: import('../shared/types').MorningBriefSettings) => ipcRenderer.invoke('pilot:run-morning-brief', params),
+  getMailConnection: () => ipcRenderer.invoke('pilot:mail-connection'),
+  saveMailConnection: (input: import('../shared/types').MailConnectorSettings) => ipcRenderer.invoke('pilot:save-mail-connection', input),
   setSessionGoal: (params: { sessionId?: string; goal: string }) => ipcRenderer.invoke('pilot:set-session-goal', params),
   revealArtifact: (params: { sessionId: string; file: string }) => ipcRenderer.invoke('pilot:reveal-artifact', params),
   createSession: (title?: string) => ipcRenderer.invoke('pilot:create-session', title),
   deleteSession: (id: string) => ipcRenderer.invoke('pilot:delete-session', id),
   compactSession: (id: string) => ipcRenderer.invoke('pilot:compact-session', id),
   sendAgentPrompt: (params: unknown) => ipcRenderer.invoke('pilot:send-prompt', params),
+  planResearch: (question: string) => ipcRenderer.invoke('pilot:plan-research', question),
+  getCanvas: () => ipcRenderer.invoke('pilot:canvas-get'),
+  canvasImage: (id: string) => ipcRenderer.invoke('pilot:canvas-image', id),
+  changeCanvas: (change: import('../shared/types').CanvasChange) => ipcRenderer.invoke('pilot:canvas-change', change),
+  canvasSelection: (action: 'synthesize' | 'parallel', ids: string[]) => ipcRenderer.invoke('pilot:canvas-selection', action, ids),
+  onCanvasUpdate: (cb: (state: import('../shared/types').CanvasState) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, value: import('../shared/types').CanvasState) => cb(value);
+    ipcRenderer.on('pilot:canvas-update', listener);
+    return () => ipcRenderer.removeListener('pilot:canvas-update', listener);
+  },
   resumeTask: (sessionId: string, assistantMessageId: string) => ipcRenderer.invoke('pilot:resume-task', { sessionId, assistantMessageId }),
   reopenCheckpointPage: (sessionId: string, assistantMessageId: string) =>
     ipcRenderer.invoke('pilot:reopen-checkpoint-page', { sessionId, assistantMessageId }),
@@ -149,6 +162,7 @@ const pilotAPI = {
   exportRegressions: () => ipcRenderer.invoke('pilot:export-regressions'),
   auditArtifact: (sessionId: string, file: string) => ipcRenderer.invoke('pilot:audit-artifact', { sessionId, file }),
   editMemory: (id: string, content: string) => ipcRenderer.invoke('pilot:edit-memory', { id, content }),
+  restoreMemory: (id: string) => ipcRenderer.invoke('pilot:restore-memory', id),
   flagWrongAction: (sessionId: string, messageId: string, wrong: boolean) =>
     ipcRenderer.invoke('pilot:flag-wrong-action', { sessionId, messageId, wrong }),
   stopAgentRun: () => ipcRenderer.invoke('pilot:stop-run'),

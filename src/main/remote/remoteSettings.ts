@@ -59,7 +59,7 @@ export class RemoteChannels {
     if (enabled && !secret) throw new Error('请填写 Bot 密钥。');
     const next = new Map(this.config);
     next.set(provider, { secret, settings: { provider, appId, recipient, operator, enabled,
-      brief: input.brief === true, profile: input.profile } });
+      brief: input.brief === true, progressScreens: input.progressScreens === true, profile: input.profile } });
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = this.file + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(next)), { mode: 0o600 });

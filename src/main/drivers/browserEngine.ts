@@ -7,6 +7,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserCheck, BrowserDownload, BrowserLayout, ControlledBrowserCommand, ControlledBrowserState } from '../../shared/types';
+import { browserAuthGate } from '../agent/takeoverDetector';
 
 export interface BrowserSemanticSnapshot {
   url: string;
@@ -34,6 +35,19 @@ interface BrowserTab {
   failedUrl?: string;
   profile: BrowserProfile;
   navigationVersion: number;
+  diagnostics?: {
+    status?: number;
+    loadError?: string;
+    errorCount: number;
+    errors: Array<{ kind: string; source: string; line: number }>;
+  };
+}
+
+function loopbackOrigin(input: string): string | undefined {
+  if (!URL.canParse(input)) return;
+  const url = new URL(input);
+  if (['http:', 'https:'].includes(url.protocol) && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) &&
+      !url.username && !url.password) return url.origin;
 }
 
 class SnapshotInvalidated extends Error {}
@@ -48,6 +62,13 @@ export interface BrowserActionResult {
   verification?: BrowserCheck;
   download?: BrowserDownload;
 }
+
+export interface BrowserFieldEdit {
+  label: string;
+  value: string;
+}
+
+const BATCH_TEXT_FIELD = 'textarea:not([readonly]), input:is(:not([type]),[type=text],[type=search],[type=email],[type=tel],[type=url],[type=number],[type=date],[type=time]):not([readonly])';
 
 export interface BrowserRefAnchors {
   tab?: string;
@@ -697,7 +718,7 @@ export class SemanticBrowserEngine {
       if (this.activeTabId === tab.id) this.activateTab(child);
       else this.notify();
     });
-    contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    contents.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
       if (!isMainFrame) return;
       tab.navigationVersion++;
       if (tab.id === this.activeTabId) {
@@ -707,6 +728,7 @@ export class SemanticBrowserEngine {
       if (!isInPlace) {
         tab.error = undefined;
         tab.failedUrl = undefined;
+        tab.diagnostics = loopbackOrigin(url) ? { errors: [], errorCount: 0 } : undefined;
       }
       this.notify();
     });
@@ -714,11 +736,30 @@ export class SemanticBrowserEngine {
       if (!isMainFrame || code === -3) return;
       tab.error = `网页加载失败（${description}），请检查地址或重试。`;
       tab.failedUrl = failedUrl;
+      if (tab.diagnostics && loopbackOrigin(failedUrl)) {
+        tab.diagnostics.loadError = /^ERR_[A-Z0-9_]+$/.test(description) ? description : String(code);
+      }
       this.notify();
     });
     contents.on('did-start-loading', () => this.notify());
     contents.on('did-stop-loading', () => this.notify());
-    contents.on('did-navigate', () => this.notify());
+    contents.on('did-navigate', (_event, url, status) => {
+      if (!loopbackOrigin(url)) tab.diagnostics = undefined;
+      else {
+        tab.diagnostics ??= { errors: [], errorCount: 0 };
+        if (status >= 100) tab.diagnostics.status = status;
+      }
+      this.notify();
+    });
+    contents.on('console-message', (_event, level, message, line, source) => {
+      const origin = loopbackOrigin(contents.getURL());
+      if (level !== 3 || !tab.diagnostics || !origin || loopbackOrigin(source) !== origin) return;
+      const kind = message.match(/\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AggregateError)\b/)?.[0] ??
+        message.match(/\bERR_[A-Z0-9_]+\b/)?.[0] ?? 'ConsoleError';
+      tab.diagnostics.errorCount++;
+      tab.diagnostics.errors.push({ kind, source: new URL(source).pathname.slice(0, 160), line });
+      if (tab.diagnostics.errors.length > 20) tab.diagnostics.errors.shift();
+    });
     contents.on('did-navigate-in-page', () => this.notify());
     contents.on('page-title-updated', () => this.notify());
     window.on('show', () => this.notify());
@@ -1098,13 +1139,128 @@ export class SemanticBrowserEngine {
 
   async navigate(url: string): Promise<BrowserSemanticSnapshot> {
     await this.loadPage(url);
-    return this.snapshot();
+    return this.snapshotAfterAction();
   }
 
-  async readEvidencePage(): Promise<BrowserEvidencePage | undefined> {
-    if (this.isUsingExternalCdp() || !this.activeTabId || !this.win || this.win.isDestroyed()) return;
-    const tabId = this.activeTabId;
-    const contents = this.win.webContents;
+  async readAuthSurface(tabId = this.getActionTabId()) {
+    if (!tabId) return;
+    const script = `
+      (() => {
+        if (!/^https?:\\/\\//.test(location.href) || document.readyState === 'loading') return null;
+        const visible = (el) => el.getBoundingClientRect().width >= 10 && el.getBoundingClientRect().height >= 10 &&
+          el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+        const roots = [document];
+        let password = false, verification = false, challengeFrame = false;
+        const headings = [document.title];
+        for (const root of roots) {
+          for (const element of root.querySelectorAll('*')) {
+            if (element.shadowRoot && visible(element) && roots.length < 20) roots.push(element.shadowRoot);
+          }
+          const has = (selector) => [...root.querySelectorAll(selector)].some(visible);
+          password ||= has('input[type=password]');
+          verification ||= has('input[autocomplete=one-time-code],input[name=captcha i],input[name=otp i]');
+          challengeFrame ||= [...root.querySelectorAll('iframe')].some((frame) => visible(frame) &&
+            /recaptcha\\/(?:api2\\/(?:anchor|bframe)|enterprise\\/(?:anchor|bframe))|hcaptcha\\.com|challenges\\.cloudflare\\.com/i.test(frame.src));
+          headings.push(...[...root.querySelectorAll('h1,h2,[role=heading]')].filter(visible).slice(0, 8)
+            .map((el) => (el.textContent || '').trim().slice(0, 90)));
+        }
+        return { url: location.href, password, verification, challengeFrame, heading: headings.filter(Boolean).slice(0, 10).join(' ').slice(0, 800) };
+      })()
+    `;
+    if (this.isUsingExternalCdp()) {
+      const connection = this.externalCdp!;
+      if (tabId !== connection.tabId) return;
+      const evidence = await this.evalExternalJs(script).catch(() => undefined);
+      if (!evidence || this.externalCdp !== connection) return;
+      return { ...evidence, tabId, profile: this.profile } as import('../agent/takeoverDetector').BrowserAuthSurface;
+    }
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.window.isDestroyed()) return;
+    const contents = tab.window.webContents;
+    const url = contents.getURL();
+    const version = tab.navigationVersion;
+    if (!/^https?:\/\//.test(url) || contents.isLoadingMainFrame()) return;
+    const evidence = await contents.executeJavaScriptInIsolatedWorld(1002, [{ code: script }]).catch(() => undefined);
+    if (!evidence || tab.navigationVersion !== version || tab.window.isDestroyed() || contents.getURL() !== url) return;
+    return { ...evidence, url, tabId, profile: tab.profile } as import('../agent/takeoverDetector').BrowserAuthSurface;
+  }
+
+  async showExternalTakeover(tabId: string): Promise<void> {
+    if (!this.isUsingExternalCdp() || this.externalCdp?.tabId !== tabId) throw new Error('外部浏览器标签已切换，请打开原标签。');
+    await this.externalCdp.client.send('Page.bringToFront');
+  }
+
+  researchTabAnchor(id: string) {
+    const tab = this.tabs.get(id);
+    if (this.isUsingExternalCdp() || !tab || tab.profile !== this.profile || tab.window.isDestroyed() ||
+        tab.window.webContents.isLoadingMainFrame() || !/^https?:\/\//.test(tab.window.webContents.getURL())) return;
+    return { id: tab.id, profile: tab.profile, version: tab.navigationVersion };
+  }
+
+  async readResearchTab(anchor: { id: string; profile: BrowserProfile; version: number }) {
+    const current = this.researchTabAnchor(anchor.id);
+    if (!current || current.profile !== anchor.profile || current.version !== anchor.version) return;
+    const tab = this.tabs.get(anchor.id)!;
+    const auth = await this.readAuthSurface(tab.id);
+    if (!auth || browserAuthGate(auth) || auth.password) return;
+    const data = await this.readEvidencePage(tab.id);
+    const verified = this.researchTabAnchor(anchor.id);
+    if (!data || !verified || verified.version !== anchor.version || verified.profile !== anchor.profile) return;
+    return { title: tab.window.webContents.getTitle(), text: data.lines.join('\n') };
+  }
+
+  async captureRemotePage(tabId: string, profile: BrowserProfile) {
+    const from = this.researchTabAnchor(tabId);
+    if (!from || tabId !== this.activeTabId || from.profile !== profile) return;
+    const tab = this.tabs.get(tabId)!;
+    const contents = tab.window.webContents;
+    const readMasks = () => contents.executeJavaScriptInIsolatedWorld(1002, [{ code: `
+      (() => {
+        const masks = [];
+        const roots = [document];
+        const privateText = /sk-[a-z0-9_-]{4,}|bearer\\s+|__keychain_enc__:|password|api[ _-]?key|verification code|密钥|密码|验证码|[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}|\\d{12,}/i;
+        const rectangle = (rect) => {
+          if (rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight && rect.width * rect.height > 0)
+            masks.push({left:rect.left, right:rect.right, top:rect.top, bottom:rect.bottom});
+        };
+        for (const root of roots) {
+          const elements = root.querySelectorAll('*');
+          if (elements.length > 12000 || roots.length > 60) return null;
+          for (const element of elements) {
+            if (element.shadowRoot) roots.push(element.shadowRoot);
+            const style = getComputedStyle(element);
+            if (element.matches('input,textarea,select,[contenteditable],iframe,canvas,video,img,svg,object,embed,[type=password]') ||
+                (element.localName.includes('-') && !element.shadowRoot) || style.backgroundImage !== 'none' ||
+                ['::before', '::after'].some((pseudo) => privateText.test(getComputedStyle(element, pseudo).content))) rectangle(element.getBoundingClientRect());
+          }
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          let text;
+          while ((text = walker.nextNode())) {
+            if (!privateText.test(text.data) || !text.parentElement?.checkVisibility()) continue;
+            const range = document.createRange();
+            range.selectNodeContents(text);
+            for (const rect of range.getClientRects()) rectangle(rect);
+          }
+        }
+        return masks.length > 4000 ? null : { width: innerWidth, height: innerHeight, masks };
+      })()
+    ` }]).catch(() => undefined);
+    const before = await readMasks();
+    if (!before) return;
+    const image = await contents.capturePage(undefined, { stayHidden: true }).catch(() => undefined);
+    const after = await readMasks();
+    const live = this.researchTabAnchor(tabId);
+    if (!image || !after || !live || live.version !== from.version || live.profile !== from.profile ||
+        tabId !== this.activeTabId || JSON.stringify(before) !== JSON.stringify(after)) return;
+    const { encodeRemotePreview } = await import('../remote/screenPreview');
+    return encodeRemotePreview(image, before, before.masks);
+  }
+
+  async readEvidencePage(selectedTab?: string): Promise<BrowserEvidencePage | undefined> {
+    const tabId = selectedTab ?? this.activeTabId;
+    const tab = tabId && this.tabs.get(tabId);
+    if (this.isUsingExternalCdp() || !tabId || !tab || tab.window.isDestroyed()) return;
+    const contents = tab.window.webContents;
     const url = contents.getURL();
     if (!/^https?:\/\//.test(url) || contents.isLoadingMainFrame()) return;
     const frame = contents.mainFrame;
@@ -1136,7 +1292,7 @@ export class SemanticBrowserEngine {
         return { lines, complete: !document.querySelector('iframe,frame') };
       })()
     ` }]).catch(() => undefined) as Pick<BrowserEvidencePage, 'lines' | 'complete'> | undefined;
-    if (!result || this.isUsingExternalCdp() || this.activeTabId !== tabId || contents.isDestroyed() ||
+    if (!result || this.isUsingExternalCdp() || (!selectedTab && this.activeTabId !== tabId) || contents.isDestroyed() ||
         contents.getURL() !== url || contents.mainFrame !== frame || contents.isLoadingMainFrame()) return;
     return { tabId, url, ...result };
   }
@@ -1490,6 +1646,27 @@ export class SemanticBrowserEngine {
     return this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId;
   }
 
+  getActiveDocumentId(): string | undefined {
+    const tab = !this.isUsingExternalCdp() && this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+    return tab ? `${tab.id}:${tab.navigationVersion}` : undefined;
+  }
+
+  hasMultipleNamedFields(): boolean {
+    if (this.isUsingExternalCdp()) return false;
+    const labels = new Set([...this.refRegistry.values()]
+      .filter((target) => target.label && ['input', 'textarea', 'select'].includes(target.tag))
+      .map((target) => target.label));
+    return labels.size >= 2;
+  }
+
+  readPageDiagnostics(url: string, tabId?: string) {
+    if (!loopbackOrigin(url) || this.isUsingExternalCdp() || !this.activeTabId || (tabId && tabId !== this.activeTabId)) return;
+    const tab = this.tabs.get(this.activeTabId);
+    if (!tab?.diagnostics || tab.window.isDestroyed() || tab.window.webContents.isLoadingMainFrame() ||
+        (tab.failedUrl || tab.window.webContents.getURL()) !== url) return;
+    return { ...tab.diagnostics, errors: [...tab.diagnostics.errors] };
+  }
+
   async clickRef(ref: string, signal?: AbortSignal): Promise<BrowserActionResult> {
     return this.actOnRef(ref, { type: 'click' }, signal);
   }
@@ -1501,16 +1678,83 @@ export class SemanticBrowserEngine {
     return this.actOnRef(ref, { type: 'fill', text, pressEnter }, signal);
   }
 
+  async fillFields(url: string, edits: BrowserFieldEdit[], signal: AbortSignal) {
+    const originTab = this.getActionTabId();
+    const window = this.win;
+    const tab = originTab ? this.tabs.get(originTab) : undefined;
+    const epoch = tab?.navigationVersion;
+    const sameDocument = () => Boolean(tab && window && !window.isDestroyed() && !this.isUsingExternalCdp() &&
+      this.activeTabId === originTab && this.profile === tab.profile && tab.navigationVersion === epoch &&
+      !window.webContents.isLoadingMainFrame() && window.webContents.getURL() === url);
+    const verifications: BrowserCheck[] = [];
+    const finish = async (message: string, complete = false) => {
+      const fallback = { url, title: '', textExcerpt: '', elementsText: '', frameCount: 0, refreshing: true, mode: 'builtin' as const };
+      const next = sameDocument() ? await this.snapshotAfterAction() : fallback;
+      const valid = sameDocument() && next.url === url && !next.refreshing;
+      return { message: complete && !valid ? '页面已切换，批量结果需要重新核对。' : message, verifications,
+        snapshot: valid ? next : fallback, outcome: (complete && valid ? 'verified' : 'blocked') as BrowserActionResult['outcome'] };
+    };
+    if (!sameDocument()) return finish('批量填写要求当前内置标签页与已观察的网址完全一致。');
+    signal.throwIfAborted();
+    const snapshot = await this.snapshot();
+    if (snapshot.url !== url || !sameDocument()) return finish('页面已经切换，批量填写已停止。');
+
+    const targets: Array<{ edit: BrowserFieldEdit; ref: string; target: RefTarget }> = [];
+    for (const edit of edits) {
+      const matches = [...this.refRegistry].filter(([, target]) => target.label === edit.label);
+      if (matches.length !== 1) return finish(`字段「${edit.label}」未能唯一定位，尚未填写任何字段。`);
+      const [ref, target] = matches[0];
+      if (!target.frame?.url || !URL.canParse(target.frame.url) || new URL(target.frame.url).origin !== new URL(url).origin) {
+        return finish(`字段「${edit.label}」位于其他站点的子页面，请单独核对该字段。`);
+      }
+      targets.push({ edit, ref, target });
+    }
+
+    for (const { edit, target } of targets) {
+      signal.throwIfAborted();
+      if (!sameDocument()) return finish('页面已经切换，尚未填写任何字段。');
+      const ready = await this.runInTarget(target, `
+        (() => {
+          ${SHADOW_PIERCING_HELPERS_JS}
+          const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
+          if (!el || __pilotIdentity(el) !== ${JSON.stringify(target.identity)} || __pilotBlocked(el)) return false;
+          if (el.tagName !== 'SELECT') return el.matches(${JSON.stringify(BATCH_TEXT_FIELD)});
+          const value = ${JSON.stringify(edit.value.trim())};
+          const options = [...el.options].filter((option) => option.value === value || option.label.trim() === value);
+          return !el.multiple && Boolean(value) && options.length === 1 && !options[0].matches(':disabled');
+        })();
+      `).catch(() => false);
+      if (ready !== true) return finish(`字段「${edit.label}」的控件或选项未通过预检，尚未填写任何字段。`);
+    }
+
+    for (const { edit, ref, target } of targets) {
+      signal.throwIfAborted();
+      if (!sameDocument()) return finish(`页面已切换，已核对 ${verifications.length}/${edits.length} 项，后续字段待处理。`);
+      const result = target.tag === 'select'
+        ? await this.positionedAction(ref, 'select', edit.value.trim(), signal, snapshot)
+        : await this.actOnRef(ref, { type: 'fill', text: edit.value, pressEnter: false }, signal, snapshot);
+      if (result.outcome !== 'verified' || !result.verification) {
+        return finish(`字段「${edit.label}」未核验，已核对 ${verifications.length}/${edits.length} 项。后续字段待处理。`);
+      }
+      verifications.push(result.verification);
+    }
+    signal.throwIfAborted();
+    const liveValues = await Promise.all(verifications.map((check) => this.verifyCheck(check).catch(() => false)));
+    if (!sameDocument() || liveValues.includes(false)) return finish('页面或字段值已变化，批量结果需要重新核对。');
+    return finish(`已填写并读回 ${edits.length} 个字段。`, true);
+  }
+
   private async actOnRef(
     ref: string,
     action: { type: 'click' } | { type: 'fill'; text: string; pressEnter: boolean },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    batchSnapshot?: BrowserSemanticSnapshot
   ): Promise<BrowserActionResult> {
     const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
     const url = this.getActiveTaskUrl();
     const tabId = target?.isExternalCdp ? undefined : this.activeTabId;
     const finish = async (outcome: BrowserActionResult['outcome'], message: string, expected?: string) =>
-      ({ message, outcome, snapshot: await this.snapshotAfterAction(),
+      ({ message, outcome, snapshot: batchSnapshot ?? await this.snapshotAfterAction(),
         verification: expected !== undefined && target?.label && url ? {
           type: 'input_value' as const, label: target.label, expected, url, tabId, exactValue: true
         } : undefined });
@@ -1529,6 +1773,11 @@ export class SemanticBrowserEngine {
           const blocked = __pilotBlocked(el);
           if (blocked) return { blocked };
           if (action.type === 'click') {
+            const submit = el.form && (el.type === 'submit' || el.type === 'image');
+            if (submit && !el.form.noValidate && !el.formNoValidate &&
+                ![...el.form.elements].every((control) => !control.willValidate || control.validity.valid)) {
+              return { blocked: '表单校验未通过，尚未点击提交。请核对必填字段。' };
+            }
             const link = el.closest('a[href]');
             const href = link?.href;
             const expectDownload = Boolean(link?.hasAttribute('download'));
@@ -1540,6 +1789,7 @@ export class SemanticBrowserEngine {
             return { blocked: '目标不是可填写的文本字段。' };
           }
           const readValue = () => edit ? el.innerText : el.value;
+          if (${Boolean(batchSnapshot)} && readValue() === action.text) return {};
           el.focus();
           if (edit) el.innerText = action.text;
           else {
@@ -1586,12 +1836,12 @@ export class SemanticBrowserEngine {
   }
 
   private async positionedAction(ref: string, action: 'hover' | 'select', option: string,
-    signal?: AbortSignal): Promise<BrowserActionResult> {
+    signal?: AbortSignal, batchSnapshot?: BrowserSemanticSnapshot): Promise<BrowserActionResult> {
     const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
     const url = this.getActiveTaskUrl();
     const tabId = target?.isExternalCdp ? undefined : this.activeTabId;
     const finish = async (outcome: BrowserActionResult['outcome'], message: string, expected?: string, displayValue?: string) =>
-      ({ message, outcome, snapshot: await this.snapshotAfterAction(),
+      ({ message, outcome, snapshot: batchSnapshot ?? await this.snapshotAfterAction(),
         verification: expected !== undefined && target?.label && url ? {
           type: 'input_value' as const, label: target.label, expected, url, tabId, displayValue, exactValue: true
         } : undefined });

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { app, BrowserWindow, clipboard, desktopCapturer, nativeImage, NativeImage, screen, shell } from 'electron';
 import { ChildProcessWithoutNullStreams, exec, execFile, spawn } from 'child_process';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import { createInterface } from 'node:readline';
@@ -10,6 +11,11 @@ import { DeterministicMacroStep, DisplayInfo, SystemPermissions } from '../../sh
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
+
+export function desktopControlRef(selector: string): string | undefined {
+  const match = /^(?:@?((?:u|ocr)\d+)|\[@((?:u|ocr)\d+)\])$/i.exec(selector.trim());
+  return (match?.[1] ?? match?.[2])?.toLowerCase();
+}
 
 export interface UIElementNode {
   ref: string;
@@ -50,9 +56,11 @@ export interface ObservedDesktopContext {
   appName?: string;
   windowTitle?: string;
   windowId?: string;
+  modalRole?: string;
   focusedId?: string;
   focusedRole?: string;
   focusedLabel?: string;
+  focusedSensitive?: boolean;
   selectedText?: string;
   mouseDown?: boolean;
   mouseX?: number;
@@ -94,6 +102,7 @@ export class OSDriver {
   private restartDelay = 150;
   private consecutiveTimeouts = 0;
   private destroyed = false;
+  private reusableFrame?: { key: string; until: number; frame: CapturedScreen };
 
   private getBinDir(): string {
     if (app.isPackaged) {
@@ -219,6 +228,11 @@ export class OSDriver {
 
   async playMacroStep(step: DeterministicMacroStep): Promise<{ ok: boolean; code?: string; error?: string }> {
     return JSON.parse(await this.runNative(['macro-step', JSON.stringify(step)]));
+  }
+
+  async macroWindow(): Promise<DeterministicMacroStep['window'] | undefined> {
+    const result = JSON.parse(await this.runNative(['macro-current']));
+    return result.ok ? result.window : undefined;
   }
 
   async checkPermissions(): Promise<SystemPermissions> {
@@ -379,6 +393,19 @@ export class OSDriver {
     }
   }
 
+  async inspectBackgroundApp(appName: string): Promise<{ windowId: string; windowTitle: string; elements: UIElementNode[] } | undefined> {
+    if (process.platform !== 'darwin') return;
+    const result = JSON.parse(await this.runNative(['ax-background-tree', appName], 5500));
+    if (result.trusted && typeof result.windowId === 'string' && Array.isArray(result.elements)) return result;
+  }
+
+  async pressBackgroundElement(appName: string, windowId: string, ref: string, label: string): Promise<boolean> {
+    if (process.platform !== 'darwin') return false;
+    const encoded = Buffer.from(label, 'utf8').toString('base64');
+    const result = JSON.parse(await this.runNative(['ax-background-press', appName, windowId, ref, encoded], 2500));
+    return result.ok === true;
+  }
+
   // Pre-click hit-testing: inspects what native control sits under global coordinate (x, y)
   async inspectElementAtPoint(x: number, y: number): Promise<HitTestedElement> {
     try {
@@ -501,6 +528,12 @@ export class OSDriver {
     await this.runNative(args);
   }
 
+  async dragPath(points: Array<{ x: number; y: number }>, durationMs: number, modifiers = ''): Promise<void> {
+    const path = points.map(({ x, y }) => [Math.round(x), Math.round(y)]);
+    const result = JSON.parse(await this.runNative(['drag-path', JSON.stringify(path), String(durationMs), modifiers]));
+    if (!result.ok) throw new Error('原生驱动无法执行该拖拽路径。');
+  }
+
   async scroll(x: number, y: number, deltaY: number, deltaX = 0): Promise<void> {
     const args = [
       'scroll',
@@ -563,7 +596,8 @@ export class OSDriver {
     windowsToEvade: Array<BrowserWindow | null | undefined> = [],
     highRes = false,
     displayIndex = 0,
-    withOcr = false
+    withOcr = false,
+    reuseRecentFrame = !withOcr
   ): Promise<CapturedScreen> {
     const allDisplays = screen.getAllDisplays();
     const targetDisplay = allDisplays[displayIndex];
@@ -573,33 +607,14 @@ export class OSDriver {
     const thumbW = highRes ? Math.min(2560, Math.round(bounds.width * (targetDisplay.scaleFactor || 1))) : 1440;
     const thumbH = Math.round(thumbW * aspect);
 
-    // Fast Path (macOS 14+): Zero-flicker ScreenCaptureKit capture excluding PetPilot process + simultaneous Apple Vision OCR!
     if (process.platform === 'darwin') {
-      const tmpJpeg = path.join(os.tmpdir(), `pilot_cap_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`);
-      try {
-        const raw = await this.runNative(
-          ['capture-clean', String(targetDisplay.id), String(thumbW), tmpJpeg, withOcr ? '1' : '0'],
-          5500
-        );
-        const parsed = JSON.parse(raw);
-        if (parsed?.ok && fs.existsSync(tmpJpeg)) {
-          const jpegBuf = await fs.promises.readFile(tmpJpeg);
-          const base64Jpeg = jpegBuf.toString('base64');
-          return {
-            dataUrl: `data:image/jpeg;base64,${base64Jpeg}`,
-            base64Jpeg,
-            displayId: targetDisplay.id,
-            displayBounds: bounds,
-            thumbnailWidth: Number(parsed.width) || thumbW,
-            thumbnailHeight: Number(parsed.height) || thumbH,
-            ocrBlocks: Array.isArray(parsed.ocr) ? parsed.ocr : undefined,
-            zeroFlicker: true
-          };
-        }
-      } catch {
-        // Fall through to Electron desktopCapturer fallback
-      } finally {
-        fs.promises.unlink(tmpJpeg).catch(() => {});
+      const key = JSON.stringify([targetDisplay.id, bounds, thumbW, withOcr]);
+      const cached = this.reusableFrame;
+      if (reuseRecentFrame && cached?.key === key && performance.now() < cached.until) return cached.frame;
+      const frame = await this.captureMacScreen(targetDisplay.id, bounds, thumbW, withOcr).catch(() => undefined);
+      if (frame) {
+        this.reusableFrame = { key, frame, until: performance.now() + 120 };
+        return frame;
       }
     }
 
@@ -674,6 +689,34 @@ export class OSDriver {
       ocrBlocks,
       zeroFlicker: false
     };
+  }
+
+  private async captureMacScreen(displayId: number, bounds: CapturedScreen['displayBounds'], width: number, withOcr: boolean) {
+    const nativeArgs = [String(displayId), String(width)];
+    const ocr = withOcr ? '1' : '0';
+    const response = JSON.parse(await this.runNative(['capture-memory', ...nativeArgs, ocr], 5500));
+    if (response.error === 'unknown command') {
+      const tmpJpeg = path.join(os.tmpdir(), `pilot_cap_${process.pid}_${randomUUID()}.jpg`);
+      try {
+        const legacy = JSON.parse(await this.runNative(['capture-clean', ...nativeArgs, tmpJpeg, ocr], 5500));
+        if (!legacy.ok) return;
+        Object.assign(response, legacy, { jpegBase64: (await fs.promises.readFile(tmpJpeg)).toString('base64') });
+      } finally {
+        await fs.promises.unlink(tmpJpeg).catch(() => {});
+      }
+    }
+    if (!response.ok || typeof response.jpegBase64 !== 'string' || !response.jpegBase64.startsWith('/9j/') ||
+        !Number.isInteger(response.width) || response.width < 1 || !Number.isInteger(response.height) || response.height < 1) return;
+    return {
+      dataUrl: `data:image/jpeg;base64,${response.jpegBase64}`,
+      base64Jpeg: response.jpegBase64,
+      displayId,
+      displayBounds: bounds,
+      thumbnailWidth: response.width as number,
+      thumbnailHeight: response.height as number,
+      ocrBlocks: Array.isArray(response.ocr) ? response.ocr as OcrTextBlock[] : undefined,
+      zeroFlicker: true
+    } satisfies CapturedScreen;
   }
 
   cropScreen(full: CapturedScreen, cx: number, cy: number, cropLogicalW: number, cropLogicalH: number) {
@@ -758,7 +801,7 @@ export class OSDriver {
 
     await delay(initialWait, undefined, { signal: opts?.signal });
 
-    let prevProbe = await this.captureScreenClean(windowsToEvade, false, displayIndex, false).catch(() => null);
+    let prevProbe = await this.captureScreenClean(windowsToEvade, false, displayIndex, false, false).catch(() => null);
     if (!prevProbe) {
       throw new Error('无法获取动作后屏幕画面');
     }
@@ -769,7 +812,7 @@ export class OSDriver {
         : 1.0;
 
       await delay(110, undefined, { signal: opts?.signal });
-      const nextProbe = await this.captureScreenClean(windowsToEvade, false, displayIndex, false).catch(() => null);
+      const nextProbe = await this.captureScreenClean(windowsToEvade, false, displayIndex, false, false).catch(() => null);
       if (!nextProbe) break;
 
       const interFrameDiff = this.computeVisualDiffPercent(prevProbe.dataUrl, nextProbe.dataUrl);

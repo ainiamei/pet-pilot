@@ -1,0 +1,27 @@
+import { nativeImage, type NativeImage } from 'electron';
+
+export type PreviewMask = { left: number; top: number; right: number; bottom: number };
+
+export function encodeRemotePreview(image: NativeImage, viewport: { width: number; height: number }, masks: PreviewMask[]): Buffer | undefined {
+  const original = image.getSize();
+  if (!original.width || !original.height || !viewport.width || !viewport.height) return;
+  const scaled = original.width > 900 ? image.resize({ width: 900 }) : image;
+  const { width, height } = scaled.getSize();
+  const bitmap = scaled.toBitmap({ scaleFactor: 1 });
+  if (bitmap.length !== width * height * 4) return;
+  for (const mask of masks) {
+    const left = Math.max(0, Math.floor(mask.left * width / viewport.width) - 2);
+    const right = Math.min(width, Math.ceil(mask.right * width / viewport.width) + 2);
+    const top = Math.max(0, Math.floor(mask.top * height / viewport.height) - 2);
+    const bottom = Math.min(height, Math.ceil(mask.bottom * height / viewport.height) + 2);
+    if (left >= right || top >= bottom) continue;
+    for (let y = top; y < bottom; y++) {
+      bitmap.fill(Buffer.from([28, 34, 46, 255]), (y * width + left) * 4, (y * width + right) * 4);
+    }
+  }
+  const redacted = nativeImage.createFromBitmap(bitmap, { width, height });
+  for (const quality of [76, 58, 40, 25]) {
+    const jpeg = redacted.toJPEG(quality);
+    if (jpeg.length && jpeg.length <= 250_000) return jpeg;
+  }
+}

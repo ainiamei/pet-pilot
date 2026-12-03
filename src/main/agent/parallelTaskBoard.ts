@@ -1,5 +1,6 @@
 import { BrowserWindow } from 'electron';
 import { execFile } from 'child_process';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -393,7 +394,8 @@ export class ParallelTaskBoardManager {
 
   async dispatchTasks(
     inputs: ParallelTaskCreateItem[],
-    overrideWorkspaceDir?: string
+    overrideWorkspaceDir?: string,
+    remote?: { onCreated: (ids: string[]) => void }
   ): Promise<ParallelBoardState> {
     const valid = (inputs || []).filter((i) => i && String(i.prompt || '').trim().length > 0);
     if (valid.length === 0) return this.getState();
@@ -403,7 +405,7 @@ export class ParallelTaskBoardManager {
     const now = Date.now();
 
     const created: ParallelTaskItem[] = valid.slice(0, 6).map((inp, idx) => {
-      const shortId = `${now.toString(36).slice(-5)}${idx + 1}`;
+      const shortId = `${now.toString(36).slice(-5)}${idx + 1}${randomUUID().slice(0, 6)}`;
       return {
         id: `ptask_${shortId}`,
         title: (inp.title || inp.prompt.slice(0, 28) || `并行任务 #${idx + 1}`).trim(),
@@ -412,7 +414,8 @@ export class ParallelTaskBoardManager {
         status: 'queued',
         stepText: '排队等待空闲并发槽…',
         workspaceDir,
-        useWorktree: inp.useWorktree !== false,
+        useWorktree: Boolean(remote) || inp.useWorktree !== false,
+        requireWorktree: Boolean(remote),
         autoTestHeal: Boolean(inp.autoTestHeal),
         testCommand: inp.testCommand?.trim() || undefined,
         healAttempts: 0,
@@ -425,6 +428,7 @@ export class ParallelTaskBoardManager {
     });
 
     this.tasks = [...created, ...this.tasks];
+    remote?.onCreated(created.map((item) => item.id));
     this.emit();
     this.pumpQueue();
     return this.getState();
@@ -484,6 +488,7 @@ export class ParallelTaskBoardManager {
           }
         }
       }
+      if (task.requireWorktree && !task.worktreePath) throw new Error('远程并行任务需要成功创建独立 Git Worktree。');
 
       if (task.autoTestHeal && !task.testCommand) {
         const autoCmd = this.detectDefaultTestCommand(taskCwd);
@@ -493,7 +498,7 @@ export class ParallelTaskBoardManager {
       const workspaceTools = new StatefulWorkspaceTools();
       const allowedTools = [
         ...BUILTIN_TOOL_SPECS.filter((s) => PARALLEL_TASK_TOOLS.has(s.function.name)),
-        ...this.pluginManager.getDynamicToolSpecs()
+        ...(task.requireWorktree ? [] : this.pluginManager.getDynamicToolSpecs())
       ];
 
       const messages: Record<string, any>[] = [
@@ -634,11 +639,12 @@ export class ParallelTaskBoardManager {
         let toolResultText = '';
 
         try {
+          if (task.requireWorktree && !allowedTools.some((tool) => tool.function.name === tc.name)) throw new Error('远程工作树未授权此工具。');
           const safety = await evaluateToolSafety(
             tc.name,
             parsedArgs,
             workerCwd,
-            Boolean(aiConfig.requireApprovalForSensitive),
+            task.requireWorktree || Boolean(aiConfig.requireApprovalForSensitive),
             { currentCwd: workerCwd, osDriver: this.osDriver }
           );
 
@@ -660,7 +666,7 @@ export class ParallelTaskBoardManager {
               setCurrentCwd: (next) => {
                 workerCwd = next;
               },
-              aiConfig,
+              aiConfig: task.requireWorktree ? { ...aiConfig, enableOsSandbox: true } : aiConfig,
               osDriver: this.osDriver,
               somAnnotator: this.somAnnotator,
               browserEngine: this.browserEngine,

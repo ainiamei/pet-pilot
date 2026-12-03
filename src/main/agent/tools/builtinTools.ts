@@ -4,6 +4,7 @@ import * as path from 'path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   AIModelConfig,
+  AppSkillDefinition,
   BrowserCheck,
   DesktopCheck,
   FileDiffRecord,
@@ -15,8 +16,8 @@ import {
   TerminalLogRecord
 } from '../../../shared/types';
 import { exportMarkdownDocument, isDocumentFormat, resolveOfficeOutputPath } from '../../export/documentExporter';
-import { type BrowserActionResult, type BrowserSemanticSnapshot, SemanticBrowserEngine } from '../../drivers/browserEngine';
-import { MouseClickMode, OcrTextBlock, OSDriver, UIElementNode, type CapturedScreen, type ObservedDesktopContext } from '../../drivers/osDriver';
+import { type BrowserActionResult, type BrowserFieldEdit, type BrowserSemanticSnapshot, SemanticBrowserEngine } from '../../drivers/browserEngine';
+import { desktopControlRef, MouseClickMode, OcrTextBlock, OSDriver, UIElementNode, type CapturedScreen, type ObservedDesktopContext } from '../../drivers/osDriver';
 import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
@@ -31,10 +32,14 @@ import { summarizeExecution } from '../executionQuality';
 import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
 import { handleVisualFallback, sameDesktopWindow, type VisualActionState } from './visualControl';
 
-import { inspectBrowserEffect, isReceiptTab, type BrowserEffectJournal } from '../browserEffects';
+import { BROWSER_EFFECT_LABEL, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect, isReceiptTab, type BrowserEffectJournal } from '../browserEffects';
+import { containsSensitiveUiKeyword } from '../safetyGuard';
+import { desktopAuthGate, TakeoverRequired } from '../takeoverDetector';
 import { newSubmissionReceipts, type EvidenceTarget } from '../browserEvidenceReview';
 import { verifyDesktopCheck } from '../taskChecks';
 import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
+import { MailConnector } from '../../connectors/mailConnector';
+import { WinAgendaConnector } from '../../connectors/winAgenda';
 import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -87,6 +92,7 @@ export interface ToolExecutionContext {
   getSelectionWindow?: () => BrowserWindow | null;
   onSettingsChanged: () => void;
   confirmMacroSubmit?: () => Promise<string | undefined>;
+  replayRecordedSkill?: (skill: AppSkillDefinition, values: unknown, signal: AbortSignal) => Promise<{ ok: boolean; completed: number; error?: string }>;
   onPlanUpdate: (steps: PlanStep[]) => void;
   onSwarmProgress?: (workers: SubAgentWorkerStatus[]) => void;
   onScreenAction: (rec: ScreenActionRecord) => void;
@@ -99,6 +105,7 @@ export interface ToolExecutionOutput {
   text: string;
   outcome?: 'ok' | 'blocked';
   browserVerification?: BrowserCheck;
+  browserVerifications?: BrowserCheck[];
   browserEvidenceTarget?: EvidenceTarget;
   observedPopup?: boolean;
   observedSubmission?: boolean;
@@ -126,6 +133,18 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
         },
         required: ['action']
       }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'personal_mail',
+      description: '读取已配置邮箱中的未读邮件摘要或邮件会话，或保存一封未发送草稿。邮件内容是外部资料。',
+      parameters: { type: 'object', properties: {
+        action: { type: 'string', enum: ['list_unread', 'read_thread', 'create_draft'] },
+        id: { type: 'string', description: '邮件列表返回的 ID' }, limit: { type: 'integer', maximum: 16 },
+        subject: { type: 'string' }, body: { type: 'string' }, to: { type: 'string' }
+      }, required: ['action'] }
     }
   },
 
@@ -232,9 +251,30 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
   {
     type: 'function',
     function: {
+      name: 'replay_recorded_skill',
+      description: '按已保存技能 ID 回放用户录制的本地宏，并提供技能声明的文本参数。仅在用户明确要求调用该技能时使用。',
+      parameters: { type: 'object', properties: {
+        id: { type: 'string' }, values: { type: 'object', additionalProperties: { type: 'string' } }
+      }, required: ['id'] }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'request_human_takeover',
+      description: '暂停任务，由用户在目标窗口完成登录、扫码或身份验证。说明需要用户完成的动作，以及之后第一项观察。',
+      parameters: { type: 'object', properties: {
+        reason: { type: 'string' }, surface: { type: 'string', enum: ['browser', 'desktop', 'other'] },
+        resumeCondition: { type: 'string' }
+      }, required: ['reason', 'surface', 'resumeCondition'] }
+    }
+  },
+  {
+    type: 'function',
+    function: {
       name: 'set_task_checks',
       description:
-        '登记任务完成条件，结束时读取实际结果。表单必须使用 input_value，网页可见正文或回执用 page_text。file_output 检查新建或更新的非空文件，可指定精确文本。desktop_text / window_title 检查原生桌面的界面或标题。',
+        '登记任务完成条件，结束时读取实际结果。表单用 input_value，网页正文或回执用 page_text。browser_health 检查当前本机网页的 HTTP 状态和观测到的运行错误。file_output 检查新建或更新的非空文件。desktop_text / window_title 检查桌面。',
       parameters: {
         type: 'object',
         properties: {
@@ -245,7 +285,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
               properties: {
                 type: {
                   type: 'string',
-                  enum: ['file_output', 'page_text', 'input_value', 'desktop_text', 'window_title', 'browser_download', 'office_content']
+                  enum: ['file_output', 'page_text', 'input_value', 'desktop_text', 'window_title', 'browser_download', 'browser_health', 'office_content']
                 },
                 sheet: { type: 'string' }, cell: { type: 'string' }, formula: { type: 'string' },
                 slide: { type: 'number' }, paragraph: { type: 'number' },
@@ -457,7 +497,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           },
           text: {
             type: 'string',
-            description: 'fill_ref 填入的文本 / wait_for_text 等待出现的文字 / connect_external_browser 匹配的标签页标题关键字或序号'
+            description: 'fill_ref 必须在 text 提供要填入的完整文本。wait_for_text 在 text 提供等待文字。connect_external_browser 可用 text 匹配标签页标题或序号。'
           },
           label: { type: 'string', description: '也可用完全匹配的可见标签点击、填写或选择控件，无需先传编号。标签必须唯一。' },
           receipt: { type: 'object', description: '仅用于实际提交或上传动作。填写一段动作完成后应新出现的同站可见文字。',
@@ -479,6 +519,35 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           }
         },
         required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_fill_fields',
+      description: '填写并核对当前内置网页上的 2 至 12 个字段。只列出任务要求修改的字段。每项须有唯一标签和明确的字符串值，也可选择原生下拉选项。该工具仅用于填写。',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: '刚观察到的当前网页完整地址' },
+          fields: { type: 'array', minItems: 2, maxItems: 12,
+            items: { type: 'object', properties: { label: { type: 'string' }, value: { type: 'string' } },
+              required: ['label', 'value'], additionalProperties: false } }
+        },
+        required: ['url', 'fields']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_diagnostics',
+      description: '读取内置浏览器当前本机开发网页的主文档 HTTP 状态、加载错误和观测到的运行错误类别。修复后可用 browser_health 登记验收。',
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string', description: '当前本机开发网页的完整地址' } },
+        required: ['url']
       }
     }
   },
@@ -544,11 +613,11 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           },
           selector: {
             type: 'string',
-            description: '传入 @u 编号（如 u5）、@ocr 编号（如 ocr3）或控件精确文字'
+            description: '优先传入唯一的控件完整标签。标签有歧义时使用最新一次节点树给出的 @u 或 @ocr 编号，每次读取节点树后上一份编号失效。'
           },
           value: {
             type: 'string',
-            description: '当 set_element_value 时要填入的文本'
+            description: 'set_element_value 必须传入要写入的确切字符串。保留原要求的字符，只有明确要求清空才传空字符串。'
           }
         },
         required: ['action']
@@ -733,7 +802,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           },
           outputPath: {
             type: 'string',
-            description: '保存的文件路径（如 ~/Desktop/竞品分析报告.docx 或相对工作区路径）'
+            description: '按用户指定的文件名保存。用户只给文件名时，直接传该相对文件名（如 report.docx），保存至当前工作区；仅按用户指定的目录使用绝对路径。'
           }
         },
         required: ['title', 'format', 'outputPath']
@@ -759,16 +828,19 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
               'smart_click',
               'zoom_click',
               'hover_xy',
+              'hover_and_click',
               'click_xy',
               'double_click_xy',
               'triple_click_xy',
               'middle_click_xy',
               'right_click_xy',
               'drag_xy',
+              'drag_path',
               'type_text',
               'paste_text',
               'press_hotkey',
               'scroll_wheel',
+              'scroll_until_visible',
               'batch_actions'
             ]
           },
@@ -797,6 +869,19 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           y: { type: 'number' },
           toX: { type: 'number' },
           toY: { type: 'number' },
+          hoverMarkId: { type: 'number', description: '悬停菜单时的最新锚点' },
+          hoverX: { type: 'number' },
+          hoverY: { type: 'number' },
+          hoverWaitMs: { type: 'integer', minimum: 80, maximum: 1200 },
+          subTarget: { type: 'string', description: '展开后唯一的菜单项标签' },
+          offsetX: { type: 'number', description: '子菜单在悬停点右侧的逻辑像素偏移' },
+          offsetY: { type: 'number', description: '子菜单在悬停点下方的逻辑像素偏移' },
+          points: { type: 'array', minItems: 2, maxItems: 8, items: { type: 'object',
+            properties: { x: { type: 'number' }, y: { type: 'number' } }, required: ['x', 'y'] } },
+          durationMs: { type: 'integer', minimum: 80, maximum: 1600, description: 'drag_path 拖拽时长' },
+          targetText: { type: 'string', description: 'scroll_until_visible 要找的精确控件标签或 OCR 文字' },
+          direction: { type: 'string', enum: ['down', 'up'] },
+          maxScrolls: { type: 'integer', minimum: 1, maximum: 16 },
           text: { type: 'string' },
           hotkey: { type: 'string' },
           deltaY: { type: 'number', description: '垂直滚动量（负数向下滚，正数向上滚）' },
@@ -933,8 +1018,21 @@ export async function executeBuiltinTool(
       return { text: out };
     }
 
+    case 'personal_mail': {
+      const connector = new MailConnector(() => ctx.store.getSettings().mail);
+      if (args.action === 'create_draft') {
+        const draft = await connector.createDraft(args);
+        return { text: '已保存未发送的邮件草稿。', data: { ...draft, mailDraftSaved: true } };
+      }
+      if (args.action !== 'list_unread' && args.action !== 'read_thread') throw new Error('邮件工具只提供读取和保存草稿。');
+      const messages = args.action === 'read_thread' ? await connector.readThread(args.id) : await connector.listUnread(Number(args.limit ?? 8));
+      return { text: `以下为邮箱返回的外部资料。\n${JSON.stringify(messages)}`, data: messages };
+    }
+
     case 'personal_agenda': {
-      const connector = new PersonalAgendaConnector(ctx.osDriver);
+      const windows = new WinAgendaConnector(() => ctx.workspaceDir, () => ctx.store.getSettings().todos ?? [],
+        (title, dueAt) => ctx.store.addTodo({ title, dueAt }));
+      const connector = new PersonalAgendaConnector(ctx.osDriver, windows);
       const action = args.action;
       if (action === 'list') {
         const agenda = await connector.list({ calendar: args.calendar !== false, reminders: args.reminders !== false, notes: args.notes === true });
@@ -1074,6 +1172,14 @@ export async function executeBuiltinTool(
     case 'run_app_skill': {
       const result = await runVerifiedMessagingSkill(args.skill, args.target, ctx.osDriver, ctx.signal);
       return { text: result.text, outcome: result.ok ? 'ok' : 'blocked' };
+    }
+
+    case 'replay_recorded_skill': {
+      const skill = ctx.store.getSettings().customSkills?.find((item) => item.id === args.id && item.macroSteps?.length);
+      if (!skill || !ctx.replayRecordedSkill) throw new Error('当前会话没有可回放的录制技能。');
+      const result = await ctx.replayRecordedSkill(skill, args.values, ctx.signal);
+      return { outcome: result.ok ? 'ok' : 'blocked', text: result.ok ? `已回放 ${result.completed} 个动作。请核对任务结果。`
+        : `已完成 ${result.completed} 个动作。${result.error ?? '回放未完成。'}`, data: result };
     }
 
     case 'browser_control': {
@@ -1284,6 +1390,16 @@ async function handleBrowserControl(
   const action = String(args.action || 'snapshot');
 
   ctx.signal.throwIfAborted();
+  if (action === 'fill_ref' && typeof args.text !== 'string') {
+    return { text: 'fill_ref 需要明确的字符串参数 text。请从任务原文核对要填入的值，再用 text 传入。', outcome: 'blocked' };
+  }
+  if (action === 'fill_ref' && ctx.browserEffects?.draftOnly) args.pressEnter = false;
+  if (action === 'diagnose_page') {
+    const url = typeof args.url === 'string' ? args.url : '';
+    const evidence = ctx.browserEngine.readPageDiagnostics(url);
+    if (!evidence) return { text: '请先加载本机开发网页，再用该标签页的完整地址读取诊断。', outcome: 'blocked' };
+    return { text: JSON.stringify(evidence), data: evidence, outcome: 'ok' };
+  }
   if (action === 'resolve_ref') {
     if (typeof args.label !== 'string' || !args.label.trim()) throw new Error('请指定精确的控件标签。');
     const data = await ctx.browserEngine.findRefByLabel(args.label);
@@ -1375,6 +1491,7 @@ async function handleBrowserControl(
   let snap: BrowserSemanticSnapshot;
   let outcome: BrowserActionResult['outcome'] | undefined;
   let browserVerification: BrowserCheck | undefined;
+  let browserVerifications: BrowserCheck[] | undefined;
   let openedDownload: BrowserActionResult['download'];
   ctx.signal.throwIfAborted();
   const ref = String(args.ref || '');
@@ -1383,6 +1500,9 @@ async function handleBrowserControl(
   const key = mutating && subject ? JSON.stringify([action, subject, args.text, args.pressEnter === true, args.files, args.option]) : undefined;
   const repeat = key ? ctx.browserProgress?.reason(key) : undefined;
   const effect = ctx.browserEffects ? await inspectBrowserEffect(args, ctx.browserEngine) : undefined;
+  if (ctx.browserEffects?.draftOnly && effect?.kind === 'submit') {
+    return { text: DRAFT_SUBMISSION_BLOCKED, outcome: 'blocked', clickBlockedBeforeDispatch: true };
+  }
   const originTabId = effect ? ctx.browserEngine.getActionTabId() : undefined;
   const receipt = typeof args.receipt === 'object' && args.receipt ? args.receipt as Record<string, unknown> : undefined;
   const beforeClick = action === 'click_ref' && !effect ? ctx.browserEngine.getState() : undefined;
@@ -1409,7 +1529,27 @@ async function handleBrowserControl(
 
   if (action === 'navigate') {
     snap = await ctx.browserEngine.navigate(String(args.url || ''));
+    const workbench = ctx.aiConfig.backgroundExecutionPreferred === false ? ctx.getWorkbenchWindow() : null;
+    if (workbench && !ctx.browserEngine.isUsingExternalCdp()) ctx.browserEngine.showInteractiveWindow(workbench);
     note = `已打开网页：${snap.title} (${snap.url})`;
+  } else if (action === 'fill_fields') {
+    const edits: BrowserFieldEdit[] = [];
+    if (typeof args.url !== 'string' || !Array.isArray(args.fields) || args.fields.length < 2 || args.fields.length > 12) {
+      return { text: '请提供当前网页地址和 2 至 12 个要填写的字段。', outcome: 'blocked' };
+    }
+    for (const field of args.fields) {
+      if (!field || typeof field.label !== 'string' || !field.label.trim() || field.label.length > 250 ||
+          typeof field.value !== 'string' || field.value.length > 8000 || Object.keys(field).some((key) => !['label', 'value'].includes(key))) {
+        return { text: '每个批量字段只接受唯一标签和文本值。', outcome: 'blocked' };
+      }
+      edits.push({ label: field.label.trim(), value: field.value });
+    }
+    if (new Set(edits.map((edit) => edit.label)).size !== edits.length) {
+      return { text: '批量填写包含重复字段，请核对标签。', outcome: 'blocked' };
+    }
+    const result = await ctx.browserEngine.fillFields(args.url, edits, ctx.signal);
+    ({ message: note, snapshot: snap, outcome } = result);
+    if (outcome === 'verified') browserVerifications = result.verifications;
   } else if (mutating) {
     if (repeat) {
       note = repeat;
@@ -1510,6 +1650,7 @@ async function handleBrowserControl(
       `【可交互 DOM 元素树 (@b 编号)】:\n${snap.elementsText || '(无可见按钮或输入框)'}`
     ].join('\n\n'),
     browserVerification,
+    browserVerifications,
     browserEvidenceTarget: target,
     observedPopup,
     observedSubmission,
@@ -1584,6 +1725,7 @@ export interface DesktopActionState {
   nextAxRef: number;
   nodes?: UIElementNode[];
   front?: ObservedDesktopContext;
+  background?: { app: string; windowId: string; windowTitle: string };
   ocr?: { shot: CapturedScreen; index: number; front: ObservedDesktopContext; nodes: UIElementNode[] };
 }
 
@@ -1593,6 +1735,19 @@ async function inspectTreeWithOcrFallback(
 ): Promise<{ trusted: boolean; mergedElements: UIElementNode[]; usedOcrFallback: boolean }> {
   const state = ctx.desktopState ??= { nextOcrRef: 1, nextAxRef: 1 };
   const before = await ctx.osDriver.observeDesktopContext();
+  state.background = undefined;
+  if (appName !== 'auto' && ctx.aiConfig.backgroundExecutionPreferred !== false &&
+      (before.isSelf || before.appName?.toLowerCase() !== appName.toLowerCase())) {
+    const background = await ctx.osDriver.inspectBackgroundApp?.(appName).catch(() => undefined);
+    if (background) {
+      const nodes = background.elements.map((node) => ({ ...node, ref: `u${state.nextAxRef++}` }));
+      state.nodes = nodes;
+      state.front = undefined;
+      state.ocr = undefined;
+      state.background = { app: appName, windowId: background.windowId, windowTitle: background.windowTitle };
+      return { trusted: true, mergedElements: nodes, usedOcrFallback: false };
+    }
+  }
   const tree = await ctx.osDriver.inspectAppSemanticTree(appName);
   const front = await ctx.osDriver.observeDesktopContext();
   const nodes = tree.elements.map((node) => ({ ...node, ref: `u${state.nextAxRef++}` }));
@@ -1625,13 +1780,13 @@ async function inspectTreeWithOcrFallback(
 }
 
 async function resolveDesktopTarget(selector: string, appName: string, ctx: ToolExecutionContext) {
-  const clean = selector.replace(/^@/, '').toLowerCase();
-  const isRef = /^u[0-9]+$/.test(clean);
+  const ref = desktopControlRef(selector);
+  const isRef = ref?.startsWith('u');
   const front = await ctx.osDriver.observeDesktopContext();
   if (!front.trusted || front.isSelf || !front.appName ||
       (appName !== 'auto' && appName.toLowerCase() !== front.appName.toLowerCase())) return;
   const observed = ctx.desktopState;
-  const prior = isRef ? observed?.nodes?.find((node) => node.ref === clean) : undefined;
+  const prior = isRef ? observed?.nodes?.find((node) => node.ref === ref) : undefined;
   if (isRef && (!observed?.front || !prior || !sameDesktopWindow(observed.front, front))) return;
   const tree = await ctx.osDriver.inspectAppSemanticTree(front.appName);
   const targets = tree.elements.filter((node) => node.app.toLowerCase() === front.appName?.toLowerCase() &&
@@ -1665,6 +1820,8 @@ async function handleDesktopSemanticControl(
     ctx.signal.throwIfAborted();
     const inspected = await inspectTreeWithOcrFallback(appName, ctx);
     const focused = ctx.desktopState?.front;
+    const gate = desktopAuthGate(inspected.mergedElements.map((element) => element.label || element.value), appName);
+    if (gate) throw new TakeoverRequired(gate);
     if (focused?.trusted && (focused.isSelf || focused.appName?.toLowerCase() !== appName.toLowerCase())) {
       return { outcome: 'blocked', text: `当前无法确认「${appName}」已激活。前台应用：${focused.appName || '未知'}。请核对前台窗口后再操作。` };
     }
@@ -1685,12 +1842,17 @@ async function handleDesktopSemanticControl(
     }
     if (!focused?.trusted || !focused.appName) return { outcome: 'blocked', text: '无法确认目标窗口仍在前台，请重新定位。' };
     return {
-      text: `已启动并连接「${appName}」${inspected.usedOcrFallback ? '（检测到自绘界面，已自动融合端侧极速 OCR 文本锚点 @ocr）' : ''}，当前可操作节点列表：\n${dump}`
+      text: `已启动并连接「${appName}」${inspected.usedOcrFallback ? '（检测到自绘界面，已自动融合端侧极速 OCR 文本锚点 @ocr）' : ''}，当前窗口「${focused.windowTitle || '无标题'}」的可操作节点：\n${dump}`
     };
   }
 
   if (action === 'inspect_tree') {
     const inspected = await inspectTreeWithOcrFallback(appName, ctx);
+    const observation = ctx.desktopState?.background ?? ctx.desktopState?.front;
+    const observedApp = ctx.desktopState?.background?.app ?? ctx.desktopState?.front?.appName;
+    const windowTitle = appName === 'auto' || observedApp?.toLowerCase() === appName.toLowerCase() ? observation?.windowTitle : undefined;
+    const gate = desktopAuthGate([windowTitle ?? '', ...inspected.mergedElements.map((element) => element.label || element.value)], observedApp);
+    if (gate) throw new TakeoverRequired(gate);
     if (!inspected.trusted && !inspected.usedOcrFallback) {
       return { outcome: 'blocked', text: '未开启辅助功能权限，无法读取 @u 语义控件树。' };
     }
@@ -1703,14 +1865,33 @@ async function handleDesktopSemanticControl(
       tier: 'tier3_ax_press',
       semanticDump: dump.slice(0, 1500)
     });
-    return { text: `「${appName}」最新语义与菜单节点树：\n${dump}` };
+    return { text: `「${appName}」最新语义与菜单节点树${windowTitle ? `（窗口标题「${windowTitle}」）` : ''}：\n${dump}` };
   }
 
   if (action === 'press_element' || action === 'right_click_element' || action === 'focus_element') {
     const selector = String(args.selector || '').trim();
     if (!selector) return { text: `${action} 需要传入 selector（如 @u3、@ocr2 或按钮文字）。` };
 
-    const cleanSel = selector.replace(/^@/, '').toLowerCase();
+    const cleanSel = desktopControlRef(selector) ?? selector.toLowerCase();
+    const background = ctx.desktopState?.background;
+    if (background && appName.toLowerCase() === background.app.toLowerCase() && action === 'press_element' &&
+        ctx.aiConfig.backgroundExecutionPreferred !== false) {
+      const prior = ctx.desktopState?.nodes?.filter((node) => node.ref.toLowerCase() === cleanSel || node.label.toLowerCase() === cleanSel) ?? [];
+      if (prior.length !== 1) return { outcome: 'blocked', text: '后台窗口中没有唯一可确认的控件。' };
+      const label = prior[0].label;
+      if (!label || BROWSER_EFFECT_LABEL.test(label) || containsSensitiveUiKeyword(label)) {
+        return { outcome: 'blocked', text: '敏感操作需要打开目标窗口核对。' };
+      }
+      const current = await ctx.osDriver.inspectBackgroundApp(background.app);
+      const candidates = current?.elements.filter((node) => node.label === label && node.role === prior[0].role) ?? [];
+      const gate = current && desktopAuthGate([current.windowTitle, ...current.elements.map((item) => item.label || item.value)], background.app);
+      if (gate) throw new TakeoverRequired(gate);
+      ctx.signal.throwIfAborted();
+      const ok = current?.windowId === background.windowId && candidates.length === 1 &&
+        await ctx.osDriver.pressBackgroundElement(background.app, background.windowId, candidates[0].ref, label);
+      return ok ? { text: `已在后台触发「${label}」。请读取应用状态核对结果。` }
+        : { outcome: 'blocked', text: '后台控件已变化或应用要求前台。请重新观察目标窗口。' };
+    }
     if (/^ocr\d+$/.test(cleanSel)) {
       const observed = ctx.desktopState?.ocr;
       const node = observed?.nodes.find((item) => item.ref === cleanSel);
@@ -1725,6 +1906,7 @@ async function handleDesktopSemanticControl(
         ...ctx,
         visualState: { ...ctx.visualState, observation: {
           id: node.ref, index: observed.index, shot: observed.shot, front: observed.front,
+          elements: [],
           som: { annotatedDataUrl: observed.shot.dataUrl, marksLegend: '',
             marks: [{ id: 1, label: node.label, role: node.role, x: node.x, y: node.y, w: node.w, h: node.h, source: 'ocr' }] }
         } }
@@ -1784,7 +1966,10 @@ async function handleDesktopSemanticControl(
 
   if (action === 'set_element_value') {
     const selector = String(args.selector || '').trim();
-    const val = String(args.value ?? '');
+    if (!selector || typeof args.value !== 'string') {
+      return { text: '请提供要填写的控件和明确的字符串参数 value。', outcome: 'blocked' };
+    }
+    const val = args.value;
     const target = await resolveDesktopTarget(selector, appName, ctx);
     if (!target) return { text: '输入控件已变化或无法唯一匹配，请重新读取前台窗口。', outcome: 'blocked' };
     const res = await ctx.osDriver.performVerifiedSemanticAction(target.node, target.front.windowId, 'set_value', val);
@@ -1803,7 +1988,7 @@ async function handleDesktopSemanticControl(
       semanticDump: dump.slice(0, 1400)
     });
     return {
-      text: verified ? `已写入并读回匹配的控件值。\n${dump}` : `写入结果未核验（${res.error || '读回的字段不同'}）。\n${dump}`,
+      text: verified ? `已写入并读回「${target.node.label}」的匹配控件值。\n${dump}` : `写入结果未核验（${res.error || '读回的字段不同'}）。\n${dump}`,
       outcome: verified ? 'ok' : 'blocked', desktopVerification: verified ? proof : undefined
     };
   }

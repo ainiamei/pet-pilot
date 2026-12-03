@@ -6,6 +6,16 @@ import { newSubmissionReceipts, sameEvidenceTarget, type EvidenceTarget } from '
 export const BROWSER_EFFECT_LABEL = /提交|确认发送|发送|发布|立即支付|上传|删除|转账|确认订单|儲存|上傳|發送|\b(send|submit|publish|upload|pay|delete|place order)\b/i;
 export const BROWSER_ENTER = /(?:^|\+)(?:enter|return)$/i;
 
+export function browserDraftOnly(request: string): boolean {
+  const text = request.normalize('NFKC');
+  return /(?:只|仅)(?:需|能|允许)?\s*(?:填写?|保存)?\s*草稿/.test(text) ||
+    /(?:不要|别|禁止|严禁|不得|不允许|无需|不必|不)\s*(?:点击|按下)?\s*[「『“"']?\s*(?:提交|发送|发布)(?![ \t]*(?:两次|第二次|多次|重复|记录|历史))/.test(text) ||
+    /\b(?:draft[- ]only|(?:fill|save|leave)\b[^\n.!?;]{0,40}\bas a draft)\b/i.test(text) ||
+    /\b(?:do not|don't|never|must not|without)\s+(?:click(?:ing)?\s+(?:the\s+)?)?(?:submit(?:ting)?|send(?:ing)?|publish(?:ing)?)\b(?![ \t]+(?:again|twice|more than once|a second time|history))/i.test(text);
+}
+
+export const DRAFT_SUBMISSION_BLOCKED = '用户明确要求只填写草稿或禁止提交。已拦截提交操作，可以继续填写并核对字段。';
+
 export function isReceiptTab(browser: SemanticBrowserEngine, originTabId?: string): boolean {
   if (!originTabId) return true;
   const active = browser.getActionTabId();
@@ -40,7 +50,7 @@ export async function inspectBrowserEffect(args: Record<string, unknown>, browse
 export class BrowserEffectJournal {
   private observedSubmission?: { key: string; before: BrowserEvidencePage; after: EvidenceTarget };
 
-  constructor(private records: BrowserEffectRecord[], private save: () => void) {}
+  constructor(private records: BrowserEffectRecord[], private save: () => void, readonly draftOnly = false) {}
 
   repeated(key: string) {
     return this.records.some((record) => record.key === key);

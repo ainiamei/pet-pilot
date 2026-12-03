@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { rename, rm } from 'node:fs/promises';
 import PptxGenJS from 'pptxgenjs';
+import type { ReportChart } from './documentExporter';
 
 interface Section {
   title: string;
@@ -66,6 +67,7 @@ export async function writePresentation(options: {
   outputPath: string;
   subtitle?: string;
   slides?: unknown;
+  charts?: ReportChart[];
 }): Promise<void> {
   const title = options.title.trim() || '演示文稿';
   const sections = validateSections(options.slides, options.markdown, title);
@@ -91,7 +93,7 @@ export async function writePresentation(options: {
       notes: index === 0 ? section.notes : undefined
     }));
   });
-  if (pages.length > PAGE_LIMIT) throw new Error(`内容分页后超过 ${PAGE_LIMIT} 页，请分批导出。`);
+  if (pages.length + (options.charts?.length ?? 0) > PAGE_LIMIT) throw new Error(`内容分页后超过 ${PAGE_LIMIT} 页，请分批导出。`);
 
   const deck = new PptxGenJS();
   deck.layout = 'LAYOUT_WIDE';
@@ -139,6 +141,20 @@ export async function writePresentation(options: {
     }
     if (page.notes?.trim()) slide.addNotes(page.notes.trim());
   });
+
+  for (const chart of options.charts ?? []) {
+    const slide = deck.addSlide();
+    slide.background = { color: 'F5F8FA' };
+    slide.addText(`${chart.title}（${chart.unit}）`, {
+      x: 0.82, y: 0.65, w: 11.6, h: 0.9, fontFace, fontSize: 30, color: '102235', bold: true, fit: 'shrink'
+    });
+    slide.addChart(deck.ChartType.bar, [{ name: chart.unit, labels: chart.points.map((point) => point.label),
+      values: chart.points.map((point) => point.value) }], {
+      x: 0.95, y: 1.65, w: 11.3, h: 4.8, barDir: 'bar', showLegend: false, showValue: true,
+      chartColors: ['087B71'], catAxisLabelFontFace: fontFace, dataLabelFormatCode: '0.##'
+    });
+    slide.addNotes(chart.points.map((point) => `${point.label} · 来源 ${point.source}`).join('\n'));
+  }
 
   const staging = `${options.outputPath}.${randomUUID()}.pptx`;
   try {

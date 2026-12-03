@@ -34,6 +34,8 @@ export async function configureTaskChecks(raw: unknown, cwd: string, browserUrl?
     if (check.type === 'browser_download' && typeof check.downloadId === 'string' &&
       /^[0-9a-f-]{36}$/i.test(check.downloadId)) {
       checks.push({ type: 'browser_download', downloadId: check.downloadId });
+    } else if (check.type === 'browser_health' && typeof checkUrl === 'string' && URL.canParse(checkUrl)) {
+      checks.push({ type: 'browser_health', url: new URL(checkUrl).href });
     } else if (check.type === 'office_content' && typeof check.path === 'string' && check.path.trim()) {
       const file = path.resolve(cwd, check.path.trim());
       const format = officeFormat(file);
@@ -126,11 +128,18 @@ export async function verifyDesktopCheck(check: DesktopCheck, osDriver?: OSDrive
   const normalize = (text?: string) => (text || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
   const needle = normalize(check.expected);
   if (!needle && check.type !== 'desktop_value') return false;
+  const containsText = (value?: string) => normalize(value).includes(needle);
+  const target = normalize(check.app);
+  if (check.type !== 'desktop_value' && check.backgroundWindowId && check.app && target !== 'auto') {
+    const background = await osDriver.inspectBackgroundApp(check.app);
+    if (background?.windowId !== check.backgroundWindowId) return false;
+    return check.type === 'window_title' ? containsText(background.windowTitle)
+      : background.elements.some((node) => normalize(node.app) === target && (containsText(node.label) || containsText(node.value)));
+  }
   const ctx = await osDriver.observeDesktopContext();
   const app = normalize(ctx.appName);
-  const target = normalize(check.app);
   if (!ctx.trusted || ctx.isSelf || !app || (target && target !== 'auto' && target !== app)) return false;
-  if (check.type === 'window_title') return normalize(ctx.windowTitle).includes(needle);
+  if (check.type === 'window_title') return containsText(ctx.windowTitle);
   const tree = await osDriver.inspectAppSemanticTree(ctx.appName);
   if (check.type === 'desktop_value') {
     if (!tree.trusted || ctx.windowId !== check.windowId) return false;
@@ -139,9 +148,7 @@ export async function verifyDesktopCheck(check: DesktopCheck, osDriver?: OSDrive
     return Boolean(live.trusted && !live.isSelf && live.windowId === check.windowId && normalize(live.appName) === target &&
       matches.length === 1 && matches[0].value === check.expected);
   }
-  return tree.trusted && tree.elements.some((el) => normalize(el.app) === app && (
-    normalize(el.label).includes(needle) || normalize(el.value).includes(needle)
-  ));
+  return tree.trusted && tree.elements.some((el) => normalize(el.app) === app && (containsText(el.label) || containsText(el.value)));
 }
 
 async function verifyOfficeContent(check: Extract<TaskCheck, { type: 'office_content' }>): Promise<boolean> {
@@ -165,8 +172,13 @@ export async function verifyTaskChecks(
   return Promise.all(
     checks.map(async (check) => {
       if (check.type === 'office_content') return verifyOfficeContent(check).catch(() => false);
-      if ((check.type === 'browser_download' || check.type === 'page_text' || check.type === 'input_value') &&
+      if ((check.type === 'browser_download' || check.type === 'browser_health' || check.type === 'page_text' || check.type === 'input_value') &&
           expectedBrowserProfile && expectedBrowserProfile !== browser.getState().profile) return false;
+      if (check.type === 'browser_health') {
+        const evidence = browser.readPageDiagnostics(check.url, check.tabId);
+        return Boolean(evidence && evidence.status !== undefined && evidence.status >= 200 && evidence.status < 400 &&
+          !evidence.loadError && evidence.errorCount === 0);
+      }
       if (check.type === 'browser_download') {
         const item = browser.getCompletedDownload(check.downloadId);
         if (!item?.filePath) return false;

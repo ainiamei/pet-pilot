@@ -357,6 +357,15 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
                   ? ` · ${realtimeState.latestScreen.windowTitle}`
                   : ''}
               </div>
+              {realtimeState.latestScreen.thumbnailDataUrl && <button type="button" className="link-btn" onClick={async () => {
+                const screen = realtimeState.latestScreen;
+                if (!screen) return;
+                try {
+                  await window.pilotAPI.changeCanvas({ type: 'pin', image: screen.thumbnailDataUrl,
+                    card: { kind: 'screen', title: screen.windowTitle || screen.appName || '伴读截图', text: screen.ocrSummary || '', source: screen.appName } });
+                  flashBanner('已钉入灵感画布。');
+                } catch (error) { flashBanner((error as Error).message); }
+              }}>钉入灵感画布</button>}
               {realtimeState.latestScreen.selectedText && (
                 <div
                   style={{
@@ -495,6 +504,13 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
               <div style={{ fontSize: 13 }}>
                 <RichMarkdownView text={turn.text} />
               </div>
+              {turn.role === 'assistant' && <button type="button" className="link-btn" onClick={async () => {
+                try {
+                  await window.pilotAPI.changeCanvas({ type: 'pin', card: { kind: 'answer', title: turn.screenTitle || '伴读回复',
+                    source: '实时伴读', text: turn.text } });
+                  flashBanner('已钉入灵感画布。');
+                } catch (error) { flashBanner((error as Error).message); }
+              }}>钉入灵感画布</button>}
 
               {turn.role === 'assistant' && (
                 <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>

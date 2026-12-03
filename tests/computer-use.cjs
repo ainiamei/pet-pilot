@@ -319,6 +319,22 @@ test('2. one explicit submission produces one event and an unknown receipt preve
   assert.equal(await currentContents(origin).executeJavaScript('window.submits'), 1);
 });
 
+test('2. an invalid native form is blocked before clicking the submit button', async ({ browser, origin }) => {
+  const snap = await browser.navigate(origin + '/submit');
+  const view = currentContents(origin);
+  await view.executeJavaScript('window.buttonClicks = 0; document.querySelector("button").onclick = () => window.buttonClicks++; void 0;');
+
+  const blocked = await browser.clickRef(findRef(snap, '提交'));
+  assert.equal(blocked.outcome, 'blocked');
+  assert.match(blocked.message, /表单校验未通过/);
+  assert.deepEqual(await view.executeJavaScript('[window.buttonClicks, window.submits]'), [0, 0]);
+
+  const filled = await browser.fillRef(findRef(blocked.snapshot, '测试名称'), 'fixture');
+  const submitted = await browser.clickRef(findRef(filled.snapshot, '提交'));
+  assert.notEqual(submitted.outcome, 'blocked');
+  assert.deepEqual(await view.executeJavaScript('[window.buttonClicks, window.submits]'), [1, 1]);
+});
+
 test('2. attachment target is exact and the native change event fires once', async ({ browser, origin }) => {
   const snap = await browser.navigate(origin + '/attachments');
   const input = path.join(scratch, 'attachment.txt');
@@ -1108,9 +1124,9 @@ test('14. interrupted browser snapshot loses all old-public references', async (
   assert.equal(await view.executeJavaScript('window.calls'), 0);
 });
 
-function fixtureFrame(id, bounds, dirty) {
-  const width = bounds.width;
-  const height = bounds.height;
+function fixtureFrame(id, bounds, dirty, scale = 1) {
+  const width = bounds.width * scale;
+  const height = bounds.height * scale;
   const pixels = Buffer.alloc(width * height * 4);
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
@@ -1199,6 +1215,72 @@ test('15. visual controls allow unrelated activity and stop when the target or d
   assert.equal(f.calls.length, 1);
 });
 
+test('15. stable native anchors tolerate local motion but reject a replaced control', async () => {
+  const f = visualFixture();
+  const target = { x: 160, y: 120, label: 'Search', role: 'TextField', source: 'ax' };
+  f.setControls([target]);
+  let hit = { ...target, trusted: true, ok: true };
+  f.driver.inspectElementAtPoint = async () => hit;
+  let observationId = await f.screenshot();
+  f.driver.computeVisualDiffPercent = () => 12;
+  const active = await f.run('click_xy', { observationId, x: 160, y: 120 });
+  assert.notEqual(active.outcome, 'blocked');
+  observationId = await f.screenshot();
+  hit = { ...hit, label: 'Delete', role: 'Button' };
+  f.driver.computeVisualDiffPercent = () => 0;
+  const moved = await f.run('click_xy', { observationId, x: 160, y: 120 });
+  assert.equal(moved.outcome, 'blocked');
+  assert.equal(f.calls.filter(([name]) => name === 'click').length, 1);
+});
+
+test('15. compound visual gestures resolve fresh menu anchors, scroll only as needed, and drive one path', async () => {
+  const f = visualFixture();
+  const child = { x: 235, y: 110, label: 'Menu child', role: 'Button', source: 'ax' };
+  const row = { x: 165, y: 115, label: 'Find row twenty', role: 'Button', source: 'ax' };
+  const revealed = new Map();
+  f.driver.inspectElementAtPoint = async (x, y) => ({ ...revealed.get(`${x},${y}`), ok: true, trusted: true });
+  f.driver.moveMouse = async (...args) => {
+    f.calls.push(['move', ...args]);
+    revealed.set('235,110', child);
+    f.setControls([child]);
+    f.frames[0] = fixtureFrame(f.primary.id, f.primary.bounds, { x: 211, y: 92 });
+  };
+  const menu = await f.run('hover_and_click', { observationId: await f.screenshot(), hoverX: 160, hoverY: 120,
+    hoverWaitMs: 80, subTarget: child.label });
+  assert.notEqual(menu.outcome, 'blocked', menu.text);
+  assert.deepEqual(f.calls, [['move', 160, 120], ['click', 235, 110, 'left', '']]);
+
+  let scrolls = 0;
+  f.driver.scroll = async () => {
+    scrolls++;
+    f.frames[0] = fixtureFrame(f.primary.id, f.primary.bounds, { x: scrolls * 40, y: 15 });
+    if (scrolls === 4) { revealed.set('165,115', row); f.setControls([child, row]); }
+  };
+  const found = await f.run('scroll_until_visible', { observationId: await f.screenshot(), direction: 'down',
+    targetText: row.label, x: 165, y: 115 });
+  assert.equal(found.data.count, 4, found.text);
+  assert.deepEqual(found.data.found, { x: 165, y: 115 });
+  assert.equal(f.calls.filter(([name]) => name === 'click').length, 1);
+
+  const path = [{ x: 50, y: 60 }, { x: 100, y: 40 }, { x: 120, y: 80 }];
+  f.driver.dragPath = async (...args) => { f.calls.push(['path', ...args]); };
+  const dragged = await f.run('drag_path', { observationId: found.data.observationId, points: path, durationMs: 256, modifiers: 'shift' });
+  assert.notEqual(dragged.outcome, 'blocked', dragged.text);
+  assert.deepEqual(f.calls.at(-1), ['path', path, 256, 'shift']);
+});
+
+test('15. an unexpected native sheet returns a structured modal hint without dismissing it', async () => {
+  const f = visualFixture();
+  f.driver.click = async (...args) => {
+    f.calls.push(args);
+    f.front.modalRole = 'AXSheet';
+    f.setControls([{ role: 'Button', label: 'Cancel', ref: 'u72', x: 75, y: 85 }]);
+  };
+  const result = await f.run('click_mark', { observationId: await f.screenshot(), markId: 1 });
+  assert.match(result.text, /\[UI_MODAL_DETECTED\].*AXSheet.*Cancel/);
+  assert.equal(f.calls.length, 1);
+});
+
 test('15. delayed model grounding and human confirmation cannot click a moved target', async () => {
   const f = visualFixture();
   f.ctx.modelRouter.locateTargetOnScreen = async () => {
@@ -1212,6 +1294,116 @@ test('15. delayed model grounding and human confirmation cannot click a moved ta
   assert.equal((await f.run('click_mark', { observationId, markId: 1 })).outcome, 'blocked');
   assert.deepEqual(f.calls, []);
 });
+
+test('15. smart click refines a native scale crop and maps it onto a negative-origin display', async () => {
+  const f = visualFixture();
+  f.other.bounds = { x: -1440, y: -40, width: 660, height: 480 };
+  f.frames[1] = fixtureFrame(f.other.id, f.other.bounds, undefined, 2);
+  const layers = [];
+  f.ctx.modelRouter.locateTargetOnScreen = async (_settings, dataUrl, _target, _signal, hasRuler) => {
+    layers.push({ hasRuler, ...nativeImage.createFromDataURL(dataUrl).getSize() });
+    return hasRuler ? { found: true, u: 500, v: 500, needsZoom: true }
+      : { found: true, u: 1000, v: 0, confidence: 0.9 };
+  };
+
+  await f.run('smart_click', { target: 'Unlabelled icon', displayIndex: 1 });
+  assert.deepEqual(layers, [{ hasRuler: true, width: 1320, height: 960 }, { hasRuler: false, width: 760, height: 560 }]);
+  assert.deepEqual(f.calls, [['click', -921, 60, 'left', '']]);
+});
+
+test('15. Grounder routes images with independent model and credentials and can fall back to vision', async ({ browser }) => {
+  const { orchestrator } = orchestrate(browser, []);
+  const router = orchestrator.modelRouter;
+  const calls = [];
+  let rejectGrounder = false;
+  const fixture = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    calls.push({ route: request.url, authorization: request.headers.authorization,
+      workspace: request.headers['x-dashscope-workspace'], model: body.model,
+      image: body.messages[0].content[0].type });
+    if (body.model === 'fixture-grounder' && rejectGrounder) {
+      response.writeHead(503).end();
+      return;
+    }
+    const content = request.url.startsWith('/planner') ? '{"found":true,"point":[100,200]}'
+      : calls.length === 2 ? 'Fixture UI OK' : 'Action: click(start_box=\'<|box_start|>(430,720)<|box_end|>\')';
+    response.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise((resolve) => fixture.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${fixture.address().port}`;
+  const cfg = { provider: 'openai', baseUrl: origin + '/planner', apiKey: 'fixture-planner-key', mainModel: 'text-only',
+    workspaceId: 'fixture-workspace', visionModel: 'fixture-vision', grounderProvider: 'openai', grounderBaseUrl: origin + '/grounder',
+    grounderModel: 'fixture-grounder', grounderApiKey: 'fixture-grounder-key' };
+  const image = fixtureFrame(1, { x: 0, y: 0, width: 32, height: 32 }).dataUrl;
+  try {
+    const independent = await router.locateTargetOnScreen(cfg, image, 'Fixture icon');
+    assert.deepEqual([independent.u, independent.v], [430, 720]);
+    assert.equal(await router.verifyPostActionScreen(cfg, image, 'Fixture icon'), 'Fixture UI OK');
+    rejectGrounder = true;
+    const fallback = await router.locateTargetOnScreen(cfg, image, 'Fixture icon');
+    assert.deepEqual([fallback.u, fallback.v], [100, 200]);
+    assert.deepEqual(calls, [
+      ...Array.from({ length: 3 }, () => ({ route: '/grounder/chat/completions', model: 'fixture-grounder',
+        authorization: 'Bearer fixture-grounder-key', workspace: undefined, image: 'image_url' })),
+      { route: '/planner/chat/completions', model: 'fixture-vision', authorization: 'Bearer fixture-planner-key',
+        workspace: 'fixture-workspace', image: 'image_url' }
+    ]);
+  } finally {
+    fixture.close();
+  }
+});
+
+if (process.platform === 'darwin' && process.env.PETPILOT_TEST_NATIVE_CAPTURE === '1') {
+  test('15. native capture uses in-memory JPEG frames and improves consecutive reads', async () => {
+    const driver = new OSDriver();
+    driver.getBinDir = () => path.join(root, 'resources', 'bin');
+    const monitor = driver.listDisplays().find(({ isPrimary }) => isPrimary);
+    const paths = [];
+    const watcher = fs.watch(os.tmpdir(), (_event, name) => {
+      if (name?.startsWith(`pilot_cap_${process.pid}_`)) paths.push(name);
+    });
+    const mean = (items) => items.reduce((sum, item) => sum + item, 0) / items.length;
+    const sample = async (read) => {
+      const times = [];
+      for (let index = 0; index < 10; index++) {
+        const start = performance.now();
+        await read();
+        times.push(performance.now() - start);
+      }
+      return mean(times);
+    };
+    try {
+      const warm = await driver.captureScreenClean([], false, monitor.index, false);
+      assert.equal(warm.zeroFlicker, true, 'Requires macOS 14+ and screen recording permission for the native driver');
+      const file = path.join(scratch, 'legacy-capture.jpg');
+      const legacyMs = await sample(async () => {
+        const result = await driver.runNative(['capture-clean', String(monitor.id), '1440', file, '0'], 5500);
+        assert.equal(JSON.parse(result).ok, true);
+        assert.ok((await fs.promises.readFile(file)).length > 0);
+        await fs.promises.unlink(file);
+      });
+      await wait(130);
+      const observed = new Set();
+      const memoryMs = await sample(async () => {
+        const frame = await driver.captureScreenClean([], false, monitor.index, false, true);
+        assert.equal(frame.zeroFlicker, true);
+        assert.match(frame.dataUrl, /^data:image\/jpeg;base64,\/9j\//);
+        observed.add(frame);
+      });
+      await wait(20);
+      assert.deepEqual(paths, []);
+      assert.ok(observed.size < 10 && observed.size >= 1);
+      const savedPercent = Math.round((1 - memoryMs / legacyMs) * 100);
+      console.log(JSON.stringify({ captureLegacyMeanMs: legacyMs, captureMemoryMeanMs: memoryMs, savedPercent, nativeFrames: observed.size }));
+      assert.ok(savedPercent >= 40, `Average improvement ${savedPercent}% < 40%`);
+    } finally {
+      watcher.close();
+      driver.destroy();
+    }
+  });
+}
 
 test('15. visual clicks reject hidden PetPilot overlays and malformed model grounding', async () => {
   const f = visualFixture();
@@ -1316,7 +1508,7 @@ test('15. desktop semantic press rejects stale refs and same-title window swaps'
   assert.equal((await action('press_element', ref)).outcome, 'blocked');
   assert.equal(f.calls.length, 0);
   snap = await action('inspect_tree');
-  await action('press_element', snap.text.match(/@u[0-9]+/)[0]);
+  await action('press_element', snap.text.match(/\[@u[0-9]+\]/)[0]);
   assert.deepEqual(f.calls, [['native-press', 'Test app', 'u1', 'Fixture 0', 'window-2']]);
 });
 
@@ -1340,6 +1532,14 @@ test('16. a moved desktop field can rebind within the same window and the final 
     }
   };
   const read = [['desktop_app_control', { action: 'inspect_tree', app: 'NativeFixture' }]];
+  const missing = orchestrate(browser, [
+    read, [['desktop_app_control', { action: 'set_element_value', app: 'NativeFixture', selector: 'Display title' }]],
+    '未写入。'
+  ], { dependencies: { osDriver } });
+  assert.equal((await missing.run()).messages.at(-1).toolCalls[1].status, 'error');
+  assert.equal(value, 'old');
+  assert.equal(attempts, 0);
+
   const change = () => { x = 110; return [['desktop_app_control', { action: 'set_element_value', app: 'NativeFixture', selector: '@u1', value: 'new' }]]; };
   const good = orchestrate(browser, [read, change, '已更新'], { dependencies: { osDriver } });
   assert.equal(status(await good.run()), 'completed');
@@ -1347,6 +1547,39 @@ test('16. a moved desktop field can rebind within the same window and the final 
   x = 50;
   const rollback = orchestrate(browser, [read, change, () => { value = 'old'; return '已更新'; }], { dependencies: { osDriver } });
   assert.equal(status(await rollback.run()), 'needs_verification');
+});
+
+test('16. a background native action verifies against the same window without taking focus', async ({ browser }) => {
+  for (const changedWindow of [false, true]) {
+    let windowId = 'native-background-1';
+    let pressed = 0;
+    const app = 'NativeFixture';
+    const osDriver = {
+      observeDesktopContext: async () => ({ trusted: true, appName: 'Foreground Editor', windowId: 'current-editor' }),
+      inspectBackgroundApp: async () => ({
+        windowId, windowTitle: pressed ? 'Fixture receipt BG-42' : 'Fixture',
+        elements: [{ ref: 'u1', app, role: 'Button', label: 'Show receipt', x: 10, y: 20, w: 60, h: 20 }]
+      }),
+      pressBackgroundElement: async (name, id, ref, label) => {
+        assert.deepEqual([name, id, ref, label], [app, windowId, 'u1', 'Show receipt']);
+        pressed++;
+        return true;
+      }
+    };
+    const run = orchestrate(browser, [
+      [['desktop_app_control', { action: 'inspect_tree', app }]],
+      [['desktop_app_control', { action: 'press_element', app, selector: '@u1' }]],
+      checks({ type: 'window_title', app, expected: 'BG-42' }),
+      () => {
+        assert.equal(run.session.checkpoint.checks[0].backgroundWindowId, 'native-background-1');
+        if (changedWindow) windowId = 'native-background-2';
+        return '回执 BG-42。';
+      }
+    ], { dependencies: { osDriver } });
+    const result = await run.run();
+    assert.equal(pressed, 1);
+    assert.equal(status(result), changedWindow ? 'needs_verification' : 'completed');
+  }
 });
 
 test('16. refresh and task resume cannot resubmit the same form through another action', async ({ browser, origin }) => {
@@ -1479,6 +1712,195 @@ test('16. a field-write request can select an exact native option in the same tu
   assert.equal(await currentContents(origin).executeJavaScript('document.querySelector("select").value'), 'weekly');
 });
 
+test('16. a browser batch uses one tool call with native readback and emits no submit event', async ({ browser, origin }) => {
+  const url = origin + '/batch-fields';
+  await browser.navigate(url);
+  const contents = currentContents(origin);
+  await contents.executeJavaScript('window.submits=0; window.edits=0; document.addEventListener("submit", (event) => { event.preventDefault(); window.submits++ }); document.addEventListener("change", () => window.edits++)');
+  const fields = [{ label: '频率', value: '每周' }, { label: '内部备注', value: '批量验收' }];
+  const run = orchestrate(browser, [
+    [['browser_fill_fields', { url, fields }]], '已填好并核对。'
+  ]);
+  const result = (await run.run()).messages.at(-1);
+  assert.equal(result.runStatus, 'completed', result.content);
+  assert.equal(result.toolCalls.length, 1);
+  assert.match(result.toolCalls[0].result, /已填写并读回 2 个字段/);
+  assert.deepEqual(await contents.executeJavaScript('[document.querySelector("select").value, document.querySelector("textarea").value, window.submits]'), ['weekly', '批量验收', 0]);
+  assert.equal((await browser.fillFields(url, fields, new AbortController().signal)).outcome, 'verified');
+  assert.equal(await contents.executeJavaScript('window.edits'), 2);
+});
+
+test('16. an explicit browser draft cannot submit by clicking, pressing Enter or filling and sending', async ({ browser, origin }) => {
+  const url = origin + '/durable-submit?case=draft-veto';
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'navigate', url }]],
+    [['browser_control', { action: 'fill_ref', label: '单据备注', text: '已填写的草稿' }]],
+    [['browser_control', { action: 'click_ref', label: '提交测试单' }]],
+    [['browser_control', { action: 'press_key', key: 'Enter' }]],
+    [['browser_control', { action: 'fill_ref', label: '单据备注', text: '最终草稿', pressEnter: true }]],
+    checks({ type: 'desktop_text', app: '内置受控浏览器', expected: '网页表单' }),
+    checks({ type: 'input_value', label: '单据备注', expected: '最终草稿' }),
+    '草稿已填写并核对。'
+  ]);
+  const result = (await run.run('computer_use', '只填草稿。把单据备注填成最终草稿，别提交。')).messages.at(-1);
+  assert.equal(result.runStatus, 'completed');
+  assert.equal(result.toolCalls.filter((call) => call.result?.includes('已拦截提交操作')).length, 2);
+  assert.ok(result.toolCalls.some((call) => call.result?.includes('按草稿要求取消了回车提交')));
+  assert.ok(result.toolCalls.some((call) => call.result?.includes('网页结果请使用 input_value')));
+  assert.deepEqual(await currentContents(url).executeJavaScript('[document.querySelector("input").value, window.submits]'),
+    ['最终草稿', 0]);
+});
+
+test('16. a malformed single-field tool call leaves the existing value intact', async ({ browser, origin }) => {
+  const url = origin + '/form';
+  await browser.navigate(url);
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'fill_ref', label: '报告名称' }]],
+    '缺少字段值。'
+  ]);
+  const result = (await run.run()).messages.at(-1);
+  assert.equal(result.toolCalls[0].status, 'error');
+  assert.match(result.toolCalls[0].result, /需要明确的字符串参数 text/);
+  assert.equal(await currentContents(origin).executeJavaScript('document.querySelector("input").value'), '十一月');
+});
+
+test('16. login gates pause without focusing the browser and resume the same tab after human login', async ({ browser, origin }) => {
+  const url = origin + '/takeover/login';
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'navigate', url }], ['browser_control', { action: 'click_ref', label: 'Finish login' }]],
+    [['browser_control', { action: 'snapshot' }]],
+    checks({ type: 'page_text', expected: 'Fixture account report 471' }),
+    '报表编号 471。'
+  ]);
+  const paused = await run.run('computer_use', '读取测试站点报表编号');
+  assert.equal(status(paused), 'awaiting_user');
+  assert.equal(paused.checkpoint.takeoverGate.kind, 'login');
+  const loginTab = paused.checkpoint.browserTabId;
+  const contents = currentContents(origin);
+  const target = BrowserWindow.fromWebContents(contents);
+  assert.equal(target.isFocused(), false);
+  assert.equal(await contents.executeJavaScript('sessionStorage.getItem("login-clicks")'), null);
+  void contents.executeJavaScript('document.querySelector("button").click(); void 0;').catch(() => {});
+  const deadline = Date.now() + 2100;
+  while (status(paused) !== 'completed' && Date.now() < deadline) await wait(25);
+  assert.equal(status(paused), 'completed');
+  assert.equal(browser.getActionTabId(), loginTab);
+  assert.match(paused.messages.at(-1).content, /471/);
+});
+
+test('16. a visible verification form stops a queued browser mutation before dispatch', async ({ browser, origin }) => {
+  const url = origin + '/takeover/challenge';
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'navigate', url }], ['browser_control', { action: 'click_ref', label: 'Verify' }]]
+  ]);
+  assert.equal(status(await run.run()), 'awaiting_user');
+  assert.equal(run.session.checkpoint.takeoverGate.kind, 'verification');
+  assert.equal(await currentContents(origin).executeJavaScript('window.verificationClicks'), 0);
+});
+
+test('16. research tabs are read without switching focus and reject a reloaded document', async ({ browser, origin }) => {
+  const privateTab = await browser.newTab(origin + '/takeover/report');
+  let visible;
+  try {
+    const anchor = await until(() => browser.researchTabAnchor(privateTab), 'Research page did not settle');
+    visible = await browser.newTab(origin + '/form');
+    assert.match((await browser.readResearchTab(anchor))?.text ?? '', /Fixture account report 471/);
+    assert.equal(browser.getActionTabId(), visible);
+    browser.switchTab(privateTab);
+    await browser.navigate(origin + '/takeover/report');
+    const reloaded = await until(() => browser.researchTabAnchor(privateTab), 'Reloaded research page did not settle');
+    assert.notEqual(reloaded.version, anchor.version);
+    assert.equal(await browser.readResearchTab(anchor), undefined);
+  } finally {
+    browser.closeTab(privateTab);
+    if (visible) browser.closeTab(visible);
+  }
+});
+
+test('16. remote browser previews stay in the owner profile and mask input controls', async ({ browser, origin }) => {
+  const id = await browser.newTab(origin + '/preview-redaction');
+  const profile = browser.getState().profile;
+  const viewport = await currentContents(origin).executeJavaScript('({ width: innerWidth, height: innerHeight })');
+  const image = await browser.captureRemotePage(id, profile);
+  assert.ok(image?.length > 0 && image.length <= 250000);
+  assert.equal(await browser.captureRemotePage(id, profile === 'work' ? 'test' : 'work'), undefined);
+  const picture = nativeImage.createFromBuffer(image);
+  const { width, height } = picture.getSize();
+  const pixel = (x, y) => (Math.floor(y * height / viewport.height) * width + Math.floor(x * width / viewport.width)) * 4;
+  const bytes = picture.toBitmap();
+  const privateSample = [...bytes.subarray(pixel(55, 50), pixel(55, 50) + 3)];
+  const publicSample = [...bytes.subarray(pixel(230, 50), pixel(230, 50) + 3)];
+  assert.ok(privateSample.every((value) => value < 70));
+  assert.ok(publicSample.every((value) => value > 190));
+  browser.closeTab(id);
+});
+
+test('16. a browser batch preflights all fields and stops on changed controls', async ({ browser, origin }) => {
+  const url = origin + '/batch-fields';
+  await browser.navigate(url);
+  const contents = currentContents(url);
+  const edit = { label: '内部备注', value: '尚未写入' };
+  const blocked = await browser.fillFields(url, [edit, { label: '频率', value: '不存在' }], new AbortController().signal);
+  assert.equal(blocked.outcome, 'blocked');
+  assert.equal(await contents.executeJavaScript('document.querySelector("textarea").value'), '');
+  await contents.executeJavaScript('document.querySelector("select").addEventListener("change", () => { document.querySelector("textarea").disabled = true })');
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'fill_fields', url, fields: [{ label: '频率', value: '每周' }, edit] }]],
+    '后续字段不可填写。'
+  ]);
+  const result = (await run.run()).messages.at(-1);
+  assert.equal(result.runStatus, 'needs_verification');
+  assert.match(result.toolCalls[0].result, /后续字段待处理/);
+  assert.deepEqual(await contents.executeJavaScript('[document.querySelector("select").value, document.querySelector("textarea").value]'), ['weekly', '']);
+});
+
+test('16. an approved sensitive browser batch loses its authorization on same-URL reload', async ({ browser, origin }) => {
+  const url = origin + '/batch-fields';
+  await browser.navigate(url);
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'fill_fields', url, fields: [
+      { label: '频率', value: '每周' }, { label: '内部备注', value: '确认支付测试' }
+    ] }]], '等待核对。'
+  ], { ai: { requireApprovalForSensitive: true } });
+  const pending = run.run();
+  const approval = await until(() => run.phases.at(-1)?.pendingApproval, 'Missing approval');
+  await browser.navigate(url);
+  run.orchestrator.resolveApproval(approval.id, true);
+  const result = (await pending).messages.at(-1);
+  assert.equal(result.runStatus, 'needs_verification');
+  assert.match(result.toolCalls[0].result, /批准后目标页面/);
+  assert.equal(await currentContents(url).executeJavaScript('document.querySelector("select").value'), 'daily');
+});
+
+test('16. autonomous local page health checks distinguish failures and the fixed reloaded page', async ({ browser, origin }) => {
+  const url = origin + '/health-check';
+  fs.writeFileSync(healthFixture, 'broken');
+  await browser.navigate(url);
+  const failed = orchestrate(browser, [
+    [['browser_diagnostics', { url }]],
+    (messages) => {
+      const diagnostic = JSON.parse(messages.at(-1).content);
+      assert.equal(diagnostic.status, 503);
+      assert.equal(diagnostic.errors[0].kind, 'ReferenceError');
+      assert.doesNotMatch(messages.at(-1).content, /private-fixture-value/);
+      return checks({ type: 'browser_health', url });
+    }, '页面需要修复。'
+  ]);
+  assert.equal(status(await failed.run()), 'needs_verification');
+  const fixed = orchestrate(browser, [
+    write(path.basename(healthFixture), 'fixed'),
+    [['browser_control', { action: 'navigate', url }]],
+    [['browser_diagnostics', { url }]],
+    (messages) => {
+      assert.equal(JSON.parse(messages.at(-1).content).errorCount, 0);
+      return checks({ type: 'browser_health', url });
+    }, '已核验修复页面。'
+  ]);
+  assert.equal(status(await fixed.run()), 'completed');
+  await browser.newTab(origin + '/form');
+  assert.equal(browser.readPageDiagnostics(url), undefined);
+});
+
 test('16. ambiguous labels and a missing web key emit no input', async ({ browser, origin }) => {
   const url = origin + '/durable-submit?case=ambiguous';
   await browser.navigate(url);
@@ -1500,8 +1922,12 @@ test('16. ambiguous labels and a missing web key emit no input', async ({ browse
 });
 
 test('16. a batch can refresh a second HTML control only on the same tab', async ({ browser, origin }) => {
-  const url = origin + '/batch-fields';
-  const initial = await browser.navigate(url);
+  const url = origin + '/batch-fields?case=ref-rebind';
+  await browser.navigate(url);
+  const initial = await until(async () => {
+    const snap = await browser.snapshot();
+    return snap.elementsText.includes('频率') ? snap : undefined;
+  }, 'The batch controls did not become visible');
   const run = orchestrate(browser, [
     [
       ['browser_control', { action: 'select_ref', ref: findRef(initial, '频率'), option: '每周', receipt: {} }],
@@ -1518,14 +1944,17 @@ test('16. a batch can refresh a second HTML control only on the same tab', async
   const old = findRef(await browser.snapshot(), '内部备注');
   const source = browser.captureRefAnchors();
   const another = await browser.newTab(url);
-  await browser.snapshot();
-  assert.equal(browser.rebindRef(old, source), undefined);
-  assert.notEqual(anchors.tab, another);
-  browser.closeTab(another);
+  try {
+    await browser.snapshot();
+    assert.equal(browser.rebindRef(old, source), undefined);
+    assert.notEqual(anchors.tab, another);
+  } finally {
+    browser.closeTab(another);
+  }
 });
 
 test('16. field values and option labels are verified independently of visible receipts', async ({ browser, origin }) => {
-  const url = origin + '/batch-fields';
+  const url = origin + '/batch-fields?case=field-proof';
   const update = [
     ['browser_control', { action: 'select_ref', label: '频率', option: '每周' }],
     ['browser_control', { action: 'fill_ref', label: '内部备注', text: '仅测试续接' }]
@@ -1688,6 +2117,7 @@ test('16. a receipt already visible before dispatch cannot pass even when regist
   assert.equal(status(await run.run('computer_use', '提交表单一次并告诉我回执编号。')), 'needs_verification');
 });
 
+const healthFixture = path.join(scratch, 'local-health-fixture.txt');
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html; charset=utf-8');
   if (request.url === '/evidence-table') {
@@ -1710,8 +2140,14 @@ const server = createServer((request, response) => {
     response.end(`<form><button>提交表单</button></form><div id="receipt"><p>${initial}</p></div><script>window.submitCount=0; document.querySelector('form').onsubmit=e=>{e.preventDefault();window.submitCount++;document.querySelector('#receipt').innerHTML=${JSON.stringify(final)};};</script>`);
     return;
   }
-  if (request.url === '/batch-fields') {
+  if (request.url?.split('?')[0] === '/batch-fields') {
     response.end('<select aria-label="频率"><option value="daily">每天</option><option value="weekly">每周</option></select><textarea aria-label="内部备注"></textarea>');
+    return;
+  }
+  if (request.url === '/health-check') {
+    const broken = fs.readFileSync(healthFixture, 'utf8') === 'broken';
+    response.statusCode = broken ? 503 : 200;
+    response.end(broken ? '<p>页面异常</p><script>throw new ReferenceError("private-fixture-value")</script>' : '<p>页面已恢复</p>');
     return;
   }
   if (request.url?.startsWith('/durable-submit')) {
@@ -1746,6 +2182,22 @@ const server = createServer((request, response) => {
       <script>window.changes=0;window.hovers=0;window.choiceEvents=[0,0];
       dest.onchange=()=>changes++;details.onmouseover=()=>hovers++; outside.onclick=()=>choiceEvents[0]++;
       inside.onclick=()=>choiceEvents[1]++; combo.onclick=()=>{combo.setAttribute('aria-expanded','true');owned.hidden=false;};</script>`);
+    return;
+  }
+  if (request.url === '/takeover/login') {
+    response.end('<title>Sign in</title><h1>Sign in</h1><input type="password" aria-label="Password"><button onclick="sessionStorage.setItem(\'login-clicks\',\'1\');location.href=\'/takeover/report\'">Finish login</button>');
+    return;
+  }
+  if (request.url === '/takeover/report') {
+    response.end('<title>Report</title><p>Fixture account report 471</p>');
+    return;
+  }
+  if (request.url === '/takeover/challenge') {
+    response.end('<title>Security check</title><input autocomplete="one-time-code"><button onclick="window.verificationClicks++">Verify</button><script>window.verificationClicks=0;</script>');
+    return;
+  }
+  if (request.url === '/preview-redaction') {
+    response.end('<body style="margin:0;background:white"><input value="fixture-secret-value" style="position:absolute;left:32px;top:30px;width:125px;height:40px"><p style="margin-left:250px">Public fixture status</p></body>');
     return;
   }
   if (request.url === '/submit') {

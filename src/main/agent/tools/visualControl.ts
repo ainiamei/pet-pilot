@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { CapturedScreen, MouseClickMode, ObservedDesktopContext } from '../../drivers/osDriver';
+import type { CapturedScreen, MouseClickMode, ObservedDesktopContext, UIElementNode } from '../../drivers/osDriver';
 import type { SoMAnnotatedResult } from '../../drivers/somAnnotator';
 import type { ToolExecutionContext, ToolExecutionOutput } from './builtinTools';
+import { desktopAuthGate, TakeoverRequired } from '../takeoverDetector';
 
 interface Point { x: number; y: number }
 type Bounds = CapturedScreen['displayBounds'];
@@ -13,6 +14,7 @@ interface VisualObservation {
   shot: CapturedScreen;
   front: ObservedDesktopContext;
   som: SoMAnnotatedResult;
+  elements: UIElementNode[];
 }
 
 export interface VisualActionState {
@@ -31,6 +33,22 @@ export function sameDesktopWindow(before: ObservedDesktopContext, after: Observe
 function sameFocus(before: ObservedDesktopContext, after: ObservedDesktopContext): boolean {
   if (before.focusedId || after.focusedId) return Boolean(before.focusedId && before.focusedId === after.focusedId);
   return Boolean(before.focusedRole && before.focusedRole === after.focusedRole && before.focusedLabel === after.focusedLabel);
+}
+
+function sameLabel(a: string | undefined, b: string | undefined): boolean {
+  return Boolean(a?.trim() && b?.trim() && a.trim().normalize('NFKC').toLowerCase() === b.trim().normalize('NFKC').toLowerCase());
+}
+
+function near(target: Point, x: unknown, y: unknown, tolerance = 6): boolean {
+  return typeof x === 'number' && typeof y === 'number' && Math.hypot(x - target.x, y - target.y) <= tolerance;
+}
+
+function boundedInt(input: unknown, fallback: number, minimum: number, maximum: number): number {
+  if (input === undefined) return fallback;
+  if (typeof input !== 'number' || !Number.isInteger(input) || input < minimum || input > maximum) {
+    throw new VisualBlocked(`参数必须是 ${minimum} 到 ${maximum} 的整数。`);
+  }
+  return input;
 }
 
 function point(x: unknown, y: unknown, bounds: Bounds, space?: unknown): Point {
@@ -81,25 +99,37 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
   const display = displays.find((d) => d.index === index);
   if (!display) return { outcome: 'blocked', text: '找不到指定显示器，请调用 list_displays。' };
 
-  async function observe(displayIndex: number, baseline?: CapturedScreen, highRes = false) {
+  async function addMarks(observation: VisualObservation) {
+    const { shot, elements } = observation;
+    observation.som = await ctx.somAnnotator.annotate(shot.dataUrl, shot.displayBounds, elements, shot.ocrBlocks ?? [])
+      .catch(() => ({ annotatedDataUrl: shot.dataUrl, marks: [], marksLegend: '' }));
+    signal.throwIfAborted();
+  }
+
+  async function observe(displayIndex: number, baseline?: CapturedScreen, highRes = false, annotate = true) {
     signal.throwIfAborted();
     const before = await driver.observeDesktopContext();
     const settled = baseline ? await driver.captureAfterUiSettle(baseline.dataUrl, windows, displayIndex, true, { signal }) : undefined;
-    const shot = settled?.shot ?? await driver.captureScreenClean(windows, highRes, displayIndex, true);
+    const shot = settled?.shot ?? await driver.captureScreenClean(windows, highRes, displayIndex, true, passive);
     const after = await driver.observeDesktopContext();
     const front = sameDesktopWindow(before, after) ? after : { trusted: false, isSelf: after.isSelf };
     const tree = front.trusted ? await driver.inspectAppSemanticTree('auto') : { elements: [] };
-    const som = await ctx.somAnnotator.annotate(shot.dataUrl, shot.displayBounds, tree.elements, shot.ocrBlocks ?? [])
-      .catch(() => ({ annotatedDataUrl: shot.dataUrl, marks: [], marksLegend: '' }));
+    const gate = desktopAuthGate([front.windowTitle ?? '', ...tree.elements.map((element) => element.label || element.value),
+      ...(shot.ocrBlocks ?? []).map((block) => block.text)], front.appName);
+    if (gate) throw new TakeoverRequired(gate);
+    const observation: VisualObservation = {
+      id: randomUUID(), index: displayIndex, shot, front, elements: tree.elements,
+      som: { annotatedDataUrl: shot.dataUrl, marks: [], marksLegend: '' }
+    };
+    if (annotate) await addMarks(observation);
     signal.throwIfAborted();
-    const observation: VisualObservation = { id: randomUUID(), index: displayIndex, shot, front, som };
     state.observation = observation;
     const diffPercent = settled && baseline && sameDisplay(baseline, shot) ? settled.diffPercent : undefined;
     return { observation, diffPercent };
   }
 
   function reply(observation: VisualObservation, label: string, outcome: 'observed' | 'dispatched' | 'unchanged',
-    target?: Point, extra = ''): ToolExecutionOutput {
+    target?: Point, extra = '') {
     const { id, shot, som } = observation;
     const bounds = shot.displayBounds;
     const rx = target && target.x - bounds.x;
@@ -143,14 +173,20 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
 
   async function verifyPoints(observation: VisualObservation, targets: Point[]) {
     await verifyWindow(observation);
-    const current = await driver.captureScreenClean(windows, false, observation.index, false);
+    const current = await driver.captureScreenClean(windows, false, observation.index, false, false);
     if (!sameDisplay(observation.shot, current)) throw new VisualBlocked('显示器布局已变化，请重新截图。');
-    if (targets.some((target) => regionDiff(observation.shot, current, target) > 4)) {
-      throw new VisualBlocked('目标附近画面已变化，请重新截图定位。');
-    }
     for (const target of targets) {
       const hit = await driver.inspectElementAtPoint(target.x, target.y);
       if (hit.isSelf) throw new VisualBlocked('PetPilot 窗口遮挡了目标。请移开窗口后重新截图。');
+      const anchors = observation.elements.filter((element) => element.label && element.source !== 'ocr' &&
+        near(target, element.x, element.y));
+      const anchor = anchors.length === 1 ? anchors[0] : undefined;
+      const stable = anchor && hit.ok && hit.trusted && hit.role === anchor.role && sameLabel(hit.label, anchor.label) &&
+        near(anchor, hit.x, hit.y);
+      const diff = regionDiff(observation.shot, current, target);
+      if ((anchor && hit.ok && hit.trusted && !stable) || diff > (stable ? 22 : 4)) {
+        throw new VisualBlocked('目标附近画面已变化，请重新截图定位。');
+      }
     }
     await verifyWindow(observation);
     return current;
@@ -189,6 +225,25 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
       return { target: point(mark.x, mark.y, observation.shot.displayBounds), label: mark.label };
     }
     return { target: point(input.x, input.y, observation.shot.displayBounds, input.coordSpace), label: '' };
+  }
+
+  async function locateVisibleLabel(observation: VisualObservation, label: string, within?: Point) {
+    const bounds = observation.shot.displayBounds;
+    const inScope = (target: Point) => target.x >= bounds.x && target.x < bounds.x + bounds.width &&
+      target.y >= bounds.y && target.y < bounds.y + bounds.height &&
+      (!within || (Math.abs(target.x - within.x) <= 440 && Math.abs(target.y - within.y) <= 320));
+    const candidates = observation.elements.filter((item) => sameLabel(item.label, label) && inScope(item));
+    const visible = [];
+    for (const candidate of candidates) {
+      const hit = await driver.inspectElementAtPoint(candidate.x, candidate.y);
+      if (hit.trusted && hit.ok && !hit.isSelf && hit.role === candidate.role && sameLabel(hit.label, candidate.label) &&
+          near(candidate, hit.x, hit.y)) visible.push(candidate);
+    }
+    if (visible.length === 1) return point(visible[0].x, visible[0].y, bounds);
+    if (visible.length > 1) throw new VisualBlocked(`发现多个「${label}」，请缩小范围。`);
+    const blocks = observation.shot.ocrBlocks?.filter((block) => sameLabel(block.text, label) && inScope(block)) ?? [];
+    if (blocks.length === 1) return point(blocks[0].x, blocks[0].y, bounds);
+    if (blocks.length > 1) throw new VisualBlocked(`发现多个「${label}」，请缩小范围。`);
   }
 
   async function keyboard(input: Record<string, unknown>, kind: string, observation: VisualObservation, focus?: ObservedDesktopContext) {
@@ -230,7 +285,7 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
     if (action === 'smart_click') {
       const target = String(args.target || '').trim();
       if (!target) throw new VisualBlocked('请描述要寻找的控件。');
-      observation = (await observe(display.index)).observation;
+      observation = (await observe(display.index, undefined, true)).observation;
       await verifyWindow(observation);
       const matches = observation.som.marks.filter((m) => m.label.trim().toLowerCase() === target.toLowerCase());
       if (matches.length > 1) {
@@ -241,8 +296,18 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
       } else {
         const loc = await ctx.modelRouter.locateTargetOnScreen(ctx.aiConfig, observation.som.annotatedDataUrl, target, signal, true);
         if (!loc.found) return { ...reply(observation, `未找到「${target}」。`, 'observed'), outcome: 'blocked' };
-        at = loc.markId !== undefined ? targetPoint({ markId: loc.markId }, observation, true).target :
-          point(loc.u, loc.v, observation.shot.displayBounds, 'normalized_1000');
+        if (loc.markId !== undefined) {
+          at = targetPoint({ markId: loc.markId }, observation, true).target;
+        } else {
+          const coarse = point(loc.u, loc.v, observation.shot.displayBounds, 'normalized_1000');
+          await verifyWindow(observation);
+          const crop = driver.cropScreen(observation.shot, coarse.x, coarse.y, 380, 280);
+          const precise = await ctx.modelRouter.locateTargetOnScreen(ctx.aiConfig, crop.dataUrl, target, signal, false);
+          if (!precise.found || precise.needsZoom || (precise.confidence !== undefined && precise.confidence < 0.82)) {
+            throw new VisualBlocked(`局部画面无法确认「${target}」的位置。请重新观察界面。`);
+          }
+          at = point(precise.u, precise.v, crop.regionLogical, 'normalized_1000');
+        }
       }
       ({ key: clickKey, before } = await click(observation, at, 'left', target, String(args.modifiers || '')));
       label = `已点击「${target}」。`;
@@ -270,6 +335,76 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
         const mode = action === 'click_mark' && Object.values(clickModes).includes(button) ? button : clickModes[action] ?? 'left';
         ({ key: clickKey, before } = await click(observation, at, mode, mark.label, String(args.modifiers || '')));
         label = `已${mode === 'left' ? '点击' : '发出鼠标操作'}${mark.label ? `「${mark.label}」` : ` (${at.x}, ${at.y})`}。`;
+      } else if (action === 'hover_and_click') {
+        const subTarget = typeof args.subTarget === 'string' ? args.subTarget.trim() : '';
+        const holdMs = boundedInt(args.hoverWaitMs, 280, 80, 1200);
+        const start = targetPoint({ markId: args.hoverMarkId, x: args.hoverX, y: args.hoverY, coordSpace: args.coordSpace }, observation).target;
+        const offset = !subTarget && typeof args.offsetX === 'number' && typeof args.offsetY === 'number'
+          ? point(start.x + args.offsetX, start.y + args.offsetY, bounds) : undefined;
+        if (!subTarget && (!offset || !near(start, offset.x, offset.y, 440))) {
+          throw new VisualBlocked('请指定子菜单的精确标签或邻近偏移。');
+        }
+        await verifyPoints(observation, [start]);
+        await driver.moveMouse(start.x, start.y);
+        await delay(holdMs, undefined, { signal });
+        await verifyWindow(observation);
+        const opened = (await observe(display.index)).observation;
+        if (!sameDisplay(observation.shot, opened.shot)) throw new VisualBlocked('菜单打开期间显示器布局已变化。');
+        at = subTarget ? await locateVisibleLabel(opened, subTarget, start) : offset;
+        if (!at || regionDiff(observation.shot, opened.shot, at) <= 4) {
+          throw new VisualBlocked('悬停后未观察到新增的目标子菜单项。');
+        }
+        const hit = await driver.inspectElementAtPoint(at.x, at.y);
+        if (!subTarget && (!hit.ok || !hit.trusted || hit.isSelf || !/menu.?item|button/i.test(hit.role ?? ''))) {
+          throw new VisualBlocked('相对位置未命中可核验的菜单项，请使用精确标签。');
+        }
+        observation = opened;
+        ({ key: clickKey, before } = await click(observation, at, 'left', subTarget || hit.label || '', ''));
+        label = subTarget ? `已点击展开的菜单项「${subTarget}」。` : '已点击展开的菜单项。';
+      } else if (action === 'drag_path') {
+        const points = Array.isArray(args.points) ? args.points : [];
+        if (points.length < 2 || points.length > 8 || points.some((item) => !item || typeof item !== 'object')) {
+          throw new VisualBlocked('拖拽路径须包含 2 至 8 个坐标点。');
+        }
+        const path = points.map(({ x, y }) => point(x, y, bounds, args.coordSpace));
+        const duration = boundedInt(args.durationMs, 400, 80, 1600);
+        const modifiers = typeof args.modifiers === 'string' ? args.modifiers.toLowerCase().trim() : '';
+        if (modifiers && !/^(?:cmd|shift|alt|ctrl)(?:\+(?:cmd|shift|alt|ctrl))*$/.test(modifiers)) {
+          throw new VisualBlocked('请使用有效的拖拽修饰键。');
+        }
+        before = await verifyPoints(observation, path);
+        for (const endpoint of [path[0], path.at(-1)!]) await authorize({ action: 'drag_path', ...endpoint });
+        await verifyPoints(observation, path);
+        await driver.dragPath(path, duration, modifiers);
+        at = path.at(-1);
+        label = `已沿 ${path.length} 个点发出拖拽。`;
+      } else if (action === 'scroll_until_visible') {
+        const targetText = typeof args.targetText === 'string' ? args.targetText.trim() : '';
+        if (!targetText || !['down', 'up'].includes(String(args.direction))) throw new VisualBlocked('请提供目标文字和滚动方向。');
+        const limit = boundedInt(args.maxScrolls, 8, 1, 16);
+        const start = targetPoint(args.x === undefined && args.y === undefined && args.markId === undefined
+          ? await driver.getMousePosition() : args, observation).target;
+        let count = 0;
+        let found = await locateVisibleLabel(observation, targetText);
+        while (!found && count < limit) {
+          await verifyPoints(observation, [start]);
+          const previous = observation;
+          await driver.scroll(start.x, start.y, args.direction === 'down' ? -7 : 7);
+          await delay(180, undefined, { signal });
+          observation = (await observe(display.index, undefined, false, false)).observation;
+          if (!sameDesktopWindow(previous.front, observation.front) || !sameDisplay(previous.shot, observation.shot)) {
+            throw new VisualBlocked('滚动时目标窗口已切换。');
+          }
+          count++;
+          found = await locateVisibleLabel(observation, targetText);
+          if (driver.computeVisualDiffPercent(previous.shot.dataUrl, observation.shot.dataUrl) < 0.1) break;
+        }
+        if (count) await addMarks(observation);
+        const markId = found && observation.som.marks.find((mark) => sameLabel(mark.label, targetText) && near(found, mark.x, mark.y))?.id;
+        const result = reply(observation, found ? `已滚动 ${count} 次，找到「${targetText}」${markId ? `，锚点 #${markId}` : ''}。`
+          : `已滚动 ${count} 次，未找到「${targetText}」。`, 'observed', found,
+        found ? `目标逻辑坐标 (${found.x}, ${found.y})。` : '');
+        return { ...result, ...(!found ? { outcome: 'blocked' as const } : {}), data: { ...result.data, found, markId, count } };
       } else if (action === 'hover_xy' || action === 'drag_xy' || action === 'scroll_wheel') {
         const input = action === 'scroll_wheel' && args.x === undefined && args.y === undefined
           ? await driver.getMousePosition() : args;
@@ -328,6 +463,7 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
       after = await observe(display.index, before);
     } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof TakeoverRequired) throw error;
       state.observation = undefined;
       return { text: `${label} 动作后画面未确认，请重新截图再判断结果。`, data: { visualOutcome: 'unknown', completed } };
     }
@@ -335,9 +471,15 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
       sameDesktopWindow(observation.front, after.observation.front) &&
       (!at || regionDiff(observation.shot, after.observation.shot, at) <= 4);
     if (clickKey) state.unchangedClick = unchanged ? { key: clickKey, observation: after.observation } : undefined;
+    const modal = after.observation.front.appName === observation.front.appName && after.observation.front.modalRole &&
+      (after.observation.front.modalRole !== observation.front.modalRole || after.observation.front.windowId !== observation.front.windowId);
+    const closeButtons = modal && after.observation.elements.filter((item) => /button/i.test(item.role) &&
+      /^(cancel|close|dismiss|取消|关闭|稍后|返回)$/i.test(item.label.trim())).slice(0, 5)
+      .map(({ ref, label }) => ({ ref, label }));
+    const hint = modal ? `[UI_MODAL_DETECTED] ${JSON.stringify({ role: after.observation.front.modalRole, closeButtons })}。先核对弹窗是否符合任务。`
+      : unchanged ? '未观察到明显画面反馈。请检查焦点、回执或改用语义定位。' : '请核对界面回执或其他验收证据。';
     return describeForTextModel(reply(after.observation, label, unchanged ? 'unchanged' : 'dispatched',
-      sameDisplay(observation.shot, after.observation.shot) ? at : undefined,
-      unchanged ? '未观察到明显画面反馈。请检查焦点、回执或改用语义定位。' : '请核对界面回执或其他验收证据。'), label);
+      sameDisplay(observation.shot, after.observation.shot) ? at : undefined, hint), label);
   } catch (error) {
     signal.throwIfAborted();
     if (!(error instanceof VisualBlocked)) throw error;

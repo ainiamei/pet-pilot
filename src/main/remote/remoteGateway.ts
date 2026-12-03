@@ -3,6 +3,11 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { AgentSession, ApprovalRequest, RemoteChannelSettings, RemoteProvider } from '../../shared/types';
 import type { RemoteTaskOwner } from '../agent/durableTasks';
+import { scrubOutbound } from './scrubOutbound';
+
+export const REMOTE_AUDIO_LIMIT = 6_000_000;
+export type RemoteCommand = 'status' | 'continue' | 'list' | 'stop' | 'screen' | 'parallel';
+type RemoteCommandResult = string | { text?: string; image?: Buffer };
 
 export interface IncomingRemote {
   id: string;
@@ -11,6 +16,7 @@ export interface IncomingRemote {
   direct: boolean;
   at?: number;
   text?: string;
+  audio?: () => Promise<Buffer>;
   decision?: string;
 }
 
@@ -36,6 +42,7 @@ export class RemoteGateway {
   private waiting: Queued[] = [];
   private active?: { job: Queued; sessionId?: string };
   private pending = new Map<string, Pending>();
+  private lastImage = new WeakMap<Queued, number>();
   private timer?: ReturnType<typeof setInterval>;
 
   constructor(private deps: {
@@ -45,7 +52,8 @@ export class RemoteGateway {
     resolve: (id: string, approved: boolean) => void;
     onDeliveryError?: (provider: RemoteProvider) => void;
     persist?: (owner: RemoteTaskOwner, input: { id: string; text: string; research: boolean; profile: RemoteChannelSettings['profile'] }) => void;
-    command?: (owner: RemoteTaskOwner, command: 'status' | 'continue') => string;
+    command?: (owner: RemoteTaskOwner, command: RemoteCommand, goal?: string) => RemoteCommandResult | Promise<RemoteCommandResult>;
+    transcribe?: (bytes: Buffer) => Promise<string>;
   }) {}
 
   start() {
@@ -95,25 +103,61 @@ export class RemoteGateway {
     const event = key + ':' + input.id;
     if (this.seen.has(event)) return '已接收。';
     if (this.seen.size >= 640) return '请求过多，请稍后重试。';
+    const owner = { provider: key, recipient: input.recipient, operator: input.operator, profile: stage.settings.profile };
+    if (input.audio && this.deps.transcribe) {
+      this.seen.set(event, now);
+      void this.receiveAudio(stage, owner, input.id, input.audio);
+      return '正在识别语音。';
+    }
     const prompt = input.text?.trim();
     if (!prompt || prompt.length > 6000) return '请输入 1–6,000 字的任务。';
-    const research = /^\/(?:research|研究)\s+/i.test(prompt);
-    const text = research ? prompt.replace(/^\S+\s+/, '') : prompt;
+    this.seen.set(event, now);
     if (/^\/start(?:\s|$)/i.test(prompt)) {
-      this.notify(stage, 'PetPilot 已连接。发送一条任务，或用 /research 问题 开始深度研究。');
+      this.notify(stage, 'PetPilot 已连接。可以发送文字或语音任务。/list 查看任务，/stop 停止，/screen 查看任务页面，/parallel 目标 启动并行任务。');
       return '已连接。';
     }
-    const owner = { provider: key, recipient: input.recipient, operator: input.operator, profile: stage.settings.profile };
-    const command = /^\/(status|continue)$/i.exec(prompt)?.[1].toLowerCase();
-    if ((command === 'status' || command === 'continue') && this.deps.command) {
-      try { this.notify(stage, this.deps.command(owner, command)); }
-      catch { this.notify(stage, '当前任务状态已改变。请重新查看任务进度。'); }
+    const match = /^\/(status|continue|resume|list|stop|cancel|screen|parallel)(?:\s+([\s\S]+))?$/i.exec(prompt);
+    if (match && this.deps.command) {
+      const name = match[1].toLowerCase();
+      const command = (name === 'cancel' ? 'stop' : name === 'resume' ? 'continue' : name) as RemoteCommand;
+      void this.runCommand(stage, owner, command, match[2]?.trim());
       return '已处理。';
     }
+    return this.enqueue(stage, owner, input.id, prompt);
+  }
+
+  private async runCommand(stage: RemoteConnection, owner: RemoteTaskOwner, command: RemoteCommand, goal?: string) {
+    try {
+      const result = await this.deps.command!(owner, command, goal);
+      if (this.connections.get(owner.provider) !== stage) return;
+      if (typeof result === 'string') this.notify(stage, result);
+      else {
+        if (result.text) this.notify(stage, result.text);
+        if (result.image?.length && result.image.length <= 250_000) {
+          await stage.transport.sendFile(owner.recipient, '任务页面.jpg', result.image);
+        }
+      }
+    } catch { this.notify(stage, '当前指令执行失败。请重新查看任务进度。'); }
+  }
+
+  private async receiveAudio(stage: RemoteConnection, owner: RemoteTaskOwner, id: string, download: () => Promise<Buffer>) {
+    try {
+      const bytes = await download();
+      if (!bytes.length || bytes.length > REMOTE_AUDIO_LIMIT || this.connections.get(owner.provider) !== stage) return;
+      const prompt = (await this.deps.transcribe!(bytes)).trim();
+      if (this.connections.get(owner.provider) !== stage) return;
+      if (!prompt || prompt.length > 6000) throw new Error();
+      await stage.transport.sendText(owner.recipient, scrubOutbound(`已识别指令：${prompt}`.slice(0, 2500)));
+      if (this.connections.get(owner.provider) === stage) this.enqueue(stage, owner, id, prompt);
+    } catch { this.notify(stage, '语音识别失败。请重试或发送文字。'); }
+  }
+
+  private enqueue(stage: RemoteConnection, owner: RemoteTaskOwner, id: string, prompt: string): string {
+    const research = /^\/(?:research|研究)\s+/i.test(prompt);
+    const text = research ? prompt.replace(/^\S+\s+/, '') : prompt;
     if (this.deps.persist) {
       try {
-        this.deps.persist(owner, { id: input.id, text, research, profile: stage.settings.profile });
-        this.seen.set(event, now);
+        this.deps.persist(owner, { id, text, research, profile: stage.settings.profile });
         this.notify(stage, '任务已保存并加入队列。发送 /status 查看进度。');
         return '已接收。';
       } catch (error) {
@@ -125,8 +169,7 @@ export class RemoteGateway {
       this.notify(stage, '任务队列已满，请稍后重新发送。');
       return '任务队列已满。';
     }
-    this.seen.set(event, now);
-    this.waiting.push({ stage, text, research, at: now });
+    this.waiting.push({ stage, text, research, at: Date.now() });
     this.notify(stage, this.active || !this.deps.available() ? '任务已加入队列。' : '已收到任务。');
     this.drain();
     return '已接收。';
@@ -146,19 +189,41 @@ export class RemoteGateway {
       if (this.deps.stillPending(approval.id)) this.deps.resolve(approval.id, false);
     }, 10 * 60_000);
     this.pending.set(token, { approval, job: active.job, expires });
-    void stage.transport.sendApproval(stage.settings.recipient, approval, 'yes:' + token, 'no:' + token)
+    void stage.transport.sendApproval(stage.settings.recipient, { ...approval,
+      title: scrubOutbound(approval.title), detail: scrubOutbound(approval.detail) }, 'yes:' + token, 'no:' + token)
       .catch(() => this.deps.onDeliveryError?.(stage.settings.provider));
   }
 
   async sendMorningBrief(text: string) {
     await Promise.all([...this.connections.values()].filter(({ settings }) => settings.brief).map(async (stage) => {
-      try { await stage.transport.sendText(stage.settings.recipient, text); }
+      try { await stage.transport.sendText(stage.settings.recipient, scrubOutbound(text)); }
       catch { this.deps.onDeliveryError?.(stage.settings.provider); }
     }));
   }
 
   private notify(stage: RemoteConnection, message: string) {
-    void stage.transport.sendText(stage.settings.recipient, message).catch(() => this.deps.onDeliveryError?.(stage.settings.provider));
+    if (this.connections.get(stage.settings.provider) !== stage) return;
+    void stage.transport.sendText(stage.settings.recipient, scrubOutbound(message)).catch(() => this.deps.onDeliveryError?.(stage.settings.provider));
+  }
+
+  notifyOwner(owner: RemoteTaskOwner, message: string) {
+    const stage = this.connections.get(owner.provider);
+    if (stage && this.hasOwner(owner)) this.notify(stage, message);
+  }
+
+  async progressPreview(sessionId: string, capture: (profile: RemoteChannelSettings['profile']) => Promise<Buffer | undefined>) {
+    const active = this.active;
+    if (!active || active.sessionId !== sessionId) return;
+    const { job } = active;
+    const { stage } = job;
+    if (!stage.settings.progressScreens || this.connections.get(stage.settings.provider) !== stage ||
+        Date.now() - (this.lastImage.get(job) ?? 0) < 40_000) return;
+    this.lastImage.set(job, Date.now());
+    try {
+      const image = await capture(stage.settings.profile);
+      if (!image?.length || image.length > 250_000 || this.active !== active || this.connections.get(stage.settings.provider) !== stage) return;
+      await stage.transport.sendFile(stage.settings.recipient, '任务进度.jpg', image);
+    } catch { this.deps.onDeliveryError?.(stage.settings.provider); }
   }
 
   hasOwner(owner: RemoteTaskOwner): boolean {
@@ -214,8 +279,8 @@ export class RemoteGateway {
     const reply = [...session.messages].reverse().find((message) => message.role === 'assistant');
     if (!reply) return;
     const status = reply.runStatus === 'completed' ? '任务已核验完成' :
-      reply.runStatus === 'answered' ? '收到答复' : '任务待核对或继续';
-    await transport.sendText(settings.recipient, `${status}\n\n${reply.content.slice(0, 2600)}`);
+      reply.runStatus === 'answered' ? '收到答复' : reply.runStatus === 'awaiting_user' ? '请到 PetPilot 窗口接管。处理后可在工作台继续，或发送 /resume。' : '任务待核对或继续';
+    await transport.sendText(settings.recipient, scrubOutbound(`${status}\n\n${reply.content.slice(0, 2600)}`));
     if (reply.runStatus !== 'completed' && reply.runStatus !== 'partially_completed') return;
     const root = await fs.realpath(session.workspaceDir);
     const priorFiles = reply.executionId ? session.messages.filter((message) => message.executionId === reply.executionId)

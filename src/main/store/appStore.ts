@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { AgentSession, AppSettings, MemoryItem, ScheduledAutomation, TodoItem } from '../../shared/types';
+import { containsMemorySecret } from '../memory/memoryEngine';
 
 const KEYCHAIN_PREFIX = '__KEYCHAIN_ENC__:';
 
@@ -26,6 +27,11 @@ function decryptSecretValue(stored: string): string {
     }
   } catch {}
   return '';
+}
+
+function encryptPrivateCredential(plain?: string): string | undefined {
+  const encrypted = plain && encryptSecretValue(plain);
+  return encrypted?.startsWith(KEYCHAIN_PREFIX) ? encrypted : undefined;
 }
 
 export class AppStore {
@@ -98,6 +104,8 @@ export class AppStore {
         provider: 'openai',
         baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
         apiKey: '',
+        backgroundExecutionPreferred: true,
+        autoMemoryEnabled: true,
         workspaceId: '',
         mainModel: 'qwen-plus',
         coderModel: 'qwen3-coder-flash-2025-07-28',
@@ -129,6 +137,8 @@ export class AppStore {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf-8'));
         const rawApiKey = String(parsed.ai?.apiKey || '');
+        const rawGrounderKey = String(parsed.ai?.grounderApiKey || '');
+        const rawMailPassword = String(parsed.mail?.appPassword || '');
         const wasPlaintext = Boolean(rawApiKey && !rawApiKey.startsWith(KEYCHAIN_PREFIX));
 
         const decryptedMcp = Array.isArray(parsed.mcpServers)
@@ -151,14 +161,17 @@ export class AppStore {
           ...defaults,
           ...parsed,
           workbenchTheme: parsed.workbenchTheme === 'dark' ? 'dark' : defaults.workbenchTheme,
-          ai: { ...defaults.ai, ...(parsed.ai || {}), apiKey: resolvedApiKey },
+          ai: { ...defaults.ai, ...(parsed.ai || {}), apiKey: resolvedApiKey,
+            grounderApiKey: decryptSecretValue(rawGrounderKey) },
+          mail: parsed.mail ? { ...parsed.mail, appPassword: decryptSecretValue(rawMailPassword) } : undefined,
           pet: { ...defaults.pet, ...(parsed.pet || {}) },
-          memories: Array.isArray(parsed.memories) ? parsed.memories : [],
+          memories: Array.isArray(parsed.memories) ? parsed.memories.filter((item: MemoryItem) =>
+            typeof item?.content === 'string' && !containsMemorySecret(item.content)) : [],
           todos: Array.isArray(parsed.todos) ? parsed.todos : [],
           automations: Array.isArray(parsed.automations) ? parsed.automations : [],
           mcpServers: decryptedMcp
         };
-        if (shouldResaveKey) this.saveSettings();
+        if (shouldResaveKey || [rawGrounderKey, rawMailPassword].some((value) => value && !value.startsWith(KEYCHAIN_PREFIX))) this.saveSettings();
       } catch {
         this.settings = defaults;
       }
@@ -207,9 +220,18 @@ export class AppStore {
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
+    const grounderKey = patch.ai?.grounderApiKey;
+    if (grounderKey && grounderKey !== this.settings.ai.grounderApiKey && !encryptPrivateCredential(grounderKey)) {
+      throw new Error('系统钥匙串不可用，无法保存视觉定位密钥。');
+    }
+    const mailPassword = patch.mail?.appPassword;
+    if (mailPassword && mailPassword !== this.settings.mail?.appPassword && !encryptPrivateCredential(mailPassword)) {
+      throw new Error('系统钥匙串不可用，无法保存邮箱授权码。');
+    }
     this.settings = {
       ...this.settings,
       ...patch,
+      memories: patch.memories ? patch.memories.filter((item) => !containsMemorySecret(item.content)) : this.settings.memories,
       ai: patch.ai ? { ...this.settings.ai, ...patch.ai } : this.settings.ai,
       pet: patch.pet ? { ...this.settings.pet, ...patch.pet } : this.settings.pet
     };
@@ -220,6 +242,7 @@ export class AppStore {
   // Long-Term Memory CRUD
   addMemory(category: MemoryItem['category'], content: string, source = '用户保存'): MemoryItem {
     const clean = content.trim();
+    if (!clean || containsMemorySecret(clean)) throw new Error('记忆内容为空或包含敏感凭证。');
     const list = [...(this.settings.memories || [])];
     const existingIdx = list.findIndex((m) => m.content === clean);
     const item: MemoryItem = {
@@ -230,7 +253,7 @@ export class AppStore {
     };
     if (existingIdx >= 0) list[existingIdx] = item;
     else list.unshift(item);
-    this.settings.memories = list.slice(0, 80);
+    this.settings.memories = list;
     this.saveSettings();
     return item;
   }
@@ -371,8 +394,10 @@ export class AppStore {
       ...this.settings,
       ai: {
         ...this.settings.ai,
-        apiKey: encryptSecretValue(this.settings.ai.apiKey)
+        apiKey: encryptSecretValue(this.settings.ai.apiKey),
+        grounderApiKey: encryptPrivateCredential(this.settings.ai.grounderApiKey)
       },
+      mail: this.settings.mail ? { ...this.settings.mail, appPassword: encryptPrivateCredential(this.settings.mail.appPassword) } : undefined,
       mcpServers: encryptedMcp
     };
     fs.writeFileSync(this.settingsPath, JSON.stringify(diskCopy, null, 2), 'utf-8');

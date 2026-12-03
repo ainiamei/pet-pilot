@@ -5,6 +5,7 @@ const icons = {
   parallel_board: 'M6 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 4v6m0 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm12-8a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 4v2a4 4 0 0 1-4 4H8',
   voice_companion: 'M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4',
   knowledge_base: 'M4 6a2 2 0 0 1 2-2h4v16H6a2 2 0 0 1-2-2V6Zm9-2 4-1 4 15-4 1-4-15ZM6 8h4M6 16h4',
+  canvas: 'M4 4h7v6H4zM14 14h6v6h-6zM11 7h6v7M4 14h5v6H4zM9 17h5',
   plugins: 'M9 3v5m6-5v5M6 8h12v3a6 6 0 0 1-12 0V8Zm6 9v4',
   memory_cron: 'M20 12a8 8 0 1 1-8-8 8 8 0 0 1 8 8Zm-8-4v4l3 2',
   app_skills: 'M4 8h16v11H4zM4 8l2-5 14 2-1 3M9 3l2 5m4-4 2 4m-7 3 4 2.5-4 2.5z',

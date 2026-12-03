@@ -1,0 +1,32 @@
+import { TaskOperationsPanel } from '../components/TaskOperationsPanel';
+import PersonalHubTab from './PersonalHubTab';
+import type { WorkbenchState } from '../useWorkbenchState';
+
+export default function PersonalHubRoute({ model }: { model: WorkbenchState }) {
+  const {
+    clipboardHistory, desktopAvailable, flashBanner, handleSend, permissions, sessions, setActiveNav,
+    setClipboardHistory, setSettings, settings, useSession,
+  } = model;
+  if (!settings) return null;
+
+  return (
+    <>
+    <PersonalHubTab
+      settings={settings}
+      setSettings={setSettings}
+      clipboardHistory={clipboardHistory}
+      setClipboardHistory={setClipboardHistory}
+      flashBanner={flashBanner}
+      onJumpAsk={(prompt) => { setActiveNav('tasks'); void handleSend(prompt); }}
+      onOpenSession={(id) => {
+        const session = sessions.find((entry) => entry.id === id);
+        if (session) useSession(session);
+        else flashBanner('来源会话已删除。');
+      }}
+    >
+      {desktopAvailable && <TaskOperationsPanel macOS={permissions.platform === 'darwin'} rules={settings.eventRules ?? []}
+        openSession={(id) => { const session = sessions.find((entry) => entry.id === id); if (session) useSession(session); }} notify={flashBanner} />}
+    </PersonalHubTab>
+    </>
+  );
+}

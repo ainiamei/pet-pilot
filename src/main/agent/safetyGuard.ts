@@ -59,7 +59,7 @@ function isPathOutsideWorkspace(targetPath: string, workspaceDir: string): boole
   return Boolean(rel && (rel.startsWith('..') || path.isAbsolute(rel)));
 }
 
-function containsSensitiveUiKeyword(text: string): string | undefined {
+export function containsSensitiveUiKeyword(text: string): string | undefined {
   const lower = text.toLowerCase();
   return SENSITIVE_UI_KEYWORDS.find((kw) => lower.includes(kw));
 }
@@ -130,6 +130,12 @@ export async function evaluateToolSafety(
     }
   }
 
+  if (toolName === 'replay_recorded_skill') {
+    return { requiresApproval: true, riskLevel: 'medium', title: '确认运行录制技能', detail: `技能 ${String(args.id ?? '')}` };
+  }
+  if (toolName === 'personal_mail' && args.action === 'create_draft') {
+    return { requiresApproval: true, riskLevel: 'medium', title: '确认保存邮件草稿', detail: `主题 ${String(args.subject ?? '').slice(0, 250)}\n收件人 ${String(args.to ?? '').slice(0, 250) || '未填写'}` };
+  }
   if (toolName === 'personal_agenda' && ['event', 'reminder', 'note'].includes(String(args.action))) {
     return {
       requiresApproval: true, riskLevel: 'medium', title: '确认创建 macOS 个人日程或备忘录',
@@ -226,7 +232,7 @@ export async function evaluateToolSafety(
     if (
       toolName === 'visual_screen_fallback' &&
       opts?.osDriver &&
-      ['click_xy', 'double_click_xy', 'triple_click_xy'].includes(String(args.action)) &&
+      ['click_xy', 'double_click_xy', 'triple_click_xy', 'drag_path'].includes(String(args.action)) &&
       typeof args.x === 'number' &&
       typeof args.y === 'number' &&
       args.coordSpace !== 'normalized_1000'

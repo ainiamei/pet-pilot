@@ -34,6 +34,8 @@ export interface PetPresenceState {
   sessionId?: string;
   plan?: PlanStep[];
   pendingApproval?: ApprovalRequest | null;
+  takeoverMessageId?: string;
+  takeoverTargetAvailable?: boolean;
   swarmWorkers?: SubAgentWorkerStatus[];
   isRecordingDemo?: boolean;
   realtimeVoicePhase?: RealtimeVoicePhase;
@@ -111,6 +113,39 @@ export interface ControlledBrowserTab {
   loading: boolean;
 }
 
+export interface ResearchOptions {
+  approvedQueries?: string[];
+  includeKnowledge?: boolean;
+  tabs?: Array<{ id: string; profile: BrowserProfile; version: number }>;
+}
+
+export type CanvasCardKind = 'note' | 'selection' | 'answer' | 'knowledge' | 'screen' | 'proposal';
+export type CanvasCardColor = 'neutral' | 'blue' | 'green' | 'amber';
+export interface CanvasCard {
+  id: string;
+  kind: CanvasCardKind;
+  title: string;
+  text: string;
+  source?: string;
+  imageId?: string;
+  color: CanvasCardColor;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+export interface CanvasState {
+  cards: CanvasCard[];
+  edges: Array<{ source: string; target: string }>;
+  viewport: { x: number; y: number; scale: number };
+}
+export type CanvasChange =
+  | { type: 'pin'; card: Pick<CanvasCard, 'kind' | 'title' | 'text' | 'source'>; image?: string }
+  | { type: 'edit'; id: string; patch: Partial<Pick<CanvasCard, 'title' | 'text' | 'color' | 'x' | 'y' | 'width' | 'height'>> }
+  | { type: 'remove'; ids: string[] }
+  | { type: 'connect'; source: string; target: string }
+  | { type: 'viewport'; viewport: CanvasState['viewport'] };
+
 export interface BrowserDownload {
   id: string;
   tabId: string;
@@ -167,6 +202,7 @@ export interface ChatMessage {
   executionMode?: ExecutionMode;
   artifacts?: string[];
   toolCalls?: ToolCallEntry[];
+  morningActions?: MorningBriefAction[];
 }
 
 export interface RegressionCase {
@@ -191,8 +227,8 @@ export type BrowserCheck =
   | { type: 'page_text'; url: string; expected: string; label?: string; tabId?: string }
   | { type: 'input_value'; url: string; expected: string; label?: string; displayValue?: string; exactValue?: boolean; tabId?: string };
 export type DesktopCheck =
-  | { type: 'desktop_text'; app?: string; expected: string }
-  | { type: 'window_title'; app?: string; expected: string }
+  | { type: 'desktop_text'; app?: string; expected: string; backgroundWindowId?: string }
+  | { type: 'window_title'; app?: string; expected: string; backgroundWindowId?: string }
   | { type: 'desktop_value'; app: string; windowId: string; label: string; role: string; expected: string };
 export type FileOutputCheck = {
   type: 'file_output'; path: string; baseline: string | null;
@@ -201,6 +237,7 @@ export type FileOutputCheck = {
 export type TaskCheck =
   | BrowserCheck
   | DesktopCheck
+  | { type: 'browser_health'; url: string; tabId?: string }
   | { type: 'browser_download'; downloadId: string }
   | FileOutputCheck
   | { type: 'office_content'; path: string; sheet?: string; cell?: string; slide?: number; paragraph?: number;
@@ -234,6 +271,7 @@ export interface TaskCheckpoint {
   unverifiedBrowserFields?: string[];
   fileOutputs?: FileOutputCheck[];
   nextStep?: string;
+  takeoverGate?: TakeoverGate;
   olderUnverifiedActions?: boolean;
   recentActions: Array<{
     tool: string;
@@ -241,6 +279,15 @@ export interface TaskCheckpoint {
     status: 'pending' | 'reported' | 'unconfirmed' | 'verified';
     proof?: FileOutputCheck | Extract<DesktopCheck, { type: 'desktop_value' }>;
   }>;
+}
+
+export interface TakeoverGate {
+  kind: 'login' | 'verification';
+  surface: 'browser' | 'desktop';
+  url?: string;
+  tabId?: string;
+  profile?: BrowserProfile;
+  appName?: string;
 }
 
 export interface BackgroundTask {
@@ -296,6 +343,12 @@ export interface MemoryItem {
   content: string;
   updatedAt: number;
   source?: string;
+  subjectKey?: string;
+  confidence?: number;
+  sourceSessionId?: string;
+  hitCount?: number;
+  supersededBy?: string;
+  embedding?: number[];
 }
 
 export interface PersonalEventRule {
@@ -329,6 +382,12 @@ export interface AIModelConfig {
   mainModel: string;
   coderModel: string;
   visionModel: string;
+  grounderProvider?: 'inherit' | 'openai' | 'ollama';
+  grounderBaseUrl?: string;
+  grounderApiKey?: string;
+  grounderModel?: string;
+  backgroundExecutionPreferred?: boolean;
+  autoMemoryEnabled?: boolean;
   embeddingModel?: string;
   asrEngine?: 'native' | 'whisper_cli' | 'openai_whisper';
   asrEndpoint?: string;
@@ -353,7 +412,7 @@ export interface PetBehaviorConfig {
 }
 
 export interface DeterministicMacroStep {
-  kind: 'left' | 'right' | 'scroll' | 'drag' | 'key';
+  kind: 'left' | 'right' | 'scroll' | 'drag' | 'key' | 'text';
   window: { id: string; title: string; x: number; y: number; width: number; height: number };
   at: number;
   x?: number;
@@ -365,6 +424,8 @@ export interface DeterministicMacroStep {
   count?: number;
   dx?: number;
   dy?: number;
+  text?: string;
+  semanticAnchor?: { role?: string; label?: string; textTemplate?: string };
 }
 
 export interface AppSkillDefinition {
@@ -376,6 +437,7 @@ export interface AppSkillDefinition {
   macPlaybook: string;
   winPlaybook: string;
   macroSteps?: DeterministicMacroStep[];
+  parameters?: Array<{ key: string; label: string; defaultValue?: string; required?: boolean }>;
   macroPlatform?: 'darwin' | 'win32';
   builtin?: boolean;
 }
@@ -486,6 +548,7 @@ export type WorkbenchTheme = 'dark' | 'light';
 export interface AppSettings {
   workbenchTheme?: WorkbenchTheme;
   morningBrief?: MorningBriefSettings;
+  mail?: MailConnectorSettings;
   eventRules?: PersonalEventRule[];
   workspaceDir: string;
   ai: AIModelConfig;
@@ -577,6 +640,7 @@ export interface ParallelTaskItem {
   branchName?: string;
   baseCommit?: string;
   useWorktree: boolean;
+  requireWorktree?: boolean;
   autoTestHeal: boolean;
   testCommand?: string;
   testPassed?: boolean;
@@ -659,6 +723,7 @@ export interface RemoteChannelSettings {
   recipient: string;
   operator: string;
   brief: boolean;
+  progressScreens?: boolean;
   profile: BrowserProfile;
 }
 
@@ -677,12 +742,36 @@ export interface MorningBriefSettings {
   calendar: boolean;
   reminders: boolean;
   notes: boolean;
+  mail?: boolean;
   lastDate?: string;
+}
+
+export interface MailConnectorSettings {
+  provider: 'off' | 'apple' | 'imap';
+  host?: string;
+  port?: number;
+  user?: string;
+  appPassword?: string;
+}
+
+export interface PersonalMailMessage {
+  id: string;
+  from: string;
+  subject: string;
+  date?: string;
+  summary: string;
 }
 
 export interface PersonalAgenda {
   events?: Array<{ id?: string; title: string; start: string; end: string; calendar: string }>;
   reminders?: Array<{ title: string; due?: string; list: string }>;
   notes?: Array<{ id?: string; title: string; folder: string; modified?: string }>;
+  mail?: PersonalMailMessage[];
   errors: string[];
+}
+
+export interface MorningBriefAction {
+  id: string;
+  label: string;
+  prompt: string;
 }

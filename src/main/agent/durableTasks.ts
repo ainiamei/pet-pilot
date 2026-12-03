@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { AgentSession, BackgroundTask, BrowserProfile, ExecutionMode, RemoteProvider } from '../../shared/types';
+import type { AgentSession, BackgroundTask, BrowserProfile, ExecutionMode, RemoteProvider, ResearchOptions } from '../../shared/types';
 
 export interface RemoteTaskOwner { provider: RemoteProvider; recipient: string; operator: string; profile?: BrowserProfile; }
 export interface TaskInput {
@@ -16,6 +16,7 @@ export interface TaskInput {
   attachments?: string[];
   browserProfile?: BrowserProfile;
   skillId?: string;
+  research?: ResearchOptions;
   owner?: RemoteTaskOwner;
 }
 export type StoredTask = BackgroundTask & Omit<TaskInput, 'sessionId' | 'label' | 'source'> & { resume?: string; retries?: number; retryAt?: number };
