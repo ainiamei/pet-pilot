@@ -245,7 +245,7 @@ async function verifyCustomPet(fixture, workbench, restart) {
   await click('生成宠物');
   const elapsedVisible = await poll(() => evaluate(`(() => {
     const time = document.querySelector('.pet-generation-progress time');
-    return Number(time?.dateTime.slice(2, -1)) >= 1;
+    return Number(time?.dateTime.slice(2, -1)) >= 1 && /^已用 [0-9]/.test(time.textContent);
   })()`), 20_000, 'pet_generation_elapsed_missing');
   const preview = await poll(() => evaluate(`(() => {
     const image = document.querySelector('.pet-creator-preview img');
@@ -341,6 +341,7 @@ async function verifyCustomPet(fixture, workbench, restart) {
     const updated = (await setting()).customCharacters.find((character) => character.id === id);
     return Array.isArray(updated?.motion) && updated;
   }, 8000, 'saved_pet_motion_upgrade_not_saved');
+  await fill('custom-pet-prompt', '一株纸艺风格的植物');
   await click('生成宠物');
   await click('取消生成');
   const cancelledGeneration = await poll(() => evaluate(`document.querySelector('.pet-creator-hint')?.textContent === '已取消生成。'

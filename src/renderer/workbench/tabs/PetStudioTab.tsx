@@ -27,7 +27,7 @@ function PetGenerationProgress({ startedAt, progress, cancelling }: {
   return <div className="pet-generation-progress" data-stage={progress?.stage ?? 'preparing'}>
     <div className="pet-generation-label">
       <span role="status">{title}</span>
-      <time dateTime={`PT${seconds}S`} aria-hidden="true">已用 ${elapsed}</time>
+      <time dateTime={`PT${seconds}S`} aria-hidden="true">已用 {elapsed}</time>
     </div>
     <progress max={sampling?.total ?? 1} value={sampling?.step} aria-label="本地宠物生成进度" />
   </div>;
