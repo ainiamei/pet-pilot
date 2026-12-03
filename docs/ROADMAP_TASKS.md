@@ -253,7 +253,7 @@ flowchart LR
    - 回放点击步骤时：若原相对坐标处 `inspectElementAtPoint` 的 `role`/`label` 与录制时的 `semanticAnchor` 不一致，自动在当前窗口调用 `inspectAppSemanticTree` 搜索匹配的 `role + label` 新坐标完成点击；若连续成功自愈，支持将新相对位置回写更新到技能卡中并提示用户“🩹 技能已自动适应新版界面布局”。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] 录制一次“在搜索框输入 `苹果` 并点击搜索按钮”的示范技能，回放时传入参数 `香蕉` 且将目标窗口宽度改变 `180px`、按钮位置偏移 `90px`，回放器能通过 `semanticAnchor` 自动修正点击位置并填入 `香蕉` 成功执行。
+- [x] 录制一次“在搜索框输入 `苹果` 并点击搜索按钮”的示范技能，回放时传入参数 `香蕉` 且将目标窗口宽度改变 `180px`、按钮位置偏移 `90px`，回放器能通过 `semanticAnchor` 自动修正点击位置并填入 `香蕉` 成功执行。macOS 原生复跑使用 `PETPILOT_DESKTOP_MACRO_ONLY=1 npm run benchmark:desktop`。
 
 ---
 

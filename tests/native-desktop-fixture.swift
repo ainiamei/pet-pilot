@@ -24,8 +24,14 @@ final class TopDownView: NSView { override var isFlipped: Bool { true } }
 
 final class Fixture: NSObject, NSApplicationDelegate {
     let output = URL(fileURLWithPath: CommandLine.arguments[1])
+    let control = CommandLine.arguments.count == 3 ? URL(fileURLWithPath: CommandLine.arguments[2]) : nil
     let display = NSTextField(string: "Original")
     let legal = NSTextField(string: "Preserve this")
+    let query = NSTextField(string: "")
+    lazy var search = NSButton(title: "Run search", target: self, action: #selector(runSearch))
+    var lastQuery = ""
+    var searches = 0
+    var layout = 0
     var clicks = 0
     var menuClicks = 0
     var window: NSWindow!
@@ -34,6 +40,16 @@ final class Fixture: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         window = NSWindow(contentRect: NSRect(x: 120, y: 180, width: 610, height: 310), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Pilot desktop fixture"
+        if control != nil {
+            query.setAccessibilityLabel("Fixture search")
+            query.frame = NSRect(x: 24, y: 160, width: 320, height: 26)
+            search.bezelStyle = .smallSquare
+            search.frame = NSRect(x: 100, y: 104, width: 88, height: 32)
+            window.contentView?.addSubview(query)
+            window.contentView?.addSubview(search)
+            show()
+            return
+        }
         display.setAccessibilityLabel("Display name")
         legal.setAccessibilityLabel("Legal name")
         display.frame = NSRect(x: 24, y: 165, width: 320, height: 26)
@@ -61,10 +77,36 @@ final class Fixture: NSObject, NSApplicationDelegate {
         scroll.hasVerticalScroller = true
         scroll.documentView = document
         for view in [display, legal, button, check, hover, child, scroll] as [NSView] { window.contentView?.addSubview(view) }
+        show()
+    }
+
+    func show() {
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.persist() }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+        persist()
+    }
+
+    func tick() {
+        if let control, let command = try? String(contentsOf: control, encoding: .utf8),
+           let requested = Int(command), requested > layout {
+            if layout == 0 {
+                var frame = window.frame
+                frame.size.width += 180
+                window.setFrame(frame, display: true)
+                search.frame.origin.x += 90
+            }
+            window.makeFirstResponder(nil)
+            query.stringValue = ""
+            layout = requested
+        }
+        persist()
+    }
+
+    @objc func runSearch() {
+        searches += 1
+        lastQuery = query.currentEditor()?.string ?? query.stringValue
         persist()
     }
 
@@ -79,7 +121,9 @@ final class Fixture: NSObject, NSApplicationDelegate {
     func persist() {
         let current = display.currentEditor()?.string ?? display.stringValue
         let other = legal.currentEditor()?.string ?? legal.stringValue
-        if let bytes = try? JSONSerialization.data(withJSONObject: ["display": current, "legal": other, "clicks": clicks, "menuClicks": menuClicks]) {
+        let state: [String: Any] = control == nil ? ["display": current, "legal": other, "clicks": clicks, "menuClicks": menuClicks] :
+            ["query": query.currentEditor()?.string ?? query.stringValue, "lastQuery": lastQuery, "searches": searches, "layout": layout]
+        if let bytes = try? JSONSerialization.data(withJSONObject: state) {
             try? bytes.write(to: output, options: .atomic)
         }
     }

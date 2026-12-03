@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const assert = require('node:assert/strict');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
@@ -12,6 +13,9 @@ const model = process.env.PETPILOT_BENCH_MODEL || 'qwen3:8b';
 const report = process.env.PETPILOT_DESKTOP_REPORT;
 const bundle = path.join(dir, 'bundle.cjs');
 const stateFile = path.join(dir, 'state.json');
+const macroControl = path.join(dir, 'macro-layout');
+const macroOnly = process.env.PETPILOT_DESKTOP_MACRO_ONLY === '1';
+const macroAppId = `com.local.nativefixture.macro.pid${process.pid}`;
 const title = 'Pilot desktop fixture';
 const platform = process.platform;
 app.setPath('userData', dir);
@@ -20,13 +24,14 @@ process.once('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
 buildSync({ stdin: { resolveDir: root, loader: 'ts', contents: [
   "export { AgentOrchestrator } from './src/main/agent/orchestrator'",
   "export { OSDriver } from './src/main/drivers/osDriver'",
+  "export { DemoRecorder } from './src/main/drivers/demoRecorder'",
   "export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'",
   "export { executeBuiltinTool } from './src/main/agent/tools/builtinTools'",
   "export { SoMAnnotator } from './src/main/drivers/somAnnotator'"
 ].join(';') }, bundle: true, platform: 'node', external: ['electron', 'typescript'], outfile: bundle, logLevel: 'silent' });
 process.env.NODE_PATH = path.resolve(root, 'node_modules');
 require('node:module').Module._initPaths();
-const { AgentOrchestrator, OSDriver, SemanticBrowserEngine, executeBuiltinTool, SoMAnnotator } = require(bundle);
+const { AgentOrchestrator, OSDriver, DemoRecorder, SemanticBrowserEngine, executeBuiltinTool, SoMAnnotator } = require(bundle);
 
 function finish(status, results, reason) {
   const data = { platform, model, status, reason, completed: results.filter((item) => item.passed).length, total: results.length,
@@ -134,6 +139,79 @@ async function runGestures(front) {
   } finally { driver.observeDesktopContext = observe; }
 }
 
+async function runMacro(front) {
+  assert.equal((await driver.macroWindow())?.id, macroAppId);
+  const recorder = new DemoRecorder(driver);
+  const state = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const observed = async (condition, description) => {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const current = state();
+      if (condition(current)) return current;
+      await wait(100);
+    }
+    throw new Error(description);
+  };
+  const control = async (label) => {
+    const active = await driver.observeDesktopContext();
+    assert.equal(active.windowId, front.windowId, 'Macro fixture lost focus');
+    const tree = await driver.inspectAppSemanticTree(front.appName);
+    const matches = tree.elements.filter((node) => node.label === label);
+    assert.equal(matches.length, 1, `Expected one fixture control named ${label}`);
+    return matches[0];
+  };
+  const click = async (label) => {
+    const node = await control(label);
+    const hit = await driver.inspectElementAtPoint(node.x, node.y);
+    assert.equal(hit.label, label);
+    assert.equal((await driver.observeDesktopContext()).windowId, front.windowId);
+    await driver.click(node.x, node.y, 'left');
+  };
+  const base = await driver.macroWindow();
+  const oldButton = await control('Run search');
+  const noModel = { streamChatWithTools() { throw new Error('The macro benchmark uses native recording only'); } };
+  let recorded;
+  await recorder.startRecording({ appId: macroAppId, windowId: front.windowId });
+  try {
+    await click('Fixture search');
+    await wait(125);
+    assert.equal((await driver.observeDesktopContext()).focusedLabel, 'Fixture search');
+    await driver.typeText('苹果');
+    await observed((current) => current.query === '苹果', 'The original query was not typed into the fixture');
+    await click('Run search');
+    await observed((current) => current.searches === 1 && current.lastQuery === '苹果', 'The original search did not run');
+  } finally {
+    recorded = await recorder.stopAndSynthesize(config, noModel, 'Fixture search');
+  }
+  const skill = recorded.skill;
+  assert.equal(skill?.parameters?.length, 1, recorded.state.macroStatus);
+  const parameter = skill.parameters[0];
+  assert.equal(parameter.defaultValue, '苹果');
+  const clickIndex = skill.macroSteps.findIndex((step) => step.semanticAnchor?.label === 'Run search');
+  assert.ok(clickIndex >= 0, 'The recorder must capture an actual semantic search anchor');
+
+  fs.writeFileSync(macroControl, '1');
+  await observed((current) => current.layout === 1 && current.query === '', 'The enlarged fixture was not reset');
+  const enlarged = await driver.macroWindow();
+  const newButton = await control('Run search');
+  assert.equal(enlarged.width - base.width, 180);
+  assert.equal(newButton.x - oldButton.x, 90);
+  const oldX = Math.round(enlarged.x + (oldButton.x - base.x) * enlarged.width / base.width);
+  assert.notEqual((await driver.inspectElementAtPoint(oldX, newButton.y)).label, 'Run search');
+  const first = await recorder.replay(skill, { [parameter.key]: '香蕉' });
+  assert.ok(first.ok, first.error);
+  await observed((current) => current.searches === 2 && current.lastQuery === '香蕉', 'Replay missed the moved search button');
+
+  fs.writeFileSync(macroControl, '2');
+  await observed((current) => current.layout === 2 && current.query === '', 'The fixture was not reset for the second replay');
+  const second = await recorder.replay(skill, { [parameter.key]: '香蕉' });
+  assert.ok(second.ok, second.error);
+  await observed((current) => current.searches === 3 && current.lastQuery === '香蕉', 'The second replay did not use the provided parameter');
+  assert.notEqual(second.learnedSteps?.[clickIndex]?.x, skill.macroSteps[clickIndex].x);
+  assert.equal(second.learnedSteps?.[clickIndex]?.semanticAnchor?.label, 'Run search');
+  return { caseId: 4, task: '原生录制、参数回放与坐标修复', passed: true, status: 'evaluated',
+    evidence: { recorded_query: '苹果', replayed_query: '香蕉', widened_by: 180, moved_by: 90, correct_replays: 2, reused_anchor: true } };
+}
+
 app.whenReady().then(async () => {
   const results = [];
   let status = 'blocked';
@@ -148,12 +226,20 @@ app.whenReady().then(async () => {
     }
     if (!selected.length) return finish('passed', results);
     if (!['darwin', 'win32'].includes(platform)) throw new Error('benchmark_requires_macos_or_windows');
+    if (macroOnly && platform !== 'darwin') throw new Error('benchmark_macro_fixture_requires_macos');
     const permission = await driver.checkPermissions();
     if (!permission.accessibility) throw new Error('benchmark_requires_accessibility_permission');
     if (platform === 'darwin') {
-      const fixture = path.join(dir, 'PilotFixture');
+      const contents = path.join(dir, 'PilotFixture.app', 'Contents');
+      const fixture = macroOnly ? path.join(contents, 'MacOS', 'PilotFixture') : path.join(dir, 'PilotFixture');
+      if (macroOnly) {
+        fs.mkdirSync(path.dirname(fixture), { recursive: true });
+        fs.writeFileSync(path.join(contents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${macroAppId}</string>
+<key>CFBundleExecutable</key><string>PilotFixture</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);
+      }
       execFileSync('swiftc', [path.join(__dirname, 'native-desktop-fixture.swift'), '-o', fixture], { timeout: 30000 });
-      child = spawn(fixture, [stateFile], { stdio: 'ignore' });
+      child = spawn(fixture, macroOnly ? [stateFile, macroControl] : [stateFile], { stdio: 'ignore' });
     } else {
       child = spawn('powershell.exe', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'native-desktop-fixture.ps1'), stateFile], { stdio: 'ignore' });
     }
@@ -166,8 +252,9 @@ app.whenReady().then(async () => {
     }
     if (!front) throw new Error('benchmark_native_fixture_not_in_foreground');
     browser = new SemanticBrowserEngine();
-    if (process.env.PETPILOT_DESKTOP_GESTURES === '1') results.push(await runGestures(front));
-    if (process.env.PETPILOT_DESKTOP_GESTURES_ONLY !== '1') {
+    if (macroOnly) results.push(await runMacro(front));
+    else if (process.env.PETPILOT_DESKTOP_GESTURES === '1') results.push(await runGestures(front));
+    if (!macroOnly && process.env.PETPILOT_DESKTOP_GESTURES_ONLY !== '1') {
       const capture = driver.captureScreenClean;
       driver.captureScreenClean = async () => { throw new Error('The native semantic benchmark only observes the fixture tree.'); };
       try {

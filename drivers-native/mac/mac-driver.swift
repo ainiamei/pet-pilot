@@ -916,8 +916,8 @@ let macroNavigationKeys: Set<UInt16> = [36, 48, 51, 53, 76, 114, 115, 116, 117, 
 let macroFunctionKeys: Set<UInt16> = [96, 97, 98, 99, 100, 101, 103, 105, 106, 107, 109, 111, 118, 120, 122]
 let macroShortcutKeys = Set(keyMap.values)
 
-func macroTextTarget() -> MacroAnchor? {
-    guard AXIsProcessTrusted(), let front = frontmostApplication(), !isSelfApp(front) else { return nil }
+func macroTextTarget(in front: NSRunningApplication) -> MacroAnchor? {
+    guard AXIsProcessTrusted(), !isSelfApp(front) else { return nil }
     let app = AXUIElementCreateApplication(front.processIdentifier)
     AXUIElementSetMessagingTimeout(app, 0.2)
     var value: CFTypeRef?
@@ -957,8 +957,9 @@ final class MacroCapture: @unchecked Sendable {
     private var mouseDown: MacroInput?
     private var recording = false
     private var incomplete = false
+    private var applicationId: String?
 
-    func start() -> Bool {
+    func start(applicationId: String?) -> Bool {
         lock.lock()
         let running = loop != nil
         lock.unlock()
@@ -987,6 +988,7 @@ final class MacroCapture: @unchecked Sendable {
             events.removeAll()
             incomplete = false
             mouseDown = nil
+            self.applicationId = applicationId
             tap = port
             loop = threadLoop
             recording = true
@@ -1021,11 +1023,16 @@ final class MacroCapture: @unchecked Sendable {
         let time = Double(event.timestamp) / 1_000_000
         let modifiers = event.flags.intersection(macroModifierFlags)
         if type == .keyDown {
-            guard let window = macroWindow() else { return }
+            guard let front = frontmostApplication(), let window = macroWindow(), window.id == front.bundleIdentifier,
+                  applicationId == nil || window.id == applicationId else { return }
+            if applicationId != nil {
+                let targetPID = event.getIntegerValueField(.eventTargetUnixProcessID)
+                guard targetPID == 0 || targetPID == Int64(front.processIdentifier) else { return }
+            }
             let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             if key == 15 && modifiers == .maskAlternate { return }
             if (key == 9 && modifiers == .maskCommand) || !macroKeyAllowed(key, flags: modifiers) {
-                if let target = macroTextTarget(), let text = macroText(event, key: key, modifiers: modifiers), !text.isEmpty {
+                if let target = macroTextTarget(in: front), let text = macroText(event, key: key, modifiers: modifiers), !text.isEmpty {
                     events.append(MacroInput(kind: "text", window: window, at: time, text: String(text.prefix(4000)), semanticAnchor: target))
                     return
                 }
@@ -1054,7 +1061,7 @@ final class MacroCapture: @unchecked Sendable {
             events.append(down)
             return
         }
-        guard let window = macroWindow(at: point) else { return }
+        guard let window = macroWindow(at: point), applicationId == nil || window.id == applicationId else { return }
         if type == .scrollWheel {
             let dx = Int32(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2))
             let dy = Int32(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
@@ -1095,6 +1102,7 @@ final class MacroCapture: @unchecked Sendable {
         let result = jsonString(["ok": true, "steps": actions, "incomplete": incomplete || mouseDown != nil])
         events.removeAll()
         mouseDown = nil
+        applicationId = nil
         return result
     }
 }
@@ -1118,7 +1126,8 @@ func runMacroStep(_ step: MacroInput) -> String {
     }
     let flags = CGEventFlags(rawValue: step.flags ?? 0).intersection(macroModifierFlags)
     if step.kind == "text", let text = step.text, text.count <= 4000 {
-        guard let target = macroTextTarget(), window.title == step.window.title,
+        guard let front = frontmostApplication(), window.id == front.bundleIdentifier,
+              let target = macroTextTarget(in: front), window.title == step.window.title,
               step.semanticAnchor?.role == nil || step.semanticAnchor?.role == target.role,
               step.semanticAnchor?.label == nil || step.semanticAnchor?.label == target.label else {
             return "{\"ok\":false,\"code\":\"target_changed\",\"error\":\"录制文本输入框没有焦点\"}"
@@ -1206,7 +1215,7 @@ func handleCommand(_ cArgs: [String]) -> String {
         return "{\"requested\":true}"
 
     case "macro-start":
-        return macroCapture.start() ? "{\"ok\":true}" :
+        return macroCapture.start(applicationId: cArgs.count == 2 ? cArgs[1] : nil) ? "{\"ok\":true}" :
             "{\"ok\":false,\"error\":\"无法读取桌面输入，请检查输入监控权限\"}"
 
     case "macro-stop":

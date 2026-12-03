@@ -53,6 +53,8 @@
 
 `npm run verify:all` 依次运行 TypeScript、生产构建、Computer Use、并行工作树与个人助手套件。Mac 可用 `PETPILOT_TEST_NATIVE_CAPTURE=1 npm run test:computer-use -- 15` 核验本机内存截图，用 `PETPILOT_DESKTOP_GESTURES=1 npm run benchmark:desktop` 加入原生悬停与滚动测试。
 
+macOS 可用 `PETPILOT_DESKTOP_MACRO_ONLY=1 npm run benchmark:desktop` 在独立测试窗口验证原生录制、参数回放和布局偏移修复。运行时需要辅助功能和输入监控权限。
+
 `npm run benchmark:computer-use` 用本机 Ollama 和独立的 Electron 用户目录运行浏览器任务。它会检查表格答案、目标字段、提交次数、弹窗和交付文件。可用 `PETPILOT_BENCH_MODEL` 换本机模型，`PETPILOT_BENCH_CASES` 选择逗号分隔的用例号，`PETPILOT_BENCH_TIMEOUT_MS` 设置每项时限，`PETPILOT_BENCH_REPORT` 保存 JSON。报告分别统计完整任务、子项通过数和误判完成，适合在同一模型和硬件上复测。
 
 `PETPILOT_BENCH_CASES=7,8` 额外验证从网页下载到可编辑 Word 文件的交付链路和五字段草稿。比较端到端耗时时，报告中的 `modelDurationMs` 和 `toolDurationMs` 分别记录模型请求和工具执行耗时。能力对照与评测口径见 [Computer Use 对照](docs/computer-use-comparison.md)。

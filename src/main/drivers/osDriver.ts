@@ -210,8 +210,9 @@ export class OSDriver {
     this.daemon?.close(new Error('应用正在退出'));
   }
 
-  async startMacroCapture(): Promise<void> {
-    const result = JSON.parse(await this.runNative(['macro-start']));
+  async startMacroCapture(appId?: string): Promise<void> {
+    if (appId && process.platform !== 'darwin') throw new Error('当前平台不支持限定应用的宏录制。');
+    const result = JSON.parse(await this.runNative(appId ? ['macro-start', appId] : ['macro-start']));
     if (!result.ok) throw new Error(result.error || '无法启动宏录制。');
   }
 

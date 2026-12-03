@@ -175,12 +175,12 @@ export class DemoRecorder {
     return { step: { ...step, window: live, x: target.x, y: target.y }, repair };
   }
 
-  async startRecording(): Promise<DemoRecorderState> {
+  async startRecording(target?: { appId: string; windowId: string }): Promise<DemoRecorderState> {
     if (this.isBusy()) return this.getState();
     this.starting = true;
     this.macroStatus = '';
     try {
-      await this.osDriver.startMacroCapture();
+      await this.osDriver.startMacroCapture(target?.appId);
       this.nativeCapture = true;
     } catch (error) {
       this.nativeCapture = false;
@@ -196,7 +196,7 @@ export class DemoRecorder {
     this.lastApp = '';
     this.lastWinTitle = '';
     this.lastElementSig = '';
-    this.lastClipboard = this.osDriver.readClipboard();
+    this.lastClipboard = target ? '' : this.osDriver.readClipboard();
     this.emit();
 
     const captureEvents = this.events;
@@ -206,6 +206,7 @@ export class DemoRecorder {
       try {
         const ctx = await this.osDriver.observeDesktopContext();
         if (!this.recording || this.events !== captureEvents || ctx.isSelf || !ctx.appName) return;
+        if (target && ctx.windowId !== target.windowId) return;
 
         // 1. Detect App or Window switch
         if (ctx.appName !== this.lastApp || (ctx.windowTitle && ctx.windowTitle !== this.lastWinTitle)) {
@@ -240,7 +241,7 @@ export class DemoRecorder {
         }
 
         // 3. Detect Clipboard Copy/Paste Content Change
-        const curClip = this.osDriver.readClipboard();
+        const curClip = target ? '' : this.osDriver.readClipboard();
         if (curClip && curClip !== this.lastClipboard) {
           this.lastClipboard = curClip;
           this.events.push({
