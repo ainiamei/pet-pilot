@@ -16,6 +16,7 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'",
   "export { collectPrivateResearchSources, runDeepResearch } from './src/main/research/deepResearch'",
   "export { LocalKnowledgeBase } from './src/main/rag/localKnowledgeBase'",
+  "export { AgentOrchestrator } from './src/main/agent/orchestrator'",
   "export { canonicalResearchUrl, isPublicResearchAddress } from './src/main/research/publicWeb'",
   "export { queryCodeSymbols } from './src/main/agent/codeSymbols'",
   "export { DurableTasks } from './src/main/agent/durableTasks'",
@@ -35,7 +36,8 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
 // The compiler needs its library files next to the installation.
 process.env.NODE_PATH = path.resolve(__dirname, '../node_modules');
 require('node:module').Module._initPaths();
-const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPrivateResearchSources, runDeepResearch, LocalKnowledgeBase, queryCodeSymbols,
+const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPrivateResearchSources, runDeepResearch, LocalKnowledgeBase,
+  AgentOrchestrator, queryCodeSymbols,
   canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression,
   AppStore, AppUpdaterManager, extractPathMemory, extractModelMemories, containsMemorySecret,
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
@@ -43,7 +45,10 @@ const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPri
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
-process.once('exit', () => fs.rmSync(scratch, { recursive: true, force: true }));
+process.once('exit', () => {
+  try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }); }
+  catch (error) { console.warn('Fixture profile cleanup:', error.code); }
+});
 
 async function until(predicate, message) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -533,7 +538,7 @@ function testGrounderSettings() {
   }
 }
 
-function testAutoMemory() {
+async function testAutoMemory() {
   const initial = extractPathMemory('以后我的周报统一输出到 `~/Documents/Weekly` 目录');
   const changed = extractPathMemory('周报目录改到 `~/Desktop/Reports`');
   assert.equal(initial.subjectKey, changed.subjectKey);
@@ -547,7 +552,7 @@ function testAutoMemory() {
   assert.equal(reconcileMemories(updated, [initial], 'fixture-late', 15), updated);
   assert.equal(restoreMemory(updated, original[0].id).find((item) => !item.supersededBy).id, original[0].id);
 
-  const privateInputs = ['以后使用 sk-fixture-secret', '记住邮箱密码是 rather-secret',
+  const privateInputs = ['以后使用 sk-fixture-secret', '以后使用 ｓｋ－ｆｉｘｔｕｒｅ', '记住邮箱密码是 rather-secret',
     '记住身份证号是 110101199001010011', 'API Key: not-for-memory'];
   for (const input of privateInputs) {
     assert.equal(containsMemorySecret(input), true);
@@ -564,6 +569,44 @@ function testAutoMemory() {
   assert.ok(recalled.ids.includes(updated[0].id));
   assert.ok(recalled.ids.includes('core'));
   assert.doesNotMatch(recalled.text, /Documents\/Weekly/);
+
+  const store = new AppStore();
+  const core = { id: 'high-priority', category: 'preference', content: 'All slides use landscape layout',
+    updatedAt: 30, confidence: 0.97, sourceSessionId: 'fixture-prior-turn' };
+  store.updateSettings({ memories: [core, ...bulk], ai: { ...store.getSettings().ai, provider: 'ollama', autoMemoryEnabled: true } });
+  const browser = new SemanticBrowserEngine();
+  try {
+    const agent = new AgentOrchestrator({
+      store, browserEngine: browser, osDriver: {}, somAnnotator: {},
+      knowledgeBase: { getStatus: () => ({ totalChunks: 0 }) },
+      pluginManager: { getDynamicToolSpecs: () => [], isDynamicPluginTool: () => false },
+      getPetWindow: () => null, getWorkbenchWindow: () => null, onSessionUpdate() {}, onSettingsChanged() {},
+      onPresenceChange() {}, onPetSpeak() {}
+    });
+    const prompts = [];
+    agent.modelRouter.streamChatWithTools = async (_config, messages) => {
+      prompts.push(messages[0].content);
+      return { content: '已确认。', toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 } };
+    };
+    const session = store.createSession('Memory integration fixture', scratch);
+    await agent.sendMessage({ sessionId: session.id, prompt: '以后我的周报统一输出到 `~/Documents/Weekly` 目录' });
+    await until(() => store.getSettings().memories?.some((item) => item.content.includes('Documents/Weekly')), 'The first turn should persist a path memory');
+    await agent.sendMessage({ sessionId: session.id, prompt: '周报目录改到 `~/Desktop/Reports`' });
+    await until(() => store.getSettings().memories?.some((item) => item.content.includes('Desktop/Reports')), 'The second turn should replace the active path');
+    await agent.sendMessage({ sessionId: session.id, prompt: '周报文件夹在哪里？' });
+    const prompt = prompts.at(-1);
+    const memory = prompt.slice(prompt.indexOf('【与当前请求相关的用户偏好和事实】')).split('\n\n')[0];
+    assert.match(memory, /Desktop\/Reports/);
+    assert.match(memory, /All slides use landscape layout/);
+    assert.doesNotMatch(memory, /Documents\/Weekly/);
+    assert.ok((memory.match(/^- \[/gm) ?? []).length <= 8);
+
+    const persisted = new AppStore().getSettings().memories;
+    assert.equal(persisted.filter((item) => item.category === 'path' && !item.supersededBy).length, 1);
+    assert.ok(persisted.some((item) => item.supersededBy && item.content.includes('Documents/Weekly')));
+  } finally {
+    browser.destroy();
+  }
 }
 
 async function testUpdater() {

@@ -11,6 +11,7 @@ param(
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
 
 Add-Type @"
 using System;
@@ -84,7 +85,7 @@ public static class PilotMacro {
 
     public sealed class WindowInfo {
         public string id, title, handle;
-        public int x, y, width, height;
+        public int pid, x, y, width, height;
         public bool Contains(int px, int py) { return px >= x && py >= y && px < x + width && py < y + height; }
     }
     public sealed class Step {
@@ -152,7 +153,7 @@ public static class PilotMacro {
                 var title = new StringBuilder(512);
                 GetWindowText(hwnd, title, title.Capacity);
                 return new WindowInfo {
-                    id = id, title = title.ToString(), handle = hwnd.ToInt64().ToString(), x = rect.left, y = rect.top,
+                    id = id, pid = pid, title = title.ToString(), handle = hwnd.ToInt64().ToString(), x = rect.left, y = rect.top,
                     width = rect.right - rect.left, height = rect.bottom - rect.top
                 };
             }
@@ -373,6 +374,11 @@ public static class PilotMacro {
 
 [WinPilot]::SetProcessDPIAware() | Out-Null
 
+function Get-PilotForegroundWindow {
+    Initialize-PilotMacro
+    return [PilotMacro]::Foreground()
+}
+
 $script:CachedElementsByRef = @{}
 
 function Set-ModifierState([string]$modsRaw, [bool]$down) {
@@ -402,13 +408,20 @@ function Get-ElementValueString($el) {
 function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true) {
     $root = [System.Windows.Automation.AutomationElement]::RootElement
     $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+    $front = Get-PilotForegroundWindow
     $collected = @()
     $idx = 1
 
     foreach ($w in $wins) {
         $wName = $w.Current.Name
         if (-not $wName -or $wName -match "PetPilot") { continue }
-        if ($appQuery -and $appQuery -ne "auto" -and ($wName.ToLower() -notmatch $appQuery.ToLower())) { continue }
+        $process = Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue
+        if (-not $process) { continue }
+        $ownerName = $process.ProcessName
+        if ($front -and (!$appQuery -or $appQuery -ieq 'auto' -or $appQuery -ieq $front.id) -and
+            [string]$w.Current.NativeWindowHandle -cne $front.handle) { continue }
+        if ($appQuery -and $appQuery -ine 'auto' -and $ownerName -ine $appQuery -and
+            $wName.IndexOf($appQuery, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
 
         $els = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
         foreach ($el in $els) {
@@ -422,7 +435,7 @@ function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true)
                 if (($name -or $valStr -or $role -match "Edit|Document|ComboBox") -and $rect.Width -ge 4 -and $rect.Height -ge 4) {
                     $item = [PSCustomObject]@{
                         ref = "u$idx"
-                        app = $wName
+                        app = $ownerName
                         role = $role
                         label = if ($name) { $name.Substring(0, [Math]::Min(90, $name.Length)) } else { "" }
                         value = if ($valStr) { $valStr.Substring(0, [Math]::Min(140, $valStr.Length)) } else { "" }
@@ -468,8 +481,7 @@ function Invoke-PilotCmd([string[]]$cArgs) {
         [PilotMacro]::Stop() | ConvertTo-Json -Compress -Depth 6
     }
     "macro-current" {
-        Initialize-PilotMacro
-        $target = [PilotMacro]::Foreground()
+        $target = Get-PilotForegroundWindow
         @{ ok = [bool]$target; window = $target } | ConvertTo-Json -Compress -Depth 4
     }
     "macro-focus" {
@@ -697,11 +709,13 @@ function Invoke-PilotCmd([string[]]$cArgs) {
         if ($A3 -eq "press-verified") {
             try {
                 if (-not $matched -or $matched.app -ine $A1 -or -not $A4) { return '{"ok":false,"error":"target unavailable"}' }
-                if ($A5 -and ([WinPilot]::Foreground().handle -ne $A5)) { return '{"ok":false,"error":"window changed"}' }
                 $expected = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($A4))
                 $targetEl = $matched.rawEl
+                $front = Get-PilotForegroundWindow
                 $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
-                if (-not $focused -or $focused.Current.ProcessId -ne $targetEl.Current.ProcessId -or
+                if (-not $front -or $front.pid -ne $targetEl.Current.ProcessId -or
+                    -not $focused -or $focused.Current.ProcessId -ne $targetEl.Current.ProcessId -or
+                    ($A5 -and (-not $front -or $front.handle -cne $A5)) -or
                     -not $targetEl.Current.IsEnabled -or $targetEl.Current.Name -cne $expected) {
                     return '{"ok":false,"error":"target changed"}'
                 }
@@ -717,6 +731,53 @@ function Invoke-PilotCmd([string[]]$cArgs) {
                 }
             } catch {}
             return '{"ok":false,"error":"target unavailable"}'
+        }
+        if ($A3 -eq "target-verified") {
+            try {
+                $expected = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($A4)) | ConvertFrom-Json
+                $front = Get-PilotForegroundWindow
+                $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+                if (-not $matched -or -not $front -or -not $focused -or $front.id -ine $A1 -or $front.handle -cne $expected.windowId) { return '{"ok":false,"error":"target window changed"}' }
+                $targetEl = $matched.rawEl
+                $role = $targetEl.Current.ControlType.ProgrammaticName -replace 'ControlType\.', ''
+                if ($front.pid -ne $targetEl.Current.ProcessId -or $focused.Current.ProcessId -ne $targetEl.Current.ProcessId -or -not $targetEl.Current.IsEnabled -or
+                    $targetEl.Current.Name -cne $expected.label -or $role -cne $expected.role) { return '{"ok":false,"error":"target changed or disabled"}' }
+                if ($expected.kind -eq 'focus') {
+                    $targetEl.SetFocus()
+                    return '{"ok":true,"method":"UIAFocus"}'
+                }
+                if ($expected.kind -eq 'right_click' -and -not $targetEl.Current.IsOffscreen) {
+                    $rect = $targetEl.Current.BoundingRectangle
+                    $x = [int]($rect.Left + $rect.Width / 2)
+                    $y = [int]($rect.Top + $rect.Height / 2)
+                    $point = New-Object System.Windows.Point -ArgumentList $x, $y
+                    $hit = [System.Windows.Automation.AutomationElement]::FromPoint($point)
+                    $id = $targetEl.GetRuntimeId() -join '.'
+                    for ($depth = 0; $hit -and $depth -lt 8; $depth++) {
+                        if (($hit.GetRuntimeId() -join '.') -ceq $id) {
+                            $latest = Get-PilotForegroundWindow
+                            if ($latest -and $latest.handle -ceq $expected.windowId) {
+                                [WinPilot]::SetCursorPos($x, $y) | Out-Null
+                                [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+                                [WinPilot]::mouse_event([WinPilot]::MOUSEEVENTF_RIGHTUP, 0, 0, 0, [UIntPtr]::Zero)
+                                return '{"ok":true,"method":"VerifiedRightClick"}'
+                            }
+                            break
+                        }
+                        $hit = ([System.Windows.Automation.TreeWalker]::RawViewWalker).GetParent($hit)
+                    }
+                    return '{"ok":false,"error":"target obscured or changed"}'
+                }
+                $pattern = $null
+                if ($expected.kind -eq 'set_value' -and -not $targetEl.Current.IsPassword -and $targetEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+                    $pattern = $pattern -as [System.Windows.Automation.ValuePattern]
+                    if (-not $pattern.Current.IsReadOnly) {
+                        $pattern.SetValue($expected.value)
+                        return '{"ok":true,"method":"UIAValuePattern"}'
+                    }
+                }
+            } catch {}
+            return '{"ok":false,"error":"verified semantic action unavailable"}'
         }
         if (-not $matched) {
             $items = Get-TargetWindowElements $A1 $true
@@ -757,18 +818,16 @@ function Invoke-PilotCmd([string[]]$cArgs) {
         $pt = New-Object WinPilot+POINT
         [WinPilot]::GetCursorPos([ref]$pt) | Out-Null
         $mDown = [System.Windows.Forms.Control]::MouseButtons -ne [System.Windows.Forms.MouseButtons]::None
-        $foc = [System.Windows.Automation.AutomationElement]::FocusedElement
-        $appName = ""
+        $front = Get-PilotForegroundWindow
+        $foc = try { [System.Windows.Automation.AutomationElement]::FocusedElement } catch { $null }
+        $focusedId = ""
         $role = ""
         $label = ""
         $selText = ""
-        $focusedId = ""
-        if ($foc) {
-            try { $focusedId = ($foc.GetRuntimeId() -join ":") } catch {}
+        if ($front -and $foc -and $foc.Current.ProcessId -eq $front.pid) {
+            try { $focusedId = $foc.GetRuntimeId() -join '.' } catch {}
             $label = $foc.Current.Name
             $role = $foc.Current.ControlType.ProgrammaticName -replace "ControlType\.",""
-            $proc = Get-Process -Id $foc.Current.ProcessId -ErrorAction SilentlyContinue
-            if ($proc) { $appName = $proc.ProcessName }
             $tp = $null
             if ($foc.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
                 $ranges = ($tp -as [System.Windows.Automation.TextPattern]).GetSelection()
@@ -777,7 +836,6 @@ function Invoke-PilotCmd([string[]]$cArgs) {
                 }
             }
         }
-        $front = [WinPilot]::Foreground()
         $modalRole = ""
         if ($front -and $front.handle) {
             try {
@@ -788,20 +846,16 @@ function Invoke-PilotCmd([string[]]$cArgs) {
                 }
             } catch {}
         }
-        $isSelf = -not $front
-        if ($front -and $front.id -ine $appName) {
-            $role = ""; $label = ""; $focusedId = ""; $selText = ""
-        }
         @{
-            trusted = $true
-            isSelf = [bool]$isSelf
-            appName = if ($front) { $front.id } else { $appName }
-            windowTitle = if ($front) { $front.title } else { "" }
-            windowId = if ($front) { $front.handle } else { "" }
+            trusted = [bool]$front
+            isSelf = -not $front
+            appName = $front.id
+            windowTitle = $front.title
+            windowId = $front.handle
             focusedId = $focusedId
             modalRole = $modalRole
             focusedRole = $role
-            focusedSensitive = [bool]($foc -and $foc.Current.IsPassword)
+            focusedSensitive = [bool]($focusedId -and $foc.Current.IsPassword)
             focusedLabel = $label
             selectedText = $selText
             mouseDown = [bool]$mDown

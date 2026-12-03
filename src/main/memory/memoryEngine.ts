@@ -16,7 +16,7 @@ const related: Record<string, string> = {
 
 type Candidate = Pick<MemoryItem, 'category' | 'content' | 'subjectKey' | 'confidence'>;
 
-export function containsMemorySecret(text: string): boolean { return secret.test(text); }
+export function containsMemorySecret(text: string): boolean { return secret.test(text.normalize('NFKC')); }
 
 export function hasMemoryIntent(input: string): boolean {
   return input.length >= 8 && input.length <= 3000 && personalIntent.test(input) && !containsMemorySecret(input);
@@ -122,7 +122,12 @@ export function recallMemory(items: MemoryItem[], input: string) {
     const dense = similarity(vector, item.embedding?.length === 96 ? item.embedding : embedding(item.content));
     return { item, score: Math.log1p(bm25) + Math.max(0, dense) * 1.8 };
   }).sort((a, b) => b.score - a.score || b.item.updatedAt - a.item.updatedAt);
-  const core = active.filter((item) => item.category === 'preference' && !item.sourceSessionId).slice(0, 3);
+  const preferences = active.filter((item) => item.category === 'preference');
+  const core = [
+    ...preferences.filter((item) => !item.sourceSessionId),
+    ...preferences.filter((item) => item.sourceSessionId && (item.confidence ?? 0) >= 0.9)
+      .sort((a, b) => (b.hitCount ?? 0) - (a.hitCount ?? 0) || b.updatedAt - a.updatedAt)
+  ].slice(0, 3);
   const selected = [...new Set([...core, ...ranked.filter(({ score }) => active.length <= 12 || score >= 0.28).map(({ item }) => item)])]
     .slice(0, active.length <= 12 ? 12 : 8);
   const lines: string[] = [];

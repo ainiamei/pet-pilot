@@ -30,7 +30,10 @@ buildSync({
 const { ParallelTaskBoardManager, parseUnifiedGitDiff, RealtimeScreenCompanion } = require(bundle);
 app.setPath('userData', path.join(scratch, 'userdata'));
 app.on('window-all-closed', () => {});
-process.once('exit', () => fs.rmSync(scratch, { recursive: true, force: true }));
+process.once('exit', () => {
+  try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }); }
+  catch (error) { console.warn('Fixture profile cleanup:', error.code); }
+});
 
 function initTempGitRepo() {
   const repoDir = fs.mkdtempSync(path.join(scratch, 'repo-'));

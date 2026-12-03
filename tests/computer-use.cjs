@@ -27,7 +27,10 @@ const { AgentOrchestrator, SemanticBrowserEngine, OSDriver, runVerifiedMessaging
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
 app.on('window-all-closed', () => {});
-process.once('exit', () => fs.rmSync(scratch, { recursive: true, force: true }));
+process.once('exit', () => {
+  try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }); }
+  catch (error) { console.warn('Fixture profile cleanup:', error.code); }
+});
 
 const cases = [];
 function test(name, run) { cases.push({ name, run }); }
@@ -2300,6 +2303,7 @@ server.listen(0, '127.0.0.1', async () => {
     if (process.env.PETPILOT_TEST_REPORT) {
       fs.writeFileSync(process.env.PETPILOT_TEST_REPORT, JSON.stringify(measurements, null, 2));
     }
+    console.log(`Computer Use results: ${measurements.filter(({ result }) => result === 'pass').length}/${measurements.length} passed`);
   } catch (error) {
     console.error(error);
     process.exitCode = 1;
@@ -2309,6 +2313,9 @@ server.listen(0, '127.0.0.1', async () => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.destroy();
       }
+    } catch (error) {
+      console.error('Fixture browser cleanup failed:', error);
+      process.exitCode = 1;
     } finally {
       server.closeAllConnections();
       server.close();

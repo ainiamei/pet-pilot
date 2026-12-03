@@ -20,7 +20,10 @@ const title = 'Pilot desktop fixture';
 const platform = process.platform;
 app.setPath('userData', dir);
 app.on('window-all-closed', () => {});
-process.once('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
+process.once('exit', () => {
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  catch (error) { console.warn('Fixture profile cleanup:', error.code); }
+});
 buildSync({ stdin: { resolveDir: root, loader: 'ts', contents: [
   "export { AgentOrchestrator } from './src/main/agent/orchestrator'",
   "export { OSDriver } from './src/main/drivers/osDriver'",
@@ -126,13 +129,15 @@ async function runGestures(front) {
   };
   try {
   const initial = await tool('screenshot', { displayIndex });
+  assert.ok(initial.data?.observationId, initial.text);
   const opened = await tool('hover_and_click', { observationId: initial.data.observationId, displayIndex,
     hoverX: menu.x, hoverY: menu.y, subTarget: 'Choose hover child' });
   const fresh = await tool('screenshot', { displayIndex });
+  assert.ok(fresh.data?.observationId, fresh.text);
   const scrolled = await tool('scroll_until_visible', { observationId: fresh.data.observationId, displayIndex,
     x: row.x, y: row.y, direction: 'down', targetText: 'Find row twenty' });
   const evidence = { clicked_menu_once: JSON.parse(fs.readFileSync(stateFile, 'utf8')).menuClicks === 1,
-    target_found: Boolean(scrolled.data.found), reached_within_limit: scrolled.data.count >= 4 && scrolled.data.count <= 8 };
+    target_found: Boolean(scrolled.data?.found), reached_within_limit: scrolled.data?.count >= 4 && scrolled.data?.count <= 8 };
   return { caseId: 3, task: '原生菜单悬停连点与滚动寻标', passed: Object.values(evidence).every(Boolean), evidence,
     status: 'evaluated', toolResults: [opened.text.split('\n')[0], scrolled.text.split('\n')[0]],
     observations: observed.filter((row) => !row[0] || !row[1] || !row[2] || row[3]) };
@@ -212,6 +217,24 @@ async function runMacro(front) {
     evidence: { recorded_query: '苹果', replayed_query: '香蕉', widened_by: 180, moved_by: 90, correct_replays: 2, reused_anchor: true } };
 }
 
+async function runWindowsSemantic(front) {
+  const tree = await driver.inspectAppSemanticTree(front.appName);
+  assert.ok(tree.trusted, 'Windows UI Automation tree unavailable');
+  const field = tree.elements.find(({ label }) => label === 'Display name');
+  const button = tree.elements.find(({ label }) => label === 'Confirm fixture');
+  assert.ok(field && button, 'Windows semantic fixture controls missing');
+  const write = await driver.performVerifiedSemanticAction(field, front.windowId, 'set_value', 'Verified Windows');
+  assert.ok(write.ok, write.error);
+  await wait(200);
+  const before = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const pressed = await driver.pressVerifiedElement(front.appName, button.ref, button.label, front.windowId);
+  await wait(200);
+  const after = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const evidence = { field_readback: before.display === 'Verified Windows', preserved_sibling: before.legal === 'Preserve this',
+    pressed_once: pressed && before.clicks === 0 && after.clicks === 1 };
+  return { caseId: 5, task: 'Windows 原生控件读回与单次触发', passed: Object.values(evidence).every(Boolean), status: 'evaluated', evidence };
+}
+
 app.whenReady().then(async () => {
   const results = [];
   let status = 'blocked';
@@ -241,8 +264,11 @@ app.whenReady().then(async () => {
       execFileSync('swiftc', [path.join(__dirname, 'native-desktop-fixture.swift'), '-o', fixture], { timeout: 30000 });
       child = spawn(fixture, macroOnly ? [stateFile, macroControl] : [stateFile], { stdio: 'ignore' });
     } else {
-      child = spawn('powershell.exe', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'native-desktop-fixture.ps1'), stateFile], { stdio: 'ignore' });
+      child = spawn('powershell.exe', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'native-desktop-fixture.ps1'), stateFile],
+        { stdio: ['ignore', 'ignore', 'pipe'] });
     }
+    let fixtureError = '';
+    child.stderr?.on('data', (chunk) => { fixtureError = (fixtureError + chunk).slice(-2400); });
     let front;
     for (let attempt = 0; attempt < 30; attempt++) {
       front = await driver.observeDesktopContext();
@@ -250,10 +276,24 @@ app.whenReady().then(async () => {
       front = undefined;
       await wait(220);
     }
-    if (!front) throw new Error('benchmark_native_fixture_not_in_foreground');
+    if (!front) {
+      if (platform === 'win32') {
+        const raw = await driver.runNative(['observe-context']).then(JSON.parse).catch((error) => ({ error: error.message }));
+        const interactive = execFileSync('powershell.exe', ['-NoProfile', '-Command',
+          '@{session=(Get-Process -Id $PID).SessionId; interactive=[Environment]::UserInteractive} | ConvertTo-Json -Compress'],
+        { encoding: 'utf8', timeout: 5000 });
+        console.error(JSON.stringify({ fixtureStarted: fs.existsSync(stateFile), fixtureExit: child.exitCode,
+          foregroundIdentified: Boolean(raw.windowId), driverError: raw.error, fixtureError: fixtureError.trim(), session: JSON.parse(interactive) }));
+      }
+      throw new Error('benchmark_native_fixture_not_in_foreground');
+    }
     browser = new SemanticBrowserEngine();
     if (macroOnly) results.push(await runMacro(front));
-    else if (process.env.PETPILOT_DESKTOP_GESTURES === '1') results.push(await runGestures(front));
+    else if (process.env.PETPILOT_DESKTOP_GESTURES === '1') {
+      try { results.push(await runGestures(front)); }
+      catch (error) { results.push({ caseId: 3, task: '原生菜单悬停连点与滚动寻标', passed: false, status: 'failed', failure: error.message }); }
+      if (platform === 'win32' && process.env.PETPILOT_DESKTOP_GESTURES_ONLY === '1') results.push(await runWindowsSemantic(front));
+    }
     if (!macroOnly && process.env.PETPILOT_DESKTOP_GESTURES_ONLY !== '1') {
       const capture = driver.captureScreenClean;
       driver.captureScreenClean = async () => { throw new Error('The native semantic benchmark only observes the fixture tree.'); };
