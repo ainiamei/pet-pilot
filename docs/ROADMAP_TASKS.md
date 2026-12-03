@@ -293,7 +293,7 @@ flowchart LR
 #### 3) 验收标准（Acceptance Criteria）
 - [ ] `wc -l src/renderer/workbench/WorkbenchApp.tsx` 小于等于 `650` 行；深色/浅色主题切换、快捷键、受控浏览器侧栏、所有 Tab 交互与重构前 100% 一致。
 - [x] 主渲染包 `workbench-*.js` 构建体积下降约 17%，非首屏 Tab 拆分为独立 chunk。
-- [x] macOS arm64 上执行 `PETPILOT_TEST_NATIVE_CAPTURE=1 npm run verify:all` 退出码为 `0`。
+- [x] macOS arm64 与 Windows x64 上的 `npm run verify:all` 均通过。macOS 的原生截屏附加用例单独复测通过。[Windows 验收记录](https://github.com/ainiamei/pet-pilot/actions/runs/47034164941)
 
 ---
 

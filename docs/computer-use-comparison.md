@@ -29,6 +29,8 @@ PETPILOT_BENCH_CASES=1,2,3,4,5,6,7,8 PETPILOT_BENCH_STRICT=1 npm run benchmark:c
 
 同日的回归测试在 macOS 通过 89/89 项，在 Windows x64 通过 88/88 项。Windows 原生 UI Automation 夹具验证了控件写入后的读回、相邻字段保留和按钮仅触发一次。macOS 原生录制回放夹具验证了窗口增宽 180px、按钮移动 90px 后，连续两次填入新参数并点击移动后的正确控件。
 
+`f9a8dbf` 复测了本轮复现过误判的两条实际任务。使用 `qwen3:8b` 时，网页报表生成可编辑 Word、五字段草稿仅填不提交均独立完成，7/7 项结果检查通过，误判完成为 0。草稿保留了归属部门，Word 核对了可编辑段落、金额与实际交付文件。macOS 和 Windows x64 的全量门禁均通过，Computer Use 各通过 91/91 项，Windows 原生桌面测试通过 2/2 项。macOS 最新的原生悬停和滚动组合用例仍待复验。[Windows 验收记录](https://github.com/ainiamei/pet-pilot/actions/runs/47034164941)
+
 ## 下一轮对比优先级
 
 1. 用同一套可复位页面、测试账户、任务描述和时限运行三款产品。分别记录独立完成率、误动作、误判完成、接管次数和端到端耗时，同时注明每款产品的模型和权限模式。
