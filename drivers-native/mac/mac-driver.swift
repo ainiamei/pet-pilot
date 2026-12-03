@@ -644,11 +644,11 @@ func inspectElementAtPoint(x: Double, y: Double) -> [String: Any] {
 }
 
 // Fast on-device Apple Vision OCR (maps Vision bottom-left [0..1] coords to screen top-left logical coords!)
-func performVisionOCR(cgImage: CGImage, displayBounds: CGRect, maxItems: Int = 90, useCPU: Bool = false) -> [[String: Any]] {
+func performVisionOCR(cgImage: CGImage, displayBounds: CGRect, maxItems: Int = 90, useCPU: Bool = false, quickDigits: Bool = false) -> [[String: Any]] {
     let req = VNRecognizeTextRequest()
-    req.recognitionLevel = .accurate
-    req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-    req.usesLanguageCorrection = true
+    req.recognitionLevel = quickDigits ? .fast : .accurate
+    req.recognitionLanguages = quickDigits ? ["en-US"] : ["zh-Hans", "zh-Hant", "en-US"]
+    req.usesLanguageCorrection = !quickDigits
     if useCPU, #available(macOS 14.0, *), let stages = try? req.supportedComputeStageDevices {
         for (stage, devices) in stages {
             if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
@@ -1373,7 +1373,9 @@ func handleCommand(_ cArgs: [String]) -> String {
                 return "{\"ok\":false,\"ocr\":[]}"
             }
             let bounds = CGRect(x: dx, y: dy, width: dw, height: dh)
-            let ocr = performVisionOCR(cgImage: cgImg, displayBounds: bounds, useCPU: cArgs.dropFirst(6).first == "cpu")
+            let mode = cArgs.dropFirst(6).first
+            let ocr = performVisionOCR(cgImage: cgImg, displayBounds: bounds,
+                                       useCPU: mode == "cpu" || mode == "digits", quickDigits: mode == "digits")
             return jsonString(["ok": true, "ocr": ocr])
         }
         return "{\"ok\":false,\"ocr\":[]}"

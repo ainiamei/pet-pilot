@@ -694,12 +694,20 @@ export class OSDriver {
     return Array.isArray(data.ocr) ? data.ocr : [];
   }
 
-  async recognizeImageText(file: string): Promise<string> {
+  async recognizeImageText(file: string, digitCount?: number): Promise<string> {
     if (process.platform !== 'darwin') return '';
     // Keep attachment OCR separate from the interactive driver queue and any GPU inference.
-    const data = await this.runNativeOneShot(['ocr-file', file, '0', '0', '1000', '1000', 'cpu'], 12000)
-      .then((raw) => JSON.parse(raw) as { ocr?: OcrTextBlock[] }).catch(() => undefined);
-    return (data?.ocr ?? []).map((entry) => entry.text).join('\n').slice(0, 12_000);
+    const read = async (mode: 'cpu' | 'digits', timeout: number) => {
+      const data = await this.runNativeOneShot(['ocr-file', file, '0', '0', '1000', '1000', mode], timeout)
+        .then((raw) => JSON.parse(raw) as { ocr?: OcrTextBlock[] }).catch(() => undefined);
+      return data?.ocr?.map((entry) => entry.text).join('\n').slice(0, 12_000) || '';
+    };
+    if (digitCount) {
+      const fast = await read('digits', 8000);
+      const found = new Set((fast.normalize('NFKC').match(/[0-9]+/g) ?? []).filter((item) => item.length === digitCount));
+      if (found.size === 1) return fast;
+    }
+    return read('cpu', 24000);
   }
 
   private async captureMacScreen(displayId: number, bounds: CapturedScreen['displayBounds'], width: number, withOcr: boolean) {

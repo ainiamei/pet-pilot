@@ -67,13 +67,17 @@ function requestsImageText(text: string): boolean {
     /OCR|文字|文本|字[符母]|数字|号码|代码|编号|\b(?:text|digits?|numbers?|characters?|code)\b/i.test(text);
 }
 
-function exactImageDigits(prompt: string, recognized: string): string | undefined {
+function exactImageDigitCount(prompt: string): number | undefined {
   const words = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
   const english = /^(?:please\s+)?(?:read|extract|transcribe|recognize)\s+(?:the\s+)?(?:\d+[-\s]digit\s+)?(?:code|digits?|numbers?)\s+(?:in|from|on)\s+(?:the\s+)?(?:attached\s+)?(?:image|screenshot)[.!?]\s*(?:answer|reply|respond|output|return)\s+(?:with\s+)?only\s+(?:the\s+)?(\w+)[-\s]+digits?[.!?\s]*$/i.exec(prompt.trim())?.[1]?.toLowerCase();
   const chinese = /^(?:请)?(?:读出|读取|识别|提取)(?:这张|该|附件中的)?(?:图片|图像|截图)(?:中|里)?的?(?:\d{1,2}位|[一二三四五六七八九十]位)?(?:数字|代码|编号|号码)[。！]\s*只(?:需)?(?:回复|输出|返回|回答)(?:这|该|那)?\s*(\d{1,2}|[一二三四五六七八九十])\s*位数字[。！？\s]*$/.exec(prompt.trim())?.[1];
   const count = english ? (Number(english) || words.indexOf(english))
     : chinese ? (Number(chinese) || '〇一二三四五六七八九十'.indexOf(chinese)) : 0;
-  if (!Number.isInteger(count) || count < 1 || count > 24) return;
+  if (Number.isInteger(count) && count >= 1 && count <= 24) return count;
+}
+
+function exactImageDigits(count: number | undefined, recognized: string): string | undefined {
+  if (!count) return;
   const matches = [...new Set((recognized.normalize('NFKC').match(/[0-9]+/g) ?? []).filter((item) => item.length === count))];
   if (matches.length === 1) return matches[0];
 }
@@ -1226,10 +1230,11 @@ ${message.attachments.join('\n')}` : '';
           if (images && !multimodal && urls?.length && !message.attachmentDescription) {
             this.onPresenceChange({ phase: 'planning', statusText: '正在识读图像附件…', sessionId: session.id });
             const localText: string[] = [];
+            const digitCount = exactImageDigitCount(message.content);
             if (this.modelRouter.usesBundledText(settings.ai) && requestsImageText(message.content)) {
               for (const file of images.files) {
                 abortController.signal.throwIfAborted();
-                const read = await this.osDriver.recognizeImageText?.(file);
+                const read = await this.osDriver.recognizeImageText?.(file, digitCount);
                 if (read?.trim()) localText.push(read.trim());
               }
             }
@@ -1237,7 +1242,7 @@ ${message.attachments.join('\n')}` : '';
               message.attachmentDescription = localText.join('\n\n');
               if (!resume && message === userMsg && message.attachments?.length === images.files.length &&
                   !requestsImageGeneration(message.content)) {
-                exactAttachmentAnswer = exactImageDigits(message.content, message.attachmentDescription);
+                exactAttachmentAnswer = exactImageDigits(digitCount, message.attachmentDescription);
               }
             } else {
               const report = await this.modelRouter.analyzeUserImages(settings.ai, urls, message.content, abortController.signal);
