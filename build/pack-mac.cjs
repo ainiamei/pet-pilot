@@ -92,7 +92,7 @@ async function pack() {
           const target = path.join(context.appOutDir, context.packager.appInfo.productFilename + '.app', 'Contents', 'Resources', 'offline', 'models');
           await fs.mkdir(target, { recursive: true });
           // Keep build inputs and the App independent while sharing APFS blocks when available.
-          const modelFiles = ['text.gguf', 'image.safetensors', 'vision.gguf', 'vision-projector.gguf'];
+          const modelFiles = ['text.gguf', 'image.safetensors', 'vision.gguf', 'vision-projector.gguf', 'embedding.gguf'];
           for (const file of modelFiles) {
             await run('/bin/cp', ['-c', path.join(resource.from, 'models', file), path.join(target, file)]);
           }

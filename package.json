@@ -1,6 +1,6 @@
 {
   "name": "pet-pilot",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "PetPilot (灵爪助手) - Embodied Desktop Pet + General AI Agent & Hybrid Computer Use Client for macOS & Windows",
   "main": "./out/main/index.js",
   "author": "PetPilot",

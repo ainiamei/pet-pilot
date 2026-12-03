@@ -1,4 +1,5 @@
 import type { AgentSession, BrowserProfile, ChatMessage } from '../../shared/types';
+import type { HarnessMemory } from './harnessMemory';
 import type { ObservationSurface } from './actionObservations';
 import { collectHarnessEvidence, type HarnessEvidence } from './harnessEvidence';
 
@@ -9,6 +10,8 @@ export interface HarnessReplayValidator {
 interface LearningContext {
   replay?: HarnessReplayValidator;
   browserProfile?: BrowserProfile;
+  origin?: string;
+  memory?: HarnessMemory;
 }
 
 function terms(text: string): Set<string> {
@@ -76,20 +79,31 @@ export function learnHarness(
   const warnings = new Set<string>();
   const surfaces = new Set<ObservationSurface>();
   const adaptiveSurfaces = new Set<ObservationSurface>();
-  if (query.size < 3) return { observeFirst: false, hints: [], surfaces, adaptiveSurfaces };
+  const scopedSurfaces = new Set<ObservationSurface>();
+  const scopedActions = new Set<HarnessEvidence['action']>();
+  for (const entry of context.memory?.match(workspace, input, context.browserProfile, context.origin) ?? []) {
+    if (entry.outcome === 'verified' && context.replay?.check(entry.surface) !== 'passed') continue;
+    scopedSurfaces.add(entry.surface);
+    scopedActions.add(entry.action);
+    hints.add(entry.outcome === 'feedback'
+      ? '同一目标曾有误操作反馈。先重新观察，并检查是否已有结果再操作。'
+      : '同一目标已有经核验的经验。按当前控件或文件状态执行，并读回验收。');
+  }
+  if (query.size < 3) return { observeFirst: false, hints: [...hints], surfaces, adaptiveSurfaces, scopedSurfaces, scopedActions };
 
   for (const session of sessions.filter((item) => item.workspaceDir === workspace).slice(0, 25)) {
     const messages = session.messages.slice(-80);
     const users = new Map(messages.filter((message) => message.role === 'user').map((message) => [message.id, message]));
     for (let i = messages.length - 1; i >= 1; i--) {
       const reply = messages[i];
-      if (reply.role !== 'assistant' || !reply.toolCalls?.length) continue;
+      if (reply.role !== 'assistant' || reply.harnessForgotten || context.memory?.isRevoked(reply.id) || !reply.toolCalls?.length) continue;
       const user = reply.taskOriginId ? users.get(reply.taskOriginId) : messages[i - 1];
       if (!user || user.role !== 'user' || user.id === currentMessageId || !similar(query, user.content)) continue;
 
       const evidence = collectHarnessEvidence(reply);
       if (!evidence) continue;
       const surface = surfaceFor(evidence);
+      if (surface === 'browser' && reply.harnessRetained) continue;
       if (!surface || (surface === 'browser' && reply.harnessBrowserProfile && reply.harnessBrowserProfile !== context.browserProfile)) continue;
 
       if (evidence.outcome === 'feedback') {
@@ -106,5 +120,5 @@ export function learnHarness(
       }
     }
   }
-  return { observeFirst: surfaces.size > 0 || adaptiveSurfaces.size > 0, hints: [...warnings, ...hints].slice(0, 3), surfaces, adaptiveSurfaces };
+  return { observeFirst: surfaces.size > 0 || adaptiveSurfaces.size > 0 || scopedSurfaces.size > 0, hints: [...warnings, ...hints].slice(0, 3), surfaces, adaptiveSurfaces, scopedSurfaces, scopedActions };
 }

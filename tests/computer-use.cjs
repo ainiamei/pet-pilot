@@ -157,6 +157,31 @@ test('1. explicit chat cannot dispatch a model tool call and stop is session-sco
   assert.equal(fs.existsSync(target), false);
 });
 
+test('1. original named deliverables cannot be narrowed to one model-selected check', async ({ browser }) => {
+  const first = 'contract-one.txt';
+  const second = 'contract-two.txt';
+  const protectedFile = 'contract-source.txt';
+  fs.writeFileSync(path.join(scratch, protectedFile), 'protected original');
+  const run = orchestrate(browser, [
+    checks(file(first)), write(first, 'first output'), '所有文件都已生成。',
+    [['read_file', { path: second }]], write(second, 'second output'), '第二份文件已生成。'
+  ]);
+  const initial = await run.run('safe_code', '请生成 ' + first + ' 和 ' + second + '；保留 ' + protectedFile + ' 原样。');
+  assert.equal(status(initial), 'partially_completed', initial.messages.at(-1).content);
+  assert.equal(initial.checkpoint?.requirements?.outputs.length, 2);
+  assert.equal(initial.messages.at(-1).requirements.find(({ label }) => label.includes(second))?.passed, false);
+  const firstTime = fs.statSync(path.join(scratch, first)).mtimeMs;
+  const resumed = await run.orchestrator.resumeTask(initial.id, initial.checkpoint.assistantMessageId);
+  assert.equal(status(resumed), 'completed', JSON.stringify({
+    content: resumed.messages.at(-1).content, checks: resumed.checkpoint?.checks,
+    requirements: resumed.checkpoint?.requirements,
+    calls: resumed.messages.at(-1).toolCalls?.map(({ name, status, result }) => ({ name, status, result }))
+  }));
+  assert.equal(fs.statSync(path.join(scratch, first)).mtimeMs, firstTime);
+  assert.equal(fs.readFileSync(path.join(scratch, second), 'utf8'), 'second output');
+  assert.equal(fs.readFileSync(path.join(scratch, protectedFile), 'utf8'), 'protected original');
+});
+
 test('1. a queued run with a missing explicit session cannot create a default workspace', async ({ browser }) => {
   let recreated = false;
   const run = orchestrate(browser, [], { dependencies: { store: {
@@ -613,13 +638,10 @@ test('3. only replay-approved browser evidence changes the live observation guar
     [['browser_control', { action: 'snapshot' }]],
     batch(approvalUrl, '确认支付测试'),
     '该批次等待重新核对。'
-  ], { ai: { requireApprovalForSensitive: true }, dependencies: {
-    harnessReplay: { check: () => 'passed' }
-  } });
-  guardedApproval.orchestrator.store.getSessions = () => [guardedApproval.session, history];
+  ], { ai: { requireApprovalForSensitive: true, harnessLearningEnabled: false } });
   const pending = guardedApproval.run('computer_use', prompt);
   try {
-    const approval = await until(() => guardedApproval.phases.at(-1)?.pendingApproval, 'Sensitive learned batch still needs approval');
+    const approval = await until(() => guardedApproval.phases.at(-1)?.pendingApproval, 'A first sensitive batch still needs approval without history');
     await replaceRemark(approvalView);
     guardedApproval.orchestrator.resolveApproval(approval.id, true);
     const blocked = (await pending).messages.at(-1);
@@ -1259,6 +1281,36 @@ test('11. approval shows live account and recipient, then refuses a changed dest
   run.orchestrator.resolveApproval(pending.id, true);
   assert.equal(status(await completion), 'needs_verification');
   assert.equal(await page.executeJavaScript('window.sends'), 0);
+});
+
+test('11. an approved submit cannot switch between identically labeled accounts', async ({ browser, origin }) => {
+  const url = origin + '/approval';
+  await browser.navigate(url);
+  const page = currentContents(url);
+  await page.executeJavaScript(`document.querySelector('#account').outerHTML =
+    '<select id="account" aria-label="Account selector"><option value="north">Same account label</option><option value="south">Same account label</option></select>'`);
+  const snapshot = await browser.snapshot();
+  const account = browser.listNamedFields().find(({ label }) => label === 'Account selector');
+  assert.ok(account?.ref, 'account selector was not observed');
+  const args = { action: 'click_ref', ref: findRef(snapshot, 'Send draft fixture'), accountRef: account.ref, intent: 'send' };
+  const run = orchestrate(browser, [[['browser_control', args]], '需要重新确认账号。'], {
+    ai: { requireApprovalForSensitive: true, harnessLearningEnabled: false }
+  });
+  const completion = run.run();
+  try {
+    const approval = await until(() => run.phases.at(-1)?.pendingApproval, 'Account approval never requested');
+    assert.match(approval.detail, /Same account label/);
+    await page.executeJavaScript("document.querySelector('#account').value='south'");
+    run.orchestrator.resolveApproval(approval.id, true);
+    const result = await completion;
+    assert.equal(status(result), 'needs_verification');
+    assert.equal(await page.executeJavaScript('window.sends'), 0);
+  } finally {
+    if (run.orchestrator.isBusy()) {
+      run.orchestrator.stopActiveRun();
+      await completion;
+    }
+  }
 });
 
 test('11. an unchanged approved submit reaches the intended page exactly once', async ({ browser, origin }) => {

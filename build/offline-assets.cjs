@@ -26,6 +26,10 @@ const weights = [
   ['licenses/Qwen3-4B.txt', sources.text + 'LICENSE', '5de36594c10839788a8c589443a8ef9d8b8d17c65a1b5807206ae037fc36c6bd'],
   ['licenses/Stable-Diffusion-1.5.txt', 'https://raw.githubusercontent.com/CompVis/stable-diffusion/69ae4b35e0a0f6ee1af8bb9a5d0016ccb27e36dc/LICENSE',
     'be351ebe7ac01bcdbb018639aadcfd38f136b7dc3f2a3d4d3a24db51d1b210ef'],
+  ['models/embedding.gguf', 'https://huggingface.co/CompendiumLabs/bge-small-zh-v1.5-gguf/resolve/5bf683e6a1bd454bbb60ba051088c50731d63fcb/bge-small-zh-v1.5-q8_0.gguf',
+    '5a88d266870fbd27c6f329df60de80e2d4cf3bbd5e6f080bd5c1b2e5abb12039'],
+  ['licenses/BGE.txt', 'https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE',
+    '587a673933425dbc36ec61268d3b954051b2d3ef3c9b322ede357976055ffdd5'],
   ...require('./offline-vision-assets.cjs')
 ];
 const nativePlatform = `${process.platform}-${process.arch}`;

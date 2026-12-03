@@ -79,6 +79,7 @@ export interface ToolExecutionContext {
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
   observedBatchSubjects?: ReadonlyMap<string, string>;
+  verifyBrowserBinding?: () => Promise<void>;
   allowBrowserDownloads?: boolean;
   browserProgress?: BrowserProgress;
   browserEffects?: BrowserEffectJournal;
@@ -1568,7 +1569,8 @@ async function handleBrowserControl(
       return { text: '指定回执在本次操作前已经存在，无法证明新操作已完成。请先核对现有回执。', outcome: 'blocked' };
     }
   }
-  const reserve = () => {
+  const reserve = async () => {
+    await ctx.verifyBrowserBinding?.();
     ctx.signal.throwIfAborted();
     if (effect) ctx.browserEffects!.reserve(effect.key, effect.kind, receiptCheck, originTabId);
   };
@@ -1595,6 +1597,7 @@ async function handleBrowserControl(
     if (new Set(edits.map((edit) => edit.label)).size !== edits.length) {
       return { text: '批量填写包含重复字段，请核对标签。', outcome: 'blocked' };
     }
+    await ctx.verifyBrowserBinding?.();
     const result = await ctx.browserEngine.fillFields(args.url, edits, ctx.signal, ctx.observedBatchSubjects);
     ({ message: note, snapshot: snap, outcome } = result);
     if (outcome === 'verified') browserVerifications = result.verifications;
@@ -1605,7 +1608,7 @@ async function handleBrowserControl(
       outcome = 'blocked';
     } else {
       const files = Array.isArray(args.files) ? args.files.map((file) => path.resolve(ctx.currentCwd, String(file))) : [];
-      reserve();
+      await reserve();
       const result: BrowserActionResult = action === 'click_ref' ? await ctx.browserEngine.clickRef(ref, ctx.signal) :
         action === 'fill_ref' ? await ctx.browserEngine.fillRef(ref, String(args.text ?? ''), args.pressEnter === true, ctx.signal) :
           action === 'select_ref' ? await ctx.browserEngine.selectOptionRef(ref, String(args.option || args.text || ''), ctx.signal) :
@@ -1615,7 +1618,7 @@ async function handleBrowserControl(
   } else if (action === 'hover_ref') {
     ({ message: note, snapshot: snap, outcome } = await ctx.browserEngine.hoverRef(ref, ctx.signal));
   } else if (action === 'press_key') {
-    reserve();
+    await reserve();
     ({ message: note, snapshot: snap, outcome } = await ctx.browserEngine.pressPageKey(String(args.key || args.text || ''), ctx.signal));
   } else if (action === 'wait_for_text' || action === 'wait_for') {
     const expected = String(args.expected ?? args.text ?? '').trim();

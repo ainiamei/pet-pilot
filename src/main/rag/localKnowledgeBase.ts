@@ -4,8 +4,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
 import * as zlib from 'zlib';
-import { randomUUID } from 'node:crypto';
-import { allowBundledFallback, useBundledText } from '../models/offlineModels';
+import { createHash, randomUUID } from 'node:crypto';
+import { allowBundledFallback, bundledEmbeddingReady, embedLocally, localEmbeddingVersion, useBundledText } from '../models/offlineModels';
 import { providerUnavailable } from '../agent/modelAvailability';
 import { compatibleModelEndpoint, modelBaseUrl, modelFetch } from '../agent/modelTransport';
 import {
@@ -26,6 +26,7 @@ interface StoredChunk {
   text: string;
   tokens: string[];
   vector?: number[];
+  vectorModel?: string;
 }
 
 interface PersistedRagIndex {
@@ -188,6 +189,7 @@ export class LocalKnowledgeBase {
   private versions = new Map<string, Map<string, string>>();
   private watchers = new Map<string, { handles: fs.FSWatcher[]; pending: Set<string>; timer?: NodeJS.Timeout }>();
   private indexQueue: Promise<unknown> = Promise.resolve();
+  private backfill?: Promise<void>;
   private closed = false;
   private getAiConfig?: () => AIModelConfig;
   private onStatusChange?: (st: KnowledgeBaseStatus) => void;
@@ -202,6 +204,7 @@ export class LocalKnowledgeBase {
     for (const source of this.sources) {
       this.watchSource(source, true);
     }
+    if (bundledEmbeddingReady()) setImmediate(() => { void this.migrateLocalVectors(); });
   }
 
   private load(): void {
@@ -416,7 +419,7 @@ export class LocalKnowledgeBase {
 
     // Keyword search updates immediately. Embedding failures leave the fresh text searchable.
     const config = this.getAiConfig?.();
-    if (config && fresh.length) {
+    if ((config || bundledEmbeddingReady()) && fresh.length) {
       void this.embedChunks(fresh, config).then(() => {
         if (this.closed || !this.sources.includes(source) || !fresh.some((chunk) => this.chunks.includes(chunk))) return;
         this.updateSourceCounts(source);
@@ -489,10 +492,51 @@ export class LocalKnowledgeBase {
     return chunks;
   }
 
+  private embeddingModel(config?: AIModelConfig): string | undefined {
+    if (bundledEmbeddingReady()) return localEmbeddingVersion;
+    if (!config || useBundledText(config) || allowBundledFallback(config) && providerUnavailable(config)) return;
+    return createHash('sha256').update(JSON.stringify([
+      config.provider, config.baseUrl, config.embeddingModel ?? (config.provider === 'ollama' ? 'nomic-embed-text' : 'text-embedding-v3')
+    ])).digest('hex');
+  }
+
+  private migrateLocalVectors(): Promise<void> {
+    if (this.closed || !bundledEmbeddingReady() || !this.chunks.some((chunk) => chunk.vectorModel !== localEmbeddingVersion)) return Promise.resolve();
+    if (this.backfill) return this.backfill;
+    const work = this.indexQueue.then(async () => {
+      const stale = this.chunks.filter((chunk) => chunk.vectorModel !== localEmbeddingVersion).slice(0, 48);
+      await this.embedChunks(stale);
+      if (!this.closed && stale.some((chunk) => chunk.vectorModel === localEmbeddingVersion)) {
+        this.save();
+        this.onStatusChange?.(this.getStatus());
+        const nextBatch = setTimeout(() => { void this.migrateLocalVectors(); }, 250);
+        nextBatch.unref();
+      }
+    }).catch(() => {}).finally(() => { this.backfill = undefined; });
+    this.indexQueue = this.backfill = work;
+    return work;
+  }
+
+  resolveSource(chunkId: string): string | undefined {
+    const chunk = this.chunks.find((item) => item.id === chunkId);
+    const source = chunk && this.sources.find((item) => item.id === chunk.sourceId);
+    if (!chunk || !source) return;
+    try {
+      const file = fs.realpathSync(chunk.sourcePath);
+      const root = fs.realpathSync(source.path);
+      if (!fileVersion(file)) return;
+      if (fs.statSync(root).isFile()) return file === root ? file : undefined;
+      const relative = path.relative(root, file);
+      if (relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return file;
+    } catch {}
+  }
+
   private async fetchEmbeddingsBatch(
     texts: string[],
-    aiConfig?: AIModelConfig
+    aiConfig?: AIModelConfig,
+    query = false
   ): Promise<number[][] | null> {
+    if (bundledEmbeddingReady()) return embedLocally(texts, query);
     if (!aiConfig || texts.length === 0 || useBundledText(aiConfig) ||
         (allowBundledFallback(aiConfig) && providerUnavailable(aiConfig))) return null;
     try {
@@ -544,13 +588,21 @@ export class LocalKnowledgeBase {
     }
   }
 
-  private async embedChunks(chunks: StoredChunk[], config: AIModelConfig): Promise<void> {
-    for (let offset = 0; offset < Math.min(chunks.length, 96); offset += 10) {
+  private async embedChunks(chunks: StoredChunk[], config?: AIModelConfig): Promise<void> {
+    const model = this.embeddingModel(config);
+    if (!model) return;
+    const limit = model === localEmbeddingVersion ? chunks.length : Math.min(chunks.length, 96);
+    for (let offset = 0; offset < limit; offset += 8) {
       if (this.closed) return;
-      const batch = chunks.slice(offset, Math.min(offset + 10, 96));
+      const batch = chunks.slice(offset, Math.min(offset + 8, limit));
       const vectors = await this.fetchEmbeddingsBatch(batch.map((chunk) => `${chunk.heading}\n${chunk.text}`), config);
       if (!vectors) return;
-      batch.forEach((chunk, index) => { chunk.vector = vectors[index]; });
+      batch.forEach((chunk, index) => {
+        if (vectors[index]?.length) {
+          chunk.vector = vectors[index];
+          chunk.vectorModel = model;
+        }
+      });
     }
   }
 
@@ -585,7 +637,7 @@ export class LocalKnowledgeBase {
           versions.set(file, version);
           if (chunks.length >= limit) break;
         }
-        if (aiConfig) await this.embedChunks(chunks.slice(0, limit), aiConfig);
+        if (aiConfig || bundledEmbeddingReady()) await this.embedChunks(chunks.slice(0, limit), aiConfig);
         if (this.closed || !this.sources.includes(previous ?? source)) return this.getStatus();
         this.chunks = this.chunks.filter((chunk) => chunk.sourceId !== id).concat(chunks.slice(0, limit));
         this.versions.set(id, versions);
@@ -616,6 +668,7 @@ export class LocalKnowledgeBase {
     topK = 5,
     aiConfig?: AIModelConfig
   ): Promise<KnowledgeChunkHit[]> {
+    if (query.trim()) await this.migrateLocalVectors();
     const chunks = this.chunks;
     if (!query.trim() || chunks.length === 0) return [];
 
@@ -659,9 +712,10 @@ export class LocalKnowledgeBase {
 
     // Optional Query Vector if indexed chunks contain vectors
     let queryVec: number[] | null = null;
-    const anyVector = chunks.some((c) => c.vector && c.vector.length > 0);
-    if (anyVector && aiConfig) {
-      const vecBatch = await this.fetchEmbeddingsBatch([query], aiConfig);
+    const model = this.embeddingModel(aiConfig);
+    const anyVector = model && chunks.some((c) => c.vectorModel === model && c.vector?.length);
+    if (anyVector) {
+      const vecBatch = await this.fetchEmbeddingsBatch([query], aiConfig, true);
       if (vecBatch && vecBatch[0]) queryVec = vecBatch[0];
     }
 
@@ -670,11 +724,11 @@ export class LocalKnowledgeBase {
       const c = chunks[i];
       const normBm25 = maxBm25 > 0 ? bm25Raw[i] / maxBm25 : 0;
       const vecSim =
-        queryVec && c.vector && c.vector.length === queryVec.length
+        queryVec && c.vectorModel === model && c.vector && c.vector.length === queryVec.length
           ? Math.max(0, cosineSimilarity(queryVec, c.vector))
           : 0;
 
-      const usedHybrid = Boolean(queryVec && c.vector);
+      const usedHybrid = Boolean(queryVec && c.vectorModel === model && c.vector?.length === queryVec.length);
       const finalScore = usedHybrid ? vecSim * 0.55 + normBm25 * 0.45 : normBm25;
 
       if (finalScore > 0.05) {

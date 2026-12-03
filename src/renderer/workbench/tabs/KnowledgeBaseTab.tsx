@@ -330,6 +330,12 @@ export default function KnowledgeBaseTab({ model }: { model: WorkbenchState }) {
                 </pre>
                 <button type="button" className="link-btn" onClick={async () => {
                   try {
+                    const error = await window.pilotAPI.kbOpenSource(h2.chunkId);
+                    if (error) flashBanner(error);
+                  } catch (error) { flashBanner((error as Error).message); }
+                }}>打开原文</button>
+                <button type="button" className="link-btn" onClick={async () => {
+                  try {
                     await window.pilotAPI.changeCanvas({ type: 'pin', card: { kind: 'knowledge', title: h2.heading || h2.fileName,
                       source: h2.fileName, text: h2.snippet } });
                     flashBanner('已钉入灵感画布。');

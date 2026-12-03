@@ -84,6 +84,12 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
             flashBanner('已钉入灵感画布');
           } catch (error) { flashBanner((error as Error).message); }
         }}>钉入灵感画布</button>
+        {message.harnessRetained && <button type="button" className="link-btn" onClick={async () => {
+          closeMenu();
+          try {
+            if (await window.pilotAPI.forgetHarnessExperience(session.id, message.id)) flashBanner('已撤销本轮长期核验经验');
+          } catch (error) { flashBanner((error as Error).message); }
+        }}>撤销本轮核验经验</button>}
         {([['docx', 'Word'], ['pdf', 'PDF'], ['csv', 'CSV'], ['pptx', 'PPT']] as const).map(([format, label]) => (
           <button key={format} type="button" className="link-btn" onClick={() => {
             closeMenu();
@@ -348,6 +354,16 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                     }}>核验 {file.split(/[\\/]/).pop()}</button>}</React.Fragment>)}
                   </div>
                 )}
+                {Boolean(msg.requirements?.length) && <details className="turn-activity">
+                  <summary>
+                    <WorkbenchIcon name="check" />
+                    <span>交付核验 {msg.requirements?.filter((item) => item.passed).length}/{msg.requirements?.length}</span>
+                    <WorkbenchIcon name="down" />
+                  </summary>
+                  <ul className="activity-workers" aria-label="用户原始要求">
+                    {msg.requirements?.map((item, index) => <li key={index}>{item.label} <span>{item.passed ? '已核验' : '待核验'}</span></li>)}
+                  </ul>
+                </details>}
                 {msg.content && msg.runStatus !== 'running' && <ReplyActions message={msg} session={currentSession} model={model} />}
                 {!turnRunning && msg.runStatus !== 'running' && currentSession.checkpoint?.assistantMessageId === msg.id && (
                   <div className="turn-recovery">

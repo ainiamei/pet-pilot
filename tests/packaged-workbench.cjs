@@ -89,7 +89,7 @@ async function killTree(child) {
   await poll(() => child.exitCode !== null || child.signalCode, 4500, 'app_cleanup_timeout').catch(() => child.kill('SIGKILL'));
 }
 
-async function launchWorkbench(location, scratch) {
+async function launchWorkbench(location, scratch, { preserveProfile = false } = {}) {
   const isMac = process.platform === 'darwin';
   if (!isMac && process.platform !== 'win32') throw new Error('requires_macos_or_windows');
   const target = await realpath(location);
@@ -102,10 +102,12 @@ async function launchWorkbench(location, scratch) {
   const workspace = path.join(scratch, 'workspace');
   await Promise.all([mkdir(data, { recursive: true }), mkdir(workspace)]);
   await writeFile(path.join(data, '.migrated-from-pet-pilot'), '');
-  await writeFile(path.join(data, 'settings.json'), JSON.stringify({
-    workspaceDir: workspace,
-    ai: { modelMode: 'bundled', provider: 'openai', apiKey: '', baseUrl: 'http://127.0.0.1:1/v1', requireApprovalForSensitive: true }
-  }), { mode: 0o600 });
+  if (!preserveProfile) {
+    await writeFile(path.join(data, 'settings.json'), JSON.stringify({
+      workspaceDir: workspace,
+      ai: { modelMode: 'bundled', provider: 'openai', apiKey: '', baseUrl: 'http://127.0.0.1:1/v1', requireApprovalForSensitive: true }
+    }), { mode: 0o600 });
+  }
 
   const lease = createServer();
   await new Promise((resolve, reject) => {
@@ -119,7 +121,7 @@ async function launchWorkbench(location, scratch) {
   ));
   const child = spawn(executable, [
     '--user-data-dir=' + profile, '--remote-debugging-port=' + port, '--remote-debugging-address=127.0.0.1',
-    '--disable-background-networking', '--enable-logging=stderr',
+    '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost', '--enable-logging=stderr',
     // The isolated acceptance profile only stores fixture credentials.
     ...(isMac ? ['--use-mock-keychain'] : [])
   ], { stdio: 'ignore', env, cwd: path.dirname(executable), windowsHide: process.platform === 'win32' });
@@ -164,6 +166,11 @@ async function launchWorkbench(location, scratch) {
 
     return {
       resources, workspace, call, awaitTurn,
+      pendingApproval: () => devtools.evaluate('window.pilotAPI.getInitState().then(({presence}) => presence?.pendingApproval)'),
+      async sessionContains(id, expected) {
+        return devtools.evaluate(`window.pilotAPI.getInitState().then(({sessions}) => sessions.some((session) =>
+          session.id === ${JSON.stringify(id)} && session.messages.some((message) => message.content.includes(${JSON.stringify(expected)}))))`);
+      },
       modelStatus: () => devtools.evaluate('window.pilotAPI.offlineModelStatus().then(({textReady, imageReady, visionReady}) => ({textReady, imageReady, visionReady}))'),
       async visionFixture(shape = false) {
         const image = await devtools.evaluate(`(() => {

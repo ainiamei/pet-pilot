@@ -1,5 +1,7 @@
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { browserOrigin } from './harnessMemory';
+import { classifyHarnessTool, type HarnessEvidence } from './harnessEvidence';
 import type { SemanticBrowserEngine } from '../drivers/browserEngine';
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
 import { desktopControlRef, type OSDriver, type ObservedDesktopContext } from '../drivers/osDriver';
@@ -67,15 +69,20 @@ export class ActionObservations {
     private readonly visual: VisualActionState,
     private readonly resuming: boolean,
     private readonly surfaces: ReadonlySet<ObservationSurface>,
-    private readonly adaptiveSurfaces: ReadonlySet<ObservationSurface> = new Set()
+    private readonly adaptiveSurfaces: ReadonlySet<ObservationSurface> = new Set(),
+    private readonly scopedSurfaces: ReadonlySet<ObservationSurface> = new Set(),
+    private readonly scopedOrigin?: string,
+    private readonly scopedActions: ReadonlySet<HarnessEvidence['action']> = new Set()
   ) {}
 
   private active(surface: ObservationSurface) {
-    return this.resuming || this.surfaces.has(surface) || this.adaptiveSurfaces.has(surface);
+    return this.resuming || this.surfaces.has(surface) || this.adaptiveSurfaces.has(surface) || this.scopedSurfaces.has(surface);
   }
 
   private requires(surface: ObservationSurface, name: string, args: Record<string, unknown>) {
     if (this.resuming || this.surfaces.has(surface)) return true;
+    if (this.scopedSurfaces.has(surface) && this.scopedActions.has(classifyHarnessTool({ name, args }).action) &&
+        (surface !== 'browser' || this.scopedOrigin && this.scopedOrigin === browserOrigin(this.browser.getActiveTaskUrl()))) return true;
     if (!this.adaptiveSurfaces.has(surface)) return false;
     if (surface === 'browser') {
       return args.action === 'fill_fields' || args.action === 'select_ref' || args.action === 'fill_ref' && args.pressEnter !== true;

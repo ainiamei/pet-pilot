@@ -42,6 +42,7 @@ function files(config: ModelPaths = {}) {
   const selectedImage = modelPath(config.localImageModelPath, '.safetensors');
   return {
     server: path.join(root, 'llama', 'llama-server' + exe),
+    embedding: path.join(root, 'models', 'embedding.gguf'),
     diffusion: path.join(root, 'diffusion', 'sd-cli' + exe),
     text: managedText?.file ?? selectedText ?? path.join(root, 'models', 'text.gguf'),
     image: managedImage?.file ?? selectedImage ?? path.join(root, 'models', 'image.safetensors'),
@@ -128,18 +129,24 @@ interface LocalServer {
 
 let activeServer: LocalServer | undefined;
 let probeServer: LocalServer | undefined;
+let embeddingServer: LocalServer | undefined;
+let embeddingIdle: ReturnType<typeof setTimeout> | undefined;
 let quitting = false;
 
-async function startServer(instance: LocalServer, server: string, text: string, model: string, signal?: AbortSignal) {
-  const isCurrent = () => !quitting && !signal?.aborted && (activeServer === instance || probeServer === instance);
+async function startServer(instance: LocalServer, server: string, text: string, model: string, signal?: AbortSignal, embeddings = false) {
+  const isCurrent = () => !quitting && !signal?.aborted && (activeServer === instance || probeServer === instance || embeddingServer === instance);
   const port = await localPort();
   signal?.throwIfAborted();
   if (!isCurrent()) throw new Error('本地模型服务已停止。');
   const baseUrl = `http://127.0.0.1:${port}`;
   const apiKey = randomBytes(24).toString('hex');
   const args = ['--model', text, '--alias', model, '--host', '127.0.0.1', '--port', String(port),
-    '--ctx-size', '16384', '--parallel', '1', '--jinja', '--no-webui'];
-  if (process.platform === 'darwin') args.push('--n-gpu-layers', '99');
+    '--ctx-size', embeddings ? '512' : '16384', '--parallel', '1', '--no-webui'];
+  if (embeddings) args.push('--embedding', '--pooling', 'cls', '--n-gpu-layers', '0');
+  else {
+    args.push('--jinja');
+    if (process.platform === 'darwin') args.push('--n-gpu-layers', '99');
+  }
   const child = spawn(server, args, { cwd: path.dirname(server), windowsHide: true,
     env: { ...nativeEnv(), LLAMA_API_KEY: apiKey }, stdio: ['ignore', 'ignore', 'pipe'] });
   instance.child = child;
@@ -151,6 +158,7 @@ async function startServer(instance: LocalServer, server: string, text: string, 
   child.once('exit', (code) => {
     failure ??= new Error(`退出状态 ${code}`);
     if (activeServer === instance) activeServer = undefined;
+    if (embeddingServer === instance) embeddingServer = undefined;
   });
 
   try {
@@ -217,11 +225,62 @@ export async function withBundledText<T>(
   }
 }
 
+export const localEmbeddingVersion = 'bge-small-zh-v1.5-q8:5a88d266';
+const embeddingAlias = 'PetPilot-BGE';
+
+export function bundledEmbeddingReady(): boolean {
+  const { server, embedding } = files();
+  return Boolean(fileInfo(server) && fileInfo(embedding));
+}
+
+export async function embedLocally(texts: string[], query = false): Promise<number[][] | null> {
+  if (!texts.length || !bundledEmbeddingReady() || quitting) return null;
+  clearTimeout(embeddingIdle);
+  const { server, embedding } = files();
+  const instance = embeddingServer ??= { identity: embedding, users: 0 };
+  instance.users++;
+  try {
+    const connection = await (instance.ready ??= startServer(instance, server, embedding, embeddingAlias, undefined, true).catch((error) => {
+      if (embeddingServer === instance) embeddingServer = undefined;
+      throw error;
+    }));
+    const prefix = query ? '为这个句子生成表示以用于检索相关文章：' : '';
+    const input = texts.map((text) => prefix + [...text].slice(0, 390).join(''));
+    const response = await fetch(connection.baseUrl + '/embeddings', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + connection.apiKey },
+      body: JSON.stringify({ model: embeddingAlias, input, encoding_format: 'float' })
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return null;
+    }
+    const body = await response.json() as { data?: Array<{ index: number; embedding: number[] }> };
+    const rows = body.data?.sort((left, right) => left.index - right.index);
+    if (!rows || rows.length !== texts.length || !rows.every(({ index, embedding }, i) =>
+        index === i && Array.isArray(embedding) && embedding.length === 512 && embedding.every(Number.isFinite))) return null;
+    return rows.map(({ embedding }) => embedding.map((value) => Number(value.toFixed(5))));
+  } catch {
+    return null;
+  } finally {
+    if (--instance.users === 0 && embeddingServer === instance) {
+      embeddingIdle = setTimeout(() => {
+        if (embeddingServer !== instance || instance.users !== 0) return;
+        embeddingServer = undefined;
+        instance.child?.kill();
+      }, 45_000);
+      embeddingIdle.unref();
+    }
+  }
+}
+
 export function stopOfflineModels() {
   quitting = true;
   versions?.cancel();
   activeServer?.child?.kill();
   probeServer?.child?.kill();
+  clearTimeout(embeddingIdle);
+  embeddingServer?.child?.kill();
   imageJob?.abort();
 }
 

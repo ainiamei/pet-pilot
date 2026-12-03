@@ -99,6 +99,7 @@ export interface ToolCallEntry {
   status: 'running' | 'awaiting_approval' | 'done' | 'error';
   verification?: HarnessVerification;
   harnessFailure?: HarnessFailure;
+  harnessBrowserOrigin?: string;
   result?: string;
   durationMs?: number;
   screenshotDataUrl?: string;
@@ -207,7 +208,10 @@ export interface ChatMessage {
   wrongAction?: boolean;
   wrongActionToolId?: string;
   regressionCase?: RegressionCase;
+  requirements?: Array<{ label: string; passed: boolean }>;
   harnessBrowserProfile?: BrowserProfile;
+  harnessRetained?: boolean;
+  harnessForgotten?: boolean;
   executionMode?: ExecutionMode;
   artifacts?: string[];
   toolCalls?: ToolCallEntry[];
@@ -265,7 +269,15 @@ export interface BrowserEffectRecord {
   receipt?: { check: BrowserCheck; confirmed: boolean };
 }
 
+export interface TaskRequirements {
+  outputs: FileOutputCheck[];
+  minimumOutputs: number;
+  preserve: Array<{ path: string; digest: string | null }>;
+  effects: Array<BrowserEffectRecord['kind']>;
+}
+
 export interface TaskCheckpoint {
+  requirements?: TaskRequirements;
   userMessageId: string;
   assistantMessageId: string;
   checks: TaskCheck[];
@@ -314,7 +326,7 @@ export interface BackgroundTask {
   status: 'queued' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled';
   createdAt: number;
   updatedAt: number;
-  lane?: 'foreground' | 'background';
+  lane?: 'foreground' | 'background' | 'research' | 'chat';
   detail?: string;
 }
 

@@ -30,9 +30,11 @@ import { checkOfflineModelFile, managedOfflineModels, offlineModelStatus, stopOf
 import { offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
-import { DurableTasks, taskLane, type RemoteTaskOwner, type TaskInput } from './agent/durableTasks';
+import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type TaskInput } from './agent/durableTasks';
 import { recordRegression } from './agent/regressionFeedback';
 import { queueHarnessReplay } from './agent/harnessLearning';
+import { isOrdinaryChat } from './agent/quickChat';
+import { HarnessMemory } from './agent/harnessMemory';
 import { HarnessReplayGate } from './agent/harnessReplay';
 import { PersonalEvents } from './connectors/personalEvents';
 import { auditOfficeDelivery } from './office/deliveryAudit';
@@ -152,6 +154,7 @@ let sharedModelRouter: ModelRouter;
 let orchestrator: AgentOrchestrator;
 let backgroundOrchestrator: AgentOrchestrator;
 let harnessReplay: HarnessReplayGate;
+let harnessMemory: HarnessMemory;
 let remoteGateway: RemoteGateway;
 let remoteChannels: RemoteChannels;
 let personalAgenda: PersonalAgendaConnector;
@@ -967,7 +970,17 @@ function stageTaskFile(sourceFile: string, directory: string) {
 
 function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string }, sourceFile?: string) {
   if (input.key && durableTasks.knows(input.key)) return;
-  const isolated = taskLane(input.mode) === 'background';
+  const isolated = isolatedTask(input.mode);
+  const sessionContext = input.sessionId ? store.getSession(input.sessionId) : undefined;
+  const command = /^\/(?:image|search)(?:\s|$)/i.test(input.prompt);
+  if (input.source === 'chat') {
+    if (input.mode === 'chat' && (command || input.skillId)) input = { ...input, mode: 'auto' };
+    else if (input.mode === 'auto' && !input.skillId && !sourceFile && !input.attachments?.length &&
+        !input.sourceContext && !sessionContext?.goal && !sessionContext?.checkpoint &&
+        !sessionContext?.plan?.some((step) => step.status !== 'done') && isOrdinaryChat(input.prompt)) {
+      input = { ...input, mode: 'chat' };
+    }
+  }
   if (input.mode === 'deep_research' && (input.attachments?.length || sourceFile)) throw new Error('深度研究使用公开网页来源。');
   const existing = !isolated && input.sessionId && store.getSession(input.sessionId);
   if (!isolated && input.sessionId && !existing) throw new Error('原会话已不存在，请在新会话重新派单。');
@@ -1375,8 +1388,27 @@ function registerIPC(): void {
     if (!message.wrongAction || message.wrongActionToolId !== toolCallId) delete message.regressionCase;
     message.wrongActionToolId = toolCallId;
     if (toolCallId || message.regressionCase) message.regressionCase = recordRegression(message);
+    if (!message.wrongAction) {
+      harnessMemory.revoke(message.id);
+      message.harnessRetained = false;
+    } else if (store.getSettings().ai.harnessLearningEnabled !== false) {
+      queueHarnessReplay(message, harnessReplay);
+      const index = session.messages.indexOf(message);
+      const original = message.taskOriginId ? session.messages.find((item) => item.id === message.taskOriginId) : session.messages[index - 1];
+      if (original?.role === 'user' && harnessMemory.remember(session, original, message)) message.harnessRetained = true;
+    }
     store.upsertSession(session, true);
-    if (message.wrongAction && store.getSettings().ai.harnessLearningEnabled !== false) queueHarnessReplay(message, harnessReplay);
+    broadcastToAll('pilot:session-updated', session);
+    return true;
+  });
+  ipcMain.handle('pilot:forget-harness-experience', (_e, { sessionId, messageId }: { sessionId: string; messageId: string }) => {
+    const session = store.getSession(sessionId);
+    const message = session?.messages.find((entry) => entry.role === 'assistant' && entry.id === messageId);
+    if (!session || !message || message.runStatus === 'running') return false;
+    harnessMemory.revoke(message.id);
+    message.harnessForgotten = true;
+    message.harnessRetained = false;
+    store.upsertSession(session, true);
     broadcastToAll('pilot:session-updated', session);
     return true;
   });
@@ -1548,6 +1580,16 @@ function registerIPC(): void {
 
   ipcMain.handle('pilot:kb-remove-source', (_e, sourceId: string) => {
     return knowledgeBase.removeSource(sourceId);
+  });
+
+  ipcMain.handle('pilot:kb-open-source', async (_e, chunkId: unknown) => {
+    const source = typeof chunkId === 'string' ? knowledgeBase.resolveSource(chunkId) : undefined;
+    if (!source) return '来源文件已移动、移除或不可读取。';
+    if (/\.(?:ps1|sh|js|ts|py|bat|cmd)$/i.test(source)) {
+      shell.showItemInFolder(source);
+      return '';
+    }
+    return shell.openPath(source);
   });
 
   ipcMain.handle('pilot:kb-search', async (_e, query: string) => {
@@ -2016,8 +2058,10 @@ app.whenReady().then(() => {
   const dataDir = path.join(app.getPath('userData'), 'petpilot-data');
   canvasStore = new CanvasStore(dataDir);
   harnessReplay = new HarnessReplayGate(path.join(dataDir, 'harness-replay.json'));
+  harnessMemory = new HarnessMemory(path.join(dataDir, 'harness-memory.json'));
   setImmediate(() => {
     if (store.getSettings().ai.harnessLearningEnabled === false) return;
+    harnessMemory.prime(harnessReplay);
     for (const session of store.getSessions().slice(0, 25)) {
       for (const message of session.messages.slice(-80)) queueHarnessReplay(message, harnessReplay);
     }
@@ -2109,6 +2153,7 @@ app.whenReady().then(() => {
     getSelectionWindow: () => selectionCompanion?.getWindow() ?? null,
     replayRecordedSkill: replayAndUpdateSkill,
     harnessReplay,
+    harnessMemory,
     onHideTransientUi: () => selectionCompanion?.hide(),
     onTakeoverReady: (sessionId, messageId) => {
       if (demoRecorder.isBusy()) return false;
@@ -2146,19 +2191,23 @@ app.whenReady().then(() => {
   const windowsAgenda = new WinAgendaConnector(() => store.getSettings().workspaceDir, () => store.getSettings().todos ?? [],
     (title, dueAt) => store.addTodo({ title, dueAt }));
   personalAgenda = new PersonalAgendaConnector(osDriver, windowsAgenda);
-  backgroundOrchestrator = new AgentOrchestrator({
+  const isolatedOrchestrator = (options: { research?: boolean; chat?: boolean } = {}) => new AgentOrchestrator({
     store, osDriver, somAnnotator, browserEngine: new SemanticBrowserEngine(), pluginManager, knowledgeBase,
-    researchBrowser: browserEngine,
-    getPetWindow: () => null,
-    getWorkbenchWindow: () => null,
+    researchBrowser: options.research ? browserEngine : undefined,
+    readOnlyChatWorker: options.chat,
+    getPetWindow: () => null, getWorkbenchWindow: () => null,
     onPresenceChange: () => {},
     onSessionUpdate: (session) => broadcastToAll('pilot:session-updated', session),
     onSettingsChanged: () => {},
     onPetSpeak: () => {}
   });
-  const workerFor = (mode: TaskInput['mode']) => taskLane(mode) === 'background' ? backgroundOrchestrator : orchestrator;
+  backgroundOrchestrator = isolatedOrchestrator();
+  const researchWorker = isolatedOrchestrator({ research: true });
+  const chatWorker = isolatedOrchestrator({ chat: true });
+  const workers = { foreground: orchestrator, background: backgroundOrchestrator, research: researchWorker, chat: chatWorker };
+  const workerFor = (mode: TaskInput['mode']) => workers[taskLane(mode)];
   durableTasks = new DurableTasks(path.join(dataDir, 'tasks.json'), {
-    available: (job) => !workerFor(job.mode).isBusy() && (taskLane(job.mode) === 'background' || !demoRecorder.isBusy()) &&
+    available: (job) => !workerFor(job.mode).isBusy() && (taskLane(job.mode) !== 'foreground' || !demoRecorder.isBusy()) &&
       (!job.owner || remoteGateway?.hasOwner(job.owner)),
     session: (id) => store.getSession(id),
     execute: (job) => {
@@ -2169,7 +2218,7 @@ app.whenReady().then(() => {
         research: job.research,
         remote: job.source === 'remote' || job.source === 'event'
       });
-      return job.owner ? remoteGateway.runPersisted(job.owner, job.sessionId, job.createdAt, run, taskLane(job.mode) === 'background') : run();
+      return job.owner ? remoteGateway.runPersisted(job.owner, job.sessionId, job.createdAt, run, isolatedTask(job.mode)) : run();
     },
     changed: (jobs) => broadcastToAll('pilot:background-updated', jobs),
     stop: (job) => workerFor(job.mode).stopActiveRun(undefined, job.sessionId)

@@ -21,8 +21,17 @@ export interface TaskInput {
 }
 export type StoredTask = BackgroundTask & Omit<TaskInput, 'sessionId' | 'label' | 'source'> & { resume?: string; retries?: number; retryAt?: number };
 
-export function taskLane(mode: ExecutionMode): 'foreground' | 'background' {
-  return mode === 'background' || mode === 'deep_research' ? 'background' : 'foreground';
+const lanes = ['foreground', 'chat', 'background', 'research'] as const;
+type TaskLane = typeof lanes[number];
+
+export function taskLane(mode: ExecutionMode): TaskLane {
+  if (mode === 'chat') return 'chat';
+  if (mode === 'deep_research') return 'research';
+  return mode === 'background' ? 'background' : 'foreground';
+}
+
+export function isolatedTask(mode: ExecutionMode) {
+  return mode === 'background' || mode === 'deep_research';
 }
 
 export class DurableTasks {
@@ -157,7 +166,7 @@ export class DurableTasks {
   }
 
   private drain() {
-    for (const lane of ['foreground', 'background'] as const) {
+    for (const lane of lanes) {
       if (this.active.has(lane)) continue;
       const job = this.jobs.find((entry) => entry.status === 'queued' && taskLane(entry.mode) === lane &&
         (entry.retryAt ?? 0) <= Date.now() && ![...this.active.values()].some((active) => active.sessionId === entry.sessionId) && this.deps.available(entry));

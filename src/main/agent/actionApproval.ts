@@ -10,6 +10,7 @@ export interface ActionPreview {
   title: string;
   detail: string;
   fingerprint: string;
+  batchSubjects?: ReadonlyMap<string, string>;
 }
 
 const ENTER = /(?:^|\+)(enter|return)$/i;
@@ -24,29 +25,36 @@ const hash = (input: unknown) => createHash('sha256').update(JSON.stringify(inpu
 export async function actionPreview(name: string, args: Record<string, unknown>, cwd: string,
   browser: SemanticBrowserEngine, driver: OSDriver): Promise<ActionPreview | undefined> {
   const action = String(args.action ?? '');
+  const account = typeof args.accountRef === 'string' ? args.accountRef : undefined;
+  const recipient = typeof args.recipientRef === 'string' ? args.recipientRef : undefined;
   if (name === 'personal_mail' && action === 'create_draft') {
     const subject = String(args.subject ?? '').trim().slice(0, 250);
     const recipient = String(args.to ?? '').trim() || '未填写';
     return { title: '确认保存未发送邮件草稿', detail: `邮箱 ${String(args.mailAccount ?? '')}\n收件人 ${recipient}\n主题 ${subject}`, fingerprint: hash(args) };
   }
   if (name === 'browser_control' && action === 'fill_fields' && Array.isArray(args.fields)) {
-    const labels = args.fields.filter((field) => [field?.label, field?.value]
-      .some((value) => typeof value === 'string' && containsSensitiveUiKeyword(value)))
-      .flatMap((field) => typeof field.label === 'string' ? [field.label.slice(0, 100)] : []);
-    if (!labels.length) return;
-    const documentId = browser.getActiveDocumentId();
-    const url = browser.getActiveTaskUrl();
-    if (!documentId || url !== args.url) throw new Error('审批前需要核对批量填写的原网页。');
-    return { title: '确认批量修改敏感字段', detail: [displayUrl(url), ...labels].join('\n'),
-      fingerprint: hash([documentId, url, args.fields]) };
+    const labels = args.fields.flatMap((field) => typeof field?.label === 'string' ? [field.label.trim()] : []);
+    const sensitive = args.fields.some((field) => [field?.label, field?.value]
+      .some((value) => typeof value === 'string' && containsSensitiveUiKeyword(value)));
+    if (!sensitive && !account && !recipient) return;
+    const url = typeof args.url === 'string' ? args.url : '';
+    const context = account || recipient ? await browser.describeActionTarget('', account, recipient) : undefined;
+    const bound = labels.length === args.fields.length && labels.length >= 2 && labels.length <= 12
+      ? await browser.bindBatchFields(url, labels) : undefined;
+    if (!bound || account && !context?.account || recipient && !context?.recipient) {
+      throw new Error('批量填写前需要核对同一账号、标签页及全部目标控件。');
+    }
+    return { title: '确认批量修改敏感字段', detail: [displayUrl(url), '浏览器身份  ' + bound.profile,
+      context?.account && '账号  ' + context.account, context?.recipient && '接收对象  ' + context.recipient, ...labels].filter(Boolean).join('\n'),
+      batchSubjects: bound.fields,
+      fingerprint: hash([bound.document, bound.tab, bound.profile, url, [...bound.fields], context?.accountIdentity, context?.recipientIdentity, args.fields]) };
   }
   if (name === 'browser_control' && ['click_ref', 'fill_ref', 'press_key', 'upload_files'].includes(action)) {
     if (action === 'fill_ref' && args.pressEnter !== true) return;
     if (action === 'press_key' && !ENTER.test(String(args.key ?? args.text ?? ''))) return;
     const ref = String(args.ref ?? '');
-    const account = typeof args.accountRef === 'string' ? args.accountRef : undefined;
-    const recipient = typeof args.recipientRef === 'string' ? args.recipientRef : undefined;
     const documentId = await browser.readActionDocumentId();
+    const profile = browser.getState().profile;
     const probe = await browser.describeActionTarget?.(ref, account, recipient);
     const explicit = ['submit', 'send', 'upload'].includes(String(args.intent));
     const outbound = explicit || action !== 'click_ref' || probe?.submit || EFFECT_LABEL.test(probe?.label || '');
@@ -69,11 +77,12 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
         probe.title && '标题  ' + probe.title.slice(0, 130),
         probe.label && '目标控件  ' + probe.label,
         probe.destination && '表单去向  ' + displayUrl(probe.destination),
+        '浏览器身份  ' + profile,
         '账号  ' + (probe.account || '请在当前页面核对'),
         probe.recipient && '接收对象  ' + probe.recipient,
         ...files.map((file) => `附件  ${file.path}，${file.bytes} 字节，更新于 ${file.modified}`)
       ].filter(Boolean).join('\n'),
-      fingerprint: hash([documentId, probe, files])
+      fingerprint: hash([documentId, profile, probe, files, args.text, args.intent])
     };
   }
 

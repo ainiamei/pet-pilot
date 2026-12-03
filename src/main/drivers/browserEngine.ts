@@ -603,22 +603,16 @@ export class SemanticBrowserEngine {
       };
     }
 
-    let target = found.tabs[0];
     const q = (tabQueryOrIndex || '').trim().toLowerCase();
-    if (q) {
-      const asIdx = Number(q);
-      if (Number.isInteger(asIdx) && asIdx >= 0 && asIdx < found.tabs.length) {
-        target = found.tabs[asIdx];
-      } else {
-        const matched = found.tabs.find(
-          (t) =>
-            t.id.toLowerCase() === q ||
-            t.title.toLowerCase().includes(q) ||
-            t.url.toLowerCase().includes(q)
-        );
-        if (matched) target = matched;
-      }
+    const index = /^\d+$/.test(q) ? Number(q) : -1;
+    const exact = q && found.tabs.find((tab) => tab.id.toLowerCase() === q);
+    const matches = exact ? [exact] : index >= 0 ? found.tabs.slice(index, index + 1) : q
+      ? found.tabs.filter((tab) => tab.title.toLowerCase().includes(q) || tab.url.toLowerCase().includes(q))
+      : found.tabs;
+    if (matches.length !== 1) {
+      return { ok: false, message: matches.length ? '找到多个外部标签页。请指定唯一标签页编号。' : '指定的外部标签页不存在，请重新选择。' };
     }
+    const [target] = matches;
 
     try {
       this.disconnectExternalBrowser();
@@ -1601,21 +1595,34 @@ export class SemanticBrowserEngine {
         const text = (el) => (el?.innerText || el?.getAttribute('aria-label') || el?.getAttribute('name') || el?.title || '').trim().slice(0, 130);
         const contextual = ${JSON.stringify(looks)}.map((entry) => {
           const el = entry ? __pilotFindByRefDeep(document, entry.marker) : null;
-          return el && __pilotIdentity(el) === entry.identity && el.checkVisibility({ visibilityProperty: true }) ? text(el) : '';
+          if (!el || __pilotIdentity(el) !== entry.identity || !el.checkVisibility({ visibilityProperty: true })) return null;
+          if (el instanceof HTMLSelectElement) {
+            const options = [...el.selectedOptions];
+            return { label: options.map(option => option.label).join(', ').slice(0, 130),
+              identity: options.map(option => option.value) };
+          }
+          if (el instanceof HTMLInputElement) {
+            if (['password', 'hidden', 'file'].includes(el.type)) return null;
+            const value = el.value.trim().slice(0, 130);
+            return value ? { label: value, identity: [value] } : null;
+          }
+          return { label: text(el), identity: [__pilotIdentity(el), text(el)] };
         });
         const form = target?.form || target?.closest('form');
         const submit = Boolean(form && ['submit','image'].includes(target?.type));
         const destination = target?.hasAttribute('formaction') ? target.formAction : form?.action;
         return { url: location.href, title: document.title, label: text(target), destination, submit,
           form: form && JSON.stringify([form.id, form.getAttribute('name'), form.action]),
-          formMethod: target?.getAttribute('formmethod') || form?.method || '', account: contextual[0],
-          recipient: contextual[1], target: target ? __pilotIdentity(target) : '' };
+          formMethod: target?.getAttribute('formmethod') || form?.method || '',
+          account: contextual[0]?.label || '', recipient: contextual[1]?.label || '',
+          accountIdentity: contextual[0]?.identity, recipientIdentity: contextual[1]?.identity,
+          target: target ? __pilotIdentity(target) : '' };
       })();
     `).catch(() => null);
     if (!observed) return;
     return { ...observed, tab: this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId } as {
       url: string; title: string; label: string; destination?: string; submit: boolean; form?: string; formMethod: string;
-      account: string; recipient: string; target: string; tab?: string;
+      account: string; recipient: string; accountIdentity?: string[]; recipientIdentity?: string[]; target: string; tab?: string;
     };
   }
 
@@ -1699,6 +1706,25 @@ export class SemanticBrowserEngine {
       return this.selectOptionRef(ref, text, signal);
     }
     return this.actOnRef(ref, { type: 'fill', text, pressEnter }, signal);
+  }
+
+  async bindBatchFields(url: string, labels: readonly string[]) {
+    const document = await this.readActionDocumentId();
+    const tab = this.getActionTabId();
+    const profile = this.getState().profile;
+    if (!document || !tab || url !== this.getActiveTaskUrl() || this.isUsingExternalCdp()) return;
+    const snapshot = await this.snapshot();
+    if (snapshot.refreshing || snapshot.url !== url || document !== await this.readActionDocumentId() ||
+        tab !== this.getActionTabId() || profile !== this.getState().profile) return;
+    const fields = new Map<string, string>();
+    for (const label of labels) {
+      const hits = this.listNamedFields().filter((entry) => entry.label === label);
+      const subject = hits.length === 1 ? this.getActionSubject(hits[0].ref) : undefined;
+      if (!subject) return;
+      fields.set(label, subject);
+    }
+    if (fields.size !== labels.length) return;
+    return { document, tab, profile, fields };
   }
 
   async fillFields(url: string, edits: BrowserFieldEdit[], signal: AbortSignal, observedSubjects?: ReadonlyMap<string, string>) {

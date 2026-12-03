@@ -60,6 +60,7 @@ const pilotAPI = {
   kbPickSource: (kind: 'folder' | 'file') => ipcRenderer.invoke('pilot:kb-pick-source', kind),
   kbAddPath: (targetPath: string) => ipcRenderer.invoke('pilot:kb-add-path', targetPath),
   kbRemoveSource: (sourceId: string) => ipcRenderer.invoke('pilot:kb-remove-source', sourceId),
+  kbOpenSource: (chunkId: string): Promise<string> => ipcRenderer.invoke('pilot:kb-open-source', chunkId),
   kbSearch: (query: string) => ipcRenderer.invoke('pilot:kb-search', query),
 
   // Teach-by-Demonstration Recorder
@@ -168,6 +169,8 @@ const pilotAPI = {
   saveEventRule: (rule: unknown) => ipcRenderer.invoke('pilot:save-event-rule', rule),
   deleteEventRule: (id: string) => ipcRenderer.invoke('pilot:delete-event-rule', id),
   recordRegression: (sessionId: string, messageId: string) => ipcRenderer.invoke('pilot:record-regression', { sessionId, messageId }),
+  forgetHarnessExperience: (sessionId: string, messageId: string): Promise<boolean> =>
+    ipcRenderer.invoke('pilot:forget-harness-experience', { sessionId, messageId }),
   exportRegressions: () => ipcRenderer.invoke('pilot:export-regressions'),
   auditArtifact: (sessionId: string, file: string) => ipcRenderer.invoke('pilot:audit-artifact', { sessionId, file }),
   editMemory: (id: string, content: string) => ipcRenderer.invoke('pilot:edit-memory', { id, content }),

@@ -27,6 +27,7 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { recordRegression } from './src/main/agent/regressionFeedback'",
   "export { collectHarnessEvidence } from './src/main/agent/harnessEvidence'",
   "export { learnHarness } from './src/main/agent/harnessLearning'",
+  "export { HarnessMemory } from './src/main/agent/harnessMemory'",
   "export { isMorningBriefDue, formatMorningBrief, morningBriefActions } from './src/main/connectors/personalAgenda'",
   "export { cleanMailHtml, MailConnector } from './src/main/connectors/mailConnector'",
   "export { readIcsEvents, WinAgendaConnector } from './src/main/connectors/winAgenda'",
@@ -41,7 +42,7 @@ require('node:module').Module._initPaths();
 const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPrivateResearchSources, runDeepResearch, LocalKnowledgeBase,
   AgentOrchestrator, queryCodeSymbols,
   canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression,
-  AppStore, AppUpdaterManager, collectHarnessEvidence, learnHarness, extractPathMemory, extractModelMemories, containsMemorySecret,
+  AppStore, AppUpdaterManager, collectHarnessEvidence, learnHarness, HarnessMemory, extractPathMemory, extractModelMemories, containsMemorySecret,
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
   MailConnector, readIcsEvents, WinAgendaConnector, inspectOfficeFile, CanvasStore, DemoRecorder, parameterizeMacro } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
@@ -740,16 +741,18 @@ async function testTaskLanes() {
   const waitingDesktop = add('desktop-next', 'auto');
   const background = add('office', 'background');
   const research = add('research', 'deep_research');
+  const short = add('conversation', 'chat');
   const state = (job) => queue.list().find(({ id }) => id === job.id).status;
   queue.drain();
-  await until(() => running.has(desktop.id) && running.has(background.id), 'Expected two distinct workers');
+  await until(() => [desktop, background, research, short].every((job) => running.has(job.id)), 'Expected four independent workers');
   assert.equal(state(waitingDesktop), 'queued');
-  assert.equal(state(research), 'queued');
+  running.get(short.id)('answered');
+  await until(() => state(short) === 'completed', 'Short chat did not answer while desktop was waiting');
+  assert.equal(state(desktop), 'running');
+  assert.equal(state(background), 'running');
+  assert.equal(state(research), 'running');
   queue.cancel(background.id);
   await until(() => state(background) === 'cancelled', 'Background cancel did not target its worker');
-  await wait(0);
-  queue.drain();
-  await until(() => running.has(research.id), 'Research did not start while desktop was waiting');
   running.get(research.id)('completed');
   await until(() => state(research) === 'completed', 'Research did not finish');
   assert.equal(state(desktop), 'running');
@@ -862,6 +865,39 @@ function testHarnessFeedback() {
   }
 }
 
+function testLongHarnessExperience() {
+  const file = path.join(scratch, 'long-harness.json');
+  const workspace = path.join(scratch, 'harness-domain');
+  const original = { id: 'old-user', role: 'user', content: '填写报表频率和内部备注，然后核对字段' };
+  const tool = { id: 'old-step', name: 'browser_control', args: { action: 'fill_fields', fields: [{ label: '内部备注', value: 'private proof value' }] },
+    harnessBrowserOrigin: 'https://private-site.invalid', status: 'done', verification: 'readback' };
+  const reply = { id: 'old-result', role: 'assistant', createdAt: Date.now() - 35 * 86400000, harnessBrowserProfile: 'work',
+    runStatus: 'completed', toolCalls: [tool] };
+  assert.equal(new HarnessMemory(file).remember({ workspaceDir: workspace }, original, reply), true);
+  const memory = new HarnessMemory(file);
+  const query = '录入报表频率和内部说明栏，再检查字段';
+  const matching = (text = query, site = 'https://private-site.invalid', profile = 'work', root = workspace) =>
+    memory.match(root, text, profile, site);
+  assert.equal(matching().length, 1, 'the local index persists without the original conversation');
+  assert.equal(matching(query, 'https://different-site.invalid').length, 0);
+  assert.equal(matching(query, 'https://private-site.invalid', 'personal').length, 0);
+  assert.equal(matching(query, 'https://private-site.invalid', 'work', scratch).length, 0);
+  assert.equal(matching('上传内部备注和报表频率').length, 0);
+  assert.equal(learnHarness([], workspace, query, 'new', {
+    origin: 'https://private-site.invalid', browserProfile: 'work', memory, replay: { check: () => 'passed' }
+  }).scopedActions.has('browser_fields'), true);
+  assert.equal(learnHarness([], workspace, query, 'new', {
+    origin: 'https://private-site.invalid', browserProfile: 'work', memory, replay: { check: () => 'pending' }
+  }).scopedActions.size, 0);
+  const saved = fs.readFileSync(file, 'utf8');
+  for (const privateValue of [original.content, tool.args.fields[0].value, tool.harnessBrowserOrigin, workspace]) {
+    assert.ok(!saved.includes(privateValue));
+  }
+  memory.revoke(reply.id);
+  assert.equal(new HarnessMemory(file).match(workspace, query, 'work', 'https://private-site.invalid').length, 0);
+  assert.equal(new HarnessMemory(file).remember({ workspaceDir: workspace }, original, reply), false);
+}
+
 app.whenReady().then(async () => {
   try {
     for (const [name, run] of Object.entries({ remote: testRemote, telegram: testTelegramTransport, profiles: testProfiles,
@@ -869,7 +905,7 @@ app.whenReady().then(async () => {
       mailAndWindowsAgenda: testMailAndWindowsAgenda, appearance: testAppearance,
       grounderSettings: testGrounderSettings, updater: testUpdater,
       durableTasks: testDurableTasks, taskLanes: testTaskLanes, taskSessionRetention: testTaskSessionRetention,
-      eventsAndFeedback: testEventsAndFeedback, harnessFeedback: testHarnessFeedback, autoMemory: testAutoMemory, remoteCommandsAndVoice: testRemoteCommandsAndVoice,
+      eventsAndFeedback: testEventsAndFeedback, harnessFeedback: testHarnessFeedback, longHarnessExperience: testLongHarnessExperience, autoMemory: testAutoMemory, remoteCommandsAndVoice: testRemoteCommandsAndVoice,
       macroParametersAndCanvas: testMacroParametersAndCanvas })) {
       await run();
       console.log('PASS ' + name);

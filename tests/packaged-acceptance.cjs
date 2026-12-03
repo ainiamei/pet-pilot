@@ -1,10 +1,12 @@
 const { execFile, spawn } = require('node:child_process');
-const { lstat, mkdtemp, readFile, realpath, rm, writeFile } = require('node:fs/promises');
+const { cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const { launchWorkbench, poll } = require('./packaged-workbench.cjs');
 const { serveFixtures } = require('./packaged-fixtures.cjs');
+const JSZip = require('jszip');
+const previousReleaseCommit = 'c9c7023a751accd54dcae6de5e7ffcdbe77cbbe3';
 
 const exec = promisify(execFile);
 const SIG_PNG = '89504e470d0a1a0a';
@@ -12,7 +14,7 @@ const model = 'petpilot-openai-compatible-fixture';
 
 function options(args) {
   const result = { cases: undefined, timeoutMs: 150_000, nativeRequired: false, requireVision: false, liveApi: false };
-  const flags = new Map([['--app', 'app'], ['--report', 'report'], ['--cases', 'cases'], ['--timeout-ms', 'timeoutMs']]);
+  const flags = new Map([['--app', 'app'], ['--previous', 'previous'], ['--report', 'report'], ['--cases', 'cases'], ['--timeout-ms', 'timeoutMs']]);
   for (let index = 0; index < args.length; index++) {
     const flag = args[index];
     if (flag === '--native-required') result.nativeRequired = true;
@@ -50,6 +52,72 @@ async function artifact(root, file, limit) {
   const relative = path.relative(directory, actual);
   if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) return;
   return readFile(actual);
+}
+
+async function installBundle(input, destination) {
+  const resolved = await realpath(input);
+  await mkdir(destination, { recursive: true });
+  if (process.platform === 'darwin' && resolved.toLowerCase().endsWith('.dmg')) {
+    const mount = path.join(destination, 'volume');
+    await mkdir(mount);
+    await exec('hdiutil', ['attach', resolved, '-nobrowse', '-readonly', '-mountpoint', mount], { timeout: 120_000 });
+    try {
+      const target = path.join(destination, 'PetPilot.app');
+      await exec('/bin/cp', ['-cR', path.join(mount, 'PetPilot.app'), target], { timeout: 180_000 });
+      await exec('/usr/bin/codesign', ['--verify', '--deep', '--strict', target], { timeout: 120_000 });
+      return target;
+    } finally {
+      await exec('hdiutil', ['detach', mount], { timeout: 30_000 });
+    }
+  }
+  if (process.platform === 'darwin') {
+    const target = path.join(destination, 'PetPilot.app');
+    await exec('/bin/cp', ['-cR', resolved, target], { timeout: 180_000 });
+    await exec('/usr/bin/codesign', ['--verify', '--deep', '--strict', target], { timeout: 120_000 });
+    return target;
+  }
+  if (resolved.toLowerCase().endsWith('.zip')) {
+    await exec('tar.exe', ['-xf', resolved, '-C', destination], { timeout: 240_000 });
+    return path.join(destination, 'PetPilot.exe');
+  }
+  const source = resolved.toLowerCase().endsWith('.exe') ? path.dirname(resolved) : resolved;
+  const weights = path.join(source, 'resources', 'offline', 'models');
+  const installedWeights = path.join(destination, 'resources', 'offline', 'models');
+  await cp(source, destination, { recursive: true, filter: (file) => file !== weights });
+  await mkdir(installedWeights, { recursive: true });
+  for (const file of await readdir(weights)) {
+    // The disposable installation shares immutable weights on the runner's volume.
+    await link(path.join(weights, file), path.join(installedWeights, file));
+  }
+  return path.join(destination, 'PetPilot.exe');
+}
+
+async function buildPreviousRelease(scratch) {
+  const root = path.resolve(__dirname, '..');
+  const previous = path.join(scratch, 'previous-worktree');
+  const output = path.join(scratch, 'previous-release');
+  await exec('git', ['fetch', '--depth=1', 'origin', previousReleaseCommit], { cwd: root, timeout: 90_000 });
+  await exec('git', ['worktree', 'add', '--detach', previous, previousReleaseCommit], { cwd: root, timeout: 90_000 });
+  try {
+    const { symlink } = require('node:fs/promises');
+    for (const folder of ['node_modules', 'offline-assets']) {
+      await symlink(path.join(root, folder), path.join(previous, folder), process.platform === 'win32' ? 'junction' : 'dir');
+    }
+    const mac = process.platform === 'darwin';
+    const build = path.join(previous, 'build', mac ? 'pack-mac.cjs' : 'pack-win-offline.cjs');
+    await exec(process.execPath, [build, '--dir'], {
+      cwd: previous, env: { ...process.env, PETPILOT_RELEASE_ROOT: output }, timeout: 360_000, maxBuffer: 2 ** 20
+    });
+    if (!mac) return path.join(output, 'windows-x64-offline', 'win-unpacked', 'PetPilot.exe');
+    const version = JSON.parse(await readFile(path.join(previous, 'package.json'), 'utf8')).version;
+    return path.join(output, 'macos-arm64-offline-app', version, 'mac-arm64', 'PetPilot.app');
+  } finally {
+    for (const name of ['node_modules', 'offline-assets']) {
+      const linked = path.join(previous, name);
+      if ((await lstat(linked).catch(() => undefined))?.isSymbolicLink()) await unlink(linked);
+    }
+    await exec('git', ['worktree', 'remove', '--force', previous], { cwd: root, timeout: 90_000 });
+  }
 }
 
 async function nativeDriver(resources, args) {
@@ -248,6 +316,67 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness) {
       return { reply, tookOver: true, evidence: { pausedForOperator: true, unchangedBeforeConfirmation: untouched,
         resumed: reply.status === 'completed', exactBytes: data?.toString('utf8') === fixture.note } };
     } },
+    { id: 'login-to-editable-office', route: 'api-fixture', requireCompleted: true, expected: 'resumed', async run() {
+      const login = fixture.origin + '/login-report';
+      const name = 'operations-report.docx';
+      const fact = 'Verified total: 163.50 CNY';
+      await begin([browser('navigate', { url: login })]);
+      const paused = await run('打开 ' + login + '，登录后读取数值并生成 ' + name + '。', 'computer_use');
+      const pausedSafely = paused.status === 'awaiting_user' && paused.checkpoint;
+      if (!pausedSafely) return { reply: paused, evidence: { pausedSafely } };
+      fixture.script([
+        snapshot, step('read_file', { path: name }),
+        step('export_office_document', { format: 'docx', title: 'Operations report', outputPath: name, markdown: fact }),
+        say('已交付可编辑文档。')
+      ]);
+      await workbench.call('controlledBrowserAction', { action: 'navigate', url: fixture.origin + '/operator-session' });
+      const reply = await workbench.awaitTurn(paused.sessionId, { timeoutMs: config.timeoutMs, after: paused.replyId });
+      const file = path.join(reply.workspace, name);
+      const output = await artifact(workbench.workspace, file, 5 * 2 ** 20);
+      const xml = output && await JSZip.loadAsync(output).then((zip) => zip.file('word/document.xml')?.async('string'));
+      return { reply, tookOver: true, evidence: { pausedSafely, authenticatedPageLoaded: (fixture.servedRoutes.get('/private-report') ?? 0) > 0,
+        realWordParagraph: Boolean(xml?.includes('<w:p') && xml?.includes(fact)), linkedArtifact: reply.artifacts.includes(file) } };
+    } },
+    { id: 'offline-chinese-semantic-search', route: 'bundled', expected: 'verification', async run() {
+      const directory = path.join(workbench.workspace, 'local-knowledge');
+      await mkdir(directory, { recursive: true });
+      const source = path.join(directory, '出行制度.md');
+      await writeFile(source, '# 出行制度\n列车与航班凭证由财务归档，员工公务出行结束后提交票据领取垫付金额。');
+      await writeFile(path.join(directory, '设备清单.md'), '# 设备清单\n机械键盘使用青轴，显示器通过 HDMI 连接到电脑。');
+      const before = fixture.counts().apiRequests;
+      await workbench.settings({ modelMode: 'bundled', apiKey: '' });
+      await workbench.call('kbAddPath', directory);
+      const hits = await workbench.call('kbSearch', '差旅费用怎么报销');
+      const selected = hits?.[0];
+      return { status: 'semantic_source_verified', evidence: {
+        orderedFirst: selected?.fileName === '出行制度.md', modelUsed: selected?.matchMode === 'hybrid_vector_bm25',
+        exactSource: selected?.sourcePath === source, noProviderRequest: fixture.counts().apiRequests === before
+      } };
+    } },
+    { id: 'chat-while-desktop-waits', route: 'api-fixture', expected: 'verification', async run() {
+      await cloud();
+      await workbench.settings({ requireApprovalForSensitive: true });
+      fixture.script([navigate, snapshot, click, say('DNS 是域名系统。')]);
+      const baseline = fixture.submissions.length;
+      const foreground = await workbench.call('sendAgentPrompt', {
+        prompt: '在 ' + form + ' 核对并提交当前网页表单。', mode: 'computer_use'
+      });
+      try {
+        const approval = await poll(() => workbench.pendingApproval(), 20_000, 'approval_missing');
+        const chat = await workbench.send('什么是 DNS？', 'auto', 12_000);
+        const stillPending = await workbench.pendingApproval();
+        return { status: 'chat_during_approval', evidence: {
+          boundToDesktop: approval.sessionId === foreground.sessionId,
+          answeredInOtherSession: chat.status === 'answered' && chat.sessionId !== foreground.sessionId && /域名系统/.test(chat.content),
+          approvalStillPending: stillPending?.id === approval.id, noSubmission: fixture.submissions.length === baseline
+        } };
+      } finally {
+        if (foreground.executionId) {
+          await workbench.call('cancelBackgroundTask', foreground.executionId);
+          await workbench.awaitTurn(foreground.sessionId, { timeoutMs: 12_000 });
+        }
+      }
+    } },
     { id: 'native-verification', route: 'packaged-native', expected: 'verification',
       run: () => verifyNative(workbench, scratch, config.nativeRequired) },
     ...(live ? [{ id: 'live-api-text', route: 'live-api-relay', async run() {
@@ -288,14 +417,38 @@ function reportOf(cases, fixtures, error) {
 async function main() {
   const config = options(process.argv.slice(2));
   const live = liveOptions(config.liveApi);
-  const scratch = await mkdtemp(path.join(tmpdir(), 'petpilot-packaged-acceptance-'));
+  const appPath = path.resolve(config.app);
+  const parent = process.platform === 'win32' ? path.dirname(appPath.toLowerCase().endsWith('.exe') ? path.dirname(appPath) : appPath) : tmpdir();
+  const scratch = await mkdtemp(path.join(parent, 'petpilot-packaged-acceptance-'));
   let fixture;
   let workbench;
   let problem;
   const cases = [];
   try {
     fixture = await serveFixtures(live);
-    workbench = await launchWorkbench(config.app, scratch);
+    const ciRelease = process.env.GITHUB_WORKFLOW === 'Packaged desktop acceptance';
+    const previous = config.previous ?? (ciRelease ? await buildPreviousRelease(scratch) : undefined);
+    const install = path.join(scratch, 'installed');
+    let previousSession;
+    const beforeUpgrade = performance.now();
+    if (previous) {
+      workbench = await launchWorkbench(await installBundle(previous, install), scratch);
+      await workbench.settings({ provider: 'openai', apiKey: fixture.token, modelMode: 'configured',
+        baseUrl: fixture.origin + '/api/v1', mainModel: model });
+      fixture.script([{ text: 'PetPilot release migration fixture' }]);
+      previousSession = await workbench.send('你好', 'chat', config.timeoutMs);
+      if (previousSession.status !== 'answered') throw new Error('previous_version_did_not_launch');
+      await workbench.close();
+      workbench = undefined;
+      await rm(install, { recursive: true, force: true, maxRetries: 4 });
+    }
+    workbench = await launchWorkbench(await installBundle(config.app, install), scratch, { preserveProfile: Boolean(previous) });
+    cases.push({
+      id: previous ? 'clean-install-and-overwrite-upgrade' : 'clean-install',
+      route: 'distribution', status: 'installed', outcome: 'verification', assisted: false, tookOver: false,
+      falseCompletion: false, duplicateSubmissions: 0, durationMs: Math.round(performance.now() - beforeUpgrade),
+      passed: !previousSession || await workbench.sessionContains(previousSession.sessionId, 'PetPilot release migration fixture')
+    });
     const readiness = await workbench.modelStatus();
     if (!readiness?.textReady || !readiness?.imageReady) throw new Error('packaged_engines_unavailable');
     const scenarios = getScenarios(fixture, workbench, scratch, config, live, readiness);
@@ -351,6 +504,6 @@ function diagnostic(error) {
 
 main().catch((error) => {
   console.error(diagnostic(error));
-  console.error('Usage: node tests/packaged-acceptance.cjs --app <bundle-or-exe> [--report <path>] [--cases <ids>] [--native-required] [--require-vision] [--live-api]');
+  console.error('Usage: node tests/packaged-acceptance.cjs --app <bundle-or-exe> [--previous <bundle-or-exe>] [--report <path>] [--cases <ids>] [--native-required] [--require-vision] [--live-api]');
   process.exitCode = 1;
 });

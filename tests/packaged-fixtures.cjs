@@ -56,6 +56,26 @@ async function serveFixtures(live) {
           <h1>Read-only fixture</h1><p>Verification code: <strong>${browserCode}</strong></p></html>`);
         return;
       }
+      if (request.method === 'GET' && url.pathname === '/login-report') {
+        servedRoutes.set(url.pathname, (servedRoutes.get(url.pathname) ?? 0) + 1);
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        response.end('<!doctype html><title>Sign in</title><h1>Sign in to view report</h1><form><label>Password<input type="password"></label></form>');
+        return;
+      }
+      if (request.method === 'GET' && url.pathname === '/operator-session') {
+        response.writeHead(303, { Location: '/private-report', 'Set-Cookie': 'fixture-auth=yes; HttpOnly; SameSite=Lax; Path=/' }).end();
+        return;
+      }
+      if (request.method === 'GET' && url.pathname === '/private-report') {
+        if (!request.headers.cookie?.includes('fixture-auth=yes')) {
+          response.writeHead(303, { Location: '/login-report' }).end();
+          return;
+        }
+        servedRoutes.set(url.pathname, (servedRoutes.get(url.pathname) ?? 0) + 1);
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        response.end('<!doctype html><title>Operations report</title><h1>Operations report</h1><p>Verified total: 163.50 CNY</p>');
+        return;
+      }
       if (request.method === 'GET' && url.pathname === '/form') {
         servedRoutes.set(url.pathname, (servedRoutes.get(url.pathname) ?? 0) + 1);
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
