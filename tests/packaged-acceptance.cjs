@@ -330,6 +330,19 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
       return { reply, evidence: { selectedBundled: reply.bundled, correct: /(?:^|\D)32(?:\D|$)/.test(reply.content),
         noFixtureApiCalls: fixture.counts().apiRequests === before } };
     } },
+    { id: 'bundled-reply-language', route: 'bundled', expected: 'verification', async run() {
+      await cloud('bundled', '');
+      const before = fixture.counts().apiRequests;
+      const chinese = await workbench.send('Hello', 'chat', config.timeoutMs);
+      const english = await workbench.send('Please answer in English: hello', 'chat', config.timeoutMs);
+      const hasChinese = /\p{Script=Han}/u;
+      return { status: 'reply_language_verified', evidence: {
+        chineseByDefault: chinese.status === 'answered' && chinese.bundled && hasChinese.test(chinese.content),
+        explicitEnglish: english.status === 'answered' && english.bundled &&
+          /\b(?:hello|hi|hey)\b/i.test(english.content) && !hasChinese.test(english.content),
+        noFixtureApiCalls: fixture.counts().apiRequests === before
+      } };
+    } },
     { id: 'bundled-browser-read', route: 'bundled', async run() {
       await cloud('bundled', '');
       const before = fixture.counts().apiRequests;

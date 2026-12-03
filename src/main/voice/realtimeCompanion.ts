@@ -8,6 +8,7 @@ import {
   RealtimeVoicePhase
 } from '../../shared/types';
 import { ModelRouter } from '../agent/modelRouter';
+import { DEFAULT_REPLY_LANGUAGE } from '../agent/replyLanguage';
 import { ObservedDesktopContext, OSDriver } from '../drivers/osDriver';
 import { AppStore } from '../store/appStore';
 import { VoiceAsrEngine } from './voiceEngine';
@@ -395,12 +396,14 @@ export class RealtimeScreenCompanion {
     // Build concise conversation history (last 8 turns) + live screen co-reading context
     const sysPrompt = [
       '你是 PetPilot 灵爪全双工实时语音屏幕伴读搭档（对标 Muse 实时多模态共创伴侣）。',
+      DEFAULT_REPLY_LANGUAGE,
       '你正坐在用户身边，一边实时看着用户的电脑屏幕画面与前台窗口，一边和用户自然语音交谈。',
       '回答原则：',
       '1. 口语化、自然亲切、直击重点，每次回答尽量控制在 2~5 句话以内（除非用户明确要求详细展开或写代码），非常适合直接语音朗读。',
       '2. 充分利用下方提供的【当前实时伴读屏幕上下文】（前台应用、窗口标题、选中文本、屏幕视觉 OCR 文本或图像）精准解答“这页讲了什么”、“这个报错怎么修”、“帮我润色选中的话”等指代性问题。',
-      '3. 不要朗读冗长的符号或无意义的客套话。'
-    ].join('\n');
+      '3. 不要朗读冗长的符号或无意义的客套话。',
+      aiConfig.systemPrompt
+    ].filter(Boolean).join('\n');
 
     const historyMsgs: any[] = [{ role: 'system', content: sysPrompt }];
     const priorTurns = this.state.turns.slice(-9, -1);

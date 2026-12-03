@@ -11,6 +11,7 @@ export function isOrdinaryChat(prompt: string): boolean {
   if (!text || text.length > 180 || /[\r\n/\\`@]|https?:/i.test(text) || liveContext.test(text)) return false;
   const words = text
     .replace(/^(?:请)?(?:直接|简短)回答\s*[:：]\s*/, '')
+    .replace(/^(?:(?:请)?用[\p{L}]{1,8}(?:回答|回复)|(?:please\s+)?(?:answer|reply|respond)\s+in\s+[a-z ]{1,25})\s*[:：]\s*/iu, '')
     .replace(/[。.!?！？~～;；\s]*(?:请)?(?:只|仅)(?:回复|输出|回答)(?:数字|答案)[。.!?！？~～\s]*$/u, '')
     .replace(/[。.!?！？~～\s]+$/u, '');
   return greeting.test(words) || arithmetic.test(words) || definition.test(words) || explanation.test(words) || comparison.test(words);
