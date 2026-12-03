@@ -402,7 +402,8 @@ export class RealtimeScreenCompanion {
       '1. 口语化、自然亲切、直击重点，每次回答尽量控制在 2~5 句话以内（除非用户明确要求详细展开或写代码），非常适合直接语音朗读。',
       '2. 充分利用下方提供的【当前实时伴读屏幕上下文】（前台应用、窗口标题、选中文本、屏幕视觉 OCR 文本或图像）精准解答“这页讲了什么”、“这个报错怎么修”、“帮我润色选中的话”等指代性问题。',
       '3. 不要朗读冗长的符号或无意义的客套话。',
-      aiConfig.systemPrompt
+      aiConfig.systemPrompt,
+      replyLanguageCue(userText, aiConfig.systemPrompt)
     ].filter(Boolean).join('\n');
 
     const historyMsgs: any[] = [{ role: 'system', content: sysPrompt }];
@@ -432,10 +433,9 @@ export class RealtimeScreenCompanion {
       }
     }
 
-    const spokenRequest = screenFacts.length > 0
+    const enrichedText = screenFacts.length > 0
       ? `【当前实时伴读屏幕上下文】\n${screenFacts.join('\n')}\n\n【用户刚刚语音说】\n${userText}`
       : userText;
-    const enrichedText = [spokenRequest, replyLanguageCue(userText, aiConfig.systemPrompt)].filter(Boolean).join('\n\n');
 
     const chosenModel = aiConfig.mainModel || 'qwen-plus';
     const supportsVision = this.modelRouter.isModelLikelyMultimodal(chosenModel);

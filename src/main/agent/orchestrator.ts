@@ -860,7 +860,8 @@ export class AgentOrchestrator {
           settings.ai.systemPrompt,
           session.goal ? '会话目标：' + session.goal : '',
           session.rollingSummary ? '较早的对话摘要：' + session.rollingSummary : '',
-          memory.text ? '适用的用户偏好：' + memory.text.slice(0, 1400) : ''
+          memory.text ? '适用的用户偏好：' + memory.text.slice(0, 1400) : '',
+          replyLanguageCue(userMsg.content, settings.ai.systemPrompt)
         ].filter(Boolean).join('\n');
         let remaining = 14_000;
         const recent = history.filter((entry) => entry !== userMsg && entry !== assistantMsg && !entry.failed && entry.content.trim());
@@ -881,7 +882,7 @@ export class AgentOrchestrator {
         }
         const prompt = [userMsg.content, attachments.context ? '用户提供的附件资料：\n' + attachments.context : ''].filter(Boolean).join('\n\n');
         messages.unshift({ role: 'system', content: system });
-        messages.push({ role: 'user', content: [prompt, replyLanguageCue(userMsg.content, settings.ai.systemPrompt)].filter(Boolean).join('\n\n') });
+        messages.push({ role: 'user', content: prompt });
         this.onPresenceChange({ phase: 'planning', statusText: '正在连接模型…', sessionId: session.id });
         const request = () => this.modelRouter.streamChatWithTools(settings.ai, messages, [], appendReply,
           abortController.signal, undefined, { fastReply: ordinaryQuestion });
@@ -1218,7 +1219,8 @@ export class AgentOrchestrator {
         session.goal ? `会话当前目标（用户设置）
 ${session.goal}` : '',
         matchedSkillPrompt,
-        settings.ai.systemPrompt || ''
+        settings.ai.systemPrompt || '',
+        replyLanguageCue(original.content, settings.ai.systemPrompt)
       ]
         .filter(Boolean)
         .join('\n');
@@ -1353,8 +1355,7 @@ ${message.attachments.join('\n')}` : '';
 
 [图像识读]
 ${message.attachmentDescription}` : '';
-          const cue = message === userMsg ? replyLanguageCue(message.content, settings.ai.systemPrompt) : '';
-          const text = [message.content + files + description, cue].filter(Boolean).join('\n\n');
+          const text = message.content + files + description;
           conversation.push({
             role: 'user',
             content: multimodal && urls?.length

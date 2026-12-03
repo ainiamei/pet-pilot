@@ -99,6 +99,7 @@ test('1. ordinary chat streams without loading tools, browser state or retrieval
     async (messages, tools, onDelta) => {
       assert.deepEqual(tools, []);
       assert.equal(messages.at(-1).content, '帮我解释一下 DNS？');
+      assert.match(messages[0].content, /请直接用简体中文回答/);
       onDelta('DNS 是');
       assert.equal(pushes.at(-1).content, 'DNS 是');
       for (let token = 0; token < 10; token++) onDelta('.');
