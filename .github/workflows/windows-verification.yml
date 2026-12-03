@@ -8,8 +8,13 @@ permissions:
 
 jobs:
   windows-x64:
+    name: Windows x64 / ${{ matrix.check }}
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [regression, desktop]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -20,10 +25,15 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Install the PDF verification command
+        if: matrix.check == 'regression'
         run: choco install poppler --yes --no-progress
       - name: Verify build and regression tests
+        if: matrix.check == 'regression'
+        timeout-minutes: 5
         run: npm run verify:all
       - name: Exercise the Windows UI Automation and gesture drivers
+        if: matrix.check == 'desktop'
+        timeout-minutes: 3
         env:
           PETPILOT_DESKTOP_GESTURES: '1'
           PETPILOT_DESKTOP_GESTURES_ONLY: '1'
