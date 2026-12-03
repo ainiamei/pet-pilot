@@ -688,7 +688,8 @@ test('7. handoff, browser download and local processing complete as one verified
     (messages) => {
       const click = messages.at(-1).content;
       const item = browser.listProfileDownloads().find((entry) => !priorDownloads.has(entry.id));
-      assert.ok(item && click.includes(item.id) && click.includes(item.filePath));
+      assert.ok(item && click.includes(item.id) && click.includes(JSON.stringify(item.filePath)),
+        'The browser result should provide the completed download ID and its JSON-encoded path');
       assert.equal(item.state, 'completed');
       return [['read_file', { path: item.filePath }]];
     },
@@ -718,6 +719,7 @@ test('7. handoff, browser download and local processing complete as one verified
   await until(() => browser.getState().url === original, 'Did not return to report');
   const interrupted = await run.orchestrator.resumeTask(paused.id, paused.checkpoint.assistantMessageId);
   assert.equal(status(interrupted), 'failed');
+  assert.match(interrupted.messages.at(-1).content, /mock transport interrupted after CSV delivery/);
   interrupted.checkpoint = JSON.parse(JSON.stringify(interrupted.checkpoint));
   // Simulate a crash after the file write, before its operation result reached the journal.
   interrupted.checkpoint.recentActions.at(-1).status = 'pending';
@@ -1781,7 +1783,7 @@ test('16. login gates pause without focusing the browser and resume the same tab
   assert.equal(target.isFocused(), false);
   assert.equal(await contents.executeJavaScript('sessionStorage.getItem("login-clicks")'), null);
   void contents.executeJavaScript('document.querySelector("button").click(); void 0;').catch(() => {});
-  const deadline = Date.now() + 2100;
+  const deadline = Date.now() + 2000;
   while (status(paused) !== 'completed' && Date.now() < deadline) await wait(25);
   assert.equal(status(paused), 'completed');
   assert.equal(browser.getActionTabId(), loginTab);
@@ -1796,6 +1798,32 @@ test('16. a visible verification form stops a queued browser mutation before dis
   assert.equal(status(await run.run()), 'awaiting_user');
   assert.equal(run.session.checkpoint.takeoverGate.kind, 'verification');
   assert.equal(await currentContents(origin).executeJavaScript('window.verificationClicks'), 0);
+});
+
+test('16. a structured takeover resumes when the observed blocker disappears in the original tab', async ({ browser, origin }) => {
+  const url = origin + '/takeover/manual-review';
+  const run = orchestrate(browser, [
+    [['browser_control', { action: 'navigate', url }]],
+    [['request_human_takeover', {
+      reason: '请在测试页完成复核',
+      surface: 'browser',
+      resumeCondition: { blockerText: 'Waiting for manual review' }
+    }]],
+    [['browser_control', { action: 'snapshot' }]],
+    checks({ type: 'page_text', expected: 'Manual review acknowledged' }),
+    '已核验用户复核。'
+  ]);
+  const paused = await run.run('computer_use', '核对人工复核后的报表页面');
+  assert.equal(status(paused), 'awaiting_user');
+  assert.equal(paused.checkpoint.takeoverGate.kind, 'visible_blocker');
+  const selected = paused.checkpoint.takeoverGate.tabId;
+  const contents = currentContents(url);
+  assert.ok(await contents.executeJavaScript('Boolean(document.querySelector("#manual-blocker"))'));
+  await contents.executeJavaScript('document.querySelector("button").click(); void 0');
+  const deadline = Date.now() + 2000;
+  while (status(paused) !== 'completed' && Date.now() < deadline) await wait(25);
+  assert.equal(status(paused), 'completed');
+  assert.equal(browser.getActionTabId(), selected);
 });
 
 test('16. research tabs are read without switching focus and reject a reloaded document', async ({ browser, origin }) => {
@@ -2182,6 +2210,11 @@ const server = createServer((request, response) => {
       <script>window.changes=0;window.hovers=0;window.choiceEvents=[0,0];
       dest.onchange=()=>changes++;details.onmouseover=()=>hovers++; outside.onclick=()=>choiceEvents[0]++;
       inside.onclick=()=>choiceEvents[1]++; combo.onclick=()=>{combo.setAttribute('aria-expanded','true');owned.hidden=false;};</script>`);
+    return;
+  }
+  if (request.url === '/takeover/manual-review') {
+    response.end(`<title>Manual review</title><p id="manual-blocker">Waiting for manual review</p>
+      <button onclick="document.querySelector('#manual-blocker').textContent='Manual review acknowledged';this.remove()">Complete review</button>`);
     return;
   }
   if (request.url === '/takeover/login') {

@@ -145,7 +145,7 @@ flowchart LR
    - 在 `AppSettings.ai` 增加 `backgroundExecutionPreferred?: boolean`（默认 `true`）：受控浏览器未打开侧栏时默认在隐藏/后台窗口完成 DOM 提取与操作；`desktop_app_control` 的 `inspect` 与支持后台 `AXPress` 的控件不调用 `focusApp` 抢夺用户焦点，仅在必须键鼠注入时才请求前台窗口。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] 构造本地测试网页：`Page A (需登录页) -> 人工点击模拟登录成功跳至 Page B (含目标报表数据)`；Agent 遇到 Page A 自动挂起为 `awaiting_user`，模拟用户完成跳转后无需手动重发消息，Agent 在 2 秒内自动续跑并提取出 Page B 数据完成交付。
+- [x] 构造本地测试网页：`Page A (需登录页) -> 人工点击模拟登录成功跳至 Page B (含目标报表数据)`；Agent 遇到 Page A 自动挂起为 `awaiting_user`，模拟用户完成跳转后无需手动重发消息，Agent 在 2 秒内自动续跑并提取出 Page B 数据完成交付。阶段 16 同时验证登录跳转和同一标签页内已观察阻碍文字消失后的续跑。
 - [ ] 严格遵守安全边界：遇到验证码时 100% 停机交由用户处理，零自动点击验证码行为。
 - [ ] 开启 `backgroundExecutionPreferred` 时，执行受控浏览器填表与读取任务全程不抢夺系统当前前台窗口焦点。
 

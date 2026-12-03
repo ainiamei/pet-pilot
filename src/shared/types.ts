@@ -282,12 +282,13 @@ export interface TaskCheckpoint {
 }
 
 export interface TakeoverGate {
-  kind: 'login' | 'verification';
+  kind: 'login' | 'verification' | 'visible_blocker';
   surface: 'browser' | 'desktop';
   url?: string;
   tabId?: string;
   profile?: BrowserProfile;
   appName?: string;
+  blockerText?: string;
 }
 
 export interface BackgroundTask {

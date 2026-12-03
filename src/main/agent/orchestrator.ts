@@ -32,7 +32,7 @@ import { BrowserEffectJournal, browserDraftOnly, DRAFT_SUBMISSION_BLOCKED, inspe
 import { reviewBrowserEvidence, sameEvidenceTarget, type EvidenceTarget } from './browserEvidenceReview';
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
 import { collectPrivateResearchSources, runDeepResearch } from '../research/deepResearch';
-import { browserAuthGate, browserTakeoverResolved, TakeoverRequired, takeoverMessage } from './takeoverDetector';
+import { browserAuthGate, browserBlockerGate, browserTakeoverResolved, TakeoverRequired, takeoverMessage } from './takeoverDetector';
 import { extractModelMemories, extractPathMemory, hasMemoryIntent, recallMemory, reconcileMemories } from '../memory/memoryEngine';
 import { mailAccountIdentity } from '../connectors/mailConnector';
 import { WorkflowRuntime } from './workflowRuntime';
@@ -1178,10 +1178,14 @@ ${message.attachmentDescription}` : '';
           try { args = JSON.parse(takeover.argumentsJson || '{}') || {}; } catch { args = {}; }
           const reason = typeof args.reason === 'string' ? args.reason.trim().slice(0, 500) : '';
           const condition = args.nextStep ?? args.resumeCondition;
+          const text = condition && typeof condition === 'object' && 'blockerText' in condition &&
+            typeof condition.blockerText === 'string' ? condition.blockerText : '';
           const nextStep = typeof condition === 'string' ? condition.trim().slice(0, 250) : '';
           const detail = reason || '请检查当前界面并处理阻碍，然后继续任务。';
           const url = args.surface === 'browser' ? this.browserEngine.getActiveTaskUrl() : '';
-          pauseForTakeover(detail, url, nextStep, url ? browserAuthGate(await this.browserEngine.readAuthSurface()) : undefined);
+          const surface = url ? await this.browserEngine.readAuthSurface() : undefined;
+          const gate = browserAuthGate(surface) || (text ? await browserBlockerGate(this.browserEngine, surface, text) : undefined);
+          pauseForTakeover(detail, url, nextStep, gate);
           break;
         }
 

@@ -262,10 +262,15 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'request_human_takeover',
-      description: '暂停任务，由用户在目标窗口完成登录、扫码或身份验证。说明需要用户完成的动作，以及之后第一项观察。',
+      description: '暂停任务，由用户在目标窗口亲自处理验证或其他阻碍。受控浏览器可监测已观察到的可见阻碍文字，在它消失后继续。',
       parameters: { type: 'object', properties: {
         reason: { type: 'string' }, surface: { type: 'string', enum: ['browser', 'desktop', 'other'] },
-        resumeCondition: { type: 'string' }
+        resumeCondition: { anyOf: [
+          { type: 'string', description: '用户完成后需要核对的结果' },
+          { type: 'object', properties: {
+            blockerText: { type: 'string', description: '当前页面上与阻碍对应的完整可见文字，消失后才续跑' }
+          }, required: ['blockerText'] }
+        ] }
       }, required: ['reason', 'surface', 'resumeCondition'] }
     }
   },
