@@ -122,9 +122,9 @@ flowchart LR
    - 当动作后前台窗口突变为同应用的 `AXSheet` / `AXDialog` 或顶层遮罩且非预期目标时，在返回文本中明确附上 `[UI_MODAL_DETECTED]` 结构化提示及关闭按钮候选锚点，引导模型先关闭弹窗再重试主线步骤。
 
 #### 3) 验收标准（Acceptance Criteria）
-- [ ] 在 `tests/native-desktop-fixture.swift`（及 `.ps1`）中增加“悬停展开二级菜单”与“需向下滚动 4 屏才出现的列表项”测试夹具，`hover_and_click` 与 `scroll_until_visible` 一次工具调用即可成功命中。
+- [x] macOS 和 Windows 原生夹具各用一次 `hover_and_click` 点击新展开项一次。一次 `scroll_until_visible` 找到四屏外的列表项。Windows 实测视口高 236px、位移 944px，工具内部共分派 5 次滚动。
 - [x] 1 Hz 闪烁夹具实际计算了大于 4% 的局部差异。控件和焦点保持时点击、粘贴成功，结构变化、控件替换或其他应用遮挡时动作停止。
-- [ ] `npm run test:computer-use` 与 `npm run benchmark:desktop` 全部通过。
+- [x] macOS 含原生截屏的 Computer Use 回归通过 93/93，桌面基准通过 4/4。Windows Computer Use 回归通过 92/92，桌面基准通过 3/3。[Windows 验收记录](https://github.com/ainiamei/pet-pilot/actions/runs/47037199815)
 
 ---
 
