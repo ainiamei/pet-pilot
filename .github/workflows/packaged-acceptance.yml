@@ -1,0 +1,86 @@
+name: Packaged desktop acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      require_native_window:
+        description: Require an interactive native fixture on each runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  packaged:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            label: macOS arm64
+            artifact: mac-arm64
+            platform: darwin
+            arch: arm64
+          - runner: windows-2025
+            label: Windows x64
+            artifact: win-x64
+            platform: win32
+            arch: x64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Check runner capacity
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: >-
+          node -e "const fs=require('node:fs').statfsSync('.'); const disk=fs.bavail*fs.bsize; const memory=require('node:os').totalmem(); const gb=2**30;
+          console.log(JSON.stringify({platform:process.platform,arch:process.arch,freeGiB:Math.floor(disk/gb),ramGiB:Math.floor(memory/gb)}));
+          if(process.platform!==process.env.EXPECTED_PLATFORM || process.arch!==process.env.EXPECTED_ARCH || disk<10*gb || memory<6*gb) {
+            console.error('The packaged runner needs the requested architecture, 10 GiB free and 6 GiB RAM.');
+            process.exitCode=1;
+          }"
+      - run: npm ci
+      - name: Download and verify pinned offline resources
+        run: npm run prepare:offline
+      - name: Package and run macOS acceptance
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          REQUIRE_NATIVE: ${{ inputs.require_native_window }}
+        run: |
+          npm run pack:mac -- --dir
+          version=$(node -p "require('./package.json').version")
+          app="release/macos-arm64-offline-app/$version/mac-arm64/PetPilot.app"
+          args=(--app "$app" --report packaged-acceptance.json --require-vision)
+          if [[ "$REQUIRE_NATIVE" == true ]]; then args+=(--native-required); fi
+          npm run test:packaged -- "${args[@]}"
+      - name: Package and run Windows acceptance
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          REQUIRE_NATIVE: ${{ inputs.require_native_window }}
+        run: |
+          npm run pack:win -- --dir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $arguments = @('--app', 'release/windows-x64-offline/win-unpacked/PetPilot.exe', '--report', 'packaged-acceptance.json', '--require-vision')
+          if ($env:REQUIRE_NATIVE -eq 'true') { $arguments += '--native-required' }
+          npm run test:packaged -- @arguments
+          exit $LASTEXITCODE
+      - name: Upload acceptance report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: packaged-acceptance-${{ matrix.artifact }}
+          path: packaged-acceptance.json
+          if-no-files-found: warn
+          retention-days: 14
