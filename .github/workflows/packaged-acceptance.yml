@@ -1,8 +1,14 @@
 name: Packaged desktop acceptance
 
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
+      distribution_packages:
+        description: Exercise the published package formats (DMG and ZIP)
+        type: boolean
+        default: false
       require_native_window:
         description: Require an interactive native fixture on each runner
         type: boolean
@@ -16,6 +22,9 @@ jobs:
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 65
+    env:
+      PETPILOT_ACCEPT_COMMIT: ${{ github.sha }}
+      DISTRIBUTION_PACKAGES: ${{ github.event_name == 'push' || inputs.distribution_packages }}
     strategy:
       fail-fast: false
       matrix:
@@ -58,9 +67,14 @@ jobs:
         env:
           REQUIRE_NATIVE: ${{ inputs.require_native_window }}
         run: |
-          npm run pack:mac -- --dir
           version=$(node -p "require('./package.json').version")
-          app="release/macos-arm64-offline-app/$version/mac-arm64/PetPilot.app"
+          if [[ "$DISTRIBUTION_PACKAGES" == true ]]; then
+            npm run pack:mac
+            app="release/macos-arm64-offline/$version/PetPilot-Offline-mac-arm64-$version.dmg"
+          else
+            npm run pack:mac -- --dir
+            app="release/macos-arm64-offline-app/$version/mac-arm64/PetPilot.app"
+          fi
           args=(--app "$app" --report packaged-acceptance.json --require-vision)
           if [[ "$REQUIRE_NATIVE" == true ]]; then args+=(--native-required); fi
           npm run test:packaged -- "${args[@]}"
@@ -70,9 +84,17 @@ jobs:
         env:
           REQUIRE_NATIVE: ${{ inputs.require_native_window }}
         run: |
-          npm run pack:win -- --dir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $arguments = @('--app', 'release/windows-x64-offline/win-unpacked/PetPilot.exe', '--report', 'packaged-acceptance.json', '--require-vision')
+          if ($env:DISTRIBUTION_PACKAGES -eq 'true') {
+            npm run pack:win
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $version = node -p "require('./package.json').version"
+            $app = "release/windows-x64-offline/PetPilot-Offline-win-x64-$version.zip"
+          } else {
+            npm run pack:win -- --dir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $app = 'release/windows-x64-offline/win-unpacked/PetPilot.exe'
+          }
+          $arguments = @('--app', $app, '--report', 'packaged-acceptance.json', '--require-vision')
           if ($env:REQUIRE_NATIVE -eq 'true') { $arguments += '--native-required' }
           npm run test:packaged -- @arguments
           exit $LASTEXITCODE
@@ -84,3 +106,21 @@ jobs:
           path: packaged-acceptance.json
           if-no-files-found: warn
           retention-days: 14
+  release-acceptance:
+    name: Same-commit release acceptance
+    if: always()
+    needs: packaged
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: packaged-acceptance-*
+          path: reports
+      - run: node tests/release-acceptance-gate.cjs
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+          PACKAGE_JOBS_RESULT: ${{ needs.packaged.result }}
+          REQUIRE_DISTRIBUTION: ${{ github.event_name == 'push' || inputs.distribution_packages }}

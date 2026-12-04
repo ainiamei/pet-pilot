@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "PetPilot 标签页接管",
+  "version": "1.0.0",
+  "description": "把当前已登录的标签页交给本机 PetPilot。",
+  "permissions": ["activeTab", "scripting", "storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_popup": "popup.html" }
+}

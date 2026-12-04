@@ -7,6 +7,7 @@ import { configureTaskChecks } from './taskChecks';
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type ObjectValue = Record<string, Json>;
+type DownloadAnchor = { tabId: string; source: string; previousIds: string[] };
 interface Step {
   id: string;
   tool: string;
@@ -21,6 +22,9 @@ interface StepRun {
   result?: Json;
   artifacts?: Record<string, string>;
   detail?: string;
+  binding?: string;
+  download?: { id: string; path: string; version: string };
+  downloadAnchor?: DownloadAnchor;
 }
 interface Run {
   id: string;
@@ -35,6 +39,10 @@ interface Execution {
   tools: Set<string>;
   signal: AbortSignal;
   verify: (checks: TaskCheck[]) => Promise<boolean[]>;
+  bindChecks?: (checks: TaskCheck[]) => Promise<TaskCheck[]>;
+  binding?: (checks: TaskCheck[]) => string | undefined;
+  anchorDownload?: (source: string) => DownloadAnchor | undefined;
+  recoverDownload?: (anchor: DownloadAnchor) => Promise<{ id: string; filePath?: string } | undefined>;
   call: (tool: string, args: ObjectValue) => Promise<{ text: string; outcome?: 'ok' | 'blocked'; data?: unknown; notExecuted?: boolean }>;
 }
 
@@ -158,6 +166,12 @@ async function artifactVersions(checks: TaskCheck[]): Promise<Record<string, str
   return Object.fromEntries(versions);
 }
 
+async function versionOf(file: string): Promise<string> {
+  const info = await stat(file, { bigint: true });
+  if (!info.isFile() || !info.size) throw new Error('流程产物无法读取。');
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/');
+}
+
 export class WorkflowRuntime {
   private data: Data = { definitions: {}, runs: {} };
   private busy = new Set<string>();
@@ -198,6 +212,12 @@ export class WorkflowRuntime {
     return run;
   }
 
+  revision(id: string) {
+    const value = Object.hasOwn(this.data.definitions, id) ? this.data.definitions[id] : undefined;
+    if (!value) throw new Error('找不到已保存的流程。');
+    return value.revision;
+  }
+
   async run(id: string, rawInputs: unknown, key: unknown, exec: Execution): Promise<Run> {
     const definition = name(id) && Object.hasOwn(this.data.definitions, id) ? this.data.definitions[id] : undefined;
     if (!definition) throw new Error('找不到已保存的流程。');
@@ -221,10 +241,32 @@ export class WorkflowRuntime {
         exec.signal.throwIfAborted();
         const prior = run.steps[step.id];
         if (prior?.state === 'skipped') continue;
+        if (prior?.download) {
+          const { id, path: file, version } = prior.download;
+          const stillValid = await versionOf(file).then((actual) => actual === version).catch(() => false);
+          if (stillValid && await verified([{ type: 'browser_download', downloadId: id }])) continue;
+          run.state = 'blocked';
+          prior.state = 'blocked';
+          prior.detail = '下载回执失效，或下载的文件已被替换。请核对原始下载。';
+          this.save();
+          return run;
+        }
+        if (prior?.downloadAnchor) {
+          if (await finishDownload(prior, exec)) {
+            this.save();
+            continue;
+          }
+          run.state = 'blocked';
+          prior.state = 'blocked';
+          prior.detail = '原导出尚未取得唯一已完成的下载，暂停以避免重复导出。';
+          this.save();
+          return run;
+        }
         if (prior?.checks?.length) {
           const filesMatch = !prior.artifacts ||
             await artifactVersions(prior.checks).then((files) => canonical(files) === canonical(prior.artifacts!)).catch(() => false);
-          if (filesMatch && await verified(prior.checks)) {
+          const targetMatches = !prior.binding || prior.binding === exec.binding?.(prior.checks);
+          if (filesMatch && targetMatches && await verified(prior.checks)) {
             prior.state = 'done';
             prior.artifacts = await artifactVersions(prior.checks);
             if (prior.result === undefined) {
@@ -248,18 +290,41 @@ export class WorkflowRuntime {
         }
         const args = resolve(step.args, inputs, run.steps) as ObjectValue;
         const mutating = changesState(step, args);
-        const checks = step.checks?.length ? await configureTaskChecks(resolve(step.checks, inputs, run.steps), exec.cwd) : [];
-        if (mutating && !checks.length) throw new Error(`步骤「${step.id}」需要可核验的结果。`);
-        const record: StepRun = { state: 'running', checks: mutating ? checks : undefined };
+        const configured = step.checks?.length ? await configureTaskChecks(resolve(step.checks, inputs, run.steps), exec.cwd) : [];
+        const checks = configured.length && exec.bindChecks ? await exec.bindChecks(configured) : configured;
+        const downloadAnchor = step.tool === 'browser_control' && args.action === 'click_ref' &&
+          typeof args.expectedDownloadUrl === 'string' ? exec.anchorDownload?.(args.expectedDownloadUrl) : undefined;
+        if (mutating && !checks.length && !downloadAnchor) throw new Error(`步骤「${step.id}」需要可核验的结果。`);
+        const record: StepRun = { state: 'running', checks: checks.length ? checks : undefined,
+          binding: exec.binding?.(checks), downloadAnchor };
         run.steps[step.id] = record;
         this.save();
         try {
+          const receipts = checks.filter((check) => check.type === 'page_text');
+          if (mutating && receipts.length && (await exec.verify(receipts)).some(Boolean)) {
+            record.checks = undefined;
+            record.state = 'blocked';
+            record.detail = '预期回执在执行前已经存在。请使用本次操作可独立核验的回执。';
+            run.state = 'blocked';
+            this.save();
+            return run;
+          }
           const result = await exec.call(step.tool, args);
           record.result = result.data === undefined ? { text: result.text.slice(0, 20000) } :
             JSON.parse(JSON.stringify(result.data)) as Json;
-          if (result.outcome === 'blocked' || (checks.length && !await verified(checks))) {
+          if (result.outcome !== 'blocked' && step.tool === 'browser_control' && args.action === 'wait_for_download') {
+            const item = result.data as { id?: unknown; filePath?: unknown } | undefined;
+            if (typeof item?.id !== 'string' || item.id !== args.downloadId || typeof item.filePath !== 'string' ||
+                !await verified([{ type: 'browser_download', downloadId: item.id }])) throw new Error('下载缺少可核验的回执。');
+            record.download = { id: item.id, path: item.filePath, version: await versionOf(item.filePath) };
+          }
+          if (result.outcome === 'blocked' || (checks.length && !await verified(checks)) ||
+              (downloadAnchor && !await finishDownload(record, exec))) {
             record.state = 'blocked';
-            if (result.notExecuted) record.checks = undefined;
+            if (result.notExecuted || !mutating) {
+              record.checks = undefined;
+              record.downloadAnchor = undefined;
+            }
             record.detail = result.text.slice(0, 800);
             run.state = 'blocked';
             this.save();
@@ -269,6 +334,7 @@ export class WorkflowRuntime {
           if (record.checks?.length) record.artifacts = await artifactVersions(record.checks);
           this.save();
         } catch (error) {
+          if (!mutating && !record.download) record.checks = undefined;
           record.detail = (error as Error).message;
           record.state = 'blocked';
           run.state = 'blocked';
@@ -284,4 +350,16 @@ export class WorkflowRuntime {
       this.busy.delete(runId);
     }
   }
+}
+
+async function finishDownload(record: StepRun, exec: Execution): Promise<boolean> {
+  if (!record.downloadAnchor || !exec.recoverDownload) return false;
+  const result = await exec.recoverDownload(record.downloadAnchor);
+  if (!result?.filePath) return false;
+  const version = await versionOf(result.filePath).catch(() => undefined);
+  if (!version || !(await exec.verify([{ type: 'browser_download', downloadId: result.id }])).every(Boolean)) return false;
+  record.download = { id: result.id, path: result.filePath, version };
+  record.result = { id: result.id, filePath: result.filePath };
+  record.state = 'done';
+  return true;
 }

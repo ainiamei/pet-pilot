@@ -39,6 +39,8 @@ import { directImageDescription, imagePreviewIntent, imageRevisionIntent, select
 import { readGeneratedImage } from './agent/localImageTurn';
 import { HarnessMemory } from './agent/harnessMemory';
 import { HarnessReplayGate } from './agent/harnessReplay';
+import { TabHandoff } from './drivers/tabHandoff';
+import { FailureLearning } from './agent/failureLearning';
 import { PersonalEvents } from './connectors/personalEvents';
 import { auditOfficeDelivery } from './office/deliveryAudit';
 import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
@@ -163,6 +165,7 @@ let sharedModelRouter: ModelRouter;
 let orchestrator: AgentOrchestrator;
 let backgroundOrchestrator: AgentOrchestrator;
 let harnessReplay: HarnessReplayGate;
+let failureLearning: FailureLearning;
 let harnessMemory: HarnessMemory;
 let remoteGateway: RemoteGateway;
 let remoteChannels: RemoteChannels;
@@ -480,6 +483,19 @@ function toggleWorkbenchSidebar(): void {
   workbenchWindow?.webContents.send('pet:command', { type: 'toggleWorkbenchSidebar' });
 }
 
+const tabHandoff = new TabHandoff((origin) => {
+  const session = store.createSession('浏览器接管 · ' + new URL(origin).hostname);
+  session.tabHandoffOrigin = origin;
+  store.upsertSession(session, true);
+  createWorkbenchWindow(true);
+  broadcastToAll('pilot:session-updated', session);
+  const focusChat = () => workbenchWindow?.webContents.send('pet:command',
+    { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: session.id });
+  if (workbenchWindow?.webContents.isLoading()) workbenchWindow.webContents.once('did-finish-load', focusChat);
+  else focusChat();
+  return session.id;
+});
+
 function buildSharedMenu(): Menu {
   const settings = store.getSettings();
   const selectedPet = settings.pet.customCharacters.find((entry) => entry.id === settings.pet.currentCharacter);
@@ -498,6 +514,15 @@ function buildSharedMenu(): Menu {
       click: () => createWorkbenchWindow(true)
     },
     { label: '显示/隐藏侧边栏', click: toggleWorkbenchSidebar },
+    { label: '浏览器标签页接管', submenu: [
+      { label: '复制扩展配对码', click: () => void tabHandoff.pair().then((code) => {
+        clipboard.writeText(code);
+        return dialog.showMessageBox({ message: '已复制配对码', detail: '在 Chrome 或 Edge 扩展中粘贴。配对码 5 分钟内有效。' });
+      }).catch(() => { void dialog.showErrorBox('配对失败', '浏览器接管服务无法启动。'); }) },
+      { label: '打开扩展文件夹', click: () => void shell.openPath(app.isPackaged
+        ? path.join(process.resourcesPath, 'tab-extension') : path.join(app.getAppPath(), 'resources/tab-extension')) },
+      { label: '撤销全部标签页授权', click: () => tabHandoff.revoke() }
+    ] },
     {
       label: '🐝 并行任务看板 (Git Worktree · Option+B)',
       click: () => {
@@ -1025,6 +1050,9 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
   if (input.key && durableTasks.knows(input.key)) return;
   const isolated = isolatedTask(input.mode);
   const sessionContext = input.sessionId ? store.getSession(input.sessionId) : undefined;
+  if (input.source === 'chat' && input.mode === 'auto' && sessionContext?.tabHandoffOrigin) {
+    input = { ...input, mode: 'computer_use' };
+  }
   const directImage = !sourceFile && directImageDescription(input) !== undefined;
   const previewImage = !sourceFile && imagePreviewIntent(input);
   const reviseImage = !sourceFile && sessionContext && imageRevisionIntent(input) &&
@@ -1547,6 +1575,7 @@ function registerIPC(): void {
     const message = session?.messages.find((entry) => entry.role === 'assistant' && entry.id === messageId);
     if (!session || !message || message.runStatus === 'running') return false;
     harnessMemory.revoke(message.id);
+    failureLearning.revoke(message.id);
     message.harnessForgotten = true;
     message.harnessRetained = false;
     store.upsertSession(session, true);
@@ -2199,6 +2228,7 @@ app.whenReady().then(() => {
   const dataDir = path.join(app.getPath('userData'), 'petpilot-data');
   canvasStore = new CanvasStore(dataDir);
   harnessReplay = new HarnessReplayGate(path.join(dataDir, 'harness-replay.json'));
+  failureLearning = new FailureLearning(path.join(dataDir, 'harness-failure-learning.json'));
   harnessMemory = new HarnessMemory(path.join(dataDir, 'harness-memory.json'));
   setImmediate(() => {
     if (store.getSettings().ai.harnessLearningEnabled === false) return;
@@ -2285,6 +2315,8 @@ app.whenReady().then(() => {
   pluginManager.syncMcpServers(store.getSettings().mcpServers || []).catch(() => {});
 
   orchestrator = new AgentOrchestrator({
+    tabHandoff,
+    failureLearning,
     store,
     osDriver,
     somAnnotator,
@@ -2357,6 +2389,7 @@ app.whenReady().then(() => {
       const worker = workerFor(job.mode);
       const run = () => job.resume ? worker.resumeTask(job.sessionId, job.resume) : worker.sendMessage({
         sessionId: job.sessionId, prompt: job.prompt, mode: job.mode, executionId: job.id, attachments: job.attachments,
+        queuedAt: job.createdAt,
         browserProfile: job.browserProfile, skillId: job.skillId, sourceContext: job.sourceContext,
         research: job.research,
         remote: job.source === 'remote' || job.source === 'event'
@@ -2529,6 +2562,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  tabHandoff.close();
   customPets?.cancel();
   stopBundledVision();
   stopOfflineModels();

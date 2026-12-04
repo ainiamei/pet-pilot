@@ -140,6 +140,7 @@ export async function verifyDesktopCheck(check: DesktopCheck, osDriver?: OSDrive
       : background.elements.some((node) => normalize(node.app) === target && (containsText(node.label) || containsText(node.value)));
   }
   const ctx = await osDriver.observeDesktopContext();
+  if (check.type !== 'desktop_value' && check.expectedWindowId && ctx.windowId !== check.expectedWindowId) return false;
   const app = normalize(ctx.appName);
   if (!ctx.trusted || ctx.isSelf || !app || (target && target !== 'auto' && target !== app)) return false;
   if (check.type === 'window_title') return containsText(ctx.windowTitle);

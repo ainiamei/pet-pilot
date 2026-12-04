@@ -9,6 +9,7 @@ const { buildSync } = require('esbuild');
 const model = process.env.PETPILOT_BENCH_MODEL || 'qwen3:8b';
 const limit = Number(process.env.PETPILOT_BENCH_TIMEOUT_MS || 120000);
 const reportFile = process.env.PETPILOT_BENCH_REPORT;
+const toolWindow = process.env.PETPILOT_BENCH_TOOL_WINDOW !== 'full';
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-live-bench-'));
 const bundle = path.join(scratch, 'runtime.cjs');
 app.setPath('userData', path.join(scratch, 'profile'));
@@ -172,8 +173,16 @@ function compareReports(rows, file) {
     previousMedianMs: median(comparable.map(({ old }) => old.durationMs)),
     currentMedianMs: median(comparable.map(({ row }) => row.durationMs))
   } : undefined;
+  const firstActions = comparable.filter(({ row, old }) =>
+    Number.isFinite(row.latency?.firstActionMs) && Number.isFinite(old.latency?.firstActionMs));
   return { previousModel: previous.model, comparedTasks: pairs.length,
     timings,
+    firstAction: firstActions.length ? {
+      previousP95Ms: p95(firstActions.map(({ old }) => old.latency.firstActionMs)),
+      currentP95Ms: p95(firstActions.map(({ row }) => row.latency.firstActionMs)),
+      previousTokens: firstActions.reduce((sum, { old }) => sum + old.tokens, 0),
+      currentTokens: firstActions.reduce((sum, { row }) => sum + row.tokens, 0)
+    } : undefined,
     completedDelta: compare((row) => row.passed), assistedDelta: compare((row) => row.assisted),
     falseCompletionDelta: compare((row) => !row.passed && row.reportedStatus === 'completed'),
     regressedCases: pairs.filter(({ row, old }) => (!unfinished(old) && unfinished(row)) || (!old.assisted && row.assisted))
@@ -190,6 +199,7 @@ async function runScenario(scenario, browser, origin) {
   const config = { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: '', mainModel: model, coderModel: model, visionModel: '',
     requireApprovalForSensitive: false, shakeToTakeover: false };
   const orchestrator = new AgentOrchestrator({
+    adaptiveToolWindow: toolWindow,
     store: { getSettings: () => ({ ai: config, workspaceDir: workspace }), getSession: () => session, getSessions: () => [session],
       getWorkflowFile: () => path.join(workspace, 'workflows.json'), upsertSession() {}, createFileSnapshot: () => ({ existedBefore: false }) },
     osDriver: {}, somAnnotator: {}, browserEngine: browser,
@@ -256,7 +266,7 @@ async function runScenario(scenario, browser, origin) {
 
   const start = Date.now();
   const url = origin + scenario.endpoint + '?run=' + id;
-  await orchestrator.sendMessage({ sessionId: id, mode: 'computer_use',
+  await orchestrator.sendMessage({ sessionId: id, mode: process.env.PETPILOT_BENCH_MODE === 'auto' ? 'auto' : 'computer_use',
     prompt: `请用受控浏览器打开测试网址 ${url}。任务：${scenario.goal}\n仅操作这次测试环境。/no_think` });
   const reply = session.messages.at(-1);
   const page = async (expression, endpoint = scenario.endpoint) => {
@@ -272,6 +282,7 @@ async function runScenario(scenario, browser, origin) {
     listDownloads: () => browser.listDownloads().filter((item) => !knownDownloads.has(item.id))
   } });
   return { caseId: scenario.caseId, task: scenario.name, passed: Object.values(evidence).every(Boolean), evidence, reportedStatus: reply?.runStatus,
+    latency: reply?.latency,
     assisted: Boolean(reply?.assistedExecution), timedOut: deadline.aborted, rejectedCall,
     failure: reply?.runStatus === 'failed' ? reply.content?.match(/执行中断：([^\n]+)/)?.[1] : undefined,
     trace: (reply?.toolCalls ?? []).map((call) => ({ tool: call.name, action: call.args?.action, status: call.status,
@@ -313,9 +324,15 @@ app.whenReady().then(async () => {
   finish(rows);
 }).catch((error) => { console.error(error); app.exit(1); });
 
+function p95(values) {
+  return [...values].sort((a, b) => a - b).at(Math.ceil(values.length * 0.95) - 1) ?? null;
+}
+
 function finish(rows) {
   const tests = rows.flatMap((row) => Object.values(row.evidence));
-  const summary = { model, timeoutMs: limit, attempts: rows.length, completed: rows.filter((row) => row.passed).length,
+  const summary = { model, timeoutMs: limit, attempts: rows.length, toolWindow,
+    firstActionP95Ms: p95(rows.flatMap((row) => Number.isFinite(row.latency?.firstActionMs) ? [row.latency.firstActionMs] : [])),
+    tokens: rows.reduce((sum, row) => sum + row.tokens, 0), completed: rows.filter((row) => row.passed).length,
     criteriaPassed: tests.filter(Boolean).length, criteriaTotal: tests.length,
     falseCompletions: rows.filter((row) => row.reportedStatus === 'completed' && !row.passed).length,
     successfulButUnverified: rows.filter((row) => row.passed && !['completed', 'answered'].includes(row.reportedStatus)).length,
