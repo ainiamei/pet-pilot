@@ -8,8 +8,10 @@ const expected = [
 ];
 const reports = expected.map(({ directory }) =>
   JSON.parse(readFileSync(path.join('reports', 'packaged-acceptance-' + directory, 'packaged-acceptance.json'), 'utf8')));
-const rows = reports.map(({ platform, arch, summary }) =>
-  `| ${platform} ${arch} | ${summary.autonomousCompletionRate ?? '—'}% | ${summary.falseCompletions} | ${summary.takeover} | ${summary.taskP95Ms ?? '—'} | ${summary.duplicateSubmissions} |`);
+const rows = reports.map(({ platform, arch, summary }) => {
+  const rate = Number.isFinite(summary.autonomousCompletionRate) ? (summary.autonomousCompletionRate * 100).toFixed(1) + '%' : '—';
+  return `| ${platform} ${arch} | ${rate} | ${summary.falseCompletions} | ${summary.takeover} | ${summary.taskP95Ms ?? '—'} | ${summary.duplicateSubmissions} |`;
+});
 const summary = ['| Platform | Autonomous | False completion | Takeovers | Task P95 (ms) | Repeat submissions |',
   '| --- | ---: | ---: | ---: | ---: | ---: |', ...rows].join('\n');
 console.log(summary);
