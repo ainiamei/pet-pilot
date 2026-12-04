@@ -92,7 +92,7 @@ export interface FileDiffRecord {
 }
 
 export type HarnessVerification = 'readback' | 'artifact' | 'receipt';
-export type HarnessFailure = 'observation_required' | 'readback_failed' | 'duplicate_risk';
+export type HarnessFailure = 'observation_required' | 'readback_failed' | 'duplicate_risk' | 'invalid_arguments';
 
 export interface ToolCallEntry {
   id: string;
@@ -164,6 +164,7 @@ export interface BrowserDownload {
   totalBytes: number;
   filePath?: string;
   modifiedAt?: number;
+  sourceHash?: string;
 }
 
 export interface ControlledBrowserState {
@@ -201,6 +202,7 @@ export interface ChatMessage {
   usage?: TokenUsage;
   durationMs?: number;
   firstTokenMs?: number;
+  latency?: { queueMs: number; firstModelMs?: number; firstReadMs?: number; firstActionMs?: number };
   failed?: boolean;
   retryable?: boolean;
   runStatus?: 'running' | 'answered' | 'awaiting_user' | 'completed' | 'needs_verification' | 'partially_completed' | 'failed' | 'stopped';
@@ -248,8 +250,8 @@ export type BrowserCheck =
   | { type: 'page_text'; url: string; expected: string; label?: string; tabId?: string }
   | { type: 'input_value'; url: string; expected: string; label?: string; displayValue?: string; exactValue?: boolean; tabId?: string };
 export type DesktopCheck =
-  | { type: 'desktop_text'; app?: string; expected: string; backgroundWindowId?: string }
-  | { type: 'window_title'; app?: string; expected: string; backgroundWindowId?: string }
+  | { type: 'desktop_text'; app?: string; expected: string; backgroundWindowId?: string; expectedWindowId?: string }
+  | { type: 'window_title'; app?: string; expected: string; backgroundWindowId?: string; expectedWindowId?: string }
   | { type: 'desktop_value'; app: string; windowId: string; label: string; role: string; expected: string };
 export type FileOutputCheck = {
   type: 'file_output'; path: string; baseline: string | null;
@@ -280,6 +282,8 @@ export interface TaskRequirements {
 }
 
 export interface TaskCheckpoint {
+  workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
+  handedOffAction?: { receipt?: string };
   requirements?: TaskRequirements;
   userMessageId: string;
   assistantMessageId: string;
@@ -334,6 +338,7 @@ export interface BackgroundTask {
 }
 
 export interface AgentSession {
+  tabHandoffOrigin?: string;
   id: string;
   title: string;
   workspaceDir: string;
@@ -408,6 +413,7 @@ export interface ScheduledAutomation {
 export interface AIModelConfig {
   modelMode?: 'auto' | 'bundled' | 'configured';
   harnessLearningEnabled?: boolean;
+  harnessFailureLearningEnabled?: boolean;
   localTextModelPath?: string;
   localImageModelPath?: string;
   provider: 'openai' | 'ollama';

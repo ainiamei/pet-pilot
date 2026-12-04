@@ -602,6 +602,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 </span>
               )}
               {latestTurn?.firstTokenMs !== undefined && <span title="从开始执行到收到首段文字">首字 {(latestTurn.firstTokenMs / 1000).toFixed(1)} 秒</span>}
+              {latestTurn?.latency && latestTurn.latency.queueMs > 0 && <span>排队 {(latestTurn.latency.queueMs / 1000).toFixed(1)} 秒</span>}
+              {latestTurn?.latency?.firstReadMs !== undefined && <span>首次读取 {(latestTurn.latency.firstReadMs / 1000).toFixed(1)} 秒</span>}
+              {latestTurn?.latency?.firstActionMs !== undefined && <span>首次有效动作 {(latestTurn.latency.firstActionMs / 1000).toFixed(1)} 秒</span>}
               {latestTurn?.runStatus === 'running' ? <ElapsedTime startedAt={latestTurn.createdAt} /> :
                 latestTurn?.durationMs !== undefined && <span>用时 {(latestTurn.durationMs / 1000).toFixed(1)} 秒</span>}
               {currentSession.tokenStats && (

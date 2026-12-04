@@ -187,7 +187,7 @@ async function run() {
     };
     const noop = () => {};
     let searched = 0;
-    const orchestrator = new AgentOrchestrator({
+    const dependencies = {
       store: {
         getSettings: () => ({ ai: { ...config, modelMode: 'bundled', apiKey: '', localImageModelPath }, workspaceDir: scratch }),
         getSession: () => session, getSessions: () => [session], upsertSession: noop
@@ -206,7 +206,8 @@ async function run() {
       },
       getPetWindow: () => null, getWorkbenchWindow: () => null,
       onPresenceChange: noop, onSessionUpdate: noop, onSettingsChanged: noop, onPetSpeak: noop
-    });
+    };
+    const orchestrator = new AgentOrchestrator(dependencies);
     const send = async (prompt, mode = 'background') => (await orchestrator.sendMessage({
       sessionId: session.id, mode, prompt
     })).messages.at(-1);
@@ -227,6 +228,31 @@ async function run() {
     assert.equal(cloudCalls, before);
     session.messages = [];
     console.log('PASS 真实离线模型选择知识库工具、依据工具结果回答，全程未接触云端');
+    if (process.argv.includes('--tool-latency')) {
+      const baseline = new AgentOrchestrator({ ...dependencies, adaptiveToolWindow: false });
+      const samples = ['从本地知识库检索演示桌面的校验码。', '请查找知识库中演示桌面的验证码。'];
+      const timings = [];
+      for (const [index, prompt] of samples.entries()) {
+        const engines = index % 2 ? [orchestrator, baseline] : [baseline, orchestrator];
+        for (const engine of engines) {
+          session.messages = [];
+          const answer = (await engine.sendMessage({ sessionId: session.id, mode: 'auto', prompt })).messages.at(-1);
+          assert.equal(answer.runStatus, 'answered', answer.content);
+          assert.equal(answer.bundledInference, true);
+          assert.match(answer.content, /847361/);
+          assert.ok(Number.isFinite(answer.latency.firstActionMs));
+          timings.push({ profile: engine === baseline ? 'baseline' : 'candidate', sample: index,
+            firstActionMs: answer.latency.firstActionMs, tokens: answer.usage?.totalTokens });
+        }
+      }
+      const metrics = (profile) => {
+        const results = timings.filter((row) => row.profile === profile);
+        return { completed: results.length, p95Ms: Math.max(...results.map(({ firstActionMs }) => firstActionMs)),
+          tokens: results.reduce((sum, row) => sum + row.tokens, 0) };
+      };
+      console.log('本机同任务对照', JSON.stringify({ baseline: metrics('baseline'), candidate: metrics('candidate'), timings }));
+      session.messages = [];
+    }
 
     if (process.argv.includes('--chat-latency')) {
       const runs = [];

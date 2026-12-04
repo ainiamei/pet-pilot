@@ -45,6 +45,7 @@ export interface LLMStreamResult {
 }
 
 interface ChatStreamOptions {
+  onFirstResponse?: () => void;
   interactive?: boolean;
   deliberate?: boolean;
   fastReply?: boolean;
@@ -148,12 +149,13 @@ export class ModelRouter {
     overrideModel?: string,
     options?: ChatStreamOptions
   ): Promise<LLMStreamResult> {
-    const local = () => withBundledText(cfg, signal, (config) => this.streamWithProvider(config, messages, tools, onDelta, signal, undefined, options));
+    const local = () => withBundledText(cfg, signal, (config) =>
+      this.streamWithProvider(config, messages, tools, onDelta, signal, undefined, options, options?.onFirstResponse));
     if (this.usesBundledText(cfg)) return local();
     let accepted = false;
     try {
       return await this.streamWithProvider(cfg, messages, tools, onDelta, signal, overrideModel, options,
-        () => { accepted = true; }, allowBundledFallback(cfg) ? 12_000 : undefined);
+        () => { accepted = true; options?.onFirstResponse?.(); }, allowBundledFallback(cfg) ? 12_000 : undefined);
     } catch (error) {
       if (signal?.aborted || !allowBundledFallback(cfg) || !markProviderUnavailable(cfg, error) || accepted) throw error;
       return local();

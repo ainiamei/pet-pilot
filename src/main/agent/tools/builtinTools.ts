@@ -526,6 +526,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           recipientRef: { type: 'string', description: '页面上可观察的收件对象控件编号，可选' },
           tabId: { type: 'string', description: '需要切换或关闭的标签页编号' },
           downloadId: { type: 'string', description: 'wait_for_download 只接受 click_ref 或 list_downloads 返回的真实下载 ID。' },
+          expectedDownloadUrl: { type: 'string', description: '可续跑工作流中的导出点击可填写从快照读到的同站下载链接。中断后用原标签页的下载回执恢复。' },
           expected: { type: 'string', description: '等待出现的可见文字，也可使用 text' },
           timeoutMs: { type: 'number', description: '等待目标文字的毫秒数' },
           option: { type: 'string', description: '当 action=select_ref 时要选中的下拉选项文本或 value' },

@@ -1348,6 +1348,108 @@ test('10. persisted workflow resumes only retryable reads and refuses an altered
   assert.equal(writes, 1);
 });
 
+test('10. export, Excel update, PPT delivery and submission resume without repeating effects', async ({ browser, origin }) => {
+  const fixture = await officeFixtures();
+  const audit = { export: 0, excel: 0, deck: 0, submit: 0 };
+  const store = path.join(scratch, 'cross-app-recovery.json');
+  const book = path.join(scratch, 'cross-app-updated.xlsx');
+  const deck = path.join(scratch, 'cross-app-summary.pptx');
+  const exportPage = origin + '/export';
+  const submitPage = origin + '/durable-submit?case=cross-app-flow';
+  const source = origin + '/files/report.csv';
+  const output = (file) => [{ type: 'file_output', path: file }];
+  const definition = { id: 'cross-app-recovery', title: '导出、录入、交付并核对', steps: [
+    { id: 'export', tool: 'browser_control', args: { action: 'click_ref', expectedDownloadUrl: source } },
+    { id: 'excel', tool: 'office_file', args: { action: 'patch', input: fixture.xlsx, output: book,
+      source: { $step: 'export', path: ['filePath'] } }, checks: [...output(book),
+      { type: 'office_content', path: book, sheet: 'Inventory', cell: 'C2', formula: 'B2*3' }] },
+    { id: 'deck', tool: 'office_file', args: { action: 'patch', input: fixture.pptx, output: deck },
+      checks: [...output(deck), { type: 'office_content', path: deck, slide: 1, paragraph: 1, expected: 'Planned capacity: 18' }] },
+    { id: 'submit', tool: 'browser_control', args: { action: 'click_ref' },
+      checks: [{ type: 'page_text', url: submitPage, expected: 'Cross-app received N82' }] }
+  ] };
+  await browser.navigate(exportPage);
+  const exportTab = browser.getActionTabId();
+  const submitTab = await browser.newTab(submitPage);
+  browser.switchTab(exportTab);
+  const calls = { cwd: scratch, tools: new Set(['browser_control', 'office_file']), signal: new AbortController().signal,
+    verify: (checks) => verifyTaskChecks(checks, browser),
+    bindChecks: async (checks) => checks.map((check) => check.type === 'page_text' ? { ...check, tabId: submitTab } : check),
+    anchorDownload: (url) => ({ tabId: exportTab, source: url, previousIds: browser.listDownloads().map(({ id }) => id) }),
+    recoverDownload: (anchor) => browser.linkedDownload(anchor.tabId, anchor.source, new Set(anchor.previousIds), 3500, calls.signal),
+    call: async (_name, args) => {
+      if (args.expectedDownloadUrl) {
+        audit.export++;
+        await browser.clickRef(findRef(await browser.snapshot(), 'Download fixture CSV'));
+        throw new Error('Interrupted after export');
+      }
+      if (args.output === book) {
+        audit.excel++;
+        assert.match(fs.readFileSync(args.source, 'utf8'), /18/);
+        await patchOfficeFile(args.input, args.output, [{ sheet: 'Inventory', cell: 'B2', value: 18 }]);
+        throw new Error('Interrupted after Excel write');
+      }
+      if (args.output === deck) {
+        audit.deck++;
+        assert.equal((await inspectOfficeFile(book, { sheet: 'Inventory', range: 'B2' })).cells[0].value, 18);
+        await patchOfficeFile(args.input, args.output, [{ slide: 1, paragraph: 1, from: '{{capacity}}', to: '18' }]);
+        return { text: 'Delivered', data: { filePath: deck } };
+      }
+      audit.submit++;
+      browser.switchTab(submitTab);
+      await browser.clickRef(findRef(await browser.snapshot(), '提交测试单'));
+      throw new Error('Connection lost after submit');
+    }
+  };
+  new WorkflowRuntime(store).define(definition);
+  const run = () => new WorkflowRuntime(store).run(definition.id, {}, undefined, calls);
+  try {
+    assert.equal((await run()).state, 'blocked');
+    assert.equal((await run()).state, 'blocked');
+    assert.equal((await run()).state, 'blocked');
+    assert.deepEqual(audit, { export: 1, excel: 1, deck: 1, submit: 1 });
+    assert.equal((await run()).state, 'blocked', 'An unknown submit outcome does not trigger a second dispatch.');
+    const page = currentContents(submitPage);
+    assert.equal(await page.executeJavaScript('window.submits'), 1);
+    await page.executeJavaScript('document.querySelector("#state").textContent="Cross-app received N82"');
+    assert.equal((await run()).state, 'completed');
+    assert.deepEqual(audit, { export: 1, excel: 1, deck: 1, submit: 1 });
+    assert.equal((await inspectOfficeFile(deck, { slide: 1 })).paragraphs[0].text, 'Planned capacity: 18');
+  } finally {
+    browser.closeTab(submitTab);
+    browser.closeTab(exportTab);
+  }
+});
+
+test('10. clicking Continue resumes the saved workflow before asking the model to plan', async ({ browser }) => {
+  const id = 'saved-before-model';
+  const output = path.join(scratch, 'saved-before-model.txt');
+  const input = path.join(scratch, 'missing-before-resume.txt');
+  const definition = { id, title: '可续跑的产物与复核', steps: [
+    { id: 'deliver', tool: 'write_file', args: { path: output, content: 'retained output' },
+      checks: [{ type: 'file_output', path: output, expected: 'retained output' }] },
+    { id: 'review', tool: 'read_file', args: { path: input } }
+  ] };
+  const run = orchestrate(browser, [
+    [['workflow_ops', { action: 'define', definition }]],
+    [['workflow_ops', { action: 'run', workflowId: id }]],
+    '等待补齐复核来源。',
+    (messages) => {
+      assert.match(messages.at(-1).content, /confirmed-source/);
+      return '已读取补齐的来源。';
+    }
+  ]);
+  // The stable check before the last tool call survives across the pause.
+  const blocked = await run.run('auto', '执行文件交付与复核流程。');
+  assert.equal(status(blocked), 'needs_verification');
+  assert.equal(blocked.checkpoint.workflow.id, id);
+  const before = fs.statSync(output, { bigint: true }).mtimeNs;
+  fs.writeFileSync(input, 'confirmed-source');
+  const resumed = await run.orchestrator.resumeTask(blocked.id, blocked.checkpoint.assistantMessageId);
+  assert.equal(status(resumed), 'completed', resumed.messages.at(-1).content);
+  assert.equal(fs.statSync(output, { bigint: true }).mtimeNs, before);
+});
+
 test('11. approval shows live account and recipient, then refuses a changed destination', async ({ browser, origin }) => {
   const url = origin + '/approval';
   const snap = await browser.navigate(url);

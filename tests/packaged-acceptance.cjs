@@ -861,6 +861,9 @@ async function main() {
     await rm(scratch, { recursive: true, force: true, maxRetries: 4 }).catch(() => { problem ??= 'profile_cleanup_failed'; });
   }
   const report = reportOf(cases, fixture?.counts() ?? { apiRequests: 0, apiFailures: 0, liveRequests: 0 }, problem);
+  report.commit = process.env.PETPILOT_ACCEPT_COMMIT ??
+    (await exec('git', ['rev-parse', 'HEAD'], { cwd: path.resolve(__dirname, '..') })).stdout.trim();
+  report.distribution = ['.dmg', '.zip'].includes(path.extname(appPath).toLowerCase());
   if (config.report) await writeFile(config.report, JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report, null, 2));
   process.exitCode = report.status === 'passed' ? 0 : 1;

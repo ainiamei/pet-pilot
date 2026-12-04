@@ -15,6 +15,8 @@ asarUnpack:
   - node_modules/{tesseract.js,tesseract.js-core,bmp-js,idb-keyval,is-url,node-fetch,whatwg-url,tr46,webidl-conversions,regenerator-runtime,wasm-feature-detect,zlibjs}/**/*
 
 extraResources:
+  - from: resources/tab-extension
+    to: tab-extension
   - from: build/icon.png
     to: icon.png
   - from: resources/bin

@@ -258,6 +258,12 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
             onChange={(event) => setSettings({ ...settings, ai: { ...settings.ai, harnessLearningEnabled: event.target.checked } })} />
           {' '}从核验结果和误操作反馈中学习
         </label>
+        <label className="settings-hint">
+          <input type="checkbox" checked={settings.ai.harnessFailureLearningEnabled === true}
+            disabled={settings.ai.harnessLearningEnabled === false}
+            onChange={(event) => setSettings({ ...settings, ai: { ...settings.ai, harnessFailureLearningEnabled: event.target.checked } })} />
+          {' '}在本机从失败的工具调用学习，关闭后停止应用这些规则
+        </label>
         <GrounderSettings config={settings.ai} onChange={(patch) => setSettings({ ...settings, ai: { ...settings.ai, ...patch } })} />
 
         <div className="grid-2" style={{ marginTop: 10 }}>

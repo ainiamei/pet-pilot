@@ -29,6 +29,8 @@ buildSync({ stdin: { resolveDir: path.resolve(__dirname, '..'), loader: 'ts', co
   "export { collectHarnessEvidence } from './src/main/agent/harnessEvidence'",
   "export { learnHarness } from './src/main/agent/harnessLearning'",
   "export { HarnessMemory } from './src/main/agent/harnessMemory'",
+  "export { FailureLearning, evaluateFailureStrategy } from './src/main/agent/failureLearning'",
+  "export { inferTaskIntent } from './src/main/agent/taskIntent'",
   "export { isMorningBriefDue, formatMorningBrief, morningBriefActions } from './src/main/connectors/personalAgenda'",
   "export { cleanMailHtml, MailConnector } from './src/main/connectors/mailConnector'",
   "export { readIcsEvents, WinAgendaConnector } from './src/main/connectors/winAgenda'",
@@ -49,7 +51,7 @@ require('node:module').Module._initPaths();
 const { RemoteGateway, connectRemoteTransport, SemanticBrowserEngine, collectPrivateResearchSources, runDeepResearch, LocalKnowledgeBase,
   AgentOrchestrator, queryCodeSymbols,
   canonicalResearchUrl, isPublicResearchAddress, isMorningBriefDue, formatMorningBrief, DurableTasks, PersonalEvents, recordRegression,
-  AppStore, AppUpdaterManager, collectHarnessEvidence, learnHarness, HarnessMemory, extractPathMemory, extractModelMemories, containsMemorySecret,
+  AppStore, AppUpdaterManager, collectHarnessEvidence, learnHarness, HarnessMemory, FailureLearning, evaluateFailureStrategy, inferTaskIntent, extractPathMemory, extractModelMemories, containsMemorySecret,
   reconcileMemories, restoreMemory, recallMemory, morningBriefActions, cleanMailHtml,
   MailConnector, readIcsEvents, WinAgendaConnector, inspectOfficeFile, CanvasStore, DemoRecorder, parameterizeMacro, cutOutPet,
   offlineBrowserField, readLabelledPageValue, trackDiffusionSampling, PetQualityMemory,
@@ -1009,6 +1011,29 @@ function testLongHarnessExperience() {
   assert.equal(new HarnessMemory(file).remember({ workspaceDir: workspace }, original, reply), false);
 }
 
+function testFailureLearning() {
+  const file = path.join(scratch, 'failure-learning.json');
+  const work = path.join(scratch, 'private-learning-workspace');
+  const request = inferTaskIntent('在本地知识库查找交接记录。');
+  const synonym = inferTaskIntent('请从知识库检索交接记录。');
+  const different = inferTaskIntent('请读取本地文件 handover.txt。');
+  const policy = new FailureLearning(file);
+  const tool = 'knowledge_base_search';
+  assert.equal(evaluateFailureStrategy(tool), true);
+  assert.equal(evaluateFailureStrategy('run_shell'), false);
+  assert.equal(policy.permits(work, request, tool), false);
+  policy.observe(work, request, { id: 'case-id', toolCalls: [{ name: tool, status: 'error',
+    harnessFailure: 'invalid_arguments', args: { query: 'private query' }, result: 'private response' }] });
+  const loaded = new FailureLearning(file);
+  assert.equal(loaded.permits(work, synonym, tool), true);
+  assert.equal(loaded.permits(work, different, tool), false);
+  assert.equal(loaded.permits(scratch, request, tool), false);
+  const raw = fs.readFileSync(file, 'utf8');
+  for (const value of [work, 'private query', 'private response', '交接记录']) assert.ok(!raw.includes(value));
+  loaded.revoke('case-id');
+  assert.equal(new FailureLearning(file).permits(work, request, tool), false);
+}
+
 function testPetCutouts() {
   const size = 96;
   const oval = (x, y, cx, cy, width, height) => ((x - cx) / width) ** 2 + ((y - cy) / height) ** 2 <= 1;
@@ -1219,7 +1244,8 @@ app.whenReady().then(async () => {
       offlineBrowserRead: testOfflineBrowserRead,
       grounderSettings: testGrounderSettings, updater: testUpdater,
       durableTasks: testDurableTasks, imageRequests: testImageRequests, sameSessionFollowUp: testSameSessionFollowUp, taskLanes: testTaskLanes, taskSessionRetention: testTaskSessionRetention,
-      eventsAndFeedback: testEventsAndFeedback, harnessFeedback: testHarnessFeedback, longHarnessExperience: testLongHarnessExperience, autoMemory: testAutoMemory, remoteCommandsAndVoice: testRemoteCommandsAndVoice,
+      eventsAndFeedback: testEventsAndFeedback, harnessFeedback: testHarnessFeedback, longHarnessExperience: testLongHarnessExperience,
+      failureLearning: testFailureLearning, autoMemory: testAutoMemory, remoteCommandsAndVoice: testRemoteCommandsAndVoice,
       macroParametersAndCanvas: testMacroParametersAndCanvas })) {
       await run();
       console.log('PASS ' + name);

@@ -911,14 +911,15 @@ export class SemanticBrowserEngine {
     }
   }
 
-  private async linkedDownload(tabId: string, href: string, previous: Set<string>, waitMs: number, signal: AbortSignal) {
+  async linkedDownload(tabId: string, href: string, previous: Set<string>, waitMs: number, signal: AbortSignal) {
     const source = new URL(href);
     source.hash = '';
     const deadline = Date.now() + waitMs;
     while (true) {
       signal.throwIfAborted();
+      const sourceHash = crypto.createHash('sha256').update(source.href).digest('hex');
       const matches = this.listProfileDownloads().filter((item) => item.tabId === tabId && !previous.has(item.id) &&
-        this.downloadSources.get(item.id) === source.href);
+        (this.downloadSources.get(item.id) === source.href || item.sourceHash === sourceHash));
       if (matches.length > 1) return;
       if (matches.length === 1) {
         const remaining = deadline - Date.now();
@@ -949,6 +950,7 @@ export class SemanticBrowserEngine {
       const source = new URL(sourceUrl);
       source.hash = '';
       this.downloadSources.set(id, source.href);
+      record.sourceHash = crypto.createHash('sha256').update(source.href).digest('hex');
     }
     this.downloads.set(id, record);
     const update = () => {
