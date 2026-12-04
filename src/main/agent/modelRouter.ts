@@ -46,6 +46,7 @@ export interface LLMStreamResult {
 
 interface ChatStreamOptions {
   interactive?: boolean;
+  deliberate?: boolean;
   fastReply?: boolean;
   replyLanguage?: string;
 }
@@ -190,10 +191,13 @@ export class ModelRouter {
       const bodyObj: Record<string, unknown> = {
         model,
         stream: true,
-        temperature: 0.4,
+        temperature: tools.length ? 0.2 : 0.4,
         messages: bundled ? cleanMessages : messages
       };
-      if (bundled) bodyObj.chat_template_kwargs = { enable_thinking: tools.length === 0 && options?.fastReply !== true };
+      if (bundled) bodyObj.chat_template_kwargs = {
+        enable_thinking: options?.deliberate === true || (tools.length === 0 && options?.fastReply !== true)
+      };
+      if (bundled && options?.deliberate) bodyObj.max_tokens = 2048;
       if (bundled && options?.fastReply) bodyObj.max_tokens = 384;
       if (disableOllamaThinking) bodyObj.reasoning_effort = 'none';
       if (includeUsage) {
@@ -234,6 +238,7 @@ export class ModelRouter {
       let doneMarker = false;
       let finishReason: string | undefined;
       const toolCallMap = new Map<number, LLMToolCall>();
+      const explicitToolSlots = new Map<string, number>();
       let reportedPromptTokens: number | undefined;
       let reportedCompletionTokens: number | undefined;
 
@@ -276,16 +281,27 @@ export class ModelRouter {
 
             if (Array.isArray(delta.tool_calls)) {
               if (delta.tool_calls.length) onAccepted?.();
-              for (const tc of delta.tool_calls) {
-                const idx = typeof tc.index === 'number' ? tc.index : 0;
+              for (const [position, tc] of delta.tool_calls.entries()) {
+                const id = typeof tc.id === 'string' ? tc.id : '';
+                const known = id ? explicitToolSlots.get(id) : undefined;
+                let idx = known ?? (Number.isInteger(tc.index) ? tc.index : position);
+                if (known === undefined && id && !Number.isInteger(tc.index) &&
+                    [...explicitToolSlots.values()].includes(idx)) {
+                  while (toolCallMap.has(idx)) idx++;
+                }
+                if (id) explicitToolSlots.set(id, idx);
                 const existing = toolCallMap.get(idx) || {
                   id: tc.id || `call_${Date.now()}_${idx}`,
                   name: '',
                   argumentsJson: ''
                 };
                 if (tc.id) existing.id = tc.id;
-                if (tc.function?.name) existing.name += tc.function.name;
-                if (tc.function?.arguments) existing.argumentsJson += tc.function.arguments;
+                if (typeof tc.function?.name === 'string' && tc.function.name) {
+                  existing.name = choice.message ? tc.function.name : existing.name + tc.function.name;
+                }
+                const args = tc.function?.arguments;
+                if (typeof args === 'string') existing.argumentsJson = choice.message ? args : existing.argumentsJson + args;
+                else if (args && typeof args === 'object') existing.argumentsJson = JSON.stringify(args);
                 toolCallMap.set(idx, existing);
               }
             }

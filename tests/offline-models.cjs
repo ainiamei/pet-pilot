@@ -34,11 +34,13 @@ async function run() {
       "export { checkOfflineModelFile, offlineModelStatus, stopOfflineModels } from './src/main/models/offlineModels';",
       "export { ModelRouter } from './src/main/agent/modelRouter';",
       "export { AgentOrchestrator } from './src/main/agent/orchestrator';",
-      "export { learnHarness } from './src/main/agent/harnessLearning';"
+      "export { learnHarness } from './src/main/agent/harnessLearning';",
+      "export { SemanticBrowserEngine } from './src/main/drivers/browserEngine';"
     ].join('\n'), resolveDir: root, loader: 'ts' },
     outfile: bundle, bundle: true, platform: 'node', external: ['electron']
   });
-  const { checkOfflineModelFile, offlineModelStatus, stopOfflineModels, ModelRouter, AgentOrchestrator, learnHarness } = require(bundle);
+  const { checkOfflineModelFile, offlineModelStatus, stopOfflineModels, ModelRouter,
+    AgentOrchestrator, learnHarness, SemanticBrowserEngine } = require(bundle);
   let cloudCalls = 0;
   let cloudStatus = 'quota';
   const fakeCloud = createServer((req, res) => {
@@ -54,6 +56,15 @@ async function run() {
     } else if (req.url.endsWith('/models')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: [{ id: 'fixture' }] }));
+    } else if (cloudStatus === 'multi-no-index') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const [id, name, args] of [
+        ['call-a', 'find_files', '{"pattern":"*.txt"}'],
+        ['call-b', 'read_file', '{"path":"fixture.txt"}']
+      ]) {
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ id, function: { name, arguments: args } }] } }] }) + '\n\n');
+      }
+      res.end('data: [DONE]\n\n');
     } else if (cloudStatus === 'partial') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"unfinished","function":{"name":"write_file","arguments":"{}"}}]}}]}\n\n');
@@ -116,6 +127,16 @@ async function run() {
     assert.deepEqual(await router.detectModels({ ...config, apiKey: '' }), ['Qwen3-4B']);
     console.log('PASS 内置真实推理、共享额度故障、显式重连、未结束的工具流和断网切换');
 
+    cloudStatus = 'multi-no-index';
+    const multi = await router.streamChatWithTools({ ...config, modelMode: 'configured' },
+      [{ role: 'user', content: 'Read the test files.' }], [], () => {}, AbortSignal.timeout(8000));
+    assert.deepEqual(multi.toolCalls.map(({ id, name, argumentsJson }) => [id, name, JSON.parse(argumentsJson)]), [
+      ['call-a', 'find_files', { pattern: '*.txt' }],
+      ['call-b', 'read_file', { path: 'fixture.txt' }]
+    ]);
+    cloudStatus = 'ok';
+    console.log('PASS 工具流缺少 index 时按不同请求编号分开还原');
+
     const currentEngine = engine;
     assert.ok(currentEngine?.pid, 'the test process started the bundled native engine');
     const crashed = new Promise((resolve) => currentEngine.once('exit', resolve));
@@ -165,17 +186,24 @@ async function run() {
       workspaceDir: scratch, currentCwd: scratch
     };
     const noop = () => {};
+    let searched = 0;
     const orchestrator = new AgentOrchestrator({
       store: {
         getSettings: () => ({ ai: { ...config, modelMode: 'bundled', apiKey: '', localImageModelPath }, workspaceDir: scratch }),
         getSession: () => session, getSessions: () => [session], upsertSession: noop
       },
       osDriver: {}, somAnnotator: {},
-      browserEngine: {
-        getState: () => ({ profile: 'personal' }), listFormControlText: () => '', getActionTabId: () => undefined
+      browserEngine: new SemanticBrowserEngine(),
+      pluginManager: { getDynamicToolSpecs: () => [], isDynamicPluginTool: () => false },
+      knowledgeBase: {
+        getStatus: () => ({ totalChunks: 0 }),
+        search: async (query) => {
+          assert.match(query, /校验|演示|发布|验证码/);
+          searched++;
+          return [{ fileName: '发布值守手册.md', heading: '演示桌面', score: 0.98,
+            matchMode: 'keyword', sourcePath: path.join(scratch, '发布值守手册.md'), snippet: '演示桌面的校验码为 847361。' }];
+        }
       },
-      pluginManager: { getDynamicToolSpecs: () => [] },
-      knowledgeBase: { getStatus: () => ({ totalChunks: 0 }) },
       getPetWindow: () => null, getWorkbenchWindow: () => null,
       onPresenceChange: noop, onSessionUpdate: noop, onSettingsChanged: noop, onPetSpeak: noop
     });
@@ -187,6 +215,18 @@ async function run() {
     assert.equal(chat.bundledInference, true);
     assert.match(chat.content, /4|四/);
     console.log('PASS 聊天正常入口完成真实内置推理');
+
+    session.messages = [];
+    const before = cloudCalls;
+    const grounded = await send('请从本地知识库查找演示桌面的校验码。', 'auto');
+    assert.equal(grounded.runStatus, 'answered', grounded.content);
+    assert.equal(grounded.bundledInference, true);
+    assert.ok(grounded.toolCalls.some(({ name, status }) => name === 'knowledge_base_search' && status === 'done'));
+    assert.ok(searched >= 1);
+    assert.match(grounded.content, /847361/);
+    assert.equal(cloudCalls, before);
+    session.messages = [];
+    console.log('PASS 真实离线模型选择知识库工具、依据工具结果回答，全程未接触云端');
 
     if (process.argv.includes('--chat-latency')) {
       const runs = [];
@@ -212,7 +252,7 @@ async function run() {
       assert.equal(reply.runStatus, 'completed', reply.content);
       assert.equal(reply.artifacts.length, 1);
       assert.deepEqual(nativeImage.createFromBuffer(await readFile(reply.artifacts[0])).getSize(), { width: 512, height: 512 });
-      assert.equal(cloudCalls, 6);
+      assert.equal(cloudCalls, before);
       console.log('PASS /image 通过真实引擎生成可读取的 512 × 512 PNG');
     }
 
@@ -220,7 +260,7 @@ async function run() {
       const result = await send('/search Qwen3-4B official Hugging Face');
       assert.equal(result.runStatus, 'answered', result.content);
       assert.match(result.content, /https?:\/\//);
-      assert.equal(cloudCalls, 6);
+      assert.equal(cloudCalls, before);
       console.log('PASS 无 Key 通过 /search 返回实际公开网页链接');
     }
   } finally {
