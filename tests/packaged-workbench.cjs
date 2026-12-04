@@ -47,19 +47,27 @@ async function connect(url) {
     throw error;
   }
 
+  async function command(method, params, timeoutMs = 18_000) {
+    if (socket.readyState !== WebSocket.OPEN) throw new Error('workbench_disconnected');
+    const id = ++nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error('workbench_call_timeout'));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
   return {
     close: () => socket.close(),
-    async evaluate(expression, timeoutMs = 18_000) {
-      if (socket.readyState !== WebSocket.OPEN) throw new Error('workbench_disconnected');
-      const id = ++nextId;
-      const result = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error('workbench_call_timeout'));
-        }, timeoutMs);
-        pending.set(id, { resolve, reject, timer });
-        socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
-      });
+    async input(method, params) {
+      const result = await command('Input.' + method, params);
+      if (result.error) throw new Error('workbench_input_error');
+    },
+    async evaluate(expression, timeoutMs) {
+      const result = await command('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, timeoutMs);
       if (result.error?.message === 'Execution context was destroyed.') throw new Error('workbench_context_reloaded');
       if (result.error || result.result?.exceptionDetails) throw new Error('workbench_api_error');
       return result.result?.result?.value;
@@ -166,7 +174,7 @@ async function launchWorkbench(location, scratch, { preserveProfile = false } = 
     }
 
     return {
-      resources, workspace, call, awaitTurn, evaluate: devtools.evaluate,
+      resources, workspace, call, awaitTurn, evaluate: devtools.evaluate, input: devtools.input,
       async evaluatePet(expression) {
         const views = await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(2000) })
           .then((result) => result.json());

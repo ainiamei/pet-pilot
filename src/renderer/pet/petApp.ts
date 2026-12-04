@@ -218,7 +218,7 @@ function say(
     speechAiTagEl.textContent = `✨ ${activeChar().name} · 灵爪助手`;
     speakAloudIfEnabled(cleaned);
   }
-  speechTextEl.textContent = cleaned;
+  if (speechTextEl.textContent !== cleaned) speechTextEl.textContent = cleaned;
   bubbleEl.classList.remove('hidden');
 
   if (bubbleTimeout) clearTimeout(bubbleTimeout);
@@ -539,6 +539,9 @@ agentOpenWbBtn.addEventListener('click', () => {
 });
 bubbleOpenWbBtn.addEventListener('click', () => {
   window.pilotAPI?.openWorkbench('tasks', state.activeSessionId);
+});
+speechTextEl.addEventListener('mousedown', (event) => {
+  if (event.button === 0) window.pilotAPI?.setPetFocusNeeded(true);
 });
 bubbleTakeoverOpen.addEventListener('click', async () => {
   if (!takeover) return;

@@ -350,6 +350,22 @@ function loadRendererPage(win: BrowserWindow, entry: 'pet' | 'workbench'): void 
   }
 }
 
+function registerTextContextMenu(win: BrowserWindow): void {
+  win.webContents.on('context-menu', (_event, { isEditable, editFlags, selectionText }) => {
+    if (isEditable) {
+      Menu.buildFromTemplate([
+        { role: 'cut', label: '剪切', enabled: editFlags.canCut },
+        { role: 'copy', label: '复制', enabled: editFlags.canCopy },
+        { role: 'paste', label: '粘贴', enabled: editFlags.canPaste },
+        { type: 'separator' },
+        { role: 'selectAll', label: '全选', enabled: editFlags.canSelectAll }
+      ]).popup({ window: win });
+    } else if (selectionText) {
+      Menu.buildFromTemplate([{ label: '复制', click: () => win.webContents.copy() }]).popup({ window: win });
+    }
+  });
+}
+
 function computeFloorY(scale: number): { minX: number; maxX: number; floorY: number } {
   const safeScale = Number.isFinite(scale) && scale > 0.2 ? scale : 1;
   const display = screen.getDisplayNearestPoint({
@@ -410,6 +426,7 @@ function createPetWindow(): void {
   petWindow.setAlwaysOnTop(true, 'status');
   petWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   petWindow.setIgnoreMouseEvents(true, { forward: true });
+  registerTextContextMenu(petWindow);
 
   petWindow.on('blur', () => {
     if (petWindow && !petWindow.isDestroyed()) {
@@ -458,6 +475,7 @@ function createWorkbenchWindow(showImmediately = true): void {
       openWorkbenchSettings();
     }
   });
+  registerTextContextMenu(workbenchWindow);
 
   workbenchWindow.on('close', (e) => {
     if (!isQuitting) {
@@ -1913,6 +1931,13 @@ function registerIPC(): void {
     clipboardHistory = [];
     broadcastToAll('pilot:clipboard-updated', clipboardHistory);
     return clipboardHistory;
+  });
+  ipcMain.handle('pilot:copy-text', (event, text: unknown) => {
+    if ((event.sender !== workbenchWindow?.webContents && event.sender !== petWindow?.webContents) ||
+      event.senderFrame !== event.sender.mainFrame || typeof text !== 'string') {
+      throw new Error('无效的文本复制请求。');
+    }
+    clipboard.writeText(text);
   });
 
   // Export Assistant Reply to Official Word (.docx), PDF (.pdf), or Excel (.csv)

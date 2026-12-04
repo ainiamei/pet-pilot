@@ -378,6 +378,10 @@ html, body, #root {
 .starter-card .wb-icon { color: var(--accent); }
 
 /* Messages & Tool Calls */
+.chat-scroll {
+  user-select: text;
+}
+
 .msg-block {
   display: flex;
   flex-direction: column;

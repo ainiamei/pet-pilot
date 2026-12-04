@@ -145,6 +145,7 @@ const pilotAPI = {
   todoToggle: (id: string) => ipcRenderer.invoke('pilot:todo-toggle', id),
   todoDelete: (id: string) => ipcRenderer.invoke('pilot:todo-delete', id),
   clipboardClear: () => ipcRenderer.invoke('pilot:clipboard-clear'),
+  copyText: (text: string): Promise<void> => ipcRenderer.invoke('pilot:copy-text', text),
   exportDocument: (params: unknown) => ipcRenderer.invoke('pilot:export-document', params),
   saveArtifactFile: (params: unknown) => ipcRenderer.invoke('pilot:save-artifact-file', params),
 

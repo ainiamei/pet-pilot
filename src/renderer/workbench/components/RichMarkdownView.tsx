@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
 import { marked } from 'marked';
+import { copyText } from '../../shared/copyText';
 
 export interface PreviewArtifact {
   title: string;
@@ -104,7 +105,7 @@ export const RichMarkdownView: React.FC<{
 }> = ({ text, onOpenPreview }) => {
   const { thinkText, html } = useMemo(() => parseStreamingMarkdown(text), [text]);
 
-  const handleContainerClick = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleContainerClick = async (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
 
     const previewBtn = target.closest('.preview-code-btn') as HTMLButtonElement | null;
@@ -122,11 +123,14 @@ export const RichMarkdownView: React.FC<{
     const copyBtn = target.closest('.copy-code-btn') as HTMLButtonElement | null;
     if (copyBtn) {
       const code = decodeURIComponent(copyBtn.dataset.code || '');
-      navigator.clipboard?.writeText(code);
-      const prev = copyBtn.textContent;
-      copyBtn.textContent = '✅ 已复制';
+      try {
+        await copyText(code);
+        copyBtn.textContent = '✅ 已复制';
+      } catch {
+        copyBtn.textContent = '复制失败';
+      }
       setTimeout(() => {
-        copyBtn.textContent = prev || '📋 复制代码';
+        copyBtn.textContent = '📋 复制代码';
       }, 1500);
       return;
     }

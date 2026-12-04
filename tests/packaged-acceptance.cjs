@@ -243,6 +243,39 @@ async function verifySystemPermissions(workbench) {
   } };
 }
 
+async function verifyChatSelection(fixture, workbench) {
+  await workbench.settings({ provider: 'openai', apiKey: fixture.token, modelMode: 'configured',
+    baseUrl: fixture.origin + '/api/v1', mainModel: model });
+  const message = '复制这段测试文字后核对选区。';
+  fixture.script([{ text: message }]);
+  const reply = await workbench.send('请回复选区测试消息', 'chat', 30_000);
+  await workbench.call('openWorkbench', 'tasks', reply.sessionId);
+  const points = await poll(() => workbench.evaluate(`(() => {
+    const line = Array.from(document.querySelectorAll('.md-content p'))
+      .find((paragraph) => paragraph.textContent === ${JSON.stringify(message)});
+    if (!line?.firstChild) return null;
+    const range = document.createRange();
+    range.setStart(line.firstChild, 0);
+    range.setEnd(line.firstChild, 7);
+    const rect = range.getBoundingClientRect();
+    return rect.width ? { left: rect.left + 1, right: rect.right - 1, y: (rect.top + rect.bottom) / 2 } : null;
+  })()`), 8000, 'copy_reply_missing');
+  const mouse = (type, x, params) => workbench.input('dispatchMouseEvent', { type, x, y: points.y, ...params });
+  await mouse('mousePressed', points.left, { button: 'left', buttons: 1, clickCount: 1 });
+  await mouse('mouseMoved', points.right, { button: 'left', buttons: 1 });
+  await mouse('mouseReleased', points.right, { button: 'left', buttons: 0, clickCount: 1 });
+  const selection = await workbench.evaluate(`String(window.getSelection())`);
+  const composer = await workbench.evaluate(`Boolean(document.querySelector('.composer-box textarea'))`);
+  const petCanSelect = await workbench.evaluatePet(`getComputedStyle(document.querySelector('#speech-text')).userSelect === 'text'`);
+  const invalidCopyRejected = await workbench.evaluate('window.pilotAPI.copyText({}).then(() => false, () => true)');
+  return { status: 'chat_selection_verified', evidence: {
+    replyTextSelected: selection === message.slice(0, 7),
+    composerAvailable: composer,
+    petTextSelectable: petCanSelect === true,
+    invalidCopyRejected: invalidCopyRejected === true
+  } };
+}
+
 async function verifyCustomPet(fixture, workbench, restart) {
   const evaluate = (script) => workbench.evaluate(script);
   const studio = () => poll(() => evaluate(`(() => {
@@ -798,6 +831,7 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
     } }] : []),
     { id: 'sidebar-toggle', route: 'workbench', expected: 'verification', run: () => verifySidebar(workbench) },
     { id: 'settings-system-permissions', route: 'workbench', expected: 'verification', run: () => verifySystemPermissions(workbench) },
+    { id: 'chat-text-selection', route: 'workbench', expected: 'verification', run: () => verifyChatSelection(fixture, workbench) },
     { id: 'offline-pet-image-import', route: 'bundled', expected: 'verification',
       run: () => verifyPetImageImport(fixture, workbench) },
     { id: 'offline-custom-pet', route: 'bundled', expected: 'verification',

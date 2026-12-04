@@ -6,6 +6,7 @@ import { RichMarkdownView } from './RichMarkdownView';
 import { ControlledBrowserBar } from '../ControlledBrowserBar';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import { clipboardImageFiles, storePastedImage } from '../../shared/pastedImages';
+import { copyText } from '../../shared/copyText';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { ToolbarButton, describeToolCall } from '../useWorkbenchState';
 import { WindowedMessage } from './WindowedMessage';
@@ -63,7 +64,7 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
   return <div className="reply-actions" role="group" aria-label="回复操作">
     <ToolbarButton icon="copy" label="复制回复" onClick={async () => {
       try {
-        await navigator.clipboard.writeText(message.content);
+        await copyText(message.content);
         flashBanner('已复制回复');
       } catch {
         flashBanner('复制失败，可选中回复文本手动复制。');
