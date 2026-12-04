@@ -40,6 +40,18 @@ export interface OcrTextBlock {
   h: number;
 }
 
+export interface WindowText {
+  windowId: number;
+  primaryWindowId?: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  blocks: OcrTextBlock[];
+  searchFocused?: boolean;
+  searchValue?: string;
+}
+
 export interface CapturedScreen {
   dataUrl: string;
   base64Jpeg: string;
@@ -304,6 +316,36 @@ export class OSDriver {
     await delay(220);
   }
 
+  async focusMacBundle(bundleId: string): Promise<void> {
+    await execFileAsync('/usr/bin/open', ['-b', bundleId], { timeout: 5000 });
+    await delay(250);
+  }
+
+  async readWindowText(bundleId: string, floating = false): Promise<WindowText | undefined> {
+    const args = floating ? ['window-text', bundleId, 'floating'] : ['window-text', bundleId];
+    const raw = await this.runNative(args, 7000).catch(() => undefined);
+    if (!raw) return;
+    const result = JSON.parse(raw) as WindowText & { ok: boolean };
+    if (result.ok && Number.isInteger(result.windowId) && result.width > 0 && result.height > 0 && Array.isArray(result.blocks)) return result;
+  }
+
+  async clickWindowText(bundleId: string, windowId: number, x: number, y: number): Promise<boolean> {
+    return this.windowInput(bundleId, windowId, ['click', String(x), String(y)]);
+  }
+
+  async clickVerifiedWindowText(bundleId: string, windowId: number, anchors: Array<Pick<OcrTextBlock, 'text' | 'x' | 'y'>>): Promise<boolean> {
+    return this.windowInput(bundleId, windowId, ['verified-click', JSON.stringify(anchors.map(({ text, x, y }) => ({ text, x, y })))], 7000);
+  }
+
+  async keyInWindow(bundleId: string, windowId: number, key: 'cmd+f' | 'cmd+v' | 'cmd+a' | 'escape'): Promise<boolean> {
+    return this.windowInput(bundleId, windowId, ['key', key]);
+  }
+
+  private async windowInput(bundleId: string, windowId: number, args: string[], timeout = 2500): Promise<boolean> {
+    const result = await this.runNative(['window-input', bundleId, String(windowId), ...args], timeout);
+    return JSON.parse(result).ok === true;
+  }
+
   readClipboard(): string {
     return clipboard.readText() || '';
   }
@@ -364,7 +406,8 @@ export class OSDriver {
   /**
    * Pastes text via Cmd/Ctrl+V while losslessly preserving and restoring the user's prior clipboard!
    */
-  async pasteTextNonDestructive(text: string, signal?: AbortSignal, validateFocus?: () => Promise<boolean>): Promise<void> {
+  async pasteTextNonDestructive(text: string, signal?: AbortSignal, validateFocus?: () => Promise<boolean>,
+    paste?: () => Promise<void>): Promise<void> {
     signal?.throwIfAborted();
     const snap = this.captureClipboardSnapshot();
     const pasteShortcut = process.platform === 'darwin' ? 'cmd+v' : 'ctrl+v';
@@ -373,7 +416,8 @@ export class OSDriver {
       await delay(45, undefined, { signal });
       if (validateFocus && !(await validateFocus())) throw new Error('粘贴前输入焦点已改变。');
       signal?.throwIfAborted();
-      await this.pressKey(pasteShortcut);
+      if (paste) await paste();
+      else await this.pressKey(pasteShortcut);
       // Allow target app runloop to read NSPasteboard / Win32 Clipboard before restoring
       await new Promise((r) => setTimeout(r, 135));
     } finally {

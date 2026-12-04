@@ -77,6 +77,11 @@ export async function evaluateToolSafety(
 
   const baseCwd = opts?.currentCwd || workspaceDir;
 
+  if (toolName === 'wechat_send') {
+    return { requiresApproval: true, riskLevel: 'medium', title: '确认微信消息',
+      detail: `收件人 ${String(args.recipient)}\n消息 ${String(args.text)}` };
+  }
+
   if (toolName === 'run_shell') {
     const cmd = String(args.command || '').trim();
     const lower = cmd.toLowerCase();

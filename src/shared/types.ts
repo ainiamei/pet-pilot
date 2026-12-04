@@ -284,6 +284,7 @@ export interface TaskRequirements {
 export interface TaskCheckpoint {
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
   handedOffAction?: { receipt?: string };
+  weChatDispatch?: { recipient: string; text: string; windowId: number; previousCount: number };
   requirements?: TaskRequirements;
   userMessageId: string;
   assistantMessageId: string;
@@ -435,6 +436,7 @@ export interface AIModelConfig {
   asrModel?: string;
   systemPrompt: string;
   requireApprovalForSensitive: boolean;
+  confirmVerifiedDesktopMessages?: boolean;
   shakeToTakeover: boolean;
   enableOsSandbox?: boolean;
 }

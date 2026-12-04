@@ -8,6 +8,7 @@ import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from '.
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
 import { isOrdinaryChat } from './quickChat';
+import { parseWeChatMessage, sendWeChatMessage } from './weChatMessage';
 import { inferTaskIntent, intentGuidance, missingIntentSources, orderIntentTools } from './taskIntent';
 import { toolArgumentProblem } from './toolArguments';
 import { directImageDescription, generatedImagePrompt, imagePreviewIntent, imageRevisionIntent, selectGeneratedImage } from './imageRequests';
@@ -679,6 +680,7 @@ export class AgentOrchestrator {
 
     const mode = params.mode || 'auto';
     let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
+    const previousWeChatDispatch = session?.checkpoint?.weChatDispatch;
     const imagePreview = resume ? undefined : imagePreviewIntent(params);
     const revisionFile = !resume && session && imageRevisionIntent(params)
       ? selectGeneratedImage(session.messages, { open: false }) : undefined;
@@ -741,6 +743,12 @@ export class AgentOrchestrator {
     assistantMsg.executionId = params.executionId;
     session.messages.push(assistantMsg);
     const original = resume ? session.messages.find((message) => message.id === resume.userMessageId)! : userMsg;
+    const weChatMessage = process.platform === 'darwin' && !restricted && !session.tabHandoffOrigin && !params.skillId &&
+      !original.attachments?.length && !original.sourceContext && (mode === 'auto' || mode === 'computer_use')
+      ? parseWeChatMessage(original.content) : undefined;
+    const weChatDispatch = weChatMessage && previousWeChatDispatch &&
+      previousWeChatDispatch.recipient === weChatMessage.recipient && previousWeChatDispatch.text === weChatMessage.text
+      ? previousWeChatDispatch : undefined;
     if (resume) {
       assistantMsg.taskOriginId = original.id;
       assistantMsg.assistedExecution = true;
@@ -748,6 +756,7 @@ export class AgentOrchestrator {
     const checkpoint: TaskCheckpoint = {
       workflow: resume?.workflow,
       handedOffAction: resume?.handedOffAction,
+      weChatDispatch,
       requirements: resume?.requirements,
       userMessageId: original.id,
       assistantMessageId: assistantMsg.id,
@@ -803,7 +812,7 @@ export class AgentOrchestrator {
     this.store.upsertSession(session);
     this.onSessionUpdate(session);
 
-    if (!imageRequest && !imagePreview && !searchRequest && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
+    if (!imageRequest && !imagePreview && !searchRequest && !weChatMessage && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
       assistantMsg.failed = true;
       assistantMsg.runStatus = 'failed';
       assistantMsg.content =
@@ -852,6 +861,34 @@ export class AgentOrchestrator {
     };
     this.onPresenceChange({ phase: 'planning', statusText: chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
+      if (weChatMessage) {
+        const call: ToolCallEntry = {
+          id: randomUUID(), name: 'wechat_send', args: { ...weChatMessage }, status: 'running'
+        };
+        assistantMsg.toolCalls!.push(call);
+        this.onPresenceChange({ phase: 'computer_use', statusText: '正在核对微信会话…', sessionId: session.id });
+        publishReply();
+        const result = await sendWeChatMessage(weChatMessage, this.osDriver, abortController.signal, {
+          prior: weChatDispatch,
+          approve: settings.ai.confirmVerifiedDesktopMessages ? async () =>
+            !await this.authorize(call.name, call.args, session, true, abortController.signal) : undefined,
+          markRead: () => markTool(false),
+          beforeDispatch: (dispatch) => {
+            checkpoint.actionAttempted = true;
+            checkpoint.weChatDispatch = dispatch;
+            saveCheckpoint('待核实微信发送结果', undefined, undefined, true);
+          }
+        });
+        call.durationMs = Date.now() - startedAt;
+        call.result = assistantMsg.content = result.detail;
+        call.status = result.status === 'sent' ? 'done' : 'error';
+        assistantMsg.runStatus = result.status === 'sent' ? 'completed' : 'needs_verification';
+        if (result.status === 'sent') delete session.checkpoint;
+        else saveCheckpoint(result.detail, undefined, undefined, true);
+        this.onPresenceChange({ phase: result.status === 'sent' ? 'completed' : 'needs_verification',
+          statusText: result.detail, sessionId: session.id });
+        return session;
+      }
       if (imageQuestion && this.modelRouter.usesBundledText(settings.ai)) {
         const file = params.attachments![0];
         const image = this.readImageAttachmentAsDataUrl(file);
@@ -2598,7 +2635,7 @@ ${message.attachmentDescription}` : '';
         this.activeSessionId = undefined;
         this.stopShakeMonitor();
       }
-      if (!imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
+      if (!imageRequest && !imagePreview && !searchRequest && !weChatMessage && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
         this.learnAfterTurn(session.id, original, recalledMemoryIds);
       }
     }

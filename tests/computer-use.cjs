@@ -1036,6 +1036,108 @@ test('5. same-name matches and a stale result cannot open a different item', asy
   assert.equal(stale.events.includes('enter'), false);
 });
 
+function weChatDriver({ ambiguous = false, interrupted = false } = {}) {
+  const recipient = '测试联系人';
+  const text = '你几点下班？';
+  let searchFocused = false;
+  let searchValue;
+  let header;
+  let draft;
+  let sends = 0;
+  let dispatches = 0;
+  const block = (label, x, y) => ({ text: label, x, y, w: 52, h: 14, confidence: 0.99 });
+  const events = [];
+  return {
+    events, recipient, text,
+    get sends() { return sends; },
+    get dispatches() { return dispatches; },
+    set header(value) { header = value; },
+    focusMacBundle: async (bundle) => assert.equal(bundle, 'com.tencent.xinWeChat'),
+    readWindowText: async (_bundle, floating) => ({
+      windowId: floating ? 10 : 9, primaryWindowId: 9, x: 0, y: 0, width: 900, height: 700, searchFocused, searchValue,
+      blocks: floating ? [block('联系人', 140, 80), block(recipient, 140, 120),
+        ...(ambiguous ? [block(recipient, 140, 173)] : []), block('搜索网络结果', 140, 365), block(recipient, 140, 400)] :
+        searchFocused ? [] :
+        (header ? [block(header, 295, 34), block('发送', 856, 671), ...(draft ? [block(draft, 330, 614)] : []),
+          ...(sends ? [block(text, 780, 555)] : [])] : [])
+    }),
+    keyInWindow: async (_bundle, id, key) => {
+      assert.equal(id, 9);
+      events.push(key);
+      if (key === 'cmd+f') searchFocused = true;
+      return true;
+    },
+    clickWindowText: async (_bundle, id, _x, y) => {
+      if (y === 120) { assert.equal(id, 10); header = recipient; searchFocused = false; }
+      else { assert.equal(id, 9); assert.equal(y, 611); }
+      return true;
+    },
+    pasteTextNonDestructive: async (value, signal, _verify, dispatch) => {
+      signal.throwIfAborted();
+      await dispatch();
+      if (searchFocused) searchValue = value;
+      else draft = value;
+    },
+    clickVerifiedWindowText: async (_bundle, id, anchors) => {
+      assert.equal(id, 9);
+      assert.deepEqual(anchors.map((anchor) => anchor.text), [recipient, text, '发送']);
+      assert.deepEqual([header, draft], [recipient, text]);
+      dispatches++;
+      draft = undefined;
+      sends++;
+      if (interrupted) throw new Error('Disconnected after the click');
+      return true;
+    }
+  };
+}
+
+if (process.platform === 'darwin') {
+  test('5. explicit WeChat instructions send one verified message without a model call', async ({ browser }) => {
+    const driver = weChatDriver();
+    const mock = orchestrate(browser, [], { dependencies: { osDriver: driver }, ai: { requireApprovalForSensitive: true } });
+    const session = await mock.run('auto', '请帮我在微信中给测试联系人发一句话，问她几点下班');
+    assert.equal(status(session), 'completed');
+    assert.deepEqual([driver.sends, driver.dispatches, session.checkpoint], [1, 1, undefined]);
+    assert.match(session.messages.at(-1).content, /核对了新消息/);
+  });
+
+  test('5. a same-name WeChat result cannot be sent a message', async ({ browser }) => {
+    const driver = weChatDriver({ ambiguous: true });
+    const mock = orchestrate(browser, [], { dependencies: { osDriver: driver } });
+    const session = await mock.run('auto', '在微信里给测试联系人发送「你几点下班？」');
+    assert.equal(status(session), 'needs_verification');
+    assert.equal(driver.dispatches, 0);
+    assert.match(session.messages.at(-1).content, /同名/);
+  });
+
+  test('5. a disconnected WeChat send checks the receipt before resuming', async ({ browser }) => {
+    const driver = weChatDriver({ interrupted: true });
+    const mock = orchestrate(browser, [], { dependencies: { osDriver: driver } });
+    const session = await mock.run('auto', '微信给测试联系人发：你几点下班？');
+    assert.equal(status(session), 'needs_verification');
+    assert.ok(session.checkpoint.weChatDispatch);
+    const resumed = await mock.orchestrator.resumeTask(session.id, session.checkpoint.assistantMessageId);
+    assert.equal(status(resumed), 'completed');
+    assert.deepEqual([driver.sends, driver.dispatches], [1, 1]);
+  });
+
+  test('5. WeChat rechecks the recipient after optional approval before dispatch', async ({ browser }) => {
+    const driver = weChatDriver();
+    const mock = orchestrate(browser, [], { dependencies: { osDriver: driver }, ai: { confirmVerifiedDesktopMessages: true },
+      onPresenceChange: (event) => {
+        if (!event.pendingApproval) return;
+        assert.match(event.pendingApproval.detail, /测试联系人/);
+        driver.header = '另一个联系人';
+        mock.orchestrator.resolveApproval(event.pendingApproval.id, true);
+      }
+    });
+    const session = await mock.run('auto', '用微信给测试联系人发消息：你几点下班？');
+    assert.equal(status(session), 'needs_verification');
+    assert.equal(driver.dispatches, 0);
+    assert.match(session.messages.at(-1).content, /已变化/);
+  });
+}
+
 test('6. PowerPoint tool creates editable slide XML and notes and verifies the output', async ({ browser }) => {
   const result = orchestrate(browser, [
     [['export_office_document', {

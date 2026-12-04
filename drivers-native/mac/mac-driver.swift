@@ -893,13 +893,14 @@ func belongsToWindow(_ element: AXUIElement, _ window: AXUIElement, _ app: NSRun
         value.map { CFEqual($0, window) } == true
 }
 
-func macroWindow(at point: CGPoint? = nil) -> MacroWindow? {
+func visibleWindow(at point: CGPoint? = nil, includeFloating: Bool = false) -> (window: MacroWindow, number: CGWindowID)? {
     let front = point == nil ? frontmostApplication() : nil
     guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] else { return nil }
 
     for win in windows {
-        guard (win[kCGWindowLayer as String] as? Int) == 0,
+        guard let layer = win[kCGWindowLayer as String] as? Int, layer == 0 || (includeFloating && (1..<20).contains(layer)),
+              let number = win[kCGWindowNumber as String] as? CGWindowID,
               let pid = win[kCGWindowOwnerPID as String] as? Int32,
               let bounds = win[kCGWindowBounds as String] as? [String: CGFloat],
               let x = bounds["X"], let y = bounds["Y"],
@@ -913,10 +914,149 @@ func macroWindow(at point: CGPoint? = nil) -> MacroWindow? {
             owner = front
         }
         guard let app = owner, !isSelfApp(app), let id = app.bundleIdentifier else { return nil }
-        return MacroWindow(id: id, title: (win[kCGWindowName as String] as? String) ?? "",
-                           x: Int(x), y: Int(y), width: Int(w), height: Int(h))
+        return (MacroWindow(id: id, title: (win[kCGWindowName as String] as? String) ?? "",
+                            x: Int(x), y: Int(y), width: Int(w), height: Int(h)), number)
     }
     return nil
+}
+
+func macroWindow(at point: CGPoint? = nil) -> MacroWindow? {
+    return visibleWindow(at: point)?.window
+}
+
+// WeChat's self-drawn search field exposes focus through its green outline.
+func weChatSearchField(_ image: CGImage, window: MacroWindow) -> CGRect? {
+    let bitmap = NSBitmapImageRep(cgImage: image)
+    let scaleX = Double(image.width) / Double(window.width)
+    let scaleY = Double(image.height) / Double(window.height)
+    let minX = Int(45 * scaleX)
+    let maxX = min(image.width, Int(min(Double(window.width) * 0.49, 450) * scaleX))
+    let minY = Int(8 * scaleY)
+    let maxY = min(image.height, Int(76 * scaleY))
+    guard minX < maxX, minY < maxY else { return nil }
+    var outline: [(y: Int, left: Int, right: Int)] = []
+    for y in minY..<maxY {
+        var start = minX
+        var longest = (left: minX, right: minX)
+        for x in minX..<maxX {
+            let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB)
+            guard let color, color.greenComponent > 0.43, color.greenComponent - color.redComponent > 0.24,
+                  color.greenComponent - color.blueComponent > 0.17 else { start = x + 1; continue }
+            if x - start > longest.right - longest.left { longest = (start, x) }
+        }
+        if longest.right - longest.left > Int(70 * scaleX) { outline.append((y, longest.left, longest.right)) }
+    }
+    for edge in outline {
+        if let other = outline.first(where: { other in
+            let separation = Double(other.y - edge.y) / scaleY
+            return separation >= 20 && separation <= 43 &&
+                abs(other.left - edge.left) < Int(10 * scaleX) && abs(other.right - edge.right) < Int(10 * scaleX)
+        }) {
+            let x = edge.left + Int(22 * scaleX)
+            let right = edge.right - Int(24 * scaleX)
+            let y = edge.y + Int(3 * scaleY)
+            let bottom = other.y - Int(3 * scaleY)
+            return CGRect(x: x, y: y, width: max(right - x, 1), height: max(bottom - y, 1))
+        }
+    }
+    return nil
+}
+
+func weChatFocusedSearchValue() -> String? {
+    guard let front = frontmostApplication(), front.bundleIdentifier == "com.tencent.xinWeChat" else { return nil }
+    let application = AXUIElementCreateApplication(front.processIdentifier)
+    AXUIElementSetMessagingTimeout(application, 0.2)
+    var focused: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+          let focused else { return nil }
+    let element = focused as! AXUIElement
+    let role = axString(element, kAXRoleAttribute)
+    let names = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute]
+        .map { axString(element, $0).lowercased() }
+    guard role == "AXSearchField" || (["AXTextField", "AXTextArea"].contains(role) &&
+        names.contains(where: { ["搜索", "搜尋", "search"].contains($0) })) else { return nil }
+    return axString(element, kAXValueAttribute)
+}
+
+@available(macOS 14.0, *)
+func readWindowText(application: String, floating: Bool = false) -> [String: Any] {
+    guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
+        return ["ok": false, "error": "desktop_permissions_required"]
+    }
+    guard let primary = visibleWindow(), primary.window.id == application,
+          let target = visibleWindow(includeFloating: floating), target.window.id == application,
+          !floating || target.number != primary.number else {
+        return ["ok": false, "error": "window_not_active"]
+    }
+    let window = target.window
+    let bounds = CGRect(x: window.x, y: window.y, width: window.width, height: window.height)
+    var seenLabels = Set<String>()
+    let axBlocks: [[String: Any]] = collectIndexedElements(appQuery: application, updateCache: false).compactMap { item in
+        let point = CGPoint(x: item.x, y: item.y)
+        let text = item.label.isEmpty ? item.value : item.label
+        guard bounds.contains(point), !text.isEmpty, ["StaticText", "Heading", "Button", "Row"].contains(item.role),
+              let hit = visibleWindow(at: point, includeFloating: true), hit.number == target.number,
+              seenLabels.insert("\(item.x):\(item.y):\(text)").inserted else { return nil }
+        return ["text": text, "x": item.x, "y": item.y, "w": item.w, "h": item.h, "confidence": Double(1)]
+    }
+
+    func result(_ blocks: [[String: Any]], searchFocused: Bool = false, searchValue: String = "") -> [String: Any] {
+        return ["ok": true, "windowId": target.number, "primaryWindowId": primary.number, "x": window.x, "y": window.y,
+                "width": window.width, "height": window.height, "blocks": blocks,
+                "searchFocused": searchFocused, "searchValue": searchValue]
+    }
+    if floating, !axBlocks.isEmpty { return result(axBlocks) }
+
+    final class Capture: @unchecked Sendable {
+        var image: CGImage?
+        let finished = DispatchSemaphore(value: 0)
+    }
+    let capture = Capture()
+    SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, _ in
+        guard let selected = content?.windows.first(where: { $0.windowID == target.number }) else {
+            capture.finished.signal()
+            return
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: selected)
+        let configuration = SCStreamConfiguration()
+        configuration.width = min(2400, target.window.width * 2)
+        configuration.height = max(1, configuration.width * target.window.height / target.window.width)
+        configuration.showsCursor = false
+        SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, _ in
+            capture.image = image
+            capture.finished.signal()
+        }
+    }
+    let deadline = Date().addingTimeInterval(3.5)
+    while capture.finished.wait(timeout: .now()) != .success {
+        if Date() >= deadline { return ["ok": false, "error": "capture_timeout"] }
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    guard let image = capture.image else { return ["ok": false, "error": "capture_failed"] }
+    let recognized = performVisionOCR(cgImage: image, displayBounds: bounds, maxItems: 160)
+    let blocks = axBlocks + recognized.filter { block in
+        guard let text = block["text"] as? String, let y = block["y"] as? Int, let x = block["x"] as? Int else { return false }
+        return !axBlocks.contains { other in
+            guard other["text"] as? String == text, let otherY = other["y"] as? Int,
+                  let otherX = other["x"] as? Int, let width = other["w"] as? Int else { return false }
+            return abs(y - otherY) < 9 && abs(x - otherX) <= max(12, width / 2)
+        }
+    }
+    guard let current = visibleWindow(includeFloating: floating), current.number == target.number, current.window == window else {
+        return ["ok": false, "error": "window_changed"]
+    }
+    let weChat = application == "com.tencent.xinWeChat" && !floating
+    let field = weChat ? weChatSearchField(image, window: window) : nil
+    let axSearchValue = weChat ? weChatFocusedSearchValue() : nil
+    let scaleX = Double(image.width) / Double(window.width)
+    let scaleY = Double(image.height) / Double(window.height)
+    // The field loses its focus outline while some versions render search results.
+    let search = weChat ? field ?? CGRect(x: 98 * scaleX, y: 17 * scaleY, width: 123 * scaleX, height: 30 * scaleY) : nil
+    let searchValue = axSearchValue ?? search.flatMap { image.cropping(to: $0.integral) }.map { crop in
+        performVisionOCR(cgImage: crop, displayBounds: CGRect(x: 0, y: 0, width: crop.width, height: crop.height), maxItems: 4)
+            .compactMap { $0["text"] as? String }.joined(separator: " ")
+    } ?? ""
+    return result(blocks, searchFocused: field != nil || axSearchValue != nil, searchValue: searchValue)
 }
 
 let macroModifierFlags: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
@@ -1221,6 +1361,54 @@ func handleCommand(_ cArgs: [String]) -> String {
         _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
         _ = CGRequestScreenCaptureAccess()
         return "{\"requested\":true}"
+
+    case "window-text":
+        if (2...3).contains(cArgs.count), #available(macOS 14.0, *) {
+            return jsonString(readWindowText(application: cArgs[1], floating: cArgs.count == 3 && cArgs[2] == "floating"))
+        }
+        return "{\"ok\":false,\"error\":\"window_text_unavailable\"}"
+
+    case "window-input":
+        guard AXIsProcessTrusted(), cArgs.count >= 5, let number = CGWindowID(cArgs[2]),
+              let target = visibleWindow(), target.window.id == cArgs[1] else {
+            return "{\"ok\":false,\"error\":\"window_changed\"}"
+        }
+        if cArgs[3] == "key", target.number == number, ["cmd+f", "cmd+v", "cmd+a", "escape"].contains(cArgs[4]) {
+            return jsonString(["ok": pressKeyCombo(cArgs[4]).ok])
+        }
+        if cArgs[3] == "click", cArgs.count == 6, let x = Double(cArgs[4]), let y = Double(cArgs[5]),
+           x.isFinite, y.isFinite, let hit = visibleWindow(at: CGPoint(x: x, y: y), includeFloating: true),
+           hit.number == number, hit.window.id == cArgs[1] {
+            clickMouse(at: CGPoint(x: x, y: y), button: "left", count: 1)
+            return "{\"ok\":true}"
+        }
+        if cArgs[3] == "verified-click", target.number == number, cArgs.count == 5, #available(macOS 14.0, *) {
+            struct Anchor: Decodable { let text: String; let x: Int; let y: Int }
+            guard let anchors = try? JSONDecoder().decode([Anchor].self, from: Data(cArgs[4].utf8)),
+                  (2...4).contains(anchors.count), let button = anchors.last else {
+                return "{\"ok\":false,\"error\":\"missing_window_evidence\"}"
+            }
+            let observation = readWindowText(application: cArgs[1])
+            func normalize(_ text: String) -> String {
+                return text.precomposedStringWithCompatibilityMapping.lowercased()
+                    .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            }
+            guard observation["windowId"] as? CGWindowID == number,
+                  observation["searchFocused"] as? Bool != true,
+                  let blocks = observation["blocks"] as? [[String: Any]],
+                  anchors.allSatisfy({ anchor in blocks.filter { block in
+                      guard let text = block["text"] as? String, let x = block["x"] as? Int, let y = block["y"] as? Int,
+                            let confidence = block["confidence"] as? Double, confidence >= 0.85 else { return false }
+                      return normalize(text) == normalize(anchor.text) && abs(x - anchor.x) <= 6 && abs(y - anchor.y) <= 6
+                  }.count == 1 }),
+                  visibleWindow()?.number == number,
+                  let hit = visibleWindow(at: CGPoint(x: button.x, y: button.y), includeFloating: true), hit.number == number else {
+                return "{\"ok\":false,\"error\":\"window_evidence_changed\"}"
+            }
+            clickMouse(at: CGPoint(x: button.x, y: button.y), button: "left", count: 1)
+            return "{\"ok\":true}"
+        }
+        return "{\"ok\":false,\"error\":\"window_point_not_available\"}"
 
     case "macro-start":
         return macroCapture.start(applicationId: cArgs.count == 2 ? cArgs[1] : nil) ? "{\"ok\":true}" :

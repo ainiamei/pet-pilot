@@ -347,6 +347,13 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
             <span>敏感操作需要手动确认</span>
           </label>
 
+          {permissions.platform === 'darwin' && <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>
+            <input type="checkbox" checked={settings.ai.confirmVerifiedDesktopMessages === true}
+              onChange={(event) => setSettings({ ...settings, ai: { ...settings.ai,
+                confirmVerifiedDesktopMessages: event.target.checked } })} />
+            <span>明确委托的微信消息也逐条确认</span>
+          </label>}
+
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>
             <input
               type="checkbox"
