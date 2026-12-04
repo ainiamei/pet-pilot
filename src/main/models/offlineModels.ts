@@ -168,7 +168,10 @@ async function startServer(instance: LocalServer, server: string, text: string, 
   });
 
   try {
-    const deadline = Date.now() + 90000;
+    // A freshly copied arm64 app can spend over 90 seconds validating and loading
+    // its first model on a low-memory Mac. Keep the small embedding server bounded.
+    const startupMs = constrainedMac && !embeddings ? 180_000 : 90_000;
+    const deadline = Date.now() + startupMs;
     while (!failure && isCurrent() && Date.now() < deadline) {
       const timeout = AbortSignal.timeout(1000);
       // Node fetch talks directly to loopback regardless of the Electron/system proxy.

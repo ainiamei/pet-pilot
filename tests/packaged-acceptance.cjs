@@ -850,6 +850,10 @@ async function main() {
         if (failure === 'task_timeout') await workbench.call('stopAgentRun').catch(() => {});
       }
       const status = result?.status ?? result?.reply?.status ?? 'failed';
+      if (status === 'failed' && !failure &&
+          result?.reply?.content?.includes('内置推理服务启动失败（加载超时）')) {
+        failure = 'bundled_model_startup_timeout';
+      }
       const outcome = scenario.expected ?? 'completed';
       const verified = result && Object.values(result.evidence).every((value) => value === true);
       const complete = status === 'completed' || (!scenario.requireCompleted && status === 'answered');
