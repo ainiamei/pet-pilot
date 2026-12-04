@@ -2,10 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ActionObservations, type ObservationSurface } from './actionObservations';
-import { compareHarnessReplay, type HarnessReplayMetrics } from './harnessReplayFixtures';
+import { compareHarnessReplay, probeHarnessReplay, replayPolicies, type HarnessReplayMetrics } from './harnessReplayFixtures';
 
 // Increment when the replay fixtures or dependencies that enforce this policy change.
-const version = 1;
+const version = 2;
 const policyDigest = createHash('sha256').update(ActionObservations.toString()).digest('hex');
 
 export type HarnessReplayComparison = { baseline: HarnessReplayMetrics; candidate: HarnessReplayMetrics; regressedFixtures: number };
@@ -19,6 +19,7 @@ export interface HarnessReplayReport {
   promoted: boolean;
   reference: HarnessReplayComparison;
   heldOut: HarnessReplayComparison;
+  probes?: { refresh: HarnessReplayComparison; readback: HarnessReplayComparison };
   reason?: 'fixture_error' | 'regression' | 'no_improvement';
 }
 
@@ -43,15 +44,19 @@ async function validateSurface(surface: ObservationSurface): Promise<HarnessRepl
   const policyId = createHash('sha256').update([version, policyDigest, surface].join(':')).digest('hex');
   let reference = emptyComparison();
   let heldOut = emptyComparison();
+  let probes: HarnessReplayReport['probes'];
   let reason: HarnessReplayReport['reason'];
   try {
-    reference = await compareHarnessReplay(surface, 'reference');
-    heldOut = await compareHarnessReplay(surface, 'heldOut');
+    const referenceCases = await probeHarnessReplay(surface, 'reference', replayPolicies);
+    probes = { refresh: compareHarnessReplay(referenceCases, 'refresh'), readback: compareHarnessReplay(referenceCases, 'readback') };
+    reference = compareHarnessReplay(referenceCases, 'composed');
+    const heldOutCases = await probeHarnessReplay(surface, 'heldOut', ['baseline', 'composed']);
+    heldOut = compareHarnessReplay(heldOutCases, 'composed');
     reason = assessHarnessReplay(reference, heldOut);
   } catch {
     reason = 'fixture_error';
   }
-  return { surface, version, policyId, evaluatedAt: Date.now(), promoted: reason === undefined, reference, heldOut, reason };
+  return { surface, version, policyId, evaluatedAt: Date.now(), promoted: reason === undefined, reference, heldOut, probes, reason };
 }
 
 export class HarnessReplayGate {

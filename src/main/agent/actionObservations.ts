@@ -16,6 +16,19 @@ export class ObservationRequired extends Error {
   }
 }
 
+export function recoveryTools(surface: ObservationSurface): readonly string[] {
+  if (surface === 'browser') return ['browser_control'];
+  if (surface === 'desktop') return ['desktop_app_control'];
+  return ['read_file', 'office_file'];
+}
+
+export function isRecoveryRead(surface: ObservationSurface, tool: string, args: Record<string, unknown>): boolean {
+  if (!recoveryTools(surface).includes(tool)) return false;
+  if (surface === 'browser') return args.action === 'snapshot';
+  if (surface === 'desktop') return args.action === 'inspect_tree';
+  return tool === 'read_file' || args.action === 'inspect';
+}
+
 function fileTargets(name: string, args: Record<string, unknown>, cwd: string): string[] {
   if (name === 'export_office_document' && isDocumentFormat(args.format)) {
     return [resolveOfficeOutputPath(args.outputPath, args.format, cwd)];
@@ -117,16 +130,19 @@ export class ActionObservations {
             document: evidence.documentId, url: evidence.url, subjects: new Set(evidence.subjects),
             fields: this.browserFields(), focus, at: Date.now()
           };
+          return 'browser' as const;
         }
       }
     }
     if (name === 'desktop_app_control' && this.active('desktop') && result.outcome !== 'blocked' &&
         ['inspect_tree', 'open_or_focus_app'].includes(String(args.action))) {
       this.desktopEvidence = { front: this.desktop.front, background: this.desktop.background, at: Date.now() };
+      return 'desktop' as const;
     }
     const file = before && targetFile(name, args, cwd);
     if (file && before && (result.outcome !== 'blocked' || before.startsWith('absent:')) && await fileIdentity(file) === before) {
       this.files.set(file, { identity: before, at: Date.now() });
+      return 'file' as const;
     }
   }
 

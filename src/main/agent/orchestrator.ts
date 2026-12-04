@@ -1,6 +1,6 @@
 import { canonicalResearchUrl, searchResearchWeb } from '../research/publicWeb';
 import { offlineModelStatus } from '../models/offlineModels';
-import { ActionObservations, ObservationRequired } from './actionObservations';
+import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
 import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
@@ -1448,6 +1448,15 @@ ${message.attachmentDescription}` : '';
       let checkedPrematureFinish = false;
       let retriedIntentRead = false;
       let repairToolNames: Set<string> | undefined;
+      let observationRecovery: ObservationSurface | undefined;
+      let observationAttempts = 0;
+      const pauseForObservation = () => {
+        const detail = '操作目标需要重新确认，尚未取得当前状态。请从检查点继续核对。';
+        assistantMsg.content += detail;
+        assistantMsg.runStatus = 'needs_verification';
+        saveCheckpoint(detail, undefined, undefined, true);
+        this.onPresenceChange({ phase: 'needs_verification', statusText: '等待核对当前状态', sessionId: session.id });
+      };
       let retriedFields = false;
       let browserReviewUsed = false;
       for (let round = 1; round <= MAX_AGENT_ROUNDS; round++) {
@@ -1482,15 +1491,18 @@ ${message.attachmentDescription}` : '';
           ? missingIntentSources(intent, requestTools, assistantMsg.toolCalls ?? []) : [];
         const draftStart = assistantMsg.content.length;
         const repairTools = repairToolNames;
+        const recoverySurface = observationRecovery;
         repairToolNames = undefined;
+        const offeredTools = requestTools.filter(({ function: fn }) =>
+          recoverySurface ? recoveryTools(recoverySurface).includes(fn.name) : !repairTools || repairTools.has(fn.name));
         let streamed = false;
         const request = () => this.modelRouter.streamChatWithTools(
           settings.ai,
           this.buildWindowedApiMessages(apiMessages, includeVisual),
-          repairTools ? requestTools.filter(({ function: fn }) => repairTools.has(fn.name)) : requestTools,
+          offeredTools,
           (delta) => {
             streamed = true;
-            if (!lookupMissing.length) appendReply(delta);
+            if (!lookupMissing.length && !recoverySurface) appendReply(delta);
           },
           abortController.signal, undefined, { interactive, deliberate: Boolean(repairTools && !interactive), replyLanguage: replyLanguageCue(original.content, settings.ai.systemPrompt) }
         );
@@ -1528,6 +1540,10 @@ ${message.attachmentDescription}` : '';
 
         if (abortController.signal.aborted) break;
         if (streamRes.toolCalls.length === 0) {
+          if (recoverySurface) {
+            pauseForObservation();
+            break;
+          }
           if (lookupMissing.length) {
             const sources = lookupMissing.map((item) => item.source).join('、');
             if (!retriedIntentRead && round < MAX_AGENT_ROUNDS) {
@@ -1747,6 +1763,7 @@ ${message.attachmentDescription}` : '';
 
         let latestFallbackScreenshot: string | undefined;
         let latestActionDesc = '';
+        let batchRecovery = recoverySurface;
         const browserAnchors = streamRes.toolCalls.some((call) => call.name === 'browser_control')
           ? this.browserEngine.captureRefAnchors() : undefined;
 
@@ -1825,6 +1842,13 @@ ${message.attachmentDescription}` : '';
             if (malformedArgs) throw new Error('工具参数不完整，未执行。请按工具定义重新生成参数。');
             if (!allowedTools.has(requested.name) || (tc.name === 'replay_recorded_skill' && !params.skillId)) {
               throw new Error(restricted ? '该工具需要在桌面端运行。' : '当前执行模式未开放该工具。');
+            }
+            if (batchRecovery && (mutating || !isRecoveryRead(batchRecovery, tc.name, parsedArgs))) {
+              callEntry.status = 'error';
+              callEntry.durationMs = Date.now() - startTs;
+              callEntry.result = '目标状态已变化。先读取原目标的当前状态，再重新规划后续操作。';
+              apiMessages.push({ role: 'tool', tool_call_id: tc.id, content: callEntry.result });
+              continue;
             }
             if (repairTools && (!repairTools.has(requested.name) || mutating)) {
               throw new Error('当前正在补读来源。请选择可用的只读工具。');
@@ -2156,7 +2180,11 @@ ${message.attachmentDescription}` : '';
               callEntry.durationMs = Date.now() - startTs;
               callEntry.result = enterRequested && parsedArgs.pressEnter === false
                 ? `${browserEffects.draftOnly ? '按草稿要求取消了回车提交。' : '目标没有关联表单，未发送回车。'}\n${out.text}` : out.text;
-              await observation.record(tc.name, parsedArgs, out, operationCwd, observedFile);
+              const refreshed = await observation.record(tc.name, parsedArgs, out, operationCwd, observedFile);
+              if (observationRecovery && refreshed === observationRecovery) {
+                observationRecovery = undefined;
+                observationAttempts = 0;
+              }
               callEntry.screenshotDataUrl = out.screenshotDataUrl;
               callEntry.targetPoint = out.targetPoint;
               if (tc.name === 'browser_control' && out.browserEvidenceTarget && out.outcome !== 'blocked') {
@@ -2251,8 +2279,13 @@ ${message.attachmentDescription}` : '';
               pauseForTakeover(takeoverMessage(toolErr.gate), toolErr.gate.url, undefined, toolErr.gate);
               break;
             }
-            if (toolErr instanceof ObservationRequired) callEntry.harnessFailure = 'observation_required';
-            else if (toolErr instanceof DuplicateOperation) callEntry.harnessFailure = 'duplicate_risk';
+            if (toolErr instanceof ObservationRequired) {
+              callEntry.harnessFailure = 'observation_required';
+              if (!resume) {
+                observationRecovery = toolErr.surface;
+                batchRecovery = toolErr.surface;
+              }
+            } else if (toolErr instanceof DuplicateOperation) callEntry.harnessFailure = 'duplicate_risk';
             else {
               if (browserField) trackUnverifiedField();
               else if (mutating) checkpoint.canVerifyBrowserFields = false;
@@ -2279,6 +2312,10 @@ ${message.attachmentDescription}` : '';
         }
 
         if (assistantMsg.runStatus === 'awaiting_user') break;
+        if (recoverySurface && observationRecovery && ++observationAttempts >= 2) {
+          pauseForObservation();
+          break;
+        }
 
         if (latestFallbackScreenshot) {
           apiMessages.push({

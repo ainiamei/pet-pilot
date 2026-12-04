@@ -85,9 +85,13 @@ export function learnHarness(
     if (entry.outcome === 'verified' && context.replay?.check(entry.surface) !== 'passed') continue;
     scopedSurfaces.add(entry.surface);
     scopedActions.add(entry.action);
-    hints.add(entry.outcome === 'feedback'
-      ? '同一目标曾有误操作反馈。先重新观察，并检查是否已有结果再操作。'
-      : '同一目标已有经核验的经验。按当前控件或文件状态执行，并读回验收。');
+    if (entry.outcome === 'feedback') {
+      hints.add('同一目标曾有误操作反馈。先重新观察，并检查是否已有结果再操作。');
+    } else if (entry.recovered) {
+      hints.add('同一目标曾在重新读取当前状态后恢复。先核对已有结果，只修正未通过的部分，再读回验收。');
+    } else {
+      hints.add('同一目标已有经核验的经验。按当前控件或文件状态执行，并读回验收。');
+    }
   }
   if (query.size < 3) return { observeFirst: false, hints: [...hints], surfaces, adaptiveSurfaces, scopedSurfaces, scopedActions };
 

@@ -63,6 +63,7 @@ interface RecordEntry {
   profile?: BrowserProfile;
   action: HarnessEvidence['action'];
   outcome: 'feedback' | 'verified';
+  recovered?: boolean;
   updatedAt: number;
 }
 
@@ -106,7 +107,8 @@ export class HarnessMemory {
     this.entries = [{
       id: reply.id, workspace: digest(session.workspaceDir), features: tokens, surface,
       site: site && digest(site), profile: surface === 'browser' ? reply.harnessBrowserProfile : undefined,
-      action: evidence.action, outcome: evidence.outcome, updatedAt: reply.createdAt
+      action: evidence.action, outcome: evidence.outcome,
+      recovered: evidence.recovery === 'verified_retry' || undefined, updatedAt: reply.createdAt
     }, ...this.entries.filter((entry) => entry.id !== reply.id)].slice(0, 1500);
     this.save();
     return true;
@@ -125,7 +127,7 @@ export class HarnessMemory {
     for (const surface of new Set(this.entries.map((entry) => entry.surface))) replay.check(surface);
   }
 
-  match(workspace: string, prompt: string, profile?: BrowserProfile, origin?: string): Array<Pick<RecordEntry, 'surface' | 'outcome' | 'action'>> {
+  match(workspace: string, prompt: string, profile?: BrowserProfile, origin?: string): Array<Pick<RecordEntry, 'surface' | 'outcome' | 'action' | 'recovered'>> {
     const work = digest(workspace);
     const site = origin && digest(origin);
     const tokens = new Set(features(prompt));
@@ -137,7 +139,8 @@ export class HarnessMemory {
           entry.surface === 'browser' && (!site || entry.site !== site || entry.profile !== profile)) continue;
       const overlap = entry.features.filter((token) => tokens.has(token)).length;
       if (overlap >= 2 && overlap / (tokens.size + entry.features.length - overlap) >= 0.48) {
-        matches.push({ surface: entry.surface, outcome: entry.outcome, action: entry.action });
+        const { surface, outcome, action, recovered } = entry;
+        matches.push({ surface, outcome, action, recovered: recovered === true });
       }
       if (matches.length >= 6) break;
     }

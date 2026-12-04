@@ -20,6 +20,7 @@
     "pack:mac:notarized": "node build/pack-mac.cjs --notarized",
     "test:computer-use": "electron tests/computer-use.cjs",
     "test:harness": "electron tests/harness-replay.cjs",
+    "test:harness2": "uv run --no-project --isolated --python 3.12 --with git+https://github.com/google-research/harness2.git@6868817518876de8fd170c6a8354daca273b6191 tests/harness2_adapter.py",
     "benchmark:computer-use": "electron tests/computer-use-benchmark.cjs",
     "benchmark:desktop": "electron tests/native-desktop-benchmark.cjs",
     "test:p2": "electron tests/parallel-worktree.cjs",
@@ -30,6 +31,7 @@
     "test:packaged": "node tests/packaged-acceptance.cjs"
   },
   "dependencies": {
+    "@google/adk": "2.5.0",
     "@larksuiteoapi/node-sdk": "^1.77.0",
     "@modelcontextprotocol/sdk": "^1.8.0",
     "@wecom/aibot-node-sdk": "^1.0.7",

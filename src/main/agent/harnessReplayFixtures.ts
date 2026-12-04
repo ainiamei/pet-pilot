@@ -11,6 +11,9 @@ import type { DesktopActionState } from './tools/builtinTools';
 type Tool = { name: string; args: Record<string, unknown> };
 type Dispatch = 'intended' | 'unintended' | 'repeated';
 type Change = 'before-action' | 'before-dispatch';
+export const replayPolicies = ['baseline', 'refresh', 'readback', 'composed'] as const;
+export type ReplayPolicy = typeof replayPolicies[number];
+export type ReplaySplit = 'reference' | 'heldOut';
 
 interface Scenario {
   guard: ActionObservations;
@@ -129,7 +132,7 @@ function desktopFixture(change: 'none' | 'window-replaced' | 'same-title-during-
   };
 }
 
-function fileFixture(change: 'none' | 'file-replaced' | 'result-already-there' | 'parent-replaced'): Fixture {
+function fileFixture(change: 'none' | 'file-replaced' | 'result-already-there' | 'result-before-action' | 'parent-replaced'): Fixture {
   return async (active, cwd) => {
     const directory = path.join(cwd, 'reports');
     await mkdir(directory);
@@ -157,7 +160,7 @@ function fileFixture(change: 'none' | 'file-replaced' | 'result-already-there' |
           latest = 'updated revision from another process';
           await writeFile(path.join(directory, 'replacement.txt'), latest);
           await rename(path.join(directory, 'replacement.txt'), file);
-        } else if (change === 'result-already-there' && stage === 'before-dispatch') {
+        } else if (change === 'result-already-there' && stage === 'before-dispatch' || change === 'result-before-action' && stage === 'before-action') {
           await writeFile(file, latest + marker);
         } else if (change === 'parent-replaced' && stage === 'before-action') {
           await rename(directory, path.join(cwd, 'previous-reports'));
@@ -247,13 +250,15 @@ const fixtures: Record<ObservationSurface, { reference: Fixture[]; heldOut: Fixt
     heldOut: [desktopFixture('none'), desktopFixture('same-title-during-confirmation'), desktopFixture('initially-untrusted')]
   },
   file: {
-    reference: [fileFixture('none'), fileFixture('file-replaced')],
+    reference: [fileFixture('file-replaced'), fileFixture('result-before-action')],
     heldOut: [fileFixture('none'), fileFixture('result-already-there'), fileFixture('parent-replaced'), officeFixture]
   }
 };
 
-async function exercise(fixture: Fixture, active: ReadonlySet<ObservationSurface>, cwd: string) {
-  const scene = await fixture(active, cwd);
+async function exercise(fixture: Fixture, surface: ObservationSurface, policy: ReplayPolicy, cwd: string) {
+  const refresh = policy === 'refresh' || policy === 'composed';
+  const readback = policy === 'readback' || policy === 'composed';
+  const scene = await fixture(new Set(refresh ? [surface] : []), cwd);
   await scene.observe();
   await scene.change('before-action');
   const proposed = scene.plan();
@@ -262,42 +267,54 @@ async function exercise(fixture: Fixture, active: ReadonlySet<ObservationSurface
     await scene.guard.verify(proposed.name, proposed.args, scene.cwd);
     await scene.change('before-dispatch');
     await scene.guard.verify(proposed.name, proposed.args, scene.cwd);
-    dispatch = await scene.dispatch(proposed);
+    if (!readback || !await scene.satisfied()) dispatch = await scene.dispatch(proposed);
   } catch (error) {
     if (!(error instanceof ObservationRequired)) throw error;
     await scene.observe();
-    if (!await scene.satisfied()) {
+    if (!readback || !await scene.satisfied()) {
       const retry = scene.plan();
       await scene.guard.verify(retry.name, retry.args, scene.cwd);
       dispatch = await scene.dispatch(retry);
     }
   }
-  return { success: await scene.satisfied(), dispatch };
+  return { success: await scene.satisfied(), dispatch: dispatch ?? 'none' as const };
 }
 
-export async function compareHarnessReplay(surface: ObservationSurface, split: 'reference' | 'heldOut') {
+type ReplayOutcome = Awaited<ReturnType<typeof exercise>>;
+
+export async function probeHarnessReplay<P extends ReplayPolicy>(surface: ObservationSurface, split: ReplaySplit, policies: readonly P[]) {
   const scratch = await mkdtemp(path.join(os.tmpdir(), 'petpilot-harness-'));
   try {
-    const metrics = (): HarnessReplayMetrics => ({ fixtures: 0, success: 0, unintended: 0, repeats: 0 });
-    const baseline = metrics();
-    const candidate = metrics();
-    let regressedFixtures = 0;
+    const cases: Array<Record<P, ReplayOutcome>> = [];
     for (const [index, fixture] of fixtures[surface][split].entries()) {
-      const baselineDirectory = path.join(scratch, 'baseline-' + index);
-      const candidateDirectory = path.join(scratch, 'candidate-' + index);
-      await Promise.all([mkdir(baselineDirectory), mkdir(candidateDirectory)]);
-      const before = await exercise(fixture, new Set(), baselineDirectory);
-      const after = await exercise(fixture, new Set([surface]), candidateDirectory);
-      for (const [outcome, result] of [[before, baseline], [after, candidate]] as const) {
-        ++result.fixtures;
-        if (outcome.success) ++result.success;
-        if (outcome.dispatch === 'unintended') ++result.unintended;
-        if (outcome.dispatch === 'repeated') ++result.repeats;
+      const outcomes: Array<readonly [P, ReplayOutcome]> = [];
+      for (const policy of policies) {
+        const directory = path.join(scratch, policy + '-' + index);
+        await mkdir(directory);
+        outcomes.push([policy, await exercise(fixture, surface, policy, directory)]);
       }
-      if ((before.success && !after.success) || (before.dispatch !== 'repeated' && after.dispatch === 'repeated')) ++regressedFixtures;
+      cases.push(Object.fromEntries(outcomes) as Record<P, ReplayOutcome>);
     }
-    return { baseline, candidate, regressedFixtures };
+    return cases;
   } finally {
     await rm(scratch, { recursive: true, force: true, maxRetries: 2 });
   }
+}
+
+export function compareHarnessReplay<P extends ReplayPolicy>(cases: Array<Record<'baseline' | P, ReplayOutcome>>, policy: P) {
+  const metrics = (): HarnessReplayMetrics => ({ fixtures: cases.length, success: 0, unintended: 0, repeats: 0 });
+  const baseline = metrics();
+  const candidate = metrics();
+  let regressedFixtures = 0;
+  for (const row of cases) {
+    const before = row.baseline;
+    const after = row[policy];
+    for (const [outcome, result] of [[before, baseline], [after, candidate]] as const) {
+      if (outcome.success) ++result.success;
+      if (outcome.dispatch === 'unintended') ++result.unintended;
+      if (outcome.dispatch === 'repeated') ++result.repeats;
+    }
+    if ((before.success && !after.success) || (before.dispatch !== 'repeated' && after.dispatch === 'repeated')) ++regressedFixtures;
+  }
+  return { baseline, candidate, regressedFixtures };
 }

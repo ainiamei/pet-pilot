@@ -10,17 +10,30 @@ async function main() {
   try {
     const bundle = path.join(scratch, 'harness.cjs');
     buildSync({
-      entryPoints: [path.resolve(__dirname, '../src/main/agent/harnessReplay.ts')],
+      stdin: {
+        contents: "export * from './src/main/agent/harnessReplay'; export { probeHarnessReplay, replayPolicies } from './src/main/agent/harnessReplayFixtures';",
+        resolveDir: path.resolve(__dirname, '..'), loader: 'ts'
+      },
       outfile: bundle, bundle: true, platform: 'node', external: ['electron'], logLevel: 'silent'
     });
-    const { HarnessReplayGate, assessHarnessReplay } = require(bundle);
+    const { HarnessReplayGate, assessHarnessReplay, probeHarnessReplay, replayPolicies } = require(bundle);
+    const surfaces = ['browser', 'desktop', 'file'];
+    const exportIndex = process.argv.indexOf('--harness2-input');
+    if (exportIndex !== -1) {
+      const suite = Object.fromEntries(await Promise.all(surfaces.map(async (surface) => [surface, {
+        reference: await probeHarnessReplay(surface, 'reference', replayPolicies),
+        heldOut: await probeHarnessReplay(surface, 'heldOut', ['baseline', 'composed'])
+      }])));
+      await writeFile(process.argv[exportIndex + 1], JSON.stringify(suite), { flag: 'wx' });
+      return;
+    }
     const reportPath = path.join(scratch, 'report.json');
     await writeFile(reportPath, JSON.stringify({ version: -1, reports: [{ surface: 'browser', promoted: true }] }));
     const gate = new HarnessReplayGate(reportPath);
     assert.equal(gate.check('browser'), 'pending', 'An on-disk report cannot authorize a guard.');
     assert.equal(gate.report('browser'), undefined);
     const duplicateValidation = gate.validate('browser');
-    const reports = await Promise.all(['browser', 'desktop', 'file'].map((surface) => gate.validate(surface)));
+    const reports = await Promise.all(surfaces.map((surface) => gate.validate(surface)));
     assert.deepEqual(await duplicateValidation, reports[0]);
     assert.equal(new Set(reports.map(({ policyId }) => policyId)).size, 3);
     for (const report of reports) {
@@ -33,6 +46,12 @@ async function main() {
       assert.equal(heldOut.candidate.unintended, 0);
       assert.equal(heldOut.candidate.repeats, 0);
       assert.equal(heldOut.regressedFixtures, 0);
+      assert.equal(report.probes.refresh.baseline.fixtures, reference.baseline.fixtures);
+      assert.equal(report.probes.readback.baseline.fixtures, reference.baseline.fixtures);
+      if (surface === 'file') {
+        assert.equal(report.probes.refresh.candidate.unintended, 1, 'refresh alone can overwrite an already correct result');
+      }
+      assert.equal(report.probes.readback.candidate.unintended, 1, 'readback alone cannot bind a replacement target');
       assert.ok(heldOut.baseline.unintended || heldOut.baseline.repeats, 'A held-out fixture exercises an actual failure.');
       console.log('PASS', surface, JSON.stringify({ reference, heldOut }));
     }

@@ -643,6 +643,7 @@ test('3. only replay-approved browser evidence changes the live observation guar
     replacement.id = "harness-replacement";
     previous.replaceWith(replacement);
   `);
+  const queuedFile = path.join(scratch, 'harness-stale-batch.txt');
   const seed = orchestrate(browser, [batch(seedUrl), '字段核验完成。'], { id: 'harness-source' });
   const history = JSON.parse(JSON.stringify(await seed.run('computer_use', prompt)));
   const priorReply = history.messages.at(-1);
@@ -666,9 +667,11 @@ test('3. only replay-approved browser evidence changes the live observation guar
       if (replaceField) {
         rounds.push(async () => {
           await replaceRemark(view);
-          return batch(url);
-        }, async (messages) => {
-          assert.match(messages.at(-1).content, /(?:先观察|重新观察|重新核对)/);
+          return [...batch(url), ...write(queuedFile, 'must wait for a new plan')];
+        }, async (messages, tools) => {
+          assert.match(messages.at(-1).content, /先读取原目标/);
+          assert.deepEqual(tools.map(({ function: fn }) => fn.name), ['browser_control']);
+          assert.equal(fs.existsSync(queuedFile), false);
           assert.deepEqual(await values(), ['daily', '']);
           assert.equal(await view.executeJavaScript('window.harnessChanges'), 0);
           return [['browser_control', { action: 'snapshot' }]];
@@ -690,6 +693,10 @@ test('3. only replay-approved browser evidence changes the live observation guar
     assert.equal(await view.executeJavaScript('window.harnessChanges'), 2, scenario + ': no duplicate write');
     assert.equal(result.toolCalls.some(({ harnessFailure }) => harnessFailure === 'observation_required'), expectGuard, scenario);
     assert.equal(result.toolCalls.findLast(({ args }) => args.action === 'fill_fields')?.verification, 'readback');
+    if (replaceField) {
+      assert.equal(result.toolCalls.find(({ name, args }) => name === 'write_file' && args.path === queuedFile)?.status, 'error');
+      assert.equal(fs.existsSync(queuedFile), false);
+    }
   };
 
   await current('pending', 'pending', history);

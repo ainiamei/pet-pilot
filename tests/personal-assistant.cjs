@@ -298,6 +298,20 @@ async function testResearch() {
   const archive = await require('jszip').loadAsync(fs.readFileSync(presentation));
   assert.match(await archive.file('ppt/charts/chart1.xml').async('string'), /Reported|North/);
   assert.match(fs.readFileSync(report.artifacts.find((file) => file.endsWith('.html')), 'utf8'), /<details>.*?Counts differed/);
+
+  const cancel = new AbortController();
+  const before = fs.readdirSync(path.join(scratch, 'PetPilot Research'));
+  await assert.rejects(runDeepResearch('Cancelled fixture', scratch, {
+    signal: cancel.signal,
+    approvedQueries: ['approved'],
+    search: async () => {
+      cancel.abort(new Error('fixture research stopped'));
+      return [];
+    },
+    read: async () => assert.fail('Cancelled ADK work must not fetch more sources'),
+    ask: async () => assert.fail('Cancelled ADK work must not call a model')
+  }), /fixture research stopped/);
+  assert.deepEqual(fs.readdirSync(path.join(scratch, 'PetPilot Research')), before);
 }
 
 async function testPrivateResearch() {
@@ -962,20 +976,27 @@ function testLongHarnessExperience() {
   const tool = { id: 'old-step', name: 'browser_control', args: { action: 'fill_fields', fields: [{ label: '内部备注', value: 'private proof value' }] },
     harnessBrowserOrigin: 'https://private-site.invalid', status: 'done', verification: 'readback' };
   const reply = { id: 'old-result', role: 'assistant', createdAt: Date.now() - 35 * 86400000, harnessBrowserProfile: 'work',
-    runStatus: 'completed', toolCalls: [tool] };
+    runStatus: 'completed', toolCalls: [
+      { ...tool, id: 'stale-step', status: 'error', verification: undefined, harnessFailure: 'observation_required' },
+      { id: 'reobserve', name: 'browser_control', args: { action: 'snapshot' }, status: 'done' },
+      tool
+    ] };
   assert.equal(new HarnessMemory(file).remember({ workspaceDir: workspace }, original, reply), true);
   const memory = new HarnessMemory(file);
   const query = '录入报表频率和内部说明栏，再检查字段';
   const matching = (text = query, site = 'https://private-site.invalid', profile = 'work', root = workspace) =>
     memory.match(root, text, profile, site);
   assert.equal(matching().length, 1, 'the local index persists without the original conversation');
+  assert.equal(matching()[0].recovered, true, 'a verified recovery survives reopening the experience store');
   assert.equal(matching(query, 'https://different-site.invalid').length, 0);
   assert.equal(matching(query, 'https://private-site.invalid', 'personal').length, 0);
   assert.equal(matching(query, 'https://private-site.invalid', 'work', scratch).length, 0);
   assert.equal(matching('上传内部备注和报表频率').length, 0);
-  assert.equal(learnHarness([], workspace, query, 'new', {
+  const learned = learnHarness([], workspace, query, 'new', {
     origin: 'https://private-site.invalid', browserProfile: 'work', memory, replay: { check: () => 'passed' }
-  }).scopedActions.has('browser_fields'), true);
+  });
+  assert.equal(learned.scopedActions.has('browser_fields'), true);
+  assert.match(learned.hints.join(' '), /只修正未通过的部分/);
   assert.equal(learnHarness([], workspace, query, 'new', {
     origin: 'https://private-site.invalid', browserProfile: 'work', memory, replay: { check: () => 'pending' }
   }).scopedActions.size, 0);
