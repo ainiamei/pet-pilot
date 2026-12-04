@@ -18,8 +18,8 @@ export interface WeChatDispatch extends WeChatMessage {
 // This path requires a direct instruction from the local user with one named recipient.
 export function parseWeChatMessage(prompt: string): WeChatMessage | undefined {
   const request = prompt.trim();
-  const match = /^(?:请|麻烦)?\s*(?:帮我)?\s*(?:在|用|通过)?微信(?:中|里|上)?\s*[,，]?\s*(?:帮我)?\s*(?:给|向)\s*([\p{L}\p{N}_.· -]{1,32}?)\s*(?:发送|发)\s*(?:一条(?:微信|消息)?|一句(?:话)?|消息|微信)?\s*(.*)$/u.exec(request) ??
-    /^(?:请|麻烦)?\s*(?:帮我)?\s*给\s*([\p{L}\p{N}_.· -]{1,32}?)\s*(?:发送|发)(?:一条)?微信\s*(.*)$/u.exec(request);
+  const match = /^(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*(?:在|用|通过)?微信(?:中|里|上)?\s*[,，]?\s*(?:帮我)?\s*(?:给|向)\s*([\p{L}\p{N}_.· -]{1,32}?)\s*(?:发送|发)\s*(?:一条(?:微信|消息)?|一句(?:话)?|消息|微信)?\s*(.*)$/u.exec(request) ??
+    /^(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*给\s*([\p{L}\p{N}_.· -]{1,32}?)\s*(?:发送|发)(?:一条)?微信\s*(.*)$/u.exec(request);
   if (!match) return;
   const recipient = match[1].trim();
   if (!recipient || /、|群发|所有人/.test(recipient)) return;

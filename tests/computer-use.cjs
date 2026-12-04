@@ -1095,7 +1095,7 @@ if (process.platform === 'darwin') {
   test('5. explicit WeChat instructions send one verified message without a model call', async ({ browser }) => {
     const driver = weChatDriver();
     const mock = orchestrate(browser, [], { dependencies: { osDriver: driver }, ai: { requireApprovalForSensitive: true } });
-    const session = await mock.run('auto', '请帮我在微信中给测试联系人发一句话，问她几点下班');
+    const session = await mock.run('auto', '你帮我在微信上给测试联系人发一句话，问她几点下班');
     assert.equal(status(session), 'completed');
     assert.deepEqual([driver.sends, driver.dispatches, session.checkpoint], [1, 1, undefined]);
     assert.match(session.messages.at(-1).content, /核对了新消息/);
