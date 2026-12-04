@@ -30,6 +30,7 @@ import { fastReadWebUrl, fastWebSearch } from './webSearchTool';
 
 import { summarizeExecution } from '../executionQuality';
 import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
+import { isFilesystemAccessDenied } from '../../drivers/workspaceAccess';
 import { handleVisualFallback, sameDesktopWindow, type VisualActionState } from './visualControl';
 
 import { BROWSER_EFFECT_LABEL, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect, isReceiptTab, type BrowserEffectJournal } from '../browserEffects';
@@ -1136,9 +1137,18 @@ export async function executeBuiltinTool(
 
     case 'read_file': {
       const filePath = resolvePath(args.path);
-      if (!fs.existsSync(filePath)) return { outcome: 'blocked', text: `文件不存在：${filePath}` };
       const maxLines = Math.min(600, Math.max(20, Number(args.maxLines) || 220));
-      const lines = fs.readFileSync(filePath, 'utf-8').split('\n');
+      let lines: string[];
+      try {
+        lines = fs.readFileSync(filePath, 'utf-8').split('\n');
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') return { outcome: 'blocked', text: `文件不存在：${filePath}` };
+        if (process.platform === 'darwin' && isFilesystemAccessDenied(error)) {
+          return { outcome: 'blocked', text: `macOS 拒绝读取文件 ${filePath}。可在 PetPilot 的「设置 → 权限与安全」检查系统授权，或选择可访问的目录。` };
+        }
+        throw error;
+      }
       const sliced = lines.slice(0, maxLines).join('\n');
       const suffix = lines.length > maxLines ? `\n... (其余 ${lines.length - maxLines} 行已省略)` : '';
       const text = sliced.slice(0, 9000) + suffix;

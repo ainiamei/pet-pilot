@@ -648,6 +648,13 @@ export interface SystemPermissions {
   inputMonitoring?: boolean;
 }
 
+export type MacSystemPermission = 'accessibility' | 'screen-recording' | 'input-monitoring' | 'full-disk-access';
+
+export interface WorkspaceAccessCheck {
+  directory: string;
+  status: 'readable' | 'denied' | 'unavailable';
+}
+
 // ============================================================================
 // P2-A: Codex-Style Parallel Task Board + Git Worktree Hunk Review & Commit
 // ============================================================================

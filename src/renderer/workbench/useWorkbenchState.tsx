@@ -576,11 +576,17 @@ export function useWorkbenchState() {
   }, [settings?.workbenchTheme]);
 
   useEffect(() => {
-    if (activeNav === 'settings') {
-      window.pilotAPI?.checkPermissions().then((result: SystemPermissions) => {
-        if (result) setPermissions(result);
-      });
-    }
+    if (activeNav !== 'settings') return;
+    let active = true;
+    const refresh = () => void window.pilotAPI?.checkPermissions().then((result: SystemPermissions) => {
+      if (active && result) setPermissions(result);
+    }).catch(() => {});
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', refresh);
+    };
   }, [activeNav]);
 
   const currentSession = sessions.find((s) => s.id === currentSessionId) || null;

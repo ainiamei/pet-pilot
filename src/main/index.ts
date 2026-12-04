@@ -52,6 +52,7 @@ import type { CustomPetProgress } from '../shared/types';
 import { SemanticBrowserEngine } from './drivers/browserEngine';
 import { DemoRecorder } from './drivers/demoRecorder';
 import { OSDriver } from './drivers/osDriver';
+import { checkWorkspaceAccess } from './drivers/workspaceAccess';
 import { SoMAnnotator } from './drivers/somAnnotator';
 import { FEATURED_MCP_CATALOG, PluginManager } from './plugins/pluginManager';
 import { LocalKnowledgeBase } from './rag/localKnowledgeBase';
@@ -1258,10 +1259,8 @@ function registerIPC(): void {
   });
 
   ipcMain.handle('pilot:check-permissions', () => osDriver.checkPermissions());
-  ipcMain.handle('pilot:request-permissions', () => osDriver.requestPermissions());
-  ipcMain.handle('pilot:input-monitoring-settings', () => {
-    if (process.platform === 'darwin') return shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent');
-  });
+  ipcMain.handle('pilot:request-permissions', (_event, target: unknown) => osDriver.requestPermissions(target));
+  ipcMain.handle('pilot:check-workspace-access', () => checkWorkspaceAccess(store.getSettings().workspaceDir));
   ipcMain.handle('pilot:open-controlled-browser', () => {
     browserEngine.showInteractiveWindow(workbenchWindow);
     return true;

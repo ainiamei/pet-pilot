@@ -1357,9 +1357,17 @@ func handleCommand(_ cArgs: [String]) -> String {
         return jsonString(["accessibility": ax, "screenRecording": scr, "inputMonitoring": CGPreflightListenEventAccess()])
 
     case "request-permissions":
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-        _ = CGRequestScreenCaptureAccess()
+        switch cArgs.dropFirst().first {
+        case "accessibility":
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        case "screen-recording":
+            if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+        case "input-monitoring":
+            if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+        default:
+            return "{\"requested\":false}"
+        }
         return "{\"requested\":true}"
 
     case "window-text":

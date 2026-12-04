@@ -1,5 +1,5 @@
 const { execFile, spawn } = require('node:child_process');
-const { cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } = require('node:fs/promises');
+const { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
@@ -199,6 +199,47 @@ async function verifySidebar(workbench) {
   return { status: 'sidebar_toggle_verified', evidence: {
     hidden: hidden.expanded === 'false' && hidden.label === '显示侧边栏',
     shown: shown.expanded === 'true' && shown.label === '隐藏侧边栏'
+  } };
+}
+
+async function verifySystemPermissions(workbench) {
+  await poll(() => workbench.evaluate(`(() => {
+    const settings = document.querySelector('button.settings-nav');
+    if (!settings) return false;
+    settings.click();
+    return true;
+  })()`), 8000, 'settings_navigation_missing');
+  const rows = await poll(() => workbench.evaluate(`(() => {
+    const panel = document.querySelector('.system-permissions');
+    return panel && Array.from(panel.querySelectorAll('button[aria-label]'), (button) => button.getAttribute('aria-label'));
+  })()`), 8000, 'system_permissions_missing');
+  await workbench.evaluate(`Array.from(document.querySelectorAll('.system-permissions button')).find((button) =>
+    button.textContent.trim() === '检查当前工作目录').click()`);
+  const accessible = await poll(() => workbench.evaluate(`document.querySelector('.system-permissions [role="status"]')
+    ?.textContent.includes('当前工作目录可读取。')`), 8000, 'workspace_access_check_missing');
+  const rejectsUnknown = await workbench.evaluate(`window.pilotAPI.requestPermissions('unrecognized-permission')
+    .then(() => false, () => true)`);
+  const probe = async (directory) => workbench.evaluate(`window.pilotAPI.updateSettings({ workspaceDir: ${JSON.stringify(directory)} })
+    .then(() => window.pilotAPI.checkWorkspaceAccess()).then(({ status }) => status)`);
+  let missingDistinguished;
+  let deniedDistinguished = true;
+  try {
+    missingDistinguished = await probe(path.join(workbench.workspace, 'missing-permission-fixture')) === 'unavailable';
+    if (process.platform === 'darwin' && process.getuid() !== 0) {
+      const restricted = path.join(workbench.workspace, 'restricted-permission-fixture');
+      await mkdir(restricted);
+      await chmod(restricted, 0o000);
+      try { deniedDistinguished = await probe(restricted) === 'denied'; }
+      finally { await chmod(restricted, 0o700); }
+    }
+  } finally { await probe(workbench.workspace); }
+  const expectedRows = process.platform === 'darwin' ? ['打开辅助功能设置', '打开屏幕录制设置', '打开输入监控设置', '打开完全磁盘访问权限设置'] : [];
+  return { status: 'permissions_settings_verified', evidence: {
+    platformControls: JSON.stringify(rows) === JSON.stringify(expectedRows),
+    workspaceAccessChecked: accessible === true,
+    missingWorkspaceDistinguished: missingDistinguished,
+    deniedWorkspaceDistinguished: deniedDistinguished,
+    unknownPermissionRejected: rejectsUnknown === true
   } };
 }
 
@@ -756,6 +797,7 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
         correct: /(?:^|\D)32(?:\D|$)/.test(reply.content), configuredRoute: !reply.bundled } };
     } }] : []),
     { id: 'sidebar-toggle', route: 'workbench', expected: 'verification', run: () => verifySidebar(workbench) },
+    { id: 'settings-system-permissions', route: 'workbench', expected: 'verification', run: () => verifySystemPermissions(workbench) },
     { id: 'offline-pet-image-import', route: 'bundled', expected: 'verification',
       run: () => verifyPetImageImport(fixture, workbench) },
     { id: 'offline-custom-pet', route: 'bundled', expected: 'verification',

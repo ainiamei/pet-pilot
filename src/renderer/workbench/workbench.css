@@ -1366,6 +1366,37 @@ html, body, #root {
   margin-top: 18px;
 }
 
+.system-permissions-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.system-permissions-list li,
+.system-permissions-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.system-permissions-list li {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+}
+
+.system-permissions-list li > div {
+  flex: 1 1 230px;
+}
+
+.system-permissions-list .settings-hint {
+  margin: 4px 0 0;
+}
+
+.system-permissions-actions {
+  margin: 8px 0;
+}
+
 .settings-grounder {
   margin-top: 16px;
   padding: 12px;

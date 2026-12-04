@@ -7,11 +7,17 @@ import * as os from 'os';
 import { createInterface } from 'node:readline';
 import * as path from 'path';
 import { promisify } from 'util';
-import { DeterministicMacroStep, DisplayInfo, SystemPermissions } from '../../shared/types';
+import { DeterministicMacroStep, DisplayInfo, MacSystemPermission, SystemPermissions } from '../../shared/types';
 import { recognizeOfflineText } from '../models/offlineOcr';
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
+const macPermissionPanes: Record<MacSystemPermission, string> = {
+  accessibility: 'Privacy_Accessibility',
+  'screen-recording': 'Privacy_ScreenCapture',
+  'input-monitoring': 'Privacy_ListenEvent',
+  'full-disk-access': 'Privacy_AllFiles'
+};
 
 export function desktopControlRef(selector: string): string | undefined {
   const match = /^(?:@?((?:u|ocr)\d+)|\[@((?:u|ocr)\d+)\])$/i.exec(selector.trim());
@@ -268,11 +274,11 @@ export class OSDriver {
     }
   }
 
-  async requestPermissions(): Promise<void> {
-    if (process.platform === 'darwin') {
-      await this.runNative(['request-permissions']).catch(() => {});
-      shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
-    }
+  async requestPermissions(target: unknown = 'accessibility'): Promise<void> {
+    if (typeof target !== 'string' || !Object.hasOwn(macPermissionPanes, target)) throw new Error('未知的系统授权。');
+    if (process.platform !== 'darwin') return;
+    if (target !== 'full-disk-access') await this.runNative(['request-permissions', target]).catch(() => {});
+    await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?' + macPermissionPanes[target as MacSystemPermission]);
   }
 
   async listRunningApps(): Promise<string[]> {

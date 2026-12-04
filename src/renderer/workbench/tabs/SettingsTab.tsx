@@ -3,6 +3,7 @@ import type {
 AppSettings
 } from '../../../shared/types';
 import { PersonalConnectionSettings } from '../components/PersonalConnectionSettings';
+import { SystemPermissionsPanel } from '../components/SystemPermissionsPanel';
 import { GrounderSettings } from '../components/GrounderSettings';
 import { ModelVersionSettings } from '../components/ModelVersionSettings';
 import { WorkbenchIcon } from '../WorkbenchIcon';
@@ -369,39 +370,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
           </label>
         </div>
 
-        <h3 className="settings-subhead">系统授权</h3>
-        <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span className="phase-badge">
-            辅助功能 (AXPress 语义直控): {permissions.accessibility ? '✅ 已授权' : '⚠️ 待开启'}
-          </span>
-          <span className="phase-badge">
-            录屏权限 (SoM 视觉兜底): {permissions.screenRecording ? '✅ 已授权' : '可选'}
-          </span>
-          {permissions.platform === 'darwin' && (
-            <span className="phase-badge">输入监控（宏录制） · {permissions.inputMonitoring ? '已授权' : '待开启'}</span>
-          )}
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => window.pilotAPI.requestPermissions()}
-          >
-            🔓 打开系统辅助功能授权
-          </button>
-          {permissions.platform === 'darwin' && (
-            <button type="button" className="btn btn-ghost"
-              onClick={() => window.pilotAPI.openInputMonitoringSettings()}>打开输入监控</button>
-          )}
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={async () => {
-              const p = await window.pilotAPI.checkPermissions();
-              if (p) setPermissions(p);
-            }}
-          >
-            🔄 刷新状态
-          </button>
-        </div>
+        <SystemPermissionsPanel permissions={permissions} setPermissions={setPermissions} workspaceDir={settings.workspaceDir} />
       </section>
 
       <PersonalConnectionSettings macOS={permissions.platform === 'darwin'} windows={permissions.platform === 'win32'} morning={settings.morningBrief}

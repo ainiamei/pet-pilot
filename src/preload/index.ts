@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { AppSettings, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress } from '../shared/types';
+import type { AppSettings, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
 
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
@@ -36,8 +36,8 @@ const pilotAPI = {
   removeSavedPetBackground: (id: string): Promise<AppSettings> => ipcRenderer.invoke('pilot:remove-saved-pet-background', id),
   pickWorkspaceDir: () => ipcRenderer.invoke('pilot:pick-workspace'),
   checkPermissions: () => ipcRenderer.invoke('pilot:check-permissions'),
-  requestPermissions: () => ipcRenderer.invoke('pilot:request-permissions'),
-  openInputMonitoringSettings: () => ipcRenderer.invoke('pilot:input-monitoring-settings'),
+  requestPermissions: (target: MacSystemPermission) => ipcRenderer.invoke('pilot:request-permissions', target),
+  checkWorkspaceAccess: () => ipcRenderer.invoke('pilot:check-workspace-access'),
   offlineModelStatus: (config?: { localTextModelPath?: string; localImageModelPath?: string }) =>
     ipcRenderer.invoke('pilot:offline-model-status', config),
   chooseOfflineModel: (kind: 'text' | 'image') => ipcRenderer.invoke('pilot:choose-offline-model', kind),
