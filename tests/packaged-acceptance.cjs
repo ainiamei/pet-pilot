@@ -438,20 +438,37 @@ async function verifyPetImageImport(fixture, workbench) {
     const state = await settings();
     return state.customCharacters.find((item) => item.id === state.currentCharacter && item.name === '变身角色');
   }, 8000, 'pet_upload_did_not_save');
-  const watching = workbench.evaluatePet(`new Promise((resolve) => {
-    const original = window.PetCatalog.drawCharacter;
-    const finish = (value) => { window.PetCatalog.drawCharacter = original; resolve(value); };
-    window.PetCatalog.drawCharacter = (ctx, character, x, y, state) => {
-      if (character.id === ${JSON.stringify(saved.id)} && state.animationFrame && state.petActionGlow > 0.1) finish(true);
-      return original(ctx, character, x, y, state);
-    };
-    setTimeout(() => finish(false), 9000);
-  })`).then(Boolean);
   await poll(() => evaluate(`[...document.querySelectorAll('[aria-label="在桌面播放角色动作"] button')]
     .find((item) => item.textContent === '变身')?.textContent`), 7000, 'saved_action_button_missing');
+  const watcher = JSON.stringify(saved.id);
+  await poll(() => workbench.evaluatePet(`(() => {
+    if (!window.PetCatalog?.drawCharacter) return false;
+    if (!window.petpilotFixtureAnimation) {
+      const original = window.PetCatalog.drawCharacter;
+      const capture = window.petpilotFixtureAnimation = { ready: false, played: false, original };
+      window.PetCatalog.drawCharacter = (ctx, character, x, y, state) => {
+        if (character.id === ${watcher} && state.animationFrame) {
+          capture.ready = true;
+          if (state.petActionGlow > 0.1) capture.played = true;
+        }
+        return original(ctx, character, x, y, state);
+      };
+    }
+    return window.petpilotFixtureAnimation.ready;
+  })()`), 15_000, 'installed_pet_frame_not_ready');
+  await workbench.evaluatePet('window.petpilotFixtureAnimation.played = false');
   await evaluate(`[...document.querySelectorAll('[aria-label="在桌面播放角色动作"] button')]
     .find((item) => item.textContent === '变身').click()`);
-  const played = await watching;
+  let played = false;
+  try {
+    played = Boolean(await poll(() => workbench.evaluatePet('window.petpilotFixtureAnimation?.played'), 12_000, 'installed_pet_action_not_drawn'));
+  } finally {
+    await workbench.evaluatePet(`(() => {
+      const capture = window.petpilotFixtureAnimation;
+      if (capture) window.PetCatalog.drawCharacter = capture.original;
+      delete window.petpilotFixtureAnimation;
+    })()`);
+  }
   await workbench.call('updateSettings', { pet: { currentCharacter: first.currentCharacter } });
   return { status: 'pet_image_import_verified', evidence: {
     transparent: preview.transparent, previewAction: preview.action, qualityReview: preview.review,

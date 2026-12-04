@@ -25,6 +25,7 @@ jobs:
     env:
       PETPILOT_ACCEPT_COMMIT: ${{ github.sha }}
       DISTRIBUTION_PACKAGES: ${{ github.event_name == 'push' || inputs.distribution_packages }}
+      RELEASE_CASES: api-fixture-text,bundled-text,bundled-browser-read,api-quota-fallback,browser-submission,file-delivery,false-completion-guard,same-chat-after-checkpoint,takeover-and-resume,login-to-editable-office,offline-chinese-semantic-search,chat-while-desktop-waits,native-verification
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +77,7 @@ jobs:
             app="release/macos-arm64-offline-app/$version/mac-arm64/PetPilot.app"
           fi
           args=(--app "$app" --report packaged-acceptance.json --require-vision)
+          if [[ "$DISTRIBUTION_PACKAGES" == true ]]; then args+=(--cases "$RELEASE_CASES"); fi
           if [[ "$REQUIRE_NATIVE" == true ]]; then args+=(--native-required); fi
           npm run test:packaged -- "${args[@]}"
       - name: Package and run Windows acceptance
@@ -95,6 +97,7 @@ jobs:
             $app = 'release/windows-x64-offline/win-unpacked/PetPilot.exe'
           }
           $arguments = @('--app', $app, '--report', 'packaged-acceptance.json', '--require-vision')
+          if ($env:DISTRIBUTION_PACKAGES -eq 'true') { $arguments += '--cases'; $arguments += $env:RELEASE_CASES }
           if ($env:REQUIRE_NATIVE -eq 'true') { $arguments += '--native-required' }
           npm run test:packaged -- @arguments
           exit $LASTEXITCODE

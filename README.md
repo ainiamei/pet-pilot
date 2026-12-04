@@ -56,7 +56,7 @@
 
 #### 双端发版验收
 
-推送 `v*` 版本标签会用同一提交构建 Mac DMG 和 Windows ZIP。两端执行相同的任务检查，并生成自主完成率、误判完成、接管、重复提交和 P95 耗时报告。发版以 GitHub Actions 中的 **Same-commit release acceptance** 通过为准。平时可手动运行 **Packaged desktop acceptance** 验证双端应用目录。
+推送 `v*` 版本标签会用同一提交构建 Mac DMG 和 Windows ZIP。两端运行相同的一组发版任务，覆盖断网、本地检索、表单提交、文件验收、接管和 Office 交付，并生成自主完成率、误判完成、接管、重复提交和 P95 耗时报告。发版以 GitHub Actions 中的 **Same-commit release acceptance** 通过为准。手动运行 **Packaged desktop acceptance** 时，默认在应用目录中执行全部回归用例，包含宠物和视觉交互。
 
 ---
 
