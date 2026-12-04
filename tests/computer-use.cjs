@@ -92,6 +92,66 @@ const file = (name) => ({ type: 'file_output', path: name });
 const write = (name, content) => [['write_file', { path: name, content }]];
 const status = (session) => session.messages.at(-1).runStatus;
 
+test('1. a request grounded in indexed material rereads the original question after a premature answer', async ({ browser }) => {
+  const expected = '在本地知识库里查一下，出差住宿超标需要谁确认？';
+  let lookups = 0;
+  const mock = orchestrate(browser, [
+    (_messages, tools) => {
+      assert.equal(tools[0].function.name, 'knowledge_base_search');
+      return '通常由财务确认。';
+    },
+    (messages, tools) => {
+      assert.match(messages.at(-1).content, /仍缺这些来源/);
+      assert.ok(messages.at(-1).content.includes(expected));
+      assert.deepEqual(tools.map(({ function: fn }) => fn.name), ['knowledge_base_search']);
+      return [['knowledge_base_search', { query: '住宿超标审批' }]];
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /直属主管/);
+      return '按《出差细则》，住宿超标由直属主管确认。';
+    }
+  ], { dependencies: { knowledgeBase: {
+    getStatus: () => ({ totalChunks: 0 }),
+    search: async (query) => {
+      assert.equal(query, '住宿超标审批');
+      lookups++;
+      return [{ snippet: '住宿超标由直属主管确认。', fileName: '出差细则', heading: '住宿', score: 0.91 }];
+    }
+  } } });
+  const answer = (await mock.run('auto', expected)).messages.at(-1);
+  assert.equal(lookups, 1);
+  assert.equal(answer.runStatus, 'answered');
+  assert.match(answer.content, /直属主管/);
+  assert.doesNotMatch(answer.content, /通常由财务确认/);
+});
+
+test('1. invalid required tool arguments never read a file and a second attempt can repair them', async ({ browser }) => {
+  const name = 'fixture-repair-source.txt';
+  fs.writeFileSync(path.join(scratch, name), '物料编码 K-482');
+  const mock = orchestrate(browser, [
+    [['read_file', { path: [name] }]],
+    (messages) => {
+      assert.match(messages.at(-1).content, /path 必须是字符串/);
+      return [['read_file', { path: name }]];
+    },
+    (messages) => {
+      assert.match(messages.at(-1).content, /K-482/);
+      return '物料编码 K-482。';
+    }
+  ]);
+  const answer = (await mock.run('auto', '请读取 ' + name + ' 里的物料编码。')).messages.at(-1);
+  assert.deepEqual(answer.toolCalls.map(({ status }) => status), ['error', 'done']);
+  assert.equal(answer.runStatus, 'answered');
+});
+
+test('1. a lookup that still has no evidence cannot finish with the models guessed answer', async ({ browser }) => {
+  const mock = orchestrate(browser, ['明天没有安排。', '查过了，明天没有安排。']);
+  const answer = (await mock.run('auto', '帮我看看明天的日历有没有安排？')).messages.at(-1);
+  assert.equal(answer.runStatus, 'needs_verification');
+  assert.match(answer.content, /还没有读到/);
+  assert.doesNotMatch(answer.content, /明天没有安排/);
+});
+
 test('1. ordinary chat streams without loading tools, browser state or retrieval', async () => {
   const pushes = [];
   const unexpected = () => { assert.fail('chat should not consult task services'); };

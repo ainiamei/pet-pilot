@@ -54,6 +54,15 @@ async function run() {
     } else if (req.url.endsWith('/models')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: [{ id: 'fixture' }] }));
+    } else if (cloudStatus === 'multi-no-index') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const [id, name, args] of [
+        ['call-a', 'find_files', '{"pattern":"*.txt"}'],
+        ['call-b', 'read_file', '{"path":"fixture.txt"}']
+      ]) {
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ id, function: { name, arguments: args } }] } }] }) + '\n\n');
+      }
+      res.end('data: [DONE]\n\n');
     } else if (cloudStatus === 'partial') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"unfinished","function":{"name":"write_file","arguments":"{}"}}]}}]}\n\n');
@@ -115,6 +124,16 @@ async function run() {
     }
     assert.deepEqual(await router.detectModels({ ...config, apiKey: '' }), ['Qwen3-4B']);
     console.log('PASS 内置真实推理、共享额度故障、显式重连、未结束的工具流和断网切换');
+
+    cloudStatus = 'multi-no-index';
+    const multi = await router.streamChatWithTools({ ...config, modelMode: 'configured' },
+      [{ role: 'user', content: 'Read the test files.' }], [], () => {}, AbortSignal.timeout(8000));
+    assert.deepEqual(multi.toolCalls.map(({ id, name, argumentsJson }) => [id, name, JSON.parse(argumentsJson)]), [
+      ['call-a', 'find_files', { pattern: '*.txt' }],
+      ['call-b', 'read_file', { path: 'fixture.txt' }]
+    ]);
+    cloudStatus = 'ok';
+    console.log('PASS 工具流缺少 index 时按不同请求编号分开还原');
 
     const currentEngine = engine;
     assert.ok(currentEngine?.pid, 'the test process started the bundled native engine');
@@ -187,6 +206,26 @@ async function run() {
     assert.equal(chat.bundledInference, true);
     assert.match(chat.content, /4|四/);
     console.log('PASS 聊天正常入口完成真实内置推理');
+
+    session.messages = [];
+    let searched = 0;
+    orchestrator.knowledgeBase.search = async (query) => {
+      assert.match(query, /校验|演示|发布|验证码/);
+      searched++;
+      return [{ fileName: '发布值守手册.md', heading: '演示桌面', score: 0.98,
+        matchMode: 'keyword', sourcePath: path.join(scratch, '发布值守手册.md'), snippet: '演示桌面的校验码为 847361。' }];
+    };
+    orchestrator.pluginManager.isDynamicPluginTool = () => false;
+    const before = cloudCalls;
+    const grounded = await send('请从本地知识库查找演示桌面的校验码。', 'auto');
+    assert.equal(grounded.runStatus, 'answered', grounded.content);
+    assert.equal(grounded.bundledInference, true);
+    assert.ok(grounded.toolCalls.some(({ name, status }) => name === 'knowledge_base_search' && status === 'done'));
+    assert.ok(searched >= 1);
+    assert.match(grounded.content, /847361/);
+    assert.equal(cloudCalls, before);
+    session.messages = [];
+    console.log('PASS 真实离线模型选择知识库工具、依据工具结果回答，全程未接触云端');
 
     if (process.argv.includes('--chat-latency')) {
       const runs = [];
