@@ -38,7 +38,8 @@ module.exports = async function afterPack(context) {
   await run('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle]);
   for (const engine of engines) {
     try {
-      await run(engine, ['--help'], { cwd: path.dirname(engine), timeout: 60000 });
+      // First launch after signing can spend more than a minute in macOS validation.
+      await run(engine, ['--help'], { cwd: path.dirname(engine), timeout: 120000 });
     } catch (error) {
       throw new Error(`离线引擎 ${path.basename(engine)} 无法启动（${error.signal || error.code || '未知原因'}）。${error.stderr?.trim() ?? ''}`);
     }

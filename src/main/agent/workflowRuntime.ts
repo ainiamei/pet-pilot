@@ -295,20 +295,18 @@ export class WorkflowRuntime {
         const downloadAnchor = step.tool === 'browser_control' && args.action === 'click_ref' &&
           typeof args.expectedDownloadUrl === 'string' ? exec.anchorDownload?.(args.expectedDownloadUrl) : undefined;
         if (mutating && !checks.length && !downloadAnchor) throw new Error(`步骤「${step.id}」需要可核验的结果。`);
+        const receipts = checks.filter((check) => check.type === 'page_text');
+        if (mutating && receipts.length && (await exec.verify(receipts)).some(Boolean)) {
+          run.steps[step.id] = { state: 'blocked', detail: '预期回执在执行前已经存在。请使用本次操作可独立核验的回执。' };
+          run.state = 'blocked';
+          this.save();
+          return run;
+        }
         const record: StepRun = { state: 'running', checks: checks.length ? checks : undefined,
           binding: exec.binding?.(checks), downloadAnchor };
         run.steps[step.id] = record;
         this.save();
         try {
-          const receipts = checks.filter((check) => check.type === 'page_text');
-          if (mutating && receipts.length && (await exec.verify(receipts)).some(Boolean)) {
-            record.checks = undefined;
-            record.state = 'blocked';
-            record.detail = '预期回执在执行前已经存在。请使用本次操作可独立核验的回执。';
-            run.state = 'blocked';
-            this.save();
-            return run;
-          }
           const result = await exec.call(step.tool, args);
           record.result = result.data === undefined ? { text: result.text.slice(0, 20000) } :
             JSON.parse(JSON.stringify(result.data)) as Json;

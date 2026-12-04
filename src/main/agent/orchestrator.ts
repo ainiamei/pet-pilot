@@ -1125,6 +1125,7 @@ export class AgentOrchestrator {
       const readbacks = new Map<ToolCallEntry, HarnessCheck[]>();
       const outputActions = new Map<string, ToolCallEntry>();
       let workflowVerification: boolean | undefined;
+      let workflowOutputs: Extract<TaskCheck, { type: 'file_output' }>[] = [];
       const agendaResults: boolean[] = [];
       if (!isolated && resume) {
         const state = this.browserEngine.getState();
@@ -1635,6 +1636,8 @@ ${message.attachmentDescription}` : '';
             Boolean(session.plan?.some((step) => step.status !== 'done')) || workflowVerification !== undefined;
           let checks = checkpoint.canVerifyBrowserFields && !checkpoint.unverifiedBrowserFields?.length
             ? [...browserFieldChecks(taskChecks, checkpoint.browserFields ?? [])] : [...taskChecks];
+          checks.push(...workflowOutputs.filter((output) =>
+            !checks.some((check) => check.type === 'file_output' && check.path === output.path)));
           const draftChecks: TaskCheck[] = [];
           if (browserEffects.draftOnly && this.browserEngine.getState().profile === pinnedProfile) {
             const tabId = this.browserEngine.getActionTabId();
@@ -2357,6 +2360,7 @@ ${message.attachmentDescription}` : '';
                     try {
                       const result = await executeBuiltinTool(name, args, { ...toolContext, observedBatchSubjects: boundBrowser?.fields ?? observedBatchSubjects, verifyBrowserBinding: boundBrowser?.verify });
                       await observation.record(name, args, result, toolContext.currentCwd, before);
+                      if (result.outcome !== 'blocked') markTool(changing);
                       return result;
                     } finally { this.isExecutingPhysicalMouse = false; }
                   }
@@ -2367,6 +2371,7 @@ ${message.attachmentDescription}` : '';
                   for (const check of delivered) {
                     if (!assistantMsg.artifacts?.includes(check.path)) assistantMsg.artifacts = [...(assistantMsg.artifacts ?? []), check.path];
                   }
+                  workflowOutputs = delivered;
                   delete checkpoint.workflow;
                 }
                 else saveCheckpoint('流程暂停。继续时先核对已有回执。', undefined, undefined, true);
@@ -2381,7 +2386,7 @@ ${message.attachmentDescription}` : '';
 
 
               callEntry.status = out.outcome === 'blocked' ? 'error' : 'done';
-              if (out.outcome !== 'blocked' && !['update_plan', 'set_task_checks'].includes(tc.name)) markTool(mutating);
+              if (out.outcome !== 'blocked' && !['update_plan', 'set_task_checks', 'workflow_ops'].includes(tc.name)) markTool(mutating);
               callEntry.durationMs = Date.now() - startTs;
               callEntry.result = enterRequested && parsedArgs.pressEnter === false
                 ? `${browserEffects.draftOnly ? '按草稿要求取消了回车提交。' : '目标没有关联表单，未发送回车。'}\n${out.text}` : out.text;

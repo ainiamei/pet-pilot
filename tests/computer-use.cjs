@@ -1440,8 +1440,8 @@ test('10. clicking Continue resumes the saved workflow before asking the model t
     }
   ]);
   // The stable check before the last tool call survives across the pause.
-  const blocked = await run.run('auto', '执行文件交付与复核流程。');
-  assert.equal(status(blocked), 'needs_verification');
+  const blocked = await run.run('auto', '执行流程，交付 saved-before-model.txt，然后复核来源。');
+  assert.equal(status(blocked), 'partially_completed');
   assert.equal(blocked.checkpoint.workflow.id, id);
   const before = fs.statSync(output, { bigint: true }).mtimeNs;
   fs.writeFileSync(input, 'confirmed-source');
