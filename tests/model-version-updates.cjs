@@ -200,7 +200,7 @@ async function run() {
             assert.equal(active.mainModel, 'PetPilot-Managed');
           });
           await versions.rollback('text');
-          assert.equal(entry.offlineModelStatus().textModel, 'Qwen3-4B');
+          assert.equal(entry.offlineModelStatus().textModel, 'Qwen3.5-4B');
           console.log('PASS 真实权重通过版本管理器启用，推理选中新版本，回滚恢复安装包权重');
         }
         if (!textOnly) {

@@ -4,9 +4,9 @@ import type { ManagedModelKind, ManagedModelStatus } from '../../../main/models/
 const labels = { text: '推理模型', image: '绘图模型' };
 const stages = { transfer: '正在传输', verify: '正在校验 SHA-256', probe: '正在试运行新模型' };
 const manifestExample = JSON.stringify({
-  schemaVersion: 1, kind: 'text', version: 'Qwen3-4B 本地版本',
-  bytes: 2497132128, sha256: '填入发布者提供的 64 位小写 SHA-256',
-  source: { file: 'qwen3-4b.gguf' }
+  schemaVersion: 1, kind: 'text', version: 'Qwen3.5-4B 本地版本',
+  bytes: 3032091584, sha256: '填入发布者提供的 64 位小写 SHA-256',
+  source: { file: 'qwen3.5-4b.gguf' }
 }, null, 2);
 
 export function ModelVersionSettings({ onVersionChanged }: { onVersionChanged: () => void }) {

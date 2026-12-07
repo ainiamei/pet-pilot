@@ -17,14 +17,15 @@ const platforms = {
 const sources = {
   llama: 'https://github.com/ggml-org/llama.cpp/releases/download/b12939/',
   diffusion: 'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1173-95bb623/',
-  text: 'https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/',
+  text: 'https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c/',
+  textLicense: 'https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/',
   image: 'https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/451f4fe16113bff5a5d2269ed5ad43b0592e9a14/',
   ocr: 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/'
 };
 const weights = [
-  ['models/text.gguf', sources.text + 'Qwen3-4B-Q4_K_M.gguf', '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'],
+  ['models/text.gguf', sources.text + 'Qwen3.5-4B-Q4_K_M.gguf', '217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14'],
   ['models/image.safetensors', sources.image + 'v1-5-pruned-emaonly.safetensors', '6ce0161689b3853acaa03779ec93eafe75a02f4ced659bee03f50797806fa2fa'],
-  ['licenses/Qwen3-4B.txt', sources.text + 'LICENSE', '5de36594c10839788a8c589443a8ef9d8b8d17c65a1b5807206ae037fc36c6bd'],
+  ['licenses/Qwen3.5-4B.txt', sources.textLicense + 'LICENSE', 'bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a'],
   ['licenses/Stable-Diffusion-1.5.txt', 'https://raw.githubusercontent.com/CompVis/stable-diffusion/69ae4b35e0a0f6ee1af8bb9a5d0016ccb27e36dc/LICENSE',
     'be351ebe7ac01bcdbb018639aadcfd38f136b7dc3f2a3d4d3a24db51d1b210ef'],
   ['models/embedding.gguf', 'https://huggingface.co/CompendiumLabs/bge-small-zh-v1.5-gguf/resolve/5bf683e6a1bd454bbb60ba051088c50731d63fcb/bge-small-zh-v1.5-q8_0.gguf',

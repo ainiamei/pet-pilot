@@ -14,7 +14,7 @@ import { ModelVersionStore, type ManagedModelKind } from './modelVersionStore';
 import { trackDiffusionSampling, type DiffusionSampling } from './diffusionProgress';
 
 const run = promisify(execFile);
-const textModel = 'Qwen3-4B';
+const textModel = 'Qwen3.5-4B';
 const imageModel = 'Stable Diffusion 1.5';
 const exe = process.platform === 'win32' ? '.exe' : '';
 export const constrainedMac = process.platform === 'darwin' && totalmem() <= 8 * 2 ** 30;
@@ -104,7 +104,9 @@ export function useBundledText(config: AIModelConfig): boolean {
 }
 
 export function allowBundledFallback(config: AIModelConfig): boolean {
-  return config.modelMode !== 'configured' && config.provider === 'openai' && offlineModelStatus(config).textReady;
+  return config.modelMode !== 'configured' &&
+    (config.provider === 'openai' || config.provider === 'ollama') &&
+    offlineModelStatus(config).textReady;
 }
 
 const nativeEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^LLAMA_|^GGML_/i.test(key)));

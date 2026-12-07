@@ -5,10 +5,12 @@ import { modelBaseUrl } from './modelTransport';
 const unavailable = new Map<string, number>();
 
 function providerKey(config: AIModelConfig): string | undefined {
-  if (config.provider !== 'openai' || !config.apiKey?.trim()) return;
+  if (config.provider === 'openai' && !config.apiKey?.trim()) return;
+  if (config.provider !== 'openai' && config.provider !== 'ollama') return;
   try {
     return createHash('sha256').update(JSON.stringify([
-      modelBaseUrl(config).href, config.apiKey.trim(), config.workspaceId ?? ''
+      config.provider, modelBaseUrl(config).href, config.apiKey?.trim() ?? '', config.workspaceId ?? '',
+      config.provider === 'ollama' ? config.mainModel ?? '' : ''
     ])).digest('hex');
   } catch {
     return;
@@ -26,7 +28,8 @@ export function providerUnavailable(config: AIModelConfig): boolean {
 
 export function markProviderUnavailable(config: AIModelConfig, failure: unknown): boolean {
   const error = failure as { transportFailure?: boolean; quotaExhausted?: boolean; streamInterrupted?: boolean; status?: number } | undefined;
-  const delay = error?.quotaExhausted ? 180_000
+  const ollamaMissingModel = config.provider === 'ollama' && Number(error?.status) === 404;
+  const delay = error?.quotaExhausted || ollamaMissingModel ? 180_000
     : error?.transportFailure || error?.streamInterrupted || Number(error?.status) >= 500 ? 20_000 : 0;
   const key = delay ? providerKey(config) : undefined;
   if (!key) return false;

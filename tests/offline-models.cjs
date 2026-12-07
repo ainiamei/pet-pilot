@@ -124,7 +124,7 @@ async function run() {
     } finally {
       net.isOnline = wasOnline;
     }
-    assert.deepEqual(await router.detectModels({ ...config, apiKey: '' }), ['Qwen3-4B']);
+    assert.deepEqual(await router.detectModels({ ...config, apiKey: '' }), ['Qwen3.5-4B']);
     console.log('PASS 内置真实推理、共享额度故障、显式重连、未结束的工具流和断网切换');
 
     cloudStatus = 'multi-no-index';
@@ -161,7 +161,7 @@ async function run() {
     const selected = { ...config, modelMode: 'bundled', localTextModelPath };
     assert.deepEqual(await router.detectModels(selected), ['PetPilot-Local']);
     assert.match((await ask(selected)).content, /\b4\b/);
-    assert.deepEqual(await router.detectModels({ ...selected, localTextModelPath: undefined }), ['Qwen3-4B']);
+    assert.deepEqual(await router.detectModels({ ...selected, localTextModelPath: undefined }), ['Qwen3.5-4B']);
     console.log('PASS 替换本机模型后实际推理，恢复内置权重，可识别错误的文件格式');
 
     const previous = {
@@ -283,7 +283,7 @@ async function run() {
     }
 
     if (withWeb) {
-      const result = await send('/search Qwen3-4B official Hugging Face');
+      const result = await send('/search Qwen3.5-4B official Hugging Face');
       assert.equal(result.runStatus, 'answered', result.content);
       assert.match(result.content, /https?:\/\//);
       assert.equal(cloudCalls, before);

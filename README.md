@@ -139,7 +139,7 @@ npm run test:computer-use
 
 ### 内置模型与联网搜索
 
-离线版随客户端交付 Qwen3-4B Q4_K_M 推理模型、Qwen3-VL-2B 视觉模型及 Stable Diffusion 1.5 绘图模型。首次启动可在本机问答、识图和绘图，模型权重合计约 8.3 GB。Apple Silicon 离线版的预编译绘图引擎要求 macOS 26；Windows x64 离线版使用 CPU 引擎。构建加速方式和模型许可见上游说明。[Qwen3-4B GGUF](https://huggingface.co/Qwen/Qwen3-4B-GGUF) · [Stable Diffusion 1.5](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5) · [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
+离线版随客户端交付 Qwen3.5-4B Q4_K_M 推理模型、Qwen3-VL-2B 视觉模型及 Stable Diffusion 1.5 绘图模型。首次启动可在本机问答、识图和绘图，模型权重合计约 8.8 GB。Apple Silicon 离线版的预编译绘图引擎要求 macOS 26；Windows x64 离线版使用 CPU 引擎。构建加速方式和模型许可见上游说明。[Qwen3.5-4B GGUF](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) · [Stable Diffusion 1.5](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5) · [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
 
 - **设置 → 模型服务** 选择自动、仅用内置推理模型或仅用已配置服务。自动模式优先使用现有 API。缺少 Key、连接失败或服务明确返回额度不足时，切换到本地模型。相同 API 配置的会话短期共享故障状态。推理中断时丢弃不完整的模型输出并保留已经执行的步骤。
 - **`/image 画面描述`** 使用本机绘图引擎生成 512 × 512 PNG。预览显示在会话，文件保存在会话工作目录。本地模式可用内置模型理解截图，macOS 的截图文字提取优先用端侧 OCR。知识库在离线版使用随包的 BGE 小型中文向量和关键词混合检索，可从命中结果打开原文。定位控件时先读取系统可用的无障碍树或 OCR，目标存在歧义时暂停等待确认。
