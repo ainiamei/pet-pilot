@@ -343,8 +343,54 @@ export class OSDriver {
     return this.windowInput(bundleId, windowId, ['verified-click', JSON.stringify(anchors.map(({ text, x, y }) => ({ text, x, y })))], 7000);
   }
 
-  async keyInWindow(bundleId: string, windowId: number, key: 'cmd+f' | 'cmd+v' | 'cmd+a' | 'escape'): Promise<boolean> {
+  async pressVerifiedWindowEnter(bundleId: string, windowId: number, anchors: Array<Pick<OcrTextBlock, 'text' | 'x' | 'y'>>): Promise<boolean> {
+    return this.windowInput(bundleId, windowId, ['verified-enter', JSON.stringify(anchors.map(({ text, x, y }) => ({ text, x, y })))], 7000);
+  }
+
+  async keyInWindow(
+    bundleId: string,
+    windowId: number,
+    key: 'cmd+f' | 'cmd+v' | 'cmd+a' | 'escape' | 'enter' | 'cmd+enter'
+  ): Promise<boolean> {
     return this.windowInput(bundleId, windowId, ['key', key]);
+  }
+
+  async pasteFilesNonDestructive(
+    filePaths: string[],
+    signal?: AbortSignal,
+    dispatchPaste?: () => Promise<void>
+  ): Promise<void> {
+    const valid = filePaths.map((p) => path.resolve(p)).filter((p) => fs.existsSync(p));
+    if (valid.length === 0) throw new Error('要发送的本地文件不存在。');
+
+    const snap = this.captureClipboardSnapshot();
+    try {
+      signal?.throwIfAborted();
+      if (process.platform === 'darwin') {
+        const raw = await this.runNative(['clipboard-write-files', JSON.stringify(valid)], 5000);
+        const parsed = JSON.parse(raw);
+        if (!parsed.ok) throw new Error('无法将文件写入系统剪贴板。');
+      } else if (process.platform === 'win32') {
+        const quoted = valid.map((p) => `'${p.replace(/'/g, "''")}'`).join(', ');
+        await execFileAsync(
+          'powershell.exe',
+          ['-NoProfile', '-STA', '-Command', `Set-Clipboard -LiteralPath @(${quoted})`],
+          { timeout: 5000, windowsHide: true }
+        );
+      } else {
+        throw new Error('当前平台暂不支持剪贴板文件粘贴。');
+      }
+
+      await delay(60, undefined, { signal });
+      if (dispatchPaste) {
+        await dispatchPaste();
+      } else {
+        await this.pressKey(process.platform === 'darwin' ? 'cmd+v' : 'ctrl+v');
+      }
+      await delay(280, undefined, { signal });
+    } finally {
+      this.restoreClipboardSnapshot(snap);
+    }
   }
 
   private async windowInput(bundleId: string, windowId: number, args: string[], timeout = 2500): Promise<boolean> {

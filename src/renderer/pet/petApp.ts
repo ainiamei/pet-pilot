@@ -89,6 +89,12 @@ function renderPetImagePreviews(): void {
 }
 
 const chatBarEl = document.getElementById('chat-bar')!;
+const ambientCapsuleEl = document.getElementById('ambient-capsule')!;
+const ambientCapsuleTextEl = document.getElementById('ambient-capsule-text')!;
+const ambientCapsuleCloseBtn = document.getElementById('ambient-capsule-close')!;
+const dropQuickBtnsEl = document.getElementById('drop-quick-btns')!;
+let ambientSelectedFiles: string[] = [];
+let ambientBrowserInfo: { browser: string; title: string; url: string } | null = null;
 const chatMicBtn = document.getElementById('chat-mic-btn')!;
 const chatInputEl = document.getElementById('chat-input') as HTMLInputElement;
 const chatSendBtn = document.getElementById('chat-send-btn')!;
@@ -396,6 +402,65 @@ window.addEventListener('drop', (e) => {
     paths.length === 1
       ? `🍽️ 啊呜吃下「${firstBase.slice(0, 14)}」！`
       : `🍽️ 啊呜吃下 ${paths.length} 个文件！`;
+
+  const exts = paths.map((p) => (p.split('.').pop() || '').toLowerCase());
+  const allImages = exts.every((ex) => ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ex));
+  const allAudio = exts.every((ex) => ['mp3', 'wav', 'm4a', 'aac', 'ogg'].includes(ex));
+
+  type DropAction = { label: string; prompt?: string; prefillInput?: string };
+  let actions: DropAction[];
+  if (paths.length > 1) {
+    actions = [
+      { label: '📦 打包ZIP', prompt: '请调用 system_quick_tools 的 zip_files 把这些文件打包成一个 ZIP 压缩包' },
+      { label: '📊 汇总对比', prompt: '请阅读并对比总结这些文件的核心内容与差异' },
+      { label: '💬 微信发给…', prefillInput: '请通过微信把这些文件发给：' }
+    ];
+  } else if (allImages) {
+    actions = [
+      { label: '🔍 提取文字', prompt: '请提取这张图片中的所有文字与关键数据' },
+      { label: '🗜️ 压至200KB', prompt: '请调用 system_quick_tools 将这张图片压缩到 200KB 以内' },
+      { label: '🖼️ 解读画面', prompt: '请详细解读这张图片的画面内容与重点' },
+      { label: '💬 微信发给…', prefillInput: '请通过微信把这张图片文件发给：' }
+    ];
+  } else if (allAudio) {
+    actions = [
+      { label: '🎙️ 语音转写', prompt: '请转写这段音频文件的内容并整理成结构化纪要' },
+      { label: '💬 微信发给…', prefillInput: '请通过微信把这个音频文件发给：' }
+    ];
+  } else {
+    actions = [
+      { label: '📖 核心总结', prompt: '请帮我阅读并提炼这份文件的核心要点与待办' },
+      { label: '📊 转成PPT', prompt: '请根据这份文件的内容生成一份结构清晰的汇报 PPTX 演示文稿' },
+      { label: '💬 微信发给…', prefillInput: '请通过微信把这个文件发给：' }
+    ];
+  }
+
+  dropQuickBtnsEl.replaceChildren(
+    ...actions.map((act) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = act.label;
+      btn.addEventListener('click', () => {
+        if (act.prefillInput) {
+          dropFeedCardEl.classList.add('hidden');
+          openChatBar(act.prefillInput);
+          chatInputEl.setSelectionRange(act.prefillInput.length, act.prefillInput.length);
+          return;
+        }
+        const attachments = [...state.droppedFiles];
+        state.droppedFiles = [];
+        dropFeedCardEl.classList.add('hidden');
+        closeChatBar();
+        void window.pilotAPI
+          ?.sendAgentPrompt({ prompt: act.prompt || '请分析此文件', attachments, mode: 'auto' })
+          .then((result: { ok: boolean; error: string }) => {
+            if (result && !result.ok) say(result.error, 3000, { force: true, isAI: true });
+          });
+      });
+      return btn;
+    })
+  );
+
   dropFeedCardEl.classList.remove('hidden');
   openChatBar(`请处理我投喂的文件：`);
 });
@@ -405,17 +470,10 @@ dropCancelBtn.addEventListener('click', () => {
   dropFeedCardEl.classList.add('hidden');
 });
 
-document.querySelectorAll('.drop-quick-btns button').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const prompt = (btn as HTMLElement).dataset.action || '请分析这些文件';
-    const attachments = [...state.droppedFiles];
-    state.droppedFiles = [];
-    dropFeedCardEl.classList.add('hidden');
-    closeChatBar();
-    void window.pilotAPI?.sendAgentPrompt({ prompt, attachments, mode: 'auto' }).then((result: { ok: boolean; error: string }) => {
-      if (!result.ok) say(result.error, 3000, { force: true, isAI: true });
-    });
-  });
+ambientCapsuleCloseBtn.addEventListener('click', () => {
+  ambientSelectedFiles = [];
+  ambientBrowserInfo = null;
+  ambientCapsuleEl.classList.add('hidden');
 });
 
 // --- Quick Task / Chat Capsule ---
@@ -428,11 +486,35 @@ function openChatBar(prefill = ''): void {
   window.pilotAPI?.setPetHitTestable(true);
   window.pilotAPI?.setPetFocusNeeded(true);
   setTimeout(() => chatInputEl.focus(), 40);
+
+  if (state.droppedFiles.length === 0) {
+    void window.pilotAPI?.getAmbientContext?.().then((snap: any) => {
+      if (!state.chatOpen || !snap) return;
+      if (Array.isArray(snap.selectedFiles) && snap.selectedFiles.length > 0) {
+        ambientSelectedFiles = snap.selectedFiles;
+        ambientBrowserInfo = null;
+        const firstName = snap.selectedFiles[0].split(/[\\/]/).pop() || '文件';
+        ambientCapsuleTextEl.textContent =
+          snap.selectedFiles.length === 1
+            ? `📎 Finder 已选: ${firstName}`
+            : `📎 Finder 已选 ${snap.selectedFiles.length} 个文件`;
+        ambientCapsuleEl.classList.remove('hidden');
+      } else if (snap.activeBrowser?.url) {
+        ambientSelectedFiles = [];
+        ambientBrowserInfo = snap.activeBrowser;
+        ambientCapsuleTextEl.textContent = `🌐 ${snap.activeBrowser.browser}: ${(snap.activeBrowser.title || snap.activeBrowser.url).slice(0, 22)}`;
+        ambientCapsuleEl.classList.remove('hidden');
+      }
+    }).catch(() => {});
+  }
 }
 
 function closeChatBar(): void {
   if (!state.chatOpen) return;
   state.chatOpen = false;
+  ambientSelectedFiles = [];
+  ambientBrowserInfo = null;
+  ambientCapsuleEl.classList.add('hidden');
   renderPetImagePreviews();
   chatInputEl.blur();
   chatBarEl.classList.add('hidden');
@@ -441,12 +523,25 @@ function closeChatBar(): void {
 
 async function submitTaskFromPet(): Promise<void> {
   if (petPasting) return;
-  const attachments = [...state.droppedFiles, ...petImages.map((image) => image.path)];
-  const prompt = chatInputEl.value.trim() || (attachments.length ? '请分析这些附件。' : '');
+  const attachments = [
+    ...state.droppedFiles,
+    ...ambientSelectedFiles,
+    ...petImages.map((image) => image.path)
+  ];
+  let prompt = chatInputEl.value.trim() || (attachments.length ? '请分析这些附件。' : '');
   if (!prompt) return;
+  if (
+    ambientBrowserInfo?.url &&
+    /(?:当前|这个|这篇|该)(?:网页|页面|文章|网站|链接)|总结|翻译/.test(prompt) &&
+    !prompt.includes('http')
+  ) {
+    prompt = `[当前浏览页面：${ambientBrowserInfo.title} (${ambientBrowserInfo.url})]\n${prompt}`;
+  }
   const result = await window.pilotAPI?.sendAgentPrompt({
     sessionId: state.activeSessionId || undefined,
-    prompt, attachments, mode: 'auto'
+    prompt,
+    attachments,
+    mode: 'auto'
   });
   if (result && !result.ok) {
     say(result.error, 3000, { force: true, isAI: true });
@@ -455,6 +550,9 @@ async function submitTaskFromPet(): Promise<void> {
   chatInputEl.value = '';
   petImages.length = 0;
   state.droppedFiles = [];
+  ambientSelectedFiles = [];
+  ambientBrowserInfo = null;
+  ambientCapsuleEl.classList.add('hidden');
   dropFeedCardEl.classList.add('hidden');
   closeChatBar();
   impulseSquash(1.14, 0.88);

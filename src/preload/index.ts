@@ -89,6 +89,7 @@ const pilotAPI = {
 
   // Offline Voice ASR & Global Selection Companion
   transcribeAudio: (wavBase64: string) => ipcRenderer.invoke('pilot:transcribe-audio', wavBase64),
+  getAmbientContext: () => ipcRenderer.invoke('pilot:get-ambient-context'),
   listDisplays: () => ipcRenderer.invoke('pilot:list-displays'),
   runSelectionAction: (kind: string) => ipcRenderer.send('pilot:selection-action', kind),
   hideSelectionToolbar: () => ipcRenderer.send('pilot:selection-hide'),

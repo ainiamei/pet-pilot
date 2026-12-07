@@ -1376,13 +1376,58 @@ func handleCommand(_ cArgs: [String]) -> String {
         }
         return "{\"ok\":false,\"error\":\"window_text_unavailable\"}"
 
+    case "clipboard-write-files":
+        guard cArgs.count == 2,
+              let data = cArgs[1].data(using: .utf8),
+              let paths = try? JSONDecoder().decode([String].self, from: data),
+              !paths.isEmpty else {
+            return "{\"ok\":false,\"error\":\"invalid_file_paths\"}"
+        }
+        let urls = paths.compactMap { p -> NSURL? in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: p, isDirectory: &isDir) ? NSURL(fileURLWithPath: p) : nil
+        }
+        guard !urls.isEmpty else {
+            return "{\"ok\":false,\"error\":\"files_not_found\"}"
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let wrote = pb.writeObjects(urls)
+        return jsonString(["ok": wrote, "count": urls.count])
+
     case "window-input":
         guard AXIsProcessTrusted(), cArgs.count >= 5, let number = CGWindowID(cArgs[2]),
               let target = visibleWindow(), target.window.id == cArgs[1] else {
             return "{\"ok\":false,\"error\":\"window_changed\"}"
         }
-        if cArgs[3] == "key", target.number == number, ["cmd+f", "cmd+v", "cmd+a", "escape"].contains(cArgs[4]) {
-            return jsonString(["ok": pressKeyCombo(cArgs[4]).ok])
+        if cArgs[3] == "key", target.number == number,
+           ["cmd+f", "cmd+v", "cmd+a", "escape", "enter", "return", "cmd+enter"].contains(cArgs[4]) {
+            let combo = cArgs[4] == "return" ? "enter" : cArgs[4]
+            return jsonString(["ok": pressKeyCombo(combo).ok])
+        }
+        if cArgs[3] == "verified-enter", target.number == number, cArgs.count == 5, #available(macOS 14.0, *) {
+            struct Anchor: Decodable { let text: String; let x: Int; let y: Int }
+            guard let anchors = try? JSONDecoder().decode([Anchor].self, from: Data(cArgs[4].utf8)),
+                  (1...4).contains(anchors.count) else {
+                return "{\"ok\":false,\"error\":\"missing_window_evidence\"}"
+            }
+            let observation = readWindowText(application: cArgs[1])
+            func normalize(_ text: String) -> String {
+                return text.precomposedStringWithCompatibilityMapping.lowercased()
+                    .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            }
+            guard observation["windowId"] as? CGWindowID == number,
+                  observation["searchFocused"] as? Bool != true,
+                  let blocks = observation["blocks"] as? [[String: Any]],
+                  anchors.allSatisfy({ anchor in blocks.contains { block in
+                      guard let text = block["text"] as? String, let x = block["x"] as? Int, let y = block["y"] as? Int,
+                            let confidence = block["confidence"] as? Double, confidence >= 0.72 else { return false }
+                      return normalize(text) == normalize(anchor.text) && abs(x - anchor.x) <= 10 && abs(y - anchor.y) <= 10
+                  } }),
+                  visibleWindow()?.number == number else {
+                return "{\"ok\":false,\"error\":\"window_evidence_changed\"}"
+            }
+            return jsonString(["ok": pressKeyCombo("enter").ok])
         }
         if cArgs[3] == "click", cArgs.count == 6, let x = Double(cArgs[4]), let y = Double(cArgs[5]),
            x.isFinite, y.isFinite, let hit = visibleWindow(at: CGPoint(x: x, y: y), includeFloating: true),

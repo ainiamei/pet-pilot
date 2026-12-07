@@ -6,7 +6,9 @@ const rules = [
   { source: '邮件', match: /收件箱|邮箱|邮件|\b(?:inbox|mailbox|email)\b/iu, tools: ['personal_mail'] },
   { source: '日历或备忘录', match: /日历|备忘录|提醒事项|(?:我的|今天|明天|本周|下周)(?:有.{0,10})?(?:日程|会议|安排)|\b(?:my calendar|my schedule|calendar events|my reminders|my notes)\b/iu, tools: ['personal_agenda'] },
   { source: '公开网页', match: /联网(?:查|搜|检索)|网上(?:查|搜)|(?:搜索|检索)(?:公开|网上|互联网)|(?:最新|实时)(?:的)?(?:新闻|价格|股价|公告)|\b(?:search the web|search online|look up online|latest news)\b/iu, tools: ['web_search_and_read', 'browser_control'] },
-  { source: '指定网页', match: /https?:\/\/[^\s]+|(?:当前|这个|该)(?:网页|页面|标签页)|\b(?:this page|current tab)\b/iu, tools: ['browser_control', 'web_search_and_read'] },
+  { source: '指定网页', match: /https?:\/\/[^\s]+|(?:当前|这个|该)(?:网页|页面|标签页)|\b(?:this page|current tab)\b/iu, tools: ['browser_control', 'read_active_context', 'web_search_and_read'] },
+  { source: '即时通讯', match: /微信|飞书|钉钉|\b(?:wechat|lark|feishu|dingtalk)\b/iu, tools: ['im_messenger', 'run_app_skill'] },
+  { source: '本机环境与快捷工具', match: /Finder|资源管理器|选中的文件|音量|静音|深色模式|浅色模式|内存占|CPU占|进程|压缩.*图|打包.*zip/iu, tools: ['read_active_context', 'system_quick_tools'] },
   { source: '项目代码', match: /(?:当前|这个|本)(?:项目|仓库|代码库)|(?:调用链|定义位置|引用位置)|\b(?:this repo|this codebase|call hierarchy)\b/iu, tools: ['code_symbols', 'grep_search', 'read_file', 'find_files'] },
   { source: '本地文件', match: /附件|工作区|本地文件|文件夹|\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|txt|md|json)(?=$|[^\p{L}\p{N}_/])|\b(?:attachment|workspace file|local file|directory)\b/iu, tools: ['read_file', 'office_file', 'table_aggregate', 'find_files', 'grep_search'] },
 ] as const;
@@ -57,6 +59,7 @@ function isReadResult(call: ToolCallEntry): boolean {
     case 'browser_control': return ['snapshot', 'read_text', 'wait_for_text', 'wait_for'].includes(String(action));
     case 'personal_mail': return action === 'list_unread' || action === 'read_thread';
     case 'personal_agenda': return action === 'list' || action === 'read_note';
+    case 'im_messenger': return action === 'read_recent';
     case 'office_file': return action === 'inspect' || action === 'audit';
     default: return true;
   }

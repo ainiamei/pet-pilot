@@ -70,11 +70,17 @@
           <span id="drop-summary">🍽️ 吃下 1 个文件！想怎么处理？</span>
           <button id="drop-cancel-btn" type="button">✕</button>
         </div>
-        <div class="drop-quick-btns">
+        <div id="drop-quick-btns" class="drop-quick-btns">
           <button type="button" data-action="请帮我阅读并总结这些文件的核心要点">📊 提取总结</button>
           <button type="button" data-action="请检查这些文件的内容并给出优化或处理建议">🔍 审查分析</button>
           <button type="button" data-action="请根据文件内容帮我整理归类或生成报告">📂 整理报告</button>
         </div>
+      </div>
+
+      <!-- Ambient Context Capsule (Finder Selected Files / Active Browser Tab) -->
+      <div id="ambient-capsule" class="interactive-hud hidden" style="display:flex;align-items:center;gap:6px;background:rgba(15,23,42,0.88);border:1px solid rgba(56,189,248,0.45);border-radius:999px;padding:3px 10px;font-size:11px;color:#e0f2fe;max-width:258px;">
+        <span id="ambient-capsule-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">📎 已关联文件</span>
+        <button id="ambient-capsule-close" type="button" style="background:none;border:none;color:#94a3b8;cursor:pointer;font-size:11px;padding:0 2px;">✕</button>
       </div>
 
       <!-- Speech Bubble -->

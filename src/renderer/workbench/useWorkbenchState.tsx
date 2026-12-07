@@ -105,6 +105,26 @@ function describeToolCall(tc: ToolCallEntry): { badge: string; summary: string }
         badge: '🐝 并行子智能体集群',
         summary: `并发派生 ${Array.isArray(a.tasks) ? a.tasks.length : 0} 个子智能体协同工作`
       };
+    case 'wechat_send':
+      return {
+        badge: '💬 微信核验发信',
+        summary: `收件人: ${String(a.recipient || '')} · ${String(a.text || '').slice(0, 32)}`
+      };
+    case 'im_messenger':
+      return {
+        badge: '💬 即时通讯助手',
+        summary: `${String(a.app || 'wechat')} · ${String(a.action || '')} ${String(a.recipient || '')}`.trim()
+      };
+    case 'read_active_context':
+      return {
+        badge: '🧭 本机环境感知',
+        summary: '读取当前真实浏览器标签页与 Finder 选中文件'
+      };
+    case 'system_quick_tools':
+      return {
+        badge: '🧰 系统与文件百宝箱',
+        summary: String(a.action || '')
+      };
     default:
       if (tc.name.startsWith('mcp__')) {
         return {

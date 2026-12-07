@@ -39,9 +39,12 @@ import { desktopAuthGate, TakeoverRequired } from '../takeoverDetector';
 import { newSubmissionReceipts, type EvidenceTarget } from '../browserEvidenceReview';
 import { verifyDesktopCheck } from '../taskChecks';
 import { PersonalAgendaConnector } from '../../connectors/personalAgenda';
+import { captureAmbientContext } from '../../connectors/ambientContext';
 import { MailConnector } from '../../connectors/mailConnector';
 import { WinAgendaConnector } from '../../connectors/winAgenda';
 import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
+import { executeImMessengerTool, type ImMessengerArgs } from '../imMessengerTool';
+import { executeSystemQuickTool, type SystemQuickToolArgs } from './systemQuickTools';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -88,6 +91,7 @@ export interface ToolExecutionContext {
   authorizeVisualAction?: (details: Record<string, unknown>) => Promise<string | undefined>;
   desktopState?: DesktopActionState;
   authorizeDesktopPress?: (selector: string) => Promise<string | undefined>;
+  authorizeImSend?: (summary: string) => Promise<boolean>;
   workspaceTools: StatefulWorkspaceTools;
   modelRouter: ModelRouter;
   knowledgeBase?: LocalKnowledgeBase;
@@ -228,6 +232,74 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             description: 'Excel 每项提供 sheet、cell、value，可选 expected 核对原值。Word 或 PPT 每项提供 paragraph、from、to，PPT 还需 slide。修改前用 inspect 取得实际编号。' }
         },
         required: ['action', 'path']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'im_messenger',
+      description:
+        '在桌面版微信（WeChat 3.8/4.0）、飞书（Lark/Feishu）或钉钉（DingTalk）中向指定联系人或群聊发送文本消息、发送本地文件，或读取最近可见聊天消息用于总结。支持任意长度文本与多步串联调用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['send_text', 'send_file', 'read_recent'] },
+          app: { type: 'string', enum: ['wechat', 'lark', 'dingtalk'], description: '目标应用，默认 wechat' },
+          recipient: { type: 'string', description: '联系人备注名、微信名或群聊名称（如 张三、文件传输助手、研发群）' },
+          text: { type: 'string', description: '要发送的消息正文，或发文件时的附言' },
+          filePath: { type: 'string', description: 'send_file 时要发送的本地文件绝对或相对路径' }
+        },
+        required: ['action', 'app']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_active_context',
+      description:
+        '免调试端口零配置读取用户当前本机环境上下文：① 用户真实浏览器（Safari / Chrome / Arc / Edge）当前激活标签页的标题、URL 与页面正文；② Finder / 资源管理器中当前高亮选中的本地文件路径列表；③ 前台焦点应用与选中文本。当用户说“当前这个网页”、“选中的这几个文件”时优先调用！',
+      parameters: {
+        type: 'object',
+        properties: {
+          includePageText: { type: 'boolean', description: '是否一并抓取当前真实浏览器标签页的正文内容，默认 true' },
+          anyRunningBrowser: { type: 'boolean', description: '若前台不是浏览器，是否自动查找后台已打开的真实浏览器活动标签页，默认 true' }
+        }
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'system_quick_tools',
+      description:
+        '零延迟原生本机实用百宝箱：查询 CPU/内存及占用前 8 进程（system_health）、调节音量或静音（set_volume）、切换系统深色/浅色模式（set_dark_mode）、压缩或转换图片格式至指定 KB（compress_convert_image）、保存剪贴板截图（save_clipboard_image）、将多个文件或目录打包为 ZIP（zip_files）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: [
+              'system_health',
+              'set_volume',
+              'set_dark_mode',
+              'compress_convert_image',
+              'zip_files',
+              'save_clipboard_image'
+            ]
+          },
+          volume: { type: 'number', description: '0 到 100 的音量百分比' },
+          muted: { type: 'boolean', description: '是否静音' },
+          darkMode: { type: 'string', enum: ['dark', 'light', 'toggle'] },
+          inputPath: { type: 'string', description: '单文件输入路径' },
+          inputPaths: { type: 'array', items: { type: 'string' }, description: '多文件打包时的路径数组' },
+          outputPath: { type: 'string', description: '可选输出路径' },
+          format: { type: 'string', enum: ['jpg', 'png'] },
+          maxWidth: { type: 'number', description: '图片最大宽度像素' },
+          maxSizeKb: { type: 'number', description: '压缩图片的目标最大 KB 数（如 200）' }
+        },
+        required: ['action']
       }
     }
   },
@@ -1001,6 +1073,66 @@ export async function executeBuiltinTool(
       const days = Math.min(365, Math.max(1, Number(args.days) || 30));
       const data = summarizeExecution(ctx.store.getSessions(), Date.now() - days * 86400000);
       return { text: JSON.stringify({ days, ...data }), data };
+    }
+
+    case 'im_messenger': {
+      const imRes = await executeImMessengerTool(
+        {
+          action: (args.action as ImMessengerArgs['action']) || 'send_text',
+          app: (args.app as ImMessengerArgs['app']) || 'wechat',
+          recipient: typeof args.recipient === 'string' ? args.recipient : undefined,
+          text: typeof args.text === 'string' ? args.text : undefined,
+          filePath: typeof args.filePath === 'string' ? args.filePath : undefined
+        },
+        {
+          osDriver: ctx.osDriver,
+          workspaceDir: ctx.currentCwd || ctx.workspaceDir,
+          signal: ctx.signal,
+          approveSend: ctx.authorizeImSend
+        }
+      );
+      return {
+        outcome: imRes.ok ? 'ok' : 'blocked',
+        text: imRes.text
+      };
+    }
+
+    case 'read_active_context': {
+      const snap = await captureAmbientContext(ctx.osDriver, {
+        alwaysCheckFinder: true,
+        anyRunningBrowser: args.anyRunningBrowser !== false,
+        includePageText: args.includePageText !== false
+      });
+      const parts: string[] = ['🧭 本机实时上下文快照：'];
+      if (snap.frontmostApp) {
+        parts.push(`- 前台应用: ${snap.frontmostApp}${snap.windowTitle ? ` · ${snap.windowTitle}` : ''}`);
+      }
+      if (snap.selectedFiles.length > 0) {
+        parts.push(`- Finder/资源管理器已选中文件 (${snap.selectedFiles.length} 项):\n  ${snap.selectedFiles.join('\n  ')}`);
+      } else {
+        parts.push('- Finder/资源管理器已选中文件: (当前无选中项)');
+      }
+      if (snap.activeBrowser) {
+        parts.push(
+          `- 当前真实浏览器活动标签页 [${snap.activeBrowser.browser}]:\n  标题: ${snap.activeBrowser.title}\n  URL: ${snap.activeBrowser.url}${snap.activeBrowser.pageExcerpt ? `\n  正文摘录:\n${snap.activeBrowser.pageExcerpt}` : ''}`
+        );
+      }
+      if (snap.selectedText) {
+        parts.push(`- 当前高亮选中文本:\n${snap.selectedText}`);
+      }
+      return { text: parts.join('\n'), data: snap };
+    }
+
+    case 'system_quick_tools': {
+      const sysRes = await executeSystemQuickTool(
+        args as unknown as SystemQuickToolArgs,
+        ctx.currentCwd || ctx.workspaceDir
+      );
+      return {
+        outcome: sysRes.ok ? 'ok' : 'blocked',
+        text: sysRes.text,
+        data: sysRes.outputPath ? { outputPath: sysRes.outputPath } : undefined
+      };
     }
 
     case 'update_plan': {

@@ -20,6 +20,7 @@ import * as path from 'path';
 import { writeFile } from 'node:fs/promises';
 import { AgentSession, AppSettings, BROWSER_PROFILES, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem, MorningBriefSettings, RemoteChannelUpdate, type AppSkillDefinition, type PersonalEventRule } from '../shared/types';
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
+import { captureAmbientContext } from './connectors/ambientContext';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, morningBriefActions, PersonalAgendaConnector } from './connectors/personalAgenda';
 import { MailConnector, normalizeMailSettings } from './connectors/mailConnector';
 import { normalizeResearchQueries, planDeepResearch } from './research/deepResearch';
@@ -1815,6 +1816,16 @@ function registerIPC(): void {
   // Offline / Local Voice ASR IPC
   ipcMain.handle('pilot:transcribe-audio', async (_e, wavBase64: string) => {
     return await voiceEngine.transcribeWavBase64(wavBase64, store.getSettings().ai);
+  });
+
+  // Zero-config Ambient Desktop Context (Finder/Explorer selected files + active Safari/Chrome/Arc/Edge tab)
+  ipcMain.handle('pilot:get-ambient-context', async () => {
+    return await captureAmbientContext(osDriver, {
+      alwaysCheckFinder: true,
+      anyRunningBrowser: false,
+      includePageText: false,
+      timeoutMs: 1100
+    });
   });
 
   // P2-A: Parallel Task Board + Git Worktree Hunk Review & Commit IPC

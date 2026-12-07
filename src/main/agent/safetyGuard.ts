@@ -82,6 +82,15 @@ export async function evaluateToolSafety(
       detail: `收件人 ${String(args.recipient)}\n消息 ${String(args.text)}` };
   }
 
+  if (toolName === 'im_messenger' && args.action === 'send_file') {
+    return {
+      requiresApproval: true,
+      riskLevel: 'medium',
+      title: '确认发送即时通讯文件',
+      detail: `应用: ${String(args.app || 'wechat')} · 收件人: ${String(args.recipient || '')}\n文件: ${String(args.filePath || '')}`
+    };
+  }
+
   if (toolName === 'run_shell') {
     const cmd = String(args.command || '').trim();
     const lower = cmd.toLowerCase();
