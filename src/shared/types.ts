@@ -198,6 +198,7 @@ export interface ChatMessage {
   attachments?: string[];
   attachmentDescription?: string;
   bundledInference?: boolean;
+  routeBadge?: string;
   sourceContext?: string;
   usage?: TokenUsage;
   durationMs?: number;
@@ -429,6 +430,7 @@ export interface ScheduledAutomation {
 
 export interface AIModelConfig {
   modelMode?: 'auto' | 'bundled' | 'configured';
+  localFastMode?: boolean;
   harnessLearningEnabled?: boolean;
   harnessFailureLearningEnabled?: boolean;
   localTextModelPath?: string;

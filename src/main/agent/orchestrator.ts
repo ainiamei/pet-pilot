@@ -886,6 +886,7 @@ export class AgentOrchestrator {
         const call: ToolCallEntry = {
           id: randomUUID(), name: 'wechat_send', args: { ...weChatMessage }, status: 'running'
         };
+        assistantMsg.routeBadge = '⚡ 确定性快车道 · 微信直达';
         assistantMsg.toolCalls!.push(call);
         this.onPresenceChange({ phase: 'computer_use', statusText: '正在核对微信会话…', sessionId: session.id });
         publishReply();
@@ -960,6 +961,7 @@ export class AgentOrchestrator {
           args: fastArgs,
           status: 'running'
         };
+        assistantMsg.routeBadge = '⚡ 确定性快车道';
         assistantMsg.toolCalls!.push(call);
         this.onPresenceChange({
           phase: fastToolName === 'personal_agenda' ? 'coding' : 'computer_use',
@@ -1808,6 +1810,12 @@ ${message.attachmentDescription}` : '';
           abortController.signal, undefined, { interactive, onFirstResponse: markModel,
             deliberate: Boolean(repairTools && !interactive), replyLanguage: replyLanguageCue(original.content, settings.ai.systemPrompt) }
         );
+        if (!assistantMsg.routeBadge) {
+          const localTag = `🟢 本地 ${offlineModelStatus(settings.ai).textModel || 'Qwen3.5-4B'}${settings.ai.localFastMode ? ' · 极速' : ''}`;
+          assistantMsg.routeBadge = isBundledText
+            ? (local4BMicroRoute ? `${localTag} · 微路由(${offeredTools.length}工具)` : localTag)
+            : `☁️ ${settings.ai.mainModel || '云端模型'}`;
+        }
         let streamRes;
         try {
           if (resumeWorkflow) {

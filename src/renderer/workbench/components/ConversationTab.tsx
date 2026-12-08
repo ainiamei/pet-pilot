@@ -222,6 +222,43 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           </div>
         </div>
         <div className="topbar-actions" role="group" aria-label="窗口工具">
+          {desktopAvailable && settings && (
+            <>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ fontSize: 11, padding: '4px 9px', borderRadius: 999 }}
+                title="点击切换推理路由模式（自动兜底 / 仅本地 Qwen3.5-4B / 仅云端）"
+                onClick={async () => {
+                  const order: Array<'auto' | 'bundled' | 'configured'> = ['auto', 'bundled', 'configured'];
+                  const cur = settings.ai.modelMode || 'auto';
+                  const nextMode = order[(order.indexOf(cur) + 1) % order.length];
+                  const updated = await window.pilotAPI.updateSettings({ ai: { ...settings.ai, modelMode: nextMode } });
+                  setSettings(updated);
+                  const labels = { auto: '⚡ 自动模式（云端优先，本地 Qwen3.5-4B 兜底）', bundled: '🟢 仅本地 Qwen3.5-4B 离线模式', configured: '☁️ 仅云端 API 模式' };
+                  flashBanner(`已切换：${labels[nextMode]}`);
+                }}
+              >
+                {settings.ai.modelMode === 'bundled' ? '🟢 本地 Qwen3.5-4B' : settings.ai.modelMode === 'configured' ? '☁️ 仅云端' : '⚡ 自动/本地兜底'}
+              </button>
+              {settings.ai.modelMode !== 'configured' && (
+                <button
+                  type="button"
+                  className={settings.ai.localFastMode ? 'btn btn-primary' : 'btn btn-ghost'}
+                  style={{ fontSize: 11, padding: '4px 9px', borderRadius: 999 }}
+                  title="开启后关闭本地 4B 冗长思考链，首字响应提速约 3 倍"
+                  onClick={async () => {
+                    const nextFast = !settings.ai.localFastMode;
+                    const updated = await window.pilotAPI.updateSettings({ ai: { ...settings.ai, localFastMode: nextFast } });
+                    setSettings(updated);
+                    flashBanner(nextFast ? '已开启本地 4B 极速免思考模式' : '已恢复本地 4B 深度思考模式');
+                  }}
+                >
+                  {settings.ai.localFastMode ? '⚡ 极速:开' : '🧠 深度思考'}
+                </button>
+              )}
+            </>
+          )}
           {settings?.pet.ghostMode && (
             <ToolbarButton icon="pointer" label="恢复宠物点击" onClick={async () => {
               const next = await window.pilotAPI.updateSettings({ pet: { ...settings.pet, ghostMode: false } });
@@ -338,6 +375,12 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
             {() => msg.role === 'user' ? <ChatPrompt {...msg} /> : (
               <div className="msg-assistant">
+                {(msg.routeBadge || msg.bundledInference) && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, opacity: 0.72, marginBottom: 4 }}>
+                    <span className="tier-tag">{msg.routeBadge || (msg.bundledInference ? '🟢 本地 Qwen3.5-4B' : '')}</span>
+                    {msg.durationMs ? <span>{(msg.durationMs / 1000).toFixed(1)}s</span> : null}
+                  </div>
+                )}
                 {msg.runStatus === 'running' && (
                   <ResponseStatus text={runStatusText} waiting={!approval} />
                 )}
@@ -441,6 +484,16 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                     <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1])}>
                       恢复指令到输入框
                     </button>
+                    {desktopAvailable && settings && settings.ai.modelMode !== 'bundled' && (
+                      <button type="button" className="link-btn" onClick={async () => {
+                        const updated = await window.pilotAPI.updateSettings({ ai: { ...settings.ai, modelMode: 'bundled' } });
+                        setSettings(updated);
+                        flashBanner('已切换至本地 Qwen3.5-4B，正在重试…');
+                        void handleSend(currentSession.messages[index - 1].content);
+                      }}>
+                        🟢 切本地 Qwen3.5-4B 重试
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

@@ -224,7 +224,7 @@ export class ModelRouter {
         messages: bundled ? cleanMessages : normalizedMessages
       };
       if (bundled) bodyObj.chat_template_kwargs = {
-        enable_thinking: options?.deliberate === true || (tools.length === 0 && options?.fastReply !== true)
+        enable_thinking: !cfg.localFastMode && (options?.deliberate === true || (tools.length === 0 && options?.fastReply !== true))
       };
       if (bundled && options?.deliberate) bodyObj.max_tokens = 2048;
       if (bundled && options?.fastReply) bodyObj.max_tokens = 384;
