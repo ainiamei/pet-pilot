@@ -6,6 +6,33 @@ import type { OcrTextBlock, OSDriver, WindowText } from '../drivers/osDriver';
 const bundle = 'com.tencent.xinWeChat';
 const normalize = (value: string) => value.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
 const messageText = (value: string) => normalize(value).replace(/\s+/g, '');
+const looseMessageText = (value: string) => messageText(value).replace(/[\p{P}\p{S}]+/gu, '');
+
+const TOOLBAR_PLACEHOLDER_TEXTS = new Set([
+  '发送',
+  '发送(s)',
+  'send',
+  '按enter发送',
+  '输入消息',
+  '请输入消息'
+]);
+
+/**
+ * Filter out macOS WeChat 4.x input-box toolbar icon artifacts misread by Apple Vision OCR
+ * (e.g. smiley/folder/scissors/clock/call icons OCR'd as "⑦", "☺", "○", "0", "Q", "✂", etc.)
+ * so an empty WeChat input box is NEVER misclassified as having an unsent user draft!
+ */
+function isOcrToolbarOrIconNoise(block: OcrTextBlock): boolean {
+  const raw = block.text.trim();
+  if (!raw) return true;
+  const normText = normalize(raw);
+  if (TOOLBAR_PLACEHOLDER_TEXTS.has(normText)) return true;
+  // Pure symbols, punctuation, circled numbers (①-⑳ = \p{No}), or emojis
+  if (/^[\p{S}\p{P}\p{No}\s]+$/u.test(raw)) return true;
+  // Isolated single non-CJK character at low/medium confidence (e.g. icon misread as "O", "C", "Q", "v", "0")
+  if ([...raw].length === 1 && !/[\p{Script=Han}]/u.test(raw) && block.confidence < 0.88) return true;
+  return false;
+}
 
 export interface WeChatMessage {
   recipient: string;
@@ -249,7 +276,8 @@ function conversation(frame: WindowText, recipient: string) {
         block.x < frame.x + frame.width - 18 &&
         block.y >= editorTop &&
         block.y < send.y - 14 &&
-        block.confidence >= 0.5
+        block.confidence >= 0.5 &&
+        !isOcrToolbarOrIconNoise(block)
     );
     return {
       heading,
@@ -260,10 +288,11 @@ function conversation(frame: WindowText, recipient: string) {
     };
   }
 
-  // Standard macOS WeChat 3.8 / 4.0 layout without a visible "发送" button (press Return to send!)
+  // Standard macOS WeChat 3.8 / 4.2 layout without a visible "发送" button (press Return to send!)
+  // Keep editorTop strictly below the toolbar icon strip (-104px from bottom) and filter icon OCR artifacts like "⑦".
   if (frame.width < 480 || frame.height < 340 || frame.x + frame.width - left < 180) return;
   const editorBottom = frame.y + frame.height - 14;
-  const editorTop = frame.y + frame.height - 132;
+  const editorTop = frame.y + frame.height - 104;
   const drafts = frame.blocks.filter(
     (block) =>
       block.x >= left - 6 &&
@@ -271,13 +300,13 @@ function conversation(frame: WindowText, recipient: string) {
       block.y >= editorTop &&
       block.y < editorBottom &&
       block.confidence >= 0.5 &&
-      !atText(block, '发送')
+      !isOcrToolbarOrIconNoise(block)
   );
   return {
     heading,
     send: undefined,
     drafts,
-    editor: { x: Math.round(left + 28), y: Math.round(frame.y + frame.height - 62) },
+    editor: { x: Math.round(left + 28), y: Math.round(frame.y + frame.height - 56) },
     editorTop
   };
 }
@@ -288,15 +317,19 @@ function outgoingCount(
   text: string
 ) {
   const targetNorm = messageText(text);
+  const targetLoose = looseMessageText(text);
   const prefixNorm = targetNorm.slice(0, 18);
   return frame.blocks.filter((block) => {
-    if (block.confidence < 0.78) return false;
+    if (block.confidence < 0.72) return false;
     const bNorm = messageText(block.text);
+    const bLoose = looseMessageText(block.text);
     const matched =
-      bNorm === targetNorm || (targetNorm.length > 20 && prefixNorm.length >= 8 && bNorm.includes(prefixNorm));
+      bNorm === targetNorm ||
+      (targetLoose.length >= 2 && bLoose === targetLoose) ||
+      (targetNorm.length > 20 && prefixNorm.length >= 8 && bNorm.includes(prefixNorm));
     return (
       matched &&
-      block.x + block.w / 2 > frame.x + frame.width * 0.62 &&
+      block.x + block.w / 2 > frame.x + frame.width * 0.54 &&
       block.y < view.editorTop &&
       block.y > frame.y + 72
     );
@@ -602,12 +635,15 @@ export async function sendWeChatMessage(
       const view = frame.windowId === first.windowId ? conversation(frame, message.recipient) : undefined;
       if (!view || view.drafts.length === 0) return;
       const combinedDraft = view.drafts.map((d) => d.text).join('');
+      const targetLoose = looseMessageText(message.text);
       const exactSingle =
         view.drafts.length === 1 &&
-        view.drafts[0].confidence >= 0.8 &&
-        messageText(view.drafts[0].text) === messageText(message.text);
+        view.drafts[0].confidence >= 0.72 &&
+        (messageText(view.drafts[0].text) === messageText(message.text) ||
+          (targetLoose.length >= 2 && looseMessageText(view.drafts[0].text) === targetLoose));
       const multiLineMatch =
         messageText(combinedDraft) === messageText(message.text) ||
+        (targetLoose.length >= 2 && looseMessageText(combinedDraft) === targetLoose) ||
         (message.text.length > 24 &&
           messageText(combinedDraft).includes(messageText(message.text).slice(0, 16)));
       return exactSingle || multiLineMatch ? { frame, view } : undefined;

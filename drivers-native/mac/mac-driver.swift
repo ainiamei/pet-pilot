@@ -1451,8 +1451,8 @@ func handleCommand(_ cArgs: [String]) -> String {
                   let blocks = observation["blocks"] as? [[String: Any]],
                   anchors.allSatisfy({ anchor in blocks.contains { block in
                       guard let text = block["text"] as? String, let x = block["x"] as? Int, let y = block["y"] as? Int,
-                            let confidence = block["confidence"] as? Double, confidence >= 0.72 else { return false }
-                      return normalize(text) == normalize(anchor.text) && abs(x - anchor.x) <= 10 && abs(y - anchor.y) <= 10
+                            let confidence = block["confidence"] as? Double, confidence >= 0.5 else { return false }
+                      return normalize(text) == normalize(anchor.text) && abs(x - anchor.x) <= 14 && abs(y - anchor.y) <= 14
                   } }),
                   visibleWindow()?.number == number else {
                 return "{\"ok\":false,\"error\":\"window_evidence_changed\"}"

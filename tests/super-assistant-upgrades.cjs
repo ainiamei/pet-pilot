@@ -359,6 +359,9 @@ async function runAll() {
         searchFocused: false,
         blocks: [
           ...(w42Header ? [block(w42Header, 460, 86)] : []),
+          // Simulate WeChat 4.2.1 input toolbar icons misread by Vision OCR as "⑦" & "☺"
+          block('⑦', 475, 650),
+          block('☺', 505, 665),
           ...(w42Draft ? [block(w42Draft, 490, 695)] : []),
           ...w42Sent.map((m, idx) => block(m, 860, 560 + idx * 24))
         ]
