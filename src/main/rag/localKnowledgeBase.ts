@@ -1,9 +1,11 @@
 import { app } from 'electron';
 import { execFile } from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
 import * as zlib from 'zlib';
+import JSZip from 'jszip';
 import { createHash, randomUUID } from 'node:crypto';
 import { allowBundledFallback, bundledEmbeddingReady, embedLocally, localEmbeddingVersion, useBundledText } from '../models/offlineModels';
 import { providerUnavailable } from '../agent/modelAvailability';
@@ -61,7 +63,7 @@ const TEXT_EXTS = new Set([
   '.xml'
 ]);
 
-const RICH_DOC_EXTS = new Set(['.docx', '.doc', '.rtf', '.pdf']);
+const RICH_DOC_EXTS = new Set(['.docx', '.doc', '.rtf', '.pdf', '.xlsx', '.pptx']);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'out', '.next', 'Library', '__pycache__']);
 const MAX_SOURCE_FILES = 180;
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
@@ -111,6 +113,115 @@ function cosineSimilarity(a: number[], b: number[]): number {
 }
 
 // Pure-Node DOCX ZIP XML extractor (works on Windows/Linux/macOS with zero external packages!)
+async function extractOfficeArchiveText(filePath: string, ext: '.xlsx' | '.pptx'): Promise<string> {
+  try {
+    const zip = await JSZip.loadAsync(await fs.promises.readFile(filePath));
+    const decodeXml = (xml: string) =>
+      xml
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'");
+
+    if (ext === '.pptx') {
+      const slideNames = Object.keys(zip.files)
+        .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+        .sort((a, b) => Number(a.match(/\d+/)?.[0] || 0) - Number(b.match(/\d+/)?.[0] || 0));
+      const slides: string[] = [];
+      for (let i = 0; i < slideNames.length; i++) {
+        const xml = await zip.files[slideNames[i]].async('string');
+        const runs = [...xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)]
+          .map((m) => decodeXml(m[1]).trim())
+          .filter(Boolean);
+        if (runs.length) slides.push(`# Slide ${i + 1}\n${runs.join(' ')}`);
+      }
+      return slides.join('\n\n');
+    }
+
+    // .xlsx: read sharedStrings + worksheets
+    const sharedStrings: string[] = [];
+    const ssEntry = zip.files['xl/sharedStrings.xml'];
+    if (ssEntry) {
+      const ssXml = await ssEntry.async('string');
+      for (const si of ssXml.matchAll(/<si[\s\S]*?<\/si>/g)) {
+        const parts = [...si[0].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map((m) => decodeXml(m[1]));
+        sharedStrings.push(parts.join(''));
+      }
+    }
+    const sheetNames = Object.keys(zip.files)
+      .filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(name))
+      .sort((a, b) => Number(a.match(/\d+/)?.[0] || 0) - Number(b.match(/\d+/)?.[0] || 0));
+    const sections: string[] = [];
+    for (let i = 0; i < sheetNames.length; i++) {
+      const xml = await zip.files[sheetNames[i]].async('string');
+      const rows: string[] = [];
+      for (const rowMatch of xml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)) {
+        const cells: string[] = [];
+        for (const cMatch of rowMatch[1].matchAll(/<c([^>]*)>([\s\S]*?)<\/c>/g)) {
+          const attrs = cMatch[1];
+          const body = cMatch[2];
+          const tMatch = /\bt="([^"]+)"/.exec(attrs)?.[1];
+          if (tMatch === 's') {
+            const idx = Number(/<v>(\d+)<\/v>/.exec(body)?.[1]);
+            if (Number.isInteger(idx) && sharedStrings[idx] !== undefined) cells.push(sharedStrings[idx]);
+          } else if (tMatch === 'inlineStr') {
+            const text = [...body.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map((m) => decodeXml(m[1])).join('');
+            if (text) cells.push(text);
+          } else {
+            const val = /<v>([\s\S]*?)<\/v>/.exec(body)?.[1];
+            if (val !== undefined) cells.push(decodeXml(val));
+          }
+        }
+        if (cells.length) rows.push(cells.join('\t'));
+        if (rows.length >= 400) break;
+      }
+      if (rows.length) sections.push(`# Sheet ${i + 1}\n${rows.join('\n')}`);
+    }
+    return sections.join('\n\n');
+  } catch {
+    return '';
+  }
+}
+
+export interface PersonalPresetFolder {
+  label: string;
+  path: string;
+  icon: string;
+}
+
+export function listPersonalPresetFolders(): PersonalPresetFolder[] {
+  const home = os.homedir();
+  const candidates: PersonalPresetFolder[] = [
+    { label: '桌面 (Desktop)', path: path.join(home, 'Desktop'), icon: '🖥️' },
+    { label: '下载 (Downloads)', path: path.join(home, 'Downloads'), icon: '📥' },
+    { label: '文稿 (Documents)', path: path.join(home, 'Documents'), icon: '📁' }
+  ];
+  const presets = candidates.filter((item) => fs.existsSync(item.path));
+
+  // Auto-detect Obsidian vaults on macOS/Windows!
+  const obsidianCfg =
+    process.platform === 'darwin'
+      ? path.join(home, 'Library', 'Application Support', 'obsidian', 'obsidian.json')
+      : path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'obsidian', 'obsidian.json');
+  try {
+    if (fs.existsSync(obsidianCfg)) {
+      const parsed = JSON.parse(fs.readFileSync(obsidianCfg, 'utf-8'));
+      const vaults = parsed?.vaults && typeof parsed.vaults === 'object' ? Object.values(parsed.vaults) : [];
+      for (const v of vaults as any[]) {
+        if (typeof v?.path === 'string' && fs.existsSync(v.path) && !presets.some((p) => p.path === v.path)) {
+          presets.push({
+            label: `Obsidian · ${path.basename(v.path)}`,
+            path: v.path,
+            icon: '🟣'
+          });
+        }
+      }
+    }
+  } catch {}
+  return presets;
+}
+
 function extractDocxXmlFallback(filePath: string): string {
   try {
     const buf = fs.readFileSync(filePath);
@@ -277,6 +388,11 @@ export class LocalKnowledgeBase {
         if (ext === '.docx') {
           return extractDocxXmlFallback(filePath).slice(0, 120_000);
         }
+      }
+
+      if (ext === '.xlsx' || ext === '.pptx') {
+        const extracted = await extractOfficeArchiveText(filePath, ext);
+        if (extracted) return extracted.slice(0, 120_000);
       }
 
       if (ext === '.pdf') {

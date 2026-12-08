@@ -105,6 +105,8 @@ const pilotAPI = {
   // Local RAG Knowledge Base
   kbPickSource: (kind: 'folder' | 'file') => ipcRenderer.invoke('pilot:kb-pick-source', kind),
   kbAddPath: (targetPath: string) => ipcRenderer.invoke('pilot:kb-add-path', targetPath),
+  kbPresetFolders: (): Promise<Array<{ label: string; path: string; icon: string }>> =>
+    ipcRenderer.invoke('pilot:kb-preset-folders'),
   kbRemoveSource: (sourceId: string) => ipcRenderer.invoke('pilot:kb-remove-source', sourceId),
   kbOpenSource: (chunkId: string): Promise<string> => ipcRenderer.invoke('pilot:kb-open-source', chunkId),
   kbSearch: (query: string) => ipcRenderer.invoke('pilot:kb-search', query),

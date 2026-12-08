@@ -20,7 +20,8 @@ buildSync({
       "export { executeAdaptiveMacImAction, executeNativeDesktopSkill } from './src/main/agent/nativeDesktopSkills';",
       "export { parseDeterministicFastLane, parseChineseRelativeDueIso, routeLocal4BMicroTools } from './src/main/agent/localMicroRouter';",
       "export { hasCrossAppRelayIntent, pickMatchingFileFromContext, resolveDeicticFilePlaceholder } from './src/main/agent/contextRelay';",
-      "export { listRecentDownloads } from './src/main/connectors/ambientContext';"
+      "export { listRecentDownloads } from './src/main/connectors/ambientContext';",
+      "export { LocalKnowledgeBase, listPersonalPresetFolders } from './src/main/rag/localKnowledgeBase';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -56,7 +57,9 @@ const {
   hasCrossAppRelayIntent,
   pickMatchingFileFromContext,
   resolveDeicticFilePlaceholder,
-  listRecentDownloads
+  listRecentDownloads,
+  LocalKnowledgeBase,
+  listPersonalPresetFolders
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -607,6 +610,39 @@ async function runAll() {
     latestPdf
   );
   console.log('PASS 11. Cross-App Context Relay resolves ~/Downloads latest PDF, Finder selections, and active web pages');
+
+  // 12. P1-4: Personal RAG Auto-Watched Folders + Excel (.xlsx) & PowerPoint (.pptx) extraction with sourcePath citation
+  const JSZip = require('jszip');
+  const kbFolder = path.join(scratch, 'PersonalDocs');
+  fs.mkdirSync(kbFolder, { recursive: true });
+  const xlsxZip = new JSZip();
+  xlsxZip.file(
+    'xl/sharedStrings.xml',
+    '<?xml version="1.0"?><sst><si><t>华东大客户报价</t></si><si><t>总价 188000 元</t></si></sst>'
+  );
+  xlsxZip.file(
+    'xl/worksheets/sheet1.xml',
+    '<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row></sheetData></worksheet>'
+  );
+  const quoteXlsx = path.join(kbFolder, '客户报价单.xlsx');
+  fs.writeFileSync(quoteXlsx, await xlsxZip.generateAsync({ type: 'nodebuffer' }));
+
+  const pptxZip = new JSZip();
+  pptxZip.file(
+    'ppt/slides/slide1.xml',
+    '<?xml version="1.0"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:t>2026灵爪超级助手架构方案</a:t></p:sld>'
+  );
+  const deckPptx = path.join(kbFolder, '架构方案.pptx');
+  fs.writeFileSync(deckPptx, await pptxZip.generateAsync({ type: 'nodebuffer' }));
+
+  const kb = new LocalKnowledgeBase();
+  await kb.addAndIndexSource(kbFolder);
+  const xlsxHits = await kb.search('华东大客户报价 188000', 3);
+  assert.ok(xlsxHits.length >= 1 && xlsxHits[0].sourcePath === quoteXlsx, 'Should retrieve Excel quote with exact sourcePath');
+  const pptxHits = await kb.search('灵爪超级助手架构方案', 3);
+  assert.ok(pptxHits.length >= 1 && pptxHits[0].sourcePath === deckPptx, 'Should retrieve PPTX slide with exact sourcePath');
+  assert.ok(Array.isArray(listPersonalPresetFolders()));
+  console.log('PASS 12. LocalKnowledgeBase indexes Excel (.xlsx) & PowerPoint (.pptx) and returns exact sourcePath for IM relay');
 }
 
 app.whenReady().then(async () => {

@@ -65,7 +65,7 @@ import { OSDriver } from './drivers/osDriver';
 import { checkWorkspaceAccess } from './drivers/workspaceAccess';
 import { SoMAnnotator } from './drivers/somAnnotator';
 import { FEATURED_MCP_CATALOG, PluginManager } from './plugins/pluginManager';
-import { LocalKnowledgeBase } from './rag/localKnowledgeBase';
+import { listPersonalPresetFolders, LocalKnowledgeBase } from './rag/localKnowledgeBase';
 import { exportMarkdownDocument, isDocumentFormat, type OfficeDocumentFormat } from './export/documentExporter';
 import { savePastedImage } from './store/imageAttachments';
 import { AppStore } from './store/appStore';
@@ -2069,6 +2069,8 @@ function registerIPC(): void {
   ipcMain.handle('pilot:kb-add-path', async (_e, targetPath: string) => {
     return await knowledgeBase.addAndIndexSource(targetPath, store.getSettings().ai);
   });
+
+  ipcMain.handle('pilot:kb-preset-folders', () => listPersonalPresetFolders());
 
   ipcMain.handle('pilot:kb-remove-source', (_e, sourceId: string) => {
     return knowledgeBase.removeSource(sourceId);

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import type { WorkbenchState } from '../useWorkbenchState';
 
 export default function KnowledgeBaseTab({ model }: { model: WorkbenchState }) {
@@ -5,6 +6,12 @@ export default function KnowledgeBaseTab({ model }: { model: WorkbenchState }) {
     currentSession, flashBanner, handleSend, kbHits, kbQuery, kbStatus, setActiveNav, setKbHits,
     setKbQuery, setKbStatus, settings,
   } = model;
+  const [presetFolders, setPresetFolders] = useState<Array<{ label: string; path: string; icon: string }>>([]);
+  useEffect(() => {
+    window.pilotAPI?.kbPresetFolders?.().then((items: Array<{ label: string; path: string; icon: string }>) => {
+      if (Array.isArray(items)) setPresetFolders(items);
+    }).catch(() => {});
+  }, []);
   if (!settings) return null;
 
   return (
@@ -37,8 +44,8 @@ export default function KnowledgeBaseTab({ model }: { model: WorkbenchState }) {
               {'支持直接挂载整个文件夹（如 '}
               <code>{'~/Documents'}</code>
               {'）或单篇 '}
-              <strong>{'PDF / Word (.docx/.doc/.rtf) / Markdown / TXT / CSV / 代码文件'}</strong>
-              {'；采用中文双字分词 BM25 + 稠密语义向量混合重排，毫秒级跨文档精准引用溯源。'}
+              <strong>{'PDF / Word (.docx/.doc) / Excel (.xlsx) / PPT (.pptx) / Markdown / TXT / CSV / 代码文件'}</strong>
+              {'；已挂载目录开启实时文件变更监听，新增/修改文档静默增量更新向量索引。'}
             </div>
           </div>
           <div
@@ -129,6 +136,37 @@ export default function KnowledgeBaseTab({ model }: { model: WorkbenchState }) {
             {' 段'}
           </span>
         </div>
+        {presetFolders.length > 0 && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 12, padding: '8px 10px', borderRadius: 10, background: 'var(--canvas)', border: '1px solid var(--line)' }}>
+            <span style={{ fontSize: 12, color: 'var(--muted)' }}>⚡ 一键静默监听个人目录：</span>
+            {presetFolders.map((folder) => {
+              const mounted = kbStatus.sources.find((s) => s.path === folder.path);
+              return (
+                <button
+                  key={folder.path}
+                  type="button"
+                  className={mounted ? 'btn btn-primary' : 'btn btn-ghost'}
+                  style={{ fontSize: 12, padding: '4px 10px', borderRadius: 999 }}
+                  disabled={kbStatus.indexing}
+                  onClick={async () => {
+                    if (mounted) {
+                      const st2 = await window.pilotAPI.kbRemoveSource(mounted.id);
+                      if (st2) setKbStatus(st2);
+                      flashBanner(`已停止监听 ${folder.label}`);
+                    } else {
+                      flashBanner(`正在静默索引并开启实时监听：${folder.label}…`);
+                      const st2 = await window.pilotAPI.kbAddPath(folder.path);
+                      if (st2) setKbStatus(st2);
+                      flashBanner(`✅ 已开启实时静默监听：${folder.label}`);
+                    }
+                  }}
+                >
+                  {folder.icon} {folder.label} {mounted ? '✓ 监听中' : '+ 开启'}
+                </button>
+              );
+            })}
+          </div>
+        )}
         <div
           style={{
             display: 'flex',
@@ -341,6 +379,10 @@ export default function KnowledgeBaseTab({ model }: { model: WorkbenchState }) {
                     flashBanner('已钉入灵感画布。');
                   } catch (error) { flashBanner((error as Error).message); }
                 }}>钉入灵感画布</button>
+                <button type="button" className="link-btn" onClick={() => {
+                  setActiveNav('tasks');
+                  void handleSend(`请把知识库命中文件「${h2.sourcePath}」里的核心内容简要整理一下，准备发给微信联系人`);
+                }}>💬 引用并转发</button>
               </div>
             ))}
           </div>

@@ -1495,9 +1495,9 @@ export class AgentOrchestrator {
         const quickHits = await this.knowledgeBase.search(params.prompt, 3, settings.ai);
         const topFiltered = quickHits.filter((h) => h.score >= 0.25);
         ragBlock = [
-          `\n【📚 已挂载本地个人知识库（共 ${kbStatus.totalDocs} 份文档 / ${kbStatus.totalChunks} 个知识片段，可随时调用 \`knowledge_base_search\` 深度检索并标注来源文件名）】：`,
+          `\n【📚 已挂载本地个人知识库（共 ${kbStatus.totalDocs} 份文档 / ${kbStatus.totalChunks} 个知识片段，可随时调用 \`knowledge_base_search\` 深度检索，并可直接引用下方绝对路径通过 im_messenger 发送原文件）】：`,
           ...topFiltered.map(
-            (h) => `- [预检索命中 ${h.fileName} · ${h.heading}]: ${h.snippet.slice(0, 260)}`
+            (h) => `- [预检索命中 ${h.fileName} (${h.sourcePath}) · ${h.heading}]: ${h.snippet.slice(0, 260)}`
           )
         ].join('\n');
       }
