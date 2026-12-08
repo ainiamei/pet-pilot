@@ -21,7 +21,8 @@ buildSync({
       "export { parseDeterministicFastLane, parseChineseRelativeDueIso, routeLocal4BMicroTools } from './src/main/agent/localMicroRouter';",
       "export { hasCrossAppRelayIntent, pickMatchingFileFromContext, resolveDeicticFilePlaceholder } from './src/main/agent/contextRelay';",
       "export { listRecentDownloads } from './src/main/connectors/ambientContext';",
-      "export { LocalKnowledgeBase, listPersonalPresetFolders } from './src/main/rag/localKnowledgeBase';"
+      "export { LocalKnowledgeBase, listPersonalPresetFolders } from './src/main/rag/localKnowledgeBase';",
+      "export { resolveRemoteFileFetch, formatProactiveDigest, buildDownloadProactiveHint } from './src/main/agent/proactiveCopilot';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -59,7 +60,10 @@ const {
   resolveDeicticFilePlaceholder,
   listRecentDownloads,
   LocalKnowledgeBase,
-  listPersonalPresetFolders
+  listPersonalPresetFolders,
+  resolveRemoteFileFetch,
+  formatProactiveDigest,
+  buildDownloadProactiveHint
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -643,6 +647,23 @@ async function runAll() {
   assert.ok(pptxHits.length >= 1 && pptxHits[0].sourcePath === deckPptx, 'Should retrieve PPTX slide with exact sourcePath');
   assert.ok(Array.isArray(listPersonalPresetFolders()));
   console.log('PASS 12. LocalKnowledgeBase indexes Excel (.xlsx) & PowerPoint (.pptx) and returns exact sourcePath for IM relay');
+
+  // 13. P1-5: Proactive Copilot & Remote /fetch file return (blocks .env secrets, returns matched docs & formats digest)
+  fs.writeFileSync(path.join(mockDownloads, '.env'), 'API_KEY=secret123');
+  const blockedEnv = await resolveRemoteFileFetch('.env', { searchDirs: [mockDownloads] });
+  assert.equal(blockedEnv.ok, false);
+  const fetchedPdf = await resolveRemoteFileFetch('报价单', { searchDirs: [mockDownloads] });
+  assert.equal(fetchedPdf.ok, true, fetchedPdf.text);
+  assert.equal(fetchedPdf.file.fileName, '2026报价单.pdf');
+  const dlHint = buildDownloadProactiveHint(recents[0]);
+  assert.ok(dlHint && /2026报价单\.pdf/.test(dlHint.label));
+  const digestText = formatProactiveDigest({
+    todos: [{ id: 't1', title: '给客户发报价', done: false, priority: 'high', createdAt: Date.now() }],
+    recentDownloads: recents
+  });
+  assert.match(digestText, /给客户发报价/);
+  assert.match(digestText, /2026报价单\.pdf/);
+  console.log('PASS 13. Proactive Copilot & Remote /fetch safely return matched local files and build executive digests');
 }
 
 app.whenReady().then(async () => {

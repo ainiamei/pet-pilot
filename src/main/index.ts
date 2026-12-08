@@ -20,7 +20,8 @@ import * as path from 'path';
 import { writeFile } from 'node:fs/promises';
 import { AgentSession, AppSettings, BROWSER_PROFILES, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem, MorningBriefSettings, RemoteChannelUpdate, type AppSkillDefinition, type PersonalEventRule } from '../shared/types';
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
-import { captureAmbientContext } from './connectors/ambientContext';
+import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
+import { buildDownloadProactiveHint, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, morningBriefActions, PersonalAgendaConnector } from './connectors/personalAgenda';
 import { MailConnector, normalizeMailSettings } from './connectors/mailConnector';
 import { normalizeResearchQueries, planDeepResearch } from './research/deepResearch';
@@ -2535,6 +2536,28 @@ function startAutomationDaemon(): void {
     } catch {}
   }, 3000);
 
+  // Proactive Downloads Watcher: gently offers 1-click summary or WeChat relay when a new PDF/Office file lands in ~/Downloads
+  let lastSeenDownloadKey = listRecentDownloads(undefined, 1)[0]?.filePath || '';
+  setInterval(() => {
+    try {
+      const curSettings = store.getSettings();
+      if (
+        curSettings.pet.proactiveHintsEnabled === false ||
+        curSettings.pet.ghostMode ||
+        orchestrator.isBusy() ||
+        demoRecorder.isBusy()
+      ) return;
+      const latest = listRecentDownloads(undefined, 1, 5 * 60 * 1000)[0];
+      if (latest && latest.filePath !== lastSeenDownloadKey) {
+        lastSeenDownloadKey = latest.filePath;
+        const hint = buildDownloadProactiveHint(latest);
+        if (hint) {
+          petWindow?.webContents.send('pet:command', { type: 'proactiveHint', ...hint });
+        }
+      }
+    } catch {}
+  }, 8000);
+
   setInterval(() => {
     const settings = store.getSettings();
     const list = settings.automations || [];
@@ -2786,6 +2809,22 @@ app.whenReady().then(() => {
         const image = checkpoint?.browserTabId && owner.profile && checkpoint.browserProfile === owner.profile
           ? await browserEngine.captureRemotePage(checkpoint.browserTabId, owner.profile) : undefined;
         return image ? { image } : '当前任务没有可回传的受控网页画面。';
+      }
+      if (command === 'fetch') {
+        const fetched = await resolveRemoteFileFetch(goal, { knowledgeBase });
+        return fetched.ok && fetched.file
+          ? { text: fetched.text, file: { fileName: fetched.file.fileName, data: fetched.file.data } }
+          : fetched.text;
+      }
+      if (command === 'digest') {
+        const agenda = await personalAgenda
+          .list({ calendar: true, reminders: true, notes: false, ask: false })
+          .catch(() => ({ errors: [] }));
+        return formatProactiveDigest({
+          agenda,
+          todos: store.getSettings().todos || [],
+          recentDownloads: listRecentDownloads(undefined, 4)
+        });
       }
       if (command === 'parallel') {
         if (!goal) return '用 /parallel 后跟代码任务目标。';

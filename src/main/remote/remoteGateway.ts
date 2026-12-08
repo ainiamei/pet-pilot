@@ -6,8 +6,8 @@ import type { RemoteTaskOwner } from '../agent/durableTasks';
 import { scrubOutbound } from './scrubOutbound';
 
 export const REMOTE_AUDIO_LIMIT = 6_000_000;
-export type RemoteCommand = 'status' | 'continue' | 'list' | 'stop' | 'screen' | 'parallel';
-type RemoteCommandResult = string | { text?: string; image?: Buffer };
+export type RemoteCommand = 'status' | 'continue' | 'list' | 'stop' | 'screen' | 'parallel' | 'fetch' | 'digest';
+type RemoteCommandResult = string | { text?: string; image?: Buffer; file?: { fileName: string; data: Buffer } };
 
 export interface IncomingRemote {
   id: string;
@@ -34,7 +34,7 @@ export interface RemoteConnection {
 type Queued = { stage: RemoteConnection; text: string; research: boolean; at: number };
 type Pending = { approval: ApprovalRequest; job: Queued; expires: ReturnType<typeof setTimeout> };
 
-const ALLOWED_OUTPUTS = /\.(pdf|pptx|docx|xlsx|csv|md|txt)$/i;
+const ALLOWED_OUTPUTS = /\.(pdf|pptx|docx|xlsx|csv|md|txt|zip|png|jpe?g)$/i;
 
 export class RemoteGateway {
   private connections = new Map<RemoteProvider, RemoteConnection>();
@@ -113,13 +113,19 @@ export class RemoteGateway {
     if (!prompt || prompt.length > 6000) return '请输入 1–6,000 字的任务。';
     this.seen.set(event, now);
     if (/^\/start(?:\s|$)/i.test(prompt)) {
-      this.notify(stage, 'PetPilot 已连接。可以发送文字或语音任务。/list 查看任务，/stop 停止，/screen 查看任务页面，/parallel 目标 启动并行任务。');
+      this.notify(stage, 'PetPilot 已连接。可发文字/语音任务，或使用：/fetch 关键词（远程取回电脑文件）、/digest（今日简报）、/list、/stop、/screen、/parallel 目标。');
       return '已连接。';
     }
-    const match = /^\/(status|continue|resume|list|stop|cancel|screen|parallel)(?:\s+([\s\S]+))?$/i.exec(prompt);
+    const match = /^\/(status|continue|resume|list|stop|cancel|screen|parallel|fetch|get|digest|brief)(?:\s+([\s\S]+))?$/i.exec(prompt);
     if (match && this.deps.command) {
       const name = match[1].toLowerCase();
-      const command = (name === 'cancel' ? 'stop' : name === 'resume' ? 'continue' : name) as RemoteCommand;
+      const command = (
+        name === 'cancel' ? 'stop'
+        : name === 'resume' ? 'continue'
+        : name === 'get' ? 'fetch'
+        : name === 'brief' ? 'digest'
+        : name
+      ) as RemoteCommand;
       void this.runCommand(stage, owner, command, match[2]?.trim());
       return '已处理。';
     }
@@ -135,6 +141,9 @@ export class RemoteGateway {
         if (result.text) this.notify(stage, result.text);
         if (result.image?.length && result.image.length <= 250_000) {
           await stage.transport.sendFile(owner.recipient, '任务页面.jpg', result.image);
+        }
+        if (result.file?.data?.length && result.file.data.length <= 15 * 1024 * 1024) {
+          await stage.transport.sendFile(owner.recipient, result.file.fileName, result.file.data);
         }
       }
     } catch { this.notify(stage, '当前指令执行失败。请重新查看任务进度。'); }
