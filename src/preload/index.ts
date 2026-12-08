@@ -50,6 +50,14 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:resolve-contact-choice', { sessionId, choice }),
   revealRunningApp: (): Promise<{ ok: boolean; path: string }> => ipcRenderer.invoke('pilot:reveal-running-app'),
   relaunchApp: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('pilot:relaunch-app'),
+  hideSpotlight: () => ipcRenderer.invoke('pilot:spotlight-hide'),
+  resizeSpotlight: (height: number) => ipcRenderer.invoke('pilot:spotlight-resize', height),
+  openWorkbenchFromSpotlight: (sessionId?: string) => ipcRenderer.invoke('pilot:spotlight-open-workbench', sessionId),
+  onSpotlightOpen: (callback: (payload: any) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: any) => callback(payload);
+    ipcRenderer.on('pilot:spotlight-open', handler);
+    return () => ipcRenderer.removeListener('pilot:spotlight-open', handler);
+  },
   checkWorkspaceAccess: () => ipcRenderer.invoke('pilot:check-workspace-access'),
   offlineModelStatus: (config?: { localTextModelPath?: string; localImageModelPath?: string }) =>
     ipcRenderer.invoke('pilot:offline-model-status', config),

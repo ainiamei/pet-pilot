@@ -188,6 +188,7 @@ let morningBriefTimer: ReturnType<typeof setInterval> | undefined;
 
 let petWindow: BrowserWindow | null = null;
 let workbenchWindow: BrowserWindow | null = null;
+let spotlightWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 
@@ -219,6 +220,9 @@ function broadcastToAll(channel: string, payload: unknown): void {
   }
   if (workbenchWindow && !workbenchWindow.isDestroyed()) {
     workbenchWindow.webContents.send(channel, payload);
+  }
+  if (spotlightWindow && !spotlightWindow.isDestroyed()) {
+    spotlightWindow.webContents.send(channel, payload);
   }
 }
 
@@ -351,12 +355,129 @@ function parseMcpServersJson(rawJson: string): MCPServerConfig[] {
   return results;
 }
 
-function loadRendererPage(win: BrowserWindow, entry: 'pet' | 'workbench'): void {
+function loadRendererPage(win: BrowserWindow, entry: 'pet' | 'workbench' | 'spotlight'): void {
   const devUrl = process.env['ELECTRON_RENDERER_URL'];
   if (!app.isPackaged && devUrl) {
     win.loadURL(`${devUrl}/${entry}/index.html`);
   } else {
     win.loadFile(path.join(__dirname, `../renderer/${entry}/index.html`));
+  }
+}
+
+function createSpotlightWindow(): BrowserWindow {
+  if (spotlightWindow && !spotlightWindow.isDestroyed()) return spotlightWindow;
+  spotlightWindow = new BrowserWindow({
+    width: 660,
+    height: 168,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  if (process.platform === 'darwin') {
+    spotlightWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    spotlightWindow.setAlwaysOnTop(true, 'floating');
+  }
+  spotlightWindow.on('blur', () => {
+    if (
+      spotlightWindow &&
+      !spotlightWindow.isDestroyed() &&
+      currentPresence.phase !== 'planning' &&
+      currentPresence.phase !== 'coding' &&
+      currentPresence.phase !== 'browsing' &&
+      currentPresence.phase !== 'computer_use' &&
+      currentPresence.phase !== 'approval_needed'
+    ) {
+      spotlightWindow.hide();
+    }
+  });
+  spotlightWindow.on('close', (e) => {
+    if (!isQuitting) {
+      e.preventDefault();
+      spotlightWindow?.hide();
+    }
+  });
+  loadRendererPage(spotlightWindow, 'spotlight');
+  return spotlightWindow;
+}
+
+async function toggleSpotlightCommandBar(): Promise<void> {
+  const win = createSpotlightWindow();
+  if (win.isVisible() && win.isFocused()) {
+    win.hide();
+    return;
+  }
+
+  // Capture live ambient context BEFORE Spotlight steals focus!
+  const ambient = await captureAmbientContext(osDriver, {
+    alwaysCheckFinder: true,
+    anyRunningBrowser: true,
+    includePageText: false,
+    includeRecentDownloads: true,
+    includeClipboard: false,
+    timeoutMs: 1200
+  }).catch(() => undefined);
+
+  const cursorPt = screen.getCursorScreenPoint();
+  const display = screen.getDisplayNearestPoint(cursorPt);
+  const { x, y, width, height } = display.workArea;
+  const winW = 660;
+  const targetX = toSafeInt(x + (width - winW) / 2, 200);
+  const targetY = toSafeInt(y + Math.min(180, height * 0.2), 140);
+  win.setPosition(targetX, targetY, false);
+
+  const settings = store.getSettings();
+  const isLocal = sharedModelRouter ? sharedModelRouter.usesBundledText(settings.ai) : useBundledText(settings.ai);
+  const status = offlineModelStatus(settings.ai);
+  const modelLabel = isLocal
+    ? `本地 ${status.textModel || 'Qwen3.5-4B'}`
+    : settings.ai.mainModel || '云端模型';
+  const latestSess = store.getSessions()[0];
+
+  const payload = {
+    sessionId: latestSess?.id,
+    modelLabel,
+    isLocalModel: isLocal,
+    ambient: ambient
+      ? {
+          selectedFiles: ambient.selectedFiles,
+          latestDownload: ambient.recentDownloads?.[0]
+            ? { filePath: ambient.recentDownloads[0].filePath, fileName: ambient.recentDownloads[0].fileName }
+            : undefined,
+          activeBrowser: ambient.activeBrowser
+            ? {
+                browser: ambient.activeBrowser.browser,
+                title: ambient.activeBrowser.title,
+                url: ambient.activeBrowser.url
+              }
+            : undefined
+        }
+      : undefined
+  };
+
+  const reveal = () => {
+    win.show();
+    win.focus();
+    win.webContents.send('pilot:spotlight-open', payload);
+  };
+  if (win.webContents.isLoadingMainFrame()) {
+    win.webContents.once('did-finish-load', reveal);
+  } else {
+    reveal();
   }
 }
 
@@ -535,8 +656,8 @@ function buildSharedMenu(): Menu {
     { label: '🐾 PetPilot · 灵爪超级助手', enabled: false },
     { type: 'separator' },
     {
-      label: '⚡ 下达任务… (Alt+Space)',
-      click: () => openPetPrompt('openChat')
+      label: '⚡ 悬浮指令条… (Option+Space)',
+      click: () => void toggleSpotlightCommandBar()
     },
     {
       label: '🖥️ 打开全能主工作台 (Codex 模式)',
@@ -726,8 +847,8 @@ function setupMacDockAndAppMenu(): void {
           }
         },
         {
-          label: '⚡ 下达任务… (Option+Space)',
-          click: () => openPetPrompt('openChat')
+          label: '⚡ 悬浮指令条… (Option+Space)',
+          click: () => void toggleSpotlightCommandBar()
         },
         {
           label: '🐝 并行任务看板 (Git Worktree · Option+B)',
@@ -1432,6 +1553,29 @@ function registerIPC(): void {
     isQuitting = true;
     app.relaunch();
     app.exit(0);
+    return true;
+  });
+  ipcMain.handle('pilot:spotlight-hide', () => {
+    spotlightWindow?.hide();
+    return true;
+  });
+  ipcMain.handle('pilot:spotlight-resize', (_event, rawHeight: number) => {
+    if (!spotlightWindow || spotlightWindow.isDestroyed()) return false;
+    const h = Math.max(120, Math.min(500, Math.round(Number(rawHeight) || 168)));
+    const [w] = spotlightWindow.getSize();
+    spotlightWindow.setSize(w, h, false);
+    return true;
+  });
+  ipcMain.handle('pilot:spotlight-open-workbench', (_event, sessionId?: string) => {
+    spotlightWindow?.hide();
+    createWorkbenchWindow(true);
+    if (sessionId) {
+      workbenchWindow?.webContents.send('pet:command', {
+        type: 'switchWorkbenchTab',
+        tab: 'tasks',
+        sessionId
+      });
+    }
     return true;
   });
   ipcMain.handle('pilot:check-workspace-access', () => checkWorkspaceAccess(store.getSettings().workspaceDir));
@@ -2693,6 +2837,7 @@ app.whenReady().then(() => {
   setupMacDockAndAppMenu();
   setupTray();
   createPetWindow();
+  createSpotlightWindow();
   // Ensure initial ghost mode flag is synced cleanly
   syncPetGhostWindowFlag(Boolean(store.getSettings().pet.ghostMode));
   createWorkbenchWindow(true);
@@ -2703,8 +2848,10 @@ app.whenReady().then(() => {
   startAutomationDaemon();
   selectionCompanion.startPolling();
 
-  // Global Hotkey: Alt/Option + Space -> Summon Quick Task Bar right on the Desktop Pet!
-  globalShortcut.register('Alt+Space', () => openPetPrompt('openChat'));
+  // Global Hotkey: Alt/Option + Space -> Summon Raycast/Spotlight-style Floating Command Bar!
+  globalShortcut.register('Alt+Space', () => {
+    void toggleSpotlightCommandBar();
+  });
 
   // Global Hotkey: Alt/Option + G -> Toggle Pet Ghost Click-Through Mode anytime!
   globalShortcut.register('Alt+G', () => {

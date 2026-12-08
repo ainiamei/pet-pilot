@@ -1,0 +1,290 @@
+import type { AgentSession, ChatQuickAction, PetPresenceState } from '../../shared/types';
+
+declare global {
+  interface Window {
+    pilotAPI: any;
+  }
+}
+
+interface SpotlightOpenPayload {
+  sessionId?: string;
+  modelLabel: string;
+  isLocalModel: boolean;
+  ambient?: {
+    selectedFiles?: string[];
+    latestDownload?: { filePath: string; fileName: string };
+    activeBrowser?: { browser: string; title: string; url: string };
+  };
+}
+
+const shellEl = document.getElementById('shell')!;
+const inputEl = document.getElementById('cmd-input') as HTMLInputElement;
+const modelPillEl = document.getElementById('model-pill')!;
+const runBtn = document.getElementById('run-btn') as HTMLButtonElement;
+const ambientStripEl = document.getElementById('ambient-strip')!;
+const starterStripEl = document.getElementById('starter-strip')!;
+const resultCardEl = document.getElementById('result-card')!;
+const statusBadgeEl = document.getElementById('status-badge')!;
+const resultBodyEl = document.getElementById('result-body')!;
+const quickActionsEl = document.getElementById('quick-actions')!;
+const stopBtn = document.getElementById('stop-btn') as HTMLButtonElement;
+const expandBtn = document.getElementById('expand-btn') as HTMLButtonElement;
+const autoHideNoteEl = document.getElementById('auto-hide-note')!;
+
+let activeSessionId: string | undefined;
+let running = false;
+let hoverLock = false;
+let autoHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+function syncHeight(): void {
+  requestAnimationFrame(() => {
+    const h = Math.min(480, Math.max(128, Math.ceil(shellEl.getBoundingClientRect().height) + 12));
+    window.pilotAPI?.resizeSpotlight?.(h);
+  });
+}
+
+function clearAutoHide(): void {
+  if (autoHideTimer) {
+    clearTimeout(autoHideTimer);
+    autoHideTimer = null;
+  }
+  autoHideNoteEl.textContent = '';
+}
+
+function scheduleAutoHide(delayMs = 2600): void {
+  clearAutoHide();
+  if (hoverLock) return;
+  autoHideNoteEl.textContent = '完成后自动收起…';
+  autoHideTimer = setTimeout(() => {
+    if (!hoverLock && !running) {
+      window.pilotAPI?.hideSpotlight?.();
+    }
+  }, delayMs);
+}
+
+shellEl.addEventListener('mouseenter', () => {
+  hoverLock = true;
+  clearAutoHide();
+});
+shellEl.addEventListener('mouseleave', () => {
+  hoverLock = false;
+});
+
+function renderAmbient(ambient?: SpotlightOpenPayload['ambient']): void {
+  const chips: HTMLButtonElement[] = [];
+  if (ambient?.selectedFiles?.length) {
+    const first = ambient.selectedFiles[0].split(/[\\/]/).pop() || '选中文件';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip context-chip';
+    btn.textContent = `📎 选中: ${first}${ambient.selectedFiles.length > 1 ? ` 等${ambient.selectedFiles.length}项` : ''}`;
+    btn.addEventListener('click', () => {
+      inputEl.value = `把当前选中的文件发给微信上的`;
+      inputEl.focus();
+    });
+    chips.push(btn);
+  }
+  if (ambient?.latestDownload) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip context-chip';
+    btn.textContent = `📥 刚下载: ${ambient.latestDownload.fileName}`;
+    btn.addEventListener('click', () => {
+      inputEl.value = `把刚才下载的文件发给微信上的`;
+      inputEl.focus();
+    });
+    chips.push(btn);
+  }
+  if (ambient?.activeBrowser?.url) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip context-chip';
+    btn.textContent = `🌐 ${ambient.activeBrowser.title || ambient.activeBrowser.url}`;
+    btn.addEventListener('click', () => {
+      inputEl.value = `把我当前看的这篇网页总结一下`;
+      inputEl.focus();
+    });
+    chips.push(btn);
+  }
+
+  ambientStripEl.replaceChildren(...chips);
+  ambientStripEl.classList.toggle('hidden', chips.length === 0);
+  syncHeight();
+}
+
+function renderQuickActions(actions?: ChatQuickAction[]): void {
+  if (!actions?.length || !activeSessionId) {
+    quickActionsEl.replaceChildren();
+    quickActionsEl.classList.add('hidden');
+    return;
+  }
+  const buttons = actions.map((action) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pill-action';
+    btn.textContent = action.label;
+    btn.addEventListener('click', async () => {
+      clearAutoHide();
+      if (action.kind === 'contact_disambiguate' && action.contactChoice && activeSessionId) {
+        setStatus('正在记住联系人并发送…', '');
+        const res = await window.pilotAPI.resolveContactChoice(activeSessionId, action.contactChoice);
+        if (res?.ok) {
+          setStatus('✅ 已发送并记住称呼', 'ok');
+          resultBodyEl.textContent = res.text || '发送成功';
+          quickActionsEl.classList.add('hidden');
+          scheduleAutoHide(2400);
+        } else {
+          setStatus('⚠️ 需要确认', 'warn');
+          resultBodyEl.textContent = res?.text || res?.error || '未能完成发送';
+        }
+        syncHeight();
+      } else if (action.prompt) {
+        void submitPrompt(action.prompt);
+      }
+    });
+    return btn;
+  });
+  quickActionsEl.replaceChildren(...buttons);
+  quickActionsEl.classList.remove('hidden');
+  syncHeight();
+}
+
+function setStatus(label: string, tone: '' | 'ok' | 'warn' | 'err'): void {
+  statusBadgeEl.textContent = label;
+  statusBadgeEl.className = `status-badge${tone ? ' ' + tone : ''}`;
+}
+
+async function submitPrompt(raw?: string, openWorkbenchAfter = false): Promise<void> {
+  const prompt = (raw ?? inputEl.value).trim();
+  if (!prompt || running) return;
+  clearAutoHide();
+  running = true;
+  runBtn.disabled = true;
+  stopBtn.classList.remove('hidden');
+  starterStripEl.classList.add('hidden');
+  resultCardEl.classList.remove('hidden');
+  quickActionsEl.classList.add('hidden');
+  setStatus('⚡ 正在执行…', '');
+  resultBodyEl.textContent = '';
+  syncHeight();
+
+  try {
+    if (!activeSessionId) {
+      const created = await window.pilotAPI.createSession(prompt.slice(0, 24));
+      activeSessionId = created?.id;
+    }
+    if (openWorkbenchAfter && activeSessionId) {
+      window.pilotAPI.openWorkbenchFromSpotlight(activeSessionId);
+    }
+    const session: AgentSession = await window.pilotAPI.sendMessage({
+      sessionId: activeSessionId,
+      prompt,
+      mode: 'auto'
+    });
+    if (session?.id) activeSessionId = session.id;
+    const latest = [...(session?.messages || [])].reverse().find((m) => m.role === 'assistant');
+    if (latest) {
+      resultBodyEl.textContent = latest.content || '已完成。';
+      renderQuickActions(latest.quickActions);
+      if (latest.failed || latest.runStatus === 'failed') {
+        setStatus('⚠️ 执行中断', 'err');
+      } else if (latest.runStatus === 'needs_verification' || latest.runStatus === 'awaiting_user') {
+        setStatus('🟡 待你确认', 'warn');
+      } else {
+        setStatus('✅ 已完成', 'ok');
+        if (!latest.quickActions?.length && (latest.content || '').length < 220) {
+          scheduleAutoHide(2600);
+        }
+      }
+    }
+  } catch (err: any) {
+    setStatus('⚠️ 执行失败', 'err');
+    resultBodyEl.textContent = err?.message || String(err);
+  } finally {
+    running = false;
+    runBtn.disabled = false;
+    stopBtn.classList.add('hidden');
+    syncHeight();
+  }
+}
+
+runBtn.addEventListener('click', () => void submitPrompt());
+
+stopBtn.addEventListener('click', () => {
+  if (activeSessionId) void window.pilotAPI.stopTurn?.(activeSessionId);
+  running = false;
+  runBtn.disabled = false;
+  stopBtn.classList.add('hidden');
+  setStatus('已停止', 'warn');
+});
+
+expandBtn.addEventListener('click', () => {
+  window.pilotAPI?.openWorkbenchFromSpotlight?.(activeSessionId);
+});
+
+inputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    window.pilotAPI?.hideSpotlight?.();
+    return;
+  }
+  if (e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault();
+    void submitPrompt(undefined, e.metaKey || e.ctrlKey);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    window.pilotAPI?.hideSpotlight?.();
+  }
+});
+
+starterStripEl.querySelectorAll<HTMLButtonElement>('.chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    const fill = chip.dataset.fill;
+    const send = chip.dataset.send;
+    if (send) {
+      inputEl.value = send;
+      void submitPrompt(send);
+    } else if (fill) {
+      inputEl.value = fill;
+      inputEl.focus();
+    }
+  });
+});
+
+window.pilotAPI?.onSpotlightOpen?.((payload: SpotlightOpenPayload) => {
+  clearAutoHide();
+  if (payload.sessionId) activeSessionId = payload.sessionId;
+  modelPillEl.textContent = payload.isLocalModel ? `🟢 ${payload.modelLabel}` : `☁️ ${payload.modelLabel}`;
+  modelPillEl.classList.toggle('local', Boolean(payload.isLocalModel));
+  renderAmbient(payload.ambient);
+  if (!running) {
+    resultCardEl.classList.add('hidden');
+    starterStripEl.classList.remove('hidden');
+    inputEl.value = '';
+  }
+  syncHeight();
+  setTimeout(() => inputEl.focus(), 20);
+});
+
+window.pilotAPI?.onSessionUpdated?.((session: AgentSession) => {
+  if (!running || !activeSessionId || session?.id !== activeSessionId) return;
+  const latest = [...(session.messages || [])].reverse().find((m) => m.role === 'assistant');
+  if (!latest) return;
+  if (latest.content) {
+    resultBodyEl.textContent = latest.content;
+    resultBodyEl.scrollTop = resultBodyEl.scrollHeight;
+  }
+  if (latest.quickActions?.length) renderQuickActions(latest.quickActions);
+  syncHeight();
+});
+
+window.pilotAPI?.onPresenceUpdate?.((state: PetPresenceState) => {
+  if (!running || (state.sessionId && activeSessionId && state.sessionId !== activeSessionId)) return;
+  if (state.statusText) setStatus(`⚡ ${state.statusText}`, '');
+});
+
+syncHeight();

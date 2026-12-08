@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PetPilot Spotlight</title>
+    <link rel="stylesheet" href="./spotlight.css" />
+  </head>
+  <body>
+    <main id="shell" class="spotlight-shell" role="dialog" aria-label="PetPilot 极简悬浮指令条">
+      <div class="input-row">
+        <span class="brand-dot" aria-hidden="true">🐾</span>
+        <input
+          id="cmd-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="随时吩咐 PetPilot：发微信、传刚下载的 PDF、定提醒、调音量…"
+        />
+        <span id="model-pill" class="model-pill" title="当前推理引擎">⚡ 就绪</span>
+        <button id="run-btn" type="button" class="run-btn" title="回车执行 (Enter)">发送</button>
+      </div>
+
+      <div id="ambient-strip" class="ambient-strip hidden" aria-label="实时感知上下文"></div>
+
+      <div id="starter-strip" class="starter-strip" aria-label="常用快捷指令">
+        <button type="button" class="chip" data-fill="在微信上给静静说，">💬 微信发消息</button>
+        <button type="button" class="chip" data-fill="把刚才下载的那个 PDF 发给微信上的">📎 传刚下的 PDF</button>
+        <button type="button" class="chip" data-fill="把我当前看的这篇网页总结一下发到微信">🌐 总结当前网页</button>
+        <button type="button" class="chip" data-fill="提醒我今天下午5点">⏰ 定个提醒</button>
+        <button type="button" class="chip" data-send="开启深色模式">🌙 深色模式</button>
+        <button type="button" class="chip" data-send="查看当前电脑内存和CPU占用">📊 系统健康</button>
+      </div>
+
+      <section id="result-card" class="result-card hidden" aria-live="polite">
+        <div class="result-head">
+          <span id="status-badge" class="status-badge">执行中…</span>
+          <div class="result-head-actions">
+            <button id="stop-btn" type="button" class="mini-btn hidden">停止</button>
+            <button id="expand-btn" type="button" class="mini-btn">展开工作台 ⌘↩</button>
+          </div>
+        </div>
+        <div id="result-body" class="result-body"></div>
+        <div id="quick-actions" class="quick-actions hidden"></div>
+      </section>
+
+      <footer class="footer-hints">
+        <span><code>Enter</code> 执行</span>
+        <span><code>⌘ + Enter</code> 展开至工作台</span>
+        <span><code>Esc</code> 收起</span>
+        <span id="auto-hide-note" class="auto-hide-note"></span>
+      </footer>
+    </main>
+    <script type="module" src="./spotlight.ts"></script>
+  </body>
+</html>

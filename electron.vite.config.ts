@@ -30,7 +30,8 @@ export default defineConfig({
       rollupOptions: {
         input: {
           workbench: resolve(__dirname, 'src/renderer/workbench/index.html'),
-          pet: resolve(__dirname, 'src/renderer/pet/index.html')
+          pet: resolve(__dirname, 'src/renderer/pet/index.html'),
+          spotlight: resolve(__dirname, 'src/renderer/spotlight/index.html')
         }
       }
     }
