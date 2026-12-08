@@ -1279,6 +1279,45 @@ function registerIPC(): void {
 
   ipcMain.handle('pilot:check-permissions', () => osDriver.checkPermissions());
   ipcMain.handle('pilot:request-permissions', (_event, target: unknown) => osDriver.requestPermissions(target));
+  ipcMain.handle('pilot:get-app-bundle-info', async () => {
+    const exec = process.execPath || '';
+    const appMatch = exec.match(/^(.+?\.app)(?:\/|$)/);
+    const currentBundlePath = appMatch ? appMatch[1] : exec;
+    let duplicateBundles: string[] = [];
+    if (process.platform === 'darwin') {
+      try {
+        const { execFile: execCb } = await import('node:child_process');
+        const { promisify } = await import('node:util');
+        const runExec = promisify(execCb);
+        const { stdout } = await runExec(
+          '/usr/bin/mdfind',
+          ["kMDItemCFBundleIdentifier == 'com.petpilot.assistant' || kMDItemFSName == 'PetPilot.app'"],
+          { timeout: 3000 }
+        );
+        duplicateBundles = stdout
+          .split('\n')
+          .map((s) => s.trim())
+          .filter((p) => p && p !== currentBundlePath && fs.existsSync(p));
+      } catch {}
+    }
+    return { currentBundlePath, duplicateBundles };
+  });
+  ipcMain.handle('pilot:reveal-running-app', () => {
+    const exec = process.execPath || '';
+    const appMatch = exec.match(/^(.+?\.app)(?:\/|$)/);
+    const targetPath = appMatch ? appMatch[1] : exec;
+    if (targetPath && fs.existsSync(targetPath)) {
+      shell.showItemInFolder(targetPath);
+      return { ok: true, path: targetPath };
+    }
+    return { ok: false };
+  });
+  ipcMain.handle('pilot:relaunch-app', () => {
+    isQuitting = true;
+    app.relaunch();
+    app.exit(0);
+    return true;
+  });
   ipcMain.handle('pilot:check-workspace-access', () => checkWorkspaceAccess(store.getSettings().workspaceDir));
   ipcMain.handle('pilot:open-controlled-browser', () => {
     browserEngine.showInteractiveWindow(workbenchWindow);

@@ -981,7 +981,12 @@ func weChatFocusedSearchValue() -> String? {
 @available(macOS 14.0, *)
 func readWindowText(application: String, floating: Bool = false) -> [String: Any] {
     guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
-        return ["ok": false, "error": "desktop_permissions_required"]
+        return [
+            "ok": false,
+            "error": "desktop_permissions_required",
+            "accessibility": AXIsProcessTrusted(),
+            "screenRecording": CGPreflightScreenCaptureAccess()
+        ]
     }
     guard let primary = visibleWindow(), primary.window.id == application,
           let target = visibleWindow(includeFloating: floating), target.window.id == application,
@@ -1050,13 +1055,37 @@ func readWindowText(application: String, floating: Bool = false) -> [String: Any
     let axSearchValue = weChat ? weChatFocusedSearchValue() : nil
     let scaleX = Double(image.width) / Double(window.width)
     let scaleY = Double(image.height) / Double(window.height)
-    // The field loses its focus outline while some versions render search results.
-    let search = weChat ? field ?? CGRect(x: 98 * scaleX, y: 17 * scaleY, width: 123 * scaleX, height: 30 * scaleY) : nil
-    let searchValue = axSearchValue ?? search.flatMap { image.cropping(to: $0.integral) }.map { crop in
-        performVisionOCR(cgImage: crop, displayBounds: CGRect(x: 0, y: 0, width: crop.width, height: crop.height), maxItems: 4)
-            .compactMap { $0["text"] as? String }.joined(separator: " ")
+
+    // WeChat 4.x (e.g. 4.2.1) & Dark Mode do not draw a bright green #07C160 border around the search box;
+    // detect active search overlay via top-left "取消"/"Cancel" button or inline search category headers!
+    let searchSectionTerms: Set<String> = ["联系人", "通讯录", "群聊", "聊天记录", "最近搜索", "搜索指定内容", "最佳匹配", "最匹配", "搜一搜", "网络搜索"]
+    let hasWeChat4CancelOrOverlay = weChat && blocks.contains { b in
+        guard let txt = (b["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              let bx = b["x"] as? Int, let by = b["y"] as? Int else { return false }
+        let inLeftCol = bx < window.x + min(430, Int(Double(window.width) * 0.48))
+        if inLeftCol && by < window.y + 84 && (txt == "取消" || txt == "cancel") { return true }
+        if inLeftCol && by > window.y + 62 && by < window.y + 340 && searchSectionTerms.contains(txt) { return true }
+        return false
+    }
+
+    let search = weChat ? field ?? CGRect(x: 68 * scaleX, y: 12 * scaleY, width: 195 * scaleX, height: 42 * scaleY) : nil
+    let rawCroppedSearch = axSearchValue ?? search.flatMap { image.cropping(to: $0.integral) }.map { crop in
+        performVisionOCR(cgImage: crop, displayBounds: CGRect(x: 0, y: 0, width: crop.width, height: crop.height), maxItems: 5)
+            .compactMap { $0["text"] as? String }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !["搜索", "搜尋", "search", "取消", "cancel", "×", "✕", "x"].contains($0.lowercased()) }
+            .joined(separator: " ")
     } ?? ""
-    return result(blocks, searchFocused: field != nil || axSearchValue != nil, searchValue: searchValue)
+    let cleanedSearchValue = rawCroppedSearch
+        .replacingOccurrences(of: "取消", with: "")
+        .replacingOccurrences(of: "×", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+    return result(
+        blocks,
+        searchFocused: field != nil || axSearchValue != nil || hasWeChat4CancelOrOverlay,
+        searchValue: cleanedSearchValue
+    )
 }
 
 let macroModifierFlags: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]

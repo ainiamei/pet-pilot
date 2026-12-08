@@ -733,10 +733,21 @@ export class OSDriver {
     let width = thumbW;
     let height = thumbH;
     try {
-      const sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: thumbW, height: thumbH }
-      });
+      let sources: Electron.DesktopCapturerSource[];
+      try {
+        sources = await desktopCapturer.getSources({
+          types: ['screen'],
+          thumbnailSize: { width: thumbW, height: thumbH }
+        });
+      } catch (err: any) {
+        const rawMsg = String(err?.message || err || '');
+        if (process.platform === 'darwin' && /failed to get sources/i.test(rawMsg)) {
+          throw new Error(
+            '无法获取屏幕画面：当前正在运行的 PetPilot 实例尚未获得 macOS「屏幕录制」权限（若本机存在多个 PetPilot.app 副本，系统设置里的开关可能授权给了旧路径副本）。请点击工作台顶部的「📂 定位当前应用」，将其拖入「系统设置 -> 隐私与安全性 -> 屏幕录制」并点击「🔄 授权后重启生效」。'
+          );
+        }
+        throw err;
+      }
 
       const matchedSource =
         sources.find((s) => s.display_id === String(targetDisplay.id)) ||

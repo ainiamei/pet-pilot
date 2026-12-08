@@ -247,6 +247,121 @@ async function runAll() {
   assert.equal(zipOut.ok, true, zipOut.text);
   assert.ok(fs.existsSync(path.join(scratch, 'bundle.zip')));
   console.log('PASS 5. system_quick_tools executes health check, target-KB image compression, and ZIP packaging');
+
+  // 6. WeChat 4.2.1 borderless search focus + natural "问一下" phrasing + TCC permission pre-flight diagnostic
+  assert.deepEqual(parseWeChatMessage('在微信上帮我问一下 静静，今天几点下班'), {
+    recipient: '静静',
+    text: '今天几点下班？'
+  });
+
+  // 6a. Pre-flight checkPermissions blocks immediately with exact multi-copy TCC guidance when accessibility/screenRecording is false
+  const deniedPermDriver = {
+    ...wechat4Driver,
+    checkPermissions: async () => ({
+      platform: 'darwin',
+      accessibility: false,
+      screenRecording: false,
+      inputMonitoring: false
+    })
+  };
+  const deniedRes = await sendWeChatMessage(
+    { recipient: '静静', text: '今天几点下班？' },
+    deniedPermDriver,
+    new AbortController().signal,
+    { beforeDispatch: () => {} }
+  );
+  assert.equal(deniedRes.status, 'blocked');
+  assert.match(deniedRes.detail, /辅助功能/);
+  assert.match(deniedRes.detail, /屏幕录制/);
+  assert.match(deniedRes.detail, /PetPilot\.app/);
+
+  // 6b. WeChat 4.2.1 empty search box has NO green border on cmd+f until top-left search box is clicked & text pasted
+  let w42SearchActive = false;
+  let w42SearchPill = '';
+  let w42Header = '';
+  let w42Draft = '';
+  const w42Sent = [];
+  const wechat421Driver = {
+    checkPermissions: async () => ({
+      platform: 'darwin',
+      accessibility: true,
+      screenRecording: true,
+      inputMonitoring: true
+    }),
+    focusMacBundle: async () => {},
+    readWindowText: async (_b, floating) => {
+      if (floating) return undefined;
+      if (w42SearchActive && w42SearchPill) {
+        return {
+          windowId: 88,
+          primaryWindowId: 88,
+          x: 100,
+          y: 50,
+          width: 960,
+          height: 700,
+          searchFocused: true,
+          // Simulate WeChat 4.2.1 search pill OCR noise ("静静 ×")
+          searchValue: `${w42SearchPill} ×`,
+          blocks: [
+            block('取消', 310, 84),
+            block('联系人', 190, 140),
+            block('静静', 210, 178)
+          ]
+        };
+      }
+      return {
+        windowId: 88,
+        primaryWindowId: 88,
+        x: 100,
+        y: 50,
+        width: 960,
+        height: 700,
+        // Notice: empty search box does NOT report searchFocused: true!
+        searchFocused: false,
+        blocks: [
+          ...(w42Header ? [block(w42Header, 460, 86)] : []),
+          ...(w42Draft ? [block(w42Draft, 490, 695)] : []),
+          ...w42Sent.map((m, idx) => block(m, 860, 560 + idx * 24))
+        ]
+      };
+    },
+    keyInWindow: async (_b, id, key) => {
+      assert.equal(id, 88);
+      if (key === 'cmd+f') w42SearchActive = true;
+      return true;
+    },
+    pressVerifiedWindowEnter: async (_b, id) => {
+      assert.equal(id, 88);
+      w42Sent.push(w42Draft);
+      w42Draft = '';
+      return true;
+    },
+    clickWindowText: async (_b, id, x, y) => {
+      assert.equal(id, 88);
+      if (x === 220 && y === 84) {
+        w42SearchActive = true;
+      } else if (w42SearchActive && y === 178) {
+        w42SearchActive = false;
+        w42Header = '静静';
+      }
+      return true;
+    },
+    clickVerifiedWindowText: async () => true,
+    pasteTextNonDestructive: async (val, _sig, _v, dispatch) => {
+      await dispatch();
+      if (w42SearchActive) w42SearchPill = val;
+      else w42Draft = val;
+    }
+  };
+  const res421 = await sendWeChatMessage(
+    { recipient: '静静', text: '今天几点下班？' },
+    wechat421Driver,
+    new AbortController().signal,
+    { beforeDispatch: () => {} }
+  );
+  assert.equal(res421.status, 'sent', res421.detail);
+  assert.deepEqual(w42Sent, ['今天几点下班？']);
+  console.log('PASS 6. WeChat 4.2.1 borderless search focus, pill OCR tolerance, and multi-copy TCC diagnostic');
 }
 
 app.whenReady().then(async () => {

@@ -115,6 +115,8 @@ function matchesReadback(evidence: HarnessCheck, check: TaskCheck): boolean {
 }
 
 function changesExternalState(name: string, args: Record<string, unknown>): boolean {
+  if (name === 'im_messenger') return args.action !== 'read_recent';
+  if (name === 'system_quick_tools') return args.action !== 'system_health';
   if (name === 'table_aggregate') return typeof args.outputPath === 'string' && Boolean(args.outputPath.trim());
   if (name === 'personal_agenda') return ['event', 'reminder', 'note'].includes(String(args.action));
   if (name === 'personal_mail') return args.action === 'create_draft';
@@ -205,7 +207,7 @@ function operationId(name: string, args: Record<string, unknown>, cwd: string): 
 function blocksMutationRecovery(entry: TaskCheckpoint['recentActions'][number]): boolean {
   if (['browser_control', 'workflow_ops'].includes(entry.tool) || entry.status === 'verified') return false;
   return entry.status !== 'reported' || ['desktop_app_control', 'visual_screen_fallback', 'os_script', 'execute_gui_macro',
-    'run_app_skill', 'personal_agenda', 'run_shell'].includes(entry.tool) || /^(?:mcp|plugin)__/.test(entry.tool);
+    'run_app_skill', 'im_messenger', 'personal_agenda', 'run_shell'].includes(entry.tool) || /^(?:mcp|plugin)__/.test(entry.tool);
 }
 
 function accumulateUsage<T extends TokenUsage>(previous: T | undefined, next: TokenUsage): T {
@@ -530,7 +532,7 @@ export class AgentOrchestrator {
 
   private phaseForTool(toolName: string): AgentPhase {
     if (toolName === 'browser_control') return 'browsing';
-    if (toolName === 'desktop_app_control' || toolName === 'visual_screen_fallback' || toolName === 'os_script' || toolName === 'run_app_skill') {
+    if (toolName === 'desktop_app_control' || toolName === 'visual_screen_fallback' || toolName === 'os_script' || toolName === 'run_app_skill' || toolName === 'im_messenger') {
       return 'computer_use';
     }
     if (toolName === 'update_plan' || toolName === 'set_task_checks') return 'planning';
@@ -1565,12 +1567,17 @@ ${message.attachmentDescription}` : '';
           browserEvidenceTarget.tabId === this.browserEngine.getActionTabId();
         const diagnostics = activeUrl ? this.browserEngine.readPageDiagnostics(activeUrl) : undefined;
         const troubleshooting = /诊断|控制台|运行错误|报错|修复|调试|崩溃|健康|console|diagnostic|debug|runtime/i.test(original.content);
+        const isBundledText = this.modelRouter.usesBundledText(settings.ai);
+        const hasImMessenger = availableTools.some((t) => t.function.name === 'im_messenger');
         const requestTools = availableTools.filter((tool) => {
           if (tool.function.name === 'replay_recorded_skill') return Boolean(params.skillId && this.replayRecordedSkill &&
             settings.customSkills?.some((skill) => skill.id === params.skillId && skill.macroSteps?.length));
           if (tool.function.name === 'browser_fill_fields') return scopedBrowserPage && this.browserEngine.hasMultipleNamedFields();
           if (tool.function.name === 'browser_diagnostics') return Boolean(diagnostics &&
             (troubleshooting || diagnostics.loadError || diagnostics.errorCount || (diagnostics.status ?? 0) >= 400));
+          // Avoid confusing compact 4B local models with overlapping legacy IM / duplicate takeover schemas
+          if (isBundledText && this.adaptiveToolWindow && hasImMessenger && tool.function.name === 'run_app_skill') return false;
+          if (isBundledText && this.adaptiveToolWindow && tool.function.name === 'request_human_takeover') return false;
           return true;
         });
         const lookupMissing = !resume && !restricted && !hasRequirements && ['auto', 'safe_code'].includes(mode) && !actionAttempted
@@ -1582,8 +1589,27 @@ ${message.attachmentDescription}` : '';
         const firstReadTools = this.adaptiveToolWindow && round === 1 && !handoffOrigin && lookupMissing.length === 1 &&
           !original.attachments?.length && !original.sourceContext && !session.goal
           ? new Set(lookupMissing[0].tools) : undefined;
+        const focusedBundledTools = !firstReadTools && this.adaptiveToolWindow && isBundledText && round === 1 && !handoffOrigin &&
+          intent.sources.length > 0 && !session.goal
+          ? new Set([
+              ...intent.sources.flatMap(({ tools }) => [...tools]),
+              'read_active_context',
+              'system_quick_tools',
+              'read_file',
+              'find_files',
+              'write_file',
+              'edit_file',
+              'office_file',
+              'clipboard_ops',
+              'memory_ops',
+              'todo_ops',
+              'request_user_takeover',
+              'update_plan'
+            ])
+          : undefined;
         const offeredTools = requestTools.filter(({ function: fn }) =>
           (!firstReadTools || firstReadTools.has(fn.name)) &&
+          (!focusedBundledTools || focusedBundledTools.has(fn.name)) &&
           (recoverySurface ? recoveryTools(recoverySurface).includes(fn.name) : !repairTools || repairTools.has(fn.name)));
         let streamed = false;
         const requestMessages = () => {

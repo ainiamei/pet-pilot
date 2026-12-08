@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { OSDriver, ObservedDesktopContext, UIElementNode } from '../drivers/osDriver';
 import { VERIFIED_MESSAGING_SKILLS, type VerifiedMessagingSkill } from './appSkills';
+import { openVerifiedWeChatConversation } from './weChatMessage';
 
 const normalize = (value: string) => value.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
 
@@ -18,6 +19,12 @@ export async function runVerifiedMessagingSkill(
   if ((platform !== 'darwin' && platform !== 'win32') || typeof skill !== 'string' ||
     !Object.hasOwn(VERIFIED_MESSAGING_SKILLS, skill) || typeof target !== 'string' || !target.trim() || target.length > 80) {
     return blocked('需要受支持的应用和完整目标名称。');
+  }
+
+  // On macOS WeChat 3.8 / 4.x (self-drawn UI where AX tree lacks search rows), use Vision-OCR verified conversation opener if supported by driver!
+  if (platform === 'darwin' && skill === 'wechat' && typeof (driver as Partial<OSDriver>).readWindowText === 'function') {
+    const opened = await openVerifiedWeChatConversation(target.trim(), driver, signal);
+    return opened.ok ? { ok: true, text: `已核对并打开微信会话「${target.trim()}」（如需发送消息请继续调用 im_messenger）。` } : { ok: false, text: opened.detail };
   }
 
   const spec = VERIFIED_MESSAGING_SKILLS[skill as VerifiedMessagingSkill];

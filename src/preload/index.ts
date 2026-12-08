@@ -37,6 +37,10 @@ const pilotAPI = {
   pickWorkspaceDir: () => ipcRenderer.invoke('pilot:pick-workspace'),
   checkPermissions: () => ipcRenderer.invoke('pilot:check-permissions'),
   requestPermissions: (target: MacSystemPermission) => ipcRenderer.invoke('pilot:request-permissions', target),
+  getAppBundleInfo: (): Promise<{ runningBundlePath: string; isPackagedBundle: boolean; duplicateBundles: string[] }> =>
+    ipcRenderer.invoke('pilot:get-app-bundle-info'),
+  revealRunningApp: (): Promise<{ ok: boolean; path: string }> => ipcRenderer.invoke('pilot:reveal-running-app'),
+  relaunchApp: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('pilot:relaunch-app'),
   checkWorkspaceAccess: () => ipcRenderer.invoke('pilot:check-workspace-access'),
   offlineModelStatus: (config?: { localTextModelPath?: string; localImageModelPath?: string }) =>
     ipcRenderer.invoke('pilot:offline-model-status', config),

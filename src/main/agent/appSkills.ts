@@ -11,9 +11,9 @@ export type VerifiedMessagingSkill = keyof typeof VERIFIED_MESSAGING_SKILLS;
 function messagingSkill(id: VerifiedMessagingSkill, icon: string, keywords: string[]): AppSkillDefinition {
   const { label } = VERIFIED_MESSAGING_SKILLS[id];
   const playbook = [
-    `使用 run_app_skill(skill="${id}", target="<精确联系人、群名或条目标题>") 打开目标。`,
-    '等待搜索焦点、唯一匹配和打开后的抬头核对。受阻或有重名时调用 request_user_takeover 让用户选择，再观察当前界面。',
-    '操作成功后按用户要求继续。发送消息须单独确认授权，不使用自动回车绕过目标核对。'
+    `发送文字、发本地文件或读取最近聊天记录时，优先一步到位调用 im_messenger(action="send_text"|"send_file"|"read_recent", app="${id}", recipient="<精确联系人或群名>", text="<消息内容>")。`,
+    `若仅需打开聊天会话而不发送内容，调用 im_messenger(action="open_chat", app="${id}", recipient="<精确联系人或群名>") 或 run_app_skill(skill="${id}", target="<精确联系人、群名或条目标题>")。`,
+    '工具会自动完成搜索焦点校验、唯一匹配或重名候选提示、抬头核对与发送前确认；受阻或有重名时请根据返回提示请用户确认，切勿盲目在屏幕上猜测坐标回车。'
   ].join('\n');
   return {
     id: id === 'lark' ? 'skill_feishu' : `skill_${id}`, appName: label, icon, keywords,

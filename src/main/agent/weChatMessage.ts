@@ -30,6 +30,20 @@ export function parseWeChatMessage(prompt: string): WeChatMessage | undefined {
     return;
   }
 
+  // Direct conversational question pattern: e.g. "在微信上帮我问一下 静静，今天几点下班" / "微信问下张三在不在"
+  const directAsk =
+    /^(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*(?:打开|切换到|去|在|用|通过)?\s*(?:微信|wechat)(?:\s*app|\s*客户端|\s*应用)?(?:中|里|上)?\s*[,，]?\s*(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*问(?:一下|下|问)?\s*([\p{L}\p{N}_.· -]{1,24}?)\s*(?:[,，:：]\s*|\s+)([^\r\n]+)$/iu.exec(
+      request
+    );
+  if (directAsk) {
+    const askRecipient = directAsk[1].trim();
+    const askClause = directAsk[2].trim().replace(/[。.!！]+$/, '');
+    if (askRecipient && !/、|群发|所有人/.test(askRecipient) && askClause && [...askClause].length <= 360) {
+      const qText = /[？?]$/.test(askClause) ? askClause : `${askClause}？`;
+      return { recipient: askRecipient, text: qText };
+    }
+  }
+
   const match =
     /^(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*(?:打开|切换到|去|在|用|通过)?\s*(?:微信|wechat)(?:\s*app|\s*客户端|\s*应用)?(?:中|里|上)?\s*[,，]?\s*(?:帮我)?\s*(?:给|向|找|对)\s*([\p{L}\p{N}_.· -]{1,32}?)\s*(?:发送|发|回|带)(?:(?:一)?(?:条(?:微信|消息)?|句(?:话)?|个(?:消息|微信|话)?)|消息|微信|话)?(.*)$/iu.exec(
       request
@@ -267,11 +281,11 @@ type Driver = Pick<
   | 'clickVerifiedWindowText'
   | 'pasteTextNonDestructive'
 > &
-  Partial<Pick<OSDriver, 'pressVerifiedWindowEnter' | 'pasteFilesNonDestructive'>>;
+  Partial<Pick<OSDriver, 'pressVerifiedWindowEnter' | 'pasteFilesNonDestructive' | 'checkPermissions'>>;
 
 export type SendResult = { status: 'sent' | 'blocked' | 'uncertain'; detail: string; candidates?: string[] };
 
-async function openVerifiedWeChatConversation(
+export async function openVerifiedWeChatConversation(
   recipient: string,
   driver: Driver,
   signal: AbortSignal,
@@ -285,6 +299,21 @@ async function openVerifiedWeChatConversation(
     }
   | { ok: false; detail: string; candidates?: string[] }
 > {
+  if (driver.checkPermissions) {
+    const perms = await driver.checkPermissions().catch(() => undefined);
+    if (perms && perms.platform === 'darwin' && (!perms.accessibility || !perms.screenRecording)) {
+      const missing = [
+        !perms.accessibility ? '「辅助功能」' : '',
+        !perms.screenRecording ? '「屏幕录制」' : ''
+      ]
+        .filter(Boolean)
+        .join('和');
+      return {
+        ok: false,
+        detail: `当前正在运行的 PetPilot 实例尚未获得 macOS ${missing}授权（注意：若电脑上有多个旧打包版 PetPilot.app，系统设置里的旧开关不会对当前运行程序生效！请打开工作台「设置 → 系统授权」，点击「在访达中定位当前运行的 PetPilot.app」将其拖入系统隐私列表，然后点击「一键重启应用」即可永久生效）。`
+      };
+    }
+  }
   const poll = async <T>(
     check: (frame: WindowText) => T | undefined | Promise<T | undefined>,
     timeoutMs = 3900
@@ -335,13 +364,15 @@ async function openVerifiedWeChatConversation(
   const searchFocus = (frame: WindowText) =>
     frame.windowId === first.windowId && frame.searchFocused ? true : undefined;
   let focused = first.searchFocused || ((await key('cmd+f')) && (await poll(searchFocus, 950)));
-  if (!focused && first.width >= 520 && first.height >= 360) {
+  if (!focused && first.width >= 480 && first.height >= 340) {
+    // WeChat 4.x empty search box may not draw a green border or "取消" button until text is entered;
+    // click the top-left search box & trigger cmd+f so focus is guaranteed in the search field!
     const frame = await driver.readWindowText(bundle);
     if (
       frame?.windowId === first.windowId &&
-      (await click({ x: frame.x + 120, y: frame.y + 32 }))
+      (await click({ x: frame.x + 120, y: frame.y + 34 }))
     ) {
-      focused = await poll(searchFocus, 1400);
+      focused = (await poll(searchFocus, 900)) || (await key('cmd+f'));
     }
   }
   if (!focused) {
@@ -357,20 +388,39 @@ async function openVerifiedWeChatConversation(
 
   const match = await poll(async (frame) => {
     if (frame.windowId !== first.windowId) return { error: '微信窗口已改变。' };
-    if (frame.searchValue !== undefined && normalize(frame.searchValue) !== normalize(recipient)) {
-      return;
-    }
 
     // 1. Check WeChat 3.8 floating search popup window first
     const popup = await driver.readWindowText(bundle, true);
+    const hasFloatingPopup = Boolean(
+      popup && popup.primaryWindowId === first.windowId && popup.windowId !== first.windowId
+    );
+
+    // Verify searchValue when reliably extracted; on WeChat 4.x pill inputs where input OCR may be empty,
+    // allow matching when search overlay or floating popup is visibly active!
+    const sv = normalize(frame.searchValue ?? '');
+    const wantedNorm = normalize(recipient);
+    if (
+      frame.searchValue !== undefined &&
+      sv.length > 0 &&
+      !sv.includes(wantedNorm) &&
+      !wantedNorm.includes(sv) &&
+      !hasFloatingPopup &&
+      !frame.searchFocused
+    ) {
+      return;
+    }
+    if (frame.searchValue !== undefined && sv === '' && !hasFloatingPopup && !frame.searchFocused) {
+      return;
+    }
+
     let targetWindowId = first.windowId;
     let searchRes: { exactHits: OcrTextBlock[]; partialSuggestions: string[] };
 
-    if (popup && popup.primaryWindowId === first.windowId && popup.windowId !== first.windowId) {
+    if (hasFloatingPopup && popup) {
       targetWindowId = popup.windowId;
       searchRes = findRecipientRows(popup, recipient);
     } else {
-      // 2. Fallback to WeChat 4.0 inline left-pane search overlay inside the main window!
+      // 2. Fallback to WeChat 4.0/4.2 inline left-pane search overlay inside the main window!
       searchRes = findRecipientRows(frame, recipient, { inlineLeftSidebarOnly: true });
     }
 

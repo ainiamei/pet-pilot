@@ -238,6 +238,25 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
       {!desktopAvailable && (
         <div className="workbench-context-note" role="status">网页界面预览。任务执行和受控浏览器在 PetPilot 桌面 App 中可用。</div>
       )}
+      {desktopAvailable && model.permissions.platform === 'darwin' && (!model.permissions.accessibility || !model.permissions.screenRecording) && (
+        <div className="workbench-context-note" role="status" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <span>
+            ⚠️ 当前运行实例缺少 macOS {[!model.permissions.accessibility && '辅助功能', !model.permissions.screenRecording && '屏幕录制'].filter(Boolean).join('与')}权限（操作微信等桌面软件必开；若系统设置里已勾旧副本，请点「定位当前应用」拖入系统隐私列表后重启）：
+          </span>
+          <button type="button" className="link-btn" onClick={() => void window.pilotAPI.revealRunningApp()}>📂 定位当前应用</button>
+          {!model.permissions.accessibility && (
+            <button type="button" className="link-btn" onClick={() => void window.pilotAPI.requestPermissions('accessibility')}>开启辅助功能</button>
+          )}
+          {!model.permissions.screenRecording && (
+            <button type="button" className="link-btn" onClick={() => void window.pilotAPI.requestPermissions('screen-recording')}>开启屏幕录制</button>
+          )}
+          <button type="button" className="link-btn" onClick={() => void window.pilotAPI.relaunchApp()}>🔄 授权后重启生效</button>
+          <button type="button" className="link-btn" onClick={async () => {
+            const next = await window.pilotAPI.checkPermissions();
+            if (next) model.setPermissions(next);
+          }}>刷新状态</button>
+        </div>
+      )}
       {runningElsewhere && (
         <div className="workbench-context-note">
           <span>另一会话正在执行</span>
