@@ -46,3 +46,30 @@ export function bindMacroParameters(skill: AppSkillDefinition, supplied: unknown
     return { ...step, text: value };
   });
 }
+
+const SKILL_INVOCATION_CUE_RE = /(?:用|运行|执行|调用|走|按|重放|启动)[^，。,；;\n]{0,20}(?:技能|流程|宏|模板)|(?:技能|宏)[:：]/u;
+
+export function matchRecordedSkillByPrompt(
+  prompt: string,
+  customSkills: AppSkillDefinition[] = []
+): AppSkillDefinition | undefined {
+  const text = prompt.trim().toLowerCase();
+  if (!text || !SKILL_INVOCATION_CUE_RE.test(text)) return undefined;
+  const replayable = customSkills.filter((sk) => !sk.builtin && Boolean(sk.macroSteps?.length));
+  if (replayable.length === 0) return undefined;
+
+  let best: { skill: AppSkillDefinition; score: number } | undefined;
+  for (const skill of replayable) {
+    let score = 0;
+    const appName = (skill.appName || '').trim().toLowerCase();
+    if (appName && text.includes(appName)) score += 10 + appName.length;
+    for (const kw of skill.keywords || []) {
+      const clean = kw.trim().toLowerCase();
+      if (clean && clean.length >= 2 && text.includes(clean)) score += 5 + clean.length;
+    }
+    if (score > 0 && (!best || score > best.score)) {
+      best = { skill, score };
+    }
+  }
+  return best?.skill;
+}

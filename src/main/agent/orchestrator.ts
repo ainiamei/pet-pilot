@@ -53,6 +53,7 @@ import { PluginManager } from '../plugins/pluginManager';
 import { LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import { AppStore } from '../store/appStore';
 import { matchRelevantAppSkills } from './appSkills';
+import { matchRecordedSkillByPrompt } from '../drivers/macroParameters';
 import { ModelRouter } from './modelRouter';
 import { actionPreview } from './actionApproval';
 import { BrowserEffectJournal, browserDraftOnly, draftFieldInstruction, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect } from './browserEffects';
@@ -1462,7 +1463,11 @@ export class AgentOrchestrator {
       const platformName =
         process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
 
-      const matchedSkillPrompt = isolated ? undefined : matchRelevantAppSkills(original.content, settings.customSkills || [], process.platform, params.skillId);
+      const matchedRecordedSkill = !restricted && !handoffOrigin && !isolated
+        ? (params.skillId ? settings.customSkills?.find((s) => s.id === params.skillId) : matchRecordedSkillByPrompt(original.content, settings.customSkills || []))
+        : undefined;
+      const effectiveSkillId = params.skillId || matchedRecordedSkill?.id;
+      const matchedSkillPrompt = isolated ? undefined : matchRelevantAppSkills(original.content, settings.customSkills || [], process.platform, effectiveSkillId);
 
       const memory = restricted ? undefined : recallMemory(settings.memories ?? [], original.content);
       recalledMemoryIds = memory?.ids ?? [];
@@ -1745,8 +1750,8 @@ ${message.attachmentDescription}` : '';
         const isBundledText = this.modelRouter.usesBundledText(settings.ai);
         const hasImMessenger = availableTools.some((t) => t.function.name === 'im_messenger');
         const requestTools = availableTools.filter((tool) => {
-          if (tool.function.name === 'replay_recorded_skill') return Boolean(params.skillId && this.replayRecordedSkill &&
-            settings.customSkills?.some((skill) => skill.id === params.skillId && skill.macroSteps?.length));
+          if (tool.function.name === 'replay_recorded_skill') return Boolean(effectiveSkillId && this.replayRecordedSkill &&
+            settings.customSkills?.some((skill) => skill.id === effectiveSkillId && skill.macroSteps?.length));
           if (tool.function.name === 'browser_fill_fields') return scopedBrowserPage && this.browserEngine.hasMultipleNamedFields();
           if (tool.function.name === 'browser_diagnostics') return Boolean(diagnostics &&
             (troubleshooting || diagnostics.loadError || diagnostics.errorCount || (diagnostics.status ?? 0) >= 400));
@@ -2162,7 +2167,7 @@ ${message.attachmentDescription}` : '';
           };
           try {
             if (malformedArgs) throw new Error('工具参数不完整，未执行。请按工具定义重新生成参数。');
-            if (!allowedTools.has(requested.name) || (tc.name === 'replay_recorded_skill' && !params.skillId)) {
+            if (!allowedTools.has(requested.name) || (tc.name === 'replay_recorded_skill' && !effectiveSkillId)) {
               throw new Error(restricted ? '该工具需要在桌面端运行。' : '当前执行模式未开放该工具。');
             }
             if (firstReadTools && (!firstReadTools.has(requested.name) || mutating)) {
@@ -2470,7 +2475,7 @@ ${message.attachmentDescription}` : '';
                   return denied;
                 } : undefined,
                 workspaceTools: this.workspaceTools,
-                replayRecordedSkill: params.skillId && !restricted ? this.replayRecordedSkill : undefined,
+                replayRecordedSkill: effectiveSkillId && !restricted ? this.replayRecordedSkill : undefined,
                 modelRouter: this.modelRouter,
                 knowledgeBase: this.knowledgeBase,
                 swarmRunner: this.swarmRunner,

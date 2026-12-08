@@ -160,19 +160,48 @@ export class DemoRecorder {
     const observed = await this.osDriver.inspectElementAtPoint(x, y);
     if (observed.ok && observed.trusted && !observed.isSelf && matches(observed)) return { step };
     const foreground = await this.osDriver.observeDesktopContext();
-    if (!foreground.trusted || foreground.isSelf || !foreground.appName) return;
-    const tree = await this.osDriver.inspectAppSemanticTree(foreground.appName);
-    const candidates = tree.elements.filter((node) => matches(node) && node.x >= live.x && node.y >= live.y &&
-      node.x < live.x + live.width && node.y < live.y + live.height);
-    if (!tree.trusted || candidates.length !== 1) return;
-    const target = candidates[0];
-    const hit = await this.osDriver.inspectElementAtPoint(target.x, target.y);
-    if (!hit.ok || !hit.trusted || hit.isSelf || !matches(hit)) return;
-    const repair = {
-      x: Math.round(step.window.x + (target.x - live.x) * step.window.width / live.width),
-      y: Math.round(step.window.y + (target.y - live.y) * step.window.height / live.height)
-    };
-    return { step: { ...step, window: live, x: target.x, y: target.y }, repair };
+    if (foreground.trusted && !foreground.isSelf && foreground.appName) {
+      const tree = await this.osDriver.inspectAppSemanticTree(foreground.appName);
+      const candidates = tree.elements.filter((node) => matches(node) && node.x >= live.x && node.y >= live.y &&
+        node.x < live.x + live.width && node.y < live.y + live.height);
+      if (tree.trusted && candidates.length === 1) {
+        const target = candidates[0];
+        const hit = await this.osDriver.inspectElementAtPoint(target.x, target.y);
+        if (hit.ok && hit.trusted && !hit.isSelf && matches(hit)) {
+          const repair = {
+            x: Math.round(step.window.x + (target.x - live.x) * step.window.width / live.width),
+            y: Math.round(step.window.y + (target.y - live.y) * step.window.height / live.height)
+          };
+          return { step: { ...step, window: live, x: target.x, y: target.y }, repair };
+        }
+      }
+    }
+
+    // Teach-by-Demo 2.0: Vision-OCR text anchor self-healing for self-drawn Electron/Qt/OA/ERP apps where AX tree lacks buttons!
+    if (process.platform === 'darwin' && typeof (this.osDriver as Partial<OSDriver>).readWindowText === 'function') {
+      const frame = await this.osDriver.readWindowText(live.id).catch(() => undefined);
+      if (frame && frame.blocks.length > 0) {
+        const normLabel = anchor.label.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+        const ocrHits = frame.blocks.filter(
+          (b) =>
+            b.confidence >= 0.8 &&
+            b.text.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase() === normLabel &&
+            b.x >= live.x &&
+            b.y >= live.y &&
+            b.x < live.x + live.width &&
+            b.y < live.y + live.height
+        );
+        if (ocrHits.length === 1) {
+          const ocrTarget = ocrHits[0];
+          const repair = {
+            x: Math.round(step.window.x + (ocrTarget.x - live.x) * step.window.width / live.width),
+            y: Math.round(step.window.y + (ocrTarget.y - live.y) * step.window.height / live.height)
+          };
+          return { step: { ...step, window: live, x: ocrTarget.x, y: ocrTarget.y }, repair };
+        }
+      }
+    }
+    return;
   }
 
   async startRecording(target?: { appId: string; windowId: string }): Promise<DemoRecorderState> {

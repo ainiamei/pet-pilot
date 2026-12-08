@@ -22,7 +22,9 @@ buildSync({
       "export { hasCrossAppRelayIntent, pickMatchingFileFromContext, resolveDeicticFilePlaceholder } from './src/main/agent/contextRelay';",
       "export { listRecentDownloads } from './src/main/connectors/ambientContext';",
       "export { LocalKnowledgeBase, listPersonalPresetFolders } from './src/main/rag/localKnowledgeBase';",
-      "export { resolveRemoteFileFetch, formatProactiveDigest, buildDownloadProactiveHint } from './src/main/agent/proactiveCopilot';"
+      "export { resolveRemoteFileFetch, formatProactiveDigest, buildDownloadProactiveHint } from './src/main/agent/proactiveCopilot';",
+      "export { DemoRecorder } from './src/main/drivers/demoRecorder';",
+      "export { matchRecordedSkillByPrompt } from './src/main/drivers/macroParameters';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -63,7 +65,9 @@ const {
   listPersonalPresetFolders,
   resolveRemoteFileFetch,
   formatProactiveDigest,
-  buildDownloadProactiveHint
+  buildDownloadProactiveHint,
+  DemoRecorder,
+  matchRecordedSkillByPrompt
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -664,6 +668,62 @@ async function runAll() {
   assert.match(digestText, /给客户发报价/);
   assert.match(digestText, /2026报价单\.pdf/);
   console.log('PASS 13. Proactive Copilot & Remote /fetch safely return matched local files and build executive digests');
+
+  // 14. P2-6: Teach-by-Demo 2.0 (Vision-OCR anchor self-healing on moved self-drawn buttons + natural-language skill matching)
+  const customReimburseSkill = {
+    id: 'skill_oa_reimburse',
+    appName: 'OA报销',
+    keywords: ['报销', '打车发票'],
+    icon: '🧾',
+    summary: '自动填写报销单并点击提交',
+    macPlaybook: '重放报销宏',
+    winPlaybook: '重放报销宏',
+    builtin: false,
+    macroPlatform: process.platform,
+    parameters: [{ key: 'text1', label: '金额', required: true }],
+    macroSteps: [
+      {
+        at: 0,
+        kind: 'left',
+        x: 200,
+        y: 300,
+        window: { id: 'com.corp.oa', title: '报销单', x: 0, y: 0, width: 900, height: 600 },
+        semanticAnchor: { role: 'Button', label: '提交报销' }
+      }
+    ]
+  };
+  const nlMatched = matchRecordedSkillByPrompt('帮我用报销技能把今天 68 元打车发票填进去', [customReimburseSkill]);
+  assert.equal(nlMatched?.id, 'skill_oa_reimburse');
+
+  if (process.platform === 'darwin') {
+    const played = [];
+    const ocrHealDriver = {
+      focusMacroApp: async () => {},
+      macroWindow: async () => ({ id: 'com.corp.oa', title: '报销单', x: 0, y: 0, width: 900, height: 600 }),
+      // AX tree returns empty (simulating self-drawn Electron/Qt OA client!)
+      inspectElementAtPoint: async () => ({ ok: false, trusted: false, isSelf: false }),
+      observeDesktopContext: async () => ({ trusted: false, isSelf: false }),
+      // Apple Vision OCR finds "提交报销" moved 95px down to (205, 395)!
+      readWindowText: async () => ({
+        windowId: 77,
+        primaryWindowId: 77,
+        x: 0,
+        y: 0,
+        width: 900,
+        height: 600,
+        blocks: [block('提交报销', 205, 395)]
+      }),
+      playMacroStep: async (step) => {
+        played.push({ x: step.x, y: step.y });
+        return { ok: true };
+      }
+    };
+    const recorder = new DemoRecorder(ocrHealDriver);
+    const replayRes = await recorder.replay(customReimburseSkill, { text1: '68' });
+    assert.equal(replayRes.ok, true, replayRes.error);
+    assert.deepEqual(played, [{ x: 205, y: 395 }]);
+  }
+  console.log('PASS 14. Teach-by-Demo 2.0 self-heals moved self-drawn buttons via Vision OCR and matches skills by natural language');
 }
 
 app.whenReady().then(async () => {
