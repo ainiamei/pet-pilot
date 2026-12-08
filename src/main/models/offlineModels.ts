@@ -45,16 +45,28 @@ function files(config: ModelPaths = {}) {
   const managedImage = registry.selectedWeight('image');
   const selectedText = modelPath(config.localTextModelPath, '.gguf');
   const selectedImage = modelPath(config.localImageModelPath, '.safetensors');
+  const bundledMmproj = path.join(root, 'models', 'text-mmproj.gguf');
+  const userMmproj = path.join(app.getPath('userData'), 'offline-models', 'text-mmproj.gguf');
+  const textMmproj = fileInfo(userMmproj) ? userMmproj : fileInfo(bundledMmproj) ? bundledMmproj : undefined;
   return {
     server: path.join(root, 'llama', 'llama-server' + exe),
     embedding: path.join(root, 'models', 'embedding.gguf'),
     diffusion: path.join(root, 'diffusion', 'sd-cli' + exe),
     text: managedText?.file ?? selectedText ?? path.join(root, 'models', 'text.gguf'),
+    textMmproj,
     image: managedImage?.file ?? selectedImage ?? path.join(root, 'models', 'image.safetensors'),
     textAlias: managedText ? 'PetPilot-Managed' : selectedText ? 'PetPilot-Local' : textModel,
     textName: managedText?.version ?? (selectedText ? path.basename(selectedText) : textModel),
     imageName: managedImage?.version ?? (selectedImage ? path.basename(selectedImage) : imageModel)
   };
+}
+
+export function resolveUnifiedTextVisionMmproj(): { textPath: string; mmprojPath: string; serverPath: string } | undefined {
+  const f = files();
+  if (fileInfo(f.server) && fileInfo(f.text) && f.textMmproj && fileInfo(f.textMmproj)) {
+    return { textPath: f.text, mmprojPath: f.textMmproj, serverPath: f.server };
+  }
+  return undefined;
 }
 
 function fileInfo(file: string) {
@@ -140,7 +152,7 @@ let embeddingServer: LocalServer | undefined;
 let embeddingIdle: ReturnType<typeof setTimeout> | undefined;
 let quitting = false;
 
-async function startServer(instance: LocalServer, server: string, text: string, model: string, signal?: AbortSignal, embeddings = false) {
+async function startServer(instance: LocalServer, server: string, text: string, model: string, signal?: AbortSignal, embeddings = false, mmproj?: string) {
   const isCurrent = () => !quitting && !signal?.aborted && (activeServer === instance || probeServer === instance || embeddingServer === instance);
   const port = await localPort();
   signal?.throwIfAborted();
@@ -153,6 +165,10 @@ async function startServer(instance: LocalServer, server: string, text: string, 
   if (embeddings) args.push('--embedding', '--pooling', 'cls', '--n-gpu-layers', '0');
   else {
     args.push('--jinja');
+    if (mmproj && fileInfo(mmproj)) {
+      args.push('--mmproj', mmproj, '--image-max-tokens', bundledCpu ? '512' : '1024');
+      if (bundledCpu) args.push('--no-mmproj-offload');
+    }
     if (process.platform === 'darwin') args.push('--n-gpu-layers', constrainedMac ? '0' : '99');
     if (bundledCpu) args.push('--threads', bundledCpuThreads, '--batch-size', '256', '--ubatch-size', '128', '--no-warmup');
   }
@@ -204,19 +220,20 @@ export async function withBundledText<T>(
   runInference: (resolved: AIModelConfig) => Promise<T>
 ): Promise<T> {
   signal?.throwIfAborted();
-  const { server, text, textAlias } = files(config);
+  const { server, text, textAlias, textMmproj } = files(config);
   const info = fileInfo(text);
   if (!info || !fileInfo(server)) throw new Error('没有找到内置推理引擎或模型，请安装包含模型的离线版。');
   if (quitting) throw new Error('应用正在退出。');
 
-  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size].join('\n');
+  const mmInfo = textMmproj ? fileInfo(textMmproj) : undefined;
+  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size, textMmproj || '', mmInfo?.size || 0].join('\n');
   if (activeServer && activeServer.identity !== identity) {
     if (activeServer.users) throw new Error('正在使用原模型。请在推理结束后切换模型。');
     activeServer.child?.kill();
     activeServer = undefined;
   }
   const instance = activeServer ??= { identity, users: 0 };
-  const startup = instance.ready ??= startServer(instance, server, text, textAlias).catch((error) => {
+  const startup = instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj).catch((error) => {
     if (activeServer === instance) activeServer = undefined;
     throw error;
   });

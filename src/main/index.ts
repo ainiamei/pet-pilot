@@ -29,7 +29,7 @@ import type { CanvasChange, MailConnectorSettings, MorningBriefAction } from '..
 import { RemoteGateway } from './remote/remoteGateway';
 import { RemoteChannels } from './remote/remoteSettings';
 import { checkOfflineModelFile, managedOfflineModels, offlineModelStatus, stopOfflineModels, useBundledText } from './models/offlineModels';
-import { offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
+import { installQwen35VisionProjector, offlineVisionModelName, offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
 import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type TaskInput } from './agent/durableTasks';
@@ -1596,8 +1596,13 @@ function registerIPC(): void {
   ipcMain.handle('pilot:offline-model-status', (_e, config) => ({
     ...offlineModelStatus(config ?? store.getSettings().ai),
     visionReady: offlineVisionReady(),
-    visionModel: OFFLINE_VISION_MODEL
+    visionModel: offlineVisionModelName()
   }));
+  ipcMain.handle('pilot:install-offline-vision', async () => {
+    return installQwen35VisionProjector((progress) => {
+      broadcastToAll('pilot:offline-vision-progress', progress);
+    });
+  });
   ipcMain.handle('pilot:model-version-status', () => managedOfflineModels().status());
   ipcMain.handle('pilot:cancel-model-version', () => managedOfflineModels().cancel());
   ipcMain.handle('pilot:install-model-version', async () => {

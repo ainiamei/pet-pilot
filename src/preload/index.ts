@@ -61,6 +61,13 @@ const pilotAPI = {
   checkWorkspaceAccess: () => ipcRenderer.invoke('pilot:check-workspace-access'),
   offlineModelStatus: (config?: { localTextModelPath?: string; localImageModelPath?: string }) =>
     ipcRenderer.invoke('pilot:offline-model-status', config),
+  installOfflineVision: (): Promise<{ ok: boolean; filePath?: string; sizeBytes?: number; error?: string }> =>
+    ipcRenderer.invoke('pilot:install-offline-vision'),
+  onOfflineVisionProgress: (callback: (progress: { percent: number; receivedMb: number; totalMb: number; status: string }) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: any) => callback(progress);
+    ipcRenderer.on('pilot:offline-vision-progress', handler);
+    return () => ipcRenderer.removeListener('pilot:offline-vision-progress', handler);
+  },
   chooseOfflineModel: (kind: 'text' | 'image') => ipcRenderer.invoke('pilot:choose-offline-model', kind),
   modelVersionStatus: () => ipcRenderer.invoke('pilot:model-version-status'),
   installModelVersion: () => ipcRenderer.invoke('pilot:install-model-version'),

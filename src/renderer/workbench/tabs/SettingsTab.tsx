@@ -20,8 +20,16 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
     textModel: string; imageModel: string; visionModel: string;
   }>();
   const [offlineRevision, setOfflineRevision] = useState(0);
+  const [visionDownloading, setVisionDownloading] = useState(false);
+  const [visionProgress, setVisionProgress] = useState('');
   const localTextModelPath = settings?.ai.localTextModelPath;
   const localImageModelPath = settings?.ai.localImageModelPath;
+  useEffect(() => {
+    const unsub = window.pilotAPI?.onOfflineVisionProgress?.((p: { percent: number; receivedMb: number; totalMb: number; status: string }) => {
+      setVisionProgress(p.totalMb > 0 ? `${p.status} ${p.percent}% (${p.receivedMb}/${p.totalMb} MB)` : p.status);
+    });
+    return () => { unsub?.(); };
+  }, []);
   useEffect(() => {
     let active = true;
     window.pilotAPI?.offlineModelStatus({ localTextModelPath, localImageModelPath }).then((status: typeof offline) => {
@@ -76,11 +84,39 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
               <option value="configured">仅用已配置的服务</option>
             </select>
           </div>
-          {offline && <p className="settings-hint" role="status">
-            本地推理 {offline.textReady ? offline.textModel + ' 已就绪' : '需要离线版'}<br />
-            本地绘图 {offline.imageReady ? offline.imageModel + ' 已就绪' : '需要离线版'}<br />
-            本地视觉 {offline.visionReady ? offline.visionModel + ' 已就绪' : '需要包含视觉权重的离线版'}
-          </p>}
+          {offline && <div className="settings-hint" role="status">
+            <div>本地推理：{offline.textReady ? offline.textModel + ' 已就绪' : '需要离线版'}</div>
+            <div>本地绘图：{offline.imageReady ? offline.imageModel + ' 已就绪' : '需要离线版'}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+              <span>本地视觉：{offline.visionReady ? offline.visionModel + ' 已就绪' : '未安装视觉投影权重 (mmproj)'}</span>
+              {!offline.visionReady && offline.textReady && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  disabled={visionDownloading}
+                  onClick={async () => {
+                    setVisionDownloading(true);
+                    setVisionProgress('正在连接视觉权重镜像…');
+                    try {
+                      const res = await window.pilotAPI.installOfflineVision();
+                      if (res.ok) {
+                        setOfflineRevision((n) => n + 1);
+                        flashBanner('Qwen3.5-4B 原生多模态视觉看屏能力已补齐！');
+                      } else {
+                        flashBanner(res.error || '视觉权重下载失败');
+                      }
+                    } finally {
+                      setVisionDownloading(false);
+                    }
+                  }}
+                >
+                  {visionDownloading ? '下载中…' : '👁️ 一键补齐 Qwen3.5-4B 视觉看屏'}
+                </button>
+              )}
+            </div>
+            {visionProgress && <div style={{ fontSize: 11, opacity: 0.85, marginTop: 2 }}>{visionProgress}</div>}
+          </div>}
         </div>
         <div className="grid-2">
           {(['text', 'image'] as const).map((kind) => {

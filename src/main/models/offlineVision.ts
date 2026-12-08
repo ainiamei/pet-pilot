@@ -1,16 +1,30 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { statSync } from 'node:fs';
+import { createWriteStream, statSync } from 'node:fs';
+import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { totalmem } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { app, nativeImage } from 'electron';
-import { bundledCpu, bundledCpuThreads, releaseIdleBundledText } from './offlineModels';
+import {
+  bundledCpu,
+  bundledCpuThreads,
+  releaseIdleBundledText,
+  resolveUnifiedTextVisionMmproj,
+  withBundledText
+} from './offlineModels';
 
 export const OFFLINE_VISION_MODEL = 'Qwen3-VL-2B-Instruct';
+export const UNIFIED_QWEN35_VISION_LABEL = 'Qwen3.5-4B (原生多模态共享引擎)';
 const idleMs = bundledCpu || totalmem() <= 12 * 2 ** 30 ? 8000 : 45000;
+
+export const QWEN35_MMPROJ_MIRRORS = [
+  'https://hf-mirror.com/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf',
+  'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf',
+  'https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/main/mmproj-Qwen3.5-4B-F16.gguf'
+] as const;
 
 function visionFiles() {
   const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT;
@@ -24,7 +38,7 @@ function visionFiles() {
   };
 }
 
-export function offlineVisionReady(): boolean {
+function hasDedicatedVision(): boolean {
   return Object.values(visionFiles()).every((file) => {
     try {
       const info = statSync(file, { throwIfNoEntry: false });
@@ -33,6 +47,115 @@ export function offlineVisionReady(): boolean {
       return false;
     }
   });
+}
+
+export function offlineVisionMode(): 'dedicated_vl' | 'unified_qwen35' | 'missing' {
+  if (hasDedicatedVision()) return 'dedicated_vl';
+  if (resolveUnifiedTextVisionMmproj()) return 'unified_qwen35';
+  return 'missing';
+}
+
+export function offlineVisionModelName(): string {
+  const mode = offlineVisionMode();
+  if (mode === 'unified_qwen35') return UNIFIED_QWEN35_VISION_LABEL;
+  return OFFLINE_VISION_MODEL;
+}
+
+export function offlineVisionReady(): boolean {
+  return offlineVisionMode() !== 'missing';
+}
+
+export interface VisionDownloadProgress {
+  percent: number;
+  receivedMb: number;
+  totalMb: number;
+  status: string;
+}
+
+export async function installQwen35VisionProjector(
+  onProgress?: (progress: VisionDownloadProgress) => void,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; filePath?: string; sizeBytes?: number; error?: string }> {
+  const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT;
+  const targetDir = !app.isPackaged || wsRoot
+    ? path.join(wsRoot || app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`, 'models')
+    : path.join(app.getPath('userData'), 'offline-models');
+  await mkdir(targetDir, { recursive: true });
+  const targetFile = path.join(targetDir, 'text-mmproj.gguf');
+  const tmpFile = `${targetFile}.downloading-${process.pid}`;
+
+  let lastError = '无法连接视觉模型镜像源';
+  for (const url of QWEN35_MMPROJ_MIRRORS) {
+    signal?.throwIfAborted();
+    try {
+      onProgress?.({ percent: 0, receivedMb: 0, totalMb: 0, status: `正在连接 ${new URL(url).hostname}…` });
+      const res = await fetch(url, { redirect: 'follow', signal });
+      if (!res.ok || !res.body) {
+        lastError = `HTTP ${res.status} (${url})`;
+        continue;
+      }
+      const totalBytes = Number(res.headers.get('content-length') || 0);
+      const writer = createWriteStream(tmpFile);
+      const reader = res.body.getReader();
+      let received = 0;
+      let lastReport = 0;
+      try {
+        while (true) {
+          signal?.throwIfAborted();
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += value.byteLength;
+          writer.write(Buffer.from(value));
+          const now = Date.now();
+          if (now - lastReport > 220) {
+            lastReport = now;
+            onProgress?.({
+              percent: totalBytes > 0 ? Math.min(99, Math.round((received / totalBytes) * 100)) : 0,
+              receivedMb: Number((received / 1048576).toFixed(1)),
+              totalMb: Number((totalBytes / 1048576).toFixed(1)),
+              status: '正在下载 Qwen3.5-4B 视觉投影权重 (mmproj)…'
+            });
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          writer.once('error', reject);
+          writer.end(() => resolve());
+        });
+      } catch (err) {
+        writer.destroy();
+        await rm(tmpFile, { force: true }).catch(() => {});
+        throw err;
+      }
+
+      // Validate GGUF magic header ("GGUF")
+      const fh = await open(tmpFile, 'r');
+      const magic = Buffer.alloc(4);
+      try {
+        await fh.read(magic, 0, 4, 0);
+      } finally {
+        await fh.close();
+      }
+      if (magic.toString('ascii') !== 'GGUF' || received < 10_000_000) {
+        await rm(tmpFile, { force: true }).catch(() => {});
+        lastError = '下载的文件不是有效的 GGUF 视觉投影权重';
+        continue;
+      }
+
+      await rename(tmpFile, targetFile);
+      releaseIdleBundledText();
+      onProgress?.({
+        percent: 100,
+        receivedMb: Number((received / 1048576).toFixed(1)),
+        totalMb: Number((received / 1048576).toFixed(1)),
+        status: 'Qwen3.5-4B 原生多模态视觉权重已就绪！'
+      });
+      return { ok: true, filePath: targetFile, sizeBytes: received };
+    } catch (err: any) {
+      if (signal?.aborted) return { ok: false, error: '已取消下载。' };
+      lastError = err?.message || String(err);
+    }
+  }
+  return { ok: false, error: `下载 Qwen3.5-4B 视觉投影权重失败：${lastError}` };
 }
 
 interface Connection {
@@ -137,9 +260,46 @@ export interface OfflineVisionReply {
 
 export async function askBundledVision(images: string[], prompt: string, options: VisionOptions): Promise<OfflineVisionReply> {
   options.signal?.throwIfAborted();
-  if (isQuitting || !offlineVisionReady()) throw new Error('内置视觉引擎或权重不可用，请安装包含视觉模型的版本。');
+  const mode = offlineVisionMode();
+  if (isQuitting || mode === 'missing') throw new Error('内置视觉引擎或权重不可用，请在「设置 → 模型服务」一键补齐 Qwen3.5-4B 视觉权重。');
   if (!images.length || images.length > 4) throw new Error('每次可识读 1 至 4 张图片。');
   const imageParts = images.map((image) => ({ type: 'image_url', image_url: { url: prepareImage(image) } }));
+
+  // Unified Single-Engine Mode: reuse the running Qwen3.5-4B llama-server with --mmproj (0 extra RAM!)
+  if (mode === 'unified_qwen35') {
+    return withBundledText(
+      { provider: 'openai', baseUrl: '', apiKey: '', mainModel: '', coderModel: '', visionModel: '', systemPrompt: '', requireApprovalForSensitive: true, shakeToTakeover: true, enableOsSandbox: false, modelMode: 'bundled' },
+      options.signal,
+      async (resolved) => {
+        const timeout = AbortSignal.timeout(bundledCpu ? 120000 : 75000);
+        const response = await fetch(resolved.baseUrl + '/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + resolved.apiKey, 'Content-Type': 'application/json' },
+          signal: options.signal ? AbortSignal.any([timeout, options.signal]) : timeout,
+          redirect: 'error',
+          body: JSON.stringify({
+            model: resolved.mainModel,
+            temperature: 0,
+            max_tokens: options.maxTokens,
+            chat_template_kwargs: { enable_thinking: false },
+            messages: [{ role: 'user', content: [...imageParts, { type: 'text', text: prompt }] }],
+            response_format: options.schema && {
+              type: 'json_schema', json_schema: { name: 'visible_matches', strict: true, schema: options.schema }
+            }
+          })
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          throw new Error(`本地多模态视觉请求失败（HTTP ${response.status}）。`);
+        }
+        const data = await response.json() as { choices?: { message?: { content?: string } }[]; usage?: OfflineVisionReply['usage'] };
+        const content = data.choices?.[0]?.message?.content?.trim();
+        if (!content) throw new Error('本地多模态视觉模型没有返回可用结果。');
+        return { content, usage: data.usage };
+      }
+    );
+  }
+
   if (!quitHookInstalled) {
     app.once('before-quit', () => {
       isQuitting = true;
