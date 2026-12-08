@@ -36,9 +36,10 @@ export function managedOfflineModels(): ModelVersionStore {
 }
 
 function files(config: ModelPaths = {}) {
-  const root = app.isPackaged
+  const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT;
+  const root = app.isPackaged && !wsRoot
     ? path.join(process.resourcesPath, 'offline')
-    : path.join(app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
+    : path.join(wsRoot || app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
   const registry = managedOfflineModels();
   const managedText = registry.selectedWeight('text');
   const managedImage = registry.selectedWeight('image');

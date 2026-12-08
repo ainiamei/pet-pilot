@@ -124,6 +124,10 @@ export class OSDriver {
   private reusableFrame?: { key: string; until: number; frame: CapturedScreen };
 
   private getBinDir(): string {
+    const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT;
+    if (wsRoot && fs.existsSync(path.join(wsRoot, 'resources', 'bin'))) {
+      return path.join(wsRoot, 'resources', 'bin');
+    }
     if (app.isPackaged) {
       return path.join(process.resourcesPath, 'bin');
     }
@@ -350,7 +354,7 @@ export class OSDriver {
   async keyInWindow(
     bundleId: string,
     windowId: number,
-    key: 'cmd+f' | 'cmd+v' | 'cmd+a' | 'escape' | 'enter' | 'cmd+enter'
+    key: 'cmd+f' | 'cmd+k' | 'cmd+v' | 'cmd+a' | 'ctrl+g' | 'cmd+shift+a' | 'space' | 'cmd+right' | 'cmd+left' | 'escape' | 'enter' | 'cmd+enter'
   ): Promise<boolean> {
     return this.windowInput(bundleId, windowId, ['key', key]);
   }

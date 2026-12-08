@@ -13,9 +13,10 @@ export const OFFLINE_VISION_MODEL = 'Qwen3-VL-2B-Instruct';
 const idleMs = bundledCpu || totalmem() <= 12 * 2 ** 30 ? 8000 : 45000;
 
 function visionFiles() {
-  const root = app.isPackaged
+  const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT;
+  const root = app.isPackaged && !wsRoot
     ? path.join(process.resourcesPath, 'offline')
-    : path.join(app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
+    : path.join(wsRoot || app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
   return {
     engine: path.join(root, 'llama', process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'),
     model: path.join(root, 'models', 'vision.gguf'),

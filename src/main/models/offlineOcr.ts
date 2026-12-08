@@ -6,8 +6,9 @@ import type { Worker } from 'tesseract.js';
 
 export async function recognizeOfflineText(file: string, digits: boolean, signal?: AbortSignal, languageHint = ''): Promise<string> {
   const deadline = AbortSignal.any([AbortSignal.timeout(25000), ...(signal ? [signal] : [])]);
-  const root = app.isPackaged ? path.join(process.resourcesPath, 'offline')
-    : path.join(app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
+  const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT;
+  const root = app.isPackaged && !wsRoot ? path.join(process.resourcesPath, 'offline')
+    : path.join(wsRoot || app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
   const langPath = path.join(root, 'ocr');
   const chinese = /繁[体體]|正體|[這讀識圖擷]|traditional chinese/i.test(languageHint) ? 'chi_tra' : 'chi_sim';
   const languages = digits ? ['eng'] : [chinese, 'eng'];

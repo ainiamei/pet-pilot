@@ -43,6 +43,15 @@ import { HarnessReplayGate } from './agent/harnessReplay';
 import { TabHandoff } from './drivers/tabHandoff';
 import { FailureLearning } from './agent/failureLearning';
 import { PersonalEvents } from './connectors/personalEvents';
+import {
+  CANONICAL_MAC_APP_PATH,
+  cleanupDuplicatePetPilotBundles,
+  getCanonicalBundleStatus,
+  installCanonicalMacApp
+} from './system/canonicalInstall';
+import { IM_APP_LABELS, saveContactAliasToMemories } from './agent/contactAlias';
+import { executeImMessengerTool } from './agent/imMessengerTool';
+import type { ChatMessage, ChatQuickAction } from '../shared/types';
 import { auditOfficeDelivery } from './office/deliveryAudit';
 import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
 import { SelectionCompanionManager } from './companion/selectionToolbar';
@@ -1279,33 +1288,140 @@ function registerIPC(): void {
 
   ipcMain.handle('pilot:check-permissions', () => osDriver.checkPermissions());
   ipcMain.handle('pilot:request-permissions', (_event, target: unknown) => osDriver.requestPermissions(target));
-  ipcMain.handle('pilot:get-app-bundle-info', async () => {
-    const exec = process.execPath || '';
-    const appMatch = exec.match(/^(.+?\.app)(?:\/|$)/);
-    const currentBundlePath = appMatch ? appMatch[1] : exec;
-    let duplicateBundles: string[] = [];
-    if (process.platform === 'darwin') {
-      try {
-        const { execFile: execCb } = await import('node:child_process');
-        const { promisify } = await import('node:util');
-        const runExec = promisify(execCb);
-        const { stdout } = await runExec(
-          '/usr/bin/mdfind',
-          ["kMDItemCFBundleIdentifier == 'com.petpilot.assistant' || kMDItemFSName == 'PetPilot.app'"],
-          { timeout: 3000 }
-        );
-        duplicateBundles = stdout
-          .split('\n')
-          .map((s) => s.trim())
-          .filter((p) => p && p !== currentBundlePath && fs.existsSync(p));
-      } catch {}
+  ipcMain.handle('pilot:get-app-bundle-info', () =>
+    getCanonicalBundleStatus({ userDataDir: app.getPath('userData') })
+  );
+  ipcMain.handle('pilot:install-canonical-app', async (_event, opts?: { relaunch?: boolean; forceResign?: boolean }) => {
+    const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT || (!app.isPackaged ? app.getAppPath() : undefined);
+    const res = await installCanonicalMacApp({
+      workspaceRoot: wsRoot,
+      userDataDir: app.getPath('userData'),
+      isStandalonePackaged: app.isPackaged && !process.env.PETPILOT_WORKSPACE_ROOT,
+      cleanDuplicates: true,
+      forceResign: Boolean(opts?.forceResign),
+      trashFn: (target) => shell.trashItem(target)
+    });
+    if (res.ok && opts?.relaunch !== false && process.platform === 'darwin') {
+      res.relaunching = true;
+      setTimeout(() => {
+        void import('node:child_process').then(({ spawn }) => {
+          const child = spawn('/usr/bin/open', ['-a', CANONICAL_MAC_APP_PATH], {
+            detached: true,
+            stdio: 'ignore'
+          });
+          child.unref();
+          isQuitting = true;
+          app.exit(0);
+        });
+      }, 280);
     }
-    return { currentBundlePath, duplicateBundles };
+    return res;
   });
+  ipcMain.handle('pilot:cleanup-duplicate-apps', async () => {
+    const cleaned = await cleanupDuplicatePetPilotBundles({
+      trashFn: (target) => shell.trashItem(target)
+    });
+    return { ok: true, cleaned };
+  });
+  ipcMain.handle(
+    'pilot:resolve-contact-choice',
+    async (
+      _event,
+      payload: {
+        sessionId: string;
+        choice: NonNullable<ChatQuickAction['contactChoice']>;
+      }
+    ) => {
+      const { sessionId, choice } = payload;
+      const currentSettings = store.getSettings();
+      const nextMemories = saveContactAliasToMemories(
+        currentSettings.memories || [],
+        choice.app,
+        choice.alias,
+        choice.resolvedName,
+        sessionId
+      );
+      const updatedSettings = store.updateSettings({ memories: nextMemories });
+      broadcastToAll('pilot:settings-updated', updatedSettings);
+
+      const session = store.getSession(sessionId);
+      if (!session) return { ok: false, error: '会话不存在' };
+
+      const appLabel = IM_APP_LABELS[choice.app] || '微信';
+      const userConfirmMsg = {
+        id: randomUUID(),
+        role: 'user' as const,
+        content:
+          choice.pendingAction === 'send_file'
+            ? `发给${appLabel}「${choice.resolvedName}」（已记住称呼“${choice.alias}”）`
+            : `选择${appLabel}联系人「${choice.resolvedName}」（已记住称呼“${choice.alias}”）`,
+        createdAt: Date.now()
+      };
+      const assistantReplyMsg: ChatMessage = {
+        id: randomUUID(),
+        role: 'assistant',
+        content: `正在向${appLabel}「${choice.resolvedName}」执行操作…`,
+        createdAt: Date.now() + 1,
+        runStatus: 'running',
+        toolCalls: []
+      };
+      session.messages.push(userConfirmMsg, assistantReplyMsg);
+      store.upsertSession(session);
+      broadcastToAll('pilot:session-updated', session);
+
+      const started = Date.now();
+      const imOut = await executeImMessengerTool(
+        {
+          action: choice.pendingAction,
+          app: choice.app,
+          recipient: choice.resolvedName,
+          text: choice.text,
+          filePath: choice.filePath
+        },
+        {
+          osDriver,
+          workspaceDir: session.currentCwd || session.workspaceDir,
+          signal: AbortSignal.timeout(25_000),
+          memories: nextMemories
+        }
+      );
+
+      assistantReplyMsg.toolCalls = [
+        {
+          id: randomUUID(),
+          name: 'im_messenger',
+          args: {
+            action: choice.pendingAction,
+            app: choice.app,
+            recipient: choice.resolvedName,
+            text: choice.text,
+            filePath: choice.filePath
+          },
+          status: imOut.ok ? 'done' : 'error',
+          result: imOut.text,
+          durationMs: Date.now() - started
+        }
+      ];
+      const aliasSavedNote =
+        choice.alias.trim() && choice.alias.trim() !== choice.resolvedName.trim()
+          ? `\n\n✅ 已写入个人记忆：以后你说「${choice.alias}」，会自动匹配${appLabel}联系人「${choice.resolvedName}」。`
+          : '';
+      assistantReplyMsg.content = `${imOut.text}${aliasSavedNote}`;
+      assistantReplyMsg.runStatus = imOut.ok ? 'completed' : 'needs_verification';
+      if (imOut.quickActions?.length) assistantReplyMsg.quickActions = imOut.quickActions;
+      store.upsertSession(session);
+      broadcastToAll('pilot:session-updated', session);
+      return { ok: imOut.ok, text: assistantReplyMsg.content };
+    }
+  );
   ipcMain.handle('pilot:reveal-running-app', () => {
     const exec = process.execPath || '';
     const appMatch = exec.match(/^(.+?\.app)(?:\/|$)/);
-    const targetPath = appMatch ? appMatch[1] : exec;
+    const targetPath = fs.existsSync(CANONICAL_MAC_APP_PATH)
+      ? CANONICAL_MAC_APP_PATH
+      : appMatch
+        ? appMatch[1]
+        : exec;
     if (targetPath && fs.existsSync(targetPath)) {
       shell.showItemInFolder(targetPath);
       return { ok: true, path: targetPath };

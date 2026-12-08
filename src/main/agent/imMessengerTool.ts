@@ -1,21 +1,39 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { ChatQuickAction, MemoryItem } from '../../shared/types';
 import type { OSDriver } from '../drivers/osDriver';
 import { VERIFIED_MESSAGING_SKILLS, type VerifiedMessagingSkill } from './appSkills';
+import {
+  buildContactDisambiguationActions,
+  resolveContactAlias,
+  type SupportedImApp
+} from './contactAlias';
+import { resolveDeicticFilePlaceholder } from './contextRelay';
+import { executeAdaptiveMacImAction } from './nativeDesktopSkills';
 import { runVerifiedMessagingSkill } from './verifiedMessagingSkill';
 import {
+  openVerifiedWeChatConversation,
   readRecentWeChatMessagesMac,
   sendWeChatFileMac,
   sendWeChatMessage
 } from './weChatMessage';
 
 export interface ImMessengerArgs {
-  action: 'send_text' | 'send_file' | 'read_recent';
-  app: 'wechat' | 'lark' | 'dingtalk';
+  action: 'send_text' | 'send_file' | 'read_recent' | 'open_chat';
+  app: 'wechat' | 'wecom' | 'lark' | 'dingtalk';
   recipient?: string;
   text?: string;
   filePath?: string;
+}
+
+export interface ImMessengerResult {
+  ok: boolean;
+  text: string;
+  candidates?: string[];
+  quickActions?: ChatQuickAction[];
+  resolvedRecipient?: string;
+  matchedAlias?: string;
 }
 
 export async function executeImMessengerTool(
@@ -24,35 +42,82 @@ export async function executeImMessengerTool(
     osDriver: OSDriver;
     workspaceDir: string;
     signal: AbortSignal;
+    memories?: MemoryItem[];
+    selectedFiles?: string[];
+    downloadsDir?: string;
+    userPromptHint?: string;
     approveSend?: (summary: string) => Promise<boolean>;
   }
-): Promise<{ ok: boolean; text: string }> {
-  const appKey = (args.app || 'wechat') as VerifiedMessagingSkill;
+): Promise<ImMessengerResult> {
+  const appKey = (args.app || 'wechat') as VerifiedMessagingSkill & SupportedImApp;
   const spec = VERIFIED_MESSAGING_SKILLS[appKey];
   if (!spec) {
-    return { ok: false, text: `不支持的即时通讯应用: ${String(args.app)}（支持 wechat / lark / dingtalk）` };
+    return {
+      ok: false,
+      text: `不支持的即时通讯应用: ${String(args.app)}（支持 wechat / wecom / lark / dingtalk）`
+    };
   }
 
-  const recipient = String(args.recipient || '').trim();
+  const rawRecipient = String(args.recipient || '').trim();
+  const aliasResolution = rawRecipient
+    ? resolveContactAlias(deps.memories, appKey, rawRecipient)
+    : { resolvedRecipient: '' };
+  const recipient = aliasResolution.resolvedRecipient;
+  const aliasNote =
+    aliasResolution.matchedAlias && aliasResolution.matchedAlias !== recipient
+      ? `（已按联系人记忆将「${aliasResolution.matchedAlias}」映射为「${recipient}」）`
+      : '';
+
   const messageBody = String(args.text || '').trim();
   const rawFile = String(args.filePath || '').trim();
-  const resolvedFile = rawFile
-    ? path.isAbsolute(rawFile)
-      ? rawFile
-      : path.resolve(deps.workspaceDir, rawFile)
-    : '';
+  const resolvedFile =
+    args.action === 'send_file'
+      ? resolveDeicticFilePlaceholder(rawFile, deps.userPromptHint || rawFile, {
+          selectedFiles: deps.selectedFiles,
+          downloadsDir: deps.downloadsDir,
+          workspaceDir: deps.workspaceDir
+        })
+      : rawFile
+        ? path.isAbsolute(rawFile)
+          ? rawFile
+          : path.resolve(deps.workspaceDir, rawFile)
+        : '';
 
-  // 1. macOS Native Verified WeChat Fast-Path (Supports WeChat 3.8 & WeChat 4.0 + Buttonless Enter + File Paste!)
+  const attachDisambiguation = (candidates?: string[]): ChatQuickAction[] | undefined => {
+    if (!candidates?.length || !rawRecipient) return undefined;
+    return buildContactDisambiguationActions({
+      app: appKey,
+      alias: rawRecipient,
+      candidates,
+      pendingAction: args.action,
+      text: messageBody || undefined,
+      filePath: resolvedFile || undefined
+    });
+  };
+
+  // 1. macOS Native Verified WeChat Fast-Path (Supports WeChat 3.8 & WeChat 4.2.1 + Buttonless Return + File Paste!)
   if (process.platform === 'darwin' && appKey === 'wechat') {
     if (args.action === 'read_recent') {
-      return readRecentWeChatMessagesMac(recipient || undefined, deps.osDriver, deps.signal);
+      const readOut = await readRecentWeChatMessagesMac(recipient || undefined, deps.osDriver, deps.signal);
+      return { ...readOut, resolvedRecipient: recipient, matchedAlias: aliasResolution.matchedAlias };
     }
     if (!recipient) {
       return { ok: false, text: '请提供明确的微信收件人或群聊名称（recipient）。' };
     }
+    if (args.action === 'open_chat') {
+      const opened = await openVerifiedWeChatConversation(recipient, deps.osDriver, deps.signal);
+      return {
+        ok: opened.ok,
+        text: opened.ok ? `已在微信打开会话「${recipient}」${aliasNote}。` : opened.detail,
+        candidates: !opened.ok ? opened.candidates : undefined,
+        quickActions: !opened.ok ? attachDisambiguation(opened.candidates) : undefined,
+        resolvedRecipient: recipient,
+        matchedAlias: aliasResolution.matchedAlias
+      };
+    }
     if (args.action === 'send_file') {
       if (!resolvedFile || !fs.existsSync(resolvedFile)) {
-        return { ok: false, text: `找不到要发送的本地文件：${resolvedFile || rawFile}` };
+        return { ok: false, text: `找不到要发送的本地文件：${resolvedFile || rawFile || '（未指定或未找到最近下载/选中文件）'}` };
       }
       const res = await sendWeChatFileMac(
         { recipient, filePath: resolvedFile, caption: messageBody || undefined },
@@ -62,7 +127,14 @@ export async function executeImMessengerTool(
           ? () => deps.approveSend!(`通过微信向「${recipient}」发送文件「${path.basename(resolvedFile)}」`)
           : undefined
       );
-      return { ok: res.status === 'sent', text: res.detail };
+      return {
+        ok: res.status === 'sent',
+        text: `${res.detail}${res.status === 'sent' ? aliasNote : ''}`,
+        candidates: res.candidates,
+        quickActions: attachDisambiguation(res.candidates),
+        resolvedRecipient: recipient,
+        matchedAlias: aliasResolution.matchedAlias
+      };
     }
 
     if (!messageBody) {
@@ -79,10 +151,45 @@ export async function executeImMessengerTool(
         beforeDispatch: () => {}
       }
     );
-    return { ok: res.status === 'sent', text: res.detail };
+    return {
+      ok: res.status === 'sent',
+      text: `${res.detail}${res.status === 'sent' ? aliasNote : ''}`,
+      candidates: res.candidates,
+      quickActions: attachDisambiguation(res.candidates),
+      resolvedRecipient: recipient,
+      matchedAlias: aliasResolution.matchedAlias
+    };
   }
 
-  // 2. Cross-Platform (macOS Lark/DingTalk + Windows WeChat/Lark/DingTalk) Hybrid Semantic + OCR Messenger!
+  // 2. macOS Adaptive Vision-OCR + Shortcut SOP for WeCom (企业微信), Feishu (飞书), DingTalk (钉钉)
+  if (
+    process.platform === 'darwin' &&
+    (appKey === 'wecom' || appKey === 'lark' || appKey === 'dingtalk') &&
+    typeof (deps.osDriver as Partial<OSDriver>).readWindowText === 'function'
+  ) {
+    const adaptive = await executeAdaptiveMacImAction(
+      {
+        app: appKey,
+        action: args.action,
+        recipient: recipient || undefined,
+        text: messageBody || undefined,
+        filePath: resolvedFile || undefined,
+        approveSend: deps.approveSend
+      },
+      deps.osDriver,
+      deps.signal
+    );
+    return {
+      ok: adaptive.ok,
+      text: `${adaptive.text}${adaptive.ok ? aliasNote : ''}`,
+      candidates: adaptive.candidates,
+      quickActions: attachDisambiguation(adaptive.candidates),
+      resolvedRecipient: recipient,
+      matchedAlias: aliasResolution.matchedAlias
+    };
+  }
+
+  // 3. Cross-Platform (Windows / fallback) Hybrid Semantic + OCR Messenger!
   if (args.action === 'read_recent') {
     if (recipient) {
       await runVerifiedMessagingSkill(appKey, recipient, deps.osDriver, deps.signal).catch(() => {});
@@ -112,10 +219,8 @@ export async function executeImMessengerTool(
     return { ok: false, text: `请指定${spec.label}的收件人或群聊名称。` };
   }
 
-  // Open target conversation via verified AX skill, falling back to shortcut + Enter jump for self-drawn UIs (e.g. Windows WeChat)
   const opened = await runVerifiedMessagingSkill(appKey, recipient, deps.osDriver, deps.signal);
   if (!opened.ok) {
-    // Fallback for Windows WeChat / custom-drawn apps where AX tree doesn't expose search list items:
     const running = await deps.osDriver.listRunningApps();
     const matchedApp = running.find((r) =>
       spec.aliases.some((a) => a.toLowerCase() === r.toLowerCase())
@@ -132,6 +237,10 @@ export async function executeImMessengerTool(
     await delay(550, undefined, { signal: deps.signal });
     await deps.osDriver.pressKey('enter');
     await delay(350, undefined, { signal: deps.signal });
+  }
+
+  if (args.action === 'open_chat') {
+    return { ok: true, text: `已在${spec.label}打开会话「${recipient}」${aliasNote}。` };
   }
 
   if (args.action === 'send_file') {
@@ -153,7 +262,7 @@ export async function executeImMessengerTool(
     await deps.osDriver.pressKey('enter');
     return {
       ok: true,
-      text: `已在${spec.label}向「${recipient}」发送文件「${path.basename(resolvedFile)}」。`
+      text: `已在${spec.label}向「${recipient}」发送文件「${path.basename(resolvedFile)}」${aliasNote}。`
     };
   }
 
@@ -175,6 +284,6 @@ export async function executeImMessengerTool(
   await deps.osDriver.pressKey('enter');
   return {
     ok: true,
-    text: `已在${spec.label}向「${recipient}」发送消息：「${messageBody}」。`
+    text: `已在${spec.label}向「${recipient}」发送消息：「${messageBody}」${aliasNote}。`
   };
 }

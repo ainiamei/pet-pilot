@@ -1,7 +1,12 @@
 import { execFile } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { clipboard } from 'electron';
 import type { OSDriver } from '../drivers/osDriver';
 import { fastReadWebUrl } from '../agent/tools/webSearchTool';
+import { containsMemorySecret } from '../memory/memoryEngine';
 
 const execFileAsync = promisify(execFile);
 
@@ -12,12 +17,54 @@ export interface ActiveBrowserTabInfo {
   pageExcerpt?: string;
 }
 
+export interface RecentDownloadItem {
+  filePath: string;
+  fileName: string;
+  ext: string;
+  sizeBytes: number;
+  modifiedAt: number;
+}
+
 export interface AmbientContextSnapshot {
   frontmostApp?: string;
   windowTitle?: string;
   selectedText?: string;
   selectedFiles: string[];
+  recentDownloads: RecentDownloadItem[];
+  clipboardText?: string;
   activeBrowser?: ActiveBrowserTabInfo;
+}
+
+export function listRecentDownloads(
+  downloadsDir = path.join(os.homedir(), 'Downloads'),
+  limit = 6,
+  maxAgeMs = 7 * 24 * 3600 * 1000
+): RecentDownloadItem[] {
+  try {
+    if (!fs.existsSync(downloadsDir)) return [];
+    const now = Date.now();
+    const entries = fs.readdirSync(downloadsDir, { withFileTypes: true });
+    const items: RecentDownloadItem[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      if (/\.(?:crdownload|download|part|tmp)$/i.test(entry.name)) continue;
+      const fullPath = path.join(downloadsDir, entry.name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.size <= 0 || now - stat.mtimeMs > maxAgeMs) continue;
+        items.push({
+          filePath: fullPath,
+          fileName: entry.name,
+          ext: path.extname(entry.name).toLowerCase(),
+          sizeBytes: stat.size,
+          modifiedAt: stat.mtimeMs
+        });
+      } catch {}
+    }
+    return items.sort((a, b) => b.modifiedAt - a.modifiedAt).slice(0, limit);
+  } catch {
+    return [];
+  }
 }
 
 const MAC_AMBIENT_JXA = `
@@ -85,6 +132,9 @@ export async function captureAmbientContext(
     alwaysCheckFinder?: boolean;
     anyRunningBrowser?: boolean;
     includePageText?: boolean;
+    includeRecentDownloads?: boolean;
+    includeClipboard?: boolean;
+    downloadsDir?: string;
     timeoutMs?: number;
   }
 ): Promise<AmbientContextSnapshot> {
@@ -94,11 +144,24 @@ export async function captureAmbientContext(
     isSelf: true
   } as any));
 
+  let clipText: string | undefined;
+  if (opts?.includeClipboard !== false) {
+    try {
+      const rawClip = clipboard.readText().trim();
+      if (rawClip && rawClip.length <= 2400 && !containsMemorySecret(rawClip)) {
+        clipText = rawClip;
+      }
+    } catch {}
+  }
+
   const snapshot: AmbientContextSnapshot = {
     frontmostApp: !obs.isSelf ? obs.appName : undefined,
     windowTitle: !obs.isSelf ? obs.windowTitle : undefined,
     selectedText: obs.selectedText ? String(obs.selectedText).slice(0, 2000) : undefined,
-    selectedFiles: []
+    selectedFiles: [],
+    recentDownloads:
+      opts?.includeRecentDownloads !== false ? listRecentDownloads(opts?.downloadsDir) : [],
+    clipboardText: clipText
   };
 
   if (process.platform === 'darwin') {

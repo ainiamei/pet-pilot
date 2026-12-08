@@ -221,6 +221,22 @@ export interface ChatMessage {
   artifacts?: string[];
   toolCalls?: ToolCallEntry[];
   morningActions?: MorningBriefAction[];
+  quickActions?: ChatQuickAction[];
+}
+
+export interface ChatQuickAction {
+  id: string;
+  label: string;
+  kind: 'contact_disambiguate' | 'prompt' | 'install_canonical';
+  prompt?: string;
+  contactChoice?: {
+    app: 'wechat' | 'wecom' | 'lark' | 'dingtalk';
+    alias: string;
+    resolvedName: string;
+    pendingAction: 'send_text' | 'send_file' | 'open_chat' | 'read_recent';
+    text?: string;
+    filePath?: string;
+  };
 }
 
 export interface RegressionCase {
@@ -649,6 +665,31 @@ export interface SystemPermissions {
 }
 
 export type MacSystemPermission = 'accessibility' | 'screen-recording' | 'input-monitoring' | 'full-disk-access';
+
+export interface CanonicalBundleStatus {
+  canonicalPath: string;
+  currentBundlePath: string;
+  isCanonical: boolean;
+  canonicalInstalled: boolean;
+  signingMode: 'developer_id' | 'apple_development' | 'custom_cert' | 'adhoc_sealed';
+  signingIdentity: string;
+  teamIdentifier?: string;
+  cdHash?: string;
+  availableIdentities: string[];
+  duplicateBundles: string[];
+  linkedWorkspaceRoot?: string;
+}
+
+export interface CanonicalInstallResult {
+  ok: boolean;
+  canonicalPath: string;
+  signingMode: CanonicalBundleStatus['signingMode'];
+  signingIdentity: string;
+  cdHash?: string;
+  cleanedDuplicates: string[];
+  relaunching?: boolean;
+  error?: string;
+}
 
 export interface WorkspaceAccessCheck {
   directory: string;

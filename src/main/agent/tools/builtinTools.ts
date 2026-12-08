@@ -6,6 +6,7 @@ import {
   AIModelConfig,
   AppSkillDefinition,
   BrowserCheck,
+  ChatQuickAction,
   DesktopCheck,
   FileDiffRecord,
   MemoryItem,
@@ -44,6 +45,7 @@ import { MailConnector } from '../../connectors/mailConnector';
 import { WinAgendaConnector } from '../../connectors/winAgenda';
 import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
 import { executeImMessengerTool, type ImMessengerArgs } from '../imMessengerTool';
+import { executeNativeDesktopSkill, type NativeDesktopSkillArgs } from '../nativeDesktopSkills';
 import { executeSystemQuickTool, type SystemQuickToolArgs } from './systemQuickTools';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -107,12 +109,14 @@ export interface ToolExecutionContext {
   onScreenAction: (rec: ScreenActionRecord) => void;
   onTerminalLog: (log: TerminalLogRecord) => void;
   onFileDiff: (diff: FileDiffRecord) => void;
+  userPromptHint?: string;
   signal: AbortSignal;
 }
 
 export interface ToolExecutionOutput {
   text: string;
   outcome?: 'ok' | 'blocked';
+  quickActions?: ChatQuickAction[];
   browserVerification?: BrowserCheck;
   browserVerifications?: BrowserCheck[];
   browserEvidenceTarget?: EvidenceTarget;
@@ -240,17 +244,77 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'im_messenger',
       description:
-        '在桌面版微信（WeChat 3.8/4.0）、飞书（Lark/Feishu）或钉钉（DingTalk）中向指定联系人或群聊发送文本消息、发送本地文件，或读取最近可见聊天消息用于总结。支持任意长度文本与多步串联调用。',
+        '在桌面版微信（WeChat 3.8/4.2）、企业微信（WeCom）、飞书（Lark/Feishu）或钉钉（DingTalk）中向指定联系人（自动匹配联系人称呼记忆）或群聊发送文本消息、发送本地文件（支持 @latest_download 最近下载或 @selected 访达选中文件），打开会话或读取最近聊天消息。有重名或相近联系人时会自动返回候选消歧胶囊。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['send_text', 'send_file', 'read_recent'] },
-          app: { type: 'string', enum: ['wechat', 'lark', 'dingtalk'], description: '目标应用，默认 wechat' },
-          recipient: { type: 'string', description: '联系人备注名、微信名或群聊名称（如 张三、文件传输助手、研发群）' },
+          action: { type: 'string', enum: ['send_text', 'send_file', 'read_recent', 'open_chat'] },
+          app: { type: 'string', enum: ['wechat', 'wecom', 'lark', 'dingtalk'], description: '目标应用，默认 wechat' },
+          recipient: { type: 'string', description: '联系人称呼、备注名、微信名或群聊名称（如 静静、老板、文件传输助手、研发群）' },
           text: { type: 'string', description: '要发送的消息正文，或发文件时的附言' },
-          filePath: { type: 'string', description: 'send_file 时要发送的本地文件绝对或相对路径' }
+          filePath: { type: 'string', description: 'send_file 时要发送的本地文件路径（或 @latest_download / @selected）' }
         },
         required: ['action', 'app']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'native_desktop_skill',
+      description:
+        '高频本土自绘桌面软件「全局快捷键 + Apple Vision OCR 文字锚点定位 + 状态回执」自适应控制器：支持 QQ音乐 (qqmusic)、网易云音乐 (netease_music)、Apple Music (apple_music) 播放/暂停/切歌/搜歌播放；腾讯会议 (tencent_meeting) 输入会议号加入会议/静音切换；WPS Office (wps) Ctrl+G 定位单元格或页码；macOS 系统设置 (system_settings) 面板直跳；企业微信/飞书/钉钉搜索打开会话。',
+      parameters: {
+        type: 'object',
+        properties: {
+          app: {
+            type: 'string',
+            enum: [
+              'wecom',
+              'lark',
+              'dingtalk',
+              'qqmusic',
+              'netease_music',
+              'apple_music',
+              'tencent_meeting',
+              'wps',
+              'system_settings'
+            ]
+          },
+          action: {
+            type: 'string',
+            enum: [
+              'open_app',
+              'search_and_open',
+              'play_pause',
+              'next_track',
+              'prev_track',
+              'current_track',
+              'search_and_play',
+              'join_meeting',
+              'toggle_mute',
+              'goto_cell_or_page',
+              'open_settings_pane'
+            ]
+          },
+          target: { type: 'string', description: '歌曲名、9位腾讯会议号、WPS单元格(如 B12)或联系人名称' },
+          pane: {
+            type: 'string',
+            enum: [
+              'wifi',
+              'bluetooth',
+              'sound',
+              'displays',
+              'appearance',
+              'accessibility',
+              'screen_recording',
+              'notifications',
+              'battery',
+              'network'
+            ]
+          }
+        },
+        required: ['app', 'action']
       }
     }
   },
@@ -1088,12 +1152,27 @@ export async function executeBuiltinTool(
           osDriver: ctx.osDriver,
           workspaceDir: ctx.currentCwd || ctx.workspaceDir,
           signal: ctx.signal,
+          memories: ctx.store.getSettings().memories,
+          userPromptHint: ctx.userPromptHint,
           approveSend: ctx.authorizeImSend
         }
       );
       return {
         outcome: imRes.ok ? 'ok' : 'blocked',
-        text: imRes.text
+        text: imRes.text,
+        quickActions: imRes.quickActions
+      };
+    }
+
+    case 'native_desktop_skill': {
+      const skillRes = await executeNativeDesktopSkill(
+        args as unknown as NativeDesktopSkillArgs,
+        ctx.osDriver,
+        ctx.signal
+      );
+      return {
+        outcome: skillRes.ok ? 'ok' : 'blocked',
+        text: skillRes.text
       };
     }
 
@@ -1101,7 +1180,9 @@ export async function executeBuiltinTool(
       const snap = await captureAmbientContext(ctx.osDriver, {
         alwaysCheckFinder: true,
         anyRunningBrowser: args.anyRunningBrowser !== false,
-        includePageText: args.includePageText !== false
+        includePageText: args.includePageText !== false,
+        includeRecentDownloads: true,
+        includeClipboard: true
       });
       const parts: string[] = ['🧭 本机实时上下文快照：'];
       if (snap.frontmostApp) {
@@ -1112,6 +1193,13 @@ export async function executeBuiltinTool(
       } else {
         parts.push('- Finder/资源管理器已选中文件: (当前无选中项)');
       }
+      if (snap.recentDownloads?.length > 0) {
+        parts.push(
+          `- ~/Downloads 最近下载文件 (${snap.recentDownloads.length} 项):\n  ${snap.recentDownloads
+            .map((d) => `${d.filePath} (${Math.max(1, Math.round(d.sizeBytes / 1024))}KB)`)
+            .join('\n  ')}`
+        );
+      }
       if (snap.activeBrowser) {
         parts.push(
           `- 当前真实浏览器活动标签页 [${snap.activeBrowser.browser}]:\n  标题: ${snap.activeBrowser.title}\n  URL: ${snap.activeBrowser.url}${snap.activeBrowser.pageExcerpt ? `\n  正文摘录:\n${snap.activeBrowser.pageExcerpt}` : ''}`
@@ -1119,6 +1207,9 @@ export async function executeBuiltinTool(
       }
       if (snap.selectedText) {
         parts.push(`- 当前高亮选中文本:\n${snap.selectedText}`);
+      }
+      if (snap.clipboardText) {
+        parts.push(`- 剪贴板当前文本:\n${snap.clipboardText.slice(0, 800)}`);
       }
       return { text: parts.join('\n'), data: snap };
     }

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { AppSettings, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
+import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQuickAction, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
 
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
@@ -37,8 +37,17 @@ const pilotAPI = {
   pickWorkspaceDir: () => ipcRenderer.invoke('pilot:pick-workspace'),
   checkPermissions: () => ipcRenderer.invoke('pilot:check-permissions'),
   requestPermissions: (target: MacSystemPermission) => ipcRenderer.invoke('pilot:request-permissions', target),
-  getAppBundleInfo: (): Promise<{ runningBundlePath: string; isPackagedBundle: boolean; duplicateBundles: string[] }> =>
+  getAppBundleInfo: (): Promise<CanonicalBundleStatus> =>
     ipcRenderer.invoke('pilot:get-app-bundle-info'),
+  installCanonicalApp: (opts?: { relaunch?: boolean; forceResign?: boolean }): Promise<CanonicalInstallResult> =>
+    ipcRenderer.invoke('pilot:install-canonical-app', opts),
+  cleanupDuplicateApps: (): Promise<{ ok: boolean; cleaned: string[] }> =>
+    ipcRenderer.invoke('pilot:cleanup-duplicate-apps'),
+  resolveContactChoice: (
+    sessionId: string,
+    choice: NonNullable<ChatQuickAction['contactChoice']>
+  ): Promise<{ ok: boolean; text?: string; error?: string }> =>
+    ipcRenderer.invoke('pilot:resolve-contact-choice', { sessionId, choice }),
   revealRunningApp: (): Promise<{ ok: boolean; path: string }> => ipcRenderer.invoke('pilot:reveal-running-app'),
   relaunchApp: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('pilot:relaunch-app'),
   checkWorkspaceAccess: () => ipcRenderer.invoke('pilot:check-workspace-access'),

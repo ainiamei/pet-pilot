@@ -97,12 +97,16 @@ function matchesHeaderTitle(block: OcrTextBlock, recipient: string): boolean {
   const rawNorm = normalize(block.text);
   const wanted = normalize(recipient);
   if (rawNorm === wanted) return true;
-  // Match WeChat group titles with member counts like "研发群 (28)" or mute/pin badges
-  const stripped = rawNorm
-    .replace(/\s*[（(]\d+[)）]\s*$/, '')
-    .replace(/[🔕⭐️📌]+$/gu, '')
-    .trim();
-  return stripped === wanted;
+  // Match WeChat group titles with member counts like "研发群 (28)" or decorative emojis / mute / pin badges
+  const stripDecorations = (val: string) =>
+    val
+      .replace(/\s*[（(]\d+[)）]\s*$/, '')
+      .replace(/^[\s\p{Extended_Pictographic}\uFE0F\u200D🔕⭐️📌]+/gu, '')
+      .replace(/[\s\p{Extended_Pictographic}\uFE0F\u200D🔕⭐️📌]+$/gu, '')
+      .trim();
+  const strippedRaw = stripDecorations(rawNorm);
+  const strippedWanted = stripDecorations(wanted);
+  return Boolean(strippedRaw && strippedRaw === strippedWanted);
 }
 
 const otherSearchSections = new Set([
@@ -163,23 +167,37 @@ function findRecipientRows(
   );
 
   const wanted = normalize(recipient);
+  const inContactSection = (block: OcrTextBlock) => {
+    const previousHeading = headings
+      .filter((heading) => heading.y + 3 < block.y)
+      .sort((a, b) => b.y - a.y)[0];
+    return Boolean(previousHeading && contactSearchSections.has(normalize(previousHeading.text)));
+  };
   const partialSuggestions =
     exactHits.length === 0
       ? [
           ...new Set(
             candidateBlocks
-              .filter(
-                (b) =>
-                  b.confidence >= 0.8 &&
-                  normalize(b.text).includes(wanted) &&
-                  normalize(b.text) !== wanted &&
-                  !otherSearchSections.has(normalize(b.text)) &&
-                  !contactSearchSections.has(normalize(b.text)) &&
-                  inAllowedSection(b)
-              )
+              .filter((b) => {
+                if (b.confidence < 0.8) return false;
+                const bNorm = normalize(b.text);
+                if (
+                  !bNorm ||
+                  bNorm === wanted ||
+                  bNorm === '取消' ||
+                  bNorm === '搜索' ||
+                  otherSearchSections.has(bNorm) ||
+                  contactSearchSections.has(bNorm) ||
+                  !inAllowedSection(b)
+                ) {
+                  return false;
+                }
+                // Include substring matches OR real fuzzy/remark rows rendered directly under Contact/Group search headings!
+                return bNorm.includes(wanted) || (inContactSection(b) && b.text.trim().length <= 32);
+              })
               .map((b) => b.text.trim())
           )
-        ].slice(0, 5)
+        ].slice(0, 6)
       : [];
 
   return { exactHits, partialSuggestions };

@@ -7,8 +7,9 @@ const size = 320;
 const channelSize = size * size;
 
 export async function segmentPet(source: NativeImage, signal?: AbortSignal, variant: 'segment' | 'tight' = 'segment') {
-  const root = app.isPackaged ? path.join(process.resourcesPath, 'offline')
-    : path.join(app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
+  const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT;
+  const root = app.isPackaged && !wsRoot ? path.join(process.resourcesPath, 'offline')
+    : path.join(wsRoot || app.getAppPath(), 'offline-assets', `${process.platform}-${process.arch}`);
   const weights = await readFile(path.join(root, 'segmentation', 'u2netp.onnx'));
   const ort = require('onnxruntime-web/wasm') as typeof import('onnxruntime-web/wasm');
   ort.env.wasm.numThreads = 1;

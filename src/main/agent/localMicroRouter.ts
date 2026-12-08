@@ -1,0 +1,284 @@
+import type { SupportedImApp } from './contactAlias';
+import type { NativeDesktopAppId, NativeDesktopSkillArgs } from './nativeDesktopSkills';
+import type { SystemQuickToolArgs } from './tools/systemQuickTools';
+
+export type FastLaneIntent =
+  | {
+      kind: 'im_send_file_relay';
+      app: SupportedImApp;
+      recipient: string;
+      fileHint: string;
+      caption?: string;
+    }
+  | {
+      kind: 'im_send_text';
+      app: SupportedImApp;
+      recipient: string;
+      text: string;
+    }
+  | {
+      kind: 'system_quick';
+      args: SystemQuickToolArgs;
+    }
+  | {
+      kind: 'native_desktop';
+      args: NativeDesktopSkillArgs;
+    }
+  | {
+      kind: 'agenda_reminder';
+      title: string;
+      dueAt?: string;
+    };
+
+const COMPOUND_GUARD_RE =
+  /(?:如果|假如|若是|先.*?(?:再|然后|接着)|顺便|同时|并且.*?(?:总结|概括|翻译|搜索|创建|导出|写入)|总结(?:一下)?.*?(?:发|转))/u;
+
+function detectImApp(text: string): SupportedImApp | undefined {
+  if (/企业微信|企微|\b(?:wecom|wxwork)\b/iu.test(text)) return 'wecom';
+  if (/飞书|\b(?:feishu|lark)\b/iu.test(text)) return 'lark';
+  if (/钉钉|\bdingtalk\b/iu.test(text)) return 'dingtalk';
+  if (/微信|\bwechat\b/iu.test(text)) return 'wechat';
+  return undefined;
+}
+
+export function parseChineseRelativeDueIso(text: string, now = new Date()): string | undefined {
+  const m =
+    /(今天|明天|后天)?\s*(上午|早上|中午|下午|傍晚|晚上)?\s*(\d{1,2})\s*(?:点|时|:|：)\s*(?:(\d{1,2})\s*分?|半)?/u.exec(
+      text
+    );
+  if (!m) return undefined;
+  const dayWord = m[1] || '今天';
+  const period = m[2] || '';
+  let hour = Number(m[3]);
+  const minute = m[0].includes('半') && !m[4] ? 30 : m[4] ? Number(m[4]) : 0;
+  if (hour > 23 || minute > 59) return undefined;
+
+  if (/下午|傍晚|晚上/.test(period) && hour < 12) hour += 12;
+  else if (/中午/.test(period) && hour < 11) hour += 12;
+  else if (/早上|上午/.test(period) && hour === 12) hour = 0;
+
+  const target = new Date(now.getTime());
+  if (dayWord === '明天') target.setDate(target.getDate() + 1);
+  else if (dayWord === '后天') target.setDate(target.getDate() + 2);
+  target.setHours(hour, minute, 0, 0);
+  if (dayWord === '今天' && target.getTime() < now.getTime() - 60_000 && !period && hour <= 11) {
+    target.setHours(hour + 12, minute, 0, 0);
+  }
+  return target.toISOString();
+}
+
+export function parseDeterministicFastLane(prompt: string, now = new Date()): FastLaneIntent | undefined {
+  const text = prompt.trim();
+  if (!text || text.length > 260 || COMPOUND_GUARD_RE.test(text)) return undefined;
+  // Never hijack explicit code/file editing or illustrative questions
+  if (/^(?:为什么|怎么|如何|解释|什么是)/u.test(text)) return undefined;
+
+  // 1. Deictic File Relay -> IM ("把刚才下载的那个 PDF 发给微信上的静静" / "把当前选中的文件用飞书发给研发群")
+  const fileRelayMatch =
+    /^(?:请|麻烦|帮我)?\s*把\s*((?:刚才下载|最近下载|刚下(?:载)?|当前选中|访达(?:里)?选中|Finder\s*选中|选中的)[^，。,；;\r\n]{0,28}?(?:PDF|Word|Excel|PPT|表格|文档|图片|截图|压缩包|文件)?)\s*(?:通过|用|在)?\s*(微信|企业微信|企微|飞书|钉钉)?(?:app|上|里|中)?\s*(?:发送|发|传|转发)?(?:给|到)\s*(微信|企业微信|企微|飞书|钉钉)?(?:上的|里的|中的)?\s*([\p{L}\p{N}_.· -]{1,28}?)\s*(?:[,，]\s*(?:附言|并说|说)\s*([^\r\n]+))?[。.!！]?$/iu.exec(
+      text
+    );
+  if (fileRelayMatch) {
+    const fileHint = fileRelayMatch[1].trim();
+    const app = detectImApp(fileRelayMatch[2] || fileRelayMatch[3] || '微信') || 'wechat';
+    const recipient = fileRelayMatch[4].trim();
+    const caption = fileRelayMatch[5]?.trim();
+    if (recipient && !/、|所有人/.test(recipient)) {
+      return { kind: 'im_send_file_relay', app, recipient, fileHint, caption };
+    }
+  }
+
+  // 2. Non-WeChat Direct IM Text Send (WeCom / Feishu / DingTalk — WeChat direct text is already handled by parseWeChatMessage, plus alias support!)
+  const imApp = detectImApp(text);
+  if (imApp && imApp !== 'wechat') {
+    const askMatch =
+      /^(?:请|麻烦|帮我)?\s*(?:打开|去|在|用|通过)?\s*(?:企业微信|企微|飞书|钉钉|wecom|feishu|lark|dingtalk)(?:\s*app)?(?:上|里|中)?\s*[,，]?\s*(?:帮我)?\s*问(?:一下|下|问)?\s*([\p{L}\p{N}_.· -]{1,24}?)\s*(?:[,，:：]\s*|\s+)([^\r\n]+)$/iu.exec(
+        text
+      );
+    if (askMatch) {
+      const qClause = askMatch[2].trim().replace(/[。.!！]+$/, '');
+      return {
+        kind: 'im_send_text',
+        app: imApp,
+        recipient: askMatch[1].trim(),
+        text: /[？?]$/.test(qClause) ? qClause : `${qClause}？`
+      };
+    }
+    const sendMatch =
+      /^(?:请|麻烦|帮我)?\s*(?:打开|去|在|用|通过)?\s*(?:企业微信|企微|飞书|钉钉|wecom|feishu|lark|dingtalk)(?:\s*app)?(?:上|里|中)?\s*[,，]?\s*(?:帮我)?\s*(?:给|向|对)\s*([\p{L}\p{N}_.· -]{1,28}?)\s*(?:发送|发|回)(?:(?:一)?(?:条|句|个))?(?:消息|话|飞书|企微|钉钉)?\s*(?:[:：,，]\s*|(?:说|告诉(?:他|她)?)\s*[:：,，]?\s*|\s+)([^\r\n]+)$/iu.exec(
+        text
+      );
+    if (sendMatch) {
+      const body = sendMatch[2].trim().replace(/^[“"「](.+)[”"」]$/, '$1');
+      if (body) {
+        return { kind: 'im_send_text', app: imApp, recipient: sendMatch[1].trim(), text: body };
+      }
+    }
+  }
+
+  // 3. System Quick Controls (Volume / Mute / Dark Mode / System Health)
+  const volMatch =
+    /^(?:请|帮我)?\s*(?:把)?(?:系统|电脑)?(?:音量|声音)(?:调到|设为|设成|调成|改为|调至)\s*(\d{1,3})\s*%?[。.!！]?$/u.exec(
+      text
+    );
+  if (volMatch) {
+    const vol = Math.max(0, Math.min(100, Number(volMatch[1])));
+    return { kind: 'system_quick', args: { action: 'set_volume', volume: vol } };
+  }
+  if (/^(?:请|帮我)?\s*(?:把电脑|把系统|开启)?静音[。.!！]?$/u.test(text)) {
+    return { kind: 'system_quick', args: { action: 'set_volume', muted: true } };
+  }
+  if (/^(?:请|帮我)?\s*(?:取消|关闭|解除)(?:电脑|系统)?静音[。.!！]?$/u.test(text)) {
+    return { kind: 'system_quick', args: { action: 'set_volume', muted: false } };
+  }
+  if (/^(?:请|帮我)?\s*(?:开启|打开|切换到|换成)(?:系统)?(?:深色|暗黑|夜间)模式[。.!！]?$/u.test(text)) {
+    return { kind: 'system_quick', args: { action: 'set_dark_mode', darkMode: 'dark' } };
+  }
+  if (/^(?:请|帮我)?\s*(?:开启|打开|切换到|换成|关闭深色并切回)(?:系统)?(?:浅色|亮色|日间)模式[。.!！]?$/u.test(text)) {
+    return { kind: 'system_quick', args: { action: 'set_dark_mode', darkMode: 'light' } };
+  }
+  if (/^(?:请|帮我)?\s*(?:查看|检查|看看)(?:当前)?(?:系统|电脑)?(?:内存|CPU)(?:和|\s*与\s*|\s*及\s*)?(?:CPU|内存)?(?:占用|健康状态|状态)?[。.!！]?$/iu.test(text)) {
+    return { kind: 'system_quick', args: { action: 'system_health' } };
+  }
+
+  // 4. Music Playback & Tencent Meeting Quick Controls
+  const musicApp: NativeDesktopAppId = /qq音乐/i.test(text)
+    ? 'qqmusic'
+    : /网易云/i.test(text)
+      ? 'netease_music'
+      : 'apple_music';
+  if (/^(?:请|帮我)?\s*(?:在)?(?:qq音乐|网易云(?:音乐)?|apple\s*music)?\s*(?:暂停|继续播放|播放\/暂停)(?:音乐|歌曲)?[。.!！]?$/iu.test(text)) {
+    return { kind: 'native_desktop', args: { app: musicApp, action: 'play_pause' } };
+  }
+  if (/^(?:请|帮我)?\s*(?:在)?(?:qq音乐|网易云(?:音乐)?|apple\s*music)?\s*(?:切(?:换)?|播放)?下一首(?:歌|音乐|曲目)?[。.!！]?$/iu.test(text)) {
+    return { kind: 'native_desktop', args: { app: musicApp, action: 'next_track' } };
+  }
+  if (/^(?:请|帮我)?\s*(?:在)?(?:qq音乐|网易云(?:音乐)?|apple\s*music)?\s*(?:切(?:换)?|播放)?上一首(?:歌|音乐|曲目)?[。.!！]?$/iu.test(text)) {
+    return { kind: 'native_desktop', args: { app: musicApp, action: 'prev_track' } };
+  }
+
+  const meetingJoin =
+    /^(?:请|帮我)?\s*(?:打开)?腾讯会议[，,\s]*(?:加入|进入)会议(?:号)?\s*[:：]?\s*(\d[\d -]{7,13}\d)[。.!！]?$/u.exec(
+      text
+    );
+  if (meetingJoin) {
+    return {
+      kind: 'native_desktop',
+      args: {
+        app: 'tencent_meeting',
+        action: 'join_meeting',
+        target: meetingJoin[1].replace(/\D+/g, '')
+      }
+    };
+  }
+
+  // 5. Single-step Personal Reminder ("提醒我今天下午5点接孩子" / "帮我定个明天上午9点的提醒：交报销单")
+  const reminderMatch =
+    /^(?:请|帮我)?\s*(?:定(?:一)?个|创建(?:一)?个|添加(?:一)?个|设(?:一)?个)?\s*提醒(?:我|事项)?\s*[:：,，]?\s*((?:今天|明天|后天)?\s*(?:上午|早上|中午|下午|傍晚|晚上)?\s*\d{1,2}\s*(?:点|时|:|：)(?:\s*\d{1,2}\s*分?|半)?)\s*[:：,，]?\s*(?:去|要)?\s*([^\r\n。.!！]{2,60})[。.!！]?$/u.exec(
+      text
+    );
+  if (reminderMatch) {
+    const dueAt = parseChineseRelativeDueIso(reminderMatch[1], now);
+    const title = reminderMatch[2].trim();
+    if (title) {
+      return { kind: 'agenda_reminder', title, dueAt };
+    }
+  }
+
+  return undefined;
+}
+
+export interface MicroDomainSpec {
+  id: string;
+  label: string;
+  match: RegExp;
+  tools: readonly string[];
+  fewShot: string;
+}
+
+const MICRO_DOMAINS: readonly MicroDomainSpec[] = [
+  {
+    id: 'im_messaging',
+    label: '即时通讯收发',
+    match: /微信|企业微信|企微|飞书|钉钉|发消息|发给|群聊|\b(?:wechat|wecom|feishu|lark|dingtalk)\b/iu,
+    tools: ['im_messenger', 'read_active_context', 'clipboard_ops', 'request_user_takeover'],
+    fewShot:
+      '【调用示例】发消息：im_messenger({"action":"send_text","app":"wechat","recipient":"静静","text":"今天几点下班？"})；发本地文件：im_messenger({"action":"send_file","app":"wechat","recipient":"静静","filePath":"/abs/path/report.pdf"})'
+  },
+  {
+    id: 'agenda_mail',
+    label: '日程提醒与邮件',
+    match: /日历|日程|会议安排|提醒事项|备忘录|待办|闹钟|收件箱|邮件|邮箱|\b(?:calendar|reminder|schedule|inbox|email)\b/iu,
+    tools: ['personal_agenda', 'personal_mail', 'todo_ops', 'schedule_automation'],
+    fewShot:
+      '【调用示例】查日程：personal_agenda({"action":"list","range":"today"})；建提醒：personal_agenda({"action":"reminder","title":"接孩子","due":"2026-12-08T17:00:00Z"})'
+  },
+  {
+    id: 'desktop_media_system',
+    label: '系统快捷控制与本土桌面软件',
+    match: /音量|静音|深色模式|浅色模式|内存|CPU|压缩.*图|打包.*zip|QQ音乐|网易云|音乐|切歌|下一首|腾讯会议|WPS|系统设置|蓝牙|Wi-?Fi/iu,
+    tools: ['system_quick_tools', 'native_desktop_skill', 'read_active_context', 'os_script'],
+    fewShot:
+      '【调用示例】系统控制：system_quick_tools({"action":"set_volume","volume":35})；软件控制：native_desktop_skill({"app":"qqmusic","action":"search_and_play","target":"晴天"})'
+  },
+  {
+    id: 'web_active_context',
+    label: '当前网页与联网检索',
+    match: /https?:\/\/|当前(?:看的|打开的)?(?:网页|页面|文章|链接)|这篇(?:网页|文章)|联网|网上搜|搜索最新|新闻|天气|股价/iu,
+    tools: ['read_active_context', 'web_search_and_read', 'browser_control'],
+    fewShot:
+      '【调用示例】读取当前浏览器页面与访达选中项：read_active_context({"includePageText":true})；联网搜索：web_search_and_read({"query":"杭州今天天气"})'
+  },
+  {
+    id: 'files_office',
+    label: '本地文件与Office文档',
+    match: /刚才下载|最近下载|选中的文件|访达|Finder|\.(?:pdf|docx?|xlsx?|pptx?|csv|md|txt|zip)\b|导出.*(?:PPT|Word|Excel|PDF)|生成.*(?:报告|表格|幻灯片)/iu,
+    tools: ['read_active_context', 'read_file', 'write_file', 'find_files', 'office_file', 'export_office_document'],
+    fewShot:
+      '【调用示例】读取本地文件：read_file({"path":"report.md"})；导出Office文档：export_office_document({"format":"docx","outputPath":"summary.docx","title":"总结","markdown":"# 标题\\n正文"})'
+  },
+  {
+    id: 'knowledge_memory',
+    label: '本地知识库与个人记忆',
+    match: /知识库|记住|我的偏好|以后默认|\b(?:knowledge base|remember)\b/iu,
+    tools: ['knowledge_base_search', 'memory_ops', 'todo_ops', 'read_file'],
+    fewShot: '【调用示例】检索知识库：knowledge_base_search({"query":"校验码"})'
+  }
+];
+
+export interface Local4BMicroRoute {
+  matchedDomains: string[];
+  allowedToolNames: Set<string>;
+  fewShotGuidance: string;
+}
+
+/**
+ * Stage 2 Micro-Router for Local 4B Models (e.g. Qwen3.5-4B):
+ * Maps user prompt to 1–2 focused domains (typically 3–6 tools instead of 39!) + 1 crisp JSON Few-Shot exemplar.
+ */
+export function routeLocal4BMicroTools(prompt: string): Local4BMicroRoute | undefined {
+  const text = prompt.trim();
+  if (!text) return undefined;
+
+  const matched = MICRO_DOMAINS.filter((d) => d.match.test(text)).slice(0, 2);
+  if (matched.length === 0) return undefined;
+
+  const toolNames = new Set<string>();
+  for (const domain of matched) {
+    for (const t of domain.tools) {
+      toolNames.add(t);
+    }
+  }
+
+  // Cap to a tight 3~7 tool set so 4B local context stays fast & unambiguous
+  const fewShotGuidance = [
+    `【🎯 端侧 4B 微路由已锁定领域：${matched.map((m) => m.label).join(' + ')}（仅挂载以下 ${toolNames.size} 个高相关工具，请严格按参数 JSON 调用）】：`,
+    ...matched.map((m) => m.fewShot)
+  ].join('\n');
+
+  return {
+    matchedDomains: matched.map((m) => m.id),
+    allowedToolNames: toolNames,
+    fewShotGuidance
+  };
+}

@@ -2,6 +2,7 @@ import { AppSkillDefinition } from '../../shared/types';
 
 export const VERIFIED_MESSAGING_SKILLS = {
   wechat: { label: '微信', aliases: ['WeChat', '微信'], shortcut: 'f' },
+  wecom: { label: '企业微信', aliases: ['企业微信', 'WeCom', 'WXWork'], shortcut: 'f' },
   lark: { label: '飞书', aliases: ['Lark', 'Feishu', '飞书'], shortcut: 'k' },
   dingtalk: { label: '钉钉', aliases: ['DingTalk', '钉钉'], shortcut: 'f' }
 } as const;
@@ -24,8 +25,21 @@ function messagingSkill(id: VerifiedMessagingSkill, icon: string, keywords: stri
 
 export const BUILTIN_APP_SKILLS: AppSkillDefinition[] = [
   messagingSkill('wechat', '💬', ['微信', 'wechat', '文件传输助手', '群聊']),
+  messagingSkill('wecom', '🏢', ['企业微信', '企微', 'wecom', 'wxwork']),
   messagingSkill('lark', '🐦', ['飞书', 'feishu', 'lark', '云文档', '多维表格']),
   messagingSkill('dingtalk', '⚡', ['钉钉', 'dingtalk']),
+  {
+    id: 'skill_music_meeting',
+    appName: '本土音乐 / 腾讯会议 / 系统设置',
+    keywords: ['qq音乐', '网易云', 'apple music', '音乐', '播放', '切歌', '下一首', '腾讯会议', '会议号', '系统设置', '蓝牙', 'wifi'],
+    icon: '🎵',
+    summary: '全局快捷键 + Apple Vision OCR 文字锚点定位 + 状态回执校验',
+    macPlaybook:
+      '【音乐 / 腾讯会议 / 系统设置自适应 SOP】：优先一步调用 native_desktop_skill 工具（支持 qqmusic / netease_music / apple_music 的 play_pause / next_track / search_and_play；支持 tencent_meeting 的 join_meeting / toggle_mute；支持 system_settings 面板直跳），无需手写脆弱的屏幕坐标点击。',
+    winPlaybook:
+      '【音乐 / 腾讯会议 SOP】：优先调用 native_desktop_skill 或 system_quick_tools，避免盲目点击自绘窗口坐标。',
+    builtin: true
+  },
   {
     id: 'skill_excel_wps',
     appName: 'Excel / WPS 表格',

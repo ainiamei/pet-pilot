@@ -72,8 +72,23 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
       setPlist('NSAppleEventsUsageDescription', 'PetPilot can read and create notes you request in Apple Notes.');
       fs.writeFileSync(path.join(resDir, '.petpilot-brand-stamp'), expectedStamp, 'utf-8');
 
-      // Re-seal ad-hoc signature so macOS TCC (Accessibility / Screen Recording) validates the modified bundle
-      spawnSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', appBundlePath], { stdio: 'ignore' });
+      // Re-seal signature (prefers Apple Developer cert / PETPILOT_CODESIGN_IDENTITY, falling back to designated ad-hoc seal)
+      let signIdentity = process.env.PETPILOT_CODESIGN_IDENTITY || '';
+      if (!signIdentity) {
+        try {
+          const secOut = execFileSync('/usr/bin/security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' });
+          const certs = [...secOut.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+          signIdentity =
+            certs.find((c) => /^Developer ID Application:/i.test(c)) ||
+            certs.find((c) => /^(?:Apple Development|Mac Developer):/i.test(c)) ||
+            certs[0] ||
+            '';
+        } catch {}
+      }
+      const signArgs = signIdentity
+        ? ['--force', '--deep', '--sign', signIdentity, appBundlePath]
+        : ['--force', '--deep', '--sign', '-', '-i', bundleId, appBundlePath];
+      spawnSync('/usr/bin/codesign', signArgs, { stdio: 'ignore' });
 
       // Touch bundle & register with LaunchServices so macOS Dock refreshes cached icon immediately
       const now = new Date();
@@ -94,11 +109,19 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
       applyBrandingToBundle(srcElectronApp, 'com.petpilot.assistant.dev', `${stamp}:dev`);
     }
 
-    if (!isBundleHealthyAndBranded(petPilotDevApp, `${stamp}:app`)) {
+    const canonicalApp = '/Applications/PetPilot.app';
+    const canonicalValid =
+      fs.existsSync(canonicalApp) &&
+      spawnSync('/usr/bin/codesign', ['-v', canonicalApp], { stdio: 'ignore' }).status === 0;
+
+    // Only build .local-app/PetPilot.app when canonical /Applications/PetPilot.app is not yet installed!
+    if (!canonicalValid && !isBundleHealthyAndBranded(petPilotDevApp, `${stamp}:app`)) {
       fs.mkdirSync(localAppDir, { recursive: true });
       fs.rmSync(petPilotDevApp, { recursive: true, force: true });
       spawnSync('/usr/bin/ditto', [srcElectronApp, petPilotDevApp]);
       applyBrandingToBundle(petPilotDevApp, 'com.petpilot.assistant', `${stamp}:app`);
+    } else if (canonicalValid && fs.existsSync(petPilotDevApp)) {
+      fs.rmSync(petPilotDevApp, { recursive: true, force: true });
     }
   }
 }

@@ -14,7 +14,13 @@ buildSync({
     contents: [
       "export { parseWeChatMessage, sendWeChatMessage, sendWeChatFileMac, readRecentWeChatMessagesMac } from './src/main/agent/weChatMessage';",
       "export { executeImMessengerTool } from './src/main/agent/imMessengerTool';",
-      "export { executeSystemQuickTool } from './src/main/agent/tools/systemQuickTools';"
+      "export { executeSystemQuickTool } from './src/main/agent/tools/systemQuickTools';",
+      "export { selectPreferredSigningIdentity, writeLinkedWorkspaceRoot, readLinkedWorkspaceRoot, installCanonicalMacApp } from './src/main/system/canonicalInstall';",
+      "export { extractSpokenContactAlias, saveContactAliasToMemories, resolveContactAlias, buildContactDisambiguationActions, stripDecorativeContactText } from './src/main/agent/contactAlias';",
+      "export { executeAdaptiveMacImAction, executeNativeDesktopSkill } from './src/main/agent/nativeDesktopSkills';",
+      "export { parseDeterministicFastLane, parseChineseRelativeDueIso, routeLocal4BMicroTools } from './src/main/agent/localMicroRouter';",
+      "export { hasCrossAppRelayIntent, pickMatchingFileFromContext, resolveDeicticFilePlaceholder } from './src/main/agent/contextRelay';",
+      "export { listRecentDownloads } from './src/main/connectors/ambientContext';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -32,7 +38,25 @@ const {
   sendWeChatFileMac,
   readRecentWeChatMessagesMac,
   executeImMessengerTool,
-  executeSystemQuickTool
+  executeSystemQuickTool,
+  selectPreferredSigningIdentity,
+  writeLinkedWorkspaceRoot,
+  readLinkedWorkspaceRoot,
+  installCanonicalMacApp,
+  extractSpokenContactAlias,
+  saveContactAliasToMemories,
+  resolveContactAlias,
+  buildContactDisambiguationActions,
+  stripDecorativeContactText,
+  executeAdaptiveMacImAction,
+  executeNativeDesktopSkill,
+  parseDeterministicFastLane,
+  parseChineseRelativeDueIso,
+  routeLocal4BMicroTools,
+  hasCrossAppRelayIntent,
+  pickMatchingFileFromContext,
+  resolveDeicticFilePlaceholder,
+  listRecentDownloads
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -362,6 +386,223 @@ async function runAll() {
   assert.equal(res421.status, 'sent', res421.detail);
   assert.deepEqual(w42Sent, ['今天几点下班？']);
   console.log('PASS 6. WeChat 4.2.1 borderless search focus, pill OCR tolerance, and multi-copy TCC diagnostic');
+
+  // 7. Upgrade 1: Canonical /Applications/PetPilot.app installer, signing identity preference & immutable CDHash reuse
+  assert.equal(
+    selectPreferredSigningIdentity(['Apple Development: Dev (ABC)', 'Developer ID Application: Corp (XYZ)']).mode,
+    'developer_id'
+  );
+  assert.equal(selectPreferredSigningIdentity([]).mode, 'adhoc_sealed');
+  const testUserData = path.join(scratch, 'canonical-ud');
+  writeLinkedWorkspaceRoot(testUserData, root);
+  assert.equal(readLinkedWorkspaceRoot(testUserData), root);
+  if (process.platform === 'darwin' && fs.existsSync(path.join(root, 'node_modules/electron/dist/Electron.app'))) {
+    const mockAppsDir = path.join(scratch, 'MockApplications');
+    const canonicalTarget = path.join(mockAppsDir, 'PetPilot.app');
+    const firstInstall = await installCanonicalMacApp({
+      workspaceRoot: root,
+      targetCanonicalPath: canonicalTarget,
+      userDataDir: testUserData,
+      cleanDuplicates: false
+    });
+    assert.equal(firstInstall.ok, true, firstInstall.error);
+    assert.ok(fs.existsSync(path.join(canonicalTarget, 'Contents/Resources/app/bootstrap.cjs')));
+    assert.ok(firstInstall.cdHash && firstInstall.cdHash.length >= 16);
+    // Re-running install WITHOUT forceResign MUST reuse exact CDHash so macOS TCC never invalidates!
+    const secondInstall = await installCanonicalMacApp({
+      workspaceRoot: root,
+      targetCanonicalPath: canonicalTarget,
+      userDataDir: testUserData,
+      cleanDuplicates: false
+    });
+    assert.equal(secondInstall.ok, true, secondInstall.error);
+    assert.equal(secondInstall.cdHash, firstInstall.cdHash);
+    require('node:child_process').execFileSync('/bin/rm', ['-rf', mockAppsDir]);
+  }
+  console.log('PASS 7. Canonical macOS installer seals immutable bootstrap.cjs launcher and preserves CDHash across updates');
+
+  // 8. Upgrade 2: Contact alias memory ("静静" -> "李静-产品") + decorative emoji tolerance + interactive disambiguation pills
+  assert.equal(stripDecorativeContactText('🌸静静 🍀'), '静静');
+  const spoken = extractSpokenContactAlias('记住：微信里的老婆备注是王晓梅');
+  assert.ok(spoken);
+  assert.equal(spoken.app, 'wechat');
+  assert.equal(spoken.alias, '老婆');
+  assert.equal(spoken.resolvedName, '王晓梅');
+
+  let memories = saveContactAliasToMemories([], 'wechat', '静静', '李静-产品', 'sess_1', 1000);
+  assert.deepEqual(resolveContactAlias(memories, 'wechat', '静静').resolvedRecipient, '李静-产品');
+  // Re-mapping the same alias supersedes prior entry cleanly
+  memories = saveContactAliasToMemories(memories, 'wechat', '静静', '李静静-研发', 'sess_2', 2000);
+  assert.equal(resolveContactAlias(memories, 'wechat', '静静').resolvedRecipient, '李静静-研发');
+
+  const pills = buildContactDisambiguationActions({
+    app: 'wechat',
+    alias: '静静',
+    candidates: ['李静-产品', '静静-设计'],
+    pendingAction: 'send_text',
+    text: '今天几点下班？'
+  });
+  assert.equal(pills.length, 2);
+  assert.equal(pills[0].kind, 'contact_disambiguate');
+  assert.equal(pills[0].contactChoice.resolvedName, '李静-产品');
+  assert.match(pills[0].label, /记住“静静”/);
+
+  // Ambiguous WeChat search via executeImMessengerTool returns clickable quickActions; alias memory bypasses disambiguation!
+  const disambigRes = await executeImMessengerTool(
+    { action: 'send_text', app: 'wechat', recipient: '小李', text: '晚上开会' },
+    { osDriver: candidateDriver, workspaceDir: scratch, signal: new AbortController().signal, memories: [] }
+  );
+  if (process.platform === 'darwin') {
+    assert.equal(disambigRes.ok, false);
+    assert.equal(disambigRes.quickActions.length, 2);
+    assert.equal(disambigRes.quickActions[0].contactChoice.resolvedName, '小李-前端');
+  }
+  console.log('PASS 8. Contact alias memory & clickable candidate disambiguation pills work end-to-end');
+
+  // 9. Upgrade 3: Adaptive Vision-OCR + Shortcut SOP for WeCom (企业微信), Tencent Meeting & QQMusic
+  if (process.platform === 'darwin') {
+    let wecomOpened = false;
+    let wecomSearching = false;
+    let wecomPasted = [];
+    let meetingStage = 'home';
+    const adaptiveDriver = {
+      checkPermissions: async () => ({ platform: 'darwin', accessibility: true, screenRecording: true, inputMonitoring: true }),
+      focusMacBundle: async () => {},
+      readWindowText: async (bundleId, floating) => {
+        if (floating) return undefined;
+        if (bundleId === 'com.tencent.WeWorkMac') {
+          if (wecomSearching) {
+            return {
+              windowId: 501,
+              primaryWindowId: 501,
+              x: 0,
+              y: 0,
+              width: 1000,
+              height: 700,
+              blocks: [block('联系人', 120, 90), block('王总-CEO', 140, 140)]
+            };
+          }
+          return {
+            windowId: 501,
+            primaryWindowId: 501,
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 700,
+            blocks: wecomOpened ? [block('王总-CEO', 420, 36)] : [block('企业微信', 100, 36)]
+          };
+        }
+        if (bundleId === 'com.tencent.meeting') {
+          return {
+            windowId: 601,
+            primaryWindowId: 601,
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            blocks: meetingStage === 'home' ? [block('加入会议', 180, 140)] : [block('输入会议号', 220, 120)]
+          };
+        }
+        return undefined;
+      },
+      keyInWindow: async (_b, _id, key) => {
+        if (key === 'cmd+f') wecomSearching = true;
+        return true;
+      },
+      clickWindowText: async (bundleId, _id, _x, y) => {
+        if (bundleId === 'com.tencent.WeWorkMac' && wecomSearching && y === 140) {
+          wecomSearching = false;
+          wecomOpened = true;
+        }
+        if (bundleId === 'com.tencent.meeting' && y === 140) {
+          meetingStage = 'modal';
+        }
+        return true;
+      },
+      pasteTextNonDestructive: async (val, _sig, _v, dispatch) => {
+        await dispatch();
+        wecomPasted.push(val);
+      }
+    };
+
+    const wecomRes = await executeAdaptiveMacImAction(
+      { app: 'wecom', action: 'send_text', recipient: '王总-CEO', text: '周报已提交' },
+      adaptiveDriver,
+      new AbortController().signal
+    );
+    assert.equal(wecomRes.ok, true, wecomRes.text);
+    assert.ok(wecomPasted.includes('周报已提交'));
+
+    const meetRes = await executeNativeDesktopSkill(
+      { app: 'tencent_meeting', action: 'join_meeting', target: '987-654-321' },
+      adaptiveDriver,
+      new AbortController().signal
+    );
+    assert.equal(meetRes.ok, true, meetRes.text);
+    assert.ok(wecomPasted.includes('987654321'));
+  }
+  console.log('PASS 9. Adaptive Vision-OCR + Shortcut SOP controls WeCom and Tencent Meeting cleanly');
+
+  // 10. Upgrade 4: Local 4B Two-Stage Micro-Router (Deterministic Fast-Lanes + 3~6 Domain Tool Pruning + Few-Shot)
+  const relayLane = parseDeterministicFastLane('把刚才下载的那个 PDF 发给微信上的静静');
+  assert.deepEqual(relayLane, {
+    kind: 'im_send_file_relay',
+    app: 'wechat',
+    recipient: '静静',
+    fileHint: '刚才下载的那个 PDF',
+    caption: undefined
+  });
+  assert.deepEqual(parseDeterministicFastLane('把音量调到 35%'), {
+    kind: 'system_quick',
+    args: { action: 'set_volume', volume: 35 }
+  });
+  assert.deepEqual(parseDeterministicFastLane('开启深色模式'), {
+    kind: 'system_quick',
+    args: { action: 'set_dark_mode', darkMode: 'dark' }
+  });
+  assert.deepEqual(parseDeterministicFastLane('QQ音乐下一首'), {
+    kind: 'native_desktop',
+    args: { app: 'qqmusic', action: 'next_track' }
+  });
+  const remLane = parseDeterministicFastLane('提醒我明天下午5点半交报销单', new Date('2026-12-08T10:00:00+08:00'));
+  assert.equal(remLane.kind, 'agenda_reminder');
+  assert.equal(remLane.title, '交报销单');
+  assert.ok(remLane.dueAt && parseChineseRelativeDueIso('明天下午5点半', new Date('2026-12-08T10:00:00+08:00')));
+  // Compound tasks yield to Stage 2 Micro-Router (never hijacked by fast-lane!)
+  assert.equal(parseDeterministicFastLane('把我当前看的这篇网页总结一下发到微信研发群'), undefined);
+
+  const microRoute = routeLocal4BMicroTools('把我当前看的这篇网页总结一下发到微信研发群');
+  assert.ok(microRoute);
+  assert.ok(microRoute.allowedToolNames.has('im_messenger'));
+  assert.ok(microRoute.allowedToolNames.has('read_active_context'));
+  assert.ok(microRoute.allowedToolNames.size <= 7);
+  assert.match(microRoute.fewShotGuidance, /调用示例/);
+  console.log('PASS 10. Local 4B Two-Stage Micro-Router handles deterministic fast-lanes and 3~7 tool domain routing with Few-Shot');
+
+  // 11. Upgrade 5: Cross-App Context Relay (Recent Downloads + Finder Selection + @latest_download resolution)
+  assert.equal(hasCrossAppRelayIntent('把刚才下载的那个 PDF 发给微信上的静静').wantsFile, true);
+  assert.equal(hasCrossAppRelayIntent('把我当前看的这篇网页总结一下发到研发群').wantsWeb, true);
+  const mockDownloads = path.join(scratch, 'Downloads');
+  fs.mkdirSync(mockDownloads, { recursive: true });
+  const oldTxt = path.join(mockDownloads, 'notes.txt');
+  const latestPdf = path.join(mockDownloads, '2026报价单.pdf');
+  fs.writeFileSync(oldTxt, 'hello');
+  fs.writeFileSync(latestPdf, '%PDF-1.7 mock');
+  const nowSec = Date.now() / 1000;
+  fs.utimesSync(oldTxt, nowSec - 120, nowSec - 120);
+  fs.utimesSync(latestPdf, nowSec - 5, nowSec - 5);
+
+  const recents = listRecentDownloads(mockDownloads);
+  assert.equal(recents[0].fileName, '2026报价单.pdf');
+  assert.equal(
+    pickMatchingFileFromContext('把刚才下载的那个 PDF 发给静静', [], recents),
+    latestPdf
+  );
+  assert.equal(
+    resolveDeicticFilePlaceholder('@latest_download', '把刚才下载的PDF发给静静', { downloadsDir: mockDownloads }),
+    latestPdf
+  );
+  console.log('PASS 11. Cross-App Context Relay resolves ~/Downloads latest PDF, Finder selections, and active web pages');
 }
 
 app.whenReady().then(async () => {

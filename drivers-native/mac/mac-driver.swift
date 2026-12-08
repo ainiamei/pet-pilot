@@ -962,8 +962,8 @@ func weChatSearchField(_ image: CGImage, window: MacroWindow) -> CGRect? {
     return nil
 }
 
-func weChatFocusedSearchValue() -> String? {
-    guard let front = frontmostApplication(), front.bundleIdentifier == "com.tencent.xinWeChat" else { return nil }
+func focusedSearchValue(for bundleId: String) -> String? {
+    guard let front = frontmostApplication(), front.bundleIdentifier == bundleId else { return nil }
     let application = AXUIElementCreateApplication(front.processIdentifier)
     AXUIElementSetMessagingTimeout(application, 0.2)
     var focused: CFTypeRef?
@@ -973,8 +973,8 @@ func weChatFocusedSearchValue() -> String? {
     let role = axString(element, kAXRoleAttribute)
     let names = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute]
         .map { axString(element, $0).lowercased() }
-    guard role == "AXSearchField" || (["AXTextField", "AXTextArea"].contains(role) &&
-        names.contains(where: { ["搜索", "搜尋", "search"].contains($0) })) else { return nil }
+    guard role == "AXSearchField" || (["AXTextField", "AXTextArea", "AXComboBox"].contains(role) &&
+        (names.contains(where: { $0.contains("搜索") || $0.contains("搜尋") || $0.contains("查找") || $0.contains("跳转") || $0.contains("search") }) || bundleId != "com.tencent.xinWeChat")) else { return nil }
     return axString(element, kAXValueAttribute)
 }
 
@@ -1051,24 +1051,25 @@ func readWindowText(application: String, floating: Bool = false) -> [String: Any
         return ["ok": false, "error": "window_changed"]
     }
     let weChat = application == "com.tencent.xinWeChat" && !floating
+    let isSelfDrawnIM = ["com.tencent.xinWeChat", "com.tencent.WeWorkMac", "com.electron.lark", "com.bytedance.lark", "com.alibaba.DingTalkMac"].contains(application) && !floating
     let field = weChat ? weChatSearchField(image, window: window) : nil
-    let axSearchValue = weChat ? weChatFocusedSearchValue() : nil
+    let axSearchValue = !floating ? focusedSearchValue(for: application) : nil
     let scaleX = Double(image.width) / Double(window.width)
     let scaleY = Double(image.height) / Double(window.height)
 
-    // WeChat 4.x (e.g. 4.2.1) & Dark Mode do not draw a bright green #07C160 border around the search box;
-    // detect active search overlay via top-left "取消"/"Cancel" button or inline search category headers!
-    let searchSectionTerms: Set<String> = ["联系人", "通讯录", "群聊", "聊天记录", "最近搜索", "搜索指定内容", "最佳匹配", "最匹配", "搜一搜", "网络搜索"]
-    let hasWeChat4CancelOrOverlay = weChat && blocks.contains { b in
+    // WeChat 4.x / WeCom / Feishu / DingTalk & Dark Mode do not draw a bright green #07C160 border around the search box;
+    // detect active search overlay via top-left/modal "取消"/"Cancel" button or inline search category headers!
+    let searchSectionTerms: Set<String> = ["联系人", "通讯录", "群聊", "群组", "聊天记录", "最近搜索", "搜索指定内容", "最佳匹配", "最匹配", "搜一搜", "网络搜索", "综合", "云文档"]
+    let hasSearchCancelOrOverlay = isSelfDrawnIM && blocks.contains { b in
         guard let txt = (b["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               let bx = b["x"] as? Int, let by = b["y"] as? Int else { return false }
-        let inLeftCol = bx < window.x + min(430, Int(Double(window.width) * 0.48))
-        if inLeftCol && by < window.y + 84 && (txt == "取消" || txt == "cancel") { return true }
-        if inLeftCol && by > window.y + 62 && by < window.y + 340 && searchSectionTerms.contains(txt) { return true }
+        let inSearchZone = bx < window.x + min(680, Int(Double(window.width) * 0.72))
+        if inSearchZone && by < window.y + 110 && (txt == "取消" || txt == "cancel" || txt == "esc") { return true }
+        if inSearchZone && by > window.y + 56 && by < window.y + 380 && searchSectionTerms.contains(txt) { return true }
         return false
     }
 
-    let search = weChat ? field ?? CGRect(x: 68 * scaleX, y: 12 * scaleY, width: 195 * scaleX, height: 42 * scaleY) : nil
+    let search = isSelfDrawnIM ? field ?? CGRect(x: 68 * scaleX, y: 12 * scaleY, width: 220 * scaleX, height: 46 * scaleY) : nil
     let rawCroppedSearch = axSearchValue ?? search.flatMap { image.cropping(to: $0.integral) }.map { crop in
         performVisionOCR(cgImage: crop, displayBounds: CGRect(x: 0, y: 0, width: crop.width, height: crop.height), maxItems: 5)
             .compactMap { $0["text"] as? String }
@@ -1083,7 +1084,7 @@ func readWindowText(application: String, floating: Bool = false) -> [String: Any
 
     return result(
         blocks,
-        searchFocused: field != nil || axSearchValue != nil || hasWeChat4CancelOrOverlay,
+        searchFocused: field != nil || axSearchValue != nil || hasSearchCancelOrOverlay,
         searchValue: cleanedSearchValue
     )
 }
@@ -1430,7 +1431,7 @@ func handleCommand(_ cArgs: [String]) -> String {
             return "{\"ok\":false,\"error\":\"window_changed\"}"
         }
         if cArgs[3] == "key", target.number == number,
-           ["cmd+f", "cmd+v", "cmd+a", "escape", "enter", "return", "cmd+enter"].contains(cArgs[4]) {
+           ["cmd+f", "cmd+k", "cmd+v", "cmd+a", "ctrl+g", "cmd+shift+a", "space", "cmd+right", "cmd+left", "escape", "enter", "return", "cmd+enter"].contains(cArgs[4]) {
             let combo = cArgs[4] == "return" ? "enter" : cArgs[4]
             return jsonString(["ok": pressKeyCombo(combo).ok])
         }

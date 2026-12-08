@@ -241,8 +241,13 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
       {desktopAvailable && model.permissions.platform === 'darwin' && (!model.permissions.accessibility || !model.permissions.screenRecording) && (
         <div className="workbench-context-note" role="status" style={{ flexWrap: 'wrap', gap: 8 }}>
           <span>
-            ⚠️ 当前运行实例缺少 macOS {[!model.permissions.accessibility && '辅助功能', !model.permissions.screenRecording && '屏幕录制'].filter(Boolean).join('与')}权限（操作微信等桌面软件必开；若系统设置里已勾旧副本，请点「定位当前应用」拖入系统隐私列表后重启）：
+            ⚠️ 当前运行实例缺少 macOS {[!model.permissions.accessibility && '辅助功能', !model.permissions.screenRecording && '屏幕录制'].filter(Boolean).join('与')}权限（建议先点「一键固化至 /Applications」清理旧副本，再拖入系统隐私列表并重启，一次授权永久有效）：
           </span>
+          <button type="button" className="link-btn" onClick={async () => {
+            flashBanner('正在安装至 /Applications/PetPilot.app 并清理重复旧副本…');
+            const res = await window.pilotAPI.installCanonicalApp({ relaunch: true });
+            flashBanner(res.ok ? `已固化至 /Applications/PetPilot.app（清理 ${res.cleanedDuplicates.length} 个旧副本），正在重启…` : `固化失败：${res.error || '未知错误'}`);
+          }}>🚀 一键固化至 /Applications</button>
           <button type="button" className="link-btn" onClick={() => void window.pilotAPI.revealRunningApp()}>📂 定位当前应用</button>
           {!model.permissions.accessibility && (
             <button type="button" className="link-btn" onClick={() => void window.pilotAPI.requestPermissions('accessibility')}>开启辅助功能</button>
@@ -350,6 +355,33 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   {msg.morningActions?.map((action) => <button type="button" key={action.id} className="btn btn-ghost"
                     disabled={turnRunning} onClick={() => void handleSend(action.prompt)}>{action.label}</button>)}
                 </div>}
+                {desktopAvailable && Boolean(msg.quickActions?.length) && (
+                  <div className="chat-artifact-links" aria-label="候选消歧与快捷操作" style={{ flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                    {msg.quickActions?.map((action) => (
+                      <button
+                        type="button"
+                        key={action.id}
+                        className="btn btn-primary"
+                        style={{ borderRadius: 999, fontSize: 12, padding: '5px 12px' }}
+                        disabled={turnRunning}
+                        onClick={async () => {
+                          if (action.kind === 'contact_disambiguate' && action.contactChoice) {
+                            flashBanner(`已记住「${action.contactChoice.alias}」→「${action.contactChoice.resolvedName}」，正在执行…`);
+                            const res = await window.pilotAPI.resolveContactChoice(currentSession.id, action.contactChoice);
+                            if (!res.ok && res.error) flashBanner(res.error);
+                          } else if (action.kind === 'install_canonical') {
+                            const res = await window.pilotAPI.installCanonicalApp({ relaunch: true });
+                            flashBanner(res.ok ? '已安装至 /Applications/PetPilot.app，正在重启…' : (res.error || '安装失败'));
+                          } else if (action.prompt) {
+                            void handleSend(action.prompt);
+                          }
+                        }}
+                      >
+                        {action.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {desktopAvailable && msg.artifacts?.filter((file) => /(?:^|[\\/])PetPilot-[a-f0-9-]{12}\.png$/.test(file))
                   .map((file) => <GeneratedImage key={file} sessionId={currentSession.id} file={file} />)}
                 {desktopAvailable && Boolean(msg.artifacts?.length) && (
