@@ -634,6 +634,25 @@ export interface UpdaterState {
 
 export type WorkbenchTheme = 'dark' | 'light';
 
+export interface ProfileCard {
+  id: string;
+  label: string;
+  category: 'identity' | 'contact' | 'address' | 'invoice' | 'template';
+  value: string;
+  sensitive?: boolean;
+  updatedAt: number;
+}
+
+export interface CustomSlashWorkflow {
+  id: string;
+  command: string;
+  title: string;
+  description: string;
+  promptTemplate: string;
+  icon?: string;
+  builtin?: boolean;
+}
+
 export interface AppSettings {
   workbenchTheme?: WorkbenchTheme;
   morningBrief?: MorningBriefSettings;
@@ -648,6 +667,8 @@ export interface AppSettings {
   automations?: ScheduledAutomation[];
   mcpServers: MCPServerConfig[];
   knowledgeSources?: string[];
+  profileCards?: ProfileCard[];
+  slashWorkflows?: CustomSlashWorkflow[];
 }
 
 export interface DisplayInfo {

@@ -26,7 +26,9 @@ buildSync({
       "export { DemoRecorder } from './src/main/drivers/demoRecorder';",
       "export { matchRecordedSkillByPrompt } from './src/main/drivers/macroParameters';",
       "export { handleVisualFallback } from './src/main/agent/tools/visualControl';",
-      "export { executeUniversalFilePipeline } from './src/main/agent/tools/universalFilePipeline';"
+      "export { executeUniversalFilePipeline } from './src/main/agent/tools/universalFilePipeline';",
+      "export { expandSlashWorkflow, formatProfileCardsForPrompt, listAllSlashWorkflows } from './src/shared/universalWorkflows';",
+      "export { parseCurlCommand, installApiPluginFromCurl } from './src/main/plugins/apiToolGenerator';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -71,7 +73,12 @@ const {
   DemoRecorder,
   matchRecordedSkillByPrompt,
   handleVisualFallback,
-  executeUniversalFilePipeline
+  executeUniversalFilePipeline,
+  expandSlashWorkflow,
+  formatProfileCardsForPrompt,
+  listAllSlashWorkflows,
+  parseCurlCommand,
+  installApiPluginFromCurl
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -828,6 +835,105 @@ async function runAll() {
   assert.match(csvBody, /68\.50/);
   assert.match(csvBody, /150\.00/);
   console.log('PASS 16. universal_file_pipeline runs reversible folder organize/rename and OCR invoice-to-CSV aggregation');
+
+  // 17. Universal Pillar #3: Profile Cards, Custom Slash Workflows & Zero-Code cURL API Plugin Generator
+  const wfBuiltin = expandSlashWorkflow('/发票汇总 ~/Desktop/报销单');
+  assert.equal(wfBuiltin.matched?.command, '发票汇总');
+  assert.match(wfBuiltin.expandedPrompt, /ocr_folder_to_csv/);
+  assert.match(wfBuiltin.expandedPrompt, /~\/Desktop\/报销单/);
+
+  const wfReserved = expandSlashWorkflow('/search AI news');
+  assert.equal(wfReserved.matched, undefined);
+
+  const wfCustom = expandSlashWorkflow('/周报 完成三项通用底座', [
+    {
+      id: 'wf_c1',
+      command: '周报',
+      title: '团队周报',
+      description: '自动生成周报',
+      promptTemplate: '请基于以下进展生成周报：{{args}}'
+    }
+  ]);
+  assert.equal(wfCustom.matched?.command, '周报');
+  assert.match(wfCustom.expandedPrompt, /完成三项通用底座/);
+  assert.ok(listAllSlashWorkflows().length >= 6);
+
+  const sampleCards = [
+    { id: 'c1', label: '公司开票抬头', category: 'invoice', value: '星辰科技有限公司 91310000MA1234567X', sensitive: false, updatedAt: Date.now() },
+    { id: 'c2', label: '报销银行卡', category: 'invoice', value: '6222 **** 8888', sensitive: true, updatedAt: Date.now() }
+  ];
+  const cardInjected = formatProfileCardsForPrompt('帮我把开票抬头填进报销单里', sampleCards);
+  assert.match(cardInjected, /星辰科技有限公司/);
+  assert.match(cardInjected, /敏感字段/);
+  assert.equal(formatProfileCardsForPrompt('今天天气怎么样', sampleCards), '');
+
+  const http = require('node:http');
+  const { execFile } = require('node:child_process');
+  const mockServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        method: req.method,
+        url: req.url,
+        auth: req.headers['authorization'],
+        received: JSON.parse(raw || '{}')
+      }));
+    });
+  });
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const port = mockServer.address().port;
+  try {
+    const sampleCurl = `curl -X POST "http://127.0.0.1:${port}/webhook?env=prod" \\
+      -H "Authorization: Bearer secret_tok_123" \\
+      -H "Content-Type: application/json" \\
+      -d '{"title":"日报","count":3}'`;
+    const parsed = parseCurlCommand(sampleCurl);
+    assert.equal(parsed.method, 'POST');
+    assert.equal(parsed.queryParams.env, 'prod');
+    assert.equal(parsed.headers.Authorization, 'Bearer secret_tok_123');
+    assert.equal(parsed.jsonBody.title, '日报');
+
+    const pluginsOutDir = path.join(scratch, 'plugins');
+    const created = installApiPluginFromCurl(pluginsOutDir, {
+      name: '值班 Webhook 推送',
+      toolName: 'push_oncall_webhook',
+      description: '发送值班通知',
+      curlCommand: sampleCurl
+    });
+    assert.equal(created.toolName, 'push_oncall_webhook');
+    assert.deepEqual(created.parameterKeys.sort(), ['count', 'env', 'title']);
+    assert.ok(fs.existsSync(path.join(created.dirPath, 'plugin.json')));
+    assert.ok(fs.existsSync(path.join(created.dirPath, 'index.js')));
+
+    const stdout = await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [path.join(created.dirPath, 'index.js')],
+        {
+          env: {
+            ...process.env,
+            ELECTRON_RUN_AS_NODE: '1',
+            PETPILOT_ARGS_JSON: JSON.stringify({ title: '上线成功', count: 5, env: 'staging' })
+          },
+          encoding: 'utf-8'
+        },
+        (err, out, errOut) => (err ? reject(new Error(`${err.message}\n${errOut}`)) : resolve(out))
+      );
+    });
+    const outObj = JSON.parse(stdout);
+    assert.equal(outObj.ok, true);
+    assert.equal(outObj.status, 200);
+    const echoed = JSON.parse(outObj.body);
+    assert.equal(echoed.url, '/webhook?env=staging');
+    assert.equal(echoed.auth, 'Bearer secret_tok_123');
+    assert.equal(echoed.received.title, '上线成功');
+    assert.equal(echoed.received.count, 5);
+  } finally {
+    mockServer.close();
+  }
+  console.log('PASS 17. Profile cards, custom /slash workflows, and zero-code cURL API plugin generator execute end-to-end');
 }
 
 app.whenReady().then(async () => {

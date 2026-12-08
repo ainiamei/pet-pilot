@@ -130,7 +130,9 @@ export class AppStore {
       memories: [],
       todos: [],
       automations: [],
-      mcpServers: []
+      mcpServers: [],
+      profileCards: [],
+      slashWorkflows: []
     };
 
     if (fs.existsSync(this.settingsPath)) {
@@ -169,7 +171,9 @@ export class AppStore {
             typeof item?.content === 'string' && !containsMemorySecret(item.content)) : [],
           todos: Array.isArray(parsed.todos) ? parsed.todos : [],
           automations: Array.isArray(parsed.automations) ? parsed.automations : [],
-          mcpServers: decryptedMcp
+          mcpServers: decryptedMcp,
+          profileCards: Array.isArray(parsed.profileCards) ? parsed.profileCards : [],
+          slashWorkflows: Array.isArray(parsed.slashWorkflows) ? parsed.slashWorkflows : []
         };
         if (shouldResaveKey || [rawGrounderKey, rawMailPassword].some((value) => value && !value.startsWith(KEYCHAIN_PREFIX))) this.saveSettings();
       } catch {

@@ -14,6 +14,11 @@ import {
   MCPServerRuntimeStatus
 } from '../../shared/types';
 import { LLMToolSpec } from '../agent/modelRouter';
+import {
+  installApiPluginFromCurl,
+  type GenerateApiPluginInput,
+  type GeneratedApiPluginResult
+} from './apiToolGenerator';
 
 interface ActiveMCPConnection {
   config: MCPServerConfig;
@@ -313,6 +318,15 @@ export class PluginManager {
     fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify(manifest, null, 2), 'utf-8');
     fs.writeFileSync(path.join(dir, entryFile), params.scriptContent, 'utf-8');
     return this.reloadLocalPlugins();
+  }
+
+  createApiPluginFromCurl(params: GenerateApiPluginInput): {
+    created: GeneratedApiPluginResult;
+    localPlugins: LocalPluginManifest[];
+  } {
+    const created = installApiPluginFromCurl(this.pluginsDir, params);
+    const localPlugins = this.reloadLocalPlugins();
+    return { created, localPlugins };
   }
 
   deleteLocalPlugin(pluginId: string): LocalPluginManifest[] {

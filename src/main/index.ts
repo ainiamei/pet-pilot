@@ -20,6 +20,7 @@ import * as path from 'path';
 import { writeFile } from 'node:fs/promises';
 import { AgentSession, AppSettings, BROWSER_PROFILES, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem, MorningBriefSettings, RemoteChannelUpdate, type AppSkillDefinition, type PersonalEventRule } from '../shared/types';
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
+import { listAllSlashWorkflows } from '../shared/universalWorkflows';
 import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
 import { buildDownloadProactiveHint, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, morningBriefActions, PersonalAgendaConnector } from './connectors/personalAgenda';
@@ -453,6 +454,12 @@ async function toggleSpotlightCommandBar(): Promise<void> {
     sessionId: latestSess?.id,
     modelLabel,
     isLocalModel: isLocal,
+    slashWorkflows: listAllSlashWorkflows(settings.slashWorkflows).map((wf) => ({
+      command: wf.command,
+      title: wf.title,
+      description: wf.description,
+      icon: wf.icon || '⚡'
+    })),
     ambient: ambient
       ? {
           selectedFiles: ambient.selectedFiles,
@@ -2040,6 +2047,16 @@ function registerIPC(): void {
     pluginManager.createLocalScriptPlugin(params);
     broadcastPluginState();
     return getPluginState();
+  });
+
+  ipcMain.handle('pilot:generate-api-plugin', (_e, params: any) => {
+    try {
+      const { created } = pluginManager.createApiPluginFromCurl(params);
+      broadcastPluginState();
+      return { ok: true, created, pluginState: getPluginState() };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) };
+    }
   });
 
   ipcMain.handle('pilot:delete-local-plugin', (_e, id: string) => {

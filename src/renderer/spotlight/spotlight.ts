@@ -6,10 +6,18 @@ declare global {
   }
 }
 
+interface SpotlightWorkflowItem {
+  command: string;
+  title: string;
+  description: string;
+  icon: string;
+}
+
 interface SpotlightOpenPayload {
   sessionId?: string;
   modelLabel: string;
   isLocalModel: boolean;
+  slashWorkflows?: SpotlightWorkflowItem[];
   ambient?: {
     selectedFiles?: string[];
     latestDownload?: { filePath: string; fileName: string };
@@ -35,6 +43,63 @@ let activeSessionId: string | undefined;
 let running = false;
 let hoverLock = false;
 let autoHideTimer: ReturnType<typeof setTimeout> | null = null;
+let slashWorkflows: SpotlightWorkflowItem[] = [];
+const defaultStarterHtml = starterStripEl.innerHTML;
+
+function bindStarterChipHandlers(): void {
+  starterStripEl.querySelectorAll<HTMLButtonElement>('.chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const fill = chip.dataset.fill;
+      const send = chip.dataset.send;
+      if (send) {
+        inputEl.value = send;
+        void submitPrompt(send);
+      } else if (fill) {
+        inputEl.value = fill;
+        inputEl.focus();
+      }
+    });
+  });
+}
+
+function renderSlashSuggestions(rawValue: string): void {
+  if (running) return;
+  const trimmed = rawValue.trimStart();
+  if (!trimmed.startsWith('/')) {
+    starterStripEl.innerHTML = defaultStarterHtml;
+    bindStarterChipHandlers();
+    starterStripEl.classList.remove('hidden');
+    syncHeight();
+    return;
+  }
+  const query = trimmed.slice(1).split(/\s+/)[0].toLowerCase();
+  const matched = slashWorkflows.filter(
+    (wf) =>
+      !query ||
+      wf.command.toLowerCase().includes(query) ||
+      wf.title.toLowerCase().includes(query)
+  );
+  if (matched.length === 0) {
+    starterStripEl.classList.add('hidden');
+    syncHeight();
+    return;
+  }
+  const buttons = matched.slice(0, 8).map((wf) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip context-chip';
+    btn.title = wf.description;
+    btn.textContent = `${wf.icon || '⚡'} /${wf.command} · ${wf.title}`;
+    btn.addEventListener('click', () => {
+      inputEl.value = `/${wf.command} `;
+      inputEl.focus();
+    });
+    return btn;
+  });
+  starterStripEl.replaceChildren(...buttons);
+  starterStripEl.classList.remove('hidden');
+  syncHeight();
+}
 
 function syncHeight(): void {
   requestAnimationFrame(() => {
@@ -241,28 +306,23 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-starterStripEl.querySelectorAll<HTMLButtonElement>('.chip').forEach((chip) => {
-  chip.addEventListener('click', () => {
-    const fill = chip.dataset.fill;
-    const send = chip.dataset.send;
-    if (send) {
-      inputEl.value = send;
-      void submitPrompt(send);
-    } else if (fill) {
-      inputEl.value = fill;
-      inputEl.focus();
-    }
-  });
+bindStarterChipHandlers();
+
+inputEl.addEventListener('input', () => {
+  renderSlashSuggestions(inputEl.value);
 });
 
 window.pilotAPI?.onSpotlightOpen?.((payload: SpotlightOpenPayload) => {
   clearAutoHide();
   if (payload.sessionId) activeSessionId = payload.sessionId;
+  slashWorkflows = Array.isArray(payload.slashWorkflows) ? payload.slashWorkflows : [];
   modelPillEl.textContent = payload.isLocalModel ? `🟢 ${payload.modelLabel}` : `☁️ ${payload.modelLabel}`;
   modelPillEl.classList.toggle('local', Boolean(payload.isLocalModel));
   renderAmbient(payload.ambient);
   if (!running) {
     resultCardEl.classList.add('hidden');
+    starterStripEl.innerHTML = defaultStarterHtml;
+    bindStarterChipHandlers();
     starterStripEl.classList.remove('hidden');
     inputEl.value = '';
   }

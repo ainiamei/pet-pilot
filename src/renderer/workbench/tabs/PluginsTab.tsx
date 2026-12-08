@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type {
 MCPServerConfig
 } from '../../../shared/types';
@@ -5,6 +6,13 @@ import type { WorkbenchState } from '../useWorkbenchState';
 import { SCRIPT_TEMPLATES } from '../useWorkbenchState';
 
 export default function PluginsTab({ model }: { model: WorkbenchState }) {
+  const [curlDraft, setCurlDraft] = useState({
+    name: '',
+    toolName: '',
+    description: '',
+    curlCommand: ''
+  });
+  const [isGeneratingCurl, setIsGeneratingCurl] = useState(false);
   const {
     flashBanner, handleSend, isSyncingMcp, localPluginDraft, mcpJsonDraft, newMcpDraft, pluginState,
     saveBanner, setActiveNav, setIsSyncingMcp, setLocalPluginDraft, setMcpJsonDraft, setNewMcpDraft,
@@ -789,6 +797,82 @@ export default function PluginsTab({ model }: { model: WorkbenchState }) {
               </div>
             </div>
           ))}
+        </div>
+      </div>
+      <div className="panel-card">
+        <h3>{'⚡ 零代码：粘贴 cURL 一键生成 AI 工具插件'}</h3>
+        <div
+          style={{
+            color: 'var(--muted)',
+            fontSize: 12,
+            marginBottom: 10
+          }}
+        >
+          {'把任意 Webhook、飞书/企微群机器人、公司内部接口或公开 API 的 '}
+          <code>{'curl'}</code>
+          {' 命令粘贴进来，PetPilot 自动提取 URL、请求头与 JSON 参数生成热加载本地插件，大模型立即就能按自然语言调用！'}
+        </div>
+        <div className="grid-3">
+          <div className="form-field">
+            <label>{'插件名称'}</label>
+            <input
+              type="text"
+              placeholder="如 企微值班群推送 / 快递查询 API"
+              value={curlDraft.name}
+              onChange={(e) => setCurlDraft({ ...curlDraft, name: e.target.value })}
+            />
+          </div>
+          <div className="form-field">
+            <label>{'工具英文名（可选，留空自动推断）'}</label>
+            <input
+              type="text"
+              placeholder="如 push_wecom_bot"
+              value={curlDraft.toolName}
+              onChange={(e) => setCurlDraft({ ...curlDraft, toolName: e.target.value })}
+            />
+          </div>
+          <div className="form-field">
+            <label>{'用途说明（帮助模型判断何时调用）'}</label>
+            <input
+              type="text"
+              placeholder="例如：往值班群 Webhook 发送告警或日报消息"
+              value={curlDraft.description}
+              onChange={(e) => setCurlDraft({ ...curlDraft, description: e.target.value })}
+            />
+          </div>
+        </div>
+        <div className="form-field" style={{ marginTop: 8 }}>
+          <label>{'粘贴 cURL 命令（支持多行反斜杠换行、-H 请求头、-d JSON 体）'}</label>
+          <textarea
+            rows={4}
+            style={{ fontFamily: 'monospace', fontSize: 12 }}
+            placeholder={`curl -X POST 'https://httpbin.org/post' -H 'Content-Type: application/json' -d '{"title":"日报","content":"今日已完成联调"}'`}
+            value={curlDraft.curlCommand}
+            onChange={(e) => setCurlDraft({ ...curlDraft, curlCommand: e.target.value })}
+          />
+        </div>
+        <div style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={isGeneratingCurl || !curlDraft.curlCommand.trim()}
+            onClick={async () => {
+              setIsGeneratingCurl(true);
+              const res = await window.pilotAPI.generateApiPlugin(curlDraft);
+              setIsGeneratingCurl(false);
+              if (res?.ok) {
+                if (res.pluginState) setPluginState(res.pluginState);
+                setCurlDraft({ name: '', toolName: '', description: '', curlCommand: '' });
+                flashBanner(
+                  `✅ 已零代码生成并挂载插件「${res.created.pluginName}」（工具 ${res.created.toolName}，提取参数：${res.created.parameterKeys.join(', ') || '无'}）`
+                );
+              } else {
+                flashBanner(`⚠️ 生成失败：${res?.error || 'cURL 命令格式无法识别'}`);
+              }
+            }}
+          >
+            {isGeneratingCurl ? '⏳ 正在解析并生成插件…' : '⚡ 一键解析 cURL 并挂载为 AI 工具'}
+          </button>
         </div>
       </div>
       <div className="panel-card">

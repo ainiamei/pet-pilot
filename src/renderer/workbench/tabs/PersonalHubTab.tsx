@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import type { AppSettings, ClipboardHistoryItem } from '../../../shared/types';
+import type { AppSettings, ClipboardHistoryItem, CustomSlashWorkflow, ProfileCard } from '../../../shared/types';
+import { listAllSlashWorkflows, normalizeSlashCommand } from '../../../shared/universalWorkflows';
 
 const PersonalHubTab: React.FC<{
   settings: AppSettings;
@@ -28,6 +29,19 @@ const PersonalHubTab: React.FC<{
   const [memoryQuery, setMemoryQuery] = useState('');
   const [memoryHistory, setMemoryHistory] = useState(false);
   const [cronDraft, setCronDraft] = useState({ name: '', prompt: '', intervalMinutes: 30 });
+  const [cardDraft, setCardDraft] = useState<{
+    label: string;
+    category: ProfileCard['category'];
+    value: string;
+    sensitive: boolean;
+  }>({ label: '', category: 'invoice', value: '', sensitive: false });
+  const [wfDraft, setWfDraft] = useState({
+    command: '',
+    title: '',
+    description: '',
+    promptTemplate: ''
+  });
+  const allWorkflows = listAllSlashWorkflows(settings.slashWorkflows);
   const visibleMemories = (settings.memories ?? []).filter((memory) => Boolean(memory.supersededBy) === memoryHistory &&
     memory.content.toLowerCase().includes(memoryQuery.trim().toLowerCase()));
 
@@ -412,6 +426,223 @@ const PersonalHubTab: React.FC<{
                 >
                   删除
                 </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="panel-card">
+        <h3>🪪 个人常用资料卡（填表 / 开票 / 写邮件自动调用）</h3>
+        <p style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 10 }}>
+          保存你的常用抬头、税号、收件地址、联系方式或自我介绍。当你在对话里让灵爪“帮我填报销单 / 发开票信息 / 写自我介绍邮件”时会自动带入；勾选敏感的字段在提交或外发前会先请你确认。
+        </p>
+        <div className="grid-3" style={{ gap: 8, marginBottom: 8 }}>
+          <select
+            value={cardDraft.category}
+            onChange={(e) => setCardDraft({ ...cardDraft, category: e.target.value as ProfileCard['category'] })}
+          >
+            <option value="invoice">🧾 开票/公司信息</option>
+            <option value="address">📦 收件/常用地址</option>
+            <option value="contact">📞 联系方式</option>
+            <option value="identity">👤 身份/自我介绍</option>
+            <option value="template">💬 常用话术/落款</option>
+          </select>
+          <input
+            type="text"
+            placeholder="字段名，如：公司开票抬头 / 收货地址"
+            value={cardDraft.label}
+            onChange={(e) => setCardDraft({ ...cardDraft, label: e.target.value })}
+          />
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+            <input
+              type="checkbox"
+              checked={cardDraft.sensitive}
+              onChange={(e) => setCardDraft({ ...cardDraft, sensitive: e.target.checked })}
+            />
+            敏感字段（外发/提交前须确认）
+          </label>
+        </div>
+        <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+          <input
+            type="text"
+            style={{ flex: 1 }}
+            placeholder="具体内容，如：XX科技有限公司 税号 91310000XXXXXX"
+            value={cardDraft.value}
+            onChange={(e) => setCardDraft({ ...cardDraft, value: e.target.value })}
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!cardDraft.label.trim() || !cardDraft.value.trim()}
+            onClick={async () => {
+              const item: ProfileCard = {
+                id: `card_${Date.now().toString(36)}`,
+                label: cardDraft.label.trim(),
+                category: cardDraft.category,
+                value: cardDraft.value.trim(),
+                sensitive: cardDraft.sensitive,
+                updatedAt: Date.now()
+              };
+              const next = await window.pilotAPI.updateSettings({
+                profileCards: [...(settings.profileCards || []), item]
+              });
+              setSettings(next);
+              setCardDraft({ label: '', category: cardDraft.category, value: '', sensitive: false });
+              flashBanner(`✅ 已保存资料卡「${item.label}」`);
+            }}
+          >
+            ＋ 保存资料卡
+          </button>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {(settings.profileCards || []).length === 0 ? (
+            <div style={{ color: '#64748b', fontSize: 12 }}>
+              暂未添加资料卡。建议先存一条常用开票抬头或收件地址，以后填表和发邮件一句话就能自动带入。
+            </div>
+          ) : (
+            (settings.profileCards || []).map((card) => (
+              <div
+                key={card.id}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                  background: '#0b1120',
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  border: '1px solid rgba(148,163,184,0.16)'
+                }}
+              >
+                <div style={{ fontSize: 12.5 }}>
+                  <span className="tier-tag" style={{ marginRight: 8 }}>{card.category}</span>
+                  <strong>{card.label}</strong>
+                  {card.sensitive && (
+                    <span style={{ marginLeft: 6, fontSize: 11, color: '#fbbf24' }}>🔒 敏感</span>
+                  )}
+                  <div style={{ color: '#cbd5e1', fontSize: 12, marginTop: 2 }}>{card.value}</div>
+                </div>
+                <button
+                  type="button"
+                  className="link-btn"
+                  style={{ color: '#fda4af', flexShrink: 0 }}
+                  onClick={async () => {
+                    const next = await window.pilotAPI.updateSettings({
+                      profileCards: (settings.profileCards || []).filter((c) => c.id !== card.id)
+                    });
+                    setSettings(next);
+                  }}
+                >
+                  移除
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      <div className="panel-card">
+        <h3>⚡ 通用 `/` 斜杠工作流模板（支持 Option+Space 悬浮条与对话输入）</h3>
+        <p style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 10 }}>
+          在对话输入框或 <code>Option+Space</code> 悬浮条里输入 <code>/指令名</code> 即可一键触发整套 SOP；可在模板里使用 <code>{'{{args}}'}</code> 占位符接收追加参数（例如 <code>/发票汇总 ~/Desktop/报销</code>）。
+        </p>
+        <div className="grid-2" style={{ gap: 8, marginBottom: 8 }}>
+          <input
+            type="text"
+            placeholder="斜杠命令名，如：周报 或 客户回访（无需写 /）"
+            value={wfDraft.command}
+            onChange={(e) => setWfDraft({ ...wfDraft, command: e.target.value })}
+          />
+          <input
+            type="text"
+            placeholder="工作流标题，如：周五一键生成部门周报并发送"
+            value={wfDraft.title}
+            onChange={(e) => setWfDraft({ ...wfDraft, title: e.target.value })}
+          />
+        </div>
+        <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+          <textarea
+            rows={2}
+            style={{ flex: 1 }}
+            placeholder="指令模板（可用 {{args}} 代表用户跟在 /命令 后面的参数）"
+            value={wfDraft.promptTemplate}
+            onChange={(e) => setWfDraft({ ...wfDraft, promptTemplate: e.target.value })}
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!normalizeSlashCommand(wfDraft.command) || !wfDraft.promptTemplate.trim()}
+            onClick={async () => {
+              const cmd = normalizeSlashCommand(wfDraft.command);
+              const created: CustomSlashWorkflow = {
+                id: `wf_custom_${Date.now().toString(36)}`,
+                command: cmd,
+                title: wfDraft.title.trim() || `/${cmd} 工作流`,
+                description: wfDraft.description.trim() || wfDraft.promptTemplate.trim().slice(0, 60),
+                promptTemplate: wfDraft.promptTemplate.trim(),
+                icon: '⚡',
+                builtin: false
+              };
+              const filtered = (settings.slashWorkflows || []).filter(
+                (w) => normalizeSlashCommand(w.command).toLowerCase() !== cmd.toLowerCase()
+              );
+              const next = await window.pilotAPI.updateSettings({
+                slashWorkflows: [...filtered, created]
+              });
+              setSettings(next);
+              setWfDraft({ command: '', title: '', description: '', promptTemplate: '' });
+              flashBanner(`✅ 已保存快捷工作流 /${cmd}`);
+            }}
+          >
+            ＋ 保存 /工作流
+          </button>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {allWorkflows.map((wf) => (
+            <div
+              key={wf.id}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 10,
+                background: '#0b1120',
+                padding: '8px 12px',
+                borderRadius: 8,
+                border: '1px solid rgba(148,163,184,0.16)'
+              }}
+            >
+              <div>
+                <code>/{wf.command}</code>
+                <strong style={{ marginLeft: 8, fontSize: 13 }}>
+                  {wf.icon || '⚡'} {wf.title}
+                </strong>
+                {wf.builtin && <span className="tier-tag" style={{ marginLeft: 8 }}>内置通用</span>}
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>{wf.description}</div>
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => onJumpAsk(`/${wf.command}`)}
+                >
+                  ▶ 立即运行
+                </button>
+                {!wf.builtin && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    style={{ color: '#fda4af' }}
+                    onClick={async () => {
+                      const next = await window.pilotAPI.updateSettings({
+                        slashWorkflows: (settings.slashWorkflows || []).filter((w) => w.id !== wf.id)
+                      });
+                      setSettings(next);
+                    }}
+                  >
+                    删除
+                  </button>
+                )}
               </div>
             </div>
           ))}

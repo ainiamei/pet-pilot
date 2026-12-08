@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
-import type { AppSkillDefinition } from '../../../shared/types';
+import type { AppSkillDefinition, CustomSlashWorkflow } from '../../../shared/types';
+import { listAllSlashWorkflows } from '../../../shared/universalWorkflows';
 import { WorkbenchIcon, type WorkbenchIconName } from '../WorkbenchIcon';
 
 export const composerCommands = [
@@ -15,10 +16,34 @@ export const composerCommands = [
 
 export type ComposerChoice = { id: string; title: string; hint: string; icon: WorkbenchIconName; insert: string; skill?: boolean };
 
-export function commandChoices(prompt: string, skills: AppSkillDefinition[], macOS: boolean): ComposerChoice[] {
-  const match = prompt.match(/^\/([a-z]*)$/i);
-  if (match) return composerCommands.filter((item) => item.id.startsWith(match[1].toLowerCase()) && (item.id !== 'brief' || macOS))
-    .map((item) => ({ ...item, icon: item.icon as WorkbenchIconName, insert: '/' + item.id + item.tail }));
+export function commandChoices(
+  prompt: string,
+  skills: AppSkillDefinition[],
+  macOS: boolean,
+  customWorkflows?: CustomSlashWorkflow[]
+): ComposerChoice[] {
+  const match = prompt.match(/^\/([^\s/]*)$/i);
+  if (match) {
+    const q = match[1].toLowerCase();
+    const baseChoices: ComposerChoice[] = composerCommands
+      .filter((item) => item.id.startsWith(q) && (item.id !== 'brief' || macOS))
+      .map((item) => ({ ...item, icon: item.icon as WorkbenchIconName, insert: '/' + item.id + item.tail }));
+    const wfChoices: ComposerChoice[] = listAllSlashWorkflows(customWorkflows)
+      .filter(
+        (wf) =>
+          !q ||
+          wf.command.toLowerCase().includes(q) ||
+          wf.title.toLowerCase().includes(q)
+      )
+      .map((wf) => ({
+        id: wf.command,
+        title: `${wf.icon ? wf.icon + ' ' : ''}${wf.title}`,
+        hint: wf.description,
+        icon: 'app_skills' as WorkbenchIconName,
+        insert: `/${wf.command} `
+      }));
+    return [...baseChoices, ...wfChoices].slice(0, 14);
+  }
   const skill = prompt.match(/^\/skill\s+([^\n]*)$/i);
   if (!skill) return [];
   const query = skill[1].trim().toLowerCase();

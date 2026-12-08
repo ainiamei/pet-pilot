@@ -233,7 +233,7 @@ export function useWorkbenchState() {
   const [commandIndex, setCommandIndex] = useState(0);
   const [commandsDismissed, setCommandsDismissed] = useState(false);
   const availableSkills = [...builtinSkills, ...(settings?.customSkills ?? [])];
-  const commandOptions = commandsDismissed ? [] : commandChoices(promptInput, availableSkills, permissions.platform === 'darwin');
+  const commandOptions = commandsDismissed ? [] : commandChoices(promptInput, availableSkills, permissions.platform === 'darwin', settings?.slashWorkflows);
   const selectedSkill = availableSkills.find((item) => item.id === draft.skillId);
   const submitting = useRef('');
   const voiceSession = useRef('');

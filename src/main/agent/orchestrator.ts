@@ -15,6 +15,7 @@ import { parseDeterministicFastLane, routeLocal4BMicroTools } from './localMicro
 import { executeImMessengerTool } from './imMessengerTool';
 import { executeNativeDesktopSkill } from './nativeDesktopSkills';
 import { executeSystemQuickTool } from './tools/systemQuickTools';
+import { expandSlashWorkflow, formatProfileCardsForPrompt } from '../../shared/universalWorkflows';
 import { PersonalAgendaConnector } from '../connectors/personalAgenda';
 import { WinAgendaConnector } from '../connectors/winAgenda';
 import { inferTaskIntent, intentGuidance, missingIntentSources, orderIntentTools } from './taskIntent';
@@ -711,6 +712,10 @@ export class AgentOrchestrator {
     const verificationDriver = restricted || mode === 'safe_code' ? undefined : this.osDriver;
     const stored = this.store.getSettings();
     const settings = { ...stored, ai: { ...stored.ai, requireApprovalForSensitive: restricted || stored.ai.requireApprovalForSensitive } };
+    const slashWorkflowExpansion = !resume ? expandSlashWorkflow(params.prompt, settings.slashWorkflows) : undefined;
+    const effectiveUserPrompt = slashWorkflowExpansion?.matched
+      ? `[/${slashWorkflowExpansion.matched.command}${slashWorkflowExpansion.argsText ? ' ' + slashWorkflowExpansion.argsText : ''}] ${slashWorkflowExpansion.expandedPrompt}`
+      : params.prompt;
     const searchRequest = !resume && /^\/search(?:\s+([\s\S]+))?$/i.exec(params.prompt.trim());
     if (!session) {
       if (params.sessionId || restricted) throw new Error('原任务会话及其工作目录已不存在。');
@@ -725,7 +730,7 @@ export class AgentOrchestrator {
     const imageQuestion = !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal && !session.checkpoint &&
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
-    const ordinaryQuestion = !params.attachments?.length && isOrdinaryChat(params.prompt);
+    const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length && isOrdinaryChat(params.prompt);
     const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || mode === 'auto' && ordinaryQuestion && !params.skillId && !params.sourceContext &&
         !session.checkpoint && !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
@@ -737,7 +742,7 @@ export class AgentOrchestrator {
     const userMsg: ChatMessage = {
       id: randomUUID(),
       role: 'user',
-      content: params.prompt,
+      content: effectiveUserPrompt,
       createdAt: Date.now(),
       attachments: params.attachments,
       sourceContext: params.sourceContext,
@@ -1474,6 +1479,7 @@ export class AgentOrchestrator {
       const memory = restricted ? undefined : recallMemory(settings.memories ?? [], original.content);
       recalledMemoryIds = memory?.ids ?? [];
       const memoryBlock = memory?.text ? `\n【与当前请求相关的用户偏好和事实】\n${memory.text}` : '';
+      const profileCardsBlock = restricted ? '' : formatProfileCardsForPrompt(original.content, settings.profileCards);
 
       const pluginHintBlock =
         dynamicPluginTools.length > 0
@@ -1543,6 +1549,7 @@ export class AgentOrchestrator {
         '复杂任务用 update_plan。用户要求保存或重用流程时用 workflow_ops，并配置验证条件。只有独立子任务才并行。结束时说明交付物、实际核验结果和阻塞。',
         lesson?.hints.length ? ['【相似任务的核验经验】', ...lesson.hints].join('\n') : '',
         memoryBlock,
+        profileCardsBlock,
         todoBlock,
         ragBlock,
         pluginHintBlock,
