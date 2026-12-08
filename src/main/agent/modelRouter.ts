@@ -107,6 +107,32 @@ export class ModelRouter {
     });
   }
 
+  /**
+   * Merge multiple `role: "system"` messages into a single leading system message at index 0.
+   * Strict Jinja chat templates (such as Qwen3.5-4B in llama-server) throw HTTP 500
+   * ("System message must be at the beginning") when any system message appears after index 0
+   * (e.g. during task checkpoint resume).
+   */
+  private coalesceSystemMessages(messages: any[]): any[] {
+    const systemParts: string[] = [];
+    const rest: any[] = [];
+    for (const msg of messages) {
+      if (msg?.role === 'system') {
+        const text = typeof msg.content === 'string'
+          ? msg.content.trim()
+          : Array.isArray(msg.content)
+            ? msg.content.filter((p: any) => p?.type === 'text').map((p: any) => p.text).join('\n').trim()
+            : '';
+        if (text) systemParts.push(text);
+      } else {
+        rest.push(msg);
+      }
+    }
+    return systemParts.length > 0
+      ? [{ role: 'system', content: systemParts.join('\n\n') }, ...rest]
+      : rest;
+  }
+
   private buildHeaders(cfg: AIModelConfig): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json'
@@ -176,7 +202,8 @@ export class ModelRouter {
     const bundled = cfg.modelMode === 'bundled';
     const url = compatibleModelEndpoint(cfg, '/chat/completions');
     const model = overrideModel || cfg.mainModel || 'qwen-plus';
-    const cleanMessages = this.stripImagesFromMessages(messages);
+    const normalizedMessages = this.coalesceSystemMessages(messages);
+    const cleanMessages = this.stripImagesFromMessages(normalizedMessages);
     if (bundled && options?.replyLanguage) {
       for (let index = cleanMessages.length - 1; index >= 0; index--) {
         const message = cleanMessages[index];
@@ -194,7 +221,7 @@ export class ModelRouter {
         model,
         stream: true,
         temperature: tools.length ? 0.2 : 0.4,
-        messages: bundled ? cleanMessages : messages
+        messages: bundled ? cleanMessages : normalizedMessages
       };
       if (bundled) bodyObj.chat_template_kwargs = {
         enable_thinking: options?.deliberate === true || (tools.length === 0 && options?.fastReply !== true)

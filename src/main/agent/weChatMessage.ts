@@ -44,6 +44,19 @@ export function parseWeChatMessage(prompt: string): WeChatMessage | undefined {
     }
   }
 
+  // Direct conversational tell/say pattern without "发": e.g. "在微信上给杨鹏程说，杨总，前程似锦" / "微信告诉老王我到了"
+  const directTell =
+    /^(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*(?:打开|切换到|去|在|用|通过)?\s*(?:微信|wechat)(?:\s*app|\s*客户端|\s*应用)?(?:中|里|上)?\s*[,，]?\s*(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*(?:给|向|跟|对)\s*([\p{L}\p{N}_.· -]{1,24}?)\s*(?:说|讲|转告|留言|带句话)\s*(?:[,，:：]\s*|\s+)([^\r\n]+)$/iu.exec(
+      request
+    );
+  if (directTell) {
+    const tellRecipient = directTell[1].trim();
+    const tellBody = directTell[2].trim().replace(/^[“"「『'](.+)[”"」』']$/, '$1');
+    if (tellRecipient && !/、|群发|所有人/.test(tellRecipient) && tellBody && [...tellBody].length <= 360) {
+      return { recipient: tellRecipient, text: tellBody };
+    }
+  }
+
   const match =
     /^(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*(?:打开|切换到|去|在|用|通过)?\s*(?:微信|wechat)(?:\s*app|\s*客户端|\s*应用)?(?:中|里|上)?\s*[,，]?\s*(?:帮我)?\s*(?:给|向|找|对)\s*([\p{L}\p{N}_.· -]{1,32}?)\s*(?:发送|发|回|带)(?:(?:一)?(?:条(?:微信|消息)?|句(?:话)?|个(?:消息|微信|话)?)|消息|微信|话)?(.*)$/iu.exec(
       request

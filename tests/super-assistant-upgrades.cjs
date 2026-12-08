@@ -272,10 +272,14 @@ async function runAll() {
   assert.ok(fs.existsSync(path.join(scratch, 'bundle.zip')));
   console.log('PASS 5. system_quick_tools executes health check, target-KB image compression, and ZIP packaging');
 
-  // 6. WeChat 4.2.1 borderless search focus + natural "问一下" phrasing + TCC permission pre-flight diagnostic
+  // 6. WeChat 4.2.1 borderless search focus + natural "问一下" / "给XX说" phrasings + TCC permission pre-flight diagnostic
   assert.deepEqual(parseWeChatMessage('在微信上帮我问一下 静静，今天几点下班'), {
     recipient: '静静',
     text: '今天几点下班？'
+  });
+  assert.deepEqual(parseWeChatMessage('在微信上给杨鹏程说，杨总，前程似锦'), {
+    recipient: '杨鹏程',
+    text: '杨总，前程似锦'
   });
 
   // 6a. Pre-flight checkPermissions blocks immediately with exact multi-copy TCC guidance when accessibility/screenRecording is false
