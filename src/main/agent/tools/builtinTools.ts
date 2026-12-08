@@ -971,7 +971,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'visual_screen_fallback',
       description:
-        '截图和端侧 OCR，按可见锚点或坐标操作桌面。除了 smart_click 和观察类动作，必须传入最新截图返回的 observationId。界面变化时重新截图定位。',
+        '通用桌面视觉引擎：支持截图、端侧 OCR、零 VLM 一步文字锚点点击（click_text_anchor）、滚屏找字并可选点击（scroll_until_visible）、多模态精确定位（smart_click）以及动作前后画面 Diff 自动核验。除 click_text_anchor / smart_click 和观察类动作外，需传入最新截图返回的 observationId。',
       parameters: {
         type: 'object',
         properties: {
@@ -981,6 +981,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
               'list_displays',
               'screenshot',
               'ocr_extract',
+              'click_text_anchor',
               'click_mark',
               'smart_click',
               'zoom_click',
@@ -1021,7 +1022,8 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             enum: ['left', 'right', 'double', 'triple', 'middle'],
             description: '当 action=click_mark 时的点击方式，默认 left'
           },
-          target: { type: 'string', description: 'smart_click / zoom_click 时要寻找的目标文字或图标描述' },
+          target: { type: 'string', description: 'smart_click / zoom_click / click_text_anchor 时要寻找的目标文字或图标描述' },
+          clickWhenFound: { type: 'boolean', description: 'scroll_until_visible 找到目标文字后是否立即点击' },
           x: { type: 'number' },
           y: { type: 'number' },
           toX: { type: 'number' },

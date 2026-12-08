@@ -142,6 +142,7 @@ function changesExternalState(name: string, args: Record<string, unknown>): bool
   if (name === 'visual_screen_fallback') {
     return [
       'click_mark',
+      'click_text_anchor',
       'smart_click',
       'zoom_click',
       'click_xy',

@@ -257,6 +257,18 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
       if (!hit.isSelf && !belongsToOtherApp(hit, observation.front)) return target;
     }
     if (blocks.length > 1) throw new VisualBlocked(`发现多个「${label}」，请缩小范围。`);
+    // Relaxed single-match substring fallback for compound labels like "导出 PDF..." or "保存 (⌘S)"
+    const wantedLower = label.trim().normalize('NFKC').toLowerCase();
+    if (wantedLower.length >= 2) {
+      const fuzzy = observation.shot.ocrBlocks?.filter(
+        (b) => b.confidence >= 0.78 && b.text.trim().normalize('NFKC').toLowerCase().includes(wantedLower) && inScope(b)
+      ) ?? [];
+      if (fuzzy.length === 1) {
+        const target = point(fuzzy[0].x, fuzzy[0].y, bounds);
+        const hit = await driver.inspectElementAtPoint(target.x, target.y);
+        if (!hit.isSelf && !belongsToOtherApp(hit, observation.front)) return target;
+      }
+    }
   }
 
   function requireUnambiguousLocation(location: ScreenLocation, observation: VisualObservation) {
@@ -334,6 +346,21 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
       }
       ({ key: clickKey, before } = await click(observation, at, 'left', target, String(args.modifiers || '')));
       label = `已点击「${target}」。`;
+    } else if (action === 'click_text_anchor') {
+      const targetText = String(args.targetText || args.target || '').trim();
+      if (!targetText) throw new VisualBlocked('请提供要点击的可见文字标签（targetText）。');
+      observation = (await observe(display.index, undefined, true)).observation;
+      await verifyWindow(observation);
+      at = await locateVisibleLabel(observation, targetText);
+      if (!at) {
+        return {
+          ...reply(observation, `当前前台画面中未找到唯一文字锚点「${targetText}」，可尝试 scroll_until_visible 滚屏查找或 smart_click。`, 'observed'),
+          outcome: 'blocked'
+        };
+      }
+      const mode = (['left', 'double', 'right'].includes(String(args.button)) ? String(args.button) : 'left') as MouseClickMode;
+      ({ key: clickKey, before } = await click(observation, at, mode, targetText, String(args.modifiers || '')));
+      label = `已通过通用文字锚点${mode === 'double' ? '双击' : mode === 'right' ? '右键点击' : '点击'}「${targetText}」。`;
     } else {
       if (!observation || args.observationId !== observation.id || display.id !== observation.shot.displayId) {
         throw new VisualBlocked('请先截图并使用返回的最新 observationId。旧编号和其他显示器的编号不能用于此次操作。');
@@ -428,11 +455,18 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
               regionDiff(previous.shot, observation.shot, start, 192, 144) < 0.1) break;
         }
         if (count) await addMarks(observation);
-        const markId = found && observation.som.marks.find((mark) => sameLabel(mark.label, targetText) && near(found, mark.x, mark.y))?.id;
-        const result = reply(observation, found ? `已滚动 ${count} 次，找到「${targetText}」${markId ? `，锚点 #${markId}` : ''}。`
-          : `已滚动 ${count} 次，未找到「${targetText}」。`, 'observed', found,
-        found ? `目标逻辑坐标 (${found.x}, ${found.y})。` : '');
-        return { ...result, ...(!found ? { outcome: 'blocked' as const } : {}), data: { ...result.data, found, markId, count } };
+        if (found && args.clickWhenFound === true) {
+          const mode = (['left', 'double', 'right'].includes(String(args.button)) ? String(args.button) : 'left') as MouseClickMode;
+          ({ key: clickKey, before } = await click(observation, found, mode, targetText, String(args.modifiers || '')));
+          at = found;
+          label = `已滚动 ${count} 次找到并点击「${targetText}」。`;
+        } else {
+          const markId = found && observation.som.marks.find((mark) => sameLabel(mark.label, targetText) && near(found, mark.x, mark.y))?.id;
+          const result = reply(observation, found ? `已滚动 ${count} 次，找到「${targetText}」${markId ? `，锚点 #${markId}` : ''}。`
+            : `已滚动 ${count} 次，未找到「${targetText}」。`, 'observed', found,
+          found ? `目标逻辑坐标 (${found.x}, ${found.y})。` : '');
+          return { ...result, ...(!found ? { outcome: 'blocked' as const } : {}), data: { ...result.data, found, markId, count } };
+        }
       } else if (action === 'hover_xy' || action === 'drag_xy' || action === 'scroll_wheel') {
         const input = action === 'scroll_wheel' && args.x === undefined && args.y === undefined
           ? await driver.getMousePosition() : args;

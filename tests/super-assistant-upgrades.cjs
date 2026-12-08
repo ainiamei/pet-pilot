@@ -24,7 +24,8 @@ buildSync({
       "export { LocalKnowledgeBase, listPersonalPresetFolders } from './src/main/rag/localKnowledgeBase';",
       "export { resolveRemoteFileFetch, formatProactiveDigest, buildDownloadProactiveHint } from './src/main/agent/proactiveCopilot';",
       "export { DemoRecorder } from './src/main/drivers/demoRecorder';",
-      "export { matchRecordedSkillByPrompt } from './src/main/drivers/macroParameters';"
+      "export { matchRecordedSkillByPrompt } from './src/main/drivers/macroParameters';",
+      "export { handleVisualFallback } from './src/main/agent/tools/visualControl';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -67,7 +68,8 @@ const {
   formatProactiveDigest,
   buildDownloadProactiveHint,
   DemoRecorder,
-  matchRecordedSkillByPrompt
+  matchRecordedSkillByPrompt,
+  handleVisualFallback
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -727,6 +729,54 @@ async function runAll() {
     assert.deepEqual(played, [{ x: 205, y: 395 }]);
   }
   console.log('PASS 14. Teach-by-Demo 2.0 self-heals moved self-drawn buttons via Vision OCR and matches skills by natural language');
+
+  // 15. Universal Pillar #1: Zero-VLM universal OCR click_text_anchor + post-action visual Diff verification
+  const visualClicks = [];
+  let clickedOnce = false;
+  const universalDriver = {
+    listDisplays: () => [{ index: 0, id: 1, isPrimary: true, label: 'Main', bounds: { x: 0, y: 0, width: 1200, height: 800 } }],
+    observeDesktopContext: async () => ({ trusted: true, isSelf: false, appName: 'AnyThirdPartyApp', windowTitle: 'MainWindow', windowId: 'win_1', mouseDown: false }),
+    inspectAppSemanticTree: async () => ({ trusted: true, elements: [] }),
+    inspectElementAtPoint: async () => ({ ok: false, trusted: true, isSelf: false }),
+    captureScreenClean: async () => ({
+      dataUrl: clickedOnce ? 'data:image/jpeg;base64,AFTER' : 'data:image/jpeg;base64,BEFORE',
+      displayId: 1,
+      displayBounds: { x: 0, y: 0, width: 1200, height: 800 },
+      ocrBlocks: clickedOnce ? [block('已导出成功', 500, 320)] : [block('导出 PDF (⌘E)', 480, 310)]
+    }),
+    captureAfterUiSettle: async () => ({
+      diffPercent: 18.5,
+      shot: {
+        dataUrl: 'data:image/jpeg;base64,AFTER',
+        displayId: 1,
+        displayBounds: { x: 0, y: 0, width: 1200, height: 800 },
+        ocrBlocks: [block('已导出成功', 500, 320)]
+      }
+    }),
+    cropScreen: (shot) => ({ dataUrl: shot.dataUrl, regionLogical: shot.displayBounds }),
+    computeVisualDiffPercent: (a, b) => (a === b ? 0 : 18.5),
+    click: async (x, y, mode) => {
+      visualClicks.push({ x, y, mode });
+      clickedOnce = true;
+    }
+  };
+  const anchorOut = await handleVisualFallback(
+    { action: 'click_text_anchor', targetText: '导出 PDF' },
+    {
+      osDriver: universalDriver,
+      somAnnotator: { annotate: async (url) => ({ annotatedDataUrl: url, marks: [], marksLegend: '' }) },
+      modelRouter: { usesBundledText: () => false, isModelLikelyMultimodal: () => true, verifyPostActionScreen: async () => '' },
+      aiConfig: { mainModel: 'gpt-4o' },
+      getPetWindow: () => null,
+      getWorkbenchWindow: () => null,
+      onScreenAction: () => {},
+      signal: new AbortController().signal
+    }
+  );
+  assert.equal(anchorOut.outcome, undefined, anchorOut.text);
+  assert.equal(anchorOut.data.visualOutcome, 'dispatched');
+  assert.deepEqual(visualClicks, [{ x: 480, y: 310, mode: 'left' }]);
+  console.log('PASS 15. Universal click_text_anchor locates fuzzy OCR labels on any third-party app and verifies post-click UI diff');
 }
 
 app.whenReady().then(async () => {
