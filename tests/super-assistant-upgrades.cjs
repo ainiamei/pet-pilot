@@ -25,7 +25,8 @@ buildSync({
       "export { resolveRemoteFileFetch, formatProactiveDigest, buildDownloadProactiveHint } from './src/main/agent/proactiveCopilot';",
       "export { DemoRecorder } from './src/main/drivers/demoRecorder';",
       "export { matchRecordedSkillByPrompt } from './src/main/drivers/macroParameters';",
-      "export { handleVisualFallback } from './src/main/agent/tools/visualControl';"
+      "export { handleVisualFallback } from './src/main/agent/tools/visualControl';",
+      "export { executeUniversalFilePipeline } from './src/main/agent/tools/universalFilePipeline';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -69,7 +70,8 @@ const {
   buildDownloadProactiveHint,
   DemoRecorder,
   matchRecordedSkillByPrompt,
-  handleVisualFallback
+  handleVisualFallback,
+  executeUniversalFilePipeline
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -777,6 +779,55 @@ async function runAll() {
   assert.equal(anchorOut.data.visualOutcome, 'dispatched');
   assert.deepEqual(visualClicks, [{ x: 480, y: 310, mode: 'left' }]);
   console.log('PASS 15. Universal click_text_anchor locates fuzzy OCR labels on any third-party app and verifies post-click UI diff');
+
+  // 16. Universal Pillar #2: universal_file_pipeline (batch organize + 1-click undo + batch rename + OCR invoice CSV)
+  const messyDir = path.join(scratch, 'MessyDownloads');
+  fs.mkdirSync(messyDir, { recursive: true });
+  fs.writeFileSync(path.join(messyDir, 'invoice_a.png'), 'IMG1');
+  fs.writeFileSync(path.join(messyDir, 'invoice_b.jpg'), 'IMG2');
+  fs.writeFileSync(path.join(messyDir, 'report.pdf'), 'PDF');
+  fs.writeFileSync(path.join(messyDir, 'archive.zip'), 'ZIP');
+
+  // 16a. Organize + Undo
+  const orgRes = await executeUniversalFilePipeline(
+    { action: 'batch_organize_folder', dir: messyDir, dryRun: false },
+    { workspaceDir: scratch }
+  );
+  assert.equal(orgRes.ok, true, orgRes.text);
+  assert.ok(fs.existsSync(path.join(messyDir, '文档与表格', 'report.pdf')));
+  assert.ok(fs.existsSync(path.join(messyDir, '图片与截图', 'invoice_a.png')));
+  const undoRes = await executeUniversalFilePipeline(
+    { action: 'undo_last_batch', dir: messyDir },
+    { workspaceDir: scratch }
+  );
+  assert.equal(undoRes.ok, true, undoRes.text);
+  assert.ok(fs.existsSync(path.join(messyDir, 'report.pdf')));
+  assert.ok(fs.existsSync(path.join(messyDir, 'invoice_a.png')));
+
+  // 16b. Batch rename + OCR invoice folder to CSV
+  const renRes = await executeUniversalFilePipeline(
+    { action: 'batch_rename', dir: messyDir, prefix: '2026_', dryRun: false },
+    { workspaceDir: scratch }
+  );
+  assert.equal(renRes.ok, true, renRes.text);
+  assert.ok(fs.existsSync(path.join(messyDir, '2026_invoice_a.png')));
+
+  const ocrCsvRes = await executeUniversalFilePipeline(
+    { action: 'ocr_folder_to_csv', dir: messyDir, outputPath: path.join(scratch, 'invoices.csv') },
+    {
+      workspaceDir: scratch,
+      osDriver: {
+        recognizeImageText: async (file) =>
+          file.includes('invoice_a') ? '滴滴打车发票 日期 2026-12-01 合计金额 ¥68.50' : '餐饮发票 2026-12-02 实付 ¥150.00'
+      }
+    }
+  );
+  assert.equal(ocrCsvRes.ok, true, ocrCsvRes.text);
+  assert.match(ocrCsvRes.text, /218\.50/);
+  const csvBody = fs.readFileSync(path.join(scratch, 'invoices.csv'), 'utf-8');
+  assert.match(csvBody, /68\.50/);
+  assert.match(csvBody, /150\.00/);
+  console.log('PASS 16. universal_file_pipeline runs reversible folder organize/rename and OCR invoice-to-CSV aggregation');
 }
 
 app.whenReady().then(async () => {

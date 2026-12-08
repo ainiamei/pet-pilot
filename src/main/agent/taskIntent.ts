@@ -10,7 +10,7 @@ const rules = [
   { source: '即时通讯', match: /微信|企业微信|企微|飞书|钉钉|\b(?:wechat|wecom|wxwork|lark|feishu|dingtalk)\b/iu, tools: ['im_messenger', 'run_app_skill'] },
   { source: '本机环境与快捷工具', match: /Finder|资源管理器|选中的文件|刚才下载|最近下载|音量|静音|深色模式|浅色模式|内存占|CPU占|进程|压缩.*图|打包.*zip|QQ音乐|网易云|腾讯会议|WPS|系统设置|蓝牙/iu, tools: ['read_active_context', 'system_quick_tools', 'native_desktop_skill'] },
   { source: '项目代码', match: /(?:当前|这个|本)(?:项目|仓库|代码库)|(?:调用链|定义位置|引用位置)|\b(?:this repo|this codebase|call hierarchy)\b/iu, tools: ['code_symbols', 'grep_search', 'read_file', 'find_files'] },
-  { source: '本地文件', match: /附件|工作区|本地文件|文件夹|\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|txt|md|json)(?=$|[^\p{L}\p{N}_/])|\b(?:attachment|workspace file|local file|directory)\b/iu, tools: ['read_file', 'office_file', 'table_aggregate', 'find_files', 'grep_search'] },
+  { source: '本地文件', match: /附件|工作区|本地文件|文件夹|归类|重命名|合并.*pdf|发票.*汇总|批量.*ocr|转文字|音视频转写|\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|txt|md|json|mp3|m4a|mp4|wav)(?=$|[^\p{L}\p{N}_/])|\b(?:attachment|workspace file|local file|directory)\b/iu, tools: ['read_file', 'office_file', 'table_aggregate', 'universal_file_pipeline', 'find_files', 'grep_search'] },
 ] as const;
 
 const concept = /^(?:(?:请|帮我)\s*)?(?:为什么|如何|怎么|什么是|解释|what (?:is|are)|why |how (?:do|does|to) )/iu;

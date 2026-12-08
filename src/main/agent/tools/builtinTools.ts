@@ -47,6 +47,7 @@ import { queryCodeSymbols, type SymbolQuery } from '../codeSymbols';
 import { executeImMessengerTool, type ImMessengerArgs } from '../imMessengerTool';
 import { executeNativeDesktopSkill, type NativeDesktopSkillArgs } from '../nativeDesktopSkills';
 import { executeSystemQuickTool, type SystemQuickToolArgs } from './systemQuickTools';
+import { executeUniversalFilePipeline, type UniversalFilePipelineArgs } from './universalFilePipeline';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -362,6 +363,41 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           format: { type: 'string', enum: ['jpg', 'png'] },
           maxWidth: { type: 'number', description: '图片最大宽度像素' },
           maxSizeKb: { type: 'number', description: '压缩图片的目标最大 KB 数（如 200）' }
+        },
+        required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'universal_file_pipeline',
+      description:
+        '万能本地文件与多媒体批处理管道：按类别一键归类整理文件夹（batch_organize_folder，支持 dryRun 预演与生成撤销清单）、批量正则/日期重命名（batch_rename）、一键撤销上次批处理（undo_last_batch）、原生合并多份 PDF（pdf_merge）、批量 OCR 扫描件/发票图片并自动汇总金额生成 CSV 表格（ocr_folder_to_csv）、本地离线音视频转文字纪要（transcribe_media）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: [
+              'batch_organize_folder',
+              'batch_rename',
+              'undo_last_batch',
+              'pdf_merge',
+              'ocr_folder_to_csv',
+              'transcribe_media'
+            ]
+          },
+          dir: { type: 'string', description: '目标目录路径（支持 ~/Downloads 等简写）' },
+          inputPath: { type: 'string', description: '单个音视频文件路径（transcribe_media）' },
+          inputPaths: { type: 'array', items: { type: 'string' }, description: '多份 PDF 路径数组（pdf_merge）' },
+          outputPath: { type: 'string', description: '可选输出文件绝对或相对路径' },
+          dryRun: { type: 'boolean', description: '为 true 时仅预演不实际移动/重命名文件' },
+          findRegex: { type: 'string', description: 'batch_rename 要查找替换的正则' },
+          replaceWith: { type: 'string', description: 'batch_rename 替换后的文本' },
+          prefix: { type: 'string', description: 'batch_rename 统一前缀' },
+          suffix: { type: 'string', description: 'batch_rename 统一后缀' },
+          addDatePrefix: { type: 'boolean', description: 'batch_rename 是否统一加今日日期前缀 (YYYYMMDD_)' }
         },
         required: ['action']
       }
@@ -1225,6 +1261,19 @@ export async function executeBuiltinTool(
         outcome: sysRes.ok ? 'ok' : 'blocked',
         text: sysRes.text,
         data: sysRes.outputPath ? { outputPath: sysRes.outputPath } : undefined
+      };
+    }
+
+    case 'universal_file_pipeline': {
+      const pipeRes = await executeUniversalFilePipeline(args as unknown as UniversalFilePipelineArgs, {
+        workspaceDir: ctx.currentCwd || ctx.workspaceDir,
+        osDriver: ctx.osDriver,
+        signal: ctx.signal
+      });
+      return {
+        outcome: pipeRes.ok ? 'ok' : 'blocked',
+        text: pipeRes.text,
+        data: pipeRes.outputPath ? { outputPath: pipeRes.outputPath } : undefined
       };
     }
 
