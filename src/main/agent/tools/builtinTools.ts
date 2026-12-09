@@ -48,6 +48,7 @@ import { executeImMessengerTool, type ImMessengerArgs } from '../imMessengerTool
 import { executeNativeDesktopSkill, type NativeDesktopSkillArgs } from '../nativeDesktopSkills';
 import { executeSystemQuickTool, type SystemQuickToolArgs } from './systemQuickTools';
 import { executeUniversalFilePipeline, type UniversalFilePipelineArgs } from './universalFilePipeline';
+import { executeCodeInterpreter, type CodeInterpreterArgs } from './codeInterpreter';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -400,6 +401,45 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           addDatePrefix: { type: 'boolean', description: 'batch_rename 是否统一加今日日期前缀 (YYYYMMDD_)' }
         },
         required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'code_interpreter',
+      description:
+        '通用安全代码执行沙箱（支持 Python 3 与内置 Node.js，免额外环境）：当遇到非标数据清洗、多表复杂对账计算、统计建模、批量图片/文本/日志转换、生成 SVG/HTML 数据图表或任何预置工具无法直接覆盖的长尾处理任务时，直接编写脚本执行并自动回收新生成的产物文件路径。脚本内可直接使用预注入变量 PETPILOT_INPUTS 与 PETPILOT_OUTPUT_DIR。',
+      parameters: {
+        type: 'object',
+        properties: {
+          language: {
+            type: 'string',
+            enum: ['node', 'python'],
+            description: '运行语言：node（内置零依赖环境，极快）或 python（本机 python3，适合科学计算/表格分析）'
+          },
+          code: {
+            type: 'string',
+            description: '要执行的完整脚本代码（请将结果打印至 stdout，并将输出文件写入当前目录或 PETPILOT_OUTPUT_DIR）'
+          },
+          workingDir: {
+            type: 'string',
+            description: '可选执行与产物输出目录（默认当前工作目录，支持 ~/Desktop 等）'
+          },
+          inputs: {
+            type: 'object',
+            description: '可选传递给脚本的结构化参数对象（脚本中通过 PETPILOT_INPUTS 读取）'
+          },
+          timeoutMs: {
+            type: 'number',
+            description: '可选超时毫秒数（默认 30000，上限 120000）'
+          },
+          purpose: {
+            type: 'string',
+            description: '简短说明本次脚本用途（便于日志展示）'
+          }
+        },
+        required: ['language', 'code']
       }
     }
   },
@@ -1274,6 +1314,22 @@ export async function executeBuiltinTool(
         outcome: pipeRes.ok ? 'ok' : 'blocked',
         text: pipeRes.text,
         data: pipeRes.outputPath ? { outputPath: pipeRes.outputPath } : undefined
+      };
+    }
+
+    case 'code_interpreter': {
+      const ciRes = await executeCodeInterpreter(args as unknown as CodeInterpreterArgs, {
+        workspaceDir: ctx.currentCwd || ctx.workspaceDir,
+        signal: ctx.signal
+      });
+      return {
+        outcome: ciRes.ok ? 'ok' : 'blocked',
+        text: ciRes.text,
+        data: {
+          exitCode: ciRes.exitCode,
+          artifacts: ciRes.artifacts,
+          outputPath: ciRes.artifacts[0]
+        }
       };
     }
 

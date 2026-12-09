@@ -131,6 +131,7 @@ function changesExternalState(name: string, args: Record<string, unknown>): bool
   if (name === 'native_desktop_skill') return args.action !== 'current_track';
   if (name === 'system_quick_tools') return args.action !== 'system_health';
   if (name === 'universal_file_pipeline') return args.dryRun !== true;
+  if (name === 'code_interpreter') return true;
   if (name === 'table_aggregate') return typeof args.outputPath === 'string' && Boolean(args.outputPath.trim());
   if (name === 'personal_agenda') return ['event', 'reminder', 'note'].includes(String(args.action));
   if (name === 'personal_mail') return args.action === 'create_draft';

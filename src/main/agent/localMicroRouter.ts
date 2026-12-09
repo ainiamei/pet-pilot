@@ -232,10 +232,10 @@ const MICRO_DOMAINS: readonly MicroDomainSpec[] = [
   {
     id: 'files_office',
     label: '本地文件批处理与Office文档',
-    match: /刚才下载|最近下载|选中的文件|访达|Finder|归类|整理文件夹|批量重命名|合并.*pdf|发票|转文字|录音|\.(?:pdf|docx?|xlsx?|pptx?|csv|md|txt|zip|mp3|m4a|mp4|wav)\b|导出.*(?:PPT|Word|Excel|PDF)|生成.*(?:报告|表格|幻灯片)/iu,
-    tools: ['read_active_context', 'universal_file_pipeline', 'read_file', 'write_file', 'office_file', 'export_office_document'],
+    match: /刚才下载|最近下载|选中的文件|访达|Finder|归类|整理文件夹|批量重命名|合并.*pdf|发票|转文字|录音|对账|清洗|可视化|折线图|柱状图|饼图|统计分析|画.*图|脚本|\.(?:pdf|docx?|xlsx?|pptx?|csv|md|txt|zip|mp3|m4a|mp4|wav)\b|导出.*(?:PPT|Word|Excel|PDF)|生成.*(?:报告|表格|幻灯片)/iu,
+    tools: ['read_active_context', 'universal_file_pipeline', 'code_interpreter', 'read_file', 'write_file', 'office_file', 'export_office_document'],
     fewShot:
-      '【调用示例】整理文件夹：universal_file_pipeline({"action":"batch_organize_folder","dir":"~/Downloads","dryRun":false})；发票OCR汇表：universal_file_pipeline({"action":"ocr_folder_to_csv","dir":"~/Downloads/invoices"})'
+      '【调用示例】整理文件夹：universal_file_pipeline({"action":"batch_organize_folder","dir":"~/Downloads","dryRun":false})；发票OCR汇表：universal_file_pipeline({"action":"ocr_folder_to_csv","dir":"~/Downloads/invoices"})；复杂数据清洗/图表生成：code_interpreter({"language":"node","code":"..."})'
   },
   {
     id: 'knowledge_memory',
