@@ -49,6 +49,7 @@ import { executeNativeDesktopSkill, type NativeDesktopSkillArgs } from '../nativ
 import { executeSystemQuickTool, type SystemQuickToolArgs } from './systemQuickTools';
 import { executeUniversalFilePipeline, type UniversalFilePipelineArgs } from './universalFilePipeline';
 import { executeCodeInterpreter, type CodeInterpreterArgs } from './codeInterpreter';
+import { executeInteractiveCanvasTool, type InteractiveCanvasArgs } from './interactiveCanvas';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -440,6 +441,24 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           }
         },
         required: ['language', 'code']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'render_interactive_canvas',
+      description:
+        '在对话气泡内直接渲染一个 100% 离线安全沙箱交互式活画布（Generative UI 小应用）：当用户需要多方案对比、预算/房贷/薪资滑块试算器、可筛选数据分析看板、项目排期甘特图或交互式演示时，直接生成自包含 HTML+CSS+JS（无外部链接、无网络请求），用户即可在对话内直接点选调参实时重算。',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: '交互看板标题（如：三套旅游预算对比试算器）' },
+          html: { type: 'string', description: '自包含的 HTML/CSS/JS 片段（禁止外链 script/fetch/cookie，使用内联 style 和 script 实现交互）' },
+          summary: { type: 'string', description: '可选：简短概括交互画布的核心功能' },
+          fileName: { type: 'string', description: '可选：输出文件名（不含后缀）' }
+        },
+        required: ['title', 'html']
       }
     }
   },
@@ -1330,6 +1349,18 @@ export async function executeBuiltinTool(
           artifacts: ciRes.artifacts,
           outputPath: ciRes.artifacts[0]
         }
+      };
+    }
+
+    case 'render_interactive_canvas': {
+      const canvasRes = await executeInteractiveCanvasTool(
+        args as unknown as InteractiveCanvasArgs,
+        ctx.currentCwd || ctx.workspaceDir
+      );
+      return {
+        outcome: canvasRes.ok ? 'ok' : 'blocked',
+        text: canvasRes.text,
+        data: canvasRes.filePath ? { filePath: canvasRes.filePath, outputPath: canvasRes.filePath } : undefined
       };
     }
 

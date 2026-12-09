@@ -142,6 +142,7 @@ function changesExternalState(name: string, args: Record<string, unknown>): bool
   if (name === 'system_quick_tools') return args.action !== 'system_health';
   if (name === 'universal_file_pipeline') return args.dryRun !== true;
   if (name === 'code_interpreter') return true;
+  if (name === 'render_interactive_canvas') return true;
   if (name === 'table_aggregate') return typeof args.outputPath === 'string' && Boolean(args.outputPath.trim());
   if (name === 'personal_agenda') return ['event', 'reminder', 'note'].includes(String(args.action));
   if (name === 'personal_mail') return args.action === 'create_draft';
@@ -2793,7 +2794,18 @@ ${message.attachmentDescription}` : '';
                 recorded.proof = out.desktopVerification;
                 recorded.status = 'verified';
               }
-              const file = out.data && typeof out.data === 'object' && 'filePath' in out.data ? out.data.filePath : undefined;
+              const file =
+                out.data && typeof out.data === 'object'
+                  ? ('filePath' in out.data && typeof out.data.filePath === 'string'
+                      ? out.data.filePath
+                      : 'outputPath' in out.data && typeof out.data.outputPath === 'string'
+                        ? out.data.outputPath
+                        : undefined)
+                  : undefined;
+              const extraArtifacts =
+                out.data && typeof out.data === 'object' && 'artifacts' in out.data && Array.isArray((out.data as any).artifacts)
+                  ? ((out.data as any).artifacts as unknown[]).filter((p): p is string => typeof p === 'string')
+                  : [];
               if (tc.name === 'table_aggregate' && outputFile && file === outputFile && out.outcome !== 'blocked' &&
                   out.data && typeof out.data === 'object' && 'value' in out.data && typeof out.data.value === 'string') {
                 const output = checkpoint.fileOutputs!.find((check) => check.path === outputFile);
@@ -2802,11 +2814,13 @@ ${message.attachmentDescription}` : '';
                 if (actionOutput) actionOutput.content = content;
               }
               if (out.outcome !== 'blocked' && typeof file === 'string' && file === actionOutput?.path) outputActions.set(file, callEntry);
-              if (out.outcome !== 'blocked' && typeof file === 'string' &&
-                  ['export_office_document', 'office_file', 'write_file', 'table_aggregate', 'generate_image'].includes(tc.name) &&
+              if (out.outcome !== 'blocked' &&
+                  (typeof file === 'string' || extraArtifacts.length > 0) &&
+                  ['export_office_document', 'office_file', 'write_file', 'table_aggregate', 'generate_image', 'universal_file_pipeline', 'code_interpreter', 'render_interactive_canvas'].includes(tc.name) &&
                   (tc.name !== 'office_file' || mutating)) {
-                assistantMsg.artifacts = [...new Set([...(assistantMsg.artifacts ?? []), file])].slice(-12);
-                if (tc.name === 'generate_image') {
+                const newArts = [...(typeof file === 'string' ? [file] : []), ...extraArtifacts];
+                assistantMsg.artifacts = [...new Set([...(assistantMsg.artifacts ?? []), ...newArts])].slice(-12);
+                if (tc.name === 'generate_image' && typeof file === 'string') {
                   const output = { type: 'file_output' as const, path: file, baseline: null };
                   checkpoint.fileOutputs!.push(output);
                   if (recorded) {

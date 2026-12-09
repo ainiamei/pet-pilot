@@ -3,7 +3,8 @@ import * as path from 'node:path';
 
 export type InlineArtifactPreviewPayload =
   | { kind: 'svg'; fileName: string; dataUrl: string; sizeBytes: number }
-  | { kind: 'csv'; fileName: string; headers: string[]; rows: string[][]; totalRows: number; sizeBytes: number };
+  | { kind: 'csv'; fileName: string; headers: string[]; rows: string[][]; totalRows: number; sizeBytes: number }
+  | { kind: 'interactive_html'; fileName: string; title: string; html: string; sizeBytes: number };
 
 function parseCsvLine(line: string, delimiter: string): string[] {
   const cells: string[] = [];
@@ -40,13 +41,26 @@ function parseCsvLine(line: string, delimiter: string): string[] {
  * SVG is encoded as a base64 `data:image/svg+xml` image so <img> rendering never executes scripts.
  */
 export function buildInlineArtifactPreview(filePath: string): InlineArtifactPreviewPayload | null {
+  const lowerName = path.basename(filePath).toLowerCase();
+  const isInteractiveCanvas = lowerName.endsWith('.petpilot-app.html');
   const ext = path.extname(filePath).toLowerCase();
-  if (!['.svg', '.csv', '.tsv'].includes(ext)) return null;
+  if (!isInteractiveCanvas && !['.svg', '.csv', '.tsv'].includes(ext)) return null;
   if (!fs.existsSync(filePath)) return null;
   const stat = fs.statSync(filePath);
   if (!stat.isFile() || stat.size === 0 || stat.size > 256 * 1024) return null;
 
   const fileName = path.basename(filePath);
+  if (isInteractiveCanvas) {
+    const html = fs.readFileSync(filePath, 'utf-8');
+    const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
+    return {
+      kind: 'interactive_html',
+      fileName,
+      title: (titleMatch?.[1] || fileName.replace(/\.petpilot-app\.html$/i, '')).trim(),
+      html,
+      sizeBytes: stat.size
+    };
+  }
   if (ext === '.svg') {
     const raw = fs.readFileSync(filePath);
     return {

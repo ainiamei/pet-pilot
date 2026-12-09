@@ -71,6 +71,16 @@ export const BUILTIN_SLASH_WORKFLOWS: CustomSlashWorkflow[] = [
       '请使用 universal_file_pipeline 工具的 pdf_merge 功能，合并以下 PDF 文件或目录中的所有 PDF：{{args}}，完成后汇报输出路径、来源文件数和总页数。',
     icon: '📄',
     builtin: true
+  },
+  {
+    id: 'wf_interactive_canvas',
+    command: '交互看板',
+    title: '现场定制交互式活画布（预算试算/多方案对比/甘特图）',
+    description: '在对话内生成可点击筛选、滑块实时重算的安全沙箱交互微型应用',
+    promptTemplate:
+      '请使用 render_interactive_canvas 工具，围绕用户的需求（{{args}}）设计并渲染一个美观、精致、可交互的离线 HTML+CSS+JS 活画布（支持滑块调参/实时重算/标签筛选/可视化条形图，严禁外部脚本与网络请求），并在文字中简短说明操作亮点。',
+    icon: '🎨',
+    builtin: true
   }
 ];
 

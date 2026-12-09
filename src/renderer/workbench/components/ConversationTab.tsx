@@ -33,6 +33,7 @@ function InlineArtifactPreview({
   onSendWeChat: (prompt: string) => void;
 }) {
   const [preview, setPreview] = useState<any>(null);
+  const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     let active = true;
     window.pilotAPI?.previewArtifactInline?.({ sessionId, file })
@@ -42,6 +43,35 @@ function InlineArtifactPreview({
   }, [sessionId, file]);
 
   if (!preview) return null;
+  if (preview.kind === 'interactive_html') {
+    return (
+      <div style={{ marginTop: 10, borderRadius: 12, border: '1px solid rgba(56,189,248,0.35)', background: 'var(--canvas)', overflow: 'hidden' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', borderBottom: '1px solid var(--line)', fontSize: 12 }}>
+          <span>🎨 <strong>交互式活画布</strong> · {preview.title}</span>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button type="button" className="link-btn" onClick={() => setExpanded((v) => !v)}>
+              {expanded ? '收起高度' : '⤢ 放大视图'}
+            </button>
+            <button type="button" className="link-btn" onClick={() => onSendWeChat(`请把交互看板文件「${file}」发到微信给`)}>
+              💬 发到微信
+            </button>
+          </div>
+        </div>
+        <iframe
+          title={preview.title}
+          sandbox="allow-scripts"
+          srcDoc={preview.html}
+          style={{
+            width: '100%',
+            height: expanded ? 560 : 340,
+            border: 'none',
+            display: 'block',
+            background: '#0f172a'
+          }}
+        />
+      </div>
+    );
+  }
   if (preview.kind === 'svg') {
     return (
       <div style={{ marginTop: 8, padding: 10, borderRadius: 10, border: '1px solid var(--line)', background: 'var(--canvas)' }}>
@@ -505,7 +535,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 )}
                 {desktopAvailable && msg.artifacts?.filter((file) => /(?:^|[\\/])PetPilot-[a-f0-9-]{12}\.png$/.test(file))
                   .map((file) => <GeneratedImage key={file} sessionId={currentSession.id} file={file} />)}
-                {desktopAvailable && msg.artifacts?.filter((file) => /\.(?:svg|csv|tsv)$/i.test(file))
+                {desktopAvailable && msg.artifacts?.filter((file) => /\.(?:svg|csv|tsv)$/i.test(file) || /\.petpilot-app\.html$/i.test(file))
                   .slice(0, 3)
                   .map((file) => (
                     <InlineArtifactPreview
