@@ -1,4 +1,5 @@
 import type { AgentSession, ChatQuickAction, PetPresenceState } from '../../shared/types';
+import { WavVoiceRecorder } from '../shared/wavRecorder';
 
 declare global {
   interface Window {
@@ -28,6 +29,7 @@ interface SpotlightOpenPayload {
 const shellEl = document.getElementById('shell')!;
 const inputEl = document.getElementById('cmd-input') as HTMLInputElement;
 const modelPillEl = document.getElementById('model-pill')!;
+const micBtn = document.getElementById('mic-btn') as HTMLButtonElement;
 const runBtn = document.getElementById('run-btn') as HTMLButtonElement;
 const ambientStripEl = document.getElementById('ambient-strip')!;
 const starterStripEl = document.getElementById('starter-strip')!;
@@ -44,6 +46,8 @@ let running = false;
 let hoverLock = false;
 let autoHideTimer: ReturnType<typeof setTimeout> | null = null;
 let slashWorkflows: SpotlightWorkflowItem[] = [];
+const voiceRecorder = new WavVoiceRecorder();
+let voiceTranscribing = false;
 const defaultStarterHtml = starterStripEl.innerHTML;
 
 function bindStarterChipHandlers(): void {
@@ -282,7 +286,86 @@ async function submitPrompt(raw?: string, openWorkbenchAfter = false): Promise<v
   }
 }
 
-runBtn.addEventListener('click', () => void submitPrompt());
+async function toggleVoiceCommand(autoSubmit = true): Promise<void> {
+  if (running || voiceTranscribing) return;
+  clearAutoHide();
+
+  if (!voiceRecorder.isRecording()) {
+    try {
+      await voiceRecorder.start();
+      micBtn.classList.add('recording');
+      micBtn.textContent = '⏹';
+      resultCardEl.classList.remove('hidden');
+      setStatus('🎙️ 正在聆听语音指令… 说完点 ⏹ 或按 Enter 自动执行', '');
+      resultBodyEl.textContent = '';
+      syncHeight();
+    } catch (err: any) {
+      resultCardEl.classList.remove('hidden');
+      setStatus('⚠️ 无法开启麦克风', 'err');
+      resultBodyEl.textContent = err?.message || '请检查系统麦克风权限。';
+      syncHeight();
+    }
+    return;
+  }
+
+  micBtn.classList.remove('recording');
+  micBtn.textContent = '🎙️';
+  voiceTranscribing = true;
+  micBtn.disabled = true;
+  setStatus('🎧 正在离线识别语音…', '');
+  syncHeight();
+
+  try {
+    const wavBase64 = await voiceRecorder.stopAndEncodeWavBase64();
+    if (!wavBase64) {
+      setStatus('⚠️ 未录到有效语音', 'warn');
+      return;
+    }
+    const res = await window.pilotAPI.transcribeAudio(wavBase64);
+    const recognized = (res?.text || '').trim();
+    if (!res?.ok || !recognized) {
+      setStatus('⚠️ 语音识别未检测到有效内容', 'warn');
+      resultBodyEl.textContent = res?.error || '请靠近麦克风重试。';
+      return;
+    }
+    inputEl.value = recognized;
+    if (autoSubmit) {
+      await submitPrompt(recognized);
+    } else {
+      setStatus('✅ 语音已转写，按 Enter 执行', 'ok');
+      inputEl.focus();
+    }
+  } catch (err: any) {
+    setStatus('⚠️ 语音识别失败', 'err');
+    resultBodyEl.textContent = err?.message || String(err);
+  } finally {
+    voiceTranscribing = false;
+    micBtn.disabled = false;
+    syncHeight();
+  }
+}
+
+async function cancelVoiceIfRecording(): Promise<boolean> {
+  if (!voiceRecorder.isRecording()) return false;
+  try {
+    await voiceRecorder.stopAndEncodeWavBase64();
+  } catch {}
+  micBtn.classList.remove('recording');
+  micBtn.textContent = '🎙️';
+  setStatus('已取消语音录入', 'warn');
+  syncHeight();
+  return true;
+}
+
+micBtn.addEventListener('click', () => void toggleVoiceCommand(true));
+
+runBtn.addEventListener('click', () => {
+  if (voiceRecorder.isRecording()) {
+    void toggleVoiceCommand(true);
+  } else {
+    void submitPrompt();
+  }
+});
 
 stopBtn.addEventListener('click', () => {
   if (activeSessionId) void window.pilotAPI.stopTurn?.(activeSessionId);
@@ -299,11 +382,19 @@ expandBtn.addEventListener('click', () => {
 inputEl.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     e.preventDefault();
+    if (voiceRecorder.isRecording()) {
+      void cancelVoiceIfRecording();
+      return;
+    }
     window.pilotAPI?.hideSpotlight?.();
     return;
   }
   if (e.key === 'Enter' && !e.isComposing) {
     e.preventDefault();
+    if (voiceRecorder.isRecording()) {
+      void toggleVoiceCommand(true);
+      return;
+    }
     void submitPrompt(undefined, e.metaKey || e.ctrlKey);
   }
 });
@@ -311,6 +402,10 @@ inputEl.addEventListener('keydown', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     e.preventDefault();
+    if (voiceRecorder.isRecording()) {
+      void cancelVoiceIfRecording();
+      return;
+    }
     window.pilotAPI?.hideSpotlight?.();
   }
 });

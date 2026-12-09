@@ -46,7 +46,8 @@ buildSync({
       "export { buildLocalTextServerArgs, getBundledTextRuntimeState } from './src/main/models/offlineModels';",
       "export { exportPersonalBackupBundle, parsePersonalBackupBundle, mergePersonalBackup } from './src/main/store/profileBackup';",
       "export { validateInteractiveCanvasHtml, executeInteractiveCanvasTool } from './src/main/agent/tools/interactiveCanvas';",
-      "export { scheduleDagWaves, SubAgentSwarmRunner } from './src/main/agent/subAgentSwarm';"
+      "export { scheduleDagWaves, SubAgentSwarmRunner } from './src/main/agent/subAgentSwarm';",
+      "export { classifyVoiceUtterance, buildVoiceActionPrompt, formatSpokenActionSummary } from './src/main/voice/voiceActionRouter';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -135,7 +136,10 @@ const {
   validateInteractiveCanvasHtml,
   executeInteractiveCanvasTool,
   scheduleDagWaves,
-  SubAgentSwarmRunner
+  SubAgentSwarmRunner,
+  classifyVoiceUtterance,
+  buildVoiceActionPrompt,
+  formatSpokenActionSummary
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1560,6 +1564,34 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.match(swarmReport, /共 2 个阶段 \/ 3 名专家协同/);
   assert.ok(seenPrompts.some((p) => p.includes('竞品A定价 ¥299/月') && p.includes('竞品B定价 ¥199/月')), 'Wave 2 must receive both Wave 1 outputs');
   console.log('PASS 32. General Multi-Agent DAG Swarm schedules parallel specialist waves and injects upstream evidence into downstream stages');
+
+  // 33. Paradigm Leap #3: Live Screen + Voice Action Copilot (intent routing + live OCR enrichment + TTS summary)
+  assert.equal(classifyVoiceUtterance('把右边报价单算一下总和发给微信上的老王').mode, 'action');
+  assert.equal(classifyVoiceUtterance('/交互看板 对比三款云主机').mode, 'action');
+  assert.equal(classifyVoiceUtterance('帮我点一下屏幕上的导出按钮').mode, 'action');
+  assert.equal(classifyVoiceUtterance('开启深色模式').mode, 'action');
+  assert.equal(classifyVoiceUtterance('这页讲了什么？').mode, 'conversation');
+  assert.equal(classifyVoiceUtterance('帮我解释一下这个报错什么意思').mode, 'conversation');
+
+  const voicePrompt = buildVoiceActionPrompt('帮我算一下总金额发给老王', {
+    capturedAt: Date.now(),
+    appName: 'Numbers',
+    windowTitle: 'Q4 报价单.numbers',
+    selectedText: '项目A 12000; 项目B 6400',
+    ocrSummary: '项目A 12000 | 项目B 6400 | 税率 6%',
+    displayIndex: 0
+  });
+  assert.match(voicePrompt, /Numbers · Q4 报价单\.numbers/);
+  assert.match(voicePrompt, /项目A 12000/);
+  assert.equal(buildVoiceActionPrompt('/日报 今天完成了架构升级', { capturedAt: Date.now(), appName: 'VSCode', displayIndex: 0 }), '/日报 今天完成了架构升级');
+
+  const spokenSummary = formatSpokenActionSummary(
+    '✅ 已完成计算！总金额为 **18,400 元**，并已保存到 `/Users/meihongsheng/Desktop/report.csv`。\n```js\nconsole.log(18400);\n```\n点击查看 https://example.com/report',
+    120
+  );
+  assert.ok(!spokenSummary.includes('```') && !spokenSummary.includes('https://') && !spokenSummary.includes('/Users/'), 'TTS summary should strip code fences, URLs, and raw file paths');
+  assert.match(spokenSummary, /18,400 元/);
+  console.log('PASS 33. Live Screen + Voice Action Copilot routes actionable voice commands, enriches live screen OCR, and formats crisp TTS summaries');
 }
 
 app.whenReady().then(async () => {

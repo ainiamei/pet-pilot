@@ -11,6 +11,11 @@ import { ModelRouter } from '../agent/modelRouter';
 import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from '../agent/replyLanguage';
 import { ObservedDesktopContext, OSDriver } from '../drivers/osDriver';
 import { AppStore } from '../store/appStore';
+import {
+  buildVoiceActionPrompt,
+  classifyVoiceUtterance,
+  formatSpokenActionSummary
+} from './voiceActionRouter';
 import { VoiceAsrEngine } from './voiceEngine';
 
 const WHISPER_SILENCE_ARTIFACTS = new Set([
@@ -47,22 +52,29 @@ export class RealtimeScreenCompanion {
   private getWindowsToEvade: () => Array<BrowserWindow | null | undefined>;
   private onUpdate: (state: RealtimeCompanionState) => void;
   private onPetSpeak: (text: string, opts?: { celebrate?: boolean; isError?: boolean }) => void;
+  private executeAction?: (
+    enrichedPrompt: string,
+    rawUtterance: string
+  ) => Promise<{ ok: boolean; reply: string; sessionId?: string }>;
+  private onAbortAction?: () => void;
 
   private state: RealtimeCompanionState = {
     active: false,
     phase: 'idle',
     muted: false,
     coReadScreen: true,
+    allowActionDispatch: true,
     displayIndex: 0,
     ttsEnabled: true,
     ttsRate: 1.05,
-    statusText: '实时伴读待命（开启后可免按键边看屏幕边语音对话，随时插话打断）',
+    statusText: '实时伴读待命（开启后可免按键边看屏幕边语音对话，识别到操作指令还能直接动手执行）',
     turns: [],
     bargeInCount: 0
   };
 
   private turnEpoch = 0;
   private activeAbort: AbortController | null = null;
+  private activeActionRunning = false;
   private activeTtsProc: ChildProcess | null = null;
   private ttsQueue: string[] = [];
   private isDrainingTts = false;
@@ -75,6 +87,11 @@ export class RealtimeScreenCompanion {
     getWindowsToEvade: () => Array<BrowserWindow | null | undefined>;
     onUpdate: (state: RealtimeCompanionState) => void;
     onPetSpeak: (text: string, opts?: { celebrate?: boolean; isError?: boolean }) => void;
+    executeAction?: (
+      enrichedPrompt: string,
+      rawUtterance: string
+    ) => Promise<{ ok: boolean; reply: string; sessionId?: string }>;
+    onAbortAction?: () => void;
   }) {
     this.store = deps.store;
     this.osDriver = deps.osDriver;
@@ -83,6 +100,8 @@ export class RealtimeScreenCompanion {
     this.getWindowsToEvade = deps.getWindowsToEvade;
     this.onUpdate = deps.onUpdate;
     this.onPetSpeak = deps.onPetSpeak;
+    this.executeAction = deps.executeAction;
+    this.onAbortAction = deps.onAbortAction;
   }
 
   getState(): RealtimeCompanionState {
@@ -143,10 +162,14 @@ export class RealtimeScreenCompanion {
   updateOptions(patch: {
     muted?: boolean;
     coReadScreen?: boolean;
+    allowActionDispatch?: boolean;
     displayIndex?: number;
     ttsEnabled?: boolean;
     ttsRate?: number;
   }): RealtimeCompanionState {
+    if (patch.allowActionDispatch !== undefined) {
+      this.state.allowActionDispatch = Boolean(patch.allowActionDispatch);
+    }
     if (patch.muted !== undefined) {
       this.state.muted = Boolean(patch.muted);
       if (this.state.active && this.state.phase === 'listening' && this.state.muted) {
@@ -203,6 +226,7 @@ export class RealtimeScreenCompanion {
     const wasBusy =
       this.state.phase === 'thinking' ||
       this.state.phase === 'speaking' ||
+      this.activeActionRunning ||
       Boolean(this.activeAbort) ||
       Boolean(this.activeTtsProc);
 
@@ -211,6 +235,12 @@ export class RealtimeScreenCompanion {
         this.activeAbort.abort();
       } catch {}
       this.activeAbort = null;
+    }
+    if (this.activeActionRunning) {
+      this.activeActionRunning = false;
+      try {
+        this.onAbortAction?.();
+      } catch {}
     }
     this.stopTtsPlayback();
 
@@ -387,6 +417,82 @@ export class RealtimeScreenCompanion {
     this.state.liveTranscript = userText;
     this.state.streamingReply = '';
     this.state.turns = [...this.state.turns.slice(-29), userTurn];
+
+    // Live Screen + Voice Action Copilot: when the user speaks an actionable command
+    // ("发给微信上的老王" / "调暗亮度" / "点导出按钮" / "/交互看板"), dispatch directly
+    // to the real tool-using AgentOrchestrator with live screen context and read back a concise TTS summary!
+    const intent = classifyVoiceUtterance(userText, screenCtx);
+    if (
+      this.state.allowActionDispatch !== false &&
+      this.executeAction &&
+      intent.mode === 'action'
+    ) {
+      this.setPhase('thinking', `⚡ 语音副驾驶正在动手执行「${userText.slice(0, 22)}」…`);
+      this.onPetSpeak(`⚡ 收到，正在执行：${userText.slice(0, 32)}`);
+      this.activeActionRunning = true;
+      try {
+        const enrichedPrompt = buildVoiceActionPrompt(userText, screenCtx);
+        const actionRes = await this.executeAction(enrichedPrompt, userText);
+        this.activeActionRunning = false;
+        if (epoch !== this.turnEpoch) return;
+
+        const fullReply = (actionRes.reply || '操作已完成。').trim();
+        this.state.turns = [
+          ...this.state.turns.slice(-29),
+          {
+            id: `rt_a_${Date.now()}`,
+            role: 'assistant',
+            text: fullReply,
+            createdAt: Date.now(),
+            actionExecuted: true,
+            actionSessionId: actionRes.sessionId
+          }
+        ];
+        this.state.streamingReply = undefined;
+        this.state.liveTranscript = undefined;
+
+        const spokenSummary = formatSpokenActionSummary(fullReply, 155);
+        this.onPetSpeak(spokenSummary.slice(0, 110), {
+          celebrate: actionRes.ok,
+          isError: !actionRes.ok
+        });
+
+        if (this.state.ttsEnabled && spokenSummary) {
+          this.setPhase('speaking', '🔊 操作已执行 · 正在播报结果（随时可插话打断）…');
+          this.enqueueTts(spokenSummary, epoch);
+        } else {
+          this.setPhase(
+            this.state.active && !this.state.muted ? 'listening' : 'idle',
+            this.state.active && !this.state.muted
+              ? '🎙️ 操作完成 · 继续全双工倾听中…'
+              : '实时伴读待命'
+          );
+        }
+        return;
+      } catch (err: any) {
+        this.activeActionRunning = false;
+        if (epoch !== this.turnEpoch) return;
+        const msg = (err?.message || '执行失败').slice(0, 60);
+        this.state.turns = [
+          ...this.state.turns.slice(-29),
+          {
+            id: `rt_a_${Date.now()}`,
+            role: 'assistant',
+            text: `执行遇到问题：${msg}`,
+            createdAt: Date.now(),
+            actionExecuted: true
+          }
+        ];
+        this.state.streamingReply = undefined;
+        this.state.liveTranscript = undefined;
+        this.setPhase(
+          this.state.active && !this.state.muted ? 'listening' : 'idle',
+          `⚠️ 语音执行异常: ${msg}`
+        );
+        return;
+      }
+    }
+
     this.setPhase('thinking', `🧠 正在思考「${userText.slice(0, 22)}」…`);
 
     const aiConfig: AIModelConfig = this.store.getSettings().ai;

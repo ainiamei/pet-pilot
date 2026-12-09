@@ -2601,6 +2601,32 @@ app.whenReady().then(() => {
         celebrate: opts?.celebrate,
         isError: opts?.isError
       });
+    },
+    executeAction: async (enrichedPrompt: string, rawUtterance: string) => {
+      if (!orchestrator) {
+        return { ok: false, reply: '执行引擎尚未就绪，请稍后再试。' };
+      }
+      const existing = store.getSessions().find((s) => s.title === '🎙️ 语音副驾驶');
+      const session = existing || store.createSession('🎙️ 语音副驾驶');
+      const updated = await orchestrator.sendMessage({
+        sessionId: session.id,
+        prompt: enrichedPrompt,
+        mode: 'auto'
+      });
+      const latestAssistant = [...(updated.messages || [])]
+        .reverse()
+        .find((m) => m.role === 'assistant');
+      const ok = !latestAssistant?.failed && latestAssistant?.runStatus !== 'failed';
+      return {
+        ok,
+        reply: (latestAssistant?.content || `已完成「${rawUtterance.slice(0, 28)}」`).trim(),
+        sessionId: updated.id
+      };
+    },
+    onAbortAction: () => {
+      try {
+        orchestrator?.stopActiveRun();
+      } catch {}
     }
   });
 

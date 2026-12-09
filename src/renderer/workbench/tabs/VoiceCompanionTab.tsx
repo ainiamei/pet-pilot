@@ -221,7 +221,9 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
             {[
               '帮我总结当前屏幕窗口的核心内容',
               '看看我屏幕上这段报错或代码有什么问题？',
-              '针对当前页面给出 3 条改进建议'
+              '针对当前页面给出 3 条改进建议',
+              '把当前屏幕上的数据做成交互看板',
+              '帮我把桌面和下载目录整理归类'
             ].map((q) => (
               <button
                 key={q}
@@ -280,6 +282,17 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
                 }
               />
               同步感知当前屏幕画面、前台窗口与选中文本（自动穿透 PetPilot 自身窗口）
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={realtimeState.allowActionDispatch !== false}
+                onChange={(e) =>
+                  window.pilotAPI.realtimeUpdateOptions({ allowActionDispatch: e.target.checked })
+                }
+              />
+              ⚡ 语音直控动手模式（识别到发消息、点按钮、算表、开关系统或 /工作流 时自动执行并播报结果）
             </label>
 
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -492,6 +505,11 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
                   <span className="tier-tag">
                     📺 {turn.screenApp}
                     {turn.screenTitle ? ` · ${turn.screenTitle.slice(0, 26)}` : ''}
+                  </span>
+                )}
+                {turn.actionExecuted && (
+                  <span className="tier-tag" style={{ color: '#10b981' }}>
+                    ⚡ 语音副驾驶已执行真实操作
                   </span>
                 )}
                 {turn.interrupted && (

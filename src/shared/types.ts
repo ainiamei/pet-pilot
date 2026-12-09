@@ -839,6 +839,8 @@ export interface RealtimeTurnItem {
   screenApp?: string;
   screenTitle?: string;
   thumbnailDataUrl?: string;
+  actionExecuted?: boolean;
+  actionSessionId?: string;
 }
 
 export interface RealtimeCompanionState {
@@ -846,6 +848,7 @@ export interface RealtimeCompanionState {
   phase: RealtimeVoicePhase;
   muted: boolean;
   coReadScreen: boolean;
+  allowActionDispatch?: boolean;
   displayIndex: number;
   ttsEnabled: boolean;
   ttsRate: number;
