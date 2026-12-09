@@ -104,6 +104,7 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:toggle-local-plugin', { id, enabled }),
   createLocalPlugin: (params: unknown) => ipcRenderer.invoke('pilot:create-local-plugin', params),
   generateApiPlugin: (params: unknown) => ipcRenderer.invoke('pilot:generate-api-plugin', params),
+  saveDistilledWorkflow: (workflow: unknown) => ipcRenderer.invoke('pilot:save-distilled-workflow', workflow),
   deleteLocalPlugin: (id: string) => ipcRenderer.invoke('pilot:delete-local-plugin', id),
   openPluginsFolder: () => ipcRenderer.invoke('pilot:open-plugins-folder'),
 

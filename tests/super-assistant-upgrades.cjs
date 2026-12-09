@@ -34,7 +34,8 @@ buildSync({
       "export { captureCrossAppRelayContext } from './src/main/agent/contextRelay';",
       "export { buildPersistentBrowserLaunchArgs, getPersistentWorkBrowserProfileDir } from './src/main/drivers/browserLoginBridge';",
       "export { createEmptyEntityGraph, learnEntitiesFromTurn, recallEntityGraphContext } from './src/main/memory/entityGraph';",
-      "export { PersonalEvents } from './src/main/connectors/personalEvents';"
+      "export { PersonalEvents } from './src/main/connectors/personalEvents';",
+      "export { distillWorkflowFromTurn, adviseSelfHealingFallback } from './src/main/agent/skillDistiller';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -96,7 +97,9 @@ const {
   createEmptyEntityGraph,
   learnEntitiesFromTurn,
   recallEntityGraphContext,
-  PersonalEvents
+  PersonalEvents,
+  distillWorkflowFromTurn,
+  adviseSelfHealingFallback
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1189,6 +1192,32 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   const invHint = buildDownloadProactiveHint({ filePath: '/tmp/滴滴发票_2026.png', fileName: '滴滴发票_2026.png', sizeBytes: 12000, modifiedAt: nowTs });
   assert.ok(invHint && invHint.icon === '🧾');
   console.log('PASS 22. Event-driven webpage/API watcher triggers on content diff and pre-meeting alert prepares 10-min brief');
+
+  // 23. P2-6: Experience Distillation (multi-step turn -> 1-click /workflow) & Layered Self-Healing Recovery Advisor
+  const trivial = distillWorkflowFromTurn({
+    prompt: '帮我查个天气',
+    toolCalls: [{ name: 'web_search_and_read', status: 'done', args: { query: '天气' } }]
+  });
+  assert.equal(trivial, null);
+
+  const distilled = distillWorkflowFromTurn({
+    prompt: '帮我把发票目录汇总成表格并算总额发给财务',
+    toolCalls: [
+      { name: 'universal_file_pipeline', status: 'done', args: { action: 'ocr_folder_to_csv' } },
+      { name: 'code_interpreter', status: 'done', args: { language: 'node' } },
+      { name: 'im_messenger', status: 'done', args: { action: 'send_file', target: '财务' } }
+    ]
+  });
+  assert.ok(distilled, 'multi-step task should distill a reusable slash workflow');
+  assert.equal(distilled.quickAction.kind, 'save_workflow');
+  assert.match(distilled.workflow.promptTemplate, /\{\{args\}\}/);
+  assert.match(distilled.workflow.promptTemplate, /universal_file_pipeline\.ocr_folder_to_csv/);
+  assert.match(distilled.workflow.promptTemplate, /code_interpreter/);
+
+  assert.match(adviseSelfHealingFallback('desktop_app_control', 'AX element not found'), /click_text_anchor/);
+  assert.match(adviseSelfHealingFallback('read_file', 'ENOENT: no such file'), /find_files/);
+  assert.match(adviseSelfHealingFallback('browser_control', '需要验证码登录'), /request_user_takeover/);
+  console.log('PASS 23. Skill distillation generates 1-click /workflow drafts and layered self-healing advisor guides fallback pivots');
 }
 
 app.whenReady().then(async () => {

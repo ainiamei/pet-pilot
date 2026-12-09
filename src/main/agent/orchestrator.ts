@@ -2,6 +2,7 @@ import { canonicalResearchUrl, searchResearchWeb } from '../research/publicWeb';
 import { offlineModelStatus } from '../models/offlineModels';
 import { offlineVisionReady } from '../models/offlineVision';
 import { evaluateHybridEscalation } from './hybridEscalation';
+import { adviseSelfHealingFallback, distillWorkflowFromTurn } from './skillDistiller';
 import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
@@ -2827,7 +2828,8 @@ ${message.attachmentDescription}` : '';
             }
             callEntry.status = 'error';
             callEntry.durationMs = Date.now() - startTs;
-            callEntry.result = `工具执行异常：${toolErr?.message || String(toolErr)}`;
+            const healHint = adviseSelfHealingFallback(tc.name, toolErr?.message || String(toolErr), parsedArgs);
+            callEntry.result = `工具执行异常：${toolErr?.message || String(toolErr)}${healHint ? `\n${healHint}` : ''}`;
             apiMessages.push({
               role: 'tool',
               tool_call_id: tc.id,
@@ -2937,6 +2939,19 @@ ${message.attachmentDescription}` : '';
           });
           if (changed) saveEntityGraph(graphFile, graph);
         } catch {}
+        // P2-6: Offer 1-click workflow distillation after successful multi-step tasks
+        if (!assistantMsg.quickActions?.some((a) => a.kind === 'save_workflow')) {
+          const distilled = distillWorkflowFromTurn({
+            prompt: original.content,
+            toolCalls: assistantMsg.toolCalls,
+            existingWorkflows: settings.slashWorkflows
+          });
+          if (distilled) {
+            assistantMsg.quickActions = [...(assistantMsg.quickActions || []), distilled.quickAction];
+            this.store.upsertSession(session);
+            this.onSessionUpdate(session);
+          }
+        }
       }
     }
 

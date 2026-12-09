@@ -415,6 +415,13 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                           } else if (action.kind === 'install_canonical') {
                             const res = await window.pilotAPI.installCanonicalApp({ relaunch: true });
                             flashBanner(res.ok ? '已安装至 /Applications/PetPilot.app，正在重启…' : (res.error || '安装失败'));
+                          } else if (action.kind === 'save_workflow' && action.workflowDraft) {
+                            const res = await window.pilotAPI.saveDistilledWorkflow(action.workflowDraft);
+                            flashBanner(
+                              res?.ok
+                                ? `✨ 已固化为 /${action.workflowDraft.command} 工作流，下次输入 /${action.workflowDraft.command} 即可一键复现！`
+                                : (res?.error || '保存工作流失败')
+                            );
                           } else if (action.prompt) {
                             void handleSend(action.prompt);
                           }

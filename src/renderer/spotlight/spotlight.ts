@@ -203,6 +203,15 @@ function renderQuickActions(actions?: ChatQuickAction[]): void {
           resultBodyEl.textContent = res?.text || res?.error || '未能完成发送';
         }
         syncHeight();
+      } else if (action.kind === 'save_workflow' && action.workflowDraft) {
+        const res = await window.pilotAPI.saveDistilledWorkflow?.(action.workflowDraft);
+        if (res?.ok) {
+          setStatus(`✨ 已固化 /${action.workflowDraft.command}`, 'ok');
+          quickActionsEl.classList.add('hidden');
+        } else {
+          setStatus('⚠️ 保存失败', 'warn');
+        }
+        syncHeight();
       } else if (action.prompt) {
         void submitPrompt(action.prompt);
       }

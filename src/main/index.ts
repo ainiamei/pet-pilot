@@ -2096,6 +2096,31 @@ function registerIPC(): void {
     }
   });
 
+  ipcMain.handle('pilot:save-distilled-workflow', (_e, workflow: any) => {
+    try {
+      if (!workflow?.command || !workflow?.promptTemplate) {
+        return { ok: false, error: '工作流模板不完整。' };
+      }
+      const cur = store.getSettings().slashWorkflows || [];
+      const cmdKey = String(workflow.command).trim().replace(/^\/+/, '').toLowerCase();
+      const filtered = cur.filter((w) => String(w.command).trim().replace(/^\/+/, '').toLowerCase() !== cmdKey);
+      const nextSettings = store.updateSettings({
+        slashWorkflows: [
+          ...filtered,
+          {
+            ...workflow,
+            command: String(workflow.command).trim().replace(/^\/+/, ''),
+            builtin: false
+          }
+        ]
+      });
+      broadcastToAll('pilot:settings-updated', nextSettings);
+      return { ok: true, settings: nextSettings, command: workflow.command };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  });
+
   ipcMain.handle('pilot:delete-local-plugin', (_e, id: string) => {
     pluginManager.deleteLocalPlugin(id);
     broadcastPluginState();

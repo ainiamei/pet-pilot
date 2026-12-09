@@ -228,8 +228,9 @@ export interface ChatMessage {
 export interface ChatQuickAction {
   id: string;
   label: string;
-  kind: 'contact_disambiguate' | 'prompt' | 'install_canonical';
+  kind: 'contact_disambiguate' | 'prompt' | 'install_canonical' | 'save_workflow';
   prompt?: string;
+  workflowDraft?: CustomSlashWorkflow;
   contactChoice?: {
     app: 'wechat' | 'wecom' | 'lark' | 'dingtalk';
     alias: string;
