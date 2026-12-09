@@ -23,9 +23,9 @@ import { BUILTIN_APP_SKILLS } from './agent/appSkills';
 import { listAllSlashWorkflows } from '../shared/universalWorkflows';
 import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
-import { addEntityAlias, loadEntityGraph, removeEntityEdge, removeEntityNode, saveEntityGraph } from './memory/entityGraph';
-import { buildInlineArtifactPreview } from './store/artifactPreview';
-import { clearTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from './store/telemetryStore';
+import { registerBrowserIpc } from './ipc/browserIpc';
+import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
+import { registerPluginsIpc } from './ipc/pluginsIpc';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, morningBriefActions, PersonalAgendaConnector } from './connectors/personalAgenda';
 import { MailConnector, normalizeMailSettings } from './connectors/mailConnector';
 import { normalizeResearchQueries, planDeepResearch } from './research/deepResearch';
@@ -65,7 +65,6 @@ import { parsePetMotion } from '../shared/petMotion';
 import { PET_ACTIONS, choosePetActions, parsePetActions } from '../shared/petActions';
 import type { CustomPetProgress } from '../shared/types';
 import { SemanticBrowserEngine } from './drivers/browserEngine';
-import { detectInstalledChromiumBrowsers, launchPersistentWorkBrowser } from './drivers/browserLoginBridge';
 import { DemoRecorder } from './drivers/demoRecorder';
 import { OSDriver } from './drivers/osDriver';
 import { checkWorkspaceAccess } from './drivers/workspaceAccess';
@@ -1591,44 +1590,9 @@ function registerIPC(): void {
     return true;
   });
   ipcMain.handle('pilot:check-workspace-access', () => checkWorkspaceAccess(store.getSettings().workspaceDir));
-  ipcMain.handle('pilot:open-controlled-browser', () => {
-    browserEngine.showInteractiveWindow(workbenchWindow);
-    return true;
-  });
-
-  ipcMain.handle('pilot:controlled-browser-action', async (_e, command: ControlledBrowserCommand) => {
-    try {
-      await browserEngine.control(command, workbenchWindow);
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: (error as Error).message };
-    }
-  });
-
-  ipcMain.handle('pilot:browser-external-status', async () => {
-    const found = await browserEngine.listExternalTabs().catch(() => null);
-    return {
-      attached: browserEngine.isUsingExternalCdp(),
-      attachedUrl: browserEngine.isUsingExternalCdp() ? browserEngine.getActiveTaskUrl() : '',
-      endpoint: found?.endpoint || '',
-      tabs: found?.tabs || [],
-      installedBrowsers: detectInstalledChromiumBrowsers()
-    };
-  });
-
-  ipcMain.handle('pilot:browser-launch-work-chrome', async (_e, opts?: { browserId?: any; startUrl?: string }) => {
-    const launched = await launchPersistentWorkBrowser(opts);
-    const found = launched.ok ? await browserEngine.listExternalTabs().catch(() => null) : null;
-    return { ...launched, tabs: found?.tabs || [] };
-  });
-
-  ipcMain.handle('pilot:browser-attach-external-tab', async (_e, tabIdOrQuery: string) => {
-    return await browserEngine.connectExternalBrowser(tabIdOrQuery);
-  });
-
-  ipcMain.handle('pilot:browser-detach-external', () => {
-    browserEngine.disconnectExternalBrowser();
-    return { ok: true };
+  registerBrowserIpc({
+    browserEngine,
+    getWorkbenchWindow: () => workbenchWindow
   });
 
   ipcMain.handle('pilot:offline-model-status', (_e, config) => ({
@@ -2044,174 +2008,18 @@ function registerIPC(): void {
     return { settings: updated, pluginState: getPluginState() };
   });
 
-  ipcMain.handle('pilot:import-mcp-json', async (_e, rawJson: string) => {
-    try {
-      const imported = parseMcpServersJson(rawJson);
-      const existing = [...(store.getSettings().mcpServers || [])];
-      for (const item of imported) {
-        const idx = existing.findIndex((e) => e.name.toLowerCase() === item.name.toLowerCase());
-        if (idx >= 0) {
-          existing[idx] = { ...item, id: existing[idx].id };
-        } else {
-          existing.push(item);
-        }
-      }
-      const updated = store.updateSettings({ mcpServers: existing });
-      broadcastToAll('pilot:settings-updated', updated);
-      await pluginManager.syncMcpServers(updated.mcpServers || []);
-      broadcastPluginState();
-      return {
-        ok: true,
-        importedCount: imported.length,
-        settings: updated,
-        pluginState: getPluginState()
-      };
-    } catch (err: any) {
-      return { ok: false, error: err?.message || String(err) };
-    }
+  registerPluginsIpc({
+    store,
+    pluginManager,
+    parseMcpServersJson,
+    getPluginState,
+    broadcastPluginState,
+    broadcastSettings: (updated) => broadcastToAll('pilot:settings-updated', updated)
   });
 
-  ipcMain.handle('pilot:reload-local-plugins', () => {
-    pluginManager.reloadLocalPlugins();
-    broadcastPluginState();
-    return getPluginState();
-  });
-
-  ipcMain.handle('pilot:toggle-local-plugin', (_e, data: { id: string; enabled: boolean }) => {
-    pluginManager.toggleLocalPlugin(data.id, data.enabled);
-    broadcastPluginState();
-    return getPluginState();
-  });
-
-  ipcMain.handle('pilot:create-local-plugin', (_e, params: any) => {
-    pluginManager.createLocalScriptPlugin(params);
-    broadcastPluginState();
-    return getPluginState();
-  });
-
-  ipcMain.handle('pilot:generate-api-plugin', (_e, params: any) => {
-    try {
-      const { created } = pluginManager.createApiPluginFromCurl(params);
-      broadcastPluginState();
-      return { ok: true, created, pluginState: getPluginState() };
-    } catch (err: any) {
-      return { ok: false, error: err?.message || String(err) };
-    }
-  });
-
-  ipcMain.handle('pilot:save-distilled-workflow', (_e, workflow: any) => {
-    try {
-      if (!workflow?.command || !workflow?.promptTemplate) {
-        return { ok: false, error: '工作流模板不完整。' };
-      }
-      const cur = store.getSettings().slashWorkflows || [];
-      const cmdKey = String(workflow.command).trim().replace(/^\/+/, '').toLowerCase();
-      const filtered = cur.filter((w) => String(w.command).trim().replace(/^\/+/, '').toLowerCase() !== cmdKey);
-      const nextSettings = store.updateSettings({
-        slashWorkflows: [
-          ...filtered,
-          {
-            ...workflow,
-            command: String(workflow.command).trim().replace(/^\/+/, ''),
-            builtin: false
-          }
-        ]
-      });
-      broadcastToAll('pilot:settings-updated', nextSettings);
-      return { ok: true, settings: nextSettings, command: workflow.command };
-    } catch (err: any) {
-      return { ok: false, error: err?.message || String(err) };
-    }
-  });
-
-  // Deep Opt #4: Entity Graph Visual CRUD & Safe Inline SVG/CSV Artifact Preview
-  const getEntityGraphFile = () => path.join(path.dirname(store.getWorkflowFile()), 'entity-graph.json');
-  ipcMain.handle('pilot:entity-graph-get', () => loadEntityGraph(getEntityGraphFile()));
-  ipcMain.handle('pilot:entity-graph-delete-node', (_e, nodeId: string) => {
-    const file = getEntityGraphFile();
-    const graph = loadEntityGraph(file);
-    removeEntityNode(graph, nodeId);
-    saveEntityGraph(file, graph);
-    return graph;
-  });
-  ipcMain.handle('pilot:entity-graph-delete-edge', (_e, params: { fromId: string; toId: string; relation?: any }) => {
-    const file = getEntityGraphFile();
-    const graph = loadEntityGraph(file);
-    removeEntityEdge(graph, params.fromId, params.toId, params.relation);
-    saveEntityGraph(file, graph);
-    return graph;
-  });
-  ipcMain.handle('pilot:entity-graph-add-alias', (_e, params: { nodeId: string; alias: string }) => {
-    const file = getEntityGraphFile();
-    const graph = loadEntityGraph(file);
-    addEntityAlias(graph, params.nodeId, params.alias);
-    saveEntityGraph(file, graph);
-    return graph;
-  });
-  ipcMain.handle('pilot:preview-artifact-inline', (_e, params: { sessionId: string; file: string }) => {
-    const sess = store.getSession(params.sessionId);
-    if (!sess || !params.file) return null;
-    const resolved = path.isAbsolute(params.file)
-      ? params.file
-      : path.resolve(sess.currentCwd || sess.workspaceDir, params.file);
-    return buildInlineArtifactPreview(resolved);
-  });
-
-  // Deep Opt #5: Local Privacy Telemetry & Diagnostics Dashboard
-  const getTelemetryFile = () => path.join(path.dirname(store.getWorkflowFile()), 'telemetry.jsonl');
-  ipcMain.handle('pilot:telemetry-summary', () => summarizeTelemetry(loadTurnTelemetry(getTelemetryFile())));
-  ipcMain.handle('pilot:telemetry-clear', () => {
-    clearTurnTelemetry(getTelemetryFile());
-    return summarizeTelemetry([]);
-  });
-
-  ipcMain.handle('pilot:delete-local-plugin', (_e, id: string) => {
-    pluginManager.deleteLocalPlugin(id);
-    broadcastPluginState();
-    return getPluginState();
-  });
-
-  ipcMain.handle('pilot:open-plugins-folder', () => {
-    pluginManager.openPluginsFolder();
-    return true;
-  });
-
-  // Local RAG Knowledge Base IPC
-  ipcMain.handle('pilot:kb-pick-source', async (_e, kind: 'folder' | 'file') => {
-    const res = await dialog.showOpenDialog({
-      properties: kind === 'folder' ? ['openDirectory'] : ['openFile', 'multiSelections'],
-      title: kind === 'folder' ? '选择挂载至本地知识库的文件夹' : '选择挂载至本地知识库的文档'
-    });
-    if (res.canceled || res.filePaths.length === 0) return knowledgeBase.getStatus();
-    let st = knowledgeBase.getStatus();
-    for (const p of res.filePaths) {
-      st = await knowledgeBase.addAndIndexSource(p, store.getSettings().ai);
-    }
-    return st;
-  });
-
-  ipcMain.handle('pilot:kb-add-path', async (_e, targetPath: string) => {
-    return await knowledgeBase.addAndIndexSource(targetPath, store.getSettings().ai);
-  });
-
-  ipcMain.handle('pilot:kb-preset-folders', () => listPersonalPresetFolders());
-
-  ipcMain.handle('pilot:kb-remove-source', (_e, sourceId: string) => {
-    return knowledgeBase.removeSource(sourceId);
-  });
-
-  ipcMain.handle('pilot:kb-open-source', async (_e, chunkId: unknown) => {
-    const source = typeof chunkId === 'string' ? knowledgeBase.resolveSource(chunkId) : undefined;
-    if (!source) return '来源文件已移动、移除或不可读取。';
-    if (/\.(?:ps1|sh|js|ts|py|bat|cmd)$/i.test(source)) {
-      shell.showItemInFolder(source);
-      return '';
-    }
-    return shell.openPath(source);
-  });
-
-  ipcMain.handle('pilot:kb-search', async (_e, query: string) => {
-    return await knowledgeBase.search(query, 6, store.getSettings().ai);
+  registerKnowledgeAndTelemetryIpc({
+    store,
+    knowledgeBase
   });
 
   ipcMain.handle('pilot:canvas-get', () => canvasStore.get());

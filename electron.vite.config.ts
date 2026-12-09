@@ -32,6 +32,20 @@ export default defineConfig({
           workbench: resolve(__dirname, 'src/renderer/workbench/index.html'),
           pet: resolve(__dirname, 'src/renderer/pet/index.html'),
           spotlight: resolve(__dirname, 'src/renderer/spotlight/index.html')
+        },
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules/react') || id.includes('node_modules/scheduler')) {
+              return 'vendor-react';
+            }
+            if (id.includes('node_modules/onnxruntime-web')) {
+              return 'vendor-onnx';
+            }
+            if (id.includes('node_modules/marked')) {
+              return 'vendor-markdown';
+            }
+            return undefined;
+          }
         }
       }
     }
