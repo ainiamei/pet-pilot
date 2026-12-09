@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { buildMacSeatbeltProfile, redactSecrets } from '../../security/securityGuard';
 
 export interface CodeInterpreterArgs {
   language: 'python' | 'node';
@@ -9,6 +10,7 @@ export interface CodeInterpreterArgs {
   workingDir?: string;
   inputs?: Record<string, unknown>;
   timeoutMs?: number;
+  allowNetwork?: boolean;
   purpose?: string;
 }
 
@@ -125,6 +127,22 @@ export async function executeCodeInterpreter(
     cmdArgs = [scriptPath];
   }
 
+  // Enforce OS kernel-level filesystem & network sandbox on macOS via Seatbelt (sandbox-exec)
+  let kernelSandboxed = false;
+  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/sandbox-exec')) {
+    const profilePath = path.join(sandboxDir, 'seatbelt.sb');
+    const realRunCwd = fs.existsSync(runCwd) ? fs.realpathSync(runCwd) : runCwd;
+    const realSandboxDir = fs.realpathSync(sandboxDir);
+    const profile = buildMacSeatbeltProfile({
+      writeDirs: [runCwd, realRunCwd, sandboxDir, realSandboxDir],
+      allowNetwork: args.allowNetwork === true
+    });
+    fs.writeFileSync(profilePath, profile, 'utf-8');
+    cmdArgs = ['-f', profilePath, cmd, ...cmdArgs];
+    cmd = '/usr/bin/sandbox-exec';
+    kernelSandboxed = true;
+  }
+
   return await new Promise<CodeInterpreterResult>((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -160,16 +178,16 @@ export async function executeCodeInterpreter(
 
       const durationMs = Date.now() - startedAt;
       const ok = !timedOut && exitCode === 0;
-      const trimmedOut = stdout.trim().slice(0, 10000);
-      const trimmedErr = stderr.trim().slice(0, 4000);
+      const trimmedOut = redactSecrets(stdout.trim()).slice(0, 10000);
+      const trimmedErr = redactSecrets(stderr.trim()).slice(0, 4000);
       const parts: string[] = [];
       if (ok) {
-        parts.push(`✅ 代码沙箱执行成功（${language}，耗时 ${durationMs}ms，目录：${runCwd}）`);
+        parts.push(`✅ 代码沙箱执行成功（${language}${kernelSandboxed ? ' · macOS 内核沙箱' : ''}，耗时 ${durationMs}ms，目录：${runCwd}）`);
       } else {
         parts.push(
           timedOut
             ? `⏱️ 代码沙箱执行超时（超过 ${Math.round(timeoutMs / 1000)}s 已终止）`
-            : `❌ 代码沙箱执行失败（${language}，退出码 ${exitCode ?? 'unknown'}）`
+            : `❌ 代码沙箱执行失败（${language}${kernelSandboxed ? ' · macOS 内核沙箱' : ''}，退出码 ${exitCode ?? 'unknown'}）`
         );
       }
       if (trimmedOut) parts.push(`【标准输出】\n${trimmedOut}`);

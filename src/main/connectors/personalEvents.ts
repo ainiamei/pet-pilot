@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { PersonalAgenda, PersonalEventRule } from '../../shared/types';
+import { assertSafeOutboundUrl } from '../security/securityGuard';
 
 interface Item { id: string; version: string; context: string; sourceFile?: string; }
 type Snapshot = { config: string; items: Record<string, string> };
@@ -27,17 +28,13 @@ export function mailboxItems(input: unknown, details: boolean): Item[] {
 
 export async function readWebpageWatchItem(
   rule: PersonalEventRule,
-  fetcher: typeof fetch = fetch
+  fetcher: typeof fetch = fetch,
+  opts?: { allowLoopback?: boolean }
 ): Promise<Item[]> {
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(rule.target);
-  } catch {
-    throw new Error(`监控地址不合法：${rule.target}`);
-  }
-  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-    throw new Error('网页/API 监控仅支持 http:// 或 https:// 协议。');
-  }
+  const parsedUrl = await assertSafeOutboundUrl(rule.target, {
+    allowLoopback: opts?.allowLoopback ?? /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(rule.target),
+    allowPrivateLan: false
+  });
   let filter: { keyword?: string; regex?: string } = {};
   if (rule.argumentsJson) {
     try {

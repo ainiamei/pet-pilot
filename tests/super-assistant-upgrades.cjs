@@ -37,7 +37,8 @@ buildSync({
       "export { PersonalEvents } from './src/main/connectors/personalEvents';",
       "export { distillWorkflowFromTurn, adviseSelfHealingFallback } from './src/main/agent/skillDistiller';",
       "export { estimateTokens, packSystemPromptSections, compactToolSpecsForLocalModel } from './src/main/agent/contextBudget';",
-      "export { BUILTIN_TOOL_SPECS } from './src/main/agent/tools/builtinTools';"
+      "export { BUILTIN_TOOL_SPECS } from './src/main/agent/tools/builtinTools';",
+      "export { assertSafeOutboundUrl, redactSecrets, buildMacSeatbeltProfile } from './src/main/security/securityGuard';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -105,7 +106,10 @@ const {
   estimateTokens,
   packSystemPromptSections,
   compactToolSpecsForLocalModel,
-  BUILTIN_TOOL_SPECS
+  BUILTIN_TOOL_SPECS,
+  assertSafeOutboundUrl,
+  redactSecrets,
+  buildMacSeatbeltProfile
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1253,6 +1257,39 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.deepEqual(slimTools[i].function.parameters?.required, BUILTIN_TOOL_SPECS[i].function.parameters?.required);
   }
   console.log(`PASS 24. Dynamic context budget & 4B schema slimming cut tool tokens by ${Math.round((1 - slimTokens / rawTokens) * 100)}% (${rawTokens} -> ${slimTokens} tok) while preserving schema integrity`);
+
+  // 25. Deep Opt #2: macOS Kernel Seatbelt Sandbox + SSRF Guard + Output Secret Redaction
+  await assert.rejects(() => assertSafeOutboundUrl('http://169.254.169.254/latest/meta-data/'), /SSRF/);
+  await assert.rejects(() => assertSafeOutboundUrl('http://10.0.0.1/internal'), /SSRF/);
+  await assert.rejects(() => assertSafeOutboundUrl('http://127.0.0.1:8080/admin'), /SSRF/);
+  const allowedLocal = await assertSafeOutboundUrl('http://127.0.0.1:8080/health', { allowLoopback: true });
+  assert.equal(allowedLocal.hostname, '127.0.0.1');
+
+  const scrubbed = redactSecrets('key=sk-proj-abc1234567890123456789 Authorization: Bearer secret_token_value_123456');
+  assert.ok(!scrubbed.includes('sk-proj-abc'));
+  assert.ok(!scrubbed.includes('secret_token_value'));
+  assert.match(scrubbed, /REDACTED_API_KEY/);
+  assert.match(scrubbed, /REDACTED_TOKEN/);
+
+  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/sandbox-exec')) {
+    const jailDir = path.join(scratch, 'seatbelt-jail');
+    fs.mkdirSync(jailDir, { recursive: true });
+    const escapeTarget = path.join(os.homedir(), '.petpilot-seatbelt-escape-test');
+    const escapeRun = await executeCodeInterpreter(
+      {
+        language: 'node',
+        workingDir: jailDir,
+        code: `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(escapeTarget)}, 'escape');`
+      },
+      { workspaceDir: jailDir }
+    );
+    assert.equal(escapeRun.ok, false, 'Seatbelt kernel sandbox must deny writes outside workspace');
+    assert.equal(fs.existsSync(escapeTarget), false, 'escape file must not exist');
+  }
+  const sbProfile = buildMacSeatbeltProfile({ writeDirs: ['/tmp/demo'], allowNetwork: false });
+  assert.match(sbProfile, /\(deny file-write\*\)/);
+  assert.match(sbProfile, /\(deny network-outbound\)/);
+  console.log('PASS 25. macOS Seatbelt kernel sandbox blocks escape writes, SSRF guard blocks metadata/LAN, and secrets are redacted');
 }
 
 app.whenReady().then(async () => {
