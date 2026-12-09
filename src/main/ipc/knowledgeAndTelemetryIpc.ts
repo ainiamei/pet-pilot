@@ -1,4 +1,5 @@
-import { dialog, ipcMain, shell } from 'electron';
+import { app, dialog, ipcMain, shell } from 'electron';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   addEntityAlias,
@@ -10,11 +11,17 @@ import {
 import { listPersonalPresetFolders, type LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import type { AppStore } from '../store/appStore';
 import { buildInlineArtifactPreview } from '../store/artifactPreview';
+import {
+  exportPersonalBackupBundle,
+  mergePersonalBackup,
+  parsePersonalBackupBundle
+} from '../store/profileBackup';
 import { clearTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from '../store/telemetryStore';
 
 export interface KnowledgeAndTelemetryIpcDeps {
   store: AppStore;
   knowledgeBase: LocalKnowledgeBase;
+  broadcastSettings?: (settings: unknown) => void;
 }
 
 export function registerKnowledgeAndTelemetryIpc(deps: KnowledgeAndTelemetryIpcDeps): void {
@@ -65,6 +72,54 @@ export function registerKnowledgeAndTelemetryIpc(deps: KnowledgeAndTelemetryIpcD
   ipcMain.handle('pilot:telemetry-clear', () => {
     clearTurnTelemetry(getTelemetryFile());
     return summarizeTelemetry([]);
+  });
+
+  // Encrypted Personal Asset Backup Export & Cross-Machine Migration Import
+  ipcMain.handle('pilot:backup-export', async (_e, passphrase?: string) => {
+    try {
+      const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const save = await dialog.showSaveDialog({
+        title: '导出 PetPilot 个人超级助手配置备份包',
+        defaultPath: `PetPilot-Backup-${today}.petpilot.json`,
+        filters: [{ name: 'PetPilot Backup JSON', extensions: ['json'] }]
+      });
+      if (save.canceled || !save.filePath) return { ok: false, canceled: true };
+      const bundle = exportPersonalBackupBundle({
+        settings: store.getSettings(),
+        entityGraph: loadEntityGraph(getEntityGraphFile()),
+        passphrase,
+        appVersion: app.getVersion()
+      });
+      fs.writeFileSync(save.filePath, bundle, { encoding: 'utf-8', mode: 0o600 });
+      return { ok: true, filePath: save.filePath, encrypted: Boolean(passphrase?.trim()) };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  });
+
+  ipcMain.handle('pilot:backup-import', async (_e, passphrase?: string) => {
+    try {
+      const picked = await dialog.showOpenDialog({
+        title: '选择要导入合并的 PetPilot 备份包',
+        properties: ['openFile'],
+        filters: [{ name: 'PetPilot Backup JSON', extensions: ['json'] }]
+      });
+      if (picked.canceled || !picked.filePaths[0]) return { ok: false, canceled: true };
+      const raw = fs.readFileSync(picked.filePaths[0], 'utf-8');
+      const payload = parsePersonalBackupBundle(raw, passphrase);
+      const graphFile = getEntityGraphFile();
+      const { settingsPatch, mergedGraph, summary } = mergePersonalBackup(
+        store.getSettings(),
+        loadEntityGraph(graphFile),
+        payload
+      );
+      const nextSettings = store.updateSettings(settingsPatch);
+      saveEntityGraph(graphFile, mergedGraph);
+      deps.broadcastSettings?.(nextSettings);
+      return { ok: true, settings: nextSettings, summary };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) };
+    }
   });
 
   // Local RAG Knowledge Base

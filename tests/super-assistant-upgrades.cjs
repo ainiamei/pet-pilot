@@ -43,7 +43,8 @@ buildSync({
       "export { addEntityAlias, removeEntityEdge, removeEntityNode } from './src/main/memory/entityGraph';",
       "export { buildInlineArtifactPreview } from './src/main/store/artifactPreview';",
       "export { appendTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from './src/main/store/telemetryStore';",
-      "export { buildLocalTextServerArgs, getBundledTextRuntimeState } from './src/main/models/offlineModels';"
+      "export { buildLocalTextServerArgs, getBundledTextRuntimeState } from './src/main/models/offlineModels';",
+      "export { exportPersonalBackupBundle, parsePersonalBackupBundle, mergePersonalBackup } from './src/main/store/profileBackup';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -125,7 +126,10 @@ const {
   loadTurnTelemetry,
   summarizeTelemetry,
   buildLocalTextServerArgs,
-  getBundledTextRuntimeState
+  getBundledTextRuntimeState,
+  exportPersonalBackupBundle,
+  parsePersonalBackupBundle,
+  mergePersonalBackup
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1441,6 +1445,45 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.ok(cpuArgs.includes('--no-warmup'));
   assert.equal(getBundledTextRuntimeState().idleUnloadMinutes, 12);
   console.log('PASS 29. Local Qwen3.5-4B llama-server enables Flash-Attn + KV-Cache reuse + silent prewarm + 12-min idle unload');
+
+  // 30. Ultimate Polish #3: AES-256-GCM Encrypted Personal Asset Backup & Smart Cross-Machine Merge
+  const srcSettings = {
+    workspaceDir: scratch,
+    ai: { provider: 'openai', baseUrl: 'https://api.example.com', apiKey: 'sk-super-secret-must-not-leak', mainModel: 'qwen-plus', coderModel: '', visionModel: '', systemPrompt: '' },
+    pet: { currentCharacter: 'cat', behaviorMode: 'roam', petScale: 1, ghostMode: false, bubblesEnabled: true, keySyncEnabled: true, customCharacters: [] },
+    mcpServers: [{ id: 'm1', name: 'DemoMCP', transport: 'stdio', command: 'npx', args: [], env: { TOKEN: 'secret_mcp_token' }, enabled: true }],
+    profileCards: [{ id: 'pc1', label: '公司开票抬头', category: 'invoice', value: '星辰科技 91310000MA1X', updatedAt: Date.now() }],
+    slashWorkflows: [{ id: 'wf1', command: '周报', title: '团队周报', description: '生成周报', promptTemplate: '周报：{{args}}' }],
+    memories: [{ id: 'mem1', category: 'preference', content: '周报存桌面', updatedAt: Date.now() }],
+    customSkills: []
+  };
+  const srcGraph = createEmptyEntityGraph();
+  learnEntitiesFromTurn(srcGraph, {
+    prompt: '给张明远发报价单',
+    toolCalls: [{ name: 'im_messenger', status: 'done', args: { app: 'wechat', action: 'send_file', target: '张明远', filePath: '/tmp/报价.pdf' } }]
+  });
+
+  const encryptedJson = exportPersonalBackupBundle({
+    settings: srcSettings,
+    entityGraph: srcGraph,
+    passphrase: 'MyStrongPassword!2026'
+  });
+  assert.ok(!encryptedJson.includes('sk-super-secret-must-not-leak'));
+  assert.ok(!encryptedJson.includes('secret_mcp_token'));
+  assert.ok(!encryptedJson.includes('星辰科技'), 'encrypted payload must not contain plaintext card');
+  assert.throws(() => parsePersonalBackupBundle(encryptedJson, 'WrongPassword'), /解密失败/);
+
+  const decrypted = parsePersonalBackupBundle(encryptedJson, 'MyStrongPassword!2026');
+  assert.equal(decrypted.profileCards.length, 1);
+  assert.equal(decrypted.slashWorkflows[0].command, '周报');
+
+  const dstSettings = { ...srcSettings, profileCards: [], slashWorkflows: [], memories: [] };
+  const merged = mergePersonalBackup(dstSettings, createEmptyEntityGraph(), decrypted);
+  assert.equal(merged.summary.profileCards, 1);
+  assert.equal(merged.summary.slashWorkflows, 1);
+  assert.equal(merged.summary.memories, 1);
+  assert.ok(merged.summary.entityNodes >= 2);
+  console.log('PASS 30. AES-256-GCM encrypted personal backup protects secrets, rejects wrong password, and merges cleanly across machines');
 }
 
 app.whenReady().then(async () => {

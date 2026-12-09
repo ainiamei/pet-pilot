@@ -23,6 +23,8 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
   const [visionDownloading, setVisionDownloading] = useState(false);
   const [visionProgress, setVisionProgress] = useState('');
   const [telemetry, setTelemetry] = useState<any>(null);
+  const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
   const localTextModelPath = settings?.ai.localTextModelPath;
   const localImageModelPath = settings?.ai.localImageModelPath;
   useEffect(() => {
@@ -499,6 +501,65 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
             )}
           </div>
         )}
+      </section>
+      <section className="panel-card" id="settings-backup">
+        <h2>📦 个人资产加密备份与跨机迁移</h2>
+        <p className="settings-hint">
+          一键打包你的常用资料卡、自定义 <code>/工作流</code>、实体记忆图谱、长期偏好与录屏技能（自动剔除 API Key 等敏感凭证；填入口令即可启用 AES-256-GCM 端到端加密），换机或双机 30 秒同步全部“手艺与记忆”。
+        </p>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <input
+            type="password"
+            style={{ maxWidth: 260 }}
+            placeholder="可选：加密/解密口令（留空则明文导出）"
+            value={backupPassphrase}
+            onChange={(e) => setBackupPassphrase(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={backupBusy}
+            onClick={async () => {
+              setBackupBusy(true);
+              try {
+                const res = await window.pilotAPI?.exportPersonalBackup?.(backupPassphrase);
+                if (res?.ok) {
+                  flashBanner(`✅ 已${res.encrypted ? '加密' : ''}导出个人资产备份包至 ${res.filePath}`);
+                } else if (!res?.canceled) {
+                  flashBanner(`⚠️ 导出失败：${res?.error || '未知错误'}`);
+                }
+              } finally {
+                setBackupBusy(false);
+              }
+            }}
+          >
+            📤 一键导出备份包
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={backupBusy}
+            onClick={async () => {
+              setBackupBusy(true);
+              try {
+                const res = await window.pilotAPI?.importPersonalBackup?.(backupPassphrase);
+                if (res?.ok) {
+                  if (res.settings) setSettings(res.settings);
+                  const s = res.summary || {};
+                  flashBanner(
+                    `✅ 已智能合并备份：资料卡 +${s.profileCards || 0}、/工作流 +${s.slashWorkflows || 0}、记忆 +${s.memories || 0}、技能 +${s.customSkills || 0}、图谱节点 +${s.entityNodes || 0}`
+                  );
+                } else if (!res?.canceled) {
+                  flashBanner(`⚠️ 导入失败：${res?.error || '口令错误或文件损坏'}`);
+                }
+              } finally {
+                setBackupBusy(false);
+              }
+            }}
+          >
+            📥 导入并智能合并
+          </button>
+        </div>
       </section>
       <section className="panel-card" id="settings-app">
         <h2>应用与更新</h2>

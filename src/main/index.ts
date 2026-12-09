@@ -2020,7 +2020,8 @@ function registerIPC(): void {
 
   registerKnowledgeAndTelemetryIpc({
     store,
-    knowledgeBase
+    knowledgeBase,
+    broadcastSettings: (updated) => broadcastToAll('pilot:settings-updated', updated)
   });
 
   ipcMain.handle('pilot:canvas-get', () => canvasStore.get());

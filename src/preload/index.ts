@@ -115,6 +115,8 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:preview-artifact-inline', params),
   getTelemetrySummary: () => ipcRenderer.invoke('pilot:telemetry-summary'),
   clearTelemetry: () => ipcRenderer.invoke('pilot:telemetry-clear'),
+  exportPersonalBackup: (passphrase?: string) => ipcRenderer.invoke('pilot:backup-export', passphrase),
+  importPersonalBackup: (passphrase?: string) => ipcRenderer.invoke('pilot:backup-import', passphrase),
   deleteLocalPlugin: (id: string) => ipcRenderer.invoke('pilot:delete-local-plugin', id),
   openPluginsFolder: () => ipcRenderer.invoke('pilot:open-plugins-folder'),
 

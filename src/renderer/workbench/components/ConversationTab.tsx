@@ -420,9 +420,12 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             <h2>今天想处理什么？</h2>
             <div className="starter-grid">
               {([
-                ['tasks', '解释一个概念', '用一个简单例子解释什么是复利。'],
-                ['globe', '搜索并整理资料', '/search 今天值得关注的科技新闻'],
-                ['folder', '梳理工作目录', '列出当前工作目录的主要文件夹并概括各自用途。']
+                ['tasks', '👁️ 看我当前屏幕直接干活', '帮我看看我当前屏幕上的内容，'],
+                ['folder', '🧾 /发票汇总 批量入账', '/发票汇总 ~/Downloads'],
+                ['globe', '🗂️ /文件归类 一键整理', '/文件归类 ~/Downloads'],
+                ['compose', '📝 /日报 一键总结产出', '/日报 '],
+                ['tasks', '💻 写脚本算数据画图', '请用脚本把销售额 [120, 180, 260] 算下总和并画一张 SVG 柱状图'],
+                ['globe', '🔍 联网搜索并整理', '/search 今天值得关注的 AI 与科技新闻']
               ] as const).map(([icon, label, hint]) => (
                 <button key={label} type="button" className="starter-card" onClick={() => {
                   updateDraft({ prompt: hint });
@@ -433,6 +436,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 </button>
               ))}
             </div>
+            <p className="settings-hint" style={{ marginTop: 12, textAlign: 'center', fontSize: 12 }}>
+              💡 随时按 <code>Option+Space</code> 呼出全局悬浮指令条 · 在「个人中枢」存入开票抬头/地址资料卡即可自动填表 · 输入 <code>/</code> 呼出全部工作流
+            </p>
           </div>
         )}
         {currentSession?.messages.map((msg, index, history) => (
