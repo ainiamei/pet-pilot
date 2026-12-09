@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { AppSettings, ClipboardHistoryItem, CustomSlashWorkflow, ProfileCard } from '../../../shared/types';
 import { listAllSlashWorkflows, normalizeSlashCommand } from '../../../shared/universalWorkflows';
 
@@ -41,7 +41,20 @@ const PersonalHubTab: React.FC<{
     description: '',
     promptTemplate: ''
   });
+  const [entityGraph, setEntityGraph] = useState<{
+    nodes: Array<{ id: string; kind: string; name: string; aliases: string[]; metadata: Record<string, string> }>;
+    edges: Array<{ fromId: string; toId: string; relation: string; note?: string }>;
+  }>({ nodes: [], edges: [] });
+  const [aliasInputs, setAliasInputs] = useState<Record<string, string>>({});
   const allWorkflows = listAllSlashWorkflows(settings.slashWorkflows);
+
+  useEffect(() => {
+    let active = true;
+    window.pilotAPI?.getEntityGraph?.()
+      .then((g: any) => { if (active && g?.nodes) setEntityGraph(g); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
   const visibleMemories = (settings.memories ?? []).filter((memory) => Boolean(memory.supersededBy) === memoryHistory &&
     memory.content.toLowerCase().includes(memoryQuery.trim().toLowerCase()));
 
@@ -647,6 +660,127 @@ const PersonalHubTab: React.FC<{
             </div>
           ))}
         </div>
+      </div>
+
+      <div className="panel-card">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>🕸️ 个人情境实体记忆图谱（人 ↔ 渠道 ↔ 交付文件）</h3>
+            <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 3 }}>
+              助手在完成发送消息、交付文件任务时自动沉淀的关系网。你可以在这里补充称呼别名（如把“张明远”加上别名“张总”），或删除过时的关联。
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={async () => {
+              const g = await window.pilotAPI?.getEntityGraph?.();
+              if (g?.nodes) setEntityGraph(g);
+            }}
+          >
+            🔄 刷新图谱
+          </button>
+        </div>
+        {entityGraph.nodes.length === 0 ? (
+          <div style={{ color: '#64748b', fontSize: 12 }}>
+            暂未积累实体图谱。用灵爪给联系人发消息、发文件或生成报告后，会自动在此呈现关系网。
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 280, overflowY: 'auto' }}>
+            {entityGraph.nodes.slice(0, 20).map((node) => {
+              const relatedEdges = entityGraph.edges.filter((e) => e.fromId === node.id || e.toId === node.id);
+              return (
+                <div
+                  key={node.id}
+                  style={{
+                    background: '#0b1120',
+                    padding: '9px 12px',
+                    borderRadius: 8,
+                    border: '1px solid rgba(148,163,184,0.16)'
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ fontSize: 12.5 }}>
+                      <span>{node.kind === 'person' ? '👤' : '📄'} <strong>{node.name}</strong></span>
+                      {node.metadata?.channel && (
+                        <span className="tier-tag" style={{ marginLeft: 8 }}>{node.metadata.channel}</span>
+                      )}
+                      {node.aliases.length > 0 && (
+                        <span style={{ marginLeft: 8, fontSize: 11.5, color: '#38bdf8' }}>
+                          别名：{node.aliases.join(' / ')}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      style={{ color: '#fda4af' }}
+                      onClick={async () => {
+                        const next = await window.pilotAPI?.deleteEntityGraphNode?.(node.id);
+                        if (next?.nodes) setEntityGraph(next);
+                      }}
+                    >
+                      删除节点
+                    </button>
+                  </div>
+                  {node.metadata?.path && (
+                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>路径：{node.metadata.path}</div>
+                  )}
+                  {relatedEdges.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                      {relatedEdges.slice(0, 5).map((edge, idx) => {
+                        const otherId = edge.fromId === node.id ? edge.toId : edge.fromId;
+                        const other = entityGraph.nodes.find((n) => n.id === otherId);
+                        return (
+                          <span key={idx} className="attach-pill" style={{ fontSize: 11 }}>
+                            {edge.relation === 'sent_file' ? '📤 曾发送' : '📎 关联'} {other?.name || otherId}
+                            <button
+                              type="button"
+                              className="link-btn"
+                              style={{ marginLeft: 6, color: '#fda4af', fontSize: 11 }}
+                              onClick={async () => {
+                                const next = await window.pilotAPI?.deleteEntityGraphEdge?.(edge);
+                                if (next?.nodes) setEntityGraph(next);
+                              }}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {node.kind === 'person' && (
+                    <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                      <input
+                        type="text"
+                        style={{ fontSize: 11.5, padding: '3px 8px', maxWidth: 180 }}
+                        placeholder="添加称呼别名，如 张总"
+                        value={aliasInputs[node.id] || ''}
+                        onChange={(e) => setAliasInputs({ ...aliasInputs, [node.id]: e.target.value })}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ fontSize: 11.5, padding: '3px 10px' }}
+                        onClick={async () => {
+                          const val = (aliasInputs[node.id] || '').trim();
+                          if (!val) return;
+                          const next = await window.pilotAPI?.addEntityGraphAlias?.({ nodeId: node.id, alias: val });
+                          if (next?.nodes) setEntityGraph(next);
+                          setAliasInputs({ ...aliasInputs, [node.id]: '' });
+                          flashBanner(`✅ 已为「${node.name}」添加别名「${val}」`);
+                        }}
+                      >
+                        ＋ 别名
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

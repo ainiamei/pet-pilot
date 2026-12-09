@@ -105,6 +105,14 @@ const pilotAPI = {
   createLocalPlugin: (params: unknown) => ipcRenderer.invoke('pilot:create-local-plugin', params),
   generateApiPlugin: (params: unknown) => ipcRenderer.invoke('pilot:generate-api-plugin', params),
   saveDistilledWorkflow: (workflow: unknown) => ipcRenderer.invoke('pilot:save-distilled-workflow', workflow),
+  getEntityGraph: () => ipcRenderer.invoke('pilot:entity-graph-get'),
+  deleteEntityGraphNode: (nodeId: string) => ipcRenderer.invoke('pilot:entity-graph-delete-node', nodeId),
+  deleteEntityGraphEdge: (params: { fromId: string; toId: string; relation?: string }) =>
+    ipcRenderer.invoke('pilot:entity-graph-delete-edge', params),
+  addEntityGraphAlias: (params: { nodeId: string; alias: string }) =>
+    ipcRenderer.invoke('pilot:entity-graph-add-alias', params),
+  previewArtifactInline: (params: { sessionId: string; file: string }) =>
+    ipcRenderer.invoke('pilot:preview-artifact-inline', params),
   deleteLocalPlugin: (id: string) => ipcRenderer.invoke('pilot:delete-local-plugin', id),
   openPluginsFolder: () => ipcRenderer.invoke('pilot:open-plugins-folder'),
 

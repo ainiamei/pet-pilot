@@ -346,3 +346,35 @@ export function clearEntityGraphCache(filePath?: string): void {
   if (filePath) graphMemoryCache.delete(filePath);
   else graphMemoryCache.clear();
 }
+
+export function addEntityAlias(graph: EntityGraphData, nodeId: string, alias: string): boolean {
+  const clean = String(alias || '').trim();
+  const node = graph.nodes.find((n) => n.id === nodeId);
+  if (!node || !clean || clean === node.name) return false;
+  if (!node.aliases.includes(clean)) {
+    node.aliases = [...node.aliases, clean].slice(0, 12);
+    node.updatedAt = Date.now();
+    return true;
+  }
+  return false;
+}
+
+export function removeEntityNode(graph: EntityGraphData, nodeId: string): boolean {
+  const before = graph.nodes.length;
+  graph.nodes = graph.nodes.filter((n) => n.id !== nodeId);
+  graph.edges = graph.edges.filter((e) => e.fromId !== nodeId && e.toId !== nodeId);
+  return graph.nodes.length !== before;
+}
+
+export function removeEntityEdge(
+  graph: EntityGraphData,
+  fromId: string,
+  toId: string,
+  relation?: EntityRelation
+): boolean {
+  const before = graph.edges.length;
+  graph.edges = graph.edges.filter(
+    (e) => !(e.fromId === fromId && e.toId === toId && (!relation || e.relation === relation))
+  );
+  return graph.edges.length !== before;
+}

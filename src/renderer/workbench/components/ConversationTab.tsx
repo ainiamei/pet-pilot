@@ -23,6 +23,71 @@ function GeneratedImage({ sessionId, file }: { sessionId: string; file: string }
   return src ? <img className="generated-image" src={src} alt="本地生成的图片" loading="lazy" /> : null;
 }
 
+function InlineArtifactPreview({
+  sessionId,
+  file,
+  onSendWeChat
+}: {
+  sessionId: string;
+  file: string;
+  onSendWeChat: (prompt: string) => void;
+}) {
+  const [preview, setPreview] = useState<any>(null);
+  useEffect(() => {
+    let active = true;
+    window.pilotAPI?.previewArtifactInline?.({ sessionId, file })
+      .then((res: any) => { if (active && res) setPreview(res); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [sessionId, file]);
+
+  if (!preview) return null;
+  if (preview.kind === 'svg') {
+    return (
+      <div style={{ marginTop: 8, padding: 10, borderRadius: 10, border: '1px solid var(--line)', background: 'var(--canvas)' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, marginBottom: 6 }}>
+          <span>📊 图表预览：{preview.fileName}</span>
+          <button type="button" className="link-btn" onClick={() => onSendWeChat(`请把文件「${file}」发到微信给`)}>
+            💬 发到微信
+          </button>
+        </div>
+        <img src={preview.dataUrl} alt={preview.fileName} style={{ maxWidth: '100%', maxHeight: 280, borderRadius: 6, background: '#fff' }} />
+      </div>
+    );
+  }
+  if (preview.kind === 'csv') {
+    return (
+      <div style={{ marginTop: 8, padding: 10, borderRadius: 10, border: '1px solid var(--line)', background: 'var(--canvas)', overflowX: 'auto' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, marginBottom: 6 }}>
+          <span>📋 表格预览：{preview.fileName}（共 {preview.totalRows} 行，展示前 {preview.rows.length} 行）</span>
+          <button type="button" className="link-btn" onClick={() => onSendWeChat(`请把表格「${file}」发到微信给`)}>
+            💬 发到微信
+          </button>
+        </div>
+        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5 }}>
+          <thead>
+            <tr>
+              {(preview.headers || []).map((h: string, i: number) => (
+                <th key={i} style={{ textAlign: 'left', padding: '4px 8px', borderBottom: '1px solid var(--line)', color: 'var(--secondary)' }}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {(preview.rows || []).map((row: string[], rIdx: number) => (
+              <tr key={rIdx}>
+                {row.map((cell, cIdx) => (
+                  <td key={cIdx} style={{ padding: '4px 8px', borderBottom: '1px solid rgba(148,163,184,0.12)' }}>{cell}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+  return null;
+}
+
 function ChatPrompt({ content, attachments, sourceContext }: Pick<ChatMessage, 'content' | 'attachments' | 'sourceContext'>) {
   return <div className="msg-user">
     <div>{content}</div>
@@ -434,6 +499,19 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 )}
                 {desktopAvailable && msg.artifacts?.filter((file) => /(?:^|[\\/])PetPilot-[a-f0-9-]{12}\.png$/.test(file))
                   .map((file) => <GeneratedImage key={file} sessionId={currentSession.id} file={file} />)}
+                {desktopAvailable && msg.artifacts?.filter((file) => /\.(?:svg|csv|tsv)$/i.test(file))
+                  .slice(0, 3)
+                  .map((file) => (
+                    <InlineArtifactPreview
+                      key={`preview_${file}`}
+                      sessionId={currentSession.id}
+                      file={file}
+                      onSendWeChat={(hint) => {
+                        updateDraft({ prompt: hint });
+                        composerInput.current?.focus();
+                      }}
+                    />
+                  ))}
                 {desktopAvailable && Boolean(msg.artifacts?.length) && (
                   <div className="chat-artifact-links" aria-label="交付文件">
                     {msg.artifacts?.map((file) => <React.Fragment key={file}><button type="button" className="btn btn-ghost"

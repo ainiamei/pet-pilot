@@ -39,7 +39,9 @@ buildSync({
       "export { estimateTokens, packSystemPromptSections, compactToolSpecsForLocalModel } from './src/main/agent/contextBudget';",
       "export { BUILTIN_TOOL_SPECS } from './src/main/agent/tools/builtinTools';",
       "export { assertSafeOutboundUrl, redactSecrets, buildMacSeatbeltProfile } from './src/main/security/securityGuard';",
-      "export { writeJsonAtomicSync, readJsonWithBackupRecovery } from './src/main/store/atomicPersistence';"
+      "export { writeJsonAtomicSync, readJsonWithBackupRecovery } from './src/main/store/atomicPersistence';",
+      "export { addEntityAlias, removeEntityEdge, removeEntityNode } from './src/main/memory/entityGraph';",
+      "export { buildInlineArtifactPreview } from './src/main/store/artifactPreview';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -112,7 +114,11 @@ const {
   redactSecrets,
   buildMacSeatbeltProfile,
   writeJsonAtomicSync,
-  readJsonWithBackupRecovery
+  readJsonWithBackupRecovery,
+  addEntityAlias,
+  removeEntityEdge,
+  removeEntityNode,
+  buildInlineArtifactPreview
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1327,6 +1333,35 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     kbInc.destroy();
   }
   console.log('PASS 26. Atomic JSON persistence auto-heals from .bak and KB incrementally skips unchanged files');
+
+  // 27. Deep Opt #4: Entity Graph Visual CRUD + Safe Inline SVG/CSV Artifact Previews
+  const g4 = createEmptyEntityGraph();
+  learnEntitiesFromTurn(g4, {
+    prompt: '给李梅发项目合同.pdf',
+    toolCalls: [{ name: 'im_messenger', status: 'done', args: { app: 'wechat', action: 'send_file', target: '李梅', filePath: '/tmp/项目合同.pdf' } }]
+  });
+  const personNode = g4.nodes.find((n) => n.kind === 'person');
+  assert.ok(personNode);
+  assert.equal(addEntityAlias(g4, personNode.id, '李经理'), true);
+  assert.ok(recallEntityGraphContext(g4, '再发给李经理一份').includes('李梅'));
+  assert.equal(removeEntityEdge(g4, personNode.id, g4.edges[0].toId, g4.edges[0].relation), true);
+  assert.equal(removeEntityNode(g4, personNode.id), true);
+  assert.equal(g4.nodes.some((n) => n.id === personNode.id), false);
+
+  const svgFile = path.join(scratch, 'chart.svg');
+  fs.writeFileSync(svgFile, '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>', 'utf-8');
+  const svgPrev = buildInlineArtifactPreview(svgFile);
+  assert.equal(svgPrev?.kind, 'svg');
+  assert.ok(svgPrev?.dataUrl.startsWith('data:image/svg+xml;base64,'));
+
+  const csvFile = path.join(scratch, 'summary.csv');
+  fs.writeFileSync(csvFile, '项目,金额,状态\n打车,68.50,已报销\n餐饮,"150.00",待审批\n', 'utf-8');
+  const csvPrev = buildInlineArtifactPreview(csvFile);
+  assert.equal(csvPrev?.kind, 'csv');
+  assert.deepEqual(csvPrev?.headers, ['项目', '金额', '状态']);
+  assert.equal(csvPrev?.totalRows, 2);
+  assert.equal(csvPrev?.rows[1][1], '150.00');
+  console.log('PASS 27. Entity graph CRUD (alias/delete edge/node) & safe inline SVG/CSV artifact previews work end-to-end');
 }
 
 app.whenReady().then(async () => {

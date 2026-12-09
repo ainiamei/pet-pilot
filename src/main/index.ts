@@ -23,6 +23,8 @@ import { BUILTIN_APP_SKILLS } from './agent/appSkills';
 import { listAllSlashWorkflows } from '../shared/universalWorkflows';
 import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
+import { addEntityAlias, loadEntityGraph, removeEntityEdge, removeEntityNode, saveEntityGraph } from './memory/entityGraph';
+import { buildInlineArtifactPreview } from './store/artifactPreview';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, morningBriefActions, PersonalAgendaConnector } from './connectors/personalAgenda';
 import { MailConnector, normalizeMailSettings } from './connectors/mailConnector';
 import { normalizeResearchQueries, planDeepResearch } from './research/deepResearch';
@@ -2119,6 +2121,39 @@ function registerIPC(): void {
     } catch (err: any) {
       return { ok: false, error: err?.message || String(err) };
     }
+  });
+
+  // Deep Opt #4: Entity Graph Visual CRUD & Safe Inline SVG/CSV Artifact Preview
+  const getEntityGraphFile = () => path.join(path.dirname(store.getWorkflowFile()), 'entity-graph.json');
+  ipcMain.handle('pilot:entity-graph-get', () => loadEntityGraph(getEntityGraphFile()));
+  ipcMain.handle('pilot:entity-graph-delete-node', (_e, nodeId: string) => {
+    const file = getEntityGraphFile();
+    const graph = loadEntityGraph(file);
+    removeEntityNode(graph, nodeId);
+    saveEntityGraph(file, graph);
+    return graph;
+  });
+  ipcMain.handle('pilot:entity-graph-delete-edge', (_e, params: { fromId: string; toId: string; relation?: any }) => {
+    const file = getEntityGraphFile();
+    const graph = loadEntityGraph(file);
+    removeEntityEdge(graph, params.fromId, params.toId, params.relation);
+    saveEntityGraph(file, graph);
+    return graph;
+  });
+  ipcMain.handle('pilot:entity-graph-add-alias', (_e, params: { nodeId: string; alias: string }) => {
+    const file = getEntityGraphFile();
+    const graph = loadEntityGraph(file);
+    addEntityAlias(graph, params.nodeId, params.alias);
+    saveEntityGraph(file, graph);
+    return graph;
+  });
+  ipcMain.handle('pilot:preview-artifact-inline', (_e, params: { sessionId: string; file: string }) => {
+    const sess = store.getSession(params.sessionId);
+    if (!sess || !params.file) return null;
+    const resolved = path.isAbsolute(params.file)
+      ? params.file
+      : path.resolve(sess.currentCwd || sess.workspaceDir, params.file);
+    return buildInlineArtifactPreview(resolved);
   });
 
   ipcMain.handle('pilot:delete-local-plugin', (_e, id: string) => {
