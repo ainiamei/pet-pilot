@@ -22,7 +22,7 @@ buildSync({
       "export { hasCrossAppRelayIntent, pickMatchingFileFromContext, resolveDeicticFilePlaceholder } from './src/main/agent/contextRelay';",
       "export { listRecentDownloads } from './src/main/connectors/ambientContext';",
       "export { LocalKnowledgeBase, listPersonalPresetFolders } from './src/main/rag/localKnowledgeBase';",
-      "export { resolveRemoteFileFetch, formatProactiveDigest, buildDownloadProactiveHint } from './src/main/agent/proactiveCopilot';",
+      "export { resolveRemoteFileFetch, formatProactiveDigest, buildDownloadProactiveHint, findUpcomingMeetingAlerts } from './src/main/agent/proactiveCopilot';",
       "export { DemoRecorder } from './src/main/drivers/demoRecorder';",
       "export { matchRecordedSkillByPrompt } from './src/main/drivers/macroParameters';",
       "export { handleVisualFallback } from './src/main/agent/tools/visualControl';",
@@ -33,7 +33,8 @@ buildSync({
       "export { checkCodeSafety, executeCodeInterpreter } from './src/main/agent/tools/codeInterpreter';",
       "export { captureCrossAppRelayContext } from './src/main/agent/contextRelay';",
       "export { buildPersistentBrowserLaunchArgs, getPersistentWorkBrowserProfileDir } from './src/main/drivers/browserLoginBridge';",
-      "export { createEmptyEntityGraph, learnEntitiesFromTurn, recallEntityGraphContext } from './src/main/memory/entityGraph';"
+      "export { createEmptyEntityGraph, learnEntitiesFromTurn, recallEntityGraphContext } from './src/main/memory/entityGraph';",
+      "export { PersonalEvents } from './src/main/connectors/personalEvents';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -75,6 +76,7 @@ const {
   resolveRemoteFileFetch,
   formatProactiveDigest,
   buildDownloadProactiveHint,
+  findUpcomingMeetingAlerts,
   DemoRecorder,
   matchRecordedSkillByPrompt,
   handleVisualFallback,
@@ -93,7 +95,8 @@ const {
   getPersistentWorkBrowserProfileDir,
   createEmptyEntityGraph,
   learnEntitiesFromTurn,
-  recallEntityGraphContext
+  recallEntityGraphContext,
+  PersonalEvents
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1128,6 +1131,64 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.match(graphPrompt, /\/Users\/demo\/Documents\/2026Q4报价单\.pdf/);
   assert.match(graphPrompt, /wechat/);
   console.log('PASS 21. Living entity graph links people, aliases, IM channels, and delivered files for 1-hop recall');
+
+  // 22. P1-5: Event-Driven Proactive Copilot (Webpage/API change watcher + Pre-meeting 10-min brief alert)
+  let watchPhase = 1;
+  const watchSrv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(watchPhase === 1 ? '<html><body>当前库存：缺货 价格：199</body></html>' : '<html><body>当前库存：现货开抢 价格：149</body></html>');
+  });
+  await new Promise((resolve) => watchSrv.listen(0, '127.0.0.1', resolve));
+  const watchPort = watchSrv.address().port;
+  const triggeredEvents = [];
+  try {
+    const watchRule = {
+      id: 'rule_web_1',
+      source: 'webpage',
+      target: `http://127.0.0.1:${watchPort}/item`,
+      argumentsJson: JSON.stringify({ keyword: '现货' }),
+      name: '商品现货监控',
+      prompt: '检测到现货状态变化，立即通知我',
+      enabled: true,
+      includeDetails: true
+    };
+    const eventsEngine = new PersonalEvents(path.join(scratch, 'events-snap.json'), {
+      rules: () => [watchRule],
+      agenda: async () => ({ errors: [] }),
+      mail: async () => [],
+      enqueue: (rule, key, context) => triggeredEvents.push({ ruleId: rule.id, key, context })
+    });
+    await eventsEngine.scan(); // Baseline scan -> no trigger
+    assert.equal(triggeredEvents.length, 0);
+    watchPhase = 2;
+    await eventsEngine.scan(); // Keyword appears -> fires!
+    assert.equal(triggeredEvents.length, 1);
+    assert.match(triggeredEvents[0].context, /现货/);
+    await eventsEngine.scan(); // Unchanged -> deduplicated, still 1
+    assert.equal(triggeredEvents.length, 1);
+  } finally {
+    watchSrv.close();
+  }
+
+  const nowTs = Date.now();
+  const alertedSet = new Set();
+  const meetingAlerts = findUpcomingMeetingAlerts(
+    {
+      events: [
+        { id: 'ev_soon', title: 'Q4 产品评审会', start: new Date(nowTs + 8 * 60000).toISOString(), end: new Date(nowTs + 38 * 60000).toISOString(), calendar: 'Work' },
+        { id: 'ev_far', title: '晚间复盘', start: new Date(nowTs + 180 * 60000).toISOString(), end: new Date(nowTs + 210 * 60000).toISOString(), calendar: 'Work' }
+      ],
+      errors: []
+    },
+    nowTs,
+    alertedSet
+  );
+  assert.equal(meetingAlerts.length, 1);
+  assert.equal(meetingAlerts[0].title, 'Q4 产品评审会');
+  assert.match(meetingAlerts[0].label, /一键拉会前资料/);
+  const invHint = buildDownloadProactiveHint({ filePath: '/tmp/滴滴发票_2026.png', fileName: '滴滴发票_2026.png', sizeBytes: 12000, modifiedAt: nowTs });
+  assert.ok(invHint && invHint.icon === '🧾');
+  console.log('PASS 22. Event-driven webpage/API watcher triggers on content diff and pre-meeting alert prepares 10-min brief');
 }
 
 app.whenReady().then(async () => {

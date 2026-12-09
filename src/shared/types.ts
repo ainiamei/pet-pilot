@@ -407,7 +407,7 @@ export interface MemoryItem {
 
 export interface PersonalEventRule {
   id: string;
-  source: 'folder' | 'calendar' | 'mail';
+  source: 'folder' | 'calendar' | 'mail' | 'webpage';
   target: string;
   argumentsJson?: string;
   name: string;

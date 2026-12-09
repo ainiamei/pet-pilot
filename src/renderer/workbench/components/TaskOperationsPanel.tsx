@@ -3,7 +3,7 @@ import type { BackgroundTask, PersonalEventRule, PersonalEventSource } from '../
 
 const blankRule: PersonalEventRule = { id: '', name: '', source: 'folder', target: '', prompt: '', enabled: true, includeDetails: false };
 const statuses = { queued: '排队中', running: '执行中', waiting: '待继续', completed: '完成', failed: '失败', cancelled: '已停止' };
-const sources = { folder: '文件更新', calendar: '日历变化', mail: '新邮件' };
+const sources = { folder: '文件更新', calendar: '日历变化', mail: '新邮件', webpage: '网页/API 异动盯盘' };
 
 export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
   rules: PersonalEventRule[];
@@ -64,8 +64,47 @@ export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
       }}>导出匿名回归用例</button>
     </section>
     <section className="panel-card settings-connections">
-      <h3>个人事件规则</h3>
-      <p className="settings-hint">仅检查选中的来源。新事件会创建独立任务。勾选传入详情后，任务可读取事件摘要和变更文件的副本。</p>
+      <h3>个人事件规则（IF-THIS-THEN-AGENT 主动触发器）</h3>
+      <p className="settings-hint">支持监测本地目录新文件、macOS 日历变化、只读邮件及网页/API 价格或状态异动；一旦触发自动创建独立任务并通知你。</p>
+      <div className="connection-actions" style={{ marginBottom: 8 }}>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={() =>
+            setRule({
+              id: '',
+              name: '🌐 网页/API 异动盯盘',
+              source: 'webpage',
+              target: 'https://',
+              argumentsJson: '{"keyword":""}',
+              prompt: '监测到目标网页/接口内容发生变化，请对比变化要点并立即通过通知和简报汇报给我。',
+              enabled: true,
+              includeDetails: true
+            })
+          }
+        >
+          ⚡ 模板：网页/API 异动盯盘
+        </button>
+        {macOS && (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() =>
+              setRule({
+                id: '',
+                name: '📅 日程变更自动准备资料',
+                source: 'calendar',
+                target: '',
+                prompt: '检测到日程更新，请结合我的本地知识库和近期文件，为新日程整理会前资料速览卡。',
+                enabled: true,
+                includeDetails: true
+              })
+            }
+          >
+            ⚡ 模板：会前资料自动准备
+          </button>
+        )}
+      </div>
       {rules.map((item) => <div className="connection-actions" key={item.id}>
         <button type="button" className="link-btn" onClick={() => setRule(item)}>{item.name}</button>
         <span className="tier-tag">{sources[item.source]} · {item.enabled ? '已启用' : '已停用'}</span>
@@ -83,8 +122,16 @@ export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
             <option value="folder">文件更新</option>
             {macOS && <option value="calendar">macOS 今日日历</option>}
             <option value="mail">只读邮件 MCP</option>
+            <option value="webpage">🌐 网页 / HTTP API 异动盯盘</option>
           </select></label>
         </div>
+        {rule.source === 'webpage' && <>
+          <label className="form-field">监测网页或接口 URL<input type="url" placeholder="https://example.com/status 或 API 链接"
+            value={rule.target} onChange={(event) => setRule({ ...rule, target: event.target.value })} required /></label>
+          <label className="form-field">可选过滤条件 JSON（留空监测整页变动，或填 {`{"keyword":"现货"}`} / {`{"regex":"价格[:：]\\s*([0-9.]+)"}`}）<input
+            value={rule.argumentsJson ?? ''} placeholder='{"keyword":"现货"}'
+            onChange={(event) => setRule({ ...rule, argumentsJson: event.target.value })} spellCheck={false} /></label>
+        </>}
         {rule.source === 'folder' && <div className="connection-actions">
           <button type="button" className="btn btn-ghost" onClick={async () => {
             const target = await window.pilotAPI.pickEventFolder();

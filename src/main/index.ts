@@ -22,7 +22,7 @@ import { AgentSession, AppSettings, BROWSER_PROFILES, ClipboardHistoryItem, Cont
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
 import { listAllSlashWorkflows } from '../shared/universalWorkflows';
 import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
-import { buildDownloadProactiveHint, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
+import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, morningBriefActions, PersonalAgendaConnector } from './connectors/personalAgenda';
 import { MailConnector, normalizeMailSettings } from './connectors/mailConnector';
 import { normalizeResearchQueries, planDeepResearch } from './research/deepResearch';
@@ -1873,7 +1873,7 @@ function registerIPC(): void {
     try {
       const rules = store.getSettings().eventRules ?? [];
       const id = input?.id && rules.some((rule) => rule.id === input.id) ? input.id : randomUUID();
-      if (!['folder', 'calendar', 'mail'].includes(input?.source) || !input.name?.trim() || !input.prompt?.trim()) throw new Error('请选择来源并填写任务。');
+      if (!['folder', 'calendar', 'mail', 'webpage'].includes(input?.source) || !input.name?.trim() || !input.prompt?.trim()) throw new Error('请选择来源并填写任务。');
       const rule: PersonalEventRule = { id, source: input.source, target: '', name: input.name.trim().slice(0, 80),
         prompt: input.prompt.trim().slice(0, 6000), enabled: input.enabled === true, includeDetails: input.includeDetails === true };
       if (rule.source === 'folder') {
@@ -1881,6 +1881,16 @@ function registerIPC(): void {
         if (!fs.statSync(rule.target).isDirectory()) throw new Error('请选择可用目录。');
       }
       if (rule.source === 'calendar' && process.platform !== 'darwin') throw new Error('原生日历需要 macOS。');
+      if (rule.source === 'webpage') {
+        const parsed = new URL(String(input.target || '').trim());
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('网页/API 监控地址必须以 http:// 或 https:// 开头。');
+        rule.target = parsed.toString();
+        if (input.argumentsJson?.trim()) {
+          const parsedFilter = JSON.parse(input.argumentsJson);
+          if (!parsedFilter || Array.isArray(parsedFilter) || typeof parsedFilter !== 'object') throw new Error('监控过滤条件需要是 JSON 对象，如 {"keyword":"现货"}。');
+          rule.argumentsJson = JSON.stringify(parsedFilter);
+        }
+      }
       if (rule.source === 'mail') {
         if (!pluginManager.personalMailSources().some((tool) => tool.id === input.target) &&
             (rule.enabled || !rules.some((saved) => saved.id === id && saved.target === input.target))) throw new Error('请选择已连接的只读邮件 MCP 工具。');
@@ -2601,6 +2611,33 @@ function startAutomationDaemon(): void {
       }
     } catch {}
   }, 8000);
+
+  // P1-5: Pre-meeting 10-minute proactive lightbulb alert (reads calendar every 60s when enabled)
+  const alertedMeetings = new Set<string>();
+  setInterval(async () => {
+    try {
+      const curSettings = store.getSettings();
+      if (
+        process.platform !== 'darwin' ||
+        curSettings.pet.proactiveHintsEnabled === false ||
+        curSettings.pet.ghostMode ||
+        orchestrator.isBusy() ||
+        demoRecorder.isBusy()
+      ) return;
+      const agenda = await personalAgenda.list({ calendar: true, reminders: false, notes: false, ask: false });
+      const alerts = findUpcomingMeetingAlerts(agenda, Date.now(), alertedMeetings, [2, 15]);
+      if (alerts.length > 0) {
+        const first = alerts[0];
+        alertedMeetings.add(first.eventKey);
+        petWindow?.webContents.send('pet:command', {
+          type: 'proactiveHint',
+          icon: first.icon,
+          label: first.label,
+          prompt: first.prompt
+        });
+      }
+    } catch {}
+  }, 60000);
 
   setInterval(() => {
     const settings = store.getSettings();

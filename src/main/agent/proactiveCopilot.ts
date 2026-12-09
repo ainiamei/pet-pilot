@@ -164,11 +164,56 @@ export function buildDownloadProactiveHint(item: RecentDownloadItem): {
   label: string;
   prompt: string;
 } | null {
-  if (!/\.(pdf|docx?|xlsx?|pptx?|zip)$/i.test(item.fileName)) return null;
+  if (!/\.(pdf|docx?|xlsx?|pptx?|zip|png|jpe?g)$/i.test(item.fileName)) return null;
   const shortName = item.fileName.length > 18 ? item.fileName.slice(0, 16) + '…' : item.fileName;
+  if (/发票|收据|报销|invoice|receipt/i.test(item.fileName)) {
+    return {
+      icon: '🧾',
+      label: `刚下载票据《${shortName}》· OCR 入账汇总`,
+      prompt: `我刚下载了一张票据/发票「${item.filePath}」，请帮我 OCR 识别抬头、日期、金额并整理成可报销的明细行。`
+    };
+  }
+  if (/\.(png|jpe?g)$/i.test(item.fileName)) return null;
   return {
     icon: '📥',
     label: `刚下载《${shortName}》· 总结或发微信`,
     prompt: `请先快速总结我刚下载的文件「${item.filePath}」的核心要点，并询问我是否需要通过微信或飞书转发给指定联系人。`
   };
+}
+
+export interface UpcomingMeetingAlert {
+  eventKey: string;
+  title: string;
+  minutesUntilStart: number;
+  icon: string;
+  label: string;
+  prompt: string;
+}
+
+export function findUpcomingMeetingAlerts(
+  agenda: PersonalAgenda | undefined,
+  nowMs = Date.now(),
+  alreadyAlerted: Set<string> = new Set(),
+  windowMinutes: [number, number] = [2, 15]
+): UpcomingMeetingAlert[] {
+  const events = agenda?.events || [];
+  const alerts: UpcomingMeetingAlert[] = [];
+  for (const ev of events) {
+    if (!ev.start || !ev.title) continue;
+    const startMs = Date.parse(ev.start);
+    if (!Number.isFinite(startMs)) continue;
+    const mins = Math.round((startMs - nowMs) / 60000);
+    if (mins < windowMinutes[0] || mins > windowMinutes[1]) continue;
+    const eventKey = ev.id || `${ev.title}::${ev.start}`;
+    if (alreadyAlerted.has(eventKey)) continue;
+    alerts.push({
+      eventKey,
+      title: ev.title,
+      minutesUntilStart: mins,
+      icon: '📅',
+      label: `${mins}分钟后「${ev.title.slice(0, 14)}」· 一键拉会前资料`,
+      prompt: `距离会议「${ev.title}」（开始时间 ${ev.start}）还有约 ${mins} 分钟。请从我的本地知识库、近期文档、待办事项与实体记忆图谱中检索所有相关背景资料，生成一份 1 分钟能看完的会前速览卡（含核心背景、待讨论议题与建议发言要点）。`
+    });
+  }
+  return alerts;
 }

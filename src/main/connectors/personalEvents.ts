@@ -25,6 +25,76 @@ export function mailboxItems(input: unknown, details: boolean): Item[] {
   });
 }
 
+export async function readWebpageWatchItem(
+  rule: PersonalEventRule,
+  fetcher: typeof fetch = fetch
+): Promise<Item[]> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rule.target);
+  } catch {
+    throw new Error(`监控地址不合法：${rule.target}`);
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error('网页/API 监控仅支持 http:// 或 https:// 协议。');
+  }
+  let filter: { keyword?: string; regex?: string } = {};
+  if (rule.argumentsJson) {
+    try {
+      filter = JSON.parse(rule.argumentsJson);
+    } catch {}
+  }
+
+  const resp = await fetcher(parsedUrl.toString(), {
+    headers: { 'User-Agent': 'PetPilot-Watcher/1.0' },
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!resp.ok) throw new Error(`监控目标返回 HTTP ${resp.status}`);
+  const raw = await resp.text();
+  const normalized = raw
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let watchedValue = normalized.slice(0, 4000);
+  let matchedInfo: string | undefined;
+
+  if (filter.regex) {
+    const re = new RegExp(filter.regex, 'i');
+    const m = normalized.match(re);
+    watchedValue = m ? (m[1] ?? m[0]) : '__NO_MATCH__';
+    matchedInfo = m ? `正则命中: ${watchedValue}` : '正则暂未命中';
+  } else if (filter.keyword) {
+    const idx = normalized.toLowerCase().indexOf(filter.keyword.toLowerCase());
+    if (idx >= 0) {
+      const start = Math.max(0, idx - 40);
+      watchedValue = normalized.slice(start, idx + filter.keyword.length + 80);
+      matchedInfo = `关键词「${filter.keyword}」已出现`;
+    } else {
+      watchedValue = '__KEYWORD_ABSENT__';
+      matchedInfo = `关键词「${filter.keyword}」暂未出现`;
+    }
+  }
+
+  return [
+    {
+      id: parsedUrl.toString(),
+      version: digest(watchedValue),
+      context: brief(
+        rule.includeDetails
+          ? {
+              url: parsedUrl.toString(),
+              matched: matchedInfo,
+              excerpt: watchedValue.slice(0, 1200)
+            }
+          : { event: '网页/API 内容发生变化', url: parsedUrl.toString(), matched: matchedInfo }
+      )
+    }
+  ];
+}
+
 export class PersonalEvents {
   private timer?: ReturnType<typeof setInterval>;
   private reading = false;
@@ -84,6 +154,9 @@ export class PersonalEvents {
   }
 
   private async read(rule: PersonalEventRule): Promise<Item[]> {
+    if (rule.source === 'webpage') {
+      return readWebpageWatchItem(rule);
+    }
     if (rule.source === 'mail') {
       return mailboxItems(await this.deps.mail(rule.target, JSON.parse(rule.argumentsJson || '{}'), AbortSignal.timeout(16000)), rule.includeDetails);
     }
