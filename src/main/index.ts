@@ -33,7 +33,7 @@ import { WinAgendaConnector } from './connectors/winAgenda';
 import type { CanvasChange, MailConnectorSettings, MorningBriefAction } from '../shared/types';
 import { RemoteGateway } from './remote/remoteGateway';
 import { RemoteChannels } from './remote/remoteSettings';
-import { checkOfflineModelFile, managedOfflineModels, offlineModelStatus, stopOfflineModels, useBundledText } from './models/offlineModels';
+import { checkOfflineModelFile, getBundledTextRuntimeState, managedOfflineModels, offlineModelStatus, prewarmBundledText, stopOfflineModels, useBundledText } from './models/offlineModels';
 import { installQwen35VisionProjector, offlineVisionModelName, offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
@@ -1598,7 +1598,8 @@ function registerIPC(): void {
   ipcMain.handle('pilot:offline-model-status', (_e, config) => ({
     ...offlineModelStatus(config ?? store.getSettings().ai),
     visionReady: offlineVisionReady(),
-    visionModel: offlineVisionModelName()
+    visionModel: offlineVisionModelName(),
+    runtime: getBundledTextRuntimeState()
   }));
   ipcMain.handle('pilot:install-offline-vision', async () => {
     return installQwen35VisionProjector((progress) => {
@@ -2896,6 +2897,12 @@ app.whenReady().then(() => {
   });
 
   globalShortcut.register('CommandOrControl+.', stopCurrentExecution);
+
+  // Silently pre-warm local Qwen3.5-4B (+ mmproj) 3.5s after launch for instant <0.5s first-prompt response
+  const prewarmTimer = setTimeout(() => {
+    void prewarmBundledText(store.getSettings().ai).catch(() => {});
+  }, 3500);
+  prewarmTimer.unref();
 
   app.on('activate', () => {
     createWorkbenchWindow(true);

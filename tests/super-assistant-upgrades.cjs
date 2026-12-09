@@ -42,7 +42,8 @@ buildSync({
       "export { writeJsonAtomicSync, readJsonWithBackupRecovery } from './src/main/store/atomicPersistence';",
       "export { addEntityAlias, removeEntityEdge, removeEntityNode } from './src/main/memory/entityGraph';",
       "export { buildInlineArtifactPreview } from './src/main/store/artifactPreview';",
-      "export { appendTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from './src/main/store/telemetryStore';"
+      "export { appendTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from './src/main/store/telemetryStore';",
+      "export { buildLocalTextServerArgs, getBundledTextRuntimeState } from './src/main/models/offlineModels';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -122,7 +123,9 @@ const {
   buildInlineArtifactPreview,
   appendTurnTelemetry,
   loadTurnTelemetry,
-  summarizeTelemetry
+  summarizeTelemetry,
+  buildLocalTextServerArgs,
+  getBundledTextRuntimeState
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1409,6 +1412,35 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.equal(telSum.avgFirstTokenMs, 500);
   assert.equal(telSum.failureHotspots[0].name, 'browser_control');
   console.log('PASS 28. Local telemetry JSONL store computes success rate, P95 latency, route breakdown, and failure hotspots');
+
+  // 29. Ultimate Polish #1: llama-server Flash-Attn / KV-Cache reuse flags + idle unload runtime state
+  const gpuArgs = buildLocalTextServerArgs({
+    text: '/models/text.gguf',
+    model: 'Qwen3.5-4B',
+    port: 18080,
+    mmproj: '/models/text-mmproj.gguf',
+    platform: 'darwin',
+    isConstrainedMac: false,
+    isBundledCpu: false
+  });
+  assert.ok(gpuArgs.includes('--flash-attn') && gpuArgs.includes('on'));
+  assert.ok(gpuArgs.includes('--cache-reuse') && gpuArgs.includes('256'));
+  assert.ok(gpuArgs.includes('--slot-prompt-similarity') && gpuArgs.includes('0.4'));
+  assert.ok(gpuArgs.includes('--mmproj') && gpuArgs.includes('/models/text-mmproj.gguf'));
+  assert.ok(gpuArgs.includes('--n-gpu-layers') && gpuArgs.includes('99'));
+
+  const cpuArgs = buildLocalTextServerArgs({
+    text: '/models/text.gguf',
+    model: 'Qwen3.5-4B',
+    port: 18081,
+    platform: 'darwin',
+    isConstrainedMac: true,
+    isBundledCpu: true
+  });
+  assert.ok(!cpuArgs.includes('--flash-attn'));
+  assert.ok(cpuArgs.includes('--no-warmup'));
+  assert.equal(getBundledTextRuntimeState().idleUnloadMinutes, 12);
+  console.log('PASS 29. Local Qwen3.5-4B llama-server enables Flash-Attn + KV-Cache reuse + silent prewarm + 12-min idle unload');
 }
 
 app.whenReady().then(async () => {

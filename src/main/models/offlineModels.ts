@@ -147,10 +147,75 @@ interface LocalServer {
 }
 
 let activeServer: LocalServer | undefined;
+let textIdle: ReturnType<typeof setTimeout> | undefined;
+let textWarmReady = false;
+let textWarming = false;
 let probeServer: LocalServer | undefined;
 let embeddingServer: LocalServer | undefined;
 let embeddingIdle: ReturnType<typeof setTimeout> | undefined;
 let quitting = false;
+
+export const TEXT_IDLE_UNLOAD_MS = 12 * 60 * 1000;
+
+export function buildLocalTextServerArgs(opts: {
+  text: string;
+  model: string;
+  port: number;
+  embeddings?: boolean;
+  mmproj?: string;
+  platform?: NodeJS.Platform;
+  isConstrainedMac?: boolean;
+  isBundledCpu?: boolean;
+  cpuThreads?: string;
+}): string[] {
+  const embeddings = Boolean(opts.embeddings);
+  const platform = opts.platform ?? process.platform;
+  const isConstrainedMac = opts.isConstrainedMac ?? constrainedMac;
+  const isBundledCpu = opts.isBundledCpu ?? bundledCpu;
+  const cpuThreads = opts.cpuThreads ?? bundledCpuThreads;
+  const contextSize = embeddings ? '512' : isConstrainedMac ? '8192' : '16384';
+
+  const args = [
+    '--model', opts.text,
+    '--alias', opts.model,
+    '--host', '127.0.0.1',
+    '--port', String(opts.port),
+    '--ctx-size', contextSize,
+    '--parallel', '1',
+    '--no-webui'
+  ];
+
+  if (embeddings) {
+    args.push('--embedding', '--pooling', 'cls', '--n-gpu-layers', '0');
+  } else {
+    args.push('--jinja', '--cache-reuse', '256', '--slot-prompt-similarity', '0.4');
+    if (opts.mmproj) {
+      args.push('--mmproj', opts.mmproj, '--image-max-tokens', isBundledCpu ? '512' : '1024');
+      if (isBundledCpu) args.push('--no-mmproj-offload');
+    }
+    if (platform === 'darwin') {
+      args.push('--n-gpu-layers', isConstrainedMac ? '0' : '99');
+    }
+    if (!isBundledCpu) {
+      args.push('--flash-attn', 'on');
+    } else {
+      args.push('--threads', cpuThreads, '--batch-size', '256', '--ubatch-size', '128', '--no-warmup');
+    }
+  }
+  return args;
+}
+
+function scheduleTextIdleUnload(instance: LocalServer, idleMs = TEXT_IDLE_UNLOAD_MS): void {
+  clearTimeout(textIdle);
+  if (activeServer !== instance || instance.users !== 0) return;
+  textIdle = setTimeout(() => {
+    if (activeServer !== instance || instance.users !== 0) return;
+    activeServer = undefined;
+    textWarmReady = false;
+    instance.child?.kill();
+  }, idleMs);
+  textIdle.unref();
+}
 
 async function startServer(instance: LocalServer, server: string, text: string, model: string, signal?: AbortSignal, embeddings = false, mmproj?: string) {
   const isCurrent = () => !quitting && !signal?.aborted && (activeServer === instance || probeServer === instance || embeddingServer === instance);
@@ -159,19 +224,14 @@ async function startServer(instance: LocalServer, server: string, text: string, 
   if (!isCurrent()) throw new Error('本地模型服务已停止。');
   const baseUrl = `http://127.0.0.1:${port}`;
   const apiKey = randomBytes(24).toString('hex');
-  const contextSize = embeddings ? '512' : constrainedMac ? '8192' : '16384';
-  const args = ['--model', text, '--alias', model, '--host', '127.0.0.1', '--port', String(port),
-    '--ctx-size', contextSize, '--parallel', '1', '--no-webui'];
-  if (embeddings) args.push('--embedding', '--pooling', 'cls', '--n-gpu-layers', '0');
-  else {
-    args.push('--jinja');
-    if (mmproj && fileInfo(mmproj)) {
-      args.push('--mmproj', mmproj, '--image-max-tokens', bundledCpu ? '512' : '1024');
-      if (bundledCpu) args.push('--no-mmproj-offload');
-    }
-    if (process.platform === 'darwin') args.push('--n-gpu-layers', constrainedMac ? '0' : '99');
-    if (bundledCpu) args.push('--threads', bundledCpuThreads, '--batch-size', '256', '--ubatch-size', '128', '--no-warmup');
-  }
+  const validMmproj = !embeddings && mmproj && fileInfo(mmproj) ? mmproj : undefined;
+  const args = buildLocalTextServerArgs({
+    text,
+    model,
+    port,
+    embeddings,
+    mmproj: validMmproj
+  });
   const child = spawn(server, args, { cwd: path.dirname(server), windowsHide: true,
     env: { ...nativeEnv(), LLAMA_API_KEY: apiKey }, stdio: ['ignore', 'ignore', 'pipe'] });
   instance.child = child;
@@ -182,7 +242,10 @@ async function startServer(instance: LocalServer, server: string, text: string, 
   child.once('error', (error) => { failure = error; });
   child.once('exit', (code) => {
     failure ??= new Error(`退出状态 ${code}`);
-    if (activeServer === instance) activeServer = undefined;
+    if (activeServer === instance) {
+      activeServer = undefined;
+      textWarmReady = false;
+    }
     if (embeddingServer === instance) embeddingServer = undefined;
   });
 
@@ -233,8 +296,15 @@ export async function withBundledText<T>(
     activeServer = undefined;
   }
   const instance = activeServer ??= { identity, users: 0 };
-  const startup = instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj).catch((error) => {
-    if (activeServer === instance) activeServer = undefined;
+  clearTimeout(textIdle);
+  const startup = instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj).then((conn) => {
+    if (activeServer === instance) textWarmReady = true;
+    return conn;
+  }).catch((error) => {
+    if (activeServer === instance) {
+      activeServer = undefined;
+      textWarmReady = false;
+    }
     throw error;
   });
   let abort: ReturnType<typeof addAbortListener> | undefined;
@@ -251,6 +321,59 @@ export async function withBundledText<T>(
   } finally {
     abort?.[Symbol.dispose]();
     instance.users--;
+    if (instance.users === 0 && activeServer === instance) {
+      scheduleTextIdleUnload(instance);
+    }
+  }
+}
+
+export function getBundledTextRuntimeState(): {
+  warm: boolean;
+  warming: boolean;
+  idleUnloadMinutes: number;
+} {
+  return {
+    warm: textWarmReady && Boolean(activeServer),
+    warming: textWarming,
+    idleUnloadMinutes: Math.round(TEXT_IDLE_UNLOAD_MS / 60000)
+  };
+}
+
+/**
+ * Silently pre-warms the local bundled Qwen3.5-4B (+ mmproj) llama-server in the background
+ * after app launch so the user's very first Option+Space / chat prompt hits a hot KV engine (<0.5s TTFT),
+ * while automatically releasing Unified Memory after idle timeout.
+ */
+export async function prewarmBundledText(config: AIModelConfig): Promise<boolean> {
+  if (quitting || constrainedMac || activeServer || textWarming) return Boolean(textWarmReady && activeServer);
+  if (!useBundledText(config) && !allowBundledFallback(config)) return false;
+  const { server, text, textAlias, textMmproj } = files(config);
+  const info = fileInfo(text);
+  if (!info || !fileInfo(server)) return false;
+
+  const mmInfo = textMmproj ? fileInfo(textMmproj) : undefined;
+  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size, textMmproj || '', mmInfo?.size || 0].join('\n');
+  const instance = activeServer ??= { identity, users: 0 };
+  textWarming = true;
+  try {
+    await (instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj).then((conn) => {
+      if (activeServer === instance) textWarmReady = true;
+      return conn;
+    }).catch((error) => {
+      if (activeServer === instance) {
+        activeServer = undefined;
+        textWarmReady = false;
+      }
+      throw error;
+    }));
+    if (activeServer === instance && instance.users === 0) {
+      scheduleTextIdleUnload(instance);
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    textWarming = false;
   }
 }
 
@@ -306,6 +429,8 @@ export async function embedLocally(texts: string[], query = false): Promise<numb
 export function stopOfflineModels() {
   quitting = true;
   versions?.cancel();
+  clearTimeout(textIdle);
+  textWarmReady = false;
   activeServer?.child?.kill();
   probeServer?.child?.kill();
   clearTimeout(embeddingIdle);
@@ -317,8 +442,10 @@ let imageJob: AbortController | undefined;
 
 export function releaseIdleBundledText(): void {
   if (activeServer?.users !== 0) return;
+  clearTimeout(textIdle);
   const idle = activeServer;
   activeServer = undefined;
+  textWarmReady = false;
   idle.child?.kill();
 }
 
