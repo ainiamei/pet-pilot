@@ -25,21 +25,27 @@ const DEICTIC_WEB_RE =
 
 const DEICTIC_CLIPBOARD_RE = /(?:剪贴板|刚才复制)(?:里|中)?的(?:内容|链接|文字|那段话)/iu;
 
+const DEICTIC_SCREEN_RE =
+  /看(?:一下|下|看)(?:我)?(?:当前)?(?:屏幕|窗口|画面|界面)|(?:当前|现在)?(?:屏幕|窗口|画面|界面)(?:上|里|中)?(?:的|这个|那)|读屏|截屏看看|屏幕上(?:报错|错误|表格|内容|数字)|what'?s\s+on\s+(?:my\s+)?screen|look\s+at\s+(?:my\s+)?screen/iu;
+
 export function hasCrossAppRelayIntent(prompt: string): {
   needsRelay: boolean;
   wantsFile: boolean;
   wantsWeb: boolean;
   wantsClipboard: boolean;
+  wantsScreen: boolean;
 } {
   const text = prompt.trim();
   const wantsFile = DEICTIC_FILE_RE.test(text);
   const wantsWeb = DEICTIC_WEB_RE.test(text);
   const wantsClipboard = DEICTIC_CLIPBOARD_RE.test(text);
+  const wantsScreen = DEICTIC_SCREEN_RE.test(text);
   return {
-    needsRelay: wantsFile || wantsWeb || wantsClipboard,
+    needsRelay: wantsFile || wantsWeb || wantsClipboard || wantsScreen,
     wantsFile,
     wantsWeb,
-    wantsClipboard
+    wantsClipboard,
+    wantsScreen
   };
 }
 
@@ -162,6 +168,23 @@ export async function captureCrossAppRelayContext(
   }
   if (flags.wantsClipboard && snapshot.clipboardText) {
     lines.push(`- 当前剪贴板文本: ${snapshot.clipboardText.slice(0, 1000)}`);
+  }
+  if (flags.wantsScreen && osDriver) {
+    try {
+      const desktop = await osDriver.observeDesktopContext?.();
+      const shot = await osDriver.captureScreenClean?.([], false, 0, true);
+      if (desktop?.appName || desktop?.windowTitle) {
+        lines.push(`- 当前前台应用与窗口: ${desktop.appName || '未知应用'} · 「${desktop.windowTitle || '无标题'}」`);
+      }
+      const ocrText = (shot?.ocrBlocks || [])
+        .map((b) => String(b?.text || '').trim())
+        .filter(Boolean)
+        .join('\n')
+        .slice(0, 2800);
+      if (ocrText) {
+        lines.push(`- 当前屏幕实时 OCR 识别内容（直接作为证据回答，无需让用户手动截图或复制）:\n${ocrText}`);
+      }
+    } catch {}
   }
 
   return {

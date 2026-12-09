@@ -62,6 +62,7 @@ import { parsePetMotion } from '../shared/petMotion';
 import { PET_ACTIONS, choosePetActions, parsePetActions } from '../shared/petActions';
 import type { CustomPetProgress } from '../shared/types';
 import { SemanticBrowserEngine } from './drivers/browserEngine';
+import { detectInstalledChromiumBrowsers, launchPersistentWorkBrowser } from './drivers/browserLoginBridge';
 import { DemoRecorder } from './drivers/demoRecorder';
 import { OSDriver } from './drivers/osDriver';
 import { checkWorkspaceAccess } from './drivers/workspaceAccess';
@@ -1599,6 +1600,32 @@ function registerIPC(): void {
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
+  });
+
+  ipcMain.handle('pilot:browser-external-status', async () => {
+    const found = await browserEngine.listExternalTabs().catch(() => null);
+    return {
+      attached: browserEngine.isUsingExternalCdp(),
+      attachedUrl: browserEngine.isUsingExternalCdp() ? browserEngine.getActiveTaskUrl() : '',
+      endpoint: found?.endpoint || '',
+      tabs: found?.tabs || [],
+      installedBrowsers: detectInstalledChromiumBrowsers()
+    };
+  });
+
+  ipcMain.handle('pilot:browser-launch-work-chrome', async (_e, opts?: { browserId?: any; startUrl?: string }) => {
+    const launched = await launchPersistentWorkBrowser(opts);
+    const found = launched.ok ? await browserEngine.listExternalTabs().catch(() => null) : null;
+    return { ...launched, tabs: found?.tabs || [] };
+  });
+
+  ipcMain.handle('pilot:browser-attach-external-tab', async (_e, tabIdOrQuery: string) => {
+    return await browserEngine.connectExternalBrowser(tabIdOrQuery);
+  });
+
+  ipcMain.handle('pilot:browser-detach-external', () => {
+    browserEngine.disconnectExternalBrowser();
+    return { ok: true };
   });
 
   ipcMain.handle('pilot:offline-model-status', (_e, config) => ({

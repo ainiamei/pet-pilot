@@ -30,7 +30,9 @@ buildSync({
       "export { expandSlashWorkflow, formatProfileCardsForPrompt, listAllSlashWorkflows } from './src/shared/universalWorkflows';",
       "export { parseCurlCommand, installApiPluginFromCurl } from './src/main/plugins/apiToolGenerator';",
       "export { canEscalateToCloud, evaluateHybridEscalation } from './src/main/agent/hybridEscalation';",
-      "export { checkCodeSafety, executeCodeInterpreter } from './src/main/agent/tools/codeInterpreter';"
+      "export { checkCodeSafety, executeCodeInterpreter } from './src/main/agent/tools/codeInterpreter';",
+      "export { captureCrossAppRelayContext } from './src/main/agent/contextRelay';",
+      "export { buildPersistentBrowserLaunchArgs, getPersistentWorkBrowserProfileDir } from './src/main/drivers/browserLoginBridge';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -84,7 +86,10 @@ const {
   canEscalateToCloud,
   evaluateHybridEscalation,
   checkCodeSafety,
-  executeCodeInterpreter
+  executeCodeInterpreter,
+  captureCrossAppRelayContext,
+  buildPersistentBrowserLaunchArgs,
+  getPersistentWorkBrowserProfileDir
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1061,6 +1066,30 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.match(pyRun.stdout, /SUM=100,AVG=25\.0/);
   assert.ok(pyRun.artifacts.some((p) => p.endsWith('stats.csv')), pyRun.text);
   console.log('PASS 19. code_interpreter executes Node & Python in sandbox, blocks destructive code, and auto-collects SVG/CSV artifacts');
+
+  // 20. P0-3: Persistent Work Browser Launch Bridge + Instant On-Screen OCR Companion Relay
+  const launchArgs = buildPersistentBrowserLaunchArgs({ port: 9333, profileDir: scratch, startUrl: 'https://oa.example.com' });
+  assert.ok(launchArgs.includes('--remote-debugging-port=9333'));
+  assert.ok(launchArgs.some((a) => a.startsWith('--user-data-dir=') && a.includes('WorkBrowserProfile')));
+  assert.ok(launchArgs.includes('https://oa.example.com'));
+  assert.ok(getPersistentWorkBrowserProfileDir(scratch).endsWith('WorkBrowserProfile'));
+
+  const screenIntent = hasCrossAppRelayIntent('帮我看看我当前屏幕上的报错怎么修');
+  assert.equal(screenIntent.needsRelay, true);
+  assert.equal(screenIntent.wantsScreen, true);
+  const screenRelay = await captureCrossAppRelayContext('看看我当前窗口里的表格总和是多少', {
+    observeDesktopContext: async () => ({ appName: 'Numbers', windowTitle: 'Q4预算.numbers' }),
+    captureScreenClean: async () => ({
+      dataUrl: 'data:image/jpeg;base64,SCREEN',
+      displayId: 1,
+      displayBounds: { x: 0, y: 0, width: 1200, height: 800 },
+      ocrBlocks: [block('市场部预算 12000', 100, 100), block('研发部预算 38000', 100, 140)]
+    })
+  });
+  assert.ok(screenRelay, 'screen relay should return snapshot');
+  assert.match(screenRelay.promptInjection, /Q4预算\.numbers/);
+  assert.match(screenRelay.promptInjection, /研发部预算 38000/);
+  console.log('PASS 20. Persistent work-browser CDP bridge & instant on-screen OCR companion relay work end-to-end');
 }
 
 app.whenReady().then(async () => {

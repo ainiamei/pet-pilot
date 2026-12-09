@@ -78,6 +78,10 @@ const pilotAPI = {
   testGrounder: (params: unknown) => ipcRenderer.invoke('pilot:test-grounder', params),
   openControlledBrowser: () => ipcRenderer.invoke('pilot:open-controlled-browser'),
   controlledBrowserAction: (command: ControlledBrowserCommand) => ipcRenderer.invoke('pilot:controlled-browser-action', command),
+  getExternalBrowserStatus: () => ipcRenderer.invoke('pilot:browser-external-status'),
+  launchWorkBrowser: (opts?: { browserId?: string; startUrl?: string }) => ipcRenderer.invoke('pilot:browser-launch-work-chrome', opts),
+  attachExternalBrowserTab: (tabIdOrQuery: string) => ipcRenderer.invoke('pilot:browser-attach-external-tab', tabIdOrQuery),
+  detachExternalBrowser: () => ipcRenderer.invoke('pilot:browser-detach-external'),
   onControlledBrowserUpdate: (callback: (state: ControlledBrowserState) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, status: ControlledBrowserState) => callback(status);
     ipcRenderer.on('pilot:controlled-browser-state', handler);
