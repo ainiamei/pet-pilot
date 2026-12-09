@@ -1,5 +1,7 @@
 import { canonicalResearchUrl, searchResearchWeb } from '../research/publicWeb';
 import { offlineModelStatus } from '../models/offlineModels';
+import { offlineVisionReady } from '../models/offlineVision';
+import { evaluateHybridEscalation } from './hybridEscalation';
 import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
@@ -1703,8 +1705,10 @@ ${message.attachmentDescription}` : '';
         }
         return conversation;
       };
-      const canSeeImages = !this.modelRouter.usesBundledText(settings.ai) &&
-        (this.modelRouter.isModelLikelyMultimodal(settings.ai.mainModel) || settings.ai.mainModel === settings.ai.visionModel);
+      const canSeeImages =
+        (this.modelRouter.usesBundledText(settings.ai) && offlineVisionReady()) ||
+        (!this.modelRouter.usesBundledText(settings.ai) &&
+          (this.modelRouter.isModelLikelyMultimodal(settings.ai.mainModel) || settings.ai.mainModel === settings.ai.visionModel));
       let includeVisual = canSeeImages;
       const historyStart = apiMessages.length;
       apiMessages.push(...await buildConversation(canSeeImages));
@@ -1736,6 +1740,9 @@ ${message.attachmentDescription}` : '';
       let handoffSnapshot: string | undefined;
       let handoffVerifiedReceipt: string | undefined;
       let resumeWorkflow = resume?.workflow;
+      let escalatedToCloud = false;
+      let escalatedAiConfig: AIModelConfig | undefined;
+      let localAntiStuckCount = 0;
       for (let round = 1; round <= MAX_AGENT_ROUNDS; round++) {
         if (abortController.signal.aborted) break;
 
@@ -1756,7 +1763,37 @@ ${message.attachmentDescription}` : '';
           browserEvidenceTarget.tabId === this.browserEngine.getActionTabId();
         const diagnostics = activeUrl ? this.browserEngine.readPageDiagnostics(activeUrl) : undefined;
         const troubleshooting = /诊断|控制台|运行错误|报错|修复|调试|崩溃|健康|console|diagnostic|debug|runtime/i.test(original.content);
-        const isBundledText = this.modelRouter.usesBundledText(settings.ai);
+        const contextCharCount = apiMessages.reduce(
+          (sum, msg) => sum + (typeof msg.content === 'string' ? msg.content.length : JSON.stringify(msg.content || '').length),
+          0
+        );
+        const baseBundledText = this.modelRouter.usesBundledText(settings.ai);
+        const escalation = evaluateHybridEscalation({
+          round,
+          prompt: original.content,
+          totalContextChars: contextCharCount,
+          toolCalls: assistantMsg.toolCalls ?? [],
+          currentlyBundled: baseBundledText,
+          alreadyEscalated: escalatedToCloud,
+          aiConfig: settings.ai
+        });
+        if (escalation.action === 'escalate_cloud' && escalation.overrideConfig) {
+          escalatedToCloud = true;
+          escalatedAiConfig = escalation.overrideConfig;
+          assistantMsg.routeBadge = `🟢 本地起跑 → ☁️ ${settings.ai.mainModel || '云端接力'} · ${escalation.reasonLabel}`;
+          this.onPresenceChange({
+            phase: 'planning',
+            statusText: `自动升档至云端模型接力（${escalation.reasonLabel}）…`,
+            stepProgress: `${round}/${MAX_AGENT_ROUNDS}`,
+            plan: session.plan,
+            sessionId: session.id
+          });
+        } else if (escalation.action === 'local_antistuck' && escalation.reflectionPrompt && localAntiStuckCount < 2) {
+          localAntiStuckCount++;
+          apiMessages.push({ role: 'user', content: escalation.reflectionPrompt });
+        }
+        const activeAiConfig = escalatedAiConfig ?? settings.ai;
+        const isBundledText = !escalatedToCloud && baseBundledText;
         const hasImMessenger = availableTools.some((t) => t.function.name === 'im_messenger');
         const requestTools = availableTools.filter((tool) => {
           if (tool.function.name === 'replay_recorded_skill') return Boolean(effectiveSkillId && this.replayRecordedSkill &&
@@ -1814,7 +1851,7 @@ ${message.attachmentDescription}` : '';
           return messages;
         };
         const request = () => this.modelRouter.streamChatWithTools(
-          settings.ai,
+          activeAiConfig,
           requestMessages(),
           offeredTools,
           (delta) => {

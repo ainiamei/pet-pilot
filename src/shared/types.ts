@@ -431,6 +431,7 @@ export interface ScheduledAutomation {
 export interface AIModelConfig {
   modelMode?: 'auto' | 'bundled' | 'configured';
   localFastMode?: boolean;
+  autoEscalateToCloud?: boolean;
   harnessLearningEnabled?: boolean;
   harnessFailureLearningEnabled?: boolean;
   localTextModelPath?: string;

@@ -83,6 +83,20 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
               <option value="bundled">仅用内置推理模型</option>
               <option value="configured">仅用已配置的服务</option>
             </select>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, fontSize: 12 }}>
+              <input
+                type="checkbox"
+                checked={settings.ai.autoEscalateToCloud !== false}
+                disabled={settings.ai.modelMode === 'bundled'}
+                onChange={(event) =>
+                  setSettings({
+                    ...settings,
+                    ai: { ...settings.ai, autoEscalateToCloud: event.target.checked }
+                  })
+                }
+              />
+              智能混合脑自动接力（本地 4B 遇复杂多步/连续失败时自动升档云端模型）
+            </label>
           </div>
           {offline && <div className="settings-hint" role="status">
             <div>本地推理：{offline.textReady ? offline.textModel + ' 已就绪' : '需要离线版'}</div>

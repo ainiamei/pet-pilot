@@ -28,7 +28,8 @@ buildSync({
       "export { handleVisualFallback } from './src/main/agent/tools/visualControl';",
       "export { executeUniversalFilePipeline } from './src/main/agent/tools/universalFilePipeline';",
       "export { expandSlashWorkflow, formatProfileCardsForPrompt, listAllSlashWorkflows } from './src/shared/universalWorkflows';",
-      "export { parseCurlCommand, installApiPluginFromCurl } from './src/main/plugins/apiToolGenerator';"
+      "export { parseCurlCommand, installApiPluginFromCurl } from './src/main/plugins/apiToolGenerator';",
+      "export { canEscalateToCloud, evaluateHybridEscalation } from './src/main/agent/hybridEscalation';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -78,7 +79,9 @@ const {
   formatProfileCardsForPrompt,
   listAllSlashWorkflows,
   parseCurlCommand,
-  installApiPluginFromCurl
+  installApiPluginFromCurl,
+  canEscalateToCloud,
+  evaluateHybridEscalation
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -934,6 +937,78 @@ async function runAll() {
     mockServer.close();
   }
   console.log('PASS 17. Profile cards, custom /slash workflows, and zero-code cURL API plugin generator execute end-to-end');
+
+  // 18. P0-1: Hybrid Brain Auto-Escalation (4B -> Cloud relay + offline anti-stuck reflection + privacy lock)
+  const cloudCfg = {
+    modelMode: 'auto',
+    provider: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test-123',
+    mainModel: 'qwen-plus'
+  };
+  const bundledLockedCfg = { ...cloudCfg, modelMode: 'bundled' };
+  const offlineOnlyCfg = { ...cloudCfg, apiKey: '' };
+
+  assert.equal(canEscalateToCloud(cloudCfg), true);
+  assert.equal(canEscalateToCloud(bundledLockedCfg), false);
+  assert.equal(canEscalateToCloud(offlineOnlyCfg), false);
+
+  const errEsc = evaluateHybridEscalation({
+    round: 3,
+    prompt: '整理财务报表',
+    totalContextChars: 2400,
+    toolCalls: [
+      { name: 'read_file', status: 'error', args: { path: 'a.xlsx' } },
+      { name: 'office_file', status: 'error', args: { path: 'a.xlsx' } }
+    ],
+    currentlyBundled: true,
+    aiConfig: cloudCfg
+  });
+  assert.equal(errEsc.action, 'escalate_cloud');
+  assert.equal(errEsc.reason, 'consecutive_errors');
+  assert.equal(errEsc.overrideConfig.modelMode, 'configured');
+
+  const loopOffline = evaluateHybridEscalation({
+    round: 3,
+    prompt: '点击按钮',
+    totalContextChars: 1800,
+    toolCalls: [
+      { name: 'desktop_app_control', status: 'done', args: { action: 'click', label: '提交' } },
+      { name: 'desktop_app_control', status: 'done', args: { action: 'click', label: '提交' } }
+    ],
+    currentlyBundled: true,
+    aiConfig: bundledLockedCfg
+  });
+  assert.equal(loopOffline.action, 'local_antistuck');
+  assert.equal(loopOffline.reason, 'stuck_loop');
+  assert.match(loopOffline.reflectionPrompt, /严禁使用相同参数/);
+
+  const longCtxEsc = evaluateHybridEscalation({
+    round: 2,
+    prompt: '长文综合分析',
+    totalContextChars: 16500,
+    toolCalls: [],
+    currentlyBundled: true,
+    aiConfig: cloudCfg
+  });
+  assert.equal(longCtxEsc.action, 'escalate_cloud');
+  assert.equal(longCtxEsc.reason, 'long_context');
+
+  const multiStepEsc = evaluateHybridEscalation({
+    round: 4,
+    prompt: '多步跨应用任务',
+    totalContextChars: 4000,
+    toolCalls: [
+      { name: 'read_active_context', status: 'done', args: {} },
+      { name: 'universal_file_pipeline', status: 'done', args: {} },
+      { name: 'im_messenger', status: 'done', args: {} }
+    ],
+    currentlyBundled: true,
+    aiConfig: cloudCfg
+  });
+  assert.equal(multiStepEsc.action, 'escalate_cloud');
+  assert.equal(multiStepEsc.reason, 'deep_multistep');
+  console.log('PASS 18. Hybrid Brain auto-escalates local 4B to cloud on errors/loops/long-context/multistep and injects offline anti-stuck reflection');
 }
 
 app.whenReady().then(async () => {
