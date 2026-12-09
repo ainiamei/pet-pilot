@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { AgentSession, AppSettings, MemoryItem, ScheduledAutomation, TodoItem } from '../../shared/types';
 import { containsMemorySecret } from '../memory/memoryEngine';
+import { DebouncedJsonWriter, readJsonWithBackupRecovery, writeJsonAtomicSync } from './atomicPersistence';
 
 const KEYCHAIN_PREFIX = '__KEYCHAIN_ENC__:';
 
@@ -39,6 +40,7 @@ export class AppStore {
   private snapshotDir: string;
   private settingsPath: string;
   private sessionsPath: string;
+  private sessionWriter: DebouncedJsonWriter;
   private settings!: AppSettings;
   private sessions: AgentSession[] = [];
   private keepSession?: (id: string) => boolean;
@@ -49,6 +51,7 @@ export class AppStore {
     fs.mkdirSync(this.snapshotDir, { recursive: true });
     this.settingsPath = path.join(this.dataDir, 'settings.json');
     this.sessionsPath = path.join(this.dataDir, 'sessions.json');
+    this.sessionWriter = new DebouncedJsonWriter(this.sessionsPath, 180);
     this.load();
   }
 
@@ -135,9 +138,13 @@ export class AppStore {
       slashWorkflows: []
     };
 
-    if (fs.existsSync(this.settingsPath)) {
+    const loadedSettings = readJsonWithBackupRecovery<Record<string, any>>(
+      this.settingsPath,
+      (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v))
+    );
+    if (loadedSettings.data) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf-8'));
+        const parsed = loadedSettings.data;
         const rawApiKey = String(parsed.ai?.apiKey || '');
         const rawGrounderKey = String(parsed.ai?.grounderApiKey || '');
         const rawMailPassword = String(parsed.mail?.appPassword || '');
@@ -184,9 +191,10 @@ export class AppStore {
       this.saveSettings();
     }
 
-    if (fs.existsSync(this.sessionsPath)) {
+    const loadedSessions = readJsonWithBackupRecovery<AgentSession[]>(this.sessionsPath, Array.isArray);
+    if (loadedSessions.data) {
       try {
-        this.sessions = JSON.parse(fs.readFileSync(this.sessionsPath, 'utf-8'));
+        this.sessions = loadedSessions.data;
         let interrupted = false;
         for (const session of this.sessions) {
           for (const message of session.messages ?? []) {
@@ -405,7 +413,7 @@ export class AppStore {
       mail: settings.mail ? { ...settings.mail, appPassword: encryptPrivateCredential(settings.mail.appPassword) } : undefined,
       mcpServers: encryptedMcp
     };
-    fs.writeFileSync(this.settingsPath, JSON.stringify(diskCopy, null, 2), 'utf-8');
+    writeJsonAtomicSync(this.settingsPath, diskCopy, { backup: true, mode: 0o600 });
   }
 
   getSessions(): AgentSession[] {
@@ -455,8 +463,8 @@ export class AppStore {
     this.saveSessions();
   }
 
-  private saveSessions(durable = false): void {
-    const compact = this.sessions.map((s) => ({
+  private buildCompactSessions(): AgentSession[] {
+    return this.sessions.map((s) => ({
       ...s,
       screenActions: (s.screenActions || []).map((act, idx) =>
         idx < 6 ? act : { ...act, screenshotDataUrl: undefined }
@@ -466,18 +474,17 @@ export class AppStore {
         toolCalls: m.toolCalls?.map((tc) => ({ ...tc, screenshotDataUrl: undefined }))
       }))
     }));
-    const temporary = this.sessionsPath + '.tmp';
-    try {
-      const descriptor = fs.openSync(temporary, 'w', 0o600);
-      try {
-        fs.writeFileSync(descriptor, JSON.stringify(compact, null, 2), 'utf-8');
-        if (durable) fs.fsyncSync(descriptor);
-      } finally {
-        fs.closeSync(descriptor);
-      }
-      fs.renameSync(temporary, this.sessionsPath);
-    } finally {
-      fs.rmSync(temporary, { force: true });
+  }
+
+  private saveSessions(durable = false): void {
+    if (durable) {
+      this.sessionWriter.flushSync(this.buildCompactSessions(), true);
+    } else {
+      this.sessionWriter.schedule(() => this.buildCompactSessions());
     }
+  }
+
+  flushSync(): void {
+    this.sessionWriter.flushSync(this.buildCompactSessions(), true);
   }
 }

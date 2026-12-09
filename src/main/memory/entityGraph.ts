@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { MemoryItem, ToolCallEntry } from '../../shared/types';
+import { readJsonWithBackupRecovery, writeJsonAtomicSync } from '../store/atomicPersistence';
 
 export type EntityKind = 'person' | 'file' | 'topic';
 export type EntityRelation = 'sent_file' | 'messaged' | 'produced_for' | 'related_file';
@@ -320,20 +321,28 @@ export function recallEntityGraphContext(
   return `\n【🕸️ 个人情境实体记忆图谱（自动关联联系人、历史发送文件与常用渠道，可直接引用无需反复询问用户）】：\n${lines.join('\n')}`;
 }
 
+const graphMemoryCache = new Map<string, EntityGraphData>();
+
 export function loadEntityGraph(filePath: string): EntityGraphData {
-  try {
-    if (!fs.existsSync(filePath)) return createEmptyEntityGraph();
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    if (parsed && Array.isArray(parsed.nodes) && Array.isArray(parsed.edges)) {
-      return parsed as EntityGraphData;
-    }
-  } catch {}
-  return createEmptyEntityGraph();
+  const cached = graphMemoryCache.get(filePath);
+  if (cached) return cached;
+  const { data } = readJsonWithBackupRecovery<EntityGraphData>(
+    filePath,
+    (v: any) => Boolean(v && Array.isArray(v.nodes) && Array.isArray(v.edges))
+  );
+  const graph = data || createEmptyEntityGraph();
+  graphMemoryCache.set(filePath, graph);
+  return graph;
 }
 
 export function saveEntityGraph(filePath: string, graph: EntityGraphData): void {
+  graphMemoryCache.set(filePath, graph);
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(graph, null, 2), 'utf-8');
+    writeJsonAtomicSync(filePath, graph, { backup: true, mode: 0o600 });
   } catch {}
+}
+
+export function clearEntityGraphCache(filePath?: string): void {
+  if (filePath) graphMemoryCache.delete(filePath);
+  else graphMemoryCache.clear();
 }

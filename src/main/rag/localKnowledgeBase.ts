@@ -746,14 +746,38 @@ export class LocalKnowledgeBase {
         }
         const files = this.collectCandidateFiles(resolved);
         const limit = Math.max(0, MAX_CHUNKS - this.chunks.filter((chunk) => chunk.sourceId !== id).length);
+        const prevVersions = this.versions.get(id);
+        const prevChunksByFile = new Map<string, StoredChunk[]>();
+        if (prevVersions) {
+          for (const ch of this.chunks) {
+            if (ch.sourceId !== id) continue;
+            const list = prevChunksByFile.get(ch.sourcePath) || [];
+            list.push(ch);
+            prevChunksByFile.set(ch.sourcePath, list);
+          }
+        }
+        const newChunksToEmbed: StoredChunk[] = [];
         for (const file of files) {
           const version = fileVersion(file);
           if (!version) continue;
-          chunks.push(...this.splitIntoChunks(id, file, await this.extractDocumentText(file)));
+          const reused = prevVersions?.get(file) === version ? prevChunksByFile.get(file) : undefined;
+          if (reused && reused.length > 0) {
+            chunks.push(...reused);
+            // Re-embed only if vectors were previously missing
+            if (reused.some((c) => !c.vector?.length)) {
+              newChunksToEmbed.push(...reused.filter((c) => !c.vector?.length));
+            }
+          } else {
+            const fresh = this.splitIntoChunks(id, file, await this.extractDocumentText(file));
+            chunks.push(...fresh);
+            newChunksToEmbed.push(...fresh);
+          }
           versions.set(file, version);
           if (chunks.length >= limit) break;
         }
-        if (aiConfig || bundledEmbeddingReady()) await this.embedChunks(chunks.slice(0, limit), aiConfig);
+        if ((aiConfig || bundledEmbeddingReady()) && newChunksToEmbed.length > 0) {
+          await this.embedChunks(newChunksToEmbed.slice(0, limit), aiConfig);
+        }
         if (this.closed || !this.sources.includes(previous ?? source)) return this.getStatus();
         this.chunks = this.chunks.filter((chunk) => chunk.sourceId !== id).concat(chunks.slice(0, limit));
         this.versions.set(id, versions);

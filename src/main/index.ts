@@ -3068,6 +3068,7 @@ app.on('before-quit', () => {
   pluginManager?.destroy();
   knowledgeBase?.destroy();
   selectionCompanion?.destroy();
+  store?.flushSync();
   globalShortcut.unregisterAll();
 });
 

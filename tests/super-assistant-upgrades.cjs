@@ -38,7 +38,8 @@ buildSync({
       "export { distillWorkflowFromTurn, adviseSelfHealingFallback } from './src/main/agent/skillDistiller';",
       "export { estimateTokens, packSystemPromptSections, compactToolSpecsForLocalModel } from './src/main/agent/contextBudget';",
       "export { BUILTIN_TOOL_SPECS } from './src/main/agent/tools/builtinTools';",
-      "export { assertSafeOutboundUrl, redactSecrets, buildMacSeatbeltProfile } from './src/main/security/securityGuard';"
+      "export { assertSafeOutboundUrl, redactSecrets, buildMacSeatbeltProfile } from './src/main/security/securityGuard';",
+      "export { writeJsonAtomicSync, readJsonWithBackupRecovery } from './src/main/store/atomicPersistence';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -109,7 +110,9 @@ const {
   BUILTIN_TOOL_SPECS,
   assertSafeOutboundUrl,
   redactSecrets,
-  buildMacSeatbeltProfile
+  buildMacSeatbeltProfile,
+  writeJsonAtomicSync,
+  readJsonWithBackupRecovery
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1290,6 +1293,40 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.match(sbProfile, /\(deny file-write\*\)/);
   assert.match(sbProfile, /\(deny network-outbound\)/);
   console.log('PASS 25. macOS Seatbelt kernel sandbox blocks escape writes, SSRF guard blocks metadata/LAN, and secrets are redacted');
+
+  // 26. Deep Opt #3: Atomic Persistence with .bak Self-Healing + Incremental KB Re-indexing
+  const atomicFile = path.join(scratch, 'atomic-state.json');
+  writeJsonAtomicSync(atomicFile, { version: 1, label: 'v1' }, { backup: true });
+  writeJsonAtomicSync(atomicFile, { version: 2, label: 'v2' }, { backup: true });
+  assert.ok(fs.existsSync(atomicFile + '.bak'));
+  // Simulate crash corruption of primary file
+  fs.writeFileSync(atomicFile, '{corrupted_json', 'utf-8');
+  const recovered = readJsonWithBackupRecovery(atomicFile, (v) => Boolean(v && typeof v === 'object'));
+  assert.equal(recovered.recoveredFromBackup, true);
+  assert.equal(recovered.data.version, 1);
+  // Primary should now be self-healed
+  assert.equal(JSON.parse(fs.readFileSync(atomicFile, 'utf-8')).version, 1);
+
+  const kbIncDir = path.join(scratch, 'kb-inc-folder');
+  fs.mkdirSync(kbIncDir, { recursive: true });
+  fs.writeFileSync(path.join(kbIncDir, 'doc1.md'), '# 项目A\n核心代号：ALPHA_999', 'utf-8');
+  fs.writeFileSync(path.join(kbIncDir, 'doc2.md'), '# 项目B\n核心代号：BETA_111', 'utf-8');
+  const kbInc = new LocalKnowledgeBase(undefined, path.join(scratch, 'kb-inc-store'));
+  try {
+    await kbInc.addAndIndexSource(kbIncDir);
+    const hitsBefore = await kbInc.search('ALPHA_999', 2);
+    assert.ok(hitsBefore.some((h) => h.snippet.includes('ALPHA_999')));
+    // Modify only doc2; doc1 stays identical and is reused incrementally
+    fs.writeFileSync(path.join(kbIncDir, 'doc2.md'), '# 项目B更新\n核心代号：BETA_222', 'utf-8');
+    await kbInc.addAndIndexSource(kbIncDir);
+    const hitsAlpha = await kbInc.search('ALPHA_999', 2);
+    const hitsBeta = await kbInc.search('BETA_222', 2);
+    assert.ok(hitsAlpha.some((h) => h.snippet.includes('ALPHA_999')));
+    assert.ok(hitsBeta.some((h) => h.snippet.includes('BETA_222')));
+  } finally {
+    kbInc.destroy();
+  }
+  console.log('PASS 26. Atomic JSON persistence auto-heals from .bak and KB incrementally skips unchanged files');
 }
 
 app.whenReady().then(async () => {
