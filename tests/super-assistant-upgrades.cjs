@@ -45,7 +45,8 @@ buildSync({
       "export { appendTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from './src/main/store/telemetryStore';",
       "export { buildLocalTextServerArgs, getBundledTextRuntimeState } from './src/main/models/offlineModels';",
       "export { exportPersonalBackupBundle, parsePersonalBackupBundle, mergePersonalBackup } from './src/main/store/profileBackup';",
-      "export { validateInteractiveCanvasHtml, executeInteractiveCanvasTool } from './src/main/agent/tools/interactiveCanvas';"
+      "export { validateInteractiveCanvasHtml, executeInteractiveCanvasTool } from './src/main/agent/tools/interactiveCanvas';",
+      "export { scheduleDagWaves, SubAgentSwarmRunner } from './src/main/agent/subAgentSwarm';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -132,7 +133,9 @@ const {
   parsePersonalBackupBundle,
   mergePersonalBackup,
   validateInteractiveCanvasHtml,
-  executeInteractiveCanvasTool
+  executeInteractiveCanvasTool,
+  scheduleDagWaves,
+  SubAgentSwarmRunner
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1507,6 +1510,56 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.match(canvasPreview?.html || '', /Content-Security-Policy/);
   assert.match(canvasPreview?.html || '', /default-src 'none'/);
   console.log('PASS 31. Generative UI interactive canvas enforces strict CSP sandbox, blocks network/cookies, and renders inline');
+
+  // 32. Paradigm Leap #2: General Multi-Agent DAG Swarm (topological parallel waves + upstream context handoff + cycle safety)
+  const waves = scheduleDagWaves([
+    { id: 'r1', title: '调研竞品A', specialty: 'researcher', prompt: '查A价格' },
+    { id: 'r2', title: '调研竞品B', specialty: 'researcher', prompt: '查B价格' },
+    { id: 'analyze', title: '汇总对比', specialty: 'analyst', dependsOn: ['r1', 'r2'], prompt: '对比A和B' },
+    { id: 'deck', title: '交付看板', specialty: 'writer', dependsOn: ['analyze'], prompt: '做汇报' }
+  ]);
+  assert.equal(waves.length, 3);
+  assert.deepEqual(waves[0].map((n) => n.taskId).sort(), ['r1', 'r2']);
+  assert.deepEqual(waves[1].map((n) => n.taskId), ['analyze']);
+  assert.deepEqual(waves[2].map((n) => n.taskId), ['deck']);
+
+  // Cycle safety check
+  const cyclicWaves = scheduleDagWaves([
+    { id: 'a', title: 'A', dependsOn: ['b'], prompt: 'A' },
+    { id: 'b', title: 'B', dependsOn: ['a'], prompt: 'B' }
+  ]);
+  assert.equal(cyclicWaves.length, 1);
+  assert.equal(cyclicWaves[0].length, 2);
+
+  // Live 2-wave DAG execution verifying Wave 2 receives Wave 1 outputs
+  const seenPrompts = [];
+  const swarmRunner = new SubAgentSwarmRunner({
+    modelRouter: {
+      usesBundledText: () => true,
+      streamChatWithTools: async (_cfg, msgs) => {
+        const userText = msgs[msgs.length - 1].content;
+        seenPrompts.push(userText);
+        if (userText.includes('查A价格')) return { content: '竞品A定价 ¥299/月', toolCalls: [], usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } };
+        if (userText.includes('查B价格')) return { content: '竞品B定价 ¥199/月', toolCalls: [], usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } };
+        return { content: '综合结论：竞品B比竞品A便宜 ¥100/月', toolCalls: [], usage: { promptTokens: 20, completionTokens: 20, totalTokens: 40 } };
+      }
+    },
+    pluginManager: { getDynamicToolSpecs: () => [], isDynamicPluginTool: () => false },
+    knowledgeBase: {}
+  });
+  const swarmReport = await swarmRunner.runParallelTasks(
+    [
+      { id: 'r1', title: '调研竞品A', specialty: 'researcher', prompt: '查A价格' },
+      { id: 'r2', title: '调研竞品B', specialty: 'researcher', prompt: '查B价格' },
+      { id: 'synth', title: '对比汇总', specialty: 'analyst', dependsOn: ['r1', 'r2'], prompt: '汇总价格差' }
+    ],
+    { provider: 'openai', baseUrl: '', apiKey: '', mainModel: 'mock', coderModel: '', visionModel: '', systemPrompt: '' },
+    { workspaceDir: scratch, currentCwd: scratch, signal: new AbortController().signal },
+    () => {}
+  );
+  assert.match(swarmReport, /共 2 个阶段 \/ 3 名专家协同/);
+  assert.ok(seenPrompts.some((p) => p.includes('竞品A定价 ¥299/月') && p.includes('竞品B定价 ¥199/月')), 'Wave 2 must receive both Wave 1 outputs');
+  console.log('PASS 32. General Multi-Agent DAG Swarm schedules parallel specialist waves and injects upstream evidence into downstream stages');
 }
 
 app.whenReady().then(async () => {

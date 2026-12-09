@@ -81,6 +81,16 @@ export const BUILTIN_SLASH_WORKFLOWS: CustomSlashWorkflow[] = [
       '请使用 render_interactive_canvas 工具，围绕用户的需求（{{args}}）设计并渲染一个美观、精致、可交互的离线 HTML+CSS+JS 活画布（支持滑块调参/实时重算/标签筛选/可视化条形图，严禁外部脚本与网络请求），并在文字中简短说明操作亮点。',
     icon: '🎨',
     builtin: true
+  },
+  {
+    id: 'wf_swarm_team',
+    command: '团队并行',
+    title: '多专家 DAG 并行军团（调研 + 分析 + 交付一体）',
+    description: '把复杂目标自动拆解给多名并行专家分阶段协同执行并统一汇总交付',
+    promptTemplate:
+      '请调用 dispatch_subagents 工具，将以下复杂目标拆解为多阶段 DAG 并行专家团队协同完成：{{args}}\n编排要求：第 1 阶段派生 2~3 名并行专家（如 specialty="researcher" 各自负责不同竞品/信息源或本地知识库）；第 2 阶段派生 1 名汇总专家（specialty="analyst" 或 "writer"，通过 dependsOn 依赖第 1 阶段全部节点）完成数据对比计算、文档或交互式看板交付。完成后给我一份精炼总览。',
+    icon: '🐝',
+    builtin: true
   }
 ];
 

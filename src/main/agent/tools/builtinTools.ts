@@ -1000,22 +1000,33 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'dispatch_subagents',
       description:
-        '【多智能体并行协同集群 (Sub-Agents + Git Worktree)】面对包含多个独立子方向的大任务（如同时分析多个模块、并行检索汇总多份资料、或在独立 Git Worktree 分支中并行修改测试代码），一次性派生最多 5 个后台子智能体并行执行并汇总报告，桌面宠物将同步展示并行进度条！',
+        '【通用多专家 DAG 并行军团 (General Multi-Agent Swarm)】面对复杂办公/研究/开发重任务（如并行调研多个竞品 + 数据分析师在沙箱算表画图 + 文档设计师产出 PPT/交互看板），一次性派生最多 6 名专职专家分阶段并行协作：通过 id + dependsOn 声明依赖波次，下游专家自动继承上游实证结果！',
       parameters: {
         type: 'object',
         properties: {
           tasks: {
             type: 'array',
-            description: '并行执行的子任务数组（2～5 个）',
+            description: '并行/分阶段专家子任务数组（2～6 个）',
             items: {
               type: 'object',
               properties: {
+                id: { type: 'string', description: '可选唯一节点 ID（供下游 dependsOn 引用，如 research_a / analyze）' },
                 title: { type: 'string', description: '子任务简短标题（显示在并行进度条上）' },
-                role: { type: 'string', description: '子智能体角色，如 代码审计专员 / 资料调研员' },
-                prompt: { type: 'string', description: '交给该子智能体的详细独立指令' },
+                role: { type: 'string', description: '专家角色名，如 竞品调研员 / 数据分析师 / PPT设计师' },
+                specialty: {
+                  type: 'string',
+                  enum: ['researcher', 'analyst', 'writer', 'files', 'general'],
+                  description: '专长工具包：researcher(联网与知识库) / analyst(代码沙箱与图表) / writer(PPT/文档/交互看板) / files(文件批处理) / general(全能)'
+                },
+                dependsOn: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: '可选：需等待完成的上游任务 id 列表（留空则第 1 阶段立即并行起跑）'
+                },
+                prompt: { type: 'string', description: '交给该专家的详细指令' },
                 isolateGitWorktree: {
                   type: 'boolean',
-                  description: '若涉及并行修改 Git 仓库文件，设为 true 自动挂载独立 Git Worktree 目录防冲突'
+                  description: '若涉及并行修改 Git 仓库代码，设为 true 自动挂载独立 Git Worktree 防冲突'
                 }
               },
               required: ['title', 'prompt']
