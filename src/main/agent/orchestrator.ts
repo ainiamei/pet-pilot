@@ -18,6 +18,13 @@ import { executeImMessengerTool } from './imMessengerTool';
 import { executeNativeDesktopSkill } from './nativeDesktopSkills';
 import { executeSystemQuickTool } from './tools/systemQuickTools';
 import { expandSlashWorkflow, formatProfileCardsForPrompt } from '../../shared/universalWorkflows';
+import {
+  learnEntitiesFromTurn,
+  loadEntityGraph,
+  recallEntityGraphContext,
+  saveEntityGraph,
+  type EntityGraphData
+} from '../memory/entityGraph';
 import { PersonalAgendaConnector } from '../connectors/personalAgenda';
 import { WinAgendaConnector } from '../connectors/winAgenda';
 import { inferTaskIntent, intentGuidance, missingIntentSources, orderIntentTools } from './taskIntent';
@@ -1483,6 +1490,10 @@ export class AgentOrchestrator {
       recalledMemoryIds = memory?.ids ?? [];
       const memoryBlock = memory?.text ? `\n【与当前请求相关的用户偏好和事实】\n${memory.text}` : '';
       const profileCardsBlock = restricted ? '' : formatProfileCardsForPrompt(original.content, settings.profileCards);
+      const entityGraphPath = path.join(path.dirname(this.store.getWorkflowFile()), 'entity-graph.json');
+      const entityGraphBlock = restricted
+        ? ''
+        : recallEntityGraphContext(loadEntityGraph(entityGraphPath), original.content, settings.memories);
 
       const pluginHintBlock =
         dynamicPluginTools.length > 0
@@ -1553,6 +1564,7 @@ export class AgentOrchestrator {
         lesson?.hints.length ? ['【相似任务的核验经验】', ...lesson.hints].join('\n') : '',
         memoryBlock,
         profileCardsBlock,
+        entityGraphBlock,
         todoBlock,
         ragBlock,
         pluginHintBlock,
@@ -2910,8 +2922,21 @@ ${message.attachmentDescription}` : '';
         this.activeSessionId = undefined;
         this.stopShakeMonitor();
       }
-      if (!imageRequest && !imagePreview && !searchRequest && !weChatMessage && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
-        this.learnAfterTurn(session.id, original, recalledMemoryIds);
+      if (!imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
+        if (!weChatMessage) {
+          this.learnAfterTurn(session.id, original, recalledMemoryIds);
+        }
+        try {
+          const graphFile = path.join(path.dirname(this.store.getWorkflowFile()), 'entity-graph.json');
+          const graph: EntityGraphData = loadEntityGraph(graphFile);
+          const changed = learnEntitiesFromTurn(graph, {
+            prompt: original.content,
+            toolCalls: assistantMsg.toolCalls,
+            artifacts: assistantMsg.artifacts,
+            directWeChatRecipient: weChatMessage?.recipient
+          });
+          if (changed) saveEntityGraph(graphFile, graph);
+        } catch {}
       }
     }
 

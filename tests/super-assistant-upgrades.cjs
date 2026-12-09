@@ -32,7 +32,8 @@ buildSync({
       "export { canEscalateToCloud, evaluateHybridEscalation } from './src/main/agent/hybridEscalation';",
       "export { checkCodeSafety, executeCodeInterpreter } from './src/main/agent/tools/codeInterpreter';",
       "export { captureCrossAppRelayContext } from './src/main/agent/contextRelay';",
-      "export { buildPersistentBrowserLaunchArgs, getPersistentWorkBrowserProfileDir } from './src/main/drivers/browserLoginBridge';"
+      "export { buildPersistentBrowserLaunchArgs, getPersistentWorkBrowserProfileDir } from './src/main/drivers/browserLoginBridge';",
+      "export { createEmptyEntityGraph, learnEntitiesFromTurn, recallEntityGraphContext } from './src/main/memory/entityGraph';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -89,7 +90,10 @@ const {
   executeCodeInterpreter,
   captureCrossAppRelayContext,
   buildPersistentBrowserLaunchArgs,
-  getPersistentWorkBrowserProfileDir
+  getPersistentWorkBrowserProfileDir,
+  createEmptyEntityGraph,
+  learnEntitiesFromTurn,
+  recallEntityGraphContext
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1090,6 +1094,40 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.match(screenRelay.promptInjection, /Q4预算\.numbers/);
   assert.match(screenRelay.promptInjection, /研发部预算 38000/);
   console.log('PASS 20. Persistent work-browser CDP bridge & instant on-screen OCR companion relay work end-to-end');
+
+  // 21. P1-4: Living Personal Entity Context Graph (passive turn learning + alias fusion + 1-hop file recall)
+  const graph = createEmptyEntityGraph();
+  const learned = learnEntitiesFromTurn(graph, {
+    prompt: '把这份 2026Q4报价单.pdf 发给微信上的张明远',
+    toolCalls: [
+      {
+        name: 'im_messenger',
+        status: 'done',
+        args: {
+          app: 'wechat',
+          action: 'send_file',
+          target: '张明远',
+          filePath: '/Users/demo/Documents/2026Q4报价单.pdf'
+        }
+      }
+    ]
+  });
+  assert.equal(learned, true);
+  const aliasMems = [
+    {
+      id: 'm_alias_1',
+      category: 'contact',
+      subjectKey: 'contact_alias:wechat:张总',
+      content: '联系人称呼映射：「张总」→「张明远」',
+      updatedAt: Date.now()
+    }
+  ];
+  const graphPrompt = recallEntityGraphContext(graph, '把上次给张总那份报价改个日期再发给他', aliasMems);
+  assert.match(graphPrompt, /张明远/);
+  assert.match(graphPrompt, /张总/);
+  assert.match(graphPrompt, /\/Users\/demo\/Documents\/2026Q4报价单\.pdf/);
+  assert.match(graphPrompt, /wechat/);
+  console.log('PASS 21. Living entity graph links people, aliases, IM channels, and delivered files for 1-hop recall');
 }
 
 app.whenReady().then(async () => {
