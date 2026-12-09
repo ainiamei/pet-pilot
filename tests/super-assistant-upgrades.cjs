@@ -35,7 +35,9 @@ buildSync({
       "export { buildPersistentBrowserLaunchArgs, getPersistentWorkBrowserProfileDir } from './src/main/drivers/browserLoginBridge';",
       "export { createEmptyEntityGraph, learnEntitiesFromTurn, recallEntityGraphContext } from './src/main/memory/entityGraph';",
       "export { PersonalEvents } from './src/main/connectors/personalEvents';",
-      "export { distillWorkflowFromTurn, adviseSelfHealingFallback } from './src/main/agent/skillDistiller';"
+      "export { distillWorkflowFromTurn, adviseSelfHealingFallback } from './src/main/agent/skillDistiller';",
+      "export { estimateTokens, packSystemPromptSections, compactToolSpecsForLocalModel } from './src/main/agent/contextBudget';",
+      "export { BUILTIN_TOOL_SPECS } from './src/main/agent/tools/builtinTools';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -99,7 +101,11 @@ const {
   recallEntityGraphContext,
   PersonalEvents,
   distillWorkflowFromTurn,
-  adviseSelfHealingFallback
+  adviseSelfHealingFallback,
+  estimateTokens,
+  packSystemPromptSections,
+  compactToolSpecsForLocalModel,
+  BUILTIN_TOOL_SPECS
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1218,6 +1224,35 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.match(adviseSelfHealingFallback('read_file', 'ENOENT: no such file'), /find_files/);
   assert.match(adviseSelfHealingFallback('browser_control', '需要验证码登录'), /request_user_takeover/);
   console.log('PASS 23. Skill distillation generates 1-click /workflow drafts and layered self-healing advisor guides fallback pivots');
+
+  // 24. Deep Opt #1: Dynamic Context Budget Manager & Local 4B Tool Schema Slimming
+  const packed = packSystemPromptSections(
+    [
+      { id: 'core', priority: 1, required: true, content: '核心系统规范必须保留。' },
+      { id: 'relay', priority: 2, content: '当前前台窗口：报销单.xlsx 总额 1280 元。' },
+      { id: 'bloat', priority: 4, content: '冗长历史待办与低优插件列表。'.repeat(250) }
+    ],
+    220,
+    { isLocalCompact: true }
+  );
+  assert.ok(packed.prompt.includes('核心系统规范必须保留'));
+  assert.ok(packed.prompt.includes('报销单.xlsx'));
+  assert.ok(packed.droppedIds.includes('bloat'), 'low-priority overflow should be dropped under tight budget');
+  assert.ok(packed.usedTokens <= 220, `expected <= 220 tokens, got ${packed.usedTokens}`);
+  assert.ok(estimateTokens('测试中文Token估算') > 0);
+
+  const rawSchemaJson = JSON.stringify(BUILTIN_TOOL_SPECS);
+  const slimTools = compactToolSpecsForLocalModel(BUILTIN_TOOL_SPECS);
+  const slimSchemaJson = JSON.stringify(slimTools);
+  const rawTokens = estimateTokens(rawSchemaJson);
+  const slimTokens = estimateTokens(slimSchemaJson);
+  assert.equal(slimTools.length, BUILTIN_TOOL_SPECS.length);
+  assert.ok(slimTokens < rawTokens * 0.80, `expected >=20% token reduction, got ${slimTokens}/${rawTokens}`);
+  for (let i = 0; i < BUILTIN_TOOL_SPECS.length; i++) {
+    assert.equal(slimTools[i].function.name, BUILTIN_TOOL_SPECS[i].function.name);
+    assert.deepEqual(slimTools[i].function.parameters?.required, BUILTIN_TOOL_SPECS[i].function.parameters?.required);
+  }
+  console.log(`PASS 24. Dynamic context budget & 4B schema slimming cut tool tokens by ${Math.round((1 - slimTokens / rawTokens) * 100)}% (${rawTokens} -> ${slimTokens} tok) while preserving schema integrity`);
 }
 
 app.whenReady().then(async () => {
