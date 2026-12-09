@@ -436,6 +436,8 @@ export interface AIModelConfig {
   harnessLearningEnabled?: boolean;
   harnessFailureLearningEnabled?: boolean;
   localTextModelPath?: string;
+  localDraftModelPath?: string;
+  enableSpeculativeDecoding?: boolean;
   localImageModelPath?: string;
   provider: 'openai' | 'ollama';
   baseUrl: string;

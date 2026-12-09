@@ -23,15 +23,22 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
   const [visionDownloading, setVisionDownloading] = useState(false);
   const [visionProgress, setVisionProgress] = useState('');
   const [telemetry, setTelemetry] = useState<any>(null);
+  const [hwProfile, setHwProfile] = useState<any>(null);
   const [backupPassphrase, setBackupPassphrase] = useState('');
   const [backupBusy, setBackupBusy] = useState(false);
   const localTextModelPath = settings?.ai.localTextModelPath;
   const localImageModelPath = settings?.ai.localImageModelPath;
+  const enableSpeculativeDecoding = settings?.ai.enableSpeculativeDecoding;
   useEffect(() => {
     let active = true;
     window.pilotAPI?.getTelemetrySummary?.().then((s: any) => { if (active) setTelemetry(s); }).catch(() => {});
     return () => { active = false; };
   }, []);
+  useEffect(() => {
+    let active = true;
+    window.pilotAPI?.getHardwareBrainProfile?.().then((p: any) => { if (active) setHwProfile(p); }).catch(() => {});
+    return () => { active = false; };
+  }, [localTextModelPath, enableSpeculativeDecoding, offlineRevision]);
   useEffect(() => {
     const unsub = window.pilotAPI?.onOfflineVisionProgress?.((p: { percent: number; receivedMb: number; totalMb: number; status: string }) => {
       setVisionProgress(p.totalMb > 0 ? `${p.status} ${p.percent}% (${p.receivedMb}/${p.totalMb} MB)` : p.status);
@@ -171,6 +178,84 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
           setOfflineRevision((value) => value + 1);
           setDetectedModels([]);
         }} />
+        {hwProfile && (
+          <div
+            style={{
+              marginTop: 10,
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: '1px solid var(--line)',
+              background: 'var(--canvas)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+              <strong style={{ fontSize: 12.5 }}>🧠 本机算力画像与端侧大脑升舱</strong>
+              <span className="tier-tag">
+                {hwProfile.chipLabel} · {hwProfile.totalMemGb}GB 内存 · {hwProfile.tierLabel}
+              </span>
+            </div>
+            <div className="settings-hint" style={{ margin: 0 }}>{hwProfile.headline}</div>
+            {hwProfile.speculativeSupported && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={settings.ai.enableSpeculativeDecoding !== false}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      ai: { ...settings.ai, enableSpeculativeDecoding: e.target.checked }
+                    })
+                  }
+                />
+                🚀 启用推测解码加速（当选择 9B / 14B 外部 GGUF 主脑时，自动复用内置 4B 作为草稿模型提速 1.5–2×）
+                {hwProfile.speculativeActive && (
+                  <span className="tier-tag" style={{ color: '#10b981' }}>已激活</span>
+                )}
+              </label>
+            )}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 8 }}>
+              {(hwProfile.catalog || []).map((item: any) => (
+                <div
+                  key={item.id}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: `1px solid ${item.recommended ? 'var(--accent-border)' : 'var(--line)'}`,
+                    background: item.recommended ? 'var(--accent-bg)' : 'var(--raised)',
+                    fontSize: 11.5,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
+                    <strong>{item.name}</strong>
+                    {item.recommended && <span className="tier-tag">✨ 本机推荐</span>}
+                  </div>
+                  <div style={{ color: 'var(--muted)' }}>
+                    {item.sizeLabel} · 需 ≥{item.minRamGb}GB · {item.expectedSpeed}
+                  </div>
+                  <div style={{ lineHeight: 1.45 }}>{item.summary}</div>
+                  {!item.builtIn && (
+                    <div style={{ marginTop: 2 }}>
+                      <a
+                        href={item.downloadUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ color: 'var(--accent-text)', textDecoration: 'underline' }}
+                      >
+                        前往镜像下载 GGUF →
+                      </a>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="grid-2" style={{ marginTop: 8 }}>
           <div className="form-field">
             <label>接口协议</label>

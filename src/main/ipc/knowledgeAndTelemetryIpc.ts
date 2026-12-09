@@ -8,6 +8,7 @@ import {
   removeEntityNode,
   saveEntityGraph
 } from '../memory/entityGraph';
+import { assessHardwareBrainProfile } from '../models/hardwareBrainAdvisor';
 import { listPersonalPresetFolders, type LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import type { AppStore } from '../store/appStore';
 import { buildInlineArtifactPreview } from '../store/artifactPreview';
@@ -72,6 +73,15 @@ export function registerKnowledgeAndTelemetryIpc(deps: KnowledgeAndTelemetryIpcD
   ipcMain.handle('pilot:telemetry-clear', () => {
     clearTurnTelemetry(getTelemetryFile());
     return summarizeTelemetry([]);
+  });
+
+  // Hardware-Adaptive Local Brain Tier Advisor & Speculative Decoding Status
+  ipcMain.handle('pilot:hardware-brain-profile', () => {
+    const ai = store.getSettings().ai;
+    return assessHardwareBrainProfile({
+      currentModelPath: ai.localTextModelPath,
+      speculativeEnabled: ai.enableSpeculativeDecoding !== false
+    });
   });
 
   // Encrypted Personal Asset Backup Export & Cross-Machine Migration Import

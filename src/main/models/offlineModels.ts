@@ -21,7 +21,10 @@ export const constrainedMac = process.platform === 'darwin' && totalmem() <= 8 *
 export const bundledCpu = process.platform !== 'darwin' || constrainedMac;
 export const bundledCpuThreads = String(Math.min(8, availableParallelism()));
 
-type ModelPaths = Pick<AIModelConfig, 'localTextModelPath' | 'localImageModelPath'>;
+type ModelPaths = Pick<
+  AIModelConfig,
+  'localTextModelPath' | 'localDraftModelPath' | 'enableSpeculativeDecoding' | 'localImageModelPath'
+>;
 
 let versionsRoot: string | undefined;
 let versions: ModelVersionStore | undefined;
@@ -48,11 +51,31 @@ function files(config: ModelPaths = {}) {
   const bundledMmproj = path.join(root, 'models', 'text-mmproj.gguf');
   const userMmproj = path.join(app.getPath('userData'), 'offline-models', 'text-mmproj.gguf');
   const textMmproj = fileInfo(userMmproj) ? userMmproj : fileInfo(bundledMmproj) ? bundledMmproj : undefined;
+  const bundledText = path.join(root, 'models', 'text.gguf');
+  const activeText = managedText?.file ?? selectedText ?? bundledText;
+  const explicitDraft = modelPath(config.localDraftModelPath, '.gguf');
+  const autoDraft =
+    config.enableSpeculativeDecoding !== false &&
+    !constrainedMac &&
+    !bundledCpu &&
+    fileInfo(bundledText) &&
+    path.resolve(activeText) !== path.resolve(bundledText)
+      ? bundledText
+      : undefined;
+  const candidateDraft = explicitDraft ?? autoDraft;
+  const draftText =
+    config.enableSpeculativeDecoding !== false &&
+    candidateDraft &&
+    path.resolve(candidateDraft) !== path.resolve(activeText)
+      ? candidateDraft
+      : undefined;
   return {
     server: path.join(root, 'llama', 'llama-server' + exe),
     embedding: path.join(root, 'models', 'embedding.gguf'),
     diffusion: path.join(root, 'diffusion', 'sd-cli' + exe),
-    text: managedText?.file ?? selectedText ?? path.join(root, 'models', 'text.gguf'),
+    text: activeText,
+    bundledText,
+    draftText,
     textMmproj,
     image: managedImage?.file ?? selectedImage ?? path.join(root, 'models', 'image.safetensors'),
     textAlias: managedText ? 'PetPilot-Managed' : selectedText ? 'PetPilot-Local' : textModel,
@@ -163,6 +186,7 @@ export function buildLocalTextServerArgs(opts: {
   port: number;
   embeddings?: boolean;
   mmproj?: string;
+  draftModel?: string;
   platform?: NodeJS.Platform;
   isConstrainedMac?: boolean;
   isBundledCpu?: boolean;
@@ -193,6 +217,19 @@ export function buildLocalTextServerArgs(opts: {
       args.push('--mmproj', opts.mmproj, '--image-max-tokens', isBundledCpu ? '512' : '1024');
       if (isBundledCpu) args.push('--no-mmproj-offload');
     }
+    if (
+      opts.draftModel &&
+      !isConstrainedMac &&
+      !isBundledCpu &&
+      path.resolve(opts.draftModel) !== path.resolve(opts.text)
+    ) {
+      args.push(
+        '--spec-draft-model', opts.draftModel,
+        '--spec-draft-ngl', '99',
+        '--spec-draft-n-max', '6',
+        '--spec-draft-n-min', '1'
+      );
+    }
     if (platform === 'darwin') {
       args.push('--n-gpu-layers', isConstrainedMac ? '0' : '99');
     }
@@ -217,7 +254,16 @@ function scheduleTextIdleUnload(instance: LocalServer, idleMs = TEXT_IDLE_UNLOAD
   textIdle.unref();
 }
 
-async function startServer(instance: LocalServer, server: string, text: string, model: string, signal?: AbortSignal, embeddings = false, mmproj?: string) {
+async function startServer(
+  instance: LocalServer,
+  server: string,
+  text: string,
+  model: string,
+  signal?: AbortSignal,
+  embeddings = false,
+  mmproj?: string,
+  draftModel?: string
+) {
   const isCurrent = () => !quitting && !signal?.aborted && (activeServer === instance || probeServer === instance || embeddingServer === instance);
   const port = await localPort();
   signal?.throwIfAborted();
@@ -225,12 +271,14 @@ async function startServer(instance: LocalServer, server: string, text: string, 
   const baseUrl = `http://127.0.0.1:${port}`;
   const apiKey = randomBytes(24).toString('hex');
   const validMmproj = !embeddings && mmproj && fileInfo(mmproj) ? mmproj : undefined;
+  const validDraft = !embeddings && draftModel && fileInfo(draftModel) ? draftModel : undefined;
   const args = buildLocalTextServerArgs({
     text,
     model,
     port,
     embeddings,
-    mmproj: validMmproj
+    mmproj: validMmproj,
+    draftModel: validDraft
   });
   const child = spawn(server, args, { cwd: path.dirname(server), windowsHide: true,
     env: { ...nativeEnv(), LLAMA_API_KEY: apiKey }, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -283,13 +331,13 @@ export async function withBundledText<T>(
   runInference: (resolved: AIModelConfig) => Promise<T>
 ): Promise<T> {
   signal?.throwIfAborted();
-  const { server, text, textAlias, textMmproj } = files(config);
+  const { server, text, textAlias, textMmproj, draftText } = files(config);
   const info = fileInfo(text);
   if (!info || !fileInfo(server)) throw new Error('没有找到内置推理引擎或模型，请安装包含模型的离线版。');
   if (quitting) throw new Error('应用正在退出。');
 
   const mmInfo = textMmproj ? fileInfo(textMmproj) : undefined;
-  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size, textMmproj || '', mmInfo?.size || 0].join('\n');
+  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size, textMmproj || '', mmInfo?.size || 0, draftText || ''].join('\n');
   if (activeServer && activeServer.identity !== identity) {
     if (activeServer.users) throw new Error('正在使用原模型。请在推理结束后切换模型。');
     activeServer.child?.kill();
@@ -297,7 +345,7 @@ export async function withBundledText<T>(
   }
   const instance = activeServer ??= { identity, users: 0 };
   clearTimeout(textIdle);
-  const startup = instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj).then((conn) => {
+  const startup = instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj, draftText).then((conn) => {
     if (activeServer === instance) textWarmReady = true;
     return conn;
   }).catch((error) => {
@@ -347,16 +395,16 @@ export function getBundledTextRuntimeState(): {
 export async function prewarmBundledText(config: AIModelConfig): Promise<boolean> {
   if (quitting || constrainedMac || activeServer || textWarming) return Boolean(textWarmReady && activeServer);
   if (!useBundledText(config) && !allowBundledFallback(config)) return false;
-  const { server, text, textAlias, textMmproj } = files(config);
+  const { server, text, textAlias, textMmproj, draftText } = files(config);
   const info = fileInfo(text);
   if (!info || !fileInfo(server)) return false;
 
   const mmInfo = textMmproj ? fileInfo(textMmproj) : undefined;
-  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size, textMmproj || '', mmInfo?.size || 0].join('\n');
+  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size, textMmproj || '', mmInfo?.size || 0, draftText || ''].join('\n');
   const instance = activeServer ??= { identity, users: 0 };
   textWarming = true;
   try {
-    await (instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj).then((conn) => {
+    await (instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj, draftText).then((conn) => {
       if (activeServer === instance) textWarmReady = true;
       return conn;
     }).catch((error) => {

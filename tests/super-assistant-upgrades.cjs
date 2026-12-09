@@ -47,7 +47,8 @@ buildSync({
       "export { exportPersonalBackupBundle, parsePersonalBackupBundle, mergePersonalBackup } from './src/main/store/profileBackup';",
       "export { validateInteractiveCanvasHtml, executeInteractiveCanvasTool } from './src/main/agent/tools/interactiveCanvas';",
       "export { scheduleDagWaves, SubAgentSwarmRunner } from './src/main/agent/subAgentSwarm';",
-      "export { classifyVoiceUtterance, buildVoiceActionPrompt, formatSpokenActionSummary } from './src/main/voice/voiceActionRouter';"
+      "export { classifyVoiceUtterance, buildVoiceActionPrompt, formatSpokenActionSummary } from './src/main/voice/voiceActionRouter';",
+      "export { assessHardwareBrainProfile } from './src/main/models/hardwareBrainAdvisor';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -139,7 +140,8 @@ const {
   SubAgentSwarmRunner,
   classifyVoiceUtterance,
   buildVoiceActionPrompt,
-  formatSpokenActionSummary
+  formatSpokenActionSummary,
+  assessHardwareBrainProfile
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1592,6 +1594,80 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.ok(!spokenSummary.includes('```') && !spokenSummary.includes('https://') && !spokenSummary.includes('/Users/'), 'TTS summary should strip code fences, URLs, and raw file paths');
   assert.match(spokenSummary, /18,400 元/);
   console.log('PASS 33. Live Screen + Voice Action Copilot routes actionable voice commands, enriches live screen OCR, and formats crisp TTS summaries');
+
+  // 34. Paradigm Leap #4: Hardware-Adaptive Local Brain Tier Advisor + Speculative Decoding (--spec-draft-model)
+  const hw8 = assessHardwareBrainProfile({
+    totalMemBytes: 8 * 2 ** 30,
+    cpuModel: 'Apple M2',
+    cpuCores: 8,
+    platform: 'darwin',
+    arch: 'arm64'
+  });
+  assert.equal(hw8.tier, 'compact_4b');
+  assert.equal(hw8.recommendedModelId, 'qwen35_4b');
+  assert.equal(hw8.speculativeSupported, false);
+
+  const hw16 = assessHardwareBrainProfile({
+    totalMemBytes: 16 * 2 ** 30,
+    cpuModel: 'Apple M3 Pro',
+    cpuCores: 12,
+    platform: 'darwin',
+    arch: 'arm64'
+  });
+  assert.equal(hw16.tier, 'balanced_9b');
+  assert.equal(hw16.recommendedModelId, 'qwen35_9b');
+  assert.equal(hw16.speculativeSupported, true);
+
+  const hw32 = assessHardwareBrainProfile({
+    totalMemBytes: 32 * 2 ** 30,
+    cpuModel: 'Apple M4 Max',
+    cpuCores: 16,
+    platform: 'darwin',
+    arch: 'arm64',
+    currentModelPath: '/models/qwen3-14b-q4_k_m.gguf',
+    bundledModelPath: '/models/text.gguf',
+    speculativeEnabled: true
+  });
+  assert.equal(hw32.tier, 'flagship_14b_speculative');
+  assert.equal(hw32.recommendedModelId, 'qwen3_14b');
+  assert.equal(hw32.speculativeActive, true);
+
+  // Speculative decoding CLI args when separate 14B main + 4B draft exist on Apple Silicon
+  const specArgs = buildLocalTextServerArgs({
+    text: '/models/qwen3-14b-q4_k_m.gguf',
+    draftModel: '/models/text.gguf',
+    model: 'PetPilot-Local',
+    port: 19999,
+    platform: 'darwin',
+    isConstrainedMac: false,
+    isBundledCpu: false
+  });
+  assert.ok(specArgs.includes('--spec-draft-model') && specArgs.includes('/models/text.gguf'));
+  assert.ok(specArgs.includes('--spec-draft-ngl') && specArgs.includes('--spec-draft-n-max'));
+
+  // Guard: never self-pair the same model as its own draft or enable on 8GB constrained Mac
+  const selfPairArgs = buildLocalTextServerArgs({
+    text: '/models/text.gguf',
+    draftModel: '/models/text.gguf',
+    model: 'Qwen3.5-4B',
+    port: 19999,
+    platform: 'darwin',
+    isConstrainedMac: false,
+    isBundledCpu: false
+  });
+  assert.ok(!selfPairArgs.includes('--spec-draft-model'), 'Must never pair a model with itself as draft');
+
+  const constrainedSpecArgs = buildLocalTextServerArgs({
+    text: '/models/qwen3-14b-q4_k_m.gguf',
+    draftModel: '/models/text.gguf',
+    model: 'PetPilot-Local',
+    port: 19999,
+    platform: 'darwin',
+    isConstrainedMac: true,
+    isBundledCpu: true
+  });
+  assert.ok(!constrainedSpecArgs.includes('--spec-draft-model'), 'Must not enable speculative decoding on 8GB constrained Mac');
+  console.log('PASS 34. Hardware-Adaptive Local Brain Advisor & Speculative Decoding emit verified --spec-draft-model flags safely');
 }
 
 app.whenReady().then(async () => {
