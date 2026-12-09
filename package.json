@@ -25,6 +25,7 @@
     "benchmark:desktop": "electron tests/native-desktop-benchmark.cjs",
     "test:p2": "electron tests/parallel-worktree.cjs",
     "test:upgrades": "electron tests/super-assistant-upgrades.cjs",
+    "eval:4b": "electron tests/live-4b-golden-eval.cjs",
     "test:assistant-real": "node tests/run-office-roundtrip.cjs",
     "test:offline": "electron tests/offline-models.cjs",
     "test:personal": "electron tests/personal-assistant.cjs",

@@ -243,6 +243,14 @@ const MICRO_DOMAINS: readonly MicroDomainSpec[] = [
     match: /知识库|记住|我的偏好|以后默认|\b(?:knowledge base|remember)\b/iu,
     tools: ['knowledge_base_search', 'memory_ops', 'todo_ops', 'read_file'],
     fewShot: '【调用示例】检索知识库：knowledge_base_search({"query":"校验码"})'
+  },
+  {
+    id: 'desktop_visual_gui',
+    label: '通用桌面视觉与文字锚点操控',
+    match: /点击.*(?:按钮|菜单|图标|选项|文字|屏幕)|屏幕上.*(?:点|按|找)|第三方(?:软件|应用)|滚动(?:查找|寻找|找到)|点一下.*按钮|click_text_anchor|视觉定位/iu,
+    tools: ['visual_screen_fallback', 'desktop_app_control', 'os_script', 'request_user_takeover'],
+    fewShot:
+      '【调用示例】直接点击屏幕上的文字按钮：visual_screen_fallback({"action":"click_text_anchor","targetText":"导出 PDF"})；滚动找到再点：visual_screen_fallback({"action":"scroll_until_visible","targetText":"设置","clickWhenFound":true})'
   }
 ];
 

@@ -1,7 +1,7 @@
 const liveContext = /\b(?:today|latest|current|yesterday|tomorrow|this week|my files?|my screen|our repo|search|install|download|upload|execute|send|open|delete|weather|stock price|error code|not working|failed to)\b|今天|今日|昨天|明天|最新|实时|当前|刚才|现在|今年|这周|下周|这次|那次|这张|这份|这段|上述|截图|附件|文件|知识库|我的|本机|桌面|天气|股价|股市|新闻|联网|搜索|查找|打开|安装|下载|上传|发送|运行|创建|写入|操作|记住|提醒|报错|出错|连不上|打不开|不生效|卡住|异常|删除|提交|导出|验证/i;
 const greeting = /^(?:你好(?:呀|啊|吗)?|您好|哈[啰喽]|嗨|早上好|下午好|晚上好|谢谢(?:你|啦)?|感谢|hi|hello|hey|good (?:morning|afternoon|evening)|thank(?:s| you))$/i;
 const arithmetic = /^(?:(?:请)?(?:算一下|计算|告诉我)\s*)?-?\d+(?:\.\d+)?\s*(?:[+−×÷*\-]|加|减|乘(?:以)?|除以)\s*-?\d+(?:\.\d+)?\s*(?:等于多少|是多少|等于几|是几|=)?$/u;
-const definition = /^(?:(?:什么是|(?:请|帮我)?(?:简要)?解释(?:一下)?)\s*[\p{L}\p{N} .()_-]{1,70}|[\p{L}\p{N} .()_-]{1,70}\s*(?:是什么意思|是什么)|what (?:is|are)\s+[\p{L}\p{N} .()_-]{1,70})$/iu;
+const definition = /^(?:(?:什么是|(?:请|帮我)?(?:(?:用[\p{L}\p{N}]{1,10}|通俗|简单|简要|白话|简短)地?){0,2}解释(?:一下)?(?:什么是)?)\s*[\p{L}\p{N} .()_-]{1,70}|[\p{L}\p{N} .()_-]{1,70}\s*(?:是什么意思|是什么)|what (?:is|are)\s+[\p{L}\p{N} .()_-]{1,70})$/iu;
 const explanation = /^(?:为什么\s*[\p{L}\p{N} .()_-]{2,70}|why (?:does|do|is|are) [\p{L}\p{N} .()_-]{2,70}|how (?:does|do) [\p{L}\p{N} .()_-]{2,60} work)$/iu;
 const comparison = /^(?:[\p{L}\p{N} .()_-]{1,40}\s*(?:和|与|跟)\s*[\p{L}\p{N} .()_-]{1,40}\s*(?:有什么区别|的区别是什么)|what(?:'s| is) the difference between [\p{L}\p{N} .()_-]{1,40} and [\p{L}\p{N} .()_-]{1,40})$/iu;
 

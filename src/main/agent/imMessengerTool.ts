@@ -58,7 +58,7 @@ export async function executeImMessengerTool(
     };
   }
 
-  const rawRecipient = String(args.recipient || '').trim();
+  const rawRecipient = String(args.recipient || (args as any).target || '').trim();
   const aliasResolution = rawRecipient
     ? resolveContactAlias(deps.memories, appKey, rawRecipient)
     : { resolvedRecipient: '' };
