@@ -446,21 +446,24 @@ export class AppStore {
       let historySlots = 40;
       this.sessions = this.sessions.filter((entry) => this.keepSession?.(entry.id) || historySlots-- > 0);
     }
-    this.saveSessions();
+    this.saveSessions(false, true);
     return session;
   }
 
   upsertSession(session: AgentSession, durable = false): void {
     session.updatedAt = Date.now();
     const idx = this.sessions.findIndex((s) => s.id === session.id);
+    const isNew = idx < 0;
     if (idx >= 0) this.sessions[idx] = session;
     else this.sessions.unshift(session);
-    this.saveSessions(durable);
+    const latestMsg = session.messages?.[session.messages.length - 1];
+    const turnSettled = latestMsg?.role === 'assistant' && latestMsg.runStatus && latestMsg.runStatus !== 'running';
+    this.saveSessions(durable, durable || isNew || Boolean(turnSettled));
   }
 
   deleteSession(id: string): void {
     this.sessions = this.sessions.filter((s) => s.id !== id);
-    this.saveSessions();
+    this.saveSessions(false, true);
   }
 
   private buildCompactSessions(): AgentSession[] {
@@ -476,9 +479,9 @@ export class AppStore {
     }));
   }
 
-  private saveSessions(durable = false): void {
-    if (durable) {
-      this.sessionWriter.flushSync(this.buildCompactSessions(), true);
+  private saveSessions(durable = false, immediate = durable): void {
+    if (immediate || durable) {
+      this.sessionWriter.flushSync(this.buildCompactSessions(), durable);
     } else {
       this.sessionWriter.schedule(() => this.buildCompactSessions());
     }
