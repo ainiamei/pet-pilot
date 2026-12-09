@@ -4,6 +4,7 @@ import { offlineVisionReady } from '../models/offlineVision';
 import { evaluateHybridEscalation } from './hybridEscalation';
 import { adviseSelfHealingFallback, distillWorkflowFromTurn } from './skillDistiller';
 import { compactToolSpecsForLocalModel, packSystemPromptSections } from './contextBudget';
+import { appendTurnTelemetry, type TelemetryRouteKind } from '../store/telemetryStore';
 import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
@@ -2944,6 +2945,31 @@ ${message.attachmentDescription}` : '';
         this.activeSessionId = undefined;
         this.stopShakeMonitor();
       }
+      try {
+        const telemetryFile = path.join(path.dirname(this.store.getWorkflowFile()), 'telemetry.jsonl');
+        const badge = assistantMsg.routeBadge || '';
+        const route: TelemetryRouteKind = badge.includes('快车道')
+          ? 'fast_lane'
+          : badge.includes('本地起跑')
+            ? 'hybrid_escalated'
+            : assistantMsg.bundledInference || badge.includes('本地')
+              ? 'local_4b'
+              : 'cloud';
+        appendTurnTelemetry(telemetryFile, {
+          ts: Date.now(),
+          route,
+          status: assistantMsg.runStatus || 'unknown',
+          durationMs: assistantMsg.durationMs ?? Math.max(0, Date.now() - startedAt),
+          firstTokenMs: assistantMsg.firstTokenMs,
+          promptTokens: assistantMsg.usage?.promptTokens ?? 0,
+          completionTokens: assistantMsg.usage?.completionTokens ?? 0,
+          tools: (assistantMsg.toolCalls || []).map((t) => ({
+            name: t.name,
+            status: t.status,
+            durationMs: t.durationMs ?? 0
+          }))
+        });
+      } catch {}
       if (!imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
         if (!weChatMessage) {
           this.learnAfterTurn(session.id, original, recalledMemoryIds);

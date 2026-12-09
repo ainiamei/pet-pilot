@@ -22,8 +22,14 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
   const [offlineRevision, setOfflineRevision] = useState(0);
   const [visionDownloading, setVisionDownloading] = useState(false);
   const [visionProgress, setVisionProgress] = useState('');
+  const [telemetry, setTelemetry] = useState<any>(null);
   const localTextModelPath = settings?.ai.localTextModelPath;
   const localImageModelPath = settings?.ai.localImageModelPath;
+  useEffect(() => {
+    let active = true;
+    window.pilotAPI?.getTelemetrySummary?.().then((s: any) => { if (active) setTelemetry(s); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
   useEffect(() => {
     const unsub = window.pilotAPI?.onOfflineVisionProgress?.((p: { percent: number; receivedMb: number; totalMb: number; status: string }) => {
       setVisionProgress(p.totalMb > 0 ? `${p.status} ${p.percent}% (${p.receivedMb}/${p.totalMb} MB)` : p.status);
@@ -42,7 +48,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
   return (
     <div className="page-scroll settings-page">
       <nav className="settings-sections" aria-label="设置分组">
-        {[['settings-appearance', '外观'], ['settings-model', '模型服务'], ['settings-access', '权限与安全'], ['settings-connections', '远程与日程'], ['settings-app', '应用与更新']].map(([id, label]) => (
+        {[['settings-appearance', '外观'], ['settings-model', '模型服务'], ['settings-access', '权限与安全'], ['settings-connections', '远程与日程'], ['settings-telemetry', '效能诊断'], ['settings-app', '应用与更新']].map(([id, label]) => (
           <button key={id} className="btn btn-ghost" type="button"
             onClick={() => document.getElementById(id)?.scrollIntoView({ block: 'start' })}>{label}</button>
         ))}
@@ -425,6 +431,75 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
 
       <PersonalConnectionSettings macOS={permissions.platform === 'darwin'} windows={permissions.platform === 'win32'} morning={settings.morningBrief}
         openSession={useSession} />
+      <section className="panel-card" id="settings-telemetry">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <div>
+            <h2 style={{ margin: 0 }}>📊 运行效能与诊断看板（纯本机零上传）</h2>
+            <p className="settings-hint" style={{ marginTop: 4 }}>
+              本地记录最近 500 轮任务的路由分布、首字耗时、工具成功率与失败热点，帮助精准调优模型与技能。
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={async () => {
+                const s = await window.pilotAPI?.getTelemetrySummary?.();
+                if (s) setTelemetry(s);
+              }}
+            >
+              🔄 刷新
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={async () => {
+                const s = await window.pilotAPI?.clearTelemetry?.();
+                if (s) setTelemetry(s);
+                flashBanner('已清空本机效能统计记录。');
+              }}
+            >
+              清空统计
+            </button>
+          </div>
+        </div>
+        {!telemetry || telemetry.totalTurns === 0 ? (
+          <p className="settings-hint">暂无已记录任务数据，完成任意对话或自动化任务后会自动统计。</p>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 8 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <span className="tier-tag">总轮次：{telemetry.totalTurns}</span>
+              <span className="tier-tag">成功率：{telemetry.successRate}%</span>
+              <span className="tier-tag">平均耗时：{(telemetry.avgDurationMs / 1000).toFixed(1)}s（P95 {(telemetry.p95DurationMs / 1000).toFixed(1)}s）</span>
+              {telemetry.avgFirstTokenMs > 0 && (
+                <span className="tier-tag">平均首字：{(telemetry.avgFirstTokenMs / 1000).toFixed(2)}s</span>
+              )}
+              <span className="tier-tag">累计 Token：{telemetry.totalTokens.toLocaleString()}</span>
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+              路由分布：⚡ 快车道 {telemetry.routeBreakdown.fast_lane} · 🟢 本地 4B {telemetry.routeBreakdown.local_4b} · 🔁 混合接力 {telemetry.routeBreakdown.hybrid_escalated} · ☁️ 云端 {telemetry.routeBreakdown.cloud}
+            </div>
+            {telemetry.topTools?.length > 0 && (
+              <div style={{ fontSize: 12 }}>
+                <strong>高频工具耗时与成功率：</strong>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                  {telemetry.topTools.map((t: any) => (
+                    <span key={t.name} className="attach-pill">
+                      <code>{t.name}</code> · {t.calls}次 · {t.successRate}% · {t.avgMs}ms
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {telemetry.failureHotspots?.length > 0 && (
+              <div style={{ fontSize: 12, color: '#fbbf24' }}>
+                <strong>⚠️ 失败热点归因：</strong>
+                {telemetry.failureHotspots.map((t: any) => `${t.name} (${t.errors}次失败)`).join(' · ')}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
       <section className="panel-card" id="settings-app">
         <h2>应用与更新</h2>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>

@@ -41,7 +41,8 @@ buildSync({
       "export { assertSafeOutboundUrl, redactSecrets, buildMacSeatbeltProfile } from './src/main/security/securityGuard';",
       "export { writeJsonAtomicSync, readJsonWithBackupRecovery } from './src/main/store/atomicPersistence';",
       "export { addEntityAlias, removeEntityEdge, removeEntityNode } from './src/main/memory/entityGraph';",
-      "export { buildInlineArtifactPreview } from './src/main/store/artifactPreview';"
+      "export { buildInlineArtifactPreview } from './src/main/store/artifactPreview';",
+      "export { appendTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from './src/main/store/telemetryStore';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -118,7 +119,10 @@ const {
   addEntityAlias,
   removeEntityEdge,
   removeEntityNode,
-  buildInlineArtifactPreview
+  buildInlineArtifactPreview,
+  appendTurnTelemetry,
+  loadTurnTelemetry,
+  summarizeTelemetry
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1362,6 +1366,49 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.equal(csvPrev?.totalRows, 2);
   assert.equal(csvPrev?.rows[1][1], '150.00');
   console.log('PASS 27. Entity graph CRUD (alias/delete edge/node) & safe inline SVG/CSV artifact previews work end-to-end');
+
+  // 28. Deep Opt #5: Local Privacy Telemetry Store & Diagnostics Aggregation
+  const telFile = path.join(scratch, 'telemetry.jsonl');
+  appendTurnTelemetry(telFile, {
+    ts: Date.now() - 3000,
+    route: 'fast_lane',
+    status: 'completed',
+    durationMs: 420,
+    promptTokens: 0,
+    completionTokens: 0,
+    tools: [{ name: 'im_messenger', status: 'done', durationMs: 390 }]
+  });
+  appendTurnTelemetry(telFile, {
+    ts: Date.now() - 2000,
+    route: 'local_4b',
+    status: 'completed',
+    durationMs: 2100,
+    firstTokenMs: 380,
+    promptTokens: 900,
+    completionTokens: 210,
+    tools: [{ name: 'universal_file_pipeline', status: 'done', durationMs: 800 }]
+  });
+  appendTurnTelemetry(telFile, {
+    ts: Date.now() - 1000,
+    route: 'hybrid_escalated',
+    status: 'failed',
+    durationMs: 6500,
+    firstTokenMs: 620,
+    promptTokens: 3200,
+    completionTokens: 500,
+    tools: [{ name: 'browser_control', status: 'error', durationMs: 4100 }]
+  });
+  const loadedTel = loadTurnTelemetry(telFile);
+  assert.equal(loadedTel.length, 3);
+  const telSum = summarizeTelemetry(loadedTel);
+  assert.equal(telSum.totalTurns, 3);
+  assert.equal(telSum.successRate, 67);
+  assert.equal(telSum.routeBreakdown.fast_lane, 1);
+  assert.equal(telSum.routeBreakdown.local_4b, 1);
+  assert.equal(telSum.routeBreakdown.hybrid_escalated, 1);
+  assert.equal(telSum.avgFirstTokenMs, 500);
+  assert.equal(telSum.failureHotspots[0].name, 'browser_control');
+  console.log('PASS 28. Local telemetry JSONL store computes success rate, P95 latency, route breakdown, and failure hotspots');
 }
 
 app.whenReady().then(async () => {

@@ -113,6 +113,8 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:entity-graph-add-alias', params),
   previewArtifactInline: (params: { sessionId: string; file: string }) =>
     ipcRenderer.invoke('pilot:preview-artifact-inline', params),
+  getTelemetrySummary: () => ipcRenderer.invoke('pilot:telemetry-summary'),
+  clearTelemetry: () => ipcRenderer.invoke('pilot:telemetry-clear'),
   deleteLocalPlugin: (id: string) => ipcRenderer.invoke('pilot:delete-local-plugin', id),
   openPluginsFolder: () => ipcRenderer.invoke('pilot:open-plugins-folder'),
 

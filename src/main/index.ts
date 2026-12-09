@@ -25,6 +25,7 @@ import { captureAmbientContext, listRecentDownloads } from './connectors/ambient
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { addEntityAlias, loadEntityGraph, removeEntityEdge, removeEntityNode, saveEntityGraph } from './memory/entityGraph';
 import { buildInlineArtifactPreview } from './store/artifactPreview';
+import { clearTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from './store/telemetryStore';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, morningBriefActions, PersonalAgendaConnector } from './connectors/personalAgenda';
 import { MailConnector, normalizeMailSettings } from './connectors/mailConnector';
 import { normalizeResearchQueries, planDeepResearch } from './research/deepResearch';
@@ -2154,6 +2155,14 @@ function registerIPC(): void {
       ? params.file
       : path.resolve(sess.currentCwd || sess.workspaceDir, params.file);
     return buildInlineArtifactPreview(resolved);
+  });
+
+  // Deep Opt #5: Local Privacy Telemetry & Diagnostics Dashboard
+  const getTelemetryFile = () => path.join(path.dirname(store.getWorkflowFile()), 'telemetry.jsonl');
+  ipcMain.handle('pilot:telemetry-summary', () => summarizeTelemetry(loadTurnTelemetry(getTelemetryFile())));
+  ipcMain.handle('pilot:telemetry-clear', () => {
+    clearTurnTelemetry(getTelemetryFile());
+    return summarizeTelemetry([]);
   });
 
   ipcMain.handle('pilot:delete-local-plugin', (_e, id: string) => {
