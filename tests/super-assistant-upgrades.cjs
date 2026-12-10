@@ -53,7 +53,8 @@ buildSync({
       "export { ClipboardHistoryStore, classifyClipboardKind, isSensitiveClipboardEntry } from './src/main/memory/clipboardHistory';",
       "export { ActionUndoLedger } from './src/main/store/undoLedger';",
       "export { inspectTemplatePlaceholders, fillDocumentTemplate, extractStructuredTableFromDocs, executeDocumentTemplateTool } from './src/main/office/documentTemplateEngine';",
-      "export { parseNaturalAutomationRule } from './src/main/connectors/automationStudio';"
+      "export { parseNaturalAutomationRule } from './src/main/connectors/automationStudio';",
+      "export { unwrapSearchRedirectUrl, parseDuckDuckGoResults, extractMainReadableMarkdown, fastReadWebUrl, fastReadWebUrls } from './src/main/agent/tools/webSearchTool';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -159,7 +160,12 @@ const {
   fillDocumentTemplate,
   extractStructuredTableFromDocs,
   executeDocumentTemplateTool,
-  parseNaturalAutomationRule
+  parseNaturalAutomationRule,
+  unwrapSearchRedirectUrl,
+  parseDuckDuckGoResults,
+  extractMainReadableMarkdown,
+  fastReadWebUrl,
+  fastReadWebUrls
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1929,6 +1935,55 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(fired.length, 1);
     assert.equal(fired[0].sourceFile, newInvoice);
     console.log('PASS 39. Natural-Language Automation Studio compiles NL rules and runs filtered folder-watch triggers cleanly');
+  }
+
+  // 40. Existing Upgrade P0-1: Web Search & Readability Engine (redirect unwrap + DDG parser + Readability + SSRF + parallel read_urls)
+  {
+    const targetUrl = 'https://docs.example.com/guide?lang=zh';
+    const b64u = Buffer.from(targetUrl, 'utf-8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    assert.equal(unwrapSearchRedirectUrl(`https://www.bing.com/ck/a?u=a1${b64u}&ntb=1`), targetUrl);
+    assert.equal(unwrapSearchRedirectUrl(`//duckduckgo.com/l/?uddg=${encodeURIComponent(targetUrl)}`), targetUrl);
+
+    const ddgHtml = `<div class="result__body"><a class="result__a" href="//duckduckgo.com/l/?uddg=${encodeURIComponent(targetUrl)}">PetPilot 文档指南</a><div class="result__snippet">全能离线桌面助手指南</div></div></div>`;
+    const ddgItems = parseDuckDuckGoResults(ddgHtml, 5);
+    assert.equal(ddgItems.length, 1);
+    assert.equal(ddgItems[0].url, targetUrl);
+    assert.equal(ddgItems[0].title, 'PetPilot 文档指南');
+
+    const richHtml = `<html><head><title>深度评测</title></head><body><nav>首页 登录 注册 广告推荐</nav><article><h1>核心结论</h1><p>${'这是一篇关于端侧多模态推理加速的详细技术分析文章，重点对比了 Flash-Attn 与推测解码在不同内存档位下的吞吐表现。'.repeat(4)}</p></article><footer>版权所有 2026</footer></body></html>`;
+    const readable = extractMainReadableMarkdown(richHtml);
+    assert.equal(readable.title, '深度评测');
+    assert.ok(readable.markdown.includes('核心结论') && !readable.markdown.includes('首页 登录') && !readable.markdown.includes('版权所有'));
+
+    // SSRF guard must block cloud metadata / private LAN
+    const ssrfBlocked = await fastReadWebUrl('http://169.254.169.254/latest/meta-data/');
+    assert.match(ssrfBlocked, /失败|拦截|内网|私有/);
+
+    // Parallel multi-URL fetch against local mock HTTP server
+    const http = require('node:http');
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/rss') {
+        res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8' });
+        res.end('<rss><channel><title>Tech Feed</title><item><title>发布 2.0</title><link>https://a.test/2</link><description>性能翻倍</description></item></channel></rss>');
+      } else {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<html><head><title>Page ${req.url}</title></head><body><main><p>${'正文内容 '.repeat(50)}${req.url}</p></main></body></html>`);
+      }
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const port = srv.address().port;
+      const batch = await fastReadWebUrls(
+        [`http://127.0.0.1:${port}/p1`, `http://127.0.0.1:${port}/rss`],
+        { allowLoopback: true }
+      );
+      assert.match(batch, /并行抓取 2 个网页正文/);
+      assert.match(batch, /发布 2\.0/);
+      assert.match(batch, /Page \/p1/);
+    } finally {
+      srv.close();
+    }
+    console.log('PASS 40. Web Search & Readability Engine unwraps Bing/DDG redirects, enforces SSRF guard, extracts clean articles/RSS, and batch-fetches URLs in parallel');
   }
 }
 

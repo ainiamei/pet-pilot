@@ -27,7 +27,7 @@ import { auditOfficeDelivery } from '../../office/deliveryAudit';
 import { AppStore } from '../../store/appStore';
 import { LLMToolSpec, ModelRouter } from '../modelRouter';
 import type { SubAgentSwarmRunner, SubAgentTaskInput } from '../subAgentSwarm';
-import { fastReadWebUrl, fastWebSearch } from './webSearchTool';
+import { fastReadWebUrl, fastReadWebUrls, fastWebSearch } from './webSearchTool';
 
 import { summarizeExecution } from '../executionQuality';
 import { runVerifiedMessagingSkill } from '../verifiedMessagingSkill';
@@ -1039,11 +1039,17 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
         properties: {
           action: {
             type: 'string',
-            enum: ['search', 'read_url'],
-            description: 'search: 搜索引擎检索最新互联网信息; read_url: 直接抓取指定 URL 正文并清洗为 Markdown'
+            enum: ['search', 'read_url', 'read_urls'],
+            description:
+              'search: 搜索引擎检索最新互联网信息; read_url: 抓取单个 URL 正文; read_urls: 并行批量抓取 2~5 个 URL 正文并清洗为 Markdown'
           },
           query: { type: 'string', description: '当 action=search 时的搜索关键词' },
-          url: { type: 'string', description: '当 action=read_url 时的网页链接' }
+          url: { type: 'string', description: '当 action=read_url 时的网页链接' },
+          urls: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '当 action=read_urls 时要并行抓取的 2~5 个网页链接数组'
+          }
         },
         required: ['action']
       }
@@ -1912,6 +1918,10 @@ export async function executeBuiltinTool(
       }
       if (act === 'read_url') {
         return { text: await fastReadWebUrl(String(args.url || '')) };
+      }
+      if (act === 'read_urls') {
+        const list = Array.isArray(args.urls) ? args.urls.map(String) : args.url ? [String(args.url)] : [];
+        return { text: await fastReadWebUrls(list) };
       }
       return { text: await fastWebSearch(String(args.query || '')) };
     }
