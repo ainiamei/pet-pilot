@@ -6,6 +6,7 @@ import { adviseSelfHealingFallback, distillWorkflowFromTurn } from './skillDisti
 import { compactToolSpecsForLocalModel, packSystemPromptSections } from './contextBudget';
 import { appendTurnTelemetry, type TelemetryRouteKind } from '../store/telemetryStore';
 import { getSharedUndoLedger } from '../store/undoLedger';
+import { buildCodexProjectPromptBlock } from './projectContext';
 import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
@@ -1589,6 +1590,14 @@ export class AgentOrchestrator {
               'CSV 或 TSV 的合计、最小值、最大值与计数用 table_aggregate 直接计算。用户要求单个结果写进文本文件时，同时传相对 outputPath。',
               '复杂任务用 update_plan。用户要求保存或重用流程时用 workflow_ops，并配置验证条件。只有独立子任务才并行。结束时说明交付物、实际核验结果和阻塞。'
             ].join('\n')
+          },
+          {
+            id: 'project_context',
+            priority: 3,
+            localMaxChars: 900,
+            content: !restricted && !handoffOrigin && !isolated
+              ? buildCodexProjectPromptBlock(session.workspaceDir, session.currentCwd)
+              : ''
           },
           { id: 'lessons', priority: 3, localMaxChars: 600, content: lesson?.hints.length ? ['【相似任务的核验经验】', ...lesson.hints].join('\n') : '' },
           { id: 'memory', priority: 3, localMaxChars: 800, content: memoryBlock },

@@ -57,7 +57,8 @@ buildSync({
       "export { unwrapSearchRedirectUrl, parseDuckDuckGoResults, extractMainReadableMarkdown, fastReadWebUrl, fastReadWebUrls } from './src/main/agent/tools/webSearchTool';",
       "export { extractPdfTextUniversal } from './src/main/office/pdfExtractor';",
       "export { normalizeCommonToolArgs, smartHeadTailTruncate } from './src/main/agent/tools/toolResilience';",
-      "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';"
+      "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';",
+      "export { discoverProjectInstructions, buildWorkspaceRepoMap, buildCodexProjectPromptBlock } from './src/main/agent/projectContext';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -174,7 +175,10 @@ const {
   normalizeCommonToolArgs,
   smartHeadTailTruncate,
   applyCodexPatch,
-  advancedGrepSearch
+  advancedGrepSearch,
+  discoverProjectInstructions,
+  buildWorkspaceRepoMap,
+  buildCodexProjectPromptBlock
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2199,6 +2203,49 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.ok(fs.readFileSync(path.join(patchWs, 'src', 'math.ts'), 'utf-8').includes('return a + b;\n'));
     assert.equal(fs.existsSync(path.join(patchWs, 'src', 'obsolete.ts')), true);
     console.log('PASS 45. Codex apply_patch executes atomic multi-file Codex/Unified patches with Undo Ledger rollback, and advancedGrepSearch supports regex/glob/context');
+  }
+
+  // 46. Codex P0-2: Hierarchical AGENTS.md Discovery & Project Toolchain Repo Map
+  {
+    const fakeHome = path.join(scratch, 'agents-home');
+    const repo = path.join(scratch, 'agents-repo');
+    const subPkg = path.join(repo, 'packages', 'api');
+    fs.mkdirSync(path.join(fakeHome, '.petpilot'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'node_modules', 'ignored'), { recursive: true });
+    fs.mkdirSync(subPkg, { recursive: true });
+
+    fs.writeFileSync(path.join(fakeHome, '.petpilot', 'AGENTS.md'), 'GLOBAL_RULE: Always write concise tests.', 'utf-8');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), 'REPO_RULE: Run npm run build before pushing.', 'utf-8');
+    fs.writeFileSync(path.join(subPkg, 'AGENTS.override.md'), 'SUBDIR_OVERRIDE: API handlers must validate JWT.', 'utf-8');
+    fs.writeFileSync(
+      path.join(repo, 'package.json'),
+      JSON.stringify({ name: 'demo-app', scripts: { build: 'vite build', test: 'vitest run', lint: 'eslint .' }, devDependencies: { typescript: '^5.0.0' } }),
+      'utf-8'
+    );
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), '{}', 'utf-8');
+
+    const discovered = discoverProjectInstructions(repo, subPkg, { homeDir: fakeHome });
+    assert.equal(discovered.files.length, 3);
+    assert.equal(discovered.files[0].scope, 'global');
+    assert.equal(discovered.files[1].scope, 'repo');
+    assert.equal(discovered.files[2].scope, 'subdir');
+    assert.match(discovered.combinedPrompt, /GLOBAL_RULE/);
+    assert.match(discovered.combinedPrompt, /REPO_RULE/);
+    assert.match(discovered.combinedPrompt, /SUBDIR_OVERRIDE/);
+
+    const repoMap = buildWorkspaceRepoMap(repo, subPkg);
+    assert.ok(repoMap.stacks.includes('Node.js') && repoMap.stacks.includes('TypeScript'));
+    assert.equal(repoMap.typecheckCmd, 'npx tsc --noEmit');
+    assert.equal(repoMap.buildCmd, 'npm run build');
+    assert.equal(repoMap.testCmd, 'npm test');
+    assert.equal(repoMap.lintCmd, 'npm run lint');
+    assert.ok(!repoMap.treeSummary.some((t) => t.includes('node_modules')), 'Repo Map must skip node_modules');
+
+    const promptBlock = buildCodexProjectPromptBlock(repo, subPkg);
+    assert.match(promptBlock, /Repo Map/);
+    assert.match(promptBlock, /npx tsc --noEmit/);
+    console.log('PASS 46. Hierarchical AGENTS.md loader & Workspace Repo Map discover layered rules and project toolchains cleanly');
   }
 }
 
