@@ -50,7 +50,8 @@ buildSync({
       "export { classifyVoiceUtterance, buildVoiceActionPrompt, formatSpokenActionSummary } from './src/main/voice/voiceActionRouter';",
       "export { assessHardwareBrainProfile } from './src/main/models/hardwareBrainAdvisor';",
       "export { buildPcm16WavBuffer, slicePcm16WavBuffer, extractMeetingMinutes, executeMediaTranscribeTool } from './src/main/agent/tools/mediaTranscriber';",
-      "export { ClipboardHistoryStore, classifyClipboardKind, isSensitiveClipboardEntry } from './src/main/memory/clipboardHistory';"
+      "export { ClipboardHistoryStore, classifyClipboardKind, isSensitiveClipboardEntry } from './src/main/memory/clipboardHistory';",
+      "export { ActionUndoLedger } from './src/main/store/undoLedger';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -150,7 +151,8 @@ const {
   executeMediaTranscribeTool,
   ClipboardHistoryStore,
   classifyClipboardKind,
-  isSensitiveClipboardEntry
+  isSensitiveClipboardEntry,
+  ActionUndoLedger
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1746,6 +1748,44 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   const reloadedClip = new ClipboardHistoryStore({ filePath: clipFile, maxEntries: 30 });
   assert.equal(reloadedClip.list(10).length, 3);
   console.log('PASS 36. Privacy-aware clipboard timeline skips password managers, redacts secrets, classifies kinds, and supports semantic recall');
+
+  // 37. P1-3: Unified Action Undo Ledger (multi-op LIFO rollback for file overwrite/create/move + todo)
+  const undoDir = path.join(scratch, 'undo-test');
+  fs.mkdirSync(undoDir, { recursive: true });
+  const ledger = new ActionUndoLedger(undoDir);
+
+  const origFile = path.join(undoDir, 'contract.txt');
+  fs.writeFileSync(origFile, '原始合同条款 V1', 'utf-8');
+  const createdFile = path.join(undoDir, 'generated.txt');
+  const moveSrc = path.join(undoDir, 'invoice.pdf');
+  const moveDst = path.join(undoDir, 'archived', 'invoice.pdf');
+  fs.writeFileSync(moveSrc, 'PDF-RAW', 'utf-8');
+
+  const tx = ledger.recordFileBeforeChange(origFile, { label: '批量整理合同与报价' });
+  fs.writeFileSync(origFile, '被误改的条款 V2', 'utf-8');
+
+  ledger.recordFileBeforeChange(createdFile, { txId: tx.id });
+  fs.writeFileSync(createdFile, '临时生成内容', 'utf-8');
+
+  fs.mkdirSync(path.dirname(moveDst), { recursive: true });
+  fs.renameSync(moveSrc, moveDst);
+  ledger.recordFileMove(moveSrc, moveDst, { txId: tx.id });
+  ledger.recordTodoAdded('todo_999', '核对合同', { txId: tx.id });
+
+  const deletedTodos = [];
+  const rb = ledger.rollback(tx.id, { deleteTodo: (id) => deletedTodos.push(id) });
+  assert.equal(rb.ok, true);
+  assert.equal(rb.restoredCount, 4);
+  assert.equal(fs.readFileSync(origFile, 'utf-8'), '原始合同条款 V1', 'Original overwritten file must be restored byte-for-byte');
+  assert.equal(fs.existsSync(createdFile), false, 'Newly created file must be removed on rollback');
+  assert.equal(fs.existsSync(moveSrc) && !fs.existsSync(moveDst), true, 'Moved file must be restored to original path');
+  assert.deepEqual(deletedTodos, ['todo_999']);
+
+  // Idempotency guard: second rollback of same tx must refuse cleanly
+  const rb2 = ledger.rollback(tx.id);
+  assert.equal(rb2.ok, false);
+  assert.match(rb2.summary, /已经撤销过/);
+  console.log('PASS 37. Unified Action Undo Ledger performs atomic LIFO rollback across file edits, creations, moves, and todos');
 }
 
 app.whenReady().then(async () => {

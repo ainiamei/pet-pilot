@@ -230,6 +230,12 @@ function renderQuickActions(actions?: ChatQuickAction[]): void {
           setStatus('⚠️ 保存失败', 'warn');
         }
         syncHeight();
+      } else if (action.kind === 'undo_transaction' && action.undoTxId) {
+        const res = await window.pilotAPI.rollbackUndoTransaction?.(action.undoTxId);
+        setStatus(res?.ok ? '↩️ 已撤销变更' : '⚠️ 无法撤销', res?.ok ? 'ok' : 'warn');
+        if (res?.summary) resultBodyEl.textContent = res.summary;
+        quickActionsEl.classList.add('hidden');
+        syncHeight();
       } else if (action.prompt) {
         void submitPrompt(action.prompt);
       }

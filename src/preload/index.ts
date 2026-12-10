@@ -119,6 +119,8 @@ const pilotAPI = {
   getClipboardHistory: (params?: { query?: string; limit?: number }) =>
     ipcRenderer.invoke('pilot:clipboard-history', params),
   clearClipboardHistory: () => ipcRenderer.invoke('pilot:clipboard-history-clear'),
+  listUndoTransactions: (limit?: number) => ipcRenderer.invoke('pilot:undo-ledger-list', limit),
+  rollbackUndoTransaction: (txId?: string) => ipcRenderer.invoke('pilot:undo-ledger-rollback', txId),
   exportPersonalBackup: (passphrase?: string) => ipcRenderer.invoke('pilot:backup-export', passphrase),
   importPersonalBackup: (passphrase?: string) => ipcRenderer.invoke('pilot:backup-import', passphrase),
   deleteLocalPlugin: (id: string) => ipcRenderer.invoke('pilot:delete-local-plugin', id),

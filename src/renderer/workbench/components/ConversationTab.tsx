@@ -523,6 +523,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                                 ? `✨ 已固化为 /${action.workflowDraft.command} 工作流，下次输入 /${action.workflowDraft.command} 即可一键复现！`
                                 : (res?.error || '保存工作流失败')
                             );
+                          } else if (action.kind === 'undo_transaction' && action.undoTxId) {
+                            const res = await window.pilotAPI.rollbackUndoTransaction?.(action.undoTxId);
+                            flashBanner(res?.summary?.split('\n')[0] || (res?.ok ? '↩️ 已撤销本次变更' : '撤销失败'));
                           } else if (action.prompt) {
                             void handleSend(action.prompt);
                           }

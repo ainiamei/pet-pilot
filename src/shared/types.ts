@@ -228,9 +228,10 @@ export interface ChatMessage {
 export interface ChatQuickAction {
   id: string;
   label: string;
-  kind: 'contact_disambiguate' | 'prompt' | 'install_canonical' | 'save_workflow';
+  kind: 'contact_disambiguate' | 'prompt' | 'install_canonical' | 'save_workflow' | 'undo_transaction';
   prompt?: string;
   workflowDraft?: CustomSlashWorkflow;
+  undoTxId?: string;
   contactChoice?: {
     app: 'wechat' | 'wecom' | 'lark' | 'dingtalk';
     alias: string;

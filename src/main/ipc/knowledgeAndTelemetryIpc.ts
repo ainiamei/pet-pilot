@@ -19,6 +19,7 @@ import {
   parsePersonalBackupBundle
 } from '../store/profileBackup';
 import { clearTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from '../store/telemetryStore';
+import { getSharedUndoLedger } from '../store/undoLedger';
 
 export interface KnowledgeAndTelemetryIpcDeps {
   store: AppStore;
@@ -96,6 +97,24 @@ export function registerKnowledgeAndTelemetryIpc(deps: KnowledgeAndTelemetryIpcD
   ipcMain.handle('pilot:clipboard-history-clear', () => {
     getSharedClipboardHistory(dataDir()).clear();
     return [];
+  });
+
+  // Unified Action Undo Ledger (1-click rollback for file writes/moves/todos/memories)
+  ipcMain.handle('pilot:undo-ledger-list', (_e, limit = 15) =>
+    getSharedUndoLedger(dataDir()).list(limit, false)
+  );
+  ipcMain.handle('pilot:undo-ledger-rollback', (_e, txId?: string) => {
+    const res = getSharedUndoLedger(dataDir()).rollback(txId, {
+      deleteTodo: (id) => {
+        store.deleteTodo(id);
+        deps.broadcastSettings?.(store.getSettings());
+      },
+      deleteMemory: (id) => {
+        store.deleteMemory(id);
+        deps.broadcastSettings?.(store.getSettings());
+      }
+    });
+    return res;
   });
 
   // Encrypted Personal Asset Backup Export & Cross-Machine Migration Import

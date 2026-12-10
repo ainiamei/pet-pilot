@@ -5,6 +5,7 @@ import { evaluateHybridEscalation } from './hybridEscalation';
 import { adviseSelfHealingFallback, distillWorkflowFromTurn } from './skillDistiller';
 import { compactToolSpecsForLocalModel, packSystemPromptSections } from './contextBudget';
 import { appendTurnTelemetry, type TelemetryRouteKind } from '../store/telemetryStore';
+import { getSharedUndoLedger } from '../store/undoLedger';
 import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
@@ -3011,6 +3012,26 @@ ${message.attachmentDescription}` : '';
             this.store.upsertSession(session);
             this.onSessionUpdate(session);
           }
+        }
+        // P1-3: Attach 1-click unified Undo Ledger rollback pill if this turn recorded reversible mutations
+        if (!assistantMsg.quickActions?.some((a) => a.kind === 'undo_transaction')) {
+          try {
+            const ledger = getSharedUndoLedger(path.dirname(this.store.getWorkflowFile()));
+            const recentTx = ledger.findLatestSince(assistantMsg.createdAt);
+            if (recentTx) {
+              assistantMsg.quickActions = [
+                ...(assistantMsg.quickActions || []),
+                {
+                  id: `undo_${recentTx.id}`,
+                  label: `↩️ 撤销本次变更（${recentTx.ops.length} 项）`,
+                  kind: 'undo_transaction',
+                  undoTxId: recentTx.id
+                }
+              ];
+              this.store.upsertSession(session);
+              this.onSessionUpdate(session);
+            }
+          } catch {}
         }
       }
     }

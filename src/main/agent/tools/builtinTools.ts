@@ -56,6 +56,7 @@ import {
   getSharedClipboardHistory,
   type ClipboardItemKind
 } from '../../memory/clipboardHistory';
+import { getSharedUndoLedger } from '../../store/undoLedger';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -485,6 +486,23 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           outputPath: { type: 'string', description: '可选：输出 Markdown 纪要文件路径' }
         },
         required: ['filePath']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'undo_last_action',
+      description:
+        '全系统级“后悔药”统一事务回滚台：查看最近的可逆文件/待办/记忆变更记录（list），或一键按 LIFO 逆序撤销指定或最近一次变更事务（rollback），自动恢复被覆盖原文件、移除新建文件、移回重命名文件。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'rollback'] },
+          txId: { type: 'string', description: '可选：指定要回滚的事务 ID；不填则默认回滚最近一次未撤销事务' },
+          limit: { type: 'number', description: 'action=list 时返回条数上限（默认 10）' }
+        },
+        required: ['action']
       }
     }
   },
@@ -1428,6 +1446,36 @@ export async function executeBuiltinTool(
       };
     }
 
+    case 'undo_last_action': {
+      const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+      const act = String(args.action || 'list');
+      if (act === 'rollback') {
+        const res = ledger.rollback(args.txId ? String(args.txId) : undefined, {
+          deleteTodo: (id) => {
+            ctx.store.deleteTodo(id);
+            ctx.onSettingsChanged();
+          },
+          deleteMemory: (id) => {
+            ctx.store.deleteMemory(id);
+            ctx.onSettingsChanged();
+          }
+        });
+        return {
+          outcome: res.ok ? 'ok' : 'blocked',
+          text: res.summary
+        };
+      }
+      const list = ledger.list(typeof args.limit === 'number' ? args.limit : 10, false);
+      if (list.length === 0) {
+        return { text: '当前统一事务回滚台暂无可撤销的变更记录。' };
+      }
+      const lines = list.map(
+        (tx, idx) =>
+          `${idx + 1}. [${tx.rolledBackAt ? '已撤销' : '可回滚'}] ${tx.id} · ${tx.label}（${tx.ops.length} 项变更）`
+      );
+      return { text: `↩️ 统一事务回滚台（最近 ${list.length} 条）：\n${lines.join('\n')}` };
+    }
+
     case 'update_plan': {
       const rawSteps = Array.isArray(args.steps) ? args.steps : [];
       const steps: PlanStep[] = rawSteps.map((s: any) => ({
@@ -1614,6 +1662,8 @@ export async function executeBuiltinTool(
       const content = String(args.content ?? '');
       const before = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf-8') : '';
       const snap = ctx.store.createFileSnapshot(filePath);
+      const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+      ledger.recordFileBeforeChange(filePath, { label: `写入 ${path.basename(filePath)}` });
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fs.writeFileSync(filePath, content, 'utf-8');
       ctx.onFileDiff({
@@ -1640,6 +1690,8 @@ export async function executeBuiltinTool(
         return { outcome: 'blocked', text: `未在文件 ${filePath} 中找到匹配的 target 文本片段。` };
       }
       const snap = ctx.store.createFileSnapshot(filePath);
+      const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+      ledger.recordFileBeforeChange(filePath, { label: `编辑 ${path.basename(filePath)}` });
       fs.writeFileSync(filePath, before.replace(target, replacement), 'utf-8');
       ctx.onFileDiff({
         id: `diff_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -1720,6 +1772,11 @@ export async function executeBuiltinTool(
         const content = String(args.content || '').trim();
         if (!content) return { text: 'content 不能为空' };
         const saved = ctx.store.addMemory(cat, content, '对话');
+        getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile())).recordMemoryAdded(
+          saved.id,
+          saved.content,
+          {}
+        );
         ctx.onSettingsChanged();
         return { text: `🧠 已存入跨会话长期记忆 [${saved.category}]：${saved.content}` };
       }
