@@ -91,6 +91,16 @@ export const BUILTIN_SLASH_WORKFLOWS: CustomSlashWorkflow[] = [
       '请调用 dispatch_subagents 工具，将以下复杂目标拆解为多阶段 DAG 并行专家团队协同完成：{{args}}\n编排要求：第 1 阶段派生 2~3 名并行专家（如 specialty="researcher" 各自负责不同竞品/信息源或本地知识库）；第 2 阶段派生 1 名汇总专家（specialty="analyst" 或 "writer"，通过 dependsOn 依赖第 1 阶段全部节点）完成数据对比计算、文档或交互式看板交付。完成后给我一份精炼总览。',
     icon: '🐝',
     builtin: true
+  },
+  {
+    id: 'wf_meeting_minutes',
+    command: '会议纪要',
+    title: '音视频离线转写 + 结构化会议纪要与行动项同步',
+    description: '自动读取指定或刚下载的录音/视频文件，离线转写并提炼决议、责任人、截止时间并同步待办',
+    promptTemplate:
+      '请先定位用户指定的音视频文件（如未给出明确路径，请先用 read_active_context 查找访达选中或 ~/Downloads 最近下载的 .m4a/.mp3/.wav/.mp4/.mov 文件），然后调用 media_transcribe_and_summarize（设置 syncTodos: true）离线转写并生成带时间戳的结构化会议纪要，最后给我提炼 3 点核心结论与行动项清单。补充要求：{{args}}',
+    icon: '🎙️',
+    builtin: true
   }
 ];
 

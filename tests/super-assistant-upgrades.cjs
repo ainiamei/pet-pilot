@@ -48,7 +48,8 @@ buildSync({
       "export { validateInteractiveCanvasHtml, executeInteractiveCanvasTool } from './src/main/agent/tools/interactiveCanvas';",
       "export { scheduleDagWaves, SubAgentSwarmRunner } from './src/main/agent/subAgentSwarm';",
       "export { classifyVoiceUtterance, buildVoiceActionPrompt, formatSpokenActionSummary } from './src/main/voice/voiceActionRouter';",
-      "export { assessHardwareBrainProfile } from './src/main/models/hardwareBrainAdvisor';"
+      "export { assessHardwareBrainProfile } from './src/main/models/hardwareBrainAdvisor';",
+      "export { buildPcm16WavBuffer, slicePcm16WavBuffer, extractMeetingMinutes, executeMediaTranscribeTool } from './src/main/agent/tools/mediaTranscriber';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -141,7 +142,11 @@ const {
   classifyVoiceUtterance,
   buildVoiceActionPrompt,
   formatSpokenActionSummary,
-  assessHardwareBrainProfile
+  assessHardwareBrainProfile,
+  buildPcm16WavBuffer,
+  slicePcm16WavBuffer,
+  extractMeetingMinutes,
+  executeMediaTranscribeTool
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1668,6 +1673,44 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   });
   assert.ok(!constrainedSpecArgs.includes('--spec-draft-model'), 'Must not enable speculative decoding on 8GB constrained Mac');
   console.log('PASS 34. Hardware-Adaptive Local Brain Advisor & Speculative Decoding emit verified --spec-draft-model flags safely');
+
+  // 35. P0-1: Offline Audio/Video Transcriber & Structured Meeting Minutes Engine
+  // Build a 12-second 16kHz mono PCM16 WAV: [0-5s active tone] + [5-10s pure silence] + [10-12s active tone]
+  const sr = 16000;
+  const pcm = Buffer.alloc(12 * sr * 2);
+  for (let i = 0; i < 12 * sr; i++) {
+    const sec = i / sr;
+    const sample = (sec < 5 || sec >= 10) ? Math.round(Math.sin(2 * Math.PI * 440 * sec) * 12000) : 0;
+    pcm.writeInt16LE(sample, i * 2);
+  }
+  const wavFile = path.join(scratch, 'weekly-sync.wav');
+  fs.writeFileSync(wavFile, buildPcm16WavBuffer(pcm, sr, 1));
+  const sliced = slicePcm16WavBuffer(fs.readFileSync(wavFile), { chunkSeconds: 5, overlapSeconds: 0 });
+  assert.equal(sliced.chunks.length, 3);
+  assert.ok(sliced.chunks[0].rms > 0.1 && sliced.chunks[1].rms < 0.001 && sliced.chunks[2].rms > 0.1, 'Should detect active vs silent chunks');
+
+  const syncedTodos = [];
+  const mediaRes = await executeMediaTranscribeTool(
+    { filePath: wavFile, title: 'Q4 产品周会', chunkSeconds: 5, syncTodos: true },
+    {
+      baseDir: scratch,
+      aiConfig: { provider: 'openai', baseUrl: '', apiKey: '', mainModel: '', coderModel: '', visionModel: '', systemPrompt: '' },
+      transcribeChunk: async (_buf, idx) =>
+        idx === 0
+          ? '我们一致同意采用全新离线架构方案。由张三负责在周五前整理上线清单。'
+          : '目前接口限流策略还存在风险，需要核实。请李四明天下午同步压测报告。',
+      addTodo: (t) => syncedTodos.push(t)
+    }
+  );
+  assert.equal(mediaRes.ok, true);
+  assert.ok(mediaRes.outputPath && fs.existsSync(mediaRes.outputPath));
+  assert.ok(mediaRes.minutes.decisions.length >= 1, 'Should extract explicit decision');
+  assert.ok(mediaRes.minutes.actionItems.some((a) => a.owner === '张三' && a.due && a.due.includes('周五')));
+  assert.ok(mediaRes.minutes.actionItems.some((a) => a.owner === '李四' && a.due && a.due.includes('明天下午')));
+  assert.ok(mediaRes.minutes.openQuestions.length >= 1, 'Should extract open risk/question');
+  assert.equal(syncedTodos.length, mediaRes.syncedTodos);
+  assert.ok(syncedTodos.length >= 2);
+  console.log('PASS 35. Offline audio/video transcriber slices long WAV, skips silence, extracts structured meeting minutes, and syncs todos');
 }
 
 app.whenReady().then(async () => {

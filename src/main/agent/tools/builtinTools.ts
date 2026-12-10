@@ -50,6 +50,7 @@ import { executeSystemQuickTool, type SystemQuickToolArgs } from './systemQuickT
 import { executeUniversalFilePipeline, type UniversalFilePipelineArgs } from './universalFilePipeline';
 import { executeCodeInterpreter, type CodeInterpreterArgs } from './codeInterpreter';
 import { executeInteractiveCanvasTool, type InteractiveCanvasArgs } from './interactiveCanvas';
+import { executeMediaTranscribeTool, type MediaTranscribeArgs } from './mediaTranscriber';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -459,6 +460,26 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           fileName: { type: 'string', description: '可选：输出文件名（不含后缀）' }
         },
         required: ['title', 'html']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'media_transcribe_and_summarize',
+      description:
+        '全能音视频离线转写与结构化会议纪要引擎：支持 .mp3/.m4a/.wav/.mp4/.mov/.aac 等长录音、会议、课堂与播客文件，自动分片跳过静音、离线语音转写、提取核心决议/行动项（责任人+截止时间）/风险点，保存带时间戳 Markdown 纪要并可选一键同步至待办。',
+      parameters: {
+        type: 'object',
+        properties: {
+          filePath: { type: 'string', description: '本地音视频文件路径（支持 ~/Downloads/... 或绝对路径）' },
+          title: { type: 'string', description: '可选：会议纪要标题' },
+          chunkSeconds: { type: 'number', description: '可选：单片转写秒数，默认 45 秒' },
+          maxMinutes: { type: 'number', description: '可选：最长处理分钟数，默认 90 分钟' },
+          syncTodos: { type: 'boolean', description: '可选：是否将提取出的行动项自动同步至待办列表' },
+          outputPath: { type: 'string', description: '可选：输出 Markdown 纪要文件路径' }
+        },
+        required: ['filePath']
       }
     }
   },
@@ -1372,6 +1393,25 @@ export async function executeBuiltinTool(
         outcome: canvasRes.ok ? 'ok' : 'blocked',
         text: canvasRes.text,
         data: canvasRes.filePath ? { filePath: canvasRes.filePath, outputPath: canvasRes.filePath } : undefined
+      };
+    }
+
+    case 'media_transcribe_and_summarize': {
+      const mediaRes = await executeMediaTranscribeTool(
+        args as unknown as MediaTranscribeArgs,
+        {
+          baseDir: ctx.currentCwd || ctx.workspaceDir,
+          aiConfig: ctx.aiConfig,
+          osDriver: ctx.osDriver,
+          addTodo: (todo) => ctx.store.addTodo(todo)
+        }
+      );
+      return {
+        outcome: mediaRes.ok ? 'ok' : 'blocked',
+        text: mediaRes.text,
+        data: mediaRes.outputPath
+          ? { filePath: mediaRes.outputPath, outputPath: mediaRes.outputPath, syncedTodos: mediaRes.syncedTodos }
+          : undefined
       };
     }
 
