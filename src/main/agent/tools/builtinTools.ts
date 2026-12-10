@@ -65,6 +65,11 @@ import {
 import { extractPdfTextUniversal } from '../../office/pdfExtractor';
 import { normalizeCommonToolArgs, smartHeadTailTruncate } from './toolResilience';
 import { advancedGrepSearch, applyCodexPatch } from './codexPatchEngine';
+import {
+  executeVerifyProject,
+  inspectGitDiffForReview,
+  type VerifyCheckKind
+} from './codexVerifyAndReview';
 import { parseNaturalAutomationRule } from '../../connectors/automationStudio';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -819,6 +824,29 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           dryRun: { type: 'boolean', description: '可选：仅预检补丁是否完全匹配，不实际落盘' }
         },
         required: ['patch']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'verify_project',
+      description:
+        '【Codex 级工程闭环验收与独立 Diff 审查】action=verify 自动按项目技术栈依次执行 typecheck/build/test/lint 并精准提炼报错行驱动自愈；action=review_diff 读取 Git Diff 并执行 P0/P1/P2 静态安全与缺陷预审。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['verify', 'review_diff'] },
+          checks: {
+            type: 'array',
+            items: { type: 'string', enum: ['typecheck', 'build', 'test', 'lint'] },
+            description: 'action=verify 时要运行的检查项（默认自动运行 typecheck + build + test）'
+          },
+          customCommand: { type: 'string', description: '可选：显式指定一条自定义验收命令' },
+          baseRef: { type: 'string', description: 'action=review_diff 时的对比基线（如 HEAD~1 或 origin/main）' },
+          stagedOnly: { type: 'boolean', description: 'action=review_diff 时是否仅审查已暂存变更' }
+        },
+        required: ['action']
       }
     }
   },
@@ -1883,6 +1911,42 @@ export async function executeBuiltinTool(
         outcome: res.ok ? 'ok' : 'blocked',
         text: res.summary,
         data: res
+      };
+    }
+
+    case 'verify_project': {
+      const act = String(args.action || 'verify');
+      const cwd = ctx.currentCwd || ctx.workspaceDir;
+      if (act === 'review_diff') {
+        const rev = inspectGitDiffForReview({
+          workspaceDir: cwd,
+          baseRef: typeof args.baseRef === 'string' ? args.baseRef : undefined,
+          stagedOnly: Boolean(args.stagedOnly)
+        });
+        return { outcome: rev.ok ? 'ok' : 'blocked', text: rev.report, data: rev.audit };
+      }
+      const verifyRes = await executeVerifyProject(
+        {
+          checks: Array.isArray(args.checks) ? (args.checks as VerifyCheckKind[]) : undefined,
+          customCommand: typeof args.customCommand === 'string' ? args.customCommand : undefined
+        },
+        {
+          workspaceDir: cwd,
+          runCommand: async (command) => {
+            const r = await ctx.workspaceTools.runCommand(
+              command,
+              cwd,
+              ctx.workspaceDir,
+              Boolean(ctx.aiConfig.enableOsSandbox)
+            );
+            return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+          }
+        }
+      );
+      return {
+        outcome: verifyRes.ok ? 'ok' : 'blocked',
+        text: verifyRes.summary,
+        data: verifyRes
       };
     }
 

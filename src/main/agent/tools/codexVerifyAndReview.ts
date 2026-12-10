@@ -1,0 +1,275 @@
+import { execFileSync } from 'node:child_process';
+import { buildWorkspaceRepoMap } from '../projectContext';
+import { smartHeadTailTruncate } from './toolResilience';
+
+export type VerifyCheckKind = 'typecheck' | 'build' | 'test' | 'lint';
+
+export interface VerifyStepResult {
+  kind: VerifyCheckKind | 'custom';
+  command: string;
+  ok: boolean;
+  exitCode: number;
+  durationMs: number;
+  diagnostics: string;
+}
+
+export interface DiffReviewFinding {
+  severity: 'P0' | 'P1' | 'P2';
+  file: string;
+  line: number;
+  rule: string;
+  snippet: string;
+}
+
+const STATIC_DIFF_RULES: Array<{
+  severity: DiffReviewFinding['severity'];
+  rule: string;
+  re: RegExp;
+}> = [
+  {
+    severity: 'P0',
+    rule: '疑似硬编码密钥/私钥泄露',
+    re: /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})/
+  },
+  {
+    severity: 'P0',
+    rule: '高危动态代码执行或命令注入面 (eval / new Function / exec 模板拼接)',
+    re: /\b(?:eval\s*\(|new\s+Function\s*\(|exec(?:Sync)?\s*\(\s*`[^`]*\$\{)/
+  },
+  {
+    severity: 'P1',
+    rule: '潜在 XSS 风险 (dangerouslySetInnerHTML / innerHTML 赋值)',
+    re: /(?:dangerouslySetInnerHTML|\.innerHTML\s*=)/
+  },
+  {
+    severity: 'P1',
+    rule: '疑似 SQL 拼接注入风险',
+    re: /(?:SELECT|INSERT|UPDATE|DELETE)\s+[^`'"\n]{0,60}\$\{/i
+  },
+  {
+    severity: 'P2',
+    rule: '残留调试断点 (debugger)',
+    re: /^\s*debugger\s*;?\s*$/
+  }
+];
+
+/**
+ * Extract high-signal compiler/test failure lines from raw command output so the model
+ * immediately sees the exact file, line, and assertion message on failure.
+ */
+export function extractErrorDiagnostics(output: string, maxChars = 3200): string {
+  const lines = (output || '').split(/\r?\n/);
+  const errorLines = lines.filter((l) =>
+    /(?:error TS\d+|SyntaxError|TypeError|ReferenceError|AssertionError|FAIL\b|FAILED|panic:|Traceback|Expected|Received|exit code|ERR_)/i.test(
+      l
+    )
+  );
+  if (errorLines.length > 0) {
+    const picked = errorLines.slice(-30).join('\n');
+    const tail = lines.slice(-20).join('\n');
+    const merged = `【关键报错定位】\n${picked}\n\n【末尾日志】\n${tail}`;
+    return smartHeadTailTruncate(merged, maxChars);
+  }
+  return smartHeadTailTruncate(output || '(无输出)', maxChars);
+}
+
+/**
+ * Run deterministic static P0/P1/P2 audit checks over every added (`+`) line in a Unified Git Diff,
+ * tracking exact file paths and new-file line numbers.
+ */
+export function runStaticDiffAudit(rawDiff: string): {
+  changedFiles: string[];
+  additions: number;
+  deletions: number;
+  findings: DiffReviewFinding[];
+} {
+  const changedFiles: string[] = [];
+  const findings: DiffReviewFinding[] = [];
+  let additions = 0;
+  let deletions = 0;
+  let currentFile = '';
+  let currentLine = 0;
+
+  for (const line of (rawDiff || '').split(/\r?\n/)) {
+    if (line.startsWith('+++ b/')) {
+      currentFile = line.slice(6).trim();
+      if (currentFile && !changedFiles.includes(currentFile)) {
+        changedFiles.push(currentFile);
+      }
+      continue;
+    }
+    if (line.startsWith('@@ ')) {
+      const m = line.match(/\+(\d+)/);
+      currentLine = m ? Number(m[1]) : 1;
+      continue;
+    }
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      additions++;
+      const code = line.slice(1);
+      for (const r of STATIC_DIFF_RULES) {
+        if (r.re.test(code)) {
+          findings.push({
+            severity: r.severity,
+            file: currentFile || '(unknown)',
+            line: currentLine,
+            rule: r.rule,
+            snippet: code.trim().slice(0, 140)
+          });
+        }
+      }
+      currentLine++;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      deletions++;
+    } else if (!line.startsWith('\\')) {
+      currentLine++;
+    }
+  }
+
+  return { changedFiles, additions, deletions, findings };
+}
+
+export async function executeVerifyProject(
+  args: {
+    checks?: VerifyCheckKind[];
+    customCommand?: string;
+    stopOnFailure?: boolean;
+  },
+  deps: {
+    workspaceDir: string;
+    runCommand: (command: string) => Promise<{ exitCode: number; output: string; durationMs: number }>;
+  }
+): Promise<{ ok: boolean; steps: VerifyStepResult[]; summary: string }> {
+  const map = buildWorkspaceRepoMap(deps.workspaceDir);
+  const queue: Array<{ kind: VerifyCheckKind | 'custom'; command: string }> = [];
+
+  if (args.customCommand?.trim()) {
+    queue.push({ kind: 'custom', command: args.customCommand.trim() });
+  } else {
+    const requested: VerifyCheckKind[] =
+      Array.isArray(args.checks) && args.checks.length > 0
+        ? args.checks
+        : ['typecheck', 'build', 'test'];
+    for (const k of requested) {
+      if (k === 'typecheck' && map.typecheckCmd) queue.push({ kind: 'typecheck', command: map.typecheckCmd });
+      if (k === 'build' && map.buildCmd) queue.push({ kind: 'build', command: map.buildCmd });
+      if (k === 'test' && map.testCmd) queue.push({ kind: 'test', command: map.testCmd });
+      if (k === 'lint' && map.lintCmd) queue.push({ kind: 'lint', command: map.lintCmd });
+    }
+  }
+
+  if (queue.length === 0) {
+    return {
+      ok: false,
+      steps: [],
+      summary: `⚠️ 未在工作区（${deps.workspaceDir}）自动探测到可运行的 typecheck/build/test 命令，请通过 customCommand 指定验证命令。`
+    };
+  }
+
+  const steps: VerifyStepResult[] = [];
+  let allOk = true;
+  const stopOnFailure = args.stopOnFailure !== false;
+
+  for (const item of queue) {
+    const res = await deps.runCommand(item.command);
+    const ok = res.exitCode === 0;
+    if (!ok) allOk = false;
+    steps.push({
+      kind: item.kind,
+      command: item.command,
+      ok,
+      exitCode: res.exitCode,
+      durationMs: res.durationMs,
+      diagnostics: ok ? 'PASS' : extractErrorDiagnostics(res.output, 2600)
+    });
+    if (!ok && stopOnFailure) break;
+  }
+
+  const lines = [
+    allOk
+      ? `✅ 项目工程验收全部通过（共 ${steps.length} 项检查，技术栈：${map.stacks.join('/') || '通用'}）：`
+      : `❌ 项目工程验收未通过（请先根据下方报错定点修复，然后重新调用 verify_project 复验）：`,
+    ...steps.map(
+      (s) =>
+        `- ${s.ok ? '✅' : '❌'} [${s.kind}] \`${s.command}\` (${(s.durationMs / 1000).toFixed(2)}s, exit=${s.exitCode})${
+          s.ok ? '' : `\n${s.diagnostics}`
+        }`
+    )
+  ];
+
+  return { ok: allOk, steps, summary: lines.join('\n') };
+}
+
+export function inspectGitDiffForReview(opts: {
+  workspaceDir: string;
+  baseRef?: string;
+  stagedOnly?: boolean;
+}): {
+  ok: boolean;
+  diff: string;
+  audit: ReturnType<typeof runStaticDiffAudit>;
+  report: string;
+} {
+  try {
+    const gitArgs = opts.stagedOnly
+      ? ['diff', '--cached', '--unified=3']
+      : opts.baseRef?.trim()
+        ? ['diff', `${opts.baseRef.trim()}...HEAD`, '--unified=3']
+        : ['diff', 'HEAD', '--unified=3'];
+
+    let diff = '';
+    try {
+      diff = execFileSync('git', gitArgs, {
+        cwd: opts.workspaceDir,
+        encoding: 'utf-8',
+        timeout: 8000,
+        maxBuffer: 4 * 1024 * 1024
+      });
+    } catch {
+      // Fresh repo without HEAD yet -> fallback to plain git diff
+      diff = execFileSync('git', ['diff', '--unified=3'], {
+        cwd: opts.workspaceDir,
+        encoding: 'utf-8',
+        timeout: 8000,
+        maxBuffer: 4 * 1024 * 1024
+      });
+    }
+
+    const audit = runStaticDiffAudit(diff);
+    if (!diff.trim()) {
+      return {
+        ok: true,
+        diff: '',
+        audit,
+        report: '🔍 当前范围没有检测到 Git 代码改动（工作区干净）。如需审查最近一次提交，可传 baseRef: "HEAD~1"。'
+      };
+    }
+
+    const findingLines =
+      audit.findings.length > 0
+        ? [
+            `⚠️ 静态安全与缺陷预审命中 ${audit.findings.length} 条风险：`,
+            ...audit.findings.map(
+              (f) => `- [${f.severity}] ${f.file}:${f.line} · ${f.rule} → \`${f.snippet}\``
+            )
+          ]
+        : ['✅ 静态安全预审未发现硬编码密钥、eval/命令注入或 XSS 等高危模式。'];
+
+    const report = [
+      `🔍 Diff 审查基线：涉及 ${audit.changedFiles.length} 个文件（+${audit.additions} / -${audit.deletions} 行）`,
+      `文件清单：${audit.changedFiles.join(', ')}`,
+      ...findingLines,
+      '',
+      '【完整 Diff 片段（供深度逻辑/并发/边界代码审查）】',
+      smartHeadTailTruncate(diff, 8500)
+    ].join('\n');
+
+    return { ok: true, diff, audit, report };
+  } catch (err: any) {
+    return {
+      ok: false,
+      diff: '',
+      audit: { changedFiles: [], additions: 0, deletions: 0, findings: [] },
+      report: `读取 Git Diff 失败（请确认工作区为 Git 仓库）：${err?.message || String(err)}`
+    };
+  }
+}

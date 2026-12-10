@@ -121,6 +121,26 @@ export const BUILTIN_SLASH_WORKFLOWS: CustomSlashWorkflow[] = [
       '请调用 document_template_engine(action="extract_structured_table") 批量抽取目标目录或选中文件中的关键结构化字段，输出 UTF-8 CSV 对比表与 Markdown 汇总；如数据适合可视化，可顺手用 render_interactive_canvas 生成交互对比看板。需求：{{args}}',
     icon: '📑',
     builtin: true
+  },
+  {
+    id: 'wf_code_review',
+    command: 'code-review',
+    title: 'Codex 级独立代码 Diff 审查（按 P0/P1/P2 输出真实缺陷与行号）',
+    description: '读取当前 Git 变更并执行静态安全预审与深度逻辑/并发/边界代码审查',
+    promptTemplate:
+      '请调用 verify_project(action="review_diff") 读取当前仓库的代码改动与静态预审结果，以严格独立审查者视角，仅列出真实存在的 Bug、安全漏洞、并发竞争或边界回归问题（按 P0 / P1 / P2 分级，附具体文件名与行号及修复建议，严禁空泛夸奖）。补充范围：{{args}}',
+    icon: '🔍',
+    builtin: true
+  },
+  {
+    id: 'wf_verify_project',
+    command: '项目验收',
+    title: '自动类型检查 + 构建 + 单测闭环验证与自愈修复',
+    description: '一键执行工作区全套工程检查，若发现报错自动定位修复并复验直至全绿',
+    promptTemplate:
+      '请调用 verify_project(action="verify") 自动执行当前项目的类型检查、构建与单测验证；若某项检查失败，请根据报错行用 apply_patch 精准修复后重新调用 verify_project 复验，直至全部通过。补充要求：{{args}}',
+    icon: '✅',
+    builtin: true
   }
 ];
 

@@ -58,7 +58,8 @@ buildSync({
       "export { extractPdfTextUniversal } from './src/main/office/pdfExtractor';",
       "export { normalizeCommonToolArgs, smartHeadTailTruncate } from './src/main/agent/tools/toolResilience';",
       "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';",
-      "export { discoverProjectInstructions, buildWorkspaceRepoMap, buildCodexProjectPromptBlock } from './src/main/agent/projectContext';"
+      "export { discoverProjectInstructions, buildWorkspaceRepoMap, buildCodexProjectPromptBlock } from './src/main/agent/projectContext';",
+      "export { executeVerifyProject, runStaticDiffAudit, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -178,7 +179,10 @@ const {
   advancedGrepSearch,
   discoverProjectInstructions,
   buildWorkspaceRepoMap,
-  buildCodexProjectPromptBlock
+  buildCodexProjectPromptBlock,
+  executeVerifyProject,
+  runStaticDiffAudit,
+  extractErrorDiagnostics
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2246,6 +2250,67 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(promptBlock, /Repo Map/);
     assert.match(promptBlock, /npx tsc --noEmit/);
     console.log('PASS 46. Hierarchical AGENTS.md loader & Workspace Repo Map discover layered rules and project toolchains cleanly');
+  }
+
+  // 47. Codex P0-3: verify_project Verification Loop & Independent Static/Diff Code Reviewer
+  {
+    const verifyRepo = path.join(scratch, 'verify-repo');
+    fs.mkdirSync(verifyRepo, { recursive: true });
+    fs.writeFileSync(
+      path.join(verifyRepo, 'package.json'),
+      JSON.stringify({ name: 'v', scripts: { build: 'echo build-ok', test: 'echo test-ok' }, devDependencies: { typescript: '5.0' } }),
+      'utf-8'
+    );
+    fs.writeFileSync(path.join(verifyRepo, 'tsconfig.json'), '{}', 'utf-8');
+
+    const ran = [];
+    const passVerify = await executeVerifyProject(
+      { checks: ['typecheck', 'build', 'test'] },
+      {
+        workspaceDir: verifyRepo,
+        runCommand: async (cmd) => {
+          ran.push(cmd);
+          return { exitCode: 0, output: 'OK', durationMs: 120 };
+        }
+      }
+    );
+    assert.equal(passVerify.ok, true);
+    assert.deepEqual(ran, ['npx tsc --noEmit', 'npm run build', 'npm test']);
+
+    const failVerify = await executeVerifyProject(
+      { checks: ['typecheck', 'build'] },
+      {
+        workspaceDir: verifyRepo,
+        runCommand: async () => ({
+          exitCode: 2,
+          output: 'info line\nsrc/app.ts(42,10): error TS2339: Property foo does not exist\n',
+          durationMs: 200
+        })
+      }
+    );
+    assert.equal(failVerify.ok, false);
+    assert.equal(failVerify.steps.length, 1, 'stopOnFailure should halt pipeline on first failed check');
+    assert.match(failVerify.summary, /error TS2339/);
+
+    // Static P0/P1/P2 diff security & bug pre-scanner
+    const riskyDiff = [
+      'diff --git a/src/auth.ts b/src/auth.ts',
+      '--- a/src/auth.ts',
+      '+++ b/src/auth.ts',
+      '@@ -10,2 +10,5 @@',
+      ' export function login(user: string) {',
+      '+  const key = "sk-live1234567890abcdefghij";',
+      '+  const sql = `SELECT * FROM users WHERE name = ${user}`;',
+      '+  debugger;',
+      '   return eval(user);',
+      ' }'
+    ].join('\n');
+    const audit = runStaticDiffAudit(riskyDiff);
+    assert.equal(audit.changedFiles[0], 'src/auth.ts');
+    assert.ok(audit.findings.some((f) => f.severity === 'P0' && f.line === 11), 'Must flag P0 hardcoded secret at exact line 11');
+    assert.ok(audit.findings.some((f) => f.severity === 'P1' && f.line === 12), 'Must flag P1 SQL interpolation at line 12');
+    assert.ok(audit.findings.some((f) => f.severity === 'P2' && f.line === 13), 'Must flag P2 debugger at line 13');
+    console.log('PASS 47. verify_project runs auto-detected toolchain checks with failure diagnostics, and Diff Reviewer flags P0/P1/P2 hazards with exact line numbers');
   }
 }
 
