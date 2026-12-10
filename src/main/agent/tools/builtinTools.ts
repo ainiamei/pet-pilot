@@ -61,6 +61,7 @@ import {
   executeDocumentTemplateTool,
   type DocumentTemplateArgs
 } from '../../office/documentTemplateEngine';
+import { extractPdfTextUniversal } from '../../office/pdfExtractor';
 import { parseNaturalAutomationRule } from '../../connectors/automationStudio';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -1678,6 +1679,20 @@ export async function executeBuiltinTool(
 
     case 'read_file': {
       const filePath = resolvePath(args.path);
+      if (path.extname(filePath).toLowerCase() === '.pdf') {
+        if (!fs.existsSync(filePath)) return { outcome: 'blocked', text: `文件不存在：${filePath}` };
+        const pdf = await extractPdfTextUniversal(filePath, {
+          maxPages: 25,
+          enableOcr: true,
+          maxChars: 12_000
+        });
+        if (!pdf.ok || !pdf.text.trim()) {
+          return { outcome: 'blocked', text: `PDF 未提取到可读文字：${filePath}` };
+        }
+        const header = `📄 PDF 读取完成（共 ${pdf.pageCount} 页${pdf.ocrPages > 0 ? `，其中 ${pdf.ocrPages} 页扫描件已自动经 Apple Vision OCR 识别` : ''}）：\n\n`;
+        const text = header + pdf.text.slice(0, 9500);
+        return { text, data: { filePath, text } };
+      }
       const maxLines = Math.min(600, Math.max(20, Number(args.maxLines) || 220));
       let lines: string[];
       try {

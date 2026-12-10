@@ -1,12 +1,9 @@
-import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { promisify } from 'node:util';
 import JSZip from 'jszip';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
-
-const execFileAsync = promisify(execFile);
+import { extractPdfTextUniversal } from './pdfExtractor';
 
 const PLACEHOLDER_RE = /\{\{\s*([^{}\r\n]{1,64}?)\s*\}\}/g;
 
@@ -276,22 +273,12 @@ async function readDocumentPlainText(
     return await ocrFile(filePath);
   }
   if (ext === '.pdf') {
-    // Try pdftotext first if present, then macOS Quartz/PDFKit via python3/swift, else OCR callback
-    for (const bin of ['/opt/homebrew/bin/pdftotext', '/usr/local/bin/pdftotext', 'pdftotext']) {
-      try {
-        const { stdout } = await execFileAsync(bin, [filePath, '-'], { timeout: 20_000 });
-        if (stdout && stdout.trim()) return stdout.trim();
-      } catch {}
-    }
-    if (process.platform === 'darwin') {
-      try {
-        const swift = `import PDFKit; import Foundation; if let doc = PDFDocument(url: URL(fileURLWithPath: CommandLine.arguments[1])) { for i in 0..<min(doc.pageCount, 30) { if let s = doc.page(at: i)?.string { print(s) } } }`;
-        const { stdout } = await execFileAsync('/usr/bin/swift', ['-e', swift, filePath], {
-          timeout: 25_000
-        });
-        if (stdout && stdout.trim()) return stdout.trim();
-      } catch {}
-    }
+    const pdf = await extractPdfTextUniversal(filePath, {
+      maxPages: 30,
+      enableOcr: true,
+      maxChars: 40_000
+    });
+    if (pdf.ok && pdf.text.trim()) return pdf.text.trim();
     if (ocrFile) {
       return await ocrFile(filePath);
     }

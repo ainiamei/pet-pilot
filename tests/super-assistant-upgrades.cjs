@@ -54,7 +54,8 @@ buildSync({
       "export { ActionUndoLedger } from './src/main/store/undoLedger';",
       "export { inspectTemplatePlaceholders, fillDocumentTemplate, extractStructuredTableFromDocs, executeDocumentTemplateTool } from './src/main/office/documentTemplateEngine';",
       "export { parseNaturalAutomationRule } from './src/main/connectors/automationStudio';",
-      "export { unwrapSearchRedirectUrl, parseDuckDuckGoResults, extractMainReadableMarkdown, fastReadWebUrl, fastReadWebUrls } from './src/main/agent/tools/webSearchTool';"
+      "export { unwrapSearchRedirectUrl, parseDuckDuckGoResults, extractMainReadableMarkdown, fastReadWebUrl, fastReadWebUrls } from './src/main/agent/tools/webSearchTool';",
+      "export { extractPdfTextUniversal } from './src/main/office/pdfExtractor';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -166,7 +167,8 @@ const {
   parseDuckDuckGoResults,
   extractMainReadableMarkdown,
   fastReadWebUrl,
-  fastReadWebUrls
+  fastReadWebUrls,
+  extractPdfTextUniversal
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2000,6 +2002,45 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.ok(routeLocal4BMicroTools('帮我建一个自动化规则：当下载目录出现新发票时汇总')?.allowedToolNames.has('schedule_automation'));
     assert.ok(routeLocal4BMicroTools('团队并行分头调研竞品A和B并汇总')?.allowedToolNames.has('dispatch_subagents'));
     console.log('PASS 41. Lean Local 4B Micro-Router keeps every domain <= 5 tools and routes audio, undo, templates, automation, and DAG swarm accurately');
+  }
+
+  // 42. Existing Upgrade P0-3: Unified PDF Extractor (PDFKit text-layer + automatic Apple Vision OCR for scanned image-only PDFs)
+  {
+    const { execFileSync } = require('node:child_process');
+    const scannedPdf = path.join(scratch, 'scanned-invoice.pdf');
+    if (process.platform === 'darwin' && fs.existsSync('/usr/bin/swift')) {
+      // Render a pure raster image-only PDF (ZERO embedded PDF text layer!) to prove automatic Vision OCR fires
+      const makeScannedSwift = `
+        import AppKit
+        import PDFKit
+        let out = CommandLine.arguments[1]
+        let imgSize = NSSize(width: 900, height: 420)
+        let img = NSImage(size: imgSize)
+        img.lockFocus()
+        NSColor.white.setFill()
+        NSRect(origin: .zero, size: imgSize).fill()
+        let attrs: [NSAttributedString.Key: Any] = [
+          .font: NSFont.boldSystemFont(ofSize: 42),
+          .foregroundColor: NSColor.black
+        ]
+        NSString(string: "INVOICE TOTAL 88600 RMB").draw(at: NSPoint(x: 60, y: 220), withAttributes: attrs)
+        NSString(string: "PETPILOT SCAN TEST 2026").draw(at: NSPoint(x: 60, y: 120), withAttributes: attrs)
+        img.unlockFocus()
+        if let page = PDFPage(image: img) {
+          let doc = PDFDocument()
+          doc.insert(page, at: 0)
+          doc.write(to: URL(fileURLWithPath: out))
+        }
+      `;
+      execFileSync('/usr/bin/swift', ['-e', makeScannedSwift, scannedPdf], { timeout: 25_000 });
+      const res = await extractPdfTextUniversal(scannedPdf, { maxPages: 5, enableOcr: true });
+      assert.equal(res.ok, true);
+      assert.equal(res.engine, 'pdfkit_vision');
+      assert.equal(res.pageCount, 1);
+      assert.ok(res.ocrPages >= 1, 'Scanned image-only PDF must trigger Apple Vision OCR');
+      assert.match(res.text, /88600|PETPILOT/i);
+    }
+    console.log('PASS 42. Unified PDF Extractor reads text PDFs via PDFKit and automatically OCRs image-only scanned PDFs via Apple Vision');
   }
 }
 

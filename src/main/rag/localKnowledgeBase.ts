@@ -8,6 +8,7 @@ import * as zlib from 'zlib';
 import JSZip from 'jszip';
 import { createHash, randomUUID } from 'node:crypto';
 import { allowBundledFallback, bundledEmbeddingReady, embedLocally, localEmbeddingVersion, useBundledText } from '../models/offlineModels';
+import { extractPdfTextUniversal } from '../office/pdfExtractor';
 import { providerUnavailable } from '../agent/modelAvailability';
 import { compatibleModelEndpoint, modelBaseUrl, modelFetch } from '../agent/modelTransport';
 import {
@@ -396,18 +397,13 @@ export class LocalKnowledgeBase {
       }
 
       if (ext === '.pdf') {
-        if (process.platform === 'darwin') {
-          try {
-            // Try Swift PDFKit inline one-liner via python3/mdls or fallback
-            const { stdout } = await execFileAsync(
-              '/usr/bin/mdls',
-              ['-raw', '-name', 'kMDItemTextContent', filePath],
-              { timeout: 4000, maxBuffer: 8 * 1024 * 1024 }
-            );
-            if (stdout && stdout !== '(null)' && stdout.trim().length > 20) {
-              return stdout.slice(0, 120_000);
-            }
-          } catch {}
+        const pdf = await extractPdfTextUniversal(filePath, {
+          maxPages: 40,
+          enableOcr: true,
+          maxChars: 120_000
+        });
+        if (pdf.ok && pdf.text.trim()) {
+          return pdf.text.slice(0, 120_000);
         }
         return extractPdfTextFallback(filePath).slice(0, 120_000);
       }
