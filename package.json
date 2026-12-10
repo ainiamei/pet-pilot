@@ -3,9 +3,13 @@
   "version": "1.0.3",
   "description": "PetPilot (灵爪助手) - Embodied Desktop Pet + General AI Agent & Hybrid Computer Use Client for macOS & Windows",
   "main": "./out/main/index.js",
+  "bin": {
+    "petpilot": "./bin/petpilot-cli.cjs"
+  },
   "author": "PetPilot",
   "license": "Apache-2.0",
   "scripts": {
+    "cli": "node bin/petpilot-cli.cjs",
     "build:mac-driver": "swiftc drivers-native/mac/mac-driver.swift -O -target arm64-apple-macos13.0 -framework Cocoa -framework ApplicationServices -framework CoreGraphics -framework Speech -framework Vision -framework ScreenCaptureKit -framework EventKit -o resources/bin/mac-driver",
     "predev": "node build/prepare-dev.cjs",
     "dev": "electron-vite dev",

@@ -14,13 +14,188 @@ function within(root: string, file: string): boolean {
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 }
 
-/** Compiler-backed queries. A file is selected explicitly so homonyms never resolve by guesswork. */
+const MULTI_LANG_EXTS: Record<string, string[]> = {
+  '.py': ['.py'],
+  '.go': ['.go'],
+  '.rs': ['.rs'],
+  '.swift': ['.swift']
+};
+
+const MULTI_LANG_SKIP = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'out',
+  'build',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'target',
+  '.build'
+]);
+
+const SYMBOL_PATTERNS: Record<string, Array<{ kind: string; re: RegExp }>> = {
+  '.py': [
+    { kind: 'class', re: /^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b/ },
+    { kind: 'function', re: /^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\b/ }
+  ],
+  '.go': [
+    { kind: 'type', re: /^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface)\b/ },
+    { kind: 'function', re: /^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/ }
+  ],
+  '.rs': [
+    { kind: 'struct', re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)\b/ },
+    { kind: 'function', re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b/ }
+  ],
+  '.swift': [
+    { kind: 'class', re: /^\s*(?:public|private|internal|fileprivate|open|final|\s)*(?:class|struct|enum|protocol|actor)\s+([A-Za-z_][A-Za-z0-9_]*)\b/ },
+    { kind: 'function', re: /^\s*(?:public|private|internal|fileprivate|open|static|class|override|\s)*func\s+([A-Za-z_][A-Za-z0-9_]*)\b/ }
+  ]
+};
+
+function collectLangFiles(root: string, exts: string[]): string[] {
+  const results: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (depth > 7 || results.length >= 2000) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length >= 2000) break;
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!MULTI_LANG_SKIP.has(entry.name)) walk(full, depth + 1);
+      } else if (entry.isFile() && exts.includes(path.extname(entry.name).toLowerCase())) {
+        results.push(full);
+      }
+    }
+  };
+  walk(root, 0);
+  return results;
+}
+
+function extractSymbolsFromText(
+  relFile: string,
+  ext: string,
+  text: string
+): Array<{ name: string; kind: string; file: string; line: number; column: number; length: number }> {
+  const patterns = SYMBOL_PATTERNS[ext] || [];
+  const lines = text.split(/\r?\n/);
+  const items: Array<{ name: string; kind: string; file: string; line: number; column: number; length: number }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const lineText = lines[i];
+    for (const p of patterns) {
+      const m = lineText.match(p.re);
+      if (m?.[1]) {
+        const name = m[1];
+        const colIdx = lineText.indexOf(name);
+        items.push({
+          name,
+          kind: p.kind,
+          file: relFile,
+          line: i + 1,
+          column: Math.max(1, colIdx + 1),
+          length: name.length
+        });
+        break;
+      }
+    }
+  }
+  return items;
+}
+
+function identifierAtPosition(text: string, line1: number, col1: number): string {
+  const lines = text.split(/\r?\n/);
+  const lineText = lines[line1 - 1];
+  if (lineText === undefined) throw new Error('行号超出文件范围。');
+  const idx = Math.max(0, Math.min(lineText.length - 1, col1 - 1));
+  let start = idx;
+  let end = idx;
+  const isIdent = (ch: string) => /[A-Za-z0-9_]/.test(ch);
+  while (start > 0 && isIdent(lineText[start - 1])) start--;
+  while (end < lineText.length && isIdent(lineText[end])) end++;
+  const token = lineText.slice(start, end);
+  if (!token) throw new Error('指定行列处未找到标识符，请使用 symbols 返回的行号与列号。');
+  return token;
+}
+
+function queryMultiLangSymbols(root: string, file: string, ext: string, query: SymbolQuery) {
+  const text = fs.readFileSync(file, 'utf-8');
+  const rel = path.relative(root, file);
+  if (query.action === 'symbols') {
+    const items = extractSymbolsFromText(rel, ext, text).slice(0, 160);
+    return { items, limited: items.length === 160, language: ext.slice(1) };
+  }
+
+  const line = query.line ?? 0;
+  const column = query.column ?? 0;
+  if (!Number.isInteger(line) || !Number.isInteger(column) || line < 1 || column < 1) {
+    throw new Error('请使用 symbols 结果中的 1 起始行号和列号。');
+  }
+  const ident = identifierAtPosition(text, line, column);
+  const peers = collectLangFiles(root, MULTI_LANG_EXTS[ext] || [ext]);
+
+  if (query.action === 'definition') {
+    const definitions: Array<{ name: string; kind: string; file: string; line: number; column: number; length: number }> = [];
+    for (const f of peers) {
+      try {
+        const syms = extractSymbolsFromText(path.relative(root, f), ext, fs.readFileSync(f, 'utf-8'));
+        for (const s of syms) {
+          if (s.name === ident) definitions.push(s);
+        }
+      } catch {}
+    }
+    return { definitions: definitions.slice(0, 40), typeDefinitions: [] };
+  }
+
+  if (query.action === 'references') {
+    const re = new RegExp(`\\b${ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g');
+    const references: Array<{ file: string; line: number; column: number; length: number; write: boolean }> = [];
+    for (const f of peers) {
+      try {
+        const fLines = fs.readFileSync(f, 'utf-8').split(/\r?\n/);
+        const fRel = path.relative(root, f);
+        for (let i = 0; i < fLines.length; i++) {
+          re.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(fLines[i])) !== null) {
+            references.push({
+              file: fRel,
+              line: i + 1,
+              column: m.index + 1,
+              length: ident.length,
+              write: false
+            });
+            if (references.length >= 200) break;
+          }
+          if (references.length >= 200) break;
+        }
+      } catch {}
+    }
+    return { references, total: references.length };
+  }
+
+  throw new Error(`${ext} 多语言索引暂仅支持 symbols / definition / references 查询。`);
+}
+
+/** Compiler-backed (TS/JS) + Multi-Language (Python/Go/Rust/Swift) symbol queries. */
 export function queryCodeSymbols(workspace: string, query: SymbolQuery) {
   if (!query.file?.trim()) throw new Error('请指定工作区内的源码文件。');
   const root = fs.realpathSync(workspace);
   const file = fs.realpathSync(path.resolve(root, query.file));
-  if (!within(root, file) || !/\.[cm]?[jt]sx?$/.test(file) || !fs.statSync(file).isFile()) {
-    throw new Error('请选择工作区内的 JavaScript 或 TypeScript 源码。');
+  if (!within(root, file) || !fs.statSync(file).isFile()) {
+    throw new Error('请选择工作区内的源码文件。');
+  }
+  const ext = path.extname(file).toLowerCase();
+  if (MULTI_LANG_EXTS[ext]) {
+    return queryMultiLangSymbols(root, file, ext, query);
+  }
+  if (!/\.[cm]?[jt]sx?$/.test(file)) {
+    throw new Error('请选择工作区内的 JavaScript、TypeScript、Python、Go、Rust 或 Swift 源码。');
   }
   const config = ts.findConfigFile(path.dirname(file), (name) => within(root, name) && fs.existsSync(name));
   const fallback: ts.CompilerOptions = {

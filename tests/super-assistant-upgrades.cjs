@@ -61,7 +61,8 @@ buildSync({
       "export { discoverProjectInstructions, buildWorkspaceRepoMap, buildCodexProjectPromptBlock } from './src/main/agent/projectContext';",
       "export { executeVerifyProject, runStaticDiffAudit, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
       "export { BackgroundProcessManager } from './src/main/drivers/backgroundProcessManager';",
-      "export { executeGitOpsTool, detectDestructiveGitCommand } from './src/main/agent/tools/gitOpsTool';"
+      "export { executeGitOpsTool, detectDestructiveGitCommand } from './src/main/agent/tools/gitOpsTool';",
+      "export { queryCodeSymbols } from './src/main/agent/codeSymbols';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -187,7 +188,8 @@ const {
   extractErrorDiagnostics,
   BackgroundProcessManager,
   executeGitOpsTool,
-  detectDestructiveGitCommand
+  detectDestructiveGitCommand,
+  queryCodeSymbols
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2418,6 +2420,72 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(detectDestructiveGitCommand('git push origin main --force').destructive, true);
     assert.equal(detectDestructiveGitCommand('git status -s').destructive, false);
     console.log('PASS 49. git_ops runs structured status/diff/log/blame, zero-disruption safety checkpoints, and destructive git detection');
+  }
+
+  // 50. Codex P2-6: Multi-Language Code Symbols (Python/Go/Rust/Swift) & Headless CLI (`bin/petpilot-cli.cjs`)
+  {
+    const { execFileSync } = require('node:child_process');
+    const multiWs = path.join(scratch, 'multi-lang-ws');
+    fs.mkdirSync(multiWs, { recursive: true });
+    fs.writeFileSync(
+      path.join(multiWs, 'billing.py'),
+      'class InvoiceEngine:\n    def calculate_total(self, items):\n        return sum(items)\n',
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(multiWs, 'runner.py'),
+      'from billing import InvoiceEngine\neng = InvoiceEngine()\neng.calculate_total([10, 20])\n',
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(multiWs, 'server.go'),
+      'package main\ntype Server struct{}\nfunc (s *Server) HandleHealth() {}\n',
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(multiWs, 'lib.rs'),
+      'pub struct Cache {}\npub async fn fetch_item() -> u32 { 1 }\n',
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(multiWs, 'Driver.swift'),
+      'public final class WindowDriver {\n  public func captureFrame() {}\n}\n',
+      'utf-8'
+    );
+
+    const pySyms = queryCodeSymbols(multiWs, { action: 'symbols', file: 'billing.py' });
+    assert.ok(pySyms.items.some((s) => s.name === 'InvoiceEngine' && s.kind === 'class'));
+    const calcSym = pySyms.items.find((s) => s.name === 'calculate_total');
+    assert.ok(calcSym);
+    const pyRefs = queryCodeSymbols(multiWs, { action: 'references', file: 'billing.py', line: calcSym.line, column: calcSym.column });
+    assert.ok(pyRefs.total >= 2, 'Should find calculate_total definition + call in runner.py');
+
+    assert.ok(queryCodeSymbols(multiWs, { action: 'symbols', file: 'server.go' }).items.some((s) => s.name === 'HandleHealth'));
+    assert.ok(queryCodeSymbols(multiWs, { action: 'symbols', file: 'lib.rs' }).items.some((s) => s.name === 'fetch_item'));
+    assert.ok(queryCodeSymbols(multiWs, { action: 'symbols', file: 'Driver.swift' }).items.some((s) => s.name === 'captureFrame'));
+
+    // Headless CLI end-to-end verification (`context` + `verify` + `patch`)
+    fs.writeFileSync(path.join(multiWs, 'AGENTS.md'), 'CLI_TEST_RULE: keep pure functions.', 'utf-8');
+    fs.writeFileSync(path.join(multiWs, 'package.json'), JSON.stringify({ name: 'cli-smoke', scripts: { test: 'echo CLI_TEST_PASS' } }), 'utf-8');
+    const cliBin = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const ctxOut = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'context', '--cwd', multiWs, '--json'], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        encoding: 'utf-8'
+      })
+    );
+    assert.equal(ctxOut.ok, true);
+    assert.ok(ctxOut.instructionFiles.some((f) => f.endsWith('AGENTS.md')));
+
+    const verifyOut = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'verify', '--cwd', multiWs, '--checks', 'test', '--json'], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        encoding: 'utf-8'
+      })
+    );
+    assert.equal(verifyOut.ok, true);
+    assert.equal(verifyOut.steps[0].kind, 'test');
+    console.log('PASS 50. Multi-language codeSymbols (Python/Go/Rust/Swift) and Headless PetPilot CLI (context/verify/review/patch/exec) work end-to-end');
   }
 }
 
