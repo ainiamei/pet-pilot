@@ -2,10 +2,17 @@ import { exec, execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
+import type { SandboxMode } from '../../shared/types';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 const CWD_SENTINEL = '__PETPILOT_CWD_MARKER__';
+
+export interface ShellSandboxOptions {
+  mode: SandboxMode;
+  allowNetwork?: boolean;
+  extraWritablePaths?: string[];
+}
 
 export interface ShellRunResult {
   output: string;
@@ -13,19 +20,75 @@ export interface ShellRunResult {
   newCwd: string;
   durationMs: number;
   sandboxed?: boolean;
+  sandboxMode?: SandboxMode;
+  sandboxViolation?: boolean;
 }
 
-// Codex-style Stateful Shell (with optional macOS seatbelt workspace write-isolation!) + Fast Workspace Search
+function escapeSeatbeltPath(targetPath: string): string {
+  return targetPath.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function resolveRealAndRawPaths(targetPath: string): string[] {
+  const set = new Set<string>([path.resolve(targetPath)]);
+  try {
+    set.add(fs.realpathSync(targetPath));
+  } catch {
+    // ignore
+  }
+  return Array.from(set);
+}
+
+/**
+ * Generates a macOS Seatbelt (.sb) profile for Codex-style 3-tier sandboxing:
+ * - read-only: denies all file writes (except /dev/null and /dev/tty)
+ * - workspace-write: allows writes only inside workspaceRoot + temp dirs (+ extraWritablePaths)
+ * - danger-full-access: returns empty string (no seatbelt wrapper)
+ */
+export function buildSeatbeltProfile(wsRoot: string, opts: ShellSandboxOptions): string {
+  if (opts.mode === 'danger-full-access') return '';
+  const networkClause = opts.allowNetwork === false ? '(deny network-outbound)' : '';
+
+  if (opts.mode === 'read-only') {
+    return `(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null") (subpath "/dev/tty"))${networkClause}`;
+  }
+
+  const allowedSubpaths = new Set<string>([
+    ...resolveRealAndRawPaths(wsRoot),
+    '/tmp',
+    '/private/tmp',
+    '/var/folders',
+    '/private/var/folders'
+  ]);
+  for (const extra of opts.extraWritablePaths || []) {
+    if (!extra) continue;
+    for (const p of resolveRealAndRawPaths(extra)) allowedSubpaths.add(p);
+  }
+  const subpathRules = Array.from(allowedSubpaths)
+    .map((p) => `(subpath "${escapeSeatbeltPath(p)}")`)
+    .join(' ');
+  return `(version 1)(allow default)(deny file-write*)(allow file-write* ${subpathRules} (literal "/dev/null") (subpath "/dev/tty"))${networkClause}`;
+}
+
+export function detectSandboxViolation(output: string, exitCode: number, mode?: SandboxMode): boolean {
+  if (!mode || mode === 'danger-full-access' || exitCode === 0) return false;
+  return /operation not permitted|eperm|sandbox|read-only file system|permission denied/i.test(output);
+}
+
+// Codex-style Stateful Shell (with 3-tier macOS Seatbelt sandbox!) + Fast Workspace Search
 export class StatefulWorkspaceTools {
   async runCommand(
     command: string,
     currentCwd: string,
     workspaceRoot?: string,
-    enableSandbox = false
+    sandboxInput: boolean | ShellSandboxOptions = false
   ): Promise<ShellRunResult> {
     const startTs = Date.now();
     const safeCwd = fs.existsSync(currentCwd) ? currentCwd : process.cwd();
     const wsRoot = workspaceRoot && fs.existsSync(workspaceRoot) ? workspaceRoot : safeCwd;
+    const sandboxOpts: ShellSandboxOptions =
+      typeof sandboxInput === 'boolean'
+        ? { mode: sandboxInput ? 'workspace-write' : 'danger-full-access', allowNetwork: true }
+        : sandboxInput;
 
     if (process.platform === 'win32') {
       const wrapped = [
@@ -45,7 +108,7 @@ export class StatefulWorkspaceTools {
           timeout: 45000,
           maxBuffer: 4 * 1024 * 1024
         });
-        return this.parseShellOut(stdout, stderr, 0, safeCwd, startTs, false);
+        return this.parseShellOut(stdout, stderr, 0, safeCwd, startTs, false, sandboxOpts.mode);
       } catch (err: any) {
         return this.parseShellOut(
           err.stdout || '',
@@ -53,7 +116,8 @@ export class StatefulWorkspaceTools {
           typeof err.code === 'number' ? err.code : 1,
           safeCwd,
           startTs,
-          false
+          false,
+          sandboxOpts.mode
         );
       }
     } else {
@@ -61,11 +125,10 @@ export class StatefulWorkspaceTools {
       let finalCmd = innerScript;
       let sandboxUsed = false;
 
-      if (enableSandbox && fs.existsSync('/usr/bin/sandbox-exec')) {
-        const escapedWs = wsRoot.replace(/"/g, '\\"');
-        const profile = `(version 1)(allow default)(deny file-write* (subpath "/Users"))(allow file-write* (subpath "${escapedWs}") (subpath "/tmp") (subpath "/private/tmp") (subpath "/var/folders") (literal "/dev/null"))`;
+      if (sandboxOpts.mode !== 'danger-full-access' && fs.existsSync('/usr/bin/sandbox-exec')) {
+        const profile = buildSeatbeltProfile(wsRoot, sandboxOpts);
         const b64Script = Buffer.from(innerScript, 'utf-8').toString('base64');
-        finalCmd = `/usr/bin/sandbox-exec -p '${profile}' /bin/zsh -c "echo ${b64Script} | base64 -d | /bin/zsh"`;
+        finalCmd = `/usr/bin/sandbox-exec -p '${profile.replace(/'/g, "'\\''")}' /bin/zsh -c "echo ${b64Script} | base64 -d | /bin/zsh"`;
         sandboxUsed = true;
       }
 
@@ -76,7 +139,7 @@ export class StatefulWorkspaceTools {
           timeout: 45000,
           maxBuffer: 4 * 1024 * 1024
         });
-        return this.parseShellOut(stdout, stderr, 0, safeCwd, startTs, sandboxUsed);
+        return this.parseShellOut(stdout, stderr, 0, safeCwd, startTs, sandboxUsed, sandboxOpts.mode);
       } catch (err: any) {
         return this.parseShellOut(
           err.stdout || '',
@@ -84,7 +147,8 @@ export class StatefulWorkspaceTools {
           typeof err.code === 'number' ? err.code : 1,
           safeCwd,
           startTs,
-          sandboxUsed
+          sandboxUsed,
+          sandboxOpts.mode
         );
       }
     }
@@ -96,7 +160,8 @@ export class StatefulWorkspaceTools {
     exitCode: number,
     fallbackCwd: string,
     startTs: number,
-    sandboxed: boolean
+    sandboxed: boolean,
+    sandboxMode?: SandboxMode
   ): ShellRunResult {
     let detectedCwd = fallbackCwd;
     const cleanLines: string[] = [];
@@ -114,12 +179,15 @@ export class StatefulWorkspaceTools {
     }
 
     const merged = [cleanLines.join('\n').trim(), stderr.trim()].filter(Boolean).join('\n');
+    const output = merged ? merged.slice(0, 6000) : `(命令执行完毕，退出码 ${exitCode})`;
     return {
-      output: merged ? merged.slice(0, 6000) : `(命令执行完毕，退出码 ${exitCode})`,
+      output,
       exitCode,
       newCwd: detectedCwd,
       durationMs: Date.now() - startTs,
-      sandboxed
+      sandboxed,
+      sandboxMode,
+      sandboxViolation: sandboxed && detectSandboxViolation(output, exitCode, sandboxMode)
     };
   }
 

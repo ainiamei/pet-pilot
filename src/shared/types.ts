@@ -44,6 +44,19 @@ export interface PetPresenceState {
   parallelRunningCount?: number;
 }
 
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+export type ApprovalPolicy = 'untrusted' | 'on-request' | 'never';
+export type ExecPolicyEffect = 'allow' | 'prompt' | 'deny';
+
+export interface ExecPolicyRule {
+  id: string;
+  prefix: string;
+  effect: ExecPolicyEffect;
+  reason?: string;
+  createdAt?: number;
+  scope?: 'user' | 'project' | 'builtin';
+}
+
 export interface ApprovalRequest {
   id: string;
   sessionId: string;
@@ -52,6 +65,8 @@ export interface ApprovalRequest {
   detail: string;
   riskLevel: 'medium' | 'high';
   createdAt: number;
+  rememberPrefix?: string;
+  sandboxEscalation?: boolean;
 }
 
 export interface ScreenActionRecord {
@@ -77,6 +92,8 @@ export interface TerminalLogRecord {
   exitCode: number;
   durationMs: number;
   sandboxed?: boolean;
+  sandboxMode?: SandboxMode;
+  sandboxViolation?: boolean;
 }
 
 export interface FileDiffRecord {
@@ -462,6 +479,9 @@ export interface AIModelConfig {
   confirmVerifiedDesktopMessages?: boolean;
   shakeToTakeover: boolean;
   enableOsSandbox?: boolean;
+  sandboxMode?: SandboxMode;
+  sandboxAllowNetwork?: boolean;
+  approvalPolicy?: ApprovalPolicy;
 }
 
 export interface PetBehaviorConfig {

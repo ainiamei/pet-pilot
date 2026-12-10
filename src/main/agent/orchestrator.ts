@@ -7,6 +7,7 @@ import { compactToolSpecsForLocalModel, packSystemPromptSections } from './conte
 import { appendTurnTelemetry, type TelemetryRouteKind } from '../store/telemetryStore';
 import { getSharedUndoLedger } from '../store/undoLedger';
 import { buildCodexProjectPromptBlock } from './projectContext';
+import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
 import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
@@ -272,6 +273,7 @@ export class AgentOrchestrator {
   private activeAbort: AbortController | null = null;
   private activeSessionId?: string;
   private pendingApprovals = new Map<string, (approved: boolean) => void>();
+  private pendingApprovalMeta = new Map<string, { workspaceDir: string; rememberPrefix?: string }>();
   private shakeTimer: NodeJS.Timeout | null = null;
   private isExecutingPhysicalMouse = false;
   private takeoverTimers = new Map<string, NodeJS.Timeout>();
@@ -353,6 +355,7 @@ export class AgentOrchestrator {
       resolver(false);
     }
     this.pendingApprovals.clear();
+    this.pendingApprovalMeta.clear();
     if (this.activeSessionId) {
       this.onPresenceChange({ phase: 'planning', statusText: '正在停止任务…', sessionId: this.activeSessionId });
     }
@@ -360,8 +363,21 @@ export class AgentOrchestrator {
     return true;
   }
 
-  resolveApproval(approvalId: string, approved: boolean): void {
+  resolveApproval(approvalId: string, approved: boolean, opts?: { rememberPrefix?: boolean }): void {
     const fn = this.pendingApprovals.get(approvalId);
+    const meta = this.pendingApprovalMeta.get(approvalId);
+    this.pendingApprovalMeta.delete(approvalId);
+    if (approved && opts?.rememberPrefix && meta?.rememberPrefix && meta.workspaceDir) {
+      try {
+        saveExecPolicyRule(meta.workspaceDir, {
+          prefix: meta.rememberPrefix,
+          effect: 'allow',
+          reason: '用户审批并记住该命令前缀'
+        }, { scope: 'project' });
+      } catch {
+        // best-effort persistence
+      }
+    }
     if (fn) {
       this.pendingApprovals.delete(approvalId);
       fn(approved);
@@ -513,11 +529,20 @@ export class AgentOrchestrator {
     onBound?: (binding: { fields?: ReadonlyMap<string, string>; verify: () => Promise<void> }) => void
   ): Promise<string | undefined> {
     const cwd = session.currentCwd || session.workspaceDir;
+    const aiSettings = this.store.getSettings().ai;
+    const sandboxMode = resolveEffectiveSandboxMode(aiSettings);
+    const approvalPolicy = resolveEffectiveApprovalPolicy({ ...aiSettings, requireApprovalForSensitive: enabled });
     const preview = enabled || name === 'browser_control' ? await actionPreview(name, args, cwd, this.browserEngine, this.osDriver) : undefined;
     const safety = preview ?? await evaluateToolSafety(name, args, session.workspaceDir, enabled, {
-      currentCwd: cwd, osDriver: this.osDriver
+      currentCwd: cwd,
+      osDriver: this.osDriver,
+      sandboxMode,
+      approvalPolicy
     });
     signal.throwIfAborted();
+    if ('denied' in safety && safety.denied) {
+      return `安全策略已拦截：${safety.title} — ${safety.detail}`;
+    }
     const verifyBinding = async () => {
       const current = await actionPreview(name, args, cwd, this.browserEngine, this.osDriver).catch(() => undefined);
       if (!preview || current?.fingerprint !== preview.fingerprint) {
@@ -533,12 +558,20 @@ export class AgentOrchestrator {
       return;
     }
     if (unattended) return '此操作需要交互审批，请在前台会话执行。';
+    const rememberPrefix = 'rememberPrefix' in safety ? safety.rememberPrefix : undefined;
+    const sandboxEscalation = 'sandboxEscalation' in safety ? safety.sandboxEscalation : undefined;
     const approval: ApprovalRequest = {
       id: randomUUID(), sessionId: session.id, toolName: name,
       title: workflowPlugin && !preview ? '确认流程调用已连接的工具' : safety.title,
       detail: workflowPlugin && !preview ? `工具  ${name}\n请确认当前连接账号与请求操作。` : safety.detail,
-      riskLevel: 'riskLevel' in safety && safety.riskLevel === 'medium' ? 'medium' : 'high', createdAt: Date.now()
+      riskLevel: 'riskLevel' in safety && safety.riskLevel === 'medium' ? 'medium' : 'high',
+      createdAt: Date.now(),
+      rememberPrefix,
+      sandboxEscalation
     };
+    if (rememberPrefix) {
+      this.pendingApprovalMeta.set(approval.id, { workspaceDir: session.workspaceDir, rememberPrefix });
+    }
     const decision = new Promise<boolean>((resolve) => this.pendingApprovals.set(approval.id, resolve));
     const expiry = setTimeout(() => this.resolveApproval(approval.id, false), 10 * 60_000);
     onWait?.(true);

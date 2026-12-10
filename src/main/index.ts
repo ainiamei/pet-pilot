@@ -24,6 +24,7 @@ import { listAllSlashWorkflows } from '../shared/universalWorkflows';
 import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
 import { getSharedClipboardHistory } from './memory/clipboardHistory';
 import { getSharedBackgroundProcessManager } from './drivers/backgroundProcessManager';
+import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from './agent/execPolicy';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { registerBrowserIpc } from './ipc/browserIpc';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
@@ -1950,9 +1951,25 @@ function registerIPC(): void {
     return true;
   });
 
-  ipcMain.handle('pilot:resolve-approval', (_e, data: { id: string; approved: boolean }) => {
-    orchestrator.resolveApproval(data.id, data.approved);
+  ipcMain.handle('pilot:resolve-approval', (_e, data: { id: string; approved: boolean; rememberPrefix?: boolean }) => {
+    orchestrator.resolveApproval(data.id, data.approved, { rememberPrefix: Boolean(data.rememberPrefix) });
     return true;
+  });
+
+  ipcMain.handle('pilot:execpolicy-list', () => {
+    return loadExecPolicyRules(store.getSettings().workspaceDir);
+  });
+
+  ipcMain.handle('pilot:execpolicy-save', (_e, data: { prefix: string; effect: 'allow' | 'prompt' | 'deny'; reason?: string; scope?: 'project' | 'user' }) => {
+    return saveExecPolicyRule(store.getSettings().workspaceDir, {
+      prefix: data.prefix,
+      effect: data.effect,
+      reason: data.reason
+    }, { scope: data.scope || 'project' });
+  });
+
+  ipcMain.handle('pilot:execpolicy-delete', (_e, data: { id: string; scope?: 'project' | 'user' }) => {
+    return deleteExecPolicyRule(store.getSettings().workspaceDir, data.id, { scope: data.scope });
   });
 
   ipcMain.handle('pilot:revert-snapshot', (_e, data: { sessionId: string; diffId: string }) => {

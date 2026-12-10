@@ -1,17 +1,25 @@
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
 import * as path from 'path';
+import type { ApprovalPolicy, SandboxMode } from '../../shared/types';
 import type { OSDriver } from '../drivers/osDriver';
+import { evaluateExecPolicy } from './execPolicy';
 
 export interface SafetyDecision {
   requiresApproval: boolean;
+  denied?: boolean;
   riskLevel: 'low' | 'medium' | 'high';
   title: string;
   detail: string;
+  rememberPrefix?: string;
+  sandboxEscalation?: boolean;
 }
 
 export interface SafetyEvalOptions {
   currentCwd?: string;
   osDriver?: OSDriver;
+  sandboxMode?: SandboxMode;
+  approvalPolicy?: ApprovalPolicy;
+  userHome?: string;
 }
 
 const SENSITIVE_UI_KEYWORDS = [
@@ -71,11 +79,72 @@ export async function evaluateToolSafety(
   requireApprovalSetting: boolean,
   opts?: SafetyEvalOptions
 ): Promise<SafetyDecision> {
-  if (!requireApprovalSetting) {
-    return { requiresApproval: false, riskLevel: 'low', title: '', detail: '' };
+  const effectiveApprovalPolicy: ApprovalPolicy =
+    opts?.approvalPolicy ?? (requireApprovalSetting ? 'on-request' : 'never');
+  const effectiveSandboxMode: SandboxMode = opts?.sandboxMode ?? 'danger-full-access';
+  const baseCwd = opts?.currentCwd || workspaceDir;
+
+  // 1. Always enforce ExecPolicy (explicit deny rules apply even in `never` approval mode)
+  if (toolName === 'run_shell') {
+    const cmd = String(args.command || '').trim();
+    const policyEval = evaluateExecPolicy(cmd, workspaceDir, {
+      approvalPolicy: effectiveApprovalPolicy,
+      userHome: opts?.userHome
+    });
+    if (policyEval.effect === 'deny') {
+      return {
+        requiresApproval: true,
+        denied: true,
+        riskLevel: 'high',
+        title: 'ExecPolicy 拦截禁止命令',
+        detail: `${policyEval.reason}\n命令：${cmd.slice(0, 180)}`
+      };
+    }
+    if (policyEval.effect === 'prompt') {
+      return {
+        requiresApproval: true,
+        riskLevel: policyEval.riskLevel === 'high' ? 'high' : 'medium',
+        title: effectiveApprovalPolicy === 'untrusted' && policyEval.riskLevel !== 'high'
+          ? '审批策略（untrusted）确认命令'
+          : '终端敏感命令确认',
+        detail: `${policyEval.reason}\n命令：${cmd.slice(0, 180)}`,
+        rememberPrefix: policyEval.suggestedPrefix || undefined
+      };
+    }
   }
 
-  const baseCwd = opts?.currentCwd || workspaceDir;
+  // 2. Enforce read-only sandbox guard on file mutation tools
+  const isFileMutationTool =
+    toolName === 'write_file' ||
+    toolName === 'edit_file' ||
+    toolName === 'apply_patch' ||
+    toolName === 'export_office_document' ||
+    (toolName === 'table_aggregate' && typeof args.outputPath === 'string' && Boolean(args.outputPath.trim())) ||
+    (toolName === 'office_file' && (args.action === 'patch' || args.action === 'recalculate' || (typeof args.outputPath === 'string' && Boolean(args.outputPath.trim()))));
+
+  if (effectiveSandboxMode === 'read-only' && isFileMutationTool) {
+    if (effectiveApprovalPolicy === 'never') {
+      return {
+        requiresApproval: true,
+        denied: true,
+        riskLevel: 'high',
+        title: '只读沙箱禁止文件写入',
+        detail: `当前处于只读沙箱模式（read-only），不允许执行写入工具 ${toolName}。`,
+        sandboxEscalation: true
+      };
+    }
+    return {
+      requiresApproval: true,
+      riskLevel: 'medium',
+      title: '只读沙箱写入提权确认',
+      detail: `当前处于只读沙箱模式（read-only），工具 ${toolName} 请求写入工作区文件。批准将仅放行本次操作。`,
+      sandboxEscalation: true
+    };
+  }
+
+  if (effectiveApprovalPolicy === 'never') {
+    return { requiresApproval: false, riskLevel: 'low', title: '', detail: '' };
+  }
 
   if (toolName === 'wechat_send') {
     return { requiresApproval: true, riskLevel: 'medium', title: '确认微信消息',
@@ -89,32 +158,6 @@ export async function evaluateToolSafety(
       title: '确认发送即时通讯文件',
       detail: `应用: ${String(args.app || 'wechat')} · 收件人: ${String(args.recipient || '')}\n文件: ${String(args.filePath || '')}`
     };
-  }
-
-  if (toolName === 'run_shell') {
-    const cmd = String(args.command || '').trim();
-    const lower = cmd.toLowerCase();
-    const highImpactKeywords = [
-      'sudo ',
-      'shutdown',
-      'reboot',
-      'git push --force',
-      'git push -f',
-      'git reset --hard',
-      'diskutil',
-      'rm -rf /',
-      'rm -rf ~',
-      'mkfs',
-      'csrutil'
-    ];
-    if (highImpactKeywords.some((kw) => lower.includes(kw))) {
-      return {
-        requiresApproval: true,
-        riskLevel: 'high',
-        title: '终端敏感命令确认',
-        detail: `即将执行高影响命令：${cmd.slice(0, 140)}`
-      };
-    }
   }
 
   if (toolName === 'os_script') {

@@ -455,7 +455,61 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
       </section>
       <section id="settings-access" className="panel-card">
         <h2>权限与安全</h2>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ fontSize: 12, opacity: 0.8 }}>内核沙箱档位（Codex Sandbox Mode）</span>
+              <select
+                className="input"
+                value={settings.ai.sandboxMode || (settings.ai.enableOsSandbox ? 'workspace-write' : 'danger-full-access')}
+                onChange={(e) => {
+                  const mode = e.target.value as 'read-only' | 'workspace-write' | 'danger-full-access';
+                  setSettings({
+                    ...settings,
+                    ai: { ...settings.ai, sandboxMode: mode, enableOsSandbox: mode !== 'danger-full-access' }
+                  });
+                }}
+              >
+                <option value="read-only">只读沙箱（read-only · 禁止写盘）</option>
+                <option value="workspace-write">工作区写隔离（workspace-write · 推荐）</option>
+                <option value="danger-full-access">完全放行（danger-full-access）</option>
+              </select>
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ fontSize: 12, opacity: 0.8 }}>命令审批策略（Approval Policy）</span>
+              <select
+                className="input"
+                value={settings.ai.approvalPolicy || (settings.ai.requireApprovalForSensitive ? 'on-request' : 'never')}
+                onChange={(e) => {
+                  const policy = e.target.value as 'untrusted' | 'on-request' | 'never';
+                  setSettings({
+                    ...settings,
+                    ai: { ...settings.ai, approvalPolicy: policy, requireApprovalForSensitive: policy !== 'never' }
+                  });
+                }}
+              >
+                <option value="untrusted">严格模式（untrusted · 非白名单变更均确认）</option>
+                <option value="on-request">按需确认（on-request · 推荐）</option>
+                <option value="never">自动执行（never · 仅拦截 ExecPolicy 禁止项）</option>
+              </select>
+            </label>
+          </div>
+
+          <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={settings.ai.sandboxAllowNetwork !== false}
+              onChange={(e) =>
+                setSettings({
+                  ...settings,
+                  ai: { ...settings.ai, sandboxAllowNetwork: e.target.checked }
+                })
+              }
+            />
+            <span>沙箱内允许终端外网访问（关闭后 macOS Seatbelt 将拦截外发网络连接）</span>
+          </label>
+
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -463,7 +517,11 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
               onChange={(e) =>
                 setSettings({
                   ...settings,
-                  ai: { ...settings.ai, enableOsSandbox: e.target.checked }
+                  ai: {
+                    ...settings.ai,
+                    enableOsSandbox: e.target.checked,
+                    sandboxMode: e.target.checked ? 'workspace-write' : 'danger-full-access'
+                  }
                 })
               }
             />

@@ -254,8 +254,13 @@ const pilotAPI = {
   flagWrongAction: (sessionId: string, messageId: string, wrong: boolean, toolCallId?: string) =>
     ipcRenderer.invoke('pilot:flag-wrong-action', { sessionId, messageId, wrong, toolCallId }),
   stopAgentRun: (sessionId?: string): Promise<boolean> => ipcRenderer.invoke('pilot:stop-run', sessionId),
-  resolveApproval: (id: string, approved: boolean) =>
-    ipcRenderer.invoke('pilot:resolve-approval', { id, approved }),
+  resolveApproval: (id: string, approved: boolean, opts?: { rememberPrefix?: boolean }) =>
+    ipcRenderer.invoke('pilot:resolve-approval', { id, approved, rememberPrefix: opts?.rememberPrefix }),
+  listExecPolicyRules: () => ipcRenderer.invoke('pilot:execpolicy-list'),
+  saveExecPolicyRule: (rule: { prefix: string; effect: 'allow' | 'prompt' | 'deny'; reason?: string; scope?: 'project' | 'user' }) =>
+    ipcRenderer.invoke('pilot:execpolicy-save', rule),
+  deleteExecPolicyRule: (id: string, scope?: 'project' | 'user') =>
+    ipcRenderer.invoke('pilot:execpolicy-delete', { id, scope }),
 
   // Pet window interactions
   setPetHitTestable: (interactive: boolean) =>

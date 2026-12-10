@@ -22,6 +22,7 @@ import { type BrowserActionResult, type BrowserFieldEdit, type BrowserSemanticSn
 import { desktopControlRef, MouseClickMode, OcrTextBlock, OSDriver, UIElementNode, type CapturedScreen, type ObservedDesktopContext } from '../../drivers/osDriver';
 import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
+import { resolveEffectiveSandboxMode } from '../execPolicy';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
 import { inspectOfficeFile, officeFormat, patchOfficeFile } from '../../office/officeFile';
 import { auditOfficeDelivery } from '../../office/deliveryAudit';
@@ -1672,11 +1673,13 @@ export async function executeBuiltinTool(
 
     case 'run_shell': {
       const command = String(args.command || '');
+      const sandboxMode = resolveEffectiveSandboxMode(ctx.aiConfig);
+      const allowNetwork = ctx.aiConfig.sandboxAllowNetwork ?? (sandboxMode !== 'read-only');
       const res = await ctx.workspaceTools.runCommand(
         command,
         ctx.currentCwd,
         ctx.workspaceDir,
-        Boolean(ctx.aiConfig.enableOsSandbox)
+        { mode: sandboxMode, allowNetwork }
       );
       ctx.setCurrentCwd(res.newCwd);
       ctx.onTerminalLog({
@@ -1687,11 +1690,19 @@ export async function executeBuiltinTool(
         output: res.output,
         exitCode: res.exitCode,
         durationMs: res.durationMs,
-        sandboxed: res.sandboxed
+        sandboxed: res.sandboxed,
+        sandboxMode: res.sandboxMode,
+        sandboxViolation: res.sandboxViolation
       });
+      const sandboxLabel = res.sandboxed
+        ? ` | 🛡️沙箱:${res.sandboxMode || sandboxMode}${allowNetwork ? '' : '/断网'}`
+        : '';
+      const violationNote = res.sandboxViolation
+        ? `\n⚠️ 检测到内核沙箱拦截（当前模式：${res.sandboxMode || sandboxMode}）。如需写入受限路径或访问网络，请调整方案或在设置中切换沙箱档位。`
+        : '';
       return {
         text: smartHeadTailTruncate(
-          `[cwd: ${res.newCwd} | exit: ${res.exitCode}${res.sandboxed ? ' | 🛡️内核写隔离沙箱' : ''}]\n${res.output}`,
+          `[cwd: ${res.newCwd} | exit: ${res.exitCode}${sandboxLabel}]\n${res.output}${violationNote}`,
           10_500
         )
       };

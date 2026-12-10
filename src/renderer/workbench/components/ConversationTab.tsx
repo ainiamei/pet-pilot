@@ -636,6 +636,16 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           </div>
           <div className="approval-actions">
             <button type="button" className="btn btn-primary" onClick={() => void window.pilotAPI.resolveApproval(approval.id, true)}>批准执行</button>
+            {approval.rememberPrefix && (
+              <button
+                type="button"
+                className="btn"
+                title={`将前缀 "${approval.rememberPrefix}" 加入项目 ExecPolicy 白名单`}
+                onClick={() => void window.pilotAPI.resolveApproval(approval.id, true, { rememberPrefix: true })}
+              >
+                批准并记住 ({approval.rememberPrefix})
+              </button>
+            )}
             <button type="button" className="btn btn-danger" onClick={() => void window.pilotAPI.resolveApproval(approval.id, false)}>拦截</button>
           </div>
         </div>}
