@@ -70,6 +70,7 @@ import {
   inspectGitDiffForReview,
   type VerifyCheckKind
 } from './codexVerifyAndReview';
+import { getSharedBackgroundProcessManager } from '../../drivers/backgroundProcessManager';
 import { parseNaturalAutomationRule } from '../../connectors/automationStudio';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -845,6 +846,28 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           customCommand: { type: 'string', description: '可选：显式指定一条自定义验收命令' },
           baseRef: { type: 'string', description: 'action=review_diff 时的对比基线（如 HEAD~1 或 origin/main）' },
           stagedOnly: { type: 'boolean', description: 'action=review_diff 时是否仅审查已暂存变更' }
+        },
+        required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'background_process',
+      description:
+        '【Codex 级后台常驻进程托管】适合拉起开发服务器（npm run dev / vite / API 服务）、watch 单测或交互式进程：支持 start（可选 waitPort 等待端口就绪）、logs 查看最新日志、send_input 发送标准输入、list 列出进程、stop 清理整个子进程树。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['start', 'logs', 'send_input', 'stop', 'list'] },
+          command: { type: 'string', description: 'action=start 时的启动命令' },
+          label: { type: 'string', description: '可选：便于识别的简短标签' },
+          waitPort: { type: 'number', description: '可选：启动后等待该本地 TCP 端口就绪（如 3000 / 5173）' },
+          waitTimeoutMs: { type: 'number', description: '可选：端口等待超时毫秒数（默认 8000）' },
+          id: { type: 'string', description: 'action=logs/send_input/stop 时的后台进程 ID' },
+          input: { type: 'string', description: 'action=send_input 时发送给进程 stdin 的文本' },
+          tailLines: { type: 'number', description: 'action=logs 时读取尾部行数（默认 80）' }
         },
         required: ['action']
       }
@@ -1947,6 +1970,40 @@ export async function executeBuiltinTool(
         outcome: verifyRes.ok ? 'ok' : 'blocked',
         text: verifyRes.summary,
         data: verifyRes
+      };
+    }
+
+    case 'background_process': {
+      const mgr = getSharedBackgroundProcessManager();
+      const act = String(args.action || 'list');
+      if (act === 'start') {
+        const res = await mgr.start({
+          command: String(args.command || ''),
+          cwd: ctx.currentCwd || ctx.workspaceDir,
+          label: typeof args.label === 'string' ? args.label : undefined,
+          waitPort: typeof args.waitPort === 'number' ? args.waitPort : undefined,
+          waitTimeoutMs: typeof args.waitTimeoutMs === 'number' ? args.waitTimeoutMs : undefined
+        });
+        return { outcome: res.ok ? 'ok' : 'blocked', text: res.message, data: res.info };
+      }
+      if (act === 'logs') {
+        const res = mgr.getLogs(String(args.id || ''), typeof args.tailLines === 'number' ? args.tailLines : 80);
+        return { outcome: res.ok ? 'ok' : 'blocked', text: res.logs, data: res.info };
+      }
+      if (act === 'send_input') {
+        const res = mgr.sendInput(String(args.id || ''), String(args.input ?? ''));
+        return { outcome: res.ok ? 'ok' : 'blocked', text: res.message };
+      }
+      if (act === 'stop') {
+        const res = mgr.stop(String(args.id || ''));
+        return { outcome: res.ok ? 'ok' : 'blocked', text: res.message };
+      }
+      const list = mgr.list();
+      return {
+        text: list.length
+          ? `🖥️ 后台托管进程（共 ${list.length} 个）：\n${list.map((p) => `- [${p.id}] ${p.running ? '🟢 运行中' : `⚪ 已退出(${p.exitCode})`} ${p.label}${p.port ? ` (:${p.port})` : ''}`).join('\n')}`
+          : '当前没有后台托管进程。',
+        data: list
       };
     }
 

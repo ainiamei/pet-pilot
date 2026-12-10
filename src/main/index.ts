@@ -23,6 +23,7 @@ import { BUILTIN_APP_SKILLS } from './agent/appSkills';
 import { listAllSlashWorkflows } from '../shared/universalWorkflows';
 import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
 import { getSharedClipboardHistory } from './memory/clipboardHistory';
+import { getSharedBackgroundProcessManager } from './drivers/backgroundProcessManager';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { registerBrowserIpc } from './ipc/browserIpc';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
@@ -2963,6 +2964,7 @@ app.on('before-quit', () => {
   knowledgeBase?.destroy();
   selectionCompanion?.destroy();
   getSharedClipboardHistory().stopMonitoring();
+  getSharedBackgroundProcessManager().stopAll();
   store?.flushSync();
   globalShortcut.unregisterAll();
 });

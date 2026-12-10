@@ -59,7 +59,8 @@ buildSync({
       "export { normalizeCommonToolArgs, smartHeadTailTruncate } from './src/main/agent/tools/toolResilience';",
       "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';",
       "export { discoverProjectInstructions, buildWorkspaceRepoMap, buildCodexProjectPromptBlock } from './src/main/agent/projectContext';",
-      "export { executeVerifyProject, runStaticDiffAudit, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';"
+      "export { executeVerifyProject, runStaticDiffAudit, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
+      "export { BackgroundProcessManager } from './src/main/drivers/backgroundProcessManager';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -182,7 +183,8 @@ const {
   buildCodexProjectPromptBlock,
   executeVerifyProject,
   runStaticDiffAudit,
-  extractErrorDiagnostics
+  extractErrorDiagnostics,
+  BackgroundProcessManager
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2311,6 +2313,56 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.ok(audit.findings.some((f) => f.severity === 'P1' && f.line === 12), 'Must flag P1 SQL interpolation at line 12');
     assert.ok(audit.findings.some((f) => f.severity === 'P2' && f.line === 13), 'Must flag P2 debugger at line 13');
     console.log('PASS 47. verify_project runs auto-detected toolchain checks with failure diagnostics, and Diff Reviewer flags P0/P1/P2 hazards with exact line numbers');
+  }
+
+  // 48. Codex P1-4: BackgroundProcessManager (start with TCP port readiness, logs, stdin input, clean process-tree stop)
+  {
+    const net = require('node:net');
+    const freePort = await new Promise((resolve, reject) => {
+      const s = net.createServer();
+      s.once('error', reject);
+      s.listen(0, '127.0.0.1', () => {
+        const p = s.address().port;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const mgr = new BackgroundProcessManager();
+    const srvScript = path.join(scratch, 'bg-test-server.js');
+    fs.writeFileSync(
+      srvScript,
+      `const http = require('http');
+       const s = http.createServer((req, res) => { res.end('BG_OK'); });
+       s.listen(${freePort}, '127.0.0.1', () => console.log('READY_ON_${freePort}'));
+       process.stdin.on('data', (d) => console.log('ECHO:' + d.toString().trim()));`,
+      'utf-8'
+    );
+    const nodeBin = process.execPath;
+    const started = await mgr.start({
+      command: `ELECTRON_RUN_AS_NODE=1 "${nodeBin}" "${srvScript}"`,
+      cwd: scratch,
+      label: 'mock-dev-server',
+      waitPort: freePort,
+      waitTimeoutMs: 6000
+    });
+    try {
+      assert.equal(started.ok, true);
+      assert.equal(started.info.portReady, true, 'Port readiness probe must detect running server');
+      const body = await fetch(`http://127.0.0.1:${freePort}`).then((r) => r.text());
+      assert.equal(body, 'BG_OK');
+
+      const sent = mgr.sendInput(started.info.id, 'ping_stdin');
+      assert.equal(sent.ok, true);
+      await new Promise((r) => setTimeout(r, 200));
+      const logRes = mgr.getLogs(started.info.id, 30);
+      assert.match(logRes.logs, new RegExp(`READY_ON_${freePort}`));
+      assert.match(logRes.logs, /ECHO:ping_stdin/);
+    } finally {
+      const stopped = mgr.stop(started.info.id);
+      assert.equal(stopped.ok, true);
+    }
+    assert.equal(mgr.list().find((p) => p.id === started.info.id)?.running, false);
+    console.log('PASS 48. BackgroundProcessManager hosts long-running dev servers with TCP port readiness, log tailing, stdin input, and clean tree shutdown');
   }
 }
 
