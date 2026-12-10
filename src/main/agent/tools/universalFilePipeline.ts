@@ -82,7 +82,12 @@ function extractAmountAndDate(text: string): { amount: string; date: string } {
 
 export async function executeUniversalFilePipeline(
   args: UniversalFilePipelineArgs,
-  deps: { workspaceDir: string; osDriver?: Partial<OSDriver>; signal?: AbortSignal }
+  deps: {
+    workspaceDir: string;
+    osDriver?: Partial<OSDriver>;
+    signal?: AbortSignal;
+    onBatchMoves?: (label: string, moves: Array<{ from: string; to: string }>) => void;
+  }
 ): Promise<{ ok: boolean; text: string; outputPath?: string }> {
   const targetDir = resolveLocalPath(args.dir, deps.workspaceDir);
 
@@ -124,6 +129,7 @@ export async function executeUniversalFilePipeline(
         JSON.stringify({ createdAt: Date.now(), action: 'batch_organize_folder', moves: moved }, null, 2),
         'utf-8'
       );
+      deps.onBatchMoves?.(`批量归类 ${path.basename(targetDir)}（${moved.length} 个文件）`, moved);
       const counts = new Map<string, number>();
       for (const p of plan) counts.set(p.category, (counts.get(p.category) || 0) + 1);
       const summary = [...counts.entries()].map(([k, v]) => `${k} ${v} 个`).join('、');
@@ -182,6 +188,7 @@ export async function executeUniversalFilePipeline(
         JSON.stringify({ createdAt: Date.now(), action: 'batch_rename', moves: renamed }, null, 2),
         'utf-8'
       );
+      deps.onBatchMoves?.(`批量重命名 ${path.basename(targetDir)}（${renamed.length} 个文件）`, renamed);
       return {
         ok: true,
         text: `✅ 已完成 ${renamed.length} 个文件的批量重命名（已生成撤销清单，支持 undo_last_batch 一键恢复）。`

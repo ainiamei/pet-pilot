@@ -2042,6 +2042,38 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     }
     console.log('PASS 42. Unified PDF Extractor reads text PDFs via PDFKit and automatically OCRs image-only scanned PDFs via Apple Vision');
   }
+
+  // 43. Existing Upgrade P1-4: Unified Undo Ledger covers universal_file_pipeline batch folder organize & removes empty subdirs
+  {
+    const pipeDir = path.join(scratch, 'pipe-undo-dir');
+    const pipeLedgerDir = path.join(scratch, 'pipe-undo-ledger');
+    fs.mkdirSync(pipeDir, { recursive: true });
+    fs.mkdirSync(pipeLedgerDir, { recursive: true });
+    fs.writeFileSync(path.join(pipeDir, 'report.pdf'), 'PDF', 'utf-8');
+    fs.writeFileSync(path.join(pipeDir, 'photo.png'), 'PNG', 'utf-8');
+
+    const pipeLedger = new ActionUndoLedger(pipeLedgerDir);
+    const orgRes = await executeUniversalFilePipeline(
+      { action: 'batch_organize_folder', dir: pipeDir, dryRun: false },
+      {
+        workspaceDir: pipeDir,
+        onBatchMoves: (label, moves) => pipeLedger.recordBatchFileMoves(label, moves)
+      }
+    );
+    assert.equal(orgRes.ok, true);
+    assert.equal(fs.existsSync(path.join(pipeDir, 'report.pdf')), false);
+    assert.equal(fs.existsSync(path.join(pipeDir, '文档与表格', 'report.pdf')), true);
+    assert.equal(fs.existsSync(path.join(pipeDir, '图片与截图', 'photo.png')), true);
+
+    const rbPipe = pipeLedger.rollback();
+    assert.equal(rbPipe.ok, true);
+    assert.equal(rbPipe.restoredCount, 2);
+    assert.equal(fs.existsSync(path.join(pipeDir, 'report.pdf')), true);
+    assert.equal(fs.existsSync(path.join(pipeDir, 'photo.png')), true);
+    assert.equal(fs.existsSync(path.join(pipeDir, '文档与表格')), false, 'Empty category subfolder should be cleaned up on rollback');
+    assert.equal(fs.existsSync(path.join(pipeDir, '图片与截图')), false, 'Empty category subfolder should be cleaned up on rollback');
+    console.log('PASS 43. Unified Undo Ledger captures universal_file_pipeline batch moves and restores files + cleans empty subdirs cleanly');
+  }
 }
 
 app.whenReady().then(async () => {

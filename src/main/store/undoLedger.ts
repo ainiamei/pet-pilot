@@ -154,6 +154,31 @@ export class ActionUndoLedger {
     return tx;
   }
 
+  recordBatchFileMoves(
+    label: string,
+    moves: Array<{ from: string; to: string }>,
+    opts?: { txId?: string; sessionId?: string }
+  ): UndoTransaction | undefined {
+    if (!moves.length) return undefined;
+    const tx = this.ensureTx({
+      txId: opts?.txId,
+      sessionId: opts?.sessionId,
+      label
+    });
+    for (const m of moves) {
+      const fromAbs = path.resolve(m.from);
+      const toAbs = path.resolve(m.to);
+      tx.ops.push({
+        kind: 'file_move',
+        label: `${path.basename(fromAbs)} → ${path.basename(toAbs)}`,
+        fromPath: fromAbs,
+        toPath: toAbs
+      });
+    }
+    this.persist();
+    return tx;
+  }
+
   recordTodoAdded(
     todoId: string,
     title: string,
@@ -262,9 +287,16 @@ export class ActionUndoLedger {
               warnings.push(`原路径已存在同名文件，跳过移回：${op.fromPath}`);
             } else {
               fs.mkdirSync(path.dirname(op.fromPath), { recursive: true });
+              const movedDir = path.dirname(op.toPath);
               fs.renameSync(op.toPath, op.fromPath);
               restoredCount++;
               details.push(`↩️ 已移回原位置：${path.basename(op.fromPath)}`);
+              // Clean up empty category directory left behind by batch folder organize
+              if (movedDir !== path.dirname(op.fromPath)) {
+                try {
+                  if (fs.readdirSync(movedDir).length === 0) fs.rmdirSync(movedDir);
+                } catch {}
+              }
             }
           } else {
             warnings.push(`目标文件已不存在，跳过移回：${op.toPath}`);

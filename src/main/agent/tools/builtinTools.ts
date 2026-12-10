@@ -1438,10 +1438,12 @@ export async function executeBuiltinTool(
     }
 
     case 'universal_file_pipeline': {
+      const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
       const pipeRes = await executeUniversalFilePipeline(args as unknown as UniversalFilePipelineArgs, {
         workspaceDir: ctx.currentCwd || ctx.workspaceDir,
         osDriver: ctx.osDriver,
-        signal: ctx.signal
+        signal: ctx.signal,
+        onBatchMoves: (label, moves) => ledger.recordBatchFileMoves(label, moves)
       });
       return {
         outcome: pipeRes.ok ? 'ok' : 'blocked',
@@ -1673,7 +1675,11 @@ export async function executeBuiltinTool(
       if (args.action !== 'patch' || typeof args.outputPath !== 'string' || !args.outputPath.trim()) {
         throw new Error('修改 Office 文件需要指定新副本路径和编辑操作。');
       }
-      const result = await patchOfficeFile(input, resolvePath(args.outputPath), args.edits, ctx.signal);
+      const patchOut = resolvePath(args.outputPath);
+      getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile())).recordFileBeforeChange(patchOut, {
+        label: `修改 Office 文档 ${path.basename(patchOut)}`
+      });
+      const result = await patchOfficeFile(input, patchOut, args.edits, ctx.signal);
       return { text: JSON.stringify(result), data: result };
     }
 
@@ -1953,6 +1959,7 @@ export async function executeBuiltinTool(
           dueAt,
           priority: (args.priority as any) || 'normal'
         });
+        getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile())).recordTodoAdded(item.id, item.title, {});
         ctx.onSettingsChanged();
         return {
           text: `✅ 已加入个人待办清单：「${item.title}」${
@@ -2029,6 +2036,9 @@ export async function executeBuiltinTool(
       const fmt = args.format;
       if (!isDocumentFormat(fmt)) return { outcome: 'blocked', text: '不支持的文档格式。' };
       const finalPath = resolveOfficeOutputPath(args.outputPath, fmt, ctx.currentCwd);
+      getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile())).recordFileBeforeChange(finalPath, {
+        label: `导出 ${fmt.toUpperCase()} 文档 ${path.basename(finalPath)}`
+      });
       const res = await exportMarkdownDocument({
         title: String(args.title || '灵爪助手报告'),
         markdown: String(args.markdown || ''),
