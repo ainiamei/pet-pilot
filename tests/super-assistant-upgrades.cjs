@@ -66,7 +66,9 @@ buildSync({
       "export { evaluateExecPolicy, saveExecPolicyRule, loadExecPolicyRules, deleteExecPolicyRule, splitShellSegments, suggestCommandPrefix } from './src/main/agent/execPolicy';",
       "export { evaluateToolSafety } from './src/main/agent/safetyGuard';",
       "export { buildSeatbeltProfile, StatefulWorkspaceTools } from './src/main/drivers/statefulShell';",
-      "export { isPlanModeRequest, isToolAllowedInPlanMode, filterToolsForPlanMode, buildPlanApprovalAction, TurnSteeringQueue, formatSteeringInjection } from './src/main/agent/planAndSteering';"
+      "export { isPlanModeRequest, isToolAllowedInPlanMode, filterToolsForPlanMode, buildPlanApprovalAction, TurnSteeringQueue, formatSteeringInjection } from './src/main/agent/planAndSteering';",
+      "export { SPECIALIST_TOOLSETS } from './src/main/agent/subAgentSwarm';",
+      "export { collectWorktreeArtifact, applyWorktreePatch, discardWorktreeDelivery } from './src/main/agent/worktreeDelivery';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -208,7 +210,11 @@ const {
   filterToolsForPlanMode,
   buildPlanApprovalAction,
   TurnSteeringQueue,
-  formatSteeringInjection
+  formatSteeringInjection,
+  SPECIALIST_TOOLSETS,
+  collectWorktreeArtifact,
+  applyWorktreePatch,
+  discardWorktreeDelivery
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2606,6 +2612,49 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(injected, /1\. 顺便保留旧版 API 兼容别名/);
     assert.match(injected, /2\. 错误提示用中文/);
     console.log('PASS 52. Mid-Turn Steering queue and Strict Read-Only Plan Mode enforce tool isolation and 1-click plan approval');
+  }
+
+  // 53. Codex Round 2 P1-3: coder/reviewer Swarm Specialists + Worktree Patch Collection, Conflict Check & Safe Merge Loop
+  {
+    const { execFileSync } = require('node:child_process');
+    assert.ok(SPECIALIST_TOOLSETS.coder.has('apply_patch') && SPECIALIST_TOOLSETS.coder.has('verify_project') && SPECIALIST_TOOLSETS.coder.has('git_ops'));
+    assert.ok(SPECIALIST_TOOLSETS.reviewer.has('read_file') && SPECIALIST_TOOLSETS.reviewer.has('git_ops') && !SPECIALIST_TOOLSETS.reviewer.has('apply_patch') && !SPECIALIST_TOOLSETS.reviewer.has('run_shell'));
+
+    const wtBase = path.join(scratch, 'wt-base-repo');
+    const wtIso = path.join(scratch, 'wt-iso-worker');
+    fs.mkdirSync(wtBase, { recursive: true });
+    execFileSync('git', ['init'], { cwd: wtBase });
+    execFileSync('git', ['config', 'user.email', 'test@petpilot.local'], { cwd: wtBase });
+    execFileSync('git', ['config', 'user.name', 'PetPilot Test'], { cwd: wtBase });
+    fs.writeFileSync(path.join(wtBase, 'app.ts'), 'export const version = 1;\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: wtBase });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: wtBase });
+
+    execFileSync('git', ['worktree', 'add', '--detach', wtIso, 'HEAD'], { cwd: wtBase });
+    fs.writeFileSync(path.join(wtIso, 'app.ts'), 'export const version = 2;\nexport const ok = true;\n', 'utf-8');
+    fs.writeFileSync(path.join(wtIso, 'newFeature.ts'), 'export const feature = "codex";\n', 'utf-8');
+
+    const artifact = await collectWorktreeArtifact(wtBase, wtIso, 'coder_1', '实现新特性');
+    assert.equal(artifact.hasChanges, true);
+    assert.equal(artifact.conflictFree, true);
+    assert.ok(artifact.filesChanged.includes('app.ts') && artifact.filesChanged.includes('newFeature.ts'));
+    assert.ok(artifact.patchPath && fs.existsSync(artifact.patchPath));
+
+    // Dry-run passes, then real merge applies both tracked & untracked files and cleans worktree
+    const dryRes = await applyWorktreePatch(wtBase, artifact.patchPath, { dryRun: true });
+    assert.equal(dryRes.ok, true);
+    const mergeRes = await applyWorktreePatch(wtBase, artifact.patchPath, { cleanupWorktreePath: wtIso });
+    assert.equal(mergeRes.ok, true);
+    assert.ok(fs.readFileSync(path.join(wtBase, 'app.ts'), 'utf-8').includes('version = 2'));
+    assert.equal(fs.readFileSync(path.join(wtBase, 'newFeature.ts'), 'utf-8').trim(), 'export const feature = "codex";');
+    assert.equal(fs.existsSync(wtIso), false, 'Worktree directory must be cleaned up after merge');
+
+    // Re-applying same patch against modified base detects conflict cleanly without corrupting files
+    const conflictCheck = await applyWorktreePatch(wtBase, artifact.patchPath, { dryRun: true });
+    assert.equal(conflictCheck.ok, false);
+    await discardWorktreeDelivery(wtBase, { patchPath: artifact.patchPath });
+    assert.equal(fs.existsSync(artifact.patchPath), false);
+    console.log('PASS 53. coder/reviewer swarm specialists and Worktree patch collection, conflict pre-check, and safe merge loop work end-to-end');
   }
 }
 

@@ -8,12 +8,14 @@ import { PluginManager } from '../plugins/pluginManager';
 import { LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import { compactToolSpecsForLocalModel } from './contextBudget';
 import { ModelRouter } from './modelRouter';
+import { isToolAllowedInPlanMode } from './planAndSteering';
 import { evaluateToolSafety } from './safetyGuard';
 import { BUILTIN_TOOL_SPECS, executeBuiltinTool, ToolExecutionContext } from './tools/builtinTools';
+import { applyWorktreePatch, collectWorktreeArtifact } from './worktreeDelivery';
 
 const execFileAsync = promisify(execFile);
 
-export type SubAgentSpecialty = 'researcher' | 'analyst' | 'writer' | 'files' | 'general';
+export type SubAgentSpecialty = 'researcher' | 'analyst' | 'writer' | 'files' | 'coder' | 'reviewer' | 'general';
 
 export interface SubAgentTaskInput {
   id?: string;
@@ -23,6 +25,7 @@ export interface SubAgentTaskInput {
   dependsOn?: string[];
   prompt: string;
   isolateGitWorktree?: boolean;
+  autoMergeOnSuccess?: boolean;
 }
 
 export const SPECIALIST_TOOLSETS: Record<SubAgentSpecialty, Set<string>> = {
@@ -58,6 +61,26 @@ export const SPECIALIST_TOOLSETS: Record<SubAgentSpecialty, Set<string>> = {
     'write_file',
     'edit_file'
   ]),
+  coder: new Set([
+    'read_file',
+    'find_files',
+    'grep_search',
+    'code_symbols',
+    'apply_patch',
+    'write_file',
+    'edit_file',
+    'verify_project',
+    'git_ops',
+    'run_shell'
+  ]),
+  reviewer: new Set([
+    'read_file',
+    'find_files',
+    'grep_search',
+    'code_symbols',
+    'git_ops',
+    'verify_project'
+  ]),
   general: new Set([
     'run_shell',
     'find_files',
@@ -66,6 +89,9 @@ export const SPECIALIST_TOOLSETS: Record<SubAgentSpecialty, Set<string>> = {
     'read_file',
     'write_file',
     'edit_file',
+    'apply_patch',
+    'verify_project',
+    'git_ops',
     'web_search_and_read',
     'knowledge_base_search',
     'code_interpreter',
@@ -82,6 +108,8 @@ const SPECIALTY_DEFAULT_ROLES: Record<SubAgentSpecialty, string> = {
   analyst: '📊 数据分析专家',
   writer: '📝 文档与看板设计师',
   files: '🗂️ 文件批处理专家',
+  coder: '💻 编码实现专家',
+  reviewer: '🔎 代码审查专家',
   general: '🐝 通用并行专员'
 };
 
@@ -214,7 +242,8 @@ export class SubAgentSwarmRunner {
           const subTools = isLocal4B ? compactToolSpecsForLocalModel(rawSubTools) : rawSubTools;
 
           let workerCwd = baseCtx.currentCwd || baseCtx.workspaceDir;
-          if (task.isolateGitWorktree) {
+          const shouldIsolate = task.isolateGitWorktree ?? (specialty === 'coder' && sliced.length > 1);
+          if (shouldIsolate) {
             const wt = await this.tryCreateGitWorktree(workerCwd, w.id);
             if (wt) {
               workerCwd = wt;
@@ -288,6 +317,14 @@ export class SubAgentSwarmRunner {
                 onProgress([...workers]);
 
                 let toolResultText = '';
+                if (specialty === 'reviewer') {
+                  const roGate = isToolAllowedInPlanMode(tc.name, pArgs);
+                  if (!roGate.allowed) {
+                    toolResultText = `代码审查专家（reviewer）为严格只读角色：${roGate.reason}`;
+                    messages.push({ role: 'tool', tool_call_id: tc.id, content: toolResultText });
+                    continue;
+                  }
+                }
                 const safety = await evaluateToolSafety(
                   tc.name,
                   pArgs,
@@ -324,13 +361,44 @@ export class SubAgentSwarmRunner {
               }
             }
 
+            let deliveryNote = '';
+            if (w.worktreePath) {
+              const artifact = await collectWorktreeArtifact(
+                baseCtx.currentCwd || baseCtx.workspaceDir,
+                w.worktreePath,
+                w.id,
+                w.title
+              ).catch(() => undefined);
+              if (artifact?.hasChanges) {
+                w.worktreePatchPath = artifact.patchPath;
+                w.changedFiles = artifact.filesChanged;
+                w.diffStat = `${artifact.filesChanged.length} files (+${artifact.additions} / -${artifact.deletions})`;
+                w.conflictFree = artifact.conflictFree;
+                if (task.autoMergeOnSuccess && artifact.conflictFree && artifact.patchPath) {
+                  const mergeRes = await applyWorktreePatch(
+                    baseCtx.currentCwd || baseCtx.workspaceDir,
+                    artifact.patchPath,
+                    { cleanupWorktreePath: w.worktreePath }
+                  );
+                  w.merged = mergeRes.ok;
+                  deliveryNote = `\n- **Worktree 改动**：${w.diffStat}（${mergeRes.ok ? '✅ 已自动无冲突合入主工作区' : `⚠️ 自动合入失败: ${mergeRes.summary}`}）`;
+                } else {
+                  deliveryNote = [
+                    `\n- **Worktree 改动**：${w.diffStat}（变更文件：\`${artifact.filesChanged.slice(0, 8).join('`, `')}\`）`,
+                    `- **冲突预检**：${artifact.conflictFree ? '✅ 可无冲突合入主工作区' : `⚠️ 存在冲突：${artifact.conflictDetail}`}`,
+                    artifact.patchPath ? `- **补丁路径**：\`${artifact.patchPath}\`（可调用 \`git_ops(action="worktree_merge", patchPath=...)\` 一键合入）` : ''
+                  ].filter(Boolean).join('\n');
+                }
+              }
+            }
+
             w.status = 'done';
-            w.stepText = '已完成 ✓';
+            w.stepText = w.merged ? '已完成并合入 ✓' : w.worktreePatchPath ? '已完成（待审查合入）✓' : '已完成 ✓';
             w.summary = finalAnswer.slice(0, 240);
             onProgress([...workers]);
 
-            resultsByTaskId.set(taskId, finalAnswer);
-            formattedByIndex[idx] = `### 🐝 [阶段 ${waveIdx + 1}] ${w.title} (${w.role} · \`${taskId}\`)${w.worktreePath ? `\n- **独立 Git Worktree**: \`${w.worktreePath}\`` : ''}\n${finalAnswer}`;
+            resultsByTaskId.set(taskId, `${finalAnswer}${deliveryNote}`);
+            formattedByIndex[idx] = `### 🐝 [阶段 ${waveIdx + 1}] ${w.title} (${w.role} · \`${taskId}\`)${w.worktreePath ? `\n- **独立 Git Worktree**: \`${w.worktreePath}\`` : ''}${deliveryNote}\n${finalAnswer}`;
           } catch (err: any) {
             w.status = 'error';
             w.stepText = `异常: ${err?.message || 'failed'}`;

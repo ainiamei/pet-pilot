@@ -263,6 +263,10 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:execpolicy-save', rule),
   deleteExecPolicyRule: (id: string, scope?: 'project' | 'user') =>
     ipcRenderer.invoke('pilot:execpolicy-delete', { id, scope }),
+  mergeWorktreePatch: (data: { patchPath: string; worktreePath?: string; threeWay?: boolean; repoDir?: string }) =>
+    ipcRenderer.invoke('pilot:worktree-merge', data),
+  discardWorktreePatch: (data: { patchPath?: string; worktreePath?: string; repoDir?: string }) =>
+    ipcRenderer.invoke('pilot:worktree-discard', data),
 
   // Pet window interactions
   setPetHitTestable: (interactive: boolean) =>

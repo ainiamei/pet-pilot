@@ -26,6 +26,11 @@ export interface SubAgentWorkerStatus {
   status: 'running' | 'done' | 'error';
   stepText: string;
   worktreePath?: string;
+  worktreePatchPath?: string;
+  changedFiles?: string[];
+  diffStat?: string;
+  conflictFree?: boolean;
+  merged?: boolean;
   summary?: string;
 }
 

@@ -23,6 +23,7 @@ import { desktopControlRef, MouseClickMode, OcrTextBlock, OSDriver, UIElementNod
 import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
 import { resolveEffectiveSandboxMode } from '../execPolicy';
+import { applyWorktreePatch, discardWorktreeDelivery } from '../worktreeDelivery';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
 import { inspectOfficeFile, officeFormat, patchOfficeFile } from '../../office/officeFile';
 import { auditOfficeDelivery } from '../../office/deliveryAudit';
@@ -886,7 +887,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
         properties: {
           action: {
             type: 'string',
-            enum: ['status', 'diff', 'log', 'blame', 'branches', 'checkpoint_save', 'checkpoint_list', 'checkpoint_restore']
+            enum: ['status', 'diff', 'log', 'blame', 'branches', 'checkpoint_save', 'checkpoint_list', 'checkpoint_restore', 'worktree_merge', 'worktree_discard']
           },
           file: { type: 'string', description: '可选：限定 diff / log / blame 的相对文件路径' },
           baseRef: { type: 'string', description: '可选：diff 对比基线（如 origin/main 或 HEAD~1）' },
@@ -895,7 +896,10 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           startLine: { type: 'number', description: 'blame 起始行号' },
           endLine: { type: 'number', description: 'blame 结束行号' },
           label: { type: 'string', description: 'checkpoint_save 时的检查点名称标签' },
-          checkpointId: { type: 'string', description: 'checkpoint_restore 时要恢复的检查点 ID' }
+          checkpointId: { type: 'string', description: 'checkpoint_restore 时要恢复的检查点 ID' },
+          patchPath: { type: 'string', description: 'worktree_merge / worktree_discard 对应的 Worktree 补丁文件路径' },
+          worktreePath: { type: 'string', description: '可选：合并或丢弃后要清理的 Worktree 目录路径' },
+          threeWay: { type: 'boolean', description: 'worktree_merge 时是否启用 3-way 合并尝试' }
         },
         required: ['action']
       }
@@ -1228,8 +1232,8 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
                 role: { type: 'string', description: '专家角色名，如 竞品调研员 / 数据分析师 / PPT设计师' },
                 specialty: {
                   type: 'string',
-                  enum: ['researcher', 'analyst', 'writer', 'files', 'general'],
-                  description: '专长工具包：researcher(联网与知识库) / analyst(代码沙箱与图表) / writer(PPT/文档/交互看板) / files(文件批处理) / general(全能)'
+                  enum: ['researcher', 'analyst', 'writer', 'files', 'coder', 'reviewer', 'general'],
+                  description: '专长工具包：coder(编码实现/apply_patch/verify_project/git_ops) / reviewer(严格只读审查) / researcher(联网与知识库) / analyst(代码沙箱与图表) / writer(PPT/文档/交互看板) / files(文件批处理) / general(全能)'
                 },
                 dependsOn: {
                   type: 'array',
@@ -1239,7 +1243,11 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
                 prompt: { type: 'string', description: '交给该专家的详细指令' },
                 isolateGitWorktree: {
                   type: 'boolean',
-                  description: '若涉及并行修改 Git 仓库代码，设为 true 自动挂载独立 Git Worktree 防冲突'
+                  description: '若涉及并行修改 Git 仓库代码，设为 true 自动挂载独立 Git Worktree 防冲突并生成补丁与冲突预检'
+                },
+                autoMergeOnSuccess: {
+                  type: 'boolean',
+                  description: '若 Worktree 改动冲突预检通过，完成后是否自动创建检查点并合入主工作区'
                 }
               },
               required: ['title', 'prompt']
@@ -2046,9 +2054,24 @@ export async function executeBuiltinTool(
     }
 
     case 'git_ops': {
+      const repoDir = ctx.currentCwd || ctx.workspaceDir;
+      if (args.action === 'worktree_merge') {
+        const mergeRes = await applyWorktreePatch(repoDir, String(args.patchPath || ''), {
+          threeWay: Boolean(args.threeWay),
+          cleanupWorktreePath: typeof args.worktreePath === 'string' ? args.worktreePath : undefined
+        });
+        return { outcome: mergeRes.ok ? 'ok' : 'blocked', text: mergeRes.summary };
+      }
+      if (args.action === 'worktree_discard') {
+        const discRes = await discardWorktreeDelivery(repoDir, {
+          worktreePath: typeof args.worktreePath === 'string' ? args.worktreePath : undefined,
+          patchPath: typeof args.patchPath === 'string' ? args.patchPath : undefined
+        });
+        return { outcome: discRes.ok ? 'ok' : 'blocked', text: discRes.summary };
+      }
       const gitRes = executeGitOpsTool(
         args as unknown as GitOpsArgs,
-        ctx.currentCwd || ctx.workspaceDir
+        repoDir
       );
       return {
         outcome: gitRes.ok ? 'ok' : 'blocked',

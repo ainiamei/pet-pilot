@@ -25,6 +25,7 @@ import { captureAmbientContext, listRecentDownloads } from './connectors/ambient
 import { getSharedClipboardHistory } from './memory/clipboardHistory';
 import { getSharedBackgroundProcessManager } from './drivers/backgroundProcessManager';
 import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from './agent/execPolicy';
+import { applyWorktreePatch, discardWorktreeDelivery } from './agent/worktreeDelivery';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { registerBrowserIpc } from './ipc/browserIpc';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
@@ -1974,6 +1975,20 @@ function registerIPC(): void {
 
   ipcMain.handle('pilot:execpolicy-delete', (_e, data: { id: string; scope?: 'project' | 'user' }) => {
     return deleteExecPolicyRule(store.getSettings().workspaceDir, data.id, { scope: data.scope });
+  });
+
+  ipcMain.handle('pilot:worktree-merge', async (_e, data: { patchPath: string; worktreePath?: string; threeWay?: boolean; repoDir?: string }) => {
+    return applyWorktreePatch(data.repoDir || store.getSettings().workspaceDir, data.patchPath, {
+      threeWay: Boolean(data.threeWay),
+      cleanupWorktreePath: data.worktreePath
+    });
+  });
+
+  ipcMain.handle('pilot:worktree-discard', async (_e, data: { patchPath?: string; worktreePath?: string; repoDir?: string }) => {
+    return discardWorktreeDelivery(data.repoDir || store.getSettings().workspaceDir, {
+      patchPath: data.patchPath,
+      worktreePath: data.worktreePath
+    });
   });
 
   ipcMain.handle('pilot:revert-snapshot', (_e, data: { sessionId: string; diffId: string }) => {
