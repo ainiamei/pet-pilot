@@ -23,6 +23,7 @@ interface SpotlightOpenPayload {
     selectedFiles?: string[];
     latestDownload?: { filePath: string; fileName: string };
     activeBrowser?: { browser: string; title: string; url: string };
+    recentClips?: Array<{ preview: string; kind: string }>;
   };
 }
 
@@ -171,6 +172,19 @@ function renderAmbient(ambient?: SpotlightOpenPayload['ambient']): void {
     btn.textContent = `🌐 ${ambient.activeBrowser.title || ambient.activeBrowser.url}`;
     btn.addEventListener('click', () => {
       inputEl.value = `把我当前看的这篇网页总结一下`;
+      inputEl.focus();
+    });
+    chips.push(btn);
+  }
+  if (ambient?.recentClips?.length) {
+    const clip = ambient.recentClips[0];
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip context-chip';
+    btn.title = clip.preview;
+    btn.textContent = `📋 刚复制: ${clip.preview.slice(0, 26)}${clip.preview.length > 26 ? '…' : ''}`;
+    btn.addEventListener('click', () => {
+      inputEl.value = `查一下我刚才复制的内容，帮我`;
       inputEl.focus();
     });
     chips.push(btn);

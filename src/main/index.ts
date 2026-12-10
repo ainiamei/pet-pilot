@@ -22,6 +22,7 @@ import { AgentSession, AppSettings, BROWSER_PROFILES, ClipboardHistoryItem, Cont
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
 import { listAllSlashWorkflows } from '../shared/universalWorkflows';
 import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
+import { getSharedClipboardHistory } from './memory/clipboardHistory';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { registerBrowserIpc } from './ipc/browserIpc';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
@@ -452,6 +453,9 @@ async function toggleSpotlightCommandBar(): Promise<void> {
     ? `本地 ${status.textModel || 'Qwen3.5-4B'}`
     : settings.ai.mainModel || '云端模型';
   const latestSess = store.getSessions()[0];
+  const recentClips = getSharedClipboardHistory(path.dirname(store.getWorkflowFile()))
+    .list(2)
+    .map((c) => ({ preview: c.preview, kind: c.kind }));
 
   const payload = {
     sessionId: latestSess?.id,
@@ -463,21 +467,20 @@ async function toggleSpotlightCommandBar(): Promise<void> {
       description: wf.description,
       icon: wf.icon || '⚡'
     })),
-    ambient: ambient
-      ? {
-          selectedFiles: ambient.selectedFiles,
-          latestDownload: ambient.recentDownloads?.[0]
-            ? { filePath: ambient.recentDownloads[0].filePath, fileName: ambient.recentDownloads[0].fileName }
-            : undefined,
-          activeBrowser: ambient.activeBrowser
-            ? {
-                browser: ambient.activeBrowser.browser,
-                title: ambient.activeBrowser.title,
-                url: ambient.activeBrowser.url
-              }
-            : undefined
-        }
-      : undefined
+    ambient: {
+      selectedFiles: ambient?.selectedFiles,
+      latestDownload: ambient?.recentDownloads?.[0]
+        ? { filePath: ambient.recentDownloads[0].filePath, fileName: ambient.recentDownloads[0].fileName }
+        : undefined,
+      activeBrowser: ambient?.activeBrowser
+        ? {
+            browser: ambient.activeBrowser.browser,
+            title: ambient.activeBrowser.title,
+            url: ambient.activeBrowser.url
+          }
+        : undefined,
+      recentClips: recentClips.length > 0 ? recentClips : undefined
+    }
   };
 
   const reveal = () => {
@@ -2925,6 +2928,11 @@ app.whenReady().then(() => {
 
   globalShortcut.register('CommandOrControl+.', stopCurrentExecution);
 
+  // Start privacy-aware Clipboard Timeline background monitor
+  getSharedClipboardHistory(path.dirname(store.getWorkflowFile())).startMonitoring(() =>
+    osDriver.readClipboard()
+  );
+
   // Silently pre-warm local Qwen3.5-4B (+ mmproj) 3.5s after launch for instant <0.5s first-prompt response
   const prewarmTimer = setTimeout(() => {
     void prewarmBundledText(store.getSettings().ai).catch(() => {});
@@ -2954,6 +2962,7 @@ app.on('before-quit', () => {
   pluginManager?.destroy();
   knowledgeBase?.destroy();
   selectionCompanion?.destroy();
+  getSharedClipboardHistory().stopMonitoring();
   store?.flushSync();
   globalShortcut.unregisterAll();
 });

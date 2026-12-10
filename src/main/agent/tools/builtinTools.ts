@@ -51,6 +51,11 @@ import { executeUniversalFilePipeline, type UniversalFilePipelineArgs } from './
 import { executeCodeInterpreter, type CodeInterpreterArgs } from './codeInterpreter';
 import { executeInteractiveCanvasTool, type InteractiveCanvasArgs } from './interactiveCanvas';
 import { executeMediaTranscribeTool, type MediaTranscribeArgs } from './mediaTranscriber';
+import {
+  formatClipboardHistoryForTool,
+  getSharedClipboardHistory,
+  type ClipboardItemKind
+} from '../../memory/clipboardHistory';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -901,12 +906,20 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'clipboard_ops',
-      description: '读写系统剪贴板文本。',
+      description:
+        '读写系统剪贴板，并支持查询隐私感知全局剪贴板时间轴（history 查看最近复制记录、search 按关键词或类型语义搜索半小时前/今天复制过的单号、链接、代码或文本段落）。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['read', 'write'] },
-          text: { type: 'string' }
+          action: { type: 'string', enum: ['read', 'write', 'history', 'search'] },
+          text: { type: 'string', description: 'action=write 时写入剪贴板的文本' },
+          query: { type: 'string', description: 'action=search 时的搜索关键词（如：顺丰、快递单号、报价、链接）' },
+          kind: {
+            type: 'string',
+            enum: ['url', 'file_path', 'code', 'tracking_or_id', 'contact_or_email', 'text'],
+            description: '可选：按剪贴板内容类型过滤'
+          },
+          limit: { type: 'number', description: '返回条数上限（默认 10）' }
         },
         required: ['action']
       }
@@ -1668,12 +1681,36 @@ export async function executeBuiltinTool(
 
     case 'clipboard_ops': {
       const act = String(args.action || 'read');
+      const history = getSharedClipboardHistory(path.dirname(ctx.store.getWorkflowFile()));
       if (act === 'write') {
         const txt = String(args.text ?? '');
         ctx.osDriver.writeClipboard(txt);
+        history.record(txt, 'PetPilot');
         return { text: `已写入剪贴板（${txt.length} 字符）。` };
       }
-      return { text: `剪贴板当前内容：\n${ctx.osDriver.readClipboard().slice(0, 4000) || '(空)'}` };
+      if (act === 'history') {
+        const current = ctx.osDriver.readClipboard();
+        if (current) history.record(current);
+        const limit = typeof args.limit === 'number' ? args.limit : 12;
+        const kind = args.kind ? (String(args.kind) as ClipboardItemKind) : undefined;
+        return { text: formatClipboardHistoryForTool(history.list(limit, kind)) };
+      }
+      if (act === 'search') {
+        const current = ctx.osDriver.readClipboard();
+        if (current) history.record(current);
+        const q = String(args.query || '').trim();
+        const limit = typeof args.limit === 'number' ? args.limit : 10;
+        const kind = args.kind ? (String(args.kind) as ClipboardItemKind) : undefined;
+        return {
+          text: formatClipboardHistoryForTool(
+            history.search(q, limit, kind),
+            `🔍 剪贴板时间轴搜索「${q || '全部'}」`
+          )
+        };
+      }
+      const cur = ctx.osDriver.readClipboard();
+      if (cur) history.record(cur);
+      return { text: `剪贴板当前内容：\n${cur.slice(0, 4000) || '(空)'}` };
     }
 
     case 'memory_ops': {

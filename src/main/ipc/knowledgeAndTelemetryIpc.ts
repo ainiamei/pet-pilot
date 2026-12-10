@@ -9,6 +9,7 @@ import {
   saveEntityGraph
 } from '../memory/entityGraph';
 import { assessHardwareBrainProfile } from '../models/hardwareBrainAdvisor';
+import { getSharedClipboardHistory } from '../memory/clipboardHistory';
 import { listPersonalPresetFolders, type LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import type { AppStore } from '../store/appStore';
 import { buildInlineArtifactPreview } from '../store/artifactPreview';
@@ -82,6 +83,19 @@ export function registerKnowledgeAndTelemetryIpc(deps: KnowledgeAndTelemetryIpcD
       currentModelPath: ai.localTextModelPath,
       speculativeEnabled: ai.enableSpeculativeDecoding !== false
     });
+  });
+
+  // Privacy-Aware Clipboard Timeline History & Semantic Search
+  ipcMain.handle('pilot:clipboard-history', (_e, params?: { query?: string; limit?: number }) => {
+    const clip = getSharedClipboardHistory(dataDir());
+    if (params?.query?.trim()) {
+      return clip.search(params.query.trim(), params.limit ?? 20);
+    }
+    return clip.list(params?.limit ?? 20);
+  });
+  ipcMain.handle('pilot:clipboard-history-clear', () => {
+    getSharedClipboardHistory(dataDir()).clear();
+    return [];
   });
 
   // Encrypted Personal Asset Backup Export & Cross-Machine Migration Import

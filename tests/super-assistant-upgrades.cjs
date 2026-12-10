@@ -49,7 +49,8 @@ buildSync({
       "export { scheduleDagWaves, SubAgentSwarmRunner } from './src/main/agent/subAgentSwarm';",
       "export { classifyVoiceUtterance, buildVoiceActionPrompt, formatSpokenActionSummary } from './src/main/voice/voiceActionRouter';",
       "export { assessHardwareBrainProfile } from './src/main/models/hardwareBrainAdvisor';",
-      "export { buildPcm16WavBuffer, slicePcm16WavBuffer, extractMeetingMinutes, executeMediaTranscribeTool } from './src/main/agent/tools/mediaTranscriber';"
+      "export { buildPcm16WavBuffer, slicePcm16WavBuffer, extractMeetingMinutes, executeMediaTranscribeTool } from './src/main/agent/tools/mediaTranscriber';",
+      "export { ClipboardHistoryStore, classifyClipboardKind, isSensitiveClipboardEntry } from './src/main/memory/clipboardHistory';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -146,7 +147,10 @@ const {
   buildPcm16WavBuffer,
   slicePcm16WavBuffer,
   extractMeetingMinutes,
-  executeMediaTranscribeTool
+  executeMediaTranscribeTool,
+  ClipboardHistoryStore,
+  classifyClipboardKind,
+  isSensitiveClipboardEntry
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1711,6 +1715,37 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.equal(syncedTodos.length, mediaRes.syncedTodos);
   assert.ok(syncedTodos.length >= 2);
   console.log('PASS 35. Offline audio/video transcriber slices long WAV, skips silence, extracts structured meeting minutes, and syncs todos');
+
+  // 36. P0-2: Privacy-Aware Global Clipboard Timeline & Semantic Recall
+  const clipFile = path.join(scratch, 'clipboard-history.json');
+  const clipStore = new ClipboardHistoryStore({ filePath: clipFile, maxEntries: 30 });
+  assert.equal(isSensitiveClipboardEntry('mySecretPass123', '1Password 8'), true);
+  assert.equal(isSensitiveClipboardEntry('sk-1234567890abcdefghijklmnop'), true);
+  assert.equal(clipStore.record('hunter2', 'Keychain Access'), null, 'Must skip password managers');
+  assert.equal(clipStore.record('sk-abcdefghijklmnopqrstuvwxyz1234'), null, 'Must skip standalone API keys');
+
+  const e1 = clipStore.record('SF1234567890123', 'WeChat', Date.now() - 60_000);
+  const e2 = clipStore.record('https://docs.petpilot.ai/guide', 'Chrome', Date.now() - 30_000);
+  const e3 = clipStore.record('接口配置 token=sk-live12345678901234567890 已更新', 'VSCode', Date.now() - 10_000);
+  assert.equal(e1?.kind, 'tracking_or_id');
+  assert.equal(e2?.kind, 'url');
+  assert.ok(e3 && !e3.text.includes('sk-live12345678901234567890'), 'Embedded secrets must be redacted');
+
+  // Duplicate copy bumps recency & copyCount
+  const e1Dup = clipStore.record('SF1234567890123', 'WeChat', Date.now());
+  assert.equal(e1Dup?.copyCount, 2);
+  assert.equal(clipStore.list(5)[0].text, 'SF1234567890123');
+
+  // Semantic Chinese search by kind hint & token
+  const trackingHits = clipStore.search('快递 单号', 5);
+  assert.equal(trackingHits[0]?.text, 'SF1234567890123');
+  const urlHits = clipStore.search('网址', 5);
+  assert.equal(urlHits[0]?.text, 'https://docs.petpilot.ai/guide');
+
+  // Reload persistence check
+  const reloadedClip = new ClipboardHistoryStore({ filePath: clipFile, maxEntries: 30 });
+  assert.equal(reloadedClip.list(10).length, 3);
+  console.log('PASS 36. Privacy-aware clipboard timeline skips password managers, redacts secrets, classifies kinds, and supports semantic recall');
 }
 
 app.whenReady().then(async () => {

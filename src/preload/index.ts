@@ -116,6 +116,9 @@ const pilotAPI = {
   getTelemetrySummary: () => ipcRenderer.invoke('pilot:telemetry-summary'),
   clearTelemetry: () => ipcRenderer.invoke('pilot:telemetry-clear'),
   getHardwareBrainProfile: () => ipcRenderer.invoke('pilot:hardware-brain-profile'),
+  getClipboardHistory: (params?: { query?: string; limit?: number }) =>
+    ipcRenderer.invoke('pilot:clipboard-history', params),
+  clearClipboardHistory: () => ipcRenderer.invoke('pilot:clipboard-history-clear'),
   exportPersonalBackup: (passphrase?: string) => ipcRenderer.invoke('pilot:backup-export', passphrase),
   importPersonalBackup: (passphrase?: string) => ipcRenderer.invoke('pilot:backup-import', passphrase),
   deleteLocalPlugin: (id: string) => ipcRenderer.invoke('pilot:delete-local-plugin', id),

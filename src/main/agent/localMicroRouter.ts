@@ -239,10 +239,11 @@ const MICRO_DOMAINS: readonly MicroDomainSpec[] = [
   },
   {
     id: 'knowledge_memory',
-    label: '本地知识库与个人记忆',
-    match: /知识库|记住|我的偏好|以后默认|\b(?:knowledge base|remember)\b/iu,
-    tools: ['knowledge_base_search', 'memory_ops', 'todo_ops', 'read_file'],
-    fewShot: '【调用示例】检索知识库：knowledge_base_search({"query":"校验码"})'
+    label: '本地知识库、剪贴板时间轴与个人记忆',
+    match: /知识库|记住|我的偏好|以后默认|剪贴板|粘贴板|刚复制|刚才复制|之前复制|复制过|快递单号|\b(?:knowledge base|remember|clipboard)\b/iu,
+    tools: ['knowledge_base_search', 'clipboard_ops', 'memory_ops', 'todo_ops', 'read_file'],
+    fewShot:
+      '【调用示例】检索知识库：knowledge_base_search({"query":"校验码"})；回找历史剪贴板：clipboard_ops({"action":"search","query":"顺丰 单号"})'
   },
   {
     id: 'desktop_visual_gui',
