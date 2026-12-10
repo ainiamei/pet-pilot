@@ -57,6 +57,10 @@ import {
   type ClipboardItemKind
 } from '../../memory/clipboardHistory';
 import { getSharedUndoLedger } from '../../store/undoLedger';
+import {
+  executeDocumentTemplateTool,
+  type DocumentTemplateArgs
+} from '../../office/documentTemplateEngine';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -501,6 +505,41 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           action: { type: 'string', enum: ['list', 'rollback'] },
           txId: { type: 'string', description: '可选：指定要回滚的事务 ID；不填则默认回滚最近一次未撤销事务' },
           limit: { type: 'number', description: 'action=list 时返回条数上限（默认 10）' }
+        },
+        required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'document_template_engine',
+      description:
+        '通用文档模板保真填充与多文档结构化抽取引擎：支持 inspect_placeholders 扫描 Word/Excel/PPT 模板中的 {{占位符}}，fill_template 原排版保真替换（兼容 Word 拆分 run、保留表格样式与公式），以及 extract_structured_table 批量从多份 PDF/Word/图片/文本简历、报价单或合同中抽取指定字段导出 Excel 兼容 CSV 对比表。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['inspect_placeholders', 'fill_template', 'extract_structured_table']
+          },
+          templatePath: { type: 'string', description: '模板文件路径（.docx/.xlsx/.pptx/.md）' },
+          outputPath: { type: 'string', description: '可选：输出文件路径' },
+          values: {
+            type: 'object',
+            description: 'action=fill_template 时的键值映射，如 {"甲方":"星辰科技","金额":"18000"}'
+          },
+          sourceDir: { type: 'string', description: 'action=extract_structured_table 时的源文件夹' },
+          files: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选：明确指定要批量抽取的多份文件路径'
+          },
+          fields: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'action=extract_structured_table 时要抽取的字段清单，如 ["供应商","报价金额","手机号","邮箱"]'
+          }
         },
         required: ['action']
       }
@@ -1474,6 +1513,24 @@ export async function executeBuiltinTool(
           `${idx + 1}. [${tx.rolledBackAt ? '已撤销' : '可回滚'}] ${tx.id} · ${tx.label}（${tx.ops.length} 项变更）`
       );
       return { text: `↩️ 统一事务回滚台（最近 ${list.length} 条）：\n${lines.join('\n')}` };
+    }
+
+    case 'document_template_engine': {
+      const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+      const docRes = await executeDocumentTemplateTool(
+        args as unknown as DocumentTemplateArgs,
+        {
+          baseDir: ctx.currentCwd || ctx.workspaceDir,
+          ocrFile: async (p) =>
+            (await ctx.osDriver.recognizeImageText(p, undefined, ctx.signal).catch(() => '')) || '',
+          recordUndoBeforeWrite: (fp, label) => ledger.recordFileBeforeChange(fp, { label })
+        }
+      );
+      return {
+        outcome: docRes.ok ? 'ok' : 'blocked',
+        text: docRes.text,
+        data: docRes.outputPath ? { filePath: docRes.outputPath, outputPath: docRes.outputPath } : undefined
+      };
     }
 
     case 'update_plan': {

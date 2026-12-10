@@ -232,10 +232,10 @@ const MICRO_DOMAINS: readonly MicroDomainSpec[] = [
   {
     id: 'files_office',
     label: '本地文件批处理与Office文档',
-    match: /刚才下载|最近下载|选中的文件|访达|Finder|归类|整理文件夹|批量重命名|合并.*pdf|发票|转文字|录音|会议纪要|播客|音频|视频转文字|逐字稿|撤销|回滚|后悔药|恢复刚才|还原文件|对账|清洗|可视化|折线图|柱状图|饼图|统计分析|画.*图|脚本|交互.*(?:看板|画布|试算|对比|图表|面板|甘特图)|\.(?:pdf|docx?|xlsx?|pptx?|csv|md|txt|zip|mp3|m4a|mp4|mov|wav)\b|导出.*(?:PPT|Word|Excel|PDF)|生成.*(?:报告|表格|幻灯片|看板|试算器)/iu,
-    tools: ['read_active_context', 'universal_file_pipeline', 'media_transcribe_and_summarize', 'undo_last_action', 'code_interpreter', 'render_interactive_canvas', 'read_file', 'write_file', 'office_file', 'export_office_document'],
+    match: /刚才下载|最近下载|选中的文件|访达|Finder|归类|整理文件夹|批量重命名|合并.*pdf|发票|转文字|录音|会议纪要|播客|音频|视频转文字|逐字稿|撤销|回滚|后悔药|恢复刚才|还原文件|模板|填表|合同填|批量抽取|简历对比|报价对比|占位符|\{\{|对账|清洗|可视化|折线图|柱状图|饼图|统计分析|画.*图|脚本|交互.*(?:看板|画布|试算|对比|图表|面板|甘特图)|\.(?:pdf|docx?|xlsx?|pptx?|csv|md|txt|zip|mp3|m4a|mp4|mov|wav)\b|导出.*(?:PPT|Word|Excel|PDF)|生成.*(?:报告|表格|幻灯片|看板|试算器)/iu,
+    tools: ['read_active_context', 'universal_file_pipeline', 'document_template_engine', 'media_transcribe_and_summarize', 'undo_last_action', 'code_interpreter', 'render_interactive_canvas', 'read_file', 'write_file', 'office_file', 'export_office_document'],
     fewShot:
-      '【调用示例】整理文件夹：universal_file_pipeline({"action":"batch_organize_folder","dir":"~/Downloads","dryRun":false})；长录音会议纪要：media_transcribe_and_summarize({"filePath":"~/Downloads/meeting.m4a","syncTodos":true})；撤销文件误改：undo_last_action({"action":"rollback"})'
+      '【调用示例】保真填合同模板：document_template_engine({"action":"fill_template","templatePath":"~/Downloads/合同模板.docx","values":{"甲方":"星辰科技"}})；批量抽取PDF/Word生成CSV对比表：document_template_engine({"action":"extract_structured_table","sourceDir":"~/Downloads/quotes","fields":["供应商","报价金额","手机号"]})'
   },
   {
     id: 'knowledge_memory',

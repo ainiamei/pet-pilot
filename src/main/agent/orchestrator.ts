@@ -143,7 +143,7 @@ function changesExternalState(name: string, args: Record<string, unknown>): bool
   if (name === 'system_quick_tools') return args.action !== 'system_health';
   if (name === 'universal_file_pipeline') return args.dryRun !== true;
   if (name === 'code_interpreter') return true;
-  if (name === 'render_interactive_canvas' || name === 'media_transcribe_and_summarize') return true;
+  if (name === 'render_interactive_canvas' || name === 'media_transcribe_and_summarize' || name === 'document_template_engine') return true;
   if (name === 'table_aggregate') return typeof args.outputPath === 'string' && Boolean(args.outputPath.trim());
   if (name === 'personal_agenda') return ['event', 'reminder', 'note'].includes(String(args.action));
   if (name === 'personal_mail') return args.action === 'create_draft';
@@ -2817,7 +2817,7 @@ ${message.attachmentDescription}` : '';
               if (out.outcome !== 'blocked' && typeof file === 'string' && file === actionOutput?.path) outputActions.set(file, callEntry);
               if (out.outcome !== 'blocked' &&
                   (typeof file === 'string' || extraArtifacts.length > 0) &&
-                  ['export_office_document', 'office_file', 'write_file', 'table_aggregate', 'generate_image', 'universal_file_pipeline', 'code_interpreter', 'render_interactive_canvas', 'media_transcribe_and_summarize'].includes(tc.name) &&
+                  ['export_office_document', 'office_file', 'write_file', 'table_aggregate', 'generate_image', 'universal_file_pipeline', 'code_interpreter', 'render_interactive_canvas', 'media_transcribe_and_summarize', 'document_template_engine'].includes(tc.name) &&
                   (tc.name !== 'office_file' || mutating)) {
                 const newArts = [...(typeof file === 'string' ? [file] : []), ...extraArtifacts];
                 assistantMsg.artifacts = [...new Set([...(assistantMsg.artifacts ?? []), ...newArts])].slice(-12);

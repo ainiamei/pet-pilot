@@ -51,7 +51,8 @@ buildSync({
       "export { assessHardwareBrainProfile } from './src/main/models/hardwareBrainAdvisor';",
       "export { buildPcm16WavBuffer, slicePcm16WavBuffer, extractMeetingMinutes, executeMediaTranscribeTool } from './src/main/agent/tools/mediaTranscriber';",
       "export { ClipboardHistoryStore, classifyClipboardKind, isSensitiveClipboardEntry } from './src/main/memory/clipboardHistory';",
-      "export { ActionUndoLedger } from './src/main/store/undoLedger';"
+      "export { ActionUndoLedger } from './src/main/store/undoLedger';",
+      "export { inspectTemplatePlaceholders, fillDocumentTemplate, extractStructuredTableFromDocs, executeDocumentTemplateTool } from './src/main/office/documentTemplateEngine';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -152,7 +153,11 @@ const {
   ClipboardHistoryStore,
   classifyClipboardKind,
   isSensitiveClipboardEntry,
-  ActionUndoLedger
+  ActionUndoLedger,
+  inspectTemplatePlaceholders,
+  fillDocumentTemplate,
+  extractStructuredTableFromDocs,
+  executeDocumentTemplateTool
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1786,6 +1791,86 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
   assert.equal(rb2.ok, false);
   assert.match(rb2.summary, /已经撤销过/);
   console.log('PASS 37. Unified Action Undo Ledger performs atomic LIFO rollback across file edits, creations, moves, and todos');
+
+  // 38. P1-4: Fidelity-Preserving Document Template Engine (.docx split-runs & .xlsx sharedStrings) + Structured Batch Extraction
+  {
+    const docDir = path.join(scratch, 'doc-tpl');
+    fs.mkdirSync(docDir, { recursive: true });
+
+    const docxZip = new JSZip();
+    docxZip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+       <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+         <w:body>
+           <w:p><w:r><w:t>甲方：</w:t></w:r><w:r><w:t>{{</w:t></w:r><w:r><w:t>甲方</w:t></w:r><w:r><w:t>}}</w:t></w:r></w:p>
+           <w:p><w:r><w:t>合同金额：{{金额}} 元（签署日期：{{日期}}）</w:t></w:r></w:p>
+         </w:body>
+       </w:document>`
+    );
+    const docxTpl = path.join(docDir, 'contract_tpl.docx');
+    fs.writeFileSync(docxTpl, await docxZip.generateAsync({ type: 'nodebuffer' }));
+
+    const inspected = await inspectTemplatePlaceholders(docxTpl);
+    assert.equal(inspected.ok, true);
+    assert.deepEqual(inspected.placeholders.sort(), ['日期', '甲方', '金额']);
+
+    const filledDocx = path.join(docDir, 'contract_filled.docx');
+    const filledRes = await fillDocumentTemplate({
+      templatePath: docxTpl,
+      outputPath: filledDocx,
+      values: { 甲方: '星辰 A&B 科技', 金额: '128,000', 日期: '2026-12-10' }
+    });
+    assert.equal(filledRes.ok, true);
+    assert.equal(filledRes.replacedCount, 3);
+    assert.equal(filledRes.unfilledKeys.length, 0);
+    const outDocZip = await JSZip.loadAsync(fs.readFileSync(filledDocx));
+    const outDocXml = await outDocZip.file('word/document.xml').async('string');
+    assert.ok(outDocXml.includes('星辰 A&amp;B 科技') && outDocXml.includes('128,000') && !outDocXml.includes('{{'));
+
+    const tplXlsxZip = new JSZip();
+    tplXlsxZip.file(
+      'xl/sharedStrings.xml',
+      `<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>{{项目名}}</t></si><si><t>{{预算}}</t></si></sst>`
+    );
+    const xlsxTpl = path.join(docDir, 'budget_tpl.xlsx');
+    fs.writeFileSync(xlsxTpl, await tplXlsxZip.generateAsync({ type: 'nodebuffer' }));
+    const filledXlsx = path.join(docDir, 'budget_filled.xlsx');
+    const xRes = await fillDocumentTemplate({
+      templatePath: xlsxTpl,
+      outputPath: filledXlsx,
+      values: { 项目名: 'PetPilot 2.0', 预算: '50万元' }
+    });
+    assert.equal(xRes.ok, true);
+    assert.equal(xRes.replacedCount, 2);
+
+    const quotesDir = path.join(docDir, 'quotes');
+    fs.mkdirSync(quotesDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(quotesDir, 'vendor_a.txt'),
+      '供应商：云帆数科\n报价金额：¥48,000\n联系人：王经理\n手机号：13800138001\n邮箱：wang@yunfan.cn\n',
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(quotesDir, 'vendor_b.md'),
+      '供应商: 极光智能\n总价：39,500元\n联系人: 赵总监\n联系电话：13900139002\n',
+      'utf-8'
+    );
+    const csvOut = path.join(docDir, 'quotes_compare.csv');
+    const extRes = await extractStructuredTableFromDocs({
+      files: [path.join(quotesDir, 'vendor_a.txt'), path.join(quotesDir, 'vendor_b.md')],
+      fields: ['供应商', '报价金额', '手机号', '邮箱'],
+      outputCsvPath: csvOut
+    });
+    assert.equal(extRes.ok, true);
+    assert.equal(extRes.rows.length, 2);
+    assert.equal(extRes.rows[0]['供应商'], '云帆数科');
+    assert.equal(extRes.rows[0]['手机号'], '13800138001');
+    assert.equal(extRes.rows[1]['供应商'], '极光智能');
+    assert.ok(extRes.rows[1]['报价金额'].includes('39,500'));
+    assert.ok(fs.readFileSync(csvOut, 'utf-8').startsWith('\uFEFF来源文件,供应商,报价金额'));
+    console.log('PASS 38. Document Template Engine preserves split-run .docx/.xlsx formatting and batch-extracts structured CSV tables');
+  }
 }
 
 app.whenReady().then(async () => {

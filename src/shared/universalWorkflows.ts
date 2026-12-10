@@ -101,6 +101,26 @@ export const BUILTIN_SLASH_WORKFLOWS: CustomSlashWorkflow[] = [
       '请先定位用户指定的音视频文件（如未给出明确路径，请先用 read_active_context 查找访达选中或 ~/Downloads 最近下载的 .m4a/.mp3/.wav/.mp4/.mov 文件），然后调用 media_transcribe_and_summarize（设置 syncTodos: true）离线转写并生成带时间戳的结构化会议纪要，最后给我提炼 3 点核心结论与行动项清单。补充要求：{{args}}',
     icon: '🎙️',
     builtin: true
+  },
+  {
+    id: 'wf_contract_fill',
+    command: '合同填表',
+    title: 'Word / Excel 模板原排版保真填表',
+    description: '扫描模板中的 {{占位符}} 并按原字体、表格样式和公式一键填充交付副本',
+    promptTemplate:
+      '请先调用 document_template_engine(action="inspect_placeholders") 扫描用户指定的 Word/Excel 模板占位符（如未提供路径则用 read_active_context 检查访达选中文件），再调用 document_template_engine(action="fill_template") 保真填充所有字段并交付新文件。用户补充信息：{{args}}',
+    icon: '📝',
+    builtin: true
+  },
+  {
+    id: 'wf_batch_extract',
+    command: '批量抽取',
+    title: '多份 PDF / Word / 图片批量结构化抽取对比表',
+    description: '批量从多份简历、报价单、合同或发票中抽取关键字段，自动生成 Excel 兼容 CSV 与对比表',
+    promptTemplate:
+      '请调用 document_template_engine(action="extract_structured_table") 批量抽取目标目录或选中文件中的关键结构化字段，输出 UTF-8 CSV 对比表与 Markdown 汇总；如数据适合可视化，可顺手用 render_interactive_canvas 生成交互对比看板。需求：{{args}}',
+    icon: '📑',
+    builtin: true
   }
 ];
 
