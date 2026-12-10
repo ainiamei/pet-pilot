@@ -61,6 +61,7 @@ import {
   executeDocumentTemplateTool,
   type DocumentTemplateArgs
 } from '../../office/documentTemplateEngine';
+import { parseNaturalAutomationRule } from '../../connectors/automationStudio';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
@@ -1009,11 +1010,15 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'schedule_automation',
       description:
-        '【后台定时自动值守巡检】当用户希望每隔 N 分钟定期自动执行某项检查、汇总或巡检任务（完成后由桌面宠物主动汇报）时调用。',
+        '【自然语言自动化工坊与定时/事件值守】支持通过 create_from_nl 用一句话创建本地文件夹新文件监听（如“当下载目录出现新发票 PDF 时自动抽取金额汇总”）、网页变化监控或每日/间隔定时任务，也支持传统 create/list/delete。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['create', 'list', 'delete'] },
+          action: { type: 'string', enum: ['create_from_nl', 'create', 'list', 'delete'] },
+          naturalText: {
+            type: 'string',
+            description: 'action=create_from_nl 时的一句话自然语言自动化描述'
+          },
           name: { type: 'string', description: '定时任务简短名称' },
           prompt: { type: 'string', description: '每次触发时要自动执行的完整任务指令' },
           intervalMinutes: { type: 'number', description: '定时间隔分钟数（最小 1 分钟）' },
@@ -1852,6 +1857,20 @@ export async function executeBuiltinTool(
 
     case 'schedule_automation': {
       const act = String(args.action || 'list');
+      if (act === 'create_from_nl') {
+        const sentence = String(args.naturalText || args.prompt || '').trim();
+        if (!sentence) return { outcome: 'blocked', text: '请提供要创建自动化规则的自然语言描述 naturalText。' };
+        const parsed = parseNaturalAutomationRule(sentence);
+        if (parsed.kind === 'event_rule') {
+          const currentRules = ctx.store.getSettings().eventRules || [];
+          ctx.store.updateSettings({ eventRules: [parsed.rule, ...currentRules] });
+          ctx.onSettingsChanged();
+          return { text: parsed.summary };
+        }
+        ctx.store.upsertAutomation(parsed.automation);
+        ctx.onSettingsChanged();
+        return { text: parsed.summary };
+      }
       if (act === 'create') {
         const auto: ScheduledAutomation = {
           id: `auto_${Date.now()}`,

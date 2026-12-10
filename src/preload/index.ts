@@ -121,6 +121,8 @@ const pilotAPI = {
   clearClipboardHistory: () => ipcRenderer.invoke('pilot:clipboard-history-clear'),
   listUndoTransactions: (limit?: number) => ipcRenderer.invoke('pilot:undo-ledger-list', limit),
   rollbackUndoTransaction: (txId?: string) => ipcRenderer.invoke('pilot:undo-ledger-rollback', txId),
+  createNaturalAutomation: (sentence: string) =>
+    ipcRenderer.invoke('pilot:automation-studio-create-nl', sentence),
   exportPersonalBackup: (passphrase?: string) => ipcRenderer.invoke('pilot:backup-export', passphrase),
   importPersonalBackup: (passphrase?: string) => ipcRenderer.invoke('pilot:backup-import', passphrase),
   deleteLocalPlugin: (id: string) => ipcRenderer.invoke('pilot:delete-local-plugin', id),

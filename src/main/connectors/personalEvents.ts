@@ -164,10 +164,26 @@ export class PersonalEvents {
         version: JSON.stringify(event), context: brief(rule.includeDetails ? event : { event: '日程变化' }) }));
     }
     if (await resolveRuleTarget(rule.target) !== rule.target) throw new Error('授权目录已变化，请重新选择。');
+    let folderFilter: { extensions?: string[]; namePattern?: string } = {};
+    if (rule.argumentsJson) {
+      try {
+        folderFilter = JSON.parse(rule.argumentsJson);
+      } catch {}
+    }
+    const allowedExts = Array.isArray(folderFilter.extensions)
+      ? folderFilter.extensions.map((e) => String(e).toLowerCase())
+      : [];
+    const nameRegex = folderFilter.namePattern ? new RegExp(folderFilter.namePattern, 'i') : null;
     const entries = await fs.readdir(rule.target, { withFileTypes: true });
     if (entries.length > 1000) throw new Error('请选择少于 1000 个条目的直接目录。');
     const items: Item[] = [];
     for (const file of entries.filter((entry) => entry.isFile() && !entry.name.startsWith('.'))) {
+      if (allowedExts.length > 0 && !allowedExts.includes(path.extname(file.name).toLowerCase())) {
+        continue;
+      }
+      if (nameRegex && !nameRegex.test(file.name)) {
+        continue;
+      }
       const info = await fs.lstat(path.join(rule.target, file.name), { bigint: true }).catch(() => undefined);
       if (!info?.isFile()) continue;
       items.push({ id: file.name, version: [info.ino, info.size, info.mtimeNs].join('/'),

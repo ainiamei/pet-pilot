@@ -20,6 +20,7 @@ import {
 } from '../store/profileBackup';
 import { clearTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from '../store/telemetryStore';
 import { getSharedUndoLedger } from '../store/undoLedger';
+import { parseNaturalAutomationRule } from '../connectors/automationStudio';
 
 export interface KnowledgeAndTelemetryIpcDeps {
   store: AppStore;
@@ -115,6 +116,25 @@ export function registerKnowledgeAndTelemetryIpc(deps: KnowledgeAndTelemetryIpcD
       }
     });
     return res;
+  });
+
+  // Natural-Language Automation Studio (folder-watch / webpage-watch / schedule rules)
+  ipcMain.handle('pilot:automation-studio-create-nl', (_e, sentence: string) => {
+    try {
+      const parsed = parseNaturalAutomationRule(sentence);
+      if (parsed.kind === 'event_rule') {
+        const rules = store.getSettings().eventRules || [];
+        const next = store.updateSettings({ eventRules: [parsed.rule, ...rules] });
+        deps.broadcastSettings?.(next);
+        return { ok: true, kind: parsed.kind, summary: parsed.summary, settings: next };
+      }
+      store.upsertAutomation(parsed.automation);
+      const next = store.getSettings();
+      deps.broadcastSettings?.(next);
+      return { ok: true, kind: parsed.kind, summary: parsed.summary, settings: next };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) };
+    }
   });
 
   // Encrypted Personal Asset Backup Export & Cross-Machine Migration Import

@@ -52,7 +52,8 @@ buildSync({
       "export { buildPcm16WavBuffer, slicePcm16WavBuffer, extractMeetingMinutes, executeMediaTranscribeTool } from './src/main/agent/tools/mediaTranscriber';",
       "export { ClipboardHistoryStore, classifyClipboardKind, isSensitiveClipboardEntry } from './src/main/memory/clipboardHistory';",
       "export { ActionUndoLedger } from './src/main/store/undoLedger';",
-      "export { inspectTemplatePlaceholders, fillDocumentTemplate, extractStructuredTableFromDocs, executeDocumentTemplateTool } from './src/main/office/documentTemplateEngine';"
+      "export { inspectTemplatePlaceholders, fillDocumentTemplate, extractStructuredTableFromDocs, executeDocumentTemplateTool } from './src/main/office/documentTemplateEngine';",
+      "export { parseNaturalAutomationRule } from './src/main/connectors/automationStudio';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -157,7 +158,8 @@ const {
   inspectTemplatePlaceholders,
   fillDocumentTemplate,
   extractStructuredTableFromDocs,
-  executeDocumentTemplateTool
+  executeDocumentTemplateTool,
+  parseNaturalAutomationRule
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -1870,6 +1872,63 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.ok(extRes.rows[1]['报价金额'].includes('39,500'));
     assert.ok(fs.readFileSync(csvOut, 'utf-8').startsWith('\uFEFF来源文件,供应商,报价金额'));
     console.log('PASS 38. Document Template Engine preserves split-run .docx/.xlsx formatting and batch-extracts structured CSV tables');
+  }
+
+  // 39. P2-5: Natural-Language Automation Studio & Filtered Folder-Watch Triggers
+  {
+    const watchDir = fs.realpathSync(fs.mkdtempSync(path.join(scratch, 'watch-dir-')));
+    const parsedFolder = parseNaturalAutomationRule(
+      `当 ${watchDir} 出现新发票 PDF 时，自动抽取金额并汇总报销表`
+    );
+    assert.equal(parsedFolder.kind, 'event_rule');
+    assert.equal(parsedFolder.rule.source, 'folder');
+    assert.equal(parsedFolder.rule.target, watchDir);
+    const filter = JSON.parse(parsedFolder.rule.argumentsJson || '{}');
+    assert.ok(filter.extensions.includes('.pdf'));
+    assert.match(filter.namePattern, /发票/);
+
+    const parsedWeb = parseNaturalAutomationRule(
+      '监控 https://example.com/price 页面出现「特价」时提醒我'
+    );
+    assert.equal(parsedWeb.kind, 'event_rule');
+    assert.equal(parsedWeb.rule.source, 'webpage');
+
+    const parsedDaily = parseNaturalAutomationRule(
+      '每天晚上 9 点汇总今天新增的下载文件和已完成待办，生成晚报'
+    );
+    assert.equal(parsedDaily.kind, 'scheduled');
+    assert.equal(parsedDaily.automation.intervalMinutes, 1440);
+    assert.match(parsedDaily.automation.name, /21:00/);
+
+    const parsedInterval = parseNaturalAutomationRule('每隔 30 分钟检查一次服务健康状态');
+    assert.equal(parsedInterval.kind, 'scheduled');
+    assert.equal(parsedInterval.automation.intervalMinutes, 30);
+
+    // Live PersonalEvents folder watcher with extension + namePattern filter
+    fs.writeFileSync(path.join(watchDir, '旧发票.pdf'), 'OLD', 'utf-8');
+    const fired = [];
+    const events = new PersonalEvents(path.join(scratch, 'folder-events.json'), {
+      rules: () => [parsedFolder.rule],
+      agenda: async () => ({ errors: [] }),
+      mail: async () => [],
+      enqueue: (rule, key, context, sourceFile) => fired.push({ rule, key, context, sourceFile })
+    });
+    // Initial baseline scan must not false-trigger on pre-existing files
+    await events.scan();
+    assert.equal(fired.length, 0);
+
+    // Drop a non-matching .txt file -> must be ignored by filter!
+    fs.writeFileSync(path.join(watchDir, 'random_note.txt'), 'IGNORE', 'utf-8');
+    await events.scan();
+    assert.equal(fired.length, 0);
+
+    // Drop a matching invoice .pdf -> must fire once with exact sourceFile!
+    const newInvoice = path.join(watchDir, '报销发票_202612.pdf');
+    fs.writeFileSync(newInvoice, 'NEW-INVOICE-DATA', 'utf-8');
+    await events.scan();
+    assert.equal(fired.length, 1);
+    assert.equal(fired[0].sourceFile, newInvoice);
+    console.log('PASS 39. Natural-Language Automation Studio compiles NL rules and runs filtered folder-watch triggers cleanly');
   }
 }
 

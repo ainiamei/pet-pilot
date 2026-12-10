@@ -24,6 +24,8 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
   const [visionProgress, setVisionProgress] = useState('');
   const [telemetry, setTelemetry] = useState<any>(null);
   const [hwProfile, setHwProfile] = useState<any>(null);
+  const [nlAutoInput, setNlAutoInput] = useState('');
+  const [nlAutoBusy, setNlAutoBusy] = useState(false);
   const [backupPassphrase, setBackupPassphrase] = useState('');
   const [backupBusy, setBackupBusy] = useState(false);
   const localTextModelPath = settings?.ai.localTextModelPath;
@@ -518,6 +520,189 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
 
       <PersonalConnectionSettings macOS={permissions.platform === 'darwin'} windows={permissions.platform === 'win32'} morning={settings.morningBrief}
         openSession={useSession} />
+
+      <section className="panel-card" id="settings-automation-studio">
+        <h2 style={{ margin: 0 }}>🤖 自然语言自动化工坊（目录监听 & 定时编排）</h2>
+        <p className="settings-hint" style={{ marginTop: 4 }}>
+          用一句话创建 24 小时个人自动化管家：支持文件夹新文件触发（自动按后缀/关键词过滤）、网页变化监控与每日/间隔定时巡检。
+        </p>
+        <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+          <input
+            type="text"
+            value={nlAutoInput}
+            onChange={(e) => setNlAutoInput(e.target.value)}
+            placeholder="例如：当下载目录出现新发票 PDF 时，自动抽取金额汇总成报销表"
+            style={{ flex: 1 }}
+            onKeyDown={async (e) => {
+              if (e.key === 'Enter' && nlAutoInput.trim() && !nlAutoBusy) {
+                setNlAutoBusy(true);
+                try {
+                  const res = await window.pilotAPI?.createNaturalAutomation?.(nlAutoInput.trim());
+                  if (res?.ok) {
+                    if (res.settings) setSettings(res.settings);
+                    setNlAutoInput('');
+                    flashBanner(res.summary || '✨ 已创建自动化规则');
+                  } else {
+                    flashBanner(res?.error || '创建自动化规则失败');
+                  }
+                } finally {
+                  setNlAutoBusy(false);
+                }
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={nlAutoBusy || !nlAutoInput.trim()}
+            onClick={async () => {
+              setNlAutoBusy(true);
+              try {
+                const res = await window.pilotAPI?.createNaturalAutomation?.(nlAutoInput.trim());
+                if (res?.ok) {
+                  if (res.settings) setSettings(res.settings);
+                  setNlAutoInput('');
+                  flashBanner(res.summary || '✨ 已创建自动化规则');
+                } else {
+                  flashBanner(res?.error || '创建自动化规则失败');
+                }
+              } finally {
+                setNlAutoBusy(false);
+              }
+            }}
+          >
+            {nlAutoBusy ? '生成中…' : '✨ 一句话创建规则'}
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+          {[
+            '当下载目录出现新发票 PDF 时，自动抽取金额汇总成报销 CSV',
+            '每天晚上 9 点汇总今天新增的下载文件和已完成待办，生成晚报',
+            '每隔 60 分钟检查一次本地磁盘与内存健康状态'
+          ].map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              className="btn btn-ghost"
+              style={{ fontSize: 11.5, padding: '3px 8px' }}
+              onClick={() => setNlAutoInput(preset)}
+            >
+              💡 {preset}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 12 }}>
+          {(settings.eventRules || []).map((rule) => (
+            <div
+              key={rule.id}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                padding: '7px 10px',
+                borderRadius: 8,
+                border: '1px solid var(--line)',
+                background: 'var(--canvas)',
+                fontSize: 12
+              }}
+            >
+              <div>
+                <strong>
+                  {rule.source === 'folder' ? '📁' : rule.source === 'webpage' ? '🌐' : rule.source === 'calendar' ? '📅' : '📧'}{' '}
+                  {rule.name}
+                </strong>
+                <div style={{ color: 'var(--muted)', fontSize: 11 }}>{rule.target} · {rule.prompt.slice(0, 60)}</div>
+              </div>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  onClick={() =>
+                    setSettings({
+                      ...settings,
+                      eventRules: (settings.eventRules || []).map((r) =>
+                        r.id === rule.id ? { ...r, enabled: !r.enabled } : r
+                      )
+                    })
+                  }
+                >
+                  {rule.enabled ? '✅ 已启用' : '⏸ 已暂停'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  onClick={() =>
+                    setSettings({
+                      ...settings,
+                      eventRules: (settings.eventRules || []).filter((r) => r.id !== rule.id)
+                    })
+                  }
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+          ))}
+          {(settings.automations || []).map((auto) => (
+            <div
+              key={auto.id}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                padding: '7px 10px',
+                borderRadius: 8,
+                border: '1px solid var(--line)',
+                background: 'var(--canvas)',
+                fontSize: 12
+              }}
+            >
+              <div>
+                <strong>⏰ {auto.name}</strong>
+                <div style={{ color: 'var(--muted)', fontSize: 11 }}>
+                  每 {auto.intervalMinutes} 分钟 · {auto.prompt.slice(0, 60)}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  onClick={() =>
+                    setSettings({
+                      ...settings,
+                      automations: (settings.automations || []).map((a) =>
+                        a.id === auto.id ? { ...a, enabled: !a.enabled } : a
+                      )
+                    })
+                  }
+                >
+                  {auto.enabled ? '✅ 已启用' : '⏸ 已暂停'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  onClick={() =>
+                    setSettings({
+                      ...settings,
+                      automations: (settings.automations || []).filter((a) => a.id !== auto.id)
+                    })
+                  }
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
       <section className="panel-card" id="settings-telemetry">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
           <div>
