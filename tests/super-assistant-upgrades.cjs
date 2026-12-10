@@ -18,7 +18,7 @@ buildSync({
       "export { selectPreferredSigningIdentity, writeLinkedWorkspaceRoot, readLinkedWorkspaceRoot, installCanonicalMacApp } from './src/main/system/canonicalInstall';",
       "export { extractSpokenContactAlias, saveContactAliasToMemories, resolveContactAlias, buildContactDisambiguationActions, stripDecorativeContactText } from './src/main/agent/contactAlias';",
       "export { executeAdaptiveMacImAction, executeNativeDesktopSkill } from './src/main/agent/nativeDesktopSkills';",
-      "export { parseDeterministicFastLane, parseChineseRelativeDueIso, routeLocal4BMicroTools } from './src/main/agent/localMicroRouter';",
+      "export { parseDeterministicFastLane, parseChineseRelativeDueIso, routeLocal4BMicroTools, listMicroDomains } from './src/main/agent/localMicroRouter';",
       "export { hasCrossAppRelayIntent, pickMatchingFileFromContext, resolveDeicticFilePlaceholder } from './src/main/agent/contextRelay';",
       "export { listRecentDownloads } from './src/main/connectors/ambientContext';",
       "export { LocalKnowledgeBase, listPersonalPresetFolders } from './src/main/rag/localKnowledgeBase';",
@@ -87,6 +87,7 @@ const {
   parseDeterministicFastLane,
   parseChineseRelativeDueIso,
   routeLocal4BMicroTools,
+  listMicroDomains,
   hasCrossAppRelayIntent,
   pickMatchingFileFromContext,
   resolveDeicticFilePlaceholder,
@@ -1984,6 +1985,21 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
       srv.close();
     }
     console.log('PASS 40. Web Search & Readability Engine unwraps Bing/DDG redirects, enforces SSRF guard, extracts clean articles/RSS, and batch-fetches URLs in parallel');
+  }
+
+  // 41. Existing Upgrade P0-2: Lean Local 4B Micro-Router (every domain <= 5 tools + focused routing for all universal capabilities)
+  {
+    const domains = listMicroDomains();
+    assert.ok(domains.length >= 10);
+    for (const d of domains) {
+      assert.ok(d.tools.length <= 5, `Domain ${d.id} has ${d.tools.length} tools; must stay <= 5 for crisp local 4B routing`);
+    }
+    assert.ok(routeLocal4BMicroTools('帮我把 weekly.m4a 录音转文字生成会议纪要')?.allowedToolNames.has('media_transcribe_and_summarize'));
+    assert.ok(routeLocal4BMicroTools('把刚才误改的文件一键撤销回滚')?.allowedToolNames.has('undo_last_action'));
+    assert.ok(routeLocal4BMicroTools('把合同模板.docx 里的甲方填成星辰科技')?.allowedToolNames.has('document_template_engine'));
+    assert.ok(routeLocal4BMicroTools('帮我建一个自动化规则：当下载目录出现新发票时汇总')?.allowedToolNames.has('schedule_automation'));
+    assert.ok(routeLocal4BMicroTools('团队并行分头调研竞品A和B并汇总')?.allowedToolNames.has('dispatch_subagents'));
+    console.log('PASS 41. Lean Local 4B Micro-Router keeps every domain <= 5 tools and routes audio, undo, templates, automation, and DAG swarm accurately');
   }
 }
 

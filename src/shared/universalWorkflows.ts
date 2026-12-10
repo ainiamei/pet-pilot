@@ -78,7 +78,7 @@ export const BUILTIN_SLASH_WORKFLOWS: CustomSlashWorkflow[] = [
     title: '现场定制交互式活画布（预算试算/多方案对比/甘特图）',
     description: '在对话内生成可点击筛选、滑块实时重算的安全沙箱交互微型应用',
     promptTemplate:
-      '请使用 render_interactive_canvas 工具，围绕用户的需求（{{args}}）设计并渲染一个美观、精致、可交互的离线 HTML+CSS+JS 活画布（支持滑块调参/实时重算/标签筛选/可视化条形图，严禁外部脚本与网络请求），并在文字中简短说明操作亮点。',
+      '请调用 render_interactive_canvas 工具，围绕「{{args}}」生成一个精简可交互的离线 HTML 活画布（HTML 属性请用单引号，总长度控制在 15~25 行内，内含简洁对比表格或滑块实时重算，严禁外部脚本与网络请求），并用 2 句话说明亮点。',
     icon: '🎨',
     builtin: true
   },

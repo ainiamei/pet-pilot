@@ -129,6 +129,56 @@ const GOLDEN_CASES = [
     prompt: '用两句话通俗解释一下什么是复利',
     expectRoute: 'local_4b_chat',
     checkReply: (text) => text.length >= 15 && /利|滚雪球|增长|收益/.test(text)
+  },
+  // Extended universal capabilities golden cases (16-22)
+  {
+    id: '16_interactive_canvas',
+    prompt: '/交互看板 对比三款云主机价格和配置',
+    expectRoute: 'local_4b_tool',
+    expectTool: 'render_interactive_canvas',
+    checkArgs: (a) => typeof a.title === 'string' && typeof a.html === 'string' && a.html.length > 30
+  },
+  {
+    id: '17_dag_swarm',
+    prompt: '/团队并行 调研竞品A和竞品B的定价并汇总对比',
+    expectRoute: 'local_4b_tool',
+    expectTool: 'dispatch_subagents',
+    checkArgs: (a) => Array.isArray(a.tasks) && a.tasks.length >= 2
+  },
+  {
+    id: '18_meeting_minutes',
+    prompt: '帮我把 ~/Downloads/weekly_sync.m4a 这段录音离线转文字生成会议纪要并同步待办',
+    expectRoute: 'local_4b_tool',
+    expectTool: 'media_transcribe_and_summarize',
+    checkArgs: (a) => String(a.filePath || '').includes('weekly_sync.m4a')
+  },
+  {
+    id: '19_clipboard_recall',
+    prompt: '查一下我剪贴板里刚才复制过的顺丰快递单号',
+    expectRoute: 'local_4b_tool',
+    expectTool: 'clipboard_ops',
+    checkArgs: (a) => ['search', 'history'].includes(a.action)
+  },
+  {
+    id: '20_undo_last',
+    prompt: '把刚才误改的文件一键撤销回滚回来',
+    expectRoute: 'local_4b_tool',
+    expectTool: 'undo_last_action',
+    checkArgs: (a) => a.action === 'rollback'
+  },
+  {
+    id: '21_template_fill',
+    prompt: '帮我把 ~/Downloads/合同模板.docx 里的甲方填成星辰科技并生成填充后的新文件',
+    expectRoute: 'local_4b_tool',
+    expectTool: 'document_template_engine',
+    checkArgs: (a) => a.action === 'fill_template' && String(a.templatePath || '').includes('合同模板.docx')
+  },
+  {
+    id: '22_nl_automation',
+    prompt: '帮我建一个自动化规则：当下载目录出现新发票 PDF 时自动抽取金额汇总',
+    expectRoute: 'local_4b_tool',
+    expectTool: 'schedule_automation',
+    checkArgs: (a) => ['create_from_nl', 'create'].includes(a.action)
   }
 ];
 
@@ -272,7 +322,7 @@ async function runEval() {
         body: JSON.stringify({
           model: 'Qwen3.5-4B',
           temperature: 0.1,
-          max_tokens: 900,
+          max_tokens: 1800,
           chat_template_kwargs: { enable_thinking: false },
           tools: slimTools,
           tool_choice: 'auto',

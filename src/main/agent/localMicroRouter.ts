@@ -206,6 +206,14 @@ const MICRO_DOMAINS: readonly MicroDomainSpec[] = [
       '【调用示例】发消息：im_messenger({"action":"send_text","app":"wechat","recipient":"静静","text":"今天几点下班？"})；发本地文件：im_messenger({"action":"send_file","app":"wechat","recipient":"静静","filePath":"/abs/path/report.pdf"})'
   },
   {
+    id: 'automation_watch',
+    label: '自然语言自动化与目录网页监听',
+    match: /自动化规则|建一个自动化|当.*(?:目录|文件夹|下载).*出现新|监控.*(?:网页|页面|价格|目录|文件夹)|每隔\s*\d+\s*(?:分钟|小时)|每天.*点.*(?:汇总|检查|生成)/iu,
+    tools: ['schedule_automation', 'personal_agenda', 'read_active_context'],
+    fewShot:
+      '【调用示例】一句话创建自动化/目录监听：schedule_automation({"action":"create_from_nl","naturalText":"当下载目录出现新发票 PDF 时自动抽取金额汇总"})'
+  },
+  {
     id: 'agenda_mail',
     label: '日程提醒与邮件',
     match: /日历|日程|会议安排|提醒事项|备忘录|待办|闹钟|收件箱|邮件|邮箱|\b(?:calendar|reminder|schedule|inbox|email)\b/iu,
@@ -227,15 +235,39 @@ const MICRO_DOMAINS: readonly MicroDomainSpec[] = [
     match: /https?:\/\/|当前(?:看的|打开的)?(?:网页|页面|文章|链接)|这篇(?:网页|文章)|联网|网上搜|搜索最新|新闻|天气|股价/iu,
     tools: ['read_active_context', 'web_search_and_read', 'browser_control'],
     fewShot:
-      '【调用示例】读取当前浏览器页面与访达选中项：read_active_context({"includePageText":true})；联网搜索：web_search_and_read({"query":"杭州今天天气"})'
+      '【调用示例】读取当前浏览器页面与访达选中项：read_active_context({"includePageText":true})；联网搜索：web_search_and_read({"action":"search","query":"杭州今天天气"})'
   },
   {
-    id: 'files_office',
-    label: '本地文件批处理与Office文档',
-    match: /刚才下载|最近下载|选中的文件|访达|Finder|归类|整理文件夹|批量重命名|合并.*pdf|发票|转文字|录音|会议纪要|播客|音频|视频转文字|逐字稿|撤销|回滚|后悔药|恢复刚才|还原文件|模板|填表|合同填|批量抽取|简历对比|报价对比|占位符|\{\{|对账|清洗|可视化|折线图|柱状图|饼图|统计分析|画.*图|脚本|交互.*(?:看板|画布|试算|对比|图表|面板|甘特图)|\.(?:pdf|docx?|xlsx?|pptx?|csv|md|txt|zip|mp3|m4a|mp4|mov|wav)\b|导出.*(?:PPT|Word|Excel|PDF)|生成.*(?:报告|表格|幻灯片|看板|试算器)/iu,
-    tools: ['read_active_context', 'universal_file_pipeline', 'document_template_engine', 'media_transcribe_and_summarize', 'undo_last_action', 'code_interpreter', 'render_interactive_canvas', 'read_file', 'write_file', 'office_file', 'export_office_document'],
+    id: 'media_audio',
+    label: '音视频离线转写与会议纪要',
+    match: /会议纪要|转文字|录音|播客|音频|视频转文字|逐字稿|\.(?:mp3|m4a|wav|mp4|mov|aac)\b/iu,
+    tools: ['media_transcribe_and_summarize', 'read_active_context', 'todo_ops'],
     fewShot:
-      '【调用示例】保真填合同模板：document_template_engine({"action":"fill_template","templatePath":"~/Downloads/合同模板.docx","values":{"甲方":"星辰科技"}})；批量抽取PDF/Word生成CSV对比表：document_template_engine({"action":"extract_structured_table","sourceDir":"~/Downloads/quotes","fields":["供应商","报价金额","手机号"]})'
+      '【调用示例】离线转写长录音生成会议纪要并同步待办：media_transcribe_and_summarize({"filePath":"~/Downloads/meeting.m4a","syncTodos":true})'
+  },
+  {
+    id: 'data_canvas_swarm',
+    label: '沙箱代码计算、交互活画布与多专家并行',
+    match: /脚本|可视化|折线图|柱状图|饼图|统计分析|画.*图|对账|清洗|交互.*(?:看板|画布|试算|对比|图表|面板|甘特图)|生成.*(?:看板|试算器)|render_interactive_canvas|团队并行|多专家|并行调研|分头调研|dispatch_subagents/iu,
+    tools: ['code_interpreter', 'render_interactive_canvas', 'dispatch_subagents', 'read_file'],
+    fewShot:
+      '【调用示例】脚本算表画图：code_interpreter({"language":"node","code":"..."})；交互活画布（HTML属性用单引号且精简在20行内）：render_interactive_canvas({"title":"云主机对比","html":"<div style=\'font-family:sans-serif\'><h3>云主机对比</h3><input type=\'range\' min=\'1\' max=\'12\' value=\'3\' oninput=\'document.getElementById(\\\"t\\\").textContent=this.value*99\'><p>总价: ¥<b id=\'t\'>297</b></p></div>"})；多专家DAG并行：dispatch_subagents({"tasks":[{"id":"r1","title":"调研A","specialty":"researcher","prompt":"..."}]})'
+  },
+  {
+    id: 'office_template',
+    label: '文档模板保真填充与批量结构化抽取',
+    match: /模板|填表|合同填|填成|填充|批量抽取|简历对比|报价对比|占位符|\{\{|导出.*(?:PPT|Word|Excel|PDF)|生成.*(?:报告|表格|幻灯片)|\.(?:docx?|xlsx?|pptx?)\b/iu,
+    tools: ['document_template_engine', 'office_file', 'export_office_document', 'read_active_context', 'read_file'],
+    fewShot:
+      '【调用示例】保真填充模板：document_template_engine({"action":"fill_template","templatePath":"~/Downloads/合同模板.docx","values":{"甲方":"星辰科技"}})；批量抽取CSV：document_template_engine({"action":"extract_structured_table","sourceDir":"~/Downloads/quotes","fields":["供应商","报价金额"]})'
+  },
+  {
+    id: 'files_batch_undo',
+    label: '本地文件批处理与一键撤销回滚',
+    match: /刚才下载|最近下载|选中的文件|访达|Finder|归类|整理文件夹|批量重命名|合并.*pdf|发票|撤销|回滚|后悔药|恢复刚才|还原文件|\.(?:pdf|csv|md|txt|zip)\b/iu,
+    tools: ['universal_file_pipeline', 'undo_last_action', 'read_active_context', 'read_file', 'write_file'],
+    fewShot:
+      '【调用示例】整理文件夹：universal_file_pipeline({"action":"batch_organize_folder","dir":"~/Downloads","dryRun":true})；发票OCR汇表：universal_file_pipeline({"action":"ocr_folder_to_csv","dir":"~/Desktop/invoices"})；一键撤销回滚：undo_last_action({"action":"rollback"})'
   },
   {
     id: 'knowledge_memory',
@@ -254,6 +286,10 @@ const MICRO_DOMAINS: readonly MicroDomainSpec[] = [
       '【调用示例】直接点击屏幕上的文字按钮：visual_screen_fallback({"action":"click_text_anchor","targetText":"导出 PDF"})；滚动找到再点：visual_screen_fallback({"action":"scroll_until_visible","targetText":"设置","clickWhenFound":true})'
   }
 ];
+
+export function listMicroDomains(): readonly MicroDomainSpec[] {
+  return MICRO_DOMAINS;
+}
 
 export interface Local4BMicroRoute {
   matchedDomains: string[];
