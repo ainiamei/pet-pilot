@@ -1,0 +1,520 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import type { SandboxMode } from '../../shared/types';
+import { StatefulWorkspaceTools } from '../drivers/statefulShell';
+import { queryCodeSymbols } from './codeSymbols';
+import { evaluateExecPolicy } from './execPolicy';
+import { buildCodexProjectPromptBlock } from './projectContext';
+import { advancedGrepSearch, applyCodexPatch } from './tools/codexPatchEngine';
+import { executeVerifyProject, inspectGitDiffForReview } from './tools/codexVerifyAndReview';
+import { executeGitOpsTool } from './tools/gitOpsTool';
+
+export type HeadlessEventType =
+  | 'session.started'
+  | 'turn.round'
+  | 'tool.call'
+  | 'tool.result'
+  | 'patch.applied'
+  | 'verify.result'
+  | 'schema.validated'
+  | 'turn.completed'
+  | 'turn.error';
+
+export interface HeadlessAgentEvent {
+  type: HeadlessEventType;
+  ts: number;
+  payload: Record<string, unknown>;
+}
+
+export interface HeadlessAgentOptions {
+  prompt: string;
+  cwd: string;
+  baseUrl: string;
+  apiKey?: string;
+  model: string;
+  sandboxMode?: SandboxMode;
+  allowNetwork?: boolean;
+  maxRounds?: number;
+  outputSchema?: Record<string, unknown>;
+  onEvent?: (event: HeadlessAgentEvent) => void;
+  fetchImpl?: typeof fetch;
+}
+
+export interface HeadlessAgentResult {
+  ok: boolean;
+  cwd: string;
+  model: string;
+  sandboxMode: SandboxMode;
+  rounds: number;
+  toolCallsCount: number;
+  finalOutput: string;
+  parsedOutput?: unknown;
+  schemaValid?: boolean;
+  schemaErrors?: string[];
+  events: HeadlessAgentEvent[];
+  error?: string;
+}
+
+const HEADLESS_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a workspace file with optional 1-based startLine/endLine range.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          startLine: { type: 'number' },
+          endLine: { type: 'number' }
+        },
+        required: ['path']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'grep_search',
+      description: 'Search text or regex across workspace files with optional glob filter.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          isRegex: { type: 'boolean' },
+          include: { type: 'string' },
+          contextLines: { type: 'number' }
+        },
+        required: ['query']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'code_symbols',
+      description: 'Inspect symbols/definitions/references in TS/JS/Python/Go/Rust/Swift.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['symbols', 'definition', 'references'] },
+          file: { type: 'string' },
+          line: { type: 'number' },
+          column: { type: 'number' }
+        },
+        required: ['action', 'file']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'apply_patch',
+      description: 'Atomically apply a Codex (*** Begin Patch) or Unified Diff patch across one or more files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          patch: { type: 'string' },
+          dryRun: { type: 'boolean' }
+        },
+        required: ['patch']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_shell',
+      description: 'Execute a shell command inside the active sandbox and ExecPolicy guard.',
+      parameters: {
+        type: 'object',
+        properties: { command: { type: 'string' } },
+        required: ['command']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'verify_project',
+      description: 'Run project typecheck/build/test verification or static diff review.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['verify', 'review_diff'] },
+          checks: { type: 'array', items: { type: 'string' } },
+          customCommand: { type: 'string' }
+        },
+        required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'git_ops',
+      description: 'Run structured git status/diff/log/blame/branches or save/list safety checkpoints.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['status', 'diff', 'log', 'blame', 'branches', 'checkpoint_save', 'checkpoint_list'] },
+          file: { type: 'string' },
+          baseRef: { type: 'string' },
+          stagedOnly: { type: 'boolean' },
+          label: { type: 'string' }
+        },
+        required: ['action']
+      }
+    }
+  }
+];
+
+function extractJsonCandidate(text: string): { ok: boolean; value?: unknown; error?: string } {
+  const trimmed = text.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const raw = fenced ? fenced[1].trim() : trimmed;
+  try {
+    return { ok: true, value: JSON.parse(raw) };
+  } catch (err: any) {
+    // Try extracting outermost {...} or [...]
+    const startObj = raw.indexOf('{');
+    const endObj = raw.lastIndexOf('}');
+    if (startObj >= 0 && endObj > startObj) {
+      try {
+        return { ok: true, value: JSON.parse(raw.slice(startObj, endObj + 1)) };
+      } catch {
+        // fall through
+      }
+    }
+    return { ok: false, error: `输出不是合法 JSON：${err?.message || String(err)}` };
+  }
+}
+
+export function validateJsonAgainstSchema(
+  value: unknown,
+  schema: Record<string, unknown>,
+  pathLabel = '$'
+): string[] {
+  const errors: string[] = [];
+  const expectedType = schema.type;
+
+  if (expectedType) {
+    const types = Array.isArray(expectedType) ? expectedType : [expectedType];
+    const actualType =
+      value === null
+        ? 'null'
+        : Array.isArray(value)
+          ? 'array'
+          : typeof value === 'number' && Number.isInteger(value)
+            ? 'integer'
+            : typeof value;
+
+    const matches = types.some((t) => t === actualType || (t === 'number' && actualType === 'integer'));
+    if (!matches) {
+      errors.push(`${pathLabel}: expected type ${types.join('|')}, got ${actualType}`);
+      return errors;
+    }
+  }
+
+  if (Array.isArray(schema.enum) && !schema.enum.some((e) => JSON.stringify(e) === JSON.stringify(value))) {
+    errors.push(`${pathLabel}: value must be one of ${JSON.stringify(schema.enum)}`);
+  }
+
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    if (Array.isArray(schema.required)) {
+      for (const reqKey of schema.required) {
+        if (typeof reqKey === 'string' && !(reqKey in obj)) {
+          errors.push(`${pathLabel}: missing required property "${reqKey}"`);
+        }
+      }
+    }
+    const props = (schema.properties && typeof schema.properties === 'object' ? schema.properties : {}) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    for (const [k, propSchema] of Object.entries(props)) {
+      if (k in obj && propSchema && typeof propSchema === 'object') {
+        errors.push(...validateJsonAgainstSchema(obj[k], propSchema, `${pathLabel}.${k}`));
+      }
+    }
+    if (schema.additionalProperties === false) {
+      for (const k of Object.keys(obj)) {
+        if (!(k in props)) errors.push(`${pathLabel}: unexpected property "${k}"`);
+      }
+    }
+  }
+
+  if (Array.isArray(value) && schema.items && typeof schema.items === 'object') {
+    const itemSchema = schema.items as Record<string, unknown>;
+    value.forEach((item, idx) => {
+      errors.push(...validateJsonAgainstSchema(item, itemSchema, `${pathLabel}[${idx}]`));
+    });
+  }
+
+  return errors;
+}
+
+export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise<HeadlessAgentResult> {
+  const cwd = path.resolve(opts.cwd);
+  const sandboxMode: SandboxMode = opts.sandboxMode || 'workspace-write';
+  const allowNetwork = opts.allowNetwork ?? (sandboxMode !== 'read-only');
+  const maxRounds = Math.max(1, Math.min(opts.maxRounds ?? 12, 30));
+  const doFetch = opts.fetchImpl || fetch;
+  const shell = new StatefulWorkspaceTools();
+  let currentCwd = cwd;
+
+  const events: HeadlessAgentEvent[] = [];
+  const emit = (type: HeadlessEventType, payload: Record<string, unknown>) => {
+    const ev: HeadlessAgentEvent = { type, ts: Date.now(), payload };
+    events.push(ev);
+    opts.onEvent?.(ev);
+  };
+
+  emit('session.started', {
+    cwd,
+    model: opts.model,
+    sandboxMode,
+    allowNetwork,
+    hasOutputSchema: Boolean(opts.outputSchema)
+  });
+
+  const projectContext = buildCodexProjectPromptBlock(cwd, cwd);
+  const schemaInstruction = opts.outputSchema
+    ? `\n\n【严格结构化输出要求】\n最终答复必须仅输出符合以下 JSON Schema 的合法 JSON（不要附加解释性前后缀）：\n${JSON.stringify(opts.outputSchema)}`
+    : '';
+
+  const systemPrompt = [
+    `你是 PetPilot Headless Codex Agent。当前工作区：${cwd}，沙箱档位：${sandboxMode}。`,
+    sandboxMode === 'read-only'
+      ? '当前为严格只读沙箱，禁止写入文件或修改工作区。'
+      : '修改代码请优先使用 apply_patch，改完后运行 verify_project 复验。',
+    projectContext,
+    schemaInstruction
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const messages: Record<string, unknown>[] = [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: opts.prompt }
+  ];
+
+  const activeTools =
+    sandboxMode === 'read-only'
+      ? HEADLESS_TOOLS.filter((t) => t.function.name !== 'apply_patch')
+      : HEADLESS_TOOLS;
+
+  let rounds = 0;
+  let toolCallsCount = 0;
+  let schemaRepairAttempts = 0;
+  let finalOutput = '';
+
+  const baseUrl = opts.baseUrl.replace(/\/+$/, '');
+  const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+
+  try {
+    for (let round = 1; round <= maxRounds; round++) {
+      rounds = round;
+      emit('turn.round', { round, maxRounds });
+
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
+
+      const resp = await doFetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: opts.model,
+          temperature: 0.1,
+          messages,
+          tools: activeTools,
+          tool_choice: 'auto'
+        })
+      });
+
+      if (!resp.ok) {
+        const errBody = await resp.text().catch(() => '');
+        const msg = `模型接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
+        emit('turn.error', { error: msg, round });
+        return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, events, error: msg };
+      }
+
+      const data = (await resp.json()) as any;
+      const choice = data?.choices?.[0]?.message;
+      const content = typeof choice?.content === 'string' ? choice.content : '';
+      const toolCalls: Array<{ id: string; function: { name: string; arguments: string } }> = Array.isArray(choice?.tool_calls)
+        ? choice.tool_calls
+        : [];
+
+      if (toolCalls.length === 0) {
+        finalOutput = content;
+        if (opts.outputSchema) {
+          const parsed = extractJsonCandidate(finalOutput);
+          const schemaErrors = parsed.ok
+            ? validateJsonAgainstSchema(parsed.value, opts.outputSchema)
+            : [parsed.error || 'JSON 解析失败'];
+          const schemaValid = parsed.ok && schemaErrors.length === 0;
+          emit('schema.validated', { valid: schemaValid, errors: schemaErrors });
+
+          if (!schemaValid && schemaRepairAttempts < 1 && round < maxRounds) {
+            schemaRepairAttempts++;
+            messages.push({ role: 'assistant', content });
+            messages.push({
+              role: 'user',
+              content: `你的 JSON 输出未通过 Schema 校验：\n- ${schemaErrors.join('\n- ')}\n请立刻修正并仅输出合法 JSON。`
+            });
+            continue;
+          }
+
+          emit('turn.completed', { ok: schemaValid, rounds, toolCallsCount, schemaValid });
+          return {
+            ok: schemaValid,
+            cwd,
+            model: opts.model,
+            sandboxMode,
+            rounds,
+            toolCallsCount,
+            finalOutput,
+            parsedOutput: parsed.value,
+            schemaValid,
+            schemaErrors,
+            events,
+            error: schemaValid ? undefined : `Schema 校验未通过：${schemaErrors.join('; ')}`
+          };
+        }
+
+        emit('turn.completed', { ok: true, rounds, toolCallsCount });
+        return { ok: true, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, events };
+      }
+
+      messages.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });
+
+      for (const tc of toolCalls) {
+        toolCallsCount++;
+        const name = tc.function?.name || '';
+        let args: Record<string, unknown> = {};
+        try {
+          args = JSON.parse(tc.function?.arguments || '{}') || {};
+        } catch {
+          args = {};
+        }
+
+        emit('tool.call', { id: tc.id, name, args });
+
+        let resultText = '';
+        let toolOk = true;
+
+        try {
+          if (name === 'read_file') {
+            const target = path.resolve(currentCwd, String(args.path || ''));
+            const rel = path.relative(cwd, target);
+            if (rel.startsWith('..') || path.isAbsolute(rel)) {
+              toolOk = false;
+              resultText = `拒绝越界读取工作区外文件：${target}`;
+            } else {
+              const raw = fs.readFileSync(target, 'utf-8');
+              const lines = raw.split(/\r?\n/);
+              const start = Math.max(1, Number(args.startLine || 1));
+              const end = Math.min(lines.length, Number(args.endLine || Math.min(lines.length, start + 240)));
+              resultText = lines
+                .slice(start - 1, end)
+                .map((l, idx) => `${start + idx}: ${l}`)
+                .join('\n');
+            }
+          } else if (name === 'grep_search') {
+            const g = await advancedGrepSearch({
+              dir: currentCwd,
+              query: String(args.query || ''),
+              isRegex: Boolean(args.isRegex),
+              include: typeof args.include === 'string' ? args.include : undefined,
+              contextLines: typeof args.contextLines === 'number' ? args.contextLines : 0
+            });
+            resultText = g.hits.length ? g.hits.slice(0, 120).join('\n') : '(无匹配结果)';
+          } else if (name === 'code_symbols') {
+            const sym = queryCodeSymbols(cwd, {
+              action: (args.action as 'symbols' | 'definition' | 'references') || 'symbols',
+              file: String(args.file || ''),
+              line: typeof args.line === 'number' ? args.line : undefined,
+              column: typeof args.column === 'number' ? args.column : undefined
+            });
+            resultText = JSON.stringify(sym);
+          } else if (name === 'apply_patch') {
+            if (sandboxMode === 'read-only') {
+              toolOk = false;
+              resultText = '只读沙箱（read-only）禁止执行 apply_patch。';
+            } else {
+              const p = applyCodexPatch(String(args.patch || ''), {
+                workspaceDir: cwd,
+                dryRun: Boolean(args.dryRun)
+              });
+              toolOk = p.ok;
+              resultText = p.summary;
+              emit('patch.applied', { ok: p.ok, updated: p.updated, added: p.added, deleted: p.deleted });
+            }
+          } else if (name === 'run_shell') {
+            const command = String(args.command || '');
+            const policy = evaluateExecPolicy(command, cwd, { approvalPolicy: 'never' });
+            if (policy.effect === 'deny') {
+              toolOk = false;
+              resultText = `ExecPolicy 拦截危险命令：${policy.reason}`;
+            } else {
+              const runRes = await shell.runCommand(command, currentCwd, cwd, { mode: sandboxMode, allowNetwork });
+              currentCwd = runRes.newCwd;
+              toolOk = runRes.exitCode === 0;
+              resultText = `[cwd: ${runRes.newCwd} | exit: ${runRes.exitCode}]\n${runRes.output}`;
+            }
+          } else if (name === 'verify_project') {
+            if (args.action === 'review_diff') {
+              const rev = inspectGitDiffForReview({ workspaceDir: cwd });
+              toolOk = rev.ok;
+              resultText = rev.report;
+              emit('verify.result', { action: 'review_diff', ok: rev.ok, findings: rev.audit.findings.length });
+            } else if (sandboxMode === 'read-only') {
+              toolOk = false;
+              resultText = '只读沙箱（read-only）仅允许 verify_project(action="review_diff")。';
+            } else {
+              const v = await executeVerifyProject(
+                {
+                  checks: Array.isArray(args.checks) ? (args.checks as any) : undefined,
+                  customCommand: typeof args.customCommand === 'string' ? args.customCommand : undefined
+                },
+                {
+                  workspaceDir: cwd,
+                  runCommand: async (command) => {
+                    const r = await shell.runCommand(command, currentCwd, cwd, { mode: sandboxMode, allowNetwork });
+                    return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+                  }
+                }
+              );
+              toolOk = v.ok;
+              resultText = v.summary;
+              emit('verify.result', { action: 'verify', ok: v.ok, steps: v.steps.length });
+            }
+          } else if (name === 'git_ops') {
+            const g = executeGitOpsTool(args as any, currentCwd);
+            toolOk = g.ok;
+            resultText = g.text;
+          } else {
+            toolOk = false;
+            resultText = `未知无头工具：${name}`;
+          }
+        } catch (toolErr: any) {
+          toolOk = false;
+          resultText = `工具执行异常：${toolErr?.message || String(toolErr)}`;
+        }
+
+        emit('tool.result', { id: tc.id, name, ok: toolOk, preview: resultText.slice(0, 240) });
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: resultText.slice(0, 10_000) });
+      }
+    }
+
+    const msg = `达到最大无头轮数上限 (${maxRounds})`;
+    emit('turn.error', { error: msg, rounds });
+    return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, events, error: msg };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    emit('turn.error', { error: msg, rounds });
+    return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, events, error: msg };
+  }
+}

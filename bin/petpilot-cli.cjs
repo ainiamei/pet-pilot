@@ -7,12 +7,15 @@
  *   petpilot verify  [--cwd <dir>] [--checks typecheck,build,test] [--cmd "<cmd>"] [--json]
  *   petpilot review  [--cwd <dir>] [--base HEAD~1] [--staged] [--json]
  *   petpilot patch   [--cwd <dir>] [--file <patch.diff>] [--dry-run] [--json]
- *   petpilot exec "<goal>" [--cwd <dir>] [--json]
+ *   petpilot agent "<prompt>" [--cwd <dir>] [--sandbox read-only|workspace-write|danger-full-access]
+ *                             [--no-network] [--jsonl] [--json] [--output-schema <schema.json>]
+ *                             [--output-last-message <file>] [--max-rounds 12]
+ *   petpilot exec  "<prompt>" (alias of `petpilot agent`)
  */
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync, spawnSync } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
 
 const repoRoot = path.resolve(__dirname, '..');
 
@@ -20,14 +23,17 @@ function loadBundledModules() {
   const { buildSync } = require('esbuild');
   const cacheDir = path.join(os.tmpdir(), 'petpilot-cli-cache');
   fs.mkdirSync(cacheDir, { recursive: true });
-  const outFile = path.join(cacheDir, 'cli-core.cjs');
-  const mtimeFile = path.join(cacheDir, 'cli-core.mtime');
+  const outFile = path.join(cacheDir, 'cli-core-v2.cjs');
+  const mtimeFile = path.join(cacheDir, 'cli-core-v2.mtime');
 
   const sources = [
     path.join(repoRoot, 'src/main/agent/projectContext.ts'),
     path.join(repoRoot, 'src/main/agent/tools/codexPatchEngine.ts'),
     path.join(repoRoot, 'src/main/agent/tools/codexVerifyAndReview.ts'),
     path.join(repoRoot, 'src/main/agent/tools/gitOpsTool.ts'),
+    path.join(repoRoot, 'src/main/agent/headlessAgentEngine.ts'),
+    path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
+    path.join(repoRoot, 'src/main/drivers/statefulShell.ts'),
     path.join(repoRoot, 'src/main/store/undoLedger.ts')
   ];
   const sig = sources.map((s) => `${s}:${fs.existsSync(s) ? fs.statSync(s).mtimeMs : 0}`).join('|');
@@ -40,6 +46,7 @@ function loadBundledModules() {
           "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';",
           "export { executeVerifyProject, inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
           "export { executeGitOpsTool } from './src/main/agent/tools/gitOpsTool';",
+          "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
           "export { ActionUndoLedger } from './src/main/store/undoLedger';"
         ].join('\n'),
         resolveDir: repoRoot,
@@ -70,6 +77,8 @@ function parseCliArgs(argv) {
         flags[key] = next;
         i++;
       }
+    } else if (token === '-o' && argv[i + 1]) {
+      flags['output-last-message'] = argv[++i];
     } else {
       positional.push(token);
     }
@@ -83,7 +92,7 @@ function printOut(data, asJson) {
   } else if (typeof data === 'string') {
     process.stdout.write(data + '\n');
   } else {
-    process.stdout.write((data.summary || data.report || JSON.stringify(data, null, 2)) + '\n');
+    process.stdout.write((data.summary || data.report || data.finalOutput || JSON.stringify(data, null, 2)) + '\n');
   }
 }
 
@@ -91,6 +100,7 @@ async function main() {
   const { cmd, flags, positional } = parseCliArgs(process.argv.slice(2));
   const cwd = path.resolve(typeof flags.cwd === 'string' ? flags.cwd : process.cwd());
   const asJson = Boolean(flags.json);
+  const asJsonl = Boolean(flags.jsonl);
 
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
     process.stdout.write(
@@ -98,11 +108,22 @@ async function main() {
         'PetPilot Headless Codex CLI',
         '',
         'Commands:',
-        '  petpilot context [--cwd <dir>] [--json]              Inspect hierarchical AGENTS.md + Repo Map',
-        '  petpilot verify  [--cwd <dir>] [--checks a,b] [--cmd "<c>"] [--json]  Run auto-detected build/test/typecheck',
-        '  petpilot review  [--cwd <dir>] [--base HEAD~1] [--staged] [--json]    Run P0/P1/P2 static diff audit',
-        '  petpilot patch   [--cwd <dir>] [--file <diff>] [--dry-run] [--json]   Apply atomic Codex/Unified patch',
-        '  petpilot exec "<prompt>" [--cwd <dir>] [--json]      Run headless agentic coding turn via OpenAI-compatible API'
+        '  petpilot context [--cwd <dir>] [--json]                              Inspect hierarchical AGENTS.md + Repo Map',
+        '  petpilot verify  [--cwd <dir>] [--checks a,b] [--cmd "<c>"] [--json] Run auto-detected build/test/typecheck',
+        '  petpilot review  [--cwd <dir>] [--base HEAD~1] [--staged] [--json]   Run P0/P1/P2 static diff audit',
+        '  petpilot patch   [--cwd <dir>] [--file <diff>] [--dry-run] [--json]  Apply atomic Codex/Unified patch',
+        '  petpilot agent   "<prompt>" [options]                                Run full headless AI coding loop with tools',
+        '  petpilot exec    "<prompt>" [options]                                Alias of `petpilot agent`',
+        '',
+        'Agent Options:',
+        '  --sandbox read-only|workspace-write|danger-full-access   Kernel Seatbelt sandbox tier (default: workspace-write)',
+        '  --no-network                                             Deny outbound network inside sandbox',
+        '  --jsonl                                                  Stream Codex-style NDJSON events line-by-line',
+        '  --json                                                   Print structured JSON result summary',
+        '  --output-schema <schema.json>                            Validate final JSON output against JSON Schema',
+        '  --output-last-message <file> (-o)                        Write final model output to file',
+        '  --base-url <url> --api-key <key> --model <name>          Override PETPILOT_API_BASE / PETPILOT_API_KEY / PETPILOT_MODEL',
+        '  --max-rounds <n>                                         Max agent tool rounds (default: 12)'
       ].join('\n') + '\n'
     );
     return;
@@ -134,7 +155,8 @@ async function main() {
         workspaceDir: cwd,
         runCommand: async (command) => {
           const t0 = Date.now();
-          const r = spawnSync(process.platform === 'win32' ? 'powershell.exe' : '/bin/zsh',
+          const r = spawnSync(
+            process.platform === 'win32' ? 'powershell.exe' : '/bin/zsh',
             process.platform === 'win32' ? ['-NoProfile', '-Command', command] : ['-lc', command],
             { cwd, encoding: 'utf-8', maxBuffer: 8 * 1024 * 1024 }
           );
@@ -175,21 +197,30 @@ async function main() {
     return;
   }
 
-  if (cmd === 'exec') {
+  if (cmd === 'agent' || cmd === 'exec') {
     const goal = positional.join(' ').trim();
     if (!goal) {
-      printOut({ ok: false, error: '请提供任务描述，例如：petpilot exec "修复单测失败"' }, asJson);
+      printOut({ ok: false, error: '请提供任务描述，例如：petpilot agent "修复单测失败"' }, asJson);
       process.exitCode = 1;
       return;
     }
-    const baseUrl = (process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || '').replace(/\/+$/, '');
-    const apiKey = process.env.PETPILOT_API_KEY || process.env.OPENAI_API_KEY || '';
-    const model = process.env.PETPILOT_MODEL || 'qwen-plus';
-    if (!baseUrl || !apiKey) {
+
+    const baseUrl = String(
+      flags['base-url'] || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''
+    ).replace(/\/+$/, '');
+    const apiKey = String(flags['api-key'] || process.env.PETPILOT_API_KEY || process.env.OPENAI_API_KEY || '');
+    const model = String(flags.model || process.env.PETPILOT_MODEL || 'qwen-plus');
+    const sandboxMode = ['read-only', 'workspace-write', 'danger-full-access'].includes(String(flags.sandbox))
+      ? String(flags.sandbox)
+      : 'workspace-write';
+    const allowNetwork = flags['no-network'] ? false : sandboxMode !== 'read-only';
+    const maxRounds = flags['max-rounds'] ? Number(flags['max-rounds']) : 12;
+
+    if (!baseUrl) {
       printOut(
         {
           ok: false,
-          error: '未配置无头推理接口：请设置环境变量 PETPILOT_API_BASE、PETPILOT_API_KEY（及可选 PETPILOT_MODEL）。',
+          error: '未配置推理接口：请传入 --base-url 或设置 PETPILOT_API_BASE / OPENAI_BASE_URL（本地 llama-server 亦可直接指向 http://127.0.0.1:<port>/v1）。',
           contextPreview: core.buildCodexProjectPromptBlock(cwd, cwd).slice(0, 600)
         },
         asJson
@@ -197,26 +228,40 @@ async function main() {
       process.exitCode = 2;
       return;
     }
-    const sys = [
-      '你是 PetPilot 无头代码工程助手（Headless Codex CLI）。请简洁准确回答或给出可执行补丁。',
-      core.buildCodexProjectPromptBlock(cwd, cwd)
-    ].filter(Boolean).join('\n\n');
-    const resp = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model,
-        temperature: 0.1,
-        messages: [
-          { role: 'system', content: sys },
-          { role: 'user', content: goal }
-        ]
-      })
+
+    let outputSchema;
+    if (typeof flags['output-schema'] === 'string') {
+      const schemaPath = path.resolve(cwd, flags['output-schema']);
+      outputSchema = JSON.parse(fs.readFileSync(schemaPath, 'utf-8'));
+    }
+
+    const res = await core.runHeadlessCodexAgent({
+      prompt: goal,
+      cwd,
+      baseUrl,
+      apiKey,
+      model,
+      sandboxMode,
+      allowNetwork,
+      maxRounds,
+      outputSchema,
+      onEvent: asJsonl
+        ? (evt) => {
+            process.stdout.write(JSON.stringify(evt) + '\n');
+          }
+        : undefined
     });
-    const data = await resp.json();
-    const reply = data?.choices?.[0]?.message?.content || '';
-    printOut(asJson ? { ok: resp.ok, model, cwd, reply } : reply, asJson);
-    process.exitCode = resp.ok ? 0 : 1;
+
+    if (typeof flags['output-last-message'] === 'string' && res.finalOutput) {
+      const outPath = path.resolve(cwd, flags['output-last-message']);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, res.finalOutput, 'utf-8');
+    }
+
+    if (!asJsonl) {
+      printOut(asJson ? res : (res.ok ? res.finalOutput : res.error || res.finalOutput), asJson);
+    }
+    process.exitCode = res.ok ? 0 : 1;
     return;
   }
 

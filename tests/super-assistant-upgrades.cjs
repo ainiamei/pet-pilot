@@ -69,7 +69,8 @@ buildSync({
       "export { isPlanModeRequest, isToolAllowedInPlanMode, filterToolsForPlanMode, buildPlanApprovalAction, TurnSteeringQueue, formatSteeringInjection } from './src/main/agent/planAndSteering';",
       "export { SPECIALIST_TOOLSETS } from './src/main/agent/subAgentSwarm';",
       "export { collectWorktreeArtifact, applyWorktreePatch, discardWorktreeDelivery } from './src/main/agent/worktreeDelivery';",
-      "export { getWorkspaceGitChanges, getFileGitDiff, revertWorkspaceFile, stageWorkspaceFile, formatReviewCommentForAgent } from './src/main/agent/gitDiffWorkbench';"
+      "export { getWorkspaceGitChanges, getFileGitDiff, revertWorkspaceFile, stageWorkspaceFile, formatReviewCommentForAgent } from './src/main/agent/gitDiffWorkbench';",
+      "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -220,7 +221,9 @@ const {
   getFileGitDiff,
   revertWorkspaceFile,
   stageWorkspaceFile,
-  formatReviewCommentForAgent
+  formatReviewCommentForAgent,
+  runHeadlessCodexAgent,
+  validateJsonAgainstSchema
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2713,6 +2716,129 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(reworkPrompt, /service\.ts:2/);
     assert.match(reworkPrompt, /apply_patch/);
     console.log('PASS 54. Workbench Live Git Diff Reviewer parses hunks, switches scopes, guards paths, stages/reverts files, and formats inline rework comments');
+  }
+
+  // 55. Codex Round 2 P2-5: Full Headless AI Agent CLI (`petpilot agent` + NDJSON stream + --output-schema self-repair + sandbox guard)
+  {
+    const http = require('node:http');
+    const { execFile } = require('node:child_process');
+    const { promisify } = require('node:util');
+    const execFileAsync = promisify(execFile);
+    const cliWs = path.join(scratch, 'headless-agent-ws');
+    fs.mkdirSync(cliWs, { recursive: true });
+    fs.writeFileSync(path.join(cliWs, 'calc.js'), 'module.exports = (a, b) => a - b;\n', 'utf-8');
+    fs.writeFileSync(
+      path.join(cliWs, 'package.json'),
+      JSON.stringify({ name: 'headless-demo', scripts: { test: 'node -e "const add = require(\'./calc.js\'); if (add(2,3)!==5) process.exit(1); console.log(\'OK\')"' } }),
+      'utf-8'
+    );
+    const schemaFile = path.join(cliWs, 'result.schema.json');
+    fs.writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        type: 'object',
+        required: ['fixed', 'files'],
+        properties: {
+          fixed: { type: 'boolean' },
+          files: { type: 'array', items: { type: 'string' } }
+        },
+        additionalProperties: false
+      }),
+      'utf-8'
+    );
+    const outMsgFile = path.join(cliWs, 'final.json');
+
+    let turn = 0;
+    const mockServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        turn++;
+        let message;
+        if (turn === 1) {
+          message = {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              { id: 'c1', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'calc.js' }) } },
+              {
+                id: 'c2',
+                type: 'function',
+                function: {
+                  name: 'apply_patch',
+                  arguments: JSON.stringify({
+                    patch: '*** Begin Patch\n*** Update File: calc.js\n@@\n-module.exports = (a, b) => a - b;\n+module.exports = (a, b) => a + b;\n*** End Patch'
+                  })
+                }
+              }
+            ]
+          };
+        } else if (turn === 2) {
+          message = {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              { id: 'c3', type: 'function', function: { name: 'verify_project', arguments: JSON.stringify({ action: 'verify', checks: ['test'] }) } }
+            ]
+          };
+        } else if (turn === 3) {
+          // Deliberately emit invalid schema JSON to verify automatic 1-turn self-repair!
+          message = { role: 'assistant', content: JSON.stringify({ fixed: 'yes_wrong_type' }) };
+        } else {
+          message = { role: 'assistant', content: JSON.stringify({ fixed: true, files: ['calc.js'] }) };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message }] }));
+      });
+    });
+
+    await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+    try {
+      const port = mockServer.address().port;
+      const cliBin = path.join(root, 'bin', 'petpilot-cli.cjs');
+      const { stdout: ndjsonOut } = await execFileAsync(
+        process.execPath,
+        [
+          cliBin,
+          'agent',
+          '修复 calc.js 加法 Bug 并跑通测试',
+          '--cwd',
+          cliWs,
+          '--base-url',
+          `http://127.0.0.1:${port}/v1`,
+          '--model',
+          'mock-codex',
+          '--sandbox',
+          'workspace-write',
+          '--jsonl',
+          '--output-schema',
+          schemaFile,
+          '-o',
+          outMsgFile
+        ],
+        { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf-8', timeout: 30_000 }
+      );
+
+      const events = ndjsonOut.trim().split('\n').map((l) => JSON.parse(l));
+      assert.ok(events.some((e) => e.type === 'session.started'));
+      assert.ok(events.some((e) => e.type === 'patch.applied' && e.payload.ok === true));
+      assert.ok(events.some((e) => e.type === 'verify.result' && e.payload.ok === true));
+      const schemaEvts = events.filter((e) => e.type === 'schema.validated');
+      assert.equal(schemaEvts.length, 2, 'Should fail first then self-repair to valid JSON');
+      assert.equal(schemaEvts[0].payload.valid, false);
+      assert.equal(schemaEvts[1].payload.valid, true);
+      assert.ok(events.some((e) => e.type === 'turn.completed' && e.payload.ok === true));
+
+      assert.ok(fs.readFileSync(path.join(cliWs, 'calc.js'), 'utf-8').includes('a + b'));
+      const savedFinal = JSON.parse(fs.readFileSync(outMsgFile, 'utf-8'));
+      assert.deepEqual(savedFinal, { fixed: true, files: ['calc.js'] });
+
+      // Direct schema validator sanity check
+      assert.ok(validateJsonAgainstSchema({ fixed: 123 }, { type: 'object', required: ['fixed'], properties: { fixed: { type: 'boolean' } } }).length > 0);
+    } finally {
+      mockServer.close();
+    }
+    console.log('PASS 55. Headless AI Agent CLI runs full tool loop, streams NDJSON events, applies patches, verifies tests, and self-repairs --output-schema');
   }
 }
 
