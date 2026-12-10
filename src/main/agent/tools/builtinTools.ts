@@ -868,6 +868,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           label: { type: 'string', description: '可选：便于识别的简短标签' },
           waitPort: { type: 'number', description: '可选：启动后等待该本地 TCP 端口就绪（如 3000 / 5173）' },
           waitTimeoutMs: { type: 'number', description: '可选：端口等待超时毫秒数（默认 8000）' },
+          usePty: { type: 'boolean', description: '可选：是否启用伪终端（PTY）模式运行交互式/TTY 命令并自动清洗 ANSI 控制符' },
           id: { type: 'string', description: 'action=logs/send_input/stop 时的后台进程 ID' },
           input: { type: 'string', description: 'action=send_input 时发送给进程 stdin 的文本' },
           tailLines: { type: 'number', description: 'action=logs 时读取尾部行数（默认 80）' }
@@ -2028,7 +2029,8 @@ export async function executeBuiltinTool(
           cwd: ctx.currentCwd || ctx.workspaceDir,
           label: typeof args.label === 'string' ? args.label : undefined,
           waitPort: typeof args.waitPort === 'number' ? args.waitPort : undefined,
-          waitTimeoutMs: typeof args.waitTimeoutMs === 'number' ? args.waitTimeoutMs : undefined
+          waitTimeoutMs: typeof args.waitTimeoutMs === 'number' ? args.waitTimeoutMs : undefined,
+          usePty: Boolean(args.usePty)
         });
         return { outcome: res.ok ? 'ok' : 'blocked', text: res.message, data: res.info };
       }

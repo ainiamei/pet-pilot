@@ -60,7 +60,7 @@ buildSync({
       "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';",
       "export { discoverProjectInstructions, buildWorkspaceRepoMap, buildCodexProjectPromptBlock } from './src/main/agent/projectContext';",
       "export { executeVerifyProject, runStaticDiffAudit, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
-      "export { BackgroundProcessManager } from './src/main/drivers/backgroundProcessManager';",
+      "export { BackgroundProcessManager, stripAnsiSequences } from './src/main/drivers/backgroundProcessManager';",
       "export { executeGitOpsTool, detectDestructiveGitCommand } from './src/main/agent/tools/gitOpsTool';",
       "export { queryCodeSymbols } from './src/main/agent/codeSymbols';",
       "export { evaluateExecPolicy, saveExecPolicyRule, loadExecPolicyRules, deleteExecPolicyRule, splitShellSegments, suggestCommandPrefix } from './src/main/agent/execPolicy';",
@@ -70,7 +70,8 @@ buildSync({
       "export { SPECIALIST_TOOLSETS } from './src/main/agent/subAgentSwarm';",
       "export { collectWorktreeArtifact, applyWorktreePatch, discardWorktreeDelivery } from './src/main/agent/worktreeDelivery';",
       "export { getWorkspaceGitChanges, getFileGitDiff, revertWorkspaceFile, stageWorkspaceFile, formatReviewCommentForAgent } from './src/main/agent/gitDiffWorkbench';",
-      "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';"
+      "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
+      "export { forkAgentSession, computeSessionContextHealth } from './src/main/store/sessionForkAndHealth';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -195,6 +196,7 @@ const {
   runStaticDiffAudit,
   extractErrorDiagnostics,
   BackgroundProcessManager,
+  stripAnsiSequences,
   executeGitOpsTool,
   detectDestructiveGitCommand,
   queryCodeSymbols,
@@ -223,7 +225,9 @@ const {
   stageWorkspaceFile,
   formatReviewCommentForAgent,
   runHeadlessCodexAgent,
-  validateJsonAgainstSchema
+  validateJsonAgainstSchema,
+  forkAgentSession,
+  computeSessionContextHealth
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2839,6 +2843,81 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
       mockServer.close();
     }
     console.log('PASS 55. Headless AI Agent CLI runs full tool loop, streams NDJSON events, applies patches, verifies tests, and self-repairs --output-schema');
+  }
+
+  // 56. Codex Round 2 P2-6: PTY Pseudo-Terminal + Session Fork + Context Health Meter
+  {
+    assert.equal(stripAnsiSequences('\x1b[32mPASS\x1b[0m \x1b[1mOK\x1b[0m\r\n'), 'PASS OK\n');
+
+    if (process.platform === 'darwin' && fs.existsSync('/usr/bin/script')) {
+      const ptyMgr = new BackgroundProcessManager();
+      try {
+        const started = await ptyMgr.start({
+          command: `ELECTRON_RUN_AS_NODE=1 "${process.execPath}" -e "console.log('IS_TTY=' + Boolean(process.stdout.isTTY)); console.log('\\x1b[32mPTY_CLEAN_OK\\x1b[0m')"`,
+          cwd: scratch,
+          label: 'pty-check',
+          usePty: true
+        });
+        assert.equal(started.ok, true);
+        assert.equal(started.info.pty, true);
+        await new Promise((r) => setTimeout(r, 600));
+        const logs = ptyMgr.getLogs(started.info.id, 40).logs;
+        assert.ok(logs.includes('IS_TTY=true'), `Expected real PTY stdout.isTTY=true, got: ${logs}`);
+        assert.ok(logs.includes('PTY_CLEAN_OK') && !logs.includes('\x1b['), 'ANSI escape codes must be stripped cleanly');
+      } finally {
+        ptyMgr.stopAll();
+      }
+    }
+
+    // Session Fork slices history cleanly without mutating source
+    const sourceSess = {
+      id: 'sess_origin',
+      title: '重构支付引擎',
+      workspaceDir: scratch,
+      currentCwd: scratch,
+      createdAt: Date.now() - 10_000,
+      updatedAt: Date.now(),
+      messages: [
+        { id: 'm1', role: 'user', content: '先看代码', createdAt: 1 },
+        { id: 'm2', role: 'assistant', content: '已分析架构', runStatus: 'answered', createdAt: 2 },
+        { id: 'm3', role: 'user', content: '改方案 A', createdAt: 3 },
+        { id: 'm4', role: 'assistant', content: '方案 A 实施中', runStatus: 'running', createdAt: 4 }
+      ],
+      screenActions: [],
+      terminalLogs: [],
+      fileDiffs: []
+    };
+
+    const forkedAtM2 = forkAgentSession(sourceSess, { upToMessageId: 'm2', checkpointId: 'cp_fork_1' });
+    assert.notEqual(forkedAtM2.id, sourceSess.id);
+    assert.equal(forkedAtM2.messages.length, 2);
+    assert.equal(forkedAtM2.forkedFrom?.sessionId, 'sess_origin');
+    assert.equal(forkedAtM2.forkedFrom?.messageId, 'm2');
+    assert.equal(forkedAtM2.forkedFrom?.checkpointId, 'cp_fork_1');
+    assert.equal(sourceSess.messages.length, 4, 'Forking must never mutate original session');
+
+    const forkedFull = forkAgentSession(sourceSess);
+    assert.equal(forkedFull.messages[3].runStatus, 'stopped', 'Running messages must be settled to stopped in fork');
+
+    // Context Health Meter reports healthy vs critical & compaction trigger
+    const healthy = computeSessionContextHealth(sourceSess, { isLocalModel: true });
+    assert.equal(healthy.level, 'healthy');
+    assert.equal(healthy.shouldCompact, false);
+
+    const heavySess = {
+      ...sourceSess,
+      messages: Array.from({ length: 6 }, (_, i) => ({
+        id: `h${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: '这是一段很长的代码分析上下文内容用于测试本地模型上下文健康水位计算。'.repeat(180),
+        createdAt: i
+      }))
+    };
+    const critical = computeSessionContextHealth(heavySess, { isLocalModel: true, maxContextTokens: 8192 });
+    assert.equal(critical.level, 'critical');
+    assert.equal(critical.shouldCompact, true);
+    assert.ok(critical.usagePercent >= 82);
+    console.log('PASS 56. PTY pseudo-terminal, Session Fork (with Git checkpoint linkage), and Context Health Meter work end-to-end');
   }
 }
 

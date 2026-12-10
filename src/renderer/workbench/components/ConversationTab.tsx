@@ -150,7 +150,7 @@ function ElapsedTime({ startedAt }: { startedAt: number }) {
 
 function ReplyActions({ message, session, model }: { message: ChatMessage; session: AgentSession; model: WorkbenchState }) {
   const menu = useRef<HTMLDetailsElement>(null);
-  const { desktopAvailable, exportReply, flashBanner } = model;
+  const { desktopAvailable, exportReply, flashBanner, useSession } = model;
   const closeMenu = () => {
     if (!menu.current) return;
     menu.current.open = false;
@@ -186,6 +186,20 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
             if (await window.pilotAPI.forgetHarnessExperience(session.id, message.id)) flashBanner('已撤销本轮长期核验经验');
           } catch (error) { flashBanner((error as Error).message); }
         }}>撤销本轮核验经验</button>}
+        <button type="button" className="link-btn" onClick={async () => {
+          closeMenu();
+          try {
+            const forked = await window.pilotAPI.forkSession?.({
+              sessionId: session.id,
+              upToMessageId: message.id,
+              saveGitCheckpoint: true
+            });
+            if (forked) {
+              useSession(forked);
+              flashBanner(`🌿 已从本轮分叉出新会话「${forked.title}」${forked.forkedFrom?.checkpointId ? '（已自动保存 Git 检查点）' : ''}`);
+            }
+          } catch (error) { flashBanner((error as Error).message); }
+        }}>🌿 从此处分叉会话</button>
         {([['docx', 'Word'], ['pdf', 'PDF'], ['csv', 'CSV'], ['pptx', 'PPT']] as const).map(([format, label]) => (
           <button key={format} type="button" className="link-btn" onClick={() => {
             closeMenu();
@@ -897,6 +911,38 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   {currentSession.tokenStats.totalTokens.toLocaleString()} Token
                 </span>
               )}
+              {(() => {
+                const boundary = currentSession.compactedThroughMessageId
+                  ? currentSession.messages.findIndex((m) => m.id === currentSession.compactedThroughMessageId)
+                  : -1;
+                const activeMsgs = boundary >= 0 ? currentSession.messages.slice(boundary + 1) : currentSession.messages;
+                const estChars = (currentSession.rollingSummary?.length || 0) +
+                  activeMsgs.reduce((sum, m) => sum + (m.content?.length || 0) + (m.toolCalls?.reduce((s, t) => s + Math.min(2000, t.result?.length || 0), 0) || 0), 0);
+                const estTok = Math.round(estChars / 2.6);
+                const maxTok = latestTurn?.bundledInference ? 8192 : 64000;
+                const pct = Math.min(100, Math.round((estTok / maxTok) * 100));
+                const barColor = pct >= 82 ? '#ef4444' : pct >= 60 ? '#f59e0b' : '#22c55e';
+                return (
+                  <span
+                    title={`当前活跃上下文约 ${estTok.toLocaleString()} / ${maxTok.toLocaleString()} Token (${pct}%)`}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  >
+                    <span>上下文 {pct}%</span>
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        width: 44,
+                        height: 6,
+                        borderRadius: 999,
+                        background: 'var(--border-subtle, rgba(128,128,128,0.22))',
+                        overflow: 'hidden'
+                      }}
+                    >
+                      <span style={{ display: 'block', width: `${pct}%`, height: '100%', background: barColor }} />
+                    </span>
+                  </span>
+                );
+              })()}
             </div>
             <button
               type="button"

@@ -5,6 +5,8 @@ import * as path from 'path';
 import { AgentSession, AppSettings, MemoryItem, ScheduledAutomation, TodoItem } from '../../shared/types';
 import { containsMemorySecret } from '../memory/memoryEngine';
 import { DebouncedJsonWriter, readJsonWithBackupRecovery, writeJsonAtomicSync } from './atomicPersistence';
+import { forkAgentSession } from './sessionForkAndHealth';
+import { executeGitOpsTool } from '../agent/tools/gitOpsTool';
 
 const KEYCHAIN_PREFIX = '__KEYCHAIN_ENC__:';
 
@@ -448,6 +450,39 @@ export class AppStore {
     }
     this.saveSessions(false, true);
     return session;
+  }
+
+  forkSession(
+    sourceSessionId: string,
+    opts?: { upToMessageId?: string; title?: string; saveGitCheckpoint?: boolean }
+  ): AgentSession | null {
+    const source = this.getSession(sourceSessionId);
+    if (!source) return null;
+    let checkpointId: string | undefined;
+    if (opts?.saveGitCheckpoint !== false && source.workspaceDir) {
+      try {
+        const cp = executeGitOpsTool(
+          { action: 'checkpoint_save', label: `fork-${source.id.slice(-6)}` },
+          source.currentCwd || source.workspaceDir
+        );
+        const m = cp.text.match(/`([^`]+)`/);
+        if (cp.ok && m?.[1]) checkpointId = m[1];
+      } catch {
+        // best-effort checkpoint
+      }
+    }
+    const forked = forkAgentSession(source, {
+      upToMessageId: opts?.upToMessageId,
+      title: opts?.title,
+      checkpointId
+    });
+    this.sessions.unshift(forked);
+    if (this.sessions.length > 40) {
+      let historySlots = 40;
+      this.sessions = this.sessions.filter((entry) => this.keepSession?.(entry.id) || historySlots-- > 0);
+    }
+    this.saveSessions(false, true);
+    return forked;
   }
 
   upsertSession(session: AgentSession, durable = false): void {

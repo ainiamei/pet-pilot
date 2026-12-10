@@ -2008,6 +2008,18 @@ function registerIPC(): void {
     return stageWorkspaceFile(data.cwd || store.getSettings().workspaceDir, data.file, Boolean(data.unstage));
   });
 
+  ipcMain.handle('pilot:fork-session', (_e, data: { sessionId: string; upToMessageId?: string; title?: string; saveGitCheckpoint?: boolean }) => {
+    const forked = store.forkSession(data.sessionId, {
+      upToMessageId: data.upToMessageId,
+      title: data.title,
+      saveGitCheckpoint: data.saveGitCheckpoint
+    });
+    if (forked) {
+      broadcastToAll('pilot:session-updated', forked);
+    }
+    return forked;
+  });
+
   ipcMain.handle('pilot:revert-snapshot', (_e, data: { sessionId: string; diffId: string }) => {
     const res = store.revertFileSnapshot(data.sessionId, data.diffId);
     if (res.session) {

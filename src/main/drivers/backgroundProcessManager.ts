@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import * as fs from 'node:fs';
 import * as net from 'node:net';
 import { smartHeadTailTruncate } from '../agent/tools/toolResilience';
 
@@ -14,6 +15,57 @@ export interface ManagedProcessInfo {
   exitedAt?: number;
   port?: number;
   portReady?: boolean;
+  pty?: boolean;
+}
+
+export function stripAnsiSequences(text: string): string {
+  return text
+    .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g, '')
+    .replace(/\r/g, '');
+}
+
+const PYTHON_PTY_BRIDGE = [
+  'import os, pty, select, signal, subprocess, sys',
+  'cmd = sys.argv[1]',
+  'shell = sys.argv[2]',
+  'master, slave = pty.openpty()',
+  'proc = subprocess.Popen([shell, "-lc", cmd], stdin=slave, stdout=slave, stderr=slave, start_new_session=True, close_fds=True)',
+  'os.close(slave)',
+  'def fwd(sig, _f):',
+  '    try: os.killpg(proc.pid, sig)',
+  '    except Exception: pass',
+  'signal.signal(signal.SIGTERM, fwd)',
+  'signal.signal(signal.SIGINT, fwd)',
+  'in_fd = sys.stdin.fileno()',
+  'stdin_open = True',
+  'while True:',
+  '    rlist = [master] + ([in_fd] if stdin_open else [])',
+  '    try: ready, _, _ = select.select(rlist, [], [], 0.1)',
+  '    except Exception: break',
+  '    if master in ready:',
+  '        try:',
+  '            data = os.read(master, 4096)',
+  '            if not data: break',
+  '            os.write(1, data)',
+  '        except OSError: break',
+  '    if stdin_open and in_fd in ready:',
+  '        try:',
+  '            inp = os.read(in_fd, 4096)',
+  '            if not inp: stdin_open = False',
+  '            else: os.write(master, inp)',
+  '        except OSError: stdin_open = False',
+  '    if proc.poll() is not None and not ready: break',
+  'try: os.close(master)',
+  'except Exception: pass',
+  'sys.exit(proc.wait())'
+].join('\n');
+
+function resolvePython3Binary(): string | null {
+  for (const cand of ['/usr/bin/python3', '/opt/homebrew/bin/python3', '/usr/local/bin/python3']) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return null;
 }
 
 interface ManagedProcessEntry {
@@ -46,7 +98,8 @@ export class BackgroundProcessManager {
   private maxLogLines = 350;
 
   private appendLog(entry: ManagedProcessEntry, chunk: string): void {
-    const lines = chunk.replace(/\r\n/g, '\n').split('\n');
+    const cleaned = stripAnsiSequences(chunk).replace(/\r\n/g, '\n');
+    const lines = cleaned.split('\n');
     for (const l of lines) {
       if (!l) continue;
       entry.logs.push(l.slice(0, 500));
@@ -62,6 +115,7 @@ export class BackgroundProcessManager {
     label?: string;
     waitPort?: number;
     waitTimeoutMs?: number;
+    usePty?: boolean;
   }): Promise<{ ok: boolean; info: ManagedProcessInfo; initialLogs: string; message: string }> {
     const cmd = (opts.command || '').trim();
     if (!cmd) {
@@ -78,17 +132,28 @@ export class BackgroundProcessManager {
 
     const id = `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
     const isWin = process.platform === 'win32';
+    const pyBin = !isWin && opts.usePty ? resolvePython3Binary() : null;
+    const ptyActive = Boolean(pyBin);
+    const posixShell = fs.existsSync('/bin/zsh') ? '/bin/zsh' : '/bin/sh';
+
     const child = isWin
       ? spawn('powershell.exe', ['-NoProfile', '-Command', cmd], {
           cwd: opts.cwd,
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe']
         })
-      : spawn('/bin/zsh', ['-lc', cmd], {
-          cwd: opts.cwd,
-          detached: true,
-          stdio: ['pipe', 'pipe', 'pipe']
-        });
+      : ptyActive && pyBin
+        ? spawn(pyBin, ['-u', '-c', PYTHON_PTY_BRIDGE, cmd, posixShell], {
+            cwd: opts.cwd,
+            detached: true,
+            env: { ...process.env, TERM: 'xterm-256color' },
+            stdio: ['pipe', 'pipe', 'pipe']
+          })
+        : spawn(posixShell, ['-lc', cmd], {
+            cwd: opts.cwd,
+            detached: true,
+            stdio: ['pipe', 'pipe', 'pipe']
+          });
 
     const info: ManagedProcessInfo = {
       id,
@@ -99,7 +164,8 @@ export class BackgroundProcessManager {
       running: true,
       exitCode: null,
       startedAt: Date.now(),
-      port: opts.waitPort
+      port: opts.waitPort,
+      pty: ptyActive
     };
 
     const entry: ManagedProcessEntry = { info, child, logs: [] };

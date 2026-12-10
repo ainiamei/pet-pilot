@@ -393,6 +393,12 @@ export interface AgentSession {
   rollingSummary?: string;
   compactedThroughMessageId?: string;
   tokenStats?: SessionTokenStats;
+  forkedFrom?: {
+    sessionId: string;
+    messageId?: string;
+    checkpointId?: string;
+    forkedAt: number;
+  };
   createdAt: number;
   updatedAt: number;
   messages: ChatMessage[];

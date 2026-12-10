@@ -275,6 +275,8 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:git-diff-revert', data),
   stageWorkspaceFile: (data: { cwd?: string; file: string; unstage?: boolean }) =>
     ipcRenderer.invoke('pilot:git-diff-stage', data),
+  forkSession: (data: { sessionId: string; upToMessageId?: string; title?: string; saveGitCheckpoint?: boolean }) =>
+    ipcRenderer.invoke('pilot:fork-session', data),
 
   // Pet window interactions
   setPetHitTestable: (interactive: boolean) =>
