@@ -1,5 +1,6 @@
 import { BrowserWindow } from 'electron';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -62,6 +63,7 @@ import {
   type DocumentTemplateArgs
 } from '../../office/documentTemplateEngine';
 import { extractPdfTextUniversal } from '../../office/pdfExtractor';
+import { normalizeCommonToolArgs, smartHeadTailTruncate } from './toolResilience';
 import { parseNaturalAutomationRule } from '../../connectors/automationStudio';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -1329,13 +1331,15 @@ function getEvadeWindows(ctx: ToolExecutionContext): Array<BrowserWindow | null 
 
 export async function executeBuiltinTool(
   name: string,
-  args: Record<string, unknown>,
+  rawArgs: Record<string, unknown>,
   ctx: ToolExecutionContext
 ): Promise<ToolExecutionOutput> {
+  const args = normalizeCommonToolArgs(name, rawArgs);
   const resolvePath = (p?: unknown): string => {
     const raw = String(p || '').trim();
     if (!raw) return ctx.currentCwd;
-    return path.isAbsolute(raw) ? raw : path.resolve(ctx.currentCwd, raw);
+    const expanded = raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
+    return path.isAbsolute(expanded) ? expanded : path.resolve(ctx.currentCwd, expanded);
   };
 
   switch (name) {
@@ -1579,7 +1583,10 @@ export async function executeBuiltinTool(
         sandboxed: res.sandboxed
       });
       return {
-        text: `[cwd: ${res.newCwd} | exit: ${res.exitCode}${res.sandboxed ? ' | 🛡️内核写隔离沙箱' : ''}]\n${res.output}`
+        text: smartHeadTailTruncate(
+          `[cwd: ${res.newCwd} | exit: ${res.exitCode}${res.sandboxed ? ' | 🛡️内核写隔离沙箱' : ''}]\n${res.output}`,
+          10_500
+        )
       };
     }
 
@@ -1713,7 +1720,7 @@ export async function executeBuiltinTool(
       }
       const sliced = lines.slice(0, maxLines).join('\n');
       const suffix = lines.length > maxLines ? `\n... (其余 ${lines.length - maxLines} 行已省略)` : '';
-      const text = sliced.slice(0, 9000) + suffix;
+      const text = smartHeadTailTruncate(sliced, 9000) + suffix;
       return { text, data: { filePath, text } };
     }
 

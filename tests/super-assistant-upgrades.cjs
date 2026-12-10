@@ -55,7 +55,8 @@ buildSync({
       "export { inspectTemplatePlaceholders, fillDocumentTemplate, extractStructuredTableFromDocs, executeDocumentTemplateTool } from './src/main/office/documentTemplateEngine';",
       "export { parseNaturalAutomationRule } from './src/main/connectors/automationStudio';",
       "export { unwrapSearchRedirectUrl, parseDuckDuckGoResults, extractMainReadableMarkdown, fastReadWebUrl, fastReadWebUrls } from './src/main/agent/tools/webSearchTool';",
-      "export { extractPdfTextUniversal } from './src/main/office/pdfExtractor';"
+      "export { extractPdfTextUniversal } from './src/main/office/pdfExtractor';",
+      "export { normalizeCommonToolArgs, smartHeadTailTruncate } from './src/main/agent/tools/toolResilience';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -168,7 +169,9 @@ const {
   extractMainReadableMarkdown,
   fastReadWebUrl,
   fastReadWebUrls,
-  extractPdfTextUniversal
+  extractPdfTextUniversal,
+  normalizeCommonToolArgs,
+  smartHeadTailTruncate
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2073,6 +2076,39 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(fs.existsSync(path.join(pipeDir, '文档与表格')), false, 'Empty category subfolder should be cleaned up on rollback');
     assert.equal(fs.existsSync(path.join(pipeDir, '图片与截图')), false, 'Empty category subfolder should be cleaned up on rollback');
     console.log('PASS 43. Unified Undo Ledger captures universal_file_pipeline batch moves and restores files + cleans empty subdirs cleanly');
+  }
+
+  // 44. Existing Upgrade P1-5: Tool Arg Self-Healing Normalization & Smart Head+Tail Output Truncation
+  {
+    const fakeHome = '/Users/tester';
+    const healedRead = normalizeCommonToolArgs('read_file', { file_path: '~/Desktop/spec.md', maxLines: '120' }, fakeHome);
+    assert.equal(healedRead.path, '/Users/tester/Desktop/spec.md');
+    assert.equal(healedRead.maxLines, 120);
+
+    const healedIm = normalizeCommonToolArgs('im_messenger', { action: 'send_text', target: '老王', message: '合同已发' }, fakeHome);
+    assert.equal(healedIm.recipient, '老王');
+    assert.equal(healedIm.text, '合同已发');
+
+    const healedPipe = normalizeCommonToolArgs('universal_file_pipeline', { action: 'batch_organize_folder', folder: '~/Downloads', dryRun: 'true' }, fakeHome);
+    assert.equal(healedPipe.dir, '/Users/tester/Downloads');
+    assert.equal(healedPipe.dryRun, true);
+
+    const healedWeb = normalizeCommonToolArgs('web_search_and_read', { action: 'search', q: '杭州天气', link: 'https://a.test' }, fakeHome);
+    assert.equal(healedWeb.query, '杭州天气');
+    assert.equal(healedWeb.url, 'https://a.test');
+
+    // Never override an already-present canonical argument
+    const keepCanonical = normalizeCommonToolArgs('read_file', { path: '/exact/a.txt', file_path: '/wrong/b.txt' }, fakeHome);
+    assert.equal(keepCanonical.path, '/exact/a.txt');
+
+    // Smart Head+Tail Truncation preserves BOTH top header AND bottom stack trace
+    const hugeLog = `HEADER_BUILD_START\n${'info: compiling module line\n'.repeat(800)}FATAL_ERROR_AT_TAIL: Cannot find module foo.ts`;
+    const folded = smartHeadTailTruncate(hugeLog, 2000);
+    assert.ok(folded.length <= 2150);
+    assert.ok(folded.includes('HEADER_BUILD_START'), 'Must keep head context');
+    assert.ok(folded.includes('FATAL_ERROR_AT_TAIL: Cannot find module foo.ts'), 'Must preserve critical tail error');
+    assert.match(folded, /智能头尾折叠/);
+    console.log('PASS 44. Tool resilience heals aliased/tilde/stringified args safely and preserves head+tail context on huge outputs');
   }
 }
 
