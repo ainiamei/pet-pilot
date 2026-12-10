@@ -64,6 +64,7 @@ import {
 } from '../../office/documentTemplateEngine';
 import { extractPdfTextUniversal } from '../../office/pdfExtractor';
 import { normalizeCommonToolArgs, smartHeadTailTruncate } from './toolResilience';
+import { advancedGrepSearch, applyCodexPatch } from './codexPatchEngine';
 import { parseNaturalAutomationRule } from '../../connectors/automationStudio';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -718,12 +719,17 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'grep_search',
-      description: '在目录下所有文本/代码文件中快速搜索包含指定字符串的行号与内容片段。',
+      description:
+        '【Codex 级代码检索（优先 ripgrep）】在目录下高速搜索代码与文本，支持正则、Glob 文件过滤（如 *.ts）、大小写敏感和上下文行（contextLines），返回精确行号。',
       parameters: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: '要搜索的文本内容' },
-          dir: { type: 'string', description: '搜索目录，留空为当前工作目录' }
+          query: { type: 'string', description: '要搜索的文本或正则表达式' },
+          dir: { type: 'string', description: '搜索目录，留空为当前工作目录' },
+          isRegex: { type: 'boolean', description: '是否将 query 按正则表达式匹配（默认 false 字面匹配）' },
+          include: { type: 'string', description: '可选 Glob 文件过滤，如 "*.ts" 或 "src/**/*.tsx"' },
+          caseSensitive: { type: 'boolean', description: '是否区分大小写（默认 false）' },
+          contextLines: { type: 'number', description: '可选：每处匹配前后附带的上下文行数（0~5）' }
         },
         required: ['query']
       }
@@ -733,12 +739,16 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: '读取本地文件内容。CSV/TSV 的数值聚合用 table_aggregate。',
+      description:
+        '读取本地文件或 PDF（自动走 PDFKit+Vision OCR）。大文件支持传 startLine / endLine 精准行号切片阅读并附带行号前缀；CSV/TSV 数值聚合请用 table_aggregate。',
       parameters: {
         type: 'object',
         properties: {
           path: { type: 'string' },
-          maxLines: { type: 'number' }
+          startLine: { type: 'number', description: '可选：起始行号（1-based，含）' },
+          endLine: { type: 'number', description: '可选：结束行号（1-based，含）' },
+          maxLines: { type: 'number', description: '可选：最多返回行数（默认 220，最大 600）' },
+          lineNumbers: { type: 'boolean', description: '可选：是否在每行前附带行号（指定 startLine/endLine 时默认开启）' }
         },
         required: ['path']
       }
@@ -781,7 +791,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'edit_file',
-      description: '精确替换已有文件中的指定文本片段。',
+      description: '精确替换已有文件中的指定文本片段。跨多文件重构或同时增删改多个片段请优先使用 apply_patch。',
       parameters: {
         type: 'object',
         properties: {
@@ -790,6 +800,25 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           replacement: { type: 'string' }
         },
         required: ['path', 'target', 'replacement']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'apply_patch',
+      description:
+        '【Codex 级原子多文件补丁引擎】一次原子调用完成多文件新增、修改、删除与重命名（兼容 *** Begin Patch 与标准 Unified Diff）。先在内存中全量预检（支持行偏移容错），任一 hunk 不匹配则整批不落盘，并自动写入统一事务回滚台。',
+      parameters: {
+        type: 'object',
+        properties: {
+          patch: {
+            type: 'string',
+            description: '完整补丁内容（*** Begin Patch ... *** End Patch 或标准 --- a/... +++ b/... Unified Diff）'
+          },
+          dryRun: { type: 'boolean', description: '可选：仅预检补丁是否完全匹配，不实际落盘' }
+        },
+        required: ['patch']
       }
     }
   },
@@ -1654,11 +1683,22 @@ export async function executeBuiltinTool(
     case 'grep_search': {
       const dir = resolvePath(args.dir);
       const query = String(args.query || '');
-      const hits = ctx.workspaceTools.grepText(dir, query, 60);
+      const searchRes = await advancedGrepSearch({
+        dir,
+        query,
+        isRegex: Boolean(args.isRegex),
+        include: typeof args.include === 'string' ? args.include : undefined,
+        caseSensitive: Boolean(args.caseSensitive),
+        contextLines: typeof args.contextLines === 'number' ? args.contextLines : 0,
+        maxResults: 60
+      });
       return {
-        text: hits.length
-          ? `找到 ${hits.length} 处内容匹配：\n${hits.join('\n')}`
-          : `未找到包含「${query}」的文本行。`
+        text: searchRes.hits.length
+          ? smartHeadTailTruncate(
+              `找到 ${searchRes.totalMatches} 处匹配（引擎: ${searchRes.engine}${searchRes.totalMatches > searchRes.hits.length ? `，展示前 ${searchRes.hits.length} 条` : ''}）：\n${searchRes.hits.join('\n')}`,
+              9500
+            )
+          : `未找到匹配「${query}」的代码或文本行。`
       };
     }
 
@@ -1718,10 +1758,25 @@ export async function executeBuiltinTool(
         }
         throw error;
       }
-      const sliced = lines.slice(0, maxLines).join('\n');
-      const suffix = lines.length > maxLines ? `\n... (其余 ${lines.length - maxLines} 行已省略)` : '';
-      const text = smartHeadTailTruncate(sliced, 9000) + suffix;
-      return { text, data: { filePath, text } };
+      const hasRange = typeof args.startLine === 'number' || typeof args.endLine === 'number';
+      const startIdx = hasRange
+        ? Math.max(0, Math.min(lines.length, Math.floor(Number(args.startLine) || 1) - 1))
+        : 0;
+      const endIdx = hasRange
+        ? Math.max(startIdx, Math.min(lines.length, Math.floor(Number(args.endLine) || startIdx + maxLines)))
+        : Math.min(lines.length, startIdx + maxLines);
+      const showNumbers = Boolean(args.lineNumbers) || hasRange;
+      const windowLines = lines.slice(startIdx, endIdx);
+      const formatted = showNumbers
+        ? windowLines.map((line, i) => `${startIdx + i + 1}: ${line}`).join('\n')
+        : windowLines.join('\n');
+      const header = hasRange
+        ? `[文件: ${path.basename(filePath)} | 共 ${lines.length} 行 | 当前显示 L${startIdx + 1}-L${endIdx}]\n`
+        : '';
+      const remaining = lines.length - endIdx;
+      const suffix = remaining > 0 ? `\n... (后续还有 ${remaining} 行，可传 startLine: ${endIdx + 1} 继续分段阅读)` : '';
+      const text = header + smartHeadTailTruncate(formatted, 9000) + suffix;
+      return { text, data: { filePath, text, totalLines: lines.length, startLine: startIdx + 1, endLine: endIdx } };
     }
 
     case 'table_aggregate': {
@@ -1800,6 +1855,35 @@ export async function executeBuiltinTool(
         afterSnippet: replacement.slice(0, 600)
       });
       return { text: `已更新文件：${filePath}（已生成时光机还原快照）`, data: { filePath } };
+    }
+
+    case 'apply_patch': {
+      const patchText = String(args.patch || '');
+      const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+      let sharedTxId: string | undefined;
+      const res = applyCodexPatch(patchText, {
+        workspaceDir: ctx.currentCwd || ctx.workspaceDir,
+        dryRun: Boolean(args.dryRun),
+        onBeforeFileWrite: (fp) => {
+          const tx = ledger.recordFileBeforeChange(fp, {
+            txId: sharedTxId,
+            label: `原子多文件补丁 (${path.basename(fp)})`
+          });
+          sharedTxId = tx.id;
+        },
+        onFileMove: (fromPath, toPath) => {
+          const tx = ledger.recordFileMove(fromPath, toPath, {
+            txId: sharedTxId,
+            label: `补丁重命名 ${path.basename(fromPath)}`
+          });
+          sharedTxId = tx.id;
+        }
+      });
+      return {
+        outcome: res.ok ? 'ok' : 'blocked',
+        text: res.summary,
+        data: res
+      };
     }
 
     case 'run_app_skill': {

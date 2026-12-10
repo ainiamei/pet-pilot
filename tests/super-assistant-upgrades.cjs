@@ -56,7 +56,8 @@ buildSync({
       "export { parseNaturalAutomationRule } from './src/main/connectors/automationStudio';",
       "export { unwrapSearchRedirectUrl, parseDuckDuckGoResults, extractMainReadableMarkdown, fastReadWebUrl, fastReadWebUrls } from './src/main/agent/tools/webSearchTool';",
       "export { extractPdfTextUniversal } from './src/main/office/pdfExtractor';",
-      "export { normalizeCommonToolArgs, smartHeadTailTruncate } from './src/main/agent/tools/toolResilience';"
+      "export { normalizeCommonToolArgs, smartHeadTailTruncate } from './src/main/agent/tools/toolResilience';",
+      "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -171,7 +172,9 @@ const {
   fastReadWebUrls,
   extractPdfTextUniversal,
   normalizeCommonToolArgs,
-  smartHeadTailTruncate
+  smartHeadTailTruncate,
+  applyCodexPatch,
+  advancedGrepSearch
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2109,6 +2112,93 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.ok(folded.includes('FATAL_ERROR_AT_TAIL: Cannot find module foo.ts'), 'Must preserve critical tail error');
     assert.match(folded, /智能头尾折叠/);
     console.log('PASS 44. Tool resilience heals aliased/tilde/stringified args safely and preserves head+tail context on huge outputs');
+  }
+
+  // 45. Codex P0-1: Atomic multi-file apply_patch (Codex & Unified Diff) + Atomicity Guard + rg-powered advancedGrepSearch
+  {
+    const patchWs = path.join(scratch, 'codex-patch-ws');
+    const patchLedgerDir = path.join(scratch, 'codex-patch-ledger');
+    fs.mkdirSync(path.join(patchWs, 'src'), { recursive: true });
+    fs.mkdirSync(patchLedgerDir, { recursive: true });
+    fs.writeFileSync(path.join(patchWs, 'src', 'math.ts'), 'export function add(a: number, b: number) {\n  return a + b;\n}\n', 'utf-8');
+    fs.writeFileSync(path.join(patchWs, 'src', 'obsolete.ts'), 'export const old = 1;\n', 'utf-8');
+
+    // 1. Atomicity test: hunk 2 fails -> file 1 MUST remain untouched!
+    const badPatch = [
+      '*** Begin Patch',
+      '*** Update File: src/math.ts',
+      '@@',
+      ' export function add(a: number, b: number) {',
+      '-  return a + b;',
+      '+  return a + b + 1;',
+      ' }',
+      '*** Update File: src/math.ts',
+      '@@',
+      '-non_existent_line_xyz',
+      '+replaced',
+      '*** End Patch'
+    ].join('\n');
+    const badRes = applyCodexPatch(badPatch, { workspaceDir: patchWs });
+    assert.equal(badRes.ok, false);
+    assert.ok(fs.readFileSync(path.join(patchWs, 'src', 'math.ts'), 'utf-8').includes('return a + b;\n'), 'Failed patch must NOT mutate disk');
+
+    // 2. Multi-file atomic Codex patch (Update + Add + Delete) hooked into ActionUndoLedger
+    const patchLedger = new ActionUndoLedger(patchLedgerDir);
+    let txId;
+    const goodPatch = [
+      '*** Begin Patch',
+      '*** Update File: src/math.ts',
+      '@@',
+      ' export function add(a: number, b: number) {',
+      '-  return a + b;',
+      '+  return Math.round((a + b) * 100) / 100;',
+      ' }',
+      '*** Add File: src/greet.ts',
+      '+export const greet = (name: string) => `Hello, ${name}`;',
+      '*** Delete File: src/obsolete.ts',
+      '*** End Patch'
+    ].join('\n');
+    const goodRes = applyCodexPatch(goodPatch, {
+      workspaceDir: patchWs,
+      onBeforeFileWrite: (fp) => { txId = patchLedger.recordFileBeforeChange(fp, { txId, label: 'Codex 补丁' }).id; }
+    });
+    assert.equal(goodRes.ok, true);
+    assert.deepEqual(goodRes.updated, ['src/math.ts']);
+    assert.deepEqual(goodRes.added, ['src/greet.ts']);
+    assert.deepEqual(goodRes.deleted, ['src/obsolete.ts']);
+    assert.equal(fs.existsSync(path.join(patchWs, 'src', 'greet.ts')), true);
+    assert.equal(fs.existsSync(path.join(patchWs, 'src', 'obsolete.ts')), false);
+
+    // 3. Standard Unified Diff support
+    const unified = [
+      '--- a/src/greet.ts',
+      '+++ b/src/greet.ts',
+      '@@ -1,1 +1,1 @@',
+      '-export const greet = (name: string) => `Hello, ${name}`;',
+      '+export const greet = (name: string) => `Hi, ${name}!`;'
+    ].join('\n');
+    const uRes = applyCodexPatch(unified, { workspaceDir: patchWs });
+    assert.equal(uRes.ok, true);
+    assert.ok(fs.readFileSync(path.join(patchWs, 'src', 'greet.ts'), 'utf-8').includes('Hi, ${name}!'));
+
+    // 4. advancedGrepSearch with regex + include glob + contextLines
+    fs.writeFileSync(path.join(patchWs, 'notes.md'), 'Math.round ignored by ts glob\n', 'utf-8');
+    const grepRes = await advancedGrepSearch({
+      dir: patchWs,
+      query: 'Math\\.round\\(',
+      isRegex: true,
+      include: '*.ts',
+      contextLines: 1
+    });
+    assert.ok(grepRes.hits.length >= 1);
+    assert.ok(grepRes.hits.join('\n').includes('math.ts') && !grepRes.hits.join('\n').includes('notes.md'));
+
+    // 5. Rollback via ActionUndoLedger restores math.ts & obsolete.ts and removes greet.ts!
+    const rb = patchLedger.rollback(txId);
+    assert.equal(rb.ok, true);
+    assert.ok(fs.readFileSync(path.join(patchWs, 'src', 'math.ts'), 'utf-8').includes('return a + b;\n'));
+    assert.equal(fs.existsSync(path.join(patchWs, 'src', 'obsolete.ts')), true);
+    console.log('PASS 45. Codex apply_patch executes atomic multi-file Codex/Unified patches with Undo Ledger rollback, and advancedGrepSearch supports regex/glob/context');
   }
 }
 

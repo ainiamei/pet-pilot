@@ -176,7 +176,7 @@ function changesExternalState(name: string, args: Record<string, unknown>): bool
       'batch_actions'
     ].includes(String(args.action));
   }
-  return ['run_shell', 'os_script', 'execute_gui_macro', 'run_app_skill', 'replay_recorded_skill', 'write_file', 'edit_file', 'export_office_document', 'generate_image'].includes(name);
+  return ['run_shell', 'os_script', 'execute_gui_macro', 'run_app_skill', 'replay_recorded_skill', 'write_file', 'edit_file', 'apply_patch', 'export_office_document', 'generate_image'].includes(name);
 }
 
 type TaskRequest = {
@@ -1454,7 +1454,7 @@ export class AgentOrchestrator {
           : BUILTIN_TOOL_SPECS;
       const handoffOrigin = !restricted && session.tabHandoffOrigin;
       const dynamicPluginTools = restricted || handoffOrigin ? [] : this.pluginManager.getDynamicToolSpecs();
-      const restrictedTools = new Set(['update_plan', 'set_task_checks', 'read_file', 'find_files', 'write_file', 'edit_file', 'table_aggregate',
+      const restrictedTools = new Set(['update_plan', 'set_task_checks', 'read_file', 'find_files', 'grep_search', 'write_file', 'edit_file', 'apply_patch', 'table_aggregate',
         'office_file', 'export_office_document', 'web_search_and_read', 'generate_image']);
       if (!isolated) {
         restrictedTools.add('browser_control');
