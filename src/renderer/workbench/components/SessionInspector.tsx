@@ -1,4 +1,5 @@
 import { ArtifactSandboxPane, UnifiedDiffBlock } from './InspectorWidgets';
+import { GitDiffReviewerPane } from './GitDiffReviewerPane';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import type { WorkbenchState } from '../useWorkbenchState';
 
@@ -38,6 +39,13 @@ export default function SessionInspector({ model }: { model: WorkbenchState }) {
       >
         ⏪ 时光机 ({currentSession?.fileDiffs.length || 0})
       </button>
+      <button
+        type="button"
+        className={`insp-tab ${inspectorTab === 'git' ? 'active' : ''}`}
+        onClick={() => setInspectorTab('git')}
+      >
+        🔍 变更审查
+      </button>
       <button type="button" className={`insp-tab ${inspectorTab === 'artifacts' ? 'active' : ''}`}
         onClick={() => setInspectorTab('artifacts')}>
         预览
@@ -45,6 +53,8 @@ export default function SessionInspector({ model }: { model: WorkbenchState }) {
     </div>
 
     <div className="insp-body">
+      {inspectorTab === 'git' && <GitDiffReviewerPane model={model} />}
+
       {inspectorTab === 'artifacts' && (
         <ArtifactSandboxPane
           artifact={activeArtifact && activeArtifact.sessionId === currentSessionId ? activeArtifact.item : null}

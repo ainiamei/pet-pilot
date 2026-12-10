@@ -26,6 +26,7 @@ import { getSharedClipboardHistory } from './memory/clipboardHistory';
 import { getSharedBackgroundProcessManager } from './drivers/backgroundProcessManager';
 import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from './agent/execPolicy';
 import { applyWorktreePatch, discardWorktreeDelivery } from './agent/worktreeDelivery';
+import { getFileGitDiff, getWorkspaceGitChanges, revertWorkspaceFile, stageWorkspaceFile } from './agent/gitDiffWorkbench';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { registerBrowserIpc } from './ipc/browserIpc';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
@@ -1989,6 +1990,22 @@ function registerIPC(): void {
       patchPath: data.patchPath,
       worktreePath: data.worktreePath
     });
+  });
+
+  ipcMain.handle('pilot:git-diff-list', (_e, data?: { cwd?: string; scope?: 'all' | 'unstaged' | 'staged' | 'base'; baseRef?: string }) => {
+    return getWorkspaceGitChanges(data?.cwd || store.getSettings().workspaceDir, data?.scope || 'all', data?.baseRef);
+  });
+
+  ipcMain.handle('pilot:git-diff-file', (_e, data: { cwd?: string; file: string; scope?: 'all' | 'unstaged' | 'staged' | 'base'; baseRef?: string }) => {
+    return getFileGitDiff(data.cwd || store.getSettings().workspaceDir, data.file, data.scope || 'all', data.baseRef);
+  });
+
+  ipcMain.handle('pilot:git-diff-revert', (_e, data: { cwd?: string; file: string }) => {
+    return revertWorkspaceFile(data.cwd || store.getSettings().workspaceDir, data.file);
+  });
+
+  ipcMain.handle('pilot:git-diff-stage', (_e, data: { cwd?: string; file: string; unstage?: boolean }) => {
+    return stageWorkspaceFile(data.cwd || store.getSettings().workspaceDir, data.file, Boolean(data.unstage));
   });
 
   ipcMain.handle('pilot:revert-snapshot', (_e, data: { sessionId: string; diffId: string }) => {

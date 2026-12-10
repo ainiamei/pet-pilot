@@ -68,7 +68,8 @@ buildSync({
       "export { buildSeatbeltProfile, StatefulWorkspaceTools } from './src/main/drivers/statefulShell';",
       "export { isPlanModeRequest, isToolAllowedInPlanMode, filterToolsForPlanMode, buildPlanApprovalAction, TurnSteeringQueue, formatSteeringInjection } from './src/main/agent/planAndSteering';",
       "export { SPECIALIST_TOOLSETS } from './src/main/agent/subAgentSwarm';",
-      "export { collectWorktreeArtifact, applyWorktreePatch, discardWorktreeDelivery } from './src/main/agent/worktreeDelivery';"
+      "export { collectWorktreeArtifact, applyWorktreePatch, discardWorktreeDelivery } from './src/main/agent/worktreeDelivery';",
+      "export { getWorkspaceGitChanges, getFileGitDiff, revertWorkspaceFile, stageWorkspaceFile, formatReviewCommentForAgent } from './src/main/agent/gitDiffWorkbench';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -214,7 +215,12 @@ const {
   SPECIALIST_TOOLSETS,
   collectWorktreeArtifact,
   applyWorktreePatch,
-  discardWorktreeDelivery
+  discardWorktreeDelivery,
+  getWorkspaceGitChanges,
+  getFileGitDiff,
+  revertWorkspaceFile,
+  stageWorkspaceFile,
+  formatReviewCommentForAgent
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2655,6 +2661,58 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     await discardWorktreeDelivery(wtBase, { patchPath: artifact.patchPath });
     assert.equal(fs.existsSync(artifact.patchPath), false);
     console.log('PASS 53. coder/reviewer swarm specialists and Worktree patch collection, conflict pre-check, and safe merge loop work end-to-end');
+  }
+
+  // 54. Codex Round 2 P1-4: Workbench Live Git Diff Reviewer (hunks, scope switching, stage/revert, path guard, inline comment rework)
+  {
+    const { execFileSync } = require('node:child_process');
+    const diffRepo = path.join(scratch, 'git-diff-wb');
+    fs.mkdirSync(diffRepo, { recursive: true });
+    execFileSync('git', ['init'], { cwd: diffRepo });
+    execFileSync('git', ['config', 'user.email', 'test@petpilot.local'], { cwd: diffRepo });
+    execFileSync('git', ['config', 'user.name', 'PetPilot Test'], { cwd: diffRepo });
+    fs.writeFileSync(path.join(diffRepo, 'service.ts'), 'export function calc(x: number) {\n  return x * 2;\n}\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: diffRepo });
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: diffRepo });
+
+    fs.writeFileSync(path.join(diffRepo, 'service.ts'), 'export function calc(x: number) {\n  if (!Number.isFinite(x)) return 0;\n  return x * 3;\n}\n', 'utf-8');
+    fs.writeFileSync(path.join(diffRepo, 'untracked.ts'), 'export const fresh = true;\n', 'utf-8');
+
+    const allSnap = getWorkspaceGitChanges(diffRepo, 'all');
+    assert.equal(allSnap.ok, true);
+    assert.equal(allSnap.files.length, 2);
+    assert.ok(allSnap.totalAdditions >= 3);
+
+    const trackedDiff = getFileGitDiff(diffRepo, 'service.ts', 'all');
+    assert.equal(trackedDiff.ok, true);
+    assert.ok(trackedDiff.hunks.length >= 1);
+    assert.ok(trackedDiff.hunks[0].lines.some((l) => l.type === 'add' && l.text.includes('Number.isFinite')));
+
+    const untrackedDiff = getFileGitDiff(diffRepo, 'untracked.ts', 'all');
+    assert.equal(untrackedDiff.ok, true);
+    assert.equal(untrackedDiff.hunks[0].lines[0].type, 'add');
+
+    // Path traversal guard
+    assert.equal(getFileGitDiff(diffRepo, '../escape.txt', 'all').ok, false);
+    assert.equal(revertWorkspaceFile(diffRepo, '../escape.txt').ok, false);
+
+    // Stage -> appears in staged scope; unstage -> disappears from staged scope
+    assert.equal(stageWorkspaceFile(diffRepo, 'service.ts', false).ok, true);
+    assert.equal(getWorkspaceGitChanges(diffRepo, 'staged').files.some((f) => f.path === 'service.ts'), true);
+    assert.equal(stageWorkspaceFile(diffRepo, 'service.ts', true).ok, true);
+    assert.equal(getWorkspaceGitChanges(diffRepo, 'staged').files.length, 0);
+
+    // Revert restores tracked file to HEAD and removes untracked file cleanly
+    assert.equal(revertWorkspaceFile(diffRepo, 'service.ts').ok, true);
+    assert.ok(fs.readFileSync(path.join(diffRepo, 'service.ts'), 'utf-8').includes('return x * 2;'));
+    assert.equal(revertWorkspaceFile(diffRepo, 'untracked.ts').ok, true);
+    assert.equal(fs.existsSync(path.join(diffRepo, 'untracked.ts')), false);
+    assert.equal(getWorkspaceGitChanges(diffRepo, 'all').files.length, 0);
+
+    const reworkPrompt = formatReviewCommentForAgent({ file: 'service.ts', line: 2, note: '请改为四舍五入并补单测' });
+    assert.match(reworkPrompt, /service\.ts:2/);
+    assert.match(reworkPrompt, /apply_patch/);
+    console.log('PASS 54. Workbench Live Git Diff Reviewer parses hunks, switches scopes, guards paths, stages/reverts files, and formats inline rework comments');
   }
 }
 

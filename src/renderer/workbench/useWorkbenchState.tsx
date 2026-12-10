@@ -205,7 +205,7 @@ export function useWorkbenchState() {
   useEffect(() => {
     window.localStorage.setItem('petpilot-sidebar-open', String(sidebarOpen));
   }, [sidebarOpen]);
-  const [inspectorTab, setInspectorTab] = useState<'semantic' | 'terminal' | 'diffs' | 'artifacts'>('semantic');
+  const [inspectorTab, setInspectorTab] = useState<'semantic' | 'terminal' | 'diffs' | 'git' | 'artifacts'>('semantic');
   const [showInspector, setShowInspector] = useState(() => window.innerWidth >= 1280);
 
   const [activeArtifact, setActiveArtifact] = useState<{ sessionId: string; item: PreviewArtifact }>();
