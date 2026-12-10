@@ -12,7 +12,7 @@ export type AgentPhase =
   | 'completed'
   | 'error';
 
-export type ExecutionMode = 'auto' | 'chat' | 'safe_code' | 'computer_use' | 'deep_research' | 'background';
+export type ExecutionMode = 'auto' | 'chat' | 'safe_code' | 'plan' | 'computer_use' | 'deep_research' | 'background';
 
 export interface PlanStep {
   title: string;
@@ -240,13 +240,15 @@ export interface ChatMessage {
   toolCalls?: ToolCallEntry[];
   morningActions?: MorningBriefAction[];
   quickActions?: ChatQuickAction[];
+  steeringNotes?: Array<{ id: string; text: string; createdAt: number; appliedAt?: number }>;
 }
 
 export interface ChatQuickAction {
   id: string;
   label: string;
-  kind: 'contact_disambiguate' | 'prompt' | 'install_canonical' | 'save_workflow' | 'undo_transaction';
+  kind: 'contact_disambiguate' | 'prompt' | 'install_canonical' | 'save_workflow' | 'undo_transaction' | 'approve_plan';
   prompt?: string;
+  targetMode?: ExecutionMode;
   workflowDraft?: CustomSlashWorkflow;
   undoTxId?: string;
   contactChoice?: {

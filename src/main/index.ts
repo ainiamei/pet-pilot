@@ -1956,6 +1956,10 @@ function registerIPC(): void {
     return true;
   });
 
+  ipcMain.handle('pilot:steer-run', (_e, data: { sessionId: string; instruction: string }) => {
+    return orchestrator.steerActiveRun(data.sessionId, data.instruction);
+  });
+
   ipcMain.handle('pilot:execpolicy-list', () => {
     return loadExecPolicyRules(store.getSettings().workspaceDir);
   });

@@ -65,7 +65,8 @@ buildSync({
       "export { queryCodeSymbols } from './src/main/agent/codeSymbols';",
       "export { evaluateExecPolicy, saveExecPolicyRule, loadExecPolicyRules, deleteExecPolicyRule, splitShellSegments, suggestCommandPrefix } from './src/main/agent/execPolicy';",
       "export { evaluateToolSafety } from './src/main/agent/safetyGuard';",
-      "export { buildSeatbeltProfile, StatefulWorkspaceTools } from './src/main/drivers/statefulShell';"
+      "export { buildSeatbeltProfile, StatefulWorkspaceTools } from './src/main/drivers/statefulShell';",
+      "export { isPlanModeRequest, isToolAllowedInPlanMode, filterToolsForPlanMode, buildPlanApprovalAction, TurnSteeringQueue, formatSteeringInjection } from './src/main/agent/planAndSteering';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -201,7 +202,13 @@ const {
   suggestCommandPrefix,
   evaluateToolSafety,
   buildSeatbeltProfile,
-  StatefulWorkspaceTools
+  StatefulWorkspaceTools,
+  isPlanModeRequest,
+  isToolAllowedInPlanMode,
+  filterToolsForPlanMode,
+  buildPlanApprovalAction,
+  TurnSteeringQueue,
+  formatSteeringInjection
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2554,6 +2561,51 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
       assert.equal(fs.existsSync(path.join(policyWs, 'ws_should_pass.txt')), true);
     }
     console.log('PASS 51. 3-tier Seatbelt Sandbox x Approval Policy Matrix + ExecPolicy engine enforces compound deny/allow/prompt rules');
+  }
+
+  // 52. Codex Round 2 P0-2: Mid-Turn Steering Queue + Strict Read-Only Plan Mode
+  {
+    assert.deepEqual(isPlanModeRequest('/plan 重构鉴权模块并补全单测'), { isPlan: true, cleanPrompt: '重构鉴权模块并补全单测' });
+    assert.equal(isPlanModeRequest('直接修改 index.ts', 'plan').isPlan, true);
+    assert.equal(isPlanModeRequest('直接修改 index.ts', 'auto').isPlan, false);
+
+    // Plan mode strictly allows read-only tools and hard-blocks mutating tools & mutating sub-actions
+    assert.equal(isToolAllowedInPlanMode('read_file').allowed, true);
+    assert.equal(isToolAllowedInPlanMode('grep_search').allowed, true);
+    assert.equal(isToolAllowedInPlanMode('code_symbols').allowed, true);
+    assert.equal(isToolAllowedInPlanMode('update_plan').allowed, true);
+    assert.equal(isToolAllowedInPlanMode('git_ops', { action: 'status' }).allowed, true);
+    assert.equal(isToolAllowedInPlanMode('git_ops', { action: 'checkpoint_restore' }).allowed, false);
+    assert.equal(isToolAllowedInPlanMode('verify_project', { action: 'review_diff' }).allowed, true);
+    assert.equal(isToolAllowedInPlanMode('verify_project', { action: 'verify' }).allowed, false);
+    assert.equal(isToolAllowedInPlanMode('apply_patch').allowed, false);
+    assert.equal(isToolAllowedInPlanMode('write_file').allowed, false);
+    assert.equal(isToolAllowedInPlanMode('run_shell').allowed, false);
+
+    const planTools = filterToolsForPlanMode(BUILTIN_TOOL_SPECS);
+    assert.ok(planTools.some((t) => t.function.name === 'read_file'));
+    assert.ok(!planTools.some((t) => ['apply_patch', 'write_file', 'edit_file', 'run_shell', 'background_process'].includes(t.function.name)));
+
+    const approveAct = buildPlanApprovalAction('/plan 重构鉴权模块', '1. 抽离 token 校验\n2. 补单测');
+    assert.equal(approveAct.kind, 'approve_plan');
+    assert.equal(approveAct.targetMode, 'safe_code');
+    assert.match(approveAct.prompt || '', /重构鉴权模块/);
+
+    // Mid-Turn Steering Queue enqueues, preserves order, drains atomically, and formats injection block
+    const q = new TurnSteeringQueue();
+    assert.equal(q.peekCount('sess_1'), 0);
+    q.enqueue('sess_1', '顺便保留旧版 API 兼容别名');
+    q.enqueue('sess_1', '错误提示用中文');
+    assert.equal(q.peekCount('sess_1'), 2);
+    const drained = q.drain('sess_1');
+    assert.equal(drained.length, 2);
+    assert.equal(q.peekCount('sess_1'), 0);
+    assert.ok(drained[0].appliedAt && drained[1].appliedAt);
+    const injected = formatSteeringInjection(drained);
+    assert.match(injected, /Mid-Turn Steering/);
+    assert.match(injected, /1\. 顺便保留旧版 API 兼容别名/);
+    assert.match(injected, /2\. 错误提示用中文/);
+    console.log('PASS 52. Mid-Turn Steering queue and Strict Read-Only Plan Mode enforce tool isolation and 1-click plan approval');
   }
 }
 

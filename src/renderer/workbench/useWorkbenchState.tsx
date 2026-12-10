@@ -703,7 +703,7 @@ export function useWorkbenchState() {
     } finally { setCompacting(false); }
   };
 
-  const handleSend = async (overridePrompt?: string, approvedQueries?: string[]) => {
+  const handleSend = async (overridePrompt?: string, approvedQueries?: string[], overrideMode?: ExecutionMode) => {
     if (!desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current) return;
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
@@ -712,7 +712,7 @@ export function useWorkbenchState() {
     submitting.current = draftId;
     updateDraft({ error: '' });
     try {
-      let activeMode = approvedQueries ? 'deep_research' : execMode;
+      let activeMode: ExecutionMode = approvedQueries ? 'deep_research' : (overrideMode ?? execMode);
       const slash = text.match(/^\/(goal|skill|research|new|compact|brief|image|search)(?:\s+([\s\S]+))?$/i);
       if (slash) {
         const action = slash[1].toLowerCase();

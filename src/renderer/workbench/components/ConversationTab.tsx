@@ -488,6 +488,24 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 <TurnActivity message={msg} sessionId={currentSession.id} model={model}
                   plan={msg.id === latestTurn?.id && msg.runStatus === 'running' ? activePlan : []}
                   workers={msg.id === latestTurn?.id && msg.runStatus === 'running' ? activeWorkers : []} />
+                {Boolean(msg.steeringNotes?.length) && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+                    {msg.steeringNotes?.map((note) => (
+                      <span
+                        key={note.id}
+                        style={{
+                          fontSize: 11,
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          background: 'var(--bg-subtle, rgba(99,102,241,0.12))',
+                          border: '1px solid var(--border-subtle, rgba(99,102,241,0.3))'
+                        }}
+                      >
+                        🎯 实时纠偏：{note.text}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {msg.content && (
                   <RichMarkdownView text={msg.content} onOpenPreview={(item) => {
                     setActiveArtifact({ sessionId: currentSession.id, item });
@@ -526,6 +544,11 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                           } else if (action.kind === 'undo_transaction' && action.undoTxId) {
                             const res = await window.pilotAPI.rollbackUndoTransaction?.(action.undoTxId);
                             flashBanner(res?.summary?.split('\n')[0] || (res?.ok ? '↩️ 已撤销本次变更' : '撤销失败'));
+                          } else if (action.kind === 'approve_plan' && action.prompt) {
+                            const nextMode = action.targetMode || 'safe_code';
+                            updateDraft({ mode: nextMode });
+                            flashBanner('🚀 已批准计划，正在切换为可写模式开始实施…');
+                            void handleSend(action.prompt, undefined, nextMode);
                           } else if (action.prompt) {
                             void handleSend(action.prompt);
                           }
@@ -775,6 +798,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
               >
                 <option value="auto">自动</option>
                 <option value="chat">纯对话</option>
+                <option value="plan">🧭 只读规划 (Plan)</option>
                 <option value="safe_code">代码与受控浏览器</option>
                 <option value="background">后台文件任务</option>
                 <option value="deep_research">深度研究</option>
@@ -804,6 +828,27 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 >
                   <WorkbenchIcon name="stop" />
                   {stopping === stopTurnId ? '正在停止…' : '停止'}
+                </button>
+              )}
+              {stopTurn && currentSessionId && promptInput.trim() && (
+                <button
+                  type="button"
+                  className="btn"
+                  title="不停机立即注入纠偏指令，Agent 将在下一步推理前吸收"
+                  onClick={async () => {
+                    const text = promptInput.trim();
+                    if (!text) return;
+                    const res = await window.pilotAPI.steerAgentRun?.(currentSessionId, text);
+                    if (res?.ok) {
+                      updateDraft({ prompt: '' });
+                      flashBanner(`🎯 已注入实时纠偏（待吸收 ${res.queued} 条）`);
+                    } else {
+                      flashBanner('当前任务已进入收尾阶段，已改为常规发送');
+                      void handleSend();
+                    }
+                  }}
+                >
+                  🎯 实时纠偏
                 </button>
               )}
                 <button

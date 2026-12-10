@@ -1,0 +1,164 @@
+import type { ChatQuickAction, ExecutionMode } from '../../shared/types';
+import type { LLMToolSpec } from './modelRouter';
+
+export interface SteeringNote {
+  id: string;
+  text: string;
+  createdAt: number;
+  appliedAt?: number;
+}
+
+const PLAN_MODE_ALWAYS_ALLOWED_TOOLS = new Set([
+  'read_file',
+  'find_files',
+  'grep_search',
+  'code_symbols',
+  'update_plan',
+  'set_task_checks',
+  'knowledge_base_search',
+  'web_search_and_read',
+  'clipboard_history',
+  'git_ops',
+  'verify_project'
+]);
+
+const PLAN_MODE_ALLOWED_GIT_ACTIONS = new Set([
+  'status',
+  'diff',
+  'log',
+  'blame',
+  'branches',
+  'checkpoint_list'
+]);
+
+const PLAN_MODE_ALLOWED_CLIPBOARD_ACTIONS = new Set(['list', 'search']);
+
+export const PLAN_MODE_SYSTEM_INSTRUCTION = [
+  '【🧭 只读规划模式（Plan Mode）已开启】',
+  '你当前处于严格只读的架构规划阶段：',
+  '1. 所有写文件、打补丁、执行终端命令、修改外部应用状态的变更工具均已被物理禁用，禁止声称已修改任何文件。',
+  '2. 请优先使用 read_file / grep_search / code_symbols / git_ops(status/diff/log) 充分调研代码库与约束。',
+  '3. 使用 update_plan 输出清晰的有序步骤，并在最终回复中给出：目标拆解、涉及的文件路径清单、关键边界风险与验证方案。',
+  '4. 结束时提醒用户可点击「🚀 批准计划并执行」直接切换为可写模式落地实施。'
+].join('\n');
+
+export function isPlanModeRequest(prompt: string, mode?: ExecutionMode): { isPlan: boolean; cleanPrompt: string } {
+  if (mode === 'plan') {
+    return { isPlan: true, cleanPrompt: prompt.replace(/^\/plan\s+/i, '').trim() || prompt };
+  }
+  const trimmed = prompt.trim();
+  if (/^\/plan(?:\s+|$)/i.test(trimmed)) {
+    return { isPlan: true, cleanPrompt: trimmed.replace(/^\/plan\s*/i, '').trim() || trimmed };
+  }
+  return { isPlan: false, cleanPrompt: prompt };
+}
+
+export function isToolAllowedInPlanMode(
+  toolName: string,
+  args?: Record<string, unknown>
+): { allowed: boolean; reason?: string } {
+  if (!PLAN_MODE_ALWAYS_ALLOWED_TOOLS.has(toolName)) {
+    return {
+      allowed: false,
+      reason: `只读规划模式（Plan Mode）禁止执行变更/外部交互工具 "${toolName}"。请先完成只读调研并输出实施计划，待用户批准后再执行修改。`
+    };
+  }
+  if (toolName === 'git_ops') {
+    const action = String(args?.action || 'status');
+    if (!PLAN_MODE_ALLOWED_GIT_ACTIONS.has(action)) {
+      return {
+        allowed: false,
+        reason: `只读规划模式（Plan Mode）仅允许 git_ops 只读操作（status/diff/log/blame/branches/checkpoint_list），已拦截 "${action}"。`
+      };
+    }
+  }
+  if (toolName === 'verify_project') {
+    const action = String(args?.action || 'verify');
+    if (action !== 'review_diff') {
+      return {
+        allowed: false,
+        reason: `只读规划模式（Plan Mode）仅允许 verify_project(action="review_diff") 静态审查，已拦截执行构建/测试命令。`
+      };
+    }
+  }
+  if (toolName === 'clipboard_history') {
+    const action = String(args?.action || 'list');
+    if (!PLAN_MODE_ALLOWED_CLIPBOARD_ACTIONS.has(action)) {
+      return {
+        allowed: false,
+        reason: `只读规划模式（Plan Mode）仅允许只读检索剪贴板历史，已拦截 "${action}"。`
+      };
+    }
+  }
+  return { allowed: true };
+}
+
+export function filterToolsForPlanMode(tools: LLMToolSpec[]): LLMToolSpec[] {
+  return tools.filter((t) => PLAN_MODE_ALWAYS_ALLOWED_TOOLS.has(t.function.name));
+}
+
+export function buildPlanApprovalAction(originalPrompt: string, planSummary: string): ChatQuickAction {
+  const clippedGoal = originalPrompt.replace(/^\/plan\s*/i, '').trim().slice(0, 300);
+  const clippedPlan = planSummary.trim().slice(0, 1200);
+  const execPrompt = [
+    `已批准刚才制定的实施方案，请现在切换为可写模式严格按计划落地实施并完成验证：`,
+    `原始需求：${clippedGoal}`,
+    clippedPlan ? `\n已批准计划要点：\n${clippedPlan}` : ''
+  ].filter(Boolean).join('\n');
+
+  return {
+    id: `approve_plan_${Date.now()}`,
+    label: '🚀 批准计划并执行',
+    kind: 'approve_plan',
+    prompt: execPrompt,
+    targetMode: 'safe_code'
+  };
+}
+
+/**
+ * Per-session Mid-Turn Steering Queue: allows users to inject real-time course-correction
+ * instructions while an agent run is actively looping, without cancelling in-flight progress.
+ */
+export class TurnSteeringQueue {
+  private queues = new Map<string, SteeringNote[]>();
+
+  enqueue(sessionId: string, instruction: string): SteeringNote | null {
+    const text = instruction.trim();
+    if (!sessionId || !text) return null;
+    const note: SteeringNote = {
+      id: `steer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      text,
+      createdAt: Date.now()
+    };
+    const list = this.queues.get(sessionId) || [];
+    list.push(note);
+    this.queues.set(sessionId, list);
+    return note;
+  }
+
+  drain(sessionId: string): SteeringNote[] {
+    const list = this.queues.get(sessionId);
+    if (!list || list.length === 0) return [];
+    this.queues.delete(sessionId);
+    const now = Date.now();
+    return list.map((item) => ({ ...item, appliedAt: now }));
+  }
+
+  peekCount(sessionId: string): number {
+    return this.queues.get(sessionId)?.length || 0;
+  }
+
+  clear(sessionId?: string): void {
+    if (sessionId) this.queues.delete(sessionId);
+    else this.queues.clear();
+  }
+}
+
+export function formatSteeringInjection(notes: SteeringNote[]): string {
+  const lines = notes.map((n, idx) => `${idx + 1}. ${n.text}`);
+  return [
+    '【🎯 用户实时纠偏指令（Mid-Turn Steering）】',
+    '用户在当前任务执行过程中发来了即时补充/方向调整，请立即吸收并在接下来的步骤中优先遵循（无需重头推翻已完成且仍有效的步骤）：',
+    ...lines
+  ].join('\n');
+}

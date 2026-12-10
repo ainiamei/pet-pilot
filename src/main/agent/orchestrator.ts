@@ -8,6 +8,15 @@ import { appendTurnTelemetry, type TelemetryRouteKind } from '../store/telemetry
 import { getSharedUndoLedger } from '../store/undoLedger';
 import { buildCodexProjectPromptBlock } from './projectContext';
 import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
+import {
+  buildPlanApprovalAction,
+  filterToolsForPlanMode,
+  formatSteeringInjection,
+  isPlanModeRequest,
+  isToolAllowedInPlanMode,
+  PLAN_MODE_SYSTEM_INSTRUCTION,
+  TurnSteeringQueue
+} from './planAndSteering';
 import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
@@ -272,6 +281,7 @@ export class AgentOrchestrator {
 
   private activeAbort: AbortController | null = null;
   private activeSessionId?: string;
+  private steeringQueue = new TurnSteeringQueue();
   private pendingApprovals = new Map<string, (approved: boolean) => void>();
   private pendingApprovalMeta = new Map<string, { workspaceDir: string; rememberPrefix?: string }>();
   private shakeTimer: NodeJS.Timeout | null = null;
@@ -345,6 +355,19 @@ export class AgentOrchestrator {
 
   isBusy(): boolean {
     return Boolean(this.activeAbort);
+  }
+
+  steerActiveRun(sessionId: string, instruction: string): { ok: boolean; queued: number; active: boolean } {
+    const active = Boolean(this.activeAbort && this.activeSessionId === sessionId);
+    if (!active) return { ok: false, queued: 0, active: false };
+    const note = this.steeringQueue.enqueue(sessionId, instruction);
+    if (!note) return { ok: false, queued: this.steeringQueue.peekCount(sessionId), active: true };
+    this.onPresenceChange({
+      phase: 'planning',
+      statusText: `🎯 收到实时纠偏（将在下一步吸收）：${note.text.slice(0, 32)}`,
+      sessionId
+    });
+    return { ok: true, queued: this.steeringQueue.peekCount(sessionId), active: true };
   }
 
   stopActiveRun(reason = '已手动停止当前任务 ⏹', sessionId?: string): boolean {
@@ -743,7 +766,9 @@ export class AgentOrchestrator {
   private async runTurn(params: TaskRequest, resume?: TaskCheckpoint): Promise<AgentSession> {
     if (this.isBusy()) throw new Error('已有任务正在执行。');
 
-    const mode = params.mode || 'auto';
+    const planReq = !resume ? isPlanModeRequest(params.prompt, params.mode) : { isPlan: params.mode === 'plan', cleanPrompt: params.prompt };
+    const mode: ExecutionMode = planReq.isPlan ? 'plan' : (params.mode || 'auto');
+    const planModeActive = mode === 'plan';
     let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
     const previousWeChatDispatch = session?.checkpoint?.weChatDispatch;
     const imagePreview = resume ? undefined : imagePreviewIntent(params);
@@ -1474,20 +1499,22 @@ export class AgentOrchestrator {
       let recoveredModelRound = false;
       let previousBundled: boolean | undefined;
       const baseTools =
-        mode === 'safe_code'
-          ? BUILTIN_TOOL_SPECS.filter(
-              (t) =>
-                t.function.name !== 'desktop_app_control' &&
-                t.function.name !== 'visual_screen_fallback' &&
-                t.function.name !== 'os_script' &&
-                t.function.name !== 'run_app_skill' &&
-                t.function.name !== 'im_messenger' &&
-                t.function.name !== 'native_desktop_skill' &&
-                t.function.name !== 'execute_gui_macro'
-            )
-          : BUILTIN_TOOL_SPECS;
-      const handoffOrigin = !restricted && session.tabHandoffOrigin;
-      const dynamicPluginTools = restricted || handoffOrigin ? [] : this.pluginManager.getDynamicToolSpecs();
+        planModeActive
+          ? filterToolsForPlanMode(BUILTIN_TOOL_SPECS)
+          : mode === 'safe_code'
+            ? BUILTIN_TOOL_SPECS.filter(
+                (t) =>
+                  t.function.name !== 'desktop_app_control' &&
+                  t.function.name !== 'visual_screen_fallback' &&
+                  t.function.name !== 'os_script' &&
+                  t.function.name !== 'run_app_skill' &&
+                  t.function.name !== 'im_messenger' &&
+                  t.function.name !== 'native_desktop_skill' &&
+                  t.function.name !== 'execute_gui_macro'
+              )
+            : BUILTIN_TOOL_SPECS;
+      const handoffOrigin = !restricted && !planModeActive && session.tabHandoffOrigin;
+      const dynamicPluginTools = restricted || handoffOrigin || planModeActive ? [] : this.pluginManager.getDynamicToolSpecs();
       const restrictedTools = new Set(['update_plan', 'set_task_checks', 'read_file', 'find_files', 'grep_search', 'write_file', 'edit_file', 'apply_patch', 'table_aggregate',
         'office_file', 'export_office_document', 'web_search_and_read', 'generate_image']);
       if (!isolated) {
@@ -1585,6 +1612,12 @@ export class AgentOrchestrator {
 
       const packedSys = packSystemPromptSections(
         [
+          {
+            id: 'plan_mode_guard',
+            priority: 1,
+            required: planModeActive,
+            content: planModeActive ? PLAN_MODE_SYSTEM_INSTRUCTION : ''
+          },
           {
             id: 'core_identity',
             priority: 1,
@@ -1821,8 +1854,26 @@ ${message.attachmentDescription}` : '';
       let escalatedToCloud = false;
       let escalatedAiConfig: AIModelConfig | undefined;
       let localAntiStuckCount = 0;
+      if (planModeActive && !assistantMsg.routeBadge) {
+        assistantMsg.routeBadge = '🧭 只读规划模式 (Plan Mode)';
+      }
       for (let round = 1; round <= MAX_AGENT_ROUNDS; round++) {
         if (abortController.signal.aborted) break;
+
+        // Mid-Turn Steering: absorb any live user directives queued during execution without aborting
+        const pendingSteers = this.steeringQueue.drain(session.id);
+        if (pendingSteers.length > 0) {
+          apiMessages.push({ role: 'user', content: formatSteeringInjection(pendingSteers) });
+          assistantMsg.steeringNotes = [...(assistantMsg.steeringNotes || []), ...pendingSteers];
+          this.onPresenceChange({
+            phase: 'planning',
+            statusText: `🎯 已吸收 ${pendingSteers.length} 条实时纠偏，继续推理…`,
+            stepProgress: `${round}/${MAX_AGENT_ROUNDS}`,
+            plan: session.plan,
+            sessionId: session.id
+          });
+          this.onSessionUpdate(session);
+        }
 
         this.onPresenceChange({
           phase: 'planning',
@@ -2168,6 +2219,10 @@ ${message.attachmentDescription}` : '';
             const outstanding = assistantMsg.requirements?.filter((item) => !item.passed).map((item) => item.label);
             assistantMsg.content += `\n\n${statusText}。` + (outstanding?.length ? '\n待核验：' + outstanding.join('、') + '。' : '');
           }
+          if (planModeActive && assistantMsg.content.trim()) {
+            const approveAction = buildPlanApprovalAction(original.content, assistantMsg.content);
+            assistantMsg.quickActions = [...(assistantMsg.quickActions || []), approveAction];
+          }
           this.store.upsertSession(session);
           this.onSessionUpdate(session);
           this.onPresenceChange({
@@ -2294,6 +2349,12 @@ ${message.attachmentDescription}` : '';
             if (malformedArgs) throw new Error('工具参数不完整，未执行。请按工具定义重新生成参数。');
             if (!allowedTools.has(requested.name) || (tc.name === 'replay_recorded_skill' && !effectiveSkillId)) {
               throw new Error(restricted ? '该工具需要在桌面端运行。' : '当前执行模式未开放该工具。');
+            }
+            if (planModeActive) {
+              const planGate = isToolAllowedInPlanMode(tc.name, parsedArgs);
+              if (!planGate.allowed) {
+                throw new Error(planGate.reason || '只读规划模式禁止执行该变更操作。');
+              }
             }
             if (firstReadTools && (!firstReadTools.has(requested.name) || mutating)) {
               throw new Error('当前先读取指定来源。后续步骤会根据这次读取结果重新规划。');
@@ -3000,6 +3061,7 @@ ${message.attachmentDescription}` : '';
       if (this.activeAbort === abortController) {
         this.activeAbort = null;
         this.activeSessionId = undefined;
+        this.steeringQueue.clear(session.id);
         this.stopShakeMonitor();
       }
       try {
