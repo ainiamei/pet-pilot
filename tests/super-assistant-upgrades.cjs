@@ -60,7 +60,8 @@ buildSync({
       "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';",
       "export { discoverProjectInstructions, buildWorkspaceRepoMap, buildCodexProjectPromptBlock } from './src/main/agent/projectContext';",
       "export { executeVerifyProject, runStaticDiffAudit, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
-      "export { BackgroundProcessManager } from './src/main/drivers/backgroundProcessManager';"
+      "export { BackgroundProcessManager } from './src/main/drivers/backgroundProcessManager';",
+      "export { executeGitOpsTool, detectDestructiveGitCommand } from './src/main/agent/tools/gitOpsTool';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -184,7 +185,9 @@ const {
   executeVerifyProject,
   runStaticDiffAudit,
   extractErrorDiagnostics,
-  BackgroundProcessManager
+  BackgroundProcessManager,
+  executeGitOpsTool,
+  detectDestructiveGitCommand
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2363,6 +2366,58 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     }
     assert.equal(mgr.list().find((p) => p.id === started.info.id)?.running, false);
     console.log('PASS 48. BackgroundProcessManager hosts long-running dev servers with TCP port readiness, log tailing, stdin input, and clean tree shutdown');
+  }
+
+  // 49. Codex P1-5: Structured git_ops & Zero-Disruption Safety Workspace Checkpoints + Destructive Command Guard
+  {
+    const { execFileSync } = require('node:child_process');
+    const gitRepo = path.join(scratch, 'git-ops-repo');
+    fs.mkdirSync(gitRepo, { recursive: true });
+    const g = (a) => execFileSync('git', a, { cwd: gitRepo, encoding: 'utf-8' });
+    g(['init', '-b', 'main']);
+    g(['config', 'user.email', 'test@petpilot.local']);
+    g(['config', 'user.name', 'PetPilot']);
+    fs.writeFileSync(path.join(gitRepo, 'app.ts'), 'export const version = 1;\n', 'utf-8');
+    g(['add', '.']);
+    g(['commit', '-m', 'init']);
+
+    // Simulate user's precious uncommitted work-in-progress
+    fs.writeFileSync(path.join(gitRepo, 'app.ts'), 'export const version = 2; // user WIP\n', 'utf-8');
+
+    const st = executeGitOpsTool({ action: 'status' }, gitRepo);
+    assert.equal(st.ok, true);
+    assert.match(st.text, /app\.ts/);
+
+    const diffRes = executeGitOpsTool({ action: 'diff' }, gitRepo);
+    assert.equal(diffRes.ok, true);
+    assert.match(diffRes.text, /user WIP/);
+
+    const cp = executeGitOpsTool({ action: 'checkpoint_save', label: 'before-refactor' }, gitRepo);
+    assert.equal(cp.ok, true);
+    assert.equal(cp.data.hadDirtyChanges, true);
+    // Verify checkpoint_save did NOT disturb the working tree!
+    assert.match(fs.readFileSync(path.join(gitRepo, 'app.ts'), 'utf-8'), /user WIP/);
+
+    // Simulate AI making a broken edit
+    fs.writeFileSync(path.join(gitRepo, 'app.ts'), 'BROKEN SYNTAX {{{', 'utf-8');
+
+    const cpList = executeGitOpsTool({ action: 'checkpoint_list' }, gitRepo);
+    assert.match(cpList.text, new RegExp(cp.data.checkpointId));
+
+    // Restore from safety checkpoint -> recovers exact pre-AI dirty WIP!
+    const restored = executeGitOpsTool({ action: 'checkpoint_restore', checkpointId: cp.data.checkpointId }, gitRepo);
+    assert.equal(restored.ok, true);
+    assert.equal(fs.readFileSync(path.join(gitRepo, 'app.ts'), 'utf-8'), 'export const version = 2; // user WIP\n');
+
+    const logRes = executeGitOpsTool({ action: 'log', limit: 5 }, gitRepo);
+    assert.match(logRes.text, /init/);
+    const blameRes = executeGitOpsTool({ action: 'blame', file: 'app.ts', startLine: 1, endLine: 1 }, gitRepo);
+    assert.equal(blameRes.ok, true);
+
+    assert.equal(detectDestructiveGitCommand('git reset --hard HEAD~2').destructive, true);
+    assert.equal(detectDestructiveGitCommand('git push origin main --force').destructive, true);
+    assert.equal(detectDestructiveGitCommand('git status -s').destructive, false);
+    console.log('PASS 49. git_ops runs structured status/diff/log/blame, zero-disruption safety checkpoints, and destructive git detection');
   }
 }
 

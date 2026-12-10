@@ -71,6 +71,7 @@ import {
   type VerifyCheckKind
 } from './codexVerifyAndReview';
 import { getSharedBackgroundProcessManager } from '../../drivers/backgroundProcessManager';
+import { executeGitOpsTool, type GitOpsArgs } from './gitOpsTool';
 import { parseNaturalAutomationRule } from '../../connectors/automationStudio';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -868,6 +869,32 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           id: { type: 'string', description: 'action=logs/send_input/stop 时的后台进程 ID' },
           input: { type: 'string', description: 'action=send_input 时发送给进程 stdin 的文本' },
           tailLines: { type: 'number', description: 'action=logs 时读取尾部行数（默认 80）' }
+        },
+        required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'git_ops',
+      description:
+        '【Codex 级结构化 Git 工具与零干扰安全检查点】提供 status / diff / log / blame / branches 只读工程洞察，以及 checkpoint_save（用 git stash create 生成不干扰暂存区的隐式安全快照）/ checkpoint_list / checkpoint_restore，防止大规模改码破坏用户未提交心血。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['status', 'diff', 'log', 'blame', 'branches', 'checkpoint_save', 'checkpoint_list', 'checkpoint_restore']
+          },
+          file: { type: 'string', description: '可选：限定 diff / log / blame 的相对文件路径' },
+          baseRef: { type: 'string', description: '可选：diff 对比基线（如 origin/main 或 HEAD~1）' },
+          stagedOnly: { type: 'boolean', description: 'diff 时是否仅查看已暂存改动' },
+          limit: { type: 'number', description: 'log 返回提交条数（默认 12）' },
+          startLine: { type: 'number', description: 'blame 起始行号' },
+          endLine: { type: 'number', description: 'blame 结束行号' },
+          label: { type: 'string', description: 'checkpoint_save 时的检查点名称标签' },
+          checkpointId: { type: 'string', description: 'checkpoint_restore 时要恢复的检查点 ID' }
         },
         required: ['action']
       }
@@ -2004,6 +2031,18 @@ export async function executeBuiltinTool(
           ? `🖥️ 后台托管进程（共 ${list.length} 个）：\n${list.map((p) => `- [${p.id}] ${p.running ? '🟢 运行中' : `⚪ 已退出(${p.exitCode})`} ${p.label}${p.port ? ` (:${p.port})` : ''}`).join('\n')}`
           : '当前没有后台托管进程。',
         data: list
+      };
+    }
+
+    case 'git_ops': {
+      const gitRes = executeGitOpsTool(
+        args as unknown as GitOpsArgs,
+        ctx.currentCwd || ctx.workspaceDir
+      );
+      return {
+        outcome: gitRes.ok ? 'ok' : 'blocked',
+        text: gitRes.text,
+        data: gitRes.data
       };
     }
 
