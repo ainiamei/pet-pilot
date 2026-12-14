@@ -79,7 +79,8 @@ buildSync({
       "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
       "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
       "export { inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
-      "export { runPostEditAutoDiagnostics, compactOldToolResult, applyMicroCompactionToMessages } from './src/main/agent/editDiagnosticsAndCompaction';"
+      "export { runPostEditAutoDiagnostics, compactOldToolResult, applyMicroCompactionToMessages } from './src/main/agent/editDiagnosticsAndCompaction';",
+      "export { buildAnthropicMessagesRequest, streamAnthropicChat, upsertModelProfile, applyModelProfileToSettings, deleteModelProfile } from './src/main/agent/anthropicAdapter';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -258,7 +259,12 @@ const {
   inspectGitDiffForReview,
   runPostEditAutoDiagnostics,
   compactOldToolResult,
-  applyMicroCompactionToMessages
+  applyMicroCompactionToMessages,
+  buildAnthropicMessagesRequest,
+  streamAnthropicChat,
+  upsertModelProfile,
+  applyModelProfileToSettings,
+  deleteModelProfile
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3451,6 +3457,91 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(deleteLifecycleHookRule(govWs, h2.id, { scope: 'user', userHome: govHome }), true);
     assert.equal(loadLifecycleHooks(govWs, { userHome: govHome }).length, 0);
     console.log('PASS 64. Engineering Governance CRUD (Hooks + ExecPolicy + SKILL.md UI & persistence) works end-to-end');
+  }
+
+  // 65. Round 4 P1-3: Multi-Provider Model Profiles + Native Anthropic `/v1/messages` Adapter (Prompt Caching + Streaming Tools)
+  {
+    const req = buildAnthropicMessagesRequest(
+      {
+        provider: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-ant-test',
+        mainModel: 'claude-sonnet-4-5',
+        coderModel: '',
+        visionModel: '',
+        systemPrompt: '',
+        requireApprovalForSensitive: true,
+        shakeToTakeover: true,
+        reasoningEffort: 'high'
+      },
+      [
+        { role: 'system', content: 'You are PetPilot.' },
+        { role: 'user', content: 'Check calc.ts' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"calc.ts"}' } }] },
+        { role: 'tool', tool_call_id: 'tc_1', content: 'export const x = 1;' }
+      ],
+      [{ type: 'function', function: { name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }]
+    );
+    assert.equal(req.url, 'https://api.anthropic.com/v1/messages');
+    assert.equal(req.headers['x-api-key'], 'sk-ant-test');
+    assert.equal(req.headers['anthropic-version'], '2023-06-01');
+    assert.equal(req.body.system[0].cache_control.type, 'ephemeral');
+    assert.equal(req.body.tools[0].cache_control.type, 'ephemeral');
+    assert.equal(req.body.thinking.type, 'enabled');
+    assert.equal(req.body.messages[2].content[0].type, 'tool_result');
+
+    // Live SSE streaming parse test (text_delta + chunked tool_use + cache_read_input_tokens)
+    const sseText = [
+      'event: message_start',
+      'data: {"type":"message_start","message":{"usage":{"input_tokens":500,"cache_read_input_tokens":3200}}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"已定位问题："}}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"apply_patch"}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"patch\\":"}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\\"ok\\"}"}}',
+      '',
+      'event: message_delta',
+      'data: {"type":"message_delta","usage":{"output_tokens":88}}',
+      ''
+    ].join('\n');
+
+    const mockFetch = async () => new Response(sseText, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    const deltas = [];
+    const streamed = await streamAnthropicChat(
+      { provider: 'anthropic', baseUrl: 'https://api.anthropic.com', apiKey: 'k', mainModel: 'claude-sonnet-4-5', coderModel: '', visionModel: '', systemPrompt: '', requireApprovalForSensitive: true, shakeToTakeover: true },
+      [{ role: 'user', content: 'fix' }],
+      [],
+      (d) => deltas.push(d),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mockFetch
+    );
+    assert.equal(streamed.content, '已定位问题：');
+    assert.equal(streamed.toolCalls.length, 1);
+    assert.equal(streamed.toolCalls[0].name, 'apply_patch');
+    assert.deepEqual(JSON.parse(streamed.toolCalls[0].argumentsJson), { patch: 'ok' });
+    assert.equal(streamed.usage.cachedTokens, 3200);
+    assert.equal(streamed.usage.completionTokens, 88);
+
+    // Model Profile upsert / apply / delete round-trip
+    let s0 = { workspaceDir: scratch, ai: { provider: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'k1', mainModel: 'gpt-5', coderModel: '', visionModel: '', systemPrompt: '', requireApprovalForSensitive: true, shakeToTakeover: true }, pet: {}, mcpServers: [] };
+    const up = upsertModelProfile(s0, { name: 'Claude Coding', provider: 'anthropic', baseUrl: 'https://api.anthropic.com', apiKey: 'sk-ant', mainModel: 'claude-sonnet-4-5', reasoningEffort: 'high' });
+    const switched = applyModelProfileToSettings(up.settings, up.profile.id);
+    assert.equal(switched.ai.provider, 'anthropic');
+    assert.equal(switched.ai.mainModel, 'claude-sonnet-4-5');
+    assert.equal(switched.ai.reasoningEffort, 'high');
+    const deleted = deleteModelProfile(switched, up.profile.id);
+    assert.equal(deleted.modelProfiles.length, 0);
+    console.log('PASS 65. Multi-Provider Model Profiles and native Anthropic /v1/messages adapter (caching + streaming tools) work end-to-end');
   }
 }
 

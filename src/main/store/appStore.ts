@@ -163,6 +163,13 @@ export class AppStore {
             })
           : [];
 
+        const decryptedProfiles = Array.isArray(parsed.modelProfiles)
+          ? parsed.modelProfiles.map((p: any) => ({
+              ...p,
+              apiKey: decryptSecretValue(String(p?.apiKey || ''))
+            }))
+          : [];
+
         const decryptedKey = decryptSecretValue(rawApiKey);
         const resolvedApiKey = decryptedKey || defaults.ai.apiKey || '';
         const shouldResaveKey =
@@ -174,6 +181,7 @@ export class AppStore {
           workbenchTheme: parsed.workbenchTheme === 'dark' ? 'dark' : defaults.workbenchTheme,
           ai: { ...defaults.ai, ...(parsed.ai || {}), apiKey: resolvedApiKey,
             grounderApiKey: decryptSecretValue(rawGrounderKey) },
+          modelProfiles: decryptedProfiles,
           mail: parsed.mail ? { ...parsed.mail, appPassword: decryptSecretValue(rawMailPassword) } : undefined,
           pet: { ...defaults.pet, ...(parsed.pet || {}) },
           memories: Array.isArray(parsed.memories) ? parsed.memories.filter((item: MemoryItem) =>
@@ -405,6 +413,11 @@ export class AppStore {
       return { ...srv, env: encEnv };
     });
 
+    const encryptedProfiles = (settings.modelProfiles || []).map((p) => ({
+      ...p,
+      apiKey: encryptSecretValue(p.apiKey)
+    }));
+
     const diskCopy: AppSettings = {
       ...settings,
       ai: {
@@ -412,6 +425,7 @@ export class AppStore {
         apiKey: encryptSecretValue(settings.ai.apiKey),
         grounderApiKey: encryptPrivateCredential(settings.ai.grounderApiKey)
       },
+      modelProfiles: encryptedProfiles,
       mail: settings.mail ? { ...settings.mail, appPassword: encryptPrivateCredential(settings.mail.appPassword) } : undefined,
       mcpServers: encryptedMcp
     };

@@ -7,6 +7,7 @@ import { askBundledVision, offlineVisionReady } from '../models/offlineVision';
 import { independentGrounder, parseScreenLocation, type ScreenLocation } from './grounding';
 import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from './replyLanguage';
 import { computeReasoningParams, extractCachedTokensFromUsage } from './parallelToolBatch';
+import { streamAnthropicChat } from './anthropicAdapter';
 
 const visibleMatches = {
   type: 'object',
@@ -203,6 +204,21 @@ export class ModelRouter {
     headersMs?: number
   ): Promise<LLMStreamResult> {
     const bundled = cfg.modelMode === 'bundled';
+    if (!bundled && cfg.provider === 'anthropic') {
+      const normalizedMessages = this.coalesceSystemMessages(messages);
+      const result = await streamAnthropicChat(
+        cfg,
+        normalizedMessages,
+        tools,
+        onDelta,
+        signal,
+        overrideModel,
+        onAccepted,
+        headersMs
+      );
+      this.usageListener.getStore()?.(result.usage);
+      return result;
+    }
     const url = compatibleModelEndpoint(cfg, '/chat/completions');
     const model = overrideModel || cfg.mainModel || 'qwen-plus';
     const normalizedMessages = this.coalesceSystemMessages(messages);

@@ -270,12 +270,18 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
                   ai: {
                     ...settings.ai,
                     provider: e.target.value as AppSettings['ai']['provider'],
-                    baseUrl: e.target.value === 'ollama' ? 'http://127.0.0.1:11434' : 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+                    baseUrl:
+                      e.target.value === 'ollama'
+                        ? 'http://127.0.0.1:11434'
+                        : e.target.value === 'anthropic'
+                          ? 'https://api.anthropic.com'
+                          : 'https://dashscope.aliyuncs.com/compatible-mode/v1'
                   }
                 })
               }
             >
               <option value="openai">OpenAI 兼容接口</option>
+              <option value="anthropic">Anthropic 原生 (Claude /v1/messages)</option>
               <option value="ollama">本地 Ollama</option>
             </select>
           </div>
@@ -292,6 +298,102 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
               }
             />
           </div>
+        </div>
+
+        <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 8, background: 'var(--bg-subtle, rgba(128,128,128,0.08))' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12, fontWeight: 600 }}>🗂️ 多模型配置档案（一键切换 · Keychain 加密）</span>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ fontSize: 11.5, padding: '3px 9px' }}
+              onClick={() => {
+                const name = `${settings.ai.provider}:${settings.ai.mainModel || 'default'}`;
+                const nextProfile = {
+                  id: `mp_${Date.now().toString(36)}`,
+                  name,
+                  provider: settings.ai.provider,
+                  baseUrl: settings.ai.baseUrl,
+                  apiKey: settings.ai.apiKey,
+                  mainModel: settings.ai.mainModel,
+                  coderModel: settings.ai.coderModel,
+                  visionModel: settings.ai.visionModel,
+                  reasoningEffort: settings.ai.reasoningEffort,
+                  updatedAt: Date.now()
+                };
+                const rest = (settings.modelProfiles || []).filter((p) => p.name !== name);
+                setSettings({
+                  ...settings,
+                  modelProfiles: [...rest, nextProfile],
+                  activeModelProfileId: nextProfile.id
+                });
+                flashBanner(`已保存模型档案「${name}」（点击下方“保存设置”持久化）`);
+              }}
+            >
+              + 保存当前为档案
+            </button>
+          </div>
+          {Boolean(settings.modelProfiles?.length) && (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+              {settings.modelProfiles?.map((prof) => {
+                const active = settings.activeModelProfileId === prof.id;
+                return (
+                  <span
+                    key={prof.id}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      padding: '2px 8px',
+                      borderRadius: 999,
+                      fontSize: 11.5,
+                      border: active ? '1px solid var(--accent)' : '1px solid var(--border-subtle, rgba(128,128,128,0.28))'
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="link-btn"
+                      style={{ fontSize: 11.5, fontWeight: active ? 700 : 500 }}
+                      onClick={() => {
+                        setSettings({
+                          ...settings,
+                          activeModelProfileId: prof.id,
+                          ai: {
+                            ...settings.ai,
+                            provider: prof.provider,
+                            baseUrl: prof.baseUrl,
+                            apiKey: prof.apiKey,
+                            mainModel: prof.mainModel,
+                            coderModel: prof.coderModel ?? settings.ai.coderModel,
+                            visionModel: prof.visionModel ?? settings.ai.visionModel,
+                            reasoningEffort: prof.reasoningEffort ?? settings.ai.reasoningEffort
+                          }
+                        });
+                        flashBanner(`已切换至档案「${prof.name}」`);
+                      }}
+                    >
+                      {active ? '✓ ' : ''}{prof.name}
+                    </button>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      aria-label={`删除档案 ${prof.name}`}
+                      style={{ fontSize: 11, opacity: 0.65 }}
+                      onClick={() => {
+                        setSettings({
+                          ...settings,
+                          modelProfiles: (settings.modelProfiles || []).filter((p) => p.id !== prof.id),
+                          activeModelProfileId: settings.activeModelProfileId === prof.id ? undefined : settings.activeModelProfileId
+                        });
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <div className="grid-2" style={{ marginTop: 10 }}>

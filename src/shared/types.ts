@@ -479,7 +479,7 @@ export interface AIModelConfig {
   localDraftModelPath?: string;
   enableSpeculativeDecoding?: boolean;
   localImageModelPath?: string;
-  provider: 'openai' | 'ollama';
+  provider: 'openai' | 'ollama' | 'anthropic';
   baseUrl: string;
   apiKey: string;
   workspaceId?: string;
@@ -701,6 +701,19 @@ export interface CustomSlashWorkflow {
   builtin?: boolean;
 }
 
+export interface ModelProfile {
+  id: string;
+  name: string;
+  provider: 'openai' | 'ollama' | 'anthropic';
+  baseUrl: string;
+  apiKey: string;
+  mainModel: string;
+  coderModel?: string;
+  visionModel?: string;
+  reasoningEffort?: ReasoningEffort;
+  updatedAt: number;
+}
+
 export interface AppSettings {
   workbenchTheme?: WorkbenchTheme;
   morningBrief?: MorningBriefSettings;
@@ -708,6 +721,8 @@ export interface AppSettings {
   eventRules?: PersonalEventRule[];
   workspaceDir: string;
   ai: AIModelConfig;
+  modelProfiles?: ModelProfile[];
+  activeModelProfileId?: string;
   pet: PetBehaviorConfig;
   customSkills?: AppSkillDefinition[];
   memories?: MemoryItem[];
