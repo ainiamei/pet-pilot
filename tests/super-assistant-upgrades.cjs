@@ -75,7 +75,8 @@ buildSync({
       "export { discoverAgentSkills, buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './src/main/agent/agentSkillsLoader';",
       "export { loadLifecycleHooks, runLifecycleHooks } from './src/main/agent/lifecycleHooks';",
       "export { isSafeParallelReadOnlyTool, partitionToolCallBatches, runToolBatchesInOrder, extractCachedTokensFromUsage, computeReasoningParams } from './src/main/agent/parallelToolBatch';",
-      "export { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './src/main/agent/sessionWorktree';"
+      "export { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './src/main/agent/sessionWorktree';",
+      "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -245,7 +246,9 @@ const {
   createSessionWorktree,
   inspectSessionWorktree,
   mergeSessionWorktreeToMain,
-  removeSessionWorktree
+  removeSessionWorktree,
+  CodexAppServer,
+  CliThreadStore
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3141,6 +3144,99 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.ok(fs.readFileSync(path.join(mainRepo, 'tokenStore.ts'), 'utf-8').includes('new Map()'));
     assert.equal(fs.existsSync(created.worktreePath), false, 'Worktree directory must be removed after cleanup merge');
     console.log('PASS 59. Persistent per-session Git Worktree thread isolates branch changes and merges committed+uncommitted edits cleanly');
+  }
+
+  // 60. Codex Round 3 P1-4: Local JSON-RPC 2.0 App-Server (`petpilot serve`: stdio + loopback HTTP/SSE + persistent threads)
+  {
+    const { PassThrough } = require('node:stream');
+    const rpcSessDir = path.join(scratch, 'rpc-sessions');
+    const rpcWs = path.join(scratch, 'rpc-ws');
+    fs.mkdirSync(rpcWs, { recursive: true });
+    fs.writeFileSync(path.join(rpcWs, 'AGENTS.md'), 'RPC_RULE: keep responses concise.', 'utf-8');
+    fs.writeFileSync(path.join(rpcWs, 'package.json'), JSON.stringify({ name: 'rpc-demo', scripts: { test: 'echo RPC_TEST_OK' } }), 'utf-8');
+
+    let mockTurn = 0;
+    const mockFetch = async () => {
+      mockTurn++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { role: 'assistant', content: `mock-reply-turn-${mockTurn}` } }]
+        })
+      };
+    };
+
+    const appSrv = new CodexAppServer({
+      sessionsDir: rpcSessDir,
+      baseUrl: 'http://mock.local/v1',
+      model: 'mock-codex',
+      fetchImpl: mockFetch
+    });
+
+    // 1. Loopback HTTP JSON-RPC + Bearer token auth + multi-turn thread continuity + verify/run
+    const live = await appSrv.listenHttp({ port: 0, token: 'secret-tok' });
+    const receivedEvents = [];
+    const unsub = appSrv.onNotification((n) => receivedEvents.push(n));
+    try {
+      const unauth = await fetch(`${live.url}/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize' })
+      });
+      assert.equal(unauth.status, 401, 'Unauthorized RPC call must be rejected');
+
+      const rpcCall = async (id, method, params = {}) => {
+        const r = await fetch(`${live.url}/rpc`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer secret-tok' },
+          body: JSON.stringify({ jsonrpc: '2.0', id, method, params })
+        });
+        assert.equal(r.status, 200);
+        return r.json();
+      };
+
+      const initRes = await rpcCall(1, 'initialize');
+      assert.equal(initRes.result.serverInfo.name, 'petpilot-app-server');
+
+      const created = await rpcCall(2, 'thread/create', { cwd: rpcWs, title: 'IDE 联动测试' });
+      const tid = created.result.thread.id;
+      assert.ok(tid.startsWith('thr_'));
+
+      const ctxRes = await rpcCall(3, 'context/get', { threadId: tid });
+      assert.ok(ctxRes.result.instructions.some((f) => f.endsWith('AGENTS.md')));
+
+      const turn1 = await rpcCall(4, 'turn/start', { threadId: tid, prompt: '第一轮问题' });
+      assert.equal(turn1.result.ok, true);
+      assert.equal(turn1.result.finalOutput, 'mock-reply-turn-1');
+      assert.ok(receivedEvents.some((e) => e.method === 'event' && e.params.threadId === tid));
+
+      const turn2 = await rpcCall(5, 'turn/start', { threadId: tid, prompt: '第二轮追问' });
+      assert.equal(turn2.result.turnCount, 2);
+      const resumed = await rpcCall(6, 'thread/resume', { threadId: 'last' });
+      assert.equal(resumed.result.thread.id, tid);
+      assert.equal(resumed.result.thread.messages.length, 4, 'Thread must persist both user+assistant turns');
+
+      const ver = await rpcCall(7, 'verify/run', { threadId: tid, checks: ['test'] });
+      assert.equal(ver.result.ok, true);
+    } finally {
+      unsub();
+      await live.close();
+    }
+
+    // 2. Stdio NDJSON JSON-RPC transport check
+    const inStream = new PassThrough();
+    const outStream = new PassThrough();
+    let stdioOut = '';
+    outStream.on('data', (c) => (stdioOut += c.toString('utf-8')));
+    const detach = appSrv.attachStdio(inStream, outStream);
+    inStream.write(JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'thread/list' }) + '\n');
+    await new Promise((r) => setTimeout(r, 80));
+    detach();
+    const stdioReply = JSON.parse(stdioOut.trim().split('\n')[0]);
+    assert.equal(stdioReply.id, 99);
+    assert.equal(stdioReply.result.threads.length, 1);
+    console.log('PASS 60. Local JSON-RPC 2.0 App-Server supports stdio + authenticated loopback HTTP, streaming events, and persistent multi-turn threads');
   }
 }
 

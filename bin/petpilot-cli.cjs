@@ -23,8 +23,8 @@ function loadBundledModules() {
   const { buildSync } = require('esbuild');
   const cacheDir = path.join(os.tmpdir(), 'petpilot-cli-cache');
   fs.mkdirSync(cacheDir, { recursive: true });
-  const outFile = path.join(cacheDir, 'cli-core-v2.cjs');
-  const mtimeFile = path.join(cacheDir, 'cli-core-v2.mtime');
+  const outFile = path.join(cacheDir, 'cli-core-v3.cjs');
+  const mtimeFile = path.join(cacheDir, 'cli-core-v3.mtime');
 
   const sources = [
     path.join(repoRoot, 'src/main/agent/projectContext.ts'),
@@ -32,6 +32,9 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/tools/codexVerifyAndReview.ts'),
     path.join(repoRoot, 'src/main/agent/tools/gitOpsTool.ts'),
     path.join(repoRoot, 'src/main/agent/headlessAgentEngine.ts'),
+    path.join(repoRoot, 'src/main/agent/codexAppServer.ts'),
+    path.join(repoRoot, 'src/main/agent/agentSkillsLoader.ts'),
+    path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
     path.join(repoRoot, 'src/main/drivers/statefulShell.ts'),
     path.join(repoRoot, 'src/main/store/undoLedger.ts')
@@ -47,6 +50,7 @@ function loadBundledModules() {
           "export { executeVerifyProject, inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
           "export { executeGitOpsTool } from './src/main/agent/tools/gitOpsTool';",
           "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
+          "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
           "export { ActionUndoLedger } from './src/main/store/undoLedger';"
         ].join('\n'),
         resolveDir: repoRoot,
@@ -114,6 +118,7 @@ async function main() {
         '  petpilot patch   [--cwd <dir>] [--file <diff>] [--dry-run] [--json]  Apply atomic Codex/Unified patch',
         '  petpilot agent   "<prompt>" [options]                                Run full headless AI coding loop with tools',
         '  petpilot exec    "<prompt>" [options]                                Alias of `petpilot agent`',
+        '  petpilot serve   [--stdio | --port <n>] [--token <secret>]           Start Codex-style JSON-RPC 2.0 App-Server',
         '',
         'Agent Options:',
         '  --sandbox read-only|workspace-write|danger-full-access   Kernel Seatbelt sandbox tier (default: workspace-write)',
@@ -262,6 +267,32 @@ async function main() {
       printOut(asJson ? res : (res.ok ? res.finalOutput : res.error || res.finalOutput), asJson);
     }
     process.exitCode = res.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'serve') {
+    const server = new core.CodexAppServer({
+      sessionsDir: typeof flags['sessions-dir'] === 'string' ? path.resolve(cwd, flags['sessions-dir']) : undefined,
+      baseUrl: typeof flags['base-url'] === 'string' ? flags['base-url'] : process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL,
+      apiKey: typeof flags['api-key'] === 'string' ? flags['api-key'] : process.env.PETPILOT_API_KEY || process.env.OPENAI_API_KEY,
+      model: typeof flags.model === 'string' ? flags.model : process.env.PETPILOT_MODEL
+    });
+
+    if (flags.stdio || !flags.port) {
+      server.attachStdio(process.stdin, process.stdout);
+      process.stderr.write('PetPilot JSON-RPC 2.0 App-Server listening on stdio\n');
+      return;
+    }
+
+    const port = Number(flags.port) || 48120;
+    const token = typeof flags.token === 'string' ? flags.token : undefined;
+    const httpSrv = await server.listenHttp({ port, token });
+    printOut(
+      asJson
+        ? { ok: true, transport: 'http', url: httpSrv.url, rpcEndpoint: `${httpSrv.url}/rpc`, eventsEndpoint: `${httpSrv.url}/events` }
+        : `PetPilot JSON-RPC 2.0 App-Server listening on ${httpSrv.url} (POST /rpc, GET /events, GET /health)`,
+      asJson
+    );
     return;
   }
 

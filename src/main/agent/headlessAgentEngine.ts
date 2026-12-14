@@ -4,6 +4,7 @@ import type { SandboxMode } from '../../shared/types';
 import { StatefulWorkspaceTools } from '../drivers/statefulShell';
 import { queryCodeSymbols } from './codeSymbols';
 import { evaluateExecPolicy } from './execPolicy';
+import { formatSteeringInjection, type TurnSteeringQueue } from './planAndSteering';
 import { buildCodexProjectPromptBlock } from './projectContext';
 import { advancedGrepSearch, applyCodexPatch } from './tools/codexPatchEngine';
 import { executeVerifyProject, inspectGitDiffForReview } from './tools/codexVerifyAndReview';
@@ -36,6 +37,10 @@ export interface HeadlessAgentOptions {
   allowNetwork?: boolean;
   maxRounds?: number;
   outputSchema?: Record<string, unknown>;
+  initialMessages?: Array<Record<string, unknown>>;
+  threadId?: string;
+  steeringQueue?: TurnSteeringQueue;
+  signal?: AbortSignal;
   onEvent?: (event: HeadlessAgentEvent) => void;
   fetchImpl?: typeof fetch;
 }
@@ -51,6 +56,7 @@ export interface HeadlessAgentResult {
   parsedOutput?: unknown;
   schemaValid?: boolean;
   schemaErrors?: string[];
+  updatedMessages?: Array<Record<string, unknown>>;
   events: HeadlessAgentEvent[];
   error?: string;
 }
@@ -295,8 +301,12 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
     .filter(Boolean)
     .join('\n\n');
 
+  const priorMessages = Array.isArray(opts.initialMessages)
+    ? opts.initialMessages.filter((m) => m && m.role !== 'system')
+    : [];
   const messages: Record<string, unknown>[] = [
     { role: 'system', content: systemPrompt },
+    ...priorMessages,
     { role: 'user', content: opts.prompt }
   ];
 
@@ -312,10 +322,22 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
 
   const baseUrl = opts.baseUrl.replace(/\/+$/, '');
   const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+  const snapshotHistory = () => messages.filter((m) => m.role !== 'system');
 
   try {
     for (let round = 1; round <= maxRounds; round++) {
+      if (opts.signal?.aborted) {
+        const msg = '任务已被外部中断';
+        emit('turn.error', { error: msg, round, aborted: true });
+        return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events, error: msg };
+      }
       rounds = round;
+      if (opts.steeringQueue && opts.threadId) {
+        const steers = opts.steeringQueue.drain(opts.threadId);
+        if (steers.length > 0) {
+          messages.push({ role: 'user', content: formatSteeringInjection(steers) });
+        }
+      }
       emit('turn.round', { round, maxRounds });
 
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -324,6 +346,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
       const resp = await doFetch(endpoint, {
         method: 'POST',
         headers,
+        signal: opts.signal,
         body: JSON.stringify({
           model: opts.model,
           temperature: 0.1,
@@ -337,7 +360,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
         const errBody = await resp.text().catch(() => '');
         const msg = `模型接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
         emit('turn.error', { error: msg, round });
-        return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, events, error: msg };
+        return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events, error: msg };
       }
 
       const data = (await resp.json()) as any;
@@ -367,6 +390,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             continue;
           }
 
+          messages.push({ role: 'assistant', content });
           emit('turn.completed', { ok: schemaValid, rounds, toolCallsCount, schemaValid });
           return {
             ok: schemaValid,
@@ -379,13 +403,15 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             parsedOutput: parsed.value,
             schemaValid,
             schemaErrors,
+            updatedMessages: snapshotHistory(),
             events,
             error: schemaValid ? undefined : `Schema 校验未通过：${schemaErrors.join('; ')}`
           };
         }
 
+        messages.push({ role: 'assistant', content });
         emit('turn.completed', { ok: true, rounds, toolCallsCount });
-        return { ok: true, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, events };
+        return { ok: true, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events };
       }
 
       messages.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });
