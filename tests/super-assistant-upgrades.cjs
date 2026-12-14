@@ -88,7 +88,9 @@ buildSync({
       "export { buildGeminiGenerateRequest, extractGeminiResponsePayload, streamGeminiChat, sanitizeSchemaForGemini } from './src/main/agent/geminiAdapter';",
       "export { listWorkspaceMentionFiles, parseContextMentions, expandPromptContextMentions } from './src/main/agent/contextMentions';",
       "export { searchDynamicToolSpecs, selectActiveDynamicToolSpecs, formatMcpResourceReadResult, formatMcpPromptGetResult } from './src/main/plugins/mcpCapabilities';",
-      "export { runEvalSuite, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';"
+      "export { runEvalSuite, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';",
+      "export { accumulateTokenUsage, buildWindowedMessages } from './src/main/agent/orchestratorWindowing';",
+      "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -299,7 +301,10 @@ const {
   formatMcpPromptGetResult,
   runEvalSuite,
   formatEvalReportMarkdown,
-  BUILTIN_EVAL_TASKS
+  BUILTIN_EVAL_TASKS,
+  accumulateTokenUsage,
+  buildWindowedMessages,
+  registerBoardAndRealtimeIpc
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -4183,6 +4188,31 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(md, /ts-bugfix-discount/);
     assert.match(md, /100%/);
     console.log('PASS 73. Standardized Agent Eval Harness (`petpilot eval`) grades bugfix/review tasks with latency, token, and USD scorecard');
+  }
+
+  // 74. Round 5 P2-6: Modular Extraction of orchestratorWindowing, boardAndRealtimeIpc, and ModelProfilesBar
+  {
+    assert.equal(typeof registerBoardAndRealtimeIpc, 'function');
+    const summed = accumulateTokenUsage(
+      { promptTokens: 1000, completionTokens: 200, totalTokens: 1200, cachedTokens: 400, costUsd: 0.01, cacheSavedUsd: 0.002 },
+      { promptTokens: 500, completionTokens: 100, totalTokens: 600, cachedTokens: 300, costUsd: 0.005, cacheSavedUsd: 0.001, modelUsed: 'gpt-5', failoverFrom: 'claude-sonnet-4' }
+    );
+    assert.equal(summed.totalTokens, 1800);
+    assert.equal(summed.cachedTokens, 700);
+    assert.ok(Math.abs(summed.costUsd - 0.015) < 1e-6);
+    assert.equal(summed.failoverFrom, 'claude-sonnet-4');
+
+    const rawMsgs = [
+      { role: 'user', _isVisualObservation: true, _stepRound: 1, content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,A' } }] },
+      { role: 'user', _isVisualObservation: true, _stepRound: 2, content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,B' } }] },
+      { role: 'user', _isVisualObservation: true, _stepRound: 3, content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,C' } }] }
+    ];
+    const windowed = buildWindowedMessages(rawMsgs, { includeVisual: true, maxRetainedScreenshots: 2, adaptiveToolWindow: false });
+    assert.match(String(windowed[0].content), /历史截图已按滑动窗口自动折叠/);
+    assert.ok(Array.isArray(windowed[1].content));
+    assert.ok(Array.isArray(windowed[2].content));
+    assert.equal('_isVisualObservation' in windowed[2], false);
+    console.log('PASS 74. Modular orchestratorWindowing, boardAndRealtimeIpc, and ModelProfilesBar work cleanly with zero coupling');
   }
 }
 

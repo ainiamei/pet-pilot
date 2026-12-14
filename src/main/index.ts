@@ -26,6 +26,7 @@ import { getSharedClipboardHistory } from './memory/clipboardHistory';
 import { getSharedBackgroundProcessManager } from './drivers/backgroundProcessManager';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { registerBrowserIpc } from './ipc/browserIpc';
+import { registerBoardAndRealtimeIpc } from './ipc/boardAndRealtimeIpc';
 import { registerCodexIpc } from './ipc/codexIpc';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
 import { registerPluginsIpc } from './ipc/pluginsIpc';
@@ -78,7 +79,6 @@ import { exportMarkdownDocument, isDocumentFormat, type OfficeDocumentFormat } f
 import { savePastedImage } from './store/imageAttachments';
 import { AppStore } from './store/appStore';
 import { CanvasStore } from './store/canvasStore';
-import { containsMemorySecret, restoreMemory } from './memory/memoryEngine';
 import { AppUpdaterManager } from './updater/autoUpdater';
 import { RealtimeScreenCompanion } from './voice/realtimeCompanion';
 import { VoiceAsrEngine } from './voice/voiceEngine';
@@ -1970,46 +1970,7 @@ function registerIPC(): void {
     return res;
   });
 
-  ipcMain.handle('pilot:add-memory', (_e, data: { category: any; content: string }) => {
-    store.addMemory(data.category, data.content);
-    const next = store.getSettings();
-    broadcastToAll('pilot:settings-updated', next);
-    return next;
-  });
-  ipcMain.handle('pilot:edit-memory', (_e, { id, content }: { id: string; content: string }) => {
-    const clean = typeof content === 'string' ? content.trim().slice(0, 3000) : '';
-    if (!clean) return store.getSettings();
-    if (containsMemorySecret(clean)) throw new Error('记忆中不能保存敏感凭证。');
-    const memories = (store.getSettings().memories ?? []).map((entry) => entry.id === id ?
-      { ...entry, content: clean, embedding: undefined, updatedAt: Date.now() } : entry);
-    const settings = store.updateSettings({ memories });
-    broadcastToAll('pilot:settings-updated', settings);
-    return settings;
-  });
-
-  ipcMain.handle('pilot:restore-memory', (_e, id: string) => {
-    const settings = store.updateSettings({ memories: restoreMemory(store.getSettings().memories ?? [], id) });
-    broadcastToAll('pilot:settings-updated', settings);
-    return settings;
-  });
-
-  ipcMain.handle('pilot:delete-memory', (_e, id: string) => {
-    const next = store.deleteMemory(id);
-    broadcastToAll('pilot:settings-updated', next);
-    return next;
-  });
-
-  ipcMain.handle('pilot:upsert-automation', (_e, auto: any) => {
-    const next = store.upsertAutomation(auto);
-    broadcastToAll('pilot:settings-updated', next);
-    return next;
-  });
-
-  ipcMain.handle('pilot:delete-automation', (_e, id: string) => {
-    const next = store.deleteAutomation(id);
-    broadcastToAll('pilot:settings-updated', next);
-    return next;
-  });
+  registerBoardAndRealtimeIpc({ store, parallelBoard, realtimeCompanion, broadcastToAll });
 
   // Plugin & MCP Marketplace IPC
   ipcMain.handle('pilot:save-mcp-servers', async (_e, servers: MCPServerConfig[]) => {
@@ -2078,61 +2039,6 @@ function registerIPC(): void {
       timeoutMs: 1100
     });
   });
-
-  // P2-A: Parallel Task Board + Git Worktree Hunk Review & Commit IPC
-  ipcMain.handle('pilot:parallel-get-state', () => parallelBoard.getState());
-  ipcMain.handle('pilot:parallel-ai-split', (_e, goalPrompt: string) =>
-    parallelBoard.aiSplitGoalIntoTasks(goalPrompt)
-  );
-  ipcMain.handle('pilot:parallel-dispatch', (_e, tasks: any[]) =>
-    parallelBoard.dispatchTasks(tasks)
-  );
-  ipcMain.handle('pilot:parallel-refresh-diff', (_e, taskId: string) =>
-    parallelBoard.refreshTaskDiff(taskId)
-  );
-  ipcMain.handle(
-    'pilot:parallel-test-heal',
-    (_e, params: { taskId: string; testCommand?: string }) =>
-      parallelBoard.runManualTestAndHeal(params?.taskId, params?.testCommand)
-  );
-  ipcMain.handle(
-    'pilot:parallel-commit-hunks',
-    (_e, params: { taskId: string; selectedHunkIds: string[]; commitMessage: string }) =>
-      parallelBoard.commitSelectedHunks(params)
-  );
-  ipcMain.handle('pilot:parallel-merge', (_e, taskId: string) =>
-    parallelBoard.mergeTaskToWorkspace(taskId)
-  );
-  ipcMain.handle(
-    'pilot:parallel-push-pr',
-    (_e, params: { taskId: string; title?: string; body?: string }) =>
-      parallelBoard.pushBranchAndCreatePr(params)
-  );
-  ipcMain.handle('pilot:parallel-cancel', (_e, taskId: string) =>
-    parallelBoard.cancelTask(taskId)
-  );
-  ipcMain.handle('pilot:parallel-delete', (_e, taskId: string) =>
-    parallelBoard.deleteTask(taskId, true)
-  );
-  ipcMain.handle('pilot:parallel-clear-finished', () => parallelBoard.clearFinishedTasks());
-
-  // P2-B: Full-Duplex Realtime Voice + Live Screen Co-Reading IPC
-  ipcMain.handle('pilot:realtime-get-state', () => realtimeCompanion.getState());
-  ipcMain.handle('pilot:realtime-start', (_e, opts?: any) => realtimeCompanion.startSession(opts));
-  ipcMain.handle('pilot:realtime-stop', () => realtimeCompanion.stopSession());
-  ipcMain.handle('pilot:realtime-update-options', (_e, patch: any) =>
-    realtimeCompanion.updateOptions(patch || {})
-  );
-  ipcMain.handle('pilot:realtime-interrupt', (_e, isVoiceBargeIn = true) =>
-    realtimeCompanion.interrupt(Boolean(isVoiceBargeIn))
-  );
-  ipcMain.handle('pilot:realtime-utterance-wav', (_e, wavBase64: string) =>
-    realtimeCompanion.handleUtteranceWav(wavBase64)
-  );
-  ipcMain.handle('pilot:realtime-utterance-text', (_e, text: string) =>
-    realtimeCompanion.handleTextUtterance(text)
-  );
-  ipcMain.handle('pilot:realtime-refresh-screen', () => realtimeCompanion.refreshScreenPreview());
   ipcMain.handle('pilot:realtime-clear-history', () => realtimeCompanion.clearHistory());
 
   // Global Selection Companion IPC
