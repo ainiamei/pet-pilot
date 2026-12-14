@@ -101,6 +101,7 @@ buildSync({
       "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
       "export { expandInstructionImports, loadClaudePermissionRules, evaluateClaudePermission, discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
       "export { computeProjectMemorySlug, getProjectMemoryDir, saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex, buildProjectAutoMemoryPromptBlock } from './src/main/agent/projectAutoMemory';",
+      "export { TurnRewindManager, normalizeRewindMode, formatRewindChecklist } from './src/main/agent/turnRewindEngine';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -350,6 +351,9 @@ const {
   deleteProjectMemoryNote,
   readProjectMemoryIndex,
   buildProjectAutoMemoryPromptBlock,
+  TurnRewindManager,
+  normalizeRewindMode,
+  formatRewindChecklist,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5104,6 +5108,69 @@ if (mode === 'session') {
     );
     assert.equal(listProjectMemoryNotes(projA, { userHome: memHome }).length, 0);
     console.log('PASS 88. Project-scoped persistent auto-memory isolates per repo, bounds MEMORY.md index, injects into prompts, and works via CLI');
+  }
+
+  // 89. Claude Code Round 8 P1-4: Dual-Dimension Rewind Checkpoints (/rewind both / code_only / chat_only)
+  {
+    const { execFileSync } = require('node:child_process');
+    const rwRepo = path.join(scratch, 'cc-rewind-repo');
+    const cpStoreDir = path.join(scratch, 'cc-rewind-store');
+    fs.mkdirSync(rwRepo, { recursive: true });
+    execFileSync('git', ['init'], { cwd: rwRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@petpilot.local'], { cwd: rwRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'PetPilot Test'], { cwd: rwRepo, stdio: 'ignore' });
+    const appFile = path.join(rwRepo, 'app.ts');
+    fs.writeFileSync(appFile, 'export const VERSION = 1;\n', 'utf-8');
+    execFileSync('git', ['add', 'app.ts'], { cwd: rwRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init v1'], { cwd: rwRepo, stdio: 'ignore' });
+
+    const mgr = new TurnRewindManager(rwRepo, 'sess-rewind-1', { storageDir: cpStoreDir });
+    let msgs = [{ role: 'user', content: 'turn0' }];
+
+    // Turn 1 checkpoint (v1, 1 msg)
+    const cp1 = mgr.recordTurnCheckpoint({ label: 'Implement v2', messageCount: msgs.length });
+    assert.equal(cp1.turnIndex, 1);
+    assert.ok(cp1.gitCheckpointId);
+    fs.writeFileSync(appFile, 'export const VERSION = 2;\n', 'utf-8');
+    const tempGen = path.join(rwRepo, 'temp-gen.ts');
+    fs.writeFileSync(tempGen, 'export const TEMP = true;\n', 'utf-8');
+    msgs.push({ role: 'assistant', content: 'updated to v2' }, { role: 'user', content: 'now v3' });
+
+    // Turn 2 checkpoint (v2 + temp-gen.ts, 3 msgs)
+    const cp2 = mgr.recordTurnCheckpoint({ label: 'Implement v3', messageCount: msgs.length });
+    assert.equal(cp2.turnIndex, 2);
+    fs.writeFileSync(appFile, 'export const VERSION = 3;\n', 'utf-8');
+    msgs.push({ role: 'assistant', content: 'updated to v3' });
+
+    // 1. chat_only rewind to Turn 2: messages roll back to 3, code stays v3
+    const rwChat = mgr.rewindToTurn(2, normalizeRewindMode('chat'), msgs);
+    assert.equal(rwChat.ok, true);
+    assert.equal(rwChat.restoredChat, true);
+    assert.equal(rwChat.restoredCode, false);
+    assert.equal(rwChat.restoredMessages.length, 3);
+    assert.match(fs.readFileSync(appFile, 'utf-8'), /VERSION = 3/);
+    msgs = rwChat.restoredMessages;
+
+    // 2. code_only rewind to Turn 1: code restores to v1 + removes temp-gen.ts, messages remain 3
+    const rwCode = mgr.rewindToTurn(1, normalizeRewindMode('code'), msgs);
+    assert.equal(rwCode.ok, true);
+    assert.equal(rwCode.restoredCode, true);
+    assert.equal(rwCode.restoredChat, false);
+    assert.match(fs.readFileSync(appFile, 'utf-8'), /VERSION = 1/);
+    assert.equal(fs.existsSync(tempGen), false);
+    assert.ok(rwCode.removedUntrackedFiles.includes('temp-gen.ts'));
+    assert.equal(msgs.length, 3);
+
+    // 3. both rewind to Turn 1 after dirty edit: both code AND chat roll back atomically
+    fs.writeFileSync(appFile, 'export const VERSION = 4;\n', 'utf-8');
+    const rwBoth = mgr.rewindToTurn(1, 'both', msgs);
+    assert.equal(rwBoth.ok, true);
+    assert.equal(rwBoth.restoredCode, true);
+    assert.equal(rwBoth.restoredChat, true);
+    assert.match(fs.readFileSync(appFile, 'utf-8'), /VERSION = 1/);
+    assert.equal(rwBoth.restoredMessages.length, 1);
+    assert.match(formatRewindChecklist([cp1, cp2]), /Implement v2/);
+    console.log('PASS 89. Dual-dimension /rewind checkpoints restore code, chat, or both atomically and clean post-checkpoint untracked files');
   }
 }
 

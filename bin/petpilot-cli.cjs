@@ -52,6 +52,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/customAgentsLoader.ts'),
     path.join(repoRoot, 'src/main/agent/claudeCompatLoader.ts'),
     path.join(repoRoot, 'src/main/agent/projectAutoMemory.ts'),
+    path.join(repoRoot, 'src/main/agent/turnRewindEngine.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -80,6 +81,7 @@ function loadBundledModules() {
           "export { discoverCustomAgents } from './src/main/agent/customAgentsLoader';",
           "export { discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
           "export { saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex } from './src/main/agent/projectAutoMemory';",
+          "export { TurnRewindManager, normalizeRewindMode, formatRewindChecklist } from './src/main/agent/turnRewindEngine';",
           "export { getWorkspaceGitChanges, getFileGitDiff } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
@@ -537,8 +539,10 @@ async function main() {
       });
     }
 
+    const rewindMgr = new core.TurnRewindManager(effectiveCwd, thread.id);
+
     process.stdout.write(`🐾 PetPilot Interactive REPL [${thread.id}] (${effectiveCwd} | model=${model} | sandbox=${sandboxMode})\n`);
-    process.stdout.write('输入任务直接对话，或使用 /diff [file] /agents /config /model <m> /sandbox <mode> /plan /init /export /cost /compact /verify /exit\n');
+    process.stdout.write('输入任务直接对话，或使用 /diff [file] /agents /config /memory /rewind [n] [both|code|chat] /model <m> /sandbox <mode> /plan /init /export /cost /compact /verify /exit\n');
 
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: Boolean(process.stdin.isTTY) });
     for await (const rawLine of rl) {
@@ -683,10 +687,31 @@ async function main() {
         process.stdout.write(`${v.summary}\n`);
         continue;
       }
+      if (line === '/rewind' || line.startsWith('/rewind ')) {
+        const parts = line.split(/\s+/).slice(1);
+        if (parts.length === 0) {
+          process.stdout.write(`${core.formatRewindChecklist(rewindMgr.listCheckpoints())}\n`);
+          continue;
+        }
+        const turnIdx = Number(parts[0]);
+        if (!Number.isInteger(turnIdx) || turnIdx < 1) {
+          process.stdout.write('用法：/rewind [轮次编号] [both|code_only|chat_only]\n');
+          continue;
+        }
+        const mode = core.normalizeRewindMode(parts[1] || 'both');
+        const rw = rewindMgr.rewindToTurn(turnIdx, mode, thread.messages);
+        if (rw.ok && rw.restoredChat && Array.isArray(rw.restoredMessages)) {
+          thread.messages = rw.restoredMessages;
+          store.save(thread);
+        }
+        process.stdout.write(`${rw.summary}\n`);
+        continue;
+      }
       if (!baseUrl) {
         process.stdout.write('⚠️ 未配置 --base-url 或 PETPILOT_API_BASE，无法发送推理请求。\n');
         continue;
       }
+      rewindMgr.recordTurnCheckpoint({ label: line.slice(0, 80), messageCount: thread.messages.length });
       const expandedSlash = line.startsWith('/') ? core.expandClaudeSlashCommand(line, effectiveCwd) : null;
       const effectivePrompt = expandedSlash?.matched && expandedSlash.expandedPrompt ? expandedSlash.expandedPrompt : line;
       if (expandedSlash?.matched && expandedSlash.command) {
