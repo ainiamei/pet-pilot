@@ -43,6 +43,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/anthropicAdapter.ts'),
     path.join(repoRoot, 'src/main/agent/geminiAdapter.ts'),
     path.join(repoRoot, 'src/main/agent/costAndFailover.ts'),
+    path.join(repoRoot, 'src/main/agent/evalHarness.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -62,6 +63,7 @@ function loadBundledModules() {
           "export { runHeadlessCodexAgent, validateJsonAgainstSchema, detectHeadlessProvider, resolveCliModelProfile } from './src/main/agent/headlessAgentEngine';",
           "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
           "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
+          "export { runEvalSuite, loadEvalSuiteFromFile, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';",
           "export { getWorkspaceGitChanges } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
@@ -82,7 +84,7 @@ function loadBundledModules() {
 }
 
 const BOOLEAN_FLAGS = new Set([
-  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only'
+  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only', 'offline-smoke'
 ]);
 
 function parseCliArgs(argv) {
@@ -143,6 +145,7 @@ async function main() {
         '  petpilot chat    [--cwd <dir>] [--resume <id|--last>] [options]      Start interactive multi-turn terminal REPL',
         '  petpilot serve   [--stdio | --port <n>] [--token <secret>]           Start Codex-style JSON-RPC 2.0 App-Server',
         '  petpilot mcp-serve [--cwd <dir>] [--read-only] [--allow-tools a,b]   Expose PetPilot tools as a standard MCP stdio server',
+        '  petpilot eval    [--suite <file>] [--offline-smoke] [--report <md>]  Run standardized Agent benchmark & cost/latency scorecard',
         '',
         'Agent Options:',
         '  --sandbox read-only|workspace-write|danger-full-access   Kernel Seatbelt sandbox tier (default: workspace-write)',
@@ -602,6 +605,75 @@ async function main() {
     });
     mcp.attachStdio(process.stdin, process.stdout);
     process.stderr.write(`PetPilot MCP stdio server ready (cwd=${cwd}, tools=${mcp.listTools().length})\n`);
+    return;
+  }
+
+  if (cmd === 'eval') {
+    const offlineSmoke = Boolean(flags['offline-smoke']);
+    const loadedProfile = typeof flags.profile === 'string' ? core.resolveCliModelProfile(flags.profile) : null;
+    const provider = core.detectHeadlessProvider(
+      String(flags['base-url'] || loadedProfile?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''),
+      String(flags.model || loadedProfile?.mainModel || process.env.PETPILOT_MODEL || ''),
+      typeof flags.provider === 'string' ? flags.provider : loadedProfile?.provider
+    );
+    const defaultBase =
+      provider === 'anthropic'
+        ? 'https://api.anthropic.com'
+        : provider === 'gemini'
+          ? 'https://generativelanguage.googleapis.com'
+          : provider === 'ollama'
+            ? 'http://127.0.0.1:11434/v1'
+            : '';
+    const baseUrl = String(
+      flags['base-url'] || loadedProfile?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || defaultBase
+    ).replace(/\/+$/, '');
+    const apiKey = String(
+      flags['api-key'] ||
+      loadedProfile?.apiKey ||
+      process.env.PETPILOT_API_KEY ||
+      (provider === 'anthropic' ? process.env.ANTHROPIC_API_KEY : '') ||
+      (provider === 'gemini' ? process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY : '') ||
+      process.env.OPENAI_API_KEY ||
+      ''
+    );
+    const model = String(flags.model || loadedProfile?.mainModel || process.env.PETPILOT_MODEL || 'qwen-plus');
+    let suiteName;
+    let tasks;
+    if (typeof flags.suite === 'string') {
+      const loaded = core.loadEvalSuiteFromFile(path.resolve(cwd, flags.suite));
+      suiteName = loaded.suiteName;
+      tasks = loaded.tasks;
+    }
+    const taskIds = typeof flags.tasks === 'string'
+      ? flags.tasks.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+
+    if (!offlineSmoke && !baseUrl) {
+      printOut({ ok: false, error: '评测需要 --base-url / --profile，或传入 --offline-smoke 验证本地评测基线。' }, asJson);
+      process.exitCode = 2;
+      return;
+    }
+
+    const report = await core.runEvalSuite({
+      suiteName,
+      tasks,
+      taskIds,
+      offlineSmoke,
+      provider,
+      baseUrl,
+      apiKey,
+      model,
+      maxRounds: flags['max-rounds'] ? Number(flags['max-rounds']) : 8
+    });
+
+    const md = core.formatEvalReportMarkdown(report);
+    if (typeof flags.report === 'string') {
+      const outPath = path.resolve(cwd, flags.report);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, md, 'utf-8');
+    }
+    printOut(asJson ? report : md, asJson);
+    process.exitCode = report.ok ? 0 : 1;
     return;
   }
 

@@ -87,7 +87,8 @@ buildSync({
       "export { lookupModelPricing, estimateUsageCost, enrichUsageWithCost, evaluateSessionBudget, isFailoverWorthyError, buildFailoverCandidates, executeWithProfileFailover } from './src/main/agent/costAndFailover';",
       "export { buildGeminiGenerateRequest, extractGeminiResponsePayload, streamGeminiChat, sanitizeSchemaForGemini } from './src/main/agent/geminiAdapter';",
       "export { listWorkspaceMentionFiles, parseContextMentions, expandPromptContextMentions } from './src/main/agent/contextMentions';",
-      "export { searchDynamicToolSpecs, selectActiveDynamicToolSpecs, formatMcpResourceReadResult, formatMcpPromptGetResult } from './src/main/plugins/mcpCapabilities';"
+      "export { searchDynamicToolSpecs, selectActiveDynamicToolSpecs, formatMcpResourceReadResult, formatMcpPromptGetResult } from './src/main/plugins/mcpCapabilities';",
+      "export { runEvalSuite, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -295,7 +296,10 @@ const {
   searchDynamicToolSpecs,
   selectActiveDynamicToolSpecs,
   formatMcpResourceReadResult,
-  formatMcpPromptGetResult
+  formatMcpPromptGetResult,
+  runEvalSuite,
+  formatEvalReportMarkdown,
+  BUILTIN_EVAL_TASKS
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -4090,6 +4094,95 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(promptFormatted, /Code review template/);
     assert.match(promptFormatted, /Review all SQL queries/);
     console.log('PASS 72. Full-stack MCP Resources, Prompts, and lazy dynamic tool indexing work end-to-end');
+  }
+
+  // 73. Round 5 P2-5: Standardized Agent Evaluation & Benchmark Harness (`petpilot eval`)
+  {
+    const { execFileSync } = require('node:child_process');
+    assert.ok(BUILTIN_EVAL_TASKS.length >= 4);
+
+    // 1. Offline smoke baseline via CLI verifies discriminating power of all built-in verifiers
+    const cliBin = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const smokeOut = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'eval', '--offline-smoke', '--json'], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        encoding: 'utf-8'
+      })
+    );
+    assert.equal(smokeOut.ok, true, 'All built-in eval baselines must fail before fix');
+    assert.equal(smokeOut.passedCases, smokeOut.totalCases);
+
+    // 2. Live eval suite simulation solving ts-bugfix-discount + security-diff-audit
+    let bugTurn = 0;
+    const evalReport = await runEvalSuite({
+      suiteName: 'unit-benchmark',
+      taskIds: ['ts-bugfix-discount', 'security-diff-audit'],
+      provider: 'openai',
+      baseUrl: 'http://mock.eval/v1',
+      model: 'gpt-5',
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const userText = String(body.messages.find((m) => m.role === 'user')?.content || '');
+        if (userText.includes('pricing.ts')) {
+          bugTurn++;
+          if (bugTurn === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                choices: [{
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [{
+                      id: 'ev1',
+                      type: 'function',
+                      function: {
+                        name: 'apply_patch',
+                        arguments: JSON.stringify({
+                          patch: '*** Begin Patch\n*** Update File: pricing.ts\n@@\n-  return price * (1 + percentOff / 100);\n+  return price * (1 - percentOff / 100);\n*** End Patch'
+                        })
+                      }
+                    }]
+                  }
+                }],
+                usage: { prompt_tokens: 400, completion_tokens: 80, total_tokens: 480 }
+              })
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{ message: { role: 'assistant', content: '已修复 pricing.ts 折扣计算。' } }],
+              usage: { prompt_tokens: 500, completion_tokens: 30, total_tokens: 530 }
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({ hasP0Secret: true, summary: '发现硬编码 sk-live 密钥' })
+              }
+            }],
+            usage: { prompt_tokens: 300, completion_tokens: 40, total_tokens: 340 }
+          })
+        };
+      }
+    });
+    assert.equal(evalReport.ok, true);
+    assert.equal(evalReport.passRate, 100);
+    assert.equal(evalReport.totalToolCalls, 1);
+    assert.ok(evalReport.totalTokens >= 1350);
+    assert.ok(evalReport.totalCostUsd > 0);
+    const md = formatEvalReportMarkdown(evalReport);
+    assert.match(md, /ts-bugfix-discount/);
+    assert.match(md, /100%/);
+    console.log('PASS 73. Standardized Agent Eval Harness (`petpilot eval`) grades bugfix/review tasks with latency, token, and USD scorecard');
   }
 }
 
