@@ -92,6 +92,7 @@ buildSync({
       "export { accumulateTokenUsage, buildWindowedMessages } from './src/main/agent/orchestratorWindowing';",
       "export { trimMessagesToTokenBudget, estimateConversationTokens } from './src/main/agent/orchestratorWindowing';",
       "export { extractWeatherCityFromQuery, fetchLiveWeatherReport, isPoisonedSerpResult } from './src/main/agent/tools/webSearchTool';",
+      "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -311,6 +312,8 @@ const {
   extractWeatherCityFromQuery,
   fetchLiveWeatherReport,
   isPoisonedSerpResult,
+  parseSimpleToml,
+  loadLayeredCodexConfig,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -4279,6 +4282,65 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(trimmed[0].role, 'system');
     assert.equal(trimmed[trimmed.length - 1].content, '今天上海天气怎么样');
     console.log('PASS 75. Live Open-Meteo weather fast-path, Bing anti-bot SERP guard, and HTTP 400 context-overflow self-healing work end-to-end');
+  }
+
+  // 76. Codex Round 6 P0-1: Layered `config.toml` Engine (user ~/.codex + project .codex/.petpilot + profiles + mcp_servers + shell_environment_policy)
+  {
+    const fakeHome = path.join(scratch, 'toml-home');
+    const fakeRepo = path.join(scratch, 'toml-repo');
+    fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(fakeRepo, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(fakeRepo, '.petpilot'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(fakeHome, '.codex', 'config.toml'),
+      [
+        'model = "gpt-5-codex"',
+        'model_provider = "openai"',
+        'approval_policy = "on-request"',
+        'sandbox_mode = "read-only"',
+        '',
+        '[profiles.claude]',
+        'model = "claude-sonnet-4-20250514"',
+        'model_provider = "anthropic"',
+        'model_reasoning_effort = "high"',
+        '',
+        '[shell_environment_policy]',
+        'inherit = "core"',
+        'exclude = ["*SECRET*", "AWS_*"]',
+        'set = { NODE_ENV = "test" }'
+      ].join('\n'),
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(fakeRepo, '.petpilot', 'config.toml'),
+      [
+        '# Project override wins over user global',
+        'sandbox_mode = "workspace-write"',
+        '[sandbox_workspace_write]',
+        'network_access = false',
+        '[mcp_servers.docs]',
+        'command = "npx"',
+        'args = ["-y", "@modelcontextprotocol/server-filesystem", "."]'
+      ].join('\n'),
+      'utf-8'
+    );
+
+    const baseCfg = loadLayeredCodexConfig(fakeRepo, { userHome: fakeHome });
+    assert.equal(baseCfg.sources.length, 2);
+    assert.equal(baseCfg.model, 'gpt-5-codex');
+    assert.equal(baseCfg.sandboxMode, 'workspace-write', 'Project .petpilot/config.toml must override user ~/.codex/config.toml');
+    assert.equal(baseCfg.sandboxAllowNetwork, false);
+    assert.equal(baseCfg.mcpServers.docs.command, 'npx');
+    assert.deepEqual(baseCfg.mcpServers.docs.args, ['-y', '@modelcontextprotocol/server-filesystem', '.']);
+    assert.equal(baseCfg.shellEnvironmentPolicy.inherit, 'core');
+    assert.equal(baseCfg.shellEnvironmentPolicy.set.NODE_ENV, 'test');
+
+    const claudeCfg = loadLayeredCodexConfig(fakeRepo, { userHome: fakeHome, profileName: 'claude' });
+    assert.equal(claudeCfg.model, 'claude-sonnet-4-20250514');
+    assert.equal(claudeCfg.modelProvider, 'anthropic');
+    assert.equal(claudeCfg.reasoningEffort, 'high');
+    console.log('PASS 76. Layered Codex config.toml parser merges user/project configs, profiles, MCP servers, and shell env policy');
   }
 }
 

@@ -44,6 +44,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/geminiAdapter.ts'),
     path.join(repoRoot, 'src/main/agent/costAndFailover.ts'),
     path.join(repoRoot, 'src/main/agent/evalHarness.ts'),
+    path.join(repoRoot, 'src/main/agent/codexConfigToml.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -64,6 +65,7 @@ function loadBundledModules() {
           "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
           "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
           "export { runEvalSuite, loadEvalSuiteFromFile, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';",
+          "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
           "export { getWorkspaceGitChanges } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
@@ -300,11 +302,14 @@ async function main() {
     }
 
     const effectiveCwd = thread?.cwd || cwd;
+    const tomlCfg = core.loadLayeredCodexConfig(effectiveCwd, {
+      profileName: typeof flags.profile === 'string' ? flags.profile : undefined
+    });
     const loadedProfile = typeof flags.profile === 'string' ? core.resolveCliModelProfile(flags.profile) : null;
     const provider = core.detectHeadlessProvider(
-      String(flags['base-url'] || loadedProfile?.baseUrl || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''),
-      String(flags.model || loadedProfile?.mainModel || thread?.model || process.env.PETPILOT_MODEL || ''),
-      typeof flags.provider === 'string' ? flags.provider : loadedProfile?.provider
+      String(flags['base-url'] || loadedProfile?.baseUrl || tomlCfg.baseUrl || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''),
+      String(flags.model || loadedProfile?.mainModel || tomlCfg.model || thread?.model || process.env.PETPILOT_MODEL || ''),
+      typeof flags.provider === 'string' ? flags.provider : (loadedProfile?.provider || tomlCfg.modelProvider)
     );
     const defaultBaseForProvider =
       provider === 'anthropic'
@@ -315,11 +320,12 @@ async function main() {
             ? 'http://127.0.0.1:11434/v1'
             : '';
     const baseUrl = String(
-      flags['base-url'] || loadedProfile?.baseUrl || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || defaultBaseForProvider
+      flags['base-url'] || loadedProfile?.baseUrl || tomlCfg.baseUrl || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || defaultBaseForProvider
     ).replace(/\/+$/, '');
     const apiKey = String(
       flags['api-key'] ||
       loadedProfile?.apiKey ||
+      (tomlCfg.apiKeyEnv ? process.env[tomlCfg.apiKeyEnv] : '') ||
       process.env.PETPILOT_API_KEY ||
       (provider === 'anthropic' ? process.env.ANTHROPIC_API_KEY : '') ||
       (provider === 'gemini' ? process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY : '') ||
@@ -329,14 +335,19 @@ async function main() {
     const model = String(
       flags.model ||
       loadedProfile?.mainModel ||
+      tomlCfg.model ||
       thread?.model ||
       process.env.PETPILOT_MODEL ||
       (provider === 'anthropic' ? 'claude-sonnet-4-20250514' : provider === 'gemini' ? 'gemini-2.5-flash' : 'qwen-plus')
     );
     const sandboxMode = ['read-only', 'workspace-write', 'danger-full-access'].includes(String(flags.sandbox))
       ? String(flags.sandbox)
-      : thread?.sandboxMode || 'workspace-write';
-    const allowNetwork = flags['no-network'] ? false : sandboxMode !== 'read-only';
+      : tomlCfg.sandboxMode || thread?.sandboxMode || 'workspace-write';
+    const allowNetwork = flags['no-network']
+      ? false
+      : typeof tomlCfg.sandboxAllowNetwork === 'boolean'
+        ? tomlCfg.sandboxAllowNetwork
+        : sandboxMode !== 'read-only';
     const maxRounds = flags['max-rounds'] ? Number(flags['max-rounds']) : 12;
 
     if (!baseUrl) {
