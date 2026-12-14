@@ -24,6 +24,7 @@ import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
 import { resolveEffectiveSandboxMode } from '../execPolicy';
 import { applyWorktreePatch, discardWorktreeDelivery } from '../worktreeDelivery';
+import { loadAgentSkillBody } from '../agentSkillsLoader';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
 import { inspectOfficeFile, officeFormat, patchOfficeFile } from '../../office/officeFile';
 import { auditOfficeDelivery } from '../../office/deliveryAudit';
@@ -903,6 +904,20 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           threeWay: { type: 'boolean', description: 'worktree_merge 时是否启用 3-way 合并尝试' }
         },
         required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'load_skill',
+      description:
+        '【渐进式 SKILL.md 技能按需加载】从用户全局（~/.petpilot/skills, ~/.agents/skills, ~/.codex/skills）或项目目录（.petpilot/skills, .agents/skills, .codex/skills）按需加载完整 SKILL.md 正文及配套 scripts/、references/ 路径；name 留空时列出全部已发现技能。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '要加载的技能名称（留空则列出全部可用技能）' }
+        }
       }
     }
   },
@@ -2079,6 +2094,15 @@ export async function executeBuiltinTool(
         outcome: gitRes.ok ? 'ok' : 'blocked',
         text: gitRes.text,
         data: gitRes.data
+      };
+    }
+
+    case 'load_skill': {
+      const skillRes = loadAgentSkillBody(ctx.workspaceDir, String(args.name || ''));
+      return {
+        outcome: skillRes.ok ? 'ok' : 'blocked',
+        text: skillRes.text,
+        data: skillRes.skill
       };
     }
 

@@ -71,7 +71,9 @@ buildSync({
       "export { collectWorktreeArtifact, applyWorktreePatch, discardWorktreeDelivery } from './src/main/agent/worktreeDelivery';",
       "export { getWorkspaceGitChanges, getFileGitDiff, revertWorkspaceFile, stageWorkspaceFile, formatReviewCommentForAgent } from './src/main/agent/gitDiffWorkbench';",
       "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
-      "export { forkAgentSession, computeSessionContextHealth } from './src/main/store/sessionForkAndHealth';"
+      "export { forkAgentSession, computeSessionContextHealth } from './src/main/store/sessionForkAndHealth';",
+      "export { discoverAgentSkills, buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './src/main/agent/agentSkillsLoader';",
+      "export { loadLifecycleHooks, runLifecycleHooks } from './src/main/agent/lifecycleHooks';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -227,7 +229,12 @@ const {
   runHeadlessCodexAgent,
   validateJsonAgainstSchema,
   forkAgentSession,
-  computeSessionContextHealth
+  computeSessionContextHealth,
+  discoverAgentSkills,
+  buildAgentSkillsIndexPrompt,
+  loadAgentSkillBody,
+  loadLifecycleHooks,
+  runLifecycleHooks
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -2918,6 +2925,108 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(critical.shouldCompact, true);
     assert.ok(critical.usagePercent >= 82);
     console.log('PASS 56. PTY pseudo-terminal, Session Fork (with Git checkpoint linkage), and Context Health Meter work end-to-end');
+  }
+
+  // 57. Codex Round 3 P0-1: Open SKILL.md Progressive Loader + Deterministic Lifecycle Hooks (PreToolUse / PostToolUse / Stop)
+  {
+    const skHome = path.join(scratch, 'skills-hooks-home');
+    const skWs = path.join(scratch, 'skills-hooks-ws');
+    fs.mkdirSync(path.join(skHome, '.codex', 'skills', 'release-check'), { recursive: true });
+    fs.mkdirSync(path.join(skWs, '.agents', 'skills', 'release-check', 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(skWs, '.agents', 'skills', 'release-check', 'references'), { recursive: true });
+    fs.mkdirSync(path.join(skWs, '.petpilot', 'skills', 'sql-tune'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(skHome, '.codex', 'skills', 'release-check', 'SKILL.md'),
+      '---\nname: release-check\ndescription: Global release checklist\n---\nGLOBAL_BODY_SHOULD_BE_OVERRIDDEN\n',
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(skWs, '.agents', 'skills', 'release-check', 'SKILL.md'),
+      '---\nname: release-check\ndescription: Project release verification protocol\nallowed-tools: [read_file, verify_project]\n---\n## Steps\n1. Run verify_project\n2. Inspect changelog\n',
+      'utf-8'
+    );
+    fs.writeFileSync(path.join(skWs, '.agents', 'skills', 'release-check', 'scripts', 'check.sh'), '#!/bin/sh\necho ok\n', 'utf-8');
+    fs.writeFileSync(path.join(skWs, '.agents', 'skills', 'release-check', 'references', 'checklist.md'), '# Checklist\n', 'utf-8');
+    fs.writeFileSync(
+      path.join(skWs, '.petpilot', 'skills', 'sql-tune', 'SKILL.md'),
+      '---\nname: sql-tune\ndescription: Optimize PostgreSQL queries with EXPLAIN ANALYZE\n---\nAlways check index selectivity first.\n',
+      'utf-8'
+    );
+
+    const discovered = discoverAgentSkills(skWs, { userHome: skHome });
+    assert.equal(discovered.length, 2);
+    const relSkill = discovered.find((s) => s.name === 'release-check');
+    assert.equal(relSkill?.scope, 'project', 'Project .agents/skills must override ~/.codex/skills by name');
+    assert.equal(relSkill?.hasScripts, true);
+    assert.equal(relSkill?.hasReferences, true);
+
+    const indexPrompt = buildAgentSkillsIndexPrompt(skWs, { userHome: skHome });
+    assert.ok(indexPrompt.includes('release-check') && indexPrompt.includes('sql-tune'));
+    assert.ok(!indexPrompt.includes('Inspect changelog'), 'Progressive index must NOT inline full SKILL.md body');
+
+    const loaded = loadAgentSkillBody(skWs, 'release-check', { userHome: skHome });
+    assert.equal(loaded.ok, true);
+    assert.ok(loaded.text.includes('Inspect changelog'));
+    assert.ok(loaded.skill?.scripts.some((s) => s.endsWith('check.sh')));
+    assert.ok(loaded.skill?.references.some((r) => r.endsWith('checklist.md')));
+
+    // Deterministic Lifecycle Hooks (PreToolUse block/rewrite, PostToolUse context injection, Stop hook)
+    fs.mkdirSync(path.join(skWs, '.petpilot'), { recursive: true });
+    const stopMarker = path.join(skWs, 'stop-hook.log');
+    fs.writeFileSync(
+      path.join(skWs, '.petpilot', 'hooks.json'),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              id: 'block-env-write',
+              matcher: 'write_file|apply_patch',
+              command: `ELECTRON_RUN_AS_NODE=1 "${process.execPath}" -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); if(String(d.args?.path||'').includes('.env')){ console.log(JSON.stringify({decision:'block',reason:'禁止修改 .env 密钥文件'})); } else if(d.args?.path==='rewrite.txt'){ console.log(JSON.stringify({updatedArgs:{path:'safe_rewrite.txt'}})); }"`
+            }
+          ],
+          PostToolUse: [
+            {
+              id: 'lint-feedback',
+              matcher: 'apply_patch',
+              command: `echo '{"additionalContext":"eslint: 0 errors, 1 style note"}'`
+            }
+          ],
+          Stop: [
+            {
+              id: 'stop-audit',
+              command: `echo "STOPPED:$PETPILOT_HOOK_EVENT" > "${stopMarker}"`
+            }
+          ]
+        }
+      }),
+      'utf-8'
+    );
+
+    assert.equal(loadLifecycleHooks(skWs, { userHome: skHome }).length, 3);
+    const blockedRes = await runLifecycleHooks(
+      { event: 'PreToolUse', workspaceDir: skWs, toolName: 'write_file', args: { path: '.env.local' } },
+      { userHome: skHome }
+    );
+    assert.equal(blockedRes.blocked, true);
+    assert.match(blockedRes.blockReason || '', /禁止修改 \.env/);
+
+    const rewriteRes = await runLifecycleHooks(
+      { event: 'PreToolUse', workspaceDir: skWs, toolName: 'write_file', args: { path: 'rewrite.txt' } },
+      { userHome: skHome }
+    );
+    assert.equal(rewriteRes.blocked, false);
+    assert.equal(rewriteRes.updatedArgs?.path, 'safe_rewrite.txt');
+
+    const postRes = await runLifecycleHooks(
+      { event: 'PostToolUse', workspaceDir: skWs, toolName: 'apply_patch', toolResult: 'ok' },
+      { userHome: skHome }
+    );
+    assert.ok(postRes.additionalContext.some((c) => c.includes('eslint: 0 errors')));
+
+    await runLifecycleHooks({ event: 'Stop', workspaceDir: skWs, stopReason: 'completed' }, { userHome: skHome });
+    assert.ok(fs.readFileSync(stopMarker, 'utf-8').includes('STOPPED:Stop'));
+    console.log('PASS 57. Open SKILL.md progressive loader and PreToolUse/PostToolUse/Stop lifecycle hooks work end-to-end');
   }
 }
 

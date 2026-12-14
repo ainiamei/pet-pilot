@@ -7,6 +7,8 @@ import { compactToolSpecsForLocalModel, packSystemPromptSections } from './conte
 import { appendTurnTelemetry, type TelemetryRouteKind } from '../store/telemetryStore';
 import { getSharedUndoLedger } from '../store/undoLedger';
 import { buildCodexProjectPromptBlock } from './projectContext';
+import { buildAgentSkillsIndexPrompt } from './agentSkillsLoader';
+import { runLifecycleHooks } from './lifecycleHooks';
 import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
 import {
   buildPlanApprovalAction,
@@ -1665,6 +1667,14 @@ export class AgentOrchestrator {
               ? buildCodexProjectPromptBlock(session.workspaceDir, session.currentCwd)
               : ''
           },
+          {
+            id: 'agent_skills_index',
+            priority: 3,
+            localMaxChars: 700,
+            content: !restricted && !handoffOrigin && !isolated
+              ? buildAgentSkillsIndexPrompt(session.workspaceDir)
+              : ''
+          },
           { id: 'lessons', priority: 3, localMaxChars: 600, content: lesson?.hints.length ? ['【相似任务的核验经验】', ...lesson.hints].join('\n') : '' },
           { id: 'memory', priority: 3, localMaxChars: 800, content: memoryBlock },
           { id: 'rag', priority: 3, localMaxChars: 1000, content: ragBlock },
@@ -2356,6 +2366,23 @@ ${message.attachmentDescription}` : '';
                 throw new Error(planGate.reason || '只读规划模式禁止执行该变更操作。');
               }
             }
+            if (!restricted) {
+              const preHook = await runLifecycleHooks({
+                event: 'PreToolUse',
+                sessionId: session.id,
+                workspaceDir: session.workspaceDir,
+                cwd: session.currentCwd || session.workspaceDir,
+                toolName: tc.name,
+                args: parsedArgs
+              });
+              if (preHook.blocked) {
+                throw new Error(`生命周期 Hook (PreToolUse) 拦截：${preHook.blockReason || '策略不允许执行该操作'}`);
+              }
+              if (preHook.updatedArgs) {
+                parsedArgs = preHook.updatedArgs;
+                callEntry.args = parsedArgs;
+              }
+            }
             if (firstReadTools && (!firstReadTools.has(requested.name) || mutating)) {
               throw new Error('当前先读取指定来源。后续步骤会根据这次读取结果重新规划。');
             }
@@ -2841,6 +2868,21 @@ ${message.attachmentDescription}` : '';
               callEntry.durationMs = Date.now() - startTs;
               callEntry.result = enterRequested && parsedArgs.pressEnter === false
                 ? `${browserEffects.draftOnly ? '按草稿要求取消了回车提交。' : '目标没有关联表单，未发送回车。'}\n${out.text}` : out.text;
+              if (!restricted) {
+                const postHook = await runLifecycleHooks({
+                  event: 'PostToolUse',
+                  sessionId: session.id,
+                  workspaceDir: session.workspaceDir,
+                  cwd: session.currentCwd || session.workspaceDir,
+                  toolName: tc.name,
+                  args: parsedArgs,
+                  toolResult: callEntry.result,
+                  toolError: callEntry.status === 'error'
+                }).catch(() => undefined);
+                if (postHook?.additionalContext.length) {
+                  callEntry.result = `${callEntry.result}\n\n${postHook.additionalContext.join('\n')}`;
+                }
+              }
               const refreshed = await observation.record(tc.name, parsedArgs, out, operationCwd, observedFile);
               if (observationRecovery && refreshed === observationRecovery) {
                 observationRecovery = undefined;
@@ -3063,6 +3105,15 @@ ${message.attachmentDescription}` : '';
         this.activeSessionId = undefined;
         this.steeringQueue.clear(session.id);
         this.stopShakeMonitor();
+      }
+      if (!restricted && !chatOnly) {
+        void runLifecycleHooks({
+          event: 'Stop',
+          sessionId: session.id,
+          workspaceDir: session.workspaceDir,
+          cwd: session.currentCwd || session.workspaceDir,
+          stopReason: assistantMsg.runStatus || 'completed'
+        }).catch(() => {});
       }
       try {
         const telemetryFile = path.join(path.dirname(this.store.getWorkflowFile()), 'telemetry.jsonl');
