@@ -20,6 +20,24 @@ interface DiscoveredSkillItem {
   hasReferences: boolean;
 }
 
+interface CustomAgentItem {
+  name: string;
+  description: string;
+  scope: 'user' | 'project';
+  model?: string;
+  sandboxMode?: string;
+  tools?: string[];
+  sourcePath: string;
+}
+
+interface CodexConfigSnapshot {
+  sources: string[];
+  model?: string;
+  sandboxMode?: string;
+  approvalPolicy?: string;
+  shellEnvironmentPolicy?: { inherit?: string };
+}
+
 export function EngineeringGovernancePanel({
   workspaceDir,
   onNotify
@@ -27,10 +45,12 @@ export function EngineeringGovernancePanel({
   workspaceDir: string;
   onNotify: (msg: string) => void;
 }) {
-  const [subTab, setSubTab] = useState<'execpolicy' | 'hooks' | 'skills'>('execpolicy');
+  const [subTab, setSubTab] = useState<'execpolicy' | 'hooks' | 'skills' | 'agents'>('execpolicy');
   const [rules, setRules] = useState<ExecPolicyRule[]>([]);
   const [hooks, setHooks] = useState<HookRuleItem[]>([]);
   const [skills, setSkills] = useState<DiscoveredSkillItem[]>([]);
+  const [customAgents, setCustomAgents] = useState<CustomAgentItem[]>([]);
+  const [codexCfg, setCodexCfg] = useState<CodexConfigSnapshot | null>(null);
 
   // ExecPolicy form
   const [prefix, setPrefix] = useState('');
@@ -46,14 +66,19 @@ export function EngineeringGovernancePanel({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ep, hk, sk] = await Promise.all([
+      const [ep, hk, sk, cfgSnap] = await Promise.all([
         window.pilotAPI?.listExecPolicyRules?.().catch(() => []),
         window.pilotAPI?.listLifecycleHooks?.().catch(() => []),
-        window.pilotAPI?.discoverAgentSkills?.().catch(() => [])
+        window.pilotAPI?.discoverAgentSkills?.().catch(() => []),
+        window.pilotAPI?.inspectCodexConfig?.().catch(() => null)
       ]);
       if (Array.isArray(ep)) setRules(ep);
       if (Array.isArray(hk)) setHooks(hk);
       if (Array.isArray(sk)) setSkills(sk);
+      if (cfgSnap) {
+        if (Array.isArray(cfgSnap.customAgents)) setCustomAgents(cfgSnap.customAgents);
+        if (cfgSnap.config) setCodexCfg(cfgSnap.config);
+      }
     } catch {
       // ignore
     }
@@ -94,8 +119,8 @@ export function EngineeringGovernancePanel({
   return (
     <div style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid var(--border-subtle, rgba(128,128,128,0.2))' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <strong style={{ fontSize: 13.5 }}>⚙️ 工程治理台（ExecPolicy · Hooks · SKILL.md）</strong>
-        <div style={{ display: 'flex', gap: 6 }}>
+        <strong style={{ fontSize: 13.5 }}>⚙️ 工程治理台（ExecPolicy · Hooks · SKILL.md · 子代理/配置）</strong>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           <button
             type="button"
             className={subTab === 'execpolicy' ? 'btn btn-primary' : 'btn btn-ghost'}
@@ -119,6 +144,14 @@ export function EngineeringGovernancePanel({
             onClick={() => setSubTab('skills')}
           >
             🧩 SKILL.md ({skills.length})
+          </button>
+          <button
+            type="button"
+            className={subTab === 'agents' ? 'btn btn-primary' : 'btn btn-ghost'}
+            style={{ fontSize: 11.5, padding: '3px 9px' }}
+            onClick={() => setSubTab('agents')}
+          >
+            🤖 子代理与配置 ({customAgents.length})
           </button>
           <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5, padding: '3px 8px' }} onClick={() => void refreshAll()}>
             🔄
@@ -379,6 +412,82 @@ export function EngineeringGovernancePanel({
                   >
                     打开
                   </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {subTab === 'agents' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 11.5, opacity: 0.78 }}>
+              分层加载 `.codex/config.toml` / `.petpilot/config.toml` 与 `.agents/agents/*.md` 团队自定义子代理。
+            </span>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ fontSize: 11.5, padding: '3px 10px' }}
+              onClick={async () => {
+                const res = await window.pilotAPI?.initCodexProject?.();
+                onNotify(res?.summary || '已初始化 Codex 工程脚手架');
+                void refreshAll();
+              }}
+            >
+              ✨ 一键初始化脚手架 (/init)
+            </button>
+          </div>
+
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
+              fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 4
+            }}
+          >
+            <div>
+              <strong>📄 生效 `config.toml` 来源：</strong>
+              {codexCfg?.sources?.length ? codexCfg.sources.join(' → ') : '（当前项目未放置 config.toml，使用默认安全策略）'}
+            </div>
+            <div style={{ opacity: 0.8 }}>
+              Shell 凭据隔离：<code>inherit = {codexCfg?.shellEnvironmentPolicy?.inherit || 'core'}</code>
+              {codexCfg?.sandboxMode ? ` · 沙箱=${codexCfg.sandboxMode}` : ''}
+              {codexCfg?.model ? ` · 默认模型=${codexCfg.model}` : ''}
+            </div>
+          </div>
+
+          {customAgents.length === 0 ? (
+            <div style={{ fontSize: 11.5, opacity: 0.65, padding: '6px 0' }}>
+              尚未检测到自定义子代理。点击右上角「一键初始化脚手架」即可生成只读 `code-reviewer` 子代理模板。
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {customAgents.map((a) => (
+                <div
+                  key={`${a.scope}:${a.name}`}
+                  style={{
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
+                    fontSize: 12
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong>🤖 {a.name}</strong>
+                    <span className="tier-tag">{a.scope === 'project' ? '项目级' : '全局'}</span>
+                    {a.sandboxMode && <span className="tier-tag">{a.sandboxMode}</span>}
+                    {a.model && <span className="tier-tag">{a.model}</span>}
+                  </div>
+                  <div style={{ fontSize: 11.5, opacity: 0.78, marginTop: 2 }}>{a.description}</div>
+                  {a.tools?.length ? (
+                    <div style={{ fontSize: 11, opacity: 0.65, marginTop: 2 }}>
+                      工具白名单：{a.tools.join(', ')}
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </div>

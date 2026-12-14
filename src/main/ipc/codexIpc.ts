@@ -2,8 +2,11 @@ import { app, ipcMain, shell } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { discoverAgentSkills } from '../agent/agentSkillsLoader';
+import { loadLayeredCodexConfig } from '../agent/codexConfigToml';
 import { listWorkspaceMentionFiles } from '../agent/contextMentions';
+import { discoverCustomAgents } from '../agent/customAgentsLoader';
 import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from '../agent/execPolicy';
+import { scaffoldCodexProject } from '../agent/projectScaffoldInit';
 import {
   getFileGitDiff,
   getWorkspaceGitChanges,
@@ -96,6 +99,18 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
 
   ipcMain.handle('pilot:mention-files', (_e, data?: { query?: string; cwd?: string }) => {
     return listWorkspaceMentionFiles(data?.cwd || store.getSettings().workspaceDir, data?.query || '', 16);
+  });
+
+  ipcMain.handle('pilot:codex-config-inspect', () => {
+    const ws = store.getSettings().workspaceDir;
+    return {
+      config: loadLayeredCodexConfig(ws),
+      customAgents: discoverCustomAgents(ws)
+    };
+  });
+
+  ipcMain.handle('pilot:codex-project-init', (_e, data?: { force?: boolean }) => {
+    return scaffoldCodexProject(store.getSettings().workspaceDir, { force: Boolean(data?.force) });
   });
 
   ipcMain.handle('pilot:skills-open-dir', async (_e, targetDir?: string) => {

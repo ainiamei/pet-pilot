@@ -275,6 +275,8 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:mcp-get-prompt', data),
   listMentionFiles: (data?: { query?: string; cwd?: string }): Promise<string[]> =>
     ipcRenderer.invoke('pilot:mention-files', data),
+  inspectCodexConfig: () => ipcRenderer.invoke('pilot:codex-config-inspect'),
+  initCodexProject: (data?: { force?: boolean }) => ipcRenderer.invoke('pilot:codex-project-init', data),
   openAgentSkillsDir: (dir?: string) => ipcRenderer.invoke('pilot:skills-open-dir', dir),
   mergeWorktreePatch: (data: { patchPath: string; worktreePath?: string; threeWay?: boolean; repoDir?: string }) =>
     ipcRenderer.invoke('pilot:worktree-merge', data),

@@ -4832,6 +4832,27 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(replOut, /本次 REPL 累计/);
     console.log('PASS 84. ANSI colored unified diff renderer and full interactive REPL commands (/init, /agents, /config, /model, /cost) work end-to-end');
   }
+
+  // 85. Codex Round 7 P2-5: Integrated Governance Snapshot (Scaffold -> config.toml + customAgents + AGENTS.md Prompt Block)
+  {
+    const govWs = path.join(scratch, 'gov-panel-ws');
+    fs.mkdirSync(govWs, { recursive: true });
+    fs.writeFileSync(path.join(govWs, 'pyproject.toml'), '[project]\nname = "demo-py"\n', 'utf-8');
+
+    const initRes = scaffoldCodexProject(govWs);
+    assert.equal(initRes.ok, true);
+    const cfg = loadLayeredCodexConfig(govWs, { userHome: govWs });
+    const agents = discoverCustomAgents(govWs, govWs);
+    const promptBlock = buildCodexProjectPromptBlock(govWs, govWs);
+
+    assert.equal(cfg.sources.length, 1);
+    assert.equal(cfg.shellEnvironmentPolicy.inherit, 'core');
+    assert.equal(agents.length, 1);
+    assert.equal(agents[0].name, 'code-reviewer');
+    assert.match(promptBlock, /AGENTS\.md/);
+    assert.match(promptBlock, /code-reviewer/);
+    console.log('PASS 85. Integrated Engineering Governance pipeline unifies /init scaffold, layered config.toml, and custom subagents');
+  }
 }
 
 app.whenReady().then(async () => {

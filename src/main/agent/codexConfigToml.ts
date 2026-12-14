@@ -255,12 +255,16 @@ export function loadLayeredCodexConfig(
 ): ParsedCodexConfig {
   const home = opts?.userHome ?? os.homedir();
   const root = path.resolve(workspaceDir || process.cwd());
-  const candidates = [
-    path.join(home, '.codex', 'config.toml'),
-    path.join(home, '.petpilot', 'config.toml'),
-    path.join(root, '.codex', 'config.toml'),
-    path.join(root, '.petpilot', 'config.toml')
-  ];
+  const candidates = Array.from(
+    new Set(
+      [
+        path.join(home, '.codex', 'config.toml'),
+        path.join(home, '.petpilot', 'config.toml'),
+        path.join(root, '.codex', 'config.toml'),
+        path.join(root, '.petpilot', 'config.toml')
+      ].map((p) => path.resolve(p))
+    )
+  );
 
   const sources: string[] = [];
   let merged: Record<string, unknown> = {};
