@@ -47,6 +47,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/evalHarness.ts'),
     path.join(repoRoot, 'src/main/agent/codexConfigToml.ts'),
     path.join(repoRoot, 'src/main/agent/prCiTriage.ts'),
+    path.join(repoRoot, 'src/main/agent/projectScaffoldInit.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -70,6 +71,7 @@ function loadBundledModules() {
           "export { runEvalSuite, loadEvalSuiteFromFile, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';",
           "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
           "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
+          "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
           "export { getWorkspaceGitChanges } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
@@ -90,7 +92,7 @@ function loadBundledModules() {
 }
 
 const BOOLEAN_FLAGS = new Set([
-  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only', 'offline-smoke'
+  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only', 'offline-smoke', 'force'
 ]);
 
 function parseCliArgs(argv) {
@@ -142,6 +144,7 @@ async function main() {
         '',
         'Commands:',
         '  petpilot context [--cwd <dir>] [--json]                              Inspect hierarchical AGENTS.md + Repo Map',
+        '  petpilot init    [--cwd <dir>] [--force] [--json]                    Scaffold AGENTS.md, .petpilot/config.toml & starter reviewer agent',
         '  petpilot verify  [--cwd <dir>] [--checks a,b] [--cmd "<c>"] [--json] Run auto-detected build/test/typecheck',
         '  petpilot review  [--cwd <dir>] [--base HEAD~1] [--merge-base main] [--pr <n>] [--staged] [--json]  Run P0/P1/P2 diff audit',
         '  petpilot diagnostics <file...> [--cwd <dir>] [--json]                Run millisecond compiler/syntax diagnostics',
@@ -186,6 +189,13 @@ async function main() {
         : promptBlock || '(未检测到 AGENTS.md 或项目清单)',
       asJson
     );
+    return;
+  }
+
+  if (cmd === 'init') {
+    const res = core.scaffoldCodexProject(cwd, { force: Boolean(flags.force) });
+    printOut(asJson ? res : res.summary, asJson);
+    process.exitCode = res.ok ? 0 : 1;
     return;
   }
 

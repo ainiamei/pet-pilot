@@ -97,6 +97,7 @@ buildSync({
       "export { buildSanitizedShellEnv } from './src/main/security/shellEnvPolicy';",
       "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
       "export { buildOpenAIResponsesRequest, extractOpenAIResponsesPayload, streamOpenAIResponsesChat } from './src/main/agent/openaiResponsesAdapter';",
+      "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -330,6 +331,7 @@ const {
   buildOpenAIResponsesRequest,
   extractOpenAIResponsesPayload,
   streamOpenAIResponsesChat,
+  scaffoldCodexProject,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -4743,6 +4745,43 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(abortedRes.aborted, true);
     assert.ok(elapsed < 3000, `Expected immediate abort under 3s, took ${elapsed}ms`);
     console.log('PASS 82. Streaming spawn shell delivers incremental output chunks and terminates child process groups immediately on AbortSignal');
+  }
+
+  // 83. Codex Round 7 P1-3: One-Click Project Scaffold (`petpilot init`)
+  {
+    const { execFileSync } = require('node:child_process');
+    const initWs = path.join(scratch, 'init-scaffold-ws');
+    fs.mkdirSync(path.join(initWs, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(initWs, 'package.json'),
+      JSON.stringify({ name: 'demo-app', scripts: { build: 'tsc', test: 'vitest run' } }),
+      'utf-8'
+    );
+    fs.writeFileSync(path.join(initWs, 'tsconfig.json'), '{}', 'utf-8');
+
+    const cliBin = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const first = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'init', '--cwd', initWs, '--json'], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        encoding: 'utf-8'
+      })
+    );
+    assert.equal(first.ok, true);
+    assert.deepEqual(first.created, ['AGENTS.md', '.petpilot/config.toml', '.agents/agents/code-reviewer.md']);
+    assert.match(fs.readFileSync(path.join(initWs, 'AGENTS.md'), 'utf-8'), /npm test/);
+
+    // Verify generated config.toml and custom subagent parse cleanly!
+    const parsedToml = loadLayeredCodexConfig(initWs, { userHome: initWs });
+    assert.equal(parsedToml.sandboxMode, 'workspace-write');
+    assert.equal(parsedToml.shellEnvironmentPolicy.inherit, 'core');
+    const reviewer = resolveCustomAgentByName(initWs, 'code-reviewer', initWs);
+    assert.ok(reviewer && reviewer.sandboxMode === 'read-only');
+
+    // Second run without --force must safely skip all 3 files
+    const second = scaffoldCodexProject(initWs);
+    assert.equal(second.created.length, 0);
+    assert.equal(second.skipped.length, 3);
+    console.log('PASS 83. `petpilot init` scaffolds tailored AGENTS.md, config.toml, and read-only code-reviewer subagent safely');
   }
 }
 
