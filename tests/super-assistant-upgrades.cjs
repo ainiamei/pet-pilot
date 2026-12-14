@@ -76,7 +76,9 @@ buildSync({
       "export { loadLifecycleHooks, runLifecycleHooks } from './src/main/agent/lifecycleHooks';",
       "export { isSafeParallelReadOnlyTool, partitionToolCallBatches, runToolBatchesInOrder, extractCachedTokensFromUsage, computeReasoningParams } from './src/main/agent/parallelToolBatch';",
       "export { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './src/main/agent/sessionWorktree';",
-      "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';"
+      "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
+      "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
+      "export { inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -248,7 +250,9 @@ const {
   mergeSessionWorktreeToMain,
   removeSessionWorktree,
   CodexAppServer,
-  CliThreadStore
+  CliThreadStore,
+  getCodeDiagnostics,
+  inspectGitDiffForReview
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3333,6 +3337,58 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
       mockSrv.close();
     }
     console.log('PASS 61. CLI session persistence, `petpilot sessions`, `petpilot resume --last`, and interactive `petpilot chat` REPL work end-to-end');
+  }
+
+  // 62. Codex Round 3 P2-6: Millisecond `code_diagnostics` (TS/JSON/Python) + Branch `mergeBase` PR Review Loop
+  {
+    const { execFileSync } = require('node:child_process');
+    const diagWs = path.join(scratch, 'diag-pr-ws');
+    fs.mkdirSync(diagWs, { recursive: true });
+    fs.writeFileSync(path.join(diagWs, 'broken.ts'), 'export const count: number = "not_a_number";\n', 'utf-8');
+    fs.writeFileSync(path.join(diagWs, 'bad.json'), '{ "a": 1, }\n', 'utf-8');
+    fs.writeFileSync(path.join(diagWs, 'bad.py'), 'def oops(:\n  pass\n', 'utf-8');
+
+    const badDiag = getCodeDiagnostics(diagWs, ['broken.ts', 'bad.json', 'bad.py']);
+    assert.equal(badDiag.ok, false);
+    assert.ok(badDiag.items.some((i) => i.file === 'broken.ts' && i.code === 'TS2322' && i.line === 1));
+    assert.ok(badDiag.items.some((i) => i.file === 'bad.json' && i.code === 'JSON_SYNTAX'));
+    assert.ok(badDiag.items.some((i) => i.file === 'bad.py' && i.code === 'PY_SYNTAX'));
+
+    // Fix broken.ts -> diagnostics returns 0 errors immediately
+    fs.writeFileSync(path.join(diagWs, 'broken.ts'), 'export const count: number = 42;\n', 'utf-8');
+    const cleanDiag = getCodeDiagnostics(diagWs, ['broken.ts']);
+    assert.equal(cleanDiag.ok, true);
+    assert.equal(cleanDiag.totalErrors, 0);
+
+    // Branch merge-base review catches P0 hazard across feature branch commits + working edits
+    execFileSync('git', ['init', '-b', 'main'], { cwd: diagWs });
+    execFileSync('git', ['config', 'user.email', 'test@petpilot.local'], { cwd: diagWs });
+    execFileSync('git', ['config', 'user.name', 'PetPilot Test'], { cwd: diagWs });
+    fs.writeFileSync(path.join(diagWs, 'index.ts'), 'export const safe = 1;\n', 'utf-8');
+    execFileSync('git', ['add', 'index.ts'], { cwd: diagWs });
+    execFileSync('git', ['commit', '-m', 'base main'], { cwd: diagWs });
+
+    execFileSync('git', ['checkout', '-b', 'feat/review-test'], { cwd: diagWs });
+    fs.writeFileSync(path.join(diagWs, 'index.ts'), 'export const run = (x: string) => eval(x);\n', 'utf-8');
+    execFileSync('git', ['add', 'index.ts'], { cwd: diagWs });
+    execFileSync('git', ['commit', '-m', 'add risky eval'], { cwd: diagWs });
+
+    const mbReview = inspectGitDiffForReview({ workspaceDir: diagWs, mergeBase: 'main' });
+    assert.equal(mbReview.ok, true);
+    assert.match(mbReview.report, /merge-base\(main\)/);
+    assert.ok(mbReview.audit.findings.some((f) => f.severity === 'P0' && f.file === 'index.ts'), 'merge-base review must catch P0 eval hazard');
+
+    // CLI `petpilot diagnostics` smoke check
+    const cliBin = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const cliDiag = JSON.parse(
+      execFileSync(process.execPath, [cliBin, 'diagnostics', 'broken.ts', '--cwd', diagWs, '--json'], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        encoding: 'utf-8'
+      })
+    );
+    assert.equal(cliDiag.ok, true);
+    assert.equal(cliDiag.totalErrors, 0);
+    console.log('PASS 62. Millisecond `code_diagnostics` (TS/JSON/Python) and `merge-base` PR diff review work end-to-end');
   }
 }
 

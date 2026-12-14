@@ -5,6 +5,7 @@ const ALWAYS_PARALLEL_READONLY_TOOLS = new Set([
   'find_files',
   'grep_search',
   'code_symbols',
+  'code_diagnostics',
   'load_skill',
   'knowledge_base_search',
   'web_search_and_read'

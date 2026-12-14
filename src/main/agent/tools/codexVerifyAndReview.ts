@@ -202,6 +202,8 @@ export async function executeVerifyProject(
 export function inspectGitDiffForReview(opts: {
   workspaceDir: string;
   baseRef?: string;
+  mergeBase?: string;
+  prNumber?: number | string;
   stagedOnly?: boolean;
 }): {
   ok: boolean;
@@ -210,28 +212,68 @@ export function inspectGitDiffForReview(opts: {
   report: string;
 } {
   try {
-    const gitArgs = opts.stagedOnly
-      ? ['diff', '--cached', '--unified=3']
-      : opts.baseRef?.trim()
-        ? ['diff', `${opts.baseRef.trim()}...HEAD`, '--unified=3']
-        : ['diff', 'HEAD', '--unified=3'];
-
     let diff = '';
-    try {
-      diff = execFileSync('git', gitArgs, {
+    let scopeLabel = '工作区 vs HEAD';
+
+    if (opts.prNumber !== undefined && String(opts.prNumber).trim()) {
+      const pr = String(opts.prNumber).trim().replace(/^#/, '');
+      if (!/^\d+$/.test(pr)) {
+        return {
+          ok: false,
+          diff: '',
+          audit: { changedFiles: [], additions: 0, deletions: 0, findings: [] },
+          report: `无效的 PR 编号：${opts.prNumber}`
+        };
+      }
+      scopeLabel = `GitHub PR #${pr}`;
+      diff = execFileSync('gh', ['pr', 'diff', pr], {
+        cwd: opts.workspaceDir,
+        encoding: 'utf-8',
+        timeout: 15_000,
+        maxBuffer: 4 * 1024 * 1024
+      });
+    } else if (opts.mergeBase?.trim()) {
+      const baseBranch = opts.mergeBase.trim();
+      const mb = execFileSync('git', ['merge-base', baseBranch, 'HEAD'], {
+        cwd: opts.workspaceDir,
+        encoding: 'utf-8',
+        timeout: 8000
+      }).trim();
+      scopeLabel = `merge-base(${baseBranch}) [${mb.slice(0, 8)}] → 当前工作区`;
+      diff = execFileSync('git', ['diff', mb, '--unified=3'], {
         cwd: opts.workspaceDir,
         encoding: 'utf-8',
         timeout: 8000,
         maxBuffer: 4 * 1024 * 1024
       });
-    } catch {
-      // Fresh repo without HEAD yet -> fallback to plain git diff
-      diff = execFileSync('git', ['diff', '--unified=3'], {
-        cwd: opts.workspaceDir,
-        encoding: 'utf-8',
-        timeout: 8000,
-        maxBuffer: 4 * 1024 * 1024
-      });
+    } else {
+      const gitArgs = opts.stagedOnly
+        ? ['diff', '--cached', '--unified=3']
+        : opts.baseRef?.trim()
+          ? ['diff', `${opts.baseRef.trim()}...HEAD`, '--unified=3']
+          : ['diff', 'HEAD', '--unified=3'];
+      scopeLabel = opts.stagedOnly
+        ? '已暂存改动 (staged)'
+        : opts.baseRef?.trim()
+          ? `${opts.baseRef.trim()}...HEAD`
+          : '工作区 vs HEAD';
+
+      try {
+        diff = execFileSync('git', gitArgs, {
+          cwd: opts.workspaceDir,
+          encoding: 'utf-8',
+          timeout: 8000,
+          maxBuffer: 4 * 1024 * 1024
+        });
+      } catch {
+        // Fresh repo without HEAD yet -> fallback to plain git diff
+        diff = execFileSync('git', ['diff', '--unified=3'], {
+          cwd: opts.workspaceDir,
+          encoding: 'utf-8',
+          timeout: 8000,
+          maxBuffer: 4 * 1024 * 1024
+        });
+      }
     }
 
     const audit = runStaticDiffAudit(diff);
@@ -240,7 +282,7 @@ export function inspectGitDiffForReview(opts: {
         ok: true,
         diff: '',
         audit,
-        report: '🔍 当前范围没有检测到 Git 代码改动（工作区干净）。如需审查最近一次提交，可传 baseRef: "HEAD~1"。'
+        report: `🔍 [${scopeLabel}] 没有检测到 Git 代码改动（工作区干净）。如需审查最近一次提交，可传 baseRef: "HEAD~1" 或 mergeBase: "main"。`
       };
     }
 
@@ -255,7 +297,7 @@ export function inspectGitDiffForReview(opts: {
         : ['✅ 静态安全预审未发现硬编码密钥、eval/命令注入或 XSS 等高危模式。'];
 
     const report = [
-      `🔍 Diff 审查基线：涉及 ${audit.changedFiles.length} 个文件（+${audit.additions} / -${audit.deletions} 行）`,
+      `🔍 Diff 审查范围（${scopeLabel}）：涉及 ${audit.changedFiles.length} 个文件（+${audit.additions} / -${audit.deletions} 行）`,
       `文件清单：${audit.changedFiles.join(', ')}`,
       ...findingLines,
       '',

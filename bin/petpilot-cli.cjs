@@ -36,6 +36,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/headlessAgentEngine.ts'),
     path.join(repoRoot, 'src/main/agent/codexAppServer.ts'),
     path.join(repoRoot, 'src/main/agent/agentSkillsLoader.ts'),
+    path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
     path.join(repoRoot, 'src/main/drivers/statefulShell.ts'),
@@ -55,6 +56,7 @@ function loadBundledModules() {
           "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
           "export { getWorkspaceGitChanges } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
+          "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
           "export { ActionUndoLedger } from './src/main/store/undoLedger';"
         ].join('\n'),
         resolveDir: repoRoot,
@@ -122,7 +124,8 @@ async function main() {
         'Commands:',
         '  petpilot context [--cwd <dir>] [--json]                              Inspect hierarchical AGENTS.md + Repo Map',
         '  petpilot verify  [--cwd <dir>] [--checks a,b] [--cmd "<c>"] [--json] Run auto-detected build/test/typecheck',
-        '  petpilot review  [--cwd <dir>] [--base HEAD~1] [--staged] [--json]   Run P0/P1/P2 static diff audit',
+        '  petpilot review  [--cwd <dir>] [--base HEAD~1] [--merge-base main] [--pr <n>] [--staged] [--json]  Run P0/P1/P2 diff audit',
+        '  petpilot diagnostics <file...> [--cwd <dir>] [--json]                Run millisecond compiler/syntax diagnostics',
         '  petpilot patch   [--cwd <dir>] [--file <diff>] [--dry-run] [--json]  Apply atomic Codex/Unified patch',
         '  petpilot agent   "<prompt>" [options]                                Run full headless AI coding loop (persists session)',
         '  petpilot exec    "<prompt>" [options]                                Alias of `petpilot agent`',
@@ -193,10 +196,24 @@ async function main() {
     const res = core.inspectGitDiffForReview({
       workspaceDir: cwd,
       baseRef: typeof flags.base === 'string' ? flags.base : undefined,
+      mergeBase: typeof flags['merge-base'] === 'string' ? flags['merge-base'] : undefined,
+      prNumber: typeof flags.pr === 'string' ? flags.pr : undefined,
       stagedOnly: Boolean(flags.staged)
     });
     printOut(asJson ? { ok: res.ok, ...res.audit } : res.report, asJson);
     process.exitCode = res.ok && !res.audit.findings.some((f) => f.severity === 'P0') ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'diagnostics') {
+    if (positional.length === 0) {
+      printOut({ ok: false, error: '请指定至少一个文件路径，例如：petpilot diagnostics src/app.ts' }, asJson);
+      process.exitCode = 1;
+      return;
+    }
+    const res = core.getCodeDiagnostics(cwd, positional);
+    printOut(asJson ? res : res.summary, asJson);
+    process.exitCode = res.ok ? 0 : 1;
     return;
   }
 

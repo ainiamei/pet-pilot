@@ -20,7 +20,8 @@ const PLAN_MODE_ALWAYS_ALLOWED_TOOLS = new Set([
   'clipboard_history',
   'git_ops',
   'verify_project',
-  'load_skill'
+  'load_skill',
+  'code_diagnostics'
 ]);
 
 const PLAN_MODE_ALLOWED_GIT_ACTIONS = new Set([

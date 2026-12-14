@@ -25,6 +25,7 @@ import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
 import { resolveEffectiveSandboxMode } from '../execPolicy';
 import { applyWorktreePatch, discardWorktreeDelivery } from '../worktreeDelivery';
 import { loadAgentSkillBody } from '../agentSkillsLoader';
+import { getCodeDiagnostics } from '../codeDiagnostics';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
 import { inspectOfficeFile, officeFormat, patchOfficeFile } from '../../office/officeFile';
 import { auditOfficeDelivery } from '../../office/deliveryAudit';
@@ -849,9 +850,30 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           },
           customCommand: { type: 'string', description: '可选：显式指定一条自定义验收命令' },
           baseRef: { type: 'string', description: 'action=review_diff 时的对比基线（如 HEAD~1 或 origin/main）' },
+          mergeBase: { type: 'string', description: 'action=review_diff 时按分支分叉点（git merge-base <branch> HEAD）对比全部提交+未提交改动' },
+          prNumber: { type: 'number', description: 'action=review_diff 时直接审查指定 GitHub PR 编号（调用 gh pr diff）' },
           stagedOnly: { type: 'boolean', description: 'action=review_diff 时是否仅审查已暂存变更' }
         },
         required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'code_diagnostics',
+      description:
+        '【毫秒级单文件实时编译器诊断】修改 TS/JS/JSON/Python/Swift 文件后立即获取精确行号、列号与类型/语法报错（无需等全量构建），大幅加速写码-排错-自愈微循环。',
+      parameters: {
+        type: 'object',
+        properties: {
+          files: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '要实时诊断的相对文件路径数组（最多 20 个，如 ["src/app.ts"]）'
+          }
+        },
+        required: ['files']
       }
     }
   },
@@ -2006,6 +2028,8 @@ export async function executeBuiltinTool(
         const rev = inspectGitDiffForReview({
           workspaceDir: cwd,
           baseRef: typeof args.baseRef === 'string' ? args.baseRef : undefined,
+          mergeBase: typeof args.mergeBase === 'string' ? args.mergeBase : undefined,
+          prNumber: typeof args.prNumber === 'number' || typeof args.prNumber === 'string' ? args.prNumber : undefined,
           stagedOnly: Boolean(args.stagedOnly)
         });
         return { outcome: rev.ok ? 'ok' : 'blocked', text: rev.report, data: rev.audit };
@@ -2103,6 +2127,20 @@ export async function executeBuiltinTool(
         outcome: skillRes.ok ? 'ok' : 'blocked',
         text: skillRes.text,
         data: skillRes.skill
+      };
+    }
+
+    case 'code_diagnostics': {
+      const files = Array.isArray(args.files)
+        ? args.files.map(String).filter(Boolean)
+        : typeof args.file === 'string' && args.file.trim()
+          ? [args.file.trim()]
+          : [];
+      const diag = getCodeDiagnostics(ctx.currentCwd || ctx.workspaceDir, files);
+      return {
+        outcome: diag.ok ? 'ok' : 'blocked',
+        text: diag.summary,
+        data: diag
       };
     }
 

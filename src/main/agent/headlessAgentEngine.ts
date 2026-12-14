@@ -3,6 +3,7 @@ import * as path from 'path';
 import type { SandboxMode } from '../../shared/types';
 import { StatefulWorkspaceTools } from '../drivers/statefulShell';
 import { queryCodeSymbols } from './codeSymbols';
+import { getCodeDiagnostics } from './codeDiagnostics';
 import { evaluateExecPolicy } from './execPolicy';
 import { formatSteeringInjection, type TurnSteeringQueue } from './planAndSteering';
 import { buildCodexProjectPromptBlock } from './projectContext';
@@ -109,6 +110,20 @@ const HEADLESS_TOOLS = [
           column: { type: 'number' }
         },
         required: ['action', 'file']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'code_diagnostics',
+      description: 'Run fast millisecond compiler/syntax diagnostics on one or more TS/JS/JSON/Python/Swift files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          files: { type: 'array', items: { type: 'string' } }
+        },
+        required: ['files']
       }
     }
   },
@@ -465,6 +480,11 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
               column: typeof args.column === 'number' ? args.column : undefined
             });
             resultText = JSON.stringify(sym);
+          } else if (name === 'code_diagnostics') {
+            const files = Array.isArray(args.files) ? args.files.map(String).filter(Boolean) : [];
+            const diag = getCodeDiagnostics(currentCwd, files);
+            toolOk = diag.ok;
+            resultText = diag.summary;
           } else if (name === 'apply_patch') {
             if (sandboxMode === 'read-only') {
               toolOk = false;

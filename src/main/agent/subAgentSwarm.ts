@@ -66,6 +66,7 @@ export const SPECIALIST_TOOLSETS: Record<SubAgentSpecialty, Set<string>> = {
     'find_files',
     'grep_search',
     'code_symbols',
+    'code_diagnostics',
     'apply_patch',
     'write_file',
     'edit_file',
@@ -78,6 +79,7 @@ export const SPECIALIST_TOOLSETS: Record<SubAgentSpecialty, Set<string>> = {
     'find_files',
     'grep_search',
     'code_symbols',
+    'code_diagnostics',
     'git_ops',
     'verify_project'
   ]),
