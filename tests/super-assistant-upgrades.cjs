@@ -3238,6 +3238,102 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(stdioReply.result.threads.length, 1);
     console.log('PASS 60. Local JSON-RPC 2.0 App-Server supports stdio + authenticated loopback HTTP, streaming events, and persistent multi-turn threads');
   }
+
+  // 61. Codex Round 3 P2-5: CLI Session Persistence, `petpilot sessions`, `petpilot resume --last`, and Interactive `petpilot chat` REPL
+  {
+    const http = require('node:http');
+    const { execFile, spawn } = require('node:child_process');
+    const { promisify } = require('node:util');
+    const execFileAsync = promisify(execFile);
+
+    const cliSessDir = path.join(scratch, 'cli-persist-sessions');
+    const cliRepo = path.join(scratch, 'cli-persist-ws');
+    fs.mkdirSync(cliRepo, { recursive: true });
+    fs.writeFileSync(path.join(cliRepo, 'AGENTS.md'), 'CLI_REPL_RULE: concise replies.', 'utf-8');
+
+    const seenHistories = [];
+    const mockSrv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        seenHistories.push(parsed.messages || []);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: `REPLY_${seenHistories.length}_MSGS_${(parsed.messages || []).length}` } }]
+          })
+        );
+      });
+    });
+
+    await new Promise((r) => mockSrv.listen(0, '127.0.0.1', r));
+    try {
+      const port = mockSrv.address().port;
+      const cliBin = path.join(root, 'bin', 'petpilot-cli.cjs');
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+
+      // 1. First turn via `petpilot agent` persists a new session
+      const t1 = await execFileAsync(
+        process.execPath,
+        [cliBin, 'agent', '第一轮初始化', '--cwd', cliRepo, '--sessions-dir', cliSessDir, '--base-url', `http://127.0.0.1:${port}/v1`, '--model', 'mock', '--json'],
+        { env, encoding: 'utf-8', timeout: 25_000 }
+      );
+      const t1Json = JSON.parse(t1.stdout);
+      assert.equal(t1Json.ok, true);
+      assert.ok(t1Json.threadId && t1Json.threadId.startsWith('thr_'));
+      assert.equal(t1Json.turnCount, 1);
+
+      // 2. `petpilot sessions --json` lists the saved thread
+      const listOut = await execFileAsync(
+        process.execPath,
+        [cliBin, 'sessions', '--cwd', cliRepo, '--sessions-dir', cliSessDir, '--json'],
+        { env, encoding: 'utf-8', timeout: 15_000 }
+      );
+      const listJson = JSON.parse(listOut.stdout);
+      assert.equal(listJson.sessions.length, 1);
+      assert.equal(listJson.sessions[0].id, t1Json.threadId);
+
+      // 3. `petpilot resume --last` loads prior messages and increments turnCount
+      const t2 = await execFileAsync(
+        process.execPath,
+        [cliBin, 'resume', '--last', '第二轮接着做', '--cwd', cliRepo, '--sessions-dir', cliSessDir, '--base-url', `http://127.0.0.1:${port}/v1`, '--model', 'mock', '--json'],
+        { env, encoding: 'utf-8', timeout: 25_000 }
+      );
+      const t2Json = JSON.parse(t2.stdout);
+      assert.equal(t2Json.ok, true);
+      assert.equal(t2Json.threadId, t1Json.threadId);
+      assert.equal(t2Json.turnCount, 2);
+      assert.ok(seenHistories[1].some((m) => m.content === '第一轮初始化'), 'Resumed turn must carry prior user history');
+
+      // 4. Interactive `petpilot chat` REPL handles slash commands + live turn + clean exit
+      const replOut = await new Promise((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [cliBin, 'chat', '--cwd', cliRepo, '--sessions-dir', cliSessDir, '--resume', t1Json.threadId, '--base-url', `http://127.0.0.1:${port}/v1`, '--model', 'mock'],
+          { env, stdio: ['pipe', 'pipe', 'pipe'] }
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => (stdout += d.toString('utf-8')));
+        child.stderr.on('data', (d) => (stderr += d.toString('utf-8')));
+        child.once('error', reject);
+        child.once('close', (code) => {
+          if (code === 0) resolve(stdout);
+          else reject(new Error(`REPL exited ${code}: ${stderr}`));
+        });
+        child.stdin.write('/sandbox read-only\n/context\n第三轮REPL提问\n/compact\n/exit\n');
+        child.stdin.end();
+      });
+      assert.match(replOut, /沙箱档位已切换为：read-only/);
+      assert.match(replOut, /CLI_REPL_RULE/);
+      assert.match(replOut, /REPLY_3_MSGS_/);
+      assert.match(replOut, /上下文已压缩/);
+    } finally {
+      mockSrv.close();
+    }
+    console.log('PASS 61. CLI session persistence, `petpilot sessions`, `petpilot resume --last`, and interactive `petpilot chat` REPL work end-to-end');
+  }
 }
 
 app.whenReady().then(async () => {

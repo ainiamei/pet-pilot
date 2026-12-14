@@ -15,6 +15,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const readline = require('node:readline');
 const { spawnSync } = require('node:child_process');
 
 const repoRoot = path.resolve(__dirname, '..');
@@ -27,6 +28,7 @@ function loadBundledModules() {
   const mtimeFile = path.join(cacheDir, 'cli-core-v3.mtime');
 
   const sources = [
+    __filename,
     path.join(repoRoot, 'src/main/agent/projectContext.ts'),
     path.join(repoRoot, 'src/main/agent/tools/codexPatchEngine.ts'),
     path.join(repoRoot, 'src/main/agent/tools/codexVerifyAndReview.ts'),
@@ -51,6 +53,8 @@ function loadBundledModules() {
           "export { executeGitOpsTool } from './src/main/agent/tools/gitOpsTool';",
           "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
           "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
+          "export { getWorkspaceGitChanges } from './src/main/agent/gitDiffWorkbench';",
+          "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { ActionUndoLedger } from './src/main/store/undoLedger';"
         ].join('\n'),
         resolveDir: repoRoot,
@@ -66,6 +70,10 @@ function loadBundledModules() {
   return require(outFile);
 }
 
+const BOOLEAN_FLAGS = new Set([
+  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help'
+]);
+
 function parseCliArgs(argv) {
   const cmd = argv[0] || 'help';
   const flags = {};
@@ -75,7 +83,7 @@ function parseCliArgs(argv) {
     if (token.startsWith('--')) {
       const key = token.slice(2);
       const next = argv[i + 1];
-      if (!next || next.startsWith('--')) {
+      if (BOOLEAN_FLAGS.has(key) || !next || next.startsWith('--')) {
         flags[key] = true;
       } else {
         flags[key] = next;
@@ -116,8 +124,11 @@ async function main() {
         '  petpilot verify  [--cwd <dir>] [--checks a,b] [--cmd "<c>"] [--json] Run auto-detected build/test/typecheck',
         '  petpilot review  [--cwd <dir>] [--base HEAD~1] [--staged] [--json]   Run P0/P1/P2 static diff audit',
         '  petpilot patch   [--cwd <dir>] [--file <diff>] [--dry-run] [--json]  Apply atomic Codex/Unified patch',
-        '  petpilot agent   "<prompt>" [options]                                Run full headless AI coding loop with tools',
+        '  petpilot agent   "<prompt>" [options]                                Run full headless AI coding loop (persists session)',
         '  petpilot exec    "<prompt>" [options]                                Alias of `petpilot agent`',
+        '  petpilot resume  [<id> | --last] "<prompt>" [options]                Continue a persisted CLI session with full history',
+        '  petpilot sessions [--json]                                           List persisted CLI sessions',
+        '  petpilot chat    [--cwd <dir>] [--resume <id|--last>] [options]      Start interactive multi-turn terminal REPL',
         '  petpilot serve   [--stdio | --port <n>] [--token <secret>]           Start Codex-style JSON-RPC 2.0 App-Server',
         '',
         'Agent Options:',
@@ -202,22 +213,69 @@ async function main() {
     return;
   }
 
-  if (cmd === 'agent' || cmd === 'exec') {
-    const goal = positional.join(' ').trim();
+  if (cmd === 'sessions') {
+    const store = new core.CliThreadStore(
+      typeof flags['sessions-dir'] === 'string' ? path.resolve(cwd, flags['sessions-dir']) : undefined
+    );
+    const list = store.list();
+    if (asJson) {
+      printOut({ ok: true, sessions: list }, true);
+    } else if (list.length === 0) {
+      printOut('(暂无已保存的 CLI 会话)', false);
+    } else {
+      const lines = list.map(
+        (s) => `${s.id}  [turns:${s.turnCount} msgs:${s.messageCount} ${s.sandboxMode}]  ${s.title}  (${s.cwd})`
+      );
+      printOut(lines.join('\n'), false);
+    }
+    return;
+  }
+
+  if (cmd === 'agent' || cmd === 'exec' || cmd === 'resume') {
+    const store = new core.CliThreadStore(
+      typeof flags['sessions-dir'] === 'string' ? path.resolve(cwd, flags['sessions-dir']) : undefined
+    );
+    let resumeTarget =
+      typeof flags.session === 'string'
+        ? flags.session
+        : flags.last || flags.continue
+          ? 'last'
+          : undefined;
+
+    let goalParts = [...positional];
+    if (cmd === 'resume') {
+      if (!resumeTarget) {
+        if (goalParts[0] && (/^thr_/.test(goalParts[0]) || goalParts[0] === 'last')) {
+          resumeTarget = goalParts.shift();
+        } else {
+          resumeTarget = 'last';
+        }
+      }
+    }
+
+    const goal = goalParts.join(' ').trim();
     if (!goal) {
       printOut({ ok: false, error: '请提供任务描述，例如：petpilot agent "修复单测失败"' }, asJson);
       process.exitCode = 1;
       return;
     }
 
+    let thread = resumeTarget ? store.get(resumeTarget) : null;
+    if (cmd === 'resume' && !thread) {
+      printOut({ ok: false, error: `未找到可恢复的 CLI 会话：${resumeTarget || 'last'}` }, asJson);
+      process.exitCode = 1;
+      return;
+    }
+
+    const effectiveCwd = thread?.cwd || cwd;
     const baseUrl = String(
-      flags['base-url'] || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''
+      flags['base-url'] || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''
     ).replace(/\/+$/, '');
     const apiKey = String(flags['api-key'] || process.env.PETPILOT_API_KEY || process.env.OPENAI_API_KEY || '');
-    const model = String(flags.model || process.env.PETPILOT_MODEL || 'qwen-plus');
+    const model = String(flags.model || thread?.model || process.env.PETPILOT_MODEL || 'qwen-plus');
     const sandboxMode = ['read-only', 'workspace-write', 'danger-full-access'].includes(String(flags.sandbox))
       ? String(flags.sandbox)
-      : 'workspace-write';
+      : thread?.sandboxMode || 'workspace-write';
     const allowNetwork = flags['no-network'] ? false : sandboxMode !== 'read-only';
     const maxRounds = flags['max-rounds'] ? Number(flags['max-rounds']) : 12;
 
@@ -226,7 +284,7 @@ async function main() {
         {
           ok: false,
           error: '未配置推理接口：请传入 --base-url 或设置 PETPILOT_API_BASE / OPENAI_BASE_URL（本地 llama-server 亦可直接指向 http://127.0.0.1:<port>/v1）。',
-          contextPreview: core.buildCodexProjectPromptBlock(cwd, cwd).slice(0, 600)
+          contextPreview: core.buildCodexProjectPromptBlock(effectiveCwd, effectiveCwd).slice(0, 600)
         },
         asJson
       );
@@ -234,15 +292,26 @@ async function main() {
       return;
     }
 
+    if (!thread) {
+      thread = store.create({
+        cwd: effectiveCwd,
+        title: goal.slice(0, 40),
+        sandboxMode,
+        allowNetwork,
+        model,
+        baseUrl
+      });
+    }
+
     let outputSchema;
     if (typeof flags['output-schema'] === 'string') {
-      const schemaPath = path.resolve(cwd, flags['output-schema']);
+      const schemaPath = path.resolve(effectiveCwd, flags['output-schema']);
       outputSchema = JSON.parse(fs.readFileSync(schemaPath, 'utf-8'));
     }
 
     const res = await core.runHeadlessCodexAgent({
       prompt: goal,
-      cwd,
+      cwd: effectiveCwd,
       baseUrl,
       apiKey,
       model,
@@ -250,23 +319,163 @@ async function main() {
       allowNetwork,
       maxRounds,
       outputSchema,
+      initialMessages: thread.messages,
+      threadId: thread.id,
       onEvent: asJsonl
         ? (evt) => {
-            process.stdout.write(JSON.stringify(evt) + '\n');
+            process.stdout.write(JSON.stringify({ ...evt, threadId: thread.id }) + '\n');
           }
         : undefined
     });
 
+    if (res.updatedMessages) {
+      thread.messages = res.updatedMessages.slice(-80);
+    }
+    thread.turnCount += 1;
+    thread.sandboxMode = sandboxMode;
+    store.save(thread);
+
     if (typeof flags['output-last-message'] === 'string' && res.finalOutput) {
-      const outPath = path.resolve(cwd, flags['output-last-message']);
+      const outPath = path.resolve(effectiveCwd, flags['output-last-message']);
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
       fs.writeFileSync(outPath, res.finalOutput, 'utf-8');
     }
 
     if (!asJsonl) {
-      printOut(asJson ? res : (res.ok ? res.finalOutput : res.error || res.finalOutput), asJson);
+      printOut(
+        asJson ? { ...res, threadId: thread.id, turnCount: thread.turnCount } : (res.ok ? res.finalOutput : res.error || res.finalOutput),
+        asJson
+      );
     }
     process.exitCode = res.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'chat') {
+    const store = new core.CliThreadStore(
+      typeof flags['sessions-dir'] === 'string' ? path.resolve(cwd, flags['sessions-dir']) : undefined
+    );
+    const resumeArg = typeof flags.resume === 'string' ? flags.resume : flags.last ? 'last' : undefined;
+    let thread = resumeArg ? store.get(resumeArg) : null;
+    const effectiveCwd = thread?.cwd || cwd;
+    const baseUrl = String(
+      flags['base-url'] || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''
+    ).replace(/\/+$/, '');
+    const apiKey = String(flags['api-key'] || process.env.PETPILOT_API_KEY || process.env.OPENAI_API_KEY || '');
+    const model = String(flags.model || thread?.model || process.env.PETPILOT_MODEL || 'qwen-plus');
+    let sandboxMode = ['read-only', 'workspace-write', 'danger-full-access'].includes(String(flags.sandbox))
+      ? String(flags.sandbox)
+      : thread?.sandboxMode || 'workspace-write';
+
+    if (!thread) {
+      thread = store.create({
+        cwd: effectiveCwd,
+        title: `repl-${path.basename(effectiveCwd)}`,
+        sandboxMode,
+        allowNetwork: !flags['no-network'] && sandboxMode !== 'read-only',
+        model,
+        baseUrl
+      });
+    }
+
+    process.stdout.write(`🐾 PetPilot Interactive REPL [${thread.id}] (${effectiveCwd} | sandbox=${sandboxMode})\n`);
+    process.stdout.write('输入任务直接对话，或使用 /diff /context /sandbox <mode> /plan /compact /verify /exit\n');
+
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: Boolean(process.stdin.isTTY) });
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line === '/exit' || line === '/quit') {
+        process.stdout.write(`已保存会话 ${thread.id}，再见。\n`);
+        break;
+      }
+      if (line === '/help') {
+        process.stdout.write('命令：/diff /context /sandbox <read-only|workspace-write|danger-full-access> /plan /compact /verify /exit\n');
+        continue;
+      }
+      if (line === '/diff') {
+        const snap = core.getWorkspaceGitChanges(effectiveCwd, 'all');
+        process.stdout.write(
+          snap.isGitRepo
+            ? `🌿 ${snap.branch} (+${snap.totalAdditions}/-${snap.totalDeletions}, ${snap.files.length} files)\n${snap.files.map((f) => `  ${f.status} ${f.path}`).join('\n') || '  (clean)'}\n`
+            : `${snap.error || '非 Git 仓库'}\n`
+        );
+        continue;
+      }
+      if (line === '/context') {
+        const skills = core.discoverAgentSkills(effectiveCwd);
+        process.stdout.write(
+          `${core.buildCodexProjectPromptBlock(effectiveCwd, effectiveCwd) || '(无项目指令)'}\nSkills (${skills.length}): ${skills.map((s) => s.name).join(', ') || '无'}\n`
+        );
+        continue;
+      }
+      if (line === '/plan') {
+        sandboxMode = sandboxMode === 'read-only' ? 'workspace-write' : 'read-only';
+        thread.sandboxMode = sandboxMode;
+        store.save(thread);
+        process.stdout.write(`🧭 已切换沙箱档位：${sandboxMode}\n`);
+        continue;
+      }
+      if (line.startsWith('/sandbox ')) {
+        const nextMode = line.slice('/sandbox '.length).trim();
+        if (['read-only', 'workspace-write', 'danger-full-access'].includes(nextMode)) {
+          sandboxMode = nextMode;
+          thread.sandboxMode = sandboxMode;
+          store.save(thread);
+          process.stdout.write(`🛡️ 沙箱档位已切换为：${sandboxMode}\n`);
+        } else {
+          process.stdout.write('可选值：read-only | workspace-write | danger-full-access\n');
+        }
+        continue;
+      }
+      if (line === '/compact') {
+        const before = thread.messages.length;
+        if (before > 6) {
+          thread.messages = [
+            { role: 'user', content: `[上下文已压缩：已折叠较早的 ${before - 6} 条历史消息]` },
+            ...thread.messages.slice(-6)
+          ];
+          store.save(thread);
+        }
+        process.stdout.write(`🗜️ 上下文已压缩（${before} -> ${thread.messages.length} 条消息）\n`);
+        continue;
+      }
+      if (line === '/verify') {
+        const v = await core.executeVerifyProject({}, {
+          workspaceDir: effectiveCwd,
+          runCommand: async (command) => {
+            const t0 = Date.now();
+            const r = spawnSync(process.platform === 'win32' ? 'powershell.exe' : '/bin/zsh',
+              process.platform === 'win32' ? ['-NoProfile', '-Command', command] : ['-lc', command],
+              { cwd: effectiveCwd, encoding: 'utf-8', maxBuffer: 8 * 1024 * 1024 }
+            );
+            return { exitCode: r.status ?? 1, output: `${r.stdout || ''}\n${r.stderr || ''}`.trim(), durationMs: Date.now() - t0 };
+          }
+        });
+        process.stdout.write(`${v.summary}\n`);
+        continue;
+      }
+      if (!baseUrl) {
+        process.stdout.write('⚠️ 未配置 --base-url 或 PETPILOT_API_BASE，无法发送推理请求。\n');
+        continue;
+      }
+      const res = await core.runHeadlessCodexAgent({
+        prompt: line,
+        cwd: effectiveCwd,
+        baseUrl,
+        apiKey,
+        model,
+        sandboxMode,
+        allowNetwork: !flags['no-network'] && sandboxMode !== 'read-only',
+        initialMessages: thread.messages,
+        threadId: thread.id
+      });
+      if (res.updatedMessages) thread.messages = res.updatedMessages.slice(-80);
+      thread.turnCount += 1;
+      store.save(thread);
+      process.stdout.write(`${res.ok ? res.finalOutput : `⚠️ ${res.error}`}\n`);
+    }
+    rl.close();
     return;
   }
 
