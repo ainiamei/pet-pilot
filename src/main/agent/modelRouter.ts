@@ -9,6 +9,7 @@ import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from './replyLanguage';
 import { computeReasoningParams, extractCachedTokensFromUsage } from './parallelToolBatch';
 import { streamAnthropicChat } from './anthropicAdapter';
 import { streamGeminiChat } from './geminiAdapter';
+import { streamOpenAIResponsesChat } from './openaiResponsesAdapter';
 import { buildFailoverCandidates, enrichUsageWithCost, executeWithProfileFailover } from './costAndFailover';
 import { estimateConversationTokens, trimMessagesToTokenBudget } from './orchestratorWindowing';
 
@@ -273,6 +274,21 @@ export class ModelRouter {
     if (!bundled && cfg.provider === 'gemini') {
       const normalizedMessages = this.coalesceSystemMessages(messages);
       const result = await streamGeminiChat(
+        cfg,
+        normalizedMessages,
+        tools,
+        onDelta,
+        signal,
+        overrideModel,
+        onAccepted,
+        headersMs
+      );
+      this.usageListener.getStore()?.(result.usage);
+      return result;
+    }
+    if (!bundled && cfg.provider === 'openai_responses') {
+      const normalizedMessages = this.coalesceSystemMessages(messages);
+      const result = await streamOpenAIResponsesChat(
         cfg,
         normalizedMessages,
         tools,

@@ -225,7 +225,9 @@ function deepMergeObjects(
 }
 
 function asProvider(val: unknown): HeadlessProvider | undefined {
-  return val === 'openai' || val === 'anthropic' || val === 'gemini' || val === 'ollama' ? val : undefined;
+  return val === 'openai' || val === 'openai_responses' || val === 'anthropic' || val === 'gemini' || val === 'ollama'
+    ? val
+    : undefined;
 }
 
 function asSandbox(val: unknown): SandboxMode | undefined {

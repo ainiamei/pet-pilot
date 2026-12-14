@@ -96,6 +96,7 @@ buildSync({
       "export { discoverCustomAgents, resolveCustomAgentByName, buildCustomAgentsIndexPrompt } from './src/main/agent/customAgentsLoader';",
       "export { buildSanitizedShellEnv } from './src/main/security/shellEnvPolicy';",
       "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
+      "export { buildOpenAIResponsesRequest, extractOpenAIResponsesPayload, streamOpenAIResponsesChat } from './src/main/agent/openaiResponsesAdapter';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -326,6 +327,9 @@ const {
   parseCiFailureLog,
   collectPrFailureContext,
   runPrFixWorkflow,
+  buildOpenAIResponsesRequest,
+  extractOpenAIResponsesPayload,
+  streamOpenAIResponsesChat,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -4610,6 +4614,98 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(liveFix.verifiedAfterFix, true);
     assert.match(fs.readFileSync(path.join(fixWs, 'calc.js'), 'utf-8'), /a \+ b/);
     console.log('PASS 80. PR/CI failure auto-triage and self-heal loop (`petpilot pr-fix`) parses multi-lang logs, patches root cause, and re-verifies green');
+  }
+
+  // 81. Codex Round 7 P0-1: Native OpenAI Responses API (`/v1/responses`) Adapter (Streaming + Headless + Reasoning Summary)
+  {
+    assert.equal(detectHeadlessProvider('https://api.openai.com/v1/responses', 'gpt-5-codex'), 'openai_responses');
+    const req = buildOpenAIResponsesRequest(
+      { baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test', mainModel: 'gpt-5-codex', reasoningEffort: 'high' },
+      [
+        { role: 'system', content: 'Be terse.' },
+        { role: 'user', content: 'Check app.ts' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"app.ts"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', content: 'export const ok = 1;' }
+      ],
+      [{ type: 'function', function: { name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }],
+      { stream: true }
+    );
+    assert.equal(req.endpoint, 'https://api.openai.com/v1/responses');
+    assert.equal(req.body.instructions, 'Be terse.');
+    assert.equal(req.body.reasoning.effort, 'high');
+    assert.ok(req.body.input.some((it) => it.type === 'function_call' && it.call_id === 'c1'));
+    assert.ok(req.body.input.some((it) => it.type === 'function_call_output' && it.call_id === 'c1'));
+
+    // Streaming SSE parser (text delta + incremental function_call args + response.completed cached tokens)
+    const sse = [
+      'data: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'Checked ' }),
+      'data: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'OK.' }),
+      'data: ' + JSON.stringify({ type: 'response.output_item.added', item: { id: 'item_1', type: 'function_call', call_id: 'call_9', name: 'read_file', arguments: '' } }),
+      'data: ' + JSON.stringify({ type: 'response.function_call_arguments.delta', item_id: 'item_1', delta: '{"path":"a.ts"}' }),
+      'data: ' + JSON.stringify({ type: 'response.output_item.done', item: { id: 'item_1', type: 'function_call', call_id: 'call_9', name: 'read_file', arguments: '{"path":"a.ts"}' } }),
+      'data: ' + JSON.stringify({ type: 'response.completed', response: { id: 'resp_1', output: [], usage: { input_tokens: 500, output_tokens: 40, total_tokens: 540, input_tokens_details: { cached_tokens: 300 } } } })
+    ].join('\n') + '\n';
+
+    const deltas = [];
+    const streamed = await streamOpenAIResponsesChat(
+      { provider: 'openai_responses', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test', mainModel: 'gpt-5-codex', coderModel: 'gpt-5-codex', visionModel: 'gpt-5-codex' },
+      [{ role: 'user', content: 'hi' }],
+      [],
+      (d) => deltas.push(d),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(sse)); c.close(); } }), { status: 200 })
+    );
+    assert.equal(streamed.content, 'Checked OK.');
+    assert.equal(deltas.join(''), 'Checked OK.');
+    assert.equal(streamed.toolCalls.length, 1);
+    assert.equal(streamed.toolCalls[0].id, 'call_9');
+    assert.equal(streamed.usage.cachedTokens, 300);
+
+    // Headless agent over native openai_responses
+    const rWs = path.join(scratch, 'responses-headless-ws');
+    fs.mkdirSync(rWs, { recursive: true });
+    fs.writeFileSync(path.join(rWs, 'note.txt'), 'RESPONSES_API_BODY\n', 'utf-8');
+    let rTurn = 0;
+    const hRes = await runHeadlessCodexAgent({
+      prompt: 'read note.txt',
+      cwd: rWs,
+      provider: 'openai_responses',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-5-codex',
+      fetchImpl: async (url) => {
+        rTurn++;
+        assert.match(String(url), /\/v1\/responses$/);
+        if (rTurn === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              id: 'resp_t1',
+              output: [{ type: 'function_call', call_id: 'rc1', name: 'read_file', arguments: JSON.stringify({ path: 'note.txt' }) }],
+              usage: { input_tokens: 200, output_tokens: 20, total_tokens: 220 }
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'resp_t2',
+            output: [{ type: 'message', content: [{ type: 'output_text', text: 'RESPONSES_HEADLESS_DONE' }] }],
+            usage: { input_tokens: 250, output_tokens: 15, total_tokens: 265, input_tokens_details: { cached_tokens: 180 } }
+          })
+        };
+      }
+    });
+    assert.equal(hRes.ok, true);
+    assert.equal(hRes.provider, 'openai_responses');
+    assert.equal(hRes.finalOutput, 'RESPONSES_HEADLESS_DONE');
+    assert.equal(hRes.usage.cachedTokens, 180);
+    console.log('PASS 81. Native OpenAI Responses API (/v1/responses) supports streaming tool calls, reasoning effort, caching, and headless execution');
   }
 }
 

@@ -42,6 +42,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/editDiagnosticsAndCompaction.ts'),
     path.join(repoRoot, 'src/main/agent/anthropicAdapter.ts'),
     path.join(repoRoot, 'src/main/agent/geminiAdapter.ts'),
+    path.join(repoRoot, 'src/main/agent/openaiResponsesAdapter.ts'),
     path.join(repoRoot, 'src/main/agent/costAndFailover.ts'),
     path.join(repoRoot, 'src/main/agent/evalHarness.ts'),
     path.join(repoRoot, 'src/main/agent/codexConfigToml.ts'),

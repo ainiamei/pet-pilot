@@ -6,7 +6,7 @@ const unavailable = new Map<string, number>();
 
 function providerKey(config: AIModelConfig): string | undefined {
   if (config.provider !== 'ollama' && !config.apiKey?.trim()) return;
-  if (!['openai', 'ollama', 'anthropic', 'gemini'].includes(config.provider)) return;
+  if (!['openai', 'openai_responses', 'ollama', 'anthropic', 'gemini'].includes(config.provider)) return;
   try {
     return createHash('sha256').update(JSON.stringify([
       config.provider, modelBaseUrl(config).href, config.apiKey?.trim() ?? '', config.workspaceId ?? '',

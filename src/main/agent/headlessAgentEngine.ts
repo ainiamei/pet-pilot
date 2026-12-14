@@ -11,6 +11,7 @@ import { enrichUsageWithCost } from './costAndFailover';
 import { applyMicroCompactionToMessages, runPostEditAutoDiagnostics } from './editDiagnosticsAndCompaction';
 import { evaluateExecPolicy } from './execPolicy';
 import { buildGeminiGenerateRequest, extractGeminiResponsePayload } from './geminiAdapter';
+import { buildOpenAIResponsesRequest, extractOpenAIResponsesPayload } from './openaiResponsesAdapter';
 import { runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool, runToolBatchesInOrder } from './parallelToolBatch';
 import { formatSteeringInjection, type TurnSteeringQueue } from './planAndSteering';
@@ -36,7 +37,7 @@ export interface HeadlessAgentEvent {
   payload: Record<string, unknown>;
 }
 
-export type HeadlessProvider = 'openai' | 'ollama' | 'anthropic' | 'gemini';
+export type HeadlessProvider = 'openai' | 'openai_responses' | 'ollama' | 'anthropic' | 'gemini';
 
 export interface HeadlessAgentOptions {
   prompt: string;
@@ -82,11 +83,18 @@ export function detectHeadlessProvider(
   model: string,
   explicit?: string
 ): HeadlessProvider {
-  if (explicit === 'openai' || explicit === 'ollama' || explicit === 'anthropic' || explicit === 'gemini') {
+  if (
+    explicit === 'openai' ||
+    explicit === 'openai_responses' ||
+    explicit === 'ollama' ||
+    explicit === 'anthropic' ||
+    explicit === 'gemini'
+  ) {
     return explicit;
   }
   const u = (baseUrl || '').toLowerCase();
   const m = (model || '').toLowerCase();
+  if (u.endsWith('/responses')) return 'openai_responses';
   if (u.includes('anthropic.com') || u.endsWith('/messages') || m.startsWith('claude-')) return 'anthropic';
   if (u.includes('generativelanguage.googleapis.com') || m.startsWith('gemini-')) return 'gemini';
   if (u.includes(':11434')) return 'ollama';
@@ -618,6 +626,38 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
         }
         const data = (await resp.json()) as any;
         const extracted = extractGeminiResponsePayload(data);
+        content = extracted.text;
+        toolCalls = extracted.toolCalls.map((tc) => ({
+          id: tc.id,
+          function: { name: tc.name, arguments: tc.argumentsJson }
+        }));
+        addRoundUsage(extracted.usage);
+      } else if (provider === 'openai_responses') {
+        const req = buildOpenAIResponsesRequest(
+          {
+            baseUrl: opts.baseUrl || 'https://api.openai.com/v1',
+            apiKey: opts.apiKey || '',
+            mainModel: opts.model,
+            reasoningEffort: opts.reasoningEffort
+          },
+          compactedMsgs,
+          activeTools as any,
+          { overrideModel: opts.model, stream: false }
+        );
+        const resp = await doFetch(req.endpoint, {
+          method: 'POST',
+          headers: req.headers,
+          signal: opts.signal,
+          body: JSON.stringify(req.body)
+        });
+        if (!resp.ok) {
+          const errBody = await resp.text().catch(() => '');
+          const msg = `OpenAI Responses 接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
+          emit('turn.error', { error: msg, round });
+          return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
+        }
+        const data = (await resp.json()) as any;
+        const extracted = extractOpenAIResponsesPayload(data);
         content = extracted.text;
         toolCalls = extracted.toolCalls.map((tc) => ({
           id: tc.id,
