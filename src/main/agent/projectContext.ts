@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { buildCustomAgentsIndexPrompt } from './customAgentsLoader';
 
 export interface DiscoveredInstructionFile {
   path: string;
@@ -300,6 +301,11 @@ export function buildCodexProjectPromptBlock(
       lines.push(`- 核心目录骨架: ${map.treeSummary.slice(0, 14).join(' ; ')}`);
     }
     parts.push(lines.join('\n'));
+  }
+
+  const customAgentsBlock = buildCustomAgentsIndexPrompt(workspaceDir);
+  if (customAgentsBlock) {
+    parts.push(customAgentsBlock);
   }
 
   return parts.join('\n\n');

@@ -93,6 +93,7 @@ buildSync({
       "export { trimMessagesToTokenBudget, estimateConversationTokens } from './src/main/agent/orchestratorWindowing';",
       "export { extractWeatherCityFromQuery, fetchLiveWeatherReport, isPoisonedSerpResult } from './src/main/agent/tools/webSearchTool';",
       "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
+      "export { discoverCustomAgents, resolveCustomAgentByName, buildCustomAgentsIndexPrompt } from './src/main/agent/customAgentsLoader';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -316,6 +317,9 @@ const {
   isPoisonedSerpResult,
   parseSimpleToml,
   loadLayeredCodexConfig,
+  discoverCustomAgents,
+  resolveCustomAgentByName,
+  buildCustomAgentsIndexPrompt,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -4415,6 +4419,64 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(lines[0].type, 'session.meta');
     assert.ok(lines.some((l) => l.type === 'message' && String(l.content).includes('VISION_CLI_OK')));
     console.log('PASS 77. CLI multimodal image input (-i/--image) and session transcript export (`petpilot export`) work end-to-end');
+  }
+
+  // 78. Codex Round 6 P1-3: Declarative Custom Subagents Registry (.agents/agents/*.md & .petpilot/agents/*.md)
+  {
+    const agentHome = path.join(scratch, 'custom-agent-home');
+    const agentRepo = path.join(scratch, 'custom-agent-repo');
+    fs.mkdirSync(path.join(agentHome, '.petpilot', 'agents'), { recursive: true });
+    fs.mkdirSync(path.join(agentRepo, '.agents', 'agents'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentHome, '.petpilot', 'agents', 'security-auditor.md'),
+      [
+        '---',
+        'name: security-auditor',
+        'description: Global security auditor',
+        'sandbox_mode: read-only',
+        'tools: read_file, grep_search',
+        '---',
+        'Audit global defaults.'
+      ].join('\n'),
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(agentRepo, '.agents', 'agents', 'security-auditor.md'),
+      [
+        '---',
+        'name: security-auditor',
+        'description: Project OWASP & secret auditor',
+        'model: claude-sonnet-4-20250514',
+        'reasoning_effort: high',
+        'sandbox_mode: read-only',
+        'max_rounds: 4',
+        'tools:',
+        '  - read_file',
+        '  - grep_search',
+        '  - git_ops',
+        '---',
+        'Strictly audit SQL injection, SSRF, and leaked tokens.'
+      ].join('\n'),
+      'utf-8'
+    );
+
+    const discovered = discoverCustomAgents(agentRepo, agentHome);
+    assert.equal(discovered.length, 1);
+    const sec = resolveCustomAgentByName(agentRepo, 'security-auditor', agentHome);
+    assert.ok(sec);
+    assert.equal(sec.scope, 'project', 'Project agent must override user-level agent with same name');
+    assert.equal(sec.model, 'claude-sonnet-4-20250514');
+    assert.equal(sec.reasoningEffort, 'high');
+    assert.equal(sec.sandboxMode, 'read-only');
+    assert.equal(sec.maxRounds, 4);
+    assert.deepEqual(sec.tools, ['read_file', 'grep_search', 'git_ops']);
+    assert.match(sec.instructions, /OWASP|SQL injection/);
+
+    const idxPrompt = buildCustomAgentsIndexPrompt(agentRepo, agentHome);
+    assert.match(idxPrompt, /security-auditor/);
+    assert.match(idxPrompt, /sandbox=read-only/);
+    console.log('PASS 78. Declarative Custom Subagents Registry discovers layered .md agents with tool whitelists and model overrides');
   }
 }
 

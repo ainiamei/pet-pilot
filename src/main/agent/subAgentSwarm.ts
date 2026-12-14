@@ -7,6 +7,7 @@ import { AIModelConfig, SubAgentWorkerStatus } from '../../shared/types';
 import { PluginManager } from '../plugins/pluginManager';
 import { LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import { compactToolSpecsForLocalModel } from './contextBudget';
+import { resolveCustomAgentByName } from './customAgentsLoader';
 import { ModelRouter } from './modelRouter';
 import { isToolAllowedInPlanMode } from './planAndSteering';
 import { evaluateToolSafety } from './safetyGuard';
@@ -22,6 +23,7 @@ export interface SubAgentTaskInput {
   title: string;
   role?: string;
   specialty?: SubAgentSpecialty;
+  customAgent?: string;
   dependsOn?: string[];
   prompt: string;
   isolateGitWorktree?: boolean;
@@ -234,12 +236,26 @@ export class SubAgentSwarmRunner {
         wave.map(async (node) => {
           const { index: idx, taskId, task, dependsOn } = node;
           const w = workers[idx];
+          const customDef = resolveCustomAgentByName(
+            baseCtx.workspaceDir,
+            task.customAgent || task.role || ''
+          );
           const specialty: SubAgentSpecialty =
             task.specialty && task.specialty in SPECIALIST_TOOLSETS ? task.specialty : 'general';
-          const allowedSet = SPECIALIST_TOOLSETS[specialty];
+          const allowedSet = customDef?.tools?.length
+            ? new Set(customDef.tools)
+            : SPECIALIST_TOOLSETS[specialty];
+          const effectiveAiConfig: AIModelConfig = customDef
+            ? {
+                ...aiConfig,
+                ...(customDef.model ? { mainModel: customDef.model } : {}),
+                ...(customDef.reasoningEffort ? { reasoningEffort: customDef.reasoningEffort } : {}),
+                ...(customDef.sandboxMode ? { sandboxMode: customDef.sandboxMode } : {})
+              }
+            : aiConfig;
           const rawSubTools = [
             ...BUILTIN_TOOL_SPECS.filter((s) => allowedSet.has(s.function.name)),
-            ...dynamicTools
+            ...dynamicTools.filter((d) => !customDef?.tools?.length || allowedSet.has(d.function.name))
           ];
           const subTools = isLocal4B ? compactToolSpecsForLocalModel(rawSubTools) : rawSubTools;
 
@@ -270,23 +286,27 @@ export class SubAgentSwarmRunner {
             {
               role: 'system',
               content: [
-                `你是 PetPilot 多专家并行军团（第 ${waveIdx + 1}/${waves.length} 阶段）中的「${w.role}」（子任务：${w.title}）。`,
+                `你是 PetPilot 多专家并行军团（第 ${waveIdx + 1}/${waves.length} 阶段）中的「${customDef?.name || w.role}」（子任务：${w.title}）。`,
                 `独立工作目录：${workerCwd}${w.worktreePath ? '（已启用 Git Worktree 隔离）' : ''}。`,
+                customDef?.instructions ? `【自定义子代理专属规范】\n${customDef.instructions}` : '',
                 `请聚焦高效完成分配给你的子任务，输出结构化结论、关键数据与实际生成的文件路径，供下游专家或主控汇总。`
-              ].join('\n')
+              ]
+                .filter(Boolean)
+                .join('\n\n')
             },
             { role: 'user', content: effectivePrompt }
           ];
 
+          const maxWorkerRounds = customDef?.maxRounds ?? 6;
           try {
             let finalAnswer = '';
-            for (let round = 1; round <= 6; round++) {
+            for (let round = 1; round <= maxWorkerRounds; round++) {
               if (baseCtx.signal.aborted) break;
               w.stepText = `第 ${waveIdx + 1} 阶段 · 推理第 ${round} 步…`;
               onProgress([...workers]);
 
               const res = await this.modelRouter.streamChatWithTools(
-                aiConfig,
+                effectiveAiConfig,
                 messages,
                 subTools,
                 () => {},
