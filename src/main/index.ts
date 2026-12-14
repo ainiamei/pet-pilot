@@ -25,6 +25,8 @@ import { captureAmbientContext, listRecentDownloads } from './connectors/ambient
 import { getSharedClipboardHistory } from './memory/clipboardHistory';
 import { getSharedBackgroundProcessManager } from './drivers/backgroundProcessManager';
 import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from './agent/execPolicy';
+import { deleteLifecycleHookRule, loadLifecycleHooks, saveLifecycleHookRule } from './agent/lifecycleHooks';
+import { discoverAgentSkills } from './agent/agentSkillsLoader';
 import { applyWorktreePatch, discardWorktreeDelivery } from './agent/worktreeDelivery';
 import { getFileGitDiff, getWorkspaceGitChanges, revertWorkspaceFile, stageWorkspaceFile } from './agent/gitDiffWorkbench';
 import { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './agent/sessionWorktree';
@@ -1977,6 +1979,37 @@ function registerIPC(): void {
 
   ipcMain.handle('pilot:execpolicy-delete', (_e, data: { id: string; scope?: 'project' | 'user' }) => {
     return deleteExecPolicyRule(store.getSettings().workspaceDir, data.id, { scope: data.scope });
+  });
+
+  ipcMain.handle('pilot:hooks-list', () => {
+    return loadLifecycleHooks(store.getSettings().workspaceDir);
+  });
+
+  ipcMain.handle('pilot:hooks-save', (_e, data: { id?: string; event: 'PreToolUse' | 'PostToolUse' | 'Stop'; matcher?: string; command: string; blocking?: boolean; scope?: 'project' | 'user' }) => {
+    return saveLifecycleHookRule(store.getSettings().workspaceDir, {
+      id: data.id,
+      event: data.event,
+      matcher: data.matcher,
+      command: data.command,
+      blocking: data.blocking
+    }, { scope: data.scope || 'project' });
+  });
+
+  ipcMain.handle('pilot:hooks-delete', (_e, data: { id: string; scope?: 'project' | 'user' }) => {
+    return deleteLifecycleHookRule(store.getSettings().workspaceDir, data.id, { scope: data.scope });
+  });
+
+  ipcMain.handle('pilot:skills-discover', () => {
+    return discoverAgentSkills(store.getSettings().workspaceDir);
+  });
+
+  ipcMain.handle('pilot:skills-open-dir', async (_e, targetDir?: string) => {
+    const dir = targetDir && fs.existsSync(targetDir)
+      ? targetDir
+      : path.join(app.getPath('home'), '.petpilot', 'skills');
+    fs.mkdirSync(dir, { recursive: true });
+    await shell.openPath(dir);
+    return { ok: true, dir };
   });
 
   ipcMain.handle('pilot:worktree-merge', async (_e, data: { patchPath: string; worktreePath?: string; threeWay?: boolean; repoDir?: string }) => {

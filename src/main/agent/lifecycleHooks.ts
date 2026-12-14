@@ -105,6 +105,58 @@ export function loadLifecycleHooks(workspaceDir: string, opts?: { userHome?: str
   ];
 }
 
+function getHooksFilePath(workspaceDir: string, scope: 'project' | 'user', userHome?: string): string {
+  if (scope === 'user') return path.join(userHome || os.homedir(), '.petpilot', 'hooks.json');
+  return path.join(path.resolve(workspaceDir), '.petpilot', 'hooks.json');
+}
+
+export function saveLifecycleHookRule(
+  workspaceDir: string,
+  rule: Omit<LifecycleHookRule, 'id' | 'scope'> & { id?: string },
+  opts?: { scope?: 'project' | 'user'; userHome?: string }
+): LifecycleHookRule {
+  const scope = opts?.scope || 'project';
+  const filePath = getHooksFilePath(workspaceDir, scope, opts?.userHome);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const existing = readHooksFile(filePath, scope);
+  const nextRule: LifecycleHookRule = {
+    id: rule.id?.trim() || `hk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    event: rule.event,
+    matcher: rule.matcher?.trim() || undefined,
+    command: rule.command.trim(),
+    timeoutMs: rule.timeoutMs ?? 10_000,
+    blocking: typeof rule.blocking === 'boolean' ? rule.blocking : rule.event === 'PreToolUse',
+    enabled: rule.enabled !== false,
+    scope
+  };
+  const filtered = existing.filter((r) => r.id !== nextRule.id);
+  filtered.push(nextRule);
+  const persisted = filtered.map(({ scope: _s, ...rest }) => rest);
+  fs.writeFileSync(filePath, JSON.stringify({ version: 1, hooks: persisted }, null, 2), 'utf-8');
+  return nextRule;
+}
+
+export function deleteLifecycleHookRule(
+  workspaceDir: string,
+  ruleId: string,
+  opts?: { scope?: 'project' | 'user'; userHome?: string }
+): boolean {
+  const scopes: Array<'project' | 'user'> = opts?.scope ? [opts.scope] : ['project', 'user'];
+  let removed = false;
+  for (const scope of scopes) {
+    const filePath = getHooksFilePath(workspaceDir, scope, opts?.userHome);
+    if (!fs.existsSync(filePath)) continue;
+    const existing = readHooksFile(filePath, scope);
+    const filtered = existing.filter((r) => r.id !== ruleId);
+    if (filtered.length !== existing.length) {
+      const persisted = filtered.map(({ scope: _s, ...rest }) => rest);
+      fs.writeFileSync(filePath, JSON.stringify({ version: 1, hooks: persisted }, null, 2), 'utf-8');
+      removed = true;
+    }
+  }
+  return removed;
+}
+
 function matchesHookRule(rule: LifecycleHookRule, payload: LifecycleHookPayload): boolean {
   if (rule.event !== payload.event) return false;
   if (!rule.matcher || rule.matcher === '*') return true;

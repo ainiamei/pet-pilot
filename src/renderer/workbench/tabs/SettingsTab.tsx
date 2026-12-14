@@ -4,6 +4,7 @@ AppSettings
 } from '../../../shared/types';
 import { PersonalConnectionSettings } from '../components/PersonalConnectionSettings';
 import { SystemPermissionsPanel } from '../components/SystemPermissionsPanel';
+import { EngineeringGovernancePanel } from '../components/EngineeringGovernancePanel';
 import { GrounderSettings } from '../components/GrounderSettings';
 import { ModelVersionSettings } from '../components/ModelVersionSettings';
 import { WorkbenchIcon } from '../WorkbenchIcon';
@@ -593,6 +594,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
         </div>
 
         <SystemPermissionsPanel permissions={permissions} setPermissions={setPermissions} workspaceDir={settings.workspaceDir} />
+        <EngineeringGovernancePanel workspaceDir={settings.workspaceDir} onNotify={flashBanner} />
       </section>
 
       <PersonalConnectionSettings macOS={permissions.platform === 'darwin'} windows={permissions.platform === 'win32'} morning={settings.morningBrief}

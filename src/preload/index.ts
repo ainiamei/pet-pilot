@@ -263,6 +263,13 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:execpolicy-save', rule),
   deleteExecPolicyRule: (id: string, scope?: 'project' | 'user') =>
     ipcRenderer.invoke('pilot:execpolicy-delete', { id, scope }),
+  listLifecycleHooks: () => ipcRenderer.invoke('pilot:hooks-list'),
+  saveLifecycleHook: (rule: { id?: string; event: 'PreToolUse' | 'PostToolUse' | 'Stop'; matcher?: string; command: string; blocking?: boolean; scope?: 'project' | 'user' }) =>
+    ipcRenderer.invoke('pilot:hooks-save', rule),
+  deleteLifecycleHook: (id: string, scope?: 'project' | 'user') =>
+    ipcRenderer.invoke('pilot:hooks-delete', { id, scope }),
+  discoverAgentSkills: () => ipcRenderer.invoke('pilot:skills-discover'),
+  openAgentSkillsDir: (dir?: string) => ipcRenderer.invoke('pilot:skills-open-dir', dir),
   mergeWorktreePatch: (data: { patchPath: string; worktreePath?: string; threeWay?: boolean; repoDir?: string }) =>
     ipcRenderer.invoke('pilot:worktree-merge', data),
   discardWorktreePatch: (data: { patchPath?: string; worktreePath?: string; repoDir?: string }) =>

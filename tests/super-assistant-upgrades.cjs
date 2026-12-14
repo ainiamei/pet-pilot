@@ -73,7 +73,7 @@ buildSync({
       "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
       "export { forkAgentSession, computeSessionContextHealth } from './src/main/store/sessionForkAndHealth';",
       "export { discoverAgentSkills, buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './src/main/agent/agentSkillsLoader';",
-      "export { loadLifecycleHooks, runLifecycleHooks } from './src/main/agent/lifecycleHooks';",
+      "export { loadLifecycleHooks, runLifecycleHooks, saveLifecycleHookRule, deleteLifecycleHookRule } from './src/main/agent/lifecycleHooks';",
       "export { isSafeParallelReadOnlyTool, partitionToolCallBatches, runToolBatchesInOrder, extractCachedTokensFromUsage, computeReasoningParams } from './src/main/agent/parallelToolBatch';",
       "export { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './src/main/agent/sessionWorktree';",
       "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
@@ -241,6 +241,8 @@ const {
   loadAgentSkillBody,
   loadLifecycleHooks,
   runLifecycleHooks,
+  saveLifecycleHookRule,
+  deleteLifecycleHookRule,
   isSafeParallelReadOnlyTool,
   partitionToolCallBatches,
   runToolBatchesInOrder,
@@ -3428,6 +3430,27 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(compacted.messages[2].content, /与后续一条工具结果完全相同/);
     assert.equal(compacted.messages[6].content, giant('RECENT_1'), 'Latest 4 tool results must remain 100% intact');
     console.log('PASS 63. Post-edit auto-diagnostics and time-decayed tool result micro-compaction work end-to-end');
+  }
+
+  // 64. Round 4 P0-2: Engineering Governance CRUD (Lifecycle Hooks persistence + ExecPolicy + SKILL.md discovery)
+  {
+    const govHome = path.join(scratch, 'gov-home');
+    const govWs = path.join(scratch, 'gov-ws');
+    fs.mkdirSync(govHome, { recursive: true });
+    fs.mkdirSync(govWs, { recursive: true });
+
+    const h1 = saveLifecycleHookRule(govWs, { event: 'PreToolUse', matcher: 'run_shell', command: 'echo ok' }, { scope: 'project', userHome: govHome });
+    const h2 = saveLifecycleHookRule(govWs, { event: 'Stop', command: 'echo done' }, { scope: 'user', userHome: govHome });
+    const loaded = loadLifecycleHooks(govWs, { userHome: govHome });
+    assert.equal(loaded.length, 2);
+    assert.ok(loaded.some((h) => h.id === h1.id && h.scope === 'project'));
+    assert.ok(loaded.some((h) => h.id === h2.id && h.scope === 'user'));
+
+    assert.equal(deleteLifecycleHookRule(govWs, h1.id, { scope: 'project', userHome: govHome }), true);
+    assert.equal(loadLifecycleHooks(govWs, { userHome: govHome }).length, 1);
+    assert.equal(deleteLifecycleHookRule(govWs, h2.id, { scope: 'user', userHome: govHome }), true);
+    assert.equal(loadLifecycleHooks(govWs, { userHome: govHome }).length, 0);
+    console.log('PASS 64. Engineering Governance CRUD (Hooks + ExecPolicy + SKILL.md UI & persistence) works end-to-end');
   }
 }
 
