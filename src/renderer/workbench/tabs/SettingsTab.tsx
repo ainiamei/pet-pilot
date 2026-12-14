@@ -494,6 +494,25 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
                 <option value="never">自动执行（never · 仅拦截 ExecPolicy 禁止项）</option>
               </select>
             </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ fontSize: 12, opacity: 0.8 }}>推理强度档位（Reasoning Effort）</span>
+              <select
+                className="input"
+                value={settings.ai.reasoningEffort || 'medium'}
+                onChange={(e) => {
+                  const effort = e.target.value as 'low' | 'medium' | 'high';
+                  setSettings({
+                    ...settings,
+                    ai: { ...settings.ai, reasoningEffort: effort }
+                  });
+                }}
+              >
+                <option value="low">快速（low · 适合日常小修与极速响应）</option>
+                <option value="medium">均衡（medium · 默认推荐）</option>
+                <option value="high">深度推理（high · 适合架构重构与疑难排障）</option>
+              </select>
+            </label>
           </div>
 
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>

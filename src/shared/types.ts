@@ -51,6 +51,7 @@ export interface PetPresenceState {
 
 export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type ApprovalPolicy = 'untrusted' | 'on-request' | 'never';
+export type ReasoningEffort = 'low' | 'medium' | 'high';
 export type ExecPolicyEffect = 'allow' | 'prompt' | 'deny';
 
 export interface ExecPolicyRule {
@@ -282,6 +283,7 @@ export interface TokenUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cachedTokens?: number;
   estimated?: boolean;
 }
 
@@ -495,6 +497,7 @@ export interface AIModelConfig {
   sandboxMode?: SandboxMode;
   sandboxAllowNetwork?: boolean;
   approvalPolicy?: ApprovalPolicy;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export interface PetBehaviorConfig {

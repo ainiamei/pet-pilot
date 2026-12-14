@@ -8,7 +8,8 @@ import { appendTurnTelemetry, type TelemetryRouteKind } from '../store/telemetry
 import { getSharedUndoLedger } from '../store/undoLedger';
 import { buildCodexProjectPromptBlock } from './projectContext';
 import { buildAgentSkillsIndexPrompt } from './agentSkillsLoader';
-import { runLifecycleHooks } from './lifecycleHooks';
+import { loadLifecycleHooks, runLifecycleHooks } from './lifecycleHooks';
+import { isSafeParallelReadOnlyTool } from './parallelToolBatch';
 import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
 import {
   buildPlanApprovalAction,
@@ -252,11 +253,13 @@ function blocksMutationRecovery(entry: TaskCheckpoint['recentActions'][number]):
 }
 
 function accumulateUsage<T extends TokenUsage>(previous: T | undefined, next: TokenUsage): T {
+  const cachedTokens = (previous?.cachedTokens ?? 0) + (next.cachedTokens ?? 0);
   return {
     ...previous,
     promptTokens: (previous?.promptTokens ?? 0) + next.promptTokens,
     completionTokens: (previous?.completionTokens ?? 0) + next.completionTokens,
     totalTokens: (previous?.totalTokens ?? 0) + next.totalTokens,
+    ...(cachedTokens > 0 ? { cachedTokens } : {}),
     estimated: Boolean(previous?.estimated || next.estimated)
   } as T;
 }
@@ -2284,6 +2287,68 @@ ${message.attachmentDescription}` : '';
         const browserAnchors = !handoffOrigin && streamRes.toolCalls.some((call) => call.name === 'browser_control')
           ? this.browserEngine.captureRefAnchors() : undefined;
 
+        // Parallel Read-Only Tool Prefetch: concurrently execute leading pure read-only tool calls
+        // (read_file / grep_search / find_files / code_symbols / load_skill / readonly git_ops)
+        // for 2x-4x faster multi-file research while preserving strict sequential barriers for writes.
+        const prefetchedReadOnly = new Map<string, Promise<Awaited<ReturnType<typeof executeBuiltinTool>>>>();
+        if (
+          streamRes.toolCalls.length >= 2 &&
+          !handoffOrigin &&
+          !batchRecovery &&
+          !firstReadTools &&
+          !repairTools &&
+          !checkpoint.workflow &&
+          !restricted &&
+          !loadLifecycleHooks(session.workspaceDir).some((h) => h.event === 'PreToolUse')
+        ) {
+          const parallelBatch: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+          for (const candidate of streamRes.toolCalls) {
+            if (!allowedTools.has(candidate.name) || this.pluginManager.isDynamicPluginTool(candidate.name)) break;
+            let cArgs: Record<string, unknown> = {};
+            try {
+              const v = JSON.parse(candidate.argumentsJson || '{}');
+              if (!v || typeof v !== 'object' || Array.isArray(v)) break;
+              cArgs = v as Record<string, unknown>;
+            } catch {
+              break;
+            }
+            if (!isSafeParallelReadOnlyTool(candidate.name, cArgs)) break;
+            if (planModeActive && !isToolAllowedInPlanMode(candidate.name, cArgs).allowed) break;
+            parallelBatch.push({ id: candidate.id, name: candidate.name, args: cArgs });
+          }
+          if (parallelBatch.length >= 2) {
+            const sharedCwd = session.currentCwd || session.workspaceDir;
+            for (const item of parallelBatch.slice(0, 6)) {
+              const readCtx: ToolExecutionContext = {
+                workspaceDir: session.workspaceDir,
+                currentCwd: sharedCwd,
+                setCurrentCwd: () => {},
+                store: this.store,
+                aiConfig: activeAiConfig,
+                osDriver: this.osDriver,
+                somAnnotator: this.somAnnotator,
+                browserEngine: this.browserEngine,
+                workspaceTools: this.workspaceTools,
+                knowledgeBase: this.knowledgeBase,
+                modelRouter: this.modelRouter,
+                swarmRunner: this.swarmRunner,
+                getPetWindow: this.getPetWindow,
+                getWorkbenchWindow: this.getWorkbenchWindow,
+                getSelectionWindow: this.getSelectionWindow,
+                onSettingsChanged: () => this.onSettingsChanged(),
+                onPlanUpdate: () => {},
+                onSwarmProgress: () => {},
+                onScreenAction: () => {},
+                onTerminalLog: () => {},
+                onFileDiff: () => {},
+                userPromptHint: original.content,
+                signal: abortController.signal
+              };
+              prefetchedReadOnly.set(item.id, executeBuiltinTool(item.name, item.args, readCtx));
+            }
+          }
+        }
+
         for (const requested of streamRes.toolCalls) {
           if (abortController.signal.aborted) break;
 
@@ -2752,7 +2817,14 @@ ${message.attachmentDescription}` : '';
                 userPromptHint: original.content,
                 signal: abortController.signal
                 };
-                if (tc.name !== 'workflow_ops') return executeBuiltinTool(tc.name, parsedArgs, toolContext);
+                if (tc.name !== 'workflow_ops') {
+                  const prefetched = prefetchedReadOnly.get(tc.id);
+                  if (prefetched) {
+                    prefetchedReadOnly.delete(tc.id);
+                    return prefetched;
+                  }
+                  return executeBuiltinTool(tc.name, parsedArgs, toolContext);
+                }
 
                 this.workflows ??= new WorkflowRuntime(this.store.getWorkflowFile());
                 const runtime = this.workflows;

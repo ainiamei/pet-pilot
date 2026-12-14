@@ -73,7 +73,8 @@ buildSync({
       "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
       "export { forkAgentSession, computeSessionContextHealth } from './src/main/store/sessionForkAndHealth';",
       "export { discoverAgentSkills, buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './src/main/agent/agentSkillsLoader';",
-      "export { loadLifecycleHooks, runLifecycleHooks } from './src/main/agent/lifecycleHooks';"
+      "export { loadLifecycleHooks, runLifecycleHooks } from './src/main/agent/lifecycleHooks';",
+      "export { isSafeParallelReadOnlyTool, partitionToolCallBatches, runToolBatchesInOrder, extractCachedTokensFromUsage, computeReasoningParams } from './src/main/agent/parallelToolBatch';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -234,7 +235,12 @@ const {
   buildAgentSkillsIndexPrompt,
   loadAgentSkillBody,
   loadLifecycleHooks,
-  runLifecycleHooks
+  runLifecycleHooks,
+  isSafeParallelReadOnlyTool,
+  partitionToolCallBatches,
+  runToolBatchesInOrder,
+  extractCachedTokensFromUsage,
+  computeReasoningParams
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3027,6 +3033,64 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     await runLifecycleHooks({ event: 'Stop', workspaceDir: skWs, stopReason: 'completed' }, { userHome: skHome });
     assert.ok(fs.readFileSync(stopMarker, 'utf-8').includes('STOPPED:Stop'));
     console.log('PASS 57. Open SKILL.md progressive loader and PreToolUse/PostToolUse/Stop lifecycle hooks work end-to-end');
+  }
+
+  // 58. Codex Round 3 P0-2: Parallel Read-Only Tool Batching + Reasoning Effort Control + Prompt Cache Telemetry
+  {
+    assert.equal(isSafeParallelReadOnlyTool('read_file', { path: 'a.ts' }), true);
+    assert.equal(isSafeParallelReadOnlyTool('grep_search', { query: 'foo' }), true);
+    assert.equal(isSafeParallelReadOnlyTool('git_ops', { action: 'status' }), true);
+    assert.equal(isSafeParallelReadOnlyTool('git_ops', { action: 'checkpoint_restore' }), false);
+    assert.equal(isSafeParallelReadOnlyTool('apply_patch', {}), false);
+
+    const mixedCalls = [
+      { id: 'r1', name: 'read_file', args: {} },
+      { id: 'r2', name: 'grep_search', args: {} },
+      { id: 'r3', name: 'code_symbols', args: {} },
+      { id: 'w1', name: 'apply_patch', args: {} },
+      { id: 'r4', name: 'read_file', args: {} }
+    ];
+    const batches = partitionToolCallBatches(mixedCalls, (c) => isSafeParallelReadOnlyTool(c.name, c.args));
+    assert.equal(batches.length, 3);
+    assert.equal(batches[0].parallel, true);
+    assert.equal(batches[0].items.length, 3);
+    assert.equal(batches[1].parallel, false);
+    assert.equal(batches[1].items[0].id, 'w1');
+    assert.equal(batches[2].parallel, false);
+
+    // Prove actual parallel concurrency AND barrier isolation + exact order preservation
+    let inflight = 0;
+    let maxInflight = 0;
+    const timeline = [];
+    const out = await runToolBatchesInOrder(
+      mixedCalls,
+      (c) => isSafeParallelReadOnlyTool(c.name, c.args),
+      async (c) => {
+        inflight++;
+        maxInflight = Math.max(maxInflight, inflight);
+        timeline.push(`start:${c.id}`);
+        await new Promise((r) => setTimeout(r, 40));
+        timeline.push(`end:${c.id}`);
+        inflight--;
+        return `res:${c.id}`;
+      }
+    );
+    assert.deepEqual(out, ['res:r1', 'res:r2', 'res:r3', 'res:w1', 'res:r4']);
+    assert.ok(maxInflight >= 3, `Expected parallel batch concurrency >= 3, got ${maxInflight}`);
+    const w1StartIdx = timeline.indexOf('start:w1');
+    assert.ok(timeline.indexOf('end:r1') < w1StartIdx && timeline.indexOf('end:r2') < w1StartIdx && timeline.indexOf('end:r3') < w1StartIdx, 'Write barrier must wait for all prior reads');
+
+    // Prompt cache extraction across OpenAI / DeepSeek / Anthropic formats
+    assert.equal(extractCachedTokensFromUsage({ prompt_tokens_details: { cached_tokens: 4200 } }), 4200);
+    assert.equal(extractCachedTokensFromUsage({ prompt_cache_hit_tokens: 1800 }), 1800);
+    assert.equal(extractCachedTokensFromUsage({ cache_read_input_tokens: 950 }), 950);
+    assert.equal(extractCachedTokensFromUsage({}), 0);
+
+    // Reasoning Effort mapping for cloud & bundled local 4B
+    assert.deepEqual(computeReasoningParams('high', { bundled: false, hasTools: true }), { cloudReasoningEffort: 'high' });
+    assert.deepEqual(computeReasoningParams('low', { bundled: true, hasTools: true }), { localEnableThinking: false, localMaxTokens: 768 });
+    assert.deepEqual(computeReasoningParams('high', { bundled: true, hasTools: true }), { localEnableThinking: true, localMaxTokens: 3072 });
+    console.log('PASS 58. Parallel read-only tool batching, reasoning_effort control, and prompt cache telemetry work end-to-end');
   }
 }
 

@@ -6,6 +6,7 @@ import { allowBundledFallback, useBundledText, withBundledText } from '../models
 import { askBundledVision, offlineVisionReady } from '../models/offlineVision';
 import { independentGrounder, parseScreenLocation, type ScreenLocation } from './grounding';
 import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from './replyLanguage';
+import { computeReasoningParams, extractCachedTokensFromUsage } from './parallelToolBatch';
 
 const visibleMatches = {
   type: 'object',
@@ -66,10 +67,12 @@ export class ModelRouter {
   private nonStreamingUsage(data: Record<string, any>, prompt: string, reply: string): TokenUsage {
     const promptTokens = data.usage?.prompt_tokens ?? Math.ceil(prompt.length / 3.2);
     const completionTokens = data.usage?.completion_tokens ?? Math.ceil(reply.length / 2.8);
-    const usage = {
+    const cachedTokens = extractCachedTokensFromUsage(data.usage);
+    const usage: TokenUsage = {
       promptTokens,
       completionTokens,
       totalTokens: data.usage?.total_tokens ?? promptTokens + completionTokens,
+      ...(cachedTokens > 0 ? { cachedTokens } : {}),
       estimated: data.usage?.prompt_tokens === undefined || data.usage?.completion_tokens === undefined
     };
     this.usageListener.getStore()?.(usage);
@@ -215,6 +218,14 @@ export class ModelRouter {
     let includeUsage = true;
     let disableOllamaThinking = cfg.provider === 'ollama' &&
       (options?.fastReply === true || options?.interactive === true && tools.length > 0);
+    const reasoningParams = computeReasoningParams(cfg.reasoningEffort, {
+      bundled,
+      localFastMode: cfg.localFastMode,
+      hasTools: tools.length > 0,
+      fastReply: options?.fastReply,
+      deliberate: options?.deliberate
+    });
+    let allowReasoningEffort = Boolean(reasoningParams.cloudReasoningEffort);
 
     for (let attempt = 0; attempt < 3; attempt++) {
       const bodyObj: Record<string, unknown> = {
@@ -223,12 +234,14 @@ export class ModelRouter {
         temperature: tools.length ? 0.2 : 0.4,
         messages: bundled ? cleanMessages : normalizedMessages
       };
-      if (bundled) bodyObj.chat_template_kwargs = {
-        enable_thinking: !cfg.localFastMode && (options?.deliberate === true || (tools.length === 0 && options?.fastReply !== true))
-      };
-      if (bundled && options?.deliberate) bodyObj.max_tokens = 2048;
-      if (bundled && options?.fastReply) bodyObj.max_tokens = 384;
+      if (bundled) {
+        bodyObj.chat_template_kwargs = { enable_thinking: Boolean(reasoningParams.localEnableThinking) };
+        if (reasoningParams.localMaxTokens) bodyObj.max_tokens = reasoningParams.localMaxTokens;
+      }
       if (disableOllamaThinking) bodyObj.reasoning_effort = 'none';
+      else if (allowReasoningEffort && reasoningParams.cloudReasoningEffort) {
+        bodyObj.reasoning_effort = reasoningParams.cloudReasoningEffort;
+      }
       if (includeUsage) {
         bodyObj.stream_options = { include_usage: true };
       }
@@ -244,11 +257,12 @@ export class ModelRouter {
         signal
       }, bundled ? 240000 : cfg.provider === 'ollama' ? 120000 : undefined, headersMs);
 
-      if ((includeUsage || disableOllamaThinking) && res.status === 400) {
+      if ((includeUsage || disableOllamaThinking || allowReasoningEffort) && res.status === 400) {
         const errorText = await res.clone().text().catch(() => '');
-        if (disableOllamaThinking && /reasoning.effort|thinking/i.test(errorText)) {
+        if ((disableOllamaThinking || allowReasoningEffort) && /reasoning.effort|thinking/i.test(errorText)) {
           await res.body?.cancel();
           disableOllamaThinking = false;
+          allowReasoningEffort = false;
           continue;
         }
         if (includeUsage && /stream_options|include_usage/i.test(errorText)) {
@@ -270,6 +284,7 @@ export class ModelRouter {
       const explicitToolSlots = new Map<string, number>();
       let reportedPromptTokens: number | undefined;
       let reportedCompletionTokens: number | undefined;
+      let reportedCachedTokens = 0;
 
       while (true) {
         const { value, done } = await reader.read().catch((error) => {
@@ -296,6 +311,8 @@ export class ModelRouter {
               reportedPromptTokens = parsed.usage.prompt_tokens ?? reportedPromptTokens;
               reportedCompletionTokens =
                 parsed.usage.completion_tokens ?? reportedCompletionTokens;
+              const cached = extractCachedTokensFromUsage(parsed.usage);
+              if (cached > 0) reportedCachedTokens = cached;
             }
             const choice = parsed.choices?.[0];
             if (!choice) continue;
@@ -376,6 +393,7 @@ export class ModelRouter {
         promptTokens: estPrompt,
         completionTokens: estComp,
         totalTokens: estPrompt + estComp,
+        ...(reportedCachedTokens > 0 ? { cachedTokens: reportedCachedTokens } : {}),
         estimated: reportedPromptTokens === undefined || reportedCompletionTokens === undefined
       };
       this.usageListener.getStore()?.(usage);

@@ -897,6 +897,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   本轮 {latestTurn.usage.estimated ? '约 ' : ''}
                   {latestTurn.usage.promptTokens.toLocaleString()} 输入 /{' '}
                   {latestTurn.usage.completionTokens.toLocaleString()} 输出
+                  {latestTurn.usage.cachedTokens && latestTurn.usage.cachedTokens > 0
+                    ? ` (⚡ 缓存命中 ${latestTurn.usage.cachedTokens.toLocaleString()} · ${Math.min(100, Math.round((latestTurn.usage.cachedTokens / Math.max(1, latestTurn.usage.promptTokens)) * 100))}%)`
+                    : ''}
                 </span>
               )}
               {latestTurn?.firstTokenMs !== undefined && <span title="从开始执行到收到首段文字">首字 {(latestTurn.firstTokenMs / 1000).toFixed(1)} 秒</span>}
