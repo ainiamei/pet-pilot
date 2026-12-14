@@ -40,6 +40,9 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/lifecycleHooks.ts'),
     path.join(repoRoot, 'src/main/agent/parallelToolBatch.ts'),
     path.join(repoRoot, 'src/main/agent/editDiagnosticsAndCompaction.ts'),
+    path.join(repoRoot, 'src/main/agent/anthropicAdapter.ts'),
+    path.join(repoRoot, 'src/main/agent/geminiAdapter.ts'),
+    path.join(repoRoot, 'src/main/agent/costAndFailover.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -56,7 +59,7 @@ function loadBundledModules() {
           "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';",
           "export { executeVerifyProject, inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
           "export { executeGitOpsTool } from './src/main/agent/tools/gitOpsTool';",
-          "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
+          "export { runHeadlessCodexAgent, validateJsonAgainstSchema, detectHeadlessProvider, resolveCliModelProfile } from './src/main/agent/headlessAgentEngine';",
           "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
           "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
           "export { getWorkspaceGitChanges } from './src/main/agent/gitDiffWorkbench';",
@@ -70,6 +73,7 @@ function loadBundledModules() {
       outfile: outFile,
       bundle: true,
       platform: 'node',
+      external: ['electron'],
       logLevel: 'silent'
     });
     fs.writeFileSync(mtimeFile, sig, 'utf-8');
@@ -148,6 +152,8 @@ async function main() {
         '  --output-schema <schema.json>                            Validate final JSON output against JSON Schema',
         '  --output-last-message <file> (-o)                        Write final model output to file',
         '  --base-url <url> --api-key <key> --model <name>          Override PETPILOT_API_BASE / PETPILOT_API_KEY / PETPILOT_MODEL',
+        '  --provider openai|anthropic|gemini|ollama                Explicitly select wire protocol (auto-detected by default)',
+        '  --profile <name>                                         Load named model profile from ~/.petpilot/cli-profiles.json or PetPilot settings',
         '  --max-rounds <n>                                         Max agent tool rounds (default: 12)'
       ].join('\n') + '\n'
     );
@@ -291,11 +297,39 @@ async function main() {
     }
 
     const effectiveCwd = thread?.cwd || cwd;
+    const loadedProfile = typeof flags.profile === 'string' ? core.resolveCliModelProfile(flags.profile) : null;
+    const provider = core.detectHeadlessProvider(
+      String(flags['base-url'] || loadedProfile?.baseUrl || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''),
+      String(flags.model || loadedProfile?.mainModel || thread?.model || process.env.PETPILOT_MODEL || ''),
+      typeof flags.provider === 'string' ? flags.provider : loadedProfile?.provider
+    );
+    const defaultBaseForProvider =
+      provider === 'anthropic'
+        ? 'https://api.anthropic.com'
+        : provider === 'gemini'
+          ? 'https://generativelanguage.googleapis.com'
+          : provider === 'ollama'
+            ? 'http://127.0.0.1:11434/v1'
+            : '';
     const baseUrl = String(
-      flags['base-url'] || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''
+      flags['base-url'] || loadedProfile?.baseUrl || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || defaultBaseForProvider
     ).replace(/\/+$/, '');
-    const apiKey = String(flags['api-key'] || process.env.PETPILOT_API_KEY || process.env.OPENAI_API_KEY || '');
-    const model = String(flags.model || thread?.model || process.env.PETPILOT_MODEL || 'qwen-plus');
+    const apiKey = String(
+      flags['api-key'] ||
+      loadedProfile?.apiKey ||
+      process.env.PETPILOT_API_KEY ||
+      (provider === 'anthropic' ? process.env.ANTHROPIC_API_KEY : '') ||
+      (provider === 'gemini' ? process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY : '') ||
+      process.env.OPENAI_API_KEY ||
+      ''
+    );
+    const model = String(
+      flags.model ||
+      loadedProfile?.mainModel ||
+      thread?.model ||
+      process.env.PETPILOT_MODEL ||
+      (provider === 'anthropic' ? 'claude-sonnet-4-20250514' : provider === 'gemini' ? 'gemini-2.5-flash' : 'qwen-plus')
+    );
     const sandboxMode = ['read-only', 'workspace-write', 'danger-full-access'].includes(String(flags.sandbox))
       ? String(flags.sandbox)
       : thread?.sandboxMode || 'workspace-write';
@@ -335,6 +369,7 @@ async function main() {
     const res = await core.runHeadlessCodexAgent({
       prompt: goal,
       cwd: effectiveCwd,
+      provider,
       baseUrl,
       apiKey,
       model,
@@ -381,11 +416,39 @@ async function main() {
     const resumeArg = typeof flags.resume === 'string' ? flags.resume : flags.last ? 'last' : undefined;
     let thread = resumeArg ? store.get(resumeArg) : null;
     const effectiveCwd = thread?.cwd || cwd;
+    const loadedProfile = typeof flags.profile === 'string' ? core.resolveCliModelProfile(flags.profile) : null;
+    const provider = core.detectHeadlessProvider(
+      String(flags['base-url'] || loadedProfile?.baseUrl || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''),
+      String(flags.model || loadedProfile?.mainModel || thread?.model || process.env.PETPILOT_MODEL || ''),
+      typeof flags.provider === 'string' ? flags.provider : loadedProfile?.provider
+    );
+    const defaultBaseForProvider =
+      provider === 'anthropic'
+        ? 'https://api.anthropic.com'
+        : provider === 'gemini'
+          ? 'https://generativelanguage.googleapis.com'
+          : provider === 'ollama'
+            ? 'http://127.0.0.1:11434/v1'
+            : '';
     const baseUrl = String(
-      flags['base-url'] || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''
+      flags['base-url'] || loadedProfile?.baseUrl || thread?.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || defaultBaseForProvider
     ).replace(/\/+$/, '');
-    const apiKey = String(flags['api-key'] || process.env.PETPILOT_API_KEY || process.env.OPENAI_API_KEY || '');
-    const model = String(flags.model || thread?.model || process.env.PETPILOT_MODEL || 'qwen-plus');
+    const apiKey = String(
+      flags['api-key'] ||
+      loadedProfile?.apiKey ||
+      process.env.PETPILOT_API_KEY ||
+      (provider === 'anthropic' ? process.env.ANTHROPIC_API_KEY : '') ||
+      (provider === 'gemini' ? process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY : '') ||
+      process.env.OPENAI_API_KEY ||
+      ''
+    );
+    const model = String(
+      flags.model ||
+      loadedProfile?.mainModel ||
+      thread?.model ||
+      process.env.PETPILOT_MODEL ||
+      (provider === 'anthropic' ? 'claude-sonnet-4-20250514' : provider === 'gemini' ? 'gemini-2.5-flash' : 'qwen-plus')
+    );
     let sandboxMode = ['read-only', 'workspace-write', 'danger-full-access'].includes(String(flags.sandbox))
       ? String(flags.sandbox)
       : thread?.sandboxMode || 'workspace-write';

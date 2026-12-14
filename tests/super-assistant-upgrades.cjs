@@ -70,7 +70,7 @@ buildSync({
       "export { SPECIALIST_TOOLSETS } from './src/main/agent/subAgentSwarm';",
       "export { collectWorktreeArtifact, applyWorktreePatch, discardWorktreeDelivery } from './src/main/agent/worktreeDelivery';",
       "export { getWorkspaceGitChanges, getFileGitDiff, revertWorkspaceFile, stageWorkspaceFile, formatReviewCommentForAgent } from './src/main/agent/gitDiffWorkbench';",
-      "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
+      "export { runHeadlessCodexAgent, validateJsonAgainstSchema, detectHeadlessProvider, resolveCliModelProfile } from './src/main/agent/headlessAgentEngine';",
       "export { forkAgentSession, computeSessionContextHealth } from './src/main/store/sessionForkAndHealth';",
       "export { discoverAgentSkills, buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './src/main/agent/agentSkillsLoader';",
       "export { loadLifecycleHooks, runLifecycleHooks, saveLifecycleHookRule, deleteLifecycleHookRule } from './src/main/agent/lifecycleHooks';",
@@ -84,7 +84,8 @@ buildSync({
       "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
       "export { tryExecuteCodexBuiltinTool, CODEX_DISPATCHED_TOOL_NAMES } from './src/main/agent/tools/codexToolDispatch';",
       "export { registerCodexIpc } from './src/main/ipc/codexIpc';",
-      "export { lookupModelPricing, estimateUsageCost, enrichUsageWithCost, evaluateSessionBudget, isFailoverWorthyError, buildFailoverCandidates, executeWithProfileFailover } from './src/main/agent/costAndFailover';"
+      "export { lookupModelPricing, estimateUsageCost, enrichUsageWithCost, evaluateSessionBudget, isFailoverWorthyError, buildFailoverCandidates, executeWithProfileFailover } from './src/main/agent/costAndFailover';",
+      "export { buildGeminiGenerateRequest, extractGeminiResponsePayload, streamGeminiChat, sanitizeSchemaForGemini } from './src/main/agent/geminiAdapter';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -239,6 +240,8 @@ const {
   formatReviewCommentForAgent,
   runHeadlessCodexAgent,
   validateJsonAgainstSchema,
+  detectHeadlessProvider,
+  resolveCliModelProfile,
   forkAgentSession,
   computeSessionContextHealth,
   discoverAgentSkills,
@@ -279,7 +282,11 @@ const {
   evaluateSessionBudget,
   isFailoverWorthyError,
   buildFailoverCandidates,
-  executeWithProfileFailover
+  executeWithProfileFailover,
+  buildGeminiGenerateRequest,
+  extractGeminiResponsePayload,
+  streamGeminiChat,
+  sanitizeSchemaForGemini
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3819,6 +3826,176 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(enriched.failoverFrom, 'claude-sonnet-4');
     assert.ok(enriched.costUsd > 0);
     console.log('PASS 69. Multi-Profile failover chain, USD cost/cache-savings estimation, and session budget guard work end-to-end');
+  }
+
+  // 70. Round 5 P0-2: Native Google Gemini Adapter + Headless 4-Protocol Unification (Anthropic + Gemini + CLI Profiles)
+  {
+    assert.equal(detectHeadlessProvider('https://api.anthropic.com', 'claude-sonnet-4'), 'anthropic');
+    assert.equal(detectHeadlessProvider('https://generativelanguage.googleapis.com', 'gemini-2.5-pro'), 'gemini');
+    assert.equal(detectHeadlessProvider('http://127.0.0.1:11434/v1', 'qwen2.5'), 'ollama');
+
+    // Gemini request schema sanitization + thinkingConfig
+    const gemReq = buildGeminiGenerateRequest(
+      {
+        baseUrl: 'https://generativelanguage.googleapis.com',
+        apiKey: 'gem-key-123',
+        mainModel: 'gemini-2.5-pro',
+        reasoningEffort: 'high'
+      },
+      [
+        { role: 'system', content: 'You are PetPilot.' },
+        { role: 'user', content: 'Inspect README.md' }
+      ],
+      [
+        {
+          type: 'function',
+          function: {
+            name: 'read_file',
+            description: 'Read a file',
+            parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false }
+          }
+        }
+      ],
+      { stream: true }
+    );
+    assert.match(gemReq.endpoint, /v1beta\/models\/gemini-2\.5-pro:streamGenerateContent\?alt=sse$/);
+    assert.equal(gemReq.headers['x-goog-api-key'], 'gem-key-123');
+    assert.equal(gemReq.body.generationConfig.thinkingConfig.thinkingBudget, 8192);
+    assert.equal('additionalProperties' in gemReq.body.tools[0].functionDeclarations[0].parameters, false);
+
+    // Gemini SSE streaming parser (deltas + functionCall + cachedContentTokenCount)
+    const ssePayload = [
+      'data: ' + JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Hello ' }] } }] }),
+      'data: ' + JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'Gemini!' }, { functionCall: { name: 'read_file', args: { path: 'a.ts' } } }] } }],
+        usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 50, totalTokenCount: 250, cachedContentTokenCount: 120 }
+      })
+    ].join('\n') + '\n';
+    const chunks = [];
+    const gemStreamRes = await streamGeminiChat(
+      {
+        provider: 'gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com',
+        apiKey: 'gem-key',
+        mainModel: 'gemini-2.5-flash',
+        coderModel: 'gemini-2.5-flash',
+        visionModel: 'gemini-2.5-flash'
+      },
+      [{ role: 'user', content: 'hi' }],
+      [],
+      (d) => chunks.push(d),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(ssePayload));
+              controller.close();
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+        )
+    );
+    assert.equal(gemStreamRes.content, 'Hello Gemini!');
+    assert.equal(chunks.join(''), 'Hello Gemini!');
+    assert.equal(gemStreamRes.toolCalls.length, 1);
+    assert.equal(gemStreamRes.toolCalls[0].name, 'read_file');
+    assert.equal(gemStreamRes.usage.cachedTokens, 120);
+
+    // Headless engine running natively on Anthropic AND Gemini protocols + CLI profile lookup
+    const protoWs = path.join(scratch, 'headless-4proto-ws');
+    fs.mkdirSync(protoWs, { recursive: true });
+    fs.writeFileSync(path.join(protoWs, 'hello.txt'), 'MULTI_PROTO_FILE_OK\n', 'utf-8');
+
+    // Test headless on native Gemini
+    let gemTurn = 0;
+    const gemAgent = await runHeadlessCodexAgent({
+      prompt: 'read hello.txt',
+      cwd: protoWs,
+      provider: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiKey: 'gem-test',
+      model: 'gemini-2.5-flash',
+      fetchImpl: async (url) => {
+        gemTurn++;
+        assert.match(String(url), /:generateContent$/);
+        if (gemTurn === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              candidates: [{ content: { parts: [{ functionCall: { name: 'read_file', args: { path: 'hello.txt' } } }] } }],
+              usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 40, totalTokenCount: 540 }
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: 'GEMINI_HEADLESS_OK' }] } }],
+            usageMetadata: { promptTokenCount: 600, candidatesTokenCount: 30, totalTokenCount: 630, cachedContentTokenCount: 400 }
+          })
+        };
+      }
+    });
+    assert.equal(gemAgent.ok, true);
+    assert.equal(gemAgent.provider, 'gemini');
+    assert.equal(gemAgent.finalOutput, 'GEMINI_HEADLESS_OK');
+    assert.equal(gemAgent.usage.cachedTokens, 400);
+    assert.ok(gemAgent.usage.costUsd > 0);
+
+    // Test headless on native Anthropic
+    let antTurn = 0;
+    const antAgent = await runHeadlessCodexAgent({
+      prompt: 'read hello.txt',
+      cwd: protoWs,
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'ant-test',
+      model: 'claude-sonnet-4-20250514',
+      fetchImpl: async (url) => {
+        antTurn++;
+        assert.match(String(url), /\/v1\/messages$/);
+        if (antTurn === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              content: [{ type: 'tool_use', id: 'tu_1', name: 'read_file', input: { path: 'hello.txt' } }],
+              usage: { input_tokens: 300, output_tokens: 30 }
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            content: [{ type: 'text', text: 'ANTHROPIC_HEADLESS_OK' }],
+            usage: { input_tokens: 100, cache_read_input_tokens: 400, output_tokens: 20 }
+          })
+        };
+      }
+    });
+    assert.equal(antAgent.ok, true);
+    assert.equal(antAgent.provider, 'anthropic');
+    assert.equal(antAgent.finalOutput, 'ANTHROPIC_HEADLESS_OK');
+    assert.equal(antAgent.usage.cachedTokens, 400);
+
+    // Test CLI profile resolution
+    const profFile = path.join(protoWs, 'cli-profiles.json');
+    fs.writeFileSync(
+      profFile,
+      JSON.stringify([{ id: 'p1', name: 'my-gemini', provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com', apiKey: 'k-1', mainModel: 'gemini-2.5-pro' }]),
+      'utf-8'
+    );
+    const resolvedProf = resolveCliModelProfile('my-gemini', profFile);
+    assert.equal(resolvedProf.provider, 'gemini');
+    assert.equal(resolvedProf.mainModel, 'gemini-2.5-pro');
+    console.log('PASS 70. Native Google Gemini adapter and 4-protocol Headless Engine (OpenAI/Anthropic/Gemini/Ollama + CLI profiles) work end-to-end');
   }
 }
 

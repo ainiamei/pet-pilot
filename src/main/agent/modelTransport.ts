@@ -1,5 +1,15 @@
-import { net } from 'electron';
 import { AIModelConfig } from '../../shared/types';
+
+function getElectronNetFetch(): ((input: string, init?: any) => Promise<Response>) | null {
+  try {
+    if (!process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE) return null;
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const electronMod = require('electron');
+    return typeof electronMod?.net?.fetch === 'function' ? electronMod.net.fetch.bind(electronMod.net) : null;
+  } catch {
+    return null;
+  }
+}
 
 export function modelBaseUrl(config: AIModelConfig): URL {
   const fallback = config.provider === 'ollama'
@@ -34,7 +44,11 @@ export async function modelFetch(url: string, init: RequestInit = {}, timeoutMs 
     if (hostname === '127.0.0.1' || hostname === '[::1]') {
       return await fetch(url, { ...init, signal, redirect: 'error' });
     }
-    return await net.fetch(url, { ...init, signal, credentials: 'omit', bypassCustomProtocolHandlers: true });
+    const electronNetFetch = getElectronNetFetch();
+    if (electronNetFetch) {
+      return await electronNetFetch(url, { ...init, signal, credentials: 'omit', bypassCustomProtocolHandlers: true });
+    }
+    return await fetch(url, { ...init, signal, redirect: 'follow' });
   } catch (error) {
     if (init.signal?.aborted) throw error;
     const host = new URL(url).host;

@@ -483,7 +483,7 @@ export interface AIModelConfig {
   localDraftModelPath?: string;
   enableSpeculativeDecoding?: boolean;
   localImageModelPath?: string;
-  provider: 'openai' | 'ollama' | 'anthropic';
+  provider: 'openai' | 'ollama' | 'anthropic' | 'gemini';
   baseUrl: string;
   apiKey: string;
   workspaceId?: string;
@@ -710,7 +710,7 @@ export interface CustomSlashWorkflow {
 export interface ModelProfile {
   id: string;
   name: string;
-  provider: 'openai' | 'ollama' | 'anthropic';
+  provider: 'openai' | 'ollama' | 'anthropic' | 'gemini';
   baseUrl: string;
   apiKey: string;
   mainModel: string;

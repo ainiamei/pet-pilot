@@ -1,12 +1,16 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import type { SandboxMode } from '../../shared/types';
+import type { ModelProfile, ReasoningEffort, SandboxMode, TokenUsage } from '../../shared/types';
 import { StatefulWorkspaceTools } from '../drivers/statefulShell';
 import { buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './agentSkillsLoader';
+import { buildAnthropicMessagesRequest } from './anthropicAdapter';
 import { queryCodeSymbols } from './codeSymbols';
 import { getCodeDiagnostics } from './codeDiagnostics';
+import { enrichUsageWithCost } from './costAndFailover';
 import { applyMicroCompactionToMessages, runPostEditAutoDiagnostics } from './editDiagnosticsAndCompaction';
 import { evaluateExecPolicy } from './execPolicy';
+import { buildGeminiGenerateRequest, extractGeminiResponsePayload } from './geminiAdapter';
 import { runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool, runToolBatchesInOrder } from './parallelToolBatch';
 import { formatSteeringInjection, type TurnSteeringQueue } from './planAndSteering';
@@ -32,12 +36,16 @@ export interface HeadlessAgentEvent {
   payload: Record<string, unknown>;
 }
 
+export type HeadlessProvider = 'openai' | 'ollama' | 'anthropic' | 'gemini';
+
 export interface HeadlessAgentOptions {
   prompt: string;
   cwd: string;
+  provider?: HeadlessProvider;
   baseUrl: string;
   apiKey?: string;
   model: string;
+  reasoningEffort?: ReasoningEffort;
   sandboxMode?: SandboxMode;
   allowNetwork?: boolean;
   maxRounds?: number;
@@ -53,6 +61,7 @@ export interface HeadlessAgentOptions {
 export interface HeadlessAgentResult {
   ok: boolean;
   cwd: string;
+  provider?: HeadlessProvider;
   model: string;
   sandboxMode: SandboxMode;
   rounds: number;
@@ -61,9 +70,79 @@ export interface HeadlessAgentResult {
   parsedOutput?: unknown;
   schemaValid?: boolean;
   schemaErrors?: string[];
+  usage?: TokenUsage;
   updatedMessages?: Array<Record<string, unknown>>;
   events: HeadlessAgentEvent[];
   error?: string;
+}
+
+export function detectHeadlessProvider(
+  baseUrl: string,
+  model: string,
+  explicit?: string
+): HeadlessProvider {
+  if (explicit === 'openai' || explicit === 'ollama' || explicit === 'anthropic' || explicit === 'gemini') {
+    return explicit;
+  }
+  const u = (baseUrl || '').toLowerCase();
+  const m = (model || '').toLowerCase();
+  if (u.includes('anthropic.com') || u.endsWith('/messages') || m.startsWith('claude-')) return 'anthropic';
+  if (u.includes('generativelanguage.googleapis.com') || m.startsWith('gemini-')) return 'gemini';
+  if (u.includes(':11434')) return 'ollama';
+  return 'openai';
+}
+
+export function resolveCliModelProfile(
+  profileName: string,
+  explicitProfilesFile?: string
+): Partial<ModelProfile> | null {
+  const target = profileName.trim().toLowerCase();
+  if (!target) return null;
+  const candidates = [
+    explicitProfilesFile,
+    path.join(os.homedir(), '.petpilot', 'cli-profiles.json'),
+    path.join(os.homedir(), 'Library', 'Application Support', 'PetPilot', 'petpilot-settings.json')
+  ].filter((p): p is string => Boolean(p));
+
+  for (const filePath of candidates) {
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+      const list: any[] = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.profiles)
+          ? parsed.profiles
+          : Array.isArray(parsed?.modelProfiles)
+            ? parsed.modelProfiles
+            : [];
+      const found = list.find(
+        (p) =>
+          p &&
+          (String(p.name || '').toLowerCase() === target ||
+            String(p.id || '').toLowerCase() === target)
+      );
+      if (found) {
+        const apiKey =
+          typeof found.apiKey === 'string' && !found.apiKey.startsWith('enc:')
+            ? found.apiKey
+            : typeof found.apiKeyEnv === 'string'
+              ? process.env[found.apiKeyEnv] || ''
+              : '';
+        return {
+          id: found.id,
+          name: found.name,
+          provider: found.provider || 'openai',
+          baseUrl: found.baseUrl || '',
+          apiKey,
+          mainModel: found.mainModel || '',
+          reasoningEffort: found.reasoningEffort
+        };
+      }
+    } catch {
+      // skip malformed profile file
+    }
+  }
+  return null;
 }
 
 const HEADLESS_TOOLS = [
@@ -351,17 +430,48 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
   let toolCallsCount = 0;
   let schemaRepairAttempts = 0;
   let finalOutput = '';
+  const provider = detectHeadlessProvider(opts.baseUrl, opts.model, opts.provider);
+  let totalUsage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
   const baseUrl = opts.baseUrl.replace(/\/+$/, '');
   const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
   const snapshotHistory = () => messages.filter((m) => m.role !== 'system');
+
+  const addRoundUsage = (u?: Partial<TokenUsage>) => {
+    if (!u) return;
+    const p = Number(u.promptTokens) || 0;
+    const c = Number(u.completionTokens) || 0;
+    const t = Number(u.totalTokens) || p + c;
+    const cached = Number(u.cachedTokens) || 0;
+    const enriched = enrichUsageWithCost(
+      { promptTokens: p, completionTokens: c, totalTokens: t, ...(cached > 0 ? { cachedTokens: cached } : {}) },
+      opts.model,
+      provider,
+      false
+    );
+    totalUsage = {
+      promptTokens: totalUsage.promptTokens + enriched.promptTokens,
+      completionTokens: totalUsage.completionTokens + enriched.completionTokens,
+      totalTokens: totalUsage.totalTokens + enriched.totalTokens,
+      ...((totalUsage.cachedTokens || 0) + (enriched.cachedTokens || 0) > 0
+        ? { cachedTokens: (totalUsage.cachedTokens || 0) + (enriched.cachedTokens || 0) }
+        : {}),
+      ...((totalUsage.costUsd || 0) + (enriched.costUsd || 0) > 0
+        ? { costUsd: Math.round(((totalUsage.costUsd || 0) + (enriched.costUsd || 0)) * 1_000_000) / 1_000_000 }
+        : {}),
+      ...((totalUsage.cacheSavedUsd || 0) + (enriched.cacheSavedUsd || 0) > 0
+        ? { cacheSavedUsd: Math.round(((totalUsage.cacheSavedUsd || 0) + (enriched.cacheSavedUsd || 0)) * 1_000_000) / 1_000_000 }
+        : {}),
+      modelUsed: opts.model
+    };
+  };
 
   try {
     for (let round = 1; round <= maxRounds; round++) {
       if (opts.signal?.aborted) {
         const msg = '任务已被外部中断';
         emit('turn.error', { error: msg, round, aborted: true });
-        return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events, error: msg };
+        return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
       }
       rounds = round;
       if (opts.steeringQueue && opts.threadId) {
@@ -370,42 +480,133 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           messages.push({ role: 'user', content: formatSteeringInjection(steers) });
         }
       }
-      emit('turn.round', { round, maxRounds });
-
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
+      emit('turn.round', { round, maxRounds, provider });
 
       const compactedMsgs = applyMicroCompactionToMessages(messages, {
         keepRecentToolCount: 4,
         minCompactChars: 1400
       }).messages;
 
-      const resp = await doFetch(endpoint, {
-        method: 'POST',
-        headers,
-        signal: opts.signal,
-        body: JSON.stringify({
-          model: opts.model,
-          temperature: 0.1,
-          messages: compactedMsgs,
-          tools: activeTools,
-          tool_choice: 'auto'
-        })
-      });
+      let content = '';
+      let toolCalls: Array<{ id: string; function: { name: string; arguments: string } }> = [];
 
-      if (!resp.ok) {
-        const errBody = await resp.text().catch(() => '');
-        const msg = `模型接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
-        emit('turn.error', { error: msg, round });
-        return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events, error: msg };
+      if (provider === 'anthropic') {
+        const req = buildAnthropicMessagesRequest(
+          {
+            provider: 'anthropic',
+            baseUrl: opts.baseUrl || 'https://api.anthropic.com',
+            apiKey: opts.apiKey || '',
+            mainModel: opts.model,
+            coderModel: opts.model,
+            visionModel: opts.model,
+            reasoningEffort: opts.reasoningEffort,
+            systemPrompt: '',
+            requireApprovalForSensitive: true,
+            shakeToTakeover: false
+          },
+          compactedMsgs,
+          activeTools as any,
+          opts.model
+        );
+        req.body.stream = false;
+        const resp = await doFetch(req.url, {
+          method: 'POST',
+          headers: req.headers,
+          signal: opts.signal,
+          body: JSON.stringify(req.body)
+        });
+        if (!resp.ok) {
+          const errBody = await resp.text().catch(() => '');
+          const msg = `Anthropic 模型接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
+          emit('turn.error', { error: msg, round });
+          return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
+        }
+        const data = (await resp.json()) as any;
+        const blocks = Array.isArray(data?.content) ? data.content : [];
+        for (const blk of blocks) {
+          if (blk?.type === 'text' && typeof blk.text === 'string') content += blk.text;
+          if (blk?.type === 'tool_use' && typeof blk.name === 'string') {
+            toolCalls.push({
+              id: String(blk.id || `ant_${Date.now()}_${toolCalls.length}`),
+              function: { name: blk.name, arguments: JSON.stringify(blk.input ?? {}) }
+            });
+          }
+        }
+        const u = data?.usage || {};
+        const promptTokens = (Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0);
+        const completionTokens = Number(u.output_tokens) || 0;
+        addRoundUsage({
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+          cachedTokens: Number(u.cache_read_input_tokens) || 0
+        });
+      } else if (provider === 'gemini') {
+        const req = buildGeminiGenerateRequest(
+          {
+            baseUrl: opts.baseUrl || 'https://generativelanguage.googleapis.com',
+            apiKey: opts.apiKey || '',
+            mainModel: opts.model,
+            reasoningEffort: opts.reasoningEffort
+          },
+          compactedMsgs,
+          activeTools as any,
+          { overrideModel: opts.model, stream: false, temperature: 0.1 }
+        );
+        const resp = await doFetch(req.endpoint, {
+          method: 'POST',
+          headers: req.headers,
+          signal: opts.signal,
+          body: JSON.stringify(req.body)
+        });
+        if (!resp.ok) {
+          const errBody = await resp.text().catch(() => '');
+          const msg = `Gemini 模型接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
+          emit('turn.error', { error: msg, round });
+          return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
+        }
+        const data = (await resp.json()) as any;
+        const extracted = extractGeminiResponsePayload(data);
+        content = extracted.text;
+        toolCalls = extracted.toolCalls.map((tc) => ({
+          id: tc.id,
+          function: { name: tc.name, arguments: tc.argumentsJson }
+        }));
+        addRoundUsage(extracted.usage);
+      } else {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
+        const resp = await doFetch(endpoint, {
+          method: 'POST',
+          headers,
+          signal: opts.signal,
+          body: JSON.stringify({
+            model: opts.model,
+            temperature: 0.1,
+            messages: compactedMsgs,
+            tools: activeTools,
+            tool_choice: 'auto'
+          })
+        });
+        if (!resp.ok) {
+          const errBody = await resp.text().catch(() => '');
+          const msg = `模型接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
+          emit('turn.error', { error: msg, round });
+          return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
+        }
+        const data = (await resp.json()) as any;
+        const choice = data?.choices?.[0]?.message;
+        content = typeof choice?.content === 'string' ? choice.content : '';
+        toolCalls = Array.isArray(choice?.tool_calls) ? choice.tool_calls : [];
+        if (data?.usage) {
+          addRoundUsage({
+            promptTokens: Number(data.usage.prompt_tokens) || 0,
+            completionTokens: Number(data.usage.completion_tokens) || 0,
+            totalTokens: Number(data.usage.total_tokens) || 0,
+            cachedTokens: Number(data.usage.prompt_tokens_details?.cached_tokens || data.usage.cached_tokens) || 0
+          });
+        }
       }
-
-      const data = (await resp.json()) as any;
-      const choice = data?.choices?.[0]?.message;
-      const content = typeof choice?.content === 'string' ? choice.content : '';
-      const toolCalls: Array<{ id: string; function: { name: string; arguments: string } }> = Array.isArray(choice?.tool_calls)
-        ? choice.tool_calls
-        : [];
 
       if (toolCalls.length === 0) {
         finalOutput = content;
@@ -432,6 +633,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           return {
             ok: schemaValid,
             cwd,
+            provider,
             model: opts.model,
             sandboxMode,
             rounds,
@@ -440,6 +642,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             parsedOutput: parsed.value,
             schemaValid,
             schemaErrors,
+            usage: totalUsage,
             updatedMessages: snapshotHistory(),
             events,
             error: schemaValid ? undefined : `Schema 校验未通过：${schemaErrors.join('; ')}`
@@ -447,8 +650,8 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
         }
 
         messages.push({ role: 'assistant', content });
-        emit('turn.completed', { ok: true, rounds, toolCallsCount });
-        return { ok: true, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events };
+        emit('turn.completed', { ok: true, rounds, toolCallsCount, provider, usage: totalUsage });
+        return { ok: true, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events };
       }
 
       messages.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });

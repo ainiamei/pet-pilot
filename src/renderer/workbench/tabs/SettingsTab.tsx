@@ -275,13 +275,16 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
                         ? 'http://127.0.0.1:11434'
                         : e.target.value === 'anthropic'
                           ? 'https://api.anthropic.com'
-                          : 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+                          : e.target.value === 'gemini'
+                            ? 'https://generativelanguage.googleapis.com'
+                            : 'https://dashscope.aliyuncs.com/compatible-mode/v1'
                   }
                 })
               }
             >
               <option value="openai">OpenAI 兼容接口</option>
               <option value="anthropic">Anthropic 原生 (Claude /v1/messages)</option>
+              <option value="gemini">Google Gemini 原生 (streamGenerateContent)</option>
               <option value="ollama">本地 Ollama</option>
             </select>
           </div>

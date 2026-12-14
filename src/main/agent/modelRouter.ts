@@ -8,6 +8,7 @@ import { independentGrounder, parseScreenLocation, type ScreenLocation } from '.
 import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from './replyLanguage';
 import { computeReasoningParams, extractCachedTokensFromUsage } from './parallelToolBatch';
 import { streamAnthropicChat } from './anthropicAdapter';
+import { streamGeminiChat } from './geminiAdapter';
 import { buildFailoverCandidates, enrichUsageWithCost, executeWithProfileFailover } from './costAndFailover';
 
 const visibleMatches = {
@@ -164,6 +165,17 @@ export class ModelRouter {
   }
 
   private async listModels(config: AIModelConfig): Promise<string[]> {
+    if (config.provider === 'gemini') {
+      const base = (config.baseUrl || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '').replace(/\/v1beta$/i, '');
+      const headers: Record<string, string> = {};
+      if (config.apiKey?.trim()) headers['x-goog-api-key'] = config.apiKey.trim();
+      const res = await modelFetch(`${base}/v1beta/models`, { headers }, 12000);
+      await assertModelResponse(res);
+      const data = await res.json() as { models?: Array<{ name?: string }> };
+      return (data.models || [])
+        .map((m) => String(m.name || '').replace(/^models\//, ''))
+        .filter(Boolean);
+    }
     const base = modelBaseUrl(config);
     const isLocal = config.provider === 'ollama';
     if (isLocal) base.pathname = base.pathname.replace(/\/$|\/v1$/g, '') + '/api/tags';
@@ -245,6 +257,21 @@ export class ModelRouter {
     if (!bundled && cfg.provider === 'anthropic') {
       const normalizedMessages = this.coalesceSystemMessages(messages);
       const result = await streamAnthropicChat(
+        cfg,
+        normalizedMessages,
+        tools,
+        onDelta,
+        signal,
+        overrideModel,
+        onAccepted,
+        headersMs
+      );
+      this.usageListener.getStore()?.(result.usage);
+      return result;
+    }
+    if (!bundled && cfg.provider === 'gemini') {
+      const normalizedMessages = this.coalesceSystemMessages(messages);
+      const result = await streamGeminiChat(
         cfg,
         normalizedMessages,
         tools,
