@@ -8,6 +8,7 @@ import { PluginManager } from '../plugins/pluginManager';
 import { LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import { compactToolSpecsForLocalModel } from './contextBudget';
 import { resolveCustomAgentByName } from './customAgentsLoader';
+import { runLifecycleHooks } from './lifecycleHooks';
 import { ModelRouter } from './modelRouter';
 import { isToolAllowedInPlanMode } from './planAndSteering';
 import { evaluateToolSafety } from './safetyGuard';
@@ -421,6 +422,14 @@ export class SubAgentSwarmRunner {
 
             resultsByTaskId.set(taskId, `${finalAnswer}${deliveryNote}`);
             formattedByIndex[idx] = `### 🐝 [阶段 ${waveIdx + 1}] ${w.title} (${w.role} · \`${taskId}\`)${w.worktreePath ? `\n- **独立 Git Worktree**: \`${w.worktreePath}\`` : ''}${deliveryNote}\n${finalAnswer}`;
+            await runLifecycleHooks({
+              event: 'SubagentStop',
+              workspaceDir: baseCtx.workspaceDir,
+              cwd: workerCwd,
+              subagentId: w.id,
+              subagentRole: customDef?.name || w.role,
+              subagentOutput: finalAnswer.slice(0, 1000)
+            }).catch(() => {});
           } catch (err: any) {
             w.status = 'error';
             w.stepText = `异常: ${err?.message || 'failed'}`;

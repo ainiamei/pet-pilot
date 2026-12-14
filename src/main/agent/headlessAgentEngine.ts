@@ -453,6 +453,45 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
     hasOutputSchema: Boolean(opts.outputSchema)
   });
 
+  const sessionStartHook = await runLifecycleHooks({
+    event: 'SessionStart',
+    sessionId: opts.threadId,
+    workspaceDir: cwd,
+    cwd: currentCwd
+  }).catch(() => undefined);
+
+  const promptSubmitHook = await runLifecycleHooks({
+    event: 'UserPromptSubmit',
+    sessionId: opts.threadId,
+    workspaceDir: cwd,
+    cwd: currentCwd,
+    prompt: opts.prompt
+  }).catch(() => undefined);
+
+  if (promptSubmitHook?.blocked) {
+    const msg = `生命周期 Hook (UserPromptSubmit) 拦截：${promptSubmitHook.blockReason || '策略拒绝执行该提示词'}`;
+    emit('turn.error', { error: msg, blockedByHook: true });
+    return {
+      ok: false,
+      cwd,
+      provider: detectHeadlessProvider(opts.baseUrl, opts.model, opts.provider),
+      model: opts.model,
+      sandboxMode,
+      rounds: 0,
+      toolCallsCount: 0,
+      finalOutput: '',
+      events,
+      error: msg
+    };
+  }
+
+  const effectivePrompt = [
+    promptSubmitHook?.updatedPrompt || opts.prompt,
+    ...(promptSubmitHook?.additionalContext || [])
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
   const projectContext = buildCodexProjectPromptBlock(cwd, cwd);
   const skillsIndex = buildAgentSkillsIndexPrompt(cwd);
   const schemaInstruction = opts.outputSchema
@@ -466,6 +505,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
       : '修改代码请优先使用 apply_patch，改完后运行 verify_project 复验。',
     projectContext,
     skillsIndex,
+    ...(sessionStartHook?.additionalContext || []),
     schemaInstruction
   ]
     .filter(Boolean)
@@ -474,7 +514,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
   const priorMessages = Array.isArray(opts.initialMessages)
     ? opts.initialMessages.filter((m) => m && m.role !== 'system')
     : [];
-  const userMessageContent = encodeLocalImagesToUserContent(opts.prompt, opts.images, cwd);
+  const userMessageContent = encodeLocalImagesToUserContent(effectivePrompt, opts.images, cwd);
   const messages: Record<string, unknown>[] = [
     { role: 'system', content: systemPrompt },
     ...priorMessages,
@@ -542,10 +582,21 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
       }
       emit('turn.round', { round, maxRounds, provider });
 
-      const compactedMsgs = applyMicroCompactionToMessages(messages, {
+      const compactPreview = applyMicroCompactionToMessages(messages, {
         keepRecentToolCount: 4,
         minCompactChars: 1400
-      }).messages;
+      });
+      if (compactPreview.compactedCount > 0) {
+        await runLifecycleHooks({
+          event: 'PreCompact',
+          sessionId: opts.threadId,
+          workspaceDir: cwd,
+          cwd: currentCwd,
+          compactReason: 'micro_compaction',
+          messageCount: messages.length
+        }).catch(() => {});
+      }
+      const compactedMsgs = compactPreview.messages;
 
       let content = '';
       let toolCalls: Array<{ id: string; function: { name: string; arguments: string } }> = [];

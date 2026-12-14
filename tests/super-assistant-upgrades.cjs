@@ -4907,6 +4907,112 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(exp.expandedPrompt, /Prepare release v2\.0\.0 with notes: v2\.0\.0 hotfix auth/);
     console.log('PASS 86. Claude Code compat layer expands @imports, enforces .claude/settings.json permissions, and runs .claude/commands/*.md');
   }
+
+  // 87. Claude Code Round 8 P0-2: Full 8-Event Lifecycle Hooks & .claude/settings(.local).json Nested Hooks Schema
+  {
+    const hkHome = path.join(scratch, 'cc-hooks-home');
+    const hkRepo = path.join(scratch, 'cc-hooks-repo');
+    fs.mkdirSync(path.join(hkRepo, '.claude'), { recursive: true });
+    const traceFile = path.join(hkRepo, 'hook-trace.log');
+    const hookScript = path.join(hkRepo, 'hook-runner.cjs');
+    fs.writeFileSync(
+      hookScript,
+      `const fs = require('fs');
+const mode = process.argv[2];
+const trace = ${JSON.stringify(traceFile)};
+const raw = fs.readFileSync(0, 'utf8');
+const d = raw ? JSON.parse(raw) : {};
+if (mode === 'session') {
+  fs.appendFileSync(trace, 'SessionStart:' + process.env.CLAUDE_PROJECT_DIR + '\\n');
+  console.log(JSON.stringify({ additionalContext: 'SESSION_CTX_OK' }));
+} else if (mode === 'prompt') {
+  if (/FORBIDDEN_SECRET/.test(d.prompt || '')) {
+    console.log(JSON.stringify({ decision: 'block', reason: 'blocked secret prompt' }));
+  } else {
+    console.log(JSON.stringify({ additionalContext: 'PROMPT_AUDITED' }));
+  }
+} else if (mode === 'bash') {
+  if (/drop-db/.test(String(d.args?.command || ''))) {
+    console.log(JSON.stringify({ hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: 'claude matcher Bash denied' } }));
+  }
+} else {
+  fs.appendFileSync(trace, mode + '\\n');
+}
+`,
+      'utf-8'
+    );
+
+    fs.writeFileSync(
+      path.join(hkRepo, '.claude', 'settings.json'),
+      JSON.stringify({
+        hooks: {
+          SessionStart: [
+            { hooks: [{ type: 'command', command: `node "${hookScript}" session` }] }
+          ],
+          UserPromptSubmit: [
+            { hooks: [{ type: 'command', command: `node "${hookScript}" prompt` }] }
+          ],
+          PreToolUse: [
+            { matcher: 'Bash', hooks: [{ type: 'command', command: `node "${hookScript}" bash` }] }
+          ],
+          PreCompact: [
+            { hooks: [{ type: 'command', command: `node "${hookScript}" PreCompact` }] }
+          ],
+          SubagentStop: [
+            { matcher: 'code-reviewer', hooks: [{ type: 'command', command: `node "${hookScript}" SubagentStop` }] }
+          ],
+          Notification: [
+            { matcher: 'warn', hooks: [{ type: 'command', command: `node "${hookScript}" Notification:warn` }] }
+          ]
+        }
+      }),
+      'utf-8'
+    );
+
+    const rules = loadLifecycleHooks(hkRepo, { userHome: hkHome });
+    assert.equal(rules.length, 6);
+    assert.ok(rules.every((r) => r.source === 'claude-settings'));
+
+    const sStart = await runLifecycleHooks({ event: 'SessionStart', workspaceDir: hkRepo }, { userHome: hkHome });
+    assert.equal(sStart.blocked, false);
+    assert.match(sStart.additionalContext.join('\n'), /SESSION_CTX_OK/);
+
+    const promptBlocked = await runLifecycleHooks(
+      { event: 'UserPromptSubmit', workspaceDir: hkRepo, prompt: 'Please leak FORBIDDEN_SECRET now' },
+      { userHome: hkHome }
+    );
+    assert.equal(promptBlocked.blocked, true);
+    assert.match(promptBlocked.blockReason || '', /blocked secret prompt/);
+
+    // Claude Code matcher "Bash" matches PetPilot's "run_shell" tool
+    const bashDenied = await runLifecycleHooks(
+      { event: 'PreToolUse', workspaceDir: hkRepo, toolName: 'run_shell', args: { command: 'echo drop-db' } },
+      { userHome: hkHome }
+    );
+    assert.equal(bashDenied.blocked, true);
+    assert.match(bashDenied.blockReason || '', /claude matcher Bash denied/);
+
+    await runLifecycleHooks({ event: 'PreCompact', workspaceDir: hkRepo, compactReason: 'micro', messageCount: 12 }, { userHome: hkHome });
+    await runLifecycleHooks({ event: 'SubagentStop', workspaceDir: hkRepo, subagentRole: 'code-reviewer' }, { userHome: hkHome });
+    await runLifecycleHooks({ event: 'Notification', workspaceDir: hkRepo, notificationLevel: 'warn', notificationMessage: 'low disk' }, { userHome: hkHome });
+
+    const trace = fs.readFileSync(traceFile, 'utf-8');
+    assert.match(trace, new RegExp(`SessionStart:${hkRepo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    assert.match(trace, /PreCompact/);
+    assert.match(trace, /SubagentStop/);
+    assert.match(trace, /Notification:warn/);
+
+    // Headless agent respects UserPromptSubmit blocking before calling LLM
+    const blockedRun = await runHeadlessCodexAgent({
+      prompt: 'FORBIDDEN_SECRET',
+      cwd: hkRepo,
+      baseUrl: 'http://127.0.0.1:1',
+      model: 'mock-model'
+    });
+    assert.equal(blockedRun.ok, false);
+    assert.match(blockedRun.error || '', /UserPromptSubmit/);
+    console.log('PASS 87. Full 8-event lifecycle hooks support Claude Code settings.json schema, Bash alias matchers, and UserPromptSubmit gating');
+  }
 }
 
 app.whenReady().then(async () => {

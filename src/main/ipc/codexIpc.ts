@@ -13,7 +13,12 @@ import {
   revertWorkspaceFile,
   stageWorkspaceFile
 } from '../agent/gitDiffWorkbench';
-import { deleteLifecycleHookRule, loadLifecycleHooks, saveLifecycleHookRule } from '../agent/lifecycleHooks';
+import {
+  deleteLifecycleHookRule,
+  loadLifecycleHooks,
+  saveLifecycleHookRule,
+  type LifecycleHookEvent
+} from '../agent/lifecycleHooks';
 import {
   createSessionWorktree,
   inspectSessionWorktree,
@@ -68,7 +73,7 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
       _e,
       data: {
         id?: string;
-        event: 'PreToolUse' | 'PostToolUse' | 'Stop';
+        event: LifecycleHookEvent;
         matcher?: string;
         command: string;
         blocking?: boolean;

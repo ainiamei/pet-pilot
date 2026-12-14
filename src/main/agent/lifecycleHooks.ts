@@ -3,7 +3,33 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-export type LifecycleHookEvent = 'PreToolUse' | 'PostToolUse' | 'Stop';
+export type LifecycleHookEvent =
+  | 'SessionStart'
+  | 'UserPromptSubmit'
+  | 'PreToolUse'
+  | 'PostToolUse'
+  | 'PreCompact'
+  | 'SubagentStop'
+  | 'Stop'
+  | 'Notification';
+
+export const ALL_LIFECYCLE_HOOK_EVENTS: readonly LifecycleHookEvent[] = [
+  'SessionStart',
+  'UserPromptSubmit',
+  'PreToolUse',
+  'PostToolUse',
+  'PreCompact',
+  'SubagentStop',
+  'Stop',
+  'Notification'
+];
+
+const HOOK_EVENT_SET = new Set<string>(ALL_LIFECYCLE_HOOK_EVENTS);
+const DEFAULT_BLOCKING_EVENTS = new Set<LifecycleHookEvent>(['PreToolUse', 'UserPromptSubmit']);
+
+export function isLifecycleHookEvent(v: unknown): v is LifecycleHookEvent {
+  return typeof v === 'string' && HOOK_EVENT_SET.has(v);
+}
 
 export interface LifecycleHookRule {
   id: string;
@@ -14,6 +40,7 @@ export interface LifecycleHookRule {
   blocking?: boolean;
   enabled?: boolean;
   scope?: 'user' | 'project';
+  source?: 'petpilot' | 'claude-settings';
 }
 
 export interface LifecycleHookPayload {
@@ -26,6 +53,14 @@ export interface LifecycleHookPayload {
   toolResult?: string;
   toolError?: boolean;
   stopReason?: string;
+  prompt?: string;
+  compactReason?: string;
+  messageCount?: number;
+  subagentId?: string;
+  subagentRole?: string;
+  subagentOutput?: string;
+  notificationLevel?: 'info' | 'warn' | 'error';
+  notificationMessage?: string;
 }
 
 export interface LifecycleHookRunItem {
@@ -42,40 +77,64 @@ export interface LifecycleHookOutcome {
   blocked: boolean;
   blockReason?: string;
   updatedArgs?: Record<string, unknown>;
+  updatedPrompt?: string;
   additionalContext: string[];
   runs: LifecycleHookRunItem[];
 }
 
-function readHooksFile(filePath: string, scope: 'user' | 'project'): LifecycleHookRule[] {
+function readHooksFile(
+  filePath: string,
+  scope: 'user' | 'project',
+  source: 'petpilot' | 'claude-settings' = 'petpilot'
+): LifecycleHookRule[] {
   try {
     if (!fs.existsSync(filePath)) return [];
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
     const rules: LifecycleHookRule[] = [];
 
-    const pushRule = (event: LifecycleHookEvent, raw: any, idx: number) => {
+    const pushRule = (event: LifecycleHookEvent, raw: any, idx: number, inheritedMatcher?: string) => {
       if (!raw || typeof raw !== 'object') return;
+      // Claude Code nested schema: { matcher?: string, hooks: [{ type: 'command', command: string, timeout?: number }] }
+      if (Array.isArray(raw.hooks)) {
+        const groupMatcher = typeof raw.matcher === 'string' ? raw.matcher.trim() : inheritedMatcher;
+        raw.hooks.forEach((nested: any, subIdx: number) => {
+          if (!nested || typeof nested !== 'object') return;
+          if (nested.type && nested.type !== 'command') return;
+          pushRule(event, nested, idx * 100 + subIdx, groupMatcher);
+        });
+        return;
+      }
       const cmd = String(raw.command || '').trim();
       if (!cmd) return;
+      const rawTimeoutMs =
+        typeof raw.timeoutMs === 'number'
+          ? raw.timeoutMs
+          : typeof raw.timeout === 'number'
+            ? raw.timeout <= 120
+              ? raw.timeout * 1000
+              : raw.timeout
+            : 10_000;
       rules.push({
-        id: String(raw.id || `${scope}_${event}_${idx}`),
+        id: String(raw.id || `${source === 'claude-settings' ? 'claude_' : ''}${scope}_${event}_${idx}`),
         event,
-        matcher: typeof raw.matcher === 'string' ? raw.matcher.trim() : undefined,
+        matcher: typeof raw.matcher === 'string' ? raw.matcher.trim() : inheritedMatcher,
         command: cmd,
-        timeoutMs: typeof raw.timeoutMs === 'number' ? Math.max(500, Math.min(60_000, raw.timeoutMs)) : 10_000,
-        blocking: typeof raw.blocking === 'boolean' ? raw.blocking : event === 'PreToolUse',
+        timeoutMs: Math.max(500, Math.min(60_000, rawTimeoutMs)),
+        blocking: typeof raw.blocking === 'boolean' ? raw.blocking : DEFAULT_BLOCKING_EVENTS.has(event),
         enabled: raw.enabled !== false,
-        scope
+        scope,
+        source
       });
     };
 
     if (Array.isArray(parsed?.hooks)) {
       parsed.hooks.forEach((item: any, idx: number) => {
-        if (item?.event === 'PreToolUse' || item?.event === 'PostToolUse' || item?.event === 'Stop') {
+        if (isLifecycleHookEvent(item?.event)) {
           pushRule(item.event, item, idx);
         }
       });
     } else if (parsed?.hooks && typeof parsed.hooks === 'object') {
-      for (const ev of ['PreToolUse', 'PostToolUse', 'Stop'] as const) {
+      for (const ev of ALL_LIFECYCLE_HOOK_EVENTS) {
         const list = parsed.hooks[ev];
         if (Array.isArray(list)) {
           list.forEach((item: any, idx: number) => pushRule(ev, item, idx));
@@ -83,7 +142,7 @@ function readHooksFile(filePath: string, scope: 'user' | 'project'): LifecycleHo
       }
     } else if (Array.isArray(parsed)) {
       parsed.forEach((item: any, idx: number) => {
-        if (item?.event === 'PreToolUse' || item?.event === 'PostToolUse' || item?.event === 'Stop') {
+        if (isLifecycleHookEvent(item?.event)) {
           pushRule(item.event, item, idx);
         }
       });
@@ -97,11 +156,28 @@ function readHooksFile(filePath: string, scope: 'user' | 'project'): LifecycleHo
 
 export function loadLifecycleHooks(workspaceDir: string, opts?: { userHome?: string }): LifecycleHookRule[] {
   const home = opts?.userHome || os.homedir();
-  const userFile = path.join(home, '.petpilot', 'hooks.json');
-  const projectFile = workspaceDir ? path.join(path.resolve(workspaceDir), '.petpilot', 'hooks.json') : '';
+  const userPetFile = path.join(home, '.petpilot', 'hooks.json');
+  const userClaudeFile = path.join(home, '.claude', 'settings.json');
+  const resolvedWs = workspaceDir ? path.resolve(workspaceDir) : '';
+  const projectPetFile = resolvedWs ? path.join(resolvedWs, '.petpilot', 'hooks.json') : '';
+  const projectClaudeFile = resolvedWs ? path.join(resolvedWs, '.claude', 'settings.json') : '';
+  const projectClaudeLocalFile = resolvedWs ? path.join(resolvedWs, '.claude', 'settings.local.json') : '';
+
+  const seenPaths = new Set<string>();
+  const loadOnce = (p: string, scope: 'user' | 'project', source: 'petpilot' | 'claude-settings') => {
+    if (!p) return [];
+    const abs = path.resolve(p);
+    if (seenPaths.has(abs)) return [];
+    seenPaths.add(abs);
+    return readHooksFile(abs, scope, source);
+  };
+
   return [
-    ...readHooksFile(userFile, 'user'),
-    ...(projectFile ? readHooksFile(projectFile, 'project') : [])
+    ...loadOnce(userPetFile, 'user', 'petpilot'),
+    ...loadOnce(userClaudeFile, 'user', 'claude-settings'),
+    ...loadOnce(projectPetFile, 'project', 'petpilot'),
+    ...loadOnce(projectClaudeFile, 'project', 'claude-settings'),
+    ...loadOnce(projectClaudeLocalFile, 'project', 'claude-settings')
   ];
 }
 
@@ -125,7 +201,7 @@ export function saveLifecycleHookRule(
     matcher: rule.matcher?.trim() || undefined,
     command: rule.command.trim(),
     timeoutMs: rule.timeoutMs ?? 10_000,
-    blocking: typeof rule.blocking === 'boolean' ? rule.blocking : rule.event === 'PreToolUse',
+    blocking: typeof rule.blocking === 'boolean' ? rule.blocking : DEFAULT_BLOCKING_EVENTS.has(rule.event),
     enabled: rule.enabled !== false,
     scope
   };
@@ -157,14 +233,36 @@ export function deleteLifecycleHookRule(
   return removed;
 }
 
+const CLAUDE_TOOL_ALIASES: Record<string, string[]> = {
+  run_shell: ['run_shell', 'Bash'],
+  execute_shell: ['execute_shell', 'Bash'],
+  apply_patch: ['apply_patch', 'Edit', 'Write', 'MultiEdit'],
+  write_file: ['write_file', 'Write', 'Edit'],
+  read_file: ['read_file', 'Read'],
+  grep_search: ['grep_search', 'Grep'],
+  list_files: ['list_files', 'Glob'],
+  find_files: ['find_files', 'Glob'],
+  web_fetch: ['web_fetch', 'WebFetch'],
+  web_search: ['web_search', 'WebSearch']
+};
+
 function matchesHookRule(rule: LifecycleHookRule, payload: LifecycleHookPayload): boolean {
   if (rule.event !== payload.event) return false;
   if (!rule.matcher || rule.matcher === '*') return true;
-  if (!payload.toolName) return true;
+  const targetCandidates = payload.toolName
+    ? CLAUDE_TOOL_ALIASES[payload.toolName] || [payload.toolName]
+    : payload.subagentRole
+      ? [payload.subagentRole]
+      : payload.notificationLevel
+        ? [payload.notificationLevel]
+        : [];
+  if (targetCandidates.length === 0) return true;
   try {
-    return new RegExp(`^(?:${rule.matcher})$`, 'i').test(payload.toolName);
+    const rx = new RegExp(`^(?:${rule.matcher})$`, 'i');
+    return targetCandidates.some((c) => rx.test(c));
   } catch {
-    return rule.matcher.toLowerCase() === payload.toolName.toLowerCase();
+    const lower = rule.matcher.toLowerCase();
+    return targetCandidates.some((c) => c.toLowerCase() === lower);
   }
 }
 
@@ -185,6 +283,7 @@ function runSingleHookCommand(
             PETPILOT_HOOK_EVENT: payload.event,
             PETPILOT_TOOL_NAME: payload.toolName || '',
             PETPILOT_WORKSPACE_DIR: payload.workspaceDir,
+            CLAUDE_PROJECT_DIR: payload.workspaceDir,
             PETPILOT_SESSION_ID: payload.sessionId || ''
           },
           stdio: ['pipe', 'pipe', 'pipe']
@@ -196,6 +295,7 @@ function runSingleHookCommand(
             PETPILOT_HOOK_EVENT: payload.event,
             PETPILOT_TOOL_NAME: payload.toolName || '',
             PETPILOT_WORKSPACE_DIR: payload.workspaceDir,
+            CLAUDE_PROJECT_DIR: payload.workspaceDir,
             PETPILOT_SESSION_ID: payload.sessionId || ''
           },
           stdio: ['pipe', 'pipe', 'pipe']
@@ -254,11 +354,16 @@ export async function runLifecycleHooks(
   let blocked = false;
   let blockReason: string | undefined;
   let updatedArgs = payload.args ? { ...payload.args } : undefined;
+  let updatedPrompt = payload.prompt;
   const additionalContext: string[] = [];
   const runs: LifecycleHookRunItem[] = [];
 
   for (const rule of matched) {
-    const currentPayload: LifecycleHookPayload = { ...payload, args: updatedArgs };
+    const currentPayload: LifecycleHookPayload = {
+      ...payload,
+      args: updatedArgs,
+      prompt: updatedPrompt
+    };
     const res = await runSingleHookCommand(rule, currentPayload);
 
     let parsedJson: Record<string, unknown> | null = null;
@@ -270,19 +375,30 @@ export async function runLifecycleHooks(
       }
     }
 
-    const jsonDecision = typeof parsedJson?.decision === 'string' ? parsedJson.decision.toLowerCase() : '';
+    const hookSpecific =
+      parsedJson?.hookSpecificOutput && typeof parsedJson.hookSpecificOutput === 'object'
+        ? (parsedJson.hookSpecificOutput as Record<string, unknown>)
+        : null;
+    const jsonDecision = String(
+      parsedJson?.decision || hookSpecific?.permissionDecision || ''
+    ).toLowerCase();
     const hookBlocked =
       jsonDecision === 'block' ||
       jsonDecision === 'deny' ||
+      parsedJson?.continue === false ||
       res.exitCode === 2;
 
     const reason =
       (typeof parsedJson?.reason === 'string' && parsedJson.reason.trim()) ||
+      (typeof parsedJson?.stopReason === 'string' && parsedJson.stopReason.trim()) ||
+      (typeof hookSpecific?.permissionDecisionReason === 'string' && hookSpecific.permissionDecisionReason.trim()) ||
       (hookBlocked ? res.stderr || res.stdout || `Hook "${rule.id}" 拦截了此次操作 (exit=${res.exitCode})` : undefined);
 
     let ctxNote: string | undefined;
     if (typeof parsedJson?.additionalContext === 'string' && parsedJson.additionalContext.trim()) {
       ctxNote = parsedJson.additionalContext.trim();
+    } else if (typeof hookSpecific?.additionalContext === 'string' && hookSpecific.additionalContext.trim()) {
+      ctxNote = hookSpecific.additionalContext.trim();
     } else if (!parsedJson && !hookBlocked && res.exitCode === 0 && res.stdout) {
       ctxNote = res.stdout.slice(0, 1200);
     }
@@ -295,6 +411,14 @@ export async function runLifecycleHooks(
       !Array.isArray(parsedJson.updatedArgs)
     ) {
       updatedArgs = { ...(updatedArgs || {}), ...(parsedJson.updatedArgs as Record<string, unknown>) };
+    }
+    if (
+      payload.event === 'UserPromptSubmit' &&
+      !hookBlocked &&
+      typeof parsedJson?.updatedPrompt === 'string' &&
+      parsedJson.updatedPrompt.trim()
+    ) {
+      updatedPrompt = parsedJson.updatedPrompt.trim();
     }
 
     if (ctxNote) {
@@ -322,6 +446,7 @@ export async function runLifecycleHooks(
     blocked,
     blockReason,
     updatedArgs,
+    updatedPrompt,
     additionalContext,
     runs
   };

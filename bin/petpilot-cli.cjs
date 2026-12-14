@@ -675,9 +675,9 @@ async function main() {
         process.stdout.write('⚠️ 未配置 --base-url 或 PETPILOT_API_BASE，无法发送推理请求。\n');
         continue;
       }
-      const expandedSlash = line.startsWith('/') ? core.expandClaudeSlashCommand(effectiveCwd, line) : null;
-      const effectivePrompt = expandedSlash ? expandedSlash.prompt : line;
-      if (expandedSlash) {
+      const expandedSlash = line.startsWith('/') ? core.expandClaudeSlashCommand(line, effectiveCwd) : null;
+      const effectivePrompt = expandedSlash?.matched && expandedSlash.expandedPrompt ? expandedSlash.expandedPrompt : line;
+      if (expandedSlash?.matched && expandedSlash.command) {
         process.stdout.write(`⚡ 已展开自定义命令 /${expandedSlash.command.name} (${expandedSlash.command.scope})\n`);
       }
       const turnStart = Date.now();
