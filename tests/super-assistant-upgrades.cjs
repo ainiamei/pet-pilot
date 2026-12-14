@@ -94,6 +94,7 @@ buildSync({
       "export { extractWeatherCityFromQuery, fetchLiveWeatherReport, isPoisonedSerpResult } from './src/main/agent/tools/webSearchTool';",
       "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
       "export { discoverCustomAgents, resolveCustomAgentByName, buildCustomAgentsIndexPrompt } from './src/main/agent/customAgentsLoader';",
+      "export { buildSanitizedShellEnv } from './src/main/security/shellEnvPolicy';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -320,6 +321,7 @@ const {
   discoverCustomAgents,
   resolveCustomAgentByName,
   buildCustomAgentsIndexPrompt,
+  buildSanitizedShellEnv,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -4477,6 +4479,54 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(idxPrompt, /security-auditor/);
     assert.match(idxPrompt, /sandbox=read-only/);
     console.log('PASS 78. Declarative Custom Subagents Registry discovers layered .md agents with tool whitelists and model overrides');
+  }
+
+  // 79. Codex Round 6 P1-4: Shell Environment Credential Isolation (`shell_environment_policy`)
+  {
+    const hostEnv = {
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/dev',
+      NODE_ENV: 'development',
+      OPENAI_API_KEY: 'sk-secret-openai',
+      ANTHROPIC_API_KEY: 'sk-ant-secret',
+      AWS_SECRET_ACCESS_KEY: 'aws-secret-123',
+      GITHUB_TOKEN: 'ghp_secret',
+      DATABASE_URL: 'postgres://user:pw@host/db',
+      CUSTOM_SAFE_FLAG: 'yes'
+    };
+
+    // Default 'core' strips all secret/token/key/db vars while keeping PATH/HOME/CUSTOM_SAFE_FLAG
+    const core = buildSanitizedShellEnv(hostEnv, { inherit: 'core', set: { CI: '1' } });
+    assert.equal(core.env.PATH, '/usr/bin:/bin');
+    assert.equal(core.env.CUSTOM_SAFE_FLAG, 'yes');
+    assert.equal(core.env.CI, '1');
+    assert.equal(core.env.OPENAI_API_KEY, undefined);
+    assert.equal(core.env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(core.env.AWS_SECRET_ACCESS_KEY, undefined);
+    assert.equal(core.env.GITHUB_TOKEN, undefined);
+    assert.equal(core.env.DATABASE_URL, undefined);
+    assert.ok(core.strippedKeys.length >= 5);
+
+    // 'none' strips even CUSTOM_SAFE_FLAG while keeping PATH/HOME
+    const none = buildSanitizedShellEnv(hostEnv, { inherit: 'none' });
+    assert.equal(none.env.PATH, '/usr/bin:/bin');
+    assert.equal(none.env.CUSTOM_SAFE_FLAG, undefined);
+
+    // Real StatefulWorkspaceTools runCommand must NOT leak OPENAI_API_KEY into child shell
+    const prevKey = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = 'sk-must-never-leak-to-shell';
+    try {
+      const sh = new StatefulWorkspaceTools();
+      const out = await sh.runCommand('echo "KEY=[$OPENAI_API_KEY]"', scratch, scratch, {
+        mode: 'workspace-write',
+        allowNetwork: false
+      });
+      assert.match(out.output, /KEY=\[\]/, 'Child shell must not see host OPENAI_API_KEY');
+    } finally {
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevKey;
+    }
+    console.log('PASS 79. Shell environment credential isolation strips API keys/secrets from child shells via shell_environment_policy');
   }
 }
 

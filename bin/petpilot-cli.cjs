@@ -49,6 +49,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
     path.join(repoRoot, 'src/main/drivers/statefulShell.ts'),
+    path.join(repoRoot, 'src/main/security/shellEnvPolicy.ts'),
     path.join(repoRoot, 'src/main/store/undoLedger.ts')
   ];
   const sig = sources.map((s) => `${s}:${fs.existsSync(s) ? fs.statSync(s).mtimeMs : 0}`).join('|');

@@ -3,6 +3,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
 import type { SandboxMode } from '../../shared/types';
+import { loadLayeredCodexConfig, type ShellEnvPolicyConfig } from '../agent/codexConfigToml';
+import { buildSanitizedShellEnv } from '../security/shellEnvPolicy';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -12,6 +14,7 @@ export interface ShellSandboxOptions {
   mode: SandboxMode;
   allowNetwork?: boolean;
   extraWritablePaths?: string[];
+  envPolicy?: ShellEnvPolicyConfig;
 }
 
 export interface ShellRunResult {
@@ -89,6 +92,9 @@ export class StatefulWorkspaceTools {
       typeof sandboxInput === 'boolean'
         ? { mode: sandboxInput ? 'workspace-write' : 'danger-full-access', allowNetwork: true }
         : sandboxInput;
+    const effectiveEnvPolicy =
+      sandboxOpts.envPolicy ?? loadLayeredCodexConfig(wsRoot).shellEnvironmentPolicy;
+    const { env: sanitizedEnv } = buildSanitizedShellEnv(process.env, effectiveEnvPolicy);
 
     if (process.platform === 'win32') {
       const wrapped = [
@@ -104,6 +110,7 @@ export class StatefulWorkspaceTools {
       try {
         const { stdout, stderr } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
           cwd: safeCwd,
+          env: sanitizedEnv,
           windowsHide: true,
           timeout: 45000,
           maxBuffer: 4 * 1024 * 1024
@@ -135,6 +142,7 @@ export class StatefulWorkspaceTools {
       try {
         const { stdout, stderr } = await execAsync(finalCmd, {
           cwd: safeCwd,
+          env: sanitizedEnv,
           shell: '/bin/zsh',
           timeout: 45000,
           maxBuffer: 4 * 1024 * 1024
