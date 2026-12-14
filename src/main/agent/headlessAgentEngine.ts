@@ -49,6 +49,7 @@ export interface HeadlessAgentOptions {
   sandboxMode?: SandboxMode;
   allowNetwork?: boolean;
   maxRounds?: number;
+  images?: string[];
   outputSchema?: Record<string, unknown>;
   initialMessages?: Array<Record<string, unknown>>;
   threadId?: string;
@@ -370,6 +371,55 @@ export function validateJsonAgainstSchema(
   return errors;
 }
 
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif'
+};
+
+/**
+ * Encodes local CLI image paths (`-i / --image`) or data URLs into an OpenAI-compatible
+ * multimodal content array that Anthropic and Gemini adapters also translate natively.
+ */
+export function encodeLocalImagesToUserContent(
+  prompt: string,
+  imagePaths: string[] | undefined,
+  cwd: string
+): string | Array<Record<string, unknown>> {
+  if (!Array.isArray(imagePaths) || imagePaths.length === 0) return prompt;
+  const parts: Array<Record<string, unknown>> = [{ type: 'text', text: prompt }];
+  let attachedCount = 0;
+
+  for (const raw of imagePaths.slice(0, 6)) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(trimmed)) {
+      parts.push({ type: 'image_url', image_url: { url: trimmed } });
+      attachedCount++;
+      continue;
+    }
+    const resolved = path.isAbsolute(trimmed) ? trimmed : path.resolve(cwd, trimmed);
+    if (!fs.existsSync(resolved)) continue;
+    try {
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile() || stat.size === 0 || stat.size > 10 * 1024 * 1024) continue;
+      const ext = path.extname(resolved).toLowerCase();
+      const mime = IMAGE_MIME_BY_EXT[ext] || 'image/png';
+      const b64 = fs.readFileSync(resolved).toString('base64');
+      parts.push({
+        type: 'image_url',
+        image_url: { url: `data:${mime};base64,${b64}` }
+      });
+      attachedCount++;
+    } catch {
+      // skip unreadable image
+    }
+  }
+  return attachedCount > 0 ? parts : prompt;
+}
+
 export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise<HeadlessAgentResult> {
   const cwd = path.resolve(opts.cwd);
   const sandboxMode: SandboxMode = opts.sandboxMode || 'workspace-write';
@@ -415,10 +465,11 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
   const priorMessages = Array.isArray(opts.initialMessages)
     ? opts.initialMessages.filter((m) => m && m.role !== 'system')
     : [];
+  const userMessageContent = encodeLocalImagesToUserContent(opts.prompt, opts.images, cwd);
   const messages: Record<string, unknown>[] = [
     { role: 'system', content: systemPrompt },
     ...priorMessages,
-    { role: 'user', content: opts.prompt }
+    { role: 'user', content: userMessageContent }
   ];
 
   const activeTools =

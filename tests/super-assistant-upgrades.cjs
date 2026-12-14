@@ -70,13 +70,13 @@ buildSync({
       "export { SPECIALIST_TOOLSETS } from './src/main/agent/subAgentSwarm';",
       "export { collectWorktreeArtifact, applyWorktreePatch, discardWorktreeDelivery } from './src/main/agent/worktreeDelivery';",
       "export { getWorkspaceGitChanges, getFileGitDiff, revertWorkspaceFile, stageWorkspaceFile, formatReviewCommentForAgent } from './src/main/agent/gitDiffWorkbench';",
-      "export { runHeadlessCodexAgent, validateJsonAgainstSchema, detectHeadlessProvider, resolveCliModelProfile } from './src/main/agent/headlessAgentEngine';",
+      "export { runHeadlessCodexAgent, validateJsonAgainstSchema, detectHeadlessProvider, resolveCliModelProfile, encodeLocalImagesToUserContent } from './src/main/agent/headlessAgentEngine';",
       "export { forkAgentSession, computeSessionContextHealth } from './src/main/store/sessionForkAndHealth';",
       "export { discoverAgentSkills, buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './src/main/agent/agentSkillsLoader';",
       "export { loadLifecycleHooks, runLifecycleHooks, saveLifecycleHookRule, deleteLifecycleHookRule } from './src/main/agent/lifecycleHooks';",
       "export { isSafeParallelReadOnlyTool, partitionToolCallBatches, runToolBatchesInOrder, extractCachedTokensFromUsage, computeReasoningParams } from './src/main/agent/parallelToolBatch';",
       "export { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './src/main/agent/sessionWorktree';",
-      "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
+      "export { CodexAppServer, CliThreadStore, exportCliThreadTranscript } from './src/main/agent/codexAppServer';",
       "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
       "export { inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
       "export { runPostEditAutoDiagnostics, compactOldToolResult, applyMicroCompactionToMessages } from './src/main/agent/editDiagnosticsAndCompaction';",
@@ -250,6 +250,7 @@ const {
   validateJsonAgainstSchema,
   detectHeadlessProvider,
   resolveCliModelProfile,
+  encodeLocalImagesToUserContent,
   forkAgentSession,
   computeSessionContextHealth,
   discoverAgentSkills,
@@ -270,6 +271,7 @@ const {
   removeSessionWorktree,
   CodexAppServer,
   CliThreadStore,
+  exportCliThreadTranscript,
   getCodeDiagnostics,
   inspectGitDiffForReview,
   runPostEditAutoDiagnostics,
@@ -4341,6 +4343,78 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(claudeCfg.modelProvider, 'anthropic');
     assert.equal(claudeCfg.reasoningEffort, 'high');
     console.log('PASS 76. Layered Codex config.toml parser merges user/project configs, profiles, MCP servers, and shell env policy');
+  }
+
+  // 77. Codex Round 6 P0-2: CLI Multimodal Image Attachments (-i/--image) + Session Transcript Export (`petpilot export`)
+  {
+    const { execFileSync } = require('node:child_process');
+    const imgWs = path.join(scratch, 'cli-vision-ws');
+    const sessDir = path.join(scratch, 'cli-export-sessions');
+    fs.mkdirSync(imgWs, { recursive: true });
+    // Minimal 1x1 PNG
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const pngPath = path.join(imgWs, 'ui-bug.png');
+    fs.writeFileSync(pngPath, tinyPng);
+
+    const encoded = encodeLocalImagesToUserContent('修一下这个按钮对齐', ['ui-bug.png'], imgWs);
+    assert.ok(Array.isArray(encoded) && encoded.length === 2);
+    assert.equal(encoded[0].type, 'text');
+    assert.match(encoded[1].image_url.url, /^data:image\/png;base64,/);
+
+    // Verify Gemini protocol translates attached CLI image into inlineData
+    let sawInlineImage = false;
+    const visionRes = await runHeadlessCodexAgent({
+      prompt: '检查 ui-bug.png 里的布局',
+      cwd: imgWs,
+      provider: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiKey: 'gem-key',
+      model: 'gemini-2.5-flash',
+      images: [pngPath],
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const parts = body?.contents?.[0]?.parts || [];
+        if (parts.some((p) => p.inlineData?.mimeType === 'image/png' && p.inlineData?.data)) {
+          sawInlineImage = true;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: 'VISION_CLI_OK' }] } }],
+            usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 20, totalTokenCount: 140 }
+          })
+        };
+      }
+    });
+    assert.equal(visionRes.ok, true);
+    assert.equal(sawInlineImage, true, 'Attached CLI image must reach Gemini as inlineData');
+
+    // Persist thread & verify `petpilot export --last --format md` + jsonl
+    const store = new CliThreadStore(sessDir);
+    const thr = store.create({ cwd: imgWs, title: 'UI Bug Fix', model: 'gemini-2.5-flash' });
+    thr.messages = visionRes.updatedMessages || [];
+    thr.turnCount = 1;
+    store.save(thr);
+
+    const mdExport = exportCliThreadTranscript(thr, 'md');
+    assert.match(mdExport, /UI Bug Fix/);
+    assert.match(mdExport, /\[附带图像\]/);
+    assert.match(mdExport, /VISION_CLI_OK/);
+
+    const cliBin = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const jsonlOut = execFileSync(
+      process.execPath,
+      [cliBin, 'export', '--last', '--format', 'jsonl', '--sessions-dir', sessDir],
+      { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf-8' }
+    );
+    const lines = jsonlOut.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines[0].type, 'session.meta');
+    assert.ok(lines.some((l) => l.type === 'message' && String(l.content).includes('VISION_CLI_OK')));
+    console.log('PASS 77. CLI multimodal image input (-i/--image) and session transcript export (`petpilot export`) work end-to-end');
   }
 }
 

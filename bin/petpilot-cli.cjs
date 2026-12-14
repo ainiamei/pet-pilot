@@ -62,7 +62,7 @@ function loadBundledModules() {
           "export { executeVerifyProject, inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
           "export { executeGitOpsTool } from './src/main/agent/tools/gitOpsTool';",
           "export { runHeadlessCodexAgent, validateJsonAgainstSchema, detectHeadlessProvider, resolveCliModelProfile } from './src/main/agent/headlessAgentEngine';",
-          "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
+          "export { CodexAppServer, CliThreadStore, exportCliThreadTranscript } from './src/main/agent/codexAppServer';",
           "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
           "export { runEvalSuite, loadEvalSuiteFromFile, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';",
           "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
@@ -91,11 +91,13 @@ const BOOLEAN_FLAGS = new Set([
 
 function parseCliArgs(argv) {
   const cmd = argv[0] || 'help';
-  const flags = {};
+  const flags = { _images: [] };
   const positional = [];
   for (let i = 1; i < argv.length; i++) {
     const token = argv[i];
-    if (token.startsWith('--')) {
+    if ((token === '-i' || token === '--image') && argv[i + 1]) {
+      flags._images.push(argv[++i]);
+    } else if (token.startsWith('--')) {
       const key = token.slice(2);
       const next = argv[i + 1];
       if (BOOLEAN_FLAGS.has(key) || !next || next.startsWith('--')) {
@@ -144,6 +146,7 @@ async function main() {
         '  petpilot exec    "<prompt>" [options]                                Alias of `petpilot agent`',
         '  petpilot resume  [<id> | --last] "<prompt>" [options]                Continue a persisted CLI session with full history',
         '  petpilot sessions [--json]                                           List persisted CLI sessions',
+        '  petpilot export  [<id> | --last] [--format md|json|jsonl] [-o file]  Export persisted CLI session transcript',
         '  petpilot chat    [--cwd <dir>] [--resume <id|--last>] [options]      Start interactive multi-turn terminal REPL',
         '  petpilot serve   [--stdio | --port <n>] [--token <secret>]           Start Codex-style JSON-RPC 2.0 App-Server',
         '  petpilot mcp-serve [--cwd <dir>] [--read-only] [--allow-tools a,b]   Expose PetPilot tools as a standard MCP stdio server',
@@ -156,6 +159,7 @@ async function main() {
         '  --json                                                   Print structured JSON result summary',
         '  --output-schema <schema.json>                            Validate final JSON output against JSON Schema',
         '  --output-last-message <file> (-o)                        Write final model output to file',
+        '  --image <file> (-i)                                      Attach local image(s) for multimodal vision input (repeatable)',
         '  --base-url <url> --api-key <key> --model <name>          Override PETPILOT_API_BASE / PETPILOT_API_KEY / PETPILOT_MODEL',
         '  --provider openai|anthropic|gemini|ollama                Explicitly select wire protocol (auto-detected by default)',
         '  --profile <name>                                         Load named model profile from ~/.petpilot/cli-profiles.json or PetPilot settings',
@@ -244,6 +248,34 @@ async function main() {
     });
     printOut(res, asJson);
     process.exitCode = res.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'export') {
+    const store = new core.CliThreadStore(
+      typeof flags['sessions-dir'] === 'string' ? path.resolve(cwd, flags['sessions-dir']) : undefined
+    );
+    const targetId = flags.last ? 'last' : (positional[0] || 'last');
+    const thread = store.get(targetId);
+    if (!thread) {
+      printOut({ ok: false, error: `未找到可导出的 CLI 会话：${targetId}` }, asJson);
+      process.exitCode = 1;
+      return;
+    }
+    const fmt = ['md', 'json', 'jsonl'].includes(String(flags.format || ''))
+      ? String(flags.format)
+      : asJson
+        ? 'json'
+        : 'md';
+    const content = core.exportCliThreadTranscript(thread, fmt);
+    if (typeof flags['output-last-message'] === 'string') {
+      const outPath = path.resolve(cwd, flags['output-last-message']);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, content, 'utf-8');
+      printOut(asJson ? { ok: true, id: thread.id, format: fmt, file: outPath } : `已导出会话 ${thread.id} (${fmt}) 至 ${outPath}`, asJson);
+    } else {
+      process.stdout.write(content);
+    }
     return;
   }
 
@@ -387,6 +419,7 @@ async function main() {
       baseUrl,
       apiKey,
       model,
+      images: flags._images,
       sandboxMode,
       allowNetwork,
       maxRounds,

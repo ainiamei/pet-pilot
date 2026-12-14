@@ -134,6 +134,99 @@ export class CliThreadStore {
   }
 }
 
+/**
+ * Exports a persisted CLI/App-Server thread to shareable Markdown, JSON, or Codex-style JSONL.
+ * Strips raw base64 image payloads so exported transcripts remain compact and readable.
+ */
+export function exportCliThreadTranscript(
+  thread: PersistentCliThread,
+  format: 'md' | 'json' | 'jsonl' = 'md'
+): string {
+  const sanitizeContent = (content: unknown): string => {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((part: any) => {
+          if (part?.type === 'text') return String(part.text || '');
+          if (part?.type === 'image_url') return '[附带图像]';
+          return JSON.stringify(part);
+        })
+        .filter(Boolean)
+        .join('\n');
+    }
+    return content == null ? '' : JSON.stringify(content);
+  };
+
+  if (format === 'json') {
+    return JSON.stringify(
+      {
+        ...thread,
+        messages: (thread.messages || []).map((m) => ({ ...m, content: sanitizeContent(m.content) }))
+      },
+      null,
+      2
+    );
+  }
+
+  if (format === 'jsonl') {
+    const lines = [
+      JSON.stringify({
+        type: 'session.meta',
+        id: thread.id,
+        title: thread.title,
+        cwd: thread.cwd,
+        model: thread.model,
+        sandboxMode: thread.sandboxMode,
+        turnCount: thread.turnCount,
+        createdAt: thread.createdAt,
+        updatedAt: thread.updatedAt
+      })
+    ];
+    for (const msg of thread.messages || []) {
+      lines.push(JSON.stringify({ type: 'message', ...msg, content: sanitizeContent(msg.content) }));
+    }
+    return lines.join('\n');
+  }
+
+  const md: string[] = [
+    `# PetPilot CLI 会话记录 · ${thread.title || thread.id}`,
+    '',
+    `- **Session ID**：\`${thread.id}\``,
+    `- **工作目录**：\`${thread.cwd}\``,
+    `- **模型 / 沙箱**：\`${thread.model || 'default'}\` · \`${thread.sandboxMode}\``,
+    `- **总轮次 / 消息数**：${thread.turnCount} 轮 · ${(thread.messages || []).length} 条消息`,
+    `- **更新时间**：${new Date(thread.updatedAt || Date.now()).toISOString()}`,
+    ''
+  ];
+
+  for (const msg of thread.messages || []) {
+    const role = String(msg.role || 'unknown');
+    if (role === 'user') {
+      md.push('## 👤 User', '', sanitizeContent(msg.content), '');
+    } else if (role === 'assistant') {
+      md.push('## 🤖 Assistant', '');
+      const txt = sanitizeContent(msg.content).trim();
+      if (txt) md.push(txt, '');
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+        for (const tc of msg.tool_calls as any[]) {
+          md.push(`- 🔧 工具调用 \`${tc?.function?.name || 'tool'}\`: \`${String(tc?.function?.arguments || '{}').slice(0, 300)}\``);
+        }
+        md.push('');
+      }
+    } else if (role === 'tool') {
+      const body = sanitizeContent(msg.content);
+      md.push(
+        `> **Tool Result** (\`${msg.tool_call_id || ''}\`):`,
+        '```text',
+        body.length > 1200 ? `${body.slice(0, 1200)}\n... [已截断]` : body,
+        '```',
+        ''
+      );
+    }
+  }
+  return md.join('\n').trim() + '\n';
+}
+
 export class CodexAppServer {
   readonly store: CliThreadStore;
   private steeringQueue = new TurnSteeringQueue();
