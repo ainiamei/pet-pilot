@@ -12,6 +12,7 @@ import { loadLifecycleHooks, runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool } from './parallelToolBatch';
 import { evaluateSessionBudget } from './costAndFailover';
 import { expandPromptContextMentions } from './contextMentions';
+import { expandClaudeSlashCommand } from './claudeCompatLoader';
 import { accumulateTokenUsage as accumulateUsage, buildWindowedMessages } from './orchestratorWindowing';
 import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
 import {
@@ -763,9 +764,15 @@ export class AgentOrchestrator {
     const stored = this.store.getSettings();
     const settings = { ...stored, ai: { ...stored.ai, requireApprovalForSensitive: restricted || stored.ai.requireApprovalForSensitive } };
     const slashWorkflowExpansion = !resume ? expandSlashWorkflow(params.prompt, settings.slashWorkflows) : undefined;
+    const claudeCmdExpansion =
+      !resume && !slashWorkflowExpansion?.matched
+        ? expandClaudeSlashCommand(params.prompt, session?.workspaceDir || settings.workspaceDir)
+        : undefined;
     const effectiveUserPrompt = slashWorkflowExpansion?.matched
       ? `[/${slashWorkflowExpansion.matched.command}${slashWorkflowExpansion.argsText ? ' ' + slashWorkflowExpansion.argsText : ''}] ${slashWorkflowExpansion.expandedPrompt}`
-      : params.prompt;
+      : claudeCmdExpansion?.matched
+        ? `[/${claudeCmdExpansion.command!.name}] ${claudeCmdExpansion.expandedPrompt}`
+        : params.prompt;
     const searchRequest = !resume && /^\/search(?:\s+([\s\S]+))?$/i.exec(params.prompt.trim());
     if (!session) {
       if (params.sessionId || restricted) throw new Error('原任务会话及其工作目录已不存在。');

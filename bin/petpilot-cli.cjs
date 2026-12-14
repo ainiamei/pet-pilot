@@ -50,6 +50,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/projectScaffoldInit.ts'),
     path.join(repoRoot, 'src/main/agent/cliFormatter.ts'),
     path.join(repoRoot, 'src/main/agent/customAgentsLoader.ts'),
+    path.join(repoRoot, 'src/main/agent/claudeCompatLoader.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -76,6 +77,7 @@ function loadBundledModules() {
           "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
           "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
           "export { discoverCustomAgents } from './src/main/agent/customAgentsLoader';",
+          "export { discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
           "export { getWorkspaceGitChanges, getFileGitDiff } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
@@ -673,9 +675,14 @@ async function main() {
         process.stdout.write('⚠️ 未配置 --base-url 或 PETPILOT_API_BASE，无法发送推理请求。\n');
         continue;
       }
+      const expandedSlash = line.startsWith('/') ? core.expandClaudeSlashCommand(effectiveCwd, line) : null;
+      const effectivePrompt = expandedSlash ? expandedSlash.prompt : line;
+      if (expandedSlash) {
+        process.stdout.write(`⚡ 已展开自定义命令 /${expandedSlash.command.name} (${expandedSlash.command.scope})\n`);
+      }
       const turnStart = Date.now();
       const res = await core.runHeadlessCodexAgent({
-        prompt: line,
+        prompt: effectivePrompt,
         cwd: effectiveCwd,
         provider,
         baseUrl,

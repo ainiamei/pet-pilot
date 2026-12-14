@@ -8,6 +8,7 @@ import type {
   ExecPolicyRule,
   SandboxMode
 } from '../../shared/types';
+import { evaluateClaudePermission, loadClaudePermissionRules } from './claudeCompatLoader';
 
 export interface ExecPolicyEvaluation {
   effect: ExecPolicyEffect;
@@ -308,6 +309,7 @@ export function evaluateExecPolicy(
   }
 
   const customRules = loadExecPolicyRules(workspaceDir, opts?.userHome);
+  const claudePerms = loadClaudePermissionRules(workspaceDir, opts?.userHome);
   const allReadOnly = segments.length > 0 && segments.every((seg) => isSegmentBuiltinReadOnly(seg));
 
   let strictestEffect: ExecPolicyEffect = 'allow';
@@ -337,28 +339,42 @@ export function evaluateExecPolicy(
       segReason = segRule.reason || (segEffect === 'deny' ? `被规则禁止 (${segRule.prefix})` : segEffect === 'prompt' ? `命中需确认规则 (${segRule.prefix})` : `命中白名单前缀 (${segRule.prefix})`);
       segRisk = segEffect === 'deny' ? 'high' : segEffect === 'prompt' ? 'medium' : 'low';
     } else {
-      // Check built-in prompt rules
-      const matchingBuiltinPrompt = BUILTIN_PROMPT_RULES
-        .filter((r) => prefixMatches(seg, r.prefix))
-        .sort((a, b) => b.prefix.length - a.prefix.length);
-
-      if (matchingBuiltinPrompt.length > 0) {
-        segRule = matchingBuiltinPrompt[0];
-        segEffect = approvalPolicy === 'never' ? 'allow' : 'prompt';
-        segReason = segRule.reason || `高风险命令 (${segRule.prefix})`;
-        segRisk = 'high';
-      } else if (isSegmentBuiltinReadOnly(seg)) {
-        segEffect = 'allow';
-        segReason = '只读安全命令';
-        segRisk = 'low';
-      } else if (approvalPolicy === 'untrusted') {
-        segEffect = 'prompt';
-        segReason = 'untrusted 审批模式：非白名单写/变更命令需确认';
-        segRisk = 'medium';
+      const claudeHit = evaluateClaudePermission(claudePerms, 'Bash', seg);
+      if (claudeHit.matched && claudeHit.effect) {
+        segEffect = claudeHit.effect === 'ask' ? 'prompt' : claudeHit.effect;
+        segReason = `命中 .claude/settings.json 权限规则 (${claudeHit.effect}: ${claudeHit.rule})`;
+        segRisk = segEffect === 'deny' ? 'high' : segEffect === 'prompt' ? 'medium' : 'low';
+        segRule = {
+          id: `claude_${claudeHit.rule}`,
+          prefix: claudeHit.rule || seg,
+          effect: segEffect,
+          reason: segReason,
+          scope: 'project'
+        };
       } else {
-        segEffect = 'allow';
-        segReason = '工作区常规命令';
-        segRisk = 'low';
+        // Check built-in prompt rules
+        const matchingBuiltinPrompt = BUILTIN_PROMPT_RULES
+          .filter((r) => prefixMatches(seg, r.prefix))
+          .sort((a, b) => b.prefix.length - a.prefix.length);
+
+        if (matchingBuiltinPrompt.length > 0) {
+          segRule = matchingBuiltinPrompt[0];
+          segEffect = approvalPolicy === 'never' ? 'allow' : 'prompt';
+          segReason = segRule.reason || `高风险命令 (${segRule.prefix})`;
+          segRisk = 'high';
+        } else if (isSegmentBuiltinReadOnly(seg)) {
+          segEffect = 'allow';
+          segReason = '只读安全命令';
+          segRisk = 'low';
+        } else if (approvalPolicy === 'untrusted') {
+          segEffect = 'prompt';
+          segReason = 'untrusted 审批模式：非白名单写/变更命令需确认';
+          segRisk = 'medium';
+        } else {
+          segEffect = 'allow';
+          segReason = '工作区常规命令';
+          segRisk = 'low';
+        }
       }
     }
 

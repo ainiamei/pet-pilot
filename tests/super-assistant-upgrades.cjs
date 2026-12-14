@@ -99,6 +99,7 @@ buildSync({
       "export { buildOpenAIResponsesRequest, extractOpenAIResponsesPayload, streamOpenAIResponsesChat } from './src/main/agent/openaiResponsesAdapter';",
       "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
       "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
+      "export { expandInstructionImports, loadClaudePermissionRules, evaluateClaudePermission, discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -335,6 +336,11 @@ const {
   scaffoldCodexProject,
   colorizeUnifiedDiff,
   formatTurnFooterBar,
+  expandInstructionImports,
+  loadClaudePermissionRules,
+  evaluateClaudePermission,
+  discoverClaudeSlashCommands,
+  expandClaudeSlashCommand,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -4852,6 +4858,54 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(promptBlock, /AGENTS\.md/);
     assert.match(promptBlock, /code-reviewer/);
     console.log('PASS 85. Integrated Engineering Governance pipeline unifies /init scaffold, layered config.toml, and custom subagents');
+  }
+
+  // 86. Claude Code Round 8 P0-1: Compatibility Layer (@import in CLAUDE.md, .claude/settings(.local).json permissions, .claude/commands/*.md)
+  {
+    const ccHome = path.join(scratch, 'cc-compat-home');
+    const ccRepo = path.join(scratch, 'cc-compat-repo');
+    fs.mkdirSync(path.join(ccRepo, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(ccRepo, '.claude', 'commands'), { recursive: true });
+
+    // 1. Recursive @import + cycle guard + CLAUDE.local.md
+    fs.writeFileSync(path.join(ccRepo, 'docs', 'style.md'), 'STYLE_RULE_ALPHA\n@../CLAUDE.md\n', 'utf-8');
+    fs.writeFileSync(path.join(ccRepo, 'CLAUDE.md'), '# Repo Rules\n@docs/style.md\n', 'utf-8');
+    fs.writeFileSync(path.join(ccRepo, 'CLAUDE.local.md'), 'PERSONAL_LOCAL_OVERRIDE_BETA\n', 'utf-8');
+    const inst = discoverProjectInstructions(ccRepo, ccRepo, { homeDir: ccHome });
+    assert.match(inst.combinedPrompt, /STYLE_RULE_ALPHA/);
+    assert.match(inst.combinedPrompt, /PERSONAL_LOCAL_OVERRIDE_BETA/);
+
+    // 2. .claude/settings.json & settings.local.json permissions (deny > ask > allow)
+    fs.writeFileSync(
+      path.join(ccRepo, '.claude', 'settings.json'),
+      JSON.stringify({
+        permissions: {
+          allow: ['Bash(npm test:*)', 'Edit(src/**)'],
+          ask: ['Bash(git push:*)'],
+          deny: ['Read(.env*)', 'Bash(curl:*)']
+        }
+      }),
+      'utf-8'
+    );
+    const perms = loadClaudePermissionRules(ccRepo, ccHome);
+    assert.equal(evaluateClaudePermission(perms, 'Read', '.env.production').effect, 'deny');
+    assert.equal(evaluateClaudePermission(perms, 'Edit', 'src/app.ts').effect, 'allow');
+    assert.equal(evaluateExecPolicy('npm test -- --watch', ccRepo, { userHome: ccHome }).effect, 'allow');
+    assert.equal(evaluateExecPolicy('curl https://evil.test', ccRepo, { userHome: ccHome }).effect, 'deny');
+    assert.equal(evaluateExecPolicy('git push origin main', ccRepo, { userHome: ccHome }).effect, 'prompt');
+
+    // 3. .claude/commands/*.md with $ARGUMENTS & $1
+    fs.writeFileSync(
+      path.join(ccRepo, '.claude', 'commands', 'release.md'),
+      '---\ndescription: Tag and release version\n---\nPrepare release $1 with notes: $ARGUMENTS\n',
+      'utf-8'
+    );
+    const cmds = discoverClaudeSlashCommands(ccRepo, ccHome);
+    assert.ok(cmds.some((c) => c.name === 'release'));
+    const exp = expandClaudeSlashCommand('/release v2.0.0 hotfix auth', ccRepo, ccHome);
+    assert.equal(exp.matched, true);
+    assert.match(exp.expandedPrompt, /Prepare release v2\.0\.0 with notes: v2\.0\.0 hotfix auth/);
+    console.log('PASS 86. Claude Code compat layer expands @imports, enforces .claude/settings.json permissions, and runs .claude/commands/*.md');
   }
 }
 

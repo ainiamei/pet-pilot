@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { buildCustomAgentsIndexPrompt } from './customAgentsLoader';
+import { expandInstructionImports } from './claudeCompatLoader';
 
 export interface DiscoveredInstructionFile {
   path: string;
@@ -78,15 +79,17 @@ export function discoverProjectInstructions(
     try {
       const stat = fs.statSync(abs);
       if (!stat.isFile() || stat.size === 0 || stat.size > 128_000) return;
-      const content = fs.readFileSync(abs, 'utf-8').trim();
-      if (!content) return;
+      const raw = fs.readFileSync(abs, 'utf-8').trim();
+      if (!raw) return;
       seen.add(abs);
-      files.push({ path: abs, scope, content });
+      const { expanded } = expandInstructionImports(raw, path.dirname(abs), { visited: new Set([abs]) });
+      files.push({ path: abs, scope, content: expanded });
     } catch {}
   };
 
-  // 1. Global ~/.petpilot/AGENTS.md
+  // 1. Global ~/.petpilot/AGENTS.md and ~/.claude/CLAUDE.md
   tryRead(path.join(homeDir, '.petpilot', 'AGENTS.md'), 'global');
+  tryRead(path.join(homeDir, '.claude', 'CLAUDE.md'), 'global');
 
   // 2. Walk from repo root (or workspaceDir) down to currentCwd
   const rootDir = findGitRoot(currentCwd || workspaceDir) || path.resolve(workspaceDir);
@@ -114,6 +117,8 @@ export function discoverProjectInstructions(
         if (candidate.startsWith('AGENTS')) break;
       }
     }
+    // Always load uncommitted personal CLAUDE.local.md overrides if present
+    tryRead(path.join(dir, 'CLAUDE.local.md'), scope);
   }
 
   if (files.length === 0) {
