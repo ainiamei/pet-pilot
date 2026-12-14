@@ -83,7 +83,8 @@ buildSync({
       "export { buildAnthropicMessagesRequest, streamAnthropicChat, upsertModelProfile, applyModelProfileToSettings, deleteModelProfile } from './src/main/agent/anthropicAdapter';",
       "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
       "export { tryExecuteCodexBuiltinTool, CODEX_DISPATCHED_TOOL_NAMES } from './src/main/agent/tools/codexToolDispatch';",
-      "export { registerCodexIpc } from './src/main/ipc/codexIpc';"
+      "export { registerCodexIpc } from './src/main/ipc/codexIpc';",
+      "export { lookupModelPricing, estimateUsageCost, enrichUsageWithCost, evaluateSessionBudget, isFailoverWorthyError, buildFailoverCandidates, executeWithProfileFailover } from './src/main/agent/costAndFailover';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -271,7 +272,14 @@ const {
   PetPilotMcpServer,
   tryExecuteCodexBuiltinTool,
   CODEX_DISPATCHED_TOOL_NAMES,
-  registerCodexIpc
+  registerCodexIpc,
+  lookupModelPricing,
+  estimateUsageCost,
+  enrichUsageWithCost,
+  evaluateSessionBudget,
+  isFailoverWorthyError,
+  buildFailoverCandidates,
+  executeWithProfileFailover
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3722,6 +3730,95 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.ok(bgRes && typeof bgRes.text === 'string');
 
     console.log('PASS 68. Modular Codex IPC (codexIpc.ts) and Tool Dispatch (codexToolDispatch.ts) execute cleanly with zero coupling');
+  }
+
+  // 69. Round 5 P0-1: Multi-Profile Failover Chain + Token/USD Cost & Budget Guard
+  {
+    // Cost & Prompt Cache savings estimation
+    const claudePricing = lookupModelPricing('claude-sonnet-4-20250514', 'anthropic');
+    assert.equal(claudePricing.inputPer1M, 3.0);
+    assert.equal(claudePricing.cacheReadPer1M, 0.3);
+    const localPricing = lookupModelPricing('Qwen3.5-4B', 'ollama', true);
+    assert.equal(localPricing.inputPer1M, 0);
+
+    const est = estimateUsageCost(
+      { promptTokens: 1_000_000, completionTokens: 100_000, cachedTokens: 800_000 },
+      'claude-sonnet-4-20250514',
+      'anthropic'
+    );
+    // Uncached: 0.2M * 3 = 0.6; Cached: 0.8M * 0.3 = 0.24; Output: 0.1M * 15 = 1.5 => 2.34
+    assert.ok(Math.abs(est.costUsd - 2.34) < 0.001, `Expected ~$2.34, got ${est.costUsd}`);
+    // Saved: 0.8M * (3.0 - 0.3) = $2.16
+    assert.ok(Math.abs(est.cacheSavedUsd - 2.16) < 0.001, `Expected ~$2.16 saved, got ${est.cacheSavedUsd}`);
+
+    const budgetWarn = evaluateSessionBudget({ promptTokens: 0, completionTokens: 0, totalTokens: 0, costUsd: 1.7 }, 2.0);
+    assert.equal(budgetWarn.exceeded, false);
+    assert.equal(budgetWarn.warning, true);
+    const budgetStop = evaluateSessionBudget({ promptTokens: 0, completionTokens: 0, totalTokens: 0, costUsd: 2.05 }, 2.0);
+    assert.equal(budgetStop.exceeded, true);
+    assert.match(budgetStop.summary, /超出预算上限/);
+
+    // Failover chain on HTTP 503/429
+    assert.equal(isFailoverWorthyError({ status: 503, message: 'Service Unavailable' }), true);
+    assert.equal(isFailoverWorthyError({ status: 429, message: 'Rate limited' }), true);
+    assert.equal(isFailoverWorthyError({ status: 400, message: 'Bad request' }), false);
+
+    const primary = {
+      provider: 'anthropic',
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant-primary',
+      mainModel: 'claude-sonnet-4',
+      coderModel: 'claude-sonnet-4',
+      visionModel: 'claude-sonnet-4',
+      failoverProfileIds: ['p_backup']
+    };
+    const profiles = [
+      {
+        id: 'p_backup',
+        name: 'GPT-5 Backup',
+        provider: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-openai-backup',
+        mainModel: 'gpt-5',
+        updatedAt: Date.now()
+      }
+    ];
+    const cands = buildFailoverCandidates(primary, profiles);
+    assert.equal(cands.length, 2);
+    const attempts = [];
+    const failovers = [];
+    const fo = await executeWithProfileFailover(
+      cands,
+      async (cand) => {
+        attempts.push(cand.label);
+        if (cand.config.provider === 'anthropic') {
+          const err = new Error('HTTP 503 overloaded');
+          err.status = 503;
+          throw err;
+        }
+        return 'BACKUP_RESCUED';
+      },
+      {
+        checkCircuitBreaker: false,
+        onFailover: (from, to) => failovers.push(`${from.label}->${to.label}`)
+      }
+    );
+    assert.equal(fo.result, 'BACKUP_RESCUED');
+    assert.equal(fo.candidate.profileId, 'p_backup');
+    assert.equal(fo.failoverFrom, 'claude-sonnet-4');
+    assert.deepEqual(attempts, ['claude-sonnet-4', 'GPT-5 Backup']);
+    assert.deepEqual(failovers, ['claude-sonnet-4->GPT-5 Backup']);
+
+    const enriched = enrichUsageWithCost(
+      { promptTokens: 1000, completionTokens: 200, totalTokens: 1200 },
+      'gpt-5',
+      'openai',
+      false,
+      fo.failoverFrom
+    );
+    assert.equal(enriched.failoverFrom, 'claude-sonnet-4');
+    assert.ok(enriched.costUsd > 0);
+    console.log('PASS 69. Multi-Profile failover chain, USD cost/cache-savings estimation, and session budget guard work end-to-end');
   }
 }
 

@@ -1,13 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertModelResponse, compatibleModelEndpoint, isModelInterruption, modelBaseUrl, modelFetch, streamInterruption } from './modelTransport';
 import { clearProviderFailure, markProviderUnavailable, providerUnavailable } from './modelAvailability';
-import { AIModelConfig, TokenUsage } from '../../shared/types';
+import { AIModelConfig, ModelProfile, TokenUsage } from '../../shared/types';
 import { allowBundledFallback, useBundledText, withBundledText } from '../models/offlineModels';
 import { askBundledVision, offlineVisionReady } from '../models/offlineVision';
 import { independentGrounder, parseScreenLocation, type ScreenLocation } from './grounding';
 import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from './replyLanguage';
 import { computeReasoningParams, extractCachedTokensFromUsage } from './parallelToolBatch';
 import { streamAnthropicChat } from './anthropicAdapter';
+import { buildFailoverCandidates, enrichUsageWithCost, executeWithProfileFailover } from './costAndFailover';
 
 const visibleMatches = {
   type: 'object',
@@ -60,6 +61,11 @@ export class ModelRouter {
   }
 
   private usageListener = new AsyncLocalStorage<(usage: TokenUsage) => void>();
+  private profilesProvider?: () => ModelProfile[];
+
+  setProfilesProvider(provider: () => ModelProfile[]): void {
+    this.profilesProvider = provider;
+  }
 
   withUsageListener<T>(listener: (usage: TokenUsage) => void, run: () => Promise<T>): Promise<T> {
     return this.usageListener.run(listener, run);
@@ -179,16 +185,48 @@ export class ModelRouter {
     overrideModel?: string,
     options?: ChatStreamOptions
   ): Promise<LLMStreamResult> {
-    const local = () => withBundledText(cfg, signal, (config) =>
-      this.streamWithProvider(config, messages, tools, onDelta, signal, undefined, options, options?.onFirstResponse));
-    if (this.usesBundledText(cfg)) return local();
+    const local = async (failoverFrom?: string) => {
+      const res = await withBundledText(cfg, signal, (config) =>
+        this.streamWithProvider(config, messages, tools, onDelta, signal, undefined, options, options?.onFirstResponse)
+      );
+      res.usage = enrichUsageWithCost(res.usage, res.usage.modelUsed || 'Qwen3.5-4B', 'ollama', true, failoverFrom);
+      return res;
+    };
+    const profiles = this.profilesProvider?.() || [];
+    const candidates = buildFailoverCandidates(cfg, profiles, cfg.failoverProfileIds);
+    const hasBackupProfiles = candidates.length > 1;
+    if (useBundledText(cfg) || (!hasBackupProfiles && providerUnavailable(cfg) && allowBundledFallback(cfg))) {
+      return local();
+    }
     let accepted = false;
     try {
-      return await this.streamWithProvider(cfg, messages, tools, onDelta, signal, overrideModel, options,
-        () => { accepted = true; options?.onFirstResponse?.(); }, allowBundledFallback(cfg) ? 12_000 : undefined);
+      const { result, candidate, failoverFrom } = await executeWithProfileFailover(
+        candidates,
+        async (cand, idx) => {
+          const activeModel = idx === 0 ? overrideModel : undefined;
+          return this.streamWithProvider(
+            cand.config,
+            messages,
+            tools,
+            onDelta,
+            signal,
+            activeModel,
+            options,
+            () => { accepted = true; options?.onFirstResponse?.(); },
+            (allowBundledFallback(cfg) || candidates.length > 1) ? 12_000 : undefined
+          );
+        },
+        {
+          signal,
+          hasAcceptedOutput: () => accepted
+        }
+      );
+      const usedModel = (candidate.profileId ? candidate.config.mainModel : (overrideModel || candidate.config.mainModel)) || cfg.mainModel;
+      result.usage = enrichUsageWithCost(result.usage, usedModel, candidate.config.provider, Boolean(result.bundled), failoverFrom);
+      return result;
     } catch (error) {
       if (signal?.aborted || !allowBundledFallback(cfg) || !markProviderUnavailable(cfg, error) || accepted) throw error;
-      return local();
+      return local(cfg.mainModel || cfg.provider);
     }
   }
 

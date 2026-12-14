@@ -975,6 +975,17 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 <span>
                   累计 {currentSession.tokenStats.estimated ? '约 ' : ''}
                   {currentSession.tokenStats.totalTokens.toLocaleString()} Token
+                  {currentSession.tokenStats.costUsd && currentSession.tokenStats.costUsd > 0
+                    ? ` · $${currentSession.tokenStats.costUsd.toFixed(4)}`
+                    : ''}
+                  {currentSession.tokenStats.cacheSavedUsd && currentSession.tokenStats.cacheSavedUsd > 0
+                    ? ` (缓存省 $${currentSession.tokenStats.cacheSavedUsd.toFixed(4)})`
+                    : ''}
+                </span>
+              )}
+              {latestTurn?.usage?.failoverFrom && (
+                <span title={`主模型 ${latestTurn.usage.failoverFrom} 异常，已自动切换至 ${latestTurn.usage.modelUsed || '备选模型'}`}>
+                  🔄 已自动容灾切换
                 </span>
               )}
               {(() => {

@@ -337,6 +337,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
               {settings.modelProfiles?.map((prof) => {
                 const active = settings.activeModelProfileId === prof.id;
+                const isFailover = (settings.ai.failoverProfileIds || []).includes(prof.id);
                 return (
                   <span
                     key={prof.id}
@@ -374,6 +375,24 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
                     >
                       {active ? '✓ ' : ''}{prof.name}
                     </button>
+                    {!active && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        title="主模型 429/5xx 不可用时自动容灾切换到此档案"
+                        style={{ fontSize: 10.5, opacity: isFailover ? 1 : 0.55 }}
+                        onClick={() => {
+                          const prev = settings.ai.failoverProfileIds || [];
+                          const next = isFailover ? prev.filter((id) => id !== prof.id) : [...prev, prof.id];
+                          setSettings({
+                            ...settings,
+                            ai: { ...settings.ai, failoverProfileIds: next }
+                          });
+                        }}
+                      >
+                        {isFailover ? '⚡备选✓' : '⚡备选'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="link-btn"
@@ -383,7 +402,11 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
                         setSettings({
                           ...settings,
                           modelProfiles: (settings.modelProfiles || []).filter((p) => p.id !== prof.id),
-                          activeModelProfileId: settings.activeModelProfileId === prof.id ? undefined : settings.activeModelProfileId
+                          activeModelProfileId: settings.activeModelProfileId === prof.id ? undefined : settings.activeModelProfileId,
+                          ai: {
+                            ...settings.ai,
+                            failoverProfileIds: (settings.ai.failoverProfileIds || []).filter((id) => id !== prof.id)
+                          }
                         });
                       }}
                     >
@@ -551,6 +574,25 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
                   ai: { ...settings.ai, embeddingModel: e.target.value }
                 })
               }
+            />
+          </div>
+
+          <div className="form-field">
+            <label>单会话成本预算上限（USD，0 为不限）</label>
+            <input
+              type="number"
+              min="0"
+              step="0.5"
+              placeholder="例如 2.00（超预算自动暂停）"
+              value={settings.ai.sessionBudgetUsd ?? ''}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                const val = raw === '' ? undefined : Math.max(0, Number(raw) || 0);
+                setSettings({
+                  ...settings,
+                  ai: { ...settings.ai, sessionBudgetUsd: val }
+                });
+              }}
             />
           </div>
         </div>

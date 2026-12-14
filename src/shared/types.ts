@@ -284,6 +284,10 @@ export interface TokenUsage {
   completionTokens: number;
   totalTokens: number;
   cachedTokens?: number;
+  costUsd?: number;
+  cacheSavedUsd?: number;
+  modelUsed?: string;
+  failoverFrom?: string;
   estimated?: boolean;
 }
 
@@ -493,6 +497,8 @@ export interface AIModelConfig {
   backgroundExecutionPreferred?: boolean;
   autoMemoryEnabled?: boolean;
   embeddingModel?: string;
+  failoverProfileIds?: string[];
+  sessionBudgetUsd?: number;
   asrEngine?: 'native' | 'whisper_cli' | 'openai_whisper';
   asrEndpoint?: string;
   asrModel?: string;
@@ -711,6 +717,7 @@ export interface ModelProfile {
   coderModel?: string;
   visionModel?: string;
   reasoningEffort?: ReasoningEffort;
+  failoverPriority?: number;
   updatedAt: number;
 }
 

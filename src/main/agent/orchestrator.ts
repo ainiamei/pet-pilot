@@ -11,6 +11,7 @@ import { buildAgentSkillsIndexPrompt } from './agentSkillsLoader';
 import { loadLifecycleHooks, runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool } from './parallelToolBatch';
 import { applyMicroCompactionToMessages } from './editDiagnosticsAndCompaction';
+import { evaluateSessionBudget } from './costAndFailover';
 import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
 import {
   buildPlanApprovalAction,
@@ -255,12 +256,18 @@ function blocksMutationRecovery(entry: TaskCheckpoint['recentActions'][number]):
 
 function accumulateUsage<T extends TokenUsage>(previous: T | undefined, next: TokenUsage): T {
   const cachedTokens = (previous?.cachedTokens ?? 0) + (next.cachedTokens ?? 0);
+  const costUsd = Math.round(((previous?.costUsd ?? 0) + (next.costUsd ?? 0)) * 1_000_000) / 1_000_000;
+  const cacheSavedUsd = Math.round(((previous?.cacheSavedUsd ?? 0) + (next.cacheSavedUsd ?? 0)) * 1_000_000) / 1_000_000;
   return {
     ...previous,
     promptTokens: (previous?.promptTokens ?? 0) + next.promptTokens,
     completionTokens: (previous?.completionTokens ?? 0) + next.completionTokens,
     totalTokens: (previous?.totalTokens ?? 0) + next.totalTokens,
     ...(cachedTokens > 0 ? { cachedTokens } : {}),
+    ...(costUsd > 0 ? { costUsd } : {}),
+    ...(cacheSavedUsd > 0 ? { cacheSavedUsd } : {}),
+    ...(next.modelUsed ? { modelUsed: next.modelUsed } : {}),
+    ...(next.failoverFrom ? { failoverFrom: next.failoverFrom } : {}),
     estimated: Boolean(previous?.estimated || next.estimated)
   } as T;
 }
@@ -333,6 +340,7 @@ export class AgentOrchestrator {
     this.failureLearning = deps.failureLearning;
     this.adaptiveToolWindow = deps.adaptiveToolWindow !== false;
     this.store = deps.store;
+    this.modelRouter.setProfilesProvider(() => this.store.getSettings().modelProfiles || []);
     this.osDriver = deps.osDriver;
     this.somAnnotator = deps.somAnnotator;
     this.browserEngine = deps.browserEngine;
@@ -2012,6 +2020,12 @@ ${message.attachmentDescription}` : '';
           assistantMsg.routeBadge = isBundledText
             ? (local4BMicroRoute ? `${localTag} · 微路由(${offeredTools.length}工具)` : localTag)
             : `☁️ ${settings.ai.mainModel || '云端模型'}`;
+        }
+        const budgetCheck = evaluateSessionBudget(session.tokenStats, activeAiConfig.sessionBudgetUsd);
+        if (budgetCheck.exceeded) {
+          appendReply(`\n\n${budgetCheck.summary}\n可在「设置 → AI 模型 → 单会话成本预算上限」中调高预算或新建会话后继续。`);
+          publishReply();
+          break;
         }
         let streamRes;
         try {
