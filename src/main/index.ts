@@ -24,14 +24,9 @@ import { listAllSlashWorkflows } from '../shared/universalWorkflows';
 import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
 import { getSharedClipboardHistory } from './memory/clipboardHistory';
 import { getSharedBackgroundProcessManager } from './drivers/backgroundProcessManager';
-import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from './agent/execPolicy';
-import { deleteLifecycleHookRule, loadLifecycleHooks, saveLifecycleHookRule } from './agent/lifecycleHooks';
-import { discoverAgentSkills } from './agent/agentSkillsLoader';
-import { applyWorktreePatch, discardWorktreeDelivery } from './agent/worktreeDelivery';
-import { getFileGitDiff, getWorkspaceGitChanges, revertWorkspaceFile, stageWorkspaceFile } from './agent/gitDiffWorkbench';
-import { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './agent/sessionWorktree';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { registerBrowserIpc } from './ipc/browserIpc';
+import { registerCodexIpc } from './ipc/codexIpc';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
 import { registerPluginsIpc } from './ipc/pluginsIpc';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, morningBriefActions, PersonalAgendaConnector } from './connectors/personalAgenda';
@@ -1965,156 +1960,7 @@ function registerIPC(): void {
     return orchestrator.steerActiveRun(data.sessionId, data.instruction);
   });
 
-  ipcMain.handle('pilot:execpolicy-list', () => {
-    return loadExecPolicyRules(store.getSettings().workspaceDir);
-  });
-
-  ipcMain.handle('pilot:execpolicy-save', (_e, data: { prefix: string; effect: 'allow' | 'prompt' | 'deny'; reason?: string; scope?: 'project' | 'user' }) => {
-    return saveExecPolicyRule(store.getSettings().workspaceDir, {
-      prefix: data.prefix,
-      effect: data.effect,
-      reason: data.reason
-    }, { scope: data.scope || 'project' });
-  });
-
-  ipcMain.handle('pilot:execpolicy-delete', (_e, data: { id: string; scope?: 'project' | 'user' }) => {
-    return deleteExecPolicyRule(store.getSettings().workspaceDir, data.id, { scope: data.scope });
-  });
-
-  ipcMain.handle('pilot:hooks-list', () => {
-    return loadLifecycleHooks(store.getSettings().workspaceDir);
-  });
-
-  ipcMain.handle('pilot:hooks-save', (_e, data: { id?: string; event: 'PreToolUse' | 'PostToolUse' | 'Stop'; matcher?: string; command: string; blocking?: boolean; scope?: 'project' | 'user' }) => {
-    return saveLifecycleHookRule(store.getSettings().workspaceDir, {
-      id: data.id,
-      event: data.event,
-      matcher: data.matcher,
-      command: data.command,
-      blocking: data.blocking
-    }, { scope: data.scope || 'project' });
-  });
-
-  ipcMain.handle('pilot:hooks-delete', (_e, data: { id: string; scope?: 'project' | 'user' }) => {
-    return deleteLifecycleHookRule(store.getSettings().workspaceDir, data.id, { scope: data.scope });
-  });
-
-  ipcMain.handle('pilot:skills-discover', () => {
-    return discoverAgentSkills(store.getSettings().workspaceDir);
-  });
-
-  ipcMain.handle('pilot:skills-open-dir', async (_e, targetDir?: string) => {
-    const dir = targetDir && fs.existsSync(targetDir)
-      ? targetDir
-      : path.join(app.getPath('home'), '.petpilot', 'skills');
-    fs.mkdirSync(dir, { recursive: true });
-    await shell.openPath(dir);
-    return { ok: true, dir };
-  });
-
-  ipcMain.handle('pilot:worktree-merge', async (_e, data: { patchPath: string; worktreePath?: string; threeWay?: boolean; repoDir?: string }) => {
-    return applyWorktreePatch(data.repoDir || store.getSettings().workspaceDir, data.patchPath, {
-      threeWay: Boolean(data.threeWay),
-      cleanupWorktreePath: data.worktreePath
-    });
-  });
-
-  ipcMain.handle('pilot:worktree-discard', async (_e, data: { patchPath?: string; worktreePath?: string; repoDir?: string }) => {
-    return discardWorktreeDelivery(data.repoDir || store.getSettings().workspaceDir, {
-      patchPath: data.patchPath,
-      worktreePath: data.worktreePath
-    });
-  });
-
-  ipcMain.handle('pilot:git-diff-list', (_e, data?: { cwd?: string; scope?: 'all' | 'unstaged' | 'staged' | 'base'; baseRef?: string }) => {
-    return getWorkspaceGitChanges(data?.cwd || store.getSettings().workspaceDir, data?.scope || 'all', data?.baseRef);
-  });
-
-  ipcMain.handle('pilot:git-diff-file', (_e, data: { cwd?: string; file: string; scope?: 'all' | 'unstaged' | 'staged' | 'base'; baseRef?: string }) => {
-    return getFileGitDiff(data.cwd || store.getSettings().workspaceDir, data.file, data.scope || 'all', data.baseRef);
-  });
-
-  ipcMain.handle('pilot:git-diff-revert', (_e, data: { cwd?: string; file: string }) => {
-    return revertWorkspaceFile(data.cwd || store.getSettings().workspaceDir, data.file);
-  });
-
-  ipcMain.handle('pilot:git-diff-stage', (_e, data: { cwd?: string; file: string; unstage?: boolean }) => {
-    return stageWorkspaceFile(data.cwd || store.getSettings().workspaceDir, data.file, Boolean(data.unstage));
-  });
-
-  ipcMain.handle('pilot:fork-session', (_e, data: { sessionId: string; upToMessageId?: string; title?: string; saveGitCheckpoint?: boolean }) => {
-    const forked = store.forkSession(data.sessionId, {
-      upToMessageId: data.upToMessageId,
-      title: data.title,
-      saveGitCheckpoint: data.saveGitCheckpoint
-    });
-    if (forked) {
-      broadcastToAll('pilot:session-updated', forked);
-    }
-    return forked;
-  });
-
-  ipcMain.handle('pilot:session-worktree-create', async (_e, data?: { title?: string; branchSlug?: string; baseDir?: string }) => {
-    const baseDir = data?.baseDir || store.getSettings().workspaceDir;
-    const tempId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const wt = await createSessionWorktree(baseDir, { sessionId: tempId, branchSlug: data?.branchSlug });
-    if (!wt.ok || !wt.worktreePath || !wt.baseRepoDir || !wt.branch) {
-      return { ok: false, error: wt.error || '无法创建隔离 Worktree 线程' };
-    }
-    const title = (data?.title || `🌿 Worktree · ${wt.branch.replace(/^petpilot\//, '')}`).trim();
-    const session = store.createSession(title, wt.worktreePath);
-    session.currentCwd = wt.worktreePath;
-    session.worktree = {
-      baseRepoDir: wt.baseRepoDir,
-      worktreePath: wt.worktreePath,
-      branch: wt.branch,
-      createdAt: Date.now()
-    };
-    store.upsertSession(session, true);
-    broadcastToAll('pilot:session-updated', session);
-    return { ok: true, session };
-  });
-
-  ipcMain.handle('pilot:session-worktree-inspect', async (_e, sessionId: string) => {
-    const session = store.getSession(sessionId);
-    if (!session?.worktree) return { ok: false, exists: false, branch: '', aheadCommits: 0, uncommittedFiles: 0, statSummary: '非 Worktree 会话' };
-    return inspectSessionWorktree(session.worktree.baseRepoDir, session.worktree.worktreePath, session.worktree.branch);
-  });
-
-  ipcMain.handle('pilot:session-worktree-merge', async (_e, data: { sessionId: string; cleanupAfterMerge?: boolean; threeWay?: boolean }) => {
-    const session = store.getSession(data.sessionId);
-    if (!session?.worktree) return { ok: false, summary: '该会话未绑定 Git Worktree。' };
-    const { baseRepoDir, worktreePath, branch } = session.worktree;
-    const res = await mergeSessionWorktreeToMain(baseRepoDir, worktreePath, branch, {
-      cleanupAfterMerge: Boolean(data.cleanupAfterMerge),
-      threeWay: Boolean(data.threeWay)
-    });
-    if (res.ok) {
-      if (data.cleanupAfterMerge) {
-        session.workspaceDir = baseRepoDir;
-        session.currentCwd = baseRepoDir;
-        delete session.worktree;
-      } else {
-        session.worktree.merged = true;
-      }
-      store.upsertSession(session, true);
-      broadcastToAll('pilot:session-updated', session);
-    }
-    return { ...res, session };
-  });
-
-  ipcMain.handle('pilot:session-worktree-remove', async (_e, data: { sessionId: string; deleteBranch?: boolean }) => {
-    const session = store.getSession(data.sessionId);
-    if (!session?.worktree) return { ok: false, summary: '该会话未绑定 Git Worktree。' };
-    const { baseRepoDir, worktreePath, branch } = session.worktree;
-    const res = await removeSessionWorktree(baseRepoDir, worktreePath, branch, data.deleteBranch !== false);
-    session.workspaceDir = baseRepoDir;
-    session.currentCwd = baseRepoDir;
-    delete session.worktree;
-    store.upsertSession(session, true);
-    broadcastToAll('pilot:session-updated', session);
-    return { ...res, session };
-  });
+  registerCodexIpc({ store, broadcastToAll });
 
   ipcMain.handle('pilot:revert-snapshot', (_e, data: { sessionId: string; diffId: string }) => {
     const res = store.revertFileSnapshot(data.sessionId, data.diffId);

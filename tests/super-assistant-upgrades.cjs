@@ -81,7 +81,9 @@ buildSync({
       "export { inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
       "export { runPostEditAutoDiagnostics, compactOldToolResult, applyMicroCompactionToMessages } from './src/main/agent/editDiagnosticsAndCompaction';",
       "export { buildAnthropicMessagesRequest, streamAnthropicChat, upsertModelProfile, applyModelProfileToSettings, deleteModelProfile } from './src/main/agent/anthropicAdapter';",
-      "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';"
+      "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
+      "export { tryExecuteCodexBuiltinTool, CODEX_DISPATCHED_TOOL_NAMES } from './src/main/agent/tools/codexToolDispatch';",
+      "export { registerCodexIpc } from './src/main/ipc/codexIpc';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -266,7 +268,10 @@ const {
   upsertModelProfile,
   applyModelProfileToSettings,
   deleteModelProfile,
-  PetPilotMcpServer
+  PetPilotMcpServer,
+  tryExecuteCodexBuiltinTool,
+  CODEX_DISPATCHED_TOOL_NAMES,
+  registerCodexIpc
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3660,6 +3665,63 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.ok(String(patchMsg?.content || '').includes('POST_HOOK_CHECK_OK'), 'Headless apply_patch must run PostToolUse hook');
     assert.ok(fs.readFileSync(stopLog, 'utf-8').includes('HEADLESS_STOP_FIRED'), 'Headless turn must fire Stop hook');
     console.log('PASS 67. Headless engine achieves full parity with SKILL.md, Hooks, parallel read-only batching, and auto-diagnostics');
+  }
+
+  // 68. Round 4 P2-6: Modular Codex Tool Dispatch & IPC Registration Extraction
+  {
+    assert.equal(typeof registerCodexIpc, 'function');
+    assert.ok(CODEX_DISPATCHED_TOOL_NAMES.has('apply_patch'));
+    assert.ok(CODEX_DISPATCHED_TOOL_NAMES.has('code_diagnostics'));
+    assert.ok(CODEX_DISPATCHED_TOOL_NAMES.has('git_ops'));
+    assert.ok(CODEX_DISPATCHED_TOOL_NAMES.has('load_skill'));
+    assert.ok(CODEX_DISPATCHED_TOOL_NAMES.has('verify_project'));
+    assert.ok(CODEX_DISPATCHED_TOOL_NAMES.has('background_process'));
+
+    const modWs = path.join(scratch, 'modular-dispatch-ws');
+    fs.mkdirSync(path.join(modWs, '.agents', 'skills', 'mod-skill'), { recursive: true });
+    fs.writeFileSync(
+      path.join(modWs, '.agents', 'skills', 'mod-skill', 'SKILL.md'),
+      '---\nname: mod-skill\ndescription: Modular dispatch skill\n---\nMODULAR_SKILL_OK\n',
+      'utf-8'
+    );
+    fs.writeFileSync(path.join(modWs, 'sample.ts'), 'export const n: number = 1;\n', 'utf-8');
+    const mockCtx = {
+      workspaceDir: modWs,
+      currentCwd: modWs,
+      store: { getWorkflowFile: () => path.join(modWs, 'workflows.json') },
+      aiConfig: {}
+    };
+
+    // Non-Codex tool returns null so builtinTools.ts falls through cleanly
+    const nonCodex = await tryExecuteCodexBuiltinTool('read_file', { path: 'sample.ts' }, mockCtx);
+    assert.equal(nonCodex, null);
+
+    // load_skill via extracted dispatcher
+    const skillRes = await tryExecuteCodexBuiltinTool('load_skill', { name: 'mod-skill' }, mockCtx);
+    assert.equal(skillRes.outcome, 'ok');
+    assert.match(skillRes.text, /MODULAR_SKILL_OK/);
+
+    // apply_patch with inline post-edit TS diagnostics via extracted dispatcher
+    const patchRes = await tryExecuteCodexBuiltinTool(
+      'apply_patch',
+      {
+        patch: '*** Begin Patch\n*** Update File: sample.ts\n@@\n-export const n: number = 1;\n+export const n: number = "oops";\n*** End Patch'
+      },
+      mockCtx
+    );
+    assert.equal(patchRes.outcome, 'ok');
+    assert.match(patchRes.text, /TS2322/);
+
+    // code_diagnostics via extracted dispatcher (returns blocked when TS2322 error exists)
+    const diagRes = await tryExecuteCodexBuiltinTool('code_diagnostics', { file: 'sample.ts' }, mockCtx);
+    assert.equal(diagRes.outcome, 'blocked');
+    assert.match(diagRes.text, /TS2322/);
+
+    // background_process list via extracted dispatcher
+    const bgRes = await tryExecuteCodexBuiltinTool('background_process', { action: 'list' }, mockCtx);
+    assert.ok(bgRes && typeof bgRes.text === 'string');
+
+    console.log('PASS 68. Modular Codex IPC (codexIpc.ts) and Tool Dispatch (codexToolDispatch.ts) execute cleanly with zero coupling');
   }
 }
 
