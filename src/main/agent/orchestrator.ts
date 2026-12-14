@@ -12,6 +12,7 @@ import { loadLifecycleHooks, runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool } from './parallelToolBatch';
 import { applyMicroCompactionToMessages } from './editDiagnosticsAndCompaction';
 import { evaluateSessionBudget } from './costAndFailover';
+import { expandPromptContextMentions } from './contextMentions';
 import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
 import {
   buildPlanApprovalAction,
@@ -816,12 +817,18 @@ export class AgentOrchestrator {
     }
     if (!session.currentCwd) session.currentCwd = session.workspaceDir;
     if (!session.terminalLogs) session.terminalLogs = [];
+    const mentionExpansion = !resume
+      ? expandPromptContextMentions(effectiveUserPrompt, session.currentCwd || session.workspaceDir)
+      : { mentions: [], contextBlock: '', promptWithContext: effectiveUserPrompt };
+    const effectivePromptWithMentions = mentionExpansion.contextBlock
+      ? mentionExpansion.promptWithContext
+      : effectiveUserPrompt;
     const imageDigitCount = params.attachments?.length === 1 ? exactImageDigitCount(params.prompt) : undefined;
-    const imageQuestion = !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal && !session.checkpoint &&
+    const imageQuestion = !resume && !restricted && !params.skillId && !params.sourceContext && !mentionExpansion.contextBlock && !session.goal && !session.checkpoint &&
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
-    const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length && isOrdinaryChat(params.prompt);
-    const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const ordinaryQuestion = !slashWorkflowExpansion?.matched && !mentionExpansion.contextBlock && !params.attachments?.length && isOrdinaryChat(params.prompt);
+    const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest && !mentionExpansion.contextBlock &&
       (mode === 'chat' || mode === 'auto' && ordinaryQuestion && !params.skillId && !params.sourceContext &&
         !session.checkpoint && !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     if (!resume && !chatOnly && !imagePreview) {
@@ -832,7 +839,7 @@ export class AgentOrchestrator {
     const userMsg: ChatMessage = {
       id: randomUUID(),
       role: 'user',
-      content: effectiveUserPrompt,
+      content: effectivePromptWithMentions,
       createdAt: Date.now(),
       attachments: params.attachments,
       sourceContext: params.sourceContext,

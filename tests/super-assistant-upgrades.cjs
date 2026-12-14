@@ -85,7 +85,8 @@ buildSync({
       "export { tryExecuteCodexBuiltinTool, CODEX_DISPATCHED_TOOL_NAMES } from './src/main/agent/tools/codexToolDispatch';",
       "export { registerCodexIpc } from './src/main/ipc/codexIpc';",
       "export { lookupModelPricing, estimateUsageCost, enrichUsageWithCost, evaluateSessionBudget, isFailoverWorthyError, buildFailoverCandidates, executeWithProfileFailover } from './src/main/agent/costAndFailover';",
-      "export { buildGeminiGenerateRequest, extractGeminiResponsePayload, streamGeminiChat, sanitizeSchemaForGemini } from './src/main/agent/geminiAdapter';"
+      "export { buildGeminiGenerateRequest, extractGeminiResponsePayload, streamGeminiChat, sanitizeSchemaForGemini } from './src/main/agent/geminiAdapter';",
+      "export { listWorkspaceMentionFiles, parseContextMentions, expandPromptContextMentions } from './src/main/agent/contextMentions';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -286,7 +287,10 @@ const {
   buildGeminiGenerateRequest,
   extractGeminiResponsePayload,
   streamGeminiChat,
-  sanitizeSchemaForGemini
+  sanitizeSchemaForGemini,
+  listWorkspaceMentionFiles,
+  parseContextMentions,
+  expandPromptContextMentions
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3996,6 +4000,46 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(resolvedProf.provider, 'gemini');
     assert.equal(resolvedProf.mainModel, 'gemini-2.5-pro');
     console.log('PASS 70. Native Google Gemini adapter and 4-protocol Headless Engine (OpenAI/Anthropic/Gemini/Ollama + CLI profiles) work end-to-end');
+  }
+
+  // 71. Round 5 P1-3: Workspace @file / @diff / @skill Context Mentions & Path Confinement
+  {
+    const { execFileSync } = require('node:child_process');
+    const mWs = path.join(scratch, 'mentions-ws');
+    fs.mkdirSync(path.join(mWs, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(mWs, 'node_modules', 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(mWs, '.agents', 'skills', 'audit-skill'), { recursive: true });
+    fs.writeFileSync(path.join(mWs, 'src', 'router.ts'), 'export const ROUTE_MARKER = 42;\n', 'utf-8');
+    fs.writeFileSync(path.join(mWs, 'node_modules', 'pkg', 'ignored.js'), 'ignore me', 'utf-8');
+    fs.writeFileSync(
+      path.join(mWs, '.agents', 'skills', 'audit-skill', 'SKILL.md'),
+      '---\nname: audit-skill\ndescription: Security audit rules\n---\nAUDIT_RULE_999\n',
+      'utf-8'
+    );
+    execFileSync('git', ['init', '-b', 'main'], { cwd: mWs });
+    execFileSync('git', ['config', 'user.email', 't@t.local'], { cwd: mWs });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: mWs });
+    execFileSync('git', ['add', '.'], { cwd: mWs });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: mWs });
+    fs.writeFileSync(path.join(mWs, 'src', 'router.ts'), 'export const ROUTE_MARKER = 99;\n', 'utf-8');
+
+    const files = listWorkspaceMentionFiles(mWs, 'router');
+    assert.deepEqual(files, ['src/router.ts']);
+    assert.ok(!listWorkspaceMentionFiles(mWs, 'ignored').length, 'node_modules must be excluded');
+
+    // Emails must NOT be parsed as mentions; path traversal must be ignored
+    const parsed = parseContextMentions('发邮件给 alice@example.com 并检查 @file:src/router.ts 和 @diff 以及 @skill:audit-skill 还有 @file:../../etc/passwd', mWs);
+    assert.ok(!parsed.some((m) => m.target.includes('example.com')), 'Email must not trigger @mention');
+    assert.ok(parsed.some((m) => m.kind === 'file' && m.target === 'src/router.ts'));
+    assert.ok(parsed.some((m) => m.kind === 'diff'));
+    assert.ok(parsed.some((m) => m.kind === 'skill' && m.target === 'audit-skill'));
+
+    const expanded = expandPromptContextMentions('请审阅 @file:src/router.ts @diff @skill:audit-skill @file:../../etc/passwd', mWs);
+    assert.match(expanded.contextBlock, /ROUTE_MARKER = 99/);
+    assert.match(expanded.contextBlock, /referenced_git_diff/);
+    assert.match(expanded.contextBlock, /AUDIT_RULE_999/);
+    assert.ok(!expanded.contextBlock.includes('root:x:0'), 'Path traversal outside workspace must be blocked');
+    console.log('PASS 71. Inline @file/@diff/@skill context mentions resolve safely with path confinement and email exclusion');
   }
 }
 

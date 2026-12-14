@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import ConversationTab from './components/ConversationTab';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { useWorkbenchState, navigation } from './useWorkbenchState';
 
 const ParallelBoardTab = React.lazy(() => import('./tabs/ParallelBoardTab'));
@@ -16,6 +17,19 @@ const SessionInspector = React.lazy(() => import('./components/SessionInspector'
 
 export const WorkbenchApp: React.FC = () => {
   const model = useWorkbenchState();
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const {
     activeNav, currentSessionId, desktopAvailable, displays, flashBanner, handleNewSession, isBusy, isUserVoicing,
     micLevel, parallelBoard, parallelGoalSeed, realtimeState, realtimeVadRef, saveBanner, sessions,
@@ -39,6 +53,14 @@ export const WorkbenchApp: React.FC = () => {
           <WorkbenchIcon name="compose" />
           <span>新聊天</span>
           <kbd aria-hidden="true">{permissions.platform === 'darwin' ? '⌘ N' : 'Ctrl N'}</kbd>
+        </button>
+        <button type="button" className="new-chat-button sidebar-new-chat" style={{ marginTop: 4, opacity: 0.9 }}
+          aria-label="全局命令面板" title="打开全局命令面板（切换模型、沙箱、Worktree、Diff、会话）"
+          aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+K' : 'Control+K'}
+          onClick={() => setPaletteOpen(true)}>
+          <WorkbenchIcon name="tasks" />
+          <span>命令面板</span>
+          <kbd aria-hidden="true">{permissions.platform === 'darwin' ? '⌘ K' : 'Ctrl K'}</kbd>
         </button>
 
         <nav className="nav-tabs" aria-label="工作台导航">
@@ -194,6 +216,8 @@ export const WorkbenchApp: React.FC = () => {
 
       {/* Right Multi-Dimensional Inspector (with Time-Machine File Revert!) */}
       {activeNav === 'tasks' && showInspector && <React.Suspense fallback={<div className="page-scroll" role="status">正在载入…</div>}><SessionInspector model={model} /></React.Suspense>}
+
+      <CommandPaletteModal open={paletteOpen} onClose={() => setPaletteOpen(false)} model={model} />
     </div>
   );
 };

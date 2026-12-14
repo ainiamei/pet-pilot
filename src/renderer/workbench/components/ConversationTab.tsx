@@ -297,6 +297,43 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const followTail = useRef(true);
   const [awayFromTail, setAwayFromTail] = useState(false);
   const [stopping, setStopping] = useState('');
+  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
+  const [mentionSkills, setMentionSkills] = useState<Array<{ name: string; description: string }>>([]);
+  const mentionMatch = /(?:^|\s)@([^\s]*)$/.exec(promptInput);
+  const mentionQuery = mentionMatch ? mentionMatch[1].toLowerCase() : null;
+
+  useEffect(() => {
+    if (!desktopAvailable || mentionQuery === null) {
+      setMentionFiles([]);
+      return;
+    }
+    let cancelled = false;
+    window.pilotAPI
+      .listMentionFiles({ query: mentionQuery, cwd: currentSession?.currentCwd || currentSession?.workspaceDir })
+      .then((files: string[]) => {
+        if (!cancelled) setMentionFiles(Array.isArray(files) ? files.slice(0, 8) : []);
+      })
+      .catch(() => {});
+    if (mentionSkills.length === 0) {
+      window.pilotAPI
+        .discoverAgentSkills()
+        .then((sks: any[]) => {
+          if (!cancelled && Array.isArray(sks)) {
+            setMentionSkills(sks.map((s) => ({ name: String(s.name || ''), description: String(s.description || '') })).filter((s) => s.name));
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [desktopAvailable, mentionQuery, currentSession?.currentCwd, currentSession?.workspaceDir]);
+
+  const insertMentionToken = (token: string) => {
+    const nextPrompt = promptInput.replace(/(^|\s)@[^\s]*$/, `$1${token} `);
+    updateDraft({ prompt: nextPrompt });
+    composerInput.current?.focus();
+  };
   const currentPresence = presence.sessionId === currentSessionId ? presence : undefined;
   const approval = currentPresence?.phase === 'approval_needed' ? currentPresence.pendingApproval : undefined;
   const activeWorkers = currentPresence?.swarmWorkers ?? [];
@@ -788,6 +825,51 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             </div>
           )}
           <ComposerCommands choices={commandOptions} selected={Math.min(commandIndex, commandOptions.length - 1)} choose={chooseCommand} />
+          {mentionQuery !== null && commandOptions.length === 0 && (
+            <div className="composer-commands" role="listbox" aria-label="上下文引用补全">
+              {('diff'.includes(mentionQuery) || mentionQuery === '') && (
+                <div
+                  role="option"
+                  className="composer-command"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => insertMentionToken('@diff')}
+                >
+                  <WorkbenchIcon name="tasks" />
+                  <span><b>@diff</b><small>注入当前工作区未提交 Git Diff 上下文</small></span>
+                  <code>@diff</code>
+                </div>
+              )}
+              {mentionSkills
+                .filter((s) => !mentionQuery || `skill:${s.name}`.toLowerCase().includes(mentionQuery) || s.name.toLowerCase().includes(mentionQuery))
+                .slice(0, 4)
+                .map((s) => (
+                  <div
+                    key={`sk:${s.name}`}
+                    role="option"
+                    className="composer-command"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => insertMentionToken(`@skill:${s.name}`)}
+                  >
+                    <WorkbenchIcon name="app_skills" />
+                    <span><b>@skill:{s.name}</b><small>{s.description || 'SKILL.md 技能规范'}</small></span>
+                    <code>SKILL</code>
+                  </div>
+                ))}
+              {mentionFiles.map((rel) => (
+                <div
+                  key={rel}
+                  role="option"
+                  className="composer-command"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => insertMentionToken(`@file:${rel}`)}
+                >
+                  <WorkbenchIcon name="folder" />
+                  <span><b>{rel}</b><small>精准注入文件内容到本轮对话</small></span>
+                  <code>@file</code>
+                </div>
+              ))}
+            </div>
+          )}
           {(currentSession?.goal || selectedSkill) && (
             <div className="composer-intent">
               {currentSession?.goal && <span title={currentSession.goal}>
@@ -806,7 +888,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           <textarea
             ref={composerInput}
             className="composer-textarea"
-            placeholder={selectedSkill ? '输入要交给该技能的任务…' : '提问、交代任务，或输入 / 查看命令…'}
+            placeholder={selectedSkill ? '输入要交给该技能的任务…' : '提问、交代任务，输入 / 查看命令，或 @ 引用文件 / diff / skill…'}
             aria-autocomplete="list"
             aria-controls={commandOptions.length ? 'composer-commands' : undefined}
             aria-activedescendant={commandOptions.length ? `composer-command-${Math.min(commandIndex, commandOptions.length - 1)}` : undefined}

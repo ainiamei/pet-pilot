@@ -2,6 +2,7 @@ import { app, ipcMain, shell } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { discoverAgentSkills } from '../agent/agentSkillsLoader';
+import { listWorkspaceMentionFiles } from '../agent/contextMentions';
 import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from '../agent/execPolicy';
 import {
   getFileGitDiff,
@@ -91,6 +92,10 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
 
   ipcMain.handle('pilot:skills-discover', () => {
     return discoverAgentSkills(store.getSettings().workspaceDir);
+  });
+
+  ipcMain.handle('pilot:mention-files', (_e, data?: { query?: string; cwd?: string }) => {
+    return listWorkspaceMentionFiles(data?.cwd || store.getSettings().workspaceDir, data?.query || '', 16);
   });
 
   ipcMain.handle('pilot:skills-open-dir', async (_e, targetDir?: string) => {

@@ -269,6 +269,8 @@ const pilotAPI = {
   deleteLifecycleHook: (id: string, scope?: 'project' | 'user') =>
     ipcRenderer.invoke('pilot:hooks-delete', { id, scope }),
   discoverAgentSkills: () => ipcRenderer.invoke('pilot:skills-discover'),
+  listMentionFiles: (data?: { query?: string; cwd?: string }): Promise<string[]> =>
+    ipcRenderer.invoke('pilot:mention-files', data),
   openAgentSkillsDir: (dir?: string) => ipcRenderer.invoke('pilot:skills-open-dir', dir),
   mergeWorktreePatch: (data: { patchPath: string; worktreePath?: string; threeWay?: boolean; repoDir?: string }) =>
     ipcRenderer.invoke('pilot:worktree-merge', data),
