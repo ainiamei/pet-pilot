@@ -95,6 +95,7 @@ buildSync({
       "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
       "export { discoverCustomAgents, resolveCustomAgentByName, buildCustomAgentsIndexPrompt } from './src/main/agent/customAgentsLoader';",
       "export { buildSanitizedShellEnv } from './src/main/security/shellEnvPolicy';",
+      "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -322,6 +323,9 @@ const {
   resolveCustomAgentByName,
   buildCustomAgentsIndexPrompt,
   buildSanitizedShellEnv,
+  parseCiFailureLog,
+  collectPrFailureContext,
+  runPrFixWorkflow,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -4527,6 +4531,85 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
       else process.env.OPENAI_API_KEY = prevKey;
     }
     console.log('PASS 79. Shell environment credential isolation strips API keys/secrets from child shells via shell_environment_policy');
+  }
+
+  // 80. Codex Round 6 P2-5: PR/CI Failure Auto-Triage & Self-Heal Workflow (`petpilot pr-fix`)
+  {
+    const sampleLog = [
+      'src/billing.ts(18,7): error TS2322: Type "string" is not assignable to type "number".',
+      'FAILED tests/test_calc.py::test_tax - AssertionError: assert 110 == 108',
+      'server_test.go:42: expected 200, got 500',
+      '--> src/lib.rs:9:5'
+    ].join('\n');
+    const parsed = parseCiFailureLog(sampleLog);
+    assert.equal(parsed.frames.length, 4);
+    assert.ok(parsed.affectedFiles.includes('src/billing.ts'));
+    assert.ok(parsed.affectedFiles.includes('tests/test_calc.py'));
+    assert.ok(parsed.affectedFiles.includes('server_test.go'));
+    assert.ok(parsed.affectedFiles.includes('src/lib.rs'));
+
+    // Real local repo with failing test -> runPrFixWorkflow triages, patches via mock LLM, and independently re-verifies green!
+    const fixWs = path.join(scratch, 'pr-fix-ws');
+    fs.mkdirSync(fixWs, { recursive: true });
+    fs.writeFileSync(path.join(fixWs, 'calc.js'), 'exports.add = (a, b) => a - b;\n', 'utf-8');
+    fs.writeFileSync(
+      path.join(fixWs, 'test.js'),
+      'const assert = require("assert"); const { add } = require("./calc"); assert.strictEqual(add(2, 3), 5);\n',
+      'utf-8'
+    );
+
+    const testCmd = `ELECTRON_RUN_AS_NODE=1 "${process.execPath}" test.js`;
+    const dryRes = await runPrFixWorkflow({ cwd: fixWs, verifyCmd: testCmd, dryRun: true });
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryRes.triage.hasFailures, true);
+    assert.match(dryRes.prompt, /AssertionError|test\.js/);
+
+    let turn = 0;
+    const liveFix = await runPrFixWorkflow({
+      cwd: fixWs,
+      verifyCmd: testCmd,
+      provider: 'openai',
+      baseUrl: 'http://mock.prfix/v1',
+      model: 'gpt-5',
+      fetchImpl: async () => {
+        turn++;
+        if (turn === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [{
+                    id: 'pf1',
+                    type: 'function',
+                    function: {
+                      name: 'apply_patch',
+                      arguments: JSON.stringify({
+                        patch: '*** Begin Patch\n*** Update File: calc.js\n@@\n-exports.add = (a, b) => a - b;\n+exports.add = (a, b) => a + b;\n*** End Patch'
+                      })
+                    }
+                  }]
+                }
+              }]
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { role: 'assistant', content: '已修复 calc.js 的加法运算并通过复验。' } }]
+          })
+        };
+      }
+    });
+    assert.equal(liveFix.ok, true);
+    assert.equal(liveFix.verifiedAfterFix, true);
+    assert.match(fs.readFileSync(path.join(fixWs, 'calc.js'), 'utf-8'), /a \+ b/);
+    console.log('PASS 80. PR/CI failure auto-triage and self-heal loop (`petpilot pr-fix`) parses multi-lang logs, patches root cause, and re-verifies green');
   }
 }
 

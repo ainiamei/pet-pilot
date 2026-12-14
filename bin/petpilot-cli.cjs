@@ -45,6 +45,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/costAndFailover.ts'),
     path.join(repoRoot, 'src/main/agent/evalHarness.ts'),
     path.join(repoRoot, 'src/main/agent/codexConfigToml.ts'),
+    path.join(repoRoot, 'src/main/agent/prCiTriage.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -67,6 +68,7 @@ function loadBundledModules() {
           "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
           "export { runEvalSuite, loadEvalSuiteFromFile, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';",
           "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
+          "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
           "export { getWorkspaceGitChanges } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
@@ -152,6 +154,7 @@ async function main() {
         '  petpilot serve   [--stdio | --port <n>] [--token <secret>]           Start Codex-style JSON-RPC 2.0 App-Server',
         '  petpilot mcp-serve [--cwd <dir>] [--read-only] [--allow-tools a,b]   Expose PetPilot tools as a standard MCP stdio server',
         '  petpilot eval    [--suite <file>] [--offline-smoke] [--report <md>]  Run standardized Agent benchmark & cost/latency scorecard',
+        '  petpilot pr-fix  [--pr <n>] [--log <file>] [--cmd "<c>"] [--dry-run] Auto-triage CI/test failures, patch root cause, and re-verify',
         '',
         'Agent Options:',
         '  --sandbox read-only|workspace-write|danger-full-access   Kernel Seatbelt sandbox tier (default: workspace-write)',
@@ -719,6 +722,66 @@ async function main() {
     }
     printOut(asJson ? report : md, asJson);
     process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'pr-fix') {
+    const dryRun = Boolean(flags['dry-run']);
+    const tomlCfg = core.loadLayeredCodexConfig(cwd, {
+      profileName: typeof flags.profile === 'string' ? flags.profile : undefined
+    });
+    const loadedProfile = typeof flags.profile === 'string' ? core.resolveCliModelProfile(flags.profile) : null;
+    const provider = core.detectHeadlessProvider(
+      String(flags['base-url'] || loadedProfile?.baseUrl || tomlCfg.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || ''),
+      String(flags.model || loadedProfile?.mainModel || tomlCfg.model || process.env.PETPILOT_MODEL || ''),
+      typeof flags.provider === 'string' ? flags.provider : (loadedProfile?.provider || tomlCfg.modelProvider)
+    );
+    const defaultBase =
+      provider === 'anthropic'
+        ? 'https://api.anthropic.com'
+        : provider === 'gemini'
+          ? 'https://generativelanguage.googleapis.com'
+          : provider === 'ollama'
+            ? 'http://127.0.0.1:11434/v1'
+            : '';
+    const baseUrl = String(
+      flags['base-url'] || loadedProfile?.baseUrl || tomlCfg.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || defaultBase
+    ).replace(/\/+$/, '');
+    const apiKey = String(
+      flags['api-key'] ||
+      loadedProfile?.apiKey ||
+      (tomlCfg.apiKeyEnv ? process.env[tomlCfg.apiKeyEnv] : '') ||
+      process.env.PETPILOT_API_KEY ||
+      (provider === 'anthropic' ? process.env.ANTHROPIC_API_KEY : '') ||
+      (provider === 'gemini' ? process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY : '') ||
+      process.env.OPENAI_API_KEY ||
+      ''
+    );
+    const model = String(flags.model || loadedProfile?.mainModel || tomlCfg.model || process.env.PETPILOT_MODEL || 'qwen-plus');
+
+    if (!dryRun && !baseUrl) {
+      printOut({ ok: false, error: '自动修复需要配置 --base-url / --profile / config.toml，或加 --dry-run 仅输出 CI 诊断报告。' }, asJson);
+      process.exitCode = 2;
+      return;
+    }
+
+    const res = await core.runPrFixWorkflow({
+      cwd,
+      prNumber: typeof flags.pr === 'string' ? flags.pr : undefined,
+      logFile: typeof flags.log === 'string' ? flags.log : undefined,
+      verifyCmd: typeof flags.cmd === 'string' ? flags.cmd : undefined,
+      baseRef: typeof flags['merge-base'] === 'string' ? flags['merge-base'] : undefined,
+      dryRun,
+      provider,
+      baseUrl,
+      apiKey,
+      model
+    });
+    printOut(
+      asJson ? res : `${res.triage.summary}\n${res.finalOutput || (dryRun ? res.prompt : res.error || '')}`,
+      asJson
+    );
+    process.exitCode = res.ok ? 0 : 1;
     return;
   }
 
