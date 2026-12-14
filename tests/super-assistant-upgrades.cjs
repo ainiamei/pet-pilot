@@ -100,6 +100,7 @@ buildSync({
       "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
       "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
       "export { expandInstructionImports, loadClaudePermissionRules, evaluateClaudePermission, discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
+      "export { computeProjectMemorySlug, getProjectMemoryDir, saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex, buildProjectAutoMemoryPromptBlock } from './src/main/agent/projectAutoMemory';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -341,6 +342,14 @@ const {
   evaluateClaudePermission,
   discoverClaudeSlashCommands,
   expandClaudeSlashCommand,
+  computeProjectMemorySlug,
+  getProjectMemoryDir,
+  saveProjectMemoryNote,
+  listProjectMemoryNotes,
+  readProjectMemoryNote,
+  deleteProjectMemoryNote,
+  readProjectMemoryIndex,
+  buildProjectAutoMemoryPromptBlock,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5012,6 +5021,89 @@ if (mode === 'session') {
     assert.equal(blockedRun.ok, false);
     assert.match(blockedRun.error || '', /UserPromptSubmit/);
     console.log('PASS 87. Full 8-event lifecycle hooks support Claude Code settings.json schema, Bash alias matchers, and UserPromptSubmit gating');
+  }
+
+  // 88. Claude Code Round 8 P1-3: Project-Scoped Persistent Auto-Memory (MEMORY.md Index + Topic Notes + CLI)
+  {
+    const memHome = path.join(scratch, 'cc-mem-home');
+    const projA = path.join(scratch, 'cc-mem-proj-a');
+    const projB = path.join(scratch, 'cc-mem-proj-b');
+    fs.mkdirSync(projA, { recursive: true });
+    fs.mkdirSync(projB, { recursive: true });
+
+    assert.notEqual(computeProjectMemorySlug(projA), computeProjectMemorySlug(projB));
+
+    const saved = saveProjectMemoryNote(
+      projA,
+      {
+        topic: 'auth-debugging',
+        title: 'JWT Clock Skew Pitfall',
+        category: 'debugging',
+        content: 'Always pass clockTolerance: 5 when verifying staging JWT tokens.'
+      },
+      { userHome: memHome }
+    );
+    assert.ok(fs.existsSync(saved.filePath));
+    const idxFile = path.join(getProjectMemoryDir(projA, { userHome: memHome }), 'MEMORY.md');
+    assert.ok(fs.existsSync(idxFile));
+
+    // Project isolation: projB must not see projA memories
+    assert.equal(listProjectMemoryNotes(projA, { userHome: memHome }).length, 1);
+    assert.equal(listProjectMemoryNotes(projB, { userHome: memHome }).length, 0);
+
+    const readBack = readProjectMemoryNote(projA, 'auth-debugging', { userHome: memHome });
+    assert.ok(readBack);
+    assert.match(readBack.content, /clockTolerance: 5/);
+
+    // Automatic prompt injection via buildCodexProjectPromptBlock
+    const promptBlock = buildCodexProjectPromptBlock(projA, projA, { homeDir: memHome });
+    assert.match(promptBlock, /MEMORY\.md/);
+    assert.match(promptBlock, /JWT Clock Skew Pitfall/);
+
+    // Bounded 200-line / maxChars truncation check
+    const bigLines = Array.from({ length: 240 }, (_, i) => `- item ${i + 1}`).join('\n');
+    fs.writeFileSync(idxFile, bigLines, 'utf-8');
+    const bounded = readProjectMemoryIndex(projA, { userHome: memHome, maxLines: 200, maxChars: 4000 });
+    assert.equal(bounded.truncated, true);
+    assert.ok(bounded.indexText.split('\n').length <= 200);
+
+    // Delete & index refresh
+    assert.equal(deleteProjectMemoryNote(projA, 'auth-debugging', { userHome: memHome }), true);
+    assert.equal(listProjectMemoryNotes(projA, { userHome: memHome }).length, 0);
+
+    // CLI `petpilot memory add/list/show/rm` round-trip
+    const { execFileSync } = require('node:child_process');
+    const cliPath = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const cliEnv = { ...process.env, HOME: memHome, ELECTRON_RUN_AS_NODE: '1' };
+    execFileSync(
+      process.execPath,
+      [cliPath, 'memory', 'add', 'build-tip', 'Use pnpm', 'Always run pnpm build before release', '--cwd', projA, '--category', 'workflow'],
+      { env: cliEnv, encoding: 'utf-8' }
+    );
+    const listOut = execFileSync(
+      process.execPath,
+      [cliPath, 'memory', 'list', '--cwd', projA, '--json'],
+      { env: cliEnv, encoding: 'utf-8' }
+    );
+    const parsedList = JSON.parse(listOut);
+    assert.equal(parsedList.ok, true);
+    assert.equal(parsedList.notes.length, 1);
+    assert.equal(parsedList.notes[0].topic, 'build-tip');
+
+    const showOut = execFileSync(
+      process.execPath,
+      [cliPath, 'memory', 'show', 'build-tip', '--cwd', projA],
+      { env: cliEnv, encoding: 'utf-8' }
+    );
+    assert.match(showOut, /Always run pnpm build/);
+
+    execFileSync(
+      process.execPath,
+      [cliPath, 'memory', 'rm', 'build-tip', '--cwd', projA],
+      { env: cliEnv, encoding: 'utf-8' }
+    );
+    assert.equal(listProjectMemoryNotes(projA, { userHome: memHome }).length, 0);
+    console.log('PASS 88. Project-scoped persistent auto-memory isolates per repo, bounds MEMORY.md index, injects into prompts, and works via CLI');
   }
 }
 

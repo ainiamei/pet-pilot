@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { buildCustomAgentsIndexPrompt } from './customAgentsLoader';
 import { expandInstructionImports } from './claudeCompatLoader';
+import { buildProjectAutoMemoryPromptBlock } from './projectAutoMemory';
 
 export interface DiscoveredInstructionFile {
   path: string;
@@ -279,9 +280,10 @@ export function buildWorkspaceRepoMap(
  */
 export function buildCodexProjectPromptBlock(
   workspaceDir: string,
-  currentCwd?: string
+  currentCwd?: string,
+  opts?: { homeDir?: string }
 ): string {
-  const instructions = discoverProjectInstructions(workspaceDir, currentCwd);
+  const instructions = discoverProjectInstructions(workspaceDir, currentCwd, { homeDir: opts?.homeDir });
   const map = buildWorkspaceRepoMap(workspaceDir, currentCwd);
 
   const parts: string[] = [];
@@ -311,6 +313,11 @@ export function buildCodexProjectPromptBlock(
   const customAgentsBlock = buildCustomAgentsIndexPrompt(workspaceDir);
   if (customAgentsBlock) {
     parts.push(customAgentsBlock);
+  }
+
+  const autoMemoryBlock = buildProjectAutoMemoryPromptBlock(workspaceDir, { userHome: opts?.homeDir });
+  if (autoMemoryBlock) {
+    parts.push(autoMemoryBlock);
   }
 
   return parts.join('\n\n');

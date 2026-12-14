@@ -6,6 +6,14 @@ import { loadLayeredCodexConfig } from '../agent/codexConfigToml';
 import { listWorkspaceMentionFiles } from '../agent/contextMentions';
 import { discoverCustomAgents } from '../agent/customAgentsLoader';
 import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from '../agent/execPolicy';
+import {
+  deleteProjectMemoryNote,
+  listProjectMemoryNotes,
+  readProjectMemoryIndex,
+  readProjectMemoryNote,
+  saveProjectMemoryNote,
+  type ProjectMemoryCategory
+} from '../agent/projectAutoMemory';
 import { scaffoldCodexProject } from '../agent/projectScaffoldInit';
 import {
   getFileGitDiff,
@@ -116,6 +124,49 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
 
   ipcMain.handle('pilot:codex-project-init', (_e, data?: { force?: boolean }) => {
     return scaffoldCodexProject(store.getSettings().workspaceDir, { force: Boolean(data?.force) });
+  });
+
+  ipcMain.handle('pilot:project-memory-list', () => {
+    const ws = store.getSettings().workspaceDir;
+    return {
+      notes: listProjectMemoryNotes(ws),
+      index: readProjectMemoryIndex(ws)
+    };
+  });
+
+  ipcMain.handle('pilot:project-memory-read', (_e, data: { topic: string; scope?: 'user' | 'repo' }) => {
+    return readProjectMemoryNote(store.getSettings().workspaceDir, data.topic, { scope: data.scope });
+  });
+
+  ipcMain.handle(
+    'pilot:project-memory-save',
+    (
+      _e,
+      data: {
+        topic: string;
+        title: string;
+        summary?: string;
+        content: string;
+        category?: ProjectMemoryCategory;
+        scope?: 'user' | 'repo';
+      }
+    ) => {
+      return saveProjectMemoryNote(
+        store.getSettings().workspaceDir,
+        {
+          topic: data.topic,
+          title: data.title,
+          summary: data.summary,
+          content: data.content,
+          category: data.category
+        },
+        { scope: data.scope }
+      );
+    }
+  );
+
+  ipcMain.handle('pilot:project-memory-delete', (_e, data: { topic: string; scope?: 'user' | 'repo' }) => {
+    return { ok: deleteProjectMemoryNote(store.getSettings().workspaceDir, data.topic, { scope: data.scope }) };
   });
 
   ipcMain.handle('pilot:skills-open-dir', async (_e, targetDir?: string) => {

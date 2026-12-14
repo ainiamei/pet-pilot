@@ -51,6 +51,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/cliFormatter.ts'),
     path.join(repoRoot, 'src/main/agent/customAgentsLoader.ts'),
     path.join(repoRoot, 'src/main/agent/claudeCompatLoader.ts'),
+    path.join(repoRoot, 'src/main/agent/projectAutoMemory.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -78,6 +79,7 @@ function loadBundledModules() {
           "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
           "export { discoverCustomAgents } from './src/main/agent/customAgentsLoader';",
           "export { discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
+          "export { saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex } from './src/main/agent/projectAutoMemory';",
           "export { getWorkspaceGitChanges, getFileGitDiff } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
@@ -98,7 +100,7 @@ function loadBundledModules() {
 }
 
 const BOOLEAN_FLAGS = new Set([
-  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only', 'offline-smoke', 'force'
+  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only', 'offline-smoke', 'force', 'repo'
 ]);
 
 function parseCliArgs(argv) {
@@ -597,6 +599,16 @@ async function main() {
         process.stdout.write(`${res.summary}\n`);
         continue;
       }
+      if (line === '/memory' || line.startsWith('/memory ')) {
+        const idx = core.readProjectMemoryIndex(effectiveCwd);
+        const notes = core.listProjectMemoryNotes(effectiveCwd);
+        process.stdout.write(
+          notes.length
+            ? `🧠 项目记忆（${notes.length} 条 · ${idx.memoryDir}）：\n${notes.map((n) => `  - [${n.scope}] ${n.topic}: ${n.title} (${n.category}) — ${n.summary}`).join('\n')}\n`
+            : `🧠 暂无项目记忆（可用 petpilot memory add <topic> "<title>" "<content>" 写入，目录：${idx.memoryDir}）。\n`
+        );
+        continue;
+      }
       if (line === '/export' || line.startsWith('/export ')) {
         const parts = line.split(/\s+/).slice(1);
         const fmt = ['md', 'json', 'jsonl'].includes(parts[0]) ? parts[0] : 'md';
@@ -885,6 +897,77 @@ async function main() {
       asJson
     );
     process.exitCode = res.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'memory') {
+    const sub = positional[0] || 'list';
+    const scope = flags.repo ? 'repo' : undefined;
+    if (sub === 'list') {
+      const notes = core.listProjectMemoryNotes(cwd);
+      const index = core.readProjectMemoryIndex(cwd);
+      printOut(
+        asJson
+          ? { ok: true, notes, index }
+          : notes.length
+            ? `🧠 项目自动记忆（${notes.length} 条 · ${index.memoryDir}）\n${notes.map((n) => `  - [${n.scope}] ${n.topic} (${n.category}): ${n.title} — ${n.summary}`).join('\n')}`
+            : `🧠 当前项目暂无持久化记忆（目录：${index.memoryDir}）`,
+        asJson
+      );
+      return;
+    }
+    if (sub === 'show') {
+      const topic = positional[1];
+      if (!topic) {
+        printOut({ ok: false, error: '用法：petpilot memory show <topic>' }, asJson);
+        process.exitCode = 2;
+        return;
+      }
+      const note = core.readProjectMemoryNote(cwd, topic, { scope });
+      if (!note) {
+        printOut({ ok: false, error: `未找到记忆专题：${topic}` }, asJson);
+        process.exitCode = 1;
+        return;
+      }
+      printOut(asJson ? { ok: true, note } : `# ${note.title} (${note.topic} · ${note.category})\n\n${note.content}`, asJson);
+      return;
+    }
+    if (sub === 'add' || sub === 'save') {
+      const topic = positional[1];
+      const title = positional[2];
+      const content = positional.slice(3).join(' ') || title || '';
+      if (!topic || !title) {
+        printOut({ ok: false, error: '用法：petpilot memory add <topic> "<title>" "<content>" [--category architecture|debugging|preferences|workflow|decision|general] [--repo]' }, asJson);
+        process.exitCode = 2;
+        return;
+      }
+      const saved = core.saveProjectMemoryNote(
+        cwd,
+        {
+          topic,
+          title,
+          content,
+          category: typeof flags.category === 'string' ? flags.category : 'general'
+        },
+        { scope: flags.repo ? 'repo' : 'user' }
+      );
+      printOut(asJson ? { ok: true, note: saved } : `✅ 已保存项目记忆：${saved.topic} -> ${saved.filePath}`, asJson);
+      return;
+    }
+    if (sub === 'rm' || sub === 'delete') {
+      const topic = positional[1];
+      if (!topic) {
+        printOut({ ok: false, error: '用法：petpilot memory rm <topic>' }, asJson);
+        process.exitCode = 2;
+        return;
+      }
+      const deleted = core.deleteProjectMemoryNote(cwd, topic, { scope });
+      printOut(asJson ? { ok: deleted, topic } : deleted ? `🗑️ 已删除项目记忆：${topic}` : `未找到记忆专题：${topic}`, asJson);
+      process.exitCode = deleted ? 0 : 1;
+      return;
+    }
+    printOut({ ok: false, error: `未知 memory 子命令：${sub}（支持 list | show | add | rm）` }, asJson);
+    process.exitCode = 2;
     return;
   }
 
