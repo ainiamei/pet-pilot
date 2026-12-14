@@ -114,4 +114,12 @@ export function registerPluginsIpc(deps: PluginsIpcDeps): void {
     pluginManager.openPluginsFolder();
     return true;
   });
+
+  ipcMain.handle('pilot:mcp-read-resource', async (_e, data: { uri?: string; server?: string }) => {
+    return pluginManager.readMcpResource(data?.uri || '', data?.server);
+  });
+
+  ipcMain.handle('pilot:mcp-get-prompt', async (_e, data: { name?: string; arguments?: Record<string, string>; server?: string }) => {
+    return pluginManager.getMcpPrompt(data?.name || '', data?.arguments, data?.server);
+  });
 }

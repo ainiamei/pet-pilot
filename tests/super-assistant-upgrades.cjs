@@ -86,7 +86,8 @@ buildSync({
       "export { registerCodexIpc } from './src/main/ipc/codexIpc';",
       "export { lookupModelPricing, estimateUsageCost, enrichUsageWithCost, evaluateSessionBudget, isFailoverWorthyError, buildFailoverCandidates, executeWithProfileFailover } from './src/main/agent/costAndFailover';",
       "export { buildGeminiGenerateRequest, extractGeminiResponsePayload, streamGeminiChat, sanitizeSchemaForGemini } from './src/main/agent/geminiAdapter';",
-      "export { listWorkspaceMentionFiles, parseContextMentions, expandPromptContextMentions } from './src/main/agent/contextMentions';"
+      "export { listWorkspaceMentionFiles, parseContextMentions, expandPromptContextMentions } from './src/main/agent/contextMentions';",
+      "export { searchDynamicToolSpecs, selectActiveDynamicToolSpecs, formatMcpResourceReadResult, formatMcpPromptGetResult } from './src/main/plugins/mcpCapabilities';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -290,7 +291,11 @@ const {
   sanitizeSchemaForGemini,
   listWorkspaceMentionFiles,
   parseContextMentions,
-  expandPromptContextMentions
+  expandPromptContextMentions,
+  searchDynamicToolSpecs,
+  selectActiveDynamicToolSpecs,
+  formatMcpResourceReadResult,
+  formatMcpPromptGetResult
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -4040,6 +4045,51 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.match(expanded.contextBlock, /AUDIT_RULE_999/);
     assert.ok(!expanded.contextBlock.includes('root:x:0'), 'Path traversal outside workspace must be blocked');
     console.log('PASS 71. Inline @file/@diff/@skill context mentions resolve safely with path confinement and email exclusion');
+  }
+
+  // 72. Round 5 P1-4: Full-Stack MCP Capabilities (Resources + Prompts + Lazy Tool Indexing)
+  {
+    const manyTools = Array.from({ length: 24 }, (_, idx) => ({
+      type: 'function',
+      function: {
+        name: idx === 19 ? 'mcp__jira__search_issues' : `mcp__suite__tool_${idx}`,
+        description: idx === 19 ? 'Search Jira issues and sprint tickets' : `Generic utility tool #${idx}`,
+        parameters: { type: 'object', properties: { q: { type: 'string' } } }
+      }
+    }));
+
+    const lazy = selectActiveDynamicToolSpecs(manyTools, {
+      promptHint: '帮我查一下 Jira issues 里的线上 bug',
+      maxInlineTools: 10,
+      hasResources: true,
+      hasPrompts: true
+    });
+    assert.ok(lazy.lazyIndexedCount >= 14 && lazy.lazyIndexedCount < manyTools.length, 'Non-matching tools should be lazy-indexed');
+    assert.ok(lazy.specs.some((s) => s.function.name === 'mcp__jira__search_issues'), 'Relevant tool must be ranked into inline set');
+    assert.ok(lazy.specs.some((s) => s.function.name === 'mcp__meta__search_tools'));
+    assert.ok(lazy.specs.some((s) => s.function.name === 'mcp__meta__call_tool'));
+    assert.ok(lazy.specs.some((s) => s.function.name === 'mcp__meta__read_resource'));
+    assert.ok(lazy.specs.some((s) => s.function.name === 'mcp__meta__get_prompt'));
+
+    const searchHits = searchDynamicToolSpecs(manyTools, 'jira sprint tickets', 5);
+    assert.equal(searchHits[0].exposedName, 'mcp__jira__search_issues');
+
+    const resFormatted = formatMcpResourceReadResult({
+      contents: [
+        { uri: 'db://prod/schema', text: 'CREATE TABLE orders (id INT);' },
+        { uri: 'file://logo.png', blob: 'AAAA', mimeType: 'image/png' }
+      ]
+    });
+    assert.match(resFormatted, /CREATE TABLE orders/);
+    assert.match(resFormatted, /image\/png/);
+
+    const promptFormatted = formatMcpPromptGetResult({
+      description: 'Code review template',
+      messages: [{ role: 'user', content: { type: 'text', text: 'Review all SQL queries' } }]
+    });
+    assert.match(promptFormatted, /Code review template/);
+    assert.match(promptFormatted, /Review all SQL queries/);
+    console.log('PASS 72. Full-stack MCP Resources, Prompts, and lazy dynamic tool indexing work end-to-end');
   }
 }
 

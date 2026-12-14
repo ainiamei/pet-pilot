@@ -269,6 +269,10 @@ const pilotAPI = {
   deleteLifecycleHook: (id: string, scope?: 'project' | 'user') =>
     ipcRenderer.invoke('pilot:hooks-delete', { id, scope }),
   discoverAgentSkills: () => ipcRenderer.invoke('pilot:skills-discover'),
+  mcpReadResource: (data: { uri?: string; server?: string }): Promise<string> =>
+    ipcRenderer.invoke('pilot:mcp-read-resource', data),
+  mcpGetPrompt: (data: { name?: string; arguments?: Record<string, string>; server?: string }): Promise<string> =>
+    ipcRenderer.invoke('pilot:mcp-get-prompt', data),
   listMentionFiles: (data?: { query?: string; cwd?: string }): Promise<string[]> =>
     ipcRenderer.invoke('pilot:mention-files', data),
   openAgentSkillsDir: (dir?: string) => ipcRenderer.invoke('pilot:skills-open-dir', dir),

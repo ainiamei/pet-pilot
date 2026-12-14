@@ -19,6 +19,14 @@ import {
   type GenerateApiPluginInput,
   type GeneratedApiPluginResult
 } from './apiToolGenerator';
+import {
+  formatMcpPromptGetResult,
+  formatMcpResourceReadResult,
+  searchDynamicToolSpecs,
+  selectActiveDynamicToolSpecs,
+  type McpPromptEntry,
+  type McpResourceEntry
+} from './mcpCapabilities';
 
 interface ActiveMCPConnection {
   config: MCPServerConfig;
@@ -33,6 +41,8 @@ interface ActiveMCPConnection {
     description: string;
     inputSchema: Record<string, unknown>;
   }>;
+  resources: Array<{ uri: string; name: string; description?: string; mimeType?: string }>;
+  prompts: Array<{ name: string; description?: string; arguments?: Array<{ name: string; description?: string; required?: boolean }> }>;
 }
 
 export interface FeaturedMcpTemplate {
@@ -381,7 +391,9 @@ export class PluginManager {
             client: null,
             transport: null,
             status: 'disabled',
-            tools: []
+            tools: [],
+            resources: [],
+            prompts: []
           });
           return;
         }
@@ -404,7 +416,9 @@ export class PluginManager {
           client: null,
           transport: null,
           status: 'connecting',
-          tools: []
+          tools: [],
+          resources: [],
+          prompts: []
         };
         this.mcpConnections.set(cfg.id, pendingConn);
         this.onStateChanged?.();
@@ -457,10 +471,43 @@ export class PluginManager {
             }
           }));
 
+          let mappedResources: ActiveMCPConnection['resources'] = [];
+          try {
+            const resListed = await client.listResources();
+            mappedResources = (resListed?.resources || []).map((r: any) => ({
+              uri: String(r.uri || ''),
+              name: String(r.name || r.uri || ''),
+              description: typeof r.description === 'string' ? r.description : undefined,
+              mimeType: typeof r.mimeType === 'string' ? r.mimeType : undefined
+            })).filter((r: any) => r.uri);
+          } catch {
+            mappedResources = [];
+          }
+
+          let mappedPrompts: ActiveMCPConnection['prompts'] = [];
+          try {
+            const promptListed = await client.listPrompts();
+            mappedPrompts = (promptListed?.prompts || []).map((p: any) => ({
+              name: String(p.name || ''),
+              description: typeof p.description === 'string' ? p.description : undefined,
+              arguments: Array.isArray(p.arguments)
+                ? p.arguments.map((a: any) => ({
+                    name: String(a.name || ''),
+                    description: typeof a.description === 'string' ? a.description : undefined,
+                    required: Boolean(a.required)
+                  }))
+                : undefined
+            })).filter((p: any) => p.name);
+          } catch {
+            mappedPrompts = [];
+          }
+
           pendingConn.client = client;
           pendingConn.transport = transport;
           pendingConn.status = 'connected';
           pendingConn.tools = mappedTools;
+          pendingConn.resources = mappedResources;
+          pendingConn.prompts = mappedPrompts;
         } catch (err: any) {
           pendingConn.status = 'error';
           pendingConn.error = err?.message || String(err);
@@ -489,12 +536,74 @@ export class PluginManager {
       enabled: c.config.enabled,
       status: c.status,
       error: c.error,
-      tools: c.tools.map((t) => ({ name: t.rawName, description: t.description }))
+      tools: c.tools.map((t) => ({ name: t.rawName, description: t.description })),
+      resources: c.resources,
+      prompts: c.prompts
     }));
   }
 
-  // Returns ALL dynamic LLMToolSpec definitions (Connected MCP tools + Enabled Local Script Plugin tools!)
-  getDynamicToolSpecs(): LLMToolSpec[] {
+  listAllMcpResources(): McpResourceEntry[] {
+    const out: McpResourceEntry[] = [];
+    for (const conn of this.mcpConnections.values()) {
+      if (conn.status !== 'connected') continue;
+      for (const r of conn.resources) {
+        out.push({ serverId: conn.config.id, serverName: conn.config.name, ...r });
+      }
+    }
+    return out;
+  }
+
+  listAllMcpPrompts(): McpPromptEntry[] {
+    const out: McpPromptEntry[] = [];
+    for (const conn of this.mcpConnections.values()) {
+      if (conn.status !== 'connected') continue;
+      for (const p of conn.prompts) {
+        out.push({ serverId: conn.config.id, serverName: conn.config.name, ...p });
+      }
+    }
+    return out;
+  }
+
+  async readMcpResource(uri: string, serverFilter?: string): Promise<string> {
+    const targetUri = uri.trim();
+    if (!targetUri) {
+      const all = this.listAllMcpResources();
+      if (!all.length) return '当前已连接的 MCP Server 未提供可读取的 Resources。';
+      return `📚 可用 MCP Resources（共 ${all.length} 项）：\n${all
+        .map((r) => `- [${r.serverName}] ${r.uri} · ${r.name}${r.description ? ` — ${r.description}` : ''}`)
+        .join('\n')}`;
+    }
+    for (const conn of this.mcpConnections.values()) {
+      if (conn.status !== 'connected' || !conn.client) continue;
+      if (serverFilter && conn.config.id !== serverFilter && conn.config.name.toLowerCase() !== serverFilter.toLowerCase()) continue;
+      const matchesUri = conn.resources.some((r) => r.uri === targetUri) || Boolean(serverFilter);
+      if (!matchesUri) continue;
+      const res = await conn.client.readResource({ uri: targetUri });
+      return formatMcpResourceReadResult(res);
+    }
+    return `未找到匹配 URI「${targetUri}」的已连接 MCP Resource。`;
+  }
+
+  async getMcpPrompt(name: string, promptArgs?: Record<string, string>, serverFilter?: string): Promise<string> {
+    const targetName = name.trim();
+    if (!targetName) {
+      const all = this.listAllMcpPrompts();
+      if (!all.length) return '当前已连接的 MCP Server 未提供 Prompts 模板。';
+      return `✨ 可用 MCP Prompts（共 ${all.length} 项）：\n${all
+        .map((p) => `- [${p.serverName}] ${p.name}${p.description ? ` — ${p.description}` : ''}`)
+        .join('\n')}`;
+    }
+    for (const conn of this.mcpConnections.values()) {
+      if (conn.status !== 'connected' || !conn.client) continue;
+      if (serverFilter && conn.config.id !== serverFilter && conn.config.name.toLowerCase() !== serverFilter.toLowerCase()) continue;
+      if (!conn.prompts.some((p) => p.name === targetName)) continue;
+      const res = await conn.client.getPrompt({ name: targetName, arguments: promptArgs });
+      return formatMcpPromptGetResult(res);
+    }
+    return `未找到匹配名称「${targetName}」的已连接 MCP Prompt。`;
+  }
+
+  private collectAllRawDynamicToolSpecs(): LLMToolSpec[] {
     const specs: LLMToolSpec[] = [];
 
     // 1. MCP Server tools
@@ -536,6 +645,18 @@ export class PluginManager {
     return specs;
   }
 
+  // Returns dynamic LLMToolSpec definitions with automatic lazy-indexing overflow protection + MCP Resources/Prompts meta-tools
+  getDynamicToolSpecs(promptHint?: string, maxInlineTools = 16): LLMToolSpec[] {
+    const raw = this.collectAllRawDynamicToolSpecs();
+    const { specs } = selectActiveDynamicToolSpecs(raw, {
+      promptHint,
+      maxInlineTools,
+      hasResources: this.listAllMcpResources().length > 0,
+      hasPrompts: this.listAllMcpPrompts().length > 0
+    });
+    return specs;
+  }
+
   isDynamicPluginTool(toolName: string): boolean {
     return toolName.startsWith('mcp__') || toolName.startsWith('plugin__');
   }
@@ -564,6 +685,49 @@ export class PluginManager {
     args: Record<string, unknown>,
     workspaceDir: string
   ): Promise<string> {
+    // 0. Route MCP Meta-Tools (Resources, Prompts, On-Demand Tool Search/Call)
+    if (exposedToolName === 'mcp__meta__read_resource') {
+      return await this.readMcpResource(
+        String(args.uri || ''),
+        typeof args.server === 'string' ? args.server : undefined
+      );
+    }
+    if (exposedToolName === 'mcp__meta__get_prompt') {
+      const pArgs =
+        args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments)
+          ? Object.fromEntries(Object.entries(args.arguments as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')]))
+          : undefined;
+      return await this.getMcpPrompt(
+        String(args.name || ''),
+        pArgs,
+        typeof args.server === 'string' ? args.server : undefined
+      );
+    }
+    if (exposedToolName === 'mcp__meta__search_tools') {
+      const matches = searchDynamicToolSpecs(
+        this.collectAllRawDynamicToolSpecs(),
+        String(args.query || ''),
+        typeof args.limit === 'number' ? args.limit : 8
+      );
+      if (!matches.length) return '未检索到匹配的 MCP 或插件工具。';
+      return JSON.stringify(
+        matches.map((m) => ({ exposedName: m.exposedName, description: m.description, parameters: m.parameters })),
+        null,
+        2
+      );
+    }
+    if (exposedToolName === 'mcp__meta__call_tool') {
+      const target = String(args.exposedName || '');
+      if (!target || target.startsWith('mcp__meta__')) {
+        return '无效的目标工具名，请提供通过 mcp__meta__search_tools 检索到的工具名。';
+      }
+      const targetArgs =
+        args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments)
+          ? (args.arguments as Record<string, unknown>)
+          : {};
+      return await this.executeDynamicTool(target, targetArgs, workspaceDir);
+    }
+
     // 1. Route MCP tool call
     if (exposedToolName.startsWith('mcp__')) {
       for (const conn of this.mcpConnections.values()) {

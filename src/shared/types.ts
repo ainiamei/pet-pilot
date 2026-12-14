@@ -605,6 +605,8 @@ export interface MCPServerRuntimeStatus {
   status: 'connected' | 'connecting' | 'error' | 'disabled';
   error?: string;
   tools: Array<{ name: string; description: string }>;
+  resources?: Array<{ uri: string; name: string; description?: string; mimeType?: string }>;
+  prompts?: Array<{ name: string; description?: string; arguments?: Array<{ name: string; description?: string; required?: boolean }> }>;
 }
 
 export interface LocalPluginToolManifest {
