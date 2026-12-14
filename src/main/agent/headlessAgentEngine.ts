@@ -2,9 +2,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { SandboxMode } from '../../shared/types';
 import { StatefulWorkspaceTools } from '../drivers/statefulShell';
+import { buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './agentSkillsLoader';
 import { queryCodeSymbols } from './codeSymbols';
 import { getCodeDiagnostics } from './codeDiagnostics';
+import { applyMicroCompactionToMessages, runPostEditAutoDiagnostics } from './editDiagnosticsAndCompaction';
 import { evaluateExecPolicy } from './execPolicy';
+import { runLifecycleHooks } from './lifecycleHooks';
+import { isSafeParallelReadOnlyTool, runToolBatchesInOrder } from './parallelToolBatch';
 import { formatSteeringInjection, type TurnSteeringQueue } from './planAndSteering';
 import { buildCodexProjectPromptBlock } from './projectContext';
 import { advancedGrepSearch, applyCodexPatch } from './tools/codexPatchEngine';
@@ -124,6 +128,17 @@ const HEADLESS_TOOLS = [
           files: { type: 'array', items: { type: 'string' } }
         },
         required: ['files']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'load_skill',
+      description: 'Load full SKILL.md instructions and scripts/references paths from open-standard skills directories.',
+      parameters: {
+        type: 'object',
+        properties: { name: { type: 'string' } }
       }
     }
   },
@@ -301,6 +316,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
   });
 
   const projectContext = buildCodexProjectPromptBlock(cwd, cwd);
+  const skillsIndex = buildAgentSkillsIndexPrompt(cwd);
   const schemaInstruction = opts.outputSchema
     ? `\n\n【严格结构化输出要求】\n最终答复必须仅输出符合以下 JSON Schema 的合法 JSON（不要附加解释性前后缀）：\n${JSON.stringify(opts.outputSchema)}`
     : '';
@@ -311,6 +327,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
       ? '当前为严格只读沙箱，禁止写入文件或修改工作区。'
       : '修改代码请优先使用 apply_patch，改完后运行 verify_project 复验。',
     projectContext,
+    skillsIndex,
     schemaInstruction
   ]
     .filter(Boolean)
@@ -358,6 +375,11 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
 
+      const compactedMsgs = applyMicroCompactionToMessages(messages, {
+        keepRecentToolCount: 4,
+        minCompactChars: 1400
+      }).messages;
+
       const resp = await doFetch(endpoint, {
         method: 'POST',
         headers,
@@ -365,7 +387,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
         body: JSON.stringify({
           model: opts.model,
           temperature: 0.1,
-          messages,
+          messages: compactedMsgs,
           tools: activeTools,
           tool_choice: 'auto'
         })
@@ -431,136 +453,195 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
 
       messages.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });
 
-      for (const tc of toolCalls) {
-        toolCallsCount++;
-        const name = tc.function?.name || '';
-        let args: Record<string, unknown> = {};
+      const parsedToolCalls = toolCalls.map((tc) => {
+        let parsed: Record<string, unknown> = {};
         try {
-          args = JSON.parse(tc.function?.arguments || '{}') || {};
+          parsed = JSON.parse(tc.function?.arguments || '{}') || {};
         } catch {
-          args = {};
+          parsed = {};
         }
+        return { id: tc.id, name: tc.function?.name || '', args: parsed };
+      });
 
-        emit('tool.call', { id: tc.id, name, args });
+      const batchResults = await runToolBatchesInOrder(
+        parsedToolCalls,
+        (item) => isSafeParallelReadOnlyTool(item.name, item.args),
+        async (item) => {
+          toolCallsCount++;
+          const name = item.name;
+          let args = item.args;
+          emit('tool.call', { id: item.id, name, args });
 
-        let resultText = '';
-        let toolOk = true;
+          let resultText = '';
+          let toolOk = true;
 
-        try {
-          if (name === 'read_file') {
-            const target = path.resolve(currentCwd, String(args.path || ''));
-            const rel = path.relative(cwd, target);
-            if (rel.startsWith('..') || path.isAbsolute(rel)) {
+          try {
+            const preHook = await runLifecycleHooks({
+              event: 'PreToolUse',
+              sessionId: opts.threadId,
+              workspaceDir: cwd,
+              cwd: currentCwd,
+              toolName: name,
+              args
+            });
+            if (preHook.blocked) {
               toolOk = false;
-              resultText = `拒绝越界读取工作区外文件：${target}`;
-            } else {
-              const raw = fs.readFileSync(target, 'utf-8');
-              const lines = raw.split(/\r?\n/);
-              const start = Math.max(1, Number(args.startLine || 1));
-              const end = Math.min(lines.length, Number(args.endLine || Math.min(lines.length, start + 240)));
-              resultText = lines
-                .slice(start - 1, end)
-                .map((l, idx) => `${start + idx}: ${l}`)
-                .join('\n');
+              resultText = `生命周期 Hook (PreToolUse) 拦截：${preHook.blockReason || '策略不允许执行该操作'}`;
+              return { id: item.id, name, toolOk, resultText };
             }
-          } else if (name === 'grep_search') {
-            const g = await advancedGrepSearch({
-              dir: currentCwd,
-              query: String(args.query || ''),
-              isRegex: Boolean(args.isRegex),
-              include: typeof args.include === 'string' ? args.include : undefined,
-              contextLines: typeof args.contextLines === 'number' ? args.contextLines : 0
-            });
-            resultText = g.hits.length ? g.hits.slice(0, 120).join('\n') : '(无匹配结果)';
-          } else if (name === 'code_symbols') {
-            const sym = queryCodeSymbols(cwd, {
-              action: (args.action as 'symbols' | 'definition' | 'references') || 'symbols',
-              file: String(args.file || ''),
-              line: typeof args.line === 'number' ? args.line : undefined,
-              column: typeof args.column === 'number' ? args.column : undefined
-            });
-            resultText = JSON.stringify(sym);
-          } else if (name === 'code_diagnostics') {
-            const files = Array.isArray(args.files) ? args.files.map(String).filter(Boolean) : [];
-            const diag = getCodeDiagnostics(currentCwd, files);
-            toolOk = diag.ok;
-            resultText = diag.summary;
-          } else if (name === 'apply_patch') {
-            if (sandboxMode === 'read-only') {
-              toolOk = false;
-              resultText = '只读沙箱（read-only）禁止执行 apply_patch。';
-            } else {
-              const p = applyCodexPatch(String(args.patch || ''), {
-                workspaceDir: cwd,
-                dryRun: Boolean(args.dryRun)
+            if (preHook.updatedArgs) args = preHook.updatedArgs;
+
+            if (name === 'read_file') {
+              const target = path.resolve(currentCwd, String(args.path || ''));
+              const rel = path.relative(cwd, target);
+              if (rel.startsWith('..') || path.isAbsolute(rel)) {
+                toolOk = false;
+                resultText = `拒绝越界读取工作区外文件：${target}`;
+              } else {
+                const raw = fs.readFileSync(target, 'utf-8');
+                const lines = raw.split(/\r?\n/);
+                const start = Math.max(1, Number(args.startLine || 1));
+                const end = Math.min(lines.length, Number(args.endLine || Math.min(lines.length, start + 240)));
+                resultText = lines
+                  .slice(start - 1, end)
+                  .map((l, idx) => `${start + idx}: ${l}`)
+                  .join('\n');
+              }
+            } else if (name === 'grep_search') {
+              const g = await advancedGrepSearch({
+                dir: currentCwd,
+                query: String(args.query || ''),
+                isRegex: Boolean(args.isRegex),
+                include: typeof args.include === 'string' ? args.include : undefined,
+                contextLines: typeof args.contextLines === 'number' ? args.contextLines : 0
               });
-              toolOk = p.ok;
-              resultText = p.summary;
-              emit('patch.applied', { ok: p.ok, updated: p.updated, added: p.added, deleted: p.deleted });
-            }
-          } else if (name === 'run_shell') {
-            const command = String(args.command || '');
-            const policy = evaluateExecPolicy(command, cwd, { approvalPolicy: 'never' });
-            if (policy.effect === 'deny') {
-              toolOk = false;
-              resultText = `ExecPolicy 拦截危险命令：${policy.reason}`;
-            } else {
-              const runRes = await shell.runCommand(command, currentCwd, cwd, { mode: sandboxMode, allowNetwork });
-              currentCwd = runRes.newCwd;
-              toolOk = runRes.exitCode === 0;
-              resultText = `[cwd: ${runRes.newCwd} | exit: ${runRes.exitCode}]\n${runRes.output}`;
-            }
-          } else if (name === 'verify_project') {
-            if (args.action === 'review_diff') {
-              const rev = inspectGitDiffForReview({ workspaceDir: cwd });
-              toolOk = rev.ok;
-              resultText = rev.report;
-              emit('verify.result', { action: 'review_diff', ok: rev.ok, findings: rev.audit.findings.length });
-            } else if (sandboxMode === 'read-only') {
-              toolOk = false;
-              resultText = '只读沙箱（read-only）仅允许 verify_project(action="review_diff")。';
-            } else {
-              const v = await executeVerifyProject(
-                {
-                  checks: Array.isArray(args.checks) ? (args.checks as any) : undefined,
-                  customCommand: typeof args.customCommand === 'string' ? args.customCommand : undefined
-                },
-                {
+              resultText = g.hits.length ? g.hits.slice(0, 120).join('\n') : '(无匹配结果)';
+            } else if (name === 'code_symbols') {
+              const sym = queryCodeSymbols(cwd, {
+                action: (args.action as 'symbols' | 'definition' | 'references') || 'symbols',
+                file: String(args.file || ''),
+                line: typeof args.line === 'number' ? args.line : undefined,
+                column: typeof args.column === 'number' ? args.column : undefined
+              });
+              resultText = JSON.stringify(sym);
+            } else if (name === 'code_diagnostics') {
+              const files = Array.isArray(args.files) ? args.files.map(String).filter(Boolean) : [];
+              const diag = getCodeDiagnostics(currentCwd, files);
+              toolOk = diag.ok;
+              resultText = diag.summary;
+            } else if (name === 'load_skill') {
+              const sk = loadAgentSkillBody(cwd, String(args.name || ''));
+              toolOk = sk.ok;
+              resultText = sk.text;
+            } else if (name === 'apply_patch') {
+              if (sandboxMode === 'read-only') {
+                toolOk = false;
+                resultText = '只读沙箱（read-only）禁止执行 apply_patch。';
+              } else {
+                const p = applyCodexPatch(String(args.patch || ''), {
                   workspaceDir: cwd,
-                  runCommand: async (command) => {
-                    const r = await shell.runCommand(command, currentCwd, cwd, { mode: sandboxMode, allowNetwork });
-                    return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+                  dryRun: Boolean(args.dryRun)
+                });
+                toolOk = p.ok;
+                const diagSuffix = p.ok && !args.dryRun ? runPostEditAutoDiagnostics(cwd, [...p.updated, ...p.added]) : '';
+                resultText = `${p.summary}${diagSuffix}`;
+                emit('patch.applied', { ok: p.ok, updated: p.updated, added: p.added, deleted: p.deleted });
+              }
+            } else if (name === 'run_shell') {
+              const command = String(args.command || '');
+              const policy = evaluateExecPolicy(command, cwd, { approvalPolicy: 'never' });
+              if (policy.effect === 'deny') {
+                toolOk = false;
+                resultText = `ExecPolicy 拦截危险命令：${policy.reason}`;
+              } else {
+                const runRes = await shell.runCommand(command, currentCwd, cwd, { mode: sandboxMode, allowNetwork });
+                currentCwd = runRes.newCwd;
+                toolOk = runRes.exitCode === 0;
+                resultText = `[cwd: ${runRes.newCwd} | exit: ${runRes.exitCode}]\n${runRes.output}`;
+              }
+            } else if (name === 'verify_project') {
+              if (args.action === 'review_diff') {
+                const rev = inspectGitDiffForReview({
+                  workspaceDir: cwd,
+                  baseRef: typeof args.baseRef === 'string' ? args.baseRef : undefined,
+                  mergeBase: typeof args.mergeBase === 'string' ? args.mergeBase : undefined,
+                  prNumber: typeof args.prNumber === 'number' || typeof args.prNumber === 'string' ? args.prNumber : undefined
+                });
+                toolOk = rev.ok;
+                resultText = rev.report;
+                emit('verify.result', { action: 'review_diff', ok: rev.ok, findings: rev.audit.findings.length });
+              } else if (sandboxMode === 'read-only') {
+                toolOk = false;
+                resultText = '只读沙箱（read-only）仅允许 verify_project(action="review_diff")。';
+              } else {
+                const v = await executeVerifyProject(
+                  {
+                    checks: Array.isArray(args.checks) ? (args.checks as any) : undefined,
+                    customCommand: typeof args.customCommand === 'string' ? args.customCommand : undefined
+                  },
+                  {
+                    workspaceDir: cwd,
+                    runCommand: async (command) => {
+                      const r = await shell.runCommand(command, currentCwd, cwd, { mode: sandboxMode, allowNetwork });
+                      return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+                    }
                   }
-                }
-              );
-              toolOk = v.ok;
-              resultText = v.summary;
-              emit('verify.result', { action: 'verify', ok: v.ok, steps: v.steps.length });
+                );
+                toolOk = v.ok;
+                resultText = v.summary;
+                emit('verify.result', { action: 'verify', ok: v.ok, steps: v.steps.length });
+              }
+            } else if (name === 'git_ops') {
+              const g = executeGitOpsTool(args as any, currentCwd);
+              toolOk = g.ok;
+              resultText = g.text;
+            } else {
+              toolOk = false;
+              resultText = `未知无头工具：${name}`;
             }
-          } else if (name === 'git_ops') {
-            const g = executeGitOpsTool(args as any, currentCwd);
-            toolOk = g.ok;
-            resultText = g.text;
-          } else {
-            toolOk = false;
-            resultText = `未知无头工具：${name}`;
-          }
-        } catch (toolErr: any) {
-          toolOk = false;
-          resultText = `工具执行异常：${toolErr?.message || String(toolErr)}`;
-        }
 
-        emit('tool.result', { id: tc.id, name, ok: toolOk, preview: resultText.slice(0, 240) });
-        messages.push({ role: 'tool', tool_call_id: tc.id, content: resultText.slice(0, 10_000) });
+            const postHook = await runLifecycleHooks({
+              event: 'PostToolUse',
+              sessionId: opts.threadId,
+              workspaceDir: cwd,
+              cwd: currentCwd,
+              toolName: name,
+              args,
+              toolResult: resultText,
+              toolError: !toolOk
+            }).catch(() => undefined);
+            if (postHook?.additionalContext.length) {
+              resultText = `${resultText}\n\n${postHook.additionalContext.join('\n')}`;
+            }
+          } catch (toolErr: any) {
+            toolOk = false;
+            resultText = `工具执行异常：${toolErr?.message || String(toolErr)}`;
+          }
+
+          return { id: item.id, name, toolOk, resultText };
+        }
+      );
+
+      for (const br of batchResults) {
+        emit('tool.result', { id: br.id, name: br.name, ok: br.toolOk, preview: br.resultText.slice(0, 240) });
+        messages.push({ role: 'tool', tool_call_id: br.id, content: br.resultText.slice(0, 10_000) });
       }
     }
 
     const msg = `达到最大无头轮数上限 (${maxRounds})`;
     emit('turn.error', { error: msg, rounds });
-    return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, events, error: msg };
+    return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events, error: msg };
   } catch (err: any) {
     const msg = err?.message || String(err);
     emit('turn.error', { error: msg, rounds });
-    return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, events, error: msg };
+    return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events, error: msg };
+  } finally {
+    await runLifecycleHooks({
+      event: 'Stop',
+      sessionId: opts.threadId,
+      workspaceDir: cwd,
+      cwd: currentCwd,
+      stopReason: 'headless_completed'
+    }).catch(() => {});
   }
 }

@@ -3592,6 +3592,75 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(blockedCall.isError, true);
     console.log('PASS 66. Standard MCP stdio server (`petpilot mcp-serve`) exposes PetPilot tools with post-edit diagnostics and --read-only policy');
   }
+
+  // 67. Round 4 P2-5: Headless Engine Full Parity (SKILL.md + load_skill + Pre/Post/Stop Hooks + Parallel Read-Only + Auto-Diagnostics)
+  {
+    const parityWs = path.join(scratch, 'headless-parity-ws');
+    fs.mkdirSync(path.join(parityWs, '.agents', 'skills', 'demo-skill'), { recursive: true });
+    fs.mkdirSync(path.join(parityWs, '.petpilot'), { recursive: true });
+    fs.writeFileSync(path.join(parityWs, '.agents', 'skills', 'demo-skill', 'SKILL.md'), '---\nname: demo-skill\ndescription: Demo headless skill\n---\nSKILL_BODY_MARKER_777\n', 'utf-8');
+    fs.writeFileSync(path.join(parityWs, 'app.ts'), 'export const ok: number = 1;\n', 'utf-8');
+    const stopLog = path.join(parityWs, 'headless-stop.log');
+    fs.writeFileSync(
+      path.join(parityWs, '.petpilot', 'hooks.json'),
+      JSON.stringify({
+        hooks: {
+          PostToolUse: [{ id: 'headless-post', matcher: 'apply_patch', command: `echo '{"additionalContext":"POST_HOOK_CHECK_OK"}'` }],
+          Stop: [{ id: 'headless-stop', command: `echo "HEADLESS_STOP_FIRED" > "${stopLog}"` }]
+        }
+      }),
+      'utf-8'
+    );
+
+    let turn = 0;
+    const seenToolResults = [];
+    const res = await runHeadlessCodexAgent({
+      prompt: 'load skill and patch app.ts',
+      cwd: parityWs,
+      baseUrl: 'http://mock.local/v1',
+      model: 'mock',
+      sandboxMode: 'workspace-write',
+      fetchImpl: async (_url, init) => {
+        turn++;
+        const payload = JSON.parse(String(init?.body || '{}'));
+        if (turn === 1) {
+          assert.ok(String(payload.messages[0].content).includes('demo-skill'), 'Headless system prompt must include SKILL.md index');
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              choices: [{
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    { id: 'h1', type: 'function', function: { name: 'load_skill', arguments: JSON.stringify({ name: 'demo-skill' }) } },
+                    { id: 'h2', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'app.ts' }) } },
+                    { id: 'h3', type: 'function', function: { name: 'apply_patch', arguments: JSON.stringify({ patch: '*** Begin Patch\n*** Update File: app.ts\n@@\n-export const ok: number = 1;\n+export const ok: number = "bad";\n*** End Patch' }) } }
+                  ]
+                }
+              }]
+            })
+          };
+        }
+        seenToolResults.push(...payload.messages.filter((m) => m.role === 'tool'));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { role: 'assistant', content: 'PARITY_DONE' } }] })
+        };
+      }
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.finalOutput, 'PARITY_DONE');
+    assert.ok(seenToolResults.some((m) => String(m.content).includes('SKILL_BODY_MARKER_777')), 'load_skill must load SKILL.md body');
+    const patchMsg = seenToolResults.find((m) => m.tool_call_id === 'h3');
+    assert.ok(String(patchMsg?.content || '').includes('TS2322'), 'Headless apply_patch must run post-edit auto-diagnostics');
+    assert.ok(String(patchMsg?.content || '').includes('POST_HOOK_CHECK_OK'), 'Headless apply_patch must run PostToolUse hook');
+    assert.ok(fs.readFileSync(stopLog, 'utf-8').includes('HEADLESS_STOP_FIRED'), 'Headless turn must fire Stop hook');
+    console.log('PASS 67. Headless engine achieves full parity with SKILL.md, Hooks, parallel read-only batching, and auto-diagnostics');
+  }
 }
 
 app.whenReady().then(async () => {
