@@ -78,7 +78,8 @@ buildSync({
       "export { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './src/main/agent/sessionWorktree';",
       "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
       "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
-      "export { inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';"
+      "export { inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
+      "export { runPostEditAutoDiagnostics, compactOldToolResult, applyMicroCompactionToMessages } from './src/main/agent/editDiagnosticsAndCompaction';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -252,7 +253,10 @@ const {
   CodexAppServer,
   CliThreadStore,
   getCodeDiagnostics,
-  inspectGitDiffForReview
+  inspectGitDiffForReview,
+  runPostEditAutoDiagnostics,
+  compactOldToolResult,
+  applyMicroCompactionToMessages
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3389,6 +3393,41 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(cliDiag.ok, true);
     assert.equal(cliDiag.totalErrors, 0);
     console.log('PASS 62. Millisecond `code_diagnostics` (TS/JSON/Python) and `merge-base` PR diff review work end-to-end');
+  }
+
+  // 63. Round 4 P0-1: Post-Edit Auto-Diagnostics + Time-Decayed Tool Result Micro-Compaction
+  {
+    const autoWs = path.join(scratch, 'auto-diag-ws');
+    fs.mkdirSync(autoWs, { recursive: true });
+    fs.writeFileSync(path.join(autoWs, 'bad.ts'), 'export const n: number = "oops";\n', 'utf-8');
+    fs.writeFileSync(path.join(autoWs, 'ok.ts'), 'export const n: number = 100;\n', 'utf-8');
+    fs.writeFileSync(path.join(autoWs, 'readme.md'), '# hello\n', 'utf-8');
+
+    const badFeedback = runPostEditAutoDiagnostics(autoWs, ['bad.ts']);
+    assert.match(badFeedback, /TS2322/);
+    assert.match(badFeedback, /bad\.ts:1/);
+    const okFeedback = runPostEditAutoDiagnostics(autoWs, ['ok.ts']);
+    assert.match(okFeedback, /0 错误/);
+    assert.equal(runPostEditAutoDiagnostics(autoWs, ['readme.md']), '', 'Non-code files should skip auto-diagnostics');
+
+    // Time-decayed micro-compaction: keeps latest 4 full, folds older giant outputs & exact duplicates
+    const giant = (label) => `HEAD_${label}\n${'filler log line 0123456789\n'.repeat(180)}TAIL_${label}`;
+    const msgs = [
+      { role: 'user', content: 'start' },
+      { role: 'tool', tool_call_id: 't1', content: giant('OLD_1') },
+      { role: 'tool', tool_call_id: 't2', content: giant('DUP_BLOCK') },
+      { role: 'tool', tool_call_id: 't3', content: giant('RECENT_4') },
+      { role: 'tool', tool_call_id: 't4', content: giant('DUP_BLOCK') },
+      { role: 'tool', tool_call_id: 't5', content: giant('RECENT_2') },
+      { role: 'tool', tool_call_id: 't6', content: giant('RECENT_1') }
+    ];
+    const compacted = applyMicroCompactionToMessages(msgs, { keepRecentToolCount: 4, minCompactChars: 1200 });
+    assert.ok(compacted.compactedCount >= 2);
+    assert.ok(compacted.savedChars > 6000, `Expected >6000 chars saved, got ${compacted.savedChars}`);
+    assert.ok(compacted.messages[1].content.includes('HEAD_OLD_1') && compacted.messages[1].content.includes('TAIL_OLD_1') && compacted.messages[1].content.includes('已微压缩'));
+    assert.match(compacted.messages[2].content, /与后续一条工具结果完全相同/);
+    assert.equal(compacted.messages[6].content, giant('RECENT_1'), 'Latest 4 tool results must remain 100% intact');
+    console.log('PASS 63. Post-edit auto-diagnostics and time-decayed tool result micro-compaction work end-to-end');
   }
 }
 

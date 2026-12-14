@@ -26,6 +26,7 @@ import { resolveEffectiveSandboxMode } from '../execPolicy';
 import { applyWorktreePatch, discardWorktreeDelivery } from '../worktreeDelivery';
 import { loadAgentSkillBody } from '../agentSkillsLoader';
 import { getCodeDiagnostics } from '../codeDiagnostics';
+import { runPostEditAutoDiagnostics } from '../editDiagnosticsAndCompaction';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
 import { inspectOfficeFile, officeFormat, patchOfficeFile } from '../../office/officeFile';
 import { auditOfficeDelivery } from '../../office/deliveryAudit';
@@ -1962,7 +1963,8 @@ export async function executeBuiltinTool(
         beforeSnippet: before.slice(0, 800),
         afterSnippet: content.slice(0, 800)
       });
-      return { text: `已写入文件：${filePath} (${content.length} 字符，已生成时光机还原快照)`, data: { filePath } };
+      const diagSuffix = runPostEditAutoDiagnostics(ctx.workspaceDir, [filePath]);
+      return { text: `已写入文件：${filePath} (${content.length} 字符，已生成时光机还原快照)${diagSuffix}`, data: { filePath } };
     }
 
     case 'edit_file': {
@@ -1989,7 +1991,8 @@ export async function executeBuiltinTool(
         beforeSnippet: target.slice(0, 600),
         afterSnippet: replacement.slice(0, 600)
       });
-      return { text: `已更新文件：${filePath}（已生成时光机还原快照）`, data: { filePath } };
+      const diagSuffix = runPostEditAutoDiagnostics(ctx.workspaceDir, [filePath]);
+      return { text: `已更新文件：${filePath}（已生成时光机还原快照）${diagSuffix}`, data: { filePath } };
     }
 
     case 'apply_patch': {
@@ -2014,9 +2017,12 @@ export async function executeBuiltinTool(
           sharedTxId = tx.id;
         }
       });
+      const diagSuffix = res.ok && !args.dryRun
+        ? runPostEditAutoDiagnostics(ctx.currentCwd || ctx.workspaceDir, [...res.updated, ...res.added])
+        : '';
       return {
         outcome: res.ok ? 'ok' : 'blocked',
-        text: res.summary,
+        text: `${res.summary}${diagSuffix}`,
         data: res
       };
     }

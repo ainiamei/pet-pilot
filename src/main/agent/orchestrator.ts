@@ -10,6 +10,7 @@ import { buildCodexProjectPromptBlock } from './projectContext';
 import { buildAgentSkillsIndexPrompt } from './agentSkillsLoader';
 import { loadLifecycleHooks, runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool } from './parallelToolBatch';
+import { applyMicroCompactionToMessages } from './editDiagnosticsAndCompaction';
 import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
 import {
   buildPlanApprovalAction,
@@ -631,8 +632,7 @@ export class AgentOrchestrator {
 
   private buildWindowedApiMessages(rawMessages: Record<string, any>[], includeVisual: boolean): Record<string, any>[] {
     let seenVisualFrames = 0;
-    const seenToolResults = new Set<string>();
-    const result = new Array(rawMessages.length);
+    const visualWindowed = new Array(rawMessages.length);
 
     for (let i = rawMessages.length - 1; i >= 0; i--) {
       const msg = rawMessages[i];
@@ -640,22 +640,25 @@ export class AgentOrchestrator {
         seenVisualFrames += 1;
         if (includeVisual && seenVisualFrames <= MAX_RETAINED_SCREENSHOTS) {
           const { _isVisualObservation, _stepRound, ...cleanMsg } = msg;
-          result[i] = cleanMsg;
+          visualWindowed[i] = cleanMsg;
         } else {
-          result[i] = {
+          visualWindowed[i] = {
             role: 'user',
             content: `[第 ${msg._stepRound || '?'} 步历史截图已按滑动窗口自动折叠]`
           };
         }
-      } else if (this.adaptiveToolWindow && msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > 600) {
-        result[i] = seenToolResults.has(msg.content)
-          ? { ...msg, content: '[与后续一条工具结果完全相同。请参考后续保留的正文。]' } : msg;
-        seenToolResults.add(msg.content);
       } else {
-        result[i] = msg;
+        visualWindowed[i] = msg;
       }
     }
-    return result;
+
+    if (!this.adaptiveToolWindow) return visualWindowed;
+    return applyMicroCompactionToMessages(visualWindowed, {
+      keepRecentToolCount: 4,
+      minCompactChars: 1400,
+      keepHeadChars: 340,
+      keepTailChars: 300
+    }).messages;
   }
 
   sendMessage(params: TaskRequest): Promise<AgentSession> {
