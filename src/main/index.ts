@@ -27,6 +27,7 @@ import { getSharedBackgroundProcessManager } from './drivers/backgroundProcessMa
 import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from './agent/execPolicy';
 import { applyWorktreePatch, discardWorktreeDelivery } from './agent/worktreeDelivery';
 import { getFileGitDiff, getWorkspaceGitChanges, revertWorkspaceFile, stageWorkspaceFile } from './agent/gitDiffWorkbench';
+import { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './agent/sessionWorktree';
 import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveDigest, resolveRemoteFileFetch } from './agent/proactiveCopilot';
 import { registerBrowserIpc } from './ipc/browserIpc';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
@@ -2018,6 +2019,68 @@ function registerIPC(): void {
       broadcastToAll('pilot:session-updated', forked);
     }
     return forked;
+  });
+
+  ipcMain.handle('pilot:session-worktree-create', async (_e, data?: { title?: string; branchSlug?: string; baseDir?: string }) => {
+    const baseDir = data?.baseDir || store.getSettings().workspaceDir;
+    const tempId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const wt = await createSessionWorktree(baseDir, { sessionId: tempId, branchSlug: data?.branchSlug });
+    if (!wt.ok || !wt.worktreePath || !wt.baseRepoDir || !wt.branch) {
+      return { ok: false, error: wt.error || '无法创建隔离 Worktree 线程' };
+    }
+    const title = (data?.title || `🌿 Worktree · ${wt.branch.replace(/^petpilot\//, '')}`).trim();
+    const session = store.createSession(title, wt.worktreePath);
+    session.currentCwd = wt.worktreePath;
+    session.worktree = {
+      baseRepoDir: wt.baseRepoDir,
+      worktreePath: wt.worktreePath,
+      branch: wt.branch,
+      createdAt: Date.now()
+    };
+    store.upsertSession(session, true);
+    broadcastToAll('pilot:session-updated', session);
+    return { ok: true, session };
+  });
+
+  ipcMain.handle('pilot:session-worktree-inspect', async (_e, sessionId: string) => {
+    const session = store.getSession(sessionId);
+    if (!session?.worktree) return { ok: false, exists: false, branch: '', aheadCommits: 0, uncommittedFiles: 0, statSummary: '非 Worktree 会话' };
+    return inspectSessionWorktree(session.worktree.baseRepoDir, session.worktree.worktreePath, session.worktree.branch);
+  });
+
+  ipcMain.handle('pilot:session-worktree-merge', async (_e, data: { sessionId: string; cleanupAfterMerge?: boolean; threeWay?: boolean }) => {
+    const session = store.getSession(data.sessionId);
+    if (!session?.worktree) return { ok: false, summary: '该会话未绑定 Git Worktree。' };
+    const { baseRepoDir, worktreePath, branch } = session.worktree;
+    const res = await mergeSessionWorktreeToMain(baseRepoDir, worktreePath, branch, {
+      cleanupAfterMerge: Boolean(data.cleanupAfterMerge),
+      threeWay: Boolean(data.threeWay)
+    });
+    if (res.ok) {
+      if (data.cleanupAfterMerge) {
+        session.workspaceDir = baseRepoDir;
+        session.currentCwd = baseRepoDir;
+        delete session.worktree;
+      } else {
+        session.worktree.merged = true;
+      }
+      store.upsertSession(session, true);
+      broadcastToAll('pilot:session-updated', session);
+    }
+    return { ...res, session };
+  });
+
+  ipcMain.handle('pilot:session-worktree-remove', async (_e, data: { sessionId: string; deleteBranch?: boolean }) => {
+    const session = store.getSession(data.sessionId);
+    if (!session?.worktree) return { ok: false, summary: '该会话未绑定 Git Worktree。' };
+    const { baseRepoDir, worktreePath, branch } = session.worktree;
+    const res = await removeSessionWorktree(baseRepoDir, worktreePath, branch, data.deleteBranch !== false);
+    session.workspaceDir = baseRepoDir;
+    session.currentCwd = baseRepoDir;
+    delete session.worktree;
+    store.upsertSession(session, true);
+    broadcastToAll('pilot:session-updated', session);
+    return { ...res, session };
   });
 
   ipcMain.handle('pilot:revert-snapshot', (_e, data: { sessionId: string; diffId: string }) => {

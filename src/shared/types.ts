@@ -401,6 +401,13 @@ export interface AgentSession {
     checkpointId?: string;
     forkedAt: number;
   };
+  worktree?: {
+    baseRepoDir: string;
+    worktreePath: string;
+    branch: string;
+    createdAt: number;
+    merged?: boolean;
+  };
   createdAt: number;
   updatedAt: number;
   messages: ChatMessage[];

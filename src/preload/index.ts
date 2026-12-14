@@ -277,6 +277,14 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:git-diff-stage', data),
   forkSession: (data: { sessionId: string; upToMessageId?: string; title?: string; saveGitCheckpoint?: boolean }) =>
     ipcRenderer.invoke('pilot:fork-session', data),
+  createWorktreeSession: (data?: { title?: string; branchSlug?: string; baseDir?: string }) =>
+    ipcRenderer.invoke('pilot:session-worktree-create', data),
+  inspectSessionWorktree: (sessionId: string) =>
+    ipcRenderer.invoke('pilot:session-worktree-inspect', sessionId),
+  mergeSessionWorktree: (data: { sessionId: string; cleanupAfterMerge?: boolean; threeWay?: boolean }) =>
+    ipcRenderer.invoke('pilot:session-worktree-merge', data),
+  removeSessionWorktree: (data: { sessionId: string; deleteBranch?: boolean }) =>
+    ipcRenderer.invoke('pilot:session-worktree-remove', data),
 
   // Pet window interactions
   setPetHitTestable: (interactive: boolean) =>

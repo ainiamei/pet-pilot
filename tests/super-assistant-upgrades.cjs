@@ -74,7 +74,8 @@ buildSync({
       "export { forkAgentSession, computeSessionContextHealth } from './src/main/store/sessionForkAndHealth';",
       "export { discoverAgentSkills, buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './src/main/agent/agentSkillsLoader';",
       "export { loadLifecycleHooks, runLifecycleHooks } from './src/main/agent/lifecycleHooks';",
-      "export { isSafeParallelReadOnlyTool, partitionToolCallBatches, runToolBatchesInOrder, extractCachedTokensFromUsage, computeReasoningParams } from './src/main/agent/parallelToolBatch';"
+      "export { isSafeParallelReadOnlyTool, partitionToolCallBatches, runToolBatchesInOrder, extractCachedTokensFromUsage, computeReasoningParams } from './src/main/agent/parallelToolBatch';",
+      "export { createSessionWorktree, inspectSessionWorktree, mergeSessionWorktreeToMain, removeSessionWorktree } from './src/main/agent/sessionWorktree';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -240,7 +241,11 @@ const {
   partitionToolCallBatches,
   runToolBatchesInOrder,
   extractCachedTokensFromUsage,
-  computeReasoningParams
+  computeReasoningParams,
+  createSessionWorktree,
+  inspectSessionWorktree,
+  mergeSessionWorktreeToMain,
+  removeSessionWorktree
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3091,6 +3096,51 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.deepEqual(computeReasoningParams('low', { bundled: true, hasTools: true }), { localEnableThinking: false, localMaxTokens: 768 });
     assert.deepEqual(computeReasoningParams('high', { bundled: true, hasTools: true }), { localEnableThinking: true, localMaxTokens: 3072 });
     console.log('PASS 58. Parallel read-only tool batching, reasoning_effort control, and prompt cache telemetry work end-to-end');
+  }
+
+  // 59. Codex Round 3 P1-3: Persistent Per-Session Git Worktree Thread (create / inspect / merge committed+uncommitted / cleanup)
+  {
+    const { execFileSync } = require('node:child_process');
+    const mainRepo = path.join(scratch, 'sess-wt-main');
+    const wtRoot = path.join(scratch, 'sess-wt-root');
+    fs.mkdirSync(mainRepo, { recursive: true });
+    execFileSync('git', ['init'], { cwd: mainRepo });
+    execFileSync('git', ['config', 'user.email', 'test@petpilot.local'], { cwd: mainRepo });
+    execFileSync('git', ['config', 'user.name', 'PetPilot Test'], { cwd: mainRepo });
+    fs.writeFileSync(path.join(mainRepo, 'auth.ts'), 'export const authMode = "legacy";\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: mainRepo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo });
+
+    const created = await createSessionWorktree(mainRepo, {
+      sessionId: 'sess_abc123',
+      branchSlug: 'auth-refactor',
+      worktreeRootDir: wtRoot
+    });
+    assert.equal(created.ok, true, created.error);
+    assert.ok(created.branch && created.branch.startsWith('petpilot/auth-refactor-'));
+    assert.ok(created.worktreePath && fs.existsSync(created.worktreePath));
+
+    // 1 committed edit + 1 uncommitted new file in the isolated worktree (mainRepo stays untouched!)
+    fs.writeFileSync(path.join(created.worktreePath, 'auth.ts'), 'export const authMode = "oauth2";\n', 'utf-8');
+    execFileSync('git', ['add', 'auth.ts'], { cwd: created.worktreePath });
+    execFileSync('git', ['commit', '-m', 'switch to oauth2'], { cwd: created.worktreePath });
+    fs.writeFileSync(path.join(created.worktreePath, 'tokenStore.ts'), 'export const store = new Map();\n', 'utf-8');
+
+    assert.ok(fs.readFileSync(path.join(mainRepo, 'auth.ts'), 'utf-8').includes('legacy'), 'Main repo must remain isolated before merge');
+    const status = await inspectSessionWorktree(created.baseRepoDir, created.worktreePath, created.branch);
+    assert.equal(status.ok, true);
+    assert.equal(status.aheadCommits, 1);
+    assert.equal(status.uncommittedFiles, 1);
+
+    const merged = await mergeSessionWorktreeToMain(created.baseRepoDir, created.worktreePath, created.branch, {
+      cleanupAfterMerge: true
+    });
+    assert.equal(merged.ok, true, merged.summary);
+    assert.equal(merged.filesChanged, 2);
+    assert.ok(fs.readFileSync(path.join(mainRepo, 'auth.ts'), 'utf-8').includes('oauth2'));
+    assert.ok(fs.readFileSync(path.join(mainRepo, 'tokenStore.ts'), 'utf-8').includes('new Map()'));
+    assert.equal(fs.existsSync(created.worktreePath), false, 'Worktree directory must be removed after cleanup merge');
+    console.log('PASS 59. Persistent per-session Git Worktree thread isolates branch changes and merges committed+uncommitted edits cleanly');
   }
 }
 

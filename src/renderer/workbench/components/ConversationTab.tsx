@@ -366,6 +366,69 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   {settings.ai.localFastMode ? '⚡ 极速:开' : '🧠 深度思考'}
                 </button>
               )}
+              {currentSession?.worktree ? (
+                <>
+                  <span
+                    className="phase-badge"
+                    title={`隔离分支：${currentSession.worktree.branch}\n目录：${currentSession.worktree.worktreePath}`}
+                    style={{ fontSize: 11, background: 'rgba(34,197,94,0.14)', border: '1px solid rgba(34,197,94,0.35)' }}
+                  >
+                    🌿 {currentSession.worktree.branch.replace(/^petpilot\//, '')}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: 11, padding: '4px 8px', borderRadius: 999 }}
+                    disabled={isBusy || turnRunning}
+                    title="将当前隔离 Worktree 分支的全部改动安全合入主工作区并清理临时目录"
+                    onClick={async () => {
+                      const res = await window.pilotAPI.mergeSessionWorktree?.({
+                        sessionId: currentSession.id,
+                        cleanupAfterMerge: true
+                      });
+                      if (res?.session) useSession(res.session);
+                      flashBanner(res?.summary || 'Worktree 合并完成');
+                    }}
+                  >
+                    🔀 合入主分支
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: 11, padding: '4px 8px', borderRadius: 999, color: 'var(--danger-text)' }}
+                    disabled={isBusy || turnRunning}
+                    title="丢弃并移除此会话的隔离 Worktree"
+                    onClick={async () => {
+                      const res = await window.pilotAPI.removeSessionWorktree?.({
+                        sessionId: currentSession.id,
+                        deleteBranch: true
+                      });
+                      if (res?.session) useSession(res.session);
+                      flashBanner(res?.summary || '已移除隔离 Worktree');
+                    }}
+                  >
+                    移除隔离
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ fontSize: 11, padding: '4px 9px', borderRadius: 999 }}
+                  title="新建 Codex 风格独立 Git Worktree 隔离线程（不干扰主工作区）"
+                  onClick={async () => {
+                    const res = await window.pilotAPI.createWorktreeSession?.({});
+                    if (res?.ok && res.session) {
+                      useSession(res.session);
+                      flashBanner(`🌿 已创建隔离 Worktree 线程（分支：${res.session.worktree?.branch}）`);
+                    } else {
+                      flashBanner(res?.error || '创建隔离 Worktree 失败');
+                    }
+                  }}
+                >
+                  🌿 Worktree 线程
+                </button>
+              )}
             </>
           )}
           {settings?.pet.ghostMode && (
