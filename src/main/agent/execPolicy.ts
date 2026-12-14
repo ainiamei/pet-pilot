@@ -52,6 +52,77 @@ const BUILTIN_READONLY_ALLOW_PREFIXES: string[] = [
   'npx tsc --noEmit'
 ];
 
+export type ClaudePermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
+
+export interface MappedPermissionProfile {
+  mode: ClaudePermissionMode;
+  sandboxMode: SandboxMode;
+  approvalPolicy: ApprovalPolicy;
+  autoAcceptFileEdits: boolean;
+  planOnly: boolean;
+  label: string;
+  description: string;
+}
+
+export function normalizeClaudePermissionMode(raw?: string): ClaudePermissionMode | null {
+  const v = String(raw || '').trim().toLowerCase();
+  if (v === 'default' || v === 'standard') return 'default';
+  if (v === 'acceptedits' || v === 'accept-edits' || v === 'accept_edits' || v === 'auto-edit') {
+    return 'acceptEdits';
+  }
+  if (v === 'plan' || v === 'read-only' || v === 'readonly') return 'plan';
+  if (v === 'bypasspermissions' || v === 'bypass-permissions' || v === 'bypass' || v === 'yolo' || v === 'danger-full-access') {
+    return 'bypassPermissions';
+  }
+  return null;
+}
+
+export function mapClaudePermissionModeToCodex(mode: ClaudePermissionMode): MappedPermissionProfile {
+  switch (mode) {
+    case 'plan':
+      return {
+        mode: 'plan',
+        sandboxMode: 'read-only',
+        approvalPolicy: 'untrusted',
+        autoAcceptFileEdits: false,
+        planOnly: true,
+        label: 'Plan（严格只读规划）',
+        description: '禁止修改文件与写操作，仅允许只读分析、检索与生成方案。'
+      };
+    case 'acceptEdits':
+      return {
+        mode: 'acceptEdits',
+        sandboxMode: 'workspace-write',
+        approvalPolicy: 'on-request',
+        autoAcceptFileEdits: true,
+        planOnly: false,
+        label: 'AcceptEdits（自动接受代码编辑）',
+        description: '工作区内代码编辑自动放行，敏感 Shell 命令仍按 ExecPolicy 询问确认。'
+      };
+    case 'bypassPermissions':
+      return {
+        mode: 'bypassPermissions',
+        sandboxMode: 'danger-full-access',
+        approvalPolicy: 'never',
+        autoAcceptFileEdits: true,
+        planOnly: false,
+        label: 'BypassPermissions（全权免确认）',
+        description: '跳过常规审批（仅保留内置防毁灭硬红线），适用于受控隔离容器或自动化流水线。'
+      };
+    case 'default':
+    default:
+      return {
+        mode: 'default',
+        sandboxMode: 'workspace-write',
+        approvalPolicy: 'on-request',
+        autoAcceptFileEdits: false,
+        planOnly: false,
+        label: 'Default（标准安全护栏）',
+        description: '工作区沙箱隔离，危险命令与写操作按策略审批确认。'
+      };
+  }
+}
+
 export function resolveEffectiveSandboxMode(ai?: Partial<AIModelConfig>): SandboxMode {
   if (ai?.sandboxMode === 'read-only' || ai?.sandboxMode === 'workspace-write' || ai?.sandboxMode === 'danger-full-access') {
     return ai.sandboxMode;

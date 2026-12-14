@@ -5,7 +5,14 @@ import { discoverAgentSkills } from '../agent/agentSkillsLoader';
 import { loadLayeredCodexConfig } from '../agent/codexConfigToml';
 import { listWorkspaceMentionFiles } from '../agent/contextMentions';
 import { discoverCustomAgents } from '../agent/customAgentsLoader';
-import { deleteExecPolicyRule, loadExecPolicyRules, saveExecPolicyRule } from '../agent/execPolicy';
+import { runPetPilotDoctor } from '../agent/doctorDiagnostics';
+import {
+  deleteExecPolicyRule,
+  loadExecPolicyRules,
+  mapClaudePermissionModeToCodex,
+  normalizeClaudePermissionMode,
+  saveExecPolicyRule
+} from '../agent/execPolicy';
 import {
   deleteProjectMemoryNote,
   listProjectMemoryNotes,
@@ -125,6 +132,16 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
 
   ipcMain.handle('pilot:codex-project-init', (_e, data?: { force?: boolean }) => {
     return scaffoldCodexProject(store.getSettings().workspaceDir, { force: Boolean(data?.force) });
+  });
+
+  ipcMain.handle('pilot:doctor-run', (_e, data?: { cwd?: string }) => {
+    return runPetPilotDoctor(data?.cwd || store.getSettings().workspaceDir);
+  });
+
+  ipcMain.handle('pilot:permission-mode-map', (_e, data: { mode: string }) => {
+    const normalized = normalizeClaudePermissionMode(data.mode);
+    if (!normalized) return { ok: false, error: `未知权限模式：${data.mode}` };
+    return { ok: true, profile: mapClaudePermissionModeToCodex(normalized) };
   });
 
   ipcMain.handle('pilot:project-memory-list', () => {

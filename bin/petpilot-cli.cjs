@@ -53,6 +53,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/claudeCompatLoader.ts'),
     path.join(repoRoot, 'src/main/agent/projectAutoMemory.ts'),
     path.join(repoRoot, 'src/main/agent/turnRewindEngine.ts'),
+    path.join(repoRoot, 'src/main/agent/doctorDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -82,6 +83,8 @@ function loadBundledModules() {
           "export { discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
           "export { saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex } from './src/main/agent/projectAutoMemory';",
           "export { TurnRewindManager, normalizeRewindMode, formatRewindChecklist } from './src/main/agent/turnRewindEngine';",
+          "export { runPetPilotDoctor, formatDoctorReport } from './src/main/agent/doctorDiagnostics';",
+          "export { normalizeClaudePermissionMode, mapClaudePermissionModeToCodex } from './src/main/agent/execPolicy';",
           "export { getWorkspaceGitChanges, getFileGitDiff } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
@@ -553,7 +556,30 @@ async function main() {
         break;
       }
       if (line === '/help') {
-        process.stdout.write('命令：/diff [file] /agents /config /model <name> /sandbox <read-only|workspace-write|danger-full-access> /plan /init /export [md|json|jsonl] /cost /context /compact /verify /exit\n');
+        process.stdout.write('命令：/diff [file] /agents /config /memory /rewind [n] [both|code|chat] /mode [default|acceptEdits|plan|bypassPermissions] /doctor /model <name> /sandbox <mode> /plan /init /export [md|json|jsonl] /cost /context /compact /verify /exit\n');
+        continue;
+      }
+      if (line === '/doctor') {
+        const rep = core.runPetPilotDoctor(effectiveCwd);
+        process.stdout.write(`${core.formatDoctorReport(rep)}\n`);
+        continue;
+      }
+      if (line === '/mode' || line.startsWith('/mode ')) {
+        const rawMode = line.slice('/mode'.length).trim();
+        if (!rawMode) {
+          process.stdout.write(`🛡️ 当前沙箱档位：${sandboxMode}（可用 /mode default | acceptEdits | plan | bypassPermissions）\n`);
+          continue;
+        }
+        const normalized = core.normalizeClaudePermissionMode(rawMode);
+        if (!normalized) {
+          process.stdout.write('可选权限模式：default | acceptEdits | plan | bypassPermissions\n');
+          continue;
+        }
+        const mapped = core.mapClaudePermissionModeToCodex(normalized);
+        sandboxMode = mapped.sandboxMode;
+        thread.sandboxMode = sandboxMode;
+        store.save(thread);
+        process.stdout.write(`🛡️ 权限模式已切换为 ${mapped.label}（sandbox=${mapped.sandboxMode} | approval=${mapped.approvalPolicy}）\n`);
         continue;
       }
       if (line === '/diff' || line.startsWith('/diff ')) {
@@ -922,6 +948,13 @@ async function main() {
       asJson
     );
     process.exitCode = res.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    const report = core.runPetPilotDoctor(cwd);
+    printOut(asJson ? report : core.formatDoctorReport(report), asJson);
+    process.exitCode = report.ok ? 0 : 1;
     return;
   }
 

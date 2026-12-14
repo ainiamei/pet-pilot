@@ -63,7 +63,7 @@ buildSync({
       "export { BackgroundProcessManager, stripAnsiSequences } from './src/main/drivers/backgroundProcessManager';",
       "export { executeGitOpsTool, detectDestructiveGitCommand } from './src/main/agent/tools/gitOpsTool';",
       "export { queryCodeSymbols } from './src/main/agent/codeSymbols';",
-      "export { evaluateExecPolicy, saveExecPolicyRule, loadExecPolicyRules, deleteExecPolicyRule, splitShellSegments, suggestCommandPrefix } from './src/main/agent/execPolicy';",
+      "export { evaluateExecPolicy, saveExecPolicyRule, loadExecPolicyRules, deleteExecPolicyRule, splitShellSegments, suggestCommandPrefix, normalizeClaudePermissionMode, mapClaudePermissionModeToCodex } from './src/main/agent/execPolicy';",
       "export { evaluateToolSafety } from './src/main/agent/safetyGuard';",
       "export { buildSeatbeltProfile, StatefulWorkspaceTools } from './src/main/drivers/statefulShell';",
       "export { isPlanModeRequest, isToolAllowedInPlanMode, filterToolsForPlanMode, buildPlanApprovalAction, TurnSteeringQueue, formatSteeringInjection } from './src/main/agent/planAndSteering';",
@@ -102,6 +102,7 @@ buildSync({
       "export { expandInstructionImports, loadClaudePermissionRules, evaluateClaudePermission, discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
       "export { computeProjectMemorySlug, getProjectMemoryDir, saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex, buildProjectAutoMemoryPromptBlock } from './src/main/agent/projectAutoMemory';",
       "export { TurnRewindManager, normalizeRewindMode, formatRewindChecklist } from './src/main/agent/turnRewindEngine';",
+      "export { runPetPilotDoctor, formatDoctorReport } from './src/main/agent/doctorDiagnostics';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -237,6 +238,8 @@ const {
   deleteExecPolicyRule,
   splitShellSegments,
   suggestCommandPrefix,
+  normalizeClaudePermissionMode,
+  mapClaudePermissionModeToCodex,
   evaluateToolSafety,
   buildSeatbeltProfile,
   StatefulWorkspaceTools,
@@ -354,6 +357,8 @@ const {
   TurnRewindManager,
   normalizeRewindMode,
   formatRewindChecklist,
+  runPetPilotDoctor,
+  formatDoctorReport,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5171,6 +5176,64 @@ if (mode === 'session') {
     assert.equal(rwBoth.restoredMessages.length, 1);
     assert.match(formatRewindChecklist([cp1, cp2]), /Implement v2/);
     console.log('PASS 89. Dual-dimension /rewind checkpoints restore code, chat, or both atomically and clean post-checkpoint untracked files');
+  }
+
+  // 90. Claude Code Round 8 P2-5: 4-Tier Permission Modes & `petpilot doctor` Environment Health Check
+  {
+    assert.equal(normalizeClaudePermissionMode('default'), 'default');
+    assert.equal(normalizeClaudePermissionMode('accept-edits'), 'acceptEdits');
+    assert.equal(normalizeClaudePermissionMode('plan'), 'plan');
+    assert.equal(normalizeClaudePermissionMode('bypass'), 'bypassPermissions');
+    assert.equal(normalizeClaudePermissionMode('unknown-mode'), null);
+
+    const pPlan = mapClaudePermissionModeToCodex('plan');
+    assert.equal(pPlan.sandboxMode, 'read-only');
+    assert.equal(pPlan.planOnly, true);
+
+    const pAccept = mapClaudePermissionModeToCodex('acceptEdits');
+    assert.equal(pAccept.sandboxMode, 'workspace-write');
+    assert.equal(pAccept.autoAcceptFileEdits, true);
+
+    const pBypass = mapClaudePermissionModeToCodex('bypassPermissions');
+    assert.equal(pBypass.sandboxMode, 'danger-full-access');
+    assert.equal(pBypass.approvalPolicy, 'never');
+
+    const docWs = path.join(scratch, 'cc-doctor-ws');
+    const docHome = path.join(scratch, 'cc-doctor-home');
+    fs.mkdirSync(docWs, { recursive: true });
+    scaffoldCodexProject(docWs);
+
+    const report = runPetPilotDoctor(docWs, { userHome: docHome, env: { ...process.env, OPENAI_API_KEY: 'sk-test-redacted' } });
+    assert.equal(report.ok, true);
+    assert.ok(report.checks.length >= 10);
+    assert.ok(report.checks.some((c) => c.id === 'runtime-node' && c.status === 'pass'));
+    assert.ok(report.checks.some((c) => c.id === 'config-instructions' && c.status === 'pass'));
+    assert.ok(report.checks.some((c) => c.id === 'provider-env' && c.status === 'pass'));
+    const formatted = formatDoctorReport(report);
+    assert.match(formatted, /PetPilot Doctor/);
+    assert.doesNotMatch(formatted, /sk-test-redacted/);
+
+    // CLI `petpilot doctor --json` + REPL `/mode` & `/doctor`
+    const { execFileSync } = require('node:child_process');
+    const cliPath = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const cliEnv = { ...process.env, HOME: docHome, ELECTRON_RUN_AS_NODE: '1', OPENAI_API_KEY: 'sk-test-redacted' };
+    const docJsonOut = execFileSync(process.execPath, [cliPath, 'doctor', '--cwd', docWs, '--json'], {
+      env: cliEnv,
+      encoding: 'utf-8'
+    });
+    const parsedDoc = JSON.parse(docJsonOut);
+    assert.equal(parsedDoc.ok, true);
+    assert.ok(Array.isArray(parsedDoc.checks) && parsedDoc.checks.length >= 10);
+
+    const replModeOut = execFileSync(process.execPath, [cliPath, 'chat', '--cwd', docWs], {
+      env: cliEnv,
+      input: '/mode plan\n/mode acceptEdits\n/doctor\n/exit\n',
+      encoding: 'utf-8'
+    });
+    assert.match(replModeOut, /sandbox=read-only/);
+    assert.match(replModeOut, /AcceptEdits/);
+    assert.match(replModeOut, /PetPilot Doctor/);
+    console.log('PASS 90. Claude Code 4-tier permission modes and `petpilot doctor` CLI/REPL diagnostics work end-to-end');
   }
 }
 
