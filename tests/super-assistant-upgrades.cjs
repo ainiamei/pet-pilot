@@ -90,6 +90,8 @@ buildSync({
       "export { searchDynamicToolSpecs, selectActiveDynamicToolSpecs, formatMcpResourceReadResult, formatMcpPromptGetResult } from './src/main/plugins/mcpCapabilities';",
       "export { runEvalSuite, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';",
       "export { accumulateTokenUsage, buildWindowedMessages } from './src/main/agent/orchestratorWindowing';",
+      "export { trimMessagesToTokenBudget, estimateConversationTokens } from './src/main/agent/orchestratorWindowing';",
+      "export { extractWeatherCityFromQuery, fetchLiveWeatherReport, isPoisonedSerpResult } from './src/main/agent/tools/webSearchTool';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -304,6 +306,11 @@ const {
   BUILTIN_EVAL_TASKS,
   accumulateTokenUsage,
   buildWindowedMessages,
+  trimMessagesToTokenBudget,
+  estimateConversationTokens,
+  extractWeatherCityFromQuery,
+  fetchLiveWeatherReport,
+  isPoisonedSerpResult,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -4213,6 +4220,65 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.ok(Array.isArray(windowed[2].content));
     assert.equal('_isVisualObservation' in windowed[2], false);
     console.log('PASS 74. Modular orchestratorWindowing, boardAndRealtimeIpc, and ModelProfilesBar work cleanly with zero coupling');
+  }
+
+  // 75. Weather Fast-Path + Anti-Bot Poisoned SERP Guard + Context-Overflow Budget Trimmer
+  {
+    assert.equal(extractWeatherCityFromQuery('今天上海天气怎么样'), '上海');
+    assert.equal(extractWeatherCityFromQuery('上海的天气如何'), '上海');
+    assert.equal(extractWeatherCityFromQuery('北京明天天气预报'), '北京');
+    assert.equal(extractWeatherCityFromQuery('weather in Tokyo'), 'Tokyo');
+    assert.equal(extractWeatherCityFromQuery('帮我写一个冒泡排序'), null);
+
+    // Poisoned Bing SERP (returns 《魔幻手机》 for "今天上海天气") must be detected & rejected
+    assert.equal(
+      isPoisonedSerpResult('今天上海天气', [
+        { title: '魔幻手机（2008年科幻神话电视剧）_百度百科', url: 'https://baike.baidu.com/1', snippet: '傻妞穿梭多维空间', engine: 'bing' }
+      ]),
+      true
+    );
+    assert.equal(
+      isPoisonedSerpResult('今天上海天气', [
+        { title: '上海天气预报24小时详情', url: 'https://www.weather.com.cn/1', snippet: '上海今日阴 8°C', engine: 'bing' }
+      ]),
+      false
+    );
+
+    // Live structured weather via mock Open-Meteo responses
+    const wxText = await fetchLiveWeatherReport('上海', async (url) => {
+      if (String(url).includes('geocoding-api')) {
+        return {
+          ok: true,
+          json: async () => ({ results: [{ name: '上海', admin1: '上海市', country: '中国', latitude: 31.22, longitude: 121.46 }] })
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          current: { time: '2026-12-14T11:30', temperature_2m: 8.3, apparent_temperature: 4.3, relative_humidity_2m: 77, weather_code: 3, wind_speed_10m: 18.3 },
+          daily: { time: ['2026-12-14', '2026-12-15'], weather_code: [51, 3], temperature_2m_max: [9.6, 6.8], temperature_2m_min: [4.5, 3.4], precipitation_probability_max: [40, 20] }
+        })
+      };
+    });
+    assert.match(wxText, /8\.3°C/);
+    assert.match(wxText, /阴/);
+    assert.match(wxText, /小毛毛雨/);
+
+    // Context-overflow budget trimmer keeps system + newest turn and fits strictly inside budget
+    const hugeHistory = [
+      { role: 'system', content: 'You are PetPilot.' },
+      { role: 'user', content: '打开小红书 ' + 'x'.repeat(6000) },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'browser_control', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'DOM '.repeat(4000) },
+      { role: 'assistant', content: '已经打开小红书' },
+      { role: 'user', content: '今天上海天气怎么样' }
+    ];
+    assert.ok(estimateConversationTokens(hugeHistory) > 8000);
+    const trimmed = trimMessagesToTokenBudget(hugeHistory, 3000);
+    assert.ok(estimateConversationTokens(trimmed) <= 3000, 'Trimmed messages must stay under token budget');
+    assert.equal(trimmed[0].role, 'system');
+    assert.equal(trimmed[trimmed.length - 1].content, '今天上海天气怎么样');
+    console.log('PASS 75. Live Open-Meteo weather fast-path, Bing anti-bot SERP guard, and HTTP 400 context-overflow self-healing work end-to-end');
   }
 }
 

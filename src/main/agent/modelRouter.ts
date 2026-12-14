@@ -10,6 +10,7 @@ import { computeReasoningParams, extractCachedTokensFromUsage } from './parallel
 import { streamAnthropicChat } from './anthropicAdapter';
 import { streamGeminiChat } from './geminiAdapter';
 import { buildFailoverCandidates, enrichUsageWithCost, executeWithProfileFailover } from './costAndFailover';
+import { estimateConversationTokens, trimMessagesToTokenBudget } from './orchestratorWindowing';
 
 const visibleMatches = {
   type: 'object',
@@ -307,13 +308,18 @@ export class ModelRouter {
       deliberate: options?.deliberate
     });
     let allowReasoningEffort = Boolean(reasoningParams.cloudReasoningEffort);
+    // Proactively keep local bundled llama-server requests within its finite ctx window
+    let outboundMessages = bundled
+      ? trimMessagesToTokenBudget(cleanMessages, 11_000)
+      : normalizedMessages;
+    let contextTrimRetries = 0;
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
       const bodyObj: Record<string, unknown> = {
         model,
         stream: true,
         temperature: tools.length ? 0.2 : 0.4,
-        messages: bundled ? cleanMessages : normalizedMessages
+        messages: outboundMessages
       };
       if (bundled) {
         bodyObj.chat_template_kwargs = { enable_thinking: Boolean(reasoningParams.localEnableThinking) };
@@ -338,7 +344,7 @@ export class ModelRouter {
         signal
       }, bundled ? 240000 : cfg.provider === 'ollama' ? 120000 : undefined, headersMs);
 
-      if ((includeUsage || disableOllamaThinking || allowReasoningEffort) && res.status === 400) {
+      if (res.status === 400) {
         const errorText = await res.clone().text().catch(() => '');
         if ((disableOllamaThinking || allowReasoningEffort) && /reasoning.effort|thinking/i.test(errorText)) {
           await res.body?.cancel();
@@ -349,6 +355,22 @@ export class ModelRouter {
         if (includeUsage && /stream_options|include_usage/i.test(errorText)) {
           await res.body?.cancel();
           includeUsage = false;
+          continue;
+        }
+        if (
+          contextTrimRetries < 2 &&
+          /exceed_context_size|context_length_exceeded|maximum context length|available context size|too many tokens/i.test(errorText)
+        ) {
+          await res.body?.cancel();
+          contextTrimRetries++;
+          const ctxMatch = /available context size\s*\((\d+)\s*tokens?\)|maximum context length is\s*(\d+)/i.exec(errorText);
+          const serverCtx = ctxMatch ? Number(ctxMatch[1] || ctxMatch[2]) : 0;
+          const currentEst = estimateConversationTokens(outboundMessages);
+          const safeBudget =
+            serverCtx > 1000
+              ? Math.max(1600, Math.floor(serverCtx * (contextTrimRetries === 1 ? 0.58 : 0.38)))
+              : Math.max(1600, Math.floor(currentEst * 0.5));
+          outboundMessages = trimMessagesToTokenBudget(outboundMessages, safeBudget);
           continue;
         }
       }
