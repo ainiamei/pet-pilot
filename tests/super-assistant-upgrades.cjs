@@ -80,7 +80,8 @@ buildSync({
       "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
       "export { inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
       "export { runPostEditAutoDiagnostics, compactOldToolResult, applyMicroCompactionToMessages } from './src/main/agent/editDiagnosticsAndCompaction';",
-      "export { buildAnthropicMessagesRequest, streamAnthropicChat, upsertModelProfile, applyModelProfileToSettings, deleteModelProfile } from './src/main/agent/anthropicAdapter';"
+      "export { buildAnthropicMessagesRequest, streamAnthropicChat, upsertModelProfile, applyModelProfileToSettings, deleteModelProfile } from './src/main/agent/anthropicAdapter';",
+      "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -264,7 +265,8 @@ const {
   streamAnthropicChat,
   upsertModelProfile,
   applyModelProfileToSettings,
-  deleteModelProfile
+  deleteModelProfile,
+  PetPilotMcpServer
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -3542,6 +3544,53 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     const deleted = deleteModelProfile(switched, up.profile.id);
     assert.equal(deleted.modelProfiles.length, 0);
     console.log('PASS 65. Multi-Provider Model Profiles and native Anthropic /v1/messages adapter (caching + streaming tools) work end-to-end');
+  }
+
+  // 66. Round 4 P1-4: Standard MCP Server Export (`petpilot mcp-serve`: initialize, tools/list, tools/call, --read-only guard)
+  {
+    const { PassThrough } = require('node:stream');
+    const mcpWs = path.join(scratch, 'mcp-export-ws');
+    fs.mkdirSync(mcpWs, { recursive: true });
+    fs.writeFileSync(path.join(mcpWs, 'demo.ts'), 'export const val: number = 1;\n', 'utf-8');
+
+    const mcp = new PetPilotMcpServer({ cwd: mcpWs });
+    const inS = new PassThrough();
+    const outS = new PassThrough();
+    let rawOut = '';
+    outS.on('data', (d) => (rawOut += d.toString('utf-8')));
+    const detach = mcp.attachStdio(inS, outS);
+
+    inS.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+    inS.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    inS.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
+    inS.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'petpilot_apply_patch',
+          arguments: {
+            patch: '*** Begin Patch\n*** Update File: demo.ts\n@@\n-export const val: number = 1;\n+export const val: number = "bad";\n*** End Patch'
+          }
+        }
+      }) + '\n'
+    );
+    await new Promise((r) => setTimeout(r, 450));
+    detach();
+
+    const replies = rawOut.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(replies.length, 3, 'Notification must not emit a response');
+    assert.equal(replies[0].result.serverInfo.name, 'petpilot-mcp-server');
+    assert.ok(replies[1].result.tools.some((t) => t.name === 'petpilot_code_diagnostics'));
+    assert.match(replies[2].result.content[0].text, /TS2322/, 'MCP apply_patch should include post-edit auto-diagnostics');
+
+    // Read-only MCP server hides & blocks apply_patch
+    const roMcp = new PetPilotMcpServer({ cwd: mcpWs, readOnly: true });
+    assert.ok(!roMcp.listTools().some((t) => t.name === 'petpilot_apply_patch'));
+    const blockedCall = await roMcp.callTool('petpilot_apply_patch', { patch: '' });
+    assert.equal(blockedCall.isError, true);
+    console.log('PASS 66. Standard MCP stdio server (`petpilot mcp-serve`) exposes PetPilot tools with post-edit diagnostics and --read-only policy');
   }
 }
 

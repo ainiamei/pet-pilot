@@ -35,6 +35,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/tools/gitOpsTool.ts'),
     path.join(repoRoot, 'src/main/agent/headlessAgentEngine.ts'),
     path.join(repoRoot, 'src/main/agent/codexAppServer.ts'),
+    path.join(repoRoot, 'src/main/agent/petpilotMcpServer.ts'),
     path.join(repoRoot, 'src/main/agent/agentSkillsLoader.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
@@ -54,6 +55,7 @@ function loadBundledModules() {
           "export { executeGitOpsTool } from './src/main/agent/tools/gitOpsTool';",
           "export { runHeadlessCodexAgent, validateJsonAgainstSchema } from './src/main/agent/headlessAgentEngine';",
           "export { CodexAppServer, CliThreadStore } from './src/main/agent/codexAppServer';",
+          "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
           "export { getWorkspaceGitChanges } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
@@ -73,7 +75,7 @@ function loadBundledModules() {
 }
 
 const BOOLEAN_FLAGS = new Set([
-  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help'
+  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only'
 ]);
 
 function parseCliArgs(argv) {
@@ -133,6 +135,7 @@ async function main() {
         '  petpilot sessions [--json]                                           List persisted CLI sessions',
         '  petpilot chat    [--cwd <dir>] [--resume <id|--last>] [options]      Start interactive multi-turn terminal REPL',
         '  petpilot serve   [--stdio | --port <n>] [--token <secret>]           Start Codex-style JSON-RPC 2.0 App-Server',
+        '  petpilot mcp-serve [--cwd <dir>] [--read-only] [--allow-tools a,b]   Expose PetPilot tools as a standard MCP stdio server',
         '',
         'Agent Options:',
         '  --sandbox read-only|workspace-write|danger-full-access   Kernel Seatbelt sandbox tier (default: workspace-write)',
@@ -519,6 +522,20 @@ async function main() {
         : `PetPilot JSON-RPC 2.0 App-Server listening on ${httpSrv.url} (POST /rpc, GET /events, GET /health)`,
       asJson
     );
+    return;
+  }
+
+  if (cmd === 'mcp-serve') {
+    const allowTools = typeof flags['allow-tools'] === 'string'
+      ? flags['allow-tools'].split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const mcp = new core.PetPilotMcpServer({
+      cwd,
+      readOnly: Boolean(flags['read-only']),
+      allowTools
+    });
+    mcp.attachStdio(process.stdin, process.stdout);
+    process.stderr.write(`PetPilot MCP stdio server ready (cwd=${cwd}, tools=${mcp.listTools().length})\n`);
     return;
   }
 
