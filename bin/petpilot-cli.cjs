@@ -48,6 +48,8 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/codexConfigToml.ts'),
     path.join(repoRoot, 'src/main/agent/prCiTriage.ts'),
     path.join(repoRoot, 'src/main/agent/projectScaffoldInit.ts'),
+    path.join(repoRoot, 'src/main/agent/cliFormatter.ts'),
+    path.join(repoRoot, 'src/main/agent/customAgentsLoader.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -72,7 +74,9 @@ function loadBundledModules() {
           "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
           "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
           "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
-          "export { getWorkspaceGitChanges } from './src/main/agent/gitDiffWorkbench';",
+          "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
+          "export { discoverCustomAgents } from './src/main/agent/customAgentsLoader';",
+          "export { getWorkspaceGitChanges, getFileGitDiff } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
           "export { ActionUndoLedger } from './src/main/store/undoLedger';"
@@ -504,7 +508,7 @@ async function main() {
       process.env.OPENAI_API_KEY ||
       ''
     );
-    const model = String(
+    let model = String(
       flags.model ||
       loadedProfile?.mainModel ||
       thread?.model ||
@@ -514,6 +518,9 @@ async function main() {
     let sandboxMode = ['read-only', 'workspace-write', 'danger-full-access'].includes(String(flags.sandbox))
       ? String(flags.sandbox)
       : thread?.sandboxMode || 'workspace-write';
+    let sessionTokens = 0;
+    let sessionCached = 0;
+    let sessionCostUsd = 0;
 
     if (!thread) {
       thread = store.create({
@@ -526,8 +533,8 @@ async function main() {
       });
     }
 
-    process.stdout.write(`🐾 PetPilot Interactive REPL [${thread.id}] (${effectiveCwd} | sandbox=${sandboxMode})\n`);
-    process.stdout.write('输入任务直接对话，或使用 /diff /context /sandbox <mode> /plan /compact /verify /exit\n');
+    process.stdout.write(`🐾 PetPilot Interactive REPL [${thread.id}] (${effectiveCwd} | model=${model} | sandbox=${sandboxMode})\n`);
+    process.stdout.write('输入任务直接对话，或使用 /diff [file] /agents /config /model <m> /sandbox <mode> /plan /init /export /cost /compact /verify /exit\n');
 
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: Boolean(process.stdin.isTTY) });
     for await (const rawLine of rl) {
@@ -538,15 +545,74 @@ async function main() {
         break;
       }
       if (line === '/help') {
-        process.stdout.write('命令：/diff /context /sandbox <read-only|workspace-write|danger-full-access> /plan /compact /verify /exit\n');
+        process.stdout.write('命令：/diff [file] /agents /config /model <name> /sandbox <read-only|workspace-write|danger-full-access> /plan /init /export [md|json|jsonl] /cost /context /compact /verify /exit\n');
         continue;
       }
-      if (line === '/diff') {
-        const snap = core.getWorkspaceGitChanges(effectiveCwd, 'all');
+      if (line === '/diff' || line.startsWith('/diff ')) {
+        const fileArg = line.slice('/diff'.length).trim();
+        if (fileArg) {
+          const fd = core.getFileGitDiff(effectiveCwd, fileArg, 'all');
+          process.stdout.write(`${core.colorizeUnifiedDiff(fd.rawDiff || '(该文件无变更)')}\n`);
+        } else {
+          const snap = core.getWorkspaceGitChanges(effectiveCwd, 'all');
+          process.stdout.write(
+            snap.isGitRepo
+              ? `🌿 ${snap.branch} (+${snap.totalAdditions}/-${snap.totalDeletions}, ${snap.files.length} files)\n${snap.files.map((f) => `  ${f.status} ${f.path}`).join('\n') || '  (clean)'}\n`
+              : `${snap.error || '非 Git 仓库'}\n`
+          );
+        }
+        continue;
+      }
+      if (line === '/agents') {
+        const agents = core.discoverCustomAgents(effectiveCwd);
         process.stdout.write(
-          snap.isGitRepo
-            ? `🌿 ${snap.branch} (+${snap.totalAdditions}/-${snap.totalDeletions}, ${snap.files.length} files)\n${snap.files.map((f) => `  ${f.status} ${f.path}`).join('\n') || '  (clean)'}\n`
-            : `${snap.error || '非 Git 仓库'}\n`
+          agents.length
+            ? `🤖 已发现 ${agents.length} 个自定义子代理：\n${agents.map((a) => `  - ${a.name} [${a.scope}] ${a.description} (${a.sandboxMode || 'default'})`).join('\n')}\n`
+            : '暂无自定义子代理（运行 /init 可生成默认只读审阅子代理）。\n'
+        );
+        continue;
+      }
+      if (line === '/config') {
+        const cfg = core.loadLayeredCodexConfig(effectiveCwd);
+        process.stdout.write(
+          `⚙️ 分层配置来源 (${cfg.sources.length}): ${cfg.sources.join(' -> ') || '(使用默认配置)'}\n` +
+          `   model=${model} | provider=${provider} | sandbox=${sandboxMode} | shell_env=${cfg.shellEnvironmentPolicy.inherit || 'core'}\n`
+        );
+        continue;
+      }
+      if (line.startsWith('/model ')) {
+        const nextModel = line.slice('/model '.length).trim();
+        if (nextModel) {
+          model = nextModel;
+          thread.model = model;
+          store.save(thread);
+          process.stdout.write(`🧠 当前会话模型已切换为：${model}\n`);
+        }
+        continue;
+      }
+      if (line === '/init') {
+        const res = core.scaffoldCodexProject(effectiveCwd);
+        process.stdout.write(`${res.summary}\n`);
+        continue;
+      }
+      if (line === '/export' || line.startsWith('/export ')) {
+        const parts = line.split(/\s+/).slice(1);
+        const fmt = ['md', 'json', 'jsonl'].includes(parts[0]) ? parts[0] : 'md';
+        const outFile = parts[1] || (parts[0] && !['md', 'json', 'jsonl'].includes(parts[0]) ? parts[0] : '');
+        const txt = core.exportCliThreadTranscript(thread, fmt);
+        if (outFile) {
+          const dest = path.resolve(effectiveCwd, outFile);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, txt, 'utf-8');
+          process.stdout.write(`📤 已导出当前会话 (${fmt}) 至 ${dest}\n`);
+        } else {
+          process.stdout.write(txt);
+        }
+        continue;
+      }
+      if (line === '/cost') {
+        process.stdout.write(
+          `💰 本次 REPL 累计：${sessionTokens.toLocaleString()} tokens（缓存命中 ${sessionCached.toLocaleString()}）· 预估费用 $${sessionCostUsd.toFixed(4)}\n`
         );
         continue;
       }
@@ -607,9 +673,11 @@ async function main() {
         process.stdout.write('⚠️ 未配置 --base-url 或 PETPILOT_API_BASE，无法发送推理请求。\n');
         continue;
       }
+      const turnStart = Date.now();
       const res = await core.runHeadlessCodexAgent({
         prompt: line,
         cwd: effectiveCwd,
+        provider,
         baseUrl,
         apiKey,
         model,
@@ -621,7 +689,24 @@ async function main() {
       if (res.updatedMessages) thread.messages = res.updatedMessages.slice(-80);
       thread.turnCount += 1;
       store.save(thread);
+      if (res.usage) {
+        sessionTokens += res.usage.totalTokens || 0;
+        sessionCached += res.usage.cachedTokens || 0;
+        sessionCostUsd += res.usage.costUsd || 0;
+      }
       process.stdout.write(`${res.ok ? res.finalOutput : `⚠️ ${res.error}`}\n`);
+      process.stdout.write(
+        core.formatTurnFooterBar({
+          model,
+          provider: res.provider || provider,
+          rounds: res.rounds,
+          toolCallsCount: res.toolCallsCount,
+          durationMs: Date.now() - turnStart,
+          totalTokens: res.usage?.totalTokens,
+          cachedTokens: res.usage?.cachedTokens,
+          costUsd: res.usage?.costUsd
+        }) + '\n'
+      );
     }
     rl.close();
     return;

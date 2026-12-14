@@ -98,6 +98,7 @@ buildSync({
       "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
       "export { buildOpenAIResponsesRequest, extractOpenAIResponsesPayload, streamOpenAIResponsesChat } from './src/main/agent/openaiResponsesAdapter';",
       "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
+      "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -332,6 +333,8 @@ const {
   extractOpenAIResponsesPayload,
   streamOpenAIResponsesChat,
   scaffoldCodexProject,
+  colorizeUnifiedDiff,
+  formatTurnFooterBar,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -4782,6 +4785,52 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(second.created.length, 0);
     assert.equal(second.skipped.length, 3);
     console.log('PASS 83. `petpilot init` scaffolds tailored AGENTS.md, config.toml, and read-only code-reviewer subagent safely');
+  }
+
+  // 84. Codex Round 7 P1-4: ANSI Colored Diff Renderer + Rich Interactive `petpilot chat` REPL Commands
+  {
+    const { execFileSync } = require('node:child_process');
+    const sampleDiff = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new';
+    const colored = colorizeUnifiedDiff(sampleDiff, true);
+    assert.ok(colored.includes('\x1b[32m+new\x1b[0m'));
+    assert.ok(colored.includes('\x1b[31m-old\x1b[0m'));
+    assert.ok(colored.includes('\x1b[36m@@ -1 +1 @@\x1b[0m'));
+    assert.equal(colorizeUnifiedDiff(sampleDiff, false), sampleDiff);
+
+    const footer = formatTurnFooterBar({
+      model: 'gpt-5-codex',
+      provider: 'openai_responses',
+      rounds: 2,
+      toolCallsCount: 3,
+      durationMs: 1250,
+      totalTokens: 1500,
+      cachedTokens: 800,
+      costUsd: 0.0042,
+      useColor: false
+    });
+    assert.match(footer, /gpt-5-codex \(openai_responses\)/);
+    assert.match(footer, /\$0\.0042/);
+
+    // Drive interactive `petpilot chat` via stdin commands (/init, /agents, /config, /model, /cost, /exit)
+    const replWs = path.join(scratch, 'repl-rich-ws');
+    const replSessDir = path.join(scratch, 'repl-rich-sess');
+    fs.mkdirSync(replWs, { recursive: true });
+    const cliBin = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const replOut = execFileSync(
+      process.execPath,
+      [cliBin, 'chat', '--cwd', replWs, '--sessions-dir', replSessDir],
+      {
+        input: '/init\n/agents\n/config\n/model gpt-5-codex\n/cost\n/exit\n',
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        encoding: 'utf-8'
+      }
+    );
+    assert.match(replOut, /初始化 Codex 工程脚手架/);
+    assert.match(replOut, /code-reviewer/);
+    assert.match(replOut, /shell_env=core/);
+    assert.match(replOut, /gpt-5-codex/);
+    assert.match(replOut, /本次 REPL 累计/);
+    console.log('PASS 84. ANSI colored unified diff renderer and full interactive REPL commands (/init, /agents, /config, /model, /cost) work end-to-end');
   }
 }
 
