@@ -1720,7 +1720,7 @@ export async function executeBuiltinTool(
         command,
         ctx.currentCwd,
         ctx.workspaceDir,
-        { mode: sandboxMode, allowNetwork }
+        { mode: sandboxMode, allowNetwork, signal: ctx.signal }
       );
       ctx.setCurrentCwd(res.newCwd);
       ctx.onTerminalLog({

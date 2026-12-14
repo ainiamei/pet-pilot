@@ -24,6 +24,7 @@ export type HeadlessEventType =
   | 'session.started'
   | 'turn.round'
   | 'tool.call'
+  | 'tool.output'
   | 'tool.result'
   | 'patch.applied'
   | 'verify.result'
@@ -848,7 +849,12 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
                 toolOk = false;
                 resultText = `ExecPolicy 拦截危险命令：${policy.reason}`;
               } else {
-                const runRes = await shell.runCommand(command, currentCwd, cwd, { mode: sandboxMode, allowNetwork });
+                const runRes = await shell.runCommand(command, currentCwd, cwd, {
+                  mode: sandboxMode,
+                  allowNetwork,
+                  signal: opts.signal,
+                  onOutputChunk: (chunk, stream) => emit('tool.output', { id: item.id, name, stream, chunk })
+                });
                 currentCwd = runRes.newCwd;
                 toolOk = runRes.exitCode === 0;
                 resultText = `[cwd: ${runRes.newCwd} | exit: ${runRes.exitCode}]\n${runRes.output}`;
@@ -876,7 +882,12 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
                   {
                     workspaceDir: cwd,
                     runCommand: async (command) => {
-                      const r = await shell.runCommand(command, currentCwd, cwd, { mode: sandboxMode, allowNetwork });
+                      const r = await shell.runCommand(command, currentCwd, cwd, {
+                        mode: sandboxMode,
+                        allowNetwork,
+                        signal: opts.signal,
+                        onOutputChunk: (chunk, stream) => emit('tool.output', { id: item.id, name, stream, chunk })
+                      });
                       return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
                     }
                   }

@@ -1,4 +1,4 @@
-import { exec, execFile } from 'child_process';
+import { exec, execFile, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
@@ -9,12 +9,16 @@ import { buildSanitizedShellEnv } from '../security/shellEnvPolicy';
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 const CWD_SENTINEL = '__PETPILOT_CWD_MARKER__';
+const MAX_SHELL_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 export interface ShellSandboxOptions {
   mode: SandboxMode;
   allowNetwork?: boolean;
   extraWritablePaths?: string[];
   envPolicy?: ShellEnvPolicyConfig;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
 }
 
 export interface ShellRunResult {
@@ -25,6 +29,7 @@ export interface ShellRunResult {
   sandboxed?: boolean;
   sandboxMode?: SandboxMode;
   sandboxViolation?: boolean;
+  aborted?: boolean;
 }
 
 function escapeSeatbeltPath(targetPath: string): string {
@@ -96,6 +101,117 @@ export class StatefulWorkspaceTools {
       sandboxOpts.envPolicy ?? loadLayeredCodexConfig(wsRoot).shellEnvironmentPolicy;
     const { env: sanitizedEnv } = buildSanitizedShellEnv(process.env, effectiveEnvPolicy);
 
+    const timeoutMs = Math.max(1000, sandboxOpts.timeoutMs ?? 45000);
+
+    const spawnStreaming = (
+      bin: string,
+      spawnArgs: string[],
+      sandboxUsed: boolean
+    ): Promise<ShellRunResult> =>
+      new Promise((resolve) => {
+        let stdout = '';
+        let stderr = '';
+        let totalBytes = 0;
+        let truncated = false;
+        let finished = false;
+        let aborted = false;
+
+        const child = spawn(bin, spawnArgs, {
+          cwd: safeCwd,
+          env: sanitizedEnv,
+          windowsHide: true,
+          detached: process.platform !== 'win32',
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+
+        const killTree = (sig: NodeJS.Signals = 'SIGTERM') => {
+          if (!child.pid) return;
+          try {
+            if (process.platform !== 'win32') {
+              process.kill(-child.pid, sig);
+            } else {
+              child.kill(sig);
+            }
+          } catch {
+            try {
+              child.kill(sig);
+            } catch {}
+          }
+        };
+
+        const forceKillAfterDelay = () => {
+          killTree('SIGTERM');
+          const hard = setTimeout(() => {
+            if (!finished) killTree('SIGKILL');
+          }, 350);
+          hard.unref?.();
+        };
+
+        const timer = setTimeout(() => {
+          if (!finished) {
+            aborted = true;
+            stderr += `\n[Command timed out after ${timeoutMs}ms]`;
+            forceKillAfterDelay();
+          }
+        }, timeoutMs);
+        timer.unref?.();
+
+        const onAbort = () => {
+          if (!finished) {
+            aborted = true;
+            stderr += '\n[Command aborted by user/signal]';
+            forceKillAfterDelay();
+          }
+        };
+        if (sandboxOpts.signal) {
+          if (sandboxOpts.signal.aborted) {
+            onAbort();
+          } else {
+            sandboxOpts.signal.addEventListener('abort', onAbort, { once: true });
+          }
+        }
+
+        const handleData = (buf: Buffer, stream: 'stdout' | 'stderr') => {
+          const text = buf.toString('utf-8');
+          if (sandboxOpts.onOutputChunk) {
+            const visible = text
+              .split(/\r?\n/)
+              .filter((l) => !l.includes(CWD_SENTINEL))
+              .join('\n');
+            if (visible) sandboxOpts.onOutputChunk(visible, stream);
+          }
+          if (totalBytes < MAX_SHELL_OUTPUT_BYTES) {
+            totalBytes += buf.length;
+            if (stream === 'stdout') stdout += text;
+            else stderr += text;
+          } else if (!truncated) {
+            truncated = true;
+            stderr += '\n[Output truncated: exceeded 4MB buffer limit]';
+          }
+        };
+
+        child.stdout?.on('data', (chunk: Buffer) => handleData(chunk, 'stdout'));
+        child.stderr?.on('data', (chunk: Buffer) => handleData(chunk, 'stderr'));
+
+        const finalize = (code: number) => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          sandboxOpts.signal?.removeEventListener('abort', onAbort);
+          const parsed = this.parseShellOut(stdout, stderr, code, safeCwd, startTs, sandboxUsed, sandboxOpts.mode);
+          if (aborted) parsed.aborted = true;
+          resolve(parsed);
+        };
+
+        child.on('error', (err) => {
+          stderr += (stderr ? '\n' : '') + (err?.message || String(err));
+          finalize(1);
+        });
+        child.on('close', (code) => {
+          finalize(aborted ? 130 : typeof code === 'number' ? code : 1);
+        });
+      });
+
     if (process.platform === 'win32') {
       const wrapped = [
         '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
@@ -107,59 +223,25 @@ export class StatefulWorkspaceTools {
         'exit $pilotExitCode'
       ].join('\n');
       const encoded = Buffer.from(wrapped, 'utf16le').toString('base64');
-      try {
-        const { stdout, stderr } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
-          cwd: safeCwd,
-          env: sanitizedEnv,
-          windowsHide: true,
-          timeout: 45000,
-          maxBuffer: 4 * 1024 * 1024
-        });
-        return this.parseShellOut(stdout, stderr, 0, safeCwd, startTs, false, sandboxOpts.mode);
-      } catch (err: any) {
-        return this.parseShellOut(
-          err.stdout || '',
-          err.stderr || err.message || '',
-          typeof err.code === 'number' ? err.code : 1,
-          safeCwd,
-          startTs,
-          false,
-          sandboxOpts.mode
-        );
-      }
-    } else {
-      const innerScript = `${command}\n__ec=$?\necho "${CWD_SENTINEL}$(pwd)"\nexit $__ec`;
-      let finalCmd = innerScript;
-      let sandboxUsed = false;
-
-      if (sandboxOpts.mode !== 'danger-full-access' && fs.existsSync('/usr/bin/sandbox-exec')) {
-        const profile = buildSeatbeltProfile(wsRoot, sandboxOpts);
-        const b64Script = Buffer.from(innerScript, 'utf-8').toString('base64');
-        finalCmd = `/usr/bin/sandbox-exec -p '${profile.replace(/'/g, "'\\''")}' /bin/zsh -c "echo ${b64Script} | base64 -d | /bin/zsh"`;
-        sandboxUsed = true;
-      }
-
-      try {
-        const { stdout, stderr } = await execAsync(finalCmd, {
-          cwd: safeCwd,
-          env: sanitizedEnv,
-          shell: '/bin/zsh',
-          timeout: 45000,
-          maxBuffer: 4 * 1024 * 1024
-        });
-        return this.parseShellOut(stdout, stderr, 0, safeCwd, startTs, sandboxUsed, sandboxOpts.mode);
-      } catch (err: any) {
-        return this.parseShellOut(
-          err.stdout || '',
-          err.stderr || err.message || '',
-          typeof err.code === 'number' ? err.code : 1,
-          safeCwd,
-          startTs,
-          sandboxUsed,
-          sandboxOpts.mode
-        );
-      }
+      return await spawnStreaming(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        false
+      );
     }
+
+    const innerScript = `${command}\n__ec=$?\necho "${CWD_SENTINEL}$(pwd)"\nexit $__ec`;
+    if (sandboxOpts.mode !== 'danger-full-access' && fs.existsSync('/usr/bin/sandbox-exec')) {
+      const profile = buildSeatbeltProfile(wsRoot, sandboxOpts);
+      const b64Script = Buffer.from(innerScript, 'utf-8').toString('base64');
+      return await spawnStreaming(
+        '/usr/bin/sandbox-exec',
+        ['-p', profile, '/bin/zsh', '-c', `echo ${b64Script} | base64 -d | /bin/zsh`],
+        true
+      );
+    }
+
+    return await spawnStreaming('/bin/zsh', ['-c', innerScript], false);
   }
 
   private parseShellOut(

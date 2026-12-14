@@ -4707,6 +4707,43 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(hRes.usage.cachedTokens, 180);
     console.log('PASS 81. Native OpenAI Responses API (/v1/responses) supports streaming tool calls, reasoning effort, caching, and headless execution');
   }
+
+  // 82. Codex Round 7 P0-2: Live Streaming Shell Output (`onOutputChunk`) & Immediate Process-Group AbortSignal Cancellation
+  {
+    const sh = new StatefulWorkspaceTools();
+    const streamedChunks = [];
+    const liveRes = await sh.runCommand(
+      'echo "STREAM_LINE_1"; sleep 0.15; echo "STREAM_LINE_2"',
+      scratch,
+      scratch,
+      {
+        mode: 'workspace-write',
+        allowNetwork: false,
+        onOutputChunk: (chunk, stream) => {
+          streamedChunks.push({ chunk, stream, at: Date.now() });
+        }
+      }
+    );
+    assert.equal(liveRes.exitCode, 0);
+    assert.ok(streamedChunks.length >= 2, `Expected >=2 incremental chunks, got ${streamedChunks.length}`);
+    assert.match(streamedChunks.map((c) => c.chunk).join(''), /STREAM_LINE_1/);
+    assert.match(streamedChunks.map((c) => c.chunk).join(''), /STREAM_LINE_2/);
+    assert.ok(!streamedChunks.some((c) => c.chunk.includes('__PETPILOT_CWD_MARKER__')), 'Internal CWD sentinel must not leak to live chunks');
+
+    // Immediate process-group cancellation via AbortSignal
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 220);
+    const t0 = Date.now();
+    const abortedRes = await sh.runCommand('sleep 15', scratch, scratch, {
+      mode: 'workspace-write',
+      allowNetwork: false,
+      signal: ac.signal
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(abortedRes.aborted, true);
+    assert.ok(elapsed < 3000, `Expected immediate abort under 3s, took ${elapsed}ms`);
+    console.log('PASS 82. Streaming spawn shell delivers incremental output chunks and terminates child process groups immediately on AbortSignal');
+  }
 }
 
 app.whenReady().then(async () => {
