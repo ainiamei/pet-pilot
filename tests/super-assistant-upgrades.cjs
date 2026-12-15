@@ -120,6 +120,7 @@ buildSync({
       "export { query as sdkQuery, runQuery as sdkRunQuery, renderInteractiveHtmlReplay } from './src/sdk/index';",
       "export { executeDeterministicFastLane } from './src/main/agent/orchestratorFastLanes';",
       "export { registerLicenseIpc, LICENSE_IPC_CHANNELS } from './src/main/ipc/licenseIpc';",
+      "export { runPreReleaseSmokeGate, formatSmokeGateReport } from './src/main/agent/liveSmokeGate';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -425,6 +426,8 @@ const {
   executeDeterministicFastLane,
   registerLicenseIpc,
   LICENSE_IPC_CHANNELS,
+  runPreReleaseSmokeGate,
+  formatSmokeGateReport,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6208,6 +6211,53 @@ rl.on('line', (l) => {
     assert.equal(handlers.get('pilot:license-status')().activated, false);
     assert.equal(broadcasts.length, 2);
     console.log('PASS 104. Modular orchestratorFastLanes.ts and licenseIpc.ts execute cleanly in isolation');
+  }
+
+  // 105. Round 11 P1-4: Pre-Release Live/Offline Smoke Acceptance Gate (`npm run eval:smoke`)
+  {
+    const projectRoot = path.resolve(__dirname, '..');
+    // Offline smoke gate + mocked healthy live LLM ping
+    const okReport = await runPreReleaseSmokeGate({
+      cwd: projectRoot,
+      live: true,
+      liveEndpoint: 'https://mock-llm.local/v1',
+      liveModel: 'gpt-4o-mini',
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ choices: [{ message: { content: 'SMOKE_OK' } }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+    });
+    assert.equal(okReport.ok, true, formatSmokeGateReport(okReport));
+    assert.equal(okReport.summary.fail, 0);
+    assert.equal(okReport.summary.pass, 5);
+    assert.match(formatSmokeGateReport(okReport), /PASS/);
+
+    // Mocked HTTP 400 live LLM failure must fail the gate cleanly
+    const failReport = await runPreReleaseSmokeGate({
+      cwd: projectRoot,
+      live: true,
+      liveEndpoint: 'https://mock-llm.local/v1',
+      liveModel: 'bad-model',
+      fetchImpl: async () => new Response('invalid model', { status: 400 })
+    });
+    assert.equal(failReport.ok, false);
+    const liveCheck = failReport.checks.find((c) => c.id === 'live-llm-ping');
+    assert.equal(liveCheck?.status, 'fail');
+    assert.match(liveCheck?.detail || '', /HTTP 400/);
+
+    // Verify CLI script (`build/live-smoke-eval.cjs --json`) runs cleanly under Node
+    const { execFileSync } = require('node:child_process');
+    const cliOut = execFileSync(process.execPath, [path.join(projectRoot, 'build/live-smoke-eval.cjs'), '--json'], {
+      cwd: projectRoot,
+      encoding: 'utf-8',
+      timeout: 30_000,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+    });
+    const parsedCli = JSON.parse(cliOut);
+    assert.equal(parsedCli.ok, true);
+    assert.equal(parsedCli.summary.fail, 0);
+    console.log('PASS 105. Pre-release smoke acceptance gate (eval:smoke) verifies Golden Eval, Doctor, Ed25519 license, tool surface, and live LLM ping');
   }
 }
 
