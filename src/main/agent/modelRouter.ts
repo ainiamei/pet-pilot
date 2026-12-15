@@ -49,6 +49,7 @@ export interface LLMStreamResult {
   toolCalls: LLMToolCall[];
   usage: TokenUsage;
   bundled?: boolean;
+  responseId?: string;
   thinkingBlocks?: ThinkingBlock[];
 }
 
@@ -58,6 +59,8 @@ interface ChatStreamOptions {
   deliberate?: boolean;
   fastReply?: boolean;
   replyLanguage?: string;
+  previousResponseId?: string;
+  promptCacheKey?: string;
 }
 
 export class ModelRouter {
@@ -298,7 +301,13 @@ export class ModelRouter {
         signal,
         overrideModel,
         onAccepted,
-        headersMs
+        headersMs,
+        undefined,
+        {
+          previousResponseId: options?.previousResponseId,
+          promptCacheKey: options?.promptCacheKey,
+          includeEncryptedReasoning: true
+        }
       );
       this.usageListener.getStore()?.(result.usage);
       return result;

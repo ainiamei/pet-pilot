@@ -121,6 +121,7 @@ buildSync({
       "export { executeDeterministicFastLane } from './src/main/agent/orchestratorFastLanes';",
       "export { registerLicenseIpc, LICENSE_IPC_CHANNELS } from './src/main/ipc/licenseIpc';",
       "export { runPreReleaseSmokeGate, formatSmokeGateReport } from './src/main/agent/liveSmokeGate';",
+      "export { sliceIncrementalMessagesForResponses, compactOpenAIResponsesChain } from './src/main/agent/openaiResponsesAdapter';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -428,6 +429,8 @@ const {
   LICENSE_IPC_CHANNELS,
   runPreReleaseSmokeGate,
   formatSmokeGateReport,
+  sliceIncrementalMessagesForResponses,
+  compactOpenAIResponsesChain,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6258,6 +6261,100 @@ rl.on('line', (l) => {
     assert.equal(parsedCli.ok, true);
     assert.equal(parsedCli.summary.fail, 0);
     console.log('PASS 105. Pre-release smoke acceptance gate (eval:smoke) verifies Golden Eval, Doctor, Ed25519 license, tool surface, and live LLM ping');
+  }
+
+  // 106. Round 12 P0-1: Stateful OpenAI Responses API (previous_response_id delta chaining, prompt_cache_key, encrypted_content, /responses/compact)
+  {
+    const deltaReq = buildOpenAIResponsesRequest(
+      { baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test', mainModel: 'gpt-5-codex', reasoningEffort: 'high' },
+      [
+        { role: 'system', content: 'SYS' },
+        { role: 'user', content: 'Turn 1 prompt' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', content: 'export const x = 1;' }
+      ],
+      [],
+      { previousResponseId: 'resp_001', promptCacheKey: 'petpilot:sess_106', includeEncryptedReasoning: true }
+    );
+    assert.equal(deltaReq.body.previous_response_id, 'resp_001');
+    assert.equal(deltaReq.body.prompt_cache_key, 'petpilot:sess_106');
+    assert.deepEqual(deltaReq.body.include, ['reasoning.encrypted_content']);
+    assert.equal(deltaReq.body.input.length, 1, 'Delta chaining must send only trailing function_call_output');
+    assert.equal(deltaReq.body.input[0].type, 'function_call_output');
+
+    // Full-history reasoning encrypted_content round-trip
+    const fullReq = buildOpenAIResponsesRequest(
+      { baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test', mainModel: 'gpt-5-codex' },
+      [
+        { role: 'user', content: 'Analyze' },
+        { role: 'assistant', content: 'Done', thinkingBlocks: [{ type: 'thinking', thinking: 'Step 1', signature: 'enc_blob_xyz', provider: 'openai' }] },
+        { role: 'user', content: 'Next' }
+      ],
+      [],
+      { includeEncryptedReasoning: true }
+    );
+    assert.ok(fullReq.body.input.some((it) => it.type === 'reasoning' && it.encrypted_content === 'enc_blob_xyz'));
+
+    // Server-side /responses/compact
+    const cmpRes = await compactOpenAIResponsesChain(
+      { baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test', mainModel: 'gpt-5-codex' },
+      'resp_001',
+      async (url, init) => {
+        assert.match(String(url), /\/responses\/compact$/);
+        const parsed = JSON.parse(String(init.body));
+        assert.equal(parsed.previous_response_id, 'resp_001');
+        return new Response(JSON.stringify({ id: 'resp_compacted_002' }), { status: 200 });
+      }
+    );
+    assert.equal(cmpRes.ok, true);
+    assert.equal(cmpRes.responseId, 'resp_compacted_002');
+
+    // Headless 2-round Responses chaining verifies round 2 receives previous_response_id + prompt_cache_key
+    const respWs = path.join(scratch, 'r12-resp-chain');
+    fs.mkdirSync(respWs, { recursive: true });
+    fs.writeFileSync(path.join(respWs, 'hello.txt'), 'WORLD_106', 'utf-8');
+    const seenBodies = [];
+    const chainRes = await runHeadlessCodexAgent({
+      prompt: 'Read hello.txt',
+      cwd: respWs,
+      provider: 'openai_responses',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-5-codex',
+      threadId: 'thr_106',
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        seenBodies.push(body);
+        if (seenBodies.length === 1) {
+          return new Response(
+            JSON.stringify({
+              id: 'resp_round_1',
+              output: [
+                { type: 'reasoning', encrypted_content: 'enc_r1', summary: [{ text: 'Need hello.txt' }] },
+                { type: 'function_call', call_id: 'call_r1', name: 'read_file', arguments: '{"path":"hello.txt"}' }
+              ],
+              usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'resp_round_2',
+            output: [{ type: 'message', content: [{ type: 'output_text', text: 'Read WORLD_106 successfully.' }] }],
+            usage: { input_tokens: 30, output_tokens: 10, total_tokens: 40, input_tokens_details: { cached_tokens: 25 } }
+          }),
+          { status: 200 }
+        );
+      }
+    });
+    assert.equal(chainRes.ok, true, chainRes.error);
+    assert.equal(seenBodies.length, 2);
+    assert.equal(seenBodies[0].prompt_cache_key, 'petpilot:thr_106');
+    assert.equal(seenBodies[1].previous_response_id, 'resp_round_1');
+    assert.equal(seenBodies[1].input.length, 1);
+    assert.equal(seenBodies[1].input[0].type, 'function_call_output');
+    console.log('PASS 106. Stateful OpenAI Responses API (previous_response_id delta chaining, prompt_cache_key, encrypted_content, /responses/compact) works end-to-end');
   }
 }
 

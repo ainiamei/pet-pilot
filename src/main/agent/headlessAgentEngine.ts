@@ -568,6 +568,9 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
     };
   };
 
+  let lastResponseId: string | undefined;
+  const promptCacheKey = `petpilot:${opts.threadId || path.basename(cwd)}`;
+
   try {
     for (let round = 1; round <= maxRounds; round++) {
       if (opts.signal?.aborted) {
@@ -721,7 +724,13 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           },
           compactedMsgs,
           activeTools as any,
-          { overrideModel: opts.model, stream: false }
+          {
+            overrideModel: opts.model,
+            stream: false,
+            previousResponseId: lastResponseId,
+            promptCacheKey,
+            includeEncryptedReasoning: true
+          }
         );
         const resp = await doFetch(req.endpoint, {
           method: 'POST',
@@ -748,6 +757,10 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           });
         }
         const extracted = extractOpenAIResponsesPayload(data);
+        if (extracted.responseId) lastResponseId = extracted.responseId;
+        if (roundThinkingBlocks.length === 0 && extracted.thinkingBlocks.length > 0) {
+          roundThinkingBlocks = extracted.thinkingBlocks;
+        }
         content = extracted.text;
         toolCalls = extracted.toolCalls.map((tc) => ({
           id: tc.id,

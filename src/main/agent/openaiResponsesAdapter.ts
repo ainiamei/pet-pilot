@@ -1,6 +1,36 @@
 import type { AIModelConfig, TokenUsage } from '../../shared/types';
+import type { ThinkingBlock } from './adaptiveThinking';
 import type { LLMStreamResult, LLMToolCall, LLMToolSpec } from './modelRouter';
 import { assertModelResponse, modelFetch, streamInterruption } from './modelTransport';
+
+export interface OpenAIResponsesRequestOptions {
+  overrideModel?: string;
+  stream?: boolean;
+  previousResponseId?: string;
+  promptCacheKey?: string;
+  includeEncryptedReasoning?: boolean;
+  deltaOnly?: boolean;
+  store?: boolean;
+}
+
+/**
+ * When continuing a stateful OpenAI Responses chain (`previous_response_id`),
+ * slices only the trailing delta messages after the last assistant turn so we do not
+ * re-send already-persisted conversation history.
+ */
+export function sliceIncrementalMessagesForResponses(messages: any[]): any[] {
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  if (lastAssistantIdx < 0) return messages;
+  const systemMsgs = messages.filter((m) => m?.role === 'system');
+  const trailing = messages.slice(lastAssistantIdx + 1).filter((m) => m?.role !== 'system');
+  return trailing.length > 0 ? [...systemMsgs, ...trailing] : messages;
+}
 
 export interface OpenAIResponsesRequestPayload {
   endpoint: string;
@@ -42,15 +72,20 @@ export function buildOpenAIResponsesRequest(
   cfg: Pick<AIModelConfig, 'baseUrl' | 'apiKey' | 'mainModel' | 'reasoningEffort' | 'workspaceId'>,
   messages: any[],
   tools: LLMToolSpec[],
-  options?: { overrideModel?: string; stream?: boolean; previousResponseId?: string }
+  options?: OpenAIResponsesRequestOptions
 ): OpenAIResponsesRequestPayload {
   const endpoint = normalizeResponsesEndpoint(cfg.baseUrl);
   const model = options?.overrideModel || cfg.mainModel || 'gpt-5-codex';
 
+  const effectiveMessages =
+    options?.previousResponseId && options?.deltaOnly !== false
+      ? sliceIncrementalMessagesForResponses(messages)
+      : messages;
+
   const systemParts: string[] = [];
   const inputItems: Array<Record<string, unknown>> = [];
 
-  for (const msg of messages) {
+  for (const msg of effectiveMessages) {
     if (!msg) continue;
     if (msg.role === 'system') {
       const txt = typeof msg.content === 'string' ? msg.content.trim() : '';
@@ -68,6 +103,17 @@ export function buildOpenAIResponsesRequest(
     }
 
     if (msg.role === 'assistant') {
+      if (Array.isArray(msg.thinkingBlocks)) {
+        for (const tb of msg.thinkingBlocks as ThinkingBlock[]) {
+          if (tb?.signature && (tb.provider === 'openai' || !tb.provider)) {
+            inputItems.push({
+              type: 'reasoning',
+              encrypted_content: tb.signature,
+              ...(tb.thinking ? { summary: [{ type: 'summary_text', text: tb.thinking }] } : { summary: [] })
+            });
+          }
+        }
+      }
       if (typeof msg.content === 'string' && msg.content.trim()) {
         inputItems.push({
           type: 'message',
@@ -117,11 +163,20 @@ export function buildOpenAIResponsesRequest(
   if (options?.previousResponseId) {
     body.previous_response_id = options.previousResponseId;
   }
+  if (options?.promptCacheKey?.trim()) {
+    body.prompt_cache_key = options.promptCacheKey.trim();
+  }
+  if (typeof options?.store === 'boolean') {
+    body.store = options.store;
+  }
   if (cfg.reasoningEffort) {
     body.reasoning = {
       effort: cfg.reasoningEffort,
       summary: 'auto'
     };
+  }
+  if (options?.includeEncryptedReasoning || Boolean(cfg.reasoningEffort)) {
+    body.include = ['reasoning.encrypted_content'];
   }
   if (tools.length > 0) {
     body.tools = tools.map((t) => ({
@@ -150,11 +205,13 @@ export function extractOpenAIResponsesPayload(payload: any): {
   responseId?: string;
   text: string;
   reasoningSummary: string;
+  thinkingBlocks: ThinkingBlock[];
   toolCalls: LLMToolCall[];
   usage: TokenUsage;
 } {
   let text = '';
   let reasoningSummary = '';
+  const thinkingBlocks: ThinkingBlock[] = [];
   const toolCalls: LLMToolCall[] = [];
   const output = Array.isArray(payload?.output) ? payload.output : [];
 
@@ -165,9 +222,23 @@ export function extractOpenAIResponsesPayload(payload: any): {
           text += part.text;
         }
       }
-    } else if (item?.type === 'reasoning' && Array.isArray(item.summary)) {
-      for (const s of item.summary) {
-        if (typeof s?.text === 'string') reasoningSummary += (reasoningSummary ? '\n' : '') + s.text;
+    } else if (item?.type === 'reasoning') {
+      let itemText = '';
+      if (Array.isArray(item.summary)) {
+        for (const s of item.summary) {
+          if (typeof s?.text === 'string') {
+            itemText += (itemText ? '\n' : '') + s.text;
+            reasoningSummary += (reasoningSummary ? '\n' : '') + s.text;
+          }
+        }
+      }
+      if (itemText || typeof item.encrypted_content === 'string') {
+        thinkingBlocks.push({
+          type: itemText ? 'thinking' : 'redacted_thinking',
+          thinking: itemText || undefined,
+          signature: typeof item.encrypted_content === 'string' ? item.encrypted_content : undefined,
+          provider: 'openai'
+        });
       }
     } else if (item?.type === 'function_call' && typeof item.name === 'string') {
       toolCalls.push({
@@ -192,6 +263,7 @@ export function extractOpenAIResponsesPayload(payload: any): {
     responseId: typeof payload?.id === 'string' ? payload.id : undefined,
     text,
     reasoningSummary,
+    thinkingBlocks,
     toolCalls,
     usage: {
       promptTokens,
@@ -203,6 +275,40 @@ export function extractOpenAIResponsesPayload(payload: any): {
   };
 }
 
+/**
+ * Invokes OpenAI `/v1/responses/compact` to compress a long stateful response chain server-side.
+ * Gracefully returns `{ ok: false }` if the upstream proxy does not support `/responses/compact`.
+ */
+export async function compactOpenAIResponsesChain(
+  cfg: Pick<AIModelConfig, 'baseUrl' | 'apiKey' | 'mainModel' | 'workspaceId'>,
+  previousResponseId: string,
+  fetchImpl?: typeof fetch
+): Promise<{ ok: boolean; responseId?: string; error?: string }> {
+  const endpoint = `${normalizeResponsesEndpoint(cfg.baseUrl)}/compact`;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (cfg.apiKey?.trim()) headers.Authorization = `Bearer ${cfg.apiKey.trim()}`;
+  if (cfg.workspaceId?.trim()) headers['OpenAI-Project'] = cfg.workspaceId.trim();
+  const doFetch = fetchImpl || fetch;
+  try {
+    const res = await doFetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: cfg.mainModel || 'gpt-5-codex',
+        previous_response_id: previousResponseId
+      })
+    });
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}` };
+    }
+    const data: any = await res.json();
+    const nextId = typeof data?.id === 'string' ? data.id : undefined;
+    return nextId ? { ok: true, responseId: nextId } : { ok: false, error: 'missing compacted response id' };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
 export async function streamOpenAIResponsesChat(
   cfg: AIModelConfig,
   messages: any[],
@@ -212,11 +318,15 @@ export async function streamOpenAIResponsesChat(
   overrideModel?: string,
   onAccepted?: () => void,
   headersMs?: number,
-  fetchImpl?: typeof fetch
+  fetchImpl?: typeof fetch,
+  extra?: Pick<OpenAIResponsesRequestOptions, 'previousResponseId' | 'promptCacheKey' | 'includeEncryptedReasoning'>
 ): Promise<LLMStreamResult> {
   const req = buildOpenAIResponsesRequest(cfg, messages, tools, {
     overrideModel,
-    stream: true
+    stream: true,
+    previousResponseId: extra?.previousResponseId,
+    promptCacheKey: extra?.promptCacheKey,
+    includeEncryptedReasoning: extra?.includeEncryptedReasoning ?? true
   });
 
   const res = fetchImpl
@@ -246,6 +356,8 @@ export async function streamOpenAIResponsesChat(
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let content = '';
+  let responseId: string | undefined;
+  let thinkingBlocks: ThinkingBlock[] = [];
   const pendingCalls = new Map<string, { id: string; name: string; args: string }>();
   const finalizedCalls: LLMToolCall[] = [];
   let latestUsage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimated: true };
@@ -269,7 +381,9 @@ export async function streamOpenAIResponsesChat(
         }
 
         const type = String(ev?.type || '');
-        if (type === 'response.output_text.delta' && typeof ev.delta === 'string') {
+        if (type === 'response.created' && typeof ev?.response?.id === 'string') {
+          responseId = ev.response.id;
+        } else if (type === 'response.output_text.delta' && typeof ev.delta === 'string') {
           content += ev.delta;
           onDelta(ev.delta);
         } else if (type === 'response.output_item.added' && ev.item?.type === 'function_call') {
@@ -297,6 +411,8 @@ export async function streamOpenAIResponsesChat(
           });
         } else if (type === 'response.completed' && ev.response) {
           const extracted = extractOpenAIResponsesPayload(ev.response);
+          if (extracted.responseId) responseId = extracted.responseId;
+          if (extracted.thinkingBlocks.length > 0) thinkingBlocks = extracted.thinkingBlocks;
           if (extracted.usage.totalTokens > 0) latestUsage = extracted.usage;
           if (!content && extracted.text) {
             content = extracted.text;
@@ -326,6 +442,8 @@ export async function streamOpenAIResponsesChat(
   return {
     content,
     toolCalls: finalizedCalls,
-    usage: latestUsage
+    usage: latestUsage,
+    ...(responseId ? { responseId } : {}),
+    ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {})
   };
 }

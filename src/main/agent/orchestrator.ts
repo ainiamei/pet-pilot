@@ -1742,6 +1742,7 @@ ${message.attachmentDescription}` : '';
       let escalatedToCloud = false;
       let escalatedAiConfig: AIModelConfig | undefined;
       let localAntiStuckCount = 0;
+      let lastResponseId: string | undefined;
       if (planModeActive && !assistantMsg.routeBadge) {
         assistantMsg.routeBadge = '🧭 只读规划模式 (Plan Mode)';
       }
@@ -1877,7 +1878,8 @@ ${message.attachmentDescription}` : '';
             if (!lookupMissing.length && !recoverySurface) appendReply(delta);
           },
           abortController.signal, undefined, { interactive, onFirstResponse: markModel,
-            deliberate: Boolean(repairTools && !interactive), replyLanguage: replyLanguageCue(original.content, settings.ai.systemPrompt) }
+            deliberate: Boolean(repairTools && !interactive), replyLanguage: replyLanguageCue(original.content, settings.ai.systemPrompt),
+            previousResponseId: lastResponseId, promptCacheKey: `petpilot:${session.id}` }
         );
         if (!assistantMsg.routeBadge) {
           const localTag = `🟢 本地 ${offlineModelStatus(settings.ai).textModel || 'Qwen3.5-4B'}${settings.ai.localFastMode ? ' · 极速' : ''}`;
@@ -1925,6 +1927,9 @@ ${message.attachmentDescription}` : '';
         assistantMsg.usage = accumulateUsage(assistantMsg.usage, streamRes.usage);
         if (Array.isArray(streamRes.thinkingBlocks) && streamRes.thinkingBlocks.length > 0) {
           assistantMsg.thinkingBlocks = [...(assistantMsg.thinkingBlocks || []), ...streamRes.thinkingBlocks];
+        }
+        if (streamRes.responseId) {
+          lastResponseId = streamRes.responseId;
         }
         if (streamRes.bundled) assistantMsg.bundledInference = true;
         if (previousBundled === false && streamRes.bundled === true) recoveredModelRound = true;
