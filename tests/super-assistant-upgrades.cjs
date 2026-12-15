@@ -114,7 +114,7 @@ buildSync({
       "export { PETPILOT_LICENSE_PUBLIC_KEY_PEM, getLocalMachineFingerprint, signOfflineActivationCode, verifyOfflineActivationCode, OfflineLicenseStore } from './src/main/security/offlineLicense';",
       "export { LspStdioClient, LspBridgeManager, selectLanguageServerForFile, detectInstalledLanguageServers } from './src/main/agent/lspClientBridge';",
       "export { detectAdaptiveThinkingEffort, extractThinkingBlocksFromPayload } from './src/main/agent/adaptiveThinking';",
-      "export { BackgroundSubagentManager } from './src/main/agent/backgroundSubagentManager';",
+      "export { BackgroundSubagentManager, resolveSubagentSandboxForRole } from './src/main/agent/backgroundSubagentManager';",
       "export { preparePatchHunkReview, applySelectiveHunkDecisions } from './src/main/agent/hunkApprovalEngine';",
       "export { InteractiveTerminalManager } from './src/main/drivers/interactivePtySession';",
       "export { query as sdkQuery, runQuery as sdkRunQuery, renderInteractiveHtmlReplay } from './src/sdk/index';",
@@ -419,6 +419,7 @@ const {
   detectAdaptiveThinkingEffort,
   extractThinkingBlocksFromPayload,
   BackgroundSubagentManager,
+  resolveSubagentSandboxForRole,
   preparePatchHunkReview,
   applySelectiveHunkDecisions,
   InteractiveTerminalManager,
@@ -6482,6 +6483,94 @@ rl.on('line', (l) => {
     const savedPolicy = fs.readFileSync(path.join(gateWs, '.petpilot', 'execpolicy.json'), 'utf-8');
     assert.match(savedPolicy, /npm install/);
     console.log('PASS 107. Live pre-apply Hunk Gate in apply_patch and Sandbox Escalation retry loop work end-to-end');
+  }
+
+  // 108. Round 12 P0-3: Multi-turn autonomous subagent orchestration (spawnAutonomousAgent, role sandbox, sendInput steering, waitForAny)
+  {
+    assert.equal(resolveSubagentSandboxForRole('explorer'), 'read-only');
+    assert.equal(resolveSubagentSandboxForRole('reviewer'), 'read-only');
+    assert.equal(resolveSubagentSandboxForRole('worker'), 'workspace-write');
+
+    const subWs = path.join(scratch, 'r12-multi-subagent');
+    fs.mkdirSync(subWs, { recursive: true });
+    fs.writeFileSync(path.join(subWs, 'spec.txt'), 'MULTI_TURN_SUBAGENT_SECRET', 'utf-8');
+
+    const mgr = new BackgroundSubagentManager();
+    let llmRound = 0;
+    let sawSteer = false;
+    const spawned = mgr.spawnAutonomousAgent(
+      {
+        title: 'Inspect spec',
+        role: 'explorer',
+        prompt: 'Read spec.txt and report its secret',
+        workspaceDir: subWs,
+        model: 'gpt-4o-mini',
+        reasoningEffort: 'low',
+        maxRounds: 4
+      },
+      {
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-test',
+        defaultModel: 'gpt-4o-mini',
+        skipHooks: true,
+        fetchImpl: async (_url, init) => {
+          llmRound++;
+          const parsed = JSON.parse(String(init.body));
+          if (JSON.stringify(parsed.messages).includes('ADD_SUMMARY_TAG')) sawSteer = true;
+          if (llmRound === 1) {
+            // Pause briefly so parent can sendInput() mid-turn!
+            await new Promise((r) => setTimeout(r, 120));
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      role: 'assistant',
+                      content: null,
+                      tool_calls: [{ id: 'tc_sub_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"spec.txt"}' } }]
+                    }
+                  }
+                ]
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { role: 'assistant', content: `FOUND:MULTI_TURN_SUBAGENT_SECRET STEER:${sawSteer}` } }]
+            }),
+            { status: 200 }
+          );
+        }
+      }
+    );
+
+    const steerRes = mgr.sendInput(spawned.taskId, 'ADD_SUMMARY_TAG');
+    assert.equal(steerRes.ok, true);
+    assert.equal(steerRes.queued, 1);
+
+    // Spawn a slower sibling to verify waitForAny returns as soon as the first completes
+    const slow = mgr.spawn(
+      { title: 'Slow sibling', role: 'verifier', prompt: 'sleep', workspaceDir: subWs },
+      async ({ signal }) => {
+        await new Promise((r) => setTimeout(r, 4000));
+        return { result: signal.aborted ? 'aborted' : 'slow done' };
+      },
+      { skipHooks: true }
+    );
+
+    const waited = await mgr.waitForAny([spawned.taskId, slow.taskId], 5000);
+    assert.equal(waited.timedOut, false);
+    assert.ok(waited.completed.some((t) => t.taskId === spawned.taskId && t.status === 'completed'));
+    assert.ok(waited.pending.includes(slow.taskId));
+    const finishedRec = mgr.getStatus(spawned.taskId);
+    assert.equal(finishedRec.sandboxMode, 'read-only');
+    assert.equal(finishedRec.rounds, 2);
+    assert.equal(finishedRec.toolCallsCount, 1);
+    assert.match(finishedRec.finalResult || '', /MULTI_TURN_SUBAGENT_SECRET/);
+    assert.equal(sawSteer, true, 'Mid-turn sendInput steering must be absorbed on round 2');
+    mgr.stop(slow.taskId);
+    console.log('PASS 108. Multi-turn autonomous subagent orchestration (spawnAutonomousAgent, sendInput, waitForAny) works end-to-end');
   }
 }
 

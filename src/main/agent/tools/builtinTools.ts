@@ -972,22 +972,28 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'background_agent',
       description:
-        '【非阻塞异步后台子代理编排（对标 Claude Code Agent(run_in_background) / Codex Cloud）】将耗时探索、评审、测试验证或独立调研派发到后台异步执行不阻塞主对话，支持 spawn 启动、list 查看列表、output 增量轮询日志与结果、stop 立即中断。',
+        '【多轮自主后台子代理编排（完整对标 Codex spawn_agent / send_input / wait_agent / close_agent）】将耗时探索、评审、实现或验证派发到独立多轮子代理（支持角色专属模型、推理深度、只读/独立 Git Worktree 写隔离），支持中途 send_input 纠偏、wait 等待任意子代理完成、output 增量读日志、stop 中止。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['spawn', 'list', 'output', 'stop'],
-            description: 'spawn 派发后台子代理；list 列出全部后台任务；output 增量读取日志/结果；stop 立即终止任务'
+            enum: ['spawn', 'list', 'output', 'send_input', 'wait', 'stop'],
+            description: 'spawn 派发多轮自主子代理；list 列出任务；output 增量读日志；send_input 向运行中子代理追加指令；wait 等待一组子代理任一完成；stop 中止'
           },
           title: { type: 'string', description: 'action=spawn 时的简短任务标题' },
-          role: { type: 'string', description: 'action=spawn 时的专家角色（如 explorer / reviewer / verifier / researcher）' },
+          role: { type: 'string', description: 'action=spawn 时的专家角色（explorer/reviewer 默认只读；worker/implementer 默认工作区可写）' },
           prompt: { type: 'string', description: 'action=spawn 时的详细任务指令' },
-          command: { type: 'string', description: '可选：action=spawn 时在后台直接异步执行的 Shell 验证命令（如 npm test）' },
-          taskId: { type: 'string', description: 'action=output 或 stop 时的后台任务 ID' },
+          command: { type: 'string', description: '可选：action=spawn 时直接异步执行单条 Shell 验证命令' },
+          model: { type: 'string', description: '可选：为该子代理指定独立模型名称（如 explorer 用快模型）' },
+          reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high'], description: '可选：为该子代理指定独立推理深度' },
+          useWorktree: { type: 'boolean', description: '可选：为写代码类子代理自动分配独立 Git Worktree 防止文件冲突' },
+          maxRounds: { type: 'number', description: '可选：自主子代理最大工具循环轮数（默认 8，上限 20）' },
+          taskId: { type: 'string', description: 'action=output / send_input / stop 时的后台任务 ID' },
+          taskIds: { type: 'array', items: { type: 'string' }, description: 'action=wait 时要并发等待的 taskId 数组' },
+          message: { type: 'string', description: 'action=send_input 时追加给运行中子代理的实时指令' },
           offset: { type: 'number', description: 'action=output 时的日志起始行偏移（默认 0）' },
-          waitMs: { type: 'number', description: 'action=output 时最多阻塞等待的新输出毫秒数（0~15000，默认 0）' }
+          waitMs: { type: 'number', description: 'action=output 或 wait 时最多等待毫秒数（默认 0/15000）' }
         },
         required: ['action']
       }

@@ -416,6 +416,45 @@ export async function tryExecuteCodexBuiltinTool(
         return { outcome: 'ok', text: parts.join('\n\n'), data: out };
       }
 
+      if (action === 'send_input') {
+        const taskId = String(args.taskId || '').trim();
+        const message = String(args.message || args.prompt || '').trim();
+        if (!taskId || !message) {
+          return { outcome: 'blocked', text: '❌ background_agent send_input 需要提供 taskId 和 message。' };
+        }
+        const res = sharedBackgroundSubagentManager.sendInput(taskId, message);
+        return {
+          outcome: res.ok ? 'ok' : 'blocked',
+          text: res.ok
+            ? `📨 已向运行中的子代理 [${taskId}] 注入实时指令（队列待吸收 ${res.queued} 条）。`
+            : `⚠️ ${res.error || '发送失败'}`,
+          data: res
+        };
+      }
+
+      if (action === 'wait') {
+        const ids = Array.isArray(args.taskIds)
+          ? args.taskIds.map(String).filter(Boolean)
+          : typeof args.taskId === 'string' && args.taskId.trim()
+            ? [args.taskId.trim()]
+            : [];
+        if (!ids.length) {
+          return { outcome: 'blocked', text: '❌ background_agent wait 需要提供 taskIds 数组或 taskId。' };
+        }
+        const waitMs = typeof args.waitMs === 'number' ? args.waitMs : 15_000;
+        const waited = await sharedBackgroundSubagentManager.waitForAny(ids, waitMs);
+        const lines = waited.completed.map(
+          (t) => `- [${t.taskId}] ${t.status} [${t.role}] ${t.title}: ${(t.finalResult || t.error || '').slice(0, 300)}`
+        );
+        return {
+          outcome: 'ok',
+          text: waited.timedOut
+            ? `⏳ 等待超时（仍在运行：${waited.pending.join(', ')}）。`
+            : `🐝 已等到 ${waited.completed.length} 个子代理完成（仍在运行 ${waited.pending.length} 个）：\n${lines.join('\n')}`,
+          data: waited
+        };
+      }
+
       if (action === 'stop') {
         const taskId = String(args.taskId || '').trim();
         if (!taskId) return { outcome: 'blocked', text: '❌ background_agent stop 缺少 taskId。' };
@@ -432,8 +471,52 @@ export async function tryExecuteCodexBuiltinTool(
         const role = String(args.role || 'specialist').trim();
         const prompt = String(args.prompt || '').trim();
         const command = typeof args.command === 'string' ? args.command.trim() : '';
+        const modelOverride = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
+        const reasoningEffort =
+          args.reasoningEffort === 'low' || args.reasoningEffort === 'medium' || args.reasoningEffort === 'high'
+            ? args.reasoningEffort
+            : undefined;
+        const useWorktree = Boolean(args.useWorktree);
+        const maxRounds = typeof args.maxRounds === 'number' ? args.maxRounds : undefined;
+
         if (!prompt && !command) {
           return { outcome: 'blocked', text: '❌ background_agent spawn 需要提供 prompt 或 command。' };
+        }
+
+        // Autonomous multi-turn subagent when cloud API config is available and no raw command override
+        if (!command && ctx.aiConfig?.apiKey && ctx.aiConfig?.baseUrl && args.autonomous !== false) {
+          const providerMap =
+            ctx.aiConfig.provider === 'anthropic'
+              ? 'anthropic'
+              : ctx.aiConfig.provider === 'gemini'
+                ? 'gemini'
+                : ctx.aiConfig.provider === 'openai_responses'
+                  ? 'openai_responses'
+                  : 'openai';
+          const spawned = sharedBackgroundSubagentManager.spawnAutonomousAgent(
+            {
+              title,
+              role,
+              prompt,
+              workspaceDir: cwd,
+              model: modelOverride,
+              reasoningEffort,
+              useWorktree,
+              maxRounds
+            },
+            {
+              baseUrl: ctx.aiConfig.baseUrl,
+              apiKey: ctx.aiConfig.apiKey,
+              provider: providerMap,
+              defaultModel: ctx.aiConfig.mainModel || 'gpt-4o-mini',
+              auditFilePath
+            }
+          );
+          return {
+            outcome: 'ok',
+            text: `🐝 已启动多轮自主后台子代理 [${spawned.taskId}]（角色：${role}，标题：${title}${useWorktree ? '，独立 Worktree' : ''}）。可用 send_input 追加指令或 wait 等待完成。`,
+            data: spawned
+          };
         }
 
         const spawned = sharedBackgroundSubagentManager.spawn(

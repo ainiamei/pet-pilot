@@ -1,7 +1,11 @@
 import * as crypto from 'node:crypto';
 import * as path from 'node:path';
+import type { ReasoningEffort, SandboxMode } from '../../shared/types';
 import { appendAuditEntry } from './auditTrailStore';
+import { runHeadlessCodexAgent } from './headlessAgentEngine';
 import { runLifecycleHooks } from './lifecycleHooks';
+import { TurnSteeringQueue } from './planAndSteering';
+import { createSessionWorktree } from './sessionWorktree';
 
 export type BackgroundSubagentStatus = 'running' | 'completed' | 'failed' | 'stopped';
 
@@ -11,6 +15,11 @@ export interface BackgroundSubagentSpec {
   prompt: string;
   workspaceDir: string;
   worktreePath?: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  sandboxMode?: SandboxMode;
+  useWorktree?: boolean;
+  maxRounds?: number;
 }
 
 export interface BackgroundSubagentRecord {
@@ -20,6 +29,10 @@ export interface BackgroundSubagentRecord {
   prompt: string;
   workspaceDir: string;
   worktreePath?: string;
+  worktreeBranch?: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  sandboxMode?: SandboxMode;
   status: BackgroundSubagentStatus;
   startedAt: number;
   finishedAt?: number;
@@ -28,23 +41,35 @@ export interface BackgroundSubagentRecord {
   finalResult?: string;
   error?: string;
   changedFiles?: string[];
+  rounds?: number;
+  toolCallsCount?: number;
 }
 
 export interface BackgroundSubagentRunnerContext {
   taskId: string;
   signal: AbortSignal;
   appendLog: (line: string) => void;
-  setWorktreePath: (wtPath: string) => void;
+  setWorktreePath: (wtPath: string, branch?: string) => void;
+  steeringQueue: TurnSteeringQueue;
+  drainInput: () => string[];
 }
 
 export type BackgroundSubagentRunner = (
   ctx: BackgroundSubagentRunnerContext
-) => Promise<{ result: string; changedFiles?: string[] }>;
+) => Promise<{ result: string; changedFiles?: string[]; rounds?: number; toolCallsCount?: number }>;
 
 interface InternalTaskEntry {
   record: BackgroundSubagentRecord;
   controller: AbortController;
+  steeringQueue: TurnSteeringQueue;
   promise: Promise<BackgroundSubagentRecord>;
+}
+
+const READONLY_SUBAGENT_ROLES = new Set(['explorer', 'reviewer', 'researcher', 'auditor', 'planner']);
+
+export function resolveSubagentSandboxForRole(role: string, explicit?: SandboxMode): SandboxMode {
+  if (explicit) return explicit;
+  return READONLY_SUBAGENT_ROLES.has(role.trim().toLowerCase()) ? 'read-only' : 'workspace-write';
 }
 
 /**
@@ -68,6 +93,7 @@ export class BackgroundSubagentManager {
   ): { taskId: string; status: 'running' } {
     const taskId = `bg_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const controller = new AbortController();
+    const steeringQueue = new TurnSteeringQueue();
     const record: BackgroundSubagentRecord = {
       taskId,
       title: spec.title.trim() || '后台子代理任务',
@@ -75,6 +101,9 @@ export class BackgroundSubagentManager {
       prompt: spec.prompt,
       workspaceDir: path.resolve(spec.workspaceDir || process.cwd()),
       worktreePath: spec.worktreePath,
+      model: spec.model,
+      reasoningEffort: spec.reasoningEffort,
+      sandboxMode: resolveSubagentSandboxForRole(spec.role, spec.sandboxMode),
       status: 'running',
       startedAt: Date.now(),
       outputLog: []
@@ -89,8 +118,9 @@ export class BackgroundSubagentManager {
       opts?.onUpdate?.(this.cloneRecord(record));
     };
 
-    const setWorktreePath = (wtPath: string) => {
+    const setWorktreePath = (wtPath: string, branch?: string) => {
       record.worktreePath = wtPath;
+      if (branch) record.worktreeBranch = branch;
       opts?.onUpdate?.(this.cloneRecord(record));
     };
 
@@ -100,7 +130,9 @@ export class BackgroundSubagentManager {
           taskId,
           signal: controller.signal,
           appendLog,
-          setWorktreePath
+          setWorktreePath,
+          steeringQueue,
+          drainInput: () => steeringQueue.drain(taskId).map((n) => n.text)
         });
         if (controller.signal.aborted) {
           record.status = 'stopped';
@@ -109,6 +141,8 @@ export class BackgroundSubagentManager {
           record.status = 'completed';
           record.finalResult = out.result;
           record.changedFiles = out.changedFiles;
+          record.rounds = out.rounds;
+          record.toolCallsCount = out.toolCallsCount;
         }
       } catch (err: any) {
         if (controller.signal.aborted) {
@@ -154,8 +188,152 @@ export class BackgroundSubagentManager {
       return this.cloneRecord(record);
     })();
 
-    this.tasks.set(taskId, { record, controller, promise });
+    this.tasks.set(taskId, { record, controller, steeringQueue, promise });
     return { taskId, status: 'running' };
+  }
+
+  /**
+   * Codex-style multi-turn autonomous subagent spawner: runs a full independent
+   * tool-calling agent loop (read/grep/patch/verify), optional isolated git worktree,
+   * role-scoped sandbox/model/reasoning overrides, and mid-turn `sendInput()` steering.
+   */
+  spawnAutonomousAgent(
+    spec: BackgroundSubagentSpec,
+    llmOpts: {
+      baseUrl: string;
+      apiKey: string;
+      provider?: 'openai' | 'openai_responses' | 'anthropic' | 'gemini';
+      defaultModel: string;
+      fetchImpl?: typeof fetch;
+      worktreeRootDir?: string;
+      auditFilePath?: string;
+      skipHooks?: boolean;
+      onUpdate?: (record: BackgroundSubagentRecord) => void;
+      onComplete?: (record: BackgroundSubagentRecord) => void;
+    }
+  ): { taskId: string; status: 'running' } {
+    const effectiveSandbox = resolveSubagentSandboxForRole(spec.role, spec.sandboxMode);
+    const effectiveModel = spec.model || llmOpts.defaultModel;
+
+    return this.spawn(
+      { ...spec, model: effectiveModel, sandboxMode: effectiveSandbox },
+      async ({ taskId, signal, appendLog, setWorktreePath, steeringQueue }) => {
+        let execCwd = path.resolve(spec.workspaceDir || process.cwd());
+        if (spec.useWorktree && effectiveSandbox !== 'read-only') {
+          const wt = await createSessionWorktree(execCwd, {
+            sessionId: taskId,
+            branchSlug: spec.role.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 18) || 'worker',
+            worktreeRootDir: llmOpts.worktreeRootDir
+          }).catch(() => ({ ok: false as const, worktreePath: undefined, branch: undefined, error: 'git worktree unavailable' }));
+          if (wt.ok && wt.worktreePath) {
+            execCwd = wt.worktreePath;
+            setWorktreePath(wt.worktreePath, wt.branch);
+            appendLog(`🌿 已创建独立 Git Worktree: ${wt.branch} (${wt.worktreePath})`);
+          }
+        }
+
+        appendLog(`🤖 启动多轮自主子代理 [${spec.role}] model=${effectiveModel} sandbox=${effectiveSandbox}`);
+        const res = await runHeadlessCodexAgent({
+          prompt: `【子代理角色：${spec.role}｜任务：${spec.title}】\n${spec.prompt}`,
+          cwd: execCwd,
+          baseUrl: llmOpts.baseUrl,
+          apiKey: llmOpts.apiKey,
+          provider: llmOpts.provider,
+          model: effectiveModel,
+          reasoningEffort: spec.reasoningEffort,
+          sandboxMode: effectiveSandbox,
+          maxRounds: Math.min(20, Math.max(1, spec.maxRounds ?? 8)),
+          threadId: taskId,
+          steeringQueue,
+          signal,
+          fetchImpl: llmOpts.fetchImpl,
+          onEvent: (ev) => {
+            if (ev.type === 'tool.call') {
+              appendLog(`🔧 [${String(ev.payload.name || '')}] ${JSON.stringify(ev.payload.args || {}).slice(0, 120)}`);
+            } else if (ev.type === 'tool.result') {
+              appendLog(`↳ [${String(ev.payload.name || '')}] ${ev.payload.ok === false ? '⚠️' : '✅'} (${Number(ev.payload.durationMs || 0)}ms)`);
+            } else if (ev.type === 'turn.round') {
+              appendLog(`🔄 第 ${Number(ev.payload.round || 1)} 轮推理…`);
+            }
+          }
+        });
+
+        if (!res.ok) {
+          throw new Error(res.error || '子代理执行失败');
+        }
+        appendLog(`✅ 子代理完成：${res.rounds} 轮 · ${res.toolCallsCount} 次工具调用`);
+        return {
+          result: res.finalOutput,
+          rounds: res.rounds,
+          toolCallsCount: res.toolCallsCount
+        };
+      },
+      {
+        auditFilePath: llmOpts.auditFilePath,
+        skipHooks: llmOpts.skipHooks,
+        onUpdate: llmOpts.onUpdate,
+        onComplete: llmOpts.onComplete
+      }
+    );
+  }
+
+  /**
+   * Sends a mid-turn follow-up directive to a running background subagent (Codex `send_input`).
+   */
+  sendInput(taskId: string, message: string): { ok: boolean; queued: number; error?: string } {
+    const entry = this.tasks.get(taskId);
+    if (!entry) return { ok: false, queued: 0, error: `未找到后台子代理：${taskId}` };
+    if (entry.record.status !== 'running') {
+      return { ok: false, queued: 0, error: `子代理 [${taskId}] 已处于 ${entry.record.status} 状态，无法注入新指令` };
+    }
+    const text = String(message || '').trim();
+    if (!text) return { ok: false, queued: 0, error: '指令内容不能为空' };
+    entry.steeringQueue.enqueue(taskId, text);
+    const queued = entry.steeringQueue.peekCount(taskId);
+    entry.record.outputLog.push(`📨 [主代理注入指令] ${text.slice(0, 180)}`);
+    return { ok: true, queued };
+  }
+
+  /**
+   * Waits until ANY of the specified subagents completes (or timeout expires), matching Codex `wait_agent`.
+   */
+  async waitForAny(
+    taskIds: string[],
+    timeoutMs = 15_000
+  ): Promise<{ timedOut: boolean; completed: BackgroundSubagentRecord[]; pending: string[] }> {
+    const validIds = taskIds.filter((id) => this.tasks.has(id));
+    if (validIds.length === 0) return { timedOut: false, completed: [], pending: [] };
+
+    const alreadyDone = validIds
+      .map((id) => this.tasks.get(id)!)
+      .filter((e) => e.record.status !== 'running')
+      .map((e) => this.cloneRecord(e.record));
+    if (alreadyDone.length > 0) {
+      return {
+        timedOut: false,
+        completed: alreadyDone,
+        pending: validIds.filter((id) => this.tasks.get(id)!.record.status === 'running')
+      };
+    }
+
+    const cappedMs = Math.min(60_000, Math.max(50, timeoutMs));
+    let timedOut = false;
+    await Promise.race([
+      Promise.any(validIds.map((id) => this.tasks.get(id)!.promise)).catch(() => {}),
+      new Promise<void>((resolve) =>
+        setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, cappedMs)
+      )
+    ]);
+
+    const completed = validIds
+      .map((id) => this.tasks.get(id)!)
+      .filter((e) => e.record.status !== 'running')
+      .map((e) => this.cloneRecord(e.record));
+    const pending = validIds.filter((id) => this.tasks.get(id)!.record.status === 'running');
+    return { timedOut: timedOut && completed.length === 0, completed, pending };
   }
 
   private cloneRecord(rec: BackgroundSubagentRecord): BackgroundSubagentRecord {
