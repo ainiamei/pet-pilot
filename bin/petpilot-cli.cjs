@@ -42,6 +42,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/lifecycleHooks.ts'),
     path.join(repoRoot, 'src/main/agent/parallelToolBatch.ts'),
     path.join(repoRoot, 'src/main/agent/editDiagnosticsAndCompaction.ts'),
+    path.join(repoRoot, 'src/main/agent/autoCompactionEngine.ts'),
     path.join(repoRoot, 'src/main/agent/anthropicAdapter.ts'),
     path.join(repoRoot, 'src/main/agent/geminiAdapter.ts'),
     path.join(repoRoot, 'src/main/agent/openaiResponsesAdapter.ts'),
@@ -90,6 +91,7 @@ function loadBundledModules() {
           "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
           "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
           "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
+          "export { compactConversationHistory, autoCompactIfNeeded } from './src/main/agent/autoCompactionEngine';",
           "export { CliSpinnerBar, renderInlineApprovalPrompt, parseTuiApprovalKey, fuzzyMatchWorkspaceFiles, formatStatusDashboard, formatSessionPickerList, selectSessionByIndexOrId, formatMcpStatusSummary, buildCliCompleter } from './src/main/agent/cliTui';",
           "export { renderInteractiveHtmlReplay } from './src/main/agent/htmlSessionReplay';",
           "export { discoverCustomAgents } from './src/main/agent/customAgentsLoader';",
@@ -783,16 +785,19 @@ async function main() {
         }
         continue;
       }
-      if (line === '/compact') {
-        const before = thread.messages.length;
-        if (before > 6) {
-          thread.messages = [
-            { role: 'user', content: `[上下文已压缩：已折叠较早的 ${before - 6} 条历史消息]` },
-            ...thread.messages.slice(-6)
-          ];
+      if (line === '/compact' || line.startsWith('/compact ')) {
+        const focus = line.slice('/compact'.length).trim();
+        const cmp = core.compactConversationHistory(thread.messages, {
+          focus: focus || undefined,
+          keepRecentCount: 6
+        });
+        if (cmp.compacted) {
+          thread.messages = cmp.messages;
           store.save(thread);
+          process.stdout.write(`🗜️ 上下文已压缩：${cmp.summary}${focus ? `（重点保留：${focus}）` : ''}\n`);
+        } else {
+          process.stdout.write(`🗜️ 上下文已压缩（当前仅 ${thread.messages.length} 条消息，已处于最精简状态${focus ? `；已记录保留焦点：${focus}` : ''}）\n`);
         }
-        process.stdout.write(`🗜️ 上下文已压缩（${before} -> ${thread.messages.length} 条消息）\n`);
         continue;
       }
       if (line === '/verify') {

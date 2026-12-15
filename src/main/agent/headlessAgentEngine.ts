@@ -10,6 +10,7 @@ import { queryCodeSymbols } from './codeSymbols';
 import { getCodeDiagnostics } from './codeDiagnostics';
 import { enrichUsageWithCost } from './costAndFailover';
 import { applyMicroCompactionToMessages, runPostEditAutoDiagnostics } from './editDiagnosticsAndCompaction';
+import { autoCompactIfNeeded } from './autoCompactionEngine';
 import { evaluateExecPolicy } from './execPolicy';
 import { buildGeminiGenerateRequest, extractGeminiResponsePayload } from './geminiAdapter';
 import {
@@ -60,6 +61,7 @@ export interface HeadlessAgentOptions {
   sandboxMode?: SandboxMode;
   allowNetwork?: boolean;
   maxRounds?: number;
+  autoCompactMaxTokens?: number;
   images?: string[];
   outputSchema?: Record<string, unknown>;
   initialMessages?: Array<Record<string, unknown>>;
@@ -619,6 +621,29 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
         }
       }
       emit('turn.round', { round, maxRounds, provider });
+
+      const autoCompacted = await autoCompactIfNeeded({
+        messages,
+        workspaceDir: cwd,
+        sessionId: opts.threadId,
+        provider,
+        previousResponseId: lastResponseId,
+        responsesCfg:
+          provider === 'openai_responses'
+            ? { baseUrl: opts.baseUrl, apiKey: opts.apiKey || '', mainModel: opts.model }
+            : undefined,
+        maxContextTokens: opts.autoCompactMaxTokens ?? 96_000,
+        fetchImpl: doFetch
+      });
+      if (autoCompacted.compacted) {
+        if (autoCompacted.mode === 'server' && autoCompacted.nextResponseId) {
+          lastResponseId = autoCompacted.nextResponseId;
+        } else if (autoCompacted.mode === 'local') {
+          messages.splice(0, messages.length, ...autoCompacted.messages);
+          lastResponseId = undefined;
+        }
+        emit('turn.round', { round, autoCompacted: true, mode: autoCompacted.mode, savedTokens: autoCompacted.savedTokens });
+      }
 
       const compactPreview = applyMicroCompactionToMessages(messages, {
         keepRecentToolCount: 4,

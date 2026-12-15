@@ -14,6 +14,7 @@ import { evaluateSessionBudget } from './costAndFailover';
 import { expandPromptContextMentions } from './contextMentions';
 import { expandClaudeSlashCommand } from './claudeCompatLoader';
 import { accumulateTokenUsage as accumulateUsage, buildWindowedMessages } from './orchestratorWindowing';
+import { autoCompactIfNeeded } from './autoCompactionEngine';
 import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
 import {
   buildPlanApprovalAction,
@@ -1897,6 +1898,25 @@ ${message.attachmentDescription}` : '';
           assistantMsg.routeBadge = isBundledText
             ? (local4BMicroRoute ? `${localTag} · 微路由(${offeredTools.length}工具)` : localTag)
             : `☁️ ${settings.ai.mainModel || '云端模型'}`;
+        }
+        const midCompact = await autoCompactIfNeeded({
+          messages: apiMessages,
+          workspaceDir: session.workspaceDir,
+          sessionId: session.id,
+          provider: activeAiConfig.provider,
+          previousResponseId: lastResponseId,
+          responsesCfg: activeAiConfig.provider === 'openai_responses' ? activeAiConfig : undefined,
+          maxContextTokens: isBundledText ? 18_000 : 96_000,
+          planSteps: session.plan
+        });
+        if (midCompact.compacted) {
+          if (midCompact.mode === 'server' && midCompact.nextResponseId) {
+            lastResponseId = midCompact.nextResponseId;
+          } else if (midCompact.mode === 'local') {
+            apiMessages.splice(0, apiMessages.length, ...midCompact.messages);
+            lastResponseId = undefined;
+          }
+          this.onPresenceChange({ phase: 'planning', statusText: midCompact.summary, sessionId: session.id });
         }
         const budgetCheck = evaluateSessionBudget(session.tokenStats, activeAiConfig.sessionBudgetUsd);
         if (budgetCheck.exceeded) {

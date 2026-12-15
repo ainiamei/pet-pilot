@@ -128,6 +128,7 @@ buildSync({
       "export { CODING_BENCHMARK_TASKS, runCodingBenchmarkSuite } from './src/main/agent/codingBenchmarkSuite';",
       "export { buildLinuxBwrapSandboxArgs, buildWindowsRestrictedScript, resolvePlatformSandboxInvocation } from './src/main/security/crossPlatformSandbox';",
       "export { discoverHeadlessMcpConfigs, HeadlessMcpManager } from './src/main/agent/headlessMcpBridge';",
+      "export { estimateMessageListTokens, shouldAutoCompact, compactConversationHistory, autoCompactIfNeeded } from './src/main/agent/autoCompactionEngine';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -459,6 +460,10 @@ const {
   resolvePlatformSandboxInvocation,
   discoverHeadlessMcpConfigs,
   HeadlessMcpManager,
+  estimateMessageListTokens,
+  shouldAutoCompact,
+  compactConversationHistory,
+  autoCompactIfNeeded,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -7017,6 +7022,58 @@ rl.on('line', (l) => {
     assert.equal(sawMcpToolSpec, true, 'Headless engine must expose mcp__demo__get_ticket to LLM');
     assert.equal(sawTicketOutput, true, 'Headless engine must execute stdio MCP tool call and return output');
     console.log('PASS 115. Headless CLI/SDK external .mcp.json stdio MCP Client bridge works end-to-end');
+  }
+
+  // 116. Round 13 P0-3: Mid-Loop Auto-Compaction (server /responses/compact + local structured digest) & Focused /compact <focus>
+  {
+    const longHistory = [
+      { role: 'system', content: 'You are PetPilot.' },
+      { role: 'user', content: 'Refactor auth middleware and fix token rotation.' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 't1', type: 'function', function: { name: 'read_file', arguments: '{"path":"src/auth.ts"}' } }] },
+      { role: 'tool', tool_call_id: 't1', content: 'ERROR: JWT_SECRET missing\n' + 'x'.repeat(2400) },
+      { role: 'assistant', content: 'Checked src/auth.ts ' + 'y'.repeat(2400) },
+      { role: 'user', content: 'Also update src/session.ts.' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 't2', type: 'function', function: { name: 'apply_patch', arguments: '{"patch":"*** Update File: src/session.ts"}' } }] },
+      { role: 'tool', tool_call_id: 't2', content: 'Patched src/session.ts ' + 'z'.repeat(2400) },
+      { role: 'user', content: 'Keep working' },
+      { role: 'assistant', content: 'Recent reply 1' },
+      { role: 'user', content: 'Final step' },
+      { role: 'assistant', content: 'Recent reply 2' }
+    ];
+
+    const check = shouldAutoCompact(longHistory, { maxContextTokens: 2000, triggerRatio: 0.7 });
+    assert.equal(check.trigger, true);
+
+    const focused = compactConversationHistory(longHistory, {
+      focus: '保留鉴权重构与 JWT_SECRET 错误上下文',
+      keepRecentCount: 4,
+      planSteps: [{ title: 'Fix token rotation', status: 'in_progress' }]
+    });
+    assert.equal(focused.compacted, true);
+    assert.equal(focused.mode, 'local');
+    assert.ok(focused.savedTokens > 500, 'Compaction must significantly reduce token count');
+    const digestText = focused.messages[1].content;
+    assert.match(digestText, /保留鉴权重构与 JWT_SECRET 错误上下文/);
+    assert.match(digestText, /src\/auth\.ts/);
+    assert.match(digestText, /src\/session\.ts/);
+    assert.match(digestText, /JWT_SECRET missing/);
+    assert.match(digestText, /Fix token rotation/);
+
+    // Server-side /v1/responses/compact path when provider === openai_responses
+    const srvComp = await autoCompactIfNeeded({
+      messages: longHistory,
+      workspaceDir: scratch,
+      provider: 'openai_responses',
+      previousResponseId: 'resp_long_1',
+      responsesCfg: { baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test', mainModel: 'gpt-5-codex' },
+      maxContextTokens: 2000,
+      triggerRatio: 0.7,
+      fetchImpl: async () => new Response(JSON.stringify({ id: 'resp_compacted_srv' }), { status: 200 })
+    });
+    assert.equal(srvComp.compacted, true);
+    assert.equal(srvComp.mode, 'server');
+    assert.equal(srvComp.nextResponseId, 'resp_compacted_srv');
+    console.log('PASS 116. Mid-loop Auto-Compaction (server /responses/compact + local structured digest) and focused /compact work end-to-end');
   }
 }
 
