@@ -28,6 +28,7 @@ import { buildCodexProjectPromptBlock } from './projectContext';
 import { advancedGrepSearch, applyCodexPatch } from './tools/codexPatchEngine';
 import { executeVerifyProject, inspectGitDiffForReview } from './tools/codexVerifyAndReview';
 import { executeGitOpsTool } from './tools/gitOpsTool';
+import { fastReadWebUrl, fastWebSearch } from './tools/webSearchTool';
 
 export type HeadlessEventType =
   | 'session.started'
@@ -75,6 +76,8 @@ export interface HeadlessAgentOptions {
     patchText: string,
     plan: PatchHunkReviewPlan
   ) => Promise<{ approved: boolean; decisions?: Record<string, HunkDecision>; autoApproveSession?: boolean }>;
+  webSearchImpl?: (query: string) => Promise<string>;
+  fetchUrlImpl?: (url: string) => Promise<string>;
   fetchImpl?: typeof fetch;
 }
 
@@ -308,6 +311,34 @@ const HEADLESS_TOOLS = [
         required: ['action']
       }
     }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: 'Search public documentation, release notes, or error messages online (SSRF-guarded; disabled under --no-network).',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Concise search query' }
+        },
+        required: ['query']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fetch_url',
+      description: 'Fetch and extract clean readable Markdown from a public HTTP/HTTPS URL (SSRF-guarded; disabled under --no-network).',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'Public http:// or https:// URL to read' }
+        },
+        required: ['url']
+      }
+    }
   }
 ];
 
@@ -538,10 +569,12 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
     { role: 'user', content: userMessageContent }
   ];
 
-  const activeTools =
-    sandboxMode === 'read-only'
-      ? HEADLESS_TOOLS.filter((t) => t.function.name !== 'apply_patch')
-      : HEADLESS_TOOLS;
+  const activeTools = HEADLESS_TOOLS.filter((t) => {
+    const n = t.function.name;
+    if (sandboxMode === 'read-only' && n === 'apply_patch') return false;
+    if (!allowNetwork && (n === 'web_search' || n === 'fetch_url')) return false;
+    return true;
+  });
 
   let rounds = 0;
   let toolCallsCount = 0;
@@ -1113,6 +1146,28 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
               const g = executeGitOpsTool(args as any, currentCwd);
               toolOk = g.ok;
               resultText = g.text;
+            } else if (name === 'web_search') {
+              if (!allowNetwork) {
+                toolOk = false;
+                resultText = '🚫 当前沙箱已禁用联网（--no-network），禁止执行 web_search。';
+              } else {
+                const q = String(args.query || '').trim();
+                resultText = q
+                  ? await (opts.webSearchImpl ? opts.webSearchImpl(q) : fastWebSearch(q))
+                  : '❌ web_search 缺少 query 参数。';
+                toolOk = Boolean(q);
+              }
+            } else if (name === 'fetch_url') {
+              if (!allowNetwork) {
+                toolOk = false;
+                resultText = '🚫 当前沙箱已禁用联网（--no-network），禁止执行 fetch_url。';
+              } else {
+                const u = String(args.url || '').trim();
+                resultText = u
+                  ? await (opts.fetchUrlImpl ? opts.fetchUrlImpl(u) : fastReadWebUrl(u))
+                  : '❌ fetch_url 缺少 url 参数。';
+                toolOk = Boolean(u);
+              }
             } else if (mcpManager.hasTool(name)) {
               const mcpRes = await mcpManager.callTool(name, args);
               toolOk = mcpRes.ok;

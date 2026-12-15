@@ -7122,6 +7122,87 @@ rl.on('line', (l) => {
     assert.match(fs.readFileSync(path.join(inboxRepo, 'health.txt'), 'utf-8'), /status=healthy/);
     console.log('PASS 117. Codex Automations Inbox delivers isolated worktree diffs and merges cleanly on 1-click');
   }
+
+  // 118. Round 13 P1-2: Sandbox-gated web_search & fetch_url inside Headless CLI/SDK
+  {
+    const webWs = path.join(scratch, 'r13-headless-web');
+    fs.mkdirSync(webWs, { recursive: true });
+
+    // 1. --no-network must hide web_search/fetch_url AND block explicit tool calls
+    let blockedToolsSeen = [];
+    let blockedRound = 0;
+    let sawBlockMsg = false;
+    const noNetRes = await runHeadlessCodexAgent({
+      prompt: 'Search docs offline',
+      cwd: webWs,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      allowNetwork: false,
+      fetchImpl: async (_url, init) => {
+        blockedRound++;
+        const body = JSON.parse(String(init.body));
+        blockedToolsSeen = (body.tools || []).map((t) => t.function?.name);
+        if (JSON.stringify(body.messages).includes('禁用联网')) sawBlockMsg = true;
+        if (blockedRound === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'tc_w0', type: 'function', function: { name: 'web_search', arguments: '{"query":"node 22"}' } }] } }]
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Offline acknowledged.' } }] }), { status: 200 });
+      }
+    });
+    assert.equal(noNetRes.ok, true);
+    assert.equal(blockedToolsSeen.includes('web_search'), false);
+    assert.equal(blockedToolsSeen.includes('fetch_url'), false);
+    assert.equal(sawBlockMsg, true, 'Hallucinated web_search call must be blocked when allowNetwork=false');
+
+    // 2. allowNetwork=true exposes and executes web_search + fetch_url
+    let netRound = 0;
+    let sawFetchedDoc = false;
+    const netRes = await runHeadlessCodexAgent({
+      prompt: 'Look up Node LTS docs',
+      cwd: webWs,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      allowNetwork: true,
+      webSearchImpl: async (q) => `SEARCH_HIT(${q}): https://nodejs.org/en/about`,
+      fetchUrlImpl: async (u) => `DOC_CONTENT(${u}): Node 22 LTS Active`,
+      fetchImpl: async (_url, init) => {
+        netRound++;
+        const body = JSON.parse(String(init.body));
+        if (JSON.stringify(body.messages).includes('Node 22 LTS Active')) sawFetchedDoc = true;
+        if (netRound === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      { id: 'tc_w1', type: 'function', function: { name: 'web_search', arguments: '{"query":"node lts"}' } },
+                      { id: 'tc_w2', type: 'function', function: { name: 'fetch_url', arguments: '{"url":"https://nodejs.org/en/about"}' } }
+                    ]
+                  }
+                }
+              ]
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Confirmed Node 22 LTS Active.' } }] }), { status: 200 });
+      }
+    });
+    assert.equal(netRes.ok, true);
+    assert.equal(sawFetchedDoc, true);
+    assert.match(netRes.finalOutput, /Node 22 LTS Active/);
+    console.log('PASS 118. Sandbox-gated web_search and fetch_url work end-to-end in Headless CLI/SDK');
+  }
 }
 
 app.whenReady().then(async () => {

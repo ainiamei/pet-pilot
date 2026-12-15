@@ -9,7 +9,9 @@ const ALWAYS_PARALLEL_READONLY_TOOLS = new Set([
   'lsp_query',
   'load_skill',
   'knowledge_base_search',
-  'web_search_and_read'
+  'web_search_and_read',
+  'web_search',
+  'fetch_url'
 ]);
 
 const READONLY_GIT_ACTIONS = new Set([
