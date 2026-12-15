@@ -303,6 +303,10 @@ const pilotAPI = {
   savePatrolJob: (data: { id?: string; name: string; schedule: string; prompt: string; workspaceDir?: string; enabled?: boolean; notifyChannel?: string }) =>
     ipcRenderer.invoke('pilot:patrol-save', data),
   deletePatrolJob: (id: string) => ipcRenderer.invoke('pilot:patrol-delete', id),
+  cloudSyncPush: (data: { target: string; passphrase: string; sshKey?: string }) =>
+    ipcRenderer.invoke('pilot:cloud-sync-push', data),
+  cloudSyncPull: (data: { target: string; passphrase: string; sshKey?: string }) =>
+    ipcRenderer.invoke('pilot:cloud-sync-pull', data),
   mcpReadResource: (data: { uri?: string; server?: string }): Promise<string> =>
     ipcRenderer.invoke('pilot:mcp-read-resource', data),
   mcpGetPrompt: (data: { name?: string; arguments?: Record<string, string>; server?: string }): Promise<string> =>

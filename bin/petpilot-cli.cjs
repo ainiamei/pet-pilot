@@ -63,7 +63,8 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
     path.join(repoRoot, 'src/main/drivers/statefulShell.ts'),
     path.join(repoRoot, 'src/main/security/shellEnvPolicy.ts'),
-    path.join(repoRoot, 'src/main/store/undoLedger.ts')
+    path.join(repoRoot, 'src/main/store/undoLedger.ts'),
+    path.join(repoRoot, 'src/main/store/encryptedCloudSync.ts')
   ];
   const sig = sources.map((s) => `${s}:${fs.existsSync(s) ? fs.statSync(s).mtimeMs : 0}`).join('|');
 
@@ -95,7 +96,8 @@ function loadBundledModules() {
           "export { getWorkspaceGitChanges, getFileGitDiff } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
           "export { getCodeDiagnostics } from './src/main/agent/codeDiagnostics';",
-          "export { ActionUndoLedger } from './src/main/store/undoLedger';"
+          "export { ActionUndoLedger } from './src/main/store/undoLedger';",
+          "export { pushEncryptedSyncToTarget, pullEncryptedSyncFromTarget } from './src/main/store/encryptedCloudSync';"
         ].join('\n'),
         resolveDir: repoRoot,
         loader: 'ts'
@@ -961,6 +963,42 @@ async function main() {
       asJson
     );
     process.exitCode = res.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'sync') {
+    const sub = positional[0] || 'status';
+    const target = typeof flags.target === 'string' ? flags.target : process.env.PETPILOT_SYNC_TARGET || '';
+    const passphrase = typeof flags.passphrase === 'string' ? flags.passphrase : process.env.PETPILOT_SYNC_PASSPHRASE || '';
+    const sshKey = typeof flags['ssh-key'] === 'string' ? flags['ssh-key'] : process.env.ECS_SSH_KEY;
+
+    if (sub === 'push') {
+      if (!target || !passphrase) {
+        printOut({ ok: false, error: '用法：petpilot sync push --target <目录或 ssh://user@host:/path> --passphrase <口令>（或设置 PETPILOT_SYNC_PASSPHRASE）' }, asJson);
+        process.exitCode = 2;
+        return;
+      }
+      const res = core.pushEncryptedSyncToTarget(target, passphrase, { sshKey });
+      printOut(asJson ? res : `🔐 已加密推送同步包至 ${res.target}（rev=${res.revisionHash} · ${res.bytes} bytes）`, asJson);
+      return;
+    }
+    if (sub === 'pull') {
+      if (!target || !passphrase) {
+        printOut({ ok: false, error: '用法：petpilot sync pull --target <目录或 ssh://user@host:/path> --passphrase <口令>' }, asJson);
+        process.exitCode = 2;
+        return;
+      }
+      const res = core.pullEncryptedSyncFromTarget(target, passphrase, { sshKey });
+      printOut(
+        asJson
+          ? res
+          : `🔓 已拉取并三路合并加密同步包（rev=${res.revisionHash} · 记忆+${res.stats.memoriesAdded}/更新${res.stats.memoriesUpdated} · 规则+${res.stats.execPolicyRulesMerged} · Hooks+${res.stats.hooksMerged} · 巡检+${res.stats.patrolsMerged}）`,
+        asJson
+      );
+      return;
+    }
+    printOut({ ok: false, error: `未知 sync 子命令：${sub}（支持 push | pull）` }, asJson);
+    process.exitCode = 2;
     return;
   }
 

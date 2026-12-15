@@ -16,6 +16,7 @@ import {
   saveExecPolicyRule
 } from '../agent/execPolicy';
 import { ScheduledPatrolStore } from '../agent/scheduledPatrolEngine';
+import { pullEncryptedSyncFromTarget, pushEncryptedSyncToTarget } from '../store/encryptedCloudSync';
 import {
   deleteProjectMemoryNote,
   listProjectMemoryNotes,
@@ -428,4 +429,18 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
     }
   );
   ipcMain.handle('pilot:patrol-delete', (_e, id: string) => ({ ok: patrolStore.deleteJob(id) }));
+
+  ipcMain.handle(
+    'pilot:cloud-sync-push',
+    (_e, data: { target: string; passphrase: string; sshKey?: string }) => {
+      return pushEncryptedSyncToTarget(data.target, data.passphrase, { sshKey: data.sshKey });
+    }
+  );
+
+  ipcMain.handle(
+    'pilot:cloud-sync-pull',
+    (_e, data: { target: string; passphrase: string; sshKey?: string }) => {
+      return pullEncryptedSyncFromTarget(data.target, data.passphrase, { sshKey: data.sshKey });
+    }
+  );
 }

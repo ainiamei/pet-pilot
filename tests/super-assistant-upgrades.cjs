@@ -110,6 +110,7 @@ buildSync({
       "export { isOcrToolbarOrIconNoise } from './src/main/agent/weChatMessage';",
       "export { appendAuditEntry, queryAuditTrail, summarizeAuditTrail, exportAuditTrailMarkdown, classifyAuditCategory } from './src/main/agent/auditTrailStore';",
       "export { compilePatrolSchedule, matchesCronExpression, computeNextCronRun, ScheduledPatrolStore, runPatrolJob } from './src/main/agent/scheduledPatrolEngine';",
+      "export { collectSyncSnapshot, encryptSyncEnvelope, decryptSyncEnvelope, mergeSyncSnapshots, applySyncSnapshot, pushEncryptedSyncToTarget, pullEncryptedSyncFromTarget } from './src/main/store/encryptedCloudSync';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -386,6 +387,13 @@ const {
   computeNextCronRun,
   ScheduledPatrolStore,
   runPatrolJob,
+  collectSyncSnapshot,
+  encryptSyncEnvelope,
+  decryptSyncEnvelope,
+  mergeSyncSnapshots,
+  applySyncSnapshot,
+  pushEncryptedSyncToTarget,
+  pullEncryptedSyncFromTarget,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5472,6 +5480,84 @@ if (mode === 'session') {
     assert.equal(listOut.jobs.length, 1);
     execFileSync(process.execPath, [cliPath, 'patrol', 'rm', addOut.job.id], { env: cliEnv, encoding: 'utf-8' });
     console.log('PASS 94. Secret-redacted Audit Trail ledger and NL/Cron Scheduled Patrol engine work end-to-end');
+  }
+
+  // 95. Round 9 P2-5: E2E AES-256-GCM Encrypted Cloud Sync (Zero-Plaintext Envelope + 3-Way Conflict-Safe Merge + CLI)
+  {
+    const homeA = path.join(scratch, 'sync-home-a');
+    const homeB = path.join(scratch, 'sync-home-b');
+    const syncDir = path.join(scratch, 'sync-cloud-bucket');
+    const sharedRepo = path.join(scratch, 'sync-repo');
+    fs.mkdirSync(sharedRepo, { recursive: true });
+
+    // Device A records memory + user execpolicy + patrol job
+    saveProjectMemoryNote(
+      sharedRepo,
+      { topic: 'deploy-ecs', title: 'ECS Deploy Note', category: 'workflow', content: 'SECRET_TOKEN_ALPHA_SYNC_CHECK' },
+      { userHome: homeA }
+    );
+    saveExecPolicyRule(sharedRepo, { prefix: 'pnpm test', effect: 'allow', reason: 'dev A' }, { scope: 'user', userHome: homeA });
+    new ScheduledPatrolStore({ userHome: homeA }).upsertJob({
+      name: 'Device A Patrol',
+      schedule: '每天早上 9 点',
+      prompt: 'check repo',
+      workspaceDir: sharedRepo
+    });
+
+    // Device B has its own local memory & rule that MUST NOT be clobbered on pull
+    saveProjectMemoryNote(
+      sharedRepo,
+      { topic: 'local-b-note', title: 'Device B Only Note', category: 'debugging', content: 'keep me safe on B' },
+      { userHome: homeB }
+    );
+    saveExecPolicyRule(sharedRepo, { prefix: 'cargo test', effect: 'allow', reason: 'dev B' }, { scope: 'user', userHome: homeB });
+
+    const pass = 'StrongSyncPass!2026';
+    const pushed = pushEncryptedSyncToTarget(syncDir, pass, { userHome: homeA });
+    assert.equal(pushed.ok, true);
+    const rawEnc = fs.readFileSync(pushed.target, 'utf-8');
+    // Zero plaintext leakage check
+    assert.doesNotMatch(rawEnc, /SECRET_TOKEN_ALPHA_SYNC_CHECK/);
+    assert.doesNotMatch(rawEnc, /Device A Patrol/);
+
+    // Wrong passphrase must fail cleanly
+    assert.throws(() => pullEncryptedSyncFromTarget(syncDir, 'wrong-password-123', { userHome: homeB }), /解密失败/);
+
+    // Correct passphrase pulls and merges without losing Device B's local items
+    const pulled = pullEncryptedSyncFromTarget(syncDir, pass, { userHome: homeB });
+    assert.equal(pulled.ok, true);
+    assert.ok(pulled.stats.memoriesAdded >= 1);
+    assert.equal(pulled.stats.execPolicyRulesMerged, 1);
+    assert.equal(pulled.stats.patrolsMerged, 1);
+
+    const bNotes = listProjectMemoryNotes(sharedRepo, { userHome: homeB });
+    assert.ok(bNotes.some((n) => n.topic === 'deploy-ecs'));
+    assert.ok(bNotes.some((n) => n.topic === 'local-b-note'));
+    const bRules = loadExecPolicyRules(sharedRepo, homeB);
+    assert.ok(bRules.some((r) => r.prefix === 'pnpm test'));
+    assert.ok(bRules.some((r) => r.prefix === 'cargo test'));
+
+    // CLI `petpilot sync push/pull` round-trip
+    const { execFileSync } = require('node:child_process');
+    const cliPath = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const syncDir2 = path.join(scratch, 'sync-cli-bucket');
+    const pushOut = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'sync', 'push', '--target', syncDir2, '--json'], {
+        env: { ...process.env, HOME: homeB, ELECTRON_RUN_AS_NODE: '1', PETPILOT_SYNC_PASSPHRASE: pass },
+        encoding: 'utf-8'
+      })
+    );
+    assert.equal(pushOut.ok, true);
+    const homeC = path.join(scratch, 'sync-home-c');
+    const pullOut = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'sync', 'pull', '--target', syncDir2, '--json'], {
+        env: { ...process.env, HOME: homeC, ELECTRON_RUN_AS_NODE: '1', PETPILOT_SYNC_PASSPHRASE: pass },
+        encoding: 'utf-8'
+      })
+    );
+    assert.equal(pullOut.ok, true);
+    assert.ok(listProjectMemoryNotes(sharedRepo, { userHome: homeC }).length >= 2);
+    console.log('PASS 95. E2E AES-256-GCM encrypted cloud sync prevents plaintext leakage, rejects bad passphrases, and 3-way merges via CLI');
   }
 }
 
