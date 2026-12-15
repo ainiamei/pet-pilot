@@ -127,6 +127,7 @@ buildSync({
       "export { analyzeDiffForStructuredFindings, buildGitHubPrReviewPayload, postGitHubPrInlineReview } from './src/main/agent/structuredCodeReview';",
       "export { CODING_BENCHMARK_TASKS, runCodingBenchmarkSuite } from './src/main/agent/codingBenchmarkSuite';",
       "export { buildLinuxBwrapSandboxArgs, buildWindowsRestrictedScript, resolvePlatformSandboxInvocation } from './src/main/security/crossPlatformSandbox';",
+      "export { discoverHeadlessMcpConfigs, HeadlessMcpManager } from './src/main/agent/headlessMcpBridge';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -456,6 +457,8 @@ const {
   buildLinuxBwrapSandboxArgs,
   buildWindowsRestrictedScript,
   resolvePlatformSandboxInvocation,
+  discoverHeadlessMcpConfigs,
+  HeadlessMcpManager,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6929,6 +6932,91 @@ rl.on('line', (l) => {
     assert.match(orchSrc, /pendingApprovalResults/);
     assert.match(orchSrc, /allow_persist/);
     console.log('PASS 114. Live per-hunk approval (Desktop modal + CLI y/n/a/c) and 3-state sandbox escalation work end-to-end');
+  }
+
+  // 115. Round 13 P0-2: Headless CLI/SDK External .mcp.json Stdio MCP Client Bridge
+  {
+    const mcpWs = path.join(scratch, 'r13-headless-mcp');
+    fs.mkdirSync(mcpWs, { recursive: true });
+    const mockServerScript = path.join(mcpWs, 'mock-mcp.cjs');
+    fs.writeFileSync(
+      mockServerScript,
+      [
+        'const readline = require("node:readline");',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const req = JSON.parse(line);',
+        '  if (req.method === "initialize") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "demo", version: "1.0" }, capabilities: { tools: {} } } }) + "\\n");',
+        '  } else if (req.method === "tools/list") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { tools: [{ name: "get_ticket", description: "Fetch ticket details", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } }] } }) + "\\n");',
+        '  } else if (req.method === "tools/call") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "TICKET:" + req.params.arguments.id + ":OPEN" }] } }) + "\\n");',
+        '  }',
+        '});'
+      ].join('\n'),
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(mcpWs, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [mockServerScript],
+            env: { ELECTRON_RUN_AS_NODE: '1' }
+          }
+        }
+      }),
+      'utf-8'
+    );
+
+    const discovered = discoverHeadlessMcpConfigs(mcpWs, path.join(scratch, 'empty-home'));
+    assert.ok(discovered.demo, '.mcp.json server must be discovered');
+
+    let round = 0;
+    let sawMcpToolSpec = false;
+    let sawTicketOutput = false;
+    const mcpRun = await runHeadlessCodexAgent({
+      prompt: 'Check ticket T-900',
+      cwd: mcpWs,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      fetchImpl: async (_url, init) => {
+        round++;
+        const body = JSON.parse(String(init.body));
+        if (Array.isArray(body.tools) && body.tools.some((t) => t.function?.name === 'mcp__demo__get_ticket')) {
+          sawMcpToolSpec = true;
+        }
+        if (JSON.stringify(body.messages).includes('TICKET:T-900:OPEN')) sawTicketOutput = true;
+        if (round === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [{ id: 'tc_mcp_1', type: 'function', function: { name: 'mcp__demo__get_ticket', arguments: '{"id":"T-900"}' } }]
+                  }
+                }
+              ]
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Ticket T-900 is OPEN.' } }] }),
+          { status: 200 }
+        );
+      }
+    });
+    assert.equal(mcpRun.ok, true, mcpRun.error);
+    assert.equal(sawMcpToolSpec, true, 'Headless engine must expose mcp__demo__get_ticket to LLM');
+    assert.equal(sawTicketOutput, true, 'Headless engine must execute stdio MCP tool call and return output');
+    console.log('PASS 115. Headless CLI/SDK external .mcp.json stdio MCP Client bridge works end-to-end');
   }
 }
 

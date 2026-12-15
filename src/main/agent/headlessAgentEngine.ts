@@ -18,6 +18,7 @@ import {
   type HunkDecision,
   type PatchHunkReviewPlan
 } from './hunkApprovalEngine';
+import { HeadlessMcpManager, type HeadlessMcpServerConfig } from './headlessMcpBridge';
 import { buildOpenAIResponsesRequest, extractOpenAIResponsesPayload } from './openaiResponsesAdapter';
 import { runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool, runToolBatchesInOrder } from './parallelToolBatch';
@@ -66,6 +67,8 @@ export interface HeadlessAgentOptions {
   steeringQueue?: TurnSteeringQueue;
   signal?: AbortSignal;
   onEvent?: (event: HeadlessAgentEvent) => void;
+  enableMcp?: boolean;
+  mcpServers?: Record<string, HeadlessMcpServerConfig>;
   onApprovePatch?: (
     patchText: string,
     plan: PatchHunkReviewPlan
@@ -582,6 +585,25 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
   let sessionAutoApprovePatches = false;
   const promptCacheKey = `petpilot:${opts.threadId || path.basename(cwd)}`;
 
+  // Optional external stdio MCP servers (.mcp.json / .claude/settings.json / explicit opts.mcpServers)
+  const mcpManager = new HeadlessMcpManager();
+  let mcpToolSpecs: any[] = [];
+  if (opts.enableMcp !== false) {
+    const mcpConn = await mcpManager.connectAll(cwd, opts.mcpServers).catch(() => ({
+      connectedServers: [],
+      tools: [],
+      errors: []
+    }));
+    mcpToolSpecs = mcpManager.getToolSpecs();
+    if (mcpConn.connectedServers.length > 0) {
+      emit('session.started', {
+        mcpConnected: mcpConn.connectedServers,
+        mcpToolCount: mcpToolSpecs.length
+      });
+    }
+  }
+  const activeToolsWithMcp = mcpToolSpecs.length > 0 ? [...activeTools, ...mcpToolSpecs] : activeTools;
+
   try {
     for (let round = 1; round <= maxRounds; round++) {
       if (opts.signal?.aborted) {
@@ -635,7 +657,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             shakeToTakeover: false
           },
           compactedMsgs,
-          activeTools as any,
+          activeToolsWithMcp as any,
           opts.model
         );
         req.body.stream = false;
@@ -691,7 +713,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             reasoningEffort: opts.reasoningEffort
           },
           compactedMsgs,
-          activeTools as any,
+          activeToolsWithMcp as any,
           { overrideModel: opts.model, stream: false, temperature: 0.1 }
         );
         const resp = await doFetch(req.endpoint, {
@@ -734,7 +756,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             reasoningEffort: opts.reasoningEffort
           },
           compactedMsgs,
-          activeTools as any,
+          activeToolsWithMcp as any,
           {
             overrideModel: opts.model,
             stream: false,
@@ -789,7 +811,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             model: opts.model,
             temperature: 0.1,
             messages: compactedMsgs,
-            tools: activeTools,
+            tools: activeToolsWithMcp,
             tool_choice: 'auto'
           })
         });
@@ -1066,6 +1088,10 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
               const g = executeGitOpsTool(args as any, currentCwd);
               toolOk = g.ok;
               resultText = g.text;
+            } else if (mcpManager.hasTool(name)) {
+              const mcpRes = await mcpManager.callTool(name, args);
+              toolOk = mcpRes.ok;
+              resultText = mcpRes.text;
             } else {
               toolOk = false;
               resultText = `未知无头工具：${name}`;
@@ -1107,6 +1133,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
     emit('turn.error', { error: msg, rounds });
     return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events, error: msg };
   } finally {
+    await mcpManager.disposeAll().catch(() => {});
     await runLifecycleHooks({
       event: 'Stop',
       sessionId: opts.threadId,

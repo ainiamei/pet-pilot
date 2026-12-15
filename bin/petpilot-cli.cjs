@@ -35,6 +35,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/structuredCodeReview.ts'),
     path.join(repoRoot, 'src/main/agent/tools/gitOpsTool.ts'),
     path.join(repoRoot, 'src/main/agent/headlessAgentEngine.ts'),
+    path.join(repoRoot, 'src/main/agent/headlessMcpBridge.ts'),
     path.join(repoRoot, 'src/main/agent/codexAppServer.ts'),
     path.join(repoRoot, 'src/main/agent/petpilotMcpServer.ts'),
     path.join(repoRoot, 'src/main/agent/agentSkillsLoader.ts'),
