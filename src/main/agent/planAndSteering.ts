@@ -21,7 +21,8 @@ const PLAN_MODE_ALWAYS_ALLOWED_TOOLS = new Set([
   'git_ops',
   'verify_project',
   'load_skill',
-  'code_diagnostics'
+  'code_diagnostics',
+  'lsp_query'
 ]);
 
 const PLAN_MODE_ALLOWED_GIT_ACTIONS = new Set([

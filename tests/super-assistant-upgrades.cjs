@@ -6074,6 +6074,58 @@ rl.on('line', (l) => {
     assert.match(html, /0\.0123/);
     console.log('PASS 101. Programmable TypeScript Agent SDK (query AsyncGenerator) and offline HTML session replay work end-to-end');
   }
+
+  // 102. Round 11 P0-1a: Wire lsp_query & background_agent into BUILTIN_TOOL_SPECS and codexToolDispatch
+  {
+    const names = new Set(BUILTIN_TOOL_SPECS.map((s) => s.function.name));
+    assert.equal(names.has('lsp_query'), true, 'BUILTIN_TOOL_SPECS must expose lsp_query');
+    assert.equal(names.has('background_agent'), true, 'BUILTIN_TOOL_SPECS must expose background_agent');
+    assert.equal(CODEX_DISPATCHED_TOOL_NAMES.has('lsp_query'), true);
+    assert.equal(CODEX_DISPATCHED_TOOL_NAMES.has('background_agent'), true);
+    assert.equal(isSafeParallelReadOnlyTool('lsp_query', { action: 'definition' }), true);
+
+    const dispatchWs = path.join(scratch, 'r11-tool-dispatch');
+    fs.mkdirSync(dispatchWs, { recursive: true });
+    const mockCtx = {
+      workspaceDir: dispatchWs,
+      currentCwd: dispatchWs,
+      aiConfig: { enableOsSandbox: false },
+      store: { getWorkflowFile: () => path.join(dispatchWs, 'workflow.json') },
+      workspaceTools: {
+        runCommand: async (command) => ({
+          exitCode: 0,
+          output: `RAN:${command}\nBG_AGENT_OK`,
+          durationMs: 12
+        })
+      }
+    };
+
+    const lspSrvRes = await tryExecuteCodexBuiltinTool('lsp_query', { action: 'servers' }, mockCtx);
+    assert.equal(lspSrvRes.outcome, 'ok');
+    assert.ok(Array.isArray(lspSrvRes.data?.servers) && lspSrvRes.data.servers.length >= 5);
+
+    const spawned = await tryExecuteCodexBuiltinTool(
+      'background_agent',
+      { action: 'spawn', title: 'Async Verify', role: 'verifier', command: 'echo BG_AGENT_OK' },
+      mockCtx
+    );
+    assert.equal(spawned.outcome, 'ok');
+    assert.ok(spawned.data?.taskId);
+
+    const outRes = await tryExecuteCodexBuiltinTool(
+      'background_agent',
+      { action: 'output', taskId: spawned.data.taskId, waitMs: 5000 },
+      mockCtx
+    );
+    assert.equal(outRes.outcome, 'ok');
+    assert.equal(outRes.data?.status, 'completed');
+    assert.match(outRes.text, /BG_AGENT_OK/);
+
+    const listRes = await tryExecuteCodexBuiltinTool('background_agent', { action: 'list' }, mockCtx);
+    assert.equal(listRes.outcome, 'ok');
+    assert.ok(listRes.data?.tasks?.some((t) => t.taskId === spawned.data.taskId));
+    console.log('PASS 102. lsp_query and background_agent are wired into BUILTIN_TOOL_SPECS and codexToolDispatch end-to-end');
+  }
 }
 
 app.whenReady().then(async () => {

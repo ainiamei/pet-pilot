@@ -1,9 +1,17 @@
+import * as fs from 'node:fs';
 import * as path from 'path';
 import { getSharedBackgroundProcessManager } from '../../drivers/backgroundProcessManager';
 import { getSharedUndoLedger } from '../../store/undoLedger';
 import { loadAgentSkillBody } from '../agentSkillsLoader';
+import { appendAuditEntry } from '../auditTrailStore';
+import { sharedBackgroundSubagentManager } from '../backgroundSubagentManager';
 import { getCodeDiagnostics } from '../codeDiagnostics';
 import { runPostEditAutoDiagnostics } from '../editDiagnosticsAndCompaction';
+import {
+  detectInstalledLanguageServers,
+  LspBridgeManager,
+  selectLanguageServerForFile
+} from '../lspClientBridge';
 import { applyWorktreePatch, discardWorktreeDelivery } from '../worktreeDelivery';
 import type { ToolExecutionContext, ToolExecutionOutput } from './builtinTools';
 import { applyCodexPatch } from './codexPatchEngine';
@@ -20,8 +28,26 @@ export const CODEX_DISPATCHED_TOOL_NAMES = new Set([
   'background_process',
   'git_ops',
   'load_skill',
-  'code_diagnostics'
+  'code_diagnostics',
+  'lsp_query',
+  'background_agent'
 ]);
+
+const sharedLspBridgeManager = new LspBridgeManager();
+
+export async function disposeSharedLspBridge(): Promise<void> {
+  await sharedLspBridgeManager.disposeAll();
+}
+
+function resolveAuditFilePath(ctx: ToolExecutionContext): string | undefined {
+  try {
+    const wf = ctx.store?.getWorkflowFile?.();
+    if (wf) return path.join(path.dirname(wf), 'audit-trail.jsonl');
+  } catch {
+    // ignore in minimal unit-test contexts
+  }
+  return undefined;
+}
 
 /**
  * Modular dispatcher for Codex-grade engineering built-in tools.
@@ -198,6 +224,233 @@ export async function tryExecuteCodexBuiltinTool(
         text: diag.summary,
         data: diag
       };
+    }
+
+    case 'lsp_query': {
+      const action = String(args.action || 'servers');
+      const cwd = ctx.currentCwd || ctx.workspaceDir;
+      const auditFilePath = resolveAuditFilePath(ctx);
+      const startedAt = Date.now();
+
+      if (action === 'servers') {
+        const servers = detectInstalledLanguageServers();
+        const lines = servers.map(
+          (s) =>
+            `- ${s.languageId} (${s.command}): ${s.available ? `✅ 已就绪 (${s.resolvedPath || s.command})` : '⚪ 未安装'}`
+        );
+        return {
+          outcome: 'ok',
+          text: `🧠 本机 LSP 语言服务器探测结果：\n${lines.join('\n')}`,
+          data: { servers }
+        };
+      }
+
+      const rawFile = String(args.file || '').trim();
+      if (!rawFile) {
+        return { outcome: 'blocked', text: '❌ lsp_query 缺少必填参数 file。' };
+      }
+      const absFile = path.isAbsolute(rawFile) ? rawFile : path.resolve(cwd, rawFile);
+      if (!fs.existsSync(absFile)) {
+        return { outcome: 'blocked', text: `❌ 文件不存在：${rawFile}` };
+      }
+
+      const spec = selectLanguageServerForFile(absFile);
+      if (!spec) {
+        return {
+          outcome: 'blocked',
+          text: `⚠️ 暂未为扩展名 "${path.extname(absFile)}" 配置内置 LSP 语言服务器，可改用 code_symbols 或 grep_search。`
+        };
+      }
+      const detected = detectInstalledLanguageServers().find((s) => s.command === spec.command);
+      if (!detected?.available) {
+        return {
+          outcome: 'blocked',
+          text: `⚠️ 语言服务器 "${spec.command}"（${spec.languageId}）尚未安装。安装后即可启用跨文件精确语义查询，当前可先用 code_diagnostics / code_symbols 替代。`,
+          data: { languageId: spec.languageId, command: spec.command, available: false }
+        };
+      }
+
+      const line = Math.max(1, Number(args.line || 1));
+      const character = Math.max(1, Number(args.character || 1));
+      const client = sharedLspBridgeManager.getOrCreateClient(cwd, spec);
+
+      try {
+        if (action === 'definition') {
+          const locs = await client.gotoDefinition(absFile, line, character);
+          const formatted = locs.length
+            ? locs.map((l) => `- ${path.relative(cwd, l.filePath)}:${l.line}:${l.character}`).join('\n')
+            : '（未找到符号定义位置）';
+          if (auditFilePath) {
+            appendAuditEntry(
+              {
+                category: 'agent',
+                toolName: 'lsp_query',
+                workspaceDir: cwd,
+                summary: `definition ${path.relative(cwd, absFile)}:${line}:${character} -> ${locs.length} hits`,
+                status: 'ok',
+                durationMs: Date.now() - startedAt
+              },
+              { filePath: auditFilePath }
+            );
+          }
+          return { outcome: 'ok', text: `📍 LSP 定义跳转（${locs.length} 处）：\n${formatted}`, data: { locations: locs } };
+        }
+        if (action === 'references') {
+          const locs = await client.findReferences(absFile, line, character);
+          const formatted = locs.length
+            ? locs
+                .slice(0, 60)
+                .map((l) => `- ${path.relative(cwd, l.filePath)}:${l.line}:${l.character}`)
+                .join('\n')
+            : '（未找到引用位置）';
+          return {
+            outcome: 'ok',
+            text: `🔗 LSP 引用检索（共 ${locs.length} 处${locs.length > 60 ? '，展示前 60 处' : ''}）：\n${formatted}`,
+            data: { locations: locs }
+          };
+        }
+        if (action === 'hover') {
+          const hover = await client.hover(absFile, line, character);
+          return {
+            outcome: 'ok',
+            text: hover
+              ? `💡 LSP 类型悬停 (${path.relative(cwd, absFile)}:${line}:${character})：\n${hover.contents}`
+              : '（该光标位置无悬停类型信息）',
+            data: { hover }
+          };
+        }
+        if (action === 'diagnostics') {
+          await client.initialize();
+          await client.ensureDocumentOpen(absFile);
+          await new Promise((r) => setTimeout(r, 250));
+          const diags = client.getDiagnostics(absFile);
+          const formatted = diags.length
+            ? diags.map((d) => `- [${d.severity}] ${path.relative(cwd, d.filePath)}:${d.line}:${d.character} ${d.message}`).join('\n')
+            : '✅ 当前文件无 LSP 诊断告警。';
+          return { outcome: 'ok', text: `🩺 LSP 实时诊断（${diags.length} 项）：\n${formatted}`, data: { diagnostics: diags } };
+        }
+        return { outcome: 'blocked', text: `❌ 不支持的 lsp_query action: ${action}` };
+      } catch (err: any) {
+        return {
+          outcome: 'blocked',
+          text: `⚠️ LSP 查询失败（${spec.command}）：${err?.message || String(err)}`
+        };
+      }
+    }
+
+    case 'background_agent': {
+      const action = String(args.action || 'list');
+      const cwd = ctx.currentCwd || ctx.workspaceDir;
+      const auditFilePath = resolveAuditFilePath(ctx);
+
+      if (action === 'list') {
+        const tasks = sharedBackgroundSubagentManager.listTasks();
+        if (!tasks.length) {
+          return { outcome: 'ok', text: '当前没有后台子代理任务。', data: { tasks: [] } };
+        }
+        const badge = (s: string) =>
+          s === 'running' ? '🟢 运行中' : s === 'completed' ? '✅ 已完成' : s === 'stopped' ? '🛑 已终止' : '❌ 失败';
+        const lines = tasks.map((t) => {
+          const dur = t.durationMs != null ? `${(t.durationMs / 1000).toFixed(1)}s` : `${((Date.now() - t.startedAt) / 1000).toFixed(1)}s`;
+          return `- [${t.taskId}] ${badge(t.status)} [${t.role}] ${t.title} (${dur})`;
+        });
+        return {
+          outcome: 'ok',
+          text: `🐝 后台子代理任务列表（共 ${tasks.length} 个）：\n${lines.join('\n')}`,
+          data: { tasks }
+        };
+      }
+
+      if (action === 'output') {
+        const taskId = String(args.taskId || '').trim();
+        if (!taskId) return { outcome: 'blocked', text: '❌ background_agent output 缺少 taskId。' };
+        const offset = typeof args.offset === 'number' ? args.offset : 0;
+        const waitMs = typeof args.waitMs === 'number' ? Math.min(15_000, Math.max(0, args.waitMs)) : 0;
+        const out = await sharedBackgroundSubagentManager.getOutput(taskId, { offset, waitMs });
+        if (!out.found) {
+          return { outcome: 'blocked', text: `❌ 未找到后台子代理任务：${taskId}` };
+        }
+        const parts: string[] = [`🐝 后台子代理 [${taskId}] 状态：${out.status}（nextOffset=${out.nextOffset}）`];
+        if (out.lines.length) parts.push(`--- 增量日志 ---\n${out.lines.join('\n')}`);
+        if (out.finalResult) parts.push(`--- 最终结果 ---\n${out.finalResult}`);
+        if (out.error) parts.push(`--- 错误/终止说明 ---\n${out.error}`);
+        return { outcome: 'ok', text: parts.join('\n\n'), data: out };
+      }
+
+      if (action === 'stop') {
+        const taskId = String(args.taskId || '').trim();
+        if (!taskId) return { outcome: 'blocked', text: '❌ background_agent stop 缺少 taskId。' };
+        const ok = sharedBackgroundSubagentManager.stop(taskId);
+        return {
+          outcome: ok ? 'ok' : 'blocked',
+          text: ok ? `🛑 已向后台子代理 [${taskId}] 发送中断信号。` : `⚠️ 任务 [${taskId}] 不存在或已结束。`,
+          data: { taskId, stopped: ok }
+        };
+      }
+
+      if (action === 'spawn') {
+        const title = String(args.title || '后台子代理任务').trim();
+        const role = String(args.role || 'specialist').trim();
+        const prompt = String(args.prompt || '').trim();
+        const command = typeof args.command === 'string' ? args.command.trim() : '';
+        if (!prompt && !command) {
+          return { outcome: 'blocked', text: '❌ background_agent spawn 需要提供 prompt 或 command。' };
+        }
+
+        const spawned = sharedBackgroundSubagentManager.spawn(
+          { title, role, prompt: prompt || `执行命令：${command}`, workspaceDir: cwd },
+          async ({ signal, appendLog }) => {
+            if (signal.aborted) return { result: '任务已取消' };
+            if (command) {
+              appendLog(`$ ${command}`);
+              const cmdRes = await ctx.workspaceTools.runCommand(
+                command,
+                cwd,
+                ctx.workspaceDir,
+                Boolean(ctx.aiConfig?.enableOsSandbox)
+              );
+              const outLines = String(cmdRes.output || '')
+                .split(/\r?\n/)
+                .filter(Boolean);
+              for (const line of outLines.slice(-80)) appendLog(line);
+              return {
+                result: `命令退出码 ${cmdRes.exitCode}（耗时 ${cmdRes.durationMs}ms）\n${String(cmdRes.output || '').slice(-2000)}`
+              };
+            }
+
+            appendLog(`[${role}] 正在后台分析任务：${title}`);
+            if (ctx.modelRouter && ctx.aiConfig) {
+              const streamRes = await ctx.modelRouter.streamChatWithTools(
+                ctx.aiConfig,
+                [
+                  {
+                    role: 'system',
+                    content: `你是 PetPilot 后台专家子代理（角色：${role}，工作目录：${cwd}）。请直接、结构化、务实地完成主代理委派的分析/评审任务。`
+                  },
+                  { role: 'user', content: prompt }
+                ],
+                [],
+                () => {},
+                signal
+              );
+              const reply = String(streamRes.content || '').trim();
+              appendLog(`[${role}] 分析完成（输出 ${reply.length} 字）`);
+              return { result: reply };
+            }
+            appendLog(`[${role}] 无可用模型路由器，已记录任务摘要。`);
+            return { result: `后台任务已记录：${prompt}` };
+          },
+          { auditFilePath }
+        );
+
+        return {
+          outcome: 'ok',
+          text: `🐝 已在后台启动非阻塞子代理 [${spawned.taskId}]（角色：${role}，标题：${title}）。可继续主线工作，稍后调用 background_agent(action="output", taskId="${spawned.taskId}") 查看增量输出。`,
+          data: spawned
+        };
+      }
+
+      return { outcome: 'blocked', text: `❌ 不支持的 background_agent action: ${action}` };
     }
 
     default:

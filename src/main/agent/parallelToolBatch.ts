@@ -6,6 +6,7 @@ const ALWAYS_PARALLEL_READONLY_TOOLS = new Set([
   'grep_search',
   'code_symbols',
   'code_diagnostics',
+  'lsp_query',
   'load_skill',
   'knowledge_base_search',
   'web_search_and_read'

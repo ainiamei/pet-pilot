@@ -938,6 +938,54 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
   {
     type: 'function',
     function: {
+      name: 'lsp_query',
+      description:
+        '【跨语言 LSP 语义桥接（TypeScript / Python / Go / Rust / Swift）】通过标准 LSP JSON-RPC 2.0 精确查询符号定义（definition）、跨文件引用（references）、悬停类型签名（hover）、LSP 诊断（diagnostics）或检测本机可用语言服务器（servers）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['servers', 'definition', 'references', 'hover', 'diagnostics'],
+            description: 'servers 探测本机已安装语言服务器；definition/references/hover/diagnostics 执行精确跨文件语义查询'
+          },
+          file: { type: 'string', description: '目标代码文件的相对或绝对路径（除 servers 外必填）' },
+          line: { type: 'number', description: '目标符号所在行号（1-based，definition/references/hover 必填）' },
+          character: { type: 'number', description: '目标符号所在列号（1-based，definition/references/hover 必填）' }
+        },
+        required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'background_agent',
+      description:
+        '【非阻塞异步后台子代理编排（对标 Claude Code Agent(run_in_background) / Codex Cloud）】将耗时探索、评审、测试验证或独立调研派发到后台异步执行不阻塞主对话，支持 spawn 启动、list 查看列表、output 增量轮询日志与结果、stop 立即中断。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['spawn', 'list', 'output', 'stop'],
+            description: 'spawn 派发后台子代理；list 列出全部后台任务；output 增量读取日志/结果；stop 立即终止任务'
+          },
+          title: { type: 'string', description: 'action=spawn 时的简短任务标题' },
+          role: { type: 'string', description: 'action=spawn 时的专家角色（如 explorer / reviewer / verifier / researcher）' },
+          prompt: { type: 'string', description: 'action=spawn 时的详细任务指令' },
+          command: { type: 'string', description: '可选：action=spawn 时在后台直接异步执行的 Shell 验证命令（如 npm test）' },
+          taskId: { type: 'string', description: 'action=output 或 stop 时的后台任务 ID' },
+          offset: { type: 'number', description: 'action=output 时的日志起始行偏移（默认 0）' },
+          waitMs: { type: 'number', description: 'action=output 时最多阻塞等待的新输出毫秒数（0~15000，默认 0）' }
+        },
+        required: ['action']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
       name: 'browser_control',
       description:
         '【第2层·全穿透语义 DOM 浏览器引擎 + 外部真实浏览器 CDP 接管】支持穿透 iframe 与 Shadow DOM 提取 [@b1, @b2...] 元素；支持 connect_external_browser 直接接管用户已开启远程调试的真实 Chrome/Edge 标签页（复用登录态与 Cookie）；支持下拉选择 select_ref、悬停 hover_ref 与免弹窗静默上传 upload_files！',
