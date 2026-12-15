@@ -28,6 +28,7 @@ import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveD
 import { registerBrowserIpc } from './ipc/browserIpc';
 import { registerBoardAndRealtimeIpc } from './ipc/boardAndRealtimeIpc';
 import { registerCodexIpc } from './ipc/codexIpc';
+import { registerLicenseIpc } from './ipc/licenseIpc';
 import { OfflineLicenseStore } from './security/offlineLicense';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
 import { registerPluginsIpc } from './ipc/pluginsIpc';
@@ -1969,20 +1970,7 @@ function registerIPC(): void {
   });
 
   registerCodexIpc({ store, broadcastToAll });
-
-  ipcMain.handle('pilot:license-status', () => {
-    return licenseStore.getStatus();
-  });
-  ipcMain.handle('pilot:license-activate', (_e, code: string) => {
-    const res = licenseStore.activate(code);
-    if (res.ok) broadcastToAll('pilot:license-updated', res.status);
-    return res;
-  });
-  ipcMain.handle('pilot:license-deactivate', () => {
-    const status = licenseStore.deactivate();
-    broadcastToAll('pilot:license-updated', status);
-    return { ok: true, status };
-  });
+  registerLicenseIpc({ getLicenseStore: () => licenseStore, broadcastToAll });
 
   ipcMain.handle('pilot:revert-snapshot', (_e, data: { sessionId: string; diffId: string }) => {
     const res = store.revertFileSnapshot(data.sessionId, data.diffId);

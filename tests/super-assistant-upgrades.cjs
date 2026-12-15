@@ -118,6 +118,8 @@ buildSync({
       "export { preparePatchHunkReview, applySelectiveHunkDecisions } from './src/main/agent/hunkApprovalEngine';",
       "export { InteractiveTerminalManager } from './src/main/drivers/interactivePtySession';",
       "export { query as sdkQuery, runQuery as sdkRunQuery, renderInteractiveHtmlReplay } from './src/sdk/index';",
+      "export { executeDeterministicFastLane } from './src/main/agent/orchestratorFastLanes';",
+      "export { registerLicenseIpc, LICENSE_IPC_CHANNELS } from './src/main/ipc/licenseIpc';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -420,6 +422,9 @@ const {
   sdkQuery,
   sdkRunQuery,
   renderInteractiveHtmlReplay,
+  executeDeterministicFastLane,
+  registerLicenseIpc,
+  LICENSE_IPC_CHANNELS,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6146,6 +6151,63 @@ rl.on('line', (l) => {
     assert.match(govSrc, /listBackgroundSubagents/);
     assert.match(govSrc, /stopBackgroundSubagent/);
     console.log('PASS 103. Workbench UI exposes Thinking disclosure, HunkApprovalModal, and Audit/Patrol/Background Agents governance tabs');
+  }
+
+  // 104. Round 11 P1-3: Modular orchestratorFastLanes.ts & licenseIpc.ts work cleanly in isolation
+  {
+    const modWs = path.join(scratch, 'r11-modular');
+    fs.mkdirSync(modWs, { recursive: true });
+    const mockSession = { id: 'sess-fl-1', workspaceDir: modWs, currentCwd: modWs, messages: [] };
+    const mockMsg = { id: 'msg-fl-1', role: 'assistant', content: '', createdAt: Date.now(), toolCalls: [] };
+    const presenceLog = [];
+    const mathIntent = parseDeterministicFastLane('算一下 (18 + 24) * 3 - 6');
+    assert.equal(mathIntent?.kind, 'safe_math');
+    const flRes = await executeDeterministicFastLane({
+      fastLaneIntent: mathIntent,
+      originalContent: '算一下 (18 + 24) * 3 - 6',
+      session: mockSession,
+      assistantMsg: mockMsg,
+      settings: { ai: {}, memories: [] },
+      startedAt: Date.now(),
+      signal: new AbortController().signal,
+      osDriver: {},
+      store: { getSettings: () => ({ todos: [] }), addTodo: () => ({}) },
+      publishReply: () => {},
+      markTool: () => {},
+      onPresenceChange: (p) => presenceLog.push(p)
+    });
+    assert.equal(flRes.ok, true);
+    assert.equal(flRes.toolName, 'deterministic_calculator');
+    assert.match(flRes.detailText, /120/);
+    assert.equal(mockMsg.routeBadge, '⚡ 确定性快车道');
+    assert.equal(mockMsg.runStatus, 'completed');
+
+    // Modular licenseIpc registration with mock IPC & store
+    const handlers = new Map();
+    const broadcasts = [];
+    const { privateKey, publicKey } = require('node:crypto').generateKeyPairSync('ed25519');
+    const testPrivPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const testPubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const licStore = new OfflineLicenseStore(modWs, { publicKeyPem: testPubPem });
+    registerLicenseIpc({
+      getLicenseStore: () => licStore,
+      broadcastToAll: (ch, payload) => broadcasts.push({ ch, payload }),
+      ipc: { handle: (ch, fn) => handlers.set(ch, fn) }
+    });
+    for (const ch of LICENSE_IPC_CHANNELS) assert.equal(handlers.has(ch), true, `Missing channel ${ch}`);
+    assert.equal(handlers.get('pilot:license-status')().activated, false);
+    const validCode = signOfflineActivationCode(
+      { v: 1, id: 'PP-R11-001', tier: 'pro', holder: 'R11Tester', issuedAt: new Date().toISOString() },
+      testPrivPem
+    );
+    const actRes = handlers.get('pilot:license-activate')(null, validCode);
+    assert.equal(actRes.ok, true);
+    assert.equal(handlers.get('pilot:license-status')().activated, true);
+    const deactRes = handlers.get('pilot:license-deactivate')();
+    assert.equal(deactRes.ok, true);
+    assert.equal(handlers.get('pilot:license-status')().activated, false);
+    assert.equal(broadcasts.length, 2);
+    console.log('PASS 104. Modular orchestratorFastLanes.ts and licenseIpc.ts execute cleanly in isolation');
   }
 }
 

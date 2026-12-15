@@ -36,10 +36,7 @@ import { parseWeChatMessage, sendWeChatMessage } from './weChatMessage';
 import { buildContactDisambiguationActions, extractSpokenContactAlias, resolveContactAlias } from './contactAlias';
 import { captureCrossAppRelayContext } from './contextRelay';
 import { parseDeterministicFastLane, routeLocal4BMicroTools } from './localMicroRouter';
-import { executeImMessengerTool } from './imMessengerTool';
-import { executeNativeDesktopSkill } from './nativeDesktopSkills';
-import { executeSystemQuickTool } from './tools/systemQuickTools';
-import { fetchLiveWeatherReport } from './tools/webSearchTool';
+import { executeDeterministicFastLane } from './orchestratorFastLanes';
 import { expandSlashWorkflow, formatProfileCardsForPrompt } from '../../shared/universalWorkflows';
 import {
   learnEntitiesFromTurn,
@@ -48,8 +45,6 @@ import {
   saveEntityGraph,
   type EntityGraphData
 } from '../memory/entityGraph';
-import { PersonalAgendaConnector } from '../connectors/personalAgenda';
-import { WinAgendaConnector } from '../connectors/winAgenda';
 import { inferTaskIntent, intentGuidance, missingIntentSources, orderIntentTools } from './taskIntent';
 import { toolArgumentProblem } from './toolArguments';
 import { directImageDescription, generatedImagePrompt, imagePreviewIntent, imageRevisionIntent, selectGeneratedImage } from './imageRequests';
@@ -997,148 +992,23 @@ export class AgentOrchestrator {
         return session;
       }
       if (fastLaneIntent) {
-        const fastToolName =
-          fastLaneIntent.kind === 'im_send_file_relay' || fastLaneIntent.kind === 'im_send_text'
-            ? 'im_messenger'
-            : fastLaneIntent.kind === 'system_quick'
-              ? 'system_quick_tools'
-              : fastLaneIntent.kind === 'native_desktop'
-                ? 'native_desktop_skill'
-                : fastLaneIntent.kind === 'safe_math'
-                  ? 'deterministic_calculator'
-                  : fastLaneIntent.kind === 'live_weather'
-                    ? 'web_search'
-                    : 'personal_agenda';
-        const fastArgs: Record<string, unknown> =
-          fastLaneIntent.kind === 'im_send_file_relay'
-            ? {
-                action: 'send_file',
-                app: fastLaneIntent.app,
-                recipient: fastLaneIntent.recipient,
-                filePath: '@latest_download',
-                text: fastLaneIntent.caption
-              }
-            : fastLaneIntent.kind === 'im_send_text'
-              ? {
-                  action: 'send_text',
-                  app: fastLaneIntent.app,
-                  recipient: fastLaneIntent.recipient,
-                  text: fastLaneIntent.text
-                }
-              : fastLaneIntent.kind === 'system_quick'
-                ? { ...fastLaneIntent.args }
-                : fastLaneIntent.kind === 'native_desktop'
-                  ? { ...fastLaneIntent.args }
-                  : fastLaneIntent.kind === 'safe_math'
-                    ? { expression: fastLaneIntent.expression }
-                    : fastLaneIntent.kind === 'live_weather'
-                      ? { query: `${fastLaneIntent.city}天气`, fastLane: 'open-meteo' }
-                      : { action: 'reminder', title: fastLaneIntent.title, due: fastLaneIntent.dueAt };
-
-        const call: ToolCallEntry = {
-          id: randomUUID(),
-          name: fastToolName,
-          args: fastArgs,
-          status: 'running'
-        };
-        assistantMsg.routeBadge = '⚡ 确定性快车道';
-        assistantMsg.toolCalls!.push(call);
-        this.onPresenceChange({
-          phase: fastToolName === 'personal_agenda' ? 'coding' : 'computer_use',
-          statusText: '正在执行快捷指令…',
-          sessionId: session.id
+        const res = await executeDeterministicFastLane({
+          fastLaneIntent,
+          originalContent: original.content,
+          session,
+          assistantMsg,
+          settings,
+          startedAt,
+          signal: abortController.signal,
+          osDriver: this.osDriver,
+          store: this.store,
+          publishReply,
+          markTool,
+          onPresenceChange: (state) => this.onPresenceChange(state),
+          approveWeChatSend: async (recipient, summary) =>
+            !(await this.authorize('wechat_send', { recipient, text: summary }, session, true, abortController.signal))
         });
-        publishReply();
-
-        let ok = false;
-        let detailText = '';
-        if (fastLaneIntent.kind === 'im_send_file_relay' || fastLaneIntent.kind === 'im_send_text') {
-          const relaySnap =
-            fastLaneIntent.kind === 'im_send_file_relay'
-              ? await captureCrossAppRelayContext(original.content, this.osDriver).catch(() => undefined)
-              : undefined;
-          const imRes = await executeImMessengerTool(
-            {
-              action: fastLaneIntent.kind === 'im_send_file_relay' ? 'send_file' : 'send_text',
-              app: fastLaneIntent.app,
-              recipient: fastLaneIntent.recipient,
-              filePath:
-                fastLaneIntent.kind === 'im_send_file_relay'
-                  ? relaySnap?.resolvedFilePath || '@latest_download'
-                  : undefined,
-              text:
-                fastLaneIntent.kind === 'im_send_file_relay'
-                  ? fastLaneIntent.caption
-                  : fastLaneIntent.text
-            },
-            {
-              osDriver: this.osDriver,
-              workspaceDir: session.currentCwd || session.workspaceDir,
-              signal: abortController.signal,
-              memories: settings.memories,
-              selectedFiles: relaySnap?.snapshot.selectedFiles,
-              userPromptHint: original.content,
-              approveSend: settings.ai.confirmVerifiedDesktopMessages
-                ? async (summary) =>
-                    !(await this.authorize('wechat_send', { recipient: fastLaneIntent.recipient, text: summary }, session, true, abortController.signal))
-                : undefined
-            }
-          );
-          ok = imRes.ok;
-          detailText = imRes.text;
-          if (imRes.quickActions?.length) assistantMsg.quickActions = imRes.quickActions;
-        } else if (fastLaneIntent.kind === 'system_quick') {
-          const sysRes = await executeSystemQuickTool(fastLaneIntent.args, session.currentCwd || session.workspaceDir);
-          ok = sysRes.ok;
-          detailText = sysRes.text;
-        } else if (fastLaneIntent.kind === 'native_desktop') {
-          const deskRes = await executeNativeDesktopSkill(fastLaneIntent.args, this.osDriver, abortController.signal);
-          ok = deskRes.ok;
-          detailText = deskRes.text;
-        } else if (fastLaneIntent.kind === 'safe_math') {
-          ok = true;
-          detailText = fastLaneIntent.formatted;
-        } else if (fastLaneIntent.kind === 'live_weather') {
-          const report = await fetchLiveWeatherReport(fastLaneIntent.city).catch(() => null);
-          if (report) {
-            ok = true;
-            detailText = report;
-          } else {
-            ok = false;
-            detailText = `暂时无法连接实时气象源查询「${fastLaneIntent.city}」天气，请检查网络后重试。`;
-          }
-        } else if (fastLaneIntent.kind === 'agenda_reminder') {
-          const winConn = new WinAgendaConnector(
-            () => session.workspaceDir,
-            () => this.store.getSettings().todos ?? [],
-            (title, dueAt) => this.store.addTodo({ title, dueAt })
-          );
-          const agendaConn = new PersonalAgendaConnector(this.osDriver, winConn);
-          try {
-            const saved = await agendaConn.create('reminder', {
-              title: fastLaneIntent.title,
-              due: fastLaneIntent.dueAt
-            });
-            ok = true;
-            detailText = `已为你创建提醒事项：「${saved.title}」${fastLaneIntent.dueAt ? `（提醒时间：${new Date(fastLaneIntent.dueAt).toLocaleString()}）` : ''}。`;
-          } catch (e: any) {
-            ok = false;
-            detailText = `创建提醒事项未成功：${e?.message || e}`;
-          }
-        }
-
-        markTool(true);
-        call.durationMs = Date.now() - startedAt;
-        call.status = ok ? 'done' : 'error';
-        call.result = assistantMsg.content = detailText;
-        assistantMsg.runStatus = ok ? 'completed' : 'needs_verification';
-        if (ok) delete session.checkpoint;
-        this.onPresenceChange({
-          phase: ok ? 'completed' : 'needs_verification',
-          statusText: detailText.slice(0, 60),
-          sessionId: session.id
-        });
-        return session;
+        return res.session;
       }
       if (imageQuestion && this.modelRouter.usesBundledText(settings.ai)) {
         const file = params.attachments![0];
