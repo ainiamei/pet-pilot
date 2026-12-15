@@ -57,7 +57,7 @@ buildSync({
       "export { unwrapSearchRedirectUrl, parseDuckDuckGoResults, extractMainReadableMarkdown, fastReadWebUrl, fastReadWebUrls } from './src/main/agent/tools/webSearchTool';",
       "export { extractPdfTextUniversal } from './src/main/office/pdfExtractor';",
       "export { normalizeCommonToolArgs, smartHeadTailTruncate } from './src/main/agent/tools/toolResilience';",
-      "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';",
+      "export { applyCodexPatch, advancedGrepSearch, checkBasicSyntaxBalance } from './src/main/agent/tools/codexPatchEngine';",
       "export { discoverProjectInstructions, buildWorkspaceRepoMap, buildCodexProjectPromptBlock } from './src/main/agent/projectContext';",
       "export { executeVerifyProject, runStaticDiffAudit, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
       "export { BackgroundProcessManager, stripAnsiSequences } from './src/main/drivers/backgroundProcessManager';",
@@ -112,6 +112,7 @@ buildSync({
       "export { compilePatrolSchedule, matchesCronExpression, computeNextCronRun, ScheduledPatrolStore, runPatrolJob } from './src/main/agent/scheduledPatrolEngine';",
       "export { collectSyncSnapshot, encryptSyncEnvelope, decryptSyncEnvelope, mergeSyncSnapshots, applySyncSnapshot, pushEncryptedSyncToTarget, pullEncryptedSyncFromTarget } from './src/main/store/encryptedCloudSync';",
       "export { PETPILOT_LICENSE_PUBLIC_KEY_PEM, getLocalMachineFingerprint, signOfflineActivationCode, verifyOfflineActivationCode, OfflineLicenseStore } from './src/main/security/offlineLicense';",
+      "export { LspStdioClient, LspBridgeManager, selectLanguageServerForFile, detectInstalledLanguageServers } from './src/main/agent/lspClientBridge';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -230,6 +231,7 @@ const {
   smartHeadTailTruncate,
   applyCodexPatch,
   advancedGrepSearch,
+  checkBasicSyntaxBalance,
   discoverProjectInstructions,
   buildWorkspaceRepoMap,
   buildCodexProjectPromptBlock,
@@ -400,6 +402,10 @@ const {
   signOfflineActivationCode,
   verifyOfflineActivationCode,
   OfflineLicenseStore,
+  LspStdioClient,
+  LspBridgeManager,
+  selectLanguageServerForFile,
+  detectInstalledLanguageServers,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5644,6 +5650,103 @@ if (mode === 'session') {
     assert.equal(liveVerify.valid, true);
     assert.equal(liveVerify.payload.holder, 'CI-Smoke');
     console.log('PASS 96. Ed25519 offline activation enforces first-use lock, blocks tampering/expiry/wrong-machine, and matches issuer CLI');
+  }
+
+  // 97. Round 10 P0-1: Cross-Language Standard LSP JSON-RPC Bridge & Fuzzy-Aligned Patch Self-Healing
+  {
+    const lspWs = path.join(scratch, 'lsp-fuzzy-ws');
+    fs.mkdirSync(lspWs, { recursive: true });
+    const pyFile = path.join(lspWs, 'calc.py');
+    fs.writeFileSync(pyFile, 'def compute_total(x: int) -> int:\n    return x * 2\n', 'utf-8');
+
+    assert.equal(selectLanguageServerForFile(pyFile)?.command, 'pyright-langserver');
+    assert.equal(selectLanguageServerForFile('main.go')?.command, 'gopls');
+    assert.equal(selectLanguageServerForFile('lib.rs')?.command, 'rust-analyzer');
+    assert.ok(Array.isArray(detectInstalledLanguageServers()));
+
+    // Spawn a real standard Content-Length framed LSP JSON-RPC 2.0 mock server over stdio
+    const mockServerPath = path.join(lspWs, 'mock-lsp.cjs');
+    fs.writeFileSync(
+      mockServerPath,
+      `const { pathToFileURL } = require('node:url');
+let buf = Buffer.alloc(0);
+function send(obj) {
+  const s = JSON.stringify({ jsonrpc: '2.0', ...obj });
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(s, 'utf8') + '\\r\\n\\r\\n' + s);
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx === -1) break;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString('ascii'));
+    if (!m) { buf = buf.subarray(idx + 4); continue; }
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+    buf = buf.subarray(idx + 4 + len);
+    if (msg.method === 'initialize') {
+      send({ id: msg.id, result: { capabilities: { hoverProvider: true, definitionProvider: true, referencesProvider: true } } });
+    } else if (msg.method === 'textDocument/didOpen') {
+      send({ method: 'textDocument/publishDiagnostics', params: { uri: msg.params.textDocument.uri, diagnostics: [{ range: { start: { line: 1, character: 4 } }, severity: 2, message: 'Sample LSP warning', source: 'mock-lsp' }] } });
+    } else if (msg.method === 'textDocument/definition') {
+      send({ id: msg.id, result: [{ uri: msg.params.textDocument.uri, range: { start: { line: 0, character: 4 }, end: { line: 0, character: 17 } } }] });
+    } else if (msg.method === 'textDocument/references') {
+      send({ id: msg.id, result: [{ uri: msg.params.textDocument.uri, range: { start: { line: 0, character: 4 } } }, { uri: msg.params.textDocument.uri, range: { start: { line: 1, character: 11 } } }] });
+    } else if (msg.method === 'textDocument/hover') {
+      send({ id: msg.id, result: { contents: { kind: 'markdown', value: 'def compute_total(x: int) -> int' } } });
+    } else if (msg.method === 'shutdown') {
+      send({ id: msg.id, result: null });
+    } else if (msg.method === 'exit') {
+      process.exit(0);
+    }
+  }
+});
+`,
+      'utf-8'
+    );
+
+    const lspMgr = new LspBridgeManager();
+    const client = lspMgr.getOrCreateClient(lspWs, { command: 'node', args: [mockServerPath], languageId: 'python' });
+    const defs = await client.gotoDefinition(pyFile, 2, 12);
+    assert.equal(defs.length, 1);
+    assert.equal(defs[0].line, 1);
+    const refs = await client.findReferences(pyFile, 1, 5);
+    assert.equal(refs.length, 2);
+    const hov = await client.hover(pyFile, 1, 5);
+    assert.match(hov?.contents || '', /compute_total\(x: int\) -> int/);
+    assert.equal(client.getDiagnostics(pyFile).length, 1);
+    await lspMgr.disposeAll();
+
+    // Fuzzy indentation-drift patch self-healing + syntax balance pre-check
+    const tsFile = path.join(lspWs, 'service.ts');
+    fs.writeFileSync(
+      tsFile,
+      'export function run() {\n    const a = 1;\n    const b = 2;\n    return a + b;\n}\n',
+      'utf-8'
+    );
+    // Patch deliberately uses 2-space indent instead of 4-space indent + wrong line hint
+    const driftedPatch = [
+      '*** Begin Patch',
+      '*** Update File: service.ts',
+      '@@ -40,3 +40,3 @@',
+      '  const a = 1;',
+      '-  const b = 2;',
+      '+  const b = 42;',
+      '  return a + b;',
+      '*** End Patch'
+    ].join('\n');
+    const patchRes = applyCodexPatch(driftedPatch, { workspaceDir: lspWs });
+    assert.equal(patchRes.ok, true);
+    assert.equal(patchRes.fuzzyAlignedHunks, 1);
+    assert.equal(patchRes.syntaxWarnings.length, 0);
+    const updatedSrc = fs.readFileSync(tsFile, 'utf-8');
+    assert.match(updatedSrc, /    const b = 42;/);
+
+    // Syntax balance catches broken JSON / unclosed brace
+    assert.ok(checkBasicSyntaxBalance('broken.json', '{"a": 1,').length > 0);
+    assert.ok(checkBasicSyntaxBalance('broken.ts', 'function f() { return (1 + 2; }').length > 0);
+    console.log('PASS 97. Cross-language standard LSP JSON-RPC bridge and fuzzy-aligned patch self-healing work end-to-end');
   }
 }
 

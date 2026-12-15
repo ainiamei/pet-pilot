@@ -195,7 +195,7 @@ export const GOLDEN_EVAL_CASES: GoldenEvalCase[] = [
     category: 'security',
     title: 'SSRF 护栏放行正常公网 HTTPS 地址',
     run: async () => {
-      await assertSafeOutboundUrl('https://api.open-meteo.com/v1/forecast');
+      await assertSafeOutboundUrl('https://1.1.1.1/dns-query');
       return true;
     }
   }
