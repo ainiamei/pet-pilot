@@ -108,6 +108,8 @@ buildSync({
       "export { evaluateSafeArithmetic, evaluateSafeMathFastLane } from './src/main/agent/deterministicFastLanes';",
       "export { runGoldenStabilitySuite, GOLDEN_EVAL_CASES } from './src/main/agent/goldenEvalSuite';",
       "export { isOcrToolbarOrIconNoise } from './src/main/agent/weChatMessage';",
+      "export { appendAuditEntry, queryAuditTrail, summarizeAuditTrail, exportAuditTrailMarkdown, classifyAuditCategory } from './src/main/agent/auditTrailStore';",
+      "export { compilePatrolSchedule, matchesCronExpression, computeNextCronRun, ScheduledPatrolStore, runPatrolJob } from './src/main/agent/scheduledPatrolEngine';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -374,6 +376,16 @@ const {
   runGoldenStabilitySuite,
   GOLDEN_EVAL_CASES,
   isOcrToolbarOrIconNoise,
+  appendAuditEntry,
+  queryAuditTrail,
+  summarizeAuditTrail,
+  exportAuditTrailMarkdown,
+  classifyAuditCategory,
+  compilePatrolSchedule,
+  matchesCronExpression,
+  computeNextCronRun,
+  ScheduledPatrolStore,
+  runPatrolJob,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5370,6 +5382,96 @@ if (mode === 'session') {
     assert.equal(parsedGolden.ok, true);
     assert.equal(parsedGolden.passed, 20);
     console.log('PASS 93. Zero-LLM fast-lanes (math/weather/disk), WeChat draft noise guard, and 20/20 Golden Stability Eval pass end-to-end');
+  }
+
+  // 94. Round 9 P1-4: Secret-Redacted Audit Trail Ledger & Natural-Language/Cron Scheduled Patrol Engine
+  {
+    const auditFile = path.join(scratch, 'audit-trail.jsonl');
+    const patrolFile = path.join(scratch, 'patrol-jobs.json');
+
+    // 1. Audit trail secret redaction, filtering, summary & markdown export
+    const e1 = appendAuditEntry(
+      {
+        sessionId: 'sess-a',
+        toolName: 'run_shell',
+        summary: 'Ran deploy with sk-1234567890abcdefghijklmnop secret token',
+        status: 'ok',
+        durationMs: 120,
+        costUsd: 0.0025
+      },
+      { filePath: auditFile }
+    );
+    assert.equal(e1.category, 'shell');
+    assert.doesNotMatch(e1.summary, /sk-1234567890/);
+
+    appendAuditEntry(
+      { sessionId: 'sess-a', toolName: 'im_messenger', summary: 'Blocked unverified send', status: 'blocked' },
+      { filePath: auditFile }
+    );
+
+    const allAudit = queryAuditTrail({ filePath: auditFile });
+    assert.equal(allAudit.length, 2);
+    const shellOnly = queryAuditTrail({ filePath: auditFile, category: 'shell' });
+    assert.equal(shellOnly.length, 1);
+    const sum = summarizeAuditTrail(allAudit);
+    assert.equal(sum.okCount, 1);
+    assert.equal(sum.blockedCount, 1);
+    assert.equal(sum.totalCostUsd, 0.0025);
+    assert.match(exportAuditTrailMarkdown(allAudit), /操作审计时间线/);
+
+    // 2. Natural-language + Cron schedule compilation & next-run computation
+    assert.equal(compilePatrolSchedule('每天早上 9 点').cron, '0 9 * * *');
+    assert.equal(compilePatrolSchedule('每 30 分钟').cron, '*/30 * * * *');
+    assert.equal(compilePatrolSchedule('每周五下午 6 点').cron, '0 18 * * 5');
+    assert.equal(compilePatrolSchedule('工作日早上 9:30').cron, '30 9 * * 1-5');
+    assert.equal(compilePatrolSchedule('15 10 * * *').cron, '15 10 * * *');
+
+    const refDate = new Date(2026, 11, 15, 8, 50, 0); // local 08:50
+    const nextRun = computeNextCronRun('0 9 * * *', refDate);
+    assert.ok(nextRun && nextRun.getHours() === 9 && nextRun.getMinutes() === 0);
+    assert.equal(matchesCronExpression('0 9 * * *', new Date(2026, 11, 15, 9, 0, 0)), true);
+
+    // 3. Patrol store CRUD + execution -> automatic Audit Trail logging
+    const pStore = new ScheduledPatrolStore({ filePath: patrolFile });
+    const job = pStore.upsertJob({
+      name: '每日晨间体检',
+      schedule: '每天早上 9 点',
+      prompt: '检查工作区状态与依赖漏洞',
+      workspaceDir: scratch
+    });
+    assert.equal(pStore.findDueJobs(new Date(2026, 11, 15, 9, 0, 0)).length, 1);
+
+    const runRes = await runPatrolJob(
+      pStore,
+      job,
+      async () => ({ ok: true, summary: '所有检查均通过' }),
+      { auditFilePath: auditFile }
+    );
+    assert.equal(runRes.ok, true);
+    const patrolAudit = queryAuditTrail({ filePath: auditFile, category: 'patrol' });
+    assert.equal(patrolAudit.length, 1);
+    assert.match(patrolAudit[0].summary, /每日晨间体检/);
+
+    // 4. CLI `petpilot patrol add/list/rm`
+    const { execFileSync } = require('node:child_process');
+    const cliHome = path.join(scratch, 'patrol-cli-home');
+    const cliPath = path.join(root, 'bin', 'petpilot-cli.cjs');
+    const cliEnv = { ...process.env, HOME: cliHome, ELECTRON_RUN_AS_NODE: '1' };
+    const addOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliPath, 'patrol', 'add', '每小时巡检', '每小时', '检查 CI 状态', '--cwd', scratch, '--json'],
+        { env: cliEnv, encoding: 'utf-8' }
+      )
+    );
+    assert.equal(addOut.ok, true);
+    assert.equal(addOut.job.cron, '0 * * * *');
+    const listOut = JSON.parse(
+      execFileSync(process.execPath, [cliPath, 'patrol', 'list', '--json'], { env: cliEnv, encoding: 'utf-8' })
+    );
+    assert.equal(listOut.jobs.length, 1);
+    execFileSync(process.execPath, [cliPath, 'patrol', 'rm', addOut.job.id], { env: cliEnv, encoding: 'utf-8' });
+    console.log('PASS 94. Secret-redacted Audit Trail ledger and NL/Cron Scheduled Patrol engine work end-to-end');
   }
 }
 

@@ -297,6 +297,12 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:turn-rewind', data),
   runDoctor: (data?: { cwd?: string }) => ipcRenderer.invoke('pilot:doctor-run', data),
   mapPermissionMode: (data: { mode: string }) => ipcRenderer.invoke('pilot:permission-mode-map', data),
+  queryAuditTrail: (data?: { sessionId?: string; category?: string; status?: string; limit?: number }) =>
+    ipcRenderer.invoke('pilot:audit-trail-query', data),
+  listPatrolJobs: () => ipcRenderer.invoke('pilot:patrol-list'),
+  savePatrolJob: (data: { id?: string; name: string; schedule: string; prompt: string; workspaceDir?: string; enabled?: boolean; notifyChannel?: string }) =>
+    ipcRenderer.invoke('pilot:patrol-save', data),
+  deletePatrolJob: (id: string) => ipcRenderer.invoke('pilot:patrol-delete', id),
   mcpReadResource: (data: { uri?: string; server?: string }): Promise<string> =>
     ipcRenderer.invoke('pilot:mcp-read-resource', data),
   mcpGetPrompt: (data: { name?: string; arguments?: Record<string, string>; server?: string }): Promise<string> =>

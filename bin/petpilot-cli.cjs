@@ -56,6 +56,8 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/projectAutoMemory.ts'),
     path.join(repoRoot, 'src/main/agent/turnRewindEngine.ts'),
     path.join(repoRoot, 'src/main/agent/doctorDiagnostics.ts'),
+    path.join(repoRoot, 'src/main/agent/auditTrailStore.ts'),
+    path.join(repoRoot, 'src/main/agent/scheduledPatrolEngine.ts'),
     path.join(repoRoot, 'src/main/agent/codeDiagnostics.ts'),
     path.join(repoRoot, 'src/main/agent/gitDiffWorkbench.ts'),
     path.join(repoRoot, 'src/main/agent/execPolicy.ts'),
@@ -87,6 +89,8 @@ function loadBundledModules() {
           "export { saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex } from './src/main/agent/projectAutoMemory';",
           "export { TurnRewindManager, normalizeRewindMode, formatRewindChecklist } from './src/main/agent/turnRewindEngine';",
           "export { runPetPilotDoctor, formatDoctorReport } from './src/main/agent/doctorDiagnostics';",
+          "export { queryAuditTrail, summarizeAuditTrail, exportAuditTrailMarkdown, appendAuditEntry } from './src/main/agent/auditTrailStore';",
+          "export { ScheduledPatrolStore, compilePatrolSchedule, computeNextCronRun } from './src/main/agent/scheduledPatrolEngine';",
           "export { normalizeClaudePermissionMode, mapClaudePermissionModeToCodex } from './src/main/agent/execPolicy';",
           "export { getWorkspaceGitChanges, getFileGitDiff } from './src/main/agent/gitDiffWorkbench';",
           "export { discoverAgentSkills } from './src/main/agent/agentSkillsLoader';",
@@ -964,6 +968,63 @@ async function main() {
     const report = core.runPetPilotDoctor(cwd);
     printOut(asJson ? report : core.formatDoctorReport(report), asJson);
     process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
+
+  if (cmd === 'audit') {
+    const limit = flags.limit ? Number(flags.limit) : 30;
+    const entries = core.queryAuditTrail({
+      category: typeof flags.category === 'string' ? flags.category : undefined,
+      status: typeof flags.status === 'string' ? flags.status : undefined,
+      limit
+    });
+    const summary = core.summarizeAuditTrail(entries);
+    printOut(asJson ? { ok: true, summary, entries } : core.exportAuditTrailMarkdown(entries), asJson);
+    return;
+  }
+
+  if (cmd === 'patrol') {
+    const sub = positional[0] || 'list';
+    const patrolStore = new core.ScheduledPatrolStore();
+    if (sub === 'list') {
+      const jobs = patrolStore.listJobs();
+      printOut(
+        asJson
+          ? { ok: true, jobs }
+          : jobs.length
+            ? `⏰ 后台定时巡检任务（共 ${jobs.length} 个）：\n${jobs.map((j) => `  - [${j.id}] ${j.name} (${j.cron} · ${j.scheduleInput}) -> ${j.prompt}`).join('\n')}`
+            : '⏰ 暂无定时巡检任务（用法：petpilot patrol add "<名称>" "每天早上 9 点" "<巡检指令>"）。',
+        asJson
+      );
+      return;
+    }
+    if (sub === 'add') {
+      const name = positional[1];
+      const schedule = positional[2];
+      const prompt = positional.slice(3).join(' ');
+      if (!name || !schedule || !prompt) {
+        printOut({ ok: false, error: '用法：petpilot patrol add "<名称>" "<排程或Cron>" "<巡检提示词>"' }, asJson);
+        process.exitCode = 2;
+        return;
+      }
+      const saved = patrolStore.upsertJob({ name, schedule, prompt, workspaceDir: cwd });
+      printOut(asJson ? { ok: true, job: saved } : `✅ 已创建后台巡检任务 [${saved.id}] ${saved.name} (cron: ${saved.cron})`, asJson);
+      return;
+    }
+    if (sub === 'rm' || sub === 'delete') {
+      const id = positional[1];
+      if (!id) {
+        printOut({ ok: false, error: '用法：petpilot patrol rm <jobId>' }, asJson);
+        process.exitCode = 2;
+        return;
+      }
+      const ok = patrolStore.deleteJob(id);
+      printOut(asJson ? { ok, id } : ok ? `🗑️ 已删除巡检任务 ${id}` : `未找到巡检任务 ${id}`, asJson);
+      process.exitCode = ok ? 0 : 1;
+      return;
+    }
+    printOut({ ok: false, error: `未知 patrol 子命令：${sub}（支持 list | add | rm）` }, asJson);
+    process.exitCode = 2;
     return;
   }
 

@@ -2,6 +2,7 @@ import { app, ipcMain, shell } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { discoverAgentSkills } from '../agent/agentSkillsLoader';
+import { exportAuditTrailMarkdown, queryAuditTrail, summarizeAuditTrail, type AuditCategory, type AuditStatus } from '../agent/auditTrailStore';
 import { discoverClaudeSlashCommands } from '../agent/claudeCompatLoader';
 import { loadLayeredCodexConfig } from '../agent/codexConfigToml';
 import { listWorkspaceMentionFiles } from '../agent/contextMentions';
@@ -14,6 +15,7 @@ import {
   normalizeClaudePermissionMode,
   saveExecPolicyRule
 } from '../agent/execPolicy';
+import { ScheduledPatrolStore } from '../agent/scheduledPatrolEngine';
 import {
   deleteProjectMemoryNote,
   listProjectMemoryNotes,
@@ -385,4 +387,45 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
       return { ...res, session };
     }
   );
+
+  ipcMain.handle(
+    'pilot:audit-trail-query',
+    (_e, data?: { sessionId?: string; category?: AuditCategory; status?: AuditStatus; limit?: number }) => {
+      const entries = queryAuditTrail({
+        sessionId: data?.sessionId,
+        category: data?.category,
+        status: data?.status,
+        limit: data?.limit ?? 100
+      });
+      return {
+        entries,
+        summary: summarizeAuditTrail(entries),
+        markdown: exportAuditTrailMarkdown(entries)
+      };
+    }
+  );
+
+  const patrolStore = new ScheduledPatrolStore();
+  ipcMain.handle('pilot:patrol-list', () => patrolStore.listJobs());
+  ipcMain.handle(
+    'pilot:patrol-save',
+    (
+      _e,
+      data: {
+        id?: string;
+        name: string;
+        schedule: string;
+        prompt: string;
+        workspaceDir?: string;
+        enabled?: boolean;
+        notifyChannel?: 'desktop' | 'wechat' | 'feishu' | 'none';
+      }
+    ) => {
+      return patrolStore.upsertJob({
+        ...data,
+        workspaceDir: data.workspaceDir || store.getSettings().workspaceDir
+      });
+    }
+  );
+  ipcMain.handle('pilot:patrol-delete', (_e, id: string) => ({ ok: patrolStore.deleteJob(id) }));
 }
