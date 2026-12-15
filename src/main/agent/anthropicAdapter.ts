@@ -1,4 +1,5 @@
 import type { AIModelConfig, AppSettings, ModelProfile, TokenUsage } from '../../shared/types';
+import type { ThinkingBlock } from './adaptiveThinking';
 import { assertModelResponse, modelFetch, streamInterruption } from './modelTransport';
 import type { LLMStreamResult, LLMToolCall, LLMToolSpec } from './modelRouter';
 
@@ -88,6 +89,20 @@ export function buildAnthropicMessagesRequest(
 
     if (msg.role === 'assistant') {
       const blocks: Array<Record<string, unknown>> = [];
+      // Preserve Extended Thinking + signature blocks verbatim BEFORE text/tool_use as required by Anthropic API
+      if (Array.isArray(msg.thinkingBlocks)) {
+        for (const tb of msg.thinkingBlocks as ThinkingBlock[]) {
+          if (tb?.type === 'thinking' && typeof tb.thinking === 'string') {
+            blocks.push({
+              type: 'thinking',
+              thinking: tb.thinking,
+              ...(tb.signature ? { signature: tb.signature } : {})
+            });
+          } else if (tb?.type === 'redacted_thinking' && typeof tb.data === 'string') {
+            blocks.push({ type: 'redacted_thinking', data: tb.data });
+          }
+        }
+      }
       if (typeof msg.content === 'string' && msg.content.trim()) {
         blocks.push({ type: 'text', text: msg.content });
       }
@@ -177,7 +192,8 @@ export async function streamAnthropicChat(
   overrideModel?: string,
   onAccepted?: () => void,
   headersMs?: number,
-  fetchImpl?: typeof fetch
+  fetchImpl?: typeof fetch,
+  onThinkingDelta?: (thinkingDelta: string) => void
 ): Promise<LLMStreamResult> {
   const req = buildAnthropicMessagesRequest(cfg, messages, tools, overrideModel);
   const res = fetchImpl
@@ -195,6 +211,7 @@ export async function streamAnthropicChat(
   let completionTokens = 0;
   let cachedTokens = 0;
   const toolBlocks = new Map<number, LLMToolCall>();
+  const thinkingBlockMap = new Map<number, ThinkingBlock>();
 
   while (true) {
     const { value, done } = await reader.read();
@@ -219,6 +236,21 @@ export async function streamAnthropicChat(
           if (typeof u.cache_read_input_tokens === 'number' && u.cache_read_input_tokens > 0) {
             cachedTokens = u.cache_read_input_tokens;
           }
+        } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
+          onAccepted?.();
+          thinkingBlockMap.set(ev.index, {
+            type: 'thinking',
+            thinking: typeof ev.content_block.thinking === 'string' ? ev.content_block.thinking : '',
+            signature: typeof ev.content_block.signature === 'string' ? ev.content_block.signature : '',
+            provider: 'anthropic'
+          });
+        } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'redacted_thinking') {
+          onAccepted?.();
+          thinkingBlockMap.set(ev.index, {
+            type: 'redacted_thinking',
+            data: typeof ev.content_block.data === 'string' ? ev.content_block.data : '',
+            provider: 'anthropic'
+          });
         } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
           onAccepted?.();
           toolBlocks.set(ev.index, {
@@ -227,7 +259,15 @@ export async function streamAnthropicChat(
             argumentsJson: ''
           });
         } else if (ev.type === 'content_block_delta') {
-          if (ev.delta?.type === 'text_delta' && typeof ev.delta.text === 'string') {
+          if (ev.delta?.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
+            onAccepted?.();
+            const tb = thinkingBlockMap.get(ev.index);
+            if (tb) tb.thinking = (tb.thinking || '') + ev.delta.thinking;
+            onThinkingDelta?.(ev.delta.thinking);
+          } else if (ev.delta?.type === 'signature_delta' && typeof ev.delta.signature === 'string') {
+            const tb = thinkingBlockMap.get(ev.index);
+            if (tb) tb.signature = (tb.signature || '') + ev.delta.signature;
+          } else if (ev.delta?.type === 'text_delta' && typeof ev.delta.text === 'string') {
             onAccepted?.();
             fullContent += ev.delta.text;
             onDelta(ev.delta.text);
@@ -251,6 +291,9 @@ export async function streamAnthropicChat(
     .sort(([a], [b]) => a - b)
     .map(([, tc]) => ({ ...tc, argumentsJson: tc.argumentsJson.trim() || '{}' }))
     .filter((tc) => tc.name.length > 0);
+  const thinkingBlocks = Array.from(thinkingBlockMap.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([, tb]) => tb);
 
   const usage: TokenUsage = {
     promptTokens: promptTokens || Math.ceil(JSON.stringify(messages).length / 3.2),
@@ -262,7 +305,13 @@ export async function streamAnthropicChat(
     estimated: promptTokens === 0 && completionTokens === 0
   };
 
-  return { content: fullContent, toolCalls, usage, bundled: false };
+  return {
+    content: fullContent,
+    toolCalls,
+    usage,
+    bundled: false,
+    ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {})
+  };
 }
 
 export function upsertModelProfile(

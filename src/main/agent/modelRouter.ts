@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertModelResponse, compatibleModelEndpoint, isModelInterruption, modelBaseUrl, modelFetch, streamInterruption } from './modelTransport';
 import { clearProviderFailure, markProviderUnavailable, providerUnavailable } from './modelAvailability';
 import { AIModelConfig, ModelProfile, TokenUsage } from '../../shared/types';
+import type { ThinkingBlock } from './adaptiveThinking';
 import { allowBundledFallback, useBundledText, withBundledText } from '../models/offlineModels';
 import { askBundledVision, offlineVisionReady } from '../models/offlineVision';
 import { independentGrounder, parseScreenLocation, type ScreenLocation } from './grounding';
@@ -48,6 +49,7 @@ export interface LLMStreamResult {
   toolCalls: LLMToolCall[];
   usage: TokenUsage;
   bundled?: boolean;
+  thinkingBlocks?: ThinkingBlock[];
 }
 
 interface ChatStreamOptions {

@@ -4,6 +4,7 @@ import * as path from 'path';
 import type { ModelProfile, ReasoningEffort, SandboxMode, TokenUsage } from '../../shared/types';
 import { StatefulWorkspaceTools } from '../drivers/statefulShell';
 import { buildAgentSkillsIndexPrompt, loadAgentSkillBody } from './agentSkillsLoader';
+import { detectAdaptiveThinkingEffort, extractThinkingBlocksFromPayload, type ThinkingBlock } from './adaptiveThinking';
 import { buildAnthropicMessagesRequest } from './anthropicAdapter';
 import { queryCodeSymbols } from './codeSymbols';
 import { getCodeDiagnostics } from './codeDiagnostics';
@@ -23,6 +24,7 @@ import { executeGitOpsTool } from './tools/gitOpsTool';
 export type HeadlessEventType =
   | 'session.started'
   | 'turn.round'
+  | 'thinking'
   | 'tool.call'
   | 'tool.output'
   | 'tool.result'
@@ -600,6 +602,9 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
 
       let content = '';
       let toolCalls: Array<{ id: string; function: { name: string; arguments: string } }> = [];
+      let roundThinkingBlocks: ThinkingBlock[] = [];
+      const adaptiveThinking = detectAdaptiveThinkingEffort(opts.prompt, opts.reasoningEffort);
+      const effectiveReasoningEffort = adaptiveThinking.effort;
 
       if (provider === 'anthropic') {
         const req = buildAnthropicMessagesRequest(
@@ -610,7 +615,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             mainModel: opts.model,
             coderModel: opts.model,
             visionModel: opts.model,
-            reasoningEffort: opts.reasoningEffort,
+            reasoningEffort: effectiveReasoningEffort,
             systemPrompt: '',
             requireApprovalForSensitive: true,
             shakeToTakeover: false
@@ -633,6 +638,17 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
         }
         const data = (await resp.json()) as any;
+        const pStr = String(provider);
+        const thinkingProvider: 'anthropic' | 'openai' | 'gemini' =
+          pStr === 'gemini' ? 'gemini' : pStr === 'anthropic' ? 'anthropic' : 'openai';
+        roundThinkingBlocks = extractThinkingBlocksFromPayload(thinkingProvider, data);
+        if (roundThinkingBlocks.length > 0) {
+          emit('thinking', {
+            provider: thinkingProvider,
+            blocks: roundThinkingBlocks.length,
+            preview: roundThinkingBlocks.map((b) => b.thinking || '').join('\n').slice(0, 600)
+          });
+        }
         const blocks = Array.isArray(data?.content) ? data.content : [];
         for (const blk of blocks) {
           if (blk?.type === 'text' && typeof blk.text === 'string') content += blk.text;
@@ -677,6 +693,17 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
         }
         const data = (await resp.json()) as any;
+        const pStr = String(provider);
+        const thinkingProvider: 'anthropic' | 'openai' | 'gemini' =
+          pStr === 'gemini' ? 'gemini' : pStr === 'anthropic' ? 'anthropic' : 'openai';
+        roundThinkingBlocks = extractThinkingBlocksFromPayload(thinkingProvider, data);
+        if (roundThinkingBlocks.length > 0) {
+          emit('thinking', {
+            provider: thinkingProvider,
+            blocks: roundThinkingBlocks.length,
+            preview: roundThinkingBlocks.map((b) => b.thinking || '').join('\n').slice(0, 600)
+          });
+        }
         const extracted = extractGeminiResponsePayload(data);
         content = extracted.text;
         toolCalls = extracted.toolCalls.map((tc) => ({
@@ -709,6 +736,17 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
         }
         const data = (await resp.json()) as any;
+        const pStr = String(provider);
+        const thinkingProvider: 'anthropic' | 'openai' | 'gemini' =
+          pStr === 'gemini' ? 'gemini' : pStr === 'anthropic' ? 'anthropic' : 'openai';
+        roundThinkingBlocks = extractThinkingBlocksFromPayload(thinkingProvider, data);
+        if (roundThinkingBlocks.length > 0) {
+          emit('thinking', {
+            provider: thinkingProvider,
+            blocks: roundThinkingBlocks.length,
+            preview: roundThinkingBlocks.map((b) => b.thinking || '').join('\n').slice(0, 600)
+          });
+        }
         const extracted = extractOpenAIResponsesPayload(data);
         content = extracted.text;
         toolCalls = extracted.toolCalls.map((tc) => ({
@@ -738,6 +776,17 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
         }
         const data = (await resp.json()) as any;
+        const pStr = String(provider);
+        const thinkingProvider: 'anthropic' | 'openai' | 'gemini' =
+          pStr === 'gemini' ? 'gemini' : pStr === 'anthropic' ? 'anthropic' : 'openai';
+        roundThinkingBlocks = extractThinkingBlocksFromPayload(thinkingProvider, data);
+        if (roundThinkingBlocks.length > 0) {
+          emit('thinking', {
+            provider: thinkingProvider,
+            blocks: roundThinkingBlocks.length,
+            preview: roundThinkingBlocks.map((b) => b.thinking || '').join('\n').slice(0, 600)
+          });
+        }
         const choice = data?.choices?.[0]?.message;
         content = typeof choice?.content === 'string' ? choice.content : '';
         toolCalls = Array.isArray(choice?.tool_calls) ? choice.tool_calls : [];
@@ -797,7 +846,12 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
         return { ok: true, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events };
       }
 
-      messages.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });
+      messages.push({
+        role: 'assistant',
+        content: content || null,
+        tool_calls: toolCalls,
+        ...(roundThinkingBlocks.length > 0 ? { thinkingBlocks: roundThinkingBlocks } : {})
+      });
 
       const parsedToolCalls = toolCalls.map((tc) => {
         let parsed: Record<string, unknown> = {};

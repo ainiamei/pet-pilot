@@ -113,6 +113,7 @@ buildSync({
       "export { collectSyncSnapshot, encryptSyncEnvelope, decryptSyncEnvelope, mergeSyncSnapshots, applySyncSnapshot, pushEncryptedSyncToTarget, pullEncryptedSyncFromTarget } from './src/main/store/encryptedCloudSync';",
       "export { PETPILOT_LICENSE_PUBLIC_KEY_PEM, getLocalMachineFingerprint, signOfflineActivationCode, verifyOfflineActivationCode, OfflineLicenseStore } from './src/main/security/offlineLicense';",
       "export { LspStdioClient, LspBridgeManager, selectLanguageServerForFile, detectInstalledLanguageServers } from './src/main/agent/lspClientBridge';",
+      "export { detectAdaptiveThinkingEffort, extractThinkingBlocksFromPayload } from './src/main/agent/adaptiveThinking';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -406,6 +407,8 @@ const {
   LspBridgeManager,
   selectLanguageServerForFile,
   detectInstalledLanguageServers,
+  detectAdaptiveThinkingEffort,
+  extractThinkingBlocksFromPayload,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5747,6 +5750,115 @@ process.stdin.on('data', (chunk) => {
     assert.ok(checkBasicSyntaxBalance('broken.json', '{"a": 1,').length > 0);
     assert.ok(checkBasicSyntaxBalance('broken.ts', 'function f() { return (1 + 2; }').length > 0);
     console.log('PASS 97. Cross-language standard LSP JSON-RPC bridge and fuzzy-aligned patch self-healing work end-to-end');
+  }
+
+  // 98. Round 10 P0-2: Adaptive Thinking Budget & Lossless Extended Thinking Signature Preservation
+  {
+    const dHigh = detectAdaptiveThinkingEffort('ultrathink: redesign auth token rotation', 'low');
+    assert.equal(dHigh.effort, 'high');
+    assert.equal(dHigh.upgraded, true);
+    assert.equal(dHigh.budgetTokens, 8192);
+
+    const dZhHigh = detectAdaptiveThinkingEffort('请深度思考并做并发死锁根因排查');
+    assert.equal(dZhHigh.effort, 'high');
+    assert.equal(dZhHigh.upgraded, true);
+
+    const dMed = detectAdaptiveThinkingEffort('仔细分析这两个方案的优缺点');
+    assert.equal(dMed.effort, 'medium');
+
+    // Unified extractor across Anthropic / OpenAI Responses / Gemini
+    const antBlocks = extractThinkingBlocksFromPayload('anthropic', {
+      content: [
+        { type: 'thinking', thinking: 'Checking invariants...', signature: 'sig_ant_123' },
+        { type: 'text', text: 'Done.' }
+      ]
+    });
+    assert.equal(antBlocks.length, 1);
+    assert.equal(antBlocks[0].signature, 'sig_ant_123');
+
+    const oaiBlocks = extractThinkingBlocksFromPayload('openai', {
+      output: [{ type: 'reasoning', summary: [{ text: 'Step 1: verify AST' }], encrypted_content: 'enc_oai_99' }]
+    });
+    assert.equal(oaiBlocks.length, 1);
+    assert.match(oaiBlocks[0].thinking, /verify AST/);
+
+    const gemBlocks = extractThinkingBlocksFromPayload('gemini', {
+      candidates: [{ content: { parts: [{ thought: true, text: 'Evaluating edge cases', thoughtSignature: 'sig_gem' }, { text: 'Answer' }] } }]
+    });
+    assert.equal(gemBlocks.length, 1);
+    assert.equal(gemBlocks[0].signature, 'sig_gem');
+
+    // Anthropic request builder preserves thinking + signature verbatim BEFORE tool_use
+    const req = buildAnthropicMessagesRequest(
+      {
+        provider: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-ant-test',
+        mainModel: 'claude-sonnet-4-5',
+        coderModel: 'claude-sonnet-4-5',
+        visionModel: 'claude-sonnet-4-5',
+        reasoningEffort: 'high',
+        systemPrompt: '',
+        requireApprovalForSensitive: true,
+        shakeToTakeover: false
+      },
+      [
+        { role: 'user', content: 'Check package.json' },
+        {
+          role: 'assistant',
+          content: 'Reading...',
+          thinkingBlocks: [{ type: 'thinking', thinking: 'Need to inspect deps', signature: 'sig_keep_exact' }],
+          tool_calls: [{ id: 'toolu_1', function: { name: 'read_file', arguments: '{"path":"package.json"}' } }]
+        },
+        { role: 'tool', tool_call_id: 'toolu_1', content: '{"name":"pet-pilot"}' }
+      ],
+      [],
+      'claude-sonnet-4-5'
+    );
+    const asstContent = req.body.messages[1].content;
+    assert.equal(asstContent[0].type, 'thinking');
+    assert.equal(asstContent[0].signature, 'sig_keep_exact');
+    assert.equal(asstContent[2].type, 'tool_use');
+
+    // Stream thinking_delta + signature_delta + text_delta via mock SSE
+    const sseBody = [
+      'data: {"type":"message_start","message":{"usage":{"input_tokens":100}}}\n\n',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Analyzing root cause..."}}\n\n',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_stream_42"}}\n\n',
+      'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+      'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Fixed!"}}\n\n',
+      'data: {"type":"message_delta","usage":{"output_tokens":20}}\n\n'
+    ].join('');
+    const thinkingChunks = [];
+    const streamRes = await streamAnthropicChat(
+      {
+        provider: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-ant-test',
+        mainModel: 'claude-sonnet-4-5',
+        coderModel: 'claude-sonnet-4-5',
+        visionModel: 'claude-sonnet-4-5',
+        reasoningEffort: 'high',
+        systemPrompt: '',
+        requireApprovalForSensitive: true,
+        shakeToTakeover: false
+      },
+      [{ role: 'user', content: 'ultrathink' }],
+      [],
+      () => {},
+      undefined,
+      'claude-sonnet-4-5',
+      undefined,
+      undefined,
+      async () => new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+      (t) => thinkingChunks.push(t)
+    );
+    assert.equal(streamRes.content, 'Fixed!');
+    assert.equal(thinkingChunks.join(''), 'Analyzing root cause...');
+    assert.equal(streamRes.thinkingBlocks.length, 1);
+    assert.equal(streamRes.thinkingBlocks[0].signature, 'sig_stream_42');
+    console.log('PASS 98. Adaptive Thinking effort resolver and lossless Extended Thinking signature preservation work end-to-end');
   }
 }
 
