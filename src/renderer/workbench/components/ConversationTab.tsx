@@ -200,6 +200,35 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
             }
           } catch (error) { flashBanner((error as Error).message); }
         }}>🌿 从此处分叉会话</button>
+        {([
+          ['both', '⏪ 回溯至此轮（代码 + 对话）'],
+          ['code_only', '⏪ 仅回溯工作区代码'],
+          ['chat_only', '⏪ 仅回溯对话历史']
+        ] as const).map(([rwMode, rwLabel]) => (
+          <button key={rwMode} type="button" className="link-btn" onClick={async () => {
+            closeMenu();
+            try {
+              const cps = await window.pilotAPI.listTurnCheckpoints?.({ sessionId: session.id });
+              if (!Array.isArray(cps) || cps.length === 0) {
+                flashBanner('当前会话暂无已记录的 /rewind 检查点（发起新轮次时会自动记录）。');
+                return;
+              }
+              const msgIdx = session.messages.findIndex((m) => m.id === message.id);
+              const matched = [...cps].reverse().find((c: any) => typeof c.messageCount === 'number' && c.messageCount <= Math.max(0, msgIdx)) || cps[cps.length - 1];
+              const res = await window.pilotAPI.rewindTurn?.({
+                sessionId: session.id,
+                turnIndex: matched.turnIndex,
+                mode: rwMode
+              });
+              if (res?.ok) {
+                if (res.session) useSession(res.session);
+                flashBanner(res.summary || `⏪ 已完成回溯（#${matched.turnIndex}）`);
+              } else {
+                flashBanner(res?.summary || res?.error || '回溯失败');
+              }
+            } catch (error) { flashBanner((error as Error).message); }
+          }}>{rwLabel}</button>
+        ))}
         {([['docx', 'Word'], ['pdf', 'PDF'], ['csv', 'CSV'], ['pptx', 'PPT']] as const).map(([format, label]) => (
           <button key={format} type="button" className="link-btn" onClick={() => {
             closeMenu();
@@ -961,6 +990,50 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 <option value="safe_code">代码与受控浏览器</option>
                 <option value="background">后台文件任务</option>
                 <option value="deep_research">深度研究</option>
+              </select>
+              <select
+                className="mode-select"
+                aria-label="权限模式 (Claude Code 4 档)"
+                title="一键切换 Claude Code 4 级权限模式（同步映射到沙箱档位与审批策略）"
+                disabled={!desktopAvailable}
+                value={
+                  settings?.ai?.sandboxMode === 'read-only'
+                    ? 'plan'
+                    : settings?.ai?.sandboxMode === 'danger-full-access' && settings?.ai?.approvalPolicy === 'never'
+                      ? 'bypassPermissions'
+                      : settings?.ai?.approvalPolicy === 'on-request' && settings?.ai?.requireApprovalForSensitive === false
+                        ? 'acceptEdits'
+                        : 'default'
+                }
+                onChange={async (event) => {
+                  const nextMode = event.target.value;
+                  try {
+                    const mapped = await window.pilotAPI?.mapPermissionMode?.({ mode: nextMode });
+                    if (mapped?.ok && mapped.profile && settings) {
+                      const p = mapped.profile;
+                      const updated = {
+                        ...settings,
+                        ai: {
+                          ...settings.ai,
+                          sandboxMode: p.sandboxMode,
+                          approvalPolicy: p.approvalPolicy,
+                          requireApprovalForSensitive: p.mode === 'default' || p.mode === 'plan'
+                        }
+                      };
+                      await window.pilotAPI?.saveSettings?.(updated);
+                      if (p.planOnly) updateDraft({ mode: 'plan' });
+                      else if (execMode === 'plan') updateDraft({ mode: 'auto' });
+                      flashBanner(`🛡️ 已切换权限模式：${p.label}`);
+                    }
+                  } catch (error) {
+                    flashBanner((error as Error).message);
+                  }
+                }}
+              >
+                <option value="default">🛡️ Default（标准）</option>
+                <option value="acceptEdits">✏️ AcceptEdits（自动改码）</option>
+                <option value="plan">🧭 Plan（只读）</option>
+                <option value="bypassPermissions">⚡ Bypass（免审批）</option>
               </select>
               <button
                 type="button"

@@ -264,11 +264,39 @@ const pilotAPI = {
   deleteExecPolicyRule: (id: string, scope?: 'project' | 'user') =>
     ipcRenderer.invoke('pilot:execpolicy-delete', { id, scope }),
   listLifecycleHooks: () => ipcRenderer.invoke('pilot:hooks-list'),
-  saveLifecycleHook: (rule: { id?: string; event: 'PreToolUse' | 'PostToolUse' | 'Stop'; matcher?: string; command: string; blocking?: boolean; scope?: 'project' | 'user' }) =>
-    ipcRenderer.invoke('pilot:hooks-save', rule),
+  saveLifecycleHook: (rule: {
+    id?: string;
+    event: 'SessionStart' | 'UserPromptSubmit' | 'PreToolUse' | 'PostToolUse' | 'PreCompact' | 'SubagentStop' | 'Stop' | 'Notification';
+    matcher?: string;
+    command: string;
+    blocking?: boolean;
+    scope?: 'project' | 'user';
+  }) => ipcRenderer.invoke('pilot:hooks-save', rule),
   deleteLifecycleHook: (id: string, scope?: 'project' | 'user') =>
     ipcRenderer.invoke('pilot:hooks-delete', { id, scope }),
   discoverAgentSkills: () => ipcRenderer.invoke('pilot:skills-discover'),
+  listClaudeCommands: () => ipcRenderer.invoke('pilot:claude-commands-list'),
+  listProjectMemory: () => ipcRenderer.invoke('pilot:project-memory-list'),
+  readProjectMemory: (data: { topic: string; scope?: 'user' | 'repo' }) =>
+    ipcRenderer.invoke('pilot:project-memory-read', data),
+  saveProjectMemory: (data: {
+    topic: string;
+    title: string;
+    summary?: string;
+    content: string;
+    category?: 'architecture' | 'debugging' | 'preferences' | 'workflow' | 'decision' | 'general';
+    scope?: 'user' | 'repo';
+  }) => ipcRenderer.invoke('pilot:project-memory-save', data),
+  deleteProjectMemory: (data: { topic: string; scope?: 'user' | 'repo' }) =>
+    ipcRenderer.invoke('pilot:project-memory-delete', data),
+  listTurnCheckpoints: (data: { sessionId: string; cwd?: string }) =>
+    ipcRenderer.invoke('pilot:turn-checkpoints-list', data),
+  recordTurnCheckpoint: (data: { sessionId: string; label: string; cwd?: string }) =>
+    ipcRenderer.invoke('pilot:turn-checkpoint-record', data),
+  rewindTurn: (data: { sessionId: string; turnIndex: number; mode?: 'both' | 'code_only' | 'chat_only'; cwd?: string }) =>
+    ipcRenderer.invoke('pilot:turn-rewind', data),
+  runDoctor: (data?: { cwd?: string }) => ipcRenderer.invoke('pilot:doctor-run', data),
+  mapPermissionMode: (data: { mode: string }) => ipcRenderer.invoke('pilot:permission-mode-map', data),
   mcpReadResource: (data: { uri?: string; server?: string }): Promise<string> =>
     ipcRenderer.invoke('pilot:mcp-read-resource', data),
   mcpGetPrompt: (data: { name?: string; arguments?: Record<string, string>; server?: string }): Promise<string> =>

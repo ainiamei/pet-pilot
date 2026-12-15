@@ -16,11 +16,18 @@ export const composerCommands = [
 
 export type ComposerChoice = { id: string; title: string; hint: string; icon: WorkbenchIconName; insert: string; skill?: boolean };
 
+export interface ClaudeSlashCommandMeta {
+  name: string;
+  description: string;
+  scope: 'user' | 'project';
+}
+
 export function commandChoices(
   prompt: string,
   skills: AppSkillDefinition[],
   macOS: boolean,
-  customWorkflows?: CustomSlashWorkflow[]
+  customWorkflows?: CustomSlashWorkflow[],
+  claudeCommands?: ClaudeSlashCommandMeta[]
 ): ComposerChoice[] {
   const match = prompt.match(/^\/([^\s/]*)$/i);
   if (match) {
@@ -42,7 +49,21 @@ export function commandChoices(
         icon: 'app_skills' as WorkbenchIconName,
         insert: `/${wf.command} `
       }));
-    return [...baseChoices, ...wfChoices].slice(0, 14);
+    const existingIds = new Set([...baseChoices, ...wfChoices].map((c) => c.id.toLowerCase()));
+    const claudeChoices: ComposerChoice[] = (claudeCommands || [])
+      .filter(
+        (cmd) =>
+          !existingIds.has(cmd.name.toLowerCase()) &&
+          (!q || cmd.name.toLowerCase().includes(q) || cmd.description.toLowerCase().includes(q))
+      )
+      .map((cmd) => ({
+        id: cmd.name,
+        title: `⚡ /${cmd.name} (${cmd.scope === 'project' ? '项目命令' : '全局命令'})`,
+        hint: cmd.description,
+        icon: 'app_skills' as WorkbenchIconName,
+        insert: `/${cmd.name} `
+      }));
+    return [...baseChoices, ...claudeChoices, ...wfChoices].slice(0, 16);
   }
   const skill = prompt.match(/^\/skill\s+([^\n]*)$/i);
   if (!skill) return [];

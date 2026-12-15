@@ -104,6 +104,7 @@ buildSync({
       "export { TurnRewindManager, normalizeRewindMode, formatRewindChecklist } from './src/main/agent/turnRewindEngine';",
       "export { runPetPilotDoctor, formatDoctorReport } from './src/main/agent/doctorDiagnostics';",
       "export { formatHumanBytes, buildSha256SumsText, buildLatestMacYml, buildReleaseDownloadHtml } from './src/main/system/releaseManifest';",
+      "export { commandChoices } from './src/renderer/workbench/components/ComposerCommands';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -364,6 +365,7 @@ const {
   buildSha256SumsText,
   buildLatestMacYml,
   buildReleaseDownloadHtml,
+  commandChoices,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5291,6 +5293,40 @@ if (mode === 'session') {
     assert.match(html, /latest-mac\.yml/);
     assert.match(html, /SHA256SUMS\.txt/);
     console.log('PASS 91. Dual-edition release manifest generator produces SHA256SUMS, latest-mac.yml, and Gatekeeper-guided HTML cleanly');
+  }
+
+  // 92. Round 9 P0-2: Desktop Workbench UI Integration (.claude/commands autocomplete, 4-tier modes, /rewind, MEMORY.md & Doctor IPCs)
+  {
+    const claudeCmds = [
+      { name: 'ship-release', description: 'Build and ship release notes', scope: 'project' },
+      { name: 'triage', description: 'Triage failing tests', scope: 'user' }
+    ];
+    const choices = commandChoices('/ship', [], true, [], claudeCmds);
+    assert.ok(choices.some((c) => c.id === 'ship-release' && c.insert === '/ship-release '));
+
+    const preloadSrc = fs.readFileSync(path.join(root, 'src', 'preload', 'index.ts'), 'utf-8');
+    for (const apiName of [
+      'listClaudeCommands',
+      'listProjectMemory',
+      'saveProjectMemory',
+      'deleteProjectMemory',
+      'listTurnCheckpoints',
+      'recordTurnCheckpoint',
+      'rewindTurn',
+      'runDoctor',
+      'mapPermissionMode'
+    ]) {
+      assert.ok(preloadSrc.includes(apiName), `preload must expose ${apiName}`);
+    }
+    const govSrc = fs.readFileSync(
+      path.join(root, 'src', 'renderer', 'workbench', 'components', 'EngineeringGovernancePanel.tsx'),
+      'utf-8'
+    );
+    assert.match(govSrc, /UserPromptSubmit/);
+    assert.match(govSrc, /SubagentStop/);
+    assert.match(govSrc, /MEMORY\.md/);
+    assert.match(govSrc, /runDoctorCheck/);
+    console.log('PASS 92. Desktop Workbench UI integrates .claude/commands autocomplete, 8-event Hooks, MEMORY.md, Doctor, 4-tier modes, and /rewind');
   }
 }
 

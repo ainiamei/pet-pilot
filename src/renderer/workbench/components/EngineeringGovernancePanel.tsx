@@ -1,13 +1,62 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { ExecPolicyEffect, ExecPolicyRule } from '../../../shared/types';
 
+type HookEventType =
+  | 'SessionStart'
+  | 'UserPromptSubmit'
+  | 'PreToolUse'
+  | 'PostToolUse'
+  | 'PreCompact'
+  | 'SubagentStop'
+  | 'Stop'
+  | 'Notification';
+
+const ALL_HOOK_EVENTS: HookEventType[] = [
+  'SessionStart',
+  'UserPromptSubmit',
+  'PreToolUse',
+  'PostToolUse',
+  'PreCompact',
+  'SubagentStop',
+  'Stop',
+  'Notification'
+];
+
 interface HookRuleItem {
   id: string;
-  event: 'PreToolUse' | 'PostToolUse' | 'Stop';
+  event: HookEventType;
   matcher?: string;
   command: string;
   blocking?: boolean;
   scope?: 'user' | 'project';
+  source?: 'petpilot' | 'claude-settings';
+}
+
+interface ProjectMemoryItem {
+  topic: string;
+  title: string;
+  summary: string;
+  category: string;
+  updatedAt: string;
+  scope: 'user' | 'repo';
+  filePath: string;
+}
+
+interface DoctorCheckView {
+  id: string;
+  category: string;
+  name: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+  fixHint?: string;
+}
+
+interface DoctorReportView {
+  ok: boolean;
+  cwd: string;
+  platform: string;
+  summary: { pass: number; warn: number; fail: number; total: number };
+  checks: DoctorCheckView[];
 }
 
 interface DiscoveredSkillItem {
@@ -45,12 +94,22 @@ export function EngineeringGovernancePanel({
   workspaceDir: string;
   onNotify: (msg: string) => void;
 }) {
-  const [subTab, setSubTab] = useState<'execpolicy' | 'hooks' | 'skills' | 'agents'>('execpolicy');
+  const [subTab, setSubTab] = useState<'execpolicy' | 'hooks' | 'skills' | 'agents' | 'memory' | 'doctor'>('execpolicy');
   const [rules, setRules] = useState<ExecPolicyRule[]>([]);
   const [hooks, setHooks] = useState<HookRuleItem[]>([]);
   const [skills, setSkills] = useState<DiscoveredSkillItem[]>([]);
   const [customAgents, setCustomAgents] = useState<CustomAgentItem[]>([]);
   const [codexCfg, setCodexCfg] = useState<CodexConfigSnapshot | null>(null);
+  const [memNotes, setMemNotes] = useState<ProjectMemoryItem[]>([]);
+  const [memDir, setMemDir] = useState('');
+  const [doctorReport, setDoctorReport] = useState<DoctorReportView | null>(null);
+  const [doctorLoading, setDoctorLoading] = useState(false);
+
+  // Project Memory form
+  const [memTopic, setMemTopic] = useState('');
+  const [memTitle, setMemTitle] = useState('');
+  const [memCategory, setMemCategory] = useState<'architecture' | 'debugging' | 'preferences' | 'workflow' | 'decision' | 'general'>('general');
+  const [memContent, setMemContent] = useState('');
 
   // ExecPolicy form
   const [prefix, setPrefix] = useState('');
@@ -59,18 +118,19 @@ export function EngineeringGovernancePanel({
   const [reason, setReason] = useState('');
 
   // Hook form
-  const [hookEvent, setHookEvent] = useState<'PreToolUse' | 'PostToolUse' | 'Stop'>('PostToolUse');
+  const [hookEvent, setHookEvent] = useState<HookEventType>('PostToolUse');
   const [hookMatcher, setHookMatcher] = useState('apply_patch|edit_file|write_file');
   const [hookCommand, setHookCommand] = useState('');
   const [hookScope, setHookScope] = useState<'project' | 'user'>('project');
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ep, hk, sk, cfgSnap] = await Promise.all([
+      const [ep, hk, sk, cfgSnap, memSnap] = await Promise.all([
         window.pilotAPI?.listExecPolicyRules?.().catch(() => []),
         window.pilotAPI?.listLifecycleHooks?.().catch(() => []),
         window.pilotAPI?.discoverAgentSkills?.().catch(() => []),
-        window.pilotAPI?.inspectCodexConfig?.().catch(() => null)
+        window.pilotAPI?.inspectCodexConfig?.().catch(() => null),
+        window.pilotAPI?.listProjectMemory?.().catch(() => null)
       ]);
       if (Array.isArray(ep)) setRules(ep);
       if (Array.isArray(hk)) setHooks(hk);
@@ -79,10 +139,41 @@ export function EngineeringGovernancePanel({
         if (Array.isArray(cfgSnap.customAgents)) setCustomAgents(cfgSnap.customAgents);
         if (cfgSnap.config) setCodexCfg(cfgSnap.config);
       }
+      if (memSnap) {
+        if (Array.isArray(memSnap.notes)) setMemNotes(memSnap.notes);
+        if (memSnap.index?.memoryDir) setMemDir(memSnap.index.memoryDir);
+      }
     } catch {
       // ignore
     }
   }, [workspaceDir]);
+
+  const runDoctorCheck = useCallback(async () => {
+    setDoctorLoading(true);
+    try {
+      const rep = await window.pilotAPI?.runDoctor?.({ cwd: workspaceDir });
+      if (rep) setDoctorReport(rep);
+    } catch (err: any) {
+      onNotify(`体检失败：${err?.message || String(err)}`);
+    } finally {
+      setDoctorLoading(false);
+    }
+  }, [workspaceDir, onNotify]);
+
+  const saveMemoryNote = async () => {
+    if (!memTopic.trim() || !memTitle.trim() || !memContent.trim()) return;
+    await window.pilotAPI?.saveProjectMemory?.({
+      topic: memTopic.trim(),
+      title: memTitle.trim(),
+      category: memCategory,
+      content: memContent.trim()
+    });
+    setMemTopic('');
+    setMemTitle('');
+    setMemContent('');
+    onNotify(`🧠 已保存项目记忆专题「${memTitle.trim()}」并同步更新 MEMORY.md`);
+    void refreshAll();
+  };
 
   useEffect(() => {
     void refreshAll();
@@ -106,9 +197,9 @@ export function EngineeringGovernancePanel({
     if (!hookCommand.trim()) return;
     await window.pilotAPI?.saveLifecycleHook?.({
       event: hookEvent,
-      matcher: hookEvent === 'Stop' ? undefined : hookMatcher.trim() || undefined,
+      matcher: hookEvent === 'Stop' || hookEvent === 'SessionStart' || hookEvent === 'PreCompact' ? undefined : hookMatcher.trim() || undefined,
       command: hookCommand.trim(),
-      blocking: hookEvent === 'PreToolUse',
+      blocking: hookEvent === 'PreToolUse' || hookEvent === 'UserPromptSubmit',
       scope: hookScope
     });
     setHookCommand('');
@@ -119,7 +210,7 @@ export function EngineeringGovernancePanel({
   return (
     <div style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid var(--border-subtle, rgba(128,128,128,0.2))' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <strong style={{ fontSize: 13.5 }}>⚙️ 工程治理台（ExecPolicy · Hooks · SKILL.md · 子代理/配置）</strong>
+        <strong style={{ fontSize: 13.5 }}>⚙️ 工程治理台（ExecPolicy · 8 事件 Hooks · 记忆 · Doctor）</strong>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           <button
             type="button"
@@ -151,7 +242,26 @@ export function EngineeringGovernancePanel({
             style={{ fontSize: 11.5, padding: '3px 9px' }}
             onClick={() => setSubTab('agents')}
           >
-            🤖 子代理与配置 ({customAgents.length})
+            🤖 子代理 ({customAgents.length})
+          </button>
+          <button
+            type="button"
+            className={subTab === 'memory' ? 'btn btn-primary' : 'btn btn-ghost'}
+            style={{ fontSize: 11.5, padding: '3px 9px' }}
+            onClick={() => setSubTab('memory')}
+          >
+            🧠 MEMORY ({memNotes.length})
+          </button>
+          <button
+            type="button"
+            className={subTab === 'doctor' ? 'btn btn-primary' : 'btn btn-ghost'}
+            style={{ fontSize: 11.5, padding: '3px 9px' }}
+            onClick={() => {
+              setSubTab('doctor');
+              if (!doctorReport) void runDoctorCheck();
+            }}
+          >
+            🩺 Doctor
           </button>
           <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5, padding: '3px 8px' }} onClick={() => void refreshAll()}>
             🔄
@@ -283,12 +393,12 @@ export function EngineeringGovernancePanel({
           </div>
 
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <select className="input" style={{ fontSize: 12 }} value={hookEvent} onChange={(e) => setHookEvent(e.target.value as any)}>
-              <option value="PreToolUse">PreToolUse</option>
-              <option value="PostToolUse">PostToolUse</option>
-              <option value="Stop">Stop</option>
+            <select className="input" style={{ fontSize: 12 }} value={hookEvent} onChange={(e) => setHookEvent(e.target.value as HookEventType)}>
+              {ALL_HOOK_EVENTS.map((ev) => (
+                <option key={ev} value={ev}>{ev}</option>
+              ))}
             </select>
-            {hookEvent !== 'Stop' && (
+            {hookEvent !== 'Stop' && hookEvent !== 'SessionStart' && hookEvent !== 'PreCompact' && (
               <input
                 type="text"
                 className="input"
@@ -340,6 +450,7 @@ export function EngineeringGovernancePanel({
                     {h.matcher && <code>{h.matcher}</code>}
                     <code style={{ opacity: 0.85, wordBreak: 'break-all' }}>{h.command}</code>
                     <span className="tier-tag">{h.scope === 'user' ? '全局' : '项目'}</span>
+                    {h.source === 'claude-settings' && <span className="tier-tag">.claude/settings</span>}
                   </div>
                   <button
                     type="button"
@@ -491,6 +602,160 @@ export function EngineeringGovernancePanel({
                 </div>
               ))}
             </div>
+          )}
+        </div>
+      )}
+
+      {subTab === 'memory' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+          <div style={{ fontSize: 11.5, opacity: 0.78 }}>
+            项目级持久化自动记忆（自动按项目隔离并维护 <code>MEMORY.md</code> 索引，首 200 行自动注入系统上下文）。
+            {memDir && <span style={{ marginLeft: 6 }}>目录：<code>{memDir}</code></span>}
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <input
+              type="text"
+              className="input"
+              style={{ width: 130, fontSize: 12 }}
+              placeholder="专题标识 (如 auth-fix)"
+              value={memTopic}
+              onChange={(e) => setMemTopic(e.target.value)}
+            />
+            <input
+              type="text"
+              className="input"
+              style={{ flex: 1, minWidth: 140, fontSize: 12 }}
+              placeholder="标题（如 JWT 时钟偏差规避）"
+              value={memTitle}
+              onChange={(e) => setMemTitle(e.target.value)}
+            />
+            <select
+              className="input"
+              style={{ fontSize: 12 }}
+              value={memCategory}
+              onChange={(e) => setMemCategory(e.target.value as any)}
+            >
+              <option value="general">通用</option>
+              <option value="architecture">架构</option>
+              <option value="debugging">排错</option>
+              <option value="workflow">工作流</option>
+              <option value="decision">决策</option>
+              <option value="preferences">偏好</option>
+            </select>
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <input
+              type="text"
+              className="input"
+              style={{ flex: 1, fontSize: 12 }}
+              placeholder="记忆正文内容（将被写入 <topic>.md 并同步到 MEMORY.md 索引）"
+              value={memContent}
+              onChange={(e) => setMemContent(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ fontSize: 12 }}
+              disabled={!memTopic.trim() || !memTitle.trim() || !memContent.trim()}
+              onClick={() => void saveMemoryNote()}
+            >
+              + 保存记忆
+            </button>
+          </div>
+          {memNotes.length === 0 ? (
+            <div style={{ fontSize: 11.5, opacity: 0.65, padding: '6px 0' }}>
+              当前项目暂无持久化记忆，可在上方添加或使用 CLI `petpilot memory add`。
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {memNotes.map((n) => (
+                <div
+                  key={`${n.scope}:${n.topic}`}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
+                    fontSize: 12
+                  }}
+                >
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <strong>{n.title}</strong>
+                      <code>{n.topic}.md</code>
+                      <span className="tier-tag">{n.category}</span>
+                      <span className="tier-tag">{n.scope === 'repo' ? '仓库共享' : '个人项目'}</span>
+                    </div>
+                    <div style={{ fontSize: 11.5, opacity: 0.78, marginTop: 2 }}>{n.summary}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: 11, padding: '2px 7px' }}
+                    onClick={async () => {
+                      await window.pilotAPI?.deleteProjectMemory?.({ topic: n.topic, scope: n.scope });
+                      onNotify(`🗑️ 已删除项目记忆「${n.topic}」`);
+                      void refreshAll();
+                    }}
+                  >
+                    删除
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {subTab === 'doctor' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 11.5, opacity: 0.78 }}>
+              一键诊断 Node/Git/沙箱/AGENTS.md/config.toml/Claude 兼容/Hooks/内存磁盘健康度。
+            </span>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ fontSize: 11.5, padding: '3px 10px' }}
+              disabled={doctorLoading}
+              onClick={() => void runDoctorCheck()}
+            >
+              {doctorLoading ? '体检中…' : '🩺 运行环境体检'}
+            </button>
+          </div>
+          {doctorReport && (
+            <>
+              <div style={{ fontSize: 12, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <span>✅ PASS: <strong>{doctorReport.summary.pass}</strong></span>
+                <span>⚠️ WARN: <strong>{doctorReport.summary.warn}</strong></span>
+                <span>❌ FAIL: <strong>{doctorReport.summary.fail}</strong></span>
+                <span style={{ opacity: 0.7 }}>{doctorReport.platform}</span>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                {doctorReport.checks.map((c) => (
+                  <div
+                    key={c.id}
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: 8,
+                      background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
+                      fontSize: 12
+                    }}
+                  >
+                    <div>
+                      <strong>{c.status === 'pass' ? '✅' : c.status === 'warn' ? '⚠️' : '❌'} {c.name}</strong>
+                      <span style={{ marginLeft: 8, opacity: 0.85 }}>{c.detail}</span>
+                    </div>
+                    {c.fixHint && (
+                      <div style={{ fontSize: 11, opacity: 0.75, marginTop: 2 }}>↳ 建议：{c.fixHint}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </>
           )}
         </div>
       )}

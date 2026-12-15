@@ -232,8 +232,11 @@ export function useWorkbenchState() {
   const composerInput = useRef<HTMLTextAreaElement>(null);
   const [commandIndex, setCommandIndex] = useState(0);
   const [commandsDismissed, setCommandsDismissed] = useState(false);
+  const [claudeCommands, setClaudeCommands] = useState<Array<{ name: string; description: string; scope: 'user' | 'project' }>>([]);
   const availableSkills = [...builtinSkills, ...(settings?.customSkills ?? [])];
-  const commandOptions = commandsDismissed ? [] : commandChoices(promptInput, availableSkills, permissions.platform === 'darwin', settings?.slashWorkflows);
+  const commandOptions = commandsDismissed
+    ? []
+    : commandChoices(promptInput, availableSkills, permissions.platform === 'darwin', settings?.slashWorkflows, claudeCommands);
   const selectedSkill = availableSkills.find((item) => item.id === draft.skillId);
   const submitting = useRef('');
   const voiceSession = useRef('');
@@ -266,6 +269,15 @@ export function useWorkbenchState() {
     setActiveNav('tasks');
     requestAnimationFrame(() => composerInput.current?.focus());
   }, [currentSessionId, desktopAvailable, draftId, setCurrentSessionId]);
+
+  useEffect(() => {
+    if (!desktopAvailable) return;
+    let alive = true;
+    void window.pilotAPI?.listClaudeCommands?.().then((list: any) => {
+      if (alive && Array.isArray(list)) setClaudeCommands(list);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [desktopAvailable, settings?.workspaceDir]);
 
   useEffect(() => {
     if (!desktopAvailable) return;
@@ -764,6 +776,12 @@ export function useWorkbenchState() {
         return;
       }
       setSubmittedTurns((all) => ({ ...all, [draftId]: { prompt: text, attachments: files } }));
+      if (currentSessionId) {
+        void window.pilotAPI?.recordTurnCheckpoint?.({
+          sessionId: currentSessionId,
+          label: text.slice(0, 80)
+        }).catch(() => {});
+      }
       const result = await window.pilotAPI.sendAgentPrompt({
         sessionId: currentSessionId || undefined, prompt: text, attachments: files, mode: activeMode,
         skillId: selectedSkill?.id, browserProfile: browserState?.profile, research
