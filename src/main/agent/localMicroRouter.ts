@@ -1,6 +1,8 @@
 import type { SupportedImApp } from './contactAlias';
+import { evaluateSafeMathFastLane } from './deterministicFastLanes';
 import type { NativeDesktopAppId, NativeDesktopSkillArgs } from './nativeDesktopSkills';
 import type { SystemQuickToolArgs } from './tools/systemQuickTools';
+import { extractWeatherCityFromQuery } from './tools/webSearchTool';
 
 export type FastLaneIntent =
   | {
@@ -28,6 +30,16 @@ export type FastLaneIntent =
       kind: 'agenda_reminder';
       title: string;
       dueAt?: string;
+    }
+  | {
+      kind: 'safe_math';
+      expression: string;
+      value: number;
+      formatted: string;
+    }
+  | {
+      kind: 'live_weather';
+      city: string;
     };
 
 const COMPOUND_GUARD_RE =
@@ -137,8 +149,25 @@ export function parseDeterministicFastLane(prompt: string, now = new Date()): Fa
   if (/^(?:请|帮我)?\s*(?:开启|打开|切换到|换成|关闭深色并切回)(?:系统)?(?:浅色|亮色|日间)模式[。.!！]?$/u.test(text)) {
     return { kind: 'system_quick', args: { action: 'set_dark_mode', darkMode: 'light' } };
   }
-  if (/^(?:请|帮我)?\s*(?:查看|检查|看看)(?:当前)?(?:系统|电脑)?(?:内存|CPU)(?:和|\s*与\s*|\s*及\s*)?(?:CPU|内存)?(?:占用|健康状态|状态)?[。.!！]?$/iu.test(text)) {
+  if (/^(?:请|帮我)?\s*(?:查看|检查|看看)(?:当前|一下)?(?:系统|电脑)?(?:(?:和|与|及|、)?(?:CPU|内存|磁盘|硬盘|电量|剩余空间))+(?:占用|健康状态|状态|情况)?[。.!！]?$/iu.test(text)) {
     return { kind: 'system_quick', args: { action: 'system_health' } };
+  }
+
+  // 3b. Zero-LLM Safe Arithmetic Fast-Lane ("计算 (1280*85%+320)/4")
+  const mathRes = evaluateSafeMathFastLane(text);
+  if (mathRes.matched && mathRes.expression && typeof mathRes.value === 'number' && mathRes.formatted) {
+    return {
+      kind: 'safe_math',
+      expression: mathRes.expression,
+      value: mathRes.value,
+      formatted: mathRes.formatted
+    };
+  }
+
+  // 3c. Zero-LLM Live Weather Fast-Lane ("今天上海天气怎么样")
+  const weatherCity = extractWeatherCityFromQuery(text);
+  if (weatherCity) {
+    return { kind: 'live_weather', city: weatherCity };
   }
 
   // 4. Music Playback & Tencent Meeting Quick Controls
@@ -197,6 +226,14 @@ export interface MicroDomainSpec {
 }
 
 const MICRO_DOMAINS: readonly MicroDomainSpec[] = [
+  {
+    id: 'coding_engineering',
+    label: '代码阅读、精准修补与测试验证',
+    match: /代码|报错|类型错误|类型报错|修.*bug|单测|测试|重构|git\s*(?:diff|status|log)|TypeScript|JavaScript|src\/|\.(?:ts|tsx|js|jsx|py|go|rs)\b/iu,
+    tools: ['read_file', 'grep_search', 'apply_patch', 'run_shell', 'verify_project'],
+    fewShot:
+      '【调用示例】先读代码再用 apply_patch 精准修改并校验：read_file({"path":"src/app.ts"}) -> apply_patch({"patch":"..."}) -> verify_project({"action":"verify"})'
+  },
   {
     id: 'im_messaging',
     label: '即时通讯收发',

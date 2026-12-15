@@ -22,7 +22,7 @@ const TOOLBAR_PLACEHOLDER_TEXTS = new Set([
  * (e.g. smiley/folder/scissors/clock/call icons OCR'd as "⑦", "☺", "○", "0", "Q", "✂", etc.)
  * so an empty WeChat input box is NEVER misclassified as having an unsent user draft!
  */
-function isOcrToolbarOrIconNoise(block: OcrTextBlock): boolean {
+export function isOcrToolbarOrIconNoise(block: OcrTextBlock): boolean {
   const raw = block.text.trim();
   if (!raw) return true;
   const normText = normalize(raw);
@@ -31,6 +31,10 @@ function isOcrToolbarOrIconNoise(block: OcrTextBlock): boolean {
   if (/^[\p{S}\p{P}\p{No}\s]+$/u.test(raw)) return true;
   // Isolated single non-CJK character at low/medium confidence (e.g. icon misread as "O", "C", "Q", "v", "0")
   if ([...raw].length === 1 && !/[\p{Script=Han}]/u.test(raw) && block.confidence < 0.88) return true;
+  // Compact icon glyph clusters (<=2 non-CJK chars in tiny <=26px bounding box, e.g. smiley/folder/scissors toolbar icons)
+  if ([...raw].length <= 2 && !/[\p{Script=Han}]/u.test(raw) && block.w <= 26 && block.h <= 26 && block.confidence < 0.92) {
+    return true;
+  }
   return false;
 }
 
@@ -545,6 +549,7 @@ export async function sendWeChatMessage(
     approve?: () => Promise<boolean>;
     markRead?: () => void;
     beforeDispatch: (dispatch: WeChatDispatch) => void;
+    forceOverwriteDraft?: boolean;
   }
 ): Promise<SendResult> {
   const blocked = (detail: string, candidates?: string[]): SendResult => ({
@@ -611,7 +616,7 @@ export async function sendWeChatMessage(
     }
 
     const { first, view: initialView } = opened;
-    if (initialView.drafts.length) {
+    if (initialView.drafts.length && !options.forceOverwriteDraft) {
       return blocked(
         `「${message.recipient}」会话输入框里已有未发送草稿（${initialView.drafts.map((d) => d.text).join(' ').slice(0, 32)}）。为免误覆盖，请先处理现有草稿后再试。`
       );
@@ -628,6 +633,9 @@ export async function sendWeChatMessage(
 
     if (!(await click(initialView.editor))) {
       return blocked('未能聚焦微信消息输入框。');
+    }
+    if (initialView.drafts.length && options.forceOverwriteDraft) {
+      await key('cmd+a');
     }
     await paste(message.text);
 

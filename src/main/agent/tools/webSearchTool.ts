@@ -261,6 +261,9 @@ const WMO_WEATHER_ZH: Record<number, string> = {
 export function extractWeatherCityFromQuery(query: string): string | null {
   const q = query.trim();
   if (!/(?:天气|气温|温度|下雨|下雪|weather|forecast)/i.test(q)) return null;
+  if (/(?:写一个|写个|编写|开发|实现|组件|卡片|代码|接口|API|React|Vue|HTML|CSS|Python|脚本|画一|生成|设计|页面)/i.test(q)) {
+    return null;
+  }
 
   // English patterns first: "weather in Shanghai" / "Tokyo weather"
   const enIn = /weather\s+(?:in|for|of)\s+([A-Za-z][A-Za-z\s-]{1,30})/i.exec(q);

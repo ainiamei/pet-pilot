@@ -105,6 +105,9 @@ buildSync({
       "export { runPetPilotDoctor, formatDoctorReport } from './src/main/agent/doctorDiagnostics';",
       "export { formatHumanBytes, buildSha256SumsText, buildLatestMacYml, buildReleaseDownloadHtml } from './src/main/system/releaseManifest';",
       "export { commandChoices } from './src/renderer/workbench/components/ComposerCommands';",
+      "export { evaluateSafeArithmetic, evaluateSafeMathFastLane } from './src/main/agent/deterministicFastLanes';",
+      "export { runGoldenStabilitySuite, GOLDEN_EVAL_CASES } from './src/main/agent/goldenEvalSuite';",
+      "export { isOcrToolbarOrIconNoise } from './src/main/agent/weChatMessage';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -366,6 +369,11 @@ const {
   buildLatestMacYml,
   buildReleaseDownloadHtml,
   commandChoices,
+  evaluateSafeArithmetic,
+  evaluateSafeMathFastLane,
+  runGoldenStabilitySuite,
+  GOLDEN_EVAL_CASES,
+  isOcrToolbarOrIconNoise,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5327,6 +5335,41 @@ if (mode === 'session') {
     assert.match(govSrc, /MEMORY\.md/);
     assert.match(govSrc, /runDoctorCheck/);
     console.log('PASS 92. Desktop Workbench UI integrates .claude/commands autocomplete, 8-event Hooks, MEMORY.md, Doctor, 4-tier modes, and /rewind');
+  }
+
+  // 93. Round 9 P1-3: Zero-LLM Deterministic Fast-Lanes (Math/Weather/Disk), WeChat Draft Noise Guard & 20-Case Golden Stability Eval
+  {
+    assert.equal(evaluateSafeArithmetic('(1280 * 85% + 320) / 4'), 352);
+    assert.equal(evaluateSafeArithmetic('2 ^ 10'), 1024);
+    assert.equal(evaluateSafeArithmetic('10 / 0'), null);
+
+    const mathIntent = parseDeterministicFastLane('计算 (500 + 250) * 2 等于多少');
+    assert.equal(mathIntent?.kind, 'safe_math');
+    assert.equal(mathIntent?.value, 1500);
+
+    const weatherIntent = parseDeterministicFastLane('今天上海天气怎么样');
+    assert.equal(weatherIntent?.kind, 'live_weather');
+    assert.equal(weatherIntent?.city, '上海');
+
+    assert.equal(isOcrToolbarOrIconNoise({ text: '⑦', x: 10, y: 10, w: 16, h: 16, confidence: 0.99 }), true);
+    assert.equal(isOcrToolbarOrIconNoise({ text: 'ab', x: 10, y: 10, w: 20, h: 20, confidence: 0.85 }), true);
+    assert.equal(isOcrToolbarOrIconNoise({ text: '合同待确认', x: 10, y: 10, w: 120, h: 20, confidence: 0.92 }), false);
+
+    const golden = await runGoldenStabilitySuite();
+    assert.equal(golden.total, 20);
+    assert.equal(golden.ok, true, `Golden suite failures: ${JSON.stringify(golden.failures)}`);
+    assert.equal(golden.passRatePct, 100);
+
+    // CLI `petpilot eval --golden --json`
+    const { execFileSync } = require('node:child_process');
+    const cliOut = execFileSync(process.execPath, [path.join(root, 'bin', 'petpilot-cli.cjs'), 'eval', '--golden', '--json'], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      encoding: 'utf-8'
+    });
+    const parsedGolden = JSON.parse(cliOut);
+    assert.equal(parsedGolden.ok, true);
+    assert.equal(parsedGolden.passed, 20);
+    console.log('PASS 93. Zero-LLM fast-lanes (math/weather/disk), WeChat draft noise guard, and 20/20 Golden Stability Eval pass end-to-end');
   }
 }
 

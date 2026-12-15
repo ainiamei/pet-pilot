@@ -45,6 +45,8 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/openaiResponsesAdapter.ts'),
     path.join(repoRoot, 'src/main/agent/costAndFailover.ts'),
     path.join(repoRoot, 'src/main/agent/evalHarness.ts'),
+    path.join(repoRoot, 'src/main/agent/deterministicFastLanes.ts'),
+    path.join(repoRoot, 'src/main/agent/goldenEvalSuite.ts'),
     path.join(repoRoot, 'src/main/agent/codexConfigToml.ts'),
     path.join(repoRoot, 'src/main/agent/prCiTriage.ts'),
     path.join(repoRoot, 'src/main/agent/projectScaffoldInit.ts'),
@@ -75,6 +77,7 @@ function loadBundledModules() {
           "export { CodexAppServer, CliThreadStore, exportCliThreadTranscript } from './src/main/agent/codexAppServer';",
           "export { PetPilotMcpServer } from './src/main/agent/petpilotMcpServer';",
           "export { runEvalSuite, loadEvalSuiteFromFile, formatEvalReportMarkdown, BUILTIN_EVAL_TASKS } from './src/main/agent/evalHarness';",
+          "export { runGoldenStabilitySuite } from './src/main/agent/goldenEvalSuite';",
           "export { parseSimpleToml, loadLayeredCodexConfig } from './src/main/agent/codexConfigToml';",
           "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
           "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
@@ -105,7 +108,7 @@ function loadBundledModules() {
 }
 
 const BOOLEAN_FLAGS = new Set([
-  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only', 'offline-smoke', 'force', 'repo'
+  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only', 'offline-smoke', 'force', 'repo', 'golden'
 ]);
 
 function parseCliArgs(argv) {
@@ -823,6 +826,12 @@ async function main() {
   }
 
   if (cmd === 'eval') {
+    if (flags.golden) {
+      const golden = await core.runGoldenStabilitySuite();
+      printOut(asJson ? golden : golden.markdownSummary, asJson);
+      process.exitCode = golden.ok ? 0 : 1;
+      return;
+    }
     const offlineSmoke = Boolean(flags['offline-smoke']);
     const loadedProfile = typeof flags.profile === 'string' ? core.resolveCliModelProfile(flags.profile) : null;
     const provider = core.detectHeadlessProvider(

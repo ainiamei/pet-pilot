@@ -39,6 +39,7 @@ import { parseDeterministicFastLane, routeLocal4BMicroTools } from './localMicro
 import { executeImMessengerTool } from './imMessengerTool';
 import { executeNativeDesktopSkill } from './nativeDesktopSkills';
 import { executeSystemQuickTool } from './tools/systemQuickTools';
+import { fetchLiveWeatherReport } from './tools/webSearchTool';
 import { expandSlashWorkflow, formatProfileCardsForPrompt } from '../../shared/universalWorkflows';
 import {
   learnEntitiesFromTurn,
@@ -1003,7 +1004,11 @@ export class AgentOrchestrator {
               ? 'system_quick_tools'
               : fastLaneIntent.kind === 'native_desktop'
                 ? 'native_desktop_skill'
-                : 'personal_agenda';
+                : fastLaneIntent.kind === 'safe_math'
+                  ? 'deterministic_calculator'
+                  : fastLaneIntent.kind === 'live_weather'
+                    ? 'web_search'
+                    : 'personal_agenda';
         const fastArgs: Record<string, unknown> =
           fastLaneIntent.kind === 'im_send_file_relay'
             ? {
@@ -1024,7 +1029,11 @@ export class AgentOrchestrator {
                 ? { ...fastLaneIntent.args }
                 : fastLaneIntent.kind === 'native_desktop'
                   ? { ...fastLaneIntent.args }
-                  : { action: 'reminder', title: fastLaneIntent.title, due: fastLaneIntent.dueAt };
+                  : fastLaneIntent.kind === 'safe_math'
+                    ? { expression: fastLaneIntent.expression }
+                    : fastLaneIntent.kind === 'live_weather'
+                      ? { query: `${fastLaneIntent.city}天气`, fastLane: 'open-meteo' }
+                      : { action: 'reminder', title: fastLaneIntent.title, due: fastLaneIntent.dueAt };
 
         const call: ToolCallEntry = {
           id: randomUUID(),
@@ -1086,6 +1095,18 @@ export class AgentOrchestrator {
           const deskRes = await executeNativeDesktopSkill(fastLaneIntent.args, this.osDriver, abortController.signal);
           ok = deskRes.ok;
           detailText = deskRes.text;
+        } else if (fastLaneIntent.kind === 'safe_math') {
+          ok = true;
+          detailText = fastLaneIntent.formatted;
+        } else if (fastLaneIntent.kind === 'live_weather') {
+          const report = await fetchLiveWeatherReport(fastLaneIntent.city).catch(() => null);
+          if (report) {
+            ok = true;
+            detailText = report;
+          } else {
+            ok = false;
+            detailText = `暂时无法连接实时气象源查询「${fastLaneIntent.city}」天气，请检查网络后重试。`;
+          }
         } else if (fastLaneIntent.kind === 'agenda_reminder') {
           const winConn = new WinAgendaConnector(
             () => session.workspaceDir,
