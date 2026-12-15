@@ -114,6 +114,7 @@ buildSync({
       "export { PETPILOT_LICENSE_PUBLIC_KEY_PEM, getLocalMachineFingerprint, signOfflineActivationCode, verifyOfflineActivationCode, OfflineLicenseStore } from './src/main/security/offlineLicense';",
       "export { LspStdioClient, LspBridgeManager, selectLanguageServerForFile, detectInstalledLanguageServers } from './src/main/agent/lspClientBridge';",
       "export { detectAdaptiveThinkingEffort, extractThinkingBlocksFromPayload } from './src/main/agent/adaptiveThinking';",
+      "export { BackgroundSubagentManager } from './src/main/agent/backgroundSubagentManager';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -409,6 +410,7 @@ const {
   detectInstalledLanguageServers,
   detectAdaptiveThinkingEffort,
   extractThinkingBlocksFromPayload,
+  BackgroundSubagentManager,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5859,6 +5861,66 @@ process.stdin.on('data', (chunk) => {
     assert.equal(streamRes.thinkingBlocks.length, 1);
     assert.equal(streamRes.thinkingBlocks[0].signature, 'sig_stream_42');
     console.log('PASS 98. Adaptive Thinking effort resolver and lossless Extended Thinking signature preservation work end-to-end');
+  }
+
+  // 99. Round 10 P1-3: Async Background Subagent Manager (Non-Blocking Spawn, Incremental Output, Completion Callback, AbortSignal Stop)
+  {
+    const bgMgr = new BackgroundSubagentManager();
+    const bgAuditFile = path.join(scratch, 'bg-subagent-audit.jsonl');
+    let completedCallbackFired = false;
+
+    const t0 = Date.now();
+    const handle = bgMgr.spawn(
+      { title: 'Security Audit', role: 'security-auditor', prompt: 'scan codebase', workspaceDir: scratch },
+      async ({ appendLog }) => {
+        appendLog('Scanning 12 files...');
+        await new Promise((r) => setTimeout(r, 40));
+        appendLog('Zero vulnerabilities found.');
+        return { result: 'Audit passed cleanly', changedFiles: [] };
+      },
+      {
+        auditFilePath: bgAuditFile,
+        skipHooks: true,
+        onComplete: (rec) => {
+          if (rec.status === 'completed') completedCallbackFired = true;
+        }
+      }
+    );
+    // Must return immediately without blocking main turn
+    assert.ok(Date.now() - t0 < 30);
+    assert.equal(handle.status, 'running');
+
+    const out1 = await bgMgr.getOutput(handle.taskId, { offset: 0, waitMs: 500 });
+    assert.equal(out1.found, true);
+    assert.equal(out1.status, 'completed');
+    assert.equal(out1.lines.length, 2);
+    assert.equal(out1.finalResult, 'Audit passed cleanly');
+    assert.equal(completedCallbackFired, true);
+    assert.equal(queryAuditTrail({ filePath: bgAuditFile }).length, 1);
+
+    // Abortable long-running background task
+    let abortedInsideWorker = false;
+    const h2 = bgMgr.spawn(
+      { title: 'Long Benchmark', role: 'runner', prompt: 'run soak', workspaceDir: scratch },
+      async ({ signal }) => {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 5000);
+          signal.addEventListener('abort', () => {
+            abortedInsideWorker = true;
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        return { result: 'aborted' };
+      },
+      { skipHooks: true }
+    );
+    assert.equal(bgMgr.stop(h2.taskId), true);
+    await bgMgr.awaitTask(h2.taskId);
+    assert.equal(abortedInsideWorker, true);
+    assert.equal(bgMgr.getStatus(h2.taskId).status, 'stopped');
+    assert.equal(bgMgr.listTasks().length, 2);
+    console.log('PASS 99. Async background subagent manager handles non-blocking spawn, incremental output, completion callbacks, and AbortSignal stop');
   }
 }
 

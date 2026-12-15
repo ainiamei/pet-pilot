@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { discoverAgentSkills } from '../agent/agentSkillsLoader';
 import { exportAuditTrailMarkdown, queryAuditTrail, summarizeAuditTrail, type AuditCategory, type AuditStatus } from '../agent/auditTrailStore';
+import { sharedBackgroundSubagentManager } from '../agent/backgroundSubagentManager';
 import { discoverClaudeSlashCommands } from '../agent/claudeCompatLoader';
 import { loadLayeredCodexConfig } from '../agent/codexConfigToml';
 import { listWorkspaceMentionFiles } from '../agent/contextMentions';
@@ -443,4 +444,18 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
       return pullEncryptedSyncFromTarget(data.target, data.passphrase, { sshKey: data.sshKey });
     }
   );
+
+  ipcMain.handle('pilot:bg-subagent-list', () => sharedBackgroundSubagentManager.listTasks());
+  ipcMain.handle(
+    'pilot:bg-subagent-output',
+    async (_e, data: { taskId: string; offset?: number; waitMs?: number }) => {
+      return sharedBackgroundSubagentManager.getOutput(data.taskId, {
+        offset: data.offset,
+        waitMs: data.waitMs
+      });
+    }
+  );
+  ipcMain.handle('pilot:bg-subagent-stop', (_e, taskId: string) => ({
+    ok: sharedBackgroundSubagentManager.stop(taskId)
+  }));
 }

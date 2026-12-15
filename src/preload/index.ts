@@ -317,6 +317,10 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:cloud-sync-push', data),
   cloudSyncPull: (data: { target: string; passphrase: string; sshKey?: string }) =>
     ipcRenderer.invoke('pilot:cloud-sync-pull', data),
+  listBackgroundSubagents: () => ipcRenderer.invoke('pilot:bg-subagent-list'),
+  getBackgroundSubagentOutput: (data: { taskId: string; offset?: number; waitMs?: number }) =>
+    ipcRenderer.invoke('pilot:bg-subagent-output', data),
+  stopBackgroundSubagent: (taskId: string) => ipcRenderer.invoke('pilot:bg-subagent-stop', taskId),
   mcpReadResource: (data: { uri?: string; server?: string }): Promise<string> =>
     ipcRenderer.invoke('pilot:mcp-read-resource', data),
   mcpGetPrompt: (data: { name?: string; arguments?: Record<string, string>; server?: string }): Promise<string> =>
