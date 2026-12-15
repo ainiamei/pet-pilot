@@ -87,6 +87,42 @@ interface CodexConfigSnapshot {
   shellEnvironmentPolicy?: { inherit?: string };
 }
 
+interface AuditEntryView {
+  id: string;
+  ts: number;
+  isoTime: string;
+  category: string;
+  toolName: string;
+  summary: string;
+  status: 'ok' | 'blocked' | 'error';
+  durationMs?: number;
+}
+
+interface PatrolJobView {
+  id: string;
+  name: string;
+  schedule: string;
+  cronExpression?: string;
+  prompt: string;
+  enabled: boolean;
+  notifyChannel?: string;
+  lastRunAt?: number;
+  lastStatus?: string;
+}
+
+interface BackgroundSubagentView {
+  taskId: string;
+  title: string;
+  role: string;
+  status: 'running' | 'completed' | 'failed' | 'stopped';
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  outputLog: string[];
+  finalResult?: string;
+  error?: string;
+}
+
 export function EngineeringGovernancePanel({
   workspaceDir,
   onNotify
@@ -94,7 +130,7 @@ export function EngineeringGovernancePanel({
   workspaceDir: string;
   onNotify: (msg: string) => void;
 }) {
-  const [subTab, setSubTab] = useState<'execpolicy' | 'hooks' | 'skills' | 'agents' | 'memory' | 'doctor'>('execpolicy');
+  const [subTab, setSubTab] = useState<'execpolicy' | 'hooks' | 'skills' | 'agents' | 'memory' | 'doctor' | 'audit' | 'bg_agents'>('execpolicy');
   const [rules, setRules] = useState<ExecPolicyRule[]>([]);
   const [hooks, setHooks] = useState<HookRuleItem[]>([]);
   const [skills, setSkills] = useState<DiscoveredSkillItem[]>([]);
@@ -104,6 +140,17 @@ export function EngineeringGovernancePanel({
   const [memDir, setMemDir] = useState('');
   const [doctorReport, setDoctorReport] = useState<DoctorReportView | null>(null);
   const [doctorLoading, setDoctorLoading] = useState(false);
+
+  // Audit & Patrol state
+  const [auditEntries, setAuditEntries] = useState<AuditEntryView[]>([]);
+  const [auditSummary, setAuditSummary] = useState<{ total: number; ok: number; blocked: number; error: number } | null>(null);
+  const [patrolJobs, setPatrolJobs] = useState<PatrolJobView[]>([]);
+  const [patrolName, setPatrolName] = useState('');
+  const [patrolSchedule, setPatrolSchedule] = useState('每天 09:00');
+  const [patrolPrompt, setPatrolPrompt] = useState('');
+
+  // Background subagents state
+  const [bgTasks, setBgTasks] = useState<BackgroundSubagentView[]>([]);
 
   // Project Memory form
   const [memTopic, setMemTopic] = useState('');
@@ -125,12 +172,15 @@ export function EngineeringGovernancePanel({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ep, hk, sk, cfgSnap, memSnap] = await Promise.all([
+      const [ep, hk, sk, cfgSnap, memSnap, auditSnap, patrols, bgs] = await Promise.all([
         window.pilotAPI?.listExecPolicyRules?.().catch(() => []),
         window.pilotAPI?.listLifecycleHooks?.().catch(() => []),
         window.pilotAPI?.discoverAgentSkills?.().catch(() => []),
         window.pilotAPI?.inspectCodexConfig?.().catch(() => null),
-        window.pilotAPI?.listProjectMemory?.().catch(() => null)
+        window.pilotAPI?.listProjectMemory?.().catch(() => null),
+        window.pilotAPI?.queryAuditTrail?.({ limit: 40 }).catch(() => null),
+        window.pilotAPI?.listPatrolJobs?.().catch(() => []),
+        window.pilotAPI?.listBackgroundSubagents?.().catch(() => [])
       ]);
       if (Array.isArray(ep)) setRules(ep);
       if (Array.isArray(hk)) setHooks(hk);
@@ -143,10 +193,32 @@ export function EngineeringGovernancePanel({
         if (Array.isArray(memSnap.notes)) setMemNotes(memSnap.notes);
         if (memSnap.index?.memoryDir) setMemDir(memSnap.index.memoryDir);
       }
+      if (auditSnap) {
+        if (Array.isArray(auditSnap.entries)) setAuditEntries(auditSnap.entries);
+        if (auditSnap.summary) setAuditSummary(auditSnap.summary);
+      }
+      if (Array.isArray(patrols)) setPatrolJobs(patrols);
+      if (Array.isArray(bgs)) setBgTasks(bgs);
     } catch {
       // ignore
     }
   }, [workspaceDir]);
+
+  const addPatrolJob = async () => {
+    if (!patrolName.trim() || !patrolSchedule.trim() || !patrolPrompt.trim()) return;
+    await window.pilotAPI?.savePatrolJob?.({
+      name: patrolName.trim(),
+      schedule: patrolSchedule.trim(),
+      prompt: patrolPrompt.trim(),
+      workspaceDir,
+      enabled: true,
+      notifyChannel: 'desktop'
+    });
+    setPatrolName('');
+    setPatrolPrompt('');
+    onNotify(`🛰️ 已保存定时巡检任务「${patrolName.trim()}」`);
+    void refreshAll();
+  };
 
   const runDoctorCheck = useCallback(async () => {
     setDoctorLoading(true);
@@ -262,6 +334,28 @@ export function EngineeringGovernancePanel({
             }}
           >
             🩺 Doctor
+          </button>
+          <button
+            type="button"
+            className={subTab === 'audit' ? 'btn btn-primary' : 'btn btn-ghost'}
+            style={{ fontSize: 11.5, padding: '3px 9px' }}
+            onClick={() => {
+              setSubTab('audit');
+              void refreshAll();
+            }}
+          >
+            📋 审计与巡检 ({auditEntries.length}/{patrolJobs.length})
+          </button>
+          <button
+            type="button"
+            className={subTab === 'bg_agents' ? 'btn btn-primary' : 'btn btn-ghost'}
+            style={{ fontSize: 11.5, padding: '3px 9px' }}
+            onClick={() => {
+              setSubTab('bg_agents');
+              void refreshAll();
+            }}
+          >
+            🐝 后台代理 ({bgTasks.length})
           </button>
           <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5, padding: '3px 8px' }} onClick={() => void refreshAll()}>
             🔄
@@ -756,6 +850,197 @@ export function EngineeringGovernancePanel({
                 ))}
               </div>
             </>
+          )}
+        </div>
+      )}
+
+      {subTab === 'audit' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12 }}>
+              📋 <strong>脱敏审计账本</strong>
+              {auditSummary && (
+                <span style={{ marginLeft: 8, opacity: 0.85 }}>
+                  总计 {auditSummary.total} · ✅ {auditSummary.ok} · 🚫 {auditSummary.blocked} · ❌ {auditSummary.error}
+                </span>
+              )}
+            </span>
+            <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5, padding: '3px 9px' }} onClick={() => void refreshAll()}>
+              🔄 刷新
+            </button>
+          </div>
+          {auditEntries.length === 0 ? (
+            <div style={{ fontSize: 12, opacity: 0.7 }}>暂无审计记录。执行工具、补丁、巡检或后台子代理后会自动记录（自动脱敏密钥）。</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 200, overflowY: 'auto' }}>
+              {auditEntries.slice(0, 25).map((entry) => (
+                <div
+                  key={entry.id}
+                  style={{
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
+                    fontSize: 11.5,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: 8
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <strong>
+                      {entry.status === 'ok' ? '✅' : entry.status === 'blocked' ? '🚫' : '❌'} [{entry.category}] {entry.toolName}
+                    </strong>
+                    <span style={{ marginLeft: 6, opacity: 0.85 }}>{entry.summary}</span>
+                  </div>
+                  <span style={{ opacity: 0.65, whiteSpace: 'nowrap' }}>
+                    {entry.durationMs != null ? `${entry.durationMs}ms` : ''}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ borderTop: '1px solid var(--border-subtle, rgba(128,128,128,0.18))', paddingTop: 10 }}>
+            <strong style={{ fontSize: 12.5 }}>🛰️ 定时自主巡检任务（Scheduled Patrol）</strong>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginTop: 8 }}>
+              <input
+                className="input"
+                style={{ fontSize: 12 }}
+                placeholder="巡检名称（如 每日仓库健康巡检）"
+                value={patrolName}
+                onChange={(e) => setPatrolName(e.target.value)}
+              />
+              <input
+                className="input"
+                style={{ fontSize: 12 }}
+                placeholder="时间/Cron（如 每天 09:00 或 0 9 * * *）"
+                value={patrolSchedule}
+                onChange={(e) => setPatrolSchedule(e.target.value)}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+              <input
+                className="input"
+                style={{ flex: 1, fontSize: 12 }}
+                placeholder="巡检指令（如 检查 git status、运行单测并生成简报）"
+                value={patrolPrompt}
+                onChange={(e) => setPatrolPrompt(e.target.value)}
+              />
+              <button type="button" className="btn btn-primary" style={{ fontSize: 11.5, padding: '4px 12px' }} onClick={() => void addPatrolJob()}>
+                + 新增巡检
+              </button>
+            </div>
+            {patrolJobs.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+                {patrolJobs.map((job) => (
+                  <div
+                    key={job.id}
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: 8,
+                      background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                      fontSize: 12
+                    }}
+                  >
+                    <div>
+                      <strong>{job.enabled ? '🟢' : '⚪'} {job.name}</strong>
+                      <span style={{ marginLeft: 8, opacity: 0.78 }}>{job.schedule}</span>
+                      <div style={{ fontSize: 11, opacity: 0.72, marginTop: 2 }}>{job.prompt}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{ fontSize: 11 }}
+                      onClick={async () => {
+                        await window.pilotAPI?.deletePatrolJob?.(job.id);
+                        onNotify(`🗑️ 已删除巡检任务「${job.name}」`);
+                        void refreshAll();
+                      }}
+                    >
+                      删除
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {subTab === 'bg_agents' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 11.5, opacity: 0.78 }}>
+              非阻塞异步后台子代理队列（由 background_agent 工具派发，可随时查看日志或中止）。
+            </span>
+            <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5, padding: '3px 9px' }} onClick={() => void refreshAll()}>
+              🔄 刷新列表
+            </button>
+          </div>
+          {bgTasks.length === 0 ? (
+            <div style={{ fontSize: 12, opacity: 0.7 }}>当前没有后台子代理任务。</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {bgTasks.map((task) => (
+                <div
+                  key={task.taskId}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
+                    fontSize: 12
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div>
+                      <strong>
+                        {task.status === 'running' ? '🟢' : task.status === 'completed' ? '✅' : task.status === 'stopped' ? '🛑' : '❌'}{' '}
+                        [{task.role}] {task.title}
+                      </strong>
+                      <span style={{ marginLeft: 8, opacity: 0.72, fontSize: 11 }}>
+                        {task.taskId}
+                        {task.durationMs != null ? ` · ${(task.durationMs / 1000).toFixed(1)}s` : ''}
+                      </span>
+                    </div>
+                    {task.status === 'running' && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ fontSize: 11, color: '#f87171' }}
+                        onClick={async () => {
+                          await window.pilotAPI?.stopBackgroundSubagent?.(task.taskId);
+                          onNotify(`🛑 已终止后台子代理 ${task.taskId}`);
+                          void refreshAll();
+                        }}
+                      >
+                        终止
+                      </button>
+                    )}
+                  </div>
+                  {(task.outputLog.length > 0 || task.finalResult || task.error) && (
+                    <pre
+                      style={{
+                        margin: '6px 0 0',
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        background: 'rgba(0,0,0,0.18)',
+                        fontSize: 11,
+                        maxHeight: 110,
+                        overflowY: 'auto',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word'
+                      }}
+                    >
+                      {task.finalResult || task.error || task.outputLog.slice(-6).join('\n')}
+                    </pre>
+                  )}
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}

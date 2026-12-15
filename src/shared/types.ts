@@ -213,11 +213,20 @@ export type ControlledBrowserCommand =
   | { action: 'reveal_download'; downloadId: string }
   | { action: 'back' | 'forward' | 'reload' | 'close' };
 
+export interface ChatThinkingBlock {
+  type: 'thinking' | 'redacted_thinking';
+  thinking?: string;
+  signature?: string;
+  data?: string;
+  provider?: 'anthropic' | 'openai' | 'gemini' | 'local';
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   createdAt: number;
+  thinkingBlocks?: ChatThinkingBlock[];
   attachments?: string[];
   attachmentDescription?: string;
   bundledInference?: boolean;

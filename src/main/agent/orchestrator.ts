@@ -2053,6 +2053,9 @@ ${message.attachmentDescription}` : '';
 
         session.tokenStats = accumulateUsage(session.tokenStats, streamRes.usage);
         assistantMsg.usage = accumulateUsage(assistantMsg.usage, streamRes.usage);
+        if (Array.isArray(streamRes.thinkingBlocks) && streamRes.thinkingBlocks.length > 0) {
+          assistantMsg.thinkingBlocks = [...(assistantMsg.thinkingBlocks || []), ...streamRes.thinkingBlocks];
+        }
         if (streamRes.bundled) assistantMsg.bundledInference = true;
         if (previousBundled === false && streamRes.bundled === true) recoveredModelRound = true;
         previousBundled = streamRes.bundled;
@@ -2285,6 +2288,9 @@ ${message.attachmentDescription}` : '';
         apiMessages.push({
           role: 'assistant',
           content: streamRes.content || null,
+          ...(Array.isArray(streamRes.thinkingBlocks) && streamRes.thinkingBlocks.length > 0
+            ? { thinkingBlocks: streamRes.thinkingBlocks }
+            : {}),
           tool_calls: streamRes.toolCalls.map((tc) => ({
             id: tc.id,
             type: 'function',

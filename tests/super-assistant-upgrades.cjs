@@ -6126,6 +6126,27 @@ rl.on('line', (l) => {
     assert.ok(listRes.data?.tasks?.some((t) => t.taskId === spawned.data.taskId));
     console.log('PASS 102. lsp_query and background_agent are wired into BUILTIN_TOOL_SPECS and codexToolDispatch end-to-end');
   }
+
+  // 103. Round 11 P0-1b: Workbench UI wires Extended Thinking disclosure, HunkApprovalModal, Audit/Patrol & Background Agents tabs
+  {
+    const projectRoot = path.resolve(__dirname, '..');
+    const convSrc = fs.readFileSync(path.join(projectRoot, 'src/renderer/workbench/components/ConversationTab.tsx'), 'utf-8');
+    const hunkModalSrc = fs.readFileSync(path.join(projectRoot, 'src/renderer/workbench/components/HunkApprovalModal.tsx'), 'utf-8');
+    const govSrc = fs.readFileSync(path.join(projectRoot, 'src/renderer/workbench/components/EngineeringGovernancePanel.tsx'), 'utf-8');
+    const orchSrc = fs.readFileSync(path.join(projectRoot, 'src/main/agent/orchestrator.ts'), 'utf-8');
+
+    assert.match(orchSrc, /assistantMsg\.thinkingBlocks/);
+    assert.match(convSrc, /thinking-disclosure/);
+    assert.match(convSrc, /HunkApprovalModal/);
+    assert.match(hunkModalSrc, /prepareHunkReview/);
+    assert.match(hunkModalSrc, /applyHunkDecisions/);
+    assert.match(govSrc, /queryAuditTrail/);
+    assert.match(govSrc, /listPatrolJobs/);
+    assert.match(govSrc, /savePatrolJob/);
+    assert.match(govSrc, /listBackgroundSubagents/);
+    assert.match(govSrc, /stopBackgroundSubagent/);
+    console.log('PASS 103. Workbench UI exposes Thinking disclosure, HunkApprovalModal, and Audit/Patrol/Background Agents governance tabs');
+  }
 }
 
 app.whenReady().then(async () => {

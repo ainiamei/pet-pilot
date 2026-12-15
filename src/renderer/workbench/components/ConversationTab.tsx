@@ -10,6 +10,20 @@ import { copyText } from '../../shared/copyText';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { ToolbarButton, describeToolCall } from '../useWorkbenchState';
 import { WindowedMessage } from './WindowedMessage';
+import { HunkApprovalModal } from './HunkApprovalModal';
+
+function extractPatchBlockFromMessage(msg: ChatMessage): string | null {
+  const fromTool = msg.toolCalls?.find((tc) => tc.name === 'apply_patch' && typeof tc.args?.patch === 'string');
+  if (fromTool && typeof fromTool.args?.patch === 'string' && fromTool.args.patch.trim()) {
+    return fromTool.args.patch;
+  }
+  const text = String(msg.content || '');
+  const codexMatch = /\*\*\* Begin Patch[\s\S]*?\*\*\* End Patch/.exec(text);
+  if (codexMatch) return codexMatch[0];
+  const fencedDiff = /```(?:diff|patch)\s*\n([\s\S]*?)```/i.exec(text);
+  if (fencedDiff && /(?:^|\n)@@\s/.test(fencedDiff[1])) return fencedDiff[1].trim();
+  return null;
+}
 
 function GeneratedImage({ sessionId, file }: { sessionId: string; file: string }) {
   const [src, setSrc] = useState<string>();
@@ -326,6 +340,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const followTail = useRef(true);
   const [awayFromTail, setAwayFromTail] = useState(false);
   const [stopping, setStopping] = useState('');
+  const [reviewPatchText, setReviewPatchText] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionSkills, setMentionSkills] = useState<Array<{ name: string; description: string }>>([]);
   const mentionMatch = /(?:^|\s)@([^\s]*)$/.exec(promptInput);
@@ -649,6 +664,44 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                     ))}
                   </div>
                 )}
+                {Array.isArray(msg.thinkingBlocks) && msg.thinkingBlocks.length > 0 && (
+                  <details
+                    className="thinking-disclosure"
+                    style={{
+                      marginBottom: 8,
+                      padding: '6px 10px',
+                      borderRadius: 10,
+                      background: 'var(--bg-subtle, rgba(99,102,241,0.08))',
+                      border: '1px solid var(--border-subtle, rgba(99,102,241,0.22))',
+                      fontSize: 12
+                    }}
+                  >
+                    <summary style={{ cursor: 'pointer', fontWeight: 500, userSelect: 'none' }}>
+                      💭 思考过程（{msg.thinkingBlocks.length} 段
+                      {msg.thinkingBlocks.some((b) => b.signature) ? ' · 签名已保留' : ''}）
+                    </summary>
+                    <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {msg.thinkingBlocks.map((tb, tbIdx) => (
+                        <pre
+                          key={tbIdx}
+                          style={{
+                            margin: 0,
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-word',
+                            fontSize: 11.5,
+                            lineHeight: 1.5,
+                            opacity: 0.88,
+                            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace'
+                          }}
+                        >
+                          {tb.type === 'redacted_thinking'
+                            ? '[受保护的加密推理块，已无损保留供后续轮次续接]'
+                            : tb.thinking || ''}
+                        </pre>
+                      ))}
+                    </div>
+                  </details>
+                )}
                 {msg.content && (
                   <RichMarkdownView text={msg.content} onOpenPreview={(item) => {
                     setActiveArtifact({ sessionId: currentSession.id, item });
@@ -656,6 +709,22 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                     setShowInspector(true);
                   }} />
                 )}
+                {desktopAvailable && (() => {
+                  const patchCandidate = extractPatchBlockFromMessage(msg);
+                  if (!patchCandidate) return null;
+                  return (
+                    <div className="chat-artifact-links" style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ fontSize: 11.5, padding: '4px 10px', borderRadius: 999 }}
+                        onClick={() => setReviewPatchText(patchCandidate)}
+                      >
+                        🔍 逐块审阅补丁 (Hunk Review)
+                      </button>
+                    </div>
+                  );
+                })()}
                 {desktopAvailable && Boolean(msg.morningActions?.length) && <div className="chat-artifact-links" aria-label="晨间简报操作">
                   {msg.morningActions?.map((action) => <button type="button" key={action.id} className="btn btn-ghost"
                     disabled={turnRunning} onClick={() => void handleSend(action.prompt)}>{action.label}</button>)}
@@ -1190,6 +1259,19 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           </div>
         )}
       </div>
+      <HunkApprovalModal
+        open={Boolean(reviewPatchText)}
+        patchText={reviewPatchText || ''}
+        workspaceDir={currentSession?.currentCwd || currentSession?.workspaceDir}
+        onClose={() => setReviewPatchText(null)}
+        onApplied={(res) => {
+          flashBanner(res.summary || `✅ 已应用 ${res.appliedCount} 处改动，拒绝 ${res.rejectedCount} 处`);
+          if (res.reworkFeedbackPrompt) {
+            updateDraft({ prompt: res.reworkFeedbackPrompt });
+            composerInput.current?.focus();
+          }
+        }}
+      />
     </>
   );
 }
