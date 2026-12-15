@@ -51,6 +51,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/prCiTriage.ts'),
     path.join(repoRoot, 'src/main/agent/projectScaffoldInit.ts'),
     path.join(repoRoot, 'src/main/agent/cliFormatter.ts'),
+    path.join(repoRoot, 'src/main/agent/cliTui.ts'),
     path.join(repoRoot, 'src/main/agent/htmlSessionReplay.ts'),
     path.join(repoRoot, 'src/main/agent/customAgentsLoader.ts'),
     path.join(repoRoot, 'src/main/agent/claudeCompatLoader.ts'),
@@ -86,6 +87,7 @@ function loadBundledModules() {
           "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
           "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
           "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
+          "export { CliSpinnerBar, renderInlineApprovalPrompt, parseTuiApprovalKey, fuzzyMatchWorkspaceFiles, formatStatusDashboard, formatSessionPickerList, selectSessionByIndexOrId, formatMcpStatusSummary, buildCliCompleter } from './src/main/agent/cliTui';",
           "export { renderInteractiveHtmlReplay } from './src/main/agent/htmlSessionReplay';",
           "export { discoverCustomAgents } from './src/main/agent/customAgentsLoader';",
           "export { discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
@@ -555,10 +557,25 @@ async function main() {
 
     const rewindMgr = new core.TurnRewindManager(effectiveCwd, thread.id);
 
-    process.stdout.write(`🐾 PetPilot Interactive REPL [${thread.id}] (${effectiveCwd} | model=${model} | sandbox=${sandboxMode})\n`);
-    process.stdout.write('输入任务直接对话，或使用 /diff [file] /agents /config /memory /rewind [n] [both|code|chat] /model <m> /sandbox <mode> /plan /init /export /cost /compact /verify /exit\n');
+    process.stdout.write(`🐾 PetPilot Interactive TUI [${thread.id}] (${effectiveCwd} | model=${model} | sandbox=${sandboxMode})\n`);
+    process.stdout.write('支持 Tab 补全 /命令 与 @文件，Ctrl+C 中断当前轮次不退出。常用：/status /diff /review /resume /mcp /rewind /mode /doctor /compact /verify /exit\n');
 
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: Boolean(process.stdin.isTTY) });
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      terminal: Boolean(process.stdin.isTTY),
+      completer: core.buildCliCompleter(effectiveCwd)
+    });
+    let activeAbort = null;
+    rl.on('SIGINT', () => {
+      if (activeAbort && !activeAbort.signal.aborted) {
+        activeAbort.abort();
+        process.stdout.write('\n⚡ 已中断当前生成，可直接输入纠偏指令继续…\n');
+      } else {
+        process.stdout.write(`\n已保存会话 ${thread.id}，再见。\n`);
+        rl.close();
+      }
+    });
     for await (const rawLine of rl) {
       const line = rawLine.trim();
       if (!line) continue;
@@ -567,7 +584,56 @@ async function main() {
         break;
       }
       if (line === '/help') {
-        process.stdout.write('命令：/diff [file] /agents /config /memory /rewind [n] [both|code|chat] /mode [default|acceptEdits|plan|bypassPermissions] /doctor /model <name> /sandbox <mode> /plan /init /export [md|json|jsonl] /cost /context /compact /verify /exit\n');
+        process.stdout.write('命令：/status /diff [file] /review /resume [idx|id] /mcp /agents /config /memory /rewind [n] [both|code|chat] /mode [default|acceptEdits|plan|bypassPermissions] /doctor /model <name> /sandbox <mode> /plan /init /export [md|json|jsonl] /cost /context /compact /verify /exit\n');
+        continue;
+      }
+      if (line === '/status') {
+        const gitSnap = core.getWorkspaceGitChanges(effectiveCwd, 'all');
+        const skills = core.discoverAgentSkills(effectiveCwd);
+        const agents = core.discoverCustomAgents(effectiveCwd);
+        process.stdout.write(
+          `${core.formatStatusDashboard({
+            threadId: thread.id,
+            cwd: effectiveCwd,
+            model,
+            provider,
+            sandboxMode,
+            turnCount: thread.turnCount,
+            sessionTokens,
+            sessionCached,
+            sessionCostUsd,
+            gitBranch: gitSnap.isGitRepo ? gitSnap.branch : undefined,
+            dirtyFiles: gitSnap.isGitRepo ? gitSnap.files.length : undefined,
+            skillsCount: skills.length,
+            agentsCount: agents.length
+          })}\n`
+        );
+        continue;
+      }
+      if (line === '/mcp') {
+        process.stdout.write(`${core.formatMcpStatusSummary(effectiveCwd)}\n`);
+        continue;
+      }
+      if (line === '/review') {
+        const rev = core.inspectGitDiffForReview({ workspaceDir: effectiveCwd });
+        process.stdout.write(`${rev.report}\n`);
+        continue;
+      }
+      if (line === '/resume' || line.startsWith('/resume ')) {
+        const sel = line.slice('/resume'.length).trim();
+        const allThreads = store.list();
+        if (!sel) {
+          process.stdout.write(`${core.formatSessionPickerList(allThreads)}\n`);
+          continue;
+        }
+        const picked = core.selectSessionByIndexOrId(allThreads, sel);
+        if (!picked) {
+          process.stdout.write(`❌ 未找到匹配的会话：${sel}\n`);
+          continue;
+        }
+        thread = picked;
+        sandboxMode = thread.sandboxMode || sandboxMode;
+        process.stdout.write(`🔄 已切换至会话 ${thread.id}（${thread.turnCount} turns | ${thread.cwd}）\n`);
         continue;
       }
       if (line === '/doctor') {
@@ -755,18 +821,37 @@ async function main() {
         process.stdout.write(`⚡ 已展开自定义命令 /${expandedSlash.command.name} (${expandedSlash.command.scope})\n`);
       }
       const turnStart = Date.now();
-      const res = await core.runHeadlessCodexAgent({
-        prompt: effectivePrompt,
-        cwd: effectiveCwd,
-        provider,
-        baseUrl,
-        apiKey,
-        model,
-        sandboxMode,
-        allowNetwork: !flags['no-network'] && sandboxMode !== 'read-only',
-        initialMessages: thread.messages,
-        threadId: thread.id
-      });
+      const spinner = new core.CliSpinnerBar(process.stdout);
+      activeAbort = new AbortController();
+      spinner.start(`正在推理 (${model})…`);
+      let res;
+      try {
+        res = await core.runHeadlessCodexAgent({
+          prompt: effectivePrompt,
+          cwd: effectiveCwd,
+          provider,
+          baseUrl,
+          apiKey,
+          model,
+          sandboxMode,
+          allowNetwork: !flags['no-network'] && sandboxMode !== 'read-only',
+          initialMessages: thread.messages,
+          threadId: thread.id,
+          signal: activeAbort.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'tool.call') {
+              spinner.update(`🔧 ${ev.payload.name} ${JSON.stringify(ev.payload.args || {}).slice(0, 60)}`);
+            } else if (ev.type === 'thinking') {
+              spinner.update(`💭 思考中… (${ev.payload.blocks || 1} 段)`);
+            } else if (ev.type === 'turn.round') {
+              spinner.update(`🔄 第 ${ev.payload.round || 1} 轮推理…`);
+            }
+          }
+        });
+      } finally {
+        spinner.stop();
+        activeAbort = null;
+      }
       if (res.updatedMessages) thread.messages = res.updatedMessages.slice(-80);
       thread.turnCount += 1;
       store.save(thread);

@@ -123,6 +123,7 @@ buildSync({
       "export { runPreReleaseSmokeGate, formatSmokeGateReport } from './src/main/agent/liveSmokeGate';",
       "export { sliceIncrementalMessagesForResponses, compactOpenAIResponsesChain } from './src/main/agent/openaiResponsesAdapter';",
       "export { detectSandboxDenial, runCommandWithSandboxEscalation } from './src/main/agent/sandboxEscalation';",
+      "export { CliSpinnerBar, renderInlineApprovalPrompt, parseTuiApprovalKey, fuzzyMatchWorkspaceFiles, formatStatusDashboard, formatSessionPickerList, selectSessionByIndexOrId, formatMcpStatusSummary, buildCliCompleter } from './src/main/agent/cliTui';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -435,6 +436,15 @@ const {
   compactOpenAIResponsesChain,
   detectSandboxDenial,
   runCommandWithSandboxEscalation,
+  CliSpinnerBar,
+  renderInlineApprovalPrompt,
+  parseTuiApprovalKey,
+  fuzzyMatchWorkspaceFiles,
+  formatStatusDashboard,
+  formatSessionPickerList,
+  selectSessionByIndexOrId,
+  formatMcpStatusSummary,
+  buildCliCompleter,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6571,6 +6581,68 @@ rl.on('line', (l) => {
     assert.equal(sawSteer, true, 'Mid-turn sendInput steering must be absorbed on round 2');
     mgr.stop(slow.taskId);
     console.log('PASS 108. Multi-turn autonomous subagent orchestration (spawnAutonomousAgent, sendInput, waitForAny) works end-to-end');
+  }
+
+  // 109. Round 12 P1-1: Codex-grade Interactive CLI TUI (spinner, inline diff approval card, @file fuzzy completer, /status, /resume, /mcp)
+  {
+    const tuiWs = path.join(scratch, 'r12-cli-tui');
+    fs.mkdirSync(path.join(tuiWs, 'src/utils'), { recursive: true });
+    fs.writeFileSync(path.join(tuiWs, 'src/utils/authToken.ts'), 'export const t = 1;\n', 'utf-8');
+    fs.writeFileSync(path.join(tuiWs, '.mcp.json'), JSON.stringify({ mcpServers: { github: { command: 'npx' } } }), 'utf-8');
+
+    const matches = fuzzyMatchWorkspaceFiles(tuiWs, 'auth');
+    assert.ok(matches.includes('src/utils/authToken.ts'));
+    const completer = buildCliCompleter(tuiWs);
+    const [atHits] = completer('review @auth');
+    assert.ok(atHits.includes('@src/utils/authToken.ts'));
+    const [slashHits] = completer('/st');
+    assert.ok(slashHits.includes('/status'));
+
+    assert.deepEqual(parseTuiApprovalKey('y'), { decision: 'accept' });
+    assert.deepEqual(parseTuiApprovalKey('a'), { decision: 'accept_session' });
+    assert.deepEqual(parseTuiApprovalKey('c'), { decision: 'comment' });
+    const card = renderInlineApprovalPrompt({
+      title: 'Fix auth',
+      filePath: 'src/utils/authToken.ts',
+      rawDiff: '@@ -1,1 +1,1 @@\n-old\n+new',
+      additions: 1,
+      deletions: 1,
+      useColor: false
+    });
+    assert.match(card, /\[y\] 采纳/);
+    assert.match(card, /\(\+1\/-1\)/);
+
+    const dash = formatStatusDashboard({
+      threadId: 'thr_tui_1',
+      cwd: tuiWs,
+      model: 'gpt-5-codex',
+      provider: 'openai_responses',
+      sandboxMode: 'workspace-write',
+      turnCount: 3,
+      sessionTokens: 1000,
+      sessionCached: 700,
+      sessionCostUsd: 0.0042,
+      gitBranch: 'main',
+      dirtyFiles: 2,
+      skillsCount: 4,
+      agentsCount: 2
+    });
+    assert.match(dash, /cache 70%/);
+    assert.match(dash, /\$0\.0042/);
+
+    const picked = selectSessionByIndexOrId([{ id: 'thr_a' }, { id: 'thr_b' }], '2');
+    assert.equal(picked?.id, 'thr_b');
+    assert.match(formatMcpStatusSummary(tuiWs), /github/);
+
+    // Verify spinner writes cleanly to TTY mock and clears on stop
+    const buf = [];
+    const sp = new CliSpinnerBar({ isTTY: true, write: (s) => buf.push(s) });
+    sp.start('Working');
+    sp.update('Running grep_search');
+    sp.stop('Done');
+    assert.ok(buf.some((s) => s.includes('Running grep_search')));
+    assert.ok(buf.some((s) => s.includes('Done')));
+    console.log('PASS 109. Codex-grade Interactive CLI TUI (spinner, inline approval card, @file completer, /status, /resume, /mcp) works end-to-end');
   }
 }
 
