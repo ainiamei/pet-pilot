@@ -321,6 +321,18 @@ const pilotAPI = {
   getBackgroundSubagentOutput: (data: { taskId: string; offset?: number; waitMs?: number }) =>
     ipcRenderer.invoke('pilot:bg-subagent-output', data),
   stopBackgroundSubagent: (taskId: string) => ipcRenderer.invoke('pilot:bg-subagent-stop', taskId),
+  prepareHunkReview: (data: { patchText: string; permissionMode?: string }) =>
+    ipcRenderer.invoke('pilot:hunk-review-prepare', data),
+  applyHunkDecisions: (data: { patchText: string; decisions: Record<string, any>; cwd?: string; dryRun?: boolean }) =>
+    ipcRenderer.invoke('pilot:hunk-review-apply', data),
+  startInteractivePty: (data: { command: string; args?: string[]; cwd?: string }) =>
+    ipcRenderer.invoke('pilot:pty-interactive-start', data),
+  writeInteractivePty: (data: { sessionId: string; input: string; appendNewline?: boolean }) =>
+    ipcRenderer.invoke('pilot:pty-interactive-write', data),
+  readInteractivePty: (data: { sessionId: string; maxLines?: number }) =>
+    ipcRenderer.invoke('pilot:pty-interactive-read', data),
+  signalInteractivePty: (data: { sessionId: string; signal?: 'SIGINT' | 'SIGTERM' }) =>
+    ipcRenderer.invoke('pilot:pty-interactive-signal', data),
   mcpReadResource: (data: { uri?: string; server?: string }): Promise<string> =>
     ipcRenderer.invoke('pilot:mcp-read-resource', data),
   mcpGetPrompt: (data: { name?: string; arguments?: Record<string, string>; server?: string }): Promise<string> =>

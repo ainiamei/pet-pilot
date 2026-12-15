@@ -115,6 +115,8 @@ buildSync({
       "export { LspStdioClient, LspBridgeManager, selectLanguageServerForFile, detectInstalledLanguageServers } from './src/main/agent/lspClientBridge';",
       "export { detectAdaptiveThinkingEffort, extractThinkingBlocksFromPayload } from './src/main/agent/adaptiveThinking';",
       "export { BackgroundSubagentManager } from './src/main/agent/backgroundSubagentManager';",
+      "export { preparePatchHunkReview, applySelectiveHunkDecisions } from './src/main/agent/hunkApprovalEngine';",
+      "export { InteractiveTerminalManager } from './src/main/drivers/interactivePtySession';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -411,6 +413,9 @@ const {
   detectAdaptiveThinkingEffort,
   extractThinkingBlocksFromPayload,
   BackgroundSubagentManager,
+  preparePatchHunkReview,
+  applySelectiveHunkDecisions,
+  InteractiveTerminalManager,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5921,6 +5926,83 @@ process.stdin.on('data', (chunk) => {
     assert.equal(bgMgr.getStatus(h2.taskId).status, 'stopped');
     assert.equal(bgMgr.listTasks().length, 2);
     console.log('PASS 99. Async background subagent manager handles non-blocking spawn, incremental output, completion callbacks, and AbortSignal stop');
+  }
+
+  // 100. Round 10 P1-4: Pre-Apply Selective Hunk Diff Approval & Persistent Interactive PTY Session
+  {
+    const hunkWs = path.join(scratch, 'hunk-pty-ws');
+    fs.mkdirSync(hunkWs, { recursive: true });
+    const targetFile = path.join(hunkWs, 'config.ts');
+    fs.writeFileSync(
+      targetFile,
+      [
+        'export const PORT = 3000;',
+        'export const HOST = "127.0.0.1";',
+        'export const A = 1;',
+        'export const B = 2;',
+        'export const TIMEOUT = 5000;',
+        'export const RETRIES = 3;',
+        ''
+      ].join('\n'),
+      'utf-8'
+    );
+
+    const multiHunkPatch = [
+      '*** Begin Patch',
+      '*** Update File: config.ts',
+      '@@ -1,2 +1,2 @@',
+      '-export const PORT = 3000;',
+      '+export const PORT = 8080;',
+      ' export const HOST = "127.0.0.1";',
+      '@@ -5,2 +5,2 @@',
+      '-export const TIMEOUT = 5000;',
+      '+export const TIMEOUT = 60000;',
+      ' export const RETRIES = 3;',
+      '*** End Patch'
+    ].join('\n');
+
+    // Permission mode gating
+    assert.equal(preparePatchHunkReview(multiHunkPatch, 'plan').action, 'blocked');
+    assert.equal(preparePatchHunkReview(multiHunkPatch, 'acceptEdits').action, 'auto_approve');
+    const reviewPlan = preparePatchHunkReview(multiHunkPatch, 'default');
+    assert.equal(reviewPlan.action, 'require_approval');
+    assert.equal(reviewPlan.hunks.length, 2);
+
+    // Accept hunk-1 (PORT=8080), comment/reject hunk-2 (TIMEOUT stays 5000)
+    const selective = applySelectiveHunkDecisions(multiHunkPatch, hunkWs, {
+      'hunk-1': { action: 'accept' },
+      'hunk-2': { action: 'comment', comment: 'Keep timeout at 15000ms max' }
+    });
+    assert.equal(selective.ok, true);
+    assert.equal(selective.appliedCount, 1);
+    assert.equal(selective.rejectedCount, 1);
+    assert.match(selective.reworkFeedbackPrompt || '', /Keep timeout at 15000ms max/);
+    const afterText = fs.readFileSync(targetFile, 'utf-8');
+    assert.match(afterText, /PORT = 8080/);
+    assert.match(afterText, /TIMEOUT = 5000/);
+
+    // Persistent Interactive PTY Session (writeStdin + waitForPattern + readScreen + sendSignal)
+    const ptyMgr = new InteractiveTerminalManager();
+    const replScript = path.join(hunkWs, 'echo-repl.cjs');
+    fs.writeFileSync(
+      replScript,
+      `const rl = require('node:readline').createInterface({ input: process.stdin });
+console.log('REPL_READY');
+rl.on('line', (l) => {
+  if (l.trim() === 'ping') console.log('REPL_PONG');
+});
+`,
+      'utf-8'
+    );
+    const snap = ptyMgr.startSession({ command: 'node', args: [replScript], cwd: hunkWs });
+    assert.equal(await ptyMgr.waitForPattern(snap.sessionId, 'REPL_READY', 3000), true);
+    assert.equal(ptyMgr.writeStdin(snap.sessionId, 'ping'), true);
+    assert.equal(await ptyMgr.waitForPattern(snap.sessionId, 'REPL_PONG', 3000), true);
+    const screen = ptyMgr.readScreen(snap.sessionId);
+    assert.match(screen.output, /REPL_PONG/);
+    assert.equal(ptyMgr.sendSignal(snap.sessionId, 'SIGTERM'), true);
+    ptyMgr.closeAll();
+    console.log('PASS 100. Pre-apply selective Hunk Diff approval and persistent interactive PTY session work end-to-end');
   }
 }
 

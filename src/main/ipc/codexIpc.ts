@@ -4,6 +4,8 @@ import * as path from 'node:path';
 import { discoverAgentSkills } from '../agent/agentSkillsLoader';
 import { exportAuditTrailMarkdown, queryAuditTrail, summarizeAuditTrail, type AuditCategory, type AuditStatus } from '../agent/auditTrailStore';
 import { sharedBackgroundSubagentManager } from '../agent/backgroundSubagentManager';
+import { applySelectiveHunkDecisions, preparePatchHunkReview, type HunkDecision } from '../agent/hunkApprovalEngine';
+import { sharedInteractiveTerminalManager } from '../drivers/interactivePtySession';
 import { discoverClaudeSlashCommands } from '../agent/claudeCompatLoader';
 import { loadLayeredCodexConfig } from '../agent/codexConfigToml';
 import { listWorkspaceMentionFiles } from '../agent/contextMentions';
@@ -458,4 +460,49 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
   ipcMain.handle('pilot:bg-subagent-stop', (_e, taskId: string) => ({
     ok: sharedBackgroundSubagentManager.stop(taskId)
   }));
+
+  ipcMain.handle(
+    'pilot:hunk-review-prepare',
+    (_e, data: { patchText: string; permissionMode?: 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions' }) => {
+      return preparePatchHunkReview(data.patchText, data.permissionMode || 'default');
+    }
+  );
+  ipcMain.handle(
+    'pilot:hunk-review-apply',
+    (_e, data: { patchText: string; decisions: Record<string, HunkDecision>; cwd?: string; dryRun?: boolean }) => {
+      return applySelectiveHunkDecisions(
+        data.patchText,
+        data.cwd || store.getSettings().workspaceDir,
+        data.decisions || {},
+        { dryRun: Boolean(data.dryRun) }
+      );
+    }
+  );
+  ipcMain.handle(
+    'pilot:pty-interactive-start',
+    (_e, data: { command: string; args?: string[]; cwd?: string }) => {
+      return sharedInteractiveTerminalManager.startSession({
+        command: data.command,
+        args: data.args,
+        cwd: data.cwd || store.getSettings().workspaceDir
+      });
+    }
+  );
+  ipcMain.handle(
+    'pilot:pty-interactive-write',
+    (_e, data: { sessionId: string; input: string; appendNewline?: boolean }) => ({
+      ok: sharedInteractiveTerminalManager.writeStdin(data.sessionId, data.input, data.appendNewline !== false)
+    })
+  );
+  ipcMain.handle(
+    'pilot:pty-interactive-read',
+    (_e, data: { sessionId: string; maxLines?: number }) =>
+      sharedInteractiveTerminalManager.readScreen(data.sessionId, { maxLines: data.maxLines })
+  );
+  ipcMain.handle(
+    'pilot:pty-interactive-signal',
+    (_e, data: { sessionId: string; signal?: 'SIGINT' | 'SIGTERM' }) => ({
+      ok: sharedInteractiveTerminalManager.sendSignal(data.sessionId, data.signal || 'SIGINT')
+    })
+  );
 }
