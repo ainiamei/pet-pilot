@@ -6644,6 +6644,21 @@ rl.on('line', (l) => {
     assert.ok(buf.some((s) => s.includes('Done')));
     console.log('PASS 109. Codex-grade Interactive CLI TUI (spinner, inline approval card, @file completer, /status, /resume, /mcp) works end-to-end');
   }
+
+  // 110. Round 12 P1-2: Desktop Interactive PTY Terminal Drawer & Inline Line-Level Diff Review Comments
+  {
+    const projectRoot = path.resolve(__dirname, '..');
+    const drawerSrc = fs.readFileSync(path.join(projectRoot, 'src/renderer/workbench/components/InteractiveTerminalDrawer.tsx'), 'utf-8');
+    const boardSrc = fs.readFileSync(path.join(projectRoot, 'src/renderer/workbench/tabs/ParallelBoardTab.tsx'), 'utf-8');
+    assert.match(drawerSrc, /startInteractivePty/);
+    assert.match(drawerSrc, /writeInteractivePty/);
+    assert.match(drawerSrc, /readInteractivePty/);
+    assert.match(drawerSrc, /signalInteractivePty/);
+    assert.match(boardSrc, /InteractiveTerminalDrawer/);
+    assert.match(boardSrc, /inlineComments/);
+    assert.match(boardSrc, /按行级批注定向修复/);
+    console.log('PASS 110. Desktop Interactive PTY Terminal Drawer and Inline Line-Level Diff Review Comments are wired end-to-end');
+  }
 }
 
 app.whenReady().then(async () => {

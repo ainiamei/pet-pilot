@@ -6,6 +6,15 @@ import type {
   WorktreeFileDiff
 } from '../../../shared/types';
 import { RichMarkdownView } from '../components/RichMarkdownView';
+import { InteractiveTerminalDrawer } from '../components/InteractiveTerminalDrawer';
+
+interface InlineLineComment {
+  key: string;
+  filePath: string;
+  line: number;
+  code: string;
+  comment: string;
+}
 
 interface ParallelBoardTabProps {
   boardState: ParallelBoardState;
@@ -56,8 +65,11 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
   const [filterStatus, setFilterStatus] = useState<'all' | 'active' | 'review' | 'done'>('all');
 
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
-  const [detailTab, setDetailTab] = useState<'diff' | 'logs' | 'summary'>('diff');
+  const [detailTab, setDetailTab] = useState<'diff' | 'logs' | 'summary' | 'terminal'>('diff');
   const [selectedHunks, setSelectedHunks] = useState<Record<string, boolean>>({});
+  const [inlineComments, setInlineComments] = useState<Record<string, InlineLineComment>>({});
+  const [activeCommentLineKey, setActiveCommentLineKey] = useState<string | null>(null);
+  const [commentDraft, setCommentDraft] = useState('');
   const [commitMsgDrafts, setCommitMsgDrafts] = useState<Record<string, string>>({});
   const [testCmdDrafts, setTestCmdDrafts] = useState<Record<string, string>>({});
   const [busyAction, setBusyAction] = useState<string>('');
@@ -695,6 +707,13 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                   >
                     💻 终端与工具流 ({selectedTask.toolCalls.length + selectedTask.terminalLogs.length})
                   </button>
+                  <button
+                    type="button"
+                    className={`btn ${detailTab === 'terminal' ? 'btn-primary' : 'btn-ghost'}`}
+                    onClick={() => setDetailTab('terminal')}
+                  >
+                    🖥️ 交互式 PTY 终端
+                  </button>
                 </div>
               </div>
 
@@ -1063,6 +1082,10 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                                       }}
                                     >
                                       {hunk.lines.slice(0, 180).map((ln, lIdx) => {
+                                        const lineNum = ln.newLine ?? ln.oldLine ?? lIdx + 1;
+                                        const lineKey = `${fileDiff.filePath}:${hunk.id}:${lIdx}`;
+                                        const existingComment = inlineComments[lineKey];
+                                        const isEditingThisLine = activeCommentLineKey === lineKey;
                                         const rowBg =
                                           ln.type === 'add'
                                             ? 'rgba(16, 185, 129, 0.14)'
@@ -1076,47 +1099,153 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                                               ? 'var(--danger-text)'
                                               : 'var(--secondary)';
                                         return (
-                                          <div
-                                            key={lIdx}
-                                            style={{
-                                              display: 'grid',
-                                              gridTemplateColumns: '44px 44px 18px minmax(0, 1fr)',
-                                              background: rowBg,
-                                              color: rowColor,
-                                              padding: '0 8px'
-                                            }}
-                                          >
-                                            <span
+                                          <React.Fragment key={lIdx}>
+                                            <div
                                               style={{
-                                                color: 'var(--muted)',
-                                                textAlign: 'right',
-                                                paddingRight: 6,
-                                                userSelect: 'none',
-                                                fontSize: 11
+                                                display: 'grid',
+                                                gridTemplateColumns: '44px 44px 22px 18px minmax(0, 1fr)',
+                                                background: existingComment ? 'rgba(245, 158, 11, 0.14)' : rowBg,
+                                                color: rowColor,
+                                                padding: '0 8px'
                                               }}
                                             >
-                                              {ln.oldLine ?? ''}
-                                            </span>
-                                            <span
-                                              style={{
-                                                color: 'var(--muted)',
-                                                textAlign: 'right',
-                                                paddingRight: 6,
-                                                userSelect: 'none',
-                                                fontSize: 11
-                                              }}
-                                            >
-                                              {ln.newLine ?? ''}
-                                            </span>
-                                            <span style={{ userSelect: 'none' }}>
-                                              {ln.type === 'add'
-                                                ? '+'
-                                                : ln.type === 'del'
-                                                  ? '-'
-                                                  : ' '}
-                                            </span>
-                                            <span style={{ whiteSpace: 'pre' }}>{ln.content}</span>
-                                          </div>
+                                              <span
+                                                style={{
+                                                  color: 'var(--muted)',
+                                                  textAlign: 'right',
+                                                  paddingRight: 6,
+                                                  userSelect: 'none',
+                                                  fontSize: 11
+                                                }}
+                                              >
+                                                {ln.oldLine ?? ''}
+                                              </span>
+                                              <span
+                                                style={{
+                                                  color: 'var(--muted)',
+                                                  textAlign: 'right',
+                                                  paddingRight: 6,
+                                                  userSelect: 'none',
+                                                  fontSize: 11
+                                                }}
+                                              >
+                                                {ln.newLine ?? ''}
+                                              </span>
+                                              <button
+                                                type="button"
+                                                title="为该行添加行级代码评审批注"
+                                                onClick={() => {
+                                                  setActiveCommentLineKey(isEditingThisLine ? null : lineKey);
+                                                  setCommentDraft(existingComment?.comment || '');
+                                                }}
+                                                style={{
+                                                  border: 'none',
+                                                  background: 'transparent',
+                                                  color: existingComment ? '#f59e0b' : 'var(--muted)',
+                                                  cursor: 'pointer',
+                                                  fontSize: 11,
+                                                  padding: 0,
+                                                  lineHeight: 1.4
+                                                }}
+                                              >
+                                                {existingComment ? '💬' : '+'}
+                                              </button>
+                                              <span style={{ userSelect: 'none' }}>
+                                                {ln.type === 'add'
+                                                  ? '+'
+                                                  : ln.type === 'del'
+                                                    ? '-'
+                                                    : ' '}
+                                              </span>
+                                              <span style={{ whiteSpace: 'pre' }}>{ln.content}</span>
+                                            </div>
+                                            {existingComment && !isEditingThisLine && (
+                                              <div
+                                                style={{
+                                                  padding: '5px 12px',
+                                                  background: 'rgba(245, 158, 11, 0.12)',
+                                                  borderTop: '1px solid rgba(245, 158, 11, 0.3)',
+                                                  borderBottom: '1px solid rgba(245, 158, 11, 0.3)',
+                                                  display: 'flex',
+                                                  justifyContent: 'space-between',
+                                                  alignItems: 'center',
+                                                  gap: 8,
+                                                  fontSize: 11.5,
+                                                  fontFamily: 'system-ui, sans-serif'
+                                                }}
+                                              >
+                                                <span>
+                                                  💬 <strong>{fileDiff.filePath}:{lineNum}</strong> — {existingComment.comment}
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  className="btn btn-ghost"
+                                                  style={{ fontSize: 10.5, padding: '1px 6px' }}
+                                                  onClick={() => {
+                                                    setInlineComments((prev) => {
+                                                      const next = { ...prev };
+                                                      delete next[lineKey];
+                                                      return next;
+                                                    });
+                                                  }}
+                                                >
+                                                  删除
+                                                </button>
+                                              </div>
+                                            )}
+                                            {isEditingThisLine && (
+                                              <div
+                                                style={{
+                                                  padding: '6px 10px',
+                                                  background: 'rgba(99, 102, 241, 0.1)',
+                                                  display: 'flex',
+                                                  gap: 6,
+                                                  alignItems: 'center',
+                                                  fontFamily: 'system-ui, sans-serif'
+                                                }}
+                                              >
+                                                <input
+                                                  className="input"
+                                                  style={{ flex: 1, fontSize: 12 }}
+                                                  placeholder={`对 ${fileDiff.filePath}:${lineNum} 添加行级评审意见…`}
+                                                  value={commentDraft}
+                                                  onChange={(e) => setCommentDraft(e.target.value)}
+                                                />
+                                                <button
+                                                  type="button"
+                                                  className="btn btn-primary"
+                                                  style={{ fontSize: 11, padding: '3px 9px' }}
+                                                  onClick={() => {
+                                                    const txt = commentDraft.trim();
+                                                    if (txt) {
+                                                      setInlineComments((prev) => ({
+                                                        ...prev,
+                                                        [lineKey]: {
+                                                          key: lineKey,
+                                                          filePath: fileDiff.filePath,
+                                                          line: lineNum,
+                                                          code: ln.content,
+                                                          comment: txt
+                                                        }
+                                                      }));
+                                                    }
+                                                    setActiveCommentLineKey(null);
+                                                    setCommentDraft('');
+                                                  }}
+                                                >
+                                                  保存批注
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  className="btn btn-ghost"
+                                                  style={{ fontSize: 11, padding: '3px 8px' }}
+                                                  onClick={() => setActiveCommentLineKey(null)}
+                                                >
+                                                  取消
+                                                </button>
+                                              </div>
+                                            )}
+                                          </React.Fragment>
                                         );
                                       })}
                                       {hunk.lines.length > 180 && (
@@ -1138,8 +1267,75 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                           );
                         })}
                       </div>
+                      {Object.keys(inlineComments).length > 0 && (
+                        <div
+                          style={{
+                            marginTop: 12,
+                            padding: '10px 12px',
+                            borderRadius: 10,
+                            background: 'rgba(245, 158, 11, 0.12)',
+                            border: '1px solid rgba(245, 158, 11, 0.35)',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 10,
+                            flexWrap: 'wrap'
+                          }}
+                        >
+                          <span style={{ fontSize: 12 }}>
+                            💬 已标注 <strong>{Object.keys(inlineComments).length}</strong> 条行级评审批注
+                          </span>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              style={{ fontSize: 11.5 }}
+                              onClick={() => {
+                                const list = Object.values(inlineComments);
+                                const fixPrompt = [
+                                  `请严格按以下 ${list.length} 条行级代码评审意见定向修改当前工作区代码并运行测试验证：`,
+                                  ...list.map(
+                                    (c, idx) => `${idx + 1}. ${c.filePath}:${c.line}（原代码：\`${c.code.trim()}\`）→ ${c.comment}`
+                                  )
+                                ].join('\n');
+                                setSlots([
+                                  {
+                                    title: `按 ${list.length} 条行级批注定向修复`,
+                                    role: '代码评审修复专员',
+                                    prompt: fixPrompt,
+                                    useWorktree: true,
+                                    autoTestHeal: true,
+                                    testCommand: ''
+                                  }
+                                ]);
+                                setInlineComments({});
+                                flashBanner('🤖 已将全部行级批注打包至上方派发槽，点击「派发并行任务」即可自动定向修复！');
+                              }}
+                            >
+                              🤖 按行级批注定向修复
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ fontSize: 11.5 }}
+                              onClick={() => setInlineComments({})}
+                            >
+                              清空批注
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </>
                   )}
+                </div>
+              )}
+
+              {detailTab === 'terminal' && (
+                <div style={{ marginTop: 12 }}>
+                  <InteractiveTerminalDrawer
+                    cwd={selectedTask.worktreePath || workspaceDir}
+                    title={`Worktree 交互终端 (${selectedTask.title})`}
+                  />
                 </div>
               )}
 
