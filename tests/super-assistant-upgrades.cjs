@@ -103,6 +103,7 @@ buildSync({
       "export { computeProjectMemorySlug, getProjectMemoryDir, saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex, buildProjectAutoMemoryPromptBlock } from './src/main/agent/projectAutoMemory';",
       "export { TurnRewindManager, normalizeRewindMode, formatRewindChecklist } from './src/main/agent/turnRewindEngine';",
       "export { runPetPilotDoctor, formatDoctorReport } from './src/main/agent/doctorDiagnostics';",
+      "export { formatHumanBytes, buildSha256SumsText, buildLatestMacYml, buildReleaseDownloadHtml } from './src/main/system/releaseManifest';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -359,6 +360,10 @@ const {
   formatRewindChecklist,
   runPetPilotDoctor,
   formatDoctorReport,
+  formatHumanBytes,
+  buildSha256SumsText,
+  buildLatestMacYml,
+  buildReleaseDownloadHtml,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5234,6 +5239,58 @@ if (mode === 'session') {
     assert.match(replModeOut, /AcceptEdits/);
     assert.match(replModeOut, /PetPilot Doctor/);
     console.log('PASS 90. Claude Code 4-tier permission modes and `petpilot doctor` CLI/REPL diagnostics work end-to-end');
+  }
+
+  // 91. Round 9 P0-1: Dual-Edition Release Manifest (Lite + Offline DMG, latest-mac.yml, SHA256SUMS, Gatekeeper guide HTML)
+  {
+    const sampleArtifacts = [
+      {
+        kind: 'lite',
+        filename: 'PetPilot-mac-arm64-1.0.3-Lite.dmg',
+        sizeBytes: 155 * 1024 * 1024,
+        sha256: 'a'.repeat(64),
+        label: '轻量极速版',
+        subtitle: '秒级下载',
+        recommended: true
+      },
+      {
+        kind: 'offline',
+        filename: 'PetPilot-mac-arm64-1.0.3-Qwen3.5-4B.dmg',
+        sizeBytes: 4032621665,
+        sha256: 'b'.repeat(64),
+        label: '全离线完整版',
+        subtitle: '内置 4B 模型',
+        recommended: false
+      }
+    ];
+    assert.equal(formatHumanBytes(155 * 1024 * 1024), '155.0 MB');
+    assert.equal(formatHumanBytes(4032621665), '3.76 GiB');
+
+    const sums = buildSha256SumsText(sampleArtifacts);
+    assert.match(sums, /a{64}  PetPilot-mac-arm64-1\.0\.3-Lite\.dmg/);
+    assert.match(sums, /b{64}  PetPilot-mac-arm64-1\.0\.3-Qwen3\.5-4B\.dmg/);
+
+    const yml = buildLatestMacYml({
+      version: '1.0.3',
+      baseUrl: 'http://106.14.137.99/downloads/petpilot',
+      releaseDateIso: '2026-12-15T01:00:00.000Z',
+      artifacts: sampleArtifacts
+    });
+    assert.match(yml, /^version: 1\.0\.3/m);
+    assert.match(yml, /^path: PetPilot-mac-arm64-1\.0\.3-Lite\.dmg/m);
+    assert.match(yml, /size: 4032621665/);
+
+    const html = buildReleaseDownloadHtml({
+      version: '1.0.3',
+      baseUrl: 'http://106.14.137.99/downloads/petpilot',
+      artifacts: sampleArtifacts
+    });
+    assert.match(html, /PetPilot-mac-arm64-1\.0\.3-Lite\.dmg/);
+    assert.match(html, /PetPilot-mac-arm64-1\.0\.3-Qwen3\.5-4B\.dmg/);
+    assert.match(html, /xattr -cr \/Applications\/PetPilot\.app/);
+    assert.match(html, /latest-mac\.yml/);
+    assert.match(html, /SHA256SUMS\.txt/);
+    console.log('PASS 91. Dual-edition release manifest generator produces SHA256SUMS, latest-mac.yml, and Gatekeeper-guided HTML cleanly');
   }
 }
 
