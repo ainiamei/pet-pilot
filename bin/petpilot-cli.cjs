@@ -51,6 +51,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/prCiTriage.ts'),
     path.join(repoRoot, 'src/main/agent/projectScaffoldInit.ts'),
     path.join(repoRoot, 'src/main/agent/cliFormatter.ts'),
+    path.join(repoRoot, 'src/main/agent/htmlSessionReplay.ts'),
     path.join(repoRoot, 'src/main/agent/customAgentsLoader.ts'),
     path.join(repoRoot, 'src/main/agent/claudeCompatLoader.ts'),
     path.join(repoRoot, 'src/main/agent/projectAutoMemory.ts'),
@@ -85,6 +86,7 @@ function loadBundledModules() {
           "export { parseCiFailureLog, collectPrFailureContext, runPrFixWorkflow } from './src/main/agent/prCiTriage';",
           "export { scaffoldCodexProject } from './src/main/agent/projectScaffoldInit';",
           "export { colorizeUnifiedDiff, formatTurnFooterBar } from './src/main/agent/cliFormatter';",
+          "export { renderInteractiveHtmlReplay } from './src/main/agent/htmlSessionReplay';",
           "export { discoverCustomAgents } from './src/main/agent/customAgentsLoader';",
           "export { discoverClaudeSlashCommands, expandClaudeSlashCommand } from './src/main/agent/claudeCompatLoader';",
           "export { saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex } from './src/main/agent/projectAutoMemory';",
@@ -299,12 +301,12 @@ async function main() {
       process.exitCode = 1;
       return;
     }
-    const fmt = ['md', 'json', 'jsonl'].includes(String(flags.format || ''))
+    const fmt = ['md', 'json', 'jsonl', 'html'].includes(String(flags.format || ''))
       ? String(flags.format)
       : asJson
         ? 'json'
         : 'md';
-    const content = core.exportCliThreadTranscript(thread, fmt);
+    const content = fmt === 'html' ? core.renderInteractiveHtmlReplay(thread) : core.exportCliThreadTranscript(thread, fmt);
     if (typeof flags['output-last-message'] === 'string') {
       const outPath = path.resolve(cwd, flags['output-last-message']);
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
@@ -650,9 +652,9 @@ async function main() {
       }
       if (line === '/export' || line.startsWith('/export ')) {
         const parts = line.split(/\s+/).slice(1);
-        const fmt = ['md', 'json', 'jsonl'].includes(parts[0]) ? parts[0] : 'md';
-        const outFile = parts[1] || (parts[0] && !['md', 'json', 'jsonl'].includes(parts[0]) ? parts[0] : '');
-        const txt = core.exportCliThreadTranscript(thread, fmt);
+        const fmt = ['md', 'json', 'jsonl', 'html'].includes(parts[0]) ? parts[0] : 'md';
+        const outFile = parts[1] || (parts[0] && !['md', 'json', 'jsonl', 'html'].includes(parts[0]) ? parts[0] : '');
+        const txt = fmt === 'html' ? core.renderInteractiveHtmlReplay(thread) : core.exportCliThreadTranscript(thread, fmt);
         if (outFile) {
           const dest = path.resolve(effectiveCwd, outFile);
           fs.mkdirSync(path.dirname(dest), { recursive: true });

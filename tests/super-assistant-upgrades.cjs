@@ -117,6 +117,7 @@ buildSync({
       "export { BackgroundSubagentManager } from './src/main/agent/backgroundSubagentManager';",
       "export { preparePatchHunkReview, applySelectiveHunkDecisions } from './src/main/agent/hunkApprovalEngine';",
       "export { InteractiveTerminalManager } from './src/main/drivers/interactivePtySession';",
+      "export { query as sdkQuery, runQuery as sdkRunQuery, renderInteractiveHtmlReplay } from './src/sdk/index';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -416,6 +417,9 @@ const {
   preparePatchHunkReview,
   applySelectiveHunkDecisions,
   InteractiveTerminalManager,
+  sdkQuery,
+  sdkRunQuery,
+  renderInteractiveHtmlReplay,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6003,6 +6007,72 @@ rl.on('line', (l) => {
     assert.equal(ptyMgr.sendSignal(snap.sessionId, 'SIGTERM'), true);
     ptyMgr.closeAll();
     console.log('PASS 100. Pre-apply selective Hunk Diff approval and persistent interactive PTY session work end-to-end');
+  }
+
+  // 101. Round 10 P2-5: Programmable TypeScript Agent SDK (`query()` AsyncGenerator) & Single-File HTML Session Replay
+  {
+    const sdkWs = path.join(scratch, 'sdk-replay-ws');
+    fs.mkdirSync(sdkWs, { recursive: true });
+    fs.writeFileSync(path.join(sdkWs, 'README.md'), '# SDK Demo\n', 'utf-8');
+
+    const mockFetch = async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'SDK_PLAN_OK' } }],
+          usage: { prompt_tokens: 120, completion_tokens: 15, total_tokens: 135 }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    const streamedEvents = [];
+    const gen = sdkQuery({
+      prompt: 'Summarize repo in plan mode',
+      cwd: sdkWs,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      permissionMode: 'plan',
+      fetchImpl: mockFetch
+    });
+    let finalSdkRes;
+    while (true) {
+      const step = await gen.next();
+      if (step.done) {
+        finalSdkRes = step.value;
+        break;
+      }
+      streamedEvents.push(step.value);
+    }
+    assert.equal(finalSdkRes.ok, true);
+    assert.equal(finalSdkRes.sandboxMode, 'read-only');
+    assert.equal(finalSdkRes.finalOutput, 'SDK_PLAN_OK');
+    assert.ok(streamedEvents.some((e) => e.type === 'session.started'));
+    assert.ok(streamedEvents.some((e) => e.type === 'turn.completed'));
+
+    // Single-file offline HTML replay report (XSS-safe + thinking + diff + cost attribution)
+    const html = renderInteractiveHtmlReplay({
+      id: 'thr_demo_101',
+      title: 'Auth Fix <script>alert(1)</script>',
+      cwd: sdkWs,
+      model: 'claude-sonnet-4-5',
+      usage: { promptTokens: 2000, completionTokens: 400, totalTokens: 2400, cachedTokens: 1200, costUsd: 0.0123, cacheSavedUsd: 0.0045 },
+      events: streamedEvents,
+      messages: [
+        { role: 'user', content: 'Fix auth bug' },
+        {
+          role: 'assistant',
+          content: '@@ -1,1 +1,1 @@\n-old\n+new',
+          thinkingBlocks: [{ type: 'thinking', thinking: 'Inspecting token expiry' }]
+        }
+      ]
+    });
+    assert.match(html, /<!doctype html>/i);
+    assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
+    assert.match(html, /Extended Thinking/);
+    assert.match(html, /diff-add/);
+    assert.match(html, /60%/);
+    assert.match(html, /0\.0123/);
+    console.log('PASS 101. Programmable TypeScript Agent SDK (query AsyncGenerator) and offline HTML session replay work end-to-end');
   }
 }
 
