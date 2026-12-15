@@ -111,6 +111,7 @@ buildSync({
       "export { appendAuditEntry, queryAuditTrail, summarizeAuditTrail, exportAuditTrailMarkdown, classifyAuditCategory } from './src/main/agent/auditTrailStore';",
       "export { compilePatrolSchedule, matchesCronExpression, computeNextCronRun, ScheduledPatrolStore, runPatrolJob } from './src/main/agent/scheduledPatrolEngine';",
       "export { collectSyncSnapshot, encryptSyncEnvelope, decryptSyncEnvelope, mergeSyncSnapshots, applySyncSnapshot, pushEncryptedSyncToTarget, pullEncryptedSyncFromTarget } from './src/main/store/encryptedCloudSync';",
+      "export { PETPILOT_LICENSE_PUBLIC_KEY_PEM, getLocalMachineFingerprint, signOfflineActivationCode, verifyOfflineActivationCode, OfflineLicenseStore } from './src/main/security/offlineLicense';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -394,6 +395,11 @@ const {
   applySyncSnapshot,
   pushEncryptedSyncToTarget,
   pullEncryptedSyncFromTarget,
+  PETPILOT_LICENSE_PUBLIC_KEY_PEM,
+  getLocalMachineFingerprint,
+  signOfflineActivationCode,
+  verifyOfflineActivationCode,
+  OfflineLicenseStore,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -5558,6 +5564,86 @@ if (mode === 'session') {
     assert.equal(pullOut.ok, true);
     assert.ok(listProjectMemoryNotes(sharedRepo, { userHome: homeC }).length >= 2);
     console.log('PASS 95. E2E AES-256-GCM encrypted cloud sync prevents plaintext leakage, rejects bad passphrases, and 3-way merges via CLI');
+  }
+
+  // 96. Ed25519 Offline First-Use Activation System (Sign/Verify, Tamper Detection, Expiry, Machine Binding, Persistence)
+  {
+    const crypto = require('node:crypto');
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519', {
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+    });
+
+    const licDir = path.join(scratch, 'offline-license-store');
+    const store = new OfflineLicenseStore(licDir, { publicKeyPem: publicKey, machineId: 'AAAA-BBBB-CCCC-DDDD' });
+
+    // 1. Unactivated on first use
+    assert.equal(store.isActivated(), false);
+    assert.equal(store.getStatus().machineId, 'AAAA-BBBB-CCCC-DDDD');
+
+    // 2. Valid perpetual code activates cleanly and persists across reload
+    const validCode = signOfflineActivationCode(
+      { v: 1, id: 'PP-TEST-001', tier: 'pro', holder: 'Tester', issuedAt: new Date().toISOString() },
+      privateKey
+    );
+    const actRes = store.activate(validCode);
+    assert.equal(actRes.ok, true);
+    assert.equal(actRes.status.activated, true);
+    assert.equal(actRes.status.license.id, 'PP-TEST-001');
+
+    const reloaded = new OfflineLicenseStore(licDir, { publicKeyPem: publicKey, machineId: 'AAAA-BBBB-CCCC-DDDD' });
+    assert.equal(reloaded.isActivated(), true);
+
+    // 3. Tampered signature or payload must fail verification
+    const tampered = `${validCode.slice(0, -4)}XXXX`;
+    assert.equal(verifyOfflineActivationCode(tampered, { publicKeyPem: publicKey }).valid, false);
+
+    // 4. Tampering persisted offline-license.json on disk must invalidate activation
+    fs.writeFileSync(
+      path.join(licDir, 'offline-license.json'),
+      JSON.stringify({ version: 1, code: tampered, activatedAt: new Date().toISOString() }),
+      'utf-8'
+    );
+    assert.equal(reloaded.isActivated(), false);
+
+    // 5. Expired code must be rejected
+    const expiredCode = signOfflineActivationCode(
+      { v: 1, id: 'PP-EXP-001', tier: 'personal', issuedAt: '2025-01-01T00:00:00Z', expiresAt: '2025-02-01T00:00:00Z' },
+      privateKey
+    );
+    const expRes = verifyOfflineActivationCode(expiredCode, { publicKeyPem: publicKey, now: new Date('2026-12-15T00:00:00Z') });
+    assert.equal(expRes.valid, false);
+    assert.match(expRes.error || '', /过期/);
+
+    // 6. Machine-bound code matches only intended device
+    const boundCode = signOfflineActivationCode(
+      { v: 1, id: 'PP-DEV-001', tier: 'team', issuedAt: new Date().toISOString(), machineId: 'AAAA-BBBB-CCCC-DDDD' },
+      privateKey
+    );
+    assert.equal(verifyOfflineActivationCode(boundCode, { publicKeyPem: publicKey, machineId: 'AAAA-BBBB-CCCC-DDDD' }).valid, true);
+    const wrongDev = verifyOfflineActivationCode(boundCode, { publicKeyPem: publicKey, machineId: '1111-2222-3333-4444' });
+    assert.equal(wrongDev.valid, false);
+    assert.match(wrongDev.error || '', /设备/);
+
+    // 7. Activate & deactivate cycle
+    assert.equal(store.activate(boundCode).ok, true);
+    assert.equal(store.isActivated(), true);
+    store.deactivate();
+    assert.equal(store.isActivated(), false);
+
+    // 8. Real issuer CLI mints code verifiable against embedded app public key
+    const { execFileSync } = require('node:child_process');
+    const issuerOut = JSON.parse(
+      execFileSync(process.execPath, [path.join(root, 'build', 'generate-license.cjs'), '--holder', 'CI-Smoke', '--json'], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        encoding: 'utf-8'
+      })
+    );
+    assert.equal(issuerOut.length, 1);
+    const liveVerify = verifyOfflineActivationCode(issuerOut[0].code, { publicKeyPem: PETPILOT_LICENSE_PUBLIC_KEY_PEM });
+    assert.equal(liveVerify.valid, true);
+    assert.equal(liveVerify.payload.holder, 'CI-Smoke');
+    console.log('PASS 96. Ed25519 offline activation enforces first-use lock, blocks tampering/expiry/wrong-machine, and matches issuer CLI');
   }
 }
 

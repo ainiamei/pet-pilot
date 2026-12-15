@@ -20,6 +20,7 @@
     "pack:mac": "node build/pack-mac.cjs",
     "pack:mac:lite": "node build/pack-mac-lite.cjs",
     "publish:ecs": "node build/publish-ecs.cjs",
+    "license:gen": "node build/generate-license.cjs",
     "verify:mac": "node build/verify-mac-dmg.cjs",
     "verify:all": "tsc --noEmit && npm run build && npm run test:computer-use && npm run test:harness && npm run test:p2 && npm run test:personal && npm run test:model-upgrades",
     "pack:win": "node build/pack-win-offline.cjs",

@@ -198,6 +198,16 @@ const pilotAPI = {
   checkForUpdates: (feedUrl?: string) => ipcRenderer.invoke('pilot:check-updates', feedUrl),
   openDistFolder: () => ipcRenderer.invoke('pilot:open-dist-folder'),
 
+  // Offline License Activation
+  getLicenseStatus: () => ipcRenderer.invoke('pilot:license-status'),
+  activateLicense: (code: string) => ipcRenderer.invoke('pilot:license-activate', code),
+  deactivateLicense: () => ipcRenderer.invoke('pilot:license-deactivate'),
+  onLicenseUpdate: (cb: (status: any) => void) => {
+    const handler = (_e: any, data: any) => cb(data);
+    ipcRenderer.on('pilot:license-updated', handler);
+    return () => ipcRenderer.removeListener('pilot:license-updated', handler);
+  },
+
   todoAdd: (params: unknown) => ipcRenderer.invoke('pilot:todo-add', params),
   todoToggle: (id: string) => ipcRenderer.invoke('pilot:todo-toggle', id),
   todoDelete: (id: string) => ipcRenderer.invoke('pilot:todo-delete', id),

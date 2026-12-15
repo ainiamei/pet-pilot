@@ -30,9 +30,16 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
   const [nlAutoBusy, setNlAutoBusy] = useState(false);
   const [backupPassphrase, setBackupPassphrase] = useState('');
   const [backupBusy, setBackupBusy] = useState(false);
+  const [licenseStatus, setLicenseStatus] = useState<any>(null);
   const localTextModelPath = settings?.ai.localTextModelPath;
   const localImageModelPath = settings?.ai.localImageModelPath;
   const enableSpeculativeDecoding = settings?.ai.enableSpeculativeDecoding;
+  useEffect(() => {
+    let active = true;
+    window.pilotAPI?.getLicenseStatus?.().then((st: any) => { if (active) setLicenseStatus(st); }).catch(() => {});
+    const unsub = window.pilotAPI?.onLicenseUpdate?.((st: any) => { if (active) setLicenseStatus(st); });
+    return () => { active = false; unsub?.(); };
+  }, []);
   useEffect(() => {
     let active = true;
     window.pilotAPI?.getTelemetrySummary?.().then((s: any) => { if (active) setTelemetry(s); }).catch(() => {});
@@ -946,6 +953,52 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
       </section>
       <section className="panel-card" id="settings-app">
         <h2>应用与更新</h2>
+        {licenseStatus && (
+          <div
+            style={{
+              marginBottom: 14,
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'var(--bg-subtle, rgba(148,163,184,0.1))',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              fontSize: 12.5
+            }}
+          >
+            <div>
+              <strong>🪪 离线授权状态：</strong>
+              {licenseStatus.activated ? (
+                <span>
+                  ✅ 已激活 · <code>{licenseStatus.license?.id}</code>（{String(licenseStatus.license?.tier || 'pro').toUpperCase()}
+                  {licenseStatus.license?.holder ? ` · ${licenseStatus.license.holder}` : ''} ·{' '}
+                  {licenseStatus.license?.expiresAt ? `有效期至 ${String(licenseStatus.license.expiresAt).slice(0, 10)}` : '永久有效'}）
+                </span>
+              ) : (
+                <span>⚠️ 未激活</span>
+              )}
+              <div style={{ fontSize: 11.5, opacity: 0.72, marginTop: 2 }}>
+                设备码：<code>{licenseStatus.machineId}</code>
+              </div>
+            </div>
+            {licenseStatus.activated && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ fontSize: 11.5, padding: '4px 10px' }}
+                onClick={async () => {
+                  const res = await window.pilotAPI?.deactivateLicense?.();
+                  if (res?.status) setLicenseStatus(res.status);
+                  flashBanner('已清除本地激活状态，请重新输入离线激活码。');
+                }}
+              >
+                更换 / 重置激活码
+              </button>
+            )}
+          </div>
+        )}
         <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
           <span className="phase-badge">
             当前版本：v{updaterState.currentVersion} ({updaterState.platformArch})

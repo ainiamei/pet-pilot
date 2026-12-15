@@ -28,6 +28,7 @@ import { buildDownloadProactiveHint, findUpcomingMeetingAlerts, formatProactiveD
 import { registerBrowserIpc } from './ipc/browserIpc';
 import { registerBoardAndRealtimeIpc } from './ipc/boardAndRealtimeIpc';
 import { registerCodexIpc } from './ipc/codexIpc';
+import { OfflineLicenseStore } from './security/offlineLicense';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
 import { registerPluginsIpc } from './ipc/pluginsIpc';
 import { defaultMorningBrief, formatMorningBrief, isMorningBriefDue, morningBriefActions, PersonalAgendaConnector } from './connectors/personalAgenda';
@@ -167,6 +168,7 @@ if (!hasSingleInstanceLock) {
 }
 
 let store: AppStore;
+let licenseStore: OfflineLicenseStore;
 let osDriver: OSDriver;
 let somAnnotator: SoMAnnotator;
 let browserEngine: SemanticBrowserEngine;
@@ -1783,6 +1785,9 @@ function registerIPC(): void {
   });
   ipcMain.handle('pilot:send-prompt', (_e, params: any) => {
     try {
+      if (licenseStore && !licenseStore.isActivated()) {
+        throw new Error('首次使用请先输入离线激活码完成激活后再使用 PetPilot。');
+      }
       const prompt = typeof params?.prompt === 'string' ? params.prompt.trim() : '';
       const attachments = Array.isArray(params?.attachments) ? params.attachments.filter((value: unknown) => typeof value === 'string').slice(0, 20) : [];
       if (!prompt && !attachments.length) throw new Error('请输入任务或添加附件。');
@@ -1806,6 +1811,9 @@ function registerIPC(): void {
 
   ipcMain.handle('pilot:plan-research', async (_e, question: string) => {
     try {
+      if (licenseStore && !licenseStore.isActivated()) {
+        throw new Error('首次使用请先输入离线激活码完成激活后再使用 PetPilot。');
+      }
       if (typeof question !== 'string' || !question.trim() || question.length > 6000) throw new Error('请输入研究问题（最多 6000 字）。');
       const queries = await planDeepResearch(question, async (system, content, signal) => {
         const result = await sharedModelRouter.streamChatWithTools(store.getSettings().ai,
@@ -1961,6 +1969,20 @@ function registerIPC(): void {
   });
 
   registerCodexIpc({ store, broadcastToAll });
+
+  ipcMain.handle('pilot:license-status', () => {
+    return licenseStore.getStatus();
+  });
+  ipcMain.handle('pilot:license-activate', (_e, code: string) => {
+    const res = licenseStore.activate(code);
+    if (res.ok) broadcastToAll('pilot:license-updated', res.status);
+    return res;
+  });
+  ipcMain.handle('pilot:license-deactivate', () => {
+    const status = licenseStore.deactivate();
+    broadcastToAll('pilot:license-updated', status);
+    return { ok: true, status };
+  });
 
   ipcMain.handle('pilot:revert-snapshot', (_e, data: { sessionId: string; diffId: string }) => {
     const res = store.revertFileSnapshot(data.sessionId, data.diffId);
@@ -2467,6 +2489,7 @@ app.whenReady().then(() => {
   }
   store = new AppStore();
   const dataDir = path.join(app.getPath('userData'), 'petpilot-data');
+  licenseStore = new OfflineLicenseStore(dataDir);
   canvasStore = new CanvasStore(dataDir);
   harnessReplay = new HarnessReplayGate(path.join(dataDir, 'harness-replay.json'));
   failureLearning = new FailureLearning(path.join(dataDir, 'harness-failure-learning.json'));
