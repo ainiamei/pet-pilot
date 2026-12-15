@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { buildWorkspaceRepoMap } from '../projectContext';
+import { analyzeDiffForStructuredFindings, type StructuredReviewReport } from '../structuredCodeReview';
 import { smartHeadTailTruncate } from './toolResilience';
 
 export type VerifyCheckKind = 'typecheck' | 'build' | 'test' | 'lint';
@@ -209,6 +210,7 @@ export function inspectGitDiffForReview(opts: {
   ok: boolean;
   diff: string;
   audit: ReturnType<typeof runStaticDiffAudit>;
+  structured: StructuredReviewReport;
   report: string;
 } {
   try {
@@ -222,6 +224,7 @@ export function inspectGitDiffForReview(opts: {
           ok: false,
           diff: '',
           audit: { changedFiles: [], additions: 0, deletions: 0, findings: [] },
+          structured: analyzeDiffForStructuredFindings(''),
           report: `无效的 PR 编号：${opts.prNumber}`
         };
       }
@@ -277,40 +280,33 @@ export function inspectGitDiffForReview(opts: {
     }
 
     const audit = runStaticDiffAudit(diff);
+    const structured = analyzeDiffForStructuredFindings(diff);
     if (!diff.trim()) {
       return {
         ok: true,
         diff: '',
         audit,
+        structured,
         report: `🔍 [${scopeLabel}] 没有检测到 Git 代码改动（工作区干净）。如需审查最近一次提交，可传 baseRef: "HEAD~1" 或 mergeBase: "main"。`
       };
     }
 
-    const findingLines =
-      audit.findings.length > 0
-        ? [
-            `⚠️ 静态安全与缺陷预审命中 ${audit.findings.length} 条风险：`,
-            ...audit.findings.map(
-              (f) => `- [${f.severity}] ${f.file}:${f.line} · ${f.rule} → \`${f.snippet}\``
-            )
-          ]
-        : ['✅ 静态安全预审未发现硬编码密钥、eval/命令注入或 XSS 等高危模式。'];
-
     const report = [
       `🔍 Diff 审查范围（${scopeLabel}）：涉及 ${audit.changedFiles.length} 个文件（+${audit.additions} / -${audit.deletions} 行）`,
       `文件清单：${audit.changedFiles.join(', ')}`,
-      ...findingLines,
+      structured.markdown,
       '',
       '【完整 Diff 片段（供深度逻辑/并发/边界代码审查）】',
       smartHeadTailTruncate(diff, 8500)
     ].join('\n');
 
-    return { ok: true, diff, audit, report };
+    return { ok: true, diff, audit, structured, report };
   } catch (err: any) {
     return {
       ok: false,
       diff: '',
       audit: { changedFiles: [], additions: 0, deletions: 0, findings: [] },
+      structured: analyzeDiffForStructuredFindings(''),
       report: `读取 Git Diff 失败（请确认工作区为 Git 仓库）：${err?.message || String(err)}`
     };
   }

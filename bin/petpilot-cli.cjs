@@ -32,6 +32,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/projectContext.ts'),
     path.join(repoRoot, 'src/main/agent/tools/codexPatchEngine.ts'),
     path.join(repoRoot, 'src/main/agent/tools/codexVerifyAndReview.ts'),
+    path.join(repoRoot, 'src/main/agent/structuredCodeReview.ts'),
     path.join(repoRoot, 'src/main/agent/tools/gitOpsTool.ts'),
     path.join(repoRoot, 'src/main/agent/headlessAgentEngine.ts'),
     path.join(repoRoot, 'src/main/agent/codexAppServer.ts'),
@@ -77,6 +78,7 @@ function loadBundledModules() {
           "export { discoverProjectInstructions, buildWorkspaceRepoMap, buildCodexProjectPromptBlock } from './src/main/agent/projectContext';",
           "export { applyCodexPatch, advancedGrepSearch } from './src/main/agent/tools/codexPatchEngine';",
           "export { executeVerifyProject, inspectGitDiffForReview } from './src/main/agent/tools/codexVerifyAndReview';",
+          "export { analyzeDiffForStructuredFindings, buildGitHubPrReviewPayload, postGitHubPrInlineReview } from './src/main/agent/structuredCodeReview';",
           "export { executeGitOpsTool } from './src/main/agent/tools/gitOpsTool';",
           "export { runHeadlessCodexAgent, validateJsonAgainstSchema, detectHeadlessProvider, resolveCliModelProfile } from './src/main/agent/headlessAgentEngine';",
           "export { CodexAppServer, CliThreadStore, exportCliThreadTranscript } from './src/main/agent/codexAppServer';",
@@ -255,15 +257,27 @@ async function main() {
   }
 
   if (cmd === 'review') {
+    const postPr = typeof flags['post-pr'] === 'string' ? flags['post-pr'] : undefined;
     const res = core.inspectGitDiffForReview({
       workspaceDir: cwd,
       baseRef: typeof flags.base === 'string' ? flags.base : undefined,
       mergeBase: typeof flags['merge-base'] === 'string' ? flags['merge-base'] : undefined,
-      prNumber: typeof flags.pr === 'string' ? flags.pr : undefined,
+      prNumber: typeof flags.pr === 'string' ? flags.pr : postPr,
       stagedOnly: Boolean(flags.staged)
     });
-    printOut(asJson ? { ok: res.ok, ...res.audit } : res.report, asJson);
-    process.exitCode = res.ok && !res.audit.findings.some((f) => f.severity === 'P0') ? 0 : 1;
+    if (postPr && res.ok) {
+      const posted = core.postGitHubPrInlineReview({
+        workspaceDir: cwd,
+        prNumber: postPr,
+        report: res.structured,
+        dryRun: Boolean(flags['dry-run'])
+      });
+      printOut(asJson ? { ok: posted.ok, posted, structured: res.structured } : `${res.structured.markdown}\n\n${posted.ok ? (posted.dryRun ? '🧪 Dry-Run: 已生成 GitHub PR 行级评审载荷（未实际发送）' : `✅ 已发布行级评审至 PR #${postPr}`) : `❌ 发布失败：${posted.error}`}`, asJson);
+      process.exitCode = posted.ok ? 0 : 1;
+      return;
+    }
+    printOut(asJson ? { ok: res.ok, ...res.audit, structured: res.structured } : res.report, asJson);
+    process.exitCode = res.ok && res.structured.counts.P0 === 0 ? 0 : 1;
     return;
   }
 

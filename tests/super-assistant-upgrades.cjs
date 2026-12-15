@@ -124,6 +124,7 @@ buildSync({
       "export { sliceIncrementalMessagesForResponses, compactOpenAIResponsesChain } from './src/main/agent/openaiResponsesAdapter';",
       "export { detectSandboxDenial, runCommandWithSandboxEscalation } from './src/main/agent/sandboxEscalation';",
       "export { CliSpinnerBar, renderInlineApprovalPrompt, parseTuiApprovalKey, fuzzyMatchWorkspaceFiles, formatStatusDashboard, formatSessionPickerList, selectSessionByIndexOrId, formatMcpStatusSummary, buildCliCompleter } from './src/main/agent/cliTui';",
+      "export { analyzeDiffForStructuredFindings, buildGitHubPrReviewPayload, postGitHubPrInlineReview } from './src/main/agent/structuredCodeReview';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -445,6 +446,9 @@ const {
   selectSessionByIndexOrId,
   formatMcpStatusSummary,
   buildCliCompleter,
+  analyzeDiffForStructuredFindings,
+  buildGitHubPrReviewPayload,
+  postGitHubPrInlineReview,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6658,6 +6662,56 @@ rl.on('line', (l) => {
     assert.match(boardSrc, /inlineComments/);
     assert.match(boardSrc, /按行级批注定向修复/);
     console.log('PASS 110. Desktop Interactive PTY Terminal Drawer and Inline Line-Level Diff Review Comments are wired end-to-end');
+  }
+
+  // 111. Round 12 P1-3: Structured P0-P3 Code Review Engine & GitHub PR Inline Comment Publisher
+  {
+    const sampleDiff = [
+      'diff --git a/src/auth.ts b/src/auth.ts',
+      '--- a/src/auth.ts',
+      '+++ b/src/auth.ts',
+      '@@ -10,2 +10,5 @@',
+      ' export function connect() {',
+      '+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";',
+      '+  debugger;',
+      '+  console.log("debug token");',
+      '   return true;',
+      ' }'
+    ].join('\n');
+    const rep = analyzeDiffForStructuredFindings(sampleDiff);
+    assert.equal(rep.ok, false, 'P0 finding must mark report not ok');
+    assert.equal(rep.verdict, 'REQUEST_CHANGES');
+    assert.equal(rep.counts.P0, 1);
+    assert.equal(rep.counts.P1, 1);
+    assert.equal(rep.counts.P2, 1);
+    assert.equal(rep.findings[0].file, 'src/auth.ts');
+    assert.equal(rep.findings[0].startLine, 11);
+
+    const payload = buildGitHubPrReviewPayload(rep, 'deadbeef');
+    assert.equal(payload.event, 'REQUEST_CHANGES');
+    assert.equal(payload.commit_id, 'deadbeef');
+    assert.equal(payload.comments.length, 3);
+    assert.equal(payload.comments[0].line, 11);
+    assert.equal(payload.comments[0].side, 'RIGHT');
+
+    let capturedGhArgs = [];
+    const posted = postGitHubPrInlineReview({
+      workspaceDir: scratch,
+      prNumber: 42,
+      report: rep,
+      execImpl: (_cmd, args, input) => {
+        capturedGhArgs = args;
+        assert.match(String(input), /REQUEST_CHANGES/);
+        return '{"id": 999}';
+      }
+    });
+    assert.equal(posted.ok, true);
+    assert.ok(capturedGhArgs.includes('repos/{owner}/{repo}/pulls/42/reviews'));
+
+    const cleanRep = analyzeDiffForStructuredFindings('+++ b/src/clean.ts\n@@ -1,1 +1,2 @@\n+export const ok = 1;\n');
+    assert.equal(cleanRep.ok, true);
+    assert.equal(cleanRep.verdict, 'APPROVE');
+    console.log('PASS 111. Structured P0-P3 Code Review Engine and GitHub PR inline comment publisher work end-to-end');
   }
 }
 
