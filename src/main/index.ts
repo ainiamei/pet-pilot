@@ -1960,8 +1960,11 @@ function registerIPC(): void {
     return true;
   });
 
-  ipcMain.handle('pilot:resolve-approval', (_e, data: { id: string; approved: boolean; rememberPrefix?: boolean }) => {
-    orchestrator.resolveApproval(data.id, data.approved, { rememberPrefix: Boolean(data.rememberPrefix) });
+  ipcMain.handle('pilot:resolve-approval', (_e, data: { id: string; approved: boolean; rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }) => {
+    orchestrator.resolveApproval(data.id, data.approved, {
+      rememberPrefix: Boolean(data.rememberPrefix),
+      hunkDecisions: data.hunkDecisions
+    });
     return true;
   });
 

@@ -12,6 +12,12 @@ import { enrichUsageWithCost } from './costAndFailover';
 import { applyMicroCompactionToMessages, runPostEditAutoDiagnostics } from './editDiagnosticsAndCompaction';
 import { evaluateExecPolicy } from './execPolicy';
 import { buildGeminiGenerateRequest, extractGeminiResponsePayload } from './geminiAdapter';
+import {
+  applySelectiveHunkDecisions,
+  preparePatchHunkReview,
+  type HunkDecision,
+  type PatchHunkReviewPlan
+} from './hunkApprovalEngine';
 import { buildOpenAIResponsesRequest, extractOpenAIResponsesPayload } from './openaiResponsesAdapter';
 import { runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool, runToolBatchesInOrder } from './parallelToolBatch';
@@ -60,6 +66,10 @@ export interface HeadlessAgentOptions {
   steeringQueue?: TurnSteeringQueue;
   signal?: AbortSignal;
   onEvent?: (event: HeadlessAgentEvent) => void;
+  onApprovePatch?: (
+    patchText: string,
+    plan: PatchHunkReviewPlan
+  ) => Promise<{ approved: boolean; decisions?: Record<string, HunkDecision>; autoApproveSession?: boolean }>;
   fetchImpl?: typeof fetch;
 }
 
@@ -569,6 +579,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
   };
 
   let lastResponseId: string | undefined;
+  let sessionAutoApprovePatches = false;
   const promptCacheKey = `petpilot:${opts.threadId || path.basename(cwd)}`;
 
   try {
@@ -951,14 +962,51 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
                 toolOk = false;
                 resultText = '只读沙箱（read-only）禁止执行 apply_patch。';
               } else {
-                const p = applyCodexPatch(String(args.patch || ''), {
-                  workspaceDir: cwd,
-                  dryRun: Boolean(args.dryRun)
-                });
-                toolOk = p.ok;
-                const diagSuffix = p.ok && !args.dryRun ? runPostEditAutoDiagnostics(cwd, [...p.updated, ...p.added]) : '';
-                resultText = `${p.summary}${diagSuffix}`;
-                emit('patch.applied', { ok: p.ok, updated: p.updated, added: p.added, deleted: p.deleted });
+                const rawPatch = String(args.patch || '');
+                if (!args.dryRun && opts.onApprovePatch && !sessionAutoApprovePatches) {
+                  const reviewPlan = preparePatchHunkReview(rawPatch, 'default');
+                  if (reviewPlan.hunks.length > 0) {
+                    const userChoice = await opts.onApprovePatch(rawPatch, reviewPlan);
+                    if (userChoice.autoApproveSession) sessionAutoApprovePatches = true;
+                    if (!userChoice.approved) {
+                      toolOk = false;
+                      resultText = '❌ 用户拒绝了本次补丁写入（未修改任何文件）。';
+                      emit('patch.applied', { ok: false, cancelled: true });
+                    } else if (userChoice.decisions && Object.keys(userChoice.decisions).length > 0) {
+                      const sel = applySelectiveHunkDecisions(rawPatch, cwd, userChoice.decisions, { dryRun: false });
+                      toolOk = sel.ok;
+                      const touched = sel.patchResult ? [...sel.patchResult.updated, ...sel.patchResult.added] : [];
+                      const diagSuffix = sel.ok && touched.length > 0 ? runPostEditAutoDiagnostics(cwd, touched) : '';
+                      const fb = sel.reworkFeedbackPrompt ? `\n\n${sel.reworkFeedbackPrompt}` : '';
+                      resultText = `${sel.summary}${diagSuffix}${fb}`;
+                      emit('patch.applied', {
+                        ok: sel.ok,
+                        appliedCount: sel.appliedCount,
+                        rejectedCount: sel.rejectedCount
+                      });
+                    } else {
+                      const p = applyCodexPatch(rawPatch, { workspaceDir: cwd, dryRun: false });
+                      toolOk = p.ok;
+                      const diagSuffix = p.ok ? runPostEditAutoDiagnostics(cwd, [...p.updated, ...p.added]) : '';
+                      resultText = `${p.summary}${diagSuffix}`;
+                      emit('patch.applied', { ok: p.ok, updated: p.updated, added: p.added, deleted: p.deleted });
+                    }
+                  } else {
+                    const p = applyCodexPatch(rawPatch, { workspaceDir: cwd, dryRun: false });
+                    toolOk = p.ok;
+                    resultText = p.summary;
+                    emit('patch.applied', { ok: p.ok, updated: p.updated, added: p.added, deleted: p.deleted });
+                  }
+                } else {
+                  const p = applyCodexPatch(rawPatch, {
+                    workspaceDir: cwd,
+                    dryRun: Boolean(args.dryRun)
+                  });
+                  toolOk = p.ok;
+                  const diagSuffix = p.ok && !args.dryRun ? runPostEditAutoDiagnostics(cwd, [...p.updated, ...p.added]) : '';
+                  resultText = `${p.summary}${diagSuffix}`;
+                  emit('patch.applied', { ok: p.ok, updated: p.updated, added: p.added, deleted: p.deleted });
+                }
               }
             } else if (name === 'run_shell') {
               const command = String(args.command || '');

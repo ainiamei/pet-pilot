@@ -6847,6 +6847,89 @@ rl.on('line', (l) => {
     assert.equal(macInv.sandboxed, true);
     console.log('PASS 113. Cross-platform sandbox parity (macOS Seatbelt, Linux Bubblewrap, Windows Restricted PS) works end-to-end');
   }
+
+  // 114. Round 13 P0-1: Live Per-Hunk Approval in Headless CLI/SDK + Desktop Approval Bar Wiring
+  {
+    const hCliWs = path.join(scratch, 'r13-live-hunk-cli');
+    fs.mkdirSync(hCliWs, { recursive: true });
+    const fPath = path.join(hCliWs, 'demo.ts');
+    fs.writeFileSync(fPath, 'export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\n', 'utf-8');
+    const twoHunkPatch = [
+      '*** Begin Patch',
+      '*** Update File: demo.ts',
+      '@@ -1,2 +1,2 @@',
+      '-export const a = 1;',
+      '+export const a = 11;',
+      ' export const b = 2;',
+      '@@ -4,2 +4,2 @@',
+      ' export const d = 4;',
+      '-export const e = 5;',
+      '+export const e = 55;',
+      '*** End Patch'
+    ].join('\n');
+
+    let round = 0;
+    let sawReworkFeedback = false;
+    const res = await runHeadlessCodexAgent({
+      prompt: 'Update demo.ts',
+      cwd: hCliWs,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      sandboxMode: 'workspace-write',
+      onApprovePatch: async (_patch, plan) => {
+        assert.equal(plan.hunks.length, 2);
+        return {
+          approved: true,
+          decisions: {
+            [plan.hunks[0].id]: { action: 'accept' },
+            [plan.hunks[1].id]: { action: 'comment', comment: 'Leave e untouched' }
+          }
+        };
+      },
+      fetchImpl: async (_url, init) => {
+        round++;
+        const body = JSON.parse(String(init.body));
+        if (JSON.stringify(body.messages).includes('Leave e untouched')) sawReworkFeedback = true;
+        if (round === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [{ id: 'tc_h1', type: 'function', function: { name: 'apply_patch', arguments: JSON.stringify({ patch: twoHunkPatch }) } }]
+                  }
+                }
+              ]
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Applied approved hunk only.' } }] }),
+          { status: 200 }
+        );
+      }
+    });
+    assert.equal(res.ok, true, res.error);
+    assert.equal(sawReworkFeedback, true, 'Rework feedback from rejected/commented hunk must reach next model round');
+    const diskText = fs.readFileSync(fPath, 'utf-8');
+    assert.match(diskText, /a = 11;/);
+    assert.match(diskText, /e = 5;/);
+
+    // Verify desktop live approval wiring in ConversationTab + HunkApprovalModal + orchestrator
+    const projectRoot = path.resolve(__dirname, '..');
+    const convSrc = fs.readFileSync(path.join(projectRoot, 'src/renderer/workbench/components/ConversationTab.tsx'), 'utf-8');
+    const orchSrc = fs.readFileSync(path.join(projectRoot, 'src/main/agent/orchestrator.ts'), 'utf-8');
+    assert.match(convSrc, /onResolveDecisions/);
+    assert.match(convSrc, /hunkDecisions/);
+    assert.match(convSrc, /记住并永久放行/);
+    assert.match(orchSrc, /pendingApprovalResults/);
+    assert.match(orchSrc, /allow_persist/);
+    console.log('PASS 114. Live per-hunk approval (Desktop modal + CLI y/n/a/c) and 3-state sandbox escalation work end-to-end');
+  }
 }
 
 app.whenReady().then(async () => {

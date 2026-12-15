@@ -341,6 +341,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const [awayFromTail, setAwayFromTail] = useState(false);
   const [stopping, setStopping] = useState('');
   const [reviewPatchText, setReviewPatchText] = useState<string | null>(null);
+  const [reviewApprovalId, setReviewApprovalId] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionSkills, setMentionSkills] = useState<Array<{ name: string; description: string }>>([]);
   const mentionMatch = /(?:^|\s)@([^\s]*)$/.exec(promptInput);
@@ -870,7 +871,21 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             <div className="approval-detail">{approval.detail}</div>
           </div>
           <div className="approval-actions">
-            <button type="button" className="btn btn-primary" onClick={() => void window.pilotAPI.resolveApproval(approval.id, true)}>批准执行</button>
+            {approval.patchText && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setReviewApprovalId(approval.id);
+                  setReviewPatchText(approval.patchText || '');
+                }}
+              >
+                🔍 逐块审阅 ({approval.hunkCount || 1} 处)
+              </button>
+            )}
+            <button type="button" className={approval.patchText ? 'btn' : 'btn btn-primary'} onClick={() => void window.pilotAPI.resolveApproval(approval.id, true)}>
+              {approval.patchText ? '全部批准' : approval.sandboxEscalation ? '仅本次提权放行' : '批准执行'}
+            </button>
             {approval.rememberPrefix && (
               <button
                 type="button"
@@ -878,7 +893,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 title={`将前缀 "${approval.rememberPrefix}" 加入项目 ExecPolicy 白名单`}
                 onClick={() => void window.pilotAPI.resolveApproval(approval.id, true, { rememberPrefix: true })}
               >
-                批准并记住 ({approval.rememberPrefix})
+                {approval.sandboxEscalation ? `记住并永久放行 (${approval.rememberPrefix})` : `批准并记住 (${approval.rememberPrefix})`}
               </button>
             )}
             <button type="button" className="btn btn-danger" onClick={() => void window.pilotAPI.resolveApproval(approval.id, false)}>拦截</button>
@@ -1263,7 +1278,21 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         open={Boolean(reviewPatchText)}
         patchText={reviewPatchText || ''}
         workspaceDir={currentSession?.currentCwd || currentSession?.workspaceDir}
-        onClose={() => setReviewPatchText(null)}
+        onClose={() => {
+          setReviewPatchText(null);
+          setReviewApprovalId(null);
+        }}
+        onResolveDecisions={
+          reviewApprovalId
+            ? async (decisions) => {
+                const targetId = reviewApprovalId;
+                setReviewApprovalId(null);
+                setReviewPatchText(null);
+                await window.pilotAPI.resolveApproval(targetId, true, { hunkDecisions: decisions });
+                flashBanner('✅ 已提交逐块审批决定，代理继续执行…');
+              }
+            : undefined
+        }
         onApplied={(res) => {
           flashBanner(res.summary || `✅ 已应用 ${res.appliedCount} 处改动，拒绝 ${res.rejectedCount} 处`);
           if (res.reworkFeedbackPrompt) {

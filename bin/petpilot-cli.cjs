@@ -590,6 +590,11 @@ async function main() {
         rl.close();
       }
     });
+    const askLine = (promptText) =>
+      new Promise((resolve) => {
+        rl.question(promptText, (ans) => resolve(ans));
+      });
+    let sessionAutoApprove = sandboxMode === 'danger-full-access';
     for await (const rawLine of rl) {
       const line = rawLine.trim();
       if (!line) continue;
@@ -852,6 +857,48 @@ async function main() {
           initialMessages: thread.messages,
           threadId: thread.id,
           signal: activeAbort.signal,
+          onApprovePatch:
+            process.stdin.isTTY && !sessionAutoApprove
+              ? async (_patchText, plan) => {
+                  spinner.stop();
+                  const decisions = {};
+                  let autoAll = false;
+                  for (const h of plan.hunks) {
+                    if (autoAll) {
+                      decisions[h.id] = { action: 'accept' };
+                      continue;
+                    }
+                    process.stdout.write(
+                      `\n${core.renderInlineApprovalPrompt({
+                        title: h.header,
+                        filePath: h.filePath,
+                        rawDiff: h.rawDiff,
+                        additions: h.additions,
+                        deletions: h.deletions
+                      })}\n`
+                    );
+                    const rawKey = await askLine('选择 [y/n/a/c]: ');
+                    const parsed = core.parseTuiApprovalKey(rawKey);
+                    if (parsed.decision === 'accept_session') {
+                      autoAll = true;
+                      sessionAutoApprove = true;
+                      decisions[h.id] = { action: 'accept' };
+                    } else if (parsed.decision === 'reject') {
+                      decisions[h.id] = { action: 'reject' };
+                    } else if (parsed.decision === 'comment') {
+                      const note = await askLine('批注返工意见: ');
+                      decisions[h.id] = { action: 'comment', comment: note.trim() || '请按上下文重新调整此块' };
+                    } else {
+                      decisions[h.id] = { action: 'accept' };
+                    }
+                  }
+                  const anyAccepted = Object.values(decisions).some((d) => d.action === 'accept');
+                  const anyRejected = Object.values(decisions).some((d) => d.action !== 'accept');
+                  spinner.start('继续执行…');
+                  if (!anyAccepted && !anyRejected) return { approved: false };
+                  return { approved: true, decisions, autoApproveSession: autoAll };
+                }
+              : undefined,
           onEvent: (ev) => {
             if (ev.type === 'tool.call') {
               spinner.update(`🔧 ${ev.payload.name} ${JSON.stringify(ev.payload.args || {}).slice(0, 60)}`);

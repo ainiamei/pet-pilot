@@ -73,6 +73,8 @@ export interface ApprovalRequest {
   createdAt: number;
   rememberPrefix?: string;
   sandboxEscalation?: boolean;
+  patchText?: string;
+  hunkCount?: number;
 }
 
 export interface ScreenActionRecord {

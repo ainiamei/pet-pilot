@@ -33,6 +33,7 @@ export interface HunkApprovalModalProps {
   workspaceDir?: string;
   permissionMode?: string;
   onClose: () => void;
+  onResolveDecisions?: (decisions: Record<string, HunkDecision>) => void | Promise<void>;
   onApplied?: (result: {
     ok: boolean;
     appliedCount: number;
@@ -54,6 +55,7 @@ export function HunkApprovalModal({
   workspaceDir,
   permissionMode = 'default',
   onClose,
+  onResolveDecisions,
   onApplied
 }: HunkApprovalModalProps) {
   const [plan, setPlan] = useState<PatchHunkReviewPlanView | null>(null);
@@ -116,6 +118,18 @@ export function HunkApprovalModal({
 
   const handleApply = async (dryRun = false) => {
     if (!plan) return;
+    if (!dryRun && onResolveDecisions) {
+      setApplying(true);
+      try {
+        await onResolveDecisions(decisions);
+        onClose();
+      } catch (err: any) {
+        setError(err?.message || String(err));
+      } finally {
+        setApplying(false);
+      }
+      return;
+    }
     setApplying(true);
     setError('');
     try {

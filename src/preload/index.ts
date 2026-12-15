@@ -266,8 +266,8 @@ const pilotAPI = {
   stopAgentRun: (sessionId?: string): Promise<boolean> => ipcRenderer.invoke('pilot:stop-run', sessionId),
   steerAgentRun: (sessionId: string, instruction: string): Promise<{ ok: boolean; queued: number; active: boolean }> =>
     ipcRenderer.invoke('pilot:steer-run', { sessionId, instruction }),
-  resolveApproval: (id: string, approved: boolean, opts?: { rememberPrefix?: boolean }) =>
-    ipcRenderer.invoke('pilot:resolve-approval', { id, approved, rememberPrefix: opts?.rememberPrefix }),
+  resolveApproval: (id: string, approved: boolean, opts?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }) =>
+    ipcRenderer.invoke('pilot:resolve-approval', { id, approved, rememberPrefix: opts?.rememberPrefix, hunkDecisions: opts?.hunkDecisions }),
   listExecPolicyRules: () => ipcRenderer.invoke('pilot:execpolicy-list'),
   saveExecPolicyRule: (rule: { prefix: string; effect: 'allow' | 'prompt' | 'deny'; reason?: string; scope?: 'project' | 'user' }) =>
     ipcRenderer.invoke('pilot:execpolicy-save', rule),

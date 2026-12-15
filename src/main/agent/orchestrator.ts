@@ -277,6 +277,7 @@ export class AgentOrchestrator {
   private steeringQueue = new TurnSteeringQueue();
   private pendingApprovals = new Map<string, (approved: boolean) => void>();
   private pendingApprovalMeta = new Map<string, { workspaceDir: string; rememberPrefix?: string }>();
+  private pendingApprovalResults = new Map<string, { rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }>();
   private shakeTimer: NodeJS.Timeout | null = null;
   private isExecutingPhysicalMouse = false;
   private takeoverTimers = new Map<string, NodeJS.Timeout>();
@@ -380,10 +381,20 @@ export class AgentOrchestrator {
     return true;
   }
 
-  resolveApproval(approvalId: string, approved: boolean, opts?: { rememberPrefix?: boolean }): void {
+  resolveApproval(
+    approvalId: string,
+    approved: boolean,
+    opts?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }
+  ): void {
     const fn = this.pendingApprovals.get(approvalId);
     const meta = this.pendingApprovalMeta.get(approvalId);
     this.pendingApprovalMeta.delete(approvalId);
+    if (opts?.rememberPrefix || opts?.hunkDecisions) {
+      this.pendingApprovalResults.set(approvalId, {
+        rememberPrefix: opts.rememberPrefix,
+        hunkDecisions: opts.hunkDecisions
+      });
+    }
     if (approved && opts?.rememberPrefix && meta?.rememberPrefix && meta.workspaceDir) {
       try {
         saveExecPolicyRule(meta.workspaceDir, {
@@ -2654,22 +2665,38 @@ ${message.attachmentDescription}` : '';
                 authorizePatchHunks:
                   settings.ai.requireApprovalForSensitive && resolveEffectiveApprovalPolicy(settings.ai) !== 'never'
                     ? async (plan, patchText) => {
-                        const denied = await this.authorize(
-                          'apply_patch',
-                          {
-                            summary: `拟应用 ${plan.hunks.length} 处代码补丁 (+${plan.totalAdditions}/-${plan.totalDeletions})`,
-                            hunks: plan.hunks.map((h) => `${h.filePath} (+${h.additions}/-${h.deletions})`),
-                            patchPreview: patchText.slice(0, 1200)
-                          },
-                          session!,
-                          true,
-                          abortController.signal,
-                          (waiting) => {
-                            callEntry.status = waiting ? 'awaiting_approval' : 'running';
-                            if (waiting) assistantMsg.assistedExecution = true;
-                          }
-                        );
-                        if (denied) return null;
+                        const approval: ApprovalRequest = {
+                          id: randomUUID(),
+                          sessionId: session!.id,
+                          toolName: 'apply_patch',
+                          title: `落盘前逐块代码补丁审批（${plan.hunks.length} 处改动，+${plan.totalAdditions}/-${plan.totalDeletions}）`,
+                          detail: plan.hunks.map((h) => `• ${h.filePath} (+${h.additions}/-${h.deletions})`).join('\n'),
+                          riskLevel: 'medium',
+                          createdAt: Date.now(),
+                          patchText,
+                          hunkCount: plan.hunks.length
+                        };
+                        const decision = new Promise<boolean>((resolve) => this.pendingApprovals.set(approval.id, resolve));
+                        const expiry = setTimeout(() => this.resolveApproval(approval.id, false), 10 * 60_000);
+                        callEntry.status = 'awaiting_approval';
+                        assistantMsg.assistedExecution = true;
+                        this.onPresenceChange({
+                          phase: 'approval_needed',
+                          statusText: approval.title,
+                          plan: session!.plan,
+                          sessionId: session!.id,
+                          pendingApproval: approval
+                        });
+                        this.onSessionUpdate(session!);
+                        const approved = await decision.finally(() => clearTimeout(expiry));
+                        callEntry.status = 'running';
+                        const resMeta = this.pendingApprovalResults.get(approval.id);
+                        this.pendingApprovalResults.delete(approval.id);
+                        abortController.signal.throwIfAborted();
+                        if (!approved) return null;
+                        if (resMeta?.hunkDecisions && Object.keys(resMeta.hunkDecisions).length > 0) {
+                          return resMeta.hunkDecisions;
+                        }
                         const accepted: Record<string, { action: 'accept' }> = {};
                         for (const h of plan.hunks) accepted[h.id] = { action: 'accept' };
                         return accepted;
@@ -2678,24 +2705,42 @@ ${message.attachmentDescription}` : '';
                 authorizeSandboxEscalation:
                   resolveEffectiveApprovalPolicy(settings.ai) !== 'never'
                     ? async (req) => {
-                        const denied = await this.authorize(
-                          'run_shell',
-                          {
-                            command: req.command,
-                            sandboxEscalation: true,
-                            category: req.category,
-                            evidence: req.evidence,
-                            note: `沙箱(${req.sandboxMode})拦截了此命令（${req.category}），是否提权在沙箱外重试？`
-                          },
-                          session!,
-                          true,
-                          abortController.signal,
-                          (waiting) => {
-                            callEntry.status = waiting ? 'awaiting_approval' : 'running';
-                            if (waiting) assistantMsg.assistedExecution = true;
-                          }
-                        );
-                        return denied ? 'deny' : 'allow_once';
+                        const prefixTokens = req.command.trim().split(/\s+/).filter(Boolean);
+                        const rememberPrefix = prefixTokens.slice(0, 2).join(' ') || req.command.trim();
+                        const approval: ApprovalRequest = {
+                          id: randomUUID(),
+                          sessionId: session!.id,
+                          toolName: 'run_shell',
+                          title: `🛡️ 沙箱(${req.sandboxMode})拦截了命令，是否提权重试？`,
+                          detail: `命令：${req.command}\n原因分类：${req.category}（${req.evidence}）`,
+                          riskLevel: 'high',
+                          createdAt: Date.now(),
+                          rememberPrefix,
+                          sandboxEscalation: true
+                        };
+                        this.pendingApprovalMeta.set(approval.id, {
+                          workspaceDir: session!.workspaceDir,
+                          rememberPrefix
+                        });
+                        const decision = new Promise<boolean>((resolve) => this.pendingApprovals.set(approval.id, resolve));
+                        const expiry = setTimeout(() => this.resolveApproval(approval.id, false), 10 * 60_000);
+                        callEntry.status = 'awaiting_approval';
+                        assistantMsg.assistedExecution = true;
+                        this.onPresenceChange({
+                          phase: 'approval_needed',
+                          statusText: approval.title,
+                          plan: session!.plan,
+                          sessionId: session!.id,
+                          pendingApproval: approval
+                        });
+                        this.onSessionUpdate(session!);
+                        const approved = await decision.finally(() => clearTimeout(expiry));
+                        callEntry.status = 'running';
+                        const resMeta = this.pendingApprovalResults.get(approval.id);
+                        this.pendingApprovalResults.delete(approval.id);
+                        abortController.signal.throwIfAborted();
+                        if (!approved) return 'deny';
+                        return resMeta?.rememberPrefix ? 'allow_persist' : 'allow_once';
                       }
                     : undefined,
                 workspaceTools: this.workspaceTools,
