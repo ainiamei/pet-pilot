@@ -125,6 +125,7 @@ buildSync({
       "export { detectSandboxDenial, runCommandWithSandboxEscalation } from './src/main/agent/sandboxEscalation';",
       "export { CliSpinnerBar, renderInlineApprovalPrompt, parseTuiApprovalKey, fuzzyMatchWorkspaceFiles, formatStatusDashboard, formatSessionPickerList, selectSessionByIndexOrId, formatMcpStatusSummary, buildCliCompleter } from './src/main/agent/cliTui';",
       "export { analyzeDiffForStructuredFindings, buildGitHubPrReviewPayload, postGitHubPrInlineReview } from './src/main/agent/structuredCodeReview';",
+      "export { CODING_BENCHMARK_TASKS, runCodingBenchmarkSuite } from './src/main/agent/codingBenchmarkSuite';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -449,6 +450,8 @@ const {
   analyzeDiffForStructuredFindings,
   buildGitHubPrReviewPayload,
   postGitHubPrInlineReview,
+  CODING_BENCHMARK_TASKS,
+  runCodingBenchmarkSuite,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6712,6 +6715,68 @@ rl.on('line', (l) => {
     assert.equal(cleanRep.ok, true);
     assert.equal(cleanRep.verdict, 'APPROVE');
     console.log('PASS 111. Structured P0-P3 Code Review Engine and GitHub PR inline comment publisher work end-to-end');
+  }
+
+  // 112. Round 12 P2-1: 10-Task Real-Repo SWE Coding Benchmark Harness (`npm run bench:coding`)
+  {
+    assert.equal(CODING_BENCHMARK_TASKS.length, 10);
+    const oracleReport = await runCodingBenchmarkSuite({ mode: 'oracle' });
+    assert.equal(oracleReport.ok, true, oracleReport.markdown);
+    assert.equal(oracleReport.passed, 10);
+    assert.equal(oracleReport.passAt1Pct, 100);
+    assert.equal(oracleReport.firstTryPatchRatePct, 100);
+    assert.ok(oracleReport.results.every((r) => r.baselineFailed && r.passed));
+
+    // Agent mode with mocked LLM applying patch to swe-01-paginate
+    let benchRound = 0;
+    const agentReport = await runCodingBenchmarkSuite({
+      mode: 'agent',
+      taskIds: ['swe-01-paginate'],
+      model: 'gpt-5-codex',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      fetchImpl: async () => {
+        benchRound++;
+        if (benchRound === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'tc_bench_1',
+                        type: 'function',
+                        function: {
+                          name: 'apply_patch',
+                          arguments: JSON.stringify({ patch: CODING_BENCHMARK_TASKS[0].oraclePatch })
+                        }
+                      }
+                    ]
+                  }
+                }
+              ],
+              usage: { prompt_tokens: 500, completion_tokens: 40, total_tokens: 540, prompt_tokens_details: { cached_tokens: 250 } }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'Fixed pagination off-by-one.' } }],
+            usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520, prompt_tokens_details: { cached_tokens: 250 } }
+          }),
+          { status: 200 }
+        );
+      }
+    });
+    assert.equal(agentReport.ok, true, agentReport.markdown);
+    assert.equal(agentReport.passAt1Pct, 100);
+    assert.equal(agentReport.cacheHitPct, 50);
+    assert.match(agentReport.markdown, /swe-01-paginate/);
+    console.log('PASS 112. 10-task real-repo SWE coding benchmark harness (oracle + agent metrics) works end-to-end');
   }
 }
 
