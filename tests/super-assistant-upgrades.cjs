@@ -129,6 +129,7 @@ buildSync({
       "export { buildLinuxBwrapSandboxArgs, buildWindowsRestrictedScript, resolvePlatformSandboxInvocation } from './src/main/security/crossPlatformSandbox';",
       "export { discoverHeadlessMcpConfigs, HeadlessMcpManager } from './src/main/agent/headlessMcpBridge';",
       "export { estimateMessageListTokens, shouldAutoCompact, compactConversationHistory, autoCompactIfNeeded } from './src/main/agent/autoCompactionEngine';",
+      "export { AutomationInboxStore, runPatrolJobIntoInbox } from './src/main/agent/automationInboxStore';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -464,6 +465,8 @@ const {
   shouldAutoCompact,
   compactConversationHistory,
   autoCompactIfNeeded,
+  AutomationInboxStore,
+  runPatrolJobIntoInbox,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -7074,6 +7077,50 @@ rl.on('line', (l) => {
     assert.equal(srvComp.mode, 'server');
     assert.equal(srvComp.nextResponseId, 'resp_compacted_srv');
     console.log('PASS 116. Mid-loop Auto-Compaction (server /responses/compact + local structured digest) and focused /compact work end-to-end');
+  }
+
+  // 117. Round 13 P1-1: Codex Automations Inbox with Isolated Worktree Patrol Delivery & 1-Click Merge
+  {
+    const { execFileSync } = require('node:child_process');
+    const inboxRepo = path.join(scratch, 'r13-inbox-repo');
+    const inboxWtRoot = path.join(scratch, 'r13-inbox-wt');
+    fs.mkdirSync(inboxRepo, { recursive: true });
+    execFileSync('git', ['init'], { cwd: inboxRepo });
+    execFileSync('git', ['config', 'user.email', 'test@petpilot.local'], { cwd: inboxRepo });
+    execFileSync('git', ['config', 'user.name', 'PetPilot Test'], { cwd: inboxRepo });
+    fs.writeFileSync(path.join(inboxRepo, 'health.txt'), 'status=old\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: inboxRepo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: inboxRepo });
+
+    const pStore = new ScheduledPatrolStore(path.join(scratch, 'r13-patrols.json'));
+    const job = pStore.upsertJob({
+      name: 'NightlyFix',
+      schedule: '每天 03:00',
+      prompt: 'Update health.txt',
+      workspaceDir: inboxRepo
+    });
+    const inbox = new AutomationInboxStore(path.join(scratch, 'r13-inbox.json'));
+    const delivered = await runPatrolJobIntoInbox(
+      job,
+      pStore,
+      inbox,
+      async (_j, execDir) => {
+        fs.writeFileSync(path.join(execDir, 'health.txt'), 'status=healthy\n', 'utf-8');
+        return { ok: true, output: 'Updated health.txt in isolated worktree' };
+      },
+      { useWorktree: true, worktreeRootDir: inboxWtRoot, auditFilePath: path.join(scratch, 'r13-audit.jsonl') }
+    );
+    assert.equal(delivered.item.status, 'unread');
+    assert.equal(inbox.unreadCount(), 1);
+    assert.ok(delivered.item.worktreeBranch);
+    assert.match(delivered.item.diffPreview || '', /status=healthy/);
+    assert.match(fs.readFileSync(path.join(inboxRepo, 'health.txt'), 'utf-8'), /status=old/, 'Main repo must stay isolated before merge');
+
+    const merged = await inbox.mergeItemWorktree(delivered.item.id);
+    assert.equal(merged.ok, true, merged.summary);
+    assert.equal(inbox.unreadCount(), 0);
+    assert.match(fs.readFileSync(path.join(inboxRepo, 'health.txt'), 'utf-8'), /status=healthy/);
+    console.log('PASS 117. Codex Automations Inbox delivers isolated worktree diffs and merges cleanly on 1-click');
   }
 }
 

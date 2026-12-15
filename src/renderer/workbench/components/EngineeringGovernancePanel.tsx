@@ -110,6 +110,18 @@ interface PatrolJobView {
   lastStatus?: string;
 }
 
+interface AutomationInboxItemView {
+  id: string;
+  jobName: string;
+  createdAt: number;
+  status: 'unread' | 'merged' | 'archived' | 'dismissed';
+  outcome: 'ok' | 'error';
+  summary: string;
+  worktreeBranch?: string;
+  changedFiles?: string[];
+  diffPreview?: string;
+}
+
 interface BackgroundSubagentView {
   taskId: string;
   title: string;
@@ -145,6 +157,8 @@ export function EngineeringGovernancePanel({
   const [auditEntries, setAuditEntries] = useState<AuditEntryView[]>([]);
   const [auditSummary, setAuditSummary] = useState<{ total: number; ok: number; blocked: number; error: number } | null>(null);
   const [patrolJobs, setPatrolJobs] = useState<PatrolJobView[]>([]);
+  const [inboxItems, setInboxItems] = useState<AutomationInboxItemView[]>([]);
+  const [inboxUnread, setInboxUnread] = useState(0);
   const [patrolName, setPatrolName] = useState('');
   const [patrolSchedule, setPatrolSchedule] = useState('每天 09:00');
   const [patrolPrompt, setPatrolPrompt] = useState('');
@@ -172,7 +186,7 @@ export function EngineeringGovernancePanel({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ep, hk, sk, cfgSnap, memSnap, auditSnap, patrols, bgs] = await Promise.all([
+      const [ep, hk, sk, cfgSnap, memSnap, auditSnap, patrols, inboxSnap, bgs] = await Promise.all([
         window.pilotAPI?.listExecPolicyRules?.().catch(() => []),
         window.pilotAPI?.listLifecycleHooks?.().catch(() => []),
         window.pilotAPI?.discoverAgentSkills?.().catch(() => []),
@@ -180,6 +194,7 @@ export function EngineeringGovernancePanel({
         window.pilotAPI?.listProjectMemory?.().catch(() => null),
         window.pilotAPI?.queryAuditTrail?.({ limit: 40 }).catch(() => null),
         window.pilotAPI?.listPatrolJobs?.().catch(() => []),
+        window.pilotAPI?.listAutomationInbox?.({ limit: 25 }).catch(() => null),
         window.pilotAPI?.listBackgroundSubagents?.().catch(() => [])
       ]);
       if (Array.isArray(ep)) setRules(ep);
@@ -198,6 +213,10 @@ export function EngineeringGovernancePanel({
         if (auditSnap.summary) setAuditSummary(auditSnap.summary);
       }
       if (Array.isArray(patrols)) setPatrolJobs(patrols);
+      if (inboxSnap) {
+        if (Array.isArray(inboxSnap.items)) setInboxItems(inboxSnap.items);
+        if (typeof inboxSnap.unreadCount === 'number') setInboxUnread(inboxSnap.unreadCount);
+      }
       if (Array.isArray(bgs)) setBgTasks(bgs);
     } catch {
       // ignore
@@ -899,6 +918,77 @@ export function EngineeringGovernancePanel({
               ))}
             </div>
           )}
+
+          <div style={{ borderTop: '1px solid var(--border-subtle, rgba(128,128,128,0.18))', paddingTop: 10 }}>
+            <strong style={{ fontSize: 12.5 }}>
+              📬 巡检收件箱（Automations Inbox{inboxUnread > 0 ? ` · ${inboxUnread} 未读` : ''}）
+            </strong>
+            {inboxItems.length === 0 ? (
+              <div style={{ fontSize: 11.5, opacity: 0.7, marginTop: 4 }}>
+                暂无后台巡检交付物。巡检在独立 Worktree 运行完成后会自动投递 Diff 与结论到此处。
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
+                {inboxItems.slice(0, 12).map((item) => (
+                  <div
+                    key={item.id}
+                    style={{
+                      padding: '7px 10px',
+                      borderRadius: 8,
+                      background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
+                      border: item.status === 'unread' ? '1px solid rgba(99,102,241,0.35)' : 'none',
+                      fontSize: 11.5
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <div>
+                        <strong>{item.outcome === 'ok' ? '✅' : '❌'} {item.jobName}</strong>
+                        <span style={{ marginLeft: 8, opacity: 0.72 }}>[{item.status}]</span>
+                        {item.worktreeBranch && (
+                          <span style={{ marginLeft: 8, opacity: 0.75 }}>🌿 {item.worktreeBranch}</span>
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', gap: 5 }}>
+                        {item.worktreeBranch && item.status !== 'merged' && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ fontSize: 10.5, padding: '2px 8px' }}
+                            onClick={async () => {
+                              const res = await window.pilotAPI?.mergeAutomationInboxWorktree?.(item.id);
+                              onNotify(res?.summary || (res?.ok ? '✅ 已合并 Worktree 改动' : '合并失败'));
+                              void refreshAll();
+                            }}
+                          >
+                            合并改动
+                          </button>
+                        )}
+                        {item.status === 'unread' && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ fontSize: 10.5, padding: '2px 7px' }}
+                            onClick={async () => {
+                              await window.pilotAPI?.updateAutomationInboxStatus?.({ id: item.id, status: 'archived' });
+                              void refreshAll();
+                            }}
+                          >
+                            归档
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div style={{ marginTop: 4, opacity: 0.85 }}>{item.summary}</div>
+                    {item.diffPreview && (
+                      <pre style={{ margin: '5px 0 0', padding: '5px 7px', borderRadius: 6, background: 'rgba(0,0,0,0.16)', fontSize: 10.5, maxHeight: 90, overflowY: 'auto' }}>
+                        {item.diffPreview.slice(0, 600)}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
 
           <div style={{ borderTop: '1px solid var(--border-subtle, rgba(128,128,128,0.18))', paddingTop: 10 }}>
             <strong style={{ fontSize: 12.5 }}>🛰️ 定时自主巡检任务（Scheduled Patrol）</strong>

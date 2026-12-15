@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { discoverAgentSkills } from '../agent/agentSkillsLoader';
 import { exportAuditTrailMarkdown, queryAuditTrail, summarizeAuditTrail, type AuditCategory, type AuditStatus } from '../agent/auditTrailStore';
+import { AutomationInboxStore, type AutomationInboxStatus } from '../agent/automationInboxStore';
 import { sharedBackgroundSubagentManager } from '../agent/backgroundSubagentManager';
 import { applySelectiveHunkDecisions, preparePatchHunkReview, type HunkDecision } from '../agent/hunkApprovalEngine';
 import { sharedInteractiveTerminalManager } from '../drivers/interactivePtySession';
@@ -410,6 +411,15 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
   );
 
   const patrolStore = new ScheduledPatrolStore();
+  const inboxStore = new AutomationInboxStore();
+  ipcMain.handle('pilot:inbox-list', (_e, filter?: { status?: AutomationInboxStatus; limit?: number }) => ({
+    items: inboxStore.listItems(filter),
+    unreadCount: inboxStore.unreadCount()
+  }));
+  ipcMain.handle('pilot:inbox-status', (_e, data: { id: string; status: AutomationInboxStatus }) => ({
+    ok: Boolean(inboxStore.updateStatus(data.id, data.status))
+  }));
+  ipcMain.handle('pilot:inbox-merge', (_e, id: string) => inboxStore.mergeItemWorktree(id));
   ipcMain.handle('pilot:patrol-list', () => patrolStore.listJobs());
   ipcMain.handle(
     'pilot:patrol-save',

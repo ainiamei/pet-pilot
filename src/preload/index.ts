@@ -310,6 +310,12 @@ const pilotAPI = {
   queryAuditTrail: (data?: { sessionId?: string; category?: string; status?: string; limit?: number }) =>
     ipcRenderer.invoke('pilot:audit-trail-query', data),
   listPatrolJobs: () => ipcRenderer.invoke('pilot:patrol-list'),
+  listAutomationInbox: (filter?: { status?: string; limit?: number }) =>
+    ipcRenderer.invoke('pilot:inbox-list', filter),
+  updateAutomationInboxStatus: (data: { id: string; status: string }) =>
+    ipcRenderer.invoke('pilot:inbox-status', data),
+  mergeAutomationInboxWorktree: (id: string) =>
+    ipcRenderer.invoke('pilot:inbox-merge', id),
   savePatrolJob: (data: { id?: string; name: string; schedule: string; prompt: string; workspaceDir?: string; enabled?: boolean; notifyChannel?: string }) =>
     ipcRenderer.invoke('pilot:patrol-save', data),
   deletePatrolJob: (id: string) => ipcRenderer.invoke('pilot:patrol-delete', id),
