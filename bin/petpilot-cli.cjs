@@ -53,6 +53,7 @@ function loadBundledModules() {
     path.join(repoRoot, 'src/main/agent/codexConfigToml.ts'),
     path.join(repoRoot, 'src/main/agent/prCiTriage.ts'),
     path.join(repoRoot, 'src/main/agent/projectScaffoldInit.ts'),
+    path.join(repoRoot, 'src/main/agent/ciWorkflowGenerator.ts'),
     path.join(repoRoot, 'src/main/agent/cliFormatter.ts'),
     path.join(repoRoot, 'src/main/agent/cliTui.ts'),
     path.join(repoRoot, 'src/main/agent/htmlSessionReplay.ts'),
@@ -123,7 +124,7 @@ function loadBundledModules() {
 }
 
 const BOOLEAN_FLAGS = new Set([
-  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only', 'offline-smoke', 'force', 'repo', 'golden'
+  'json', 'jsonl', 'dry-run', 'staged', 'no-network', 'stdio', 'last', 'continue', 'help', 'read-only', 'offline-smoke', 'force', 'repo', 'golden', 'ci'
 ]);
 
 function parseCliArgs(argv) {
@@ -224,7 +225,7 @@ async function main() {
   }
 
   if (cmd === 'init') {
-    const res = core.scaffoldCodexProject(cwd, { force: Boolean(flags.force) });
+    const res = core.scaffoldCodexProject(cwd, { force: Boolean(flags.force), includeCi: Boolean(flags.ci) });
     printOut(asJson ? res : res.summary, asJson);
     process.exitCode = res.ok ? 0 : 1;
     return;

@@ -7203,6 +7203,31 @@ rl.on('line', (l) => {
     assert.match(netRes.finalOutput, /Node 22 LTS Active/);
     console.log('PASS 118. Sandbox-gated web_search and fetch_url work end-to-end in Headless CLI/SDK');
   }
+
+  // 119. Round 13 P1-3: `petpilot init --ci` GitHub Actions PR Review & @petpilot CI Self-Heal Workflow Generator
+  {
+    const ciWs = path.join(scratch, 'r13-ci-init');
+    fs.mkdirSync(ciWs, { recursive: true });
+    const { execFileSync } = require('node:child_process');
+    const cliPath = path.join(path.resolve(__dirname, '..'), 'bin', 'petpilot-cli.cjs');
+    const out = execFileSync(process.execPath, [cliPath, 'init', '--ci', '--json', '--cwd', ciWs], {
+      encoding: 'utf-8',
+      timeout: 30_000,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+    });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.ok, true);
+    assert.ok(parsed.created.includes('.github/workflows/petpilot-review.yml'));
+    assert.ok(parsed.created.includes('.github/workflows/petpilot-ci-fix.yml'));
+    const revYml = fs.readFileSync(path.join(ciWs, '.github/workflows/petpilot-review.yml'), 'utf-8');
+    const fixYml = fs.readFileSync(path.join(ciWs, '.github/workflows/petpilot-ci-fix.yml'), 'utf-8');
+    assert.match(revYml, /@petpilot review/);
+    assert.match(revYml, /petpilot review --post-pr/);
+    assert.match(fixYml, /@petpilot fix/);
+    assert.match(fixYml, /author_association/);
+    assert.match(fixYml, /petpilot pr-fix/);
+    console.log('PASS 119. `petpilot init --ci` scaffolds least-privilege GitHub Actions PR review and @petpilot CI self-heal workflows');
+  }
 }
 
 app.whenReady().then(async () => {

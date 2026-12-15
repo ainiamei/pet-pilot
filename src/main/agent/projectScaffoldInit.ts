@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { scaffoldGitHubCiWorkflows } from './ciWorkflowGenerator';
 import { buildWorkspaceRepoMap } from './projectContext';
 
 export interface ProjectScaffoldResult {
@@ -21,7 +22,7 @@ export interface ProjectScaffoldResult {
  */
 export function scaffoldCodexProject(
   workspaceDir: string,
-  opts?: { force?: boolean }
+  opts?: { force?: boolean; includeCi?: boolean }
 ): ProjectScaffoldResult {
   const root = path.resolve(workspaceDir || process.cwd());
   if (!fs.existsSync(root)) {
@@ -125,6 +126,12 @@ export function scaffoldCodexProject(
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, item.content, 'utf-8');
     created.push(relPosix);
+  }
+
+  if (opts?.includeCi) {
+    const ciRes = scaffoldGitHubCiWorkflows(root, { force });
+    created.push(...ciRes.created);
+    skipped.push(...ciRes.skipped);
   }
 
   const summary =
