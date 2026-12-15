@@ -29,6 +29,7 @@ import { registerBrowserIpc } from './ipc/browserIpc';
 import { registerBoardAndRealtimeIpc } from './ipc/boardAndRealtimeIpc';
 import { registerCodexIpc } from './ipc/codexIpc';
 import { registerLicenseIpc } from './ipc/licenseIpc';
+import { registerSessionIpc } from './ipc/sessionIpc';
 import { OfflineLicenseStore } from './security/offlineLicense';
 import { registerKnowledgeAndTelemetryIpc } from './ipc/knowledgeAndTelemetryIpc';
 import { registerPluginsIpc } from './ipc/pluginsIpc';
@@ -1706,14 +1707,12 @@ function registerIPC(): void {
     }
   });
 
-  ipcMain.handle('pilot:create-session', (_e, title?: string) => {
-    return store.createSession(title);
-  });
-
-  ipcMain.handle('pilot:delete-session', (_e, id: string) => {
-    if (orchestrator.isBusy() || durableTasks.ownsSession(id)) return false;
-    store.deleteSession(id);
-    return true;
+  registerSessionIpc({
+    store,
+    isBusy: () => orchestrator.isBusy(),
+    ownsSession: (id) => durableTasks.ownsSession(id),
+    broadcastToAll,
+    readGeneratedImage
   });
 
   ipcMain.handle('pilot:remote-channels', () => remoteChannels.list());
@@ -1756,27 +1755,6 @@ function registerIPC(): void {
       return { ok: true, connection: { ...configured, hasPassword: Boolean(configured.appPassword), appPassword: undefined } };
     } catch (error) { return { ok: false, error: (error as Error).message }; }
   });
-  ipcMain.handle('pilot:set-session-goal', (_e, { sessionId, goal }: { sessionId?: string; goal: string }) => {
-    const text = String(goal ?? '').trim().slice(0, 1600);
-    const session = (sessionId && store.getSession(sessionId)) || store.createSession('目标会话');
-    session.goal = text || undefined;
-    store.upsertSession(session);
-    broadcastToAll('pilot:session-updated', session);
-    return session;
-  });
-  ipcMain.handle('pilot:reveal-artifact', async (_e, { sessionId, file }: { sessionId: string; file: string }) => {
-    const session = store.getSession(sessionId);
-    if (!session?.messages.some((message) => message.artifacts?.includes(file))) return false;
-    if (!await fs.promises.stat(file).then((entry) => entry.isFile()).catch(() => false)) return false;
-    shell.showItemInFolder(file);
-    return true;
-  });
-  ipcMain.handle('pilot:preview-generated-image', async (_e, { sessionId, file }: { sessionId: string; file: string }) => {
-    const session = store.getSession(sessionId);
-    if (!session?.messages.some((message) => message.artifacts?.includes(file))) return null;
-    return readGeneratedImage(file);
-  });
-
   ipcMain.handle('pilot:audit-artifact', async (_e, { sessionId, file }: { sessionId: string; file: string }) => {
     try {
       const session = store.getSession(sessionId);
@@ -1974,14 +1952,6 @@ function registerIPC(): void {
 
   registerCodexIpc({ store, broadcastToAll });
   registerLicenseIpc({ getLicenseStore: () => licenseStore, broadcastToAll });
-
-  ipcMain.handle('pilot:revert-snapshot', (_e, data: { sessionId: string; diffId: string }) => {
-    const res = store.revertFileSnapshot(data.sessionId, data.diffId);
-    if (res.session) {
-      broadcastToAll('pilot:session-updated', res.session);
-    }
-    return res;
-  });
 
   registerBoardAndRealtimeIpc({ store, parallelBoard, realtimeCompanion, broadcastToAll });
 

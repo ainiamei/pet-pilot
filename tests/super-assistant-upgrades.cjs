@@ -130,6 +130,8 @@ buildSync({
       "export { discoverHeadlessMcpConfigs, HeadlessMcpManager } from './src/main/agent/headlessMcpBridge';",
       "export { estimateMessageListTokens, shouldAutoCompact, compactConversationHistory, autoCompactIfNeeded } from './src/main/agent/autoCompactionEngine';",
       "export { AutomationInboxStore, runPatrolJobIntoInbox } from './src/main/agent/automationInboxStore';",
+      "export { DESKTOP_DISPATCHED_TOOL_NAMES, tryExecuteDesktopUtilityTool } from './src/main/agent/tools/desktopToolsDispatch';",
+      "export { SESSION_IPC_CHANNELS, registerSessionIpc } from './src/main/ipc/sessionIpc';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -467,6 +469,10 @@ const {
   autoCompactIfNeeded,
   AutomationInboxStore,
   runPatrolJobIntoInbox,
+  DESKTOP_DISPATCHED_TOOL_NAMES,
+  tryExecuteDesktopUtilityTool,
+  SESSION_IPC_CHANNELS,
+  registerSessionIpc,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -7227,6 +7233,52 @@ rl.on('line', (l) => {
     assert.match(fixYml, /author_association/);
     assert.match(fixYml, /petpilot pr-fix/);
     console.log('PASS 119. `petpilot init --ci` scaffolds least-privilege GitHub Actions PR review and @petpilot CI self-heal workflows');
+  }
+
+  // 120. Round 13 P2-1: Modular desktopToolsDispatch.ts & sessionIpc.ts work cleanly in isolation
+  {
+    assert.equal(DESKTOP_DISPATCHED_TOOL_NAMES.size, 8);
+    const deskNull = await tryExecuteDesktopUtilityTool('unknown_tool', {}, { workspaceDir: scratch, currentCwd: scratch });
+    assert.equal(deskNull, null);
+    const healthOut = await tryExecuteDesktopUtilityTool(
+      'system_quick_tools',
+      { action: 'system_health' },
+      { workspaceDir: scratch, currentCwd: scratch }
+    );
+    assert.equal(healthOut.outcome, 'ok');
+    assert.match(healthOut.text, /CPU|内存|系统/i);
+
+    const handlers = new Map();
+    const sessions = new Map();
+    let busy = false;
+    registerSessionIpc({
+      store: {
+        createSession: (title) => {
+          const s = { id: 's1', title: title || 'New', messages: [] };
+          sessions.set(s.id, s);
+          return s;
+        },
+        deleteSession: (id) => sessions.delete(id),
+        getSession: (id) => sessions.get(id),
+        upsertSession: (s) => sessions.set(s.id, s),
+        revertFileSnapshot: () => ({ ok: true })
+      },
+      isBusy: () => busy,
+      ownsSession: () => false,
+      broadcastToAll: () => {},
+      readGeneratedImage: () => null,
+      ipc: { handle: (ch, fn) => handlers.set(ch, fn) }
+    });
+    for (const ch of SESSION_IPC_CHANNELS) assert.equal(handlers.has(ch), true, `Missing session IPC ${ch}`);
+    const created = handlers.get('pilot:create-session')(null, 'Demo');
+    assert.equal(created.id, 's1');
+    const withGoal = handlers.get('pilot:set-session-goal')(null, { sessionId: 's1', goal: 'Ship v2' });
+    assert.equal(withGoal.goal, 'Ship v2');
+    busy = true;
+    assert.equal(handlers.get('pilot:delete-session')(null, 's1'), false, 'Busy guard must block delete');
+    busy = false;
+    assert.equal(handlers.get('pilot:delete-session')(null, 's1'), true);
+    console.log('PASS 120. Modular desktopToolsDispatch.ts and sessionIpc.ts execute cleanly in isolation');
   }
 }
 
