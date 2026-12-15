@@ -68,6 +68,13 @@ import { extractPdfTextUniversal } from '../../office/pdfExtractor';
 import { normalizeCommonToolArgs, smartHeadTailTruncate } from './toolResilience';
 import { advancedGrepSearch } from './codexPatchEngine';
 import { tryExecuteCodexBuiltinTool } from './codexToolDispatch';
+import type { ClaudePermissionMode } from '../execPolicy';
+import type { HunkDecision, PatchHunkReviewPlan } from '../hunkApprovalEngine';
+import {
+  runCommandWithSandboxEscalation,
+  type SandboxEscalationDecision,
+  type SandboxEscalationRequest
+} from '../sandboxEscalation';
 import { parseNaturalAutomationRule } from '../../connectors/automationStudio';
 import { generateLocalImage } from '../../models/offlineModels';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
@@ -116,6 +123,9 @@ export interface ToolExecutionContext {
   desktopState?: DesktopActionState;
   authorizeDesktopPress?: (selector: string) => Promise<string | undefined>;
   authorizeImSend?: (summary: string) => Promise<boolean>;
+  permissionMode?: ClaudePermissionMode;
+  authorizePatchHunks?: (plan: PatchHunkReviewPlan, patchText: string) => Promise<Record<string, HunkDecision> | null>;
+  authorizeSandboxEscalation?: (req: SandboxEscalationRequest) => Promise<SandboxEscalationDecision>;
   workspaceTools: StatefulWorkspaceTools;
   modelRouter: ModelRouter;
   knowledgeBase?: LocalKnowledgeBase;
@@ -1764,12 +1774,26 @@ export async function executeBuiltinTool(
       const command = String(args.command || '');
       const sandboxMode = resolveEffectiveSandboxMode(ctx.aiConfig);
       const allowNetwork = ctx.aiConfig.sandboxAllowNetwork ?? (sandboxMode !== 'read-only');
-      const res = await ctx.workspaceTools.runCommand(
+      const res = await runCommandWithSandboxEscalation({
         command,
-        ctx.currentCwd,
-        ctx.workspaceDir,
-        { mode: sandboxMode, allowNetwork, signal: ctx.signal }
-      );
+        cwd: ctx.currentCwd,
+        workspaceDir: ctx.workspaceDir,
+        sandboxMode,
+        allowNetwork,
+        runSandboxed: () =>
+          ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
+            mode: sandboxMode,
+            allowNetwork,
+            signal: ctx.signal
+          }),
+        runEscalated: () =>
+          ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
+            mode: 'danger-full-access',
+            allowNetwork: true,
+            signal: ctx.signal
+          }),
+        requestEscalation: ctx.authorizeSandboxEscalation
+      });
       ctx.setCurrentCwd(res.newCwd);
       ctx.onTerminalLog({
         id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -1783,12 +1807,15 @@ export async function executeBuiltinTool(
         sandboxMode: res.sandboxMode,
         sandboxViolation: res.sandboxViolation
       });
-      const sandboxLabel = res.sandboxed
-        ? ` | 🛡️沙箱:${res.sandboxMode || sandboxMode}${allowNetwork ? '' : '/断网'}`
-        : '';
-      const violationNote = res.sandboxViolation
-        ? `\n⚠️ 检测到内核沙箱拦截（当前模式：${res.sandboxMode || sandboxMode}）。如需写入受限路径或访问网络，请调整方案或在设置中切换沙箱档位。`
-        : '';
+      const sandboxLabel = res.escalated
+        ? ` | 🔓已提权重试(${res.escalationDecision === 'allow_persist' ? `已记住 ${res.persistedPrefix}` : '仅本次'})`
+        : res.sandboxed
+          ? ` | 🛡️沙箱:${res.sandboxMode || sandboxMode}${allowNetwork ? '' : '/断网'}`
+          : '';
+      const violationNote =
+        res.sandboxViolation && !res.escalated
+          ? `\n⚠️ 检测到内核沙箱拦截（当前模式：${res.sandboxMode || sandboxMode}）。如需写入受限路径或访问网络，请调整方案或在设置中切换沙箱档位。`
+          : '';
       return {
         text: smartHeadTailTruncate(
           `[cwd: ${res.newCwd} | exit: ${res.exitCode}${sandboxLabel}]\n${res.output}${violationNote}`,

@@ -2644,6 +2644,60 @@ ${message.attachmentDescription}` : '';
                   this.onPresenceChange({ phase: 'computer_use', statusText: '正在执行桌面操作', sessionId: session!.id });
                   return denied;
                 } : undefined,
+                permissionMode: planModeActive
+                  ? 'plan'
+                  : resolveEffectiveApprovalPolicy(settings.ai) === 'never'
+                    ? 'bypassPermissions'
+                    : settings.ai.requireApprovalForSensitive
+                      ? 'default'
+                      : 'acceptEdits',
+                authorizePatchHunks:
+                  settings.ai.requireApprovalForSensitive && resolveEffectiveApprovalPolicy(settings.ai) !== 'never'
+                    ? async (plan, patchText) => {
+                        const denied = await this.authorize(
+                          'apply_patch',
+                          {
+                            summary: `拟应用 ${plan.hunks.length} 处代码补丁 (+${plan.totalAdditions}/-${plan.totalDeletions})`,
+                            hunks: plan.hunks.map((h) => `${h.filePath} (+${h.additions}/-${h.deletions})`),
+                            patchPreview: patchText.slice(0, 1200)
+                          },
+                          session!,
+                          true,
+                          abortController.signal,
+                          (waiting) => {
+                            callEntry.status = waiting ? 'awaiting_approval' : 'running';
+                            if (waiting) assistantMsg.assistedExecution = true;
+                          }
+                        );
+                        if (denied) return null;
+                        const accepted: Record<string, { action: 'accept' }> = {};
+                        for (const h of plan.hunks) accepted[h.id] = { action: 'accept' };
+                        return accepted;
+                      }
+                    : undefined,
+                authorizeSandboxEscalation:
+                  resolveEffectiveApprovalPolicy(settings.ai) !== 'never'
+                    ? async (req) => {
+                        const denied = await this.authorize(
+                          'run_shell',
+                          {
+                            command: req.command,
+                            sandboxEscalation: true,
+                            category: req.category,
+                            evidence: req.evidence,
+                            note: `沙箱(${req.sandboxMode})拦截了此命令（${req.category}），是否提权在沙箱外重试？`
+                          },
+                          session!,
+                          true,
+                          abortController.signal,
+                          (waiting) => {
+                            callEntry.status = waiting ? 'awaiting_approval' : 'running';
+                            if (waiting) assistantMsg.assistedExecution = true;
+                          }
+                        );
+                        return denied ? 'deny' : 'allow_once';
+                      }
+                    : undefined,
                 workspaceTools: this.workspaceTools,
                 replayRecordedSkill: effectiveSkillId && !restricted ? this.replayRecordedSkill : undefined,
                 modelRouter: this.modelRouter,

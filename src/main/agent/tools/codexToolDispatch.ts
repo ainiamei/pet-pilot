@@ -7,6 +7,7 @@ import { appendAuditEntry } from '../auditTrailStore';
 import { sharedBackgroundSubagentManager } from '../backgroundSubagentManager';
 import { getCodeDiagnostics } from '../codeDiagnostics';
 import { runPostEditAutoDiagnostics } from '../editDiagnosticsAndCompaction';
+import { applySelectiveHunkDecisions, preparePatchHunkReview } from '../hunkApprovalEngine';
 import {
   detectInstalledLanguageServers,
   LspBridgeManager,
@@ -62,10 +63,48 @@ export async function tryExecuteCodexBuiltinTool(
   switch (name) {
     case 'apply_patch': {
       const patchText = String(args.patch || '');
+      const cwd = ctx.currentCwd || ctx.workspaceDir;
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
       let sharedTxId: string | undefined;
+
+      // Live Pre-Apply Hunk Approval Gate (Codex / Claude Code parity)
+      if (!args.dryRun && (ctx.authorizePatchHunks || ctx.permissionMode === 'plan')) {
+        const reviewPlan = preparePatchHunkReview(patchText, ctx.permissionMode || 'default');
+        if (reviewPlan.action === 'blocked') {
+          return {
+            outcome: 'blocked',
+            text: `🚫 ${reviewPlan.reason || '当前处于只读 Plan 模式，禁止直接写入补丁。'}`,
+            data: reviewPlan
+          };
+        }
+        if (reviewPlan.action === 'require_approval' && reviewPlan.hunks.length > 0 && ctx.authorizePatchHunks) {
+          const decisions = await ctx.authorizePatchHunks(reviewPlan, patchText);
+          if (!decisions) {
+            return {
+              outcome: 'blocked',
+              text: '❌ 用户取消了落盘前逐块补丁审批，未修改任何文件。',
+              data: { cancelled: true, hunks: reviewPlan.hunks.length }
+            };
+          }
+          const selective = applySelectiveHunkDecisions(patchText, cwd, decisions, { dryRun: false });
+          const touched = selective.patchResult
+            ? [...selective.patchResult.updated, ...selective.patchResult.added]
+            : [];
+          const diagSuffix =
+            selective.ok && touched.length > 0 ? runPostEditAutoDiagnostics(cwd, touched) : '';
+          const feedbackSuffix = selective.reworkFeedbackPrompt
+            ? `\n\n${selective.reworkFeedbackPrompt}`
+            : '';
+          return {
+            outcome: selective.ok ? 'ok' : 'blocked',
+            text: `${selective.summary}${diagSuffix}${feedbackSuffix}`,
+            data: selective
+          };
+        }
+      }
+
       const res = applyCodexPatch(patchText, {
-        workspaceDir: ctx.currentCwd || ctx.workspaceDir,
+        workspaceDir: cwd,
         dryRun: Boolean(args.dryRun),
         onBeforeFileWrite: (fp) => {
           const tx = ledger.recordFileBeforeChange(fp, {
@@ -84,7 +123,7 @@ export async function tryExecuteCodexBuiltinTool(
       });
       const diagSuffix =
         res.ok && !args.dryRun
-          ? runPostEditAutoDiagnostics(ctx.currentCwd || ctx.workspaceDir, [...res.updated, ...res.added])
+          ? runPostEditAutoDiagnostics(cwd, [...res.updated, ...res.added])
           : '';
       return {
         outcome: res.ok ? 'ok' : 'blocked',

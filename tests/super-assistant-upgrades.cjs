@@ -122,6 +122,7 @@ buildSync({
       "export { registerLicenseIpc, LICENSE_IPC_CHANNELS } from './src/main/ipc/licenseIpc';",
       "export { runPreReleaseSmokeGate, formatSmokeGateReport } from './src/main/agent/liveSmokeGate';",
       "export { sliceIncrementalMessagesForResponses, compactOpenAIResponsesChain } from './src/main/agent/openaiResponsesAdapter';",
+      "export { detectSandboxDenial, runCommandWithSandboxEscalation } from './src/main/agent/sandboxEscalation';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -431,6 +432,8 @@ const {
   formatSmokeGateReport,
   sliceIncrementalMessagesForResponses,
   compactOpenAIResponsesChain,
+  detectSandboxDenial,
+  runCommandWithSandboxEscalation,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6355,6 +6358,130 @@ rl.on('line', (l) => {
     assert.equal(seenBodies[1].input.length, 1);
     assert.equal(seenBodies[1].input[0].type, 'function_call_output');
     console.log('PASS 106. Stateful OpenAI Responses API (previous_response_id delta chaining, prompt_cache_key, encrypted_content, /responses/compact) works end-to-end');
+  }
+
+  // 107. Round 12 P0-2: Live Pre-Apply Hunk Approval Gate in apply_patch & Sandbox Escalation Retry Loop
+  {
+    const gateWs = path.join(scratch, 'r12-hunk-sandbox-gate');
+    fs.mkdirSync(gateWs, { recursive: true });
+    const targetFile = path.join(gateWs, 'calc.ts');
+    fs.writeFileSync(targetFile, 'export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\n', 'utf-8');
+    const twoHunkPatch = [
+      '*** Begin Patch',
+      '*** Update File: calc.ts',
+      '@@ -1,2 +1,2 @@',
+      '-export const a = 1;',
+      '+export const a = 10;',
+      ' export const b = 2;',
+      '@@ -4,2 +4,2 @@',
+      ' export const d = 4;',
+      '-export const e = 5;',
+      '+export const e = 50;',
+      '*** End Patch'
+    ].join('\n');
+
+    const baseCtx = {
+      workspaceDir: gateWs,
+      currentCwd: gateWs,
+      aiConfig: {},
+      store: { getWorkflowFile: () => path.join(gateWs, 'workflow.json') }
+    };
+
+    // 1. Plan mode must block patch write before touching disk
+    const planBlocked = await tryExecuteCodexBuiltinTool(
+      'apply_patch',
+      { patch: twoHunkPatch },
+      { ...baseCtx, permissionMode: 'plan' }
+    );
+    assert.equal(planBlocked.outcome, 'blocked');
+    assert.match(fs.readFileSync(targetFile, 'utf-8'), /a = 1;/);
+
+    // 2. Default mode pauses on authorizePatchHunks: accept hunk-1, comment/reject hunk-2
+    let gateInvoked = 0;
+    const selectiveRes = await tryExecuteCodexBuiltinTool(
+      'apply_patch',
+      { patch: twoHunkPatch },
+      {
+        ...baseCtx,
+        permissionMode: 'default',
+        authorizePatchHunks: async (plan) => {
+          gateInvoked++;
+          assert.equal(plan.hunks.length, 2);
+          return {
+            [plan.hunks[0].id]: { action: 'accept' },
+            [plan.hunks[1].id]: { action: 'comment', comment: 'Keep e at 5 for now' }
+          };
+        }
+      }
+    );
+    assert.equal(gateInvoked, 1);
+    assert.equal(selectiveRes.outcome, 'ok');
+    assert.match(selectiveRes.text, /Keep e at 5 for now/);
+    const afterDisk = fs.readFileSync(targetFile, 'utf-8');
+    assert.match(afterDisk, /a = 10;/, 'Accepted hunk-1 must be written');
+    assert.match(afterDisk, /e = 5;/, 'Rejected hunk-2 must stay untouched');
+
+    // 3. Sandbox denial detection + escalation retry (deny, allow_once, allow_persist)
+    assert.equal(detectSandboxDenial(1, 'curl: (6) Could not resolve host: registry.npmjs.org').category, 'network');
+    assert.equal(detectSandboxDenial(1, 'touch: /etc/test: Operation not permitted').category, 'permission');
+    assert.equal(detectSandboxDenial(0, 'all good').isSandboxDenial, false);
+
+    const denyRun = await runCommandWithSandboxEscalation({
+      command: 'npm install lodash',
+      cwd: gateWs,
+      workspaceDir: gateWs,
+      sandboxMode: 'workspace-write',
+      allowNetwork: false,
+      runSandboxed: async () => ({
+        newCwd: gateWs,
+        output: 'npm ERR! ENOTFOUND registry.npmjs.org',
+        exitCode: 1,
+        durationMs: 20,
+        sandboxed: true,
+        sandboxMode: 'workspace-write',
+        sandboxViolation: true
+      }),
+      runEscalated: async () => {
+        throw new Error('Should not run escalated when denied');
+      },
+      requestEscalation: async () => 'deny'
+    });
+    assert.equal(denyRun.exitCode, 1);
+    assert.equal(denyRun.escalationDecision, 'deny');
+
+    const persistRun = await runCommandWithSandboxEscalation({
+      command: 'npm install lodash',
+      cwd: gateWs,
+      workspaceDir: gateWs,
+      sandboxMode: 'workspace-write',
+      allowNetwork: false,
+      runSandboxed: async () => ({
+        newCwd: gateWs,
+        output: 'npm ERR! ENOTFOUND registry.npmjs.org',
+        exitCode: 1,
+        durationMs: 20,
+        sandboxed: true,
+        sandboxMode: 'workspace-write',
+        sandboxViolation: true
+      }),
+      runEscalated: async () => ({
+        newCwd: gateWs,
+        output: 'added 1 package',
+        exitCode: 0,
+        durationMs: 40,
+        sandboxed: false
+      }),
+      requestEscalation: async (req) => {
+        assert.equal(req.category, 'network');
+        return 'allow_persist';
+      }
+    });
+    assert.equal(persistRun.exitCode, 0);
+    assert.equal(persistRun.escalated, true);
+    assert.equal(persistRun.persistedPrefix, 'npm install');
+    const savedPolicy = fs.readFileSync(path.join(gateWs, '.petpilot', 'execpolicy.json'), 'utf-8');
+    assert.match(savedPolicy, /npm install/);
+    console.log('PASS 107. Live pre-apply Hunk Gate in apply_patch and Sandbox Escalation retry loop work end-to-end');
   }
 }
 
