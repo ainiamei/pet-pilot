@@ -126,6 +126,7 @@ buildSync({
       "export { CliSpinnerBar, renderInlineApprovalPrompt, parseTuiApprovalKey, fuzzyMatchWorkspaceFiles, formatStatusDashboard, formatSessionPickerList, selectSessionByIndexOrId, formatMcpStatusSummary, buildCliCompleter } from './src/main/agent/cliTui';",
       "export { analyzeDiffForStructuredFindings, buildGitHubPrReviewPayload, postGitHubPrInlineReview } from './src/main/agent/structuredCodeReview';",
       "export { CODING_BENCHMARK_TASKS, runCodingBenchmarkSuite } from './src/main/agent/codingBenchmarkSuite';",
+      "export { buildLinuxBwrapSandboxArgs, buildWindowsRestrictedScript, resolvePlatformSandboxInvocation } from './src/main/security/crossPlatformSandbox';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
     ].join('\n'),
     resolveDir: root,
@@ -452,6 +453,9 @@ const {
   postGitHubPrInlineReview,
   CODING_BENCHMARK_TASKS,
   runCodingBenchmarkSuite,
+  buildLinuxBwrapSandboxArgs,
+  buildWindowsRestrictedScript,
+  resolvePlatformSandboxInvocation,
   registerBoardAndRealtimeIpc
 } = require(bundle);
 
@@ -6777,6 +6781,71 @@ rl.on('line', (l) => {
     assert.equal(agentReport.cacheHitPct, 50);
     assert.match(agentReport.markdown, /swe-01-paginate/);
     console.log('PASS 112. 10-task real-repo SWE coding benchmark harness (oracle + agent metrics) works end-to-end');
+  }
+
+  // 113. Round 12 P2-2: Cross-Platform Sandbox Parity (macOS Seatbelt + Linux Bubblewrap + Windows Restricted Guard)
+  {
+    const linuxRo = resolvePlatformSandboxInvocation({
+      platform: 'linux',
+      wsRoot: '/workspace/demo',
+      command: 'ls',
+      innerPosixScript: 'ls',
+      cwdSentinel: '__CWD__',
+      bwrapBinaryPath: '/usr/bin/bwrap',
+      opts: { mode: 'read-only', allowNetwork: false }
+    });
+    assert.equal(linuxRo.backend, 'linux-bwrap');
+    assert.equal(linuxRo.sandboxed, true);
+    assert.ok(linuxRo.args.includes('--ro-bind'));
+    assert.ok(linuxRo.args.includes('--unshare-net'));
+    assert.ok(!linuxRo.args.includes('--bind'), 'read-only Linux bwrap must not bind workspace writable');
+
+    const linuxRw = resolvePlatformSandboxInvocation({
+      platform: 'linux',
+      wsRoot: '/workspace/demo',
+      command: 'npm test',
+      innerPosixScript: 'npm test',
+      cwdSentinel: '__CWD__',
+      bwrapBinaryPath: '/usr/bin/bwrap',
+      opts: { mode: 'workspace-write', allowNetwork: true, extraWritablePaths: ['/workspace/shared'] }
+    });
+    assert.equal(linuxRw.backend, 'linux-bwrap');
+    assert.ok(linuxRw.args.includes('--bind'));
+    assert.ok(linuxRw.args.includes('/workspace/shared'));
+    assert.ok(!linuxRw.args.includes('--unshare-net'));
+
+    const winRoScript = buildWindowsRestrictedScript('C:\\repo', 'Get-ChildItem', '__CWD__', {
+      mode: 'read-only',
+      allowNetwork: false
+    });
+    assert.match(winRoScript, /SANDBOX_VIOLATION: read-only mode blocks Set-Content/);
+    assert.match(winRoScript, /SANDBOX_VIOLATION: network disabled in sandbox/);
+
+    const winInv = resolvePlatformSandboxInvocation({
+      platform: 'win32',
+      wsRoot: 'C:\\repo',
+      command: 'dir',
+      innerPosixScript: 'ls',
+      cwdSentinel: '__CWD__',
+      opts: { mode: 'workspace-write', allowNetwork: false }
+    });
+    assert.equal(winInv.backend, 'windows-restricted-ps');
+    assert.equal(winInv.sandboxed, true);
+    assert.equal(winInv.bin, 'powershell.exe');
+
+    const macInv = resolvePlatformSandboxInvocation({
+      platform: 'darwin',
+      wsRoot: scratch,
+      command: 'echo ok',
+      innerPosixScript: 'echo ok',
+      cwdSentinel: '__CWD__',
+      seatbeltProfile: '(version 1)(allow default)',
+      hasSeatbelt: true,
+      opts: { mode: 'workspace-write', allowNetwork: true }
+    });
+    assert.equal(macInv.backend, 'macos-seatbelt');
+    assert.equal(macInv.sandboxed, true);
+    console.log('PASS 113. Cross-platform sandbox parity (macOS Seatbelt, Linux Bubblewrap, Windows Restricted PS) works end-to-end');
   }
 }
 

@@ -4,6 +4,7 @@ import * as path from 'path';
 import { promisify } from 'util';
 import type { SandboxMode } from '../../shared/types';
 import { loadLayeredCodexConfig, type ShellEnvPolicyConfig } from '../agent/codexConfigToml';
+import { resolvePlatformSandboxInvocation } from '../security/crossPlatformSandbox';
 import { buildSanitizedShellEnv } from '../security/shellEnvPolicy';
 
 const execAsync = promisify(exec);
@@ -212,36 +213,25 @@ export class StatefulWorkspaceTools {
         });
       });
 
-    if (process.platform === 'win32') {
-      const wrapped = [
-        '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
-        '$global:LASTEXITCODE = 0',
-        command,
-        '$pilotSuccess = $?',
-        '$pilotExitCode = if ($pilotSuccess) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }',
-        `Write-Output "${CWD_SENTINEL}$((Get-Location).Path)"`,
-        'exit $pilotExitCode'
-      ].join('\n');
-      const encoded = Buffer.from(wrapped, 'utf16le').toString('base64');
-      return await spawnStreaming(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-        false
-      );
-    }
-
     const innerScript = `${command}\n__ec=$?\necho "${CWD_SENTINEL}$(pwd)"\nexit $__ec`;
-    if (sandboxOpts.mode !== 'danger-full-access' && fs.existsSync('/usr/bin/sandbox-exec')) {
-      const profile = buildSeatbeltProfile(wsRoot, sandboxOpts);
-      const b64Script = Buffer.from(innerScript, 'utf-8').toString('base64');
-      return await spawnStreaming(
-        '/usr/bin/sandbox-exec',
-        ['-p', profile, '/bin/zsh', '-c', `echo ${b64Script} | base64 -d | /bin/zsh`],
-        true
-      );
-    }
-
-    return await spawnStreaming('/bin/zsh', ['-c', innerScript], false);
+    const seatbeltProfile =
+      process.platform === 'darwin' && sandboxOpts.mode !== 'danger-full-access'
+        ? buildSeatbeltProfile(wsRoot, sandboxOpts)
+        : undefined;
+    const invocation = resolvePlatformSandboxInvocation({
+      platform: process.platform,
+      wsRoot,
+      command,
+      innerPosixScript: innerScript,
+      cwdSentinel: CWD_SENTINEL,
+      seatbeltProfile,
+      opts: {
+        mode: sandboxOpts.mode,
+        allowNetwork: sandboxOpts.allowNetwork,
+        extraWritablePaths: sandboxOpts.extraWritablePaths
+      }
+    });
+    return await spawnStreaming(invocation.bin, invocation.args, invocation.sandboxed);
   }
 
   private parseShellOut(
