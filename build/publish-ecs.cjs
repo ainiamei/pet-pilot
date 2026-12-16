@@ -83,15 +83,47 @@ function main() {
   const artifacts = [];
   for (const c of candidates) {
     const fullPath = path.join(outDir, c.filename);
-    if (!fs.existsSync(fullPath)) continue;
-    console.log(`🔍 计算 SHA-256: ${c.filename} ...`);
-    const stat = fs.statSync(fullPath);
-    artifacts.push({
-      ...c,
-      fullPath,
-      sizeBytes: stat.size,
-      sha256: sha256File(fullPath)
-    });
+    if (fs.existsSync(fullPath)) {
+      console.log(`🔍 计算 SHA-256: ${c.filename} ...`);
+      const stat = fs.statSync(fullPath);
+      artifacts.push({
+        ...c,
+        fullPath,
+        localUpload: true,
+        sizeBytes: stat.size,
+        sha256: sha256File(fullPath)
+      });
+    } else if (!dryRun && fs.existsSync(sshKey)) {
+      // Preserve already-published remote artifact in manifests when doing a Lite-only update
+      try {
+        const probe = execFileSync(
+          'ssh',
+          [
+            '-i',
+            sshKey,
+            `${ecsUser}@${ecsHost}`,
+            `if [ -f "${remoteDir}/${c.filename}" ]; then stat -c %s "${remoteDir}/${c.filename}"; grep -F "  ${c.filename}" "${remoteDir}/SHA256SUMS.txt" 2>/dev/null | awk '{print $1}' | head -n 1; fi`
+          ],
+          { encoding: 'utf-8', timeout: 15_000 }
+        )
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean);
+        const remoteSize = Number(probe[0] || 0);
+        const remoteSha = (probe[1] || '').trim();
+        if (remoteSize > 0 && /^[a-f0-9]{64}$/i.test(remoteSha)) {
+          console.log(`☁️ 保留远端已有安装包清单：${c.filename} (${(remoteSize / (1024 * 1024)).toFixed(1)} MB)`);
+          artifacts.push({
+            ...c,
+            localUpload: false,
+            sizeBytes: remoteSize,
+            sha256: remoteSha
+          });
+        }
+      } catch {
+        // ignore probe failure
+      }
+    }
   }
 
   if (artifacts.length === 0) {
@@ -131,7 +163,7 @@ function main() {
     path.join(stageDir, 'SHA256SUMS.txt'),
     path.join(stageDir, 'latest-mac.yml'),
     path.join(stageDir, 'release.json'),
-    ...artifacts.map((a) => a.fullPath)
+    ...artifacts.filter((a) => a.localUpload && a.fullPath).map((a) => a.fullPath)
   ];
 
   for (const filePath of filesToSync) {
