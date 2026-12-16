@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { navigation } from '../useWorkbenchState';
+import { rankPaletteActions, searchSessionsFullText } from './commandPaletteSearch';
 
 export interface CommandPaletteAction {
   id: string;
   group: string;
   title: string;
   subtitle?: string;
+  keywords?: string;
   badge?: string;
   run: () => void | Promise<void>;
 }
@@ -100,6 +102,65 @@ export function CommandPaletteModal({
           if (updated) {
             setSettings(updated);
             flashBanner(`已切换工作目录：${updated.workspaceDir}`);
+          }
+        }
+      });
+
+      items.push({
+        id: 'act:export-html-replay',
+        group: '快捷操作',
+        title: '导出当前会话为交互式 HTML 回放',
+        subtitle: '生成零依赖离线 HTML（含思考过程折叠、Diff 着色与费用统计）',
+        keywords: 'export html replay share report',
+        badge: '📄',
+        run: () => model.exportSessionHtml()
+      });
+
+      items.push({
+        id: 'act:compact-session',
+        group: '快捷操作',
+        title: '压缩当前会话上下文 (/compact)',
+        subtitle: '保留目标、关键文件与报错摘要，释放上下文窗口',
+        keywords: 'compact context memory trim',
+        badge: '🗜️',
+        run: async () => {
+          try {
+            await model.compactConversation();
+          } catch (err: any) {
+            flashBanner(err?.message || '当前上下文无需压缩');
+          }
+        }
+      });
+
+      items.push({
+        id: 'act:run-doctor',
+        group: '快捷操作',
+        title: '运行 PetPilot Doctor 环境体检',
+        subtitle: '检查 Git、磁盘、MCP、离线激活状态与运行环境健康度',
+        keywords: 'doctor health diagnostic check',
+        badge: '🩺',
+        run: async () => {
+          const rep = await window.pilotAPI?.runDoctor?.({});
+          if (rep?.summary) {
+            flashBanner(
+              `🩺 Doctor 完成：✅ ${rep.summary.pass} 通过 · ⚠️ ${rep.summary.warn} 警告 · ❌ ${rep.summary.fail} 失败`
+            );
+          }
+        }
+      });
+
+      items.push({
+        id: 'act:check-updates',
+        group: '快捷操作',
+        title: '检查官方 ECS 版本更新',
+        subtitle: '从官方 release.json / latest-mac.yml 检查最新安装包',
+        keywords: 'update upgrade ecs release version',
+        badge: '🔄',
+        run: async () => {
+          const st = await window.pilotAPI.checkForUpdates('');
+          if (st) {
+            model.setUpdaterState(st);
+            flashBanner(st.statusMessage);
           }
         }
       });
@@ -210,17 +271,27 @@ export function CommandPaletteModal({
   }, [model]);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     if (!q) return actions.slice(0, 24);
-    return actions
-      .filter(
-        (a) =>
-          a.title.toLowerCase().includes(q) ||
-          (a.subtitle && a.subtitle.toLowerCase().includes(q)) ||
-          a.group.toLowerCase().includes(q)
-      )
-      .slice(0, 20);
-  }, [actions, query]);
+
+    // 1. Full-text search across ALL historical sessions (title + goal + summary + message bodies)
+    const sessionHits = searchSessionsFullText(model.sessions, q, 10).map<CommandPaletteAction>((hit) => ({
+      id: `fts:${hit.session.id}`,
+      group: '全文会话检索',
+      title: hit.session.title || '未命名会话',
+      subtitle: hit.snippet,
+      badge: hit.matchedIn === 'message' ? `命中 ${hit.matchCount}` : hit.matchedIn === 'title' ? '标题' : '摘要',
+      run: () => {
+        model.setCurrentSessionId(hit.session.id);
+        model.setActiveNav('tasks');
+      }
+    }));
+
+    // 2. Rank non-session commands (avoid duplicating sessions already surfaced by FTS)
+    const nonSessionActions = actions.filter((a) => !a.id.startsWith('sess:'));
+    const matchedActions = rankPaletteActions(nonSessionActions, q, 14);
+    return [...matchedActions, ...sessionHits].slice(0, 22);
+  }, [actions, model, query]);
 
   if (!open) return null;
 
@@ -268,7 +339,7 @@ export function CommandPaletteModal({
             ref={inputRef}
             type="text"
             value={query}
-            placeholder="搜索命令、模型档案、沙箱档位、Worktree、页面或历史会话…"
+            placeholder="搜索命令、模型档案、沙箱档位、Worktree、页面或全文检索全部历史消息…"
             onChange={(e) => {
               setQuery(e.target.value);
               setSelectedIdx(0);

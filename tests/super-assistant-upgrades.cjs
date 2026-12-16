@@ -136,7 +136,8 @@ buildSync({
       "export { SESSION_IPC_CHANNELS, registerSessionIpc } from './src/main/ipc/sessionIpc';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';",
       "export { exportSessionToInteractiveHtml, compactDesktopSessionWithFocus } from './src/main/agent/sessionReplayAndCompact';",
-      "export { downloadFileResumable, computeFileSha256, OfflineModelDownloadManager } from './src/main/models/offlineModelDownloader';"
+      "export { downloadFileResumable, computeFileSha256, OfflineModelDownloadManager } from './src/main/models/offlineModelDownloader';",
+      "export { searchSessionsFullText, rankPaletteActions } from './src/renderer/workbench/components/commandPaletteSearch';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -487,7 +488,9 @@ const {
   compactDesktopSessionWithFocus,
   downloadFileResumable,
   computeFileSha256,
-  OfflineModelDownloadManager
+  OfflineModelDownloadManager,
+  searchSessionsFullText,
+  rankPaletteActions
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -7546,6 +7549,39 @@ rl.on('line', (l) => {
       srv.close();
     }
     console.log('PASS 124. Resumable offline model downloader handles HTTP 206 Range resume, SHA-256 verification, and corrupt cleanup');
+  }
+
+  // 125. Round 14 P1-2: Global Cmd+K Command Palette & Full-Text Session Search across all messages
+  {
+    const manySessions = Array.from({ length: 20 }, (_, i) => ({
+      id: `s-${i}`,
+      title: `Session #${i}`,
+      workspaceDir: '/tmp/ws',
+      createdAt: 1000 + i,
+      updatedAt: 2000 + i,
+      messages: [
+        { id: `m-${i}-1`, role: 'user', content: i === 17 ? '排查 Stripe webhook 验签失败 400 错误' : `Routine task ${i}`, timestamp: 1 }
+      ]
+    }));
+
+    // Must find session #17 (beyond top-12) by message content + multi-term query!
+    const hits = searchSessionsFullText(manySessions, 'stripe 400');
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].session.id, 's-17');
+    assert.equal(hits[0].matchedIn, 'message');
+    assert.match(hits[0].snippet, /Stripe webhook/i);
+
+    // Command action ranking prioritizes title/keyword hits cleanly
+    const ranked = rankPaletteActions(
+      [
+        { id: 'a1', group: '快捷', title: '导出当前会话为交互式 HTML 回放', keywords: 'export html replay' },
+        { id: 'a2', group: '导航', title: '前往：设置', keywords: 'settings' }
+      ],
+      'html replay'
+    );
+    assert.equal(ranked.length, 1);
+    assert.equal(ranked[0].id, 'a1');
+    console.log('PASS 125. Global Cmd+K Command Palette supports full-text multi-term search across all session messages');
   }
 }
 
