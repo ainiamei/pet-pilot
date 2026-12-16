@@ -103,7 +103,7 @@ buildSync({
       "export { computeProjectMemorySlug, getProjectMemoryDir, saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex, buildProjectAutoMemoryPromptBlock } from './src/main/agent/projectAutoMemory';",
       "export { TurnRewindManager, normalizeRewindMode, formatRewindChecklist } from './src/main/agent/turnRewindEngine';",
       "export { runPetPilotDoctor, formatDoctorReport } from './src/main/agent/doctorDiagnostics';",
-      "export { formatHumanBytes, buildSha256SumsText, buildLatestMacYml, buildReleaseJson, buildReleaseDownloadHtml } from './src/main/system/releaseManifest';",
+      "export { formatHumanBytes, buildSha256SumsText, buildLatestMacYml, buildLatestWinYml, buildReleaseJson, buildReleaseDownloadHtml } from './src/main/system/releaseManifest';",
       "export { AppUpdaterManager, DEFAULT_ECS_UPDATE_FEED_URL, parseUpdateManifestPayload } from './src/main/updater/autoUpdater';",
       "export { commandChoices } from './src/renderer/workbench/components/ComposerCommands';",
       "export { evaluateSafeArithmetic, evaluateSafeMathFastLane } from './src/main/agent/deterministicFastLanes';",
@@ -481,6 +481,7 @@ const {
   registerSessionIpc,
   registerBoardAndRealtimeIpc,
   buildReleaseJson,
+  buildLatestWinYml,
   AppUpdaterManager,
   DEFAULT_ECS_UPDATE_FEED_URL,
   parseUpdateManifestPayload,
@@ -7654,6 +7655,41 @@ rl.on('line', (l) => {
     assert.equal(actRes.ok, false);
     assert.match(actRes.error || '', /吊销/);
     console.log('PASS 126. Batch offline license issuer (--count/--batch/CSV ledger) and offline revocation list work end-to-end');
+  }
+
+  // 127. Round 14 P2-1: Windows latest.yml parity & ECS HTTPS Certbot setup helper dry-run
+  {
+    const { execFileSync } = require('node:child_process');
+    const winYml = buildLatestWinYml({
+      version: '1.0.4',
+      baseUrl: 'https://dl.example.com/downloads/petpilot',
+      releaseDateIso: '2026-12-16T12:00:00Z',
+      artifacts: [
+        {
+          kind: 'lite',
+          filename: 'PetPilot-Setup-1.0.4-Lite.exe',
+          sizeBytes: 98_000_000,
+          sha256: 'b'.repeat(64),
+          label: 'Windows Lite',
+          subtitle: 'NSIS',
+          recommended: true
+        }
+      ]
+    });
+    const parsedWin = parseUpdateManifestPayload(winYml, 'https://dl.example.com/downloads/petpilot/latest.yml');
+    assert.equal(parsedWin.format, 'yaml');
+    assert.equal(parsedWin.version, '1.0.4');
+    assert.equal(parsedWin.downloadUrl, 'https://dl.example.com/downloads/petpilot/PetPilot-Setup-1.0.4-Lite.exe');
+
+    const dryOut = execFileSync(
+      process.execPath,
+      [path.join(root, 'build', 'setup-ecs-https.cjs'), '--domain', 'dl.example.com', '--email', 'ops@example.com', '--dry-run'],
+      { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf-8' }
+    );
+    assert.match(dryOut, /server_name dl\.example\.com/);
+    assert.match(dryOut, /certbot --nginx -d "dl\.example\.com"/);
+    assert.match(dryOut, /Accept-Ranges bytes/);
+    console.log('PASS 127. Windows latest.yml parity and ECS HTTPS Certbot helper work end-to-end');
   }
 }
 

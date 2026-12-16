@@ -57,6 +57,36 @@ export function buildLatestMacYml(input: ReleaseManifestInput): string {
 }
 
 /**
+ * Generates an electron-updater compatible Windows `latest.yml` manifest
+ * (prefers NSIS/EXE or Lite artifact, falling back to first available).
+ */
+export function buildLatestWinYml(input: ReleaseManifestInput): string {
+  const primary =
+    input.artifacts.find((a) => /\.exe$/i.test(a.filename) && a.kind === 'lite') ||
+    input.artifacts.find((a) => /\.exe$/i.test(a.filename)) ||
+    input.artifacts.find((a) => a.kind === 'lite') ||
+    input.artifacts[0];
+  if (!primary) {
+    throw new Error('At least one release artifact is required to generate latest.yml');
+  }
+  const releaseDate = input.releaseDateIso || new Date().toISOString();
+  const lines: string[] = [
+    `version: ${input.version}`,
+    'files:'
+  ];
+  for (const a of input.artifacts) {
+    const sha512B64 = Buffer.from(a.sha256, 'hex').toString('base64');
+    lines.push(`  - url: ${a.filename}`);
+    lines.push(`    sha512: ${sha512B64}`);
+    lines.push(`    size: ${a.sizeBytes}`);
+  }
+  lines.push(`path: ${primary.filename}`);
+  lines.push(`sha512: ${Buffer.from(primary.sha256, 'hex').toString('base64')}`);
+  lines.push(`releaseDate: '${releaseDate}'`);
+  return `${lines.join('\n')}\n`;
+}
+
+/**
  * Generates an in-app auto-updater JSON manifest (`release.json`) consumed by
  * `AppUpdaterManager` and CLI release tooling.
  */
