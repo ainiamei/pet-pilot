@@ -330,6 +330,15 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:export-session-html', data),
   compactSessionFocused: (data: { sessionId: string; focus?: string; keepRecentCount?: number }) =>
     ipcRenderer.invoke('pilot:compact-session-focused', data),
+  listOfflineModelCatalog: () => ipcRenderer.invoke('pilot:offline-model-catalog'),
+  downloadOfflineModel: (data: { id: string; customUrl?: string; expectedSha256?: string }) =>
+    ipcRenderer.invoke('pilot:offline-model-download', data),
+  cancelOfflineModelDownload: (id: string) => ipcRenderer.invoke('pilot:offline-model-cancel', id),
+  onOfflineModelProgress: (cb: (info: any) => void) => {
+    const handler = (_e: unknown, info: any) => cb(info);
+    ipcRenderer.on('pilot:offline-model-progress', handler);
+    return () => ipcRenderer.removeListener('pilot:offline-model-progress', handler);
+  },
   listBackgroundSubagents: () => ipcRenderer.invoke('pilot:bg-subagent-list'),
   getBackgroundSubagentOutput: (data: { taskId: string; offset?: number; waitMs?: number }) =>
     ipcRenderer.invoke('pilot:bg-subagent-output', data),

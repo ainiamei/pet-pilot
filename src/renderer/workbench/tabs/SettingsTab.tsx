@@ -5,6 +5,7 @@ AppSettings
 import { PersonalConnectionSettings } from '../components/PersonalConnectionSettings';
 import { SystemPermissionsPanel } from '../components/SystemPermissionsPanel';
 import { EngineeringGovernancePanel } from '../components/EngineeringGovernancePanel';
+import { OfflineModelDownloaderCard } from '../components/OfflineModelDownloaderCard';
 import { ModelProfilesBar } from '../components/ModelProfilesBar';
 import { GrounderSettings } from '../components/GrounderSettings';
 import { ModelVersionSettings } from '../components/ModelVersionSettings';
@@ -951,6 +952,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
           </button>
         </div>
       </section>
+      <OfflineModelDownloaderCard onNotify={flashBanner} />
       <section className="panel-card" id="settings-app">
         <h2>应用与更新</h2>
         {licenseStatus && (

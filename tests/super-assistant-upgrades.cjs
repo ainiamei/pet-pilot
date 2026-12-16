@@ -135,7 +135,8 @@ buildSync({
       "export { DESKTOP_DISPATCHED_TOOL_NAMES, tryExecuteDesktopUtilityTool } from './src/main/agent/tools/desktopToolsDispatch';",
       "export { SESSION_IPC_CHANNELS, registerSessionIpc } from './src/main/ipc/sessionIpc';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';",
-      "export { exportSessionToInteractiveHtml, compactDesktopSessionWithFocus } from './src/main/agent/sessionReplayAndCompact';"
+      "export { exportSessionToInteractiveHtml, compactDesktopSessionWithFocus } from './src/main/agent/sessionReplayAndCompact';",
+      "export { downloadFileResumable, computeFileSha256, OfflineModelDownloadManager } from './src/main/models/offlineModelDownloader';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -483,7 +484,10 @@ const {
   DEFAULT_ECS_UPDATE_FEED_URL,
   parseUpdateManifestPayload,
   exportSessionToInteractiveHtml,
-  compactDesktopSessionWithFocus
+  compactDesktopSessionWithFocus,
+  downloadFileResumable,
+  computeFileSha256,
+  OfflineModelDownloadManager
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -7455,6 +7459,93 @@ rl.on('line', (l) => {
     assert.match(convSrc, /导出 HTML 回放/);
     assert.match(stateSrc, /compactSessionFocused/);
     console.log('PASS 123. Desktop HTML Replay export, focused /compact <focus>, and Cloud Sync UI are wired end-to-end');
+  }
+
+  // 124. Round 14 P1-1: Resumable Offline Model Downloader (HTTP 206 Range resume + SHA-256 verify + mismatch rejection)
+  {
+    const http = require('node:http');
+    const crypto = require('node:crypto');
+    const payload = Buffer.concat([
+      Buffer.from('GGUF_HEADER_MOCK_'),
+      crypto.randomBytes(64 * 1024),
+      Buffer.from('_TAIL_END')
+    ]);
+    const expectedSha = crypto.createHash('sha256').update(payload).digest('hex');
+
+    let sawRangeHeader = '';
+    const srv = http.createServer((req, res) => {
+      const range = req.headers.range;
+      if (range && typeof range === 'string') {
+        sawRangeHeader = range;
+        const m = range.match(/bytes=(\d+)-(\d*)/);
+        const start = m ? Number(m[1]) : 0;
+        const end = m && m[2] ? Number(m[2]) : payload.length - 1;
+        const slice = payload.subarray(start, end + 1);
+        res.writeHead(206, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(slice.length),
+          'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+          'Accept-Ranges': 'bytes'
+        });
+        res.end(slice);
+      } else {
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(payload.length),
+          'Accept-Ranges': 'bytes'
+        });
+        res.end(payload);
+      }
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = srv.address().port;
+      const dlDir = path.join(scratch, 'r14-offline-dl');
+      fs.mkdirSync(dlDir, { recursive: true });
+      const destPath = path.join(dlDir, 'text.gguf');
+      const half = Math.floor(payload.length / 2);
+      // Pre-seed partial file to test true HTTP 206 resume
+      fs.writeFileSync(`${destPath}.part`, payload.subarray(0, half));
+
+      const mgr = new OfflineModelDownloadManager();
+      const beforeCat = mgr.listCatalog(dlDir);
+      assert.equal(beforeCat[0].installed, false);
+      assert.equal(beforeCat[0].partialBytes, half);
+
+      let progressEvents = 0;
+      const res = await downloadFileResumable({
+        url: `http://127.0.0.1:${port}/text.gguf`,
+        destPath,
+        expectedSha256: expectedSha,
+        onProgress: () => { progressEvents++; }
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.resumedFromBytes, half);
+      assert.equal(sawRangeHeader, `bytes=${half}-`);
+      assert.equal(res.sha256, expectedSha);
+      assert.equal(fs.existsSync(`${destPath}.part`), false, '.part must be atomically renamed to final path');
+      assert.equal(await computeFileSha256(destPath), expectedSha);
+      assert.ok(progressEvents >= 2);
+
+      const afterCat = mgr.listCatalog(dlDir);
+      assert.equal(afterCat[0].installed, true);
+      assert.equal(afterCat[0].installedBytes, payload.length);
+
+      // Mismatched SHA-256 must fail and clean up corrupt .part
+      const badDest = path.join(dlDir, 'corrupt.gguf');
+      const badRes = await downloadFileResumable({
+        url: `http://127.0.0.1:${port}/text.gguf`,
+        destPath: badDest,
+        expectedSha256: '0'.repeat(64)
+      });
+      assert.equal(badRes.ok, false);
+      assert.match(badRes.error || '', /SHA-256/);
+      assert.equal(fs.existsSync(badDest), false);
+      assert.equal(fs.existsSync(`${badDest}.part`), false);
+    } finally {
+      srv.close();
+    }
+    console.log('PASS 124. Resumable offline model downloader handles HTTP 206 Range resume, SHA-256 verification, and corrupt cleanup');
   }
 }
 

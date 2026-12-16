@@ -25,6 +25,7 @@ import {
 import { ScheduledPatrolStore } from '../agent/scheduledPatrolEngine';
 import { pullEncryptedSyncFromTarget, pushEncryptedSyncToTarget } from '../store/encryptedCloudSync';
 import { compactDesktopSessionWithFocus, exportSessionToInteractiveHtml } from '../agent/sessionReplayAndCompact';
+import { sharedOfflineModelDownloadManager } from '../models/offlineModelDownloader';
 import {
   deleteProjectMemoryNote,
   listProjectMemoryNotes,
@@ -602,4 +603,30 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
       return res;
     }
   );
+
+  ipcMain.handle('pilot:offline-model-catalog', () => {
+    const modelsDir = path.join(app.getPath('userData'), 'offline-models');
+    return sharedOfflineModelDownloadManager.listCatalog(modelsDir);
+  });
+
+  ipcMain.handle(
+    'pilot:offline-model-download',
+    async (_e, data: { id: string; customUrl?: string; expectedSha256?: string }) => {
+      const modelsDir = path.join(app.getPath('userData'), 'offline-models');
+      const res = await sharedOfflineModelDownloadManager.startDownload({
+        id: data.id,
+        modelsDir,
+        customUrl: data.customUrl,
+        expectedSha256: data.expectedSha256,
+        onProgress: (info) => {
+          broadcastToAll('pilot:offline-model-progress', info);
+        }
+      });
+      return res;
+    }
+  );
+
+  ipcMain.handle('pilot:offline-model-cancel', (_e, id: string) => ({
+    ok: sharedOfflineModelDownloadManager.cancelDownload(id)
+  }));
 }
