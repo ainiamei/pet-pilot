@@ -134,7 +134,8 @@ buildSync({
       "export { PatrolSchedulerDaemon } from './src/main/agent/patrolSchedulerDaemon';",
       "export { DESKTOP_DISPATCHED_TOOL_NAMES, tryExecuteDesktopUtilityTool } from './src/main/agent/tools/desktopToolsDispatch';",
       "export { SESSION_IPC_CHANNELS, registerSessionIpc } from './src/main/ipc/sessionIpc';",
-      "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
+      "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';",
+      "export { exportSessionToInteractiveHtml, compactDesktopSessionWithFocus } from './src/main/agent/sessionReplayAndCompact';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -480,7 +481,9 @@ const {
   buildReleaseJson,
   AppUpdaterManager,
   DEFAULT_ECS_UPDATE_FEED_URL,
-  parseUpdateManifestPayload
+  parseUpdateManifestPayload,
+  exportSessionToInteractiveHtml,
+  compactDesktopSessionWithFocus
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -7404,6 +7407,54 @@ rl.on('line', (l) => {
       server.close();
     }
     console.log('PASS 122. ECS auto-updater builds release.json and parses both release.json and latest-mac.yml feeds');
+  }
+
+  // 123. Round 14 P0-3: Desktop HTML Session Replay Export, Focused /compact <focus>, and Cloud Sync UI wiring
+  {
+    const mockSession = {
+      id: 'sess-r14-demo',
+      title: 'Auth Refactor Replay',
+      workspaceDir: scratch,
+      createdAt: Date.now() - 60_000,
+      updatedAt: Date.now(),
+      tokenStats: { promptTokens: 1200, completionTokens: 450, totalTokens: 1650, costUsd: 0.012 },
+      messages: [
+        { id: 'm1', role: 'user', content: 'Refactor auth middleware in src/auth.ts', timestamp: Date.now() - 50_000 },
+        { id: 'm2', role: 'assistant', content: 'Checking src/auth.ts and updating JWT check.', timestamp: Date.now() - 45_000, thinkingBlocks: [{ type: 'thinking', thinking: 'Inspecting JWT exp claim' }] },
+        { id: 'm3', role: 'user', content: 'Also update login tests.', timestamp: Date.now() - 40_000 },
+        { id: 'm4', role: 'assistant', content: 'Updated tests/auth.test.ts and verified pass.', timestamp: Date.now() - 35_000 },
+        { id: 'm5', role: 'user', content: 'Check error codes.', timestamp: Date.now() - 30_000 },
+        { id: 'm6', role: 'assistant', content: 'Confirmed 401 and 403 paths.', timestamp: Date.now() - 25_000 },
+        { id: 'm7', role: 'user', content: 'Ready for release?', timestamp: Date.now() - 20_000 },
+        { id: 'm8', role: 'assistant', content: 'Yes, all green.', timestamp: Date.now() - 10_000 }
+      ]
+    };
+
+    const htmlOut = exportSessionToInteractiveHtml(mockSession, { outputDir: path.join(scratch, 'replays') });
+    assert.equal(htmlOut.ok, true);
+    assert.ok(htmlOut.filePath && fs.existsSync(htmlOut.filePath));
+    const htmlStr = fs.readFileSync(htmlOut.filePath, 'utf-8');
+    assert.match(htmlStr, /Auth Refactor Replay/);
+    assert.match(htmlStr, /Inspecting JWT exp claim/);
+    assert.match(htmlStr, /<!doctype html>/i);
+
+    const compactRes = compactDesktopSessionWithFocus(mockSession, '只保留 JWT 鉴权与 401/403 改动');
+    assert.equal(compactRes.ok, true);
+    assert.equal(compactRes.compacted, true);
+    assert.match(mockSession.rollingSummary, /JWT 鉴权/);
+    assert.ok(mockSession.compactedThroughMessageId);
+    assert.equal(mockSession.tokenStats.compactedCount, 1);
+
+    // Static UI wiring check
+    const govSrc = fs.readFileSync(path.join(root, 'src/renderer/workbench/components/EngineeringGovernancePanel.tsx'), 'utf-8');
+    const convSrc = fs.readFileSync(path.join(root, 'src/renderer/workbench/components/ConversationTab.tsx'), 'utf-8');
+    const stateSrc = fs.readFileSync(path.join(root, 'src/renderer/workbench/useWorkbenchState.tsx'), 'utf-8');
+    assert.match(govSrc, /cloudSyncPush/);
+    assert.match(govSrc, /cloudSyncPull/);
+    assert.match(govSrc, /cloud_sync/);
+    assert.match(convSrc, /导出 HTML 回放/);
+    assert.match(stateSrc, /compactSessionFocused/);
+    console.log('PASS 123. Desktop HTML Replay export, focused /compact <focus>, and Cloud Sync UI are wired end-to-end');
   }
 }
 

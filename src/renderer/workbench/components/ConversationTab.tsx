@@ -328,6 +328,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const {
     activePlan, attachments, browserState, chooseCommand, commandIndex, commandOptions,
     compactConversation, compacting, composerError, composerInput, currentSession, currentSessionId,
+    exportSessionHtml,
     desktopAvailable, execMode, flashBanner, handleSend, isBusy,
     isRecordingVoice, latestTurn, pastedImages, pastingImages, pendingTurn, presence, promptInput, replayingSkill,
     queuedTurnCount, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner, scheduledTurn, selectedSkill,
@@ -1260,17 +1261,31 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 );
               })()}
             </div>
-            <button
-              type="button"
-              className="link-btn"
-              disabled={isBusy || turnRunning || compacting || currentSession.messages.length < 4}
-              onClick={() => {
-                updateDraft({ error: '' });
-                void compactConversation().catch((error) => updateDraft({ error: (error as Error).message }));
-              }}
-            >
-              {compacting ? '正在压缩…' : '压缩上下文'}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <button
+                type="button"
+                className="link-btn"
+                title="导出单文件离线交互式 HTML 回放（含思考折叠、Diff 着色与费用统计）"
+                disabled={currentSession.messages.length === 0}
+                onClick={() => {
+                  void exportSessionHtml().catch((error) => updateDraft({ error: (error as Error).message }));
+                }}
+              >
+                📄 导出 HTML 回放
+              </button>
+              <button
+                type="button"
+                className="link-btn"
+                title="点击快速压缩，或在输入框运行 /compact <保留焦点> 定向压缩"
+                disabled={isBusy || turnRunning || compacting || currentSession.messages.length < 4}
+                onClick={() => {
+                  updateDraft({ error: '' });
+                  void compactConversation().catch((error) => updateDraft({ error: (error as Error).message }));
+                }}
+              >
+                {compacting ? '正在压缩…' : '压缩上下文'}
+              </button>
+            </div>
           </div>
         )}
       </div>

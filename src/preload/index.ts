@@ -326,6 +326,10 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:cloud-sync-push', data),
   cloudSyncPull: (data: { target: string; passphrase: string; sshKey?: string }) =>
     ipcRenderer.invoke('pilot:cloud-sync-pull', data),
+  exportSessionHtml: (data: { sessionId: string; outputDir?: string; reveal?: boolean }) =>
+    ipcRenderer.invoke('pilot:export-session-html', data),
+  compactSessionFocused: (data: { sessionId: string; focus?: string; keepRecentCount?: number }) =>
+    ipcRenderer.invoke('pilot:compact-session-focused', data),
   listBackgroundSubagents: () => ipcRenderer.invoke('pilot:bg-subagent-list'),
   getBackgroundSubagentOutput: (data: { taskId: string; offset?: number; waitMs?: number }) =>
     ipcRenderer.invoke('pilot:bg-subagent-output', data),

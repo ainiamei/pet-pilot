@@ -705,14 +705,38 @@ export function useWorkbenchState() {
     setActiveNav('tasks');
   };
 
-  const compactConversation = async () => {
+  const compactConversation = async (focus?: string) => {
     if (!currentSession || currentSession.messages.length < 4) throw new Error('当前上下文无需压缩。');
     setCompacting(true);
     try {
+      const cleanFocus = focus?.trim();
+      if (cleanFocus && window.pilotAPI?.compactSessionFocused) {
+        const result = await window.pilotAPI.compactSessionFocused({
+          sessionId: currentSession.id,
+          focus: cleanFocus
+        });
+        if (!result.ok) throw new Error(result.error || '定向压缩失败');
+        flashBanner(
+          result.compacted
+            ? `🗜️ 已定向压缩上下文（保留重点：${cleanFocus.slice(0, 24)}）`
+            : '当前上下文无需压缩'
+        );
+        return;
+      }
       const result = await window.pilotAPI.compactSession(currentSession.id);
       if (!result.ok) throw new Error(result.error);
       flashBanner(result.compacted ? '上下文已压缩' : '当前上下文无需压缩');
     } finally { setCompacting(false); }
+  };
+
+  const exportSessionHtml = async () => {
+    if (!currentSession) return;
+    const res = await window.pilotAPI?.exportSessionHtml?.({ sessionId: currentSession.id, reveal: true });
+    if (!res?.ok) {
+      flashBanner(`导出回放失败：${res?.error || '未知错误'}`);
+      return;
+    }
+    flashBanner(`📄 已导出交互式 HTML 回放：${res.filePath}`);
   };
 
   const handleSend = async (overridePrompt?: string, approvedQueries?: string[], overrideMode?: ExecutionMode) => {
@@ -743,7 +767,7 @@ export function useWorkbenchState() {
           return;
         }
         if (action === 'compact') {
-          await compactConversation();
+          await compactConversation(value);
           updateDraft({ prompt: '' });
           return;
         }
@@ -943,7 +967,7 @@ export function useWorkbenchState() {
     checkingModel, chooseCommand, clipboardHistory, commandIndex, commandOptions,
     compactConversation, compacting, composerError, composerInput, connectionError, currentSession,
     currentSessionId, demoHint, demoNoteInput, demoState, desktopAvailable, detectedModels, displays,
-    diyCanvasRef, diyDraft, execMode, exportReply, flashBanner, handleNewSession, handleSend,
+    diyCanvasRef, diyDraft, execMode, exportReply, exportSessionHtml, flashBanner, handleNewSession, handleSend,
     inspectorTab, isBusy, isRecordingVoice, isSyncingMcp, isUserVoicing, kbHits, kbQuery, kbStatus,
     latestTurn, localPluginDraft, macroFeedback, macroParameters, mcpJsonDraft, micLevel,
     newMcpDraft, newSkillDraft, parallelBoard, parallelGoalSeed, pastedImages, pastingImages, pendingTurn,

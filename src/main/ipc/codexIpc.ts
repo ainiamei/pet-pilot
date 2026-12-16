@@ -24,6 +24,7 @@ import {
 } from '../agent/execPolicy';
 import { ScheduledPatrolStore } from '../agent/scheduledPatrolEngine';
 import { pullEncryptedSyncFromTarget, pushEncryptedSyncToTarget } from '../store/encryptedCloudSync';
+import { compactDesktopSessionWithFocus, exportSessionToInteractiveHtml } from '../agent/sessionReplayAndCompact';
 import {
   deleteProjectMemoryNote,
   listProjectMemoryNotes,
@@ -569,5 +570,36 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
     (_e, data: { sessionId: string; signal?: 'SIGINT' | 'SIGTERM' }) => ({
       ok: sharedInteractiveTerminalManager.sendSignal(data.sessionId, data.signal || 'SIGINT')
     })
+  );
+
+  ipcMain.handle(
+    'pilot:export-session-html',
+    (_e, data: { sessionId: string; outputDir?: string; reveal?: boolean }) => {
+      const session = store.getSession(data.sessionId);
+      if (!session) return { ok: false, error: '未找到会话。' };
+      const res = exportSessionToInteractiveHtml(session, { outputDir: data.outputDir });
+      if (res.ok && res.filePath && data.reveal !== false) {
+        try {
+          shell.showItemInFolder(res.filePath);
+        } catch {}
+      }
+      return res;
+    }
+  );
+
+  ipcMain.handle(
+    'pilot:compact-session-focused',
+    (_e, data: { sessionId: string; focus?: string; keepRecentCount?: number }) => {
+      const session = store.getSession(data.sessionId);
+      if (!session) {
+        return { ok: false, compacted: false, summary: '', savedTokens: 0, droppedMessages: 0, error: '未找到会话。' };
+      }
+      const res = compactDesktopSessionWithFocus(session, data.focus, data.keepRecentCount ?? 4);
+      if (res.ok && res.compacted) {
+        store.upsertSession(session, true);
+        broadcastToAll('pilot:session-updated', session);
+      }
+      return res;
+    }
   );
 }

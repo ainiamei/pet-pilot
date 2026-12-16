@@ -9,7 +9,7 @@ export const composerCommands = [
   { id: 'search', title: '联网搜索', hint: '搜索公开网页', icon: 'globe', tail: ' ' },
   { id: 'image', title: '本地文生图', hint: '输入画面描述，生成 PNG', icon: 'compose', tail: ' ' },
   { id: 'research', title: '深度研究', hint: '核验网页证据并生成研报', icon: 'globe', tail: ' ' },
-  { id: 'compact', title: '压缩上下文', hint: '保留会话要点', icon: 'memory_cron', tail: '' },
+  { id: 'compact', title: '压缩上下文', hint: '支持 /compact <焦点> 定向保留要点', icon: 'memory_cron', tail: '' },
   { id: 'brief', title: '打开晨间简报', hint: '读取 macOS 日历、提醒事项和备忘录', icon: 'sun', tail: '' },
   { id: 'new', title: '新建会话', hint: '开始一段独立会话', icon: 'compose', tail: '' }
 ] as const;
