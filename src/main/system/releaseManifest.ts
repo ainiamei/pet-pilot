@@ -56,6 +56,38 @@ export function buildLatestMacYml(input: ReleaseManifestInput): string {
   return `${lines.join('\n')}\n`;
 }
 
+/**
+ * Generates an in-app auto-updater JSON manifest (`release.json`) consumed by
+ * `AppUpdaterManager` and CLI release tooling.
+ */
+export function buildReleaseJson(input: ReleaseManifestInput): string {
+  const baseUrl = input.baseUrl.replace(/\/+$/, '');
+  const primary =
+    input.artifacts.find((a) => a.kind === 'lite') ||
+    input.artifacts[0];
+  if (!primary) {
+    throw new Error('At least one release artifact is required to generate release.json');
+  }
+  const releaseDate = input.releaseDateIso || new Date().toISOString();
+  const payload = {
+    version: input.version,
+    releaseDate,
+    downloadUrl: `${baseUrl}/${encodeURIComponent(primary.filename)}`,
+    landingUrl: `${baseUrl}/`,
+    notes: `PetPilot v${input.version} 官方发布包（包含 ${input.artifacts.map((a) => a.label).join(' / ')}，支持 HTTP Range 断点续传）。`,
+    artifacts: input.artifacts.map((a) => ({
+      kind: a.kind,
+      filename: a.filename,
+      url: `${baseUrl}/${encodeURIComponent(a.filename)}`,
+      sizeBytes: a.sizeBytes,
+      sha256: a.sha256,
+      label: a.label,
+      recommended: Boolean(a.recommended)
+    }))
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
 function escapeHtml(s: string): string {
   return String(s || '')
     .replace(/&/g, '&amp;')
@@ -150,6 +182,7 @@ export function buildReleaseDownloadHtml(input: ReleaseManifestInput): string {
   <div class="footer">
     <a href="./SHA256SUMS.txt">📄 SHA256SUMS.txt 校验清单</a>
     <a href="./latest-mac.yml">🔄 latest-mac.yml 自动更新清单</a>
+    <a href="./release.json">📡 release.json 更新源</a>
   </div>
 </body>
 </html>

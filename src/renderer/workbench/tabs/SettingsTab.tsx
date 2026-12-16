@@ -1007,10 +1007,10 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
             {updaterState.statusMessage}
           </span>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <input
             type="text"
-            placeholder="更新清单 JSON 地址"
+            placeholder="留空默认使用官方 ECS 更新源 (release.json / latest-mac.yml)"
             value={updateFeedInput}
             onChange={(e) => setUpdateFeedInput(e.target.value)}
           />
@@ -1025,6 +1025,15 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
           >
             {updaterState.checking ? '检查中…' : '🔄 检查更新'}
           </button>
+          {updaterState.updateAvailable && updaterState.downloadUrl && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => window.open(updaterState.downloadUrl, '_blank')}
+            >
+              ⬇ 下载 v{updaterState.latestVersion}
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-ghost"
@@ -1033,6 +1042,11 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
             📂 打开安装包目录 (release/)
           </button>
         </div>
+        {updaterState.updateAvailable && updaterState.releaseNotes && (
+          <div style={{ marginTop: 8, fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+            {updaterState.releaseNotes}
+          </div>
+        )}
       </section>
     </div>
   );

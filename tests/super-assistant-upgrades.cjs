@@ -103,7 +103,8 @@ buildSync({
       "export { computeProjectMemorySlug, getProjectMemoryDir, saveProjectMemoryNote, listProjectMemoryNotes, readProjectMemoryNote, deleteProjectMemoryNote, readProjectMemoryIndex, buildProjectAutoMemoryPromptBlock } from './src/main/agent/projectAutoMemory';",
       "export { TurnRewindManager, normalizeRewindMode, formatRewindChecklist } from './src/main/agent/turnRewindEngine';",
       "export { runPetPilotDoctor, formatDoctorReport } from './src/main/agent/doctorDiagnostics';",
-      "export { formatHumanBytes, buildSha256SumsText, buildLatestMacYml, buildReleaseDownloadHtml } from './src/main/system/releaseManifest';",
+      "export { formatHumanBytes, buildSha256SumsText, buildLatestMacYml, buildReleaseJson, buildReleaseDownloadHtml } from './src/main/system/releaseManifest';",
+      "export { AppUpdaterManager, DEFAULT_ECS_UPDATE_FEED_URL, parseUpdateManifestPayload } from './src/main/updater/autoUpdater';",
       "export { commandChoices } from './src/renderer/workbench/components/ComposerCommands';",
       "export { evaluateSafeArithmetic, evaluateSafeMathFastLane } from './src/main/agent/deterministicFastLanes';",
       "export { runGoldenStabilitySuite, GOLDEN_EVAL_CASES } from './src/main/agent/goldenEvalSuite';",
@@ -475,7 +476,11 @@ const {
   tryExecuteDesktopUtilityTool,
   SESSION_IPC_CHANNELS,
   registerSessionIpc,
-  registerBoardAndRealtimeIpc
+  registerBoardAndRealtimeIpc,
+  buildReleaseJson,
+  AppUpdaterManager,
+  DEFAULT_ECS_UPDATE_FEED_URL,
+  parseUpdateManifestPayload
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -7324,6 +7329,81 @@ rl.on('line', (l) => {
     assert.equal(daemon.getStatus().totalRuns, 2);
     daemon.stop();
     console.log('PASS 121. Live PatrolSchedulerDaemon handles cron ticks, duplicate guard, toggleJob, and manual runJobNow');
+  }
+
+  // 122. Round 14 P0-2: ECS Auto-Updater Integration (release.json + latest-mac.yml dual parser + local HTTP check)
+  {
+    assert.match(DEFAULT_ECS_UPDATE_FEED_URL, /^http:\/\/106\.14\.137\.99\/downloads\/petpilot\/release\.json$/);
+    const sampleArtifacts = [
+      {
+        kind: 'lite',
+        filename: 'PetPilot-mac-arm64-2.5.0-Lite.dmg',
+        sizeBytes: 150_000_000,
+        sha256: 'a'.repeat(64),
+        label: 'Lite',
+        subtitle: 'Fast',
+        recommended: true
+      }
+    ];
+    const relJson = buildReleaseJson({
+      version: '2.5.0',
+      baseUrl: 'http://127.0.0.1/downloads/petpilot',
+      releaseDateIso: '2026-12-16T10:00:00Z',
+      artifacts: sampleArtifacts
+    });
+    const parsedJson = parseUpdateManifestPayload(relJson, 'http://127.0.0.1/downloads/petpilot/release.json');
+    assert.equal(parsedJson.format, 'json');
+    assert.equal(parsedJson.version, '2.5.0');
+    assert.equal(parsedJson.downloadUrl, 'http://127.0.0.1/downloads/petpilot/PetPilot-mac-arm64-2.5.0-Lite.dmg');
+
+    const yml = buildLatestMacYml({
+      version: '2.6.0',
+      baseUrl: 'http://127.0.0.1/downloads/petpilot',
+      releaseDateIso: '2026-12-17T10:00:00Z',
+      artifacts: [{ ...sampleArtifacts[0], filename: 'PetPilot-mac-arm64-2.6.0-Lite.dmg' }]
+    });
+    const parsedYml = parseUpdateManifestPayload(yml, 'http://127.0.0.1/downloads/petpilot/latest-mac.yml');
+    assert.equal(parsedYml.format, 'yaml');
+    assert.equal(parsedYml.version, '2.6.0');
+    assert.equal(parsedYml.downloadUrl, 'http://127.0.0.1/downloads/petpilot/PetPilot-mac-arm64-2.6.0-Lite.dmg');
+
+    const http = require('node:http');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/downloads/petpilot/release.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(relJson);
+      } else if (req.url === '/downloads/petpilot/latest-mac.yml') {
+        res.writeHead(200, { 'Content-Type': 'text/yaml' });
+        res.end(yml);
+      } else {
+        res.writeHead(404);
+        res.end('Not found');
+      }
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = server.address().port;
+      const mgr = new AppUpdaterManager('1.0.3');
+      // Default empty feed keeps compatibility with unconfigured check
+      const uncfg = await mgr.checkForUpdates();
+      assert.match(uncfg.statusMessage, /尚未配置/);
+
+      // Configured feed + empty UI input uses default feed
+      mgr.setFeedUrl(`http://127.0.0.1:${port}/downloads/petpilot/release.json`);
+      const stJson = await mgr.checkForUpdates('');
+      assert.equal(stJson.updateAvailable, true);
+      assert.equal(stJson.latestVersion, '2.5.0');
+      assert.ok(stJson.downloadUrl && stJson.downloadUrl.endsWith('PetPilot-mac-arm64-2.5.0-Lite.dmg'));
+
+      // Explicit YAML feed URL also works seamlessly
+      const stYml = await mgr.checkForUpdates(`http://127.0.0.1:${port}/downloads/petpilot/latest-mac.yml`);
+      assert.equal(stYml.updateAvailable, true);
+      assert.equal(stYml.latestVersion, '2.6.0');
+      assert.equal(stYml.downloadUrl, `http://127.0.0.1:${port}/downloads/petpilot/PetPilot-mac-arm64-2.6.0-Lite.dmg`);
+    } finally {
+      server.close();
+    }
+    console.log('PASS 122. ECS auto-updater builds release.json and parses both release.json and latest-mac.yml feeds');
   }
 }
 

@@ -82,7 +82,7 @@ import { exportMarkdownDocument, isDocumentFormat, type OfficeDocumentFormat } f
 import { savePastedImage } from './store/imageAttachments';
 import { AppStore } from './store/appStore';
 import { CanvasStore } from './store/canvasStore';
-import { AppUpdaterManager } from './updater/autoUpdater';
+import { AppUpdaterManager, DEFAULT_ECS_UPDATE_FEED_URL } from './updater/autoUpdater';
 import { RealtimeScreenCompanion } from './voice/realtimeCompanion';
 import { VoiceAsrEngine } from './voice/voiceEngine';
 
@@ -2480,6 +2480,7 @@ app.whenReady().then(() => {
   });
   voiceEngine = new VoiceAsrEngine(osDriver);
   appUpdater = new AppUpdaterManager();
+  appUpdater.setFeedUrl(process.env.PETPILOT_UPDATE_FEED_URL || DEFAULT_ECS_UPDATE_FEED_URL);
 
   realtimeCompanion = new RealtimeScreenCompanion({
     store,

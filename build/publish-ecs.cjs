@@ -61,7 +61,7 @@ function sha256File(filePath) {
 }
 
 function main() {
-  const { buildReleaseDownloadHtml, buildLatestMacYml, buildSha256SumsText } = loadManifestHelper();
+  const { buildReleaseDownloadHtml, buildLatestMacYml, buildReleaseJson, buildSha256SumsText } = loadManifestHelper();
 
   const candidates = [
     {
@@ -103,10 +103,12 @@ function main() {
 
   const shaText = buildSha256SumsText(artifacts);
   const ymlText = buildLatestMacYml({ version, baseUrl: publicUrl, artifacts });
+  const jsonText = buildReleaseJson({ version, baseUrl: publicUrl, artifacts });
   const htmlText = buildReleaseDownloadHtml({ version, baseUrl: publicUrl, artifacts });
 
   fs.writeFileSync(path.join(stageDir, 'SHA256SUMS.txt'), shaText, 'utf-8');
   fs.writeFileSync(path.join(stageDir, 'latest-mac.yml'), ymlText, 'utf-8');
+  fs.writeFileSync(path.join(stageDir, 'release.json'), jsonText, 'utf-8');
   fs.writeFileSync(path.join(stageDir, 'index.html'), htmlText, 'utf-8');
 
   console.log(`✅ 已生成发布清单（${artifacts.length} 个安装包）：`);
@@ -128,6 +130,7 @@ function main() {
     path.join(stageDir, 'index.html'),
     path.join(stageDir, 'SHA256SUMS.txt'),
     path.join(stageDir, 'latest-mac.yml'),
+    path.join(stageDir, 'release.json'),
     ...artifacts.map((a) => a.fullPath)
   ];
 
