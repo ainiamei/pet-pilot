@@ -7583,6 +7583,78 @@ rl.on('line', (l) => {
     assert.equal(ranked[0].id, 'a1');
     console.log('PASS 125. Global Cmd+K Command Palette supports full-text multi-term search across all session messages');
   }
+
+  // 126. Round 14 P1-3: Batch Offline License Issuer (--count/--batch/CSV ledger) & Offline Revocation List
+  {
+    const crypto = require('node:crypto');
+    const { execFileSync } = require('node:child_process');
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+    const licTmp = path.join(scratch, 'r14-lic-batch');
+    fs.mkdirSync(licTmp, { recursive: true });
+    const privFile = path.join(licTmp, 'priv.pem');
+    const ledgerFile = path.join(licTmp, 'ledger.csv');
+    fs.writeFileSync(privFile, privPem, 'utf-8');
+
+    const rawJson = execFileSync(
+      process.execPath,
+      [
+        path.join(root, 'build', 'generate-license.cjs'),
+        '--count', '3',
+        '--batch', 'enterprise-r14',
+        '--tier', 'team',
+        '--holder', 'Acme Corp',
+        '--key', privFile,
+        '--ledger', ledgerFile,
+        '--json'
+      ],
+      { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf-8' }
+    );
+    const issued = JSON.parse(rawJson);
+    assert.equal(issued.length, 3);
+    assert.equal(new Set(issued.map((x) => x.payload.id)).size, 3);
+
+    // Ledger CSV must contain header + 3 rows
+    const csvLines = fs.readFileSync(ledgerFile, 'utf-8').trim().split('\n');
+    assert.equal(csvLines.length, 4);
+    assert.match(csvLines[0], /^id,batch,tier,holder/);
+    assert.match(csvLines[1], /enterprise-r14/);
+
+    // --list-ledger filters cleanly by batch
+    const listed = execFileSync(
+      process.execPath,
+      [
+        path.join(root, 'build', 'generate-license.cjs'),
+        '--list-ledger',
+        '--ledger', ledgerFile,
+        '--batch', 'enterprise-r14'
+      ],
+      { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf-8' }
+    );
+    assert.match(listed, /共 3 条/);
+
+    // Valid code activates, revoked ID is rejected offline
+    const first = issued[0];
+    const okCheck = verifyOfflineActivationCode(first.code, { publicKeyPem: pubPem });
+    assert.equal(okCheck.valid, true);
+    const revokedCheck = verifyOfflineActivationCode(first.code, {
+      publicKeyPem: pubPem,
+      revokedIds: [first.payload.id]
+    });
+    assert.equal(revokedCheck.valid, false);
+    assert.match(revokedCheck.error || '', /吊销/);
+
+    const revokedStore = new OfflineLicenseStore(path.join(licTmp, 'store'), {
+      publicKeyPem: pubPem,
+      revokedIds: [first.payload.id]
+    });
+    const actRes = revokedStore.activate(first.code);
+    assert.equal(actRes.ok, false);
+    assert.match(actRes.error || '', /吊销/);
+    console.log('PASS 126. Batch offline license issuer (--count/--batch/CSV ledger) and offline revocation list work end-to-end');
+  }
 }
 
 app.whenReady().then(async () => {

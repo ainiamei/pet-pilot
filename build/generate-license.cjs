@@ -7,10 +7,11 @@
  *
  * Examples:
  *   npm run license:gen
- *   npm run license:gen -- --count 5 --tier pro --holder "内测用户"
+ *   npm run license:gen -- --count 10 --batch beta-dec --tier pro --holder "内测用户"
  *   npm run license:gen -- --days 30 --holder "体验版"
  *   npm run license:gen -- --machine ABCD-1234-EF56-7890 --holder "张三"
  *   npm run license:gen -- --verify "PP1.xxxx.yyyy"
+ *   npm run license:gen -- --list-ledger [--batch beta-dec]
  */
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -20,6 +21,70 @@ const path = require('node:path');
 const issuerDir = path.join(os.homedir(), '.petpilot-issuer');
 const defaultPrivPath = path.join(issuerDir, 'license-signing-private.pem');
 const defaultPubPath = path.join(issuerDir, 'license-signing-public.pem');
+const defaultLedgerPath = path.join(issuerDir, 'issued-ledger.csv');
+const LEDGER_HEADER = 'id,batch,tier,holder,machineId,issuedAt,expiresAt,code';
+
+function csvEscape(val) {
+  const s = String(val ?? '');
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function appendLedgerRows(ledgerPath, batchTag, items) {
+  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+  const exists = fs.existsSync(ledgerPath) && fs.statSync(ledgerPath).size > 0;
+  const lines = [];
+  if (!exists) lines.push(LEDGER_HEADER);
+  for (const item of items) {
+    const p = item.payload;
+    lines.push(
+      [
+        p.id,
+        batchTag || '',
+        p.tier || '',
+        p.holder || '',
+        p.machineId || '',
+        p.issuedAt || '',
+        p.expiresAt || '',
+        item.code
+      ]
+        .map(csvEscape)
+        .join(',')
+    );
+  }
+  fs.appendFileSync(ledgerPath, `${lines.join('\n')}\n`, 'utf-8');
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(ledgerPath, 0o600);
+    } catch {}
+  }
+}
+
+function listLedger(ledgerPath, batchFilter) {
+  if (!fs.existsSync(ledgerPath)) {
+    console.log(`📒 尚无签发台账记录（${ledgerPath}）。`);
+    return;
+  }
+  const lines = fs
+    .readFileSync(ledgerPath, 'utf-8')
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0);
+  if (lines.length <= 1) {
+    console.log(`📒 签发台账为空（${ledgerPath}）。`);
+    return;
+  }
+  const rows = lines.slice(1).filter((line) => {
+    if (!batchFilter) return true;
+    return line.includes(`,${batchFilter},`) || line.includes(`,"${batchFilter}",`);
+  });
+  console.log(`📒 离线激活码签发台账（${ledgerPath} · 共 ${rows.length} 条${batchFilter ? ` · 批次 ${batchFilter}` : ''}）：`);
+  for (const row of rows) {
+    const cols = row.split(',');
+    console.log(`  - ${cols[0]} | batch=${cols[1] || '-'} | tier=${cols[2] || '-'} | holder=${cols[3] || '-'} | exp=${(cols[6] || 'permanent').slice(0, 10)}`);
+  }
+}
 
 function parseArgs(argv) {
   const flags = {};
@@ -57,10 +122,18 @@ function signCode(payload, privateKeyPem) {
 
 function main() {
   const flags = parseArgs(process.argv.slice(2));
+  const ledgerPath = typeof flags.ledger === 'string' ? path.resolve(flags.ledger) : defaultLedgerPath;
+  const batchTag = typeof flags.batch === 'string' ? flags.batch.trim() : '';
+
+  if (flags['list-ledger']) {
+    listLedger(ledgerPath, batchTag);
+    return;
+  }
 
   if (flags.verify) {
-    const pubPem = process.env.PETPILOT_LICENSE_PUBLIC_KEY || (fs.existsSync(defaultPubPath) ? fs.readFileSync(defaultPubPath, 'utf-8') : '');
-    if (!pubPem) throw new Error(`找不到公钥文件：${defaultPubPath}`);
+    const pubPath = typeof flags.pub === 'string' ? path.resolve(flags.pub) : defaultPubPath;
+    const pubPem = process.env.PETPILOT_LICENSE_PUBLIC_KEY || (fs.existsSync(pubPath) ? fs.readFileSync(pubPath, 'utf-8') : '');
+    if (!pubPem) throw new Error(`找不到公钥文件：${pubPath}`);
     const code = String(flags.verify).trim();
     const parts = code.split('.');
     if (parts.length !== 3 || parts[0] !== 'PP1') {
@@ -77,14 +150,15 @@ function main() {
     return;
   }
 
+  const privPath = typeof flags.key === 'string' ? path.resolve(flags.key) : defaultPrivPath;
   const privKeyPem =
     process.env.PETPILOT_LICENSE_PRIVATE_KEY ||
-    (fs.existsSync(defaultPrivPath) ? fs.readFileSync(defaultPrivPath, 'utf-8') : '');
+    (fs.existsSync(privPath) ? fs.readFileSync(privPath, 'utf-8') : '');
   if (!privKeyPem) {
-    throw new Error(`未找到发码私钥：${defaultPrivPath}（或设置环境变量 PETPILOT_LICENSE_PRIVATE_KEY）`);
+    throw new Error(`未找到发码私钥：${privPath}（或设置环境变量 PETPILOT_LICENSE_PRIVATE_KEY）`);
   }
 
-  const count = Math.max(1, Math.min(100, Number(flags.count || 1)));
+  const count = Math.max(1, Math.min(500, Number(flags.count || 1)));
   const tier = ['personal', 'pro', 'team'].includes(String(flags.tier)) ? String(flags.tier) : 'pro';
   const holder = typeof flags.holder === 'string' ? flags.holder.trim() : undefined;
   const days = flags.days ? Number(flags.days) : undefined;
@@ -109,7 +183,11 @@ function main() {
       ...(machineId ? { machineId } : {})
     };
     const code = signCode(payload, privKeyPem);
-    out.push({ payload, code });
+    out.push({ payload, code, ...(batchTag ? { batch: batchTag } : {}) });
+  }
+
+  if (!flags['no-ledger']) {
+    appendLedgerRows(ledgerPath, batchTag, out);
   }
 
   if (flags.json) {
@@ -117,11 +195,14 @@ function main() {
     return;
   }
 
-  console.log(`🔑 已签发 ${out.length} 个离线激活码（档位: ${tier.toUpperCase()} · ${expiresAt ? `有效期至 ${expiresAt.slice(0, 10)}` : '永久有效'}${machineId ? ` · 绑定设备 ${machineId}` : ' · 通用不限设备'}）：\n`);
+  console.log(`🔑 已签发 ${out.length} 个离线激活码（档位: ${tier.toUpperCase()}${batchTag ? ` · 批次 ${batchTag}` : ''} · ${expiresAt ? `有效期至 ${expiresAt.slice(0, 10)}` : '永久有效'}${machineId ? ` · 绑定设备 ${machineId}` : ' · 通用不限设备'}）：\n`);
   for (const item of out) {
     console.log(`[${item.payload.id}]${item.payload.holder ? ` (${item.payload.holder})` : ''}`);
     console.log(item.code);
     console.log('');
+  }
+  if (!flags['no-ledger']) {
+    console.log(`📒 已自动归档至本地台账：${ledgerPath}`);
   }
 }
 

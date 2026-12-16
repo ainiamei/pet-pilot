@@ -15,6 +15,12 @@ export const PETPILOT_LICENSE_PUBLIC_KEY_PEM = [
   '-----END PUBLIC KEY-----'
 ].join('\n');
 
+/**
+ * Built-in offline revocation list for leaked/refunded license IDs.
+ * Checked locally with zero network calls during both activation and startup.
+ */
+export const EMBEDDED_REVOKED_LICENSE_IDS: readonly string[] = [];
+
 export type LicenseTier = 'personal' | 'pro' | 'team';
 
 export interface OfflineLicensePayload {
@@ -103,7 +109,7 @@ export function signOfflineActivationCode(payload: OfflineLicensePayload, privat
 
 export function verifyOfflineActivationCode(
   rawCode: string,
-  opts?: { publicKeyPem?: string; machineId?: string; now?: Date }
+  opts?: { publicKeyPem?: string; machineId?: string; now?: Date; revokedIds?: readonly string[] }
 ): OfflineLicenseVerifyResult {
   const cleaned = String(rawCode || '')
     .trim()
@@ -151,6 +157,15 @@ export function verifyOfflineActivationCode(
     return { valid: false, error: '激活码版本或编号无效。' };
   }
 
+  const revokedSet = new Set(
+    [...EMBEDDED_REVOKED_LICENSE_IDS, ...(opts?.revokedIds || [])]
+      .map((id) => String(id || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+  if (revokedSet.has(payload.id.trim().toUpperCase())) {
+    return { valid: false, error: `激活码 ${payload.id} 已被吊销，请联系管理员重新获取。` };
+  }
+
   const now = opts?.now || new Date();
   if (payload.expiresAt) {
     const exp = Date.parse(payload.expiresAt);
@@ -187,12 +202,17 @@ export class OfflineLicenseStore {
   private readonly filePath: string;
   private readonly publicKeyPem?: string;
   private readonly machineIdOverride?: string;
+  private readonly revokedIds?: readonly string[];
 
-  constructor(storageDir: string, opts?: { publicKeyPem?: string; machineId?: string }) {
+  constructor(
+    storageDir: string,
+    opts?: { publicKeyPem?: string; machineId?: string; revokedIds?: readonly string[] }
+  ) {
     fs.mkdirSync(storageDir, { recursive: true });
     this.filePath = path.join(storageDir, 'offline-license.json');
     this.publicKeyPem = opts?.publicKeyPem;
     this.machineIdOverride = opts?.machineId;
+    this.revokedIds = opts?.revokedIds;
   }
 
   getMachineId(): string {
@@ -228,7 +248,8 @@ export class OfflineLicenseStore {
       const checked = verifyOfflineActivationCode(raw.code, {
         publicKeyPem: this.publicKeyPem,
         machineId,
-        now
+        now,
+        revokedIds: this.revokedIds
       });
       if (!checked.valid || !checked.payload) {
         return { activated: false, machineId, reason: checked.error || '本地激活码校验未通过。' };
@@ -253,7 +274,8 @@ export class OfflineLicenseStore {
     const checked = verifyOfflineActivationCode(rawCode, {
       publicKeyPem: this.publicKeyPem,
       machineId,
-      now
+      now,
+      revokedIds: this.revokedIds
     });
     if (!checked.valid || !checked.normalizedCode || !checked.payload) {
       return {
