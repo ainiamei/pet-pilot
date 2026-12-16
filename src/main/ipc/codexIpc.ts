@@ -1,9 +1,12 @@
-import { app, ipcMain, shell } from 'electron';
+import { Notification, app, ipcMain, shell } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { discoverAgentSkills } from '../agent/agentSkillsLoader';
 import { exportAuditTrailMarkdown, queryAuditTrail, summarizeAuditTrail, type AuditCategory, type AuditStatus } from '../agent/auditTrailStore';
 import { AutomationInboxStore, type AutomationInboxStatus } from '../agent/automationInboxStore';
+import { PatrolSchedulerDaemon } from '../agent/patrolSchedulerDaemon';
+import { runHeadlessCodexAgent } from '../agent/headlessAgentEngine';
+import { inspectGitDiffForReview } from '../agent/tools/codexVerifyAndReview';
 import { sharedBackgroundSubagentManager } from '../agent/backgroundSubagentManager';
 import { applySelectiveHunkDecisions, preparePatchHunkReview, type HunkDecision } from '../agent/hunkApprovalEngine';
 import { sharedInteractiveTerminalManager } from '../drivers/interactivePtySession';
@@ -412,6 +415,53 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
 
   const patrolStore = new ScheduledPatrolStore();
   const inboxStore = new AutomationInboxStore();
+  const patrolDaemon = new PatrolSchedulerDaemon({
+    patrolStore,
+    inboxStore,
+    useWorktree: true,
+    executor: async (job, execDir) => {
+      const ai = store.getSettings().ai;
+      if (ai?.apiKey && ai?.baseUrl) {
+        const provider =
+          ai.provider === 'anthropic'
+            ? 'anthropic'
+            : ai.provider === 'gemini'
+              ? 'gemini'
+              : ai.provider === 'openai_responses'
+                ? 'openai_responses'
+                : 'openai';
+        const res = await runHeadlessCodexAgent({
+          prompt: job.prompt,
+          cwd: execDir,
+          provider,
+          baseUrl: ai.baseUrl,
+          apiKey: ai.apiKey,
+          model: ai.mainModel || 'gpt-4o-mini',
+          sandboxMode: 'workspace-write',
+          maxRounds: 8
+        });
+        return { ok: res.ok, output: res.ok ? res.finalOutput : res.error || '巡检执行失败' };
+      }
+      const rev = inspectGitDiffForReview({ workspaceDir: execDir });
+      return { ok: rev.ok, output: rev.structured.summary || rev.report.slice(0, 800) };
+    },
+    onDelivered: (item) => {
+      broadcastToAll('pilot:inbox-updated', item);
+      try {
+        if (Notification.isSupported()) {
+          new Notification({
+            title: `🛰️ 巡检完成：${item.jobName}`,
+            body: item.summary.slice(0, 120)
+          }).show();
+        }
+      } catch {
+        // ignore headless notification errors
+      }
+    }
+  });
+  patrolDaemon.start(30_000);
+  app.once('before-quit', () => patrolDaemon.stop());
+
   ipcMain.handle('pilot:inbox-list', (_e, filter?: { status?: AutomationInboxStatus; limit?: number }) => ({
     items: inboxStore.listItems(filter),
     unreadCount: inboxStore.unreadCount()
@@ -421,6 +471,11 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
   }));
   ipcMain.handle('pilot:inbox-merge', (_e, id: string) => inboxStore.mergeItemWorktree(id));
   ipcMain.handle('pilot:patrol-list', () => patrolStore.listJobs());
+  ipcMain.handle('pilot:patrol-run-now', (_e, id: string) => patrolDaemon.runJobNow(id));
+  ipcMain.handle('pilot:patrol-toggle', (_e, data: { id: string; enabled: boolean }) => ({
+    ok: Boolean(patrolDaemon.toggleJob(data.id, data.enabled))
+  }));
+  ipcMain.handle('pilot:patrol-daemon-status', () => patrolDaemon.getStatus());
   ipcMain.handle(
     'pilot:patrol-save',
     (

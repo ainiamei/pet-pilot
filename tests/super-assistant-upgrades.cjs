@@ -130,6 +130,7 @@ buildSync({
       "export { discoverHeadlessMcpConfigs, HeadlessMcpManager } from './src/main/agent/headlessMcpBridge';",
       "export { estimateMessageListTokens, shouldAutoCompact, compactConversationHistory, autoCompactIfNeeded } from './src/main/agent/autoCompactionEngine';",
       "export { AutomationInboxStore, runPatrolJobIntoInbox } from './src/main/agent/automationInboxStore';",
+      "export { PatrolSchedulerDaemon } from './src/main/agent/patrolSchedulerDaemon';",
       "export { DESKTOP_DISPATCHED_TOOL_NAMES, tryExecuteDesktopUtilityTool } from './src/main/agent/tools/desktopToolsDispatch';",
       "export { SESSION_IPC_CHANNELS, registerSessionIpc } from './src/main/ipc/sessionIpc';",
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';"
@@ -469,6 +470,7 @@ const {
   autoCompactIfNeeded,
   AutomationInboxStore,
   runPatrolJobIntoInbox,
+  PatrolSchedulerDaemon,
   DESKTOP_DISPATCHED_TOOL_NAMES,
   tryExecuteDesktopUtilityTool,
   SESSION_IPC_CHANNELS,
@@ -7279,6 +7281,49 @@ rl.on('line', (l) => {
     busy = false;
     assert.equal(handlers.get('pilot:delete-session')(null, 's1'), true);
     console.log('PASS 120. Modular desktopToolsDispatch.ts and sessionIpc.ts execute cleanly in isolation');
+  }
+
+  // 121. Round 14 P0-1: Live PatrolSchedulerDaemon (cron tick, duplicate-minute & reentrancy guard, toggleJob, runJobNow)
+  {
+    const dStore = new ScheduledPatrolStore({ filePath: path.join(scratch, 'r14-daemon-jobs.json') });
+    const dInbox = new AutomationInboxStore(path.join(scratch, 'r14-daemon-inbox.json'));
+    const job = dStore.upsertJob({
+      name: 'MorningHealth',
+      schedule: '0 9 * * *',
+      prompt: 'Check repo health',
+      workspaceDir: scratch
+    });
+    const delivered = [];
+    const daemon = new PatrolSchedulerDaemon({
+      patrolStore: dStore,
+      inboxStore: dInbox,
+      useWorktree: false,
+      executor: async (j) => ({ ok: true, output: `RAN:${j.name}` }),
+      onDelivered: (item) => delivered.push(item)
+    });
+
+    // Tick at 09:00 fires once, second tick in same minute must NOT double-fire
+    const atNine = new Date(2026, 11, 16, 9, 0, 10);
+    const firstTick = await daemon.tick(atNine);
+    assert.equal(firstTick.length, 1);
+    assert.equal(delivered.length, 1);
+    assert.equal(dInbox.unreadCount(), 1);
+    const secondTick = await daemon.tick(atNine);
+    assert.equal(secondTick.length, 0, 'Same-minute tick must not re-fire already executed patrol');
+
+    // Toggle disabled -> next day 09:00 skips
+    const toggled = daemon.toggleJob(job.id, false);
+    assert.equal(toggled?.enabled, false);
+    const nextDay = new Date(2026, 11, 17, 9, 0, 5);
+    assert.equal((await daemon.tick(nextDay)).length, 0);
+
+    // Manual runJobNow delivers immediately even while paused
+    const manual = await daemon.runJobNow(job.id);
+    assert.equal(manual.ok, true);
+    assert.equal(dInbox.unreadCount(), 2);
+    assert.equal(daemon.getStatus().totalRuns, 2);
+    daemon.stop();
+    console.log('PASS 121. Live PatrolSchedulerDaemon handles cron ticks, duplicate guard, toggleJob, and manual runJobNow');
   }
 }
 

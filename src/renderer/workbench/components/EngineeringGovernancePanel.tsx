@@ -157,6 +157,8 @@ export function EngineeringGovernancePanel({
   const [auditEntries, setAuditEntries] = useState<AuditEntryView[]>([]);
   const [auditSummary, setAuditSummary] = useState<{ total: number; ok: number; blocked: number; error: number } | null>(null);
   const [patrolJobs, setPatrolJobs] = useState<PatrolJobView[]>([]);
+  const [patrolDaemonRunning, setPatrolDaemonRunning] = useState(false);
+  const [runningPatrolId, setRunningPatrolId] = useState<string | null>(null);
   const [inboxItems, setInboxItems] = useState<AutomationInboxItemView[]>([]);
   const [inboxUnread, setInboxUnread] = useState(0);
   const [patrolName, setPatrolName] = useState('');
@@ -186,7 +188,7 @@ export function EngineeringGovernancePanel({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ep, hk, sk, cfgSnap, memSnap, auditSnap, patrols, inboxSnap, bgs] = await Promise.all([
+      const [ep, hk, sk, cfgSnap, memSnap, auditSnap, patrols, daemonSnap, inboxSnap, bgs] = await Promise.all([
         window.pilotAPI?.listExecPolicyRules?.().catch(() => []),
         window.pilotAPI?.listLifecycleHooks?.().catch(() => []),
         window.pilotAPI?.discoverAgentSkills?.().catch(() => []),
@@ -194,6 +196,7 @@ export function EngineeringGovernancePanel({
         window.pilotAPI?.listProjectMemory?.().catch(() => null),
         window.pilotAPI?.queryAuditTrail?.({ limit: 40 }).catch(() => null),
         window.pilotAPI?.listPatrolJobs?.().catch(() => []),
+        window.pilotAPI?.getPatrolDaemonStatus?.().catch(() => null),
         window.pilotAPI?.listAutomationInbox?.({ limit: 25 }).catch(() => null),
         window.pilotAPI?.listBackgroundSubagents?.().catch(() => [])
       ]);
@@ -213,6 +216,7 @@ export function EngineeringGovernancePanel({
         if (auditSnap.summary) setAuditSummary(auditSnap.summary);
       }
       if (Array.isArray(patrols)) setPatrolJobs(patrols);
+      if (daemonSnap) setPatrolDaemonRunning(Boolean(daemonSnap.running));
       if (inboxSnap) {
         if (Array.isArray(inboxSnap.items)) setInboxItems(inboxSnap.items);
         if (typeof inboxSnap.unreadCount === 'number') setInboxUnread(inboxSnap.unreadCount);
@@ -991,7 +995,12 @@ export function EngineeringGovernancePanel({
           </div>
 
           <div style={{ borderTop: '1px solid var(--border-subtle, rgba(128,128,128,0.18))', paddingTop: 10 }}>
-            <strong style={{ fontSize: 12.5 }}>🛰️ 定时自主巡检任务（Scheduled Patrol）</strong>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <strong style={{ fontSize: 12.5 }}>🛰️ 定时自主巡检任务（Scheduled Patrol）</strong>
+              <span style={{ fontSize: 11, opacity: 0.78 }}>
+                {patrolDaemonRunning ? '🟢 后台调度器运行中' : '⚪ 调度器待机'}
+              </span>
+            </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginTop: 8 }}>
               <input
                 className="input"
@@ -1041,18 +1050,50 @@ export function EngineeringGovernancePanel({
                       <span style={{ marginLeft: 8, opacity: 0.78 }}>{job.schedule}</span>
                       <div style={{ fontSize: 11, opacity: 0.72, marginTop: 2 }}>{job.prompt}</div>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      style={{ fontSize: 11 }}
-                      onClick={async () => {
-                        await window.pilotAPI?.deletePatrolJob?.(job.id);
-                        onNotify(`🗑️ 已删除巡检任务「${job.name}」`);
-                        void refreshAll();
-                      }}
-                    >
-                      删除
-                    </button>
+                    <div style={{ display: 'flex', gap: 5 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ fontSize: 10.5, padding: '2px 8px' }}
+                        disabled={runningPatrolId === job.id}
+                        onClick={async () => {
+                          setRunningPatrolId(job.id);
+                          try {
+                            const res = await window.pilotAPI?.runPatrolJobNow?.(job.id);
+                            onNotify(res?.ok ? `🛰️ 巡检「${job.name}」已完成并投递收件箱` : `巡检失败：${res?.error || '未知错误'}`);
+                          } finally {
+                            setRunningPatrolId(null);
+                            void refreshAll();
+                          }
+                        }}
+                      >
+                        {runningPatrolId === job.id ? '运行中…' : '▶ 试跑'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ fontSize: 10.5, padding: '2px 7px' }}
+                        onClick={async () => {
+                          await window.pilotAPI?.togglePatrolJob?.({ id: job.id, enabled: !job.enabled });
+                          onNotify(job.enabled ? `⏸ 已暂停巡检「${job.name}」` : `▶️ 已启用巡检「${job.name}」`);
+                          void refreshAll();
+                        }}
+                      >
+                        {job.enabled ? '暂停' : '启用'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ fontSize: 11 }}
+                        onClick={async () => {
+                          await window.pilotAPI?.deletePatrolJob?.(job.id);
+                          onNotify(`🗑️ 已删除巡检任务「${job.name}」`);
+                          void refreshAll();
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
