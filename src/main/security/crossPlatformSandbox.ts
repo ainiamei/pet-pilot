@@ -78,6 +78,8 @@ export function buildWindowsRestrictedScript(
   opts: CrossPlatformSandboxOptions
 ): string {
   const guards: string[] = [
+    // The encoded CLI otherwise serializes module-load progress into stderr as CLIXML.
+    "$ProgressPreference = 'SilentlyContinue'",
     '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '$global:LASTEXITCODE = 0',
     `$env:PETPILOT_SANDBOX_MODE = "${opts.mode}"`,
@@ -146,7 +148,7 @@ export function resolvePlatformSandboxInvocation(params: {
       backend: opts.mode === 'danger-full-access' ? 'none' : 'windows-restricted-ps',
       sandboxed: opts.mode !== 'danger-full-access',
       bin: 'powershell.exe',
-      args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded]
+      args: ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded]
     };
   }
 

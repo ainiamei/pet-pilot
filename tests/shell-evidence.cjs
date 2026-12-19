@@ -12,7 +12,7 @@ const bundle = path.join(scratch, 'shell.cjs');
 buildSync({
   stdin: {
     contents:
-      "export * from './src/main/drivers/statefulShell'; export * from './src/main/agent/sandboxEscalation';",
+      "export * from './src/main/security/crossPlatformSandbox'; export * from './src/main/drivers/statefulShell'; export * from './src/main/agent/sandboxEscalation';",
     resolveDir: path.resolve(__dirname, '..'),
     loader: 'ts'
   },
@@ -20,7 +20,9 @@ buildSync({
   platform: 'node',
   bundle: true
 });
-const { StatefulWorkspaceTools, runCommandWithSandboxEscalation } = require(bundle);
+const { resolvePlatformSandboxInvocation, StatefulWorkspaceTools, runCommandWithSandboxEscalation } = require(
+  bundle
+);
 const shell = new StatefulWorkspaceTools();
 const win = process.platform === 'win32';
 const node = win
@@ -39,6 +41,22 @@ function run(command, options = {}, cwd = scratch) {
     ...options
   });
 }
+
+test('the Windows wrapper sends plain output and keeps progress metadata off stderr', () => {
+  const invocation = resolvePlatformSandboxInvocation({
+    platform: 'win32',
+    wsRoot: scratch,
+    command: "Write-Output '中文'",
+    innerPosixScript: '',
+    cwdSentinel: 'cwd',
+    opts: { mode: 'workspace-write' }
+  });
+  const args = invocation.args;
+  assert.equal(args[args.indexOf('-OutputFormat') + 1], 'Text');
+  const script = Buffer.from(args[args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
+  assert.ok(script.startsWith("$ProgressPreference = 'SilentlyContinue'"));
+  assert.ok(script.includes("Write-Output '中文'"));
+});
 
 test('long mixed output keeps both ends of each stream, the final failure and changed directory', async () => {
   const subdir = 'folder with spaces';
@@ -60,7 +78,7 @@ test('long mixed output keeps both ends of each stream, the final failure and ch
   assert.match(result.output, /CHECK_START/);
   assert.match(result.output, /FAIL src\/math\.ts:93 expected 5/);
   assert.ok(result.output.length <= 6000);
-  assert.equal(fs.realpathSync(result.newCwd), fs.realpathSync(path.join(scratch, subdir)));
+  assert.equal(fs.realpathSync.native(result.newCwd), fs.realpathSync.native(path.join(scratch, subdir)));
 });
 
 test('split UTF-8 and final text without newline survive both live and final output', async () => {
@@ -94,7 +112,7 @@ test('ordinary marker-like output cannot redirect the next command or disappear'
   assert.equal(result.exitCode, 0);
   assert.match(result.output, /^__PETPILOT_CWD_MARKER__.+\r?\nresult$/);
   assert.equal(chunks.join('').trim().replaceAll('\r\n', '\n'), result.output.replaceAll('\r\n', '\n'));
-  assert.equal(fs.realpathSync(result.newCwd), fs.realpathSync(scratch));
+  assert.equal(fs.realpathSync.native(result.newCwd), fs.realpathSync.native(scratch));
 });
 
 test('a passing log filter cannot hide a failing test process', async () => {

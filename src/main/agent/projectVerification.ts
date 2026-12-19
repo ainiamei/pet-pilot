@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ProjectCheck, ProjectReceipt, TaskCheckpoint } from '../../shared/types';
 import type { VerifyCheckKind } from './tools/codexVerifyAndReview';
@@ -68,6 +69,15 @@ export function emptyTestRun(output: string): boolean {
   return /^(?:(?:#|ℹ)\s+tests\s+0|(?:No tests found|No test files found|no tests ran|collected 0 items)\b.*)$/im.test(
     text
   );
+}
+
+// PowerShell expands 8.3 names while Electron may supply the short path for the same folder.
+function projectPath(cwd: string): string {
+  try {
+    return realpathSync.native(cwd);
+  } catch {
+    return resolve(cwd);
+  }
 }
 
 function keyFor(cwd: string, command: string): string {
@@ -158,6 +168,7 @@ export class ProjectVerification {
     private readonly state: CheckState,
     prompt: string
   ) {
+    state.cwd = projectPath(state.cwd);
     this.required = requestedChecks(prompt, state.cwd);
     for (const receipt of state.receipts) {
       if (receipt.status === 'pending') {
@@ -170,11 +181,12 @@ export class ProjectVerification {
   record(event: CheckEvent) {
     const kind = commandKind(event.command) ?? event.kind;
     if (!kind) return;
-    const key = keyFor(event.cwd, event.command || 'missing:' + kind);
+    const cwd = projectPath(event.cwd);
+    const key = keyFor(cwd, event.command || 'missing:' + kind);
     const status = event.status === 'passed' && event.exitCode !== 0 ? 'failed' : event.status;
     const receipt: ProjectReceipt = {
       key,
-      inProject: resolve(event.cwd) === resolve(this.state.cwd),
+      inProject: cwd === this.state.cwd,
       kind,
       status,
       label: labels[kind],
@@ -188,8 +200,7 @@ export class ProjectVerification {
     else receipts.push(receipt);
     if (event.command)
       this.state.receipts = receipts.filter(
-        (row) =>
-          row.key !== keyFor(event.cwd, 'missing:' + kind) && row.key !== keyFor(event.cwd, 'missing:custom')
+        (row) => row.key !== keyFor(cwd, 'missing:' + kind) && row.key !== keyFor(cwd, 'missing:custom')
       );
   }
 
