@@ -264,8 +264,8 @@ const pilotAPI = {
   flagWrongAction: (sessionId: string, messageId: string, wrong: boolean, toolCallId?: string) =>
     ipcRenderer.invoke('pilot:flag-wrong-action', { sessionId, messageId, wrong, toolCallId }),
   stopAgentRun: (sessionId?: string): Promise<boolean> => ipcRenderer.invoke('pilot:stop-run', sessionId),
-  steerAgentRun: (sessionId: string, instruction: string): Promise<{ ok: boolean; queued: number; active: boolean }> =>
-    ipcRenderer.invoke('pilot:steer-run', { sessionId, instruction }),
+  steerAgentRun: (sessionId: string, instruction: string, assistantMessageId: string): Promise<{ ok: boolean; queued: number; active: boolean; error?: string }> =>
+    ipcRenderer.invoke('pilot:steer-run', { sessionId, instruction, assistantMessageId }),
   resolveApproval: (id: string, approved: boolean, opts?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }) =>
     ipcRenderer.invoke('pilot:resolve-approval', { id, approved, rememberPrefix: opts?.rememberPrefix, hunkDecisions: opts?.hunkDecisions }),
   listExecPolicyRules: () => ipcRenderer.invoke('pilot:execpolicy-list'),

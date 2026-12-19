@@ -586,6 +586,33 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
   const baseUrl = opts.baseUrl.replace(/\/+$/, '');
   const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
   const snapshotHistory = () => messages.filter((m) => m.role !== 'system');
+  const pendingCount = () => (opts.threadId && opts.steeringQueue?.peekCount(opts.threadId)) || 0;
+  const superseded = () => opts.signal?.aborted || pendingCount() > 0;
+  const skippedReason = () =>
+    opts.signal?.aborted
+      ? '任务已中断，未执行此操作。'
+      : '已收到补充要求，未执行此操作。请根据最新要求重新判断。';
+  const failed = (reason: string): HeadlessAgentResult => {
+    const pending = pendingCount();
+    const aborted = opts.signal?.aborted;
+    const cause = aborted ? '任务已被外部中断' : reason;
+    const error = pending ? `${cause}。${pending} 条补充要求尚未执行。` : cause;
+    emit('turn.error', { error, round: rounds, rounds, aborted, pending });
+    return {
+      ok: false,
+      cwd,
+      provider,
+      model: opts.model,
+      sandboxMode,
+      rounds,
+      toolCallsCount,
+      finalOutput: '',
+      usage: totalUsage,
+      updatedMessages: snapshotHistory(),
+      events,
+      error
+    };
+  };
 
   const addRoundUsage = (u?: Partial<TokenUsage>) => {
     if (!u) return;
@@ -617,6 +644,40 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
   };
 
   let lastResponseId: string | undefined;
+  // Only an in-flight model request is disposable. Commands and other tools
+  // keep the outer task signal until their side effects can be accounted for.
+  const requestModel = async (
+    url: string,
+    headers: Record<string, string>,
+    body: unknown,
+    label = '模型接口'
+  ) => {
+    const controller = new AbortController();
+    const unsubscribe = opts.threadId
+      ? opts.steeringQueue?.onEnqueue(opts.threadId, () => controller.abort())
+      : undefined;
+    try {
+      const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
+      const response = await doFetch(url, { method: 'POST', headers, signal, body: JSON.stringify(body) });
+      if (!response.ok) {
+        const details = await response.text().catch(() => '');
+        throw new Error(`${label}返回 HTTP ${response.status}: ${details.slice(0, 300)}`);
+      }
+      // Keep the listener until the response body has been fully consumed.
+      const data = await response.json();
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`${label}响应格式无效。`);
+      return { data };
+    } catch (error) {
+      const interrupted =
+        error === controller.signal.reason || (error instanceof Error && error.name === 'AbortError');
+      if (!interrupted || !controller.signal.aborted || opts.signal?.aborted || !pendingCount()) throw error;
+      lastResponseId = undefined;
+      return undefined;
+    } finally {
+      unsubscribe?.();
+    }
+  };
+
   let sessionAutoApprovePatches = false;
   const promptCacheKey = `petpilot:${opts.threadId || path.basename(cwd)}`;
 
@@ -641,18 +702,8 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
 
   try {
     for (let round = 1; round <= maxRounds; round++) {
-      if (opts.signal?.aborted) {
-        const msg = '任务已被外部中断';
-        emit('turn.error', { error: msg, round, aborted: true });
-        return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
-      }
+      opts.signal?.throwIfAborted();
       rounds = round;
-      if (opts.steeringQueue && opts.threadId) {
-        const steers = opts.steeringQueue.drain(opts.threadId);
-        if (steers.length > 0) {
-          messages.push({ role: 'user', content: formatSteeringInjection(steers) });
-        }
-      }
       emit('turn.round', { round, maxRounds, provider });
 
       const autoCompacted = await autoCompactIfNeeded({
@@ -693,6 +744,15 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
         }).catch(() => {});
       }
       const compactedMsgs = compactPreview.messages;
+      // Drain after asynchronous compaction so input received during a hook is
+      // included in this request and retained exactly once in the transcript.
+      opts.signal?.throwIfAborted();
+      const notes = opts.threadId ? opts.steeringQueue?.drain(opts.threadId) : undefined;
+      if (notes?.length) {
+        const message = { role: 'user', content: formatSteeringInjection(notes) };
+        messages.push(message);
+        compactedMsgs.push(message);
+      }
 
       let content = '';
       let toolCalls: Array<{ id: string; function: { name: string; arguments: string } }> = [];
@@ -719,19 +779,9 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           opts.model
         );
         req.body.stream = false;
-        const resp = await doFetch(req.url, {
-          method: 'POST',
-          headers: req.headers,
-          signal: opts.signal,
-          body: JSON.stringify(req.body)
-        });
-        if (!resp.ok) {
-          const errBody = await resp.text().catch(() => '');
-          const msg = `Anthropic 模型接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
-          emit('turn.error', { error: msg, round });
-          return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
-        }
-        const data = (await resp.json()) as any;
+        const response = await requestModel(req.url, req.headers, req.body, 'Anthropic 模型接口');
+        if (!response) continue;
+        const { data } = response;
         const pStr = String(provider);
         const thinkingProvider: 'anthropic' | 'openai' | 'gemini' =
           pStr === 'gemini' ? 'gemini' : pStr === 'anthropic' ? 'anthropic' : 'openai';
@@ -774,19 +824,9 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
           activeToolsWithMcp as any,
           { overrideModel: opts.model, stream: false, temperature: 0.1 }
         );
-        const resp = await doFetch(req.endpoint, {
-          method: 'POST',
-          headers: req.headers,
-          signal: opts.signal,
-          body: JSON.stringify(req.body)
-        });
-        if (!resp.ok) {
-          const errBody = await resp.text().catch(() => '');
-          const msg = `Gemini 模型接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
-          emit('turn.error', { error: msg, round });
-          return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
-        }
-        const data = (await resp.json()) as any;
+        const response = await requestModel(req.endpoint, req.headers, req.body, 'Gemini 模型接口');
+        if (!response) continue;
+        const { data } = response;
         const pStr = String(provider);
         const thinkingProvider: 'anthropic' | 'openai' | 'gemini' =
           pStr === 'gemini' ? 'gemini' : pStr === 'anthropic' ? 'anthropic' : 'openai';
@@ -823,19 +863,9 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             includeEncryptedReasoning: true
           }
         );
-        const resp = await doFetch(req.endpoint, {
-          method: 'POST',
-          headers: req.headers,
-          signal: opts.signal,
-          body: JSON.stringify(req.body)
-        });
-        if (!resp.ok) {
-          const errBody = await resp.text().catch(() => '');
-          const msg = `OpenAI Responses 接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
-          emit('turn.error', { error: msg, round });
-          return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
-        }
-        const data = (await resp.json()) as any;
+        const response = await requestModel(req.endpoint, req.headers, req.body, 'OpenAI Responses 接口');
+        if (!response) continue;
+        const { data } = response;
         const pStr = String(provider);
         const thinkingProvider: 'anthropic' | 'openai' | 'gemini' =
           pStr === 'gemini' ? 'gemini' : pStr === 'anthropic' ? 'anthropic' : 'openai';
@@ -861,25 +891,15 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
       } else {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
-        const resp = await doFetch(endpoint, {
-          method: 'POST',
-          headers,
-          signal: opts.signal,
-          body: JSON.stringify({
-            model: opts.model,
-            temperature: 0.1,
-            messages: compactedMsgs,
-            tools: activeToolsWithMcp,
-            tool_choice: 'auto'
-          })
+        const response = await requestModel(endpoint, headers, {
+          model: opts.model,
+          temperature: 0.1,
+          messages: compactedMsgs,
+          tools: activeToolsWithMcp,
+          tool_choice: 'auto'
         });
-        if (!resp.ok) {
-          const errBody = await resp.text().catch(() => '');
-          const msg = `模型接口返回 HTTP ${resp.status}: ${errBody.slice(0, 300)}`;
-          emit('turn.error', { error: msg, round });
-          return { ok: false, cwd, provider, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, usage: totalUsage, updatedMessages: snapshotHistory(), events, error: msg };
-        }
-        const data = (await resp.json()) as any;
+        if (!response) continue;
+        const { data } = response;
         const pStr = String(provider);
         const thinkingProvider: 'anthropic' | 'openai' | 'gemini' =
           pStr === 'gemini' ? 'gemini' : pStr === 'anthropic' ? 'anthropic' : 'openai';
@@ -904,7 +924,17 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
         }
       }
 
+      // An in-flight reply was generated without the latest instructions.
+      // Drop it before accepting an answer or dispatching any of its tools.
+      // Responses API must not chain from a discarded function_call either.
+      opts.signal?.throwIfAborted();
+      if (pendingCount()) {
+        lastResponseId = undefined;
+        continue;
+      }
+
       if (toolCalls.length === 0) {
+        if (!content.trim() && !opts.outputSchema) return failed('模型未返回有效回复或工具调用，请重试。');
         finalOutput = content;
         if (opts.outputSchema) {
           const parsed = extractJsonCandidate(finalOutput);
@@ -913,6 +943,11 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             : [parsed.error || 'JSON 解析失败'];
           const schemaValid = parsed.ok && schemaErrors.length === 0;
           emit('schema.validated', { valid: schemaValid, errors: schemaErrors });
+          opts.signal?.throwIfAborted();
+          if (pendingCount()) {
+            lastResponseId = undefined;
+            continue;
+          }
 
           if (!schemaValid && schemaRepairAttempts < 1 && round < maxRounds) {
             schemaRepairAttempts++;
@@ -971,10 +1006,18 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
         parsedToolCalls,
         (item) => isSafeParallelReadOnlyTool(item.name, item.args),
         async (item) => {
-          toolCallsCount++;
           const name = item.name;
+          const finish = (toolOk: boolean, resultText: string) => {
+            // Publish each receipt before the next sequential operation starts.
+            emit('tool.result', { id: item.id, name, ok: toolOk, preview: resultText.slice(0, 240) });
+            return { id: item.id, name, toolOk, resultText };
+          };
+          // Keep the original call/result pairing even for skipped tools.
+          if (superseded()) return finish(false, skippedReason());
+          toolCallsCount++;
           let args = item.args;
           emit('tool.call', { id: item.id, name, args });
+          if (superseded()) return finish(false, skippedReason());
 
           let resultText = '';
           let toolOk = true;
@@ -988,10 +1031,12 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
               toolName: name,
               args
             });
+            if (superseded()) return finish(false, skippedReason());
             if (preHook.blocked) {
-              toolOk = false;
-              resultText = `生命周期 Hook (PreToolUse) 拦截：${preHook.blockReason || '策略不允许执行该操作'}`;
-              return { id: item.id, name, toolOk, resultText };
+              return finish(
+                false,
+                `生命周期 Hook (PreToolUse) 拦截：${preHook.blockReason || '策略不允许执行该操作'}`
+              );
             }
             if (preHook.updatedArgs) args = preHook.updatedArgs;
 
@@ -1047,6 +1092,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
                   const reviewPlan = preparePatchHunkReview(rawPatch, 'default');
                   if (reviewPlan.hunks.length > 0) {
                     const userChoice = await opts.onApprovePatch(rawPatch, reviewPlan);
+                    if (superseded()) return finish(false, skippedReason());
                     if (userChoice.autoApproveSession) sessionAutoApprovePatches = true;
                     if (!userChoice.approved) {
                       toolOk = false;
@@ -1128,6 +1174,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
                   {
                     workspaceDir: cwd,
                     runCommand: async (command) => {
+                      if (superseded()) return { exitCode: 130, output: skippedReason(), durationMs: 0 };
                       const r = await shell.runCommand(command, currentCwd, cwd, {
                         mode: sandboxMode,
                         allowNetwork,
@@ -1195,23 +1242,18 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
             resultText = `工具执行异常：${toolErr?.message || String(toolErr)}`;
           }
 
-          return { id: item.id, name, toolOk, resultText };
+          return finish(toolOk, resultText);
         }
       );
 
       for (const br of batchResults) {
-        emit('tool.result', { id: br.id, name: br.name, ok: br.toolOk, preview: br.resultText.slice(0, 240) });
         messages.push({ role: 'tool', tool_call_id: br.id, content: br.resultText.slice(0, 10_000) });
       }
     }
 
-    const msg = `达到最大无头轮数上限 (${maxRounds})`;
-    emit('turn.error', { error: msg, rounds });
-    return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events, error: msg };
-  } catch (err: any) {
-    const msg = err?.message || String(err);
-    emit('turn.error', { error: msg, rounds });
-    return { ok: false, cwd, model: opts.model, sandboxMode, rounds, toolCallsCount, finalOutput, updatedMessages: snapshotHistory(), events, error: msg };
+    return failed(`达到最大无头轮数上限 (${maxRounds})`);
+  } catch (err) {
+    return failed(err instanceof Error ? err.message : String(err));
   } finally {
     await mcpManager.disposeAll().catch(() => {});
     await runLifecycleHooks({

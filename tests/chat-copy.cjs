@@ -9,17 +9,25 @@ const { ipcMain } = require('electron');
 
 module.exports = async function checkChatCopy(win, root, scratch, copied) {
   const prompt = '我的提问可以复制吗？';
+  const supplement = '请保留表格里的公式。';
   const code = 'const example = "文字 & <符号>";';
   const reply = '回复可以复制。\n\n```js\n' + code + '\n```';
   const messages = [
     { id: 'ask', role: 'user', content: prompt, attachments: ['/private/example.pdf'] },
-    { id: 'reply', role: 'assistant', runStatus: 'answered', content: reply }
+    {
+      id: 'reply',
+      role: 'assistant',
+      runStatus: 'answered',
+      content: reply,
+      steeringNotes: [{ id: 'copy-note', text: supplement, createdAt: 1, appliedAt: 2 }]
+    }
   ];
   buildSync({
     stdin: {
       contents: `
         import { createRoot } from 'react-dom/client';
         import ConversationTab from './src/renderer/workbench/components/ConversationTab';
+        import { useWorkbenchState } from './src/renderer/workbench/useWorkbenchState';
         import './src/renderer/workbench/workbench.css';
         const model = {
           currentSessionId:'chat',currentSession:{ id:'chat',title:'Chat',messages:${JSON.stringify(messages)} },
@@ -30,6 +38,10 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
         };
         const root = createRoot(document.querySelector('main'));
         root.render(<ConversationTab model={model}/>);
+        function LiveConversation() {
+          return <ConversationTab model={useWorkbenchState()}/>;
+        }
+        window.showLiveConversation = () => root.render(<LiveConversation/>);
         window.showChecks = (message, checkpoint) => {
           const currentSession = { ...model.currentSession, messages:[model.currentSession.messages[0], message], checkpoint };
           root.render(<ConversationTab model={{ ...model, currentSession, latestTurn:message,
@@ -65,6 +77,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   try {
     for (const [selector, expected] of [
       ['.msg-user > div', prompt],
+      ['.steering-notes li > span:nth-child(2)', supplement],
       ['.md-content p', '回复可以复制。']
     ]) {
       const rect = await js(`(() => {
@@ -95,6 +108,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   for (const [selector, expected] of [
     ['[aria-label="复制提问"]', prompt],
     ['[aria-label="复制回复"]', reply],
+    ['[aria-label="复制补充要求"]', supplement],
     ['.copy-code-btn', code]
   ]) {
     const length = copied.length;
@@ -114,9 +128,10 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   })()`)
   );
   console.log(
-    'PASS 7. Native selection and copy for prompts, replies, code and Spotlight, including narrow-screen keyboard focus'
+    'PASS 7. Native selection and copy for prompts, supplements, replies, code and Spotlight, including narrow-screen keyboard focus'
   );
   await checkProjectResults(wc, js);
+  await require('./chat-steering.cjs')(wc);
 };
 
 async function checkProjectResults(wc, js) {

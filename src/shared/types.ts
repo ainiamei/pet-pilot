@@ -273,6 +273,7 @@ export interface ChatMessage {
   toolCalls?: ToolCallEntry[];
   morningActions?: MorningBriefAction[];
   quickActions?: ChatQuickAction[];
+  acceptsSteering?: boolean;
   steeringNotes?: Array<{ id: string; text: string; createdAt: number; appliedAt?: number }>;
 }
 
@@ -352,6 +353,7 @@ export interface BrowserEffectRecord {
 }
 
 export interface TaskRequirements {
+  withdrawnOutputs?: string[];
   outputs: FileOutputCheck[];
   minimumOutputs: number;
   preserve: Array<{ path: string; digest: string | null }>;
@@ -360,6 +362,7 @@ export interface TaskRequirements {
 }
 
 export interface TaskCheckpoint {
+  steeringNotes?: ChatMessage['steeringNotes'];
   project?: { cwd: string; receipts: ProjectReceipt[] };
   removedFiles?: string[];
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };

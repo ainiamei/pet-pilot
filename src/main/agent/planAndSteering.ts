@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { ChatQuickAction, ExecutionMode } from '../../shared/types';
 import type { LLMToolSpec } from './modelRouter';
 
@@ -101,11 +102,12 @@ export function filterToolsForPlanMode(tools: LLMToolSpec[]): LLMToolSpec[] {
 }
 
 export function buildPlanApprovalAction(originalPrompt: string, planSummary: string): ChatQuickAction {
-  const clippedGoal = originalPrompt.replace(/^\/plan\s*/i, '').trim().slice(0, 300);
+  // The final clause may contain the most recent correction. Keep the full user request.
+  const goal = originalPrompt.replace(/^\/plan\s*/i, '').trim();
   const clippedPlan = planSummary.trim().slice(0, 1200);
   const execPrompt = [
     `已批准刚才制定的实施方案，请现在切换为可写模式严格按计划落地实施并完成验证：`,
-    `原始需求：${clippedGoal}`,
+    `原始需求：${goal}`,
     clippedPlan ? `\n已批准计划要点：\n${clippedPlan}` : ''
   ].filter(Boolean).join('\n');
 
@@ -118,24 +120,40 @@ export function buildPlanApprovalAction(originalPrompt: string, planSummary: str
   };
 }
 
+export function createSteeringNote(text: string): SteeringNote {
+  return { id: 'steer_' + randomUUID(), text, createdAt: Date.now() };
+}
+
 /**
  * Per-session Mid-Turn Steering Queue: allows users to inject real-time course-correction
  * instructions while an agent run is actively looping, without cancelling in-flight progress.
  */
 export class TurnSteeringQueue {
   private queues = new Map<string, SteeringNote[]>();
+  private readonly listeners = new Map<string, Set<() => void>>();
+
+  /** Observe only new instructions. Call the returned function when the request ends. */
+  onEnqueue(sessionId: string, listener: () => void): () => void {
+    const listeners = this.listeners.get(sessionId) ?? new Set<() => void>();
+    listeners.add(listener);
+    this.listeners.set(sessionId, listeners);
+    return () => {
+      if (listeners.delete(listener) && !listeners.size) this.listeners.delete(sessionId);
+    };
+  }
 
   enqueue(sessionId: string, instruction: string): SteeringNote | null {
+    if (!sessionId || typeof instruction !== 'string' || instruction.length > 4000) return null;
     const text = instruction.trim();
-    if (!sessionId || !text) return null;
-    const note: SteeringNote = {
-      id: `steer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      text,
-      createdAt: Date.now()
-    };
+    if (!text) return null;
     const list = this.queues.get(sessionId) || [];
+    const last = list.at(-1);
+    if (last?.text === text) return last;
+    if (list.length >= 8) return null;
+    const note = createSteeringNote(text);
     list.push(note);
     this.queues.set(sessionId, list);
+    for (const notify of this.listeners.get(sessionId) ?? []) notify();
     return note;
   }
 
@@ -145,6 +163,10 @@ export class TurnSteeringQueue {
     this.queues.delete(sessionId);
     const now = Date.now();
     return list.map((item) => ({ ...item, appliedAt: now }));
+  }
+
+  peek(sessionId: string): readonly SteeringNote[] {
+    return this.queues.get(sessionId) ?? [];
   }
 
   peekCount(sessionId: string): number {

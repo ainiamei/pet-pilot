@@ -61,7 +61,7 @@ function orchestrate(browser, rounds, options = {}) {
   };
   const orchestrator = new AgentOrchestrator(dependencies);
   let current = 0;
-  orchestrator.modelRouter.streamChatWithTools = async (_config, messages, tools, onDelta) => {
+  if (rounds) orchestrator.modelRouter.streamChatWithTools = async (_config, messages, tools, onDelta, signal) => {
     if (tools.length === 1 && tools[0].function.name === 'report_browser_evidence') {
       const input = JSON.parse(messages.at(-1).content);
       const proposal = await options.browserReview?.(input, tools);
@@ -70,7 +70,7 @@ function orchestrate(browser, rounds, options = {}) {
     }
     const next = rounds[current++];
     if (next === undefined) throw new Error('Unexpected model request at round ' + current);
-    const reply = typeof next === 'function' ? await next(messages, tools, onDelta) : next;
+    const reply = typeof next === 'function' ? await next(messages, tools, onDelta, signal) : next;
     const content = typeof reply === 'string' ? reply : '';
     if (content) onDelta(content);
     return {
@@ -3388,6 +3388,7 @@ const server = createServer((request, response) => {
 });
 
 require('./project-verification.cjs')({ test, scratch, orchestrate });
+require('./live-steering.cjs')({ test, scratch, orchestrate, currentContents });
 
 server.listen(0, '127.0.0.1', async () => {
   let browser;
@@ -3395,7 +3396,7 @@ server.listen(0, '127.0.0.1', async () => {
     await app.whenReady();
     const origin = 'http://127.0.0.1:' + server.address().port;
     browser = new SemanticBrowserEngine();
-    const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-7])$/.test(arg));
+    const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-8])$/.test(arg));
     const measurements = [];
     for (const { name, run } of cases) {
       if (stages.length && !stages.includes(name.split('.')[0])) continue;

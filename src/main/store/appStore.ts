@@ -209,6 +209,7 @@ export class AppStore {
         for (const session of this.sessions) {
           for (const message of session.messages ?? []) {
             if (message.runStatus !== 'running') continue;
+            delete message.acceptsSteering;
             message.runStatus = 'stopped';
             message.failed = true;
             message.content += '\n应用关闭时，本轮任务尚未完成。';

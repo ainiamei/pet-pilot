@@ -182,11 +182,13 @@ type Page = typeof navigation[number]['id'];
 
 interface ComposerDraft {
   prompt: string;
+  promptRevision?: number;
   attachments: string[];
   images: PastedImage[];
   mode: ExecutionMode;
   skillId?: string;
   error: string;
+  steeringPending?: boolean;
 }
 
 const emptyDraft: ComposerDraft = { prompt: '', attachments: [], images: [], mode: 'auto', error: '' };
@@ -239,6 +241,7 @@ export function useWorkbenchState() {
     : commandChoices(promptInput, availableSkills, permissions.platform === 'darwin', settings?.slashWorkflows, claudeCommands);
   const selectedSkill = availableSkills.find((item) => item.id === draft.skillId);
   const submitting = useRef('');
+  const steeringRequests = useRef(new Set<string>());
   const voiceSession = useRef('');
   const updateDraft = (
     change: Partial<ComposerDraft> | ((value: ComposerDraft) => Partial<ComposerDraft>),
@@ -246,7 +249,11 @@ export function useWorkbenchState() {
   ) => {
     setDrafts((all) => {
       const current = all[id] ?? emptyDraft;
-      return { ...all, [id]: { ...current, ...(typeof change === 'function' ? change(current) : change) } };
+      const patch = typeof change === 'function' ? change(current) : change;
+      const next = { ...current, ...patch };
+      // Replacing text with the same words while IPC is in flight still creates a new draft.
+      if (patch.prompt !== undefined) next.promptRevision = (current.promptRevision ?? 0) + 1;
+      return { ...all, [id]: next };
     });
   };
   const [browserState, setBrowserState] = useState<ControlledBrowserState>();
@@ -740,7 +747,8 @@ export function useWorkbenchState() {
   };
 
   const handleSend = async (overridePrompt?: string, approvedQueries?: string[], overrideMode?: ExecutionMode) => {
-    if (!desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current) return;
+    if (!desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current ||
+        steeringRequests.current.has(draftId)) return;
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
     if (!text) return;
@@ -914,6 +922,31 @@ export function useWorkbenchState() {
   const runningElsewhere = isBusy && presence.sessionId && presence.sessionId !== currentSessionId;
   const lastMessage = currentSession?.messages.at(-1);
   const latestTurn = lastMessage?.role === 'assistant' ? lastMessage : undefined;
+  // Steering is text-only. Never strip files or reinterpret a slash command as a note.
+  const steeringTarget = desktopAvailable && currentSessionId && latestTurn?.runStatus === 'running' &&
+    latestTurn.acceptsSteering === true && !attachments.length && !pastedImages.length && !selectedSkill &&
+    !researchPlan && !promptInput.trimStart().startsWith('/') ? latestTurn.id : undefined;
+  const steerCurrentTurn = async () => {
+    const instruction = promptInput.trim();
+    if (!steeringTarget || !instruction || compacting || pastingImages || replayingSkill ||
+        submitting.current === draftId || steeringRequests.current.has(draftId)) return;
+    // Guard before awaiting IPC, even when two events arrive in the same render.
+    steeringRequests.current.add(draftId);
+    updateDraft({ steeringPending: true, error: '' });
+    try {
+      const result = await window.pilotAPI.steerAgentRun(currentSessionId, instruction, steeringTarget);
+      if (result?.ok !== true || result.active !== true) {
+        updateDraft({ error: result?.error || '当前任务没有接收补充，请确认任务状态后再发送。' });
+        return;
+      }
+      updateDraft((current) => current.promptRevision === draft.promptRevision ? { prompt: '' } : {});
+    } catch {
+      updateDraft({ error: '无法确认补充是否送达，请先查看任务里的补充记录。' });
+    } finally {
+      steeringRequests.current.delete(draftId);
+      updateDraft({ steeringPending: false });
+    }
+  };
   const pendingEntry = submittedTurns[draftId];
   const pendingTurn = pendingEntry && (!pendingEntry.executionId || (
     !currentSession?.messages.some((message) => message.executionId === pendingEntry.executionId) &&
@@ -981,7 +1014,8 @@ export function useWorkbenchState() {
     setParallelGoalSeed, setPastingImages, setPermissions, setPluginState, setResearchPlan,
     setResearchSelection, setSessions, setSettings, setShowInspector, setShowJsonImport,
     setSpriteDraft, setUpdateFeedInput, setUpdaterState, settings, showInspector, showJsonImport,
-    sidebarOpen, spriteDraft, stopTurn, stopTurnId, tierLabelMap, toggleRealtimeCompanion, toggleVoiceInput,
+    sidebarOpen, spriteDraft, steerCurrentTurn: steeringTarget ? steerCurrentTurn : undefined,
+    steeringPending: draft.steeringPending, stopTurn, stopTurnId, tierLabelMap, toggleRealtimeCompanion, toggleVoiceInput,
     toolbarNavigation, totalPluginTools, turnRunning, updateDraft, updateFeedInput,
     updaterState, useSession, vadCallbacksRef, workspaceName, workspacePath,
   };

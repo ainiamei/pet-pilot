@@ -233,10 +233,16 @@ export function protectOriginalFiles(
   requirements: TaskRequirements,
   destinations: Array<string | undefined>
 ) {
-  if (!requirements.preserve.length) return;
+  if (!requirements.preserve.length && !requirements.withdrawnOutputs?.length) return;
   const protectedIds = new Set(requirements.preserve.map((item) => fileIdentity(item.path)));
+  const retired = new Set(requirements.withdrawnOutputs?.map(fileIdentity));
   for (const destination of destinations) {
-    if (destination && protectedIds.has(fileIdentity(destination))) {
+    if (!destination) continue;
+    const target = fileIdentity(destination);
+    if (retired.has(target)) {
+      throw new Error('用户已取消该交付路径，已拦截写入。请使用最新要求中的文件名。');
+    }
+    if (protectedIds.has(target)) {
       throw new Error('用户要求保留该原始文件，已阻止覆盖。请另存副本。');
     }
   }

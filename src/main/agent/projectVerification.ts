@@ -178,6 +178,13 @@ export class ProjectVerification {
     }
   }
 
+  addRequirements(instruction: string) {
+    for (const item of requestedChecks(instruction, this.state.cwd)) {
+      if (!this.required.some((prior) => prior.kind === item.kind && (!item.key || prior.key === item.key)))
+        this.required.push(item);
+    }
+  }
+
   record(event: CheckEvent) {
     const kind = commandKind(event.command) ?? event.kind;
     if (!kind) return;

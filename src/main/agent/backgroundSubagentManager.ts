@@ -38,6 +38,7 @@ export interface BackgroundSubagentRecord {
   finishedAt?: number;
   durationMs?: number;
   outputLog: string[];
+  pendingInput?: string[];
   finalResult?: string;
   error?: string;
   changedFiles?: string[];
@@ -62,6 +63,7 @@ interface InternalTaskEntry {
   record: BackgroundSubagentRecord;
   controller: AbortController;
   steeringQueue: TurnSteeringQueue;
+  accepting: boolean;
   promise: Promise<BackgroundSubagentRecord>;
 }
 
@@ -124,7 +126,7 @@ export class BackgroundSubagentManager {
       opts?.onUpdate?.(this.cloneRecord(record));
     };
 
-    const promise = (async (): Promise<BackgroundSubagentRecord> => {
+    const run = async (): Promise<BackgroundSubagentRecord> => {
       try {
         const out = await runner({
           taskId,
@@ -137,6 +139,9 @@ export class BackgroundSubagentManager {
         if (controller.signal.aborted) {
           record.status = 'stopped';
           record.error = record.error || '任务已被用户手动终止';
+        } else if (steeringQueue.peekCount(taskId)) {
+          record.status = 'failed';
+          record.error = '任务结束时仍有补充要求未执行，请核对后继续。';
         } else {
           record.status = 'completed';
           record.finalResult = out.result;
@@ -153,6 +158,11 @@ export class BackgroundSubagentManager {
           record.error = err?.message || String(err);
         }
       } finally {
+        const pending = steeringQueue.peek(taskId);
+        if (pending.length) {
+          record.pendingInput = pending.map((note) => note.text);
+          steeringQueue.clear(taskId);
+        }
         record.finishedAt = Date.now();
         record.durationMs = record.finishedAt - record.startedAt;
 
@@ -186,9 +196,16 @@ export class BackgroundSubagentManager {
         opts?.onComplete?.(snap);
       }
       return this.cloneRecord(record);
-    })();
+    };
 
-    this.tasks.set(taskId, { record, controller, steeringQueue, promise });
+    // Register before the first progress callback. Start in the same call so
+    // the runner can subscribe to an immediate stop before spawn returns.
+    let start!: () => void;
+    const promise = new Promise<BackgroundSubagentRecord>((resolve) => {
+      start = () => resolve(run());
+    });
+    this.tasks.set(taskId, { record, controller, steeringQueue, accepting: true, promise });
+    start();
     return { taskId, status: 'running' };
   }
 
@@ -248,6 +265,10 @@ export class BackgroundSubagentManager {
           signal,
           fetchImpl: llmOpts.fetchImpl,
           onEvent: (ev) => {
+            if (ev.type === 'turn.completed' || ev.type === 'turn.error') {
+              const entry = this.tasks.get(taskId);
+              if (entry) entry.accepting = false;
+            }
             if (ev.type === 'tool.call') {
               appendLog(`🔧 [${String(ev.payload.name || '')}] ${JSON.stringify(ev.payload.args || {}).slice(0, 120)}`);
             } else if (ev.type === 'tool.result') {
@@ -286,11 +307,19 @@ export class BackgroundSubagentManager {
     if (entry.record.status !== 'running') {
       return { ok: false, queued: 0, error: `子代理 [${taskId}] 已处于 ${entry.record.status} 状态，无法注入新指令` };
     }
-    const text = String(message || '').trim();
-    if (!text) return { ok: false, queued: 0, error: '指令内容不能为空' };
-    entry.steeringQueue.enqueue(taskId, text);
+    const before = entry.steeringQueue.peekCount(taskId);
+    if (!entry.accepting || entry.controller.signal.aborted) {
+      return { ok: false, queued: before, error: '子代理正在结束，无法接收补充要求。' };
+    }
+    if (typeof message !== 'string' || !message.trim()) {
+      return { ok: false, queued: before, error: '指令内容不能为空' };
+    }
+    const accepted = entry.steeringQueue.enqueue(taskId, message);
+    if (!accepted) return { ok: false, queued: before, error: '补充要求过长或待处理队列已满。' };
     const queued = entry.steeringQueue.peekCount(taskId);
-    entry.record.outputLog.push(`📨 [主代理注入指令] ${text.slice(0, 180)}`);
+    if (queued > before && entry.record.outputLog.length < 500) {
+      entry.record.outputLog.push(`📨 [主代理注入指令] ${accepted.text.slice(0, 180)}`);
+    }
     return { ok: true, queued };
   }
 
@@ -340,6 +369,7 @@ export class BackgroundSubagentManager {
     return {
       ...rec,
       outputLog: [...rec.outputLog],
+      ...(rec.pendingInput ? { pendingInput: [...rec.pendingInput] } : {}),
       changedFiles: rec.changedFiles ? [...rec.changedFiles] : undefined
     };
   }
@@ -358,6 +388,7 @@ export class BackgroundSubagentManager {
     lines: string[];
     nextOffset: number;
     finalResult?: string;
+    pendingInput?: string[];
     error?: string;
   }> {
     const entry = this.tasks.get(taskId);
@@ -378,13 +409,15 @@ export class BackgroundSubagentManager {
       lines,
       nextOffset: entry.record.outputLog.length,
       finalResult: entry.record.finalResult,
+      ...(entry.record.pendingInput ? { pendingInput: [...entry.record.pendingInput] } : {}),
       error: entry.record.error
     };
   }
 
   stop(taskId: string): boolean {
     const entry = this.tasks.get(taskId);
-    if (!entry || entry.record.status !== 'running') return false;
+    if (!entry || !entry.accepting || entry.record.status !== 'running') return false;
+    entry.accepting = false;
     entry.controller.abort();
     entry.record.status = 'stopped';
     entry.record.finishedAt = Date.now();

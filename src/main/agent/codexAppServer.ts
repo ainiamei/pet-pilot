@@ -230,7 +230,7 @@ export function exportCliThreadTranscript(
 export class CodexAppServer {
   readonly store: CliThreadStore;
   private steeringQueue = new TurnSteeringQueue();
-  private activeControllers = new Map<string, AbortController>();
+  private activeTurns = new Map<string, { controller: AbortController; accepting: boolean }>();
   private subscribers = new Set<(note: JsonRpcNotification) => void>();
   private defaults: { baseUrl?: string; apiKey?: string; model?: string; fetchImpl?: typeof fetch };
 
@@ -267,7 +267,7 @@ export class CodexAppServer {
   }
 
   async handleRpc(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
-    const id = req.id ?? null;
+    const id = req?.id ?? null;
     if (!req || req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
       return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 Request' } };
     }
@@ -331,29 +331,31 @@ export class CodexAppServer {
         }
 
         case 'thread/delete': {
-          const deleted = this.store.delete(String(p.threadId || ''));
+          const tid = String(p.threadId || '');
+          const thread = this.store.get(tid);
+          if (thread && this.activeTurns.has(thread.id)) {
+            throw Object.assign(new Error('该会话正在执行，请先中断再删除。'), { code: -32009 });
+          }
+          const deleted = this.store.delete(tid);
           result = { deleted };
           break;
         }
 
         case 'turn/steer': {
-          const tid = String(p.threadId || '');
-          const instruction = String(p.instruction || '').trim();
-          const active = this.activeControllers.has(tid);
-          if (!active || !instruction) {
-            result = { ok: false, active, queued: this.steeringQueue.peekCount(tid) };
-          } else {
-            this.steeringQueue.enqueue(tid, instruction);
-            result = { ok: true, active: true, queued: this.steeringQueue.peekCount(tid) };
-          }
+          const tid = typeof p.threadId === 'string' ? p.threadId : '';
+          const active = this.activeTurns.get(tid)?.accepting === true;
+          const accepted =
+            active && typeof p.instruction === 'string' && this.steeringQueue.enqueue(tid, p.instruction);
+          result = { ok: Boolean(accepted), active, queued: this.steeringQueue.peekCount(tid) };
           break;
         }
 
         case 'turn/interrupt': {
-          const tid = String(p.threadId || '');
-          const ctrl = this.activeControllers.get(tid);
-          if (ctrl) {
-            ctrl.abort();
+          const tid = typeof p.threadId === 'string' ? p.threadId : '';
+          const turn = this.activeTurns.get(tid);
+          if (turn?.accepting) {
+            turn.accepting = false;
+            turn.controller.abort();
             result = { ok: true, interrupted: true };
           } else {
             result = { ok: false, interrupted: false };
@@ -362,10 +364,13 @@ export class CodexAppServer {
         }
 
         case 'turn/start': {
-          const tid = String(p.threadId || '');
+          const tid = typeof p.threadId === 'string' ? p.threadId : '';
           const thread = this.store.get(tid);
           if (!thread) throw Object.assign(new Error(`Thread not found: ${tid}`), { code: -32004 });
-          const prompt = String(p.prompt || '').trim();
+          if (this.activeTurns.has(thread.id)) {
+            throw Object.assign(new Error('该会话已有任务正在执行，请用 turn/steer 补充要求。'), { code: -32009 });
+          }
+          const prompt = typeof p.prompt === 'string' ? p.prompt.trim() : '';
           if (!prompt) throw Object.assign(new Error('prompt is required'), { code: -32602 });
 
           const baseUrl = String(p.baseUrl || thread.baseUrl || this.defaults.baseUrl || process.env.PETPILOT_API_BASE || process.env.OPENAI_BASE_URL || '');
@@ -373,8 +378,8 @@ export class CodexAppServer {
           const model = String(p.model || thread.model || this.defaults.model || process.env.PETPILOT_MODEL || 'qwen-plus');
           if (!baseUrl) throw Object.assign(new Error('baseUrl is required (pass params.baseUrl or PETPILOT_API_BASE)'), { code: -32602 });
 
-          const ctrl = new AbortController();
-          this.activeControllers.set(thread.id, ctrl);
+          const turn = { controller: new AbortController(), accepting: true };
+          this.activeTurns.set(thread.id, turn);
           try {
             const runRes = await runHeadlessCodexAgent({
               prompt,
@@ -389,13 +394,25 @@ export class CodexAppServer {
               initialMessages: thread.messages,
               threadId: thread.id,
               steeringQueue: this.steeringQueue,
-              signal: ctrl.signal,
+              signal: turn.controller.signal,
               fetchImpl: this.defaults.fetchImpl,
               onEvent: (event: HeadlessAgentEvent) => {
+                // Keep the writer lock through cleanup/save, but close input before
+                // listeners see the terminal event and attempt a late submission.
+                if (event.type === 'turn.completed' || event.type === 'turn.error') turn.accepting = false;
                 this.broadcast('event', { threadId: thread.id, event });
               }
             });
 
+            const pending = this.steeringQueue.peek(thread.id);
+            if (pending.length) {
+              const text = pending.map((note) => note.text).join('\n');
+              const content = `【上次未处理的补充要求，仅供参考，请按本轮最新指示决定是否继续】\n${text}`;
+              runRes.updatedMessages = [
+                ...(runRes.updatedMessages ?? thread.messages),
+                { role: 'user', content }
+              ];
+            }
             if (runRes.updatedMessages) {
               thread.messages = runRes.updatedMessages.slice(-80);
             }
@@ -406,7 +423,7 @@ export class CodexAppServer {
             this.store.save(thread);
             result = { threadId: thread.id, turnCount: thread.turnCount, ...runRes };
           } finally {
-            this.activeControllers.delete(thread.id);
+            this.activeTurns.delete(thread.id);
             this.steeringQueue.clear(thread.id);
           }
           break;

@@ -47,7 +47,7 @@ jobs:
         run: npm run build:mac-driver
       - run: npm run build
       - run: npm run test:dispatch
-      - run: npm run test:computer-use -- 3 5 10 11 16 17
+      - run: npm run test:computer-use -- 3 5 10 11 16 17 18
       - run: npm run test:harness
       - name: Prepare pinned Chrome for Testing
         shell: bash

@@ -44,6 +44,7 @@ import { checkOfflineModelFile, getBundledTextRuntimeState, managedOfflineModels
 import { installQwen35VisionProjector, offlineVisionModelName, offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
+import { routeSteering } from './agent/liveSteering';
 import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type TaskInput } from './agent/durableTasks';
 import { recordRegression } from './agent/regressionFeedback';
 import { queueHarnessReplay } from './agent/harnessLearning';
@@ -1261,7 +1262,7 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
   return job;
 }
 
-function registerIPC(): void {
+function registerIPC(workers: readonly AgentOrchestrator[]): void {
   ipcMain.handle('pilot:get-init-state', async () => {
     const permissions = await osDriver.checkPermissions();
     const displays = screen.getAllDisplays().map((d, index) => ({
@@ -1881,9 +1882,7 @@ function registerIPC(): void {
     return true;
   });
 
-  ipcMain.handle('pilot:steer-run', (_e, data: { sessionId: string; instruction: string }) => {
-    return orchestrator.steerActiveRun(data.sessionId, data.instruction);
-  });
+  ipcMain.handle('pilot:steer-run', (_e, data: unknown) => routeSteering(workers, data));
 
   registerCodexIpc({ store, broadcastToAll });
   registerLicenseIpc({ getLicenseStore: () => licenseStore, broadcastToAll });
@@ -2703,7 +2702,7 @@ app.whenReady().then(() => {
     }
   });
 
-  registerIPC();
+  registerIPC(Object.values(workers));
   setupMacDockAndAppMenu();
   setupTray();
   createPetWindow();

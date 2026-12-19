@@ -345,7 +345,8 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
     queuedTurnCount, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner, scheduledTurn, selectedSkill,
     setActiveArtifact, setCommandIndex, setCommandsDismissed, setCurrentSessionId,
     setInspectorTab, setPastingImages, setResearchPlan, setResearchSelection, setSettings,
-    setShowInspector, settings, showInspector, stopTurnId, stopTurn, toggleVoiceInput, toolbarNavigation,
+    setShowInspector, settings, showInspector, steerCurrentTurn, steeringPending, stopTurnId, stopTurn,
+    toggleVoiceInput, toolbarNavigation,
     turnRunning, updateDraft, useSession,
   } = model;
   const scroller = useRef<HTMLDivElement>(null);
@@ -399,6 +400,15 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const runStatusText = approval ? '等待你的审批' : (isBusy && currentPresence?.statusText) ||
     (latestTurn?.content ? '正在回复…' : '正在准备回复…');
   const submitPending = Boolean(pendingTurn && !pendingTurn.executionId);
+  const hasFiles = Boolean(attachments.length || pastedImages.length);
+  const submitDisabled = !desktopAvailable || submitPending || steeringPending || pastingImages || compacting ||
+    Boolean(replayingSkill) || (!promptInput.trim() && !hasFiles) || Boolean(stopTurnId && stopping === stopTurnId);
+  const queueNext = turnRunning && !promptInput.trimStart().startsWith('/') && !researchPlan;
+  const submitComposer = () => {
+    if (submitDisabled) return;
+    if (steerCurrentTurn) void steerCurrentTurn();
+    else void handleSend();
+  };
   const checkpoint = currentSession?.checkpoint;
   const resumeTarget = desktopAvailable && checkpoint && currentSession?.messages.some((message) =>
     message.role === 'user' && message.id === checkpoint.userMessageId)
@@ -679,24 +689,21 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 <TurnActivity message={msg} sessionId={currentSession.id} model={model}
                   plan={msg.id === latestTurn?.id && msg.runStatus === 'running' ? activePlan : []}
                   workers={msg.id === latestTurn?.id && msg.runStatus === 'running' ? activeWorkers : []} />
-                {Boolean(msg.steeringNotes?.length) && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
-                    {msg.steeringNotes?.map((note) => (
-                      <span
-                        key={note.id}
-                        style={{
-                          fontSize: 11,
-                          padding: '2px 8px',
-                          borderRadius: 999,
-                          background: 'var(--bg-subtle, rgba(99,102,241,0.12))',
-                          border: '1px solid var(--border-subtle, rgba(99,102,241,0.3))'
-                        }}
-                      >
-                        🎯 实时纠偏：{note.text}
-                      </span>
-                    ))}
-                  </div>
-                )}
+                {msg.steeringNotes?.length ? (
+                  <ul className="steering-notes" aria-label="本轮补充" aria-live="polite" aria-relevant="additions text">
+                    {msg.steeringNotes.map((note) => {
+                      const applied = Number.isFinite(note.appliedAt);
+                      const waiting = msg.runStatus === 'running';
+                      return <li key={note.id}>
+                        <span className={applied ? 'applied' : waiting ? 'pending' : 'unhandled'}>
+                          {applied ? '已送入处理' : waiting ? '待处理' : '未处理'}
+                        </span>
+                        <span>{note.text}</span>
+                        <CopyMessage text={note.text} label="复制补充要求" notify={flashBanner} />
+                      </li>;
+                    })}
+                  </ul>
+                ) : null}
                 {Array.isArray(msg.thinkingBlocks) && msg.thinkingBlocks.length > 0 && (
                   <details
                     className="thinking-disclosure"
@@ -1030,7 +1037,8 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           <textarea
             ref={composerInput}
             className="composer-textarea"
-            placeholder={selectedSkill ? '输入要交给该技能的任务…' : '提问、交代任务，输入 / 查看命令，或 @ 引用文件 / diff / skill…'}
+            placeholder={steerCurrentTurn ? '补充当前任务，按 Enter 发送，或选择排队留到下一轮…' :
+              selectedSkill ? '输入要交给该技能的任务…' : '提问、交代任务，输入 / 查看命令，或 @ 引用文件 / diff / skill…'}
             aria-autocomplete="list"
             aria-controls={commandOptions.length ? 'composer-commands' : undefined}
             aria-activedescendant={commandOptions.length ? `composer-command-${Math.min(commandIndex, commandOptions.length - 1)}` : undefined}
@@ -1061,7 +1069,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             }}
             value={promptInput}
             onChange={(e) => {
-              updateDraft({ prompt: e.target.value });
+              updateDraft({ prompt: e.target.value, error: '' });
               setCommandIndex(0);
               setCommandsDismissed(false);
             }}
@@ -1076,8 +1084,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
               }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
+                if (e.repeat) return;
                 if (commandOptions.length) chooseCommand(commandOptions[Math.min(commandIndex, commandOptions.length - 1)]);
-                else void handleSend();
+                else submitComposer();
               }
             }}
           />
@@ -1175,40 +1184,36 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   {stopping === stopTurnId ? '正在停止…' : '停止'}
                 </button>
               )}
-              {stopTurn && currentSessionId && promptInput.trim() && (
+              {steerCurrentTurn && (
                 <button
                   type="button"
-                  className="btn"
-                  title="不停机立即注入纠偏指令，Agent 将在下一步推理前吸收"
-                  onClick={async () => {
-                    const text = promptInput.trim();
-                    if (!text) return;
-                    const res = await window.pilotAPI.steerAgentRun?.(currentSessionId, text);
-                    if (res?.ok) {
-                      updateDraft({ prompt: '' });
-                      flashBanner(`🎯 已注入实时纠偏（待吸收 ${res.queued} 条）`);
-                    } else {
-                      flashBanner('当前任务已进入收尾阶段，已改为常规发送');
-                      void handleSend();
-                    }
-                  }}
-                >
-                  🎯 实时纠偏
-                </button>
-              )}
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={!desktopAvailable || submitPending ||
-                    (!promptInput.trim() && !attachments.length && !pastedImages.length) || pastingImages || compacting || Boolean(replayingSkill)}
+                  className="btn btn-ghost queue-turn-button"
+                  disabled={submitDisabled}
+                  title="当前任务结束后再处理这条消息"
+                  aria-label="排队到下一轮"
                   onClick={() => {
                     composerInput.current?.focus({ preventScroll: true });
                     void handleSend();
                   }}
                 >
-                  <span>{submitPending ? '正在提交…' : '发送'}</span>
-                  <WorkbenchIcon name="send" />
+                  排队
                 </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={submitDisabled}
+                aria-keyshortcuts={commandOptions.length ? undefined : 'Enter'}
+                title={steerCurrentTurn ? '补充当前任务，下一步处理' : queueNext ? '当前任务结束后再处理这条消息' : undefined}
+                onClick={() => {
+                  composerInput.current?.focus({ preventScroll: true });
+                  submitComposer();
+                }}
+              >
+                <span>{steeringPending ? '补充中…' : submitPending ? '正在提交…' :
+                  steerCurrentTurn ? '补充当前任务' : queueNext ? '排队' : '发送'}</span>
+                <WorkbenchIcon name="send" />
+              </button>
             </div>
           </div>
         </div>
