@@ -1,3 +1,6 @@
+import { assertTaskPath } from './taskPath';
+import { selectTransaction } from './turnUndo';
+import { getSharedUndoLedger } from '../store/undoLedger';
 import type { LiveCommands } from './liveCommands';
 import { sanitizeCommandText } from './commandOutput';
 import { canonicalResearchUrl, searchResearchWeb } from '../research/publicWeb';
@@ -7,7 +10,6 @@ import { evaluateHybridEscalation } from './hybridEscalation';
 import { adviseSelfHealingFallback, distillWorkflowFromTurn } from './skillDistiller';
 import { compactToolSpecsForLocalModel, packSystemPromptSections } from './contextBudget';
 import { appendTurnTelemetry, type TelemetryRouteKind } from '../store/telemetryStore';
-import { getSharedUndoLedger } from '../store/undoLedger';
 import { buildCodexProjectPromptBlock } from './projectContext';
 import { buildAgentSkillsIndexPrompt } from './agentSkillsLoader';
 import { loadLifecycleHooks, runLifecycleHooks } from './lifecycleHooks';
@@ -220,31 +222,6 @@ type TaskRequest = {
   queuedAt?: number;
   sourceContext?: string;
 };
-
-function assertTaskPath(workspace: string, candidate: string) {
-  const lexicalRoot = path.resolve(workspace);
-  const root = fs.realpathSync(workspace);
-  const boundary = (target: string) => {
-    const relative = path.relative(root, target);
-    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
-      throw new Error('隔离任务只可处理本次任务目录中的文件。');
-    }
-  };
-  const lexicalTarget = path.resolve(lexicalRoot, candidate);
-  const lexicalRelative = path.relative(lexicalRoot, lexicalTarget);
-  let current = path.resolve(root, lexicalRelative);
-  if (path.isAbsolute(lexicalRelative)) throw new Error('隔离任务只可处理本次任务目录中的文件。');
-  boundary(current);
-  while (!fs.existsSync(current)) {
-    try {
-      if (fs.lstatSync(current).isSymbolicLink()) throw new Error('隔离任务路径不能使用悬空符号链接。');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-    current = path.dirname(current);
-  }
-  boundary(fs.realpathSync(current));
-}
 
 function operationId(name: string, args: Record<string, unknown>, cwd: string): string {
   const normalized = { ...args };
@@ -583,6 +560,10 @@ export class AgentOrchestrator {
     const confirmMessage = (name === 'verified_im_send' || name === 'wechat_send') && aiSettings.confirmVerifiedDesktopMessages;
     const approvalPolicy = confirmMessage ? 'on-request' : resolveEffectiveApprovalPolicy({ ...aiSettings, requireApprovalForSensitive: enabled });
     if (this.activeSteering?.changed) return '已收到补充，原步骤未执行。';
+    const undo = name === 'undo_last_action' && args.action === 'rollback';
+    const transaction = undo ? selectTransaction(getSharedUndoLedger(path.dirname(this.store.getWorkflowFile())), session, args.txId) : undefined;
+    if (undo && (!transaction || transaction.rolledBackAt)) return '当前会话中没有匹配的可撤销记录。';
+    if (transaction) args.txId = transaction.id;
     const preview = enabled || name === 'browser_control' ? await actionPreview(name, args, cwd, this.browserEngine, this.osDriver) : undefined;
     const approvalPreview = preview?.bindOnly ? undefined : preview;
     const safety = approvalPreview ?? await evaluateToolSafety(name, args, session.workspaceDir, enabled, {
@@ -618,7 +599,7 @@ export class AgentOrchestrator {
     const approval: ApprovalRequest = {
       id: randomUUID(), sessionId: session.id, toolName: name,
       title: workflowPlugin && !preview ? '确认流程调用已连接的工具' : safety.title,
-      detail: workflowPlugin && !preview ? `工具  ${name}\n请确认当前连接账号与请求操作。` : safety.detail,
+      detail: transaction ? transaction.label + '（' + transaction.ops.length + ' 项）' : workflowPlugin && !preview ? `工具  ${name}\n请确认当前连接账号与请求操作。` : safety.detail,
       riskLevel: 'riskLevel' in safety && safety.riskLevel === 'medium' ? 'medium' : 'high',
       createdAt: Date.now(),
       rememberPrefix,
@@ -3280,11 +3261,19 @@ ${message.attachmentDescription}` : '';
                   this.onSessionUpdate(session!);
                 },
                 onFileDiff: (diff) => {
-                  session!.fileDiffs.unshift(diff);
-                  if (session!.fileDiffs.length > 25) {
-                    session!.fileDiffs = session!.fileDiffs.slice(0, 25);
-                  }
+                  session!.fileDiffs.unshift({ ...diff, messageId: assistantMsg.id });
+                  this.store.removeExpiredSnapshots?.(session!);
+                  this.store.upsertSession(session!, true);
                   this.onSessionUpdate(session!);
+                },
+                undoSession: session!,
+                onUndoTransaction: (transaction) => {
+                  if (assistantMsg.quickActions?.some((action) => action.undoTxId === transaction.id)) return;
+                  (assistantMsg.undoTransactionIds ??= []).push(transaction.id);
+                  assistantMsg.quickActions = [...(assistantMsg.quickActions ?? []), {
+                    id: 'undo_' + transaction.id, label: '撤销「' + transaction.label + '」',
+                    kind: 'undo_transaction', undoTxId: transaction.id
+                  }];
                 },
                 userPromptHint: steering.prompt(original.content),
                 signal: abortController.signal
@@ -3416,7 +3405,10 @@ ${message.attachmentDescription}` : '';
 
 
               callEntry.status = out.outcome === 'blocked' ? 'error' : 'done';
-              if (out.quickActions?.length) assistantMsg.quickActions = out.quickActions;
+              if (out.quickActions?.length) assistantMsg.quickActions = [
+                ...(assistantMsg.quickActions ?? []).filter((action) => action.kind === 'undo_transaction'),
+                ...out.quickActions
+              ];
               if (tc.name === 'im_messenger' && out.imDispatchId && out.outcome === 'ok') {
                 callEntry.verification = 'receipt';
                 if (recorded) {
@@ -3746,26 +3738,6 @@ ${message.attachmentDescription}` : '';
             this.store.upsertSession(session);
             this.onSessionUpdate(session);
           }
-        }
-        // P1-3: Attach 1-click unified Undo Ledger rollback pill if this turn recorded reversible mutations
-        if (!assistantMsg.quickActions?.some((a) => a.kind === 'undo_transaction')) {
-          try {
-            const ledger = getSharedUndoLedger(path.dirname(this.store.getWorkflowFile()));
-            const recentTx = ledger.findLatestSince(assistantMsg.createdAt);
-            if (recentTx) {
-              assistantMsg.quickActions = [
-                ...(assistantMsg.quickActions || []),
-                {
-                  id: `undo_${recentTx.id}`,
-                  label: `↩️ 撤销本次变更（${recentTx.ops.length} 项）`,
-                  kind: 'undo_transaction',
-                  undoTxId: recentTx.id
-                }
-              ];
-              this.store.upsertSession(session);
-              this.onSessionUpdate(session);
-            }
-          } catch {}
         }
       }
     }

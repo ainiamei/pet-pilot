@@ -4,6 +4,7 @@ import {
   type PatchOptions,
   parseCodexOrUnifiedPatch,
   type ApplyPatchResult,
+  type PatchFileOp,
   type PatchHunk
 } from './tools/codexPatchEngine';
 
@@ -48,6 +49,12 @@ function formatHunkRawDiff(hunk: PatchHunk): string {
   return [head, ...hunk.lines.map((l) => `${l.op}${l.text}`)].join('\n');
 }
 
+/** A rename without text edits still needs an explicit decision and a stable hunk ID. */
+function reviewHunks(op: PatchFileOp): PatchHunk[] {
+  if (op.moveTo && !op.hunks?.length) return [{ lines: [] }];
+  return op.hunks ?? [];
+}
+
 /**
  * Inspects a proposed patch before disk write, breaks it into discrete reviewable hunks,
  * and decides whether to auto-approve (`acceptEdits`/`bypassPermissions`), gate for
@@ -89,20 +96,23 @@ export function preparePatchHunkReview(
         rawDiff: `- (Delete ${op.filePath})`
       });
     } else if (op.kind === 'update') {
-      (op.hunks || []).forEach((h, idx) => {
+      reviewHunks(op).forEach((h, idx) => {
         const adds = h.lines.filter((l) => l.op === '+').length;
         const dels = h.lines.filter((l) => l.op === '-').length;
         totalAdditions += adds;
         totalDeletions += dels;
         hunks.push({
           id: `hunk-${seq++}`,
-          filePath: op.filePath,
+          filePath: op.moveTo ? `${op.filePath} → ${op.moveTo}` : op.filePath,
           opKind: 'update',
           hunkIndex: idx,
           header: h.header || `Hunk #${idx + 1}`,
           additions: adds,
           deletions: dels,
-          rawDiff: formatHunkRawDiff(h)
+          rawDiff: [
+            ...(op.moveTo ? [`*** Move to: ${op.moveTo}`] : []),
+            ...(h.lines.length ? [formatHunkRawDiff(h)] : [])
+          ].join('\n')
         });
       });
     }
@@ -159,7 +169,7 @@ export function applySelectiveHunkDecisions(
   for (const op of ops) {
     if (op.kind === 'add') {
       const id = `hunk-${seq++}`;
-      const dec = decisions[id] || { action: 'accept' };
+      const dec = decisions[id] || { action: 'reject' };
       if (dec.action === 'accept') {
         rebuiltLines.push(`*** Add File: ${op.filePath}`);
         for (const l of op.addLines || []) rebuiltLines.push(`+${l}`);
@@ -170,7 +180,7 @@ export function applySelectiveHunkDecisions(
       }
     } else if (op.kind === 'delete') {
       const id = `hunk-${seq++}`;
-      const dec = decisions[id] || { action: 'accept' };
+      const dec = decisions[id] || { action: 'reject' };
       if (dec.action === 'accept') {
         rebuiltLines.push(`*** Delete File: ${op.filePath}`);
         appliedCount++;
@@ -180,10 +190,9 @@ export function applySelectiveHunkDecisions(
       }
     } else if (op.kind === 'update') {
       const acceptedHunks: PatchHunk[] = [];
-      for (let idx = 0; idx < (op.hunks || []).length; idx++) {
-        const h = op.hunks![idx];
+      for (const [idx, h] of reviewHunks(op).entries()) {
         const id = `hunk-${seq++}`;
-        const dec = decisions[id] || { action: 'accept' };
+        const dec = decisions[id] || { action: 'reject' };
         if (dec.action === 'accept') {
           acceptedHunks.push(h);
           appliedCount++;
@@ -198,7 +207,7 @@ export function applySelectiveHunkDecisions(
         rebuiltLines.push(`*** Update File: ${op.filePath}`);
         if (op.moveTo) rebuiltLines.push(`*** Move to: ${op.moveTo}`);
         for (const h of acceptedHunks) {
-          rebuiltLines.push(formatHunkRawDiff(h));
+          if (h.lines.length) rebuiltLines.push(formatHunkRawDiff(h));
         }
       }
     }

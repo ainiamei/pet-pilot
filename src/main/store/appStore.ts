@@ -9,6 +9,8 @@ import { forkAgentSession } from './sessionForkAndHealth';
 import type { ForkRequest } from '../../shared/conversationBranch';
 import { compactSession, SessionArchive } from './sessionArchive';
 import type { SessionChange } from '../../shared/sessionHistory';
+import { getSharedUndoLedger } from './undoLedger';
+import { beginSnapshot, discardSnapshot, finishSnapshot, restoreSnapshot, reviewSnapshot, type FinishedChange, type PendingSnapshot } from './fileChanges';
 import { executeGitOpsTool } from '../agent/tools/gitOpsTool';
 
 const KEYCHAIN_PREFIX = '__KEYCHAIN_ENC__:';
@@ -356,15 +358,26 @@ export class AppStore {
     return this.settings;
   }
 
-  // Time-Machine File Snapshot Backup & One-Click Rollback!
-  createFileSnapshot(filePath: string): { snapshotId: string; existedBefore: boolean } {
-    const snapshotId = `snap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const existedBefore = fs.existsSync(filePath);
-    if (existedBefore) {
-      const backupFile = path.join(this.snapshotDir, `${snapshotId}.bak`);
-      fs.copyFileSync(filePath, backupFile);
-    }
-    return { snapshotId, existedBefore };
+  createFileSnapshot(filePath: string) {
+    return beginSnapshot(this.snapshotDir, filePath);
+  }
+
+  finishFileSnapshot(snapshot: PendingSnapshot, change: FinishedChange) {
+    return finishSnapshot(this.snapshotDir, snapshot, change);
+  }
+
+  removeExpiredSnapshots(session: AgentSession) {
+    if (session.fileDiffs.length <= 100) return;
+    const current = session.fileDiffs[0]?.messageId;
+    const expired = session.fileDiffs.findIndex((item, i) => i >= 100 && item.messageId !== current);
+    if (expired < 0) return;
+    for (const item of session.fileDiffs.splice(expired)) discardSnapshot(this.snapshotDir, item);
+  }
+
+  reviewFileChange(sessionId: string, diffId: string) {
+    const change = this.getSession(sessionId)?.fileDiffs.find((item) => item.id === diffId);
+    if (!change) throw new Error('找不到此会话的文件变更记录。');
+    return reviewSnapshot(this.snapshotDir, change);
   }
 
   revertFileSnapshot(
@@ -372,37 +385,23 @@ export class AppStore {
     diffId: string
   ): { ok: boolean; message: string; session?: AgentSession } {
     const session = this.getSession(sessionId);
-    if (!session) return { ok: false, message: '未找到会话记录' };
-    const diff = session.fileDiffs.find((d) => d.id === diffId);
-    if (!diff || !diff.snapshotId) return { ok: false, message: '未找到该文件的历史快照备份' };
-    if (diff.reverted) return { ok: false, message: '该改动此前已回滚' };
-
+    const change = session?.fileDiffs.find((item) => item.id === diffId);
+    if (!session || !change) return { ok: false, message: '找不到此会话的文件变更记录。' };
     try {
-      if (diff.existedBefore) {
-        const backupFile = path.join(this.snapshotDir, `${diff.snapshotId}.bak`);
-        if (!fs.existsSync(backupFile)) {
-          return { ok: false, message: '快照文件已被清理，无法自动回滚' };
-        }
-        fs.mkdirSync(path.dirname(diff.filePath), { recursive: true });
-        fs.copyFileSync(backupFile, diff.filePath);
-      } else {
-        // File was newly created by AI -> remove it cleanly on revert!
-        if (fs.existsSync(diff.filePath)) {
-          fs.unlinkSync(diff.filePath);
-        }
-      }
-      diff.reverted = true;
-      this.upsertSession(session);
-      return {
-        ok: true,
-        message: diff.existedBefore
-          ? `⏪ 已将 ${path.basename(diff.filePath)} 完整还原至修改前版本`
-          : `⏪ 已撤销并移除新建文件 ${path.basename(diff.filePath)}`,
-        session
-      };
-    } catch (e: any) {
-      return { ok: false, message: `回滚失败：${e?.message || String(e)}` };
+      restoreSnapshot(this.snapshotDir, change);
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : '无法安全撤销，请核对当前文件。' };
     }
+    change.reverted = true;
+    try {
+      if (change.review?.transactionId) {
+        getSharedUndoLedger(this.dataDir).retireTransaction(change.review.transactionId);
+      }
+      this.upsertSession(session, true);
+    } catch {
+      return { ok: true, session, message: '已撤销文件改动，但记录保存失败，请核对磁盘空间。' };
+    }
+    return { ok: true, session, message: '已撤销 ' + path.basename(change.filePath) + ' 的这次变更。' };
   }
 
   isKeychainAvailable(): boolean {
@@ -523,7 +522,9 @@ export class AppStore {
     if (action === 'deleteArchived' || action === 'restore') {
       if (session) throw new Error('这条会话已经在侧栏中。');
       if (action === 'deleteArchived') {
+        const archived = this.archive.read(id);
         this.archive.remove(id);
+        for (const item of archived.fileDiffs) discardSnapshot(this.snapshotDir, item);
         return;
       }
       const restored = this.archive.read(id);
@@ -607,10 +608,12 @@ export class AppStore {
   }
 
   deleteSession(id: string): void {
-    if (!this.getSession(id)) return;
+    const removed = this.getSession(id);
+    if (!removed) return;
     this.archive.remove(id, true);
     this.commitHistory(this.sessions.filter((s) => s.id !== id), [], true);
     if (this.selectedId === id) this.selectedId = '';
+    for (const item of removed.fileDiffs) discardSnapshot(this.snapshotDir, item);
   }
 
   private buildCompactSessions(): AgentSession[] {

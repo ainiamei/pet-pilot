@@ -1,0 +1,188 @@
+import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { isFileReview, type FileVersionGuard, type FileReview } from '../../shared/fileReview';
+import type { FileDiffRecord } from '../../shared/types';
+import { captureFileVersion, matchesFileVersion, restoreExisting } from './fileVersionGuard';
+import { reviewLines, unavailableReview } from './reviewLines';
+
+export interface PendingSnapshot {
+  snapshotId: string;
+  existedBefore: boolean;
+  backup?: FileVersionGuard;
+  original?: FileVersionGuard;
+}
+
+export interface FinishedChange {
+  filePath: string;
+  operation: FileDiffRecord['operation'];
+  previousPath?: string;
+  transactionId?: string;
+}
+
+function files(dir: string, id?: string) {
+  if (!id || !/^snap_[0-9a-f-]{36}$/.test(id)) throw new Error('该记录没有可核验的快照。');
+  return { backup: path.join(dir, id + '.bak'), preview: path.join(dir, id + '.review.json') };
+}
+
+export function beginSnapshot(dir: string, filePath: string): PendingSnapshot {
+  const snapshotId = 'snap_' + randomUUID();
+  const { backup } = files(dir, snapshotId);
+  const original = captureFileVersion(filePath);
+  if (!original.exists) return { snapshotId, existedBefore: false, original };
+  fs.copyFileSync(filePath, backup, fs.constants.COPYFILE_EXCL);
+  const version = captureFileVersion(backup);
+  if (!version.exists || version.digest !== original.digest) {
+    throw new Error('保存快照时源文件已变化，请重新读取后再编辑。');
+  }
+  return { snapshotId, existedBefore: true, backup: version, original };
+}
+
+function previewBytes(file: string, version: FileVersionGuard | undefined) {
+  if (!version?.exists) return Buffer.alloc(0);
+  if (typeof version.size !== 'number' || version.size > 2 * 1024 * 1024) return;
+  return fs.readFileSync(file);
+}
+
+export function finishSnapshot(
+  dir: string,
+  snapshot: PendingSnapshot,
+  change: FinishedChange
+): FileDiffRecord {
+  const { filePath, operation, previousPath, transactionId } = change;
+  const { snapshotId, existedBefore, original, backup } = snapshot;
+  const record: FileDiffRecord = {
+    id: 'diff_' + randomUUID(),
+    snapshotId,
+    filePath,
+    operation,
+    previousPath,
+    existedBefore,
+    timestamp: Date.now(),
+    beforeSnippet: '',
+    afterSnippet: ''
+  };
+  // A completed mutation must be visible even when the disk fills during
+  // review capture. Leave the change non-reversible if any evidence is missing.
+  try {
+    const saved = files(dir, snapshotId);
+    const result = captureFileVersion(filePath);
+    const previous = previousPath ? captureFileVersion(previousPath) : undefined;
+    if (
+      !original ||
+      (operation === 'move') !== Boolean(previous) ||
+      (operation === 'delete') === result.exists ||
+      previous?.exists ||
+      original.realPath !== (previous ?? result).realPath ||
+      existedBefore !== Boolean(backup) ||
+      (existedBefore && result.exists && original.identity !== result.identity) ||
+      (backup && !matchesFileVersion(saved.backup, backup))
+    ) {
+      throw new Error('落盘后的文件与记录不一致。');
+    }
+    const before = previewBytes(saved.backup, backup);
+    const after = previewBytes(filePath, result);
+    const review =
+      before && after ? reviewLines(before, after) : unavailableReview('文件超过 2 MB，未生成行级预览。');
+    if (!matchesFileVersion(filePath, result)) throw new Error('生成预览时文件已变更。');
+    fs.writeFileSync(saved.preview, JSON.stringify(review), { flag: 'wx', mode: 0o600 });
+    record.review = { result, previous, backup, transactionId, preview: captureFileVersion(saved.preview) };
+  } catch {
+    // Without the review field the UI offers inspection only.
+  }
+  return record;
+}
+
+function detectedConflict(dir: string, change: FileDiffRecord): string | undefined {
+  if (change.reverted) return '已撤销这条变更。';
+  const { review, operation, previousPath, existedBefore, filePath } = change;
+  if (!review || !review.result || !review.preview) return '这条记录没有完整的版本凭据，不能自动撤销。';
+  const { backup, preview } = files(dir, change.snapshotId);
+  if (!matchesFileVersion(preview, review.preview) || !review.preview.exists)
+    return '差异记录已损坏，请手动核对。';
+  if (
+    (operation === 'move') !== Boolean(previousPath) ||
+    (operation === 'delete') === review.result.exists ||
+    (operation !== 'write' && !existedBefore) ||
+    typeof existedBefore !== 'boolean' ||
+    existedBefore !== Boolean(review.backup?.exists) ||
+    (review.backup && !matchesFileVersion(backup, review.backup))
+  ) {
+    return '原始备份缺失或已变化，不能自动撤销。';
+  }
+  if (!matchesFileVersion(filePath, review.result))
+    return '文件已变化或被替换，已保留当前内容。请先核对后续修改。';
+  if (
+    previousPath &&
+    (!review.previous || review.previous.exists || !matchesFileVersion(previousPath, review.previous))
+  ) {
+    return '原路径已被占用或变化，不能移回。';
+  }
+  if (review.backup && operation !== 'move' && review.result.digest === review.backup.digest)
+    return '写入前后内容相同，无需撤销。';
+}
+
+function readReview(dir: string, change: FileDiffRecord) {
+  const file = files(dir, change.snapshotId).preview;
+  if (
+    !change.review?.preview?.exists ||
+    !matchesFileVersion(file, change.review.preview) ||
+    fs.statSync(file).size > 2 * 1024 * 1024
+  )
+    throw new Error('差异记录不可用。');
+  const review: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!isFileReview(review)) throw new Error('差异格式错误。');
+  return review;
+}
+
+export function reviewSnapshot(dir: string, change: FileDiffRecord): FileReview {
+  try {
+    const review = readReview(dir, change);
+    const conflict = detectedConflict(dir, change);
+    return {
+      ...review,
+      canRevert: !conflict,
+      notice: [conflict, review.notice].filter(Boolean).join(' ') || undefined
+    };
+  } catch {
+    return unavailableReview('差异备份已丢失或损坏，请手动核对文件。');
+  }
+}
+
+export function restoreSnapshot(dir: string, change: FileDiffRecord) {
+  const conflict = detectedConflict(dir, change);
+  if (conflict || !change.review) throw new Error(conflict ?? '变更记录不完整。');
+  const { filePath, operation, previousPath, review } = change;
+  const { backup } = files(dir, change.snapshotId);
+  if (operation === 'delete' || operation === 'move') {
+    const target = previousPath ?? filePath;
+    fs.copyFileSync(backup, target, fs.constants.COPYFILE_EXCL);
+    if (operation === 'move') {
+      if (!matchesFileVersion(filePath, review.result))
+        throw new Error('已恢复原路径，移动后的文件已变化，两个版本均已保留。');
+      fs.unlinkSync(filePath);
+    }
+  } else if (change.existedBefore) {
+    restoreExisting(backup, filePath, review.result, review.backup);
+  } else {
+    fs.unlinkSync(filePath);
+  }
+  const restored = captureFileVersion(previousPath ?? filePath);
+  if (
+    restored.exists !== change.existedBefore ||
+    restored.digest !== review.backup?.digest ||
+    (previousPath && fs.existsSync(filePath))
+  )
+    throw new Error('未能核验还原结果，请检查文件。');
+}
+
+export function discardSnapshot(dir: string, change: FileDiffRecord) {
+  if (!change.review) return;
+  for (const file of Object.values(files(dir, change.snapshotId))) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // A cleanup failure should never cause a successful edit to be replayed.
+    }
+  }
+}

@@ -37,10 +37,12 @@ buildSync({
       "import {ipcMain,app} from 'electron'; import {registerSessionIpc} from './src/main/ipc/sessionIpc';",
       "import {AppStore} from './src/main/store/appStore';",
       'export function openStore(profile) { app.profile = profile; return new AppStore(); }',
+      "export {applyProposedPatch} from './src/main/agent/applyProposedPatch';",
+      "export {reviewLines} from './src/main/store/reviewLines';",
       "export {WorkbenchDrafts} from './src/main/store/workbenchDrafts';",
-      'export function register(workbenchDrafts, store) {',
+      'export function register(workbenchDrafts, store, busy = () => false) {',
       'const handlers = new Map(); ipcMain.handle = (channel, fn) => handlers.set(channel, fn);',
-      'const orchestrator = {isBusy: () => false}, durableTasks = {ownsSession: () => false};',
+      'const orchestrator = {isBusy: () => false}, durableTasks = {ownsSession: busy};',
       'const broadcastToAll = () => {}, readGeneratedImage = () => null, isQuitting = false;',
       'const workbenchWindow = {webContents: {mainFrame: {}}};',
       section('registerSessionIpc({', "ipcMain.handle('pilot:remote-channels'"),
@@ -56,7 +58,7 @@ buildSync({
   alias: { electron: stub, os: stub },
   platform: 'node'
 });
-const { WorkbenchDrafts, openStore, register } = require(bundle);
+const { WorkbenchDrafts, openStore, register, applyProposedPatch, reviewLines } = require(bundle);
 const empty = { activeId: '', drafts: {} };
 const saved = { ok: true, persistent: true };
 const memory = { ok: true, persistent: false };
@@ -866,4 +868,190 @@ test('a branch requires a trusted frame, an unambiguous anchor, and the right me
   parent.messages.push({ ...parent.messages[0] });
   assert.throws(() => fork({}));
   assert.equal(store.getSessions().length, 1);
+});
+
+test('review is tied to one session, detects changes after confirmation and survives archive and restart', () => {
+  const { restart } = sessionHistory();
+  const { store } = restart();
+  const parent = store.createSession('编辑');
+  const sessionId = parent.id;
+  const other = store.createSession('无关');
+  const filePath = path.join(parent.workspaceDir, '稿件.txt');
+  const prefix = '内容原样保留\r\n'.repeat(350);
+  fs.writeFileSync(filePath, prefix + '旧内容');
+  const snap = store.createFileSnapshot(filePath);
+  fs.writeFileSync(filePath, prefix + '新内容');
+  const change = store.finishFileSnapshot(snap, { filePath, operation: 'edit' });
+  const query = { sessionId, diffId: change.id };
+  parent.fileDiffs.push(change);
+  store.upsertSession(parent, true);
+  store.manageSession({ action: 'archive', id: sessionId });
+  const cold = restart();
+  cold.store.manageSession({ action: 'restore', id: sessionId });
+  let busy = false;
+  const { handlers, sender } = register(cold.drafts, cold.store, () => busy);
+  const frame = { sender, senderFrame: sender.mainFrame };
+  const review = handlers.get('pilot:review-file-change');
+  const revert = handlers.get('pilot:revert-snapshot');
+  const invalid = { sender, senderFrame: { ...sender.mainFrame } };
+  assert.throws(() => review(invalid, query));
+  assert.throws(() => revert(invalid, query));
+  assert.throws(() => review(frame, { ...query, diffId: '../x' }));
+  assert.throws(() => review(frame, { ...query, sessionId: other.id }));
+  assert.equal(revert(frame, { ...query, sessionId: other.id }).ok, false);
+  const before = review(frame, query);
+  assert.equal(before.canRevert, true);
+  assert.deepEqual(
+    before.lines.find((l) => l.kind === 'add'),
+    { kind: 'add', newLine: 351, text: '新内容' }
+  );
+  assert.equal(before.additions, 1);
+  assert.equal(before.deletions, 1);
+  busy = true;
+  assert.equal(review(frame, query).canRevert, false);
+  assert.equal(revert(frame, query).ok, false);
+  busy = false;
+  fs.appendFileSync(filePath, '人工修改');
+  assert.equal(revert(frame, query).ok, false);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), prefix + '新内容人工修改');
+  const stale = review(frame, query);
+  assert.deepEqual(stale.lines, before.lines);
+  assert.equal(stale.canRevert, false);
+  fs.writeFileSync(filePath, prefix + '新内容');
+  assert.equal(revert(frame, query).ok, true);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), prefix + '旧内容');
+  assert.equal(revert(frame, query).ok, false);
+  assert.equal(restart().store.getSession(sessionId).fileDiffs[0].reverted, true);
+  const preview = change.review.preview.realPath;
+  assert.ok(fs.existsSync(preview));
+  cold.store.deleteSession(sessionId);
+  assert.equal(fs.existsSync(preview), false);
+});
+
+test('deletion and move recovery never overwrite a recreated path, and legacy or corrupt backups fail closed', () => {
+  const { store } = sessionHistory().restart();
+  const session = store.createSession();
+  const file = path.join(session.workspaceDir, '原稿');
+  const moved = path.join(session.workspaceDir, '新版');
+  const undo = (record) => store.revertFileSnapshot(session.id, record.id).ok;
+  fs.writeFileSync(file, 'original');
+  const snap = store.createFileSnapshot(file);
+  fs.renameSync(file, moved);
+  fs.writeFileSync(moved, 'revised');
+  const move = store.finishFileSnapshot(snap, { operation: 'move', filePath: moved, previousPath: file });
+  session.fileDiffs.push(move);
+  fs.writeFileSync(file, 'another');
+  assert.equal(undo(move), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'another');
+  assert.equal(fs.readFileSync(moved, 'utf8'), 'revised');
+  fs.unlinkSync(file);
+  assert.equal(undo(move), true);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+  assert.equal(fs.existsSync(moved), false);
+  const removed = store.createFileSnapshot(file);
+  fs.unlinkSync(file);
+  const deletion = store.finishFileSnapshot(removed, { operation: 'delete', filePath: file });
+  session.fileDiffs.push(deletion);
+  fs.writeFileSync(file, 'preserve');
+  assert.equal(undo(deletion), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'preserve');
+  fs.unlinkSync(file);
+  assert.equal(undo(deletion), true);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+  const edited = store.createFileSnapshot(file);
+  fs.writeFileSync(file, 'changed');
+  const change = store.finishFileSnapshot(edited, { operation: 'edit', filePath: file });
+  session.fileDiffs.push(change, { id: 'legacy', snapshotId: 'old', existedBefore: false, filePath: file });
+  fs.writeFileSync(change.review.backup.realPath, 'unexpected');
+  assert.equal(undo(change), false);
+  assert.equal(undo({ id: 'legacy' }), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'changed');
+});
+
+test('manual patch review binds the exact proposed text and directory, and cannot apply twice', () => {
+  const { store } = sessionHistory().restart();
+  const session = store.createSession();
+  const patchText =
+    '*** Begin Patch\n*** Add File: added.txt\n+created\n*** Add File: skip.txt\n+skipped\n*** End Patch';
+  session.messages.push({
+    id: 'proposal',
+    createdAt: 1,
+    role: 'assistant',
+    content: '建议如下\n' + patchText,
+    runStatus: 'answered'
+  });
+  const input = {
+    patchText,
+    cwd: session.workspaceDir,
+    sessionId: session.id,
+    messageId: 'proposal',
+    decisions: { 'hunk-1': { action: 'accept' }, 'hunk-2': { action: 'reject' } }
+  };
+  const apply = (changes = {}, busy = false) =>
+    applyProposedPatch(
+      store,
+      { ...input, ...changes },
+      () => busy,
+      () => {}
+    );
+  assert.throws(() => apply({}, true));
+  assert.throws(() => apply({ cwd: path.dirname(input.cwd) }));
+  assert.throws(() => apply({ messageId: 'absent' }));
+  assert.throws(() => apply({ patchText: patchText.replace('added', 'another') }));
+  assert.throws(() => apply({ decisions: { 'hunk-1': { action: 'anything' } } }));
+  assert.equal(apply({ dryRun: true }).ok, true);
+  const file = path.join(input.cwd, 'added.txt');
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(session.fileDiffs.length, 0);
+  const result = apply();
+  assert.equal(result.ok, true, result.summary);
+  assert.equal(session.fileDiffs.length, 1);
+  assert.equal(session.fileDiffs[0].messageId, 'proposal');
+  assert.ok(fs.existsSync(file));
+  assert.equal(fs.existsSync(path.join(input.cwd, 'skip.txt')), false);
+  assert.throws(() => apply());
+  assert.ok(store.revertFileSnapshot(session.id, session.fileDiffs[0].id).ok);
+  assert.equal(fs.existsSync(file), false);
+  assert.throws(() => apply());
+});
+
+test('preview bounds affect display only and report omitted content', () => {
+  const added = reviewLines(Buffer.alloc(0), Buffer.from('line\n'.repeat(1100)));
+  assert.equal(added.truncated, true);
+  assert.equal(added.additions, 1100);
+  assert.ok(added.lines.length <= 1000);
+  const binary = reviewLines(Buffer.from([0xff]), Buffer.alloc(0));
+  assert.equal(binary.truncated, true);
+  assert.equal(binary.lines.length, 0);
+  const long = reviewLines(Buffer.alloc(0), Buffer.from('a'.repeat(9000)));
+  assert.ok(long.truncated && long.lines[0].text.length < 9000);
+});
+
+test('the live approval preview is bound to the pending patch, is read only and cannot submit', () => {
+  const { store } = sessionHistory().restart();
+  const session = store.createSession();
+  const patchText = '*** Begin Patch\n*** Add File: test.txt\n+hello\n*** End Patch';
+  const pending = { id: 'original', sessionId: session.id, patchText, toolName: 'apply_patch' };
+  const preview = (options = {}) =>
+    applyProposedPatch(
+      store,
+      {
+        approvalId: 'original',
+        patchText,
+        cwd: session.workspaceDir,
+        dryRun: true,
+        decisions: { 'hunk-1': { action: 'accept' } },
+        ...options
+      },
+      () => true,
+      () => assert.fail('unexpected write'),
+      pending
+    );
+  assert.equal(preview().ok, true);
+  assert.throws(() => preview({ dryRun: false }));
+  assert.throws(() => preview({ approvalId: 'changed' }));
+  assert.throws(() => preview({ patchText: patchText.replace('hello', 'changed') }));
+  assert.throws(() => preview({ cwd: path.dirname(session.workspaceDir) }));
+  assert.equal(session.fileDiffs.length, 0);
+  assert.equal(fs.existsSync(path.join(session.workspaceDir, 'test.txt')), false);
 });

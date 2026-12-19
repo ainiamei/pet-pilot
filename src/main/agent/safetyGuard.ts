@@ -114,7 +114,9 @@ export async function evaluateToolSafety(
   }
 
   // 2. Enforce read-only sandbox guard on file mutation tools
+  const undo = toolName === 'undo_last_action' && args.action === 'rollback';
   const isFileMutationTool =
+    undo ||
     toolName === 'write_file' ||
     toolName === 'edit_file' ||
     toolName === 'apply_patch' ||
@@ -144,6 +146,10 @@ export async function evaluateToolSafety(
 
   if (effectiveApprovalPolicy === 'never') {
     return { requiresApproval: false, riskLevel: 'low', title: '', detail: '' };
+  }
+
+  if (undo) {
+    return { requiresApproval: true, riskLevel: 'high', title: '确认撤销本会话中的变更', detail: '撤销会还原修改或移除新建的文件。' };
   }
 
   if (toolName === 'verified_im_send') {

@@ -3,11 +3,12 @@ import * as fs from 'node:fs';
 import type { AgentSession } from '../../shared/types';
 import { isSessionId, parseSessionChange, type SessionChangeResult } from '../../shared/sessionHistory';
 import type { AppStore } from '../store/appStore';
+import { parseChangeTarget } from '../../shared/fileReview';
 import { parseForkRequest } from '../../shared/conversationBranch';
 
 export interface SessionIpcStoreLike extends Pick<
   AppStore,
-  'manageSession' | 'archivedSessions' | 'selectSession' | 'forkSession'
+  'manageSession' | 'archivedSessions' | 'selectSession' | 'forkSession' | 'reviewFileChange'
 > {
   createSession: (title?: string) => AgentSession;
   deleteSession: (id: string) => void;
@@ -16,7 +17,7 @@ export interface SessionIpcStoreLike extends Pick<
   revertFileSnapshot: (
     sessionId: string,
     diffId: string
-  ) => { ok: boolean; session?: AgentSession; error?: string };
+  ) => { ok: boolean; session?: AgentSession; message: string };
 }
 
 export interface SessionIpcDeps {
@@ -41,6 +42,7 @@ export const SESSION_IPC_CHANNELS = [
   'pilot:set-session-goal',
   'pilot:reveal-artifact',
   'pilot:preview-generated-image',
+  'pilot:review-file-change',
   'pilot:revert-snapshot'
 ] as const;
 
@@ -164,11 +166,28 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
     }
   );
 
-  ipc.handle('pilot:revert-snapshot', (_e: unknown, data: { sessionId: string; diffId: string }) => {
-    const res = deps.store.revertFileSnapshot(data.sessionId, data.diffId);
-    if (res.session) {
-      deps.broadcastToAll('pilot:session-updated', res.session);
+  ipc.handle('pilot:review-file-change', (event, raw: unknown) => {
+    if (!deps.canManageSessions?.(event)) throw new Error('请在工作台审阅文件。');
+    const { sessionId, diffId } = parseChangeTarget(raw);
+    const review = deps.store.reviewFileChange(sessionId, diffId);
+    if (review.canRevert && deps.ownsSession(sessionId)) {
+      return { ...review, canRevert: false, notice: '该会话仍有任务，请在结束后刷新并撤销。' };
     }
-    return res;
+    return review;
+  });
+
+  ipc.handle('pilot:revert-snapshot', (event, raw: unknown) => {
+    if (!deps.canManageSessions?.(event)) throw new Error('请在工作台撤销文件变更。');
+    const { sessionId, diffId } = parseChangeTarget(raw);
+    if (deps.ownsSession(sessionId)) return { ok: false, message: '该会话仍有任务，暂不能撤销。' };
+    const { ok, message, session } = deps.store.revertFileSnapshot(sessionId, diffId);
+    if (session) {
+      try {
+        deps.broadcastToAll('pilot:session-updated', session);
+      } catch {
+        /* The disk result remains authoritative after the window closes. */
+      }
+    }
+    return { ok, message };
   });
 }

@@ -1939,7 +1939,11 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
 
   ipcMain.handle('pilot:steer-run', (_e, data: unknown) => routeSteering(workers, data));
 
-  registerCodexIpc({ store, broadcastToAll });
+  registerCodexIpc({
+    store, broadcastToAll, canManageSessions: canAccessDrafts,
+    ownsSession: (id) => durableTasks.ownsSession(id),
+    pendingApproval: () => currentPresence.pendingApproval ?? undefined
+  });
   registerLicenseIpc({ getLicenseStore: () => licenseStore, broadcastToAll });
 
   registerBoardAndRealtimeIpc({ store, parallelBoard, realtimeCompanion, broadcastToAll });
@@ -1964,6 +1968,8 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
 
   registerKnowledgeAndTelemetryIpc({
     store,
+    canUndo: (event) => canAccessDrafts(event) ||
+      (event.sender === spotlightWindow?.webContents && event.senderFrame === event.sender.mainFrame),
     knowledgeBase,
     broadcastSettings: (updated) => broadcastToAll('pilot:settings-updated', updated)
   });

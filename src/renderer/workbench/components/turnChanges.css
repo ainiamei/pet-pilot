@@ -1,0 +1,257 @@
+.turn-changes {
+  flex: none;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--secondary);
+  container-type: inline-size;
+}
+
+.msg-assistant .turn-changes {
+  margin-top: 12px;
+}
+
+.change-heading {
+  color: var(--muted);
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.file-change {
+  border-top: 1px solid var(--line);
+}
+
+.file-change:last-child {
+  border-bottom: 1px solid var(--line);
+}
+
+.turn-changes button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  border-radius: 6px;
+  padding: 3px 8px;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+}
+
+.turn-changes button:hover:enabled {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.turn-changes .wb-icon {
+  height: 15px;
+  width: 15px;
+}
+
+.turn-changes .file-change-toggle {
+  display: flex;
+  width: 100%;
+  padding: 7px 5px;
+  color: var(--muted);
+  gap: 8px;
+}
+
+.change-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.change-folder {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.change-order,
+.file-change-toggle time {
+  font-variant-numeric: tabular-nums;
+}
+
+.change-detail {
+  overflow-wrap: anywhere;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 8px;
+  user-select: text;
+}
+
+.change-path,
+.change-legacy p,
+.change-notice {
+  padding: 7px 10px;
+}
+
+.change-path,
+.change-notice {
+  color: var(--muted);
+}
+
+.change-notice:empty {
+  display: none;
+}
+
+.change-actions,
+.change-counts,
+.change-confirmation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 4px;
+}
+
+.change-actions {
+  border-top: 1px solid var(--line);
+}
+
+.change-counts {
+  justify-content: flex-start;
+  padding-left: 10px;
+  font-variant-numeric: tabular-nums;
+  gap: 8px;
+}
+
+.change-counts [role='status'] {
+  color: var(--muted);
+}
+
+.change-copy {
+  order: 1;
+  margin-left: auto;
+}
+
+.change-added,
+.change-lines [data-kind='add'] {
+  color: var(--success-text);
+}
+
+.change-removed,
+.change-lines [data-kind='remove'],
+.turn-changes .change-confirm,
+.turn-changes .change-revert:hover:enabled {
+  color: var(--danger-text);
+}
+
+.change-lines,
+.change-legacy pre {
+  max-height: min(45vh, 400px);
+  overflow: auto;
+  border-block: 1px solid var(--line);
+  font:
+    12px / 1.7 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+  background: var(--input);
+  tab-size: 4;
+}
+
+.change-legacy pre {
+  padding: 6px 10px;
+}
+
+.change-lines > div {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(4ch, auto)) 3ch 1fr;
+  width: max-content;
+  min-width: 100%;
+}
+
+.change-lines [data-kind] {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  padding-right: 1ch;
+}
+
+.change-lines [data-kind='add'] {
+  background: color-mix(in srgb, var(--success-text) 9%, transparent);
+}
+
+.change-lines [data-kind='remove'] {
+  background: color-mix(in srgb, var(--danger-text) 9%, transparent);
+}
+
+.change-lines [data-kind='gap'] {
+  color: var(--muted);
+  background: var(--raised);
+}
+
+.change-lines span {
+  padding-inline: 0.5ch;
+  text-align: right;
+  user-select: none;
+}
+
+.change-lines span:nth-child(3) {
+  text-align: center;
+}
+
+.change-lines code {
+  font: inherit;
+  white-space: pre;
+}
+
+.change-lines:focus-visible,
+.wb-shell .turn-changes button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.change-confirmation {
+  background: var(--warning-bg);
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 8px 8px;
+  padding: 8px;
+}
+
+.change-confirmation p {
+  width: 100%;
+}
+
+.change-confirmation strong {
+  display: block;
+  margin-top: 3px;
+}
+
+.turn-changes .change-confirm {
+  background: color-mix(in srgb, var(--danger-text) 9%, transparent);
+}
+
+.change-empty {
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+  margin-top: 36px;
+}
+
+@container (width < 250px) {
+  .turn-changes .file-change-toggle {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .change-folder {
+    color: var(--muted);
+    font-weight: 400;
+  }
+
+  .change-order,
+  .file-change-toggle time {
+    text-align: right;
+    width: 100%;
+  }
+}

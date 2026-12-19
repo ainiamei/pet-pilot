@@ -69,6 +69,16 @@ const requiredEvidence = {
     'conflictAfterRestart',
     'stableAfterRestart'
   ],
+  'workbench-changes': [
+    'boundToReply',
+    'tailDiff',
+    'cancelKeptEdit',
+    'conflictPreserved',
+    'restartRestored',
+    'restoredBytes',
+    'repeatBlocked',
+    'fixtureOnly'
+  ],
   'workbench-branch': [
     'prefixOnly',
     'editablePrompt',

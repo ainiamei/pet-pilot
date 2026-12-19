@@ -114,12 +114,15 @@ export interface TerminalLogRecord {
 
 export interface FileDiffRecord {
   id: string;
+  messageId?: string;
+  previousPath?: string;
+  review?: import('./fileReview').ChangeProof;
   snapshotId?: string;
   existedBefore?: boolean;
   reverted?: boolean;
   timestamp: number;
   filePath: string;
-  operation: 'write' | 'edit';
+  operation: 'write' | 'edit' | 'delete' | 'move';
   beforeSnippet: string;
   afterSnippet: string;
 }
@@ -249,6 +252,8 @@ export interface ProjectReceipt extends ProjectCheck {
 export interface ChatMessage {
   /** Conversation context only. Never represents work performed in this session. */
   inherited?: boolean;
+  patchApplied?: boolean;
+  undoTransactionIds?: string[];
   /** Composer text before local mention and slash command expansion. */
   originalPrompt?: string;
   inputContext?: { mode: ExecutionMode; goal?: string; skillId?: string; generated?: boolean };

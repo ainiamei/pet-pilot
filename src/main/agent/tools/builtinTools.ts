@@ -1,3 +1,4 @@
+import { conversationTransactions, selectTransaction } from '../turnUndo';
 import type { ImJournal } from '../imMessengerTool';
 import type { CommandStream } from '../liveCommands';
 import { BrowserWindow } from 'electron';
@@ -7,6 +8,7 @@ import * as path from 'path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   AIModelConfig,
+  AgentSession,
   AppSkillDefinition,
   BrowserCheck,
   ChatQuickAction,
@@ -54,14 +56,14 @@ import {
   getSharedClipboardHistory,
   type ClipboardItemKind
 } from '../../memory/clipboardHistory';
-import { getSharedUndoLedger } from '../../store/undoLedger';
+import { getSharedUndoLedger, type UndoTransaction } from '../../store/undoLedger';
 import {
   executeDocumentTemplateTool,
   type DocumentTemplateArgs
 } from '../../office/documentTemplateEngine';
 import { extractPdfTextUniversal } from '../../office/pdfExtractor';
 import { normalizeCommonToolArgs, smartHeadTailTruncate } from './toolResilience';
-import { advancedGrepSearch } from './codexPatchEngine';
+import { advancedGrepSearch, guardEditTarget } from './codexPatchEngine';
 import { tryExecuteCodexBuiltinTool } from './codexToolDispatch';
 import { tryExecuteDesktopUtilityTool } from './desktopToolsDispatch';
 import type { ClaudePermissionMode } from '../execPolicy';
@@ -143,6 +145,8 @@ export interface ToolExecutionContext {
   beginCommand?: (command: string, escalated: boolean) => CommandStream;
   onTerminalLog: (log: TerminalLogRecord) => void;
   onFileDiff: (diff: FileDiffRecord) => void;
+  undoSession?: AgentSession;
+  onUndoTransaction?: (transaction: { id: string; label: string }) => void;
   userPromptHint?: string;
   signal: AbortSignal;
 }
@@ -519,12 +523,12 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'undo_last_action',
       description:
-        '全系统级“后悔药”统一事务回滚台：查看最近的可逆文件/待办/记忆变更记录（list），或一键按 LIFO 逆序撤销指定或最近一次变更事务（rollback），自动恢复被覆盖原文件、移除新建文件、移回重命名文件。',
+        '查看当前会话记录的文件、待办和记忆变更（list），或在核对目标后撤销一笔指定的变更（rollback）。',
       parameters: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['list', 'rollback'] },
-          txId: { type: 'string', description: '可选：指定要回滚的事务 ID；不填则默认回滚最近一次未撤销事务' },
+          txId: { type: 'string', description: '可选：指定要回滚的事务 ID；不填只核对本会话最近一笔，不跳过已撤销的记录' },
           limit: { type: 'number', description: 'action=list 时返回条数上限（默认 10）' }
         },
         required: ['action']
@@ -1576,7 +1580,10 @@ export async function executeBuiltinTool(
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
       const act = String(args.action || 'list');
       if (act === 'rollback') {
-        const res = ledger.rollback(args.txId ? String(args.txId) : undefined, {
+        const target = selectTransaction(ledger, ctx.undoSession, args.txId);
+        if (!target) return { outcome: 'blocked', text: '本会话没有对应的撤销记录，请回到原会话核对。' };
+        const res = ledger.rollback(target.id, {
+          requireSealedFiles: true,
           deleteTodo: (id) => {
             ctx.store.deleteTodo(id);
             ctx.onSettingsChanged();
@@ -1586,12 +1593,18 @@ export async function executeBuiltinTool(
             ctx.onSettingsChanged();
           }
         });
+        if (res.ok && ctx.undoSession) {
+          for (const change of ctx.undoSession.fileDiffs) {
+            if (change.review?.transactionId === target.id) change.reverted = true;
+          }
+        }
         return {
           outcome: res.ok ? 'ok' : 'blocked',
           text: res.summary
         };
       }
-      const list = ledger.list(typeof args.limit === 'number' ? args.limit : 10, false);
+      const limit = Math.max(1, Math.min(50, Number(args.limit) || 10));
+      const list = conversationTransactions(ledger, ctx.undoSession).slice(0, limit);
       if (list.length === 0) {
         return { text: '当前统一事务回滚台暂无可撤销的变更记录。' };
       }
@@ -1604,15 +1617,22 @@ export async function executeBuiltinTool(
 
     case 'document_template_engine': {
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+      let transaction: UndoTransaction | undefined;
       const docRes = await executeDocumentTemplateTool(
         args as unknown as DocumentTemplateArgs,
         {
           baseDir: ctx.currentCwd || ctx.workspaceDir,
           ocrFile: async (p) =>
             (await ctx.osDriver.recognizeImageText(p, undefined, ctx.signal).catch(() => '')) || '',
-          recordUndoBeforeWrite: (fp, label) => ledger.recordFileBeforeChange(fp, { label })
+          recordUndoBeforeWrite: (fp, label) => {
+            transaction = ledger.recordFileBeforeChange(fp, { label, requireSeal: true });
+          }
         }
       );
+      if (docRes.ok && transaction) {
+        ledger.sealTransaction(transaction.id);
+        ctx.onUndoTransaction?.(transaction);
+      }
       return {
         outcome: docRes.ok ? 'ok' : 'blocked',
         text: docRes.text,
@@ -1758,10 +1778,14 @@ export async function executeBuiltinTool(
         throw new Error('修改 Office 文件需要指定新副本路径和编辑操作。');
       }
       const patchOut = resolvePath(args.outputPath);
-      getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile())).recordFileBeforeChange(patchOut, {
-        label: `修改 Office 文档 ${path.basename(patchOut)}`
-      });
       const result = await patchOfficeFile(input, patchOut, args.edits, ctx.signal);
+      // The Office helper creates the output exclusively. Never claim a pre-existing file on failure.
+      const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+      const transaction = ledger.recordCreatedFile(patchOut, `修改 Office 文档 ${path.basename(patchOut)}`, {
+        requireSeal: true
+      });
+      ledger.sealTransaction(transaction.id);
+      ctx.onUndoTransaction?.(transaction);
       return { text: JSON.stringify(result), data: result };
     }
 
@@ -1847,20 +1871,26 @@ export async function executeBuiltinTool(
       }
       const content = String(args.content ?? '');
       ctx.verifyNewFile?.(filePath);
-      const before = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf-8') : '';
+      const verify = fs.lstatSync(filePath, { throwIfNoEntry: false }) ? guardEditTarget(filePath) : undefined;
+      const before = !ctx.store.finishFileSnapshot && verify ? fs.readFileSync(filePath, 'utf-8') : '';
       const snap = ctx.store.createFileSnapshot(filePath);
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
       const label = `写入 ${path.basename(filePath)}`;
-      if (ctx.verifyNewFile) {
-        ctx.verifyNewFile(filePath);
+      let transaction: UndoTransaction;
+      if (ctx.verifyNewFile || !verify) {
+        if (!ctx.verifyNewFile) fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        ctx.verifyNewFile?.(filePath);
         fs.writeFileSync(filePath, content, { encoding: 'utf-8', flag: 'wx' });
-        ledger.recordCreatedFile(filePath, label);
+        transaction = ledger.recordCreatedFile(filePath, label, { requireSeal: true });
       } else {
-        ledger.recordFileBeforeChange(filePath, { label });
-        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        transaction = ledger.recordFileBeforeChange(filePath, { label, requireSeal: true });
+        verify();
         fs.writeFileSync(filePath, content, 'utf-8');
       }
-      ctx.onFileDiff({
+      ledger.sealTransaction(transaction.id);
+      ctx.onFileDiff(ctx.store.finishFileSnapshot?.(snap, {
+        filePath, operation: 'write', transactionId: transaction.id
+      }) ?? {
         id: `diff_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         snapshotId: snap.snapshotId,
         existedBefore: snap.existedBefore,
@@ -1880,6 +1910,7 @@ export async function executeBuiltinTool(
       if (!fs.existsSync(filePath)) return { outcome: 'blocked', text: `文件不存在：${filePath}` };
       const target = String(args.target || '');
       const replacement = String(args.replacement ?? '');
+      const verify = guardEditTarget(filePath);
       const before = fs.readFileSync(filePath, 'utf-8');
       if (!target || !before.includes(target)) {
         return { outcome: 'blocked', text: `未在文件 ${filePath} 中找到非空的 target 文本片段。` };
@@ -1890,11 +1921,18 @@ export async function executeBuiltinTool(
       const content = before.replace(target, () => replacement);
       if (content === before) return { outcome: 'blocked', text: '替换前后内容相同，未写入。' };
       ctx.onPlannedEdits?.([{ path: filePath, content }]);
+      verify();
       const snap = ctx.store.createFileSnapshot(filePath);
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
-      ledger.recordFileBeforeChange(filePath, { label: `编辑 ${path.basename(filePath)}` });
+      const transaction = ledger.recordFileBeforeChange(filePath, {
+        label: `编辑 ${path.basename(filePath)}`, requireSeal: true
+      });
+      verify();
       fs.writeFileSync(filePath, content, 'utf-8');
-      ctx.onFileDiff({
+      ledger.sealTransaction(transaction.id);
+      ctx.onFileDiff(ctx.store.finishFileSnapshot?.(snap, {
+        filePath, operation: 'edit', transactionId: transaction.id
+      }) ?? {
         id: `diff_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         snapshotId: snap.snapshotId,
         existedBefore: snap.existedBefore,
@@ -1974,11 +2012,12 @@ export async function executeBuiltinTool(
         const content = String(args.content || '').trim();
         if (!content) return { text: 'content 不能为空' };
         const saved = ctx.store.addMemory(cat, content, '对话');
-        getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile())).recordMemoryAdded(
+        const transaction = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile())).recordMemoryAdded(
           saved.id,
           saved.content,
           {}
         );
+        ctx.onUndoTransaction?.(transaction);
         ctx.onSettingsChanged();
         return { text: `🧠 已存入跨会话长期记忆 [${saved.category}]：${saved.content}` };
       }
@@ -2072,7 +2111,9 @@ export async function executeBuiltinTool(
           dueAt,
           priority: (args.priority as any) || 'normal'
         });
-        getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile())).recordTodoAdded(item.id, item.title, {});
+        const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+        const transaction = ledger.recordTodoAdded(item.id, item.title, {});
+        ctx.onUndoTransaction?.(transaction);
         ctx.onSettingsChanged();
         return {
           text: `✅ 已加入个人待办清单：「${item.title}」${
@@ -2149,8 +2190,10 @@ export async function executeBuiltinTool(
       const fmt = args.format;
       if (!isDocumentFormat(fmt)) return { outcome: 'blocked', text: '不支持的文档格式。' };
       const finalPath = resolveOfficeOutputPath(args.outputPath, fmt, ctx.currentCwd);
-      getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile())).recordFileBeforeChange(finalPath, {
-        label: `导出 ${fmt.toUpperCase()} 文档 ${path.basename(finalPath)}`
+      const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+      const transaction = ledger.recordFileBeforeChange(finalPath, {
+        label: `导出 ${fmt.toUpperCase()} 文档 ${path.basename(finalPath)}`,
+        requireSeal: true
       });
       const res = await exportMarkdownDocument({
         title: String(args.title || '灵爪助手报告'),
@@ -2161,6 +2204,8 @@ export async function executeBuiltinTool(
         outputPath: finalPath
       });
       if (!res.ok) return { outcome: 'blocked', text: `导出文档失败：${res.error}` };
+      ledger.sealTransaction(transaction.id);
+      ctx.onUndoTransaction?.(transaction);
       return { text: `📄 已成功导出正式 ${fmt.toUpperCase()} 办公文档：${res.filePath}`, data: { filePath: res.filePath, format: fmt } };
     }
 

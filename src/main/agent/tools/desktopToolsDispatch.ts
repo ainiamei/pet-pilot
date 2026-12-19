@@ -131,7 +131,12 @@ export async function tryExecuteDesktopUtilityTool(
         workspaceDir: ctx.currentCwd || ctx.workspaceDir,
         osDriver: ctx.osDriver,
         signal: ctx.signal,
-        onBatchMoves: (label, moves) => ledger.recordBatchFileMoves(label, moves)
+        onBatchMoves: (label, moves) => {
+          const transaction = ledger.recordBatchFileMoves(label, moves, { requireSeal: true });
+          if (!transaction) return;
+          ledger.sealTransaction(transaction.id);
+          ctx.onUndoTransaction?.(transaction);
+        }
       });
       return {
         outcome: pipeRes.ok ? 'ok' : 'blocked',

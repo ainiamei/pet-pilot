@@ -81,6 +81,12 @@ test('packaged release requires evidence of an exact archive jump and one submis
   const summary = { attempts: cases.length, passed: cases.length, taskAttempts: 0 };
   const check = () => verifyReleaseCases({ cases, summary }, 'workbench-archive,workbench-branch');
   check();
+  const changes = cases.find((row) => row.id === 'workbench-changes').evidence;
+  for (const key of ['tailDiff', 'conflictPreserved', 'restoredBytes', 'repeatBlocked']) {
+    delete changes[key];
+    assert.throws(check, new RegExp('workbench-changes[.]' + key));
+    changes[key] = true;
+  }
   const branch = cases.find((row) => row.id === 'workbench-branch').evidence;
   for (const key of ['contextIsolated', 'noAutoSubmit', 'sentOnce', 'returnedToOrigin']) {
     delete branch[key];

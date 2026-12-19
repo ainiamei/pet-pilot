@@ -16,22 +16,11 @@ import { WindowedMessage } from './WindowedMessage';
 import { useChatFind, type TranscriptJump } from './ChatFind';
 import { HunkApprovalModal } from './HunkApprovalModal';
 import { ProjectChecks } from './ProjectChecks';
+import { extractPatchBlockFromMessage } from '../../../shared/patchProposal';
+import { TurnChanges } from './TurnChanges';
 import { TurnQueue } from './TurnQueue';
 import { CommandPanel, commandOutcome, ResponseStatus, TurnProgress } from './TurnProgress';
 import { hasTextSelection } from './textSelection';
-
-function extractPatchBlockFromMessage(msg: ChatMessage): string | null {
-  const fromTool = msg.toolCalls?.find((tc) => tc.name === 'apply_patch' && typeof tc.args?.patch === 'string');
-  if (fromTool && typeof fromTool.args?.patch === 'string' && fromTool.args.patch.trim()) {
-    return fromTool.args.patch;
-  }
-  const text = String(msg.content || '');
-  const codexMatch = /\*\*\* Begin Patch[\s\S]*?\*\*\* End Patch/.exec(text);
-  if (codexMatch) return codexMatch[0];
-  const fencedDiff = /```(?:diff|patch)\s*\n([\s\S]*?)```/i.exec(text);
-  if (fencedDiff && /(?:^|\n)@@\s/.test(fencedDiff[1])) return fencedDiff[1].trim();
-  return null;
-}
 
 function GeneratedImage({ sessionId, file }: { sessionId: string; file: string }) {
   const [src, setSrc] = useState<string>();
@@ -371,6 +360,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const pendingResume = useRef(false);
   const [resuming, setResuming] = useState(false);
   const [reviewPatchText, setReviewPatchText] = useState<string | null>(null);
+  const [reviewOrigin, setReviewOrigin] = useState<{sessionId: string; messageId: string; cwd: string}>();
   const [reviewApprovalId, setReviewApprovalId] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionSkills, setMentionSkills] = useState<Array<{ name: string; description: string }>>([]);
@@ -705,7 +695,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                         type="button"
                         className="btn btn-ghost"
                         style={{ fontSize: 11.5, padding: '4px 10px', borderRadius: 999 }}
-                        onClick={() => setReviewPatchText(patchCandidate)}
+                        onClick={() => {
+                          setReviewOrigin({sessionId: currentSession.id, messageId: msg.id,
+                            cwd: currentSession.currentCwd || currentSession.workspaceDir});
+                          setReviewPatchText(patchCandidate);
+                        }}
                       >
                         🔍 逐块审阅补丁 (Hunk Review)
                       </button>
@@ -802,6 +796,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     {msg.requirements?.map((item, index) => <li key={index}>{item.label} <span>{item.passed ? '已核验' : '待核验'}</span></li>)}
                   </ul>
                 </details>}
+                {desktopAvailable && !msg.inherited && <TurnChanges session={currentSession} message={msg} />}
                 {msg.content && <ReplyActions message={msg} session={currentSession} model={model} />}
                 <BranchLinks model={model} messageId={msg.id} />
                 {checkpoint && !turnRunning && resumeTarget?.id === msg.id && (
@@ -857,6 +852,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 type="button"
                 className="btn btn-primary"
                 onClick={() => {
+                  setReviewOrigin(undefined);
                   setReviewApprovalId(approval.id);
                   setReviewPatchText(approval.patchText || '');
                 }}
@@ -1317,11 +1313,14 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         )}
       </div>
       <HunkApprovalModal
-        open={Boolean(reviewPatchText)}
+        open={Boolean(reviewPatchText) && (reviewApprovalId ? reviewApprovalId === approval?.id : reviewOrigin?.sessionId === currentSessionId)}
+        approvalId={reviewApprovalId ?? undefined}
+        origin={reviewOrigin}
         patchText={reviewPatchText || ''}
-        workspaceDir={currentSession?.currentCwd || currentSession?.workspaceDir}
+        workspaceDir={reviewOrigin?.cwd || currentSession?.currentCwd || currentSession?.workspaceDir}
         onClose={() => {
           setReviewPatchText(null);
+          setReviewOrigin(undefined);
           setReviewApprovalId(null);
         }}
         onResolveDecisions={
@@ -1338,7 +1337,8 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         onApplied={(res) => {
           flashBanner(res.summary || `✅ 已应用 ${res.appliedCount} 处改动，拒绝 ${res.rejectedCount} 处`);
           if (res.reworkFeedbackPrompt) {
-            updateDraft({ prompt: res.reworkFeedbackPrompt });
+            const feedback = res.reworkFeedbackPrompt;
+            updateDraft((draft) => ({ prompt: [draft.prompt, feedback].filter(Boolean).join('\n\n') }));
             composerInput.current?.focus();
           }
         }}

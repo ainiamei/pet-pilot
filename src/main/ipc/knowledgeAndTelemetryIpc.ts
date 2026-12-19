@@ -25,6 +25,7 @@ import { parseNaturalAutomationRule } from '../connectors/automationStudio';
 export interface KnowledgeAndTelemetryIpcDeps {
   store: AppStore;
   knowledgeBase: LocalKnowledgeBase;
+  canUndo?: (event: Electron.IpcMainInvokeEvent) => boolean;
   broadcastSettings?: (settings: unknown) => void;
 }
 
@@ -104,8 +105,12 @@ export function registerKnowledgeAndTelemetryIpc(deps: KnowledgeAndTelemetryIpcD
   ipcMain.handle('pilot:undo-ledger-list', (_e, limit = 15) =>
     getSharedUndoLedger(dataDir()).list(limit, false)
   );
-  ipcMain.handle('pilot:undo-ledger-rollback', (_e, txId?: string) => {
+  ipcMain.handle('pilot:undo-ledger-rollback', (event, txId: unknown) => {
+    if (!deps.canUndo?.(event) || typeof txId !== 'string' || !txId.trim()) {
+      throw new Error('请选择当前会话中的一项变更。');
+    }
     const res = getSharedUndoLedger(dataDir()).rollback(txId, {
+      requireSealedFiles:true,
       deleteTodo: (id) => {
         store.deleteTodo(id);
         deps.broadcastSettings?.(store.getSettings());

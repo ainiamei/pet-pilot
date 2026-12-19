@@ -6,6 +6,7 @@ import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQu
 
 import type { QueueChange, QueueResult, TaskStopTarget } from '../shared/turnQueue';
 import { isLiveCommand, type LiveCommand } from '../shared/commandProgress';
+import { isFileReview, parseRevertResult, type FileReview } from '../shared/fileReview';
 
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
@@ -105,8 +106,13 @@ const pilotAPI = {
     ipcRenderer.on('pilot:controlled-browser-state', handler);
     return () => ipcRenderer.removeListener('pilot:controlled-browser-state', handler);
   },
-  revertFileSnapshot: (sessionId: string, diffId: string) =>
-    ipcRenderer.invoke('pilot:revert-snapshot', { sessionId, diffId }),
+  reviewFileChange: async (sessionId: string, diffId: string): Promise<FileReview> => {
+    const result: unknown = await ipcRenderer.invoke('pilot:review-file-change', { sessionId, diffId });
+    if (!isFileReview(result)) throw new Error('变更记录不完整，请刷新后重试。');
+    return result;
+  },
+  revertFileSnapshot: async (sessionId: string, diffId: string) =>
+    parseRevertResult(await ipcRenderer.invoke('pilot:revert-snapshot', { sessionId, diffId })),
   addMemory: (category: string, content: string) =>
     ipcRenderer.invoke('pilot:add-memory', { category, content }),
   deleteMemory: (id: string) => ipcRenderer.invoke('pilot:delete-memory', id),
@@ -388,7 +394,7 @@ const pilotAPI = {
   stopBackgroundSubagent: (taskId: string) => ipcRenderer.invoke('pilot:bg-subagent-stop', taskId),
   prepareHunkReview: (data: { patchText: string; permissionMode?: string }) =>
     ipcRenderer.invoke('pilot:hunk-review-prepare', data),
-  applyHunkDecisions: (data: { patchText: string; decisions: Record<string, any>; cwd?: string; dryRun?: boolean }) =>
+  applyHunkDecisions: (data: { approvalId?: string; sessionId?: string; messageId?: string; patchText: string; decisions: Record<string, unknown>; cwd?: string; dryRun?: boolean }) =>
     ipcRenderer.invoke('pilot:hunk-review-apply', data),
   startInteractivePty: (data: { command: string; args?: string[]; cwd?: string }) =>
     ipcRenderer.invoke('pilot:pty-interactive-start', data),

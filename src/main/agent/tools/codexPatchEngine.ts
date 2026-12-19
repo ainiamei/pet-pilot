@@ -36,7 +36,9 @@ export interface ApplyPatchResult {
 
 function assertWithinWorkspace(workspaceDir: string, relOrAbs: string): string {
   const root = path.resolve(workspaceDir);
-  const cleaned = relOrAbs.trim().replace(/^[ab]\//, '');
+  // Git prefixes belong to unified diff headers only. A reviewed path such
+  // as a/doc is a real subdirectory in a Codex patch.
+  const cleaned = relOrAbs.trim();
   const resolved = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(root, cleaned);
   const rel = path.relative(root, resolved);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
@@ -172,12 +174,13 @@ export function parseCodexOrUnifiedPatch(rawPatch: string): PatchFileOp[] {
 
       if (oldPath === '/dev/null') {
         const addLines = hunks.flatMap((h) => h.lines.filter((x) => x.op === '+').map((x) => x.text));
-        ops.push({ kind: 'add', filePath: newPath, addLines });
+        ops.push({ kind: 'add', filePath: newPath.replace(/^b\//, ''), addLines });
       } else if (newPath === '/dev/null') {
-        ops.push({ kind: 'delete', filePath: oldPath });
+        ops.push({ kind: 'delete', filePath: oldPath.replace(/^a\//, '') });
       } else {
-        const cleanOld = oldPath.replace(/^a\//, '');
-        const cleanNew = newPath.replace(/^b\//, '');
+        const gitPaths = oldPath.startsWith('a/') && newPath.startsWith('b/');
+        const cleanOld = gitPaths ? oldPath.slice(2) : oldPath;
+        const cleanNew = gitPaths ? newPath.slice(2) : newPath;
         ops.push({
           kind: 'update',
           filePath: cleanOld,
@@ -420,17 +423,40 @@ function applyHunksToContent(
   return { nextContent, additions, deletions, fuzzyAlignedHunks };
 }
 
-/**
- * Atomically validate and apply a multi-file patch inside `workspaceDir`.
- * Two-phase execution: if ANY file/hunk fails validation, ZERO files are written.
- */
+export type CompletedPatchChange =
+  | { operation: 'write' | 'edit' | 'delete'; filePath: string }
+  | { operation: 'move'; filePath: string; previousPath: string };
+
+/** Reject a replacement or edit made while we planned the patch or recorded its backups. */
+export function guardEditTarget(filePath: string): () => void {
+  const before = fs.lstatSync(filePath, { bigint: true });
+  if (!before.isFile() || before.nlink !== 1n) throw new Error(`目标必须是无链接的普通文件：${filePath}`);
+  return () => {
+    const current = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (
+      !current?.isFile() ||
+      current.nlink !== 1n ||
+      before.dev !== current.dev ||
+      before.ino !== current.ino ||
+      before.size !== current.size ||
+      before.mtimeNs !== current.mtimeNs ||
+      before.ctimeNs !== current.ctimeNs
+    ) {
+      throw new Error(`写入前目标已变化，请重新读取：${filePath}`);
+    }
+  };
+}
+
 export interface PatchOptions {
   dryRun?: boolean;
   onPlannedEdits?: (edits: ReadonlyArray<{ path: string; content: string | null }>) => void;
+  /** Capture the original file only after validation. Publish only mutations that reached disk. */
+  onBeforeChange?: (filePath: string) => ((change: CompletedPatchChange) => void) | undefined;
   onBeforeFileWrite?: (filePath: string) => void;
   onFileMove?: (fromPath: string, toPath: string) => void;
 }
 
+/** Validate every hunk before modifying any file in the workspace. */
 export function applyCodexPatch(
   patchText: string,
   opts: PatchOptions & { workspaceDir: string }
@@ -458,6 +484,7 @@ export function applyCodexPatch(
     | { kind: 'move'; fromPath: string; toPath: string; updatedContent?: string };
 
   const staged: StagedAction[] = [];
+  const guards = new Map<string, () => void>();
   const added: string[] = [];
   const updated: string[] = [];
   const deleted: string[] = [];
@@ -483,6 +510,7 @@ export function applyCodexPatch(
         if (!fs.existsSync(targetPath)) {
           throw new Error(`待删除文件不存在：${op.filePath}`);
         }
+        guards.set(targetPath, guardEditTarget(targetPath));
         const existingLines = fs.readFileSync(targetPath, 'utf-8').split('\n').length;
         staged.push({ kind: 'delete', targetPath });
         deleted.push(path.relative(opts.workspaceDir, targetPath));
@@ -491,6 +519,7 @@ export function applyCodexPatch(
         if (!fs.existsSync(targetPath)) {
           throw new Error(`待更新文件不存在：${op.filePath}`);
         }
+        guards.set(targetPath, guardEditTarget(targetPath));
         const original = fs.readFileSync(targetPath, 'utf-8');
         const hunks = op.hunks || [];
         let nextContent: string | undefined;
@@ -555,22 +584,46 @@ export function applyCodexPatch(
       }
       opts.onPlannedEdits(planned);
     }
+    for (const verify of guards.values()) verify();
     for (const act of staged) {
       if (act.kind === 'write') {
+        const finish = opts.onBeforeChange?.(act.targetPath);
         opts.onBeforeFileWrite?.(act.targetPath);
         fs.mkdirSync(path.dirname(act.targetPath), { recursive: true });
-        fs.writeFileSync(act.targetPath, act.content, 'utf-8');
+        guards.get(act.targetPath)?.();
+        fs.writeFileSync(act.targetPath, act.content, { encoding: 'utf8', flag: act.isNew ? 'wx' : 'w' });
+        finish?.({ operation: act.isNew ? 'write' : 'edit', filePath: act.targetPath });
       } else if (act.kind === 'delete') {
+        const finish = opts.onBeforeChange?.(act.targetPath);
         opts.onBeforeFileWrite?.(act.targetPath);
-        fs.rmSync(act.targetPath, { force: true });
+        guards.get(act.targetPath)?.();
+        fs.unlinkSync(act.targetPath);
+        finish?.({ operation: 'delete', filePath: act.targetPath });
       } else if (act.kind === 'move') {
+        fs.mkdirSync(path.dirname(act.toPath), { recursive: true });
+        const finish = opts.onBeforeChange?.(act.fromPath);
+        const ensureDestinationAvailable = () => {
+          if (fs.lstatSync(act.toPath, { throwIfNoEntry: false })) {
+            throw new Error(`重命名目标已存在：${act.toPath}`);
+          }
+        };
+        ensureDestinationAvailable();
         if (act.updatedContent !== undefined) {
           opts.onBeforeFileWrite?.(act.fromPath);
+          guards.get(act.fromPath)?.();
           fs.writeFileSync(act.fromPath, act.updatedContent, 'utf-8');
         }
-        fs.mkdirSync(path.dirname(act.toPath), { recursive: true });
-        fs.renameSync(act.fromPath, act.toPath);
+        try {
+          if (act.updatedContent !== undefined) ensureDestinationAvailable();
+          else guards.get(act.fromPath)?.();
+          fs.renameSync(act.fromPath, act.toPath);
+        } catch (error) {
+          // A failed rename does not undo a successful edit of its source.
+          if (act.updatedContent !== undefined) finish?.({ operation: 'edit', filePath: act.fromPath });
+          throw error;
+        }
         opts.onFileMove?.(act.fromPath, act.toPath);
+        finish?.({ operation: 'move', filePath: act.toPath, previousPath: act.fromPath });
       }
     }
   }

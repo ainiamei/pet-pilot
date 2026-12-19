@@ -1,7 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'path';
 import { getSharedBackgroundProcessManager } from '../../drivers/backgroundProcessManager';
-import { getSharedUndoLedger } from '../../store/undoLedger';
 import { loadAgentSkillBody } from '../agentSkillsLoader';
 import { appendAuditEntry } from '../auditTrailStore';
 import { sharedBackgroundSubagentManager } from '../backgroundSubagentManager';
@@ -18,7 +17,8 @@ import { applyWorktreePatch, discardWorktreeDelivery } from '../worktreeDelivery
 import type { ToolExecutionContext, ToolExecutionOutput } from './builtinTools';
 import { runToolCommand } from './toolCommand';
 import { resolveEffectiveSandboxMode } from '../execPolicy';
-import { applyCodexPatch, type PatchOptions } from './codexPatchEngine';
+import { applyCodexPatch } from './codexPatchEngine';
+import { createPatchRecorder } from './patchRecorder';
 import {
   executeVerifyProject,
   inspectGitDiffForReview,
@@ -67,26 +67,8 @@ export async function tryExecuteCodexBuiltinTool(
     case 'apply_patch': {
       const patchText = String(args.patch || '');
       const cwd = ctx.currentCwd || ctx.workspaceDir;
-      const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
-      let sharedTxId: string | undefined;
-      const patchOptions: PatchOptions = {
-        onPlannedEdits: ctx.onPlannedEdits,
-        dryRun: Boolean(args.dryRun),
-        onBeforeFileWrite: (fp) => {
-          const tx = ledger.recordFileBeforeChange(fp, {
-            txId: sharedTxId,
-            label: `原子多文件补丁 (${path.basename(fp)})`
-          });
-          sharedTxId = tx.id;
-        },
-        onFileMove: (fromPath, toPath) => {
-          const tx = ledger.recordFileMove(fromPath, toPath, {
-            txId: sharedTxId,
-            label: `补丁重命名 ${path.basename(fromPath)}`
-          });
-          sharedTxId = tx.id;
-        }
-      };
+      const recorder = createPatchRecorder(ctx);
+      const patchOptions = { ...recorder.options, dryRun: Boolean(args.dryRun) };
 
       // Live Pre-Apply Hunk Approval Gate (Codex / Claude Code parity)
       if (!args.dryRun && (ctx.authorizePatchHunks || ctx.permissionMode === 'plan')) {
@@ -108,6 +90,7 @@ export async function tryExecuteCodexBuiltinTool(
             };
           }
           const selective = applySelectiveHunkDecisions(patchText, cwd, decisions, patchOptions);
+          if (selective.patchResult?.ok) recorder.seal();
           const touched = selective.patchResult
             ? [...selective.patchResult.updated, ...selective.patchResult.added]
             : [];
@@ -125,6 +108,7 @@ export async function tryExecuteCodexBuiltinTool(
       }
 
       const res = applyCodexPatch(patchText, { ...patchOptions, workspaceDir: cwd });
+      if (res.ok && !res.dryRun) recorder.seal();
       const diagSuffix =
         res.ok && !args.dryRun
           ? runPostEditAutoDiagnostics(cwd, [...res.updated, ...res.added])

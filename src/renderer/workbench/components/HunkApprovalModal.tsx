@@ -31,6 +31,8 @@ export interface HunkApprovalModalProps {
   open: boolean;
   patchText: string;
   workspaceDir?: string;
+  approvalId?: string;
+  origin?: { sessionId: string; messageId: string };
   permissionMode?: string;
   onClose: () => void;
   onResolveDecisions?: (decisions: Record<string, HunkDecision>) => void | Promise<void>;
@@ -53,6 +55,8 @@ export function HunkApprovalModal({
   open,
   patchText,
   workspaceDir,
+  approvalId,
+  origin,
   permissionMode = 'default',
   onClose,
   onResolveDecisions,
@@ -63,12 +67,15 @@ export function HunkApprovalModal({
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState('');
+  const [preview, setPreview] = useState('');
+  useEffect(() => setPreview(''), [decisions, patchText]);
 
   useEffect(() => {
     if (!open || !patchText.trim()) return;
     let cancelled = false;
     setLoading(true);
     setError('');
+    setPreview('');
     window.pilotAPI
       ?.prepareHunkReview?.({ patchText, permissionMode })
       .then((res: PatchHunkReviewPlanView) => {
@@ -132,10 +139,14 @@ export function HunkApprovalModal({
     }
     setApplying(true);
     setError('');
+    setPreview('');
     try {
       const res = await window.pilotAPI?.applyHunkDecisions?.({
         patchText,
         decisions,
+        approvalId,
+        sessionId: origin?.sessionId,
+        messageId: origin?.messageId,
         cwd: workspaceDir,
         dryRun
       });
@@ -143,8 +154,12 @@ export function HunkApprovalModal({
         setError(res?.summary || '应用补丁失败');
         return;
       }
-      onApplied?.(res);
-      if (!dryRun) onClose();
+      if (dryRun) {
+        setPreview('预演通过，未修改文件。');
+      } else {
+        onApplied?.(res);
+        onClose();
+      }
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {
@@ -225,6 +240,7 @@ export function HunkApprovalModal({
 
         <div style={{ padding: 16, overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: 12 }}>
           {loading && <div style={{ fontSize: 13, opacity: 0.75 }}>正在解析补丁块…</div>}
+          {preview && <div role="status">{preview}</div>}
           {error && (
             <div style={{ padding: '8px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.14)', color: '#f87171', fontSize: 12.5 }}>
               ⚠️ {error}

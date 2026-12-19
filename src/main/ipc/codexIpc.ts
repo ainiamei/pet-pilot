@@ -8,7 +8,9 @@ import { PatrolSchedulerDaemon } from '../agent/patrolSchedulerDaemon';
 import { runHeadlessCodexAgent } from '../agent/headlessAgentEngine';
 import { inspectGitDiffForReview } from '../agent/tools/codexVerifyAndReview';
 import { sharedBackgroundSubagentManager } from '../agent/backgroundSubagentManager';
-import { applySelectiveHunkDecisions, preparePatchHunkReview, type HunkDecision } from '../agent/hunkApprovalEngine';
+import type { ApprovalRequest } from '../../shared/types';
+import { applyProposedPatch } from '../agent/applyProposedPatch';
+import { preparePatchHunkReview } from '../agent/hunkApprovalEngine';
 import { sharedInteractiveTerminalManager } from '../drivers/interactivePtySession';
 import { discoverClaudeSlashCommands } from '../agent/claudeCompatLoader';
 import { loadLayeredCodexConfig } from '../agent/codexConfigToml';
@@ -58,6 +60,9 @@ import { applyWorktreePatch, discardWorktreeDelivery } from '../agent/worktreeDe
 import type { AppStore } from '../store/appStore';
 
 export interface CodexIpcDeps {
+  canManageSessions?: (event: Electron.IpcMainInvokeEvent) => boolean;
+  ownsSession?: (id: string) => boolean;
+  pendingApproval?: () => ApprovalRequest | undefined;
   store: AppStore;
   broadcastToAll: (channel: string, payload: unknown) => void;
 }
@@ -519,17 +524,11 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
       return preparePatchHunkReview(data.patchText, data.permissionMode || 'default');
     }
   );
-  ipcMain.handle(
-    'pilot:hunk-review-apply',
-    (_e, data: { patchText: string; decisions: Record<string, HunkDecision>; cwd?: string; dryRun?: boolean }) => {
-      return applySelectiveHunkDecisions(
-        data.patchText,
-        data.cwd || store.getSettings().workspaceDir,
-        data.decisions || {},
-        { dryRun: Boolean(data.dryRun) }
-      );
-    }
-  );
+  ipcMain.handle('pilot:hunk-review-apply', (event, raw: unknown) => {
+    if (!deps.canManageSessions?.(event)) throw new Error('请在工作台审阅补丁。');
+    return applyProposedPatch(store, raw, (id) => deps.ownsSession?.(id) ?? true,
+      (session) => broadcastToAll('pilot:session-updated', session), deps.pendingApproval?.());
+  });
   ipcMain.handle(
     'pilot:pty-interactive-start',
     (_e, data: { command: string; args?: string[]; cwd?: string }) => {
