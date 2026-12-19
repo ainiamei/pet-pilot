@@ -19,7 +19,7 @@ import {
   TerminalLogRecord
 } from '../../../shared/types';
 import { exportMarkdownDocument, isDocumentFormat, resolveOfficeOutputPath } from '../../export/documentExporter';
-import { type BrowserActionResult, type BrowserFieldEdit, type BrowserSemanticSnapshot, SemanticBrowserEngine } from '../../drivers/browserEngine';
+import { type BrowserActionBinding, type BrowserActionResult, type BrowserFieldEdit, type BrowserSemanticSnapshot, SemanticBrowserEngine } from '../../drivers/browserEngine';
 import { desktopControlRef, MouseClickMode, OcrTextBlock, OSDriver, UIElementNode, type CapturedScreen, type ObservedDesktopContext } from '../../drivers/osDriver';
 import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
@@ -108,7 +108,7 @@ export interface ToolExecutionContext {
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
   observedBatchSubjects?: ReadonlyMap<string, string>;
-  verifyBrowserBinding?: () => Promise<void>;
+  verifyBrowserBinding?: () => Promise<BrowserActionBinding | undefined>;
   allowBrowserDownloads?: boolean;
   browserProgress?: BrowserProgress;
   browserEffects?: BrowserEffectJournal;
@@ -2323,9 +2323,10 @@ async function handleBrowserControl(
     }
   }
   const reserve = async () => {
-    await ctx.verifyBrowserBinding?.();
+    const binding = await ctx.verifyBrowserBinding?.();
     ctx.signal.throwIfAborted();
     if (effect) ctx.browserEffects!.reserve(effect.key, effect.kind, receiptCheck, originTabId);
+    return binding;
   };
   const beforeSubmission = effect?.kind === 'submit' && !receiptCheck && !repeat
     ? await ctx.browserEngine.readEvidencePage() : undefined;
@@ -2350,8 +2351,8 @@ async function handleBrowserControl(
     if (new Set(edits.map((edit) => edit.label)).size !== edits.length) {
       return { text: '批量填写包含重复字段，请核对标签。', outcome: 'blocked' };
     }
-    await ctx.verifyBrowserBinding?.();
-    const result = await ctx.browserEngine.fillFields(args.url, edits, ctx.signal, ctx.observedBatchSubjects);
+    const binding = await ctx.verifyBrowserBinding?.();
+    const result = await ctx.browserEngine.fillFields(args.url, edits, ctx.signal, ctx.observedBatchSubjects, binding);
     ({ message: note, snapshot: snap, outcome } = result);
     if (outcome === 'verified') browserVerifications = result.verifications;
   } else if (mutating) {
@@ -2361,18 +2362,18 @@ async function handleBrowserControl(
       outcome = 'blocked';
     } else {
       const files = Array.isArray(args.files) ? args.files.map((file) => path.resolve(ctx.currentCwd, String(file))) : [];
-      await reserve();
-      const result: BrowserActionResult = action === 'click_ref' ? await ctx.browserEngine.clickRef(ref, ctx.signal) :
-        action === 'fill_ref' ? await ctx.browserEngine.fillRef(ref, String(args.text ?? ''), args.pressEnter === true, ctx.signal) :
-          action === 'select_ref' ? await ctx.browserEngine.selectOptionRef(ref, String(args.option || args.text || ''), ctx.signal) :
-            await ctx.browserEngine.uploadFiles(ref || undefined, files, ctx.signal);
+      const binding = await reserve();
+      const result: BrowserActionResult = action === 'click_ref' ? await ctx.browserEngine.clickRef(ref, ctx.signal, binding) :
+        action === 'fill_ref' ? await ctx.browserEngine.fillRef(ref, String(args.text ?? ''), args.pressEnter === true, ctx.signal, binding) :
+          action === 'select_ref' ? await ctx.browserEngine.selectOptionRef(ref, String(args.option || args.text || ''), ctx.signal, binding) :
+            await ctx.browserEngine.uploadFiles(ref || undefined, files, ctx.signal, binding);
       ({ message: note, snapshot: snap, outcome, verification: browserVerification, download: openedDownload } = result);
     }
   } else if (action === 'hover_ref') {
     ({ message: note, snapshot: snap, outcome } = await ctx.browserEngine.hoverRef(ref, ctx.signal));
   } else if (action === 'press_key') {
-    await reserve();
-    ({ message: note, snapshot: snap, outcome } = await ctx.browserEngine.pressPageKey(String(args.key || args.text || ''), ctx.signal));
+    const binding = await reserve();
+    ({ message: note, snapshot: snap, outcome } = await ctx.browserEngine.pressPageKey(String(args.key || args.text || ''), ctx.signal, binding));
   } else if (action === 'wait_for_text' || action === 'wait_for') {
     const expected = String(args.expected ?? args.text ?? '').trim();
     const url = typeof args.url === 'string' && args.url ? new URL(args.url).href : undefined;

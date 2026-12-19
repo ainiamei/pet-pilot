@@ -8,16 +8,40 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { buildSync } = require('esbuild');
 const { app, BrowserWindow, ipcMain } = require('electron');
 
-const root = path.resolve(__dirname, '..');
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-spotlight-test-'));
-app.setPath('userData', scratch);
-process.once('exit', () => {
+// Chromium keeps the profile open through Electron's exit event on Windows.
+// Only the launcher creates and deletes a directory, after the worker has exited.
+const fixtureName = process.env.PETPILOT_SPOTLIGHT_FIXTURE_NAME;
+if (fixtureName === undefined) {
+  const { spawnSync } = require('node:child_process');
+  const owned = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-spotlight-test-'));
+  let status = 1;
   try {
-    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+    const worker = spawnSync(process.execPath, [__filename, '--user-data-dir=' + owned], {
+      env: { ...process.env, PETPILOT_SPOTLIGHT_FIXTURE_NAME: path.basename(owned) },
+      stdio: 'inherit',
+      timeout: 45000,
+      killSignal: 'SIGKILL'
+    });
+    if (worker.error) throw worker.error;
+    status = worker.status ?? 1;
   } catch (error) {
-    console.warn('Spotlight fixture profile cleanup', error.code);
+    console.error('Spotlight fixture launch failed', error);
+  } finally {
+    try {
+      fs.rmSync(owned, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    } catch (error) {
+      console.error('Spotlight fixture profile cleanup failed', error);
+      status = 1;
+    }
   }
-});
+  app.exit(status);
+  return;
+}
+
+assert.match(fixtureName, /^petpilot-spotlight-test-[a-zA-Z0-9]{6}$/);
+const root = path.resolve(__dirname, '..');
+const scratch = path.join(os.tmpdir(), fixtureName);
+app.setPath('userData', scratch);
 app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 const preload = path.join(scratch, 'preload.cjs');

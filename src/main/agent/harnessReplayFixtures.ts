@@ -56,7 +56,16 @@ function browserFixture(change: 'none' | 'same-url-navigation' | 'during-confirm
       getActionSubject: (ref) => controls.get(ref)?.subject,
       describeActionTarget: async () => undefined,
       listNamedFields: () => [...controls].map(([ref, control]) => ({ ref, label: control.label })),
-      snapshot: async () => ({ title: 'Fixture Form', textExcerpt: '', elementsText: '', frameCount: 1, mode: 'builtin', url, documentId: document })
+      bindBatchFields: async (page, labels) => {
+        if (page !== url) return;
+        const fields = new Map<string, string>();
+        for (const label of labels) {
+          const matches = [...controls.values()].filter((control) => control.label === label);
+          if (matches.length !== 1) return;
+          fields.set(label, matches[0].subject);
+        }
+        return { document, tab: 'fixture', profile: 'test', sensitive: false, fields };
+      }
     };
     const guard = observations(active, browser);
     return {

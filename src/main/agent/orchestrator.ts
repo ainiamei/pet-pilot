@@ -76,7 +76,7 @@ import {
   ResearchOptions,
   ToolCallEntry
 } from '../../shared/types';
-import { SemanticBrowserEngine, type BrowserRefAnchors } from '../drivers/browserEngine';
+import { SemanticBrowserEngine, type BrowserActionBinding, type BrowserRefAnchors } from '../drivers/browserEngine';
 import { OSDriver } from '../drivers/osDriver';
 import { SoMAnnotator } from '../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../drivers/statefulShell';
@@ -139,6 +139,11 @@ function exactImageDigits(count: number | undefined, recognized: string): string
 }
 
 class DuplicateOperation extends Error {}
+
+interface AuthorizedBrowserAction {
+  fields?: ReadonlyMap<string, string>;
+  verify: () => Promise<BrowserActionBinding | undefined>;
+}
 
 type HarnessCheck = Extract<BrowserCheck, { type: 'input_value' }> | Extract<DesktopCheck, { type: 'desktop_value' }>;
 
@@ -558,7 +563,7 @@ export class AgentOrchestrator {
   private async authorize(
     name: string, args: Record<string, unknown>, session: AgentSession, enabled: boolean,
     signal: AbortSignal, onWait?: (waiting: boolean) => void, workflowPlugin = false, unattended = false,
-    onBound?: (binding: { fields?: ReadonlyMap<string, string>; verify: () => Promise<void> }) => void
+    onBound?: (binding: AuthorizedBrowserAction) => void
   ): Promise<string | undefined> {
     const cwd = session.currentCwd || session.workspaceDir;
     const aiSettings = this.store.getSettings().ai;
@@ -566,7 +571,8 @@ export class AgentOrchestrator {
     const confirmMessage = (name === 'verified_im_send' || name === 'wechat_send') && aiSettings.confirmVerifiedDesktopMessages;
     const approvalPolicy = confirmMessage ? 'on-request' : resolveEffectiveApprovalPolicy({ ...aiSettings, requireApprovalForSensitive: enabled });
     const preview = enabled || name === 'browser_control' ? await actionPreview(name, args, cwd, this.browserEngine, this.osDriver) : undefined;
-    const safety = preview ?? await evaluateToolSafety(name, args, session.workspaceDir, enabled, {
+    const approvalPreview = preview?.bindOnly ? undefined : preview;
+    const safety = approvalPreview ?? await evaluateToolSafety(name, args, session.workspaceDir, enabled, {
       currentCwd: cwd,
       osDriver: this.osDriver,
       sandboxMode,
@@ -582,11 +588,12 @@ export class AgentOrchestrator {
         throw new Error('目标页面、对象或附件已变化，操作未执行。请重新观察并确认。');
       }
       signal.throwIfAborted();
+      return current.binding;
     };
     const bind = () => {
       if (preview && name === 'browser_control') onBound?.({ fields: preview.batchSubjects, verify: verifyBinding });
     };
-    if ((!preview || !enabled) && !workflowPlugin && (!('requiresApproval' in safety) || !safety.requiresApproval)) {
+    if ((!approvalPreview || !enabled) && !workflowPlugin && (!('requiresApproval' in safety) || !safety.requiresApproval)) {
       bind();
       return;
     }
@@ -1410,15 +1417,32 @@ export class AgentOrchestrator {
           if (gate) throw new TakeoverRequired(gate);
         }
         for (const field of ['ref', 'accountRef', 'recipientRef'] as const) {
-          if (typeof args[field] !== 'string') continue;
-          const ref = (args[field] as string).trim().match(/^(?:@?(b\d+)|\[@(b\d+)\])$/i);
+          const raw = args[field];
+          if (raw === undefined) continue;
+          if (typeof raw !== 'string') throw new Error('网页目标编号无效，请从当前页面重新选择。');
+          const ref = raw.trim().match(/^(?:@?(b\d+)|\[@(b\d+)\])$/i);
           const canonical = (ref?.[1] || ref?.[2])?.toLowerCase();
-          if (!canonical) continue;
+          if (!canonical) {
+            if (field !== 'ref') throw new Error('账号或接收对象编号无效，请从当前页面重新选择。');
+            continue;
+          }
           args[field] = anchors && !this.browserEngine.getActionSubject(canonical)
-            ? this.browserEngine.rebindRef(canonical, anchors) ?? canonical : canonical;
+            ? this.browserEngine.rebindRef(canonical, anchors, field !== 'ref') ?? canonical : canonical;
+        }
+        if (typeof args.ref === 'string' && args.ref && typeof args.label === 'string' && args.label.trim() &&
+            !this.browserEngine.matchesActionLabel(args.ref, args.label)) {
+          throw new Error('控件编号与目标名称不一致，请重新观察后选定控件。');
         }
         if (!args.ref && typeof args.label === 'string' && ['click_ref', 'fill_ref', 'select_ref', 'hover_ref', 'upload_files'].includes(String(args.action))) {
-          const { ref } = await this.browserEngine.findRefByLabel(args.label);
+          const before = this.browserEngine.captureRefAnchors();
+          const { ref } = await this.browserEngine.findRefByLabel(args.label, true);
+          for (const field of ['accountRef', 'recipientRef'] as const) {
+            const original = args[field];
+            if (typeof original !== 'string') continue;
+            const current = this.browserEngine.rebindRef(original, before, true);
+            if (!current) throw new Error('账号或接收对象已变化，请先重新观察。');
+            args[field] = current;
+          }
           if (!ref) throw new Error('没有找到唯一的同名控件，请先查看页面并使用编号。');
           args.ref = ref;
         }
@@ -2604,7 +2628,7 @@ ${message.attachmentDescription}` : '';
             }
             if (mutating && tc.name !== 'workflow_ops') await observation.verify(tc.name, parsedArgs, operationCwd);
             if (retriedFields && mutating && !browserField) throw new Error('字段复核只允许修正表单值。');
-            let boundBrowser: { fields?: ReadonlyMap<string, string>; verify: () => Promise<void> } | undefined;
+            let boundBrowser: AuthorizedBrowserAction | undefined;
             // The native driver asks once, after the alias and attachment are resolved,
             // and rechecks its window, target and file version after approval.
             const deferredImApproval = tc.name === 'im_messenger' && parsedArgs.action === 'send_file';
@@ -2952,7 +2976,7 @@ ${message.attachmentDescription}` : '';
                       return check;
                     });
                   },
-                  binding: (checks) => checks.some((check) => 'tabId' in check || check.type === 'browser_download')
+                  binding: (checks, download) => download || checks.some((check) => 'tabId' in check || check.type === 'browser_download')
                     ? this.browserEngine.getState().profile : undefined,
                   anchorDownload: (source) => {
                     const tabId = this.browserEngine.getActionTabId();
@@ -2976,7 +3000,7 @@ ${message.attachmentDescription}` : '';
                     }
                     const changing = plugin || changesExternalState(name, args);
                     if (changing) await observation.verify(name, args, toolContext.currentCwd);
-                    let boundBrowser: { fields?: ReadonlyMap<string, string>; verify: () => Promise<void> } | undefined;
+                    let boundBrowser: AuthorizedBrowserAction | undefined;
                     const blocked = (name === 'visual_screen_fallback' || (name === 'desktop_app_control' && args.action === 'press_element')) ? undefined : await this.authorize(name, args, session!, Boolean(settings.ai.requireApprovalForSensitive),
                       toolContext.signal, (waiting) => {
                         callEntry.status = waiting ? 'awaiting_approval' : 'running';

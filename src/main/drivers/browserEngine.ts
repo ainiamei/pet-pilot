@@ -76,6 +76,18 @@ export interface BrowserRefAnchors {
   tab?: string;
   profile: BrowserProfile;
   subjects: ReadonlyMap<string, string>;
+  contexts: ReadonlyMap<string, string>;
+}
+
+interface BrowserContextMarker {
+  marker: string;
+  identity: string;
+  contextId: string;
+}
+
+export interface BrowserActionBinding {
+  context: BrowserContextMarker[];
+  focus?: string;
 }
 
 interface RefTarget {
@@ -85,6 +97,8 @@ interface RefTarget {
   frame?: WebFrameMain;
   localAttrVal: string;
   identity: string;
+  contextId: string;
+  contextRole?: 'account' | 'recipient';
   subject: string;
   isExternalCdp?: boolean;
 }
@@ -277,7 +291,59 @@ class MiniCdpClient {
 }
 
 // Reusable JS snippet injected into each frame (pierces arbitrary nested open Shadow DOMs!)
+const nodeRegistryKey = JSON.stringify('petpilot.' + crypto.randomUUID());
 const SHADOW_PIERCING_HELPERS_JS = `
+  // DOM attributes survive cloneNode. Keep live identity and value versions
+  // outside the markup and let detached nodes be collected with the document.
+  const __pilotRegistry = (() => {
+    const key = Symbol.for(${nodeRegistryKey});
+    if (!window[key]) {
+      const nodes = new WeakMap();
+      const nonce = () => crypto.getRandomValues(new Uint32Array(4)).join('-');
+      Object.defineProperty(window, key, { value: (el, slot, value) => {
+        let state = nodes.get(el);
+        if (!state) nodes.set(el, state = Object.create(null));
+        if (!state[slot] || state[slot].value !== value) state[slot] = { value, version: nonce() };
+        return state[slot].version;
+      } });
+    }
+    return window[key];
+  })();
+
+  function __pilotFocused() {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    return el;
+  }
+
+  function __pilotSensitiveField(el) {
+    return Boolean(el && (el.type === 'password' || /(?:cc-|password|one-time-code)/i.test(el.autocomplete || '')));
+  }
+
+  function __pilotContext(el) {
+    if (el instanceof HTMLInputElement && ['password', 'hidden', 'file'].includes(el.type)) return '';
+    const state = el instanceof HTMLSelectElement ?
+      [...el.selectedOptions].map(option => [option.value, option.label, option.index]) :
+      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? [el.value, el.checked] :
+        [el.innerText, el.value, el.getAttribute('aria-label'), el.getAttribute('aria-selected'),
+          el.getAttribute('aria-valuetext'), el.getAttribute('data-account'), el.getAttribute('data-account-id'),
+          el.getAttribute('data-recipient'), el.getAttribute('data-recipient-id')];
+    return __pilotRegistry(el, 'context', JSON.stringify(state));
+  }
+
+  function __pilotMatchesContext(entry) {
+    const el = entry && __pilotFindByRefDeep(document, entry.marker);
+    return Boolean(el && entry.contextId && __pilotIdentity(el) === entry.identity &&
+      __pilotContext(el) === entry.contextId && el.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
+  }
+
+  function __pilotBound(binding) {
+    if (!binding) return true;
+    if (!binding.context.every(__pilotMatchesContext)) return false;
+    const focus = binding.focus && __pilotFocused();
+    return !binding.focus || Boolean(focus && focus.tagName !== 'IFRAME' && __pilotIdentity(focus) === binding.focus);
+  }
+
   function __pilotAccessibleName(el) {
     const root = el.getRootNode();
     const labelled = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
@@ -288,6 +354,16 @@ const SHADOW_PIERCING_HELPERS_JS = `
   }
 
   function __pilotIdentity(el) {
+    const form = el.form || el.closest('form');
+    const options = el instanceof HTMLSelectElement ?
+      [...el.options].map(option => [option.value, option.label, option.matches(':disabled')]) : undefined;
+    return __pilotRegistry(el, 'target', JSON.stringify([__pilotSemantic(el), options,
+      form && [__pilotRegistry(form, 'node'), form.action, form.method, form.target],
+      el.getAttribute('formaction'), el.getAttribute('formmethod'), el.getAttribute('formtarget')]));
+  }
+
+  // Receipt deduplication must still recognize a submission after a reload.
+  function __pilotSemantic(el) {
     return JSON.stringify([el.tagName, el.id, el.getAttribute('type'), el.getAttribute('role'), el.getAttribute('href'),
       __pilotAccessibleName(el), el.getAttribute('name'), el.getAttribute('placeholder'), el.getAttribute('title'),
       el.matches('input,textarea,select,[contenteditable]') ? '' : (el.innerText || '').trim().slice(0, 120)]);
@@ -375,7 +451,15 @@ const SHADOW_PIERCING_HELPERS_JS = `
 
             const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 55) : '';
             const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true' ? ' [disabled]' : '';
-            items.push({ localVal, tag, type, txt, choices, stateInfo, disabled, href, identity: __pilotIdentity(el) });
+            // Recognize identity selectors, never infer the account from free-form draft text.
+            let contextRole;
+            if (el.matches('select, button, [role="button"], [role="combobox"]')) {
+              const hint = [accessibleName, el.id, el.getAttribute('name'), txt].join(' ');
+              if (el.matches('[data-account],[data-account-id]') || /当前账号|当前账户|切换账号|切换账户|^账号|^账户|\\baccount\\b/i.test(hint.trim())) contextRole = 'account';
+              else if (el.matches('[data-recipient],[data-recipient-id]') || /收件人|接收对象|\\brecipient\\b/i.test(hint)) contextRole = 'recipient';
+            }
+            items.push({ localVal, tag, type, txt, choices, stateInfo, disabled, href, contextRole,
+              identity: __pilotIdentity(el), contextId: __pilotContext(el) });
           }
 
           if (el.shadowRoot) {
@@ -1493,6 +1577,8 @@ export class SemanticBrowserEngine {
             refs.set(publicRef, {
               localAttrVal: it.localVal,
               identity: it.identity,
+              contextId: it.contextId,
+              contextRole: it.contextRole,
               label: it.txt,
               tag: it.tag,
               choices: it.choices,
@@ -1562,6 +1648,8 @@ export class SemanticBrowserEngine {
               frame,
               localAttrVal: it.localVal,
               identity: it.identity,
+              contextId: it.contextId,
+              contextRole: it.contextRole,
               label: it.txt,
               tag: it.tag,
               choices: it.choices,
@@ -1600,41 +1688,45 @@ export class SemanticBrowserEngine {
     return target.frame.executeJavaScript(jsBody);
   }
 
-  async describeActionTarget(ref: string, accountRef?: string, recipientRef?: string) {
+  async describeActionTarget(ref: string, accountRef?: string, recipientRef?: string, requireFocus = false) {
     const target = ref ? this.refRegistry.get(ref.replace(/^@/, '').trim()) : undefined;
     if (ref && !target) return;
     const context = target ?? (this.isUsingExternalCdp() ? { isExternalCdp: true } : { frame: this.win?.webContents.mainFrame });
     const extra = [accountRef, recipientRef].map((id) => id ? this.refRegistry.get(id.replace(/^@/, '').trim()) : undefined);
     const looks = extra.map((item) => item && item.frame === context.frame && item.isExternalCdp === context.isExternalCdp ?
-      { marker: item.localAttrVal, identity: item.identity } : null);
+      { marker: item.localAttrVal, identity: item.identity, contextId: item.contextId } : null);
+    if ((accountRef && !looks[0]) || (recipientRef && !looks[1])) return;
     const observed = await this.runInTarget(context, `
       (() => {
         ${SHADOW_PIERCING_HELPERS_JS}
         const ref = ${JSON.stringify(target?.localAttrVal ?? '')};
-        let focused = document.activeElement;
-        while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+        const focused = __pilotFocused();
+        if (${requireFocus} && (!focused || focused.tagName === 'IFRAME')) return null;
         const target = ref ? __pilotFindByRefDeep(document, ref) : focused;
         if (ref && (!target || __pilotIdentity(target) !== ${JSON.stringify(target?.identity ?? '')})) return null;
-        const text = (el) => (el?.innerText || el?.getAttribute('aria-label') || el?.getAttribute('name') || el?.title || '').trim().slice(0, 130);
+        if (${requireFocus} && target !== focused) return null;
+        const text = (el) => (el?.innerText || (el && __pilotAccessibleName(el)) || '').trim().slice(0, 130);
         const contextual = ${JSON.stringify(looks)}.map((entry) => {
-          const el = entry ? __pilotFindByRefDeep(document, entry.marker) : null;
-          if (!el || __pilotIdentity(el) !== entry.identity || !el.checkVisibility({ visibilityProperty: true })) return null;
+          if (!__pilotMatchesContext(entry)) return null;
+          const el = __pilotFindByRefDeep(document, entry.marker);
           if (el instanceof HTMLSelectElement) {
             const options = [...el.selectedOptions];
             return { label: options.map(option => option.label).join(', ').slice(0, 130),
-              identity: options.map(option => option.value) };
+              identity: [entry.contextId] };
           }
-          if (el instanceof HTMLInputElement) {
-            if (['password', 'hidden', 'file'].includes(el.type)) return null;
+          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
             const value = el.value.trim().slice(0, 130);
-            return value ? { label: value, identity: [value] } : null;
+            return value ? { label: value, identity: [entry.contextId] } : null;
           }
-          return { label: text(el), identity: [__pilotIdentity(el), text(el)] };
+          return { label: text(el), identity: [entry.contextId] };
         });
         const form = target?.form || target?.closest('form');
         const submit = Boolean(form && ['submit','image'].includes(target?.type));
         const destination = target?.hasAttribute('formaction') ? target.formAction : form?.action;
-        return { url: location.href, title: document.title, label: text(target), destination, submit,
+        const field = target?.matches('input,textarea,select,[contenteditable]');
+        return { url: location.href, title: document.title, label: field ? __pilotAccessibleName(target).slice(0, 130) : text(target), destination, submit,
+          sensitive: __pilotSensitiveField(target),
+          semantic: target ? __pilotSemantic(target) : '',
           form: form && JSON.stringify([form.id, form.getAttribute('name'), form.action]),
           formMethod: target?.getAttribute('formmethod') || form?.method || '',
           account: contextual[0]?.label || '', recipient: contextual[1]?.label || '',
@@ -1643,20 +1735,41 @@ export class SemanticBrowserEngine {
       })();
     `).catch(() => null);
     if (!observed) return;
-    return { ...observed, tab: this.isUsingExternalCdp() ? this.externalCdp?.tabId : this.activeTabId } as {
+    const binding: BrowserActionBinding = {
+      context: looks.filter((item): item is BrowserContextMarker => item !== null),
+      focus: requireFocus ? observed.target : undefined
+    };
+    return { ...observed, binding, tab: this.getActionTabId() } as {
+      binding: BrowserActionBinding; sensitive: boolean; semantic: string;
       url: string; title: string; label: string; destination?: string; submit: boolean; form?: string; formMethod: string;
       account: string; recipient: string; accountIdentity?: string[]; recipientIdentity?: string[]; target: string; tab?: string;
     };
   }
 
-  async findRefByLabel(label: string) {
-    const snapshot = await this.snapshot();
+  observedContextRefs(ref: string, labels: readonly string[] = []) {
+    const candidates = [...this.refRegistry].filter(([id, item]) => id !== ref && !labels.includes(item.label));
+    const unique = (role: 'account' | 'recipient') => {
+      const matches = candidates.filter(([, item]) => item.contextRole === role);
+      return matches.length === 1 ? matches[0][0] : undefined;
+    };
+    return { account: unique('account'), recipient: unique('recipient') };
+  }
+
+  async findRefByLabel(label: string, preserveObserved = false) {
     const normalized = label.trim();
+    const previous = preserveObserved ? [...this.refRegistry.values()].filter((item) => item.label === normalized) : [];
+    const anchors = preserveObserved && this.captureRefAnchors();
+    const identities = preserveObserved ? Object.values(this.observedContextRefs('', [normalized])) : [];
+    const snapshot = await this.snapshot();
+    if (anchors && identities.some((ref) => ref && !this.rebindRef(ref, anchors, true))) {
+      throw new Error('定位控件时账号或接收对象已变化，请重新读取网页。');
+    }
     const matches = [...this.refRegistry].filter(([, target]) => target.label === normalized);
     return {
       url: snapshot.url,
       count: matches.length,
-      ref: matches.length === 1 ? matches[0][0] : undefined
+      ref: matches.length === 1 && (!previous.length || (previous.length === 1 && previous[0].subject === matches[0][1].subject))
+        ? matches[0][0] : undefined
     };
   }
 
@@ -1664,16 +1777,22 @@ export class SemanticBrowserEngine {
     return {
       tab: this.getActionTabId(),
       profile: this.profile,
-      subjects: new Map([...this.refRegistry].map(([ref, target]) => [ref, target.subject]))
+      subjects: new Map([...this.refRegistry].map(([ref, target]) => [ref, target.subject])),
+      contexts: new Map([...this.refRegistry].map(([ref, target]) => [ref, target.contextId]))
     };
   }
 
-  rebindRef(ref: string, anchors: BrowserRefAnchors): string | undefined {
+  rebindRef(ref: string, anchors: BrowserRefAnchors, requireContext = false): string | undefined {
     const tab = this.getActionTabId();
     const subject = anchors.subjects.get(ref);
     if (!subject || !tab || tab !== anchors.tab || this.profile !== anchors.profile) return;
-    const matches = [...this.refRegistry].filter(([, target]) => target.subject === subject);
+    const matches = [...this.refRegistry].filter(([, target]) => target.subject === subject &&
+      (!requireContext || target.contextId === anchors.contexts.get(ref)));
     return matches.length === 1 ? matches[0][0] : undefined;
+  }
+
+  matchesActionLabel(ref: string, label: string): boolean {
+    return this.refRegistry.get(ref)?.label === label.trim();
   }
 
   getActionSubject(ref: string): string | undefined {
@@ -1720,15 +1839,15 @@ export class SemanticBrowserEngine {
     return { ...tab.diagnostics, errors: [...tab.diagnostics.errors] };
   }
 
-  async clickRef(ref: string, signal?: AbortSignal): Promise<BrowserActionResult> {
-    return this.actOnRef(ref, { type: 'click' }, signal);
+  async clickRef(ref: string, signal?: AbortSignal, binding?: BrowserActionBinding): Promise<BrowserActionResult> {
+    return this.actOnRef(ref, { type: 'click' }, signal, binding);
   }
 
-  async fillRef(ref: string, text: string, pressEnter = false, signal?: AbortSignal): Promise<BrowserActionResult> {
+  async fillRef(ref: string, text: string, pressEnter = false, signal?: AbortSignal, binding?: BrowserActionBinding): Promise<BrowserActionResult> {
     if (!pressEnter && this.refRegistry.get(ref.replace(/^@/, '').trim())?.tag === 'select') {
-      return this.selectOptionRef(ref, text, signal);
+      return this.selectOptionRef(ref, text, signal, binding);
     }
-    return this.actOnRef(ref, { type: 'fill', text, pressEnter }, signal);
+    return this.actOnRef(ref, { type: 'fill', text, pressEnter }, signal, binding);
   }
 
   async bindBatchFields(url: string, labels: readonly string[]) {
@@ -1736,21 +1855,40 @@ export class SemanticBrowserEngine {
     const tab = this.getActionTabId();
     const profile = this.getState().profile;
     if (!document || !tab || url !== this.getActiveTaskUrl() || this.isUsingExternalCdp()) return;
-    const snapshot = await this.snapshot();
-    if (snapshot.refreshing || snapshot.url !== url || document !== await this.readActionDocumentId() ||
-        tab !== this.getActionTabId() || profile !== this.getState().profile) return;
+    // Re-reading a snapshot here would invalidate the account and recipient
+    // refs while authorization is still in progress.
     const fields = new Map<string, string>();
+    const controls = this.listNamedFields();
+    const byFrame = new Map<WebFrameMain, Array<{ marker: string; identity: string }>>();
     for (const label of labels) {
-      const hits = this.listNamedFields().filter((entry) => entry.label === label);
-      const subject = hits.length === 1 ? this.getActionSubject(hits[0].ref) : undefined;
-      if (!subject) return;
-      fields.set(label, subject);
+      const hits = controls.filter((entry) => entry.label === label);
+      const target = hits.length === 1 ? this.refRegistry.get(hits[0].ref) : undefined;
+      if (!target?.frame || fields.has(label)) return;
+      fields.set(label, target.subject);
+      const entries = byFrame.get(target.frame) ?? [];
+      entries.push({ marker: target.localAttrVal, identity: target.identity });
+      byFrame.set(target.frame, entries);
     }
-    if (fields.size !== labels.length) return;
-    return { document, tab, profile, fields };
+    const live = await Promise.all([...byFrame].map(([frame, entries]) => this.runInTarget({ frame }, `
+      (() => {
+        ${SHADOW_PIERCING_HELPERS_JS}
+        let sensitive = false;
+        for (const { marker, identity } of ${JSON.stringify(entries)}) {
+          const el = __pilotFindByRefDeep(document, marker);
+          if (!el || __pilotIdentity(el) !== identity) return null;
+          if (__pilotSensitiveField(el)) sensitive = true;
+        }
+        return sensitive;
+      })()
+    `).catch(() => null)));
+    if (!live.length || live.some((value) => typeof value !== 'boolean') ||
+        document !== await this.readActionDocumentId() || url !== this.getActiveTaskUrl() ||
+        tab !== this.getActionTabId() || profile !== this.getState().profile) return;
+    return { document, tab, profile, fields, sensitive: live.includes(true) };
   }
 
-  async fillFields(url: string, edits: BrowserFieldEdit[], signal: AbortSignal, observedSubjects?: ReadonlyMap<string, string>) {
+  async fillFields(url: string, edits: BrowserFieldEdit[], signal: AbortSignal,
+    observedSubjects?: ReadonlyMap<string, string>, binding?: BrowserActionBinding) {
     const originTab = this.getActionTabId();
     const window = this.win;
     const tab = originTab ? this.tabs.get(originTab) : undefined;
@@ -1771,6 +1909,16 @@ export class SemanticBrowserEngine {
     const snapshot = await this.snapshot();
     if (snapshot.url !== url || !sameDocument()) return finish('页面已经切换，批量填写已停止。');
 
+    if (binding?.context.length) {
+      const context: BrowserContextMarker[] = [];
+      for (const entry of binding.context) {
+        const matches = [...this.refRegistry.values()].filter((item) =>
+          item.identity === entry.identity && item.contextId === entry.contextId);
+        if (matches.length !== 1) return finish('账号或接收对象已变化，尚未填写任何字段。');
+        context.push({ ...entry, marker: matches[0].localAttrVal });
+      }
+      binding = { ...binding, context };
+    }
     const targets: Array<{ edit: BrowserFieldEdit; ref: string; target: RefTarget }> = [];
     for (const edit of edits) {
       const matches = [...this.refRegistry].filter(([, target]) => target.label === edit.label);
@@ -1793,6 +1941,7 @@ export class SemanticBrowserEngine {
           ${SHADOW_PIERCING_HELPERS_JS}
           const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
           if (!el || __pilotIdentity(el) !== ${JSON.stringify(target.identity)} || __pilotBlocked(el)) return false;
+          if (!__pilotBound(${JSON.stringify(binding)})) return false;
           if (el.tagName !== 'SELECT') return el.matches(${JSON.stringify(BATCH_TEXT_FIELD)});
           const value = ${JSON.stringify(edit.value.trim())};
           const options = [...el.options].filter((option) => option.value === value || option.label.trim() === value);
@@ -1806,8 +1955,8 @@ export class SemanticBrowserEngine {
       signal.throwIfAborted();
       if (!sameDocument()) return finish(`页面已切换，已核对 ${verifications.length}/${edits.length} 项，后续字段待处理。`);
       const result = target.tag === 'select'
-        ? await this.positionedAction(ref, 'select', edit.value.trim(), signal, snapshot)
-        : await this.actOnRef(ref, { type: 'fill', text: edit.value, pressEnter: false }, signal, snapshot);
+        ? await this.positionedAction(ref, 'select', edit.value.trim(), signal, binding, snapshot)
+        : await this.actOnRef(ref, { type: 'fill', text: edit.value, pressEnter: false }, signal, binding, snapshot);
       if (result.outcome !== 'verified' || !result.verification) {
         return finish(`字段「${edit.label}」未核验，已核对 ${verifications.length}/${edits.length} 项。后续字段待处理。`);
       }
@@ -1823,6 +1972,7 @@ export class SemanticBrowserEngine {
     ref: string,
     action: { type: 'click' } | { type: 'fill'; text: string; pressEnter: boolean },
     signal?: AbortSignal,
+    binding?: BrowserActionBinding,
     batchSnapshot?: BrowserSemanticSnapshot
   ): Promise<BrowserActionResult> {
     const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
@@ -1844,7 +1994,9 @@ export class SemanticBrowserEngine {
           ${SHADOW_PIERCING_HELPERS_JS}
           const action = ${JSON.stringify(action)};
           const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
-          if (!el || __pilotIdentity(el) !== ${JSON.stringify(target.identity)}) return { blocked: '控件已经变化，请重新定位。' };
+          const bound = () => el?.isConnected && __pilotIdentity(el) === ${JSON.stringify(target.identity)} &&
+            __pilotBound(${JSON.stringify(binding)});
+          if (!bound()) return { blocked: '控件或账号已变化，请重新定位。' };
           const blocked = __pilotBlocked(el);
           if (blocked) return { blocked };
           if (action.type === 'click') {
@@ -1866,15 +2018,18 @@ export class SemanticBrowserEngine {
           const readValue = () => edit ? el.innerText : el.value;
           if (${Boolean(batchSnapshot)} && readValue() === action.text) return {};
           el.focus();
+          if (!bound() || __pilotFocused() !== el || __pilotBlocked(el)) return { blocked: '焦点或账号已变化，尚未填写。' };
           if (edit) el.innerText = action.text;
           else {
             const prototype = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
             Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, action.text);
           }
           el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          if (!bound()) return { unknown: true };
           el.dispatchEvent(new Event('change', { bubbles: true }));
-          if (!el.isConnected || readValue() !== action.text) return { unknown: true };
+          if (!bound() || readValue() !== action.text) return { unknown: true };
           if (action.pressEnter) {
+            if (__pilotFocused() !== el || __pilotBlocked(el)) return { unknown: true };
             if (el.form && !el.form.noValidate && ![...el.form.elements].every((control) => !control.willValidate || control.validity.valid)) {
               return { blocked: '表单校验未通过，尚未提交。' };
             }
@@ -1906,12 +2061,12 @@ export class SemanticBrowserEngine {
     return this.positionedAction(ref, 'hover', '', signal);
   }
 
-  async selectOptionRef(ref: string, option: string, signal?: AbortSignal): Promise<BrowserActionResult> {
-    return this.positionedAction(ref, 'select', option.trim(), signal);
+  async selectOptionRef(ref: string, option: string, signal?: AbortSignal, binding?: BrowserActionBinding): Promise<BrowserActionResult> {
+    return this.positionedAction(ref, 'select', option.trim(), signal, binding);
   }
 
   private async positionedAction(ref: string, action: 'hover' | 'select', option: string,
-    signal?: AbortSignal, batchSnapshot?: BrowserSemanticSnapshot): Promise<BrowserActionResult> {
+    signal?: AbortSignal, binding?: BrowserActionBinding, batchSnapshot?: BrowserSemanticSnapshot): Promise<BrowserActionResult> {
     const target = this.refRegistry.get(ref.replace(/^@/, '').trim());
     const url = this.getActiveTaskUrl();
     const tabId = target?.isExternalCdp ? undefined : this.activeTabId;
@@ -1928,7 +2083,9 @@ export class SemanticBrowserEngine {
         (() => {
           ${SHADOW_PIERCING_HELPERS_JS}
           const el = __pilotFindByRefDeep(document, ${JSON.stringify(target.localAttrVal)});
-          if (!el || __pilotIdentity(el) !== ${JSON.stringify(target.identity)}) return { blocked: '控件已经变化，请重新定位。' };
+          const bound = () => el?.isConnected && __pilotIdentity(el) === ${JSON.stringify(target.identity)} &&
+            __pilotBound(${JSON.stringify(binding)});
+          if (!bound()) return { blocked: '控件或账号已变化，请重新定位。' };
           const blocked = __pilotBlocked(el);
           if (blocked) return { blocked };
           if (${JSON.stringify(action)} === 'hover') {
@@ -1951,8 +2108,9 @@ export class SemanticBrowserEngine {
             if (chosen.selected) return { verified: '已核对，控件当前就是该选项。', value: chosen.value, displayValue: chosen.label.trim() };
             el.selectedIndex = chosen.index;
             el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            if (!bound()) return {};
             el.dispatchEvent(new Event('change', { bubbles: true }));
-            if (!el.isConnected || el.selectedOptions[0] !== chosen) return {};
+            if (!bound() || el.selectedOptions[0] !== chosen) return {};
             return { verified: '已选择并读回匹配的选项。', value: el.value, displayValue: chosen.label.trim() };
           }
           if (!el.matches('[role="combobox"], [aria-haspopup="listbox"]')) return { blocked: '目标没有可识别的下拉列表语义。' };
@@ -1987,7 +2145,7 @@ export class SemanticBrowserEngine {
     }
   }
 
-  async pressPageKey(keyName: string, signal?: AbortSignal): Promise<BrowserActionResult> {
+  async pressPageKey(keyName: string, signal?: AbortSignal, binding?: BrowserActionBinding): Promise<BrowserActionResult> {
     const key = keyName.trim();
     if (!key) return { outcome: 'blocked', message: '请指定要按下的按键。', snapshot: await this.snapshot() };
     signal?.throwIfAborted();
@@ -1996,8 +2154,9 @@ export class SemanticBrowserEngine {
       if (this.isUsingExternalCdp()) {
         const dispatched = await this.evalExternalJs(`
           (() => {
-            const target = document.activeElement || document.body;
-            if (!target) return false;
+            ${SHADOW_PIERCING_HELPERS_JS}
+            const target = __pilotFocused() || document.body;
+            if (!target || !__pilotBound(${JSON.stringify(binding)})) return false;
             target.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true }));
             target.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true }));
             return true;
@@ -2008,6 +2167,18 @@ export class SemanticBrowserEngine {
         const w = this.win;
         if (!w || w.isDestroyed()) {
           return { outcome: 'blocked', message: '受控浏览器没有打开的网页。', snapshot: await this.snapshot() };
+        }
+        if (binding) {
+          const matched = await w.webContents.executeJavaScript(`
+            (() => {
+              ${SHADOW_PIERCING_HELPERS_JS}
+              return __pilotBound(${JSON.stringify(binding)});
+            })()
+          `).catch(() => false);
+          signal?.throwIfAborted();
+          if (matched !== true || this.win !== w || w.isDestroyed() || w.webContents.isLoadingMainFrame()) {
+            return { outcome: 'blocked', message: '网页焦点或账号已变化，未发送按键。', snapshot: await this.snapshotAfterAction() };
+          }
         }
         w.webContents.sendInputEvent({ type: 'keyDown', keyCode: key === 'Return' ? 'Enter' : key });
         w.webContents.sendInputEvent({ type: 'keyUp', keyCode: key === 'Return' ? 'Enter' : key });
@@ -2042,7 +2213,7 @@ export class SemanticBrowserEngine {
     return { found: false, snapshot: await this.snapshot() };
   }
 
-  async uploadFiles(ref: string | undefined, files: string[], signal?: AbortSignal): Promise<BrowserActionResult> {
+  async uploadFiles(ref: string | undefined, files: string[], signal?: AbortSignal, binding?: BrowserActionBinding): Promise<BrowserActionResult> {
     const finish = async (outcome: BrowserActionResult['outcome'], message: string) =>
       ({ message, outcome, snapshot: await this.snapshotAfterAction() });
     if (!files.length || files.some((file) => !fs.statSync(file, { throwIfNoEntry: false })?.isFile())) {
@@ -2062,6 +2233,7 @@ export class SemanticBrowserEngine {
     let dispatched = false;
     try {
       let count = 0;
+      let uploadIdentity: string | undefined;
       for (const context of contexts) {
         signal?.throwIfAborted();
         const found = await this.runInTarget(context, `
@@ -2069,16 +2241,22 @@ export class SemanticBrowserEngine {
             ${SHADOW_PIERCING_HELPERS_JS}
             const target = ${JSON.stringify(target ? [target.localAttrVal, target.identity] : null)};
             const el = target ? __pilotFindByRefDeep(document, target[0]) : null;
-            if (target && (!el || __pilotIdentity(el) !== target[1])) return 0;
+            if (!__pilotBound(${JSON.stringify(binding)}) || (target && (!el || __pilotIdentity(el) !== target[1]))) return 0;
             const candidates = __pilotFindFileInputs(document).filter((item) =>
               !item.matches(':disabled') && !item.closest('[aria-disabled="true"],[inert]') &&
               (item.multiple || ${files.length} === 1) && (!el || el === item || el.contains(item) || el.control === item));
-            if (candidates.length === 1) candidates[0].dataset.pilotUploadMarker = ${JSON.stringify(marker)};
+            if (candidates.length === 1) {
+              candidates[0].dataset.pilotUploadMarker = ${JSON.stringify(marker)};
+              return __pilotIdentity(candidates[0]);
+            }
             return candidates.length;
           })();
         `).catch(() => 0);
-        if (found === 1) marked.push(context);
-        count += Number(found) || 0;
+        if (typeof found === 'string') {
+          marked.push(context);
+          uploadIdentity = found;
+          count++;
+        } else count += Number(found) || 0;
       }
       if (count !== 1) return finish('blocked', count > 1 ? '有多个匹配的上传控件，请指定一个。' : '指定控件不可用，未改用其他控件。');
 
@@ -2090,10 +2268,20 @@ export class SemanticBrowserEngine {
         external ? external.send(method, args) : dbg!.sendCommand(method, args);
       await command('DOM.enable');
       const { nodes } = await command('DOM.getFlattenedDocument', { depth: -1, pierce: true });
-      const node = nodes.find((entry: { attributes?: string[] }) => entry.attributes?.some(
+      const matches = nodes.filter((entry: { attributes?: string[] }) => entry.attributes?.some(
         (attribute, i) => i % 2 === 0 && attribute === 'data-pilot-upload-marker' && entry.attributes?.[i + 1] === marker
       ));
-      if (!node?.backendNodeId) return finish('blocked', '上传控件已经变化，请重新定位。');
+      const node = matches.length === 1 ? matches[0] : undefined;
+      if (!node?.backendNodeId || !uploadIdentity) return finish('blocked', '上传控件已经变化，请重新定位。');
+      const valid = await this.runInTarget(marked[0], `
+        (() => {
+          ${SHADOW_PIERCING_HELPERS_JS}
+          const inputs = __pilotFindFileInputs(document).filter(el => el.dataset.pilotUploadMarker === ${JSON.stringify(marker)});
+          return inputs.length === 1 && !inputs[0].matches(':disabled') &&
+            __pilotIdentity(inputs[0]) === ${JSON.stringify(uploadIdentity)} && __pilotBound(${JSON.stringify(binding)});
+        })()
+      `).catch(() => false);
+      if (valid !== true) return finish('blocked', '附件控件或账号已变化，未上传文件。');
       signal?.throwIfAborted();
       dispatched = true;
       await command('DOM.setFileInputFiles', { files, backendNodeId: node.backendNodeId });

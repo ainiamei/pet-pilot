@@ -20,7 +20,7 @@ const reject = (text) => ({ text, blocked: true, notExecuted: true });
 function operate(command, origin, epoch) {
   const refused = (text) => ({ blocked: true, notExecuted: true, text });
   if (location.origin !== origin) return refused('页面已离开授权站点。');
-  const state = globalThis.petPilotHandoff ??= { document: crypto.randomUUID(), refs: new Map() };
+  const state = (globalThis.petPilotHandoff ??= { refs: new Map(), accounts: [] });
   const trim = (text) => (text || '').trim().replace(/\s+/g, ' ').slice(0, 100);
   const label = (node) => trim(node.getAttribute('aria-label') || [...(node.labels || [])].map((item) => item.innerText).join(' ') ||
     node.innerText || node.getAttribute('title') || node.getAttribute('placeholder') || node.getAttribute('name'));
@@ -30,32 +30,119 @@ function operate(command, origin, epoch) {
     return node.isConnected && box.width > 0 && box.height > 0 && style.visibility === 'visible' && style.display !== 'none';
   };
   const isLogin = [...document.querySelectorAll('input[type=password],input[autocomplete=one-time-code]')].some(visible);
-  if (isLogin) return { ...refused('请在授权的原标签页完成登录或验证，然后从检查点继续。'), login: true };
+  if (isLogin) {
+    state.refs.clear();
+    return { ...refused('请在授权的原标签页完成登录或验证，然后从检查点继续。'), login: true };
+  }
+  // Keep exact nodes and full comparison values in Chrome's isolated extension world.
+  // The accessible name often stays fixed while the selected account changes.
+  const accounts = [];
+  const keys = ['data-account', 'data-account-id', 'data-recipient', 'data-recipient-id'];
+  const candidates = document.querySelectorAll(
+    'select, button, input, textarea, [role="button"], [data-account], [data-account-id], ' +
+      '[data-recipient], [data-recipient-id], [aria-label], [aria-labelledby]'
+  );
+  for (const item of candidates) {
+    if (item.matches('input[type="password"], input[type="hidden"], input[type="file"]')) continue;
+    const name = label(item);
+    const labelledBy = (item.getAttribute('aria-labelledby') || '')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => document.getElementById(id)?.textContent)
+      .join(' ')
+      .trim();
+    const metadata = [name, labelledBy, item.id, item.name, item.autocomplete].join(' ');
+    if (
+      !keys.some((key) => item.hasAttribute(key)) &&
+      !/account|账号|账户|用户名|username|profile|recipient|收件人|接收人/i.test(metadata)
+    )
+      continue;
+    if (/password|one-time|密码|验证码|信用卡|\bcc-/i.test(metadata) || !visible(item)) continue;
+    const selected =
+      item instanceof HTMLSelectElement
+        ? [...item.selectedOptions].map((option) => [option.value, option.label])
+        : undefined;
+    const text = selected ? selected.map(([, title]) => title).join(', ') : item.innerText;
+    const value = typeof item.value === 'string' ? item.value : '';
+    const showValue = selected || item instanceof HTMLInputElement || item instanceof HTMLTextAreaElement;
+    const detail = [...new Set([name || trim(labelledBy), trim(text), showValue ? trim(value) : ''])]
+      .filter(Boolean)
+      .join(' ');
+    const identity = JSON.stringify([
+      name,
+      labelledBy,
+      text,
+      value,
+      selected,
+      item.checked,
+      item.getAttribute('aria-valuetext'),
+      item.getAttribute('aria-checked'),
+      item.getAttribute('aria-selected'),
+      ...keys.map((key) => item.getAttribute(key))
+    ]);
+    accounts.push({ node: item, identity, detail });
+  }
   if (command.action === 'snapshot') {
     state.refs.clear();
+    state.accounts = accounts;
+    state.url = location.href;
     const controls = [...document.querySelectorAll('a[href],button,input,textarea,select,[role=button]')]
-      .filter((node) => visible(node) && node.type !== 'hidden' && node.type !== 'password').slice(0, 120);
+      .filter((node) => visible(node) && node.type !== 'hidden' && node.type !== 'password')
+      .slice(0, 120);
     const lines = controls.map((node, index) => {
       const ref = 't' + (index + 1);
       state.refs.set(ref, { node, label: label(node), epoch });
       return '@' + ref + ' ' + node.tagName.toLowerCase() + ' ' + label(node);
     });
-    return { text: [document.title, location.origin, ...lines, document.body?.innerText?.slice(0, 4200) || ''].join('\n') };
+    return {
+      text: [document.title, location.origin, ...lines, document.body?.innerText?.slice(0, 4200) || ''].join(
+        '\n'
+      )
+    };
+  }
+  if (
+    state.url !== location.href ||
+    state.accounts.length !== accounts.length ||
+    accounts.some(
+      ({ node, identity }, index) =>
+        node !== state.accounts[index].node || identity !== state.accounts[index].identity
+    )
+  ) {
+    state.refs.clear();
+    return refused('账号、收件人或页面已变化。请重新读取网页。');
   }
   const observed = state.refs.get(command.ref || '');
   const node = observed?.node;
-  if (!node || !visible(node) || node.disabled || node.closest('[inert],[aria-disabled=true]') ||
-      observed.epoch !== epoch || observed.label !== label(node)) {
+  if (
+    !node ||
+    !visible(node) ||
+    node.disabled ||
+    node.closest('[inert],[aria-disabled=true]') ||
+    observed.epoch !== epoch ||
+    observed.label !== label(node)
+  ) {
     return refused('目标控件已变化。请重新读取网页。');
   }
-  // Bind the exact object, document, focus generation and visible identity controls.
-  const accounts = [...document.querySelectorAll('select, [data-account], [aria-label], [autocomplete=username]')]
-    .filter((item) => visible(item) && /account|账号|账户|用户名|profile|recipient|收件人/i.test(label(item) + ' ' + item.outerHTML.slice(0, 140)))
-    .slice(0, 20).map((item) => [label(item), item.value || item.getAttribute('data-account') || '']);
-  const destination = node instanceof HTMLAnchorElement ? node.href : node.getAttribute('formaction') || node.form?.action || location.href;
-  const proof = JSON.stringify([state.document, epoch, location.href, command.ref, label(node), destination, accounts]);
-  if (command.action === 'inspect') return { text: [location.origin, label(node), ...accounts.map(([name, value]) => name + ' ' + value)].join('\n'), proof };
-  if (command.proof !== proof || new URL(destination, location.href).origin !== origin) {
+  const destination =
+    node instanceof HTMLAnchorElement
+      ? node.href
+      : node.getAttribute('formaction') || node.form?.action || location.href;
+  if (command.action === 'inspect') {
+    const proof = crypto.randomUUID();
+    observed.approval = { proof, destination };
+    const details = accounts.slice(0, 20).map((item) => item.detail);
+    if (accounts.length > details.length)
+      details.push('另有 ' + (accounts.length - details.length) + ' 项账号或收件人信息。');
+    return { text: [location.origin, label(node), ...details].join('\n'), proof };
+  }
+  const approval = observed.approval;
+  delete observed.approval;
+  if (
+    !approval ||
+    command.proof !== approval.proof ||
+    approval.destination !== destination ||
+    new URL(destination, location.href).origin !== origin
+  ) {
     return refused('账号、控件或站点已变化。本次动作未执行。');
   }
   if (command.action === 'fill_ref') {

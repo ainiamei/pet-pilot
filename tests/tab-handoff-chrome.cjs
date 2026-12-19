@@ -67,7 +67,7 @@ async function run() {
   let handoff;
   const server = createServer((req, res) => {
     const route = new URL(req.url, 'http://fixture').pathname;
-    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (route === '/login') {
       return res.end('<input type="password" aria-label="Login"><button onclick="location.href=\'/north\'">Sign in</button>');
     }
@@ -76,6 +76,10 @@ async function run() {
       <option value="north" ${account === 'north' ? 'selected' : ''}>Same account label</option>
       <option value="south" ${account === 'south' ? 'selected' : ''}>Same account label</option></select>
       <button id="send">Send one report</button><p id="status">Waiting</p>
+      <button id="identity" aria-label="当前账号" value="private-id">North Office</button>
+      <input id="draft" aria-label="Draft">
+      <span data-recipient="original" aria-label="收件人">Recipient Green</span>
+      <input aria-label="Account one-time code" autocomplete="one-time-code" value="private-code" hidden>
       <script>window.sends=0; document.querySelector('#send').onclick=()=>{window.sends++; document.querySelector('#status').textContent='Fixture receipt';};</script>`);
   });
   try {
@@ -92,10 +96,20 @@ async function run() {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const origin = 'http://127.0.0.1:' + server.address().port;
     const extension = path.join(root, 'resources/tab-extension');
-    browser = spawn(process.env.PETPILOT_TEST_CHROME, [
-      '--headless=new', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check',
-      '--user-data-dir=' + scratch, '--disable-extensions-except=' + extension, '--load-extension=' + extension
-    ], { stdio: 'ignore' });
+    browser = spawn(
+      process.env.PETPILOT_TEST_CHROME,
+      [
+        '--headless=new',
+        '--remote-debugging-port=0',
+        '--no-first-run',
+        '--no-default-browser-check',
+        ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
+        '--user-data-dir=' + scratch,
+        '--disable-extensions-except=' + extension,
+        '--load-extension=' + extension
+      ],
+      { stdio: 'ignore' }
+    );
     const port = await until(async () => (await readFile(path.join(scratch, 'DevToolsActivePort'), 'utf8')).split('\n')[0], 25000);
     const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
     devtools = new DevTools(version.webSocketDebuggerUrl);
@@ -141,8 +155,49 @@ async function run() {
     await devtools.eval(north.session, 'document.querySelector("select").value="south"');
     assert.equal((await command(north, 'click_ref', 't2', proof)).blocked, true);
     assert.equal(await devtools.eval(north.session, 'window.sends'), 0);
+    const beforeSwitch = await fresh(north);
+    await devtools.eval(north.session, 'document.querySelector("#identity").textContent="South Office"');
+    const switched = await command(north, 'click_ref', 't2', beforeSwitch);
+    assert.equal(switched.notExecuted, true, 'A fixed aria-label must not mask an account change');
+    assert.equal(await devtools.eval(north.session, 'window.sends'), 0);
+    await command(north, 'snapshot');
+    await devtools.eval(north.session, 'document.querySelector("#identity").textContent="West Office"');
+    const stale = await command(north, 'inspect', 't2');
+    assert.equal(stale.notExecuted, true, 'A changed account requires a new observation before approval');
+    assert.equal(stale.proof, undefined);
+    await command(north, 'snapshot');
+    const draft = await command(north, 'inspect', 't4');
+    assert.match(draft.text, /West Office/);
+    assert.match(draft.text, /Recipient Green/);
+    assert.doesNotMatch(draft.text, /private-id|private-code/);
+    assert.ok(draft.proof);
+    assert.doesNotMatch(draft.proof, /West Office|Recipient Green|private-code/);
+    await devtools.eval(
+      north.session,
+      'document.querySelector("[data-recipient]").dataset.recipient="different"'
+    );
+    const rejected = await handoff.run(
+      north.id,
+      { action: 'fill_ref', ref: 't4', proof: draft.proof, text: 'private draft' },
+      AbortSignal.timeout(10000)
+    );
+    assert.equal(rejected.notExecuted, true);
+    assert.equal(await devtools.eval(north.session, 'document.querySelector("#draft").value'), '');
+    const beforeReplacement = await fresh(north);
+    await devtools.eval(
+      north.session,
+      'const id = document.querySelector("#identity"); id.replaceWith(id.cloneNode(true))'
+    );
+    assert.equal((await command(north, 'click_ref', 't2', beforeReplacement)).notExecuted, true);
+    assert.equal(await devtools.eval(north.session, 'window.sends'), 0);
+    console.log('PASS identity changes before inspection and dispatch prevent both clicks and draft writes');
     const correct = await fresh(north);
     assert.equal((await command(north, 'click_ref', 't2', correct)).blocked, false);
+    assert.equal(
+      (await command(north, 'click_ref', 't2', correct)).notExecuted,
+      true,
+      'An approval may only be used once'
+    );
     assert.match((await command(north, 'snapshot')).text, /Fixture receipt/);
     assert.equal(await devtools.eval(north.session, 'window.sends'), 1);
     console.log('PASS actual Chrome extension isolates same-site accounts, rejects tab switching and binds dispatch to fresh proof');

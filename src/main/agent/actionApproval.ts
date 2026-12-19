@@ -2,7 +2,7 @@ import { BROWSER_EFFECT_LABEL as EFFECT_LABEL } from './browserEffects';
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
-import type { SemanticBrowserEngine } from '../drivers/browserEngine';
+import type { BrowserActionBinding, SemanticBrowserEngine } from '../drivers/browserEngine';
 import { desktopControlRef, type OSDriver } from '../drivers/osDriver';
 import { containsSensitiveUiKeyword } from './safetyGuard';
 
@@ -11,8 +11,12 @@ export interface ActionPreview {
   detail: string;
   fingerprint: string;
   batchSubjects?: ReadonlyMap<string, string>;
+  binding?: BrowserActionBinding;
+  bindOnly?: boolean;
 }
 
+const sensitiveField = (label: string) => Boolean(containsSensitiveUiKeyword(label)) ||
+  /密码|验证码|身份证|银行卡|信用卡|社保号|口令|一次性代码|\b(?:password|passcode|one[- ]time code|card number|security code|cvv|ssn)\b/i.test(label);
 const ENTER = /(?:^|\+)(enter|return)$/i;
 const displayUrl = (value?: string) => {
   try {
@@ -25,18 +29,21 @@ const hash = (input: unknown) => createHash('sha256').update(JSON.stringify(inpu
 export async function actionPreview(name: string, args: Record<string, unknown>, cwd: string,
   browser: SemanticBrowserEngine, driver: OSDriver): Promise<ActionPreview | undefined> {
   const action = String(args.action ?? '');
-  const account = typeof args.accountRef === 'string' ? args.accountRef : undefined;
-  const recipient = typeof args.recipientRef === 'string' ? args.recipientRef : undefined;
+  const explicitContext = Boolean(args.accountRef || args.recipientRef);
+  const labels = action === 'fill_fields' && Array.isArray(args.fields)
+    ? args.fields.flatMap((field) => typeof field?.label === 'string' ? [field.label.trim()] : []) : [];
+  const observed = name === 'browser_control' && ['fill_fields', 'click_ref', 'fill_ref', 'select_ref', 'press_key', 'upload_files'].includes(action)
+    ? browser.observedContextRefs(String(args.ref ?? ''), labels) : undefined;
+  const account = typeof args.accountRef === 'string' ? args.accountRef : observed?.account;
+  const recipient = typeof args.recipientRef === 'string' ? args.recipientRef : observed?.recipient;
   if (name === 'personal_mail' && action === 'create_draft') {
     const subject = String(args.subject ?? '').trim().slice(0, 250);
     const recipient = String(args.to ?? '').trim() || '未填写';
     return { title: '确认保存未发送邮件草稿', detail: `邮箱 ${String(args.mailAccount ?? '')}\n收件人 ${recipient}\n主题 ${subject}`, fingerprint: hash(args) };
   }
   if (name === 'browser_control' && action === 'fill_fields' && Array.isArray(args.fields)) {
-    const labels = args.fields.flatMap((field) => typeof field?.label === 'string' ? [field.label.trim()] : []);
-    const sensitive = args.fields.some((field) => [field?.label, field?.value]
-      .some((value) => typeof value === 'string' && containsSensitiveUiKeyword(value)));
-    if (!sensitive && !account && !recipient) return;
+    const sensitive = labels.some(sensitiveField) || args.fields.some((field) =>
+      typeof field?.value === 'string' && containsSensitiveUiKeyword(field.value));
     const url = typeof args.url === 'string' ? args.url : '';
     const context = account || recipient ? await browser.describeActionTarget('', account, recipient) : undefined;
     const bound = labels.length === args.fields.length && labels.length >= 2 && labels.length <= 12
@@ -46,19 +53,23 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
     }
     return { title: '确认批量修改敏感字段', detail: [displayUrl(url), '浏览器身份  ' + bound.profile,
       context?.account && '账号  ' + context.account, context?.recipient && '接收对象  ' + context.recipient, ...labels].filter(Boolean).join('\n'),
-      batchSubjects: bound.fields,
+      batchSubjects: bound.fields, binding: context?.binding, bindOnly: !sensitive && !bound.sensitive && !explicitContext,
       fingerprint: hash([bound.document, bound.tab, bound.profile, url, [...bound.fields], context?.accountIdentity, context?.recipientIdentity, args.fields]) };
   }
-  if (name === 'browser_control' && ['click_ref', 'fill_ref', 'press_key', 'upload_files'].includes(action)) {
-    if (action === 'fill_ref' && args.pressEnter !== true) return;
-    if (action === 'press_key' && !ENTER.test(String(args.key ?? args.text ?? ''))) return;
+  if (name === 'browser_control' && ['click_ref', 'fill_ref', 'select_ref', 'press_key', 'upload_files'].includes(action)) {
+    const key = action === 'press_key';
+    const edit = action === 'fill_ref' || action === 'select_ref';
     const ref = String(args.ref ?? '');
     const documentId = await browser.readActionDocumentId();
     const profile = browser.getState().profile;
-    const probe = await browser.describeActionTarget?.(ref, account, recipient);
+    const probe = await browser.describeActionTarget(ref, account, recipient, key);
     const explicit = ['submit', 'send', 'upload'].includes(String(args.intent));
-    const outbound = explicit || action !== 'click_ref' || probe?.submit || EFFECT_LABEL.test(probe?.label || '');
-    if (!outbound) return;
+    const outbound = explicit || action === 'upload_files' || (action === 'fill_ref' && args.pressEnter === true) ||
+      (key && ENTER.test(String(args.key || args.text || '').trim())) ||
+      (action === 'click_ref' && (probe?.submit || EFFECT_LABEL.test(probe?.label || '')));
+    const sensitive = edit && (probe?.sensitive || sensitiveField(probe?.label || '') ||
+      containsSensitiveUiKeyword(String(args.option || args.text || '')));
+    if (!outbound && !sensitive && !account && !recipient && !(key && ref)) return;
     if (!documentId || documentId !== await browser.readActionDocumentId() || !probe || (account && !probe.account) || (recipient && !probe.recipient) ||
       (action === 'upload_files' && !ref)) throw new Error('目标、账号或附件控件未能在当前页面重新核对。');
     const files = action === 'upload_files' && Array.isArray(args.files)
@@ -67,11 +78,13 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
         const metadata = await stat(resolved, { bigint: true });
         if (!metadata.isFile()) throw new Error('附件目标不是文件。');
         return { path: resolved, bytes: String(metadata.size), modified: new Date(Number(metadata.mtimeMs)).toISOString(),
-          version: [metadata.dev, metadata.ino, metadata.size, metadata.mtimeNs].join('/') };
+          version: [metadata.dev, metadata.ino, metadata.size, metadata.mtimeNs, metadata.ctimeNs].join('/') };
       })) : [];
-    const header = action === 'upload_files' ? '确认上传附件' : '确认网页提交';
+    const header = action === 'upload_files' ? '确认上传附件' : outbound ? '确认网页提交' :
+      edit ? '确认填写网页字段' : '确认网页操作对象';
     return {
       title: header,
+      binding: probe.binding, bindOnly: !outbound && !sensitive && !explicitContext,
       detail: [
         '页面  ' + displayUrl(probe.url),
         probe.title && '标题  ' + probe.title.slice(0, 130),
@@ -82,7 +95,7 @@ export async function actionPreview(name: string, args: Record<string, unknown>,
         probe.recipient && '接收对象  ' + probe.recipient,
         ...files.map((file) => `附件  ${file.path}，${file.bytes} 字节，更新于 ${file.modified}`)
       ].filter(Boolean).join('\n'),
-      fingerprint: hash([documentId, profile, probe, files, args.text, args.intent])
+      fingerprint: hash([documentId, profile, probe, files, action, args.text, args.option, args.key, args.pressEnter, args.intent])
     };
   }
 

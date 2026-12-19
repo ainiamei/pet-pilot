@@ -634,15 +634,12 @@ test('3. only replay-approved browser evidence changes the live observation guar
     { label: '内部备注', value: note }
   ] }]];
   const trackChanges = (view) => view.executeJavaScript(`
-    document.querySelector("textarea").id = "harness-original";
     window.harnessChanges = 0;
     document.addEventListener("change", () => window.harnessChanges++);
   `);
   const replaceRemark = (view) => view.executeJavaScript(`
-    const previous = document.querySelector("#harness-original");
-    const replacement = previous.cloneNode();
-    replacement.id = "harness-replacement";
-    previous.replaceWith(replacement);
+    const previous = document.querySelector("textarea");
+    previous.replaceWith(previous.cloneNode(true));
   `);
   const queuedFile = path.join(scratch, 'harness-stale-batch.txt');
   const seed = orchestrate(browser, [batch(seedUrl), '字段核验完成。'], { id: 'harness-source' });
@@ -1675,6 +1672,125 @@ test('10. export, Excel update, PPT delivery and submission resume without repea
   }
 });
 
+for (const action of ['click_ref', 'wait_for_download']) {
+  test(`10. ${action} recovery requires the original download, profile and every extra check`, async ({
+    browser,
+    origin
+  }) => {
+    const store = path.join(scratch, action + '-recovery.json');
+    const proof = path.join(scratch, action + '-receipt.txt');
+    const destination = path.join(scratch, action + '-delivered.csv');
+    const source = origin + '/files/report.csv';
+    await browser.navigate(origin + '/export');
+    const tabId = browser.getActionTabId();
+    const anchor = { tabId, source, previousIds: browser.listProfileDownloads().map(({ id }) => id) };
+    const signal = new AbortController().signal;
+    const recoverDownload = () =>
+      browser.linkedDownload(tabId, source, new Set(anchor.previousIds), 3500, signal);
+    const audit = { clicks: 0, waits: 0, writes: 0 };
+    const click = async () => {
+      audit.clicks++;
+      await browser.clickRef(findRef(await browser.snapshot(), 'Download fixture CSV'));
+    };
+    let profile = 'work';
+    try {
+      let args = { action, expectedDownloadUrl: source };
+      if (action === 'wait_for_download') {
+        await click();
+        args = { action, downloadId: (await recoverDownload()).id };
+      }
+      const workflow = {
+        id: action,
+        title: '下载后复核',
+        steps: [
+          {
+            id: 'export',
+            tool: 'browser_control',
+            args,
+            checks: [{ type: 'file_output', path: proof, expected: 'Approved R42' }]
+          },
+          {
+            id: 'deliver',
+            tool: 'write_file',
+            args: { source: { $step: 'export', path: ['filePath'] } },
+            checks: [{ type: 'file_output', path: destination, expected: 'id,amount\n7,18\n' }]
+          }
+        ]
+      };
+      const execution = {
+        cwd: scratch,
+        tools: new Set(['browser_control', 'write_file']),
+        signal,
+        verify: (checks) => verifyTaskChecks(checks, browser),
+        binding: (_, download) => download ? profile : undefined,
+        anchorDownload: () => anchor,
+        recoverDownload,
+        call: async (_, input) => {
+          if (input.action === 'click_ref') {
+            await click();
+            throw new Error('Lost response after download');
+          }
+          if (input.action === 'wait_for_download') {
+            audit.waits++;
+            return { text: 'Downloaded', data: browser.getCompletedDownload(input.downloadId) };
+          }
+          audit.writes++;
+          fs.copyFileSync(input.source, destination);
+          return { text: 'Delivered' };
+        }
+      };
+      new WorkflowRuntime(store).define(workflow);
+      const run = () => new WorkflowRuntime(store).run(workflow.id, {}, undefined, execution);
+      if (action === 'click_ref') {
+        await assert.rejects(
+          new WorkflowRuntime(store).run(workflow.id, {}, undefined, {
+            ...execution,
+            anchorDownload: () => undefined
+          }),
+          /无法绑定/
+        );
+        assert.equal(audit.clicks, 0);
+      }
+      assert.equal((await run()).state, 'blocked');
+      fs.writeFileSync(proof, 'Wrong receipt');
+      const pending = await run();
+      assert.equal(pending.state, 'blocked', 'The download alone cannot satisfy the content check');
+      assert.ok(pending.steps.export.download?.id);
+      assert.equal(audit.writes, 0);
+      fs.writeFileSync(proof, 'Approved R42');
+      const verify = execution.verify;
+      for (const missing of ['browser_download', 'file_output']) {
+        execution.verify = async (checks) =>
+          checks.some((check) => check.type === missing) ? [] : verify(checks);
+        assert.equal((await run()).state, 'blocked', 'A missing verdict cannot count as success');
+      }
+      execution.verify = verify;
+      profile = 'personal';
+      assert.equal((await run()).state, 'blocked');
+      assert.equal(audit.writes, 0);
+      profile = 'work';
+      assert.equal((await run()).state, 'completed');
+      assert.equal((await run()).state, 'completed');
+      fs.renameSync(proof, proof + '.old');
+      fs.writeFileSync(proof, 'Approved R42');
+      assert.equal(
+        (await run()).state,
+        'blocked',
+        'Do not accept a replaced artifact with identical contents'
+      );
+      const state = JSON.parse(fs.readFileSync(store, 'utf8'));
+      const legacy = state.runs[pending.id].steps.export;
+      delete legacy.checks;
+      delete legacy.artifacts;
+      fs.writeFileSync(store, JSON.stringify(state));
+      assert.equal((await run()).state, 'blocked', 'An incomplete legacy checkpoint cannot certify delivery');
+      assert.deepEqual(audit, { clicks: 1, waits: Number(action === 'wait_for_download'), writes: 1 });
+    } finally {
+      browser.closeTab(tabId);
+    }
+  });
+}
+
 test('10. clicking Continue resumes the saved workflow before asking the model to plan', async ({ browser }) => {
   const id = 'saved-before-model';
   const output = path.join(scratch, 'saved-before-model.txt');
@@ -1703,6 +1819,8 @@ test('10. clicking Continue resumes the saved workflow before asking the model t
   assert.equal(status(resumed), 'completed', resumed.messages.at(-1).content);
   assert.equal(fs.statSync(output, { bigint: true }).mtimeNs, before);
 });
+
+require('./browser-binding.cjs')({ test, currentContents, orchestrate, findRef, status });
 
 test('11. approval shows live account and recipient, then refuses a changed destination', async ({ browser, origin }) => {
   const url = origin + '/approval';

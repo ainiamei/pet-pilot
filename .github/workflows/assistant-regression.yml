@@ -6,6 +6,7 @@ on:
     paths:
       - 'drivers-native/**'
       - 'resources/bin/**'
+      - 'resources/tab-extension/**'
       - 'src/**'
       - 'tests/**'
       - 'package*.json'
@@ -46,4 +47,31 @@ jobs:
         run: npm run build:mac-driver
       - run: npm run build
       - run: npm run test:dispatch
-      - run: npm run test:computer-use -- 5 16
+      - run: npm run test:computer-use -- 3 5 10 11 16
+      - run: npm run test:harness
+      - name: Prepare pinned Chrome for Testing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            platform=mac-arm64
+            sha=5e17989f49537c43cc79c976d395f59fdae24d3e5c819922fd7ead662d9ad743
+            executable='chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
+          else
+            platform=win64
+            sha=15213afbf51b58d415731ad42d53fac7e2151b534c4325c2b14c5899e9ca9f31
+            executable=chrome-win64/chrome.exe
+          fi
+          curl -fsSL --retry 3 --max-time 120 -o browser.zip \
+            "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/$platform/chrome-$platform.zip"
+          node -e 'const data = require("node:fs").readFileSync("browser.zip");
+            const actual = require("node:crypto").createHash("sha256").update(data).digest("hex");
+            require("node:assert/strict").equal(actual, process.argv[1]);' "$sha"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            ditto -x -k browser.zip .
+          else
+            tar.exe -xf browser.zip
+          fi
+          echo "PETPILOT_TEST_CHROME=$RUNNER_TEMP/$executable" >> "$GITHUB_ENV"
+      - run: npm run test:tab-handoff

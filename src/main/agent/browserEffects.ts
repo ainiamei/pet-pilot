@@ -60,7 +60,7 @@ export async function inspectBrowserEffect(args: Record<string, unknown>, browse
   // and Enter after reload or navigation back. Transient DOM refs are excluded.
   const subject = kind === 'submit' && probe?.form
     ? [probe.form, probe.destination, probe.formMethod]
-    : probe?.target || args.ref || '<default>';
+    : probe?.semantic || args.ref || '<default>';
   return {
     key: createHash('sha256').update(JSON.stringify([browser.getState().profile, url, kind, subject])).digest('hex'),
     kind,

@@ -160,15 +160,13 @@ export class ActionObservations {
         const labels = args.fields.map((field: { label?: unknown } | undefined) =>
           typeof field?.label === 'string' ? field.label.trim() : '');
         if (labels.every(Boolean) && new Set(labels).size === labels.length) {
-          const snapshot = await this.browser.snapshot();
-          const current = this.browserFields();
+          const current = await this.browser.bindBatchFields(evidence.url, labels);
           const subjects = new Map<string, string>();
           for (const label of labels) {
             const subject = evidence.fields.get(label);
-            if (subject && evidence.subjects.has(subject) && subject === current.get(label)) subjects.set(label, subject);
+            if (subject && evidence.subjects.has(subject) && subject === current?.fields.get(label)) subjects.set(label, subject);
           }
-          if (subjects.size !== labels.length || snapshot.refreshing || args.url !== evidence.url ||
-              snapshot.url !== evidence.url || document !== await this.browser.readActionDocumentId()) {
+          if (subjects.size !== labels.length || args.url !== evidence.url || current?.document !== document) {
             throw new ObservationRequired('browser', '请先观察本次要操作的网页与控件，批量字段与已观察目标不一致。');
           }
           return subjects;
@@ -178,7 +176,8 @@ export class ActionObservations {
         const target = await this.browser.describeActionTarget(
           typeof args.ref === 'string' ? args.ref : '',
           typeof args.accountRef === 'string' ? args.accountRef : undefined,
-          typeof args.recipientRef === 'string' ? args.recipientRef : undefined
+          typeof args.recipientRef === 'string' ? args.recipientRef : undefined,
+          args.action === 'press_key'
         );
         if (document !== await this.browser.readActionDocumentId() || !target ||
             (args.action === 'press_key' && (!evidence.focus || target.target !== evidence.focus)) ||
