@@ -56,9 +56,11 @@ test('the Windows wrapper sends plain output and keeps progress metadata off std
   const script = Buffer.from(args[args.indexOf('-EncodedCommand') + 1], 'base64').toString('utf16le');
   assert.ok(script.startsWith("$ProgressPreference = 'SilentlyContinue'"));
   assert.ok(script.includes("Write-Output '中文'"));
+  assert.ok(script.includes('$PWD.Path'));
+  assert.doesNotMatch(script, /Get-Location/i);
 });
 
-test('long mixed output keeps both ends of each stream, the final failure and changed directory', async () => {
+test('long mixed output keeps both ends of each stream, the final failure and changed directory', async (t) => {
   const subdir = 'folder with spaces';
   fs.mkdirSync(path.join(scratch, subdir));
   const script = fixture(
@@ -71,7 +73,18 @@ test('long mixed output keeps both ends of each stream, the final failure and ch
   `
   );
   const enter = win ? "Set-Location -LiteralPath 'folder with spaces'" : "cd 'folder with spaces'";
-  const result = await run(enter + '\n' + script.replace('large.cjs', '../large.cjs'));
+  const start = Date.now();
+  let first, last;
+  const result = await run(enter + '\n' + script.replace('large.cjs', '../large.cjs'), {
+    // This stress test checks 5 MiB of output and both exit paths. The dedicated
+    // timeout and cancellation tests below use their own short deadlines.
+    ...(win ? { timeoutMs: 90000 } : {}),
+    onOutputChunk() {
+      last = Date.now() - start;
+      first ??= last;
+    }
+  });
+  t.diagnostic(`Mixed output (ms) first=${first}, last=${last}, close=${result.durationMs}`);
   assert.equal(result.exitCode, 23);
   assert.match(result.output, /BUILD_START/);
   assert.match(result.output, /BUILD_END/);

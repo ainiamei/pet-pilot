@@ -110,7 +110,8 @@ export function buildWindowsRestrictedScript(
     '$pilotSuccess = $?',
     // A successful Out-String, Tee-Object or Write-Output can mask the native exit code in $?.
     '$pilotExitCode = if ($LASTEXITCODE) { $LASTEXITCODE } elseif ($pilotSuccess) { 0 } else { 1 }',
-    `[Console]::Out.Write('${cwdSentinel.replaceAll("'", "''")}' + (Get-Location).Path + [char]0)`,
+    // Use the runspace's current path without resolving another cmdlet after the user command.
+    `[Console]::Out.Write('${cwdSentinel.replaceAll("'", "''")}' + $PWD.Path + [char]0)`,
     'exit $pilotExitCode'
   );
   return guards.join('\n');
