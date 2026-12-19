@@ -23,7 +23,8 @@ import { type BrowserActionBinding, type BrowserActionResult, type BrowserFieldE
 import { desktopControlRef, MouseClickMode, OcrTextBlock, OSDriver, UIElementNode, type CapturedScreen, type ObservedDesktopContext } from '../../drivers/osDriver';
 import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
-import { resolveEffectiveSandboxMode } from '../execPolicy';
+import { runToolCommand } from './toolCommand';
+import type { CheckEvent } from '../projectVerification';
 import { runPostEditAutoDiagnostics } from '../editDiagnosticsAndCompaction';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
 import { inspectOfficeFile, officeFormat, patchOfficeFile } from '../../office/officeFile';
@@ -65,7 +66,6 @@ import { tryExecuteDesktopUtilityTool } from './desktopToolsDispatch';
 import type { ClaudePermissionMode } from '../execPolicy';
 import type { HunkDecision, PatchHunkReviewPlan } from '../hunkApprovalEngine';
 import {
-  runCommandWithSandboxEscalation,
   type SandboxEscalationDecision,
   type SandboxEscalationRequest
 } from '../sandboxEscalation';
@@ -120,6 +120,9 @@ export interface ToolExecutionContext {
   selectedFiles?: string[];
   authorizeImSend?: (summary: string) => Promise<boolean>;
   permissionMode?: ClaudePermissionMode;
+  onProjectCheck?: (event: CheckEvent) => void;
+  authorizeVerification?: (command: string) => Promise<string | undefined>;
+  onPlannedEdits?: (edits: ReadonlyArray<{ path: string; content: string | null }>) => void;
   authorizePatchHunks?: (plan: PatchHunkReviewPlan, patchText: string) => Promise<Record<string, HunkDecision> | null>;
   authorizeSandboxEscalation?: (req: SandboxEscalationRequest) => Promise<SandboxEscalationDecision>;
   workspaceTools: StatefulWorkspaceTools;
@@ -847,7 +850,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
             items: { type: 'string', enum: ['typecheck', 'build', 'test', 'lint'] },
             description: 'action=verify 时要运行的检查项（默认自动运行 typecheck + build + test）'
           },
-          customCommand: { type: 'string', description: '可选：显式指定一条自定义验收命令' },
+          customCommand: { type: 'string', description: '指定一条自定义验收命令，独立于 checks 运行，请勿同时传入。' },
           baseRef: { type: 'string', description: 'action=review_diff 时的对比基线（如 HEAD~1 或 origin/main）' },
           mergeBase: { type: 'string', description: 'action=review_diff 时按分支分叉点（git merge-base <branch> HEAD）对比全部提交+未提交改动' },
           prNumber: { type: 'number', description: 'action=review_diff 时直接审查指定 GitHub PR 编号（调用 gh pr diff）' },
@@ -1628,51 +1631,19 @@ export async function executeBuiltinTool(
 
     case 'run_shell': {
       const command = String(args.command || '');
-      const sandboxMode = resolveEffectiveSandboxMode(ctx.aiConfig);
-      const allowNetwork = ctx.aiConfig.sandboxAllowNetwork ?? (sandboxMode !== 'read-only');
-      const res = await runCommandWithSandboxEscalation({
-        command,
-        cwd: ctx.currentCwd,
-        workspaceDir: ctx.workspaceDir,
-        sandboxMode,
-        allowNetwork,
-        runSandboxed: () =>
-          ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
-            mode: sandboxMode,
-            allowNetwork,
-            signal: ctx.signal
-          }),
-        runEscalated: () =>
-          ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
-            mode: 'danger-full-access',
-            allowNetwork: true,
-            signal: ctx.signal
-          }),
-        requestEscalation: ctx.authorizeSandboxEscalation
-      });
+      const res = await runToolCommand(command, ctx);
       ctx.setCurrentCwd(res.newCwd);
-      ctx.onTerminalLog({
-        id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-        timestamp: Date.now(),
-        cwd: res.newCwd,
-        command,
-        output: res.output,
-        exitCode: res.exitCode,
-        durationMs: res.durationMs,
-        sandboxed: res.sandboxed,
-        sandboxMode: res.sandboxMode,
-        sandboxViolation: res.sandboxViolation
-      });
       const sandboxLabel = res.escalated
         ? ` | 🔓已提权重试(${res.escalationDecision === 'allow_persist' ? `已记住 ${res.persistedPrefix}` : '仅本次'})`
         : res.sandboxed
-          ? ` | 🛡️沙箱:${res.sandboxMode || sandboxMode}${allowNetwork ? '' : '/断网'}`
+          ? ` | 🛡️沙箱:${res.sandboxMode}${res.allowNetwork ? '' : '/断网'}`
           : '';
       const violationNote =
         res.sandboxViolation && !res.escalated
-          ? `\n⚠️ 检测到内核沙箱拦截（当前模式：${res.sandboxMode || sandboxMode}）。如需写入受限路径或访问网络，请调整方案或在设置中切换沙箱档位。`
+          ? `\n⚠️ 检测到内核沙箱拦截（当前模式：${res.sandboxMode}）。如需写入受限路径或访问网络，请调整方案或在设置中切换沙箱档位。`
           : '';
       return {
+        outcome: res.ok ? 'ok' : 'blocked',
         text: smartHeadTailTruncate(
           `[cwd: ${res.newCwd} | exit: ${res.exitCode}${sandboxLabel}]\n${res.output}${violationNote}`,
           10_500
@@ -1899,13 +1870,19 @@ export async function executeBuiltinTool(
       const target = String(args.target || '');
       const replacement = String(args.replacement ?? '');
       const before = fs.readFileSync(filePath, 'utf-8');
-      if (!before.includes(target)) {
-        return { outcome: 'blocked', text: `未在文件 ${filePath} 中找到匹配的 target 文本片段。` };
+      if (!target || !before.includes(target)) {
+        return { outcome: 'blocked', text: `未在文件 ${filePath} 中找到非空的 target 文本片段。` };
       }
+      if (before.indexOf(target) !== before.lastIndexOf(target)) {
+        return { outcome: 'blocked', text: '匹配到多个相同片段，请加入相邻行定位唯一目标。' };
+      }
+      const content = before.replace(target, () => replacement);
+      if (content === before) return { outcome: 'blocked', text: '替换前后内容相同，未写入。' };
+      ctx.onPlannedEdits?.([{ path: filePath, content }]);
       const snap = ctx.store.createFileSnapshot(filePath);
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
       ledger.recordFileBeforeChange(filePath, { label: `编辑 ${path.basename(filePath)}` });
-      fs.writeFileSync(filePath, before.replace(target, replacement), 'utf-8');
+      fs.writeFileSync(filePath, content, 'utf-8');
       ctx.onFileDiff({
         id: `diff_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         snapshotId: snap.snapshotId,

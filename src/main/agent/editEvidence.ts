@@ -1,0 +1,60 @@
+import { lstatSync, statSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
+import type { FileOutputCheck, TaskCheckpoint, TaskRequirements } from '../../shared/types';
+import { fileOutputContent, fileVersion } from './taskChecks';
+import { protectOriginalFiles } from './taskRequirements';
+
+/** Record the expected bytes before the first write. Prior edits to the same file share one baseline. */
+export function recordPlannedEdits(
+  checkpoint: TaskCheckpoint,
+  requirements: TaskRequirements,
+  edits: ReadonlyArray<{ path: string; content: string | null }>,
+  assertPath: (file: string) => void
+) {
+  protectOriginalFiles(
+    requirements,
+    edits.map((edit) => edit.path)
+  );
+  const outputs = new Map((checkpoint.fileOutputs ?? []).map((output) => [output.path, output]));
+  const removed = new Set(checkpoint.removedFiles);
+  const proofs: FileOutputCheck[] = [];
+  for (const { path, content } of edits) {
+    assertPath(path);
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (entry && !entry.isFile()) throw new Error('编辑目标不是普通文件，请核对实际路径。');
+    if (content === null) {
+      outputs.delete(path);
+      removed.add(path);
+      continue;
+    }
+    const previous = outputs.get(path);
+    const baseline = previous
+      ? previous.baseline
+      : entry
+        ? fileVersion(statSync(path, { bigint: true }))
+        : null;
+    const proof: FileOutputCheck = {
+      type: 'file_output',
+      path,
+      baseline,
+      content: fileOutputContent(content)
+    };
+    proofs.push(proof);
+    outputs.set(path, proof);
+    removed.delete(path);
+  }
+  checkpoint.removedFiles = [...removed];
+  checkpoint.fileOutputs = [...outputs.values()];
+  return proofs;
+}
+
+export async function verifyRemovals(files: readonly string[] = []): Promise<boolean[]> {
+  return Promise.all(
+    files.map((file) =>
+      lstat(file).then(
+        () => false,
+        (error: NodeJS.ErrnoException) => error.code === 'ENOENT'
+      )
+    )
+  );
+}

@@ -16,6 +16,13 @@ export interface PlatformSandboxInvocation {
   args: string[];
 }
 
+// Failing validation commands must stay failed even when their output is piped to tee.
+function linuxCommand(script: string): string[] {
+  return fs.existsSync('/bin/bash')
+    ? ['/bin/bash', '-o', 'pipefail', '-c', script]
+    : ['/bin/sh', '-c', script];
+}
+
 /**
  * Builds Linux Bubblewrap (`bwrap`) CLI arguments enforcing Codex-grade 3-tier isolation:
  * - `read-only`: mounts `/` read-only + fresh `/tmp`, optional `--unshare-net`
@@ -56,7 +63,7 @@ export function buildLinuxBwrapSandboxArgs(
     args.push('--unshare-net');
   }
 
-  args.push('--', '/bin/sh', '-c', innerScript);
+  args.push('--', ...linuxCommand(innerScript));
   return args;
 }
 
@@ -74,7 +81,7 @@ export function buildWindowsRestrictedScript(
     '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '$global:LASTEXITCODE = 0',
     `$env:PETPILOT_SANDBOX_MODE = "${opts.mode}"`,
-    `$env:PETPILOT_WORKSPACE_ROOT = "${path.resolve(wsRoot).replace(/"/g, '`"')}"`
+    `$env:PETPILOT_WORKSPACE_ROOT = '${path.resolve(wsRoot).replaceAll("'", "''")}'`
   ];
 
   if (opts.mode === 'read-only') {
@@ -99,8 +106,9 @@ export function buildWindowsRestrictedScript(
   guards.push(
     command,
     '$pilotSuccess = $?',
-    '$pilotExitCode = if ($pilotSuccess) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }',
-    `Write-Output "${cwdSentinel}$((Get-Location).Path)"`,
+    // A successful Out-String, Tee-Object or Write-Output can mask the native exit code in $?.
+    '$pilotExitCode = if ($LASTEXITCODE) { $LASTEXITCODE } elseif ($pilotSuccess) { 0 } else { 1 }',
+    `[Console]::Out.Write('${cwdSentinel.replaceAll("'", "''")}' + (Get-Location).Path + [char]0)`,
     'exit $pilotExitCode'
   );
   return guards.join('\n');
@@ -145,24 +153,26 @@ export function resolvePlatformSandboxInvocation(params: {
   if (platform === 'darwin') {
     const seatbeltAvailable = params.hasSeatbelt ?? fs.existsSync('/usr/bin/sandbox-exec');
     if (opts.mode !== 'danger-full-access' && seatbeltAvailable && params.seatbeltProfile) {
-      const b64Script = Buffer.from(innerPosixScript, 'utf-8').toString('base64');
       return {
         backend: 'macos-seatbelt',
         sandboxed: true,
         bin: '/usr/bin/sandbox-exec',
-        args: ['-p', params.seatbeltProfile, '/bin/zsh', '-c', `echo ${b64Script} | base64 -d | /bin/zsh`]
+        args: ['-p', params.seatbeltProfile, '/bin/zsh', '-o', 'pipefail', '-c', innerPosixScript]
       };
     }
     return {
       backend: 'none',
       sandboxed: false,
       bin: '/bin/zsh',
-      args: ['-c', innerPosixScript]
+      args: ['-o', 'pipefail', '-c', innerPosixScript]
     };
   }
 
   // Linux / other POSIX
-  const bwrap = params.bwrapBinaryPath !== undefined ? params.bwrapBinaryPath : detectLinuxBwrapPath(opts.bwrapBinaryPath);
+  const bwrap =
+    params.bwrapBinaryPath !== undefined
+      ? params.bwrapBinaryPath
+      : detectLinuxBwrapPath(opts.bwrapBinaryPath);
   if (opts.mode !== 'danger-full-access' && bwrap) {
     return {
       backend: 'linux-bwrap',
@@ -172,10 +182,6 @@ export function resolvePlatformSandboxInvocation(params: {
     };
   }
 
-  return {
-    backend: 'none',
-    sandboxed: false,
-    bin: '/bin/sh',
-    args: ['-c', innerPosixScript]
-  };
+  const [bin, ...args] = linuxCommand(innerPosixScript);
+  return { backend: 'none', sandboxed: false, bin, args };
 }

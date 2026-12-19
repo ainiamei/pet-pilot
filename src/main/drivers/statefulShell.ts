@@ -1,16 +1,17 @@
-import { exec, execFile, spawn } from 'child_process';
-import * as fs from 'fs';
-import * as path from 'path';
-import { promisify } from 'util';
+import { exec, execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { promisify } from 'node:util';
 import type { SandboxMode } from '../../shared/types';
 import { loadLayeredCodexConfig, type ShellEnvPolicyConfig } from '../agent/codexConfigToml';
 import { resolvePlatformSandboxInvocation } from '../security/crossPlatformSandbox';
 import { buildSanitizedShellEnv } from '../security/shellEnvPolicy';
 
 const execAsync = promisify(exec);
-const execFileAsync = promisify(execFile);
-const CWD_SENTINEL = '__PETPILOT_CWD_MARKER__';
-const MAX_SHELL_OUTPUT_BYTES = 4 * 1024 * 1024;
+const MAX_OUTPUT_CHARS = 6000;
+const DIAGNOSTIC =
+  /\b(?:error TS\d+|error(?:\[E\d+\])?:|\w+Error:|FAIL(?:ED)?\b|panic:|Traceback|not ok\b|ERR_|fatal:|permission denied|operation not permitted)|错误|失败/i;
 
 export interface ShellSandboxOptions {
   mode: SandboxMode;
@@ -31,6 +32,117 @@ export interface ShellRunResult {
   sandboxMode?: SandboxMode;
   sandboxViolation?: boolean;
   aborted?: boolean;
+  timedOut?: boolean;
+}
+
+// Keep independent excerpts so a noisy stdout cannot consume stderr's budget.
+class OutputExcerpt {
+  private head = '';
+  private tail = '';
+  private partialLine = '';
+  private readonly diagnostics: string[] = [];
+  length = 0;
+
+  append(chunk: string) {
+    this.length += chunk.length;
+    this.head += chunk.slice(0, MAX_OUTPUT_CHARS - this.head.length);
+    this.tail = (this.tail + chunk).slice(-MAX_OUTPUT_CHARS);
+    const lines = (this.partialLine + chunk).split('\n');
+    this.partialLine = lines.pop() ?? '';
+    // Do not retain an unbounded single line for a command dumping binary or minified data.
+    if (this.partialLine.length > 1024) {
+      lines.push(this.partialLine);
+      this.partialLine = this.partialLine.slice(-128);
+    }
+    for (const line of lines) {
+      const index = line.search(DIAGNOSTIC);
+      if (index < 0) continue;
+      const start = Math.max(0, index - 100);
+      const clue = line
+        .slice(start, start + 240)
+        .replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '')
+        .trim();
+      if (this.diagnostics.includes(clue)) continue;
+      // Keep the first cause and the latest failures.
+      if (this.diagnostics.length === 5) this.diagnostics.splice(1, 1);
+      this.diagnostics.push(clue);
+    }
+  }
+
+  render(limit: number) {
+    if (this.length <= limit) return this.head.trim();
+    const marker = '\n…（已省略中间输出）…\n';
+    const available = limit - marker.length;
+    const prefix = Math.floor(available / 3);
+    // Slice only between Unicode characters, even at a truncation boundary.
+    const head = this.head.slice(0, prefix).replace(/[\uD800-\uDBFF]$/, '');
+    const end = this.tail.slice(-prefix);
+    const clues = this.diagnostics.filter((line) => !head.includes(line) && !end.includes(line));
+    const middle = clues.length ? clues.join('\n') + '\n…\n' : '';
+    const tail = this.tail.slice(prefix + middle.length - available).replace(/^[\uDC00-\uDFFF]/, '');
+    return (head + marker + middle + tail).trim();
+  }
+}
+
+function renderOutput(stdout: OutputExcerpt, stderr: OutputExcerpt, status: string): string {
+  const budget = MAX_OUTPUT_CHARS - status.length - 2;
+  const reserveError = Math.min(stderr.length, Math.ceil(budget / 2));
+  const outputLimit = Math.min(stdout.length, budget - reserveError);
+  return [stdout.render(outputLimit), stderr.render(budget - outputLimit), status]
+    .filter(Boolean)
+    .join('\n')
+    .replaceAll('\r\n', '\n');
+}
+
+function directoryExists(value: string): boolean {
+  try {
+    return fs.statSync(value).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Strip exactly one per-run cwd record before streaming or shortening output. */
+class WorkingDirectoryReader {
+  private pending = '';
+  private done = false;
+
+  constructor(
+    private readonly marker: string,
+    public cwd: string,
+    private readonly emit: (text: string) => void
+  ) {}
+
+  write(chunk: string) {
+    if (this.done) return this.emit(chunk);
+    const text = this.pending + chunk;
+    this.pending = '';
+    const start = text.indexOf(this.marker);
+    if (start < 0) {
+      // A record separator can start a marker split over consecutive reads.
+      const last = text.lastIndexOf(this.marker[0]);
+      if (last >= 0 && this.marker.startsWith(text.slice(last))) {
+        this.pending = text.slice(last);
+        this.emit(text.slice(0, last));
+      } else this.emit(text);
+      return;
+    }
+    this.emit(text.slice(0, start));
+    const end = text.indexOf('\0', start + this.marker.length);
+    if (end < 0) {
+      if (text.length - start < 65536) this.pending = text.slice(start);
+      else this.done = true;
+      return;
+    }
+    const candidate = text.slice(start + this.marker.length, end);
+    if (path.isAbsolute(candidate) && directoryExists(candidate)) this.cwd = candidate;
+    this.done = true;
+    this.emit(text.slice(end + 1));
+  }
+
+  finish() {
+    if (!this.pending.startsWith(this.marker)) this.emit(this.pending);
+  }
 }
 
 function escapeSeatbeltPath(targetPath: string): string {
@@ -92,183 +204,136 @@ export class StatefulWorkspaceTools {
     sandboxInput: boolean | ShellSandboxOptions = false
   ): Promise<ShellRunResult> {
     const startTs = Date.now();
-    const safeCwd = fs.existsSync(currentCwd) ? currentCwd : process.cwd();
-    const wsRoot = workspaceRoot && fs.existsSync(workspaceRoot) ? workspaceRoot : safeCwd;
-    const sandboxOpts: ShellSandboxOptions =
+    const opts: ShellSandboxOptions =
       typeof sandboxInput === 'boolean'
         ? { mode: sandboxInput ? 'workspace-write' : 'danger-full-access', allowNetwork: true }
         : sandboxInput;
-    const effectiveEnvPolicy =
-      sandboxOpts.envPolicy ?? loadLayeredCodexConfig(wsRoot).shellEnvironmentPolicy;
-    const { env: sanitizedEnv } = buildSanitizedShellEnv(process.env, effectiveEnvPolicy);
+    const wsRoot = workspaceRoot ?? currentCwd;
+    const result = (exitCode: number, output: string): ShellRunResult => ({
+      exitCode,
+      output: output || `(命令执行完毕，退出码 ${exitCode})`,
+      newCwd: currentCwd,
+      durationMs: Date.now() - startTs,
+      sandboxMode: opts.mode
+    });
+    const cancelled = '[命令已取消]';
+    if (opts.signal?.aborted) return { ...result(130, cancelled), aborted: true };
+    if (!directoryExists(currentCwd) || !directoryExists(wsRoot)) {
+      return result(1, '工作目录不存在或无法访问，未执行命令。请核对当前目录和工作区。');
+    }
 
-    const timeoutMs = Math.max(1000, sandboxOpts.timeoutMs ?? 45000);
-
-    const spawnStreaming = (
-      bin: string,
-      spawnArgs: string[],
-      sandboxUsed: boolean
-    ): Promise<ShellRunResult> =>
-      new Promise((resolve) => {
-        let stdout = '';
-        let stderr = '';
-        let totalBytes = 0;
-        let truncated = false;
-        let finished = false;
-        let aborted = false;
-
-        const child = spawn(bin, spawnArgs, {
-          cwd: safeCwd,
-          env: sanitizedEnv,
-          windowsHide: true,
-          detached: process.platform !== 'win32',
-          stdio: ['ignore', 'pipe', 'pipe']
-        });
-
-        const killTree = (sig: NodeJS.Signals = 'SIGTERM') => {
-          if (!child.pid) return;
-          try {
-            if (process.platform !== 'win32') {
-              process.kill(-child.pid, sig);
-            } else {
-              child.kill(sig);
-            }
-          } catch {
-            try {
-              child.kill(sig);
-            } catch {}
-          }
-        };
-
-        const forceKillAfterDelay = () => {
-          killTree('SIGTERM');
-          const hard = setTimeout(() => {
-            if (!finished) killTree('SIGKILL');
-          }, 350);
-          hard.unref?.();
-        };
-
-        const timer = setTimeout(() => {
-          if (!finished) {
-            aborted = true;
-            stderr += `\n[Command timed out after ${timeoutMs}ms]`;
-            forceKillAfterDelay();
-          }
-        }, timeoutMs);
-        timer.unref?.();
-
-        const onAbort = () => {
-          if (!finished) {
-            aborted = true;
-            stderr += '\n[Command aborted by user/signal]';
-            forceKillAfterDelay();
-          }
-        };
-        if (sandboxOpts.signal) {
-          if (sandboxOpts.signal.aborted) {
-            onAbort();
-          } else {
-            sandboxOpts.signal.addEventListener('abort', onAbort, { once: true });
-          }
-        }
-
-        const handleData = (buf: Buffer, stream: 'stdout' | 'stderr') => {
-          const text = buf.toString('utf-8');
-          if (sandboxOpts.onOutputChunk) {
-            const visible = text
-              .split(/\r?\n/)
-              .filter((l) => !l.includes(CWD_SENTINEL))
-              .join('\n');
-            if (visible) sandboxOpts.onOutputChunk(visible, stream);
-          }
-          if (totalBytes < MAX_SHELL_OUTPUT_BYTES) {
-            totalBytes += buf.length;
-            if (stream === 'stdout') stdout += text;
-            else stderr += text;
-          } else if (!truncated) {
-            truncated = true;
-            stderr += '\n[Output truncated: exceeded 4MB buffer limit]';
-          }
-        };
-
-        child.stdout?.on('data', (chunk: Buffer) => handleData(chunk, 'stdout'));
-        child.stderr?.on('data', (chunk: Buffer) => handleData(chunk, 'stderr'));
-
-        const finalize = (code: number) => {
-          if (finished) return;
-          finished = true;
-          clearTimeout(timer);
-          sandboxOpts.signal?.removeEventListener('abort', onAbort);
-          const parsed = this.parseShellOut(stdout, stderr, code, safeCwd, startTs, sandboxUsed, sandboxOpts.mode);
-          if (aborted) parsed.aborted = true;
-          resolve(parsed);
-        };
-
-        child.on('error', (err) => {
-          stderr += (stderr ? '\n' : '') + (err?.message || String(err));
-          finalize(1);
-        });
-        child.on('close', (code) => {
-          finalize(aborted ? 130 : typeof code === 'number' ? code : 1);
-        });
-      });
-
-    const innerScript = `${command}\n__ec=$?\necho "${CWD_SENTINEL}$(pwd)"\nexit $__ec`;
-    const seatbeltProfile =
-      process.platform === 'darwin' && sandboxOpts.mode !== 'danger-full-access'
-        ? buildSeatbeltProfile(wsRoot, sandboxOpts)
-        : undefined;
+    const policy = opts.envPolicy ?? loadLayeredCodexConfig(wsRoot).shellEnvironmentPolicy;
+    const { env } = buildSanitizedShellEnv(process.env, policy);
+    const timeoutMs = Math.max(1000, opts.timeoutMs ?? 45000);
+    const marker = '\x1e' + randomUUID() + ':';
+    const script = `${command}\n__ec=$?\nprintf '%s%s\\0' '${marker}' "$PWD"\nexit "$__ec"`;
     const invocation = resolvePlatformSandboxInvocation({
       platform: process.platform,
       wsRoot,
       command,
-      innerPosixScript: innerScript,
-      cwdSentinel: CWD_SENTINEL,
-      seatbeltProfile,
-      opts: {
-        mode: sandboxOpts.mode,
-        allowNetwork: sandboxOpts.allowNetwork,
-        extraWritablePaths: sandboxOpts.extraWritablePaths
-      }
+      innerPosixScript: script,
+      cwdSentinel: marker,
+      seatbeltProfile: process.platform === 'darwin' ? buildSeatbeltProfile(wsRoot, opts) : undefined,
+      opts
     });
-    return await spawnStreaming(invocation.bin, invocation.args, invocation.sandboxed);
-  }
 
-  private parseShellOut(
-    stdout: string,
-    stderr: string,
-    exitCode: number,
-    fallbackCwd: string,
-    startTs: number,
-    sandboxed: boolean,
-    sandboxMode?: SandboxMode
-  ): ShellRunResult {
-    let detectedCwd = fallbackCwd;
-    const cleanLines: string[] = [];
+    return new Promise((resolve) => {
+      const stdout = new OutputExcerpt();
+      const stderr = new OutputExcerpt();
+      let stopped: 'aborted' | 'timeout' | undefined;
+      let finished = false;
+      let hardKill: NodeJS.Timeout | undefined;
+      let release: NodeJS.Timeout | undefined;
 
-    for (const line of stdout.split(/\r?\n/)) {
-      const idx = line.indexOf(CWD_SENTINEL);
-      if (idx >= 0) {
-        const candidate = line.slice(idx + CWD_SENTINEL.length).trim();
-        if (candidate && fs.existsSync(candidate)) detectedCwd = candidate;
-        const prefix = line.slice(0, idx);
-        if (prefix) cleanLines.push(prefix);
-      } else {
-        cleanLines.push(line);
-      }
-    }
+      const child = spawn(invocation.bin, invocation.args, {
+        cwd: currentCwd,
+        env,
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
 
-    const merged = [cleanLines.join('\n').trim(), stderr.trim()].filter(Boolean).join('\n');
-    const output = merged ? merged.slice(0, 6000) : `(命令执行完毕，退出码 ${exitCode})`;
-    return {
-      output,
-      exitCode,
-      newCwd: detectedCwd,
-      durationMs: Date.now() - startTs,
-      sandboxed,
-      sandboxMode,
-      sandboxViolation: sandboxed && detectSandboxViolation(output, exitCode, sandboxMode)
-    };
+      const receive = (chunk: string, stream: 'stdout' | 'stderr') => {
+        if (!chunk || finished) return;
+        (stream === 'stdout' ? stdout : stderr).append(chunk);
+        if (!stopped) opts.onOutputChunk?.(chunk, stream);
+      };
+      const reader = new WorkingDirectoryReader(marker, currentCwd, (text) => receive(text, 'stdout'));
+      // Let Node preserve split UTF-8 codepoints independently on both pipes.
+      child.stdout.setEncoding('utf8').on('data', (text: string) => reader.write(text));
+      child.stderr.setEncoding('utf8').on('data', (text: string) => receive(text, 'stderr'));
+
+      const finalize = (code: number) => {
+        if (finished) return;
+        opts.signal?.removeEventListener('abort', onAbort);
+        clearTimeout(timer);
+        clearTimeout(hardKill);
+        clearTimeout(release);
+        reader.finish();
+        finished = true;
+        const timedOut = stopped === 'timeout';
+        const status = timedOut ? `[命令超时，已等待 ${timeoutMs}ms]` : stopped ? cancelled : '';
+        const output = renderOutput(stdout, stderr, status);
+        resolve({
+          ...result(timedOut ? 124 : stopped ? 130 : code, output),
+          newCwd: stopped ? currentCwd : reader.cwd,
+          sandboxed: invocation.sandboxed,
+          sandboxViolation:
+            !stopped && invocation.sandboxed && detectSandboxViolation(output, code, opts.mode),
+          ...(stopped && { aborted: true, timedOut })
+        });
+      };
+
+      const killGroup = (signal: NodeJS.Signals) => {
+        if (!child.pid || finished) return;
+        try {
+          process.kill(-child.pid, signal);
+        } catch {
+          child.kill(signal);
+        }
+      };
+
+      const stop = (reason: 'aborted' | 'timeout') => {
+        if (finished || stopped) return;
+        stopped = reason;
+        clearTimeout(timer);
+        if (!child.pid) return finalize(1);
+        if (process.platform === 'win32') {
+          // Killing only PowerShell leaves test runners running with inherited output handles.
+          const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+          execFile(
+            taskkill,
+            ['/PID', String(child.pid), '/T', '/F'],
+            { windowsHide: true, timeout: 1500 },
+            (error) => {
+              if (error && !finished) child.kill();
+            }
+          );
+        } else {
+          killGroup('SIGTERM');
+          hardKill = setTimeout(() => killGroup('SIGKILL'), 350);
+        }
+        // A detached descendant can keep the pipes open after the shell has exited.
+        // Do not make cancellation wait forever for its streams to close.
+        release = setTimeout(() => {
+          if (finished) return;
+          child.stdout.destroy();
+          child.stderr.destroy();
+          child.unref();
+          finalize(1);
+        }, 2000);
+      };
+
+      const timer = setTimeout(() => stop('timeout'), timeoutMs);
+      timer.unref();
+      const onAbort = () => stop('aborted');
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+      child.on('error', (error) => {
+        stderr.append('\n' + error.message);
+        finalize(1);
+      });
+      child.on('close', (code) => finalize(code ?? 1));
+    });
   }
 
   // Fast recursive file finder (skips node_modules, .git, dist, build)
@@ -356,10 +421,9 @@ export class StatefulWorkspaceTools {
       return [stdout.trim(), stderr.trim()].filter(Boolean).join('\n') || '(OS 脚本执行成功)';
     } else if (process.platform === 'win32') {
       const encoded = Buffer.from(script, 'utf16le').toString('base64');
-      const { stdout, stderr } = await execAsync(
-        `powershell.exe -NoProfile -EncodedCommand ${encoded}`,
-        { timeout: 20000 }
-      );
+      const { stdout, stderr } = await execAsync(`powershell.exe -NoProfile -EncodedCommand ${encoded}`, {
+        timeout: 20000
+      });
       return [stdout.trim(), stderr.trim()].filter(Boolean).join('\n') || '(PowerShell 脚本执行成功)';
     }
     return '当前平台不支持该脚本类型';

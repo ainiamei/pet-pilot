@@ -3387,13 +3387,15 @@ const server = createServer((request, response) => {
   response.end('<p>Fixture</p>');
 });
 
+require('./project-verification.cjs')({ test, scratch, orchestrate });
+
 server.listen(0, '127.0.0.1', async () => {
   let browser;
   try {
     await app.whenReady();
     const origin = 'http://127.0.0.1:' + server.address().port;
     browser = new SemanticBrowserEngine();
-    const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-6])$/.test(arg));
+    const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-7])$/.test(arg));
     const measurements = [];
     for (const { name, run } of cases) {
       if (stages.length && !stages.includes(name.split('.')[0])) continue;

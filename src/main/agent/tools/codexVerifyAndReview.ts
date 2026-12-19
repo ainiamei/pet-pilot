@@ -137,12 +137,18 @@ export async function executeVerifyProject(
   },
   deps: {
     workspaceDir: string;
-    runCommand: (command: string) => Promise<{ exitCode: number; output: string; durationMs: number }>;
+    runCommand: (command: string, kind: VerifyStepResult['kind']) => Promise<{ ok?: boolean; exitCode: number; output: string; durationMs: number }>;
+    onUnavailable?: (kind: VerifyStepResult['kind']) => void;
+    onPlanned?: (kind: VerifyStepResult['kind'], command: string) => void;
   }
 ): Promise<{ ok: boolean; steps: VerifyStepResult[]; summary: string }> {
   const map = buildWorkspaceRepoMap(deps.workspaceDir);
   const queue: Array<{ kind: VerifyCheckKind | 'custom'; command: string }> = [];
 
+  const missing: VerifyCheckKind[] = [];
+  if (args.customCommand?.trim() && args.checks?.length) {
+    throw new Error('自定义命令与项目检查请分别运行，以便独立核验。');
+  }
   if (args.customCommand?.trim()) {
     queue.push({ kind: 'custom', command: args.customCommand.trim() });
   } else {
@@ -150,15 +156,17 @@ export async function executeVerifyProject(
       Array.isArray(args.checks) && args.checks.length > 0
         ? args.checks
         : ['typecheck', 'build', 'test'];
-    for (const k of requested) {
-      if (k === 'typecheck' && map.typecheckCmd) queue.push({ kind: 'typecheck', command: map.typecheckCmd });
-      if (k === 'build' && map.buildCmd) queue.push({ kind: 'build', command: map.buildCmd });
-      if (k === 'test' && map.testCmd) queue.push({ kind: 'test', command: map.testCmd });
-      if (k === 'lint' && map.lintCmd) queue.push({ kind: 'lint', command: map.lintCmd });
+    const commands = { typecheck: map.typecheckCmd, build: map.buildCmd, test: map.testCmd, lint: map.lintCmd };
+    for (const kind of new Set(requested)) {
+      const command = Object.hasOwn(commands, kind) && commands[kind];
+      if (command) queue.push({ kind, command });
+      else if (args.checks?.length) missing.push(kind);
     }
   }
 
+  for (const kind of missing) deps.onUnavailable?.(kind);
   if (queue.length === 0) {
+    if (!missing.length) deps.onUnavailable?.('custom');
     return {
       ok: false,
       steps: [],
@@ -167,12 +175,13 @@ export async function executeVerifyProject(
   }
 
   const steps: VerifyStepResult[] = [];
-  let allOk = true;
+  for (const { kind, command } of queue) deps.onPlanned?.(kind, command);
+  let allOk = missing.length === 0;
   const stopOnFailure = args.stopOnFailure !== false;
 
   for (const item of queue) {
-    const res = await deps.runCommand(item.command);
-    const ok = res.exitCode === 0;
+    const res = await deps.runCommand(item.command, item.kind);
+    const ok = res.exitCode === 0 && res.ok !== false;
     if (!ok) allOk = false;
     steps.push({
       kind: item.kind,
@@ -189,6 +198,7 @@ export async function executeVerifyProject(
     allOk
       ? `✅ 项目工程验收全部通过（共 ${steps.length} 项检查，技术栈：${map.stacks.join('/') || '通用'}）：`
       : `❌ 项目工程验收未通过（请先根据下方报错定点修复，然后重新调用 verify_project 复验）：`,
+    ...missing.map((kind) => `- [${kind}] 未找到可用命令，该项尚未验收。`),
     ...steps.map(
       (s) =>
         `- ${s.ok ? '✅' : '❌'} [${s.kind}] \`${s.command}\` (${(s.durationMs / 1000).toFixed(2)}s, exit=${s.exitCode})${

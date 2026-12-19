@@ -1344,6 +1344,45 @@ html, body, #root {
 .turn-activity summary > .wb-icon { width: 14px; height: 14px; }
 .turn-activity[open] > summary > .wb-icon:last-child, .tool-card[open] > summary > .wb-icon:last-child { rotate: 180deg; }
 .activity-meta { color: var(--muted); }
+.activity-errors,
+.project-checks [data-state='failed'],
+.project-checks [data-state='missing'] { color: var(--danger-text); }
+.project-checks [data-state='passed'] { color: var(--success-text); }
+.project-checks [data-state='stale'] { color: var(--accent-text); }
+.turn-activity > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.project-checks {
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.project-checks ul {
+  list-style: none;
+  margin: 4px 0 8px 12px;
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: 12px;
+}
+.project-checks li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 8px;
+  padding-block: 5px;
+  color: var(--secondary);
+  font-size: 12px;
+}
+.project-checks li > :first-child { font-weight: 500; }
+.project-checks .check-measurements {
+  color: var(--muted);
+  margin-inline-start: auto;
+}
+.project-checks p {
+  flex-basis: 100%;
+  white-space: pre-wrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
 .activity-details { margin: 4px 0 10px; padding-inline-start: 10px; border-inline-start: 1px solid var(--line); }
 .activity-plan, .activity-workers { padding-inline-start: 19px; margin: 4px 0 7px; }
 .activity-plan span, .activity-workers span { margin-inline-start: 5px; color: var(--muted); }

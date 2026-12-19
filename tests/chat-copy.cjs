@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { buildSync } = require('esbuild');
+const { ipcMain } = require('electron');
 
 module.exports = async function checkChatCopy(win, root, scratch, copied) {
   const prompt = '我的提问可以复制吗？';
@@ -27,7 +28,15 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
           execMode:'auto',promptInput:'',composerInput:{current:null},browserState:{},
           flashBanner(text){document.body.dataset.notice=text;}
         };
-        createRoot(document.querySelector('main')).render(<ConversationTab model={model}/>);
+        const root = createRoot(document.querySelector('main'));
+        root.render(<ConversationTab model={model}/>);
+        window.showChecks = (message, checkpoint) => {
+          const currentSession = { ...model.currentSession, messages:[model.currentSession.messages[0], message], checkpoint };
+          root.render(<ConversationTab model={{ ...model, currentSession, latestTurn:message,
+            settings:{ai:{modelMode:'configured'},pet:{}},
+            handleSend(){document.body.dataset.resent='true';}
+          }}/>);
+        };
       `,
       resolveDir: root,
       loader: 'tsx'
@@ -107,4 +116,130 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   console.log(
     'PASS 7. Native selection and copy for prompts, replies, code and Spotlight, including narrow-screen keyboard focus'
   );
+  await checkProjectResults(wc, js);
 };
+
+async function checkProjectResults(wc, js) {
+  const calls = [];
+  ipcMain.handle('pilot:resume-task', async (_event, input) => {
+    calls.push(input);
+    await delay(50);
+    return { ok: false, error: '原检查点已过期' };
+  });
+  const show = async (message, checkpoint) => {
+    await js(`window.showChecks(${JSON.stringify(message)},${JSON.stringify(checkpoint)})`);
+    for (let i = 0; i < 60; i++) {
+      if (
+        await js(
+          `document.querySelector('.msg-assistant .md-content')?.textContent.includes(${JSON.stringify(message.content)})`
+        )
+      )
+        return;
+      await delay(15);
+    }
+    assert.fail('Chat result did not render');
+  };
+  try {
+    const projectChecks = [
+      { label: '类型检查', status: 'passed', exitCode: 0, durationMs: 108 },
+      {
+        label: '单元测试',
+        status: 'failed',
+        exitCode: 1,
+        durationMs: 1250,
+        detail: '<img src=x onerror="throw 1"> ' + 'a'.repeat(160)
+      },
+      { label: '静态检查', status: 'stale' },
+      { label: '编译', status: 'missing' },
+      { label: '集成测试', status: 'pending' }
+    ];
+    const checkpoint = { userMessageId: 'ask', assistantMessageId: 'failed' };
+    await show(
+      {
+        id: 'failed',
+        role: 'assistant',
+        runStatus: 'failed',
+        failed: true,
+        content: '这轮未完成',
+        toolCalls: [{ id: 'test', name: 'run_shell', status: 'error', args: { command: 'npm test' } }],
+        projectChecks
+      },
+      checkpoint
+    );
+    assert.equal(await js("document.querySelector('.activity-errors')?.textContent"), '1 次失败');
+    const summary = await js("document.querySelector('.project-checks > summary')?.innerText || ''");
+    assert.match(summary, /1\/5/);
+    assert.match(summary, /失败/);
+    assert.equal(await js("document.querySelector('.project-checks').open"), false);
+    wc.debugger.attach();
+    try {
+      await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+      await js("document.querySelector('.project-checks > summary').focus()");
+      assert.equal(await js("document.activeElement.matches('.project-checks > summary')"), true);
+      for (const type of ['keyDown', 'keyUp']) {
+        await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+          type,
+          key: 'Enter',
+          code: 'Enter',
+          text: type === 'keyDown' ? '\r' : '',
+          windowsVirtualKeyCode: 13
+        });
+      }
+    } finally {
+      wc.debugger.detach();
+    }
+    assert.equal(await js("document.querySelector('.project-checks').open"), true);
+    const items = await js("[...document.querySelectorAll('.project-checks li')].map(item=>item.innerText)");
+    assert.equal(items.length, 5);
+    assert.match(items[0], /通过/);
+    assert.match(items[0], /108 毫秒/);
+    assert.match(items[1], /退出码 1/);
+    assert.match(items[1], /<img src=x/);
+    assert.match(items[2], /需重跑/);
+    assert.match(items[3], /缺失/);
+    assert.match(items[4], /等待结果/);
+    assert.equal(await js("document.querySelectorAll('.project-checks img').length"), 0);
+    assert.ok(
+      await js(`(() => {
+      const list = document.querySelector('.project-checks');
+      return list.scrollWidth <= list.clientWidth && list.getBoundingClientRect().right <= innerWidth;
+    })()`)
+    );
+    const buttons = "Array.from(document.querySelectorAll('.turn-recovery button'))";
+    assert.deepEqual(await js(buttons + '.map(b=>b.textContent)'), ['从检查点继续']);
+    await js(buttons + '.forEach(b=>{ b.click(); b.click(); })');
+    for (let i = 0; i < 60 && !(await js("document.body.dataset.notice === '原检查点已过期'")); i++)
+      await delay(15);
+    assert.equal(await js('document.body.dataset.notice'), '原检查点已过期');
+    assert.deepEqual(calls, [{ sessionId: 'chat', assistantMessageId: 'failed' }]);
+    assert.equal(await js('document.body.dataset.resent'), undefined);
+    await show(
+      { id: 'stopped', role: 'assistant', runStatus: 'stopped', content: '这轮已停止', projectChecks },
+      { ...checkpoint, assistantMessageId: 'stopped' }
+    );
+    assert.deepEqual(await js(buttons + '.map(b=>b.textContent)'), ['从检查点继续']);
+    await show(
+      { id: 'failed', role: 'assistant', runStatus: 'failed', failed: true, content: '没有原始任务' },
+      { ...checkpoint, userMessageId: 'expired' }
+    );
+    assert.deepEqual(await js(buttons + '.map(b=>b.textContent)'), ['恢复指令到输入框']);
+    await js("document.documentElement.dataset.theme='light'");
+    await show(
+      {
+        id: 'after',
+        role: 'assistant',
+        runStatus: 'completed',
+        content: '修复后已通过',
+        projectChecks: [projectChecks[0]]
+      },
+      { ...checkpoint, assistantMessageId: 'after' }
+    );
+    assert.deepEqual(await js(buttons + '.map(b=>b.textContent)'), []);
+    assert.match(await js("document.querySelector('.project-checks > summary').textContent"), /1\/1 通过/);
+    console.log(
+      'PASS 8. Structured project checks and checkpoint-only recovery survive keyboard input and narrow layouts'
+    );
+  } finally {
+    ipcMain.removeHandler('pilot:resume-task');
+  }
+}

@@ -15,7 +15,9 @@ import {
 } from '../lspClientBridge';
 import { applyWorktreePatch, discardWorktreeDelivery } from '../worktreeDelivery';
 import type { ToolExecutionContext, ToolExecutionOutput } from './builtinTools';
-import { applyCodexPatch } from './codexPatchEngine';
+import { runToolCommand } from './toolCommand';
+import { resolveEffectiveSandboxMode } from '../execPolicy';
+import { applyCodexPatch, type PatchOptions } from './codexPatchEngine';
 import {
   executeVerifyProject,
   inspectGitDiffForReview,
@@ -66,6 +68,24 @@ export async function tryExecuteCodexBuiltinTool(
       const cwd = ctx.currentCwd || ctx.workspaceDir;
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
       let sharedTxId: string | undefined;
+      const patchOptions: PatchOptions = {
+        onPlannedEdits: ctx.onPlannedEdits,
+        dryRun: Boolean(args.dryRun),
+        onBeforeFileWrite: (fp) => {
+          const tx = ledger.recordFileBeforeChange(fp, {
+            txId: sharedTxId,
+            label: `原子多文件补丁 (${path.basename(fp)})`
+          });
+          sharedTxId = tx.id;
+        },
+        onFileMove: (fromPath, toPath) => {
+          const tx = ledger.recordFileMove(fromPath, toPath, {
+            txId: sharedTxId,
+            label: `补丁重命名 ${path.basename(fromPath)}`
+          });
+          sharedTxId = tx.id;
+        }
+      };
 
       // Live Pre-Apply Hunk Approval Gate (Codex / Claude Code parity)
       if (!args.dryRun && (ctx.authorizePatchHunks || ctx.permissionMode === 'plan')) {
@@ -86,7 +106,7 @@ export async function tryExecuteCodexBuiltinTool(
               data: { cancelled: true, hunks: reviewPlan.hunks.length }
             };
           }
-          const selective = applySelectiveHunkDecisions(patchText, cwd, decisions, { dryRun: false });
+          const selective = applySelectiveHunkDecisions(patchText, cwd, decisions, patchOptions);
           const touched = selective.patchResult
             ? [...selective.patchResult.updated, ...selective.patchResult.added]
             : [];
@@ -103,24 +123,7 @@ export async function tryExecuteCodexBuiltinTool(
         }
       }
 
-      const res = applyCodexPatch(patchText, {
-        workspaceDir: cwd,
-        dryRun: Boolean(args.dryRun),
-        onBeforeFileWrite: (fp) => {
-          const tx = ledger.recordFileBeforeChange(fp, {
-            txId: sharedTxId,
-            label: `原子多文件补丁 (${path.basename(fp)})`
-          });
-          sharedTxId = tx.id;
-        },
-        onFileMove: (fromPath, toPath) => {
-          const tx = ledger.recordFileMove(fromPath, toPath, {
-            txId: sharedTxId,
-            label: `补丁重命名 ${path.basename(fromPath)}`
-          });
-          sharedTxId = tx.id;
-        }
-      });
+      const res = applyCodexPatch(patchText, { ...patchOptions, workspaceDir: cwd });
       const diagSuffix =
         res.ok && !args.dryRun
           ? runPostEditAutoDiagnostics(cwd, [...res.updated, ...res.added])
@@ -148,21 +151,25 @@ export async function tryExecuteCodexBuiltinTool(
         });
         return { outcome: rev.ok ? 'ok' : 'blocked', text: rev.report, data: rev.audit };
       }
+      const checks = args.checks;
+      const validCheck = (item: unknown): item is VerifyCheckKind =>
+        item === 'test' || item === 'typecheck' || item === 'build' || item === 'lint';
+      if (act !== 'verify' || (checks !== undefined && (!Array.isArray(checks) || !checks.every(validCheck))) ||
+          (args.customCommand !== undefined && (typeof args.customCommand !== 'string' || !args.customCommand.trim()))) {
+        throw new Error('验收参数无效，请明确指定 test、typecheck、build、lint 或自定义命令。');
+      }
       const verifyRes = await executeVerifyProject(
         {
-          checks: Array.isArray(args.checks) ? (args.checks as VerifyCheckKind[]) : undefined,
+          checks: Array.isArray(checks) ? checks.filter(validCheck) : undefined,
           customCommand: typeof args.customCommand === 'string' ? args.customCommand : undefined
         },
         {
           workspaceDir: cwd,
-          runCommand: async (command) => {
-            const r = await ctx.workspaceTools.runCommand(
-              command,
-              cwd,
-              ctx.workspaceDir,
-              Boolean(ctx.aiConfig.enableOsSandbox)
-            );
-            return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+          onUnavailable: (kind) => ctx.onProjectCheck?.({ cwd, kind, command: '', status: 'missing', detail: '未找到对应的项目命令。' }),
+          onPlanned: (kind, command) => ctx.onProjectCheck?.({ cwd, kind, command, status: 'missing', detail: '尚未执行。' }),
+          runCommand: async (command, kind) => {
+            const r = await runToolCommand(command, ctx, kind);
+            return { ok: r.ok, exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
           }
         }
       );
@@ -529,7 +536,7 @@ export async function tryExecuteCodexBuiltinTool(
                 command,
                 cwd,
                 ctx.workspaceDir,
-                Boolean(ctx.aiConfig?.enableOsSandbox)
+                { mode: resolveEffectiveSandboxMode(ctx.aiConfig), allowNetwork: ctx.aiConfig?.sandboxAllowNetwork, signal }
               );
               const outLines = String(cmdRes.output || '')
                 .split(/\r?\n/)

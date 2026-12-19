@@ -1,6 +1,7 @@
 import { mapClaudePermissionModeToCodex, type ClaudePermissionMode } from './execPolicy';
 import {
   applyCodexPatch,
+  type PatchOptions,
   parseCodexOrUnifiedPatch,
   type ApplyPatchResult,
   type PatchHunk
@@ -146,7 +147,7 @@ export function applySelectiveHunkDecisions(
   patchText: string,
   workspaceDir: string,
   decisions: Record<string, HunkDecision>,
-  opts?: { dryRun?: boolean }
+  opts?: PatchOptions
 ): SelectiveHunkApplyResult {
   const ops = parseCodexOrUnifiedPatch(patchText);
   const rebuiltLines: string[] = ['*** Begin Patch'];
@@ -221,8 +222,8 @@ export function applySelectiveHunkDecisions(
   }
 
   const patchResult = applyCodexPatch(rebuiltLines.join('\n'), {
-    workspaceDir,
-    dryRun: opts?.dryRun
+    ...opts,
+    workspaceDir
   });
 
   return {

@@ -1,4 +1,4 @@
-import type { SandboxMode } from '../../shared/types';
+import type { ShellRunResult } from '../drivers/statefulShell';
 import { saveExecPolicyRule } from './execPolicy';
 
 export type SandboxDenialCategory = 'network' | 'filesystem' | 'permission';
@@ -19,15 +19,7 @@ export interface SandboxEscalationRequest {
 
 export type SandboxEscalationDecision = 'allow_once' | 'allow_persist' | 'deny';
 
-export interface SandboxRunCommandResult {
-  newCwd: string;
-  output: string;
-  exitCode: number;
-  durationMs: number;
-  sandboxed?: boolean;
-  sandboxMode?: SandboxMode;
-  sandboxViolation?: boolean;
-}
+export type SandboxRunCommandResult = ShellRunResult;
 
 const NETWORK_DENIAL_PATTERNS: RegExp[] = [
   /could not resolve host/i,
@@ -101,6 +93,7 @@ export async function runCommandWithSandboxEscalation(opts: {
   workspaceDir: string;
   sandboxMode: string;
   allowNetwork: boolean;
+  signal?: AbortSignal;
   runSandboxed: () => Promise<SandboxRunCommandResult>;
   runEscalated: () => Promise<SandboxRunCommandResult>;
   requestEscalation?: (req: SandboxEscalationRequest) => Promise<SandboxEscalationDecision>;
@@ -113,7 +106,14 @@ export async function runCommandWithSandboxEscalation(opts: {
     denialCategory?: SandboxDenialCategory;
   }
 > {
+  opts.signal?.throwIfAborted();
   const initial = await opts.runSandboxed();
+  // Partial logs can contain denial messages from an earlier step. A cancelled
+  // or timed-out command may already have changed the workspace.
+  if (initial.aborted || initial.timedOut || initial.exitCode === 130 || initial.exitCode === 124) {
+    return initial;
+  }
+  opts.signal?.throwIfAborted();
   if (!initial.sandboxed && !initial.sandboxViolation) {
     return initial;
   }
@@ -131,6 +131,7 @@ export async function runCommandWithSandboxEscalation(opts: {
     sandboxMode: initial.sandboxMode || opts.sandboxMode
   });
 
+  opts.signal?.throwIfAborted();
   if (decision === 'deny') {
     return {
       ...initial,

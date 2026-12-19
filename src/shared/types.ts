@@ -224,7 +224,22 @@ export interface ChatThinkingBlock {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'local';
 }
 
+export interface ProjectCheck {
+  label: string;
+  status: 'pending' | 'passed' | 'failed' | 'stale' | 'missing';
+  exitCode?: number;
+  durationMs?: number;
+  detail?: string;
+}
+
+export interface ProjectReceipt extends ProjectCheck {
+  kind: 'typecheck' | 'build' | 'test' | 'lint' | 'custom';
+  key: string;
+  inProject: boolean;
+}
+
 export interface ChatMessage {
+  projectChecks?: ProjectCheck[];
   id: string;
   role: 'user' | 'assistant';
   content: string;
@@ -345,6 +360,8 @@ export interface TaskRequirements {
 }
 
 export interface TaskCheckpoint {
+  project?: { cwd: string; receipts: ProjectReceipt[] };
+  removedFiles?: string[];
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
   handedOffAction?: { receipt?: string };
   weChatDispatch?: WeChatDispatch;

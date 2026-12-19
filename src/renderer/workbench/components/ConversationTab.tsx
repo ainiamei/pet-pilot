@@ -11,6 +11,7 @@ import type { WorkbenchState } from '../useWorkbenchState';
 import { ToolbarButton, describeToolCall } from '../useWorkbenchState';
 import { WindowedMessage } from './WindowedMessage';
 import { HunkApprovalModal } from './HunkApprovalModal';
+import { ProjectChecks } from './ProjectChecks';
 
 function extractPatchBlockFromMessage(msg: ChatMessage): string | null {
   const fromTool = msg.toolCalls?.find((tc) => tc.name === 'apply_patch' && typeof tc.args?.patch === 'string');
@@ -269,7 +270,7 @@ function ToolRecord({ tool, message, sessionId, model }: { tool: ToolCallEntry; 
     tool.status === 'error' ? '失败' : '完成';
   return <details className="tool-card" onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary className="tool-header">
-      <WorkbenchIcon name={tool.status === 'error' ? 'alert' : tool.status === 'running' ? 'activity' : 'check'} />
+      <WorkbenchIcon name={tool.status === 'error' ? 'alert' : tool.status === 'done' ? 'check' : 'activity'} />
       <span className="tool-name">{badge.replace(/^(?:\p{Extended_Pictographic}|\uFE0F|\s)+/u, '')}</span>
       {summary && <span className="tool-summary-arg" title={summary}>{summary}</span>}
       <span className="tool-meta">{status}{tool.durationMs !== undefined ? ` · ${tool.durationMs} ms` : ''}</span>
@@ -297,6 +298,7 @@ function TurnActivity({ message, sessionId, plan, workers, model }: {
 }) {
   const [open, setOpen] = useState(false);
   const count = message.toolCalls?.length ?? 0;
+  const failures = message.toolCalls?.filter((tool) => tool.status === 'error').length ?? 0;
   const running = message.runStatus === 'running';
   if (!count && !plan.length && !workers.length) return null;
   return <details className="turn-activity" onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -304,6 +306,7 @@ function TurnActivity({ message, sessionId, plan, workers, model }: {
       <WorkbenchIcon name="activity" />
       <span>{running ? '查看执行进度' : '执行记录'}</span>
       {count > 0 && <span className="activity-meta">{count} 次工具调用</span>}
+      {failures > 0 && <span className="activity-errors">{failures} 次失败</span>}
       <WorkbenchIcon name="down" />
     </summary>
     {open && <div className="activity-details">
@@ -349,6 +352,8 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const followTail = useRef(true);
   const [awayFromTail, setAwayFromTail] = useState(false);
   const [stopping, setStopping] = useState('');
+  const pendingResume = useRef(false);
+  const [resuming, setResuming] = useState(false);
   const [reviewPatchText, setReviewPatchText] = useState<string | null>(null);
   const [reviewApprovalId, setReviewApprovalId] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
@@ -394,6 +399,28 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const runStatusText = approval ? '等待你的审批' : (isBusy && currentPresence?.statusText) ||
     (latestTurn?.content ? '正在回复…' : '正在准备回复…');
   const submitPending = Boolean(pendingTurn && !pendingTurn.executionId);
+  const checkpoint = currentSession?.checkpoint;
+  const resumeTarget = desktopAvailable && checkpoint && currentSession?.messages.some((message) =>
+    message.role === 'user' && message.id === checkpoint.userMessageId)
+    ? currentSession.messages.find((message) => message.role === 'assistant' &&
+        message.id === checkpoint.assistantMessageId && message.runStatus !== 'completed' &&
+        message.runStatus !== 'answered' && message.runStatus !== 'running')
+    : undefined;
+
+  const resume = async () => {
+    if (!currentSession || !resumeTarget || turnRunning || pendingResume.current) return;
+    pendingResume.current = true;
+    setResuming(true);
+    try {
+      const result = await window.pilotAPI.resumeTask(currentSession.id, resumeTarget.id);
+      if (!result.ok) flashBanner(result.error);
+    } catch (error) {
+      flashBanner((error as Error).message);
+    } finally {
+      pendingResume.current = false;
+      setResuming(false);
+    }
+  };
 
   const followLatest = () => {
     followTail.current = true;
@@ -573,18 +600,14 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
       {browserState?.open && (
         <ControlledBrowserBar state={browserState} onCommand={(command) => window.pilotAPI.controlledBrowserAction(command)} />
       )}
-      {currentSession?.checkpoint && currentSession.messages.some((message) =>
-        message.id === currentSession.checkpoint?.assistantMessageId && message.runStatus === 'awaiting_user') && !turnRunning && (
+      {currentSession && checkpoint && resumeTarget?.runStatus === 'awaiting_user' && !turnRunning && (
         <section className="takeover-banner" aria-label="需要接管">
-          <div role="status">{currentSession.checkpoint.reason || '请协助完成目标界面操作。'}</div>
-          {(currentSession.checkpoint.browserTabId || currentSession.checkpoint.takeoverGate?.tabId || currentSession.checkpoint.takeoverGate?.appName) && <button type="button" className="btn btn-ghost" onClick={async () => {
-            const result = await window.pilotAPI.reopenCheckpointPage(currentSession.id, currentSession.checkpoint!.assistantMessageId);
+          <div role="status">{checkpoint.reason || '请协助完成目标界面操作。'}</div>
+          {(checkpoint.browserTabId || checkpoint.takeoverGate?.tabId || checkpoint.takeoverGate?.appName) && <button type="button" className="btn btn-ghost" onClick={async () => {
+            const result = await window.pilotAPI.reopenCheckpointPage(currentSession.id, resumeTarget.id);
             if (!result.ok) flashBanner(result.error);
           }}>唤起目标窗口</button>}
-          <button type="button" className="btn btn-primary" onClick={async () => {
-            const result = await window.pilotAPI.resumeTask(currentSession.id, currentSession.checkpoint!.assistantMessageId);
-            if (!result.ok) flashBanner(result.error);
-          }}>我已完成，立即继续</button>
+          <button type="button" className="btn btn-primary" disabled={resuming} onClick={resume}>我已完成，立即继续</button>
         </section>
       )}
       <div className="chat-viewport">
@@ -816,9 +839,10 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                     }}>核验 {file.split(/[\\/]/).pop()}</button>}</React.Fragment>)}
                   </div>
                 )}
+                <ProjectChecks checks={msg.projectChecks} />
                 {Boolean(msg.requirements?.length) && <details className="turn-activity">
                   <summary>
-                    <WorkbenchIcon name="check" />
+                    <WorkbenchIcon name={msg.requirements?.every((item) => item.passed) ? 'check' : 'alert'} />
                     <span>交付核验 {msg.requirements?.filter((item) => item.passed).length}/{msg.requirements?.length}</span>
                     <WorkbenchIcon name="down" />
                   </summary>
@@ -827,9 +851,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   </ul>
                 </details>}
                 {msg.content && msg.runStatus !== 'running' && <ReplyActions message={msg} session={currentSession} model={model} />}
-                {!turnRunning && msg.runStatus !== 'running' && currentSession.checkpoint?.assistantMessageId === msg.id && (
+                {checkpoint && !turnRunning && resumeTarget?.id === msg.id && (
                   <div className="turn-recovery">
-                    {currentSession.checkpoint.browserTabId && currentSession.checkpoint.browserUrl && currentSession.checkpoint.browserProfile && (
+                    {checkpoint.browserTabId && checkpoint.browserUrl && checkpoint.browserProfile && (
                       <button type="button" className="link-btn" onClick={async () => {
                         try {
                           const result = await window.pilotAPI.reopenCheckpointPage(currentSession.id, msg.id);
@@ -837,23 +861,19 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                         } catch (error) { flashBanner((error as Error).message); }
                       }}>打开检查点网页</button>
                     )}
-                    <button type="button" className="btn btn-ghost" onClick={async () => {
-                      try {
-                        const result = await window.pilotAPI.resumeTask(currentSession.id, msg.id);
-                        if (!result.ok) flashBanner(result.error);
-                      } catch (error) { flashBanner((error as Error).message); }
-                    }}>
-                      {currentSession.checkpoint.weChatDispatch || currentSession.checkpoint.imDispatches?.some((entry) => !entry.verified)
+                    <button type="button" className="btn btn-ghost" disabled={resuming} onClick={resume}>
+                      {checkpoint.weChatDispatch || checkpoint.imDispatches?.some((entry) => !entry.verified)
                         ? '核对原发送记录' : msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
                     </button>
                   </div>
                 )}
-                {(msg.failed || msg.runStatus === 'stopped') && currentSession.messages[index - 1]?.role === 'user' && (
+                {(msg.failed || msg.runStatus === 'stopped') && resumeTarget?.id !== msg.id &&
+                  currentSession.messages[index - 1]?.role === 'user' && (
                   <div className="turn-recovery">
                     <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1])}>
                       恢复指令到输入框
                     </button>
-                    {desktopAvailable && settings && settings.ai.modelMode !== 'bundled' && (
+                    {desktopAvailable && settings && !checkpoint && !turnRunning && settings.ai.modelMode !== 'bundled' && (
                       <button type="button" className="link-btn" onClick={async () => {
                         const updated = await window.pilotAPI.updateSettings({ ai: { ...settings.ai, modelMode: 'bundled' } });
                         setSettings(updated);

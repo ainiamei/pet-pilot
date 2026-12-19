@@ -24,12 +24,7 @@ export interface ProjectToolchainProfile {
   treeSummary: string[];
 }
 
-const INSTRUCTION_CANDIDATES = [
-  'AGENTS.override.md',
-  'AGENTS.md',
-  'CLAUDE.md',
-  '.cursorrules'
-];
+const INSTRUCTION_CANDIDATES = ['AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md', '.cursorrules'];
 
 const REPO_MAP_SKIP = new Set([
   'node_modules',
@@ -47,6 +42,97 @@ const REPO_MAP_SKIP = new Set([
   'offline-assets',
   '.local-app'
 ]);
+
+const MANIFESTS = [
+  'package.json',
+  'pyproject.toml',
+  'requirements.txt',
+  'pytest.ini',
+  'Cargo.toml',
+  'go.mod',
+  'Package.swift'
+];
+
+// Git rules and the tree summary belong to the repository. Commands belong to
+// the nearest project, even when its manifest does not provide a given check.
+function projectDirectory(cwd: string, boundary?: string): string {
+  let dir = path.resolve(cwd);
+  while (true) {
+    if (
+      dir === boundary ||
+      fs.existsSync(path.join(dir, '.git')) ||
+      MANIFESTS.some((file) => fs.existsSync(path.join(dir, file)))
+    )
+      return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return path.resolve(cwd);
+    dir = parent;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readPackage(dir: string) {
+  const scripts = new Map<string, string>();
+  let typescript = false;
+  try {
+    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    if (isRecord(pkg)) {
+      typescript = isRecord(pkg.devDependencies) && typeof pkg.devDependencies.typescript === 'string';
+      if (isRecord(pkg.scripts)) {
+        for (const [name, body] of Object.entries(pkg.scripts)) {
+          if (typeof body === 'string') scripts.set(name, body.trim());
+        }
+      }
+    }
+  } catch {
+    // An absent or unreadable package file supplies no runnable scripts.
+  }
+  return { scripts, typescript };
+}
+
+function scriptName(command: string): string | undefined {
+  const match = /^(npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:(run|run-script)\s+)?([\w.:-]+)(?:\s|$)/.exec(
+    command.trim()
+  );
+  if (!match || (!match[2] && match[1] === 'npm' && match[3] !== 'test')) return;
+  if (match[1] === 'bun' && !match[2] && match[3] === 'test') return;
+  return match[3];
+}
+
+function placeholder(
+  name: string,
+  scripts: ReadonlyMap<string, string>,
+  checked = new Map<string, boolean>(),
+  depth = 0
+): boolean {
+  const body = scripts.get(name);
+  if (body === undefined) return false;
+  const known = checked.get(name);
+  if (known !== undefined) return known;
+  if (depth > 12) return false;
+  // Break recursive script aliases and check shared delegates only once.
+  checked.set(name, true);
+  // Ignore shell separators inside quoted messages, but keep a real command
+  // following a banner such as "echo starting && node tests/unit.cjs".
+  const steps = body.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, 'arg').split(/[;&|\r\n]+/);
+  const result = steps.every((step) => {
+    const text = step.trim();
+    if (!text || /^(?:@?echo|printf|write-host|write-output|true|exit|:)(?:\s|$)/i.test(text)) return true;
+    const alias = scriptName(text);
+    return alias !== undefined && placeholder(alias, scripts, checked, depth + 1);
+  });
+  checked.set(name, result);
+  return result;
+}
+
+/** Re-read the active package so a later edit to a placeholder can be verified. */
+export function isPlaceholderScript(command: string, cwd: string): boolean {
+  const name = scriptName(command);
+  return name !== undefined && placeholder(name, readPackage(projectDirectory(cwd)).scripts);
+}
 
 function findGitRoot(startDir: string): string | undefined {
   let cur = path.resolve(startDir);
@@ -130,7 +216,10 @@ export function discoverProjectInstructions(
   const sections: string[] = ['【📜 项目工程规范（自动分层加载 AGENTS.md，下层目录优先级更高）】'];
   for (const f of files) {
     if (budget <= 120) break;
-    const relLabel = f.scope === 'global' ? '~/.petpilot/AGENTS.md' : path.relative(rootDir, f.path) || path.basename(f.path);
+    const relLabel =
+      f.scope === 'global'
+        ? '~/.petpilot/AGENTS.md'
+        : path.relative(rootDir, f.path) || path.basename(f.path);
     const slice = f.content.slice(0, Math.min(budget, 2200));
     sections.push(`--- ${relLabel} ---\n${slice}`);
     budget -= slice.length;
@@ -146,11 +235,9 @@ export function discoverProjectInstructions(
  * Inspect workspace manifests and 2-level directory structure to build a compact
  * Codex-style Repo Map + auto-detected verify/build/test/lint toolchain profile.
  */
-export function buildWorkspaceRepoMap(
-  workspaceDir: string,
-  currentCwd?: string
-): ProjectToolchainProfile {
+export function buildWorkspaceRepoMap(workspaceDir: string, currentCwd?: string): ProjectToolchainProfile {
   const rootDir = findGitRoot(currentCwd || workspaceDir) || path.resolve(workspaceDir);
+  const project = projectDirectory(currentCwd || workspaceDir, rootDir);
   const stacks: string[] = [];
   let typecheckCmd: string | undefined;
   let buildCmd: string | undefined;
@@ -159,40 +246,36 @@ export function buildWorkspaceRepoMap(
   let availableScripts: string[] = [];
 
   // Node / TypeScript
-  const pkgPath = path.join(rootDir, 'package.json');
+  const pkgPath = path.join(project, 'package.json');
   if (fs.existsSync(pkgPath)) {
     stacks.push('Node.js');
-    try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as {
-        scripts?: Record<string, string>;
-        dependencies?: Record<string, string>;
-        devDependencies?: Record<string, string>;
-      };
-      const scripts = pkg.scripts || {};
-      availableScripts = Object.keys(scripts).slice(0, 18);
-      if (fs.existsSync(path.join(rootDir, 'tsconfig.json')) || pkg.devDependencies?.typescript) {
-        stacks.push('TypeScript');
-        typecheckCmd = scripts.typecheck ? 'npm run typecheck' : 'npx tsc --noEmit';
-      }
-      if (scripts.build) buildCmd = 'npm run build';
-      if (scripts.test) testCmd = 'npm test';
-      else if (scripts['test:unit']) testCmd = 'npm run test:unit';
-      if (scripts.lint) lintCmd = 'npm run lint';
-    } catch {}
+    const { scripts, typescript } = readPackage(project);
+    const checked = new Map<string, boolean>();
+    const runnable = (name: string) => scripts.has(name) && !placeholder(name, scripts, checked);
+    availableScripts = [...scripts.keys()].filter(runnable).slice(0, 18);
+    const typecheck = runnable('typecheck');
+    if (typecheck || fs.existsSync(path.join(project, 'tsconfig.json')) || typescript) {
+      stacks.push('TypeScript');
+      typecheckCmd = typecheck ? 'npm run typecheck' : 'npx tsc --noEmit';
+    }
+    if (runnable('build')) buildCmd = 'npm run build';
+    if (runnable('test')) testCmd = 'npm test';
+    else if (runnable('test:unit')) testCmd = 'npm run test:unit';
+    if (runnable('lint')) lintCmd = 'npm run lint';
   }
 
   // Python
   if (
-    fs.existsSync(path.join(rootDir, 'pyproject.toml')) ||
-    fs.existsSync(path.join(rootDir, 'requirements.txt')) ||
-    fs.existsSync(path.join(rootDir, 'pytest.ini'))
+    fs.existsSync(path.join(project, 'pyproject.toml')) ||
+    fs.existsSync(path.join(project, 'requirements.txt')) ||
+    fs.existsSync(path.join(project, 'pytest.ini'))
   ) {
     stacks.push('Python');
     testCmd ??= 'pytest';
   }
 
   // Rust
-  if (fs.existsSync(path.join(rootDir, 'Cargo.toml'))) {
+  if (fs.existsSync(path.join(project, 'Cargo.toml'))) {
     stacks.push('Rust');
     typecheckCmd ??= 'cargo check';
     buildCmd ??= 'cargo build';
@@ -200,14 +283,14 @@ export function buildWorkspaceRepoMap(
   }
 
   // Go
-  if (fs.existsSync(path.join(rootDir, 'go.mod'))) {
+  if (fs.existsSync(path.join(project, 'go.mod'))) {
     stacks.push('Go');
     buildCmd ??= 'go build ./...';
     testCmd ??= 'go test ./...';
   }
 
   // Swift
-  if (fs.existsSync(path.join(rootDir, 'Package.swift'))) {
+  if (fs.existsSync(path.join(project, 'Package.swift'))) {
     stacks.push('Swift');
     buildCmd ??= 'swift build';
     testCmd ??= 'swift test';
@@ -295,7 +378,9 @@ export function buildCodexProjectPromptBlock(
     const lines = ['【🗺️ 工作区代码库画像（Repo Map）】'];
     if (map.stacks.length > 0) lines.push(`- 技术栈: ${map.stacks.join(' / ')}`);
     if (map.gitBranch) {
-      lines.push(`- Git 分支: ${map.gitBranch}${map.gitDirtyCount ? ` (${map.gitDirtyCount} 处未提交改动)` : ' (干净)'}`);
+      lines.push(
+        `- Git 分支: ${map.gitBranch}${map.gitDirtyCount ? ` (${map.gitDirtyCount} 处未提交改动)` : ' (干净)'}`
+      );
     }
     const cmds = [
       map.typecheckCmd ? `类型检查=\`${map.typecheckCmd}\`` : '',

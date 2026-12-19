@@ -193,79 +193,48 @@ export function parseCodexOrUnifiedPatch(rawPatch: string): PatchFileOp[] {
   return ops;
 }
 
+interface SourceLine {
+  text: string;
+  ending: string;
+}
+
 function findHunkStartIndex(
-  fileLines: string[],
+  fileLines: SourceLine[],
   expectedOld: string[],
   hintStart?: number
-): { index: number; fuzzy: boolean } {
+): { index: number; fuzzy: boolean } | 'ambiguous' {
+  // A zero-length unified diff range inserts *after* oldStart, including line zero.
   if (expectedOld.length === 0) {
-    return {
-      index: hintStart ? Math.max(0, Math.min(fileLines.length, hintStart - 1)) : fileLines.length,
-      fuzzy: false
-    };
+    const index = hintStart ?? fileLines.length;
+    return { index: index < 0 || index > fileLines.length ? -1 : index, fuzzy: false };
   }
 
-  const exactMatchAt = (idx: number): boolean => {
-    if (idx < 0 || idx + expectedOld.length > fileLines.length) return false;
-    for (let k = 0; k < expectedOld.length; k++) {
-      if (fileLines[idx + k] !== expectedOld[k]) return false;
-    }
-    return true;
-  };
-
-  const trimmedEndMatchAt = (idx: number): boolean => {
-    if (idx < 0 || idx + expectedOld.length > fileLines.length) return false;
-    for (let k = 0; k < expectedOld.length; k++) {
-      if (fileLines[idx + k].trimEnd() !== expectedOld[k].trimEnd()) return false;
-    }
-    return true;
-  };
-
-  const indentFuzzyMatchAt = (idx: number): boolean => {
-    if (idx < 0 || idx + expectedOld.length > fileLines.length) return false;
-    let nonEmptyCompared = 0;
-    for (let k = 0; k < expectedOld.length; k++) {
-      const a = fileLines[idx + k].trim();
-      const b = expectedOld[k].trim();
-      if (a !== b) return false;
-      if (a.length > 0) nonEmptyCompared++;
-    }
-    return nonEmptyCompared > 0;
-  };
-
-  // 1. Search around hintStart first for best locality
-  if (typeof hintStart === 'number' && hintStart >= 1) {
-    const base = Math.max(0, Math.min(fileLines.length - expectedOld.length, hintStart - 1));
-    for (let delta = 0; delta <= 80; delta++) {
-      if (exactMatchAt(base + delta)) return { index: base + delta, fuzzy: false };
-      if (delta > 0 && exactMatchAt(base - delta)) return { index: base - delta, fuzzy: false };
+  const modes = [(line: string) => line, (line: string) => line.trimEnd(), (line: string) => line.trim()];
+  const lastStart = fileLines.length - expectedOld.length;
+  // An explicit line with matching context takes precedence over a different occurrence elsewhere.
+  if (hintStart !== undefined && hintStart >= 1 && hintStart - 1 <= lastStart) {
+    const start = hintStart - 1;
+    for (const [level, normalize] of modes.entries()) {
+      if (
+        expectedOld.every((line, offset) => normalize(fileLines[start + offset].text) === normalize(line))
+      ) {
+        return { index: start, fuzzy: level > 0 };
+      }
     }
   }
-
-  // 2. Full-file exact scan
-  for (let idx = 0; idx <= fileLines.length - expectedOld.length; idx++) {
-    if (exactMatchAt(idx)) return { index: idx, fuzzy: false };
+  // A stale hint may drift to a unique match, but proximity cannot disambiguate repeated code.
+  for (const [level, normalize] of modes.entries()) {
+    const expected = expectedOld.map(normalize);
+    const matches = (start: number) =>
+      expected.every((line, offset) => normalize(fileLines[start + offset].text) === line);
+    let index = -1;
+    for (let start = 0; start <= lastStart; start++) {
+      if (!matches(start)) continue;
+      if (index !== -1) return 'ambiguous';
+      index = start;
+    }
+    if (index !== -1) return { index, fuzzy: level > 0 };
   }
-
-  // 3. Trailing-whitespace tolerant scan
-  for (let idx = 0; idx <= fileLines.length - expectedOld.length; idx++) {
-    if (trimmedEndMatchAt(idx)) return { index: idx, fuzzy: true };
-  }
-
-  // 4. Indentation-drift tolerant fuzzy alignment (picks closest match to hintStart if multiple)
-  const fuzzyHits: number[] = [];
-  for (let idx = 0; idx <= fileLines.length - expectedOld.length; idx++) {
-    if (indentFuzzyMatchAt(idx)) fuzzyHits.push(idx);
-  }
-  if (fuzzyHits.length === 1) {
-    return { index: fuzzyHits[0], fuzzy: true };
-  }
-  if (fuzzyHits.length > 1 && typeof hintStart === 'number') {
-    const target = hintStart - 1;
-    fuzzyHits.sort((a, b) => Math.abs(a - target) - Math.abs(b - target));
-    return { index: fuzzyHits[0], fuzzy: true };
-  }
-
   return { index: -1, fuzzy: false };
 }
 
@@ -283,7 +252,11 @@ export function checkBasicSyntaxBalance(filePath: string, content: string): stri
       return [`${path.basename(filePath)}: JSON 语法错误 (${err?.message || 'parse failed'})`];
     }
   }
-  if (!['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.go', '.rs', '.java', '.swift', '.c', '.cpp'].includes(ext)) {
+  if (
+    !['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.go', '.rs', '.java', '.swift', '.c', '.cpp'].includes(
+      ext
+    )
+  ) {
     return [];
   }
   const stack: string[] = [];
@@ -333,9 +306,18 @@ export function checkBasicSyntaxBalance(filePath: string, content: string): stri
       i++;
       continue;
     }
-    if (ch === "'") { inSingle = true; continue; }
-    if (ch === '"') { inDouble = true; continue; }
-    if (ch === '`') { inTemplate = true; continue; }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '`') {
+      inTemplate = true;
+      continue;
+    }
     if (ch === '(' || ch === '{' || ch === '[') {
       stack.push(ch);
     } else if (ch === ')' || ch === '}' || ch === ']') {
@@ -346,86 +328,112 @@ export function checkBasicSyntaxBalance(filePath: string, content: string): stri
     }
   }
   if (stack.length > 0) {
-    return [`${path.basename(filePath)}: 检测到 ${stack.length} 处未闭合符号（最近：'${stack[stack.length - 1]}'）`];
+    return [
+      `${path.basename(filePath)}: 检测到 ${stack.length} 处未闭合符号（最近：'${stack[stack.length - 1]}'）`
+    ];
   }
   return [];
 }
 
-function applyHunksToContent(original: string, hunks: PatchHunk[], fileLabel: string): {
+function applyHunksToContent(
+  original: string,
+  hunks: PatchHunk[],
+  fileLabel: string
+): {
   nextContent: string;
   additions: number;
   deletions: number;
   fuzzyAlignedHunks: number;
 } {
   const hadTrailingNewline = original.endsWith('\n');
-  let fileLines = original.replace(/\r\n/g, '\n').split('\n');
-  if (hadTrailingNewline && fileLines[fileLines.length - 1] === '') {
-    fileLines.pop();
-  }
-
+  const endings = original.match(/\r?\n/g) ?? [];
+  const textLines = original.split(/\r?\n/);
+  if (!original || hadTrailingNewline) textLines.pop();
+  // Carry the original separators with each line so untouched mixed-EOL regions stay byte-identical.
+  let fileLines = textLines.map((text, i) => ({ text, ending: endings[i] ?? endings[i - 1] ?? '\n' }));
   let additions = 0;
   let deletions = 0;
   let fuzzyAlignedHunks = 0;
   let runningDelta = 0;
 
-  for (let hIdx = 0; hIdx < hunks.length; hIdx++) {
-    const hunk = hunks[hIdx];
-    const oldLines = hunk.lines.filter((l) => l.op !== '+').map((l) => l.text);
-    const newLines = hunk.lines.filter((l) => l.op !== '-').map((l) => l.text);
-    const hint = hunk.oldStart ? hunk.oldStart + runningDelta : undefined;
-    const match = findHunkStartIndex(fileLines, oldLines, hint);
-
+  for (const [hIdx, hunk] of hunks.entries()) {
+    const oldLines = hunk.lines.filter((line) => line.op !== '+');
+    const hint = hunk.oldStart === undefined ? undefined : hunk.oldStart + runningDelta;
+    const expected = oldLines.map((line) => line.text);
+    const match = findHunkStartIndex(fileLines, expected, hint);
+    if (match === 'ambiguous') {
+      throw new Error(
+        `文件 ${fileLabel} 的第 ${hIdx + 1} 个补丁匹配多处，请补充能唯一定位的上下文或准确行号。`
+      );
+    }
     if (match.index < 0) {
-      const preview = oldLines.slice(0, 3).join(' \\n ');
+      const preview = expected.slice(0, 3).join(' \\n ');
       throw new Error(
         `文件 ${fileLabel} 的第 ${hIdx + 1} 个 hunk 无法匹配原文上下文：「${preview.slice(0, 120)}」`
       );
     }
 
-    let replacementLines = newLines;
+    // Do not let a tolerant match turn an identical old/new hunk into a whitespace-only edit.
+    const proposed = hunk.lines.filter((line) => line.op !== '-');
+    if (proposed.length === expected.length && proposed.every((line, i) => line.text === expected[i])) {
+      continue;
+    }
+    let oldIndent = '';
+    let newIndent = '';
     if (match.fuzzy) {
       fuzzyAlignedHunks++;
-      // Auto-realign uniform leading indentation drift when hunk was matched via trimmed fuzzy alignment
-      const firstAnchorIdx = oldLines.findIndex((l) => l.trim().length > 0);
-      if (firstAnchorIdx >= 0) {
-        const origIndent = /^([ \t]*)/.exec(fileLines[match.index + firstAnchorIdx])?.[1] ?? '';
-        const hunkIndent = /^([ \t]*)/.exec(oldLines[firstAnchorIdx])?.[1] ?? '';
-        if (origIndent !== hunkIndent) {
-          replacementLines = newLines.map((l) => {
-            if (!l.trim()) return l;
-            if (hunkIndent && l.startsWith(hunkIndent)) return `${origIndent}${l.slice(hunkIndent.length)}`;
-            return `${origIndent}${l}`;
-          });
-        }
+      // Align additions against a replaced line when available. Context may have a different indent.
+      let anchor = oldLines.findIndex((line) => line.op === '-' && line.text.trim());
+      if (anchor === -1) anchor = expected.findIndex((text) => text.trim());
+      if (anchor !== -1) {
+        oldIndent = /^[ \t]*/.exec(expected[anchor])?.[0] ?? '';
+        newIndent = /^[ \t]*/.exec(fileLines[match.index + anchor].text)?.[0] ?? '';
       }
     }
 
-    fileLines = [
-      ...fileLines.slice(0, match.index),
-      ...replacementLines,
-      ...fileLines.slice(match.index + oldLines.length)
-    ];
-    additions += hunk.lines.filter((l) => l.op === '+').length;
-    deletions += hunk.lines.filter((l) => l.op === '-').length;
-    runningDelta += replacementLines.length - oldLines.length;
+    const replacement: SourceLine[] = [];
+    let cursor = match.index;
+    for (const { op, text } of hunk.lines) {
+      if (op === ' ') {
+        replacement.push(fileLines[cursor++]);
+      } else if (op === '-') {
+        deletions++;
+        cursor++;
+      } else {
+        additions++;
+        const offset = match.index + replacement.length;
+        const ending = fileLines[offset]?.ending ?? fileLines[cursor - 1]?.ending ?? endings[0] ?? '\n';
+        const aligned =
+          oldIndent !== newIndent && text.trim() && text.startsWith(oldIndent)
+            ? newIndent + text.slice(oldIndent.length)
+            : text;
+        replacement.push({ text: aligned, ending });
+      }
+    }
+    fileLines = [...fileLines.slice(0, match.index), ...replacement, ...fileLines.slice(cursor)];
+    runningDelta += replacement.length - oldLines.length;
   }
 
-  const joined = fileLines.join('\n') + (hadTrailingNewline || fileLines.length > 0 ? '\n' : '');
-  return { nextContent: joined, additions, deletions, fuzzyAlignedHunks };
+  const nextContent = fileLines
+    .map(({ text, ending }, i) => (i + 1 < fileLines.length || hadTrailingNewline ? text + ending : text))
+    .join('');
+  return { nextContent, additions, deletions, fuzzyAlignedHunks };
 }
 
 /**
  * Atomically validate and apply a multi-file patch inside `workspaceDir`.
  * Two-phase execution: if ANY file/hunk fails validation, ZERO files are written.
  */
+export interface PatchOptions {
+  dryRun?: boolean;
+  onPlannedEdits?: (edits: ReadonlyArray<{ path: string; content: string | null }>) => void;
+  onBeforeFileWrite?: (filePath: string) => void;
+  onFileMove?: (fromPath: string, toPath: string) => void;
+}
+
 export function applyCodexPatch(
   patchText: string,
-  opts: {
-    workspaceDir: string;
-    dryRun?: boolean;
-    onBeforeFileWrite?: (filePath: string) => void;
-    onFileMove?: (fromPath: string, toPath: string) => void;
-  }
+  opts: PatchOptions & { workspaceDir: string }
 ): ApplyPatchResult {
   const ops = parseCodexOrUnifiedPatch(patchText);
   if (ops.length === 0) {
@@ -463,6 +471,8 @@ export function applyCodexPatch(
     for (const op of ops) {
       const targetPath = assertWithinWorkspace(opts.workspaceDir, op.filePath);
       if (op.kind === 'add') {
+        if (fs.lstatSync(targetPath, { throwIfNoEntry: false }))
+          throw new Error(`新增目标已存在：${op.filePath}`);
         const lines = op.addLines || [];
         const content = lines.join('\n') + (lines.length > 0 ? '\n' : '');
         syntaxWarnings.push(...checkBasicSyntaxBalance(targetPath, content));
@@ -486,14 +496,18 @@ export function applyCodexPatch(
         let nextContent: string | undefined;
         if (hunks.length > 0) {
           const applied = applyHunksToContent(original, hunks, op.filePath);
-          nextContent = applied.nextContent;
-          totalAdditions += applied.additions;
-          totalDeletions += applied.deletions;
-          totalFuzzyAligned += applied.fuzzyAlignedHunks;
-          syntaxWarnings.push(...checkBasicSyntaxBalance(targetPath, nextContent));
+          if (applied.nextContent !== original) {
+            nextContent = applied.nextContent;
+            totalAdditions += applied.additions;
+            totalDeletions += applied.deletions;
+            totalFuzzyAligned += applied.fuzzyAlignedHunks;
+            syntaxWarnings.push(...checkBasicSyntaxBalance(targetPath, nextContent));
+          }
         }
         if (op.moveTo) {
           const movePath = assertWithinWorkspace(opts.workspaceDir, op.moveTo);
+          if (fs.lstatSync(movePath, { throwIfNoEntry: false }))
+            throw new Error(`重命名目标已存在：${op.moveTo}`);
           staged.push({ kind: 'move', fromPath: targetPath, toPath: movePath, updatedContent: nextContent });
           moved.push({
             from: path.relative(opts.workspaceDir, targetPath),
@@ -505,6 +519,7 @@ export function applyCodexPatch(
         }
       }
     }
+    if (!staged.length) throw new Error('补丁没有产生实际改动，工作区文件保持不变。');
   } catch (err: any) {
     const msg = err?.message || String(err);
     return {
@@ -521,8 +536,25 @@ export function applyCodexPatch(
     };
   }
 
-  // Phase 2: Commit staged actions to disk (unless dryRun)
+  // Capture the entire intended result before the first mutation, including selectively approved patches.
   if (!opts.dryRun) {
+    if (opts.onPlannedEdits) {
+      const planned = staged.flatMap((action): Array<{ path: string; content: string | null }> => {
+        if (action.kind === 'move')
+          return [
+            { path: action.fromPath, content: null },
+            {
+              path: action.toPath,
+              content: action.updatedContent ?? fs.readFileSync(action.fromPath, 'utf8')
+            }
+          ];
+        return [{ path: action.targetPath, content: action.kind === 'write' ? action.content : null }];
+      });
+      if (!planned.length || new Set(planned.map((entry) => entry.path)).size !== planned.length) {
+        throw new Error('补丁没有有效改动或重复指定了同一文件，请合并后重试。');
+      }
+      opts.onPlannedEdits(planned);
+    }
     for (const act of staged) {
       if (act.kind === 'write') {
         opts.onBeforeFileWrite?.(act.targetPath);

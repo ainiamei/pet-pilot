@@ -2594,7 +2594,7 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     fs.mkdirSync(verifyRepo, { recursive: true });
     fs.writeFileSync(
       path.join(verifyRepo, 'package.json'),
-      JSON.stringify({ name: 'v', scripts: { build: 'echo build-ok', test: 'echo test-ok' }, devDependencies: { typescript: '5.0' } }),
+      JSON.stringify({ name: 'v', scripts: { build: 'tsc', test: 'node --test' }, devDependencies: { typescript: '5.0' } }),
       'utf-8'
     );
     fs.writeFileSync(path.join(verifyRepo, 'tsconfig.json'), '{}', 'utf-8');
@@ -2795,7 +2795,8 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
 
     // Headless CLI end-to-end verification (`context` + `verify` + `patch`)
     fs.writeFileSync(path.join(multiWs, 'AGENTS.md'), 'CLI_TEST_RULE: keep pure functions.', 'utf-8');
-    fs.writeFileSync(path.join(multiWs, 'package.json'), JSON.stringify({ name: 'cli-smoke', scripts: { test: 'echo CLI_TEST_PASS' } }), 'utf-8');
+    fs.writeFileSync(path.join(multiWs, 'smoke.test.cjs'), "require('node:test')('workspace loaded', () => require('node:assert/strict').equal(require('./package.json').name, 'cli-smoke'));");
+    fs.writeFileSync(path.join(multiWs, 'package.json'), JSON.stringify({ name: 'cli-smoke', scripts: { test: 'node --test smoke.test.cjs' } }), 'utf-8');
     const cliBin = path.join(root, 'bin', 'petpilot-cli.cjs');
     const ctxOut = JSON.parse(
       execFileSync(process.execPath, [cliBin, 'context', '--cwd', multiWs, '--json'], {
@@ -3423,7 +3424,8 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     const rpcWs = path.join(scratch, 'rpc-ws');
     fs.mkdirSync(rpcWs, { recursive: true });
     fs.writeFileSync(path.join(rpcWs, 'AGENTS.md'), 'RPC_RULE: keep responses concise.', 'utf-8');
-    fs.writeFileSync(path.join(rpcWs, 'package.json'), JSON.stringify({ name: 'rpc-demo', scripts: { test: 'echo RPC_TEST_OK' } }), 'utf-8');
+    fs.writeFileSync(path.join(rpcWs, 'rpc.test.cjs'), "require('node:test')('RPC project', () => require('node:assert/strict').equal(require('./package.json').name, 'rpc-demo'));");
+    fs.writeFileSync(path.join(rpcWs, 'package.json'), JSON.stringify({ name: 'rpc-demo', scripts: { test: 'node --test rpc.test.cjs' } }), 'utf-8');
 
     let mockTurn = 0;
     const mockFetch = async () => {

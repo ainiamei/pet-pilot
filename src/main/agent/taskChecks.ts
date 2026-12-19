@@ -8,7 +8,7 @@ import type { OSDriver } from '../drivers/osDriver';
 
 import type { BrowserCheck, BrowserProfile, DesktopCheck, FileOutputCheck, TaskCheck } from '../../shared/types';
 
-function fileVersion(info: BigIntStats): string | null {
+export function fileVersion(info: BigIntStats): string | null {
   return info.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/') : null;
 }
 
