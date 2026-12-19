@@ -101,8 +101,26 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     await until(() => copied.length > count, 'No copy receipt for ' + selector);
     assert.deepEqual(copied.slice(count), [expected]);
   };
-  const settle = () =>
-    js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+  let sent = 0;
+  const sendFrame = (frame) => {
+    sent++;
+    wc.send('pilot:live-command', frame);
+  };
+  // On Windows, hidden windows can paint at 1 Hz. Confirm IPC delivery before negative
+  // assertions, then yield two renderer tasks to React without waiting for a paint.
+  const settle = async () => {
+    await until(() => js('window.receivedFrames >= ' + sent), 'Preload did not receive command frames');
+    await js(`new Promise(resolve => {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = ({ data }) => {
+        if (data === 1) return port2.postMessage(2);
+        port1.close();
+        port2.close();
+        resolve(true);
+      };
+      port2.postMessage(1);
+    })`);
+  };
   const switchTo = async (id) => {
     wc.send('pet:command', { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: id });
     await until(async () => (await text('.topbar-title span')) === '工作区 ' + id, 'Switch to ' + id);
@@ -126,7 +144,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     outfile: bundle
   });
   const { LiveCommands } = require(bundle);
-  const live = new LiveCommands((frame) => wc.send('pilot:live-command', frame));
+  const live = new LiveCommands(sendFrame);
   const current = () => live.read(target.sessionId, target.messageId);
   const initial = Promise.withResolvers();
   const requests = [];
@@ -166,7 +184,12 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
   const output = panel + ' .command-output';
   try {
     await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
-    await js("document.documentElement.dataset.theme='dark'; window.showLiveConversation()");
+    await js(`
+      document.documentElement.dataset.theme='dark';
+      window.receivedFrames = 0;
+      window.unsubscribeFrames = window.pilotAPI.onLiveCommand(() => { window.receivedFrames++; });
+      window.showLiveConversation();
+    `);
     await until(() => requests.length, 'Subscribe to live commands');
     assert.deepEqual(requests[0], [target.sessionId, target.messageId]);
     // A different message, session, reused tool ID or tool index is never a match.
@@ -176,7 +199,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
       { toolId: 'other' },
       { toolIndex: 0 }
     ]) {
-      wc.send('pilot:live-command', {
+      sendFrame({
         ...target,
         ...mismatch,
         commandId: 'wrong',
@@ -218,8 +241,10 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     await copy(panel + ' [data-action="copy-command"]', command);
     await js(`(() => {
       const text=${select(output)}.firstChild;
+      document.addEventListener('selectionchange', () => { window.selectionReady = true; }, { once: true });
       getSelection().setBaseAndExtent(text,0,text,3);
     })()`);
+    await until(() => js('window.selectionReady'), 'Selection event before the next update');
     await settle();
     worker.child.stdin.write('next\n');
     await until(() => current()?.output.includes('STDERR-诊断'), 'Receive stderr while selecting text');
@@ -241,7 +266,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     );
     assert.match(await text('.turn-plan-progress'), /1\s*\/\s*3.*检查内容/);
     const retained = current();
-    wc.send('pilot:live-command', retained);
+    sendFrame(retained);
     await settle();
     assert.doesNotMatch(await text('body'), /STDOUT|STDERR|FOREIGN-OUTPUT/);
     await fits('.turn-progress');
@@ -272,7 +297,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
       async () => /等待审批.*提交订单.*核对订单金额/.test(await status()),
       'Approval target and reason'
     );
-    wc.send('pilot:live-command', { ...retained, sessionId: other.id });
+    sendFrame({ ...retained, sessionId: other.id });
     await settle();
     assert.equal(await js('!!' + select(panel)), false, 'An unapproved tool must not display output');
     await fits('.turn-progress');
@@ -284,7 +309,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     assert.equal(worker.code, 0);
     stream.close();
     await until(() => js('!' + select(panel)), 'Closed stream must be removed immediately');
-    wc.send('pilot:live-command', retained);
+    sendFrame(retained);
     await settle();
     assert.equal(await js('!!' + select(panel)), false, 'Late output resurrected a closed command');
     const background = live.begin(target, 'node pending.cjs ' + 'x'.repeat(2400), false);
@@ -296,7 +321,9 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     await fits(panel);
     await switchTo('live-B');
     background.close();
+    const reads = requests.length;
     await switchTo(target.sessionId);
+    await until(() => requests.length > reads, 'Read a fresh snapshot after switching back');
     await settle();
     assert.equal(await js('!!' + select(panel)), false, 'Switching back resurrected an inactive command');
     console.log('PASS 16. Cross-session, unrelated calls, late snapshots and closed streams stay isolated');
@@ -352,7 +379,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     await js("document.documentElement.dataset.theme='light'");
     wc.send('pilot:session-updated', stopped);
     await until(async () => (await text('.msg-assistant')).includes('已停止执行'), 'Show stopped turn');
-    wc.send('pilot:live-command', {
+    sendFrame({
       ...retained,
       sequence: retained.sequence + 5,
       output: 'STALE-AFTER-STOP'
@@ -382,5 +409,6 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     if (worker && worker.code === undefined) worker.child.kill();
     wc.debugger.detach();
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel);
+    await js('void window.unsubscribeFrames?.()');
   }
 };

@@ -90,8 +90,36 @@ function keyFor(cwd: string, command: string): string {
     .digest('hex');
 }
 
+// Only a standalone run-and-report request can be proven by a script exit.
+// Never infer the target from the model's command, stdout or a loose filename.
+function requestedScript(prompt: string) {
+  if (prompt.length > 2048 || /[\r\n]/.test(prompt)) return;
+  const request = prompt.trim().replace(/[。.!！]$/, '');
+  const prefix =
+    /^(?:请\s*)?(?:帮我\s*)?(?:在(工作区)(?:里|内|中)?\s*)?(?:运行|执行|跑)(?:一次|一下)?\s*(?:(工作区)的\s*)?|^(?:please\s+)?(?:run|execute)\s+/i.exec(
+      request
+    );
+  if (!prefix) return;
+  let command = request
+    .slice(prefix[0].length)
+    .replace(
+      /\s*(?:[，,]\s*)?(?:(?:再|并|然后)?(?:汇报|报告|告诉我|返回|展示)(?:执行|运行)?(?:结果|输出|退出码)|\band report (?:the )?(?:result|output|exit code))$/i,
+      ''
+    )
+    .trim();
+  if (command.startsWith('\x60') && command.endsWith('\x60')) command = command.slice(1, -1).trim();
+  if (commandKind(command) || /(?:^|\s)(?:-h|--help|--version|--dry-run)(?:\s|$)/i.test(command)) return;
+  // Single workspace-relative script and literal options only. Keep case and
+  // argument boundaries intact and leave shell expressions to normal review.
+  const [runner, target, ...args] = command.split(/\s+/);
+  if (!target || !/^(?:node|python3?|bash|sh|zsh|ruby|bun)$/.test(runner)) return;
+  if (!/^(?:\.\/)?(?:[\w-]+\/)*[\w][\w.-]*\.(?:[cm]?js|ts|py|sh|zsh|rb)$/.test(target)) return;
+  if (args.some((arg) => !/^(?:--?[\w-]+(?:=[\w./-]+)?|\d+|[\w/-]+\.[\w.-]+)$/.test(arg))) return;
+  return { command, workspace: Boolean(prefix[1] || prefix[2]) };
+}
+
 interface Requirement {
-  kind: VerifyCheckKind;
+  kind: Kind;
   key?: string;
 }
 
@@ -164,12 +192,18 @@ function requestedChecks(prompt: string, cwd: string): Requirement[] {
 /** Only process exit records from the current turn or its checkpoint can satisfy a check. */
 export class ProjectVerification {
   private readonly required: Requirement[];
+  private readonly scriptKey?: string;
   constructor(
     private readonly state: CheckState,
-    prompt: string
+    prompt: string,
+    workspaceDir?: string
   ) {
-    state.cwd = projectPath(state.cwd);
-    this.required = requestedChecks(prompt, state.cwd);
+    const script = requestedScript(prompt);
+    state.cwd = projectPath(script?.workspace && workspaceDir ? workspaceDir : state.cwd);
+    this.scriptKey = script && keyFor(state.cwd, script.command);
+    this.required = this.scriptKey
+      ? [{ kind: 'custom', key: this.scriptKey }]
+      : requestedChecks(prompt, state.cwd);
     for (const receipt of state.receipts) {
       if (receipt.status === 'pending') {
         receipt.status = 'failed';
@@ -185,18 +219,41 @@ export class ProjectVerification {
     }
   }
 
-  record(event: CheckEvent) {
-    const kind = commandKind(event.command) ?? event.kind;
-    if (!kind) return;
+  get singleScript() {
+    return Boolean(this.scriptKey);
+  }
+
+  get scriptReceipt() {
+    return this.scriptKey
+      ? this.state.receipts.find((row) => row.key === this.scriptKey && row.status !== 'missing')
+      : undefined;
+  }
+
+  matchesScript(command: unknown, cwd: string) {
+    return typeof command === 'string' && this.scriptKey === keyFor(projectPath(cwd), command);
+  }
+
+  record(event: CheckEvent): boolean {
+    const kind = this.scriptKey ? 'custom' : (commandKind(event.command) ?? event.kind);
+    if (!kind) return false;
     const cwd = projectPath(event.cwd);
     const key = keyFor(cwd, event.command || 'missing:' + kind);
+    if (this.scriptKey) {
+      if (this.scriptKey !== key) return false;
+      const previous = this.scriptReceipt;
+      if (
+        previous &&
+        (previous.status !== 'pending' || event.status === 'missing' || event.status === 'pending')
+      )
+        return false;
+    }
     const status = event.status === 'passed' && event.exitCode !== 0 ? 'failed' : event.status;
     const receipt: ProjectReceipt = {
       key,
       inProject: cwd === this.state.cwd,
       kind,
       status,
-      label: labels[kind],
+      label: this.scriptKey ? '指定脚本' : labels[kind],
       exitCode: event.exitCode,
       durationMs: event.durationMs,
       detail: event.detail
@@ -209,6 +266,7 @@ export class ProjectVerification {
       this.state.receipts = receipts.filter(
         (row) => row.key !== keyFor(cwd, 'missing:' + kind) && row.key !== keyFor(cwd, 'missing:custom')
       );
+    return true;
   }
 
   invalidate() {
@@ -237,7 +295,7 @@ export class ProjectVerification {
       )
         continue;
       rows.push({
-        label: labels[kind],
+        label: key && key === this.scriptKey ? '指定脚本' : labels[kind],
         status: 'missing',
         detail: key ? '还未在原项目执行指定命令。' : '还未取得原项目的检查结果。'
       });

@@ -76,6 +76,8 @@ module.exports = function registerCommandRuns({ test, scratch, orchestrate, Live
         assert.equal(result.terminalLogs.length, 1);
         const [log] = result.terminalLogs;
         assert.equal(log.exitCode, 0);
+        assert.equal(msg.runStatus, 'completed', msg.content);
+        assert.match(msg.content, /退出码 0/);
         assert.equal(log.id, snapshot.commandId);
         assert.equal(log.messageId, msg.id);
         assert.equal(log.toolIndex, 0);
@@ -87,6 +89,127 @@ module.exports = function registerCommandRuns({ test, scratch, orchestrate, Live
         assert.ok(!JSON.stringify(msg).includes('commandId'));
       }
     );
+  }
+
+  const shell = ['run_shell', { command }];
+  const custom = ['verify_project', { action: 'verify', customCommand: command }];
+  const request = '请运行工作区的 node worker.cjs 并汇报执行结果。';
+
+  function counter(browser, rounds, exit = 0) {
+    const dir = fs.mkdtempSync(path.join(scratch, 'single-script-'));
+    const file = path.join(dir, 'attempts.txt');
+    fs.writeFileSync(
+      path.join(dir, 'worker.cjs'),
+      [
+        "require('node:fs').appendFileSync('attempts.txt', '1');",
+        "console.log('WORKER_REPORT');",
+        'process.exitCode = ' + exit + ';'
+      ].join('\n')
+    );
+    const run = orchestrate(browser, rounds, {
+      workspace: dir,
+      ai: { approvalPolicy: 'never', requireApprovalForSensitive: false, harnessLearningEnabled: false }
+    });
+    return { ...run, dir, file };
+  }
+
+  test('18. wrong arguments and alternate dispatch paths cannot replace or repeat a script', async ({
+    browser
+  }) => {
+    const run = counter(browser, [
+      [
+        ['run_shell', { command: command + ' --dry-run' }],
+        ['verify_project', { customCommand: command + ' --wrong', action: 'verify' }],
+        ['background_process', { action: 'start', command }],
+        custom,
+        shell
+      ],
+      '已经完成。'
+    ]);
+    const nested = path.join(run.dir, 'nested');
+    fs.mkdirSync(nested);
+    fs.copyFileSync(path.join(run.dir, 'worker.cjs'), path.join(nested, 'worker.cjs'));
+    run.session.currentCwd = nested;
+    const result = await run.run('safe_code', request);
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    assert.deepEqual(
+      last(result).toolCalls.map((row) => row.status),
+      ['error', 'error', 'error', 'done', 'error']
+    );
+    assert.match(last(result).toolCalls[3].result, /WORKER_REPORT/);
+    assert.equal(fs.readFileSync(run.file, 'utf8'), '1');
+    assert.equal(fs.existsSync(path.join(nested, 'attempts.txt')), false);
+    assert.equal(result.terminalLogs.length, 1);
+  });
+
+  for (const exit of [0, 7]) {
+    test(
+      '18. recovery reuses script exit ' + exit + ' across tools without executing again',
+      async ({ browser }) => {
+        const run = counter(
+          browser,
+          [
+            [shell],
+            () => {
+              throw new Error('interrupted model');
+            },
+            (messages) => {
+              assert.ok(
+                messages.some(
+                  (item) =>
+                    item.role === 'tool' &&
+                    item.content.includes('WORKER_REPORT') &&
+                    item.content.includes('退出码 ' + exit)
+                )
+              );
+              return [custom];
+            },
+            '已完成。'
+          ],
+          exit
+        );
+        const interrupted = await run.run('safe_code', request);
+        assert.ok(interrupted.checkpoint);
+        assert.equal(interrupted.checkpoint.project.receipts[0].exitCode, exit);
+        const result = await run.orchestrator.resumeTask(
+          interrupted.id,
+          interrupted.checkpoint.assistantMessageId
+        );
+        const msg = last(result);
+        assert.equal(msg.runStatus, exit ? 'needs_verification' : 'completed', msg.content);
+        assert.equal(msg.projectChecks[0].exitCode, exit);
+        assert.equal(msg.toolCalls[0].status, 'error');
+        assert.equal(fs.readFileSync(run.file, 'utf8'), '1');
+        assert.equal(result.terminalLogs.length, 1);
+      }
+    );
+  }
+
+  for (const tool of [shell, custom]) {
+    test('18. ' + tool[0] + ' rechecks the working directory when approval returns', async ({ browser }) => {
+      let approvals = 0;
+      const run = fixture(
+        browser,
+        tool,
+        "require('node:fs').writeFileSync('unwanted', 'ran');",
+        () => {},
+        true,
+        (state) => {
+          if (!state.pendingApproval) return;
+          approvals++;
+          run.session.currentCwd = run.file('other');
+          run.orchestrator.resolveApproval(state.pendingApproval.id, true);
+        }
+      );
+      fs.mkdirSync(run.file('other'));
+      fs.copyFileSync(run.file('worker.cjs'), run.file('other/worker.cjs'));
+      const result = await run.run('safe_code', request);
+      assert.equal(approvals, 1);
+      assert.equal(last(result).runStatus, 'needs_verification', last(result).content);
+      assert.equal(result.terminalLogs?.length || 0, 0);
+      assert.ok(!fs.existsSync(run.file('unwanted')));
+      assert.ok(!fs.existsSync(run.file('other/unwanted')));
+    });
   }
 
   test('18. approval controls the first frame and command summaries mask common credentials', async ({

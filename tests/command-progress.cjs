@@ -13,6 +13,7 @@ buildSync({
   stdin: {
     contents: [
       "export * from './src/main/agent/liveCommands';",
+      "export * from './src/main/agent/projectVerification';",
       "export * from './src/main/agent/tools/toolCommand';",
       "export * from './src/shared/commandProgress';"
     ].join('\n'),
@@ -23,7 +24,7 @@ buildSync({
   bundle: true,
   platform: 'node'
 });
-const { LiveCommands, isLiveCommand, runToolCommand } = require(bundle);
+const { LiveCommands, isLiveCommand, runToolCommand, ProjectVerification } = require(bundle);
 const target = { sessionId: 'one', messageId: 'turn', toolId: 'reused-id', toolIndex: 0 };
 
 test('only a live command is readable by its own session and turn, even across subscriptions', () => {
@@ -212,4 +213,74 @@ test('long command previews signal truncation without breaking a Unicode pair', 
   assert.ok(event.command.length <= 2001);
   assert.doesNotMatch(event.command, /[\ud800-\udfff]/u);
   stream.close();
+});
+
+test('only explicit standalone script requests bind a matching project and literal arguments', () => {
+  for (const [prompt, command] of [
+    ['请运行 node export-test.cjs，再汇报执行结果。', 'node export-test.cjs'],
+    ['帮我执行 `python3 tools/run.py --check`，告诉我退出码。', 'python3 tools/run.py --check'],
+    ['Please run bash scripts/export.sh and report the exit code.', 'bash scripts/export.sh']
+  ]) {
+    const state = { cwd: scratch, receipts: [] };
+    const project = new ProjectVerification(state, prompt);
+    const event = { command, cwd: scratch, status: 'passed', exitCode: 0 };
+    assert.ok(project.singleScript, prompt);
+    assert.ok(project.matchesScript(command, scratch));
+    assert.equal(project.record({ ...event, cwd: os.tmpdir() }), false);
+    for (const other of [
+      command + ' --dry-run',
+      command + ' && echo OK',
+      'node other.cjs',
+      command.toUpperCase()
+    ]) {
+      assert.equal(project.matchesScript(other, scratch), false);
+      assert.equal(project.record({ ...event, kind: 'custom', command: other }), false);
+    }
+    assert.deepEqual(
+      project.rows().map((row) => row.status),
+      ['missing']
+    );
+    assert.equal(project.record(event), true);
+    const restored = new ProjectVerification(structuredClone(state), prompt);
+    assert.equal(restored.record({ ...event, status: 'missing' }), false);
+    assert.equal(restored.record({ ...event, status: 'pending' }), false);
+    assert.deepEqual(
+      restored.rows().map((row) => row.status),
+      ['passed']
+    );
+  }
+  for (const prompt of [
+    '请不要运行 node step.js',
+    '如何执行 node step.js？',
+    '执行 node step.js 并提交订单',
+    'run node step.js and upload output.csv',
+    '运行 node step.js 并生成 report.pptx',
+    '运行 node step.js && echo OK',
+    '运行 node step.js --help',
+    '执行 node ../step.js',
+    '运行 npm test',
+    '运行 node --test step.js',
+    '帮我运行导出检查脚本，再汇报执行结果。'
+  ]) {
+    assert.equal(new ProjectVerification({ cwd: scratch, receipts: [] }, prompt).singleScript, false, prompt);
+  }
+});
+
+test('no success from a missing, interrupted or nonzero script exit, including after resume', () => {
+  for (const fields of [
+    { status: 'passed' },
+    { status: 'passed', exitCode: 7 },
+    { status: 'pending' },
+    { status: 'failed', detail: '执行超时。', exitCode: 0 }
+  ]) {
+    const state = { cwd: scratch, receipts: [] };
+    const prompt = '执行 node once.cjs。';
+    const event = { cwd: scratch, command: 'node once.cjs' };
+    const initial = new ProjectVerification(state, prompt);
+    initial.record({ ...event, ...fields });
+    const resumed = new ProjectVerification(structuredClone(state), prompt);
+    assert.equal(resumed.scriptReceipt.status, 'failed');
+    assert.equal(resumed.record({ ...event, status: 'passed', exitCode: 0 }), false);
+    assert.equal(resumed.rows()[0].status, 'failed');
+  }
 });

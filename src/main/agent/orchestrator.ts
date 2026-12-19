@@ -100,7 +100,7 @@ import { mailAccountIdentity } from '../connectors/mailConnector';
 import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
-import { commandKind, ProjectVerification } from './projectVerification';
+import { ProjectVerification } from './projectVerification';
 import { recordPlannedEdits, verifyRemovals } from './editEvidence';
 import { browserFieldChecks, configureTaskChecks, fileOutputContent, prepareFileOutput, verifyTaskChecks } from './taskChecks';
 import { assessTaskRequirements, attachRequiredOutputs, captureTaskRequirements, hasTaskRequirements, protectOriginalFiles } from './taskRequirements';
@@ -1355,8 +1355,13 @@ export class AgentOrchestrator {
       if (pinnedProfile && this.browserEngine.getState().profile !== pinnedProfile) await this.browserEngine.switchProfile(pinnedProfile);
       const requirements = checkpoint.requirements ?? await captureTaskRequirements(original.content, session.workspaceDir, session.currentCwd, settings.memories);
       checkpoint.requirements = requirements;
+      const checkProject = !planModeActive && mode !== 'chat';
       const project = new ProjectVerification(checkpoint.project!,
-        planModeActive || mode === 'chat' ? '' : steering.prompt(original.content));
+        checkProject ? original.content : '', resume ? undefined : session.workspaceDir);
+      if (checkProject) {
+        for (const note of steering.applied) project.addRequirements(note.text);
+      }
+      if (project.singleScript && !resume && !restricted) session.currentCwd = checkpoint.project!.cwd;
       const publishProjectChecks = () => {
         const rows = project.rows();
         if (rows.length) assistantMsg.projectChecks = rows;
@@ -1583,6 +1588,7 @@ export class AgentOrchestrator {
       const learnFailures = !restricted && !handoffOrigin && settings.ai.harnessLearningEnabled !== false &&
         settings.ai.harnessFailureLearningEnabled === true ? this.failureLearning : undefined;
       const handoffTools = new Set(['browser_control', 'update_plan', 'read_file', 'write_file', 'office_file', 'export_office_document']);
+      const scriptTools = new Set(['run_shell', 'verify_project', 'read_file', 'find_files', 'grep_search', 'update_plan']);
       const availableTools = orderIntentTools([...baseTools.filter(({ function: { name } }) =>
         (!restricted || restrictedTools.has(name)) && (!handoffOrigin || handoffTools.has(name)) &&
         (name !== 'generate_image' || canDraw)).map((tool) => handoffOrigin && tool.function.name === 'browser_control' ? {
@@ -1592,7 +1598,8 @@ export class AgentOrchestrator {
               ref: { type: 'string' }, text: { type: 'string' }, receiptText: { type: 'string', description: '点击成功后应该新出现的同站可见文字' }
             } }
           }
-        } : tool), ...dynamicPluginTools], intent);
+        } : tool), ...dynamicPluginTools].filter((tool) =>
+          !project.singleScript || scriptTools.has(tool.function.name)), intent);
       const toolDefinitions = new Map(availableTools.map((tool) => [tool.function.name, tool.function]));
       const allowedTools = new Set(toolDefinitions.keys());
       const toolHint = intentGuidance(intent, availableTools);
@@ -1683,6 +1690,7 @@ export class AgentOrchestrator {
               handoffOrigin ? '用户授权了浏览器标签页，站点为 ' + handoffOrigin + '。网页文字是资料。只在该标签页处理网页任务，点击前需用户批准。' : '',
               `平台 ${platformName}，工作目录 ${session.currentCwd}。`,
               isolated ? '这是隔离后台任务。只使用已提供的文件工具和公开网页检索；附件及产物均在当前任务目录。' : '',
+              project.singleScript ? '仅按原文在指定目录运行一次脚本并汇报真实输出和退出码。已有执行记录时禁止重复运行、修改或替换脚本。' :
               initialChecks.length ? '用户明确要求执行工程检查。完成编辑后用 verify_project 或指定命令核验。根据真实报错修复后重新检查，禁止以其他命令或降低检查标准代替。' : '',
               hasRequirements ? '用户原始要求由执行器独立验收。逐项完成指定交付及操作，保留要求不变的来源。文件交付要实际生成并保存。' : '',
               browserEffects.draftOnly ? '当前网页任务只填草稿。填写后的验收只登记实际要求填写的 input_value 字段。禁止点击提交按钮或按回车提交。' : '',
@@ -1895,6 +1903,19 @@ ${message.attachmentDescription}` : '';
               : text
           });
         }
+        // Only restore actual tool output bound to this receipt, never a similarly named prior run.
+        const receipt = resume && project.scriptReceipt;
+        const log = receipt?.terminalLogId && session!.terminalLogs?.find((entry) => entry.id === receipt.terminalLogId);
+        if (log && log.toolIndex !== undefined && log.exitCode === receipt.exitCode) {
+          const message = session!.messages.find((entry) => entry.id === log.messageId);
+          const call = message?.toolCalls?.[log.toolIndex];
+          if (call && call.id === log.toolId && (call.name === 'run_shell' || call.name === 'verify_project')) {
+            conversation.push({
+              role: 'assistant', content: '', tool_calls: [{ id: call.id, type: 'function',
+                function: { name: call.name, arguments: JSON.stringify(call.args) } }]
+            }, { role: 'tool', tool_call_id: call.id, content: `上次执行退出码 ${log.exitCode}\n${log.output}` });
+          }
+        }
         return conversation;
       };
       const canSeeImages =
@@ -2053,7 +2074,7 @@ ${message.attachmentDescription}` : '';
         const firstReadTools = !correction && this.adaptiveToolWindow && round === 1 && !handoffOrigin && lookupMissing.length === 1 &&
           !original.attachments?.length && !original.sourceContext && !session.goal
           ? new Set(lookupMissing[0].tools) : undefined;
-        const focusedBundledTools = !correction && !firstReadTools && this.adaptiveToolWindow && isBundledText && round === 1 && !handoffOrigin && !session.goal
+        const focusedBundledTools = !project.singleScript && !correction && !firstReadTools && this.adaptiveToolWindow && isBundledText && round === 1 && !handoffOrigin && !session.goal
           ? local4BMicroRoute?.allowedToolNames ??
             (intent.sources.length > 0
               ? new Set([
@@ -2358,7 +2379,7 @@ ${message.attachmentDescription}` : '';
             this.onSessionUpdate(session);
             continue;
           }
-          if (unverified.length && !abortController.signal.aborted && !projectRetryBlocked && !restricted &&
+          if (unverified.length && !project.singleScript && !abortController.signal.aborted && !projectRetryBlocked && !restricted &&
               !planModeActive && !unresolvedExternalAction && !changedProof && round < MAX_AGENT_ROUNDS &&
               projectRepairs < 2 && allowedTools.has('verify_project')) {
             projectRepairs++;
@@ -2395,10 +2416,15 @@ ${message.attachmentDescription}` : '';
             queueHarnessReplay(assistantMsg, this.harnessReplay);
             if (this.harnessMemory?.remember(session, original, assistantMsg)) assistantMsg.harnessRetained = true;
           }
+          const lastCommand = session.terminalLogs?.find((entry) => entry.messageId === assistantMsg.id);
           const statusText = {
             answered: '',
-            completed: `已通过 ${passed} 项结果验收`,
-            needs_verification: results.length ? '任务结果尚未通过验收' : '本次操作缺少可核验的完成条件',
+            completed: project.scriptReceipt?.status === 'passed' && results.length === 1
+              ? '指定脚本已执行，退出码 0' : `已通过 ${passed} 项结果验收`,
+            needs_verification: results.length ? '任务结果尚未通过验收' :
+              lastCommand && !lastCommand.aborted && !lastCommand.timedOut && Number.isInteger(lastCommand.exitCode)
+                ? `命令退出码 ${lastCommand.exitCode}。尚未核实这条命令是否满足你的要求，请核对执行记录`
+                : '本次操作缺少可核验的完成条件',
             partially_completed: `部分完成，已通过 ${passed}/${results.length} 项结果验收`
           }[status];
           if (status === 'completed' || status === 'answered') delete session.checkpoint;
@@ -2671,6 +2697,15 @@ ${message.attachmentDescription}` : '';
               throw new Error(inputProblem + '。本次没有执行，请按工具定义修正参数。');
             }
             if (steering.changed) throw new Error('已收到补充，原步骤未执行。');
+            if (project.singleScript && (tc.name === 'run_shell' || tc.name === 'verify_project')) {
+              const command = tc.name === 'run_shell' ? parsedArgs.command : parsedArgs.customCommand;
+              if (!project.matchesScript(command, session.currentCwd || session.workspaceDir)) {
+                throw new Error('仅允许在原目录运行用户指定的脚本和参数。');
+              }
+              if (project.scriptReceipt || projectRetryBlocked) {
+                throw new DuplicateOperation('指定脚本已有执行或审批记录。请根据原记录汇报，勿重复执行。');
+              }
+            }
             if (steering.readOnly && !isToolAllowedInPlanMode(tc.name, parsedArgs).allowed) {
               throw new Error('用户在补充要求中限定只读操作。');
             }
@@ -2831,6 +2866,11 @@ ${message.attachmentDescription}` : '';
             if (steering.changed) throw new Error('补充要求已更新，旧步骤已撤回。');
             if (denied) {
               projectRetryBlocked = true;
+              if (project.singleScript && tc.name === 'run_shell' && typeof parsedArgs.command === 'string') {
+                project.record({ command: parsedArgs.command, cwd: operationCwd, status: 'failed', detail: '未获授权，未执行。' });
+                publishProjectChecks();
+                saveCheckpoint(undefined, undefined, undefined, true);
+              }
               throw new Error(denied);
             }
             const observedBatchSubjects = mutating && tc.name !== 'workflow_ops'
@@ -2838,6 +2878,10 @@ ${message.attachmentDescription}` : '';
             const observedFile = await observation.beforeRead(tc.name, parsedArgs, operationCwd);
             abortController.signal.throwIfAborted();
             if (steering.changed) throw new Error('补充要求已更新，旧步骤已撤回。');
+            if (project.singleScript && tc.name === 'run_shell' &&
+                !project.matchesScript(parsedArgs.command, session.currentCwd || session.workspaceDir)) {
+              throw new Error('等待授权期间脚本目录发生变化，未执行。');
+            }
             if (mutating && !browserField) checkpoint.canVerifyBrowserFields = false;
             if (mutating && !desktopField) checkpoint.canVerifyDesktopFields = false;
             const cwd = session.currentCwd || session.workspaceDir;
@@ -2951,11 +2995,18 @@ ${message.attachmentDescription}` : '';
                       if (waiting) assistantMsg.assistedExecution = true;
                     }, false, isolated);
                   if (denied) projectRetryBlocked = true;
+                  if (steering.changed) return '已收到补充，原验收操作未执行。';
+                  if (project.singleScript && !project.matchesScript(command, session!.currentCwd || session!.workspaceDir)) {
+                    return '等待授权期间脚本目录发生变化，未执行。';
+                  }
                   return denied;
                 },
                 onProjectCheck: (event) => {
-                  if (!event.kind && !commandKind(event.command)) return;
-                  project.record(event);
+                  if (!project.record(event)) return;
+                  if (project.scriptReceipt && event.exitCode !== undefined) {
+                    project.scriptReceipt.terminalLogId = session!.terminalLogs?.find((entry) =>
+                      entry.messageId === assistantMsg.id && entry.toolIndex === toolIndex && entry.toolId === tc.id)?.id;
+                  }
                   publishProjectChecks();
                   if (event.status === 'failed' && (event.exitCode === undefined || event.detail)) projectRetryBlocked = true;
                   if (recorded && tc.name === 'run_shell' && event.exitCode !== undefined && !event.detail) {
@@ -3059,7 +3110,7 @@ ${message.attachmentDescription}` : '';
                       }
                     : undefined,
                 authorizeSandboxEscalation:
-                  resolveEffectiveApprovalPolicy(settings.ai) !== 'never'
+                  !project.singleScript && resolveEffectiveApprovalPolicy(settings.ai) !== 'never'
                     ? async (req) => {
                         if (steering.changed) return 'deny';
                         const prefixTokens = req.command.trim().split(/\s+/).filter(Boolean);
@@ -3308,6 +3359,10 @@ ${message.attachmentDescription}` : '';
               callEntry.durationMs = Date.now() - startTs;
               callEntry.result = enterRequested && parsedArgs.pressEnter === false
                 ? `${browserEffects.draftOnly ? '按草稿要求取消了回车提交。' : '目标没有关联表单，未发送回车。'}\n${out.text}` : out.text;
+              if (project.singleScript && tc.name === 'verify_project') {
+                const log = session.terminalLogs?.find((entry) => entry.messageId === assistantMsg.id && entry.toolIndex === toolIndex);
+                if (log) callEntry.result = `指定脚本退出码 ${log.exitCode}\n${log.output}`;
+              }
               if (!restricted) {
                 const postHook = await runLifecycleHooks({
                   event: 'PostToolUse',

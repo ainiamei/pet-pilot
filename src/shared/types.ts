@@ -239,6 +239,7 @@ export interface ProjectCheck {
 }
 
 export interface ProjectReceipt extends ProjectCheck {
+  terminalLogId?: string;
   kind: 'typecheck' | 'build' | 'test' | 'lint' | 'custom';
   key: string;
   inProject: boolean;
