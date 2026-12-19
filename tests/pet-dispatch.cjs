@@ -27,8 +27,12 @@ module.exports = async function checkPetChat(win, root, scratch) {
 
   const requests = [];
   const images = [];
+  let initialize;
   const handlers = {
-    'pilot:get-init-state': () => ({}),
+    'pilot:get-init-state': () =>
+      new Promise((resolve) => {
+        initialize = resolve;
+      }),
     'pilot:get-ambient-context': () => ({}),
     'pilot:save-pasted-image': () => new Promise((resolve) => images.push(resolve)),
     'pilot:send-prompt': (_, input) =>
@@ -118,7 +122,15 @@ module.exports = async function checkPetChat(win, root, scratch) {
       await until(() => js('!send.disabled'));
       assert.equal(await js('field.value'), '第一条提问');
       assert.ok(await js("previews.childElementCount===1 && !bar.classList.contains('hidden')"));
-      assert.match(await js('speech.textContent'), /核对|激活|中断/);
+      if (count === 1) {
+        // Finish startup while a failed submission needs the user's attention.
+        await until(() => !!initialize);
+        initialize({ settings: { pet: { behaviorMode: 'coding' } } });
+        await until(() => js("!document.querySelector('#pomo-badge').classList.contains('hidden')"));
+        assert.match(await js('speech.textContent'), /核对/);
+      }
+      const expected = response instanceof Error ? /中断/ : response?.ok === false ? /激活/ : /核对/;
+      assert.match(await js('speech.textContent'), expected);
     }
     await js("type('后续问题'); enter();");
     await until(() => requests.length === 8);
@@ -143,6 +155,23 @@ module.exports = async function checkPetChat(win, root, scratch) {
     assert.equal(await js('field.value'), '');
     assert.equal(await js('previews.childElementCount'), 0);
     assert.equal(requests.length, 9);
+    initialize = undefined;
+    await win.loadFile(path.join(dir, 'index.html'));
+    await until(() => !!initialize);
+    initialize({ settings: { pet: { bubblesEnabled: false, behaviorMode: 'coding' } } });
+    await until(() => js("!document.querySelector('#pomo-badge').classList.contains('hidden')"));
+    await delay(620);
+    assert.ok(
+      await js("document.querySelector('#speech-bubble').classList.contains('hidden')"),
+      'disabled startup bubble'
+    );
+    initialize = undefined;
+    await win.loadFile(path.join(dir, 'index.html'));
+    await until(() => !!initialize);
+    initialize({ settings: { pet: { bubblesEnabled: true } } });
+    await until(() => js("document.querySelector('#speech-text').textContent.includes('单击')"));
+    assert.ok(await js("!document.querySelector('#speech-bubble').classList.contains('hidden')"));
+    console.log('PASS Pet startup tips respect preferences and never replace a pending submission error');
     console.log(
       'PASS Pet retries stay in the original conversation and clear only acknowledged text and images'
     );

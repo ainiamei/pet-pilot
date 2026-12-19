@@ -363,7 +363,7 @@ window.addEventListener('mouseup', (e) => {
       if (state.jumpY === 0) state.jumpVy = 210;
       impulseSquash(1.2, 0.82);
       burstHearts(5);
-      say('Option+单击我可下达 AI 任务，也可以直接把文件拖给我吃哦 📂✨', 3200);
+      say('按住 Option 或 Alt 单击我就能下达任务，也可以直接拖入文件。', 3200);
     }
   }
 });
@@ -773,11 +773,21 @@ function applySettingsToPet(settings: any): void {
 }
 
 // Subscribe to Main Process IPC
-window.pilotAPI?.getInitState().then((init: any) => {
-  if (init?.settings) applySettingsToPet(init.settings);
+// Startup tips always yield to an active conversation, approval or error.
+let receivedPetSettings = false;
+window.pilotAPI?.getInitState().then((init: unknown) => {
+  if (receivedPetSettings || !init || typeof init !== 'object' || !('settings' in init)) return;
+  applySettingsToPet(init.settings);
+  if (state.chatOpen || petSubmitting || state.pendingApproval || state.agentPhase !== 'idle' ||
+      !bubbleEl.classList.contains('hidden')) return;
+  say(`你好呀！我是灵爪超级助手「${activeChar().name}」，按住 Option 或 Alt 单击我就能下达任务，也可以直接拖入文件。`, 5200);
+}).catch(() => {
+  // A subsequent settings event can still initialize the pet.
+  console.warn('暂时无法加载桌宠设置。');
 });
 
 window.pilotAPI?.onSettingsUpdate((settings: any) => {
+  if (settings?.pet) receivedPetSettings = true;
   applySettingsToPet(settings);
 });
 
@@ -1148,13 +1158,5 @@ function tick(now: number): void {
   drawParticles();
   requestAnimationFrame(tick);
 }
-
-setTimeout(() => {
-  say(
-    `你好呀！我是灵爪超级助手「${activeChar().name}」，Option+单击下达任务，也可直接拖文件喂我哦 🐾`,
-    5200,
-    { force: true }
-  );
-}, 500);
 
 requestAnimationFrame(tick);
