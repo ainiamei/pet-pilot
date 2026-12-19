@@ -25,8 +25,14 @@ export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
         if (active) setSourceStatus(status);
       } catch {}
     }
-    void window.pilotAPI.backgroundTasks().then((initial: BackgroundTask[]) => { if (active) setJobs(initial); }).catch(() => {});
-    const unsubscribe = window.pilotAPI.onBackgroundTasks(setJobs);
+    let updated = false;
+    const unsubscribe = window.pilotAPI.onBackgroundTasks((tasks: BackgroundTask[]) => {
+      updated = true;
+      if (active) setJobs(tasks);
+    });
+    void window.pilotAPI.backgroundTasks().then((initial: BackgroundTask[]) => {
+      if (active && !updated) setJobs(initial);
+    }).catch(() => {});
     void refresh();
     const timer = setInterval(refresh, 1800);
     return () => { active = false; clearInterval(timer); unsubscribe(); };
@@ -50,9 +56,12 @@ export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
       {jobs.length === 0 && <p className="settings-hint">暂无任务。</p>}
       {jobs.slice(0, 15).map((job) => <div className="connection-actions" key={job.id}>
         <button type="button" className="link-btn" onClick={() => openSession(job.sessionId)}>{job.label}</button>
-        <span className="tier-tag">{job.lane === 'chat' ? '问答 · ' : job.lane === 'research' ? '研究 · ' : job.lane === 'background' ? '后台 · ' : ''}{statuses[job.status]}</span>
+        <span className="tier-tag">{job.lane === 'chat' ? '问答 · ' : job.lane === 'research' ? '研究 · ' : job.lane === 'background' ? '后台 · ' : ''}
+          {job.queueHeld && job.status === 'queued' ? '已暂停' : statuses[job.status]}</span>
         {job.detail && <span className="settings-hint">{job.detail}</span>}
-        {['queued', 'waiting', 'running'].includes(job.status) && <button type="button" className="btn btn-ghost"
+        {job.source === 'chat' && job.status === 'queued'
+          ? <button type="button" className="btn btn-ghost" onClick={() => openSession(job.sessionId)}>管理排队消息</button>
+          : ['queued', 'waiting', 'running'].includes(job.status) && <button type="button" className="btn btn-ghost"
           onClick={() => void window.pilotAPI.cancelBackgroundTask(job.id)}>停止</button>}
       </div>)}
       <button type="button" className="btn btn-ghost" onClick={async () => {

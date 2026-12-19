@@ -156,6 +156,10 @@ async function check() {
   assert.equal(queued.disabled, true);
   assert.equal(queued.input, '');
   assert.equal(queued.body, '');
+  send('pilot:background-updated', [{ id: 'a', status: 'queued', sessionId: sid, queueHeld: true }]);
+  assert.equal((await waitFor(/已暂停.*管理队列/)).disabled, true);
+  queue('a', 'queued');
+  await waitFor(/已排队/);
   session(message('wrong', 'completed', '错误的执行单'));
   queue('a', 'cancelled', 'different');
   send('pilot:session-updated', { id: 'different', messages: [message('a', 'completed', '错误的会话')] });

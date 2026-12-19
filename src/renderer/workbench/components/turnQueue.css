@@ -1,0 +1,272 @@
+.turn-queue {
+  container-type: inline-size;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.turn-queue button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding-inline: 6px;
+  border: none;
+  border-radius: 6px;
+  color: var(--secondary);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.turn-queue button:not(:disabled):hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.turn-queue button:focus-visible,
+.turn-queue textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.turn-queue button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.turn-queue button .wb-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.turn-queue .queue-summary {
+  justify-content: flex-start;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 11px;
+  font-weight: 600;
+}
+
+.queue-summary span {
+  margin-inline-start: auto;
+  font-weight: 400;
+  color: var(--accent-text);
+}
+
+.queue-summary[aria-expanded='false'] .wb-icon {
+  transform: rotate(-90deg);
+}
+
+.turn-queue ol {
+  max-height: min(30vh, 260px);
+  overflow-y: auto;
+  list-style: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.turn-queue li {
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+}
+
+.queue-row {
+  display: grid;
+  grid-template-columns: 2ch minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px 8px;
+}
+
+.queued-index {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.queued-content,
+.queue-feedback,
+.queue-confirm,
+.queue-edit-foot {
+  user-select: text;
+}
+
+.queued-prompt {
+  color: var(--text);
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+
+.queued-meta {
+  display: flex;
+  gap: 2px 10px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+.queued-state[data-held='true'] {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.queued-detail {
+  margin-top: 2px;
+  color: var(--secondary);
+}
+
+.queue-actions,
+.queue-edit-foot,
+.queue-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.queue-actions [data-action='up'] .wb-icon {
+  transform: rotate(180deg);
+}
+
+.queue-actions [data-action='release'],
+.queue-actions [data-action='save'],
+.queue-actions [data-action='confirm-release'] {
+  color: var(--accent-text);
+  background: var(--accent-bg);
+}
+
+.queue-actions [data-action='cancel']:not(:disabled):hover {
+  color: var(--danger-text);
+}
+
+.queue-editor {
+  margin-top: 6px;
+}
+
+.turn-queue > .queue-editor {
+  margin: 8px 10px;
+}
+
+.queue-editor textarea {
+  display: block;
+  width: 100%;
+  min-height: 56px;
+  max-height: 16vh;
+  resize: vertical;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--input);
+  font: inherit;
+  font-size: 13px;
+  user-select: text;
+}
+
+.queue-edit-foot,
+.queue-confirm {
+  gap: 4px 8px;
+  margin-top: 5px;
+  justify-content: space-between;
+}
+
+.queue-edit-foot .queue-actions,
+.queue-confirm .queue-actions {
+  margin-inline-start: auto;
+}
+
+.queue-confirm {
+  background: var(--warning-bg);
+  color: var(--text);
+  padding: 6px 10px;
+  border-radius: 8px;
+}
+
+.queue-feedback {
+  padding: 5px 10px;
+  color: var(--muted);
+}
+
+.queue-feedback[role='alert'] {
+  color: var(--danger-text);
+}
+
+@container (max-width: 520px) {
+  .turn-queue ol {
+    max-height: clamp(84px, 18vh, 160px);
+  }
+
+  .turn-queue li {
+    padding-block: 5px;
+  }
+
+  .queue-row {
+    grid-template-columns: 2ch minmax(0, 1fr);
+  }
+
+  .queue-row > .queue-actions {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Keep the transcript visible even with a permission banner and a wrapped toolbar.
+   If space runs out, the composer scrolls instead of displacing the transcript. */
+.wb-main:has(.turn-queue) > .chat-viewport {
+  min-height: min(20vh, 136px);
+  overflow: clip;
+}
+
+/* The absolute slash and mention menus extend above the composer. */
+.chat-composer:has(> .turn-queue):not(:has(.composer-commands)) {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+@media (max-width: 680px), (max-height: 650px) {
+  .wb-main:has(.turn-queue) .chat-scroll {
+    gap: 12px;
+    padding-block: 10px 12px;
+  }
+
+  .chat-composer:has(> .turn-queue) {
+    padding-block: 6px 8px;
+  }
+
+  .chat-composer:has(> .turn-queue) .composer-box {
+    padding: 7px 9px;
+  }
+
+  .chat-composer:has(> .turn-queue) .composer-textarea {
+    display: block;
+    min-height: 38px;
+  }
+}
+
+@media (max-height: 650px) {
+  .turn-queue ol {
+    max-height: clamp(74px, 17vh, 110px);
+  }
+}
+
+@media (max-width: 680px) {
+  .chat-composer:has(> .turn-queue) .composer-left {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) auto;
+    width: 100%;
+    gap: 6px;
+  }
+
+  .chat-composer:has(> .turn-queue) .mode-select {
+    width: 100%;
+    padding-inline: 4px;
+  }
+}

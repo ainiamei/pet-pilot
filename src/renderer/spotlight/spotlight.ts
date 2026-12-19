@@ -370,6 +370,7 @@ function refresh(turn: Turn) {
   clearTimeout(turn.settleTimer);
   turn.settleTimer = undefined;
   if (turn.stopRequested) setStatus('正在请求停止…', 'warn');
+  else if (job?.status === 'queued' && job.queueHeld) setStatus('已暂停 · 请展开工作台管理队列', 'warn');
   else if (retrying) setStatus('连接中断，等待重试…', 'warn');
   else if (turn.approval || reply?.toolCalls?.some((call) => call.status === 'awaiting_approval')) {
     setStatus('等待审批 · 请展开工作台确认', 'warn');

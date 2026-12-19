@@ -1,10 +1,34 @@
 import fs from 'node:fs';
-import path from 'node:path';
+import { writeJsonAtomicSync } from '../store/atomicPersistence';
 import { randomUUID } from 'node:crypto';
-import type { AgentSession, BackgroundTask, BrowserProfile, ChatQuickAction, ExecutionMode, RemoteProvider, ResearchOptions } from '../../shared/types';
-import { imagePreviewIntent } from './imageRequests';
+import type {
+  AgentSession,
+  BackgroundTask,
+  BrowserProfile,
+  ChatQuickAction,
+  ExecutionMode,
+  RemoteProvider,
+  ResearchOptions
+} from '../../shared/types';
+import type { QueueResult } from '../../shared/turnQueue';
+import {
+  holdsCheckpoint,
+  localTurn,
+  pendingTurns,
+  queuedTurn,
+  queueHold,
+  settleFollowers,
+  updateQueuedTurn,
+  validQueueChange,
+  versioned
+} from './queuedTurns';
 
-export interface RemoteTaskOwner { provider: RemoteProvider; recipient: string; operator: string; profile?: BrowserProfile; }
+export interface RemoteTaskOwner {
+  provider: RemoteProvider;
+  recipient: string;
+  operator: string;
+  profile?: BrowserProfile;
+}
 export interface TaskInput {
   imChoice?: NonNullable<ChatQuickAction['contactChoice']>;
   sessionId: string;
@@ -14,6 +38,7 @@ export interface TaskInput {
   prompt: string;
   sourceContext?: string;
   mode: ExecutionMode;
+  requestedMode?: ExecutionMode;
   key?: string;
   attachments?: string[];
   browserProfile?: BrowserProfile;
@@ -21,10 +46,18 @@ export interface TaskInput {
   research?: ResearchOptions;
   owner?: RemoteTaskOwner;
 }
-export type StoredTask = BackgroundTask & Omit<TaskInput, 'sessionId' | 'label' | 'source'> & { resume?: string; retries?: number; retryAt?: number };
+export type StoredTask = BackgroundTask &
+  Omit<TaskInput, 'sessionId' | 'label' | 'source'> & {
+    resume?: string;
+    retries?: number;
+    retryAt?: number;
+    paused?: boolean;
+    blockedBy?: { id: string; checkpoint?: string };
+    confirmedCheckpoint?: string;
+  };
 
 const lanes = ['foreground', 'chat', 'background', 'research'] as const;
-type TaskLane = typeof lanes[number];
+type TaskLane = (typeof lanes)[number];
 
 export function taskLane(mode: ExecutionMode): TaskLane {
   if (mode === 'chat') return 'chat';
@@ -36,38 +69,128 @@ export function isolatedTask(mode: ExecutionMode) {
   return mode === 'background' || mode === 'deep_research';
 }
 
+function validJob(item: unknown): item is StoredTask {
+  if (!item || typeof item !== 'object') return false;
+  const job = item as Partial<StoredTask>;
+  return (
+    typeof job.id === 'string' &&
+    !!job.id &&
+    typeof job.sessionId === 'string' &&
+    !!job.sessionId &&
+    typeof job.label === 'string' &&
+    typeof job.prompt === 'string' &&
+    typeof job.createdAt === 'number' &&
+    typeof job.updatedAt === 'number' &&
+    ['chat', 'schedule', 'event', 'remote'].includes(job.source ?? '') &&
+    ['queued', 'running', 'waiting', 'completed', 'cancelled', 'failed'].includes(job.status ?? '') &&
+    ['auto', 'chat', 'safe_code', 'plan', 'computer_use', 'deep_research', 'background'].includes(
+      job.mode ?? ''
+    ) &&
+    (job.attachments === undefined ||
+      (Array.isArray(job.attachments) && job.attachments.every((value) => typeof value === 'string'))) &&
+    (job.paused === undefined || typeof job.paused === 'boolean') &&
+    (job.queueVersion === undefined || typeof job.queueVersion === 'string') &&
+    (job.blockedBy === undefined || typeof job.blockedBy?.id === 'string')
+  );
+}
+
 export class DurableTasks {
   private jobs: StoredTask[];
   private timer?: ReturnType<typeof setInterval>;
   private wake?: ReturnType<typeof setImmediate>;
+  private readonly starting = new Set<string>();
+  // Only retry the disk commit of a finished worker. The worker itself may have
+  // already written a file or submitted a form.
+  private readonly pendingResults = new Map<string, () => void>();
+  private writeFailed = false;
   private active = new Map<ReturnType<typeof taskLane>, StoredTask>();
 
-  constructor(private file: string, private deps: {
-    available: (job: StoredTask) => boolean;
-    session: (id: string) => AgentSession | undefined;
-    execute: (job: StoredTask) => Promise<AgentSession>;
-    changed: (jobs: BackgroundTask[]) => void;
-    stop: (job: StoredTask) => void;
-  }) {
-    this.jobs = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
-    if (!Array.isArray(this.jobs)) throw new Error('任务队列文件格式无效。');
-    for (const job of this.jobs) if (job.status === 'running') this.recover(job);
-    this.save();
+  constructor(
+    private file: string,
+    private deps: {
+      available: (job: StoredTask) => boolean;
+      session: (id: string) => AgentSession | undefined;
+      execute: (job: StoredTask) => Promise<AgentSession>;
+      changed: (jobs: BackgroundTask[]) => void;
+      stop: (job: StoredTask) => void;
+    }
+  ) {
+    const stored: unknown = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
+    if (!Array.isArray(stored) || !stored.every(validJob)) throw new Error('任务队列文件格式无效。');
+    this.jobs = stored;
+    for (const job of this.jobs) {
+      if (job.status !== 'running') continue;
+      this.recover(job);
+      if (this.settled(job)) this.jobs = settleFollowers(this.jobs, job, this.checkpoint(job));
+    }
+    for (const job of this.jobs) {
+      if (localTurn(job) && job.status === 'queued') job.queueVersion ??= randomUUID();
+    }
+    this.save(this.jobs);
   }
 
   list(): BackgroundTask[] {
-    return this.jobs.map(({ id, sessionId, label, source, status, createdAt, updatedAt, detail, mode }) =>
-      ({ id, sessionId, label, source, status, createdAt, updatedAt, detail, lane: taskLane(mode) })).reverse();
+    return this.jobs
+      .map((job) => {
+        const { id, sessionId, label, source, status, createdAt, updatedAt, detail, mode } = job;
+        const queued = status === 'queued' && localTurn(job);
+        return {
+          id,
+          sessionId,
+          label,
+          source,
+          status,
+          createdAt,
+          updatedAt,
+          detail: this.pendingResults.has(id) ? '执行已结束，正在重试保存结果。' : detail,
+          lane: taskLane(mode),
+          ...(queued ? { queueVersion: job.queueVersion, queueHeld: Boolean(queueHold(job)) } : {})
+        };
+      })
+      .reverse();
+  }
+
+  getQueuedTurns(sessionId: unknown): QueueResult {
+    if (typeof sessionId !== 'string' || !sessionId) return { ok: false, error: '请选择会话。' };
+    return { ok: true, turns: pendingTurns(this.jobs, sessionId).map(queuedTurn) };
+  }
+
+  changeQueuedTurn(input: unknown): QueueResult {
+    if (!validQueueChange(input)) return { ok: false, error: '排队消息或操作无效。' };
+    let next: ReturnType<typeof updateQueuedTurn>;
+    try {
+      next = updateQueuedTurn(this.jobs, input, this.deps.session(input.sessionId));
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : '队列已变化，请重新核对。' };
+    }
+    try {
+      if ('refreshed' in next) {
+        this.save(next.refreshed);
+        return { ok: false, error: '检查点已变化，已刷新队列。请核对最新任务后再确认。' };
+      }
+      this.save(next);
+    } catch {
+      return { ok: false, error: '无法保存队列，本次操作未生效。请检查磁盘空间后重试。' };
+    }
+    this.requestDrain();
+    return this.getQueuedTurns(input.sessionId);
   }
 
   enqueue(input: TaskInput): StoredTask {
     const prior = input.key && this.jobs.find((job) => job.key === input.key);
     if (prior) return prior;
-    if (this.jobs.filter((job) => ['queued', 'running', 'waiting'].includes(job.status)).length >= 100) throw new Error('任务队列已满。');
+    if (this.jobs.filter((job) => ['queued', 'running', 'waiting'].includes(job.status)).length >= 100)
+      throw new Error('任务队列已满。');
     const at = Date.now();
-    const job: StoredTask = { ...input, id: randomUUID(), status: 'queued', createdAt: at, updatedAt: at };
-    this.jobs.push(job);
-    this.save();
+    const job: StoredTask = {
+      ...input,
+      id: randomUUID(),
+      status: 'queued',
+      createdAt: at,
+      updatedAt: at,
+      queueVersion: randomUUID()
+    };
+    this.save([...this.jobs, job]);
     this.requestDrain();
     return job;
   }
@@ -91,50 +214,143 @@ export class DurableTasks {
       if (this.timer) this.drain();
     });
   }
-  ownsSession(id: string) { return this.jobs.some((job) => job.sessionId === id && ['queued', 'running', 'waiting'].includes(job.status)); }
-  hasExternalOwner(id: string) {
-    return this.jobs.some((job) => job.sessionId === id && job.source !== 'chat' && ['queued', 'running', 'waiting'].includes(job.status));
+  ownsSession(id: string) {
+    return this.jobs.some(
+      (job) => job.sessionId === id && ['queued', 'running', 'waiting'].includes(job.status)
+    );
   }
-  knows(key: string) { return this.jobs.some((job) => job.key === key); }
+  hasExternalOwner(id: string) {
+    return this.jobs.some(
+      (job) =>
+        job.sessionId === id && job.source !== 'chat' && ['queued', 'running', 'waiting'].includes(job.status)
+    );
+  }
+  knows(key: string) {
+    return this.jobs.some((job) => job.key === key);
+  }
   forOwner(owner: RemoteTaskOwner) {
-    return this.jobs.filter((job) => job.owner?.provider === owner.provider && job.owner.recipient === owner.recipient &&
-      job.owner.operator === owner.operator && job.owner.profile === owner.profile).slice().reverse();
+    return this.jobs
+      .filter(
+        (job) =>
+          job.owner?.provider === owner.provider &&
+          job.owner.recipient === owner.recipient &&
+          job.owner.operator === owner.operator &&
+          job.owner.profile === owner.profile
+      )
+      .slice()
+      .reverse();
   }
 
   resume(sessionId: string, assistantId: string): boolean {
-    const job = this.jobs.find((item) => item.sessionId === sessionId && item.status === 'waiting' && item.resume === assistantId);
-    if (!job) return false;
     const session = this.deps.session(sessionId);
+    const job = this.jobs.find(
+      (item) =>
+        item.sessionId === sessionId &&
+        ((item.status === 'waiting' && item.resume === assistantId) ||
+          (localTurn(item) &&
+            item.status === 'cancelled' &&
+            this.result(session, item)?.runStatus === 'stopped' &&
+            this.result(session, item)?.id === assistantId))
+    );
+    if (!job) return false;
     if (session?.checkpoint?.assistantMessageId !== assistantId) throw new Error('任务检查点已变化。');
-    this.change(job, 'queued');
+    if (this.jobs.some((item) => item.sessionId === sessionId && item.status === 'running'))
+      throw new Error('请等待当前任务结束。');
+    this.change(job, 'queued', undefined, {
+      resume: assistantId,
+      retryAt: undefined,
+      paused: undefined,
+      blockedBy: undefined
+    });
     this.requestDrain();
     return true;
   }
 
   cancel(id: string) {
     const job = this.jobs.find((item) => item.id === id);
-    if (!job) return;
-    if (job === this.active.get(taskLane(job.mode))) this.deps.stop(job);
-    else if (job.status === 'queued' || job.status === 'waiting') this.change(job, 'cancelled');
+    if (!job || this.pendingResults.has(id)) return;
+    if (job.status === 'running' && job.id === this.active.get(taskLane(job.mode))?.id) {
+      if (this.starting.delete(id)) this.change(job, 'cancelled');
+      else this.deps.stop(job);
+    } else if (job.status === 'queued' || job.status === 'waiting') {
+      this.change(job, 'cancelled');
+      this.requestDrain();
+    }
   }
 
   revokeRule(ruleId: string) {
-    for (const job of this.jobs.filter((entry) => entry.source === 'event' && entry.key?.startsWith(`event:${ruleId}:`))) this.cancel(job.id);
+    for (const job of this.jobs.filter(
+      (entry) => entry.source === 'event' && entry.key?.startsWith(`event:${ruleId}:`)
+    ))
+      this.cancel(job.id);
   }
 
-  private change(job: StoredTask, status: StoredTask['status'], detail?: string) {
-    Object.assign(job, { status, detail, updatedAt: Date.now() });
-    this.save();
+  private checkpoint(job: StoredTask) {
+    const session = this.deps.session(job.sessionId);
+    const target = session?.checkpoint?.assistantMessageId;
+    return target && target === this.result(session, job)?.id ? target : undefined;
   }
 
-  private save() {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const temporary = this.file + '.tmp';
-    const descriptor = fs.openSync(temporary, 'w', 0o600);
-    try { fs.writeFileSync(descriptor, JSON.stringify(this.jobs)); fs.fsyncSync(descriptor); }
-    finally { fs.closeSync(descriptor); }
-    fs.renameSync(temporary, this.file);
-    this.deps.changed(this.list());
+  private change(
+    job: StoredTask,
+    status: StoredTask['status'],
+    detail?: string,
+    patch: Partial<StoredTask> = {}
+  ) {
+    const next = versioned(job, { ...patch, status, detail });
+    const settles =
+      status === 'failed' || (status !== 'queued' && (job.status === 'running' || job.resume || job.retries));
+    const checkpoint = settles ? this.checkpoint(job) : undefined;
+    const commit = () => {
+      // Rebuild from current rows on every attempt to preserve concurrent edits.
+      const jobs = this.jobs.map((entry) => (entry.id === job.id ? next : entry));
+      this.save(settles ? settleFollowers(jobs, next, checkpoint) : jobs);
+    };
+    if (job.status !== 'running') return commit();
+    this.pendingResults.set(job.id, commit);
+    this.flushResults();
+  }
+
+  private flushResults(): boolean {
+    for (const [id, commit] of this.pendingResults) {
+      this.pendingResults.delete(id);
+      try {
+        commit();
+      } catch (error) {
+        this.pendingResults.set(id, commit);
+        this.reportWriteFailure(error);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private reportWriteFailure(error: unknown) {
+    if (this.writeFailed) return;
+    this.writeFailed = true;
+    console.error('Task queue write failed, will retry before dispatch', error);
+    this.publish();
+  }
+
+  private save(jobs: StoredTask[]) {
+    // Side effects can only start after the new queue is on disk. A failed
+    // write leaves both the pending rows and every previously issued version intact.
+    writeJsonAtomicSync(this.file, jobs, { durable: true, backup: false, pretty: false });
+    this.jobs = jobs;
+    this.writeFailed = false;
+    this.publish();
+  }
+
+  private publish() {
+    try {
+      this.deps.changed(this.list());
+    } catch (error) {
+      console.error('Could not publish task queue update', error);
+    }
+  }
+
+  private settled(job: StoredTask) {
+    return job.status !== 'queued' && job.status !== 'running';
   }
 
   private recover(job: StoredTask) {
@@ -149,11 +365,17 @@ export class DurableTasks {
       job.status = 'completed';
       return;
     }
+    if (result?.runStatus === 'stopped' && !result.interruptedOnShutdown) {
+      job.status = 'cancelled';
+      return;
+    }
     const checkpoint = session?.checkpoint;
     if (result && checkpoint?.assistantMessageId === result.id) {
       job.resume = result.id;
-      job.status = checkpoint.actionAttempted || result.runStatus === 'awaiting_user' ? 'waiting' : 'queued';
-      job.detail = job.status === 'waiting' ? '应用中断。继续前会重新核对已发出的操作。' : '应用中断，待恢复。';
+      const interrupted = result.runStatus === 'running' || result.interruptedOnShutdown;
+      job.status = interrupted && !checkpoint.actionAttempted ? 'queued' : 'waiting';
+      job.detail =
+        job.status === 'waiting' ? '应用中断。继续前会重新核对已发出的操作。' : '应用中断，待恢复。';
     } else if (!result || result.runStatus === 'running') {
       job.status = 'queued';
     } else {
@@ -162,67 +384,164 @@ export class DurableTasks {
   }
 
   private result(session: AgentSession | undefined, job: StoredTask) {
-    return session?.messages.slice().reverse().find((entry) => entry.role === 'assistant' && entry.executionId === job.id);
+    return session?.messages
+      .slice()
+      .reverse()
+      .find((entry) => entry.role === 'assistant' && entry.executionId === job.id);
   }
 
   private sessionProblem(job: StoredTask, session: AgentSession | undefined): string | undefined {
     if (!session) return '任务的原会话已丢失。请从原始输入重新派单。';
-    if (job.workspaceDir !== undefined && job.workspaceDir !== session.workspaceDir) return '任务目录已变更。请核对目录后重新派单。';
+    if (job.workspaceDir !== undefined && job.workspaceDir !== session.workspaceDir)
+      return '任务目录已变更。请核对目录后重新派单。';
   }
 
   private drain() {
+    if (!this.flushResults()) return;
     for (const lane of lanes) {
       if (this.active.has(lane)) continue;
-      const job = this.jobs.find((entry, index) => entry.status === 'queued' && taskLane(entry.mode) === lane &&
-        (entry.retryAt ?? 0) <= Date.now() && ![...this.active.values()].some((active) => active.sessionId === entry.sessionId) &&
-        !this.jobs.slice(0, index).some((older) => older.sessionId === entry.sessionId && older.status === 'queued') &&
-        this.deps.available(entry));
-      if (job) this.launch(job, lane);
+      const job = this.jobs.find(
+        (entry, index) =>
+          entry.status === 'queued' &&
+          !queueHold(entry) &&
+          taskLane(entry.mode) === lane &&
+          (entry.retryAt ?? 0) <= Date.now() &&
+          ![...this.active.values()].some((active) => active.sessionId === entry.sessionId) &&
+          !this.jobs
+            .slice(0, index)
+            .some(
+              (older) =>
+                older.sessionId === entry.sessionId &&
+                older.status === 'queued' &&
+                !(
+                  queueHold(older) === 'predecessor' &&
+                  localTurn(entry) &&
+                  !entry.resume &&
+                  !holdsCheckpoint(entry)
+                )
+            ) &&
+          this.deps.available(entry)
+      );
+      if (!job) continue;
+      try {
+        this.launch(job, lane);
+      } catch (error) {
+        // The regular scheduler tick will retry. No side effect has started.
+        this.reportWriteFailure(error);
+        return;
+      }
     }
   }
 
-  private launch(job: StoredTask, lane: ReturnType<typeof taskLane>) {
-    const problem = this.sessionProblem(job, this.deps.session(job.sessionId));
+  private launch(job: StoredTask, lane: TaskLane) {
+    const session = this.deps.session(job.sessionId);
+    const problem = this.sessionProblem(job, session);
     if (problem) {
       this.change(job, 'failed', problem);
       return;
     }
-    if (job.source === 'chat' && job.mode !== 'chat' && !job.resume && !imagePreviewIntent(job)) {
-      for (const older of this.jobs) {
-        if (older.sessionId !== job.sessionId || older.source !== 'chat' || older.status !== 'waiting') continue;
-        older.status = 'cancelled';
-        older.updatedAt = Date.now();
-        older.detail = '用户在同会话中发起了新任务，保留原有执行记录。';
+    const checkpoint = session?.checkpoint?.assistantMessageId;
+    if (job.resume && job.resume !== checkpoint) {
+      this.change(job, 'failed', '原检查点已失效，已停止恢复。');
+      return;
+    }
+    if (job.imChoice && !job.resume) {
+      const latest = session?.messages.at(-1);
+      if (
+        !latest ||
+        latest.role !== 'assistant' ||
+        latest.runStatus === 'running' ||
+        job.key !== 'contact-choice:' + job.sessionId + ':' + latest.id ||
+        (checkpoint && checkpoint !== latest.id) ||
+        session?.tabHandoffOrigin ||
+        session?.checkpoint?.restricted ||
+        session?.checkpoint?.imDispatches?.some((entry) => !entry.verified) ||
+        session?.checkpoint?.weChatDispatch
+      ) {
+        this.change(job, 'failed', '原联系人选择已过期，请核对最新会话。');
+        return;
       }
     }
-    this.active.set(lane, job);
-    this.change(job, 'running');
-    void Promise.resolve().then(() => this.deps.execute(job)).then((session) => {
-      const reply = this.result(session, job);
-      if (reply?.runStatus === 'completed' || reply?.runStatus === 'answered') this.change(job, 'completed');
-      else if (reply?.runStatus === 'stopped') this.change(job, 'cancelled');
-      else if (reply?.runStatus === 'failed' && reply.retryable && !session.checkpoint?.actionAttempted && (job.retries ?? 0) < 2) {
-        job.retries = (job.retries ?? 0) + 1;
-        job.retryAt = Date.now() + 8000 * job.retries;
-        job.resume = session.checkpoint?.assistantMessageId;
-        this.change(job, 'queued', '连接中断。只读任务将自动重试。');
+    const replacing = holdsCheckpoint(job) && checkpoint;
+    const prior =
+      replacing &&
+      this.jobs.find(
+        (older) =>
+          older.sessionId === job.sessionId &&
+          older.id !== job.id &&
+          localTurn(older) &&
+          (older.resume === checkpoint || this.result(session, older)?.id === checkpoint)
+      );
+    if (replacing && !job.imChoice && checkpoint !== job.confirmedCheckpoint) {
+      this.change(job, 'queued', undefined, { blockedBy: { id: prior ? prior.id : checkpoint, checkpoint } });
+      return;
+    }
+
+    const active = versioned(job, { status: 'running', detail: undefined });
+    const jobs = this.jobs.map((older) => {
+      if (older.id === job.id) return active;
+      if (!replacing || older.sessionId !== job.sessionId) return older;
+      if (older === prior && older.status === 'waiting') {
+        return versioned(older, { status: 'cancelled', detail: '用户确认改做新任务，保留原有执行记录。' });
       }
-      else if (reply && session.checkpoint?.assistantMessageId === reply.id) {
-        job.resume = reply.id;
-        this.change(job, 'waiting', session.checkpoint.reason);
-      } else if (reply?.runStatus === 'needs_verification') {
-        this.change(job, 'failed', '交付已保留，有待确认项。');
-      } else this.change(job, 'failed', '没有可继续的检查点。');
-    }).catch(() => {
-      const session = this.deps.session(job.sessionId);
-      const reply = this.result(session, job);
-      if (reply && session?.checkpoint?.assistantMessageId === reply.id) {
-        job.resume = reply.id;
-        this.change(job, 'waiting', '运行中断，请核对检查点。');
-      } else this.change(job, 'failed', '任务执行中断。');
-    }).finally(() => {
-      this.active.delete(lane);
-      this.requestDrain();
+      if (older.status === 'queued' && older.blockedBy?.checkpoint === checkpoint) {
+        return versioned(older, { blockedBy: { id: older.blockedBy.id } });
+      }
+      return older;
     });
+    this.active.set(lane, active);
+    this.starting.add(active.id);
+    try {
+      this.save(jobs);
+    } catch (error) {
+      this.active.delete(lane);
+      this.starting.delete(active.id);
+      throw error;
+    }
+    void this.execute(active)
+      .catch((error) => {
+        console.error('Unexpected error processing task result', error);
+        this.change(active, 'failed', '任务结果异常，请核对执行记录。');
+      })
+      .finally(() => {
+        this.active.delete(lane);
+        this.requestDrain();
+      });
+  }
+
+  private async execute(job: StoredTask) {
+    await Promise.resolve();
+    if (!this.starting.delete(job.id)) return;
+    let session: AgentSession;
+    try {
+      session = await this.deps.execute(job);
+    } catch {
+      const resume = this.checkpoint(job);
+      if (resume) this.change(job, 'waiting', '运行中断，请核对检查点。', { resume });
+      else this.change(job, 'failed', '任务执行中断。');
+      return;
+    }
+    const reply = this.result(session, job);
+    const ownCheckpoint =
+      reply && session.checkpoint?.assistantMessageId === reply.id ? session.checkpoint : undefined;
+    if (reply?.runStatus === 'completed' || reply?.runStatus === 'answered') this.change(job, 'completed');
+    else if (reply?.runStatus === 'stopped') this.change(job, 'cancelled');
+    else if (
+      reply?.runStatus === 'failed' &&
+      reply.retryable &&
+      !ownCheckpoint?.actionAttempted &&
+      (job.retries ?? 0) < 2
+    ) {
+      const retries = (job.retries ?? 0) + 1;
+      this.change(job, 'queued', '连接中断。只读任务将自动重试。', {
+        retries,
+        retryAt: Date.now() + 8000 * retries,
+        resume: ownCheckpoint?.assistantMessageId
+      });
+    } else if (ownCheckpoint) {
+      this.change(job, 'waiting', ownCheckpoint.reason, { resume: ownCheckpoint.assistantMessageId });
+    } else if (reply?.runStatus === 'needs_verification') {
+      this.change(job, 'failed', '交付已保留，有待确认项。');
+    } else this.change(job, 'failed', '没有可继续的检查点。');
   }
 }

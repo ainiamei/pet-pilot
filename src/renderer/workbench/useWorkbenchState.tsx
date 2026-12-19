@@ -28,6 +28,7 @@ import { commandChoices, type ComposerChoice } from './components/ComposerComman
 import { type ResearchSelection } from './components/ResearchOptionsPanel';
 
 import { type PreviewArtifact } from './components/RichMarkdownView';
+import type { QueueEdit } from './components/TurnQueue';
 
 
 
@@ -189,6 +190,7 @@ interface ComposerDraft {
   skillId?: string;
   error: string;
   steeringPending?: boolean;
+  queueEdit?: QueueEdit;
 }
 
 const emptyDraft: ComposerDraft = { prompt: '', attachments: [], images: [], mode: 'auto', error: '' };
@@ -917,13 +919,15 @@ export function useWorkbenchState() {
 
   const builtinChars = window.PetCatalog ? Object.values(window.PetCatalog.BUILTIN_CHARACTERS) : [];
   const sessionTasks = backgroundTasks.filter((task) => task.sessionId === currentSessionId);
-  const queuedTurns = sessionTasks.filter((task) => task.status === 'queued');
-  const scheduledTurn = sessionTasks.find((task) => task.status === 'running') ?? queuedTurns.at(-1);
+  const queuedTurns = sessionTasks.filter((task) => task.source === 'chat' && task.status === 'queued');
+  const scheduledTurn = sessionTasks.find((task) => task.status === 'running');
   const runningElsewhere = isBusy && presence.sessionId && presence.sessionId !== currentSessionId;
   const lastMessage = currentSession?.messages.at(-1);
   const latestTurn = lastMessage?.role === 'assistant' ? lastMessage : undefined;
+  const latestTask = sessionTasks.find((task) => task.id === latestTurn?.executionId);
+  const latestRunning = latestTurn?.runStatus === 'running' && (!latestTask || latestTask.status === 'running');
   // Steering is text-only. Never strip files or reinterpret a slash command as a note.
-  const steeringTarget = desktopAvailable && currentSessionId && latestTurn?.runStatus === 'running' &&
+  const steeringTarget = desktopAvailable && currentSessionId && latestRunning &&
     latestTurn.acceptsSteering === true && !attachments.length && !pastedImages.length && !selectedSkill &&
     !researchPlan && !promptInput.trimStart().startsWith('/') ? latestTurn.id : undefined;
   const steerCurrentTurn = async () => {
@@ -950,13 +954,13 @@ export function useWorkbenchState() {
   const pendingEntry = submittedTurns[draftId];
   const pendingTurn = pendingEntry && (!pendingEntry.executionId || (
     !currentSession?.messages.some((message) => message.executionId === pendingEntry.executionId) &&
-    !backgroundTasks.some((task) => task.id === pendingEntry.executionId &&
-      ['cancelled', 'completed', 'failed', 'waiting'].includes(task.status))
+    !sessionTasks.some((task) => task.id === pendingEntry.executionId && task.status !== 'running')
   )) ? pendingEntry : undefined;
-  const turnRunning = latestTurn?.runStatus === 'running' || Boolean(scheduledTurn || pendingTurn);
+  const turnRunning = latestRunning || Boolean(scheduledTurn || pendingTurn);
   const activePlan = presence.sessionId === currentSessionId ? presence.plan || currentSession?.plan || [] : currentSession?.plan || [];
-  const stopExecutionId = scheduledTurn?.id || pendingTurn?.executionId || (latestTurn?.runStatus === 'running' ? latestTurn.executionId : undefined);
-  const directTurn = isBusy && presence.sessionId === currentSessionId && latestTurn?.runStatus === 'running' ? latestTurn.id : undefined;
+  // A queued prompt can only be withdrawn through its versioned queue action.
+  const stopExecutionId = scheduledTurn?.id || (latestRunning ? latestTurn.executionId : undefined);
+  const directTurn = isBusy && presence.sessionId === currentSessionId && latestRunning ? latestTurn.id : undefined;
   const stopTurnId = stopExecutionId || directTurn;
   const stopTurn = stopTurnId ? async () => {
     try {
@@ -1006,7 +1010,8 @@ export function useWorkbenchState() {
     newMcpDraft, newSkillDraft, parallelBoard, parallelGoalSeed, pastedImages, pastingImages, pendingTurn,
     permissions, petCreation, pluginState, presence, promptInput, realtimeState, realtimeVadRef, replaySkill,
     replayingSkill, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner,
-    queuedTurnCount: queuedTurns.length, scheduledTurn, selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
+    queuedTurnCount: queuedTurns.length, queuedTurns, queueEdit: draft.queueEdit,
+    scheduledTurn, selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
     setCommandIndex, setCommandsDismissed, setConnectionError, setCurrentSessionId, setDemoHint,
     setDemoNoteInput, setDemoState, setDetectedModels, setDiyDraft,
     setInspectorTab, setIsSyncingMcp, setKbHits, setKbQuery, setKbStatus, setLocalPluginDraft,

@@ -815,7 +815,15 @@ async function testSameSessionFollowUp() {
   running.get(preview.id)('completed');
   await until(() => state(preview) === 'completed', 'image preview never finished');
   queue.drain();
-  await until(() => running.has(next.id), 'new execution was blocked by old checkpoint');
+  assert.equal(state(first), 'waiting');
+  assert.equal(state(next), 'queued');
+  assert.equal(running.has(next.id), false);
+  const [held] = queue.getQueuedTurns(session.id).turns;
+  assert.equal(held.hold, 'predecessor');
+  assert.equal(held.replacesCheckpoint, true);
+  assert.ok(queue.changeQueuedTurn({ sessionId: session.id, id: held.id, version: held.version, action: 'release' }).ok);
+  queue.drain();
+  await until(() => running.has(next.id), 'explicitly confirmed replacement did not start');
   assert.equal(state(first), 'cancelled');
   assert.equal(queue.resume(session.id, first.id), false);
   running.get(next.id)('completed');

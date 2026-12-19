@@ -12,6 +12,7 @@ import { ToolbarButton, describeToolCall } from '../useWorkbenchState';
 import { WindowedMessage } from './WindowedMessage';
 import { HunkApprovalModal } from './HunkApprovalModal';
 import { ProjectChecks } from './ProjectChecks';
+import { TurnQueue } from './TurnQueue';
 
 function extractPatchBlockFromMessage(msg: ChatMessage): string | null {
   const fromTool = msg.toolCalls?.find((tc) => tc.name === 'apply_patch' && typeof tc.args?.patch === 'string');
@@ -403,7 +404,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const hasFiles = Boolean(attachments.length || pastedImages.length);
   const submitDisabled = !desktopAvailable || submitPending || steeringPending || pastingImages || compacting ||
     Boolean(replayingSkill) || (!promptInput.trim() && !hasFiles) || Boolean(stopTurnId && stopping === stopTurnId);
-  const queueNext = turnRunning && !promptInput.trimStart().startsWith('/') && !researchPlan;
+  const queueNext = (turnRunning || queuedTurnCount > 0) && !promptInput.trimStart().startsWith('/') && !researchPlan;
   const submitComposer = () => {
     if (submitDisabled) return;
     if (steerCurrentTurn) void steerCurrentTurn();
@@ -646,7 +647,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             <div>{currentSession.rollingSummary}</div>
           </details>
         )}
-        {!currentSession?.messages.length && !pendingTurn && !scheduledTurn && (
+        {!currentSession?.messages.length && !pendingTurn && !scheduledTurn && !queuedTurnCount && (
           <div className="empty-hero">
             <h2>今天想处理什么？</h2>
             <div className="starter-grid">
@@ -896,10 +897,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             )}
           </WindowedMessage>
         ))}
-        {pendingTurn && <div className="msg-block"><ChatPrompt notify={flashBanner} content={pendingTurn.prompt} attachments={pendingTurn.attachments} /></div>}
-        {(pendingTurn || queuedTurnCount > 0 || (scheduledTurn && latestTurn?.runStatus !== 'running')) && <div className="msg-block">
-          <ResponseStatus text={!pendingTurn?.executionId && pendingTurn ? '正在提交…' :
-            queuedTurnCount ? `还有 ${queuedTurnCount} 条消息排队，当前轮结束后继续。` : '正在准备回复…'} />
+        {pendingTurn && !(submitPending && queuedTurnCount > 0) && <div className="msg-block"><ChatPrompt notify={flashBanner} content={pendingTurn.prompt} attachments={pendingTurn.attachments} /></div>}
+        {(pendingTurn || (scheduledTurn && latestTurn?.runStatus !== 'running')) && <div className="msg-block">
+          <ResponseStatus text={submitPending ? '正在提交…' : '正在准备回复…'} />
         </div>}
         {approval && <div className="inline-approval" aria-label="操作审批">
           <div>
@@ -941,6 +941,8 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
       </button>}
       </div>
       <div className="composer-wrap chat-composer">
+        {desktopAvailable && currentSessionId && <TurnQueue key={currentSessionId} sessionId={currentSessionId}
+          summaries={model.queuedTurns} edit={model.queueEdit} onEdit={(queueEdit) => updateDraft({ queueEdit })} />}
         <div className="composer-box">
           {(attachments.length > 0 || pastedImages.length > 0) && (
             <div className="attach-pills composer-attachments">
@@ -1204,7 +1206,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 className="btn btn-primary"
                 disabled={submitDisabled}
                 aria-keyshortcuts={commandOptions.length ? undefined : 'Enter'}
-                title={steerCurrentTurn ? '补充当前任务，下一步处理' : queueNext ? '当前任务结束后再处理这条消息' : undefined}
+                title={steerCurrentTurn ? '补充当前任务，下一步处理' : queueNext ? '按排队顺序处理这条消息' : undefined}
                 onClick={() => {
                   composerInput.current?.focus({ preventScroll: true });
                   submitComposer();

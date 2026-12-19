@@ -256,6 +256,7 @@ export interface ChatMessage {
   latency?: { queueMs: number; firstModelMs?: number; firstReadMs?: number; firstActionMs?: number };
   failed?: boolean;
   retryable?: boolean;
+  interruptedOnShutdown?: boolean;
   runStatus?: 'running' | 'answered' | 'awaiting_user' | 'completed' | 'needs_verification' | 'partially_completed' | 'failed' | 'stopped';
   taskOriginId?: string;
   executionId?: string;
@@ -412,6 +413,8 @@ export interface TakeoverGate {
 }
 
 export interface BackgroundTask {
+  queueVersion?: string;
+  queueHeld?: boolean;
   id: string;
   sessionId: string;
   label: string;

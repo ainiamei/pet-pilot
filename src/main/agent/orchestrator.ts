@@ -827,7 +827,7 @@ export class AgentOrchestrator {
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !mentionExpansion.contextBlock && !params.attachments?.length && isOrdinaryChat(params.prompt);
-    const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest && !mentionExpansion.contextBlock &&
+    const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || mode === 'auto' && ordinaryQuestion && !params.skillId && !params.sourceContext &&
         !session.checkpoint && !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     if (!resume && !chatOnly && !imagePreview) {

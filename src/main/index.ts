@@ -48,8 +48,7 @@ import { routeSteering } from './agent/liveSteering';
 import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type TaskInput } from './agent/durableTasks';
 import { recordRegression } from './agent/regressionFeedback';
 import { queueHarnessReplay } from './agent/harnessLearning';
-import { isOrdinaryChat } from './agent/quickChat';
-import { directImageDescription, imagePreviewIntent, imageRevisionIntent, selectGeneratedImage } from './agent/imageRequests';
+import { chatMode } from './agent/queuedTurns';
 import { readGeneratedImage } from './agent/localImageTurn';
 import { HarnessMemory } from './agent/harnessMemory';
 import { HarnessReplayGate } from './agent/harnessReplay';
@@ -1220,21 +1219,8 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
   if (input.key && durableTasks.knows(input.key)) return;
   const isolated = isolatedTask(input.mode);
   const sessionContext = input.sessionId ? store.getSession(input.sessionId) : undefined;
-  if (input.source === 'chat' && input.mode === 'auto' && sessionContext?.tabHandoffOrigin) {
-    input = { ...input, mode: 'computer_use' };
-  }
-  const directImage = !sourceFile && directImageDescription(input) !== undefined;
-  const previewImage = !sourceFile && imagePreviewIntent(input);
-  const reviseImage = !sourceFile && sessionContext && imageRevisionIntent(input) &&
-    Boolean(selectGeneratedImage(sessionContext.messages, { open: false }));
-  const command = directImage || Boolean(previewImage) || reviseImage || /^\/search(?:\s|$)/i.test(input.prompt);
-  if (input.source === 'chat') {
-    if (input.mode === 'chat' && (command || input.skillId)) input = { ...input, mode: 'auto' };
-    else if (!command && input.mode === 'auto' && !input.skillId && !sourceFile && !input.attachments?.length &&
-        !input.sourceContext && !sessionContext?.goal &&
-        !sessionContext?.plan?.some((step) => step.status !== 'done') && isOrdinaryChat(input.prompt)) {
-      input = { ...input, mode: 'chat' };
-    }
+  if (input.source === 'chat' && !sourceFile) {
+    input = { ...input, requestedMode: input.mode, mode: chatMode(input, sessionContext) };
   }
   if (input.mode === 'deep_research' && (input.attachments?.length || sourceFile)) throw new Error('深度研究使用公开网页来源。');
   const existing = !isolated && input.sessionId && store.getSession(input.sessionId);
@@ -1759,6 +1745,13 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
   });
 
   ipcMain.handle('pilot:background-tasks', () => durableTasks.list());
+  // Queue bodies belong to the local workbench. Other windows receive only list metadata.
+  const fromWorkbench = (event: Electron.IpcMainInvokeEvent) =>
+    event.sender === workbenchWindow?.webContents && event.senderFrame === event.sender.mainFrame;
+  ipcMain.handle('pilot:get-queued-turns', (event, sessionId: unknown) =>
+    fromWorkbench(event) ? durableTasks.getQueuedTurns(sessionId) : { ok: false, error: '请在工作台查看排队消息。' });
+  ipcMain.handle('pilot:change-queued-turn', (event, input: unknown) =>
+    fromWorkbench(event) ? durableTasks.changeQueuedTurn(input) : { ok: false, error: '请在工作台调整排队消息。' });
   ipcMain.handle('pilot:cancel-background-task', (_e, id: string) => durableTasks.cancel(id));
   ipcMain.handle('pilot:personal-event-status', () => ({ mail: pluginManager.personalMailSources(), errors: personalEvents.statuses() }));
   ipcMain.handle('pilot:pick-event-folder', async () => {

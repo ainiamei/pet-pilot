@@ -1,0 +1,402 @@
+// Runs in the isolated Electron fixture from spotlight-dispatch. Keep the real
+// task queue, preload and workbench. Only the model and file-paste receipt are synthetic.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { ipcMain } = require('electron');
+const { buildSync } = require('esbuild');
+
+function taskFixture(wc, root, scratch) {
+  const output = path.join(scratch, 'durable-tasks.cjs');
+  buildSync({
+    entryPoints: [path.join(root, 'src/main/agent/durableTasks.ts')],
+    bundle: true,
+    platform: 'node',
+    outfile: output
+  });
+  const { DurableTasks } = require(output);
+  const sessions = ['A', 'B'].map((id) => ({
+    id,
+    title: '队列 ' + id,
+    workspaceDir: scratch,
+    messages: []
+  }));
+  const byId = (id) => sessions.find((session) => session.id === id);
+  const runs = [];
+  const stopped = [];
+  const changes = [];
+  const resumes = [];
+  const attachment = path.join(scratch, 'private', '附图-月度对账.png');
+  const tasks = new DurableTasks(path.join(scratch, 'task-fixture.json'), {
+    available: (job) => job.sessionId === 'A',
+    session: byId,
+    changed: (jobs) => wc.send('pilot:background-updated', jobs),
+    stop: (job) => stopped.push(job.id),
+    execute: async (job) => {
+      const session = byId(job.sessionId);
+      const userMessageId = 'question-' + job.id;
+      const assistantMessageId = 'reply-' + job.id;
+      const answer = {
+        id: assistantMessageId,
+        executionId: job.id,
+        role: 'assistant',
+        runStatus: 'running',
+        acceptsSteering: true,
+        createdAt: Date.now(),
+        content: ''
+      };
+      if (job.resume) {
+        session.messages.splice(-1, 1, answer);
+      } else {
+        session.messages.push({ id: userMessageId, role: 'user', content: job.prompt }, answer);
+      }
+      delete session.checkpoint;
+      wc.send('pilot:session-updated', session);
+      const completion = Promise.withResolvers();
+      runs.push({
+        id: job.id,
+        prompt: job.prompt,
+        attachments: job.attachments,
+        resume: job.resume,
+        finish: completion.resolve
+      });
+      const status = await completion.promise;
+      const failed = status === 'failed';
+      Object.assign(answer, {
+        runStatus: status,
+        failed,
+        acceptsSteering: false,
+        content: failed ? '执行中断' : '执行成功'
+      });
+      if (failed) {
+        session.checkpoint = { userMessageId, assistantMessageId, actionAttempted: true, reason: '等待核对' };
+      }
+      wc.send('pilot:session-updated', session);
+      return session;
+    }
+  });
+  const enqueue = (prompt, sessionId = 'A', mode = 'auto', attachments = []) =>
+    tasks.enqueue({
+      prompt,
+      sessionId,
+      workspaceDir: scratch,
+      label: prompt.slice(0, 60),
+      mode,
+      source: 'chat',
+      attachments
+    });
+  const active = enqueue('执行原任务');
+  const other = enqueue('乙会话私有要求', 'B');
+  let nextReceipt;
+  const delayChange = () => {
+    const receipt = Promise.withResolvers();
+    nextReceipt = receipt;
+    return receipt;
+  };
+  const handlers = {
+    'pilot:get-init-state': () => ({ sessions, permissions: { platform: 'win32' } }),
+    'pilot:claude-commands-list': () => [],
+    'pilot:background-tasks': () => tasks.list(),
+    'pilot:turn-checkpoint-record': () => true,
+    'pilot:cancel-background-task': (_, id) => tasks.cancel(id),
+    'pilot:get-queued-turns': (_, id) => tasks.getQueuedTurns(id),
+    'pilot:change-queued-turn': (_, input) => {
+      const receipt = nextReceipt;
+      nextReceipt = undefined;
+      const result = tasks.changeQueuedTurn(input);
+      changes.push({ input, result });
+      return receipt ? receipt.promise.then(() => result) : result;
+    },
+    'pilot:resume-task': (_, input) => {
+      resumes.push(input);
+      return { ok: tasks.resume(input.sessionId, input.assistantMessageId) };
+    },
+    'pilot:save-pasted-image': () => ({
+      ok: true,
+      image: {
+        path: attachment,
+        label: '截图',
+        preview: 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs='
+      }
+    }),
+    'pilot:send-prompt': (_, input) => {
+      const job = enqueue(input.prompt, input.sessionId, input.mode, input.attachments);
+      return { ok: true, sessionId: job.sessionId, executionId: job.id };
+    }
+  };
+  for (const [channel, handler] of Object.entries(handlers)) ipcMain.handle(channel, handler);
+  tasks.start();
+  const close = () => {
+    tasks.close();
+    for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel);
+  };
+  return { tasks, active, other, runs, stopped, changes, resumes, attachment, delayChange, close };
+}
+
+const queue = '.turn-queue[aria-label="排队消息"]';
+const composer = '.composer-textarea';
+const editor = queue + ' textarea[aria-label="编辑排队消息"]';
+const row = (id) => queue + ' li[data-turn-id="' + id + '"]';
+const control = (id, action) => row(id) + ' button[data-action="' + action + '"]';
+const select = (selector) => 'document.querySelector(' + JSON.stringify(selector) + ')';
+
+module.exports = async function checkChatQueue(win, root, scratch, copied) {
+  const wc = win.webContents;
+  const js = (source) => wc.executeJavaScript(source);
+  const until = async (predicate, label) => {
+    for (let i = 0; i < 175; i++) {
+      if (await predicate()) return;
+      await delay(12);
+    }
+    assert.fail(label + '\n' + (await js('document.body.innerText.slice(-1100)')));
+  };
+  const exists = (selector) => until(() => js('!!' + select(selector)), 'Expected ' + selector);
+  const ids = () =>
+    js("Array.from(document.querySelectorAll('.turn-queue li[data-turn-id]'), el=>el.dataset.turnId)");
+  const expectIds = (...expected) =>
+    until(async () => (await ids()).join() === expected.join(), 'Dispatch order: ' + expected.join());
+  const key = async (name = 'Enter', modifiers = 0) => {
+    for (const type of ['keyDown', 'keyUp']) {
+      await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+        type,
+        key: name,
+        code: name,
+        modifiers,
+        text: type === 'keyDown' && name === 'Enter' && !modifiers ? '\r' : '',
+        windowsVirtualKeyCode: name === 'Escape' ? 27 : 13
+      });
+    }
+  };
+  const activate = async (selector) => {
+    const node = select(selector);
+    await until(() => js('!!' + node + ' && !' + node + '.disabled'), 'Enabled control ' + selector);
+    await js(node + '.focus()');
+    assert.equal(await js('document.activeElement === ' + node), true, selector);
+    await key();
+  };
+  const act = (id, action) => activate(control(id, action));
+  const type = async (selector, text) => {
+    await exists(selector);
+    const node = select(selector);
+    await js(node + '.focus();' + node + '.select()');
+    await wc.debugger.sendCommand('Input.insertText', { text });
+    await until(() => js(node + '?.value === ' + JSON.stringify(text)), 'Typing into ' + selector);
+  };
+  const switchTo = async (id) => {
+    wc.send('pet:command', { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: id });
+    await until(
+      () => js("document.querySelector('.topbar-title span')?.textContent === '队列 " + id + "'"),
+      'Select session ' + id
+    );
+  };
+  win.setSize(390, 710);
+  await win.loadFile(path.join(scratch, 'chat.html'));
+  const fixture = taskFixture(wc, root, scratch);
+  const { tasks, active, other, runs, stopped, changes, resumes, attachment } = fixture;
+  const pending = () => {
+    const result = tasks.getQueuedTurns('A');
+    assert.equal(result.ok, true, result.error);
+    return result.turns;
+  };
+  const submit = async (text, withImage = false) => {
+    const before = pending().length;
+    await type(composer, text);
+    if (withImage) {
+      await js(`(() => {
+        const data=new DataTransfer();
+        data.items.add(new File(['a'],'attachment.png',{type:'image/png'}));
+        ${select(composer)}.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
+      })()`);
+      await exists('.attachment-preview');
+      await activate('.composer-actions .btn-primary');
+    } else {
+      await activate('.queue-turn-button');
+    }
+    await until(() => pending().length === before + 1, 'New queued message');
+    await until(() => js(select(composer) + ".value === ''"), 'Cleared composer');
+    const queued = pending().at(-1);
+    assert.equal(queued.prompt, text);
+    await exists(row(queued.id));
+    return queued.id;
+  };
+
+  wc.debugger.attach();
+  try {
+    await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+    await until(() => runs.length === 1, 'First running task');
+    await js('window.showLiveConversation()');
+    await exists('.stop-turn-button');
+    const original = '检查截图 <img src=x> ' + 'a'.repeat(185);
+    const first = await submit(original, true);
+    const last = await submit('核对最终交付');
+    const remove = await submit('待撤回');
+    const second = await submit('生成附表');
+    await expectIds(first, last, remove, second);
+    assert.equal(await js(select(row(first) + ' .queued-prompt') + '.textContent'), original);
+    assert.equal(await js(select(row(first) + ' .queued-mode') + '.innerText.trim()'), '自动');
+    assert.match(await js(select(row(first) + ' .queued-attachments') + '.innerText'), /附图-月度对账.png/);
+    assert.doesNotMatch(await js(select(queue) + '.textContent'), /乙会话私有要求|private/);
+    assert.equal(await js("document.querySelectorAll('.turn-queue img').length"), 0);
+    assert.ok(await js('innerWidth <= 420'));
+    const overflow =
+      await js(`[...document.querySelectorAll('.turn-queue, .turn-queue li, .composer-actions, .composer-box')]
+      .filter(el => {
+        const rect=el.getBoundingClientRect();
+        return rect.left < -1 || rect.right > innerWidth + 1 || el.scrollWidth > el.clientWidth + 1;
+      }).map(el => [el.className, el.scrollWidth, el.clientWidth, innerWidth])`);
+    assert.deepEqual(overflow, [], 'Queue and composer fit a narrow window');
+    assert.equal(await js(select(control(first, 'up')) + '.disabled'), true);
+    assert.equal(await js(select(control(second, 'down')) + '.disabled'), true);
+    await activate('.queue-summary');
+    await until(() => js("document.querySelector('#turn-queue-list').hidden"), 'Collapse queue');
+    assert.equal(await js('getComputedStyle(document.activeElement).outlineStyle !== "none"'), true);
+    await activate('.queue-summary');
+    await until(() => js("!document.querySelector('#turn-queue-list').hidden"), 'Expand queue');
+    await type(composer, '/');
+    await exists('#composer-command-0');
+    assert.ok(
+      await js(`(() => {
+        const first = document.getElementById('composer-command-0');
+        const bounds = first.getBoundingClientRect();
+        return first.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+      })()`),
+      'The first slash command remains clickable above a scrollable queue'
+    );
+    await key('Escape');
+    await until(() => js("!document.getElementById('composer-commands')"), 'Dismiss slash commands');
+    const copies = copied.length;
+    await act(first, 'copy');
+    await until(() => copied.length > copies, 'Copy queued text');
+    assert.deepEqual(copied.slice(copies), [original]);
+    assert.equal(runs.length, 1);
+    console.log(
+      'PASS 10. Real queued prompts render in FIFO order, including attachments, keyboard copy and narrow layout'
+    );
+
+    const delayed = fixture.delayChange();
+    const previous = pending().at(-1);
+    await act(second, 'up');
+    await until(() => changes.length === 1, 'Reorder request');
+    assert.equal(changes[0].input.otherId, remove);
+    await switchTo('B');
+    await expectIds(other.id);
+    delayed.resolve();
+    await js('new Promise(resolve => setTimeout(resolve, 0))');
+    assert.deepEqual(await ids(), [other.id]);
+    assert.doesNotMatch(await js(select(queue) + '.textContent'), /生成附表|检查截图/);
+    await switchTo('A');
+    await expectIds(first, last, second, remove);
+    const oldCancel = { sessionId: 'A', id: second, version: previous.version, action: 'cancel' };
+    for (const input of [oldCancel, { ...oldCancel, sessionId: 'B', version: pending()[2].version }]) {
+      const result = await js('window.pilotAPI.changeQueuedTurn(' + JSON.stringify(input) + ')');
+      assert.equal(result.ok, false, 'Reject stale or cross-session changes');
+    }
+    await act(remove, 'cancel');
+    await expectIds(first, last, second);
+    await act(last, 'down');
+    await expectIds(first, second, last);
+    assert.equal(tasks.list().find((item) => item.id === remove).status, 'cancelled');
+    assert.equal(tasks.list().find((item) => item.id === active.id).status, 'running');
+    assert.deepEqual(stopped, []);
+    assert.equal(runs.length, 1);
+    console.log('PASS 11. Reordering and withdrawal stay session-bound and never cancel the active job');
+
+    await act(last, 'edit');
+    await type(editor, '不会保存');
+    await key('Escape');
+    await until(() => js('!' + select(editor)), 'Escape cancels the edit');
+    assert.equal(pending().at(-1).hold, 'manual');
+    assert.equal(pending().at(-1).prompt, '核对最终交付');
+    await act(last, 'edit');
+    await type(editor, '/new');
+    await act(last, 'save');
+    await exists('.queue-feedback[role="alert"]');
+    assert.equal(await js(select(editor) + '.value'), '/new');
+    assert.equal(pending().at(-1).prompt, '核对最终交付');
+    await type(editor, '核对最终交付与签名');
+    await switchTo('B');
+    await expectIds(other.id);
+    assert.equal(await js('!!' + select(editor)), false);
+    await switchTo('A');
+    await expectIds(first, second, last);
+    await exists(editor);
+    assert.equal(await js(select(editor) + '.value'), '核对最终交付与签名');
+    await act(last, 'save');
+    await until(() => pending().at(-1)?.prompt === '核对最终交付与签名', 'Save while paused');
+    assert.equal(pending().at(-1).hold, 'manual');
+    await type(composer, '独立草稿');
+    await act(first, 'edit');
+    await exists(editor);
+    assert.equal(pending()[0].hold, 'manual');
+    assert.equal(await js(select(editor) + '.value'), original);
+    runs[0].finish('completed');
+    await until(
+      () => tasks.list().some((t) => t.id === active.id && t.status === 'completed'),
+      'Older task finishes while editing'
+    );
+    await type(editor, '先校对截图');
+    await key();
+    await wc.debugger.sendCommand('Input.insertText', { text: '保留原件' });
+    const revised = '先校对截图\n保留原件';
+    assert.equal(await js(select(editor) + '.value'), revised);
+    assert.equal(runs.length, 1);
+    await key('Enter', 2);
+    await until(() => runs.length === 2, 'Save and resume edited task');
+    assert.equal(runs[1].id, first);
+    assert.equal(runs[1].prompt, revised);
+    assert.deepEqual(runs[1].attachments, [attachment]);
+    assert.equal(await js(select(composer) + '.value'), '独立草稿');
+    await expectIds(second, last);
+    console.log(
+      'PASS 12. Editing pauses dispatch, keeps attachments and drafts, and resumes only previously active messages'
+    );
+
+    runs[1].finish('failed');
+    await until(() => pending()[0]?.hold === 'predecessor', 'Remaining queue held on failure');
+    await exists('.turn-recovery button');
+    assert.equal(await js("!!document.querySelector('.stop-turn-button')"), false);
+    await act(second, 'release');
+    await exists(control(second, 'discard-release'));
+    assert.equal(runs.length, 2);
+    await act(second, 'discard-release');
+    assert.equal(pending()[0].hold, 'predecessor');
+    await activate('.turn-recovery button');
+    await until(() => runs.length === 3, 'Resume original checkpoint');
+    assert.deepEqual(resumes, [{ sessionId: 'A', assistantMessageId: 'reply-' + first }]);
+    assert.equal(runs[2].resume, 'reply-' + first);
+    runs[2].finish('completed');
+    await until(() => runs.length === 4, 'Resume dependent task after checkpoint success');
+    assert.equal(runs[3].id, second);
+    assert.equal(pending()[0].hold, 'manual');
+    console.log(
+      'PASS 13. A failed turn retains its resume entry and manual holds survive checkpoint recovery'
+    );
+
+    runs[3].finish('failed');
+    await until(() => pending()[0]?.replacesCheckpoint === true, 'New checkpoint waiting for confirmation');
+    await exists(row(last) + ' .queued-detail');
+    await act(last, 'release');
+    await exists(control(last, 'confirm-release'));
+    assert.equal(tasks.list().find((job) => job.id === second).status, 'waiting');
+    assert.equal(runs.length, 4);
+    await act(last, 'confirm-release');
+    await until(() => runs.length === 5, 'Explicit release');
+    assert.equal(tasks.list().find((job) => job.id === second).status, 'cancelled');
+    assert.equal(runs[4].prompt, '核对最终交付与签名');
+    runs[4].finish('completed');
+    await until(
+      () => tasks.list().some((t) => t.id === last && t.status === 'completed'),
+      'Complete last job'
+    );
+    await expectIds();
+    assert.deepEqual(
+      runs.map((run) => run.id),
+      [active.id, first, first, second, last]
+    );
+    assert.deepEqual(stopped, []);
+    console.log('PASS 14. Only an explicit keyboard confirmation replaces a waiting checkpoint');
+  } finally {
+    wc.debugger.detach();
+    fixture.close();
+  }
+};

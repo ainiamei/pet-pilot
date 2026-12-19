@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQuickAction, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
 
+import type { QueueChange, QueueResult } from '../shared/turnQueue';
+
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
   getFilePath(file: File): string {
@@ -244,6 +246,8 @@ const pilotAPI = {
   reopenCheckpointPage: (sessionId: string, assistantMessageId: string) =>
     ipcRenderer.invoke('pilot:reopen-checkpoint-page', { sessionId, assistantMessageId }),
   backgroundTasks: () => ipcRenderer.invoke('pilot:background-tasks'),
+  getQueuedTurns: (sessionId: string): Promise<QueueResult> => ipcRenderer.invoke('pilot:get-queued-turns', sessionId),
+  changeQueuedTurn: (input: QueueChange): Promise<QueueResult> => ipcRenderer.invoke('pilot:change-queued-turn', input),
   onBackgroundTasks: (cb: (tasks: unknown) => void) => {
     const listen = (_: Electron.IpcRendererEvent, tasks: unknown) => cb(tasks);
     ipcRenderer.on('pilot:background-updated', listen);

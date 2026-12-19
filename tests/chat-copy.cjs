@@ -132,6 +132,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   );
   await checkProjectResults(wc, js);
   await require('./chat-steering.cjs')(wc);
+  await require('./chat-queue.cjs')(win, root, scratch, copied);
 };
 
 async function checkProjectResults(wc, js) {
