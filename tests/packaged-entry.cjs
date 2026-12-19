@@ -82,6 +82,19 @@ test('packaged release requires evidence of an exact archive jump and one submis
   const check = () => verifyReleaseCases({ cases, summary }, 'workbench-archive,workbench-branch');
   check();
   const changes = cases.find((row) => row.id === 'workbench-changes').evidence;
+  const recovery = cases.find((row) => row.id === 'patch-resume').evidence;
+  for (const key of [
+    'partialDelivery',
+    'restartBound',
+    'progressVisible',
+    'firstWrittenOnce',
+    'secondWrittenOnce',
+    'exactBytes'
+  ]) {
+    delete recovery[key];
+    assert.throws(check, new RegExp('patch-resume[.]' + key));
+    recovery[key] = true;
+  }
   for (const key of ['tailDiff', 'conflictPreserved', 'restoredBytes', 'repeatBlocked']) {
     delete changes[key];
     assert.throws(check, new RegExp('workbench-changes[.]' + key));

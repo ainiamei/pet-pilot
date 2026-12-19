@@ -3388,6 +3388,7 @@ const server = createServer((request, response) => {
 });
 
 require('./project-verification.cjs')({ test, scratch, orchestrate });
+require('./patch-recovery.cjs')({ test, scratch, orchestrate });
 require('./live-steering.cjs')({ test, scratch, orchestrate, currentContents });
 require('./queue-recovery.cjs')({ test, scratch, orchestrate, DurableTasks });
 require('./command-run.cjs')({ test, scratch, orchestrate, LiveCommands });

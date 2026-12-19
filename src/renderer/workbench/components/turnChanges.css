@@ -1,3 +1,14 @@
+.patch-progress {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.patch-progress p {
+  margin: 4px 0 10px;
+  color: var(--secondary);
+}
+
 .turn-changes {
   flex: none;
   min-width: 0;

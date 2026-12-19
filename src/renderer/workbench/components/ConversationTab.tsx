@@ -17,7 +17,7 @@ import { useChatFind, type TranscriptJump } from './ChatFind';
 import { HunkApprovalModal } from './HunkApprovalModal';
 import { ProjectChecks } from './ProjectChecks';
 import { extractPatchBlockFromMessage } from '../../../shared/patchProposal';
-import { TurnChanges } from './TurnChanges';
+import { PatchProgress, TurnChanges } from './TurnChanges';
 import { TurnQueue } from './TurnQueue';
 import { CommandPanel, commandOutcome, ResponseStatus, TurnProgress } from './TurnProgress';
 import { hasTextSelection } from './textSelection';
@@ -416,6 +416,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     else void handleSend();
   };
   const checkpoint = currentSession?.checkpoint;
+  const pendingPatch = checkpoint?.recentActions?.at(-1)?.patch;
   const resumeTarget = desktopAvailable && checkpoint && currentSession?.messages.some((message) =>
     message.role === 'user' && message.id === checkpoint.userMessageId)
     ? currentSession.messages.find((message) => message.role === 'assistant' &&
@@ -801,6 +802,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 <BranchLinks model={model} messageId={msg.id} />
                 {checkpoint && !turnRunning && resumeTarget?.id === msg.id && (
                   <div className="turn-recovery">
+                    {pendingPatch && <PatchProgress patch={pendingPatch} />}
                     {checkpoint.browserTabId && checkpoint.browserUrl && checkpoint.browserProfile && (
                       <button type="button" className="link-btn" onClick={async () => {
                         try {
@@ -811,7 +813,8 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     )}
                     <button type="button" className="btn btn-ghost" disabled={resuming} onClick={resume}>
                       {checkpoint.weChatDispatch || checkpoint.imDispatches?.some((entry) => !entry.verified)
-                        ? '核对原发送记录' : msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
+                        ? '核对原发送记录' : pendingPatch ? '核对文件并继续' :
+                          msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
                     </button>
                   </div>
                 )}

@@ -5,13 +5,14 @@ import type { PatchOptions } from './codexPatchEngine';
 
 /** Share one transaction across approved edits, but retain a separate review for each completed file. */
 export function createPatchRecorder(
-  context: Pick<ToolExecutionContext, 'store' | 'onFileDiff' | 'onPlannedEdits'>
+  context: Pick<ToolExecutionContext, 'store' | 'onFileDiff' | 'onPlannedEdits' | 'onPatchCreate'>
 ) {
   const { store } = context;
   const ledger = getSharedUndoLedger(path.dirname(store.getWorkflowFile()));
   let transactionId: string | undefined;
   const options: PatchOptions = {
     onPlannedEdits: context.onPlannedEdits,
+    onPatchCreate: context.onPatchCreate,
     onBeforeChange(filePath) {
       if (!context.onFileDiff || !store.createFileSnapshot || !store.finishFileSnapshot) return;
       const snapshot = store.createFileSnapshot(filePath);

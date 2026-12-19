@@ -69,6 +69,16 @@ const requiredEvidence = {
     'conflictAfterRestart',
     'stableAfterRestart'
   ],
+  'patch-resume': [
+    'partialDelivery',
+    'restartBound',
+    'progressVisible',
+    'firstWrittenOnce',
+    'secondWrittenOnce',
+    'exactBytes',
+    'completed',
+    'fixtureOnly'
+  ],
   'workbench-changes': [
     'boundToReply',
     'tailDiff',

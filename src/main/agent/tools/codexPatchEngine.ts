@@ -449,7 +449,12 @@ export function guardEditTarget(filePath: string): () => void {
 
 export interface PatchOptions {
   dryRun?: boolean;
-  onPlannedEdits?: (edits: ReadonlyArray<{ path: string; content: string | null }>) => void;
+  /** Persist an in-flight create. Cancel that marker only if exclusive creation failed. */
+  onPatchCreate?: (file: string) => (() => void) | undefined;
+  onPlannedEdits?: (
+    edits: ReadonlyArray<{ path: string; content: string | null }>,
+    approvedPatch: string
+  ) => void;
   /** Capture the original file only after validation. Publish only mutations that reached disk. */
   onBeforeChange?: (filePath: string) => ((change: CompletedPatchChange) => void) | undefined;
   onBeforeFileWrite?: (filePath: string) => void;
@@ -582,7 +587,7 @@ export function applyCodexPatch(
       if (!planned.length || new Set(planned.map((entry) => entry.path)).size !== planned.length) {
         throw new Error('补丁没有有效改动或重复指定了同一文件，请合并后重试。');
       }
-      opts.onPlannedEdits(planned);
+      opts.onPlannedEdits(planned, patchText);
     }
     for (const verify of guards.values()) verify();
     for (const act of staged) {
@@ -591,7 +596,13 @@ export function applyCodexPatch(
         opts.onBeforeFileWrite?.(act.targetPath);
         fs.mkdirSync(path.dirname(act.targetPath), { recursive: true });
         guards.get(act.targetPath)?.();
-        fs.writeFileSync(act.targetPath, act.content, { encoding: 'utf8', flag: act.isNew ? 'wx' : 'w' });
+        const failedCreate = act.isNew ? opts.onPatchCreate?.(act.targetPath) : undefined;
+        try {
+          fs.writeFileSync(act.targetPath, act.content, { encoding: 'utf8', flag: act.isNew ? 'wx' : 'w' });
+        } catch (error) {
+          failedCreate?.();
+          throw error;
+        }
         finish?.({ operation: act.isNew ? 'write' : 'edit', filePath: act.targetPath });
       } else if (act.kind === 'delete') {
         const finish = opts.onBeforeChange?.(act.targetPath);

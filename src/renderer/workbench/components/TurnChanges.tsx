@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { AgentSession, ChatMessage, FileDiffRecord } from '../../../shared/types';
+import type { AgentSession, ChatMessage, FileDiffRecord, PendingPatch } from '../../../shared/types';
 import type { FileReview } from '../../../shared/fileReview';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
@@ -8,6 +8,31 @@ import './turnChanges.css';
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium', hourCycle: 'h23' });
 const mark = { add: '+', remove: '-', context: ' ', gap: '' };
 const reverting = new Set<string>();
+
+export function PatchProgress({ patch }: { patch: PendingPatch }) {
+  const count = patch.targets.filter((target) => target.applied).length;
+  const root = patch.workspace.replace(/[\\/]+$/, '') + (patch.workspace.includes('\\') ? '\\' : '/');
+  return (
+    <details className="turn-activity patch-progress">
+      <summary>
+        <WorkbenchIcon name="folder" />
+        <span>
+          文件修改记录 {count}/{patch.targets.length}
+        </span>
+        <WorkbenchIcon name="down" />
+      </summary>
+      <ul className="activity-workers" aria-label="中断前的文件修改记录">
+        {patch.targets.map((target) => (
+          <li key={target.path}>
+            <bdi>{target.path.startsWith(root) ? target.path.slice(root.length) : target.path}</bdi>
+            <span>{target.applied ? '已记录' : '待核对'}</span>
+          </li>
+        ))}
+      </ul>
+      <p>继续时将重新核对文件。若内容已变，会暂停并保留你的修改。</p>
+    </details>
+  );
+}
 
 const labels = { move: '移动', delete: '删除', create: '新增', edit: '修改' };
 function operation(change: FileDiffRecord) {

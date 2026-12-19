@@ -380,10 +380,27 @@ export interface TaskRequirements {
   deliveries?: ImRequirement[];
 }
 
+/** Only retained while an approved patch is missing its final receipt. */
+export interface PendingPatch {
+  workspace: string;
+  cwd: string;
+  text: string;
+  targets: Array<{
+    path: string;
+    parent: string;
+    parentId: string;
+    before: string | null;
+    expected: string | null;
+    applied?: boolean;
+    creating?: boolean;
+  }>;
+}
+
 export interface TaskCheckpoint {
   steeringNotes?: ChatMessage['steeringNotes'];
   project?: { cwd: string; receipts: ProjectReceipt[] };
   removedFiles?: string[];
+  completedPatchFiles?: string[];
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
   handedOffAction?: { receipt?: string };
   weChatDispatch?: WeChatDispatch;
@@ -415,6 +432,7 @@ export interface TaskCheckpoint {
     tool: string;
     action?: string;
     imDispatchId?: string;
+    patch?: PendingPatch;
     status: 'pending' | 'reported' | 'unconfirmed' | 'verified';
     proof?: FileOutputCheck | Extract<DesktopCheck, { type: 'desktop_value' }>;
   }>;

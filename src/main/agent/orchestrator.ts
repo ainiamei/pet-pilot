@@ -104,6 +104,7 @@ import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
 import { type CheckEvent, ProjectVerification } from './projectVerification';
 import { recordPlannedEdits, verifyRemovals } from './editEvidence';
+import { capturePendingPatch, rememberCompletedPatch, observePendingPatch, type PatchRetry } from './patchRecovery';
 import { browserFieldChecks, configureTaskChecks, fileOutputContent, fileVersion, prepareFileOutput, verifyTaskChecks } from './taskChecks';
 import { assessTaskRequirements, attachRequiredOutputs, captureTaskRequirements, hasTaskRequirements, protectOriginalFiles } from './taskRequirements';
 import type { VisualActionState } from './tools/visualControl';
@@ -238,6 +239,7 @@ function operationId(name: string, args: Record<string, unknown>, cwd: string): 
 }
 
 function blocksMutationRecovery(entry: TaskCheckpoint['recentActions'][number]): boolean {
+  if (entry.patch) return true;
   if (['browser_control', 'workflow_ops'].includes(entry.tool) || entry.status === 'verified') return false;
   return entry.status !== 'reported' || ['desktop_app_control', 'visual_screen_fallback', 'os_script', 'execute_gui_macro',
     'run_app_skill', 'im_messenger', 'native_desktop_skill', 'personal_agenda', 'run_shell'].includes(entry.tool) || /^(?:mcp|plugin)__/.test(entry.tool);
@@ -910,6 +912,7 @@ export class AgentOrchestrator {
       unverifiedBrowserFields: [...(resume?.unverifiedBrowserFields ?? [])],
       fileOutputs: [...(resume?.fileOutputs ?? [])],
       removedFiles: [...(resume?.removedFiles ?? [])],
+      completedPatchFiles: resume?.completedPatchFiles,
       project: structuredClone(resume?.project ?? { cwd: session.currentCwd || session.workspaceDir, receipts: [] }),
       olderUnverifiedActions: resume?.olderUnverifiedActions,
       recentActions: (resume?.recentActions ?? []).map((entry) => ({ ...entry })),
@@ -1756,7 +1759,10 @@ export class AgentOrchestrator {
 
       const apiMessages: Record<string, any>[] = [{ role: 'system', content: sysPrompt }];
       let unresolvedExternalAction = false;
+      let pendingRetry: PatchRetry | undefined;
+      let patchIssue: string | undefined;
       if (resume) {
+        const reviewPatch = observePendingPatch(checkpoint, session);
         const withProof = checkpoint.recentActions.filter((entry) => entry.proof);
         const liveProofs = await Promise.all(withProof.map(async (entry) => {
           const proof = entry.proof!;
@@ -1765,7 +1771,7 @@ export class AgentOrchestrator {
           }
           const [matches] = await verifyTaskChecks([proof], this.browserEngine, verificationDriver, pinnedProfile);
           // Only an exact pre-recorded file digest proves a write interrupted before it could report success.
-          if (matches && (entry.status === 'reported' || (proof.type === 'file_output' && proof.content))) {
+          if (!entry.patch && matches && (entry.status === 'reported' || (proof.type === 'file_output' && proof.content))) {
             entry.status = 'verified';
           }
           return matches;
@@ -1784,6 +1790,24 @@ export class AgentOrchestrator {
         edited.forEach((output, index) => latestFiles.set(output.path, current[index]));
         const gone = await verifyRemovals(removed);
         removed.forEach((file, index) => latestFiles.set(file, gone[index]));
+        const review = reviewPatch?.(latestFiles);
+        if (review?.state === 'complete') {
+          review.action.status = 'verified';
+          rememberCompletedPatch(checkpoint, review.action);
+        } else if (review?.state === 'conflict') {
+          patchIssue = review.reason;
+        } else if (review?.state === 'remaining') {
+          const { retry } = review;
+          const unsafe = restricted || handoffOrigin || planModeActive || !allowedTools.has('apply_patch') ||
+            checkpoint.workflow || checkpoint.handedOffAction || checkpoint.takeoverGate ||
+            checkpoint.browserEffectsNeedReview || checkpoint.olderUnverifiedActions ||
+            imDispatches.some((item) => !item.verified) ||
+            checkpoint.browserEffects?.some((effect) => !effect.receipt?.confirmed) ||
+            checkpoint.recentActions.some((entry) => entry !== retry.action && blocksMutationRecovery(entry)) ||
+            [...latestFiles].some(([file, ok]) => !ok && !retry.remaining.has(file));
+          if (!unsafe) pendingRetry = retry;
+          else patchIssue = '其他操作仍需核对，本次未自动补写文件。';
+        }
         if ([...latestFiles.values()].includes(false)) {
           project.invalidate();
           publishProjectChecks();
@@ -1800,14 +1824,16 @@ export class AgentOrchestrator {
             browserTabId: resume.browserTabId,
             nextStep: resume.nextStep,
             plan: session.plan,
-            recentActions: checkpoint.recentActions.map(({ proof, ...entry }) => ({
+            recentActions: checkpoint.recentActions.map(({ proof, patch, ...entry }) => ({
               ...entry,
+              pendingFiles: patch && pendingRetry ? [...pendingRetry.remaining] : undefined,
               proof: proof ? {
                 target: proof.type === 'file_output' ? proof.path : `${proof.app} · ${proof.label}`,
                 verifiedNow: liveProofs[withProof.findIndex((action) => action.proof === proof)]
               } : undefined
             })),
             unresolvedExternalAction,
+            patchIssue,
             projectChecks: assistantMsg.projectChecks,
             verifiedMessages: imDispatches.filter((entry) => entry.verified).map((entry) => entry.target),
             browserEffectsNeedReview: checkpoint.browserEffectsNeedReview
@@ -1994,6 +2020,7 @@ ${message.attachmentDescription}` : '';
           lastResponseId = undefined;
           repairToolNames = undefined;
           resumeWorkflow = undefined;
+          pendingRetry = undefined;
           projectRepairs = 0;
         }
         if (steering.changed) continue;
@@ -2153,8 +2180,15 @@ ${message.attachmentDescription}` : '';
           break;
         }
         let streamRes;
+        const retry = pendingRetry;
+        pendingRetry = undefined;
         try {
-          if (resumeWorkflow) {
+          if (retry) {
+            // Only this locally constructed call may continue the interrupted operation.
+            streamRes = { content: '', toolCalls: [{ id: randomUUID(), name: 'apply_patch',
+              argumentsJson: JSON.stringify({ patch: retry.text }) }],
+              usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, bundled: undefined };
+          } else if (resumeWorkflow) {
             const { id, inputs, key } = resumeWorkflow;
             resumeWorkflow = undefined;
             streamRes = { content: '', toolCalls: [{ id: randomUUID(), name: 'workflow_ops',
@@ -2296,6 +2330,8 @@ ${message.attachmentDescription}` : '';
           const removals = await verifyRemovals(checkpoint.removedFiles);
           const changedProof = removals.includes(false) || checks.some((check, index) =>
             !results[index] && check.type === 'file_output' && check.content);
+          const incompletePatch = checkpoint.recentActions.some((entry) => entry.patch);
+          if (incompletePatch && !changedProof) results.push(false);
           if (changedProof) project.invalidate();
           results.push(...removals);
           const projectChecks = publishProjectChecks();
@@ -2446,7 +2482,10 @@ ${message.attachmentDescription}` : '';
           if (status === 'completed' || status === 'answered') delete session.checkpoint;
           else if (session.checkpoint || hasRequirements || projectChecks.length) saveCheckpoint(statusText, undefined, undefined, true);
           if (verify) {
-            if (scriptIssue) assistantMsg.content = assistantMsg.content.slice(0, draftStart);
+            if (incompletePatch) {
+              assistantMsg.content = assistantMsg.content.slice(0, draftStart) +
+                (patchIssue || '文件修改尚未完成。继续时会核对已写入的内容，只补做未完成的修改。');
+            } else if (scriptIssue) assistantMsg.content = assistantMsg.content.slice(0, draftStart);
             else if (unverified.length) {
               assistantMsg.content = assistantMsg.content.slice(0, draftStart) +
                 '工程检查尚未通过。' + unverified.map((row) =>
@@ -2650,6 +2689,7 @@ ${message.attachmentDescription}` : '';
             (['select_ref', 'fill_fields'].includes(String(parsedArgs.action)) || (parsedArgs.action === 'fill_ref' && parsedArgs.pressEnter !== true));
           const desktopField = tc.name === 'desktop_app_control' && parsedArgs.action === 'set_element_value';
           let recorded: TaskCheckpoint['recentActions'][number] | undefined;
+          let planValidated = false;
           let releaseProfile: (() => void) | undefined;
           let fieldKey: string | undefined;
           const trackUnverifiedField = () => {
@@ -2842,7 +2882,7 @@ ${message.attachmentDescription}` : '';
                 assertTaskPath(session.workspaceDir, resolveOfficeOutputPath(parsedArgs.outputPath, parsedArgs.format, cwd));
               }
             }
-            if (unresolvedExternalAction && mutating) {
+            if (unresolvedExternalAction && mutating && !retry) {
               throw new Error('中断前的外部动作结果未知。本次续接仅核验已有状态，请在确认结果后发起新操作。');
             }
             const enterRequested = tc.name === 'browser_control' && parsedArgs.action === 'fill_ref' && parsedArgs.pressEnter === true;
@@ -2865,7 +2905,7 @@ ${message.attachmentDescription}` : '';
             }
             const operationCwd = session.currentCwd || session.workspaceDir;
             const fingerprint = mutating && tc.name !== 'browser_control' ? operationId(tc.name, parsedArgs, operationCwd) : undefined;
-            if (fingerprint && tc.name !== 'workflow_ops' && (resume || recoveredModelRound) && checkpoint.operationIds?.includes(fingerprint)) {
+            if (!retry && fingerprint && tc.name !== 'workflow_ops' && (resume || recoveredModelRound) && checkpoint.operationIds?.includes(fingerprint)) {
               throw new DuplicateOperation('中断前已尝试同一项变更。请核对已有结果，避免重复执行。');
             }
             // A fresh, explicitly revised script is a concrete file target even on resume.
@@ -2879,7 +2919,8 @@ ${message.attachmentDescription}` : '';
               return target + '/' + version;
             };
             const expectedVersion = revisedVersion();
-            const needsObservation = mutating && tc.name !== 'workflow_ops' && !expectedVersion;
+            const needsObservation = mutating && tc.name !== 'workflow_ops' && !expectedVersion && !retry;
+            retry?.verify(session, parsedArgs);
             if (needsObservation) await observation.verify(tc.name, parsedArgs, operationCwd);
             if (retriedFields && mutating && !browserField) throw new Error('字段复核只允许修正表单值。');
             let boundBrowser: AuthorizedBrowserAction | undefined;
@@ -2901,6 +2942,7 @@ ${message.attachmentDescription}` : '';
               }
               throw new Error(denied);
             }
+            retry?.verify(session, parsedArgs);
             const observedBatchSubjects = needsObservation
               ? await observation.verify(tc.name, parsedArgs, operationCwd) : undefined;
             const observedFile = await observation.beforeRead(tc.name, parsedArgs, operationCwd);
@@ -2923,7 +2965,7 @@ ${message.attachmentDescription}` : '';
                   ? path.resolve(cwd, parsedArgs.path.trim()) : undefined;
             const editedFile = tc.name === 'edit_file' && typeof parsedArgs.path === 'string'
               ? path.resolve(cwd, parsedArgs.path.trim()) : undefined;
-            protectOriginalFiles(requirements, [outputFile, editedFile]);
+            protectOriginalFiles(requirements, [outputFile, editedFile], resume ? checkpoint.completedPatchFiles : undefined);
             let actionOutput: NonNullable<TaskCheckpoint['fileOutputs']>[number] | undefined;
             if (outputFile) {
               const expected = tc.name === 'write_file' ? String(parsedArgs.content ?? '') : undefined;
@@ -2939,7 +2981,11 @@ ${message.attachmentDescription}` : '';
                 checkpoint.removedFiles = checkpoint.removedFiles?.filter((file) => file !== output.path);
               }
             }
-            if (mutating) {
+            if (retry) {
+              recorded = retry.action;
+              recorded.status = 'pending';
+              saveCheckpoint(undefined, undefined, undefined, true);
+            } else if (mutating) {
               actionAttempted = true;
               checkpoint.actionAttempted = true;
               recorded = { tool: tc.name, action: typeof parsedArgs.action === 'string' ? parsedArgs.action : undefined,
@@ -3058,13 +3104,25 @@ ${message.attachmentDescription}` : '';
                       (steering.changed && !project.scriptReceipt))) return;
                   recordProjectCheck(event);
                 },
-                onPlannedEdits: (edits) => {
+                onPatchCreate: (file) => {
+                  const target = recorded?.patch?.targets.find((item) => item.path === file);
+                  if (!target) return;
+                  target.creating = true;
+                  saveCheckpoint(undefined, undefined, undefined, true);
+                  return () => { delete target.creating; };
+                },
+                onPlannedEdits: (edits, approvedPatch) => {
                   abortController.signal.throwIfAborted();
                   if (steering.changed) throw new Error('补充要求已更新，原修改未执行。');
+                  retry?.verifyEdits(edits);
+                  const patch = !retry && approvedPatch && tc.name === 'apply_patch'
+                    ? capturePendingPatch(session!, approvedPatch, edits) : undefined;
                   const proofs = recordPlannedEdits(checkpoint, requirements, edits, (file) => {
                     if (restricted || tc.name === 'apply_patch') assertTaskPath(session!.workspaceDir, file);
                   });
-                  if (recorded && proofs.length === 1) recorded.proof = proofs[0];
+                  if (recorded && patch) recorded.patch = patch;
+                  planValidated = true;
+                  if (recorded && !retry && proofs.length === 1) recorded.proof = proofs[0];
                   for (const proof of proofs) outputActions.set(proof.path, callEntry);
                   project.invalidate();
                   publishProjectChecks();
@@ -3261,6 +3319,12 @@ ${message.attachmentDescription}` : '';
                   this.onSessionUpdate(session!);
                 },
                 onFileDiff: (diff) => {
+                  for (const target of recorded?.patch?.targets ?? []) {
+                    if (target.path === diff.filePath || target.path === diff.previousPath) {
+                      target.applied = true;
+                      delete target.creating;
+                    }
+                  }
                   session!.fileDiffs.unshift({ ...diff, messageId: assistantMsg.id });
                   this.store.removeExpiredSnapshots?.(session!);
                   this.store.upsertSession(session!, true);
@@ -3347,7 +3411,7 @@ ${message.attachmentDescription}` : '';
                       const target = name === 'export_office_document' && isDocumentFormat(args.format)
                         ? resolveOfficeOutputPath(args.outputPath, args.format, toolContext.currentCwd)
                         : ['write_file', 'edit_file'].includes(name) ? args.path : args.outputPath;
-                      if (typeof target === 'string' && target.trim()) protectOriginalFiles(requirements, [path.resolve(toolContext.currentCwd, target.trim())]);
+                      if (typeof target === 'string' && target.trim()) protectOriginalFiles(requirements, [path.resolve(toolContext.currentCwd, target.trim())], resume ? checkpoint.completedPatchFiles : undefined);
                     }
                     const changing = plugin || changesExternalState(name, args);
                     if (changing) await observation.verify(name, args, toolContext.currentCwd);
@@ -3576,7 +3640,21 @@ ${message.attachmentDescription}` : '';
             releaseProfile?.();
             if (recorded) {
               if (recorded.status !== 'verified') recorded.status = !abortController.signal.aborted && callEntry.status === 'done' ? 'reported' : 'unconfirmed';
-              if (recorded.proof) saveCheckpoint(undefined, undefined, undefined, true);
+              const patch = recorded.patch;
+              if (patch) {
+                if (recorded.status === 'reported' && planValidated) {
+                  rememberCompletedPatch(checkpoint, recorded);
+                  if (retry) {
+                    unresolvedExternalAction = false;
+                    apiMessages.push({ role: 'user', content: '[执行器核验] 已核对先前写入的文件，并仅补做剩余修改。请勿重写这些文件。继续原任务的后续步骤。' });
+                  }
+                } else {
+                  unresolvedExternalAction = true;
+                  if (retry) patchIssue = !planValidated && recorded.status === 'reported'
+                    ? '未获准执行剩余修改，文件保持原样。' : callEntry.result || '未能完成剩余文件修改。';
+                }
+              }
+              if (recorded.proof || patch) saveCheckpoint(undefined, undefined, undefined, true);
             }
             this.isExecutingPhysicalMouse = false;
             this.store.upsertSession(session);

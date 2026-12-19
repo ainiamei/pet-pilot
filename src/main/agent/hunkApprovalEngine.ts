@@ -149,16 +149,11 @@ export function preparePatchHunkReview(
   };
 }
 
-/**
- * Applies ONLY the accepted hunks from a multi-hunk patch atomically,
- * leaving rejected/commented hunks untouched and returning structured rework feedback.
- */
-export function applySelectiveHunkDecisions(
+/** Rebuild a patch without touching disk. A move and its source edits stay together. */
+export function selectPatchHunks(
   patchText: string,
-  workspaceDir: string,
-  decisions: Record<string, HunkDecision>,
-  opts?: PatchOptions
-): SelectiveHunkApplyResult {
+  decide: (id: string, op: PatchFileOp) => HunkDecision
+) {
   const ops = parseCodexOrUnifiedPatch(patchText);
   const rebuiltLines: string[] = ['*** Begin Patch'];
   const reworkNotes: string[] = [];
@@ -169,7 +164,7 @@ export function applySelectiveHunkDecisions(
   for (const op of ops) {
     if (op.kind === 'add') {
       const id = `hunk-${seq++}`;
-      const dec = decisions[id] || { action: 'reject' };
+      const dec = decide(id, op);
       if (dec.action === 'accept') {
         rebuiltLines.push(`*** Add File: ${op.filePath}`);
         for (const l of op.addLines || []) rebuiltLines.push(`+${l}`);
@@ -180,7 +175,7 @@ export function applySelectiveHunkDecisions(
       }
     } else if (op.kind === 'delete') {
       const id = `hunk-${seq++}`;
-      const dec = decisions[id] || { action: 'reject' };
+      const dec = decide(id, op);
       if (dec.action === 'accept') {
         rebuiltLines.push(`*** Delete File: ${op.filePath}`);
         appliedCount++;
@@ -192,7 +187,7 @@ export function applySelectiveHunkDecisions(
       const acceptedHunks: PatchHunk[] = [];
       for (const [idx, h] of reviewHunks(op).entries()) {
         const id = `hunk-${seq++}`;
-        const dec = decisions[id] || { action: 'reject' };
+        const dec = decide(id, op);
         if (dec.action === 'accept') {
           acceptedHunks.push(h);
           appliedCount++;
@@ -220,6 +215,19 @@ export function applySelectiveHunkDecisions(
       ? `用户对本次补丁完成了逐块审查（已采纳 ${appliedCount} 块，驳回/批注 ${rejectedCount} 块）。请针对以下未采纳块按意见修改：\n${reworkNotes.join('\n')}`
       : undefined;
 
+  return { text: rebuiltLines.join('\n'), appliedCount, rejectedCount, reworkFeedbackPrompt };
+}
+
+/** Only accepted hunks may reach the write engine and its recovery journal. */
+export function applySelectiveHunkDecisions(
+  patchText: string,
+  workspaceDir: string,
+  decisions: Record<string, HunkDecision>,
+  opts?: PatchOptions
+): SelectiveHunkApplyResult {
+  const { text, appliedCount, rejectedCount, reworkFeedbackPrompt } = selectPatchHunks(
+    patchText, (id) => decisions[id] || { action: 'reject' }
+  );
   if (appliedCount === 0) {
     return {
       ok: true,
@@ -230,7 +238,7 @@ export function applySelectiveHunkDecisions(
     };
   }
 
-  const patchResult = applyCodexPatch(rebuiltLines.join('\n'), {
+  const patchResult = applyCodexPatch(text, {
     ...opts,
     workspaceDir
   });

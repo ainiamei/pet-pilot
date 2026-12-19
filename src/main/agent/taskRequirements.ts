@@ -260,14 +260,20 @@ function fileIdentity(file: string): string {
 
 export function protectOriginalFiles(
   requirements: TaskRequirements,
-  destinations: Array<string | undefined>
+  destinations: Array<string | undefined>,
+  recoveredFiles: readonly string[] = []
 ) {
-  if (!requirements.preserve.length && !requirements.withdrawnOutputs?.length) return;
+  if (!requirements.preserve.length && !requirements.withdrawnOutputs?.length && !recoveredFiles.length)
+    return;
+  const recovered = new Set(recoveredFiles.map(fileIdentity));
   const protectedIds = new Set(requirements.preserve.map((item) => fileIdentity(item.path)));
   const retired = new Set(requirements.withdrawnOutputs?.map(fileIdentity));
   for (const destination of destinations) {
     if (!destination) continue;
     const target = fileIdentity(destination);
+    if (recovered.has(target)) {
+      throw new Error('该文件已按原修改计划恢复，本次续跑不会重复写入。请先核对文件内容。');
+    }
     if (retired.has(target)) {
       throw new Error('用户已取消该交付路径，已拦截写入。请使用最新要求中的文件名。');
     }

@@ -126,7 +126,8 @@ export interface ToolExecutionContext {
   permissionMode?: ClaudePermissionMode;
   onProjectCheck?: (event: CheckEvent) => void;
   authorizeVerification?: (command: string) => Promise<string | undefined>;
-  onPlannedEdits?: (edits: ReadonlyArray<{ path: string; content: string | null }>) => void;
+  onPlannedEdits?: (edits: ReadonlyArray<{ path: string; content: string | null }>, approvedPatch?: string) => void;
+  onPatchCreate?: (file: string) => (() => void) | undefined;
   authorizePatchHunks?: (plan: PatchHunkReviewPlan, patchText: string) => Promise<Record<string, HunkDecision> | null>;
   authorizeSandboxEscalation?: (req: SandboxEscalationRequest) => Promise<SandboxEscalationDecision>;
   workspaceTools: StatefulWorkspaceTools;

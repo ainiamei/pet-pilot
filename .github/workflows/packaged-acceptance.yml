@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE_CASES: chat-text-selection,api-fixture-text,bundled-vision,bundled-vision-shape,bundled-text,bundled-browser-read,api-quota-fallback,browser-submission,file-delivery,false-completion-guard,same-chat-after-checkpoint,takeover-and-resume,login-to-editable-office,offline-chinese-semantic-search,chat-while-desktop-waits,native-verification,plan-no-write,lost-prompt-receipt,workbench-changes,workbench-branch,workbench-archive,workbench-draft-recovery
+  RELEASE_CASES: chat-text-selection,api-fixture-text,bundled-vision,bundled-vision-shape,bundled-text,bundled-browser-read,api-quota-fallback,browser-submission,file-delivery,false-completion-guard,same-chat-after-checkpoint,takeover-and-resume,login-to-editable-office,offline-chinese-semantic-search,chat-while-desktop-waits,native-verification,plan-no-write,lost-prompt-receipt,workbench-changes,patch-resume,workbench-branch,workbench-archive,workbench-draft-recovery
 
 jobs:
   packaged:
