@@ -126,3 +126,85 @@ test('read-only planning never records a rewind checkpoint', async () => {
   assert.equal((await submit({ ...params, prompt: '/plan 安排交付' }, draft)).ok, true);
   assert.deepEqual(channels, [send, send]);
 });
+
+test('a restored workbench draft finds the original task after the sender loses its in-memory state', async () => {
+  const requestId = crypto.randomUUID();
+  const first = fixture(undefined, missing);
+  assert.equal((await first.submit(params, draft, false, { requestId, recover: false })).uncertain, true);
+  assert.deepEqual(first.channels, [checkpoint, send, lookup]);
+  assert.deepEqual(first.ids, [requestId, requestId]);
+  for (const checkOnly of [false, true]) {
+    const restarted = fixture(found);
+    const receipt = await restarted.submit(params, draft, checkOnly, { requestId, recover: true });
+    assert.equal(receipt.executionId, 'job-' + requestId);
+    assert.equal(receipt.recovered, true);
+    assert.deepEqual(restarted.channels, [lookup]);
+    assert.deepEqual(restarted.ids, [requestId]);
+  }
+});
+
+test('after restart only an explicit retry following a confirmed miss may dispatch the saved ID', async () => {
+  const identity = { requestId: crypto.randomUUID(), recover: true };
+  const query = fixture(missing);
+  await query.submit(params, draft, true, { ...identity, recover: false });
+  assert.deepEqual(query.channels, [lookup]);
+  const { submit, channels, ids } = fixture(missing, missing, ack);
+  assert.equal((await submit(params, draft, true, identity)).uncertain, true);
+  assert.deepEqual(channels, [lookup]);
+  assert.equal((await submit(params, draft, false, identity)).requestId, identity.requestId);
+  assert.deepEqual(channels, [lookup, lookup, send]);
+  assert.deepEqual(ids, [identity.requestId, identity.requestId, identity.requestId]);
+  for (const response of [
+    undefined,
+    { ok: false, notFound: 'true' },
+    { ok: false, notFound: true, uncertain: true },
+    (input) => ({ ...found(input), sessionId: 'another' }),
+    (input) => ({ ...found(input), requestId: crypto.randomUUID() }),
+    (input) => ({ ...found(input), sessionMissing: true })
+  ]) {
+    const restarted = fixture(response);
+    assert.equal((await restarted.submit(params, draft, false, identity)).ok, false);
+    assert.deepEqual(restarted.channels, [lookup]);
+  }
+});
+
+test('persisted requests isolate different IDs and drafts while coalescing the same in-flight attempt', async () => {
+  const one = { requestId: crypto.randomUUID(), recover: true };
+  const two = { requestId: crypto.randomUUID(), recover: true };
+  const { submit, channels, ids } = fixture(found, found, found);
+  const [first, duplicate, second] = await Promise.all([
+    submit(params, draft, false, one),
+    submit(params, draft, true, one),
+    submit(params, draft, false, two),
+    submit(params, 'workbench:b', true, one)
+  ]);
+  assert.deepEqual(first, duplicate);
+  assert.notEqual(first.executionId, second.executionId);
+  assert.deepEqual(channels, [lookup, lookup, lookup]);
+  assert.deepEqual(ids, [one.requestId, two.requestId, one.requestId]);
+});
+
+test('malformed recovery metadata fails closed and the original raw transport still passes through', async () => {
+  const requestId = crypto.randomUUID();
+  const valid = { requestId, recover: true };
+  const { submit, channels, ids } = fixture(ack);
+  for (const value of [
+    null,
+    [],
+    Object.create(valid),
+    { requestId },
+    { ...valid, recover: 'false' },
+    { ...valid, extra: true },
+    { ...valid, requestId: ' ' + requestId },
+    { ...valid, requestId: requestId.slice(0, 14) + '3' + requestId.slice(15) }
+  ]) {
+    assert.equal((await submit(params, draft, false, value)).ok, false);
+  }
+  assert.equal((await submit(params, undefined, false, valid)).ok, false);
+  assert.equal((await submit({ ...params, requestId }, draft, false, valid)).ok, false);
+  assert.equal((await submit(params, draft, 'false', valid)).ok, false);
+  assert.deepEqual(channels, []);
+  assert.equal((await submit({ ...params, requestId })).ok, true);
+  assert.deepEqual(channels, [send]);
+  assert.deepEqual(ids, [requestId]);
+});

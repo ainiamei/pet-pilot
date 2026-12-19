@@ -1102,6 +1102,61 @@ html, body, #root {
 }
 .check-submission:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
+.thread-draft-hint {
+  margin-inline-end: 6px;
+  color: var(--accent-text);
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.draft-clear {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  min-height: 28px;
+  padding-inline: 6px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.draft-clear .wb-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.draft-clear:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.draft-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--secondary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.draft-warning .link-btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-height: 24px;
+}
+
+.draft-clear:focus-visible,
+.draft-warning .link-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .saved-blank-drafts {
   display: flex;
   gap: 6px;
@@ -1711,6 +1766,37 @@ html, body, #root {
   background: var(--surface);
   border-bottom: 1px solid var(--line);
   font-size: 12px;
+}
+
+.desktop-permission-note {
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding-block: 4px;
+}
+
+.desktop-permission-note .link-btn,
+.permission-heading .link-btn {
+  min-height: 26px;
+  flex: none;
+}
+
+.permission-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.permission-heading h3 {
+  scroll-margin-block-start: 16px;
+}
+
+.desktop-permission-note .link-btn:focus-visible,
+.permission-heading :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 .controlled-browser {

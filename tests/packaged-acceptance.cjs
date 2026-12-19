@@ -7,6 +7,7 @@ const { launchWorkbench, poll } = require('./packaged-workbench.cjs');
 const { serveFixtures } = require('./packaged-fixtures.cjs');
 const { verifyReadOnlyPlan } = require('./packaged-plan.cjs');
 const { verifyLostPromptReceipt } = require('./packaged-receipt.cjs');
+const { verifyWorkbenchDrafts } = require('./packaged-drafts.cjs');
 const { prepareActivation, sendFromComposer, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
 const JSZip = require('jszip');
 const previousReleaseCommit = 'c9c7023a751accd54dcae6de5e7ffcdbe77cbbe3';
@@ -213,8 +214,11 @@ async function verifySidebar(workbench) {
 }
 
 async function verifySystemPermissions(workbench) {
+  const viaNotice = await workbench.evaluate(`Boolean(document.querySelector('.desktop-permission-note button'))`);
+  const original = await workbench.evaluate(`document.querySelector('.composer-textarea')?.value`);
   await poll(() => workbench.evaluate(`(() => {
-    const settings = document.querySelector('button.settings-nav');
+    const shortcut = document.querySelector('.desktop-permission-note button');
+    const settings = shortcut || document.querySelector('button.settings-nav');
     if (!settings) return false;
     settings.click();
     return true;
@@ -223,6 +227,14 @@ async function verifySystemPermissions(workbench) {
     const panel = document.querySelector('.system-permissions');
     return panel && Array.from(panel.querySelectorAll('button[aria-label]'), (button) => button.getAttribute('aria-label'));
   })()`), 8000, 'system_permissions_missing');
+  if (viaNotice) {
+    await poll(() => workbench.evaluate(`(() => {
+      const title = document.querySelector('.permission-heading h3');
+      if (!title || document.activeElement !== title) return false;
+      const {top, bottom} = title.getBoundingClientRect();
+      return top >= 0 && bottom <= window.innerHeight;
+    })()`), 4000, 'permissions_focus_missing');
+  }
   await workbench.evaluate(`Array.from(document.querySelectorAll('.system-permissions button')).find((button) =>
     button.textContent.trim() === '检查当前工作目录').click()`);
   const accessible = await poll(() => workbench.evaluate(`document.querySelector('.system-permissions [role="status"]')
@@ -243,8 +255,15 @@ async function verifySystemPermissions(workbench) {
       finally { await chmod(restricted, 0o700); }
     }
   } finally { await probe(workbench.workspace); }
+  if (viaNotice) {
+    await workbench.evaluate(`document.querySelector('.permission-heading button').click()`);
+    await poll(() => workbench.evaluate(`(() => {
+      const input = document.querySelector('.composer-textarea');
+      return input && document.activeElement === input && input.value === ${JSON.stringify(original)};
+    })()`), 5000, 'composer_not_restored_after_permissions');
+  }
   const expectedRows = process.platform === 'darwin' ? ['打开辅助功能设置', '打开屏幕录制设置', '打开输入监控设置', '打开完全磁盘访问权限设置'] : [];
-  return { status: 'permissions_settings_verified', evidence: {
+  return { status: 'permissions_settings_verified', coverage: viaNotice ? 'chat-shortcut' : 'settings', evidence: {
     platformControls: JSON.stringify(rows) === JSON.stringify(expectedRows),
     workspaceAccessChecked: accessible === true,
     missingWorkspaceDistinguished: missingDistinguished,
@@ -856,7 +875,9 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
     { id: 'plan-no-write', route: 'api-fixture', expected: 'verification',
       run: () => verifyReadOnlyPlan({ workbench, fixture, begin, step, artifact }) },
     { id: 'lost-prompt-receipt', route: 'api-fixture', expected: 'verification',
-      run: () => verifyLostPromptReceipt({ workbench, fixture, begin, step, artifact, restart, timeoutMs: config.timeoutMs }) }
+      run: () => verifyLostPromptReceipt({ workbench, fixture, begin, step, artifact, restart, timeoutMs: config.timeoutMs }) },
+    { id: 'workbench-draft-recovery', route: 'workbench', expected: 'verification',
+      run: () => verifyWorkbenchDrafts({ workbench, fixture, begin, artifact, restart, timeoutMs: config.timeoutMs }) }
   ];
 }
 

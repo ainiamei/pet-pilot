@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import {
   app,
   BrowserWindow,
@@ -11,6 +12,7 @@ import {
   nativeImage,
   nativeTheme,
   protocol,
+  safeStorage,
   screen,
   shell,
   Tray
@@ -81,6 +83,7 @@ import { listPersonalPresetFolders, LocalKnowledgeBase } from './rag/localKnowle
 import { exportMarkdownDocument, isDocumentFormat, type OfficeDocumentFormat } from './export/documentExporter';
 import { savePastedImage } from './store/imageAttachments';
 import { AppStore } from './store/appStore';
+import { WorkbenchDrafts } from './store/workbenchDrafts';
 import { CanvasStore } from './store/canvasStore';
 import { AppUpdaterManager, DEFAULT_ECS_UPDATE_FEED_URL } from './updater/autoUpdater';
 import { RealtimeScreenCompanion } from './voice/realtimeCompanion';
@@ -170,6 +173,7 @@ if (!hasSingleInstanceLock) {
 }
 
 let store: AppStore;
+let workbenchDrafts: WorkbenchDrafts;
 let licenseStore: OfflineLicenseStore;
 let osDriver: OSDriver;
 let somAnnotator: SoMAnnotator;
@@ -632,8 +636,13 @@ function createWorkbenchWindow(showImmediately = true): void {
     }
   });
   registerTextContextMenu(workbenchWindow);
+  workbenchWindow.webContents.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) workbenchDrafts.flushSync();
+  });
+  workbenchWindow.webContents.on('render-process-gone', () => workbenchDrafts.flushSync());
 
   workbenchWindow.on('close', (e) => {
+    workbenchDrafts.flushSync();
     if (!isQuitting) {
       // Keep running in background alongside Desktop Pet!
       e.preventDefault();
@@ -1655,6 +1664,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
 
   registerSessionIpc({
     store,
+    onSessionDeleted: () => workbenchDrafts.pruneDeletedSessions(),
     isBusy: () => orchestrator.isBusy(),
     ownsSession: (id) => durableTasks.ownsSession(id),
     broadcastToAll,
@@ -1773,6 +1783,23 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
   // Queue bodies belong to the local workbench. Other windows receive only list metadata.
   const fromWorkbench = (event: Electron.IpcMainInvokeEvent) =>
     event.sender === workbenchWindow?.webContents && event.senderFrame === event.sender.mainFrame;
+  // Drafts may contain unsent private text. A navigation in the workbench must
+  // not grant a different document access to an existing archive.
+  const renderer = process.env['ELECTRON_RENDERER_URL'];
+  const workbenchPage = !app.isPackaged && renderer
+    ? new URL(renderer + '/workbench/index.html').href
+    : pathToFileURL(path.join(__dirname, '../renderer/workbench/index.html')).href;
+  const canAccessDrafts = (event: Electron.IpcMainInvokeEvent) =>
+    fromWorkbench(event) && event.senderFrame?.url?.split(/[?#]/, 1)[0] === workbenchPage;
+  const draftAccessDenied = { ok: false, error: '请在工作台管理草稿。' };
+  ipcMain.handle('pilot:load-workbench-drafts', (event) =>
+    canAccessDrafts(event) ? workbenchDrafts.load() : draftAccessDenied);
+  ipcMain.handle('pilot:save-workbench-drafts', (event, archive: unknown, flush?: unknown) => {
+    if (!canAccessDrafts(event)) return draftAccessDenied;
+    const pending = workbenchDrafts.save(archive, flush);
+    if (isQuitting) workbenchDrafts.flushSync();
+    return pending;
+  });
   ipcMain.handle('pilot:get-live-command', (event, sessionId: unknown, messageId: unknown) =>
     fromWorkbench(event) ? liveCommands.read(sessionId, messageId) : null);
   ipcMain.handle('pilot:get-queued-turns', (event, sessionId: unknown) =>
@@ -2405,6 +2432,7 @@ app.whenReady().then(() => {
   }
   store = new AppStore();
   const dataDir = path.join(app.getPath('userData'), 'petpilot-data');
+  workbenchDrafts = new WorkbenchDrafts(path.join(dataDir, 'workbench-drafts.json'), safeStorage, (id) => Boolean(store.getSession(id)));
   licenseStore = new OfflineLicenseStore(dataDir);
   canvasStore = new CanvasStore(dataDir);
   harnessReplay = new HarnessReplayGate(path.join(dataDir, 'harness-replay.json'));
@@ -2800,6 +2828,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  workbenchDrafts?.flushSync();
   tabHandoff.close();
   customPets?.cancel();
   stopBundledVision();

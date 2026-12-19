@@ -417,7 +417,8 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
     (latestTurn?.content ? '正在回复…' : '正在准备回复…');
   const submitPending = Boolean(pendingTurn && !pendingTurn.executionId);
   const hasFiles = Boolean(attachments.length || pastedImages.length);
-  const submitDisabled = !desktopAvailable || submitPending || steeringPending || pastingImages || compacting ||
+  const submitDisabled = !desktopAvailable || model.draftStorage === 'loading' || model.checkingDraft ||
+    model.needsWorkspace || model.missingSkill || submitPending || steeringPending || pastingImages || compacting ||
     Boolean(replayingSkill) || (!promptInput.trim() && !hasFiles) || Boolean(stopTurnId && stopping === stopTurnId);
   const queueNext = (turnRunning || queuedTurnCount > 0) && !promptInput.trimStart().startsWith('/') && !researchPlan;
   const submitComposer = () => {
@@ -595,27 +596,11 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         <div className="workbench-context-note" role="status">网页界面预览。任务执行和受控浏览器在 PetPilot 桌面 App 中可用。</div>
       )}
       {desktopAvailable && model.permissions.platform === 'darwin' && (!model.permissions.accessibility || !model.permissions.screenRecording) && (
-        <div className="workbench-context-note" role="status" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <span>
-            ⚠️ 当前运行实例缺少 macOS {[!model.permissions.accessibility && '辅助功能', !model.permissions.screenRecording && '屏幕录制'].filter(Boolean).join('与')}权限（建议先点「一键固化至 /Applications」清理旧副本，再拖入系统隐私列表并重启，一次授权永久有效）：
+        <div className="workbench-context-note desktop-permission-note">
+          <span role="status">
+            桌面操作需要{[!model.permissions.accessibility && '辅助功能', !model.permissions.screenRecording && '屏幕录制'].filter(Boolean).join('和')}权限
           </span>
-          <button type="button" className="link-btn" onClick={async () => {
-            flashBanner('正在安装至 /Applications/PetPilot.app 并清理重复旧副本…');
-            const res = await window.pilotAPI.installCanonicalApp({ relaunch: true });
-            flashBanner(res.ok ? `已固化至 /Applications/PetPilot.app（清理 ${res.cleanedDuplicates.length} 个旧副本），正在重启…` : `固化失败：${res.error || '未知错误'}`);
-          }}>🚀 一键固化至 /Applications</button>
-          <button type="button" className="link-btn" onClick={() => void window.pilotAPI.revealRunningApp()}>📂 定位当前应用</button>
-          {!model.permissions.accessibility && (
-            <button type="button" className="link-btn" onClick={() => void window.pilotAPI.requestPermissions('accessibility')}>开启辅助功能</button>
-          )}
-          {!model.permissions.screenRecording && (
-            <button type="button" className="link-btn" onClick={() => void window.pilotAPI.requestPermissions('screen-recording')}>开启屏幕录制</button>
-          )}
-          <button type="button" className="link-btn" onClick={() => void window.pilotAPI.relaunchApp()}>🔄 授权后重启生效</button>
-          <button type="button" className="link-btn" onClick={async () => {
-            const next = await window.pilotAPI.checkPermissions();
-            if (next) model.setPermissions(next);
-          }}>刷新状态</button>
+          <button type="button" className="link-btn" onClick={model.openPermissionSettings}>管理权限</button>
         </div>
       )}
       {runningElsewhere && (
@@ -970,6 +955,23 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         )}
         {desktopAvailable && currentSessionId && <TurnQueue key={currentSessionId} sessionId={currentSessionId}
           summaries={model.queuedTurns} edit={model.queueEdit} onEdit={(queueEdit) => updateDraft({ queueEdit })} />}
+        {model.draftStorage === 'unreadable' && <div className="draft-warning" role="alert">
+          无法读取加密草稿。旧内容已保留，当前输入仅在窗口内有效。
+          <button type="button" className="link-btn" onClick={() => {
+            if (window.confirm('要清除无法读取的全部本地草稿吗？此操作无法撤销。聊天记录和正在运行的任务会保留。')) void model.resetUnreadable();
+          }}>清除损坏的草稿</button>
+        </div>}
+        {model.draftStorage === 'error' && <div className="draft-warning" role="alert">
+          草稿没有保存。请检查可用空间，或减少草稿和附件数量。
+        </div>}
+        {model.needsWorkspace && <div className="draft-warning" role="alert">
+          工作目录已更改。确认后才会在当前目录发送。
+          <button type="button" className="link-btn" onClick={model.acceptWorkspace}>改用 {model.workspacePath}</button>
+        </div>}
+        {model.missingSkill && <div className="draft-warning" role="alert">
+          草稿中选择的技能暂不可用。
+          <button type="button" className="link-btn" onClick={() => updateDraft({ skillId: undefined })}>移除技能</button>
+        </div>}
         <div className="composer-box">
           {(attachments.length > 0 || pastedImages.length > 0) && (
             <div className="attach-pills composer-attachments">
@@ -1198,6 +1200,17 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
               </button>
             </div>
             <div className="composer-actions">
+              {model.hasCurrentDraft && !submitPending && !steeringPending && !model.checkingDraft && (
+                <button type="button" className="draft-clear" aria-label="清空当前草稿"
+                  disabled={pastingImages || isRecordingVoice}
+                  title={model.draftStorage === 'saved' ? '草稿在本机加密保存。点击清空当前草稿' : '点击清空当前草稿'}
+                  onClick={() => {
+                    if (!model.unconfirmedPrompt || window.confirm('上次提交还没有核实。清空草稿会移除本次查询入口，已提交的任务仍会执行。确定清空吗？')) model.clearCurrentDraft();
+                  }}>
+                  <span>{model.draftStorage === 'memory' ? '仅本次保留' : '草稿'}</span>
+                  <WorkbenchIcon name="close" />
+                </button>
+              )}
               {stopTurn && (
                 <button
                   type="button"
@@ -1240,7 +1253,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 }}
               >
                 <span>{steeringPending ? '补充中…' : submitPending ? '正在提交…' :
-                  model.retryingPrompt ? '核对并重试' : steerCurrentTurn ? '补充当前任务' : queueNext ? '排队' : '发送'}</span>
+                  model.checkingDraft ? '正在核对…' : model.retryingPrompt ? '核对并重试' : steerCurrentTurn ? '补充当前任务' : queueNext ? '排队' : '发送'}</span>
                 <WorkbenchIcon name="send" />
               </button>
             </div>
@@ -1248,9 +1261,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         </div>
         {(composerError || model.unconfirmedPrompt) && (
           <div className="composer-feedback" role="alert">
-            {composerError || (submitPending ? '正在核对原任务…' : '上次提交尚未确认。')}
+            {composerError || (submitPending || model.checkingDraft ? '正在核对原任务…' : '上次提交尚未确认。')}
             {model.unconfirmedPrompt && (
-              <button type="button" className="btn btn-ghost check-submission" disabled={submitPending || pastingImages || compacting || steeringPending}
+              <button type="button" className="btn btn-ghost check-submission" disabled={submitPending || model.checkingDraft || pastingImages || compacting || steeringPending}
                 onClick={() => void model.checkSubmission()} title="只读取原任务的状态，不会重新发送">
                 只查结果 · {model.unconfirmedPrompt.slice(0, 24)}{model.unconfirmedPrompt.length > 24 ? '…' : ''}
               </button>

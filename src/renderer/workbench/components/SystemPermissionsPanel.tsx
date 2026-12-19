@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CanonicalBundleStatus, MacSystemPermission, SystemPermissions, WorkspaceAccessCheck } from '../../../shared/types';
 
 const workspaceStatus: Record<WorkspaceAccessCheck['status'], string> = {
@@ -7,11 +7,19 @@ const workspaceStatus: Record<WorkspaceAccessCheck['status'], string> = {
   unavailable: '当前工作目录不可用。请确认目录仍存在，或重新选择。'
 };
 
-export function SystemPermissionsPanel({ permissions, setPermissions, workspaceDir }: {
+export function SystemPermissionsPanel({ permissions, setPermissions, workspaceDir, backToDraft }: {
+  backToDraft?: () => void;
   permissions: SystemPermissions;
   setPermissions: (value: SystemPermissions) => void;
   workspaceDir: string;
 }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const fromChat = Boolean(backToDraft);
+  useEffect(() => {
+    if (!fromChat) return;
+    heading.current?.focus({ preventScroll: true });
+    heading.current?.scrollIntoView({ block: 'start' });
+  }, [fromChat]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -48,25 +56,28 @@ export function SystemPermissionsPanel({ permissions, setPermissions, workspaceD
 
   return (
     <div className="system-permissions">
-      <h3 className="settings-subhead">系统授权与固定路径签名固化</h3>
+      <div className="permission-heading">
+        <h3 className="settings-subhead" ref={heading} tabIndex={-1}>系统权限</h3>
+        {backToDraft && <button type="button" className="link-btn" onClick={backToDraft}>返回聊天</button>}
+      </div>
       {permissions.platform === 'darwin' && <>
-        <p className="settings-hint">固定安装在 <code>/Applications/PetPilot.app</code> 并清理散落副本后，macOS 隐私授权一次即可长期稳定生效。</p>
+        <p className="settings-hint">请在系统设置中选中当前使用的 PetPilot。更换应用副本或更新后若仍提示缺少权限，可重新核对并刷新状态。</p>
         {bundleInfo && (
           <div style={{ margin: '8px 0 12px', padding: '10px 12px', borderRadius: 8, background: bundleInfo.isCanonical && bundleInfo.duplicateBundles.length === 0 ? 'var(--panel-2, rgba(34,197,94,0.08))' : 'var(--warning-bg)', border: '1px solid var(--line)', fontSize: 12, lineHeight: 1.6 }}>
             <div>
-              <strong>{bundleInfo.isCanonical ? '✅ 已运行在唯一标准路径：' : '📍 当前运行实例路径：'}</strong>
+              <strong>当前应用路径 </strong>
               <code>{bundleInfo.currentBundlePath}</code>
             </div>
             <div>
-              <strong>🔐 签名身份：</strong>
+              <strong>签名身份 </strong>
               <span>{bundleInfo.signingIdentity}</span>
               {bundleInfo.cdHash && <span style={{ marginLeft: 8, opacity: 0.75 }}>CDHash: <code>{bundleInfo.cdHash.slice(0, 12)}…</code></span>}
             </div>
             {(!bundleInfo.isCanonical || bundleInfo.duplicateBundles.length > 0) && (
               <div style={{ marginTop: 4, color: 'var(--danger-text)' }}>
-                {!bundleInfo.isCanonical && <div>⚠️ 当前未从固定路径 <code>/Applications/PetPilot.app</code> 启动；建议点击下方「🚀 一键安装/迁移至 /Applications 并清理旧副本」。</div>}
+                {!bundleInfo.isCanonical && <div>当前应用在「应用程序」目录之外。可点「在访达中显示当前应用」核对授权对象。</div>}
                 {bundleInfo.duplicateBundles.length > 0 && (
-                  <div>⚠️ 检测到本机还存在 {bundleInfo.duplicateBundles.length} 个重复 <code>PetPilot.app</code> 副本（会导致 macOS 辅助功能/录屏开关绑错对象）。一键安装或清理会将旧副本安全移至废纸篓并注销残影。</div>
+                  <div>检测到 {bundleInfo.duplicateBundles.length} 个其他副本。清理前请确认不再需要这些副本。</div>
                 )}
               </div>
             )}
@@ -92,21 +103,25 @@ export function SystemPermissionsPanel({ permissions, setPermissions, workspaceD
           {(!bundleInfo?.isCanonical || (bundleInfo?.duplicateBundles.length ?? 0) > 0) && (
             <button type="button" className="btn btn-primary" disabled={busy}
               onClick={() => void run(async () => {
+                const warning = bundleInfo?.isCanonical
+                  ? '确认清理其他 PetPilot 应用副本并校验当前签名吗？'
+                  : '确认安装到「应用程序」、清理其他 PetPilot 应用副本并重新启动吗？';
+                if (!window.confirm(warning)) return;
                 const res = await window.pilotAPI.installCanonicalApp({ relaunch: !bundleInfo?.isCanonical });
                 if (!res.ok) throw new Error(res.error || '安装失败');
-                setNotice(`已固化至 ${res.canonicalPath}，清理了 ${res.cleanedDuplicates.length} 个旧副本${res.relaunching ? '，正在切换至标准应用重启…' : '。'}`);
+                setNotice(`已安装至 ${res.canonicalPath}，清理了 ${res.cleanedDuplicates.length} 个旧副本${res.relaunching ? '，正在切换至标准应用重启…' : '。'}`);
                 refreshBundleInfo();
               }, '安装至 /Applications/PetPilot.app 失败，请检查 /Applications 写入权限。')}>
-              🚀 {bundleInfo?.isCanonical ? `清理 ${bundleInfo.duplicateBundles.length} 个旧副本并校验签名` : '一键安装/迁移至 /Applications 并清理旧副本'}
+              {bundleInfo?.isCanonical ? `清理 ${bundleInfo.duplicateBundles.length} 个旧副本并校验签名` : '安装到「应用程序」并清理其他副本'}
             </button>
           )}
           <button type="button" className="btn btn-ghost" disabled={busy}
             onClick={() => void window.pilotAPI?.revealRunningApp?.()}>
-            📂 在访达定位标准应用 (拖入系统权限)
+            在访达中显示当前应用
           </button>
           <button type="button" className="btn btn-ghost" disabled={busy}
             onClick={() => void window.pilotAPI?.relaunchApp?.()}>
-            🔄 授权后重启生效
+            重新启动 PetPilot
           </button>
           <button type="button" className="btn btn-ghost" disabled={busy}
             onClick={() => void run(async () => {

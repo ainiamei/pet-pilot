@@ -440,9 +440,15 @@ async function check() {
     'PASS Spotlight reconciles lost receipts without duplicate submission, stale stops or cross-session answers'
   );
   ipcMain.removeHandler('pilot:prompt-receipt');
+  const memoryDrafts = () => ({ ok: true, persistent: false });
+  ipcMain.handle('pilot:load-workbench-drafts', memoryDrafts);
+  ipcMain.handle('pilot:save-workbench-drafts', memoryDrafts);
   await require('./chat-copy.cjs')(win, root, scratch, copied);
   await require('./activation-ui.cjs')(win, root, scratch, copied);
   await require('./pet-dispatch.cjs')(win, root, scratch);
+  ipcMain.removeHandler('pilot:load-workbench-drafts');
+  ipcMain.removeHandler('pilot:save-workbench-drafts');
+  await require('./chat-draft-recovery.cjs')(win, scratch);
   win.destroy();
 }
 

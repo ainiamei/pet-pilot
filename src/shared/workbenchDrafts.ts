@@ -1,0 +1,195 @@
+import { BROWSER_PROFILES, type BrowserProfile, type ExecutionMode } from './types';
+
+export interface DraftImage {
+  path: string;
+  preview: string;
+  label: string;
+}
+
+export interface DraftContents {
+  promptRevision?: number;
+  attachments: string[];
+  images: DraftImage[];
+  mode: ExecutionMode;
+  skillId?: string;
+}
+
+export interface PendingSubmission {
+  requestId: string;
+  key: string;
+  input: {
+    sessionId?: string;
+    prompt: string;
+    attachments: string[];
+    mode: ExecutionMode;
+    skillId?: string;
+    browserProfile?: BrowserProfile;
+    research?: { includeKnowledge: boolean; tabIds: string[]; approvedQueries?: string[] };
+  };
+  draft?: DraftContents;
+}
+
+export interface SavedDraft extends DraftContents {
+  prompt: string;
+  unconfirmed?: PendingSubmission;
+  workspaceDir?: string;
+}
+
+export interface DraftArchive {
+  activeId: string;
+  drafts: Record<string, SavedDraft>;
+}
+
+export function isBlankDraftId(id: string) {
+  return /^draft-\d{1,16}$/.test(id);
+}
+
+export function hasDraft(draft: SavedDraft): boolean {
+  return Boolean(
+    draft.prompt.trim() ||
+    draft.attachments.length ||
+    draft.images.length ||
+    draft.skillId ||
+    draft.unconfirmed
+  );
+}
+
+const modes: readonly ExecutionMode[] = [
+  'auto',
+  'chat',
+  'plan',
+  'safe_code',
+  'computer_use',
+  'deep_research',
+  'background'
+];
+
+function ensure(condition: unknown): asserts condition {
+  if (!condition) throw new Error('草稿格式无效或超出容量。');
+}
+
+function object(value: unknown): asserts value is Record<string, unknown> {
+  ensure(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function string(value: unknown, limit = 8192): string {
+  ensure(typeof value === 'string' && value.length <= limit && !value.includes('\0'));
+  return value;
+}
+
+function nonempty(value: unknown, limit?: number) {
+  const text = string(value, limit);
+  ensure(text.trim());
+  return text;
+}
+
+function strings(value: unknown, count: number) {
+  ensure(Array.isArray(value) && value.length <= count);
+  return value.map((item) => nonempty(item));
+}
+
+function mode(value: unknown) {
+  const found = modes.find((item) => item === value);
+  ensure(found);
+  return found;
+}
+
+function contents(value: Record<string, unknown>): DraftContents {
+  const { promptRevision, images, attachments, skillId } = value;
+  ensure(
+    promptRevision === undefined ||
+      (typeof promptRevision === 'number' && Number.isSafeInteger(promptRevision) && promptRevision >= 0)
+  );
+  ensure(Array.isArray(images) && images.length <= 4);
+  return {
+    attachments: strings(attachments, 20),
+    images: images.map((image: unknown) => {
+      object(image);
+      const preview = nonempty(image.preview, 160_000);
+      ensure(/^data:image\/(?:png|jpeg|gif|webp);base64,[a-zA-Z0-9+/]+={0,2}$/.test(preview));
+      return { path: nonempty(image.path), label: nonempty(image.label, 512), preview };
+    }),
+    mode: mode(value.mode),
+    ...(promptRevision !== undefined && { promptRevision }),
+    ...(skillId !== undefined && { skillId: nonempty(skillId, 512) })
+  };
+}
+
+function pendingSubmission(value: unknown, id: string): PendingSubmission {
+  object(value);
+  const { requestId, input, draft } = value;
+  ensure(
+    typeof requestId === 'string' &&
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(requestId)
+  );
+  object(input);
+  ensure(input.sessionId === (isBlankDraftId(id) ? undefined : id));
+  const key = 'workbench:' + id + (draft ? ':composer' : ':action');
+  ensure(value.key === key);
+  const browserProfile = BROWSER_PROFILES.find((item) => item === input.browserProfile);
+  ensure(input.browserProfile === undefined || browserProfile);
+  const execution = mode(input.mode);
+  let research: PendingSubmission['input']['research'];
+  if (input.research !== undefined) {
+    const source = input.research;
+    object(source);
+    ensure(execution === 'deep_research' && typeof source.includeKnowledge === 'boolean');
+    research = {
+      includeKnowledge: source.includeKnowledge,
+      tabIds: strings(source.tabIds, 6),
+      ...(source.approvedQueries !== undefined && { approvedQueries: strings(source.approvedQueries, 6) })
+    };
+  }
+  const attachments = strings(input.attachments, 20);
+  let snapshot: DraftContents | undefined;
+  if (draft !== undefined) {
+    object(draft);
+    snapshot = contents(draft);
+    const files = [...snapshot.attachments, ...snapshot.images.map((image) => image.path)];
+    ensure(attachments.length === files.length && files.every((file, index) => file === attachments[index]));
+  } else ensure(attachments.length === 0);
+  return {
+    requestId,
+    key,
+    ...(snapshot && { draft: snapshot }),
+    input: {
+      prompt: nonempty(input.prompt, 512_000),
+      attachments,
+      mode: execution,
+      ...(input.sessionId !== undefined && { sessionId: id }),
+      ...(input.skillId !== undefined && { skillId: nonempty(input.skillId, 512) }),
+      ...(browserProfile && { browserProfile }),
+      ...(research && { research })
+    }
+  };
+}
+
+// Only the composer crosses this boundary. Never persist chat logs, API settings,
+// voice buffers, progress flags or tool error messages with unsent text.
+export function parseDraftArchive(value: unknown): DraftArchive {
+  object(value);
+  object(value.drafts);
+  const entries = Object.entries(value.drafts);
+  const activeId = string(value.activeId, 128);
+  ensure(entries.length <= 100);
+  const drafts: Record<string, SavedDraft> = {};
+  const ids = new Set<string>();
+  for (const [id, raw] of entries) {
+    ensure(/^[a-zA-Z0-9_-]{1,128}$/.test(id) && !(id in Object.prototype) && id !== 'prototype');
+    if (id.startsWith('draft-')) ensure(isBlankDraftId(id));
+    object(raw);
+    const draft: SavedDraft = { prompt: string(raw.prompt, 512_000), ...contents(raw) };
+    if (raw.workspaceDir !== undefined) draft.workspaceDir = nonempty(raw.workspaceDir);
+    if (raw.unconfirmed !== undefined) {
+      const submission = pendingSubmission(raw.unconfirmed, id);
+      ensure(!ids.has(submission.requestId));
+      ids.add(submission.requestId);
+      draft.unconfirmed = submission;
+    }
+    if (hasDraft(draft)) drafts[id] = draft;
+  }
+  ensure(!activeId || Object.hasOwn(value.drafts, activeId));
+  const archive = { activeId: Object.hasOwn(drafts, activeId) ? activeId : '', drafts };
+  ensure(JSON.stringify(archive).length <= 4 * 1024 * 1024);
+  return archive;
+}

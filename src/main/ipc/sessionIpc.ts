@@ -14,6 +14,7 @@ export interface SessionIpcDeps {
   store: SessionIpcStoreLike;
   isBusy: () => boolean;
   ownsSession: (id: string) => boolean;
+  onSessionDeleted?: () => void;
   broadcastToAll: (channel: string, payload: unknown) => void;
   readGeneratedImage: (file: string) => Promise<string | null> | string | null;
   revealFile?: (file: string) => void;
@@ -43,6 +44,7 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
   ipc.handle('pilot:delete-session', (_e: unknown, id: string) => {
     if (deps.isBusy() || deps.ownsSession(id)) return false;
     deps.store.deleteSession(id);
+    deps.onSessionDeleted?.();
     return true;
   });
 

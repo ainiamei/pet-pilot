@@ -635,7 +635,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
           </label>
         </div>
 
-        <SystemPermissionsPanel permissions={permissions} setPermissions={setPermissions} workspaceDir={settings.workspaceDir} />
+        <SystemPermissionsPanel backToDraft={model.backToDraft} permissions={permissions} setPermissions={setPermissions} workspaceDir={settings.workspaceDir} />
         <EngineeringGovernancePanel workspaceDir={settings.workspaceDir} onNotify={flashBanner} />
       </section>
 

@@ -58,6 +58,20 @@ const requiredEvidence = {
     'conflictAfterRestart',
     'stableAfterRestart'
   ],
+  'workbench-draft-recovery': [
+    'persistent',
+    'draftsIsolated',
+    'activeRestored',
+    'otherRestored',
+    'imageRestored',
+    'noAutoSubmit',
+    'sentOnce',
+    'sentCleared',
+    'otherRetained',
+    'manualCleared',
+    'noReplay',
+    'fixtureOnly'
+  ],
   'browser-submission': ['browserActuallyLoaded', 'oneRealSubmission'],
   'file-delivery': ['exactBytes', 'linkedArtifact'],
   'false-completion-guard': ['completionWithheld', 'noFabricatedFile'],

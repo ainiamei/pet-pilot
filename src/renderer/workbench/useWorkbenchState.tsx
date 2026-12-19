@@ -28,7 +28,8 @@ import { commandChoices, type ComposerChoice } from './components/ComposerComman
 import { type ResearchSelection } from './components/ResearchOptionsPanel';
 
 import { type PreviewArtifact } from './components/RichMarkdownView';
-import type { QueueEdit } from './components/TurnQueue';
+import { hasDraft, isBlankDraftId, type PendingSubmission } from '../../shared/workbenchDrafts';
+import { consumeSubmission, emptyDraft, matchesSubmission, useDraftArchive, type ComposerDraft } from './useDraftArchive';
 
 
 
@@ -40,7 +41,6 @@ import { WorkbenchIcon } from './WorkbenchIcon';
 import type { WorkbenchIconName } from './WorkbenchIcon';
 
 import { RealtimeVadSession } from '../shared/realtimeVadSession';
-import type { PastedImage } from '../shared/pastedImages';
 import { WavVoiceRecorder } from '../shared/wavRecorder';
 
 declare global {
@@ -181,36 +181,6 @@ const navigation = [
 
 type Page = typeof navigation[number]['id'];
 
-interface PendingSubmission {
-  key: string;
-  input: {
-    sessionId?: string;
-    prompt: string;
-    attachments: string[];
-    mode: ExecutionMode;
-    skillId?: string;
-    browserProfile?: ControlledBrowserState['profile'];
-    research?: { includeKnowledge: boolean; tabIds: string[]; approvedQueries?: string[] };
-  };
-  draft?: Pick<ComposerDraft, 'promptRevision' | 'images' | 'attachments' | 'mode' | 'skillId'>;
-}
-
-interface ComposerDraft {
-  unconfirmed?: PendingSubmission;
-  prompt: string;
-  promptRevision?: number;
-  attachments: string[];
-  images: PastedImage[];
-  mode: ExecutionMode;
-  skillId?: string;
-  error: string;
-  steeringPending?: boolean;
-  pastingImages?: boolean;
-  queueEdit?: QueueEdit;
-}
-
-const emptyDraft: ComposerDraft = { prompt: '', attachments: [], images: [], mode: 'auto', error: '' };
-
 interface SubmittedTurn {
   prompt: string;
   attachments: string[];
@@ -221,6 +191,10 @@ export function useWorkbenchState() {
 
   const desktopAvailable = Boolean(window.pilotAPI);
   const [activeNav, setActiveNav] = useState<Page>('tasks');
+  const [fromConversation, setFromConversation] = useState(false);
+  useEffect(() => {
+    if (activeNav !== 'settings') setFromConversation(false);
+  }, [activeNav]);
   const [sidebarOpen, setSidebarOpen] = useState(() => window.localStorage.getItem('petpilot-sidebar-open') !== 'false');
   useEffect(() => {
     window.localStorage.setItem('petpilot-sidebar-open', String(sidebarOpen));
@@ -234,7 +208,8 @@ export function useWorkbenchState() {
   const [builtinSkills, setBuiltinSkills] = useState<AppSkillDefinition[]>([]);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [currentSessionId, selectSession] = useState('');
-  const [blankDraftId, setBlankDraftId] = useState('draft-0');
+  const [blankDraftId, setBlankDraftId] = useState(() => 'draft-' + Date.now());
+  const nextBlank = useRef(Number(blankDraftId.slice(6)));
   const selectionRevision = useRef(0);
   const draftTouched = useRef(false);
   const [submittedTurns, setSubmittedTurns] = useState<Record<string, SubmittedTurn>>({});
@@ -247,8 +222,26 @@ export function useWorkbenchState() {
     screenRecording: false
   });
 
-  const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
   const draftId = currentSessionId || blankDraftId;
+  const restoredActive = useRef('');
+  const restoreSelection = useCallback((id: string) => {
+    if (draftTouched.current || selectionRevision.current !== 0) return;
+    restoredActive.current = id;
+    if (isBlankDraftId(id)) {
+      nextBlank.current = Math.max(nextBlank.current, Number(id.slice(6)));
+      setBlankDraftId(id);
+    }
+    selectSession(isBlankDraftId(id) ? '' : id);
+  }, []);
+  const onRecovery = useCallback((id: string, destination: string) => {
+    if (restoredActive.current !== id || draftTouched.current || selectionRevision.current !== 0) return;
+    restoredActive.current = destination;
+    selectSession(destination);
+    setSaveBanner('已找回上次提交的任务，未重复发送。');
+    setTimeout(() => setSaveBanner(''), 3200);
+  }, []);
+  const { drafts, setDrafts, removeDraft, status: draftStorage, resetUnreadable, checking: checkingDraft } =
+    useDraftArchive(draftId, restoreSelection, onRecovery);
   const draft = drafts[draftId] ?? emptyDraft;
   const { prompt: promptInput, attachments, images: pastedImages, mode: execMode, error: composerError } = draft;
   const composerInput = useRef<HTMLTextAreaElement>(null);
@@ -271,10 +264,11 @@ export function useWorkbenchState() {
   ) => {
     draftTouched.current = true;
     const target = draftDestinations.current.get(id) ?? id;
-    setDrafts((all) => {
+    void setDrafts((all) => {
       const current = all[target] ?? emptyDraft;
       const patch = typeof change === 'function' ? change(current) : change;
       const next = { ...current, ...patch };
+      if (!hasDraft(current) && isBlankDraftId(target)) next.workspaceDir = settings?.workspaceDir;
       // Replacing text with the same words while IPC is in flight still creates a new draft.
       if (patch.prompt !== undefined) next.promptRevision = (current.promptRevision ?? 0) + 1;
       return { ...all, [target]: next };
@@ -299,10 +293,11 @@ export function useWorkbenchState() {
     requestAnimationFrame(() => composerInput.current?.focus());
   }, [desktopAvailable, setCurrentSessionId]);
   const handleNewSession = useCallback(() => {
-    openBlankDraft(`draft-${selectionRevision.current + 1}`);
+    nextBlank.current = Math.max(nextBlank.current + 1, Date.now());
+    openBlankDraft('draft-' + nextBlank.current);
   }, [openBlankDraft]);
   const savedDrafts = Object.entries(drafts).flatMap(([id, value]) => {
-    if (id === draftId || !/^draft-\d+$/.test(id)) return [];
+    if (id === draftId || !isBlankDraftId(id)) return [];
     const files = value.attachments.length + value.images.length;
     const prompt = value.prompt.trim();
     if (!prompt && !files && !value.skillId && !value.unconfirmed) return [];
@@ -538,7 +533,7 @@ export function useWorkbenchState() {
       if (Array.isArray(init.builtinSkills)) setBuiltinSkills(init.builtinSkills);
       if (Array.isArray(init.sessions)) {
         setSessions(init.sessions);
-        if (selectionRevision.current === 0 && !draftTouched.current) selectSession(init.sessions[0]?.id || '');
+        if (!restoredActive.current && selectionRevision.current === 0 && !draftTouched.current) selectSession(init.sessions[0]?.id || '');
       }
       if (init.permissions) setPermissions(init.permissions);
       if (Array.isArray(init.displays)) setDisplays(init.displays);
@@ -782,19 +777,32 @@ export function useWorkbenchState() {
     flashBanner(`📄 已导出交互式 HTML 回放：${res.filePath}`);
   };
 
-  const pendingDraft = draft.unconfirmed?.draft;
-  const retryingPrompt = Boolean(pendingDraft && pendingDraft.promptRevision === draft.promptRevision &&
-    pendingDraft.mode === draft.mode && pendingDraft.skillId === draft.skillId &&
-    pendingDraft.images === draft.images && pendingDraft.attachments === draft.attachments);
+  const retryingPrompt = matchesSubmission(draft, draft.unconfirmed);
+  const needsWorkspace = Boolean(!currentSessionId && draft.workspaceDir && settings?.workspaceDir &&
+    draft.workspaceDir !== settings.workspaceDir);
 
   const submitPrompt = async (submission: PendingSubmission, revision: number, checkOnly: boolean) => {
-    const { input, key, draft: sent } = submission;
+    const { input, key, draft: sent, requestId } = submission;
     const { prompt, attachments: files } = input;
+    const recover = draft.unconfirmed?.requestId === requestId;
     setSubmittedTurns((all) => ({ ...all, [draftId]: { prompt, attachments: files } }));
-    const result = await window.pilotAPI.sendAgentPrompt(input, key, checkOnly);
+    if (!recover) {
+      // The receipt can be lost as soon as the IPC crosses into the main process.
+      // Flush its ID and exact payload first, even when the debounce hasn't fired.
+      try {
+        await setDrafts((all) => ({
+          ...all,
+          [draftId]: { ...(all[draftId] ?? emptyDraft), unconfirmed: submission }
+        }), true);
+      } catch (error) {
+        updateDraft({ unconfirmed: draft.unconfirmed });
+        throw error;
+      }
+    }
+    const result = await window.pilotAPI.sendAgentPrompt(input, key, checkOnly, { requestId, recover });
+
     if (result?.ok === false) {
-      if (result.uncertain) updateDraft({ unconfirmed: submission });
-      else if (draft.unconfirmed === submission) updateDraft({ unconfirmed: undefined });
+      if (!result.uncertain && !recover) updateDraft({ unconfirmed: draft.unconfirmed });
       throw new Error(result.error || '提交失败，请稍后重试。');
     }
     const isolated = input.mode === 'background' || input.mode === 'deep_research';
@@ -831,17 +839,12 @@ export function useWorkbenchState() {
     }
     if (input.research?.approvedQueries && stillSelected) setResearchPlan(undefined);
     if (handoff && !currentSessionId && sent) draftDestinations.current.set(draftId, destination);
-    setDrafts((all) => {
-      const current = all[draftId] ?? emptyDraft;
-      const next = { ...current, error: '', unconfirmed: undefined };
-      if (sent) {
-        if (current.promptRevision === sent.promptRevision) next.prompt = '';
-        if (current.skillId === sent.skillId) next.skillId = undefined;
-        next.attachments = current.attachments.filter((file) => !sent.attachments.includes(file));
-        next.images = current.images.filter((image) => !sent.images.includes(image));
-        if (handoff && !currentSessionId) {
-          return { ...all, [draftId]: emptyDraft, [destination]: next };
-        }
+    void setDrafts((all) => {
+      const current = all[draftId];
+      if (!current || current.unconfirmed?.requestId !== requestId) return all;
+      const next = consumeSubmission(current, submission);
+      if (sent && handoff && !currentSessionId && !(all[destination] && hasDraft(all[destination]))) {
+        return { ...all, [draftId]: emptyDraft, [destination]: next };
       }
       return { ...all, [draftId]: next };
     });
@@ -857,7 +860,7 @@ export function useWorkbenchState() {
   };
 
   const handleSend = async (overridePrompt?: string, approvedQueries?: string[], overrideMode?: ExecutionMode, checkOnly = false) => {
-    if (!desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current.has(draftId) ||
+    if (checkingDraft || draftStorage === 'loading' || !desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current.has(draftId) ||
         steeringRequests.current.has(draftId)) return;
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
@@ -870,9 +873,11 @@ export function useWorkbenchState() {
     try {
       if (draft.unconfirmed && (checkOnly || (retryingPrompt && !overridePrompt))) {
         const profileChanged = browserState?.profile !== draft.unconfirmed.input.browserProfile;
-        await submitPrompt(draft.unconfirmed, revision, checkOnly || profileChanged);
+        await submitPrompt(draft.unconfirmed, revision, checkOnly || profileChanged || needsWorkspace);
         return;
       }
+      if (needsWorkspace) throw new Error('工作目录已切换，请先确认草稿要使用的目录。');
+      if (draft.skillId && !selectedSkill) throw new Error('原先选择的技能暂不可用。请重新选择或移除技能。');
       let activeMode: ExecutionMode = approvedQueries ? 'deep_research' : (overrideMode ?? execMode);
       if (/^\/plan(?:\s|$)/i.test(text)) {
         if (!text.replace(/^\/plan\s*/i, '').trim()) throw new Error('请在 /plan 后输入要规划的任务。');
@@ -934,9 +939,15 @@ export function useWorkbenchState() {
       const key = 'workbench:' + draftId + (action ? ':action' : ':composer');
       const input = { sessionId: currentSessionId || undefined, prompt: text, attachments: files, mode: activeMode,
         skillId: selectedSkill?.id, browserProfile: browserState?.profile, research };
+      const pending = draft.unconfirmed;
+      if (action && pending && pending.key === key && pending.input.prompt === input.prompt &&
+          pending.input.mode === input.mode && pending.input.skillId === input.skillId) {
+        await submitPrompt(pending, revision, pending.input.browserProfile !== input.browserProfile);
+        return;
+      }
       const { promptRevision, images, attachments: paths, skillId, mode } = draft;
       const snapshot = action ? undefined : { promptRevision, images, attachments: paths, skillId, mode };
-      await submitPrompt({ key, input, draft: snapshot }, revision, false);
+      await submitPrompt({ requestId: crypto.randomUUID(), key, input, draft: snapshot }, revision, false);
     } catch (error) {
       setSubmittedTurns((all) => {
         const next = { ...all };
@@ -1097,8 +1108,18 @@ export function useWorkbenchState() {
     newMcpDraft, newSkillDraft, parallelBoard, parallelGoalSeed, pastedImages, pastingImages, pendingTurn,
     permissions, petCreation, pluginState, presence, promptInput, realtimeState, realtimeVadRef, replaySkill,
     replayingSkill, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner,
-    openBlankDraft, savedDrafts, retryingPrompt,
-    unconfirmedPrompt: draft.unconfirmed?.input.prompt, checkSubmission: () => handleSend(undefined, undefined, undefined, true),
+    openPermissionSettings: () => { setFromConversation(true); setActiveNav('settings'); },
+    backToDraft: fromConversation ? () => {
+      setActiveNav('tasks');
+      requestAnimationFrame(() => composerInput.current?.focus({ preventScroll: true }));
+    } : undefined,
+    openBlankDraft, savedDrafts, retryingPrompt, checkingDraft, draftStorage, resetUnreadable,
+    removeDraft, hasCurrentDraft: hasDraft(draft),
+    savedSessionDrafts: new Set(Object.keys(drafts).filter(id => !isBlankDraftId(id) && hasDraft(drafts[id]))),
+    clearCurrentDraft: () => { removeDraft(draftId); setResearchPlan(undefined); composerInput.current?.focus(); },
+    missingSkill: Boolean(draft.skillId && !selectedSkill),
+    needsWorkspace, acceptWorkspace: () => updateDraft({ workspaceDir: settings?.workspaceDir, error: '' }),
+    unconfirmedPrompt: pendingEntry && !pendingEntry.executionId ? undefined : draft.unconfirmed?.input.prompt, checkSubmission: () => handleSend(undefined, undefined, undefined, true),
     queuedTurnCount: queuedTurns.length, queuedTurns, queueEdit: draft.queueEdit,
     scheduledTurn, selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
     setCommandIndex, setCommandsDismissed, setConnectionError, setCurrentSessionId, setDemoHint,

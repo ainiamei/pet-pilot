@@ -95,11 +95,13 @@ export const WorkbenchApp: React.FC = () => {
               <button type="button" className="thread-title" title={sess.title}
                 aria-current={activeNav === 'tasks' && sess.id === currentSessionId ? 'true' : undefined}
                 onClick={() => { setCurrentSessionId(sess.id); setActiveNav('tasks'); }}>
+                {model.savedSessionDrafts.has(sess.id) && <span className="thread-draft-hint">草稿</span>}
                 {sess.title}
               </button>
               <button type="button" className="thread-del" aria-label={`删除会话 ${sess.title}`}
                 onClick={async () => {
                   if (!await window.pilotAPI.deleteSession(sess.id)) return;
+                  model.removeDraft(sess.id);
                   setSessions((prev) => prev.filter((item) => item.id !== sess.id));
                   if (currentSessionId === sess.id) handleNewSession();
                 }}>

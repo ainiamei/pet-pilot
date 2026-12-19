@@ -65,6 +65,23 @@ interface Attempt {
   active?: Promise<unknown>;
 }
 
+interface SubmissionIdentity {
+  requestId: string;
+  recover: boolean;
+}
+
+function validIdentity(value: unknown): value is SubmissionIdentity {
+  return (
+    record(value) &&
+    Object.keys(value).length === 2 &&
+    Object.hasOwn(value, 'requestId') &&
+    Object.hasOwn(value, 'recover') &&
+    typeof value.recover === 'boolean' &&
+    typeof value.requestId === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value.requestId)
+  );
+}
+
 /**
  * One logical send owns an ID until acknowledged. A timeout may mean the task
  * is already running. Only a later explicit retry can submit again, with that ID.
@@ -76,14 +93,27 @@ export function createPromptSender(invoke: Invoke, timeoutMs = 8000, lookupMs = 
     try {
       const result = await bounded(invoke('pilot:prompt-receipt', input), lookupMs);
       if (matches(input, result, true)) return result;
-      if (record(result) && result.ok === false && result.notFound === true) return null;
+      // Only the main process's explicit miss permits another dispatch.
+      if (
+        record(result) &&
+        result.ok === false &&
+        result.notFound === true &&
+        Object.keys(result).length === 2
+      )
+        return null;
     } catch {
       // A missing bridge or a timeout cannot be treated as proof of non-delivery.
     }
     return pending(true);
   };
 
-  async function deliver(key: string, input: Payload, retry: boolean, draft: string, checkOnly: boolean) {
+  async function deliver(
+    key: string,
+    input: Payload,
+    lookupFirst: boolean,
+    draft: string,
+    checkOnly: boolean
+  ) {
     const confirm = (receipt: Payload) => {
       if (receipt.sessionMissing === true) {
         return { ok: false, error: '原任务已登记，但会话已删除。没有重新执行，请先核对操作结果。' };
@@ -91,7 +121,7 @@ export function createPromptSender(invoke: Invoke, timeoutMs = 8000, lookupMs = 
       if (receipt.ok === true) attempts.delete(key);
       return receipt;
     };
-    if (retry) {
+    if (lookupFirst) {
       const prior = await lookup(input);
       if (prior) return confirm(prior);
       if (checkOnly)
@@ -124,12 +154,19 @@ export function createPromptSender(invoke: Invoke, timeoutMs = 8000, lookupMs = 
     return recovered?.ok === true ? confirm(recovered) : pending(interrupted);
   }
 
-  return async (params: unknown, draft?: string, checkOnly = false): Promise<unknown> => {
-    if (!record(params)) return { ok: false, error: '发送参数无效。' };
+  return async (
+    params: unknown,
+    draft?: string,
+    checkOnly = false,
+    identity?: SubmissionIdentity
+  ): Promise<unknown> => {
+    if (!record(params) || typeof checkOnly !== 'boolean') return { ok: false, error: '发送参数无效。' };
     // Existing non-composer clients can supply their own durable request ID.
-    if (draft === undefined && !checkOnly) return invoke('pilot:send-prompt', params);
-    if (!nonempty(draft) || 'requestId' in params) return { ok: false, error: '提交标识无效。' };
-    const key = JSON.stringify([draft, params], (_name, value: unknown) =>
+    if (draft === undefined && !checkOnly && identity === undefined)
+      return invoke('pilot:send-prompt', params);
+    if (!nonempty(draft) || 'requestId' in params || (identity !== undefined && !validIdentity(identity)))
+      return { ok: false, error: '提交标识无效。' };
+    const key = JSON.stringify([draft, identity?.requestId, params], (_name, value: unknown) =>
       record(value)
         ? Object.fromEntries(
             Object.keys(value)
@@ -139,12 +176,13 @@ export function createPromptSender(invoke: Invoke, timeoutMs = 8000, lookupMs = 
         : value
     );
     const prior = attempts.get(key);
-    if (checkOnly && !prior) return { ok: false, error: '未找到待核对的提交，没有重新发送。' };
+    if (checkOnly && !prior && !identity) return { ok: false, error: '未找到待核对的提交，没有重新发送。' };
     if (prior?.active) return prior.active;
-    const attempt = prior ?? { requestId: crypto.randomUUID() };
+    const attempt = prior ?? { requestId: identity?.requestId ?? crypto.randomUUID() };
     attempts.set(key, attempt);
     const input = { ...params, requestId: attempt.requestId };
-    attempt.active = deliver(key, input, Boolean(prior), draft, checkOnly);
+    const lookupFirst = checkOnly || Boolean(prior) || identity?.recover === true;
+    attempt.active = deliver(key, input, lookupFirst, draft, checkOnly);
     try {
       return await attempt.active;
     } finally {

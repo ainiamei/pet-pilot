@@ -1,0 +1,340 @@
+const assert = require('node:assert/strict');
+const { randomBytes, randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { after, test } = require('node:test');
+const { buildSync } = require('esbuild');
+
+const root = path.resolve(__dirname, '..');
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-drafts-'));
+after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }));
+
+// Exercise the desktop's own authorization and deletion handlers without starting
+// a window, touching the real profile, or requesting access to the OS keychain.
+const source = fs.readFileSync(path.join(root, 'src/main/index.ts'), 'utf8');
+function section(start, end) {
+  const offset = source.indexOf(start);
+  const stop = source.indexOf(end, offset);
+  assert.ok(offset >= 0 && stop > offset, start);
+  return source.slice(offset, stop);
+}
+const stub = path.join(scratch, 'electron.cjs');
+fs.writeFileSync(stub, 'exports.ipcMain = {}; exports.app = {isPackaged: true};');
+const bundle = path.join(scratch, 'drafts.cjs');
+buildSync({
+  stdin: {
+    contents: [
+      "import {pathToFileURL} from 'node:url'; import path from 'node:path';",
+      "import {ipcMain,app} from 'electron'; import {registerSessionIpc} from './src/main/ipc/sessionIpc';",
+      "export {WorkbenchDrafts} from './src/main/store/workbenchDrafts';",
+      'export function register(workbenchDrafts, store) {',
+      'const handlers = new Map(); ipcMain.handle = (channel, fn) => handlers.set(channel, fn);',
+      'const orchestrator = {isBusy: () => false}, durableTasks = {ownsSession: () => false};',
+      'const broadcastToAll = () => {}, readGeneratedImage = () => null, isQuitting = false;',
+      'const workbenchWindow = {webContents: {mainFrame: {}}};',
+      section('registerSessionIpc({', "ipcMain.handle('pilot:remote-channels'"),
+      section('const fromWorkbench =', "ipcMain.handle('pilot:get-live-command'"),
+      'const sender = workbenchWindow.webContents; sender.mainFrame.url = workbenchPage;',
+      'return {handlers, sender}; }'
+    ].join('\n'),
+    resolveDir: root,
+    loader: 'ts'
+  },
+  outfile: bundle,
+  bundle: true,
+  alias: { electron: stub },
+  platform: 'node'
+});
+const { WorkbenchDrafts, register } = require(bundle);
+const empty = { activeId: '', drafts: {} };
+const saved = { ok: true, persistent: true };
+const memory = { ok: true, persistent: false };
+const compose = (prompt) => ({ prompt, attachments: [], images: [], mode: 'auto' });
+const one = (prompt, id = 'draft-0') => ({ activeId: id, drafts: { [id]: compose(prompt) } });
+
+function fixture(platform = process.platform) {
+  const dir = fs.mkdtempSync(path.join(scratch, 'profile-'));
+  const file = path.join(dir, 'workbench-drafts.json');
+  const sessions = new Set(['sess_1', 'sess_2']);
+  const secrets = new Map();
+  const storage = {
+    available: true,
+    backend: 'gnome_libsecret',
+    isEncryptionAvailable() {
+      return this.available;
+    },
+    getSelectedStorageBackend() {
+      return this.backend;
+    },
+    encryptString(plain) {
+      const opaque = randomBytes(32);
+      secrets.set(opaque.toString('hex'), plain);
+      return opaque;
+    },
+    decryptString(bytes) {
+      const plain = secrets.get(bytes.toString('hex'));
+      if (plain === undefined) throw new Error('unknown ciphertext');
+      return plain;
+    }
+  };
+  const open = () => new WorkbenchDrafts(file, storage, (id) => sessions.has(id), platform);
+  const drafts = open();
+  const ipc = register(drafts, { deleteSession: (id) => sessions.delete(id) });
+  const frame = { sender: ipc.sender, senderFrame: ipc.sender.mainFrame };
+  const load = (event = frame) => ipc.handlers.get('pilot:load-workbench-drafts')(event);
+  const save = (archive, flush, event = frame) =>
+    ipc.handlers.get('pilot:save-workbench-drafts')(event, archive, flush);
+  const remove = (id) => ipc.handlers.get('pilot:delete-session')(frame, id);
+  return { dir, file, sessions, storage, secrets, open, drafts, frame, load, save, remove };
+}
+
+test('only the workbench page in its main frame may read or replace an archive', async () => {
+  const { frame, load, save } = fixture();
+  const archive = one('保密草稿');
+  assert.deepEqual(await save(archive, true), saved);
+  const sender = { mainFrame: { ...frame.senderFrame } };
+  const events = [
+    { sender, senderFrame: sender.mainFrame },
+    { sender: frame.sender, senderFrame: { ...frame.senderFrame } },
+    { sender: frame.sender, senderFrame: null }
+  ];
+  for (const event of events) {
+    assert.equal(load(event).ok, false);
+    assert.equal((await save(empty, true, event)).ok, false);
+  }
+  const original = frame.senderFrame.url;
+  frame.senderFrame.url = 'https://example.invalid/workbench/index.html';
+  assert.equal(load().ok, false);
+  assert.equal((await save(empty, true)).ok, false);
+  frame.senderFrame.url = original + '#tasks';
+  assert.deepEqual(load(), { ...saved, archive });
+});
+
+test('coalesces rapid edits and persists only ciphertext, never the last draft as backup', async () => {
+  const { dir, file, secrets, open, save } = fixture();
+  const archive = one('第三版秘密内容 ☁️', 'sess_1');
+  const entry = archive.drafts.sess_1;
+  entry.attachments = ['/private/秘密资料.pdf'];
+  entry.images = [{ label: '截图', path: '/private/shot.png', preview: 'data:image/png;base64,YWJj' }];
+  entry.unconfirmed = {
+    key: 'workbench:sess_1:composer',
+    requestId: randomUUID(),
+    input: {
+      sessionId: 'sess_1',
+      prompt: '发送前的正文',
+      attachments: [...entry.attachments, entry.images[0].path],
+      mode: 'auto'
+    },
+    draft: { attachments: entry.attachments, images: entry.images, mode: 'auto' }
+  };
+  const replies = await Promise.all([save(one('第一版')), save(one('第二版')), save(archive)]);
+  assert.deepEqual(replies, [saved, saved, saved]);
+  assert.equal(secrets.size, 1);
+  assert.deepEqual(fs.readdirSync(dir), [path.basename(file)]);
+  const data = fs.readFileSync(file, 'utf8');
+  for (const value of [
+    entry.prompt,
+    entry.unconfirmed.requestId,
+    entry.attachments[0],
+    entry.images[0].preview,
+    'sess_1'
+  ]) {
+    assert.equal(data.includes(value), false);
+  }
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(open().load(), { ...saved, archive });
+  assert.deepEqual(await save(one('替换内容'), true), saved);
+  assert.deepEqual(fs.readdirSync(dir), [path.basename(file)]);
+  assert.deepEqual(await save(empty), saved);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(open().load(), saved);
+});
+
+test('immediate save, reload, exit and empty reset settle all queued edits with no later replay', async () => {
+  const { drafts, save, open, secrets, file } = fixture();
+  const first = save(one('早期输入'));
+  const latest = one('立即保存');
+  const flush = save(latest, true);
+  assert.deepEqual(open().load(), { ...saved, archive: latest });
+  assert.deepEqual(await Promise.all([first, flush]), [saved, saved]);
+  const typing = one('刷新时的草稿');
+  const beforeReload = save(typing);
+  const expected = structuredClone(typing);
+  typing.drafts['draft-0'].prompt = '调用后篡改';
+  const loaded = drafts.load();
+  assert.deepEqual(loaded, { ...saved, archive: expected });
+  loaded.archive.drafts['draft-0'].prompt = '读取后篡改';
+  assert.deepEqual(drafts.load(), { ...saved, archive: expected });
+  assert.deepEqual(await beforeReload, saved);
+  const beforeQuit = save(one('退出前'));
+  assert.deepEqual(drafts.flushSync(), saved);
+  assert.deepEqual(await beforeQuit, saved);
+  assert.deepEqual(open().load(), { ...saved, archive: one('退出前') });
+  const stale = save(one('旧消息'));
+  assert.deepEqual(await save(empty, true), saved);
+  assert.deepEqual(await stale, saved);
+  assert.equal(secrets.size, 3);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('deletion prunes pending, stored and later stale copies without removing other drafts', async () => {
+  const { load, save, open, remove, sessions, file } = fixture();
+  const archive = one('会话草稿', 'sess_1');
+  archive.drafts['draft-2'] = compose('未发送');
+  archive.drafts.sess_2 = compose('保留的会话');
+  await save(archive, true);
+  const typing = save(archive);
+  assert.equal(remove('sess_1'), true);
+  assert.deepEqual(await typing, saved);
+  const remaining = structuredClone(archive);
+  delete remaining.drafts.sess_1;
+  remaining.activeId = '';
+  assert.deepEqual(open().load(), { ...saved, archive: remaining });
+  await save(archive, true);
+  assert.deepEqual(load(), { ...saved, archive: remaining });
+  sessions.delete('sess_2');
+  const afterRestart = open().load();
+  assert.deepEqual(afterRestart.archive.drafts, { 'draft-2': compose('未发送') });
+  const newProcess = open();
+  assert.deepEqual(newProcess.load(), afterRestart);
+  await newProcess.save(one('已删除', 'sess_2'), true);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('malformed requests never displace a pending valid edit or persist non-composer state', async () => {
+  const { save, drafts, open, secrets } = fixture();
+  const archive = one('真实草稿');
+  const pending = save({ ...archive, apiKey: 'ignored', history: [1] });
+  for (const value of [
+    null,
+    {},
+    one('无效', 'constructor'),
+    one('无效', 'draft-x'),
+    { activeId: 'draft-1', drafts: {} },
+    one('a'.repeat(512001))
+  ]) {
+    assert.equal((await save(value, true)).ok, false);
+  }
+  assert.equal((await save(empty, 'true')).ok, false);
+  drafts.flushSync();
+  assert.deepEqual(await pending, saved);
+  assert.equal(secrets.size, 1);
+  assert.deepEqual(JSON.parse([...secrets.values()][0]), archive);
+  assert.deepEqual(open().load(), { ...saved, archive });
+});
+
+for (const reason of ['unavailable', 'basic_text', 'unknown', 'keychain-denied']) {
+  test('keeps drafts only in memory for ' + reason, async () => {
+    const { storage, save, load, open, secrets, file } = fixture('linux');
+    if (reason === 'unavailable') storage.available = false;
+    else if (reason === 'keychain-denied')
+      storage.encryptString = () => {
+        throw new Error('secret credentials');
+      };
+    else storage.backend = reason;
+    const archive = one('仅运行时');
+    assert.deepEqual(await save(archive, true), memory);
+    assert.deepEqual(load(), { ...memory, archive });
+    assert.equal(secrets.size, 0);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(open().load().archive, undefined);
+  });
+}
+
+test('temporary keychain unavailability does not overwrite an inaccessible archive', async () => {
+  const { storage, save, open, file } = fixture();
+  await save(one('原始内容'), true);
+  const bytes = fs.readFileSync(file);
+  storage.available = false;
+  const locked = open();
+  assert.deepEqual(locked.load(), memory);
+  assert.deepEqual(await locked.save(one('内存修改'), true), memory);
+  storage.available = true;
+  assert.deepEqual(await locked.save(empty, true), memory);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.deepEqual(open().load(), { ...saved, archive: one('原始内容') });
+});
+
+test('clearing a previously readable draft removes stale ciphertext after loss of keychain access', async () => {
+  const { storage, save, open, file } = fixture();
+  await save(one('已保存'), true);
+  storage.available = false;
+  assert.deepEqual(await save(one('新输入'), true), memory);
+  assert.deepEqual(await save(empty, true), memory);
+  assert.equal(fs.existsSync(file), false);
+  storage.available = true;
+  assert.deepEqual(open().load(), saved);
+});
+
+test('noncanonical ciphertext and invalid decrypted data are not silently recovered as empty', async () => {
+  const { file, storage, open } = fixture();
+  await open().save(one('旧草稿'), true);
+  const encoded = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const invalid = storage.encryptString(JSON.stringify({ drafts: null })).toString('base64');
+  for (const ciphertext of [encoded.ciphertext + '#', invalid]) {
+    const data = JSON.stringify({ version: 1, ciphertext });
+    fs.writeFileSync(file, data);
+    const drafts = open();
+    assert.equal(drafts.load().ok, false);
+    assert.equal((await drafts.save(one('新草稿'), true)).ok, false);
+    assert.equal(fs.readFileSync(file, 'utf8'), data);
+  }
+});
+
+test('a corrupt archive requires a reported read error followed by an explicit empty flush', async () => {
+  const { file, save, load, open, storage } = fixture();
+  const broken = 'not valid JSON';
+  fs.writeFileSync(file, broken);
+  assert.equal((await save(empty, true)).ok, false);
+  assert.equal(load().ok, false);
+  assert.equal((await save(one('不应覆盖'), true)).ok, false);
+  assert.equal((await save(empty, false)).ok, false);
+  assert.equal((await save(one(' '), true)).ok, false);
+  assert.equal(fs.readFileSync(file, 'utf8'), broken);
+  assert.deepEqual(await save(empty, true), saved);
+  assert.equal(fs.existsSync(file), false);
+  await save(one('恢复后'), true);
+  storage.decryptString = () => {
+    throw new Error('private-path-or-key');
+  };
+  const another = open();
+  const bytes = fs.readFileSync(file);
+  const failure = another.load();
+  assert.equal(failure.ok, false);
+  assert.doesNotMatch(failure.error, /private-path-or-key/);
+  assert.equal((await another.save(one('覆盖'), true)).ok, false);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
+
+test('a pending writer cannot replace a more recent disk revision', async () => {
+  const { save, open, file, drafts } = fixture();
+  await save(one('初始值'), true);
+  const stale = save(one('延迟更新'));
+  const fresh = open();
+  await fresh.save(one('较新的档案'), true);
+  const bytes = fs.readFileSync(file);
+  assert.equal(drafts.flushSync().ok, false);
+  assert.equal((await stale).ok, false);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.deepEqual(open().load(), { ...saved, archive: one('较新的档案') });
+});
+
+test('failed atomic replace preserves the old encrypted archive and permits retry', async () => {
+  const { save, open, file, drafts } = fixture();
+  await save(one('原始值'), true);
+  const bytes = fs.readFileSync(file);
+  const blocker = file + '.tmp.' + process.pid;
+  fs.mkdirSync(blocker);
+  try {
+    const pending = save(one('新值'));
+    assert.equal((await save(one('最新值'), true)).ok, false);
+    assert.equal((await pending).ok, false);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    assert.deepEqual(drafts.load(), { ...memory, archive: one('最新值') });
+  } finally {
+    fs.rmdirSync(blocker);
+  }
+  assert.deepEqual(drafts.flushSync(), saved);
+  assert.deepEqual(open().load(), { ...saved, archive: one('最新值') });
+});
