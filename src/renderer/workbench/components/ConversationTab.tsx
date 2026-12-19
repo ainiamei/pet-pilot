@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ConversationOptions } from './ConversationOptions';
 import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorkerStatus, ToolCallEntry } from '../../../shared/types';
 import { ComposerCommands } from './ComposerCommands';
 import { ResearchOptionsPanel } from './ResearchOptionsPanel';
@@ -10,6 +11,7 @@ import { copyText } from '../../shared/copyText';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { ToolbarButton, describeToolCall } from '../useWorkbenchState';
 import { WindowedMessage } from './WindowedMessage';
+import { useChatFind, type TranscriptJump } from './ChatFind';
 import { HunkApprovalModal } from './HunkApprovalModal';
 import { ProjectChecks } from './ProjectChecks';
 import { TurnQueue } from './TurnQueue';
@@ -351,7 +353,9 @@ function TurnActivity({ message, sessionId, plan, workers, model }: {
   </details>;
 }
 
-export default function ConversationTab({ model }: { model: WorkbenchState }) {
+export default function ConversationTab({ model, jump, onJumpHandled }: {
+  model: WorkbenchState; jump?: TranscriptJump; onJumpHandled?: () => void;
+}) {
   const {
     activePlan, attachments, browserState, chooseCommand, commandIndex, commandOptions,
     compactConversation, compacting, composerError, composerInput, currentSession, currentSessionId,
@@ -368,7 +372,11 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
   const [awayFromTail, setAwayFromTail] = useState(false);
-  const [stopping, setStopping] = useState('');
+  const [pendingStops, setPendingStops] = useState<Record<string, string>>({});
+  const pendingStop = pendingStops[currentSessionId];
+  // A reply may be visible before the first queue snapshot supplies its version.
+  const stopping = Boolean(stopTurnId && pendingStop && (pendingStop === stopTurnId ||
+    (latestTurn?.runStatus === 'running' && latestTurn.id === pendingStop && latestTurn.executionId === scheduledTurn?.id)));
   const pendingResume = useRef(false);
   const [resuming, setResuming] = useState(false);
   const [reviewPatchText, setReviewPatchText] = useState<string | null>(null);
@@ -419,7 +427,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
   const hasFiles = Boolean(attachments.length || pastedImages.length);
   const submitDisabled = !desktopAvailable || model.draftStorage === 'loading' || model.checkingDraft ||
     model.needsWorkspace || model.missingSkill || submitPending || steeringPending || pastingImages || compacting ||
-    Boolean(replayingSkill) || (!promptInput.trim() && !hasFiles) || Boolean(stopTurnId && stopping === stopTurnId);
+    Boolean(replayingSkill) || (!promptInput.trim() && !hasFiles) || stopping;
   const queueNext = (turnRunning || queuedTurnCount > 0) && !promptInput.trimStart().startsWith('/') && !researchPlan;
   const submitComposer = () => {
     if (submitDisabled) return;
@@ -456,12 +464,13 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
     if (viewport) viewport.scrollTop = viewport.scrollHeight;
   };
   useLayoutEffect(followLatest, [currentSessionId]);
+  const find = useChatFind({ session: currentSession, scroller, composerInput, jump, onJumpHandled });
   const followProgress = useCallback(() => {
     const viewport = scroller.current;
-    if (!viewport || !followTail.current || hasTextSelection(viewport)) return;
+    if (!viewport || find.active || !followTail.current || hasTextSelection(viewport)) return;
     if (viewport.querySelector('.command-panel[data-expanded="true"]:focus-within')) return;
     viewport.scrollTop = viewport.scrollHeight;
-  }, []);
+  }, [find.active]);
   useLayoutEffect(() => {
     if (!followTail.current) return;
     const frame = requestAnimationFrame(followProgress);
@@ -470,7 +479,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
 
   return (
     <>
-      <header className="wb-topbar">
+      <header className="wb-topbar conversation-header">
         <div className="topbar-start">
           {toolbarNavigation}
           <div className="topbar-title">
@@ -479,106 +488,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           </div>
         </div>
         <div className="topbar-actions" role="group" aria-label="窗口工具">
-          {desktopAvailable && settings && (
-            <>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ fontSize: 11, padding: '4px 9px', borderRadius: 999 }}
-                title="点击切换推理路由模式（自动兜底 / 仅本地 Qwen3.5-4B / 仅云端）"
-                onClick={async () => {
-                  const order: Array<'auto' | 'bundled' | 'configured'> = ['auto', 'bundled', 'configured'];
-                  const cur = settings.ai.modelMode || 'auto';
-                  const nextMode = order[(order.indexOf(cur) + 1) % order.length];
-                  const updated = await window.pilotAPI.updateSettings({ ai: { ...settings.ai, modelMode: nextMode } });
-                  setSettings(updated);
-                  const labels = { auto: '⚡ 自动模式（云端优先，本地 Qwen3.5-4B 兜底）', bundled: '🟢 仅本地 Qwen3.5-4B 离线模式', configured: '☁️ 仅云端 API 模式' };
-                  flashBanner(`已切换：${labels[nextMode]}`);
-                }}
-              >
-                {settings.ai.modelMode === 'bundled' ? '🟢 本地 Qwen3.5-4B' : settings.ai.modelMode === 'configured' ? '☁️ 仅云端' : '⚡ 自动/本地兜底'}
-              </button>
-              {settings.ai.modelMode !== 'configured' && (
-                <button
-                  type="button"
-                  className={settings.ai.localFastMode ? 'btn btn-primary' : 'btn btn-ghost'}
-                  style={{ fontSize: 11, padding: '4px 9px', borderRadius: 999 }}
-                  title="开启后关闭本地 4B 冗长思考链，首字响应提速约 3 倍"
-                  onClick={async () => {
-                    const nextFast = !settings.ai.localFastMode;
-                    const updated = await window.pilotAPI.updateSettings({ ai: { ...settings.ai, localFastMode: nextFast } });
-                    setSettings(updated);
-                    flashBanner(nextFast ? '已开启本地 4B 极速免思考模式' : '已恢复本地 4B 深度思考模式');
-                  }}
-                >
-                  {settings.ai.localFastMode ? '⚡ 极速:开' : '🧠 深度思考'}
-                </button>
-              )}
-              {currentSession?.worktree ? (
-                <>
-                  <span
-                    className="phase-badge"
-                    title={`隔离分支：${currentSession.worktree.branch}\n目录：${currentSession.worktree.worktreePath}`}
-                    style={{ fontSize: 11, background: 'rgba(34,197,94,0.14)', border: '1px solid rgba(34,197,94,0.35)' }}
-                  >
-                    🌿 {currentSession.worktree.branch.replace(/^petpilot\//, '')}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{ fontSize: 11, padding: '4px 8px', borderRadius: 999 }}
-                    disabled={isBusy || turnRunning}
-                    title="将当前隔离 Worktree 分支的全部改动安全合入主工作区并清理临时目录"
-                    onClick={async () => {
-                      const res = await window.pilotAPI.mergeSessionWorktree?.({
-                        sessionId: currentSession.id,
-                        cleanupAfterMerge: true
-                      });
-                      if (res?.session) useSession(res.session);
-                      flashBanner(res?.summary || 'Worktree 合并完成');
-                    }}
-                  >
-                    🔀 合入主分支
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{ fontSize: 11, padding: '4px 8px', borderRadius: 999, color: 'var(--danger-text)' }}
-                    disabled={isBusy || turnRunning}
-                    title="丢弃并移除此会话的隔离 Worktree"
-                    onClick={async () => {
-                      const res = await window.pilotAPI.removeSessionWorktree?.({
-                        sessionId: currentSession.id,
-                        deleteBranch: true
-                      });
-                      if (res?.session) useSession(res.session);
-                      flashBanner(res?.summary || '已移除隔离 Worktree');
-                    }}
-                  >
-                    移除隔离
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  style={{ fontSize: 11, padding: '4px 9px', borderRadius: 999 }}
-                  title="新建 Codex 风格独立 Git Worktree 隔离线程（不干扰主工作区）"
-                  onClick={async () => {
-                    const res = await window.pilotAPI.createWorktreeSession?.({});
-                    if (res?.ok && res.session) {
-                      useSession(res.session);
-                      flashBanner(`🌿 已创建隔离 Worktree 线程（分支：${res.session.worktree?.branch}）`);
-                    } else {
-                      flashBanner(res?.error || '创建隔离 Worktree 失败');
-                    }
-                  }}
-                >
-                  🌿 Worktree 线程
-                </button>
-              )}
-            </>
-          )}
+          <ConversationOptions key={currentSessionId} model={model} />
           {settings?.pet.ghostMode && (
             <ToolbarButton icon="pointer" label="恢复宠物点击" onClick={async () => {
               const next = await window.pilotAPI.updateSettings({ pet: { ...settings.pet, ghostMode: false } });
@@ -586,6 +496,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
               flashBanner('已恢复宠物点击');
             }} />
           )}
+          {currentSession && <ToolbarButton icon="search" label="在会话中查找" onClick={find.open}
+            shortcut={model.permissions.platform === 'darwin' ? 'Meta+F' : 'Control+F'}
+            expanded={Boolean(find.bar)} controls={find.bar ? 'chat-find' : undefined} />}
           <ToolbarButton icon="globe" label="打开受控浏览器" disabled={!desktopAvailable}
             onClick={() => window.pilotAPI.openControlledBrowser()} />
           <ToolbarButton icon="panel" label={showInspector ? '隐藏检视器' : '展开检视器'}
@@ -624,6 +537,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           <button type="button" className="btn btn-primary" disabled={resuming} onClick={resume}>我已完成，立即继续</button>
         </section>
       )}
+      {find.bar}
       <div className="chat-viewport">
       <div ref={scroller}
         className="chat-scroll"
@@ -645,7 +559,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         }}
       >
         {currentSession?.rollingSummary && (
-          <details className="context-summary">
+          <details key={currentSession.id} className="context-summary">
             <summary>早期会话摘要</summary>
             <div>{currentSession.rollingSummary}</div>
           </details>
@@ -678,6 +592,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         )}
         {currentSession?.messages.map((msg, index, history) => (
           <WindowedMessage key={currentSession.id + ':' + msg.id} defer={history.length > 80 && index < history.length - 12}
+            messageId={msg.id} pinned={find.messageId === msg.id}
             estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
             {() => msg.role === 'user' ? <ChatPrompt {...msg} notify={flashBanner} /> : (
               <div className="msg-assistant">
@@ -703,7 +618,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                         <span className={applied ? 'applied' : waiting ? 'pending' : 'unhandled'}>
                           {applied ? '已送入处理' : waiting ? '待处理' : '未处理'}
                         </span>
-                        <span>{note.text}</span>
+                        <span data-note-id={note.id}>{note.text}</span>
                         <CopyMessage text={note.text} label="复制补充要求" notify={flashBanner} />
                       </li>;
                     })}
@@ -938,7 +853,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           </div>
         </div>}
       </div>
-      {awayFromTail && <button type="button" className="chat-jump" onClick={followLatest}>
+      {awayFromTail && <button type="button" className="chat-jump" onClick={() => { find.close(); followLatest(); }}>
         <WorkbenchIcon name="down" /> 回到最新
       </button>}
       </div>
@@ -1211,19 +1126,22 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                   <WorkbenchIcon name="close" />
                 </button>
               )}
-              {stopTurn && (
+              {stopTurn && stopTurnId && (
                 <button
                   type="button"
                   className="btn stop-turn-button"
-                  disabled={stopping === stopTurnId}
+                  disabled={stopping}
                   onClick={async () => {
                     composerInput.current?.focus({ preventScroll: true });
-                    setStopping(stopTurnId ?? '');
-                    if (!await stopTurn()) setStopping('');
+                    setPendingStops((ids) => ({ ...ids, [currentSessionId]: stopTurnId }));
+                    if (!await stopTurn()) {
+                      setPendingStops((ids) => ids[currentSessionId] === stopTurnId
+                        ? { ...ids, [currentSessionId]: '' } : ids);
+                    }
                   }}
                 >
                   <WorkbenchIcon name="stop" />
-                  {stopping === stopTurnId ? '正在停止…' : '停止'}
+                  {stopping ? '正在停止…' : '停止'}
                 </button>
               )}
               {steerCurrentTurn && (

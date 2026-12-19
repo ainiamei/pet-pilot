@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import ConversationTab from './components/ConversationTab';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
+import type { TranscriptJump } from './components/ChatFind';
 import { ActivationGateModal } from './components/ActivationGateModal';
 import { useWorkbenchState, navigation } from './useWorkbenchState';
 
@@ -18,18 +19,21 @@ const SessionInspector = React.lazy(() => import('./components/SessionInspector'
 
 export const WorkbenchApp: React.FC = () => {
   const model = useWorkbenchState();
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [palette, setPalette] = useState<'commands' | 'history'>();
+  const [jump, setJump] = useState<TranscriptJump>();
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setPaletteOpen((open) => !open);
-      }
+      if (e.defaultPrevented || e.isComposing || e.altKey || e.repeat || !(e.metaKey || e.ctrlKey)) return;
+      const mode = e.shiftKey ? 'history' : 'commands';
+      if (e.key.toLowerCase() !== (e.shiftKey ? 'f' : 'k')) return;
+      if (!palette && document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+      e.preventDefault();
+      setPalette(palette === mode ? undefined : mode);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [palette]);
 
   const {
     activeNav, currentSessionId, desktopAvailable, displays, flashBanner, handleNewSession, isBusy, isUserVoicing,
@@ -58,7 +62,7 @@ export const WorkbenchApp: React.FC = () => {
         <button type="button" className="new-chat-button sidebar-new-chat" style={{ marginTop: 4, opacity: 0.9 }}
           aria-label="全局命令面板" title="打开全局命令面板（切换模型、沙箱、Worktree、Diff、会话）"
           aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+K' : 'Control+K'}
-          onClick={() => setPaletteOpen(true)}>
+          onClick={() => setPalette('commands')}>
           <WorkbenchIcon name="tasks" />
           <span>命令面板</span>
           <kbd aria-hidden="true">{permissions.platform === 'darwin' ? '⌘ K' : 'Ctrl K'}</kbd>
@@ -87,7 +91,15 @@ export const WorkbenchApp: React.FC = () => {
           ))}
         </nav>
 
-        <div className="thread-list-label" id="thread-list-label">会话</div>
+        <div className="thread-search">
+          <span className="thread-list-label" id="thread-list-label">会话</span>
+          <button type="button" className="icon-button" aria-label="搜索历史会话"
+            aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+Shift+F' : 'Control+Shift+F'}
+            title={permissions.platform === 'darwin' ? '搜索历史会话 (⇧⌘F)' : '搜索历史会话 (Ctrl+Shift+F)'}
+            onClick={() => setPalette('history')}>
+            <WorkbenchIcon name="search" />
+          </button>
+        </div>
         <div className="thread-list" aria-labelledby="thread-list-label">
           {sessions.length === 0 && <span className="thread-empty">暂无会话</span>}
           {sessions.map((sess) => (
@@ -202,7 +214,7 @@ export const WorkbenchApp: React.FC = () => {
         {activeNav === 'canvas' && (
           <React.Suspense fallback={<div className="page-scroll" role="status">正在载入画布…</div>}><CanvasStudioTab /></React.Suspense>
         )}
-        {activeNav === 'tasks' && <ConversationTab model={model} />}
+        {activeNav === 'tasks' && <ConversationTab model={model} jump={jump} onJumpHandled={() => setJump(undefined)} />}
         {activeNav === 'knowledge_base' && settings && <React.Suspense fallback={<div className="page-scroll" role="status">正在载入…</div>}><KnowledgeBaseTab model={model} /></React.Suspense>}
         {activeNav === 'plugins' && settings && <React.Suspense fallback={<div className="page-scroll" role="status">正在载入…</div>}><PluginsTab model={model} /></React.Suspense>}
 
@@ -220,7 +232,13 @@ export const WorkbenchApp: React.FC = () => {
       {/* Right Multi-Dimensional Inspector (with Time-Machine File Revert!) */}
       {activeNav === 'tasks' && showInspector && <React.Suspense fallback={<div className="page-scroll" role="status">正在载入…</div>}><SessionInspector model={model} /></React.Suspense>}
 
-      <CommandPaletteModal open={paletteOpen} onClose={() => setPaletteOpen(false)} model={model} />
+      <CommandPaletteModal key={palette} open={Boolean(palette)} historyOnly={palette === 'history'}
+        onClose={() => setPalette(undefined)} model={model}
+        onOpenHit={({ session, target }) => {
+          setCurrentSessionId(session.id);
+          setActiveNav('tasks');
+          setJump({ sessionId: session.id, target });
+        }} />
       {desktopAvailable && (
         <ActivationGateModal onActivated={() => {
           flashBanner('设备已激活');

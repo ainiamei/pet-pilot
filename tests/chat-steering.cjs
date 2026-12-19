@@ -28,6 +28,7 @@ module.exports = async function checkSteering(wc) {
   const lookups = [];
   let lookup = () => ({ ok: false, notFound: true });
   const stops = [];
+  const deferredStops = [];
   const handlers = {
     'pilot:get-init-state': () => ({
       sessions: [session('a'), session('b')],
@@ -37,7 +38,11 @@ module.exports = async function checkSteering(wc) {
     'pilot:claude-commands-list': () => [],
     'pilot:background-tasks': () => [],
     'pilot:turn-checkpoint-record': () => true,
-    'pilot:cancel-background-task': (_event, id) => stops.push(id),
+    'pilot:cancel-background-task': (_event, id, target) => {
+      stops.push(id);
+      if (id === 'task-interrupt') return new Promise((resolve) => deferredStops.push({ target, resolve }));
+      return true;
+    },
     'pilot:save-pasted-image': () => ({
       ok: true,
       image: {
@@ -409,6 +414,44 @@ module.exports = async function checkSteering(wc) {
     await until(() =>
       js("document.querySelector('.composer-feedback')?.innerText.includes('规划请求未入队')")
     );
+    // Until the first task list arrives the only available run identity is the assistant message.
+    const stop = "document.querySelector('.stop-turn-button')";
+    wc.send('pilot:session-updated', session('interrupt'));
+    await switchTo('interrupt');
+    await type('继续保留这份草稿');
+    await js(stop + '.click()');
+    await until(() => deferredStops.length === 1);
+    assert.deepEqual(deferredStops[0].target, {
+      sessionId: 'interrupt',
+      assistantMessageId: 'answer-interrupt'
+    });
+    wc.send('pilot:background-updated', [
+      { sessionId: 'interrupt', id: 'task-interrupt', status: 'running', queueVersion: 'late-first-list' }
+    ]);
+    wc.send('pilot:session-updated', session('interrupt', { content: '收到本轮任务进度' }));
+    await until(() => js("document.body.innerText.includes('收到本轮任务进度')"));
+    assert.equal(await js(stop + '.disabled'), true, 'Loading queue metadata must not allow a second stop');
+    wc.send('pilot:background-updated', []);
+    wc.send('pilot:session-updated', session('interrupt', { runStatus: 'stopped' }));
+    await until(() => js('!' + stop));
+    wc.send('pilot:session-updated', session('interrupt', { id: 'resumed-answer' }));
+    await until(() => js('!!' + stop + ' && !' + stop + '.disabled'));
+    await js(stop + '.click()');
+    await until(() => deferredStops.length === 2);
+    assert.deepEqual(deferredStops[1].target, {
+      sessionId: 'interrupt',
+      assistantMessageId: 'resumed-answer'
+    });
+    deferredStops[0].resolve(false);
+    await js(
+      'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))'
+    );
+    assert.equal(await js(stop + '.disabled'), true, 'A delayed rejection cannot unlock another run');
+    assert.equal(await js(primary + '.disabled'), true);
+    deferredStops[1].resolve(false);
+    await until(() => js('!' + stop + '.disabled && !' + primary + '.disabled'));
+    assert.equal(await js(field + '.value'), '继续保留这份草稿');
+    console.log('PASS Out-of-order stop receipts affect only the original attempt and preserve the draft');
     console.log(
       'PASS Plan mode blocks direct commands, approval keeps the next draft read-only and /plan routes explicitly'
     );

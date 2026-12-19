@@ -1,4 +1,5 @@
 import type { AgentSession } from '../../../shared/types';
+import { transcriptParts, type FindTarget } from './transcriptSearch';
 
 export interface SessionFullTextHit {
   session: AgentSession;
@@ -6,99 +7,67 @@ export interface SessionFullTextHit {
   matchedIn: 'title' | 'goal' | 'summary' | 'message';
   snippet: string;
   matchCount: number;
+  target?: FindTarget & { query: string };
 }
 
 function buildSnippet(text: string, firstToken: string, maxLen = 110): string {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return '';
+  const clean = text.replace(/\s+/g, ' ').trim();
   const idx = clean.toLowerCase().indexOf(firstToken.toLowerCase());
-  if (idx < 0) return clean.slice(0, maxLen) + (clean.length > maxLen ? '…' : '');
   const start = Math.max(0, idx - 28);
   const end = Math.min(clean.length, start + maxLen);
-  return `${start > 0 ? '…' : ''}${clean.slice(start, end)}${end < clean.length ? '…' : ''}`;
+  return (start > 0 ? '…' : '') + clean.slice(start, end) + (end < clean.length ? '…' : '');
 }
 
-/**
- * Full-text multi-term search across ALL sessions (titles, goals, rolling summaries, and message bodies).
- * Returns ranked hits with contextual snippets around the first matching token.
- */
+/** Terms may span fields. Keep the snippet and its destination together, preferring full, recent matches. */
 export function searchSessionsFullText(
   sessions: AgentSession[],
   rawQuery: string,
   limit = 12
 ): SessionFullTextHit[] {
-  const tokens = String(rawQuery || '')
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (tokens.length === 0) return [];
-
+  const query = rawQuery.trim();
+  if (!query) return [];
+  const phrase = query.toLowerCase();
+  const tokens = Array.from(new Set(phrase.split(/\s+/)));
   const hits: SessionFullTextHit[] = [];
-  for (const session of sessions || []) {
-    const title = String(session.title || '');
-    const goal = String(session.goal || '');
-    const summary = String(session.rollingSummary || '');
-    const msgs = Array.isArray(session.messages) ? session.messages : [];
-
-    // Check combined corpus so multi-token queries can span title + body
-    const combinedParts = [title, goal, summary, ...msgs.map((m) => String(m?.content || ''))];
-    const combinedLower = combinedParts.join('\n').toLowerCase();
-    if (!tokens.every((t) => combinedLower.includes(t))) continue;
-
-    let score = 0;
-    let matchedIn: SessionFullTextHit['matchedIn'] = 'message';
-    let snippet = '';
-    let matchCount = 0;
-
-    const titleLower = title.toLowerCase();
-    if (tokens.some((t) => titleLower.includes(t))) {
-      score += 100;
-      matchedIn = 'title';
-      matchCount++;
+  for (const session of sessions) {
+    const missing = new Set(tokens);
+    const matching = (text: string) => {
+      const lower = text.toLowerCase();
+      const matches = tokens.filter((token) => lower.includes(token));
+      for (const token of matches) missing.delete(token);
+      return matches;
+    };
+    const title = matching(session.title || '');
+    const goal = matching(session.goal || '');
+    const hit: SessionFullTextHit = {
+      session,
+      score: (title.length ? 100 : 0) + (goal.length ? 65 : 0),
+      matchedIn: goal.length ? 'goal' : 'title',
+      snippet: goal.length
+        ? '目标 · ' + buildSnippet(session.goal || '', goal[0])
+        : session.messages.length + ' 条消息 · ' + (session.workspaceDir || ''),
+      matchCount: 0
+    };
+    let best = 0;
+    for (const { text, label, messageId, noteId } of transcriptParts(session)) {
+      const found = matching(text);
+      if (!found.length) continue;
+      hit.matchCount++;
+      const exact = text.toLowerCase().includes(phrase);
+      const quality = found.length * 2 + Number(exact);
+      if (quality < best) continue;
+      best = quality;
+      // For non-adjacent terms, land on the literal term visible in the snippet.
+      const term = exact ? query : found[0];
+      hit.target = { messageId, noteId, query: term };
+      hit.matchedIn = messageId ? 'message' : 'summary';
+      hit.snippet = label + ' · ' + buildSnippet(text, term);
     }
-    if (goal && tokens.some((t) => goal.toLowerCase().includes(t))) {
-      score += 65;
-      if (matchedIn === 'message') matchedIn = 'goal';
-      if (!snippet) snippet = `目标：${buildSnippet(goal, tokens[0])}`;
-      matchCount++;
-    }
-    if (summary && tokens.some((t) => summary.toLowerCase().includes(t))) {
-      score += 55;
-      if (matchedIn === 'message') matchedIn = 'summary';
-      if (!snippet) snippet = `摘要：${buildSnippet(summary, tokens[0])}`;
-      matchCount++;
-    }
-
-    // Scan messages newest-first so the most relevant recent snippet surfaces first
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const content = String(msgs[i]?.content || '');
-      if (!content) continue;
-      const lower = content.toLowerCase();
-      const matchedTokens = tokens.filter((t) => lower.includes(t));
-      if (matchedTokens.length > 0) {
-        score += matchedTokens.length === tokens.length ? 45 : 18;
-        matchCount++;
-        if (!snippet || matchedIn === 'title') {
-          const roleTag = msgs[i].role === 'user' ? '你' : 'AI';
-          snippet = `${roleTag}: ${buildSnippet(content, matchedTokens[0])}`;
-          if (matchedIn === 'title' && !tokens.every((t) => titleLower.includes(t))) {
-            matchedIn = 'message';
-          }
-        }
-      }
-    }
-
-    if (!snippet) {
-      snippet = `${msgs.length} 条消息 · ${session.workspaceDir || ''}`;
-    }
-
-    // Small recency tie-breaker
-    score += Math.min(10, Math.floor((session.updatedAt || 0) / 1e12));
-    hits.push({ session, score, matchedIn, snippet, matchCount });
+    if (missing.size) continue;
+    hit.score += best * 10 + Math.min(hit.matchCount, 10);
+    hits.push(hit);
   }
-
-  return hits.sort((a, b) => b.score - a.score).slice(0, limit);
+  return hits.sort((a, b) => b.score - a.score || b.session.updatedAt - a.session.updatedAt).slice(0, limit);
 }
 
 export interface RankablePaletteItem {

@@ -1806,7 +1806,8 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     fromWorkbench(event) ? durableTasks.getQueuedTurns(sessionId) : { ok: false, error: '请在工作台查看排队消息。' });
   ipcMain.handle('pilot:change-queued-turn', (event, input: unknown) =>
     fromWorkbench(event) ? durableTasks.changeQueuedTurn(input) : { ok: false, error: '请在工作台调整排队消息。' });
-  ipcMain.handle('pilot:cancel-background-task', (_e, id: string) => durableTasks.cancel(id));
+  ipcMain.handle('pilot:cancel-background-task', (_e, id: unknown, target?: unknown) =>
+    typeof id === 'string' && target !== undefined && durableTasks.cancel(id, target));
   ipcMain.handle('pilot:personal-event-status', () => ({ mail: pluginManager.personalMailSources(), errors: personalEvents.statuses() }));
   ipcMain.handle('pilot:pick-event-folder', async () => {
     const choice = await dialog.showOpenDialog({ properties: ['openDirectory'] });
@@ -1915,8 +1916,14 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     return { ok: true, count: cases.length };
   });
 
-  ipcMain.handle('pilot:stop-run', (_e, sessionId?: string) => {
+  ipcMain.handle('pilot:stop-run', (_e, sessionId?: unknown, assistantMessageId?: unknown) => {
+    if (assistantMessageId !== undefined) {
+      if (typeof sessionId !== 'string' || typeof assistantMessageId !== 'string' || !assistantMessageId) return false;
+      const reply = store.getSession(sessionId)?.messages.at(-1);
+      if (reply?.role !== 'assistant' || reply.runStatus !== 'running' || reply.id !== assistantMessageId) return false;
+    }
     if (typeof sessionId === 'string') return orchestrator.stopActiveRun(undefined, sessionId);
+    if (sessionId !== undefined) return false;
     stopCurrentExecution();
     return true;
   });
@@ -2635,7 +2642,7 @@ app.whenReady().then(() => {
     changed: (jobs) => broadcastToAll('pilot:background-updated', jobs),
     stop: (job) => workerFor(job.mode).stopActiveRun(undefined, job.sessionId)
   });
-  store.preserveTaskSessions((id) => durableTasks.ownsSession(id));
+  store.preserveTaskSessions((id) => durableTasks.ownsSession(id) || workbenchDrafts.preservesSession(id));
   personalEvents = new PersonalEvents(path.join(dataDir, 'event-versions.json'), {
     rules: () => store.getSettings().eventRules ?? [],
     agenda: () => personalAgenda.list({ calendar: true, reminders: false, notes: false, ask: false }),

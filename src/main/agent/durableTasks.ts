@@ -149,7 +149,7 @@ export class DurableTasks {
       session: (id: string) => AgentSession | undefined;
       execute: (job: StoredTask) => Promise<AgentSession>;
       changed: (jobs: BackgroundTask[]) => void;
-      stop: (job: StoredTask) => void;
+      stop: (job: StoredTask) => boolean | void;
     }
   ) {
     const stored: unknown = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
@@ -164,10 +164,13 @@ export class DurableTasks {
       }
       if (job.status !== 'running') continue;
       this.recover(job);
+      job.queueVersion = randomUUID();
       if (this.settled(job)) this.jobs = settleFollowers(this.jobs, job, this.checkpoint(job));
     }
     for (const job of this.jobs) {
-      if (localTurn(job) && job.status === 'queued') job.queueVersion ??= randomUUID();
+      if ((job.status === 'queued' || job.status === 'waiting') && !job.queueVersion) {
+        job.queueVersion = randomUUID();
+      }
     }
     this.save(this.jobs);
   }
@@ -187,7 +190,10 @@ export class DurableTasks {
           updatedAt,
           detail: this.pendingResults.has(id) ? '执行已结束，正在重试保存结果。' : detail,
           lane: taskLane(mode),
-          ...(queued ? { queueVersion: job.queueVersion, queueHeld: Boolean(queueHold(job)) } : {})
+          ...(status === 'queued' || status === 'running' || status === 'waiting'
+            ? { queueVersion: job.queueVersion }
+            : {}),
+          ...(queued ? { queueHeld: Boolean(queueHold(job)) } : {})
         };
       })
       .reverse();
@@ -344,16 +350,39 @@ export class DurableTasks {
     return true;
   }
 
-  cancel(id: string) {
+  private matchesStop(job: StoredTask, target: unknown): boolean {
+    if (
+      !target ||
+      typeof target !== 'object' ||
+      !('sessionId' in target) ||
+      target.sessionId !== job.sessionId
+    )
+      return false;
+    if ('queueVersion' in target) {
+      return (
+        !('assistantMessageId' in target) && !!job.queueVersion && target.queueVersion === job.queueVersion
+      );
+    }
+    // The running message can arrive before the first task list during startup.
+    if (job.status !== 'running' || !('assistantMessageId' in target)) return false;
+    const reply = this.result(this.deps.session(job.sessionId), job);
+    return reply?.runStatus === 'running' && !!reply.id && reply.id === target.assistantMessageId;
+  }
+
+  cancel(id: string, target?: unknown): boolean {
     const job = this.jobs.find((item) => item.id === id);
-    if (!job || this.pendingResults.has(id)) return;
+    if (!job || this.pendingResults.has(id) || (target !== undefined && !this.matchesStop(job, target)))
+      return false;
     if (job.status === 'running' && job.id === this.active.get(taskLane(job.mode))?.id) {
       if (this.starting.delete(id)) this.change(job, 'cancelled');
-      else this.deps.stop(job);
+      else if (this.deps.stop(job) === false) return false;
+      return true;
     } else if (job.status === 'queued' || job.status === 'waiting') {
       this.change(job, 'cancelled');
       this.requestDrain();
+      return true;
     }
+    return false;
   }
 
   revokeRule(ruleId: string) {

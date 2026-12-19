@@ -6,6 +6,7 @@ import type {
   PetPresenceState
 } from '../../shared/types';
 import { copyText } from '../shared/copyText';
+import type { TaskStopTarget } from '../../shared/turnQueue';
 import { WavVoiceRecorder } from '../shared/wavRecorder';
 
 interface SpotlightBridge {
@@ -14,7 +15,8 @@ interface SpotlightBridge {
     draftId: string
   ): Promise<unknown>;
   resolveContactChoice(id: string, choice: NonNullable<ChatQuickAction['contactChoice']>): Promise<unknown>;
-  cancelBackgroundTask(id: string): Promise<void>;
+  cancelBackgroundTask(id: string, target: TaskStopTarget): Promise<boolean>;
+  backgroundTasks(): Promise<BackgroundTask[]>;
   onBackgroundTasks(callback: (tasks: BackgroundTask[]) => void): void;
   onSessionUpdate(callback: (session: AgentSession) => void): void;
   onPresenceUpdate(callback: (state: PetPresenceState) => void): void;
@@ -34,7 +36,7 @@ interface Turn {
   sessionId?: string;
   stopRequested?: boolean;
   recovered?: boolean;
-  job?: Pick<BackgroundTask, 'status' | 'detail' | 'queueHeld'>;
+  job?: Pick<BackgroundTask, 'status' | 'detail' | 'queueHeld' | 'queueVersion'>;
   reply?: ChatMessage;
   approval?: boolean;
   progress?: string;
@@ -416,9 +418,29 @@ async function requestStop(turn: Turn) {
   turn.stopRequested = true;
   stopBtn.disabled = true;
   setStatus('正在请求停止…', 'warn');
-  if (!turn.executionId) return;
+  if (!turn.executionId || !turn.sessionId) return;
   try {
-    await api.cancelBackgroundTask(turn.executionId);
+    const sessionId = turn.sessionId;
+    let target: TaskStopTarget | undefined;
+    if (turn.job?.queueVersion) {
+      target = { sessionId, queueVersion: turn.job.queueVersion };
+    } else if (turn.reply?.runStatus === 'running' && turn.reply.id) {
+      target = { sessionId, assistantMessageId: turn.reply.id };
+    } else {
+      // A receipt can arrive before the first queue update. Do not cancel a later attempt by ID alone.
+      const tasks = await api.backgroundTasks();
+      if (running !== turn) return;
+      const job = tasks.find((task) => task.id === turn.executionId && task.sessionId === sessionId);
+      if (job?.queueVersion && (job.status === 'running' || job.status === 'queued')) {
+        target = { sessionId, queueVersion: job.queueVersion };
+      }
+    }
+    if (!target || (await api.cancelBackgroundTask(turn.executionId, target)) !== true) {
+      if (running !== turn) return;
+      turn.stopRequested = false;
+      stopBtn.disabled = false;
+      setStatus('任务状态已变化，请核对后再停止', 'warn');
+    }
   } catch {
     if (running !== turn) return;
     turn.stopRequested = false;

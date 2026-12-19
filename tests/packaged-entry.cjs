@@ -52,6 +52,18 @@ test('release evidence rejects identical omissions, repeated cases and hidden du
   const check = () => verifyReleaseCases(report, 'chat-text-selection,same-chat-after-checkpoint');
   assert.throws(() => verifyReleaseCases(report, 'file-delivery'), /missing case file-delivery/);
   assert.throws(check, /composerCleared/);
+  Object.assign(cases[1].evidence, {
+    composerCleared: true,
+    replyTextSelected: true,
+    composerAvailable: true,
+    petTextSelectable: true,
+    invalidCopyRejected: true
+  });
+  assert.throws(check, /historyLocated/);
+  cases[1].evidence.historyLocated = true;
+  assert.throws(check, /findNavigated/);
+  cases[1].evidence.findNavigated = true;
+  assert.throws(check, /findClosed/);
   cases[1].duplicateSubmissions = 1;
   assert.throws(check, /chat-text-selection/);
   cases.push(cases[0]);

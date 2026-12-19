@@ -20,13 +20,23 @@ function section(start, end) {
   return source.slice(offset, stop);
 }
 const stub = path.join(scratch, 'electron.cjs');
-fs.writeFileSync(stub, 'exports.ipcMain = {}; exports.app = {isPackaged: true};');
+// Isolate both userData and the legacy config lookup under the home directory.
+fs.writeFileSync(
+  stub,
+  [
+    'exports.ipcMain = {};',
+    'exports.app = {isPackaged: true, getPath: () => exports.app.profile};',
+    'exports.homedir = () => exports.app.profile;'
+  ].join('\n')
+);
 const bundle = path.join(scratch, 'drafts.cjs');
 buildSync({
   stdin: {
     contents: [
       "import {pathToFileURL} from 'node:url'; import path from 'node:path';",
       "import {ipcMain,app} from 'electron'; import {registerSessionIpc} from './src/main/ipc/sessionIpc';",
+      "import {AppStore} from './src/main/store/appStore';",
+      'export function openStore(profile) { app.profile = profile; return new AppStore(); }',
       "export {WorkbenchDrafts} from './src/main/store/workbenchDrafts';",
       'export function register(workbenchDrafts, store) {',
       'const handlers = new Map(); ipcMain.handle = (channel, fn) => handlers.set(channel, fn);',
@@ -43,20 +53,18 @@ buildSync({
   },
   outfile: bundle,
   bundle: true,
-  alias: { electron: stub },
+  alias: { electron: stub, os: stub },
   platform: 'node'
 });
-const { WorkbenchDrafts, register } = require(bundle);
+const { WorkbenchDrafts, openStore, register } = require(bundle);
 const empty = { activeId: '', drafts: {} };
 const saved = { ok: true, persistent: true };
 const memory = { ok: true, persistent: false };
 const compose = (prompt) => ({ prompt, attachments: [], images: [], mode: 'auto' });
 const one = (prompt, id = 'draft-0') => ({ activeId: id, drafts: { [id]: compose(prompt) } });
 
-function fixture(platform = process.platform) {
+function profile() {
   const dir = fs.mkdtempSync(path.join(scratch, 'profile-'));
-  const file = path.join(dir, 'workbench-drafts.json');
-  const sessions = new Set(['sess_1', 'sess_2']);
   const secrets = new Map();
   const storage = {
     available: true,
@@ -78,6 +86,13 @@ function fixture(platform = process.platform) {
       return plain;
     }
   };
+  return { dir, storage, secrets };
+}
+
+function fixture(platform = process.platform) {
+  const { dir, storage, secrets } = profile();
+  const file = path.join(dir, 'workbench-drafts.json');
+  const sessions = new Set(['sess_1', 'sess_2']);
   const open = () => new WorkbenchDrafts(file, storage, (id) => sessions.has(id), platform);
   const drafts = open();
   const ipc = register(drafts, { deleteSession: (id) => sessions.delete(id) });
@@ -257,11 +272,15 @@ test('temporary keychain unavailability does not overwrite an inaccessible archi
 });
 
 test('clearing a previously readable draft removes stale ciphertext after loss of keychain access', async () => {
-  const { storage, save, open, file } = fixture();
-  await save(one('已保存'), true);
+  const { storage, save, open, file, drafts } = fixture();
+  await save(one('已保存', 'sess_1'), true);
   storage.available = false;
-  assert.deepEqual(await save(one('新输入'), true), memory);
+  assert.deepEqual(await save(one('新输入', 'sess_2'), true), memory);
+  assert.ok(drafts.preservesSession('sess_1'));
+  assert.ok(drafts.preservesSession('sess_2'));
   assert.deepEqual(await save(empty, true), memory);
+  assert.equal(drafts.preservesSession('sess_1'), false);
+  assert.equal(drafts.preservesSession('sess_2'), false);
   assert.equal(fs.existsSync(file), false);
   storage.available = true;
   assert.deepEqual(open().load(), saved);
@@ -337,4 +356,130 @@ test('failed atomic replace preserves the old encrypted archive and permits retr
   }
   assert.deepEqual(drafts.flushSync(), saved);
   assert.deepEqual(open().load(), { ...saved, archive: one('最新值') });
+});
+
+// Start a new instance of both stores each time, with the same encrypted profile.
+// Session creation and forks can precede the renderer's first load request.
+function sessionHistory() {
+  const { dir, storage } = profile();
+  const file = path.join(dir, 'petpilot-data', 'workbench-drafts.json');
+  const jobs = new Set();
+  const restart = () => {
+    const store = openStore(dir);
+    assert.equal(store.getSettings().workspaceDir, dir);
+    const drafts = new WorkbenchDrafts(file, storage, (id) => Boolean(store.getSession(id)));
+    store.preserveTaskSessions((id) => jobs.has(id) || drafts.preservesSession(id));
+    return { store, drafts };
+  };
+  return { restart, storage, jobs, file };
+}
+
+test('new sessions and forks retain both pending drafts and unconfirmed submissions past the history limit', async () => {
+  const { restart, jobs, storage } = sessionHistory();
+  const { store, drafts } = restart();
+  const ordinary = store.createSession('可清理').id;
+  const running = store.createSession('任务执行中').id;
+  jobs.add(running);
+  const writing = store.createSession('保留输入').id;
+  const pending = store.createSession('等待回执').id;
+  const archive = one('继续撰写', writing);
+  archive.drafts[pending] = {
+    ...compose(''),
+    unconfirmed: {
+      key: 'workbench:' + pending + ':action',
+      requestId: randomUUID(),
+      input: { sessionId: pending, prompt: '保存报告', attachments: [], mode: 'auto' }
+    }
+  };
+  const edit = drafts.save(archive);
+  for (let i = 0; i < 42; i++) store.createSession();
+  assert.equal(store.getSession(ordinary), undefined);
+  assert.ok(store.getSession(running));
+  assert.ok(store.getSession(writing));
+  assert.ok(store.getSession(pending));
+  assert.equal(store.getSessions().length, 43);
+  assert.deepEqual(drafts.load(), { ...saved, archive });
+  assert.deepEqual(await edit, saved);
+
+  jobs.clear();
+  let decryptions = 0;
+  const decrypt = storage.decryptString;
+  storage.decryptString = (bytes) => {
+    decryptions++;
+    return decrypt(bytes);
+  };
+  const cold = restart();
+  const fork = () => cold.store.forkSession(writing, { saveGitCheckpoint: false });
+  assert.ok(fork());
+  assert.equal(decryptions, 0, 'History trimming must not request the keychain');
+  assert.deepEqual(cold.drafts.load(), { ...saved, archive });
+  for (let i = 0; i < 42; i++) assert.ok(fork());
+  assert.equal(cold.store.getSessions().length, 42);
+  assert.equal(cold.store.getSession(running), undefined);
+  assert.equal(decryptions, 1);
+  assert.ok(cold.store.getSession(pending));
+  assert.deepEqual(restart().drafts.load(), { ...saved, archive });
+
+  const { handlers } = register(cold.drafts, cold.store);
+  assert.equal(handlers.get('pilot:delete-session')({}, writing), true);
+  assert.equal(cold.drafts.preservesSession(writing), false);
+  assert.ok(cold.drafts.preservesSession(pending));
+  assert.deepEqual(await cold.drafts.save(empty, true), saved);
+  cold.store.createSession();
+  const cleared = restart();
+  assert.equal(cleared.store.getSessions().length, 40);
+  assert.equal(cleared.store.getSession(writing), undefined);
+  assert.equal(cleared.store.getSession(pending), undefined);
+  assert.deepEqual(cleared.drafts.load(), saved);
+});
+
+for (const reason of ['locked', 'unreadable']) {
+  test('history trimming protects the old encrypted session while drafts are ' + reason, async () => {
+    const { restart, storage, file } = sessionHistory();
+    const first = restart();
+    const id = first.store.createSession().id;
+    const archive = one('旧的加密草稿', id);
+    assert.deepEqual(await first.drafts.save(archive, true), saved);
+    const original = fs.readFileSync(file);
+    const decrypt = storage.decryptString;
+    if (reason === 'locked') {
+      storage.available = false;
+    } else {
+      storage.decryptString = () => {
+        throw new Error('not accessible');
+      };
+    }
+    const next = restart();
+    if (reason === 'locked') {
+      assert.deepEqual(next.drafts.load(), memory);
+      assert.deepEqual(await next.drafts.save(one('仅内存'), true), memory);
+      assert.deepEqual(await next.drafts.save(empty, true), memory);
+    } else assert.equal(next.drafts.load().ok, false);
+    for (let i = 0; i < 43; i++) next.store.createSession();
+    assert.deepEqual(fs.readFileSync(file), original);
+    storage.available = true;
+    storage.decryptString = decrypt;
+    const unlocked = restart();
+    assert.deepEqual(unlocked.drafts.load(), { ...saved, archive });
+    unlocked.store.createSession();
+    assert.equal(unlocked.store.getSessions().length, 41);
+    assert.ok(unlocked.store.getSession(id));
+  });
+}
+
+test('without an existing archive, cold and in-memory history still trim ordinary sessions', async () => {
+  const { restart, storage } = sessionHistory();
+  storage.available = false;
+  const { store, drafts } = restart();
+  for (let i = 0; i < 43; i++) store.createSession();
+  assert.equal(store.getSessions().length, 40);
+  const oldest = store.getSessions().at(-1).id;
+  assert.deepEqual(await drafts.save(one('未保存', oldest), true), memory);
+  store.createSession();
+  assert.equal(store.getSessions().length, 41);
+  assert.ok(store.getSession(oldest));
+  assert.deepEqual(await drafts.save(empty, true), memory);
+  store.createSession();
+  assert.equal(store.getSession(oldest), undefined);
+  assert.equal(store.getSessions().length, 40);
 });

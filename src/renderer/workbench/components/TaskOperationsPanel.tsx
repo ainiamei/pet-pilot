@@ -62,7 +62,14 @@ export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
         {job.source === 'chat' && job.status === 'queued'
           ? <button type="button" className="btn btn-ghost" onClick={() => openSession(job.sessionId)}>管理排队消息</button>
           : ['queued', 'waiting', 'running'].includes(job.status) && <button type="button" className="btn btn-ghost"
-          onClick={() => void window.pilotAPI.cancelBackgroundTask(job.id)}>停止</button>}
+          onClick={async () => {
+            try {
+              const target = { sessionId: job.sessionId, queueVersion: job.queueVersion };
+              if (!job.queueVersion || (await window.pilotAPI.cancelBackgroundTask(job.id, target)) !== true) {
+                notify('任务状态已变化，请核对后再停止。');
+              }
+            } catch { notify('停止请求未确认，请核对任务状态。'); }
+          }}>停止</button>}
       </div>)}
       <button type="button" className="btn btn-ghost" onClick={async () => {
         try {

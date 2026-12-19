@@ -19,7 +19,7 @@ buildSync({
 const { DurableTasks } = require(bundle);
 
 // Real queue storage and scheduling. Only the worker is gated, so every interleaving is deterministic.
-function fixture(t, onDispatch) {
+function fixture(t, onDispatch, onStop) {
   const dir = fs.mkdtempSync(path.join(scratch, 'case-'));
   const file = path.join(dir, 'queue', 'tasks.json');
   const sessions = new Map();
@@ -34,7 +34,7 @@ function fixture(t, onDispatch) {
     session,
     available: () => true,
     changed: (jobs) => changes.push(structuredClone(jobs)),
-    stop: (job) => assert.fail('Queue edits must not interrupt an active worker: ' + job.id),
+    stop: onStop ?? ((job) => assert.fail('Queue edits must not interrupt an active worker: ' + job.id)),
     execute: (job) =>
       new Promise((resolve, reject) => {
         calls.push(structuredClone(job));
@@ -217,6 +217,52 @@ test('versions prevent stale edits, pause-release ABA and stale cancellation', (
   run.restart();
   assert.deepEqual(run.turns(), []);
   assert.equal(run.status(job).status, 'cancelled');
+});
+
+test('a stop request cannot cross queue states, sessions, or attempts with the same task ID', async (t) => {
+  const stopped = [];
+  const run = fixture(t, undefined, (job) => {
+    stopped.push(job.queueVersion);
+    return true;
+  });
+  const job = run.add('export and verify');
+  const { id, sessionId } = job;
+  const target = () => ({ sessionId, queueVersion: run.status(job).queueVersion });
+  const queued = target();
+  await run.pump();
+  const first = target();
+  assert.ok(first.queueVersion);
+  assert.notDeepEqual(first, queued);
+  const originalReply = run.record(job, 'running');
+  for (const input of [
+    queued,
+    null,
+    {},
+    { sessionId },
+    { ...first, sessionId: 'other' },
+    { ...first, assistantMessageId: originalReply },
+    { sessionId, assistantMessageId: 'expired' }
+  ]) {
+    assert.equal(run.queue.cancel(id, input), false);
+  }
+  assert.deepEqual(stopped, []);
+  assert.equal(run.queue.cancel(id, first), true);
+  const checkpoint = await run.finish(job, 'stopped', { checkpoint: true });
+  assert.ok(run.queue.resume(sessionId, checkpoint));
+  assert.equal(run.queue.cancel(id, first), false);
+  assert.equal(run.status(job).status, 'queued');
+  await run.pump();
+  const second = target();
+  assert.notDeepEqual(first, second);
+  assert.equal(run.calls[1].resume, checkpoint);
+  const secondReply = run.record(job, 'running');
+  assert.equal(run.queue.cancel(id, first), false);
+  assert.equal(run.queue.cancel(id, { sessionId, assistantMessageId: originalReply }), false);
+  assert.deepEqual(stopped, [first.queueVersion]);
+  assert.equal(run.queue.cancel(id, { sessionId, assistantMessageId: secondReply }), true);
+  assert.deepEqual(stopped, [first.queueVersion, second.queueVersion]);
+  await run.finish(job, 'stopped', { checkpoint: true });
+  assert.equal(run.queue.cancel(id, second), false);
 });
 
 test('changing a routed prompt re-evaluates automatic mode while explicit chat stays read-only', (t) => {

@@ -1,0 +1,92 @@
+::highlight(chat-find-active) {
+  color: #271a06;
+  background-color: #ffcb62;
+  text-decoration: underline;
+}
+
+.chat-find {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  padding: 8px clamp(8px, 2vw, 24px);
+  border-bottom: 1px solid var(--line);
+  color: var(--secondary);
+}
+
+.chat-find-field {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  width: min(100%, 320px);
+  min-width: 0;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--input);
+}
+
+.chat-find-field:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.chat-find input {
+  flex: 1;
+  min-width: 0;
+  outline: none;
+  border: none;
+  color: var(--text);
+  background: transparent;
+  font: inherit;
+}
+
+.chat-find output {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.chat-find button {
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+}
+
+.chat-find button:enabled:hover {
+  background: var(--hover);
+}
+
+.chat-find button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.chat-find button:focus-visible {
+  outline: 2px solid var(--accent);
+}
+
+.wb-topbar.conversation-header .topbar-actions {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.wb-topbar.conversation-header .topbar-start {
+  min-width: min(80px, 35%);
+}
+
+.wb-topbar.conversation-header .topbar-actions .phase-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

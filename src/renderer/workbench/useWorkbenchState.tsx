@@ -29,6 +29,7 @@ import { type ResearchSelection } from './components/ResearchOptionsPanel';
 
 import { type PreviewArtifact } from './components/RichMarkdownView';
 import { hasDraft, isBlankDraftId, type PendingSubmission } from '../../shared/workbenchDrafts';
+import type { TaskStopTarget } from '../../shared/turnQueue';
 import { consumeSubmission, emptyDraft, matchesSubmission, useDraftArchive, type ComposerDraft } from './useDraftArchive';
 
 
@@ -150,16 +151,18 @@ const SCRIPT_TEMPLATES: Record<'node' | 'python3' | 'sh' | 'powershell', string>
   powershell: "$argsObj = $env:PETPILOT_ARGS_JSON | ConvertFrom-Json\nWrite-Output \"PowerShell Plugin Executed: $($argsObj.input)\""
 };
 
-function ToolbarButton({ icon, label, onClick, expanded, controls, disabled }: {
+function ToolbarButton({ icon, label, onClick, expanded, controls, disabled, shortcut }: {
   icon: WorkbenchIconName;
   label: string;
   onClick: () => void;
   expanded?: boolean;
   controls?: string;
   disabled?: boolean;
+  shortcut?: 'Meta+F' | 'Control+F';
 }) {
   return (
-    <button type="button" className="icon-button toolbar-button" aria-label={label} title={label}
+    <button type="button" className="icon-button toolbar-button" aria-label={label}
+      title={shortcut ? label + (shortcut === 'Meta+F' ? ' (⌘F)' : ' (Ctrl+F)') : label} aria-keyshortcuts={shortcut}
       aria-expanded={expanded} aria-controls={controls} disabled={disabled} onClick={onClick}>
       <WorkbenchIcon name={icon} />
     </button>
@@ -1058,13 +1061,18 @@ export function useWorkbenchState() {
   const activePlan = presence.sessionId === currentSessionId ? presence.plan || currentSession?.plan || [] : currentSession?.plan || [];
   // A queued prompt can only be withdrawn through its versioned queue action.
   const stopExecutionId = scheduledTurn?.id || (latestRunning ? latestTurn.executionId : undefined);
-  const directTurn = isBusy && presence.sessionId === currentSessionId && latestRunning ? latestTurn.id : undefined;
-  const stopTurnId = stopExecutionId || directTurn;
+  // Resume retains the task ID. Bind both the UI lock and IPC to this launch only.
+  const stopVersion = scheduledTurn?.queueVersion;
+  const runningReply = latestRunning && latestTurn.executionId === stopExecutionId ? latestTurn.id : undefined;
+  const stopTurnId = stopVersion || (stopExecutionId || (isBusy && presence.sessionId === currentSessionId)
+    ? runningReply : undefined);
   const stopTurn = stopTurnId ? async () => {
     try {
-      if (stopExecutionId) await window.pilotAPI.cancelBackgroundTask(stopExecutionId);
-      else if (!await window.pilotAPI.stopAgentRun(currentSessionId)) return false;
-      return true;
+      if (!stopExecutionId) return (await window.pilotAPI.stopAgentRun(currentSessionId, stopTurnId)) === true;
+      const target: TaskStopTarget = stopVersion
+        ? { sessionId: currentSessionId, queueVersion: stopVersion }
+        : { sessionId: currentSessionId, assistantMessageId: stopTurnId };
+      return (await window.pilotAPI.cancelBackgroundTask(stopExecutionId, target)) === true;
     } catch (error) {
       flashBanner((error as Error).message);
       return false;
@@ -1091,7 +1099,7 @@ export function useWorkbenchState() {
     <div className="toolbar-navigation" role="group" aria-label="工作台操作">
       <ToolbarButton icon="sidebar" label={sidebarOpen ? '隐藏侧边栏' : '显示侧边栏'}
         controls="workbench-sidebar" expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)} />
-      {!sidebarOpen && <button type="button" className="new-chat-button" disabled={!desktopAvailable}
+      {!sidebarOpen && <button type="button" className="new-chat-button" disabled={!desktopAvailable} aria-label="新聊天"
         aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+N' : 'Control+N'} onClick={handleNewSession}>
         <WorkbenchIcon name="compose" /><span>新聊天</span>
       </button>}

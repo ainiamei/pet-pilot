@@ -5,13 +5,19 @@ const observers = new WeakMap<Element, ScrollObserver>();
 
 function track(node: Element, visible: (value: boolean) => void) {
   const root = node.closest('.chat-scroll');
-  if (!root || !window.IntersectionObserver) { visible(true); return () => {}; }
+  if (!root || !window.IntersectionObserver) {
+    visible(true);
+    return () => {};
+  }
   let observer = observers.get(root);
   if (!observer) {
     const callbacks = new Map<Element, (visible: boolean) => void>();
-    const watch = new IntersectionObserver((entries) => {
-      for (const entry of entries) callbacks.get(entry.target)?.(entry.isIntersecting);
-    }, { root, rootMargin: '850px 0px', threshold: 0 });
+    const watch = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) callbacks.get(entry.target)?.(entry.isIntersecting);
+      },
+      { root, rootMargin: '850px 0px', threshold: 0 }
+    );
     observer = { watch, callbacks };
     observers.set(root, observer);
   }
@@ -20,15 +26,30 @@ function track(node: Element, visible: (value: boolean) => void) {
   return () => {
     observer.watch.unobserve(node);
     observer.callbacks.delete(node);
-    if (!observer.callbacks.size) { observer.watch.disconnect(); observers.delete(root); }
+    if (!observer.callbacks.size) {
+      observer.watch.disconnect();
+      observers.delete(root);
+    }
   };
 }
 
-export function WindowedMessage({ defer, estimate, children }: { defer: boolean; estimate: number; children: () => ReactNode }) {
+export function WindowedMessage({
+  defer,
+  estimate,
+  children,
+  messageId,
+  pinned
+}: {
+  defer: boolean;
+  estimate: number;
+  children: () => ReactNode;
+  messageId: string;
+  pinned: boolean;
+}) {
   const element = useRef<HTMLDivElement>(null);
   const height = useRef(estimate);
   const [nearby, setNearby] = useState(false);
-  const show = !defer || nearby;
+  const show = !defer || nearby || pinned;
 
   useEffect(() => {
     const node = element.current;
@@ -36,21 +57,35 @@ export function WindowedMessage({ defer, estimate, children }: { defer: boolean;
     return track(node, (visible) => {
       // Unmounting either end of a drag selection clears the native clipboard range.
       const selection = window.getSelection();
-      setNearby(visible || node.contains(document.activeElement) ||
-        Boolean(selection && !selection.isCollapsed && selection.containsNode(node, true)));
+      setNearby(
+        visible ||
+          node.contains(document.activeElement) ||
+          Boolean(selection && !selection.isCollapsed && selection.containsNode(node, true))
+      );
     });
   }, [defer]);
 
   useLayoutEffect(() => {
     const node = element.current;
     if (!show || !node) return;
-    const read = () => { height.current = Math.max(42, node.getBoundingClientRect().height); };
+    const read = () => {
+      height.current = Math.max(42, node.getBoundingClientRect().height);
+    };
     read();
     const observer = new ResizeObserver(read);
     observer.observe(node);
     return () => observer.disconnect();
   }, [show]);
 
-  return <div className="msg-block" ref={element} style={show ? undefined : { minHeight: height.current }}
-    aria-hidden={show ? undefined : true}>{show ? children() : null}</div>;
+  return (
+    <div
+      className="msg-block"
+      data-message-id={messageId}
+      ref={element}
+      style={show ? undefined : { minHeight: height.current }}
+      aria-hidden={show ? undefined : true}
+    >
+      {show ? children() : null}
+    </div>
+  );
 }

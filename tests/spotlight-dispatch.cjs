@@ -96,8 +96,12 @@ ipcMain.handle('pilot:resolve-contact-choice', (_e, input) => {
   choices.push(input);
   return enqueue();
 });
-ipcMain.handle('pilot:cancel-background-task', (_e, id) => {
+const stopTargets = [];
+ipcMain.handle('pilot:cancel-background-task', (_e, id, target) => {
+  stopTargets.push(target);
+  if (target?.queueVersion === 'obsolete') return false;
   stops.push(id);
+  return true;
 });
 
 const sid = 'fixture';
@@ -240,15 +244,37 @@ async function check() {
   await waitFor(/正在提交/);
   await js("document.getElementById('stop-btn').click()");
   await waitFor(/正在请求停止/);
+  ipcMain.handle('pilot:background-tasks', () => [
+    { id: 'c', status: 'queued', sessionId: sid, queueVersion: 'queued-c' }
+  ]);
   release(receipt('c'));
   for (let i = 0; i < 100 && !stops.length; i++) await delay(10);
   assert.deepEqual(stops, ['c']);
+  ipcMain.removeHandler('pilot:background-tasks');
+  assert.deepEqual(stopTargets, [{ sessionId: sid, queueVersion: 'queued-c' }]);
   assert.equal((await state()).disabled, true);
   queue('c', 'cancelled');
   assert.equal((await waitFor(/已停止/)).disabled, false);
   session(message('c', 'completed', '迟到的回复'));
   assert.match((await state()).status, /已停止/);
   console.log('PASS 4. Stop before acknowledgement cancels by execution ID and waits for confirmation');
+
+  enqueue = () => {
+    send('pilot:background-updated', [
+      { id: 'stale-stop', sessionId: sid, status: 'running', queueVersion: 'obsolete' }
+    ]);
+    return receipt('stale-stop');
+  };
+  await submit('上次执行已过期');
+  await waitFor(/正在执行/);
+  await js("document.getElementById('stop-btn').click()");
+  await waitFor(/状态已变化/);
+  assert.equal(await js("document.getElementById('stop-btn').disabled"), false);
+  assert.deepEqual(stopTargets.at(-1), { sessionId: sid, queueVersion: 'obsolete' });
+  session(message('stale-stop', 'answered', '保留新一轮的结果'));
+  await waitFor(/已回答/);
+  assert.deepEqual(stops, ['c']);
+  console.log('PASS Spotlight refuses stale stop requests and keeps the next answer usable');
 
   open(undefined);
   enqueue = () => {

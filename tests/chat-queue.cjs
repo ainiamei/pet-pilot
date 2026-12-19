@@ -24,6 +24,7 @@ function taskFixture(wc, root, scratch) {
   const byId = (id) => sessions.find((session) => session.id === id);
   const runs = [];
   const stopped = [];
+  const stopTargets = [];
   const changes = [];
   const resumes = [];
   const attachment = path.join(scratch, 'private', '附图-月度对账.png');
@@ -35,7 +36,7 @@ function taskFixture(wc, root, scratch) {
     execute: async (job) => {
       const session = byId(job.sessionId);
       const userMessageId = 'question-' + job.id;
-      const assistantMessageId = 'reply-' + job.id;
+      const assistantMessageId = 'reply-' + job.id + (job.resume ? '-resume-' + runs.length : '');
       const answer = {
         id: assistantMessageId,
         executionId: job.id,
@@ -62,13 +63,14 @@ function taskFixture(wc, root, scratch) {
       });
       const status = await completion.promise;
       const failed = status === 'failed';
+      const stopped = status === 'stopped';
       Object.assign(answer, {
         runStatus: status,
         failed,
         acceptsSteering: false,
-        content: failed ? '执行中断' : '执行成功'
+        content: stopped ? '已停止' : failed ? '执行中断' : '执行成功'
       });
-      if (failed) {
+      if (failed || stopped) {
         session.checkpoint = { userMessageId, assistantMessageId, actionAttempted: true, reason: '等待核对' };
       }
       wc.send('pilot:session-updated', session);
@@ -98,7 +100,10 @@ function taskFixture(wc, root, scratch) {
     'pilot:claude-commands-list': () => [],
     'pilot:background-tasks': () => tasks.list(),
     'pilot:turn-checkpoint-record': () => true,
-    'pilot:cancel-background-task': (_, id) => tasks.cancel(id),
+    'pilot:cancel-background-task': (_, id, target) => {
+      stopTargets.push(target);
+      return tasks.cancel(id, target);
+    },
     'pilot:get-queued-turns': (_, id) => tasks.getQueuedTurns(id),
     'pilot:change-queued-turn': (_, input) => {
       const receipt = nextReceipt;
@@ -130,7 +135,20 @@ function taskFixture(wc, root, scratch) {
     tasks.close();
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel);
   };
-  return { tasks, active, other, runs, stopped, changes, resumes, attachment, delayChange, close };
+  return {
+    tasks,
+    active,
+    other,
+    runs,
+    stopped,
+    stopTargets,
+    changes,
+    resumes,
+    attachment,
+    delayChange,
+    close,
+    enqueue
+  };
 }
 
 const queue = '.turn-queue[aria-label="排队消息"]';
@@ -395,6 +413,44 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     );
     assert.deepEqual(stopped, []);
     console.log('PASS 14. Only an explicit keyboard confirmation replaces a waiting checkpoint');
+
+    const resumable = fixture.enqueue('停止后从检查点继续');
+    const stopTarget = () => ({
+      sessionId: 'A',
+      queueVersion: tasks.list().find((t) => t.id === resumable.id).queueVersion
+    });
+    await until(() => runs.length === 6, 'Start interruptible task');
+    await type(composer, '请保留原始文件');
+    await activate('.stop-turn-button');
+    await until(() => stopped.length === 1, 'Cancel initial attempt');
+    assert.deepEqual(fixture.stopTargets, [stopTarget()]);
+    await until(() => js(select('.stop-turn-button') + '?.disabled'), 'Lock pending stop');
+    runs[5].finish('stopped');
+    await until(() => tasks.list().some((t) => t.id === resumable.id && t.status === 'cancelled'), 'Stopped');
+    await activate('.turn-recovery .btn-ghost');
+    await until(() => runs.length === 7, 'Resume the stopped task with its original execution ID');
+    assert.equal(runs[6].id, resumable.id);
+    assert.equal(runs[6].resume, 'reply-' + resumable.id);
+    await exists('.queue-turn-button');
+    assert.equal(await js(select('.stop-turn-button') + '.disabled'), false, 'A resumed run can stop again');
+    assert.equal(await js(select('.composer-actions .btn-primary') + '.disabled'), false);
+    assert.equal(await js(select('.queue-turn-button') + '.disabled'), false);
+    assert.equal(await js(select(composer) + '.value'), '请保留原始文件');
+    const queued = await submit('另一个独立要求');
+    await activate('.stop-turn-button');
+    await until(() => stopped.length === 2, 'Cancel the resumed attempt');
+    assert.deepEqual(stopped, [resumable.id, resumable.id]);
+    assert.deepEqual(fixture.stopTargets[1], stopTarget());
+    assert.notDeepEqual(fixture.stopTargets[0], fixture.stopTargets[1]);
+    runs[6].finish('stopped');
+    await until(
+      () => pending().some((row) => row.id === queued && row.hold === 'predecessor'),
+      'Hold successor'
+    );
+    assert.equal(runs.length, 7);
+    console.log(
+      'PASS A stopped task can resume, accept a queued turn, and stop again without changing chats'
+    );
   } finally {
     wc.debugger.detach();
     fixture.close();

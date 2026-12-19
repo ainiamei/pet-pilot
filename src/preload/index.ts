@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { createPromptSender } from './promptSubmission';
 import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQuickAction, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
 
-import type { QueueChange, QueueResult } from '../shared/turnQueue';
+import type { QueueChange, QueueResult, TaskStopTarget } from '../shared/turnQueue';
 import { isLiveCommand, type LiveCommand } from '../shared/commandProgress';
 
 const pilotAPI = {
@@ -270,7 +270,8 @@ const pilotAPI = {
     ipcRenderer.on('pilot:background-updated', listen);
     return () => ipcRenderer.removeListener('pilot:background-updated', listen);
   },
-  cancelBackgroundTask: (id: string) => ipcRenderer.invoke('pilot:cancel-background-task', id),
+  cancelBackgroundTask: (id: string, target: TaskStopTarget): Promise<boolean> =>
+    ipcRenderer.invoke('pilot:cancel-background-task', id, target),
   personalEventStatus: () => ipcRenderer.invoke('pilot:personal-event-status'),
   pickEventFolder: () => ipcRenderer.invoke('pilot:pick-event-folder'),
   saveEventRule: (rule: unknown) => ipcRenderer.invoke('pilot:save-event-rule', rule),
@@ -284,7 +285,8 @@ const pilotAPI = {
   restoreMemory: (id: string) => ipcRenderer.invoke('pilot:restore-memory', id),
   flagWrongAction: (sessionId: string, messageId: string, wrong: boolean, toolCallId?: string) =>
     ipcRenderer.invoke('pilot:flag-wrong-action', { sessionId, messageId, wrong, toolCallId }),
-  stopAgentRun: (sessionId?: string): Promise<boolean> => ipcRenderer.invoke('pilot:stop-run', sessionId),
+  stopAgentRun: (sessionId?: string, assistantMessageId?: string): Promise<boolean> =>
+    ipcRenderer.invoke('pilot:stop-run', sessionId, assistantMessageId),
   steerAgentRun: (sessionId: string, instruction: string, assistantMessageId: string): Promise<{ ok: boolean; queued: number; active: boolean; error?: string }> =>
     ipcRenderer.invoke('pilot:steer-run', { sessionId, instruction, assistantMessageId }),
   resolveApproval: (id: string, approved: boolean, opts?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }) =>

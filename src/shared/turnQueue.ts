@@ -22,3 +22,9 @@ export type QueueChange = { sessionId: string; id: string; version: string } & (
 );
 
 export type QueueResult = { ok: true; turns: QueuedTurn[] } | { ok: false; error: string };
+
+/** A resumed run keeps its task ID. Stop only the attempt shown by the workbench. */
+export type TaskStopTarget = { sessionId: string } & (
+  | { queueVersion: string }
+  | { assistantMessageId: string }
+);

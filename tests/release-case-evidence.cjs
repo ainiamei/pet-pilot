@@ -8,7 +8,18 @@ const requiredEvidence = {
     'replyTextSelected',
     'composerAvailable',
     'petTextSelectable',
-    'invalidCopyRejected'
+    'invalidCopyRejected',
+    'historyLocated',
+    'findNavigated',
+    'findClosed'
+  ],
+  'chat-while-desktop-waits': [
+    'staleStopRejected',
+    'stoppedOriginal',
+    'boundToDesktop',
+    'answeredInOtherSession',
+    'approvalStillPending',
+    'noSubmission'
   ],
   'same-chat-after-checkpoint': [
     'priorWait',

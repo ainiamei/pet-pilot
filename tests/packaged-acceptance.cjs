@@ -8,6 +8,7 @@ const { serveFixtures } = require('./packaged-fixtures.cjs');
 const { verifyReadOnlyPlan } = require('./packaged-plan.cjs');
 const { verifyLostPromptReceipt } = require('./packaged-receipt.cjs');
 const { verifyWorkbenchDrafts } = require('./packaged-drafts.cjs');
+const { verifyChatFind } = require('./packaged-chat-find.cjs');
 const { prepareActivation, sendFromComposer, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
 const JSZip = require('jszip');
 const previousReleaseCommit = 'c9c7023a751accd54dcae6de5e7ffcdbe77cbbe3';
@@ -298,7 +299,9 @@ async function verifyChatSelection(fixture, workbench) {
   const composer = await workbench.evaluate(`Boolean(document.querySelector('.composer-box textarea'))`);
   const petCanSelect = await workbench.evaluatePet(`getComputedStyle(document.querySelector('#speech-text')).userSelect === 'text'`);
   const invalidCopyRejected = await workbench.evaluate('window.pilotAPI.copyText({}).then(() => false, () => true)');
+  const search = await verifyChatFind(workbench, message);
   return { status: 'chat_selection_verified', evidence: {
+    ...search,
     oneRequest: fixture.counts().apiRequests === before + 1,
     composerCleared: await workbench.evaluate("document.querySelector('.composer-textarea')?.value === ''"),
     replyTextSelected: selection === message.slice(0, 7),
@@ -841,21 +844,29 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
       const foreground = await workbench.call('sendAgentPrompt', {
         prompt: '在 ' + form + ' 核对并提交当前网页表单。', mode: 'computer_use'
       });
+      const evidence = { staleStopRejected: false, stoppedOriginal: false };
       try {
         const approval = await poll(() => workbench.pendingApproval(), 20_000, 'approval_missing');
+        evidence.staleStopRejected = await workbench.call('cancelBackgroundTask', foreground.executionId,
+          { sessionId: foreground.sessionId, queueVersion: 'stale' }) === false;
         const chat = await workbench.send('什么是 DNS？', 'auto', 12_000);
         const stillPending = await workbench.pendingApproval();
-        return { status: 'chat_during_approval', evidence: {
-          boundToDesktop: approval.sessionId === foreground.sessionId,
-          answeredInOtherSession: chat.status === 'answered' && chat.sessionId !== foreground.sessionId && /域名系统/.test(chat.content),
-          approvalStillPending: stillPending?.id === approval.id, noSubmission: fixture.submissions.length === baseline
-        } };
+        evidence.boundToDesktop = approval.sessionId === foreground.sessionId;
+        evidence.answeredInOtherSession = chat.status === 'answered' && chat.sessionId !== foreground.sessionId && /域名系统/.test(chat.content);
+        evidence.approvalStillPending = stillPending?.id === approval.id;
       } finally {
         if (foreground.executionId) {
-          await workbench.call('cancelBackgroundTask', foreground.executionId);
-          await workbench.awaitTurn(foreground.sessionId, { timeoutMs: 12_000 });
+          const jobs = await workbench.call('backgroundTasks');
+          const job = jobs.find(item => item.id === foreground.executionId && item.sessionId === foreground.sessionId);
+          if (job?.queueVersion && await workbench.call('cancelBackgroundTask', job.id,
+            { sessionId: job.sessionId, queueVersion: job.queueVersion }) === true) {
+            const result = await workbench.awaitTurn(job.sessionId, { timeoutMs: 12_000, executionId: job.id });
+            evidence.stoppedOriginal = result.status === 'stopped';
+          }
         }
       }
+      evidence.noSubmission = fixture.submissions.length === baseline;
+      return { status: 'chat_during_approval', evidence };
     } },
     { id: 'native-verification', route: 'packaged-native', expected: 'verification',
       run: () => verifyNative(workbench, scratch, config.nativeRequired) },

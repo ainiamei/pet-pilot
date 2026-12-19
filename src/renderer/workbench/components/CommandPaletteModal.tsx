@@ -1,11 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { WorkbenchState } from '../useWorkbenchState';
-import { navigation } from '../useWorkbenchState';
-import { rankPaletteActions, searchSessionsFullText } from './commandPaletteSearch';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { WorkbenchIcon, type WorkbenchIconName } from '../WorkbenchIcon';
+import { navigation, type WorkbenchState } from '../useWorkbenchState';
+import { rankPaletteActions, searchSessionsFullText, type SessionFullTextHit } from './commandPaletteSearch';
+import './commandPalette.css';
 
 export interface CommandPaletteAction {
   id: string;
   group: string;
+  icon: WorkbenchIconName;
   title: string;
   subtitle?: string;
   keywords?: string;
@@ -13,26 +15,33 @@ export interface CommandPaletteAction {
   run: () => void | Promise<void>;
 }
 
-export function CommandPaletteModal({
-  open,
-  onClose,
-  model
-}: {
-  open: boolean;
+interface PaletteProps {
   onClose: () => void;
+  onOpenHit: (hit: SessionFullTextHit) => void;
+  historyOnly: boolean;
   model: WorkbenchState;
-}) {
-  const [query, setQuery] = useState('');
-  const [selectedIdx, setSelectedIdx] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
+}
 
-  useEffect(() => {
-    if (open) {
-      setQuery('');
-      setSelectedIdx(0);
-      setTimeout(() => inputRef.current?.focus(), 10);
-    }
-  }, [open]);
+export function CommandPaletteModal({ open, ...props }: PaletteProps & { open: boolean }) {
+  return open ? <PaletteDialog {...props} /> : null;
+}
+
+function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps) {
+  const [query, setQuery] = useState('');
+  const [selectedId, setSelectedId] = useState('');
+  const dialog = useRef<HTMLDialogElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const listId = useId();
+  const composing = useRef(false);
+
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    element.showModal();
+    input.current?.focus();
+    return () => element.close();
+  }, []);
 
   const actions = useMemo<CommandPaletteAction[]>(() => {
     const items: CommandPaletteAction[] = [];
@@ -49,13 +58,31 @@ export function CommandPaletteModal({
       desktopAvailable
     } = model;
 
+    const recent: CommandPaletteAction[] = [];
+    for (const sess of historyOnly ? sessions : sessions.slice(0, 12)) {
+      recent.push({
+        id: `sess:${sess.id}`,
+        group: '最近会话',
+        icon: 'tasks',
+        title: sess.title || '未命名会话',
+        subtitle: `${sess.messages.length} 条消息 · ${sess.worktree?.branch || sess.workspaceDir || '本地'}`,
+        run: () => {
+          setCurrentSessionId(sess.id);
+          setActiveNav('tasks');
+        }
+      });
+    }
+
+    if (historyOnly) return recent;
+
     // 1. High-frequency Codex & Session actions
     items.push({
       id: 'act:new-session',
       group: '快捷操作',
-      title: '新建对话会话',
-      subtitle: '开启一段全新的独立上下文线程',
-      badge: '⌘N',
+      title: '新聊天',
+      keywords: '新建对话会话 new chat',
+      icon: 'compose',
+      badge: model.permissions.platform === 'darwin' ? '⌘ N' : 'Ctrl N',
       run: () => handleNewSession()
     });
 
@@ -65,7 +92,7 @@ export function CommandPaletteModal({
         group: '快捷操作',
         title: '新建隔离 Git Worktree 线程',
         subtitle: '在独立分支与目录中并行改代码，避免污染主分支',
-        badge: '🌿',
+        icon: 'parallel_board',
         run: async () => {
           const res = await window.pilotAPI.createWorktreeSession({});
           if (res?.ok && res.session) {
@@ -83,7 +110,7 @@ export function CommandPaletteModal({
         group: '快捷操作',
         title: '打开实时 Git Diff 审阅面板',
         subtitle: '在右侧检查器查看未提交改动、暂存或逐文件撤销',
-        badge: 'Diff',
+        icon: 'panel',
         run: () => {
           setActiveNav('tasks');
           setShowInspector(true);
@@ -96,7 +123,7 @@ export function CommandPaletteModal({
         group: '快捷操作',
         title: '切换工作目录',
         subtitle: settings?.workspaceDir || '',
-        badge: '📁',
+        icon: 'folder',
         run: async () => {
           const updated = await window.pilotAPI.pickWorkspaceDir();
           if (updated) {
@@ -112,7 +139,7 @@ export function CommandPaletteModal({
         title: '导出当前会话为交互式 HTML 回放',
         subtitle: '生成零依赖离线 HTML（含思考过程折叠、Diff 着色与费用统计）',
         keywords: 'export html replay share report',
-        badge: '📄',
+        icon: 'popup',
         run: () => model.exportSessionHtml()
       });
 
@@ -122,12 +149,12 @@ export function CommandPaletteModal({
         title: '压缩当前会话上下文 (/compact)',
         subtitle: '保留目标、关键文件与报错摘要，释放上下文窗口',
         keywords: 'compact context memory trim',
-        badge: '🗜️',
+        icon: 'memory_cron',
         run: async () => {
           try {
             await model.compactConversation();
-          } catch (err: any) {
-            flashBanner(err?.message || '当前上下文无需压缩');
+          } catch (err) {
+            flashBanner(err instanceof Error ? err.message : '当前上下文无需压缩');
           }
         }
       });
@@ -138,7 +165,7 @@ export function CommandPaletteModal({
         title: '运行 PetPilot Doctor 环境体检',
         subtitle: '检查 Git、磁盘、MCP、离线激活状态与运行环境健康度',
         keywords: 'doctor health diagnostic check',
-        badge: '🩺',
+        icon: 'activity',
         run: async () => {
           const rep = await window.pilotAPI?.runDoctor?.({});
           if (rep?.summary) {
@@ -155,7 +182,7 @@ export function CommandPaletteModal({
         title: '检查官方 ECS 版本更新',
         subtitle: '从官方 release.json / latest-mac.yml 检查最新安装包',
         keywords: 'update upgrade ecs release version',
-        badge: '🔄',
+        icon: 'refresh',
         run: async () => {
           const st = await window.pilotAPI.checkForUpdates('');
           if (st) {
@@ -175,7 +202,8 @@ export function CommandPaletteModal({
           group: '模型配置档案',
           title: `${active ? '✓ ' : ''}切换模型：${prof.name}`,
           subtitle: `${prof.provider} · ${prof.mainModel}`,
-          badge: active ? '当前' : prof.provider,
+          icon: 'settings',
+          badge: active ? '当前' : undefined,
           run: async () => {
             const updated = await window.pilotAPI.updateSettings({
               activeModelProfileId: prof.id,
@@ -200,17 +228,19 @@ export function CommandPaletteModal({
 
     // 3. Sandbox & Reasoning effort toggles
     if (desktopAvailable && settings) {
-      const sandboxes: Array<{ id: 'read-only' | 'workspace-write' | 'danger-full-access'; label: string }> = [
-        { id: 'read-only', label: '只读沙箱 (read-only)' },
-        { id: 'workspace-write', label: '工作区写隔离 (workspace-write)' },
-        { id: 'danger-full-access', label: '完全放行 (danger-full-access)' }
-      ];
+      const sandboxes: Array<{ id: 'read-only' | 'workspace-write' | 'danger-full-access'; label: string }> =
+        [
+          { id: 'read-only', label: '只读沙箱 (read-only)' },
+          { id: 'workspace-write', label: '工作区写隔离 (workspace-write)' },
+          { id: 'danger-full-access', label: '完全放行 (danger-full-access)' }
+        ];
       for (const sb of sandboxes) {
         items.push({
           id: `sandbox:${sb.id}`,
           group: '安全与推理档位',
           title: `切换内核沙箱 → ${sb.label}`,
-          badge: settings.ai.sandboxMode === sb.id ? '当前' : '🛡️',
+          icon: 'settings',
+          badge: settings.ai.sandboxMode === sb.id ? '当前' : undefined,
           run: async () => {
             const updated = await window.pilotAPI.updateSettings({
               ai: { ...settings.ai, sandboxMode: sb.id, enableOsSandbox: sb.id !== 'danger-full-access' }
@@ -231,7 +261,8 @@ export function CommandPaletteModal({
           id: `effort:${ef.id}`,
           group: '安全与推理档位',
           title: `切换推理强度 → ${ef.label}`,
-          badge: (settings.ai.reasoningEffort || 'medium') === ef.id ? '当前' : '🧠',
+          icon: 'settings',
+          badge: (settings.ai.reasoningEffort || 'medium') === ef.id ? '当前' : undefined,
           run: async () => {
             const updated = await window.pilotAPI.updateSettings({
               ai: { ...settings.ai, reasoningEffort: ef.id }
@@ -248,190 +279,193 @@ export function CommandPaletteModal({
       items.push({
         id: `nav:${nav.id}`,
         group: '工作台导航',
+        icon: nav.id,
         title: `前往：${nav.label}`,
         run: () => setActiveNav(nav.id)
       });
     }
 
-    // 5. Recent Sessions jump
-    for (const sess of sessions.slice(0, 12)) {
-      items.push({
-        id: `sess:${sess.id}`,
-        group: '最近会话',
-        title: sess.title || '未命名会话',
-        subtitle: `${sess.messages.length} 条消息 · ${sess.worktree ? `🌿 ${sess.worktree.branch}` : sess.workspaceDir}`,
-        run: () => {
-          setCurrentSessionId(sess.id);
-          setActiveNav('tasks');
-        }
-      });
-    }
+    return [...items, ...recent];
+  }, [model, historyOnly]);
 
-    return items;
-  }, [model]);
-
+  const term = query.trim();
+  // Keep full-text scans independent of presence and other workbench updates.
+  const hits = useMemo(
+    () =>
+      term ? searchSessionsFullText(model.sessions, term, historyOnly ? model.sessions.length : 10) : [],
+    [model.sessions, term, historyOnly]
+  );
   const filtered = useMemo(() => {
-    const q = query.trim();
-    if (!q) return actions.slice(0, 24);
-
-    // 1. Full-text search across ALL historical sessions (title + goal + summary + message bodies)
-    const sessionHits = searchSessionsFullText(model.sessions, q, 10).map<CommandPaletteAction>((hit) => ({
+    if (!term) return actions;
+    const sessionHits = hits.map<CommandPaletteAction>((hit) => ({
       id: `fts:${hit.session.id}`,
-      group: '全文会话检索',
+      icon: 'tasks',
+      group: '历史会话',
       title: hit.session.title || '未命名会话',
       subtitle: hit.snippet,
-      badge: hit.matchedIn === 'message' ? `命中 ${hit.matchCount}` : hit.matchedIn === 'title' ? '标题' : '摘要',
-      run: () => {
-        model.setCurrentSessionId(hit.session.id);
-        model.setActiveNav('tasks');
-      }
+      badge:
+        hit.matchedIn === 'message'
+          ? `命中 ${hit.matchCount}`
+          : hit.matchedIn === 'title'
+            ? '标题'
+            : hit.matchedIn === 'goal'
+              ? '目标'
+              : '摘要',
+      run: () => onOpenHit(hit)
     }));
+    if (historyOnly) return sessionHits;
+    const commands = actions.filter((item) => !item.id.startsWith('sess:'));
+    return [...rankPaletteActions(commands, term, 14), ...sessionHits];
+  }, [actions, hits, onOpenHit, term, historyOnly]);
 
-    // 2. Rank non-session commands (avoid duplicating sessions already surfaced by FTS)
-    const nonSessionActions = actions.filter((a) => !a.id.startsWith('sess:'));
-    const matchedActions = rankPaletteActions(nonSessionActions, q, 14);
-    return [...matchedActions, ...sessionHits].slice(0, 22);
-  }, [actions, model, query]);
+  // A session can move up in the results when another turn arrives.
+  const index = Math.max(
+    0,
+    filtered.findIndex((item) => item.id === selectedId)
+  );
+  const active = filtered[index];
+  useLayoutEffect(() => {
+    list.current?.children[index]?.scrollIntoView({ block: 'nearest' });
+  }, [index, term, active?.id]);
 
-  if (!open) return null;
-
-  const execute = (item?: CommandPaletteAction) => {
-    if (!item) return;
+  const close = () => {
+    // Restore focus to the opener before the next action focuses its own destination.
+    dialog.current?.close();
     onClose();
-    void item.run();
+  };
+  const execute = async (item?: CommandPaletteAction) => {
+    if (!item) return;
+    close();
+    try {
+      await item.run();
+    } catch (error) {
+      model.flashBanner(error instanceof Error ? error.message : '命令执行失败，请重试。');
+    }
   };
 
   return (
-    <div
+    <dialog
+      ref={dialog}
+      className="command-palette"
       role="dialog"
       aria-modal="true"
-      aria-label="全局命令面板"
-      onClick={onClose}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 9999,
-        background: 'rgba(0, 0, 0, 0.42)',
-        backdropFilter: 'blur(3px)',
-        display: 'flex',
-        alignItems: 'flex-start',
-        justifyContent: 'center',
-        paddingTop: '11vh'
+      aria-label={historyOnly ? '搜索历史会话' : '全局命令面板'}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!composing.current) close();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) close();
+      }}
+      onKeyDown={(event) => {
+        if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+          event.stopPropagation();
+          return;
+        }
+        // Only the toggle shortcut belongs to the workbench behind the modal.
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === (event.shiftKey ? 'f' : 'k'))
+          return;
+        event.stopPropagation();
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          close();
+        } else if (event.target === input.current) {
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            if (!filtered.length) return;
+            const step = event.key === 'ArrowDown' ? 1 : -1;
+            setSelectedId(filtered[(index + step + filtered.length) % filtered.length].id);
+          } else if (event.key === 'Enter') {
+            event.preventDefault();
+            if (!event.repeat) void execute(active);
+          }
+        }
       }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: 'min(620px, 92vw)',
-          maxHeight: '70vh',
-          display: 'flex',
-          flexDirection: 'column',
-          borderRadius: 14,
-          overflow: 'hidden',
-          background: 'var(--bg-elevated, var(--surface, #1e1f22))',
-          border: '1px solid var(--border-subtle, rgba(128,128,128,0.28))',
-          boxShadow: '0 20px 60px rgba(0,0,0,0.45)'
-        }}
-      >
-        <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--border-subtle, rgba(128,128,128,0.2))', display: 'flex', alignItems: 'center', gap: 10 }}>
-          <span style={{ fontSize: 15, opacity: 0.75 }}>⌘</span>
+      <div className="palette-shell">
+        <div className="palette-search">
+          <WorkbenchIcon name="search" />
           <input
-            ref={inputRef}
+            ref={input}
             type="text"
+            role="combobox"
+            aria-label={historyOnly ? '搜索历史会话' : '搜索命令和历史会话'}
+            aria-autocomplete="list"
+            aria-expanded={true}
+            aria-controls={listId}
+            aria-activedescendant={active ? `${listId}-${index}` : undefined}
+            autoComplete="off"
+            spellCheck={false}
             value={query}
-            placeholder="搜索命令、模型档案、沙箱档位、Worktree、页面或全文检索全部历史消息…"
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setSelectedIdx(0);
+            placeholder={historyOnly ? '搜索会话标题、提问和回复' : '搜索命令和历史会话'}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setSelectedId('');
             }}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                onClose();
-              } else if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setSelectedIdx((i) => (filtered.length ? (i + 1) % filtered.length : 0));
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setSelectedIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
-              } else if (e.key === 'Enter') {
-                e.preventDefault();
-                execute(filtered[Math.min(selectedIdx, Math.max(0, filtered.length - 1))]);
-              }
+            onCompositionStart={() => {
+              composing.current = true;
             }}
-            style={{
-              flex: 1,
-              border: 'none',
-              outline: 'none',
-              background: 'transparent',
-              color: 'inherit',
-              fontSize: 14
+            onCompositionEnd={() => {
+              composing.current = false;
             }}
           />
-          <kbd style={{ fontSize: 11, opacity: 0.65, padding: '2px 6px', borderRadius: 5, border: '1px solid var(--border-subtle, rgba(128,128,128,0.3))' }}>
-            ESC
-          </kbd>
+          <button
+            type="button"
+            className="palette-close"
+            aria-label={historyOnly ? '关闭搜索' : '关闭命令面板'}
+            onClick={close}
+          >
+            Esc
+          </button>
         </div>
-
-        <div style={{ overflowY: 'auto', padding: '6px 8px' }}>
-          {filtered.length === 0 && (
-            <div style={{ padding: 20, textAlign: 'center', opacity: 0.6, fontSize: 13 }}>
-              没有找到匹配的命令或会话
-            </div>
-          )}
-          {filtered.map((item, idx) => {
-            const active = idx === Math.min(selectedIdx, filtered.length - 1);
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onMouseEnter={() => setSelectedIdx(idx)}
-                onClick={() => execute(item)}
-                style={{
-                  width: '100%',
-                  textAlign: 'left',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  border: 'none',
-                  cursor: 'pointer',
-                  background: active ? 'var(--accent-soft, rgba(99,102,241,0.16))' : 'transparent',
-                  color: 'inherit'
-                }}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {item.title}
-                  </div>
-                  {item.subtitle && (
-                    <div style={{ fontSize: 11.5, opacity: 0.65, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {item.subtitle}
-                    </div>
-                  )}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                  <span style={{ fontSize: 10.5, opacity: 0.55 }}>{item.group}</span>
-                  {item.badge && (
-                    <span
-                      style={{
-                        fontSize: 10.5,
-                        padding: '1px 6px',
-                        borderRadius: 999,
-                        border: '1px solid var(--border-subtle, rgba(128,128,128,0.28))'
-                      }}
-                    >
-                      {item.badge}
-                    </span>
-                  )}
-                </div>
-              </button>
-            );
-          })}
+        <div
+          ref={list}
+          className="palette-results"
+          id={listId}
+          role="listbox"
+          aria-label={historyOnly ? '历史会话' : '命令和会话'}
+        >
+          {filtered.map((item, idx) => (
+            <button
+              key={item.id}
+              data-palette-id={item.id}
+              id={`${listId}-${idx}`}
+              type="button"
+              role="option"
+              aria-selected={idx === index}
+              tabIndex={-1}
+              onMouseDown={(event) => event.preventDefault()}
+              onPointerMove={(event) => {
+                if (event.pointerType === 'mouse' && (event.movementX || event.movementY))
+                  setSelectedId(item.id);
+              }}
+              onClick={() => void execute(item)}
+            >
+              <WorkbenchIcon name={item.icon} />
+              <span className="palette-label">
+                <span className="palette-title">{item.title}</span>
+                {item.subtitle && <span className="palette-detail">{item.subtitle}</span>}
+              </span>
+              <span className="palette-group">{item.group}</span>
+              {item.badge && <span className="palette-badge">{item.badge}</span>}
+            </button>
+          ))}
+        </div>
+        {!filtered.length && (
+          <p className="palette-empty" role="status">
+            {historyOnly ? '没有找到匹配的会话' : '没有找到匹配的命令或会话'}
+          </p>
+        )}
+        <div className="palette-help" aria-hidden="true">
+          <span>
+            <kbd>↑</kbd>
+            <kbd>↓</kbd> 切换
+          </span>
+          <span>
+            <kbd>Enter</kbd> 选择
+          </span>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

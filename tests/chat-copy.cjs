@@ -134,6 +134,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   await require('./chat-steering.cjs')(wc);
   await require('./chat-queue.cjs')(win, root, scratch, copied);
   await require('./chat-progress.cjs')(win, root, scratch, copied);
+  await require('./chat-find.cjs')(win, root, scratch);
 };
 
 async function activateWithEnter(wc, js, selector) {

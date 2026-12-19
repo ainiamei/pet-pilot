@@ -44,6 +44,7 @@ function explicitReset(value: unknown): boolean {
 export class WorkbenchDrafts {
   private state: 'cold' | 'encrypted' | 'memory' | 'unreadable' = 'cold';
   private revision?: string;
+  private archiveOnDisk?: boolean;
   private resetAllowed = false;
   private archive?: DraftArchive;
   private dirty = false;
@@ -60,6 +61,23 @@ export class WorkbenchDrafts {
     private readonly platform: NodeJS.Platform = process.platform
   ) {}
 
+  /** Keep unfinished input out of automatic history eviction. Explicit deletion is independent. */
+  preservesSession(id: string): boolean {
+    if (!id || isBlankDraftId(id)) return false;
+    // The parser drops empty drafts but retains submissions awaiting a receipt.
+    if (this.archive && Object.hasOwn(this.archive.drafts, id)) return true;
+    if (this.state === 'encrypted') return false;
+    if (this.state === 'unreadable') return true;
+    // Creation can precede the workbench's first load. Don't prompt for the
+    // keychain or stat the file once per session while its contents are unknown.
+    try {
+      this.archiveOnDisk ??= Boolean(diskRevision(this.file));
+    } catch {
+      this.archiveOnDisk = true;
+    }
+    return this.archiveOnDisk;
+  }
+
   private canEncrypt(): boolean {
     try {
       return (
@@ -74,6 +92,7 @@ export class WorkbenchDrafts {
 
   private initialize(): boolean {
     if (this.state !== 'cold') return this.state !== 'unreadable';
+    this.archiveOnDisk = undefined;
     // Never replace an inaccessible archive with a fresh, empty in-memory session.
     if (!this.canEncrypt()) {
       this.state = 'memory';
@@ -152,6 +171,7 @@ export class WorkbenchDrafts {
         rmSync(this.file, { force: true });
         this.resetAllowed = false;
         this.revision = undefined;
+        this.archiveOnDisk = false;
         this.state = this.canEncrypt() ? 'encrypted' : 'memory';
       } catch {
         return writeFailed;
@@ -193,6 +213,7 @@ export class WorkbenchDrafts {
       if (!this.archive) {
         rmSync(this.file, { force: true });
         this.revision = undefined;
+        this.archiveOnDisk = false;
       } else {
         let ciphertext: string | undefined;
         try {
@@ -210,6 +231,7 @@ export class WorkbenchDrafts {
             { durable: true, backup: false, pretty: false }
           );
           this.revision = diskRevision(this.file);
+          this.archiveOnDisk = true;
         }
       }
     }

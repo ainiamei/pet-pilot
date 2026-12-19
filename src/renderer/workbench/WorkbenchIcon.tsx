@@ -1,6 +1,8 @@
 import type { ReactElement } from 'react';
 
 const icons = {
+  search: 'M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0ZM15.2 15.2 21 21',
+  adjust: 'M4 7h4m4 0h8M4 17h8m4 0h4M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0m4 10a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
   tasks: 'M4 5h16v11H9l-5 4V5ZM8 9h8M8 13h5',
   parallel_board: 'M6 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 4v6m0 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm12-8a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0 4v2a4 4 0 0 1-4 4H8',
   voice_companion: 'M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4',
@@ -25,6 +27,7 @@ const icons = {
   check: 'm5 12 4 4 10-10',
   alert: 'M12 5v8m0 4h.01',
   down: 'm6 9 6 6 6-6',
+  up: 'm6 15 6-6 6 6',
   activity: 'M4 12h4l3-6 3 12 2-6h4',
   sun: 'M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4m0-12.8L17 7M7 17l-1.4 1.4M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z',
   moon: 'M20.5 15a8.7 8.7 0 0 1-11.4-11 8.8 8.8 0 1 0 11.4 11Z',
