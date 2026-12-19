@@ -519,6 +519,8 @@ function Invoke-PilotImAction($target) {
     $front = Get-PilotForegroundWindow
     if (-not $front -or $front.id -ine $target.appName -or $front.handle -cne $target.windowId -or
         $front.title -cne $target.windowTitle) { return $false }
+    if ($target.editor.role -notin @('Edit', 'Document') -or
+        ($target.action -eq 'send' -and $target.button.role -ne 'Button')) { return $false }
     if ($target.heading) { $null = Get-PilotImControl $target.heading $front }
     if ($target.attachment) { $null = Get-PilotImControl $target.attachment $front }
     $editor = Get-PilotImControl $target.editor $front

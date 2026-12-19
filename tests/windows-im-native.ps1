@@ -3,20 +3,13 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $driver = Join-Path $root 'resources/bin/win-driver.ps1'
 . $driver ping | Out-Null
-$stateFile = [IO.Path]::GetTempFileName()
-$fixture = Join-Path $PSScriptRoot 'native-desktop-fixture.ps1'
-$proc = Start-Process -FilePath powershell.exe -ArgumentList @(
-    '-NoProfile', '-STA', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-    ('"' + $fixture + '"'), '-OutputFile', ('"' + $stateFile + '"'), '-EmptyEditor'
-) -NoNewWindow -PassThru
-
 function Invoke-FixtureAction([hashtable]$request) {
     $payload = $request | ConvertTo-Json -Compress -Depth 5
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
     return (Invoke-PilotCmd -cArgs @('im-act', $encoded) | ConvertFrom-Json).ok
 }
 
-function Get-FixtureControls([string]$expectedDraft) {
+function Get-FixtureControls([string]$expectedDraft, [bool]$checkLegacy = $false) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $diagnostic = 'waiting for the first form timer tick'
     while ($watch.ElapsedMilliseconds -lt 12000) {
@@ -37,6 +30,14 @@ function Get-FixtureControls([string]$expectedDraft) {
             $editors[0].value -ceq $expectedDraft -and $editors[0].runtimeId -and $buttons[0].runtimeId) {
             return @{appName=$front.id;windowId=$front.handle;windowTitle=$front.title;editor=$editors[0];button=$buttons[0]}
         }
+        if ($checkLegacy -and $watch.ElapsedMilliseconds -ge 2500 -and
+            @($tree.elements | Where-Object { $_.role -ne 'Pane' -or $_.valueReadable }).Count -eq 0) {
+            $panes = @($tree.elements | Where-Object { $_.label -ceq 'Display name' -and $_.runtimeId })
+            $targets = @($tree.elements | Where-Object { $_.label -ceq 'Confirm fixture' -and $_.runtimeId })
+            if ($panes.Count -eq 1 -and $targets.Count -eq 1) {
+                return @{appName=$front.id;windowId=$front.handle;windowTitle=$front.title;editor=$panes[0];button=$targets[0]}
+            }
+        }
         # Limit logs to control metadata from our own form. Never print message contents.
         $summary = @($tree.elements |
             Select-Object -First 10 role, valueReadable, @{Name='editor';Expression={ $_.label -ceq 'Display name' }},
@@ -48,30 +49,58 @@ function Get-FixtureControls([string]$expectedDraft) {
     throw "UIA fixture has no verifiable controls ($diagnostic)"
 }
 
-try {
-    $request = Get-FixtureControls ''
-    $request.action = 'fill'
-    $request.value = 'Fixture A 12.5'
-    if (-not (Invoke-FixtureAction $request)) { throw 'UIA fill failed' }
-    if (Invoke-FixtureAction $request) { throw 'Overwrote an existing draft' }
-    $request = Get-FixtureControls 'Fixture A 12.5'
-    if ($request.editor.value -cne 'Fixture A 12.5') { throw 'Unexpected draft' }
-    $request.action = 'send'
-    $id = $request.button.runtimeId
-    $request.button.runtimeId = 'stale'
-    if (Invoke-FixtureAction $request) { throw 'Accepted a replaced button' }
-    $request.button.runtimeId = $id
-    if (-not (Invoke-FixtureAction $request)) { throw 'UIA invoke failed' }
-    for ($i = 0; $i -lt 50; $i++) {
-        Start-Sleep -Milliseconds 100
-        try { $state = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json } catch { continue }
-        if ($state.clicks) { break }
+function Test-PilotWindow([string]$file, [bool]$legacy) {
+    $stateFile = [IO.Path]::GetTempFileName()
+    $fixture = Join-Path $PSScriptRoot $file
+    $arguments = @(
+        '-NoProfile', '-STA', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+        ('"' + $fixture + '"'), '-OutputFile', ('"' + $stateFile + '"')
+    )
+    if ($legacy) { $arguments += '-EmptyEditor' }
+    $proc = Start-Process -FilePath powershell.exe -ArgumentList $arguments -NoNewWindow -PassThru
+
+    try {
+        $request = Get-FixtureControls '' $legacy
+        $request.action = 'fill'
+        $request.value = 'Fixture A 12.5'
+        # Some legacy WinForms windows expose only named panes. In this case
+        # neither the name nor the window handle is proof of a writable control.
+        if ($legacy -and $request.editor.role -eq 'Pane') {
+            if (Invoke-FixtureAction $request) { throw 'Filled an unverified pane' }
+            $request.action = 'send'
+            if (Invoke-FixtureAction $request) { throw 'Invoked an unverified pane' }
+            Start-Sleep -Milliseconds 400
+            $unchanged = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json
+            if ($unchanged.display -cne '' -or $unchanged.clicks -ne 0 -or $unchanged.legal -cne 'Preserve this') {
+                throw 'The legacy form changed despite missing UIA patterns'
+            }
+            Write-Output 'PASS legacy WinForms pane-only provider rejected both writes and clicks'
+            return
+        }
+        if (-not (Invoke-FixtureAction $request)) { throw "UIA fill failed for $file" }
+        if (Invoke-FixtureAction $request) { throw 'Overwrote an existing draft' }
+        $request = Get-FixtureControls 'Fixture A 12.5'
+        if ($request.editor.value -cne 'Fixture A 12.5') { throw 'Unexpected draft' }
+        $request.action = 'send'
+        $id = $request.button.runtimeId
+        $request.button.runtimeId = 'stale'
+        if (Invoke-FixtureAction $request) { throw 'Accepted a replaced button' }
+        $request.button.runtimeId = $id
+        if (-not (Invoke-FixtureAction $request)) { throw 'UIA invoke failed' }
+        for ($i = 0; $i -lt 50; $i++) {
+            Start-Sleep -Milliseconds 100
+            try { $state = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json } catch { continue }
+            if ($state.clicks) { break }
+        }
+        if ($state.clicks -ne 1 -or $state.display -cne 'Fixture A 12.5' -or $state.legal -cne 'Preserve this') {
+            throw 'Independent UIA receipt did not match'
+        }
+        Write-Output "PASS $file verified UIA fill, draft protection, stale control rejection and one click"
+    } finally {
+        if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+        Remove-Item -LiteralPath $stateFile -Force
     }
-    if ($state.clicks -ne 1 -or $state.display -cne 'Fixture A 12.5' -or $state.legal -cne 'Preserve this') {
-        throw 'Independent UIA receipt did not match'
-    }
-    Write-Output 'PASS Windows UIA verified fill, draft protection, stale control rejection and one click'
-} finally {
-    if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
-    Remove-Item -LiteralPath $stateFile -Force
 }
+
+Test-PilotWindow 'windows-im-window.ps1' $false
+Test-PilotWindow 'native-desktop-fixture.ps1' $true
