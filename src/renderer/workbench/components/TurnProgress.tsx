@@ -3,6 +3,7 @@ import { isLiveCommand, type LiveCommand } from '../../../shared/commandProgress
 import type { ChatMessage, PlanStep, TerminalLogRecord, ToolCallEntry } from '../../../shared/types';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
+import { hasTextSelection } from './textSelection';
 import './turnProgress.css';
 
 const browserActions: Record<string, string> = {
@@ -274,11 +275,6 @@ function Duration({ startedAt }: { startedAt: number }) {
     return () => clearInterval(id);
   }, [startedAt]);
   return <span className="command-duration">{elapsed} 秒</span>;
-}
-
-export function hasTextSelection(element: HTMLElement) {
-  const selection = element.ownerDocument.getSelection();
-  return Boolean(selection && !selection.isCollapsed && selection.containsNode(element, true));
 }
 
 function tail(text: string) {

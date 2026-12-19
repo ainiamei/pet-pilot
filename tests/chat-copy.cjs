@@ -73,48 +73,48 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   for (let i = 0; i < 100 && !(await js("!!document.querySelector('.md-code-pre code')")); i++)
     await delay(20);
   assert.ok(await js("!!document.querySelector('.md-code-pre code')"), errors.join('\n'));
-  wc.debugger.attach();
-  try {
-    for (const [selector, expected] of [
-      ['.msg-user > div', prompt],
-      ['.steering-notes li > span:nth-child(2)', supplement],
-      ['.md-content p', '回复可以复制。']
-    ]) {
-      const rect = await js(`(() => {
+  const select = async (selector, expected) => {
+    const rect = await js(`(() => {
         const node=document.querySelector('${selector}').firstChild;
         const range=document.createRange();
         range.setStart(node,0);
-        range.setEnd(node,5);
+        range.setEnd(node,${expected.length});
         const {left,right,top,bottom}=range.getBoundingClientRect();
         return {left:left+1,right:right-1,y:(top+bottom)/2};
       })()`);
-      const mouse = (type, x, buttons) =>
-        wc.debugger.sendCommand('Input.dispatchMouseEvent', {
-          type,
-          x,
-          y: rect.y,
-          button: 'left',
-          buttons,
-          clickCount: 1
-        });
-      await mouse('mousePressed', rect.left, 1);
-      await mouse('mouseMoved', rect.right, 1);
-      await mouse('mouseReleased', rect.right, 0);
-      assert.equal(await js('String(window.getSelection())'), expected.slice(0, 5));
-    }
-  } finally {
-    wc.debugger.detach();
-  }
-  for (const [selector, expected] of [
-    ['[aria-label="复制提问"]', prompt],
-    ['[aria-label="复制回复"]', reply],
-    ['[aria-label="复制补充要求"]', supplement],
-    ['.copy-code-btn', code]
-  ]) {
+    const mouse = (type, x, buttons) =>
+      wc.debugger.sendCommand('Input.dispatchMouseEvent', {
+        type,
+        x,
+        y: rect.y,
+        button: 'left',
+        buttons,
+        clickCount: 1
+      });
+    await mouse('mousePressed', rect.left, 1);
+    await mouse('mouseMoved', rect.right, 1);
+    await mouse('mouseReleased', rect.right, 0);
+    assert.equal(await js('String(window.getSelection())'), expected);
+  };
+  const copy = async (selector, expected) => {
     const length = copied.length;
+    assert.equal(await js(`!!document.querySelector('${selector}')`), true, selector);
     await js(`document.querySelector('${selector}').click()`);
     for (let i = 0; i < 100 && length === copied.length; i++) await delay(15);
     assert.deepEqual(copied.slice(length), [expected]);
+  };
+  wc.debugger.attach();
+  try {
+    await select('.msg-user > div', prompt.slice(0, 5));
+    await select('.steering-notes li > span:nth-child(2)', supplement.slice(0, 5));
+    await select('.md-content p', '回复可以复');
+    await copy('[aria-label="复制提问"]', prompt);
+    await copy('[aria-label="复制回复"]', reply);
+    await copy('[aria-label="复制补充要求"]', supplement);
+    await copy('.copy-code-btn', code);
+    await checkStreamingSelection(wc, js, select, copy);
+  } finally {
+    wc.debugger.detach();
   }
   win.setSize(390, 710);
   await js("document.documentElement.dataset.theme='dark'");
@@ -128,13 +128,108 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   })()`)
   );
   console.log(
-    'PASS 7. Native selection and copy for prompts, supplements, replies, code and Spotlight, including narrow-screen keyboard focus'
+    'PASS 7. Native selection survives streaming prose and code. Copy works for partial and final replies, tools, prompts, supplements and Spotlight'
   );
   await checkProjectResults(wc, js);
   await require('./chat-steering.cjs')(wc);
   await require('./chat-queue.cjs')(win, root, scratch, copied);
   await require('./chat-progress.cjs')(win, root, scratch, copied);
 };
+
+async function activateWithEnter(wc, js, selector) {
+  await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await js(`document.querySelector('${selector}').focus()`);
+  assert.equal(await js(`document.activeElement.matches('${selector}')`), true, selector);
+  for (const type of ['keyDown', 'keyUp']) {
+    await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+      type,
+      key: 'Enter',
+      code: 'Enter',
+      text: type === 'keyDown' ? '\r' : '',
+      windowsVirtualKeyCode: 13
+    });
+  }
+}
+
+async function checkStreamingSelection(wc, js, select, copy) {
+  const until = async (script) => {
+    for (let i = 0; i < 80; i++) {
+      if (await js(script)) return;
+      await delay(12);
+    }
+    assert.fail('Missing streaming state: ' + script);
+  };
+  const partial = '正在整理内容。\n\n```js\nconst text = "中文";\n```';
+  const final = partial + '\n\n最终内容';
+  await js('getSelection().removeAllRanges()');
+  for (const [id, selector, selected] of [
+    ['body', '.md-content p', '正在整理'],
+    ['code', '.md-code-pre code', 'const']
+  ]) {
+    const render = async (content, stage) => {
+      const routeBadge = id + '-' + stage;
+      const message = {
+        id,
+        role: 'assistant',
+        content,
+        routeBadge,
+        createdAt: Date.now(),
+        runStatus: stage === 'done' ? 'completed' : 'running'
+      };
+      // The badge changes outside the Markdown DOM, even while selection pins its contents.
+      await js('window.showChecks(' + JSON.stringify(message) + ')');
+      await until(
+        "document.querySelector('.msg-assistant .tier-tag')?.textContent===" + JSON.stringify(routeBadge)
+      );
+    };
+    await render(partial, 'initial');
+    await until("document.querySelector('.md-content p')?.innerText === '正在整理内容。'");
+    await js(
+      "window.selected=false; document.addEventListener('selectionchange',()=>{window.selected=true;},{once:true})"
+    );
+    await select(selector, selected);
+    await until('window.selected');
+    await render(partial + '\n\n新内容', 'next');
+    assert.equal(await js('String(getSelection())'), selected, id + ' selection lost on stream update');
+    if (id === 'body') {
+      await until("!!document.querySelector('.resume-markdown')");
+      assert.equal(await js("document.querySelector('.md-content').textContent.includes('新内容')"), false);
+      await activateWithEnter(wc, js, '.resume-markdown');
+      await until("document.querySelector('.md-content')?.textContent.includes('新内容')");
+      assert.equal(await js('String(getSelection())'), '');
+      assert.equal(await js("!!document.querySelector('.resume-markdown')"), false);
+      await select(selector, selected);
+    }
+    await render(final, 'done');
+    assert.equal(await js('String(getSelection())'), selected, id + ' selection lost on completion');
+    await js('getSelection().removeAllRanges()');
+    await until("document.querySelector('.md-content')?.textContent.includes('最终内容')");
+    await copy('[aria-label="复制回复"]', final);
+  }
+  const result = '原文：<img src=x> & 中文';
+  const message = {
+    id: 'tools',
+    role: 'assistant',
+    content: partial,
+    runStatus: 'running',
+    createdAt: Date.now(),
+    toolCalls: [{ id: 'read', name: 'read_file', args: { path: 'test.txt' }, status: 'done', result }]
+  };
+  await js('window.showChecks(' + JSON.stringify(message) + ')');
+  await until("!!document.querySelector('.turn-activity > summary')");
+  assert.equal(await js('!!document.querySelector(\'[aria-label="更多回复操作"]\')'), false);
+  await copy('[aria-label="复制当前回复"]', partial);
+  message.content += '\n\n追加内容';
+  await js('window.showChecks(' + JSON.stringify(message) + ')');
+  await until("document.querySelector('.md-content')?.textContent.includes('追加内容')");
+  await copy('[aria-label="复制当前回复"]', message.content);
+  await js("document.querySelector('.turn-activity > summary').click()");
+  await until("!!document.querySelector('.tool-card > summary')");
+  await js("document.querySelector('.tool-card > summary').click()");
+  await until("!!document.querySelector('.tool-body')");
+  await copy('[aria-label="复制调用参数"]', JSON.stringify(message.toolCalls[0].args, null, 2));
+  await copy('[aria-label="复制执行返回"]', result);
+}
 
 async function checkProjectResults(wc, js) {
   const calls = [];
@@ -190,18 +285,7 @@ async function checkProjectResults(wc, js) {
     assert.equal(await js("document.querySelector('.project-checks').open"), false);
     wc.debugger.attach();
     try {
-      await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
-      await js("document.querySelector('.project-checks > summary').focus()");
-      assert.equal(await js("document.activeElement.matches('.project-checks > summary')"), true);
-      for (const type of ['keyDown', 'keyUp']) {
-        await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
-          type,
-          key: 'Enter',
-          code: 'Enter',
-          text: type === 'keyDown' ? '\r' : '',
-          windowsVirtualKeyCode: 13
-        });
-      }
+      await activateWithEnter(wc, js, '.project-checks > summary');
     } finally {
       wc.debugger.detach();
     }

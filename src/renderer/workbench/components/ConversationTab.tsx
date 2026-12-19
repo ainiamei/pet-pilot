@@ -13,7 +13,8 @@ import { WindowedMessage } from './WindowedMessage';
 import { HunkApprovalModal } from './HunkApprovalModal';
 import { ProjectChecks } from './ProjectChecks';
 import { TurnQueue } from './TurnQueue';
-import { CommandPanel, commandOutcome, hasTextSelection, ResponseStatus, TurnProgress } from './TurnProgress';
+import { CommandPanel, commandOutcome, ResponseStatus, TurnProgress } from './TurnProgress';
+import { hasTextSelection } from './textSelection';
 
 function extractPatchBlockFromMessage(msg: ChatMessage): string | null {
   const fromTool = msg.toolCalls?.find((tc) => tc.name === 'apply_patch' && typeof tc.args?.patch === 'string');
@@ -182,8 +183,8 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
     menu.current.querySelector('summary')?.focus();
   };
   return <div className="reply-actions" role="group" aria-label="回复操作">
-    <CopyMessage text={message.content} label="复制回复" notify={flashBanner} />
-    {desktopAvailable && <details ref={menu} className="reply-menu" onKeyDown={(event) => {
+    <CopyMessage text={message.content} label={message.runStatus === 'running' ? '复制当前回复' : '复制回复'} notify={flashBanner} />
+    {desktopAvailable && message.runStatus !== 'running' && <details ref={menu} className="reply-menu" onKeyDown={(event) => {
       if (event.key !== 'Escape') return;
       event.stopPropagation();
       closeMenu();
@@ -267,6 +268,7 @@ function ToolRecord({ tool, toolIndex, message, sessionId, model }: {
     log.messageId === message.id && log.toolId === tool.id && log.toolIndex === toolIndex) ?? [] : [];
   const command = tool.name === 'run_shell' && logs[0];
   const outcome = command && commandOutcome(command);
+  const argumentsText = open && tool.args ? JSON.stringify(tool.args, null, 2) : '';
   const status = message.runStatus === 'running' && tool.status === 'running' ? '执行中' :
     message.runStatus === 'running' && tool.status === 'awaiting_approval' ? '待审批' :
     outcome && outcome !== '完成' ? outcome : tool.status === 'error' ? '失败' :
@@ -280,9 +282,18 @@ function ToolRecord({ tool, toolIndex, message, sessionId, model }: {
       <WorkbenchIcon name="down" />
     </summary>
     {open && <div className="tool-body">
-      <strong>调用参数</strong>
-      <pre>{JSON.stringify(tool.args, null, 2)}</pre>
-      {tool.result && !logs.some((log) => log.output === tool.result) && <><strong>执行返回</strong><pre>{tool.result}</pre></>}
+      <div className="tool-section-title">
+        <strong>调用参数</strong>
+        {argumentsText && <CopyMessage text={argumentsText} label="复制调用参数" notify={model.flashBanner} />}
+      </div>
+      <pre>{argumentsText}</pre>
+      {tool.result && !logs.some((log) => log.output === tool.result) && <>
+        <div className="tool-section-title">
+          <strong>执行返回</strong>
+          <CopyMessage text={tool.result} label="复制执行返回" notify={model.flashBanner} />
+        </div>
+        <pre>{tool.result}</pre>
+      </>}
       {model.desktopAvailable && message.runStatus !== 'running' && (
         <button type="button" className="link-btn" aria-pressed={message.wrongActionToolId === tool.id} onClick={async () => {
           try {
@@ -866,7 +877,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                     {msg.requirements?.map((item, index) => <li key={index}>{item.label} <span>{item.passed ? '已核验' : '待核验'}</span></li>)}
                   </ul>
                 </details>}
-                {msg.content && msg.runStatus !== 'running' && <ReplyActions message={msg} session={currentSession} model={model} />}
+                {msg.content && <ReplyActions message={msg} session={currentSession} model={model} />}
                 {checkpoint && !turnRunning && resumeTarget?.id === msg.id && (
                   <div className="turn-recovery">
                     {checkpoint.browserTabId && checkpoint.browserUrl && checkpoint.browserProfile && (

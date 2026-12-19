@@ -1,6 +1,7 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { marked } from 'marked';
 import { copyText } from '../../shared/copyText';
+import { useSelectableText } from './textSelection';
 
 export interface PreviewArtifact {
   title: string;
@@ -28,10 +29,7 @@ customRenderer.link = function (token) {
 };
 customRenderer.code = ({ text, lang }) => {
   const safeLang = (lang || 'text').replace(/[^a-zA-Z0-9_+-]/g, '');
-  const escaped = text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const encodedRaw = encodeURIComponent(text);
   const previewKind = isPreviewableBlock(safeLang, text);
   const previewBtn = previewKind
@@ -103,7 +101,10 @@ export const RichMarkdownView: React.FC<{
   text: string;
   onOpenPreview?: (artifact: PreviewArtifact) => void;
 }> = ({ text, onOpenPreview }) => {
-  const { thinkText, html } = useMemo(() => parseStreamingMarkdown(text), [text]);
+  const container = useRef<HTMLDivElement>(null);
+  const visible = useSelectableText(container, text);
+  const { thinkText, html } = useMemo(() => parseStreamingMarkdown(visible), [visible]);
+  const markup = useMemo(() => ({ __html: html }), [html]);
 
   const handleContainerClick = async (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
@@ -143,19 +144,24 @@ export const RichMarkdownView: React.FC<{
   };
 
   return (
-    <div>
+    <div ref={container}>
       {thinkText && (
         <details className="think-details">
           <summary>💭 模型思考推理过程（点击展开）</summary>
           <div style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>{thinkText}</div>
         </details>
       )}
-      {html && (
-        <div
-          className="md-content"
-          onClick={handleContainerClick}
-          dangerouslySetInnerHTML={{ __html: html }}
-        />
+      {html && <div className="md-content" onClick={handleContainerClick} dangerouslySetInnerHTML={markup} />}
+      {visible !== text && (
+        <button
+          type="button"
+          className="link-btn resume-markdown"
+          onClick={() => {
+            container.current?.ownerDocument.getSelection()?.removeAllRanges();
+          }}
+        >
+          取消选区，显示最新内容
+        </button>
       )}
     </div>
   );

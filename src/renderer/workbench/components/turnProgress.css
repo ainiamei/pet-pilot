@@ -145,3 +145,31 @@
   color: var(--muted);
   margin-top: 4px;
 }
+
+.tool-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tool-section-title .icon-button {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+}
+
+.tool-section-title .icon-button:hover {
+  background: var(--hover);
+}
+
+.resume-markdown {
+  margin-top: 6px;
+  min-height: 28px;
+}
+
+.tool-section-title .icon-button:focus-visible,
+.resume-markdown:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
