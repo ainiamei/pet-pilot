@@ -617,7 +617,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
             <input type="checkbox" checked={settings.ai.confirmVerifiedDesktopMessages === true}
               onChange={(event) => setSettings({ ...settings, ai: { ...settings.ai,
                 confirmVerifiedDesktopMessages: event.target.checked } })} />
-            <span>明确委托的微信消息也逐条确认</span>
+            <span>微信、企微、飞书和钉钉发送前逐条确认（完全访问时也生效）</span>
           </label>}
 
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>

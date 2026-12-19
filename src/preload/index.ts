@@ -46,7 +46,7 @@ const pilotAPI = {
   resolveContactChoice: (
     sessionId: string,
     choice: NonNullable<ChatQuickAction['contactChoice']>
-  ): Promise<{ ok: boolean; text?: string; error?: string }> =>
+  ): Promise<{ ok: boolean; sessionId?: string; executionId?: string; error?: string }> =>
     ipcRenderer.invoke('pilot:resolve-contact-choice', { sessionId, choice }),
   revealRunningApp: (): Promise<{ ok: boolean; path: string }> => ipcRenderer.invoke('pilot:reveal-running-app'),
   relaunchApp: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('pilot:relaunch-app'),

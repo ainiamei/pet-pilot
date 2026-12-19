@@ -1,4 +1,5 @@
 import type { SupportedImApp } from './contactAlias';
+import { deliveryRequirements, forbidsImDispatch, imChannel, looksLikeAttachment } from './imIntent';
 import { evaluateSafeMathFastLane } from './deterministicFastLanes';
 import type { NativeDesktopAppId, NativeDesktopSkillArgs } from './nativeDesktopSkills';
 import type { SystemQuickToolArgs } from './tools/systemQuickTools';
@@ -45,14 +46,6 @@ export type FastLaneIntent =
 const COMPOUND_GUARD_RE =
   /(?:如果|假如|若是|先.*?(?:再|然后|接着)|顺便|同时|并且.*?(?:总结|概括|翻译|搜索|创建|导出|写入)|总结(?:一下)?.*?(?:发|转))/u;
 
-function detectImApp(text: string): SupportedImApp | undefined {
-  if (/企业微信|企微|\b(?:wecom|wxwork)\b/iu.test(text)) return 'wecom';
-  if (/飞书|\b(?:feishu|lark)\b/iu.test(text)) return 'lark';
-  if (/钉钉|\bdingtalk\b/iu.test(text)) return 'dingtalk';
-  if (/微信|\bwechat\b/iu.test(text)) return 'wechat';
-  return undefined;
-}
-
 export function parseChineseRelativeDueIso(text: string, now = new Date()): string | undefined {
   const m =
     /(今天|明天|后天)?\s*(上午|早上|中午|下午|傍晚|晚上)?\s*(\d{1,2})\s*(?:点|时|:|：)\s*(?:(\d{1,2})\s*分?|半)?/u.exec(
@@ -87,12 +80,13 @@ export function parseDeterministicFastLane(prompt: string, now = new Date()): Fa
 
   // 1. Deictic File Relay -> IM ("把刚才下载的那个 PDF 发给微信上的静静" / "把当前选中的文件用飞书发给研发群")
   const fileRelayMatch =
-    /^(?:请|麻烦|帮我)?\s*把\s*((?:刚才下载|最近下载|刚下(?:载)?|当前选中|访达(?:里)?选中|Finder\s*选中|选中的)[^，。,；;\r\n]{0,28}?(?:PDF|Word|Excel|PPT|表格|文档|图片|截图|压缩包|文件)?)\s*(?:通过|用|在)?\s*(微信|企业微信|企微|飞书|钉钉)?(?:app|上|里|中)?\s*(?:发送|发|传|转发)?(?:给|到)\s*(微信|企业微信|企微|飞书|钉钉)?(?:上的|里的|中的)?\s*([\p{L}\p{N}_.· -]{1,28}?)\s*(?:[,，]\s*(?:附言|并说|说)\s*([^\r\n]+))?[。.!！]?$/iu.exec(
+    /^(?:请|麻烦|帮我)?\s*把\s*((?:刚才下载|最近下载|刚下(?:载)?|当前选中|访达(?:里)?选中|Finder\s*选中|选中的)\s*(?:的)?\s*(?:那个|这个|那份|这份|最新的|那张)?\s*(?:PDF|Word|Excel|PPT|表格|文档|图片|截图|压缩包|文件)?)\s*(?:通过|用|在)?\s*(微信|企业微信|企微|飞书|钉钉)?(?:app|上|里|中)?\s*(?:发送|发|传|转发)(?:给|到)\s*(微信|企业微信|企微|飞书|钉钉)?(?:上的|里的|中的)?\s*([\p{L}\p{N}_.· -]{1,28}?)\s*(?:[,，]\s*(?:附言|并说|说)\s*([^\r\n]+))?[。.!！]?$/iu.exec(
       text
     );
-  if (fileRelayMatch) {
+  if (fileRelayMatch && !forbidsImDispatch(text)) {
     const fileHint = fileRelayMatch[1].trim();
-    const app = detectImApp(fileRelayMatch[2] || fileRelayMatch[3] || '微信') || 'wechat';
+    const app = imChannel(fileRelayMatch[2] || fileRelayMatch[3] || '');
+    if (!app || (fileRelayMatch[2] && fileRelayMatch[3])) return;
     const recipient = fileRelayMatch[4].trim();
     const caption = fileRelayMatch[5]?.trim();
     if (recipient && !/、|所有人/.test(recipient)) {
@@ -101,7 +95,8 @@ export function parseDeterministicFastLane(prompt: string, now = new Date()): Fa
   }
 
   // 2. Non-WeChat Direct IM Text Send (WeCom / Feishu / DingTalk — WeChat direct text is already handled by parseWeChatMessage, plus alias support!)
-  const imApp = detectImApp(text);
+  const imApp = imChannel(text);
+  if (imApp && (forbidsImDispatch(text) || deliveryRequirements(text).length > 1)) return;
   if (imApp && imApp !== 'wechat') {
     const askMatch =
       /^(?:请|麻烦|帮我)?\s*(?:打开|去|在|用|通过)?\s*(?:企业微信|企微|飞书|钉钉|wecom|feishu|lark|dingtalk)(?:\s*app)?(?:上|里|中)?\s*[,，]?\s*(?:帮我)?\s*问(?:一下|下|问)?\s*([\p{L}\p{N}_.· -]{1,24}?)\s*(?:[,，:：]\s*|\s+)([^\r\n]+)$/iu.exec(
@@ -122,7 +117,7 @@ export function parseDeterministicFastLane(prompt: string, now = new Date()): Fa
       );
     if (sendMatch) {
       const body = sendMatch[2].trim().replace(/^[“"「](.+)[”"」]$/, '$1');
-      if (body) {
+      if (body && (body !== sendMatch[2].trim() || !looksLikeAttachment(body))) {
         return { kind: 'im_send_text', app: imApp, recipient: sendMatch[1].trim(), text: body };
       }
     }

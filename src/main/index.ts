@@ -61,9 +61,7 @@ import {
   getCanonicalBundleStatus,
   installCanonicalMacApp
 } from './system/canonicalInstall';
-import { IM_APP_LABELS, saveContactAliasToMemories } from './agent/contactAlias';
-import { executeImMessengerTool } from './agent/imMessengerTool';
-import type { ChatMessage, ChatQuickAction } from '../shared/types';
+import { IM_APP_LABELS, pendingContactChoice, saveContactAliasToMemories } from './agent/contactAlias';
 import { auditOfficeDelivery } from './office/deliveryAudit';
 import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
 import { SelectionCompanionManager } from './companion/selectionToolbar';
@@ -423,6 +421,7 @@ function createSpotlightWindow(): BrowserWindow {
       spotlightWindow?.hide();
     }
   });
+  registerTextContextMenu(spotlightWindow);
   loadRendererPage(spotlightWindow, 'spotlight');
   return spotlightWindow;
 }
@@ -1464,97 +1463,33 @@ function registerIPC(): void {
     });
     return { ok: true, cleaned };
   });
-  ipcMain.handle(
-    'pilot:resolve-contact-choice',
-    async (
-      _event,
-      payload: {
-        sessionId: string;
-        choice: NonNullable<ChatQuickAction['contactChoice']>;
-      }
-    ) => {
-      const { sessionId, choice } = payload;
-      const currentSettings = store.getSettings();
-      const nextMemories = saveContactAliasToMemories(
-        currentSettings.memories || [],
-        choice.app,
-        choice.alias,
-        choice.resolvedName,
-        sessionId
-      );
-      const updatedSettings = store.updateSettings({ memories: nextMemories });
-      broadcastToAll('pilot:settings-updated', updatedSettings);
-
-      const session = store.getSession(sessionId);
-      if (!session) return { ok: false, error: '会话不存在' };
-
-      const appLabel = IM_APP_LABELS[choice.app] || '微信';
-      const userConfirmMsg = {
-        id: randomUUID(),
-        role: 'user' as const,
-        content:
-          choice.pendingAction === 'send_file'
-            ? `发给${appLabel}「${choice.resolvedName}」（已记住称呼“${choice.alias}”）`
-            : `选择${appLabel}联系人「${choice.resolvedName}」（已记住称呼“${choice.alias}”）`,
-        createdAt: Date.now()
-      };
-      const assistantReplyMsg: ChatMessage = {
-        id: randomUUID(),
-        role: 'assistant',
-        content: `正在向${appLabel}「${choice.resolvedName}」执行操作…`,
-        createdAt: Date.now() + 1,
-        runStatus: 'running',
-        toolCalls: []
-      };
-      session.messages.push(userConfirmMsg, assistantReplyMsg);
-      store.upsertSession(session);
+  ipcMain.handle('pilot:resolve-contact-choice', (event, payload: { sessionId?: unknown; choice?: unknown }) => {
+    try {
+      if ((event.sender !== workbenchWindow?.webContents && event.sender !== spotlightWindow?.webContents) ||
+          event.senderFrame !== event.sender.mainFrame) throw new Error('请在当前聊天窗口选择联系人。');
+      if (licenseStore && !licenseStore.isActivated()) throw new Error('请先激活 PetPilot。');
+      const session = typeof payload?.sessionId === 'string' ? store.getSession(payload.sessionId) : undefined;
+      const pending = session && pendingContactChoice(session, payload.choice);
+      if (!session || !pending) throw new Error('这组联系人选项已失效，请查看最新回复。');
+      const { reply, choice } = pending;
+      const appLabel = IM_APP_LABELS[choice.app];
+      const label = '选择' + appLabel + '联系人「' + choice.resolvedName + '」';
+      const job = enqueueTask({
+        sessionId: session.id, source: 'chat', mode: 'computer_use', label, prompt: label,
+        key: 'contact-choice:' + session.id + ':' + reply.id, imChoice: choice
+      });
+      if (!job) throw new Error('本轮已选择联系人，请查看原任务。');
+      reply.quickActions = reply.quickActions?.filter((action) => action.kind !== 'contact_disambiguate');
+      store.upsertSession(session, true);
       broadcastToAll('pilot:session-updated', session);
-
-      const started = Date.now();
-      const imOut = await executeImMessengerTool(
-        {
-          action: choice.pendingAction,
-          app: choice.app,
-          recipient: choice.resolvedName,
-          text: choice.text,
-          filePath: choice.filePath
-        },
-        {
-          osDriver,
-          workspaceDir: session.currentCwd || session.workspaceDir,
-          signal: AbortSignal.timeout(25_000),
-          memories: nextMemories
-        }
-      );
-
-      assistantReplyMsg.toolCalls = [
-        {
-          id: randomUUID(),
-          name: 'im_messenger',
-          args: {
-            action: choice.pendingAction,
-            app: choice.app,
-            recipient: choice.resolvedName,
-            text: choice.text,
-            filePath: choice.filePath
-          },
-          status: imOut.ok ? 'done' : 'error',
-          result: imOut.text,
-          durationMs: Date.now() - started
-        }
-      ];
-      const aliasSavedNote =
-        choice.alias.trim() && choice.alias.trim() !== choice.resolvedName.trim()
-          ? `\n\n✅ 已写入个人记忆：以后你说「${choice.alias}」，会自动匹配${appLabel}联系人「${choice.resolvedName}」。`
-          : '';
-      assistantReplyMsg.content = `${imOut.text}${aliasSavedNote}`;
-      assistantReplyMsg.runStatus = imOut.ok ? 'completed' : 'needs_verification';
-      if (imOut.quickActions?.length) assistantReplyMsg.quickActions = imOut.quickActions;
-      store.upsertSession(session);
-      broadcastToAll('pilot:session-updated', session);
-      return { ok: imOut.ok, text: assistantReplyMsg.content };
+      const memories = saveContactAliasToMemories(store.getSettings().memories ?? [], choice.app,
+        choice.alias, choice.resolvedName, session.id);
+      broadcastToAll('pilot:settings-updated', store.updateSettings({ memories }));
+      return { ok: true, sessionId: session.id, executionId: job.id };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : '选择联系人失败。' };
     }
-  );
+  });
   ipcMain.handle('pilot:reveal-running-app', () => {
     const exec = process.execPath || '';
     const appMatch = exec.match(/^(.+?\.app)(?:\/|$)/);
@@ -2084,7 +2019,8 @@ function registerIPC(): void {
     return clipboardHistory;
   });
   ipcMain.handle('pilot:copy-text', (event, text: unknown) => {
-    if ((event.sender !== workbenchWindow?.webContents && event.sender !== petWindow?.webContents) ||
+    if ((event.sender !== workbenchWindow?.webContents && event.sender !== petWindow?.webContents &&
+      event.sender !== spotlightWindow?.webContents) ||
       event.senderFrame !== event.sender.mainFrame || typeof text !== 'string') {
       throw new Error('无效的文本复制请求。');
     }
@@ -2641,7 +2577,7 @@ app.whenReady().then(() => {
       const worker = workerFor(job.mode);
       const run = () => job.resume ? worker.resumeTask(job.sessionId, job.resume) : worker.sendMessage({
         sessionId: job.sessionId, prompt: job.prompt, mode: job.mode, executionId: job.id, attachments: job.attachments,
-        queuedAt: job.createdAt,
+        queuedAt: job.createdAt, imChoice: job.imChoice,
         browserProfile: job.browserProfile, skillId: job.skillId, sourceContext: job.sourceContext,
         research: job.research,
         remote: job.source === 'remote' || job.source === 'event'

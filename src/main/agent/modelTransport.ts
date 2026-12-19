@@ -3,7 +3,6 @@ import { AIModelConfig } from '../../shared/types';
 function getElectronNetFetch(): ((input: string, init?: any) => Promise<Response>) | null {
   try {
     if (!process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE) return null;
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
     const electronMod = require('electron');
     return typeof electronMod?.net?.fetch === 'function' ? electronMod.net.fetch.bind(electronMod.net) : null;
   } catch {

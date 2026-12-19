@@ -973,8 +973,11 @@ func focusedSearchValue(for bundleId: String) -> String? {
     let role = axString(element, kAXRoleAttribute)
     let names = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute]
         .map { axString(element, $0).lowercased() }
-    guard role == "AXSearchField" || (["AXTextField", "AXTextArea", "AXComboBox"].contains(role) &&
-        (names.contains(where: { $0.contains("搜索") || $0.contains("搜尋") || $0.contains("查找") || $0.contains("跳转") || $0.contains("search") }) || bundleId != "com.tencent.xinWeChat")) else { return nil }
+    let isSearch = role == "AXSearchField" || axString(element, kAXSubroleAttribute) == "AXSearchField"
+    let labelledSearch = ["AXTextField", "AXTextArea", "AXComboBox"].contains(role) && names.contains {
+        $0.contains("搜索") || $0.contains("搜尋") || $0.contains("查找") || $0.contains("跳转") || $0.contains("search")
+    }
+    guard isSearch || labelledSearch else { return nil }
     return axString(element, kAXValueAttribute)
 }
 
@@ -1051,7 +1054,7 @@ func readWindowText(application: String, floating: Bool = false) -> [String: Any
         return ["ok": false, "error": "window_changed"]
     }
     let weChat = application == "com.tencent.xinWeChat" && !floating
-    let isSelfDrawnIM = ["com.tencent.xinWeChat", "com.tencent.WeWorkMac", "com.electron.lark", "com.bytedance.lark", "com.alibaba.DingTalkMac"].contains(application) && !floating
+    let isSelfDrawnIM = ["com.tencent.xinWeChat", "com.tencent.WeWorkMac", "com.electron.lark", "com.bytedance.lark", "com.larksuite.larkApp", "com.alibaba.DingTalkMac"].contains(application) && !floating
     let field = weChat ? weChatSearchField(image, window: window) : nil
     let axSearchValue = !floating ? focusedSearchValue(for: application) : nil
     let scaleX = Double(image.width) / Double(window.width)
@@ -1406,8 +1409,11 @@ func handleCommand(_ cArgs: [String]) -> String {
         }
         return "{\"ok\":false,\"error\":\"window_text_unavailable\"}"
 
+    case "clipboard-version":
+        return jsonString(["version": NSPasteboard.general.changeCount])
+
     case "clipboard-write-files":
-        guard cArgs.count == 2,
+        guard cArgs.count == 3, let originalVersion = Int(cArgs[2]),
               let data = cArgs[1].data(using: .utf8),
               let paths = try? JSONDecoder().decode([String].self, from: data),
               !paths.isEmpty else {
@@ -1417,13 +1423,16 @@ func handleCommand(_ cArgs: [String]) -> String {
             var isDir: ObjCBool = false
             return FileManager.default.fileExists(atPath: p, isDirectory: &isDir) ? NSURL(fileURLWithPath: p) : nil
         }
-        guard !urls.isEmpty else {
+        guard urls.count == paths.count else {
             return "{\"ok\":false,\"error\":\"files_not_found\"}"
         }
         let pb = NSPasteboard.general
+        guard pb.changeCount == originalVersion else {
+            return "{\"ok\":false,\"error\":\"clipboard_changed\"}"
+        }
         pb.clearContents()
         let wrote = pb.writeObjects(urls)
-        return jsonString(["ok": wrote, "count": urls.count])
+        return jsonString(["ok": wrote, "count": urls.count, "version": pb.changeCount])
 
     case "window-input":
         guard AXIsProcessTrusted(), cArgs.count >= 5, let number = CGWindowID(cArgs[2]),
@@ -1435,60 +1444,94 @@ func handleCommand(_ cArgs: [String]) -> String {
             let combo = cArgs[4] == "return" ? "enter" : cArgs[4]
             return jsonString(["ok": pressKeyCombo(combo).ok])
         }
-        if cArgs[3] == "verified-enter", target.number == number, cArgs.count == 5, #available(macOS 14.0, *) {
-            struct Anchor: Decodable { let text: String; let x: Int; let y: Int }
-            guard let anchors = try? JSONDecoder().decode([Anchor].self, from: Data(cArgs[4].utf8)),
-                  (1...4).contains(anchors.count) else {
-                return "{\"ok\":false,\"error\":\"missing_window_evidence\"}"
-            }
-            let observation = readWindowText(application: cArgs[1])
-            func normalize(_ text: String) -> String {
-                return text.precomposedStringWithCompatibilityMapping.lowercased()
-                    .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            }
-            guard observation["windowId"] as? CGWindowID == number,
-                  observation["searchFocused"] as? Bool != true,
-                  let blocks = observation["blocks"] as? [[String: Any]],
-                  anchors.allSatisfy({ anchor in blocks.contains { block in
-                      guard let text = block["text"] as? String, let x = block["x"] as? Int, let y = block["y"] as? Int,
-                            let confidence = block["confidence"] as? Double, confidence >= 0.5 else { return false }
-                      return normalize(text) == normalize(anchor.text) && abs(x - anchor.x) <= 14 && abs(y - anchor.y) <= 14
-                  } }),
-                  visibleWindow()?.number == number else {
-                return "{\"ok\":false,\"error\":\"window_evidence_changed\"}"
-            }
-            return jsonString(["ok": pressKeyCombo("enter").ok])
-        }
         if cArgs[3] == "click", cArgs.count == 6, let x = Double(cArgs[4]), let y = Double(cArgs[5]),
            x.isFinite, y.isFinite, let hit = visibleWindow(at: CGPoint(x: x, y: y), includeFloating: true),
            hit.number == number, hit.window.id == cArgs[1] {
             clickMouse(at: CGPoint(x: x, y: y), button: "left", count: 1)
             return "{\"ok\":true}"
         }
-        if cArgs[3] == "verified-click", target.number == number, cArgs.count == 5, #available(macOS 14.0, *) {
+        let paste = cArgs[3] == "verified-paste"
+        if target.number == number, #available(macOS 14.0, *),
+           (paste && cArgs.count == 7) || (["verified-enter", "verified-click"].contains(cArgs[3]) && (5...6).contains(cArgs.count)) {
             struct Anchor: Decodable { let text: String; let x: Int; let y: Int }
-            guard let anchors = try? JSONDecoder().decode([Anchor].self, from: Data(cArgs[4].utf8)),
-                  (2...4).contains(anchors.count), let button = anchors.last else {
+            struct Draft: Decodable {
+                let left, right, top, bottom: Double
+                let texts: [String]
+            }
+            let click = cArgs[3] == "verified-click"
+            let decoder = JSONDecoder()
+            guard let anchors = try? decoder.decode([Anchor].self, from: Data(cArgs[4].utf8)),
+                  ((click ? 2 : 1)...32).contains(anchors.count), let last = anchors.last else {
                 return "{\"ok\":false,\"error\":\"missing_window_evidence\"}"
             }
             let observation = readWindowText(application: cArgs[1])
-            func normalize(_ text: String) -> String {
-                return text.precomposedStringWithCompatibilityMapping.lowercased()
-                    .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            }
             guard observation["windowId"] as? CGWindowID == number,
-                  observation["searchFocused"] as? Bool != true,
-                  let blocks = observation["blocks"] as? [[String: Any]],
-                  anchors.allSatisfy({ anchor in blocks.filter { block in
-                      guard let text = block["text"] as? String, let x = block["x"] as? Int, let y = block["y"] as? Int,
-                            let confidence = block["confidence"] as? Double, confidence >= 0.85 else { return false }
-                      return normalize(text) == normalize(anchor.text) && abs(x - anchor.x) <= 6 && abs(y - anchor.y) <= 6
-                  }.count == 1 }),
-                  visibleWindow()?.number == number,
-                  let hit = visibleWindow(at: CGPoint(x: button.x, y: button.y), includeFloating: true), hit.number == number else {
+                  observation["searchFocused"] as? Bool == false,
+                  let blocks = observation["blocks"] as? [[String: Any]] else {
                 return "{\"ok\":false,\"error\":\"window_evidence_changed\"}"
             }
-            clickMouse(at: CGPoint(x: button.x, y: button.y), button: "left", count: 1)
+            // The original lines can remain visible after an extra line is added.
+            // Compare all text in the editor, then require a unique location for every anchor.
+            if cArgs.count >= 6 {
+                guard let draft = try? decoder.decode(Draft.self, from: Data(cArgs[5].utf8)),
+                      draft.left < draft.right, draft.top < draft.bottom, paste || !draft.texts.isEmpty else {
+                    return "{\"ok\":false,\"error\":\"missing_window_evidence\"}"
+                }
+                let current: [String] = blocks.compactMap { block in
+                    guard let x = block["x"] as? Int, let y = block["y"] as? Int,
+                          (draft.left..<draft.right).contains(Double(x)),
+                          (draft.top..<draft.bottom).contains(Double(y)) else { return nil }
+                    return block["text"] as? String
+                }
+                guard current.sorted() == draft.texts.sorted() else {
+                    return "{\"ok\":false,\"error\":\"window_evidence_changed\"}"
+                }
+            }
+            var used = Set<Int>()
+            for anchor in anchors {
+                let hits = blocks.indices.filter { index in
+                    let block = blocks[index]
+                    guard let text = block["text"] as? String, let x = block["x"] as? Int, let y = block["y"] as? Int,
+                          let confidence = block["confidence"] as? Double,
+                          confidence >= (click ? 0.85 : 0.72) else { return false }
+                    return text == anchor.text && abs(Double(x) - Double(anchor.x)) <= 6 &&
+                        abs(Double(y) - Double(anchor.y)) <= 6
+                }
+                guard hits.count == 1, let hit = hits.first, used.insert(hit).inserted else {
+                    return "{\"ok\":false,\"error\":\"window_evidence_changed\"}"
+                }
+            }
+            guard visibleWindow()?.number == number else {
+                return "{\"ok\":false,\"error\":\"window_changed\"}"
+            }
+            if paste {
+                struct Payload: Decodable { let filePath: String?; let text: String? }
+                guard let payload = try? decoder.decode(Payload.self, from: Data(cArgs[6].utf8)) else {
+                    return "{\"ok\":false,\"error\":\"missing_clipboard_evidence\"}"
+                }
+                let board = NSPasteboard.general
+                let version = board.changeCount
+                let matches: Bool
+                if let file = payload.filePath, payload.text == nil {
+                    let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+                    matches = urls?.count == 1 && urls?.first?.path == file
+                } else if let text = payload.text, payload.filePath == nil {
+                    matches = !text.isEmpty && board.string(forType: .string) == text && board.availableType(from: [.fileURL]) == nil
+                } else {
+                    matches = false
+                }
+                guard matches, board.pasteboardItems?.count == 1, board.changeCount == version,
+                      visibleWindow()?.number == number else {
+                    return "{\"ok\":false,\"error\":\"paste_target_changed\"}"
+                }
+                return jsonString(["ok": pressKeyCombo("cmd+v").ok])
+            }
+            if !click { return jsonString(["ok": pressKeyCombo("enter").ok]) }
+            let point = CGPoint(x: last.x, y: last.y)
+            guard visibleWindow(at: point, includeFloating: true)?.number == number else {
+                return "{\"ok\":false,\"error\":\"window_evidence_changed\"}"
+            }
+            clickMouse(at: point, button: "left", count: 1)
             return "{\"ok\":true}"
         }
         return "{\"ok\":false,\"error\":\"window_point_not_available\"}"

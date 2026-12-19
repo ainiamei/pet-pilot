@@ -44,11 +44,11 @@ function orchestrate(browser, rounds, options = {}) {
   const phases = [];
   const dependencies = {
     store: {
-      getSettings: () => ({ ai: { provider: 'mock', mainModel: 'mock', visionModel: 'mock-vision', ...options.ai }, workspaceDir: scratch }),
+      getSettings: () => ({ memories: options.memories, ai: { provider: 'mock', mainModel: 'mock', visionModel: 'mock-vision', ...options.ai }, workspaceDir: scratch }),
       getSession: () => session,
       getSessions: () => [session],
       getWorkflowFile: () => options.workflowFile || path.join(scratch, 'workflows-fixture.json'),
-      upsertSession: () => {},
+      upsertSession: options.upsertSession ?? (() => {}),
       createFileSnapshot: () => ({ existedBefore: false })
     },
     osDriver: {}, somAnnotator: {}, browserEngine: browser,
@@ -524,6 +524,7 @@ test('2. cancelling during a clipboard delay prevents the pending paste', async 
     pasteTextNonDestructive: OSDriver.prototype.pasteTextNonDestructive,
     captureClipboardSnapshot: () => [],
     restoreClipboardSnapshot: () => {},
+    readClipboard: () => 'fixture',
     writeClipboard: () => run.orchestrator.stopActiveRun(),
     pressKey: () => { pasted = true; }
   } } });
@@ -1119,6 +1120,157 @@ if (process.platform === 'darwin') {
     const resumed = await mock.orchestrator.resumeTask(session.id, session.checkpoint.assistantMessageId);
     assert.equal(status(resumed), 'completed');
     assert.deepEqual([driver.sends, driver.dispatches], [1, 1]);
+  });
+
+  test('5. resuming a disconnected dispatch pins the original recipient even if the alias changes', async ({ browser }) => {
+    const driver = weChatDriver({ interrupted: true });
+    const mock = orchestrate(browser, [], { dependencies: { osDriver: driver } });
+    const run = await mock.run('auto', '微信给测试联系人发：你几点下班？');
+    const memories = [{ category: 'contact', subjectKey: 'contact.wechat.测试联系人',
+      content: '微信联系人称呼「测试联系人」对应真实备注「另一位联系人」' }];
+    const recovered = orchestrate(browser, [], { session: structuredClone(run), memories, dependencies: { osDriver: driver } });
+    const resumed = await recovered.orchestrator.resumeTask(run.id, run.checkpoint.assistantMessageId);
+    assert.equal(status(resumed), 'completed');
+    assert.match(resumed.messages.at(-1).content, /测试联系人/);
+    assert.doesNotMatch(resumed.messages.at(-1).content, /另一位联系人/);
+    assert.deepEqual([driver.sends, driver.dispatches], [1, 1]);
+  });
+
+  const message = ['im_messenger', { action: 'send_text', app: 'wechat', recipient: '测试联系人', text: '你几点下班？' }];
+
+  test('5. model tool recovery after a click reads the durable receipt before replanning', async ({ browser }) => {
+    const driver = weChatDriver({ interrupted: true });
+    let snapshot;
+    const mock = orchestrate(browser, [[message, message], '已经发送。'], {
+      upsertSession: (session, durable) => {
+        if (durable && session.checkpoint?.imDispatches?.length && !driver.sends) snapshot = structuredClone(session);
+      },
+      dependencies: { osDriver: driver }
+    });
+    const run = await mock.run('computer_use', '确认后用微信给测试联系人发一句工作时间的问候');
+    assert.deepEqual([driver.sends, driver.dispatches], [1, 1]);
+    assert.equal(status(run), 'needs_verification');
+    assert.equal(run.messages.at(-1).toolCalls.length, 1);
+    assert.ok(snapshot?.checkpoint.actionAttempted, 'must persist before sending');
+    const recovered = orchestrate(browser, ['已核对原消息。'], { session: snapshot, dependencies: { osDriver: driver } });
+    const resumed = await recovered.orchestrator.resumeTask(run.id, snapshot.checkpoint.assistantMessageId);
+    assert.equal(status(resumed), 'completed', resumed.messages.at(-1).content);
+    assert.deepEqual([driver.sends, driver.dispatches], [1, 1]);
+  });
+
+  test('5. two same-turn IM calls reuse a verified receipt and dispatch exactly once', async ({ browser }) => {
+    const driver = weChatDriver();
+    const mock = orchestrate(browser, [[message], [message], '已经发好。'], { dependencies: { osDriver: driver } });
+    const run = await mock.run('computer_use', '确认后用微信给测试联系人发一句工作时间的问候');
+    assert.equal(status(run), 'completed', run.messages.at(-1).content);
+    assert.deepEqual([driver.sends, driver.dispatches], [1, 1]);
+    assert.equal(run.messages.at(-1).toolCalls[0].verification, 'receipt');
+  });
+
+  test('5. rejecting attachment approval shows the resolved destination and prevents even the first paste', async ({ browser }) => {
+    const driver = weChatDriver();
+    driver.header = driver.recipient;
+    let pastes = 0;
+    driver.pasteFilesNonDestructive = async () => { pastes++; };
+    const attachment = path.join(scratch, 'cancel.pdf');
+    fs.writeFileSync(attachment, 'private fixture');
+    const approvals = [];
+    const mock = orchestrate(browser, [
+      [['im_messenger', { action: 'send_file', app: 'wechat', recipient: '项目别名', filePath: attachment, text: '请查收合同' }]],
+      '已发送。'
+    ], {
+      dependencies: { osDriver: driver },
+      memories: [{ category: 'contact', subjectKey: 'contact.wechat.项目别名',
+        content: '微信联系人称呼「项目别名」对应真实备注「测试联系人」' }],
+      ai: { requireApprovalForSensitive: true, confirmVerifiedDesktopMessages: true },
+      onPresenceChange: ({ pendingApproval }) => {
+        if (!pendingApproval) return;
+        approvals.push(pendingApproval.detail);
+        mock.orchestrator.resolveApproval(pendingApproval.id, false);
+      }
+    });
+    const session = await mock.run('computer_use', '请确认文件后在微信中发给项目别名');
+    assert.equal(status(session), 'needs_verification', session.messages.at(-1).content);
+    assert.equal(approvals.length, 1);
+    for (const expected of [attachment, driver.recipient, '请查收合同']) assert.ok(approvals[0].includes(expected), approvals[0]);
+    assert.deepEqual([pastes, driver.dispatches], [0, 0]);
+  });
+
+  test('5. a verified file with a missing caption stays partial across recovery without repeating the paste', async ({ browser }) => {
+    const driver = weChatDriver();
+    driver.header = driver.recipient;
+    const attachment = path.join(scratch, 'term.pdf');
+    fs.writeFileSync(attachment, 'fixture');
+    const read = driver.readWindowText;
+    let pastes = 0;
+    driver.readWindowText = async (...args) => {
+      const frame = await read(...args);
+      if (pastes) frame.blocks.push({ text: 'term.pdf', x: 780, y: 510, w: 55, h: 14, confidence: 0.99 });
+      return frame;
+    };
+    driver.pasteFilesNonDestructive = async (files, signal, paste) => {
+      assert.deepEqual(files, [attachment]);
+      signal.throwIfAborted();
+      await paste();
+      pastes++;
+    };
+    driver.pasteTextNonDestructive = async () => { throw new Error('Caption editor unavailable'); };
+    const mock = orchestrate(browser, [], {
+      dependencies: { osDriver: driver }, ai: { requireApprovalForSensitive: false }
+    });
+    const session = await mock.orchestrator.sendMessage({
+      sessionId: mock.session.id, prompt: '选择微信联系人', mode: 'computer_use',
+      imChoice: { app: 'wechat', alias: '项目别名', resolvedName: driver.recipient,
+        pendingAction: 'send_file', text: '请查收合同', filePath: attachment }
+    });
+    assert.equal(status(session), 'partially_completed', session.messages.at(-1).content);
+    assert.match(session.messages.at(-1).content, /附言/);
+    assert.equal(session.checkpoint.imDispatches[0].fileVerified, true);
+    const resumed = await mock.orchestrator.resumeTask(session.id, session.checkpoint.assistantMessageId);
+    assert.equal(status(resumed), 'partially_completed', resumed.messages.at(-1).content);
+    assert.deepEqual([pastes, driver.dispatches], [1, 0]);
+  });
+
+  test('5. dedicated per-message confirmation still applies under full access', async ({ browser }) => {
+    for (const prompt of ['微信给测试联系人发：你几点下班？', '确认后用微信给测试联系人发一句工作时间的问候']) {
+      const driver = weChatDriver();
+      let approvals = 0;
+      const mock = orchestrate(browser, [[message], '已发送。'], {
+        dependencies: { osDriver: driver },
+        ai: { approvalPolicy: 'never', requireApprovalForSensitive: false, confirmVerifiedDesktopMessages: true },
+        onPresenceChange: ({ pendingApproval }) => {
+          if (!pendingApproval) return;
+          approvals++;
+          mock.orchestrator.resolveApproval(pendingApproval.id, false);
+        }
+      });
+      const run = await mock.run('computer_use', prompt);
+      assert.equal(status(run), 'needs_verification', run.messages.at(-1).content);
+      assert.deepEqual([approvals,driver.dispatches], [1,0]);
+    }
+  });
+
+  test('5. repeating a prompt with a pending tool dispatch reviews it under the new execution ID', async ({ browser }) => {
+    const prompt = '确认后用微信给测试联系人发一句工作时间的问候';
+    const driver = weChatDriver({ interrupted: true });
+    const mock = orchestrate(browser, [[message], '已核对原会话。'], { dependencies: { osDriver: driver } });
+    const run = await mock.run('computer_use', prompt);
+    assert.equal(status(run), 'needs_verification');
+    const resumed = await mock.orchestrator.sendMessage({sessionId: run.id, prompt, mode:'computer_use', executionId:'new-job'});
+    assert.equal(status(resumed), 'completed', resumed.messages.at(-1).content);
+    assert.equal(resumed.messages.at(-1).executionId,'new-job');
+    assert.equal(resumed.messages.at(-1).toolCalls[0].args.action, 'verify_receipt');
+    assert.deepEqual([driver.dispatches, driver.sends], [1,1]);
+  });
+
+  test('5. a model cannot replace a named attachment with a text message or send after a draft-only request', async ({ browser }) => {
+    for (const prompt of ['用微信给测试联系人发送文件“合同.pdf”', '不要用微信给测试联系人发送消息', '请用微信给另一个人发送消息']) {
+      const driver = weChatDriver();
+      const mock = orchestrate(browser, [[message], '已发送。'], { dependencies: { osDriver: driver } });
+      const run = await mock.run('computer_use', prompt);
+      assert.equal(status(run), 'needs_verification', run.messages.at(-1).content);
+      assert.deepEqual([driver.dispatches,driver.events], [0,[]]);
+    }
   });
 
   test('5. WeChat rechecks the recipient after optional approval before dispatch', async ({ browser }) => {

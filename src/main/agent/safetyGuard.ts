@@ -146,6 +146,10 @@ export async function evaluateToolSafety(
     return { requiresApproval: false, riskLevel: 'low', title: '', detail: '' };
   }
 
+  if (toolName === 'verified_im_send') {
+    return { requiresApproval: true, riskLevel: 'medium', title: '确认对外发送', detail: String(args.summary) };
+  }
+
   if (toolName === 'wechat_send') {
     return { requiresApproval: true, riskLevel: 'medium', title: '确认微信消息',
       detail: `收件人 ${String(args.recipient)}\n消息 ${String(args.text)}` };

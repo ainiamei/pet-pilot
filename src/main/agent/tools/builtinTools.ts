@@ -1,3 +1,4 @@
+import type { ImJournal } from '../imMessengerTool';
 import { BrowserWindow } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -115,6 +116,8 @@ export interface ToolExecutionContext {
   authorizeVisualAction?: (details: Record<string, unknown>) => Promise<string | undefined>;
   desktopState?: DesktopActionState;
   authorizeDesktopPress?: (selector: string) => Promise<string | undefined>;
+  imJournal?: ImJournal;
+  selectedFiles?: string[];
   authorizeImSend?: (summary: string) => Promise<boolean>;
   permissionMode?: ClaudePermissionMode;
   authorizePatchHunks?: (plan: PatchHunkReviewPlan, patchText: string) => Promise<Record<string, HunkDecision> | null>;
@@ -142,6 +145,7 @@ export interface ToolExecutionOutput {
   text: string;
   outcome?: 'ok' | 'blocked';
   quickActions?: ChatQuickAction[];
+  imDispatchId?: string;
   browserVerification?: BrowserCheck;
   browserVerifications?: BrowserCheck[];
   browserEvidenceTarget?: EvidenceTarget;

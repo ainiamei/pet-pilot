@@ -132,15 +132,30 @@ function InlineArtifactPreview({
   return null;
 }
 
-function ChatPrompt({ content, attachments, sourceContext }: Pick<ChatMessage, 'content' | 'attachments' | 'sourceContext'>) {
-  return <div className="msg-user">
-    <div>{content}</div>
-    {sourceContext && <details><summary>已授权的事件资料</summary><pre>{sourceContext}</pre></details>}
-    {Boolean(attachments?.length) && <div className="attach-pills">
-      {attachments?.map((file) => <span className="attach-pill" key={file}>
-        {file.split(/[\\/]/).pop()?.replace(/^截图-[0-9a-f-]+\.png$/, '剪贴板截图')}
-      </span>)}
-    </div>}
+function CopyMessage({ text, label, notify }: { text: string; label: string; notify: WorkbenchState['flashBanner'] }) {
+  return <ToolbarButton icon="copy" label={label} onClick={async () => {
+    try {
+      await copyText(text);
+      notify('已' + label);
+    } catch {
+      notify('复制失败，可选中文字手动复制。');
+    }
+  }} />;
+}
+
+function ChatPrompt({ content, attachments, sourceContext, notify }:
+  Pick<ChatMessage, 'content' | 'attachments' | 'sourceContext'> & { notify: WorkbenchState['flashBanner'] }) {
+  return <div className="prompt-row">
+    {content && <CopyMessage text={content} label="复制提问" notify={notify} />}
+    <div className="msg-user">
+      <div>{content}</div>
+      {sourceContext && <details><summary>已授权的事件资料</summary><pre>{sourceContext}</pre></details>}
+      {Boolean(attachments?.length) && <div className="attach-pills">
+        {attachments?.map((file) => <span className="attach-pill" key={file}>
+          {file.split(/[\\/]/).pop()?.replace(/^截图-[0-9a-f-]+\.png$/, '剪贴板截图')}
+        </span>)}
+      </div>}
+    </div>
   </div>;
 }
 
@@ -171,14 +186,7 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
     menu.current.querySelector('summary')?.focus();
   };
   return <div className="reply-actions" role="group" aria-label="回复操作">
-    <ToolbarButton icon="copy" label="复制回复" onClick={async () => {
-      try {
-        await copyText(message.content);
-        flashBanner('已复制回复');
-      } catch {
-        flashBanner('复制失败，可选中回复文本手动复制。');
-      }
-    }} />
+    <CopyMessage text={message.content} label="复制回复" notify={flashBanner} />
     {desktopAvailable && <details ref={menu} className="reply-menu" onKeyDown={(event) => {
       if (event.key !== 'Escape') return;
       event.stopPropagation();
@@ -634,7 +642,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         {currentSession?.messages.map((msg, index, history) => (
           <WindowedMessage key={msg.id} defer={history.length > 80 && index < history.length - 12}
             estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
-            {() => msg.role === 'user' ? <ChatPrompt {...msg} /> : (
+            {() => msg.role === 'user' ? <ChatPrompt {...msg} notify={flashBanner} /> : (
               <div className="msg-assistant">
                 {(msg.routeBadge || msg.bundledInference) && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, opacity: 0.72, marginBottom: 4 }}>
@@ -742,9 +750,8 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                         disabled={turnRunning}
                         onClick={async () => {
                           if (action.kind === 'contact_disambiguate' && action.contactChoice) {
-                            flashBanner(`已记住「${action.contactChoice.alias}」→「${action.contactChoice.resolvedName}」，正在执行…`);
                             const res = await window.pilotAPI.resolveContactChoice(currentSession.id, action.contactChoice);
-                            if (!res.ok && res.error) flashBanner(res.error);
+                            flashBanner(res.ok ? '已选择「' + action.contactChoice.resolvedName + '」，正在排队核对。' : res.error || '选择失败。');
                           } else if (action.kind === 'install_canonical') {
                             const res = await window.pilotAPI.installCanonicalApp({ relaunch: true });
                             flashBanner(res.ok ? '已安装至 /Applications/PetPilot.app，正在重启…' : (res.error || '安装失败'));
@@ -836,7 +843,8 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                         if (!result.ok) flashBanner(result.error);
                       } catch (error) { flashBanner((error as Error).message); }
                     }}>
-                      {msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
+                      {currentSession.checkpoint.weChatDispatch || currentSession.checkpoint.imDispatches?.some((entry) => !entry.verified)
+                        ? '核对原发送记录' : msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
                     </button>
                   </div>
                 )}
@@ -861,7 +869,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
             )}
           </WindowedMessage>
         ))}
-        {pendingTurn && <div className="msg-block"><ChatPrompt content={pendingTurn.prompt} attachments={pendingTurn.attachments} /></div>}
+        {pendingTurn && <div className="msg-block"><ChatPrompt notify={flashBanner} content={pendingTurn.prompt} attachments={pendingTurn.attachments} /></div>}
         {(pendingTurn || queuedTurnCount > 0 || (scheduledTurn && latestTurn?.runStatus !== 'running')) && <div className="msg-block">
           <ResponseStatus text={!pendingTurn?.executionId && pendingTurn ? '正在提交…' :
             queuedTurnCount ? `还有 ${queuedTurnCount} 条消息排队，当前轮结束后继续。` : '正在准备回复…'} />

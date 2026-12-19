@@ -33,7 +33,12 @@ export function WindowedMessage({ defer, estimate, children }: { defer: boolean;
   useEffect(() => {
     const node = element.current;
     if (!defer || !node) return;
-    return track(node, (visible) => setNearby(visible || node.contains(document.activeElement)));
+    return track(node, (visible) => {
+      // Unmounting either end of a drag selection clears the native clipboard range.
+      const selection = window.getSelection();
+      setNearby(visible || node.contains(document.activeElement) ||
+        Boolean(selection && !selection.isCollapsed && selection.containsNode(node, true)));
+    });
   }, [defer]);
 
   useLayoutEffect(() => {

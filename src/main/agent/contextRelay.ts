@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { namedAttachment } from './imIntent';
 import type { OSDriver } from '../drivers/osDriver';
 import {
   captureAmbientContext,
@@ -10,9 +11,9 @@ import {
 
 const FILE_TYPE_EXTS: Array<{ pattern: RegExp; exts: string[] }> = [
   { pattern: /\bpdf\b/i, exts: ['.pdf'] },
-  { pattern: /\b(?:word|docx?|文档)\b/i, exts: ['.docx', '.doc', '.md', '.txt'] },
-  { pattern: /\b(?:excel|xlsx?|csv|表格)\b/i, exts: ['.xlsx', '.xls', '.csv', '.tsv'] },
-  { pattern: /\b(?:ppt|pptx|幻灯片|演示文稿)\b/i, exts: ['.pptx', '.ppt'] },
+  { pattern: /\b(?:word|docx?)\b|文档/i, exts: ['.docx', '.doc', '.md', '.txt'] },
+  { pattern: /\b(?:excel|xlsx?|csv)\b|表格/i, exts: ['.xlsx', '.xls', '.csv', '.tsv'] },
+  { pattern: /\b(?:ppt|pptx)\b|幻灯片|演示文稿/i, exts: ['.pptx', '.ppt'] },
   { pattern: /(?:图片|截图|照片|\b(?:png|jpe?g|webp|gif)\b)/i, exts: ['.png', '.jpg', '.jpeg', '.webp', '.gif'] },
   { pattern: /(?:压缩包|\b(?:zip|rar|7z|tar|gz)\b)/i, exts: ['.zip', '.rar', '.7z', '.tar', '.gz', '.tgz'] }
 ];
@@ -55,29 +56,21 @@ export function pickMatchingFileFromContext(
   recentDownloads: RecentDownloadItem[]
 ): string | undefined {
   const wantedExts = FILE_TYPE_EXTS.filter((item) => item.pattern.test(hintText)).flatMap((item) => item.exts);
-  const explicitSelected = /当前选中|访达.*选中|Finder.*选中|选中的/i.test(hintText);
-  const explicitDownload = /刚才下载|最近下载|刚下(?:载)?|新下载|下载目录/i.test(hintText);
+  const explicitSelected = /@selected|selected_file|当前选中|访达.*选中|Finder.*选中|选中的/i.test(hintText);
+  const explicitDownload = /@latest_download|latest_download|刚才下载|最近下载|刚下(?:载)?|新下载|下载目录/i.test(hintText);
 
+  const specified = namedAttachment(hintText);
   const matchExt = (filePath: string) =>
-    wantedExts.length === 0 || wantedExts.includes(path.extname(filePath).toLowerCase());
+    (!specified || path.basename(filePath) === path.basename(specified)) &&
+    (wantedExts.length === 0 || wantedExts.includes(path.extname(filePath).toLowerCase()));
 
-  if (explicitSelected && selectedFiles.length > 0) {
-    return selectedFiles.find((f) => fs.existsSync(f) && matchExt(f)) || selectedFiles.find((f) => fs.existsSync(f));
+  // Never silently change the requested source, file type or selection.
+  if (explicitSelected && explicitDownload) return;
+  const selected = selectedFiles.filter((file) => fs.existsSync(file) && matchExt(file));
+  if (explicitSelected || (!explicitDownload && selected.length)) {
+    return selected.length === 1 ? selected[0] : undefined;
   }
-
-  if (explicitDownload && recentDownloads.length > 0) {
-    const hit = recentDownloads.find((item) => matchExt(item.filePath)) || recentDownloads[0];
-    return hit?.filePath;
-  }
-
-  // Default priority: Finder currently selected file matching requested extension -> latest download matching extension
-  const fromSelected = selectedFiles.find((f) => fs.existsSync(f) && matchExt(f));
-  if (fromSelected) return fromSelected;
-
-  const fromDownloads = recentDownloads.find((item) => matchExt(item.filePath));
-  if (fromDownloads) return fromDownloads.filePath;
-
-  return selectedFiles.find((f) => fs.existsSync(f)) || recentDownloads[0]?.filePath;
+  return recentDownloads.find((item) => matchExt(item.filePath))?.filePath;
 }
 
 export function resolveDeicticFilePlaceholder(
@@ -95,16 +88,17 @@ export function resolveDeicticFilePlaceholder(
       : opts?.workspaceDir
         ? path.resolve(opts.workspaceDir, trimmed)
         : path.resolve(trimmed);
-    if (fs.existsSync(resolved)) return resolved;
+    return resolved;
   }
 
+  if (!trimmed && !DEICTIC_FILE_RE.test(hintText)) return '';
   const downloads = listRecentDownloads(opts?.downloadsDir);
   const picked = pickMatchingFileFromContext(
     `${trimmed} ${hintText}`,
     opts?.selectedFiles || [],
     downloads
   );
-  return picked || trimmed;
+  return picked || '';
 }
 
 export interface RelayEnrichment {

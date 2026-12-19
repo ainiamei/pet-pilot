@@ -598,7 +598,8 @@ async function runAll() {
     },
     pasteFilesNonDestructive: async (files, _sig, dispatch) => {
       await dispatch();
-      sentMessages.push(`[FILE:${path.basename(files[0])}]`);
+      // This client posts the attachment as soon as the paste is delivered.
+      sentMessages.push(path.basename(files[0]));
     }
   };
 
@@ -615,6 +616,8 @@ async function runAll() {
   // 3. Candidate disambiguation suggestions when partial matches exist
   const candidateDriver = {
     ...wechat4Driver,
+    // This isolated search surface must not mutate another fixture’s message editor.
+    pasteTextNonDestructive: async (_value, _signal, _validate, paste) => paste(),
     readWindowText: async (_b, floating) =>
       floating
         ? undefined
@@ -662,6 +665,7 @@ async function runAll() {
   );
   if (process.platform === 'darwin') {
     assert.equal(fileSendRes.ok, true, fileSendRes.text);
+    assert.deepEqual(sentMessages, ['今晚八点准时发版！', '合同终版.pdf', '请查收最新合同']);
     const readRes = await readRecentWeChatMessagesMac(
       '产品研发群',
       wechat4Driver,
@@ -906,6 +910,7 @@ async function runAll() {
     let wecomOpened = false;
     let wecomSearching = false;
     let wecomPasted = [];
+    let wecomSent = false;
     let meetingStage = 'home';
     const adaptiveDriver = {
       checkPermissions: async () => ({ platform: 'darwin', accessibility: true, screenRecording: true, inputMonitoring: true }),
@@ -915,6 +920,7 @@ async function runAll() {
         if (bundleId === 'com.tencent.WeWorkMac') {
           if (wecomSearching) {
             return {
+              searchFocused: true,
               windowId: 501,
               primaryWindowId: 501,
               x: 0,
@@ -931,7 +937,14 @@ async function runAll() {
             y: 0,
             width: 1000,
             height: 700,
-            blocks: wecomOpened ? [block('王总-CEO', 420, 36)] : [block('企业微信', 100, 36)]
+            blocks: wecomOpened
+              ? [
+                  block('王总-CEO', 420, 36),
+                  ...(wecomPasted.includes('周报已提交')
+                    ? [wecomSent ? block('周报已提交', 840, 420) : block('周报已提交', 470, 640)]
+                    : [])
+                ]
+              : [block('企业微信', 100, 36)]
           };
         }
         if (bundleId === 'com.tencent.meeting') {
@@ -949,6 +962,19 @@ async function runAll() {
       },
       keyInWindow: async (_b, _id, key) => {
         if (key === 'cmd+f') wecomSearching = true;
+        return true;
+      },
+      pasteVerifiedWindow: async (_bundle, windowId, heading, editor, payload) => {
+        assert.equal(windowId, 501);
+        assert.equal(heading.text, '王总-CEO');
+        assert.deepEqual(editor.texts, []);
+        assert.deepEqual(payload, { text: '周报已提交' });
+        return true;
+      },
+      pressVerifiedWindowEnter: async (_bundle, windowId, anchors) => {
+        assert.equal(windowId, 501);
+        assert.deepEqual(anchors.map((anchor) => anchor.text), ['王总-CEO', '周报已提交']);
+        wecomSent = true;
         return true;
       },
       clickWindowText: async (bundleId, _id, _x, y) => {
@@ -973,6 +999,7 @@ async function runAll() {
       new AbortController().signal
     );
     assert.equal(wecomRes.ok, true, wecomRes.text);
+    assert.equal(wecomSent, true);
     assert.ok(wecomPasted.includes('周报已提交'));
 
     const meetRes = await executeNativeDesktopSkill(

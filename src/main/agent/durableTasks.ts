@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { AgentSession, BackgroundTask, BrowserProfile, ExecutionMode, RemoteProvider, ResearchOptions } from '../../shared/types';
+import type { AgentSession, BackgroundTask, BrowserProfile, ChatQuickAction, ExecutionMode, RemoteProvider, ResearchOptions } from '../../shared/types';
 import { imagePreviewIntent } from './imageRequests';
 
 export interface RemoteTaskOwner { provider: RemoteProvider; recipient: string; operator: string; profile?: BrowserProfile; }
 export interface TaskInput {
+  imChoice?: NonNullable<ChatQuickAction['contactChoice']>;
   sessionId: string;
   workspaceDir?: string;
   label: string;

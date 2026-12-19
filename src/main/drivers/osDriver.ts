@@ -35,6 +35,19 @@ export interface UIElementNode {
   w: number;
   h: number;
   source?: 'ax' | 'ocr';
+  /** UI Automation runtime identity for a messaging snapshot, independent of the ref index. */
+  runtimeId?: string;
+  valueReadable?: boolean;
+}
+
+export interface ImWindowBinding {
+  appName: string;
+  windowId: string;
+  windowTitle: string;
+  editor: UIElementNode;
+  heading?: UIElementNode;
+  button?: UIElementNode;
+  attachment?: UIElementNode;
 }
 
 export interface OcrTextBlock {
@@ -44,6 +57,14 @@ export interface OcrTextBlock {
   y: number;
   w: number;
   h: number;
+}
+
+export interface WindowDraftEvidence {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  texts: string[];
 }
 
 export interface WindowText {
@@ -343,12 +364,50 @@ export class OSDriver {
     return this.windowInput(bundleId, windowId, ['click', String(x), String(y)]);
   }
 
-  async clickVerifiedWindowText(bundleId: string, windowId: number, anchors: Array<Pick<OcrTextBlock, 'text' | 'x' | 'y'>>): Promise<boolean> {
-    return this.windowInput(bundleId, windowId, ['verified-click', JSON.stringify(anchors.map(({ text, x, y }) => ({ text, x, y })))], 7000);
+  async clickVerifiedWindowText(
+    bundleId: string,
+    windowId: number,
+    anchors: Array<Pick<OcrTextBlock, 'text' | 'x' | 'y'>>,
+    draft?: WindowDraftEvidence
+  ): Promise<boolean> {
+    return this.verifiedWindowInput('verified-click', bundleId, windowId, anchors, draft);
   }
 
-  async pressVerifiedWindowEnter(bundleId: string, windowId: number, anchors: Array<Pick<OcrTextBlock, 'text' | 'x' | 'y'>>): Promise<boolean> {
-    return this.windowInput(bundleId, windowId, ['verified-enter', JSON.stringify(anchors.map(({ text, x, y }) => ({ text, x, y })))], 7000);
+  async pressVerifiedWindowEnter(
+    bundleId: string,
+    windowId: number,
+    anchors: Array<Pick<OcrTextBlock, 'text' | 'x' | 'y'>>,
+    draft?: WindowDraftEvidence
+  ): Promise<boolean> {
+    return this.verifiedWindowInput('verified-enter', bundleId, windowId, anchors, draft);
+  }
+
+  async pasteVerifiedWindow(
+    bundleId: string,
+    windowId: number,
+    heading: OcrTextBlock,
+    draft: WindowDraftEvidence,
+    payload: { filePath: string } | { text: string }
+  ): Promise<boolean> {
+    const { text, x, y } = heading;
+    return this.windowInput(
+      bundleId,
+      windowId,
+      ['verified-paste', JSON.stringify([{ text, x, y }]), JSON.stringify(draft), JSON.stringify(payload)],
+      7000
+    );
+  }
+
+  private verifiedWindowInput(
+    action: 'verified-click' | 'verified-enter',
+    bundleId: string,
+    windowId: number,
+    anchors: Array<Pick<OcrTextBlock, 'text' | 'x' | 'y'>>,
+    draft?: WindowDraftEvidence
+  ): Promise<boolean> {
+    const args = [action, JSON.stringify(anchors.map(({ text, x, y }) => ({ text, x, y })))];
+    if (draft) args.push(JSON.stringify(draft));
+    return this.windowInput(bundleId, windowId, args, 7000);
   }
 
   async keyInWindow(
@@ -367,13 +426,23 @@ export class OSDriver {
     const valid = filePaths.map((p) => path.resolve(p)).filter((p) => fs.existsSync(p));
     if (valid.length === 0) throw new Error('要发送的本地文件不存在。');
 
+    const mac = process.platform === 'darwin';
+    const previous = mac ? await this.macClipboardVersion() : undefined;
     const snap = this.captureClipboardSnapshot();
+    let temporary: number | undefined;
+    const stillOwned = async () =>
+      !mac || (temporary !== undefined && (await this.macClipboardVersion()) === temporary);
     try {
       signal?.throwIfAborted();
-      if (process.platform === 'darwin') {
-        const raw = await this.runNative(['clipboard-write-files', JSON.stringify(valid)], 5000);
-        const parsed = JSON.parse(raw);
-        if (!parsed.ok) throw new Error('无法将文件写入系统剪贴板。');
+      if (mac) {
+        const raw = await this.runNative(['clipboard-write-files', JSON.stringify(valid), String(previous)], 5000);
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || !('version' in parsed) ||
+            typeof parsed.version !== 'number' || !Number.isSafeInteger(parsed.version)) {
+          throw new Error('剪贴板内容已变化或写入失败，已停止粘贴。');
+        }
+        temporary = parsed.version;
+        if (!('ok' in parsed) || parsed.ok !== true) throw new Error('无法将文件写入系统剪贴板。');
       } else if (process.platform === 'win32') {
         const quoted = valid.map((p) => `'${p.replace(/'/g, "''")}'`).join(', ');
         await execFileAsync(
@@ -386,6 +455,8 @@ export class OSDriver {
       }
 
       await delay(60, undefined, { signal });
+      if (!(await stillOwned())) throw new Error('剪贴板已变化，已停止粘贴。');
+      signal?.throwIfAborted();
       if (dispatchPaste) {
         await dispatchPaste();
       } else {
@@ -393,8 +464,17 @@ export class OSDriver {
       }
       await delay(280, undefined, { signal });
     } finally {
-      this.restoreClipboardSnapshot(snap);
+      if (await stillOwned().catch(() => false)) this.restoreClipboardSnapshot(snap);
     }
+  }
+
+  private async macClipboardVersion(): Promise<number> {
+    const result: unknown = JSON.parse(await this.runNative(['clipboard-version'], 2500));
+    if (result && typeof result === 'object' && 'version' in result &&
+        typeof result.version === 'number' && Number.isSafeInteger(result.version)) {
+      return result.version;
+    }
+    throw new Error('无法确认当前剪贴板版本。');
   }
 
   private async windowInput(bundleId: string, windowId: number, args: string[], timeout = 2500): Promise<boolean> {
@@ -467,24 +547,31 @@ export class OSDriver {
     signal?.throwIfAborted();
     const snap = this.captureClipboardSnapshot();
     const pasteShortcut = process.platform === 'darwin' ? 'cmd+v' : 'ctrl+v';
+    const stillOwned = () => process.platform !== 'darwin' || this.readClipboard() === text;
     try {
       this.writeClipboard(text);
       await delay(45, undefined, { signal });
       if (validateFocus && !(await validateFocus())) throw new Error('粘贴前输入焦点已改变。');
       signal?.throwIfAborted();
+      if (!stillOwned()) throw new Error('剪贴板已变化，已停止粘贴。');
       if (paste) await paste();
       else await this.pressKey(pasteShortcut);
       // Allow target app runloop to read NSPasteboard / Win32 Clipboard before restoring
       await new Promise((r) => setTimeout(r, 135));
     } finally {
-      this.restoreClipboardSnapshot(snap);
+      if (stillOwned()) this.restoreClipboardSnapshot(snap);
     }
   }
 
   // Layer 3: Target-specific Semantic UI Tree (@u1..@uN) — stateful handle cache in daemon!
-  async inspectAppSemanticTree(appQuery = 'auto'): Promise<{ trusted: boolean; elements: UIElementNode[] }> {
+  async inspectAppSemanticTree(
+    appQuery = 'auto',
+    messaging = false
+  ): Promise<{ trusted: boolean; elements: UIElementNode[] }> {
     try {
-      const out = await this.runNative(['ax-tree', appQuery || 'auto'], 6000);
+      const args = ['ax-tree', appQuery || 'auto'];
+      if (messaging && process.platform === 'win32') args.push('messaging');
+      const out = await this.runNative(args, 6000);
       const parsed = JSON.parse(out);
       return {
         trusted: Boolean(parsed.trusted),
@@ -493,6 +580,17 @@ export class OSDriver {
     } catch {
       return { trusted: false, elements: [] };
     }
+  }
+
+  async performVerifiedImAction(
+    target: ImWindowBinding,
+    action: 'fill' | 'focus' | 'paste_file' | 'send',
+    value = ''
+  ): Promise<boolean> {
+    if (process.platform !== 'win32') return false;
+    const payload = Buffer.from(JSON.stringify({ ...target, action, value }), 'utf8').toString('base64');
+    const result = JSON.parse(await this.runNative(['im-act', payload], 3500));
+    return result?.ok === true;
   }
 
   async inspectBackgroundApp(appName: string): Promise<{ windowId: string; windowTitle: string; elements: UIElementNode[] } | undefined> {

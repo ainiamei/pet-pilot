@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
@@ -46,21 +47,32 @@ export function writeJsonAtomicSync(filePath: string, data: unknown, opts?: Atom
 /**
  * Non-blocking asynchronous atomic JSON writer with `.bak` rotation.
  */
-export async function writeJsonAtomicAsync(filePath: string, data: unknown, opts?: AtomicWriteOptions): Promise<void> {
+export async function writeJsonAtomicAsync(
+  filePath: string,
+  data: unknown,
+  opts?: AtomicWriteOptions,
+  isCurrent = () => true
+): Promise<void> {
   const mode = opts?.mode ?? 0o600;
   const serialized = opts?.pretty === false ? JSON.stringify(data) : JSON.stringify(data, null, 2);
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
 
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now().toString(36)}`;
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
   try {
     await fsp.writeFile(tmpPath, serialized, { encoding: 'utf-8', mode });
     if (opts?.backup !== false && fs.existsSync(filePath)) {
       try {
-        await fsp.copyFile(filePath, `${filePath}.bak`);
-      } catch {}
+        await fsp.copyFile(filePath, tmpPath + '.bak');
+        if (isCurrent()) fs.renameSync(tmpPath + '.bak', filePath + '.bak');
+      } catch {
+        // A missing backup must not prevent the primary write.
+      }
     }
-    await fsp.rename(tmpPath, filePath);
+    // A synchronous checkpoint can interrupt any await. Keep the generation
+    // check and the final rename on the same event-loop turn.
+    if (isCurrent()) fs.renameSync(tmpPath, filePath);
   } finally {
+    await fsp.rm(tmpPath + '.bak', { force: true }).catch(() => {});
     await fsp.rm(tmpPath, { force: true }).catch(() => {});
   }
 }
@@ -108,6 +120,7 @@ export function readJsonWithBackupRecovery<T>(
 export class DebouncedJsonWriter {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pendingSupplier: (() => unknown) | null = null;
+  private generation = 0;
   private inFlight: Promise<void> = Promise.resolve();
 
   constructor(
@@ -129,8 +142,18 @@ export class DebouncedJsonWriter {
       } catch {
         return;
       }
+      const generation = this.generation;
       this.inFlight = this.inFlight
-        .then(() => writeJsonAtomicAsync(this.filePath, payload, { backup: true }))
+        .then(() =>
+          generation === this.generation
+            ? writeJsonAtomicAsync(
+                this.filePath,
+                payload,
+                { backup: true },
+                () => generation === this.generation
+              )
+            : undefined
+        )
         .catch(() => {});
     }, this.delayMs);
   }
@@ -143,6 +166,7 @@ export class DebouncedJsonWriter {
     const payload = data !== undefined ? data : this.pendingSupplier?.();
     this.pendingSupplier = null;
     if (payload === undefined) return;
+    this.generation++;
     writeJsonAtomicSync(this.filePath, payload, { durable, backup: true });
   }
 }

@@ -1,10 +1,43 @@
-import type { AgentSession, ChatQuickAction, PetPresenceState } from '../../shared/types';
+import type {
+  AgentSession,
+  BackgroundTask,
+  ChatMessage,
+  ChatQuickAction,
+  PetPresenceState
+} from '../../shared/types';
+import { copyText } from '../shared/copyText';
 import { WavVoiceRecorder } from '../shared/wavRecorder';
 
-declare global {
-  interface Window {
-    pilotAPI: any;
-  }
+interface SpotlightBridge {
+  sendAgentPrompt(params: { sessionId?: string; prompt: string; mode: 'auto' }): Promise<unknown>;
+  resolveContactChoice(id: string, choice: NonNullable<ChatQuickAction['contactChoice']>): Promise<unknown>;
+  cancelBackgroundTask(id: string): Promise<void>;
+  onBackgroundTasks(callback: (tasks: BackgroundTask[]) => void): void;
+  onSessionUpdate(callback: (session: AgentSession) => void): void;
+  onPresenceUpdate(callback: (state: PetPresenceState) => void): void;
+  onSpotlightOpen(callback: (payload: SpotlightOpenPayload) => void): void;
+  openWorkbenchFromSpotlight(sessionId?: string): Promise<boolean>;
+  resizeSpotlight(height: number): Promise<boolean>;
+  hideSpotlight(): Promise<boolean>;
+  transcribeAudio(data: string): Promise<{ ok: boolean; text?: string; error?: string }>;
+  saveDistilledWorkflow(workflow: NonNullable<ChatQuickAction['workflowDraft']>): Promise<{ ok: boolean }>;
+  rollbackUndoTransaction(id: string): Promise<{ ok: boolean; summary?: string }>;
+}
+
+const api: SpotlightBridge = window.pilotAPI;
+
+interface Turn {
+  executionId?: string;
+  sessionId?: string;
+  stopRequested?: boolean;
+  job?: BackgroundTask;
+  reply?: ChatMessage;
+  approval?: boolean;
+  progress?: string;
+  earlySessions: Map<string, AgentSession>;
+  earlyJobs?: BackgroundTask[];
+  earlyPresence?: PetPresenceState;
+  settleTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface SpotlightWorkflowItem {
@@ -36,6 +69,7 @@ const ambientStripEl = document.getElementById('ambient-strip')!;
 const starterStripEl = document.getElementById('starter-strip')!;
 const resultCardEl = document.getElementById('result-card')!;
 const statusBadgeEl = document.getElementById('status-badge')!;
+const copyResultBtn = document.querySelector<HTMLButtonElement>('#copy-result-btn')!;
 const resultBodyEl = document.getElementById('result-body')!;
 const quickActionsEl = document.getElementById('quick-actions')!;
 const stopBtn = document.getElementById('stop-btn') as HTMLButtonElement;
@@ -43,7 +77,7 @@ const expandBtn = document.getElementById('expand-btn') as HTMLButtonElement;
 const autoHideNoteEl = document.getElementById('auto-hide-note')!;
 
 let activeSessionId: string | undefined;
-let running = false;
+let running: Turn | undefined;
 let hoverLock = false;
 let autoHideTimer: ReturnType<typeof setTimeout> | null = null;
 let slashWorkflows: SpotlightWorkflowItem[] = [];
@@ -79,10 +113,7 @@ function renderSlashSuggestions(rawValue: string): void {
   }
   const query = trimmed.slice(1).split(/\s+/)[0].toLowerCase();
   const matched = slashWorkflows.filter(
-    (wf) =>
-      !query ||
-      wf.command.toLowerCase().includes(query) ||
-      wf.title.toLowerCase().includes(query)
+    (wf) => !query || wf.command.toLowerCase().includes(query) || wf.title.toLowerCase().includes(query)
   );
   if (matched.length === 0) {
     starterStripEl.classList.add('hidden');
@@ -106,10 +137,17 @@ function renderSlashSuggestions(rawValue: string): void {
   syncHeight();
 }
 
+let resizing = false;
+let lastHeight = 0;
 function syncHeight(): void {
+  if (resizing) return;
+  resizing = true;
   requestAnimationFrame(() => {
+    resizing = false;
     const h = Math.min(480, Math.max(128, Math.ceil(shellEl.getBoundingClientRect().height) + 12));
-    window.pilotAPI?.resizeSpotlight?.(h);
+    if (h === lastHeight) return;
+    lastHeight = h;
+    void api.resizeSpotlight(h);
   });
 }
 
@@ -123,14 +161,32 @@ function clearAutoHide(): void {
 
 function scheduleAutoHide(delayMs = 2600): void {
   clearAutoHide();
-  if (hoverLock) return;
+  if (hoverLock || inputEl.value.trim()) return;
   autoHideNoteEl.textContent = '完成后自动收起…';
   autoHideTimer = setTimeout(() => {
     if (!hoverLock && !running) {
-      window.pilotAPI?.hideSpotlight?.();
+      void api.hideSpotlight();
     }
   }, delayMs);
 }
+
+new MutationObserver(() => {
+  copyResultBtn.disabled = !resultBodyEl.textContent;
+  copyResultBtn.textContent = '复制结果';
+}).observe(resultBodyEl, { childList: true });
+
+copyResultBtn.addEventListener('focus', clearAutoHide);
+copyResultBtn.addEventListener('click', async () => {
+  clearAutoHide();
+  const content = resultBodyEl.textContent;
+  if (!content) return;
+  try {
+    await copyText(content);
+    if (content === resultBodyEl.textContent) copyResultBtn.textContent = '已复制';
+  } catch {
+    if (content === resultBodyEl.textContent) copyResultBtn.textContent = '复制失败';
+  }
+});
 
 shellEl.addEventListener('mouseenter', () => {
   hoverLock = true;
@@ -207,22 +263,15 @@ function renderQuickActions(actions?: ChatQuickAction[]): void {
     btn.className = 'pill-action';
     btn.textContent = action.label;
     btn.addEventListener('click', async () => {
+      if (running || !btn.isConnected) return;
       clearAutoHide();
       if (action.kind === 'contact_disambiguate' && action.contactChoice && activeSessionId) {
-        setStatus('正在记住联系人并发送…', '');
-        const res = await window.pilotAPI.resolveContactChoice(activeSessionId, action.contactChoice);
-        if (res?.ok) {
-          setStatus('✅ 已发送并记住称呼', 'ok');
-          resultBodyEl.textContent = res.text || '发送成功';
-          quickActionsEl.classList.add('hidden');
-          scheduleAutoHide(2400);
-        } else {
-          setStatus('⚠️ 需要确认', 'warn');
-          resultBodyEl.textContent = res?.text || res?.error || '未能完成发送';
-        }
-        syncHeight();
+        const id = activeSessionId;
+        const choice = action.contactChoice;
+        await dispatch(() => api.resolveContactChoice(id, choice));
       } else if (action.kind === 'save_workflow' && action.workflowDraft) {
-        const res = await window.pilotAPI.saveDistilledWorkflow?.(action.workflowDraft);
+        const res = await api.saveDistilledWorkflow(action.workflowDraft).catch(() => undefined);
+        if (running || !btn.isConnected) return;
         if (res?.ok) {
           setStatus(`✨ 已固化 /${action.workflowDraft.command}`, 'ok');
           quickActionsEl.classList.add('hidden');
@@ -231,7 +280,8 @@ function renderQuickActions(actions?: ChatQuickAction[]): void {
         }
         syncHeight();
       } else if (action.kind === 'undo_transaction' && action.undoTxId) {
-        const res = await window.pilotAPI.rollbackUndoTransaction?.(action.undoTxId);
+        const res = await api.rollbackUndoTransaction(action.undoTxId).catch(() => undefined);
+        if (running || !btn.isConnected) return;
         setStatus(res?.ok ? '↩️ 已撤销变更' : '⚠️ 无法撤销', res?.ok ? 'ok' : 'warn');
         if (res?.summary) resultBodyEl.textContent = res.summary;
         quickActionsEl.classList.add('hidden');
@@ -252,58 +302,184 @@ function setStatus(label: string, tone: '' | 'ok' | 'warn' | 'err'): void {
   statusBadgeEl.className = `status-badge${tone ? ' ' + tone : ''}`;
 }
 
-async function submitPrompt(raw?: string, openWorkbenchAfter = false): Promise<void> {
-  const prompt = (raw ?? inputEl.value).trim();
-  if (!prompt || running) return;
+function finish(turn: Turn, status: string, tone: 'ok' | 'warn' | 'err', detail?: string) {
+  if (turn !== running) return;
+  clearTimeout(turn.settleTimer);
+  running = undefined;
+  runBtn.disabled = false;
+  micBtn.disabled = voiceTranscribing;
+  stopBtn.classList.add('hidden');
+  setStatus(status, tone);
+  if (detail) resultBodyEl.textContent = detail;
+  renderQuickActions(turn.reply?.quickActions);
+  if (tone === 'ok' && !turn.reply?.quickActions?.length && (turn.reply?.content.length ?? 0) < 220)
+    scheduleAutoHide();
+  syncHeight();
+}
+
+function refresh(turn: Turn) {
+  if (turn !== running || !turn.executionId) return;
+  const { job, reply } = turn;
+  if (reply && resultBodyEl.textContent !== reply.content) {
+    const atBottom = resultBodyEl.scrollHeight - resultBodyEl.clientHeight - resultBodyEl.scrollTop < 16;
+    resultBodyEl.textContent = reply.content || '';
+    if (atBottom) resultBodyEl.scrollTop = resultBodyEl.scrollHeight;
+    syncHeight();
+  }
+  if (job?.status === 'cancelled' || reply?.runStatus === 'stopped') {
+    finish(turn, '已停止', 'warn', reply?.content || job?.detail);
+    return;
+  }
+  if (reply?.runStatus === 'partially_completed') {
+    finish(turn, '部分完成 · 展开工作台查看待办项', 'warn');
+    return;
+  }
+  if (reply?.runStatus === 'awaiting_user' || reply?.runStatus === 'needs_verification') {
+    finish(
+      turn,
+      reply.runStatus === 'awaiting_user' ? '等待接管 · 请展开工作台继续' : '待核实 · 请展开工作台查看',
+      'warn'
+    );
+    return;
+  }
+  const retrying = reply?.retryable && (job?.status === 'running' || job?.status === 'queued' || !job);
+  if (job?.status === 'failed' || (!retrying && (reply?.failed || reply?.runStatus === 'failed'))) {
+    finish(turn, '执行中断', 'err', reply?.content || job?.detail);
+    return;
+  }
+  if (reply && !reply.failed && (reply.runStatus === 'answered' || reply.runStatus === 'completed')) {
+    finish(turn, reply.runStatus === 'answered' ? '已回答' : '已完成', 'ok');
+    return;
+  }
+  if (job?.status === 'completed' || job?.status === 'waiting') {
+    // A terminal queue update can precede the final answer. Never manufacture a successful response.
+    setStatus('正在核对任务结果…', '');
+    if (!turn.settleTimer) {
+      turn.settleTimer = setTimeout(() => {
+        if (running !== turn) return;
+        finish(
+          turn,
+          turn.job?.status === 'waiting' ? '待你确认 · 请展开工作台继续' : '缺少结果 · 请展开工作台核对',
+          'warn',
+          turn.job?.detail
+        );
+      }, 1200);
+    }
+    return;
+  }
+  clearTimeout(turn.settleTimer);
+  turn.settleTimer = undefined;
+  if (turn.stopRequested) setStatus('正在请求停止…', 'warn');
+  else if (retrying) setStatus('连接中断，等待重试…', 'warn');
+  else if (turn.approval || reply?.toolCalls?.some((call) => call.status === 'awaiting_approval')) {
+    setStatus('等待审批 · 请展开工作台确认', 'warn');
+  } else if (reply?.runStatus === 'running' || job?.status === 'running') {
+    setStatus(turn.progress || '正在执行…', '');
+  } else setStatus('已排队，等待执行…', '');
+}
+
+function matchSession(turn: Turn, session: AgentSession) {
+  if (session.id !== turn.sessionId || !Array.isArray(session.messages)) return;
+  for (let i = session.messages.length - 1; i >= 0; i--) {
+    const message = session.messages[i];
+    if (
+      message?.role !== 'assistant' ||
+      message.executionId !== turn.executionId ||
+      typeof message.content !== 'string'
+    )
+      continue;
+    turn.reply = message;
+    return;
+  }
+}
+
+function matchJob(turn: Turn, tasks: BackgroundTask[]) {
+  const job = tasks.find((task) => task?.id === turn.executionId && task.sessionId === turn.sessionId);
+  if (job) turn.job = job;
+}
+
+async function requestStop(turn: Turn) {
+  if (turn !== running) return;
+  turn.stopRequested = true;
+  stopBtn.disabled = true;
+  setStatus('正在请求停止…', 'warn');
+  if (!turn.executionId) return;
+  try {
+    await api.cancelBackgroundTask(turn.executionId);
+  } catch {
+    if (running !== turn) return;
+    turn.stopRequested = false;
+    stopBtn.disabled = false;
+    setStatus('停止请求未确认，请重试或展开工作台', 'warn');
+  }
+}
+
+async function dispatch(submit: () => Promise<unknown>, openWorkbench = false, prompt?: string) {
+  if (running) return;
   clearAutoHide();
-  running = true;
+  const turn: Turn = { earlySessions: new Map() };
+  running = turn;
   runBtn.disabled = true;
+  micBtn.disabled = true;
+  stopBtn.disabled = false;
   stopBtn.classList.remove('hidden');
   starterStripEl.classList.add('hidden');
   resultCardEl.classList.remove('hidden');
-  quickActionsEl.classList.add('hidden');
-  setStatus('⚡ 正在执行…', '');
+  renderQuickActions();
+  setStatus('正在提交…', '');
   resultBodyEl.textContent = '';
   syncHeight();
-
   try {
-    if (!activeSessionId) {
-      const created = await window.pilotAPI.createSession(prompt.slice(0, 24));
-      activeSessionId = created?.id;
+    const receipt = await submit();
+    if (!receipt || typeof receipt !== 'object' || !('ok' in receipt) || receipt.ok !== true) {
+      const reason =
+        receipt && typeof receipt === 'object' && 'error' in receipt && typeof receipt.error === 'string'
+          ? receipt.error
+          : '无法提交任务。';
+      finish(turn, '提交失败', 'err', reason);
+      return;
     }
-    if (openWorkbenchAfter && activeSessionId) {
-      window.pilotAPI.openWorkbenchFromSpotlight(activeSessionId);
+    if (
+      !('executionId' in receipt) ||
+      typeof receipt.executionId !== 'string' ||
+      !receipt.executionId ||
+      !('sessionId' in receipt) ||
+      typeof receipt.sessionId !== 'string' ||
+      !receipt.sessionId
+    ) {
+      finish(turn, '未收到任务编号', 'warn', '请展开工作台核对提交结果，避免重复执行。');
+      return;
     }
-    const session: AgentSession = await window.pilotAPI.sendMessage({
-      sessionId: activeSessionId,
-      prompt,
-      mode: 'auto'
-    });
-    if (session?.id) activeSessionId = session.id;
-    const latest = [...(session?.messages || [])].reverse().find((m) => m.role === 'assistant');
-    if (latest) {
-      resultBodyEl.textContent = latest.content || '已完成。';
-      renderQuickActions(latest.quickActions);
-      if (latest.failed || latest.runStatus === 'failed') {
-        setStatus('⚠️ 执行中断', 'err');
-      } else if (latest.runStatus === 'needs_verification' || latest.runStatus === 'awaiting_user') {
-        setStatus('🟡 待你确认', 'warn');
-      } else {
-        setStatus('✅ 已完成', 'ok');
-        if (!latest.quickActions?.length && (latest.content || '').length < 220) {
-          scheduleAutoHide(2600);
-        }
-      }
-    }
-  } catch (err: any) {
-    setStatus('⚠️ 执行失败', 'err');
-    resultBodyEl.textContent = err?.message || String(err);
-  } finally {
-    running = false;
-    runBtn.disabled = false;
-    stopBtn.classList.add('hidden');
-    syncHeight();
+    turn.executionId = receipt.executionId;
+    turn.sessionId = activeSessionId = receipt.sessionId;
+    if (prompt && inputEl.value.trim() === prompt) inputEl.value = '';
+    // The main process broadcasts queue and session events before the invoke reply.
+    const session = turn.earlySessions.get(receipt.sessionId);
+    if (session) matchSession(turn, session);
+    if (turn.earlyJobs) matchJob(turn, turn.earlyJobs);
+    if (turn.earlyPresence) matchPresence(turn, turn.earlyPresence);
+    turn.earlySessions.clear();
+    turn.earlyJobs = undefined;
+    turn.earlyPresence = undefined;
+    refresh(turn);
+    if (turn.stopRequested) void requestStop(turn);
+    if (openWorkbench) void api.openWorkbenchFromSpotlight(receipt.sessionId);
+  } catch (error) {
+    finish(turn, '提交中断', 'err', error instanceof Error ? error.message : String(error));
   }
+}
+
+async function submitPrompt(raw?: string, openWorkbench = false) {
+  const prompt = (raw ?? inputEl.value).trim();
+  if (!prompt || running) {
+    if (openWorkbench && activeSessionId) void api.openWorkbenchFromSpotlight(activeSessionId);
+    return;
+  }
+  await dispatch(
+    () => api.sendAgentPrompt({ sessionId: activeSessionId, prompt, mode: 'auto' }),
+    openWorkbench,
+    prompt
+  );
 }
 
 async function toggleVoiceCommand(autoSubmit = true): Promise<void> {
@@ -319,10 +495,10 @@ async function toggleVoiceCommand(autoSubmit = true): Promise<void> {
       setStatus('🎙️ 正在聆听语音指令… 说完点 ⏹ 或按 Enter 自动执行', '');
       resultBodyEl.textContent = '';
       syncHeight();
-    } catch (err: any) {
+    } catch (err) {
       resultCardEl.classList.remove('hidden');
       setStatus('⚠️ 无法开启麦克风', 'err');
-      resultBodyEl.textContent = err?.message || '请检查系统麦克风权限。';
+      resultBodyEl.textContent = err instanceof Error ? err.message : '请检查系统麦克风权限。';
       syncHeight();
     }
     return;
@@ -341,7 +517,7 @@ async function toggleVoiceCommand(autoSubmit = true): Promise<void> {
       setStatus('⚠️ 未录到有效语音', 'warn');
       return;
     }
-    const res = await window.pilotAPI.transcribeAudio(wavBase64);
+    const res = await api.transcribeAudio(wavBase64);
     const recognized = (res?.text || '').trim();
     if (!res?.ok || !recognized) {
       setStatus('⚠️ 语音识别未检测到有效内容', 'warn');
@@ -355,12 +531,12 @@ async function toggleVoiceCommand(autoSubmit = true): Promise<void> {
       setStatus('✅ 语音已转写，按 Enter 执行', 'ok');
       inputEl.focus();
     }
-  } catch (err: any) {
+  } catch (err) {
     setStatus('⚠️ 语音识别失败', 'err');
-    resultBodyEl.textContent = err?.message || String(err);
+    resultBodyEl.textContent = err instanceof Error ? err.message : String(err);
   } finally {
     voiceTranscribing = false;
-    micBtn.disabled = false;
+    micBtn.disabled = Boolean(running);
     syncHeight();
   }
 }
@@ -388,25 +564,22 @@ runBtn.addEventListener('click', () => {
 });
 
 stopBtn.addEventListener('click', () => {
-  if (activeSessionId) void window.pilotAPI.stopTurn?.(activeSessionId);
-  running = false;
-  runBtn.disabled = false;
-  stopBtn.classList.add('hidden');
-  setStatus('已停止', 'warn');
+  if (running && !running.stopRequested) void requestStop(running);
 });
 
 expandBtn.addEventListener('click', () => {
-  window.pilotAPI?.openWorkbenchFromSpotlight?.(activeSessionId);
+  void api.openWorkbenchFromSpotlight(activeSessionId);
 });
 
 inputEl.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     e.preventDefault();
+    e.stopPropagation();
     if (voiceRecorder.isRecording()) {
       void cancelVoiceIfRecording();
       return;
     }
-    window.pilotAPI?.hideSpotlight?.();
+    void api.hideSpotlight();
     return;
   }
   if (e.key === 'Enter' && !e.isComposing) {
@@ -426,24 +599,26 @@ document.addEventListener('keydown', (e) => {
       void cancelVoiceIfRecording();
       return;
     }
-    window.pilotAPI?.hideSpotlight?.();
+    void api.hideSpotlight();
   }
 });
 
 bindStarterChipHandlers();
 
 inputEl.addEventListener('input', () => {
+  clearAutoHide();
   renderSlashSuggestions(inputEl.value);
 });
 
-window.pilotAPI?.onSpotlightOpen?.((payload: SpotlightOpenPayload) => {
+api.onSpotlightOpen((payload) => {
   clearAutoHide();
-  if (payload.sessionId) activeSessionId = payload.sessionId;
+  if (!running) activeSessionId = payload.sessionId;
   slashWorkflows = Array.isArray(payload.slashWorkflows) ? payload.slashWorkflows : [];
   modelPillEl.textContent = payload.isLocalModel ? `🟢 ${payload.modelLabel}` : `☁️ ${payload.modelLabel}`;
   modelPillEl.classList.toggle('local', Boolean(payload.isLocalModel));
   renderAmbient(payload.ambient);
   if (!running) {
+    renderQuickActions();
     resultCardEl.classList.add('hidden');
     starterStripEl.innerHTML = defaultStarterHtml;
     bindStarterChipHandlers();
@@ -454,21 +629,44 @@ window.pilotAPI?.onSpotlightOpen?.((payload: SpotlightOpenPayload) => {
   setTimeout(() => inputEl.focus(), 20);
 });
 
-window.pilotAPI?.onSessionUpdated?.((session: AgentSession) => {
-  if (!running || !activeSessionId || session?.id !== activeSessionId) return;
-  const latest = [...(session.messages || [])].reverse().find((m) => m.role === 'assistant');
-  if (!latest) return;
-  if (latest.content) {
-    resultBodyEl.textContent = latest.content;
-    resultBodyEl.scrollTop = resultBodyEl.scrollHeight;
+api.onSessionUpdate((session) => {
+  if (!running || !session?.id) return;
+  if (!running.executionId) {
+    running.earlySessions.set(session.id, session);
+  } else if (session.id === running.sessionId) {
+    matchSession(running, session);
+    refresh(running);
   }
-  if (latest.quickActions?.length) renderQuickActions(latest.quickActions);
-  syncHeight();
 });
 
-window.pilotAPI?.onPresenceUpdate?.((state: PetPresenceState) => {
-  if (!running || (state.sessionId && activeSessionId && state.sessionId !== activeSessionId)) return;
-  if (state.statusText) setStatus(`⚡ ${state.statusText}`, '');
+api.onBackgroundTasks((tasks) => {
+  if (!running || !Array.isArray(tasks)) return;
+  if (!running.executionId) running.earlyJobs = tasks;
+  else {
+    matchJob(running, tasks);
+    refresh(running);
+  }
+});
+
+function matchPresence(turn: Turn, state: PetPresenceState) {
+  if (
+    state?.sessionId !== turn.sessionId ||
+    (turn.job ? turn.job.status !== 'running' : turn.reply?.runStatus !== 'running')
+  )
+    return;
+  turn.approval = state.phase === 'approval_needed' && state.pendingApproval?.sessionId === turn.sessionId;
+  turn.progress = ['planning', 'coding', 'browsing', 'computer_use'].includes(state.phase)
+    ? state.statusText
+    : undefined;
+}
+
+api.onPresenceUpdate((state) => {
+  if (!running || !state?.sessionId) return;
+  if (!running.executionId) running.earlyPresence = state;
+  else if (state.sessionId === running.sessionId) {
+    matchPresence(running, state);
+    refresh(running);
+  }
 });
 
 syncHeight();

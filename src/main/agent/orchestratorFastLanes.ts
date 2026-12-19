@@ -1,18 +1,29 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentPhase, AgentSession, AppSettings, ChatMessage, ToolCallEntry } from '../../shared/types';
+import type {
+  AgentPhase,
+  AgentSession,
+  AppSettings,
+  ChatMessage,
+  ChatQuickAction,
+  ToolCallEntry
+} from '../../shared/types';
 import { PersonalAgendaConnector } from '../connectors/personalAgenda';
 import { WinAgendaConnector } from '../connectors/winAgenda';
 import type { OSDriver } from '../drivers/osDriver';
 import type { AppStore } from '../store/appStore';
 import { captureCrossAppRelayContext } from './contextRelay';
-import { executeImMessengerTool } from './imMessengerTool';
+import { executeImMessengerTool, type ImJournal, type ImMessengerArgs } from './imMessengerTool';
+import { resolveEffectiveApprovalPolicy } from './execPolicy';
 import type { FastLaneIntent } from './localMicroRouter';
 import { executeNativeDesktopSkill } from './nativeDesktopSkills';
 import { executeSystemQuickTool } from './tools/systemQuickTools';
 import { fetchLiveWeatherReport } from './tools/webSearchTool';
 
 export interface DeterministicFastLaneDeps {
-  fastLaneIntent: FastLaneIntent;
+  fastLaneIntent:
+    | FastLaneIntent
+    | { kind: 'im_choice'; choice: NonNullable<ChatQuickAction['contactChoice']> };
+  imJournal: ImJournal;
   originalContent: string;
   session: AgentSession;
   assistantMsg: ChatMessage;
@@ -24,7 +35,7 @@ export interface DeterministicFastLaneDeps {
   publishReply: () => void;
   markTool: (acted: boolean) => void;
   onPresenceChange: (state: { phase: AgentPhase; statusText: string; sessionId: string }) => void;
-  approveWeChatSend?: (recipient: string, summary: string) => Promise<boolean>;
+  approveImSend: (summary: string) => Promise<boolean>;
 }
 
 export interface DeterministicFastLaneResult {
@@ -56,11 +67,13 @@ export async function executeDeterministicFastLane(
     publishReply,
     markTool,
     onPresenceChange,
-    approveWeChatSend
+    approveImSend
   } = deps;
 
   const fastToolName =
-    fastLaneIntent.kind === 'im_send_file_relay' || fastLaneIntent.kind === 'im_send_text'
+    fastLaneIntent.kind === 'im_send_file_relay' ||
+    fastLaneIntent.kind === 'im_send_text' ||
+    fastLaneIntent.kind === 'im_choice'
       ? 'im_messenger'
       : fastLaneIntent.kind === 'system_quick'
         ? 'system_quick_tools'
@@ -72,31 +85,44 @@ export async function executeDeterministicFastLane(
               ? 'web_search'
               : 'personal_agenda';
 
-  const fastArgs: Record<string, unknown> =
-    fastLaneIntent.kind === 'im_send_file_relay'
+  const imArgs: ImMessengerArgs | undefined =
+    fastLaneIntent.kind === 'im_choice'
       ? {
-          action: 'send_file',
-          app: fastLaneIntent.app,
-          recipient: fastLaneIntent.recipient,
-          filePath: '@latest_download',
-          text: fastLaneIntent.caption
+          action: fastLaneIntent.choice.pendingAction,
+          app: fastLaneIntent.choice.app,
+          recipient: fastLaneIntent.choice.resolvedName,
+          text: fastLaneIntent.choice.text,
+          filePath: fastLaneIntent.choice.filePath
         }
-      : fastLaneIntent.kind === 'im_send_text'
+      : fastLaneIntent.kind === 'im_send_file_relay'
         ? {
-            action: 'send_text',
+            action: 'send_file',
             app: fastLaneIntent.app,
             recipient: fastLaneIntent.recipient,
-            text: fastLaneIntent.text
+            text: fastLaneIntent.caption
           }
-        : fastLaneIntent.kind === 'system_quick'
+        : fastLaneIntent.kind === 'im_send_text'
+          ? {
+              action: 'send_text',
+              app: fastLaneIntent.app,
+              recipient: fastLaneIntent.recipient,
+              text: fastLaneIntent.text
+            }
+          : undefined;
+  const fastArgs: Record<string, unknown> =
+    fastLaneIntent.kind === 'im_choice' ||
+    fastLaneIntent.kind === 'im_send_file_relay' ||
+    fastLaneIntent.kind === 'im_send_text'
+      ? { ...imArgs }
+      : fastLaneIntent.kind === 'system_quick'
+        ? { ...fastLaneIntent.args }
+        : fastLaneIntent.kind === 'native_desktop'
           ? { ...fastLaneIntent.args }
-          : fastLaneIntent.kind === 'native_desktop'
-            ? { ...fastLaneIntent.args }
-            : fastLaneIntent.kind === 'safe_math'
-              ? { expression: fastLaneIntent.expression }
-              : fastLaneIntent.kind === 'live_weather'
-                ? { query: `${fastLaneIntent.city}天气`, fastLane: 'open-meteo' }
-                : { action: 'reminder', title: fastLaneIntent.title, due: fastLaneIntent.dueAt };
+          : fastLaneIntent.kind === 'safe_math'
+            ? { expression: fastLaneIntent.expression }
+            : fastLaneIntent.kind === 'live_weather'
+              ? { query: `${fastLaneIntent.city}天气`, fastLane: 'open-meteo' }
+              : { action: 'reminder', title: fastLaneIntent.title, due: fastLaneIntent.dueAt };
 
   const call: ToolCallEntry = {
     id: randomUUID(),
@@ -117,43 +143,39 @@ export async function executeDeterministicFastLane(
   let ok = false;
   let detailText = '';
 
-  if (fastLaneIntent.kind === 'im_send_file_relay' || fastLaneIntent.kind === 'im_send_text') {
-    const relaySnap =
-      fastLaneIntent.kind === 'im_send_file_relay'
-        ? await captureCrossAppRelayContext(originalContent, osDriver).catch(() => undefined)
-        : undefined;
-    const imRes = await executeImMessengerTool(
-      {
-        action: fastLaneIntent.kind === 'im_send_file_relay' ? 'send_file' : 'send_text',
-        app: fastLaneIntent.app,
-        recipient: fastLaneIntent.recipient,
-        filePath:
-          fastLaneIntent.kind === 'im_send_file_relay'
-            ? relaySnap?.resolvedFilePath || '@latest_download'
-            : undefined,
-        text:
-          fastLaneIntent.kind === 'im_send_file_relay'
-            ? fastLaneIntent.caption
-            : fastLaneIntent.text
-      },
-      {
-        osDriver,
-        workspaceDir: session.currentCwd || session.workspaceDir,
-        signal,
-        memories: settings.memories,
-        selectedFiles: relaySnap?.snapshot.selectedFiles,
-        userPromptHint: originalContent,
-        approveSend:
-          settings.ai.confirmVerifiedDesktopMessages && approveWeChatSend
-            ? (summary) => approveWeChatSend(fastLaneIntent.recipient, summary)
-            : undefined
-      }
-    );
+  let fileVerified = false;
+  if (imArgs) {
+    if (fastLaneIntent.kind === 'im_send_file_relay') {
+      const relay = await captureCrossAppRelayContext(fastLaneIntent.fileHint, osDriver).catch(
+        () => undefined
+      );
+      imArgs.filePath = relay?.resolvedFilePath;
+      call.args.filePath = imArgs.filePath;
+    }
+    const confirm =
+      settings.ai.confirmVerifiedDesktopMessages ||
+      (imArgs.action === 'send_file' && resolveEffectiveApprovalPolicy(settings.ai) !== 'never');
+    const imRes =
+      imArgs.action === 'send_file' && !imArgs.filePath
+        ? { ok: false, text: '没有找到唯一匹配的附件。请指定完整路径，未发送文件。' }
+        : await executeImMessengerTool(imArgs, {
+            osDriver,
+            workspaceDir: session.currentCwd || session.workspaceDir,
+            signal,
+            memories: fastLaneIntent.kind === 'im_choice' ? undefined : settings.memories,
+            journal: deps.imJournal,
+            approveSend: confirm ? approveImSend : undefined
+          });
+    if (imRes.dispatchId && imRes.ok) call.verification = 'receipt';
+    fileVerified = imRes.fileVerified === true;
     ok = imRes.ok;
     detailText = imRes.text;
     if (imRes.quickActions?.length) assistantMsg.quickActions = imRes.quickActions;
   } else if (fastLaneIntent.kind === 'system_quick') {
-    const sysRes = await executeSystemQuickTool(fastLaneIntent.args, session.currentCwd || session.workspaceDir);
+    const sysRes = await executeSystemQuickTool(
+      fastLaneIntent.args,
+      session.currentCwd || session.workspaceDir
+    );
     ok = sysRes.ok;
     detailText = sysRes.text;
   } else if (fastLaneIntent.kind === 'native_desktop') {
@@ -188,9 +210,9 @@ export async function executeDeterministicFastLane(
       detailText = `已为你创建提醒事项：「${saved.title}」${
         fastLaneIntent.dueAt ? `（提醒时间：${new Date(fastLaneIntent.dueAt).toLocaleString()}）` : ''
       }。`;
-    } catch (e: any) {
+    } catch (e) {
       ok = false;
-      detailText = `创建提醒事项未成功：${e?.message || e}`;
+      detailText = `创建提醒事项未成功：${e instanceof Error ? e.message : String(e)}`;
     }
   }
 
@@ -198,7 +220,7 @@ export async function executeDeterministicFastLane(
   call.durationMs = Date.now() - startedAt;
   call.status = ok ? 'done' : 'error';
   call.result = assistantMsg.content = detailText;
-  assistantMsg.runStatus = ok ? 'completed' : 'needs_verification';
+  assistantMsg.runStatus = ok ? 'completed' : fileVerified ? 'partially_completed' : 'needs_verification';
   if (ok) delete session.checkpoint;
   onPresenceChange({
     phase: ok ? 'completed' : 'needs_verification',

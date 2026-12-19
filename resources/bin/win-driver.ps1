@@ -405,7 +405,7 @@ function Get-ElementValueString($el) {
     return ""
 }
 
-function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true) {
+function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true, [bool]$messaging = $false) {
     $root = [System.Windows.Automation.AutomationElement]::RootElement
     $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
     $front = Get-PilotForegroundWindow
@@ -431,14 +431,29 @@ function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true)
                 $name = $el.Current.Name
                 $rect = $el.Current.BoundingRectangle
                 $role = $el.Current.ControlType.ProgrammaticName -replace "ControlType\.",""
-                $valStr = Get-ElementValueString $el
+                $runtimeId = ""
+                $valueReadable = $false
+                if ($messaging) {
+                    if ($el.Current.IsPassword) { continue }
+                    $runtimeId = $el.GetRuntimeId() -join '.'
+                    $valStr = ""
+                    $pattern = $null
+                    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+                        $valStr = [string]($pattern -as [System.Windows.Automation.ValuePattern]).Current.Value
+                        $valueReadable = $true
+                    }
+                    # A truncated prefix is never evidence of a complete message.
+                    if ($name.Length -gt 2000 -or $valStr.Length -gt 2000) { continue }
+                } else { $valStr = Get-ElementValueString $el }
                 if (($name -or $valStr -or $role -match "Edit|Document|ComboBox") -and $rect.Width -ge 4 -and $rect.Height -ge 4) {
                     $item = [PSCustomObject]@{
                         ref = "u$idx"
                         app = $ownerName
                         role = $role
-                        label = if ($name) { $name.Substring(0, [Math]::Min(90, $name.Length)) } else { "" }
-                        value = if ($valStr) { $valStr.Substring(0, [Math]::Min(140, $valStr.Length)) } else { "" }
+                        runtimeId = $runtimeId
+                        valueReadable = $valueReadable
+                        label = if ($messaging) { [string]$name } elseif ($name) { $name.Substring(0, [Math]::Min(90, $name.Length)) } else { "" }
+                        value = if ($messaging) { $valStr } elseif ($valStr) { $valStr.Substring(0, [Math]::Min(140, $valStr.Length)) } else { "" }
                         x = [int]($rect.Left + $rect.Width / 2)
                         y = [int]($rect.Top + $rect.Height / 2)
                         w = [int]$rect.Width
@@ -460,6 +475,55 @@ function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true)
         }
     }
     return $collected
+}
+
+function Get-PilotImControl($node, $front) {
+    $cached = $script:CachedElementsByRef[$node.ref]
+    if (-not $cached -or -not $node.runtimeId -or $cached.runtimeId -cne $node.runtimeId) { throw "stale ref" }
+    $el = $cached.rawEl
+    if ($el.Current.ProcessId -ne $front.pid -or $el.Current.IsOffscreen -or $el.Current.IsPassword -or
+        ($el.GetRuntimeId() -join '.') -cne $node.runtimeId -or $el.Current.Name -cne $node.label -or
+        $el.Current.ControlType.ProgrammaticName -cne ("ControlType." + $node.role)) { throw "target changed" }
+    return $el
+}
+
+function Invoke-PilotImAction($target) {
+    $front = Get-PilotForegroundWindow
+    if (-not $front -or $front.id -ine $target.appName -or $front.handle -cne $target.windowId -or
+        $front.title -cne $target.windowTitle) { return $false }
+    if ($target.heading) { $null = Get-PilotImControl $target.heading $front }
+    if ($target.attachment) { $null = Get-PilotImControl $target.attachment $front }
+    $editor = Get-PilotImControl $target.editor $front
+    $pattern = $null
+    if (-not $editor.Current.IsEnabled -or
+        -not $editor.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) { return $false }
+    $vp = $pattern -as [System.Windows.Automation.ValuePattern]
+    if ($vp.Current.IsReadOnly -or $vp.Current.Value -cne $target.editor.value) { return $false }
+    switch ($target.action) {
+        'fill' {
+            if ($vp.Current.Value) { return $false }
+            $vp.SetValue($target.value)
+        }
+        'focus' { $editor.SetFocus() }
+        'paste_file' {
+            $files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+            if ($files.Count -ne 1 -or $files[0] -cne $target.value -or -not $editor.Current.HasKeyboardFocus -or
+                (Get-PilotForegroundWindow).handle -cne $target.windowId) { return $false }
+            [System.Windows.Forms.SendKeys]::SendWait("^v")
+        }
+        'send' {
+            $button = Get-PilotImControl $target.button $front
+            $invoke = $null
+            if (-not $button.Current.IsEnabled -or
+                -not $button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke) -or
+                (Get-PilotForegroundWindow).handle -cne $target.windowId -or $vp.Current.Value -cne $target.editor.value) {
+                return $false
+            }
+            ($invoke -as [System.Windows.Automation.InvokePattern]).Invoke()
+        }
+        default { return $false }
+    }
+    return $true
 }
 
 function Invoke-PilotCmd([string[]]$cArgs) {
@@ -688,9 +752,19 @@ function Invoke-PilotCmd([string[]]$cArgs) {
         }
     }
     "ax-tree" {
-        $items = Get-TargetWindowElements $A1 $true
-        $clean = $items | Select-Object ref, app, role, label, value, x, y, w, h
+        $messaging = $A2 -eq 'messaging'
+        $items = Get-TargetWindowElements $A1 $true $messaging
+        $clean = if ($messaging) {
+            $items | Select-Object ref, app, role, label, value, x, y, w, h, runtimeId, valueReadable
+        } else { $items | Select-Object ref, app, role, label, value, x, y, w, h }
         @{ trusted = $true; elements = @($clean) } | ConvertTo-Json -Compress -Depth 4
+    }
+    "im-act" {
+        try {
+            $target = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($A1)) | ConvertFrom-Json
+            if ((Invoke-PilotImAction $target)) { return '{"ok":true}' }
+        } catch {}
+        return '{"ok":false}'
     }
     "ax-act" {
         $sel = ($A2 -replace "@","").Trim().ToLower()

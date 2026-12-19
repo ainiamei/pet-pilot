@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$OutputFile)
+param([Parameter(Mandatory=$true)][string]$OutputFile, [switch]$EmptyEditor)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
@@ -29,7 +29,7 @@ $form.Text = 'Pilot desktop fixture'
 $form.Size = New-Object Drawing.Size(610, 335)
 $form.StartPosition = 'CenterScreen'
 $display = New-Object Windows.Forms.TextBox
-$display.Text = 'Original'
+$display.Text = if ($EmptyEditor) { '' } else { 'Original' }
 $display.AccessibleName = 'Display name'
 $display.SetBounds(24, 25, 320, 26)
 $legal = New-Object Windows.Forms.TextBox

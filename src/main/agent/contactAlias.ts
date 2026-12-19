@@ -1,4 +1,5 @@
-import type { ChatQuickAction, MemoryItem } from '../../shared/types';
+import { randomUUID } from 'node:crypto';
+import type { AgentSession, ChatQuickAction, MemoryItem } from '../../shared/types';
 import { reconcileMemories } from '../memory/memoryEngine';
 
 export type SupportedImApp = 'wechat' | 'wecom' | 'lark' | 'dingtalk';
@@ -141,7 +142,7 @@ export function resolveContactAlias(
   for (const item of activeContacts) {
     if (item.subjectKey === wantedKey) {
       const m = STRUCTURED_ALIAS_RE.exec(item.content.trim());
-      if (m?.[3]?.trim()) {
+      if (m && parseAppName(m[1]) === app && norm(m[2]) === wantedNorm && m[3].trim()) {
         return {
           resolvedRecipient: m[3].trim(),
           matchedAlias: trimmed,
@@ -201,6 +202,7 @@ export function buildContactDisambiguationActions(params: {
       label: `${actionPrefix}「${candidate}」${rememberHint(candidate)}`,
       kind: 'contact_disambiguate',
       contactChoice: {
+        requestId: randomUUID(),
         app: params.app,
         alias: params.alias,
         resolvedName: candidate,
@@ -210,4 +212,20 @@ export function buildContactDisambiguationActions(params: {
       }
     };
   });
+}
+
+/** Only the last assistant reply may nominate a recipient. Use the stored payload verbatim. */
+export function pendingContactChoice(session: AgentSession, input: unknown) {
+  const reply = session.messages.at(-1);
+  if (!reply || reply.role !== 'assistant' || reply.runStatus === 'running' ||
+      session.tabHandoffOrigin || session.checkpoint?.restricted ||
+      session.checkpoint?.imDispatches?.some((record) => !record.verified) ||
+      session.checkpoint?.weChatDispatch || !input || typeof input !== 'object') return;
+  for (const action of reply.quickActions ?? []) {
+    const choice = action.contactChoice;
+    if (action.kind !== 'contact_disambiguate' || !choice || !Object.hasOwn(IM_APP_LABELS, choice.app) ||
+        !choice.alias?.trim() || !choice.resolvedName?.trim()) continue;
+    const fields = ['requestId', 'app', 'pendingAction', 'alias', 'resolvedName', 'text', 'filePath'] as const;
+    if (fields.every((key) => Reflect.get(input, key) === choice[key])) return {reply, choice};
+  }
 }

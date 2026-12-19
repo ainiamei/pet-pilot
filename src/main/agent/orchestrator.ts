@@ -33,6 +33,7 @@ import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from '.
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
 import { isOrdinaryChat } from './quickChat';
+import { reviewImDispatch, type ImJournal } from './imMessengerTool';
 import { parseWeChatMessage, sendWeChatMessage } from './weChatMessage';
 import { buildContactDisambiguationActions, extractSpokenContactAlias, resolveContactAlias } from './contactAlias';
 import { captureCrossAppRelayContext } from './contextRelay';
@@ -61,6 +62,7 @@ import {
   AgentSession,
   ApprovalRequest,
   ChatMessage,
+  ChatQuickAction,
   BrowserProfile,
   BrowserCheck,
   DesktopCheck,
@@ -195,6 +197,7 @@ function changesExternalState(name: string, args: Record<string, unknown>): bool
 }
 
 type TaskRequest = {
+  imChoice?: NonNullable<ChatQuickAction['contactChoice']>;
   sessionId?: string;
   prompt: string;
   attachments?: string[];
@@ -560,7 +563,8 @@ export class AgentOrchestrator {
     const cwd = session.currentCwd || session.workspaceDir;
     const aiSettings = this.store.getSettings().ai;
     const sandboxMode = resolveEffectiveSandboxMode(aiSettings);
-    const approvalPolicy = resolveEffectiveApprovalPolicy({ ...aiSettings, requireApprovalForSensitive: enabled });
+    const confirmMessage = (name === 'verified_im_send' || name === 'wechat_send') && aiSettings.confirmVerifiedDesktopMessages;
+    const approvalPolicy = confirmMessage ? 'on-request' : resolveEffectiveApprovalPolicy({ ...aiSettings, requireApprovalForSensitive: enabled });
     const preview = enabled || name === 'browser_control' ? await actionPreview(name, args, cwd, this.browserEngine, this.osDriver) : undefined;
     const safety = preview ?? await evaluateToolSafety(name, args, session.workspaceDir, enabled, {
       currentCwd: cwd,
@@ -639,6 +643,20 @@ export class AgentOrchestrator {
   }
 
   sendMessage(params: TaskRequest): Promise<AgentSession> {
+    // A user may repeat the same prompt after a disconnect instead of pressing
+    // Resume. Preserve the new queue execution ID but review the original send.
+    if (params.sessionId && !params.remote && !params.skillId && !params.imChoice && !params.sourceContext &&
+        (!params.mode || params.mode === 'computer_use' || params.mode === 'auto')) {
+      const session = this.store.getSession(params.sessionId);
+      const checkpoint = session?.checkpoint;
+      if (checkpoint && !checkpoint.restricted && checkpoint.imDispatches?.length) {
+        const original = session?.messages.find((item) => item.id === checkpoint.userMessageId);
+        if (original && !original.sourceContext && original.content.trim() === params.prompt.trim() &&
+            JSON.stringify(original.attachments ?? []) === JSON.stringify(params.attachments ?? [])) {
+          return this.runTurn(params, checkpoint);
+        }
+      }
+    }
     return this.runTurn(params);
   }
 
@@ -834,16 +852,20 @@ export class AgentOrchestrator {
     assistantMsg.executionId = params.executionId;
     session.messages.push(assistantMsg);
     const original = resume ? session.messages.find((message) => message.id === resume.userMessageId)! : userMsg;
-    const rawWeChatParsed = process.platform === 'darwin' && !restricted && !session.tabHandoffOrigin && !params.skillId &&
+    const rawWeChatParsed = !params.imChoice && !resume?.imDispatches?.length && process.platform === 'darwin' && !restricted && !session.tabHandoffOrigin && !params.skillId &&
       !original.attachments?.length && !original.sourceContext && (mode === 'auto' || mode === 'computer_use')
       ? parseWeChatMessage(original.content) : undefined;
-    const weChatAlias = rawWeChatParsed
+    const weChatAlias = rawWeChatParsed && !resume?.weChatDispatch
       ? resolveContactAlias(settings.memories, 'wechat', rawWeChatParsed.recipient)
       : undefined;
-    const weChatMessage = rawWeChatParsed && weChatAlias
+    // A changed address book cannot redirect an interrupted action to another contact.
+    const pinnedWeChat = !restricted && process.platform === 'darwin' ? resume?.weChatDispatch : undefined;
+    const weChatMessage = pinnedWeChat ? { recipient: pinnedWeChat.recipient, text: pinnedWeChat.text } : rawWeChatParsed && weChatAlias
       ? { recipient: weChatAlias.resolvedRecipient, text: rawWeChatParsed.text }
       : undefined;
-    const fastLaneIntent = !weChatMessage && !resume && !restricted && !session.tabHandoffOrigin && !params.skillId &&
+    const fastLaneIntent = !restricted && params.imChoice && !resume && mode === 'computer_use' && !session.tabHandoffOrigin
+      ? { kind: 'im_choice' as const, choice: params.imChoice }
+      : !weChatMessage && !resume && !restricted && !session.tabHandoffOrigin && !params.skillId &&
       !original.attachments?.length && !original.sourceContext && (mode === 'auto' || mode === 'computer_use')
       ? parseDeterministicFastLane(original.content) : undefined;
     const weChatDispatch = weChatMessage && previousWeChatDispatch &&
@@ -857,6 +879,7 @@ export class AgentOrchestrator {
       workflow: resume?.workflow,
       handedOffAction: resume?.handedOffAction,
       weChatDispatch,
+      imDispatches: structuredClone(resume?.imDispatches ?? []),
       requirements: resume?.requirements,
       userMessageId: original.id,
       assistantMessageId: assistantMsg.id,
@@ -892,6 +915,18 @@ export class AgentOrchestrator {
       session!.checkpoint = checkpoint;
       this.store.upsertSession(session!, durable);
     };
+    const imDispatches = checkpoint.imDispatches!;
+    const imJournal = (direct: boolean, action?: TaskCheckpoint['recentActions'][number]): ImJournal => ({
+      direct, records: imDispatches, deliveries: checkpoint.requirements?.deliveries,
+      save: (record) => {
+        checkpoint.actionAttempted = true;
+        if (action) {
+          action.imDispatchId = record.id;
+          if (record.verified) action.status = 'verified';
+        }
+        saveCheckpoint(record.verified ? '发送记录已核实。' : '继续时只核对原会话的发送记录。', undefined, undefined, true);
+      }
+    });
     const pauseForTakeover = (detail: string, url?: string, nextStep?: string, gate?: TakeoverGate) => {
       checkpoint.takeoverGate = gate;
       saveCheckpoint(detail, url, nextStep, true);
@@ -912,7 +947,7 @@ export class AgentOrchestrator {
     this.store.upsertSession(session);
     this.onSessionUpdate(session);
 
-    if (!imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
+    if (!imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
       assistantMsg.failed = true;
       assistantMsg.runStatus = 'failed';
       assistantMsg.content =
@@ -961,6 +996,33 @@ export class AgentOrchestrator {
     };
     this.onPresenceChange({ phase: 'planning', statusText: chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
+      if (resume && imDispatches.length) {
+        if (restricted || session.tabHandoffOrigin) throw new Error('请在原桌面会话中核对发送记录。');
+        for (const record of imDispatches) {
+          if (record.verified && !record.direct) continue;
+          const call: ToolCallEntry = { id: randomUUID(), name: 'im_messenger',
+            args: { ...record.target, action: 'verify_receipt' }, status: 'running' };
+          assistantMsg.toolCalls!.push(call);
+          this.onPresenceChange({ phase: 'computer_use', statusText: '正在核对原会话的发送记录…', sessionId: session.id });
+          publishReply();
+          const result = await reviewImDispatch(record, this.osDriver, abortController.signal);
+          markTool(false);
+          record.verified = result.ok;
+          record.fileVerified ||= result.fileVerified;
+          call.status = result.ok ? 'done' : 'error';
+          if (result.ok) call.verification = 'receipt';
+          call.result = result.text;
+          const action = checkpoint.recentActions.find((entry) => entry.imDispatchId === record.id);
+          imJournal(record.direct, action).save(record);
+          if (!result.ok || record.direct) {
+            assistantMsg.content = result.text;
+            assistantMsg.runStatus = result.ok ? 'completed' : record.fileVerified ? 'partially_completed' : 'needs_verification';
+            if (result.ok) delete session.checkpoint;
+            this.onPresenceChange({ phase: result.ok ? 'completed' : 'needs_verification', statusText: result.text, sessionId: session.id });
+            return session;
+          }
+        }
+      }
       if (weChatMessage) {
         const call: ToolCallEntry = {
           id: randomUUID(), name: 'wechat_send', args: { ...weChatMessage }, status: 'running'
@@ -987,6 +1049,7 @@ export class AgentOrchestrator {
             : '';
         call.result = assistantMsg.content = `${result.detail}${aliasSuffix}`;
         call.status = result.status === 'sent' ? 'done' : 'error';
+        if (result.status === 'sent') call.verification = 'receipt';
         if (result.status !== 'sent' && result.candidates?.length && rawWeChatParsed) {
           assistantMsg.quickActions = buildContactDisambiguationActions({
             app: 'wechat',
@@ -1006,6 +1069,7 @@ export class AgentOrchestrator {
       if (fastLaneIntent) {
         const res = await executeDeterministicFastLane({
           fastLaneIntent,
+          imJournal: imJournal(true),
           originalContent: original.content,
           session,
           assistantMsg,
@@ -1017,8 +1081,9 @@ export class AgentOrchestrator {
           publishReply,
           markTool,
           onPresenceChange: (state) => this.onPresenceChange(state),
-          approveWeChatSend: async (recipient, summary) =>
-            !(await this.authorize('wechat_send', { recipient, text: summary }, session, true, abortController.signal))
+          approveImSend: async (summary) =>
+            !(await this.authorize('verified_im_send', { summary }, session, true, abortController.signal,
+              (waiting) => { if (waiting) assistantMsg.assistedExecution = true; }))
         });
         return res.session;
       }
@@ -1223,7 +1288,7 @@ export class AgentOrchestrator {
       checkpoint.browserProfile = pinnedProfile;
       if (!isolated && params.remote) this.browserEngine.disconnectExternalBrowser();
       if (pinnedProfile && this.browserEngine.getState().profile !== pinnedProfile) await this.browserEngine.switchProfile(pinnedProfile);
-      const requirements = checkpoint.requirements ?? await captureTaskRequirements(original.content, session.workspaceDir, session.currentCwd);
+      const requirements = checkpoint.requirements ?? await captureTaskRequirements(original.content, session.workspaceDir, session.currentCwd, settings.memories);
       checkpoint.requirements = requirements;
       const hasRequirements = hasTaskRequirements(requirements);
       const fieldRead = !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal &&
@@ -1630,6 +1695,7 @@ export class AgentOrchestrator {
               } : undefined
             })),
             unresolvedExternalAction,
+            verifiedMessages: imDispatches.filter((entry) => entry.verified).map((entry) => entry.target),
             browserEffectsNeedReview: checkpoint.browserEffectsNeedReview
           })
         ].join('\n') });
@@ -2054,7 +2120,7 @@ ${message.attachmentDescription}` : '';
           }
           if (workflowVerification !== undefined) results.push(workflowVerification);
           if (handoffResult !== undefined || checkpoint.handedOffAction) results.push(handoffResult === true && !checkpoint.handedOffAction);
-          results.push(...agendaResults, ...receipts);
+          results.push(...agendaResults, ...receipts, ...imDispatches.map((record) => record.verified));
           if (checkpoint.browserEffectsNeedReview) results.push(false);
           if (abortController.signal.aborted) break;
           const browserOnly = assistantMsg.toolCalls?.every((call) => ['browser_control', 'set_task_checks', 'update_plan'].includes(call.name));
@@ -2125,7 +2191,7 @@ ${message.attachmentDescription}` : '';
             const evidence = [...checkpoint.browserEffects!];
             if (handoffOrigin && handoffVerifiedReceipt) evidence.push({ key: 'handed-off-tab', kind: 'submit', at: Date.now(),
               receipt: { confirmed: true, check: { type: 'page_text', url: handoffOrigin, expected: handoffVerifiedReceipt } } });
-            assistantMsg.requirements = await assessTaskRequirements(requirements, checks, registeredCheckResults, evidence, session.workspaceDir);
+            assistantMsg.requirements = await assessTaskRequirements(requirements, checks, registeredCheckResults, evidence, session.workspaceDir, imDispatches);
             results.push(...assistantMsg.requirements.map(({ passed }) => passed));
           }
           if (abortController.signal.aborted) break;
@@ -2536,7 +2602,10 @@ ${message.attachmentDescription}` : '';
             if (mutating && tc.name !== 'workflow_ops') await observation.verify(tc.name, parsedArgs, operationCwd);
             if (retriedFields && mutating && !browserField) throw new Error('字段复核只允许修正表单值。');
             let boundBrowser: { fields?: ReadonlyMap<string, string>; verify: () => Promise<void> } | undefined;
-            const denied = (tc.name === 'visual_screen_fallback' || (tc.name === 'desktop_app_control' && parsedArgs.action === 'press_element')) ? undefined : await this.authorize(tc.name, parsedArgs, session, Boolean(settings.ai.requireApprovalForSensitive),
+            // The native driver asks once, after the alias and attachment are resolved,
+            // and rechecks its window, target and file version after approval.
+            const deferredImApproval = tc.name === 'im_messenger' && parsedArgs.action === 'send_file';
+            const denied = (deferredImApproval || tc.name === 'visual_screen_fallback' || (tc.name === 'desktop_app_control' && parsedArgs.action === 'press_element')) ? undefined : await this.authorize(tc.name, parsedArgs, session, Boolean(settings.ai.requireApprovalForSensitive),
               abortController.signal, (waiting) => {
                 callEntry.status = waiting ? 'awaiting_approval' : 'running';
                 if (waiting) assistantMsg.assistedExecution = true;
@@ -2658,8 +2727,11 @@ ${message.attachmentDescription}` : '';
                       if (waiting) assistantMsg.assistedExecution = true;
                     });
                 } : undefined,
-                authorizeImSend: settings.ai.confirmVerifiedDesktopMessages ? async (summary) => {
-                  const denied = await this.authorize('wechat_send', { recipient: String(parsedArgs.recipient || ''), text: summary }, session!,
+                imJournal: imJournal(false, recorded),
+                selectedFiles: relayContext?.snapshot.selectedFiles,
+                authorizeImSend: settings.ai.confirmVerifiedDesktopMessages ||
+                  (deferredImApproval && resolveEffectiveApprovalPolicy(settings.ai) !== 'never') ? async (summary) => {
+                  const denied = await this.authorize('verified_im_send', { summary }, session!,
                     true, abortController.signal, (waiting) => {
                       callEntry.status = waiting ? 'awaiting_approval' : 'running';
                       if (waiting) assistantMsg.assistedExecution = true;
@@ -2947,6 +3019,13 @@ ${message.attachmentDescription}` : '';
 
               callEntry.status = out.outcome === 'blocked' ? 'error' : 'done';
               if (out.quickActions?.length) assistantMsg.quickActions = out.quickActions;
+              if (tc.name === 'im_messenger' && out.imDispatchId && out.outcome === 'ok') {
+                callEntry.verification = 'receipt';
+                if (recorded) {
+                  recorded.imDispatchId = out.imDispatchId;
+                  recorded.status = 'verified';
+                }
+              }
               if (out.outcome !== 'blocked' && !['update_plan', 'set_task_checks', 'workflow_ops'].includes(tc.name)) markTool(mutating);
               callEntry.durationMs = Date.now() - startTs;
               callEntry.result = enterRequested && parsedArgs.pressEnter === false
@@ -3108,6 +3187,18 @@ ${message.attachmentDescription}` : '';
             this.isExecutingPhysicalMouse = false;
             this.store.upsertSession(session);
             this.onSessionUpdate(session);
+          }
+          // No other tool, including a scripted fallback in the same batch, may retry a disputed send.
+          if (tc.name === 'im_messenger' && ['send_text', 'send_file'].includes(String(parsedArgs.action)) &&
+              callEntry.status === 'error' && !inputProblem && callEntry.harnessFailure !== 'duplicate_risk') {
+            const partial = imDispatches.some((record) => record.verified || record.fileVerified);
+            assistantMsg.runStatus = partial ? 'partially_completed' : 'needs_verification';
+            assistantMsg.content = callEntry.result || '未能确认发送结果，请核对原会话。';
+            if (imDispatches.some((entry) => !entry.verified)) {
+              saveCheckpoint('继续时只核对原会话的发送记录。', undefined, undefined, true);
+            }
+            this.onPresenceChange({ phase: 'needs_verification', statusText: assistantMsg.content, sessionId: session.id });
+            return session;
           }
         }
 

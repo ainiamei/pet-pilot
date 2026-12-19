@@ -162,6 +162,7 @@ async function runAll() {
   };
 
   const mockStore = {
+    getWorkflowFile: () => path.join(scratch, 'board-data', 'workflows.json'),
     getSettings: () => ({
       workspaceDir: repoDir,
       ai: {

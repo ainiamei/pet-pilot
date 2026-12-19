@@ -1,3 +1,4 @@
+import type { ImDispatchRecord, ImRequirement, WeChatDispatch } from './imDispatch';
 import type { PetActionId } from './petActions';
 import type { PetMotionPart } from './petMotion';
 export type AgentPhase =
@@ -269,6 +270,7 @@ export interface ChatQuickAction {
   workflowDraft?: CustomSlashWorkflow;
   undoTxId?: string;
   contactChoice?: {
+    requestId?: string;
     app: 'wechat' | 'wecom' | 'lark' | 'dingtalk';
     alias: string;
     resolvedName: string;
@@ -338,13 +340,15 @@ export interface TaskRequirements {
   outputs: FileOutputCheck[];
   minimumOutputs: number;
   preserve: Array<{ path: string; digest: string | null }>;
-  effects: Array<BrowserEffectRecord['kind']>;
+  effects: Array<BrowserEffectRecord['kind'] | 'message'>;
+  deliveries?: ImRequirement[];
 }
 
 export interface TaskCheckpoint {
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
   handedOffAction?: { receipt?: string };
-  weChatDispatch?: { recipient: string; text: string; windowId: number; previousCount: number };
+  weChatDispatch?: WeChatDispatch;
+  imDispatches?: ImDispatchRecord[];
   requirements?: TaskRequirements;
   userMessageId: string;
   assistantMessageId: string;
@@ -371,6 +375,7 @@ export interface TaskCheckpoint {
   recentActions: Array<{
     tool: string;
     action?: string;
+    imDispatchId?: string;
     status: 'pending' | 'reported' | 'unconfirmed' | 'verified';
     proof?: FileOutputCheck | Extract<DesktopCheck, { type: 'desktop_value' }>;
   }>;

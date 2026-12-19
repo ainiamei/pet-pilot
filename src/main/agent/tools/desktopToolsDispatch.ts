@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 import { captureAmbientContext } from '../../connectors/ambientContext';
 import { getSharedUndoLedger } from '../../store/undoLedger';
-import { executeImMessengerTool, type ImMessengerArgs } from '../imMessengerTool';
+import { executeImMessengerTool } from '../imMessengerTool';
 import { executeNativeDesktopSkill, type NativeDesktopSkillArgs } from '../nativeDesktopSkills';
 import type { ToolExecutionContext, ToolExecutionOutput } from './builtinTools';
 import { executeCodeInterpreter, type CodeInterpreterArgs } from './codeInterpreter';
@@ -32,10 +32,14 @@ export async function tryExecuteDesktopUtilityTool(
 ): Promise<ToolExecutionOutput | null> {
   switch (name) {
     case 'im_messenger': {
+      const { action, app } = args;
+      if ((action !== 'send_text' && action !== 'send_file' && action !== 'open_chat' && action !== 'read_recent') ||
+          (app !== 'wechat' && app !== 'wecom' && app !== 'lark' && app !== 'dingtalk')) {
+        return { outcome: 'blocked', text: '请指定有效的即时通讯应用和操作。' };
+      }
       const imRes = await executeImMessengerTool(
         {
-          action: (args.action as ImMessengerArgs['action']) || 'send_text',
-          app: (args.app as ImMessengerArgs['app']) || 'wechat',
+          action, app,
           recipient: typeof args.recipient === 'string' ? args.recipient : undefined,
           text: typeof args.text === 'string' ? args.text : undefined,
           filePath: typeof args.filePath === 'string' ? args.filePath : undefined
@@ -46,11 +50,14 @@ export async function tryExecuteDesktopUtilityTool(
           signal: ctx.signal,
           memories: ctx.store.getSettings().memories,
           userPromptHint: ctx.userPromptHint,
+          journal: ctx.imJournal,
+          selectedFiles: ctx.selectedFiles,
           approveSend: ctx.authorizeImSend
         }
       );
       return {
         outcome: imRes.ok ? 'ok' : 'blocked',
+        imDispatchId: imRes.dispatchId,
         text: imRes.text,
         quickActions: imRes.quickActions
       };

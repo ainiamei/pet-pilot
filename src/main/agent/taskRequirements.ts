@@ -1,7 +1,9 @@
+import { assessDeliveries, deliveryRequirements } from './imIntent';
+import type { ImDispatchRecord } from '../../shared/imDispatch';
 import { createHash } from 'node:crypto';
 import { createReadStream, realpathSync } from 'node:fs';
 import path from 'node:path';
-import type { BrowserEffectRecord, FileOutputCheck, TaskCheck, TaskRequirements } from '../../shared/types';
+import type { BrowserEffectRecord, FileOutputCheck, MemoryItem, TaskCheck, TaskRequirements } from '../../shared/types';
 import { prepareFileOutput } from './taskChecks';
 
 const fileTypes = 'docx?|xlsx?|pptx?|pdf|csv|tsv|txt|md|json|html?|png|jpe?g|webp|zip|xml|yaml|yml';
@@ -33,7 +35,7 @@ async function currentDigest(file: string): Promise<string | null> {
   } catch { return null; }
 }
 
-export async function captureTaskRequirements(text: string, workspace: string, cwd: string): Promise<TaskRequirements> {
+export async function captureTaskRequirements(text: string, workspace: string, cwd: string, memories?: MemoryItem[]): Promise<TaskRequirements> {
   const protectedFiles = new Set([...text.matchAll(preserveIntent)].flatMap((part) => mentionedFiles(part[1], workspace, cwd)));
   const outputFiles = new Set<string>();
   for (const clause of text.split(/[。！？；;!?\n]/)) {
@@ -45,22 +47,26 @@ export async function captureTaskRequirements(text: string, workspace: string, c
       }
     }
   }
+  const deliveries = deliveryRequirements(text, memories);
   const effects: TaskRequirements['effects'] = [];
   for (const clause of text.split(/[，。！？；;!?\n]/)) {
     if (/不要|不得|无需|不(?:点击|要|发送|提交|上传)|禁止|仅|只(?:填|检查|下载)|\b(?:no|not|without|only|don't)\b/i.test(clause)) continue;
-    if (/(?:提交|发送)(?:该|此|这份|这张|上述|当前|网页|审批)*\s*(?:表单|审批|邮件|消息|申请|订单)|\b(?:submit|send)\s+(?:the\s+)?(?:form|request|message|email|order)\b/i.test(clause)) effects.push('submit');
+    if (/(?:微信|企微|飞书|钉钉|wechat|wecom|lark|feishu|dingtalk)/iu.test(text) &&
+        /(?:发送|发给|发到|转发|发(?:一)?(?:条|句)(?:话|消息)|\bsend\b)/iu.test(clause) && !/邮件|表单|申请|订单/.test(clause)) effects.push('message');
+    else if (/(?:提交|发送)(?:该|此|这份|这张|上述|当前|网页|审批)*\s*(?:表单|审批|邮件|消息|申请|订单)|\b(?:submit|send)\s+(?:the\s+)?(?:form|request|message|email|order)\b/i.test(clause)) effects.push('submit');
     if (/(?:上传|附加)(?:该|此|当前|附件|文件|\s)*\s*(?:附件|文件)|\bupload\s+(?:the\s+)?(?:file|attachment)\b/i.test(clause)) effects.push('upload');
   }
   return {
     outputs: await Promise.all([...outputFiles].map((file) => prepareFileOutput(file))),
     minimumOutputs: explicitCount(text),
     preserve: await Promise.all([...protectedFiles].map(async (file) => ({ path: file, digest: await currentDigest(file) }))),
-    effects: [...new Set(effects)]
+    deliveries,
+    effects: [...new Set(deliveries.length ? effects.filter((item) => item !== 'message') : effects)]
   };
 }
 
 export function hasTaskRequirements(contract: TaskRequirements): boolean {
-  return Boolean(contract.outputs.length || contract.minimumOutputs || contract.preserve.length || contract.effects.length);
+  return Boolean(contract.outputs.length || contract.minimumOutputs || contract.preserve.length || contract.effects.length || contract.deliveries?.length);
 }
 
 export function protectOriginalFiles(requirements: TaskRequirements, destinations: Array<string | undefined>) {
@@ -88,7 +94,7 @@ export function attachRequiredOutputs(requirements: TaskRequirements, checks: Ta
 }
 
 export async function assessTaskRequirements(requirements: TaskRequirements, checks: TaskCheck[], results: boolean[],
-  receipts: BrowserEffectRecord[], workspace: string) {
+  receipts: BrowserEffectRecord[], workspace: string, messages: ImDispatchRecord[] = []) {
   const verifiedOutputs = new Set(checks.flatMap((check, index) => check.type === 'file_output' && results[index] ? [check.path] : []));
   const label = (file: string) => path.relative(workspace, file);
   return [
@@ -99,7 +105,10 @@ export async function assessTaskRequirements(requirements: TaskRequirements, che
     ...await Promise.all(requirements.preserve.map(async ({ path: file, digest }) => ({
       label: '保留 ' + label(file) + ' 不变', passed: digest !== null && digest === await currentDigest(file)
     }))),
-    ...requirements.effects.map((kind) => ({
+    ...assessDeliveries(requirements.deliveries ?? [], messages),
+    ...requirements.effects.map((kind) => kind === 'message' ? {
+      label: '核对即时通讯发送记录', passed: messages.some((entry) => entry.verified)
+    } : ({
       label: kind === 'submit' ? '核对提交或发送结果' : '核对上传结果',
       passed: receipts.some((receipt) => receipt.kind === kind && receipt.receipt?.confirmed)
     }))

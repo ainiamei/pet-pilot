@@ -244,11 +244,15 @@ body {
   cursor: pointer;
 }
 
-.mini-btn:hover {
+.mini-btn:disabled { opacity: 0.6; cursor: default; }
+.mini-btn:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.mini-btn:not(:disabled):hover {
   background: var(--bg-hover);
 }
 
 .result-body {
+  user-select: text;
+  cursor: text;
   font-size: 13.5px;
   line-height: 1.55;
   white-space: pre-wrap;
