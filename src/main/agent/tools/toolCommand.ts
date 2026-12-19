@@ -9,7 +9,7 @@ import { runCommandWithSandboxEscalation } from '../sandboxEscalation';
 export async function runToolCommand(command: string, ctx: ToolExecutionContext, kind?: CheckEvent['kind']) {
   const step = { command, kind, cwd: ctx.currentCwd };
   ctx.signal.throwIfAborted();
-  ctx.onProjectCheck?.({ ...step, status: 'pending' });
+  let launched = false;
   try {
     if (kind) {
       const denied = await ctx.authorizeVerification?.(command);
@@ -22,6 +22,10 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
     const allowNetwork = ctx.aiConfig.sandboxAllowNetwork ?? sandboxMode !== 'read-only';
     const execute = async (escalated: boolean) => {
       ctx.signal.throwIfAborted();
+      if (!launched) {
+        ctx.onProjectCheck?.({ ...step, status: 'pending' });
+        launched = true;
+      }
       const live = ctx.beginCommand?.(command, escalated);
       try {
         const result = await ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
@@ -79,6 +83,7 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
     ctx.onProjectCheck?.({
       ...step,
       status: ok ? 'passed' : 'failed',
+      uncertain: Boolean(res.timedOut || res.aborted),
       exitCode: res.exitCode,
       durationMs: res.durationMs,
       detail
@@ -94,7 +99,8 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
     ctx.onProjectCheck?.({
       ...step,
       status: 'failed',
-      detail: ctx.signal.aborted ? '执行已取消。' : '未取得有效的退出状态。'
+      uncertain: launched,
+      detail: !launched ? '命令未启动。' : ctx.signal.aborted ? '执行已取消。' : '未取得有效的退出状态。'
     });
     throw error;
   }

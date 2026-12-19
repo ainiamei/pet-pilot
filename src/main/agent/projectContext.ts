@@ -55,7 +55,7 @@ const MANIFESTS = [
 
 // Git rules and the tree summary belong to the repository. Commands belong to
 // the nearest project, even when its manifest does not provide a given check.
-function projectDirectory(cwd: string, boundary?: string): string {
+export function projectDirectory(cwd: string, boundary?: string): string {
   let dir = path.resolve(cwd);
   while (true) {
     if (
@@ -93,7 +93,7 @@ function readPackage(dir: string) {
   return { scripts, typescript };
 }
 
-function scriptName(command: string): string | undefined {
+export function scriptName(command: string): string | undefined {
   const match = /^(npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:(run|run-script)\s+)?([\w.:-]+)(?:\s|$)/.exec(
     command.trim()
   );

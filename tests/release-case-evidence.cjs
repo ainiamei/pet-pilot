@@ -69,6 +69,17 @@ const requiredEvidence = {
     'conflictAfterRestart',
     'stableAfterRestart'
   ],
+  'project-repair': [
+    'firstFailure',
+    'restartBound',
+    'diagnosticRestored',
+    'targetReread',
+    'exactRepair',
+    'testIntact',
+    'singleRetest',
+    'verified',
+    'fixtureOnly'
+  ],
   'patch-resume': [
     'partialDelivery',
     'restartBound',

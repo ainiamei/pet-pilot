@@ -5,6 +5,11 @@ import { smartHeadTailTruncate } from './toolResilience';
 
 export type VerifyCheckKind = 'typecheck' | 'build' | 'test' | 'lint';
 
+export type VerificationDisposition = (
+  cwd: string,
+  command: string
+) => 'run' | 'passed' | 'failed' | 'uncertain';
+
 export interface VerifyStepResult {
   kind: VerifyCheckKind | 'custom';
   command: string;
@@ -59,12 +64,20 @@ const STATIC_DIFF_RULES: Array<{
  * immediately sees the exact file, line, and assertion message on failure.
  */
 export function extractErrorDiagnostics(output: string, maxChars = 3200): string {
+  if (output && output.length <= maxChars) return output;
   const lines = (output || '').split(/\r?\n/);
-  const errorLines = lines.filter((l) =>
-    /(?:error TS\d+|SyntaxError|TypeError|ReferenceError|AssertionError|FAIL\b|FAILED|panic:|Traceback|Expected|Received|exit code|ERR_)/i.test(
-      l
-    )
-  );
+  // TAP puts the assertion message below "error: |-" and the location above it.
+  // Keeping only matching lines can drop the only text explaining the failure.
+  let contextEnd = -1;
+  const errorLines = lines.filter((line, index) => {
+    if (/^\s*(?:error:|location:|not ok \d+\b)/i.test(line)) contextEnd = index + 5;
+    return (
+      index <= contextEnd ||
+      /(?:error TS\d+|SyntaxError|TypeError|ReferenceError|AssertionError|FAIL\b|FAILED|panic:|Traceback|Expected|Received|exit code|ERR_)/i.test(
+        line
+      )
+    );
+  });
   if (errorLines.length > 0) {
     const picked = errorLines.slice(-30).join('\n');
     const tail = lines.slice(-20).join('\n');
@@ -137,7 +150,11 @@ export async function executeVerifyProject(
   },
   deps: {
     workspaceDir: string;
-    runCommand: (command: string, kind: VerifyStepResult['kind']) => Promise<{ ok?: boolean; exitCode: number; output: string; durationMs: number }>;
+    verificationDisposition?: VerificationDisposition;
+    runCommand: (
+      command: string,
+      kind: VerifyStepResult['kind']
+    ) => Promise<{ ok?: boolean; exitCode: number; output: string; durationMs: number }>;
     onUnavailable?: (kind: VerifyStepResult['kind']) => void;
     onPlanned?: (kind: VerifyStepResult['kind'], command: string) => void;
   }
@@ -153,15 +170,49 @@ export async function executeVerifyProject(
     queue.push({ kind: 'custom', command: args.customCommand.trim() });
   } else {
     const requested: VerifyCheckKind[] =
-      Array.isArray(args.checks) && args.checks.length > 0
-        ? args.checks
-        : ['typecheck', 'build', 'test'];
-    const commands = { typecheck: map.typecheckCmd, build: map.buildCmd, test: map.testCmd, lint: map.lintCmd };
+      Array.isArray(args.checks) && args.checks.length > 0 ? args.checks : ['typecheck', 'build', 'test'];
+    const commands = {
+      typecheck: map.typecheckCmd,
+      build: map.buildCmd,
+      test: map.testCmd,
+      lint: map.lintCmd
+    };
     for (const kind of new Set(requested)) {
       const command = Object.hasOwn(commands, kind) && commands[kind];
       if (command) queue.push({ kind, command });
       else if (args.checks?.length) missing.push(kind);
     }
+  }
+
+  // Planning emits durable records. Check the whole batch before any callback can
+  // replace a pending or completed receipt, even for a different kind of check.
+  const runnable: typeof queue = [];
+  const reused: typeof queue = [];
+  const seen = new Set<string>();
+  const failed: string[] = [];
+  for (const item of queue) {
+    if (seen.has(item.command)) continue;
+    seen.add(item.command);
+    const disposition = deps.verificationDisposition
+      ? deps.verificationDisposition(deps.workspaceDir, item.command)
+      : 'run';
+    if (disposition === 'run') runnable.push(item);
+    else if (disposition === 'passed') reused.push(item);
+    else if (disposition === 'failed') failed.push(item.kind);
+    else {
+      return {
+        ok: false,
+        steps: [],
+        summary: `上次 [${item.kind}] 验收结果尚未确认，本批未执行任何命令。请先核对原执行记录。`
+      };
+    }
+  }
+  if (failed.length) {
+    return {
+      ok: false,
+      steps: [],
+      summary: `上次 [${failed.join(', ')}] 验收失败，代码尚未修改，本批未重复执行。请根据上次报错修正后再复验。`
+    };
   }
 
   for (const kind of missing) deps.onUnavailable?.(kind);
@@ -175,11 +226,11 @@ export async function executeVerifyProject(
   }
 
   const steps: VerifyStepResult[] = [];
-  for (const { kind, command } of queue) deps.onPlanned?.(kind, command);
+  for (const { kind, command } of runnable) deps.onPlanned?.(kind, command);
   let allOk = missing.length === 0;
   const stopOnFailure = args.stopOnFailure !== false;
 
-  for (const item of queue) {
+  for (const item of runnable) {
     const res = await deps.runCommand(item.command, item.kind);
     const ok = res.exitCode === 0 && res.ok !== false;
     if (!ok) allOk = false;
@@ -196,9 +247,11 @@ export async function executeVerifyProject(
 
   const lines = [
     allOk
-      ? `✅ 项目工程验收全部通过（共 ${steps.length} 项检查，技术栈：${map.stacks.join('/') || '通用'}）：`
-      : `❌ 项目工程验收未通过（请先根据下方报错定点修复，然后重新调用 verify_project 复验）：`,
+      ? `✅ 项目工程验收全部通过，共 ${steps.length + reused.length} 项检查（${map.stacks.join('/') || '通用'}）。`
+      : '❌ 项目工程验收未通过。请核对未完成项，修复后重新验收。',
+    ...reused.map(({ kind, command }) => `- [${kind}] \`${command}\` 已通过，沿用原验收记录，未重复执行。`),
     ...missing.map((kind) => `- [${kind}] 未找到可用命令，该项尚未验收。`),
+    ...runnable.slice(steps.length).map(({ kind }) => `- [${kind}] 前一项检查失败，该项尚未执行。`),
     ...steps.map(
       (s) =>
         `- ${s.ok ? '✅' : '❌'} [${s.kind}] \`${s.command}\` (${(s.durationMs / 1000).toFixed(2)}s, exit=${s.exitCode})${

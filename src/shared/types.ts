@@ -244,6 +244,10 @@ export interface ProjectCheck {
 
 export interface ProjectReceipt extends ProjectCheck {
   terminalLogId?: string;
+  outputDigest?: string;
+  uncertain?: boolean;
+  inputs?: { paths: string[]; stamp: string };
+  edited?: Array<{ path: string; version: string }>;
   kind: 'typecheck' | 'build' | 'test' | 'lint' | 'custom';
   key: string;
   inProject: boolean;

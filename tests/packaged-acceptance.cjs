@@ -10,6 +10,7 @@ const { verifyLostPromptReceipt } = require('./packaged-receipt.cjs');
 const { verifyWorkbenchDrafts } = require('./packaged-drafts.cjs');
 const { verifyChanges } = require('./packaged-changes.cjs');
 const { verifyPatchResume } = require('./packaged-patch-resume.cjs');
+const { verifyProjectRepair } = require('./packaged-project-repair.cjs');
 const { verifyBranch } = require('./packaged-branch.cjs');
 const { verifyArchive } = require('./packaged-archive.cjs');
 const { verifyChatFind } = require('./packaged-chat-find.cjs');
@@ -895,6 +896,8 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
       run: () => verifyChanges({ workbench, fixture, begin, restart, step }) },
     { id: 'patch-resume', route: 'workbench', expected: 'verification',
       run: () => verifyPatchResume({ workbench, fixture, begin, restart, step, timeoutMs: config.timeoutMs }) },
+    { id: 'project-repair', route: 'workbench', expected: 'verification',
+      run: () => verifyProjectRepair({ workbench, fixture, begin, restart, step, timeoutMs: config.timeoutMs }) },
     { id: 'workbench-branch', route: 'workbench', expected: 'verification',
       run: () => verifyBranch({ workbench, fixture, begin, restart }) },
     { id: 'workbench-archive', route: 'workbench', expected: 'verification',

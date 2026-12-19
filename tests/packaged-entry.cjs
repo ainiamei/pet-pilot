@@ -83,6 +83,19 @@ test('packaged release requires evidence of an exact archive jump and one submis
   check();
   const changes = cases.find((row) => row.id === 'workbench-changes').evidence;
   const recovery = cases.find((row) => row.id === 'patch-resume').evidence;
+  const repair = cases.find((row) => row.id === 'project-repair').evidence;
+  for (const key of [
+    'firstFailure',
+    'diagnosticRestored',
+    'targetReread',
+    'exactRepair',
+    'testIntact',
+    'singleRetest'
+  ]) {
+    delete repair[key];
+    assert.throws(check, new RegExp('project-repair[.]' + key));
+    repair[key] = true;
+  }
   for (const key of [
     'partialDelivery',
     'restartBound',

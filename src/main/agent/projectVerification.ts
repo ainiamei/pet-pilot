@@ -1,7 +1,20 @@
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { ProjectCheck, ProjectReceipt, TaskCheckpoint } from '../../shared/types';
+import type {
+  AgentSession,
+  ProjectCheck,
+  ProjectReceipt,
+  TaskCheckpoint,
+  TerminalLogRecord
+} from '../../shared/types';
+import {
+  captureCheckInputs,
+  linkedCheckOutput,
+  projectPath,
+  sameCheckInputs,
+  terminalDigest
+} from './projectEvidence';
+import { sanitizeCommandText } from './commandOutput';
 import type { VerifyCheckKind } from './tools/codexVerifyAndReview';
 
 type Kind = ProjectReceipt['kind'];
@@ -22,6 +35,9 @@ export interface CheckEvent {
   exitCode?: number;
   durationMs?: number;
   detail?: string;
+  uncertain?: boolean;
+  log?: TerminalLogRecord;
+  edited?: ProjectReceipt['edited'];
 }
 
 // Never accept a textual mention of a test command or the exit code of a trailing command.
@@ -36,7 +52,7 @@ export function commandKind(command: string): VerifyCheckKind | undefined {
     return;
   if (/\s(?:-C\S+|-w(?:\s|=)|--workspace(?:s)?\b|['"]?(?:\/|[a-z]:[\\/]|\.\.[\\/]))/i.test(text)) return;
   const script =
-    /^(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(test|build|typecheck|lint)(?::[\w.-]+)?(?:\s|$)/.exec(
+    /^(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run(?:-script)?\s+)?(test|build|typecheck|lint)(?::[\w.-]+)?(?:\s|$)/.exec(
       text
     );
   if (script) {
@@ -71,19 +87,13 @@ export function emptyTestRun(output: string): boolean {
   );
 }
 
-// PowerShell expands 8.3 names while Electron may supply the short path for the same folder.
-function projectPath(cwd: string): string {
-  try {
-    return realpathSync.native(cwd);
-  } catch {
-    return resolve(cwd);
-  }
-}
-
 function keyFor(cwd: string, command: string): string {
+  // Normalize the npm invocation only. Quoted spaces and test filters must
+  // remain part of the identity of the original user-requested check.
   const normalized = command
     .trim()
-    .replace(/^npm\.cmd\b/i, 'npm')
+    .replace(/^npm(?:\.cmd)?[ \t]+/, 'npm ')
+    .replace(/^npm run(?:-script)?[ \t]+/, 'npm run ')
     .replace(/^npm run test(?=\s|$)/, 'npm test');
   return createHash('sha256')
     .update(JSON.stringify([resolve(cwd), normalized]))
@@ -210,7 +220,7 @@ function requestedChecks(prompt: string, cwd: string): Requirement[] {
     )
       continue;
     const commands =
-      /\b(?:npm|yarn|pnpm|bun) (?:run )?(?:test|typecheck|build|lint)(?::[\w.-]+)?\b|\b(?:node --test|npx tsc --noEmit|pytest|cargo test|go test \.\/\.\.\.)/g;
+      /\b(?:npm|yarn|pnpm|bun)(?:\.cmd)?[ \t]+(?:run(?:-script)?[ \t]+)?(?:test|typecheck|build|lint)(?::[\w.-]+)?\b|\b(?:node --test|npx tsc --noEmit|pytest|cargo test|go test \.\/\.\.\.)/g;
     for (const match of text.matchAll(commands)) {
       const kind = commandKind(match[0]);
       if (!kind) continue;
@@ -257,6 +267,8 @@ function requestedChecks(prompt: string, cwd: string): Requirement[] {
 /** Only process exit records from the current turn or its checkpoint can satisfy a check. */
 export class ProjectVerification {
   private readonly required: Requirement[];
+  private readonly reused = new Set<string>();
+  private readonly previousFailures = new Map<string, number>();
   private readonly script?: { command: string; key: string; revision: number; stopped?: string };
   constructor(
     private readonly state: CheckState,
@@ -272,6 +284,7 @@ export class ProjectVerification {
     for (const receipt of state.receipts) {
       if (receipt.status === 'pending') {
         receipt.status = 'failed';
+        receipt.uncertain = true;
         receipt.detail = '上次执行已中断，未收到退出状态。';
       }
     }
@@ -305,6 +318,59 @@ export class ProjectVerification {
 
   get singleScript() {
     return Boolean(this.script);
+  }
+
+  /** Unknown exits block the entire batch, even if another tool uses a command alias. */
+  reviewInputs(restarting?: AgentSession) {
+    if (this.script) return false;
+    for (const receipt of this.state.receipts) {
+      if (
+        restarting &&
+        receipt.inProject &&
+        !receipt.uncertain &&
+        (receipt.status === 'passed' || (receipt.status === 'failed' && receipt.exitCode !== undefined))
+      ) {
+        if (!receipt.inputs || !linkedCheckOutput(restarting, receipt)) {
+          receipt.status = 'stale';
+          receipt.uncertain = true;
+          receipt.detail = '原执行日志与检查记录不匹配，已暂停自动重试。';
+        } else if (receipt.status === 'passed') {
+          this.reused.add(receipt.key);
+        }
+      }
+      if (receipt.inProject && receipt.inputs && !sameCheckInputs(this.state.cwd, receipt.inputs)) {
+        receipt.status = 'stale';
+        receipt.uncertain = true;
+        receipt.detail = '项目目录、配置或验收脚本已变化，请核对后重新发起检查。';
+      }
+    }
+    return this.state.receipts.some((row) => row.uncertain);
+  }
+
+  disposition(cwd: string, command: string) {
+    const dir = projectPath(cwd);
+    if (dir !== this.state.cwd || this.reviewInputs()) return 'uncertain';
+    const receipt = this.state.receipts.find((row) => row.key === keyFor(dir, command));
+    if (receipt?.status === 'passed' && receipt.exitCode === 0) return 'passed';
+    if (receipt?.status === 'failed')
+      return receipt.exitCode === undefined && receipt.uncertain === false ? 'run' : 'failed';
+    if (receipt?.status === 'pending') return 'uncertain';
+    return 'run';
+  }
+
+  confirmedFailures(session: AgentSession) {
+    if (this.script || this.reviewInputs()) return [];
+    return this.state.receipts.filter(
+      (row) =>
+        row.inProject &&
+        row.kind !== 'custom' &&
+        row.status === 'failed' &&
+        !row.detail &&
+        row.exitCode !== undefined &&
+        row.exitCode > 0 &&
+        this.required.some((req) => req.kind === row.kind && (!req.key || req.key === row.key)) &&
+        linkedCheckOutput(session, row)
+    );
   }
 
   get revisedScriptFile() {
@@ -346,6 +412,12 @@ export class ProjectVerification {
     if (!kind) return false;
     const cwd = projectPath(event.cwd);
     const key = this.script?.key ?? keyFor(cwd, event.command || 'missing:' + kind);
+    const prior = this.state.receipts.find((row) => row.key === key);
+    if (!this.script && prior?.uncertain) return false;
+    this.reused.delete(key);
+    if (prior?.exitCode !== undefined && prior.exitCode > 0 && !prior.uncertain) {
+      this.previousFailures.set(key, prior.exitCode);
+    }
     if (this.script) {
       if (!this.matchesScript(event.command, cwd)) return false;
       const previous = this.scriptReceipt;
@@ -366,6 +438,27 @@ export class ProjectVerification {
       durationMs: event.durationMs,
       detail: event.detail
     };
+    const { log } = event;
+    if (
+      log &&
+      log.exitCode === event.exitCode &&
+      log.command === sanitizeCommandText(event.command) &&
+      projectPath(log.cwd) === cwd &&
+      !log.aborted &&
+      !log.timedOut
+    ) {
+      receipt.terminalLogId = log.id;
+      receipt.outputDigest = terminalDigest(log);
+    }
+    if (!this.script && event.command && receipt.inProject) {
+      if (event.status === 'missing' || event.status === 'pending') {
+        receipt.inputs = captureCheckInputs(cwd, event.command);
+      } else {
+        receipt.inputs = prior?.inputs;
+      }
+      receipt.edited = event.status === 'pending' ? event.edited : prior?.edited;
+      receipt.uncertain = event.uncertain;
+    }
     const receipts = this.state.receipts;
     const index = receipts.findIndex((row) => row.key === key);
     if (index >= 0) receipts[index] = receipt;
@@ -377,9 +470,17 @@ export class ProjectVerification {
     return true;
   }
 
-  invalidate() {
+  invalidate(editing = false) {
     for (const receipt of this.state.receipts) {
-      if (receipt.status === 'passed') {
+      if (
+        receipt.status === 'passed' ||
+        (editing &&
+          !receipt.uncertain &&
+          receipt.status === 'failed' &&
+          receipt.exitCode !== undefined &&
+          !receipt.detail &&
+          receipt.kind !== 'custom')
+      ) {
         receipt.status = 'stale';
         receipt.detail = '验收后文件又有改动，需要重新检查。';
       }
@@ -391,12 +492,20 @@ export class ProjectVerification {
     const receipts = this.script
       ? this.state.receipts.filter((row) => row.key === this.script?.key && !blocked)
       : this.state.receipts;
-    const rows: ProjectCheck[] = receipts.map(({ label, status, exitCode, durationMs, detail }) => ({
+    const rows: ProjectCheck[] = receipts.map(({ key, label, status, exitCode, durationMs, detail }) => ({
       label,
       status,
       exitCode,
       durationMs,
-      detail
+      detail:
+        detail ??
+        (status !== 'passed'
+          ? undefined
+          : this.reused.has(key)
+            ? '已核对上次通过的记录，本轮未重复执行。'
+            : this.previousFailures.has(key)
+              ? '复验已通过，上次退出码 ' + this.previousFailures.get(key) + '。'
+              : undefined)
     }));
     for (const { kind, key } of this.required) {
       if (

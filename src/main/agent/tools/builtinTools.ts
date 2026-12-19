@@ -27,6 +27,7 @@ import { desktopControlRef, MouseClickMode, OcrTextBlock, OSDriver, UIElementNod
 import { SoMAnnotator } from '../../drivers/somAnnotator';
 import { StatefulWorkspaceTools } from '../../drivers/statefulShell';
 import { runToolCommand } from './toolCommand';
+import type { VerificationDisposition } from './codexVerifyAndReview';
 import type { CheckEvent } from '../projectVerification';
 import { runPostEditAutoDiagnostics } from '../editDiagnosticsAndCompaction';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
@@ -125,6 +126,7 @@ export interface ToolExecutionContext {
   authorizeImSend?: (summary: string) => Promise<boolean>;
   permissionMode?: ClaudePermissionMode;
   onProjectCheck?: (event: CheckEvent) => void;
+  verificationDisposition?: VerificationDisposition;
   authorizeVerification?: (command: string) => Promise<string | undefined>;
   onPlannedEdits?: (edits: ReadonlyArray<{ path: string; content: string | null }>, approvedPatch?: string) => void;
   onPatchCreate?: (file: string) => (() => void) | undefined;

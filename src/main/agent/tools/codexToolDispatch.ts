@@ -150,6 +150,7 @@ export async function tryExecuteCodexBuiltinTool(
         },
         {
           workspaceDir: cwd,
+          verificationDisposition: ctx.verificationDisposition,
           onUnavailable: (kind) => ctx.onProjectCheck?.({ cwd, kind, command: '', status: 'missing', detail: '未找到对应的项目命令。' }),
           onPlanned: (kind, command) => ctx.onProjectCheck?.({ cwd, kind, command, status: 'missing', detail: '尚未执行。' }),
           runCommand: async (command, kind) => {
