@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { prepareActivation, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
-const { verifyReleaseCases } = require('./release-case-evidence.cjs');
+const { requiredEvidence, verifyReleaseCases } = require('./release-case-evidence.cjs');
 
 test('only the activation driver keeps the code and strips unrelated issuer overrides', () => {
   const env = {
@@ -68,4 +68,30 @@ test('release evidence rejects identical omissions, repeated cases and hidden du
   assert.throws(check, /chat-text-selection/);
   cases.push(cases[0]);
   assert.throws(check, /duplicate case/);
+});
+
+test('packaged release requires evidence of an exact archive jump and one submission per user turn', () => {
+  const cases = [
+    { id: 'clean-install-and-overwrite-upgrade', status: 'installed', activation: 'retained' },
+    ...Object.entries(requiredEvidence).map(([id, fields]) => ({
+      id,
+      evidence: Object.fromEntries(fields.map((key) => [key, true]))
+    }))
+  ].map((row) => ({ ...row, passed: true, falseCompletion: false, duplicateSubmissions: 0 }));
+  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: 0 };
+  const check = () => verifyReleaseCases({ cases, summary }, 'workbench-archive');
+  check();
+  const archive = cases.find((row) => row.id === 'workbench-archive').evidence;
+  for (const key of [
+    'pinRetained',
+    'archived',
+    'historyLocated',
+    'cancelKeptChat',
+    'continued',
+    'sentOnce'
+  ]) {
+    delete archive[key];
+    assert.throws(check, new RegExp('workbench-archive[.]' + key));
+    archive[key] = true;
+  }
 });

@@ -69,6 +69,17 @@ const requiredEvidence = {
     'conflictAfterRestart',
     'stableAfterRestart'
   ],
+  'workbench-archive': [
+    'renamed',
+    'pinRetained',
+    'unpinned',
+    'archived',
+    'historyLocated',
+    'cancelKeptChat',
+    'continued',
+    'sentOnce',
+    'fixtureOnly'
+  ],
   'workbench-draft-recovery': [
     'persistent',
     'draftsIsolated',
@@ -118,4 +129,4 @@ function verifyReleaseCases({ cases, summary }, releaseCases) {
   }
 }
 
-module.exports = { verifyReleaseCases };
+module.exports = { requiredEvidence, verifyReleaseCases };

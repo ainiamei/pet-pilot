@@ -6,6 +6,8 @@ import { AgentSession, AppSettings, MemoryItem, ScheduledAutomation, TodoItem } 
 import { containsMemorySecret } from '../memory/memoryEngine';
 import { DebouncedJsonWriter, readJsonWithBackupRecovery, writeJsonAtomicSync } from './atomicPersistence';
 import { forkAgentSession } from './sessionForkAndHealth';
+import { compactSession, SessionArchive } from './sessionArchive';
+import type { SessionChange } from '../../shared/sessionHistory';
 import { executeGitOpsTool } from '../agent/tools/gitOpsTool';
 
 const KEYCHAIN_PREFIX = '__KEYCHAIN_ENC__:';
@@ -46,6 +48,10 @@ export class AppStore {
   private settings!: AppSettings;
   private sessions: AgentSession[] = [];
   private keepSession?: (id: string) => boolean;
+  private readonly archive: SessionArchive;
+  private readonly retired = new WeakSet<AgentSession>();
+  private selectedId = '';
+  private onArchived?: (ids: string[]) => void;
 
   constructor() {
     this.dataDir = path.join(app.getPath('userData'), 'petpilot-data');
@@ -53,6 +59,7 @@ export class AppStore {
     fs.mkdirSync(this.snapshotDir, { recursive: true });
     this.settingsPath = path.join(this.dataDir, 'settings.json');
     this.sessionsPath = path.join(this.dataDir, 'sessions.json');
+    this.archive = new SessionArchive(path.join(this.dataDir, 'session-archive'));
     this.sessionWriter = new DebouncedJsonWriter(this.sessionsPath, 180);
     this.load();
   }
@@ -446,6 +453,104 @@ export class AppStore {
     this.keepSession = keepSession;
   }
 
+  watchArchivedSessions(notify: (ids: string[]) => void): void {
+    this.onArchived = notify;
+  }
+
+  selectSession(id: string): void {
+    this.selectedId = this.getSession(id)?.id ?? '';
+  }
+
+  archivedSessions(cursor?: unknown) {
+    return this.archive.page(cursor, (id) => Boolean(this.getSession(id)));
+  }
+
+  private protectedSession(session: AgentSession) {
+    return this.keepSession?.(session.id) || session.messages.some((item) => item.runStatus === 'running');
+  }
+
+  // Archive before changing the live snapshot. If a write fails the active
+  // copy wins and remains available for a subsequent retry.
+  private commitHistory(next: AgentSession[], archived: string[], refreshBackup = false) {
+    this.sessionWriter.flushSync(next.map(compactSession), true);
+    const retained = new Set(next);
+    for (const item of this.sessions) {
+      if (!retained.has(item)) this.retired.add(item);
+    }
+    this.sessions = next;
+    if (refreshBackup || archived.length) {
+      try {
+        fs.copyFileSync(this.sessionsPath, this.sessionsPath + '.bak');
+      } catch {
+        // An older backup must not resurrect a record after an explicit deletion.
+        try { fs.unlinkSync(this.sessionsPath + '.bak'); } catch { /* No backup available. */ }
+      }
+    }
+    if (archived.length) {
+      if (archived.includes(this.selectedId)) this.selectedId = '';
+      try { this.onArchived?.(archived); } catch { /* The workbench may be closing. */ }
+    }
+  }
+
+  private insertSession(session: AgentSession, restored = false) {
+    const entries = [session, ...this.sessions];
+    const archived: string[] = [];
+    if (entries.length > 40) {
+      const ordinary = entries.filter((item) => !item.pinned && !this.protectedSession(item));
+      // Keep the new entry and the most recently used threads, not simply
+      // the last 40 created. A user can be reading an older conversation.
+      const older = ordinary.filter((item) => item !== session)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(ordinary.includes(session) ? 39 : 40);
+      for (const item of older) {
+        if (this.selectedId === item.id) continue;
+        try {
+          this.archive.store(item);
+          archived.push(item.id);
+        } catch {
+          // Storage unavailable or legacy data we cannot restore. Retain it.
+        }
+      }
+    }
+    const moved = new Set(archived);
+    this.commitHistory(entries.filter(({id}) => !moved.has(id)), archived, restored);
+  }
+
+  manageSession(change: SessionChange): AgentSession | undefined {
+    const {id, action} = change;
+    const session = this.getSession(id);
+    if (action === 'deleteArchived' || action === 'restore') {
+      if (session) throw new Error('这条会话已经在侧栏中。');
+      if (action === 'deleteArchived') {
+        this.archive.remove(id);
+        return;
+      }
+      const restored = this.archive.read(id);
+      restored.updatedAt = Date.now();
+      this.insertSession(restored, true);
+      try { this.archive.remove(id); } catch { /* Active snapshot takes precedence. */ }
+      return restored;
+    }
+    if (!session) throw new Error('找不到这条会话，请重新搜索。');
+    if (action === 'delete') {
+      this.deleteSession(id);
+      return;
+    }
+    if (action === 'archive') {
+      if (this.protectedSession(session)) throw new Error('请先处理待执行任务和未发送的草稿，再归档会话。');
+      this.archive.store(session);
+      this.commitHistory(this.sessions.filter((item) => item.id !== id), [id]);
+      return;
+    }
+    const patch = change.action === 'pin' ? { pinned: change.pinned } :
+      { title: change.title, customTitle: true };
+    this.sessionWriter.flushSync(this.sessions.map((item) =>
+      compactSession(item === session ? { ...item, ...patch } : item)), true);
+    // Preserve references held by a worker during a streaming turn.
+    Object.assign(session, patch);
+    return session;
+  }
+
   createSession(title = '新助手任务', workspaceDir?: string): AgentSession {
     const now = Date.now();
     const session: AgentSession = {
@@ -459,12 +564,7 @@ export class AppStore {
       terminalLogs: [],
       fileDiffs: []
     };
-    this.sessions.unshift(session);
-    if (this.sessions.length > 40) {
-      let historySlots = 40;
-      this.sessions = this.sessions.filter((entry) => this.keepSession?.(entry.id) || historySlots-- > 0);
-    }
-    this.saveSessions(false, true);
+    this.insertSession(session);
     return session;
   }
 
@@ -492,16 +592,14 @@ export class AppStore {
       title: opts?.title,
       checkpointId
     });
-    this.sessions.unshift(forked);
-    if (this.sessions.length > 40) {
-      let historySlots = 40;
-      this.sessions = this.sessions.filter((entry) => this.keepSession?.(entry.id) || historySlots-- > 0);
-    }
-    this.saveSessions(false, true);
+    this.insertSession(forked);
     return forked;
   }
 
   upsertSession(session: AgentSession, durable = false): void {
+    // A delayed result from before archive/delete cannot revive the removed
+    // chat, or overwrite an independently restored copy with the same ID.
+    if (this.retired.has(session)) throw new Error('会话已变更，请重新打开后核对结果。');
     session.updatedAt = Date.now();
     const idx = this.sessions.findIndex((s) => s.id === session.id);
     const isNew = idx < 0;
@@ -513,21 +611,14 @@ export class AppStore {
   }
 
   deleteSession(id: string): void {
-    this.sessions = this.sessions.filter((s) => s.id !== id);
-    this.saveSessions(false, true);
+    if (!this.getSession(id)) return;
+    this.archive.remove(id, true);
+    this.commitHistory(this.sessions.filter((s) => s.id !== id), [], true);
+    if (this.selectedId === id) this.selectedId = '';
   }
 
   private buildCompactSessions(): AgentSession[] {
-    return this.sessions.map((s) => ({
-      ...s,
-      screenActions: (s.screenActions || []).map((act, idx) =>
-        idx < 6 ? act : { ...act, screenshotDataUrl: undefined }
-      ),
-      messages: (s.messages || []).map((m) => ({
-        ...m,
-        toolCalls: m.toolCalls?.map((tc) => ({ ...tc, screenshotDataUrl: undefined }))
-      }))
-    }));
+    return this.sessions.map(compactSession);
   }
 
   private saveSessions(durable = false, immediate = durable): void {

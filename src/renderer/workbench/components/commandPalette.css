@@ -52,7 +52,7 @@
 
 .palette-search,
 .palette-help,
-.palette-results [role='option'] {
+.palette-option {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -109,7 +109,7 @@
   scroll-padding: 6px;
 }
 
-.palette-results [role='option'] {
+.palette-option {
   width: 100%;
   padding: 9px 10px;
   border: 0;
@@ -152,6 +152,7 @@
   color: var(--secondary);
 }
 
+.palette-results [data-palette-id^='archive:'] .palette-detail,
 .palette-results [data-palette-id^='fts:'] .palette-detail {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -174,6 +175,7 @@
 }
 
 .palette-help {
+  flex-wrap: wrap;
   padding: 10px 16px;
   gap: 16px;
   border-top: 1px solid var(--line);
@@ -187,4 +189,97 @@
   .palette-group {
     display: none;
   }
+}
+
+.palette-help button {
+  margin-left: auto;
+}
+
+.command-palette button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.archive-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.archive-row .palette-option {
+  min-width: 0;
+}
+
+.archive-delete {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  cursor: pointer;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.archive-delete:hover,
+.archive-delete:focus-visible {
+  color: var(--danger-text);
+  background: var(--hover);
+}
+
+.archive-state,
+.archive-error {
+  margin: 6px 16px 10px;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+.archive-error,
+.archive-confirm button:last-child {
+  color: var(--danger-text);
+}
+
+.archive-error button {
+  margin-left: 12px;
+}
+
+.archive-confirm {
+  margin: auto;
+  width: min(380px, calc(100vw - 32px));
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--canvas);
+  color: var(--text);
+}
+
+.archive-confirm::backdrop {
+  background: rgb(10 18 36 / 38%);
+}
+
+.archive-confirm h2 {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.archive-confirm p {
+  margin: 12px 0 18px;
+  overflow-wrap: anywhere;
+}
+
+.archive-confirm .palette-detail {
+  margin-top: 8px;
+  white-space: normal;
+}
+
+.archive-confirm div {
+  display: flex;
+  justify-content: end;
+  gap: 10px;
+}
+
+.archive-confirm button {
+  padding: 6px 12px;
+  font-size: 13px;
 }

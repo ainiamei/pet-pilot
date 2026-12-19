@@ -1,7 +1,8 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { WorkbenchIcon, type WorkbenchIconName } from '../WorkbenchIcon';
 import { navigation, type WorkbenchState } from '../useWorkbenchState';
-import { rankPaletteActions, searchSessionsFullText, type SessionFullTextHit } from './commandPaletteSearch';
+import { rankPaletteActions, searchSessionsFullText } from './commandPaletteSearch';
+import { useArchivedSearch, type ArchiveHit } from './useArchivedSearch';
 import './commandPalette.css';
 
 export interface CommandPaletteAction {
@@ -17,33 +18,61 @@ export interface CommandPaletteAction {
 
 interface PaletteProps {
   onClose: () => void;
-  onOpenHit: (hit: SessionFullTextHit) => void;
+  onOpenHit: (hit: ArchiveHit) => void;
+  onOpenArchive?: () => void;
   historyOnly: boolean;
+  archiveOnly?: boolean;
   model: WorkbenchState;
+}
+
+interface PaletteOption extends CommandPaletteAction {
+  restore?: ArchiveHit;
+  browse?: boolean;
 }
 
 export function CommandPaletteModal({ open, ...props }: PaletteProps & { open: boolean }) {
   return open ? <PaletteDialog {...props} /> : null;
 }
 
-function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps) {
-  const [query, setQuery] = useState('');
+function PaletteDialog({
+  onClose,
+  onOpenHit,
+  onOpenArchive,
+  model,
+  historyOnly,
+  archiveOnly = false
+}: PaletteProps) {
+  const archive = useArchivedSearch(archiveOnly);
+  const { query } = archive;
+  const [confirmDelete, setConfirmDelete] = useState<ArchiveHit>();
+  const [restoring, setRestoring] = useState(false);
+  const [error, setError] = useState('');
   const [selectedId, setSelectedId] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const listId = useId();
   const composing = useRef(false);
+  const revision = useRef(0);
 
   useLayoutEffect(() => {
     const element = dialog.current;
     if (!element) return;
     element.showModal();
-    input.current?.focus();
     return () => element.close();
   }, []);
 
+  useLayoutEffect(() => {
+    if (!confirmDelete) input.current?.focus();
+  }, [confirmDelete]);
+
+  // A workbench command from another window can switch sessions while restore is pending.
+  useLayoutEffect(() => {
+    revision.current++;
+  }, [model.currentSessionId, model.activeNav]);
+
   const actions = useMemo<CommandPaletteAction[]>(() => {
+    if (archiveOnly) return [];
     const items: CommandPaletteAction[] = [];
     const {
       settings,
@@ -286,16 +315,18 @@ function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps)
     }
 
     return [...items, ...recent];
-  }, [model, historyOnly]);
+  }, [model, historyOnly, archiveOnly]);
 
   const term = query.trim();
   // Keep full-text scans independent of presence and other workbench updates.
   const hits = useMemo(
     () =>
-      term ? searchSessionsFullText(model.sessions, term, historyOnly ? model.sessions.length : 10) : [],
-    [model.sessions, term, historyOnly]
+      term && !archiveOnly
+        ? searchSessionsFullText(model.sessions, term, historyOnly ? model.sessions.length : 10)
+        : [],
+    [model.sessions, term, historyOnly, archiveOnly]
   );
-  const filtered = useMemo(() => {
+  const liveResults = useMemo(() => {
     if (!term) return actions;
     const sessionHits = hits.map<CommandPaletteAction>((hit) => ({
       id: `fts:${hit.session.id}`,
@@ -318,6 +349,39 @@ function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps)
     return [...rankPaletteActions(commands, term, 14), ...sessionHits];
   }, [actions, hits, onOpenHit, term, historyOnly]);
 
+  const filtered: PaletteOption[] = archive.back ? [] : [...liveResults];
+  for (const hit of archive.hits) {
+    if (model.sessions.some((session) => session.id === hit.session.id)) continue;
+    filtered.push({
+      id: 'archive:' + hit.session.id,
+      icon: 'archive',
+      group: '已归档',
+      title: hit.session.title || '未命名会话',
+      subtitle: hit.snippet,
+      badge: '恢复并打开',
+      restore: hit,
+      run: () => onOpenHit(hit)
+    });
+  }
+  if (archive.more)
+    filtered.push({
+      id: 'archive-more',
+      icon: 'down',
+      group: '已归档',
+      title: '更多归档会话',
+      browse: true,
+      run: archive.more
+    });
+  if (archive.back && !archive.loading)
+    filtered.push({
+      id: 'archive-back',
+      icon: 'back',
+      group: '已归档',
+      title: '返回上一页',
+      browse: true,
+      run: archive.back
+    });
+
   // A session can move up in the results when another turn arrives.
   const index = Math.max(
     0,
@@ -333,8 +397,30 @@ function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps)
     dialog.current?.close();
     onClose();
   };
-  const execute = async (item?: CommandPaletteAction) => {
-    if (!item) return;
+  const execute = async (item?: PaletteOption) => {
+    if (!item || restoring) return;
+    if (item.browse) {
+      setSelectedId('');
+      setError('');
+      input.current?.focus();
+      return item.run();
+    }
+    if (item.restore) {
+      const before = revision.current;
+      setRestoring(true);
+      setError('');
+      try {
+        await model.manageSession({ action: 'restore', id: item.restore.session.id });
+      } catch (reason) {
+        if (before === revision.current)
+          setError(reason instanceof Error ? reason.message : '恢复会话失败，请重试。');
+        return;
+      } finally {
+        setRestoring(false);
+      }
+      // Restoring on disk may finish after Escape or after a new search. Never redirect the new view.
+      if (!dialog.current?.open || before !== revision.current) return;
+    }
     close();
     try {
       await item.run();
@@ -349,7 +435,7 @@ function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps)
       className="command-palette"
       role="dialog"
       aria-modal="true"
-      aria-label={historyOnly ? '搜索历史会话' : '全局命令面板'}
+      aria-label={archiveOnly ? '归档会话' : historyOnly ? '搜索历史会话' : '全局命令面板'}
       onCancel={(event) => {
         event.preventDefault();
         if (!composing.current) close();
@@ -372,7 +458,7 @@ function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps)
         } else if (event.target === input.current) {
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
-            if (!filtered.length) return;
+            if (!filtered.length || restoring) return;
             const step = event.key === 'ArrowDown' ? 1 : -1;
             setSelectedId(filtered[(index + step + filtered.length) % filtered.length].id);
           } else if (event.key === 'Enter') {
@@ -389,7 +475,8 @@ function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps)
             ref={input}
             type="text"
             role="combobox"
-            aria-label={historyOnly ? '搜索历史会话' : '搜索命令和历史会话'}
+            aria-label={archiveOnly ? '搜索归档会话' : historyOnly ? '搜索历史会话' : '搜索命令和历史会话'}
+            aria-haspopup={archiveOnly ? 'grid' : 'listbox'}
             aria-autocomplete="list"
             aria-expanded={true}
             aria-controls={listId}
@@ -397,16 +484,23 @@ function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps)
             autoComplete="off"
             spellCheck={false}
             value={query}
-            placeholder={historyOnly ? '搜索会话标题、提问和回复' : '搜索命令和历史会话'}
+            placeholder={
+              archiveOnly ? '搜索归档会话' : historyOnly ? '搜索会话标题、提问和回复' : '搜索命令和历史会话'
+            }
             onChange={(event) => {
-              setQuery(event.target.value);
+              revision.current++;
+              archive.search(event.target.value);
+              setError('');
               setSelectedId('');
             }}
             onCompositionStart={() => {
+              revision.current++;
               composing.current = true;
+              archive.setComposing(true);
             }}
             onCompositionEnd={() => {
               composing.current = false;
+              archive.setComposing(false);
             }}
           />
           <button
@@ -422,49 +516,196 @@ function PaletteDialog({ onClose, onOpenHit, model, historyOnly }: PaletteProps)
           ref={list}
           className="palette-results"
           id={listId}
-          role="listbox"
-          aria-label={historyOnly ? '历史会话' : '命令和会话'}
+          role={archiveOnly ? 'grid' : 'listbox'}
+          aria-label={archiveOnly ? '已归档' : historyOnly ? '历史会话' : '命令和会话'}
         >
-          {filtered.map((item, idx) => (
-            <button
-              key={item.id}
-              data-palette-id={item.id}
-              id={`${listId}-${idx}`}
-              type="button"
-              role="option"
-              aria-selected={idx === index}
-              tabIndex={-1}
-              onMouseDown={(event) => event.preventDefault()}
-              onPointerMove={(event) => {
-                if (event.pointerType === 'mouse' && (event.movementX || event.movementY))
-                  setSelectedId(item.id);
-              }}
-              onClick={() => void execute(item)}
-            >
-              <WorkbenchIcon name={item.icon} />
-              <span className="palette-label">
-                <span className="palette-title">{item.title}</span>
-                {item.subtitle && <span className="palette-detail">{item.subtitle}</span>}
-              </span>
-              <span className="palette-group">{item.group}</span>
-              {item.badge && <span className="palette-badge">{item.badge}</span>}
-            </button>
-          ))}
+          {filtered.map((item, idx) => {
+            const archived = item.restore;
+            const option = (
+              <button
+                key={item.id}
+                data-palette-id={item.id}
+                id={`${listId}-${idx}`}
+                type="button"
+                role={archiveOnly ? 'gridcell' : 'option'}
+                className="palette-option"
+                aria-colspan={archiveOnly && !archived ? 2 : undefined}
+                aria-disabled={restoring}
+                aria-selected={idx === index}
+                tabIndex={-1}
+                onMouseDown={(event) => event.preventDefault()}
+                onPointerMove={(event) => {
+                  if (!restoring && event.pointerType === 'mouse' && (event.movementX || event.movementY))
+                    setSelectedId(item.id);
+                }}
+                onClick={() => void execute(item)}
+              >
+                <WorkbenchIcon name={item.icon} />
+                <span className="palette-label">
+                  <span className="palette-title">{item.title}</span>
+                  {item.subtitle && <span className="palette-detail">{item.subtitle}</span>}
+                </span>
+                <span className="palette-group">{item.group}</span>
+                {item.badge && <span className="palette-badge">{item.badge}</span>}
+              </button>
+            );
+            if (!archiveOnly) return option;
+            return (
+              <div className="archive-row" key={item.id} role="row">
+                {option}
+                {archived && (
+                  <div role="gridcell">
+                    <button
+                      type="button"
+                      className="archive-delete"
+                      title="删除归档会话"
+                      aria-label={'删除归档会话 ' + item.title}
+                      tabIndex={idx === index ? 0 : -1}
+                      disabled={restoring}
+                      onClick={() => setConfirmDelete(archived)}
+                    >
+                      <WorkbenchIcon name="trash" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
-        {!filtered.length && (
-          <p className="palette-empty" role="status">
-            {historyOnly ? '没有找到匹配的会话' : '没有找到匹配的命令或会话'}
+        {error && (
+          <p role="alert" className="archive-error">
+            {error}
           </p>
         )}
-        <div className="palette-help" aria-hidden="true">
-          <span>
+        {(restoring || archive.loading) && (
+          <p role="status" className="archive-state">
+            {restoring ? '正在恢复会话…' : term ? '正在搜索归档…' : '正在读取归档…'}
+          </p>
+        )}
+        {!!archive.unreadable && (
+          <p role="status" className="archive-state">
+            有 {archive.unreadable} 条归档暂时无法读取
+          </p>
+        )}
+        {archive.failed && (
+          <p className="archive-error" role="alert">
+            未能读取归档会话
+            <button
+              type="button"
+              className="palette-close"
+              onClick={() => {
+                input.current?.focus();
+                archive.refresh();
+              }}
+            >
+              重试
+            </button>
+          </p>
+        )}
+        {!filtered.length && !restoring && !archive.loading && !archive.failed && !archive.unreadable && (
+          <p className="palette-empty" role="status">
+            {archiveOnly && !term
+              ? '暂无归档会话'
+              : historyOnly
+                ? '没有找到匹配的会话'
+                : '没有找到匹配的命令或会话'}
+          </p>
+        )}
+        <div className="palette-help">
+          <span aria-hidden="true">
             <kbd>↑</kbd>
             <kbd>↓</kbd> 切换
           </span>
-          <span>
-            <kbd>Enter</kbd> 选择
+          <span aria-hidden="true">
+            <kbd>Enter</kbd> {active?.restore ? '恢复并打开' : '选择'}
           </span>
+          {historyOnly && !archiveOnly && onOpenArchive && (
+            <button type="button" className="palette-close" disabled={restoring} onClick={onOpenArchive}>
+              查看归档
+            </button>
+          )}
         </div>
+      </div>
+      {confirmDelete && (
+        <DeleteArchiveDialog
+          hit={confirmDelete}
+          onCancel={() => setConfirmDelete(undefined)}
+          onDelete={async () => {
+            await model.manageSession({ action: 'deleteArchived', id: confirmDelete.session.id });
+            setConfirmDelete(undefined);
+            setSelectedId('');
+            setError('');
+            archive.afterDelete();
+          }}
+        />
+      )}
+    </dialog>
+  );
+}
+
+function DeleteArchiveDialog({
+  hit,
+  onCancel,
+  onDelete
+}: {
+  hit: ArchiveHit;
+  onCancel: () => void;
+  onDelete: () => Promise<void>;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const description = useId();
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    element.showModal();
+    return () => element.close();
+  }, []);
+
+  return (
+    <dialog
+      className="archive-confirm"
+      ref={dialog}
+      aria-label="删除归档会话"
+      aria-describedby={description}
+      onKeyDown={(event) => event.stopPropagation()}
+      onCancel={(event) => {
+        event.stopPropagation();
+        event.preventDefault();
+        if (!busy) onCancel();
+      }}
+    >
+      <h2>删除归档会话？</h2>
+      <p id={description}>
+        「{hit.session.title || '未命名会话'}」的聊天记录将永久删除，无法恢复。
+        <span className="palette-detail">{hit.snippet}</span>
+      </p>
+      {error && (
+        <p className="archive-error" role="alert">
+          {error}
+        </p>
+      )}
+      <div>
+        <button type="button" className="palette-close" onClick={onCancel} disabled={busy}>
+          取消
+        </button>
+        <button
+          type="button"
+          className="palette-close"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await onDelete();
+            } catch (reason) {
+              setBusy(false);
+              setError(reason instanceof Error ? reason.message : '删除失败，请重试。');
+            }
+          }}
+        >
+          永久删除
+        </button>
       </div>
     </dialog>
   );

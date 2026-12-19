@@ -434,6 +434,8 @@ export interface BackgroundTask {
 }
 
 export interface AgentSession {
+  pinned?: boolean;
+  customTitle?: boolean;
   tabHandoffOrigin?: string;
   id: string;
   title: string;

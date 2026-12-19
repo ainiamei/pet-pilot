@@ -1664,6 +1664,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
 
   registerSessionIpc({
     store,
+    canManageSessions: (event) => canAccessDrafts(event),
     onSessionDeleted: () => workbenchDrafts.pruneDeletedSessions(),
     isBusy: () => orchestrator.isBusy(),
     ownsSession: (id) => durableTasks.ownsSession(id),
@@ -2643,6 +2644,7 @@ app.whenReady().then(() => {
     stop: (job) => workerFor(job.mode).stopActiveRun(undefined, job.sessionId)
   });
   store.preserveTaskSessions((id) => durableTasks.ownsSession(id) || workbenchDrafts.preservesSession(id));
+  store.watchArchivedSessions((ids) => workbenchWindow?.webContents.send('pilot:sessions-archived', ids));
   personalEvents = new PersonalEvents(path.join(dataDir, 'event-versions.json'), {
     rules: () => store.getSettings().eventRules ?? [],
     agenda: () => personalAgenda.list({ calendar: true, reminders: false, notes: false, ask: false }),

@@ -1,0 +1,211 @@
+.thread-search .thread-list-label {
+  flex: 1;
+}
+
+.wb-sidebar .thread-list {
+  gap: 2px;
+  min-height: min(110px, 20vh);
+  overscroll-behavior: contain;
+  scroll-padding-block: 4px;
+}
+
+.thread-list .thread-item {
+  flex: none;
+  gap: 2px;
+  color: var(--secondary);
+}
+
+.thread-list .thread-title {
+  font: inherit;
+  font-size: 13px;
+  border-radius: 7px;
+}
+
+.thread-item.is-pinned + .thread-item:not(.is-pinned) {
+  margin-top: 6px;
+}
+
+.thread-title .wb-icon {
+  margin-inline-end: 6px;
+  width: 14px;
+  height: 14px;
+  color: var(--accent-text);
+}
+
+.thread-more {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  background: transparent;
+  color: var(--muted);
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.thread-more .wb-icon {
+  stroke-width: 3;
+}
+
+@media (hover: hover) {
+  .thread-item:not(:hover, :focus-within, .active, :has(:popover-open)) .thread-more {
+    opacity: 0;
+  }
+}
+
+.wb-shell .thread-list button:focus-visible {
+  outline-offset: -2px;
+}
+
+.thread-more:hover,
+.thread-more:has(+ :popover-open),
+.thread-menu button:is(:hover, :focus-visible) {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.thread-menu,
+.thread-dialog,
+.thread-list[popover] {
+  background: var(--canvas);
+  color: var(--text);
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 38px var(--overlay-shadow);
+  margin: 0;
+}
+
+/* Flip at the bottom edge so a menu stays aligned after scrolling the sidebar. */
+.thread-more:has(+ :popover-open) {
+  anchor-name: --thread-trigger;
+}
+
+.thread-menu {
+  position: fixed;
+  position-anchor: --thread-trigger;
+  inset: 8px auto auto 8px;
+  left: clamp(8px, calc(anchor(right) + 4px), calc(100vw - 168px));
+  top: anchor(top);
+  position-try-fallbacks: flip-block;
+  width: min(160px, 100vw - 16px);
+  max-height: calc(100dvh - 16px);
+}
+
+.thread-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  width: 100%;
+  min-height: 34px;
+  padding-inline: 10px;
+  border: none;
+  border-radius: 7px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.thread-menu [role='menuitem'][data-thread-action='delete'],
+.thread-dialog [role='alert'] {
+  color: var(--danger-text);
+}
+
+.thread-menu button[aria-disabled='true'] {
+  color: var(--muted);
+}
+
+.thread-menu small {
+  margin-inline-start: auto;
+}
+
+.thread-dialog {
+  margin: auto;
+  width: min(380px, 100vw - 24px);
+  padding: 20px;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.thread-dialog::backdrop {
+  background: rgb(10 18 36 / 38%);
+}
+
+.thread-dialog h2 {
+  font-size: 16px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+
+.thread-dialog input {
+  font: inherit;
+  color: inherit;
+  background: var(--input);
+  padding: 8px 10px;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+
+.thread-dialog input:focus {
+  outline: 2px solid var(--accent);
+}
+
+.thread-dialog p {
+  margin-top: 8px;
+  color: var(--secondary);
+  line-height: 1.7;
+}
+
+.thread-dialog form > div {
+  display: flex;
+  gap: 8px;
+  margin-top: 18px;
+  justify-content: flex-end;
+}
+
+.thread-dialog .btn {
+  min-height: 32px;
+}
+
+.thread-dialog .btn-primary {
+  color: var(--primary-ink);
+}
+
+.thread-dialog .btn-danger {
+  color: white;
+  background: #bc2543;
+}
+
+@media (max-width: 600px) {
+  .wb-sidebar .thread-search {
+    flex-direction: column;
+    flex-shrink: 0;
+    gap: 3px;
+  }
+
+  .wb-sidebar .thread-list[popover]:not(:popover-open) {
+    display: none;
+  }
+
+  .thread-list-trigger {
+    margin-bottom: auto;
+  }
+
+  .wb-sidebar .thread-list:popover-open {
+    display: flex;
+    inset: auto auto 12px var(--rail-width);
+    width: min(260px, 100vw - var(--rail-width) - 10px);
+    max-height: calc(100dvh - 24px);
+    min-height: 0;
+  }
+
+  .thread-list:popover-open > .thread-item,
+  .thread-list:popover-open > .thread-empty {
+    display: flex;
+  }
+}

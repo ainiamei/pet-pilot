@@ -826,7 +826,7 @@ export class AgentOrchestrator {
       if (params.sessionId || restricted) throw new Error('原任务会话及其工作目录已不存在。');
       const shortTitle = params.prompt.trim().slice(0, 24) || '新助手会话';
       session = this.store.createSession(shortTitle, settings.workspaceDir);
-    } else if (session.messages.length === 0) {
+    } else if (session.messages.length === 0 && !session.customTitle) {
       session.title = params.prompt.trim().slice(0, 24) || session.title;
     }
     if (!session.currentCwd) session.currentCwd = session.workspaceDir;

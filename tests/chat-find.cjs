@@ -80,7 +80,9 @@ module.exports = async function checkChatFind(win, root, scratch) {
     workbenchTheme: 'light'
   };
   const writes = [];
+  const archive = require('./chat-archive.cjs')(scratch);
   const handlers = {
+    ...archive.handlers,
     'pilot:license-status': () => ({ activated: true }),
     'pilot:get-init-state': () => ({
       sessions: [{ id: 'A', title: '当前会话', messages: [] }, history],
@@ -224,6 +226,7 @@ module.exports = async function checkChatFind(win, root, scratch) {
     assert.deepEqual(writes, [{ ai: { modelMode: 'bundled' } }, { ai: { localFastMode: true } }]);
     await key('Escape', 'Escape', 27);
     await until('!' + menu);
+    await archive.check({ js, until, key, enter, type, highlight, shortcut });
     console.log('PASS Narrow chat header retains keyboard model controls without overwriting other settings');
     console.log(
       'PASS Chat search jumps to a virtualized reply, navigates code, corrections and summaries, and keeps drafts through streaming'

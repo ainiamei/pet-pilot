@@ -1,6 +1,10 @@
 import type { ReactElement } from 'react';
 
 const icons = {
+  archive: 'M3 4h18v4H3zM5 8v12h14V8M10 12h4',
+  pin: 'M14 3l7 7-2 1-1 5-2 2L6 8l2-2 5-1zM11 13l-7 7',
+  unpin: 'M3 3l18 18M10 6l3-1 1-2 7 7-2 1-1 4M6 8l10 10M11 13l-7 7',
+  trash: 'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
   search: 'M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0ZM15.2 15.2 21 21',
   adjust: 'M4 7h4m4 0h8M4 17h8m4 0h4M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0m4 10a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
   tasks: 'M4 5h16v11H9l-5 4V5ZM8 9h8M8 13h5',

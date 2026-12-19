@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import ConversationTab from './components/ConversationTab';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { ThreadList } from './components/ThreadList';
 import type { TranscriptJump } from './components/ChatFind';
 import { ActivationGateModal } from './components/ActivationGateModal';
 import { useWorkbenchState, navigation } from './useWorkbenchState';
@@ -19,7 +20,7 @@ const SessionInspector = React.lazy(() => import('./components/SessionInspector'
 
 export const WorkbenchApp: React.FC = () => {
   const model = useWorkbenchState();
-  const [palette, setPalette] = useState<'commands' | 'history'>();
+  const [palette, setPalette] = useState<'commands' | 'history' | 'archive'>();
   const [jump, setJump] = useState<TranscriptJump>();
 
   useEffect(() => {
@@ -36,9 +37,9 @@ export const WorkbenchApp: React.FC = () => {
   }, [palette]);
 
   const {
-    activeNav, currentSessionId, desktopAvailable, displays, flashBanner, handleNewSession, isBusy, isUserVoicing,
-    micLevel, parallelBoard, parallelGoalSeed, realtimeState, realtimeVadRef, saveBanner, sessions,
-    setActiveNav, setCurrentSessionId, setParallelBoard, setParallelGoalSeed, setSessions,
+    activeNav, desktopAvailable, displays, flashBanner, handleNewSession, isBusy, isUserVoicing,
+    micLevel, parallelBoard, parallelGoalSeed, realtimeState, realtimeVadRef, saveBanner,
+    setActiveNav, setCurrentSessionId, setParallelBoard, setParallelGoalSeed,
     permissions, setSettings, settings, showInspector, sidebarOpen, toggleRealtimeCompanion, toolbarNavigation,
     totalPluginTools, vadCallbacksRef, workspaceName, workspacePath,
   } = model;
@@ -99,29 +100,12 @@ export const WorkbenchApp: React.FC = () => {
             onClick={() => setPalette('history')}>
             <WorkbenchIcon name="search" />
           </button>
+          <button type="button" className="icon-button" aria-label="归档会话" title="查看归档会话"
+            onClick={() => setPalette('archive')}>
+            <WorkbenchIcon name="archive" />
+          </button>
         </div>
-        <div className="thread-list" aria-labelledby="thread-list-label">
-          {sessions.length === 0 && <span className="thread-empty">暂无会话</span>}
-          {sessions.map((sess) => (
-            <div key={sess.id} className={`thread-item ${activeNav === 'tasks' && sess.id === currentSessionId ? 'active' : ''}`}>
-              <button type="button" className="thread-title" title={sess.title}
-                aria-current={activeNav === 'tasks' && sess.id === currentSessionId ? 'true' : undefined}
-                onClick={() => { setCurrentSessionId(sess.id); setActiveNav('tasks'); }}>
-                {model.savedSessionDrafts.has(sess.id) && <span className="thread-draft-hint">草稿</span>}
-                {sess.title}
-              </button>
-              <button type="button" className="thread-del" aria-label={`删除会话 ${sess.title}`}
-                onClick={async () => {
-                  if (!await window.pilotAPI.deleteSession(sess.id)) return;
-                  model.removeDraft(sess.id);
-                  setSessions((prev) => prev.filter((item) => item.id !== sess.id));
-                  if (currentSessionId === sess.id) handleNewSession();
-                }}>
-                <WorkbenchIcon name="close" />
-              </button>
-            </div>
-          ))}
-        </div>
+        <ThreadList model={model} onOpenArchive={() => setPalette('archive')} />
         <div className="sidebar-footer">
           <button type="button" className="nav-tab workspace-button" aria-label="切换工作目录" disabled={!desktopAvailable}
             title={`切换工作目录 · ${workspacePath}`} onClick={async () => {
@@ -232,7 +216,8 @@ export const WorkbenchApp: React.FC = () => {
       {/* Right Multi-Dimensional Inspector (with Time-Machine File Revert!) */}
       {activeNav === 'tasks' && showInspector && <React.Suspense fallback={<div className="page-scroll" role="status">正在载入…</div>}><SessionInspector model={model} /></React.Suspense>}
 
-      <CommandPaletteModal key={palette} open={Boolean(palette)} historyOnly={palette === 'history'}
+      <CommandPaletteModal key={palette} open={Boolean(palette)} historyOnly={palette !== 'commands'}
+        archiveOnly={palette === 'archive'} onOpenArchive={() => setPalette('archive')}
         onClose={() => setPalette(undefined)} model={model}
         onOpenHit={({ session, target }) => {
           setCurrentSessionId(session.id);

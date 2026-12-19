@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { createPromptSender } from './promptSubmission';
+import { isArchivePage, isSessionId, isSessionChangeResult, type SessionChange } from '../shared/sessionHistory';
 import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQuickAction, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
 
 import type { QueueChange, QueueResult, TaskStopTarget } from '../shared/turnQueue';
@@ -244,6 +245,24 @@ const pilotAPI = {
   revealArtifact: (params: { sessionId: string; file: string }) => ipcRenderer.invoke('pilot:reveal-artifact', params),
   createSession: (title?: string) => ipcRenderer.invoke('pilot:create-session', title),
   deleteSession: (id: string) => ipcRenderer.invoke('pilot:delete-session', id),
+  selectSession: (id: string) => ipcRenderer.invoke('pilot:select-session', id),
+  archivedSessions: async (cursor?: string) => {
+    const page: unknown = await ipcRenderer.invoke('pilot:archived-sessions', cursor);
+    if (!isArchivePage(page)) throw new Error('无法读取归档，请稍后重试。');
+    return page;
+  },
+  manageSession: async (change: SessionChange) => {
+    const result: unknown = await ipcRenderer.invoke('pilot:manage-session', change);
+    if (!isSessionChangeResult(result, change)) throw new Error('会话更新未能确认，请检查列表。');
+    return result;
+  },
+  onSessionsArchived: (callback: (ids: string[]) => void) => {
+    const receive = (_event: Electron.IpcRendererEvent, ids: unknown) => {
+      if (Array.isArray(ids) && ids.every(isSessionId)) callback(ids);
+    };
+    ipcRenderer.on('pilot:sessions-archived', receive);
+    return () => ipcRenderer.removeListener('pilot:sessions-archived', receive);
+  },
   compactSession: (id: string) => ipcRenderer.invoke('pilot:compact-session', id),
   sendAgentPrompt: createPromptSender((channel, params) => ipcRenderer.invoke(channel, params)),
   loadWorkbenchDrafts: () => ipcRenderer.invoke('pilot:load-workbench-drafts'),

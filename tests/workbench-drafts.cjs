@@ -420,8 +420,12 @@ test('new sessions and forks retain both pending drafts and unconfirmed submissi
   assert.ok(cold.store.getSession(pending));
   assert.deepEqual(restart().drafts.load(), { ...saved, archive });
 
-  const { handlers } = register(cold.drafts, cold.store);
-  assert.equal(handlers.get('pilot:delete-session')({}, writing), true);
+  const { handlers, sender } = register(cold.drafts, cold.store);
+  assert.equal(handlers.get('pilot:delete-session')({}, writing), false);
+  assert.equal(
+    handlers.get('pilot:delete-session')({ sender, senderFrame: sender.mainFrame }, writing),
+    true
+  );
   assert.equal(cold.drafts.preservesSession(writing), false);
   assert.ok(cold.drafts.preservesSession(pending));
   assert.deepEqual(await cold.drafts.save(empty, true), saved);
@@ -482,4 +486,260 @@ test('without an existing archive, cold and in-memory history still trim ordinar
   store.createSession();
   assert.equal(store.getSession(oldest), undefined);
   assert.equal(store.getSessions().length, 40);
+});
+
+function historyApi({ store, drafts }) {
+  const { handlers, sender } = register(drafts, store);
+  const frame = { sender, senderFrame: sender.mainFrame };
+  const invoke = (name, value, event = frame) => handlers.get('pilot:' + name)(event, value);
+  return {
+    frame,
+    select: (id) => invoke('select-session', id),
+    manage: (value, event) => invoke('manage-session', value, event),
+    page: (cursor, event) => invoke('archived-sessions', cursor, event)
+  };
+}
+
+test('the 41st chat preserves the exact first conversation and searchable text through restore and restart', async () => {
+  const { restart, file } = sessionHistory();
+  const first = restart();
+  const api = historyApi(first);
+  const session = first.store.createSession('第一条');
+  const id = session.id;
+  session.goal = '旧项目的目标';
+  session.rollingSummary = '最早的约束条件';
+  session.checkpoint = {
+    assistantMessageId: 'a1',
+    userMessageId: 'u1',
+    checks: [],
+    recentActions: [],
+    actionAttempted: false
+  };
+  session.messages.push(
+    { id: 'u1', role: 'user', content: '帮我检查表格', createdAt: 1, attachments: ['temp.xlsx'] },
+    {
+      id: 'a1',
+      role: 'assistant',
+      content: '请核对 **应收账款**',
+      createdAt: 2,
+      steeringNotes: [{ id: 'n1', text: '用中文', createdAt: 1 }],
+      artifacts: ['final.xlsx'],
+      toolCalls: [{ id: 'c', name: 'read', result: 'private tool output' }]
+    }
+  );
+  session.terminalLogs = [{ text: 'private output' }];
+  session.fileDiffs = [{ id: 'f', snapshotId: 'old' }];
+  first.store.upsertSession(session, true);
+  const evictions = [];
+  first.store.watchArchivedSessions((ids) => evictions.push(...ids));
+  for (let i = 2; i <= 40; i++) first.store.createSession('第 ' + i + ' 条');
+  assert.deepEqual(evictions, []);
+  first.store.createSession('第 41 条');
+  assert.deepEqual(evictions, [id]);
+  assert.equal(first.store.getSessions().length, 40);
+  assert.equal(first.store.getSession(id), undefined);
+  assert.equal(JSON.stringify(await api.page()).includes('private'), false);
+  const cold = restart();
+  const history = historyApi(cold);
+  const {
+    sessions: [found],
+    next
+  } = await history.page();
+  assert.equal(next, undefined);
+  assert.equal(found.id, id);
+  assert.equal(found.goal, session.goal);
+  assert.equal(found.rollingSummary, session.rollingSummary);
+  assert.deepEqual(found.messages[1].steeringNotes, session.messages[1].steeringNotes);
+  assert.equal(found.messages[1].content, session.messages[1].content);
+  assert.equal(found.messages[0].attachments, undefined);
+  assert.equal(found.messages[1].artifacts, undefined);
+  assert.equal(found.checkpoint, undefined);
+  assert.deepEqual(found.fileDiffs, []);
+  const result = history.manage({ action: 'restore', id });
+  assert.equal(result.ok, true);
+  assert.equal(cold.store.getSessions().length, 40);
+  assert.equal(history.manage({ action: 'restore', id }).ok, false);
+  assert.equal(history.manage({ action: 'deleteArchived', id }).ok, false);
+  const after = restart();
+  assert.deepEqual({ ...after.store.getSession(id), updatedAt: session.updatedAt }, session);
+  assert.ok(!(await after.store.archivedSessions()).sessions.some((s) => s.id === id));
+  assert.equal(historyApi(after).manage({ action: 'delete', id }).ok, true);
+  fs.writeFileSync(path.join(path.dirname(file), 'sessions.json'), 'partial');
+  const recovered = restart();
+  assert.equal(recovered.store.getSessions().length, 39);
+  assert.equal(recovered.store.getSession(id), undefined);
+  assert.ok(!(await recovered.store.archivedSessions()).sessions.some((s) => s.id === id));
+});
+
+test('pinning, current selection, task ownership and new drafts protect old conversations even during forks', async () => {
+  const { restart, jobs } = sessionHistory();
+  const initial = restart();
+  const { store, drafts } = initial;
+  const api = historyApi(initial);
+  const pinned = store.createSession('置顶');
+  const current = store.createSession('正在阅读');
+  const running = store.createSession('执行中');
+  const draft = store.createSession('写作中');
+  jobs.add(running.id);
+  assert.equal(api.manage({ action: 'pin', id: pinned.id, pinned: true }).ok, true);
+  assert.equal(api.manage({ action: 'rename', id: pinned.id, title: '  手动标题  ' }).ok, true);
+  assert.equal(pinned.title, '手动标题');
+  assert.equal(pinned.customTitle, true);
+  api.select(current.id);
+  await drafts.save(one('输入待发', draft.id), true);
+  for (let i = 0; i < 43; i++) assert.ok(store.forkSession(pinned.id, { saveGitCheckpoint: false }));
+  assert.equal(store.getSessions().length, 44);
+  assert.equal(store.getSessions().filter((s) => s.pinned).length, 1);
+  for (const id of [running.id, draft.id]) assert.equal(api.manage({ action: 'archive', id }).ok, false);
+  for (const id of [running.id, draft.id, current.id, pinned.id]) assert.ok(store.getSession(id));
+  api.select('');
+  store.createSession();
+  assert.equal(store.getSession(current.id), undefined);
+  const cold = restart();
+  cold.drafts.load();
+  assert.equal(cold.store.getSession(pinned.id).pinned, true);
+  assert.equal(cold.store.getSession(pinned.id).title, '手动标题');
+  assert.equal(historyApi(cold).manage({ action: 'pin', id: pinned.id, pinned: false }).ok, true);
+  cold.store.createSession();
+  assert.ok((await cold.store.archivedSessions()).sessions.some((s) => s.id === pinned.id));
+});
+
+test('a failed archive or live snapshot never discards a chat, even on restart', async () => {
+  const { restart, file } = sessionHistory();
+  const dir = path.dirname(file);
+  const archiveDir = path.join(dir, 'session-archive');
+  const first = restart();
+  const id = first.store.createSession('先保留原会话').id;
+  fs.writeFileSync(archiveDir, 'unavailable');
+  for (let i = 0; i < 40; i++) first.store.createSession();
+  assert.equal(first.store.getSessions().length, 41);
+  assert.equal(historyApi(first).manage({ action: 'archive', id }).ok, false);
+  const cold = restart();
+  assert.ok(cold.store.getSession(id));
+  fs.unlinkSync(archiveDir);
+  const blocker = path.join(dir, 'sessions.json.tmp.' + process.pid);
+  fs.mkdirSync(blocker);
+  const api = historyApi(cold);
+  assert.equal(api.manage({ action: 'archive', id }).ok, false);
+  assert.equal(api.manage({ action: 'rename', id, title: '未写入' }).ok, false);
+  assert.equal(cold.store.getSession(id).title, '先保留原会话');
+  const after = restart();
+  const retry = historyApi(after);
+  assert.ok(after.store.getSession(id));
+  assert.deepEqual((await retry.page()).sessions, [], 'overlapping copies have exactly one owner');
+  fs.rmdirSync(blocker);
+  assert.equal(retry.manage({ action: 'archive', id }).ok, true);
+  fs.mkdirSync(blocker);
+  assert.equal(retry.manage({ action: 'restore', id }).ok, false);
+  assert.equal(after.store.getSession(id), undefined);
+  fs.rmdirSync(blocker);
+  const final = restart();
+  assert.equal((await historyApi(final).page()).sessions[0].id, id);
+  assert.equal(historyApi(final).manage({ action: 'restore', id }).ok, true);
+  assert.equal(final.store.getSession(id).title, '先保留原会话');
+});
+
+test('archive pages survive deletion of the cursor and report individual corrupt records', async () => {
+  const { restart, file } = sessionHistory();
+  const first = restart();
+  const api = historyApi(first);
+  const ids = [];
+  for (let i = 0; i < 46; i++) {
+    const id = first.store.createSession('同名会话').id;
+    assert.equal(api.manage({ action: 'archive', id }).ok, true);
+    ids.unshift(id);
+  }
+  const reader = historyApi(restart());
+  const start = await reader.page();
+  assert.deepEqual(
+    start.sessions.map((item) => item.id),
+    ids.slice(0, 20)
+  );
+  assert.ok(start.next);
+  const last = start.sessions.at(-1).id;
+  assert.equal(reader.manage({ action: 'deleteArchived', id: last }).ok, true);
+  const next = await reader.page(start.next);
+  assert.deepEqual(
+    next.sessions.map((item) => item.id),
+    ids.slice(20, 40)
+  );
+  const dir = path.join(path.dirname(file), 'session-archive');
+  const pathFor = (id) =>
+    path.join(
+      dir,
+      fs.readdirSync(dir).find((name) => name.endsWith('-' + Buffer.from(id).toString('hex') + '.json'))
+    );
+  const corrupted = pathFor(ids[41]);
+  const mismatched = pathFor(ids[42]);
+  fs.writeFileSync(corrupted, '{oops');
+  fs.copyFileSync(pathFor(ids[40]), mismatched);
+  const end = await reader.page(next.next);
+  assert.equal(end.next, undefined);
+  assert.equal(end.unreadable, 2);
+  assert.deepEqual(
+    end.sessions.map((item) => item.id),
+    [ids[40], ...ids.slice(43)]
+  );
+  for (const id of ids.slice(41, 43)) assert.equal(reader.manage({ action: 'restore', id }).ok, false);
+  assert.ok(fs.existsSync(corrupted));
+  assert.ok(fs.existsSync(mismatched));
+  assert.equal(
+    (await historyApi(restart()).page()).sessions.some((item) => item.id === last),
+    false
+  );
+});
+
+test('only the local workbench may page, change or restore history and unsafe inputs leave the record intact', async () => {
+  const { restart } = sessionHistory();
+  const live = restart();
+  const id = live.store.createSession('私人会话').id;
+  const api = historyApi(live);
+  const { sender, senderFrame } = api.frame;
+  const other = { mainFrame: { ...senderFrame } };
+  for (const fake of [
+    { sender: other, senderFrame: other.mainFrame },
+    { sender, senderFrame: { ...senderFrame } }
+  ]) {
+    assert.equal(api.manage({ action: 'delete', id }, fake).ok, false);
+    await assert.rejects(api.page(undefined, fake));
+  }
+  for (const bad of [
+    undefined,
+    [],
+    { action: 'pin', id, pinned: 1 },
+    { action: 'restore', id: '../sessions.json' },
+    { action: 'rename', id, title: '  ' },
+    { action: 'rename', id, title: 'a\nb' },
+    { action: 'rename', id, title: 'x'.repeat(81) },
+    { action: 'archive', id: '__proto__' },
+    { action: 'unknown', id }
+  ])
+    assert.equal(api.manage(bad).ok, false);
+  for (const cursor of ['../../sessions.json', {}, true, 'x'.repeat(500)])
+    await assert.rejects(api.page(cursor));
+  assert.equal(live.store.getSession(id).title, '私人会话');
+  assert.equal(api.manage({ action: 'archive', id }).ok, true);
+  const page = api.page();
+  senderFrame.url = 'https://example.invalid/workbench/index.html';
+  await assert.rejects(page);
+  await assert.rejects(api.page());
+  assert.equal(api.manage({ action: 'restore', id }).ok, false);
+  assert.equal(api.manage({ action: 'deleteArchived', id }).ok, false);
+  assert.equal((await historyApi(restart()).page()).sessions[0].id, id);
+});
+
+test('an old writer cannot bring back deleted chats or overwrite a restored conversation with the same id', () => {
+  const live = sessionHistory().restart();
+  const api = historyApi(live);
+  const old = live.store.createSession('聊天 A');
+  const id = old.id;
+  assert.ok(api.manage({ action: 'archive', id }).ok);
+  assert.throws(() => live.store.upsertSession(old, true), /会话已变更/);
+  const restored = api.manage({ action: 'restore', id }).session;
+  assert.ok(api.manage({ action: 'rename', id, title: '现在的标题' }).ok);
+  assert.throws(() => live.store.upsertSession(old, true), /会话已变更/);
+  assert.equal(live.store.getSession(id).title, '现在的标题');
+  assert.ok(api.manage({ action: 'delete', id }).ok);
+  assert.throws(() => live.store.upsertSession(restored, true), /会话已变更/);
+  assert.equal(live.store.getSession(id), undefined);
 });

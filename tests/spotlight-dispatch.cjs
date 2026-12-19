@@ -467,6 +467,7 @@ async function check() {
   );
   ipcMain.removeHandler('pilot:prompt-receipt');
   const memoryDrafts = () => ({ ok: true, persistent: false });
+  ipcMain.handle('pilot:select-session', (_event, id) => assert.equal(typeof id, 'string'));
   ipcMain.handle('pilot:load-workbench-drafts', memoryDrafts);
   ipcMain.handle('pilot:save-workbench-drafts', memoryDrafts);
   await require('./chat-copy.cjs')(win, root, scratch, copied);
@@ -475,6 +476,7 @@ async function check() {
   ipcMain.removeHandler('pilot:load-workbench-drafts');
   ipcMain.removeHandler('pilot:save-workbench-drafts');
   await require('./chat-draft-recovery.cjs')(win, scratch);
+  ipcMain.removeHandler('pilot:select-session');
   win.destroy();
 }
 

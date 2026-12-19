@@ -30,6 +30,7 @@ import { type ResearchSelection } from './components/ResearchOptionsPanel';
 import { type PreviewArtifact } from './components/RichMarkdownView';
 import { hasDraft, isBlankDraftId, type PendingSubmission } from '../../shared/workbenchDrafts';
 import type { TaskStopTarget } from '../../shared/turnQueue';
+import { isSessionChangeResult, type SessionChange } from '../../shared/sessionHistory';
 import { consumeSubmission, emptyDraft, matchesSubmission, useDraftArchive, type ComposerDraft } from './useDraftArchive';
 
 
@@ -299,6 +300,36 @@ export function useWorkbenchState() {
     nextBlank.current = Math.max(nextBlank.current + 1, Date.now());
     openBlankDraft('draft-' + nextBlank.current);
   }, [openBlankDraft]);
+  useEffect(() => {
+    void window.pilotAPI?.selectSession?.(currentSessionId);
+  }, [currentSessionId]);
+
+  const manageSession = async (change: SessionChange) => {
+    const { action, id } = change;
+    const revision = selectionRevision.current;
+    if ((action === 'delete' || action === 'archive') &&
+        (submitting.current.has(id) || steeringRequests.current.has(id) || drafts[id]?.pastingImages ||
+          drafts[id]?.unconfirmed || checkingDraft || (isRecordingVoice && voiceSession.current === id))) {
+      throw new Error('正在处理输入或核对提交，请稍后重试。');
+    }
+    const result: unknown = await window.pilotAPI.manageSession(change);
+    if (!isSessionChangeResult(result, change)) throw new Error('未能确认会话状态，请检查列表。');
+    if (!result.ok) throw new Error(result.error);
+    const { session } = result;
+    if (session) {
+      setSessions((previous) => {
+        // An in-flight turn can publish a newer response before this IPC returns.
+        const current = previous.find((item) => item.id === id);
+        if (!current) return [session, ...previous];
+        if (current.updatedAt > session.updatedAt) return previous;
+        return previous.map((item) => item.id === id ? session : item);
+      });
+    } else if (action === 'delete' || action === 'archive') {
+      if (action === 'delete') removeDraft(id);
+      setSessions((previous) => previous.filter((item) => item.id !== id));
+      if (currentSessionId === id && selectionRevision.current === revision) handleNewSession();
+    }
+  };
   const savedDrafts = Object.entries(drafts).flatMap(([id, value]) => {
     if (id === draftId || !isBlankDraftId(id)) return [];
     const files = value.attachments.length + value.images.length;
@@ -552,6 +583,10 @@ export function useWorkbenchState() {
       setPresence(p);
     });
 
+    const unsubArchived = window.pilotAPI?.onSessionsArchived?.((ids: string[]) => {
+      const moved = new Set(ids);
+      setSessions((previous) => previous.filter(({ id }) => !moved.has(id)));
+    });
     const unsubSession = window.pilotAPI?.onSessionUpdate((updated: AgentSession) => {
       setSessions((prev) => {
         const idx = prev.findIndex((s) => s.id === updated.id);
@@ -629,6 +664,7 @@ export function useWorkbenchState() {
       void realtimeVadRef.current?.stop();
       unsubPresence?.();
       unsubSession?.();
+      unsubArchived?.();
       unsubTasks?.();
       unsubSettings?.();
       unsubPetProgress?.();
@@ -1122,7 +1158,7 @@ export function useWorkbenchState() {
       requestAnimationFrame(() => composerInput.current?.focus({ preventScroll: true }));
     } : undefined,
     openBlankDraft, savedDrafts, retryingPrompt, checkingDraft, draftStorage, resetUnreadable,
-    removeDraft, hasCurrentDraft: hasDraft(draft),
+    manageSession, removeDraft, hasCurrentDraft: hasDraft(draft),
     savedSessionDrafts: new Set(Object.keys(drafts).filter(id => !isBlankDraftId(id) && hasDraft(drafts[id]))),
     clearCurrentDraft: () => { removeDraft(draftId); setResearchPlan(undefined); composerInput.current?.focus(); },
     missingSkill: Boolean(draft.skillId && !selectedSkill),

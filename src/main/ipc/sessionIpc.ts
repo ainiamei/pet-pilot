@@ -1,19 +1,28 @@
 import { ipcMain, shell } from 'electron';
 import * as fs from 'node:fs';
 import type { AgentSession } from '../../shared/types';
+import { isSessionId, parseSessionChange, type SessionChangeResult } from '../../shared/sessionHistory';
+import type { AppStore } from '../store/appStore';
 
-export interface SessionIpcStoreLike {
+export interface SessionIpcStoreLike extends Pick<
+  AppStore,
+  'manageSession' | 'archivedSessions' | 'selectSession'
+> {
   createSession: (title?: string) => AgentSession;
   deleteSession: (id: string) => void;
   getSession: (id: string) => AgentSession | undefined;
   upsertSession: (session: AgentSession) => void;
-  revertFileSnapshot: (sessionId: string, diffId: string) => { ok: boolean; session?: AgentSession; error?: string };
+  revertFileSnapshot: (
+    sessionId: string,
+    diffId: string
+  ) => { ok: boolean; session?: AgentSession; error?: string };
 }
 
 export interface SessionIpcDeps {
   store: SessionIpcStoreLike;
   isBusy: () => boolean;
   ownsSession: (id: string) => boolean;
+  canManageSessions?: (event: Electron.IpcMainInvokeEvent) => boolean;
   onSessionDeleted?: () => void;
   broadcastToAll: (channel: string, payload: unknown) => void;
   readGeneratedImage: (file: string) => Promise<string | null> | string | null;
@@ -24,6 +33,9 @@ export interface SessionIpcDeps {
 export const SESSION_IPC_CHANNELS = [
   'pilot:create-session',
   'pilot:delete-session',
+  'pilot:manage-session',
+  'pilot:archived-sessions',
+  'pilot:select-session',
   'pilot:set-session-goal',
   'pilot:reveal-artifact',
   'pilot:preview-generated-image',
@@ -41,35 +53,101 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
     return deps.store.createSession(title);
   });
 
-  ipc.handle('pilot:delete-session', (_e: unknown, id: string) => {
-    if (deps.isBusy() || deps.ownsSession(id)) return false;
+  ipc.handle('pilot:delete-session', (event, id: string) => {
+    if (
+      (deps.canManageSessions && !deps.canManageSessions(event)) ||
+      !isSessionId(id) ||
+      deps.isBusy() ||
+      deps.ownsSession(id)
+    )
+      return false;
     deps.store.deleteSession(id);
     deps.onSessionDeleted?.();
     return true;
   });
 
-  ipc.handle('pilot:set-session-goal', (_e: unknown, { sessionId, goal }: { sessionId?: string; goal: string }) => {
-    const text = String(goal ?? '').trim().slice(0, 1600);
-    const session = (sessionId && deps.store.getSession(sessionId)) || deps.store.createSession('目标会话');
-    session.goal = text || undefined;
-    deps.store.upsertSession(session);
-    deps.broadcastToAll('pilot:session-updated', session);
-    return session;
+  ipc.handle('pilot:select-session', (event, id: unknown) => {
+    if (deps.canManageSessions?.(event) && (id === '' || isSessionId(id))) deps.store.selectSession(id);
   });
 
-  ipc.handle('pilot:reveal-artifact', async (_e: unknown, { sessionId, file }: { sessionId: string; file: string }) => {
-    const session = deps.store.getSession(sessionId);
-    if (!session?.messages.some((message) => message.artifacts?.includes(file))) return false;
-    if (!(await fs.promises.stat(file).then((entry) => entry.isFile()).catch(() => false))) return false;
-    reveal(file);
-    return true;
+  ipc.handle('pilot:archived-sessions', async (event, cursor: unknown) => {
+    if (!deps.canManageSessions?.(event)) throw new Error('请在工作台查看归档。');
+    const page = await deps.store.archivedSessions(cursor);
+    if (!deps.canManageSessions(event)) throw new Error('工作台页面已更改。');
+    return page;
   });
 
-  ipc.handle('pilot:preview-generated-image', async (_e: unknown, { sessionId, file }: { sessionId: string; file: string }) => {
-    const session = deps.store.getSession(sessionId);
-    if (!session?.messages.some((message) => message.artifacts?.includes(file))) return null;
-    return deps.readGeneratedImage(file);
+  ipc.handle('pilot:manage-session', (event, input: unknown): SessionChangeResult => {
+    if (!deps.canManageSessions?.(event)) return { ok: false, error: '请在工作台管理会话。' };
+    const change = parseSessionChange(input);
+    if (!change) return { ok: false, error: '会话操作无效，请检查会话名称。' };
+    const { action, id } = change;
+    if ((action === 'delete' || action === 'archive') && (deps.isBusy() || deps.ownsSession(id))) {
+      return { ok: false, error: '请等待任务结束后再操作，会话已保留。' };
+    }
+    let session: AgentSession | undefined;
+    try {
+      session = deps.store.manageSession(change);
+    } catch (error) {
+      return {
+        ok: false,
+        error:
+          error instanceof Error && !('code' in error) && !(error instanceof SyntaxError)
+            ? error.message
+            : '无法更新本地会话，请检查可用空间和文件权限。'
+      };
+    }
+    if (action === 'delete') deps.onSessionDeleted?.();
+    if (session) {
+      try {
+        deps.broadcastToAll('pilot:session-updated', session);
+      } catch {
+        /* The durable update succeeded. Return it directly to the caller. */
+      }
+    }
+    return { ok: true, session };
   });
+
+  ipc.handle(
+    'pilot:set-session-goal',
+    (_e: unknown, { sessionId, goal }: { sessionId?: string; goal: string }) => {
+      const text = String(goal ?? '')
+        .trim()
+        .slice(0, 1600);
+      const session = sessionId ? deps.store.getSession(sessionId) : deps.store.createSession('目标会话');
+      if (!session) throw new Error('请先从历史会话恢复原对话。');
+      session.goal = text || undefined;
+      deps.store.upsertSession(session);
+      deps.broadcastToAll('pilot:session-updated', session);
+      return session;
+    }
+  );
+
+  ipc.handle(
+    'pilot:reveal-artifact',
+    async (_e: unknown, { sessionId, file }: { sessionId: string; file: string }) => {
+      const session = deps.store.getSession(sessionId);
+      if (!session?.messages.some((message) => message.artifacts?.includes(file))) return false;
+      if (
+        !(await fs.promises
+          .stat(file)
+          .then((entry) => entry.isFile())
+          .catch(() => false))
+      )
+        return false;
+      reveal(file);
+      return true;
+    }
+  );
+
+  ipc.handle(
+    'pilot:preview-generated-image',
+    async (_e: unknown, { sessionId, file }: { sessionId: string; file: string }) => {
+      const session = deps.store.getSession(sessionId);
+      if (!session?.messages.some((message) => message.artifacts?.includes(file))) return null;
+      return deps.readGeneratedImage(file);
+    }
+  );
 
   ipc.handle('pilot:revert-snapshot', (_e: unknown, data: { sessionId: string; diffId: string }) => {
     const res = deps.store.revertFileSnapshot(data.sessionId, data.diffId);
