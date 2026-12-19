@@ -69,6 +69,9 @@ async function connect(url) {
     async evaluate(expression, timeoutMs) {
       const result = await command('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, timeoutMs);
       if (result.error?.message === 'Execution context was destroyed.') throw new Error('workbench_context_reloaded');
+      if (/\bENOSPC\b/.test(result.result?.exceptionDetails?.exception?.description ?? '')) {
+        throw new Error('acceptance_disk_full');
+      }
       if (result.error || result.result?.exceptionDetails) throw new Error('workbench_api_error');
       return result.result?.result?.value;
     }

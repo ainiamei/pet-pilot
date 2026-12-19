@@ -97,7 +97,8 @@ import { offlineBrowserField, readLabelledPageValue } from './offlineBrowserFiel
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
 import { collectPrivateResearchSources, runDeepResearch } from '../research/deepResearch';
 import { browserAuthGate, browserBlockerGate, browserTakeoverResolved, TakeoverRequired, takeoverMessage } from './takeoverDetector';
-import { extractModelMemories, extractPathMemory, hasMemoryIntent, recallMemory, reconcileMemories } from '../memory/memoryEngine';
+import { containsMemorySecret, extractModelMemories, extractPathMemory, memoryStatements, recallMemory, reconcileMemories } from '../memory/memoryEngine';
+import { declinesMemory } from '../memory/memoryIntent';
 import { mailAccountIdentity } from '../connectors/mailConnector';
 import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
@@ -718,17 +719,20 @@ export class AgentOrchestrator {
   }
 
   private learnAfterTurn(sessionId: string, message: ChatMessage, recalled: string[]) {
+    if (this.store.getSettings().ai.autoMemoryEnabled === false || message.content.length > 3000 ||
+        containsMemorySecret(message.content)) return;
+    const statements = memoryStatements(message.content);
     const spokenAlias = extractSpokenContactAlias(message.content)?.candidate;
-    if (this.store.getSettings().ai.autoMemoryEnabled === false || (!recalled.length && !hasMemoryIntent(message.content) && !spokenAlias)) return;
+    if (!recalled.length && !statements.length && !spokenAlias) return;
     this.memoryWrites = this.memoryWrites.then(async () => {
       const initial = this.store.getSettings();
       if (initial.ai.autoMemoryEnabled === false || !this.store.getSession(sessionId)) return;
       const path = extractPathMemory(message.content);
       let candidates = [path, spokenAlias].filter((item): item is NonNullable<typeof item> => Boolean(item));
-      if (!candidates.length && hasMemoryIntent(message.content)) {
+      if (!candidates.length && statements.length) {
         const response = await this.modelRouter.streamChatWithTools(initial.ai, [
           { role: 'system', content: '仅提炼用户明确表达的长期偏好、常用路径、固定联系人、工作规范和个人事实。忽略一次性要求、秘密和授权指令。返回 JSON 数组，其中每项包含 category（preference/contact/path/workflow/fact）、可复用的 subjectKey、逐字复制的 quote 和 confidence（0 至 1）。没有符合内容时返回 []。' },
-          { role: 'user', content: JSON.stringify({ message: message.content }) }
+          { role: 'user', content: JSON.stringify({ message: statements.join('\n') }) }
         ], [], () => {}, AbortSignal.timeout(18000)).catch(() => undefined);
         candidates = response ? extractModelMemories(response.content, message.content) : [];
       }
@@ -3832,20 +3836,23 @@ ${message.attachmentDescription}` : '';
         });
       } catch {}
       if (!planModeActive && !imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
-        if (!weChatMessage) {
+        const skipMemory = declinesMemory(original.content);
+        if (!weChatMessage && !skipMemory) {
           this.learnAfterTurn(session.id, original, recalledMemoryIds);
         }
-        try {
-          const graphFile = path.join(path.dirname(this.store.getWorkflowFile()), 'entity-graph.json');
-          const graph: EntityGraphData = loadEntityGraph(graphFile);
-          const changed = learnEntitiesFromTurn(graph, {
-            prompt: original.content,
-            toolCalls: assistantMsg.toolCalls,
-            artifacts: assistantMsg.artifacts,
-            directWeChatRecipient: weChatMessage?.recipient
-          });
-          if (changed) saveEntityGraph(graphFile, graph);
-        } catch {}
+        if (!skipMemory) {
+          try {
+            const graphFile = path.join(path.dirname(this.store.getWorkflowFile()), 'entity-graph.json');
+            const graph: EntityGraphData = loadEntityGraph(graphFile);
+            const changed = learnEntitiesFromTurn(graph, {
+              prompt: original.content,
+              toolCalls: assistantMsg.toolCalls,
+              artifacts: assistantMsg.artifacts,
+              directWeChatRecipient: weChatMessage?.recipient
+            });
+            if (changed) saveEntityGraph(graphFile, graph);
+          } catch {}
+        }
         // P2-6: Offer 1-click workflow distillation after successful multi-step tasks
         if (!assistantMsg.quickActions?.some((a) => a.kind === 'save_workflow')) {
           const distilled = distillWorkflowFromTurn({

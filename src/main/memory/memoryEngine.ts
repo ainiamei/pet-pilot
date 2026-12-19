@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { MemoryItem } from '../../shared/types';
+import { durableStatements } from './memoryIntent';
 
 const categories = new Set<MemoryItem['category']>(['preference', 'contact', 'path', 'workflow', 'fact']);
-const personalIntent = /以后|今后|往后|记住|改[为成到]|默认|一直|统一|长期|始终|平时|习惯|常用|from now on|remember|always|by default|going forward|my preference/i;
 const secret = /\b(?:sk|rk|pk)-(?:[a-z0-9_-]{4,})|\bBearer\s+[a-z0-9._~-]+|__KEYCHAIN_ENC__:|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[\s_-]*key|password|passwd|密码|密钥|验证码|银行卡号|身份证号)\s*(?:(?:是|为|改成|改为)\s*|[:=：]\s*)?[^\s。，,;]{2,}|(?<!\d)(?:\d{17}[\dXx]|(?:\d[ -]?){12,18}\d)(?!\d)/i;
 const tokenLimit = 1200;
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
@@ -18,8 +18,13 @@ type Candidate = Pick<MemoryItem, 'category' | 'content' | 'subjectKey' | 'confi
 
 export function containsMemorySecret(text: string): boolean { return secret.test(text.normalize('NFKC')); }
 
+export function memoryStatements(input: string) {
+  if (input.length < 5 || input.length > 3000 || containsMemorySecret(input)) return [];
+  return durableStatements(input);
+}
+
 export function hasMemoryIntent(input: string): boolean {
-  return input.length >= 8 && input.length <= 3000 && personalIntent.test(input) && !containsMemorySecret(input);
+  return memoryStatements(input).length > 0;
 }
 
 function words(text: string) {
@@ -48,11 +53,13 @@ function similarity(a: number[], b: number[]) {
   return a.reduce((sum, value, index) => sum + value * (b[index] ?? 0), 0);
 }
 
-export function extractPathMemory(input: string): Candidate | undefined {
-  if (!hasMemoryIntent(input)) return;
+export function extractPathMemory(userText: string): Candidate | undefined {
+  const statements = memoryStatements(userText);
+  if (statements.length !== 1) return;
+  const [input] = statements;
   const path = input.match(/(?:`([^`]+)`|((?:~\/|\/|[a-z]:[\\/])[^\s，。；,;!?"'）)]+))/i);
   const value = path?.[1] || path?.[2];
-  if (!path || !value || !/^(?:~\/|\/|[a-z]:[\\/])/.test(value)) return;
+  if (!path || !value || !/^(?:~\/|\/|[a-z]:[\\/])/i.test(value)) return;
   const topic = input.slice(0, path.index).replace(/^(?:请|记住|以后|今后|往后|我(?:的)?|默认|请记住|[:：\s])+/, '')
     .replace(/(?:默认|统一|一直|长期|始终|输出|归档|存放|保存|目录|路径|文件夹|改|更改|移|换|设|到|在|为|成|用|[:：\s])+$/gu, '').trim();
   if (topic.length < 2 || topic.length > 60 || !/^(?:[\p{L}\p{N}._ -])+$/u.test(topic)) return;
@@ -60,13 +67,14 @@ export function extractPathMemory(input: string): Candidate | undefined {
 }
 
 export function extractModelMemories(raw: string, userText: string): Candidate[] {
-  if (!hasMemoryIntent(userText)) return [];
+  const statements = memoryStatements(userText);
+  if (!statements.length) return [];
   let parsed: unknown;
   try { parsed = JSON.parse(raw.match(/\[[\s\S]*\]/)?.[0] ?? '[]'); } catch { return []; }
   if (!Array.isArray(parsed)) return [];
   return parsed.slice(0, 4).flatMap((value) => {
     if (!value || !categories.has(value.category) || typeof value.quote !== 'string' || value.quote.length > 500 ||
-        !value.quote.trim() || !userText.includes(value.quote) || containsMemorySecret(value.quote) ||
+        !value.quote.trim() || !statements.some(text => text.includes(value.quote)) || containsMemorySecret(value.quote) ||
         typeof value.subjectKey !== 'string' || !/^[\p{L}\p{N}_.-]{2,60}$/u.test(value.subjectKey) ||
         typeof value.confidence !== 'number' || value.confidence < 0.82 || value.confidence > 1) return [];
     return [{ category: value.category, subjectKey: `${value.category}.${value.subjectKey.toLowerCase()}`,

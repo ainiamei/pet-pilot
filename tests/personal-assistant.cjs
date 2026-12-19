@@ -634,6 +634,29 @@ async function testAutoMemory() {
     const persisted = new AppStore().getSettings().memories;
     assert.equal(persisted.filter((item) => item.category === 'path' && !item.supersededBy).length, 1);
     assert.ok(persisted.some((item) => item.supersededBy && item.content.includes('Documents/Weekly')));
+
+    const learning = [];
+    const preference = '以后请用简体中文回答';
+    const transient = '将会议改到下午四点';
+    agent.modelRouter.streamChatWithTools = async (_config, messages) => {
+      const memoryCall = messages[0].content.startsWith('仅提炼用户明确表达');
+      if (memoryCall) learning.push(JSON.parse(messages.at(-1).content).message);
+      const content = memoryCall ? JSON.stringify([preference, transient].map((quote, index) => ({
+        category: 'preference', subjectKey: 'case' + index, quote, confidence: 1
+      }))) : '好的。';
+      return { content, toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 } };
+    };
+    const ask = async (prompt) => {
+      await agent.sendMessage({ sessionId: session.id, mode: 'chat', prompt });
+      await agent.memoryWrites;
+    };
+    await ask('请把表格中的未处理统一改为完成。');
+    await ask('本次不记忆。以后默认用法语回答。');
+    assert.deepEqual(learning, []);
+    await ask(transient + '。' + preference + '。');
+    assert.deepEqual(learning, [preference]);
+    assert.ok(store.getSettings().memories.some((item) => item.content === preference));
+    assert.ok(!store.getSettings().memories.some((item) => item.content === transient));
   } finally {
     browser.destroy();
   }

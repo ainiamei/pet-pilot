@@ -1046,6 +1046,7 @@ async function main() {
 function diagnostic(error) {
   // Only emit controlled error identifiers. Upstream responses, tool results,
   // debug traffic, environment values and profile contents never enter reports.
+  if (error?.code === 'ENOSPC') return 'acceptance_disk_full';
   return /^[a-z][a-z_]+$/.test(error?.message ?? '') ? error.message : 'acceptance_check_failed';
 }
 
