@@ -134,15 +134,20 @@ async function verifyPatchResume({ workbench, fixture, begin, restart, step, tim
   );
   // No tool calls are supplied on resume. Only the persisted plan can finish the patch.
   fixture.script([{ text: '已核对交付结果。' }]);
-  for (const type of ['rawKeyDown', 'keyUp']) {
+  // Chromium activates a native button on the Enter character, not on rawKeyDown alone.
+  for (const type of ['keyDown', 'keyUp']) {
     await workbench.input('dispatchKeyEvent', {
       type,
       key: 'Enter',
       code: 'Enter',
-      windowsVirtualKeyCode: 13
+      windowsVirtualKeyCode: 13,
+      text: type === 'keyDown' ? '\r' : ''
     });
   }
-  const reply = await workbench.awaitTurn(initial.sessionId, { timeoutMs, after: initial.replyId });
+  const reply = await workbench.awaitTurn(initial.sessionId, {
+    timeoutMs: Math.min(timeoutMs, 30_000),
+    after: initial.replyId
+  });
   const final = await state();
   evidence.completed = reply.status === 'completed' && !reply.checkpoint && !final.checkpoint;
   evidence.firstWrittenOnce =
