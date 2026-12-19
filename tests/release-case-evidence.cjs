@@ -69,6 +69,15 @@ const requiredEvidence = {
     'conflictAfterRestart',
     'stableAfterRestart'
   ],
+  'workbench-change-blocks': [
+    'boundToReply',
+    'cancelKeptEdit',
+    'staleRejected',
+    'selectiveUndo',
+    'restartBound',
+    'selectiveRedo',
+    'fixtureOnly'
+  ],
   'project-repair': [
     'firstFailure',
     'restartBound',

@@ -1,6 +1,6 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useRef, useState } from 'react';
 import type { AgentSession, ChatMessage, FileDiffRecord, PendingPatch } from '../../../shared/types';
-import type { FileReview } from '../../../shared/fileReview';
+import type { ChangeSelection, FileReview, FileReviewBlock } from '../../../shared/fileReview';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './turnChanges.css';
@@ -59,7 +59,21 @@ interface ChangeProps {
   running: boolean;
 }
 
-function ReviewLines({ review }: { review: FileReview }) {
+const blockLabels = {
+  active: '可撤销',
+  reverted: '已撤销，可重新应用',
+  conflict: '有冲突，已保留'
+};
+
+interface ReviewLinesProps {
+  review: FileReview;
+  selectedIds: ReadonlySet<string>;
+  selectedState?: FileReviewBlock['state'];
+  disabled: boolean;
+  onToggle: (id: string) => void;
+}
+
+function ReviewLines({ review, selectedIds, selectedState, disabled, onToggle }: ReviewLinesProps) {
   const [copied, setCopied] = useState('');
   const copy = async () => {
     try {
@@ -72,18 +86,45 @@ function ReviewLines({ review }: { review: FileReview }) {
   if (!review.lines.length) {
     return !review.truncated && !review.notice ? <p className="change-notice">没有文本差异</p> : null;
   }
+  const byLine = new Map<number, { block: FileReviewBlock; order: number }>();
+  review.blocks?.forEach((block, index) => {
+    for (let i = block.start; i < block.end; i++) byLine.set(i, { block, order: index + 1 });
+  });
   return (
     <>
       <div className="change-lines" role="region" tabIndex={0} aria-label="修改前和修改后的行号与内容">
         <div>
-          {review.lines.map(({ kind, text, oldLine, newLine }, index) => (
-            <div key={index} data-kind={kind}>
-              <span>{oldLine}</span>
-              <span>{newLine}</span>
-              <span>{mark[kind]}</span>
-              <code>{text}</code>
-            </div>
-          ))}
+          {review.lines.map(({ kind, text, oldLine, newLine }, index) => {
+            const entry = byLine.get(index);
+            const block = entry?.block;
+            const checked = Boolean(block && selectedIds.has(block.id));
+            return (
+              <Fragment key={index}>
+                {block?.start === index && (
+                  <label className="change-block" data-state={block.state} data-block-id={block.id}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={
+                        disabled ||
+                        !review.revision ||
+                        block.state === 'conflict' ||
+                        (selectedState !== undefined && selectedState !== block.state)
+                      }
+                      onChange={() => onToggle(block.id)}
+                    />
+                    第 {entry?.order} 处 · {blockLabels[block.state]}
+                  </label>
+                )}
+                <div data-kind={kind} data-selected={checked || undefined}>
+                  <span>{oldLine}</span>
+                  <span>{newLine}</span>
+                  <span>{mark[kind]}</span>
+                  <code>{text}</code>
+                </div>
+              </Fragment>
+            );
+          })}
         </div>
       </div>
       <div className="change-counts">
@@ -103,84 +144,143 @@ function ReviewLines({ review }: { review: FileReview }) {
   );
 }
 
+type ChangeAction = ChangeSelection['direction'] | 'whole';
+
 function ChangeReview({ sessionId, change, running }: ChangeProps) {
-  const [review, setReview] = useState<FileReview>();
+  const [loaded, setLoaded] = useState<{ key: string; review?: FileReview; error?: string }>();
   const [refresh, setRefresh] = useState(0);
   const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [confirmed, setConfirmed] = useState(false);
-  const [confirming, setConfirming] = useState(false);
+  const nextNotice = useRef('');
+  const [pending, setPending] = useState<ChangeAction>();
+  const [confirming, setConfirming] = useState<ChangeAction>();
+  const [selected, setSelected] = useState<string[]>([]);
   const revertButton = useRef<HTMLButtonElement>(null);
   const refreshButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const warningId = useId();
-  const reverted = change.reverted || confirmed;
-  const canRevert = review?.canRevert && !running && !reverted && !busy && !notice;
+  // A local change and a broadcast from the other view both invalidate old confirmations.
+  const key = JSON.stringify([
+    sessionId,
+    change.id,
+    change.selectionVersion,
+    change.reverted,
+    change.revertedBlocks,
+    running,
+    refresh
+  ]);
+  const loading = key !== loaded?.key;
+  const review = loaded?.review;
+  const ready = !loading && !pending && !running && Boolean(review);
+  const selectedIds = new Set(selected);
+  const selectedBlocks = review?.blocks?.filter((block) => selectedIds.has(block.id)) ?? [];
+  const redo = selectedBlocks[0]?.state === 'reverted';
+  const canApply =
+    ready &&
+    review?.revision &&
+    selected.length > 0 &&
+    selectedBlocks.length === selected.length &&
+    selectedBlocks.every((block) => block.state === (redo ? 'reverted' : 'active'));
+  const canRevert = ready && review?.canRevert && !change.reverted && !selected.length;
+  const action = canApply ? (redo ? 'redo' : 'undo') : canRevert ? 'whole' : undefined;
+  const actionLabel = redo ? '重新应用' : '撤销';
+
   useEffect(() => {
+    if (pending) return;
     let current = true;
     async function load() {
-      setBusy(true);
-      setReview(undefined);
-      setNotice('');
+      setSelected([]);
+      setConfirming(undefined);
       try {
         const value = await window.pilotAPI.reviewFileChange(sessionId, change.id);
-        if (current) setReview(value);
+        if (current) setLoaded({ key, review: value });
       } catch (error) {
-        if (current) setNotice(error instanceof Error ? error.message : '暂时无法读取改动，请重试。');
+        if (current)
+          setLoaded({ key, error: error instanceof Error ? error.message : '暂时无法读取改动，请重试。' });
       } finally {
-        if (current) setBusy(false);
+        if (current) {
+          setNotice(nextNotice.current);
+          nextNotice.current = '';
+        }
       }
     }
     void load();
     return () => {
       current = false;
     };
-  }, [sessionId, change.id, refresh]);
+  }, [sessionId, change.id, key, pending]);
 
   useEffect(() => {
-    if (!canRevert) setConfirming(false);
-  }, [canRevert]);
+    if (!pending && !loading && restoreFocus.current) {
+      restoreFocus.current = false;
+      if (document.activeElement === document.body) refreshButton.current?.focus();
+    }
+  }, [pending, loading]);
 
   const cancel = () => {
-    setConfirming(false);
+    setConfirming(undefined);
     requestAnimationFrame(() => revertButton.current?.focus());
   };
 
-  const revert = async () => {
+  const apply = async () => {
     // Chat and the inspector can show the same change at the same time.
-    const key = sessionId + '/' + change.id;
-    if (!confirming || !canRevert || reverting.has(key)) return;
-    reverting.add(key);
-    setBusy(true);
-    setConfirming(false);
+    const target = sessionId + '/' + change.id;
+    if (!confirming || confirming !== action || reverting.has(target)) return;
+    const revision = review?.revision;
+    if (!revision && confirming !== 'whole') return;
+    reverting.add(target);
+    setPending(confirming);
+    setConfirming(undefined);
+    setSelected([]);
     try {
-      const result = await window.pilotAPI.revertFileSnapshot(sessionId, change.id);
-      setConfirmed(result.ok);
-      setNotice(result.message || (result.ok ? '已撤销' : '未能撤销，请刷新后核对。'));
+      const result =
+        confirming === 'whole'
+          ? await window.pilotAPI.revertFileSnapshot(sessionId, change.id)
+          : await window.pilotAPI.applyChangeSelection(sessionId, change.id, {
+              revision: revision ?? '',
+              blockIds: selectedBlocks.map((block) => block.id),
+              direction: confirming
+            });
+      nextNotice.current = result.message || (result.ok ? '文件已更新。' : '未能更新文件，请刷新后核对。');
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : '未能确认撤销结果，请刷新后核对。');
+      nextNotice.current = error instanceof Error ? error.message : '未能确认结果，请刷新后核对。';
     } finally {
-      setBusy(false);
-      reverting.delete(key);
-      requestAnimationFrame(() => {
-        if (document.activeElement === document.body) refreshButton.current?.focus();
-      });
+      reverting.delete(target);
+      restoreFocus.current = true;
+      setRefresh((n) => n + 1);
+      setPending(undefined);
     }
   };
 
-  const warning =
-    review?.notice ||
-    (running ? '请在当前会话的任务结束后刷新并核对。' : review?.truncated ? '仅展示部分差异。' : '');
+  const warning = running
+    ? '当前会话仍有任务，结束后可操作。'
+    : review?.notice ||
+      (change.reverted ? '已撤销，以上为原始记录。' : review?.truncated ? '仅展示部分差异。' : '');
   return (
     <>
-      {review && <ReviewLines review={review} />}
+      {review && (
+        <ReviewLines
+          review={review}
+          selectedIds={selectedIds}
+          selectedState={selectedBlocks[0]?.state}
+          disabled={!ready || Boolean(confirming)}
+          onToggle={(id) => {
+            setNotice('');
+            setSelected((items) =>
+              items.includes(id) ? items.filter((item) => item !== id) : [...items, id]
+            );
+          }}
+        />
+      )}
       <p className="change-notice" role="status">
-        {busy
-          ? review
-            ? '正在撤销…'
-            : '正在读取差异…'
-          : notice || (reverted ? '已撤销，以上为原始记录。' : warning)}
+        {pending
+          ? pending === 'redo'
+            ? '正在重新应用…'
+            : '正在撤销…'
+          : loading
+            ? '正在读取差异…'
+            : [notice, loaded?.error || warning].filter(Boolean).join(' ')}
       </p>
-      {confirming && canRevert ? (
+      {confirming && confirming === action ? (
         <div
           key="confirm"
           role="group"
@@ -194,14 +294,16 @@ function ChangeReview({ sessionId, change, running }: ChangeProps) {
           }}
         >
           <p id={warningId}>
-            {confirmText(change)}
+            {confirming === 'whole'
+              ? confirmText(change)
+              : '确定' + actionLabel + '选中的 ' + selected.length + ' 处改动吗？其余内容将保留。'}
             <strong>{change.filePath}</strong>
           </p>
           <button type="button" className="change-cancel" autoFocus onClick={cancel}>
             取消
           </button>
-          <button type="button" className="change-confirm" onClick={() => void revert()}>
-            {operation(change) === 'create' ? '确认移除' : '确认撤销'}
+          <button type="button" className="change-confirm" onClick={() => void apply()}>
+            {operation(change) === 'create' ? '确认移除' : '确认' + actionLabel}
           </button>
         </div>
       ) : (
@@ -210,20 +312,29 @@ function ChangeReview({ sessionId, change, running }: ChangeProps) {
             type="button"
             className="change-refresh"
             ref={refreshButton}
-            disabled={busy}
-            onClick={() => setRefresh((n) => n + 1)}
+            disabled={Boolean(pending) || loading}
+            onClick={() => {
+              restoreFocus.current = true;
+              setNotice('');
+              setRefresh((n) => n + 1);
+            }}
           >
             <WorkbenchIcon name="refresh" />
-            {!review && notice ? '重试' : '刷新'}
+            {loaded?.error ? '重试' : '刷新'}
           </button>
-          {canRevert && (
+          {canApply && (
+            <button type="button" onClick={() => setSelected([])}>
+              清空选择
+            </button>
+          )}
+          {action && (
             <button
               type="button"
-              className="change-revert"
+              className={action === 'whole' ? 'change-revert' : 'change-' + action + '-selected'}
               ref={revertButton}
-              onClick={() => setConfirming(true)}
+              onClick={() => setConfirming(action)}
             >
-              撤销这次改动
+              {action === 'whole' ? '撤销这次改动' : actionLabel + '所选 (' + selected.length + ')'}
             </button>
           )}
         </div>
@@ -240,9 +351,15 @@ function FileChange(props: ChangeProps & { order?: number }) {
   const name = parts.at(-1);
   const folder = parts.at(-2);
   const stamp = new Date(change.timestamp);
+  const partial = !change.reverted && Boolean(change.revertedBlocks?.length);
   const path = change.previousPath ? change.previousPath + ' → ' + change.filePath : change.filePath;
   return (
-    <div className="file-change" data-diff-id={change.id} data-reverted={Boolean(change.reverted)}>
+    <div
+      className="file-change"
+      data-diff-id={change.id}
+      data-reverted={Boolean(change.reverted)}
+      data-partial={partial}
+    >
       <button
         className="file-change-toggle"
         type="button"
@@ -257,7 +374,7 @@ function FileChange(props: ChangeProps & { order?: number }) {
           {name}
           {folder && <span className="change-folder"> · {folder}</span>}
         </span>
-        <span>{change.reverted ? '已撤销' : labels[operation(change)]}</span>
+        <span>{change.reverted ? '已撤销' : partial ? '部分撤销' : labels[operation(change)]}</span>
         {Number.isFinite(stamp.getTime()) && (
           <time dateTime={stamp.toISOString()} title={stamp.toLocaleString('zh-CN')}>
             {timeFormat.format(stamp)}

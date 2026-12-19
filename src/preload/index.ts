@@ -6,7 +6,7 @@ import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQu
 
 import type { QueueChange, QueueResult, TaskStopTarget } from '../shared/turnQueue';
 import { isLiveCommand, type LiveCommand } from '../shared/commandProgress';
-import { isFileReview, parseRevertResult, type FileReview } from '../shared/fileReview';
+import { isFileReview, parseChangeSelection, parseRevertResult, type ChangeSelection, type FileReview } from '../shared/fileReview';
 
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
@@ -113,6 +113,10 @@ const pilotAPI = {
   },
   revertFileSnapshot: async (sessionId: string, diffId: string) =>
     parseRevertResult(await ipcRenderer.invoke('pilot:revert-snapshot', { sessionId, diffId })),
+  applyChangeSelection: async (sessionId: string, diffId: string, selection: ChangeSelection) =>
+    parseRevertResult(await ipcRenderer.invoke('pilot:apply-change-selection', {
+      sessionId, diffId, selection: parseChangeSelection(selection)
+    })),
   addMemory: (category: string, content: string) =>
     ipcRenderer.invoke('pilot:add-memory', { category, content }),
   deleteMemory: (id: string) => ipcRenderer.invoke('pilot:delete-memory', id),

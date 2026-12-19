@@ -5,13 +5,22 @@ const context = 3;
 const maxRows = 900;
 const maxBytes = 2 * 1024 * 1024;
 
+/** Private data kept in the sealed preview. Retain exact bytes including line endings. */
+export interface CapturedEdit {
+  start: number;
+  end: number;
+  offset: number;
+  removed: number;
+  insert: string;
+}
+
 export function unavailableReview(reason: string): FileReview {
   return { lines: [], additions: 0, deletions: 0, truncated: true, notice: reason, canRevert: false };
 }
 
 // Bound the comparison independently of how much text ends up in the UI.
 // Large replacements should never block the event loop for seconds.
-export function reviewLines(before: Buffer, after: Buffer): FileReview {
+export function reviewLines(before: Buffer, after: Buffer, edits?: CapturedEdit[]): FileReview {
   if (before.length > maxBytes || after.length > maxBytes) {
     return unavailableReview('文件超过 2 MB，未生成行级预览。');
   }
@@ -53,12 +62,22 @@ export function reviewLines(before: Buffer, after: Buffer): FileReview {
     remaining -= line.text.length;
     lines.push(line);
   }
+  let edit: CapturedEdit | undefined;
   for (const [index, chunk] of chunks.entries()) {
     const { added, removed, count, value } = chunk;
     if (added) additions += count;
     if (removed) deletions += count;
     const parts = value.split('\n');
     const unchanged = !added && !removed;
+    if (unchanged) edit = undefined;
+    else if (edits) {
+      if (!edit) {
+        edit = { start: lines.length, end: lines.length, offset: oldLine - 1, removed: 0, insert: '' };
+        edits.push(edit);
+      }
+      if (removed) edit.removed += count;
+      if (added) edit.insert += value;
+    }
     const start = index === 0 ? 0 : context;
     const end = count - (index === chunks.length - 1 ? 0 : context);
     for (let i = 0; i < count; i++) {
@@ -80,7 +99,9 @@ export function reviewLines(before: Buffer, after: Buffer): FileReview {
         show({ kind: 'gap', text: '文件末尾无换行符' });
       }
     }
+    if (edit) edit.end = lines.length;
   }
+  if (truncated && edits) edits.length = 0;
   return {
     lines,
     additions,

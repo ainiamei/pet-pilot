@@ -188,6 +188,58 @@
   padding-right: 1ch;
 }
 
+.change-block {
+  position: sticky;
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  grid-column: 1 / -1;
+  width: calc(100cqi - 2px);
+  padding: 4px 10px;
+  min-height: 28px;
+  color: var(--secondary);
+  background: var(--surface);
+  font:
+    12px / 1.5 system-ui,
+    sans-serif;
+  user-select: none;
+}
+
+.change-block input {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.change-block:has(input:enabled),
+.change-block input:enabled {
+  cursor: pointer;
+}
+
+.change-block:has(input:enabled):hover,
+.change-block:has(input:checked),
+.turn-changes .change-undo-selected,
+.turn-changes .change-redo-selected {
+  background: var(--accent-bg);
+  color: var(--accent-text);
+}
+
+.change-block:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.change-block[data-state='conflict'] {
+  background: var(--warning-bg);
+  color: var(--danger-text);
+}
+
+.change-lines [data-selected] {
+  box-shadow: inset 3px 0 var(--accent);
+}
+
 .change-lines [data-kind='add'] {
   background: color-mix(in srgb, var(--success-text) 9%, transparent);
 }

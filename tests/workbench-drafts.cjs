@@ -928,6 +928,74 @@ test('review is tied to one session, detects changes after confirmation and surv
   assert.equal(fs.existsSync(preview), false);
 });
 
+test('partial undo only accepts current workbench selections and survives archive, restart and a second view', () => {
+  const { restart } = sessionHistory();
+  const { store, drafts } = restart();
+  const session = store.createSession('审阅');
+  const sessionId = session.id;
+  const filePath = path.join(session.workspaceDir, '选择.txt');
+  const before = '开头\n原始\n之间\n原文\n末尾\n';
+  const after = '开头\n修改\n之间\n新版\n末尾\n';
+  fs.writeFileSync(filePath, before);
+  const snapshot = store.createFileSnapshot(filePath);
+  fs.writeFileSync(filePath, after);
+  const change = store.finishFileSnapshot(snapshot, { filePath, operation: 'edit' });
+  session.fileDiffs.push(change);
+  store.upsertSession(session, true);
+  const target = { sessionId, diffId: change.id };
+  let busy = false;
+  const { handlers, sender } = register(drafts, store, () => busy);
+  const frame = { sender, senderFrame: sender.mainFrame };
+  const preview = () => handlers.get('pilot:review-file-change')(frame, target);
+  const edit = handlers.get('pilot:apply-change-selection');
+  const revert = handlers.get('pilot:revert-snapshot');
+  const first = preview();
+  assert.equal(first.blocks.length, 2);
+  assert.equal('edits' in first, false);
+  const choose = (review, direction) => ({
+    ...target,
+    selection: {
+      revision: review.revision,
+      blockIds: [review.blocks[1].id],
+      direction
+    }
+  });
+  const request = choose(first, 'undo');
+  assert.throws(() => edit({ ...frame, senderFrame: {} }, request));
+  assert.throws(() => edit(frame, target));
+  assert.throws(() => revert(frame, request));
+  assert.equal(edit(frame, { ...request, sessionId: store.createSession('其他').id }).ok, false);
+  busy = true;
+  assert.equal(preview().revision, undefined);
+  assert.equal(edit(frame, request).ok, false);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), after);
+  busy = false;
+  assert.ok(edit(frame, request).ok);
+  assert.equal(edit(frame, request).ok, false);
+  assert.equal(revert(frame, target).ok, false);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), after.replace('新版', '原文'));
+  store.manageSession({ action: 'archive', id: sessionId });
+  const cold = restart();
+  cold.store.manageSession({ action: 'restore', id: sessionId });
+  const other = register(cold.drafts, cold.store);
+  const tab = { sender: other.sender, senderFrame: other.sender.mainFrame };
+  const review = () => other.handlers.get('pilot:review-file-change')(tab, target);
+  const partial = review();
+  assert.deepEqual(
+    partial.blocks.map((row) => row.state),
+    ['active', 'reverted']
+  );
+  assert.ok(other.handlers.get('pilot:apply-change-selection')(tab, choose(partial, 'redo')).ok);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), after);
+  assert.equal(other.handlers.get('pilot:apply-change-selection')(tab, request).ok, false);
+  assert.ok(other.handlers.get('pilot:revert-snapshot')(tab, target).ok);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), before);
+  const whole = review();
+  assert.ok(whole.blocks.every((row) => row.state === 'reverted'));
+  assert.ok(other.handlers.get('pilot:apply-change-selection')(tab, choose(whole, 'redo')).ok);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), before.replace('原文', '新版'));
+});
+
 test('deletion and move recovery never overwrite a recreated path, and legacy or corrupt backups fail closed', () => {
   const { store } = sessionHistory().restart();
   const session = store.createSession();

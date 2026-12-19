@@ -9,8 +9,9 @@ import { forkAgentSession } from './sessionForkAndHealth';
 import type { ForkRequest } from '../../shared/conversationBranch';
 import { compactSession, SessionArchive } from './sessionArchive';
 import type { SessionChange } from '../../shared/sessionHistory';
+import type { ChangeSelection } from '../../shared/fileReview';
 import { getSharedUndoLedger } from './undoLedger';
-import { beginSnapshot, discardSnapshot, finishSnapshot, restoreSnapshot, reviewSnapshot, type FinishedChange, type PendingSnapshot } from './fileChanges';
+import { applyChangeSelection, beginSnapshot, discardSnapshot, finishSnapshot, restoreSnapshot, reviewSnapshot, type FinishedChange, type PendingSnapshot } from './fileChanges';
 import { executeGitOpsTool } from '../agent/tools/gitOpsTool';
 
 const KEYCHAIN_PREFIX = '__KEYCHAIN_ENC__:';
@@ -382,25 +383,41 @@ export class AppStore {
 
   revertFileSnapshot(
     sessionId: string,
-    diffId: string
+    diffId: string,
+    selection?: ChangeSelection
   ): { ok: boolean; message: string; session?: AgentSession } {
     const session = this.getSession(sessionId);
     const change = session?.fileDiffs.find((item) => item.id === diffId);
     if (!session || !change) return { ok: false, message: '找不到此会话的文件变更记录。' };
+    const action = selection?.direction === 'redo' ? '重新应用' : '撤销';
     try {
-      restoreSnapshot(this.snapshotDir, change);
+      if (selection) {
+        applyChangeSelection(this.snapshotDir, change, selection);
+      } else {
+        restoreSnapshot(this.snapshotDir, change);
+        change.reverted = true;
+        delete change.revertedBlocks;
+        change.selectionVersion = (change.selectionVersion ?? 0) + 1;
+      }
     } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : '无法安全撤销，请核对当前文件。' };
+      return { ok: false, message: error instanceof Error ? error.message : '无法安全修改，请核对当前文件。' };
     }
-    change.reverted = true;
+    let retired = true;
     try {
       if (change.review?.transactionId) {
         getSharedUndoLedger(this.dataDir).retireTransaction(change.review.transactionId);
       }
+    } catch {
+      // A secondary history failure must not prevent saving the new selection.
+      retired = false;
+    }
+    try {
       this.upsertSession(session, true);
     } catch {
-      return { ok: true, session, message: '已撤销文件改动，但记录保存失败，请核对磁盘空间。' };
+      return { ok: true, session, message: '已' + action + '文件改动，但记录保存失败，请核对磁盘空间。' };
     }
+    if (!retired) return { ok: true, session, message: '已' + action + '文件改动，但历史记录未同步。请核对当前文件。' };
+    if (selection) return { ok: true, session, message: '已' + action + ' ' + selection.blockIds.length + ' 处改动。' };
     return { ok: true, session, message: '已撤销 ' + path.basename(change.filePath) + ' 的这次变更。' };
   }
 

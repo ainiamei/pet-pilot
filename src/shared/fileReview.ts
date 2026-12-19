@@ -23,8 +23,24 @@ export interface FileReviewLine {
   newLine?: number;
 }
 
+export interface FileReviewBlock {
+  id: string;
+  /** Half-open interval in the original, immutable review lines. */
+  start: number;
+  end: number;
+  state: 'active' | 'reverted' | 'conflict';
+}
+
+export interface ChangeSelection {
+  revision: string;
+  direction: 'undo' | 'redo';
+  blockIds: string[];
+}
+
 export interface FileReview {
   lines: FileReviewLine[];
+  blocks?: FileReviewBlock[];
+  revision?: string;
   additions: number;
   deletions: number;
   truncated: boolean;
@@ -51,6 +67,50 @@ function count(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+function validRevision(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
+function validBlock(value: unknown): value is string {
+  return typeof value === 'string' && /^block-[1-9][0-9]{0,2}$/.test(value);
+}
+
+export function parseChangeSelection(input: unknown): ChangeSelection {
+  if (
+    !record(input) ||
+    !validRevision(input.revision) ||
+    (input.direction !== 'undo' && input.direction !== 'redo') ||
+    !Array.isArray(input.blockIds) ||
+    !input.blockIds.length ||
+    input.blockIds.length > 900 ||
+    ![...input.blockIds].every(validBlock) ||
+    new Set(input.blockIds).size !== input.blockIds.length
+  )
+    throw new Error('请选择同一次审阅中的有效改动。');
+  return { revision: input.revision, direction: input.direction, blockIds: input.blockIds };
+}
+
+function validBlocks(blocks: unknown, revision: unknown, rows: number) {
+  if (blocks === undefined && revision === undefined) return true;
+  if (!Array.isArray(blocks) || !blocks.length || blocks.length > rows || !validRevision(revision))
+    return false;
+  let previous = 0;
+  return [...blocks].every((block: unknown, index) => {
+    if (
+      !record(block) ||
+      block.id !== 'block-' + (index + 1) ||
+      !count(block.start) ||
+      block.start < previous ||
+      !count(block.end) ||
+      block.end <= block.start ||
+      block.end > rows
+    )
+      return false;
+    previous = block.end;
+    return block.state === 'active' || block.state === 'reverted' || block.state === 'conflict';
+  });
+}
+
 export function isFileReview(value: unknown): value is FileReview {
   return (
     record(value) &&
@@ -61,7 +121,8 @@ export function isFileReview(value: unknown): value is FileReview {
     count(value.deletions) &&
     Array.isArray(value.lines) &&
     value.lines.length <= 1000 &&
-    value.lines.every(
+    validBlocks(value.blocks, value.revision, value.lines.length) &&
+    [...value.lines].every(
       (line: unknown) =>
         record(line) &&
         typeof line.text === 'string' &&

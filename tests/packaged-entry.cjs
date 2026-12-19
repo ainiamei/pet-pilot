@@ -82,6 +82,12 @@ test('packaged release requires evidence of an exact archive jump and one submis
   const check = () => verifyReleaseCases({ cases, summary }, 'workbench-archive,workbench-branch');
   check();
   const changes = cases.find((row) => row.id === 'workbench-changes').evidence;
+  const blocks = cases.find((row) => row.id === 'workbench-change-blocks').evidence;
+  for (const key of ['staleRejected', 'selectiveUndo', 'restartBound', 'selectiveRedo']) {
+    delete blocks[key];
+    assert.throws(check, new RegExp('workbench-change-blocks[.]' + key));
+    blocks[key] = true;
+  }
   const recovery = cases.find((row) => row.id === 'patch-resume').evidence;
   const repair = cases.find((row) => row.id === 'project-repair').evidence;
   for (const key of [

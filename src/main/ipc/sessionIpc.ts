@@ -3,21 +3,22 @@ import * as fs from 'node:fs';
 import type { AgentSession } from '../../shared/types';
 import { isSessionId, parseSessionChange, type SessionChangeResult } from '../../shared/sessionHistory';
 import type { AppStore } from '../store/appStore';
-import { parseChangeTarget } from '../../shared/fileReview';
+import { parseChangeSelection, parseChangeTarget } from '../../shared/fileReview';
 import { parseForkRequest } from '../../shared/conversationBranch';
 
 export interface SessionIpcStoreLike extends Pick<
   AppStore,
-  'manageSession' | 'archivedSessions' | 'selectSession' | 'forkSession' | 'reviewFileChange'
+  | 'manageSession'
+  | 'archivedSessions'
+  | 'selectSession'
+  | 'forkSession'
+  | 'reviewFileChange'
+  | 'revertFileSnapshot'
 > {
   createSession: (title?: string) => AgentSession;
   deleteSession: (id: string) => void;
   getSession: (id: string) => AgentSession | undefined;
   upsertSession: (session: AgentSession) => void;
-  revertFileSnapshot: (
-    sessionId: string,
-    diffId: string
-  ) => { ok: boolean; session?: AgentSession; message: string };
 }
 
 export interface SessionIpcDeps {
@@ -43,6 +44,7 @@ export const SESSION_IPC_CHANNELS = [
   'pilot:reveal-artifact',
   'pilot:preview-generated-image',
   'pilot:review-file-change',
+  'pilot:apply-change-selection',
   'pilot:revert-snapshot'
 ] as const;
 
@@ -170,17 +172,26 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
     if (!deps.canManageSessions?.(event)) throw new Error('请在工作台审阅文件。');
     const { sessionId, diffId } = parseChangeTarget(raw);
     const review = deps.store.reviewFileChange(sessionId, diffId);
-    if (review.canRevert && deps.ownsSession(sessionId)) {
-      return { ...review, canRevert: false, notice: '该会话仍有任务，请在结束后刷新并撤销。' };
+    if (deps.ownsSession(sessionId)) {
+      return {
+        ...review,
+        blocks: undefined,
+        revision: undefined,
+        canRevert: false,
+        notice: '该会话仍有任务，请在结束后刷新并撤销。'
+      };
     }
     return review;
   });
 
-  ipc.handle('pilot:revert-snapshot', (event, raw: unknown) => {
+  const modify = (event: Electron.IpcMainInvokeEvent, raw: unknown, partial: boolean) => {
     if (!deps.canManageSessions?.(event)) throw new Error('请在工作台撤销文件变更。');
     const { sessionId, diffId } = parseChangeTarget(raw);
     if (deps.ownsSession(sessionId)) return { ok: false, message: '该会话仍有任务，暂不能撤销。' };
-    const { ok, message, session } = deps.store.revertFileSnapshot(sessionId, diffId);
+    const input = raw && typeof raw === 'object' && 'selection' in raw ? raw.selection : undefined;
+    if (!partial && input !== undefined) throw new Error('分段操作请使用勾选确认。');
+    const selection = partial ? parseChangeSelection(input) : undefined;
+    const { ok, message, session } = deps.store.revertFileSnapshot(sessionId, diffId, selection);
     if (session) {
       try {
         deps.broadcastToAll('pilot:session-updated', session);
@@ -189,5 +200,7 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
       }
     }
     return { ok, message };
-  });
+  };
+  ipc.handle('pilot:revert-snapshot', (event, raw: unknown) => modify(event, raw, false));
+  ipc.handle('pilot:apply-change-selection', (event, raw: unknown) => modify(event, raw, true));
 }

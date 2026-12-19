@@ -1,10 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { isFileReview, type FileVersionGuard, type FileReview } from '../../shared/fileReview';
+import {
+  isFileReview,
+  parseChangeSelection,
+  type ChangeSelection,
+  type FileVersionGuard,
+  type FileReview
+} from '../../shared/fileReview';
 import type { FileDiffRecord } from '../../shared/types';
 import { captureFileVersion, matchesFileVersion, restoreExisting } from './fileVersionGuard';
-import { reviewLines, unavailableReview } from './reviewLines';
+import { reviewLines, unavailableReview, type CapturedEdit } from './reviewLines';
+import { commitSelection, isCapturedEdits, planSelection } from './changeBlocks';
 
 export interface PendingSnapshot {
   snapshotId: string;
@@ -82,10 +89,17 @@ export function finishSnapshot(
     }
     const before = previewBytes(saved.backup, backup);
     const after = previewBytes(filePath, result);
+    const edits: CapturedEdit[] | undefined =
+      existedBefore && (operation === 'edit' || operation === 'write') ? [] : undefined;
     const review =
-      before && after ? reviewLines(before, after) : unavailableReview('文件超过 2 MB，未生成行级预览。');
+      before && after
+        ? reviewLines(before, after, edits)
+        : unavailableReview('文件超过 2 MB，未生成行级预览。');
     if (!matchesFileVersion(filePath, result)) throw new Error('生成预览时文件已变更。');
-    fs.writeFileSync(saved.preview, JSON.stringify(review), { flag: 'wx', mode: 0o600 });
+    const recordText = edits?.length ? JSON.stringify({ ...review, edits }) : '';
+    const stored =
+      recordText && Buffer.byteLength(recordText) <= 2 * 1024 * 1024 ? recordText : JSON.stringify(review);
+    fs.writeFileSync(saved.preview, stored, { flag: 'wx', mode: 0o600 });
     record.review = { result, previous, backup, transactionId, preview: captureFileVersion(saved.preview) };
   } catch {
     // Without the review field the UI offers inspection only.
@@ -95,6 +109,7 @@ export function finishSnapshot(
 
 function detectedConflict(dir: string, change: FileDiffRecord): string | undefined {
   if (change.reverted) return '已撤销这条变更。';
+  if (change.revertedBlocks?.length) return '已撤销部分改动。请勾选剩余部分操作。';
   const { review, operation, previousPath, existedBefore, filePath } = change;
   if (!review || !review.result || !review.preview) return '这条记录没有完整的版本凭据，不能自动撤销。';
   const { backup, preview } = files(dir, change.snapshotId);
@@ -130,15 +145,36 @@ function readReview(dir: string, change: FileDiffRecord) {
     fs.statSync(file).size > 2 * 1024 * 1024
   )
     throw new Error('差异记录不可用。');
-  const review: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!isFileReview(review)) throw new Error('差异格式错误。');
-  return review;
+  const stored: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!isFileReview(stored) || stored.blocks || !matchesFileVersion(file, change.review.preview))
+    throw new Error('差异格式错误。');
+  if (!('edits' in stored)) return { review: stored };
+  const { edits, ...review } = stored;
+  if (stored.truncated || !isCapturedEdits(edits, stored.lines.length)) throw new Error('差异块格式错误。');
+  return { review, edits };
 }
 
 export function reviewSnapshot(dir: string, change: FileDiffRecord): FileReview {
   try {
-    const review = readReview(dir, change);
+    const { review, edits } = readReview(dir, change);
     const conflict = detectedConflict(dir, change);
+    if (edits) {
+      try {
+        const { blocks, revision, changed } = planSelection(
+          files(dir, change.snapshotId).backup,
+          change,
+          edits
+        );
+        const notice = changed
+          ? blocks.some((block) => block.state === 'conflict')
+            ? '文件已变化，无法准确定位的部分已锁定。'
+            : '文件已变化，勾选操作将保留其他编辑。'
+          : conflict;
+        return { ...review, blocks, revision, canRevert: !conflict, notice };
+      } catch {
+        // The original diff remains useful even if the live file was replaced.
+      }
+    }
     return {
       ...review,
       canRevert: !conflict,
@@ -147,6 +183,14 @@ export function reviewSnapshot(dir: string, change: FileDiffRecord): FileReview 
   } catch {
     return unavailableReview('差异备份已丢失或损坏，请手动核对文件。');
   }
+}
+
+export function applyChangeSelection(dir: string, change: FileDiffRecord, input: ChangeSelection) {
+  const selection = parseChangeSelection(input);
+  const { edits } = readReview(dir, change);
+  if (!edits) throw new Error('此记录不支持分段撤销。');
+  const plan = planSelection(files(dir, change.snapshotId).backup, change, edits);
+  commitSelection(dir, change, plan, selection);
 }
 
 export function restoreSnapshot(dir: string, change: FileDiffRecord) {

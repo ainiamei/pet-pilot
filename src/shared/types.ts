@@ -120,6 +120,8 @@ export interface FileDiffRecord {
   snapshotId?: string;
   existedBefore?: boolean;
   reverted?: boolean;
+  revertedBlocks?: string[];
+  selectionVersion?: number;
   timestamp: number;
   filePath: string;
   operation: 'write' | 'edit' | 'delete' | 'move';
