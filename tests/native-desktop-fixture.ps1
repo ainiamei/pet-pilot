@@ -28,7 +28,17 @@ $form = New-Object Windows.Forms.Form
 $form.Text = 'Pilot desktop fixture'
 $form.Size = New-Object Drawing.Size(610, 335)
 $form.StartPosition = 'CenterScreen'
+if ($EmptyEditor) {
+    # The legacy Win32 Edit provider derives the UIA name from the preceding
+    # static label even when WinForms also supplies an AccessibleName.
+    $displayLabel = New-Object Windows.Forms.Label
+    $displayLabel.Text = 'Display name'
+    $displayLabel.SetBounds(24, 4, 180, 19)
+    $displayLabel.TabIndex = 0
+    $form.Controls.Add($displayLabel)
+}
 $display = New-Object Windows.Forms.TextBox
+$display.TabIndex = 1
 $display.Text = if ($EmptyEditor) { '' } else { 'Original' }
 $display.AccessibleName = 'Display name'
 $display.SetBounds(24, 25, 320, 26)
@@ -38,6 +48,7 @@ $legal.AccessibleName = 'Legal name'
 $legal.SetBounds(24, 70, 320, 26)
 $button = New-Object Windows.Forms.Button
 $button.Text = 'Confirm fixture'
+$button.AccessibleName = 'Confirm fixture'
 $button.SetBounds(24, 120, 170, 32)
 $script:clicks = 0
 $script:menuClicks = 0
@@ -67,7 +78,7 @@ $timer.Add_Tick({
     if ($child.Visible -and -not $menuBounds.Contains($form.PointToClient([Windows.Forms.Control]::MousePosition))) {
         $child.Visible = $false
     }
-    $state = @{ display = $display.Text; legal = $legal.Text; clicks = $script:clicks; menuClicks = $script:menuClicks;
+    $state = @{ windowHandle = $form.Handle.ToInt64().ToString(); display = $display.Text; legal = $legal.Text; clicks = $script:clicks; menuClicks = $script:menuClicks;
         scrollPages = $wheel.PageChanges; pageHeight = $scroll.ClientSize.Height; scrollOffset = -$scroll.AutoScrollPosition.Y } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($OutputFile, $state)
 })

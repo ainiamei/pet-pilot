@@ -406,9 +406,20 @@ function Get-ElementValueString($el) {
 }
 
 function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true, [bool]$messaging = $false) {
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
     $front = Get-PilotForegroundWindow
+    if ($messaging) {
+        # Bind to the actual foreground handle. Desktop enumeration can miss
+        # newly shown windows or return another window of the same process.
+        $script:CachedElementsByRef = @{}
+        if (-not $front -or ($appQuery -and $appQuery -ine 'auto' -and $appQuery -ine $front.id)) { return @() }
+        $hwnd = [IntPtr]::new([long]$front.handle)
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if (-not $window -or $window.Current.ProcessId -ne $front.pid) { return @() }
+        $wins = @($window)
+    } else {
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+    }
     $collected = @()
     $idx = 1
 

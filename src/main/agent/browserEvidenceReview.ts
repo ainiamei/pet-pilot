@@ -30,12 +30,31 @@ const submissionSuccess = /^(?:(?:表单|资料|申请|请求|订单|登记|预�
 const submissionFailure = /^(?:提交失败|操作失败|提交错误|发送失败|申请失败|未(?:能)?提交|未受理|未成功|无法提交|提交未成功|submission failed|could not submit|not submitted|request rejected)(?=$|[\s:：,，。!！·—-])/iu;
 const ambiguousReceipt = /失败|未成功|未提交|错误|撤销|如果|请先|将会|成功后|failed|error|not submitted|if you|once you|after (?:you|submission)/iu;
 
+const negativeReceipt = /(?:未|没有|无法|不能|并非|尚未)\s*(?:能|完成|成功)?\s*(?:提交|发送|上传|受理|成功|确认)|(?:提交|申请|发送|上传|订单)\s*(?:失败|未成功|错误|被拒|无效)|请重试|\b(?:not|never|unsuccessful(?:ly)?|declined|rejected|failed|invalid|retry)\b/iu;
+const conditionalReceipt = /(?:假如|如果|当您|若(?:已|提交|发送|上传)|将(?:会)?显示|成功(?:时|后)|请先|等待(?:提交|上传|发送)|提交中|上传中|发送中)|\b(?:if|once|when|after|pending|awaiting|submitting|uploading|sending)\b/iu;
+
+// Only the receipt path calls this. Ordinary text queries must still be able
+// to find e.g. “提交成功” inside a sentence explaining a failed submission.
+export function matchesExplicitReceipt(lines: string[], expected: string): boolean {
+  const needle = expected.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  if (!needle || lines.some((line) => submissionFailure.test(line) ||
+      (negativeReceipt.test(line) && /提交|上传|发送|回执|\b(?:submit\w*|submission|upload\w*|send\w*|receipt)\b/iu.test(line)))) return false;
+  return lines.some((line) => {
+    if (line.length > 1200 || negativeReceipt.test(line) || conditionalReceipt.test(line) ||
+        ambiguousReceipt.test(line) || !containsValue(line, needle)) return false;
+    // Whole custom receipts can use site-specific wording. Short identifiers
+    // and statuses embedded in longer messages need a positive result context.
+    return line === needle || submissionSuccess.test(line) ||
+      /(?:回执|受理编号|已(?:提交|发送|上传|受理|保存|发布)|(?:提交|发送|上传|保存|发布)成功)|\b(?:receipt|confirmed|accepted|received|submitted|uploaded|sent|success(?:ful(?:ly)?)?)\b/iu.test(line);
+  });
+}
+
 export function newSubmissionReceipts(before: BrowserEvidencePage, after: BrowserEvidencePage): string[] {
   if (!before.complete || !after.complete) return [];
   const oldText = before.lines.join(' ');
   const added = after.lines.filter((line) => line.length <= 240 && !oldText.includes(line));
-  if (added.some((line) => submissionFailure.test(line))) return [];
-  return [...new Set(added.filter((line) => submissionSuccess.test(line) && !ambiguousReceipt.test(line)))];
+  if (added.some((line) => submissionFailure.test(line) || negativeReceipt.test(line) && /提交|申请|submission/iu.test(line))) return [];
+  return [...new Set(added.filter((line) => submissionSuccess.test(line) && !ambiguousReceipt.test(line) && !conditionalReceipt.test(line)))];
 }
 
 function containsValue(text: string, value: string) {

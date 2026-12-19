@@ -6,9 +6,9 @@ $driver = Join-Path $root 'resources/bin/win-driver.ps1'
 $stateFile = [IO.Path]::GetTempFileName()
 $fixture = Join-Path $PSScriptRoot 'native-desktop-fixture.ps1'
 $proc = Start-Process -FilePath powershell.exe -ArgumentList @(
-    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+    '-NoProfile', '-STA', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
     ('"' + $fixture + '"'), '-OutputFile', ('"' + $stateFile + '"'), '-EmptyEditor'
-) -WindowStyle Hidden -PassThru
+) -NoNewWindow -PassThru
 
 function Invoke-FixtureAction([hashtable]$request) {
     $payload = $request | ConvertTo-Json -Compress -Depth 5
@@ -16,29 +16,44 @@ function Invoke-FixtureAction([hashtable]$request) {
     return (Invoke-PilotCmd -cArgs @('im-act', $encoded) | ConvertFrom-Json).ok
 }
 
-function Get-FixtureControls {
-    $front = Get-PilotForegroundWindow
-    if ($front.pid -ne $proc.Id -or $front.title -cne 'Pilot desktop fixture') { throw 'Fixture lost focus' }
-    $tree = Invoke-PilotCmd -cArgs @('ax-tree', $front.id, 'messaging') | ConvertFrom-Json
-    $editor = $tree.elements | Where-Object { $_.label -ceq 'Display name' }
-    $button = $tree.elements | Where-Object { $_.label -ceq 'Confirm fixture' }
-    if (-not $editor.valueReadable -or -not $editor.runtimeId -or -not $button.runtimeId) {
-        throw 'UIA fixture has no verifiable controls'
+function Get-FixtureControls([string]$expectedDraft) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $diagnostic = 'waiting for the first form timer tick'
+    while ($watch.ElapsedMilliseconds -lt 12000) {
+        Start-Sleep -Milliseconds 150
+        if ($proc.HasExited) { throw "Fixture exited with code $($proc.ExitCode)" }
+        try { $ready = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json } catch { continue }
+        if (-not $ready.windowHandle) { continue }
+        $front = Get-PilotForegroundWindow
+        if ($front.pid -ne $proc.Id -or $front.title -cne 'Pilot desktop fixture' -or
+            $front.handle -cne $ready.windowHandle) {
+            $diagnostic = 'fixture not in foreground'
+            continue
+        }
+        $tree = Invoke-PilotCmd -cArgs @('ax-tree', $front.id, 'messaging') | ConvertFrom-Json
+        $editors = @($tree.elements | Where-Object { $_.role -eq 'Edit' -and $_.label -ceq 'Display name' })
+        $buttons = @($tree.elements | Where-Object { $_.role -eq 'Button' -and $_.label -ceq 'Confirm fixture' })
+        if ($editors.Count -eq 1 -and $buttons.Count -eq 1 -and $editors[0].valueReadable -and
+            $editors[0].value -ceq $expectedDraft -and $editors[0].runtimeId -and $buttons[0].runtimeId) {
+            return @{appName=$front.id;windowId=$front.handle;windowTitle=$front.title;editor=$editors[0];button=$buttons[0]}
+        }
+        # Limit logs to control metadata from our own form. Never print message contents.
+        $summary = @($tree.elements | Where-Object { $_.role -in @('Edit','Button') } |
+            Select-Object -First 5 role, valueReadable, @{Name='named';Expression={ [bool]$_.label }},
+                @{Name='bound';Expression={ [bool]$_.runtimeId }})
+        $diagnostic = @{ total = @($tree.elements).Count; editors = $editors.Count; buttons = $buttons.Count
+            controls = $summary; draftReady = $ready.display -ceq $expectedDraft } | ConvertTo-Json -Compress -Depth 4
     }
-    return @{appName=$front.id;windowId=$front.handle;windowTitle=$front.title;editor=$editor;button=$button}
+    throw "UIA fixture has no verifiable controls ($diagnostic)"
 }
 
 try {
-    for ($i = 0; $i -lt 100; $i++) {
-        Start-Sleep -Milliseconds 100
-        if ((Get-PilotForegroundWindow).pid -eq $proc.Id) { break }
-    }
-    $request = Get-FixtureControls
+    $request = Get-FixtureControls ''
     $request.action = 'fill'
     $request.value = 'Fixture A 12.5'
     if (-not (Invoke-FixtureAction $request)) { throw 'UIA fill failed' }
     if (Invoke-FixtureAction $request) { throw 'Overwrote an existing draft' }
-    $request = Get-FixtureControls
+    $request = Get-FixtureControls 'Fixture A 12.5'
     if ($request.editor.value -cne 'Fixture A 12.5') { throw 'Unexpected draft' }
     $request.action = 'send'
     $id = $request.button.runtimeId

@@ -125,7 +125,7 @@ export class BrowserEffectJournal {
       if (receipt.confirmed) return true;
       if (profile && profile !== browser.getState().profile) return false;
       if (needsManualReview || !isReceiptTab(browser, entry.originTabId)) return false;
-      if (!await browser.verifyCheck(receipt.check).catch(() => false) || !isReceiptTab(browser, entry.originTabId)) return false;
+      if (!await browser.verifyCheck(receipt.check, 'receipt').catch(() => false) || !isReceiptTab(browser, entry.originTabId)) return false;
       this.confirmReceipt(entry.key);
       return true;
     }));

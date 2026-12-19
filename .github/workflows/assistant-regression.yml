@@ -30,6 +30,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Validate native Windows controls in a disposable app
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\tests\windows-im-native.ps1
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 22
@@ -42,8 +46,4 @@ jobs:
         run: npm run build:mac-driver
       - run: npm run build
       - run: npm run test:dispatch
-      - run: npm run test:computer-use -- 5
-      - name: Validate native Windows controls in a disposable app
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: .\tests\windows-im-native.ps1
+      - run: npm run test:computer-use -- 5 16

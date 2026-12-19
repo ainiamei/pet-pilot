@@ -2215,6 +2215,9 @@ ${message.attachmentDescription}` : '';
           if (status === 'completed' || status === 'answered') delete session.checkpoint;
           else if (session.checkpoint || hasRequirements) saveCheckpoint(statusText, undefined, undefined, true);
           if (verify) {
+            if (receipts.includes(false) && status === 'needs_verification') {
+              assistantMsg.content = '没有核实到本次操作的成功回执。请先查看原页面或历史记录，避免重复提交。';
+            }
             const outstanding = assistantMsg.requirements?.filter((item) => !item.passed).map((item) => item.label);
             assistantMsg.content += `\n\n${statusText}。` + (outstanding?.length ? '\n待核验：' + outstanding.join('、') + '。' : '');
           }

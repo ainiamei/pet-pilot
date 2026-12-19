@@ -7,6 +7,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserCheck, BrowserDownload, BrowserLayout, ControlledBrowserCommand, ControlledBrowserState } from '../../shared/types';
+import { matchesExplicitReceipt } from '../agent/browserEvidenceReview';
 import { browserAuthGate } from '../agent/takeoverDetector';
 
 export interface BrowserSemanticSnapshot {
@@ -1297,7 +1298,8 @@ export class SemanticBrowserEngine {
     return { tabId, url, ...result };
   }
 
-  async verifyCheck(check: BrowserCheck): Promise<boolean> {
+  async verifyCheck(check: BrowserCheck, purpose: 'content' | 'receipt' = 'content'): Promise<boolean> {
+    const receipt = purpose === 'receipt' && check.type === 'page_text';
     const inspect = `
       (() => {
         const check = ${JSON.stringify(check)};
@@ -1315,7 +1317,24 @@ export class SemanticBrowserEngine {
           for (const el of root.querySelectorAll('*')) {
             if (el.shadowRoot && visible(el)) roots.push(el.shadowRoot);
           }
-          if (check.type === 'page_text') {
+          if (check.type === 'page_text' && ${receipt}) {
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            let node, previous, parts = [], remaining = 64000;
+            while ((node = walker.nextNode())) {
+              const el = node.parentElement;
+              if (!el || !visible(el) || el.isContentEditable ||
+                  el.closest('script,style,noscript,template,textarea,select,button,[role="button"]')) continue;
+              const text = normalize(node.textContent);
+              if (!text) continue;
+              remaining -= text.length + 1;
+              if (remaining < 0) return [false];
+              const block = el.closest('tr,p,li,h1,h2,h3,h4,h5,h6,pre,[role="status"],[role="alert"],div') || root;
+              if (previous !== block && parts.length) { values.push(parts.join(' ')); parts = []; }
+              previous = block;
+              parts.push(text);
+            }
+            if (parts.length) values.push(parts.join(' '));
+          } else if (check.type === 'page_text') {
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
             const strings = [];
             let node;
@@ -1371,6 +1390,8 @@ export class SemanticBrowserEngine {
           tab.navigationVersion !== navigationVersion || this.isUsingExternalCdp() || contents.isDestroyed() ||
           contents.getURL() !== check.url || contents.mainFrame !== mainFrame) return false;
     }
+    if (receipt) return matches.every((item): item is string => typeof item === 'string') &&
+      matchesExplicitReceipt(matches, check.expected);
     return check.type === 'page_text' ? matches.includes(true) : matches.length === 1 && matches[0] === true;
   }
 
@@ -2001,7 +2022,8 @@ export class SemanticBrowserEngine {
   }
 
   async waitForText(
-    expectedText: string, timeoutMs = 5000, signal?: AbortSignal, expectedUrl?: string
+    expectedText: string, timeoutMs = 5000, signal?: AbortSignal, expectedUrl?: string,
+    purpose: 'content' | 'receipt' = 'content'
   ): Promise<{ found: boolean; snapshot: BrowserSemanticSnapshot }> {
     const expected = expectedText.trim();
     const url = expectedUrl || (this.isUsingExternalCdp()
@@ -2010,7 +2032,7 @@ export class SemanticBrowserEngine {
     const deadline = Date.now() + Math.min(15000, Math.max(100, timeoutMs));
     while (expected && url) {
       signal?.throwIfAborted();
-      if (await this.verifyCheck({ type: 'page_text', url, expected }).catch(() => false)) {
+      if (await this.verifyCheck({ type: 'page_text', url, expected }, purpose).catch(() => false)) {
         return { found: true, snapshot: await this.snapshot() };
       }
       const remaining = deadline - Date.now();

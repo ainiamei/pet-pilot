@@ -2552,6 +2552,47 @@ test('16. a new visible receipt verifies the action without a separate check', a
   assert.equal(await view.executeJavaScript('window.submits'), 1);
 });
 
+test('16. an explicit success receipt rejects negation, instructions and partial IDs without changing ordinary text search', async ({ browser, origin }) => {
+  const url = origin + '/explicit-receipt';
+  await browser.navigate(url);
+  const view = BrowserWindow.getAllWindows().find(win => win.webContents.getURL() === url).webContents;
+  const examples = [
+    ['未提交成功，请重试', '提交成功', false],
+    ['<span>没有</span><strong>提交成功</strong>', '提交成功', false],
+    ['如果提交成功，可查看记录', '提交成功', false],
+    ['提交成功后请关闭窗口', '提交成功', false],
+    ['Submission confirmed R-3047', 'R-304', false],
+    ['Not submitted successfully', 'submitted successfully', false],
+    ['提交失败，记录无效</p><p>提交成功 · 回执 R-304', '提交成功', false],
+    ['提交成功 · 回执 <b>R-304</b>', 'R-304', true],
+    ['Fixture submission confirmed R-304', 'Fixture submission confirmed R-304', true],
+    ['提交成功 · 回执 R-304', '提交成功', true]
+  ];
+  for (const [html,expected,ok] of examples) {
+    await view.executeJavaScript('document.body.innerHTML=' + JSON.stringify('<p>'+html+'</p>'));
+    const check = { type:'page_text',url,expected };
+    assert.equal(await browser.verifyCheck(check), true, 'literal search ' + html);
+    assert.equal(await browser.verifyCheck(check, 'receipt'), ok, html);
+  }
+});
+
+test('16. an explicit negative receipt stays unverified on resume and does not resubmit', async ({ browser, origin }) => {
+  const url = origin + '/explicit-receipt';
+  await browser.navigate(url);
+  const call = [['browser_control', { action:'click_ref',label:'提交表单',intent:'submit',receipt:{text:'提交成功',url},timeoutMs:120 }]];
+  const run = orchestrate(browser, [call,'已经提交。','继续核对原回执。','核对已有结果。']);
+  const session = await run.run('computer_use','提交表单一次。');
+  const view = BrowserWindow.getAllWindows().find(win => win.webContents.getURL() === url).webContents;
+  assert.equal(status(session), 'needs_verification',session.messages.at(-1).content);
+  assert.doesNotMatch(session.messages.at(-1).content, /已经提交/);
+  assert.equal(session.checkpoint.browserEffects[0].receipt.confirmed, false);
+  const review = () => run.orchestrator.resumeTask(session.id,session.checkpoint.assistantMessageId);
+  assert.equal(status(await review()),'needs_verification');
+  await view.executeJavaScript('document.querySelector("p").innerText="提交成功 · 回执 R-304"');
+  assert.equal(status(await review()),'completed');
+  assert.equal(await view.executeJavaScript('window.submitCount'),1);
+});
+
 test('16. a late receipt can verify a resumed task without dispatching again', async ({ browser, origin }) => {
   const url = origin + '/fresh-receipt';
   await browser.navigate(url);
@@ -3092,6 +3133,10 @@ test('16. a receipt already visible before dispatch cannot pass even when regist
 const healthFixture = path.join(scratch, 'local-health-fixture.txt');
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (request.url === '/explicit-receipt') {
+    response.end('<form><button>提交表单</button></form><p>等待提交</p><script>window.submitCount=0; document.querySelector("form").onsubmit=e=>{e.preventDefault();window.submitCount++;document.querySelector("p").innerText="未提交成功，请重试";};</script>');
+    return;
+  }
   if (request.url === '/evidence-table') {
     response.end('<table><tr><td>海棠</td><td>K-507</td></tr><tr><td>海蓝</td><td>K-509</td></tr></table><p style="opacity:0">HIDDEN</p>');
     return;

@@ -2392,7 +2392,7 @@ async function handleBrowserControl(
     if (outcome === 'blocked') ctx.browserEffects?.release(effect.key);
     if (receiptCheck && outcome && outcome !== 'blocked') {
       const verified = await ctx.browserEngine.waitForText(receiptCheck.expected, Math.min(Number(args.timeoutMs) || 5500, 15000),
-        ctx.signal, receiptCheck.url);
+        ctx.signal, receiptCheck.url, 'receipt');
       snap = verified.snapshot;
       const confirmed = verified.found && isReceiptTab(ctx.browserEngine, originTabId);
       outcome = confirmed ? 'verified' : 'unknown';
