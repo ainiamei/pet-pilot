@@ -71,7 +71,10 @@ jobs:
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             ditto -x -k browser.zip .
           else
-            tar.exe -xf browser.zip
+            # Git Bash puts GNU tar ahead of the Windows ZIP-capable tools.
+            powershell.exe -NoLogo -NoProfile -NonInteractive -Command \
+              '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath browser.zip -DestinationPath .'
           fi
+          test -f "$executable"
           echo "PETPILOT_TEST_CHROME=$RUNNER_TEMP/$executable" >> "$GITHUB_ENV"
       - run: npm run test:tab-handoff
