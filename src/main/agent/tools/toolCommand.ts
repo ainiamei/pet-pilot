@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type { ToolExecutionContext } from './builtinTools';
+import { sanitizeCommandText } from '../commandOutput';
 import { type CheckEvent, commandKind, emptyTestRun } from '../projectVerification';
 import { isPlaceholderScript } from '../projectContext';
 import { resolveEffectiveSandboxMode } from '../execPolicy';
@@ -18,6 +20,38 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
     const placeholder = detected && isPlaceholderScript(command, ctx.currentCwd);
     const sandboxMode = resolveEffectiveSandboxMode(ctx.aiConfig);
     const allowNetwork = ctx.aiConfig.sandboxAllowNetwork ?? sandboxMode !== 'read-only';
+    const execute = async (escalated: boolean) => {
+      ctx.signal.throwIfAborted();
+      const live = ctx.beginCommand?.(command, escalated);
+      try {
+        const result = await ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
+          mode: escalated ? 'danger-full-access' : sandboxMode,
+          allowNetwork: escalated || allowNetwork,
+          signal: ctx.signal,
+          sanitizeOutput: true,
+          onOutputChunk: live?.write
+        });
+        // The original and any separately approved retry have distinct exit evidence.
+        ctx.onTerminalLog({
+          id: live?.id ?? randomUUID(),
+          timestamp: Date.now(),
+          cwd: result.newCwd,
+          command: sanitizeCommandText(command),
+          output: sanitizeCommandText(result.output),
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          sandboxed: result.sandboxed,
+          sandboxMode: result.sandboxMode,
+          sandboxViolation: result.sandboxViolation,
+          timedOut: result.timedOut,
+          aborted: result.aborted,
+          escalated
+        });
+        return result;
+      } finally {
+        live?.close();
+      }
+    };
     const res = await runCommandWithSandboxEscalation({
       command,
       signal: ctx.signal,
@@ -25,33 +59,11 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
       workspaceDir: ctx.workspaceDir,
       sandboxMode,
       allowNetwork,
-      runSandboxed: () =>
-        ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
-          mode: sandboxMode,
-          allowNetwork,
-          signal: ctx.signal
-        }),
-      runEscalated: () =>
-        ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
-          mode: 'danger-full-access',
-          allowNetwork: true,
-          signal: ctx.signal
-        }),
+      runSandboxed: () => execute(false),
+      runEscalated: () => execute(true),
       requestEscalation: ctx.authorizeSandboxEscalation
     });
 
-    ctx.onTerminalLog({
-      id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      timestamp: Date.now(),
-      cwd: res.newCwd,
-      command,
-      output: res.output,
-      exitCode: res.exitCode,
-      durationMs: res.durationMs,
-      sandboxed: res.sandboxed,
-      sandboxMode: res.sandboxMode,
-      sandboxViolation: res.sandboxViolation
-    });
     const detail = res.timedOut
       ? '执行超时。'
       : res.aborted
@@ -73,7 +85,7 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
     });
     return {
       ...res,
-      output: detail ? res.output + '\n' + detail : res.output,
+      output: sanitizeCommandText(detail ? res.output + '\n' + detail : res.output),
       ok,
       sandboxMode: res.sandboxMode ?? sandboxMode,
       allowNetwork

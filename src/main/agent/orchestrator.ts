@@ -1,3 +1,5 @@
+import type { LiveCommands } from './liveCommands';
+import { sanitizeCommandText } from './commandOutput';
 import { canonicalResearchUrl, searchResearchWeb } from '../research/publicWeb';
 import { offlineModelStatus } from '../models/offlineModels';
 import { offlineVisionReady } from '../models/offlineVision';
@@ -263,7 +265,18 @@ function blocksMutationRecovery(entry: TaskCheckpoint['recentActions'][number]):
     'run_app_skill', 'im_messenger', 'native_desktop_skill', 'personal_agenda', 'run_shell'].includes(entry.tool) || /^(?:mcp|plugin)__/.test(entry.tool);
 }
 
+function commandDisplayArgs(name: string, args: Record<string, unknown>) {
+  if (name === 'run_shell' && typeof args.command === 'string') {
+    return { ...args, command: sanitizeCommandText(args.command) };
+  }
+  if (name === 'verify_project' && typeof args.customCommand === 'string') {
+    return { ...args, customCommand: sanitizeCommandText(args.customCommand) };
+  }
+  return args;
+}
+
 export class AgentOrchestrator {
+  private readonly liveCommands?: LiveCommands;
   private store: AppStore;
   private osDriver: OSDriver;
   private somAnnotator: SoMAnnotator;
@@ -304,6 +317,7 @@ export class AgentOrchestrator {
   private memoryWrites = Promise.resolve();
 
   constructor(deps: {
+    liveCommands?: LiveCommands;
     store: AppStore;
     osDriver: OSDriver;
     somAnnotator: SoMAnnotator;
@@ -328,6 +342,7 @@ export class AgentOrchestrator {
     adaptiveToolWindow?: boolean;
     readOnlyChatWorker?: boolean;
   }) {
+    this.liveCommands = deps.liveCommands;
     this.tabHandoff = deps.tabHandoff;
     this.failureLearning = deps.failureLearning;
     this.adaptiveToolWindow = deps.adaptiveToolWindow !== false;
@@ -2555,13 +2570,14 @@ ${message.attachmentDescription}` : '';
           const callEntry: ToolCallEntry = {
             id: tc.id,
             name: tc.name,
-            args: parsedArgs,
+            args: commandDisplayArgs(tc.name, parsedArgs),
             harnessBrowserOrigin: tc.name === 'browser_control' && !restricted && !handoffOrigin && !this.browserEngine.isUsingExternalCdp()
               ? browserOrigin(this.browserEngine.getActiveTaskUrl()) : undefined,
             status: 'running'
           };
           assistantMsg.toolCalls = assistantMsg.toolCalls || [];
-          assistantMsg.toolCalls.push(callEntry);
+          const toolIndex = assistantMsg.toolCalls.push(callEntry) - 1;
+          const commandTarget = { sessionId: session.id, messageId: assistantMsg.id, toolId: tc.id, toolIndex };
           this.onSessionUpdate(session);
 
           const phase = this.phaseForTool(tc.name);
@@ -2573,7 +2589,7 @@ ${message.attachmentDescription}` : '';
                 : tc.name === 'os_script'
                   ? `系统脚本直控 (${String(parsedArgs.language || '')})`
                   : tc.name === 'run_shell'
-                    ? `终端: ${String(parsedArgs.command || '').slice(0, 30)}`
+                    ? '正在运行命令…'
                     : tc.name.startsWith('mcp__')
                       ? `🔌 MCP 插件: ${tc.name.replace(/^mcp__/, '')}`
                       : tc.name.startsWith('plugin__')
@@ -2627,7 +2643,7 @@ ${message.attachmentDescription}` : '';
               }
               if (preHook.updatedArgs) {
                 parsedArgs = preHook.updatedArgs;
-                callEntry.args = parsedArgs;
+                callEntry.args = commandDisplayArgs(tc.name, parsedArgs);
               }
             }
             if (firstReadTools && (!firstReadTools.has(requested.name) || mutating)) {
@@ -3134,9 +3150,16 @@ ${message.attachmentDescription}` : '';
                   }
                   this.onSessionUpdate(session!);
                 },
+                beginCommand: this.liveCommands && ((command, escalated) => {
+                  // A verification or retry may have just dismissed a modal approval.
+                  this.onPresenceChange({ phase: 'coding', statusText: '正在运行命令…',
+                    sessionId: session!.id, plan: session!.plan });
+                  if (assistantMsg.assistedExecution) this.onSessionUpdate(session!);
+                  return this.liveCommands!.begin(commandTarget, command, escalated);
+                }),
                 onTerminalLog: (log) => {
                   session!.terminalLogs = session!.terminalLogs || [];
-                  session!.terminalLogs.unshift(log);
+                  session!.terminalLogs.unshift({ ...log, messageId: assistantMsg.id, toolId: tc.id, toolIndex });
                   if (session!.terminalLogs.length > 30) {
                     session!.terminalLogs = session!.terminalLogs.slice(0, 30);
                   }

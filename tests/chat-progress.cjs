@@ -1,0 +1,386 @@
+// Isolated Electron window from spotlight-dispatch. Use the actual workbench, preload and
+// command stream. Only the session transport and clipboard destination are test fixtures.
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { ipcMain } = require('electron');
+const { buildSync } = require('esbuild');
+
+const target = { sessionId: 'live-A', messageId: 'shared-reply', toolId: 'shared-call', toolIndex: 1 };
+const command = 'node progress-task.cjs';
+const commandTool = { id: target.toolId, name: 'run_shell', status: 'running', args: { command } };
+const read = { id: 'read', name: 'read_file', status: 'done', args: { path: 'notes.md' } };
+const session = (id, tool, patch = {}) => ({
+  id,
+  title: '工作区 ' + id,
+  plan: [
+    { title: '准备资料', status: 'done' },
+    { title: '检查内容', status: 'in_progress' },
+    { title: '交付', status: 'pending' }
+  ],
+  messages: [
+    { id: 'question', role: 'user', content: '核对当前任务', createdAt: Date.now() },
+    {
+      id: target.messageId,
+      role: 'assistant',
+      executionId: 'task-' + id,
+      runStatus: 'running',
+      content: '',
+      createdAt: Date.now(),
+      toolCalls: [read, tool],
+      ...patch
+    }
+  ]
+});
+
+function processFixture(scratch, stream) {
+  // Each input advances one stage. Assertions never depend on the relative timing of two OS pipes.
+  const file = path.join(scratch, 'progress-task.cjs');
+  fs.writeFileSync(
+    file,
+    [
+      "process.stdout.write('第一行\\n第二行\\n第三行\\n' + 'x'.repeat(190) + '\\nSTDOUT-就绪\\n');",
+      "process.stdin.once('data', () => {",
+      "  process.stderr.write('STDERR-诊断 <img data-fixture=unsafe>\\n');",
+      "  process.stdin.once('data', () => process.exit(0));",
+      '});'
+    ].join('\n')
+  );
+  const child = spawn(process.execPath, [file], {
+    cwd: scratch,
+    windowsHide: true,
+    stdio: 'pipe',
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_OPTIONS: '' }
+  });
+  const result = { child, output: '', code: undefined };
+  for (const name of ['stdout', 'stderr']) {
+    child[name].setEncoding('utf8');
+    child[name].on('data', (chunk) => {
+      result.output += chunk;
+      stream.write(chunk, name);
+    });
+  }
+  child.once('close', (code) => {
+    result.code = code;
+  });
+  return result;
+}
+
+module.exports = async function checkChatProgress(win, root, scratch, copied) {
+  const wc = win.webContents;
+  const js = (source) => wc.executeJavaScript(source);
+  const select = (selector) => 'document.querySelector(' + JSON.stringify(selector) + ')';
+  const text = (selector) => js(select(selector) + '?.textContent || ""');
+  const until = async (predicate, label) => {
+    for (let i = 0; i < 150; i++) {
+      if (await predicate()) return;
+      await delay(15);
+    }
+    assert.fail(label + '\n' + (await js('document.body.innerText.slice(-1200)')));
+  };
+  const keyboard = async (selector) => {
+    const node = select(selector);
+    await until(() => js('!!' + node), 'Missing button ' + selector);
+    await js(node + '.focus()');
+    assert.equal(await js('document.activeElement === ' + node), true, selector);
+    for (const type of ['keyDown', 'keyUp']) {
+      await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+        type,
+        key: 'Enter',
+        code: 'Enter',
+        text: type === 'keyDown' ? '\r' : '',
+        windowsVirtualKeyCode: 13
+      });
+    }
+  };
+  const copy = async (selector, expected) => {
+    const count = copied.length;
+    await keyboard(selector);
+    await until(() => copied.length > count, 'No copy receipt for ' + selector);
+    assert.deepEqual(copied.slice(count), [expected]);
+  };
+  const settle = () =>
+    js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+  const switchTo = async (id) => {
+    wc.send('pet:command', { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: id });
+    await until(async () => (await text('.topbar-title span')) === '工作区 ' + id, 'Switch to ' + id);
+  };
+  const fits = async (selector) => {
+    assert.ok(
+      await js(
+        '(() => { const node=' +
+          select(selector) +
+          '; const box=node.getBoundingClientRect();' +
+          'return innerWidth <= 390 && box.left >= 0 && box.right <= innerWidth && node.scrollWidth <= node.clientWidth; })()'
+      ),
+      selector
+    );
+  };
+  const bundle = path.join(scratch, 'live-commands.cjs');
+  buildSync({
+    entryPoints: [path.join(root, 'src/main/agent/liveCommands.ts')],
+    bundle: true,
+    platform: 'node',
+    outfile: bundle
+  });
+  const { LiveCommands } = require(bundle);
+  const live = new LiveCommands((frame) => wc.send('pilot:live-command', frame));
+  const current = () => live.read(target.sessionId, target.messageId);
+  const initial = Promise.withResolvers();
+  const requests = [];
+  const primary = session(target.sessionId, commandTool);
+  const earlier = '查看之前的记录';
+  primary.messages.unshift(
+    { id: 'previous', role: 'user', content: earlier, createdAt: 1 },
+    { id: 'history', role: 'assistant', content: '这里是之前的记录。'.repeat(140), createdAt: 2 }
+  );
+  const other = session('live-B', {
+    id: target.toolId,
+    name: 'read_file',
+    status: 'running',
+    args: { path: '任务说明.md' }
+  });
+  const handlers = {
+    'pilot:get-init-state': () => ({
+      sessions: [primary, other],
+      permissions: { platform: 'win32' }
+    }),
+    'pilot:claude-commands-list': () => [],
+    'pilot:background-tasks': () => [],
+    'pilot:turn-checkpoint-record': () => true,
+    'pilot:get-queued-turns': () => ({ ok: true, turns: [] }),
+    'pilot:get-live-command': (_event, sessionId, messageId) => {
+      requests.push([sessionId, messageId]);
+      if (requests.length === 1) return initial.promise;
+      return live.read(sessionId, messageId);
+    }
+  };
+  win.setSize(390, 710);
+  await win.loadFile(path.join(scratch, 'chat.html'));
+  for (const [channel, handler] of Object.entries(handlers)) ipcMain.handle(channel, handler);
+  wc.debugger.attach();
+  let stream, worker;
+  const panel = '.live-command';
+  const output = panel + ' .command-output';
+  try {
+    await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+    await js("document.documentElement.dataset.theme='dark'; window.showLiveConversation()");
+    await until(() => requests.length, 'Subscribe to live commands');
+    assert.deepEqual(requests[0], [target.sessionId, target.messageId]);
+    // A different message, session, reused tool ID or tool index is never a match.
+    for (const mismatch of [
+      { sessionId: 'live-B' },
+      { messageId: 'old' },
+      { toolId: 'other' },
+      { toolIndex: 0 }
+    ]) {
+      wc.send('pilot:live-command', {
+        ...target,
+        ...mismatch,
+        commandId: 'wrong',
+        command: 'wrong command',
+        sequence: 0,
+        startedAt: Date.now(),
+        output: 'FOREIGN-OUTPUT',
+        truncated: false,
+        escalated: false,
+        closed: false
+      });
+      await settle();
+      assert.equal(await js('!!' + select(panel)), false, JSON.stringify(mismatch));
+    }
+    stream = live.begin(target, command, false);
+    const start = current();
+    await until(() => js('!!' + select(panel)), 'Show command before its first output');
+    const chat = select('.chat-scroll');
+    await js(chat + '.scrollTop = 0');
+    await until(() => js('!!' + select('.chat-jump')), 'Jump action while viewing earlier messages');
+    await copy('[aria-label="复制提问"]', earlier);
+    worker = processFixture(scratch, stream);
+    await until(async () => (await text(output)).includes('STDOUT-就绪'), 'stdout before process exit');
+    assert.equal(worker.code, undefined);
+    initial.resolve(start);
+    await settle();
+    assert.match(await text(output), /STDOUT-就绪/);
+    assert.equal(await js(select(panel) + '.dataset.commandId'), stream.id);
+    assert.equal(await text(panel + ' .command-text'), command);
+    assert.doesNotMatch(await text(output), /第一行/);
+    assert.equal(await js(chat + '.scrollTop'), 0, 'Copying and new output must not interrupt reading');
+    await keyboard('.chat-jump');
+    await until(() => js('!' + select('.chat-jump')), 'Resume following the active turn with Enter');
+    const toggle = panel + ' [data-action="toggle-output"]';
+    await keyboard(toggle);
+    await until(async () => (await text(output)).includes('第一行'), 'Expand retained output with Enter');
+    assert.equal(await js(select(toggle) + ".getAttribute('aria-expanded')"), 'true');
+    await fits(panel);
+    await copy(panel + ' [data-action="copy-command"]', command);
+    await js(`(() => {
+      const text=${select(output)}.firstChild;
+      getSelection().setBaseAndExtent(text,0,text,3);
+    })()`);
+    await settle();
+    worker.child.stdin.write('next\n');
+    await until(() => current()?.output.includes('STDERR-诊断'), 'Receive stderr while selecting text');
+    await settle();
+    assert.equal(await js('String(getSelection())'), '第一行');
+    await js('getSelection().removeAllRanges()');
+    await until(async () => (await text(output)).includes('STDERR-诊断'), 'stderr before process exit');
+    assert.equal(worker.code, undefined);
+    assert.equal(await js('!!document.querySelector(".live-command img")'), false);
+    await copy(panel + ' [data-action="copy-output"]', current().output);
+    console.log(
+      'PASS 15. A real child streams stdout and stderr through preload, with keyboard expansion and copy'
+    );
+
+    await switchTo('live-B');
+    await until(
+      async () => /读取文件.*任务说明/.test(await text('.turn-progress .response-status')),
+      'Ordinary tool progress'
+    );
+    assert.match(await text('.turn-plan-progress'), /1\s*\/\s*3.*检查内容/);
+    const retained = current();
+    wc.send('pilot:live-command', retained);
+    await settle();
+    assert.doesNotMatch(await text('body'), /STDOUT|STDERR|FOREIGN-OUTPUT/);
+    await fits('.turn-progress');
+    const browser = (action, label, status = 'running') => {
+      wc.send(
+        'pilot:session-updated',
+        session(other.id, {
+          id: target.toolId,
+          name: 'browser_control',
+          status,
+          args: { action, label, text: 'PRIVATE-TEXT', value: 'PRIVATE-VALUE' }
+        })
+      );
+    };
+    const status = () => text('.turn-progress .response-status');
+    browser('click_ref', '查看订单');
+    await until(async () => /点击.*查看订单/.test(await status()), 'Browser click progress');
+    browser('fill_ref', '收货地址');
+    await until(async () => /填写.*收货地址/.test(await status()), 'Browser input progress');
+    assert.doesNotMatch(await text('.turn-progress'), /PRIVATE-TEXT|PRIVATE-VALUE/);
+    browser('click_ref', '提交订单', 'awaiting_approval');
+    wc.send('pilot:presence', {
+      sessionId: other.id,
+      phase: 'approval_needed',
+      pendingApproval: { id: 'review', sessionId: other.id, title: '核对订单金额', detail: '确认后再继续' }
+    });
+    await until(
+      async () => /等待审批.*提交订单.*核对订单金额/.test(await status()),
+      'Approval target and reason'
+    );
+    wc.send('pilot:live-command', { ...retained, sessionId: other.id });
+    await settle();
+    assert.equal(await js('!!' + select(panel)), false, 'An unapproved tool must not display output');
+    await fits('.turn-progress');
+    await switchTo(target.sessionId);
+    await until(async () => (await text(output)).includes('STDERR-诊断'), 'Restore current command snapshot');
+    assert.doesNotMatch(await text('body'), /提交订单|核对订单金额|等待审批/);
+    worker.child.stdin.end('finish\n');
+    await until(() => worker.code !== undefined, 'Close child process');
+    assert.equal(worker.code, 0);
+    stream.close();
+    await until(() => js('!' + select(panel)), 'Closed stream must be removed immediately');
+    wc.send('pilot:live-command', retained);
+    await settle();
+    assert.equal(await js('!!' + select(panel)), false, 'Late output resurrected a closed command');
+    const background = live.begin(target, 'node pending.cjs ' + 'x'.repeat(2400), false);
+    background.write('BACKGROUND-STREAM', 'stdout');
+    await until(async () => (await text(output)).includes('BACKGROUND-STREAM'), 'Second command is visible');
+    assert.match(await text(panel), /命令已截短/);
+    assert.equal(await js('!!' + select(panel + ' [data-action="copy-command"]')), false);
+    await copy(panel + ' [data-action="copy-output"]', 'BACKGROUND-STREAM');
+    await fits(panel);
+    await switchTo('live-B');
+    background.close();
+    await switchTo(target.sessionId);
+    await settle();
+    assert.equal(await js('!!' + select(panel)), false, 'Switching back resurrected an inactive command');
+    console.log('PASS 16. Cross-session, unrelated calls, late snapshots and closed streams stay isolated');
+
+    const stopped = session(target.sessionId, commandTool, {
+      runStatus: 'stopped',
+      content: '已停止执行',
+      toolCalls: [
+        read,
+        { ...commandTool, status: 'done', result: '已执行' },
+        { ...commandTool, id: 'timeout', status: 'error', result: '达到时限' },
+        { ...commandTool, id: 'cancel', status: 'error', result: '执行中断' }
+      ]
+    });
+    const log = {
+      id: stream.id,
+      messageId: target.messageId,
+      toolId: target.toolId,
+      toolIndex: target.toolIndex,
+      command,
+      output: worker.output.trim(),
+      cwd: scratch,
+      timestamp: start.startedAt,
+      exitCode: 0,
+      durationMs: 350
+    };
+    const wrongLog = { ...log, output: 'UNRELATED-LOG', command: 'unrelated task' };
+    stopped.terminalLogs = [
+      { ...wrongLog, id: 'unbound', messageId: undefined, toolId: undefined, toolIndex: undefined },
+      { ...wrongLog, id: 'old', messageId: 'other-reply' },
+      { ...wrongLog, id: 'wrong-call', toolId: 'other-tool' },
+      { ...wrongLog, id: 'reused', toolIndex: 0 },
+      log,
+      {
+        ...log,
+        id: 'timed-out',
+        toolId: 'timeout',
+        toolIndex: 2,
+        output: '等待超时',
+        timedOut: true,
+        exitCode: 124
+      },
+      {
+        ...log,
+        id: 'interrupted',
+        toolId: 'cancel',
+        toolIndex: 3,
+        output: '用户停止',
+        aborted: true,
+        exitCode: 130
+      }
+    ];
+    await js("document.documentElement.dataset.theme='light'");
+    wc.send('pilot:session-updated', stopped);
+    await until(async () => (await text('.msg-assistant')).includes('已停止执行'), 'Show stopped turn');
+    wc.send('pilot:live-command', {
+      ...retained,
+      sequence: retained.sequence + 5,
+      output: 'STALE-AFTER-STOP'
+    });
+    await settle();
+    assert.equal(await js('!!' + select(panel)), false);
+    await keyboard('.turn-activity > summary');
+    await until(
+      () => js('document.querySelectorAll(".terminal-result").length === 3'),
+      'Render only matching historical logs'
+    );
+    const result = (id) => '.terminal-result[data-command-id="' + id + '"]';
+    assert.match(await text(result(stream.id) + ' .command-state'), /完成|成功|退出码 0/);
+    assert.match(await text(result('timed-out') + ' .command-state'), /超时/);
+    assert.match(await text(result('interrupted') + ' .command-state'), /已取消|中断|已停止/);
+    assert.doesNotMatch(await text('body'), /UNRELATED-LOG|STALE-AFTER-STOP/);
+    assert.equal(await js('!!document.querySelector(".terminal-result img")'), false);
+    await fits(result(stream.id));
+    await copy(result(stream.id) + ' [data-action="copy-output"]', log.output);
+    await copy(result('interrupted') + ' [data-action="copy-output"]', '用户停止');
+    console.log(
+      'PASS 17. Completed, timed-out and interrupted commands retain only the correct copyable results'
+    );
+  } finally {
+    initial.resolve(null);
+    stream?.close();
+    if (worker && worker.code === undefined) worker.child.kill();
+    wc.debugger.detach();
+    for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel);
+  }
+};

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorkerStatus, ToolCallEntry } from '../../../shared/types';
 import { ComposerCommands } from './ComposerCommands';
 import { ResearchOptionsPanel } from './ResearchOptionsPanel';
@@ -13,6 +13,7 @@ import { WindowedMessage } from './WindowedMessage';
 import { HunkApprovalModal } from './HunkApprovalModal';
 import { ProjectChecks } from './ProjectChecks';
 import { TurnQueue } from './TurnQueue';
+import { CommandPanel, commandOutcome, hasTextSelection, ResponseStatus, TurnProgress } from './TurnProgress';
 
 function extractPatchBlockFromMessage(msg: ChatMessage): string | null {
   const fromTool = msg.toolCalls?.find((tc) => tc.name === 'apply_patch' && typeof tc.args?.patch === 'string');
@@ -161,13 +162,6 @@ function ChatPrompt({ content, attachments, sourceContext, notify }:
   </div>;
 }
 
-function ResponseStatus({ text, waiting = true }: { text: string; waiting?: boolean }) {
-  return <div className="response-status" role="status" aria-atomic="true">
-    <span className={waiting ? 'response-indicator' : 'response-indicator paused'} aria-hidden="true" />
-    <span>{text}</span>
-  </div>;
-}
-
 function ElapsedTime({ startedAt }: { startedAt: number }) {
   const [elapsed, setElapsed] = useState(() => Date.now() - startedAt);
   useEffect(() => {
@@ -264,23 +258,31 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
   </div>;
 }
 
-function ToolRecord({ tool, message, sessionId, model }: { tool: ToolCallEntry; message: ChatMessage; sessionId: string; model: WorkbenchState }) {
+function ToolRecord({ tool, toolIndex, message, sessionId, model }: {
+  tool: ToolCallEntry; toolIndex: number; message: ChatMessage; sessionId: string; model: WorkbenchState;
+}) {
   const [open, setOpen] = useState(false);
   const { badge, summary } = describeToolCall(tool);
-  const status = tool.status === 'running' ? '执行中' : tool.status === 'awaiting_approval' ? '待审批' :
-    tool.status === 'error' ? '失败' : '完成';
-  return <details className="tool-card" onToggle={(event) => setOpen(event.currentTarget.open)}>
+  const logs = model.currentSession?.id === sessionId ? model.currentSession.terminalLogs?.filter((log) =>
+    log.messageId === message.id && log.toolId === tool.id && log.toolIndex === toolIndex) ?? [] : [];
+  const command = tool.name === 'run_shell' && logs[0];
+  const outcome = command && commandOutcome(command);
+  const status = message.runStatus === 'running' && tool.status === 'running' ? '执行中' :
+    message.runStatus === 'running' && tool.status === 'awaiting_approval' ? '待审批' :
+    outcome && outcome !== '完成' ? outcome : tool.status === 'error' ? '失败' :
+    tool.status === 'done' || outcome ? '完成' : '未确认';
+  return <><details className="tool-card" onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary className="tool-header">
-      <WorkbenchIcon name={tool.status === 'error' ? 'alert' : tool.status === 'done' ? 'check' : 'activity'} />
+      <WorkbenchIcon name={status === '完成' ? 'check' : status === '执行中' || status === '待审批' ? 'activity' : 'alert'} />
       <span className="tool-name">{badge.replace(/^(?:\p{Extended_Pictographic}|\uFE0F|\s)+/u, '')}</span>
-      {summary && <span className="tool-summary-arg" title={summary}>{summary}</span>}
+      {!command && summary && <span className="tool-summary-arg" title={summary}>{summary}</span>}
       <span className="tool-meta">{status}{tool.durationMs !== undefined ? ` · ${tool.durationMs} ms` : ''}</span>
       <WorkbenchIcon name="down" />
     </summary>
     {open && <div className="tool-body">
       <strong>调用参数</strong>
       <pre>{JSON.stringify(tool.args, null, 2)}</pre>
-      {tool.result && <><strong>执行返回</strong><pre>{tool.result}</pre></>}
+      {tool.result && !logs.some((log) => log.output === tool.result) && <><strong>执行返回</strong><pre>{tool.result}</pre></>}
       {model.desktopAvailable && message.runStatus !== 'running' && (
         <button type="button" className="link-btn" aria-pressed={message.wrongActionToolId === tool.id} onClick={async () => {
           try {
@@ -291,7 +293,9 @@ function ToolRecord({ tool, message, sessionId, model }: { tool: ToolCallEntry; 
         }}>{message.wrongActionToolId === tool.id ? '撤销这一步的反馈' : '标记这一步误操作'}</button>
       )}
     </div>}
-  </details>;
+  </details>
+  {logs.map((log) => <CommandPanel key={log.id} record={log} notify={model.flashBanner} />)}
+  </>;
 }
 
 function TurnActivity({ message, sessionId, plan, workers, model }: {
@@ -312,12 +316,12 @@ function TurnActivity({ message, sessionId, plan, workers, model }: {
     </summary>
     {open && <div className="activity-details">
       {plan.length > 0 && <ol className="activity-plan" aria-label="执行计划">{plan.map((step, index) => (
-        <li key={index}>{step.title} <span>{step.status === 'done' ? '完成' : step.status === 'in_progress' ? '执行中' : '待执行'}</span></li>
+        <li key={index}>{step.title} <span>{step.status === 'done' ? '完成' : step.status === 'in_progress' ? '执行中' : step.status === 'failed' ? '失败' : '待执行'}</span></li>
       ))}</ol>}
       {workers.length > 0 && <ul className="activity-workers" aria-label="并行任务">{workers.map((worker) => (
         <li key={worker.id}>{worker.title} <span>{worker.stepText}</span></li>
       ))}</ul>}
-      {message.toolCalls?.map((tool) => <ToolRecord key={tool.id} tool={tool} message={message} sessionId={sessionId} model={model} />)}
+      {message.toolCalls?.map((tool, toolIndex) => <ToolRecord key={toolIndex + ':' + tool.id} tool={tool} toolIndex={toolIndex} message={message} sessionId={sessionId} model={model} />)}
       {model.desktopAvailable && count > 0 && !running && <div className="turn-recovery">
         <button type="button" className="link-btn" aria-pressed={Boolean(message.wrongAction)} onClick={async () => {
           try {
@@ -440,14 +444,17 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
     if (viewport) viewport.scrollTop = viewport.scrollHeight;
   };
   useLayoutEffect(followLatest, [currentSessionId]);
+  const followProgress = useCallback(() => {
+    const viewport = scroller.current;
+    if (!viewport || !followTail.current || hasTextSelection(viewport)) return;
+    if (viewport.querySelector('.command-panel[data-expanded="true"]:focus-within')) return;
+    viewport.scrollTop = viewport.scrollHeight;
+  }, []);
   useLayoutEffect(() => {
     if (!followTail.current) return;
-    const frame = requestAnimationFrame(() => {
-      const viewport = scroller.current;
-      if (followTail.current && viewport) viewport.scrollTop = viewport.scrollHeight;
-    });
+    const frame = requestAnimationFrame(followProgress);
     return () => cancelAnimationFrame(frame);
-  }, [currentSession?.messages, pendingTurn, scheduledTurn, approval, runStatusText]);
+  }, [currentSession?.messages, pendingTurn, scheduledTurn, approval, runStatusText, followProgress]);
 
   return (
     <>
@@ -626,7 +633,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
         className="chat-scroll"
         onScroll={(event) => {
           const viewport = event.currentTarget;
-          const nearTail = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 56;
+          const nearTail = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 12;
           if (followTail.current === nearTail) return;
           followTail.current = nearTail;
           setAwayFromTail(!nearTail);
@@ -674,7 +681,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
           </div>
         )}
         {currentSession?.messages.map((msg, index, history) => (
-          <WindowedMessage key={msg.id} defer={history.length > 80 && index < history.length - 12}
+          <WindowedMessage key={currentSession.id + ':' + msg.id} defer={history.length > 80 && index < history.length - 12}
             estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
             {() => msg.role === 'user' ? <ChatPrompt {...msg} notify={flashBanner} /> : (
               <div className="msg-assistant">
@@ -684,8 +691,9 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                     {msg.durationMs ? <span>{(msg.durationMs / 1000).toFixed(1)}s</span> : null}
                   </div>
                 )}
-                {msg.runStatus === 'running' && (
-                  <ResponseStatus text={runStatusText} waiting={!approval} />
+                {msg.runStatus === 'running' && msg.id === latestTurn?.id && (
+                  <TurnProgress message={msg} sessionId={currentSession.id} plan={activePlan}
+                    fallback={runStatusText} approval={approval?.title} notify={flashBanner} follow={followProgress} />
                 )}
                 <TurnActivity message={msg} sessionId={currentSession.id} model={model}
                   plan={msg.id === latestTurn?.id && msg.runStatus === 'running' ? activePlan : []}

@@ -1,5 +1,6 @@
 import { exec, execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { CommandTextFilter } from '../agent/commandOutput';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
@@ -19,6 +20,8 @@ export interface ShellSandboxOptions {
   extraWritablePaths?: string[];
   envPolicy?: ShellEnvPolicyConfig;
   timeoutMs?: number;
+  /** Filter the two streams before cutting excerpts. The live callback has its own stream filter. */
+  sanitizeOutput?: boolean;
   signal?: AbortSignal;
   onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
 }
@@ -253,9 +256,16 @@ export class StatefulWorkspaceTools {
         stdio: ['ignore', 'pipe', 'pipe']
       });
 
+      const filters = opts.sanitizeOutput
+        ? {
+            stdout: new CommandTextFilter((text) => stdout.append(text)),
+            stderr: new CommandTextFilter((text) => stderr.append(text))
+          }
+        : undefined;
       const receive = (chunk: string, stream: 'stdout' | 'stderr') => {
         if (!chunk || finished) return;
-        (stream === 'stdout' ? stdout : stderr).append(chunk);
+        if (filters) filters[stream].write(chunk);
+        else (stream === 'stdout' ? stdout : stderr).append(chunk);
         if (!stopped) opts.onOutputChunk?.(chunk, stream);
       };
       const reader = new WorkingDirectoryReader(marker, currentCwd, (text) => receive(text, 'stdout'));
@@ -270,6 +280,8 @@ export class StatefulWorkspaceTools {
         clearTimeout(hardKill);
         clearTimeout(release);
         reader.finish();
+        filters?.stdout.finish();
+        filters?.stderr.finish();
         finished = true;
         const timedOut = stopped === 'timeout';
         const status = timedOut ? `[命令超时，已等待 ${timeoutMs}ms]` : stopped ? cancelled : '';
@@ -329,7 +341,7 @@ export class StatefulWorkspaceTools {
       const onAbort = () => stop('aborted');
       opts.signal?.addEventListener('abort', onAbort, { once: true });
       child.on('error', (error) => {
-        stderr.append('\n' + error.message);
+        receive('\n' + error.message, 'stderr');
         finalize(1);
       });
       child.on('close', (code) => finalize(code ?? 1));

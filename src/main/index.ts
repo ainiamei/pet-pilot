@@ -49,6 +49,7 @@ import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type TaskIn
 import { recordRegression } from './agent/regressionFeedback';
 import { queueHarnessReplay } from './agent/harnessLearning';
 import { chatMode } from './agent/queuedTurns';
+import { LiveCommands } from './agent/liveCommands';
 import { readGeneratedImage } from './agent/localImageTurn';
 import { HarnessMemory } from './agent/harnessMemory';
 import { HarnessReplayGate } from './agent/harnessReplay';
@@ -198,6 +199,10 @@ let morningBriefTimer: ReturnType<typeof setInterval> | undefined;
 
 let petWindow: BrowserWindow | null = null;
 let workbenchWindow: BrowserWindow | null = null;
+const liveCommands = new LiveCommands((event) => {
+  const contents = workbenchWindow?.webContents;
+  if (contents && !contents.isDestroyed()) contents.send('pilot:live-command', event);
+});
 let spotlightWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
@@ -1748,6 +1753,8 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
   // Queue bodies belong to the local workbench. Other windows receive only list metadata.
   const fromWorkbench = (event: Electron.IpcMainInvokeEvent) =>
     event.sender === workbenchWindow?.webContents && event.senderFrame === event.sender.mainFrame;
+  ipcMain.handle('pilot:get-live-command', (event, sessionId: unknown, messageId: unknown) =>
+    fromWorkbench(event) ? liveCommands.read(sessionId, messageId) : null);
   ipcMain.handle('pilot:get-queued-turns', (event, sessionId: unknown) =>
     fromWorkbench(event) ? durableTasks.getQueuedTurns(sessionId) : { ok: false, error: '请在工作台查看排队消息。' });
   ipcMain.handle('pilot:change-queued-turn', (event, input: unknown) =>
@@ -2495,6 +2502,7 @@ app.whenReady().then(() => {
   pluginManager.syncMcpServers(store.getSettings().mcpServers || []).catch(() => {});
 
   orchestrator = new AgentOrchestrator({
+    liveCommands,
     tabHandoff,
     failureLearning,
     store,
@@ -2547,7 +2555,7 @@ app.whenReady().then(() => {
     (title, dueAt) => store.addTodo({ title, dueAt }));
   personalAgenda = new PersonalAgendaConnector(osDriver, windowsAgenda);
   const isolatedOrchestrator = (options: { research?: boolean; chat?: boolean } = {}) => new AgentOrchestrator({
-    store, osDriver, somAnnotator, browserEngine: new SemanticBrowserEngine(), pluginManager, knowledgeBase,
+    liveCommands, store, osDriver, somAnnotator, browserEngine: new SemanticBrowserEngine(), pluginManager, knowledgeBase,
     researchBrowser: options.research ? browserEngine : undefined,
     readOnlyChatWorker: options.chat,
     getPetWindow: () => null, getWorkbenchWindow: () => null,

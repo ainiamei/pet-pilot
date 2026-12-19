@@ -1,4 +1,5 @@
 import type { ImJournal } from '../imMessengerTool';
+import type { CommandStream } from '../liveCommands';
 import { BrowserWindow } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -138,6 +139,7 @@ export interface ToolExecutionContext {
   onPlanUpdate: (steps: PlanStep[]) => void;
   onSwarmProgress?: (workers: SubAgentWorkerStatus[]) => void;
   onScreenAction: (rec: ScreenActionRecord) => void;
+  beginCommand?: (command: string, escalated: boolean) => CommandStream;
   onTerminalLog: (log: TerminalLogRecord) => void;
   onFileDiff: (diff: FileDiffRecord) => void;
   userPromptHint?: string;

@@ -128,6 +128,25 @@ test('ordinary marker-like output cannot redirect the next command or disappear'
   assert.equal(fs.realpathSync.native(result.newCwd), fs.realpathSync.native(scratch));
 });
 
+test('agent command records redact before stdout and stderr are shortened', async () => {
+  const command = fixture(
+    'secret.cjs',
+    [
+      "console.log('BEGIN');",
+      "console.log('Authorization: Bearer '+ 'keep_this_out'.repeat(2550));",
+      "console.error('api_key='+ 'hidden_key_value'.repeat(2048));",
+      "console.error('FAIL: real diagnostic');",
+      'process.exitCode = 42;'
+    ].join('\n')
+  );
+  const result = await run(command, { sanitizeOutput: true });
+  assert.equal(result.exitCode, 42);
+  assert.match(result.output, /BEGIN/);
+  assert.match(result.output, /FAIL: real diagnostic/);
+  assert.doesNotMatch(result.output, /keep_this_out|hidden_key_value/);
+  assert.ok(result.output.length <= 6000);
+});
+
 test('a passing log filter cannot hide a failing test process', async () => {
   const fail = fixture('fail.cjs', "console.log('validation failed'); process.exitCode = 17;");
   const result = await run(fail + (win ? ' | Out-String' : ' | cat'), {

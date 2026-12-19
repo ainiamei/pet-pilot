@@ -1,0 +1,147 @@
+.turn-progress {
+  min-width: 0;
+  margin-bottom: 4px;
+}
+
+.turn-progress .response-status {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 13px;
+}
+
+.turn-plan-progress {
+  margin: 1px 0 6px 18px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.command-panel {
+  min-width: 0;
+  max-width: 100%;
+  margin-block: 6px 10px;
+  padding: 6px 10px 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+
+.command-panel header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-bottom: 4px;
+  color: var(--muted);
+}
+
+.command-state {
+  color: var(--success-text);
+  font-weight: 600;
+}
+
+.live-command .command-state {
+  color: var(--accent-text);
+}
+
+.command-state[data-error='true'] {
+  color: var(--danger-text);
+}
+
+.command-panel button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 26px;
+  min-height: 26px;
+  padding-inline: 5px;
+  color: var(--muted);
+  font: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.command-panel button:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.command-panel button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.command-panel button:focus-visible,
+.command-panel pre:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.command-panel button .wb-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.command-panel button[aria-expanded] {
+  margin-inline-start: auto;
+}
+
+.command-panel button[aria-expanded='true'] .wb-icon {
+  transform: rotate(180deg);
+}
+
+.command-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+}
+
+.command-text,
+.command-output {
+  max-height: 5.2em;
+  padding-block: 3px;
+  font:
+    12px/1.55 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  scrollbar-width: thin;
+  user-select: text;
+}
+
+.command-text {
+  color: var(--text);
+}
+
+.command-text::before {
+  content: '$ ';
+  color: var(--muted);
+}
+
+.command-output[data-expanded='true'] {
+  max-height: min(34vh, 330px);
+}
+
+.command-stream {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.command-truncated {
+  color: var(--muted);
+  margin-top: 4px;
+}

@@ -6,6 +6,7 @@ import { loadAgentSkillBody } from '../agentSkillsLoader';
 import { appendAuditEntry } from '../auditTrailStore';
 import { sharedBackgroundSubagentManager } from '../backgroundSubagentManager';
 import { getCodeDiagnostics } from '../codeDiagnostics';
+import { sanitizeCommandText } from '../commandOutput';
 import { runPostEditAutoDiagnostics } from '../editDiagnosticsAndCompaction';
 import { applySelectiveHunkDecisions, preparePatchHunkReview } from '../hunkApprovalEngine';
 import {
@@ -175,7 +176,7 @@ export async function tryExecuteCodexBuiltinTool(
       );
       return {
         outcome: verifyRes.ok ? 'ok' : 'blocked',
-        text: verifyRes.summary,
+        text: sanitizeCommandText(verifyRes.summary),
         data: verifyRes
       };
     }

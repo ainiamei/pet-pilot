@@ -94,6 +94,12 @@ export interface ScreenActionRecord {
 
 export interface TerminalLogRecord {
   id: string;
+  messageId?: string;
+  toolId?: string;
+  toolIndex?: number;
+  aborted?: boolean;
+  timedOut?: boolean;
+  escalated?: boolean;
   timestamp: number;
   cwd: string;
   command: string;

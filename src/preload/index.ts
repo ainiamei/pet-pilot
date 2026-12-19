@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQuickAction, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
 
 import type { QueueChange, QueueResult } from '../shared/turnQueue';
+import { isLiveCommand, type LiveCommand } from '../shared/commandProgress';
 
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
@@ -17,6 +18,18 @@ const pilotAPI = {
 
   // App state & settings
   getInitState: () => ipcRenderer.invoke('pilot:get-init-state'),
+  getLiveCommand: async (sessionId: string, messageId: string): Promise<LiveCommand | null> => {
+    const result: unknown = await ipcRenderer.invoke('pilot:get-live-command', sessionId, messageId);
+    return isLiveCommand(result) && result.sessionId === sessionId && result.messageId === messageId
+      ? result : null;
+  },
+  onLiveCommand: (callback: (event: LiveCommand) => void) => {
+    const receive = (_event: Electron.IpcRendererEvent, data: unknown) => {
+      if (isLiveCommand(data)) callback(data);
+    };
+    ipcRenderer.on('pilot:live-command', receive);
+    return () => ipcRenderer.removeListener('pilot:live-command', receive);
+  },
   updateSettings: (patch: unknown) => ipcRenderer.invoke('pilot:update-settings', patch),
   generateCustomPet: (prompt: string, requestId: string): Promise<CustomPetDraft> =>
     ipcRenderer.invoke('pilot:generate-custom-pet', prompt, requestId),
