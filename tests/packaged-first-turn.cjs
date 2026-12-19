@@ -1,0 +1,153 @@
+const { poll } = require('./packaged-workbench.cjs');
+
+function takeAcceptanceLicense(env) {
+  const code = env.PETPILOT_ACCEPT_LICENSE?.trim();
+  // Never forward the test credential or issuer secrets to an installer, app or tool.
+  for (const key of Object.keys(env)) {
+    if (
+      ['PETPILOT_ACCEPT_LICENSE', 'PETPILOT_LICENSE_PRIVATE_KEY', 'PETPILOT_BYPASS_ACTIVATION'].includes(
+        key.toUpperCase()
+      )
+    ) {
+      delete env[key];
+    }
+  }
+  return code;
+}
+
+async function activationState(workbench) {
+  const available = await workbench.evaluate("typeof window.pilotAPI.getLicenseStatus === 'function'");
+  if (!available) return 'legacy';
+  const state = await workbench.call('getLicenseStatus');
+  if (state?.activated === false) return 'pending';
+  if (state?.activated !== true || typeof state.license?.id !== 'string' || !state.license.id) {
+    throw new Error('unexpected_license_status');
+  }
+  return 'active';
+}
+
+async function pressEnter(workbench, modifiers = 0) {
+  const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers };
+  await workbench.input('dispatchKeyEvent', { ...enter, type: 'rawKeyDown' });
+  await workbench.input('dispatchKeyEvent', { ...enter, type: 'keyUp' });
+}
+
+// Drive the application's normal form. Never print the device ID, code or IPC payload.
+async function prepareActivation(workbench, code, { previous = false, expectRetained = false } = {}) {
+  const state = await activationState(workbench);
+  if (previous && state === 'legacy') return 'legacy';
+  if (state === 'legacy') throw new Error('activation_interface_missing');
+  if (expectRetained && state !== 'active') throw new Error('activation_lost_on_upgrade');
+  if (state === 'active' && !expectRetained) throw new Error('unexpected_activated_profile');
+  if (state === 'active') return 'retained';
+  if (!code) throw new Error('acceptance_license_required');
+  if (!/^PP1\.[\w-]+\.[\w-]+$/.test(code) || code.length > 8192)
+    throw new Error('acceptance_license_invalid');
+  await poll(
+    () =>
+      workbench.evaluate(`(() => {
+    const input = document.getElementById('offline-activation-code');
+    if (!input || input.value || input.disabled || !input.getClientRects().length) return false;
+    input.focus();
+    return document.activeElement === input;
+  })()`),
+    15000,
+    'activation_form_unavailable'
+  );
+  await workbench.input('insertText', { text: code });
+  await poll(
+    () =>
+      workbench.evaluate(`(() => {
+    const input = document.getElementById('offline-activation-code');
+    return input && document.activeElement === input && input.value.length === ${code.length} &&
+      !!input.form.querySelector('button[type=submit]:enabled');
+  })()`),
+    5000,
+    'activation_input_failed'
+  );
+  await pressEnter(workbench, process.platform === 'darwin' ? 4 : 2);
+  await poll(
+    async () => {
+      if (await workbench.evaluate("!!document.querySelector('#offline-activation-code')")) {
+        if (
+          await workbench.evaluate(
+            "!!document.querySelector('#offline-activation-code')?.form?.querySelector('[role=alert]')"
+          )
+        ) {
+          throw new Error('acceptance_license_rejected');
+        }
+        return false;
+      }
+      return (await activationState(workbench)) === 'active';
+    },
+    12000,
+    'activation_not_confirmed'
+  );
+  return 'activated';
+}
+
+// Use actual text input and keyboard events. No send IPC shortcut or user clipboard.
+async function sendFromComposer(workbench, prompt) {
+  await workbench.call('openWorkbench', 'tasks');
+  await poll(
+    () =>
+      workbench.evaluate(`(() => {
+    const button = document.querySelector('.sidebar-new-chat[aria-label="新聊天"]');
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  })()`),
+    8000,
+    'new_chat_unavailable'
+  );
+  await poll(
+    () =>
+      workbench.evaluate(`(() => {
+    const editor = document.querySelector('.composer-textarea');
+    const mode = document.querySelector('select[aria-label="回复模式"]');
+    if (!editor || editor.value || !mode || document.querySelector('.thread-title[aria-current="page"]')) return false;
+    mode.value = 'chat';
+    mode.dispatchEvent(new Event('change', { bubbles: true }));
+    editor.focus();
+    return document.activeElement === editor;
+  })()`),
+    8000,
+    'empty_composer_unavailable'
+  );
+  await workbench.input('insertText', { text: prompt });
+  const expected = JSON.stringify(prompt);
+  await poll(
+    () =>
+      workbench.evaluate(`document.activeElement === document.querySelector('.composer-textarea') &&
+    document.activeElement.value === ${expected}`),
+    5000,
+    'composer_input_failed'
+  );
+  await pressEnter(workbench);
+  const lookup = `window.pilotAPI.getInitState().then(({sessions}) => sessions.flatMap(session =>
+    session.messages.filter(m => m.role === 'user' && m.content === ${expected}).map(m=>({sessionId:session.id,executionId:m.executionId}))))`;
+  const receipt = await poll(
+    async () => {
+      const matches = await workbench.evaluate(lookup);
+      if (matches.length > 1) throw new Error('duplicate_chat_submission');
+      return matches[0];
+    },
+    15000,
+    'composer_message_not_queued'
+  );
+  const { sessionId, executionId } = receipt;
+  if (
+    typeof executionId !== 'string' ||
+    !executionId.trim() ||
+    typeof sessionId !== 'string' ||
+    !sessionId.trim()
+  )
+    throw new Error('missing_chat_receipt');
+  const result = await workbench.awaitTurn(sessionId, { timeoutMs: 30000, executionId });
+  const matches = await workbench.evaluate(lookup);
+  if (matches.length !== 1 || matches[0].sessionId !== sessionId || matches[0].executionId !== executionId)
+    throw new Error('chat_receipt_mismatch');
+  return result;
+}
+
+module.exports = { prepareActivation, sendFromComposer, takeAcceptanceLicense };

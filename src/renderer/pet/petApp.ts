@@ -67,6 +67,9 @@ let takeover: { sessionId: string; messageId: string } | undefined;
 const chatImagePreviews = document.getElementById('chat-image-previews')!;
 const petImages: PastedImage[] = [];
 let petPasting = false;
+let petSubmitting = false;
+let petInputRevision = 0;
+let chatSessionId: string | undefined;
 
 function renderPetImagePreviews(): void {
   chatImagePreviews.replaceChildren(...petImages.map((image, index) => {
@@ -97,7 +100,7 @@ let ambientSelectedFiles: string[] = [];
 let ambientBrowserInfo: { browser: string; title: string; url: string } | null = null;
 const chatMicBtn = document.getElementById('chat-mic-btn')!;
 const chatInputEl = document.getElementById('chat-input') as HTMLInputElement;
-const chatSendBtn = document.getElementById('chat-send-btn')!;
+const chatSendBtn = document.querySelector<HTMLButtonElement>('#chat-send-btn')!;
 const chatWbBtn = document.getElementById('chat-wb-btn')!;
 const chatCloseBtn = document.getElementById('chat-close-btn')!;
 const petVoiceRecorder = new WavVoiceRecorder();
@@ -479,17 +482,21 @@ ambientCapsuleCloseBtn.addEventListener('click', () => {
 // --- Quick Task / Chat Capsule ---
 function openChatBar(prefill = ''): void {
   state.chatOpen = true;
+  chatSessionId ??= state.activeSessionId;
   renderPetImagePreviews();
   chatInputEl.placeholder = `命令${activeChar().name}干活或聊天…`;
-  if (prefill) chatInputEl.value = prefill;
+  if (prefill) {
+    petInputRevision++;
+    chatInputEl.value = prefill;
+  }
   chatBarEl.classList.remove('hidden');
   window.pilotAPI?.setPetHitTestable(true);
   window.pilotAPI?.setPetFocusNeeded(true);
   setTimeout(() => chatInputEl.focus(), 40);
 
-  if (state.droppedFiles.length === 0) {
+  if (!state.droppedFiles.length && !petImages.length && !chatInputEl.value && !petSubmitting) {
     void window.pilotAPI?.getAmbientContext?.().then((snap: any) => {
-      if (!state.chatOpen || !snap) return;
+      if (!state.chatOpen || petSubmitting || state.droppedFiles.length || !snap) return;
       if (Array.isArray(snap.selectedFiles) && snap.selectedFiles.length > 0) {
         ambientSelectedFiles = snap.selectedFiles;
         ambientBrowserInfo = null;
@@ -521,14 +528,29 @@ function closeChatBar(): void {
   window.pilotAPI?.setPetFocusNeeded(false);
 }
 
+function syncPetSend(): void {
+  chatSendBtn.disabled = petSubmitting || petPasting;
+  chatSendBtn.title = petSubmitting ? '正在提交…' : petPasting ? '正在添加截图…' : '发送执行';
+  chatSendBtn.setAttribute('aria-label', chatSendBtn.title);
+}
+
+chatInputEl.addEventListener('input', () => petInputRevision++);
+
 async function submitTaskFromPet(): Promise<void> {
-  if (petPasting) return;
+  if (petSubmitting || petPasting) return;
+  const target = chatSessionId || undefined;
+  const revision = petInputRevision;
+  const text = chatInputEl.value;
+  const images = [...petImages];
+  const dropped = state.droppedFiles;
+  const selected = ambientSelectedFiles;
+  const browser = ambientBrowserInfo;
   const attachments = [
-    ...state.droppedFiles,
-    ...ambientSelectedFiles,
-    ...petImages.map((image) => image.path)
+    ...dropped,
+    ...selected,
+    ...images.map((image) => image.path)
   ];
-  let prompt = chatInputEl.value.trim() || (attachments.length ? '请分析这些附件。' : '');
+  let prompt = text.trim() || (attachments.length ? '请分析这些附件。' : '');
   if (!prompt) return;
   if (
     ambientBrowserInfo?.url &&
@@ -537,25 +559,47 @@ async function submitTaskFromPet(): Promise<void> {
   ) {
     prompt = `[当前浏览页面：${ambientBrowserInfo.title} (${ambientBrowserInfo.url})]\n${prompt}`;
   }
-  const result = await window.pilotAPI?.sendAgentPrompt({
-    sessionId: state.activeSessionId || undefined,
-    prompt,
-    attachments,
-    mode: 'auto'
-  });
-  if (result && !result.ok) {
-    say(result.error, 3000, { force: true, isAI: true });
-    return;
+  petSubmitting = true;
+  syncPetSend();
+  try {
+    const result = await window.pilotAPI?.sendAgentPrompt({ sessionId: target, prompt, attachments, mode: 'auto' });
+    if (result?.ok === false) {
+      const reason = typeof result.error === 'string' && result.error.trim() ? result.error : '提交失败，请重试。';
+      say(reason, 4000, { force: true, isAI: true });
+      return;
+    }
+    if (result?.ok !== true || typeof result.sessionId !== 'string' || !result.sessionId.trim() ||
+        typeof result.executionId !== 'string' || !result.executionId.trim() ||
+        (target && target !== result.sessionId)) {
+      say('未收到匹配的任务回执，请先到工作台核对，避免重复发送。', 5000, { force: true });
+      return;
+    }
+    chatSessionId = result.sessionId;
+    if (revision === petInputRevision && text === chatInputEl.value) chatInputEl.value = '';
+    // Newly pasted images are separate uploads even when they have the same path.
+    for (const image of images) {
+      const index = petImages.indexOf(image);
+      if (index !== -1) petImages.splice(index, 1);
+    }
+    renderPetImagePreviews();
+    if (state.droppedFiles === dropped) {
+      state.droppedFiles = [];
+      dropFeedCardEl.classList.add('hidden');
+    }
+    if (selected === ambientSelectedFiles && browser === ambientBrowserInfo) {
+      ambientSelectedFiles = [];
+      ambientBrowserInfo = null;
+      ambientCapsuleEl.classList.add('hidden');
+    }
+    if (!chatInputEl.value && !petImages.length && !petPasting && !state.droppedFiles.length &&
+        !ambientSelectedFiles.length && !ambientBrowserInfo && !petVoiceRecorder.isRecording()) closeChatBar();
+    impulseSquash(1.14, 0.88);
+  } catch {
+    say('提交中断，请先到工作台核对，避免重复发送。', 5000, { force: true });
+  } finally {
+    petSubmitting = false;
+    syncPetSend();
   }
-  chatInputEl.value = '';
-  petImages.length = 0;
-  state.droppedFiles = [];
-  ambientSelectedFiles = [];
-  ambientBrowserInfo = null;
-  ambientCapsuleEl.classList.add('hidden');
-  dropFeedCardEl.classList.add('hidden');
-  closeChatBar();
-  impulseSquash(1.14, 0.88);
 }
 
 chatInputEl.addEventListener('paste', async (event) => {
@@ -564,6 +608,7 @@ chatInputEl.addEventListener('paste', async (event) => {
   event.preventDefault();
   if (petPasting) return;
   petPasting = true;
+  syncPetSend();
   try {
     for (const file of files) {
       if (petImages.length >= 4) {
@@ -577,6 +622,7 @@ chatInputEl.addEventListener('paste', async (event) => {
     say((error as Error).message, 3000, { force: true, isAI: true });
   } finally {
     petPasting = false;
+    syncPetSend();
   }
 });
 
@@ -584,7 +630,7 @@ chatInputEl.addEventListener('keydown', (e) => {
   e.stopPropagation();
   if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
-    submitTaskFromPet();
+    if (!e.repeat) void submitTaskFromPet();
   } else if (e.key === 'Escape') {
     e.preventDefault();
     closeChatBar();
@@ -604,6 +650,7 @@ async function togglePetVoiceDictation(): Promise<void> {
     say('正在端侧离线转写你的语音… 🎧', 3000, { force: true });
     const res = await window.pilotAPI?.transcribeAudio(wavB64);
     if (res?.ok && res.text) {
+      petInputRevision++;
       chatInputEl.value = (chatInputEl.value ? chatInputEl.value + ' ' : '') + res.text;
       chatInputEl.focus();
       say(`听清啦：「${res.text.slice(0, 38)}」✨`, 2800, { force: true });
@@ -627,7 +674,7 @@ chatMicBtn.addEventListener('click', () => {
 chatSendBtn.addEventListener('click', () => submitTaskFromPet());
 chatWbBtn.addEventListener('click', () => {
   closeChatBar();
-  window.pilotAPI?.openWorkbench('tasks', state.activeSessionId);
+  window.pilotAPI?.openWorkbench('tasks', chatSessionId ?? state.activeSessionId);
 });
 chatCloseBtn.addEventListener('click', () => closeChatBar());
 
@@ -736,7 +783,12 @@ window.pilotAPI?.onSettingsUpdate((settings: any) => {
 
 window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
   state.agentPhase = presence.phase;
-  if (presence.sessionId) state.activeSessionId = presence.sessionId;
+  if (presence.sessionId) {
+    state.activeSessionId = presence.sessionId;
+    // A parallel task may broadcast its status while the user is still drafting.
+    if (!state.chatOpen && !petSubmitting && !petPasting && !chatInputEl.value &&
+        !petImages.length && !state.droppedFiles.length) chatSessionId = presence.sessionId;
+  }
   state.pendingApproval = presence.pendingApproval || null;
   takeover = presence.phase === 'awaiting_user' && presence.sessionId && presence.takeoverMessageId
     ? { sessionId: presence.sessionId, messageId: presence.takeoverMessageId } : undefined;

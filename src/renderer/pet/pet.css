@@ -428,6 +428,11 @@ html, body {
   color: #fff !important;
 }
 
+#chat-bar #chat-send-btn:disabled {
+  cursor: progress;
+  opacity: 0.65;
+}
+
 body.drag-file-hover #pet-canvas {
   filter: drop-shadow(0 0 12px rgba(52, 211, 153, 0.85));
 }

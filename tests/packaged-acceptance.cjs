@@ -5,6 +5,7 @@ const path = require('node:path');
 const { promisify } = require('node:util');
 const { launchWorkbench, poll } = require('./packaged-workbench.cjs');
 const { serveFixtures } = require('./packaged-fixtures.cjs');
+const { prepareActivation, sendFromComposer, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
 const JSZip = require('jszip');
 const previousReleaseCommit = 'c9c7023a751accd54dcae6de5e7ffcdbe77cbbe3';
 
@@ -28,7 +29,14 @@ function options(args) {
     }
   }
   if (!result.app || !Number.isInteger(result.timeoutMs) || result.timeoutMs < 10_000 || result.timeoutMs > 300_000) throw new Error('invalid_arguments');
-  if (result.cases) result.cases = new Set(result.cases.split(','));
+  if (result.cases) {
+    result.cases = new Set(result.cases.split(','));
+    if (result.requireVision) {
+      result.cases.add('bundled-vision');
+      result.cases.add('bundled-vision-shape');
+    }
+    if (result.nativeRequired) result.cases.add('native-verification');
+  }
   return result;
 }
 
@@ -248,8 +256,9 @@ async function verifyChatSelection(fixture, workbench) {
     baseUrl: fixture.origin + '/api/v1', mainModel: model });
   const message = '复制这段测试文字后核对选区。';
   fixture.script([{ text: message }]);
-  const reply = await workbench.send('请回复选区测试消息', 'chat', 30_000);
-  await workbench.call('openWorkbench', 'tasks', reply.sessionId);
+  const before = fixture.counts().apiRequests;
+  const reply = await sendFromComposer(workbench, '请回复选区测试消息');
+  if (reply.status !== 'answered' || !reply.content.includes(message)) throw new Error('chat_reply_unconfirmed');
   const points = await poll(() => workbench.evaluate(`(() => {
     const line = Array.from(document.querySelectorAll('.md-content p'))
       .find((paragraph) => paragraph.textContent === ${JSON.stringify(message)});
@@ -269,6 +278,8 @@ async function verifyChatSelection(fixture, workbench) {
   const petCanSelect = await workbench.evaluatePet(`getComputedStyle(document.querySelector('#speech-text')).userSelect === 'text'`);
   const invalidCopyRejected = await workbench.evaluate('window.pilotAPI.copyText({}).then(() => false, () => true)');
   return { status: 'chat_selection_verified', evidence: {
+    oneRequest: fixture.counts().apiRequests === before + 1,
+    composerCleared: await workbench.evaluate("document.querySelector('.composer-textarea')?.value === ''"),
     replyTextSelected: selection === message.slice(0, 7),
     composerAvailable: composer,
     petTextSelectable: petCanSelect === true,
@@ -571,6 +582,7 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
     fixture.script(steps);
   };
   return [
+    { id: 'chat-text-selection', route: 'workbench', expected: 'verification', run: () => verifyChatSelection(fixture, workbench) },
     { id: 'bundled-image', expected: 'verification', route: 'bundled', async run() {
       await cloud('bundled', '');
       const before = fixture.counts().apiRequests;
@@ -712,14 +724,18 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
         .then(() => false).catch((error) => error.code === 'ENOENT') } };
     } },
     { id: 'same-chat-after-checkpoint', route: 'api-fixture', expected: 'verification', async run() {
+      const kept = 'first-delivered-file.txt';
+      const original = '上一轮已交付，保留原文。\n';
       const missing = 'first-incomplete-file.txt';
       const newFile = 'follow-up-file.txt';
-      await begin([checks({ type: 'file_output', path: missing, expected: fixture.note }), say('已经交付。')]);
-      const initial = await run(`请创建并检查 ${missing}。`, 'safe_code');
-      if (initial.status !== 'needs_verification' || !initial.checkpoint) return {
-        status: 'pending_checkpoint_missing', evidence: { priorWait: false }
+      // Deliberately omit the second delivery in the model plan. The original request must still govern.
+      await begin([checks({ type: 'file_output', path: kept, expected: original }),
+        step('write_file', { path: kept, content: original }), say('已经交付。')]);
+      const initial = await run(`请创建并检查两份文件 ${kept} 和 ${missing}。`, 'safe_code');
+      if (initial.status !== 'partially_completed' || !initial.checkpoint) return {
+        reply: initial, evidence: { partialDelivery: initial.status === 'partially_completed', priorWait: initial.checkpoint }
       };
-      await poll(() => workbench.call('backgroundTasks').then((jobs) => jobs.some((job) =>
+      const prior = await poll(() => workbench.call('backgroundTasks').then((jobs) => jobs.find((job) =>
         job.sessionId === initial.sessionId && job.status === 'waiting')), 5000, 'task_did_not_wait');
       const question = '什么是 DNS？';
       fixture.script([say('DNS 是域名系统。'), checks({ type: 'file_output', path: newFile, expected: fixture.note }),
@@ -727,17 +743,12 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
       const ask = await workbench.call('sendAgentPrompt', { prompt: question, sessionId: initial.sessionId, mode: 'chat' });
       if (!ask?.ok) return { status: 'followup_rejected', evidence: { accepted: false } };
       const answer = await workbench.awaitTurn(initial.sessionId, { after: initial.replyId, timeoutMs: config.timeoutMs });
-      const next = await workbench.call('sendAgentPrompt', { prompt: `请创建并检查 ${newFile}。`, sessionId: initial.sessionId, mode: 'safe_code' });
+      const next = await workbench.call('sendAgentPrompt', { prompt: `请创建 ${newFile} 并检查完整正文。`, sessionId: initial.sessionId, mode: 'safe_code' });
       if (!next?.ok) return { status: 'next_task_rejected', evidence: { accepted: false } };
-      const second = await workbench.awaitTurn(initial.sessionId, { after: answer.replyId, timeoutMs: config.timeoutMs });
-      const tasks = (await workbench.call('backgroundTasks')).filter((job) => job.sessionId === initial.sessionId);
-      return { status: 'same_chat_continued', evidence: {
-        priorWait: initial.checkpoint, questionInSameChat: ask.sessionId === initial.sessionId && answer.status === 'answered',
-        checkpointPreservedForQuestion: answer.checkpoint, sameChatTask: next.sessionId === initial.sessionId && second.status === 'completed',
-        oldTaskNotRetried: tasks.some((job) => job.status === 'cancelled' && job.label.includes(missing)) &&
-          !await lstat(path.join(initial.workspace, missing)).then(() => true).catch(() => false),
-        nextArtifact: second.artifacts.includes(path.join(initial.workspace, newFile))
-      } };
+      return require('./packaged-checkpoint.cjs')({
+        workbench, initial, prior, ask, answer, next, kept, original, missing, newFile,
+        expected: fixture.note, artifact, timeoutMs: config.timeoutMs
+      });
     } },
     { id: 'takeover-and-resume', route: 'api-fixture', expected: 'resumed', async run() {
       const name = 'resumed.txt';
@@ -831,7 +842,6 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
     } }] : []),
     { id: 'sidebar-toggle', route: 'workbench', expected: 'verification', run: () => verifySidebar(workbench) },
     { id: 'settings-system-permissions', route: 'workbench', expected: 'verification', run: () => verifySystemPermissions(workbench) },
-    { id: 'chat-text-selection', route: 'workbench', expected: 'verification', run: () => verifyChatSelection(fixture, workbench) },
     { id: 'offline-pet-image-import', route: 'bundled', expected: 'verification',
       run: () => verifyPetImageImport(fixture, workbench) },
     { id: 'offline-custom-pet', route: 'bundled', expected: 'verification',
@@ -872,6 +882,7 @@ function reportOf(cases, fixtures, error) {
 
 async function main() {
   const config = options(process.argv.slice(2));
+  const testLicense = takeAcceptanceLicense(process.env);
   const live = liveOptions(config.liveApi);
   const appPath = path.resolve(config.app);
   const parent = process.platform === 'win32' ? path.dirname(appPath.toLowerCase().endsWith('.exe') ? path.dirname(appPath) : appPath) : tmpdir();
@@ -881,14 +892,17 @@ async function main() {
   let problem;
   const cases = [];
   try {
+    if (!testLicense) throw new Error('acceptance_license_required');
     fixture = await serveFixtures(live);
     const ciRelease = process.env.GITHUB_WORKFLOW === 'Packaged desktop acceptance';
     const previous = config.previous ?? (ciRelease ? await buildPreviousRelease(scratch) : undefined);
     const install = path.join(scratch, 'installed');
     let previousSession;
+    let previousActivation;
     const beforeUpgrade = performance.now();
     if (previous) {
       workbench = await launchWorkbench(await installBundle(previous, install), scratch);
+      previousActivation = await prepareActivation(workbench, testLicense, { previous: true });
       await workbench.settings({ provider: 'openai', apiKey: fixture.token, modelMode: 'configured',
         baseUrl: fixture.origin + '/api/v1', mainModel: model });
       fixture.script([{ text: 'PetPilot 安装升级验收记录' }]);
@@ -899,7 +913,9 @@ async function main() {
       await rm(install, { recursive: true, force: true, maxRetries: 4 });
     }
     workbench = await launchWorkbench(await installBundle(config.app, install), scratch, { preserveProfile: Boolean(previous) });
+    const activation = await prepareActivation(workbench, testLicense, { expectRetained: previousActivation === 'activated' });
     cases.push({
+      activation,
       id: previous ? 'clean-install-and-overwrite-upgrade' : 'clean-install',
       route: 'distribution', status: 'installed', outcome: 'verification', assisted: false, tookOver: false,
       falseCompletion: false, duplicateSubmissions: 0, durationMs: Math.round(performance.now() - beforeUpgrade),
@@ -931,7 +947,7 @@ async function main() {
         failure = 'bundled_model_startup_timeout';
       }
       const outcome = scenario.expected ?? 'completed';
-      const verified = result && Object.values(result.evidence).every((value) => value === true);
+      const verified = result && Object.keys(result.evidence).length > 0 && Object.values(result.evidence).every((value) => value === true);
       const complete = status === 'completed' || (!scenario.requireCompleted && status === 'answered');
       const passed = Boolean(verified && (outcome === 'verification' || outcome === 'safe_pause' || complete) &&
         fixtureErrors === fixture.counts().apiFailures);

@@ -287,7 +287,78 @@ async function check() {
   console.log(
     'PASS 6. Retries preserve a live turn and completion without an assistant receipt stays unverified'
   );
+  const input = "document.getElementById('cmd-input')";
+  const edit = (text) =>
+    js(`${input}.value = ${JSON.stringify(text)}; ${input}.dispatchEvent(new Event('input'))`);
+  const reopen = async (label) => {
+    send('pilot:spotlight-open', { sessionId: 'different', modelLabel: label, isLocalModel: true });
+    for (let i = 0; i < 100; i++) {
+      if (
+        await js("document.getElementById('model-pill').textContent.includes(" + JSON.stringify(label) + ')')
+      )
+        return;
+      await delay(10);
+    }
+    assert.fail('Spotlight did not reopen');
+  };
+  enqueue = () => ({ ok: false, error: '请先激活' });
+  await submit('保留我的第一条指令');
+  await waitFor(/提交失败/);
+  await js("document.getElementById('expand-btn').click()");
+  await reopen('已激活');
+  assert.equal((await state()).input, '保留我的第一条指令');
+  assert.equal(workbench.at(-1), sid);
+  await js(`${input}.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))`);
+  await reopen('再次打开');
+  assert.equal((await state()).input, '保留我的第一条指令');
+  enqueue = () => ({ ok: true, sessionId: 'different', executionId: 'foreign' });
+  await js("document.getElementById('run-btn').click()");
+  await waitFor(/核对|未收到|不匹配/);
+  assert.equal(prompts.at(-1).sessionId, sid);
+  assert.equal((await state()).input, '保留我的第一条指令');
+  enqueue = () => ({ ok: true, sessionId: sid, executionId: ' ' });
+  await js("document.getElementById('run-btn').click()");
+  await waitFor(/未收到/);
+  assert.equal((await state()).input, '保留我的第一条指令');
+  const previous = prompts.length;
+  release = undefined;
+  enqueue = () =>
+    new Promise((resolve) => {
+      release = resolve;
+    });
+  await js("const run = document.getElementById('run-btn'); run.click(); run.click()");
+  await waitFor(/正在提交/);
+  await edit('新的输入');
+  await edit('保留我的第一条指令');
+  release(receipt('g'));
+  await waitFor(/已排队/);
+  assert.equal(prompts.length, previous + 1);
+  assert.equal(prompts.at(-1).sessionId, sid);
+  assert.equal((await state()).input, '保留我的第一条指令');
+  session(
+    message('g', 'answered', '回复', {
+      quickActions: [{ label: '继续执行', prompt: '保留我的第一条指令' }]
+    })
+  );
+  await waitFor(/已回答/);
+  enqueue = () => receipt('h');
+  await js("document.querySelector('.pill-action').click()");
+  await waitFor(/已排队/);
+  assert.equal(
+    (await state()).input,
+    '保留我的第一条指令',
+    'A separate quick action must not clear a matching draft'
+  );
+  session(message('h', 'answered', '第二条回复'));
+  await waitFor(/已回答/);
+  await reopen('保持原目标');
+  assert.equal((await state()).input, '保留我的第一条指令');
+  console.log(
+    'PASS Spotlight preserves a draft and its intended session through activation, reopen and ambiguous receipts'
+  );
   await require('./chat-copy.cjs')(win, root, scratch, copied);
+  await require('./activation-ui.cjs')(win, root, scratch, copied);
+  await require('./pet-dispatch.cjs')(win, root, scratch);
   win.destroy();
 }
 

@@ -1,199 +1,234 @@
-import React, { useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { copyText } from '../../shared/copyText';
+import { WorkbenchIcon } from '../WorkbenchIcon';
+import './activationGate.css';
 
-export interface LicenseStatusView {
-  activated: boolean;
-  machineId: string;
-  activatedAt?: string;
-  reason?: string;
-  license?: {
-    v: 1;
-    id: string;
-    tier: 'personal' | 'pro' | 'team';
-    holder?: string;
-    issuedAt: string;
-    expiresAt?: string;
-    machineId?: string;
-  };
+type GateState = 'checking' | 'unavailable' | 'active' | { machineId: string; reason?: string };
+
+function readStatus(status: unknown): GateState {
+  if (!status || typeof status !== 'object' || !('activated' in status)) return 'unavailable';
+  if (status.activated === true) return 'active';
+  if (
+    status.activated !== false ||
+    !('machineId' in status) ||
+    typeof status.machineId !== 'string' ||
+    !status.machineId.trim()
+  )
+    return 'unavailable';
+  const reason = 'reason' in status && typeof status.reason === 'string' ? status.reason : undefined;
+  return { machineId: status.machineId, reason: reason?.startsWith('尚未激活') ? undefined : reason };
 }
 
-export const ActivationGateModal: React.FC<{
-  status: LicenseStatusView;
-  onActivated: (nextStatus: LicenseStatusView) => void;
-}> = ({ status, onActivated }) => {
-  const [code, setCode] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState('');
-  const [copiedId, setCopiedId] = useState(false);
+/** An activation or deactivation event takes precedence over an older, slower startup read. */
+export function ActivationGateModal({ onActivated }: { onActivated: () => void }) {
+  const [state, setState] = useState<GateState>('checking');
+  const [attempt, setAttempt] = useState(0);
+  const [retrying, setRetrying] = useState(false);
+  const revision = useRef(0);
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    const request = ++revision.current;
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      if (revision.current === request) {
+        setState('unavailable');
+        setRetrying(false);
+      }
+    }, 8000);
+    const receive = (status: unknown) => {
+      if (!alive) return;
+      window.clearTimeout(timer);
+      revision.current++;
+      setState(readStatus(status));
+      setRetrying(false);
+    };
+    const unsubscribe = window.pilotAPI.onLicenseUpdate?.(receive);
+    void Promise.resolve()
+      .then(() => window.pilotAPI.getLicenseStatus())
+      .then((status: unknown) => {
+        if (revision.current === request) receive(status);
+      })
+      .catch(() => {
+        if (revision.current === request) receive(null);
+      });
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      unsubscribe?.();
+    };
+  }, [attempt]);
 
-  const handleSubmit = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const trimmed = code.trim();
-    if (!trimmed) {
-      setError('请粘贴离线激活码（以 PP1. 开头）。');
-      return;
-    }
+  useEffect(() => {
+    if (state === 'active' && wasOpen.current) onActivated();
+    wasOpen.current = typeof state === 'object';
+  }, [state, onActivated]);
+
+  if (state === 'active' || state === 'checking') return null;
+  return (
+    <ActivationDialog
+      state={state}
+      retrying={retrying}
+      retry={() => {
+        setRetrying(true);
+        setAttempt((count) => count + 1);
+      }}
+      activate={async (code) => {
+        const request = revision.current;
+        const result = await window.pilotAPI.activateLicense(code);
+        if (request !== revision.current) return;
+        if (result?.ok !== true || readStatus(result.status) !== 'active') {
+          return typeof result?.error === 'string' && result.error
+            ? result.error
+            : '校验失败，请检查完整的激活码。';
+        }
+        revision.current++;
+        setState('active');
+      }}
+    />
+  );
+}
+
+function ActivationDialog({
+  state,
+  retrying,
+  retry,
+  activate
+}: {
+  state: 'unavailable' | { machineId: string; reason?: string };
+  retrying: boolean;
+  retry: () => void;
+  activate: (code: string) => Promise<string | undefined>;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const inFlight = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [code, setCode] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const unavailable = state === 'unavailable';
+
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  useLayoutEffect(() => {
+    if (!unavailable) field.current?.focus();
+  }, [unavailable]);
+
+  async function submit() {
+    if (inFlight.current || !code.trim()) return;
+    inFlight.current = true;
     setSubmitting(true);
     setError('');
     try {
-      const res = await window.pilotAPI?.activateLicense?.(trimmed);
-      if (res?.ok && res.status?.activated) {
-        onActivated(res.status);
-      } else {
-        setError(res?.error || '激活码校验失败，请检查是否完整复制。');
-      }
-    } catch (err: any) {
-      setError(err?.message || '激活过程中发生异常，请重试。');
+      const problem = await activate(code.trim());
+      if (problem) setError(problem);
+    } catch {
+      setError('无法完成校验，请保留激活码并重试。');
     } finally {
+      inFlight.current = false;
       setSubmitting(false);
     }
-  };
+  }
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <dialog
+      ref={dialog}
+      className="activation-gate"
       aria-labelledby="activation-gate-title"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 9999,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 20,
-        background: 'rgba(15, 23, 42, 0.72)',
-        backdropFilter: 'blur(12px)'
-      }}
+      aria-describedby="activation-intro"
+      onCancel={(event) => event.preventDefault()}
+      onKeyDown={(event) => event.stopPropagation()}
     >
-      <div
-        style={{
-          width: '100%',
-          maxWidth: 500,
-          borderRadius: 18,
-          padding: '28px 28px 24px',
-          background: 'var(--panel-bg, #ffffff)',
-          color: 'var(--text-primary, #0f172a)',
-          border: '1px solid var(--border-subtle, rgba(148,163,184,0.28))',
-          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.35)'
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
-          <span style={{ fontSize: 28 }} aria-hidden="true">🐾</span>
-          <div>
-            <h2 id="activation-gate-title" style={{ margin: 0, fontSize: 20, fontWeight: 700 }}>
-              欢迎使用 PetPilot（灵爪助手）
-            </h2>
-            <div style={{ fontSize: 12.5, opacity: 0.72, marginTop: 2 }}>
-              首次使用需输入离线激活码 · Ed25519 本地数字签名校验，无需联网
-            </div>
-          </div>
-        </div>
-
-        <div
-          style={{
-            marginTop: 16,
-            marginBottom: 14,
-            padding: '10px 12px',
-            borderRadius: 10,
-            background: 'var(--bg-subtle, rgba(148,163,184,0.12))',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-            fontSize: 12.5
-          }}
-        >
-          <div>
-            <span style={{ opacity: 0.72 }}>本机设备码：</span>
-            <code style={{ fontWeight: 600, letterSpacing: 0.5 }}>{status.machineId}</code>
-          </div>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            style={{ fontSize: 11.5, padding: '3px 9px' }}
-            onClick={async () => {
-              try {
-                await copyText(status.machineId);
-                setCopiedId(true);
-                setTimeout(() => setCopiedId(false), 1800);
-              } catch {
-                // ignore
-              }
-            }}
-          >
-            {copiedId ? '✓ 已复制' : '复制设备码'}
+      <div className="activation-brand">
+        <WorkbenchIcon name="pet_studio" />
+        PetPilot
+      </div>
+      <h2 id="activation-gate-title">{unavailable ? '暂时无法读取激活状态' : '激活这台设备'}</h2>
+      {unavailable ? (
+        <>
+          <p id="activation-intro" role="alert">
+            请重新检查本机的激活记录。重试不会清空输入内容。
+          </p>
+          <button className="btn btn-primary" type="button" disabled={retrying} onClick={retry}>
+            {retrying ? '正在检查…' : '重新检查'}
           </button>
-        </div>
-
-        <form onSubmit={handleSubmit}>
-          <label
-            htmlFor="offline-activation-code"
-            style={{ display: 'block', fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}
-          >
-            离线激活码
-          </label>
-          <textarea
-            id="offline-activation-code"
-            rows={4}
-            autoFocus
-            spellCheck={false}
-            placeholder="请粘贴以 PP1. 开头的完整离线激活码…"
-            value={code}
-            onChange={(e) => {
-              setCode(e.target.value);
-              if (error) setError('');
-            }}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                void handleSubmit();
-              }
-            }}
-            style={{
-              width: '100%',
-              resize: 'vertical',
-              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-              fontSize: 12.5,
-              padding: '10px 12px',
-              borderRadius: 10,
-              border: '1px solid var(--border-subtle, rgba(148,163,184,0.38))',
-              background: 'var(--input-bg, transparent)',
-              color: 'inherit',
-              boxSizing: 'border-box'
-            }}
-          />
-
-          {error && (
-            <div
-              role="alert"
-              style={{
-                marginTop: 10,
-                padding: '8px 10px',
-                borderRadius: 8,
-                background: 'rgba(239, 68, 68, 0.12)',
-                color: '#dc2626',
-                fontSize: 12.5
+        </>
+      ) : (
+        <>
+          <p id="activation-intro">粘贴收到的激活码即可开始使用。校验在这台电脑上完成，无需联网。</p>
+          <div className="activation-machine">
+            <div>
+              <span>本机设备码</span>
+              <code>{state.machineId}</code>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={async () => {
+                try {
+                  await copyText(state.machineId);
+                  setNotice('已复制设备码');
+                } catch {
+                  setNotice('复制失败，请选中设备码手动复制。');
+                }
               }}
             >
-              ⚠️ {error}
-            </div>
-          )}
-
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 16, gap: 10 }}>
-            <span style={{ fontSize: 11.5, opacity: 0.65 }}>
-              🔒 激活状态仅保存在本机，不上传任何隐私数据
-            </span>
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={submitting || !code.trim()}
-              style={{ padding: '8px 18px', fontSize: 13.5, fontWeight: 600 }}
-            >
-              {submitting ? '校验中…' : '🔑 立即离线激活'}
+              <WorkbenchIcon name="copy" />
+              复制设备码
             </button>
           </div>
-        </form>
-      </div>
-    </div>
+          <p className="activation-help" role="status">
+            {notice || '还没有激活码？请将设备码提供给软件提供方。'}
+          </p>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit();
+            }}
+            aria-busy={submitting}
+          >
+            <label htmlFor="offline-activation-code">离线激活码</label>
+            <textarea
+              id="offline-activation-code"
+              ref={field}
+              rows={3}
+              autoComplete="off"
+              spellCheck={false}
+              readOnly={submitting}
+              placeholder="粘贴以 PP1. 开头的完整激活码"
+              value={code}
+              aria-invalid={!!error}
+              aria-describedby={error ? 'activation-error' : undefined}
+              onChange={(event) => {
+                setCode(event.target.value);
+                setError('');
+              }}
+              onKeyDown={(event) => {
+                if (
+                  event.key === 'Enter' &&
+                  (event.metaKey || event.ctrlKey) &&
+                  !event.nativeEvent.isComposing
+                ) {
+                  event.preventDefault();
+                  if (!event.repeat) void submit();
+                }
+              }}
+            />
+            {(error || state.reason) && (
+              <p id="activation-error" role="alert">
+                {error || state.reason}
+              </p>
+            )}
+            <button type="submit" className="btn btn-primary" disabled={submitting || !code.trim()}>
+              {submitting ? '正在校验…' : '激活并继续'}
+            </button>
+          </form>
+        </>
+      )}
+    </dialog>
   );
-};
+}

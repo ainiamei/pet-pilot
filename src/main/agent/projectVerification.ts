@@ -123,6 +123,71 @@ interface Requirement {
   key?: string;
 }
 
+// Interpret only directives addressed to the current script. A mention, example or
+// a formatting request cannot select a new executable. Reuse the original literal
+// command parser for replacements, including its restrictions on shell syntax.
+function scriptAmendment(instruction: string, current: string) {
+  const [runner, file] = current.split(/\s+/);
+  const target = runner + ' ' + file;
+  const refersToCurrent = (text: string) => {
+    const value = text.trim().replace(/^\x60([^\x60]+)\x60$/u, '$1');
+    return (
+      value === current ||
+      value === target ||
+      value === file ||
+      /^(?:(?:原来?的?|旧的?|之前的?|当前的?|这个|这条|该|上一个|任何|所有|一切)?(?:脚本|命令)|anything|(?:the )?(?:original |previous |current |any )?(?:scripts?|commands?))$/iu.test(
+        value
+      )
+    );
+  };
+  let cancelled = false;
+  let replacement: ReturnType<typeof requestedScript>;
+  let invalid = false;
+  const directives = instruction
+    .replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)|[“"「『‘][^\n”"」』’]+[”"」』’]/gu, '…')
+    .replace(/(?:例如|比如|举例|假如|如果|示例|\b(?:if|example)\b(?![./_-]))[^。！？\n]*/giu, '…');
+  for (const raw of directives.split(/[，,。\n]/u)) {
+    const part = raw
+      .trim()
+      .replace(/^(?:请|先|现在|这次|暂时|please\s+)+/iu, '')
+      .replace(/[.！!]$/u, '');
+    if (!part || /[?？]|解释|\bexplain\b/iu.test(part)) continue;
+    const stop =
+      /^(?:(?:取消|停止|别|不要|不用|不再|无需|禁止)(?:再)?(?:执行|运行|启动|跑)?|(?:cancel|stop|do not|don't|never)\b(?:\s+(?:run|execute|running))?)\s*(.*?)(?:了)?$/iu.exec(
+        part
+      );
+    if (stop) {
+      if (!stop[1] || refersToCurrent(stop[1])) {
+        cancelled = true;
+        replacement = undefined;
+      }
+      continue;
+    }
+    const change =
+      /^(?:把|将)?(.*?)(?:改为|改成|改回|换成|换为|改用|改跑)\s*(.+)$/u.exec(part) ??
+      /^(?:replace|change|switch)\s+(?:(.*?)\s+)?(?:with|to)\s+(.+)$/iu.exec(part);
+    let command = part.replace(/\s+instead$/iu, '');
+    if (change) {
+      const source = change[1]?.trim();
+      if (source && source !== '参数' && !refersToCurrent(source)) continue;
+      command = source === '参数' ? target + ' ' + change[2] : change[2];
+    }
+    const parsed = requestedScript(command) ?? (change && requestedScript('run ' + command));
+    if (parsed) {
+      if (replacement && replacement.command !== parsed.command) invalid = true;
+      replacement = parsed;
+    } else if (
+      change &&
+      /^(?:执行|运行|跑|run\b|execute\b|\x60?(?:node|python3?|bash|sh|zsh|ruby|bun)\b)/iu.test(command)
+    ) {
+      invalid = true;
+    }
+  }
+  if (invalid || (cancelled && replacement?.command === current)) return 'ambiguous';
+  if (replacement) return replacement;
+  if (cancelled) return 'cancelled';
+}
+
 function requestedChecks(prompt: string, cwd: string): Requirement[] {
   const checks: Requirement[] = [];
   for (const clause of prompt.split(/[，,。！？；;!?\n]/)) {
@@ -192,7 +257,7 @@ function requestedChecks(prompt: string, cwd: string): Requirement[] {
 /** Only process exit records from the current turn or its checkpoint can satisfy a check. */
 export class ProjectVerification {
   private readonly required: Requirement[];
-  private readonly scriptKey?: string;
+  private readonly script?: { command: string; key: string; revision: number; stopped?: string };
   constructor(
     private readonly state: CheckState,
     prompt: string,
@@ -200,9 +265,9 @@ export class ProjectVerification {
   ) {
     const script = requestedScript(prompt);
     state.cwd = projectPath(script?.workspace && workspaceDir ? workspaceDir : state.cwd);
-    this.scriptKey = script && keyFor(state.cwd, script.command);
-    this.required = this.scriptKey
-      ? [{ kind: 'custom', key: this.scriptKey }]
+    this.script = script && { command: script.command, key: keyFor(state.cwd, script.command), revision: 0 };
+    this.required = this.script
+      ? [{ kind: 'custom', key: this.script.key }]
       : requestedChecks(prompt, state.cwd);
     for (const receipt of state.receipts) {
       if (receipt.status === 'pending') {
@@ -212,7 +277,26 @@ export class ProjectVerification {
     }
   }
 
-  addRequirements(instruction: string) {
+  addRequirements(instruction: string, workspaceDir?: string) {
+    const script = this.script;
+    if (script) {
+      const change = scriptAmendment(instruction, script.command);
+      if (change === 'cancelled') {
+        script.stopped = '已按补充要求取消脚本执行。';
+      } else if (
+        change === 'ambiguous' ||
+        (change?.workspace && workspaceDir && projectPath(workspaceDir) !== this.state.cwd)
+      ) {
+        script.stopped = '无法确认新的脚本、参数或工作目录，已停止执行。';
+      } else if (change && change.command !== script.command) {
+        // Replay the ordered, durable user notes on restart. Distinguish A → B → A
+        // from a run of A that finished before either change was received.
+        script.command = change.command;
+        script.key = keyFor(this.state.cwd, script.command + '\0' + ++script.revision);
+        script.stopped = undefined;
+        this.required[0].key = script.key;
+      }
+    }
     for (const item of requestedChecks(instruction, this.state.cwd)) {
       if (!this.required.some((prior) => prior.kind === item.kind && (!item.key || prior.key === item.key)))
         this.required.push(item);
@@ -220,26 +304,50 @@ export class ProjectVerification {
   }
 
   get singleScript() {
-    return Boolean(this.scriptKey);
+    return Boolean(this.script);
+  }
+
+  get revisedScriptFile() {
+    if (this.script?.revision && !this.scriptBlockedReason && !this.scriptReceipt)
+      return this.script.command.split(/\s+/)[1];
+  }
+
+  get scriptBlockedReason(): string | undefined {
+    if (!this.script) return;
+    const prior = this.state.receipts.find((row) => row.kind === 'custom' && row.status !== 'missing');
+    if (!prior) return this.script.stopped;
+    if (prior.key === this.script.key && !this.script.stopped) return;
+    const result = prior.exitCode === undefined ? '未确认退出状态' : '退出码 ' + prior.exitCode;
+    return (
+      (this.script.stopped ? '已停止后续脚本执行。' : '变更后的脚本尚未执行。') +
+      '原脚本已有操作记录（' +
+      result +
+      '），请核对记录后另行发起，避免重复执行。'
+    );
   }
 
   get scriptReceipt() {
-    return this.scriptKey
-      ? this.state.receipts.find((row) => row.key === this.scriptKey && row.status !== 'missing')
+    return this.script && !this.script.stopped
+      ? this.state.receipts.find((row) => row.key === this.script?.key && row.status !== 'missing')
       : undefined;
   }
 
   matchesScript(command: unknown, cwd: string) {
-    return typeof command === 'string' && this.scriptKey === keyFor(projectPath(cwd), command);
+    return (
+      typeof command === 'string' &&
+      command.trim() === this.script?.command &&
+      !this.scriptBlockedReason &&
+      projectPath(cwd) === this.state.cwd
+    );
   }
 
   record(event: CheckEvent): boolean {
-    const kind = this.scriptKey ? 'custom' : (commandKind(event.command) ?? event.kind);
+    const kind = this.script ? 'custom' : (commandKind(event.command) ?? event.kind);
     if (!kind) return false;
     const cwd = projectPath(event.cwd);
-    const key = keyFor(cwd, event.command || 'missing:' + kind);
-    if (this.scriptKey) {
-      if (this.scriptKey !== key) return false;
+    const key = this.script?.key ?? keyFor(cwd, event.command || 'missing:' + kind);
+    if (this.script) {
+      if (!this.matchesScript(event.command, cwd)) return false;
       const previous = this.scriptReceipt;
       if (
         previous &&
@@ -253,7 +361,7 @@ export class ProjectVerification {
       inProject: cwd === this.state.cwd,
       kind,
       status,
-      label: this.scriptKey ? '指定脚本' : labels[kind],
+      label: this.script ? '指定脚本' : labels[kind],
       exitCode: event.exitCode,
       durationMs: event.durationMs,
       detail: event.detail
@@ -279,7 +387,10 @@ export class ProjectVerification {
   }
 
   rows(): ProjectCheck[] {
-    const receipts = this.state.receipts;
+    const blocked = this.scriptBlockedReason;
+    const receipts = this.script
+      ? this.state.receipts.filter((row) => row.key === this.script?.key && !blocked)
+      : this.state.receipts;
     const rows: ProjectCheck[] = receipts.map(({ label, status, exitCode, durationMs, detail }) => ({
       label,
       status,
@@ -295,9 +406,14 @@ export class ProjectVerification {
       )
         continue;
       rows.push({
-        label: key && key === this.scriptKey ? '指定脚本' : labels[kind],
+        label: key && key === this.script?.key ? '指定脚本' : labels[kind],
         status: 'missing',
-        detail: key ? '还未在原项目执行指定命令。' : '还未取得原项目的检查结果。'
+        detail:
+          key && key === this.script?.key && blocked
+            ? blocked
+            : key
+              ? '还未在原项目执行指定命令。'
+              : '还未取得原项目的检查结果。'
       });
     }
     return rows;

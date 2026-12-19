@@ -77,6 +77,7 @@ const expandBtn = document.getElementById('expand-btn') as HTMLButtonElement;
 const autoHideNoteEl = document.getElementById('auto-hide-note')!;
 
 let activeSessionId: string | undefined;
+let inputRevision = 0;
 let running: Turn | undefined;
 let hoverLock = false;
 let autoHideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -85,17 +86,26 @@ const voiceRecorder = new WavVoiceRecorder();
 let voiceTranscribing = false;
 const defaultStarterHtml = starterStripEl.innerHTML;
 
+function fillInput(text: string): void {
+  clearAutoHide();
+  inputRevision++;
+  inputEl.value = inputEl.value.trim() ? `${inputEl.value.trimEnd()} ${text}` : text;
+  inputEl.focus();
+}
+
 function bindStarterChipHandlers(): void {
   starterStripEl.querySelectorAll<HTMLButtonElement>('.chip').forEach((chip) => {
     chip.addEventListener('click', () => {
       const fill = chip.dataset.fill;
       const send = chip.dataset.send;
       if (send) {
-        inputEl.value = send;
-        void submitPrompt(send);
+        if (inputEl.value.trim()) void submitPrompt(send);
+        else {
+          fillInput(send);
+          void submitPrompt();
+        }
       } else if (fill) {
-        inputEl.value = fill;
-        inputEl.focus();
+        fillInput(fill);
       }
     });
   });
@@ -127,7 +137,8 @@ function renderSlashSuggestions(rawValue: string): void {
     btn.title = wf.description;
     btn.textContent = `${wf.icon || '⚡'} /${wf.command} · ${wf.title}`;
     btn.addEventListener('click', () => {
-      inputEl.value = `/${wf.command} `;
+      inputRevision++;
+      inputEl.value = inputEl.value.trimStart().replace(/^\/\S*\s*/, () => `/${wf.command} `);
       inputEl.focus();
     });
     return btn;
@@ -204,10 +215,7 @@ function renderAmbient(ambient?: SpotlightOpenPayload['ambient']): void {
     btn.type = 'button';
     btn.className = 'chip context-chip';
     btn.textContent = `📎 选中: ${first}${ambient.selectedFiles.length > 1 ? ` 等${ambient.selectedFiles.length}项` : ''}`;
-    btn.addEventListener('click', () => {
-      inputEl.value = `把当前选中的文件发给微信上的`;
-      inputEl.focus();
-    });
+    btn.addEventListener('click', () => fillInput('把当前选中的文件发给微信上的'));
     chips.push(btn);
   }
   if (ambient?.latestDownload) {
@@ -215,10 +223,7 @@ function renderAmbient(ambient?: SpotlightOpenPayload['ambient']): void {
     btn.type = 'button';
     btn.className = 'chip context-chip';
     btn.textContent = `📥 刚下载: ${ambient.latestDownload.fileName}`;
-    btn.addEventListener('click', () => {
-      inputEl.value = `把刚才下载的文件发给微信上的`;
-      inputEl.focus();
-    });
+    btn.addEventListener('click', () => fillInput('把刚才下载的文件发给微信上的'));
     chips.push(btn);
   }
   if (ambient?.activeBrowser?.url) {
@@ -226,10 +231,7 @@ function renderAmbient(ambient?: SpotlightOpenPayload['ambient']): void {
     btn.type = 'button';
     btn.className = 'chip context-chip';
     btn.textContent = `🌐 ${ambient.activeBrowser.title || ambient.activeBrowser.url}`;
-    btn.addEventListener('click', () => {
-      inputEl.value = `把我当前看的这篇网页总结一下`;
-      inputEl.focus();
-    });
+    btn.addEventListener('click', () => fillInput('把我当前看的这篇网页总结一下'));
     chips.push(btn);
   }
   if (ambient?.recentClips?.length) {
@@ -239,10 +241,7 @@ function renderAmbient(ambient?: SpotlightOpenPayload['ambient']): void {
     btn.className = 'chip context-chip';
     btn.title = clip.preview;
     btn.textContent = `📋 刚复制: ${clip.preview.slice(0, 26)}${clip.preview.length > 26 ? '…' : ''}`;
-    btn.addEventListener('click', () => {
-      inputEl.value = `查一下我刚才复制的内容，帮我`;
-      inputEl.focus();
-    });
+    btn.addEventListener('click', () => fillInput('查一下我刚才复制的内容，帮我'));
     chips.push(btn);
   }
 
@@ -417,6 +416,8 @@ async function requestStop(turn: Turn) {
 
 async function dispatch(submit: () => Promise<unknown>, openWorkbench = false, prompt?: string) {
   if (running) return;
+  const revision = inputRevision;
+  const target = activeSessionId;
   clearAutoHide();
   const turn: Turn = { earlySessions: new Map() };
   running = turn;
@@ -443,17 +444,21 @@ async function dispatch(submit: () => Promise<unknown>, openWorkbench = false, p
     if (
       !('executionId' in receipt) ||
       typeof receipt.executionId !== 'string' ||
-      !receipt.executionId ||
+      !receipt.executionId.trim() ||
       !('sessionId' in receipt) ||
       typeof receipt.sessionId !== 'string' ||
-      !receipt.sessionId
+      !receipt.sessionId.trim()
     ) {
       finish(turn, '未收到任务编号', 'warn', '请展开工作台核对提交结果，避免重复执行。');
       return;
     }
+    if (target && receipt.sessionId !== target) {
+      finish(turn, '会话不匹配', 'warn', '请展开工作台核对提交结果，避免重复执行。');
+      return;
+    }
     turn.executionId = receipt.executionId;
     turn.sessionId = activeSessionId = receipt.sessionId;
-    if (prompt && inputEl.value.trim() === prompt) inputEl.value = '';
+    if (prompt && inputRevision === revision && inputEl.value.trim() === prompt) inputEl.value = '';
     // The main process broadcasts queue and session events before the invoke reply.
     const session = turn.earlySessions.get(receipt.sessionId);
     if (session) matchSession(turn, session);
@@ -479,7 +484,7 @@ async function submitPrompt(raw?: string, openWorkbench = false) {
   await dispatch(
     () => api.sendAgentPrompt({ sessionId: activeSessionId, prompt, mode: 'auto' }),
     openWorkbench,
-    prompt
+    raw === undefined ? prompt : undefined
   );
 }
 
@@ -525,9 +530,10 @@ async function toggleVoiceCommand(autoSubmit = true): Promise<void> {
       resultBodyEl.textContent = res?.error || '请靠近麦克风重试。';
       return;
     }
-    inputEl.value = recognized;
-    if (autoSubmit) {
-      await submitPrompt(recognized);
+    const hasDraft = Boolean(inputEl.value.trim());
+    fillInput(recognized);
+    if (autoSubmit && !hasDraft) {
+      await submitPrompt();
     } else {
       setStatus('✅ 语音已转写，按 Enter 执行', 'ok');
       inputEl.focus();
@@ -607,24 +613,32 @@ document.addEventListener('keydown', (e) => {
 bindStarterChipHandlers();
 
 inputEl.addEventListener('input', () => {
+  inputRevision++;
   clearAutoHide();
   renderSlashSuggestions(inputEl.value);
 });
 
 api.onSpotlightOpen((payload) => {
   clearAutoHide();
-  if (!running) activeSessionId = payload.sessionId;
+  // Returning from activation or another app must not retarget an unfinished
+  // request to whichever conversation most recently received an update.
+  const keepDraft = Boolean(inputEl.value || voiceTranscribing || voiceRecorder.isRecording());
+  if (!running && !keepDraft) activeSessionId = payload.sessionId;
   slashWorkflows = Array.isArray(payload.slashWorkflows) ? payload.slashWorkflows : [];
   modelPillEl.textContent = payload.isLocalModel ? `🟢 ${payload.modelLabel}` : `☁️ ${payload.modelLabel}`;
   modelPillEl.classList.toggle('local', Boolean(payload.isLocalModel));
-  renderAmbient(payload.ambient);
-  if (!running) {
+  renderAmbient(
+    (keepDraft || running) && payload.sessionId !== activeSessionId ? undefined : payload.ambient
+  );
+  if (!running && !keepDraft) {
     renderQuickActions();
     resultCardEl.classList.add('hidden');
     starterStripEl.innerHTML = defaultStarterHtml;
     bindStarterChipHandlers();
     starterStripEl.classList.remove('hidden');
-    inputEl.value = '';
+  } else if (!running && !voiceTranscribing && !voiceRecorder.isRecording()) {
+    renderSlashSuggestions(inputEl.value);
+    autoHideNoteEl.textContent = activeSessionId ? '已保留原会话草稿' : '已保留新聊天草稿';
   }
   syncHeight();
   setTimeout(() => inputEl.focus(), 20);

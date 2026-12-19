@@ -1,0 +1,59 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { prepareActivation, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
+const { verifyReleaseCases } = require('./release-case-evidence.cjs');
+
+test('only the activation driver keeps the code and strips unrelated issuer overrides', () => {
+  const env = {
+    PETPILOT_ACCEPT_LICENSE: '  sample  ',
+    petpilot_bypass_activation: '1',
+    PETPILOT_LICENSE_PRIVATE_KEY: 'private',
+    PATH: '/bin'
+  };
+  assert.equal(takeAcceptanceLicense(env), 'sample');
+  assert.deepEqual(env, { PATH: '/bin' });
+});
+
+function statusFixture(status) {
+  return {
+    evaluate: async () => status !== undefined,
+    call: async () => status
+  };
+}
+
+test('activation checks distinguish legacy releases, failed reads and lost activation', async () => {
+  const legacy = statusFixture();
+  const active = statusFixture({ activated: true, license: { id: 'test' } });
+  const pending = statusFixture({ activated: false });
+  assert.equal(await prepareActivation(legacy, '', { previous: true }), 'legacy');
+  await assert.rejects(prepareActivation(legacy), /activation_interface_missing/);
+  await assert.rejects(prepareActivation(statusFixture(null)), /unexpected_license_status/);
+  await assert.rejects(prepareActivation(statusFixture({ activated: true })), /unexpected_license_status/);
+  await assert.rejects(prepareActivation(pending), /acceptance_license_required/);
+  await assert.rejects(prepareActivation(pending, 'invalid-private-test-value'), {
+    message: 'acceptance_license_invalid'
+  });
+  await assert.rejects(prepareActivation(active), /unexpected_activated_profile/);
+  await assert.rejects(
+    prepareActivation(pending, '', { expectRetained: true }),
+    /activation_lost_on_upgrade/
+  );
+  assert.equal(await prepareActivation(active, '', { expectRetained: true }), 'retained');
+});
+
+test('release evidence rejects identical omissions, repeated cases and hidden duplicate actions', () => {
+  const cases = [
+    { id: 'clean-install-and-overwrite-upgrade', status: 'installed', activation: 'retained' },
+    { id: 'chat-text-selection', evidence: { oneRequest: true } },
+    { id: 'same-chat-after-checkpoint', evidence: { singleWrite: true } }
+  ].map((row) => ({ ...row, passed: true, falseCompletion: false, duplicateSubmissions: 0 }));
+  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: 0 };
+  const report = { cases, summary };
+  const check = () => verifyReleaseCases(report, 'chat-text-selection,same-chat-after-checkpoint');
+  assert.throws(() => verifyReleaseCases(report, 'file-delivery'), /missing case file-delivery/);
+  assert.throws(check, /composerCleared/);
+  cases[1].duplicateSubmissions = 1;
+  assert.throws(check, /chat-text-selection/);
+  cases.push(cases[0]);
+  assert.throws(check, /duplicate case/);
+});

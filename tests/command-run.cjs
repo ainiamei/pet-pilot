@@ -212,6 +212,237 @@ module.exports = function registerCommandRuns({ test, scratch, orchestrate, Live
     });
   }
 
+  const revisedCommand = 'node fixed.cjs --limit=2';
+  const revised = ['run_shell', { command: revisedCommand }];
+  const revisedCustom = ['verify_project', { action: 'verify', customCommand: revisedCommand }];
+  const correction = '不要运行 node worker.cjs，改为运行 ' + revisedCommand + '。';
+  function steer(job, note) {
+    return job.orchestrator.steerActiveRun(job.session.id, note, last(job.session).id);
+  }
+
+  function amended(browser, rounds, options = {}) {
+    const dir = fs.mkdtempSync(path.join(scratch, 'revised-script-'));
+    const file = path.join(dir, 'attempts.txt');
+    for (const name of ['worker.cjs', 'fixed.cjs']) {
+      fs.writeFileSync(
+        path.join(dir, name),
+        [
+          "const target = require('node:path').basename(process.argv[1]);",
+          "require('node:fs').appendFileSync('attempts.txt', [target, ...process.argv.slice(2)].join(' ') + '\\n');",
+          "console.log('SCRIPT_RESULT',target);"
+        ].join('\n')
+      );
+    }
+    return {
+      ...orchestrate(browser, rounds, {
+        workspace: dir,
+        ai: { approvalPolicy: 'never', requireApprovalForSensitive: false, harnessLearningEnabled: false },
+        ...options
+      }),
+      file
+    };
+  }
+
+  function restart(browser, session, rounds) {
+    const restored = JSON.parse(JSON.stringify(session));
+    const next = orchestrate(browser, rounds, {
+      session: restored,
+      ai: { approvalPolicy: 'never', requireApprovalForSensitive: false, harnessLearningEnabled: false }
+    });
+    return next.orchestrator.resumeTask(restored.id, restored.checkpoint.assistantMessageId);
+  }
+
+  for (const [before, after] of [
+    [shell, revisedCustom],
+    [custom, revised]
+  ]) {
+    test(
+      '18. ' +
+        before[0] +
+        ' retires a pending script approval and requires its replacement to be approved separately',
+      async ({ browser }) => {
+        const approvals = [];
+        let accepted;
+        const job = amended(browser, [[before, shell], [shell, custom, after, revised], '已汇报。'], {
+          ai: {
+            approvalPolicy: 'untrusted',
+            requireApprovalForSensitive: true,
+            harnessLearningEnabled: false
+          },
+          onPresenceChange(state) {
+            if (!state.pendingApproval) return;
+            const { id } = state.pendingApproval;
+            approvals.push(id);
+            if (approvals.length === 1) accepted = steer(job, correction);
+            job.orchestrator.resolveApproval(id, true);
+          }
+        });
+        const result = await job.run('safe_code', request);
+        assert.ok(accepted?.ok);
+        assert.equal(approvals.length, 2, JSON.stringify(last(result).toolCalls));
+        assert.notEqual(approvals[0], approvals[1]);
+        assert.equal(fs.readFileSync(job.file, 'utf8'), 'fixed.cjs --limit=2\n');
+        assert.deepEqual(
+          result.terminalLogs.map((entry) => entry.command),
+          [revisedCommand]
+        );
+        assert.equal(last(result).runStatus, 'completed', last(result).content);
+      }
+    );
+  }
+
+  for (const tool of [revised, revisedCustom]) {
+    test(
+      '18. ' + tool[0] + ' rejects a changed script file after approval was requested',
+      async ({ browser }) => {
+        let prompted = false;
+        const job = amended(
+          browser,
+          [
+            () => {
+              steer(job, correction);
+              return '旧回答';
+            },
+            [tool],
+            '已完成。'
+          ],
+          {
+            ai: {
+              approvalPolicy: 'untrusted',
+              requireApprovalForSensitive: true,
+              harnessLearningEnabled: false
+            },
+            onPresenceChange(state) {
+              if (!state.pendingApproval) return;
+              prompted = true;
+              fs.appendFileSync(
+                path.join(job.session.workspaceDir, 'fixed.cjs'),
+                '\nconsole.log("changed");'
+              );
+              job.orchestrator.resolveApproval(state.pendingApproval.id, true);
+            }
+          }
+        );
+        const result = await job.run('safe_code', request);
+        assert.ok(prompted);
+        assert.equal(last(result).runStatus, 'needs_verification');
+        assert.ok(!fs.existsSync(job.file));
+        assert.ok(!result.terminalLogs?.length);
+      }
+    );
+  }
+
+  test('18. a targeted withdrawal allows the replacement but cannot supersede a general read-only instruction', async ({
+    browser
+  }) => {
+    for (const readOnly of [true, false]) {
+      const job = amended(browser, [
+        () => {
+          if (readOnly) steer(job, '改为只读模式。');
+          steer(job, '不要执行原命令，改为运行 ' + revisedCommand + '。');
+          return [shell];
+        },
+        [shell, revised],
+        '已完成。'
+      ]);
+      const result = await job.run('safe_code', request);
+      if (readOnly) {
+        assert.ok(!fs.existsSync(job.file));
+        assert.equal(last(result).runStatus, 'needs_verification');
+      } else {
+        assert.equal(fs.readFileSync(job.file, 'utf8'), 'fixed.cjs --limit=2\n');
+        assert.equal(last(result).runStatus, 'completed');
+      }
+    }
+  });
+
+  test('18. a changed argument survives a restart before and after the actual worker runs', async ({
+    browser
+  }) => {
+    const updated = ['run_shell', { command: command + ' --limit=2' }];
+    let accepted;
+    const interrupt = () => {
+      throw new Error('interrupted model');
+    };
+    const job = amended(browser, [
+      () => {
+        accepted = steer(job, '请改为运行 node worker.cjs --limit=2。');
+        return [shell];
+      },
+      interrupt
+    ]);
+    const initial = await job.run('safe_code', request);
+    assert.ok(accepted?.ok && last(initial).steeringNotes[0].appliedAt);
+    assert.ok(!fs.existsSync(job.file));
+    const interrupted = await restart(browser, initial, [[custom, updated], interrupt]);
+    assert.ok(interrupted.checkpoint);
+    assert.equal(fs.readFileSync(job.file, 'utf8'), 'worker.cjs --limit=2\n');
+    const result = await restart(browser, interrupted, [[shell, updated], '已汇报。']);
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    assert.equal(fs.readFileSync(job.file, 'utf8'), 'worker.cjs --limit=2\n');
+    assert.equal(result.terminalLogs.length, 1);
+  });
+
+  test('18. an explicit cancellation blocks a new stale batch and survives a restart', async ({
+    browser
+  }) => {
+    const job = amended(browser, [
+      () => {
+        steer(job, '不要再执行 node worker.cjs，只说明原因。');
+        return [shell];
+      },
+      [shell, custom],
+      '已执行，退出码 0。'
+    ]);
+    const initial = await job.run('safe_code', request);
+    assert.ok(!fs.existsSync(job.file));
+    assert.notEqual(last(initial).runStatus, 'completed');
+    assert.doesNotMatch(last(initial).content, /已执行，退出码 0/);
+    const result = await restart(browser, initial, [[custom, shell, revised], '已执行，退出码 0。']);
+    assert.ok(!fs.existsSync(job.file));
+    assert.notEqual(last(result).runStatus, 'completed');
+    assert.match(last(result).content, /取消|撤回/);
+  });
+
+  test('18. steering an active script skips stale tools and never counts its output toward a replacement', async ({
+    browser
+  }) => {
+    let accepted;
+    const commands = new LiveCommands((event) => {
+      if (!accepted && event.output.includes('SCRIPT_RESULT')) accepted = steer(job, correction);
+    });
+    const job = amended(browser, [[shell, custom], [revisedCustom, shell], '新脚本已成功执行。'], {
+      dependencies: { liveCommands: commands }
+    });
+    const initial = await job.run('safe_code', request);
+    assert.ok(accepted?.ok);
+    assert.equal(last(initial).toolCalls.length, 3);
+    assert.equal(last(initial).runStatus, 'needs_verification', last(initial).content);
+    assert.doesNotMatch(last(initial).content, /新脚本已成功执行/);
+    assert.equal(initial.checkpoint.project.receipts[0].exitCode, 0);
+    const result = await restart(browser, initial, [[revised, shell, custom], '已成功。']);
+    assert.equal(last(result).runStatus, 'needs_verification');
+    assert.equal(fs.readFileSync(job.file, 'utf8'), 'worker.cjs\n');
+    assert.deepEqual(
+      result.terminalLogs.map((entry) => entry.command),
+      [command]
+    );
+  });
+
+  test('18. a formatting note keeps the original target and its one real exit', async ({ browser }) => {
+    const job = amended(browser, [
+      () => {
+        steer(job, '汇报格式改成表格，只列退出码。');
+        return '旧回答';
+      },
+      [shell, custom],
+      '已汇报。'
+    ]);
+    const result = await job.run('safe_code', request);
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    assert.equal(fs.readFileSync(job.file, 'utf8'), 'worker.cjs\n');
+  });
+
   test('18. approval controls the first frame and command summaries mask common credentials', async ({
     browser
   }) => {

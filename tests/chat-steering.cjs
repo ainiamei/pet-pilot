@@ -23,6 +23,8 @@ module.exports = async function checkSteering(wc) {
   });
   const requests = [];
   const prompts = [];
+  const deliveries = [];
+  let delayDelivery = false;
   const stops = [];
   const handlers = {
     'pilot:get-init-state': () => ({
@@ -44,6 +46,7 @@ module.exports = async function checkSteering(wc) {
     }),
     'pilot:send-prompt': (_event, prompt) => {
       prompts.push(prompt);
+      if (delayDelivery) return new Promise((resolve) => deliveries.push(resolve));
       return { ok: false, error: '未排队' };
     },
     'pilot:steer-run': (_event, input) => new Promise((resolve) => requests.push({ input, resolve }))
@@ -66,6 +69,14 @@ module.exports = async function checkSteering(wc) {
     await js(field + '.focus();' + field + '.select()');
     await wc.debugger.sendCommand('Input.insertText', { text });
     await until(() => js(field + '.value === ' + JSON.stringify(text)));
+  };
+  const pasteImage = async () => {
+    await js(`(() => {
+      const data = new DataTransfer();
+      data.items.add(new File(['a'],'snapshot.png',{type:'image/png'}));
+      ${field}.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
+    })()`);
+    await until(() => js("!!document.querySelector('.attachment-preview')"));
   };
   const enter = async (shift = false) => {
     for (const type of ['keyDown', 'keyUp']) {
@@ -106,12 +117,7 @@ module.exports = async function checkSteering(wc) {
     await enter();
     assert.equal(await js(primary + '.disabled'), true);
     await type('新的输入');
-    await js(`(() => {
-      const data = new DataTransfer();
-      data.items.add(new File(['a'],'snapshot.png',{type:'image/png'}));
-      ${field}.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
-    })()`);
-    await until(() => js("!!document.querySelector('.attachment-preview')"));
+    await pasteImage();
     await switchTo('b');
     await type('保留原文');
     await js(primary + '.click();' + primary + '.click()');
@@ -206,6 +212,85 @@ module.exports = async function checkSteering(wc) {
     assert.equal(await js(field + '.value'), '任务还在运行吗');
     console.log(
       'PASS 9. In-flight instructions stay bound to their turn, with distinct receipts, draft retention and queue controls'
+    );
+
+    const newChat = async () => {
+      await js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'n',ctrlKey:true}))");
+      await until(() => js("document.querySelector('.topbar-title span')?.textContent === '新聊天'"));
+      await until(() => js(field + ".value === ''"));
+    };
+    delayDelivery = true;
+    await newChat();
+    await type('首条任务');
+    await pasteImage();
+    await enter();
+    await until(() => deliveries.length === 1);
+    await newChat();
+    await type('第二项任务');
+    await js(primary + '.click();' + primary + '.click()');
+    await until(() => deliveries.length === 2);
+    assert.deepEqual(
+      prompts.slice(2).map(({ prompt, sessionId, attachments }) => [prompt, sessionId, attachments]),
+      [
+        ['首条任务', undefined, ['/private/snapshot.png']],
+        ['第二项任务', undefined, []]
+      ]
+    );
+    await type('重新编辑');
+    await type('第二项任务');
+    deliveries[1]({ ok: true, sessionId: 'new-session', executionId: 'new-execution' });
+    await until(() => js('!' + primary + ".innerText.includes('正在提交')"));
+    deliveries[0]({ ok: false, error: '首次提交被拒' });
+    const recover = "document.querySelector('.restore-blank-draft:not(:disabled)')";
+    await until(() => js(recover + "?.innerText.includes('恢复未发送的草稿 · 首条任务')"));
+    assert.equal(
+      await js(field + '.value'),
+      '第二项任务',
+      'A newly typed identical draft is a separate edit'
+    );
+    assert.equal(await js("!!document.querySelector('.attachment-preview, .composer-feedback')"), false);
+    await js(recover + '.click()');
+    await until(() => js(field + ".value === '首条任务'"));
+    await js(field + '.focus()');
+    assert.ok(await js("!!document.querySelector('.attachment-preview')"));
+    assert.match(await js("document.querySelector('.composer-feedback')?.innerText"), /首次提交被拒/);
+    for (const receipt of [
+      { ok: true, sessionId: 'session-only' },
+      { ok: true, sessionId: ' ', executionId: 'missing-session' }
+    ]) {
+      const count = deliveries.length;
+      await enter();
+      await until(() => deliveries.length === count + 1);
+      await until(() => js(primary + '.disabled'));
+      deliveries[count](receipt);
+      await until(() => js("document.querySelector('.composer-feedback')?.innerText.includes('核对')"));
+      assert.equal(await js(field + '.value'), '首条任务');
+      assert.ok(await js("!!document.querySelector('.attachment-preview')"));
+      assert.equal(await js(primary + '.disabled'), false);
+    }
+    assert.equal(prompts.length, 6);
+    await switchTo('a');
+    await type('在后台整理报告');
+    await enter();
+    await until(() => deliveries.length === 5);
+    deliveries[4]({ ok: true, sessionId: 'not-a', executionId: 'wrong-session' });
+    await until(() => js("document.querySelector('.composer-feedback')?.innerText.includes('核对')"));
+    assert.equal(await js(field + '.value'), '在后台整理报告');
+    await js(`(() => {
+      const mode = document.querySelector('[aria-label="回复模式"]');
+      mode.value = 'background';
+      mode.dispatchEvent(new Event('change', {bubbles:true}));
+    })()`);
+    await js(primary + '.click()');
+    await until(() => deliveries.length === 6);
+    assert.equal(prompts.at(-1).mode, 'background');
+    wc.send('pilot:session-updated', session('isolated', { runStatus: 'answered' }));
+    deliveries[5]({ ok: true, sessionId: 'isolated', executionId: 'task-isolated' });
+    await until(() => js("document.querySelector('.topbar-title span')?.textContent === '任务 isolated'"));
+    assert.equal(await js(field + '.value'), '');
+    assert.equal(prompts.length, 8);
+    console.log(
+      'PASS New chats send independently and unacknowledged drafts retain their original attachments'
     );
   } finally {
     wc.debugger.detach();

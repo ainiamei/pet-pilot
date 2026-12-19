@@ -1689,11 +1689,17 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
       return { ok: true, result: await auditOfficeDelivery(file, 'audit', undefined, AbortSignal.timeout(60000)) };
     } catch (error) { return { ok: false, error: (error as Error).message }; }
   });
+  function requireActivation() {
+    const status = licenseStore.getStatus();
+    if (!status.activated) {
+      broadcastToAll('pilot:license-updated', status);
+      throw new Error('请在工作台输入离线激活码，完成激活后再发送。');
+    }
+  }
+
   ipcMain.handle('pilot:send-prompt', (_e, params: any) => {
     try {
-      if (licenseStore && !licenseStore.isActivated()) {
-        throw new Error('首次使用请先输入离线激活码完成激活后再使用 PetPilot。');
-      }
+      requireActivation();
       const prompt = typeof params?.prompt === 'string' ? params.prompt.trim() : '';
       const attachments = Array.isArray(params?.attachments) ? params.attachments.filter((value: unknown) => typeof value === 'string').slice(0, 20) : [];
       if (!prompt && !attachments.length) throw new Error('请输入任务或添加附件。');
@@ -1717,9 +1723,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
 
   ipcMain.handle('pilot:plan-research', async (_e, question: string) => {
     try {
-      if (licenseStore && !licenseStore.isActivated()) {
-        throw new Error('首次使用请先输入离线激活码完成激活后再使用 PetPilot。');
-      }
+      requireActivation();
       if (typeof question !== 'string' || !question.trim() || question.length > 6000) throw new Error('请输入研究问题（最多 6000 字）。');
       const queries = await planDeepResearch(question, async (system, content, signal) => {
         const result = await sharedModelRouter.streamChatWithTools(store.getSettings().ai,

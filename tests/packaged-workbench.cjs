@@ -156,13 +156,14 @@ async function launchWorkbench(location, scratch, { preserveProfile = false } = 
     const call = (method, ...args) => devtools.evaluate(`window.pilotAPI[${JSON.stringify(method)}](...${JSON.stringify(args)})`,
       method === 'kbAddPath' || method === 'kbSearch' ? 60_000 : undefined);
 
-    async function awaitTurn(sessionId, { timeoutMs = 150_000, after } = {}) {
+    async function awaitTurn(sessionId, { timeoutMs = 150_000, after, executionId } = {}) {
       const session = JSON.stringify(sessionId);
       const previous = JSON.stringify(after);
       return poll(async () => {
         const result = await devtools.evaluate(`(async () => {
           const session = (await window.pilotAPI.getInitState()).sessions.find((item) => item.id === ${session});
           const reply = session?.messages.at(-1);
+          if (${JSON.stringify(executionId)} && reply?.executionId !== ${JSON.stringify(executionId)}) return null;
           if (reply?.role !== 'assistant' || !reply.runStatus || reply.runStatus === 'running' || reply.id === ${previous}) return null;
           return { workspace: session.workspaceDir, replyId: reply.id, status: reply.runStatus,
             bundled: reply.bundledInference === true, assisted: reply.assistedExecution === true,
@@ -217,8 +218,13 @@ async function launchWorkbench(location, scratch, { preserveProfile = false } = 
       settings: (ai) => devtools.evaluate(`window.pilotAPI.updateSettings({ai:${JSON.stringify(ai)}}).then(() => true)`),
       async send(prompt, mode = 'auto', timeoutMs, attachments) {
         const result = await call('sendAgentPrompt', { prompt, mode, attachments });
-        if (!result?.ok || typeof result.sessionId !== 'string') throw new Error('task_not_queued');
-        return awaitTurn(result.sessionId, { timeoutMs });
+        if (result?.ok !== true) {
+          if (typeof result?.error === 'string' && result.error.includes('激活')) throw new Error('activation_required');
+          throw new Error('task_not_queued');
+        }
+        if (typeof result.sessionId !== 'string' || !result.sessionId.trim() ||
+            typeof result.executionId !== 'string' || !result.executionId.trim()) throw new Error('missing_task_receipt');
+        return awaitTurn(result.sessionId, { timeoutMs, executionId: result.executionId });
       },
       async close() {
         devtools.close();

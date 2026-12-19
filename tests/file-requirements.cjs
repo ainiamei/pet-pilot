@@ -13,7 +13,7 @@ buildSync({
   stdin: {
     contents: `
       export * from './src/main/agent/taskRequirements';
-      export {verifyTaskChecks} from './src/main/agent/taskChecks';
+      export {configureTaskChecks, verifyTaskChecks} from './src/main/agent/taskChecks';
     `,
     resolveDir: root,
     loader: 'ts'
@@ -29,6 +29,7 @@ const {
   attachRequiredOutputs,
   assessTaskRequirements,
   protectOriginalFiles,
+  configureTaskChecks,
   verifyTaskChecks
 } = require(bundle);
 
@@ -39,6 +40,32 @@ const examples = [
   ['修改 answer.cjs 的返回值为 42，然后运行 npm test。', ['answer.cjs']],
   ['修改 answer.cjs，保留 KEEP.md 不变。', ['answer.cjs'], ['KEEP.md']],
   ['如何运行测试？', []],
+  ['请创建并检查 first-incomplete-file.txt。', ['first-incomplete-file.txt']],
+  ['请创建并检查两份文件 first.txt 和 second.txt。', ['first.txt', 'second.txt'], [], 2],
+  ['生成并核验两份报告。', [], [], 2],
+  ['创建验收报告.md，检查old.md。', ['验收报告.md']],
+  ['新建并检查两份文件：验收报告.md 和 复核清单.md。', ['验收报告.md', '复核清单.md'], [], 2],
+  ['创建并检查 a.txt，并用 sample.csv 作参考。', ['a.txt']],
+  ['生成并检查 a.txt，并核验old.txt。', ['a.txt']],
+  ['生成并核验报告.md和明细.csv，不要覆盖旧版.md。', ['报告.md', '明细.csv'], ['旧版.md']],
+  ['参照 模板.md，创建并校验「输出/甲 文件.md」和结果.json。', ['输出/甲 文件.md', '结果.json']],
+  ['修改并验证 src/index.ts，然后运行 tests/main.ts。', ['src/index.ts']],
+  ['生成并核验 result.json，输入文件为 samples/input.json。', ['result.json']],
+  ['请只检查 old.txt，不要覆盖 old.txt。', [], ['old.txt']],
+  ['仅核验已生成的 old.md，不要覆盖输入文件 data.csv。', [], ['data.csv']],
+  ['只检查旧文件 old.txt，生成并验证 new.txt，不要覆盖源文件 old.txt。', ['new.txt'], ['old.txt']],
+  ['仅检查生成并校验 demo.csv 的步骤。', []],
+  ['先检查输入路径为 a.txt，再生成并检查 b.txt，输入路径为 c.txt。', ['b.txt']],
+  ['请检查 old.txt，不要创建并检查 new.txt。', []],
+  ['只读检查 old.md，解释为什么会创建并检查 a.txt。', []],
+  ['如何创建并核验两个文件 x.md 和 y.md？', []],
+  ['创建 a.txt 并检查 old.txt，再生成 b.txt 并核验 source.csv。', ['a.txt', 'b.txt']],
+  ['创建并检查 a.txt，参照 old.txt，不要修改 keep.json。', ['a.txt'], ['keep.json']],
+  ['Create and check two files a.md and b.md from template.md.', ['a.md', 'b.md'], [], 2],
+  ['Generate and verify report.csv against data.csv, then validate input.csv.', ['report.csv']],
+  ['Update and verify "src/check me.ts", do not overwrite src/old.ts.', ['src/check me.ts'], ['src/old.ts']],
+  ['Do not create and check two files a.md and b.md.', []],
+  ['Generate one.md and verify old.md. Check two.md.', ['one.md']],
   ['请创建以下文件：\nfoo.ts\nbar.ts', ['foo.ts', 'bar.ts']],
   [
     '把 src/main.ts 改为从 lib.ts 导入，更新 tests/main.ts 并说明如何测试。',
@@ -112,6 +139,36 @@ for (const [prompt, outputs, preserve = [], count = 0] of examples) {
     assert.equal(contract.minimumOutputs, count);
   });
 }
+
+test('a compound request still requires the second file when the model checks only the first', async () => {
+  const first = path.join(scratch, 'report-a.txt');
+  const second = path.join(scratch, 'report-b.txt');
+  const source = path.join(scratch, 'source.txt');
+  fs.writeFileSync(source, 'keep');
+  fs.writeFileSync(second, 'old delivery');
+  const contract = await capture(
+    '参照 source.txt，创建并检查两份文件 report-a.txt 和 report-b.txt，不要覆盖 source.txt。'
+  );
+  const checks = await configureTaskChecks(
+    [{ type: 'file_output', path: 'report-a.txt', expected: 'first' }],
+    scratch
+  );
+  attachRequiredOutputs(contract, checks);
+  assert.deepEqual(names(checks), ['report-a.txt', 'report-b.txt']);
+  assert.throws(() => protectOriginalFiles(contract, [source]), /阻止覆盖/);
+  const assess = async () => {
+    const results = await verifyTaskChecks(checks, {});
+    return (await assessTaskRequirements(contract, checks, results, [], scratch)).map((row) => row.passed);
+  };
+  fs.writeFileSync(first, 'first');
+  assert.deepEqual(await assess(), [true, false, false, true]);
+  fs.unlinkSync(second);
+  assert.deepEqual(await assess(), [true, false, false, true]);
+  fs.writeFileSync(second, 'new delivery');
+  assert.deepEqual(await assess(), [true, true, true, true]);
+  fs.writeFileSync(first, 'wrong content');
+  assert.deepEqual(await assess(), [false, true, false, true]);
+});
 
 test('both edits must change since the request, and the protected source is checked again', async () => {
   const files = ['alpha.ts', 'beta.ts', 'untouched.ts'].map((name) => path.join(scratch, name));

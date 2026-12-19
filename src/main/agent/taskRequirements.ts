@@ -38,15 +38,31 @@ const edit =
   /修改|改动|改写|更改|变更|改为|改成|修复|修正|更新|编辑|调整|重构|替换|覆盖|追加|(?<![\w./\\-])(?:fix|edit|modify|update|patch|change|rewrite|refactor|overwrite|append)(?![\w./\\-])/iu;
 const keep =
   /保持|保留|确保(?=[^，,]*?(?:原样|不变|不动))|(?<![\w./\\-])(?:keep|leave|preserve|preserving|without\s+(?:changing|modifying|overwriting))(?![\w./\\-])/iu;
+const review =
+  /检查|核验|验证|校验|核查|核对|复核|验收|(?<![\w./\\-])(?:inspect|check|verify|validate|review)(?![\w./\\-])/iu;
+// Adjacent coordinated verbs share the following object. In "create a and check b"
+// the intervening filename prevents the join, so b stays a read-only input.
+const conjunction = /(?:\s*(?:并(?:且|再|同时)?|且|及|和)|\s+and(?:\s+then)?\b)\s*/u;
+const jointReview = new RegExp(
+  `(${generate.source}|${edit.source})${conjunction.source}(?:${review.source})`,
+  'giu'
+);
+const onlyReview = /(?:(?:仅|只)(?:需)?|\bonly)\s*$/iu;
+const sourceCue =
+  /(?:输入(?:文件|路径|源)?|源(?:文件|路径))(?=[为是：:=\s])|\b(?:input|source) (?:files?|paths?)\b/iu;
 const other =
-  /然后用|使用|读取|查看|打开|检查|参照|参考|根据|基于|来自|运行|执行|上传|发送|发给|附加|内容[为是]|(?<![\w./\\-])(?:from|read|inspect|check|using|based on|run|execute|upload|send|attach|with (?:content|text))(?![\w./\\-])/iu;
+  /然后用|并用|使用|读取|查看|打开|参照|参考|根据|基于|来自|运行|执行|上传|发送|发给|附加|内容[为是]|(?<![\w./\\-])(?:from|read|using|based on|against|run|execute|upload|send|attach|with (?:content|text))(?![\w./\\-])/iu;
+const fileSuffix = new RegExp(
+  '^[\\p{L}\\p{N}_.+-]{0,255}\\.(?:' + extensions + ')(?![a-z0-9_./\\\\-])',
+  'iu'
+);
 const directives = new RegExp(
-  [keep, generate, edit, other].map((pattern) => pattern.source).join('|'),
+  [keep, generate, edit, review, other].map((pattern) => pattern.source).join('|'),
   'giu'
 );
 const negation = /(?:不(?:要|得|应|用|需要|必|能)?|无需|勿|禁止|别|不要再|do not|don't|never|without)\s*$/iu;
 const explanatory =
-  /如何|怎么|为什么|怎样|是否应该|只读|说明一下|(?:仅|只)(?:需)?(?:解释|分析|查看|检查|说明)|\b(?:how (?:do|can|to|should)|why|read[- ]only|explain|what (?:is|does|if)|should I)\b/iu;
+  /如何|怎么|为什么|怎样|是否应该|只读|说明一下|(?:仅|只)(?:需)?(?:解释|分析|说明)|\b(?:how (?:do|can|to|should)|why|read[- ]only|explain|what (?:is|does|if)|should I)\b/iu;
 const examples = /例如|比如|举例|示例[：:]|\b(?:for example|e\.g\.|example:)/iu;
 
 function mentionedFiles(text: string, quotedPaths: string[], workspace: string, cwd: string) {
@@ -85,20 +101,33 @@ function fileRequirements(prompt: string, workspace: string, cwd: string) {
   const protectedFiles = new Set<string>();
   let minimumOutputs = 0;
   for (const sentence of text.split(/[。！？；;!?\n]|\.(?=\s|$)/u)) {
-    const clause = sentence.split(examples, 1)[0].split(explanatory, 1)[0];
+    const clause = sentence.split(examples, 1)[0].split(explanatory, 1)[0].replace(jointReview, '$1 ');
     if (/^\s*(?:能|可以|是否能)[^，,]*吗$/u.test(clause)) continue;
-    const matches = [...clause.matchAll(directives)];
+    const matches = [...clause.matchAll(directives)].filter(({ 0: verb, index }) => {
+      // A review word can itself be part of a filename, e.g. "创建验收报告.md".
+      if (!review.test(verb) || !fileSuffix.test(clause.slice(index + verb.length))) return true;
+      return /(?:^|[，,]|并(?:且|再|同时)?|再|先|然后|请|只|仅)\s*$/u.test(clause.slice(0, index));
+    });
+    let readOnly = false;
     for (const [index, match] of matches.entries()) {
       const verb = match[0];
-      if (other.test(verb)) continue;
       const previous = matches[index - 1];
       const before = clause.slice(previous ? previous.index + previous[0].length : 0, match.index);
+      if (/[，,]|(?:之后|然后|再)\s*$/u.test(before)) readOnly = false;
+      if (review.test(verb) || verb === '查看') {
+        readOnly ||= onlyReview.test(before);
+        continue;
+      }
+      if (other.test(verb)) continue;
       const negative = negation.test(before);
       if (negative && !edit.test(verb)) continue;
       const span = clause.slice(match.index + verb.length, matches[index + 1]?.index);
       const preserve = negative || keep.test(verb) || verb === '确保';
+      if (readOnly && !preserve) continue;
       const target = preserve ? protectedFiles : outputFiles;
-      let phrase = preserve ? span.split(/原样|不变|不动|\b(?:unchanged|intact)\b/iu, 1)[0] : span;
+      let phrase = preserve
+        ? span.split(/原样|不变|不动|\b(?:unchanged|intact)\b/iu, 1)[0]
+        : span.split(sourceCue, 1)[0];
       // "Create a copy of source.csv as report.csv" only names one output.
       if (/^copy$/i.test(verb) || /^\s*(?:a\s+)?copy of\b/iu.test(phrase)) {
         phrase = phrase.split(/\s+(?:as|to)\s+/iu)[1] ?? '';
@@ -115,7 +144,7 @@ function fileRequirements(prompt: string, workspace: string, cwd: string) {
         files.push(...mentionedFiles(before.split(/[，,]/).at(-1) ?? '', quotedPaths, workspace, cwd));
       if (preserve && /(?:\.[a-z0-9]+|\0\d+\0)\s*(?:中|里)的/iu.test(phrase)) continue;
       for (const file of files) target.add(file);
-      if (!preserve) minimumOutputs = Math.max(minimumOutputs, explicitCount(verb + span));
+      if (!preserve && generate.test(verb)) minimumOutputs = Math.max(minimumOutputs, explicitCount(span));
     }
   }
   for (const file of protectedFiles) outputFiles.delete(file);
@@ -124,7 +153,7 @@ function fileRequirements(prompt: string, workspace: string, cwd: string) {
 
 function explicitCount(text: string): number {
   const n =
-    /(?:生成|创建|制作|交付|输出|导出|写出)\s*([2-9二两三四五六七八九])\s*(?:份|个|张)\s*(?:(?:不同的|独立的|可编辑的)\s*)?(?:文件|文档|报告|表格|图片)|\b(?:create|generate|deliver|export|write)\s+(two|three|four|five|[2-9])\s+(?:separate\s+|editable\s+)?(?:files|documents|reports|spreadsheets|images)\b/i.exec(
+    /^\s*([2-9二两三四五六七八九])\s*(?:份|个|张)\s*(?:(?:不同的|独立的|可编辑的)\s*)?(?:文件|文档|报告|表格|图片)|^\s+(two|three|four|five|[2-9])\s+(?:separate\s+|editable\s+)?(?:files|documents|reports|spreadsheets|images)\b/i.exec(
       text
     );
   const token = n?.[1] ?? n?.[2]?.toLowerCase();

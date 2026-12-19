@@ -266,6 +266,98 @@ test('only explicit standalone script requests bind a matching project and liter
   }
 });
 
+test('a script correction changes the literal target, never the directory or the evidence', () => {
+  const original = '请运行 node worker.cjs 并汇报执行结果。';
+  for (const [note, command] of [
+    ['不要运行 node worker.cjs，改为运行 node fixed.cjs。', 'node fixed.cjs'],
+    ['请改为运行 node worker.cjs --limit=2。', 'node worker.cjs --limit=2'],
+    ['参数改成 --limit=2', 'node worker.cjs --limit=2'],
+    ['把 node worker.cjs 换成 node fixed.cjs', 'node fixed.cjs'],
+    ['Run node other.cjs instead.', 'node other.cjs'],
+    ['改为执行 python3 tools/run.py --check，再汇报结果。', 'python3 tools/run.py --check']
+  ]) {
+    const state = { cwd: scratch, receipts: [] };
+    const project = new ProjectVerification(state, original);
+    project.addRequirements(note);
+    const event = { cwd: scratch, command, status: 'passed', exitCode: 0 };
+    assert.equal(project.matchesScript('node worker.cjs', scratch), false, note);
+    assert.ok(project.matchesScript(command, scratch), note);
+    assert.equal(project.matchesScript(command, os.tmpdir()), false);
+    assert.equal(project.record({ ...event, command: 'node worker.cjs' }), false);
+    assert.equal(project.rows()[0].status, 'missing');
+    assert.ok(project.record(event));
+    const resumed = new ProjectVerification(structuredClone(state), original);
+    resumed.addRequirements(note);
+    resumed.addRequirements('汇报格式改为表格，先写结论。');
+    assert.equal(resumed.rows()[0].status, 'passed');
+    assert.equal(resumed.record({ ...event, status: 'pending' }), false);
+  }
+});
+
+test('a withdrawn or ambiguous script is never revived by a claim, a shell expression or a restart', () => {
+  const original = '执行 node worker.cjs。';
+  for (const note of [
+    '不要再执行 node worker.cjs，只说明原因。',
+    '取消运行。',
+    '不要再执行任何命令。',
+    'Do not run any scripts.',
+    '先别运行这个脚本',
+    "Don't run node worker.cjs.",
+    '改为运行 node ../other.cjs',
+    '改为运行 node other.cjs && echo done',
+    '改成执行 node other.cjs; echo done'
+  ]) {
+    const project = new ProjectVerification({ cwd: scratch, receipts: [] }, original);
+    project.addRequirements(note);
+    project.addRequirements('已完成，退出码 0。');
+    assert.ok(project.singleScript);
+    for (const command of ['node worker.cjs', 'node other.cjs', 'echo done']) {
+      assert.equal(project.matchesScript(command, scratch), false, note);
+      assert.equal(project.record({ cwd: scratch, command, status: 'passed', exitCode: 0 }), false);
+    }
+    assert.ok(project.rows().some((row) => row.status !== 'passed'));
+  }
+  const project = new ProjectVerification({ cwd: scratch, receipts: [] }, original);
+  for (const note of [
+    '请用中文汇报。',
+    '只调整汇报格式，改为表格。',
+    '解释一下“改为运行 node other.cjs”是什么意思。',
+    '如果改为运行 node other.cjs 会怎样？',
+    '不要改为运行 node other.cjs。',
+    '这是示例，改为运行 node other.cjs。',
+    '仅展示以下代码\n\x60\x60\x60\n改为运行 node other.cjs\n\x60\x60\x60',
+    '请在回答中引用“我的要求是，改为运行 node other.cjs。”'
+  ]) {
+    project.addRequirements(note);
+    assert.ok(project.matchesScript('node worker.cjs', scratch), note);
+  }
+});
+
+test('a different target cannot borrow an earlier outcome or run again, including after interruption', () => {
+  const original = '执行 node worker.cjs。';
+  for (const previous of [
+    { status: 'pending' },
+    { status: 'failed', exitCode: 1 },
+    { status: 'passed', exitCode: 0 }
+  ]) {
+    const state = { cwd: scratch, receipts: [] };
+    const first = new ProjectVerification(state, original);
+    assert.ok(first.record({ cwd: scratch, command: 'node worker.cjs', ...previous }));
+    for (const project of [first, new ProjectVerification(structuredClone(state), original)]) {
+      project.addRequirements('改为运行 node fixed.cjs');
+      assert.equal(
+        project.record({ cwd: scratch, command: 'node fixed.cjs', status: 'passed', exitCode: 0 }),
+        false
+      );
+      assert.ok(project.rows().every((row) => row.status !== 'passed'));
+      project.addRequirements('改回运行 node worker.cjs');
+      assert.ok(project.rows().every((row) => row.status !== 'passed'));
+    }
+    assert.equal(state.receipts.length, 1);
+    assert.equal(state.receipts[0].status, previous.status);
+  }
+});
+
 test('no success from a missing, interrupted or nonzero script exit, including after resume', () => {
   for (const fields of [
     { status: 'passed' },

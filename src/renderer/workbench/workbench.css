@@ -1091,6 +1091,32 @@ html, body, #root {
   overflow-wrap: anywhere;
 }
 
+.saved-blank-drafts {
+  display: flex;
+  gap: 6px;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 3px 3px 7px;
+}
+
+.restore-blank-draft {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 9px;
+  font-size: 12px;
+  color: var(--accent-text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.restore-blank-draft:disabled { color: var(--muted); }
+.restore-blank-draft:not(:disabled):hover { border-color: var(--accent); }
+.restore-blank-draft:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 .wb-icon {
   display: inline-block;
   width: 17px;

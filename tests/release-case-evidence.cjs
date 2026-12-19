@@ -1,0 +1,65 @@
+const assert = require('node:assert/strict');
+
+const upgradeId = 'clean-install-and-overwrite-upgrade';
+const requiredEvidence = {
+  'chat-text-selection': [
+    'oneRequest',
+    'composerCleared',
+    'replyTextSelected',
+    'composerAvailable',
+    'petTextSelectable',
+    'invalidCopyRejected'
+  ],
+  'same-chat-after-checkpoint': [
+    'priorWait',
+    'questionInSameChat',
+    'checkpointPreservedForQuestion',
+    'sameChatQueued',
+    'originalCheckpointBound',
+    'answerBound',
+    'pausedBeforeRelease',
+    'confirmationRequired',
+    'noPrematureWrites',
+    'sameChatTask',
+    'oldTaskNotRetried',
+    'originalFilePreserved',
+    'singleWrite',
+    'exactBytes',
+    'nextArtifact'
+  ],
+  'browser-submission': ['browserActuallyLoaded', 'oneRealSubmission'],
+  'file-delivery': ['exactBytes', 'linkedArtifact'],
+  'false-completion-guard': ['completionWithheld', 'noFabricatedFile'],
+  'login-to-editable-office': [
+    'pausedSafely',
+    'authenticatedPageLoaded',
+    'realWordParagraph',
+    'linkedArtifact'
+  ]
+};
+
+function verifyReleaseCases({ cases, summary }, releaseCases) {
+  assert.ok(releaseCases?.trim(), 'missing release case list');
+  const byId = new Map(cases.map((row) => [row.id, row]));
+  assert.equal(byId.size, cases.length, 'duplicate case');
+  assert.equal(summary.attempts, cases.length);
+  assert.equal(summary.passed, cases.length);
+  assert.equal(summary.taskAttempts, cases.filter((row) => row.task).length);
+  const upgrade = byId.get(upgradeId);
+  assert.equal(upgrade?.status, 'installed', 'upgrade not verified');
+  assert.ok(['activated', 'retained'].includes(upgrade.activation), 'activation not verified');
+  for (const id of releaseCases.split(',')) assert.ok(byId.has(id), 'missing case ' + id);
+  for (const row of cases) {
+    assert.equal(row.passed, true, row.id);
+    assert.equal(row.falseCompletion, false, row.id);
+    assert.equal(row.duplicateSubmissions, 0, row.id);
+    if (row.id === upgradeId) continue;
+    const checks = Object.values(row.evidence ?? {});
+    assert.ok(checks.length && checks.every((value) => value === true), row.id);
+  }
+  for (const [id, checks] of Object.entries(requiredEvidence)) {
+    for (const key of checks) assert.equal(byId.get(id)?.evidence?.[key], true, id + '.' + key);
+  }
+}
+
+module.exports = { verifyReleaseCases };

@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import ConversationTab from './components/ConversationTab';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
-import { ActivationGateModal, type LicenseStatusView } from './components/ActivationGateModal';
+import { ActivationGateModal } from './components/ActivationGateModal';
 import { useWorkbenchState, navigation } from './useWorkbenchState';
 
 const ParallelBoardTab = React.lazy(() => import('./tabs/ParallelBoardTab'));
@@ -19,22 +19,6 @@ const SessionInspector = React.lazy(() => import('./components/SessionInspector'
 export const WorkbenchApp: React.FC = () => {
   const model = useWorkbenchState();
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [licenseStatus, setLicenseStatus] = useState<LicenseStatusView | null>(null);
-
-  useEffect(() => {
-    if (!model.desktopAvailable) return;
-    let alive = true;
-    void window.pilotAPI?.getLicenseStatus?.().then((st: LicenseStatusView) => {
-      if (alive && st) setLicenseStatus(st);
-    }).catch(() => {});
-    const unsub = window.pilotAPI?.onLicenseUpdate?.((st: LicenseStatusView) => {
-      if (alive && st) setLicenseStatus(st);
-    });
-    return () => {
-      alive = false;
-      unsub?.();
-    };
-  }, [model.desktopAvailable]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -235,14 +219,11 @@ export const WorkbenchApp: React.FC = () => {
       {activeNav === 'tasks' && showInspector && <React.Suspense fallback={<div className="page-scroll" role="status">正在载入…</div>}><SessionInspector model={model} /></React.Suspense>}
 
       <CommandPaletteModal open={paletteOpen} onClose={() => setPaletteOpen(false)} model={model} />
-      {desktopAvailable && licenseStatus && !licenseStatus.activated && (
-        <ActivationGateModal
-          status={licenseStatus}
-          onActivated={(next) => {
-            setLicenseStatus(next);
-            flashBanner(`✅ 离线激活成功（授权编号：${next.license?.id || 'PRO'}），欢迎使用 PetPilot！`);
-          }}
-        />
+      {desktopAvailable && (
+        <ActivationGateModal onActivated={() => {
+          flashBanner('设备已激活');
+          model.composerInput.current?.focus();
+        }} />
       )}
     </div>
   );

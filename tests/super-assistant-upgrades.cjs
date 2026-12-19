@@ -5754,7 +5754,7 @@ if (mode === 'session') {
     // 8. Real issuer CLI mints code verifiable against embedded app public key
     const { execFileSync } = require('node:child_process');
     const issuerOut = JSON.parse(
-      execFileSync(process.execPath, [path.join(root, 'build', 'generate-license.cjs'), '--holder', 'CI-Smoke', '--json'], {
+      execFileSync(process.execPath, [path.join(root, 'build', 'generate-license.cjs'), '--holder', 'CI-Smoke', '--no-ledger', '--json'], {
         env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
         encoding: 'utf-8'
       })

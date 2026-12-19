@@ -190,6 +190,7 @@ interface ComposerDraft {
   skillId?: string;
   error: string;
   steeringPending?: boolean;
+  pastingImages?: boolean;
   queueEdit?: QueueEdit;
 }
 
@@ -220,6 +221,7 @@ export function useWorkbenchState() {
   const [currentSessionId, selectSession] = useState('');
   const [blankDraftId, setBlankDraftId] = useState('draft-0');
   const selectionRevision = useRef(0);
+  const draftTouched = useRef(false);
   const [submittedTurns, setSubmittedTurns] = useState<Record<string, SubmittedTurn>>({});
   const [backgroundTasks, setBackgroundTasks] = useState<BackgroundTask[]>([]);
   const [presence, setPresence] = useState<PetPresenceState>({ phase: 'idle', statusText: '' });
@@ -242,20 +244,24 @@ export function useWorkbenchState() {
     ? []
     : commandChoices(promptInput, availableSkills, permissions.platform === 'darwin', settings?.slashWorkflows, claudeCommands);
   const selectedSkill = availableSkills.find((item) => item.id === draft.skillId);
-  const submitting = useRef('');
+  const submitting = useRef(new Set<string>());
   const steeringRequests = useRef(new Set<string>());
   const voiceSession = useRef('');
+  // Image storage and dictation can finish after a blank composer becomes a real session.
+  const draftDestinations = useRef(new Map<string, string>());
   const updateDraft = (
     change: Partial<ComposerDraft> | ((value: ComposerDraft) => Partial<ComposerDraft>),
     id = draftId
   ) => {
+    draftTouched.current = true;
+    const target = draftDestinations.current.get(id) ?? id;
     setDrafts((all) => {
-      const current = all[id] ?? emptyDraft;
+      const current = all[target] ?? emptyDraft;
       const patch = typeof change === 'function' ? change(current) : change;
       const next = { ...current, ...patch };
       // Replacing text with the same words while IPC is in flight still creates a new draft.
       if (patch.prompt !== undefined) next.promptRevision = (current.promptRevision ?? 0) + 1;
-      return { ...all, [id]: next };
+      return { ...all, [target]: next };
     });
   };
   const [browserState, setBrowserState] = useState<ControlledBrowserState>();
@@ -269,15 +275,24 @@ export function useWorkbenchState() {
     setCommandsDismissed(false);
   }, []);
 
-  const handleNewSession = useCallback(() => {
+  const openBlankDraft = useCallback((id: string) => {
     if (!desktopAvailable) return;
-    if (!currentSessionId && submitting.current === draftId) {
-      setBlankDraftId(`draft-${selectionRevision.current + 1}`);
-    }
+    setBlankDraftId(id);
     setCurrentSessionId('');
     setActiveNav('tasks');
     requestAnimationFrame(() => composerInput.current?.focus());
-  }, [currentSessionId, desktopAvailable, draftId, setCurrentSessionId]);
+  }, [desktopAvailable, setCurrentSessionId]);
+  const handleNewSession = useCallback(() => {
+    openBlankDraft(`draft-${selectionRevision.current + 1}`);
+  }, [openBlankDraft]);
+  const savedDrafts = Object.entries(drafts).flatMap(([id, value]) => {
+    if (id === draftId || !/^draft-\d+$/.test(id)) return [];
+    const files = value.attachments.length + value.images.length;
+    const prompt = value.prompt.trim();
+    if (!prompt && !files && !value.skillId) return [];
+    return [{ id, label: prompt.slice(0, 40) || (files ? `${files} 个附件` : '已选技能'),
+      failed: Boolean(value.error), pending: Boolean(submittedTurns[id] && !submittedTurns[id].executionId) }];
+  });
 
   useEffect(() => {
     if (!desktopAvailable) return;
@@ -300,7 +315,8 @@ export function useWorkbenchState() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [desktopAvailable, handleNewSession]);
 
-  const [pastingImages, setPastingImages] = useState(false);
+  const pastingImages = Boolean(draft.pastingImages);
+  const setPastingImages = (value: boolean) => updateDraft({ pastingImages: value });
   const [compacting, setCompacting] = useState(false);
   const [connectionError, setConnectionError] = useState('');
   const [checkingModel, setCheckingModel] = useState(false);
@@ -506,7 +522,7 @@ export function useWorkbenchState() {
       if (Array.isArray(init.builtinSkills)) setBuiltinSkills(init.builtinSkills);
       if (Array.isArray(init.sessions)) {
         setSessions(init.sessions);
-        if (selectionRevision.current === 0) selectSession(init.sessions[0]?.id || '');
+        if (selectionRevision.current === 0 && !draftTouched.current) selectSession(init.sessions[0]?.id || '');
       }
       if (init.permissions) setPermissions(init.permissions);
       if (Array.isArray(init.displays)) setDisplays(init.displays);
@@ -683,13 +699,14 @@ export function useWorkbenchState() {
     }
     const rec = voiceRecRef.current;
     if (rec.isRecording()) {
+      const target = voiceSession.current;
       setIsRecordingVoice(false);
       flashBanner('🎧 正在端侧离线转写你的语音…');
       const wavB64 = await rec.stopAndEncodeWavBase64();
       if (!wavB64) return;
       const res = await window.pilotAPI?.transcribeAudio(wavB64);
       if (res?.ok && res.text) {
-        updateDraft(({ prompt }) => ({ prompt: prompt ? `${prompt} ${res.text}` : res.text }), voiceSession.current);
+        updateDraft(({ prompt }) => ({ prompt: prompt ? `${prompt} ${res.text}` : res.text }), target);
         flashBanner(`✅ 语音识别完成 (${res.engine || 'offline'})`);
       } else {
         flashBanner(`⚠️ ${res?.error || '未识别到清晰人声'}`);
@@ -749,13 +766,15 @@ export function useWorkbenchState() {
   };
 
   const handleSend = async (overridePrompt?: string, approvedQueries?: string[], overrideMode?: ExecutionMode) => {
-    if (!desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current ||
+    if (!desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current.has(draftId) ||
         steeringRequests.current.has(draftId)) return;
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
     if (!text) return;
     const revision = selectionRevision.current;
-    submitting.current = draftId;
+    submitting.current.add(draftId);
+    const clearSubmittedPrompt = () => updateDraft((current) =>
+      current.promptRevision === draft.promptRevision ? { prompt: '' } : {});
     updateDraft({ error: '' });
     try {
       let activeMode: ExecutionMode = approvedQueries ? 'deep_research' : (overrideMode ?? execMode);
@@ -766,26 +785,25 @@ export function useWorkbenchState() {
         if (action === 'goal') {
           if (!value) throw new Error('在 /goal 后输入会话要达到的目标。');
           useSession(await window.pilotAPI.setSessionGoal({ sessionId: currentSessionId || undefined, goal: value }), revision);
-          updateDraft({ prompt: '' });
+          clearSubmittedPrompt();
           return;
         }
         if (action === 'skill') throw new Error('在 /skill 后搜索技能，选择后再输入任务。');
         if (action === 'new') {
-          updateDraft({ prompt: '' });
-          submitting.current = '';
+          clearSubmittedPrompt();
           handleNewSession();
           return;
         }
         if (action === 'compact') {
           await compactConversation(value);
-          updateDraft({ prompt: '' });
+          clearSubmittedPrompt();
           return;
         }
         if (action === 'brief') {
           const result = await window.pilotAPI.runMorningBrief();
           if (!result.ok) throw new Error(result.error);
           useSession(result.session, revision);
-          updateDraft({ prompt: '' });
+          clearSubmittedPrompt();
           return;
         }
         if (action === 'image' || action === 'search') {
@@ -820,22 +838,30 @@ export function useWorkbenchState() {
         sessionId: currentSessionId || undefined, prompt: text, attachments: files, mode: activeMode,
         skillId: selectedSkill?.id, browserProfile: browserState?.profile, research
       });
-      if (!result.ok) throw new Error(result.error);
+      if (result?.ok === false) throw new Error(result.error || '提交失败，请稍后重试。');
+      // These two modes deliberately enqueue work in an isolated new session.
+      const isolated = activeMode === 'background' || activeMode === 'deep_research';
+      if (result?.ok !== true || typeof result.sessionId !== 'string' || !result.sessionId.trim() ||
+          typeof result.executionId !== 'string' || !result.executionId.trim() ||
+          (currentSessionId && !isolated && result.sessionId !== currentSessionId)) {
+        throw new Error('未收到匹配的任务回执，请先核对会话记录，避免重复发送。');
+      }
       const stillSelected = selectionRevision.current === revision;
-      const destination = result.sessionId as string | undefined;
-      const handoff = stillSelected && !!destination && destination !== currentSessionId;
+      const destination = result.sessionId;
+      const handoff = stillSelected && destination !== currentSessionId;
       if (approvedQueries && stillSelected) setResearchPlan(undefined);
       if (!overridePrompt || approvedQueries) {
+        if (handoff && !currentSessionId) draftDestinations.current.set(draftId, destination);
         setDrafts((all) => {
           const current = all[draftId] ?? emptyDraft;
           const next = {
             ...current,
-            prompt: current.prompt === draft.prompt ? '' : current.prompt,
+            prompt: current.promptRevision === draft.promptRevision ? '' : current.prompt,
             skillId: current.skillId === draft.skillId ? undefined : current.skillId,
             attachments: current.attachments.filter((file) => !draft.attachments.includes(file)),
             images: current.images.filter((image) => !draft.images.includes(image))
           };
-          if (!currentSessionId && handoff) {
+          if (handoff && !currentSessionId) {
             return { ...all, [draftId]: emptyDraft, [destination]: next };
           }
           return { ...all, [draftId]: next };
@@ -844,7 +870,7 @@ export function useWorkbenchState() {
       setSubmittedTurns((all) => {
         const next = { ...all };
         delete next[draftId];
-        if (destination && result.executionId) {
+        if (!next[destination]) {
           next[destination] = { prompt: text, attachments: files, executionId: result.executionId };
         }
         return next;
@@ -858,7 +884,7 @@ export function useWorkbenchState() {
       });
       updateDraft({ error: (error as Error).message });
     } finally {
-      submitting.current = '';
+      submitting.current.delete(draftId);
     }
   };
 
@@ -933,7 +959,7 @@ export function useWorkbenchState() {
   const steerCurrentTurn = async () => {
     const instruction = promptInput.trim();
     if (!steeringTarget || !instruction || compacting || pastingImages || replayingSkill ||
-        submitting.current === draftId || steeringRequests.current.has(draftId)) return;
+        submitting.current.has(draftId) || steeringRequests.current.has(draftId)) return;
     // Guard before awaiting IPC, even when two events arrive in the same render.
     steeringRequests.current.add(draftId);
     updateDraft({ steeringPending: true, error: '' });
@@ -1010,6 +1036,7 @@ export function useWorkbenchState() {
     newMcpDraft, newSkillDraft, parallelBoard, parallelGoalSeed, pastedImages, pastingImages, pendingTurn,
     permissions, petCreation, pluginState, presence, promptInput, realtimeState, realtimeVadRef, replaySkill,
     replayingSkill, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner,
+    openBlankDraft, savedDrafts,
     queuedTurnCount: queuedTurns.length, queuedTurns, queueEdit: draft.queueEdit,
     scheduledTurn, selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,
     setCommandIndex, setCommandsDismissed, setConnectionError, setCurrentSessionId, setDemoHint,

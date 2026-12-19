@@ -960,6 +960,16 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
       </button>}
       </div>
       <div className="composer-wrap chat-composer">
+        {Boolean(model.savedDrafts?.length) && (
+          <div className="saved-blank-drafts" role="group" aria-label="其他新聊天草稿">
+            {model.savedDrafts.map(({ id, label, failed, pending }) => (
+              <button key={id} type="button" className="restore-blank-draft" disabled={pending}
+                onClick={() => model.openBlankDraft(id)}>
+                {pending ? '正在提交' : failed ? '恢复未发送的草稿' : '恢复草稿'} · {label}
+              </button>
+            ))}
+          </div>
+        )}
         {desktopAvailable && currentSessionId && <TurnQueue key={currentSessionId} sessionId={currentSessionId}
           summaries={model.queuedTurns} edit={model.queueEdit} onEdit={(queueEdit) => updateDraft({ queueEdit })} />}
         <div className="composer-box">

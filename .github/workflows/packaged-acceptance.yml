@@ -17,6 +17,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RELEASE_CASES: chat-text-selection,api-fixture-text,bundled-vision,bundled-vision-shape,bundled-text,bundled-browser-read,api-quota-fallback,browser-submission,file-delivery,false-completion-guard,same-chat-after-checkpoint,takeover-and-resume,login-to-editable-office,offline-chinese-semantic-search,chat-while-desktop-waits,native-verification
+
 jobs:
   packaged:
     name: ${{ matrix.label }}
@@ -25,7 +28,6 @@ jobs:
     env:
       PETPILOT_ACCEPT_COMMIT: ${{ github.sha }}
       DISTRIBUTION_PACKAGES: ${{ github.event_name == 'push' || inputs.distribution_packages }}
-      RELEASE_CASES: api-fixture-text,bundled-text,bundled-browser-read,api-quota-fallback,browser-submission,file-delivery,false-completion-guard,same-chat-after-checkpoint,takeover-and-resume,login-to-editable-office,offline-chinese-semantic-search,chat-while-desktop-waits,native-verification
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +50,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Check test activation configuration
+        env:
+          HAS_TEST_LICENSE: ${{ secrets.PETPILOT_ACCEPT_LICENSE != '' && 'yes' || 'no' }}
+        run: >-
+          node -e "if (process.env.HAS_TEST_LICENSE !== 'yes') {
+          throw new Error('Set the PETPILOT_ACCEPT_LICENSE repository secret to a dedicated test code before packaged acceptance.');
+          }"
       - name: Check runner capacity
         env:
           EXPECTED_PLATFORM: ${{ matrix.platform }}
@@ -62,11 +71,9 @@ jobs:
       - run: npm ci
       - name: Download and verify pinned offline resources
         run: npm run prepare:offline
-      - name: Package and run macOS acceptance
+      - name: Package macOS
         if: runner.os == 'macOS'
         shell: bash
-        env:
-          REQUIRE_NATIVE: ${{ inputs.require_native_window }}
         run: |
           version=$(node -p "require('./package.json').version")
           if [[ "$DISTRIBUTION_PACKAGES" == true ]]; then
@@ -76,15 +83,21 @@ jobs:
             npm run pack:mac -- --dir
             app="release/macos-arm64-offline-app/$version/mac-arm64/PetPilot.app"
           fi
-          args=(--app "$app" --report packaged-acceptance.json --require-vision)
+          echo "ACCEPT_APP=$app" >> "$GITHUB_ENV"
+      - name: Run macOS acceptance
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PETPILOT_ACCEPT_LICENSE: ${{ secrets.PETPILOT_ACCEPT_LICENSE }}
+          REQUIRE_NATIVE: ${{ inputs.require_native_window }}
+        run: |
+          args=(--app "$ACCEPT_APP" --report packaged-acceptance.json --require-vision)
           if [[ "$DISTRIBUTION_PACKAGES" == true ]]; then args+=(--cases "$RELEASE_CASES"); fi
           if [[ "$REQUIRE_NATIVE" == true ]]; then args+=(--native-required); fi
-          npm run test:packaged -- "${args[@]}"
-      - name: Package and run Windows acceptance
+          node tests/packaged-acceptance.cjs "${args[@]}"
+      - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          REQUIRE_NATIVE: ${{ inputs.require_native_window }}
         run: |
           if ($env:DISTRIBUTION_PACKAGES -eq 'true') {
             npm run pack:win
@@ -96,10 +109,19 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $app = 'release/windows-x64-offline/win-unpacked/PetPilot.exe'
           }
-          $arguments = @('--app', $app, '--report', 'packaged-acceptance.json', '--require-vision')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "ACCEPT_APP=$app" >> $env:GITHUB_ENV
+      - name: Run Windows acceptance
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PETPILOT_ACCEPT_LICENSE: ${{ secrets.PETPILOT_ACCEPT_LICENSE }}
+          REQUIRE_NATIVE: ${{ inputs.require_native_window }}
+        run: |
+          $arguments = @('--app', $env:ACCEPT_APP, '--report', 'packaged-acceptance.json', '--require-vision')
           if ($env:DISTRIBUTION_PACKAGES -eq 'true') { $arguments += '--cases'; $arguments += $env:RELEASE_CASES }
           if ($env:REQUIRE_NATIVE -eq 'true') { $arguments += '--native-required' }
-          npm run test:packaged -- @arguments
+          node tests/packaged-acceptance.cjs @arguments
           exit $LASTEXITCODE
       - name: Upload acceptance report
         if: always()
