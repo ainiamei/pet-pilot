@@ -42,6 +42,8 @@ async function serveFixtures(live) {
   let apiRequests = 0;
   let apiFailures = 0;
   let liveRequests = 0;
+  let advertisedWrites = 0;
+  let hiddenWriteProbes = 0;
   let recipe;
   let cursor = 0;
   const submissions = [];
@@ -138,11 +140,19 @@ async function serveFixtures(live) {
           response.end(JSON.stringify({ error: { code: 'insufficient_quota' } }));
           return;
         }
-        if (!body.stream || !Array.isArray(body.messages) || !step || step.calls?.some(([name]) => !available.has(name))) {
+        if (available.has('write_file')) advertisedWrites++;
+        // A model can return an unadvertised call. Permit exactly this one negative test,
+        // while retaining normal tool validation for every other fixture response.
+        const probe = step?.probeHiddenWrite === true;
+        const invalidCalls = probe
+          ? step.calls?.length !== 1 || step.calls[0][0] !== 'write_file'
+          : step?.calls?.some(([name]) => !available.has(name));
+        if (!body.stream || !Array.isArray(body.messages) || !step || invalidCalls) {
           apiFailures++;
           response.writeHead(400).end();
           return;
         }
+        if (probe && !available.has('write_file')) hiddenWriteProbes++;
         sse(response, step);
         return;
       }
@@ -161,6 +171,7 @@ async function serveFixtures(live) {
   return {
     origin, token, receipt, fieldValue, note, label, browserCode, submissions, servedRoutes,
     counts: () => ({ apiRequests, apiFailures, liveRequests }),
+    writeProbes: () => ({ advertisedWrites, hiddenWriteProbes }),
     script: (steps) => { recipe = steps; cursor = 0; },
     close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); })
   };

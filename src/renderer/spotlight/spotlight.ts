@@ -9,7 +9,10 @@ import { copyText } from '../shared/copyText';
 import { WavVoiceRecorder } from '../shared/wavRecorder';
 
 interface SpotlightBridge {
-  sendAgentPrompt(params: { sessionId?: string; prompt: string; mode: 'auto' }): Promise<unknown>;
+  sendAgentPrompt(
+    params: { sessionId?: string; prompt: string; mode: 'auto' },
+    draftId: string
+  ): Promise<unknown>;
   resolveContactChoice(id: string, choice: NonNullable<ChatQuickAction['contactChoice']>): Promise<unknown>;
   cancelBackgroundTask(id: string): Promise<void>;
   onBackgroundTasks(callback: (tasks: BackgroundTask[]) => void): void;
@@ -30,7 +33,8 @@ interface Turn {
   executionId?: string;
   sessionId?: string;
   stopRequested?: boolean;
-  job?: BackgroundTask;
+  recovered?: boolean;
+  job?: Pick<BackgroundTask, 'status' | 'detail' | 'queueHeld'>;
   reply?: ChatMessage;
   approval?: boolean;
   progress?: string;
@@ -102,7 +106,7 @@ function bindStarterChipHandlers(): void {
         if (inputEl.value.trim()) void submitPrompt(send);
         else {
           fillInput(send);
-          void submitPrompt();
+          void submitPrompt(undefined, false, 'spotlight-action');
         }
       } else if (fill) {
         fillInput(fill);
@@ -297,18 +301,18 @@ function renderQuickActions(actions?: ChatQuickAction[]): void {
 }
 
 function setStatus(label: string, tone: '' | 'ok' | 'warn' | 'err'): void {
-  statusBadgeEl.textContent = label;
+  statusBadgeEl.textContent = running?.recovered ? `已找回原任务 · ${label}` : label;
   statusBadgeEl.className = `status-badge${tone ? ' ' + tone : ''}`;
 }
 
 function finish(turn: Turn, status: string, tone: 'ok' | 'warn' | 'err', detail?: string) {
   if (turn !== running) return;
   clearTimeout(turn.settleTimer);
+  setStatus(status, tone);
   running = undefined;
   runBtn.disabled = false;
   micBtn.disabled = voiceTranscribing;
   stopBtn.classList.add('hidden');
-  setStatus(status, tone);
   if (detail) resultBodyEl.textContent = detail;
   renderQuickActions(turn.reply?.quickActions);
   if (tone === 'ok' && !turn.reply?.quickActions?.length && (turn.reply?.content.length ?? 0) < 220)
@@ -352,6 +356,7 @@ function refresh(turn: Turn) {
   }
   if (job?.status === 'completed' || job?.status === 'waiting') {
     // A terminal queue update can precede the final answer. Never manufacture a successful response.
+    stopBtn.classList.add('hidden');
     setStatus('正在核对任务结果…', '');
     if (!turn.settleTimer) {
       turn.settleTimer = setTimeout(() => {
@@ -378,8 +383,16 @@ function refresh(turn: Turn) {
   } else setStatus('已排队，等待执行…', '');
 }
 
-function matchSession(turn: Turn, session: AgentSession) {
-  if (session.id !== turn.sessionId || !Array.isArray(session.messages)) return;
+function matchSession(turn: Turn, session: unknown) {
+  if (
+    !session ||
+    typeof session !== 'object' ||
+    !('id' in session) ||
+    session.id !== turn.sessionId ||
+    !('messages' in session) ||
+    !Array.isArray(session.messages)
+  )
+    return;
   for (let i = session.messages.length - 1; i >= 0; i--) {
     const message = session.messages[i];
     if (
@@ -399,7 +412,7 @@ function matchJob(turn: Turn, tasks: BackgroundTask[]) {
 }
 
 async function requestStop(turn: Turn) {
-  if (turn !== running) return;
+  if (turn !== running || (turn.job && turn.job.status !== 'queued' && turn.job.status !== 'running')) return;
   turn.stopRequested = true;
   stopBtn.disabled = true;
   setStatus('正在请求停止…', 'warn');
@@ -438,7 +451,9 @@ async function dispatch(submit: () => Promise<unknown>, openWorkbench = false, p
         receipt && typeof receipt === 'object' && 'error' in receipt && typeof receipt.error === 'string'
           ? receipt.error
           : '无法提交任务。';
-      finish(turn, '提交失败', 'err', reason);
+      const uncertain =
+        receipt && typeof receipt === 'object' && 'uncertain' in receipt && receipt.uncertain === true;
+      finish(turn, uncertain ? '未收到匹配回执 · 请核对' : '提交失败', uncertain ? 'warn' : 'err', reason);
       return;
     }
     if (
@@ -463,11 +478,41 @@ async function dispatch(submit: () => Promise<unknown>, openWorkbench = false, p
     const session = turn.earlySessions.get(receipt.sessionId);
     if (session) matchSession(turn, session);
     if (turn.earlyJobs) matchJob(turn, turn.earlyJobs);
+    if ('recovered' in receipt && receipt.recovered === true) {
+      turn.recovered = true;
+      // A recovered task may already have finished before this window subscribed.
+      // Keep terminal updates that arrived while the receipt lookup was in flight.
+      const status = 'status' in receipt ? receipt.status : undefined;
+      if (!turn.job || turn.job.status === 'queued' || turn.job.status === 'running') {
+        if (
+          status === 'completed' ||
+          status === 'cancelled' ||
+          status === 'failed' ||
+          status === 'waiting' ||
+          (status === 'running' && turn.job?.status !== 'running') ||
+          (status === 'queued' && !turn.job)
+        ) {
+          turn.job = {
+            status,
+            detail: 'detail' in receipt && typeof receipt.detail === 'string' ? receipt.detail : undefined,
+            queueHeld: 'queueHeld' in receipt && receipt.queueHeld === true
+          };
+        }
+      }
+      if (
+        'session' in receipt &&
+        (!turn.reply || turn.reply.runStatus === 'running' || turn.reply.retryable)
+      ) {
+        matchSession(turn, receipt.session);
+      }
+    }
     if (turn.earlyPresence) matchPresence(turn, turn.earlyPresence);
     turn.earlySessions.clear();
     turn.earlyJobs = undefined;
     turn.earlyPresence = undefined;
-    refresh(turn);
+    if (turn.recovered && !turn.job && !turn.reply) {
+      finish(turn, '缺少结果 · 请展开工作台核对', 'warn');
+    } else refresh(turn);
     if (turn.stopRequested) void requestStop(turn);
     if (openWorkbench) void api.openWorkbenchFromSpotlight(receipt.sessionId);
   } catch (error) {
@@ -475,14 +520,18 @@ async function dispatch(submit: () => Promise<unknown>, openWorkbench = false, p
   }
 }
 
-async function submitPrompt(raw?: string, openWorkbench = false) {
+async function submitPrompt(
+  raw?: string,
+  openWorkbench = false,
+  draftId = raw === undefined ? 'spotlight-composer' : 'spotlight-action'
+) {
   const prompt = (raw ?? inputEl.value).trim();
   if (!prompt || running) {
     if (openWorkbench && activeSessionId) void api.openWorkbenchFromSpotlight(activeSessionId);
     return;
   }
   await dispatch(
-    () => api.sendAgentPrompt({ sessionId: activeSessionId, prompt, mode: 'auto' }),
+    () => api.sendAgentPrompt({ sessionId: activeSessionId, prompt, mode: 'auto' }, draftId),
     openWorkbench,
     raw === undefined ? prompt : undefined
   );

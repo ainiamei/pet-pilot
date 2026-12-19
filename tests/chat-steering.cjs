@@ -25,6 +25,8 @@ module.exports = async function checkSteering(wc) {
   const prompts = [];
   const deliveries = [];
   let delayDelivery = false;
+  const lookups = [];
+  let lookup = () => ({ ok: false, notFound: true });
   const stops = [];
   const handlers = {
     'pilot:get-init-state': () => ({
@@ -44,9 +46,16 @@ module.exports = async function checkSteering(wc) {
         preview: 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs='
       }
     }),
+    'pilot:prompt-receipt': (_, input) => {
+      lookups.push(input);
+      return lookup(input);
+    },
     'pilot:send-prompt': (_event, prompt) => {
       prompts.push(prompt);
-      if (delayDelivery) return new Promise((resolve) => deliveries.push(resolve));
+      if (delayDelivery)
+        return new Promise((resolve) =>
+          deliveries.push((receipt) => resolve(receipt && { requestId: prompt.requestId, ...receipt }))
+        );
       return { ok: false, error: '未排队' };
     },
     'pilot:steer-run': (_event, input) => new Promise((resolve) => requests.push({ input, resolve }))
@@ -269,6 +278,41 @@ module.exports = async function checkSteering(wc) {
       assert.equal(await js(primary + '.disabled'), false);
     }
     assert.equal(prompts.length, 6);
+    assert.match(prompts[4].requestId, /^[0-9a-f-]{36}$/);
+    assert.equal(prompts[4].requestId, prompts[5].requestId);
+    assert.equal(lookups.length, 3, 'A retry checks the original task before sending');
+    const checkOnly = "document.querySelector('.composer-feedback button')";
+    await js(checkOnly + '.click()');
+    await until(() => js("document.querySelector('.composer-feedback')?.innerText.includes('没有重新发送')"));
+    assert.equal(prompts.length, 6);
+    assert.equal(lookups.length, 4);
+    assert.equal(await js(field + '.value'), '首条任务');
+    assert.ok(await js("!!document.querySelector('.attachment-preview')"));
+    let confirm;
+    lookup = () =>
+      new Promise((resolve) => {
+        confirm = resolve;
+      });
+    await js(checkOnly + '.click();' + checkOnly + '.click()');
+    await until(() => !!confirm);
+    assert.equal(lookups.length, 5);
+    assert.deepEqual(lookups.at(-1), prompts[5]);
+    await type('等待回执时输入的下一条');
+    confirm({
+      requestId: prompts[5].requestId,
+      ok: true,
+      recovered: true,
+      status: 'completed',
+      sessionId: 'recovered',
+      executionId: 'task-recovered',
+      session: session('recovered', { runStatus: 'answered', content: '找回的真实回复' })
+    });
+    await until(() => js("document.querySelector('.topbar-title span')?.textContent === '任务 recovered'"));
+    await until(() => js("document.body.textContent.includes('找回的真实回复')"));
+    assert.equal(await js(field + '.value'), '等待回执时输入的下一条');
+    assert.equal(await js("!!document.querySelector('.attachment-preview, .composer-feedback')"), false);
+    assert.equal(prompts.length, 6);
+    lookup = () => ({ ok: false, notFound: true });
     await switchTo('a');
     await type('在后台整理报告');
     await enter();
@@ -289,6 +333,88 @@ module.exports = async function checkSteering(wc) {
     await until(() => js("document.querySelector('.topbar-title span')?.textContent === '任务 isolated'"));
     assert.equal(await js(field + '.value'), '');
     assert.equal(prompts.length, 8);
+    assert.notEqual(prompts[6].requestId, prompts[7].requestId, 'Changed mode needs a distinct request');
+    await newChat();
+    await type('新建会议纪要');
+    await enter();
+    await until(() => deliveries.length === 7);
+    const original = prompts.at(-1);
+    lookup = (input) => ({
+      ok: true,
+      recovered: true,
+      requestId: input.requestId,
+      status: 'completed',
+      sessionId: 'late',
+      executionId: 'task-late',
+      session: session('late', { runStatus: 'answered', content: '迟到的回复' })
+    });
+    await switchTo('isolated');
+    deliveries[6]({ ok: true, requestId: prompts[7].requestId, sessionId: 'wrong', executionId: 'wrong' });
+    await until(() => lookups.some((item) => item.requestId === original.requestId));
+    await until(() => js("!document.querySelector('.restore-blank-draft:disabled')"));
+    assert.equal(await js("document.querySelector('.topbar-title span').textContent"), '任务 isolated');
+    assert.equal(await js("document.body.textContent.includes('迟到的回复')"), false);
+    assert.equal(prompts.length, 9);
+    await newChat();
+    await js(`(() => {
+      const mode = document.querySelector('[aria-label="回复模式"]');
+      mode.value = 'plan';
+      mode.dispatchEvent(new Event('change', {bubbles:true}));
+    })()`);
+    for (const command of ['/image 画苹果', '/research 做报告', '/search 搜索线路', '/brief']) {
+      await type(command);
+      await enter();
+      await until(() => js("document.querySelector('.composer-feedback')?.innerText.includes('只读规划')"));
+      assert.equal(prompts.length, 9);
+      assert.equal(await js(field + '.value'), command);
+    }
+    await type('创建计划文档.md');
+    await enter();
+    await until(() => deliveries.length === 8);
+    assert.equal(prompts.at(-1).mode, 'plan');
+    wc.send(
+      'pilot:session-updated',
+      session('plan', {
+        runStatus: 'answered',
+        content: '拟先归纳要求。',
+        quickActions: [
+          {
+            id: 'approve',
+            kind: 'approve_plan',
+            prompt: '执行批准的计划',
+            label: '批准计划并执行',
+            targetMode: 'safe_code'
+          }
+        ]
+      })
+    );
+    deliveries[7]({ ok: true, sessionId: 'plan', executionId: 'task-plan' });
+    const approve = "document.querySelector('.chat-artifact-links button')";
+    await until(() => js(approve + "?.textContent === '批准计划并执行'"));
+    await type('讨论下一份计划');
+    await js(approve + '.click();' + approve + '.click()');
+    await until(() => deliveries.length === 9);
+    assert.equal(prompts.at(-1).mode, 'safe_code');
+    assert.equal(prompts.at(-1).prompt, '执行批准的计划');
+    deliveries[8]({ ok: false, error: '执行未入队' });
+    await until(() => js("document.querySelector('.composer-feedback')?.innerText.includes('未入队')"));
+    assert.equal(await js(field + '.value'), '讨论下一份计划');
+    assert.equal(await js(`document.querySelector('[aria-label="回复模式"]').value`), 'plan');
+    await newChat();
+    await type('/plan 设计下一步');
+    await enter();
+    await until(() => deliveries.length === 10);
+    assert.equal(prompts.at(-1).mode, 'plan');
+    deliveries[9]({ ok: false, error: '规划请求未入队' });
+    await until(() =>
+      js("document.querySelector('.composer-feedback')?.innerText.includes('规划请求未入队')")
+    );
+    console.log(
+      'PASS Plan mode blocks direct commands, approval keeps the next draft read-only and /plan routes explicitly'
+    );
+    console.log(
+      'PASS Checking an uncertain send is read-only, restores its exact answer and preserves edits and active chat'
+    );
     console.log(
       'PASS New chats send independently and unacknowledged drafts retain their original attachments'
     );

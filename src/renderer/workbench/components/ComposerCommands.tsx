@@ -5,6 +5,7 @@ import { WorkbenchIcon, type WorkbenchIconName } from '../WorkbenchIcon';
 
 export const composerCommands = [
   { id: 'goal', title: '设置会话目标', hint: '记住这次会话要交付什么', icon: 'tasks', tail: ' ' },
+  { id: 'plan', title: '只读规划', hint: '先给出方案，批准后再执行', icon: 'tasks', tail: ' ' },
   { id: 'skill', title: '使用技能', hint: '为下一条任务选择技能', icon: 'app_skills', tail: ' ' },
   { id: 'search', title: '联网搜索', hint: '搜索公开网页', icon: 'globe', tail: ' ' },
   { id: 'image', title: '本地文生图', hint: '输入画面描述，生成 PNG', icon: 'compose', tail: ' ' },

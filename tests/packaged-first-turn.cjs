@@ -87,7 +87,7 @@ async function prepareActivation(workbench, code, { previous = false, expectReta
 }
 
 // Use actual text input and keyboard events. No send IPC shortcut or user clipboard.
-async function sendFromComposer(workbench, prompt) {
+async function sendFromComposer(workbench, prompt, mode = 'chat') {
   await workbench.call('openWorkbench', 'tasks');
   await poll(
     () =>
@@ -106,7 +106,8 @@ async function sendFromComposer(workbench, prompt) {
     const editor = document.querySelector('.composer-textarea');
     const mode = document.querySelector('select[aria-label="回复模式"]');
     if (!editor || editor.value || !mode || document.querySelector('.thread-title[aria-current="page"]')) return false;
-    mode.value = 'chat';
+    mode.value = ${JSON.stringify(mode)};
+    if (mode.value !== ${JSON.stringify(mode)}) return false;
     mode.dispatchEvent(new Event('change', { bubbles: true }));
     editor.focus();
     return document.activeElement === editor;

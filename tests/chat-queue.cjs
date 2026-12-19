@@ -121,7 +121,7 @@ function taskFixture(wc, root, scratch) {
     }),
     'pilot:send-prompt': (_, input) => {
       const job = enqueue(input.prompt, input.sessionId, input.mode, input.attachments);
-      return { ok: true, sessionId: job.sessionId, executionId: job.id };
+      return { ok: true, requestId: input.requestId, sessionId: job.sessionId, executionId: job.id };
     }
   };
   for (const [channel, handler] of Object.entries(handlers)) ipcMain.handle(channel, handler);

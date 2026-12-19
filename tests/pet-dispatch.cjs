@@ -27,16 +27,28 @@ module.exports = async function checkPetChat(win, root, scratch) {
 
   const requests = [];
   const images = [];
+  const lookups = [];
+  const opened = [];
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  let lookup = () => ({ ok: false, notFound: true });
+  const onOpen = (_, input) => opened.push(input);
   let initialize;
+  let ambient = {};
   const handlers = {
     'pilot:get-init-state': () =>
       new Promise((resolve) => {
         initialize = resolve;
       }),
-    'pilot:get-ambient-context': () => ({}),
+    'pilot:get-ambient-context': () => ambient,
     'pilot:save-pasted-image': () => new Promise((resolve) => images.push(resolve)),
-    'pilot:send-prompt': (_, input) =>
-      new Promise((resolve, reject) => requests.push({ input, resolve, reject }))
+    'pilot:send-prompt': async (_, input) => {
+      const result = await new Promise((resolve, reject) => requests.push({ input, resolve, reject }));
+      return result?.ok ? { requestId: input.requestId, ...result } : result;
+    },
+    'pilot:prompt-receipt': (_, input) => {
+      lookups.push(input);
+      return lookup(input);
+    }
   };
   const wc = win.webContents;
   const js = (code) => wc.executeJavaScript(code);
@@ -56,6 +68,7 @@ module.exports = async function checkPetChat(win, root, scratch) {
     await until(() => js("!bar.classList.contains('hidden')"));
   };
   for (const [channel, handler] of Object.entries(handlers)) ipcMain.handle(channel, handler);
+  ipcMain.on('pilot:open-workbench', onOpen);
   try {
     win.setSize(280, 330);
     await win.loadFile(path.join(dir, 'index.html'));
@@ -84,9 +97,18 @@ module.exports = async function checkPetChat(win, root, scratch) {
     await js('enter(); enter(); send.click()');
     await until(() => requests.length > 0);
     assert.equal(await js('send.disabled'), true);
+    assert.match(requests[0].input.requestId, uuid);
     assert.deepEqual(
       requests.map((r) => r.input),
-      [{ sessionId: undefined, prompt: '第一条提问', attachments: ['one.png'], mode: 'auto' }]
+      [
+        {
+          requestId: requests[0].input.requestId,
+          sessionId: undefined,
+          prompt: '第一条提问',
+          attachments: ['one.png'],
+          mode: 'auto'
+        }
+      ]
     );
     await js("type('新草稿'); type('第一条提问'); paste()");
     await until(() => images.length === 2);
@@ -144,6 +166,7 @@ module.exports = async function checkPetChat(win, root, scratch) {
     await js('enter()');
     await until(() => requests.length === 9);
     assert.deepEqual(requests[8].input, {
+      requestId: requests[8].input.requestId,
       sessionId: 'original',
       prompt: '下一条问题',
       mode: 'auto',
@@ -155,6 +178,116 @@ module.exports = async function checkPetChat(win, root, scratch) {
     assert.equal(await js('field.value'), '');
     assert.equal(await js('previews.childElementCount'), 0);
     assert.equal(requests.length, 9);
+    const found = (input) => ({
+      ok: true,
+      recovered: true,
+      requestId: input.requestId,
+      sessionId: 'original',
+      executionId: 'lost-ack',
+      status: 'cancelled'
+    });
+    lookup = (input) => ({ ...found(input), requestId: requests[0].input.requestId });
+    await js("type('查询原任务'); enter()");
+    await until(() => requests.length === 10);
+    requests[9].resolve(undefined);
+    await until(() => js("!send.disabled && speech.textContent.includes('核对')"));
+    assert.deepEqual(lookups.at(-1), requests[9].input);
+    assert.equal(await js('field.value'), '查询原任务', 'a mismatched receipt cannot acknowledge the draft');
+    lookup = found;
+    await js('enter();send.click()');
+    await until(() => js("!send.disabled && speech.textContent.includes('找回')"));
+    assert.doesNotMatch(await js('speech.textContent'), /已完成|已重发/);
+    assert.equal(
+      requests.length,
+      10,
+      'the retry must look up the old request before attempting another send'
+    );
+    assert.deepEqual(lookups.at(-1), requests[9].input);
+    await js("document.querySelector('#bubble-open-wb').click()");
+    await until(() => opened.length === 1);
+    assert.deepEqual(opened[0], { tab: 'tasks', sessionId: 'original' });
+    await open();
+    assert.equal(await js('field.value'), '');
+    await js("type('查询原任务');enter()");
+    await until(() => requests.length === 11);
+    assert.notEqual(requests[10].input.requestId, requests[9].input.requestId);
+    requests[10].resolve({ ok: true, sessionId: 'original', executionId: 'intentional-repeat' });
+    await until(() => js("bar.classList.contains('hidden') && !send.disabled"));
+    wc.send('pet:command', { type: 'proactiveHint', prompt: '快捷操作示例' });
+    await until(() => js("!document.querySelector('#proactive-pill').classList.contains('hidden')"));
+    await js("const action=document.querySelector('#proactive-run-btn');action.click();action.click()");
+    await until(() => requests.length === 12);
+    assert.match(requests[11].input.requestId, uuid);
+    requests[11].resolve(undefined);
+    await until(() => js("speech.textContent.includes('找回')"));
+    assert.equal(requests.length, 12);
+    console.log(
+      'PASS Pet recovery links to the original task and only an intentional repeat gets a new request ID'
+    );
+    // Give Chromium a real file from the private fixture so webUtils.getPathForFile
+    // runs through the production preload without reading the system clipboard.
+    const fixture = path.join(dir, 'index.html');
+    wc.debugger.attach();
+    try {
+      await js(`
+        const chooser = document.createElement('input');
+        chooser.type = 'file';
+        document.body.appendChild(chooser);
+      `);
+      const { root: doc } = await wc.debugger.sendCommand('DOM.getDocument');
+      const { nodeId } = await wc.debugger.sendCommand('DOM.querySelector', {
+        nodeId: doc.nodeId,
+        selector: 'input[type=file]'
+      });
+      await wc.debugger.sendCommand('DOM.setFileInputFiles', { nodeId, files: [fixture] });
+      await js(`
+        const transfer = new DataTransfer();
+        transfer.items.add(chooser.files[0]);
+        window.dispatchEvent(new DragEvent('drop',{dataTransfer:transfer,cancelable:true}));
+        const quick = document.querySelector('#drop-quick-btns button');
+        quick.click();quick.click();
+      `);
+    } finally {
+      wc.debugger.detach();
+    }
+    await until(() => requests.length === 13);
+    assert.match(requests[12].input.requestId, uuid);
+    assert.deepEqual(requests[12].input.attachments, [fixture]);
+    lookup = () => ({ ok: false, notFound: true });
+    requests[12].resolve(undefined);
+    await until(() => js("!send.disabled && speech.textContent.includes('核对')"));
+    assert.ok(await js("!document.querySelector('#drop-feed-card').classList.contains('hidden')"));
+    lookup = found;
+    await js('quick.click();quick.click()');
+    await until(() => js("!send.disabled && speech.textContent.includes('找回')"));
+    assert.deepEqual(lookups.at(-1), requests[12].input);
+    assert.equal(requests.length, 13);
+    assert.ok(await js("document.querySelector('#drop-feed-card').classList.contains('hidden')"));
+    console.log(
+      'PASS File-drop quick actions keep the same attachment and request identity when a receipt is lost'
+    );
+    ambient = { selectedFiles: [fixture] };
+    lookup = () => ({ ok: false, notFound: true });
+    await open();
+    await until(() => js("!document.querySelector('#ambient-capsule').classList.contains('hidden')"));
+    await js('enter()');
+    await until(() => requests.length === 14);
+    assert.deepEqual(requests[13].input.attachments, [fixture]);
+    requests[13].resolve(undefined);
+    await until(() => js("!send.disabled && speech.textContent.includes('核对')"));
+    await js("document.querySelector('#chat-close-btn').click()");
+    wc.send('pilot:presence', { sessionId: 'new-active', phase: 'coding' });
+    ambient = { selectedFiles: ['other-file.txt'] };
+    lookup = found;
+    await open();
+    assert.ok(await js("!document.querySelector('#ambient-capsule').classList.contains('hidden')"));
+    await js('enter()');
+    await until(() => js("!send.disabled && speech.textContent.includes('找回')"));
+    assert.deepEqual(lookups.at(-1), requests[13].input);
+    assert.equal(requests.length, 14);
+    console.log(
+      'PASS Reopening the pet retains the original pending Finder attachment despite a changed selection'
+    );
     initialize = undefined;
     await win.loadFile(path.join(dir, 'index.html'));
     await until(() => !!initialize);
@@ -176,6 +309,7 @@ module.exports = async function checkPetChat(win, root, scratch) {
       'PASS Pet retries stay in the original conversation and clear only acknowledged text and images'
     );
   } finally {
+    ipcMain.removeListener('pilot:open-workbench', onOpen);
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel);
   }
 };

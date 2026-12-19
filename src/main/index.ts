@@ -18,7 +18,7 @@ import {
 import * as fs from 'node:fs';
 import * as path from 'path';
 import { writeFile } from 'node:fs/promises';
-import { AgentSession, AppSettings, BROWSER_PROFILES, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem, MorningBriefSettings, RemoteChannelUpdate, type AppSkillDefinition, type PersonalEventRule } from '../shared/types';
+import { AgentSession, AppSettings, ClipboardHistoryItem, ControlledBrowserCommand, MCPServerConfig, PetPresenceState, TodoItem, MorningBriefSettings, RemoteChannelUpdate, type AppSkillDefinition, type PersonalEventRule } from '../shared/types';
 import { BUILTIN_APP_SKILLS } from './agent/appSkills';
 import { listAllSlashWorkflows } from '../shared/universalWorkflows';
 import { captureAmbientContext, listRecentDownloads } from './connectors/ambientContext';
@@ -45,7 +45,8 @@ import { installQwen35VisionProjector, offlineVisionModelName, offlineVisionRead
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
 import { routeSteering } from './agent/liveSteering';
-import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type TaskInput } from './agent/durableTasks';
+import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type StoredTask, type TaskInput } from './agent/durableTasks';
+import { dispatchPrompt } from './agent/promptReceipt';
 import { recordRegression } from './agent/regressionFeedback';
 import { queueHarnessReplay } from './agent/harnessLearning';
 import { chatMode } from './agent/queuedTurns';
@@ -1222,6 +1223,7 @@ function stageTaskFile(sourceFile: string, directory: string) {
 
 function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string }, sourceFile?: string) {
   if (input.key && durableTasks.knows(input.key)) return;
+  if (input.promptIdentity) durableTasks.assertCapacity();
   const isolated = isolatedTask(input.mode);
   const sessionContext = input.sessionId ? store.getSession(input.sessionId) : undefined;
   if (input.source === 'chat' && !sourceFile) {
@@ -1247,9 +1249,26 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
       throw error;
     }
   }
-  const session = existing || store.createSession(input.label, workspace);
-  const job = durableTasks.enqueue({ ...input, sessionId: session.id, workspaceDir: session.workspaceDir });
-  broadcastToAll('pilot:session-updated', session);
+  let session: AgentSession | undefined;
+  let job: StoredTask;
+  try {
+    session = existing || store.createSession(input.label, workspace);
+    job = durableTasks.enqueue({ ...input, sessionId: session.id, workspaceDir: session.workspaceDir });
+  } catch (error) {
+    // The queue commit failed. Only undo resources created for this new local request.
+    if (input.promptIdentity && !existing) {
+      if (session) {
+        try { store.deleteSession(session.id); } catch (cleanup) { console.error('Could not discard unsent session', cleanup); }
+      }
+      if (workspace) {
+        try { fs.rmSync(workspace, { recursive: true, force: true }); } catch (cleanup) { console.error('Could not discard unsent workspace', cleanup); }
+      }
+    }
+    throw error;
+  }
+  // A lost UI event cannot undo an already persisted job.
+  try { broadcastToAll('pilot:session-updated', session); }
+  catch (error) { console.error('Could not publish submitted session', error); }
   return job;
 }
 
@@ -1697,29 +1716,26 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     }
   }
 
-  ipcMain.handle('pilot:send-prompt', (_e, params: any) => {
+  const promptHandlers = {
+    tasks: durableTasks,
+    enqueue: enqueueTask,
+    currentProfile: () => browserEngine.getState().profile,
+    tabAnchor: (id: string) => browserEngine.researchTabAnchor(id),
+    normalizeQueries: normalizeResearchQueries
+  };
+  const localPrompt = (event: Electron.IpcMainInvokeEvent, params: unknown, lookup: boolean) => {
     try {
-      requireActivation();
-      const prompt = typeof params?.prompt === 'string' ? params.prompt.trim() : '';
-      const attachments = Array.isArray(params?.attachments) ? params.attachments.filter((value: unknown) => typeof value === 'string').slice(0, 20) : [];
-      if (!prompt && !attachments.length) throw new Error('请输入任务或添加附件。');
-      const research = params.mode === 'deep_research' && params.research ? {
-        includeKnowledge: params.research.includeKnowledge === true,
-        approvedQueries: Array.isArray(params.research.approvedQueries) ? normalizeResearchQueries(params.research.approvedQueries) : undefined,
-        tabs: (Array.isArray(params.research.tabIds) ? [...new Set<unknown>(params.research.tabIds)].slice(0, 6) : [])
-          .flatMap((id) => {
-            const anchor = typeof id === 'string' ? browserEngine.researchTabAnchor(id) : undefined;
-            return anchor ? [anchor] : [];
-          })
-      } : undefined;
-      const job = enqueueTask({ source: 'chat', prompt, label: prompt.slice(0, 60) || '附件任务', attachments,
-        sessionId: typeof params.sessionId === 'string' ? params.sessionId : undefined,
-        mode: ['auto', 'chat', 'safe_code', 'computer_use', 'deep_research', 'background'].includes(params.mode) ? params.mode : 'auto',
-        browserProfile: BROWSER_PROFILES.includes(params.browserProfile) ? params.browserProfile : browserEngine.getState().profile,
-        skillId: typeof params.skillId === 'string' ? params.skillId : undefined, research });
-      return { ok: true, sessionId: job?.sessionId, executionId: job?.id };
+      if ((lookup || (params && typeof params === 'object' && 'requestId' in params)) &&
+          (event.senderFrame !== event.sender.mainFrame ||
+           ![workbenchWindow, spotlightWindow, petWindow].some((win) => win?.webContents === event.sender))) {
+        throw new Error('请在本地聊天窗口核对发送请求。');
+      }
+      if (!lookup) requireActivation();
+      return dispatchPrompt(params, promptHandlers, lookup);
     } catch (error) { return { ok: false, error: (error as Error).message }; }
-  });
+  };
+  ipcMain.handle('pilot:send-prompt', (event, params: unknown) => localPrompt(event, params, false));
+  ipcMain.handle('pilot:prompt-receipt', (event, params: unknown) => localPrompt(event, params, true));
 
   ipcMain.handle('pilot:plan-research', async (_e, question: string) => {
     try {

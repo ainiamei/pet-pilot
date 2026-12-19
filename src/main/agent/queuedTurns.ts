@@ -15,6 +15,7 @@ import {
 export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSession) {
   const mode = input.requestedMode ?? input.mode;
   if (input.source !== 'chat') return mode;
+  if (mode === 'plan' || /^\/plan(?:\s|$)/i.test(input.prompt.trim())) return 'plan';
   if (mode === 'auto' && session?.tabHandoffOrigin) return 'computer_use';
   const request = { ...input, mode };
   const command =

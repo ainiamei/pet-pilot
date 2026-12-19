@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import { createPromptSender } from './promptSubmission';
 import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQuickAction, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
 
 import type { QueueChange, QueueResult } from '../shared/turnQueue';
@@ -244,7 +245,8 @@ const pilotAPI = {
   createSession: (title?: string) => ipcRenderer.invoke('pilot:create-session', title),
   deleteSession: (id: string) => ipcRenderer.invoke('pilot:delete-session', id),
   compactSession: (id: string) => ipcRenderer.invoke('pilot:compact-session', id),
-  sendAgentPrompt: (params: unknown) => ipcRenderer.invoke('pilot:send-prompt', params),
+  sendAgentPrompt: createPromptSender((channel, params) => ipcRenderer.invoke(channel, params)),
+  getPromptReceipt: (params: unknown) => ipcRenderer.invoke('pilot:prompt-receipt', params),
   planResearch: (question: string) => ipcRenderer.invoke('pilot:plan-research', question),
   getCanvas: () => ipcRenderer.invoke('pilot:canvas-get'),
   canvasImage: (id: string) => ipcRenderer.invoke('pilot:canvas-image', id),

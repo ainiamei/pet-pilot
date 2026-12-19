@@ -225,6 +225,7 @@ export async function autoCompactIfNeeded(opts: {
   focus?: string;
   force?: boolean;
   planSteps?: Array<{ title: string; status: string }>;
+  readOnly?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<CompactionResult> {
   const check = shouldAutoCompact(opts.messages, {
@@ -244,7 +245,7 @@ export async function autoCompactIfNeeded(opts: {
     };
   }
 
-  const hookRes = await runLifecycleHooks({
+  const hookRes = opts.readOnly ? undefined : await runLifecycleHooks({
     event: 'PreCompact',
     sessionId: opts.sessionId,
     workspaceDir: opts.workspaceDir,

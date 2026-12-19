@@ -2,6 +2,7 @@ import type { CustomSlashWorkflow, ProfileCard } from './types';
 
 export const RESERVED_SLASH_COMMANDS = new Set([
   'goal',
+  'plan',
   'skill',
   'search',
   'image',

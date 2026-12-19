@@ -3391,6 +3391,7 @@ require('./project-verification.cjs')({ test, scratch, orchestrate });
 require('./live-steering.cjs')({ test, scratch, orchestrate, currentContents });
 require('./queue-recovery.cjs')({ test, scratch, orchestrate, DurableTasks });
 require('./command-run.cjs')({ test, scratch, orchestrate, LiveCommands });
+require('./plan-run.cjs')({ test, scratch, orchestrate });
 
 server.listen(0, '127.0.0.1', async () => {
   let browser;

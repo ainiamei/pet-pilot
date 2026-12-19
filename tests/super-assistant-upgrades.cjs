@@ -2722,6 +2722,9 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     const diffRes = executeGitOpsTool({ action: 'diff' }, gitRepo);
     assert.equal(diffRes.ok, true);
     assert.match(diffRes.text, /user WIP/);
+    assert.equal(executeGitOpsTool({ action: 'diff', baseRef: 'main' }, gitRepo).ok, true);
+    assert.equal(executeGitOpsTool({ action: 'diff', baseRef: '  --stat' }, gitRepo).ok, false);
+    assert.equal(executeGitOpsTool({ action: 'diff', baseRef: 'missing-ref' }, gitRepo).ok, false);
 
     const cp = executeGitOpsTool({ action: 'checkpoint_save', label: 'before-refactor' }, gitRepo);
     assert.equal(cp.ok, true);

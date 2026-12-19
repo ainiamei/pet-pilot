@@ -1091,6 +1091,17 @@ html, body, #root {
   overflow-wrap: anywhere;
 }
 
+.composer-feedback .check-submission {
+  margin: 4px 6px;
+  max-width: calc(100% - 12px);
+  min-height: 30px;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.check-submission:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 .saved-blank-drafts {
   display: flex;
   gap: 6px;

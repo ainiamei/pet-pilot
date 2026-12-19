@@ -74,6 +74,8 @@ const prompts = [];
 const choices = [];
 const stops = [];
 const workbench = [];
+const lookups = [];
+let lookup = () => ({ ok: false, notFound: true });
 let enqueue;
 ipcMain.handle('pilot:spotlight-resize', () => true);
 ipcMain.handle('pilot:spotlight-hide', () => true);
@@ -81,9 +83,14 @@ ipcMain.handle('pilot:spotlight-open-workbench', (_e, sessionId) => {
   workbench.push(sessionId);
   return true;
 });
-ipcMain.handle('pilot:send-prompt', (_e, input) => {
+ipcMain.handle('pilot:send-prompt', async (_e, input) => {
   prompts.push(input);
-  return enqueue();
+  const result = await enqueue(input);
+  return result?.ok ? { requestId: input.requestId, ...result } : result;
+});
+ipcMain.handle('pilot:prompt-receipt', (_e, input) => {
+  lookups.push(input);
+  return lookup(input);
 });
 ipcMain.handle('pilot:resolve-contact-choice', (_e, input) => {
   choices.push(input);
@@ -152,7 +159,9 @@ async function check() {
   };
   await submit('测试指令');
   const queued = await waitFor(/已排队/);
-  assert.deepEqual(prompts, [{ sessionId: sid, prompt: '测试指令', mode: 'auto' }]);
+  const requestId = prompts[0].requestId;
+  assert.match(requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  assert.deepEqual(prompts, [{ sessionId: sid, prompt: '测试指令', mode: 'auto', requestId }]);
   assert.equal(queued.disabled, true);
   assert.equal(queued.input, '');
   assert.equal(queued.body, '');
@@ -356,6 +365,81 @@ async function check() {
   console.log(
     'PASS Spotlight preserves a draft and its intended session through activation, reopen and ambiguous receipts'
   );
+  const found = (input, executionId, status, messages = []) => ({
+    ...receipt(executionId),
+    requestId: input.requestId,
+    recovered: true,
+    status,
+    session: { id: sid, messages }
+  });
+  // The old answer is present in storage only. No session or job event will follow.
+  const count = prompts.length;
+  const pendingLookup = Promise.withResolvers();
+  const oldLookups = lookups.length;
+  lookup = () => pendingLookup.promise;
+  enqueue = () => undefined;
+  await submit('单次提交');
+  for (let i = 0; i < 100 && lookups.length === oldLookups; i++) await delay(10);
+  assert.equal(lookups.length, oldLookups + 1);
+  assert.deepEqual(lookups.at(-1), prompts.at(-1));
+  await js("document.getElementById('stop-btn').click()");
+  await waitFor(/正在请求停止/);
+  pendingLookup.resolve(
+    found(prompts.at(-1), 'recovered-1', 'completed', [
+      message('recovered-1', 'answered', '实际原回复'),
+      message('unrelated', 'completed', '错误会话内容')
+    ])
+  );
+  const restored = await waitFor(/找回.*已回答/);
+  assert.equal(restored.body, '实际原回复');
+  assert.equal(restored.disabled, false);
+  assert.equal(restored.input, '');
+  assert.deepEqual(stops, ['c'], 'Recovery must not cancel an already terminal job');
+  assert.equal(prompts.length, count + 1);
+  const firstId = prompts.at(-1).requestId;
+  // The first lookup found nothing. The next click must look up the original ID before sending again.
+  lookup = () => ({ ok: false, notFound: true });
+  await submit('单次提交');
+  const unknown = await waitFor(/核对|未收到/);
+  assert.equal(unknown.input, '单次提交');
+  const second = prompts.at(-1);
+  assert.notEqual(second.requestId, firstId, 'An intentional repeat after acknowledgement is a new action');
+  lookup = (input) => found(input, 'recovered-2', 'cancelled');
+  await js('run.click();run.click()');
+  const cancelled = await waitFor(/找回.*停止/);
+  assert.equal(cancelled.disabled, false);
+  assert.equal(cancelled.input, '');
+  assert.deepEqual(lookups.at(-1), second);
+  assert.equal(prompts.length, count + 2, 'Looking up the cancelled job must not requeue it');
+  assert.deepEqual(stops, ['c']);
+  lookup = (input) => ({
+    ...found(input, 'recovered-3', 'completed'),
+    session: {
+      id: 'different',
+      messages: [message('recovered-3', 'answered', '其他会话的内容')]
+    }
+  });
+  await submit('隔离会话');
+  const mismatch = await waitFor(/缺少结果|未收到匹配/);
+  assert.equal(mismatch.disabled, false);
+  assert.doesNotMatch(mismatch.body, /其他会话的内容/);
+  lookup = (input) => ({ ...found(input, 'recovered-4', 'failed'), detail: '原任务被拒绝' });
+  await submit('查询失败原因');
+  const interrupted = await waitFor(/找回.*中断/);
+  assert.equal(interrupted.body, '原任务被拒绝');
+  assert.equal(interrupted.disabled, false);
+  lookup = (input) => ({ ...found(input, 'recovered-5', 'queued'), queueHeld: true });
+  await submit('查询暂停任务');
+  const held = await waitFor(/找回.*已暂停/);
+  assert.equal(held.disabled, true);
+  queue('recovered-5', 'running');
+  await waitFor(/找回.*执行/);
+  session(message('recovered-5', 'awaiting_user', '还需确认身份'));
+  assert.equal((await waitFor(/等待接管/)).body, '还需确认身份');
+  console.log(
+    'PASS Spotlight reconciles lost receipts without duplicate submission, stale stops or cross-session answers'
+  );
+  ipcMain.removeHandler('pilot:prompt-receipt');
   await require('./chat-copy.cjs')(win, root, scratch, copied);
   await require('./activation-ui.cjs')(win, root, scratch, copied);
   await require('./pet-dispatch.cjs')(win, root, scratch);

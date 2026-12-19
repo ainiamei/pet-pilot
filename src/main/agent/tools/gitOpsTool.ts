@@ -67,7 +67,7 @@ export function executeGitOpsTool(
 
     if (act === 'status') {
       const branch = runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
-      const shortStatus = runGit(repoRoot, ['status', '--short', '--branch']).trim();
+      const shortStatus = runGit(repoRoot, ['--no-optional-locks', 'status', '--short', '--branch']).trim();
       return {
         ok: true,
         text: `🌿 Git 状态（分支: ${branch} | 根目录: ${repoRoot}）：\n${shortStatus || '(工作区干净)'}`,
@@ -76,9 +76,19 @@ export function executeGitOpsTool(
     }
 
     if (act === 'diff') {
-      const gitArgs = ['diff', '--unified=3'];
-      if (args.stagedOnly) gitArgs.push('--cached');
-      else if (args.baseRef?.trim()) gitArgs.push(`${args.baseRef.trim()}...HEAD`);
+      const gitArgs = ['diff', '--no-ext-diff', '--no-textconv', '--unified=3'];
+      if (args.stagedOnly) {
+        gitArgs.push('--cached');
+      } else if (args.baseRef?.trim()) {
+        // Only pass a verified commit ID to diff. A revision must never become a command option.
+        const ref = args.baseRef.trim();
+        if (ref.startsWith('-')) return { ok: false, text: 'baseRef 需要指定分支、标签或提交。' };
+        const sha = runGit(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]).trim();
+        if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) {
+          return { ok: false, text: '无法确定 baseRef 对应的提交。' };
+        }
+        gitArgs.push(`${sha}...HEAD`);
+      }
       if (args.file?.trim()) gitArgs.push('--', args.file.trim());
       const out = runGit(repoRoot, gitArgs);
       return {

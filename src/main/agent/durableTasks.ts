@@ -11,6 +11,7 @@ import type {
   ResearchOptions
 } from '../../shared/types';
 import type { QueueResult } from '../../shared/turnQueue';
+import { validPromptIdentity, type PromptIdentity } from './promptReceipt';
 import {
   holdsCheckpoint,
   localTurn,
@@ -40,6 +41,8 @@ export interface TaskInput {
   mode: ExecutionMode;
   requestedMode?: ExecutionMode;
   key?: string;
+  // Separate from external-channel keys so an ordinary queued turn stays editable.
+  promptIdentity?: PromptIdentity;
   attachments?: string[];
   browserProfile?: BrowserProfile;
   skillId?: string;
@@ -69,6 +72,39 @@ export function isolatedTask(mode: ExecutionMode) {
   return mode === 'background' || mode === 'deep_research';
 }
 
+function validPromptOwner(input: Partial<TaskInput>) {
+  return (
+    input.promptIdentity === undefined ||
+    (validPromptIdentity(input.promptIdentity) &&
+      input.source === 'chat' &&
+      !input.key &&
+      !input.owner &&
+      !input.sourceContext &&
+      !input.imChoice)
+  );
+}
+
+function safeAutomaticRetry(job: StoredTask, checkpoint: AgentSession['checkpoint']) {
+  if (!job.promptIdentity || !checkpoint) return !checkpoint?.actionAttempted;
+  // An external action may already have its own journal entry when the
+  // generic attempt flag has not yet been updated. Require a read-only state.
+  return (
+    checkpoint.actionAttempted === false &&
+    !checkpoint.project?.receipts.some((row) => row.status !== 'missing') &&
+    !checkpoint.workflow &&
+    !checkpoint.handedOffAction &&
+    !checkpoint.weChatDispatch &&
+    !checkpoint.imDispatches?.length &&
+    !checkpoint.browserEffects?.length &&
+    !checkpoint.browserEffectsNeedReview &&
+    !checkpoint.fileOutputs?.length &&
+    !checkpoint.removedFiles?.length &&
+    !checkpoint.recentActions?.length &&
+    !checkpoint.olderUnverifiedActions &&
+    !checkpoint.operationIds?.length
+  );
+}
+
 function validJob(item: unknown): item is StoredTask {
   if (!item || typeof item !== 'object') return false;
   const job = item as Partial<StoredTask>;
@@ -79,6 +115,7 @@ function validJob(item: unknown): item is StoredTask {
     !!job.sessionId &&
     typeof job.label === 'string' &&
     typeof job.prompt === 'string' &&
+    validPromptOwner(job) &&
     typeof job.createdAt === 'number' &&
     typeof job.updatedAt === 'number' &&
     ['chat', 'schedule', 'event', 'remote'].includes(job.source ?? '') &&
@@ -118,7 +155,13 @@ export class DurableTasks {
     const stored: unknown = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
     if (!Array.isArray(stored) || !stored.every(validJob)) throw new Error('任务队列文件格式无效。');
     this.jobs = stored;
+    const requestIds = new Set<string>();
     for (const job of this.jobs) {
+      const requestId = job.promptIdentity?.requestId;
+      if (requestId) {
+        if (requestIds.has(requestId)) throw new Error('任务队列中存在重复的消息请求标识，已停止加载。');
+        requestIds.add(requestId);
+      }
       if (job.status !== 'running') continue;
       this.recover(job);
       if (this.settled(job)) this.jobs = settleFollowers(this.jobs, job, this.checkpoint(job));
@@ -176,11 +219,46 @@ export class DurableTasks {
     return this.getQueuedTurns(input.sessionId);
   }
 
-  enqueue(input: TaskInput): StoredTask {
-    const prior = input.key && this.jobs.find((job) => job.key === input.key);
-    if (prior) return prior;
+  private matchPrompt(identity: PromptIdentity) {
+    if (!validPromptIdentity(identity)) throw new Error('消息请求标识无效。');
+    const job = this.jobs.find((item) => item.promptIdentity?.requestId === identity.requestId);
+    if (job && job.promptIdentity?.digest !== identity.digest)
+      throw new Error('该请求标识已用于不同的消息或目标。请核对原请求，避免重复执行。');
+    return job;
+  }
+
+  promptReceipt(identity: PromptIdentity) {
+    const job = this.matchPrompt(identity);
+    if (!job) return;
+    const session = this.deps.session(job.sessionId);
+    return {
+      ok: true,
+      recovered: true,
+      requestId: identity.requestId,
+      sessionId: job.sessionId,
+      executionId: job.id,
+      status: job.status,
+      ...(job.status === 'queued' && { queueHeld: Boolean(queueHold(job)) }),
+      ...(job.detail && { detail: job.detail }),
+      ...(session?.id === job.sessionId ? { session: structuredClone(session) } : { sessionMissing: true })
+    };
+  }
+
+  assertCapacity() {
     if (this.jobs.filter((job) => ['queued', 'running', 'waiting'].includes(job.status)).length >= 100)
       throw new Error('任务队列已满。');
+  }
+
+  enqueue(input: TaskInput): StoredTask {
+    if (!validPromptOwner(input)) throw new Error('无效的本地消息请求。');
+    if (input.promptIdentity) {
+      const existing = this.matchPrompt(input.promptIdentity);
+      if (existing) return existing;
+      input = { ...input, promptIdentity: { ...input.promptIdentity } };
+    }
+    const prior = input.key && this.jobs.find((job) => job.key === input.key);
+    if (prior) return prior;
+    this.assertCapacity();
     const at = Date.now();
     const job: StoredTask = {
       ...input,
@@ -373,9 +451,14 @@ export class DurableTasks {
     if (result && checkpoint?.assistantMessageId === result.id) {
       job.resume = result.id;
       const interrupted = result.runStatus === 'running' || result.interruptedOnShutdown;
-      job.status = interrupted && !checkpoint.actionAttempted ? 'queued' : 'waiting';
+      job.status = interrupted && safeAutomaticRetry(job, checkpoint) ? 'queued' : 'waiting';
       job.detail =
         job.status === 'waiting' ? '应用中断。继续前会重新核对已发出的操作。' : '应用中断，待恢复。';
+    } else if (job.promptIdentity) {
+      // A persisted running row alone cannot prove that a submit or command
+      // never reached its destination. Do not replay after an ambiguous crash.
+      job.status = 'failed';
+      job.detail = '上次任务中断，无法确认执行结果。为避免重复执行，已停止自动重试，请核对原会话记录。';
     } else if (!result || result.runStatus === 'running') {
       job.status = 'queued';
     } else {
@@ -529,7 +612,7 @@ export class DurableTasks {
     else if (
       reply?.runStatus === 'failed' &&
       reply.retryable &&
-      !ownCheckpoint?.actionAttempted &&
+      safeAutomaticRetry(job, ownCheckpoint) &&
       (job.retries ?? 0) < 2
     ) {
       const retries = (job.retries ?? 0) + 1;

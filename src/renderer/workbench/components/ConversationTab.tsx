@@ -797,7 +797,7 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                         key={action.id}
                         className="btn btn-primary"
                         style={{ borderRadius: 999, fontSize: 12, padding: '5px 12px' }}
-                        disabled={turnRunning}
+                        disabled={turnRunning || (action.kind === 'approve_plan' && (msg.id !== latestTurn?.id || queuedTurnCount > 0))}
                         onClick={async () => {
                           if (action.kind === 'contact_disambiguate' && action.contactChoice) {
                             const res = await window.pilotAPI.resolveContactChoice(currentSession.id, action.contactChoice);
@@ -816,10 +816,8 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                             const res = await window.pilotAPI.rollbackUndoTransaction?.(action.undoTxId);
                             flashBanner(res?.summary?.split('\n')[0] || (res?.ok ? '↩️ 已撤销本次变更' : '撤销失败'));
                           } else if (action.kind === 'approve_plan' && action.prompt) {
-                            const nextMode = action.targetMode || 'safe_code';
-                            updateDraft({ mode: nextMode });
-                            flashBanner('🚀 已批准计划，正在切换为可写模式开始实施…');
-                            void handleSend(action.prompt, undefined, nextMode);
+                            // Approval applies to this execution, not the user's next draft.
+                            void handleSend(action.prompt, undefined, 'safe_code');
                           } else if (action.prompt) {
                             void handleSend(action.prompt);
                           }
@@ -1242,15 +1240,21 @@ export default function ConversationTab({ model }: { model: WorkbenchState }) {
                 }}
               >
                 <span>{steeringPending ? '补充中…' : submitPending ? '正在提交…' :
-                  steerCurrentTurn ? '补充当前任务' : queueNext ? '排队' : '发送'}</span>
+                  model.retryingPrompt ? '核对并重试' : steerCurrentTurn ? '补充当前任务' : queueNext ? '排队' : '发送'}</span>
                 <WorkbenchIcon name="send" />
               </button>
             </div>
           </div>
         </div>
-        {composerError && (
+        {(composerError || model.unconfirmedPrompt) && (
           <div className="composer-feedback" role="alert">
-            {composerError}
+            {composerError || (submitPending ? '正在核对原任务…' : '上次提交尚未确认。')}
+            {model.unconfirmedPrompt && (
+              <button type="button" className="btn btn-ghost check-submission" disabled={submitPending || pastingImages || compacting || steeringPending}
+                onClick={() => void model.checkSubmission()} title="只读取原任务的状态，不会重新发送">
+                只查结果 · {model.unconfirmedPrompt.slice(0, 24)}{model.unconfirmedPrompt.length > 24 ? '…' : ''}
+              </button>
+            )}
           </div>
         )}
         {currentSession && currentSession.messages.length > 0 && (

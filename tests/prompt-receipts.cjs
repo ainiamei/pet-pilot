@@ -1,0 +1,582 @@
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { after, test } = require('node:test');
+const { setImmediate: nextTick } = require('node:timers/promises');
+const { buildSync } = require('esbuild');
+
+const root = path.resolve(__dirname, '..');
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-prompt-receipt-'));
+after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }));
+
+// Run the production IPC and staging functions against an isolated store. Do
+// not boot the application, the real browser, or any registered external tools.
+const source = fs.readFileSync(path.join(root, 'src/main/index.ts'), 'utf8');
+function section(start, end) {
+  const offset = source.indexOf(start);
+  const stop = source.indexOf(end, offset);
+  assert.ok(offset >= 0 && stop > offset, start);
+  return source.slice(offset, stop);
+}
+const bundle = path.join(scratch, 'main.cjs');
+buildSync({
+  stdin: {
+    contents: [
+      "import fs from 'node:fs'; import path from 'node:path'; import {randomUUID} from 'node:crypto';",
+      "import { DurableTasks, isolatedTask } from './src/main/agent/durableTasks';",
+      "import { chatMode } from './src/main/agent/queuedTurns';",
+      "import { dispatchPrompt } from './src/main/agent/promptReceipt';",
+      'export { DurableTasks };',
+      'export function register({store,durableTasks,browserEngine,broadcastToAll,normalizeResearchQueries,requireActivation,ipcMain,workbenchWindow,spotlightWindow,petWindow}) {',
+      section('function stageTaskFile(', 'function registerIPC('),
+      section('const promptHandlers = {', "ipcMain.handle('pilot:plan-research'"),
+      '}'
+    ].join('\n'),
+    resolveDir: root,
+    loader: 'ts'
+  },
+  outfile: bundle,
+  bundle: true,
+  platform: 'node'
+});
+const { DurableTasks, register } = require(bundle);
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(scratch, 'case-'));
+  const file = path.join(dir, 'queue', 'tasks.json');
+  const sessions = new Map();
+  const events = [];
+  const runs = [];
+  const profiles = [];
+  const anchors = [];
+  const controls = { profile: 'personal', notify: true, allow: true };
+  const store = {
+    getSession: (id) => sessions.get(id),
+    getSettings: () => ({ workspaceDir: dir }),
+    createSession(title, workspaceDir = dir) {
+      const session = { id: randomUUID(), title, workspaceDir, messages: [] };
+      sessions.set(session.id, session);
+      return session;
+    },
+    deleteSession: (id) => sessions.delete(id)
+  };
+  const window = () => ({ webContents: { mainFrame: {} } });
+  const workbenchWindow = window(),
+    spotlightWindow = window(),
+    petWindow = window();
+  let queue;
+  const handles = new Map();
+  function changed(name) {
+    events.push(name);
+    if (!controls.notify) throw new Error('detached renderer');
+  }
+  const deps = {
+    available: () => true,
+    session: store.getSession,
+    changed: () => changed('tasks'),
+    stop: () => assert.fail('receipt handling never stops a worker'),
+    async execute(job) {
+      runs.push(structuredClone(job));
+      if (controls.execute) return controls.execute(job);
+      const session = sessions.get(job.sessionId);
+      session.messages.push({
+        role: 'assistant',
+        executionId: job.id,
+        id: randomUUID(),
+        runStatus: 'completed'
+      });
+      return session;
+    }
+  };
+  function restart() {
+    queue?.close();
+    queue = new DurableTasks(file, deps);
+    register({
+      store,
+      durableTasks: queue,
+      broadcastToAll: changed,
+      workbenchWindow,
+      spotlightWindow,
+      petWindow,
+      requireActivation: () => {
+        if (!controls.allow) throw new Error('blocked');
+      },
+      normalizeResearchQueries: (items) => items,
+      browserEngine: {
+        getState() {
+          profiles.push(controls.profile);
+          return { profile: controls.profile };
+        },
+        researchTabAnchor(id) {
+          anchors.push(id);
+          return { id, profile: controls.profile, version: anchors.length };
+        }
+      },
+      ipcMain: { handle: (id, handler) => handles.set(id, handler) }
+    });
+  }
+  restart();
+  t.after(() => queue.close());
+  const invoke = (channel, input, win = workbenchWindow, frame = win.webContents.mainFrame) =>
+    handles.get(channel)({ sender: win.webContents, senderFrame: frame }, input);
+  return {
+    get queue() {
+      return queue;
+    },
+    file,
+    dir,
+    store,
+    sessions,
+    events,
+    runs,
+    profiles,
+    anchors,
+    controls,
+    restart,
+    windows: [workbenchWindow, spotlightWindow, petWindow],
+    send: (...args) => invoke('pilot:send-prompt', ...args),
+    lookup: (...args) => invoke('pilot:prompt-receipt', ...args),
+    disk: () => JSON.parse(fs.readFileSync(file, 'utf8')),
+    async pump() {
+      queue.drain();
+      await nextTick();
+    }
+  };
+}
+
+function request(extra = {}) {
+  return { requestId: randomUUID(), prompt: '只执行一次', mode: 'safe_code', ...extra };
+}
+
+function recovered(response, first, status) {
+  assert.equal(response.ok, true, response.error);
+  assert.equal(response.recovered, true);
+  assert.equal(response.status, status);
+  for (const field of ['requestId', 'sessionId', 'executionId']) assert.equal(response[field], first[field]);
+  if (response.sessionMissing) assert.equal(response.session, undefined);
+  else assert.equal(response.session.id, first.sessionId);
+}
+
+function rejected(response) {
+  assert.equal(response.ok, false);
+  assert.ok(response.error?.trim());
+  assert.deepEqual(Object.keys(response).sort(), ['error', 'ok']);
+}
+
+test('read-only lookup and send replay never enqueue, publish, change lanes or mutate a session', async (t) => {
+  const f = fixture(t);
+  const params = request();
+  assert.deepEqual(f.lookup(params), { ok: false, notFound: true });
+  assert.equal(f.sessions.size, 0);
+  assert.equal(f.profiles.length, 0);
+  const first = f.send(params);
+  assert.deepEqual(first, {
+    ok: true,
+    requestId: params.requestId,
+    sessionId: f.disk()[0].sessionId,
+    executionId: f.disk()[0].id
+  });
+  const published = f.events.length;
+  const saved = fs.readFileSync(f.file, 'utf8');
+  f.controls.profile = 'work';
+  for (const win of f.windows) {
+    const prior = f.lookup(params, win);
+    recovered(prior, first, 'queued');
+    prior.session.messages.push({ content: 'tampered' });
+    const replay = f.send({ ...params, prompt: '   ' + params.prompt + '\n' }, win);
+    recovered(replay, first, 'queued');
+    assert.deepEqual(replay.session.messages, []);
+  }
+  assert.equal(f.events.length, published);
+  assert.equal(f.profiles.length, 1);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), saved);
+  assert.equal(f.runs.length, 0);
+  assert.equal(f.sessions.size, 1);
+  assert.ok(!JSON.stringify(f.queue.list()).includes(params.requestId));
+  f.restart();
+  recovered(f.send(params), first, 'queued');
+  assert.equal(f.runs.length, 0);
+  await f.pump();
+  recovered(f.lookup(params), first, 'completed');
+  const current = f.send(params);
+  recovered(current, first, 'completed');
+  assert.equal(current.session.messages[0].executionId, first.executionId);
+  f.restart();
+  f.store.deleteSession(first.sessionId);
+  for (const reply of [f.send(params), f.lookup(params)]) {
+    recovered(reply, first, 'completed');
+    assert.equal(reply.sessionMissing, true);
+  }
+  await f.pump();
+  assert.equal(f.sessions.size, 0);
+  assert.equal(f.runs.length, 1);
+});
+
+test('each original input is bound before resolving a browser tab or creating a new destination', (t) => {
+  const f = fixture(t);
+  const { id } = f.store.createSession('原会话');
+  const research = {
+    includeKnowledge: true,
+    tabIds: ['tab1', 'tab2'],
+    approvedQueries: ['第一个问题', '第二个问题']
+  };
+  const params = request({
+    sessionId: id,
+    mode: 'deep_research',
+    browserProfile: 'work',
+    skillId: 'chosen',
+    research
+  });
+  const first = f.send(params);
+  assert.ok(first.ok, first.error);
+  assert.notEqual(first.sessionId, id);
+  const workspace = path.join(f.dir, 'PetPilot Tasks');
+  f.restart();
+  f.controls.profile = 'test';
+  recovered(
+    f.send({
+      ...params,
+      research: { approvedQueries: research.approvedQueries, tabIds: research.tabIds, includeKnowledge: true }
+    }),
+    first,
+    'queued'
+  );
+  for (const patch of [
+    { prompt: 'changed' },
+    { sessionId: first.sessionId },
+    { sessionId: undefined },
+    { mode: 'background', research: undefined },
+    { skillId: 'other' },
+    { browserProfile: 'test' },
+    { browserProfile: undefined },
+    { research: { ...research, includeKnowledge: false } },
+    { research: { ...research, approvedQueries: ['第一个问题'] } },
+    { research: { ...research, tabIds: ['tab2', 'tab1'] } }
+  ]) {
+    const conflict = { ...params, ...patch };
+    rejected(f.lookup(conflict));
+    rejected(f.send(conflict));
+  }
+  assert.equal(f.sessions.size, 2);
+  assert.equal(fs.readdirSync(workspace).length, 1);
+  assert.deepEqual(f.anchors, ['tab1', 'tab2']);
+  assert.equal(f.disk().length, 1);
+});
+
+test('staged attachments retain the client identity even if the original files disappear', (t) => {
+  const f = fixture(t);
+  const originals = ['第一份.txt', 'next.txt'].map((name) => {
+    const file = path.join(f.dir, name);
+    fs.writeFileSync(file, name);
+    return file;
+  });
+  const params = request({ attachments: originals, mode: 'background' });
+  const first = f.send(params);
+  assert.ok(first.ok, first.error);
+  const [job] = f.disk();
+  assert.notDeepEqual(job.attachments, originals);
+  assert.equal(fs.readFileSync(job.attachments[0], 'utf8'), '第一份.txt');
+  for (const file of originals) fs.unlinkSync(file);
+  f.restart();
+  recovered(f.lookup(params), first, 'queued');
+  recovered(f.send(params), first, 'queued');
+  rejected(f.send({ ...params, attachments: job.attachments }));
+  rejected(f.lookup({ ...params, attachments: originals.slice().reverse() }));
+  assert.equal(fs.readdirSync(path.dirname(job.workspaceDir)).length, 1);
+});
+
+test('editing or cancelling a queued plan keeps its original identity and read-only mode', async (t) => {
+  const f = fixture(t);
+  const params = request({ mode: 'plan' });
+  const first = f.send(params);
+  const change = (action, patch = {}) => {
+    const [turn] = f.queue.getQueuedTurns(first.sessionId).turns;
+    assert.ok(turn.editable);
+    assert.equal(turn.mode, 'plan');
+    const result = f.queue.changeQueuedTurn({ ...turn, action, ...patch });
+    assert.ok(result.ok, result.error);
+  };
+  change('pause');
+  change('edit', { prompt: '新计划', release: false });
+  f.restart();
+  assert.equal(f.disk()[0].prompt, '新计划');
+  recovered(f.send(params), first, 'queued');
+  assert.equal(f.lookup(params).queueHeld, true);
+  rejected(f.lookup({ ...params, prompt: '新计划' }));
+  rejected(f.send({ ...params, mode: 'auto' }));
+  change('cancel');
+  f.restart();
+  recovered(f.lookup(params), first, 'cancelled');
+  recovered(f.send(params), first, 'cancelled');
+  await f.pump();
+  assert.equal(f.runs.length, 0);
+});
+
+test('invalid IDs, untrusted frames and hidden task fields disclose no receipt or queue entry', (t) => {
+  const f = fixture(t);
+  const params = request();
+  rejected(f.lookup({ prompt: 'no ID' }));
+  for (const requestId of [
+    undefined,
+    null,
+    '',
+    0,
+    {},
+    'abcdefgh',
+    'DEADBEEF-F00D-4BAD-AABB-CCDDEEFF0000',
+    params.requestId + '\n',
+    'deadbeef-f00d-1bad-aabb-ccddeeff0000',
+    'deadbeef-f00d-4bad-0abb-ccddeeff0000'
+  ]) {
+    rejected(f.send({ ...params, requestId }));
+    rejected(f.lookup({ ...params, requestId }));
+  }
+  for (const patch of [
+    { key: 'remote:1' },
+    { source: 'remote' },
+    { owner: {} },
+    { imChoice: {} },
+    { workspaceDir: 'arbitrary' },
+    { promptIdentity: {} },
+    { executionId: 'id' },
+    { status: 'completed' },
+    { requestedMode: 'auto' },
+    { research: { tabs: [] }, mode: 'deep_research' },
+    { research: new Date(0), mode: 'deep_research' },
+    { mode: 'unexpected' },
+    { browserProfile: 7 },
+    { sessionId: null },
+    { skillId: false },
+    { attachments: ['file', null] },
+    { attachments: Array(21).fill('file') }
+  ])
+    rejected(f.send({ ...params, ...patch }));
+  rejected(f.send(params, { webContents: { mainFrame: {} } }));
+  rejected(f.lookup(params, f.windows[0], {}));
+  f.controls.allow = false;
+  rejected(f.send(params));
+  assert.equal(f.disk().length, 0);
+  assert.equal(f.sessions.size, 0);
+  assert.equal(f.profiles.length, 0);
+});
+
+test('legacy clients and external keys remain independent, even with identical text or key values', (t) => {
+  const f = fixture(t);
+  const params = request();
+  const remote = {
+    sessionId: 'outside',
+    key: params.requestId,
+    source: 'remote',
+    mode: 'safe_code',
+    prompt: 'outside',
+    label: 'remote'
+  };
+  const external = f.queue.enqueue(remote);
+  assert.deepEqual(f.lookup(params), { ok: false, notFound: true });
+  const first = f.send(params);
+  assert.notEqual(external.id, first.executionId);
+  assert.equal(f.queue.enqueue(remote).id, external.id);
+  const [, job] = f.disk();
+  assert.throws(() => f.queue.enqueue({ ...remote, promptIdentity: job.promptIdentity }));
+  assert.equal(f.queue.enqueue(job).id, first.executionId);
+  const second = f.send(request());
+  assert.notEqual(second.executionId, first.executionId);
+  for (let i = 0; i < 2; i++) {
+    const legacy = f.send({ prompt: params.prompt, key: 'ignored' });
+    assert.ok(legacy.ok);
+    assert.equal(legacy.requestId, undefined);
+    assert.notEqual(legacy.executionId, external.id);
+  }
+  assert.equal(f.disk().length, 5);
+});
+
+function interruptWrites(file) {
+  const parent = path.dirname(file);
+  fs.renameSync(parent, parent + '.old');
+  fs.writeFileSync(parent, 'fixture');
+  return () => {
+    fs.unlinkSync(parent);
+    fs.renameSync(parent + '.old', parent);
+  };
+}
+
+test('a full queue can recover a receipt but cannot create an orphan session or stage files', (t) => {
+  const f = fixture(t);
+  const params = request();
+  const first = f.send(params);
+  const [row] = f.disk();
+  const others = Array.from({ length: 99 }, () => ({ ...row, id: randomUUID(), promptIdentity: undefined }));
+  fs.writeFileSync(f.file, JSON.stringify([row, ...others]));
+  f.restart();
+  recovered(f.send(params), first, 'queued');
+  const rejectedRequest = f.send(request({ mode: 'background', attachments: ['missing.txt'] }));
+  rejected(rejectedRequest);
+  assert.match(rejectedRequest.error, /队列已满/);
+  assert.ok(!fs.existsSync(path.join(f.dir, 'PetPilot Tasks')));
+  assert.equal(f.sessions.size, 1);
+});
+
+test('a failed initial disk commit cannot create a receipt or run work, then the same ID can succeed', async (t) => {
+  const f = fixture(t);
+  const params = request({ mode: 'background' });
+  const restore = interruptWrites(f.file);
+  try {
+    rejected(f.send(params));
+    await f.pump();
+    assert.equal(f.sessions.size, 0);
+    assert.equal(f.runs.length, 0);
+    assert.equal(f.queue.list().length, 0);
+    assert.equal(fs.readdirSync(path.join(f.dir, 'PetPilot Tasks')).length, 0);
+    assert.deepEqual(f.lookup(params), { ok: false, notFound: true });
+  } finally {
+    restore();
+  }
+  const first = f.send(params);
+  f.restart();
+  recovered(f.send(params), first, 'queued');
+  await f.pump();
+  assert.equal(f.runs.length, 1);
+  recovered(f.lookup(params), first, 'completed');
+});
+
+test('lost task and session broadcasts never turn a committed submission into a retry', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const f = fixture(t);
+  const params = request();
+  f.controls.notify = false;
+  const first = f.send(params);
+  assert.ok(first.ok, first.error);
+  assert.ok(f.events.includes('pilot:session-updated'));
+  assert.equal(f.lookup(params).queueHeld, false);
+  await f.pump();
+  f.restart();
+  recovered(f.send(params), first, 'completed');
+  await f.pump();
+  assert.equal(f.runs.length, 1);
+});
+
+test('result commit retries only the write, never the successful worker', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const f = fixture(t);
+  const params = request();
+  const first = f.send(params);
+  const gate = Promise.withResolvers();
+  f.controls.execute = () => gate.promise;
+  await f.pump();
+  const session = f.sessions.get(first.sessionId);
+  session.messages.push({
+    id: 'reply',
+    role: 'assistant',
+    executionId: first.executionId,
+    runStatus: 'completed'
+  });
+  const restore = interruptWrites(f.file);
+  try {
+    gate.resolve(session);
+    await nextTick();
+    recovered(f.send(params), first, 'running');
+    await f.pump();
+    assert.equal(f.runs.length, 1);
+  } finally {
+    restore();
+  }
+  await f.pump();
+  f.restart();
+  recovered(f.lookup(params), first, 'completed');
+  assert.equal(f.runs.length, 1);
+});
+
+for (const [scenario, status] of [
+  ['no evidence', 'failed'],
+  ['incomplete message', 'failed'],
+  ['read-only checkpoint', 'queued'],
+  ['attempted action', 'waiting'],
+  ['interrupted submit', 'waiting'],
+  ['pending script', 'waiting'],
+  ['known result', 'completed'],
+  ['deleted during shutdown', 'failed']
+]) {
+  test(
+    'restarting a dispatched request with ' + scenario + ' never replays an uncertain delivery',
+    async (t) => {
+      const f = fixture(t);
+      const params = request();
+      const first = f.send(params);
+      const step = path.join(f.dir, 'dispatches.txt');
+      const checkpoint = [
+        'read-only checkpoint',
+        'attempted action',
+        'pending script',
+        'interrupted submit'
+      ].includes(scenario);
+      f.controls.execute = (job) => {
+        fs.appendFileSync(step, job.resume ? 'resume\n' : 'start\n');
+        const session = f.sessions.get(first.sessionId);
+        if (job.resume) {
+          session.messages.push({
+            id: 'after',
+            role: 'assistant',
+            executionId: job.id,
+            runStatus: 'completed'
+          });
+          return session;
+        }
+        if (scenario === 'deleted during shutdown') f.store.deleteSession(first.sessionId);
+        if (scenario !== 'no evidence') {
+          session.messages.push({
+            id: 'before',
+            role: 'assistant',
+            executionId: job.id,
+            runStatus: scenario === 'known result' ? 'completed' : 'running'
+          });
+        }
+        if (checkpoint)
+          session.checkpoint = {
+            assistantMessageId: 'before',
+            actionAttempted: scenario === 'attempted action',
+            browserEffects:
+              scenario === 'interrupted submit'
+                ? [{ kind: 'submit', key: 'fixture', at: Date.now() }]
+                : undefined,
+            project: scenario === 'pending script' ? { receipts: [{ status: 'pending' }] } : undefined
+          };
+        return new Promise(() => {});
+      };
+      await f.pump();
+      recovered(f.send(params), first, 'running');
+      assert.equal(f.disk()[0].status, 'running');
+      f.restart();
+      const prior = f.lookup(params);
+      recovered(prior, first, status);
+      if (status === 'failed' || status === 'waiting') assert.ok(prior.detail);
+      recovered(f.send(params), first, status);
+      assert.equal(fs.readFileSync(step, 'utf8'), 'start\n');
+      await f.pump();
+      const safe = status === 'queued';
+      assert.equal(fs.readFileSync(step, 'utf8'), safe ? 'start\nresume\n' : 'start\n');
+      if (safe) {
+        assert.equal(f.runs[1].resume, 'before');
+        assert.equal(f.runs[1].id, first.executionId);
+      }
+      recovered(f.send(params), first, safe ? 'completed' : status);
+      assert.equal(f.disk().length, 1);
+    }
+  );
+}
+
+test('duplicate or malformed persisted identities fail closed before workers can run', (t) => {
+  const f = fixture(t);
+  f.send(request());
+  const [job] = f.disk();
+  for (const rows of [
+    [job, { ...job, id: randomUUID() }],
+    [{ ...job, promptIdentity: { ...job.promptIdentity, digest: 'invalid' } }],
+    [{ ...job, source: 'remote' }]
+  ]) {
+    fs.writeFileSync(f.file, JSON.stringify(rows));
+    assert.throws(() => f.restart(), /任务队列/);
+  }
+  assert.equal(f.runs.length, 0);
+});

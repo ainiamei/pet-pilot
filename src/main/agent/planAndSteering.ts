@@ -15,15 +15,13 @@ const PLAN_MODE_ALWAYS_ALLOWED_TOOLS = new Set([
   'grep_search',
   'code_symbols',
   'update_plan',
-  'set_task_checks',
   'knowledge_base_search',
   'web_search_and_read',
   'clipboard_history',
   'git_ops',
   'verify_project',
-  'load_skill',
-  'code_diagnostics',
-  'lsp_query'
+  // Keep code_symbols for in-process analysis. Diagnostics and LSP may launch workspace tools.
+  'load_skill'
 ]);
 
 const PLAN_MODE_ALLOWED_GIT_ACTIONS = new Set([

@@ -796,11 +796,11 @@ export class AgentOrchestrator {
     const planModeActive = mode === 'plan';
     let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
     const previousWeChatDispatch = session?.checkpoint?.weChatDispatch;
-    const imagePreview = resume ? undefined : imagePreviewIntent(params);
-    const revisionFile = !resume && session && imageRevisionIntent(params)
+    const imagePreview = resume || planModeActive ? undefined : imagePreviewIntent(params);
+    const revisionFile = !resume && !planModeActive && session && imageRevisionIntent(params)
       ? selectGeneratedImage(session.messages, { open: false }) : undefined;
     const previousPrompt = revisionFile && session ? generatedImagePrompt(session.messages, revisionFile) : undefined;
-    const imageDescription = resume ? undefined : previousPrompt?.slice(0, 2000) ?? directImageDescription(params);
+    const imageDescription = resume || planModeActive ? undefined : previousPrompt?.slice(0, 2000) ?? directImageDescription(params);
     const imageRequest = imageDescription !== undefined;
     if (this.readOnlyChatWorker && (mode !== 'chat' || resume || params.remote || imageRequest || imagePreview?.open ||
         /^\/search(?:\s|$)/i.test(params.prompt.trim()))) {
@@ -821,7 +821,7 @@ export class AgentOrchestrator {
       : claudeCmdExpansion?.matched
         ? `[/${claudeCmdExpansion.command!.name}] ${claudeCmdExpansion.expandedPrompt}`
         : params.prompt;
-    const searchRequest = !resume && /^\/search(?:\s+([\s\S]+))?$/i.exec(params.prompt.trim());
+    const searchRequest = !resume && !planModeActive && /^\/search(?:\s+([\s\S]+))?$/i.exec(params.prompt.trim());
     if (!session) {
       if (params.sessionId || restricted) throw new Error('原任务会话及其工作目录已不存在。');
       const shortTitle = params.prompt.trim().slice(0, 24) || '新助手会话';
@@ -1352,8 +1352,11 @@ export class AgentOrchestrator {
       const pinnedProfile = isolated ? undefined : resume?.browserProfile ?? params.browserProfile ?? this.browserEngine.getState().profile;
       checkpoint.browserProfile = pinnedProfile;
       if (!isolated && params.remote) this.browserEngine.disconnectExternalBrowser();
-      if (pinnedProfile && this.browserEngine.getState().profile !== pinnedProfile) await this.browserEngine.switchProfile(pinnedProfile);
-      const requirements = checkpoint.requirements ?? await captureTaskRequirements(original.content, session.workspaceDir, session.currentCwd, settings.memories);
+      if (!planModeActive && pinnedProfile && this.browserEngine.getState().profile !== pinnedProfile) await this.browserEngine.switchProfile(pinnedProfile);
+      // A plan describes future deliverables. Capture their baselines only in the approved execution.
+      const requirements = planModeActive
+        ? { outputs: [], minimumOutputs: 0, preserve: [], effects: [] }
+        : checkpoint.requirements ?? await captureTaskRequirements(original.content, session.workspaceDir, session.currentCwd, settings.memories);
       checkpoint.requirements = requirements;
       const checkProject = !planModeActive && mode !== 'chat';
       const project = new ProjectVerification(checkpoint.project!,
@@ -1971,8 +1974,10 @@ ${message.attachmentDescription}` : '';
         if (notes.length) {
           const amended = structuredClone(requirements);
           const existing = new Set(amended.outputs.map((check) => check.path));
-          for (const note of notes) {
-            await extendTaskRequirements(amended, note.text, session.workspaceDir, session.currentCwd || session.workspaceDir, settings.memories, checkpoint);
+          if (!planModeActive) {
+            for (const note of notes) {
+              await extendTaskRequirements(amended, note.text, session.workspaceDir, session.currentCwd || session.workspaceDir, settings.memories, checkpoint);
+            }
           }
           abortController.signal.throwIfAborted();
           for (const output of amended.outputs) existing.delete(output.path);
@@ -2139,6 +2144,7 @@ ${message.attachmentDescription}` : '';
           previousResponseId: lastResponseId,
           responsesCfg: activeAiConfig.provider === 'openai_responses' ? activeAiConfig : undefined,
           maxContextTokens: isBundledText ? 18_000 : 96_000,
+          readOnly: planModeActive,
           planSteps: session.plan
         });
         if (midCompact.compacted) {
@@ -2237,6 +2243,24 @@ ${message.attachmentDescription}` : '';
             assistantMsg.content += '还没有读到' + sources + '的结果，暂时无法核实这一问。';
             assistantMsg.runStatus = 'needs_verification';
             this.onPresenceChange({ phase: 'needs_verification', statusText: '缺少来源数据', sessionId: session.id });
+            break;
+          }
+          if (planModeActive) {
+            const proposed = assistantMsg.content.trim();
+            // Blocked tool attempts and pending plan steps are not executed deliverables.
+            // Approval starts a separate turn, with its own checks and action receipts.
+            if (proposed && !actionAttempted) {
+              assistantMsg.runStatus = 'answered';
+              assistantMsg.quickActions = [buildPlanApprovalAction(currentPrompt, proposed)];
+              delete session.checkpoint;
+              this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+            } else {
+              assistantMsg.runStatus = 'needs_verification';
+              assistantMsg.content += actionAttempted ? '\n请先核对已有操作记录。' : '未收到可供审阅的计划，请重试。';
+              this.onPresenceChange({ phase: 'needs_verification', statusText: '规划尚未确认', sessionId: session.id });
+            }
+            this.store.upsertSession(session);
+            this.onSessionUpdate(session);
             break;
           }
           const observedBrowser = assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' && call.status === 'done' &&
@@ -2444,10 +2468,6 @@ ${message.attachmentDescription}` : '';
             const outstanding = assistantMsg.requirements?.filter((item) => !item.passed).map((item) => item.label);
             assistantMsg.content += `\n\n${statusText}。` + (outstanding?.length ? '\n待核验：' + outstanding.join('、') + '。' : '');
           }
-          if (planModeActive && assistantMsg.content.trim()) {
-            const approveAction = buildPlanApprovalAction(currentPrompt, assistantMsg.content);
-            assistantMsg.quickActions = [...(assistantMsg.quickActions || []), approveAction];
-          }
           this.store.upsertSession(session);
           this.onSessionUpdate(session);
           this.onPresenceChange({
@@ -2649,16 +2669,16 @@ ${message.attachmentDescription}` : '';
           };
           try {
             if (malformedArgs) throw new Error('工具参数不完整，未执行。请按工具定义重新生成参数。');
-            if (!allowedTools.has(requested.name) || (tc.name === 'replay_recorded_skill' && !effectiveSkillId)) {
-              throw new Error(restricted ? '该工具需要在桌面端运行。' : '当前执行模式未开放该工具。');
-            }
             if (planModeActive) {
               const planGate = isToolAllowedInPlanMode(tc.name, parsedArgs);
               if (!planGate.allowed) {
                 throw new Error(planGate.reason || '只读规划模式禁止执行该变更操作。');
               }
             }
-            if (!restricted) {
+            if (!allowedTools.has(requested.name) || (tc.name === 'replay_recorded_skill' && !effectiveSkillId)) {
+              throw new Error(restricted ? '该工具需要在桌面端运行。' : '当前执行模式未开放该工具。');
+            }
+            if (!restricted && !planModeActive) {
               const preHook = await runLifecycleHooks({
                 event: 'PreToolUse',
                 sessionId: session.id,
@@ -3396,7 +3416,7 @@ ${message.attachmentDescription}` : '';
                 const log = session.terminalLogs?.find((entry) => entry.messageId === assistantMsg.id && entry.toolIndex === toolIndex);
                 if (log) callEntry.result = `指定脚本退出码 ${log.exitCode}\n${log.output}`;
               }
-              if (!restricted) {
+              if (!restricted && !planModeActive) {
                 const postHook = await runLifecycleHooks({
                   event: 'PostToolUse',
                   sessionId: session.id,
@@ -3649,7 +3669,7 @@ ${message.attachmentDescription}` : '';
         this.activeSteering = undefined;
         this.stopShakeMonitor();
       }
-      if (!restricted && !chatOnly) {
+      if (!restricted && !chatOnly && !planModeActive) {
         void runLifecycleHooks({
           event: 'Stop',
           sessionId: session.id,
@@ -3683,7 +3703,7 @@ ${message.attachmentDescription}` : '';
           }))
         });
       } catch {}
-      if (!imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
+      if (!planModeActive && !imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
         if (!weChatMessage) {
           this.learnAfterTurn(session.id, original, recalledMemoryIds);
         }

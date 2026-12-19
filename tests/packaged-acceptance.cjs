@@ -5,6 +5,8 @@ const path = require('node:path');
 const { promisify } = require('node:util');
 const { launchWorkbench, poll } = require('./packaged-workbench.cjs');
 const { serveFixtures } = require('./packaged-fixtures.cjs');
+const { verifyReadOnlyPlan } = require('./packaged-plan.cjs');
+const { verifyLostPromptReceipt } = require('./packaged-receipt.cjs');
 const { prepareActivation, sendFromComposer, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
 const JSZip = require('jszip');
 const previousReleaseCommit = 'c9c7023a751accd54dcae6de5e7ffcdbe77cbbe3';
@@ -562,7 +564,12 @@ async function verifyPetImageImport(fixture, workbench) {
   } };
 }
 
-function getScenarios(fixture, workbench, scratch, config, live, readiness, restart) {
+function getScenarios(fixture, workbench, scratch, config, live, readiness, relaunch) {
+  // A prior scenario can replace the app. Keep all following closures on the live connection.
+  const restart = async () => {
+    workbench = await relaunch();
+    return workbench;
+  };
   const say = (text) => ({ text });
   const browser = (action, args) => step('browser_control', { action, ...args });
   const checks = (...assertions) => step('set_task_checks', { checks: assertions });
@@ -845,7 +852,11 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rest
     { id: 'offline-pet-image-import', route: 'bundled', expected: 'verification',
       run: () => verifyPetImageImport(fixture, workbench) },
     { id: 'offline-custom-pet', route: 'bundled', expected: 'verification',
-      run: () => verifyCustomPet(fixture, workbench, restart) }
+      run: () => verifyCustomPet(fixture, workbench, restart) },
+    { id: 'plan-no-write', route: 'api-fixture', expected: 'verification',
+      run: () => verifyReadOnlyPlan({ workbench, fixture, begin, step, artifact }) },
+    { id: 'lost-prompt-receipt', route: 'api-fixture', expected: 'verification',
+      run: () => verifyLostPromptReceipt({ workbench, fixture, begin, step, artifact, restart, timeoutMs: config.timeoutMs }) }
   ];
 }
 

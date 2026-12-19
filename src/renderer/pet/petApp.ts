@@ -60,6 +60,7 @@ const speechAiTagEl = document.getElementById('speech-ai-tag')!;
 const speechTextEl = document.getElementById('speech-text')!;
 const speechFooterEl = document.getElementById('speech-footer')!;
 const bubbleOpenWbBtn = document.getElementById('bubble-open-wb')!;
+let bubbleSessionId: string | undefined;
 const bubbleTakeoverOpen = document.getElementById('bubble-takeover-open')!;
 const bubbleTakeoverResume = document.getElementById('bubble-takeover-resume')!;
 let takeover: { sessionId: string; messageId: string } | undefined;
@@ -68,6 +69,7 @@ const chatImagePreviews = document.getElementById('chat-image-previews')!;
 const petImages: PastedImage[] = [];
 let petPasting = false;
 let petSubmitting = false;
+let awaitingPetReceipt = false;
 let petInputRevision = 0;
 let chatSessionId: string | undefined;
 
@@ -216,13 +218,14 @@ function speakAloudIfEnabled(text: string): void {
 function say(
   text: string,
   duration = 4000,
-  opts: { force?: boolean; isAI?: boolean; showWbLink?: boolean } = {}
+  opts: { force?: boolean; isAI?: boolean; showWbLink?: boolean; sessionId?: string } = {}
 ): void {
   if (!state.bubblesEnabled && !opts.force && !opts.isAI) return;
   const cleaned = cleanBubbleMarkdown(text);
   bubbleEl.classList.toggle('ai-mode', Boolean(opts.isAI));
   speechAiTagEl.classList.toggle('hidden', !opts.isAI);
   speechFooterEl.classList.toggle('hidden', !opts.showWbLink);
+  bubbleSessionId = opts.sessionId;
   if (opts.isAI) {
     speechAiTagEl.textContent = `✨ ${activeChar().name} · 灵爪助手`;
     speakAloudIfEnabled(cleaned);
@@ -443,22 +446,29 @@ window.addEventListener('drop', (e) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = act.label;
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
+        if (petSubmitting || !state.droppedFiles.length || !btn.isConnected) return;
         if (act.prefillInput) {
           dropFeedCardEl.classList.add('hidden');
           openChatBar(act.prefillInput);
           chatInputEl.setSelectionRange(act.prefillInput.length, act.prefillInput.length);
           return;
         }
-        const attachments = [...state.droppedFiles];
-        state.droppedFiles = [];
-        dropFeedCardEl.classList.add('hidden');
-        closeChatBar();
-        void window.pilotAPI
-          ?.sendAgentPrompt({ prompt: act.prompt || '请分析此文件', attachments, mode: 'auto' })
-          .then((result: { ok: boolean; error: string }) => {
-            if (result && !result.ok) say(result.error, 3000, { force: true, isAI: true });
-          });
+        const dropped = state.droppedFiles;
+        const revision = petInputRevision;
+        petSubmitting = true;
+        syncPetSend();
+        try {
+          const target = await sendPetPrompt({ prompt: act.prompt || '请分析此文件', attachments: dropped }, 'pet-drop');
+          if (!target || dropped !== state.droppedFiles) return;
+          state.droppedFiles = [];
+          dropFeedCardEl.classList.add('hidden');
+          if (revision === petInputRevision && chatInputEl.value === '请处理我投喂的文件：') chatInputEl.value = '';
+          if (!chatInputEl.value && !petImages.length && !petPasting) closeChatBar();
+        } finally {
+          petSubmitting = false;
+          syncPetSend();
+        }
       });
       return btn;
     })
@@ -494,7 +504,9 @@ function openChatBar(prefill = ''): void {
   window.pilotAPI?.setPetFocusNeeded(true);
   setTimeout(() => chatInputEl.focus(), 40);
 
-  if (!state.droppedFiles.length && !petImages.length && !chatInputEl.value && !petSubmitting) {
+  if (ambientSelectedFiles.length || ambientBrowserInfo) {
+    ambientCapsuleEl.classList.remove('hidden');
+  } else if (!state.droppedFiles.length && !petImages.length && !chatInputEl.value && !petSubmitting) {
     void window.pilotAPI?.getAmbientContext?.().then((snap: any) => {
       if (!state.chatOpen || petSubmitting || state.droppedFiles.length || !snap) return;
       if (Array.isArray(snap.selectedFiles) && snap.selectedFiles.length > 0) {
@@ -519,8 +531,11 @@ function openChatBar(prefill = ''): void {
 function closeChatBar(): void {
   if (!state.chatOpen) return;
   state.chatOpen = false;
-  ambientSelectedFiles = [];
-  ambientBrowserInfo = null;
+  // A changed Finder selection or browser page would turn a retry into a new action.
+  if (!awaitingPetReceipt) {
+    ambientSelectedFiles = [];
+    ambientBrowserInfo = null;
+  }
   ambientCapsuleEl.classList.add('hidden');
   renderPetImagePreviews();
   chatInputEl.blur();
@@ -535,6 +550,38 @@ function syncPetSend(): void {
 }
 
 chatInputEl.addEventListener('input', () => petInputRevision++);
+
+async function sendPetPrompt(
+  input: { prompt: string; sessionId?: string; attachments?: string[] },
+  draftId: 'pet-composer' | 'pet-drop' | 'pet-proactive'
+): Promise<string | undefined> {
+  if (draftId === 'pet-composer') awaitingPetReceipt = true;
+  try {
+    const result = await window.pilotAPI?.sendAgentPrompt({ ...input, mode: 'auto' }, draftId);
+    if (result?.ok === false) {
+      if (draftId === 'pet-composer' && result.uncertain !== true) awaitingPetReceipt = false;
+      const reason = typeof result.error === 'string' && result.error.trim() ? result.error : '提交失败，请重试。';
+      say(reason, 5000, { force: true, isAI: true });
+      return;
+    }
+    if (result?.ok !== true || typeof result.sessionId !== 'string' || !result.sessionId.trim() ||
+        typeof result.executionId !== 'string' || !result.executionId.trim() ||
+        (input.sessionId && input.sessionId !== result.sessionId)) {
+      say('未收到匹配的任务回执，请先到工作台核对，避免重复发送。', 5000, { force: true });
+      return;
+    }
+    if (draftId === 'pet-composer') awaitingPetReceipt = false;
+    if (result.recovered === true) {
+      say('已找回原任务，可到工作台查看进度和结果。', 5000, {
+        force: true, showWbLink: true, sessionId: result.sessionId
+      });
+    }
+    return result.sessionId;
+  } catch {
+    say('提交中断，请先到工作台核对，避免重复发送。', 5000, { force: true });
+    return;
+  }
+}
 
 async function submitTaskFromPet(): Promise<void> {
   if (petSubmitting || petPasting) return;
@@ -562,19 +609,9 @@ async function submitTaskFromPet(): Promise<void> {
   petSubmitting = true;
   syncPetSend();
   try {
-    const result = await window.pilotAPI?.sendAgentPrompt({ sessionId: target, prompt, attachments, mode: 'auto' });
-    if (result?.ok === false) {
-      const reason = typeof result.error === 'string' && result.error.trim() ? result.error : '提交失败，请重试。';
-      say(reason, 4000, { force: true, isAI: true });
-      return;
-    }
-    if (result?.ok !== true || typeof result.sessionId !== 'string' || !result.sessionId.trim() ||
-        typeof result.executionId !== 'string' || !result.executionId.trim() ||
-        (target && target !== result.sessionId)) {
-      say('未收到匹配的任务回执，请先到工作台核对，避免重复发送。', 5000, { force: true });
-      return;
-    }
-    chatSessionId = result.sessionId;
+    const sessionId = await sendPetPrompt({ sessionId: target, prompt, attachments }, 'pet-composer');
+    if (!sessionId) return;
+    chatSessionId = sessionId;
     if (revision === petInputRevision && text === chatInputEl.value) chatInputEl.value = '';
     // Newly pasted images are separate uploads even when they have the same path.
     for (const image of images) {
@@ -594,8 +631,6 @@ async function submitTaskFromPet(): Promise<void> {
     if (!chatInputEl.value && !petImages.length && !petPasting && !state.droppedFiles.length &&
         !ambientSelectedFiles.length && !ambientBrowserInfo && !petVoiceRecorder.isRecording()) closeChatBar();
     impulseSquash(1.14, 0.88);
-  } catch {
-    say('提交中断，请先到工作台核对，避免重复发送。', 5000, { force: true });
   } finally {
     petSubmitting = false;
     syncPetSend();
@@ -683,7 +718,7 @@ agentOpenWbBtn.addEventListener('click', () => {
   window.pilotAPI?.openWorkbench('tasks', state.activeSessionId);
 });
 bubbleOpenWbBtn.addEventListener('click', () => {
-  window.pilotAPI?.openWorkbench('tasks', state.activeSessionId);
+  window.pilotAPI?.openWorkbench('tasks', bubbleSessionId ?? state.activeSessionId);
 });
 speechTextEl.addEventListener('mousedown', (event) => {
   if (event.button === 0) window.pilotAPI?.setPetFocusNeeded(true);
@@ -708,9 +743,9 @@ proactiveRunBtn.addEventListener('click', () => {
   proactivePillEl.classList.add('hidden');
   if (!prompt) return;
   impulseSquash(1.16, 0.86);
-  say('💡 收到！正在为你智能解析剪贴板内容…', 2800, { force: true, isAI: true });
+  say('💡 正在核对任务…', 2800, { force: true });
   window.pilotAPI?.openWorkbench('tasks');
-  window.pilotAPI?.sendAgentPrompt({ prompt, mode: 'auto' });
+  void sendPetPrompt({ prompt }, 'pet-proactive');
 });
 
 proactiveCloseBtn.addEventListener('click', () => {
@@ -797,7 +832,9 @@ window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
     state.activeSessionId = presence.sessionId;
     // A parallel task may broadcast its status while the user is still drafting.
     if (!state.chatOpen && !petSubmitting && !petPasting && !chatInputEl.value &&
-        !petImages.length && !state.droppedFiles.length) chatSessionId = presence.sessionId;
+        !petImages.length && !state.droppedFiles.length && !ambientSelectedFiles.length && !ambientBrowserInfo) {
+      chatSessionId = presence.sessionId;
+    }
   }
   state.pendingApproval = presence.pendingApproval || null;
   takeover = presence.phase === 'awaiting_user' && presence.sessionId && presence.takeoverMessageId
