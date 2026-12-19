@@ -1,4 +1,4 @@
-import type { AgentSession } from './types';
+import { EXECUTION_MODES, type AgentSession } from './types';
 
 export type SessionChange =
   | { action: 'pin'; id: string; pinned: boolean }
@@ -50,6 +50,16 @@ export function parseSessionChange(value: unknown): SessionChange | undefined {
   }
 }
 
+function validInputContext(value: unknown) {
+  return (
+    record(value) &&
+    EXECUTION_MODES.some((mode) => mode === value.mode) &&
+    (value.goal === undefined || typeof value.goal === 'string') &&
+    (value.skillId === undefined || typeof value.skillId === 'string') &&
+    (value.generated === undefined || typeof value.generated === 'boolean')
+  );
+}
+
 /** Validate the identity and structure before displaying or restoring a local record. */
 export function isHistorySession(value: unknown): value is AgentSession {
   return (
@@ -61,6 +71,16 @@ export function isHistorySession(value: unknown): value is AgentSession {
     Number.isFinite(value.createdAt) &&
     (value.goal === undefined || typeof value.goal === 'string') &&
     (value.rollingSummary === undefined || typeof value.rollingSummary === 'string') &&
+    (value.forkedFrom === undefined ||
+      (record(value.forkedFrom) &&
+        isSessionId(value.forkedFrom.sessionId) &&
+        value.id !== value.forkedFrom.sessionId &&
+        Number.isFinite(value.forkedFrom.forkedAt) &&
+        (value.forkedFrom.title === undefined || typeof value.forkedFrom.title === 'string') &&
+        (value.forkedFrom.messageId === undefined || typeof value.forkedFrom.messageId === 'string') &&
+        (value.forkedFrom.kind === undefined ||
+          value.forkedFrom.kind === 'edit' ||
+          value.forkedFrom.kind === 'reply'))) &&
     Array.isArray(value.screenActions) &&
     Array.isArray(value.fileDiffs) &&
     Array.isArray(value.messages) &&
@@ -71,6 +91,13 @@ export function isHistorySession(value: unknown): value is AgentSession {
         (message.role === 'assistant' || message.role === 'user') &&
         typeof message.content === 'string' &&
         Number.isFinite(message.createdAt) &&
+        (message.inherited === undefined || typeof message.inherited === 'boolean') &&
+        (message.originalPrompt === undefined ||
+          (message.role === 'user' && typeof message.originalPrompt === 'string')) &&
+        (message.inputContext === undefined || validInputContext(message.inputContext)) &&
+        (message.attachments === undefined ||
+          (Array.isArray(message.attachments) &&
+            message.attachments.every((path: unknown) => typeof path === 'string'))) &&
         (message.toolCalls === undefined || Array.isArray(message.toolCalls)) &&
         (message.steeringNotes === undefined ||
           (Array.isArray(message.steeringNotes) &&

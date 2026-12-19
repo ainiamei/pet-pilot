@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { BranchLinks, BranchOrigin } from './ConversationBranches';
+import { editableMessage, visiblePrompt } from '../../../shared/conversationBranch';
 import { ConversationOptions } from './ConversationOptions';
 import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorkerStatus, ToolCallEntry } from '../../../shared/types';
 import { ComposerCommands } from './ComposerCommands';
@@ -149,9 +151,10 @@ function CopyMessage({ text, label, notify }: { text: string; label: string; not
   }} />;
 }
 
-function ChatPrompt({ content, attachments, sourceContext, notify }:
-  Pick<ChatMessage, 'content' | 'attachments' | 'sourceContext'> & { notify: WorkbenchState['flashBanner'] }) {
+function ChatPrompt({ content, attachments, sourceContext, notify, onEdit }:
+  Pick<ChatMessage, 'content' | 'attachments' | 'sourceContext'> & { notify: WorkbenchState['flashBanner']; onEdit?: () => void }) {
   return <div className="prompt-row">
+    {onEdit && <ToolbarButton icon="edit" label="编辑提问并新建分支" onClick={onEdit} />}
     {content && <CopyMessage text={content} label="复制提问" notify={notify} />}
     <div className="msg-user">
       <div>{content}</div>
@@ -186,6 +189,8 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
   };
   return <div className="reply-actions" role="group" aria-label="回复操作">
     <CopyMessage text={message.content} label={message.runStatus === 'running' ? '复制当前回复' : '复制回复'} notify={flashBanner} />
+    {desktopAvailable && message.runStatus !== 'running' && <ToolbarButton icon="branch" label="从此回复新建分支"
+      onClick={() => void model.branchConversation(message, 'reply')} />}
     {desktopAvailable && message.runStatus !== 'running' && <details ref={menu} className="reply-menu" onKeyDown={(event) => {
       if (event.key !== 'Escape') return;
       event.stopPropagation();
@@ -207,21 +212,7 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
             if (await window.pilotAPI.forgetHarnessExperience(session.id, message.id)) flashBanner('已撤销本轮长期核验经验');
           } catch (error) { flashBanner((error as Error).message); }
         }}>撤销本轮核验经验</button>}
-        <button type="button" className="link-btn" onClick={async () => {
-          closeMenu();
-          try {
-            const forked = await window.pilotAPI.forkSession?.({
-              sessionId: session.id,
-              upToMessageId: message.id,
-              saveGitCheckpoint: true
-            });
-            if (forked) {
-              useSession(forked);
-              flashBanner(`🌿 已从本轮分叉出新会话「${forked.title}」${forked.forkedFrom?.checkpointId ? '（已自动保存 Git 检查点）' : ''}`);
-            }
-          } catch (error) { flashBanner((error as Error).message); }
-        }}>🌿 从此处分叉会话</button>
-        {([
+        {!message.inherited && ([
           ['both', '⏪ 回溯至此轮（代码 + 对话）'],
           ['code_only', '⏪ 仅回溯工作区代码'],
           ['chat_only', '⏪ 仅回溯对话历史']
@@ -465,6 +456,31 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   };
   useLayoutEffect(followLatest, [currentSessionId]);
   const find = useChatFind({ session: currentSession, scroller, composerInput, jump, onJumpHandled });
+  const anchorId = model.branchAnchor?.sessionId === currentSessionId ? model.branchAnchor?.messageId : undefined;
+  useLayoutEffect(() => {
+    if (!anchorId) return;
+    const viewport = scroller.current;
+    const row = viewport?.querySelector<HTMLElement>('[data-message-id="' + CSS.escape(anchorId) + '"]');
+    if (!row || !viewport) {
+      flashBanner('原消息已不在当前会话中。');
+      return;
+    }
+    // A second pass accounts for virtual rows measured around the target.
+    const locate = () => {
+      row.scrollIntoView({ block: row.offsetHeight > viewport.clientHeight ? 'start' : 'center' });
+      const nearTail = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 12;
+      followTail.current = nearTail;
+      setAwayFromTail(!nearTail);
+    };
+    locate();
+    row.tabIndex = -1;
+    row.focus({ preventScroll: true });
+    const initialPosition = viewport.scrollTop;
+    const frame = requestAnimationFrame(() => {
+      if (viewport.scrollTop === initialPosition && document.activeElement === row) locate();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [anchorId, currentSessionId]);
   const followProgress = useCallback(() => {
     const viewport = scroller.current;
     if (!viewport || find.active || !followTail.current || hasTextSelection(viewport)) return;
@@ -505,6 +521,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             controls="workbench-inspector" expanded={showInspector} onClick={() => setShowInspector((open) => !open)} />
         </div>
       </header>
+      <BranchOrigin key={currentSessionId} model={model} />
       {!desktopAvailable && (
         <div className="workbench-context-note" role="status">网页界面预览。任务执行和受控浏览器在 PetPilot 桌面 App 中可用。</div>
       )}
@@ -564,7 +581,13 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             <div>{currentSession.rollingSummary}</div>
           </details>
         )}
-        {!currentSession?.messages.length && !pendingTurn && !scheduledTurn && !queuedTurnCount && (
+        {!currentSession?.messages.length && !pendingTurn && !scheduledTurn && !queuedTurnCount &&
+          (currentSession?.forkedFrom?.kind === 'edit' ? (
+            <div className="empty-hero">
+              <h2>编辑第一条提问</h2>
+              <p className="settings-hint">发送后将在这里开始新对话，原会话保持不变。</p>
+            </div>
+          ) :
           <div className="empty-hero">
             <h2>今天想处理什么？</h2>
             <div className="starter-grid">
@@ -592,9 +615,13 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         )}
         {currentSession?.messages.map((msg, index, history) => (
           <WindowedMessage key={currentSession.id + ':' + msg.id} defer={history.length > 80 && index < history.length - 12}
-            messageId={msg.id} pinned={find.messageId === msg.id}
+            messageId={msg.id} pinned={find.messageId === msg.id || anchorId === msg.id}
             estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
-            {() => msg.role === 'user' ? <ChatPrompt {...msg} notify={flashBanner} /> : (
+            {() => msg.role === 'user' ? <>
+              <ChatPrompt {...msg} content={visiblePrompt(msg)} notify={flashBanner}
+                onEdit={desktopAvailable && editableMessage(msg) ? () => void model.branchConversation(msg, 'edit') : undefined} />
+              <BranchLinks model={model} messageId={msg.id} />
+            </> : (
               <div className="msg-assistant">
                 {(msg.routeBadge || msg.bundledInference) && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, opacity: 0.72, marginBottom: 4 }}>
@@ -669,7 +696,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     setShowInspector(true);
                   }} />
                 )}
-                {desktopAvailable && (() => {
+                {desktopAvailable && !msg.inherited && (() => {
                   const patchCandidate = extractPatchBlockFromMessage(msg);
                   if (!patchCandidate) return null;
                   return (
@@ -776,6 +803,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   </ul>
                 </details>}
                 {msg.content && <ReplyActions message={msg} session={currentSession} model={model} />}
+                <BranchLinks model={model} messageId={msg.id} />
                 {checkpoint && !turnRunning && resumeTarget?.id === msg.id && (
                   <div className="turn-recovery">
                     {checkpoint.browserTabId && checkpoint.browserUrl && checkpoint.browserProfile && (
@@ -792,7 +820,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     </button>
                   </div>
                 )}
-                {(msg.failed || msg.runStatus === 'stopped') && resumeTarget?.id !== msg.id &&
+                {!msg.inherited && (msg.failed || msg.runStatus === 'stopped') && resumeTarget?.id !== msg.id &&
                   currentSession.messages[index - 1]?.role === 'user' && (
                   <div className="turn-recovery">
                     <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1])}>

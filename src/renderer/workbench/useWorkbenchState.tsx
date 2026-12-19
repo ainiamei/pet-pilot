@@ -31,6 +31,7 @@ import { type PreviewArtifact } from './components/RichMarkdownView';
 import { hasDraft, isBlankDraftId, type PendingSubmission } from '../../shared/workbenchDrafts';
 import type { TaskStopTarget } from '../../shared/turnQueue';
 import { isSessionChangeResult, type SessionChange } from '../../shared/sessionHistory';
+import { branchDraft, editableMessage, isBranchOf, visiblePrompt, type BranchKind } from '../../shared/conversationBranch';
 import { consumeSubmission, emptyDraft, matchesSubmission, useDraftArchive, type ComposerDraft } from './useDraftArchive';
 
 
@@ -215,6 +216,11 @@ export function useWorkbenchState() {
   const [blankDraftId, setBlankDraftId] = useState(() => 'draft-' + Date.now());
   const nextBlank = useRef(Number(blankDraftId.slice(6)));
   const selectionRevision = useRef(0);
+  const branching = useRef(false);
+  useEffect(() => {
+    if (activeNav !== 'tasks') selectionRevision.current++;
+  }, [activeNav]);
+  const [branchAnchor, setBranchAnchor] = useState<{ sessionId: string; messageId: string }>();
   const draftTouched = useRef(false);
   const [submittedTurns, setSubmittedTurns] = useState<Record<string, SubmittedTurn>>({});
   const [backgroundTasks, setBackgroundTasks] = useState<BackgroundTask[]>([]);
@@ -283,6 +289,7 @@ export function useWorkbenchState() {
   const [researchPlan, setResearchPlan] = useState<{ question: string; queries: string }>();
   const setCurrentSessionId = useCallback((id: string) => {
     selectionRevision.current++;
+    setBranchAnchor(undefined);
     selectSession(id);
     setResearchPlan(undefined);
     setCommandIndex(0);
@@ -1033,13 +1040,56 @@ export function useWorkbenchState() {
       updateDraft({ error: '当前输入框已有草稿，请先处理草稿，再恢复这条指令。' });
       return;
     }
-    updateDraft({ prompt: message.content, attachments: message.attachments ?? [], mode: message.executionMode ?? execMode, error: '' });
+    updateDraft({ prompt: visiblePrompt(message), attachments: message.attachments ?? [], mode: message.inputContext?.mode ?? message.executionMode ?? execMode, error: '' });
     composerInput.current?.focus();
   };
 
   const flashBanner = (msg: string) => {
     setSaveBanner(msg);
     setTimeout(() => setSaveBanner(''), 2600);
+  };
+
+  const openRelatedSession = async (id: string, messageId?: string) => {
+    const revision = selectionRevision.current;
+    if (!sessions.some((item) => item.id === id)) await manageSession({ action: 'restore', id });
+    if (revision !== selectionRevision.current) return;
+    setCurrentSessionId(id);
+    if (messageId) setBranchAnchor({ sessionId: id, messageId });
+  };
+
+  const branchConversation = async (message: ChatMessage, kind: BranchKind) => {
+    if (!currentSession || branching.current || !desktopAvailable) return;
+    if (checkingDraft || draftStorage === 'loading' || draftStorage === 'unreadable') {
+      flashBanner('请等草稿恢复或处理完成后再新建分支。');
+      return;
+    }
+    const index = currentSession.messages.indexOf(message);
+    if (index < 0 || (kind === 'edit' && !editableMessage(message))) return;
+    const revision = selectionRevision.current;
+    const request = { sessionId: currentSession.id, upToMessageId: message.id, kind };
+    branching.current = true;
+    try {
+      const branch = await window.pilotAPI.forkSession(request);
+      if (!isBranchOf(branch, request) || branch.messages.length !== index + Number(kind === 'reply')) {
+        throw new Error('原会话已变化，请核对分支位置。');
+      }
+      const navigate = selectionRevision.current === revision;
+      useSession(branch, revision);
+      if (navigate) {
+        setCommandsDismissed(true);
+        requestAnimationFrame(() => {
+          if (selectionRevision.current !== revision + 1) return;
+          composerInput.current?.focus();
+        });
+      }
+      if (kind === 'edit') {
+        await setDrafts((all) => all[branch.id] ? all : { ...all, [branch.id]: branchDraft(message) }, true);
+      }
+    } catch (error) {
+      flashBanner(error instanceof Error ? error.message : '新建分支失败，请重试。');
+    } finally {
+      branching.current = false;
+    }
   };
 
   const exportReply = async (markdown: string, format: 'docx' | 'pdf' | 'csv' | 'pptx') => {
@@ -1159,6 +1209,7 @@ export function useWorkbenchState() {
     } : undefined,
     openBlankDraft, savedDrafts, retryingPrompt, checkingDraft, draftStorage, resetUnreadable,
     manageSession, removeDraft, hasCurrentDraft: hasDraft(draft),
+    branchAnchor, branchConversation, openRelatedSession,
     savedSessionDrafts: new Set(Object.keys(drafts).filter(id => !isBlankDraftId(id) && hasDraft(drafts[id]))),
     clearCurrentDraft: () => { removeDraft(draftId); setResearchPlan(undefined); composerInput.current?.focus(); },
     missingSkill: Boolean(draft.skillId && !selectedSkill),

@@ -3,10 +3,11 @@ import * as fs from 'node:fs';
 import type { AgentSession } from '../../shared/types';
 import { isSessionId, parseSessionChange, type SessionChangeResult } from '../../shared/sessionHistory';
 import type { AppStore } from '../store/appStore';
+import { parseForkRequest } from '../../shared/conversationBranch';
 
 export interface SessionIpcStoreLike extends Pick<
   AppStore,
-  'manageSession' | 'archivedSessions' | 'selectSession'
+  'manageSession' | 'archivedSessions' | 'selectSession' | 'forkSession'
 > {
   createSession: (title?: string) => AgentSession;
   deleteSession: (id: string) => void;
@@ -32,6 +33,7 @@ export interface SessionIpcDeps {
 
 export const SESSION_IPC_CHANNELS = [
   'pilot:create-session',
+  'pilot:fork-session',
   'pilot:delete-session',
   'pilot:manage-session',
   'pilot:archived-sessions',
@@ -51,6 +53,19 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
 
   ipc.handle('pilot:create-session', (_e: unknown, title?: string) => {
     return deps.store.createSession(title);
+  });
+
+  ipc.handle('pilot:fork-session', (event, raw: unknown) => {
+    if (!deps.canManageSessions?.(event)) throw new Error('请在工作台创建会话分支。');
+    const { sessionId, ...options } = parseForkRequest(raw);
+    const forked = deps.store.forkSession(sessionId, options);
+    if (!forked) throw new Error('原会话已移除或归档，请先打开原会话。');
+    try {
+      deps.broadcastToAll('pilot:session-updated', forked);
+    } catch {
+      /* The stored branch can still be returned to the opening workbench. */
+    }
+    return forked;
   });
 
   ipc.handle('pilot:delete-session', (event, id: string) => {

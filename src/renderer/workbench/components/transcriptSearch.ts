@@ -1,4 +1,5 @@
 import type { AgentSession, ChatMessage } from '../../../shared/types';
+import { visiblePrompt } from '../../../shared/conversationBranch';
 import { parseStreamingMarkdown } from './chatMarkdown';
 
 /** Each part can be located without mounting a turn. A missing message ID denotes the summary. */
@@ -61,7 +62,8 @@ export function* transcriptParts(session: AgentSession): Generator<TranscriptPar
   for (const message of session.messages ?? []) {
     const messageId = message.id;
     if (message.role === 'user') {
-      if (message.content) yield { messageId, label: '你', text: message.content };
+      const text = visiblePrompt(message);
+      if (text) yield { messageId, label: '你', text };
       continue;
     }
     for (const note of message.steeringNotes ?? []) {

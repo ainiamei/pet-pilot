@@ -211,6 +211,7 @@ type TaskRequest = {
   prompt: string;
   attachments?: string[];
   mode?: ExecutionMode;
+  requestedMode?: ExecutionMode;
   browserProfile?: BrowserProfile;
   skillId?: string;
   research?: ResearchOptions;
@@ -854,6 +855,13 @@ export class AgentOrchestrator {
       id: randomUUID(),
       role: 'user',
       content: effectivePromptWithMentions,
+      originalPrompt: effectivePromptWithMentions === params.prompt ? undefined : params.prompt,
+      inputContext: {
+        mode: params.requestedMode ?? mode,
+        goal: session.goal,
+        skillId: params.skillId,
+        generated: Boolean(resume || restricted || params.sourceContext || params.imChoice)
+      },
       createdAt: Date.now(),
       attachments: params.attachments,
       sourceContext: params.sourceContext,

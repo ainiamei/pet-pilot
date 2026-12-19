@@ -2632,7 +2632,8 @@ app.whenReady().then(() => {
     execute: (job) => {
       const worker = workerFor(job.mode);
       const run = () => job.resume ? worker.resumeTask(job.sessionId, job.resume) : worker.sendMessage({
-        sessionId: job.sessionId, prompt: job.prompt, mode: job.mode, executionId: job.id, attachments: job.attachments,
+        sessionId: job.sessionId, prompt: job.prompt, mode: job.mode, requestedMode: job.requestedMode,
+        executionId: job.id, attachments: job.attachments,
         queuedAt: job.createdAt, imChoice: job.imChoice,
         browserProfile: job.browserProfile, skillId: job.skillId, sourceContext: job.sourceContext,
         research: job.research,

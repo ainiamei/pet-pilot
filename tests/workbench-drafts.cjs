@@ -743,3 +743,127 @@ test('an old writer cannot bring back deleted chats or overwrite a restored conv
   assert.throws(() => live.store.upsertSession(restored, true), /会话已变更/);
   assert.equal(live.store.getSession(id), undefined);
 });
+
+test('workbench forks inherit only the selected dialogue and original constraints across restart', async () => {
+  const { restart } = sessionHistory();
+  const { store, drafts } = restart();
+  const parent = store.createSession('库存');
+  const sessionId = parent.id;
+  const { handlers, sender } = register(drafts, store);
+  const fork = (kind, upToMessageId) =>
+    handlers.get('pilot:fork-session')(
+      { sender, senderFrame: sender.mainFrame },
+      { sessionId, kind, upToMessageId }
+    );
+  Object.assign(parent, {
+    goal: '后续目标',
+    rollingSummary: '后来压缩的摘要',
+    compactedThroughMessageId: 'reply',
+    currentCwd: path.join(parent.workspaceDir, 'later'),
+    checkpoint: { assistantMessageId: 'last' },
+    plan: [{ title: '后续计划', status: 'pending' }],
+    tokenStats: { total: 900 },
+    tabHandoffOrigin: 'https://later.invalid',
+    messages: [
+      {
+        role: 'user',
+        id: 'first',
+        createdAt: 1,
+        content: '展开后的正文',
+        originalPrompt: '统计 @记录',
+        inputContext: { mode: 'chat', goal: '原要求' },
+        attachments: ['记录'],
+        executionId: 'job'
+      },
+      {
+        role: 'assistant',
+        id: 'reply',
+        createdAt: 2,
+        content: '请核对',
+        executionId: 'job',
+        runStatus: 'answered',
+        toolCalls: [{ id: 'written' }],
+        artifacts: ['清单'],
+        quickActions: [{ kind: 'approve_plan' }],
+        usage: { total: 100 }
+      },
+      {
+        role: 'user',
+        id: 'second',
+        createdAt: 3,
+        content: '价格',
+        inputContext: { mode: 'plan', goal: '当时的要求' }
+      },
+      { role: 'assistant', id: 'last', createdAt: 4, content: '稍后的结论' }
+    ]
+  });
+  store.upsertSession(parent, true);
+  await drafts.save(one('未发送的内容', sessionId), true);
+  const initial = structuredClone(parent);
+  const emptyBranch = fork('edit', 'first');
+  assert.equal(emptyBranch.messages.length, 0);
+  assert.equal(emptyBranch.goal, '原要求');
+  const edit = fork('edit', 'second');
+  assert.equal(edit.goal, '当时的要求');
+  const reply = fork('reply', 'reply');
+  assert.equal(reply.goal, '原要求');
+  assert.deepEqual(parent, initial);
+  const cold = restart();
+  for (const result of [edit, reply]) {
+    const child = cold.store.getSession(result.id);
+    assert.equal(child.forkedFrom.sessionId, sessionId);
+    assert.equal(child.currentCwd, parent.workspaceDir);
+    assert.equal(child.messages.length, 2);
+    assert.equal(child.messages[0].originalPrompt, '统计 @记录');
+    assert.deepEqual(child.messages[0].attachments, ['记录']);
+    assert.deepEqual(child.messages[1].artifacts, ['清单']);
+    for (const [index, message] of child.messages.entries()) {
+      assert.equal(message.inherited, true);
+      assert.notEqual(message.id, parent.messages[index].id);
+      for (const key of ['executionId', 'quickActions', 'toolCalls', 'usage'])
+        assert.equal(message[key], undefined);
+    }
+    for (const key of [
+      'checkpoint',
+      'plan',
+      'tabHandoffOrigin',
+      'tokenStats',
+      'rollingSummary',
+      'compactedThroughMessageId'
+    ])
+      assert.equal(child[key], undefined);
+  }
+  assert.equal(cold.drafts.load().archive.drafts[sessionId].prompt, '未发送的内容');
+  assert.equal(cold.store.getSession(sessionId).messages[1].quickActions[0].kind, 'approve_plan');
+});
+
+test('a branch requires a trusted frame, an unambiguous anchor, and the right message kind', () => {
+  const { store, drafts } = sessionHistory().restart();
+  const { handlers, sender } = register(drafts, store);
+  const parent = store.createSession('分支校验');
+  const sessionId = parent.id;
+  parent.messages = [
+    { role: 'user', id: 'user', content: '请解释', createdAt: 1 },
+    { role: 'assistant', id: 'live', content: '回复中', runStatus: 'running', createdAt: 2 },
+    { role: 'user', id: 'auto', content: '系统事件', sourceContext: '事件', createdAt: 3 }
+  ];
+  const frame = { sender, senderFrame: sender.mainFrame };
+  const fork = (options, event = frame) =>
+    handlers.get('pilot:fork-session')(event, { sessionId, kind: 'edit', upToMessageId: 'user', ...options });
+  assert.throws(() => fork({}, { ...frame, senderFrame: { ...sender.mainFrame } }));
+  for (const options of [
+    { sessionId: 'missing' },
+    { sessionId: '__proto__' },
+    { kind: 'unexpected' },
+    { kind: 'reply' },
+    { upToMessageId: undefined },
+    { upToMessageId: 'deleted' },
+    { upToMessageId: 'auto' },
+    { upToMessageId: 'live', kind: 'reply' },
+    { saveGitCheckpoint: true }
+  ])
+    assert.throws(() => fork(options));
+  parent.messages.push({ ...parent.messages[0] });
+  assert.throws(() => fork({}));
+  assert.equal(store.getSessions().length, 1);
+});

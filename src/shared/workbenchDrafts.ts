@@ -1,4 +1,4 @@
-import { BROWSER_PROFILES, type BrowserProfile, type ExecutionMode } from './types';
+import { BROWSER_PROFILES, EXECUTION_MODES, type BrowserProfile, type ExecutionMode } from './types';
 
 export interface DraftImage {
   path: string;
@@ -54,16 +54,6 @@ export function hasDraft(draft: SavedDraft): boolean {
   );
 }
 
-const modes: readonly ExecutionMode[] = [
-  'auto',
-  'chat',
-  'plan',
-  'safe_code',
-  'computer_use',
-  'deep_research',
-  'background'
-];
-
 function ensure(condition: unknown): asserts condition {
   if (!condition) throw new Error('草稿格式无效或超出容量。');
 }
@@ -89,7 +79,7 @@ function strings(value: unknown, count: number) {
 }
 
 function mode(value: unknown) {
-  const found = modes.find((item) => item === value);
+  const found = EXECUTION_MODES.find((item) => item === value);
   ensure(found);
   return found;
 }

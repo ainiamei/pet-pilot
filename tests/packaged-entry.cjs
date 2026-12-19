@@ -79,8 +79,14 @@ test('packaged release requires evidence of an exact archive jump and one submis
     }))
   ].map((row) => ({ ...row, passed: true, falseCompletion: false, duplicateSubmissions: 0 }));
   const summary = { attempts: cases.length, passed: cases.length, taskAttempts: 0 };
-  const check = () => verifyReleaseCases({ cases, summary }, 'workbench-archive');
+  const check = () => verifyReleaseCases({ cases, summary }, 'workbench-archive,workbench-branch');
   check();
+  const branch = cases.find((row) => row.id === 'workbench-branch').evidence;
+  for (const key of ['contextIsolated', 'noAutoSubmit', 'sentOnce', 'returnedToOrigin']) {
+    delete branch[key];
+    assert.throws(check, new RegExp('workbench-branch[.]' + key));
+    branch[key] = true;
+  }
   const archive = cases.find((row) => row.id === 'workbench-archive').evidence;
   for (const key of [
     'pinRetained',

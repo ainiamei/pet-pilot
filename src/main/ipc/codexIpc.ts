@@ -262,21 +262,6 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
   });
 
   ipcMain.handle(
-    'pilot:fork-session',
-    (_e, data: { sessionId: string; upToMessageId?: string; title?: string; saveGitCheckpoint?: boolean }) => {
-      const forked = store.forkSession(data.sessionId, {
-        upToMessageId: data.upToMessageId,
-        title: data.title,
-        saveGitCheckpoint: data.saveGitCheckpoint
-      });
-      if (forked) {
-        broadcastToAll('pilot:session-updated', forked);
-      }
-      return forked;
-    }
-  );
-
-  ipcMain.handle(
     'pilot:session-worktree-create',
     async (_e, data?: { title?: string; branchSlug?: string; baseDir?: string }) => {
       const baseDir = data?.baseDir || store.getSettings().workspaceDir;

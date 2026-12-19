@@ -13,7 +13,8 @@ export type AgentPhase =
   | 'completed'
   | 'error';
 
-export type ExecutionMode = 'auto' | 'chat' | 'safe_code' | 'plan' | 'computer_use' | 'deep_research' | 'background';
+export const EXECUTION_MODES = ['auto', 'chat', 'safe_code', 'plan', 'computer_use', 'deep_research', 'background'] as const;
+export type ExecutionMode = (typeof EXECUTION_MODES)[number];
 
 export interface PlanStep {
   title: string;
@@ -246,6 +247,11 @@ export interface ProjectReceipt extends ProjectCheck {
 }
 
 export interface ChatMessage {
+  /** Conversation context only. Never represents work performed in this session. */
+  inherited?: boolean;
+  /** Composer text before local mention and slash command expansion. */
+  originalPrompt?: string;
+  inputContext?: { mode: ExecutionMode; goal?: string; skillId?: string; generated?: boolean };
   projectChecks?: ProjectCheck[];
   id: string;
   role: 'user' | 'assistant';
@@ -449,6 +455,8 @@ export interface AgentSession {
   tokenStats?: SessionTokenStats;
   forkedFrom?: {
     sessionId: string;
+    title?: string;
+    kind?: 'edit' | 'reply';
     messageId?: string;
     checkpointId?: string;
     forkedAt: number;

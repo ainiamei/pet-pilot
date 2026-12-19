@@ -1,0 +1,138 @@
+.branch-origin {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  padding: 4px clamp(8px, 2vw, 20px);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  container-type: inline-size;
+}
+
+.branch-origin button,
+.branch-links button {
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 6px;
+  padding-inline: 6px;
+  min-height: 28px;
+  cursor: pointer;
+}
+
+.branch-origin button {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: fit-content;
+  margin-inline-end: auto;
+}
+
+.branch-origin .wb-icon,
+.branch-links .wb-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.branch-origin button .wb-icon,
+.branch-return {
+  color: var(--accent-text);
+  flex: none;
+}
+
+.branch-title,
+.branch-detail {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+@container (width < 400px) {
+  .branch-return {
+    display: none;
+  }
+}
+
+.branch-links {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  font-size: 12px;
+  user-select: none;
+}
+
+.prompt-row + .branch-links {
+  align-items: flex-end;
+}
+
+.branch-links > button {
+  color: var(--accent-text);
+}
+
+.branch-origin button:enabled:hover,
+.branch-links button:enabled:hover,
+.branch-links > button[aria-expanded='true'] {
+  background: var(--hover);
+}
+
+.branch-links > button[aria-expanded='true'] {
+  anchor-name: --branch-trigger;
+}
+
+.branch-chooser {
+  position: fixed;
+  position-anchor: --branch-trigger;
+  inset: 8px auto auto 8px;
+  left: clamp(8px, anchor(left), calc(100vw - 308px));
+  top: calc(anchor(bottom) + 4px);
+  position-try-fallbacks: flip-block;
+  width: min(300px, 100vw - 16px);
+  max-height: min(260px, 44dvh);
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 5px;
+  border-radius: 11px;
+  background: var(--canvas);
+  box-shadow: 0 8px 30px var(--overlay-shadow);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+
+.branch-chooser button {
+  width: 100%;
+  padding: 6px 9px;
+  gap: 10px;
+  text-align: start;
+}
+
+.branch-chooser button:focus-visible {
+  background: var(--accent-bg);
+  outline-offset: -2px;
+}
+
+.branch-chooser button > span {
+  min-width: 0;
+  flex: 1;
+}
+
+.branch-chooser .branch-title {
+  font-size: 13px;
+}
+
+.branch-detail {
+  color: var(--muted);
+}
+
+.branch-error {
+  width: 100%;
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+  user-select: text;
+}

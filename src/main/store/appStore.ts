@@ -6,6 +6,7 @@ import { AgentSession, AppSettings, MemoryItem, ScheduledAutomation, TodoItem } 
 import { containsMemorySecret } from '../memory/memoryEngine';
 import { DebouncedJsonWriter, readJsonWithBackupRecovery, writeJsonAtomicSync } from './atomicPersistence';
 import { forkAgentSession } from './sessionForkAndHealth';
+import type { ForkRequest } from '../../shared/conversationBranch';
 import { compactSession, SessionArchive } from './sessionArchive';
 import type { SessionChange } from '../../shared/sessionHistory';
 import { executeGitOpsTool } from '../agent/tools/gitOpsTool';
@@ -570,28 +571,23 @@ export class AppStore {
 
   forkSession(
     sourceSessionId: string,
-    opts?: { upToMessageId?: string; title?: string; saveGitCheckpoint?: boolean }
+    opts?: Omit<ForkRequest, 'sessionId'>
   ): AgentSession | null {
     const source = this.getSession(sourceSessionId);
     if (!source) return null;
-    let checkpointId: string | undefined;
-    if (opts?.saveGitCheckpoint !== false && source.workspaceDir) {
+    const forked = forkAgentSession(source, opts);
+    if (!opts?.kind && opts?.saveGitCheckpoint === true && source.workspaceDir) {
       try {
         const cp = executeGitOpsTool(
           { action: 'checkpoint_save', label: `fork-${source.id.slice(-6)}` },
           source.currentCwd || source.workspaceDir
         );
         const m = cp.text.match(/`([^`]+)`/);
-        if (cp.ok && m?.[1]) checkpointId = m[1];
+        if (cp.ok && m?.[1] && forked.forkedFrom) forked.forkedFrom.checkpointId = m[1];
       } catch {
         // best-effort checkpoint
       }
     }
-    const forked = forkAgentSession(source, {
-      upToMessageId: opts?.upToMessageId,
-      title: opts?.title,
-      checkpointId
-    });
     this.insertSession(forked);
     return forked;
   }

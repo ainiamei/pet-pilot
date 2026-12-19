@@ -49,11 +49,11 @@ function searchable({
     rollingSummary,
     screenActions: [],
     fileDiffs: [],
-    messages: messages.map(({ id, createdAt, role, content, steeringNotes }) => ({
+    messages: messages.map(({ id, createdAt, role, content, originalPrompt, steeringNotes }) => ({
       id,
       createdAt,
       role,
-      content,
+      content: originalPrompt ?? content,
       steeringNotes: steeringNotes?.map(({ id, text, createdAt }) => ({ id, text, createdAt }))
     }))
   };

@@ -153,6 +153,7 @@ async function serveFixtures(live) {
           return;
         }
         if (probe && !available.has('write_file')) hiddenWriteProbes++;
+        step.inspectMessages?.(body.messages);
         sse(response, step);
         return;
       }

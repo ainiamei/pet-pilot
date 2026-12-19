@@ -8,6 +8,7 @@ const { serveFixtures } = require('./packaged-fixtures.cjs');
 const { verifyReadOnlyPlan } = require('./packaged-plan.cjs');
 const { verifyLostPromptReceipt } = require('./packaged-receipt.cjs');
 const { verifyWorkbenchDrafts } = require('./packaged-drafts.cjs');
+const { verifyBranch } = require('./packaged-branch.cjs');
 const { verifyArchive } = require('./packaged-archive.cjs');
 const { verifyChatFind } = require('./packaged-chat-find.cjs');
 const { prepareActivation, sendFromComposer, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
@@ -888,6 +889,8 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
       run: () => verifyReadOnlyPlan({ workbench, fixture, begin, step, artifact }) },
     { id: 'lost-prompt-receipt', route: 'api-fixture', expected: 'verification',
       run: () => verifyLostPromptReceipt({ workbench, fixture, begin, step, artifact, restart, timeoutMs: config.timeoutMs }) },
+    { id: 'workbench-branch', route: 'workbench', expected: 'verification',
+      run: () => verifyBranch({ workbench, fixture, begin, restart }) },
     { id: 'workbench-archive', route: 'workbench', expected: 'verification',
       run: () => verifyArchive({ workbench, fixture, begin, restart }) },
     { id: 'workbench-draft-recovery', route: 'workbench', expected: 'verification',

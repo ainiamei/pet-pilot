@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { createPromptSender } from './promptSubmission';
+import { isBranchOf, type ForkRequest } from '../shared/conversationBranch';
 import { isArchivePage, isSessionId, isSessionChangeResult, type SessionChange } from '../shared/sessionHistory';
 import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQuickAction, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
 
@@ -418,8 +419,11 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:git-diff-revert', data),
   stageWorkspaceFile: (data: { cwd?: string; file: string; unstage?: boolean }) =>
     ipcRenderer.invoke('pilot:git-diff-stage', data),
-  forkSession: (data: { sessionId: string; upToMessageId?: string; title?: string; saveGitCheckpoint?: boolean }) =>
-    ipcRenderer.invoke('pilot:fork-session', data),
+  forkSession: async (data: ForkRequest) => {
+    const result: unknown = await ipcRenderer.invoke('pilot:fork-session', data);
+    if (!isBranchOf(result, data)) throw new Error('未能核对分支来源，请检查会话列表。');
+    return result;
+  },
   createWorktreeSession: (data?: { title?: string; branchSlug?: string; baseDir?: string }) =>
     ipcRenderer.invoke('pilot:session-worktree-create', data),
   inspectSessionWorktree: (sessionId: string) =>

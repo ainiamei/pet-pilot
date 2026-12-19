@@ -96,6 +96,8 @@ module.exports = async function checkChatFind(win, root, scratch) {
     },
     'pilot:background-tasks': () => [],
     'pilot:claude-commands-list': () => [],
+    'pilot:mention-files': () => [],
+    'pilot:skills-discover': () => [],
     'pilot:get-queued-turns': () => ({ ok: true, turns: [] }),
     'pilot:get-live-command': () => null
   };
@@ -227,6 +229,7 @@ module.exports = async function checkChatFind(win, root, scratch) {
     await key('Escape', 'Escape', 27);
     await until('!' + menu);
     await archive.check({ js, until, key, enter, type, highlight, shortcut });
+    await require('./chat-branch.cjs')({ wc, root, scratch, js, until, type, messages });
     console.log('PASS Narrow chat header retains keyboard model controls without overwriting other settings');
     console.log(
       'PASS Chat search jumps to a virtualized reply, navigates code, corrections and summaries, and keeps drafts through streaming'
