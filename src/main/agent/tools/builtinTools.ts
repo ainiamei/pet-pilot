@@ -147,6 +147,7 @@ export interface ToolExecutionContext {
   onScreenAction: (rec: ScreenActionRecord) => void;
   beginCommand?: (command: string, escalated: boolean) => CommandStream;
   onTerminalLog: (log: TerminalLogRecord) => void;
+  readSource?: (filePath: string) => string | undefined;
   onFileDiff: (diff: FileDiffRecord) => void;
   undoSession?: AgentSession;
   onUndoTransaction?: (transaction: { id: string; label: string }) => void;
@@ -1811,7 +1812,7 @@ export async function executeBuiltinTool(
       const maxLines = Math.min(600, Math.max(20, Number(args.maxLines) || 220));
       let lines: string[];
       try {
-        lines = fs.readFileSync(filePath, 'utf-8').split('\n');
+        lines = (ctx.readSource?.(filePath) ?? fs.readFileSync(filePath, 'utf-8')).split('\n');
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === 'ENOENT' || code === 'ENOTDIR') return { outcome: 'blocked', text: `文件不存在：${filePath}` };

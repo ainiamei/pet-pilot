@@ -1,6 +1,7 @@
 import type { AgentSession, ChatMessage } from '../../../shared/types';
 import { visiblePrompt } from '../../../shared/conversationBranch';
 import { parseStreamingMarkdown } from './chatMarkdown';
+import { validSourceReferences } from '../../../shared/sourceReference';
 
 /** Each part can be located without mounting a turn. A missing message ID denotes the summary. */
 export interface FindTarget {
@@ -51,7 +52,7 @@ function replyText(message: ChatMessage) {
   const body = message.content || '';
   // The template stays inert even for remote media. Never mount a preview to search it.
   const template = document.createElement('template');
-  template.innerHTML = parseStreamingMarkdown(body).html;
+  template.innerHTML = parseStreamingMarkdown(body, validSourceReferences(message.sourceReferences)).html;
   const text = transcriptText(template.content);
   searchableReplies.set(message, text);
   return text;

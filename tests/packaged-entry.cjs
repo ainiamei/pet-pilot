@@ -83,6 +83,22 @@ test('packaged release requires evidence of an exact archive jump and one submis
   check();
   const changes = cases.find((row) => row.id === 'workbench-changes').evidence;
   const blocks = cases.find((row) => row.id === 'workbench-change-blocks').evidence;
+  const sources = cases.find((row) => row.id === 'workbench-sources').evidence;
+  for (const key of [
+    'readVerified',
+    'untrustedInert',
+    'markdownLocated',
+    'inlineLocated',
+    'draftPreserved',
+    'quoteNotSent',
+    'restartRestored',
+    'replacementBlocked',
+    'fixtureOnly'
+  ]) {
+    delete sources[key];
+    assert.throws(check, new RegExp('workbench-sources[.]' + key));
+    sources[key] = true;
+  }
   for (const key of ['staleRejected', 'selectiveUndo', 'restartBound', 'selectiveRedo']) {
     delete blocks[key];
     assert.throws(check, new RegExp('workbench-change-blocks[.]' + key));
@@ -92,6 +108,7 @@ test('packaged release requires evidence of an exact archive jump and one submis
   const repair = cases.find((row) => row.id === 'project-repair').evidence;
   for (const key of [
     'firstFailure',
+    'diagnosticLocated',
     'diagnosticRestored',
     'targetReread',
     'exactRepair',

@@ -39,6 +39,7 @@ buildSync({
       'export function openStore(profile) { app.profile = profile; return new AppStore(); }',
       "export {applyProposedPatch} from './src/main/agent/applyProposedPatch';",
       "export {reviewLines} from './src/main/store/reviewLines';",
+      "export {TurnSources} from './src/main/agent/sourceReferences';",
       "export {WorkbenchDrafts} from './src/main/store/workbenchDrafts';",
       'export function register(workbenchDrafts, store, busy = () => false) {',
       'const handlers = new Map(); ipcMain.handle = (channel, fn) => handlers.set(channel, fn);',
@@ -1122,4 +1123,39 @@ test('the live approval preview is bound to the pending patch, is read only and 
   assert.throws(() => preview({ cwd: path.dirname(session.workspaceDir) }));
   assert.equal(session.fileDiffs.length, 0);
   assert.equal(fs.existsSync(path.join(session.workspaceDir, 'test.txt')), false);
+});
+
+test('source preview resolves a saved turn only in the trusted workbench frame without taking paths', () => {
+  const { store, drafts } = sessionHistory().restart();
+  const session = store.createSession('只读文件位置');
+  const sources = new (require(bundle).TurnSources)(session.workspaceDir);
+  const file = path.join(session.workspaceDir, 'example.ts');
+  fs.writeFileSync(file, 'export const n = 1;');
+  sources.read(file);
+  const content = '`example.ts:1`';
+  const refs = sources.references(content, session.workspaceDir);
+  const messageId = randomUUID();
+  session.messages.push({
+    role: 'assistant',
+    id: messageId,
+    content,
+    createdAt: Date.now(),
+    sourceReferences: refs
+  });
+  store.upsertSession(session);
+  const { handlers, sender } = register(drafts, store);
+  const frame = { sender, senderFrame: sender.mainFrame };
+  const request = { sessionId: session.id, messageId, referenceId: refs[0].id };
+  const preview = handlers.get('pilot:preview-source');
+  const reveal = handlers.get('pilot:reveal-source');
+  assert.deepEqual(preview(frame, request).lines, ['export const n = 1;']);
+  for (const fn of [preview, reveal]) {
+    assert.equal(fn({ ...frame, senderFrame: { ...sender.mainFrame } }, request).ok, false);
+    assert.equal(fn(frame, { ...request, path: file }).ok, false);
+    assert.equal(fn(frame, { ...request, referenceId: randomUUID() }).ok, false);
+    assert.equal(fn(frame, { ...request, line: 0 }).ok, false);
+  }
+  fs.writeFileSync(file, 'export const n = 2;');
+  assert.equal(preview(frame, request).ok, false);
+  assert.equal(reveal(frame, request).ok, false);
 });

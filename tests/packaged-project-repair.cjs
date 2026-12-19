@@ -22,6 +22,7 @@ async function verifyProjectRepair({ workbench, fixture, step, begin, restart, t
     "  const value = require('./" + source + "');",
     "  const marker = 'failure-' + require('node:crypto').randomUUID().slice(0, 12);",
     "  fs.appendFileSync('" + attempts + "', value + ' ' + marker + '\\n');",
+    "  if (value !== 42) console.error('" + source + ":1:1: ' + marker);",
     '  assert.equal(value, 42, marker);',
     '});',
     ''
@@ -101,6 +102,34 @@ async function verifyProjectRepair({ workbench, fixture, step, begin, restart, t
   if (!evidence.restartBound) return { reply: initial, evidence };
 
   await workbench.call('openWorkbench', 'tasks', initial.sessionId);
+  const activity = '.chat-scroll [data-message-id="' + initial.replyId + '"] .turn-activity';
+  await poll(
+    () =>
+      workbench.evaluate(`(() => {
+    const details = document.querySelector(${JSON.stringify(activity)});
+    if (!details) return false;
+    if (!details.open) details.querySelector('summary').click();
+    const button = [...details.querySelectorAll('.source-diagnostics .source-link')]
+      .find(item => item.textContent === ${JSON.stringify(source + ':1:1')});
+    if (!button?.checkVisibility()) return false;
+    button.click();
+    return true;
+  })()`),
+    10000,
+    'project_diagnostic_link_missing'
+  );
+  evidence.diagnosticLocated = await poll(
+    () =>
+      workbench.evaluate(`(() => {
+    const dialog = document.querySelector('dialog.source-preview[open]');
+    const row = dialog?.querySelector('.source-line[data-highlighted="true"][data-line="1"] code');
+    if (row?.textContent !== ${JSON.stringify(line(41))}) return false;
+    dialog.querySelector('.source-close').click();
+    return true;
+  })()`),
+    10000,
+    'project_diagnostic_location_wrong'
+  );
   const selector = '.chat-scroll [data-message-id="' + initial.replyId + '"] .turn-recovery button.btn';
   let restored = false;
   let reread = false;

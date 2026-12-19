@@ -10,6 +10,7 @@ const { verifyLostPromptReceipt } = require('./packaged-receipt.cjs');
 const { verifyWorkbenchDrafts } = require('./packaged-drafts.cjs');
 const { verifyChanges } = require('./packaged-changes.cjs');
 const { verifyChangeBlocks } = require('./packaged-change-blocks.cjs');
+const { verifySourceReferences } = require('./packaged-source-references.cjs');
 const { verifyPatchResume } = require('./packaged-patch-resume.cjs');
 const { verifyProjectRepair } = require('./packaged-project-repair.cjs');
 const { verifyBranch } = require('./packaged-branch.cjs');
@@ -897,6 +898,8 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
       run: () => verifyChanges({ workbench, fixture, begin, restart, step }) },
     { id: 'workbench-change-blocks', route: 'workbench', expected: 'verification',
       run: () => verifyChangeBlocks({ workbench, fixture, begin, restart, step }) },
+    { id: 'workbench-sources', route: 'workbench', expected: 'verification',
+      run: () => verifySourceReferences({ workbench, fixture, begin, restart, step, timeoutMs: config.timeoutMs }) },
     { id: 'patch-resume', route: 'workbench', expected: 'verification',
       run: () => verifyPatchResume({ workbench, fixture, begin, restart, step, timeoutMs: config.timeoutMs }) },
     { id: 'project-repair', route: 'workbench', expected: 'verification',

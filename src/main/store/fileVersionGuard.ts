@@ -30,7 +30,10 @@ function missingVersion(absolute: string): FileVersionGuard {
 }
 
 /** Capture the actual file, including its identity when replaced with identical bytes. */
-export function captureFileVersion(filePath: string): FileVersionGuard {
+export function captureFileVersion(
+  filePath: string,
+  read?: { realPath: string; maxBytes: number; chunks: Buffer[] }
+): FileVersionGuard {
   const absolute = path.resolve(filePath);
   const initial = fs.lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
   if (!initial) return missingVersion(absolute);
@@ -47,7 +50,13 @@ export function captureFileVersion(filePath: string): FileVersionGuard {
   };
   check(initial);
   const realPath = fs.realpathSync.native(absolute);
-  const fd = fs.openSync(realPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  if (read && (read.realPath !== realPath || initial.size > BigInt(read.maxBytes))) {
+    throw new Error('文件路径或大小超出预览范围。');
+  }
+  const fd = fs.openSync(
+    realPath,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+  );
   try {
     check(fs.fstatSync(fd, { bigint: true }));
     const hash = createHash('sha256');
@@ -58,6 +67,7 @@ export function captureFileVersion(filePath: string): FileVersionGuard {
       const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, remaining), null);
       if (!count) throw new Error('无法完整核验文件。');
       hash.update(buffer.subarray(0, count));
+      read?.chunks.push(Buffer.from(buffer.subarray(0, count)));
       remaining -= count;
     }
     check(fs.fstatSync(fd, { bigint: true }));

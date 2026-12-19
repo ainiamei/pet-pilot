@@ -5,6 +5,8 @@ import { isSessionId, parseSessionChange, type SessionChangeResult } from '../..
 import type { AppStore } from '../store/appStore';
 import { parseChangeSelection, parseChangeTarget } from '../../shared/fileReview';
 import { parseForkRequest } from '../../shared/conversationBranch';
+import { parseSourceRequest } from '../../shared/sourceReference';
+import { accessSource } from '../agent/sourceReferences';
 
 export interface SessionIpcStoreLike extends Pick<
   AppStore,
@@ -43,6 +45,8 @@ export const SESSION_IPC_CHANNELS = [
   'pilot:set-session-goal',
   'pilot:reveal-artifact',
   'pilot:preview-generated-image',
+  'pilot:preview-source',
+  'pilot:reveal-source',
   'pilot:review-file-change',
   'pilot:apply-change-selection',
   'pilot:revert-snapshot'
@@ -54,6 +58,22 @@ export const SESSION_IPC_CHANNELS = [
 export function registerSessionIpc(deps: SessionIpcDeps): void {
   const ipc = deps.ipc || ipcMain;
   const reveal = deps.revealFile || ((file: string) => shell.showItemInFolder(file));
+
+  for (const channel of ['pilot:preview-source', 'pilot:reveal-source']) {
+    ipc.handle(channel, (event, raw: unknown) => {
+      const request = parseSourceRequest(raw);
+      if (!request || !deps.canManageSessions?.(event)) {
+        return { ok: false, message: '请在工作台中选择有效的引用。' };
+      }
+      const show = channel === 'pilot:reveal-source';
+      const result = accessSource(
+        deps.store.getSession(request.sessionId),
+        request,
+        show ? reveal : undefined
+      );
+      return show && result.ok ? { ok: true, message: '已显示文件位置。' } : result;
+    });
+  }
 
   ipc.handle('pilot:create-session', (_e: unknown, title?: string) => {
     return deps.store.createSession(title);

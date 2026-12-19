@@ -1,5 +1,6 @@
 import { ArtifactSandboxPane } from './InspectorWidgets';
 import { TurnChanges } from './TurnChanges';
+import { SourceNavigation } from './SourceNavigation';
 import { GitDiffReviewerPane } from './GitDiffReviewerPane';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import type { WorkbenchState } from '../useWorkbenchState';
@@ -107,18 +108,29 @@ export default function SessionInspector({ model }: { model: WorkbenchState }) {
               有状态终端执行的每条命令与输出将实时记录在此 💻
             </div>
           ) : (
-            currentSession.terminalLogs.map((log) => (
-              <div key={log.id} className="shot-card" style={{ padding: 10 }}>
-                <div style={{ fontSize: 11, color: 'var(--accent)', fontFamily: 'monospace' }}>
-                  $ {log.command}
+            currentSession.terminalLogs.map((log) => {
+              const message = currentSession.messages.find((item) => item.id === log.messageId);
+              return (
+                <div key={log.id} className="shot-card" style={{ padding: 10 }}>
+                  <div style={{ fontSize: 11, color: 'var(--accent)', fontFamily: 'monospace' }}>
+                    $ {log.command}
+                  </div>
+                  <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 2 }}>
+                    cwd: {log.cwd} · exit {log.exitCode} · {log.durationMs}ms
+                    {log.sandboxed ? ' · 🛡️沙箱保护' : ''}
+                  </div>
+                  <pre className="semantic-pre">{log.output}</pre>
+                  {message && (
+                    <SourceNavigation
+                      sessionId={currentSession.id}
+                      message={message}
+                      logId={log.id}
+                      model={model}
+                    />
+                  )}
                 </div>
-                <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 2 }}>
-                  cwd: {log.cwd} · exit {log.exitCode} · {log.durationMs}ms
-                  {log.sandboxed ? ' · 🛡️沙箱保护' : ''}
-                </div>
-                <pre className="semantic-pre">{log.output}</pre>
-              </div>
-            ))
+              );
+            })
           ))}
 
         {inspectorTab === 'diffs' &&

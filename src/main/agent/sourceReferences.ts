@@ -1,0 +1,253 @@
+import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { marked } from 'marked';
+import type { FileVersionGuard } from '../../shared/fileReview';
+import {
+  findDiagnosticLocations,
+  parseSourceLocation,
+  type SourceLocation
+} from '../../shared/sourceLocations';
+import {
+  MAX_SOURCE_LINES,
+  MAX_SOURCE_LINE_LENGTH,
+  validSourceReferences,
+  type SourcePreviewResult,
+  type SourceReference,
+  type SourceRequest
+} from '../../shared/sourceReference';
+import type { AgentSession, FileDiffRecord, TerminalLogRecord } from '../../shared/types';
+import { captureFileVersion } from '../store/fileVersionGuard';
+
+const MAX_FILES = 24;
+const MAX_REFERENCES = 32;
+const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_LINE_COUNT = 100_000;
+const CODE_FILE =
+  /\.(?:[cm]?[jt]sx?|pyi?|rs|go|swift|java|kt|cs|cpp|cc|c|h|hpp|rb|php|vue|svelte|html|s?css|less|sh|ps1|dart|scala|lua|sql)$/i;
+const PRIVATE_SEGMENT =
+  /^(?:\.|node_modules$|library$|appdata$|devices?$|con$|aux$|prn$|nul$|(?:com|lpt)\d$)|(?:^|[-_. ])(?:credentials?|passwords?|secrets?|tokens?|private[-_]?key|id_rsa|id_ed25519)(?:$|[-_. ])/i;
+
+interface Snapshot {
+  path: string;
+  version: FileVersionGuard;
+  count: number;
+}
+
+function sameVersion(a: FileVersionGuard, b: FileVersionGuard) {
+  return (
+    a.exists &&
+    b.exists &&
+    a.realPath === b.realPath &&
+    a.identity === b.identity &&
+    a.size === b.size &&
+    a.digest === b.digest
+  );
+}
+
+function inWorkspace(workspace: string, file: string) {
+  const relative = path.relative(workspace, file);
+  if (
+    !relative ||
+    path.isAbsolute(relative) ||
+    relative.split(path.sep).some((part) => PRIVATE_SEGMENT.test(part) || /[:\\]|[. ]$/.test(part))
+  )
+    return;
+  return relative.split(path.sep).join('/');
+}
+
+// Read from the very descriptor that supplies the digest. Never follow aliases
+// underneath the workspace root, including parent symlinks and junctions.
+function snapshot(workspace: string, file: string) {
+  try {
+    if (!path.isAbsolute(workspace) || !path.isAbsolute(file)) return;
+    const name = inWorkspace(workspace, file);
+    if (
+      !name ||
+      !/\.(?:[\w-]{1,16})$/.test(name) ||
+      /\.(?:pem|p12|pfx|key|kdbx|jks|env|der|crt|log|sqlite|db|gpg)$/i.test(name) ||
+      parseSourceLocation(name)?.path !== name
+    )
+      return;
+    const root = fs.realpathSync.native(workspace);
+    const realPath = path.resolve(root, name);
+    const chunks: Buffer[] = [];
+    const version = captureFileVersion(file, { realPath, maxBytes: MAX_BYTES, chunks });
+    if (!version.exists || version.realPath !== realPath || fs.realpathSync.native(workspace) !== root)
+      return;
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
+    if (text.includes('\0')) return;
+    let count = 1;
+    for (let index = text.indexOf('\n'); index !== -1; index = text.indexOf('\n', index + 1)) {
+      if (++count > MAX_LINE_COUNT) return;
+    }
+    return { text, file: { path: name, version, count } };
+  } catch {
+    // The optional source navigation feature must not change read_file errors.
+    return;
+  }
+}
+
+function validRange(source: SourceLocation, count: number) {
+  return (
+    Number.isSafeInteger(source.line) &&
+    source.line >= 1 &&
+    Number.isSafeInteger(source.endLine) &&
+    source.endLine >= source.line &&
+    source.endLine <= count &&
+    source.endLine - source.line < MAX_SOURCE_LINES
+  );
+}
+
+function reference(file: Snapshot, source: SourceLocation, target: string, logId?: string): SourceReference {
+  return { ...source, path: file.path, version: file.version, target, id: randomUUID(), logId };
+}
+
+/** Keep this turn's observed files, never file contents, as candidate citation targets. */
+export class TurnSources {
+  private readonly observed = new Map<string, Snapshot>();
+  private readonly diagnostics: SourceReference[] = [];
+  private diagnosticReads = 0;
+  private canonicalRoot?: string;
+
+  constructor(private readonly workspace: string) {}
+
+  // Shell diagnostics can report the physical spelling of a workspace, e.g.
+  // /private/var/... instead of /var/... on macOS. Resolve the root only.
+  private name(file: string) {
+    const direct = inWorkspace(this.workspace, file);
+    if (direct) return direct;
+    try {
+      this.canonicalRoot ??= fs.realpathSync.native(this.workspace);
+      return inWorkspace(this.canonicalRoot, file);
+    } catch {
+      return;
+    }
+  }
+
+  private capture(file: string) {
+    if (inWorkspace(this.workspace, file)) return snapshot(this.workspace, file);
+    if (!this.canonicalRoot) return;
+    try {
+      if (fs.realpathSync.native(this.workspace) !== this.canonicalRoot) return;
+      return snapshot(this.canonicalRoot, file);
+    } catch {
+      return;
+    }
+  }
+
+  read(file: string): string | undefined {
+    const name = this.name(file);
+    if (!name || (!this.observed.has(name) && this.observed.size >= MAX_FILES)) return;
+    const result = this.capture(file);
+    if (!result) {
+      this.observed.delete(name);
+      return;
+    }
+    this.observed.set(name, result.file);
+    return result.text;
+  }
+
+  changed(diff: FileDiffRecord) {
+    for (const file of [diff.previousPath, diff.filePath]) {
+      if (file) this.observed.delete(this.name(file) ?? '');
+    }
+    if (!diff.review?.result.exists || diff.reverted || this.observed.size >= MAX_FILES) return;
+    const name = this.name(diff.filePath);
+    if (!name) return;
+    const result = this.capture(diff.filePath);
+    if (result && sameVersion(result.file.version, diff.review.result))
+      this.observed.set(result.file.path, result.file);
+  }
+
+  terminal(log: TerminalLogRecord) {
+    if (!path.isAbsolute(log.cwd)) return;
+    const files = new Map<string, Snapshot>();
+    for (const location of findDiagnosticLocations(log.output)) {
+      if (this.diagnostics.length >= MAX_REFERENCES) break;
+      if (!CODE_FILE.test(location.path)) continue;
+      const resolved = path.resolve(log.cwd, location.path);
+      if (!this.name(resolved)) continue;
+      let file = files.get(resolved);
+      if (!file && this.diagnosticReads < MAX_FILES) {
+        this.diagnosticReads++;
+        file = this.capture(resolved)?.file;
+        if (file) files.set(resolved, file);
+      }
+      if (!file || !validRange(location, file.count)) continue;
+      this.diagnostics.push(reference(file, location, location.target, log.id));
+      if (!this.observed.has(file.path) && this.observed.size < MAX_FILES) this.observed.set(file.path, file);
+    }
+  }
+
+  references(answer: string, cwd: string): SourceReference[] | undefined {
+    const result = [...this.diagnostics];
+    if (answer && this.observed.size && answer.length <= 128 * 1024) {
+      const seen = new Set<string>();
+      try {
+        marked.walkTokens(marked.lexer(answer), (token) => {
+          if (seen.size >= MAX_REFERENCES) return;
+          const target =
+            token.type === 'link' ? token.href : token.type === 'codespan' ? token.text : undefined;
+          if (!target || seen.has(target)) return;
+          const source = parseSourceLocation(target);
+          if (!source) return;
+          // Never try a basename search or ask the filesystem to resolve a model-supplied path.
+          const matches = new Set<Snapshot>();
+          for (const base of [this.workspace, cwd]) {
+            const name = this.name(path.resolve(base, source.path));
+            const candidate = name && this.observed.get(name);
+            if (candidate) matches.add(candidate);
+          }
+          if (matches.size !== 1) return;
+          const [file] = matches;
+          if (!validRange(source, file.count)) return;
+          seen.add(target);
+          result.push(reference(file, source, target));
+        });
+      } catch {
+        // An incomplete Markdown stream must never interrupt turn persistence.
+      }
+    }
+    return result.length ? result : undefined;
+  }
+}
+
+const changed = { ok: false, message: '文件已变化、移动或无法核对，请让助手重新读取。' } as const;
+
+export function accessSource(
+  session: AgentSession | undefined,
+  request: SourceRequest,
+  reveal?: (path: string) => void
+): SourcePreviewResult {
+  if (!session || session.id !== request.sessionId) return changed;
+  const message = session.messages.find((item) => item.id === request.messageId);
+  if (!message || message.inherited || message.role !== 'assistant') return changed;
+  const ref = validSourceReferences(message.sourceReferences)?.find(
+    (item) => item.id === request.referenceId
+  );
+  if (!ref) return changed;
+  const result = snapshot(session.workspaceDir, path.resolve(session.workspaceDir, ref.path));
+  if (
+    !result ||
+    result.file.path !== ref.path ||
+    !sameVersion(result.file.version, ref.version) ||
+    !validRange(ref, result.file.count)
+  )
+    return changed;
+  const line = request.line ?? ref.line;
+  const totalLines = result.file.count;
+  if (!Number.isSafeInteger(line) || line < 1 || line > totalLines)
+    return { ok: false, message: '行号超出文件范围。' };
+  const endLine = line === ref.line ? ref.endLine : line;
+  const context = Math.min(18, Math.floor((MAX_SOURCE_LINES - (endLine - line + 1)) / 2));
+  const firstLine = Math.max(1, line - context);
+  const lines = result.text
+    .split('\n')
+    .slice(firstLine - 1, endLine + context)
+    .map((text) => text.replace(/\r$/, ''));
+  if (lines.some((text) => text.length > MAX_SOURCE_LINE_LENGTH))
+    return { ok: false, message: '单行内容过长，无法安全预览。' };
+  if (reveal) reveal(result.file.version.realPath);
+  return { ok: true, path: ref.path, firstLine, totalLines, lines };
+}

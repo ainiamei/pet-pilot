@@ -1,7 +1,8 @@
 import React, { useMemo, useRef } from 'react';
 import { parseStreamingMarkdown, isPreviewableBlock } from './chatMarkdown';
 import { copyText } from '../../shared/copyText';
-import { useSelectableText } from './textSelection';
+import { hasTextSelection, useSelectableText } from './textSelection';
+import type { SourceReference } from '../../../shared/sourceReference';
 
 export interface PreviewArtifact {
   title: string;
@@ -29,15 +30,25 @@ export function extractLatestArtifact(raw: string): PreviewArtifact | null {
 
 export const RichMarkdownView: React.FC<{
   text: string;
+  references?: SourceReference[];
+  onSource?: (ref: SourceReference) => void;
   onOpenPreview?: (artifact: PreviewArtifact) => void;
-}> = ({ text, onOpenPreview }) => {
+}> = ({ text, references, onSource, onOpenPreview }) => {
   const container = useRef<HTMLDivElement>(null);
-  const visible = useSelectableText(container, text);
-  const { thinkText, html } = useMemo(() => parseStreamingMarkdown(visible), [visible]);
+  const rendered = useMemo(() => parseStreamingMarkdown(text, references), [text, references]);
+  const html = useSelectableText(container, rendered.html);
+  const thinkText = useSelectableText(container, rendered.thinkText);
   const markup = useMemo(() => ({ __html: html }), [html]);
 
   const handleContainerClick = async (e: React.MouseEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement;
+    if (!(e.target instanceof Element)) return;
+    const target = e.target;
+    const source = target.closest<HTMLButtonElement>('button.source-link');
+    if (source) {
+      const ref = references?.find((item) => !item.logId && item.id === source.dataset.sourceId);
+      if (ref && (e.detail === 0 || !hasTextSelection(e.currentTarget))) onSource?.(ref);
+      return;
+    }
 
     const previewBtn = target.closest('.preview-code-btn') as HTMLButtonElement | null;
     if (previewBtn && onOpenPreview) {
@@ -82,7 +93,7 @@ export const RichMarkdownView: React.FC<{
         </details>
       )}
       {html && <div className="md-content" onClick={handleContainerClick} dangerouslySetInnerHTML={markup} />}
-      {visible !== text && (
+      {(html !== rendered.html || thinkText !== rendered.thinkText) && (
         <button
           type="button"
           className="link-btn resume-markdown"

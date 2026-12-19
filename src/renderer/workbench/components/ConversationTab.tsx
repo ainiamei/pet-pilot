@@ -5,7 +5,7 @@ import { ConversationOptions } from './ConversationOptions';
 import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorkerStatus, ToolCallEntry } from '../../../shared/types';
 import { ComposerCommands } from './ComposerCommands';
 import { ResearchOptionsPanel } from './ResearchOptionsPanel';
-import { RichMarkdownView } from './RichMarkdownView';
+import { SourceNavigation } from './SourceNavigation';
 import { ControlledBrowserBar } from '../ControlledBrowserBar';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import { clipboardImageFiles, storePastedImage } from '../../shared/pastedImages';
@@ -287,7 +287,10 @@ function ToolRecord({ tool, toolIndex, message, sessionId, model }: {
       )}
     </div>}
   </details>
-  {logs.map((log) => <CommandPanel key={log.id} record={log} notify={model.flashBanner} />)}
+  {logs.map((log) => <React.Fragment key={log.id}>
+    <CommandPanel record={log} notify={model.flashBanner} />
+    <SourceNavigation sessionId={sessionId} message={message} model={model} logId={log.id} />
+  </React.Fragment>)}
   </>;
 }
 
@@ -681,7 +684,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   </details>
                 )}
                 {msg.content && (
-                  <RichMarkdownView text={msg.content} onOpenPreview={(item) => {
+                  <SourceNavigation sessionId={currentSession.id} message={msg} model={model} onOpenPreview={(item) => {
                     setActiveArtifact({ sessionId: currentSession.id, item });
                     setInspectorTab('artifacts');
                     setShowInspector(true);

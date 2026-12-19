@@ -69,6 +69,17 @@ const requiredEvidence = {
     'conflictAfterRestart',
     'stableAfterRestart'
   ],
+  'workbench-sources': [
+    'readVerified',
+    'untrustedInert',
+    'markdownLocated',
+    'inlineLocated',
+    'draftPreserved',
+    'quoteNotSent',
+    'restartRestored',
+    'replacementBlocked',
+    'fixtureOnly'
+  ],
   'workbench-change-blocks': [
     'boundToReply',
     'cancelKeptEdit',
@@ -80,6 +91,7 @@ const requiredEvidence = {
   ],
   'project-repair': [
     'firstFailure',
+    'diagnosticLocated',
     'restartBound',
     'diagnosticRestored',
     'targetReread',

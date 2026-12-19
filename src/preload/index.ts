@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { createPromptSender } from './promptSubmission';
+import { parseRevealSource, parseSourcePreview, type SourceRequest } from '../shared/sourceReference';
 import { isBranchOf, type ForkRequest } from '../shared/conversationBranch';
 import { isArchivePage, isSessionId, isSessionChangeResult, type SessionChange } from '../shared/sessionHistory';
 import type { AppSettings, CanonicalBundleStatus, CanonicalInstallResult, ChatQuickAction, ControlledBrowserCommand, ControlledBrowserState, CustomPetDraft, CustomPetProgress, MacSystemPermission } from '../shared/types';
@@ -106,6 +107,10 @@ const pilotAPI = {
     ipcRenderer.on('pilot:controlled-browser-state', handler);
     return () => ipcRenderer.removeListener('pilot:controlled-browser-state', handler);
   },
+  previewSource: async (request: SourceRequest) =>
+    parseSourcePreview(await ipcRenderer.invoke('pilot:preview-source', request)),
+  revealSource: async (request: SourceRequest) =>
+    parseRevealSource(await ipcRenderer.invoke('pilot:reveal-source', request)),
   reviewFileChange: async (sessionId: string, diffId: string): Promise<FileReview> => {
     const result: unknown = await ipcRenderer.invoke('pilot:review-file-change', { sessionId, diffId });
     if (!isFileReview(result)) throw new Error('变更记录不完整，请刷新后重试。');
