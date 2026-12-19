@@ -38,11 +38,12 @@ function Get-FixtureControls([string]$expectedDraft) {
             return @{appName=$front.id;windowId=$front.handle;windowTitle=$front.title;editor=$editors[0];button=$buttons[0]}
         }
         # Limit logs to control metadata from our own form. Never print message contents.
-        $summary = @($tree.elements | Where-Object { $_.role -in @('Edit','Button') } |
-            Select-Object -First 5 role, valueReadable, @{Name='named';Expression={ [bool]$_.label }},
+        $summary = @($tree.elements |
+            Select-Object -First 10 role, valueReadable, @{Name='editor';Expression={ $_.label -ceq 'Display name' }},
+                @{Name='button';Expression={ $_.label -ceq 'Confirm fixture' }},
                 @{Name='bound';Expression={ [bool]$_.runtimeId }})
         $diagnostic = @{ total = @($tree.elements).Count; editors = $editors.Count; buttons = $buttons.Count
-            controls = $summary; draftReady = $ready.display -ceq $expectedDraft } | ConvertTo-Json -Compress -Depth 4
+            roles = @($tree.elements.role | Sort-Object -Unique); controls = $summary; draftReady = $ready.display -ceq $expectedDraft } | ConvertTo-Json -Compress -Depth 4
     }
     throw "UIA fixture has no verifiable controls ($diagnostic)"
 }

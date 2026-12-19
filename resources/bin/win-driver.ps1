@@ -405,6 +405,23 @@ function Get-ElementValueString($el) {
     return ""
 }
 
+# Use the UIA type identifier on both observation and dispatch. Programmatic
+# names are provider strings and may include a namespace or a type prefix.
+$script:PilotControlRoles = @{}
+foreach ($field in [System.Windows.Automation.ControlType].GetFields([Reflection.BindingFlags]'Public,Static')) {
+    if ($field.FieldType -eq [System.Windows.Automation.ControlType]) {
+        $control = $field.GetValue($null)
+        if ($control) { $script:PilotControlRoles[[string]$control.Id] = $field.Name }
+    }
+}
+
+function Get-PilotControlRole([System.Windows.Automation.ControlType]$control) {
+    if (-not $control) { return '' }
+    $name = $script:PilotControlRoles[[string]$control.Id]
+    if ($name) { return $name }
+    return ([string]$control.ProgrammaticName).Split('.')[-1]
+}
+
 function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true, [bool]$messaging = $false) {
     $front = Get-PilotForegroundWindow
     if ($messaging) {
@@ -441,7 +458,7 @@ function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true,
                 if ($el.Current.IsOffscreen) { continue }
                 $name = $el.Current.Name
                 $rect = $el.Current.BoundingRectangle
-                $role = $el.Current.ControlType.ProgrammaticName -replace "ControlType\.",""
+                $role = Get-PilotControlRole $el.Current.ControlType
                 $runtimeId = ""
                 $valueReadable = $false
                 if ($messaging) {
@@ -494,7 +511,7 @@ function Get-PilotImControl($node, $front) {
     $el = $cached.rawEl
     if ($el.Current.ProcessId -ne $front.pid -or $el.Current.IsOffscreen -or $el.Current.IsPassword -or
         ($el.GetRuntimeId() -join '.') -cne $node.runtimeId -or $el.Current.Name -cne $node.label -or
-        $el.Current.ControlType.ProgrammaticName -cne ("ControlType." + $node.role)) { throw "target changed" }
+        (Get-PilotControlRole $el.Current.ControlType) -cne $node.role) { throw "target changed" }
     return $el
 }
 
@@ -742,7 +759,7 @@ function Invoke-PilotCmd([string[]]$cArgs) {
             $proc = Get-Process -Id $el.Current.ProcessId -ErrorAction SilentlyContinue
             $appName = if ($proc) { $proc.ProcessName } else { "" }
             if ($appName -match "electron|PetPilot") { return '{"ok":false,"trusted":true,"isSelf":true}' }
-            $role = $el.Current.ControlType.ProgrammaticName -replace "ControlType\.",""
+            $role = Get-PilotControlRole $el.Current.ControlType
             $label = $el.Current.Name
             $val = Get-ElementValueString $el
             $rect = $el.Current.BoundingRectangle
@@ -824,7 +841,7 @@ function Invoke-PilotCmd([string[]]$cArgs) {
                 $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
                 if (-not $matched -or -not $front -or -not $focused -or $front.id -ine $A1 -or $front.handle -cne $expected.windowId) { return '{"ok":false,"error":"target window changed"}' }
                 $targetEl = $matched.rawEl
-                $role = $targetEl.Current.ControlType.ProgrammaticName -replace 'ControlType\.', ''
+                $role = Get-PilotControlRole $targetEl.Current.ControlType
                 if ($front.pid -ne $targetEl.Current.ProcessId -or $focused.Current.ProcessId -ne $targetEl.Current.ProcessId -or -not $targetEl.Current.IsEnabled -or
                     $targetEl.Current.Name -cne $expected.label -or $role -cne $expected.role) { return '{"ok":false,"error":"target changed or disabled"}' }
                 if ($expected.kind -eq 'focus') {
@@ -912,7 +929,7 @@ function Invoke-PilotCmd([string[]]$cArgs) {
         if ($front -and $foc -and $foc.Current.ProcessId -eq $front.pid) {
             try { $focusedId = $foc.GetRuntimeId() -join '.' } catch {}
             $label = $foc.Current.Name
-            $role = $foc.Current.ControlType.ProgrammaticName -replace "ControlType\.",""
+            $role = Get-PilotControlRole $foc.Current.ControlType
             $tp = $null
             if ($foc.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
                 $ranges = ($tp -as [System.Windows.Automation.TextPattern]).GetSelection()
