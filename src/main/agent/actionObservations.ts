@@ -1,5 +1,7 @@
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import type { FileOutputCheck } from '../../shared/types';
 import { browserOrigin } from './harnessMemory';
 import { classifyHarnessTool, type HarnessEvidence } from './harnessEvidence';
 import type { SemanticBrowserEngine } from '../drivers/browserEngine';
@@ -73,6 +75,7 @@ export class ActionObservations {
     document: string; url: string; subjects: Set<string>; fields: ReadonlyMap<string, string | undefined>; focus?: string; at: number;
   };
   private desktopEvidence?: { front?: ObservedDesktopContext; background?: DesktopActionState['background']; at: number };
+  private readonly requestedCreates = new Map<string, (target: string) => void>();
   private readonly files = new Map<string, { identity: string; at: number }>();
 
   constructor(
@@ -103,6 +106,44 @@ export class ActionObservations {
     if (surface === 'desktop') return name === 'desktop_app_control' && args.action === 'set_element_value';
     return name === 'write_file' || name === 'edit_file' || name === 'export_office_document' || name === 'table_aggregate' ||
       name === 'office_file' && ['patch', 'recalculate', 'audit'].includes(String(args.action));
+  }
+
+  // A prior successful delivery can require observation, even for an explicitly
+  // named, brand-new file. Bind absence before inference, not on the model's say-so.
+  observeNewOutputs(workspace: string, outputs: readonly FileOutputCheck[]) {
+    if (this.resuming || !this.requires('file', 'write_file', {})) return;
+    for (const { path: file, baseline } of outputs) {
+      if (baseline !== null) continue;
+      const parent = path.dirname(file);
+      try {
+        const root = realpathSync.native(workspace);
+        const directory = realpathSync.native(parent);
+        const relative = path.relative(root, directory);
+        if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) continue;
+        const initial = statSync(parent, { bigint: true });
+        if (!initial.isDirectory() || lstatSync(file, { throwIfNoEntry: false })) continue;
+        const at = Date.now();
+        this.requestedCreates.set(file, (target) => {
+          try {
+            const current = statSync(parent, { bigint: true });
+            if (path.resolve(target) === file && recent(at) && realpathSync.native(parent) === directory &&
+                current.dev === initial.dev && current.ino === initial.ino &&
+                !lstatSync(file, { throwIfNoEntry: false })) return;
+          } catch {
+            // Missing or inaccessible directories invalidate the original observation.
+          }
+          throw new ObservationRequired('file', '文件或所在目录已变化，请重新核对目标：' + path.basename(file));
+        });
+      } catch {
+        // Unknown paths and missing parent directories still require an explicit read.
+      }
+    }
+  }
+
+  creationGuard(name: string, file?: string) {
+    if (name !== 'write_file' || !file) return;
+    const observed = this.files.get(file);
+    if (!observed || observed.identity.startsWith('absent:')) return this.requestedCreates.get(file);
   }
 
   private browserFields() {
@@ -212,6 +253,11 @@ export class ActionObservations {
       if (!this.requires('file', name, args)) return;
       const files = fileTargets(name, args, cwd);
       for (const file of files) {
+        const guard = this.creationGuard(name, file);
+        if (guard) {
+          guard(file);
+          continue;
+        }
         const evidence = this.files.get(file);
         if (evidence && recent(evidence.at) && await fileIdentity(file) === evidence.identity) continue;
         throw new ObservationRequired('file', `请先观察并读取本次要处理的文件：${path.basename(file)}。`);

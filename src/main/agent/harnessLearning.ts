@@ -81,11 +81,13 @@ export function learnHarness(
   const adaptiveSurfaces = new Set<ObservationSurface>();
   const scopedSurfaces = new Set<ObservationSurface>();
   const scopedActions = new Set<HarnessEvidence['action']>();
+  let fileFeedback = false;
   for (const entry of context.memory?.match(workspace, input, context.browserProfile, context.origin) ?? []) {
     if (entry.outcome === 'verified' && context.replay?.check(entry.surface) !== 'passed') continue;
     scopedSurfaces.add(entry.surface);
     scopedActions.add(entry.action);
     if (entry.outcome === 'feedback') {
+      if (entry.surface === 'file') fileFeedback = true;
       hints.add('同一目标曾有误操作反馈。先重新观察，并检查是否已有结果再操作。');
     } else if (entry.recovered) {
       hints.add('同一目标曾在重新读取当前状态后恢复。先核对已有结果，只修正未通过的部分，再读回验收。');
@@ -93,7 +95,7 @@ export function learnHarness(
       hints.add('同一目标已有经核验的经验。按当前控件或文件状态执行，并读回验收。');
     }
   }
-  if (query.size < 3) return { observeFirst: false, hints: [...hints], surfaces, adaptiveSurfaces, scopedSurfaces, scopedActions };
+  if (query.size < 3) return { observeFirst: false, hints: [...hints], surfaces, adaptiveSurfaces, scopedSurfaces, scopedActions, fileFeedback };
 
   for (const session of sessions.filter((item) => item.workspaceDir === workspace).slice(0, 25)) {
     const messages = session.messages.slice(-80);
@@ -112,6 +114,7 @@ export function learnHarness(
 
       if (evidence.outcome === 'feedback') {
         // A user's explicit correction is retained even while automatic rules are being validated.
+        if (surface === 'file') fileFeedback = true;
         surfaces.add(surface);
         warnings.add(feedbackHint(evidence, surface));
       } else if (evidence.outcome === 'verified' && verifiedSurfaceFor(evidence) === surface &&
@@ -124,5 +127,5 @@ export function learnHarness(
       }
     }
   }
-  return { observeFirst: surfaces.size > 0 || adaptiveSurfaces.size > 0 || scopedSurfaces.size > 0, hints: [...warnings, ...hints].slice(0, 3), surfaces, adaptiveSurfaces, scopedSurfaces, scopedActions };
+  return { observeFirst: surfaces.size > 0 || adaptiveSurfaces.size > 0 || scopedSurfaces.size > 0, hints: [...warnings, ...hints].slice(0, 3), surfaces, adaptiveSurfaces, scopedSurfaces, scopedActions, fileFeedback };
 }

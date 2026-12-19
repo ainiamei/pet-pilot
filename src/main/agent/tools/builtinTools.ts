@@ -109,6 +109,7 @@ export interface ToolExecutionContext {
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
   observedBatchSubjects?: ReadonlyMap<string, string>;
+  verifyNewFile?: (file: string) => void;
   verifyBrowserBinding?: () => Promise<BrowserActionBinding | undefined>;
   allowBrowserDownloads?: boolean;
   browserProgress?: BrowserProgress;
@@ -1845,12 +1846,20 @@ export async function executeBuiltinTool(
         return { outcome: 'blocked', text: '请用 export_office_document 生成可编辑的 Word 或 PowerPoint，或用 office_file 修改现有 Office 文件。' };
       }
       const content = String(args.content ?? '');
+      ctx.verifyNewFile?.(filePath);
       const before = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf-8') : '';
       const snap = ctx.store.createFileSnapshot(filePath);
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
-      ledger.recordFileBeforeChange(filePath, { label: `写入 ${path.basename(filePath)}` });
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, content, 'utf-8');
+      const label = `写入 ${path.basename(filePath)}`;
+      if (ctx.verifyNewFile) {
+        ctx.verifyNewFile(filePath);
+        fs.writeFileSync(filePath, content, { encoding: 'utf-8', flag: 'wx' });
+        ledger.recordCreatedFile(filePath, label);
+      } else {
+        ledger.recordFileBeforeChange(filePath, { label });
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(filePath, content, 'utf-8');
+      }
       ctx.onFileDiff({
         id: `diff_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         snapshotId: snap.snapshotId,

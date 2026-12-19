@@ -1558,6 +1558,7 @@ export class AgentOrchestrator {
       const desktopState: DesktopActionState = { nextOcrRef: 1, nextAxRef: 1 };
       const observation = new ActionObservations(this.browserEngine, this.osDriver, desktopState, visualState,
         Boolean(resume), lesson?.surfaces ?? new Set(), lesson?.adaptiveSurfaces, lesson?.scopedSurfaces, scopeOrigin, lesson?.scopedActions);
+      if (lesson && !lesson.fileFeedback) observation.observeNewOutputs(session.workspaceDir, requirements.outputs);
       let recoveredModelRound = false;
       let previousBundled: boolean | undefined;
       const baseTools =
@@ -3080,6 +3081,7 @@ ${message.attachmentDescription}` : '';
                   publishProjectChecks();
                   saveCheckpoint(undefined, undefined, undefined, true);
                 },
+                verifyNewFile: observation.creationGuard(tc.name, outputFile),
                 observedBatchSubjects: boundBrowser?.fields ?? observedBatchSubjects,
                 verifyBrowserBinding: boundBrowser?.verify,
                 allowBrowserDownloads: readsDownload && !restricted && Boolean(releaseProfile),
@@ -3372,7 +3374,13 @@ ${message.attachmentDescription}` : '';
                     };
                     this.isExecutingPhysicalMouse = name === 'visual_screen_fallback';
                     try {
-                      const result = await executeBuiltinTool(name, args, { ...toolContext, observedBatchSubjects: boundBrowser?.fields ?? observedBatchSubjects, verifyBrowserBinding: boundBrowser?.verify });
+                      const output = typeof args.path === 'string' ? path.resolve(toolContext.currentCwd, args.path.trim()) : undefined;
+                      const result = await executeBuiltinTool(name, args, {
+                        ...toolContext,
+                        verifyNewFile: observation.creationGuard(name, output),
+                        observedBatchSubjects: boundBrowser?.fields ?? observedBatchSubjects,
+                        verifyBrowserBinding: boundBrowser?.verify
+                      });
                       await observation.record(name, args, result, toolContext.currentCwd, before);
                       if (result.outcome !== 'blocked') markTool(changing);
                       return result;

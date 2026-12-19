@@ -116,6 +116,21 @@ export class ActionUndoLedger {
       }
     }
 
+    return this.recordFileWrite(abs, opts, existedBefore, snapshotFile);
+  }
+
+  // The exclusive create has already succeeded. A failed create must never
+  // put someone else's file in the undo history.
+  recordCreatedFile(filePath: string, label: string): UndoTransaction {
+    return this.recordFileWrite(path.resolve(filePath), { label }, false);
+  }
+
+  private recordFileWrite(
+    abs: string,
+    opts: { txId?: string; sessionId?: string; label?: string },
+    existedBefore: boolean,
+    snapshotFile?: string
+  ): UndoTransaction {
     const tx = this.ensureTx({
       txId: opts.txId,
       sessionId: opts.sessionId,
