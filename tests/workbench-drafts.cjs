@@ -38,6 +38,7 @@ buildSync({
       "import {AppStore} from './src/main/store/appStore';",
       'export function openStore(profile) { app.profile = profile; return new AppStore(); }',
       "export {applyProposedPatch} from './src/main/agent/applyProposedPatch';",
+      "export {ReviewComments} from './src/main/agent/reviewComments';",
       "export {reviewLines} from './src/main/store/reviewLines';",
       "export {captureFileVersion} from './src/main/store/fileVersionGuard';",
       "export {isFileReview} from './src/shared/fileReview';",
@@ -1090,6 +1091,222 @@ test('review comments bind each saved file, session and assistant turn and rejec
   fs.writeFileSync(filePath, code);
   assert.equal(review().commentRevision, undefined);
   assert.deepEqual(review().lines, first.lines);
+});
+
+function fileTimes(filePath) {
+  const { mtimeNs, ctimeNs } = fs.statSync(filePath, { bigint: true });
+  return { mtimeNs: String(mtimeNs), ctimeNs: String(ctimeNs) };
+}
+
+function savedReviewWrites({ newFile = false } = {}) {
+  const { ReviewComments } = require(bundle);
+  const { restart } = sessionHistory();
+  const { store } = restart();
+  const session = store.createSession('批注续跑');
+  const filePath = path.join(session.workspaceDir, '稿件.txt');
+  const original = '初稿\r\n保留末行';
+  const current = '终稿\r\n保留末行';
+  if (!newFile) fs.writeFileSync(filePath, '旧稿\r\n保留末行');
+  function write(messageId, content) {
+    const snapshot = store.createFileSnapshot(filePath);
+    fs.writeFileSync(filePath, content);
+    const operation = snapshot.existedBefore ? 'edit' : 'write';
+    const diff = store.finishFileSnapshot(snapshot, { filePath, operation });
+    diff.messageId = messageId;
+    session.fileDiffs.unshift(diff);
+    return diff;
+  }
+  const owner = { id: randomUUID(), role: 'assistant', content: '已起草', createdAt: Date.now() };
+  session.messages.push(owner);
+  const source = write(owner.id, original);
+  const sourceStamp = fileTimes(filePath);
+  const preview = store.reviewFileChange(session.id, source.id);
+  const lineIndex = preview.lines.findIndex((row) => row.kind === 'add');
+  const quote = {
+    kind: 'review',
+    id: randomUUID(),
+    sessionId: session.id,
+    messageId: owner.id,
+    diffId: source.id,
+    revision: preview.commentRevision,
+    path: preview.commentPath,
+    side: 'add',
+    lineIndex,
+    line: preview.lines[lineIndex].newLine,
+    comment: '改成终稿'
+  };
+  const executionId = randomUUID();
+  const user = {
+    id: randomUUID(),
+    role: 'user',
+    content: '请按批注修改',
+    createdAt: Date.now(),
+    executionId,
+    sourceQuotes: [quote]
+  };
+  const reply = {
+    id: randomUUID(),
+    role: 'assistant',
+    content: '已修改',
+    createdAt: Date.now(),
+    executionId
+  };
+  session.messages.push(user, reply);
+  const comments = new ReviewComments(store, user.content);
+  comments.bind(session, user);
+  assert.equal(comments.excerpt(session, quote).text, '初稿');
+  for (const content of ['二稿\r\n保留末行', current]) {
+    comments.prepare([{ path: filePath, content }]);
+    comments.record(write(reply.id, content));
+  }
+  session.checkpoint = {
+    userMessageId: user.id,
+    assistantMessageId: reply.id,
+    checks: [],
+    actionAttempted: true,
+    recentActions: [],
+    reviewProgress: comments.progress
+  };
+  store.upsertSession(session, true);
+  function reopen() {
+    const cold = restart().store;
+    const saved = cold.getSession(session.id);
+    const { userMessageId, reviewProgress } = saved.checkpoint;
+    const [receipt] = reviewProgress.files;
+    const restore = () => cold.restoreReviewFile(saved.id, userMessageId, receipt);
+    return { cold, saved, receipt, restore };
+  }
+  return { filePath, original, current, sourceStamp, preview, quote, reopen };
+}
+
+test('review recovery reads the original preview and exact before and after bytes across two writes and restart', () => {
+  const { captureFileVersion } = require(bundle);
+  const { filePath, original, current, sourceStamp, preview, quote, reopen } = savedReviewWrites();
+  const { cold, saved, receipt, restore } = reopen();
+  const [last, first, source] = saved.fileDiffs;
+  assert.deepEqual(saved.messages[1].sourceQuotes, [quote]);
+  assert.deepEqual(receipt, {
+    diffId: source.id,
+    revision: preview.commentRevision,
+    sourceStamp,
+    writes: [first.id, last.id],
+    resultStamp: fileTimes(filePath)
+  });
+  const result = restore();
+  assert.deepEqual(result.review.lines, preview.lines);
+  assert.equal(result.review.commentPath, preview.commentPath);
+  assert.equal(result.review.commentRevision, preview.commentRevision);
+  assert.deepEqual(result.original, Buffer.from(original));
+  assert.deepEqual(result.current, Buffer.from(current));
+  assert.deepEqual(result.version, captureFileVersion(filePath));
+  assert.equal(cold.reviewFileChange(saved.id, source.id).commentRevision, undefined);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), current);
+});
+
+test('review recovery rejects changed receipts, broken history and a persisted undo', () => {
+  const { reopen, filePath } = savedReviewWrites({ newFile: true });
+  const { cold, saved, receipt, restore } = reopen();
+  const [first, last] = receipt.writes;
+  assert.deepEqual(restore().current, fs.readFileSync(filePath));
+  for (const fields of [
+    { revision: '0'.repeat(64) },
+    { sourceStamp: { ...receipt.sourceStamp, mtimeNs: '0' } },
+    { resultStamp: { ...receipt.resultStamp, ctimeNs: '0' } },
+    { resultStamp: { ...receipt.resultStamp, mtimeNs: '0' } },
+    { writes: [first] },
+    { writes: [last] },
+    { writes: [last, first] },
+    { writes: [first, first, last] }
+  ]) {
+    const invalid = { ...receipt, ...fields };
+    assert.throws(
+      () => cold.restoreReviewFile(saved.id, saved.checkpoint.userMessageId, invalid),
+      /批注/,
+      JSON.stringify(fields)
+    );
+  }
+  const [secondWrite, firstWrite, source] = saved.fileDiffs;
+  const broken = structuredClone(firstWrite);
+  broken.review.result.digest = secondWrite.review.result.digest;
+  const histories = {
+    reordered: [firstWrite, secondWrite, source],
+    discontinuous: [secondWrite, broken, source],
+    reverted: [secondWrite, { ...firstWrite, reverted: true }, source],
+    partialUndo: [{ ...secondWrite, revertedBlocks: ['block'] }, firstWrite, source],
+    changedSelection: [secondWrite, firstWrite, { ...source, selectionVersion: 1 }]
+  };
+  for (const [reason, diffs] of Object.entries(histories)) {
+    saved.fileDiffs = diffs;
+    assert.throws(restore, /批注/, reason);
+  }
+  saved.fileDiffs = [secondWrite, firstWrite, source];
+  assert.equal(cold.revertFileSnapshot(saved.id, last).ok, true);
+  assert.throws(reopen().restore, /批注/);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), '二稿\r\n保留末行');
+});
+
+test('review recovery requires the original local user, matching quote and task for each write', () => {
+  const { reopen, filePath, current, quote } = savedReviewWrites();
+  const { cold, saved, receipt, restore } = reopen();
+  const [owner, user, reply] = saved.messages;
+  const turns = {
+    duplicate: [owner, user, reply, user],
+    inherited: [owner, { ...user, inherited: true }, reply],
+    missingQuote: [owner, { ...user, sourceQuotes: [] }, reply],
+    anotherDiff: [owner, { ...user, sourceQuotes: [{ ...quote, diffId: randomUUID() }] }, reply],
+    wrongAuthor: [owner, { ...user, sourceQuotes: [{ ...quote, messageId: reply.id }] }, reply],
+    wrongLine: [owner, { ...user, sourceQuotes: [{ ...quote, line: quote.line + 1 }] }, reply],
+    staleQuote: [owner, { ...user, sourceQuotes: [{ ...quote, revision: '0'.repeat(64) }] }, reply],
+    wrongRole: [owner, user, { ...reply, role: 'user' }],
+    anotherExecution: [owner, user, { ...reply, executionId: randomUUID() }],
+    anotherOrigin: [owner, user, { ...reply, taskOriginId: randomUUID() }]
+  };
+  for (const [reason, messages] of Object.entries(turns)) {
+    saved.messages = messages;
+    assert.throws(restore, /批注/, reason);
+  }
+  const otherUser = { ...user, id: randomUUID(), executionId: randomUUID() };
+  const otherReply = { ...reply, id: randomUUID(), executionId: otherUser.executionId };
+  saved.messages = [owner, user, reply, otherUser, otherReply];
+  assert.throws(() => cold.restoreReviewFile(saved.id, otherUser.id, receipt), /批注/);
+  saved.fileDiffs.splice(1, 0, { ...saved.fileDiffs[1], id: randomUUID(), messageId: otherReply.id });
+  assert.throws(restore, /批注/);
+  saved.fileDiffs.splice(1, 1);
+  saved.fileDiffs[0].messageId = otherReply.id;
+  assert.throws(restore, /批注/);
+  otherReply.taskOriginId = user.id;
+  assert.deepEqual(restore().current, Buffer.from(current));
+  assert.equal(fs.readFileSync(filePath, 'utf8'), current);
+});
+
+test('review recovery detects modified snapshots, touched files and replacements with identical bytes', () => {
+  const { filePath, current, reopen } = savedReviewWrites();
+  const { saved, receipt, restore } = reopen();
+  for (const { review } of saved.fileDiffs) {
+    for (const { realPath } of [review.backup, review.preview]) {
+      const bytes = fs.readFileSync(realPath);
+      fs.appendFileSync(realPath, ' ');
+      assert.throws(restore, Error, realPath);
+      fs.writeFileSync(realPath, bytes);
+      assert.deepEqual(restore().current, Buffer.from(current));
+    }
+  }
+  const future = new Date(Date.now() + 60_000);
+  fs.utimesSync(filePath, future, future);
+  assert.throws(restore, /批注/);
+  // Supply the new times to isolate the digest and file identity checks.
+  fs.writeFileSync(filePath, '手稿\r\n保留末行');
+  receipt.resultStamp = fileTimes(filePath);
+  assert.throws(restore);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), '手稿\r\n保留末行');
+  fs.writeFileSync(filePath, current);
+  receipt.resultStamp = fileTimes(filePath);
+  assert.deepEqual(restore().current, Buffer.from(current));
+  fs.renameSync(filePath, filePath + '.old');
+  fs.writeFileSync(filePath, current);
+  receipt.resultStamp = fileTimes(filePath);
+  assert.throws(restore);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), current);
 });
 
 test('review comments exclude private, incomplete, aliased and untrusted previews', () => {

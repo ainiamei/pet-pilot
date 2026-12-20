@@ -9,9 +9,9 @@ import { forkAgentSession } from './sessionForkAndHealth';
 import type { ForkRequest } from '../../shared/conversationBranch';
 import { compactSession, SessionArchive } from './sessionArchive';
 import type { SessionChange } from '../../shared/sessionHistory';
-import type { ChangeSelection } from '../../shared/fileReview';
+import type { ChangeSelection, ReviewFileReceipt } from '../../shared/fileReview';
 import { getSharedUndoLedger } from './undoLedger';
-import { applyChangeSelection, beginSnapshot, discardSnapshot, finishSnapshot, restoreSnapshot, reviewSessionChange, type FinishedChange, type PendingSnapshot } from './fileChanges';
+import { applyChangeSelection, beginSnapshot, discardSnapshot, finishSnapshot, restoreSnapshot, restoreReviewFile, reviewSessionChange, type FinishedChange, type PendingSnapshot } from './fileChanges';
 import { executeGitOpsTool } from '../agent/tools/gitOpsTool';
 
 const KEYCHAIN_PREFIX = '__KEYCHAIN_ENC__:';
@@ -379,6 +379,12 @@ export class AppStore {
     const session = this.getSession(sessionId);
     if (!session) throw new Error('找不到此会话的文件变更记录。');
     return reviewSessionChange(this.snapshotDir, session, diffId);
+  }
+
+  restoreReviewFile(sessionId: string, userMessageId: string, receipt: ReviewFileReceipt) {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error('原始批注会话已失效。');
+    return restoreReviewFile(this.snapshotDir, session, userMessageId, receipt);
   }
 
   revertFileSnapshot(

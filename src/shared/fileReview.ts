@@ -9,6 +9,27 @@ export interface FileVersionGuard {
   size?: number;
 }
 
+export interface ReviewStamp {
+  mtimeNs: string;
+  ctimeNs: string;
+}
+
+/** References into sealed snapshots. The checkpoint never stores a second copy of the code. */
+export interface ReviewFileReceipt {
+  diffId: string;
+  revision: string;
+  sourceStamp: ReviewStamp;
+  writes: string[];
+  resultStamp: ReviewStamp;
+}
+
+export interface ReviewProgress {
+  binding: string;
+  files: ReviewFileReceipt[];
+  /** Presentation only. Always recomputed from disk on resume. */
+  verified: string[];
+}
+
 export interface ChangeProof {
   result: FileVersionGuard;
   previous?: FileVersionGuard;

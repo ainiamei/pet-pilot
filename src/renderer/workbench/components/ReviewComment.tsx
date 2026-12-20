@@ -8,6 +8,7 @@ import {
   type ReviewQuote,
   type TurnQuote
 } from '../../../shared/sourceQuote';
+import type { AgentSession } from '../../../shared/types';
 import { sameDraftQuote } from '../../../shared/workbenchDrafts';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { WorkbenchIcon } from '../WorkbenchIcon';
@@ -17,6 +18,55 @@ const reviewPrompt = '请按这些批注修改代码，并验证结果。';
 
 export function isReviewQuote(quote: TurnQuote): quote is ReviewQuote {
   return 'kind' in quote && quote.kind === 'review';
+}
+
+/** Show the last check only. The main process verifies the actual files again on resume. */
+export function reviewProgressFor(session: AgentSession) {
+  const checkpoint = session.checkpoint;
+  const saved = checkpoint?.reviewProgress;
+  if (!saved || !Array.isArray(saved.verified) || !Array.isArray(saved.files)) return;
+  const owners = session.messages.filter((message) => message.id === checkpoint.userMessageId);
+  const original = owners[0];
+  if (owners.length !== 1 || original.role !== 'user' || original.inherited) return;
+  try {
+    const comments = parseSourceQuotes(original.sourceQuotes, session.id)?.filter(isReviewQuote);
+    if (!comments?.length || saved.verified.length > comments.length) return;
+    const verified = new Set(saved.verified);
+    const rows = comments.map((quote) => ({ quote, done: verified.has(quote.id) }));
+    if (
+      verified.size !== saved.verified.length ||
+      rows.filter((row) => row.done).length !== verified.size ||
+      rows.some(
+        ({ quote, done }) =>
+          done &&
+          !saved.files.some((file) => file?.diffId === quote.diffId && file.revision === quote.revision)
+      )
+    )
+      return;
+    return { rows, count: verified.size };
+  } catch {
+    return;
+  }
+}
+
+export function ReviewProgress({ rows, count }: NonNullable<ReturnType<typeof reviewProgressFor>>) {
+  return (
+    <details className="review-progress">
+      <summary>
+        上次核验 {count}/{rows.length} 条批注
+      </summary>
+      <ul aria-label="上次核验的批注明细">
+        {rows.map(({ quote, done }) => (
+          <li key={quote.id}>
+            <code>{sourceQuoteLabel(quote)}</code>
+            <span data-verified={done}>{done ? '已核验' : '待处理'}</span>
+            <div>{quote.comment}</div>
+          </li>
+        ))}
+      </ul>
+      <p>继续前会重新核对文件，保留已核验的改动。</p>
+    </details>
+  );
 }
 
 export function removeSourceQuote(model: WorkbenchState, id: string) {

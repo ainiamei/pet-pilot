@@ -8,7 +8,7 @@ import { ComposerCommands } from './ComposerCommands';
 import { ResearchOptionsPanel } from './ResearchOptionsPanel';
 import { SourceNavigation } from './SourceNavigation';
 import { SourceQuotes } from './SourceQuotes';
-import { focusPendingReview, removeSourceQuote } from './ReviewComment';
+import { focusPendingReview, removeSourceQuote, ReviewProgress, reviewProgressFor } from './ReviewComment';
 import { ControlledBrowserBar } from '../ControlledBrowserBar';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import { clipboardImageFiles, storePastedImage } from '../../shared/pastedImages';
@@ -460,6 +460,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const checkpoint = currentSession?.checkpoint;
   const pendingPatch = checkpoint?.recentActions?.at(-1)?.patch;
   const resumeTarget = desktopAvailable ? resumeMessage(currentSession, model.backgroundTasks ?? []) : undefined;
+  const reviewState = resumeTarget && currentSession ? reviewProgressFor(currentSession) : undefined;
 
   const resume = async () => {
     if (!currentSession || !resumeTarget || turnRunning || pendingResume.current) return;
@@ -910,6 +911,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 <BranchLinks model={model} messageId={msg.id} />
                 {checkpoint && !turnRunning && resumeTarget?.id === msg.id && (
                   <div className="turn-recovery">
+                    {reviewState && <ReviewProgress {...reviewState} />}
                     {pendingPatch && <PatchProgress patch={pendingPatch} />}
                     {checkpoint.browserTabId && checkpoint.browserUrl && checkpoint.browserProfile && (
                       <button type="button" className="link-btn" onClick={async () => {
@@ -921,7 +923,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     )}
                     <button type="button" className="btn btn-ghost" disabled={resuming} onClick={resume}>
                       {checkpoint.weChatDispatch || checkpoint.imDispatches?.some((entry) => !entry.verified)
-                        ? '核对原发送记录' : pendingPatch ? '核对文件并继续' :
+                        ? '核对原发送记录' : reviewState ? '核对并继续批注' : pendingPatch ? '核对文件并继续' :
                           msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
                     </button>
                   </div>

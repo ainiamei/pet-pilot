@@ -6,9 +6,12 @@ import {
   parseChangeSelection,
   type ChangeSelection,
   type FileVersionGuard,
-  type FileReview
+  type FileReview,
+  type ReviewStamp,
+  type ReviewFileReceipt
 } from '../../shared/fileReview';
 import { isSessionId } from '../../shared/sessionHistory';
+import { parseSourceQuotes, reviewedLine } from '../../shared/sourceQuote';
 import type { AgentSession, FileDiffRecord } from '../../shared/types';
 import { captureFileVersion, matchesFileVersion, restoreExisting, sourceFileName } from './fileVersionGuard';
 import { reviewLines, unavailableReview, type CapturedEdit } from './reviewLines';
@@ -204,7 +207,7 @@ export function reviewSessionChange(
   if (records.length !== 1) throw new Error('无法确定此会话的文件变更记录。');
   const change = records[0];
   const review = reviewSnapshot(dir, change);
-  const { filePath, messageId, operation, snapshotId, review: proof } = change;
+  const { filePath, messageId, operation, review: proof } = change;
   if (
     !review.canRevert ||
     review.truncated ||
@@ -221,37 +224,195 @@ export function reviewSessionChange(
   const owners = session.messages.filter((message) => message.id === messageId);
   if (owners.length !== 1 || owners[0].role !== 'assistant' || owners[0].inherited) return review;
   try {
-    // Resolve only the workspace root. A symlink or junction below it must
-    // never turn a visible relative path into another file or a private path.
-    if (!path.isAbsolute(session.workspaceDir) || path.resolve(filePath) !== filePath) return review;
-    const root = fs.realpathSync.native(session.workspaceDir);
-    const commentPath = sourceFileName(session.workspaceDir, filePath) ?? sourceFileName(root, filePath);
-    if (!commentPath || path.resolve(root, commentPath) !== proof.result.realPath) return review;
-    const stat = fs.lstatSync(filePath, { bigint: true });
-    if (!stat.isFile() || stat.nlink !== 1n) return review;
-    const commentRevision = createHash('sha256')
-      .update(
-        JSON.stringify([
-          session.id,
-          messageId,
-          diffId,
-          snapshotId,
-          operation,
-          commentPath,
-          proof.result.realPath,
-          proof.result.identity,
-          proof.result.digest,
-          proof.preview.digest,
-          proof.backup?.digest,
-          String(stat.mtimeNs),
-          String(stat.ctimeNs)
-        ])
-      )
-      .digest('hex');
+    const commentPath = checkedPath(session.workspaceDir, change);
+    if (!commentPath) return review;
+    const commentRevision = commentVersion(session.id, change, commentPath, reviewStamp(filePath));
     return { ...review, commentPath, commentRevision };
   } catch {
     return review;
   }
+}
+
+export function reviewStamp(file: string): ReviewStamp {
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n) throw new Error('批注文件不再是普通文件。');
+  return { mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) };
+}
+
+function checkedPath(workspace: string, change: FileDiffRecord) {
+  if (!path.isAbsolute(workspace) || path.resolve(change.filePath) !== change.filePath) return;
+  const root = fs.realpathSync.native(workspace);
+  const relative = sourceFileName(workspace, change.filePath) ?? sourceFileName(root, change.filePath);
+  if (relative && path.resolve(root, relative) === change.review?.result.realPath) return relative;
+}
+
+function commentVersion(sessionId: string, change: FileDiffRecord, name: string, stamp: ReviewStamp) {
+  const { messageId, id, snapshotId, operation, review: proof } = change;
+  if (!proof) throw new Error('原始批注版本不完整。');
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        sessionId,
+        messageId,
+        id,
+        snapshotId,
+        operation,
+        name,
+        proof.result.realPath,
+        proof.result.identity,
+        proof.result.digest,
+        proof.preview.digest,
+        proof.backup?.digest,
+        stamp.mtimeNs,
+        stamp.ctimeNs
+      ])
+    )
+    .digest('hex');
+}
+
+function validStamp(stamp: ReviewStamp) {
+  return (
+    stamp &&
+    typeof stamp.mtimeNs === 'string' &&
+    typeof stamp.ctimeNs === 'string' &&
+    /^-?\d{1,24}$/.test(stamp.mtimeNs) &&
+    /^-?\d{1,24}$/.test(stamp.ctimeNs)
+  );
+}
+
+/** Resolve the original sealed preview and every subsequent write in this task.
+ * This internal reader never grants a fresh IPC comment or revert capability. */
+export function restoreReviewFile(
+  dir: string,
+  session: AgentSession,
+  userMessageId: string,
+  receipt: ReviewFileReceipt
+) {
+  const fail = (): never => {
+    throw new Error('批注文件已变化或上次写入无法核验。已保留当前文件，请重新审阅。');
+  };
+  if (
+    !isSessionId(session.id) ||
+    !isSessionId(userMessageId) ||
+    !receipt ||
+    !isSessionId(receipt.diffId) ||
+    typeof receipt.revision !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(receipt.revision) ||
+    !Array.isArray(receipt.writes) ||
+    !receipt.writes.length ||
+    receipt.writes.length > 100 ||
+    ![...receipt.writes].every(isSessionId) ||
+    !validStamp(receipt.sourceStamp) ||
+    !validStamp(receipt.resultStamp)
+  )
+    return fail();
+  const ids = [receipt.diffId, ...receipt.writes];
+  if (new Set(ids).size !== ids.length) return fail();
+  const messageIndex = (id?: string) => {
+    if (!isSessionId(id)) return fail();
+    const index = session.messages.findIndex((m) => m.id === id);
+    if (
+      index < 0 ||
+      session.messages[index].inherited ||
+      session.messages.some((m, i) => i !== index && m.id === id)
+    )
+      return fail();
+    return index;
+  };
+  const userIndex = messageIndex(userMessageId);
+  if (session.messages[userIndex].role !== 'user') return fail();
+  const history = ids.map((id) => {
+    const rows = session.fileDiffs.filter((item) => item.id === id);
+    const item = rows[0];
+    if (
+      rows.length !== 1 ||
+      item.reverted ||
+      item.selectionVersion ||
+      item.revertedBlocks?.length ||
+      (item.operation !== 'write' && item.operation !== 'edit') ||
+      item.previousPath ||
+      !item.review?.result.exists ||
+      item.existedBefore !== Boolean(item.review.backup?.exists)
+    )
+      return fail();
+    return { item, proof: item.review, owner: messageIndex(item.messageId) };
+  });
+  const [{ item: source, proof, owner }, ...edits] = history;
+  const file = source.filePath;
+  const name = checkedPath(session.workspaceDir, source);
+  if (
+    owner >= userIndex ||
+    session.messages[owner].role !== 'assistant' ||
+    !name ||
+    commentVersion(session.id, source, name, receipt.sourceStamp) !== receipt.revision
+  )
+    return fail();
+  const { review } = readReview(dir, source);
+  const historical = { ...review, commentPath: name, commentRevision: receipt.revision, canRevert: true };
+  const selected = parseSourceQuotes(session.messages[userIndex].sourceQuotes, session.id);
+  if (
+    !selected?.some(
+      (quote) =>
+        'kind' in quote &&
+        quote.kind === 'review' &&
+        quote.messageId === source.messageId &&
+        quote.diffId === source.id &&
+        reviewedLine(quote, historical)
+    )
+  )
+    return fail();
+  if (
+    review.truncated ||
+    review.notice ||
+    (proof.backup && !matchesFileVersion(files(dir, source.snapshotId).backup, proof.backup))
+  )
+    return fail();
+  const changed = session.fileDiffs.filter((item) => item.filePath === file || item.previousPath === file);
+  if (![...ids].reverse().every((id, i) => changed[i]?.id === id)) return fail();
+  let original: Buffer | undefined;
+  let version = proof.result;
+  let order = userIndex;
+  for (const { item, proof: step, owner: author } of edits) {
+    const message = session.messages[author];
+    const backup = step.backup;
+    if (
+      author <= userIndex ||
+      author < order ||
+      message.role !== 'assistant' ||
+      (author === userIndex + 1
+        ? message.executionId !== session.messages[userIndex].executionId ||
+          (message.taskOriginId !== undefined && message.taskOriginId !== userMessageId)
+        : message.taskOriginId !== userMessageId) ||
+      item.filePath !== file ||
+      step.result.realPath !== version.realPath ||
+      step.result.identity !== version.identity ||
+      !backup?.exists ||
+      backup.digest !== version.digest ||
+      backup.size !== version.size
+    )
+      return fail();
+    const before = files(dir, item.snapshotId).backup;
+    if (!matchesFileVersion(before, backup)) return fail();
+    original ??= previewBytes(before, backup);
+    readReview(dir, item);
+    order = author;
+    version = step.result;
+  }
+  const current = previewBytes(file, version);
+  const stamp = reviewStamp(file);
+  if (
+    !original ||
+    !current ||
+    receipt.resultStamp.ctimeNs !== stamp.ctimeNs ||
+    receipt.resultStamp.mtimeNs !== stamp.mtimeNs
+  )
+    return fail();
+  return {
+    review: historical,
+    original,
+    current,
+    version
+  };
 }
 
 export function applyChangeSelection(dir: string, change: FileDiffRecord, input: ChangeSelection) {

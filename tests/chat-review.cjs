@@ -28,7 +28,9 @@ module.exports = async function checkChatReview(win, scratch, copied) {
         type,
         key: name,
         code: name,
-        windowsVirtualKeyCode: { Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40 }[name],
+        windowsVirtualKeyCode: { PageDown: 34, Tab: 9, Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40 }[
+          name
+        ],
         modifiers,
         text: type === 'keyDown' && name === 'Enter' && !modifiers ? '\r' : ''
       });
@@ -39,10 +41,10 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     await until('!!' + get(selector));
     await js(get(selector) + '.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"})');
     await until(`(() => {
-      const button=${get(selector)};
-      const rect=button.getBoundingClientRect();
+      const control=${get(selector)};
+      const rect=control.getBoundingClientRect();
       return rect.width >= 24 && rect.height >= 24 && rect.left >= 0 && rect.right <= innerWidth &&
-        document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2)?.closest("button")===button;
+        document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2)?.closest("button, summary")===control;
     })()`);
   };
   const activate = async (selector) => {
@@ -115,6 +117,9 @@ module.exports = async function checkChatReview(win, scratch, copied) {
   const success = { ok: true, persistent: true };
   const requests = [];
   const receipt = Promise.withResolvers();
+  const tasks = [];
+  const resumes = [];
+  const resumeReceipt = Promise.withResolvers();
   const handlers = {
     'pilot:license-status': () => ({ activated: true }),
     'pilot:get-init-state': () => ({
@@ -130,7 +135,11 @@ module.exports = async function checkChatReview(win, scratch, copied) {
         workbenchTheme: 'light'
       }
     }),
-    'pilot:background-tasks': () => [],
+    'pilot:background-tasks': () => tasks,
+    'pilot:resume-task': (_, input) => {
+      resumes.push(input);
+      return resumeReceipt.promise;
+    },
     'pilot:claude-commands-list': () => [],
     'pilot:mention-files': () => [],
     'pilot:skills-discover': () => [],
@@ -365,8 +374,153 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     console.log(
       'PASS Line comments from chat and inspector survive editing, copy, reload, stale previews and one acknowledged follow-up'
     );
+
+    // The first request was read-only. A subsequent edit stopped after verifying the second comment.
+    const notes = [
+      {
+        ...saved[0],
+        id: 'amount',
+        path: 'src/features/' + 'calculateRoundedPriceForNegativeTotals'.repeat(3) + '.ts',
+        comment: edited + ' 请检查 ' + 'calculatePrice'.repeat(10)
+      },
+      { ...saved[1], id: 'boundary' }
+    ];
+    const instruction = '请按这两条批注修改代码并验证。';
+    session.messages.push(
+      {
+        id: 'discussion',
+        role: 'assistant',
+        executionId: 'job',
+        content: '建议修改。',
+        runStatus: 'answered'
+      },
+      { id: 'fix', role: 'user', executionId: 'edit', content: instruction, sourceQuotes: notes },
+      {
+        id: 'partial',
+        role: 'assistant',
+        executionId: 'edit',
+        content: '还有一处待核对。',
+        runStatus: 'partially_completed'
+      }
+    );
+    session.checkpoint = {
+      userMessageId: 'fix',
+      assistantMessageId: 'partial',
+      checks: [],
+      actionAttempted: true,
+      recentActions: [],
+      reviewProgress: {
+        binding: 'f'.repeat(64),
+        files: [
+          {
+            diffId: notes[1].diffId,
+            revision: notes[1].revision,
+            sourceStamp: { mtimeNs: '1', ctimeNs: '1' },
+            writes: ['edit-spec'],
+            resultStamp: { mtimeNs: '2', ctimeNs: '2' }
+          }
+        ],
+        verified: [notes[1].id]
+      }
+    };
+    tasks.push({
+      id: 'edit',
+      sessionId: session.id,
+      source: 'chat',
+      label: instruction,
+      status: 'waiting',
+      checkpointMessageId: 'partial',
+      createdAt: 1,
+      updatedAt: 2
+    });
+    const nextPrompt = '下一轮只检查格式。';
+    await js(get(field) + '.focus();' + get(field) + '.select()');
+    await type(nextPrompt);
+    await until(() => archive.drafts.comments?.prompt === nextPrompt);
+    await show(390);
+    await until('innerWidth === 390 && ' + get(field) + '.value === ' + JSON.stringify(nextPrompt));
+    const savedDraft = archive.drafts.comments;
+    const recovery = '.chat-scroll [data-message-id="partial"] .turn-recovery';
+    const progress = recovery + ' details.review-progress';
+    const summary = progress + ' > summary';
+    const resume = recovery + ' > button.btn-ghost';
+    await reachable(summary);
+    assert.equal(await js(get(summary) + '.textContent.trim()'), '上次核验 1/2 条批注');
+    await click(summary);
+    await until(get(progress) + '.open');
+    const rows = await js(
+      'Array.from(' + get(progress) + '.querySelectorAll("li"), item => item.textContent)'
+    );
+    assert.equal(rows.length, 2);
+    for (const [index, note] of notes.entries()) {
+      const row = rows.find((text) => text.includes(note.path));
+      assert.ok(row?.includes(note.comment), 'Show the original comment for ' + note.path);
+      assert.deepEqual(
+        row.match(/已核验|待处理/g),
+        [index === 1 ? '已核验' : '待处理'],
+        'Match status by comment ID for ' + note.path
+      );
+    }
+    assert.ok(
+      await js(`(() => {
+        const list = ${get(progress)};
+        const bounds = list.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= innerWidth && list.scrollWidth <= list.clientWidth;
+      })()`),
+      'Expanded review comments fit in a 390px window'
+    );
+    const previousCopies = copied.length;
+    const content = progress + ' li:first-child div';
+    assert.equal(await js('getComputedStyle(' + get(content) + ').userSelect'), 'text');
+    await js(`(() => {
+      const range = document.createRange();
+      range.selectNodeContents(${get(content)});
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    })()`);
+    assert.equal(await js('window.getSelection().toString()'), notes[0].comment);
+    await click('.chat-copy-selection');
+    await until(() => copied.length > previousCopies);
+    assert.deepEqual(copied.slice(previousCopies), [notes[0].comment]);
+    await js('window.getSelection().removeAllRanges()');
+    await activate(summary);
+    await until('!' + get(progress) + '.open');
+    await key('Enter');
+    await until(get(progress) + '.open');
+    await focused(summary);
+    assert.equal(await js('getComputedStyle(document.activeElement).outlineStyle'), 'solid');
+    await key('Tab');
+    // Chromium adds scrollable lists to the tab order only when they overflow.
+    const list = get(progress + ' ul');
+    if (await js(list + '.scrollHeight > ' + list + '.clientHeight')) {
+      await focused(progress + ' ul');
+      assert.equal(await js('getComputedStyle(document.activeElement).outlineStyle'), 'solid');
+      await js(list + '.scrollTop = 0');
+      await key('PageDown');
+      await until(list + '.scrollTop > 0');
+      await key('Tab');
+    }
+    await focused(resume);
+    await reachable(resume);
+    assert.equal(await js(get(resume) + '.textContent.trim()'), '核对并继续批注');
+    assert.equal(resumes.length, 0);
+    await key('Enter');
+    await until(() => resumes.length > 0);
+    await until(get(resume) + '.disabled');
+    await js(get(resume) + '.click()');
+    resumeReceipt.resolve({ ok: true });
+    await until('!' + get(resume) + '.disabled');
+    assert.deepEqual(resumes, [{ sessionId: session.id, assistantMessageId: 'partial' }]);
+    assert.equal(requests.length, 1);
+    assert.equal(await js(get(field) + '.value'), nextPrompt);
+    assert.deepEqual(archive.drafts.comments, savedDraft);
+    console.log(
+      'PASS Review progress survives narrow reload, copy and keyboard scrolling. Resume sends once and preserves the draft'
+    );
   } finally {
     receipt.resolve();
+    resumeReceipt.resolve();
     wc.debugger.detach();
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel);
   }

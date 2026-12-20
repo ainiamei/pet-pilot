@@ -445,6 +445,7 @@ export interface PendingPatch {
 }
 
 export interface TaskCheckpoint {
+  reviewProgress?: import('./fileReview').ReviewProgress;
   steeringNotes?: ChatMessage['steeringNotes'];
   project?: { cwd: string; receipts: ProjectReceipt[] };
   removedFiles?: string[];

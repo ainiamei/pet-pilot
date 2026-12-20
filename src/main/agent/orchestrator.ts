@@ -995,8 +995,9 @@ export class AgentOrchestrator {
     let quoteContext = '';
     let lookupFileText: string | undefined;
     let literalEvidence = false;
-    if (quoted) {
+    if (quoted || resume?.reviewProgress !== undefined) {
       try {
+        reviewComments.bind(session, original, resume);
         if (restricted || params.imChoice || params.sourceContext) throw new Error('请在原工作台会话中使用引用。');
         if (quotes) assertQuoteMode(mode, original.content);
         const references = mentionPin || resolveTyped
@@ -1059,6 +1060,7 @@ export class AgentOrchestrator {
       assistantMsg.assistedExecution = true;
     }
     const checkpoint: TaskCheckpoint = {
+      reviewProgress: reviewComments.progress,
       pageLookupOrigin: resume?.pageLookupOrigin,
       pageExport: resume?.pageExport,
       steeringNotes: resume?.steeringNotes,
@@ -2079,8 +2081,10 @@ export class AgentOrchestrator {
       let unresolvedExternalAction = false;
       let pendingRetry: PatchRetry | undefined;
       let patchIssue: string | undefined;
+      const protectedPatchFiles = () =>
+        (checkpoint.completedPatchFiles ?? []).filter((file) => !reviewComments.hasPendingLocation(file));
       const checkedFiles = resume ? [...new Set([
-        ...(resume.completedPatchFiles ?? []),
+        ...protectedPatchFiles(),
         ...(resume.project?.receipts.flatMap((receipt) => receipt.inputs?.paths ?? []) ?? []),
         ...(resume.project?.receipts.flatMap((receipt) => receipt.edited?.map((item) => item.path) ?? []) ?? [])
       ])] : [];
@@ -2942,7 +2946,7 @@ ${session.rollingSummary}` });
             partially_completed: `部分完成，已通过 ${passed}/${results.length} 项结果验收`
           }[status];
           if (status === 'completed' || status === 'answered') delete session.checkpoint;
-          else if (session.checkpoint || hasRequirements || projectChecks.length) saveCheckpoint(statusText, undefined, undefined, true);
+          else if (session.checkpoint || hasRequirements || projectChecks.length || reviewComments.editing) saveCheckpoint(statusText, undefined, undefined, true);
           if (verify) {
             if (assistantMsg.requirements?.some((item) => !item.passed && item.contentPath)) {
               assistantMsg.content = assistantMsg.content.slice(0, draftStart);
@@ -3398,13 +3402,15 @@ ${session.rollingSummary}` });
             const repair = resume && !restricted && !handoffOrigin && !retry &&
               (tc.name === 'edit_file' || tc.name === 'apply_patch')
               ? prepareProjectRepair(session, project.confirmedFailures(session), tc.name, parsedArgs) : undefined;
-            const verifyRepair = async () => {
-              if (!repair) return;
-              for (const file of repair.files) await observation.verify('edit_file', { path: file }, operationCwd);
-              repair.verify();
+            const reviewTargets = resume && reviewComments.editing && !retry && tc.name === 'apply_patch'
+              ? reviewComments.patchTargets(parsedArgs.patch, operationCwd) : undefined;
+            const observedTargets = repair?.files ?? reviewTargets;
+            const verifyFiles = async () => {
+              for (const file of observedTargets ?? []) await observation.verify('edit_file', { path: file }, operationCwd);
+              repair?.verify();
             };
-            const needsObservation = mutating && tc.name !== 'workflow_ops' && !expectedVersion && !retry && !repair;
-            if (repair) await verifyRepair();
+            const needsObservation = mutating && tc.name !== 'workflow_ops' && !expectedVersion && !retry && !observedTargets;
+            if (observedTargets) await verifyFiles();
             retry?.verify(session, parsedArgs);
             if (needsObservation) await observation.verify(tc.name, parsedArgs, operationCwd);
             if (retriedFields && mutating && !browserField) throw new Error('字段复核只允许修正表单值。');
@@ -3427,7 +3433,7 @@ ${session.rollingSummary}` });
               }
               throw new Error(denied);
             }
-            if (repair) await verifyRepair();
+            if (observedTargets) await verifyFiles();
             retry?.verify(session, parsedArgs);
             const observedBatchSubjects = needsObservation
               ? await observation.verify(tc.name, parsedArgs, operationCwd) : undefined;
@@ -3462,7 +3468,7 @@ ${session.rollingSummary}` });
             if (verifyRevision) verifyRevision(outputFile ?? '');
             protectOriginalFiles(requirements, [outputFile, editedFile], [
               ...protectedTextFiles(verifyRevision ? outputFile : undefined),
-              ...(resume && !repair ? [...checkedFiles, ...(checkpoint.completedPatchFiles ?? [])] : [])
+              ...(resume && !repair ? [...checkedFiles, ...protectedPatchFiles()] : [])
             ]);
             let actionOutput: NonNullable<TaskCheckpoint['fileOutputs']>[number] | undefined;
             if (outputFile) {
@@ -3486,9 +3492,10 @@ ${session.rollingSummary}` });
                 checkpoint.removedFiles = checkpoint.removedFiles?.filter((file) => file !== output.path);
               }
             }
-            // A review can end without a single approved edit. Only journal a new
-            // reviewed patch once the selected edits have passed preflight.
-            const reviewingPatch = !retry && reviewPatch && tc.name === 'apply_patch' && !parsedArgs.dryRun;
+            // No mutation can happen until the approved edits pass preflight. Recording
+            // a denied attempt earlier would block resumption as an uncertain write.
+            const recordAtPreflight = !retry && ((reviewPatch && tc.name === 'apply_patch' && !parsedArgs.dryRun) ||
+              (reviewComments.editing && (tc.name === 'edit_file' || tc.name === 'apply_patch')));
             const recordAttempt = (entry: TaskCheckpoint['recentActions'][number]) => {
               actionAttempted = true;
               checkpoint.actionAttempted = true;
@@ -3503,7 +3510,7 @@ ${session.rollingSummary}` });
               recorded = retry.action;
               recorded.status = 'pending';
               saveCheckpoint(undefined, undefined, undefined, true);
-            } else if (mutating && !reviewingPatch) {
+            } else if (mutating && !recordAtPreflight) {
               recorded = { tool: tc.name, action: typeof parsedArgs.action === 'string' ? parsedArgs.action : undefined,
                 status: 'pending', proof: actionOutput };
               recordAttempt(recorded);
@@ -3659,7 +3666,7 @@ ${session.rollingSummary}` });
                   const proofs = recordPlannedEdits(checkpoint, requirements, edits, (file) => {
                     if (restricted || tc.name === 'apply_patch') assertTaskPath(session!.workspaceDir, file);
                   });
-                  if (reviewingPatch && !recorded) {
+                  if (recordAtPreflight && !recorded) {
                     recorded = { tool: tc.name, status: 'pending' };
                     recordAttempt(recorded);
                   }

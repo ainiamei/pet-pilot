@@ -13,6 +13,7 @@ buildSync({
   stdin: {
     contents: [
       "export { sourceQuoteContext } from './src/main/agent/sourceReferences';",
+      "export { changes, reviewProgress, currentLine, protectReviewedEdits } from './src/main/agent/reviewRecovery';",
       "export { ReviewComments } from './src/main/agent/reviewComments';",
       "export { parseSourceQuotes, sourceQuoteLabel } from './src/shared/sourceQuote';",
       "export { parseDraftArchive, sameDraftQuote } from './src/shared/workbenchDrafts';",
@@ -182,4 +183,61 @@ test('review tool scope comes only from the new request and supports discussion,
     assert.equal(comments.allows(name), false);
   }
   assert.throws(() => comments.prepare([{ path: path.join(scratch, note.path), content: null }]));
+});
+
+test('recovery binds the original request and working directory, not a saved presentation count', () => {
+  const { reviewProgress } = require(bundle);
+  const original = {
+    id: 'task',
+    role: 'user',
+    executionMode: 'safe_code',
+    content: '根据批注修改',
+    sourceQuotes: [note]
+  };
+  const draft = reviewProgress(session, original);
+  assert.deepEqual(draft.verified, []);
+  const checkpoint = { userMessageId: original.id, reviewProgress: { ...draft, verified: [note.id] } };
+  assert.deepEqual(reviewProgress(session, original, checkpoint), draft);
+  for (const patch of [
+    { sourceQuotes: [] },
+    { id: 'copy' },
+    { content: '按新的要求处理' },
+    { executionMode: 'auto' },
+    { attachments: ['b.ts'] },
+    { sourceQuotes: [{ ...note, comment: '改成其他内容' }] },
+    { sourceQuotes: [{ ...note, path: 'b.ts' }] }
+  ])
+    assert.throws(() => reviewProgress(session, { ...original, ...patch }, checkpoint));
+  assert.throws(() => reviewProgress({ ...session, currentCwd: 'another' }, original, checkpoint));
+  for (const files of [null, [{}], [{ diffId: note.diffId, revision: 'b'.repeat(64) }], [note, note]]) {
+    assert.throws(() =>
+      reviewProgress(session, original, { ...checkpoint, reviewProgress: { ...draft, files } })
+    );
+  }
+});
+
+test('resuming after insertions, replacements and deletions preserves exact verified bytes including CRLF', () => {
+  const { changes, protectReviewedEdits, currentLine } = require(bundle);
+  for (const eol of ['\n', '\r\n']) {
+    const data = (rows) => Buffer.from(rows.join(eol));
+    const before = data(['start', 'old', 'gap', 'todo', 'end']);
+    const fixed = ['first', 'second', 'third'];
+    const after = data(['start', ...fixed, 'gap', 'todo', 'end']);
+    const restored = changes(before, after);
+    assert.equal(currentLine({ start: 3, end: 4 }, restored), 6);
+    const reviewed = [{ start: 1, end: 2 }];
+    const validate = (target) => protectReviewedEdits(before, after, data(target), restored, reviewed);
+    validate(['other', ...fixed, 'gap', 'done', 'end']);
+    validate(['start', ...fixed, 'gap', 'done', 'end']);
+    for (const revised of [['old'], ['first', 'changed', 'third'], ['first', 'new', 'second', 'third'], []]) {
+      assert.throws(() => validate(['start', ...revised, 'gap', 'done', 'end']), /已核验/);
+    }
+    const deleted = data(['start', 'gap', 'todo', 'end']);
+    const removed = changes(before, deleted);
+    assert.equal(currentLine({ start: 3, end: 4 }, removed), 3);
+    const remaining = data(['start', 'gap', 'done', 'end']);
+    protectReviewedEdits(before, deleted, remaining, removed, reviewed);
+    assert.throws(() => protectReviewedEdits(before, deleted, before, removed, reviewed));
+    assert.throws(() => protectReviewedEdits(before, deleted, Buffer.from([0, 1, 2]), removed, reviewed));
+  }
 });
