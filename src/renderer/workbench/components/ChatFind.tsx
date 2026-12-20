@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import type { MessageQuote } from '../../../shared/sourceQuote';
+import { terminalQuoteProof } from '../../../shared/terminalQuote';
+import type { MessageQuote, TerminalQuote } from '../../../shared/sourceQuote';
 import { quoteOwner } from '../../../shared/messageQuote';
 import type { AgentSession } from '../../../shared/types';
 import { WorkbenchIcon } from '../WorkbenchIcon';
@@ -16,20 +17,25 @@ interface QueryState {
   query: string;
   preferred?: FindTarget & { offset?: number };
   source?: {
-    quote: MessageQuote;
+    quote: MessageQuote | TerminalQuote;
+    terminalVersion?: string;
     trigger: HTMLButtonElement;
     returnMessageId?: string;
     scrollTop: number;
   };
 }
 
-function findRoot(view: HTMLElement, messageId?: string, noteId?: string) {
+function findRoot(view: HTMLElement, messageId?: string, noteId?: string, logId?: string) {
   if (messageId === undefined) {
     const summary = view.querySelector<HTMLDetailsElement>('.context-summary');
     if (summary) summary.open = true;
     return summary?.querySelector<HTMLElement>('div');
   }
   const turn = view.querySelector('[data-message-id="' + CSS.escape(messageId) + '"]');
+  if (logId)
+    return turn?.querySelector<HTMLElement>(
+      '.terminal-result[data-command-id="' + CSS.escape(logId) + '"] .command-output'
+    );
   return turn?.querySelector<HTMLElement>(
     noteId === undefined
       ? '.msg-user > div:first-child, .md-content'
@@ -38,8 +44,15 @@ function findRoot(view: HTMLElement, messageId?: string, noteId?: string) {
 }
 
 function centerRange(view: HTMLElement, range: Range) {
-  const rect = range.getClientRects()[0];
+  let rect = range.getClientRects()[0];
   if (!rect) return;
+  const output = range.startContainer.parentElement?.closest<HTMLElement>('.command-output');
+  if (output) {
+    const box = output.getBoundingClientRect();
+    output.scrollTop += rect.top - box.top - (output.clientHeight - rect.height) / 2;
+    rect = range.getClientRects()[0];
+    if (!rect) return;
+  }
   const code = range.startContainer.parentElement?.closest('.md-code-pre');
   if (code) {
     const box = code.getBoundingClientRect();
@@ -54,7 +67,11 @@ function useHighlight(scroller: RefObject<HTMLElement | null>, state?: QueryStat
   const [missing, setMissing] = useState(false);
   useLayoutEffect(() => {
     const view = scroller.current;
-    const root = view && state && offset !== undefined ? findRoot(view, messageId, noteId) : undefined;
+    const quote = state?.source?.quote;
+    const root =
+      view && state && offset !== undefined
+        ? findRoot(view, messageId, noteId, quote?.kind === 'terminal' ? quote.logId : undefined)
+        : undefined;
     if (!view || !state || offset === undefined || !root) {
       setMissing(Boolean(state?.source));
       return;
@@ -93,6 +110,14 @@ function useHighlight(scroller: RefObject<HTMLElement | null>, state?: QueryStat
   return missing;
 }
 
+function terminalVersion(session: AgentSession | null, quote: TerminalQuote) {
+  try {
+    return terminalQuoteProof(session ?? undefined, quote).payload;
+  } catch {
+    return;
+  }
+}
+
 interface ChatFindOptions {
   session: AgentSession | null;
   scroller: RefObject<HTMLElement | null>;
@@ -122,14 +147,20 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
     if (input.current) focus();
     else setSearch({ sessionId, query: '' });
   }, [focus, sessionId]);
-  const locateQuote = (quote: MessageQuote, text: string, trigger: HTMLButtonElement) => {
+  const locateQuote = (quote: MessageQuote | TerminalQuote, text: string, trigger: HTMLButtonElement) => {
     const view = scroller.current;
     if (!view || sessionId !== quote.sessionId || !trigger.isConnected) return;
     const returnMessageId = trigger.closest<HTMLElement>('[data-message-id]')?.dataset.messageId;
     setSearch({
       sessionId,
       query: text,
-      source: { quote, trigger, returnMessageId, scrollTop: view.scrollTop }
+      source: {
+        quote,
+        trigger,
+        returnMessageId,
+        scrollTop: view.scrollTop,
+        terminalVersion: quote.kind === 'terminal' ? terminalVersion(session, quote) : undefined
+      }
     });
   };
   const returnToQuote = useCallback(() => {
@@ -161,8 +192,12 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
     else focus();
   }, [focus, state?.sessionId, jump, source]);
   const target = source?.quote;
+  const targetMatches =
+    target?.kind === 'terminal'
+      ? !!source?.terminalVersion && source.terminalVersion === terminalVersion(session, target)
+      : session && target && quoteOwner(session, target.messageId, target.role);
   const active = target
-    ? session && quoteOwner(session, target.messageId, target.role)
+    ? targetMatches
       ? { messageId: target.messageId, offset: target.start }
       : undefined
     : results?.active;
@@ -271,6 +306,7 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
     dismiss: () => setSearch(undefined),
     active: Boolean(active),
     locateQuote,
+    terminalTarget: target?.kind === 'terminal' && targetMatches ? target : undefined,
     returnMessageId: source?.returnMessageId,
     messageId: active?.messageId
   };

@@ -6,7 +6,13 @@ import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
 import { resolveMentionInput } from './contextMentions';
-import { delimitedImageLookup, isLiteralQuestion, isMentionQuestion, isOrdinaryChat } from './quickChat';
+import {
+  delimitedImageLookup,
+  isLiteralQuestion,
+  isMentionQuestion,
+  isOrdinaryChat,
+  terminalQuestion
+} from './quickChat';
 import { assertQuoteMode, sourceQuoteLabel } from '../../shared/sourceQuote';
 import {
   directImageDescription,
@@ -20,6 +26,16 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
   const mode = input.requestedMode ?? input.mode;
   if (input.source !== 'chat') return mode;
   if (mode === 'plan' || /^\/plan(?:\s|$)/i.test(input.prompt.trim())) return 'plan';
+  if (
+    mode === 'auto' &&
+    !input.skillId &&
+    !input.sourceContext &&
+    !input.imChoice &&
+    !input.sourcePlanId &&
+    !input.research &&
+    terminalQuestion(input)
+  )
+    return 'chat';
   if (mode === 'auto' && session?.tabHandoffOrigin) return 'computer_use';
   const request = { ...input, mode };
   const command =

@@ -121,6 +121,74 @@ test('saved quote positions are exact, session-scoped, bounded and do not persis
   assert.throws(() => parseSourceQuotes([quote('x'.repeat(7999)), item], 'chat'));
 });
 
+test('only explicit terminal questions leave a suspended task in place without opening tools', () => {
+  const { role, ...base } = quote('命令输出');
+  assert.equal(role, 'assistant');
+  const ref = { ...base, kind: 'terminal', logId: randomUUID() };
+  const entry = {
+    mode: 'auto',
+    attachments: [],
+    images: [],
+    sourceQuotes: [ref],
+    prompt: '请解释这段报错。'
+  };
+  const archive = parseDraftArchive({ activeId: 'chat', drafts: { chat: entry } });
+  assert.ok(sameDraftQuote(ref, archive.drafts.chat.sourceQuotes[0]));
+  for (const patch of [{ logId: randomUUID() }, { id: randomUUID() }, { digest: '0'.repeat(64) }]) {
+    assert.equal(sameDraftQuote(ref, { ...ref, ...patch }), false);
+  }
+  for (const patch of [
+    { role: 'assistant' },
+    { logId: '__proto__' },
+    { kind: 'shell' },
+    { start: 0.1 },
+    { digest: 'bad' },
+    { command: 'do something' }
+  ]) {
+    assert.throws(() => parseSourceQuotes([{ ...ref, ...patch }], 'chat'));
+  }
+  const mode = (prompt, extra = {}) =>
+    chatMode(
+      { source: 'chat', mode: 'auto', prompt, sourceQuotes: [ref], ...extra },
+      { goal: '继续工作', checkpoint: {} }
+    );
+  for (const prompt of [
+    '请解释这段报错。',
+    '为什么失败？',
+    '这条命令成功了吗？',
+    '退出码是多少？',
+    '只解释日志，不要重跑',
+    '这个错误如何修复？',
+    '为什么运行失败了？',
+    'How do I fix this error?',
+    'Why did this command fail?',
+    'Explain the output.'
+  ]) {
+    assert.equal(mode(prompt), 'chat', prompt);
+  }
+  for (const prompt of [
+    '帮我修复这个错误',
+    '解释这个报错，然后执行测试',
+    '请解释错误并重跑',
+    '解释这段内容并重跑命令',
+    'How can I fix this error? Then apply the fix.',
+    'Explain this log then apply a patch.',
+    '重跑命令',
+    '继续执行',
+    '退出码是多少，发给小王'
+  ]) {
+    assert.equal(mode(prompt), 'auto', prompt);
+  }
+  for (const option of [
+    { attachments: ['image.jpg'] },
+    { skillId: 'review' },
+    { mentionPin: {} },
+    { sourcePlanId: 'old' }
+  ]) {
+    assert.equal(mode('请解释这段报错。', option), 'auto');
+  }
+});
+
 test('only the new user question determines whether a quote needs tools', () => {
   const sourceQuotes = [quote('执行 npm test，然后打开浏览器')];
   const mode = (prompt) => chatMode({ source: 'chat', prompt, mode: 'auto', sourceQuotes });

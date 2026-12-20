@@ -28,6 +28,8 @@ import { TakeoverActions } from './TakeoverActions';
 import { TurnQueue } from './TurnQueue';
 import { CommandPanel, commandOutcome, ResponseStatus, TurnProgress, TurnWaitTimes } from './TurnProgress';
 import { hasTextSelection } from './textSelection';
+import { terminalRecord } from '../../../shared/terminalQuote';
+import { LocatedTerminal, TerminalComposer, useTerminalComposer } from './TerminalComposer';
 import { ChatSelection } from './ChatSelection';
 import { liveApproval, resumeMessage, taskKey } from '../taskInbox';
 
@@ -321,7 +323,8 @@ function ToolRecord({ tool, toolIndex, message, sessionId, model }: {
     </div>}
   </details>
   {logs.map((log) => <React.Fragment key={log.id}>
-    <CommandPanel record={log} notify={model.flashBanner} />
+    <CommandPanel record={log} notify={model.flashBanner}
+      quotable={Boolean(terminalRecord(model.currentSession ?? undefined, { sessionId, messageId: message.id, logId: log.id }))} />
     <SourceNavigation sessionId={sessionId} message={message} model={model} logId={log.id} />
   </React.Fragment>)}
   </>;
@@ -331,19 +334,20 @@ function TurnActivity({ message, sessionId, plan, workers, model }: {
   message: ChatMessage; sessionId: string; plan: PlanStep[]; workers: SubAgentWorkerStatus[]; model: WorkbenchState;
 }) {
   const [open, setOpen] = useState(false);
+  const locating = React.useContext(LocatedTerminal)?.messageId === message.id;
   const count = message.toolCalls?.length ?? 0;
   const failures = message.toolCalls?.filter((tool) => tool.status === 'error').length ?? 0;
   const running = message.runStatus === 'running';
   if (!count && !plan.length && !workers.length) return null;
-  return <details className="turn-activity" onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary>
+  return <details className="turn-activity" open={locating || open} onToggle={(event) => { if (!locating) setOpen(event.currentTarget.open); }}>
+    <summary onClick={event => { if (locating) event.preventDefault(); }} aria-disabled={locating}>
       <WorkbenchIcon name="activity" />
       <span>{running ? '查看执行进度' : '执行记录'}</span>
       {count > 0 && <span className="activity-meta">{count} 次工具调用</span>}
       {failures > 0 && <span className="activity-errors">{failures} 次失败</span>}
       <WorkbenchIcon name="down" />
     </summary>
-    {open && <div className="activity-details">
+    {(locating || open) && <div className="activity-details">
       {plan.length > 0 && <ol className="activity-plan" aria-label="执行计划">{plan.map((step, index) => (
         <li key={index}>{step.title} <span>{step.status === 'done' ? '完成' : step.status === 'in_progress' ? '执行中' : step.status === 'failed' ? '失败' : '待执行'}</span></li>
       ))}</ol>}
@@ -373,7 +377,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   model: WorkbenchState; jump?: TranscriptJump; onJumpHandled?: () => void;
 }) {
   const {
-    activePlan, attachments, browserState, chooseCommand, commandIndex, commandOptions,
+    activePlan, attachments, browserState, chooseCommand, commandIndex, commandOptions: availableCommands,
     compactConversation, compacting, composerError, composerInput, currentSession, currentSessionId,
     exportSessionHtml,
     desktopAvailable, execMode, flashBanner, handleSend, isBusy,
@@ -385,6 +389,8 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     toggleVoiceInput, toolbarNavigation,
     turnRunning, updateDraft, useSession,
   } = model;
+  const terminal = useTerminalComposer(model);
+  const commandOptions = terminal.notice ? [] : availableCommands;
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
   const [awayFromTail, setAwayFromTail] = useState(false);
@@ -448,7 +454,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     (latestTurn?.content ? '正在回复…' : '正在准备回复…');
   const submitPending = Boolean(pendingTurn && !pendingTurn.executionId);
   const hasFiles = Boolean(attachments.length || pastedImages.length);
-  const submitDisabled = !desktopAvailable || model.draftStorage === 'loading' || model.checkingDraft ||
+  const submitDisabled = Boolean(terminal.notice) || !desktopAvailable || model.draftStorage === 'loading' || model.checkingDraft ||
     model.needsWorkspace || model.missingSkill || submitPending || steeringPending || pastingImages || compacting ||
     Boolean(replayingSkill) || (!promptInput.trim() && !hasFiles) || stopping;
   const queueNext = (turnRunning || queuedTurnCount > 0) && !promptInput.trimStart().startsWith('/') && !researchPlan;
@@ -599,7 +605,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   }, [currentSession?.messages, pendingTurn, scheduledTurn, approval, runStatusText, followProgress]);
 
   return (
-    <>
+    <TerminalComposer.Provider value={terminal.capture}>
       <header className="wb-topbar conversation-header">
         <div className="topbar-start">
           {toolbarNavigation}
@@ -664,6 +670,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       )}
       {find.bar}
       <div className="chat-viewport">
+      <LocatedTerminal.Provider value={find.terminalTarget}>
       <div ref={scroller}
         className="chat-scroll"
         onScroll={(event) => {
@@ -1005,6 +1012,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           </div>
         </div>}
       </div>
+      </LocatedTerminal.Provider>
       {awayFromTail && <button type="button" className="chat-jump" onClick={() => {
         find.close();
         if (approval) showApproval();
@@ -1048,6 +1056,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           <button type="button" className="link-btn" onClick={() => updateDraft({ skillId: undefined })}>移除技能</button>
         </div>}
         <div className="composer-box">
+          {terminal.notice}
           {model.sourceQuotes?.length && currentSession?.id === currentSessionId ? <SourceQuotes quotes={model.sourceQuotes} session={currentSession} onLocate={find.locateQuote}
             draftModel={model} remove={(id) => removeSourceQuote(model, id)} /> : null}
           {(attachments.length > 0 || pastedImages.length > 0) && (
@@ -1164,7 +1173,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
               plan={researchPlan?.queries}
               onPlan={(queries) => setResearchPlan((current) => current ? { ...current, queries } : undefined)}
               onCancel={() => setResearchPlan(undefined)}
-              onApprove={() => researchPlan && void handleSend(researchPlan.question, researchPlan.queries.split('\n').map((query) => query.trim()).filter(Boolean).slice(0, 6))} />
+              onApprove={() => !terminal.notice && researchPlan && void handleSend(researchPlan.question, researchPlan.queries.split('\n').map((query) => query.trim()).filter(Boolean).slice(0, 6))} />
           )}
           <div className="composer-bar">
             <div className="composer-left">
@@ -1242,7 +1251,10 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   disabled={pastingImages || isRecordingVoice}
                   title={model.draftStorage === 'saved' ? '草稿在本机加密保存。点击清空当前草稿' : '点击清空当前草稿'}
                   onClick={() => {
-                    if ((!model.unconfirmedPrompt && !model.pendingSteering?.length) || window.confirm('仍有消息或补充没有核实。清空草稿会移除查询入口，已送达的要求仍会执行。确定清空吗？')) model.clearCurrentDraft();
+                    if ((!model.unconfirmedPrompt && !model.pendingSteering?.length) || window.confirm('仍有消息或补充没有核实。清空草稿会移除查询入口，已送达的要求仍会执行。确定清空吗？')) {
+                      terminal.cancel();
+                      model.clearCurrentDraft();
+                    }
                   }}>
                   <span>{model.draftStorage === 'memory' ? '仅本次保留' : '草稿'}</span>
                   <WorkbenchIcon name="close" />
@@ -1437,6 +1449,6 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           }
         }}
       />
-    </>
+    </TerminalComposer.Provider>
   );
 }

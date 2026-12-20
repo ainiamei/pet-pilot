@@ -1,6 +1,7 @@
 import type { ReactElement } from 'react';
 
 const icons = {
+  quote: 'M10 5H3v8h4l-2 6h3l2-6V5Zm11 0h-7v8h4l-2 6h3l2-6V5Z',
   inbox: 'M3 13l3-9h12l3 9v6H3zM3 13h5l2 3h4l2-3h5M9 9h6',
   pause: 'M8 5v14M16 5v14',
   branch: 'M6 3a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5ZM6 8v8m0 0a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5ZM6 13.5h6a6 6 0 0 0 6-6M15.5 5a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0Z',

@@ -1,6 +1,8 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { isLiveCommand, type LiveCommand } from '../../../shared/commandProgress';
-import { testCounts, testIssue } from '../../../shared/testEvidence';
+import { LocatedTerminal, TerminalComposer } from './TerminalComposer';
+import { commandResult, terminalText } from '../../../shared/terminalQuote';
+import { testCounts } from '../../../shared/testEvidence';
 import type { ChatMessage, PlanStep, TerminalLogRecord, ToolCallEntry } from '../../../shared/types';
 import { tableReadProgress } from '../../../shared/tableRead';
 import { copyText } from '../../shared/copyText';
@@ -341,22 +343,7 @@ function Duration({ startedAt }: { startedAt: number }) {
 }
 
 function tail(text: string) {
-  return text.replace(/\r\n?/g, '\n').replace(/\n+$/, '').split('\n').slice(-3).join('\n');
-}
-
-function commandResult(log: TerminalLogRecord) {
-  const reportedIssue = typeof log.verificationIssue === 'string' ? log.verificationIssue.trim() : '';
-  if (log.stopConfirmed === false && (log.aborted || log.timedOut)) {
-    return {
-      state: log.timedOut ? '超时 · 停止待确认' : '停止待确认',
-      issue: reportedIssue || '尚未确认原命令已退出，请核对后再继续。'
-    };
-  }
-  if (log.timedOut) return { state: '超时' };
-  if (log.withdrawn === true) return { state: '已撤回', issue: reportedIssue };
-  if (log.aborted) return { state: '已取消' };
-  const issue = reportedIssue || testIssue(log.tests);
-  return { state: issue ? '核验失败' : log.exitCode === 0 ? '完成' : '失败', issue };
+  return terminalText(text).replace(/\n+$/, '').split('\n').slice(-3).join('\n');
 }
 
 export function commandOutcome(log: TerminalLogRecord) {
@@ -368,21 +355,27 @@ export function CommandPanel({
   notify,
   follow,
   stopping,
-  correction
+  correction,
+  quotable
 }: {
   record: LiveCommand | TerminalLogRecord;
   notify: Notify;
   follow?: () => void;
   stopping?: boolean;
   correction?: string;
+  quotable?: boolean;
 }) {
+  const quote = useContext(TerminalComposer);
   const live = 'commandId' in record;
-  const [expanded, setExpanded] = useState(false);
+  const target = useContext(LocatedTerminal);
+  const locating = !live && target?.logId === record.id && target.messageId === record.messageId;
+  const [manualExpand, setExpanded] = useState(false);
+  const expanded = locating || manualExpand;
   const [selection, setSelection] = useState<string>();
   const output = useRef<HTMLPreElement>(null);
   const stick = useRef(true);
   const id = useId();
-  const rendered = selection ?? (expanded ? record.output : tail(record.output));
+  const rendered = selection ?? (expanded ? terminalText(record.output) : tail(record.output));
   useEffect(() => {
     const pre = output.current;
     if (!live || !pre) return;
@@ -410,6 +403,8 @@ export function CommandPanel({
     <section
       className={'command-panel ' + (live ? 'live-command' : 'terminal-result')}
       data-command-id={live ? record.commandId : record.id}
+      data-tool-id={record.toolId}
+      data-tool-index={record.toolIndex}
       data-expanded={expanded}
       aria-label={live ? '命令实况' : '命令结果'}
     >
@@ -427,6 +422,7 @@ export function CommandPanel({
         <button
           type="button"
           data-action="toggle-output"
+          disabled={locating}
           aria-controls={id}
           aria-expanded={expanded}
           onClick={() => {
@@ -468,6 +464,7 @@ export function CommandPanel({
           ref={output}
           className="command-output"
           aria-label="命令输出"
+          data-empty={!record.output}
           tabIndex={0}
           data-expanded={expanded}
           onScroll={(event) => {
@@ -477,16 +474,32 @@ export function CommandPanel({
         >
           {rendered || (live ? '等待输出…' : '无输出')}
         </pre>
-        <button
-          type="button"
-          data-action="copy-output"
-          aria-label="复制输出"
-          title="复制输出"
-          disabled={!record.output}
-          onClick={() => void copy(record.output)}
-        >
-          <WorkbenchIcon name="copy" />
-        </button>
+        <div className="command-output-actions">
+          <button
+            type="button"
+            data-action="copy-output"
+            aria-label="复制输出"
+            title="复制输出"
+            disabled={!record.output}
+            onClick={() => void copy(record.output)}
+          >
+            <WorkbenchIcon name="copy" />
+          </button>
+          {!live && quotable && quote && record.output.trim() && (
+            <button
+              type="button"
+              data-action="quote-output"
+              aria-label="引用命令输出"
+              title="引用选中内容，未选择时引用当前记录的全部输出"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                if (output.current) quote(output.current);
+              }}
+            >
+              <WorkbenchIcon name="quote" />
+            </button>
+          )}
+        </div>
       </div>
       {live && record.truncated && <div className="command-truncated">仅保留最近的输出</div>}
       {live && correction && (

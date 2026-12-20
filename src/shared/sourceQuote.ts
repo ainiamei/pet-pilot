@@ -29,6 +29,18 @@ export interface MessageQuote {
   digest: string;
 }
 
+/** Select a bound command output. Drafts never store commands or output text. */
+export interface TerminalQuote {
+  kind: 'terminal';
+  id: string;
+  sessionId: string;
+  messageId: string;
+  logId: string;
+  start: number;
+  end: number;
+  digest: string;
+}
+
 /** The reviewer supplies the comment. Resolve the code from the saved diff at send time. */
 export interface ReviewQuote {
   kind: 'review';
@@ -58,7 +70,7 @@ export function reviewedLine(quote: ReviewQuote, review: FileReview): FileReview
 }
 
 // Existing file selections have no discriminator, including drafts from older releases.
-export type TurnQuote = SourceQuote | MessageQuote | ReviewQuote;
+export type TurnQuote = SourceQuote | MessageQuote | ReviewQuote | TerminalQuote;
 
 export const MAX_SOURCE_QUOTES = 4;
 export const MAX_QUOTE_CHARACTERS = 8000;
@@ -97,6 +109,8 @@ export function sameSourceRange(a: TurnQuote, b: TurnQuote) {
       return false;
     if (a.kind === 'review')
       return b.kind === 'review' && a.diffId === b.diffId && a.lineIndex === b.lineIndex;
+    if (a.kind === 'terminal')
+      return b.kind === 'terminal' && a.logId === b.logId && a.start === b.start && a.end === b.end;
     return b.kind === 'message' && a.role === b.role && a.start === b.start && a.end === b.end;
   }
   return (
@@ -112,6 +126,8 @@ export function sameSourceRange(a: TurnQuote, b: TurnQuote) {
 export function sourceQuoteLabel(quote: TurnQuote): string {
   if ('kind' in quote && quote.kind === 'review')
     return quote.path + (quote.side === 'add' ? ':+' : ':-') + quote.line;
+  if ('kind' in quote && quote.kind === 'terminal')
+    return '终端输出 · ' + (quote.end - quote.start) + ' 字符';
   if ('kind' in quote)
     return (quote.role === 'user' ? '提问' : '回复') + ' · ' + (quote.end - quote.start) + ' 字符';
   return quote.path + ':' + quote.line + (quote.line === quote.endLine ? '' : '-' + quote.endLine);
@@ -170,15 +186,13 @@ function parseReviewQuote(entry: Record<string, unknown>, sessionId: string): Re
   };
 }
 
-function parseMessageQuote(entry: Record<string, unknown>, sessionId: string): MessageQuote {
-  const { id, messageId, role, start, end, digest } = entry;
+function parseTextQuote(entry: Record<string, unknown>, sessionId: string): MessageQuote | TerminalQuote {
+  const { id, messageId, role, logId, start, end, digest } = entry;
   if (
     Object.keys(entry).length !== 8 ||
-    entry.kind !== 'message' ||
     !isSessionId(id) ||
     entry.sessionId !== sessionId ||
     !isSessionId(messageId) ||
-    (role !== 'user' && role !== 'assistant') ||
     (start !== 0 && !positive(start)) ||
     !positive(end) ||
     end <= start ||
@@ -187,6 +201,9 @@ function parseMessageQuote(entry: Record<string, unknown>, sessionId: string): M
     !/^[a-f0-9]{64}$/.test(digest)
   )
     return invalid();
+  if (entry.kind === 'terminal' && isSessionId(logId))
+    return { kind: 'terminal', id, sessionId, messageId, logId, start, end, digest };
+  if (entry.kind !== 'message' || (role !== 'user' && role !== 'assistant')) return invalid();
   return { kind: 'message', id, sessionId, messageId, role, start, end, digest };
 }
 
@@ -211,7 +228,7 @@ export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): 
   }
   for (const entry of raw) {
     if (isRecord(entry) && 'kind' in entry) {
-      add(entry.kind === 'review' ? parseReviewQuote(entry, sessionId) : parseMessageQuote(entry, sessionId));
+      add(entry.kind === 'review' ? parseReviewQuote(entry, sessionId) : parseTextQuote(entry, sessionId));
       continue;
     }
     if (!isRecord(entry) || Object.keys(entry).some((key) => !fields.has(key))) return invalid();

@@ -33,7 +33,7 @@ function inertText(html: string) {
   return transcriptText(template.content);
 }
 
-async function digest(text: string) {
+export async function digest(text: string) {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }

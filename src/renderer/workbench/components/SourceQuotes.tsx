@@ -5,12 +5,14 @@ import {
   sameSourceRange,
   sourceQuoteLabel,
   type MessageQuote,
+  type TerminalQuote,
   type SourceQuote,
   type TurnQuote
 } from '../../../shared/sourceQuote';
 import type { AgentSession } from '../../../shared/types';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import type { WorkbenchState } from '../useWorkbenchState';
+import { previewTerminalQuote } from './terminalSelection';
 import { previewMessageQuote } from './messageSelection';
 import { isReviewQuote, ReviewComment, ReviewExcerpt } from './ReviewComment';
 import './sourceQuotes.css';
@@ -20,7 +22,7 @@ interface Props {
   quotes: TurnQuote[];
   remove?: (id: string) => void;
   draftModel?: WorkbenchState;
-  onLocate?: (quote: MessageQuote, text: string, origin: HTMLButtonElement) => void;
+  onLocate?: (quote: MessageQuote | TerminalQuote, text: string, origin: HTMLButtonElement) => void;
 }
 
 type ExcerptProps<T extends TurnQuote> = Pick<Props, 'session' | 'onLocate'> & { quote: T };
@@ -43,19 +45,32 @@ export function attachSourceQuote(model: WorkbenchState, selection: TurnQuote) {
   model.composerInput.current?.focus();
 }
 
-type Preview = { text: string } | { error: string };
+type Preview = { text: string; outcome?: string; exitCode?: number } | { error: string };
 
-function MessageExcerpt({ quote, session, onLocate }: ExcerptProps<MessageQuote>) {
-  const [preview, setPreview] = useState<Preview>();
+function TextExcerpt({ quote, session, onLocate }: ExcerptProps<MessageQuote | TerminalQuote>) {
+  const [result, setResult] = useState<{
+    quote: MessageQuote | TerminalQuote;
+    session: AgentSession;
+    preview: Preview;
+  }>();
+  const preview = result?.session === session && result.quote === quote ? result.preview : undefined;
   useEffect(() => {
     let current = true;
-    void previewMessageQuote(quote, session).then(
-      (text) => {
-        if (current) setPreview({ text });
+    const load: Promise<Preview> =
+      quote.kind === 'terminal'
+        ? previewTerminalQuote(session, quote)
+        : previewMessageQuote(quote, session).then((text) => ({ text }));
+    void load.then(
+      (preview) => {
+        if (current) setResult({ quote, session, preview });
       },
       (error: unknown) => {
         if (current)
-          setPreview({ error: error instanceof Error ? error.message : '无法核对原文，请重新选择。' });
+          setResult({
+            quote,
+            session,
+            preview: { error: error instanceof Error ? error.message : '无法核对原文，请重新选择。' }
+          });
       }
     );
     return () => {
@@ -66,6 +81,11 @@ function MessageExcerpt({ quote, session, onLocate }: ExcerptProps<MessageQuote>
   if ('error' in preview) return <span role="alert">{preview.error}</span>;
   return (
     <>
+      {quote.kind === 'terminal' && (
+        <div className="quote-caption">
+          {preview.outcome} · 退出码 {preview.exitCode}
+        </div>
+      )}
       {onLocate && (
         <button
           type="button"
@@ -145,7 +165,7 @@ function QuotePreview({ quote, session, onLocate }: ExcerptProps<TurnQuote>) {
           (isReviewQuote(quote) ? (
             <ReviewExcerpt quote={quote} />
           ) : 'kind' in quote ? (
-            <MessageExcerpt quote={quote} session={session} onLocate={onLocate} />
+            <TextExcerpt quote={quote} session={session} onLocate={onLocate} />
           ) : (
             <FileExcerpt quote={quote} />
           ))}
@@ -168,11 +188,14 @@ export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: 
   if (!valid) return null;
   const includesReview = valid.some(isReviewQuote);
   const includesMessage = valid.some((quote) => 'kind' in quote && quote.kind === 'message');
+  const includesTerminal = valid.some((quote) => 'kind' in quote && quote.kind === 'terminal');
   return (
     <div
       className={'source-quotes ' + (remove ? 'draft-quotes' : 'sent-quotes')}
       role="group"
-      aria-label={includesReview ? '批注与引用' : includesMessage ? '引用的片段' : '引用的代码'}
+      aria-label={
+        includesReview ? '批注与引用' : includesMessage || includesTerminal ? '引用的片段' : '引用的代码'
+      }
     >
       {valid.map((quote) => (
         <div
@@ -198,9 +221,11 @@ export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: 
         <span className="quote-caption">
           {includesReview
             ? '随问题发送批注与所选内容'
-            : includesMessage
-              ? '随问题发送所选片段'
-              : '随问题发送所选代码'}
+            : includesTerminal
+              ? '随问题发送所选内容、退出码和命令状态，请先核对隐私信息。'
+              : includesMessage
+                ? '随问题发送所选片段'
+                : '随问题发送所选代码'}
         </span>
       )}
     </div>

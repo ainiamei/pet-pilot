@@ -151,6 +151,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
   const current = () => live.read(target.sessionId, target.messageId);
   const initial = Promise.withResolvers();
   const requests = [];
+  const dispatched = [];
   const primary = session(target.sessionId, commandTool);
   const earlier = '查看之前的记录';
   primary.messages.unshift(
@@ -171,6 +172,10 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     'pilot:claude-commands-list': () => [],
     'pilot:background-tasks': () => [],
     'pilot:turn-checkpoint-record': () => true,
+    'pilot:send-prompt': (_, input) => {
+      dispatched.push(input);
+      return { ok: true, sessionId: input.sessionId, requestId: input.requestId, executionId: 'unexpected' };
+    },
     'pilot:get-queued-turns': () => ({ ok: true, turns: [] }),
     'pilot:get-live-command': (_event, sessionId, messageId) => {
       requests.push([sessionId, messageId]);
@@ -410,40 +415,37 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     await until(async () => (await text(output)).includes('STDERR-诊断'), 'Resume after approval navigation');
     console.log('PASS. Copy approval text, return to the correct card and reject stale receipts');
     console.log('PASS. Local model stages and cumulative timings stay scoped to one turn at 390px');
+    // The process is waiting for stdin. Its live frame is not a durable receipt.
+    const chip = '.composer-source-quote[data-quote-kind="terminal"]';
+    const pending = '.composer-box .terminal-quote-pending';
+    const field = '.composer-textarea';
+    const submit = select('.composer-actions .btn-primary');
+    const draft = '如何处理这个报错？';
+    await js(select(field) + '.focus()');
+    await wc.debugger.sendCommand('Input.insertText', { text: draft });
+    await until(() => js(select(field) + '.value===' + JSON.stringify(draft)), 'Preserve a live draft');
+    await until(() => js('!' + submit + '.disabled'), 'Draft can be queued before selecting a live excerpt');
+    const quoteLive = async (excerpt) => {
+      await js(`(() => {
+        document.activeElement.blur();
+        const node=${select(output)}.firstChild;
+        const start=node.data.indexOf(${JSON.stringify(excerpt)});
+        getSelection().setBaseAndExtent(node,start,node,start+${excerpt.length});
+      })()`);
+      await keyboard('.chat-quote-selection');
+      await until(() => js('!!' + select(pending)), 'Wait for the exact completed command');
+    };
+    await quoteLive('STDERR-诊断');
+    assert.equal(worker.code, undefined);
+    assert.equal(await js('!!' + select(chip)), false);
+    assert.ok(await js(submit + '.disabled'));
+    await keyboard(field);
+    await settle();
+    assert.deepEqual(dispatched, []);
+    assert.equal(await js(select(field) + '.value'), draft);
     worker.child.stdin.end('finish\n');
     await until(() => worker.code !== undefined, 'Close child process');
     assert.equal(worker.code, 0);
-    stream.close();
-    await until(() => js('!' + select(panel)), 'Closed stream must be removed immediately');
-    sendFrame(retained);
-    await settle();
-    assert.equal(await js('!!' + select(panel)), false, 'Late output resurrected a closed command');
-    const background = live.begin(target, 'node pending.cjs ' + 'x'.repeat(2400), false);
-    background.write('BACKGROUND-STREAM', 'stdout');
-    await until(async () => (await text(output)).includes('BACKGROUND-STREAM'), 'Second command is visible');
-    assert.match(await text(panel), /命令已截短/);
-    assert.equal(await js('!!' + select(panel + ' [data-action="copy-command"]')), false);
-    await copy(panel + ' [data-action="copy-output"]', 'BACKGROUND-STREAM');
-    await fits(panel);
-    await switchTo('live-B');
-    background.close();
-    const reads = requests.length;
-    await switchTo(target.sessionId);
-    await until(() => requests.length > reads, 'Read a fresh snapshot after switching back');
-    await settle();
-    assert.equal(await js('!!' + select(panel)), false, 'Switching back resurrected an inactive command');
-    console.log('PASS 16. Cross-session, unrelated calls, late snapshots and closed streams stay isolated');
-
-    const stopped = session(target.sessionId, commandTool, {
-      runStatus: 'stopped',
-      content: '已停止执行',
-      toolCalls: [
-        read,
-        { ...commandTool, status: 'done', result: '已执行' },
-        { ...commandTool, id: 'timeout', status: 'error', result: '达到时限' },
-        { ...commandTool, id: 'cancel', status: 'error', result: '执行中断' }
-      ]
-    });
     const log = {
       id: stream.id,
       messageId: target.messageId,
@@ -456,6 +458,73 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
       exitCode: 0,
       durationMs: 350
     };
+    wc.send('pilot:session-updated', { ...primary, terminalLogs: [log] });
+    stream.close();
+    await until(() => js('!' + select(panel)), 'Closed stream must be removed immediately');
+    sendFrame(retained);
+    await settle();
+    assert.equal(await js('!!' + select(panel)), false, 'Late output resurrected a closed command');
+    await keyboard(chip + ' .quote-label');
+    await until(
+      async () => (await text(chip + ' .quote-preview pre')) === 'STDERR-诊断',
+      'Quote only the selected stderr text'
+    );
+    assert.equal(await js('!!' + select(pending)), false);
+    assert.equal(await js(submit + '.disabled'), false);
+    assert.deepEqual(dispatched, []);
+    assert.equal(await js(select(field) + '.value'), draft);
+    await keyboard(chip + ' .source-remove');
+    await until(() => js('!' + select(chip)), 'Remove a verified terminal excerpt');
+    console.log(
+      'PASS A live stderr selection waits for its terminal record and blocks early Enter without sending or changing the draft'
+    );
+    const background = live.begin(target, 'node pending.cjs ' + 'x'.repeat(2400), false);
+    background.write('BACKGROUND-STREAM', 'stdout');
+    await until(async () => (await text(output)).includes('BACKGROUND-STREAM'), 'Second command is visible');
+    assert.match(await text(panel), /命令已截短/);
+    assert.equal(await js('!!' + select(panel + ' [data-action="copy-command"]')), false);
+    await copy(panel + ' [data-action="copy-output"]', 'BACKGROUND-STREAM');
+    await fits(panel);
+    await quoteLive('BACKGROUND-STREAM');
+    const repeated = {
+      ...log,
+      id: background.id,
+      command: current().command,
+      output: 'BACKGROUND-STREAM\nBACKGROUND-STREAM'
+    };
+    wc.send('pilot:session-updated', { ...primary, terminalLogs: [repeated, log] });
+    await until(
+      async () => (await text(pending + ' [role="alert"]')).includes('重新选择'),
+      'A duplicate excerpt in the final output needs a fresh selection'
+    );
+    assert.equal(await js('!!' + select(chip)), false);
+    assert.equal(await js(select(field) + '.value'), draft);
+    assert.deepEqual(dispatched, []);
+    await switchTo('live-B');
+    assert.equal(await js('!!' + select(pending)), false, 'A different chat cannot inherit a pending quote');
+    background.close();
+    const reads = requests.length;
+    await switchTo(target.sessionId);
+    await until(() => requests.length > reads, 'Read a fresh snapshot after switching back');
+    await settle();
+    assert.equal(await js('!!' + select(panel)), false, 'Switching back resurrected an inactive command');
+    assert.equal(
+      await js('!!' + select(pending)),
+      false,
+      'Switching back cannot restore an unverified excerpt'
+    );
+    console.log('PASS 16. Cross-session, unrelated calls, late snapshots and closed streams stay isolated');
+
+    const stopped = session(target.sessionId, commandTool, {
+      runStatus: 'stopped',
+      content: '已停止执行',
+      toolCalls: [
+        read,
+        { ...commandTool, status: 'done', result: '已执行' },
+        { ...commandTool, id: 'timeout', status: 'error', result: '达到时限' },
+        { ...commandTool, id: 'cancel', status: 'error', result: '执行中断' }
+      ]
+    });
     const wrongLog = { ...log, output: 'UNRELATED-LOG', command: 'unrelated task' };
     stopped.terminalLogs = [
       { ...wrongLog, id: 'unbound', messageId: undefined, toolId: undefined, toolIndex: undefined },

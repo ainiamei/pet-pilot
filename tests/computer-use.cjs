@@ -27,13 +27,14 @@ buildSync({
       "export { verifyTableWorkbook } from './src/main/office/officeFile'; " +
       "export { parseTabLookup } from './src/main/agent/tabPageLookup'; " +
       "export { beginSnapshot, finishSnapshot, reviewSessionChange, restoreReviewFile } from './src/main/store/fileChanges'; " +
+      "export { terminalQuoteProof } from './src/shared/terminalQuote'; " +
       "export { sourceQuoteContext } from './src/main/agent/sourceReferences'; " +
       "export { HarnessMemory } from './src/main/agent/harnessMemory'; export { LiveCommands } from './src/main/agent/liveCommands'; export { DurableTasks } from './src/main/agent/durableTasks'; export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { auditOfficeDelivery } from './src/main/office/deliveryAudit'; export { configureTaskChecks, verifyTaskChecks, prepareFileOutput } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
     resolveDir: root, loader: 'ts'
   },
   outfile: bundle, bundle: true, platform: 'node', external: ['electron'], logLevel: 'silent'
 });
-const { dispatchPrompt, sourceQuoteContext, resolveMentionInput, AgentOrchestrator, HarnessMemory, LiveCommands, DurableTasks, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
+const { dispatchPrompt, terminalQuoteProof, sourceQuoteContext, resolveMentionInput, AgentOrchestrator, HarnessMemory, LiveCommands, DurableTasks, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
   configureTaskChecks, verifyTaskChecks, prepareFileOutput, WorkflowRuntime, summarizeExecution, executeBuiltinTool, auditOfficeDelivery } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
@@ -2970,34 +2971,77 @@ test('16. research tabs are read without switching focus and reject a reloaded d
   }
 });
 
-test('16. remote browser previews stay in the owner profile and mask input controls', async ({ browser, origin }) => {
-  const id = await browser.newTab(origin + '/preview-redaction');
-  const { profile } = await until(() => browser.researchTabAnchor(id), 'Preview page did not settle');
-  const view = currentContents(origin + '/preview-redaction');
-  const viewport = await view.executeJavaScript('({ width: innerWidth, height: innerHeight })');
-  const image = await browser.captureRemotePage(id, profile);
-  assert.ok(image?.length > 0 && image.length <= 250000);
-  assert.equal(await browser.captureRemotePage(id, profile === 'work' ? 'test' : 'work'), undefined);
-  const picture = nativeImage.createFromBuffer(image);
-  const { width, height } = picture.getSize();
-  const pixel = (x, y) => (Math.floor(y * height / viewport.height) * width + Math.floor(x * width / viewport.width)) * 4;
-  const bytes = picture.toBitmap();
-  const privateSample = [...bytes.subarray(pixel(55, 50), pixel(55, 50) + 3)];
-  const publicSample = [...bytes.subarray(pixel(230, 50), pixel(230, 50) + 3)];
-  assert.ok(privateSample.every((value) => value < 70));
-  assert.ok(publicSample.every((value) => value > 190));
-  browser.closeTab(id);
+test('16. remote browser previews stay in the owner profile and mask input controls', async ({
+  browser,
+  origin
+}) => {
+  const url = origin + '/preview-redaction#first-frame';
+  const id = await browser.newTab(url);
+  try {
+    const { profile } = await until(() => browser.researchTabAnchor(id), 'Preview page did not settle');
+    const view = currentContents(url);
+    const viewport = await view.executeJavaScript('({ width: innerWidth, height: innerHeight })');
+    const image = await browser.captureRemotePage(id, profile);
+    assert.ok(image?.length > 0 && image.length <= 250000);
+    assert.ok((await browser.captureRemotePage(id, profile === 'work' ? 'test' : 'work')) === undefined);
+    const picture = nativeImage.createFromBuffer(image);
+    const { width, height } = picture.getSize();
+    const pixel = (x, y) =>
+      (Math.floor((y * height) / viewport.height) * width + Math.floor((x * width) / viewport.width)) * 4;
+    const bytes = picture.toBitmap();
+    const privateSample = [...bytes.subarray(pixel(55, 50), pixel(55, 50) + 3)];
+    const publicSample = [...bytes.subarray(pixel(230, 50), pixel(230, 50) + 3)];
+    assert.ok(privateSample.every((value) => value < 70));
+    assert.ok(publicSample.every((value) => value > 190));
+  } finally {
+    browser.closeTab(id);
+  }
 });
 
-test('16. a hidden remote preview recovers from missing frames only while owner and masks stay fixed', async ({ browser, origin }) => {
-  const url = origin + '/preview-redaction';
+test('16. a hidden remote preview recovers from missing frames only while owner and masks stay fixed', async ({
+  browser,
+  origin
+}) => {
+  const url = origin + '/preview-redaction#retry';
   const id = await browser.newTab(url);
   const view = currentContents(url);
+  const target = BrowserWindow.fromWebContents(view);
   const capture = view.capturePage.bind(view);
-  const { profile } = await until(() => browser.researchTabAnchor(id), 'Preview page did not settle');
+  const { profile, version } = await until(
+    () => browser.researchTabAnchor(id),
+    'Preview page did not settle'
+  );
+  const measure = () =>
+    view.executeJavaScript(`
+    (() => {
+      const { left, top, right, bottom } = document.querySelector('input').getBoundingClientRect();
+      return { width: innerWidth, height: innerHeight, mask: [left, top, right, bottom] };
+    })()
+  `);
   const attempts = [];
-  let scenario;
+  let scenario = 'recovery';
+  let initial;
+  let originalSize;
+  let resized;
   try {
+    // A hidden window can settle its client size after load. Wait for three
+    // identical layout samples before simulating lost frames, without capturing one.
+    let stable = 0;
+    await until(async () => {
+      const sample = await measure();
+      const [left, top, right, bottom] = sample.mask;
+      stable = JSON.stringify(initial) === JSON.stringify(sample) ? stable + 1 : 1;
+      initial = sample;
+      return (
+        stable >= 3 &&
+        sample.width > right &&
+        sample.height > bottom &&
+        right > left &&
+        left >= 0 &&
+        bottom > top &&
+        top >= 0
+      );
+    }, 'Preview viewport and mask did not settle');
     view.capturePage = async (rect, options) => {
       attempts.push(options);
       if (scenario === 'unavailable') return nativeImage.createEmpty();
@@ -3009,6 +3053,15 @@ test('16. a hidden remote preview recovers from missing frames only while owner 
       }
       if (scenario === 'moved') {
         await view.executeJavaScript('document.querySelector("input").style.left = "254px"; void 0');
+        return nativeImage.createEmpty();
+      }
+      if (scenario === 'resized') {
+        originalSize = target.getContentSize();
+        target.setContentSize(originalSize[0], originalSize[1] + 24);
+        resized = await until(async () => {
+          const after = await measure();
+          return after.height > initial.height && after;
+        }, 'Preview viewport did not resize');
         return nativeImage.createEmpty();
       }
       if (scenario === 'reload') {
@@ -3026,16 +3079,41 @@ test('16. a hidden remote preview recovers from missing frames only while owner 
     const picture = nativeImage.createFromBuffer(image);
     const { width, height } = picture.getSize();
     const viewport = await view.executeJavaScript('({ width: innerWidth, height: innerHeight })');
-    const sample = (Math.floor(50 * height / viewport.height) * width + Math.floor(55 * width / viewport.width)) * 4;
-    assert.ok(picture.toBitmap().subarray(sample, sample + 3).every((value) => value < 70));
-    for (scenario of ['unavailable', 'switched', 'moved', 'reload']) {
+    const sample =
+      (Math.floor((50 * height) / viewport.height) * width + Math.floor((55 * width) / viewport.width)) * 4;
+    assert.ok(
+      picture
+        .toBitmap()
+        .subarray(sample, sample + 3)
+        .every((value) => value < 70)
+    );
+    for (scenario of ['unavailable', 'resized', 'switched', 'moved', 'reload']) {
       attempts.length = 0;
-      assert.equal(await browser.captureRemotePage(id, profile), undefined);
+      assert.ok((await browser.captureRemotePage(id, profile)) === undefined, 'Unexpected preview');
       if (scenario === 'unavailable') assert.ok(attempts.length >= 2 && attempts.length <= 5);
       else assert.equal(attempts.length, 1, scenario);
+      if (scenario === 'resized') {
+        assert.ok(resized, 'The viewport must actually resize during capture');
+        assert.equal(resized.width, initial.width);
+        assert.deepEqual(resized.mask, initial.mask, 'Only the viewport dimensions should change');
+      }
     }
+  } catch (error) {
+    const current = browser.researchTabAnchor(id);
+    const final = view.isDestroyed() ? undefined : await measure().catch(() => undefined);
+    const diagnostics = JSON.stringify({
+      scenario,
+      attempts: attempts.length,
+      initial,
+      final,
+      active: browser.getActionTabId() === id,
+      sameProfile: current?.profile === profile,
+      sameDocument: current?.version === version
+    });
+    throw new Error('Preview check failed ' + diagnostics, { cause: error });
   } finally {
     view.capturePage = capture;
+    if (originalSize && !target.isDestroyed()) target.setContentSize(...originalSize);
     browser.closeTab(id);
   }
 });
@@ -3532,7 +3610,7 @@ require('./project-recovery.cjs')({ test, scratch, orchestrate });
 require('./mention-turn.cjs')({test,scratch,orchestrate,DurableTasks,resolveMentionInput});
 require('./source-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, dispatchPrompt, sourceQuoteContext });
 require('./review-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
-require('./message-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, dispatchPrompt, sourceQuoteContext });
+require('./message-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, dispatchPrompt, sourceQuoteContext, terminalQuoteProof });
 require('./patch-recovery.cjs')({ test, scratch, orchestrate });
 require('./queued-steering-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
 require('./live-steering.cjs')({ test, scratch, orchestrate, currentContents });

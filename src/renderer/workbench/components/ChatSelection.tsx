@@ -1,8 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { canQuoteMessage, captureMessageQuote } from './messageSelection';
+import { selectedOutput } from './terminalSelection';
+import { TerminalComposer } from './TerminalComposer';
 import { attachSourceQuote } from './SourceQuotes';
 import './chatSelection.css';
 
@@ -46,6 +48,7 @@ export function ChatSelection({
     };
   }, [model]);
   const session = quoteSession(model);
+  const terminal = useContext(TerminalComposer);
   // The scroller mounts after the header. Read its ref after the full tree has committed.
   useEffect(() => {
     const doc = scroller.current?.ownerDocument;
@@ -53,12 +56,17 @@ export function ChatSelection({
     const update = () => {
       const selection = transcriptSelection(scroller.current);
       if (!selection) setMode(undefined);
-      else setMode(session && canQuoteMessage(selection, session) ? 'quote' : 'copy');
+      else
+        setMode(
+          session && (canQuoteMessage(selection, session) || (terminal && selectedOutput(selection, session)))
+            ? 'quote'
+            : 'copy'
+        );
     };
     update();
     doc.addEventListener('selectionchange', update);
     return () => doc.removeEventListener('selectionchange', update);
-  }, [scroller, session]);
+  }, [scroller, session, terminal]);
   if (!mode) return null;
   const copy = async () => {
     const text = transcriptSelection(scroller.current)?.toString();
@@ -77,6 +85,11 @@ export function ChatSelection({
   const quote = async () => {
     if (pending || !session) return;
     const selection = transcriptSelection(scroller.current);
+    const pre = selection && selectedOutput(selection, session);
+    if (terminal && pre) {
+      terminal(pre);
+      return;
+    }
     if (!selection || !canQuoteMessage(selection, session)) {
       model.flashBanner('请在同一条提问或回复中重新选择文字。');
       return;
@@ -123,17 +136,7 @@ export function ChatSelection({
           onMouseDown={(event) => event.preventDefault()}
           onClick={quote}
         >
-          <svg
-            className="wb-icon"
-            viewBox="0 0 24 24"
-            aria-hidden="true"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.7"
-            strokeLinejoin="round"
-          >
-            <path d="M10 5H3v8h4l-2 6h3l2-6zM21 5h-7v8h4l-2 6h3l2-6z" />
-          </svg>
+          <WorkbenchIcon name="quote" />
           <span>引用</span>
         </button>
       )}

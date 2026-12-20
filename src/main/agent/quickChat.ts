@@ -78,7 +78,59 @@ const comparison =
   /^(?:[\p{L}\p{N} .()_-]{1,40}\s*(?:和|与|跟)\s*[\p{L}\p{N} .()_-]{1,40}\s*(?:有什么区别|的区别是什么)|what(?:'s| is) the difference between [\p{L}\p{N} .()_-]{1,40} and [\p{L}\p{N} .()_-]{1,40})$/iu;
 
 const quoteNeedsTools =
-  /[\r\n@]|https?:|(?:然后|接着|并且|并帮|再帮|顺便|我的|实际|联网|搜索|仓库|项目里|当前页面|浏览器里|打开|上传|改写|修改|修复|重构|执行|运行|部署|写入|导出|提交|安装|发送|发给|收件箱|最近的邮件|保存|写到|存到|新建|创建|下载|点击|粘贴|转发|发布|删除|添加|更新)|\b(?:my|then|open|fetch|search|run|install|write|edit|fix|refactor|deploy|send|commit|upload|inbox|repo|save|create|post|update|delete|paste|export|publish)\b/iu;
+  /[\r\n@]|https?:|(?:然后|接着|并且|并帮|再帮|顺便|我的|实际|联网|搜索|仓库|项目里|当前页面|浏览器里|打开|上传|改写|修改|修复|重构|重跑|再跑|重试|改成|执行|运行|部署|写入|导出|提交|安装|发送|发给|收件箱|最近的邮件|保存|写到|存到|新建|创建|下载|点击|粘贴|转发|发布|删除|添加|更新)|\b(?:my|then|open|fetch|search|run|install|write|edit|fix|rerun|retry|apply|patch|modify|refactor|deploy|send|commit|upload|inbox|repo|save|create|post|update|delete|paste|export|publish)\b/iu;
+
+/** A self-contained question about quoted terminal output can leave a failed task paused. */
+export function terminalQuestion(input: LookupInput & { attachments?: string[] }) {
+  const { sourceQuotes, prompt } = input;
+  if (
+    input.attachments?.length ||
+    input.mentionPin ||
+    !sourceQuotes?.length ||
+    !sourceQuotes.every((quote) => 'kind' in quote && quote.kind === 'terminal')
+  )
+    return;
+  const text = prompt
+    .trim()
+    .normalize('NFKC')
+    .replace(/[。.!? ]+$/u, '');
+  if (!text || text.length > 300) return;
+  if (sourceQuotes.length === 1) {
+    const status =
+      /^(?:请问|请告诉我|帮我看一下)?(?:这(?:一)?(?:次|条|个))?(?:命令|测试|运行|检查|脚本|构建)?(?:执行|运行)?(?:的)?(?:退出码|返回码)(?:是)?(?:多少|什么|几)?$/u;
+    if (status.test(text)) return 'exit';
+    if (
+      /^(?:请问|帮我看一下)?(?:这(?:一)?(?:次|条|个))?(?:命令|测试|运行|检查|脚本|构建)?(?:执行|运行)?(?:成功|通过|失败|结束|停止|取消)(?:了)?(?:吗|没有|没)$/u.test(
+        text
+      )
+    )
+      return 'status';
+    if (/^(?:what(?:'s| is| was) )?(?:(?:the|its) )?exit code$/iu.test(text)) return 'exit';
+    if (
+      /^did (?:this|it|(?:the|this) (?:command|test|build|script)) (?:succeed|fail|pass|finish|stop)$/iu.test(
+        text
+      )
+    )
+      return 'status';
+  }
+  if (isQuoteQuestion(text)) return 'explain';
+  const explanation = text
+    .replace(
+      /(?:[，, ]*(?:不要|不用|无需|别)(?:再)?(?:重跑|运行|执行|修改(?:代码)?|修复|改动(?:文件)?))+$|,? (?:do not|don't) (?:rerun|run|edit|fix)(?: it| anything)?$/iu,
+      ''
+    )
+    .replace(/^(?:请)?(?:只|仅)(?:需要)?/u, '')
+    // Asking how to fix an error asks for guidance. A second verb such as
+    // "then apply the fix" stays visible to the tool-routing guard below.
+    .replace(/(?:怎么|如何)(?:修复|解决)|\bhow (?:do I|can I|to) fix\b/iu, '如何处理')
+    .replace(/(?:运行|执行)(?:为什么|为何)?失败/u, '失败');
+  if (quoteNeedsTools.test(explanation) || /帮我改|解决掉|\bchange\b/iu.test(explanation)) return;
+  const terminal =
+    /报错|终端|错误|失败|异常|输出|日志|退出码|返回码|堆栈|栈追踪|\b(?:error|failure|failed|fail|terminal|output|log|traceback|stack trace|exception|exit code)s?\b/iu;
+  const question =
+    /解释|分析|总结|说明|为什么|为何|怎么|如何|哪里|什么|原因|含义|什么意思|建议|\b(?:explain|why|what|how|summarize|analy[sz]e|diagnose)\b/iu;
+  if (terminal.test(explanation) && question.test(explanation)) return 'explain';
+}
 
 /** Domain words in a request to explain a selection are not requests to open personal accounts. */
 export function isQuoteQuestion(prompt: string): boolean {

@@ -34,6 +34,26 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
   const get = (selector) => 'document.querySelector(' + JSON.stringify(selector) + ')';
   const count = (n) => until('document.querySelectorAll(' + JSON.stringify(chip) + ').length===' + n);
   const click = (selector) => js(get(selector) + '.click()');
+  // A real mousedown normally collapses a native text selection before click.
+  const clickSelected = async (selector) => {
+    const point = await js(`(() => {
+      const button=${get(selector)};
+      button.scrollIntoView({block:'center',behavior:'instant'});
+      const rect=button.getBoundingClientRect();
+      const x=rect.left + rect.width/2, y=rect.top + rect.height/2;
+      return document.elementFromPoint(x,y)?.closest('button')===button ? {x,y} : null;
+    })()`);
+    assert.ok(point, selector);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
+        type,
+        ...point,
+        button: 'left',
+        buttons: type === 'mousePressed' ? 1 : 0,
+        clickCount: 1
+      });
+    }
+  };
   const preview = async (selector, expected) => {
     await click(selector + ' .quote-label');
     await until(get(selector + ' .quote-preview pre') + '?.textContent===' + JSON.stringify(expected));
@@ -114,6 +134,8 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     }),
     'pilot:send-prompt': (_, input) => {
       requests.push(input);
+      if (input.sessionId === 'second')
+        return { ok: true, sessionId: 'second', requestId: input.requestId, executionId: 'terminal-job' };
       return receipt.promise;
     }
   };
@@ -122,6 +144,184 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
   const link = '.md-content a';
   const question = '请解释这两段。';
   const code = 'const n = "<tag>";\n\n  return n;';
+  async function checkTerminalQuotes() {
+    const passage = '🌙 错误\n第二行';
+    const logs = [
+      '前文不要发送\n'.repeat(24) + '重复 🌙 错误\r\n第二行\n重复 🌙 错误\r\n第二行\r结束\r\n',
+      '完整输出首行\r\n行二\n行三\n行四',
+      '超长文本\n' + 'x'.repeat(8001),
+      '无归属记录'
+    ].map((output, toolIndex) => ({
+      id: 'attempt-' + toolIndex,
+      messageId: 'result',
+      toolIndex,
+      toolId: 'call-' + toolIndex,
+      output,
+      command: 'npm test',
+      timestamp: Date.now(),
+      exitCode: 1,
+      durationMs: 20,
+      cwd: scratch
+    }));
+    const report = {
+      id: 'second',
+      title: '命令记录',
+      workspaceDir: scratch,
+      messages: [
+        { id: 'request', role: 'user', content: '请执行检查。' },
+        {
+          id: 'result',
+          role: 'assistant',
+          content: '检查未通过。',
+          runStatus: 'failed',
+          toolCalls: logs.map(({ toolId }, i) => ({
+            id: toolId,
+            name: ['run_shell', 'verify_project', 'run_shell', 'read_file'][i],
+            status: 'error'
+          }))
+        }
+      ],
+      terminalLogs: logs
+    };
+    const publish = (next) => wc.send('pilot:session-updated', next);
+    publish(report);
+    wc.send('pet:command', { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: report.id });
+    const activity = '[data-message-id="result"] .turn-activity > summary';
+    await enter(activity);
+    const output = (i) => '.terminal-result[data-command-id="attempt-' + i + '"] .command-output';
+    const quick = (i) => '.terminal-result[data-command-id="attempt-' + i + '"] [data-action="quote-output"]';
+    const quoted = '.composer-source-quote[data-quote-kind="terminal"]';
+    const draft = '这两处报错的原因是什么？';
+    const selected = () => archive.drafts.second?.sourceQuotes;
+    await until('!!' + get(output(0)));
+    await js(field + '.focus()');
+    await wc.debugger.sendCommand('Input.insertText', { text: draft });
+    await until(() => archive.drafts.second?.prompt === draft);
+    await select(output(0), output(1));
+    assert.equal(await js('!!' + get(action)), false, 'Cross-command text remains copy-only');
+    await js('getSelection().removeAllRanges()');
+    await until('!' + get('.chat-copy-selection'));
+    // A planted log bound to a non-shell call must never be quotable, even when visible.
+    if (await js('!!' + get(output(3)))) {
+      await select(output(3));
+      assert.equal(await js('!!' + get(action)), false);
+      assert.ok(await js('!' + get(quick(3)) + ' || ' + get(quick(3)) + '.disabled'));
+      await js('getSelection().removeAllRanges()');
+    }
+    const drag = async () => {
+      const collapsed = '重复 ' + passage + '\n结束';
+      assert.equal(await js(get(output(0)) + '.textContent'), collapsed);
+      const start = collapsed.indexOf(passage);
+      await js(`(() => {
+        const node=${get(output(0))}.firstChild;
+        getSelection().setBaseAndExtent(node,${start + passage.length},node,${start});
+      })()`);
+      await until('!!' + get(action));
+      assert.equal(await js('String(getSelection())'), passage);
+    };
+    await drag();
+    const before = copied.length;
+    await click('.chat-copy-selection');
+    await until(() => copied.length > before);
+    assert.deepEqual(copied.slice(before), [passage]);
+    await enter(action);
+    await until(() => selected()?.length === 1);
+    await preview(quoted, passage);
+    assert.match(await js(get(quoted + ' .quote-caption') + '.textContent'), /失败.*退出码 1/);
+    const [part] = selected();
+    const original = logs[0].output.replace(/\r\n?/g, '\n');
+    const start = original.lastIndexOf(passage);
+    assert.match(part.digest, /^[a-f0-9]{64}$/);
+    assert.deepEqual(part, {
+      kind: 'terminal',
+      id: part.id,
+      sessionId: report.id,
+      messageId: 'result',
+      logId: logs[0].id,
+      start,
+      end: start + passage.length,
+      digest: part.digest
+    });
+    // The row is unmounted and the duplicate text lies beyond the pre's viewport.
+    // Locate by receipt and exact offset, then restore focus without changing the draft.
+    const locate = quoted + ' .quote-locate';
+    await enter(activity);
+    await until('!' + get(output(0)));
+    await enter(locate);
+    await until(`(() => {
+      const pre = ${get(output(0))};
+      const range = CSS.highlights.get('chat-find-active')?.values().next().value;
+      if (!range || pre?.dataset.expanded!=='true' || pre.textContent!==${JSON.stringify(original)} ||
+        range.toString()!==${JSON.stringify(passage)} || range.startContainer!==pre.firstChild ||
+        range.endContainer!==pre.firstChild || range.startOffset!==${start} || range.endOffset!==${part.end}) return false;
+      const rect = range.getClientRects()[0];
+      const inner = pre.getBoundingClientRect();
+      const outer = document.querySelector('.chat-scroll').getBoundingClientRect();
+      return rect?.width>0 && rect.top>=Math.max(inner.top,outer.top)-1 &&
+        rect.bottom<=Math.min(inner.bottom,outer.bottom)+1;
+    })()`);
+    assert.equal(await js('String(getSelection())'), '');
+    await until('document.activeElement===' + get('.chat-find-return'));
+    await enter('.chat-find-return');
+    await until('document.activeElement===' + get(locate) + ' && !CSS.highlights.has("chat-find-active")');
+    assert.equal(await js(field + '.value'), draft);
+    if (!(await js(get(activity) + '.parentElement.open'))) await enter(activity);
+    await until('!!' + get(output(0)));
+    if (await js(get(output(0)) + '.dataset.expanded==="true"')) {
+      await enter('.terminal-result[data-command-id="attempt-0"] [data-action="toggle-output"]');
+      await until(get(output(0)) + '.dataset.expanded==="false"');
+    }
+    console.log(
+      'PASS Locating a terminal quote opens the exact duplicate in a collapsed command and returns keyboard focus'
+    );
+    const changed = structuredClone(report);
+    changed.terminalLogs[0].exitCode = 0;
+    publish(changed);
+    await until('!!' + get(quoted + ' .quote-preview [role="alert"]'));
+    assert.equal(await js('!!' + get(quoted + ' .quote-preview pre')), false);
+    await click(quoted + ' .source-remove');
+    await until('!' + get(quoted));
+    await until(() => !selected()?.length);
+    publish(report);
+    await until(get(output(0)) + '.closest(".terminal-result").innerText.includes("退出码 1")');
+    await drag();
+    await clickSelected(quick(0));
+    await until(() => selected()?.length === 1);
+    assert.equal(selected()[0].digest, part.digest);
+    assert.notEqual(selected()[0].id, part.id);
+    await js('getSelection().removeAllRanges()');
+    await enter(quick(2));
+    await until('document.body.innerText.includes("8,000")');
+    assert.equal(selected().length, 1, 'A long output cannot be silently shortened');
+    await enter(quick(1));
+    await until(() => selected()?.length === 2);
+    const full = logs[1].output.replace(/\r\n?/g, '\n');
+    await preview(quoted + ':nth-child(2)', full);
+    assert.ok(
+      await js(`innerWidth <= 390 && Array.from(document.querySelectorAll('[data-action="quote-output"]')).every(button=>{
+      const box=button.getBoundingClientRect();
+      return box.width>=24 && box.height>=24 && box.left>=0 && box.right<=innerWidth;
+    })`)
+    );
+    assert.equal(await js(field + '.value'), draft);
+    assert.equal(requests.length, 1, 'Attaching terminal output never dispatches a request');
+    const quotes = selected();
+    assert.doesNotMatch(JSON.stringify(archive), /错误|完整输出|前文不要发送|npm test/);
+    await enter('.composer-textarea');
+    await until(() => requests.length === 2);
+    assert.deepEqual(requests[1].sourceQuotes, quotes);
+    assert.equal(requests[1].prompt, draft);
+    const context = sourceQuoteContext(report, requests[1].sourceQuotes);
+    assert.deepEqual(
+      JSON.parse(context.slice(context.indexOf('\n') + 1)).map((entry) => entry.text),
+      [passage, full]
+    );
+    assert.doesNotMatch(context, /前文不要发送|npm test/);
+    await until('!' + get(quoted) + ' && ' + field + '.value===""');
+    console.log(
+      'PASS Terminal quotes preserve repeated multiline selections, reject changed receipts and send only explicit excerpts'
+    );
+  }
   for (const [name, handler] of Object.entries(handlers)) ipcMain.handle(name, handler);
   wc.debugger.attach();
   try {
@@ -168,19 +368,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     wc.send('pilot:session-updated', session);
     await until('!!' + get('.resume-markdown'));
     assert.equal(await js('String(getSelection())'), '核对🌙 税额');
-    const point = await js(`(() => {
-      const rect = ${get(action)}.getBoundingClientRect();
-      return { x:rect.left + rect.width/2, y:rect.top + rect.height/2 };
-    })()`);
-    for (const type of ['mousePressed', 'mouseReleased']) {
-      await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
-        type,
-        ...point,
-        button: 'left',
-        buttons: type === 'mousePressed' ? 1 : 0,
-        clickCount: 1
-      });
-    }
+    await clickSelected(action);
     await count(1);
     await preview(chip, '核对🌙 税额');
     await click(chip + ' .quote-label');
@@ -362,6 +550,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     console.log(
       'PASS Selected chat text survives streaming, copy, draft reload and one acknowledged follow-up without duplicating content'
     );
+    await checkTerminalQuotes();
   } finally {
     receipt.resolve();
     wc.debugger.detach();

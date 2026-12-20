@@ -76,6 +76,7 @@ export function sameDraftQuote(a: TurnQuote, b: TurnQuote): boolean {
   if (a.id !== b.id || a.messageId !== b.messageId || !sameSourceRange(a, b)) return false;
   if ('kind' in a) {
     if (!('kind' in b)) return false;
+    if (a.kind === 'terminal') return b.kind === 'terminal' && a.digest === b.digest;
     if (a.kind === 'message') return b.kind === 'message' && a.digest === b.digest;
     return (
       b.kind === 'review' &&
