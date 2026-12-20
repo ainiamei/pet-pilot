@@ -9,7 +9,11 @@ export const taskLabels = {
   review: '核对记录',
   held: '已暂停',
   running: '执行中',
-  queued: '排队中'
+  queued: '排队中',
+  completed: '已完成',
+  answered: '已回复',
+  failed: '未完成',
+  unverified: '待核实'
 };
 
 export type TaskKind = keyof typeof taskLabels;
@@ -24,6 +28,8 @@ export interface InboxTask {
   version?: string;
   messageId?: string;
   approvalId?: string;
+  outcomeId?: string;
+  unread?: boolean;
   queue?: { id: string; version: string };
 }
 
@@ -35,18 +41,30 @@ const priorities: Record<TaskKind, number> = {
   review: 4,
   held: 5,
   running: 6,
-  queued: 7
+  queued: 7,
+  completed: 8,
+  answered: 8,
+  failed: 8,
+  unverified: 8
 };
 const lanes = { foreground: '前台', background: '后台文件', research: '深度研究', chat: '对话' };
 const sources = { chat: '', schedule: '定时', event: '事件', remote: '远程' };
 
 export function needsAttention(task: InboxTask) {
-  return task.kind !== 'running' && task.kind !== 'queued';
+  return !task.outcomeId && task.kind !== 'running' && task.kind !== 'queued';
 }
 
 /** Session IDs alone cannot distinguish two queued turns, two launches, or consecutive approvals. */
 export function taskKey(task: InboxTask) {
-  return JSON.stringify([task.sessionId, task.id, task.version, task.kind, task.messageId, task.approvalId]);
+  return JSON.stringify([
+    task.sessionId,
+    task.id,
+    task.version,
+    task.kind,
+    task.messageId,
+    task.approvalId,
+    task.outcomeId
+  ]);
 }
 
 function lastResult(session: AgentSession, id: string) {
@@ -101,7 +119,7 @@ export function liveApproval(presence: PetPresenceState, tasks: readonly Backgro
   return request;
 }
 
-function taskInfo(task: BackgroundTask, message?: ChatMessage, position?: number) {
+export function taskInfo(task: BackgroundTask, message?: ChatMessage, position?: number) {
   const parts = [sources[task.source], task.lane && lanes[task.lane]];
   if (position) parts.push('队列第 ' + position + ' 条');
   const calls = message?.toolCalls;

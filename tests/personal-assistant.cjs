@@ -882,7 +882,7 @@ async function testTaskLanes() {
     stop: (job) => running.get(job.id)('stopped')
   });
   const add = (sessionId, mode) => {
-    sessions.set(sessionId, { messages: [] });
+    sessions.set(sessionId, { id: sessionId, messages: [] });
     return queue.enqueue({ sessionId, source: 'chat', label: mode, prompt: 'fixture', mode });
   };
   const desktop = add('desktop', 'computer_use');
@@ -896,6 +896,10 @@ async function testTaskLanes() {
   assert.equal(state(waitingDesktop), 'queued');
   running.get(short.id)('answered');
   await until(() => state(short) === 'completed', 'Short chat did not answer while desktop was waiting');
+  const result = queue.list().find((row) => row.id === short.id).outcome;
+  assert.equal(result.messageId, short.id);
+  assert.equal(result.unread, true);
+  assert.equal(queue.markTaskResultsRead([{ id: short.id, sessionId: short.sessionId, outcomeId: result.id }]), true);
   assert.equal(state(desktop), 'running');
   assert.equal(state(background), 'running');
   assert.equal(state(research), 'running');

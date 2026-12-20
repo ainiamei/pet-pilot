@@ -22,6 +22,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
     textReady: boolean; imageReady: boolean; visionReady: boolean;
     textModel: string; imageModel: string; visionModel: string;
   }>();
+  const [savingNotifications, setSavingNotifications] = useState(false);
   const [offlineRevision, setOfflineRevision] = useState(0);
   const [visionDownloading, setVisionDownloading] = useState(false);
   const [visionProgress, setVisionProgress] = useState('');
@@ -93,6 +94,29 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
             </button>
           ))}
         </div>
+      </section>
+      <section className="panel-card settings-appearance" aria-labelledby="task-notification-label">
+        <div>
+          <h2 id="task-notification-label">后台任务通知</h2>
+          <p className="settings-hint" id="task-notification-hint">
+            离开工作台后，任务结束、需要接管或等待审批时发送静音系统通知。只显示状态，点击查看任务动态。
+          </p>
+        </div>
+        <input className="task-notification-toggle" type="checkbox" aria-labelledby="task-notification-label" aria-describedby="task-notification-hint"
+          checked={settings.taskNotifications === true} aria-disabled={savingNotifications}
+          onChange={async (event) => {
+            if (savingNotifications) return;
+            const enabled = event.currentTarget.checked;
+            setSavingNotifications(true);
+            try {
+              const saved = await window.pilotAPI.updateSettings({ taskNotifications: enabled });
+              setSettings((current) => current ? { ...current, taskNotifications: saved.taskNotifications } : saved);
+            } catch {
+              flashBanner('通知设置未保存，请重试。');
+            } finally {
+              setSavingNotifications(false);
+            }
+          }} />
       </section>
       <section id="settings-model" className="panel-card">
         <h2>模型服务</h2>

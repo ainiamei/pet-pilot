@@ -1,3 +1,15 @@
+.settings-appearance .task-notification-toggle {
+  height: 24px;
+  width: 24px;
+  margin: 0;
+  cursor: pointer;
+}
+.settings-appearance:has(.task-notification-toggle) > div {
+  flex: 1 1 240px;
+}
+.wb-brand .presence-dot.unread {
+  background: var(--accent);
+}
 .wb-topbar .task-inbox-trigger {
   position: relative;
   margin-inline-end: 5px;
@@ -21,7 +33,8 @@
   color: var(--secondary);
   outline: 1px solid var(--canvas);
 }
-.task-inbox-trigger[data-attention='true'] > span {
+.task-inbox-trigger[data-attention='true'] > span,
+.task-inbox-trigger[data-unread='true'] > span {
   background: var(--primary);
   color: var(--primary-ink);
 }
@@ -109,6 +122,44 @@
 .task-inbox input::placeholder {
   color: var(--muted);
 }
+.task-inbox-controls,
+.task-inbox-controls [role='group'] {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.task-inbox-controls {
+  margin: 0 14px 8px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.task-inbox-controls button {
+  border: none;
+  color: var(--muted);
+  border-radius: 7px;
+  background: transparent;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.task-inbox-controls button:hover {
+  background: var(--hover);
+}
+.task-inbox-controls button[aria-pressed='true'] {
+  background: var(--raised);
+  color: var(--text);
+  font-weight: 600;
+}
+.task-inbox-controls .task-inbox-read {
+  color: var(--accent-text);
+  font-size: 12px;
+}
+.task-inbox-warning {
+  margin: 2px 20px 6px;
+  font-size: 13px;
+  color: var(--danger-text);
+}
 .task-inbox-list {
   overflow: auto;
   padding: 0 10px 12px;
@@ -147,7 +198,7 @@
   border: none;
   text-align: start;
 }
-.task-inbox-list button:is(:hover, :focus-visible) {
+.task-inbox-list button:enabled:is(:hover, :focus-visible) {
   background: var(--hover);
 }
 .task-inbox-list .wb-icon {
@@ -164,6 +215,26 @@
 .task-inbox-list [data-attention='true'] .task-kind {
   color: var(--accent-text);
   font-weight: 600;
+}
+.task-inbox-list button:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.task-inbox-list [data-unread='true'] .task-kind {
+  color: var(--success-text);
+  font-weight: 600;
+}
+.task-inbox-list [data-unread='true']:is([data-kind='failed'], [data-kind='unverified']) .task-kind {
+  color: var(--danger-text);
+}
+.task-inbox-list .result-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.task-inbox-list [data-unread='true'] .task-kind .wb-icon {
+  display: none;
 }
 .task-inbox-title {
   display: grid;
@@ -213,7 +284,7 @@
 }
 @media (max-width: 410px) {
   .task-inbox-list time {
-    display: none;
+    font-size: 11px;
   }
   .task-inbox-list button {
     gap: 6px;

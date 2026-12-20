@@ -489,6 +489,7 @@ export interface TakeoverGate {
 }
 
 export interface BackgroundTask {
+  outcome?: { id: string; messageId?: string; unread: boolean };
   checkpointMessageId?: string;
   queueVersion?: string;
   queueHeld?: boolean;
@@ -845,6 +846,7 @@ export interface ModelProfile {
 
 export interface AppSettings {
   workbenchTheme?: WorkbenchTheme;
+  taskNotifications?: boolean;
   morningBrief?: MorningBriefSettings;
   mail?: MailConnectorSettings;
   eventRules?: PersonalEventRule[];

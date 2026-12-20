@@ -27,7 +27,8 @@ export default function PersonalHubRoute({ model }: { model: WorkbenchState }) {
       {desktopAvailable && <TaskOperationsPanel jobs={model.backgroundTasks} macOS={permissions.platform === 'darwin'} rules={settings.eventRules ?? []}
         openSession={(job) => {
           const item = model.inbox.find((task) => task.id === job.id && task.sessionId === job.sessionId &&
-            task.version === job.queueVersion);
+            task.version === job.queueVersion) ?? model.results.find((result) => result.id === job.id &&
+            result.sessionId === job.sessionId && result.outcomeId === job.outcome?.id && result.messageId);
           if (item) return model.openTask(item);
           const session = sessions.find((entry) => entry.id === job.sessionId);
           if (session) useSession(session);

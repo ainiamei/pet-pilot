@@ -55,6 +55,22 @@
   background: var(--accent-bg);
 }
 
+.thread-task[data-unread='true'] {
+  color: var(--success-text);
+}
+
+.thread-task[data-unread='true']:is([data-kind='failed'], [data-kind='unverified']) {
+  color: var(--danger-text);
+}
+
+.thread-task[data-unread='true'] .wb-icon {
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  width: 15px;
+  height: 15px;
+  stroke-width: 2.6;
+}
+
 .thread-task:hover {
   color: var(--text);
   background: var(--hover);

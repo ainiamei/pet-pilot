@@ -56,6 +56,7 @@ import { sameDraftQuotes } from '../shared/workbenchDrafts';
 import { recordRegression } from './agent/regressionFeedback';
 import { queueHarnessReplay } from './agent/harnessLearning';
 import { chatMode } from './agent/queuedTurns';
+import { TaskAlerts } from './agent/taskAlerts';
 import { LiveCommands } from './agent/liveCommands';
 import { readGeneratedImage } from './agent/localImageTurn';
 import { HarnessMemory } from './agent/harnessMemory';
@@ -645,6 +646,7 @@ function createWorkbenchWindow(showImmediately = true): void {
   });
   workbenchWindow.webContents.on('render-process-gone', () => workbenchDrafts.flushSync());
 
+  workbenchWindow.on('focus', () => taskAlerts.dismiss());
   workbenchWindow.on('close', (e) => {
     workbenchDrafts.flushSync();
     if (!isQuitting) {
@@ -656,6 +658,26 @@ function createWorkbenchWindow(showImmediately = true): void {
 
   loadRendererPage(workbenchWindow, 'workbench');
 }
+
+const taskAlerts = new TaskAlerts(
+  () => !isQuitting && store.getSettings().taskNotifications === true &&
+    (!workbenchWindow || workbenchWindow.isDestroyed() || !workbenchWindow.isFocused()) && Notification.isSupported(),
+  (body, open) => {
+    const notification = new Notification({ title: 'PetPilot · 任务动态', body, silent: true });
+    notification.once('click', open);
+    notification.show();
+    return () => notification.close();
+  },
+  () => {
+    if (isQuitting) return;
+    createWorkbenchWindow(true);
+    const contents = workbenchWindow?.webContents;
+    if (!contents) return;
+    const navigate = () => contents.send('pet:command', { type: 'openTaskActivity' });
+    if (contents.isLoadingMainFrame()) contents.once('did-finish-load', navigate);
+    else navigate();
+  }
+);
 
 function openWorkbenchSettings(): void {
   createWorkbenchWindow(true);
@@ -1372,6 +1394,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     const prevGhost = store.getSettings().pet.ghostMode;
     const wasVisible = store.getSettings().pet.visible !== false;
     const updated = store.updateSettings(patch);
+    if (updated.taskNotifications !== true) taskAlerts.dismiss();
     if (patch.ai && !useBundledText(updated.ai)) releaseIdleBundledText();
     if (patch.pet) wakePetSimulation?.();
     if (patch.workbenchTheme) {
@@ -1859,6 +1882,8 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
   });
   ipcMain.handle('pilot:get-live-command', (event, sessionId: unknown, messageId: unknown) =>
     fromWorkbench(event) ? liveCommands.read(sessionId, messageId) : null);
+  ipcMain.handle('pilot:mark-task-results-read', (event, targets: unknown) =>
+    canAccessDrafts(event) && durableTasks.markTaskResultsRead(targets));
   ipcMain.handle('pilot:get-queued-turns', (event, sessionId: unknown) =>
     fromWorkbench(event) ? durableTasks.getQueuedTurns(sessionId) : { ok: false, error: '请在工作台查看排队消息。' });
   ipcMain.handle('pilot:change-queued-turn', (event, input: unknown) =>
@@ -2658,6 +2683,7 @@ app.whenReady().then(() => {
       syncDockPresence(currentPresence);
       broadcastToAll('pilot:presence', currentPresence);
       if (state.pendingApproval) remoteGateway?.approval(state.pendingApproval);
+      taskAlerts.updatePresence(currentPresence);
     },
     onSessionUpdate: (session: AgentSession) => {
       broadcastToAll('pilot:session-updated', session);
@@ -2715,7 +2741,10 @@ app.whenReady().then(() => {
       });
       return job.owner ? remoteGateway.runPersisted(job.owner, job.sessionId, job.createdAt, run, isolatedTask(job.mode)) : run();
     },
-    changed: (jobs) => broadcastToAll('pilot:background-updated', jobs),
+    changed: (jobs) => {
+      broadcastToAll('pilot:background-updated', jobs);
+      taskAlerts.updateTasks(jobs);
+    },
     retireTakeover: (sessionId, messageId) => {
       for (const worker of Object.values(workers)) worker.cancelTakeover(sessionId, messageId);
       if (currentPresence.phase !== 'awaiting_user' || currentPresence.sessionId !== sessionId ||

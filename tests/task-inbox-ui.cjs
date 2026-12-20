@@ -92,13 +92,38 @@ function fixture(scratch) {
       createdAt: 1
     }
   };
-  const permissions = { platform: process.platform, accessibility: true, screenRecording: true };
   const actions = [];
   const reads = [];
   const gate = Promise.withResolvers();
+  return {
+    sessions: [session('draft'), approval, waiting, running],
+    tasks,
+    running,
+    presence,
+    gate,
+    actions,
+    reads,
+    handlers: {
+      'pilot:cancel-background-task': (_, id, target) => {
+        actions.push({ id, target });
+        return true;
+      },
+      'pilot:get-queued-turns': async (_, sessionId) => {
+        reads.push(sessionId);
+        await gate.promise;
+        return { ok: true, turns: turns.filter((turn) => turn.sessionId === sessionId) };
+      }
+    }
+  };
+}
+
+// Both task suites load a fresh workbench with the production preload and isolated IPC.
+async function runTaskWorkbench(win, root, scratch, copied, scenario, exercise) {
+  const { sessions, tasks, actions, presence = { phase: 'idle', statusText: '' } } = scenario;
+  const permissions = { platform: process.platform, accessibility: true, screenRecording: true };
   const handlers = {
     'pilot:get-init-state': () => ({
-      sessions: [session('draft'), approval, waiting, running],
+      sessions,
       presence,
       permissions,
       settings: {
@@ -112,20 +137,18 @@ function fixture(scratch) {
       }
     }),
     'pilot:background-tasks': () => tasks,
-    'pilot:cancel-background-task': (_, id, target) => {
-      actions.push({ id, target });
-      return true;
-    },
-    'pilot:get-queued-turns': async (_, sessionId) => {
-      reads.push(sessionId);
-      await gate.promise;
-      return { ok: true, turns: turns.filter((turn) => turn.sessionId === sessionId) };
-    },
     'pilot:license-status': () => ({ activated: true }),
     'pilot:check-permissions': () => permissions,
     'pilot:mail-connection': () => ({ provider: 'off', port: 993 })
   };
-  for (const name of ['resolve-approval', 'resume-task', 'change-queued-turn', 'send-prompt', 'stop-run']) {
+  for (const name of [
+    'resolve-approval',
+    'resume-task',
+    'change-queued-turn',
+    'cancel-background-task',
+    'send-prompt',
+    'stop-run'
+  ]) {
     handlers['pilot:' + name] = () => {
       actions.push(name);
       return false;
@@ -157,12 +180,8 @@ function fixture(scratch) {
     'inbox-list'
   ])
     handlers['pilot:' + name] = () => null;
-  return { tasks, running, presence, handlers, gate, actions, reads };
-}
-
-module.exports = async function checkTaskInbox(win, root, scratch, copied) {
+  Object.assign(handlers, scenario.handlers);
   const wc = win.webContents;
-  const { tasks, running, presence, handlers, gate, actions, reads } = fixture(scratch);
   const initialCopies = copied.length;
   const js = (source) => wc.executeJavaScript(source);
   const until = async (source) => {
@@ -240,6 +259,25 @@ module.exports = async function checkTaskInbox(win, root, scratch, copied) {
     await js("el('.composer-textarea').focus()");
     await input('insertText', { text: '这里保留未发送草稿' });
     await until("el('.composer-textarea').value==='这里保留未发送草稿'");
+    await exercise({ js, until, input, key, activate, open, row, go, focus, send });
+    if (sidebarHidden !== (await js("el('#workbench-sidebar').hidden"))) {
+      await activate(sidebarHidden ? 'button[aria-label="隐藏侧边栏"]' : 'button[aria-label="显示侧边栏"]');
+    }
+    assert.deepEqual(actions, []);
+    assert.equal(copied.length, initialCopies);
+  } finally {
+    scenario.gate?.resolve();
+    for (const name of Object.keys(handlers)) ipcMain.removeHandler(name);
+    await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false });
+    wc.debugger.detach();
+  }
+}
+
+module.exports = async function checkTaskInbox(win, root, scratch, copied) {
+  const scenario = fixture(scratch);
+  const { tasks, running, presence, gate, actions, reads } = scenario;
+  await runTaskWorkbench(win, root, scratch, copied, scenario, async (ui) => {
+    const { js, until, input, key, activate, open, row, go, focus, send } = ui;
     await activate('.settings-nav');
     await until("!!el('.settings-page')");
     await activate('button[aria-label="隐藏侧边栏"]');
@@ -361,23 +399,16 @@ module.exports = async function checkTaskInbox(win, root, scratch, copied) {
     await go('first', 'takeover');
     await focus('#turn-queue-list li[data-turn-id="first"]');
 
-    wc.send('pet:command', { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: 'draft' });
+    win.webContents.send('pet:command', { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: 'draft' });
     await until("activeSession()==='draft' && el('.composer-textarea')?.value==='这里保留未发送草稿'");
     send('background-updated', []);
     await open();
     await until("!el('.task-inbox [data-task-id]') && el('.task-inbox')?.textContent.includes('当前没有')");
     await key('Escape');
     await focus('.task-inbox-trigger');
-    if (!sidebarHidden) await activate('button[aria-label="显示侧边栏"]');
-    assert.deepEqual(actions, []);
-    assert.equal(copied.length, initialCopies);
-    console.log(
-      'PASS Task inbox returns focus, preserves drafts and targets the exact approval, checkpoint and paused rows, cancelling only on explicit confirmation'
-    );
-  } finally {
-    gate.resolve();
-    for (const name of Object.keys(handlers)) ipcMain.removeHandler(name);
-    await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false });
-    wc.debugger.detach();
-  }
+  });
+  console.log(
+    'PASS Task inbox returns focus, preserves drafts and targets the exact approval, checkpoint and paused rows, cancelling only on explicit confirmation'
+  );
 };
+module.exports.runTaskWorkbench = runTaskWorkbench;

@@ -44,14 +44,15 @@ export const WorkbenchApp: React.FC = () => {
     totalPluginTools, vadCallbacksRef, workspaceName, workspacePath,
   } = model;
 
+  const unreadCount = model.results.filter((item) => item.unread).length;
   return (
     <div className={`wb-shell ${activeNav !== 'tasks' || !showInspector ? 'no-inspector' : ''} ${sidebarOpen ? '' : 'sidebar-closed'}`}>
       <aside className="wb-sidebar" id="workbench-sidebar" aria-label="PetPilot 侧栏" hidden={!sidebarOpen}>
         <div className="wb-brand">
           <span className="wb-brand-logo"><WorkbenchIcon name="pet_studio" /></span>
           <span className="wb-brand-title">PetPilot</span>
-          <span className={`presence-dot ${isBusy || model.inbox.length ? 'busy' : ''}`}
-            title={model.inbox.length ? model.inbox.length + ' 项任务' : isBusy ? '正在运行' : '空闲'} />
+          <span className={`presence-dot ${isBusy || model.inbox.length ? 'busy' : unreadCount ? 'unread' : ''}`}
+            title={unreadCount ? unreadCount + ' 项未读结果' : model.inbox.length ? model.inbox.length + ' 项任务' : isBusy ? '正在运行' : '空闲'} />
         </div>
 
         <button type="button" className="new-chat-button sidebar-new-chat" aria-label="新聊天" title="新聊天"

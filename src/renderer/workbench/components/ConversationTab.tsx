@@ -14,6 +14,7 @@ import { clipboardImageFiles, storePastedImage } from '../../shared/pastedImages
 import { copyText } from '../../shared/copyText';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { ToolbarButton, describeToolCall } from '../useWorkbenchState';
+import { useVisibleResults } from './useVisibleResults';
 import { WindowedMessage } from './WindowedMessage';
 import { useChatFind, type TranscriptJump } from './ChatFind';
 import { HunkApprovalModal } from './HunkApprovalModal';
@@ -462,13 +463,27 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     requestedApproval.current = undefined;
   }, [currentSessionId, approval?.id]);
   const find = useChatFind({ session: currentSession, scroller, composerInput, jump, onJumpHandled });
+  const visibleResults = React.useMemo(() => {
+    const markers = (model.results ?? []).flatMap((result) =>
+      result.sessionId === currentSessionId && result.unread && result.messageId
+        ? [{ messageId: result.messageId, outcomeId: result.outcomeId }] : []);
+    return { markers, byMessage: new Map(markers.map((item) => [item.messageId, item.outcomeId])) };
+  }, [model.results, currentSessionId]);
+  useVisibleResults(scroller, currentSessionId, visibleResults.markers, (ids) => {
+    const seen = model.results.filter((result) => result.sessionId === currentSessionId &&
+      result.unread && ids.includes(result.outcomeId));
+    void model.markResultsRead(seen).then((ok) => {
+      if (!ok) flashBanner('未能保存已读状态，请在任务动态中重试。');
+    });
+  });
   const taskFocus = model.taskFocus?.sessionId === currentSessionId ? model.taskFocus : undefined;
   useLayoutEffect(() => {
     const viewport = scroller.current;
     if (!taskFocus || !viewport) return;
     if (find.bar) find.dismiss();
     if (taskFocus.queue) return;
-    if (!model.inbox.some((item) => taskKey(item) === taskKey(taskFocus))) {
+    const rows = taskFocus.outcomeId ? model.results : model.inbox;
+    if (!rows.some((item) => taskKey(item) === taskKey(taskFocus))) {
       flashBanner('任务状态已变化，请重新查看任务动态。');
       return;
     }
@@ -477,13 +492,15 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       : undefined;
     const element = taskFocus.approvalId
       ? (taskFocus.approvalId === approval?.id ? approvalCard.current : undefined)
-      : row?.querySelector<HTMLElement>('.turn-recovery') ?? row;
+      : taskFocus.outcomeId ? row : row?.querySelector<HTMLElement>('.turn-recovery') ?? row;
     if (!element) {
       flashBanner(taskFocus.kind === 'queued' ? '任务排队中，开始后会显示进度。' : '请在当前会话核对任务进度。');
       return;
     }
     const position = () => {
-      element.scrollIntoView({ block: element.clientHeight > viewport.clientHeight ? 'start' : 'center' });
+      const body = taskFocus.outcomeId ? element.querySelector<HTMLElement>('.md-content:not(.resume-markdown)') : undefined;
+      const content = body ?? element;
+      content.scrollIntoView({ block: content.clientHeight > viewport.clientHeight ? 'start' : 'center' });
       const nearTail = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 12;
       followTail.current = nearTail;
       setAwayFromTail(!nearTail);
@@ -667,7 +684,8 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
               {!msg.inherited && msg.sourceQuotes?.length ? <SourceQuotes quotes={msg.sourceQuotes} sessionId={currentSession.id} /> : null}
               <BranchLinks model={model} messageId={msg.id} />
             </> : (
-              <div className="msg-assistant">
+              <div className="msg-assistant" data-outcome-id={msg.runStatus !== 'running' &&
+                !msg.inherited ? visibleResults.byMessage.get(msg.id) : undefined}>
                 {(msg.routeBadge || msg.bundledInference) && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, opacity: 0.72, marginBottom: 4 }}>
                     <span className="tier-tag">{msg.routeBadge || (msg.bundledInference ? '🟢 本地 Qwen3.5-4B' : '')}</span>

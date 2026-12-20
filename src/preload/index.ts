@@ -311,6 +311,8 @@ const pilotAPI = {
   reopenCheckpointPage: (sessionId: string, assistantMessageId: string) =>
     ipcRenderer.invoke('pilot:reopen-checkpoint-page', { sessionId, assistantMessageId }),
   backgroundTasks: () => ipcRenderer.invoke('pilot:background-tasks'),
+  markTaskResultsRead: async (targets: { id: string; sessionId: string; outcomeId: string }[]): Promise<boolean> =>
+    (await ipcRenderer.invoke('pilot:mark-task-results-read', targets)) === true,
   getQueuedTurns: (sessionId: string): Promise<QueueResult> => ipcRenderer.invoke('pilot:get-queued-turns', sessionId),
   changeQueuedTurn: (input: QueueChange): Promise<QueueResult> => ipcRenderer.invoke('pilot:change-queued-turn', input),
   onBackgroundTasks: (cb: (tasks: unknown) => void) => {

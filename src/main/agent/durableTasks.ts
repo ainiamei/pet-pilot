@@ -6,6 +6,7 @@ import {
   type AgentSession,
   type BackgroundTask,
   type BrowserProfile,
+  type ChatMessage,
   type ChatQuickAction,
   type ExecutionMode,
   type RemoteProvider,
@@ -158,6 +159,65 @@ function validJob(item: unknown): item is StoredTask {
   );
 }
 
+function hasResult(job: BackgroundTask) {
+  return job.status === 'completed' || job.status === 'failed';
+}
+
+/** A missing or damaged read receipt must not prevent loading the execution queue. */
+function savedOutcome(job: StoredTask): BackgroundTask['outcome'] {
+  const value = job.outcome;
+  if (
+    !hasResult(job) ||
+    !value ||
+    typeof value.id !== 'string' ||
+    !value.id ||
+    typeof value.unread !== 'boolean'
+  )
+    return;
+  return {
+    id: value.id,
+    unread: value.unread,
+    ...(typeof value.messageId === 'string' && value.messageId ? { messageId: value.messageId } : {})
+  };
+}
+
+function newOutcome(job: StoredTask, reply?: ChatMessage): BackgroundTask['outcome'] {
+  if (!hasResult(job)) return;
+  // A failure before a reply (e.g. a missing workspace) still has an outcome,
+  // but must not point to a different attempt or an unrelated conversation turn.
+  const link =
+    reply &&
+    !reply.inherited &&
+    reply.role === 'assistant' &&
+    reply.executionId === job.id &&
+    typeof reply.id === 'string' &&
+    reply.id &&
+    reply.id !== job.resume &&
+    (job.status === 'completed'
+      ? reply.runStatus === 'completed' || reply.runStatus === 'answered'
+      : reply.requiresForegroundApproval ||
+        reply.runStatus === 'failed' ||
+        reply.runStatus === 'needs_verification' ||
+        reply.runStatus === 'partially_completed');
+  return { id: randomUUID(), unread: true, ...(link ? { messageId: reply.id } : {}) };
+}
+
+function isReadTarget(target: unknown): target is { id: string; sessionId: string; outcomeId: string } {
+  return (
+    !!target &&
+    typeof target === 'object' &&
+    'id' in target &&
+    typeof target.id === 'string' &&
+    !!target.id &&
+    'sessionId' in target &&
+    typeof target.sessionId === 'string' &&
+    !!target.sessionId &&
+    'outcomeId' in target &&
+    typeof target.outcomeId === 'string' &&
+    !!target.outcomeId
+  );
+}
+
 export class DurableTasks {
   private jobs: StoredTask[];
   private timer?: ReturnType<typeof setInterval>;
@@ -191,11 +251,13 @@ export class DurableTasks {
         requestIds.add(requestId);
       }
       if (job.status !== 'running') continue;
-      this.recover(job);
+      const reply = this.recover(job);
+      job.outcome = newOutcome(job, reply);
       job.queueVersion = randomUUID();
       if (this.settled(job)) this.jobs = settleFollowers(this.jobs, job, this.checkpoint(job));
     }
     for (const job of this.jobs) {
+      if (job.outcome !== undefined) job.outcome = savedOutcome(job);
       if ((job.status === 'queued' || job.status === 'waiting') && !job.queueVersion) {
         job.queueVersion = randomUUID();
       }
@@ -218,6 +280,7 @@ export class DurableTasks {
           updatedAt,
           detail: this.pendingResults.has(id) ? '执行已结束，正在重试保存结果。' : detail,
           lane: taskLane(mode),
+          ...(job.outcome ? { outcome: { ...job.outcome } } : {}),
           ...(status === 'waiting' && job.resume ? { checkpointMessageId: job.resume } : {}),
           ...(status === 'queued' || status === 'running' || status === 'waiting'
             ? { queueVersion: job.queueVersion }
@@ -226,6 +289,40 @@ export class DurableTasks {
         };
       })
       .reverse();
+  }
+
+  markTaskResultsRead(targets: unknown): boolean {
+    if (!Array.isArray(targets) || !targets.length) return false;
+    const byId = new Map(this.jobs.map((job) => [job.id, job]));
+    const unread = new Set<StoredTask>();
+    let matched = true;
+    for (const target of targets) {
+      if (!isReadTarget(target)) return false;
+      const job = byId.get(target.id);
+      if (
+        !job ||
+        !hasResult(job) ||
+        job.sessionId !== target.sessionId ||
+        job.outcome?.id !== target.outcomeId
+      ) {
+        matched = false;
+      } else if (job.outcome.unread) {
+        unread.add(job);
+      }
+    }
+    if (!unread.size) return matched;
+    try {
+      // Do not version or re-order jobs for an acknowledgement. Publish only
+      // after the same durable write as the rest of the queue has succeeded.
+      this.save(
+        this.jobs.map((job) =>
+          unread.has(job) && job.outcome ? { ...job, outcome: { ...job.outcome, unread: false } } : job
+        )
+      );
+      return matched;
+    } catch {
+      return false;
+    }
   }
 
   getQueuedTurns(sessionId: unknown): QueueResult {
@@ -307,6 +404,7 @@ export class DurableTasks {
       updatedAt: at,
       queueVersion: randomUUID()
     };
+    delete job.outcome;
     this.save([...this.jobs, job]);
     this.requestDrain();
     return job;
@@ -468,9 +566,11 @@ export class DurableTasks {
     job: StoredTask,
     status: StoredTask['status'],
     detail?: string,
-    patch: Partial<StoredTask> = {}
+    patch: Partial<StoredTask> = {},
+    reply?: ChatMessage
   ) {
     const next = versioned(job, { ...patch, status, detail });
+    next.outcome = newOutcome(next, reply);
     const settles =
       status === 'failed' || (status !== 'queued' && (job.status === 'running' || job.resume || job.retries));
     const checkpoint = settles ? this.checkpoint(job) : undefined;
@@ -556,11 +656,11 @@ export class DurableTasks {
       job.status = 'failed';
       job.detail = FOREGROUND_APPROVAL_MESSAGE;
       delete job.resume;
-      return;
+      return result;
     }
     if (result?.runStatus === 'completed' || result?.runStatus === 'answered') {
       job.status = 'completed';
-      return;
+      return result;
     }
     if (result?.runStatus === 'stopped' && !result.interruptedOnShutdown) {
       job.status = 'cancelled';
@@ -583,10 +683,12 @@ export class DurableTasks {
     } else {
       job.status = 'failed';
     }
+    return result;
   }
 
   private result(session: AgentSession | undefined, job: StoredTask) {
-    return session?.messages
+    if (session?.id !== job.sessionId) return;
+    return session.messages
       .slice()
       .reverse()
       .find((entry) => entry.role === 'assistant' && entry.executionId === job.id);
@@ -718,26 +820,32 @@ export class DurableTasks {
       this.change(job, 'failed', '原检查点已失效，已停止恢复。');
       return;
     }
+    const previous = job.retries ? this.result(this.deps.session(job.sessionId), job)?.id : job.resume;
+    const finish = (status: 'completed' | 'failed', reply?: ChatMessage, detail?: string) => {
+      const patch = reply?.requiresForegroundApproval ? { resume: undefined } : {};
+      this.change(job, status, detail, patch, reply?.id === previous ? undefined : reply);
+    };
     let session: AgentSession;
     try {
       session = await this.deps.execute(job);
     } catch {
-      if (this.result(this.deps.session(job.sessionId), job)?.requiresForegroundApproval === true) {
-        this.change(job, 'failed', FOREGROUND_APPROVAL_MESSAGE, { resume: undefined });
+      const reply = this.result(this.deps.session(job.sessionId), job);
+      if (reply?.requiresForegroundApproval === true) {
+        finish('failed', reply, FOREGROUND_APPROVAL_MESSAGE);
         return;
       }
       const resume = this.checkpoint(job);
       if (resume) this.change(job, 'waiting', '运行中断，请核对检查点。', { resume });
-      else this.change(job, 'failed', '任务执行中断。');
+      else finish('failed', reply, '任务执行中断。');
       return;
     }
     const reply = this.result(session, job);
     const ownCheckpoint =
       reply && session.checkpoint?.assistantMessageId === reply.id ? session.checkpoint : undefined;
     if (reply?.requiresForegroundApproval === true) {
-      this.change(job, 'failed', FOREGROUND_APPROVAL_MESSAGE, { resume: undefined });
+      finish('failed', reply, FOREGROUND_APPROVAL_MESSAGE);
     } else if (reply?.runStatus === 'completed' || reply?.runStatus === 'answered')
-      this.change(job, 'completed');
+      finish('completed', reply);
     else if (reply?.runStatus === 'stopped') this.change(job, 'cancelled');
     else if (
       reply?.runStatus === 'failed' &&
@@ -754,7 +862,7 @@ export class DurableTasks {
     } else if (ownCheckpoint) {
       this.change(job, 'waiting', ownCheckpoint.reason, { resume: ownCheckpoint.assistantMessageId });
     } else if (reply?.runStatus === 'needs_verification') {
-      this.change(job, 'failed', '交付已保留，有待确认项。');
-    } else this.change(job, 'failed', '没有可继续的检查点。');
+      finish('failed', reply, '交付已保留，有待确认项。');
+    } else finish('failed', reply, '没有可继续的检查点。');
   }
 }

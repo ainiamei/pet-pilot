@@ -1,6 +1,7 @@
 import { mentionsIn } from '../../shared/contextMention';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TaskInbox } from './components/TaskInbox';
+import { collectResults, readTargets, resultCandidates, threadActivity, type TaskResult } from './taskResults';
 import { collectInbox, taskKey, type InboxTask } from './taskInbox';
 import type {
 AgentSession,
@@ -236,11 +237,19 @@ export function useWorkbenchState() {
   const taskRevision = useRef(0);
   const [presence, setPresence] = useState<PetPresenceState>({ phase: 'idle', statusText: '' });
   const inbox = useMemo(() => collectInbox(sessions, backgroundTasks, presence), [sessions, backgroundTasks, presence]);
-  const threadTasks = useMemo(() => {
-    const primary = new Map<string, InboxTask>();
-    for (const task of inbox) if (!primary.has(task.sessionId)) primary.set(task.sessionId, task);
-    return primary;
-  }, [inbox]);
+  const candidates = useMemo(() => resultCandidates(backgroundTasks), [backgroundTasks]);
+  const results = useMemo(() => collectResults(sessions, candidates), [sessions, candidates]);
+  const threadTasks = useMemo(() => threadActivity(inbox, results), [inbox, results]);
+  const [activityRequest, requestActivity] = useState(0);
+  const markResultsRead = useCallback(async (items: readonly TaskResult[]) => {
+    const targets = readTargets(items);
+    if (!targets.length) return true;
+    try {
+      return await window.pilotAPI.markTaskResultsRead(targets) === true;
+    } catch {
+      return false;
+    }
+  }, []);
   const [permissions, setPermissions] = useState<SystemPermissions>({
     platform: 'darwin',
     accessibility: false,
@@ -691,6 +700,7 @@ export function useWorkbenchState() {
     });
 
     const unsubCmd = window.pilotAPI?.onPetCommand((cmd: any) => {
+      if (cmd?.type === 'openTaskActivity') requestActivity((n) => n + 1);
       if (cmd?.type === 'toggleWorkbenchSidebar') setSidebarOpen((open) => !open);
       if (cmd?.type === 'switchWorkbenchTab' && cmd.tab) {
         setActiveNav(cmd.tab);
@@ -1281,7 +1291,9 @@ export function useWorkbenchState() {
 
   const workspaceName = workspacePath.split(/[\\/]/).filter(Boolean).at(-1) || workspacePath;
   const openTask = (selected: InboxTask) => {
-    const target = inbox.find((item) => taskKey(item) === taskKey(selected));
+    const rows = selected.outcomeId ? results : inbox;
+    const target = rows.find((item) => taskKey(item) === taskKey(selected));
+    if (target?.outcomeId && !target.messageId) return requestActivity((n) => n + 1);
     if (!target) return flashBanner('任务状态已变化，请重新查看任务动态。');
     if (target.sessionId !== currentSessionId) setCurrentSessionId(target.sessionId);
     else {
@@ -1300,7 +1312,7 @@ export function useWorkbenchState() {
     <div className="toolbar-navigation" role="group" aria-label="工作台操作">
       <ToolbarButton icon="sidebar" label={sidebarOpen ? '隐藏侧边栏' : '显示侧边栏'}
         controls="workbench-sidebar" expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)} />
-      {desktopAvailable && <TaskInbox items={inbox} onSelect={openTask} />}
+      {desktopAvailable && <TaskInbox items={inbox} results={results} markRead={markResultsRead} request={activityRequest} onSelect={openTask} />}
       {!sidebarOpen && <button type="button" className="new-chat-button" disabled={!desktopAvailable} aria-label="新聊天"
         aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+N' : 'Control+N'} onClick={handleNewSession}>
         <WorkbenchIcon name="compose" /><span>新聊天</span>
@@ -1326,7 +1338,7 @@ export function useWorkbenchState() {
     openBlankDraft, savedDrafts, retryingPrompt, checkingDraft, draftStorage, resetUnreadable,
     manageSession, removeDraft, hasCurrentDraft: hasDraft(draft),
     branchAnchor, branchConversation, openRelatedSession,
-    inbox, threadTasks, backgroundTasks, taskFocus, openTask, finishQueueFocus,
+    inbox, results, markResultsRead, threadTasks, backgroundTasks, taskFocus, openTask, finishQueueFocus,
     savedSessionDrafts: new Set(Object.keys(drafts).filter(id => !isBlankDraftId(id) && hasDraft(drafts[id]))),
     clearCurrentDraft: () => { removeDraft(draftId); setResearchPlan(undefined); composerInput.current?.focus(); },
     missingSkill: Boolean(draft.skillId && !selectedSkill),

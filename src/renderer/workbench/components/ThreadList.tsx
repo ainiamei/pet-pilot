@@ -314,6 +314,7 @@ export function ThreadList({ model, onOpenArchive }: ThreadListProps) {
           const draft = model.savedSessionDrafts.has(session.id);
           const title = session.title || '未命名会话';
           const task = model.threadTasks?.get(session.id);
+          const taskHint = task && (task.unread ? '未读 · ' : '') + taskLabels[task.kind];
           return (
             <div
               key={session.id}
@@ -343,8 +344,10 @@ export function ThreadList({ model, onOpenArchive }: ThreadListProps) {
                 <button
                   type="button"
                   className="thread-task"
-                  title={taskLabels[task.kind]}
-                  aria-label={taskLabels[task.kind] + ' · ' + title}
+                  title={taskHint}
+                  aria-label={taskHint + ' · ' + title}
+                  data-unread={task.unread}
+                  data-kind={task.kind}
                   data-attention={needsAttention(task)}
                   onClick={() => {
                     if (compact) list.current?.hidePopover();
@@ -353,7 +356,15 @@ export function ThreadList({ model, onOpenArchive }: ThreadListProps) {
                 >
                   <WorkbenchIcon
                     name={
-                      needsAttention(task) ? 'inbox' : task.kind === 'running' ? 'activity' : 'memory_cron'
+                      task.unread
+                        ? task.kind === 'failed' || task.kind === 'unverified'
+                          ? 'alert'
+                          : 'check'
+                        : needsAttention(task)
+                          ? 'inbox'
+                          : task.kind === 'running'
+                            ? 'activity'
+                            : 'memory_cron'
                     }
                   />
                 </button>
