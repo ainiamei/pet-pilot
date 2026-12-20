@@ -112,6 +112,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
     await copy('[aria-label="复制回复"]', reply);
     await copy('[aria-label="复制补充要求"]', supplement);
     await copy('.copy-code-btn', code);
+    await checkRewindMenu(wc, js);
     await checkStreamingSelection(wc, js, select, copy);
   } finally {
     wc.debugger.detach();
@@ -149,6 +150,27 @@ async function activateWithEnter(wc, js, selector) {
       text: type === 'keyDown' ? '\r' : '',
       windowsVirtualKeyCode: 13
     });
+  }
+}
+
+async function checkRewindMenu(wc, js) {
+  const requests = [];
+  ipcMain.handle('pilot:turn-rewind', (_event, request) => {
+    requests.push(request);
+    return { ok: false, error: '已取消回溯。' };
+  });
+  try {
+    for (const mode of ['chat_only', 'code_only', 'both']) {
+      await js('delete document.body.dataset.notice');
+      await activateWithEnter(wc, js, '.reply-menu > summary');
+      await activateWithEnter(wc, js, '[data-rewind="' + mode + '"]');
+      for (let i = 0; i < 100 && !(await js('document.body.dataset.notice')); i++) await delay(15);
+      assert.equal(await js('document.body.dataset.notice'), '已取消回溯。');
+      assert.equal(await js("document.activeElement.matches('.reply-menu > summary')"), true);
+      assert.deepEqual(requests.splice(0), [{ sessionId: 'chat', messageId: 'reply', mode }]);
+    }
+  } finally {
+    ipcMain.removeHandler('pilot:turn-rewind');
   }
 }
 

@@ -818,29 +818,37 @@ async function main() {
       }
       if (line === '/rewind' || line.startsWith('/rewind ')) {
         const parts = line.split(/\s+/).slice(1);
-        if (parts.length === 0) {
-          process.stdout.write(`${core.formatRewindChecklist(rewindMgr.listCheckpoints())}\n`);
-          continue;
+        try {
+          if (parts.length === 0) {
+            process.stdout.write(`${core.formatRewindChecklist(rewindMgr.listCheckpoints())}\n`);
+            continue;
+          }
+          const turnIdx = Number(parts[0]);
+          if (!Number.isSafeInteger(turnIdx) || turnIdx < 1 || parts.length > 2) {
+            process.stdout.write('用法：/rewind [轮次编号] [both|code_only|chat_only]\n');
+            continue;
+          }
+          const mode = core.normalizeRewindMode(parts[1] || 'both');
+          const rw = rewindMgr.rewindToTurn(turnIdx, mode, thread.messages);
+          if (rw.ok && rw.restoredChat && Array.isArray(rw.restoredMessages)) {
+            thread.messages = rw.restoredMessages;
+            store.save(thread);
+          }
+          process.stdout.write(`${rw.summary}\n`);
+        } catch (error) {
+          process.stdout.write(`回溯未完成。\n${error.message}\n`);
         }
-        const turnIdx = Number(parts[0]);
-        if (!Number.isInteger(turnIdx) || turnIdx < 1) {
-          process.stdout.write('用法：/rewind [轮次编号] [both|code_only|chat_only]\n');
-          continue;
-        }
-        const mode = core.normalizeRewindMode(parts[1] || 'both');
-        const rw = rewindMgr.rewindToTurn(turnIdx, mode, thread.messages);
-        if (rw.ok && rw.restoredChat && Array.isArray(rw.restoredMessages)) {
-          thread.messages = rw.restoredMessages;
-          store.save(thread);
-        }
-        process.stdout.write(`${rw.summary}\n`);
         continue;
       }
       if (!baseUrl) {
         process.stdout.write('⚠️ 未配置 --base-url 或 PETPILOT_API_BASE，无法发送推理请求。\n');
         continue;
       }
-      rewindMgr.recordTurnCheckpoint({ label: line.slice(0, 80), messageCount: thread.messages.length });
+      try {
+        rewindMgr.recordTurnCheckpoint({ label: line.slice(0, 80), messageCount: thread.messages.length });
+      } catch (error) {
+        process.stdout.write(`未能保存本轮开始前的检查点。\n${error.message}\n`);
+      }
       const expandedSlash = line.startsWith('/') ? core.expandClaudeSlashCommand(line, effectiveCwd) : null;
       const effectivePrompt = expandedSlash?.matched && expandedSlash.expandedPrompt ? expandedSlash.expandedPrompt : line;
       if (expandedSlash?.matched && expandedSlash.command) {

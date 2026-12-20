@@ -369,11 +369,11 @@ const pilotAPI = {
   }) => ipcRenderer.invoke('pilot:project-memory-save', data),
   deleteProjectMemory: (data: { topic: string; scope?: 'user' | 'repo' }) =>
     ipcRenderer.invoke('pilot:project-memory-delete', data),
-  listTurnCheckpoints: (data: { sessionId: string; cwd?: string }) =>
+  listTurnCheckpoints: (data: { sessionId: string }) =>
     ipcRenderer.invoke('pilot:turn-checkpoints-list', data),
-  recordTurnCheckpoint: (data: { sessionId: string; label: string; cwd?: string }) =>
+  recordTurnCheckpoint: (data: { sessionId: string; label: string }) =>
     ipcRenderer.invoke('pilot:turn-checkpoint-record', data),
-  rewindTurn: (data: { sessionId: string; turnIndex: number; mode?: 'both' | 'code_only' | 'chat_only'; cwd?: string }) =>
+  rewindTurn: (data: { sessionId: string; messageId: string; mode: 'both' | 'code_only' | 'chat_only' }) =>
     ipcRenderer.invoke('pilot:turn-rewind', data),
   runDoctor: (data?: { cwd?: string }) => ipcRenderer.invoke('pilot:doctor-run', data),
   mapPermissionMode: (data: { mode: string }) => ipcRenderer.invoke('pilot:permission-mode-map', data),

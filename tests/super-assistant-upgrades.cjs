@@ -5327,17 +5327,18 @@ if (mode === 'session') {
     assert.match(fs.readFileSync(appFile, 'utf-8'), /VERSION = 3/);
     msgs = rwChat.restoredMessages;
 
-    // 2. code_only rewind to Turn 1: code restores to v1 + removes temp-gen.ts, messages remain 3
+    // 2. code_only rewind to Turn 1: code restores to v1, untracked files and messages stay intact
     const rwCode = mgr.rewindToTurn(1, normalizeRewindMode('code'), msgs);
     assert.equal(rwCode.ok, true);
     assert.equal(rwCode.restoredCode, true);
     assert.equal(rwCode.restoredChat, false);
     assert.match(fs.readFileSync(appFile, 'utf-8'), /VERSION = 1/);
-    assert.equal(fs.existsSync(tempGen), false);
-    assert.ok(rwCode.removedUntrackedFiles.includes('temp-gen.ts'));
+    assert.equal(fs.readFileSync(tempGen, 'utf8'), 'export const TEMP = true;\n');
+    assert.deepEqual(rwCode.removedUntrackedFiles, []);
+    assert.match(rwCode.summary, /cp_[\w-]+/);
     assert.equal(msgs.length, 3);
 
-    // 3. both rewind to Turn 1 after dirty edit: both code AND chat roll back atomically
+    // 3. both rewind to Turn 1 after dirty edit: both code AND chat roll back
     fs.writeFileSync(appFile, 'export const VERSION = 4;\n', 'utf-8');
     const rwBoth = mgr.rewindToTurn(1, 'both', msgs);
     assert.equal(rwBoth.ok, true);
@@ -5345,8 +5346,9 @@ if (mode === 'session') {
     assert.equal(rwBoth.restoredChat, true);
     assert.match(fs.readFileSync(appFile, 'utf-8'), /VERSION = 1/);
     assert.equal(rwBoth.restoredMessages.length, 1);
+    assert.equal(fs.readFileSync(tempGen, 'utf8'), 'export const TEMP = true;\n');
     assert.match(formatRewindChecklist([cp1, cp2]), /Implement v2/);
-    console.log('PASS 89. Dual-dimension /rewind checkpoints restore code, chat, or both atomically and clean post-checkpoint untracked files');
+    console.log('PASS 89. Dual-dimension /rewind restores code, chat, or both while keeping untracked files');
   }
 
   // 90. Claude Code Round 8 P2-5: 4-Tier Permission Modes & `petpilot doctor` Environment Health Check

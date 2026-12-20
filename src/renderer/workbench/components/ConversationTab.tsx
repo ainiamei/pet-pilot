@@ -208,26 +208,15 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
           ['code_only', '⏪ 仅回溯工作区代码'],
           ['chat_only', '⏪ 仅回溯对话历史']
         ] as const).map(([rwMode, rwLabel]) => (
-          <button key={rwMode} type="button" className="link-btn" onClick={async () => {
+          <button key={rwMode} type="button" data-rewind={rwMode} className="link-btn" disabled={model.turnRunning} onClick={async () => {
             closeMenu();
             try {
-              const cps = await window.pilotAPI.listTurnCheckpoints?.({ sessionId: session.id });
-              if (!Array.isArray(cps) || cps.length === 0) {
-                flashBanner('当前会话暂无已记录的 /rewind 检查点（发起新轮次时会自动记录）。');
-                return;
-              }
-              const msgIdx = session.messages.findIndex((m) => m.id === message.id);
-              const matched = [...cps].reverse().find((c: any) => typeof c.messageCount === 'number' && c.messageCount <= Math.max(0, msgIdx)) || cps[cps.length - 1];
-              const res = await window.pilotAPI.rewindTurn?.({
-                sessionId: session.id,
-                turnIndex: matched.turnIndex,
-                mode: rwMode
-              });
+              const res = await window.pilotAPI.rewindTurn({ sessionId: session.id, messageId: message.id, mode: rwMode });
               if (res?.ok) {
-                if (res.session) useSession(res.session);
-                flashBanner(res.summary || `⏪ 已完成回溯（#${matched.turnIndex}）`);
+                if (res.session?.id === session.id) useSession(res.session);
+                flashBanner(res.summary || '已回溯到本轮开始前。');
               } else {
-                flashBanner(res?.summary || res?.error || '回溯失败');
+                flashBanner(res?.error || '回溯失败。');
               }
             } catch (error) { flashBanner((error as Error).message); }
           }}>{rwLabel}</button>

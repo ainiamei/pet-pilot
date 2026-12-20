@@ -39,7 +39,7 @@ import {
   type ProjectMemoryCategory
 } from '../agent/projectAutoMemory';
 import { scaffoldCodexProject } from '../agent/projectScaffoldInit';
-import { normalizeRewindMode, TurnRewindManager, type RewindMode } from '../agent/turnRewindEngine';
+import { registerTurnRewindIpc } from './turnRewindIpc';
 import { registerGitReviewIpc } from './gitReviewIpc';
 import {
   deleteLifecycleHookRule,
@@ -347,43 +347,7 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
     }
   );
 
-  ipcMain.handle('pilot:turn-checkpoints-list', (_e, data: { sessionId: string; cwd?: string }) => {
-    const session = store.getSession(data.sessionId);
-    const ws = data.cwd || session?.currentCwd || session?.workspaceDir || store.getSettings().workspaceDir;
-    const mgr = new TurnRewindManager(ws, data.sessionId);
-    return mgr.listCheckpoints();
-  });
-
-  ipcMain.handle(
-    'pilot:turn-checkpoint-record',
-    (_e, data: { sessionId: string; label: string; cwd?: string }) => {
-      const session = store.getSession(data.sessionId);
-      const ws = data.cwd || session?.currentCwd || session?.workspaceDir || store.getSettings().workspaceDir;
-      const mgr = new TurnRewindManager(ws, data.sessionId);
-      return mgr.recordTurnCheckpoint({
-        label: data.label,
-        messageCount: session?.messages?.length || 0
-      });
-    }
-  );
-
-  ipcMain.handle(
-    'pilot:turn-rewind',
-    (_e, data: { sessionId: string; turnIndex: number; mode?: RewindMode; cwd?: string }) => {
-      const session = store.getSession(data.sessionId);
-      const ws = data.cwd || session?.currentCwd || session?.workspaceDir || store.getSettings().workspaceDir;
-      const mgr = new TurnRewindManager(ws, data.sessionId);
-      const mode = normalizeRewindMode(data.mode);
-      const res = mgr.rewindToTurn(data.turnIndex, mode, session?.messages || []);
-      if (res.ok && session && res.restoredChat && Array.isArray(res.restoredMessages)) {
-        session.messages = res.restoredMessages;
-        session.updatedAt = Date.now();
-        store.upsertSession(session, true);
-        broadcastToAll('pilot:session-updated', session);
-      }
-      return { ...res, session };
-    }
-  );
+  registerTurnRewindIpc(deps);
 
   ipcMain.handle(
     'pilot:audit-trail-query',

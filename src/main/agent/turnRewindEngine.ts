@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { writeJsonAtomicSync } from '../store/atomicPersistence';
 import { executeGitOpsTool } from './tools/gitOpsTool';
 
 export type RewindMode = 'both' | 'code_only' | 'chat_only';
@@ -13,6 +14,7 @@ export interface TurnCheckpoint {
   messageCount: number;
   gitCheckpointId?: string;
   gitSha?: string;
+  /** @deprecated Read only for compatibility with old records. */
   untrackedFiles?: string[];
 }
 
@@ -22,6 +24,7 @@ export interface RewindResult<TMessage = unknown> {
   turnIndex: number;
   restoredCode: boolean;
   restoredChat: boolean;
+  /** @deprecated Rewind never removes untracked files. */
   removedUntrackedFiles: string[];
   restoredMessages?: TMessage[];
   summary: string;
@@ -34,109 +37,181 @@ function getGitTopLevel(cwd: string): string | null {
       cwd,
       encoding: 'utf-8',
       timeout: 5000,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe']
-    }).trim();
+    }).replace(/\r?\n$/, '');
   } catch {
     return null;
   }
 }
 
-function listUntrackedFiles(repoRoot: string): string[] {
-  try {
-    const out = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], {
-      cwd: repoRoot,
-      encoding: 'utf-8',
-      timeout: 5000,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    return out
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
 export function normalizeRewindMode(raw?: string): RewindMode {
-  const v = String(raw || 'both').trim().toLowerCase();
+  const v = String(raw === undefined ? 'both' : raw)
+    .trim()
+    .toLowerCase();
   if (v === 'code' || v === 'code_only' || v === 'code-only') return 'code_only';
   if (v === 'chat' || v === 'chat_only' || v === 'chat-only' || v === 'conversation') return 'chat_only';
-  return 'both';
+  if (v === 'both') return 'both';
+  throw new Error('未知的回溯模式，请指定 both、code_only 或 chat_only。');
 }
 
-/**
- * Claude Code-style dual-dimension checkpoint manager (`/rewind`):
- * Captures a zero-disruption Git working-tree snapshot + conversation message offset
- * before each user turn, enabling atomic rollback in `both`, `code_only`, or `chat_only` modes.
- */
+const historyLimit = 60;
+const checkpointId = /^cp_[a-zA-Z0-9_-]{1,128}$/;
+const gitObject = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+
+function isRecord(data: unknown): data is Record<string, unknown> {
+  return typeof data === 'object' && data !== null && !Array.isArray(data);
+}
+
+function validDate(value: unknown) {
+  return (
+    typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value
+  );
+}
+
+function validCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validRow(row: unknown): row is TurnCheckpoint {
+  if (
+    !isRecord(row) ||
+    !validCount(row.turnIndex) ||
+    row.turnIndex < 1 ||
+    !validCount(row.messageCount) ||
+    typeof row.label !== 'string' ||
+    !row.label.trim() ||
+    row.label.length > 120 ||
+    !validDate(row.createdAt)
+  )
+    return false;
+  if (
+    row.untrackedFiles !== undefined &&
+    (!Array.isArray(row.untrackedFiles) || !row.untrackedFiles.every((item) => typeof item === 'string'))
+  )
+    return false;
+  if (row.gitCheckpointId === undefined && row.gitSha === undefined) return true;
+  return (
+    typeof row.gitCheckpointId === 'string' &&
+    checkpointId.test(row.gitCheckpointId) &&
+    typeof row.gitSha === 'string' &&
+    gitObject.test(row.gitSha)
+  );
+}
+
+function messageOf(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** A session's chat offsets and tracked working-tree snapshots share one timeline. */
 export class TurnRewindManager {
   private readonly workspaceDir: string;
-  private readonly sessionId: string;
   private readonly filePath: string;
 
-  constructor(workspaceDir: string, sessionId: string, opts?: { storageDir?: string }) {
+  constructor(
+    workspaceDir: string,
+    private readonly sessionId: string,
+    opts?: { storageDir?: string }
+  ) {
+    if (!sessionId?.trim()) throw new Error('回溯检查点需要有效的会话编号。');
     this.workspaceDir = path.resolve(workspaceDir || process.cwd());
-    this.sessionId = sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'default';
     const baseDir = opts?.storageDir || path.join(os.homedir(), '.petpilot', 'checkpoints');
-    fs.mkdirSync(baseDir, { recursive: true });
-    this.filePath = path.join(baseDir, `${this.sessionId}.json`);
+    // Only sanitize the file name. The stored session must match the original identifier.
+    this.filePath = path.join(baseDir, sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_') + '.json');
+  }
+
+  private readFile(): string | undefined {
+    const info = fs.lstatSync(this.filePath, { throwIfNoEntry: false });
+    if (!info) return;
+    if (!info.isFile()) throw new Error('检查点存储路径不是普通文件。');
+    return fs.readFileSync(this.filePath, 'utf8');
+  }
+
+  private load() {
+    const raw = this.readFile();
+    const checkpoints: TurnCheckpoint[] = [];
+    if (raw === undefined) return { raw, checkpoints };
+    const damaged = new Error('检查点文件损坏或版本不支持，已停止回溯并保留原文件。');
+    let data: unknown;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw damaged;
+    }
+    if (
+      !isRecord(data) ||
+      data.version !== 1 ||
+      !validDate(data.updatedAt) ||
+      !Array.isArray(data.checkpoints) ||
+      data.checkpoints.length > historyLimit
+    )
+      throw damaged;
+    if (data.sessionId !== this.sessionId) throw new Error('检查点属于其他会话，请切回原会话。');
+    if (
+      data.workspaceDir !== this.workspaceDir ||
+      (data.workspaceRealPath !== undefined &&
+        data.workspaceRealPath !== fs.realpathSync.native(this.workspaceDir))
+    ) {
+      throw new Error('当前工作区与检查点不匹配，请切回原工作树。');
+    }
+    for (const row of data.checkpoints) {
+      if (!validRow(row) || row.turnIndex <= (checkpoints.at(-1)?.turnIndex ?? 0)) throw damaged;
+      const { turnIndex, label, createdAt, messageCount, gitCheckpointId, gitSha } = row;
+      checkpoints.push({ turnIndex, label, createdAt, messageCount, gitCheckpointId, gitSha });
+    }
+    return { raw, checkpoints };
   }
 
   listCheckpoints(): TurnCheckpoint[] {
-    try {
-      if (!fs.existsSync(this.filePath)) return [];
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf-8'));
-      return Array.isArray(parsed?.checkpoints) ? parsed.checkpoints : [];
-    } catch {
-      return [];
+    return this.load().checkpoints;
+  }
+
+  private save(checkpoints: TurnCheckpoint[], previous: string | undefined) {
+    if (this.readFile() !== previous) throw new Error('检查点记录已变化，请刷新后重试。');
+    writeJsonAtomicSync(
+      this.filePath,
+      {
+        version: 1,
+        sessionId: this.sessionId,
+        workspaceDir: this.workspaceDir,
+        workspaceRealPath: fs.realpathSync.native(this.workspaceDir),
+        updatedAt: new Date().toISOString(),
+        checkpoints: checkpoints.slice(-historyLimit)
+      },
+      { durable: true, backup: false }
+    );
+  }
+
+  recordTurnCheckpoint(input: { label: string; messageCount: number; chatOnly?: boolean }): TurnCheckpoint {
+    const { raw, checkpoints } = this.load();
+    const turnIndex = (checkpoints.at(-1)?.turnIndex ?? 0) + 1;
+    if (
+      !Number.isSafeInteger(turnIndex) ||
+      !validCount(input.messageCount) ||
+      typeof input.label !== 'string'
+    ) {
+      throw new Error('检查点轮次、名称或消息数量无效。');
     }
-  }
-
-  private saveCheckpoints(checkpoints: TurnCheckpoint[]): void {
-    const payload = {
-      version: 1,
-      sessionId: this.sessionId,
-      workspaceDir: this.workspaceDir,
-      updatedAt: new Date().toISOString(),
-      checkpoints: checkpoints.slice(-60)
+    let cp: TurnCheckpoint = {
+      turnIndex,
+      label: input.label.trim().slice(0, 120) || 'Turn #' + turnIndex,
+      createdAt: new Date().toISOString(),
+      messageCount: input.messageCount
     };
-    fs.writeFileSync(this.filePath, JSON.stringify(payload, null, 2), 'utf-8');
-  }
-
-  recordTurnCheckpoint(input: { label: string; messageCount: number }): TurnCheckpoint {
-    const existing = this.listCheckpoints();
-    const nextIndex = existing.length > 0 ? existing[existing.length - 1].turnIndex + 1 : 1;
-    const repoRoot = getGitTopLevel(this.workspaceDir);
-
-    let gitCheckpointId: string | undefined;
-    let gitSha: string | undefined;
-    let untrackedFiles: string[] | undefined;
-
+    const repoRoot = input.chatOnly ? null : getGitTopLevel(this.workspaceDir);
     if (repoRoot) {
-      const cpRes = executeGitOpsTool(
-        { action: 'checkpoint_save', label: `turn_${nextIndex}_${input.label.slice(0, 20)}` },
+      const result = executeGitOpsTool(
+        { action: 'checkpoint_save', label: 'turn_' + turnIndex + '_' + cp.label.slice(0, 20) },
         repoRoot
       );
-      if (cpRes.ok && cpRes.data) {
-        gitCheckpointId = String(cpRes.data.checkpointId || '');
-        gitSha = String(cpRes.data.sha || '');
+      if (result.ok) {
+        const candidate = { ...cp, gitCheckpointId: result.data?.checkpointId, gitSha: result.data?.sha };
+        if (!validRow(candidate) || !candidate.gitCheckpointId) throw new Error('Git 返回的检查点无效。');
+        cp = candidate;
       }
-      untrackedFiles = listUntrackedFiles(repoRoot);
     }
-
-    const cp: TurnCheckpoint = {
-      turnIndex: nextIndex,
-      label: input.label.trim().slice(0, 120) || `Turn #${nextIndex}`,
-      createdAt: new Date().toISOString(),
-      messageCount: Math.max(0, Math.floor(input.messageCount)),
-      gitCheckpointId,
-      gitSha,
-      untrackedFiles
-    };
-
-    existing.push(cp);
-    this.saveCheckpoints(existing);
+    checkpoints.push(cp);
+    this.save(checkpoints, raw);
     return cp;
   }
 
@@ -145,114 +220,69 @@ export class TurnRewindManager {
     mode: RewindMode,
     currentMessages: TMessage[]
   ): RewindResult<TMessage> {
-    const all = this.listCheckpoints();
-    const target = all.find((c) => c.turnIndex === turnIndex);
-    if (!target) {
-      return {
-        ok: false,
-        mode,
-        turnIndex,
-        restoredCode: false,
-        restoredChat: false,
-        removedUntrackedFiles: [],
-        summary: `未找到第 ${turnIndex} 轮检查点。`,
-        error: `Checkpoint #${turnIndex} not found`
-      };
-    }
-
     let restoredCode = false;
-    const removedUntrackedFiles: string[] = [];
-
-    if (mode === 'both' || mode === 'code_only') {
-      const repoRoot = getGitTopLevel(this.workspaceDir);
-      if (!repoRoot || !target.gitCheckpointId) {
-        if (mode === 'code_only') {
-          return {
-            ok: false,
-            mode,
-            turnIndex,
-            restoredCode: false,
-            restoredChat: false,
-            removedUntrackedFiles: [],
-            summary: `检查点 #${turnIndex} 不包含 Git 代码快照（非 Git 仓库）。`,
-            error: 'No Git snapshot recorded for checkpoint'
-          };
-        }
-      } else {
-        const restoreRes = executeGitOpsTool(
-          { action: 'checkpoint_restore', checkpointId: target.gitCheckpointId },
-          repoRoot
-        );
-        if (!restoreRes.ok) {
-          return {
-            ok: false,
-            mode,
-            turnIndex,
-            restoredCode: false,
-            restoredChat: false,
-            removedUntrackedFiles: [],
-            summary: `代码检查点恢复失败：${restoreRes.text}`,
-            error: restoreRes.text
-          };
-        }
-        restoredCode = true;
-
-        // Clean up untracked files created strictly AFTER this checkpoint
-        if (Array.isArray(target.untrackedFiles)) {
-          const allowedBefore = new Set(target.untrackedFiles);
-          const nowUntracked = listUntrackedFiles(repoRoot);
-          for (const rel of nowUntracked) {
-            if (allowedBefore.has(rel)) continue;
-            const abs = path.resolve(repoRoot, rel);
-            const relCheck = path.relative(repoRoot, abs);
-            if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck) || relCheck.startsWith('.git')) {
-              continue;
-            }
-            try {
-              if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-                fs.unlinkSync(abs);
-                removedUntrackedFiles.push(rel);
-              }
-            } catch {
-              // ignore locked files
-            }
-          }
-        }
-      }
-    }
-
-    let restoredChat = false;
-    let restoredMessages: TMessage[] | undefined;
-
-    if (mode === 'both' || mode === 'chat_only') {
-      restoredMessages = currentMessages.slice(0, target.messageCount);
-      restoredChat = true;
-      // Keep checkpoints strictly prior to the rewound turn when rolling back conversation timeline
-      this.saveCheckpoints(all.filter((c) => c.turnIndex < turnIndex));
-    }
-
-    const modeLabel =
-      mode === 'both' ? '代码 + 对话' : mode === 'code_only' ? '仅代码' : '仅对话';
-    const details: string[] = [];
-    if (restoredCode) {
-      details.push(
-        `工作区代码已恢复至 ${target.gitSha?.slice(0, 8) || target.gitCheckpointId}${removedUntrackedFiles.length ? `（并清理 ${removedUntrackedFiles.length} 个后续新增未追踪文件）` : ''}`
-      );
-    }
-    if (restoredChat) {
-      details.push(`对话消息已回溯至 ${target.messageCount} 条`);
-    }
-
-    return {
-      ok: true,
+    let backup = '';
+    const fail = (error: string): RewindResult<TMessage> => ({
+      ok: false,
       mode,
       turnIndex,
       restoredCode,
-      restoredChat,
-      removedUntrackedFiles,
-      restoredMessages,
-      summary: `⏪ 已回溯至第 #${turnIndex} 轮「${target.label}」（模式：${modeLabel}）：${details.join('；')}。`
-    };
+      restoredChat: false,
+      removedUntrackedFiles: [],
+      summary: (restoredCode ? '代码已回溯，对话未变。' : '') + error + backup,
+      error
+    });
+    if (mode !== 'both' && mode !== 'chat_only' && mode !== 'code_only') return fail('回溯模式无效。');
+    try {
+      const { raw, checkpoints } = this.load();
+      const target = checkpoints.find((row) => row.turnIndex === turnIndex);
+      if (!target) return fail('未找到第 ' + turnIndex + ' 轮检查点。');
+      const restoreChat = mode !== 'code_only';
+      if (restoreChat && (!Array.isArray(currentMessages) || target.messageCount > currentMessages.length)) {
+        return fail('检查点的消息数量超出当前对话范围，已停止回溯。');
+      }
+      if (mode !== 'chat_only') {
+        if (!target.gitCheckpointId || !target.gitSha) {
+          return fail('该轮没有 Git 代码快照，可选择仅回溯对话。');
+        }
+        const repoRoot = getGitTopLevel(this.workspaceDir);
+        if (!repoRoot) return fail('当前目录已不是 Git 工作树，请切回原工作树。');
+        const result = executeGitOpsTool(
+          { action: 'checkpoint_restore', checkpointId: target.gitCheckpointId, expectedSha: target.gitSha },
+          repoRoot
+        );
+        const id = result.data?.backupId;
+        if (typeof id === 'string' && checkpointId.test(id)) backup = '回溯前备份编号为 ' + id + '。';
+        if (!result.ok) {
+          if (typeof id === 'string' && result.text.includes(id)) backup = '';
+          return fail('代码恢复失败。' + result.text);
+        }
+        restoredCode = true;
+        if (!backup) return fail('未收到有效备份编号，请检查 Git 检查点。');
+        backup += '未追踪文件及暂存区均已保留。';
+      }
+
+      const restoredMessages = restoreChat ? currentMessages.slice(0, target.messageCount) : undefined;
+      if (restoreChat)
+        this.save(
+          checkpoints.filter((row) => row.turnIndex < turnIndex),
+          raw
+        );
+      const code = restoredCode ? '已恢复跟踪文件到 ' + target.gitSha?.slice(0, 8) + '。' : '';
+      const chat = restoreChat ? '对话已回溯至 ' + target.messageCount + ' 条消息。' : '';
+      return {
+        ok: true,
+        mode,
+        turnIndex,
+        restoredCode,
+        restoredChat: restoreChat,
+        removedUntrackedFiles: [],
+        restoredMessages,
+        summary: '⏪ 已回溯至第 ' + turnIndex + ' 轮「' + target.label + '」。' + code + chat + backup
+      };
+    } catch (error) {
+      return fail(messageOf(error));
+    }
   }
 }
 

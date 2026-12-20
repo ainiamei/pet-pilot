@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { saveGitCheckpoint, restoreGitCheckpoint } from './gitCheckpoints';
 import { smartHeadTailTruncate } from './toolResilience';
 
 export interface GitOpsArgs {
@@ -19,11 +21,15 @@ export interface GitOpsArgs {
   endLine?: number;
   label?: string;
   checkpointId?: string;
+  expectedSha?: string;
 }
 
 const DESTRUCTIVE_GIT_PATTERNS: Array<{ re: RegExp; reason: string }> = [
   { re: /\bgit\s+reset\s+--hard\b/i, reason: 'git reset --hard 会永久丢弃未提交工作区代码' },
-  { re: /\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?|\s-f\b)/i, reason: 'git push --force 会覆盖远端提交历史' },
+  {
+    re: /\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?|\s-f\b)/i,
+    reason: 'git push --force 会覆盖远端提交历史'
+  },
   { re: /\bgit\s+clean\b[^\n]*-[a-z]*f/i, reason: 'git clean -f 会永久删除未跟踪文件' },
   { re: /\bgit\s+checkout\s+--\s+\.(?:\s|$)/i, reason: 'git checkout -- . 会丢弃整个工作区修改' },
   { re: /\bgit\s+branch\s+-D\b/i, reason: 'git branch -D 会强制删除未合并分支' }
@@ -51,7 +57,7 @@ function runGit(cwd: string, args: string[]): string {
 
 function assertGitRepo(cwd: string): string {
   try {
-    return runGit(cwd, ['rev-parse', '--show-toplevel']).trim();
+    return realpathSync.native(runGit(cwd, ['rev-parse', '--show-toplevel']).replace(/\r?\n$/, ''));
   } catch {
     throw new Error(`当前目录不是 Git 仓库：${cwd}`);
   }
@@ -93,9 +99,7 @@ export function executeGitOpsTool(
       const out = runGit(repoRoot, gitArgs);
       return {
         ok: true,
-        text: out.trim()
-          ? smartHeadTailTruncate(out, 9500)
-          : '（当前范围无 Git Diff 改动）'
+        text: out.trim() ? smartHeadTailTruncate(out, 9500) : '（当前范围无 Git Diff 改动）'
       };
     }
 
@@ -132,18 +136,12 @@ export function executeGitOpsTool(
     }
 
     if (act === 'checkpoint_save') {
-      // Zero-disruption safety snapshot: `git stash create` captures staged+unstaged changes
-      // into a real Git commit object WITHOUT touching working tree or index!
-      const rawStashSha = runGit(repoRoot, ['stash', 'create', args.label?.trim() || 'petpilot-checkpoint']).trim();
-      const sha = rawStashSha || runGit(repoRoot, ['rev-parse', 'HEAD']).trim();
-      const safeLabel = (args.label || 'snapshot').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 28) || 'snapshot';
-      const checkpointId = `cp_${Date.now()}_${safeLabel}`;
-      const refName = `refs/petpilot/checkpoints/${checkpointId}`;
-      runGit(repoRoot, ['update-ref', refName, sha]);
+      const data = saveGitCheckpoint(repoRoot, args.label);
+      const { checkpointId, sha, hadDirtyChanges } = data;
       return {
         ok: true,
-        text: `🛡️ 已创建零干扰 Git 安全工作区检查点：\`${checkpointId}\`（快照 SHA: ${sha.slice(0, 8)}，${rawStashSha ? '包含当前全部未提交改动' : '当前工作区干净，锁定 HEAD'}）。如需一键恢复，调用 git_ops(action="checkpoint_restore", checkpointId="${checkpointId}")。`,
-        data: { checkpointId, sha, refName, hadDirtyChanges: Boolean(rawStashSha) }
+        text: `🛡️ 已创建零干扰 Git 安全工作区检查点：\`${checkpointId}\`（快照 SHA: ${sha.slice(0, 8)}，${hadDirtyChanges ? '包含已跟踪文件的工作区改动' : '当前工作区干净，锁定 HEAD'}）。如需一键恢复，调用 git_ops(action="checkpoint_restore", checkpointId="${checkpointId}")。`,
+        data
       };
     }
 
@@ -156,9 +154,7 @@ export function executeGitOpsTool(
       ]).trim();
       return {
         ok: true,
-        text: out
-          ? `🛡️ 已保存的 Git 安全检查点：\n${out}`
-          : '当前仓库暂无已保存的 PetPilot Git 安全检查点。'
+        text: out ? `🛡️ 已保存的 Git 安全检查点：\n${out}` : '当前仓库暂无已保存的 PetPilot Git 安全检查点。'
       };
     }
 
@@ -167,21 +163,16 @@ export function executeGitOpsTool(
       if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
         return { ok: false, text: '请提供有效的 checkpointId（可通过 checkpoint_list 查看）。' };
       }
-      const refName = `refs/petpilot/checkpoints/${id}`;
-      const sha = runGit(repoRoot, ['rev-parse', '--verify', refName]).trim();
-      runGit(repoRoot, ['checkout', sha, '--', '.']);
-      return {
-        ok: true,
-        text: `↩️ 已从安全检查点 \`${id}\` (${sha.slice(0, 8)}) 恢复工作区跟踪文件内容。`,
-        data: { checkpointId: id, sha }
-      };
+      return restoreGitCheckpoint(repoRoot, id, args.expectedSha);
     }
 
     return { ok: false, text: `未知 git_ops 操作：${String(act)}` };
-  } catch (err: any) {
+  } catch (error) {
+    const detail =
+      error && typeof error === 'object' && 'stderr' in error ? String(error.stderr ?? '').trim() : '';
     return {
       ok: false,
-      text: `Git 操作失败：${err?.stderr?.toString?.() || err?.message || String(err)}`
+      text: 'Git 操作失败：' + (detail || (error instanceof Error ? error.message : String(error)))
     };
   }
 }
