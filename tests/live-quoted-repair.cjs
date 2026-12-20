@@ -41,6 +41,10 @@ module.exports = async function liveQuotedRepair(deps) {
   const model = deps.offlineModelStatus();
   assert.ok(model.textReady, '请先运行 npm run prepare:offline 准备本机模型。');
   try {
+    if (process.argv.includes('--follow-up')) {
+      await checkCombinedProject(deps, model, true);
+      return;
+    }
     if (process.argv.includes('--combined')) {
       await checkCombinedProject(deps, model);
       return;
@@ -57,6 +61,7 @@ module.exports = async function liveQuotedRepair(deps) {
     if (!process.argv.includes('--cross-file')) {
       await checkProject(deps, invoiceProject(), model, true);
       await checkCombinedProject(deps, model);
+      await checkCombinedProject(deps, model, true);
     }
   } finally {
     deps.stopOfflineModels();
@@ -65,7 +70,23 @@ module.exports = async function liveQuotedRepair(deps) {
 
 // Exercise both the actual Node tests and a compiler emitting executable output.
 // A successful test on its own would leave the public API returning strings.
-async function checkCombinedProject({ browser, scratch, orchestrate, chatMode, TerminalDetails }, model) {
+function linkedQuotes(checkFollowUp, session, prompt) {
+  const match = checkFollowUp(session, prompt, 'auto');
+  assert.ok(match?.items?.length, match?.issue ?? prompt);
+  return match.items.map(({ range, payload }) => ({
+    kind: 'terminal',
+    followUp: true,
+    ...range,
+    id: randomUUID(),
+    digest: createHash('sha256').update(payload).digest('hex')
+  }));
+}
+
+async function checkCombinedProject(
+  { browser, scratch, orchestrate, chatMode, checkFollowUp, TerminalDetails },
+  model,
+  followUp = false
+) {
   const workspace = fs.mkdtempSync(path.join(scratch, 'combined-'));
   const file = (name) => path.join(workspace, name);
   const text = (name) => fs.readFileSync(file(name), 'utf8');
@@ -145,6 +166,45 @@ async function checkCombinedProject({ browser, scratch, orchestrate, chatMode, T
   });
   const timer = setTimeout(() => orchestrator.stopActiveRun('验收超时'), 180000);
   try {
+    const send = async (prompt) => {
+      const next = { ...input, prompt, sourceQuotes: linkedQuotes(checkFollowUp, session, prompt) };
+      assert.equal(next.sourceQuotes.length, 2);
+      await orchestrator.sendMessage({
+        ...next,
+        mode: chatMode(next, session),
+        requestedMode: 'auto',
+        sessionId: session.id
+      });
+      return session.messages.at(-1);
+    };
+    if (followUp) {
+      // Start green, introduce two regressions outside the assistant, and
+      // collect two fresh failures via the real local rerun path.
+      fs.writeFileSync(file('amount.js'), prices.replace('price + quantity', 'price * quantity'));
+      fs.writeFileSync(file('expired.js'), tickets.replace(' ? "true" : "false"', ''));
+      await orchestrator.sendMessage({
+        ...input,
+        mode: chatMode(input, session),
+        requestedMode: 'auto',
+        sessionId: session.id
+      });
+      assert.equal(session.messages.at(-1).runStatus, 'completed', session.messages.at(-1).content);
+      fs.unlinkSync(file('verified.txt'));
+      fs.writeFileSync(file('amount.js'), prices);
+      fs.writeFileSync(file('expired.js'), tickets);
+      const failed = await send('全部重跑');
+      assert.equal(failed.projectChecks?.filter((row) => row.status === 'failed').length, 2, failed.content);
+      assert.ok(session.checkpoint);
+      const checkpoint = structuredClone(session.checkpoint);
+      const answer = await send('刚才哪项失败了？');
+      assert.equal(answer.routeBadge, '本地核对命令', answer.content);
+      assert.match(answer.content, /2 项未通过/);
+      assert.equal(session.terminalLogs.length, 4);
+      assert.equal(text('runs.txt').trim().split('\n').length, 4);
+      assert.deepEqual(session.checkpoint, checkpoint);
+      input.prompt = '接着修';
+      input.sourceQuotes = linkedQuotes(checkFollowUp, session, input.prompt);
+    }
     const result = await orchestrator.sendMessage({
       ...input,
       mode: chatMode(input, session),
@@ -152,17 +212,18 @@ async function checkCombinedProject({ browser, scratch, orchestrate, chatMode, T
       sessionId: session.id
     });
     const reply = result.messages.at(-1);
-    const logs = [...(result.terminalLogs ?? [])].reverse();
+    const logs = [...(result.terminalLogs ?? [])].reverse().slice(followUp ? 4 : 0);
     const calls = reply.toolCalls ?? [];
     const runs = fs.existsSync(file('runs.txt'))
       ? text('runs.txt')
           .trim()
           .split('\n')
           .map((line) => JSON.parse(line))
+          .slice(followUp ? 4 : 0)
       : [];
     console.log(
       JSON.stringify({
-        name: 'combined',
+        name: followUp ? 'group-follow-up' : 'combined',
         model: model.textModel,
         durationMs: reply.durationMs,
         status: reply.runStatus,
@@ -173,7 +234,7 @@ async function checkCombinedProject({ browser, scratch, orchestrate, chatMode, T
     );
     assert.equal(reply.bundledInference, true, reply.content);
     assert.equal(reply.runStatus, 'completed', reply.content);
-    assert.equal(result.messages.length, 2);
+    assert.equal(result.messages.length, followUp ? 8 : 2);
     assert.deepEqual(
       calls.slice(0, 2).map((call) => call.name),
       ['verify_project', 'verify_project']
@@ -200,7 +261,7 @@ async function checkCombinedProject({ browser, scratch, orchestrate, chatMode, T
     for (const [i, kind] of ['test', 'build'].entries()) {
       const row = reply.projectChecks.find((item) => item.kind === kind);
       assert.equal(row.status, 'passed');
-      assert.equal(row.recheck?.logId, logs[i].id);
+      assert.equal(row.recheck?.logId, followUp ? input.sourceQuotes[i].logId : logs[i].id);
       assert.notEqual(logs[i].exitCode, 0);
       assert.equal(row.logId, logs.at(i - 2).id);
       assert.equal(logs.at(i - 2).exitCode, 0);
@@ -369,15 +430,8 @@ async function checkProject(
     const original = history.terminalLogs?.[0];
     assert.equal(original?.exitCode, 1, original?.output?.slice(-320) ?? history.messages.at(-1).content);
     assert.ok(!original.output.includes(location));
-    const match = checkFollowUp(history, prompt, 'auto');
-    assert.ok(match?.range?.detail, match?.issue ?? '缺少失败详情');
-    const quote = {
-      kind: 'terminal',
-      followUp: true,
-      ...match.range,
-      id: randomUUID(),
-      digest: createHash('sha256').update(match.payload).digest('hex')
-    };
+    const [quote] = linkedQuotes(checkFollowUp, history, prompt);
+    assert.ok(quote?.detail, '缺少失败详情');
     const evidence = details.read(history, quote).text.slice(quote.start, quote.end);
     assert.ok(evidence.includes(location));
     input.sourceQuotes = [quote];

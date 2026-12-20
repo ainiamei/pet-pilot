@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { checkFollowUp, checkQuestion, linkedCheckIntent } from '../../shared/checkFollowUp';
+import {
+  checkFollowUp,
+  checkQuestion,
+  linkedCheckIntent,
+  sameCheckRange,
+  type CheckFollowUp
+} from '../../shared/checkFollowUp';
 import type { TerminalQuote, TurnQuote } from '../../shared/sourceQuote';
 import { detailUnavailable } from '../../shared/terminalDetail';
 import { terminalQuoteVersion, type TerminalRange } from '../../shared/terminalQuote';
@@ -8,12 +14,11 @@ import { previewTerminalQuote } from './components/terminalSelection';
 import { digest } from './components/messageSelection';
 import type { ComposerDraft } from './useDraftArchive';
 
-type Match = Extract<ReturnType<typeof checkFollowUp>, { range: TerminalRange }>;
 type LinkedQuote = TerminalQuote & { followUp: true };
 
 export interface PendingCheck {
-  range: TerminalRange;
-  quote: Promise<LinkedQuote | undefined>;
+  ranges: TerminalRange[];
+  quotes: Promise<LinkedQuote[] | undefined>;
 }
 
 export function isLinkedCheck(quote: TurnQuote): quote is LinkedQuote {
@@ -40,47 +45,54 @@ export function eligibleCheckDraft(
 
 const stale = '原检查记录已变化，请在执行记录中重新引用或改写问题。';
 
-function sameCommand(a: TerminalRange, b: TerminalRange) {
-  return a.sessionId === b.sessionId && a.messageId === b.messageId && a.logId === b.logId;
+function sameRanges(pinned: TerminalRange[], match: CheckFollowUp) {
+  return (
+    pinned.length === match.items.length &&
+    pinned.every((range, index) => sameCheckRange(range, match.items[index].range))
+  );
 }
 
-function sameRange(a: TerminalRange, b: TerminalRange) {
-  return sameCommand(a, b) && a.detail === b.detail && a.start === b.start && a.end === b.end;
-}
-
-function pin(session: AgentSession, match: Match, prior?: LinkedQuote | PendingCheck['quote']): PendingCheck {
-  const { range, payload } = match;
-  const create = async (): Promise<LinkedQuote | undefined> => {
-    // A change of intent may switch between the summary and an excerpt of the
-    // same command. A replacement log with the same ID must never inherit it.
+function pin(
+  session: AgentSession,
+  match: CheckFollowUp,
+  prior?: LinkedQuote[] | PendingCheck['quotes']
+): PendingCheck {
+  const create = async () => {
+    // Only a user edit can resize the group. Every original command has to
+    // match before switching ranges, even when narrowing to one member.
     if (prior) {
-      const original = await prior;
-      if (!original || (await digest(terminalQuoteVersion(session, original))) !== original.digest) return;
+      const originals = await prior;
+      if (!originals) return;
+      for (const quote of originals)
+        if ((await digest(terminalQuoteVersion(session, quote))) !== quote.digest) return;
     }
-    return {
-      kind: 'terminal',
-      followUp: true,
-      id: crypto.randomUUID(),
-      ...range,
-      digest: await digest(payload)
-    };
+    return Promise.all(
+      match.items.map(
+        async ({ range, payload }): Promise<LinkedQuote> => ({
+          kind: 'terminal',
+          followUp: true,
+          id: crypto.randomUUID(),
+          ...range,
+          digest: await digest(payload)
+        })
+      )
+    );
   };
-  return { range, quote: create().catch(() => undefined) };
+  return { ranges: match.items.map((item) => item.range), quotes: create().catch(() => undefined) };
 }
 
-/** Run only for changes to an input draft. Session updates and restoring saved text
- * must never retarget a pending question to a newer command. */
+/** Session updates and restoring saved text must never retarget a pending question. */
 export function reviseLinkedCheck(
   current: ComposerDraft,
   next: ComposerDraft,
   session: AgentSession | undefined,
   origin?: 'typing' | 'restore'
 ) {
-  const linked = next.sourceQuotes?.find(isLinkedCheck);
+  const linked = next.sourceQuotes?.filter(isLinkedCheck);
   if (!next.prompt.trim()) next.followUpDismissed = undefined;
-  else if (!linked && current.sourceQuotes?.some(isLinkedCheck)) next.followUpDismissed = true;
+  else if (!linked?.length && current.sourceQuotes?.some(isLinkedCheck)) next.followUpDismissed = true;
   if (!eligibleCheckDraft(next)) {
-    if (linked) next.sourceQuotes = undefined;
+    if (linked?.length) next.sourceQuotes = undefined;
     next.pendingCheck = undefined;
     return;
   }
@@ -88,34 +100,30 @@ export function reviseLinkedCheck(
   if (origin === 'typing' && next.followUpDismissed) return;
   const match = checkFollowUp(session, next.prompt, next.mode);
   if (!match || 'issue' in match) return;
-  const pinned = linked ?? next.pendingCheck?.range;
+  const pinned = linked?.length ? linked : next.pendingCheck?.ranges;
   if (pinned) {
-    if (!sameCommand(pinned, match.range) || pinned.detail === match.range.detail) return;
-    // A late session update may have gained or lost a diagnostic. Only switch
-    // sources if the prior prompt still resolves to its saved selection.
+    if (sameRanges(pinned, match)) return;
     const before = checkFollowUp(session, current.prompt, current.mode);
-    if (!before || 'issue' in before || !sameRange(before.range, pinned)) return;
+    if (
+      !before ||
+      'issue' in before ||
+      !sameRanges(pinned, before) ||
+      match.items[0].range.messageId !== pinned[0].messageId
+    )
+      return;
   }
   next.followUpDismissed = undefined;
-  next.pendingCheck = pin(session, match, linked ?? next.pendingCheck?.quote);
+  next.pendingCheck = pin(session, match, linked?.length ? linked : next.pendingCheck?.quotes);
   next.sourceQuotes = undefined;
 }
 
-/** The preceding question and the new reply can use different excerpts. Verify
- * each against its own version, including the retained text for this request. */
-async function checkIssue(
-  session: AgentSession,
-  quote: LinkedQuote,
-  { payload, previousPayload, previousDigest }: Pick<Match, 'payload' | 'previousPayload' | 'previousDigest'>
-) {
+async function checkIssue(session: AgentSession, quotes: LinkedQuote[], match: CheckFollowUp) {
   try {
-    if (
-      previousDigest !== undefined &&
-      (!previousPayload || (await digest(previousPayload)) !== previousDigest)
-    )
-      return stale;
-    if (terminalQuoteVersion(session, quote) !== payload) return stale;
-    await previewTerminalQuote(session, quote);
+    for (const prior of match.prior) if ((await digest(prior.payload)) !== prior.digest) return stale;
+    for (const [index, quote] of quotes.entries()) {
+      if (terminalQuoteVersion(session, quote) !== match.items[index].payload) return stale;
+      await previewTerminalQuote(session, quote);
+    }
   } catch (error) {
     return error instanceof Error && error.message === detailUnavailable
       ? detailUnavailable + '请移除引用，在执行记录中重新选择。'
@@ -126,7 +134,7 @@ async function checkIssue(
 interface LinkedCheckState {
   issue?: string;
   restore?: string;
-  command?: string;
+  commands?: string[];
   hint?: string;
   pending?: boolean;
 }
@@ -135,87 +143,90 @@ export function useLinkedCheckState(
   session: AgentSession | null,
   draft: ComposerDraft
 ): LinkedCheckState | undefined {
-  const quote = draft.sourceQuotes?.find(isLinkedCheck);
-  const pinned = quote ?? draft.pendingCheck?.range;
+  const quotes = useMemo(() => draft.sourceQuotes?.filter(isLinkedCheck), [draft.sourceQuotes]);
+  const pinned = quotes?.length ? quotes : draft.pendingCheck?.ranges;
   const { prompt, mode } = draft;
   const eligible = eligibleCheckDraft(draft);
   const match = useMemo(
     () => (session && eligible ? checkFollowUp(session, prompt, mode) : undefined),
     [session, prompt, mode, eligible]
   );
-  const proof = quote && match && 'range' in match && sameRange(quote, match.range) ? match : undefined;
-  const { payload, previousPayload, previousDigest } = proof ?? {};
-  const [verified, setVerified] = useState<{ quote: LinkedQuote; session: AgentSession; issue?: string }>();
+  const proof = quotes?.length && match && 'items' in match && sameRanges(quotes, match) ? match : undefined;
+  const [verified, setVerified] = useState<{ quotes: LinkedQuote[]; proof: CheckFollowUp; issue?: string }>();
   useEffect(() => {
-    if (!quote || !session || !payload) {
+    if (!quotes || !session || !proof) {
       setVerified(undefined);
       return;
     }
     let active = true;
-    void checkIssue(session, quote, { payload, previousPayload, previousDigest }).then((issue) => {
-      if (active) setVerified({ quote, session, issue });
+    void checkIssue(session, quotes, proof).then((issue) => {
+      if (active) setVerified({ quotes, proof, issue });
     });
     return () => {
       active = false;
     };
-  }, [quote, session, payload, previousPayload, previousDigest]);
+  }, [quotes, session, proof]);
   if (!match) return pinned ? { issue: stale } : undefined;
   if ('issue' in match) return match;
-  if (!pinned)
-    return {
-      issue: '未关联检查，请选择原命令或改写问题。',
-      restore: match.command
-    };
-  if (!sameRange(pinned, match.range)) return { issue: stale };
-  if (!quote) return { pending: true };
-  if (verified?.session !== session || verified.quote !== quote) return { hint: '正在核对关联检查…' };
+  const commands = match.items.map((item) => item.command);
+  if (!pinned) return { issue: '未关联检查，请选择原命令或改写问题。', restore: commands.join('、') };
+  if (!sameRanges(pinned, match)) return { issue: stale };
+  if (!quotes?.length) return { pending: true };
+  if (verified?.proof !== match || verified.quotes !== quotes) return { hint: '正在核对关联检查…' };
   if (verified.issue) return { issue: verified.issue };
   const hint = {
-    status: '仅在本机核对这次检查的结果。',
+    status: '仅在本机核对检查结果，不运行命令。',
     explain: '将向模型发送报错片段和退出状态，仅解释原因。',
     rerun: '仅在本机按原参数重跑，仍按当前设置审批。',
-    repair: '将向模型发送报错片段和退出状态，修改后按原参数复验。'
+    repair:
+      quotes.length > 1
+        ? '先按原参数复现全部检查，确认失败后向模型发送本轮结果，修改后逐项复验。'
+        : '将向模型发送报错片段和退出状态，修改后按原参数复验。'
   }[match.intent];
+  const [first] = quotes;
   return {
-    hint: quote.detail ? `已从详细输出自动选取 ${quote.end - quote.start} 字符，可预览或移除。${hint}` : hint,
-    command: match.command
+    commands,
+    hint: first.detail ? `已从详细输出自动选取 ${first.end - first.start} 字符，可预览或移除。${hint}` : hint
   };
 }
 
-/** Enter can arrive before Web Crypto or a draft save completes. Check the exact
- * revision again before creating a submission receipt, without changing its text. */
+/** Enter can arrive before Web Crypto or a draft save completes. Verify the whole
+ * group again before creating a submission receipt. */
 export async function confirmLinkedCheck(
   session: AgentSession,
   draft: ComposerDraft,
   latest: () => { draft: ComposerDraft; session: AgentSession | null }
 ) {
-  const quote = draft.sourceQuotes?.find(isLinkedCheck) ?? (await draft.pendingCheck?.quote);
-  if (!quote) throw new Error(stale);
+  const quotes = draft.pendingCheck
+    ? await draft.pendingCheck.quotes
+    : draft.sourceQuotes?.filter(isLinkedCheck);
   const match = checkFollowUp(session, draft.prompt, draft.mode);
-  if (!match || 'issue' in match || !sameRange(quote, match.range)) throw new Error(stale);
-  // A previously successful preview cannot authorize a send after the file expires.
-  const issue = await checkIssue(session, quote, match);
+  if (!quotes?.length || !match || 'issue' in match || !sameRanges(quotes, match)) throw new Error(stale);
+  const issue = await checkIssue(session, quotes, match);
   const { draft: now, session: active } = latest();
   if (
     now.promptRevision !== draft.promptRevision ||
-    now.sourceQuotes?.[0]?.id !== quote.id ||
     now.mode !== draft.mode ||
-    !eligibleCheckDraft(now)
+    !eligibleCheckDraft(now) ||
+    now.sourceQuotes?.length !== quotes.length ||
+    quotes.some((q, i) => now.sourceQuotes?.[i]?.id !== q.id)
   )
     return;
   if (active && active.id !== session.id) return;
   if (issue) throw new Error(issue);
-  // The session may receive a replacement result while its hash is pending.
   if (active !== session) {
     const live = active && checkFollowUp(active, now.prompt, now.mode);
     if (
       !live ||
       'issue' in live ||
-      live.payload !== match.payload ||
-      live.previousPayload !== match.previousPayload ||
-      live.previousDigest !== match.previousDigest
+      !sameRanges(quotes, live) ||
+      live.items.some(({ payload }, i) => payload !== match.items[i].payload) ||
+      live.prior.length !== match.prior.length ||
+      live.prior.some(
+        ({ payload, digest }, i) => payload !== match.prior[i].payload || digest !== match.prior[i].digest
+      )
     )
       throw new Error(stale);
   }
-  return quote;
+  return quotes;
 }

@@ -925,9 +925,14 @@ function followUpFixture() {
   const match = (prompt, mode = 'auto') => checkFollowUp(session, prompt, mode);
   const input = (prompt = repairPrompt) => {
     const current = match(prompt);
-    assert.ok(current?.range, current?.issue);
-    const digest = createHash('sha256').update(current.payload).digest('hex');
-    const quote = { kind: 'terminal', followUp: true, id: randomUUID(), ...current.range, digest };
+    assert.ok(current?.items?.length, current?.issue);
+    const quotes = current.items.map(({ payload, range }) => ({
+      kind: 'terminal',
+      followUp: true,
+      id: randomUUID(),
+      ...range,
+      digest: createHash('sha256').update(payload).digest('hex')
+    }));
     return {
       sessionId: session.id,
       source: 'chat',
@@ -936,7 +941,7 @@ function followUpFixture() {
       mode: 'auto',
       workspaceDir: session.workspaceDir,
       promptIdentity: { requestId: randomUUID(), digest: 'a'.repeat(64) },
-      sourceQuotes: parseSourceQuotes([quote], session.id)
+      sourceQuotes: parseSourceQuotes(quotes, session.id)
     };
   };
   return { session, log, file, rows, owner, input, match };
@@ -1001,17 +1006,271 @@ test('questions, refusals, unrelated work and ambiguous checks cannot authorize 
     [testRow, { ...testRow, logId: 'other', kind: 'build' }]
   ]) {
     owner.projectChecks = candidates;
-    assert.equal(match(text)?.range, undefined);
+    assert.equal(match(text)?.items?.[0]?.range, undefined);
     assert.ok(checkRequestProblem(session, request));
   }
   owner.projectChecks = [testRow, { ...testRow, logId: 'other', kind: 'build', status: 'passed' }];
-  assert.equal(match(text).range.logId, testRow.logId);
+  assert.ok(match(text).issue, 'An unverified sibling cannot silently drop out of a group repair');
+  assert.ok(checkRequestProblem(session, request));
+  assert.equal(match('修复测试报错').items[0].range.logId, testRow.logId);
   session.messages.push(
     { id: 'unrelated', role: 'user', content: '换个话题' },
     { id: 'new-reply', role: 'assistant', runStatus: 'answered' }
   );
   assert.equal(match(text), undefined);
   assert.ok(checkRequestProblem(session, request));
+});
+
+function groupFixture(size = 2, long = false) {
+  const base = followUpFixture();
+  const { session, owner, input } = base;
+  const cwd = session.workspaceDir;
+  const commands = [
+    'npm test -- --test-name-pattern=cart',
+    'npm run build',
+    'npm run lint',
+    'npx tsc --noEmit'
+  ].slice(0, size);
+  const prompt = '运行这些检查，不要跳过任何测试';
+  session.messages[0].content = prompt;
+  function recordGroup(reply) {
+    const initial = new ProjectVerification({ cwd, receipts: [] }, prompt);
+    const logs = commands.map((command, index) => {
+      const failure = index % 2 === 0;
+      const output = failure ? 'error TS2322: wrong value' : 'all good';
+      const log = {
+        command,
+        cwd,
+        id: randomUUID(),
+        timestamp: index + 1,
+        messageId: reply.id,
+        toolIndex: index,
+        toolId: randomUUID(),
+        output: long ? '😀'.repeat(3001) + '\n' + output + '\n' + '🔧'.repeat(3001) : output,
+        exitCode: failure ? 1 : 0,
+        tests: index === 0 ? counts(3, 1) : undefined
+      };
+      assert.ok(initial.record({ command, cwd, status: 'pending' }));
+      assert.ok(
+        initial.record({
+          command,
+          cwd,
+          status: failure ? 'failed' : 'passed',
+          exitCode: log.exitCode,
+          tests: log.tests,
+          log
+        })
+      );
+      assert.ok(log.checkStamp);
+      return log;
+    });
+    reply.toolCalls = logs.map(({ toolId }) => ({ id: toolId, name: 'verify_project' }));
+    reply.projectChecks = initial.rows();
+    // The terminal shows newest first, while the requested order must survive.
+    session.terminalLogs.unshift(...[...logs].reverse());
+    return logs;
+  }
+  session.terminalLogs = [];
+  const logs = recordGroup(owner);
+  function repeat() {
+    const reply = { id: randomUUID(), role: 'assistant', runStatus: 'needs_verification' };
+    session.messages.push({ id: randomUUID(), role: 'user', content: prompt }, reply);
+    recordGroup(reply);
+  }
+  function answer(text) {
+    const request = input(text);
+    assert.equal(checkRequestProblem(session, request), undefined);
+    const question = {
+      id: randomUUID(),
+      role: 'user',
+      executionMode: 'chat',
+      content: text,
+      sourceQuotes: request.sourceQuotes
+    };
+    session.messages.push(question, { id: randomUUID(), role: 'assistant', runStatus: 'answered' });
+    return question;
+  }
+  return { ...base, answer, logs, commands, repeat };
+}
+
+test('group repairs reproduce every original command with its arguments, previous coverage and order', () => {
+  const { session, commands, logs, match, input, file } = groupFixture();
+  const { checkpoint } = session;
+  for (const text of ['刚才哪项失败了？', '通过了吗？', '帮我修好', '接着修', '全部重跑']) {
+    const result = match(text);
+    assert.deepEqual(
+      result.items.map((item) => item.command),
+      commands,
+      text
+    );
+    const request = input(text);
+    assert.deepEqual(
+      request.sourceQuotes.map((quote) => quote.logId),
+      logs.map((log) => log.id),
+      text
+    );
+    assert.equal(checkRequestProblem(session, request), undefined, text);
+    if (result.intent === 'status') continue;
+    const original = { content: text, sourceQuotes: request.sourceQuotes };
+    const targets = bindQuotedChecks(session, original, commandKind);
+    assert.deepEqual(
+      targets.discovery.map((item) => item.command),
+      commands
+    );
+    assert.deepEqual(
+      targets.checks.map((item) => item.reference.before.logId),
+      logs.map((log) => log.id)
+    );
+    assert.equal(targets.allows('edit_file'), text !== '全部重跑');
+    const project = new ProjectVerification(checkpoint.project, text);
+    project.bindRecheck(targets, checkpoint);
+    assert.equal(project.requireEveryTest, true);
+    assert.ok(project.coverageIssue(commands[0], counts(3, 0)));
+    assert.equal(project.canRepair(session), false);
+    assert.equal(project.nextRecheck(), commands[0]);
+    assert.throws(() => project.assertAllowedCommand('npm test'));
+  }
+  const request = input('接着修');
+  fs.writeFileSync(file('build.cjs'), 'changed after the user picked the checks');
+  assert.ok(
+    checkRequestProblem(session, request),
+    'a change to the previously passing entry blocks the entire batch'
+  );
+});
+
+test('four long logs fit in a group, retain UTF-16 boundaries and narrow only on an explicit follow-up', () => {
+  const { session, logs, match, input, answer } = groupFixture(4, true);
+  const first = answer('刚才哪项失败了？');
+  assert.equal(first.sourceQuotes.length, 4);
+  let length = 0;
+  for (const [index, quote] of first.sourceQuotes.entries()) {
+    assert.equal(quote.detail, undefined);
+    const excerpt = logs[index].output.slice(quote.start, quote.end);
+    assert.ok(excerpt.length && excerpt.isWellFormed());
+    if (logs[index].exitCode) assert.match(excerpt, /wrong value/);
+    length += excerpt.length;
+  }
+  assert.ok(length <= 8000);
+  const repair = input('接着修');
+  assert.equal(repair.sourceQuotes.length, 4);
+  assert.equal(checkRequestProblem(session, repair), undefined);
+  const second = answer('测试和构建分别通过了吗？');
+  assert.deepEqual(
+    second.sourceQuotes.map((q) => q.logId),
+    [logs[0].id, logs[1].id]
+  );
+  assert.ok(match('重跑刚才的静态检查').issue);
+  const one = answer('刚才的测试通过了吗？');
+  assert.deepEqual(
+    one.sourceQuotes.map((q) => q.logId),
+    [logs[0].id]
+  );
+  assert.ok(match('重跑构建').issue);
+  const narrowed = input('帮我修好');
+  assert.deepEqual(
+    narrowed.sourceQuotes.map((q) => q.logId),
+    [logs[0].id]
+  );
+  assert.equal(checkRequestProblem(session, narrowed), undefined);
+  assert.ok(checkRequestProblem(session, repair), 'a narrower question invalidates the earlier group');
+});
+
+test('manual, duplicate, mixed and forged selections cannot run a different group', () => {
+  const { session, input, owner } = groupFixture();
+  const request = input('接着修');
+  const [a, b] = request.sourceQuotes;
+  const manual = structuredClone(request.sourceQuotes);
+  for (const quote of manual) delete quote.followUp;
+  assert.equal(
+    bindQuotedChecks(session, { content: request.prompt, sourceQuotes: manual }, commandKind),
+    undefined
+  );
+  for (const invalid of [
+    [a, manual[1]],
+    [manual[0], b],
+    [a, { ...b, messageId: 'elsewhere' }],
+    [a, { ...b, detail: true }],
+    [a, { ...b, logId: a.logId }]
+  ])
+    assert.throws(() => parseSourceQuotes(invalid, session.id));
+  for (const sourceQuotes of [
+    [a],
+    [b],
+    [b, a],
+    [a, manual[1]],
+    [a, { ...b, digest: '0'.repeat(64) }],
+    [a, { ...b, start: 1 }]
+  ])
+    assert.ok(checkRequestProblem(session, { ...request, sourceQuotes }));
+  for (const override of [
+    { prompt: '修复测试报错' },
+    { prompt: '不要接着修' },
+    { mode: 'chat', requestedMode: 'auto' },
+    { remote: true },
+    { skillId: 'unrelated' },
+    { attachments: ['other.txt'] }
+  ])
+    assert.ok(checkRequestProblem(session, { ...request, ...override }));
+  owner.projectChecks.reverse();
+  assert.ok(checkRequestProblem(session, request));
+  owner.projectChecks.reverse();
+  session.messages.push(
+    { id: 'topic', role: 'user', content: '现在几点？' },
+    { id: 'time', role: 'assistant', runStatus: 'answered' }
+  );
+  assert.ok(checkRequestProblem(session, request));
+  assert.equal(checkFollowUp(session, '接着修', 'auto'), undefined);
+});
+
+test('side questions cannot drop, reorder or replace a prior proof even when targeting only one check', () => {
+  const { session, input, answer, logs } = groupFixture();
+  const question = answer('通过了吗？');
+  const request = input('重跑测试');
+  assert.equal(checkRequestProblem(session, request), undefined);
+  const [a, b] = question.sourceQuotes;
+  for (const sourceQuotes of [[a], [b, a], [a, { ...b, digest: '0'.repeat(64) }]]) {
+    question.sourceQuotes = sourceQuotes;
+    assert.ok(checkRequestProblem(session, request));
+  }
+  question.sourceQuotes = [a, b];
+  logs[1].output = 'changed receipt for the passing sibling';
+  assert.ok(checkRequestProblem(session, request));
+});
+
+test('a genuine earlier group for the same commands cannot take the place of the latest attempt', () => {
+  const { session, input, answer, repeat } = groupFixture();
+  const prior = answer('刚才哪项失败了？');
+  const old = input('接着修');
+  repeat();
+  const latest = answer('刚才哪项失败了？');
+  const current = input('接着修');
+  assert.equal(checkRequestProblem(session, current), undefined);
+  assert.ok(checkRequestProblem(session, old));
+  latest.sourceQuotes = prior.sourceQuotes;
+  assert.ok(checkRequestProblem(session, old));
+  assert.ok(checkRequestProblem(session, current));
+});
+
+test('resuming a linked batch pins its exact execution records and cannot turn a rerun into an edit', () => {
+  const { session, input, repeat } = groupFixture();
+  const bind = ({ prompt, sourceQuotes }, resume) =>
+    bindQuotedChecks(session, { content: prompt, sourceQuotes }, commandKind, resume);
+  const first = input('全部重跑');
+  const targets = bind(first);
+  const resume = {
+    project: {
+      cwd: targets.cwd,
+      receipts: [],
+      repair: targets.discovery,
+      repairSourceStamp: targets.sourceStamp
+    }
+  };
+  assert.deepEqual(bind(first, resume).discovery, targets.discovery);
+  assert.throws(() => bind({ ...first, prompt: '接着修' }, resume));
+  repeat();
+  const later = input('全部重跑');
+  assert.equal(checkRequestProblem(session, later), undefined);
+  assert.throws(() => bind(later, resume));
 });
 
 test('only direct requests about the latest known check attach evidence or request a repeat', () => {
@@ -1026,7 +1285,7 @@ test('only direct requests about the latest known check attach evidence or reque
     'why did the tests fail?'
   ]) {
     assert.ok(checkQuestion(text), text);
-    assert.equal(match(text, 'safe_code').range.messageId, owner.id);
+    assert.equal(match(text, 'safe_code').items[0].range.messageId, owner.id);
   }
   for (const text of ['再跑一次刚才的测试', 'rerun the last tests', '按原命令重跑'])
     assert.equal(match(text).intent, 'rerun', text);
@@ -1074,7 +1333,7 @@ test('only direct requests about the latest known check attach evidence or reque
   rows.push({ ...rows[0], kind: 'build', logId: 'other' });
   assert.ok(match(repairPrompt).issue);
   for (const text of ['重跑测试', 'rerun ＴＥＳＴＳ', '重跑刚才的测 试'])
-    assert.equal(match(text).range.logId, 'log', text);
+    assert.equal(match(text).items[0].range.logId, 'log', text);
   session.messages.push(
     { id: 'later', role: 'user', content: '新话题' },
     { id: 'answer', role: 'assistant', runStatus: 'answered' }
@@ -1086,7 +1345,7 @@ test('linked check excerpts keep character boundaries, silent receipts and exact
   const { session, log, input, match } = followUpFixture();
   log.output = '🤖'.repeat(2400) + '\nerror TS2322\n' + '🔧'.repeat(4200);
   const prompt = '刚才的测试通过了吗？';
-  const { start, end } = match(prompt).range;
+  const { start, end } = match(prompt).items[0].range;
   const excerpt = log.output.slice(start, end);
   assert.ok(excerpt.length <= 3200 && excerpt.isWellFormed());
   assert.match(excerpt, /error TS2322/);
@@ -1200,6 +1459,7 @@ test('automatic repairs reject forged detailed ranges, missing records and chang
 
 for (const scenario of [
   'changed before dispatch',
+  'group changed before dispatch',
   'detail expired before release',
   'detail expired before dispatch',
   'detailed repair accepted',
@@ -1210,9 +1470,12 @@ for (const scenario of [
 ]) {
   test('waiting check survives only until its confirmed replacement takes over - ' + scenario, async (t) => {
     const detailed = scenario.startsWith('detail');
+    const group = scenario === 'group changed before dispatch';
     const { session, file, input, details, expire, failure } = detailed
       ? detailedFollowUpFixture()
-      : followUpFixture();
+      : group
+        ? groupFixture()
+        : followUpFixture();
     const disk = path.join(scratch, randomUUID() + '.json');
     const prior = {
       id: 'first',
@@ -1255,7 +1518,7 @@ for (const scenario of [
     };
     let queue = new DurableTasks(disk, deps);
     t.after(() => queue.close());
-    const request = input(detailed ? '帮我修好' : repairPrompt);
+    const request = input(group ? '接着修' : detailed ? '帮我修好' : repairPrompt);
     const job = queue.enqueue(request);
     queue.drain();
     if (detailed) {
@@ -1291,6 +1554,7 @@ for (const scenario of [
     const approved = change('release');
     assert.equal(approved.ok, true, approved.error);
     if (scenario === 'changed before dispatch') fs.writeFileSync(file('tests.cjs'), 'changed');
+    if (group) fs.writeFileSync(file('build.cjs'), 'changed');
     if (scenario === 'detail expired before dispatch') expire();
     queue.drain();
     const snapshot = fs.readFileSync(disk);
@@ -1304,7 +1568,8 @@ for (const scenario of [
     assert.equal(state(job.id), replaced ? 'completed' : 'failed');
     assert.equal(state('first'), replaced ? 'cancelled' : 'waiting');
     if (!replaced) assert.equal(queue.canReopenCheckpoint(session.id, 'owner'), true);
-    const blocked = scenario === 'changed before dispatch' || scenario === 'detail expired before dispatch';
+    const blocked =
+      group || scenario === 'changed before dispatch' || scenario === 'detail expired before dispatch';
     assert.equal(calls, blocked ? 0 : 1);
   });
 }

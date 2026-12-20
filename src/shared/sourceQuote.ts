@@ -239,11 +239,27 @@ function parseTextQuote(entry: Record<string, unknown>, sessionId: string): Mess
 export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): TurnQuote[] | undefined {
   if (raw === undefined) return;
   if (!Array.isArray(raw)) return invalid();
-  if (raw.length > 1 && raw.some((item) => isRecord(item) && item.followUp !== undefined))
-    throw new Error('请先移除自动关联的检查，再添加其他引用。');
   if (raw.length > MAX_SOURCE_QUOTES) throw new Error('每条消息最多引用 4 个片段。');
   if (!raw.length) return;
   if (!isSessionId(sessionId)) return invalid();
+  if (raw.length > 1 && raw.some((item) => isRecord(item) && item.followUp !== undefined)) {
+    const ids = new Set<string>();
+    const first: unknown = raw[0];
+    for (const item of raw) {
+      if (
+        !isRecord(first) ||
+        !isRecord(item) ||
+        item.kind !== 'terminal' ||
+        item.followUp !== true ||
+        item.detail !== undefined ||
+        item.messageId !== first.messageId ||
+        typeof item.logId !== 'string' ||
+        ids.has(item.logId)
+      )
+        throw new Error('请先移除自动关联的检查，再添加其他引用。');
+      ids.add(item.logId);
+    }
+  }
   const result: TurnQuote[] = [];
   let length = 0;
   function add(quote: TurnQuote) {

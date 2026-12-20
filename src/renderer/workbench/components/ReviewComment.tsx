@@ -88,7 +88,10 @@ export function ReviewProgress({ rows, count }: NonNullable<ReturnType<typeof re
 
 export function removeSourceQuote(model: WorkbenchState, id: string) {
   model.updateDraft((current) => {
-    const sourceQuotes = current.sourceQuotes?.filter((item) => item.id !== id);
+    const removeGroup = current.sourceQuotes?.some((item) => item.id === id && isLinkedCheck(item));
+    const sourceQuotes = current.sourceQuotes?.filter(
+      (item) => item.id !== id && !(removeGroup && isLinkedCheck(item))
+    );
     const removedReview = current.sourceQuotes?.some((item) => item.id === id && isReviewQuote(item));
     return {
       sourceQuotes,

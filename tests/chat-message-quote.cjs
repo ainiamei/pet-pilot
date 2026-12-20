@@ -2,6 +2,7 @@
 // selection, draft archive, and preload without touching the system clipboard.
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { ipcMain } = require('electron');
@@ -11,12 +12,23 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
   // Validate the exact offsets captured by Chromium with the production main-process parser.
   const bundle = path.join(scratch, 'message-quotes.cjs');
   buildSync({
-    entryPoints: [path.resolve(__dirname, '../src/main/agent/sourceReferences.ts')],
+    stdin: {
+      contents: [
+        "export { sourceQuoteContext } from './sourceReferences';",
+        "export { checkStamp } from './quotedChecks';",
+        "export { captureCheckInputs, projectPath } from './projectEvidence';",
+        "export { checkRequestProblem } from './checkFollowUpGuard';"
+      ].join('\n'),
+      resolveDir: path.resolve(__dirname, '../src/main/agent'),
+      loader: 'ts'
+    },
     bundle: true,
     platform: 'node',
     outfile: bundle
   });
-  const { sourceQuoteContext } = require(bundle);
+  const { sourceQuoteContext, checkStamp, captureCheckInputs, projectPath, checkRequestProblem } = require(
+    bundle
+  );
   const wc = win.webContents;
   const js = (script) => wc.executeJavaScript(script);
   const until = async (condition) => {
@@ -735,6 +747,109 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
       'PASS A typed repair follows the exact quoted diagnostic through preview, removal, topic change, ambiguity and draft reload'
     );
   }
+  async function checkGroupFollowUp() {
+    const { report, input, linked, issue, selected, caption } = followUpFixture();
+    const question = '刚才哪项失败了？';
+    const repair = '接着修';
+    const initial = requests.length;
+    const cwd = fs.mkdtempSync(path.join(scratch, 'check-group-'));
+    const scripts = { test: 'node test.cjs', build: 'node bundle.cjs' };
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts }));
+    fs.writeFileSync(path.join(cwd, 'test.cjs'), 'process.exitCode = 1;');
+    fs.writeFileSync(path.join(cwd, 'bundle.cjs'), "console.log('compiled ok');");
+
+    secondary = report('test', 'build');
+    secondary.workspaceDir = cwd;
+    const [request, reply] = secondary.messages;
+    request.content = '请运行测试和构建。';
+    reply.runStatus = 'partially_completed';
+    reply.content = '测试失败，构建成功。';
+    reply.toolCalls[1].status = 'done';
+    Object.assign(reply.projectChecks[1], { status: 'passed', exitCode: 0 });
+    Object.assign(secondary.terminalLogs[1], { exitCode: 0, output: 'compiled ok' });
+    for (const log of secondary.terminalLogs) {
+      log.cwd = cwd;
+      log.checkStamp = checkStamp(log, captureCheckInputs(projectPath(cwd), log.command), false);
+      assert.ok(log.checkStamp);
+    }
+    wc.send('pilot:session-updated', secondary);
+    await until(get('.project-checks summary') + '?.textContent.includes("1/2")');
+
+    const labels = `Array.from(document.querySelectorAll(${JSON.stringify(linked + ' .quote-label')}), el => el.textContent)`;
+    const group = async (prompt) => {
+      const hint = prompt === repair ? '先按原参数' : '仅在本机';
+      await until(caption + '?.textContent.includes(' + JSON.stringify(hint) + ')');
+      await until(() => archive.drafts.second?.prompt === prompt && selected()?.length === 2);
+      assert.deepEqual(await js(labels), ['关联检查 · npm test', '关联检查 · npm run build']);
+      const quotes = selected();
+      for (const [index, quote] of quotes.entries()) {
+        assert.equal(quote.kind, 'terminal');
+        assert.equal(quote.followUp, true);
+        assert.equal(quote.messageId, reply.id);
+        assert.equal(quote.logId, secondary.terminalLogs[index].id);
+        assert.equal(quote.detail, undefined);
+      }
+      return quotes;
+    };
+    const send = async (prompt, quotes) => {
+      const count = requests.length;
+      await enter('.composer-textarea');
+      await until(() => requests.length === count + 1);
+      const submission = requests.at(-1);
+      assert.equal(submission.sessionId, secondary.id);
+      assert.equal(submission.prompt, prompt);
+      assert.deepEqual(submission.sourceQuotes, quotes);
+      assert.doesNotMatch(JSON.stringify(submission), /AssertionError|compiled ok|npm test|npm run build/);
+      assert.equal(checkRequestProblem(secondary, submission), undefined);
+      await until('!' + get(linked) + ' && ' + field + '.value===""');
+    };
+    await input(question);
+    await group(question);
+    const second = linked + ' + ' + linked;
+    await preview(second, 'compiled ok');
+    await enter(second + ' .source-remove');
+    await until('!!' + get(issue) + ' && !' + get(linked));
+    await until(() => !selected()?.length);
+    await enter('.composer-textarea');
+    await until('!!' + get('.check-follow-up-restore'));
+    assert.equal(requests.length, initial, 'Removing one member must not submit a partial group');
+    await enter('.check-follow-up-restore');
+    const pins = await group(question);
+    await show('[data-message-id="failed"]');
+    assert.deepEqual(await group(question), pins, 'Restoring a draft retains both original receipts');
+    await send(question, pins);
+
+    secondary.messages.push(
+      { id: 'which', role: 'user', content: question, executionMode: 'chat', sourceQuotes: pins },
+      { id: 'status', role: 'assistant', content: '只有测试失败。', runStatus: 'answered' }
+    );
+    wc.send('pilot:session-updated', secondary);
+    await until('!!' + get('[data-message-id="status"]'));
+    await input(repair);
+    await group(repair);
+    await input('刚才构建通过了吗？');
+    await until(caption + '?.textContent.includes("仅在本机")');
+    await until(() => selected()?.length === 1 && selected()[0].logId === 'log1');
+    assert.deepEqual(await js(labels), ['关联检查 · npm run build']);
+    await input(repair);
+    const continued = await group(repair);
+    // A previously successful member is still part of the repair contract.
+    // Replacing only its output, without changing the length, must block both.
+    const changed = structuredClone(secondary);
+    changed.terminalLogs[1].output = 'compiled no';
+    wc.send('pilot:session-updated', changed);
+    await until('!!' + get(issue));
+    await enter('.composer-textarea');
+    assert.equal(requests.length, initial + 1);
+    assert.deepEqual(selected(), continued);
+    wc.send('pilot:session-updated', secondary);
+    assert.deepEqual(await group(repair), continued);
+    await send(repair, continued);
+    assert.equal(requests.length, initial + 2);
+    console.log(
+      'PASS A mixed check group can be removed, restored, narrowed and used for repair after a local answer'
+    );
+  }
   async function checkDetailedFollowUp() {
     const { report, marker, irrelevant, input, linked, issue, selected, caption } = followUpFixture();
     // The real failure is missing from both ends of the short receipt.
@@ -1137,6 +1252,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     );
     await checkTerminalQuotes();
     await checkLinkedFollowUp();
+    await checkGroupFollowUp();
     await checkDetailedFollowUp();
     await checkDetailedOutput();
   } finally {

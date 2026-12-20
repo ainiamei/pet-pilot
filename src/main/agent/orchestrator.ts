@@ -14,8 +14,6 @@ import { quoteHistory } from './quotedInput';
 import { ReviewComments } from './reviewComments';
 import { sourceQuoteContext, TurnSources } from './sourceReferences';
 import { tableReadProgress } from '../../shared/tableRead';
-import { commandResult, terminalRecord } from '../../shared/terminalQuote';
-import { testCounts } from '../../shared/testEvidence';
 import { assertQuoteMode, type TurnQuote } from '../../shared/sourceQuote';
 import { selectTransaction } from './turnUndo';
 import { getSharedUndoLedger } from '../store/undoLedger';
@@ -130,7 +128,7 @@ import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
 import { maskedTestFailure, verifiedTestReply, withdrawnCheckReply } from './testOutcome';
-import { checkRequestProblem, linkedFollowUp } from './checkFollowUpGuard';
+import { checkRequestProblem, linkedFollowUp, terminalStatusText } from './checkFollowUpGuard';
 import { bindProjectRepair, bindQuotedChecks } from './quotedChecks';
 import { repairPlan } from '../../shared/repairIntent';
 import { type CheckEvent, commandKind, ProjectVerification } from './projectVerification';
@@ -1013,7 +1011,6 @@ export class AgentOrchestrator {
       ? repairPlan(original.content) : undefined;
     if (quoted || resume?.reviewProgress !== undefined || repairKinds || resume?.project?.repair) {
       try {
-        if (resume?.project?.repair && !repairKinds) throw new Error('无法核对原修复请求，请在项目中重新发起检查。');
         if (followUpIssue) throw new Error(followUpIssue);
         reviewComments.bind(session, original, resume);
         if (restricted || params.imChoice || params.sourceContext) throw new Error('请在原工作台会话中使用引用。');
@@ -1024,7 +1021,10 @@ export class AgentOrchestrator {
         if (lookup?.ordered) lookupFileText = references?.completeFileText;
         quoteContext = [quotes && sourceQuoteContext(session, quotes, reviewComments, this.store.terminalDetails), references?.contextBlock].filter(Boolean).join('\n\n');
         if (repairKinds) recheck = bindProjectRepair(session, repairKinds, commandKind, resume);
-        else if (!chatOnly && !planModeActive) recheck = bindQuotedChecks(session, original, commandKind);
+        else if (!chatOnly && !planModeActive) recheck = bindQuotedChecks(session, original, commandKind, resume);
+        if (resume?.project?.repair && !recheck?.discovery) throw new Error('无法核对原修复请求，请在项目中重新发起检查。');
+        // Prior excerpts identify the group. Only the new run can diagnose the current source.
+        if (recheck?.discovery) quoteContext = '';
         literalEvidence = !!quoteContext && (references?.completeFile === true || quotes?.length === 1);
       } catch (error) {
         assistantMsg.content = error instanceof Error ? error.message : '无法核验引用的片段，请重新选择。';
@@ -1263,17 +1263,10 @@ export class AgentOrchestrator {
     };
     this.onPresenceChange({ phase: 'planning', statusText: localStatus ? '正在核对命令记录…' : chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
-      const selected = quotes?.[0];
-      if (localStatus && selected && 'kind' in selected && selected.kind === 'terminal') {
-        // sourceQuoteContext has checked both the attempt and its digest. A process
-        // receipt can answer a status question without trusting text printed by the command.
-        const log = terminalRecord(session, selected);
-        if (!log) throw new Error('原命令记录已变化，请重新选择。');
-        const { state } = commandResult(log);
+      if (localStatus && quotes?.length) {
+        assistantMsg.content = terminalStatusText(session, quotes);
         assistantMsg.routeBadge = '本地核对命令';
         assistantMsg.runStatus = 'answered';
-        assistantMsg.content = '该次命令' + state + '，退出码为 ' + log.exitCode + '。' +
-          (log.tests ? '\n\n' + testCounts(log.tests) + '。' : '');
         assistantMsg.firstTokenMs = Date.now() - startedAt;
         this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
         return session;
@@ -2699,6 +2692,7 @@ ${session.rollingSummary}` });
           } else if (budgetCheck.exceeded) {
             streamRes = reviewWithoutModel(budgetCheck.summary);
           } else if (localRerun) {
+            scheduledCheck = nextBoundCheck();
             streamRes = reviewWithoutModel('');
           } else if (discovery) {
             // Reproduce before the first inference and recheck each changed revision.

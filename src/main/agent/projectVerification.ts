@@ -764,7 +764,10 @@ export class ProjectVerification {
             throw new Error('先前复验记录缺失或用例统计不匹配，请核对后重试。');
           }
           const reproduction =
-            !target.reference && row.status === 'failed' && row.exitCode !== undefined && !row.withdrawnBy;
+            this.recheck.targets.discovery &&
+            row.status === 'failed' &&
+            row.exitCode !== undefined &&
+            !row.withdrawnBy;
           if (row.status !== 'passed' && !reproduction) continue;
           const { targets, checkpoint } = this.recheck;
           const revision = targets.revision(checkpoint);

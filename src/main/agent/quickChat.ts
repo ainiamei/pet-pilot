@@ -96,9 +96,14 @@ export function terminalQuestion(input: LookupInput & { attachments?: string[] }
     .normalize('NFKC')
     .replace(/[。.!? ]+$/u, '');
   if (!text || text.length > 300) return;
-  if (sourceQuotes.length === 1) {
+  if (
+    sourceQuotes.length === 1 ||
+    sourceQuotes.every((q) => 'kind' in q && q.kind === 'terminal' && q.followUp)
+  ) {
     const check = checkQuestion(prompt);
     if (check) return check;
+  }
+  if (sourceQuotes.length === 1) {
     const status =
       /^(?:请问|请告诉我|帮我看一下)?(?:这(?:一)?(?:次|条|个))?(?:命令|测试|运行|检查|脚本|构建)?(?:执行|运行)?(?:的)?(?:退出码|返回码)(?:是)?(?:多少|什么|几)?$/u;
     if (status.test(text)) return 'exit';

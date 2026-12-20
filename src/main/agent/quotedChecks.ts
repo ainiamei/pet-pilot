@@ -115,14 +115,12 @@ function resolveCheck(session: AgentSession, quote: TerminalQuote, cwd: string) 
 export function bindQuotedChecks(
   session: AgentSession,
   original: Pick<ChatMessage, 'content' | 'sourceQuotes'>,
-  classify: (command: string) => VerifyCheckKind | undefined
+  classify: (command: string) => VerifyCheckKind | undefined,
+  resume?: TaskCheckpoint
 ) {
   const quotes = original.sourceQuotes;
-  const single = quotes?.length === 1 ? quotes[0] : undefined;
-  const intent =
-    single && 'kind' in single && single.kind === 'terminal' && single.followUp
-      ? linkedCheckIntent(original.content)
-      : quotedCheckIntent(original.content);
+  const linked = quotes?.every((q) => 'kind' in q && q.kind === 'terminal' && q.followUp);
+  const intent = linked ? linkedCheckIntent(original.content) : quotedCheckIntent(original.content);
   if (
     !intent ||
     !quotes?.length ||
@@ -133,18 +131,22 @@ export function bindQuotedChecks(
   const cwd = projectPath(session.currentCwd || session.workspaceDir);
   const { kinds, failed } = checkTarget(original.content);
   if (kinds.length > 1) throw new Error('请分别指定要修复和复验的检查。');
+  const group = linked && quotes.length > 1;
   const selected = new Map<string, string>();
+  let hasFailure = false;
   const checks = quotes.map((quote): Check => {
     const { log, inputs, stamp } = resolveCheck(session, quote, cwd);
     const key = npmInvocation(log.command);
-    if (selected.has(key) && selected.get(key) !== log.id)
+    if (selected.has(key) && (group || selected.get(key) !== log.id))
       throw new Error('同一命令选中了多次执行记录，请只保留要复验的那一次。');
     selected.set(key, log.id);
     const kind = classify(log.command);
+    const unsuccessful = log.exitCode !== 0 || failedTests(log.tests);
+    hasFailure ||= unsuccessful;
     if (
       !kind ||
       (kinds.length && kinds[0] !== kind) ||
-      ((intent === 'repair' || failed) && log.exitCode === 0 && !failedTests(log.tests))
+      (!group && (intent === 'repair' || failed) && !unsuccessful)
     )
       throw new Error(unsupported);
     return {
@@ -158,6 +160,10 @@ export function bindQuotedChecks(
       }
     };
   });
+  if (group) {
+    if (intent === 'repair' && !hasFailure) throw new Error(unsupported);
+    return scheduledChecks(session, cwd, intent, checks, resume);
+  }
   return new BoundChecks(session, cwd, intent, checks);
 }
 
@@ -176,6 +182,23 @@ export function bindProjectRepair(
     if (!literalCheck(command) || classify(command) !== kind) throw new Error(unsupported);
     return { kind, command, inputs: captureCheckInputs(cwd, command) };
   });
+  return scheduledChecks(session, cwd, 'repair', checks, resume);
+}
+
+function scheduledStamp(check: Check, intent: Intent) {
+  const { reference, inputs } = check;
+  return reference ? hash([intent, reference.stamp, inputs.stamp]) : inputs.stamp;
+}
+
+// A linked group keeps the original arguments, strictness and coverage, but
+// has to reproduce the failure on the current source before any model edit.
+function scheduledChecks(
+  session: AgentSession,
+  cwd: string,
+  intent: Intent,
+  checks: Check[],
+  resume?: TaskCheckpoint
+) {
   if (resume) {
     const saved = resume.project?.repair;
     const previous = Array.isArray(saved) ? saved : [saved];
@@ -183,7 +206,8 @@ export function bindProjectRepair(
       resume.project?.cwd !== cwd ||
       previous.length !== checks.length ||
       checks.some(
-        ({ command, inputs }, i) => previous[i]?.command !== command || previous[i]?.stamp !== inputs.stamp
+        (check, i) =>
+          previous[i]?.command !== check.command || previous[i]?.stamp !== scheduledStamp(check, intent)
       )
     ) {
       throw new Error(changed);
@@ -191,7 +215,7 @@ export function bindProjectRepair(
   }
   const sourceStamp = checks.length > 1 ? repairSourceStamp(cwd, resume?.fileOutputs) : undefined;
   if (resume && sourceStamp !== resume.project?.repairSourceStamp) throw new Error(sourcesChanged);
-  return new BoundChecks(session, cwd, 'repair', checks, sourceStamp);
+  return new BoundChecks(session, cwd, intent, checks, sourceStamp);
 }
 
 const readTools = new Set(['read_file', 'find_files', 'grep_search', 'code_symbols', 'update_plan']);
@@ -223,8 +247,11 @@ export class BoundChecks {
     readonly sourceStamp?: string
   ) {
     this.protectedFiles = new Set(checks.flatMap((item) => item.inputs.paths.map(projectPath)));
-    if (checks.length && checks.every((item) => !item.reference)) {
-      this.discovery = checks.map(({ command, inputs }) => ({ command, stamp: inputs.stamp }));
+    if (sourceStamp || (checks.length && checks.every((item) => !item.reference))) {
+      this.discovery = checks.map((check) => ({
+        command: check.command,
+        stamp: scheduledStamp(check, intent)
+      }));
     }
   }
 
@@ -356,7 +383,7 @@ export class BoundChecks {
   }
 
   revision(checkpoint: TaskCheckpoint) {
-    if (this.intent === 'rerun') return 'rerun';
+    if (this.intent === 'rerun') return this.discovery ? 'baseline' : 'rerun';
     const files = checkpoint.fileOutputs;
     if (checkpoint.removedFiles?.length || checkpoint.recentActions.some((row) => row.patch)) return;
     if (!files?.length) return this.discovery ? 'baseline' : undefined;

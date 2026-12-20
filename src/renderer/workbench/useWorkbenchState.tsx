@@ -354,10 +354,10 @@ export function useWorkbenchState() {
       reviseLinkedCheck(current, next, session, origin);
       const pending = next.pendingCheck;
       if (pending && pending !== current.pendingCheck) {
-        void pending.quote.then((quote) => setDrafts((latest) => {
+        void pending.quotes.then((quotes) => setDrafts((latest) => {
           const active = latest[target];
           if (active?.pendingCheck !== pending) return latest;
-          const confirmed = quote ? { sourceQuotes: [quote] } : {
+          const confirmed = quotes ? { sourceQuotes: quotes } : {
             error: '无法核对上一轮检查，请在执行记录中引用。', followUpDismissed: true
           };
           return { ...latest, [target]: { ...active, pendingCheck: undefined, ...confirmed } };
@@ -1044,11 +1044,11 @@ export function useWorkbenchState() {
         if (linkedCheck?.issue) throw new Error(linkedCheck.issue);
         if (draft.pendingCheck || sourceQuotes.some(isLinkedCheck)) {
           if (!currentSession) throw new Error('找不到原检查记录，请重新选择。');
-          const quote = await confirmLinkedCheck(currentSession, draft, () => ({
+          const linkedQuotes = await confirmLinkedCheck(currentSession, draft, () => ({
             draft: readDraft(draftId), session: latestSession.current
           }));
-          if (!quote || revision !== selectionRevision.current) return;
-          references = [quote];
+          if (!linkedQuotes || revision !== selectionRevision.current) return;
+          references = linkedQuotes;
         }
       }
       const quotes = parseSourceQuotes(references, currentSessionId);

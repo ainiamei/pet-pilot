@@ -205,7 +205,7 @@ export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: 
         includesReview ? '批注与引用' : includesMessage || includesTerminal ? '引用的片段' : '引用的代码'
       }
     >
-      {valid.map((quote) => (
+      {valid.map((quote, index) => (
         <div
           key={quote.id}
           data-quote-kind={'kind' in quote ? quote.kind : 'file'}
@@ -216,14 +216,19 @@ export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: 
             quote={quote}
             session={session}
             onLocate={onLocate}
-            command={draftModel?.linkedCheck?.command}
+            command={draftModel?.linkedCheck?.commands?.[index]}
           />
           {isReviewQuote(quote) && <ReviewComment quote={quote} model={draftModel} />}
           {remove && (
             <button
               type="button"
               className="source-remove"
-              aria-label={(isReviewQuote(quote) ? '移除批注 ' : '移除引用 ') + sourceQuoteLabel(quote)}
+              aria-label={
+                linked && valid.length > 1
+                  ? '移除整组关联检查'
+                  : (isReviewQuote(quote) ? '移除批注 ' : '移除引用 ') + sourceQuoteLabel(quote)
+              }
+              title={linked && valid.length > 1 ? '移除整组关联检查' : undefined}
               onClick={() => remove(quote.id)}
             >
               <WorkbenchIcon name="close" />

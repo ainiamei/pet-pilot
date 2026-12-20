@@ -31,14 +31,14 @@ module.exports = function registerQuotedRechecks({
   function followUp(session, prompt) {
     const match = checkFollowUp(session, prompt, 'auto');
     assert.ok(match && !match.issue, match?.issue ?? prompt);
-    const saved = {
+    const sourceQuotes = match.items.map(({ range, payload }) => ({
       kind: 'terminal',
-      ...match.range,
+      ...range,
       id: randomUUID(),
-      digest: createHash('sha256').update(match.payload).digest('hex'),
+      digest: createHash('sha256').update(payload).digest('hex'),
       followUp: true
-    };
-    const input = { source: 'chat', mode: 'auto', prompt, sourceQuotes: [saved] };
+    }));
+    const input = { source: 'chat', mode: 'auto', prompt, sourceQuotes };
     return {
       sessionId: session.id,
       requestedMode: 'auto',
@@ -262,6 +262,156 @@ module.exports = function registerQuotedRechecks({
     });
     return { ...run, runs, requests, testEntry, buildEntry, progress };
   }
+
+  async function askChecks(run, history, prompt, rounds = [], options) {
+    const request = followUp(history, prompt);
+    assert.equal(request.sourceQuotes.length, 2, prompt);
+    assert.equal(
+      request.sourceQuotes.every((q) => q.followUp && !q.detail),
+      true
+    );
+    return run.job(rounds, copy(history), options).orchestrator.sendMessage(copy(request));
+  }
+
+  test('18. group follow-up answers locally and reproduces both original checks before an edit', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const history = await startRepair(run, [read, edit(2, 41), claim], undefined, combinedPrompt);
+    const first = last(history);
+    const calls = run.requests.length;
+    const before = batch(2) + batch(41);
+    assert.equal(run.runs(), before);
+    assert.equal(first.runStatus, 'partially_completed');
+    const answer = await askChecks(run, history, '刚才哪项失败了？');
+    assert.equal(last(answer).runStatus, 'answered', last(answer).content);
+    assert.equal(last(answer).routeBadge, '本地核对命令');
+    assert.match(last(answer).content, /`npm test` 通过，退出码 0/);
+    assert.match(last(answer).content, /`npm run build` 失败，退出码 1/);
+    assert.doesNotMatch(last(answer).content, /build requires pairs|AssertionError/);
+    assert.deepEqual(answer.checkpoint, copy(history.checkpoint));
+    const codes = await askChecks(run, answer, '各项退出码是多少？');
+    assert.equal(last(codes).content, last(answer).content);
+    assert.equal(run.requests.length, calls);
+    assert.equal(run.runs(), before);
+    const result = await askChecks(run, codes, '接着修', [read, edit(41, 42), claim]);
+    assert.equal(run.requests[calls]?.runs, before + batch(41), last(result).content);
+    assert.equal(run.runs(), before + batch(41) + batch(42), last(result).content);
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    assert.equal(run.text('bundle.txt'), '42');
+    assert.equal(result.checkpoint, undefined);
+    assert.deepEqual(
+      last(result).projectChecks.map((row) => row.recheck.logId),
+      first.projectChecks.map((row) => row.logId)
+    );
+  });
+
+  test('18. group follow-up reconnect verifies the new revision and can answer about it without tools', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    const partial = await askChecks(run, history, '接着修', [read, edit(2, 41), disconnect, disconnect]);
+    assert.ok(partial.checkpoint, last(partial).content);
+    assert.equal(run.runs(), batch(2) + batch(2) + batch(41));
+    const resumed = run.job([read, edit(41, 42), claim], copy(partial));
+    const result = await resumed.orchestrator.resumeTask(partial.id, partial.checkpoint.assistantMessageId);
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    const calls = run.requests.length;
+    const status = await askChecks(run, result, '现在都通过了吗？');
+    assert.equal(last(status).routeBadge, '本地核对命令');
+    assert.match(last(status).content, /2 项通过/);
+    assert.equal(run.runs(), batch(2) + batch(2) + batch(41) + batch(42));
+    assert.equal(run.requests.length, calls);
+  });
+
+  test('18. group follow-up reports a swallowed test failure even if the build exited zero', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 42);
+    fs.appendFileSync(run.file('bundle.cjs'), "\nconsole.log('Tests: 1 failed, 1 total');\n");
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    const calls = run.requests.length;
+    const status = await askChecks(run, history, '刚才哪些没通过？');
+    assert.match(last(status).content, /`npm run build` 核验失败，退出码 0/);
+    assert.equal(run.runs(), batch(42));
+    assert.equal(run.requests.length, calls);
+  });
+
+  test('18. group follow-up can explain one error without dropping its verified siblings', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    const status = await askChecks(run, history, '哪些没通过？');
+    const question = followUp(status, '为什么失败了？');
+    assert.equal(question.mode, 'chat');
+    assert.equal(question.sourceQuotes.length, 1);
+    assert.equal(question.sourceQuotes[0].logId, last(history).projectChecks[0].logId);
+    const answer = await run.job(['测试要求至少为 40。'], copy(status)).orchestrator.sendMessage(question);
+    assert.equal(last(answer).runStatus, 'answered', last(answer).content);
+    assert.equal(run.runs(), batch(2));
+    const result = await askChecks(run, answer, '接着修', [read, edit(2, 42), claim]);
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    assert.equal(run.runs(), batch(2) + batch(2) + batch(42));
+  });
+
+  test('18. group follow-up rerun executes each original command once and stays local on failure', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    const calls = run.requests.length;
+    const rerun = await askChecks(run, history, '全部重跑', [read, edit(2, 42)]);
+    assert.equal(run.runs(), batch(2) + batch(2), last(rerun).content);
+    assert.equal(run.requests.length, calls);
+    assert.notEqual(last(rerun).runStatus, 'completed');
+    assert.equal(run.text('answer.cjs'), source(2) + '\n');
+    const status = await askChecks(run, rerun, '测试和构建都通过了吗？');
+    assert.match(last(status).content, /`npm test` 失败，退出码 1/);
+    assert.match(last(status).content, /`npm run build` 通过，退出码 0/);
+    assert.equal(run.requests.length, calls);
+  });
+
+  test('18. group follow-up refuses a changed sibling, preserves approval and never edits on refusal', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    const calls = run.requests.length;
+    const request = followUp(history, '接着修');
+    const bad = copy(history);
+    bad.terminalLogs.find((log) => log.id === request.sourceQuotes[1].logId).output += ' replaced';
+    const result = await run.job([read, edit(2, 42)], bad).orchestrator.sendMessage(copy(request));
+    assert.equal(last(result).runStatus, 'failed');
+    assert.equal(run.runs(), batch(2));
+    let approvals = 0;
+    const refused = await askChecks(run, history, '接着修', [read, edit(2, 42)], {
+      approve() {
+        return ++approvals === 1;
+      }
+    });
+    assert.equal(approvals, 2, last(refused).content);
+    assert.equal(run.runs(), batch(2) + 'test 2\n');
+    assert.equal(run.requests.length, calls);
+    assert.notEqual(last(refused).runStatus, 'completed');
+    assert.equal(run.text('answer.cjs'), source(2) + '\n');
+  });
+
+  test('18. group follow-up never edits when external changes already fixed the problem', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    const calls = run.requests.length;
+    fs.writeFileSync(run.file('answer.cjs'), source(42) + '\n');
+    const result = await askChecks(run, history, '帮我修好', [read, edit(42, 1)]);
+    assert.equal(run.runs(), batch(2) + batch(42), last(result).content);
+    assert.equal(run.requests.length, calls);
+    assert.equal(last(result).runStatus, 'completed');
+    assert.match(last(result).content, /未复现/);
+    assert.equal(run.text('answer.cjs'), source(42) + '\n');
+  });
 
   test('18. combined repair reruns a previously green build and preserves both original receipts across reconnect', async ({
     browser
@@ -1055,7 +1205,7 @@ module.exports = function registerQuotedRechecks({
     const [quote] = question.sourceQuotes;
     const selected = terminalQuoteProof(history, quote, text).text;
     assert.ok(
-      direct?.range?.detail && quote.detail && selected.includes(diagnostic.long),
+      direct?.items?.[0]?.range.detail && quote.detail && selected.includes(diagnostic.long),
       JSON.stringify({
         longChars: text.length,
         summaryChars: log.output.length,
@@ -1064,7 +1214,7 @@ module.exports = function registerQuotedRechecks({
         locationInQuote: selected.includes(diagnostic.long)
       })
     );
-    assert.deepEqual(direct.range, { ...target, start: quote.start, end: quote.end, detail: true });
+    assert.deepEqual(direct.items[0].range, { ...target, start: quote.start, end: quote.end, detail: true });
     assert.match(selected, /Expected: 42\s+Received: 1/);
     const statusRequest = followUp(history, '通过了吗？');
     assert.equal(statusRequest.sourceQuotes[0].detail, undefined);

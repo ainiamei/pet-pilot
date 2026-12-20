@@ -1,3 +1,4 @@
+import { checkGroupIntent, checkTarget } from './checkGroupIntent';
 import { repairPlan } from './repairIntent';
 import {
   commandResult,
@@ -8,18 +9,23 @@ import {
   type TerminalRange
 } from './terminalQuote';
 import { isTerminalDetail, MAX_DIAGNOSTIC_CHARS } from './terminalDetail';
-import type { TerminalQuote } from './sourceQuote';
+import { MAX_QUOTE_CHARACTERS, MAX_SOURCE_QUOTES, type TerminalQuote } from './sourceQuote';
 import type { AgentSession, ExecutionMode, ProjectCheck } from './types';
 
+export { checkTarget };
+
 type Action = 'repair' | 'rerun';
-type FollowUp = {
+interface Evidence {
   range: TerminalRange;
   payload: string;
   command: string;
-  previousDigest?: string;
-  previousPayload?: string;
+}
+
+export interface CheckFollowUp {
   intent: Action | 'status' | 'explain';
-};
+  items: Evidence[];
+  prior: Array<{ digest: string; payload: string }>;
+}
 
 function instruction(input: string) {
   if (input.length > 240 || /[\r\n]/u.test(input)) return '';
@@ -65,6 +71,8 @@ export function linkedCheckIntent(input: string): Action | undefined {
   // A multi-check task needs fresh evidence for every check. Drop an implicit
   // single-check reference as soon as the user expands the draft.
   if ((repairPlan(input)?.length ?? 0) > 1) return;
+  const group = checkGroupIntent(input);
+  if (group === 'rerun' || group === 'repair') return group;
   const repeat = quotedCheckIntent(input);
   if (repeat) return repeat;
   const text = instruction(input);
@@ -87,6 +95,8 @@ export function linkedCheckIntent(input: string): Action | undefined {
 }
 
 export function checkQuestion(input: string) {
+  const group = checkGroupIntent(input);
+  if (group === 'status' || group === 'exit') return group;
   const text = instruction(input).replace(/[?。.! ]+$/u, '');
   if (!text) return;
   const zh = text
@@ -125,21 +135,9 @@ export function checkQuestion(input: string) {
     return 'explain';
 }
 
-/** Match the same normalized words used by the action parser, including full-width input. */
-export function checkTarget(prompt: string) {
-  const text = instruction(prompt);
-  const zh = text.replace(/ /g, '');
-  const kinds: Array<NonNullable<ProjectCheck['kind']>> = [];
-  if (/测试|用例|单测|再测/u.test(zh) || /\b(?:tests?|retest)\b/iu.test(text)) kinds.push('test');
-  if (/构建/u.test(zh) || /\bbuild\b/iu.test(text)) kinds.push('build');
-  if (/类型检查/u.test(zh) || /\btypecheck\b/iu.test(text)) kinds.push('typecheck');
-  if (/静态检查|lint/iu.test(zh)) kinds.push('lint');
-  return { kinds, failed: /失败|\bfailed\b/iu.test(text) };
-}
-
 /** Keep one contiguous, inspectable excerpt. Preserve UTF-16 offsets, including non-BMP output. */
-function diagnosticRange(text: string) {
-  const limit = MAX_DIAGNOSTIC_CHARS;
+function diagnosticRange(text: string, count: number) {
+  const limit = Math.min(MAX_DIAGNOSTIC_CHARS, Math.floor(MAX_QUOTE_CHARACTERS / count));
   if (!text.trim()) return { start: 0, end: 0 };
   if (text.length <= limit) return { start: 0, end: text.length };
   const match =
@@ -159,70 +157,17 @@ function diagnosticRange(text: string) {
 const stale = { issue: '上一轮检查记录无法核对，请在执行记录中重新选择。' };
 const ambiguous = { issue: '有多项可能的检查，请在执行记录中引用要追问的那一条。' };
 
-/** A side question may retain its own reference. Never walk past an unrelated turn to find a command. */
-export function checkFollowUp(
-  session: AgentSession,
-  prompt: string,
-  mode: ExecutionMode
-): FollowUp | { issue: string } | undefined {
-  if (!['auto', 'safe_code', 'chat', 'computer_use'].includes(mode) || session.tabHandoffOrigin) return;
-  const question = checkQuestion(prompt);
-  const intent = question === 'exit' ? 'status' : (question ?? linkedCheckIntent(prompt));
-  if (!intent || (!question && mode === 'chat')) return;
-  const { messages } = session;
-  let reply = messages.at(-1);
-  const request = messages.at(-2);
-  if (
-    !reply ||
-    reply.role !== 'assistant' ||
-    reply.inherited ||
-    !request ||
-    request.role !== 'user' ||
-    request.inherited ||
-    request.sourceContext ||
-    request.inputContext?.generated ||
-    request.inputContext?.skillId
-  )
-    return;
+const noResult = { issue: '上一轮没有匹配的检查结果，请明确要核对的命令。' };
 
-  let linked: TerminalQuote | undefined;
-  if (
-    reply.runStatus === 'answered' &&
-    request.executionMode === 'chat' &&
-    !reply.toolCalls?.length &&
-    checkQuestion(request.content) &&
-    request.sourceQuotes?.length === 1
-  ) {
-    const quote = request.sourceQuotes[0];
-    if ('kind' in quote && quote.kind === 'terminal' && quote.followUp) {
-      if (quote.sessionId !== session.id) return stale;
-      linked = quote;
-      reply = messages.find((message) => message.id === quote.messageId);
-      if (!reply || reply.role !== 'assistant' || reply.inherited) return stale;
-    }
-  }
-  if (
-    !reply.projectChecks?.length ||
-    !['completed', 'needs_verification', 'partially_completed'].includes(reply.runStatus ?? '') ||
-    reply.interruptedOnShutdown ||
-    reply.wrongAction
-  )
-    return;
-  const { kinds, failed: failedOnly } = checkTarget(prompt);
-  if (kinds.length > 1) return { issue: '这条请求涉及多种检查，请分别指定要修复和复验的检查。' };
-  const [kind] = kinds;
-  const candidates = reply.projectChecks.filter(
-    (row) => (!kind || row.kind === kind) && (!linked || row.logId === linked.logId)
-  );
-  const failed = candidates.filter((row) => row.status === 'failed');
-  const selected =
-    intent === 'repair' || intent === 'explain' || (intent === 'rerun' && failedOnly) ? failed : candidates;
-  if (selected.length > 1) return ambiguous;
-  const [row] = selected;
-  if (!row) return { issue: '上一轮没有匹配的检查结果，请明确要核对的命令。' };
-  if (!row.logId || !row.kind || row.kind === 'custom' || !['passed', 'failed'].includes(row.status))
-    return stale;
-  const target = { sessionId: session.id, messageId: reply.id, logId: row.logId };
+function evidence(
+  session: AgentSession,
+  messageId: string,
+  row: ProjectCheck,
+  count: number,
+  diagnostic: boolean
+): Evidence | undefined {
+  if (!row.logId || !row.kind || row.kind === 'custom' || !['passed', 'failed'].includes(row.status)) return;
+  const target = { sessionId: session.id, messageId, logId: row.logId };
   const log = terminalRecord(session, target);
   if (
     !log ||
@@ -236,35 +181,178 @@ export function checkFollowUp(
     log.stopConfirmed === false ||
     (commandResult(log).state === '完成') !== (row.status === 'passed')
   )
-    return stale;
-  const summary = { ...target, ...diagnosticRange(terminalText(log.output)) };
-  const diagnostic = isTerminalDetail(log.detail) ? log.detail.diagnostic : undefined;
-  function evidence(includeDiagnostic: boolean): TerminalRange {
-    return includeDiagnostic && diagnostic
-      ? { ...target, detail: true, start: diagnostic.start, end: diagnostic.end }
-      : summary;
-  }
-  // Status and reruns stay usable without opening any extended output. A
-  // preceding side question can therefore have a different, independently
-  // verifiable range for the very same attempt.
-  const range = evidence(intent === 'repair' || intent === 'explain');
-  if (!range.end && (intent === 'repair' || intent === 'explain'))
-    return { issue: '本次检查没有输出，请补充报错或指定要检查的文件。' };
-  const payloadFor = (selection: TerminalRange) =>
-    selection.detail
-      ? terminalQuoteVersion(session, selection)
-      : terminalQuoteProof(session, selection).payload;
+    return;
+  // A group uses only bounded summaries. Its repair starts by collecting fresh
+  // diagnostics for every command, without loading archived terminal details.
+  const detail =
+    count === 1 && diagnostic && isTerminalDetail(log.detail) ? log.detail.diagnostic : undefined;
+  const range: TerminalRange = detail
+    ? { ...target, detail: true, start: detail.start, end: detail.end }
+    : { ...target, ...diagnosticRange(terminalText(log.output), count) };
   try {
-    let previousPayload: string | undefined;
-    if (linked) {
-      const prior = evidence(checkQuestion(request.content) === 'explain');
-      if (linked.detail !== prior.detail || linked.start !== prior.start || linked.end !== prior.end)
-        return stale;
-      previousPayload = payloadFor(prior);
-    }
-    const payload = payloadFor(range);
-    return { range, payload, command: log.command, intent, previousDigest: linked?.digest, previousPayload };
+    const payload = range.detail
+      ? terminalQuoteVersion(session, range)
+      : terminalQuoteProof(session, range).payload;
+    return { range, payload, command: log.command };
   } catch {
-    return stale;
+    return;
   }
+}
+
+export function sameCheckRange(a: TerminalRange, b: TerminalRange) {
+  return (
+    a.sessionId === b.sessionId &&
+    a.messageId === b.messageId &&
+    a.logId === b.logId &&
+    a.detail === b.detail &&
+    a.start === b.start &&
+    a.end === b.end
+  );
+}
+
+function selection(rows: ProjectCheck[], prompt: string, intent: CheckFollowUp['intent']) {
+  const { kinds, failed: failedOnly } = checkTarget(prompt);
+  const explicitGroup = checkGroupIntent(prompt);
+  if (kinds.length > 1 && !explicitGroup)
+    return { issue: '这条请求涉及多种检查，请分别指定要修复和复验的检查。' };
+  if (kinds.some((kind) => !rows.some((row) => row.kind === kind))) return noResult;
+  const candidates = rows.filter((row) => !kinds.length || kinds.some((kind) => kind === row.kind));
+  const failed = candidates.filter((row) => row.status === 'failed');
+  const needFailure =
+    intent === 'repair' || intent === 'explain' || (intent === 'rerun' && failedOnly && !explicitGroup);
+  if (!candidates.length || (needFailure && !failed.length)) return noResult;
+  // Keep previously green siblings for a repair or a group status question.
+  // A request to explain one failure or rerun only failures never widens.
+  const group =
+    explicitGroup || (!kinds.length && intent !== 'explain' && !(intent === 'rerun' && failedOnly));
+  const selected = !group && needFailure ? failed : candidates;
+  if (selected.length > (group ? MAX_SOURCE_QUOTES : 1)) return ambiguous;
+  if (
+    (intent === 'repair' || intent === 'rerun') &&
+    new Set(selected.map((row) => row.kind)).size !== selected.length
+  )
+    return ambiguous;
+  return selected;
+}
+
+/** A generated turn may own a check only when it is a verified continuation
+ * of an ordinary user turn. Receipts still have to belong to this reply. */
+function resumedUserTurn(session: AgentSession, index: number) {
+  const request = session.messages[index - 1];
+  const reply = session.messages[index];
+  if (
+    !reply.assistedExecution ||
+    !reply.taskOriginId ||
+    !reply.projectChecks?.length ||
+    request.executionId !== reply.executionId ||
+    request.sourceQuotes?.length
+  )
+    return false;
+  const origin = session.messages.findIndex((message) => message.id === reply.taskOriginId);
+  if (origin < 0 || origin >= index - 1) return false;
+  const task = session.messages[origin];
+  const first = session.messages[origin + 1];
+  return (
+    task.role === 'user' &&
+    !task.inherited &&
+    !task.inputContext?.generated &&
+    !task.sourceContext &&
+    !task.inputContext?.skillId &&
+    first.role === 'assistant' &&
+    !first.inherited &&
+    !first.wrongAction &&
+    first.executionId === task.executionId
+  );
+}
+
+/** Reconstruct the exact scope at each intervening side question. A saved
+ * subset or an older, unrelated turn cannot silently replace that scope. */
+export function checkFollowUp(
+  session: AgentSession,
+  prompt: string,
+  mode: ExecutionMode
+): CheckFollowUp | { issue: string } | undefined {
+  if (!['auto', 'safe_code', 'chat', 'computer_use'].includes(mode) || session.tabHandoffOrigin) return;
+  const question = checkQuestion(prompt);
+  const intent = question === 'exit' ? 'status' : (question ?? linkedCheckIntent(prompt));
+  if (!intent || (!question && mode === 'chat')) return;
+
+  const { messages } = session;
+  const chain: Array<{ prompt: string; quotes: TerminalQuote[]; intent: 'status' | 'explain' }> = [];
+  let index = messages.length - 1;
+  for (; index > 0; index -= 2) {
+    const reply = messages[index];
+    const request = messages[index - 1];
+    if (
+      reply.role !== 'assistant' ||
+      reply.inherited ||
+      request.role !== 'user' ||
+      request.inherited ||
+      request.sourceContext ||
+      (request.inputContext?.generated && !resumedUserTurn(session, index)) ||
+      request.inputContext?.skillId ||
+      reply.wrongAction ||
+      reply.interruptedOnShutdown
+    )
+      return chain.length ? stale : undefined;
+    const previous = request.executionMode === 'chat' && checkQuestion(request.content);
+    if (
+      reply.runStatus !== 'answered' ||
+      reply.toolCalls?.length ||
+      !previous ||
+      !request.sourceQuotes?.length ||
+      !request.sourceQuotes.every(
+        (q): q is TerminalQuote => 'kind' in q && q.kind === 'terminal' && !!q.followUp
+      )
+    )
+      break;
+    if (request.sourceQuotes.length > MAX_SOURCE_QUOTES) return stale;
+    chain.push({
+      prompt: request.content,
+      quotes: request.sourceQuotes,
+      intent: previous === 'exit' ? 'status' : previous
+    });
+  }
+  const owner = messages[index];
+  if (
+    index < 1 ||
+    !owner?.projectChecks?.length ||
+    !['completed', 'needs_verification', 'partially_completed'].includes(owner.runStatus ?? '')
+  )
+    return chain.length ? stale : undefined;
+
+  const prior: CheckFollowUp['prior'] = [];
+  let rows = owner.projectChecks;
+  for (const step of chain.reverse()) {
+    const expected = selection(rows, step.prompt, step.intent);
+    if (!Array.isArray(expected) || expected.length !== step.quotes.length) return stale;
+    // An unqualified “why?” can explain one failure without retiring the
+    // passing siblings from the group the user just reviewed.
+    const explainingGroup =
+      step.intent === 'explain' && prior.length > 0 && !checkTarget(step.prompt).kinds.length;
+    if (!explainingGroup) rows = expected;
+    for (const [position, quote] of step.quotes.entries()) {
+      const item = evidence(
+        session,
+        owner.id,
+        expected[position],
+        expected.length,
+        step.intent === 'explain'
+      );
+      if (!item || !sameCheckRange(item.range, quote)) return stale;
+      prior.push({ digest: quote.digest, payload: item.payload });
+    }
+  }
+  const selected = selection(rows, prompt, intent);
+  if (!Array.isArray(selected)) return selected;
+  const diagnostic = intent === 'repair' || intent === 'explain';
+  const items: Evidence[] = [];
+  for (const row of selected) {
+    const item = evidence(session, owner.id, row, selected.length, diagnostic);
+    if (!item || items.some((other) => other.range.logId === item.range.logId)) return stale;
+    if (selected.length === 1 && !item.range.end && diagnostic)
+      return { issue: '本次检查没有输出，请补充报错或指定要检查的文件。' };
+    items.push(item);
+  }
+  return { items, prior, intent };
 }
