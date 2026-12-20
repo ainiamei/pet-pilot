@@ -2970,8 +2970,9 @@ test('16. research tabs are read without switching focus and reject a reloaded d
 
 test('16. remote browser previews stay in the owner profile and mask input controls', async ({ browser, origin }) => {
   const id = await browser.newTab(origin + '/preview-redaction');
-  const profile = browser.getState().profile;
-  const viewport = await currentContents(origin).executeJavaScript('({ width: innerWidth, height: innerHeight })');
+  const { profile } = await until(() => browser.researchTabAnchor(id), 'Preview page did not settle');
+  const view = currentContents(origin + '/preview-redaction');
+  const viewport = await view.executeJavaScript('({ width: innerWidth, height: innerHeight })');
   const image = await browser.captureRemotePage(id, profile);
   assert.ok(image?.length > 0 && image.length <= 250000);
   assert.equal(await browser.captureRemotePage(id, profile === 'work' ? 'test' : 'work'), undefined);
@@ -2984,6 +2985,57 @@ test('16. remote browser previews stay in the owner profile and mask input contr
   assert.ok(privateSample.every((value) => value < 70));
   assert.ok(publicSample.every((value) => value > 190));
   browser.closeTab(id);
+});
+
+test('16. a hidden remote preview recovers from missing frames only while owner and masks stay fixed', async ({ browser, origin }) => {
+  const url = origin + '/preview-redaction';
+  const id = await browser.newTab(url);
+  const view = currentContents(url);
+  const capture = view.capturePage.bind(view);
+  const { profile } = await until(() => browser.researchTabAnchor(id), 'Preview page did not settle');
+  const attempts = [];
+  let scenario;
+  try {
+    view.capturePage = async (rect, options) => {
+      attempts.push(options);
+      if (scenario === 'unavailable') return nativeImage.createEmpty();
+      if (scenario === 'switched') {
+        const other = await browser.newTab();
+        browser.switchTab(id);
+        browser.closeTab(other);
+        return nativeImage.createEmpty();
+      }
+      if (scenario === 'moved') {
+        await view.executeJavaScript('document.querySelector("input").style.left = "254px"; void 0');
+        return nativeImage.createEmpty();
+      }
+      if (scenario === 'reload') {
+        await view.loadURL(url);
+        return nativeImage.createEmpty();
+      }
+      if (attempts.length === 1) throw new Error('frame unavailable');
+      if (attempts.length === 2) return nativeImage.createEmpty();
+      return capture(rect, options);
+    };
+    const image = await browser.captureRemotePage(id, profile);
+    assert.ok(image?.length > 0 && image.length <= 250000, 'missing first frames should be retried');
+    assert.ok(attempts.length >= 3 && attempts.length <= 5);
+    assert.ok(attempts.every((options) => options?.stayHidden));
+    const picture = nativeImage.createFromBuffer(image);
+    const { width, height } = picture.getSize();
+    const viewport = await view.executeJavaScript('({ width: innerWidth, height: innerHeight })');
+    const sample = (Math.floor(50 * height / viewport.height) * width + Math.floor(55 * width / viewport.width)) * 4;
+    assert.ok(picture.toBitmap().subarray(sample, sample + 3).every((value) => value < 70));
+    for (scenario of ['unavailable', 'switched', 'moved', 'reload']) {
+      attempts.length = 0;
+      assert.equal(await browser.captureRemotePage(id, profile), undefined);
+      if (scenario === 'unavailable') assert.ok(attempts.length >= 2 && attempts.length <= 5);
+      else assert.equal(attempts.length, 1, scenario);
+    }
+  } finally {
+    view.capturePage = capture;
+    browser.closeTab(id);
+  }
 });
 
 test('16. a browser batch preflights all fields and stops on changed controls', async ({ browser, origin }) => {

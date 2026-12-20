@@ -1299,6 +1299,12 @@ export class SemanticBrowserEngine {
     if (!from || tabId !== this.activeTabId || from.profile !== profile) return;
     const tab = this.tabs.get(tabId)!;
     const contents = tab.window.webContents;
+    const generation = this.snapshotIndex;
+    const current = () => {
+      const live = this.researchTabAnchor(tabId);
+      return generation === this.snapshotIndex && tabId === this.activeTabId && live?.profile === profile &&
+        live.version === from.version && !contents.isDestroyed() && tab.window.webContents === contents;
+    };
     const readMasks = () => contents.executeJavaScriptInIsolatedWorld(1002, [{ code: `
       (() => {
         const masks = [];
@@ -1330,15 +1336,31 @@ export class SemanticBrowserEngine {
         return masks.length > 4000 ? null : { width: innerWidth, height: innerHeight, masks };
       })()
     ` }]).catch(() => undefined);
-    const before = await readMasks();
-    if (!before) return;
-    const image = await contents.capturePage(undefined, { stayHidden: true }).catch(() => undefined);
-    const after = await readMasks();
-    const live = this.researchTabAnchor(tabId);
-    if (!image || !after || !live || live.version !== from.version || live.profile !== from.profile ||
-        tabId !== this.activeTabId || JSON.stringify(before) !== JSON.stringify(after)) return;
-    const { encodeRemotePreview } = await import('../remote/screenPreview');
-    return encodeRemotePreview(image, before, before.masks);
+    const { encodeRemotePreview, validPreviewGeometry } = await import('../remote/screenPreview');
+    // A hidden tab can finish loading before the compositor supplies a frame.
+    // A retry may wait for pixels, never for a different document or mask layout.
+    let layout: string | undefined;
+    for (const waitMs of [0, 40, 80, 160]) {
+      if (!current()) return;
+      if (waitMs) {
+        contents.invalidate();
+        await delay(waitMs);
+        if (!current()) return;
+      }
+      const before: unknown = await readMasks();
+      if (!current() || !validPreviewGeometry(before)) return;
+      const geometry = JSON.stringify(before);
+      layout ??= geometry;
+      if (layout !== geometry) return;
+      const image = await contents.capturePage(undefined, { stayHidden: true }).catch(() => undefined);
+      if (!current()) return;
+      const after: unknown = await readMasks();
+      if (!current() || !validPreviewGeometry(after) || layout !== JSON.stringify(after)) return;
+      if (image && !image.isEmpty()) {
+        const preview = encodeRemotePreview(image, before, before.masks);
+        if (preview) return preview;
+      }
+    }
   }
 
   async readEvidencePage(selectedTab?: string): Promise<BrowserEvidencePage | undefined> {
