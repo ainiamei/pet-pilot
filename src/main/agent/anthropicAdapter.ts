@@ -1,6 +1,6 @@
 import type { AIModelConfig, AppSettings, ModelProfile, TokenUsage } from '../../shared/types';
 import type { ThinkingBlock } from './adaptiveThinking';
-import { assertModelResponse, modelFetch, streamInterruption } from './modelTransport';
+import { assertModelResponse, modelFetch, modelStreamReader, streamInterruption } from './modelTransport';
 import type { LLMStreamResult, LLMToolCall, LLMToolSpec } from './modelRouter';
 
 export interface AnthropicRequestPayload {
@@ -203,7 +203,7 @@ export async function streamAnthropicChat(
   await assertModelResponse(res);
   if (!res.body) throw streamInterruption();
 
-  const reader = res.body.getReader();
+  const reader = modelStreamReader(res, signal);
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let fullContent = '';

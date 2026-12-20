@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { relative } from 'node:path';
-import { checkTarget, quotedCheckIntent } from '../../shared/checkFollowUp';
+import { checkTarget, linkedCheckIntent, quotedCheckIntent } from '../../shared/checkFollowUp';
 import type { TerminalQuote } from '../../shared/sourceQuote';
 import { commandResult, terminalRecord } from '../../shared/terminalQuote';
 import type {
@@ -101,8 +101,12 @@ export function bindQuotedChecks(
   original: Pick<ChatMessage, 'content' | 'sourceQuotes'>,
   classify: (command: string) => VerifyCheckKind | undefined
 ) {
-  const intent = quotedCheckIntent(original.content);
   const quotes = original.sourceQuotes;
+  const single = quotes?.length === 1 ? quotes[0] : undefined;
+  const intent =
+    single && 'kind' in single && single.kind === 'terminal' && single.followUp
+      ? linkedCheckIntent(original.content)
+      : quotedCheckIntent(original.content);
   if (
     !intent ||
     !quotes?.length ||

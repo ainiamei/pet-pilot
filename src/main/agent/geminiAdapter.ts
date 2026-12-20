@@ -1,6 +1,6 @@
 import type { AIModelConfig, TokenUsage } from '../../shared/types';
 import type { LLMStreamResult, LLMToolCall, LLMToolSpec } from './modelRouter';
-import { assertModelResponse, modelFetch, streamInterruption } from './modelTransport';
+import { assertModelResponse, modelFetch, modelStreamReader, streamInterruption } from './modelTransport';
 
 export interface GeminiRequestPayload {
   endpoint: string;
@@ -258,7 +258,7 @@ export async function streamGeminiChat(
   onAccepted?.();
   if (!res.body) throw streamInterruption();
 
-  const reader = res.body.getReader();
+  const reader = modelStreamReader(res, signal);
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let content = '';

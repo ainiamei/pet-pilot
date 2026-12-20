@@ -27,6 +27,7 @@ buildSync({
       "export { verifyTableWorkbook } from './src/main/office/officeFile'; " +
       "export { parseTabLookup } from './src/main/agent/tabPageLookup'; " +
       "export { beginSnapshot, finishSnapshot, reviewSessionChange, restoreReviewFile } from './src/main/store/fileChanges'; " +
+      "export { stopOfflineModels, offlineModelStatus } from './src/main/models/offlineModels'; " +
       "export { TerminalDetails } from './src/main/store/terminalDetails'; " +
       "export { checkFollowUp } from './src/shared/checkFollowUp'; " +
       "export { terminalQuoteProof } from './src/shared/terminalQuote'; " +
@@ -3634,7 +3635,11 @@ server.listen(0, '127.0.0.1', async () => {
     browser = new SemanticBrowserEngine();
     const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-8])$/.test(arg));
     const measurements = [];
-    for (const { name, run } of cases) {
+    const selected = process.argv.includes('--live-quoted-repair')
+      ? [{ name: 'live. repair a failed check with bundled inference', run: () =>
+          require('./live-quoted-repair.cjs')({ browser, root, scratch, orchestrate, ...require(bundle) }) }]
+      : cases;
+    for (const { name, run } of selected) {
       if (stages.length && !stages.includes(name.split('.')[0])) continue;
       const started = Date.now();
       try {

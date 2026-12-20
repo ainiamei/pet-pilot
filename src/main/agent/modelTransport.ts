@@ -33,21 +33,58 @@ export function compatibleModelEndpoint(config: AIModelConfig, route: string): s
   return url.href;
 }
 
+// The runtime may release fetch's abort forwarding after returning headers.
+// Keep both the deadline and the merged signal alive until the reader closes.
+const streamSignals = new WeakMap<Response, { signal: AbortSignal; timer: AbortSignal }>();
+
+export function modelStreamReader(response: Response, caller?: AbortSignal) {
+  if (!response.body) throw streamInterruption();
+  const reader = response.body.getReader();
+  const transport = streamSignals.get(response);
+  const signal = transport?.signal ?? caller;
+  const cancel = () => {
+    // cancel() closes pending reads synchronously, even if the underlying
+    // producer never acknowledges its own shutdown.
+    void reader.cancel(signal?.reason).catch(() => {});
+  };
+  if (signal?.aborted) cancel();
+  else if (signal) {
+    signal.addEventListener('abort', cancel, { once: true });
+    const detach = () => signal.removeEventListener('abort', cancel);
+    void reader.closed.then(detach, detach);
+  }
+  return {
+    async read() {
+      signal?.throwIfAborted();
+      const chunk = await reader.read();
+      transport?.timer.throwIfAborted();
+      signal?.throwIfAborted();
+      return chunk;
+    },
+    cancel,
+    releaseLock: () => reader.releaseLock()
+  };
+}
+
 export async function modelFetch(url: string, init: RequestInit = {}, timeoutMs = 45000, headersMs?: number): Promise<Response> {
   const timer = AbortSignal.timeout(timeoutMs);
   const headerTimer = new AbortController();
   const deadline = headersMs ? setTimeout(() => headerTimer.abort(), headersMs) : undefined;
   const signal = AbortSignal.any([timer, headerTimer.signal, ...(init.signal ? [init.signal] : [])]);
+  const track = (response: Response) => {
+    if (response.body) streamSignals.set(response, { signal, timer });
+    return response;
+  };
   try {
     const hostname = new URL(url).hostname;
     if (hostname === '127.0.0.1' || hostname === '[::1]') {
-      return await fetch(url, { ...init, signal, redirect: 'error' });
+      return track(await fetch(url, { ...init, signal, redirect: 'error' }));
     }
     const electronNetFetch = getElectronNetFetch();
     if (electronNetFetch) {
-      return await electronNetFetch(url, { ...init, signal, credentials: 'omit', bypassCustomProtocolHandlers: true });
+      return track(await electronNetFetch(url, { ...init, signal, credentials: 'omit', bypassCustomProtocolHandlers: true }));
     }
-    return await fetch(url, { ...init, signal, redirect: 'follow' });
+    return track(await fetch(url, { ...init, signal, redirect: 'follow' }));
   } catch (error) {
     if (init.signal?.aborted) throw error;
     const host = new URL(url).host;
@@ -76,9 +113,34 @@ export function isModelInterruption(error: unknown): boolean {
   return Boolean(failure?.transportFailure || failure?.streamInterrupted || Number(failure?.status) >= 500);
 }
 
-export async function assertModelResponse(response: Response): Promise<void> {
+/** Consume errors once, including HTTP 400 capability negotiation. A cloned
+ * response would leave a second branch reading after cancellation. */
+export async function modelErrorText(response: Response) {
+  if (!response.body) return '';
+  const reader = modelStreamReader(response);
+  const decoder = new TextDecoder();
+  let raw = '';
+  let remaining = 64 * 1024;
+  try {
+    while (remaining > 0) {
+      const { value, done } = await reader.read();
+      if (done) return raw + decoder.decode();
+      raw += decoder.decode(value.subarray(0, remaining), { stream: true });
+      remaining -= value.length;
+    }
+    reader.cancel();
+    return raw + decoder.decode();
+  } catch {
+    streamSignals.get(response)?.signal.throwIfAborted();
+    return '';
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function assertModelResponse(response: Response, errorText?: string): Promise<void> {
   if (response.ok) return;
-  const raw = await response.text().catch(() => '');
+  const raw = errorText ?? await modelErrorText(response);
   let apiCode = '';
   try {
     const body = JSON.parse(raw);

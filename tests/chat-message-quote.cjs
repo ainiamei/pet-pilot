@@ -553,8 +553,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
       'PASS An equal-length replacement cannot surface through the summary or authorize a follow-up'
     );
   }
-  async function checkLinkedFollowUp() {
-    const prompt = '修复刚才的报错并重新验证';
+  function followUpFixture() {
     const irrelevant = '换个话题，讲一个笑话。';
     const marker = 'AssertionError: expected 42, received 1';
     const command = 'npm test';
@@ -623,6 +622,11 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     const issue = '.check-follow-up-issue';
     const selected = () => archive.drafts.second?.sourceQuotes;
     const caption = get('.draft-quotes > .quote-caption');
+    return { report, marker, irrelevant, input, linked, issue, selected, caption };
+  }
+  async function checkLinkedFollowUp() {
+    const { report, marker, irrelevant, input, linked, issue, selected, caption } = followUpFixture();
+    const prompt = '修复刚才的报错并重新验证';
     const initial = requests.length;
     secondary = report('test');
     wc.send('pilot:session-updated', secondary);
@@ -721,6 +725,175 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     await until('!' + get(linked) + ' && ' + field + '.value===""');
     console.log(
       'PASS A typed repair follows the exact quoted diagnostic through preview, removal, topic change, ambiguity and draft reload'
+    );
+  }
+  async function checkDetailedFollowUp() {
+    const { report, marker, irrelevant, input, linked, issue, selected, caption } = followUpFixture();
+    // The real failure is missing from both ends of the short receipt.
+    // Only the saved UTF-16 range may enter a follow-up, even after a reload.
+    secondary = report('test');
+    const [log] = secondary.terminalLogs;
+    const summary = '开始检查\n…（已省略中间输出）…\n检查结束';
+    const prefix = '开始检查\n' + 'building 🌙\n'.repeat(900);
+    const detail = {
+      text: prefix + marker + '\n' + 'stack frame\n'.repeat(900) + '检查结束',
+      truncated: false
+    };
+    const diagnostic = { start: prefix.length, end: prefix.length + marker.length };
+    log.output = summary;
+    log.detail = {
+      length: detail.text.length,
+      digest: createHash('sha256').update(detail.text).digest('hex'),
+      truncated: false,
+      diagnostic
+    };
+    const target = { sessionId: secondary.id, messageId: log.messageId, logId: log.id };
+    const reads = [];
+    let available = true;
+    ipcMain.handle('pilot:read-terminal-detail', (_event, location) => {
+      reads.push(location);
+      return available ? { ok: true, ...detail } : { ok: false, message: '详细输出已过期' };
+    });
+    const linkedDetail = async (text) => {
+      await input(text);
+      await until(caption + '?.textContent.includes("发送报错片段")');
+      await until(() => archive.drafts.second?.prompt === text && selected()?.[0]?.followUp);
+      const [quote] = selected();
+      assert.deepEqual(selected(), [
+        {
+          ...target,
+          ...diagnostic,
+          id: quote.id,
+          kind: 'terminal',
+          followUp: true,
+          detail: true,
+          digest: quote.digest
+        }
+      ]);
+      assert.match(quote.digest, /^[a-f0-9]{64}$/);
+      assert.doesNotMatch(JSON.stringify(archive), /AssertionError|stack frame|npm test|building 🌙/);
+      return quote;
+    };
+    const linkedSummary = async (text) => {
+      await input(text);
+      await until(caption + '?.textContent.includes("仅在本机")');
+      await until(() => archive.drafts.second?.prompt === text && selected()?.[0]?.followUp);
+      const [quote] = selected();
+      assert.equal(quote.detail, undefined);
+      assert.equal(quote.start, 0);
+      assert.equal(quote.end, summary.length);
+      return quote;
+    };
+    const send = async (text, quote) => {
+      const count = requests.length;
+      await enter('.composer-textarea');
+      await until(() => requests.length === count + 1);
+      const request = requests.at(-1);
+      assert.equal(request.sessionId, secondary.id);
+      assert.equal(request.prompt, text);
+      assert.deepEqual(request.sourceQuotes, [quote]);
+      assert.doesNotMatch(JSON.stringify(request), /AssertionError|stack frame|npm test|building 🌙/);
+      await until('!' + get(linked) + ' && ' + field + '.value===""');
+    };
+    secondary.messages[1].content = '项目测试失败，详见输出。';
+    const receiptOnly = structuredClone(secondary);
+    delete receiptOnly.terminalLogs[0].detail;
+    wc.send('pilot:session-updated', receiptOnly);
+    await until(get('[data-message-id="failed"]') + '?.textContent.includes("详见输出")');
+    const why = '为什么失败了？';
+    const fix = '帮我修好';
+    // A delayed log must not silently expand an existing quote on a punctuation edit.
+    const originalQuestion = '为什么失败了';
+    await input(originalQuestion);
+    await until(() => selected()?.[0]?.followUp && archive.drafts.second.prompt === originalQuestion);
+    const short = selected();
+    assert.equal(short[0].detail, undefined);
+    wc.send('pilot:session-updated', secondary);
+    await until('!!' + get(issue));
+    await input(why);
+    await until(() => archive.drafts.second?.prompt === why);
+    assert.deepEqual(selected(), short);
+    assert.ok(await js('!!' + get(issue)));
+    assert.deepEqual(reads, []);
+    await input(irrelevant);
+    await until(() => archive.drafts.second?.prompt === irrelevant && !selected()?.length);
+    const explanation = await linkedDetail(why);
+    await preview(linked, marker);
+    await enter(linked + ' .quote-locate');
+    await until(`(() => {
+      const pre=${get('[data-command-id="log0"] .command-output[data-detail="true"]')};
+      const range=CSS.highlights.get('chat-find-active')?.values().next().value;
+      return !!pre && range?.startContainer===pre.firstChild && range.startOffset===${diagnostic.start} &&
+        range.endOffset===${diagnostic.end} && range.toString()===${JSON.stringify(marker)};
+    })()`);
+    await enter('.chat-find-return');
+    await until('document.activeElement===' + get(linked + ' .quote-locate'));
+    await send(why, explanation);
+    const excerpt = sourceQuoteContext(secondary, [explanation], undefined, { read: () => detail });
+    assert.deepEqual(JSON.parse(excerpt.slice(excerpt.indexOf('\n') + 1)), [
+      { kind: 'terminal', text: marker, exitCode: 1, outcome: '失败' }
+    ]);
+    secondary.messages.push(
+      { id: 'why', role: 'user', content: why, executionMode: 'chat', sourceQuotes: [explanation] },
+      { id: 'explained', role: 'assistant', content: '断言未达到预期。', runStatus: 'answered' }
+    );
+    wc.send('pilot:session-updated', secondary);
+    await until('!!' + get('[data-message-id="explained"]'));
+    const repair = await linkedDetail(fix);
+    assert.equal(repair.digest, explanation.digest);
+    await show('[data-message-id="failed"]');
+    await preview(linked, marker);
+    await send(fix, repair);
+    console.log(
+      'PASS Short explanations and repairs pinpoint a hidden failure and send only the saved coordinates'
+    );
+
+    const sent = requests.length;
+    // Editing in place must switch evidence, even though the check ID stays the same.
+    await linkedSummary('通过了吗');
+    await linkedDetail(why);
+    await linkedSummary('重新运行');
+    const linkedAgain = await linkedDetail(why);
+    wc.send('pet:command', { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: 'first' });
+    await until('!!' + get('[data-message-id="tail-31"]') + ' && !' + get(linked));
+    assert.doesNotMatch(await js('document.body.innerText'), /AssertionError|stack frame/);
+    wc.send('pet:command', { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: secondary.id });
+    await until(caption + '?.textContent.includes("发送报错片段")');
+    assert.deepEqual(selected(), [linkedAgain]);
+    await enter(linked + ' .source-remove');
+    await until('!!' + get('.check-follow-up-restore') + ' && !' + get(linked));
+    await enter('.composer-textarea');
+    await until(() => !selected()?.length);
+    await enter('.check-follow-up-restore');
+    await until(caption + '?.textContent.includes("发送报错片段")');
+    await input(irrelevant);
+    await until('!' + get(linked) + ' && !' + get(issue));
+    await until(() => archive.drafts.second?.prompt === irrelevant && !selected()?.length);
+    const pending = await linkedDetail(fix);
+    // Expire the stored bytes after a successful preview, without changing
+    // the session. A cached preview must never authorize a repair.
+    await preview(linked, marker);
+    const verified = reads.length;
+    available = false;
+    await enter('.composer-textarea');
+    await until('!!' + get('.composer-feedback[role="alert"], .check-follow-up-issue'));
+    assert.equal(await js(field + '.value'), fix);
+    assert.deepEqual(selected(), [pending]);
+    assert.equal(requests.length, sent);
+    assert.ok(reads.length > verified, 'Recheck the stored detail on submit');
+    for (const read of reads) assert.deepEqual(read, target);
+    await input(irrelevant);
+    await until(() => archive.drafts.second?.prompt === irrelevant && !selected()?.length);
+    const before = reads.length;
+    for (const local of ['通过了吗', '重新运行']) {
+      const quote = await linkedSummary(local);
+      await preview(linked, summary);
+      await send(local, quote);
+    }
+    assert.equal(reads.length, before, 'Local status and rerun need only the command receipt');
+    ipcMain.removeHandler('pilot:read-terminal-detail');
+    console.log(
+      'PASS Removed or expired diagnostics cannot dispatch. Local status and rerun never load the full output'
     );
   }
   for (const [name, handler] of Object.entries(handlers)) ipcMain.handle(name, handler);
@@ -956,6 +1129,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     );
     await checkTerminalQuotes();
     await checkLinkedFollowUp();
+    await checkDetailedFollowUp();
     await checkDetailedOutput();
   } finally {
     receipt.resolve();

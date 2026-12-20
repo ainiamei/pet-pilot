@@ -19,6 +19,11 @@ export function verifiedTerminalQuote(
 ) {
   const log = terminalRecord(session, quote);
   if (!session || !log) throw new Error(changedTerminal);
+  if (quote.followUp && quote.detail) {
+    const suggested = log.detail?.diagnostic;
+    if (!suggested || suggested.start !== quote.start || suggested.end !== quote.end)
+      throw new Error(changedTerminal);
+  }
   const extended = quote.detail ? details?.read(session, quote) : undefined;
   if (
     quote.detail &&

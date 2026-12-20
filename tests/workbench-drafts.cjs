@@ -1753,7 +1753,11 @@ test('detail references bind to the exact session and receipt, never substituted
   assert.ok(context().includes(middle));
   assert.doesNotMatch(context(), /DO_NOT_FORWARD|never_written_here|BEGIN|password/);
   assert.throws(() => sourceQuoteContext(session, [quote]));
-  assert.throws(() => parseSourceQuotes([{ ...quote, followUp: true }], session.id));
+  const forged = parseSourceQuotes([{ ...quote, followUp: true }], session.id);
+  assert.ok(checkRequestProblem(session, { ...request, sourceQuotes: forged }, store.terminalDetails));
+  assert.throws(() => sourceQuoteContext(session, forged, undefined, store.terminalDetails));
+  assert.throws(() => parseSourceQuotes([{ ...quote, followUp: true, end: start + 3201 }], session.id));
+  assert.throws(() => parseSourceQuotes([{ ...quote, followUp: true, start: 0, end: 0 }], session.id));
   assert.throws(() => parseSourceQuotes([{ ...quote, text: middle }], session.id));
   assert.throws(() => parseSourceQuotes([{ ...quote, start: 262143, end: 262145 }], session.id));
   assert.throws(() =>

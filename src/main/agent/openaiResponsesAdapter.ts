@@ -1,7 +1,7 @@
 import type { AIModelConfig, TokenUsage } from '../../shared/types';
 import type { ThinkingBlock } from './adaptiveThinking';
 import type { LLMStreamResult, LLMToolCall, LLMToolSpec } from './modelRouter';
-import { assertModelResponse, modelFetch, streamInterruption } from './modelTransport';
+import { assertModelResponse, modelFetch, modelStreamReader, streamInterruption } from './modelTransport';
 
 export interface OpenAIResponsesRequestOptions {
   overrideModel?: string;
@@ -352,7 +352,7 @@ export async function streamOpenAIResponsesChat(
   onAccepted?.();
   if (!res.body) throw streamInterruption();
 
-  const reader = res.body.getReader();
+  const reader = modelStreamReader(res, signal);
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let content = '';

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { assertModelResponse, compatibleModelEndpoint, isModelInterruption, modelBaseUrl, modelFetch, streamInterruption } from './modelTransport';
+import { assertModelResponse, compatibleModelEndpoint, isModelInterruption, modelBaseUrl, modelErrorText, modelFetch, modelStreamReader, streamInterruption } from './modelTransport';
 import { clearProviderFailure, markProviderUnavailable, providerUnavailable } from './modelAvailability';
 import { AIModelConfig, ModelProfile, TokenUsage } from '../../shared/types';
 import type { ThinkingBlock } from './adaptiveThinking';
@@ -390,16 +390,15 @@ export class ModelRouter {
         signal
       }, bundled ? 240000 : cfg.provider === 'ollama' ? 120000 : undefined, headersMs);
 
+      let errorText: string | undefined;
       if (res.status === 400) {
-        const errorText = await res.clone().text().catch(() => '');
+        errorText = await modelErrorText(res);
         if ((disableOllamaThinking || allowReasoningEffort) && /reasoning.effort|thinking/i.test(errorText)) {
-          await res.body?.cancel();
           disableOllamaThinking = false;
           allowReasoningEffort = false;
           continue;
         }
         if (includeUsage && /stream_options|include_usage/i.test(errorText)) {
-          await res.body?.cancel();
           includeUsage = false;
           continue;
         }
@@ -407,7 +406,6 @@ export class ModelRouter {
           contextTrimRetries < 2 &&
           /exceed_context_size|context_length_exceeded|maximum context length|available context size|too many tokens/i.test(errorText)
         ) {
-          await res.body?.cancel();
           contextTrimRetries++;
           const ctxMatch = /available context size\s*\((\d+)\s*tokens?\)|maximum context length is\s*(\d+)/i.exec(errorText);
           const serverCtx = ctxMatch ? Number(ctxMatch[1] || ctxMatch[2]) : 0;
@@ -420,10 +418,10 @@ export class ModelRouter {
           continue;
         }
       }
-      await assertModelResponse(res);
+      await assertModelResponse(res, errorText);
       if (!res.body) throw streamInterruption();
 
-      const reader = res.body.getReader();
+      const reader = modelStreamReader(res, signal);
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let fullContent = '';
@@ -504,7 +502,8 @@ export class ModelRouter {
             // Ignore partial SSE comment lines
           }
         }
-        if (doneMarker) await reader.cancel().catch(() => {});
+        if (doneMarker) reader.cancel();
+        signal?.throwIfAborted();
         if (done || doneMarker) break;
       }
       const toolsComplete = [...toolCallMap.values()].every((call) => {

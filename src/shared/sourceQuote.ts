@@ -1,5 +1,5 @@
 import { isCommentPath, type FileReview, type FileReviewLine } from './fileReview';
-import { MAX_TERMINAL_DETAIL } from './terminalDetail';
+import { MAX_DIAGNOSTIC_CHARS, MAX_TERMINAL_DETAIL } from './terminalDetail';
 import { isSessionId } from './sessionHistory';
 import { parseSourceLocation } from './sourceLocations';
 import { MAX_SOURCE_LINES, MAX_SOURCE_LINE_LENGTH } from './sourceReference';
@@ -206,14 +206,14 @@ function parseTextQuote(entry: Record<string, unknown>, sessionId: string): Mess
   const linked = entry.kind === 'terminal' && entry.followUp === true;
   const detail = entry.kind === 'terminal' && entry.detail === true;
   if (
-    Object.keys(entry).length !== (linked || detail ? 9 : 8) ||
-    (detail && (linked || !positive(end) || end > MAX_TERMINAL_DETAIL)) ||
+    Object.keys(entry).length !== 8 + Number(linked) + Number(detail) ||
+    (detail && (!positive(end) || end > MAX_TERMINAL_DETAIL)) ||
     !isSessionId(id) ||
     entry.sessionId !== sessionId ||
     !isSessionId(messageId) ||
     (start !== 0 && !positive(start)) ||
     (!(linked && start === 0 && end === 0) && (!positive(end) || end <= start)) ||
-    end - start > MAX_QUOTE_CHARACTERS ||
+    end - start > (linked ? MAX_DIAGNOSTIC_CHARS : MAX_QUOTE_CHARACTERS) ||
     typeof digest !== 'string' ||
     !/^[a-f0-9]{64}$/.test(digest)
   )

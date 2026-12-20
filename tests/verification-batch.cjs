@@ -15,7 +15,8 @@ fs.writeFileSync(stub, 'module.exports = {};');
 buildSync({
   stdin: {
     contents: [
-      "export { checkFollowUp,checkQuestion } from './src/shared/checkFollowUp';",
+      "export { checkFollowUp, checkQuestion, linkedCheckIntent } from './src/shared/checkFollowUp';",
+      "export { TerminalDetails } from './src/main/store/terminalDetails';",
       "export { checkRequestProblem } from './src/main/agent/checkFollowUpGuard';",
       "export { DurableTasks } from './src/main/agent/durableTasks';",
       "export { parseSourceQuotes } from './src/shared/sourceQuote';",
@@ -39,6 +40,8 @@ const {
   checkRequestProblem,
   checkFollowUp,
   checkQuestion,
+  linkedCheckIntent,
+  TerminalDetails,
   DurableTasks,
   parseSourceQuotes,
   executeVerifyProject,
@@ -643,11 +646,86 @@ function followUpFixture() {
   return { session, log, file, rows, owner, input, match };
 }
 
+test('short repairs bind one failed project check, never an arbitrary manual quote', () => {
+  const { session, log, input, match } = followUpFixture();
+  for (const text of ['帮我修好', '请帮我修一下', '修复这个错误', 'fix it', '帮我把刚才的报错修好']) {
+    assert.equal(linkedCheckIntent(text), 'repair', text);
+    assert.equal(quotedCheckIntent(text), undefined, text);
+    assert.equal(match(text)?.intent, 'repair', text);
+    const request = input(text);
+    assert.equal(checkRequestProblem(session, request), undefined, text);
+    const original = { content: text, sourceQuotes: request.sourceQuotes };
+    const bound = bindQuotedChecks(session, original, commandKind);
+    assert.equal(bound.intent, 'repair');
+    assert.deepEqual(
+      bound.checks.map((item) => item.before.logId),
+      [log.id]
+    );
+    const manual = structuredClone(original);
+    delete manual.sourceQuotes[0].followUp;
+    assert.equal(bindQuotedChecks(session, manual, commandKind), undefined, text);
+    assert.equal(
+      bindQuotedChecks(session, { ...manual, content: repairPrompt }, commandKind).intent,
+      'repair'
+    );
+  }
+});
+
+test('questions, refusals, unrelated work and ambiguous checks cannot authorize a short repair', () => {
+  const { session, owner, rows, input, match } = followUpFixture();
+  const text = '帮我修好';
+  const request = input(text);
+  for (const prompt of [
+    '不要帮我修好',
+    '请先别修这个错误',
+    '帮我修好？',
+    '能帮我修一下吗',
+    '解释一下“修复这个错误”',
+    '帮我修好并部署',
+    '换个话题，帮我修好这张照片',
+    'do not fix it',
+    'fix it?',
+    'fix it\nrun npm test'
+  ]) {
+    assert.equal(linkedCheckIntent(prompt), undefined, prompt);
+    assert.equal(match(prompt), undefined, prompt);
+    assert.ok(checkRequestProblem(session, { ...request, prompt }), prompt);
+  }
+  for (const mode of ['chat', 'plan', 'background', 'deep_research']) {
+    assert.equal(match(text, mode), undefined, mode);
+    assert.ok(checkRequestProblem(session, { ...request, mode }), mode);
+  }
+  assert.ok(checkRequestProblem(session, { ...request, mode: 'chat', requestedMode: 'auto' }));
+  assert.ok(checkRequestProblem(session, { ...request, requestedMode: 'chat' }));
+  assert.ok(checkRequestProblem(undefined, request));
+  const [testRow] = rows;
+  for (const candidates of [
+    [],
+    [{ ...testRow, status: 'passed' }],
+    [testRow, { ...testRow, logId: 'other', kind: 'build' }]
+  ]) {
+    owner.projectChecks = candidates;
+    assert.equal(match(text)?.range, undefined);
+    assert.ok(checkRequestProblem(session, request));
+  }
+  owner.projectChecks = [testRow, { ...testRow, logId: 'other', kind: 'build', status: 'passed' }];
+  assert.equal(match(text).range.logId, testRow.logId);
+  session.messages.push(
+    { id: 'unrelated', role: 'user', content: '换个话题' },
+    { id: 'new-reply', role: 'assistant', runStatus: 'answered' }
+  );
+  assert.equal(match(text), undefined);
+  assert.ok(checkRequestProblem(session, request));
+});
+
 test('only direct requests about the latest known check attach evidence or request a repeat', () => {
   const { session, owner, rows, match } = followUpFixture();
   for (const text of [
     '刚才的测试通过了吗？',
     '刚才的测试为什么失败？',
+    '为什么会失败？',
+    '哪里出错了？',
+    '请帮我分析一下失败的原因',
     '上次的退出码是多少',
     'why did the tests fail?'
   ]) {
@@ -734,15 +812,106 @@ test('linked check excerpts keep character boundaries, silent receipts and exact
   assert.throws(() => parseSourceQuotes([{ ...silent.sourceQuotes[0], followUp: undefined }], session.id));
 });
 
+function detailedFollowUpFixture() {
+  const base = followUpFixture();
+  const { session, log } = base;
+  const details = new TerminalDetails(path.join(session.workspaceDir, 'logs'), {
+    isEncryptionAvailable: () => false
+  });
+  const prefix = 'processing 🌙\n'.repeat(640);
+  const failure = 'AssertionError: expected 42 but received 1';
+  const text = prefix + failure + '\n' + 'stack frame\n'.repeat(680);
+  details.retain(session, log, { text, truncated: false });
+  assert.deepEqual(log.detail?.diagnostic, { start: prefix.length, end: prefix.length + failure.length });
+  assert.ok(!JSON.stringify(session).includes(failure));
+  return { ...base, details, failure, expire: () => details.remove(session.id, log.id) };
+}
+
+test('side questions independently verify the summary and retained failure in either order', () => {
+  const status = '通过了吗';
+  const why = '为什么失败了？';
+  for (const [previous, next] of [
+    [status, why],
+    [status, '帮我修好'],
+    [why, status],
+    [why, '重新运行']
+  ]) {
+    const { session, log, input, details, expire } = detailedFollowUpFixture();
+    const first = input(previous);
+    const [prior] = first.sourceQuotes;
+    assert.equal(checkRequestProblem(session, first, details), undefined);
+    session.messages.push(
+      { role: 'user', id: 'side', executionMode: 'chat', content: previous, sourceQuotes: [prior] },
+      { id: 'answer', role: 'assistant', runStatus: 'answered' }
+    );
+    const request = input(next);
+    const [current] = request.sourceQuotes;
+    assert.equal(current.logId, prior.logId);
+    assert.equal(current.logId, log.id);
+    assert.notEqual(current.digest, prior.digest);
+    assert.equal(prior.detail, previous === why ? true : undefined);
+    assert.equal(current.detail, previous === why ? undefined : true);
+    const check = () => checkRequestProblem(session, request, details);
+    assert.equal(check(), undefined, next);
+    assert.ok(checkRequestProblem(session, { ...request, sourceQuotes: [prior] }, details));
+    for (const changes of [
+      { digest: current.digest },
+      { start: prior.start + 1 },
+      { detail: current.detail }
+    ]) {
+      session.messages.at(-2).sourceQuotes = [{ ...prior, ...changes }];
+      assert.ok(check(), JSON.stringify(changes));
+    }
+    session.messages.at(-2).sourceQuotes = [prior];
+    expire();
+    if (current.detail) assert.ok(check(), next);
+    else assert.equal(check(), undefined, next);
+  }
+});
+
+test('automatic repairs reject forged detailed ranges, missing records and changed bytes', () => {
+  const { session, log, input, details, failure } = detailedFollowUpFixture();
+  const request = input('帮我修好');
+  const [quote] = request.sourceQuotes;
+  assert.equal(quote.detail, true);
+  assert.equal(checkRequestProblem(session, request, details), undefined);
+  assert.ok(checkRequestProblem(session, request));
+  for (const changes of [
+    { detail: undefined },
+    { start: quote.start + 1 },
+    { end: quote.end - 1 },
+    { messageId: 'other' },
+    { logId: 'other' },
+    { sessionId: 'other' },
+    { digest: '0'.repeat(64) }
+  ]) {
+    const forged = { ...request, sourceQuotes: [{ ...quote, ...changes }] };
+    assert.ok(checkRequestProblem(session, forged, details), JSON.stringify(changes));
+  }
+  const output = details.read(session, quote);
+  assert.equal(output.text.slice(quote.start, quote.end), failure);
+  const replaced = { ...output, text: output.text.replace('processing', 'PROCESSING') };
+  assert.ok(checkRequestProblem(session, request, { read: () => replaced }));
+  // Even a newly computed quote cannot move the saved diagnostic elsewhere in the same log.
+  log.detail.diagnostic = { start: 0, end: failure.length };
+  assert.ok(checkRequestProblem(session, input('帮我修好'), details));
+});
+
 for (const scenario of [
   'changed before dispatch',
+  'detail expired before release',
+  'detail expired before dispatch',
+  'detailed repair accepted',
   'worker rejected',
   'worker accepted',
   'restart before replacement',
   'restart after replacement'
 ]) {
   test('waiting check survives only until its confirmed replacement takes over - ' + scenario, async (t) => {
-    const { session, file, input } = followUpFixture();
+    const detailed = scenario.startsWith('detail');
+    const { session, file, input, details, expire, failure } = detailed
+      ? detailedFollowUpFixture()
+      : followUpFixture();
     const disk = path.join(scratch, randomUUID() + '.json');
     const prior = {
       id: 'first',
@@ -758,10 +927,13 @@ for (const scenario of [
       updatedAt: 1
     };
     fs.writeFileSync(disk, JSON.stringify([prior]));
-    const replaced = scenario === 'worker accepted' || scenario === 'restart after replacement';
+    const replaced = ['worker accepted', 'detailed repair accepted', 'restart after replacement'].includes(
+      scenario
+    );
     let calls = 0;
     const deps = {
       session: () => session,
+      terminalDetails: details,
       available: () => true,
       changed() {},
       stop() {},
@@ -782,8 +954,13 @@ for (const scenario of [
     };
     let queue = new DurableTasks(disk, deps);
     t.after(() => queue.close());
-    const job = queue.enqueue(input());
+    const request = input(detailed ? '帮我修好' : repairPrompt);
+    const job = queue.enqueue(request);
     queue.drain();
+    if (detailed) {
+      assert.ok(!fs.readFileSync(disk, 'utf8').includes(failure));
+      assert.deepEqual(job.sourceQuotes, request.sourceQuotes);
+    }
     const item = () => queue.getQueuedTurns(session.id).turns.find((row) => row.id === job.id);
     const change = (action, extra = {}) =>
       queue.changeQueuedTurn({
@@ -795,9 +972,25 @@ for (const scenario of [
       });
     assert.equal(item().replacesCheckpoint, true);
     assert.equal(change('edit', { prompt: '重跑构建', release: true }).ok, false);
+    if (detailed) assert.equal(change('edit', { prompt: '通过了吗', release: true }).ok, false);
+    if (scenario === 'detail expired before release') {
+      expire();
+      const release = change('release');
+      assert.equal(release.ok, false);
+      assert.match(release.error, /详细输出已过期/);
+      const retry = input('帮我修好');
+      assert.throws(() => queue.enqueue(retry), /详细输出已过期/);
+      queue.drain();
+      await nextTick();
+      assert.equal(calls, 0);
+      assert.equal(item().replacesCheckpoint, true);
+      assert.equal(queue.list().find((row) => row.id === 'first').status, 'waiting');
+      return;
+    }
     const approved = change('release');
     assert.equal(approved.ok, true, approved.error);
     if (scenario === 'changed before dispatch') fs.writeFileSync(file('tests.cjs'), 'changed');
+    if (scenario === 'detail expired before dispatch') expire();
     queue.drain();
     const snapshot = fs.readFileSync(disk);
     await nextTick();
@@ -810,6 +1003,7 @@ for (const scenario of [
     assert.equal(state(job.id), replaced ? 'completed' : 'failed');
     assert.equal(state('first'), replaced ? 'cancelled' : 'waiting');
     if (!replaced) assert.equal(queue.canReopenCheckpoint(session.id, 'owner'), true);
-    assert.equal(calls, scenario === 'changed before dispatch' ? 0 : 1);
+    const blocked = scenario === 'changed before dispatch' || scenario === 'detail expired before dispatch';
+    assert.equal(calls, blocked ? 0 : 1);
   });
 }

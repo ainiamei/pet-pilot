@@ -78,7 +78,15 @@ module.exports = function registerQuotedRechecks({
               ...(diagnostic.long
                 ? [
                     "console.log('x'.repeat(8200));",
-                    "console.log('" + diagnostic.long + "');",
+                    ...(diagnostic.assertion
+                      ? [
+                          "if (answer !== 42) console.log('AssertionError: " +
+                            marker +
+                            "\\n  Expected: 42\\n  Received: ' + answer + '\\n    at total (" +
+                            diagnostic.long +
+                            ":51:9)');"
+                        ]
+                      : ["console.log('" + diagnostic.long + "');"]),
                     "console.log('" + diagnostic.other + "');",
                     "console.log('x'.repeat(8200));",
                     // The assertion terminates Node. Flush the fixture pipe before throwing.
@@ -185,6 +193,90 @@ module.exports = function registerQuotedRechecks({
     }
     return { file, text, repair, passed, unfinished, resume, job, history, marker, retained };
   }
+
+  test('18. diagnosis from long output finds the omitted location for a short repair request without manual quoting', async ({
+    browser
+  }) => {
+    const diagnostic = {
+      prefix: randomUUID(),
+      long: 'src/' + randomUUID() + '.ts',
+      secret: randomUUID(),
+      other: randomUUID(),
+      assertion: true
+    };
+    const run = await fixture(browser, verify, diagnostic);
+    const history = copy(run.history);
+    const [log] = history.terminalLogs;
+    const target = { sessionId: history.id, messageId: log.messageId, logId: log.id };
+    const { text } = run.retained.read(history, target);
+    assert.ok(text.includes(diagnostic.long));
+    assert.ok(!JSON.stringify(history).includes(diagnostic.long));
+    const calls = [];
+    const observe = (reply) => (messages, tools) => {
+      const content = JSON.stringify(messages.filter((item) => item.role === 'user'));
+      calls.push({ content, tools: tools.length });
+      return reply;
+    };
+    const turn = async (session, request, rounds = []) =>
+      run.job(rounds, copy(session)).orchestrator.sendMessage(copy(request));
+    const direct = checkFollowUp(history, '帮我修好', 'auto');
+    const question = followUp(history, '为什么失败了？');
+    const [quote] = question.sourceQuotes;
+    const selected = terminalQuoteProof(history, quote, text).text;
+    assert.ok(
+      direct?.range?.detail && quote.detail && selected.includes(diagnostic.long),
+      JSON.stringify({
+        longChars: text.length,
+        summaryChars: log.output.length,
+        automaticRepair: direct?.intent ?? null,
+        locationInSummary: log.output.includes(diagnostic.long),
+        locationInQuote: selected.includes(diagnostic.long)
+      })
+    );
+    assert.deepEqual(direct.range, { ...target, start: quote.start, end: quote.end, detail: true });
+    assert.match(selected, /Expected: 42\s+Received: 1/);
+    const statusRequest = followUp(history, '通过了吗？');
+    assert.equal(statusRequest.sourceQuotes[0].detail, undefined);
+    const status = await turn(history, statusRequest, [observe('should not run')]);
+    assert.equal(calls.length, 0);
+    assert.match(last(status).content, /退出码.*1/);
+    const why = followUp(status, '为什么失败了？');
+    const explanation = '合计值与预期不一致。';
+    const explained = await turn(status, why, [observe(explanation)]);
+    assert.equal(last(explained).content, explanation);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].tools, 0);
+    assert.deepEqual(explained.checkpoint, history.checkpoint);
+    const fix = followUp(explained, '帮我修好');
+    assert.equal(fix.mode, 'auto');
+    assert.ok(fix.sourceQuotes[0].detail);
+    assert.equal(fix.sourceQuotes[0].digest, quote.digest);
+    assert.ok(!JSON.stringify(fix).includes(diagnostic.long));
+    const other = copy(fix);
+    other.sourceQuotes[0].start++;
+    const blocked = await turn(explained, other, [observe(read), edit(1, 42)]);
+    assert.equal(last(blocked).runStatus, 'failed');
+    assert.deepEqual(blocked.checkpoint, history.checkpoint);
+    assert.equal(calls.length, 1);
+    assert.equal(run.text('runs.txt'), '1\n');
+    const repaired = await turn(explained, fix, [observe(read), edit(1, 42)]);
+    run.passed(repaired, '1\n42\n');
+    assert.equal(calls.length, 2);
+    for (const call of calls) {
+      assert.ok(call.content.includes(diagnostic.long));
+      for (const field of ['secret', 'prefix', 'other'])
+        assert.ok(!call.content.includes(diagnostic[field]), field);
+    }
+    run.retained.remove(history.id, log.id);
+    const expired = await turn(history, followUp(history, '帮我修好'), [observe(read)]);
+    assert.equal(last(expired).runStatus, 'failed');
+    assert.deepEqual(expired.checkpoint, history.checkpoint);
+    assert.equal(calls.length, 2);
+    assert.equal(run.text('runs.txt'), '1\n42\n');
+    const stillLocal = await turn(history, statusRequest, [observe('must not run')]);
+    assert.match(last(stillLocal).content, /退出码.*1/);
+    assert.equal(calls.length, 2);
+  });
 
   test('18. only the selected middle of retained output reaches repair and the exact failing test runs once more', async ({
     browser
@@ -330,7 +422,13 @@ module.exports = function registerQuotedRechecks({
     browser
   }) => {
     const run = await fixture(browser);
-    const result = await run.repair([read, edit(1, 42)]);
+    const checkTools = (answer) => (_messages, tools) => {
+      const names = tools.map((tool) => tool.function.name);
+      assert.ok(!names.includes('run_shell') && !names.includes('verify_project'));
+      assert.ok(names.includes('read_file') && names.includes('edit_file'));
+      return answer;
+    };
+    const result = await run.repair([checkTools(read), checkTools(edit(1, 42)), checkTools(claim)]);
     run.passed(result, '1\n42\n');
     const call = last(result).toolCalls.find((row) => row.name === 'verify_project');
     assert.equal(call.status, 'done');

@@ -4,6 +4,8 @@ import type { TerminalTarget } from './terminalQuote';
 // DOM selections, search offsets and the capture budget all use UTF-16.
 export const MAX_TERMINAL_DETAIL = 256 * 1024;
 
+export const MAX_DIAGNOSTIC_CHARS = 3200;
+
 export interface TerminalDetailOutput {
   text: string;
   truncated: boolean;
@@ -14,6 +16,8 @@ export interface TerminalDetail {
   length: number;
   truncated: boolean;
   temporary?: true;
+  /** Offsets only. The text stays in the local output store. */
+  diagnostic?: { start: number; end: number };
 }
 
 export type TerminalDetailResult = ({ ok: true } & TerminalDetailOutput) | { ok: false; message: string };
@@ -34,6 +38,24 @@ export function isTerminalDetailTarget(value: unknown): value is TerminalTarget 
   );
 }
 
+function validDiagnostic(value: unknown, length: number) {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    Object.keys(value).length === 2 &&
+    'start' in value &&
+    typeof value.start === 'number' &&
+    Number.isSafeInteger(value.start) &&
+    'end' in value &&
+    typeof value.end === 'number' &&
+    Number.isSafeInteger(value.end) &&
+    value.start >= 0 &&
+    value.end <= length &&
+    value.end > value.start &&
+    value.end - value.start <= MAX_DIAGNOSTIC_CHARS
+  );
+}
+
 export function isTerminalDetail(value: unknown): value is TerminalDetail {
   return (
     !!value &&
@@ -48,6 +70,7 @@ export function isTerminalDetail(value: unknown): value is TerminalDetail {
     Number.isSafeInteger(value.length) &&
     value.length > 0 &&
     value.length <= MAX_TERMINAL_DETAIL &&
+    (!('diagnostic' in value) || validDiagnostic(value.diagnostic, value.length)) &&
     (!('temporary' in value) || value.temporary === true)
   );
 }

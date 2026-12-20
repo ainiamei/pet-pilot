@@ -1,10 +1,12 @@
 import {
   commandResult,
   terminalQuoteProof,
+  terminalQuoteVersion,
   terminalRecord,
   terminalText,
   type TerminalRange
 } from './terminalQuote';
+import { isTerminalDetail, MAX_DIAGNOSTIC_CHARS } from './terminalDetail';
 import type { TerminalQuote } from './sourceQuote';
 import type { AgentSession, ExecutionMode, ProjectCheck } from './types';
 
@@ -14,6 +16,7 @@ type FollowUp = {
   payload: string;
   command: string;
   previousDigest?: string;
+  previousPayload?: string;
   intent: Action | 'status' | 'explain';
 };
 
@@ -55,6 +58,30 @@ export function quotedCheckIntent(input: string): Action | undefined {
     return repair ? 'repair' : 'rerun';
 }
 
+/** A short imperative may name a single failed check in the immediately
+ * preceding exchange. It never grants replay authority to arbitrary quotes. */
+export function linkedCheckIntent(input: string): Action | undefined {
+  const repeat = quotedCheckIntent(input);
+  if (repeat) return repeat;
+  const text = instruction(input);
+  const zh = text.replace(/ /g, '').replace(/^(?:请)?(?:帮我)?(?:直接)?/u, '');
+  const action = /^(?:修好|修一下|修复|修正|解决)(?:一下)?(.*)$/u.exec(zh);
+  const reversed = /^把(.+?)(?:修好|修一下|修复|修正|解决)(?:一下)?$/u.exec(zh);
+  const target = action?.[1] ?? reversed?.[1];
+  if (
+    (target !== undefined &&
+      (!target ||
+        target === '它' ||
+        /^(?:刚才的?|上次的?|上一轮的?|这(?:个|些|条|次)|该)?(?:测试|构建|检查|单测|类型检查|静态检查)?(?:报错|错误|问题|失败|失败的测试|失败用例)$/u.test(
+          target
+        ))) ||
+    /^(?:please )?(?:fix|repair|resolve) (?:this|it|that|(?:the |this |these |that )?(?:failing tests?|failures?|errors?|issues?))$/iu.test(
+      text
+    )
+  )
+    return 'repair';
+}
+
 export function checkQuestion(input: string) {
   const text = instruction(input).replace(/[?。.! ]+$/u, '');
   if (!text) return;
@@ -81,10 +108,10 @@ export function checkQuestion(input: string) {
   )
     return 'status';
   if (
-    /^(?:(?:为什么|为何|怎么会)(?:刚才的?|上次的?)?(?:测试|检查|命令|构建)?(?:失败|报错|没通过|出错)(?:了|的)?|(?:失败|报错|错误)(?:的)?(?:原因是?什么|是怎么回事|是什么意思|怎么修复|怎么解决|如何处理|怎么回事))$/u.test(
+    /^(?:(?:哪里|哪儿)(?:出错|错|报错)(?:了)?|(?:为什么会?|为何|怎么会)(?:刚才的?|上次的?)?(?:测试|检查|命令|构建)?(?:失败|报错|没通过|出错)(?:了|的)?|(?:失败|报错|错误)(?:的)?(?:原因是?什么|是怎么回事|是什么意思|怎么修复|怎么解决|如何处理|怎么回事))$/u.test(
       subject
     ) ||
-    /^(?:解释|分析)(?:一下)?(?:刚才的?|上次的?|这(?:个|段|次))?(?:测试|检查|命令|构建)?(?:失败的?原因|报错|错误)$/u.test(
+    /^(?:帮我)?(?:解释|分析)(?:一下)?(?:刚才的?|上次的?|这(?:个|段|次))?(?:测试|检查|命令|构建)?(?:失败的?原因|报错|错误)$/u.test(
       zh
     ) ||
     /^(?:why did (?:it|this|(?:the |this )?(?:(?:previous|last) )?(?:tests?|checks?|build|command)) fail|(?:please )?explain (?:the |this )?(?:last |previous )?(?:error|failure))$/iu.test(
@@ -108,7 +135,7 @@ export function checkTarget(prompt: string) {
 
 /** Keep one contiguous, inspectable excerpt. Preserve UTF-16 offsets, including non-BMP output. */
 function diagnosticRange(text: string) {
-  const limit = 3200;
+  const limit = MAX_DIAGNOSTIC_CHARS;
   if (!text.trim()) return { start: 0, end: 0 };
   if (text.length <= limit) return { start: 0, end: text.length };
   const match =
@@ -136,7 +163,7 @@ export function checkFollowUp(
 ): FollowUp | { issue: string } | undefined {
   if (!['auto', 'safe_code', 'chat', 'computer_use'].includes(mode) || session.tabHandoffOrigin) return;
   const question = checkQuestion(prompt);
-  const intent = question === 'exit' ? 'status' : (question ?? quotedCheckIntent(prompt));
+  const intent = question === 'exit' ? 'status' : (question ?? linkedCheckIntent(prompt));
   if (!intent || (!question && mode === 'chat')) return;
   const { messages } = session;
   let reply = messages.at(-1);
@@ -206,13 +233,33 @@ export function checkFollowUp(
     (commandResult(log).state === '完成') !== (row.status === 'passed')
   )
     return stale;
-  const range = { ...target, ...diagnosticRange(terminalText(log.output)) };
-  if (linked && (linked.start !== range.start || linked.end !== range.end)) return stale;
+  const summary = { ...target, ...diagnosticRange(terminalText(log.output)) };
+  const diagnostic = isTerminalDetail(log.detail) ? log.detail.diagnostic : undefined;
+  function evidence(includeDiagnostic: boolean): TerminalRange {
+    return includeDiagnostic && diagnostic
+      ? { ...target, detail: true, start: diagnostic.start, end: diagnostic.end }
+      : summary;
+  }
+  // Status and reruns stay usable without opening any extended output. A
+  // preceding side question can therefore have a different, independently
+  // verifiable range for the very same attempt.
+  const range = evidence(intent === 'repair' || intent === 'explain');
   if (!range.end && (intent === 'repair' || intent === 'explain'))
     return { issue: '本次检查没有输出，请补充报错或指定要检查的文件。' };
+  const payloadFor = (selection: TerminalRange) =>
+    selection.detail
+      ? terminalQuoteVersion(session, selection)
+      : terminalQuoteProof(session, selection).payload;
   try {
-    const { payload } = terminalQuoteProof(session, range);
-    return { range, payload, command: log.command, intent, previousDigest: linked?.digest };
+    let previousPayload: string | undefined;
+    if (linked) {
+      const prior = evidence(checkQuestion(request.content) === 'explain');
+      if (linked.detail !== prior.detail || linked.start !== prior.start || linked.end !== prior.end)
+        return stale;
+      previousPayload = payloadFor(prior);
+    }
+    const payload = payloadFor(range);
+    return { range, payload, command: log.command, intent, previousDigest: linked?.digest, previousPayload };
   } catch {
     return stale;
   }

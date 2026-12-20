@@ -158,6 +158,142 @@ test('one inference slot skips cancelled requests, survives inference errors and
   f.state('cold');
 });
 
+test('stopping an active model stream discards partial calls and releases the local slot before another byte', async (t) => {
+  const first = Promise.withResolvers();
+  const events = [];
+  const f = fixture(t, {
+    onChat: (_url, body) => {
+      const question = body.messages.at(-1).content;
+      events.push(question);
+      if (question === '下一条')
+        return new Response('data: {"choices":[{"delta":{"content":"收到"}}]}\n\ndata: [DONE]\n\n');
+      // Simulate a transport that ignores abort after its response headers.
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            const delta = {
+              content: '开始',
+              tool_calls: [{ id: 'partial', function: { name: 'edit_file', arguments: '{"path":' } }]
+            };
+            controller.enqueue(
+              new TextEncoder().encode('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n')
+            );
+          },
+          cancel() {
+            events.push('cancel');
+            // A stalled provider may never acknowledge cancellation.
+            return new Promise(() => {});
+          }
+        })
+      );
+    }
+  });
+  const router = new f.ModelRouter();
+  const stop = new AbortController();
+  const ask = (content, signal) =>
+    router.streamChatWithTools(
+      local,
+      [{ role: 'user', content }],
+      [],
+      (delta) => {
+        events.push(delta);
+        if (delta === '开始') first.resolve();
+      },
+      signal
+    );
+  const active = ask('第一条', stop.signal);
+  await first.promise;
+  const next = ask('下一条');
+  await nextTurn();
+  assert.deepEqual(events, ['第一条', '开始']);
+  stop.abort();
+  const result = Promise.all([assert.rejects(active, { name: 'AbortError' }), next]);
+  let timer;
+  try {
+    const [, reply] = await Promise.race([
+      result,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('the cancelled stream retained the inference slot')), 1500);
+      })
+    ]);
+    assert.equal(reply.content, '收到');
+    assert.deepEqual(reply.toolCalls, []);
+    assert.deepEqual(events, ['第一条', '开始', 'cancel', '下一条', '收到']);
+    assert.equal(f.children.length, 1);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+test('HTTP 400 negotiation reads the error once and preserves the successful retry', async (t) => {
+  const options = [];
+  const f = fixture(t, {
+    onChat(_url, body) {
+      options.push(body.stream_options);
+      if (options.length === 1)
+        return Response.json({ error: { message: 'unsupported stream_options' } }, { status: 400 });
+      return new Response('data: {"choices":[{"delta":{"content":"正常"}}]}\n\ndata: [DONE]\n\n');
+    }
+  });
+  const router = new f.ModelRouter();
+  const result = await router.streamChatWithTools(local, [{ role: 'user', content: '测试' }], [], () => {});
+  assert.deepEqual(options, [{ include_usage: true }, undefined]);
+  assert.equal(result.content, '正常');
+});
+
+for (const status of [400, 500]) {
+  test('cancel during HTTP ' + status + ' discards partial error text before retry', async (t) => {
+    let requests = 0;
+    let cancels = 0;
+    const first = Promise.withResolvers();
+    const f = fixture(t, {
+      onChat: () => {
+        requests++;
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"error":"stream_options'));
+              first.resolve();
+            },
+            cancel() {
+              cancels++;
+            }
+          }),
+          { status }
+        );
+      }
+    });
+    const router = new f.ModelRouter();
+    const active = new AbortController();
+    const reply = router.streamChatWithTools(
+      local,
+      [{ role: 'user', content: '取消' }],
+      [],
+      assert.fail,
+      active.signal
+    );
+    await first.promise;
+    await nextTurn();
+    active.abort();
+    let timer;
+    try {
+      await Promise.race([
+        assert.rejects(reply, { name: 'AbortError' }),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('the aborted HTTP error response retained the slot')),
+            1500
+          );
+        })
+      ]);
+      assert.equal(requests, 1);
+      assert.equal(cancels, 1);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+}
+
 test('replacing weights at the same path and unexpected process exits both invalidate readiness', async (t) => {
   const f = fixture(t);
   const ask = () => f.withBundledText(local, undefined, endpoint);

@@ -11,7 +11,13 @@ import {
   type TerminalDetail,
   type TerminalDetailOutput
 } from '../../shared/terminalDetail';
-import { terminalQuoteVersion, terminalRecord, type TerminalTarget } from '../../shared/terminalQuote';
+import { detailDiagnostic } from '../../shared/terminalDiagnostics';
+import {
+  commandResult,
+  terminalQuoteVersion,
+  terminalRecord,
+  type TerminalTarget
+} from '../../shared/terminalQuote';
 import type { AgentSession, TerminalLogRecord } from '../../shared/types';
 import { sanitizeCommandText } from '../agent/commandOutput';
 
@@ -54,7 +60,20 @@ function seal(session: AgentSession, target: TerminalTarget, detail: TerminalDet
     start: 0,
     end: 0
   });
-  return hash(JSON.stringify([version, detail.digest, detail.length, detail.truncated])) + '\n';
+  const range = detail.diagnostic;
+  // Preserve the header of previously saved logs. A caller cannot retarget a
+  // suggested excerpt to different bytes of the same retained output.
+  return (
+    hash(
+      JSON.stringify([
+        version,
+        detail.digest,
+        detail.length,
+        detail.truncated,
+        ...(range ? [range.start, range.end] : [])
+      ])
+    ) + '\n'
+  );
 }
 
 /** One encrypted, bounded output per local command. No path, ciphertext or
@@ -91,6 +110,11 @@ export class TerminalDetails implements TerminalDetailReader {
       const text = sanitizeCommandText(output.text);
       if (!validDetailText(text) || text === log.output) return;
       const meta: TerminalDetail = { length: text.length, digest: hash(text), truncated: output.truncated };
+      const { state } = commandResult(log);
+      if (state === '失败' || state === '核验失败') {
+        const diagnostic = detailDiagnostic(text, log.output);
+        if (diagnostic) meta.diagnostic = diagnostic;
+      }
       const name = key(session.id, log.id);
       const value = seal(session, target, meta) + text;
       if (!this.persist(name, value)) {

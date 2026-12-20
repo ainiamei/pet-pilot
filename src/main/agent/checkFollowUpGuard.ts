@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { checkFollowUp, quotedCheckIntent } from '../../shared/checkFollowUp';
+import { checkFollowUp, linkedCheckIntent, quotedCheckIntent } from '../../shared/checkFollowUp';
 import type { TerminalQuote, TurnQuote } from '../../shared/sourceQuote';
 import type { TerminalDetailReader } from '../store/terminalDetails';
 import { verifiedTerminalQuote } from './terminalReferences';
@@ -42,12 +42,12 @@ export function checkRequestProblem(
   );
   if (!quotes.length) return;
   const mode = request.requestedMode ?? request.mode ?? 'auto';
+  const automatic = linkedFollowUp(request);
   const executing =
     quotes.length === request.sourceQuotes.length &&
     mode !== 'chat' &&
     mode !== 'plan' &&
-    quotedCheckIntent(request.prompt);
-  const automatic = linkedFollowUp(request);
+    (automatic ? linkedCheckIntent(request.prompt) : quotedCheckIntent(request.prompt));
   if (!automatic && !executing && !quotes.some((q) => q.detail)) return;
   if (!session) return expired;
   try {
@@ -69,7 +69,10 @@ export function checkRequestProblem(
       const [selected] = quotes;
       if (
         range.sessionId !== selected.sessionId ||
-        (current.previousDigest !== undefined && current.previousDigest !== selected.digest) ||
+        range.detail !== selected.detail ||
+        (current.previousDigest !== undefined &&
+          (!current.previousPayload ||
+            createHash('sha256').update(current.previousPayload).digest('hex') !== current.previousDigest)) ||
         createHash('sha256').update(current.payload).digest('hex') !== selected.digest ||
         range.logId !== selected.logId ||
         range.messageId !== selected.messageId ||
@@ -77,6 +80,7 @@ export function checkRequestProblem(
         range.end !== selected.end
       )
         return expired;
+      if (selected.detail) verifiedTerminalQuote(session, selected, details);
     } else {
       for (const quote of quotes) verifiedTerminalQuote(session, quote, details);
     }

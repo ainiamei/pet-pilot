@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { checkFollowUp, checkQuestion, quotedCheckIntent } from '../../shared/checkFollowUp';
+import { checkFollowUp, checkQuestion, linkedCheckIntent } from '../../shared/checkFollowUp';
 import type { TerminalQuote, TurnQuote } from '../../shared/sourceQuote';
-import type { TerminalRange } from '../../shared/terminalQuote';
+import { detailUnavailable } from '../../shared/terminalDetail';
+import { terminalQuoteVersion, type TerminalRange } from '../../shared/terminalQuote';
 import type { AgentSession } from '../../shared/types';
 import { previewTerminalQuote } from './components/terminalSelection';
 import { digest } from './components/messageSelection';
@@ -33,39 +34,38 @@ export function eligibleCheckDraft(
   if (draft.mode === 'chat') return !!question;
   return (
     ['safe_code', 'computer_use', 'auto'].includes(draft.mode) &&
-    Boolean(question || quotedCheckIntent(draft.prompt))
+    Boolean(question || linkedCheckIntent(draft.prompt))
   );
 }
 
 const stale = '原检查记录已变化，请在执行记录中重新引用或改写问题。';
 
-function sameRange(a: TerminalRange, b: TerminalRange) {
-  return (
-    a.sessionId === b.sessionId &&
-    a.messageId === b.messageId &&
-    a.logId === b.logId &&
-    a.start === b.start &&
-    a.end === b.end
-  );
+function sameCommand(a: TerminalRange, b: TerminalRange) {
+  return a.sessionId === b.sessionId && a.messageId === b.messageId && a.logId === b.logId;
 }
 
-function pin(match: Match): PendingCheck {
+function sameRange(a: TerminalRange, b: TerminalRange) {
+  return sameCommand(a, b) && a.detail === b.detail && a.start === b.start && a.end === b.end;
+}
+
+function pin(session: AgentSession, match: Match, prior?: LinkedQuote | PendingCheck['quote']): PendingCheck {
   const { range, payload } = match;
-  const id = crypto.randomUUID();
-  return {
-    range,
-    quote: digest(payload)
-      .then(
-        (value): LinkedQuote => ({
-          kind: 'terminal',
-          followUp: true,
-          id,
-          ...range,
-          digest: value
-        })
-      )
-      .catch(() => undefined)
+  const create = async (): Promise<LinkedQuote | undefined> => {
+    // A change of intent may switch between the summary and an excerpt of the
+    // same command. A replacement log with the same ID must never inherit it.
+    if (prior) {
+      const original = await prior;
+      if (!original || (await digest(terminalQuoteVersion(session, original))) !== original.digest) return;
+    }
+    return {
+      kind: 'terminal',
+      followUp: true,
+      id: crypto.randomUUID(),
+      ...range,
+      digest: await digest(payload)
+    };
   };
+  return { range, quote: create().catch(() => undefined) };
 }
 
 /** Run only for changes to an input draft. Session updates and restoring saved text
@@ -84,12 +84,43 @@ export function reviseLinkedCheck(
     next.pendingCheck = undefined;
     return;
   }
-  if (!origin || !session || linked || next.pendingCheck) return;
+  if (!origin || !session) return;
   if (origin === 'typing' && next.followUpDismissed) return;
   const match = checkFollowUp(session, next.prompt, next.mode);
   if (!match || 'issue' in match) return;
+  const pinned = linked ?? next.pendingCheck?.range;
+  if (pinned) {
+    if (!sameCommand(pinned, match.range) || pinned.detail === match.range.detail) return;
+    // A late session update may have gained or lost a diagnostic. Only switch
+    // sources if the prior prompt still resolves to its saved selection.
+    const before = checkFollowUp(session, current.prompt, current.mode);
+    if (!before || 'issue' in before || !sameRange(before.range, pinned)) return;
+  }
   next.followUpDismissed = undefined;
-  next.pendingCheck = pin(match);
+  next.pendingCheck = pin(session, match, linked ?? next.pendingCheck?.quote);
+  next.sourceQuotes = undefined;
+}
+
+/** The preceding question and the new reply can use different excerpts. Verify
+ * each against its own version, including the retained text for this request. */
+async function checkIssue(
+  session: AgentSession,
+  quote: LinkedQuote,
+  { payload, previousPayload, previousDigest }: Pick<Match, 'payload' | 'previousPayload' | 'previousDigest'>
+) {
+  try {
+    if (
+      previousDigest !== undefined &&
+      (!previousPayload || (await digest(previousPayload)) !== previousDigest)
+    )
+      return stale;
+    if (terminalQuoteVersion(session, quote) !== payload) return stale;
+    await previewTerminalQuote(session, quote);
+  } catch (error) {
+    return error instanceof Error && error.message === detailUnavailable
+      ? detailUnavailable + '请移除引用，在执行记录中重新选择。'
+      : stale;
+  }
 }
 
 interface LinkedCheckState {
@@ -112,24 +143,22 @@ export function useLinkedCheckState(
     () => (session && eligible ? checkFollowUp(session, prompt, mode) : undefined),
     [session, prompt, mode, eligible]
   );
-  const [verified, setVerified] = useState<{ quote: LinkedQuote; session: AgentSession; valid: boolean }>();
+  const proof = quote && match && 'range' in match && sameRange(quote, match.range) ? match : undefined;
+  const { payload, previousPayload, previousDigest } = proof ?? {};
+  const [verified, setVerified] = useState<{ quote: LinkedQuote; session: AgentSession; issue?: string }>();
   useEffect(() => {
-    if (!quote || !session) {
+    if (!quote || !session || !payload) {
       setVerified(undefined);
       return;
     }
     let active = true;
-    const done = (valid: boolean) => {
-      if (active) setVerified({ quote, session, valid });
-    };
-    void previewTerminalQuote(session, quote).then(
-      () => done(true),
-      () => done(false)
-    );
+    void checkIssue(session, quote, { payload, previousPayload, previousDigest }).then((issue) => {
+      if (active) setVerified({ quote, session, issue });
+    });
     return () => {
       active = false;
     };
-  }, [quote, session]);
+  }, [quote, session, payload, previousPayload, previousDigest]);
   if (!match) return pinned ? { issue: stale } : undefined;
   if ('issue' in match) return match;
   if (!pinned)
@@ -139,16 +168,18 @@ export function useLinkedCheckState(
     };
   if (!sameRange(pinned, match.range)) return { issue: stale };
   if (!quote) return { pending: true };
-  if (match.previousDigest !== undefined && match.previousDigest !== quote.digest) return { issue: stale };
   if (verified?.session !== session || verified.quote !== quote) return { hint: '正在核对关联检查…' };
-  if (!verified.valid) return { issue: stale };
+  if (verified.issue) return { issue: verified.issue };
   const hint = {
     status: '仅在本机核对这次检查的结果。',
     explain: '将向模型发送报错片段和退出状态，仅解释原因。',
     rerun: '仅在本机按原参数重跑，仍按当前设置审批。',
     repair: '将向模型发送报错片段和退出状态，修改后按原参数复验。'
   }[match.intent];
-  return { hint, command: match.command };
+  return {
+    hint: quote.detail ? `已从详细输出自动选取 ${quote.end - quote.start} 字符，可预览或移除。${hint}` : hint,
+    command: match.command
+  };
 }
 
 /** Enter can arrive before Web Crypto or a draft save completes. Check the exact
@@ -161,14 +192,9 @@ export async function confirmLinkedCheck(
   const quote = draft.sourceQuotes?.find(isLinkedCheck) ?? (await draft.pendingCheck?.quote);
   if (!quote) throw new Error(stale);
   const match = checkFollowUp(session, draft.prompt, draft.mode);
-  if (
-    !match ||
-    'issue' in match ||
-    !sameRange(quote, match.range) ||
-    (match.previousDigest !== undefined && match.previousDigest !== quote.digest) ||
-    (await digest(match.payload)) !== quote.digest
-  )
-    throw new Error(stale);
+  if (!match || 'issue' in match || !sameRange(quote, match.range)) throw new Error(stale);
+  // A previously successful preview cannot authorize a send after the file expires.
+  const issue = await checkIssue(session, quote, match);
   const { draft: now, session: active } = latest();
   if (
     now.promptRevision !== draft.promptRevision ||
@@ -178,6 +204,7 @@ export async function confirmLinkedCheck(
   )
     return;
   if (active && active.id !== session.id) return;
+  if (issue) throw new Error(issue);
   // The session may receive a replacement result while its hash is pending.
   if (active !== session) {
     const live = active && checkFollowUp(active, now.prompt, now.mode);
@@ -185,6 +212,7 @@ export async function confirmLinkedCheck(
       !live ||
       'issue' in live ||
       live.payload !== match.payload ||
+      live.previousPayload !== match.previousPayload ||
       live.previousDigest !== match.previousDigest
     )
       throw new Error(stale);
