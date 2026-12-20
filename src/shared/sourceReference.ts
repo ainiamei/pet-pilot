@@ -14,6 +14,7 @@ export interface SourceRequest {
   messageId: string;
   referenceId: string;
   line?: number;
+  endLine?: number;
 }
 
 export type SourcePreviewResult =
@@ -61,18 +62,22 @@ function lineNumber(raw: unknown): raw is number {
 export function parseSourceRequest(raw: unknown): SourceRequest | undefined {
   if (
     !record(raw) ||
-    Object.keys(raw).some((key) => !['sessionId', 'messageId', 'referenceId', 'line'].includes(key))
+    Object.keys(raw).some(
+      (key) => !['sessionId', 'messageId', 'referenceId', 'line', 'endLine'].includes(key)
+    )
   )
     return;
-  const { sessionId, messageId, referenceId, line } = raw;
+  const { sessionId, messageId, referenceId, line, endLine } = raw;
   if (
     !isSessionId(sessionId) ||
     !isSessionId(messageId) ||
     !isSessionId(referenceId) ||
-    (line !== undefined && !lineNumber(line))
+    (line !== undefined && !lineNumber(line)) ||
+    (endLine !== undefined &&
+      (!lineNumber(line) || !lineNumber(endLine) || endLine < line || endLine - line >= MAX_SOURCE_LINES))
   )
     return;
-  return { sessionId, messageId, referenceId, line };
+  return { sessionId, messageId, referenceId, line, ...(endLine !== undefined && { endLine }) };
 }
 
 export function parseRevealSource(raw: unknown): { ok: boolean; message: string } {

@@ -98,7 +98,7 @@
   background: var(--input);
 }
 
-.source-preview :is(.source-goto, .source-copy) {
+.source-preview :is(.source-goto, .source-copy, .source-quote) {
   background: var(--surface);
   border-color: var(--line);
 }
@@ -118,13 +118,13 @@
   color: var(--text);
 }
 
-.source-preview .source-quote {
+.source-preview .source-attach {
   padding-inline: 12px;
   color: var(--primary-ink);
   background: var(--primary);
 }
 
-.source-preview .source-quote:hover:enabled {
+.source-preview .source-attach:hover:enabled {
   color: var(--primary-ink);
   background: color-mix(in srgb, var(--primary) 85%, var(--text));
 }
@@ -217,6 +217,11 @@
   flex: 1;
   text-align: right;
   margin-inline: 6px;
+  min-width: 100px;
+}
+
+.source-preview [data-warning='true'] {
+  color: var(--danger-text);
 }
 
 .source-error,
@@ -250,9 +255,14 @@
     margin-right: auto;
   }
 
+  .source-preview footer button {
+    padding-inline: 6px;
+  }
+
   .source-preview footer [role='status'] {
     order: -1;
     flex-basis: 100%;
+    margin-inline: 0;
     text-align: left;
   }
 

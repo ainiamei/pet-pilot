@@ -49,6 +49,8 @@ import { AgentOrchestrator } from './agent/orchestrator';
 import { routeSteering } from './agent/liveSteering';
 import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type StoredTask, type TaskInput } from './agent/durableTasks';
 import { dispatchPrompt } from './agent/promptReceipt';
+import { sourceQuoteContext } from './agent/sourceReferences';
+import { sameDraftQuotes } from '../shared/workbenchDrafts';
 import { recordRegression } from './agent/regressionFeedback';
 import { queueHarnessReplay } from './agent/harnessLearning';
 import { chatMode } from './agent/queuedTurns';
@@ -1235,6 +1237,16 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
   if (input.promptIdentity) durableTasks.assertCapacity();
   const isolated = isolatedTask(input.mode);
   const sessionContext = input.sessionId ? store.getSession(input.sessionId) : undefined;
+  if (input.sourcePlanId) {
+    const plan = sessionContext?.messages.at(-1);
+    const request = sessionContext?.messages.at(-2);
+    if (!plan || plan.inherited || plan.role !== 'assistant' || plan.id !== input.sourcePlanId ||
+        !plan.quickActions?.some(item => item.kind === 'approve_plan' && item.prompt === input.prompt) ||
+        request?.role !== 'user' || !request.sourceQuotes?.length || !sameDraftQuotes(request.sourceQuotes, input.sourceQuotes)) {
+      throw new Error('计划或代码引用已变化，请回到原计划核对。');
+    }
+  }
+  if (input.sourceQuotes?.length) sourceQuoteContext(sessionContext, input.sourceQuotes);
   if (input.source === 'chat' && !sourceFile) {
     input = { ...input, requestedMode: input.mode, mode: chatMode(input, sessionContext) };
   }
@@ -1736,6 +1748,9 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
   };
   const localPrompt = (event: Electron.IpcMainInvokeEvent, params: unknown, lookup: boolean) => {
     try {
+      if (params && typeof params === 'object' && 'sourceQuotes' in params && !canAccessDrafts(event)) {
+        throw new Error('仅可从工作台引用代码。');
+      }
       if ((lookup || (params && typeof params === 'object' && 'requestId' in params)) &&
           (event.senderFrame !== event.sender.mainFrame ||
            ![workbenchWindow, spotlightWindow, petWindow].some((win) => win?.webContents === event.sender))) {
@@ -2639,7 +2654,7 @@ app.whenReady().then(() => {
       const worker = workerFor(job.mode);
       const run = () => job.resume ? worker.resumeTask(job.sessionId, job.resume) : worker.sendMessage({
         sessionId: job.sessionId, prompt: job.prompt, mode: job.mode, requestedMode: job.requestedMode,
-        executionId: job.id, attachments: job.attachments,
+        executionId: job.id, attachments: job.attachments, sourceQuotes: job.sourceQuotes,
         queuedAt: job.createdAt, imChoice: job.imChoice,
         browserProfile: job.browserProfile, skillId: job.skillId, sourceContext: job.sourceContext,
         research: job.research,

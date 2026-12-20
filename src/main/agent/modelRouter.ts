@@ -13,6 +13,7 @@ import { streamGeminiChat } from './geminiAdapter';
 import { streamOpenAIResponsesChat } from './openaiResponsesAdapter';
 import { buildFailoverCandidates, enrichUsageWithCost, executeWithProfileFailover } from './costAndFailover';
 import { estimateConversationTokens, trimMessagesToTokenBudget } from './orchestratorWindowing';
+import { requireCompleteExcerpt } from './quotedInput';
 
 const visibleMatches = {
   type: 'object',
@@ -54,6 +55,7 @@ export interface LLMStreamResult {
 }
 
 interface ChatStreamOptions {
+  requiredQuote?: string;
   onFirstResponse?: () => void;
   interactive?: boolean;
   deliberate?: boolean;
@@ -342,6 +344,7 @@ export class ModelRouter {
     let contextTrimRetries = 0;
 
     for (let attempt = 0; attempt < 4; attempt++) {
+      requireCompleteExcerpt(outboundMessages, options?.requiredQuote);
       const bodyObj: Record<string, unknown> = {
         model,
         stream: true,

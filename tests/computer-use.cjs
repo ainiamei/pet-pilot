@@ -17,12 +17,14 @@ const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
 buildSync({
   stdin: {
-    contents: "export { HarnessMemory } from './src/main/agent/harnessMemory'; export { LiveCommands } from './src/main/agent/liveCommands'; export { DurableTasks } from './src/main/agent/durableTasks'; export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { auditOfficeDelivery } from './src/main/office/deliveryAudit'; export { configureTaskChecks, verifyTaskChecks, prepareFileOutput } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
+    contents: "export { dispatchPrompt } from './src/main/agent/promptReceipt'; " +
+      "export { sourceQuoteContext } from './src/main/agent/sourceReferences'; " +
+      "export { HarnessMemory } from './src/main/agent/harnessMemory'; export { LiveCommands } from './src/main/agent/liveCommands'; export { DurableTasks } from './src/main/agent/durableTasks'; export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { auditOfficeDelivery } from './src/main/office/deliveryAudit'; export { configureTaskChecks, verifyTaskChecks, prepareFileOutput } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
     resolveDir: root, loader: 'ts'
   },
   outfile: bundle, bundle: true, platform: 'node', external: ['electron'], logLevel: 'silent'
 });
-const { AgentOrchestrator, HarnessMemory, LiveCommands, DurableTasks, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
+const { dispatchPrompt, sourceQuoteContext, AgentOrchestrator, HarnessMemory, LiveCommands, DurableTasks, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
   configureTaskChecks, verifyTaskChecks, prepareFileOutput, WorkflowRuntime, summarizeExecution, executeBuiltinTool, auditOfficeDelivery } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
@@ -3389,6 +3391,7 @@ const server = createServer((request, response) => {
 
 require('./project-verification.cjs')({ test, scratch, orchestrate });
 require('./project-recovery.cjs')({ test, scratch, orchestrate });
+require('./source-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, dispatchPrompt, sourceQuoteContext });
 require('./patch-recovery.cjs')({ test, scratch, orchestrate });
 require('./live-steering.cjs')({ test, scratch, orchestrate, currentContents });
 require('./queue-recovery.cjs')({ test, scratch, orchestrate, DurableTasks });

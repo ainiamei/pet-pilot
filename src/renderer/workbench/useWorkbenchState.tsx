@@ -29,6 +29,7 @@ import { type ResearchSelection } from './components/ResearchOptionsPanel';
 
 import { type PreviewArtifact } from './components/RichMarkdownView';
 import { hasDraft, isBlankDraftId, type PendingSubmission } from '../../shared/workbenchDrafts';
+import { assertQuoteMode, parseSourceQuotes } from '../../shared/sourceQuote';
 import type { TaskStopTarget } from '../../shared/turnQueue';
 import { isSessionChangeResult, type SessionChange } from '../../shared/sessionHistory';
 import { branchDraft, editableMessage, isBranchOf, visiblePrompt, type BranchKind } from '../../shared/conversationBranch';
@@ -253,6 +254,7 @@ export function useWorkbenchState() {
   const { drafts, setDrafts, removeDraft, status: draftStorage, resetUnreadable, checking: checkingDraft } =
     useDraftArchive(draftId, restoreSelection, onRecovery);
   const draft = drafts[draftId] ?? emptyDraft;
+  const sourceQuotes = draft.sourceQuotes ?? [];
   const { prompt: promptInput, attachments, images: pastedImages, mode: execMode, error: composerError } = draft;
   const composerInput = useRef<HTMLTextAreaElement>(null);
   const [commandIndex, setCommandIndex] = useState(0);
@@ -905,9 +907,10 @@ export function useWorkbenchState() {
     if (handoff) setCurrentSessionId(destination);
   };
 
-  const handleSend = async (overridePrompt?: string, approvedQueries?: string[], overrideMode?: ExecutionMode, checkOnly = false) => {
+  const handleSend = async (overridePrompt?: string, approvedQueries?: string[], overrideMode?: ExecutionMode, checkOnly = false, sourcePlanId?: string) => {
     if (checkingDraft || draftStorage === 'loading' || !desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current.has(draftId) ||
         steeringRequests.current.has(draftId)) return;
+    const action = Boolean(overridePrompt && !approvedQueries);
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
     if (checkOnly ? !draft.unconfirmed : !text) return;
@@ -928,6 +931,14 @@ export function useWorkbenchState() {
       if (/^\/plan(?:\s|$)/i.test(text)) {
         if (!text.replace(/^\/plan\s*/i, '').trim()) throw new Error('请在 /plan 后输入要规划的任务。');
         activeMode = 'plan';
+      }
+      const planIndex = sourcePlanId ? currentSession?.messages.findIndex(item => item.id === sourcePlanId) : undefined;
+      const planSource = planIndex && planIndex > 0 ? currentSession?.messages[planIndex - 1] : undefined;
+      const quotes = parseSourceQuotes(action ? planSource?.sourceQuotes : sourceQuotes, currentSessionId);
+      if (sourcePlanId && !quotes) throw new Error('计划引用已失效，请重新规划。');
+      if (quotes) {
+        if (!action && !promptInput.trim()) throw new Error('请填写与引用代码相关的问题。');
+        assertQuoteMode(activeMode, text);
       }
       const slash = text.match(/^\/(goal|skill|research|new|compact|brief|image|search)(?:\s+([\s\S]+))?$/i);
       if (slash) {
@@ -981,18 +992,20 @@ export function useWorkbenchState() {
         if (selectionRevision.current === revision) setResearchPlan({ question: text, queries: result.queries.join('\n') });
         return;
       }
-      const action = Boolean(overridePrompt && !approvedQueries);
       const key = 'workbench:' + draftId + (action ? ':action' : ':composer');
       const input = { sessionId: currentSessionId || undefined, prompt: text, attachments: files, mode: activeMode,
-        skillId: selectedSkill?.id, browserProfile: browserState?.profile, research };
+        skillId: sourcePlanId ? undefined : selectedSkill?.id, browserProfile: browserState?.profile, research,
+        ...(quotes && { sourceQuotes: quotes }), ...(sourcePlanId && {sourcePlanId}) };
       const pending = draft.unconfirmed;
       if (action && pending && pending.key === key && pending.input.prompt === input.prompt &&
-          pending.input.mode === input.mode && pending.input.skillId === input.skillId) {
+          pending.input.mode === input.mode && pending.input.skillId === input.skillId && pending.input.sourcePlanId === sourcePlanId) {
         await submitPrompt(pending, revision, pending.input.browserProfile !== input.browserProfile);
         return;
       }
       const { promptRevision, images, attachments: paths, skillId, mode } = draft;
-      const snapshot = action ? undefined : { promptRevision, images, attachments: paths, skillId, mode };
+      const snapshot = action ? undefined : {
+        promptRevision, images, attachments: paths, skillId, mode, ...(quotes && { sourceQuotes: quotes })
+      };
       await submitPrompt({ requestId: crypto.randomUUID(), key, input, draft: snapshot }, revision, false);
     } catch (error) {
       setSubmittedTurns((all) => {
@@ -1028,6 +1041,8 @@ export function useWorkbenchState() {
       updateDraft({ prompt: '', skillId: item.id, mode: execMode === 'chat' ? 'auto' : execMode, error: '' });
     } else if (item.insert.endsWith(' ')) {
       updateDraft({ prompt: item.insert, error: '' });
+    } else if (sourceQuotes.length) {
+      updateDraft({ error: '请移除代码引用后再执行这条命令。' });
     } else {
       void handleSend(item.insert);
     }
@@ -1036,11 +1051,23 @@ export function useWorkbenchState() {
   };
 
   const restorePrompt = (message: ChatMessage) => {
-    if (promptInput.trim() || attachments.length || pastedImages.length) {
+    if (hasDraft(draft)) {
       updateDraft({ error: '当前输入框已有草稿，请先处理草稿，再恢复这条指令。' });
       return;
     }
-    updateDraft({ prompt: visiblePrompt(message), attachments: message.attachments ?? [], mode: message.inputContext?.mode ?? message.executionMode ?? execMode, error: '' });
+    try {
+      const quotes = parseSourceQuotes(message.sourceQuotes, currentSessionId);
+      updateDraft({
+        prompt: visiblePrompt(message),
+        attachments: message.attachments ?? [],
+        sourceQuotes: quotes?.map((quote) => ({ ...quote, id: crypto.randomUUID() })),
+        mode: message.inputContext?.mode ?? message.executionMode ?? execMode,
+        error: ''
+      });
+    } catch (error) {
+      updateDraft({ error: error instanceof Error ? error.message : '无法核对原指令的代码引用。' });
+      return;
+    }
     composerInput.current?.focus();
   };
 
@@ -1115,7 +1142,7 @@ export function useWorkbenchState() {
   const latestRunning = latestTurn?.runStatus === 'running' && (!latestTask || latestTask.status === 'running');
   // Steering is text-only. Never strip files or reinterpret a slash command as a note.
   const steeringTarget = desktopAvailable && currentSessionId && latestRunning && !retryingPrompt &&
-    latestTurn.acceptsSteering === true && !attachments.length && !pastedImages.length && !selectedSkill &&
+    latestTurn.acceptsSteering === true && !attachments.length && !pastedImages.length && !sourceQuotes.length && !selectedSkill &&
     !researchPlan && !promptInput.trimStart().startsWith('/') ? latestTurn.id : undefined;
   const steerCurrentTurn = async () => {
     const instruction = promptInput.trim();
@@ -1224,7 +1251,7 @@ export function useWorkbenchState() {
     setParallelGoalSeed, setPastingImages, setPermissions, setPluginState, setResearchPlan,
     setResearchSelection, setSessions, setSettings, setShowInspector, setShowJsonImport,
     setSpriteDraft, setUpdateFeedInput, setUpdaterState, settings, showInspector, showJsonImport,
-    sidebarOpen, spriteDraft, steerCurrentTurn: steeringTarget ? steerCurrentTurn : undefined,
+    sidebarOpen, sourceQuotes, spriteDraft, steerCurrentTurn: steeringTarget ? steerCurrentTurn : undefined,
     steeringPending: draft.steeringPending, stopTurn, stopTurnId, tierLabelMap, toggleRealtimeCompanion, toggleVoiceInput,
     toolbarNavigation, totalPluginTools, turnRunning, updateDraft, updateFeedInput,
     updaterState, useSession, vadCallbacksRef, workspaceName, workspacePath,

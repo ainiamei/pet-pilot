@@ -4,6 +4,7 @@ import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
 import { isOrdinaryChat } from './quickChat';
+import { assertQuoteMode, sourceQuoteLabel } from '../../shared/sourceQuote';
 import {
   directImageDescription,
   imagePreviewIntent,
@@ -19,10 +20,11 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
   if (mode === 'auto' && session?.tabHandoffOrigin) return 'computer_use';
   const request = { ...input, mode };
   const command =
-    directImageDescription(request) !== undefined ||
-    imagePreviewIntent(request) ||
-    (session && imageRevisionIntent(request) && selectGeneratedImage(session.messages, { open: false })) ||
-    /^\/search(?:\s|$)/i.test(input.prompt);
+    !input.sourceQuotes?.length &&
+    (directImageDescription(request) !== undefined ||
+      imagePreviewIntent(request) ||
+      (session && imageRevisionIntent(request) && selectGeneratedImage(session.messages, { open: false })) ||
+      /^\/search(?:\s|$)/i.test(input.prompt));
   if (mode === 'chat' && (command || input.skillId)) return 'auto';
   if (
     mode === 'auto' &&
@@ -32,7 +34,7 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
     !input.sourceContext &&
     !session?.goal &&
     !session?.plan?.some((step) => step.status !== 'done') &&
-    isOrdinaryChat(input.prompt)
+    isOrdinaryChat(input.prompt, Boolean(input.sourceQuotes?.length))
   )
     return 'chat';
   return mode;
@@ -43,7 +45,12 @@ export function localTurn(job: StoredTask): boolean {
 }
 
 export function holdsCheckpoint(job: StoredTask): boolean {
-  return localTurn(job) && !job.resume && job.mode !== 'chat' && !imagePreviewIntent(job);
+  return (
+    localTurn(job) &&
+    !job.resume &&
+    job.mode !== 'chat' &&
+    (Boolean(job.sourceQuotes?.length) || !imagePreviewIntent(job))
+  );
 }
 
 export function editable(job: StoredTask) {
@@ -52,6 +59,7 @@ export function editable(job: StoredTask) {
     !job.retries &&
     !job.retryAt &&
     !job.imChoice &&
+    !job.sourcePlanId &&
     !job.key &&
     !job.research?.approvedQueries?.length
   );
@@ -77,7 +85,10 @@ export function queuedTurn(job: StoredTask): QueuedTurn {
     mode: job.mode,
     prompt: job.prompt,
     editable: editable(job),
-    attachmentNames: (job.attachments ?? []).map((file) => path.win32.basename(file)),
+    attachmentNames: [
+      ...(job.attachments ?? []).map((file) => path.win32.basename(file)),
+      ...(job.sourceQuotes ?? []).map(sourceQuoteLabel)
+    ],
     hold: queueHold(job),
     replacesCheckpoint: Boolean(job.blockedBy?.checkpoint),
     predecessorFailed: Boolean(job.blockedBy),
@@ -204,6 +215,7 @@ export function updateQueuedTurn(jobs: StoredTask[], input: QueueChange, session
     throw new Error('请在聊天输入框中使用此命令。');
   if (job.blockedBy && input.release) throw new Error('上一项任务未完成，请先保存修改，再确认是否继续。');
   const mode = chatMode({ ...job, prompt }, session);
+  if (job.sourceQuotes?.length) assertQuoteMode(mode, prompt);
   change({
     prompt,
     label: prompt.slice(0, 60),

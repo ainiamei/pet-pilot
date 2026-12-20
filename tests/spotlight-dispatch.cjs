@@ -471,6 +471,7 @@ async function check() {
   ipcMain.handle('pilot:load-workbench-drafts', memoryDrafts);
   ipcMain.handle('pilot:save-workbench-drafts', memoryDrafts);
   await require('./chat-copy.cjs')(win, root, scratch, copied);
+  await require('./source-selection.cjs')(win, root, scratch, copied);
   await require('./activation-ui.cjs')(win, root, scratch, copied);
   await require('./pet-dispatch.cjs')(win, root, scratch);
   ipcMain.removeHandler('pilot:load-workbench-drafts');

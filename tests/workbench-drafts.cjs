@@ -41,6 +41,7 @@ buildSync({
       "export {reviewLines} from './src/main/store/reviewLines';",
       "export {TurnSources} from './src/main/agent/sourceReferences';",
       "export {WorkbenchDrafts} from './src/main/store/workbenchDrafts';",
+      "export {consumeSubmission, matchesSubmission} from './src/renderer/workbench/useDraftArchive';",
       'export function register(workbenchDrafts, store, busy = () => false) {',
       'const handlers = new Map(); ipcMain.handle = (channel, fn) => handlers.set(channel, fn);',
       'const orchestrator = {isBusy: () => false}, durableTasks = {ownsSession: busy};',
@@ -167,6 +168,133 @@ test('coalesces rapid edits and persists only ciphertext, never the last draft a
   assert.deepEqual(await save(empty), saved);
   assert.deepEqual(fs.readdirSync(dir), []);
   assert.deepEqual(open().load(), saved);
+});
+
+function quote(sessionId = 'sess_1') {
+  return {
+    id: randomUUID(),
+    sessionId,
+    messageId: randomUUID(),
+    referenceId: randomUUID(),
+    path: 'src/中文 入口.ts',
+    line: 12,
+    endLine: 13,
+    startColumn: 3,
+    endColumn: 4
+  };
+}
+
+function quotedSubmission(item) {
+  const { sessionId } = item;
+  const draft = {
+    mode: 'auto',
+    attachments: [],
+    images: [],
+    promptRevision: 3,
+    sourceQuotes: [structuredClone(item)]
+  };
+  const input = {
+    sessionId,
+    prompt: '解释这里的代码',
+    mode: 'auto',
+    attachments: [],
+    sourceQuotes: [structuredClone(item)]
+  };
+  const unconfirmed = { key: 'workbench:' + sessionId + ':composer', requestId: randomUUID(), input, draft };
+  return { ...structuredClone(draft), prompt: input.prompt, unconfirmed };
+}
+
+test('keeps unsent source positions and original receipt metadata across a restart', async () => {
+  const { save, open, file } = fixture();
+  const { matchesSubmission, consumeSubmission } = require(bundle);
+  const first = quote();
+  const entry = quotedSubmission(first);
+  const archive = {
+    activeId: 'sess_1',
+    drafts: { sess_1: entry, sess_2: { ...compose(''), sourceQuotes: [quote('sess_2')] } }
+  };
+  assert.deepEqual(await save(archive, true), saved);
+  assert.equal(fs.readFileSync(file, 'utf8').includes(first.path), false);
+  const restored = open().load().archive;
+  assert.deepEqual(restored, archive);
+  const submitted = restored.drafts.sess_1;
+  const pending = submitted.unconfirmed;
+  assert.equal(matchesSubmission(submitted, pending), true);
+  const consumed = consumeSubmission(submitted, pending);
+  assert.equal(consumed.prompt, '');
+  assert.equal(consumed.sourceQuotes, undefined);
+
+  // Reselecting the very same text is a new attachment, even if the old
+  // submission was not confirmed before quitting the workbench.
+  const again = { ...first, id: randomUUID() };
+  const extra = { ...quote(), line: 14, endLine: 15 };
+  for (const selections of [
+    [],
+    [again],
+    [first, extra],
+    [{ ...first, endColumn: 8 }],
+    [{ ...first, path: 'src/index.ts' }]
+  ]) {
+    assert.equal(matchesSubmission({ ...entry, sourceQuotes: selections }, pending), false);
+  }
+  entry.sourceQuotes = [again, extra];
+  entry.prompt = '解释另一处';
+  entry.promptRevision++;
+  assert.deepEqual(await save(archive, true), saved);
+  const changed = open().load().archive.drafts.sess_1;
+  assert.deepEqual(changed.unconfirmed, pending);
+  const remaining = consumeSubmission(changed, changed.unconfirmed);
+  assert.deepEqual(remaining.sourceQuotes, [again, extra]);
+  assert.equal(remaining.prompt, entry.prompt);
+  assert.deepEqual(consumeSubmission({ ...submitted, sourceQuotes: [first, extra] }, pending).sourceQuotes, [
+    extra
+  ]);
+});
+
+test('rejects injected source content, cross-session drafts and altered quote receipts without overwriting a valid draft', async () => {
+  const { save, open } = fixture();
+  const original = one('原草稿', 'sess_1');
+  assert.deepEqual(await save(original, true), saved);
+  const first = quote();
+  const invalid = async (change) => {
+    const entry = quotedSubmission(first);
+    change(entry, entry.unconfirmed);
+    assert.equal((await save({ activeId: 'sess_1', drafts: { sess_1: entry } }, true)).ok, false);
+  };
+  await invalid((entry) => {
+    entry.sourceQuotes[0].text = 'untrusted body';
+  });
+  await invalid((entry) => {
+    entry.sourceQuotes[0].sessionId = 'sess_2';
+  });
+  await invalid((_, pending) => {
+    pending.draft.sourceQuotes[0].messageId = randomUUID();
+  });
+  await invalid((_, pending) => {
+    pending.input.sourceQuotes[0].startColumn++;
+  });
+  await invalid((_, pending) => {
+    pending.input.sourceQuotes[0].path = 'src/equal.ts';
+  });
+  await invalid((_, pending) => {
+    delete pending.input.sourceQuotes;
+  });
+  await invalid((_, pending) => {
+    delete pending.draft;
+    pending.key = 'workbench:sess_1:action';
+  });
+  for (const mode of ['deep_research', 'background'])
+    await invalid((_, pending) => {
+      pending.input.mode = mode;
+    });
+  for (const prompt of ['/image picture', '/search query', '/compact'])
+    await invalid((_, pending) => {
+      pending.input.prompt = prompt;
+    });
+  const blank = one('');
+  blank.drafts['draft-0'].sourceQuotes = [first];
+  assert.equal((await save(blank, true)).ok, false);
+  assert.deepEqual(open().load(), { ...saved, archive: original });
 });
 
 test('immediate save, reload, exit and empty reset settle all queued edits with no later replay', async () => {

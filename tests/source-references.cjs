@@ -13,6 +13,10 @@ buildSync({
   stdin: {
     contents: [
       "export * from './src/main/agent/sourceReferences';",
+      "export {extractQuoteText,parseSourceQuotes} from './src/shared/sourceQuote';",
+      "export {requireCompleteExcerpt} from './src/main/agent/quotedInput';",
+      "export {trimMessagesToTokenBudget} from './src/main/agent/orchestratorWindowing';",
+      "export {chatMode} from './src/main/agent/queuedTurns';",
       "export {parseStreamingMarkdown} from './src/renderer/workbench/components/chatMarkdown';",
       "export {parseSourcePreview} from './src/shared/sourceReference';",
       "export { captureFileVersion } from './src/main/store/fileVersionGuard';",
@@ -388,4 +392,90 @@ test('recognizes compiler diagnostics under the physical workspace name but reje
   fs.symlinkSync(other, alias, linkType);
   blocked(session, request);
   assert.equal(turn.read(fs.realpathSync.native(file)), undefined);
+});
+
+test('quoted text is exact across emoji, blank lines and trailing indentation, never rounded', () => {
+  const { extractQuoteText } = require(bundle);
+  const lines = ['abc🌕title', '', '  tail🌕!'];
+  const span = { line: 11, endLine: 13, startColumn: 6, endColumn: 7 };
+  assert.equal(extractQuoteText(lines, 11, span), 'title\n\n  tail');
+  for (const patch of [
+    { line: 10 },
+    { endLine: 14 },
+    { startColumn: 5 },
+    { endColumn: 8 },
+    { endColumn: 11 },
+    { line: 12, endLine: 12, startColumn: 1, endColumn: 1 }
+  ])
+    assert.throws(() => extractQuoteText(lines, 11, { ...span, ...patch }));
+  assert.equal(
+    extractQuoteText(['    '], 1, { line: 1, endLine: 1, startColumn: 2, endColumn: 4 }, 'copy'),
+    '  '
+  );
+});
+
+test('a selection can cover the full eighty-line preview without including the adjacent lines', () => {
+  const { root, write, turn } = fixture();
+  const { sourceQuoteContext } = require(bundle);
+  turn.read(write('part.ts', Array.from({ length: 82 }, (_, i) => 'row ' + (i + 1)).join('\r\n')));
+  const [ref] = turn.references('`part.ts:3`', root);
+  const { session, request } = bind(root, ref);
+  const range = { ...request, line: 2, endLine: 81 };
+  const quote = { ...range, path: ref.path, id: randomUUID(), startColumn: 1, endColumn: 7 };
+  const page = accessSource(session, parseSourceRequest(range));
+  assert.equal(page.lines.length, 80);
+  assert.equal(page.firstLine, 2);
+  const data = sourceQuoteContext(session, [quote]);
+  assert.ok(data.includes(JSON.stringify(page.lines.join('\n'))));
+  assert.ok(!data.includes('row 82'));
+  assert.equal(parseSourceRequest({ ...range, endLine: 82 }), undefined);
+  assert.throws(() =>
+    sourceQuoteContext(session, [quote, { ...quote, referenceId: randomUUID(), id: randomUUID() }])
+  );
+});
+
+test('enforces complete excerpt in the local window and accepts a real multimodal text part', () => {
+  const { requireCompleteExcerpt, trimMessagesToTokenBudget } = require(bundle);
+  const text = '已引用的代码片段' + '中文'.repeat(3900);
+  const input = [
+    { role: 'system', content: '提示'.repeat(2350) },
+    { role: 'user', content: '解释' + text }
+  ];
+  const cut = trimMessagesToTokenBudget(input, 4096);
+  assert.throws(() => requireCompleteExcerpt(cut, text), /完整代码引用/);
+  assert.throws(() => requireCompleteExcerpt([{ role: 'assistant', content: text }], text));
+  requireCompleteExcerpt(input, text);
+  requireCompleteExcerpt(
+    [
+      {
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: {} },
+          { type: 'text', text }
+        ]
+      }
+    ],
+    text
+  );
+});
+
+test('explanation of a selection never requires looking up personal data, explicit actions keep their route', () => {
+  const { chatMode } = require(bundle);
+  const route = (prompt, mode = 'auto') => chatMode({ prompt, mode, source: 'chat', sourceQuotes: [{}] });
+  for (const text of [
+    '帮我看看这段代码里的邮箱校验有什么问题',
+    '列出这段代码中的日历事件类型',
+    '请看看选中的代码里微信登录的逻辑',
+    'Explain the selected code'
+  ]) {
+    assert.equal(route(text), 'chat', text);
+  }
+  for (const text of [
+    '修改这段代码并运行测试',
+    '分析这段代码，然后查我的收件箱',
+    '修复这段代码中的逻辑并提交'
+  ]) {
+    assert.equal(route(text), 'auto', text);
+  }
+  for (const text of ['画一张小狗', '帮我打开图片']) assert.equal(route(text, 'chat'), 'chat');
 });

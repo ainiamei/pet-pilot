@@ -76,6 +76,13 @@ const requiredEvidence = {
     'inlineLocated',
     'draftPreserved',
     'quoteNotSent',
+    'quoteSelection',
+    'quotePreview',
+    'quoteHistory',
+    'quoteRestored',
+    'staleQuoteBlocked',
+    'quotePayload',
+    'quoteSentOnce',
     'restartRestored',
     'replacementBlocked',
     'fixtureOnly'

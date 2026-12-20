@@ -1,5 +1,11 @@
 import { useState } from 'react';
 import { validSourceReferences, type SourceReference } from '../../../shared/sourceReference';
+import {
+  MAX_SOURCE_QUOTES,
+  parseSourceQuotes,
+  sameSourceRange,
+  type SourceQuote
+} from '../../../shared/sourceQuote';
 import type { ChatMessage } from '../../../shared/types';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { RichMarkdownView, type PreviewArtifact } from './RichMarkdownView';
@@ -23,6 +29,19 @@ export function SourceNavigation({ message, sessionId, model, logId, onOpenPrevi
       : undefined;
   const diagnostics = logId && references?.filter((item) => item.logId === logId);
   if (logId && !diagnostics?.length) return null;
+
+  function attach(selection: SourceQuote) {
+    model.updateDraft((current) => {
+      const existing = current.sourceQuotes ?? [];
+      if (existing.length >= MAX_SOURCE_QUOTES) return { error: '每条消息最多引用 4 段代码。' };
+      if (existing.some((item) => sameSourceRange(item, selection))) {
+        return { error: '已引用该位置。如需更新，请先移除原引用。' };
+      }
+      const sourceQuotes = parseSourceQuotes([...existing, selection], sessionId);
+      return { sourceQuotes, error: '' };
+    }, sessionId);
+    model.composerInput.current?.focus();
+  }
 
   function quote(text: string) {
     model.updateDraft((current) => ({
@@ -64,6 +83,7 @@ export function SourceNavigation({ message, sessionId, model, logId, onOpenPrevi
           reference={selected}
           onClose={() => setSelected(undefined)}
           onQuote={quote}
+          onAttach={attach}
         />
       )}
     </>

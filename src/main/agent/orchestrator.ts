@@ -1,5 +1,6 @@
 import { assertTaskPath } from './taskPath';
-import { TurnSources } from './sourceReferences';
+import { sourceQuoteContext, TurnSources } from './sourceReferences';
+import { assertQuoteMode, type SourceQuote } from '../../shared/sourceQuote';
 import { selectTransaction } from './turnUndo';
 import { getSharedUndoLedger } from '../store/undoLedger';
 import type { LiveCommands } from './liveCommands';
@@ -37,7 +38,7 @@ import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
-import { isOrdinaryChat } from './quickChat';
+import { isOrdinaryChat, isQuoteQuestion } from './quickChat';
 import { reviewImDispatch, type ImJournal } from './imMessengerTool';
 import { parseWeChatMessage, sendWeChatMessage } from './weChatMessage';
 import { buildContactDisambiguationActions, extractSpokenContactAlias, resolveContactAlias } from './contactAlias';
@@ -212,6 +213,7 @@ function changesExternalState(name: string, args: Record<string, unknown>): bool
 }
 
 type TaskRequest = {
+  sourceQuotes?: SourceQuote[];
   imChoice?: NonNullable<ChatQuickAction['contactChoice']>;
   sessionId?: string;
   prompt: string;
@@ -659,13 +661,13 @@ export class AgentOrchestrator {
   sendMessage(params: TaskRequest): Promise<AgentSession> {
     // A user may repeat the same prompt after a disconnect instead of pressing
     // Resume. Preserve the new queue execution ID but review the original send.
-    if (params.sessionId && !params.remote && !params.skillId && !params.imChoice && !params.sourceContext &&
+    if (params.sessionId && !params.remote && !params.skillId && !params.imChoice && !params.sourceContext && !params.sourceQuotes?.length &&
         (!params.mode || params.mode === 'computer_use' || params.mode === 'auto')) {
       const session = this.store.getSession(params.sessionId);
       const checkpoint = session?.checkpoint;
       if (checkpoint && !checkpoint.restricted && checkpoint.imDispatches?.length) {
         const original = session?.messages.find((item) => item.id === checkpoint.userMessageId);
-        if (original && !original.sourceContext && original.content.trim() === params.prompt.trim() &&
+        if (original && !original.sourceContext && !original.sourceQuotes?.length && original.content.trim() === params.prompt.trim() &&
             JSON.stringify(original.attachments ?? []) === JSON.stringify(params.attachments ?? [])) {
           return this.runTurn(params, checkpoint);
         }
@@ -791,11 +793,13 @@ export class AgentOrchestrator {
     const planModeActive = mode === 'plan';
     let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
     const previousWeChatDispatch = session?.checkpoint?.weChatDispatch;
-    const imagePreview = resume || planModeActive ? undefined : imagePreviewIntent(params);
-    const revisionFile = !resume && !planModeActive && session && imageRevisionIntent(params)
+    const quotes = resume ? session?.messages.find(item => item.id === resume.userMessageId)?.sourceQuotes : params.sourceQuotes;
+    const quoted = Boolean(quotes?.length);
+    const imagePreview = resume || planModeActive || quoted ? undefined : imagePreviewIntent(params);
+    const revisionFile = !quoted && !resume && !planModeActive && session && imageRevisionIntent(params)
       ? selectGeneratedImage(session.messages, { open: false }) : undefined;
     const previousPrompt = revisionFile && session ? generatedImagePrompt(session.messages, revisionFile) : undefined;
-    const imageDescription = resume || planModeActive ? undefined : previousPrompt?.slice(0, 2000) ?? directImageDescription(params);
+    const imageDescription = resume || planModeActive || quoted ? undefined : previousPrompt?.slice(0, 2000) ?? directImageDescription(params);
     const imageRequest = imageDescription !== undefined;
     if (this.readOnlyChatWorker && (mode !== 'chat' || resume || params.remote || imageRequest || imagePreview?.open ||
         /^\/search(?:\s|$)/i.test(params.prompt.trim()))) {
@@ -833,18 +837,13 @@ export class AgentOrchestrator {
       ? mentionExpansion.promptWithContext
       : effectiveUserPrompt;
     const imageDigitCount = params.attachments?.length === 1 ? exactImageDigitCount(params.prompt) : undefined;
-    const imageQuestion = !resume && !restricted && !params.skillId && !params.sourceContext && !mentionExpansion.contextBlock && !session.goal && !session.checkpoint &&
+    const imageQuestion = !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !mentionExpansion.contextBlock && !session.goal && !session.checkpoint &&
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
-    const ordinaryQuestion = !slashWorkflowExpansion?.matched && !mentionExpansion.contextBlock && !params.attachments?.length && isOrdinaryChat(params.prompt);
+    const ordinaryQuestion = !slashWorkflowExpansion?.matched && !mentionExpansion.contextBlock && !params.attachments?.length && isOrdinaryChat(params.prompt, quoted);
     const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || mode === 'auto' && ordinaryQuestion && !params.skillId && !params.sourceContext &&
         !session.checkpoint && !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
-    if (!resume && !chatOnly && !imagePreview) {
-      session.plan = [];
-      delete session.checkpoint;
-    }
-
     const userMsg: ChatMessage = {
       id: randomUUID(),
       role: 'user',
@@ -858,6 +857,7 @@ export class AgentOrchestrator {
       },
       createdAt: Date.now(),
       attachments: params.attachments,
+      ...(params.sourceQuotes?.length && { sourceQuotes: params.sourceQuotes }),
       sourceContext: params.sourceContext,
       executionMode: chatOnly ? 'chat' : mode
     };
@@ -877,7 +877,30 @@ export class AgentOrchestrator {
     session.messages.push(assistantMsg);
     const turnSources = new TurnSources(session.workspaceDir);
     const original = resume ? session.messages.find((message) => message.id === resume.userMessageId)! : userMsg;
-    const rawWeChatParsed = !params.imChoice && !resume?.imDispatches?.length && process.platform === 'darwin' && !restricted && !session.tabHandoffOrigin && !params.skillId &&
+    // Revalidate after queueing and on resume, before clearing the previous checkpoint,
+    // calling a model, or allowing any operation on the desktop.
+    let quoteContext = '';
+    if (quotes) {
+      try {
+        if (restricted || params.imChoice || params.sourceContext) throw new Error('请在原工作台会话中引用代码。');
+        assertQuoteMode(mode, original.content);
+        quoteContext = sourceQuoteContext(session, quotes);
+      } catch (error) {
+        assistantMsg.content = error instanceof Error ? error.message : '无法核验引用的代码，请重新选择。';
+        assistantMsg.runStatus = 'failed';
+        assistantMsg.failed = true;
+        assistantMsg.retryable = false;
+        this.store.upsertSession(session);
+        this.onSessionUpdate(session);
+        this.onPresenceChange({ phase: 'error', sessionId: session.id, statusText: assistantMsg.content });
+        return session;
+      }
+    }
+    if (!resume && !chatOnly && !imagePreview) {
+      session.plan = [];
+      delete session.checkpoint;
+    }
+    const rawWeChatParsed = !quoted && !params.imChoice && !resume?.imDispatches?.length && process.platform === 'darwin' && !restricted && !session.tabHandoffOrigin && !params.skillId &&
       !original.attachments?.length && !original.sourceContext && (mode === 'auto' || mode === 'computer_use')
       ? parseWeChatMessage(original.content) : undefined;
     const weChatAlias = rawWeChatParsed && !resume?.weChatDispatch
@@ -890,7 +913,7 @@ export class AgentOrchestrator {
       : undefined;
     const fastLaneIntent = !restricted && params.imChoice && !resume && mode === 'computer_use' && !session.tabHandoffOrigin
       ? { kind: 'im_choice' as const, choice: params.imChoice }
-      : !weChatMessage && !resume && !restricted && !session.tabHandoffOrigin && !params.skillId &&
+      : !quoted && !weChatMessage && !resume && !restricted && !session.tabHandoffOrigin && !params.skillId &&
       !original.attachments?.length && !original.sourceContext && (mode === 'auto' || mode === 'computer_use')
       ? parseDeterministicFastLane(original.content) : undefined;
     const weChatDispatch = weChatMessage && previousWeChatDispatch &&
@@ -1212,7 +1235,7 @@ export class AgentOrchestrator {
           assistantMsg.usage = accumulateUsage(assistantMsg.usage, attachments.usage);
           session.tokenStats = accumulateUsage(session.tokenStats, attachments.usage);
         }
-        const prompt = [userMsg.content, attachments.context ? '用户提供的附件资料：\n' + attachments.context : ''].filter(Boolean).join('\n\n');
+        const prompt = [userMsg.content, attachments.context ? '用户提供的附件资料：\n' + attachments.context : '', quoteContext].filter(Boolean).join('\n\n');
         messages.unshift({ role: 'system', content: system });
         const recordUsage = (usage: TokenUsage) => {
           assistantMsg.usage = accumulateUsage(assistantMsg.usage, usage);
@@ -1228,7 +1251,7 @@ export class AgentOrchestrator {
           this.onPresenceChange({ phase: 'planning', statusText: correction ? '正在按补充要求回答…' : '正在连接模型…', sessionId: session.id });
           const request = () => steering.infer((signal) => this.modelRouter.streamChatWithTools(settings.ai,
             current, [], (delta) => { if (!signal.aborted) appendReply(delta); }, signal, undefined,
-            { fastReply: ordinaryQuestion && !correction, replyLanguage: language, onFirstResponse: markModel }));
+            { fastReply: ordinaryQuestion && !correction, replyLanguage: language, onFirstResponse: markModel, requiredQuote: quoteContext }));
           let reply;
           try {
             reply = await request();
@@ -1376,7 +1399,7 @@ export class AgentOrchestrator {
       };
       const initialChecks = publishProjectChecks();
       let hasRequirements = hasTaskRequirements(requirements) || initialChecks.length > 0;
-      const fieldRead = !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal &&
+      const fieldRead = !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal &&
         !params.attachments?.length && !hasRequirements && (mode === 'auto' || mode === 'computer_use') &&
         !this.browserEngine.isUsingExternalCdp() && this.modelRouter.usesBundledText(settings.ai)
         ? offlineBrowserField(original.content) : undefined;
@@ -1592,7 +1615,12 @@ export class AgentOrchestrator {
         restrictedTools.add('request_human_takeover');
       }
       const canDraw = requestsImageGeneration(original.content) && offlineModelStatus(settings.ai).imageReady;
-      let intent = inferTaskIntent(steering.prompt(original.content), Boolean(original.attachments?.length));
+      const currentIntent = () => {
+        const prompt = steering.prompt(original.content);
+        return quoted && isQuoteQuestion(prompt) ? { sources: [], requiresRead: false }
+          : inferTaskIntent(prompt, Boolean(original.attachments?.length));
+      };
+      let intent = currentIntent();
       const learnFailures = !restricted && !handoffOrigin && settings.ai.harnessLearningEnabled !== false &&
         settings.ai.harnessFailureLearningEnabled === true ? this.failureLearning : undefined;
       const handoffTools = new Set(['browser_control', 'update_plan', 'read_file', 'write_file', 'office_file', 'export_office_document']);
@@ -1892,6 +1920,7 @@ ${session.rollingSummary}` });
       }
 
       let exactAttachmentAnswer: string | undefined;
+      let quoteTarget: Record<string, unknown> | undefined;
       const buildConversation = async (multimodal: boolean) => {
         const conversation: Record<string, any>[] = [];
         for (const message of pending) {
@@ -1943,6 +1972,7 @@ ${message.attachmentDescription}` : '';
               ? [{ type: 'text', text }, ...urls.map((url) => ({ type: 'image_url', image_url: { url } }))]
               : text
           });
+          if (quoted && message === userMsg) quoteTarget = conversation.at(-1);
         }
         // Only restore actual tool output bound to this receipt, never a similarly named prior run.
         if (resume && !restricted && !handoffOrigin && !unresolvedExternalAction) {
@@ -1969,7 +1999,7 @@ ${message.attachmentDescription}` : '';
       let includeVisual = canSeeImages;
       const historyStart = apiMessages.length;
       apiMessages.push(...await buildConversation(canSeeImages));
-      if (exactAttachmentAnswer !== undefined) {
+      if (!quoted && exactAttachmentAnswer !== undefined) {
         assistantMsg.content = exactAttachmentAnswer;
         assistantMsg.bundledInference = true;
         assistantMsg.runStatus = 'answered';
@@ -2040,7 +2070,7 @@ ${message.attachmentDescription}` : '';
             if (browserDraftOnly(note.text)) browserEffects.restrictToDraft();
           }
           hasRequirements = publishProjectChecks().length > 0 || hasTaskRequirements(requirements);
-          intent = inferTaskIntent(steering.prompt(original.content), Boolean(original.attachments?.length));
+          intent = currentIntent();
           retriedIntentRead = false;
           lastResponseId = undefined;
           repairToolNames = undefined;
@@ -2151,6 +2181,19 @@ ${message.attachmentDescription}` : '';
         let streamed = false;
         const requestMessages = () => {
           const messages = this.buildWindowedApiMessages(apiMessages, includeVisual);
+          // Attach at inference time only. Historical lookup and compaction never see raw snippets.
+          if (quoteContext) {
+            const target = quoteTarget ? messages.indexOf(quoteTarget) : -1;
+            if (target >= 0) {
+              const content = messages[target].content;
+              messages[target] = {role:'user', content: Array.isArray(content)
+                ? [...content, {type:'text',text:quoteContext}] : content + '\n\n' + quoteContext};
+            } else {
+              // A local compaction may have discarded the turn. Retain its question
+              // and selected text together, before any new assistant/tool deltas.
+              messages.splice(1,0,{role:'user', content: original.content + '\n\n' + quoteContext});
+            }
+          }
           // Keep current instructions outside the compactable history, including image fallback and retries.
           if (correction && !lastResponseId) messages.push({ role: 'user', content: correction });
           if (firstReadTools) messages[0] = { role: 'system', content: [
@@ -2169,6 +2212,7 @@ ${message.attachmentDescription}` : '';
             if (!signal.aborted && !lookupMissing.length && !recoverySurface) appendReply(delta);
           },
           signal, undefined, { interactive, onFirstResponse: markModel,
+            requiredQuote: quoteContext,
             deliberate: Boolean(repairTools && !interactive), replyLanguage: replyLanguageCue(steering.prompt(original.content), settings.ai.systemPrompt),
             previousResponseId: lastResponseId, promptCacheKey: `petpilot:${session!.id}` }
         ));

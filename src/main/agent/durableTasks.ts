@@ -11,6 +11,7 @@ import type {
   ResearchOptions
 } from '../../shared/types';
 import type { QueueResult } from '../../shared/turnQueue';
+import { parseSourceQuotes, assertQuoteMode, type SourceQuote } from '../../shared/sourceQuote';
 import { validPromptIdentity, type PromptIdentity } from './promptReceipt';
 import {
   holdsCheckpoint,
@@ -38,6 +39,8 @@ export interface TaskInput {
   source: BackgroundTask['source'];
   prompt: string;
   sourceContext?: string;
+  sourceQuotes?: SourceQuote[];
+  sourcePlanId?: string;
   mode: ExecutionMode;
   requestedMode?: ExecutionMode;
   key?: string;
@@ -73,6 +76,15 @@ export function isolatedTask(mode: ExecutionMode) {
 }
 
 function validPromptOwner(input: Partial<TaskInput>) {
+  if (input.sourceQuotes !== undefined) {
+    if (!input.promptIdentity || !input.mode || !input.prompt?.trim()) return false;
+    try {
+      if (!parseSourceQuotes(input.sourceQuotes, input.sessionId)) return false;
+      assertQuoteMode(input.mode, input.prompt);
+    } catch {
+      return false;
+    }
+  }
   return (
     input.promptIdentity === undefined ||
     (validPromptIdentity(input.promptIdentity) &&
@@ -260,7 +272,11 @@ export class DurableTasks {
     if (input.promptIdentity) {
       const existing = this.matchPrompt(input.promptIdentity);
       if (existing) return existing;
-      input = { ...input, promptIdentity: { ...input.promptIdentity } };
+      input = {
+        ...input,
+        promptIdentity: { ...input.promptIdentity },
+        ...(input.sourceQuotes && { sourceQuotes: structuredClone(input.sourceQuotes) })
+      };
     }
     const prior = input.key && this.jobs.find((job) => job.key === input.key);
     if (prior) return prior;

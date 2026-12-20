@@ -38,7 +38,13 @@ export function visiblePrompt(message: ChatMessage): string {
 }
 
 export function editableMessage(message: ChatMessage) {
-  if (message.role !== 'user' || message.sourceContext || message.inputContext?.generated) return false;
+  if (
+    message.role !== 'user' ||
+    message.sourceContext ||
+    message.sourceQuotes?.length ||
+    message.inputContext?.generated
+  )
+    return false;
   const mode = message.inputContext?.mode ?? message.executionMode;
   // Isolated jobs need their own destination, and legacy expanded commands
   // don't reliably identify which parts were typed by the user.

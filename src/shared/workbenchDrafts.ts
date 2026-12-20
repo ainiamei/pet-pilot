@@ -1,3 +1,5 @@
+import { assertQuoteMode, parseSourceQuotes, sameSourceRange, type SourceQuote } from './sourceQuote';
+import { isSessionId } from './sessionHistory';
 import { BROWSER_PROFILES, EXECUTION_MODES, type BrowserProfile, type ExecutionMode } from './types';
 
 export interface DraftImage {
@@ -10,6 +12,7 @@ export interface DraftContents {
   promptRevision?: number;
   attachments: string[];
   images: DraftImage[];
+  sourceQuotes?: SourceQuote[];
   mode: ExecutionMode;
   skillId?: string;
 }
@@ -21,6 +24,8 @@ export interface PendingSubmission {
     sessionId?: string;
     prompt: string;
     attachments: string[];
+    sourceQuotes?: SourceQuote[];
+    sourcePlanId?: string;
     mode: ExecutionMode;
     skillId?: string;
     browserProfile?: BrowserProfile;
@@ -49,9 +54,22 @@ export function hasDraft(draft: SavedDraft): boolean {
     draft.prompt.trim() ||
     draft.attachments.length ||
     draft.images.length ||
+    draft.sourceQuotes?.length ||
     draft.skillId ||
     draft.unconfirmed
   );
+}
+
+// A new selection at the same coordinates has its own ID and must survive
+// acknowledgement of the previous selection.
+export function sameDraftQuote(a: SourceQuote, b: SourceQuote): boolean {
+  return (
+    a.id === b.id && a.messageId === b.messageId && a.referenceId === b.referenceId && sameSourceRange(a, b)
+  );
+}
+
+export function sameDraftQuotes(a: SourceQuote[] = [], b: SourceQuote[] = []): boolean {
+  return a.length === b.length && a.every((item, index) => sameDraftQuote(item, b[index]));
 }
 
 function ensure(condition: unknown): asserts condition {
@@ -84,8 +102,9 @@ function mode(value: unknown) {
   return found;
 }
 
-function contents(value: Record<string, unknown>): DraftContents {
+function contents(value: Record<string, unknown>, sessionId: string | undefined): DraftContents {
   const { promptRevision, images, attachments, skillId } = value;
+  const sourceQuotes = parseSourceQuotes(value.sourceQuotes, sessionId);
   ensure(
     promptRevision === undefined ||
       (typeof promptRevision === 'number' && Number.isSafeInteger(promptRevision) && promptRevision >= 0)
@@ -93,6 +112,7 @@ function contents(value: Record<string, unknown>): DraftContents {
   ensure(Array.isArray(images) && images.length <= 4);
   return {
     attachments: strings(attachments, 20),
+    ...(sourceQuotes && { sourceQuotes }),
     images: images.map((image: unknown) => {
       object(image);
       const preview = nonempty(image.preview, 160_000);
@@ -113,12 +133,19 @@ function pendingSubmission(value: unknown, id: string): PendingSubmission {
       /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(requestId)
   );
   object(input);
-  ensure(input.sessionId === (isBlankDraftId(id) ? undefined : id));
+  const sessionId = isBlankDraftId(id) ? undefined : id;
+  ensure(input.sessionId === sessionId);
   const key = 'workbench:' + id + (draft ? ':composer' : ':action');
   ensure(value.key === key);
   const browserProfile = BROWSER_PROFILES.find((item) => item === input.browserProfile);
   ensure(input.browserProfile === undefined || browserProfile);
   const execution = mode(input.mode);
+  const prompt = nonempty(input.prompt, 512_000);
+  const sourceQuotes = parseSourceQuotes(input.sourceQuotes, sessionId);
+  const sourcePlanId = input.sourcePlanId;
+  if (sourcePlanId !== undefined)
+    ensure(!draft && sourceQuotes && execution === 'safe_code' && isSessionId(sourcePlanId));
+  if (sourceQuotes) assertQuoteMode(execution, prompt);
   let research: PendingSubmission['input']['research'];
   if (input.research !== undefined) {
     const source = input.research;
@@ -134,17 +161,20 @@ function pendingSubmission(value: unknown, id: string): PendingSubmission {
   let snapshot: DraftContents | undefined;
   if (draft !== undefined) {
     object(draft);
-    snapshot = contents(draft);
+    snapshot = contents(draft, sessionId);
+    ensure(sameDraftQuotes(snapshot.sourceQuotes, sourceQuotes));
     const files = [...snapshot.attachments, ...snapshot.images.map((image) => image.path)];
     ensure(attachments.length === files.length && files.every((file, index) => file === attachments[index]));
-  } else ensure(attachments.length === 0);
+  } else ensure(attachments.length === 0 && (!sourceQuotes || sourcePlanId));
   return {
     requestId,
     key,
     ...(snapshot && { draft: snapshot }),
     input: {
-      prompt: nonempty(input.prompt, 512_000),
+      prompt,
       attachments,
+      ...(sourceQuotes && { sourceQuotes }),
+      ...(sourcePlanId && { sourcePlanId }),
       mode: execution,
       ...(input.sessionId !== undefined && { sessionId: id }),
       ...(input.skillId !== undefined && { skillId: nonempty(input.skillId, 512) }),
@@ -168,7 +198,10 @@ export function parseDraftArchive(value: unknown): DraftArchive {
     ensure(/^[a-zA-Z0-9_-]{1,128}$/.test(id) && !(id in Object.prototype) && id !== 'prototype');
     if (id.startsWith('draft-')) ensure(isBlankDraftId(id));
     object(raw);
-    const draft: SavedDraft = { prompt: string(raw.prompt, 512_000), ...contents(raw) };
+    const draft: SavedDraft = {
+      prompt: string(raw.prompt, 512_000),
+      ...contents(raw, isBlankDraftId(id) ? undefined : id)
+    };
     if (raw.workspaceDir !== undefined) draft.workspaceDir = nonempty(raw.workspaceDir);
     if (raw.unconfirmed !== undefined) {
       const submission = pendingSubmission(raw.unconfirmed, id);

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { SourcePreviewResult, SourceReference } from '../../../shared/sourceReference';
+import { extractQuoteText, type SourceQuote } from '../../../shared/sourceQuote';
+import { sourceSelection, type CodeSpan } from './sourceSelection';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './sourcePreview.css';
@@ -11,6 +13,20 @@ interface SourcePreviewProps {
   reference: SourceReference;
   onClose: () => void;
   onQuote?: (text: string) => void;
+  onAttach?: (quote: SourceQuote) => void;
+}
+
+function lineRange({ line, endLine }: Pick<CodeSpan, 'line' | 'endLine'>) {
+  return line === endLine ? String(line) : `${line}-${endLine}`;
+}
+
+function quoteWarning(page: Extract<SourcePreviewResult, { ok: true }>, span: CodeSpan) {
+  try {
+    extractQuoteText(page.lines, page.firstLine, span);
+    return '';
+  } catch (error) {
+    return error instanceof Error ? error.message : '请重新选择代码。';
+  }
 }
 
 export function SourcePreview(props: SourcePreviewProps) {
@@ -23,7 +39,7 @@ export function SourcePreview(props: SourcePreviewProps) {
   );
 }
 
-function SourceDialog({ sessionId, messageId, reference, onClose, onQuote }: SourcePreviewProps) {
+function SourceDialog({ sessionId, messageId, reference, onClose, onQuote, onAttach }: SourcePreviewProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const pressedBackdrop = useRef(false);
@@ -32,11 +48,25 @@ function SourceDialog({ sessionId, messageId, reference, onClose, onQuote }: Sou
   const [line, setLine] = useState(reference.line);
   const [input, setInput] = useState(String(reference.line));
   const [notice, setNotice] = useState('');
+  const [selection, setSelection] = useState<CodeSpan | null>();
   const { id: referenceId, path, line: origin, endLine } = reference;
   const end = line === origin ? endLine : line;
-  const range = line === end ? String(line) : `${line}-${end}`;
+  const range = lineRange({ line, endLine: end });
   const page = result?.ok ? result : undefined;
   const lastLine = page ? page.firstLine + page.lines.length - 1 : 0;
+  const highlighted = page && {
+    line,
+    endLine: end,
+    startColumn: 1,
+    endColumn: page.lines[end - page.firstLine].length + 1
+  };
+  const span = selection === undefined ? highlighted : selection;
+  const activeRange = selection ? lineRange(selection) : range;
+  const targetLabel = `${selection ? '已选' : '高亮'}第 ${activeRange} 行`;
+  let warning = selection === null ? '请仅在代码区内选择内容。' : '';
+  if (onAttach && page && span) {
+    warning = quoteWarning(page, span);
+  }
 
   useLayoutEffect(() => {
     const element = dialog.current;
@@ -52,6 +82,9 @@ function SourceDialog({ sessionId, messageId, reference, onClose, onQuote }: Sou
   const load = useCallback(
     async (target: number) => {
       const request = ++revision.current;
+      const current = document.getSelection();
+      if (viewport.current && current?.containsNode(viewport.current, true)) current.removeAllRanges();
+      setSelection(undefined);
       setLine(target);
       setInput(String(target));
       setNotice('');
@@ -99,12 +132,48 @@ function SourceDialog({ sessionId, messageId, reference, onClose, onQuote }: Sou
     if (document.activeElement === document.body) pane.focus({ preventScroll: true });
   }, [page, line, end]);
 
+  useLayoutEffect(() => {
+    const pane = viewport.current;
+    if (!pane || !page) return;
+    const update = () => {
+      setSelection(sourceSelection(pane, page));
+      setNotice('');
+    };
+    update();
+    const doc = pane.ownerDocument;
+    doc.addEventListener('selectionchange', update);
+    return () => doc.removeEventListener('selectionchange', update);
+  }, [page]);
+
+  // A native selection may change before Chromium dispatches selectionchange.
+  // Never expand a disappearing selection into the full highlighted block.
+  function currentSpan() {
+    if (!page || !viewport.current) return;
+    const current = sourceSelection(viewport.current, page);
+    if (current === undefined && selection !== undefined) return;
+    return current === undefined ? highlighted : current;
+  }
+
+  const attach = () => {
+    const selected = currentSpan();
+    if (!onAttach || !page || !selected) return;
+    const issue = quoteWarning(page, selected);
+    if (issue) {
+      setNotice(issue);
+      return;
+    }
+    close();
+    onAttach({ id: crypto.randomUUID(), sessionId, messageId, referenceId, path, ...selected });
+  };
+
   const copy = async () => {
-    if (!page) return;
+    const selected = currentSpan();
+    if (!page || !selected) return;
     const request = revision.current;
     try {
-      await copyText(page.lines.slice(line - page.firstLine, end - page.firstLine + 1).join('\n'));
-      if (request === revision.current) setNotice('已复制高亮代码');
+      await copyText(extractQuoteText(page.lines, page.firstLine, selected, 'copy'));
+      if (request === revision.current)
+        setNotice(`已复制${selection ? '选区' : '高亮代码'} · 第 ${lineRange(selected)} 行`);
     } catch {
       if (request === revision.current) setNotice('复制失败，请选中文字后复制。');
     }
@@ -274,22 +343,51 @@ function SourceDialog({ sessionId, messageId, reference, onClose, onQuote }: Sou
               <WorkbenchIcon name="folder" />
               <span>显示所在文件夹</span>
             </button>
-            <span role="status">{notice || `第 ${range} 行`}</span>
-            <button type="button" className="source-copy" title="复制高亮代码" onClick={copy}>
+            <span role="status" data-warning={Boolean(warning)}>
+              {notice || warning || targetLabel}
+            </span>
+            <button
+              type="button"
+              className="source-copy"
+              disabled={!span}
+              title={selection ? '复制选区' : '复制高亮代码'}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={copy}
+            >
               <WorkbenchIcon name="copy" />
-              复制代码
+              {selection ? '复制选区' : '复制代码'}
             </button>
             {onQuote && (
               <button
                 type="button"
                 className="source-quote"
-                title={`引用 ${path}:${range}`}
+                title={`仅引用位置 ${path}:${activeRange}`}
+                disabled={!span}
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={() => {
+                  const chosen = currentSpan();
+                  if (!chosen) return;
                   close();
-                  onQuote(`${path}:${range}`);
+                  onQuote(`${path}:${lineRange(chosen)}`);
                 }}
               >
-                引用到对话
+                引用位置
+              </button>
+            )}
+            {onAttach && (
+              <button
+                type="button"
+                className="source-attach"
+                title={warning || `把第 ${activeRange} 行的${selection ? '选中' : '高亮'}代码加入草稿`}
+                data-line={span?.line}
+                data-end-line={span?.endLine}
+                data-start-column={span?.startColumn}
+                data-end-column={span?.endColumn}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={attach}
+                disabled={!span || Boolean(warning)}
+              >
+                引用代码
               </button>
             )}
           </footer>

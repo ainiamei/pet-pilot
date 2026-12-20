@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { BROWSER_PROFILES, type BrowserProfile, type ResearchOptions } from '../../shared/types';
 import type { DurableTasks, StoredTask, TaskInput } from './durableTasks';
+import { assertQuoteMode, parseSourceQuotes } from '../../shared/sourceQuote';
+import { isSessionId } from '../../shared/sessionHistory';
 
 export interface PromptIdentity {
   readonly requestId: string;
@@ -24,6 +26,8 @@ const promptFields = new Set([
   'browserProfile',
   'skillId',
   'attachments',
+  'sourceQuotes',
+  'sourcePlanId',
   'research'
 ]);
 const researchFields = new Set(['includeKnowledge', 'tabIds', 'approvedQueries']);
@@ -91,6 +95,17 @@ function parsePrompt(data: unknown, lookup: boolean) {
     throw new Error('消息内容、目标或执行选项无效。');
   const prompt = typeof data.prompt === 'string' ? data.prompt.trim() : '';
   const attachments = strings(data.attachments, strict, 20).slice(0, 20);
+  const sourceQuotes = parseSourceQuotes(data.sourceQuotes, sessionId);
+  const sourcePlanId = data.sourcePlanId;
+  if (
+    sourcePlanId !== undefined &&
+    (!sourceQuotes || !isSessionId(sourcePlanId) || mode !== 'safe_code' || skillId)
+  )
+    throw new Error('计划的代码引用无效。');
+  if (sourceQuotes) {
+    if (!requestId(id) || !prompt) throw new Error('请在原会话填写与引用代码相关的问题。');
+    assertQuoteMode(mode ?? 'auto', prompt);
+  }
   if (!prompt && !attachments.length) throw new Error('请输入任务或添加附件。');
   const input = {
     prompt,
@@ -99,6 +114,8 @@ function parsePrompt(data: unknown, lookup: boolean) {
     skillId,
     browserProfile,
     attachments,
+    ...(sourceQuotes && { sourceQuotes }),
+    ...(sourcePlanId && { sourcePlanId }),
     research: research && {
       includeKnowledge: research.includeKnowledge === true,
       tabIds: strings(research.tabIds, strict, 6),

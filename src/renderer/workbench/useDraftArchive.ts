@@ -3,6 +3,8 @@ import {
   hasDraft,
   isBlankDraftId,
   parseDraftArchive,
+  sameDraftQuote,
+  sameDraftQuotes,
   type DraftArchive,
   type PendingSubmission,
   type SavedDraft
@@ -31,6 +33,7 @@ export function matchesSubmission(current: ComposerDraft, pending?: PendingSubmi
     current.promptRevision === sent.promptRevision &&
     current.mode === sent.mode &&
     current.skillId === sent.skillId &&
+    sameDraftQuotes(current.sourceQuotes, sent.sourceQuotes) &&
     samePaths(current.attachments, sent.attachments) &&
     samePaths(
       current.images.map((item) => item.path),
@@ -49,6 +52,14 @@ export function consumeSubmission(current: ComposerDraft, submission: PendingSub
     if (current.skillId === sent.skillId) next.skillId = undefined;
     next.attachments = current.attachments.filter((file) => !sent.attachments.includes(file));
     next.images = current.images.filter((image) => !sent.images.some((old) => old.path === image.path));
+    if (sent.sourceQuotes && current.sourceQuotes) {
+      const submitted = sent.sourceQuotes;
+      const remaining = current.sourceQuotes.filter(
+        (item) => !submitted.some((old) => sameDraftQuote(item, old))
+      );
+      if (remaining.length) next.sourceQuotes = remaining;
+      else delete next.sourceQuotes;
+    }
   }
   return next;
 }
@@ -57,8 +68,28 @@ function snapshot(drafts: Drafts, selected: string): DraftArchive {
   const entries: Record<string, SavedDraft> = {};
   for (const [id, draft] of Object.entries(drafts)) {
     if (!hasDraft(draft)) continue;
-    const { prompt, promptRevision, attachments, images, mode, skillId, workspaceDir, unconfirmed } = draft;
-    entries[id] = { prompt, promptRevision, attachments, images, mode, skillId, workspaceDir, unconfirmed };
+    const {
+      prompt,
+      promptRevision,
+      attachments,
+      images,
+      sourceQuotes,
+      mode,
+      skillId,
+      workspaceDir,
+      unconfirmed
+    } = draft;
+    entries[id] = {
+      prompt,
+      promptRevision,
+      attachments,
+      images,
+      sourceQuotes,
+      mode,
+      skillId,
+      workspaceDir,
+      unconfirmed
+    };
   }
   return { drafts: entries, activeId: Object.hasOwn(entries, selected) ? selected : '' };
 }

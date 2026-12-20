@@ -7,6 +7,49 @@ const { poll } = require('./packaged-workbench.cjs');
 const literal = JSON.stringify;
 const editor = "document.querySelector('.composer-textarea')";
 const dialog = 'dialog.source-preview[open]';
+const chips = "document.querySelectorAll('.composer-source-quote')";
+
+// A unique marker in each excluded line and column catches whole-line and
+// whole-file expansion, including leaks in messages outside the quote block.
+function excerptFixture(lines, path) {
+  const excluded = Array.from({ length: 4 }, () => randomUUID());
+  const prefix = '// 未选 🌙 ' + excluded[1] + ' ';
+  const start = '选中「' + randomUUID() + '」';
+  const end = '    末尾 ' + randomUUID();
+  lines[68] = excluded[0];
+  lines[69] = prefix + start;
+  lines[70] = '';
+  lines[71] = end + ' ' + excluded[2];
+  lines[72] = excluded[3];
+  const range = { path, line: 70, endLine: 72, startColumn: prefix.length + 1, endColumn: end.length + 1 };
+  const text = start + '\n\n' + end;
+  const matches = (messages, question) => {
+    const payload = literal(messages);
+    if (
+      excluded.some((token) => payload.includes(token)) ||
+      payload.split(start).length !== 2 ||
+      payload.split(end).length !== 2 ||
+      !payload.includes(question)
+    )
+      return false;
+    const message = messages.find(
+      (m) =>
+        m.role === 'user' &&
+        typeof m.content === 'string' &&
+        m.content.includes('已引用的代码片段') &&
+        m.content.includes(start)
+    );
+    const data = message?.content.match(/\[\s*\{[^{}]*\}\s*\]/)?.[0];
+    if (!data) return false;
+    try {
+      const [item] = JSON.parse(data);
+      return item.text === text && Object.entries(range).every(([key, value]) => item[key] === value);
+    } catch {
+      return false;
+    }
+  };
+  return { range, text, matches };
+}
 
 async function verifySourceReferences({ workbench, begin, step, fixture, restart, timeoutMs }) {
   const dir = 'src-' + randomUUID().slice(0, 8);
@@ -17,11 +60,12 @@ async function verifySourceReferences({ workbench, begin, step, fixture, restart
   const makeLines = (count, token) =>
     Array.from({ length: count }, (_, i) => '// 第 ' + (i + 1) + ' 行 ' + token);
   const primary = makeLines(160, randomUUID());
-  const secondary = makeLines(48, randomUUID());
+  const secondary = makeLines(96, randomUUID());
+  const excerpt = excerptFixture(secondary, helper);
   const privateToken = randomUUID();
   await mkdir(path.join(workbench.workspace, dir));
   await writeFile(file, primary.join('\r\n'), { flag: 'wx' });
-  await writeFile(path.join(workbench.workspace, helper), secondary.join('\n'), { flag: 'wx' });
+  await writeFile(path.join(workbench.workspace, helper), secondary.join('\r\n'), { flag: 'wx' });
   await writeFile(path.join(workbench.workspace, unread), makeLines(4, privateToken).join('\n'), {
     flag: 'wx'
   });
@@ -45,7 +89,8 @@ async function verifySourceReferences({ workbench, begin, step, fixture, restart
         readVerified =
           results.some((m) => m.content.includes(primary[120])) &&
           results.some((m) => m.content.includes(secondary[31])) &&
-          !JSON.stringify(messages).includes(privateToken);
+          !JSON.stringify(messages).includes(privateToken) &&
+          !JSON.stringify(messages).includes(excerpt.text.split('\n')[0]);
       }
     }
   ]);
@@ -73,6 +118,15 @@ async function verifySourceReferences({ workbench, begin, step, fixture, restart
       code
     );
   const open = (index) => click(root + ' button.source-link', 'source_link_missing', index);
+  const goTo = async (number) => {
+    await workbench.evaluate(`(() => {
+      const field = document.querySelector('${dialog} .source-goto-input');
+      field.focus();
+      field.select();
+    })()`);
+    await workbench.input('insertText', { text: String(number) });
+    await click(dialog + ' .source-goto', 'source_goto_missing');
+  };
   const close = async () => {
     await click(dialog + ' .source-close', 'source_close_missing');
     await wait(`!document.querySelector('${dialog}')`, 'source_dialog_not_closed');
@@ -133,13 +187,7 @@ async function verifySourceReferences({ workbench, begin, step, fixture, restart
   await close();
   await open(0);
   evidence.markdownLocated = await located(entry, primary, 121, 'source_markdown_wrong_line');
-  await workbench.evaluate(`(() => {
-    const field = document.querySelector('${dialog} .source-goto-input');
-    field.focus();
-    field.select();
-  })()`);
-  await workbench.input('insertText', { text: '115' });
-  await click(dialog + ' .source-goto', 'source_goto_missing');
+  await goTo(115);
   await located(entry, primary, 115, 'source_goto_wrong_line');
   await click(dialog + ' .source-quote', 'source_quote_missing');
   evidence.draftPreserved = await wait(
@@ -159,11 +207,83 @@ async function verifySourceReferences({ workbench, begin, step, fixture, restart
     })`
     );
   evidence.quoteNotSent = await unchanged();
+  // Use the real composer to replace the earlier location-only draft. Neither
+  // the question nor the initial reads contain the selected text.
+  await workbench.evaluate(`(() => {
+    const mode=document.querySelector('select[aria-label="回复模式"]');
+    mode.value='chat';
+    mode.dispatchEvent(new Event('change',{bubbles:true}));
+    ${editor}.focus();
+    ${editor}.select();
+  })()`);
+  await workbench.input('insertText', { text: draft });
+  const questionReady = `${editor}?.value===${literal(draft)} &&
+    document.querySelector('select[aria-label="回复模式"]')?.value==='chat'`;
+  await wait(questionReady, 'source_followup_unavailable');
+  await open(1);
+  await located(helper, secondary, 32, 'source_followup_wrong_file');
+  await goTo(70);
+  await located(helper, secondary, 70, 'source_followup_wrong_line');
+  const { line, endLine, startColumn, endColumn } = excerpt.range;
+  await workbench.evaluate(`(() => {
+    const pane=document.querySelector('${dialog} .source-lines');
+    const node = n=>pane.querySelector('.source-line[data-line="'+n+'"] code').firstChild;
+    pane.focus();
+    const range=document.createRange();
+    range.setStart(node(${line}),${startColumn - 1});
+    range.setEnd(node(${endLine}),${endColumn - 1});
+    const selection=window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  })()`);
+  await click(
+    `${dialog} .source-attach[data-line="${line}"][data-end-line="${endLine}"]` +
+      `[data-start-column="${startColumn}"][data-end-column="${endColumn}"]`,
+    'source_selection_not_recognized'
+  );
+
+  const oneQuote = `(${questionReady} && !document.querySelector('${dialog}') &&
+    ${chips}.length===1 && ${chips}[0].textContent.includes('helper.ts:70-72'))`;
+  const bound = {
+    ...excerpt.range,
+    sessionId: reply.sessionId,
+    messageId: reply.replyId,
+    referenceId: references.find((r) => r.path === helper).id
+  };
+  const savedQuote = `window.pilotAPI.loadWorkbenchDrafts().then(({ok,persistent,archive})=>{
+    const draft=archive?.drafts?.[${literal(reply.sessionId)}];
+    const quote=draft?.sourceQuotes?.[0];
+    return ok && persistent && archive.activeId===${literal(reply.sessionId)} &&
+      draft?.prompt===${literal(draft)} && draft?.sourceQuotes?.length===1 && !draft.unconfirmed &&
+      Object.entries(${literal(bound)}).every(([key,value])=>quote[key]===value) &&
+      !JSON.stringify(draft).includes(${literal(excerpt.text.split('\n')[0])}) && quote.id;
+  })`;
+  evidence.quoteSelection = await wait(oneQuote, 'source_range_draft_missing');
+  await click('.composer-source-quote .quote-label', 'source_check_selection_missing');
+  evidence.quotePreview = await wait(
+    `document.querySelector('.composer-source-quote .quote-preview code')?.textContent===${literal(excerpt.text)}`,
+    'source_check_selection_wrong'
+  );
+  await click('.composer-source-quote .quote-label', 'source_check_selection_close');
+  const quoteId = await wait(savedQuote, 'source_range_metadata_missing');
   workbench = await restart();
   await workbench.call('openWorkbench', 'tasks', reply.sessionId);
+  evidence.quoteRestored =
+    (await wait(oneQuote, 'source_range_draft_lost')) &&
+    (await wait(savedQuote, 'source_range_metadata_lost')) === quoteId;
   await open(0);
   evidence.restartRestored = await located(entry, primary, 121, 'source_restart_wrong_line');
   await close();
+
+  // Include a second, initially valid selection. Replacing just this file must
+  // block the entire request and leave the first selection untouched.
+  await open(0);
+  await located(entry, primary, 121, 'source_second_quote_wrong_line');
+  await click(dialog + ' .source-attach', 'source_highlight_attach_missing');
+  const twoQuotes = `(${questionReady} && !document.querySelector('${dialog}') && ${chips}.length===2 &&
+    [...${chips}].some(el=>el.textContent.includes('入口 定义.ts:121')) &&
+    [...${chips}].some(el=>el.textContent.includes('helper.ts:70-72')))`;
+  await wait(twoQuotes, 'source_second_quote_missing');
 
   // The original inode remains occupied. The replacement has matching size
   // and line count, so matching by path and size alone would leak its text.
@@ -175,7 +295,7 @@ async function verifySourceReferences({ workbench, begin, step, fixture, restart
     `(() => {
       const modal = document.querySelector('${dialog}');
       return !!modal?.querySelector('.source-error')?.textContent.trim() &&
-        !modal.querySelector('code, .source-line, .source-quote:enabled') &&
+        !modal.querySelector('code, .source-line, .source-quote:enabled, .source-attach:enabled') &&
         !document.body.textContent.includes(${literal(replacement)});
     })()`,
     'source_replacement_not_rejected'
@@ -198,6 +318,88 @@ async function verifySourceReferences({ workbench, begin, step, fixture, restart
     after.apiRequests === before.apiRequests + 3 &&
     after.apiFailures === before.apiFailures &&
     after.liveRequests === before.liveRequests;
+
+  const submit = () => click('.composer-bar button[aria-keyshortcuts="Enter"]', 'source_send_missing');
+  await submit();
+  await wait(
+    `(() => {
+    const error=document.querySelector('.composer-feedback[role="alert"]')?.textContent;
+    return !!error && /引用|代码|文件/.test(error) && ${twoQuotes} && !document.querySelector('.check-submission');
+  })()`,
+    'source_stale_quote_accepted'
+  );
+  evidence.staleQuoteBlocked =
+    (await unchanged()) &&
+    fixture.counts().apiRequests === after.apiRequests &&
+    (await workbench.evaluate(`window.pilotAPI.backgroundTasks().then(tasks=>
+      tasks.filter(job=>job.sessionId===${literal(reply.sessionId)}).length===1)`)) &&
+    !(await workbench.evaluate(`document.body.textContent.includes(${literal(replacement)})`));
+  if (!evidence.staleQuoteBlocked) throw new Error('source_stale_quote_submitted');
+  await wait(
+    `(() => {
+    const stale=[...${chips}].find(el=>el.textContent.includes('入口 定义.ts:121'));
+    const remove=stale?.querySelector('.source-remove');
+    if(!remove?.checkVisibility()||remove.disabled)return false;
+    remove.click();
+    return true;
+  })()`,
+    'source_remove_missing'
+  );
+  await wait(oneQuote, 'source_remove_lost_question');
+  if ((await wait(savedQuote, 'source_remove_lost_quote')) !== quoteId)
+    throw new Error('source_other_quote_replaced');
+  const answer = '已收到所选代码。';
+  let exact = false;
+  fixture.script([
+    {
+      text: answer,
+      inspectMessages(messages) {
+        exact =
+          excerpt.matches(messages, draft) &&
+          !literal(messages).includes(replacement) &&
+          !literal(messages).includes(privateToken);
+      }
+    }
+  ]);
+  await submit();
+  const followup = await workbench.awaitTurn(reply.sessionId, { after: reply.replyId, timeoutMs: 30000 });
+  evidence.quotePayload = exact;
+  const transcript = await wait(
+    `(async()=>{
+    const api=window.pilotAPI;
+    const [{sessions},tasks,{ok,archive}]=await Promise.all([api.getInitState(),api.backgroundTasks(),api.loadWorkbenchDrafts()]);
+    const messages=sessions.find(s=>s.id===${literal(reply.sessionId)})?.messages;
+    const jobs=tasks.filter(job=>job.sessionId===${literal(reply.sessionId)});
+    const user=messages?.[2];
+    const quote=user?.sourceQuotes?.[0];
+    return messages?.length===4 && messages[3].id===${literal(followup.replyId)} &&
+      ok && !archive?.drafts?.[${literal(reply.sessionId)}] &&
+      jobs.length===2 && jobs.some(job=>job.id===user.executionId && job.status==='completed') &&
+      user.executionId===messages[3].executionId &&
+      user.role==='user' && user.content===${literal(draft)} && user.sourceQuotes?.length===1 &&
+      quote.id===${literal(quoteId)} && Object.entries(${literal(bound)}).every(([key,value])=>quote[key]===value) &&
+      !JSON.stringify(user).includes(${literal(excerpt.text.split('\n')[0])});
+  })()`,
+    'source_followup_transcript_changed'
+  );
+  const cleared = await wait(`${editor}?.value==='' && ${chips}.length===0`, 'source_quote_not_consumed');
+  await click('.sent-source-quote .quote-label', 'source_sent_quote_missing');
+  evidence.quoteHistory = await wait(
+    `document.querySelector('.sent-source-quote .quote-preview code')?.textContent===${literal(excerpt.text)}`,
+    'source_sent_quote_wrong'
+  );
+  await click('.sent-source-quote .quote-label', 'source_sent_quote_close');
+  const final = fixture.counts();
+  evidence.quoteSentOnce =
+    transcript &&
+    cleared &&
+    !followup.bundled &&
+    !followup.calls.length &&
+    followup.status === 'answered' &&
+    followup.content === answer &&
+    final.apiRequests === after.apiRequests + 1 &&
+    final.apiFailures === after.apiFailures &&
+    final.liveRequests === after.liveRequests;
   return { status: 'source_references_verified', evidence };
 }
 

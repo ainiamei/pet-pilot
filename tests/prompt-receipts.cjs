@@ -28,9 +28,13 @@ buildSync({
       "import { DurableTasks, isolatedTask } from './src/main/agent/durableTasks';",
       "import { chatMode } from './src/main/agent/queuedTurns';",
       "import { dispatchPrompt } from './src/main/agent/promptReceipt';",
+      "import { sourceQuoteContext } from './src/main/agent/sourceReferences';",
+      "import { sameDraftQuotes } from './src/shared/workbenchDrafts';",
+      "export { TurnSources } from './src/main/agent/sourceReferences';",
       'export { DurableTasks };',
       'export function register({store,durableTasks,browserEngine,broadcastToAll,normalizeResearchQueries,requireActivation,ipcMain,workbenchWindow,spotlightWindow,petWindow}) {',
       section('function stageTaskFile(', 'function registerIPC('),
+      'const canAccessDrafts=(e)=>e.sender===workbenchWindow.webContents && e.senderFrame===e.sender.mainFrame;',
       section('const promptHandlers = {', "ipcMain.handle('pilot:plan-research'"),
       '}'
     ].join('\n'),
@@ -579,4 +583,102 @@ test('duplicate or malformed persisted identities fail closed before workers can
     assert.throws(() => f.restart(), /任务队列/);
   }
   assert.equal(f.runs.length, 0);
+});
+
+function selectionFixture(t) {
+  const f = fixture(t);
+  const { TurnSources } = require(bundle);
+  const turn = new TurnSources(f.dir);
+  const file = path.join(f.dir, 'index.ts');
+  const token = randomUUID();
+  fs.writeFileSync(file, '// ignore\n' + token + '\n// not selected');
+  turn.read(file);
+  const content = '`index.ts:2`';
+  const session = f.store.createSession('选区');
+  const sourceReferences = turn.references(content, f.dir);
+  const message = { id: randomUUID(), role: 'assistant', content, sourceReferences };
+  session.messages.push(message);
+  const quote = {
+    id: randomUUID(),
+    sessionId: session.id,
+    messageId: message.id,
+    referenceId: sourceReferences[0].id,
+    path: 'index.ts',
+    line: 2,
+    endLine: 2,
+    startColumn: 1,
+    endColumn: token.length + 1
+  };
+  const input = request({
+    sessionId: session.id,
+    mode: 'auto',
+    prompt: '请解释这段代码',
+    sourceQuotes: [quote]
+  });
+  return { f, session, file, token, quote, input };
+}
+
+test('only the original workbench can submit bound excerpts and receipts survive moves without resending', async (t) => {
+  const { f, session, file, token, quote, input } = selectionFixture(t);
+  for (const win of f.windows.slice(1)) assert.equal(f.send(input, win).ok, false);
+  assert.equal(f.send(input, f.windows[0], {}).ok, false);
+  for (const bad of [
+    { path: 'other.ts' },
+    { endColumn: 9000 },
+    { messageId: randomUUID() },
+    { text: 'injected' },
+    { sessionId: randomUUID() }
+  ]) {
+    assert.equal(f.send({ ...input, sourceQuotes: [{ ...quote, ...bad }] }).ok, false);
+  }
+  assert.equal(f.send({ ...input, mode: 'deep_research' }).ok, false);
+  assert.equal(f.send({ ...input, sourceQuotes: [quote, { ...quote, id: randomUUID() }] }).ok, false);
+  assert.equal(f.sessions.size, 1);
+  assert.equal(f.runs.length, 0);
+  const result = f.send(input);
+  assert.equal(result.ok, true, result.error);
+  const [turn] = f.queue.getQueuedTurns(session.id).turns;
+  assert.deepEqual(turn.attachmentNames, ['index.ts:2']);
+  assert.equal(turn.mode, 'chat');
+  assert.equal(f.queue.changeQueuedTurn({ ...turn, action: 'pause' }).ok, true);
+  const [held] = f.queue.getQueuedTurns(session.id).turns;
+  for (const prompt of ['/image demo', '/search help', '/文件归类', '/team:review']) {
+    assert.equal(f.queue.changeQueuedTurn({ ...held, action: 'edit', prompt, release: true }).ok, false);
+  }
+  await f.pump();
+  assert.ok(!fs.readFileSync(f.file, 'utf8').includes(token));
+  fs.renameSync(file, file + '.old');
+  f.restart();
+  assert.equal(f.lookup(input).executionId, result.executionId);
+  assert.equal(f.send(input).executionId, result.executionId);
+  assert.equal(f.send({ ...input, sourceQuotes: [{ ...quote, startColumn: 2 }] }).ok, false);
+  assert.equal(f.send({ ...input, requestId: randomUUID() }).ok, false);
+  assert.equal(f.disk().length, 1);
+  assert.equal(f.runs.length, 0);
+});
+
+test('plan approval binds exact source metadata, revalidates before enqueue and preserves the unrelated draft', (t) => {
+  const { f, session, file, token, quote, input } = selectionFixture(t);
+  const prompt = '执行已确认的计划';
+  const plan = { role: 'assistant', id: randomUUID(), quickActions: [{ kind: 'approve_plan', prompt }] };
+  session.messages.push({ id: randomUUID(), role: 'user', sourceQuotes: [quote] }, plan);
+  const approval = { ...input, mode: 'safe_code', sourcePlanId: plan.id, prompt };
+  for (const change of [
+    { prompt: '替换计划' },
+    { sourcePlanId: randomUUID() },
+    { sourceQuotes: [] },
+    { sourceQuotes: [{ ...quote, startColumn: 2 }] }
+  ]) {
+    assert.equal(f.send({ ...approval, ...change }).ok, false);
+  }
+  fs.renameSync(file, file + '.old');
+  fs.writeFileSync(file, token);
+  assert.equal(f.send(approval).ok, false);
+  assert.equal(f.runs.length, 0);
+  fs.unlinkSync(file);
+  fs.renameSync(file + '.old', file);
+  const result = f.send(approval);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(f.disk()[0].sourceQuotes, [quote]);
+  assert.equal(f.queue.getQueuedTurns(session.id).turns[0].editable, false);
 });

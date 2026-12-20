@@ -91,6 +91,13 @@ test('packaged release requires evidence of an exact archive jump and one submis
     'inlineLocated',
     'draftPreserved',
     'quoteNotSent',
+    'quoteSelection',
+    'quotePreview',
+    'quoteHistory',
+    'quoteRestored',
+    'staleQuoteBlocked',
+    'quotePayload',
+    'quoteSentOnce',
     'restartRestored',
     'replacementBlocked',
     'fixtureOnly'

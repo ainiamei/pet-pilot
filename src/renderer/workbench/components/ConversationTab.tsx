@@ -6,6 +6,7 @@ import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorker
 import { ComposerCommands } from './ComposerCommands';
 import { ResearchOptionsPanel } from './ResearchOptionsPanel';
 import { SourceNavigation } from './SourceNavigation';
+import { SourceQuotes } from './SourceQuotes';
 import { ControlledBrowserBar } from '../ControlledBrowserBar';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import { clipboardImageFiles, storePastedImage } from '../../shared/pastedImages';
@@ -614,6 +615,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             {() => msg.role === 'user' ? <>
               <ChatPrompt {...msg} content={visiblePrompt(msg)} notify={flashBanner}
                 onEdit={desktopAvailable && editableMessage(msg) ? () => void model.branchConversation(msg, 'edit') : undefined} />
+              {!msg.inherited && msg.sourceQuotes?.length ? <SourceQuotes quotes={msg.sourceQuotes} sessionId={currentSession.id} /> : null}
               <BranchLinks model={model} messageId={msg.id} />
             </> : (
               <div className="msg-assistant">
@@ -742,7 +744,8 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                             flashBanner(res?.summary?.split('\n')[0] || (res?.ok ? '↩️ 已撤销本次变更' : '撤销失败'));
                           } else if (action.kind === 'approve_plan' && action.prompt) {
                             // Approval applies to this execution, not the user's next draft.
-                            void handleSend(action.prompt, undefined, 'safe_code');
+                            const planSource = currentSession.messages[index - 1];
+                            void handleSend(action.prompt, undefined, 'safe_code', false, planSource?.sourceQuotes?.length ? msg.id : undefined);
                           } else if (action.prompt) {
                             void handleSend(action.prompt);
                           }
@@ -827,7 +830,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1])}>
                       恢复指令到输入框
                     </button>
-                    {desktopAvailable && settings && !checkpoint && !turnRunning && settings.ai.modelMode !== 'bundled' && (
+                    {desktopAvailable && settings && !checkpoint && !turnRunning && !currentSession.messages[index - 1].sourceQuotes?.length && settings.ai.modelMode !== 'bundled' && (
                       <button type="button" className="link-btn" onClick={async () => {
                         const updated = await window.pilotAPI.updateSettings({ ai: { ...settings.ai, modelMode: 'bundled' } });
                         setSettings(updated);
@@ -918,6 +921,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           <button type="button" className="link-btn" onClick={() => updateDraft({ skillId: undefined })}>移除技能</button>
         </div>}
         <div className="composer-box">
+          {model.sourceQuotes?.length ? <SourceQuotes quotes={model.sourceQuotes} sessionId={currentSessionId}
+            remove={id=>{
+              updateDraft(current=>({sourceQuotes:current.sourceQuotes?.filter(item=>item.id!==id),error:''}));
+              composerInput.current?.focus();
+            }} /> : null}
           {(attachments.length > 0 || pastedImages.length > 0) && (
             <div className="attach-pills composer-attachments">
               {pastedImages.map((image) => (
