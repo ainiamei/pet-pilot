@@ -1,3 +1,4 @@
+import { mentionsIn } from '../../shared/contextMention';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
 AgentSession,
@@ -281,6 +282,9 @@ export function useWorkbenchState() {
       const patch = typeof change === 'function' ? change(current) : change;
       const next = { ...current, ...patch };
       if (!hasDraft(current) && isBlankDraftId(target)) next.workspaceDir = settings?.workspaceDir;
+      if (patch.prompt !== undefined && mentionsIn(patch.prompt) && !mentionsIn(current.prompt) && target === draftId && !isBlankDraftId(target)) {
+        next.workspaceDir = currentSession?.currentCwd || currentSession?.workspaceDir;
+      }
       // Replacing text with the same words while IPC is in flight still creates a new draft.
       if (patch.prompt !== undefined) next.promptRevision = (current.promptRevision ?? 0) + 1;
       return { ...all, [target]: next };
@@ -826,8 +830,9 @@ export function useWorkbenchState() {
   };
 
   const retryingPrompt = matchesSubmission(draft, draft.unconfirmed);
-  const needsWorkspace = Boolean(!currentSessionId && draft.workspaceDir && settings?.workspaceDir &&
-    draft.workspaceDir !== settings.workspaceDir);
+  const workspacePath = currentSession?.currentCwd || currentSession?.workspaceDir || settings?.workspaceDir || '~';
+  const needsWorkspace = Boolean((!currentSessionId || mentionsIn(promptInput)) && draft.workspaceDir &&
+    workspacePath !== '~' && draft.workspaceDir !== workspacePath);
 
   const submitPrompt = async (submission: PendingSubmission, revision: number, checkOnly: boolean) => {
     const { input, key, draft: sent, requestId } = submission;
@@ -935,7 +940,10 @@ export function useWorkbenchState() {
       const planIndex = sourcePlanId ? currentSession?.messages.findIndex(item => item.id === sourcePlanId) : undefined;
       const planSource = planIndex && planIndex > 0 ? currentSession?.messages[planIndex - 1] : undefined;
       const quotes = parseSourceQuotes(action ? planSource?.sourceQuotes : sourceQuotes, currentSessionId);
-      if (sourcePlanId && !quotes) throw new Error('计划引用已失效，请重新规划。');
+      if (sourcePlanId && !quotes && !planSource?.mentionPin) throw new Error('计划引用已失效，请重新规划。');
+      if (mentionsIn(text) && (activeMode === 'deep_research' || activeMode === 'background' || /^\/(?:image|search|research)(?:\s|$)/i.test(text))) {
+        throw new Error('工作区引用只用于当前会话，请切换为对话、自动或编程模式。');
+      }
       if (quotes) {
         if (!action && !promptInput.trim()) throw new Error('请填写与引用代码相关的问题。');
         assertQuoteMode(activeMode, text);
@@ -995,6 +1003,7 @@ export function useWorkbenchState() {
       const key = 'workbench:' + draftId + (action ? ':action' : ':composer');
       const input = { sessionId: currentSessionId || undefined, prompt: text, attachments: files, mode: activeMode,
         skillId: sourcePlanId ? undefined : selectedSkill?.id, browserProfile: browserState?.profile, research,
+        ...(mentionsIn(text) && {mentionCwd:workspacePath}),
         ...(quotes && { sourceQuotes: quotes }), ...(sourcePlanId && {sourcePlanId}) };
       const pending = draft.unconfirmed;
       if (action && pending && pending.key === key && pending.input.prompt === input.prompt &&
@@ -1143,7 +1152,7 @@ export function useWorkbenchState() {
   // Steering is text-only. Never strip files or reinterpret a slash command as a note.
   const steeringTarget = desktopAvailable && currentSessionId && latestRunning && !retryingPrompt &&
     latestTurn.acceptsSteering === true && !attachments.length && !pastedImages.length && !sourceQuotes.length && !selectedSkill &&
-    !researchPlan && !promptInput.trimStart().startsWith('/') ? latestTurn.id : undefined;
+    !researchPlan && !mentionsIn(promptInput) && !promptInput.trimStart().startsWith('/') ? latestTurn.id : undefined;
   const steerCurrentTurn = async () => {
     const instruction = promptInput.trim();
     if (!steeringTarget || !instruction || compacting || pastingImages || replayingSkill ||
@@ -1206,7 +1215,6 @@ export function useWorkbenchState() {
     tier4_vision: '👁️ 第4层：SoM 精密标尺与悬停视觉'
   };
 
-  const workspacePath = currentSession?.currentCwd || settings?.workspaceDir || '~';
   const workspaceName = workspacePath.split(/[\\/]/).filter(Boolean).at(-1) || workspacePath;
   const toolbarNavigation = (
     <div className="toolbar-navigation" role="group" aria-label="工作台操作">
@@ -1240,7 +1248,7 @@ export function useWorkbenchState() {
     savedSessionDrafts: new Set(Object.keys(drafts).filter(id => !isBlankDraftId(id) && hasDraft(drafts[id]))),
     clearCurrentDraft: () => { removeDraft(draftId); setResearchPlan(undefined); composerInput.current?.focus(); },
     missingSkill: Boolean(draft.skillId && !selectedSkill),
-    needsWorkspace, acceptWorkspace: () => updateDraft({ workspaceDir: settings?.workspaceDir, error: '' }),
+    needsWorkspace, acceptWorkspace: () => updateDraft({ workspaceDir: workspacePath, error: '' }),
     unconfirmedPrompt: pendingEntry && !pendingEntry.executionId ? undefined : draft.unconfirmed?.input.prompt, checkSubmission: () => handleSend(undefined, undefined, undefined, true),
     queuedTurnCount: queuedTurns.length, queuedTurns, queueEdit: draft.queueEdit,
     scheduledTurn, selectedSkill, sessions, setActiveArtifact, setActiveNav, setCheckingModel, setClipboardHistory,

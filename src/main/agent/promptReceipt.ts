@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { BROWSER_PROFILES, type BrowserProfile, type ResearchOptions } from '../../shared/types';
 import type { DurableTasks, StoredTask, TaskInput } from './durableTasks';
+import { mentionsIn } from '../../shared/contextMention';
 import { assertQuoteMode, parseSourceQuotes } from '../../shared/sourceQuote';
 import { isSessionId } from '../../shared/sessionHistory';
 
@@ -28,6 +29,7 @@ const promptFields = new Set([
   'attachments',
   'sourceQuotes',
   'sourcePlanId',
+  'mentionCwd',
   'research'
 ]);
 const researchFields = new Set(['includeKnowledge', 'tabIds', 'approvedQueries']);
@@ -97,9 +99,15 @@ function parsePrompt(data: unknown, lookup: boolean) {
   const attachments = strings(data.attachments, strict, 20).slice(0, 20);
   const sourceQuotes = parseSourceQuotes(data.sourceQuotes, sessionId);
   const sourcePlanId = data.sourcePlanId;
+  const mentionCwd = data.mentionCwd;
+  if (
+    mentionCwd !== undefined &&
+    (typeof mentionCwd !== 'string' || !mentionCwd.trim() || mentionCwd.length > 8192 || !mentionsIn(prompt))
+  )
+    throw new Error('引用的工作目录无效。');
   if (
     sourcePlanId !== undefined &&
-    (!sourceQuotes || !isSessionId(sourcePlanId) || mode !== 'safe_code' || skillId)
+    ((!sourceQuotes && !mentionsIn(prompt)) || !isSessionId(sourcePlanId) || mode !== 'safe_code' || skillId)
   )
     throw new Error('计划的代码引用无效。');
   if (sourceQuotes) {
@@ -116,6 +124,7 @@ function parsePrompt(data: unknown, lookup: boolean) {
     attachments,
     ...(sourceQuotes && { sourceQuotes }),
     ...(sourcePlanId && { sourcePlanId }),
+    ...(mentionCwd && { mentionCwd }),
     research: research && {
       includeKnowledge: research.includeKnowledge === true,
       tabIds: strings(research.tabIds, strict, 6),

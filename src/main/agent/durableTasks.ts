@@ -12,6 +12,7 @@ import type {
 } from '../../shared/types';
 import type { QueueResult } from '../../shared/turnQueue';
 import { parseSourceQuotes, assertQuoteMode, type SourceQuote } from '../../shared/sourceQuote';
+import { validMentionPin, type MentionPin } from '../../shared/contextMention';
 import { validPromptIdentity, type PromptIdentity } from './promptReceipt';
 import {
   holdsCheckpoint,
@@ -41,6 +42,8 @@ export interface TaskInput {
   sourceContext?: string;
   sourceQuotes?: SourceQuote[];
   sourcePlanId?: string;
+  mentionPin?: MentionPin;
+  mentionCwd?: string;
   mode: ExecutionMode;
   requestedMode?: ExecutionMode;
   key?: string;
@@ -76,6 +79,15 @@ export function isolatedTask(mode: ExecutionMode) {
 }
 
 function validPromptOwner(input: Partial<TaskInput>) {
+  if (
+    input.mentionPin !== undefined &&
+    (!validMentionPin(input.mentionPin) ||
+      input.source !== 'chat' ||
+      input.owner ||
+      input.sourceContext ||
+      input.imChoice)
+  )
+    return false;
   if (input.sourceQuotes !== undefined) {
     if (!input.promptIdentity || !input.mode || !input.prompt?.trim()) return false;
     try {

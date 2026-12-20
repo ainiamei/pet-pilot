@@ -22,5 +22,5 @@ export function requireCompleteExcerpt(
     )
       return;
   }
-  throw new Error('当前模型的上下文无法容纳完整代码引用，请缩短选区或先压缩对话。');
+  throw new Error('当前模型的上下文无法容纳完整代码引用或文件资料，请减少引用、缩短选区或先压缩对话。');
 }

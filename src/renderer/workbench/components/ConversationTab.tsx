@@ -3,6 +3,7 @@ import { BranchLinks, BranchOrigin } from './ConversationBranches';
 import { editableMessage, visiblePrompt } from '../../../shared/conversationBranch';
 import { ConversationOptions } from './ConversationOptions';
 import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorkerStatus, ToolCallEntry } from '../../../shared/types';
+import { useComposerMentions } from './ComposerMentions';
 import { ComposerCommands } from './ComposerCommands';
 import { ResearchOptionsPanel } from './ResearchOptionsPanel';
 import { SourceNavigation } from './SourceNavigation';
@@ -366,43 +367,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const [reviewPatchText, setReviewPatchText] = useState<string | null>(null);
   const [reviewOrigin, setReviewOrigin] = useState<{sessionId: string; messageId: string; cwd: string}>();
   const [reviewApprovalId, setReviewApprovalId] = useState<string | null>(null);
-  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
-  const [mentionSkills, setMentionSkills] = useState<Array<{ name: string; description: string }>>([]);
-  const mentionMatch = /(?:^|\s)@([^\s]*)$/.exec(promptInput);
-  const mentionQuery = mentionMatch ? mentionMatch[1].toLowerCase() : null;
-
-  useEffect(() => {
-    if (!desktopAvailable || mentionQuery === null) {
-      setMentionFiles([]);
-      return;
-    }
-    let cancelled = false;
-    window.pilotAPI
-      .listMentionFiles({ query: mentionQuery, cwd: currentSession?.currentCwd || currentSession?.workspaceDir })
-      .then((files: string[]) => {
-        if (!cancelled) setMentionFiles(Array.isArray(files) ? files.slice(0, 8) : []);
-      })
-      .catch(() => {});
-    if (mentionSkills.length === 0) {
-      window.pilotAPI
-        .discoverAgentSkills()
-        .then((sks: any[]) => {
-          if (!cancelled && Array.isArray(sks)) {
-            setMentionSkills(sks.map((s) => ({ name: String(s.name || ''), description: String(s.description || '') })).filter((s) => s.name));
-          }
-        })
-        .catch(() => {});
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [desktopAvailable, mentionQuery, currentSession?.currentCwd, currentSession?.workspaceDir]);
-
-  const insertMentionToken = (token: string) => {
-    const nextPrompt = promptInput.replace(/(^|\s)@[^\s]*$/, `$1${token} `);
-    updateDraft({ prompt: nextPrompt });
-    composerInput.current?.focus();
-  };
+  const mentions = useComposerMentions({
+    editor: composerInput, text: promptInput, sessionId: currentSessionId, directory: model.workspacePath,
+    enabled: desktopAvailable && !commandOptions.length && !model.needsWorkspace,
+    replace: prompt => updateDraft({ prompt, error: '' })
+  });
   const currentPresence = presence.sessionId === currentSessionId ? presence : undefined;
   const approval = currentPresence?.phase === 'approval_needed' ? currentPresence.pendingApproval : undefined;
   const activeWorkers = currentPresence?.swarmWorkers ?? [];
@@ -745,7 +714,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                           } else if (action.kind === 'approve_plan' && action.prompt) {
                             // Approval applies to this execution, not the user's next draft.
                             const planSource = currentSession.messages[index - 1];
-                            void handleSend(action.prompt, undefined, 'safe_code', false, planSource?.sourceQuotes?.length ? msg.id : undefined);
+                            void handleSend(action.prompt, undefined, 'safe_code', false, planSource?.sourceQuotes?.length || planSource?.mentionPin ? msg.id : undefined);
                           } else if (action.prompt) {
                             void handleSend(action.prompt);
                           }
@@ -830,7 +799,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1])}>
                       恢复指令到输入框
                     </button>
-                    {desktopAvailable && settings && !checkpoint && !turnRunning && !currentSession.messages[index - 1].sourceQuotes?.length && settings.ai.modelMode !== 'bundled' && (
+                    {desktopAvailable && settings && !checkpoint && !turnRunning && !currentSession.messages[index - 1].sourceQuotes?.length && !currentSession.messages[index - 1].mentionPin && settings.ai.modelMode !== 'bundled' && (
                       <button type="button" className="link-btn" onClick={async () => {
                         const updated = await window.pilotAPI.updateSettings({ ai: { ...settings.ai, modelMode: 'bundled' } });
                         setSettings(updated);
@@ -958,51 +927,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             </div>
           )}
           <ComposerCommands choices={commandOptions} selected={Math.min(commandIndex, commandOptions.length - 1)} choose={chooseCommand} />
-          {mentionQuery !== null && commandOptions.length === 0 && (
-            <div className="composer-commands" role="listbox" aria-label="上下文引用补全">
-              {('diff'.includes(mentionQuery) || mentionQuery === '') && (
-                <div
-                  role="option"
-                  className="composer-command"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => insertMentionToken('@diff')}
-                >
-                  <WorkbenchIcon name="tasks" />
-                  <span><b>@diff</b><small>注入当前工作区未提交 Git Diff 上下文</small></span>
-                  <code>@diff</code>
-                </div>
-              )}
-              {mentionSkills
-                .filter((s) => !mentionQuery || `skill:${s.name}`.toLowerCase().includes(mentionQuery) || s.name.toLowerCase().includes(mentionQuery))
-                .slice(0, 4)
-                .map((s) => (
-                  <div
-                    key={`sk:${s.name}`}
-                    role="option"
-                    className="composer-command"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => insertMentionToken(`@skill:${s.name}`)}
-                  >
-                    <WorkbenchIcon name="app_skills" />
-                    <span><b>@skill:{s.name}</b><small>{s.description || 'SKILL.md 技能规范'}</small></span>
-                    <code>SKILL</code>
-                  </div>
-                ))}
-              {mentionFiles.map((rel) => (
-                <div
-                  key={rel}
-                  role="option"
-                  className="composer-command"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => insertMentionToken(`@file:${rel}`)}
-                >
-                  <WorkbenchIcon name="folder" />
-                  <span><b>{rel}</b><small>精准注入文件内容到本轮对话</small></span>
-                  <code>@file</code>
-                </div>
-              ))}
-            </div>
-          )}
+          {mentions.menu}
           {(currentSession?.goal || selectedSkill) && (
             <div className="composer-intent">
               {currentSession?.goal && <span title={currentSession.goal}>
@@ -1024,8 +949,8 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             placeholder={steerCurrentTurn ? '补充当前任务，按 Enter 发送，或选择排队留到下一轮…' :
               selectedSkill ? '输入要交给该技能的任务…' : '提问、交代任务，输入 / 查看命令，或 @ 引用文件 / diff / skill…'}
             aria-autocomplete="list"
-            aria-controls={commandOptions.length ? 'composer-commands' : undefined}
-            aria-activedescendant={commandOptions.length ? `composer-command-${Math.min(commandIndex, commandOptions.length - 1)}` : undefined}
+            aria-controls={commandOptions.length ? 'composer-commands' : mentions.listId}
+            aria-activedescendant={commandOptions.length ? `composer-command-${Math.min(commandIndex, commandOptions.length - 1)}` : mentions.activeId}
             aria-label="任务输入"
             onPaste={async (event) => {
               const files = clipboardImageFiles(event.clipboardData);
@@ -1051,14 +976,17 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 setPastingImages(false);
               }
             }}
+            onSelect={e => mentions.sync(e.currentTarget)}
+            onBlur={mentions.dismiss}
             value={promptInput}
             onChange={(e) => {
+              mentions.sync(e.currentTarget);
               updateDraft({ prompt: e.target.value, error: '' });
               setCommandIndex(0);
               setCommandsDismissed(false);
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || mentions.onKeyDown(e)) return;
               if (commandOptions.length && ['ArrowDown', 'ArrowUp', 'Escape', 'Tab'].includes(e.key) && !e.shiftKey) {
                 e.preventDefault();
                 if (e.key === 'Escape') setCommandsDismissed(true);

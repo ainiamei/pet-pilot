@@ -87,6 +87,18 @@ const requiredEvidence = {
     'replacementBlocked',
     'fixtureOnly'
   ],
+  'workbench-mentions': [
+    'keyboardInserted',
+    'noAutoSubmit',
+    'missingDraftRetained',
+    'missingBlocked',
+    'exactPayload',
+    'metadataOnly',
+    'originalQuestions',
+    'nextTurnIsolated',
+    'sentOnce',
+    'fixtureOnly'
+  ],
   'workbench-change-blocks': [
     'boundToReply',
     'cancelKeptEdit',

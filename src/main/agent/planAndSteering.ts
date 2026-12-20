@@ -102,7 +102,7 @@ export function filterToolsForPlanMode(tools: LLMToolSpec[]): LLMToolSpec[] {
 export function buildPlanApprovalAction(originalPrompt: string, planSummary: string): ChatQuickAction {
   // The final clause may contain the most recent correction. Keep the full user request.
   const goal = originalPrompt.replace(/^\/plan\s*/i, '').trim();
-  const clippedPlan = planSummary.trim().slice(0, 1200);
+  const clippedPlan = planSummary.trim().slice(0, 1200).replace(/(^|[\s(（\[【,，。:：;；!?！？、\p{Script=Han}])@/gu, '$1\\@');
   const execPrompt = [
     `已批准刚才制定的实施方案，请现在切换为可写模式严格按计划落地实施并完成验证：`,
     `原始需求：${goal}`,

@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { runInNewContext } = require('node:vm');
 const { prepareActivation, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
 const { requiredEvidence, verifyReleaseCases } = require('./release-case-evidence.cjs');
 
@@ -39,6 +40,133 @@ test('activation checks distinguish legacy releases, failed reads and lost activ
     /activation_lost_on_upgrade/
   );
   assert.equal(await prepareActivation(active, '', { expectRetained: true }), 'retained');
+});
+
+// Run the actual renderer probes over a disposable form, including input/focus and
+// update events. No credential or device from the machine is used by these tests.
+const fixtureCode = 'PP1.sample.test';
+function activationFixture({ receipts = 1, inserted, rejected = false } = {}) {
+  const events = [];
+  const listeners = new Set();
+  let active = false;
+  const status = () => (active ? { activated: true, license: { id: 'sample' } } : { activated: false });
+  const field = {
+    value: '',
+    focus: () => {
+      document.activeElement = field;
+    },
+    getClientRects: () => [{}],
+    checkVisibility: () => true,
+    form: { querySelector: (selector) => selector === 'button[type=submit]:enabled' || rejected }
+  };
+  const document = {
+    getElementById: (id) => (id === 'offline-activation-code' && !active ? field : null),
+    querySelectorAll: (selector) => (selector === '#offline-activation-code' && !active ? [field] : []),
+    querySelector: (selector) => (selector === '#offline-activation-code' && !active ? field : null)
+  };
+  const window = {
+    pilotAPI: {
+      getLicenseStatus: status,
+      onLicenseUpdate(callback) {
+        listeners.add(callback);
+        return () => listeners.delete(callback);
+      }
+    }
+  };
+  return {
+    events,
+    listeners,
+    field,
+    document,
+    window,
+    async evaluate(source) {
+      assert.ok(!source.includes(fixtureCode));
+      return runInNewContext(source, { document, window, TextEncoder, crypto, btoa });
+    },
+    async call(method) {
+      assert.equal(method, 'getLicenseStatus');
+      return status();
+    },
+    async input(method, params) {
+      events.push(params.type ?? method);
+      if (method === 'insertText') {
+        assert.equal(document.activeElement, field);
+        field.value = inserted ?? params.text;
+        return;
+      }
+      assert.equal(method, 'dispatchKeyEvent');
+      assert.equal(params.key, 'Enter');
+      assert.equal(params.modifiers, process.platform === 'darwin' ? 4 : 2);
+      if (params.type === 'rawKeyDown' && !rejected) {
+        active = true;
+        for (let i = 0; i < receipts; i++) for (const notify of listeners) notify(status());
+      }
+    }
+  };
+}
+
+test('startup diagnostics distinguish missing, busy, unusable and unsafe activation forms', async (t) => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => (now += 16000));
+  const withoutField =
+    (...selectors) =>
+    ({ document }) => {
+      document.querySelectorAll = () => [];
+      document.querySelector = (selector) => selectors.includes(selector);
+    };
+  const scenarios = {
+    workbench_unmounted: withoutField(),
+    field_missing: withoutField('.wb-shell'),
+    status_checking: withoutField('.wb-shell', '[data-activation=checking]'),
+    status_unavailable: withoutField('.wb-shell', '.activation-gate #activation-intro[role=alert]'),
+    field_disabled: ({ field }) => {
+      field.readOnly = true;
+    },
+    field_hidden: ({ field }) => {
+      field.checkVisibility = () => false;
+    },
+    focus_failed: ({ field }) => {
+      field.focus = () => {};
+    },
+    duplicate_field: ({ document, field }) => {
+      document.querySelectorAll = () => [field, field];
+    },
+    field_prefilled: ({ field }) => {
+      field.value = 'never_report_this';
+    },
+    form_timeout: (bench) => {
+      bench.evaluate = async (source) => source.startsWith('typeof') || 'never_report_this';
+    }
+  };
+  for (const [reason, inject] of Object.entries(scenarios)) {
+    const bench = activationFixture();
+    inject(bench);
+    await assert.rejects(prepareActivation(bench, fixtureCode), { message: 'activation_' + reason });
+    assert.deepEqual(bench.events, []);
+  }
+});
+
+test('activation sends only the exact code and requires a single successful receipt on the current app', async () => {
+  const wrong = activationFixture({ inserted: 'PP1.sample.typo' });
+  await assert.rejects(prepareActivation(wrong, fixtureCode), { message: 'activation_input_mismatch' });
+  assert.deepEqual(wrong.events, ['insertText']);
+  assert.equal(wrong.listeners.size, 0);
+  for (const [settings, error] of [
+    [{ receipts: 0 }, 'activation_receipt_missing'],
+    [{ receipts: 2 }, 'activation_duplicate_receipt'],
+    [{ rejected: true }, 'acceptance_license_rejected'],
+    [{}, null]
+  ]) {
+    const bench = activationFixture(settings);
+    if (error) await assert.rejects(prepareActivation(bench, fixtureCode), { message: error });
+    else assert.equal(await prepareActivation(bench, fixtureCode), 'activated');
+    assert.deepEqual(bench.events, ['insertText', 'rawKeyDown', 'keyUp']);
+    assert.equal(bench.listeners.size, 0);
+    assert.equal(bench.window.finishActivationProbe, undefined);
+  }
+  const previous = activationFixture();
+  delete previous.window.pilotAPI.onLicenseUpdate;
+  assert.equal(await prepareActivation(previous, fixtureCode, { previous: true }), 'activated');
 });
 
 test('release evidence rejects identical omissions, repeated cases and hidden duplicate actions', () => {
@@ -105,6 +233,23 @@ test('packaged release requires evidence of an exact archive jump and one submis
     delete sources[key];
     assert.throws(check, new RegExp('workbench-sources[.]' + key));
     sources[key] = true;
+  }
+  const mentions = cases.find((row) => row.id === 'workbench-mentions').evidence;
+  for (const key of [
+    'keyboardInserted',
+    'noAutoSubmit',
+    'missingDraftRetained',
+    'missingBlocked',
+    'exactPayload',
+    'metadataOnly',
+    'originalQuestions',
+    'nextTurnIsolated',
+    'sentOnce',
+    'fixtureOnly'
+  ]) {
+    delete mentions[key];
+    assert.throws(check, new RegExp('workbench-mentions[.]' + key));
+    mentions[key] = true;
   }
   for (const key of ['staleRejected', 'selectiveUndo', 'restartBound', 'selectiveRedo']) {
     delete blocks[key];

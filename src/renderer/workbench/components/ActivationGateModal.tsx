@@ -19,59 +19,92 @@ function readStatus(status: unknown): GateState {
   return { machineId: status.machineId, reason: reason?.startsWith('尚未激活') ? undefined : reason };
 }
 
-/** An activation or deactivation event takes precedence over an older, slower startup read. */
+// A delayed or failed startup read gets one extra read within the original deadline.
+const statusDeadlineMs = 8000;
+const slowReadMs = 2000;
+const failedReadDelayMs = 250;
+
 export function ActivationGateModal({ onActivated }: { onActivated: () => void }) {
   const [state, setState] = useState<GateState>('checking');
-  const [attempt, setAttempt] = useState(0);
   const [retrying, setRetrying] = useState(false);
+  const retry = useRef<() => void>(() => {});
   const revision = useRef(0);
   const wasOpen = useRef(false);
   useEffect(() => {
-    const request = ++revision.current;
-    let alive = true;
-    const timer = window.setTimeout(() => {
-      if (revision.current === request) {
-        setState('unavailable');
-        setRetrying(false);
-      }
-    }, 8000);
-    const receive = (status: unknown) => {
-      if (!alive) return;
-      window.clearTimeout(timer);
+    let deadline: number | undefined;
+    let backup: number | undefined;
+    const cancel = () => {
       revision.current++;
-      setState(readStatus(status));
+      window.clearTimeout(deadline);
+      window.clearTimeout(backup);
+    };
+    const receive = (next: GateState) => {
+      cancel();
+      setState(next);
       setRetrying(false);
     };
-    const unsubscribe = window.pilotAPI.onLicenseUpdate?.(receive);
-    void Promise.resolve()
-      .then(() => window.pilotAPI.getLicenseStatus())
-      .then((status: unknown) => {
-        if (revision.current === request) receive(status);
-      })
-      .catch(() => {
-        if (revision.current === request) receive(null);
-      });
+    const check = (maxReads: 1 | 2) => {
+      cancel();
+      const request = revision.current;
+      let started = 0;
+      let failures = 0;
+      // The first valid response wins. A broadcast or a manual retry retires both reads.
+      const read = async () => {
+        if (request !== revision.current || started >= maxReads) return;
+        started++;
+        let next: GateState;
+        try {
+          next = readStatus(await window.pilotAPI.getLicenseStatus());
+        } catch {
+          next = 'unavailable';
+        }
+        if (request !== revision.current) return;
+        if (next !== 'unavailable') {
+          receive(next);
+          return;
+        }
+        failures++;
+        if (failures === maxReads) receive('unavailable');
+        else if (started < maxReads) {
+          window.clearTimeout(backup);
+          backup = window.setTimeout(read, failedReadDelayMs);
+        }
+      };
+      deadline = window.setTimeout(() => {
+        if (request === revision.current) receive('unavailable');
+      }, statusDeadlineMs);
+      if (maxReads > 1) backup = window.setTimeout(read, slowReadMs);
+      void read();
+    };
+    retry.current = () => {
+      setRetrying(true);
+      check(1);
+    };
+    const unsubscribe = window.pilotAPI.onLicenseUpdate?.((status: unknown) => receive(readStatus(status)));
+    check(2);
     return () => {
-      alive = false;
-      window.clearTimeout(timer);
+      cancel();
       unsubscribe?.();
     };
-  }, [attempt]);
+  }, []);
 
   useEffect(() => {
     if (state === 'active' && wasOpen.current) onActivated();
     wasOpen.current = typeof state === 'object';
   }, [state, onActivated]);
 
-  if (state === 'active' || state === 'checking') return null;
+  if (state === 'active') return null;
+  if (state === 'checking')
+    return (
+      <span className="activation-check" role="status" data-activation="checking">
+        正在检查本机激活状态…
+      </span>
+    );
   return (
     <ActivationDialog
       state={state}
       retrying={retrying}
-      retry={() => {
-        setRetrying(true);
-        setAttempt((count) => count + 1);
-      }}
+      retry={() => retry.current()}
       activate={async (code) => {
         const request = revision.current;
         const result = await window.pilotAPI.activateLicense(code);
@@ -101,6 +134,7 @@ function ActivationDialog({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
+  const retryButton = useRef<HTMLButtonElement>(null);
   const inFlight = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [code, setCode] = useState('');
@@ -116,7 +150,8 @@ function ActivationDialog({
   }, []);
   useLayoutEffect(() => {
     if (!unavailable) field.current?.focus();
-  }, [unavailable]);
+    else if (!retrying) retryButton.current?.focus();
+  }, [unavailable, retrying]);
 
   async function submit() {
     if (inFlight.current || !code.trim()) return;
@@ -153,7 +188,13 @@ function ActivationDialog({
           <p id="activation-intro" role="alert">
             请重新检查本机的激活记录。重试不会清空输入内容。
           </p>
-          <button className="btn btn-primary" type="button" disabled={retrying} onClick={retry}>
+          <button
+            ref={retryButton}
+            className="btn btn-primary"
+            type="button"
+            disabled={retrying}
+            onClick={retry}
+          >
             {retrying ? '正在检查…' : '重新检查'}
           </button>
         </>

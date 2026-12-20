@@ -1,3 +1,27 @@
+.activation-check {
+  position: fixed;
+  inset: 16px 16px auto;
+  z-index: 10;
+  margin-inline: auto;
+  width: fit-content;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--secondary);
+  pointer-events: none;
+  animation: activation-delay 800ms step-end;
+}
+
+@keyframes activation-delay {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .activation-gate {
   width: min(438px, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);

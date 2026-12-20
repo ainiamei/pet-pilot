@@ -1,3 +1,4 @@
+const { createHash } = require('node:crypto');
 const { poll } = require('./packaged-workbench.cjs');
 
 function takeAcceptanceLicense(env) {
@@ -32,6 +33,124 @@ async function pressEnter(workbench, modifiers = 0) {
   await workbench.input('dispatchKeyEvent', { ...enter, type: 'keyUp' });
 }
 
+// Only these literals may reach the report. Never use page text as a diagnostic.
+const waitingStates = new Set([
+  'workbench_unmounted',
+  'status_checking',
+  'status_unavailable',
+  'field_missing',
+  'field_disabled',
+  'field_hidden',
+  'focus_failed'
+]);
+
+async function waitForActivationField(workbench) {
+  let last;
+  try {
+    await poll(
+      async () => {
+        last = await workbench.evaluate(`(() => {
+          const fields = document.querySelectorAll('#offline-activation-code');
+          if (!fields.length) {
+            if (!document.querySelector('.wb-shell')) return 'workbench_unmounted';
+            if (document.querySelector('[data-activation=checking]')) return 'status_checking';
+            if (document.querySelector('.activation-gate #activation-intro[role=alert]')) return 'status_unavailable';
+            return 'field_missing';
+          }
+          if (fields.length !== 1) return 'duplicate';
+          const input = fields[0];
+          if (input.value) return 'prefilled';
+          if (input.disabled || input.readOnly) return 'field_disabled';
+          if (!input.getClientRects().length ||
+              !input.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return 'field_hidden';
+          input.focus();
+          return document.activeElement === input ? 'ready' : 'focus_failed';
+        })()`);
+        if (last === 'duplicate') throw new Error('activation_duplicate_field');
+        if (last === 'prefilled') throw new Error('activation_field_prefilled');
+        return last === 'ready';
+      },
+      15000,
+      'activation_form_timeout'
+    );
+  } catch (error) {
+    if (error.message !== 'activation_form_timeout' || !waitingStates.has(last)) throw error;
+    throw new Error('activation_' + last);
+  }
+}
+
+async function verifyActivationInput(workbench, code) {
+  // Compare the complete value without including the credential in evaluated source.
+  const expected = createHash('sha256').update(code).digest('base64');
+  await poll(
+    async () => {
+      const fingerprint = await workbench.evaluate(`(async () => {
+        const input = document.getElementById('offline-activation-code');
+        if (!input?.value || document.activeElement !== input ||
+            !input.form?.querySelector('button[type=submit]:enabled')) return null;
+        const value = input.value;
+        const bytes = new TextEncoder().encode(value);
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        if (document.activeElement !== input || input.value !== value) return null;
+        return btoa(String.fromCharCode(...new Uint8Array(digest)));
+      })()`);
+      if (fingerprint === null) return false;
+      if (fingerprint !== expected) throw new Error('activation_input_mismatch');
+      return true;
+    },
+    5000,
+    'activation_input_failed'
+  );
+}
+
+// The key shortcut calls React directly, without a DOM submit event. The main
+// process broadcasts one successful update per activation to the workbench.
+async function submitActivation(workbench, code, previous) {
+  if (!previous) {
+    await workbench.evaluate(`(() => {
+      let count = 0;
+      const unsubscribe = window.pilotAPI.onLicenseUpdate(status => {
+        if (status?.activated === true) count++;
+      });
+      window.finishActivationProbe = () => {
+        delete window.finishActivationProbe;
+        unsubscribe();
+        return count;
+      };
+    })()`);
+  }
+  let receipts;
+  try {
+    await verifyActivationInput(workbench, code);
+    await pressEnter(workbench, process.platform === 'darwin' ? 4 : 2);
+    await poll(
+      async () => {
+        if (await workbench.evaluate("!!document.querySelector('#offline-activation-code')")) {
+          if (
+            await workbench.evaluate(
+              "!!document.querySelector('#offline-activation-code')?.form?.querySelector('[role=alert]')"
+            )
+          ) {
+            throw new Error('acceptance_license_rejected');
+          }
+          return false;
+        }
+        return (await activationState(workbench)) === 'active';
+      },
+      12000,
+      'activation_not_confirmed'
+    );
+  } finally {
+    if (!previous) {
+      // A disconnected renderer must not hide the original activation failure.
+      receipts = await workbench.evaluate('window.finishActivationProbe()').catch(() => undefined);
+    }
+  }
+  if (!previous && receipts !== 1) {
+    throw new Error(receipts > 1 ? 'activation_duplicate_receipt' : 'activation_receipt_missing');
+  }
+}
+
 // Drive the application's normal form. Never print the device ID, code or IPC payload.
 async function prepareActivation(workbench, code, { previous = false, expectRetained = false } = {}) {
   const state = await activationState(workbench);
@@ -43,46 +162,9 @@ async function prepareActivation(workbench, code, { previous = false, expectReta
   if (!code) throw new Error('acceptance_license_required');
   if (!/^PP1\.[\w-]+\.[\w-]+$/.test(code) || code.length > 8192)
     throw new Error('acceptance_license_invalid');
-  await poll(
-    () =>
-      workbench.evaluate(`(() => {
-    const input = document.getElementById('offline-activation-code');
-    if (!input || input.value || input.disabled || !input.getClientRects().length) return false;
-    input.focus();
-    return document.activeElement === input;
-  })()`),
-    15000,
-    'activation_form_unavailable'
-  );
+  await waitForActivationField(workbench);
   await workbench.input('insertText', { text: code });
-  await poll(
-    () =>
-      workbench.evaluate(`(() => {
-    const input = document.getElementById('offline-activation-code');
-    return input && document.activeElement === input && input.value.length === ${code.length} &&
-      !!input.form.querySelector('button[type=submit]:enabled');
-  })()`),
-    5000,
-    'activation_input_failed'
-  );
-  await pressEnter(workbench, process.platform === 'darwin' ? 4 : 2);
-  await poll(
-    async () => {
-      if (await workbench.evaluate("!!document.querySelector('#offline-activation-code')")) {
-        if (
-          await workbench.evaluate(
-            "!!document.querySelector('#offline-activation-code')?.form?.querySelector('[role=alert]')"
-          )
-        ) {
-          throw new Error('acceptance_license_rejected');
-        }
-        return false;
-      }
-      return (await activationState(workbench)) === 'active';
-    },
-    12000,
-    'activation_not_confirmed'
-  );
+  await submitActivation(workbench, code, previous);
   return 'activated';
 }
 

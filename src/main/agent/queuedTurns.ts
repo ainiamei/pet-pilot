@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
-import { isOrdinaryChat } from './quickChat';
+import { resolveMentionInput } from './contextMentions';
+import { isMentionQuestion, isOrdinaryChat } from './quickChat';
 import { assertQuoteMode, sourceQuoteLabel } from '../../shared/sourceQuote';
 import {
   directImageDescription,
@@ -20,6 +21,7 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
   if (mode === 'auto' && session?.tabHandoffOrigin) return 'computer_use';
   const request = { ...input, mode };
   const command =
+    !input.mentionPin &&
     !input.sourceQuotes?.length &&
     (directImageDescription(request) !== undefined ||
       imagePreviewIntent(request) ||
@@ -34,7 +36,8 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
     !input.sourceContext &&
     !session?.goal &&
     !session?.plan?.some((step) => step.status !== 'done') &&
-    isOrdinaryChat(input.prompt, Boolean(input.sourceQuotes?.length))
+    (isOrdinaryChat(input.prompt, Boolean(input.sourceQuotes?.length)) ||
+      (input.mentionPin && isMentionQuestion(input.prompt)))
   )
     return 'chat';
   return mode;
@@ -49,7 +52,7 @@ export function holdsCheckpoint(job: StoredTask): boolean {
     localTurn(job) &&
     !job.resume &&
     job.mode !== 'chat' &&
-    (Boolean(job.sourceQuotes?.length) || !imagePreviewIntent(job))
+    (Boolean(job.mentionPin || job.sourceQuotes?.length) || !imagePreviewIntent(job))
   );
 }
 
@@ -214,10 +217,21 @@ export function updateQueuedTurn(jobs: StoredTask[], input: QueueChange, session
   if (/^\/(?:new|goal|skill|compact|research|brief)(?:\s|$)/i.test(prompt))
     throw new Error('请在聊天输入框中使用此命令。');
   if (job.blockedBy && input.release) throw new Error('上一项任务未完成，请先保存修改，再确认是否继续。');
-  const mode = chatMode({ ...job, prompt }, session);
+  const mentionPin = resolveMentionInput(prompt, session, session.workspaceDir)?.pin;
+  if (mentionPin && /^\/(?:image|search)(?:\s|$)/i.test(prompt))
+    throw new Error('这条命令不能使用文件引用。');
+  if (
+    job.mentionPin &&
+    mentionPin &&
+    JSON.stringify(job.mentionPin.tokens) === JSON.stringify(mentionPin.tokens) &&
+    job.mentionPin.digest !== mentionPin.digest
+  )
+    throw new Error('引用的内容已变化，请回到输入框重新选择。');
+  const mode = chatMode({ ...job, prompt, mentionPin }, session);
   if (job.sourceQuotes?.length) assertQuoteMode(mode, prompt);
   change({
     prompt,
+    mentionPin,
     label: prompt.slice(0, 60),
     mode,
     paused: input.release ? undefined : job.paused,

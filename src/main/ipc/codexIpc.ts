@@ -14,7 +14,9 @@ import { preparePatchHunkReview } from '../agent/hunkApprovalEngine';
 import { sharedInteractiveTerminalManager } from '../drivers/interactivePtySession';
 import { discoverClaudeSlashCommands } from '../agent/claudeCompatLoader';
 import { loadLayeredCodexConfig } from '../agent/codexConfigToml';
-import { listWorkspaceMentionFiles } from '../agent/contextMentions';
+import { mentionDirectory } from '../agent/contextMentions';
+import { searchMentionFiles } from '../agent/mentionSearch';
+import { isSessionId } from '../../shared/sessionHistory';
 import { discoverCustomAgents } from '../agent/customAgentsLoader';
 import { runPetPilotDoctor } from '../agent/doctorDiagnostics';
 import {
@@ -132,16 +134,41 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
     return deleteLifecycleHookRule(store.getSettings().workspaceDir, data.id, { scope: data.scope });
   });
 
-  ipcMain.handle('pilot:skills-discover', () => {
-    return discoverAgentSkills(store.getSettings().workspaceDir);
+  function mentionScope(event: Electron.IpcMainInvokeEvent, data: unknown) {
+    if (!deps.canManageSessions?.(event) || !data || typeof data !== 'object') throw new Error('请在工作台选择引用。');
+    const id = 'sessionId' in data ? data.sessionId : undefined;
+    const session = isSessionId(id) ? store.getSession(id) : undefined;
+    if (id !== undefined && !session) throw new Error('当前会话已变化。');
+    const directory = mentionDirectory(session, store.getSettings().workspaceDir);
+    if (!('cwd' in data) || data.cwd !== directory) throw new Error('当前目录已切换，请重新选择。');
+    return directory;
+  }
+  ipcMain.handle('pilot:skills-discover', (event, scope: unknown) => {
+    if (scope === undefined) return discoverAgentSkills(store.getSettings().workspaceDir);
+    return discoverAgentSkills(mentionScope(event, scope)).map(({ name, description }) => ({ name, description }));
   });
 
   ipcMain.handle('pilot:claude-commands-list', () => {
     return discoverClaudeSlashCommands(store.getSettings().workspaceDir);
   });
 
-  ipcMain.handle('pilot:mention-files', (_e, data?: { query?: string; cwd?: string }) => {
-    return listWorkspaceMentionFiles(data?.cwd || store.getSettings().workspaceDir, data?.query || '', 16);
+  let search: AbortController | undefined;
+  ipcMain.handle('pilot:mention-files', async (event, data: unknown) => {
+    const directory = mentionScope(event, data);
+    if (!data || typeof data !== 'object' || !('query' in data) ||
+        typeof data.query !== 'string' || data.query.length > 1024) return [];
+    search?.abort();
+    const request = new AbortController();
+    search = request;
+    try {
+      const files = await searchMentionFiles(directory, data.query, 8, request.signal);
+      return !request.signal.aborted && mentionScope(event, data) === directory ? files : [];
+    } catch (error) {
+      if (!request.signal.aborted) throw error;
+      return [];
+    } finally {
+      if (request === search) search = undefined;
+    }
   });
 
   ipcMain.handle('pilot:codex-config-inspect', () => {

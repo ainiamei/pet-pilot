@@ -17,7 +17,8 @@ import { buildAgentSkillsIndexPrompt } from './agentSkillsLoader';
 import { loadLifecycleHooks, runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool } from './parallelToolBatch';
 import { evaluateSessionBudget } from './costAndFailover';
-import { expandPromptContextMentions } from './contextMentions';
+import { resolveMentionInput } from './contextMentions';
+import { mentionsIn, type MentionPin } from '../../shared/contextMention';
 import { expandClaudeSlashCommand } from './claudeCompatLoader';
 import { accumulateTokenUsage as accumulateUsage, buildWindowedMessages } from './orchestratorWindowing';
 import { autoCompactIfNeeded } from './autoCompactionEngine';
@@ -38,7 +39,7 @@ import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
-import { isOrdinaryChat, isQuoteQuestion } from './quickChat';
+import { isMentionQuestion, isOrdinaryChat, isQuoteQuestion } from './quickChat';
 import { reviewImDispatch, type ImJournal } from './imMessengerTool';
 import { parseWeChatMessage, sendWeChatMessage } from './weChatMessage';
 import { buildContactDisambiguationActions, extractSpokenContactAlias, resolveContactAlias } from './contactAlias';
@@ -213,6 +214,7 @@ function changesExternalState(name: string, args: Record<string, unknown>): bool
 }
 
 type TaskRequest = {
+  mentionPin?: MentionPin;
   sourceQuotes?: SourceQuote[];
   imChoice?: NonNullable<ChatQuickAction['contactChoice']>;
   sessionId?: string;
@@ -794,7 +796,13 @@ export class AgentOrchestrator {
     let session = params.sessionId ? this.store.getSession(params.sessionId) : undefined;
     const previousWeChatDispatch = session?.checkpoint?.weChatDispatch;
     const quotes = resume ? session?.messages.find(item => item.id === resume.userMessageId)?.sourceQuotes : params.sourceQuotes;
-    const quoted = Boolean(quotes?.length);
+    const previous = resume ? session?.messages.find(item => item.id === resume.userMessageId) : undefined;
+    const mentionPin = resume ? previous?.mentionPin : params.mentionPin;
+    // Only typed local input can introduce references. Never expand text copied from
+    // a plan summary, slash workflow, received message or model-generated continuation.
+    const resolveTyped = !resume && !params.remote && !params.sourceContext && !params.imChoice &&
+      !params.queuedAt && mode !== 'background' && mode !== 'deep_research' && mentionsIn(params.prompt);
+    const quoted = Boolean(quotes?.length || mentionPin || resolveTyped);
     const imagePreview = resume || planModeActive || quoted ? undefined : imagePreviewIntent(params);
     const revisionFile = !quoted && !resume && !planModeActive && session && imageRevisionIntent(params)
       ? selectGeneratedImage(session.messages, { open: false }) : undefined;
@@ -830,25 +838,20 @@ export class AgentOrchestrator {
     }
     if (!session.currentCwd) session.currentCwd = session.workspaceDir;
     if (!session.terminalLogs) session.terminalLogs = [];
-    const mentionExpansion = !resume
-      ? expandPromptContextMentions(effectiveUserPrompt, session.currentCwd || session.workspaceDir)
-      : { mentions: [], contextBlock: '', promptWithContext: effectiveUserPrompt };
-    const effectivePromptWithMentions = mentionExpansion.contextBlock
-      ? mentionExpansion.promptWithContext
-      : effectiveUserPrompt;
     const imageDigitCount = params.attachments?.length === 1 ? exactImageDigitCount(params.prompt) : undefined;
-    const imageQuestion = !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !mentionExpansion.contextBlock && !session.goal && !session.checkpoint &&
+    const imageQuestion = !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal && !session.checkpoint &&
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
-    const ordinaryQuestion = !slashWorkflowExpansion?.matched && !mentionExpansion.contextBlock && !params.attachments?.length && isOrdinaryChat(params.prompt, quoted);
+    const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
+      (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
     const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || mode === 'auto' && ordinaryQuestion && !params.skillId && !params.sourceContext &&
         !session.checkpoint && !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     const userMsg: ChatMessage = {
       id: randomUUID(),
       role: 'user',
-      content: effectivePromptWithMentions,
-      originalPrompt: effectivePromptWithMentions === params.prompt ? undefined : params.prompt,
+      content: effectiveUserPrompt,
+      originalPrompt: effectiveUserPrompt === params.prompt ? undefined : params.prompt,
       inputContext: {
         mode: params.requestedMode ?? mode,
         goal: session.goal,
@@ -880,11 +883,14 @@ export class AgentOrchestrator {
     // Revalidate after queueing and on resume, before clearing the previous checkpoint,
     // calling a model, or allowing any operation on the desktop.
     let quoteContext = '';
-    if (quotes) {
+    if (quoted) {
       try {
-        if (restricted || params.imChoice || params.sourceContext) throw new Error('请在原工作台会话中引用代码。');
-        assertQuoteMode(mode, original.content);
-        quoteContext = sourceQuoteContext(session, quotes);
+        if (restricted || params.imChoice || params.sourceContext) throw new Error('请在原工作台会话中使用引用。');
+        if (quotes) assertQuoteMode(mode, original.content);
+        const references = mentionPin || resolveTyped
+          ? resolveMentionInput(params.prompt, session, session.workspaceDir, mentionPin) : undefined;
+        if (references?.pin && !resume) userMsg.mentionPin = references.pin;
+        quoteContext = [quotes && sourceQuoteContext(session, quotes), references?.contextBlock].filter(Boolean).join('\n\n');
       } catch (error) {
         assistantMsg.content = error instanceof Error ? error.message : '无法核验引用的代码，请重新选择。';
         assistantMsg.runStatus = 'failed';
@@ -1617,8 +1623,8 @@ export class AgentOrchestrator {
       const canDraw = requestsImageGeneration(original.content) && offlineModelStatus(settings.ai).imageReady;
       const currentIntent = () => {
         const prompt = steering.prompt(original.content);
-        return quoted && isQuoteQuestion(prompt) ? { sources: [], requiresRead: false }
-          : inferTaskIntent(prompt, Boolean(original.attachments?.length));
+        return quoted && (isQuoteQuestion(prompt) || isMentionQuestion(prompt)) ? { sources: [], requiresRead: false }
+          : inferTaskIntent(prompt, Boolean(original.attachments?.length || original.mentionPin));
       };
       let intent = currentIntent();
       const learnFailures = !restricted && !handoffOrigin && settings.ai.harnessLearningEnabled !== false &&

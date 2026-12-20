@@ -11,6 +11,7 @@ const { verifyWorkbenchDrafts } = require('./packaged-drafts.cjs');
 const { verifyChanges } = require('./packaged-changes.cjs');
 const { verifyChangeBlocks } = require('./packaged-change-blocks.cjs');
 const { verifySourceReferences } = require('./packaged-source-references.cjs');
+const { verifyMentions } = require('./packaged-mentions.cjs');
 const { verifyPatchResume } = require('./packaged-patch-resume.cjs');
 const { verifyProjectRepair } = require('./packaged-project-repair.cjs');
 const { verifyBranch } = require('./packaged-branch.cjs');
@@ -900,6 +901,8 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
       run: () => verifyChangeBlocks({ workbench, fixture, begin, restart, step }) },
     { id: 'workbench-sources', route: 'workbench', expected: 'verification',
       run: () => verifySourceReferences({ workbench, fixture, begin, restart, step, timeoutMs: config.timeoutMs }) },
+    { id: 'workbench-mentions', route: 'workbench', expected: 'verification',
+      run: () => verifyMentions({ workbench, fixture, begin }) },
     { id: 'patch-resume', route: 'workbench', expected: 'verification',
       run: () => verifyPatchResume({ workbench, fixture, begin, restart, step, timeoutMs: config.timeoutMs }) },
     { id: 'project-repair', route: 'workbench', expected: 'verification',

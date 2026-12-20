@@ -28,6 +28,8 @@ buildSync({
       "import { DurableTasks, isolatedTask } from './src/main/agent/durableTasks';",
       "import { chatMode } from './src/main/agent/queuedTurns';",
       "import { dispatchPrompt } from './src/main/agent/promptReceipt';",
+      "import { resolveMentionInput } from './src/main/agent/contextMentions';",
+      "import { mentionsIn } from './src/shared/contextMention';",
       "import { sourceQuoteContext } from './src/main/agent/sourceReferences';",
       "import { sameDraftQuotes } from './src/shared/workbenchDrafts';",
       "export { TurnSources } from './src/main/agent/sourceReferences';",
@@ -681,4 +683,54 @@ test('plan approval binds exact source metadata, revalidates before enqueue and 
   assert.equal(result.ok, true, result.error);
   assert.deepEqual(f.disk()[0].sourceQuotes, [quote]);
   assert.equal(f.queue.getQueuedTurns(session.id).turns[0].editable, false);
+});
+
+test('file references bind the session directory before dispatch and retain the receipt after removal', (t) => {
+  const f = fixture(t);
+  const name = '资料 A.md';
+  const marker = randomUUID();
+  const file = path.join(f.dir, name);
+  fs.writeFileSync(file, marker);
+  const input = request({ prompt: '请解释 @file:"资料 A.md"', mode: 'auto', mentionCwd: f.dir });
+  for (const change of [
+    { mentionCwd: path.dirname(f.dir) },
+    { mode: 'background' },
+    { mode: 'deep_research' },
+    { prompt: '@file:不存在.txt' },
+    { prompt: '@file:资料 A.md' }
+  ]) {
+    rejected(f.send({ ...input, ...change }));
+  }
+  assert.equal(f.sessions.size, 0);
+  const first = f.send(input);
+  assert.equal(first.ok, true, first.error);
+  const [job] = f.disk();
+  assert.equal(job.mode, 'chat');
+  assert.deepEqual(job.mentionPin.tokens, ['@file:"资料 A.md"']);
+  assert.ok(!JSON.stringify(job).includes(marker));
+  fs.unlinkSync(file);
+  f.restart();
+  recovered(f.send(input), first, 'queued');
+  rejected(f.send({ ...input, requestId: randomUUID() }));
+  assert.equal(f.disk().length, 1);
+});
+
+test('approval binds original file mentions and does not expand file tokens from plan text', (t) => {
+  const f = fixture(t);
+  const session = f.store.createSession('计划');
+  const file = path.join(f.dir, 'ok.txt');
+  fs.writeFileSync(file, 'original');
+  const result = f.send(request({ sessionId: session.id, mode: 'plan', prompt: '请解释 @file:ok.txt' }));
+  assert.equal(result.ok, true, result.error);
+  const { mentionPin } = f.disk()[0];
+  const prompt = '执行计划 @file:ok.txt 模型生成 @file:other.txt';
+  const plan = { role: 'assistant', id: randomUUID(), quickActions: [{ kind: 'approve_plan', prompt }] };
+  session.messages.push({ id: randomUUID(), role: 'user', mentionPin }, plan);
+  const input = request({ sessionId: session.id, prompt, sourcePlanId: plan.id });
+  const submitted = f.send(input);
+  assert.equal(submitted.ok, true, submitted.error);
+  assert.deepEqual(f.disk()[1].mentionPin, mentionPin);
+  fs.writeFileSync(file, 'changed');
+  rejected(f.send({ ...input, requestId: randomUUID() }));
+  assert.equal(f.disk().length, 2);
 });

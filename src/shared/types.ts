@@ -257,6 +257,7 @@ export interface ProjectReceipt extends ProjectCheck {
 
 export interface ChatMessage {
   sourceQuotes?: import('./sourceQuote').SourceQuote[];
+  mentionPin?: import('./contextMention').MentionPin;
   sourceReferences?: import('./sourceReference').SourceReference[];
   /** Conversation context only. Never represents work performed in this session. */
   inherited?: boolean;

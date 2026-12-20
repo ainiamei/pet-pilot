@@ -342,7 +342,7 @@ const pilotAPI = {
   }) => ipcRenderer.invoke('pilot:hooks-save', rule),
   deleteLifecycleHook: (id: string, scope?: 'project' | 'user') =>
     ipcRenderer.invoke('pilot:hooks-delete', { id, scope }),
-  discoverAgentSkills: () => ipcRenderer.invoke('pilot:skills-discover'),
+  discoverAgentSkills: (scope?: { sessionId?: string; cwd?: string }) => ipcRenderer.invoke('pilot:skills-discover', scope),
   listClaudeCommands: () => ipcRenderer.invoke('pilot:claude-commands-list'),
   listProjectMemory: () => ipcRenderer.invoke('pilot:project-memory-list'),
   readProjectMemory: (data: { topic: string; scope?: 'user' | 'repo' }) =>
@@ -417,7 +417,7 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:mcp-read-resource', data),
   mcpGetPrompt: (data: { name?: string; arguments?: Record<string, string>; server?: string }): Promise<string> =>
     ipcRenderer.invoke('pilot:mcp-get-prompt', data),
-  listMentionFiles: (data?: { query?: string; cwd?: string }): Promise<string[]> =>
+  listMentionFiles: (data?: { query?: string; cwd?: string; sessionId?: string }): Promise<string[]> =>
     ipcRenderer.invoke('pilot:mention-files', data),
   inspectCodexConfig: () => ipcRenderer.invoke('pilot:codex-config-inspect'),
   initCodexProject: (data?: { force?: boolean }) => ipcRenderer.invoke('pilot:codex-project-init', data),

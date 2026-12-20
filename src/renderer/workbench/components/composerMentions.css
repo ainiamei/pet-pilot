@@ -1,0 +1,39 @@
+.composer-commands.mention-menu {
+  border: 1px solid var(--line);
+  max-height: min(23rem, 42vh);
+  overscroll-behavior: contain;
+}
+.mention-menu .composer-command {
+  width: 100%;
+  border: none;
+  background: transparent;
+  font: inherit;
+  text-align: start;
+  scroll-margin-bottom: 34px;
+}
+.mention-menu .composer-command:hover,
+.mention-menu .composer-command[aria-selected='true'] {
+  background: var(--accent-bg);
+}
+.mention-menu .composer-command[aria-selected='true'] {
+  box-shadow: inset 3px 0 var(--accent-text);
+}
+.mention-menu bdi {
+  font-weight: 600;
+  font-size: 13px;
+}
+.mention-menu bdi,
+.mention-menu small {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.mention-menu .mention-hint {
+  position: sticky;
+  bottom: -5px;
+  background: var(--raised);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  padding: 8px 10px;
+}

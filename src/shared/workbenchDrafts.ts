@@ -1,3 +1,4 @@
+import { mentionsIn } from './contextMention';
 import { assertQuoteMode, parseSourceQuotes, sameSourceRange, type SourceQuote } from './sourceQuote';
 import { isSessionId } from './sessionHistory';
 import { BROWSER_PROFILES, EXECUTION_MODES, type BrowserProfile, type ExecutionMode } from './types';
@@ -26,6 +27,7 @@ export interface PendingSubmission {
     attachments: string[];
     sourceQuotes?: SourceQuote[];
     sourcePlanId?: string;
+    mentionCwd?: string;
     mode: ExecutionMode;
     skillId?: string;
     browserProfile?: BrowserProfile;
@@ -144,7 +146,9 @@ function pendingSubmission(value: unknown, id: string): PendingSubmission {
   const sourceQuotes = parseSourceQuotes(input.sourceQuotes, sessionId);
   const sourcePlanId = input.sourcePlanId;
   if (sourcePlanId !== undefined)
-    ensure(!draft && sourceQuotes && execution === 'safe_code' && isSessionId(sourcePlanId));
+    ensure(
+      !draft && (sourceQuotes || mentionsIn(prompt)) && execution === 'safe_code' && isSessionId(sourcePlanId)
+    );
   if (sourceQuotes) assertQuoteMode(execution, prompt);
   let research: PendingSubmission['input']['research'];
   if (input.research !== undefined) {
@@ -175,6 +179,7 @@ function pendingSubmission(value: unknown, id: string): PendingSubmission {
       attachments,
       ...(sourceQuotes && { sourceQuotes }),
       ...(sourcePlanId && { sourcePlanId }),
+      ...(input.mentionCwd !== undefined && { mentionCwd: nonempty(input.mentionCwd) }),
       mode: execution,
       ...(input.sessionId !== undefined && { sessionId: id }),
       ...(input.skillId !== undefined && { skillId: nonempty(input.skillId, 512) }),

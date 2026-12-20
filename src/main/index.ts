@@ -49,6 +49,8 @@ import { AgentOrchestrator } from './agent/orchestrator';
 import { routeSteering } from './agent/liveSteering';
 import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type StoredTask, type TaskInput } from './agent/durableTasks';
 import { dispatchPrompt } from './agent/promptReceipt';
+import { mentionsIn } from '../shared/contextMention';
+import { resolveMentionInput } from './agent/contextMentions';
 import { sourceQuoteContext } from './agent/sourceReferences';
 import { sameDraftQuotes } from '../shared/workbenchDrafts';
 import { recordRegression } from './agent/regressionFeedback';
@@ -1242,8 +1244,22 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
     const request = sessionContext?.messages.at(-2);
     if (!plan || plan.inherited || plan.role !== 'assistant' || plan.id !== input.sourcePlanId ||
         !plan.quickActions?.some(item => item.kind === 'approve_plan' && item.prompt === input.prompt) ||
-        request?.role !== 'user' || !request.sourceQuotes?.length || !sameDraftQuotes(request.sourceQuotes, input.sourceQuotes)) {
+        request?.role !== 'user' || (!request.sourceQuotes?.length && !request.mentionPin) || !sameDraftQuotes(request.sourceQuotes, input.sourceQuotes)) {
       throw new Error('计划或代码引用已变化，请回到原计划核对。');
+    }
+    input = { ...input, mentionPin: request.mentionPin };
+  }
+  if (input.source === 'chat' && !input.sourceContext && !input.imChoice && !sourceFile) {
+    const base = store.getSettings().workspaceDir;
+    if (input.mentionCwd && input.mentionCwd !== (sessionContext?.currentCwd || sessionContext?.workspaceDir || base)) {
+      throw new Error('引用的工作目录已变化，请重新核对。');
+    }
+    if (input.prompt.includes('@') && (isolated || /^\/(?:search|image)(?:\s|$)/i.test(input.prompt)) && mentionsIn(input.prompt)) {
+      throw new Error('请在当前工作台会话中使用工作区引用。');
+    }
+    if (!isolated && (!input.sourcePlanId || input.mentionPin)) {
+      const pin = resolveMentionInput(input.prompt, sessionContext, base, input.mentionPin)?.pin;
+      if (pin) input = { ...input, mentionPin: pin };
     }
   }
   if (input.sourceQuotes?.length) sourceQuoteContext(sessionContext, input.sourceQuotes);
@@ -2654,7 +2670,7 @@ app.whenReady().then(() => {
       const worker = workerFor(job.mode);
       const run = () => job.resume ? worker.resumeTask(job.sessionId, job.resume) : worker.sendMessage({
         sessionId: job.sessionId, prompt: job.prompt, mode: job.mode, requestedMode: job.requestedMode,
-        executionId: job.id, attachments: job.attachments, sourceQuotes: job.sourceQuotes,
+        executionId: job.id, attachments: job.attachments, sourceQuotes: job.sourceQuotes, mentionPin: job.mentionPin,
         queuedAt: job.createdAt, imChoice: job.imChoice,
         browserProfile: job.browserProfile, skillId: job.skillId, sourceContext: job.sourceContext,
         research: job.research,
