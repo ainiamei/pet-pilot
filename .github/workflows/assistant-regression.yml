@@ -23,7 +23,7 @@ jobs:
   dispatch:
     name: Task dispatch on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

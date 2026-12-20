@@ -1022,6 +1022,7 @@ export class AgentOrchestrator {
       steeringNotes: resume?.steeringNotes,
       workflow: resume?.workflow,
       handedOffAction: resume?.handedOffAction,
+      handedOffFields: resume?.handedOffFields,
       handedOffReceipts: resume?.handedOffReceipts?.slice(),
       weChatDispatch,
       imDispatches: structuredClone(resume?.imDispatches ?? []),
@@ -1171,13 +1172,20 @@ export class AgentOrchestrator {
     this.onPresenceChange({ phase: 'planning', statusText: chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
       const handoffOrigin = !restricted && !planModeActive && session.tabHandoffOrigin;
+      const fieldInstruction = (label: string) => {
+        for (const note of steering.applied.reverse()) {
+          const update = draftFieldInstruction(note.text, label);
+          if (update) return { ...update, revision: note.id };
+        }
+        return draftFieldInstruction(original.content, label);
+      };
       const tabReview = new TabReceiptReview(checkpoint, (command) => {
         const bridge = this.tabHandoff;
         if (!handoffOrigin || !bridge || bridge.origin(session.id) !== handoffOrigin) {
           throw new Error('请回到原浏览器标签页重新授权。');
         }
         return bridge.run(session.id, command, abortController.signal);
-      }, (reason) => saveCheckpoint(reason, undefined, undefined, true));
+      }, (reason) => saveCheckpoint(reason, undefined, undefined, true), fieldInstruction);
       if (priorTabTask) {
         // A new task must never use an old submission to prove its own
         // success. Keep the original task's continuation on the new reply.
@@ -1551,7 +1559,7 @@ export class AgentOrchestrator {
       };
       const initialChecks = publishProjectChecks();
       let hasRequirements = hasTaskRequirements(requirements) || initialChecks.length > 0;
-      const fieldRead = !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal &&
+      const fieldRead = !handoffOrigin && !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal &&
         !params.attachments?.length && !hasRequirements && (mode === 'auto' || mode === 'computer_use') &&
         !this.browserEngine.isUsingExternalCdp() && this.modelRouter.usesBundledText(settings.ai)
         ? offlineBrowserField(original.content) : undefined;
@@ -1656,13 +1664,6 @@ export class AgentOrchestrator {
       if (resume && checkpoint.browserEffects?.length) {
         await browserEffects.verifyReceipts(this.browserEngine, pinnedProfile, checkpoint.browserEffectsNeedReview);
       }
-      const fieldInstruction = (label: string) => {
-        for (const note of steering.applied.reverse()) {
-          const update = draftFieldInstruction(note.text, label);
-          if (update) return update;
-        }
-        return draftFieldInstruction(original.content, label);
-      };
       const validateDraftField = (label: unknown, value: unknown) => {
         if (typeof label !== 'string' || !label) return;
         const instruction = fieldInstruction(label);
@@ -1779,9 +1780,13 @@ export class AgentOrchestrator {
       const availableTools = orderIntentTools([...baseTools.filter(({ function: { name } }) =>
         (!restricted || restrictedTools.has(name)) && (!handoffOrigin || handoffTools.has(name)) &&
         (name !== 'generate_image' || canDraw)).map((tool) => handoffOrigin && tool.function.name === 'browser_control' ? {
-          ...tool, function: { ...tool.function, description: '只操作用户授权的原标签页。先 snapshot 获取 @t 编号。点击前登记一行新回执，点击后用 snapshot 核验。结果未明或已有回执都不要重复点击。',
+          ...tool, function: { ...tool.function, description: '只操作授权的原标签页。先 snapshot 获取 @t 编号。同一表单多项用一次 fill_fields，字段为 ref、text。填写后 snapshot 核对，缺失时只补未通过项。填写不含提交。点击需另行审批并登记一行新回执，点击后 snapshot 核验。结果未明或已有回执都不要重复点击。',
             parameters: { type: 'object', required: ['action'], properties: {
-              action: { type: 'string', enum: ['snapshot', 'fill_ref', 'click_ref'] },
+              action: { type: 'string', enum: ['snapshot', 'fill_ref', 'fill_fields', 'click_ref'] },
+              fields: { type: 'array', minItems: 1, maxItems: 12, items: {
+                type: 'object', required: ['ref', 'text'],
+                properties: { ref: { type: 'string' }, text: { type: 'string' } }
+              } },
               ref: { type: 'string' }, text: { type: 'string' }, receiptText: { type: 'string', description: '点击成功后应该新出现的同站可见文字' }
             } }
           }
@@ -2330,8 +2335,8 @@ ${session.rollingSummary}` });
         // Stream actions as usual, but publish the verdict only after readback.
         const verifyBeforeReply = requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
           Boolean(handoffOrigin && (requirements.effects.length || actionAttempted || mode === 'computer_use' ||
-            checkpoint.handedOffAction || assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' &&
-              ['click_ref', 'fill_ref'].includes(String(call.args.action)))));
+            checkpoint.handedOffAction || tabReview.fields.rows.length || assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' &&
+              ['click_ref', 'fill_ref', 'fill_fields'].includes(String(call.args.action)))));
         const repairTools = repairToolNames;
         const recoverySurface = observationRecovery;
         repairToolNames = undefined;
@@ -2430,7 +2435,7 @@ ${session.rollingSummary}` });
           }
           this.onPresenceChange({ phase: 'planning', statusText: midCompact.summary, sessionId: session.id });
         }
-        const reviewTab = handoffOrigin && (checkpoint.handedOffAction || tabReview.submission);
+        const reviewTab = handoffOrigin && (checkpoint.handedOffAction || checkpoint.handedOffFields || tabReview.submission);
         if (budgetCheck.exceeded && !pendingContent && !reviewTab) {
           appendReply(`\n\n${budgetCheck.summary}\n可在「设置 → AI 模型 → 单会话成本预算上限」中调高预算或新建会话后继续。`);
           publishReply();
@@ -2566,7 +2571,7 @@ ${session.rollingSummary}` });
           // Some models finish immediately after clicking. Read the original
           // tab once without asking for another model turn or another click.
           if (handoffOrigin && tabReview.needsReadback) {
-            this.onPresenceChange({ phase: 'browsing', statusText: '正在核对原标签页回执…', sessionId: session.id });
+            this.onPresenceChange({ phase: 'browsing', statusText: checkpoint.handedOffAction ? '正在核对原标签页回执…' : '正在逐项核对原表单…', sessionId: session.id });
             const read = await tabReview.recheck(assistantMsg);
             if (read?.login) {
               pauseForTakeover(read.text);
@@ -2577,7 +2582,12 @@ ${session.rollingSummary}` });
           const observedBrowser = assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' && call.status === 'done' &&
             ['navigate', 'snapshot', 'wait_for_text', 'wait_for'].includes(String(call.args?.action)));
           const mutations = (assistantMsg.toolCalls ?? []).filter((call) => changesExternalState(call.name, call.args ?? {}));
-          const verify = hasRequirements || mode === 'computer_use' || actionAttempted || mutations.length > 0 || taskChecks.length > 0 ||
+          const fieldRows = handoffOrigin ? tabReview.fields.rows : [];
+          if (fieldRows.length && !browserEffects.draftOnly && !requirements.effects.includes('submit') &&
+              tabReview.fields.requestsSubmission(currentPrompt)) {
+            requirements.effects.push('submit');
+          }
+          const verify = hasRequirements || fieldRows.length > 0 || mode === 'computer_use' || actionAttempted || mutations.length > 0 || taskChecks.length > 0 ||
             Boolean(checkpoint.fileOutputs?.length || checkpoint.removedFiles?.length || project.rows().length) ||
             Boolean(session.plan?.some((step) => step.status !== 'done')) || workflowVerification !== undefined;
           let checks = checkpoint.canVerifyBrowserFields && !checkpoint.unverifiedBrowserFields?.length
@@ -2585,7 +2595,7 @@ ${session.rollingSummary}` });
           checks.push(...workflowOutputs.filter((output) =>
             !checks.some((check) => check.type === 'file_output' && check.path === output.path)));
           const draftChecks: TaskCheck[] = [];
-          if (browserEffects.draftOnly && this.browserEngine.getState().profile === pinnedProfile) {
+          if (!handoffOrigin && browserEffects.draftOnly && this.browserEngine.getState().profile === pinnedProfile) {
             const tabId = this.browserEngine.getActionTabId();
             const url = this.browserEngine.getActiveTaskUrl();
             if (tabId && url) {
@@ -2700,7 +2710,7 @@ ${session.rollingSummary}` });
             discardObsoleteDraft();
             continue;
           }
-          if (!retriedFields && mode === 'computer_use' && !resume && finalTab && mutations.length &&
+          if (!handoffOrigin && !retriedFields && mode === 'computer_use' && !resume && finalTab && mutations.length &&
               !checkpoint.browserEffects?.length && mutations.every((call) => call.name === 'browser_control' &&
                 (call.args?.action === 'select_ref' || (call.args?.action === 'fill_ref' && call.args.pressEnter !== true) ||
                   (browserEffects.draftOnly && call.args?.action === 'fill_fields'))) &&
@@ -2754,6 +2764,10 @@ ${session.rollingSummary}` });
           if (steering.changed) {
             discardObsoleteDraft();
             continue;
+          }
+          if (fieldRows.length) {
+            (assistantMsg.requirements ??= []).push(...fieldRows);
+            results.push(...fieldRows.map((row) => row.passed));
           }
           if (directTextTurn && !pendingContent && assistantMsg.requirements && !projectRetryBlocked &&
               !planModeActive && !unresolvedExternalAction && !removals.includes(false) && !incompletePatch && !projectChecks.length &&
@@ -2817,6 +2831,8 @@ ${session.rollingSummary}` });
               assistantMsg.content = tabReview.notice;
             } else if (handoffOrigin && checkpoint.handedOffAction) {
               assistantMsg.content = '还没核实原标签页的操作结果。继续时只核对原回执，不会重复执行。';
+            } else if (fieldRows.some((row) => !row.passed)) {
+              assistantMsg.content = '还有字段未通过核对。请回到原标签页，继续时只补未通过的字段。';
             } else if (receipts.includes(false) && status === 'needs_verification') {
               assistantMsg.content = '没有核实到本次操作的成功回执。请先查看原页面或历史记录，避免重复提交。';
             }
@@ -3112,10 +3128,8 @@ ${session.rollingSummary}` });
                 result = await tabReview.read();
               } else {
                 if (browserEffects.draftOnly && action === 'click_ref') throw new Error('草稿任务仅允许读取和填写。');
-                const ref = String(parsedArgs.ref || '').replace(/^@/, '');
-                if (!/^t[1-9]\d{0,2}$/.test(ref) || (action !== 'fill_ref' && action !== 'click_ref')) throw new Error('请使用当前读取结果中的控件编号。');
-                const inspected = await tabReview.inspect(action, ref, parsedArgs.receiptText);
-                const { preview, receipt } = inspected;
+                const inspected = await tabReview.inspect(parsedArgs);
+                const { preview } = inspected;
                 if (preview.login) {
                   callEntry.status = 'error';
                   callEntry.result = preview.text;
@@ -3124,13 +3138,11 @@ ${session.rollingSummary}` });
                   break;
                 }
                 if (steering.changed) throw new Error('补充要求已更新，原标签页操作已撤回。');
-                if (preview.blocked || !preview.proof) throw new Error(preview.text);
-                const value = action === 'fill_ref' && typeof parsedArgs.text === 'string' ? parsedArgs.text : undefined;
-                if (value && value.length > 20000) throw new Error('要填写的内容超过 20000 字符，未执行填写。');
-                if (action === 'fill_ref' && value === undefined) throw new Error('请提供要填写的文字。');
+                if (preview.blocked || preview.notExecuted || !preview.proof) throw new Error(preview.text);
                 const approval: ApprovalRequest = {
-                  id: randomUUID(), sessionId: session.id, toolName: tc.name, title: '确认在已授权标签页操作',
-                  detail: preview.text + (action === 'fill_ref' ? '\n填写 ' + (value ?? '') : '\n预期回执 ' + receipt),
+                  id: randomUUID(), sessionId: session.id, toolName: tc.name,
+                  title: action === 'click_ref' ? '确认在已授权标签页操作' : '确认填写原标签页',
+                  detail: inspected.detail,
                   riskLevel: 'high', createdAt: Date.now()
                 };
                 callEntry.status = 'awaiting_approval';
@@ -3141,7 +3153,7 @@ ${session.rollingSummary}` });
                 if (steering.changed) throw new Error('补充要求已更新，原标签页操作已撤回。');
                 if (!approved) throw new Error(this.approvalStopReason || '用户拒绝了此次操作。');
                 actionAttempted = checkpoint.actionAttempted = true;
-                result = await tabReview.dispatch(action, ref, value, inspected);
+                result = await inspected.dispatch();
               }
               callEntry.status = result.blocked ? 'error' : 'done';
               if (!result.blocked) markTool(mutating);

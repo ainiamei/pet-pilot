@@ -2,15 +2,20 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
 type Command = {
-  action: 'snapshot' | 'inspect' | 'fill_ref' | 'click_ref';
+  action: 'snapshot' | 'inspect' | 'inspect_fields' | 'fill_fields' | 'click_ref';
   ref?: string;
-  text?: string;
+  fields?: Array<{ ref: string; text: string }>;
+  fillId?: string;
   proof?: string;
   receipt?: string;
   receiptId?: string;
 };
 type Reply = {
   text: string;
+  fieldTargets?: Array<{ ref: string; label: string }>;
+  labels?: string[];
+  fillId?: string;
+  fieldChecks?: boolean[];
   proof?: string;
   receiptId?: string;
   effect?: 'submit' | 'navigate' | 'click';
@@ -31,6 +36,47 @@ const port = 43782;
 const secret = () => randomBytes(32).toString('hex');
 const extensionOrigin = /^chrome-extension:\/\/[a-p]{32}$/;
 const limit = 192 * 1024;
+const isId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
+const isLabel = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= 100 && !/[\r\n]/.test(value);
+
+function fieldEvidence(command: Command, input: Record<string, unknown>): Partial<Reply> {
+  if (input.blocked || input.login || input.notExecuted) return {};
+  const { fillId, labels, fieldChecks, fieldTargets } = input;
+  if (
+    command.action === 'inspect_fields' &&
+    isId(fillId) &&
+    fillId !== command.fillId &&
+    Array.isArray(labels) &&
+    labels.length === command.fields?.length &&
+    labels.every(isLabel) &&
+    new Set(labels).size === labels.length
+  )
+    return { fillId, labels };
+  const matched = isId(fillId) && command.fillId === fillId;
+  if (command.action === 'inspect' && matched) return { fillId };
+  if (command.action !== 'snapshot') return {};
+  const reply: Partial<Reply> = {};
+  if (Array.isArray(fieldTargets) && fieldTargets.length <= 120) {
+    reply.fieldTargets = fieldTargets.flatMap((target) =>
+      typeof target?.ref === 'string' && /^t[1-9]\d{0,2}$/.test(target.ref) && isLabel(target.label)
+        ? [{ ref: target.ref, label: target.label }]
+        : []
+    );
+  }
+  if (
+    matched &&
+    Array.isArray(fieldChecks) &&
+    fieldChecks.length > 0 &&
+    fieldChecks.length <= 12 &&
+    fieldChecks.every((check) => typeof check === 'boolean')
+  ) {
+    reply.fillId = fillId;
+    reply.fieldChecks = fieldChecks;
+  }
+  return reply;
+}
 
 function equals(actual: unknown, expected?: string) {
   return (
@@ -183,6 +229,7 @@ export class TabHandoff {
           receipt &&
           (action === 'inspect' || (action === 'snapshot' && receiptId && receiptId === input.receiptId));
         pending.finish({
+          ...fieldEvidence(pending.command, input),
           text: input.text.slice(0, 14000),
           effect:
             action === 'inspect' &&
@@ -190,12 +237,7 @@ export class TabHandoff {
               ? input.effect
               : undefined,
           receiptId:
-            acceptsReceipt &&
-            !input.blocked &&
-            !input.notExecuted &&
-            !input.login &&
-            typeof input.receiptId === 'string' &&
-            /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(input.receiptId)
+            acceptsReceipt && !input.blocked && !input.notExecuted && !input.login && isId(input.receiptId)
               ? input.receiptId
               : undefined,
           proof: typeof input.proof === 'string' ? input.proof.slice(0, 8192) : undefined,

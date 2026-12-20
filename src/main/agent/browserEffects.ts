@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { BrowserEvidencePage, SemanticBrowserEngine } from '../drivers/browserEngine';
 import type { BrowserCheck, BrowserEffectRecord, BrowserProfile } from '../../shared/types';
 import { newSubmissionReceipts, sameEvidenceTarget, type EvidenceTarget } from './browserEvidenceReview';
+import { tokenizeOutputLiterals } from './outputContentIntent';
 
 export const BROWSER_EFFECT_LABEL = /提交|确认发送|发送|发布|立即支付|上传|删除|转账|确认订单|儲存|上傳|發送|\b(send|submit|publish|upload|pay|delete|place order)\b/i;
 export const BROWSER_ENTER = /(?:^|\+)(?:enter|return)$/i;
@@ -16,25 +17,69 @@ export function browserDraftOnly(request: string): boolean {
 
 export const DRAFT_SUBMISSION_BLOCKED = '用户明确要求只填写草稿或禁止提交。已拦截提交操作，可以继续填写并核对字段。';
 
-export function draftFieldInstruction(request: string, label: string): { preserve: true } | { expected: string } | undefined {
-  const field = label.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (!field) return;
-  const named = `[「『“"']?${field}[」』”"']?`;
-  const preserve = new RegExp([
-    `(?:保留|保持)\\s*${named}\\s*(?:原样|不变|原值)`,
-    `${named}\\s*(?:保持不变|保留原样)`,
-    `\\b(?:leave|keep)\\s+(?:the\\s+)?${named}\\s+(?:unchanged|as is)\\b`
-  ].join('|'), 'i');
-  if (preserve.test(request)) return { preserve: true };
-  const start = '(?:^|[，、；。！？,;!?\\n]|\\.\\s)\\s*';
-  const chinese = `${named}\\s*(?:填写为|填入|填为|填写|填|选择|选|设为|改为|输入)`;
-  const english = `(?:set|change|fill)\\s+(?:the\\s+)?${named}\\s+(?:to|with)`;
-  const quoted = `[「『“"']([^\\r\\n]+?)[」』”"']`;
-  const unquoted = '([^\\r\\n]+?)(?=\\s*(?:[，、；。！？;!?\\n]|[,\\.]\\s|\\.$|$))';
-  const assignment = new RegExp(`${start}(?:${chinese}|${english})\\s*(?:${quoted}|${unquoted})`, 'i');
-  const match = assignment.exec(request);
-  const value = (match?.[1] ?? match?.[2])?.trim();
-  return value ? { expected: value } : undefined;
+export function draftFieldInstruction(
+  request: string,
+  label: string
+): { preserve: true } | { expected: string } | undefined {
+  const name = label.trim();
+  if (!name || /[\0\x01]/u.test(name)) return;
+
+  // Split only outside literal values. A quote matching this label can also
+  // occupy the field position, but its contents must never become an instruction.
+  const { masked, quotes } = tokenizeOutputLiterals(request);
+  const text = masked
+    // Never treat the rest of an unmatched or multiline quote as editable fields.
+    .replace(/(?:[“”‘’「」『』"\x60]|(?<!\w)').*$/su, '\0')
+    .replace(/\0(\d+)\0/gu, (token, id: string) =>
+      quotes[Number(id)].slice(1, -1) === name ? '\x01' : token
+    )
+    .replace(/(?:并且?|然后|同时)(?=保留|保持|别改|不要改|不要修改)/gu, '，');
+  const field = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const named = '(?:' + field + '|\\x01)';
+  const preserve = new RegExp(
+    '^(?:' +
+      [
+        '(?:保留|保持)\\s*' + named + '\\s*(?:原样|不变|原值)?',
+        '(?:不要|别|勿|禁止|不得)\\s*(?:修改|改动|更改|改|动|填写?|覆盖)\\s*' + named,
+        named + '\\s*(?:保持不变|保留原样|不变|不改|不要改动|不要修改)',
+        '(?:leave|keep)\\s+(?:the\\s+)?' + named + '\\s+(?:unchanged|as is)',
+        "(?:do not|don't|never)\\s+(?:change|edit|modify)\\s+(?:the\\s+)?" + named
+      ].join('|') +
+      ')$',
+    'iu'
+  );
+  const chinese =
+    '(?:把|将|在)?\\s*(?:(?:原|当前|已授权的)?(?:网页|页面|标签页|表单)的)?' +
+    named +
+    '\\s*(?:填写[为成]?|填[为入成]?|选择?|设为|改[为成]|输入)';
+  const english = '(?:set|change|fill)\\s+(?:the\\s+)?' + named + '\\s+(?:to|with)\\s+';
+  const assignment = new RegExp('^(?:' + chinese + '|' + english + ')', 'iu');
+  let expected: string | undefined;
+  for (const sentence of text.split(/[。；！;!\n]|\.(?=\s|$)/u)) {
+    if (/[?？]|^\s*(?:例如|比如|示例|如果|假如|假设|如何|怎么|是否|if\b|for example\b)/iu.test(sentence))
+      continue;
+    for (const part of sentence.split(/[，、]|,(?=\s|\p{Script=Han})/u)) {
+      const clause = part
+        .trim()
+        .replace(/^(?:请(?:帮我|务必)?|帮我|务必|然后|再|please\s+|and\s+|then\s+)\s*/iu, '');
+      if (preserve.test(clause)) return { preserve: true };
+      if (expected !== undefined) continue;
+      const prefix = assignment.exec(clause);
+      if (!prefix) continue;
+      const value = clause
+        .slice(prefix[0].length)
+        .replace(
+          /(?:(?:并且?|然后|再)(?:提交|发送|发布)(?:表单|申请|订单)?|\band\s+submit(?:\s+the\s+form)?)$/iu,
+          ''
+        )
+        .trim();
+      const token = /^\0(\d+)\0$/u.exec(value);
+      if (token) expected = quotes[Number(token[1])].slice(1, -1);
+      else if (value === '\x01') expected = name;
+      else if (value && !/[\0\x01“”「」『』"]/u.test(value)) expected = value;
+    }
+  }
+  return expected === undefined ? undefined : { expected };
 }
 
 export function isReceiptTab(browser: SemanticBrowserEngine, originTabId?: string): boolean {

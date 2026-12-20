@@ -21,17 +21,27 @@ const target = (grant) => ({ tab: grant.tab, sessionId: grant.sessionId });
 const reject = (text) => ({ text, blocked: true, notExecuted: true });
 
 // Only this bundled function is injected into Chrome's extension world.
-function operate(command, origin, epoch, navigation) {
+async function operate(command, origin, epoch, navigation, sessionId) {
   const refused = (text) => ({ blocked: true, notExecuted: true, text });
   if (location.origin !== origin) return refused('页面已离开授权站点。');
-  const state = (globalThis.petPilotHandoff ??= { refs: new Map(), accounts: [] });
+  if (globalThis.petPilotHandoff?.sessionId !== sessionId) {
+    globalThis.petPilotHandoff = { sessionId, refs: new Map(), accounts: [] };
+  }
+  const state = globalThis.petPilotHandoff;
+  const plan = state.plan;
+  delete state.plan;
   const normalize = (text) => (text || '').normalize('NFC').trim().replace(/\s+/g, ' ');
   const trim = (text) => normalize(text).slice(0, 100);
   const label = (node) =>
     trim(
       node.getAttribute('aria-label') ||
         [...(node.labels || [])].map((item) => item.innerText).join(' ') ||
-        node.innerText ||
+        (node.getAttribute('aria-labelledby') || '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((id) => document.getElementById(id)?.textContent)
+          .join(' ') ||
+        (!(node instanceof HTMLTextAreaElement) && node.innerText) ||
         node.getAttribute('title') ||
         node.getAttribute('placeholder') ||
         node.getAttribute('name')
@@ -80,70 +90,179 @@ function operate(command, origin, epoch, navigation) {
     }
     return false;
   };
-  const isLogin = [
-    ...document.querySelectorAll('input[type=password],input[autocomplete=one-time-code]')
-  ].some(visible);
-  if (isLogin) {
+  const isLogin = () =>
+    [...document.querySelectorAll('input[type=password],input[autocomplete=one-time-code]')].some(visible);
+  if (isLogin()) {
     state.refs.clear();
     delete state.dispatched;
+    delete state.batch;
     return { ...refused('请在授权的原标签页完成登录或验证，然后从检查点继续。'), login: true };
   }
   // Keep exact nodes and full comparison values in Chrome's isolated extension world.
   // The accessible name often stays fixed while the selected account changes.
-  const accounts = [];
-  const keys = ['data-account', 'data-account-id', 'data-recipient', 'data-recipient-id'];
-  const candidates = document.querySelectorAll(
-    'select, button, input, textarea, [role="button"], [data-account], [data-account-id], ' +
-      '[data-recipient], [data-recipient-id], [aria-label], [aria-labelledby]'
-  );
-  for (const item of candidates) {
-    if (item.matches('input[type="password"], input[type="hidden"], input[type="file"]')) continue;
-    const name = label(item);
-    const labelledBy = (item.getAttribute('aria-labelledby') || '')
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((id) => document.getElementById(id)?.textContent)
-      .join(' ')
-      .trim();
-    const metadata = [name, labelledBy, item.id, item.name, item.autocomplete].join(' ');
-    if (
-      !keys.some((key) => item.hasAttribute(key)) &&
-      !/account|账号|账户|用户名|username|profile|recipient|收件人|接收人/i.test(metadata)
-    )
-      continue;
-    if (/password|one-time|密码|验证码|信用卡|\bcc-/i.test(metadata) || !visible(item)) continue;
-    const selected =
-      item instanceof HTMLSelectElement
-        ? [...item.selectedOptions].map((option) => [option.value, option.label])
-        : undefined;
-    const text = selected ? selected.map(([, title]) => title).join(', ') : item.innerText;
-    const value = typeof item.value === 'string' ? item.value : '';
-    const showValue = selected || item instanceof HTMLInputElement || item instanceof HTMLTextAreaElement;
-    const detail = [...new Set([name || trim(labelledBy), trim(text), showValue ? trim(value) : ''])]
-      .filter(Boolean)
-      .join(' ');
-    const identity = JSON.stringify([
-      name,
-      labelledBy,
-      text,
-      value,
-      selected,
-      item.checked,
-      item.getAttribute('aria-valuetext'),
-      item.getAttribute('aria-checked'),
-      item.getAttribute('aria-selected'),
-      ...keys.map((key) => item.getAttribute(key))
-    ]);
-    accounts.push({ node: item, identity, detail });
-  }
-  const sameAccounts = (prior) =>
-    prior.length === accounts.length &&
-    accounts.every(
+  const readAccounts = () => {
+    const accounts = [];
+    const keys = ['data-account', 'data-account-id', 'data-recipient', 'data-recipient-id'];
+    const candidates = document.querySelectorAll(
+      'select, button, input, textarea, [role="button"], [data-account], [data-account-id], ' +
+        '[data-recipient], [data-recipient-id], [aria-label], [aria-labelledby]'
+    );
+    for (const item of candidates) {
+      if (item.matches('input[type="password"], input[type="hidden"], input[type="file"]')) continue;
+      const name = label(item);
+      const labelledBy = (item.getAttribute('aria-labelledby') || '')
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((id) => document.getElementById(id)?.textContent)
+        .join(' ')
+        .trim();
+      const metadata = [name, labelledBy, item.id, item.name, item.autocomplete].join(' ');
+      if (
+        !keys.some((key) => item.hasAttribute(key)) &&
+        !/account|账号|账户|用户名|username|profile|recipient|收件人|接收人/i.test(metadata)
+      )
+        continue;
+      if (/password|one-time|密码|验证码|信用卡|\bcc-/i.test(metadata) || !visible(item)) continue;
+      const selected =
+        item instanceof HTMLSelectElement
+          ? [...item.selectedOptions].map((option) => [option.value, option.label])
+          : undefined;
+      const text = selected ? selected.map(([, title]) => title).join(', ') : item.innerText;
+      const value = typeof item.value === 'string' ? item.value : '';
+      const showValue = selected || item instanceof HTMLInputElement || item instanceof HTMLTextAreaElement;
+      const detail = [...new Set([name || trim(labelledBy), trim(text), showValue ? trim(value) : ''])]
+        .filter(Boolean)
+        .join(' ');
+      const identity = JSON.stringify([
+        name,
+        labelledBy,
+        text,
+        value,
+        selected,
+        item.checked,
+        item.getAttribute('aria-valuetext'),
+        item.getAttribute('aria-checked'),
+        item.getAttribute('aria-selected'),
+        ...keys.map((key) => item.getAttribute(key))
+      ]);
+      accounts.push({ node: item, identity, detail });
+    }
+    return accounts;
+  };
+  const accounts = readAccounts();
+  const sameAccounts = (prior, current = accounts) =>
+    prior.length === current.length &&
+    current.every(
       ({ node, identity }, index) => node === prior[index].node && identity === prior[index].identity
     );
+  const accountDetails = () => {
+    const details = accounts.slice(0, 20).map((item) => item.detail);
+    if (accounts.length > details.length)
+      details.push('另有 ' + (accounts.length - details.length) + ' 项账号或收件人信息。');
+    return details;
+  };
+  // Capture the destination and every associated control once per form.
+  const formScope = (node) => node.form || node.closest('form,[role=form],dialog,[role=dialog]') || document;
+  const capture = (node) => {
+    const form = node.form || node.closest('form');
+    const destination =
+      node instanceof HTMLAnchorElement
+        ? node.href
+        : (node.hasAttribute('formaction') && node.formAction) || form?.action || location.href;
+    if (new URL(destination, location.href).origin !== origin) return undefined;
+    // Sensitive values never leave the isolated world. Include controls linked
+    // via form=, not just descendants. Compare both node identity and value.
+    const controls = form
+      ? [...form.elements]
+      : [...formScope(node).querySelectorAll('input,select,textarea,[contenteditable=true]')];
+    if (!controls.includes(node)) controls.push(node);
+    const inputs = controls.map((field) => ({
+      field,
+      value: field.value,
+      contents: JSON.stringify([
+        field.type,
+        field.name,
+        field.id,
+        field.checked,
+        field.disabled,
+        field.readOnly,
+        field.autocomplete,
+        field.getAttribute('aria-label'),
+        field.getAttribute('aria-checked'),
+        field.isContentEditable ? field.innerText : null,
+        field.files && [...field.files].map((file) => [file.name, file.size, file.lastModified]),
+        field.selectedOptions && [...field.selectedOptions].map((item) => [item.value, item.label])
+      ])
+    }));
+    const routing = JSON.stringify([
+      destination,
+      node.formMethod,
+      node.formTarget,
+      node.target,
+      form?.method,
+      form?.target,
+      form?.enctype,
+      node.formEnctype,
+      node.formNoValidate
+    ]);
+    return { form, destination, inputs, routing };
+  };
+  const matches = (prior, current) =>
+    prior.form === current?.form &&
+    prior.routing === current?.routing &&
+    prior.inputs.length === current.inputs.length &&
+    prior.inputs.every(({ field, contents, value }, index) => {
+      const item = current.inputs[index];
+      return item.field === field && item.contents === contents && item.value === value;
+    });
+  const isTextField = (node) =>
+    node instanceof HTMLTextAreaElement ||
+    (node instanceof HTMLInputElement &&
+      ['text', 'search', 'email', 'number', 'tel', 'url', 'date'].includes(node.type));
+  const validField = ({ node, name, form, destination, scope }) =>
+    isTextField(node) &&
+    visible(node) &&
+    !node.readOnly &&
+    !node.matches(':disabled') &&
+    !node.closest('[inert],[aria-disabled=true],[aria-readonly=true]') &&
+    node.form === form &&
+    formScope(node) === scope &&
+    (form?.action || location.href) === destination &&
+    name &&
+    name === label(node) &&
+    !/password|passcode|one-time|密码|口令|验证码|信用卡|银行卡|\bcc-|card[-_ ]?number|(?:^|[^a-z])(?:otp|cvc|cvv)(?:[^a-z]|$)/i.test(
+      [name, node.autocomplete, node.name, node.id, node.placeholder].join(' ')
+    );
+  // Input listeners can also silently clear siblings the user did not approve
+  // editing. Keep their identities and original values local to this document.
+  const otherFields = (context, items) =>
+    context.inputs.filter(
+      ({ field }) =>
+        !items.some(({ node }) => node === field) &&
+        visible(field) &&
+        field.matches(
+          'input:not([type=button],[type=submit],[type=reset]),textarea,select,[contenteditable=true]'
+        )
+    );
+  const verifyFields = (id) => {
+    const batch = state.batch;
+    if (
+      !id ||
+      !batch ||
+      batch.id !== id ||
+      batch.url !== location.href ||
+      !sameAccounts(batch.accounts) ||
+      batch.expires < Date.now()
+    )
+      return;
+    const current = capture(batch.items[0].node);
+    if (!current || !matches(batch.others, { ...current, inputs: otherFields(current, batch.items) })) return;
+    return batch.items.map((item) => Boolean(validField(item) && item.node.value === item.text));
+  };
   const expected = normalize(command.receipt);
   const accountValues = () => JSON.stringify(accounts.map((account) => account.identity));
   if (command.action === 'snapshot') {
+    const fieldChecks = verifyFields(command.fillId);
     const body = document.body?.innerText || '';
     // Compare to the dispatch first. A plain observation must not reset the
     // baseline of a pending action to whichever account is currently shown.
@@ -183,6 +302,11 @@ function operate(command, origin, epoch, navigation) {
       return '@' + ref + ' ' + node.tagName.toLowerCase() + ' ' + label(node);
     });
     return {
+      fieldTargets: [...state.refs].flatMap(([ref, item]) =>
+        item.label && isTextField(item.node) ? [{ ref, label: item.label }] : []
+      ),
+      fieldChecks,
+      fillId: fieldChecks ? command.fillId : undefined,
       receiptId: verified ? dispatched.id : undefined,
       text: [document.title, location.origin, ...lines, body.slice(0, 4200)].join('\n')
     };
@@ -190,6 +314,135 @@ function operate(command, origin, epoch, navigation) {
   if (state.url !== location.href || !sameAccounts(state.accounts)) {
     state.refs.clear();
     return refused('账号、收件人或页面已变化。请重新读取网页。');
+  }
+  // Keep requested values only in the isolated world. The approval token
+  // commits to the ordered nodes, intended edits, and the whole original form.
+  if (command.action === 'inspect_fields') {
+    const fields = command.fields;
+    if (
+      !Array.isArray(fields) ||
+      !fields.length ||
+      fields.length > 12 ||
+      (command.fillId && !verifyFields(command.fillId))
+    ) {
+      return refused('请重新读取原表单，核对填写目标。');
+    }
+    const items = command.fillId ? [...state.batch.items] : [];
+    const edits = [];
+    const labels = [];
+    let size = 0;
+    for (const field of fields) {
+      const observed = state.refs.get(field?.ref);
+      if (!observed || observed.epoch !== epoch || typeof field.text !== 'string') {
+        return refused('请使用本次读取的控件编号和文字。');
+      }
+      const { node, label: name } = observed;
+      const form = node.form;
+      const destination = form?.action || location.href;
+      const item = { node, name, form, destination, scope: formScope(node), text: field.text };
+      size += field.text.length;
+      if (
+        size > 20000 ||
+        !validField(item) ||
+        new URL(destination).origin !== origin ||
+        labels.includes(name) ||
+        (items.length && items[0].scope !== item.scope) ||
+        accounts.some((account) => account.node === node) ||
+        [...state.refs.values()].some(
+          (ref) => ref.node !== node && ref.node.form === form && isTextField(ref.node) && ref.label === name
+        )
+      ) {
+        return refused('请检查目标是否可填写、名称唯一且属于同一表单。账号、收件人和敏感字段需手动确认。');
+      }
+      const previous = items.find((target) => target.node === node || target.name === name);
+      if (previous && (previous.node !== node || previous.name !== name))
+        return refused('原填写目标或要求已变化。请先核对原表单。');
+      if (previous) items[items.indexOf(previous)] = item;
+      else items.push(item);
+      edits.push(item);
+      labels.push(name);
+    }
+    if (items.length > 12 || !items.every(validField)) return refused('请核对原表单和字段数量。');
+    for (const { node, text } of edits) {
+      const probe = node.cloneNode(false);
+      probe.value = text;
+      if (probe.value !== text || (node.maxLength >= 0 && text.length > node.maxLength))
+        return refused('有字段的格式或长度不符合输入要求，未执行填写。');
+    }
+    for (const { node } of edits) {
+      if (!exposed(node)) node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      if (!exposed(node)) return refused('有字段被遮挡，未执行填写。');
+    }
+    const context = capture(items[0].node);
+    if (
+      !context ||
+      context.form !== items[0].form ||
+      !items.every(({ node }) => context.inputs.some(({ field }) => field === node)) ||
+      !sameAccounts(accounts, readAccounts())
+    )
+      return refused('表单或账号已变化，请重新读取。');
+    const proof = crypto.randomUUID();
+    const fillId = crypto.randomUUID();
+    state.plan = { proof, fillId, context, epoch, edits, items, expires: Date.now() + 5 * 60_000 };
+    return { proof, fillId, labels, text: [location.origin, ...accountDetails()].join('\n') };
+  }
+  if (command.action === 'fill_fields') {
+    if (
+      !plan ||
+      plan.fillId !== command.fillId ||
+      plan.proof !== command.proof ||
+      plan.epoch !== epoch ||
+      plan.expires < Date.now() ||
+      command.fields !== undefined
+    ) {
+      return refused('审批已失效，未执行填写。');
+    }
+    const { context, items, edits } = plan;
+    const unchanged = () =>
+      !document.hidden &&
+      !isLogin() &&
+      state.url === location.href &&
+      sameAccounts(accounts, readAccounts()) &&
+      items.every(validField) &&
+      matches(context, capture(items[0].node));
+    const reveal = (node) => {
+      if (!exposed(node)) node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      return exposed(node);
+    };
+    if (!unchanged() || !edits.every(({ node }) => reveal(node)) || !unchanged())
+      return refused('表单、控件或原值已变化，未执行填写。');
+    state.batch = {
+      id: plan.fillId,
+      items,
+      others: { ...context, inputs: otherFields(context, items) },
+      form: context.form,
+      destination: context.destination,
+      accounts,
+      url: location.href,
+      expires: Date.now() + 15 * 60_000
+    };
+    const interrupted = () => ({
+      blocked: true,
+      text: '表单在填写中发生变化。请重新读取原表单，逐项核对后只补缺失字段。'
+    });
+    for (const { node, text } of edits) {
+      if (node.value === text) continue;
+      if (!reveal(node) || !unchanged()) return interrupted();
+      const prototype =
+        node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const input = context.inputs.find(({ field }) => field === node);
+      if (!input) return interrupted();
+      input.value = text;
+      Object.getOwnPropertyDescriptor(prototype, 'value').set.call(node, text);
+      if (node.value !== text) return interrupted();
+      for (const event of ['input', 'change']) {
+        node.dispatchEvent(new Event(event, { bubbles: true }));
+        // Let framework handlers finish queued control updates before the next edit.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (!unchanged()) return interrupted();
+      }
+    }
+    return { text: '已处理填写请求。请重新读取表单逐项核对，暂未点击提交。' };
   }
   const observed = state.refs.get(command.ref || '');
   const approval = observed?.approval;
@@ -209,12 +462,20 @@ function operate(command, origin, epoch, navigation) {
     node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
   }
   if (!exposed(node)) return refused('目标控件已被遮挡或移出可见区域。请重新读取网页。');
-  const form = node.form || node.closest('form');
-  const destination =
-    node instanceof HTMLAnchorElement
-      ? node.href
-      : (node.hasAttribute('formaction') && node.formAction) || form?.action || location.href;
-  if (new URL(destination, location.href).origin !== origin) return refused('目标已离开授权站点。');
+  const context = capture(node);
+  if (!context) return refused('目标已离开授权站点。');
+  const { form, destination } = context;
+  if (command.fillId) {
+    const checks = verifyFields(command.fillId);
+    if (
+      !checks?.every(Boolean) ||
+      state.batch.form !== form ||
+      formScope(node) !== state.batch.items[0].scope ||
+      (form && state.batch.destination !== destination)
+    ) {
+      return refused('当前表单或内容与已核验的填写不符，请重新读取。');
+    }
+  }
   if (
     command.receipt !== undefined &&
     (!expected ||
@@ -225,51 +486,10 @@ function operate(command, origin, epoch, navigation) {
   ) {
     return refused('回执文字无效或点击前已在页面出现。未执行点击。');
   }
-  // Sensitive values never leave the isolated world. Include controls linked
-  // via form=, not just descendants. Compare both node identity and value.
-  const controls = form
-    ? [...form.elements]
-    : [
-        ...(node.closest('[role=form],dialog,[role=dialog]') || document).querySelectorAll(
-          'input,select,textarea,[contenteditable=true]'
-        )
-      ];
-  if (!controls.includes(node)) controls.push(node);
-  const inputs = controls.map((field) => ({
-    field,
-    contents: JSON.stringify([
-      field.type,
-      field.name,
-      field.value,
-      field.checked,
-      field.disabled,
-      field.readOnly,
-      field.autocomplete,
-      field.getAttribute('aria-label'),
-      field.getAttribute('aria-checked'),
-      field.isContentEditable ? field.innerText : null,
-      field.files && [...field.files].map((file) => [file.name, file.size, file.lastModified]),
-      field.selectedOptions && [...field.selectedOptions].map((item) => [item.value, item.label])
-    ])
-  }));
-  const routing = JSON.stringify([
-    destination,
-    node.formMethod,
-    node.formTarget,
-    node.target,
-    form?.method,
-    form?.target,
-    form?.enctype,
-    node.formEnctype,
-    node.formNoValidate
-  ]);
   if (command.action === 'inspect') {
     const proof = crypto.randomUUID();
     const receiptId = expected ? crypto.randomUUID() : undefined;
-    observed.approval = { proof, routing, form, inputs, receiptId, expected };
-    const details = accounts.slice(0, 20).map((item) => item.detail);
-    if (accounts.length > details.length)
-      details.push('另有 ' + (accounts.length - details.length) + ' 项账号或收件人信息。');
+    observed.approval = { proof, context, receiptId, expected, fillId: command.fillId };
     const effect =
       node instanceof HTMLAnchorElement
         ? 'navigate'
@@ -277,7 +497,13 @@ function operate(command, origin, epoch, navigation) {
             /发送|提交|确认下单|发布|\b(?:send|submit|publish|place order)\b/i.test(label(node))
           ? 'submit'
           : 'click';
-    return { text: [location.origin, label(node), ...details].join('\n'), proof, receiptId, effect };
+    return {
+      text: [location.origin, label(node), ...accountDetails()].join('\n'),
+      proof,
+      receiptId,
+      effect,
+      fillId: command.fillId
+    };
   }
   if (
     !approval ||
@@ -285,36 +511,10 @@ function operate(command, origin, epoch, navigation) {
     approval.receiptId !== command.receiptId ||
     approval.expected !== expected ||
     (command.action === 'click_ref') !== Boolean(expected) ||
-    approval.routing !== routing ||
-    approval.form !== form ||
-    approval.inputs.length !== inputs.length ||
-    inputs.some(
-      ({ field, contents }, i) =>
-        approval.inputs[i].field !== field || approval.inputs[i].contents !== contents
-    )
+    approval.fillId !== command.fillId ||
+    !matches(approval.context, context)
   ) {
     return refused('审批与当前表单、目标或操作不匹配。未执行操作。');
-  }
-  if (command.action === 'fill_ref') {
-    const allowedTypes = ['text', 'search', 'email', 'number', 'tel', 'url', 'date'];
-    if (
-      !(
-        node instanceof HTMLTextAreaElement ||
-        (node instanceof HTMLInputElement && allowedTypes.includes(node.type))
-      ) ||
-      node.readOnly ||
-      /password|one-time|密码|验证码|信用卡|\bcc-/i.test(label(node) + ' ' + node.autocomplete)
-    ) {
-      return refused('目标字段无法安全填写。');
-    }
-    const prototype =
-      node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(prototype, 'value').set.call(node, command.text || '');
-    node.dispatchEvent(new Event('input', { bubbles: true }));
-    node.dispatchEvent(new Event('change', { bubbles: true }));
-    return node.value === command.text
-      ? { text: '已填写并读回目标字段。' }
-      : { blocked: true, text: '填写后值与要求不符，请重新读取。' };
   }
   if (
     command.action !== 'click_ref' ||
@@ -364,7 +564,7 @@ async function perform(grant, command) {
     const [reply] = await chrome.scripting.executeScript({
       target: { tabId: grant.tab, frameIds: [0] },
       func: operate,
-      args: [command, grant.origin, processId + ':' + focusEpoch, navigation]
+      args: [command, grant.origin, processId + ':' + focusEpoch, navigation, grant.sessionId]
     });
     if (!reply?.result) return { blocked: true, text: '没有读取到授权页面。' };
     const { redirect: next, ...result } = reply.result;

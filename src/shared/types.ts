@@ -449,6 +449,7 @@ export interface TaskCheckpoint {
   completedPatchFiles?: string[];
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
   handedOffAction?: { receipt?: string; receiptId?: string; submit?: boolean };
+  handedOffFields?: { fillId: string; labels: string[]; required: string[]; revisions: string[] };
   handedOffReceipts?: Array<{ receipt: string; submit?: boolean }>;
   weChatDispatch?: WeChatDispatch;
   imDispatches?: ImDispatchRecord[];

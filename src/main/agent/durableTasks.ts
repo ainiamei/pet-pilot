@@ -120,6 +120,7 @@ function safeAutomaticRetry(job: StoredTask, checkpoint: AgentSession['checkpoin
     !checkpoint.project?.receipts.some((row) => row.status !== 'missing') &&
     !checkpoint.workflow &&
     !checkpoint.handedOffAction &&
+    !checkpoint.handedOffFields &&
     !checkpoint.weChatDispatch &&
     !checkpoint.imDispatches?.length &&
     !checkpoint.browserEffects?.length &&

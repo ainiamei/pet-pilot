@@ -20,7 +20,6 @@ module.exports = function registerHandoffReceipts({ test, orchestrate }) {
     const approvals = [];
     const commands = [];
     const writes = [];
-    const fills = [];
     let inspections = 0;
     let durable;
     let atDispatch;
@@ -34,24 +33,20 @@ module.exports = function registerHandoffReceipts({ test, orchestrate }) {
             inspections++;
             const inspectionId = inspections === 1 ? receiptId : randomUUID();
             const navigation = command.ref === 't2';
-            const label = navigation ? '查看申请' : options.fill ? '项目名称' : '提交表单';
+            const label = navigation ? '查看申请' : '提交表单';
             return {
               text: origin + '\n北区\n' + label,
-              effect: navigation ? 'navigate' : (options.effect ?? (options.fill ? undefined : 'submit')),
+              effect: navigation ? 'navigate' : (options.effect ?? 'submit'),
               proof: inspections === 1 ? proof : randomUUID(),
-              receiptId: options.legacy || options.fill ? undefined : inspectionId
+              receiptId: options.legacy ? undefined : inspectionId
             };
           }
-          case 'fill_ref':
-            fills.push(command);
-            return { text: '已核实输入值。' };
           case 'click_ref':
             atDispatch = durable;
             writes.push(command);
             if (options.disconnect) throw new Error('标签页未返回结果。');
             return { text: '已发出点击。' };
           case 'snapshot': {
-            if (options.fill) return { text: '@t1 input 项目名称' };
             const last = writes.at(-1);
             if (!last) return { text: controls };
             return (
@@ -98,7 +93,6 @@ module.exports = function registerHandoffReceipts({ test, orchestrate }) {
       },
       commands,
       writes,
-      fills,
       approvals,
       receiptId,
       proof,
@@ -248,20 +242,6 @@ module.exports = function registerHandoffReceipts({ test, orchestrate }) {
     assert.equal(f.commands.filter((command) => command.action === 'inspect').length, 1);
     assert.equal(session.messages.at(-1).runStatus, 'needs_verification');
     assert.match(session.messages.at(-1).content, /重新加载 PetPilot/);
-  });
-
-  test('11. authorized tab filling still succeeds without a click receipt', async (ctx) => {
-    const f = fixture(ctx, { fill: true });
-    const fill = [['browser_control', { action: 'fill_ref', ref: '@t1', text: '北区' }]];
-    const session = await f.run([snapshot, fill, '已填写。'], '请将原网页的项目名称填为北区。');
-    const answer = session.messages.at(-1);
-    assert.equal(answer.runStatus, 'completed', answer.content);
-    assert.equal(f.approvals.length, 1);
-    assert.equal(f.writes.length, 0);
-    assert.equal(f.fills.length, 1);
-    assert.equal(f.fills[0].text, '北区');
-    assert.equal(f.fills[0].proof, f.proof);
-    assert.equal(f.fills[0].receiptId, undefined);
   });
 
   test('11. authorized tab resumes after a lost click response by checking the original receipt once', async (ctx) => {

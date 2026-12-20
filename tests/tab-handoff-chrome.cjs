@@ -72,6 +72,185 @@ class DevTools {
   }
 }
 
+// Count actual input and submit events in the page, including on replacement
+// controls. The extension's response is deliberately not the test oracle.
+const draftPage = `<!doctype html><html lang="zh"><body>
+  <span data-account-id="north" aria-label="当前账号">North office</span>
+  <form>
+    <input id="project" aria-label="项目名称">
+    <span style="display:inline-block;position:relative">
+      <textarea id="note" aria-label="备注"></textarea>
+      <span id="cover" hidden style="position:absolute;inset:0;background:white"></span>
+    </span>
+    <input id="card" aria-label="信用卡号" autocomplete="cc-number">
+    <button>提交</button>
+    <input id="department" aria-label="部门" value="保留部门">
+  </form>
+  <script>
+    const owner = document.querySelector('[data-account-id]');
+    const cover = document.querySelector('#cover');
+    const note = () => document.querySelector('#note');
+    const project = document.querySelector('#project');
+    let mode;
+    let writes;
+    let submissions;
+    window.prepare = (change) => {
+      owner.dataset.accountId = 'north';
+      cover.hidden = true;
+      document.forms[0].reset();
+      mode = change;
+      writes = [];
+      submissions = 0;
+    };
+    window.mutate = (change) => {
+      if (change === 'replace') note().replaceWith(note().cloneNode(true));
+      if (change === 'cover') cover.hidden = false;
+      if (change === 'switch') owner.dataset.accountId = 'south';
+      if (change === 'edit') note().value = 'edited by page';
+      if (change === 'async') queueMicrotask(() => { note().value = 'edited by page'; });
+    };
+    document.addEventListener('input', (event) => {
+      writes.push(event.target.id);
+      if (event.target === project) window.mutate(mode);
+      if (event.target === note() && mode === 'reset') project.value = '';
+      if (event.target === note() && mode === 'clear') document.querySelector('#department').value = '';
+    });
+    document.addEventListener('submit', (event) => {
+      event.preventDefault();
+      submissions++;
+    });
+    window.observe = () => ({
+      writes, submissions, values: [project.value, note().value, document.querySelector('#card').value]
+    });
+  </script></body></html>`;
+
+async function checkDrafts(tab, command, devtools) {
+  const page = (expression) => devtools.eval(tab.session, expression);
+  const [project, note] = ['年终清单', '需要复核'];
+  const fields = [
+    { ref: 't1', text: project },
+    { ref: 't2', text: note }
+  ];
+  const read = (fillId) => command(tab, { action: 'snapshot', fillId });
+  const inspect = (targets = fields, fillId) =>
+    command(tab, { action: 'inspect_fields', fields: targets, fillId });
+  const fill = ({ proof, fillId }) => command(tab, { action: 'fill_fields', proof, fillId });
+  const observe = async (writes, first = '', second = '') => {
+    assert.deepEqual(await page('window.observe()'), {
+      writes,
+      submissions: 0,
+      values: [first, second, '']
+    });
+  };
+  const prepare = async (change = '') => {
+    await page(`window.prepare(${JSON.stringify(change)})`);
+    const snapshot = await read();
+    assert.deepEqual(snapshot.fieldTargets.slice(0, 2), [
+      { ref: 't1', label: '项目名称' },
+      { ref: 't2', label: '备注' }
+    ]);
+    assert.match(snapshot.text, /@t1 input 项目名称/);
+    assert.match(snapshot.text, /@t2 textarea 备注/);
+    const approval = await inspect();
+    assert.ok(approval.proof && approval.fillId, approval.text);
+    assert.notEqual(approval.proof, approval.fillId);
+    assert.deepEqual(approval.labels, ['项目名称', '备注']);
+    assert.match(approval.text, /North office/);
+    return approval;
+  };
+
+  await page('window.prepare()');
+  assert.match((await read()).text, /@t3 input 信用卡号/);
+  for (const field of [fields[0], { ref: 't3', text: 'dummy' }]) {
+    const rejected = await inspect([fields[0], field]);
+    assert.equal(rejected.proof, undefined);
+    assert.equal(rejected.notExecuted, true, 'Duplicate or sensitive target');
+    await observe([]);
+  }
+  for (const change of ['replace', 'cover', 'switch', 'edit']) {
+    const approval = await prepare();
+    await page(`window.mutate(${JSON.stringify(change)})`);
+    assert.equal((await fill(approval)).notExecuted, true, 'Changed before dispatch: ' + change);
+    await observe([], '', change === 'edit' ? 'edited by page' : '');
+  }
+  console.log('PASS changed accounts, covered or replaced fields and edited values block the entire draft');
+
+  for (const change of ['replace', 'switch', 'edit', 'async']) {
+    const approval = await prepare(change);
+    const partial = await fill(approval);
+    assert.notEqual(partial.notExecuted, true, 'The first input already fired: ' + change);
+    await observe(['project'], project, ['edit', 'async'].includes(change) ? 'edited by page' : '');
+  }
+  console.log('PASS changes triggered by the first input prevent any write to the second field');
+  const cleared = await prepare('clear');
+  assert.equal((await fill(cleared)).blocked, true);
+  assert.equal(await page("document.querySelector('#department').value"), '');
+  await observe(['project', 'note'], project, note);
+  assert.equal((await read(cleared.fillId)).fillId, undefined);
+  const guard = await command(tab, { action: 'inspect', ref: 't4', receipt, fillId: cleared.fillId });
+  assert.equal(guard.notExecuted, true);
+  console.log('PASS a cleared unapproved field invalidates the whole batch and blocks submission');
+
+  const normal = await prepare();
+  const saved = await fill(normal);
+  assert.equal(saved.blocked, false, saved.text);
+  assert.equal((await fill(normal)).notExecuted, true, 'Single-use draft approval');
+  assert.equal((await read(normal.proof)).fillId, undefined);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await read(normal.fillId);
+    assert.equal(result.fillId, normal.fillId);
+    assert.deepEqual(result.fieldChecks, [true, true]);
+    assert.doesNotMatch(result.text, /年终清单|需要复核/);
+  }
+  await observe(['project', 'note'], project, note);
+  await page("window.mutate('switch')");
+  assert.equal((await read(normal.fillId)).fillId, undefined, 'A different account cannot verify the draft');
+  console.log('PASS one approval fills two fields once, and readback stays bound to the original account');
+
+  const reset = await prepare('reset');
+  await fill(reset);
+  await observe(['project', 'note'], '', note);
+  const incomplete = await read(reset.fillId);
+  assert.equal(incomplete.fillId, reset.fillId);
+  assert.deepEqual(incomplete.fieldChecks, [false, true]);
+  const repair = await inspect([fields[0]], reset.fillId);
+  assert.ok(repair.proof && repair.fillId, repair.text);
+  assert.notEqual(repair.proof, reset.proof);
+  assert.equal((await fill(repair)).blocked, false);
+  const repaired = await read(repair.fillId);
+  assert.equal(repaired.fillId, repair.fillId);
+  assert.deepEqual(repaired.fieldChecks, [true, true]);
+  await observe(['project', 'note', 'project'], project, note);
+  console.log('PASS a later reset is detected, and repairing just the missing field never submits');
+  const submission = { ref: 't4', fillId: repair.fillId, receipt };
+  const preview = await command(tab, { ...submission, action: 'inspect' });
+  assert.equal(preview.fillId, repair.fillId);
+  assert.equal(preview.effect, 'submit');
+  await page("window.mutate('edit')");
+  const changed = await command(tab, {
+    ...submission,
+    action: 'click_ref',
+    proof: preview.proof,
+    receiptId: preview.receiptId
+  });
+  assert.equal(changed.notExecuted, true);
+  await observe(['project', 'note', 'project'], project, 'edited by page');
+  assert.equal((await command(tab, { ...submission, action: 'inspect' })).notExecuted, true);
+  console.log('PASS a draft changed before or during submit approval cannot be submitted');
+
+  const beforeCorrection = await prepare();
+  await fill(beforeCorrection);
+  await read(beforeCorrection.fillId);
+  const corrected = await inspect([{ ref: 't1', text: '已更正' }], beforeCorrection.fillId);
+  assert.ok(corrected.fillId && corrected.proof, corrected.text);
+  assert.notEqual(corrected.fillId, beforeCorrection.fillId);
+  assert.equal((await fill(corrected)).blocked, false);
+  assert.equal((await read(beforeCorrection.fillId)).fillId, undefined);
+  assert.deepEqual((await read(corrected.fillId)).fieldChecks, [true, true]);
+  await observe(['project', 'note', 'project'], '已更正', note);
+  console.log('PASS a fresh correction invalidates the old batch without rewriting the unchanged note');
+}
+
 async function run() {
   assert.ok(process.env.PETPILOT_TEST_CHROME, 'Set PETPILOT_TEST_CHROME to a Chrome for Testing executable');
   const root = path.resolve(__dirname, '..');
@@ -84,6 +263,7 @@ async function run() {
   const server = createServer((req, res) => {
     const route = new URL(req.url, 'http://fixture').pathname;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (route === '/draft') return res.end(draftPage);
     if (route === '/login') {
       return res.end(
         '<input type="password" aria-label="Login"><button onclick="location.href=\'/north\'">Sign in</button>'
@@ -263,9 +443,9 @@ async function run() {
     assert.equal(stale.notExecuted, true, 'A changed account requires a new observation before approval');
     assert.equal(stale.proof, undefined);
     await snapshot(north);
-    const inspectDraft = () => command(north, { action: 'inspect', ref: 't4' });
-    const fill = ({ proof }) =>
-      command(north, { action: 'fill_ref', ref: 't4', proof, text: 'private draft' });
+    const inspectDraft = () =>
+      command(north, { action: 'inspect_fields', fields: [{ ref: 't4', text: 'private draft' }] });
+    const fill = ({ proof, fillId }) => command(north, { action: 'fill_fields', proof, fillId });
     const draft = await inspectDraft();
     assert.match(draft.text, /West Office/);
     assert.match(draft.text, /Recipient Green/);
@@ -416,6 +596,7 @@ async function run() {
     console.log(
       'PASS same-origin navigation binds the visible receipt to the approved destination and account'
     );
+    await checkDrafts(await open('/draft'), command, devtools);
   } finally {
     handoff?.close();
     server.close();
