@@ -72,6 +72,15 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
       });
     }
   };
+  const copyExcerpt = async (selector, expected) => {
+    const before = copied.length;
+    const button = selector + ' .quote-copy';
+    await enter(button);
+    await until(() => copied.length > before);
+    assert.deepEqual(copied.slice(before), [expected]);
+    await until(get(selector + ' .quote-actions [role="status"]') + '?.textContent==="已复制"');
+    assert.ok(await js('document.activeElement===' + get(button)));
+  };
   const select = async (start, end = start) => {
     // Select backwards across inline formatting, including selections spanning two messages.
     await js(
@@ -85,11 +94,11 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     );
     await until('!!' + get('.chat-copy-selection'));
   };
-  const show = async () => {
+  const show = async (selector = '[data-message-id="reply"] .md-code-pre code') => {
     await win.loadFile(path.join(scratch, 'chat.html'));
     await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
     await js('window.showLiveConversation()');
-    await until('!!' + get('[data-message-id="reply"] .md-code-pre code'));
+    await until('!!' + get(selector));
   };
   const session = {
     id: 'first',
@@ -111,9 +120,10 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
   const receipt = Promise.withResolvers();
   const success = { ok: true, persistent: true };
   let archive;
+  let secondary = { id: 'second', title: '空会话', messages: [] };
   const handlers = {
     'pilot:get-init-state': () => ({
-      sessions: [session, { id: 'second', title: '空会话', messages: [] }],
+      sessions: [session, secondary],
       permissions: { platform: process.platform }
     }),
     'pilot:claude-commands-list': () => [],
@@ -322,6 +332,176 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
       'PASS Terminal quotes preserve repeated multiline selections, reject changed receipts and send only explicit excerpts'
     );
   }
+  async function checkLinkedFollowUp() {
+    const prompt = '修复刚才的报错并重新验证';
+    const irrelevant = '换个话题，讲一个笑话。';
+    const marker = 'AssertionError: expected 42, received 1';
+    const command = 'npm test';
+    const report = (...kinds) => {
+      const terminalLogs = kinds.map((kind, toolIndex) => ({
+        id: 'log' + toolIndex,
+        messageId: 'failed',
+        toolId: 'check' + toolIndex,
+        toolIndex,
+        command: kind === 'build' ? 'npm run build' : toolIndex ? 'npm run test:other' : command,
+        checkStamp: 'check:' + 'a'.repeat(64),
+        cwd: scratch,
+        exitCode: 1,
+        timestamp: Date.now(),
+        durationMs: 10,
+        output:
+          'omitted-before\r\n' +
+          'building 🌙\r\n'.repeat(400) +
+          marker +
+          '\r\n' +
+          'stack frame\r\n'.repeat(400) +
+          'omitted-after'
+      }));
+      return {
+        id: 'second',
+        title: '复验原命令',
+        workspaceDir: scratch,
+        terminalLogs,
+        messages: [
+          {
+            id: 'checks',
+            role: 'user',
+            content: '运行项目测试。',
+            executionMode: 'safe_code',
+            executionId: 'terminal-job'
+          },
+          {
+            id: 'failed',
+            role: 'assistant',
+            runStatus: 'needs_verification',
+            content: '项目测试失败。',
+            executionId: 'terminal-job',
+            toolCalls: terminalLogs.map(({ toolId, command }) => ({
+              id: toolId,
+              name: 'run_shell',
+              args: { command },
+              status: 'error'
+            })),
+            projectChecks: terminalLogs.map(({ id, toolIndex }) => ({
+              kind: kinds[toolIndex],
+              label: kinds[toolIndex] === 'build' ? '项目构建' : '自动化测试',
+              status: 'failed',
+              exitCode: 1,
+              logId: id
+            }))
+          }
+        ]
+      };
+    };
+    const input = async (text) => {
+      await js(field + '.focus();' + field + '.select()');
+      await wc.debugger.sendCommand('Input.insertText', { text });
+      await until(field + '.value===' + JSON.stringify(text));
+    };
+    const linked = '.composer-source-quote[data-follow-up="true"]';
+    const issue = '.check-follow-up-issue';
+    const selected = () => archive.drafts.second?.sourceQuotes;
+    const caption = get('.draft-quotes > .quote-caption');
+    const initial = requests.length;
+    secondary = report('test');
+    wc.send('pilot:session-updated', secondary);
+    await until('!!' + get('[data-message-id="failed"]'));
+    await input(prompt);
+    await until('!!' + get(linked));
+    await until(() => selected()?.[0]?.followUp === true);
+    await until(caption + '?.textContent.includes("发送报错片段")');
+    assert.match(await js(get(linked + ' .quote-label') + '.textContent'), /npm test/);
+    const [pin] = selected();
+    assert.equal(pin.kind, 'terminal');
+    assert.equal(pin.logId, 'log0');
+    assert.equal(pin.messageId, 'failed');
+    assert.doesNotMatch(JSON.stringify(archive), /AssertionError|stack frame|npm test/);
+    const expected = secondary.terminalLogs[0].output.replace(/\r\n/g, '\n').slice(pin.start, pin.end);
+    assert.ok(expected.includes(marker) && expected.length <= 3200);
+    await preview(linked, expected);
+    await copyExcerpt(linked, expected);
+    await enter(linked + ' .source-remove');
+    await until('!!' + get(issue) + ' && !' + get(linked));
+    await until(() => !selected()?.length);
+    await enter('.composer-textarea');
+    await until('!!' + get('.check-follow-up-restore'));
+    assert.equal(await js(field + '.value'), prompt);
+    await enter('.check-follow-up-restore');
+    await until('!!' + get(linked));
+    await input(irrelevant);
+    await until('!' + get(linked) + ' && !' + get(issue));
+    await until(() => archive.drafts.second?.prompt === irrelevant && !selected()?.length);
+    assert.equal(requests.length, initial, 'Typing, previewing or removing a reference must not dispatch');
+    await enter('.composer-textarea');
+    await until(() => requests.length === initial + 1);
+    assert.equal(requests.at(-1).prompt, irrelevant);
+    assert.equal(requests.at(-1).sourceQuotes, undefined);
+    await until(field + '.value===""');
+
+    secondary = report('test', 'test');
+    wc.send('pilot:session-updated', secondary);
+    await until(get('.project-checks summary') + '?.textContent.includes("0/2")');
+    await input(prompt);
+    await until('!!' + get(issue));
+    await enter('.composer-textarea');
+    await until(() => archive.drafts.second?.prompt === prompt && !selected()?.length);
+    assert.equal(await js(field + '.value'), prompt);
+    assert.equal(requests.length, initial + 1, 'Do not choose between two failed tests');
+
+    // A specific check kind can disambiguate. Even a same-size replacement
+    // of the selected diagnostic must never retarget a previously typed rerun.
+    secondary = report('build', 'test');
+    wc.send('pilot:session-updated', secondary);
+    await until(get('.project-checks') + '?.textContent.includes("项目构建")');
+    const rerun = '重跑刚才的测试';
+    await input(rerun);
+    await until(caption + '?.textContent.includes("仅在本机")');
+    await until(() => selected()?.[0]?.followUp === true);
+    const original = selected();
+    assert.equal(original[0].logId, 'log1');
+    assert.match(await js(get(linked + ' .quote-label') + '.textContent'), /npm run test:other/);
+    const changed = structuredClone(secondary);
+    changed.terminalLogs[1].output = changed.terminalLogs[1].output.replace('received 1', 'received 2');
+    wc.send('pilot:session-updated', changed);
+    await until('!!' + get(issue));
+    await enter('.composer-textarea');
+    assert.deepEqual(selected(), original);
+    assert.equal(await js(field + '.value'), rerun);
+    assert.equal(requests.length, initial + 1, 'Changed evidence must block the rerun');
+
+    await input(irrelevant);
+    secondary = report('test');
+    wc.send('pilot:session-updated', secondary);
+    await until(get('.project-checks summary') + '?.textContent.includes("0/1")');
+    await input(prompt);
+    await until(
+      () =>
+        selected()?.[0]?.followUp === true &&
+        selected()[0].logId === 'log0' &&
+        archive.drafts.second.prompt === prompt &&
+        archive.activeId === 'second'
+    );
+    const saved = selected();
+    await show('[data-message-id="failed"]');
+    await until('!!' + get(linked));
+    await preview(linked, expected);
+    assert.equal(requests.length, initial + 1, 'Reloading the draft cannot execute a repair');
+    await enter('.composer-textarea');
+    await until(() => requests.length === initial + 2);
+    const submission = requests.at(-1);
+    assert.equal(submission.prompt, prompt);
+    assert.equal(submission.sessionId, secondary.id);
+    assert.deepEqual(submission.sourceQuotes, saved);
+    const context = sourceQuoteContext(secondary, submission.sourceQuotes);
+    assert.deepEqual(JSON.parse(context.slice(context.indexOf('\n') + 1)), [
+      { kind: 'terminal', text: expected, exitCode: 1, outcome: '失败' }
+    ]);
+    assert.doesNotMatch(context, /omitted-before|omitted-after|npm test/);
+    await until('!' + get(linked) + ' && ' + field + '.value===""');
+    console.log(
+      'PASS A typed repair follows the exact quoted diagnostic through preview, removal, topic change, ambiguity and draft reload'
+    );
+  }
   for (const [name, handler] of Object.entries(handlers)) ipcMain.handle(name, handler);
   wc.debugger.attach();
   try {
@@ -431,6 +611,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     );
     await js('getSelection().removeAllRanges()');
     await preview(chip + ':nth-child(2)', code);
+    await copyExcerpt(chip + ':nth-child(2)', code);
     assert.equal(await js(field + '.value'), question);
     assert.ok(
       await js(
@@ -511,6 +692,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     await js(followup + '.scrollIntoView({block:"center",behavior:"instant"})');
     await until('!!' + get(sentChip));
     await preview(sentChip, '核对🌙 税额');
+    await copyExcerpt(sentChip, '核对🌙 税额');
     assert.equal(await js('!!' + get(sentChip + ' .source-remove')), false);
     const locate = sentChip + ' .quote-locate';
     await until('!!' + get('[data-message-id="reply"][aria-hidden="true"]'));
@@ -546,11 +728,13 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     wc.send('pilot:session-updated', session);
     await until('!!' + get(sentChip + ' .quote-preview [role="alert"]'));
     assert.equal(await js('!!' + get(sentChip + ' .quote-preview pre')), false);
+    assert.equal(await js('!!' + get(sentChip + ' .quote-copy')), false);
     assert.equal(requests.length, 1);
     console.log(
       'PASS Selected chat text survives streaming, copy, draft reload and one acknowledged follow-up without duplicating content'
     );
     await checkTerminalQuotes();
+    await checkLinkedFollowUp();
   } finally {
     receipt.resolve();
     wc.debugger.detach();

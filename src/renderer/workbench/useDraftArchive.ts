@@ -10,6 +10,7 @@ import {
   type PendingSubmission,
   type SavedDraft
 } from '../../shared/workbenchDrafts';
+import { eligibleCheckDraft, isLinkedCheck, type PendingCheck } from './checkFollowUpDraft';
 import type { QueueEdit } from './components/TurnQueue';
 import type { SteeringResult } from '../../shared/steeringReceipt';
 
@@ -19,6 +20,9 @@ export interface ComposerDraft extends SavedDraft {
   missingReceipts?: string[];
   pastingImages?: boolean;
   queueEdit?: QueueEdit;
+  // Only verified sourceQuotes are archived. In-flight hashes are tied to this edit.
+  pendingCheck?: PendingCheck;
+  followUpDismissed?: boolean;
 }
 
 type Drafts = Record<string, ComposerDraft>;
@@ -33,6 +37,8 @@ export function matchesSubmission(current: ComposerDraft, pending?: PendingSubmi
   const sent = pending?.draft;
   return Boolean(
     sent &&
+    !current.pendingCheck &&
+    (!sent.sourceQuotes?.some(isLinkedCheck) || current.prompt.trim() === pending.input.prompt) &&
     current.promptRevision === sent.promptRevision &&
     current.mode === sent.mode &&
     current.skillId === sent.skillId &&
@@ -51,14 +57,23 @@ export function consumeSubmission(current: ComposerDraft, submission: PendingSub
   const next = { ...current, error: '', unconfirmed: undefined };
   const sent = submission.draft;
   if (sent) {
-    if (current.promptRevision === sent.promptRevision) next.prompt = '';
+    const linked =
+      current.pendingCheck ||
+      current.sourceQuotes?.some(isLinkedCheck) ||
+      sent.sourceQuotes?.some(isLinkedCheck);
+    const preserveCheck = linked && !matchesSubmission(current, submission);
+    if (!preserveCheck && current.promptRevision === sent.promptRevision) {
+      next.prompt = '';
+      delete next.followUpDismissed;
+    }
     if (current.skillId === sent.skillId) next.skillId = undefined;
     next.attachments = current.attachments.filter((file) => !sent.attachments.includes(file));
     next.images = current.images.filter((image) => !sent.images.some((old) => old.path === image.path));
     if (sent.sourceQuotes && current.sourceQuotes) {
       const submitted = sent.sourceQuotes;
       const remaining = current.sourceQuotes.filter(
-        (item) => !submitted.some((old) => sameDraftQuote(item, old))
+        (item) =>
+          (isLinkedCheck(item) && preserveCheck) || !submitted.some((old) => sameDraftQuote(item, old))
       );
       if (remaining.length) next.sourceQuotes = remaining;
       else delete next.sourceQuotes;
@@ -258,7 +273,12 @@ export function useDraftArchive(
       for (const [id, saved] of Object.entries(archive.drafts)) {
         const fresh = merged[id];
         const pending = saved.unconfirmed;
-        const restored = { ...saved, error: '' };
+        const restored = {
+          ...saved,
+          error: '',
+          // Never silently associate old question text with a new check on restart.
+          followUpDismissed: !saved.sourceQuotes?.length && eligibleCheckDraft(saved)
+        };
         if (fresh && hasDraft(fresh)) {
           // A user may have started typing during a delayed load.
           if (pending || saved.pendingSteering)
@@ -353,6 +373,7 @@ export function useDraftArchive(
 
   return {
     drafts,
+    readDraft: (id: string) => current.current[id] ?? emptyDraft,
     setDrafts,
     removeDraft,
     status,

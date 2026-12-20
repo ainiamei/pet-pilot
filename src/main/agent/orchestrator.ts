@@ -130,6 +130,7 @@ import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
 import { maskedTestFailure, verifiedTestReply, withdrawnCheckReply } from './testOutcome';
+import { checkRequestProblem, linkedFollowUp } from './checkFollowUpGuard';
 import { bindQuotedChecks } from './quotedChecks';
 import { type CheckEvent, commandKind, ProjectVerification } from './projectVerification';
 import { failureMessages, prepareProjectRepair, priorEdits, projectPath, repairPaths } from './projectEvidence';
@@ -954,8 +955,9 @@ export class AgentOrchestrator {
       (mode === 'auto' || mode === 'computer_use') ? chatTableRequest(params.prompt) : undefined;
     const savingTable = Boolean(tabExport || tableExport);
     const tableReply = tableExport ? session.messages.at(-1) : undefined;
+    const followUpIssue = !resume && linkedFollowUp(params) ? checkRequestProblem(session, params) : undefined;
     const terminalRead = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
-      !params.research && (mode === 'auto' || mode === 'chat') ? terminalQuestion(params) : undefined;
+      !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
     const chatOnly = !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
@@ -1005,6 +1007,7 @@ export class AgentOrchestrator {
     let literalEvidence = false;
     if (quoted || resume?.reviewProgress !== undefined) {
       try {
+        if (followUpIssue) throw new Error(followUpIssue);
         reviewComments.bind(session, original, resume);
         if (restricted || params.imChoice || params.sourceContext) throw new Error('请在原工作台会话中使用引用。');
         if (quotes) assertQuoteMode(mode, original.content);
@@ -1159,9 +1162,11 @@ export class AgentOrchestrator {
     this.store.upsertSession(session);
     this.onSessionUpdate(session);
 
+    const previousNotes = chatOnly ? retrySteeringNotes(session.messages, params.executionId) : undefined;
+    const localStatus = chatOnly && !previousNotes?.length && (terminalRead === 'exit' || terminalRead === 'status');
     const localRerun = recheck?.intent === 'rerun';
     if (localRerun) assistantMsg.routeBadge = '本地复验';
-    if (!localRerun && !savingTable && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
+    if (!localRerun && !localStatus && !savingTable && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
       assistantMsg.failed = true;
       assistantMsg.runStatus = 'failed';
       assistantMsg.content =
@@ -1207,7 +1212,6 @@ export class AgentOrchestrator {
       this.onSessionUpdate(session);
     };
     const onLocalStage = localModelProgress(assistantMsg, publishReply);
-    const previousNotes = chatOnly ? retrySteeringNotes(session.messages, params.executionId) : undefined;
     const steering = new LiveSteering(session, assistantMsg, abortController.signal, (notes) => {
       if (chatOnly || tableExport) {
         // A saved chat table is not a resumable model task.
@@ -1244,7 +1248,6 @@ export class AgentOrchestrator {
         replyTimer ??= setTimeout(publishReply, 42);
       }
     };
-    const localStatus = chatOnly && !previousNotes?.length && (terminalRead === 'exit' || terminalRead === 'status');
     this.onPresenceChange({ phase: 'planning', statusText: localStatus ? '正在核对命令记录…' : chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
       const selected = quotes?.[0];
@@ -4513,7 +4516,7 @@ ${session.rollingSummary}` });
         });
       } catch {}
       if (!savingTable && !pageLookup && !planModeActive && !imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
-        const skipMemory = localRerun || declinesMemory(original.content);
+        const skipMemory = localRerun || localStatus || declinesMemory(original.content);
         if (!weChatMessage && !skipMemory) {
           this.learnAfterTurn(session.id, original, recalledMemoryIds);
         }

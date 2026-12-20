@@ -3,7 +3,14 @@ const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-module.exports = function registerQuotedRechecks({ test, scratch, orchestrate, terminalQuoteProof }) {
+module.exports = function registerQuotedRechecks({
+  test,
+  scratch,
+  orchestrate,
+  terminalQuoteProof,
+  checkFollowUp,
+  chatMode
+}) {
   const prompt = '请修复这个报错并重新验证。';
   const claim = '已修复，全部测试通过。';
   const finish = Array(4).fill(claim);
@@ -20,7 +27,28 @@ module.exports = function registerQuotedRechecks({ test, scratch, orchestrate, t
   const last = (session) => session.messages.at(-1);
   const copy = (session) => JSON.parse(JSON.stringify(session));
 
-  async function fixture(browser, initial = shell('npm test')) {
+  function followUp(session, prompt) {
+    const match = checkFollowUp(session, prompt, 'auto');
+    assert.ok(match && !match.issue, match?.issue ?? prompt);
+    const saved = {
+      kind: 'terminal',
+      ...match.range,
+      id: randomUUID(),
+      digest: createHash('sha256').update(match.payload).digest('hex'),
+      followUp: true
+    };
+    const input = { source: 'chat', mode: 'auto', prompt, sourceQuotes: [saved] };
+    return {
+      sessionId: session.id,
+      requestedMode: 'auto',
+      mode: chatMode(input, session),
+      prompt,
+      sourceQuotes: input.sourceQuotes,
+      queuedAt: Date.now()
+    };
+  }
+
+  async function fixture(browser, initial = shell('npm test'), diagnostic) {
     const workspace = fs.mkdtempSync(path.join(scratch, 'quoted-recheck-'));
     const file = (name) => path.join(workspace, name);
     const text = (name) => fs.readFileSync(file(name), 'utf8');
@@ -38,6 +66,13 @@ module.exports = function registerQuotedRechecks({ test, scratch, orchestrate, t
       file('check.cjs'),
       [
         "const answer = require('./answer.cjs');",
+        ...(diagnostic
+          ? [
+              "console.log('" + diagnostic.prefix + "');",
+              "console.log('x'.repeat(4000));",
+              "console.log('password=" + diagnostic.secret + "');"
+            ]
+          : []),
         "require('node:fs').appendFileSync('runs.txt', String(answer) + '\\n');",
         "require('node:assert/strict').equal(answer, 42, '" + marker + "');"
       ].join('\n')
@@ -132,8 +167,94 @@ module.exports = function registerQuotedRechecks({ test, scratch, orchestrate, t
       assert.ok(check, reply.content);
       assert.notEqual(check.status, 'passed');
     }
-    return { file, text, repair, passed, unfinished, resume };
+    return { file, text, repair, passed, unfinished, resume, job, history, marker };
   }
+
+  test('18. check follow-ups bind status, explanation and repair to the same real failure without logging a second copy', async ({
+    browser
+  }) => {
+    const secret = randomUUID();
+    const prefix = randomUUID();
+    const run = await fixture(browser, shell('npm test'), { secret, prefix });
+    const history = copy(run.history);
+    const [original] = history.terminalLogs;
+    assert.ok(history.checkpoint);
+    assert.ok(original.output.includes(prefix));
+    assert.ok(original.output.includes('password=[REDACTED]'));
+    assert.ok(!original.output.includes(secret));
+    const calls = [];
+    const observe = (reply) => (messages, tools) => {
+      calls.push({ messages: structuredClone(messages), tools: tools.length });
+      return reply;
+    };
+
+    const statusRequest = followUp(history, '刚才的测试通过了吗？');
+    assert.equal(statusRequest.mode, 'chat');
+    const local = run.job([observe('已通过')], copy(history), { ai: { provider: 'openai', apiKey: '' } });
+    const status = await local.orchestrator.sendMessage(statusRequest);
+    assert.equal(calls.length, 0);
+    assert.equal(last(status).runStatus, 'answered', last(status).content);
+    assert.match(last(status).content, /失败.*退出码.*1/);
+    assert.deepEqual(status.checkpoint, history.checkpoint);
+
+    const why = followUp(status, '刚才的测试为什么失败？');
+    assert.equal(why.mode, 'chat');
+    const answer = '断言要求返回 42，实际返回了 1。';
+    const analysis = run.job([observe(answer)], copy(status));
+    const explained = await analysis.orchestrator.sendMessage(why);
+    assert.equal(last(explained).content, answer);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].tools, 0);
+    assert.ok(
+      calls[0].messages.some(
+        (item) => item.role === 'user' && JSON.stringify(item.content).includes(run.marker)
+      )
+    );
+    assert.deepEqual(explained.checkpoint, history.checkpoint);
+    assert.equal(run.text('runs.txt'), '1\n');
+
+    const fix = followUp(explained, '修复刚才的报错并重新验证');
+    assert.equal(fix.mode, 'auto');
+    for (const request of [statusRequest, why, fix]) {
+      assert.equal(request.sourceQuotes[0].logId, original.id);
+      assert.ok(!JSON.stringify(request).includes(run.marker));
+    }
+    for (const message of explained.messages.slice(history.messages.length)) {
+      assert.ok(!JSON.stringify(message).includes(run.marker));
+    }
+    const stale = copy(explained);
+    stale.terminalLogs[0].output += '\n输出已变化';
+    const blocked = await run.job([observe(read), edit(1, 42)], stale).orchestrator.sendMessage(copy(fix));
+    assert.equal(calls.length, 1);
+    assert.equal(last(blocked).runStatus, 'failed');
+    assert.deepEqual(blocked.checkpoint, history.checkpoint);
+    assert.equal(run.text('answer.cjs'), source(1) + '\n');
+    assert.equal(run.text('runs.txt'), '1\n');
+
+    const repair = run.job([observe(read), edit(1, 42)], copy(explained));
+    const result = await repair.orchestrator.sendMessage(copy(fix));
+    run.passed(result, '1\n42\n');
+    assert.ok(
+      calls[1].messages.some(
+        (item) => item.role === 'user' && JSON.stringify(item.content).includes(run.marker)
+      )
+    );
+    assert.ok(!JSON.stringify(calls).includes(secret));
+    assert.ok(!JSON.stringify(calls).includes(prefix));
+    assert.ok(!JSON.stringify(result.messages.at(-2)).includes(run.marker));
+
+    // The original diagnostic still exists and has not changed. A queued follow-up
+    // must not act on that old failure after this successful run superseded it.
+    const [saved] = fix.sourceQuotes;
+    const old = terminalQuoteProof(result, saved);
+    assert.equal(createHash('sha256').update(old.payload).digest('hex'), saved.digest);
+    const obsolete = run.job([observe(read), edit(42, 41)], copy(result));
+    const rejected = await obsolete.orchestrator.sendMessage(copy(fix));
+    assert.equal(last(rejected).runStatus, 'failed', last(rejected).content);
+    assert.equal(calls.length, 2);
+    assert.equal(run.text('answer.cjs'), source(42) + '\n');
+    assert.equal(run.text('runs.txt'), '1\n42\n');
+  });
 
   test('18. quoted recheck runs the original command after an edit even if the model declares success', async ({
     browser

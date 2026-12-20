@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { createHash, randomUUID } = require('node:crypto');
+const { setImmediate: nextTick } = require('node:timers/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { after, test } = require('node:test');
@@ -13,6 +15,10 @@ fs.writeFileSync(stub, 'module.exports = {};');
 buildSync({
   stdin: {
     contents: [
+      "export { checkFollowUp,checkQuestion } from './src/shared/checkFollowUp';",
+      "export { checkRequestProblem } from './src/main/agent/checkFollowUpGuard';",
+      "export { DurableTasks } from './src/main/agent/durableTasks';",
+      "export { parseSourceQuotes } from './src/shared/sourceQuote';",
       "export { requiresEveryTest, verifiedTestReply, withdrawnCheckReply } from './src/main/agent/testOutcome';",
       "export { combineTests, testIssue } from './src/shared/testEvidence';",
       "export { ProjectVerification, commandKind } from './src/main/agent/projectVerification';",
@@ -30,6 +36,11 @@ buildSync({
   logLevel: 'silent'
 });
 const {
+  checkRequestProblem,
+  checkFollowUp,
+  checkQuestion,
+  DurableTasks,
+  parseSourceQuotes,
   executeVerifyProject,
   extractErrorDiagnostics,
   tryExecuteCodexBuiltinTool,
@@ -462,7 +473,7 @@ function quotedFixture(command = 'npm test', tests, instruction = '修复后重�
     project.bindRecheck(recheck, checkpoint);
     return { project, recheck };
   };
-  return { bind, session, log, file, step, checkpoint };
+  return { bind, session, log, file, step, checkpoint, rows: start.rows() };
 }
 
 test('quoted rechecks reject legacy, redirected, masked or untrusted command records before any operation', () => {
@@ -597,3 +608,208 @@ test('indirect npm scripts and lifecycle hooks are protected even for cycles', (
   assert.equal(names.filter((name) => name === 'checks.cjs').length, 1);
   assert.ok(names.includes('prepare.cjs'));
 });
+
+const repairPrompt = '修复刚才的报错并重新验证';
+
+function followUpFixture() {
+  const { session, log, file, rows, checkpoint } = quotedFixture();
+  const [owner] = session.messages;
+  Object.assign(owner, { executionId: 'first', projectChecks: rows, runStatus: 'needs_verification' });
+  session.messages.unshift({
+    id: 'question',
+    role: 'user',
+    content: '运行 npm test',
+    executionId: 'first',
+    executionMode: 'safe_code'
+  });
+  session.checkpoint = { ...checkpoint, userMessageId: 'question', assistantMessageId: owner.id };
+  const match = (prompt, mode = 'auto') => checkFollowUp(session, prompt, mode);
+  const input = (prompt = repairPrompt) => {
+    const current = match(prompt);
+    assert.ok(current?.range, current?.issue);
+    const digest = createHash('sha256').update(current.payload).digest('hex');
+    const quote = { kind: 'terminal', followUp: true, id: randomUUID(), ...current.range, digest };
+    return {
+      sessionId: session.id,
+      source: 'chat',
+      label: prompt,
+      prompt,
+      mode: 'auto',
+      workspaceDir: session.workspaceDir,
+      promptIdentity: { requestId: randomUUID(), digest: 'a'.repeat(64) },
+      sourceQuotes: parseSourceQuotes([quote], session.id)
+    };
+  };
+  return { session, log, file, rows, owner, input, match };
+}
+
+test('only direct requests about the latest known check attach evidence or request a repeat', () => {
+  const { session, owner, rows, match } = followUpFixture();
+  for (const text of [
+    '刚才的测试通过了吗？',
+    '刚才的测试为什么失败？',
+    '上次的退出码是多少',
+    'why did the tests fail?'
+  ]) {
+    assert.ok(checkQuestion(text), text);
+    assert.equal(match(text, 'safe_code').range.messageId, owner.id);
+  }
+  for (const text of ['再跑一次刚才的测试', 'rerun the last tests', '按原命令重跑'])
+    assert.equal(match(text).intent, 'rerun', text);
+  for (const text of [
+    repairPrompt,
+    '修复这个问题再跑一次测试',
+    '修复后再按原命令重跑',
+    'fix this error and rerun the tests'
+  ])
+    assert.equal(match(text)?.intent, 'repair', text);
+  for (const text of [
+    '我应该重新验证吗？',
+    '不用重跑',
+    '修复后重跑并部署',
+    '重跑\nnpm test',
+    'do not rerun the tests',
+    '为什么我需要测试？',
+    '新建一个项目'
+  ])
+    assert.equal(match(text), undefined, text);
+  assert.equal(match(repairPrompt, 'plan'), undefined);
+  assert.equal(match(repairPrompt, 'chat'), undefined);
+  assert.ok(match('重跑构建').issue);
+  for (const text of ['重跑刚才的静态检查', 'rerun lint'])
+    assert.throws(() => quotedFixture('npm run build', undefined, text).bind(), /复验/, text);
+  for (const text of [
+    '修复测试报错并重跑构建',
+    '修复刚才的测试报错并重跑类型检查',
+    'fix failing tests and rerun build',
+    '重跑刚才的ｌｉｎｔ'
+  ]) {
+    assert.ok(match(text)?.issue, text);
+    assert.throws(() => quotedFixture('npm test', undefined, text).bind(), undefined, text);
+  }
+  for (const text of ['重跑失败用例', '重跑失败测试', 'rerun failed tests']) {
+    rows[0].status = 'passed';
+    assert.match(match(text).issue, /没有匹配/);
+    rows[0].status = 'failed';
+  }
+  rows.push({ ...rows[0], kind: 'build', logId: 'other' });
+  assert.ok(match(repairPrompt).issue);
+  for (const text of ['重跑测试', 'rerun ＴＥＳＴＳ', '重跑刚才的测 试'])
+    assert.equal(match(text).range.logId, 'log', text);
+  session.messages.push(
+    { id: 'later', role: 'user', content: '新话题' },
+    { id: 'answer', role: 'assistant', runStatus: 'answered' }
+  );
+  assert.equal(match(repairPrompt), undefined);
+});
+
+test('linked check excerpts keep character boundaries, silent receipts and exact evidence across side questions', () => {
+  const { session, log, input, match } = followUpFixture();
+  log.output = '🤖'.repeat(2400) + '\nerror TS2322\n' + '🔧'.repeat(4200);
+  const prompt = '刚才的测试通过了吗？';
+  const { start, end } = match(prompt).range;
+  const excerpt = log.output.slice(start, end);
+  assert.ok(excerpt.length <= 3200 && excerpt.isWellFormed());
+  assert.match(excerpt, /error TS2322/);
+  const request = input(prompt);
+  assert.equal(checkRequestProblem(session, request), undefined);
+  const [quote] = request.sourceQuotes;
+  assert.throws(() =>
+    parseSourceQuotes([quote, { ...quote, id: randomUUID(), followUp: undefined }], session.id)
+  );
+  session.messages.push(
+    { role: 'user', id: 'side', executionMode: 'chat', content: prompt, sourceQuotes: [quote] },
+    { id: 'local', role: 'assistant', runStatus: 'answered' }
+  );
+  assert.equal(checkRequestProblem(session, input(prompt)), undefined);
+  log.output = log.output.replace('🔧', '🔨');
+  assert.ok(checkRequestProblem(session, input(prompt)));
+  session.messages.splice(-2);
+  log.output = '';
+  const silent = input(prompt);
+  assert.equal(silent.sourceQuotes[0].end, 0);
+  assert.equal(checkRequestProblem(session, silent), undefined);
+  assert.ok(match(repairPrompt).issue);
+  assert.ok(match('刚才的测试为什么失败？').issue);
+  assert.throws(() => parseSourceQuotes([{ ...silent.sourceQuotes[0], followUp: undefined }], session.id));
+});
+
+for (const scenario of [
+  'changed before dispatch',
+  'worker rejected',
+  'worker accepted',
+  'restart before replacement',
+  'restart after replacement'
+]) {
+  test('waiting check survives only until its confirmed replacement takes over - ' + scenario, async (t) => {
+    const { session, file, input } = followUpFixture();
+    const disk = path.join(scratch, randomUUID() + '.json');
+    const prior = {
+      id: 'first',
+      sessionId: session.id,
+      workspaceDir: session.workspaceDir,
+      source: 'chat',
+      label: 'prior',
+      prompt: '运行 npm test',
+      mode: 'safe_code',
+      status: 'waiting',
+      resume: 'owner',
+      createdAt: 1,
+      updatedAt: 1
+    };
+    fs.writeFileSync(disk, JSON.stringify([prior]));
+    const replaced = scenario === 'worker accepted' || scenario === 'restart after replacement';
+    let calls = 0;
+    const deps = {
+      session: () => session,
+      available: () => true,
+      changed() {},
+      stop() {},
+      execute: async (job) => {
+        calls++;
+        session.messages.push(
+          { id: 'repair-request', role: 'user', executionId: job.id },
+          {
+            id: 'result',
+            role: 'assistant',
+            executionId: job.id,
+            runStatus: replaced ? 'completed' : 'failed'
+          }
+        );
+        if (replaced) delete session.checkpoint;
+        return session;
+      }
+    };
+    let queue = new DurableTasks(disk, deps);
+    t.after(() => queue.close());
+    const job = queue.enqueue(input());
+    queue.drain();
+    const item = () => queue.getQueuedTurns(session.id).turns.find((row) => row.id === job.id);
+    const change = (action, extra = {}) =>
+      queue.changeQueuedTurn({
+        id: job.id,
+        version: item().version,
+        sessionId: session.id,
+        action,
+        ...extra
+      });
+    assert.equal(item().replacesCheckpoint, true);
+    assert.equal(change('edit', { prompt: '重跑构建', release: true }).ok, false);
+    const approved = change('release');
+    assert.equal(approved.ok, true, approved.error);
+    if (scenario === 'changed before dispatch') fs.writeFileSync(file('tests.cjs'), 'changed');
+    queue.drain();
+    const snapshot = fs.readFileSync(disk);
+    await nextTick();
+    if (scenario.startsWith('restart')) {
+      queue.close();
+      fs.writeFileSync(disk, snapshot);
+      queue = new DurableTasks(disk, deps);
+    }
+    const state = (id) => queue.list().find((row) => row.id === id).status;
+    assert.equal(state(job.id), replaced ? 'completed' : 'failed');
+    assert.equal(state('first'), replaced ? 'cancelled' : 'waiting');
+    if (!replaced) assert.equal(queue.canReopenCheckpoint(session.id, 'owner'), true);
+    assert.equal(calls, scenario === 'changed before dispatch' ? 0 : 1);
+  });
+}

@@ -1,3 +1,4 @@
+import { checkQuestion } from '../../shared/checkFollowUp';
 import { formatMention, scanMentions, type MentionPin } from '../../shared/contextMention';
 import type { TurnQuote } from '../../shared/sourceQuote';
 import { isLiteralLookup } from './literalLookup';
@@ -96,6 +97,8 @@ export function terminalQuestion(input: LookupInput & { attachments?: string[] }
     .replace(/[。.!? ]+$/u, '');
   if (!text || text.length > 300) return;
   if (sourceQuotes.length === 1) {
+    const check = checkQuestion(prompt);
+    if (check) return check;
     const status =
       /^(?:请问|请告诉我|帮我看一下)?(?:这(?:一)?(?:次|条|个))?(?:命令|测试|运行|检查|脚本|构建)?(?:执行|运行)?(?:的)?(?:退出码|返回码)(?:是)?(?:多少|什么|几)?$/u;
     if (status.test(text)) return 'exit';

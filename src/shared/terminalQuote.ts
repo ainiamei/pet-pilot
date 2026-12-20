@@ -70,7 +70,11 @@ export function terminalQuoteProof(session: Conversation | undefined, range: Ter
   const bound = boundCommand(session, range);
   if (!bound) throw new Error(changedTerminal);
   const { log, toolName } = bound;
-  const text = excerptAt(terminalText(log.output), range.start, range.end);
+  // A silent command still has an exit receipt. Empty offsets cannot refer to nonempty output.
+  const text =
+    range.start === 0 && range.end === 0 && !log.output.trim()
+      ? ''
+      : excerptAt(terminalText(log.output), range.start, range.end);
   const outcome = commandResult(log).state;
   const payload = JSON.stringify([
     range.sessionId,

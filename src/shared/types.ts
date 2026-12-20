@@ -260,6 +260,9 @@ export interface ChatThinkingBlock {
 }
 
 export interface ProjectCheck {
+  /** A completed local attempt, for explicit references to this check in the next turn. */
+  logId?: string;
+  kind?: 'typecheck' | 'build' | 'test' | 'lint' | 'custom';
   /** Historical evidence shown for comparison only. */
   recheck?: { logId: string; exitCode: number; outcome: string; tests?: TestSummary };
   tests?: TestSummary;
@@ -279,7 +282,7 @@ export interface ProjectReceipt extends ProjectCheck {
   uncertain?: boolean;
   inputs?: { paths: string[]; stamp: string };
   edited?: Array<{ path: string; version: string }>;
-  kind: 'typecheck' | 'build' | 'test' | 'lint' | 'custom';
+  kind: NonNullable<ProjectCheck['kind']>;
   key: string;
   inProject: boolean;
 }

@@ -12,6 +12,7 @@ import {
   type RemoteProvider,
   type ResearchOptions
 } from '../../shared/types';
+import { checkRequestProblem } from './checkFollowUpGuard';
 import { checkpointTarget } from '../../shared/checkpointTarget';
 import type { QueueResult } from '../../shared/turnQueue';
 import { parseSourceQuotes, assertQuoteMode, type TurnQuote } from '../../shared/sourceQuote';
@@ -143,6 +144,16 @@ function safeAutomaticRetry(job: StoredTask, checkpoint: AgentSession['checkpoin
   );
 }
 
+function replacesCheck(job: StoredTask) {
+  return (
+    job.confirmedCheckpoint && job.sourceQuotes?.some((quote) => 'kind' in quote && quote.kind === 'terminal')
+  );
+}
+
+function retireWaiting(job: StoredTask) {
+  return versioned(job, { status: 'cancelled', detail: '用户确认改做新任务，保留原有执行记录。' });
+}
+
 function validJob(item: unknown): item is StoredTask {
   if (!item || typeof item !== 'object') return false;
   const job = item as Partial<StoredTask>;
@@ -265,6 +276,7 @@ export class DurableTasks {
       }
       if (job.status !== 'running') continue;
       const reply = this.recover(job);
+      this.jobs = this.finishCheckReplacement(job, this.jobs);
       job.outcome = newOutcome(job, reply);
       job.queueVersion = randomUUID();
       if (this.settled(job)) this.jobs = settleFollowers(this.jobs, job, this.checkpoint(job));
@@ -390,7 +402,15 @@ export class DurableTasks {
     }
     let next: ReturnType<typeof updateQueuedTurn>;
     try {
-      next = updateQueuedTurn(this.jobs, input, this.deps.session(input.sessionId));
+      const session = this.deps.session(input.sessionId);
+      next = updateQueuedTurn(this.jobs, input, session);
+      if ((input.action === 'edit' || input.action === 'release') && !('refreshed' in next)) {
+        const candidate = next.find((job) => job.id === input.id);
+        if (candidate && !candidate.resume) {
+          const issue = checkRequestProblem(session, candidate);
+          if (issue) return { ok: false, error: issue };
+        }
+      }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : '队列已变化，请重新核对。' };
     }
@@ -444,6 +464,10 @@ export class DurableTasks {
     if (input.promptIdentity) {
       const existing = this.matchPrompt(input.promptIdentity);
       if (existing) return existing;
+      if (input.sourceQuotes?.length) {
+        const issue = checkRequestProblem(this.deps.session(input.sessionId), input);
+        if (issue) throw new Error(issue);
+      }
       input = {
         ...input,
         promptIdentity: { ...input.promptIdentity },
@@ -625,6 +649,22 @@ export class DurableTasks {
     return target && target === this.result(session, job)?.id ? target : undefined;
   }
 
+  // Validation can still fail after the queue commit, before the worker replaces
+  // the old checkpoint. Keep the old owner resumable until the session confirms
+  // the switch. Apply the same decision on restart after a lost result.
+  private finishCheckReplacement(job: StoredTask, jobs: StoredTask[]) {
+    if (!replacesCheck(job)) return jobs;
+    const session = this.deps.session(job.sessionId);
+    if (!session || session.checkpoint?.assistantMessageId === job.confirmedCheckpoint) return jobs;
+    return jobs.map((older) =>
+      older.sessionId === job.sessionId &&
+      older.status === 'waiting' &&
+      older.resume === job.confirmedCheckpoint
+        ? retireWaiting(older)
+        : older
+    );
+  }
+
   private change(
     job: StoredTask,
     status: StoredTask['status'],
@@ -640,7 +680,8 @@ export class DurableTasks {
     const commit = () => {
       // Rebuild from current rows on every attempt to preserve concurrent edits.
       const jobs = this.jobs.map((entry) => (entry.id === job.id ? next : entry));
-      this.save(settles ? settleFollowers(jobs, next, checkpoint) : jobs);
+      const updated = job.status === 'running' ? this.finishCheckReplacement(job, jobs) : jobs;
+      this.save(settles ? settleFollowers(updated, next, checkpoint) : updated);
     };
     if (job.status !== 'running') return commit();
     this.pendingResults.set(job.id, commit);
@@ -802,7 +843,8 @@ export class DurableTasks {
 
   private launch(job: StoredTask, lane: TaskLane) {
     const session = this.deps.session(job.sessionId);
-    const problem = this.sessionProblem(job, session);
+    const problem =
+      this.sessionProblem(job, session) ?? (job.resume ? undefined : checkRequestProblem(session, job));
     if (problem) {
       this.change(job, 'failed', problem);
       return;
@@ -849,7 +891,7 @@ export class DurableTasks {
       if (older.id === job.id) return active;
       if (!replacing || older.sessionId !== job.sessionId) return older;
       if (older === prior && older.status === 'waiting') {
-        return versioned(older, { status: 'cancelled', detail: '用户确认改做新任务，保留原有执行记录。' });
+        return replacesCheck(job) ? older : retireWaiting(older);
       }
       if (older.status === 'queued' && older.blockedBy?.checkpoint === checkpoint) {
         return versioned(older, { blockedBy: { id: older.blockedBy.id } });

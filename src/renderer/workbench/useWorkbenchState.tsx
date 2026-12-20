@@ -1,5 +1,6 @@
+import { confirmLinkedCheck, isLinkedCheck, reviseLinkedCheck, useLinkedCheckState } from './checkFollowUpDraft';
 import { mentionsIn } from '../../shared/contextMention';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { TaskInbox } from './components/TaskInbox';
 import { collectResults, readTargets, resultCandidates, threadActivity, type TaskResult } from './taskResults';
 import { collectInbox, taskKey, type InboxTask } from './taskInbox';
@@ -299,7 +300,7 @@ export function useWorkbenchState() {
     setSaveBanner('已找回上次提交的任务，未重复发送。');
     setTimeout(() => setSaveBanner(''), 3200);
   }, []);
-  const { drafts, setDrafts, removeDraft, status: draftStorage, resetUnreadable, checking: checkingDraft } =
+  const { drafts, readDraft, setDrafts, removeDraft, status: draftStorage, resetUnreadable, checking: checkingDraft } =
     useDraftArchive(draftId, restoreSelection, onRecovery);
   const draft = drafts[draftId] ?? emptyDraft;
   const sourceQuotes = draft.sourceQuotes ?? [];
@@ -320,7 +321,8 @@ export function useWorkbenchState() {
   const draftDestinations = useRef(new Map<string, string>());
   const updateDraft = (
     change: Partial<ComposerDraft> | ((value: ComposerDraft) => Partial<ComposerDraft>),
-    id = draftId
+    id = draftId,
+    origin?: 'typing' | 'restore'
   ) => {
     draftTouched.current = true;
     const target = draftDestinations.current.get(id) ?? id;
@@ -334,6 +336,19 @@ export function useWorkbenchState() {
       }
       // Replacing text with the same words while IPC is in flight still creates a new draft.
       if (patch.prompt !== undefined) next.promptRevision = (current.promptRevision ?? 0) + 1;
+      const session = currentSession?.id === target ? currentSession : undefined;
+      reviseLinkedCheck(current, next, session, origin);
+      const pending = next.pendingCheck;
+      if (pending && pending !== current.pendingCheck) {
+        void pending.quote.then((quote) => setDrafts((latest) => {
+          const active = latest[target];
+          if (active?.pendingCheck !== pending) return latest;
+          const confirmed = quote ? { sourceQuotes: [quote] } : {
+            error: '无法核对上一轮检查，请在执行记录中引用。', followUpDismissed: true
+          };
+          return { ...latest, [target]: { ...active, pendingCheck: undefined, ...confirmed } };
+        }));
+      }
       return { ...all, [target]: next };
     });
   };
@@ -895,6 +910,15 @@ export function useWorkbenchState() {
 
   const matchingSteering = draft.pendingSteering?.find(({ request }) => request.instruction === promptInput.trim());
   const retryingPrompt = matchesSubmission(draft, draft.unconfirmed);
+  const linkedCheck = useLinkedCheckState(currentSession, draft);
+  const latestSession = useRef(currentSession);
+  useLayoutEffect(() => {
+    latestSession.current = currentSession;
+  }, [currentSession]);
+  const restoreLinkedCheck = () => {
+    updateDraft({ error: '' }, draftId, 'restore');
+    composerInput.current?.focus();
+  };
   const workspacePath = currentSession?.currentCwd || currentSession?.workspaceDir || settings?.workspaceDir || '~';
   const needsWorkspace = Boolean((!currentSessionId || mentionsIn(promptInput)) && draft.workspaceDir &&
     workspacePath !== '~' && draft.workspaceDir !== workspacePath);
@@ -994,7 +1018,7 @@ export function useWorkbenchState() {
     try {
       if (draft.unconfirmed && (checkOnly || (retryingPrompt && !overridePrompt))) {
         const profileChanged = browserState?.profile !== draft.unconfirmed.input.browserProfile;
-        await submitPrompt(draft.unconfirmed, revision, checkOnly || profileChanged || needsWorkspace);
+        await submitPrompt(draft.unconfirmed, revision, checkOnly || profileChanged || needsWorkspace || Boolean(linkedCheck?.issue));
         return;
       }
       if (needsWorkspace) throw new Error('工作目录已切换，请先确认草稿要使用的目录。');
@@ -1006,7 +1030,19 @@ export function useWorkbenchState() {
       }
       const planIndex = sourcePlanId ? currentSession?.messages.findIndex(item => item.id === sourcePlanId) : undefined;
       const planSource = planIndex && planIndex > 0 ? currentSession?.messages[planIndex - 1] : undefined;
-      const quotes = parseSourceQuotes(action ? planSource?.sourceQuotes : sourceQuotes, currentSessionId);
+      let references = action ? planSource?.sourceQuotes : sourceQuotes;
+      if (!overridePrompt) {
+        if (linkedCheck?.issue) throw new Error(linkedCheck.issue);
+        if (draft.pendingCheck || sourceQuotes.some(isLinkedCheck)) {
+          if (!currentSession) throw new Error('找不到原检查记录，请重新选择。');
+          const quote = await confirmLinkedCheck(currentSession, draft, () => ({
+            draft: readDraft(draftId), session: latestSession.current
+          }));
+          if (!quote || revision !== selectionRevision.current) return;
+          references = [quote];
+        }
+      }
+      const quotes = parseSourceQuotes(references, currentSessionId);
       if (sourcePlanId && !quotes && !planSource?.mentionPin) throw new Error('计划引用已失效，请重新规划。');
       if (mentionsIn(text) && (activeMode === 'deep_research' || activeMode === 'background' || /^\/(?:image|search|research)(?:\s|$)/i.test(text))) {
         throw new Error('工作区引用只用于当前会话，请切换为对话、自动或编程模式。');
@@ -1208,7 +1244,7 @@ export function useWorkbenchState() {
   const latestRunning = latestTurn?.runStatus === 'running' && (!latestTask || latestTask.status === 'running');
   // Steering is text-only. Never strip files or reinterpret a slash command as a note.
   const steeringTarget = desktopAvailable && currentSessionId && latestRunning && !retryingPrompt &&
-    latestTurn.acceptsSteering === true && !attachments.length && !pastedImages.length && !sourceQuotes.length && !selectedSkill &&
+    latestTurn.acceptsSteering === true && !linkedCheck && !attachments.length && !pastedImages.length && !sourceQuotes.length && !selectedSkill &&
     !researchPlan && !mentionsIn(promptInput) && !promptInput.trimStart().startsWith('/') ? latestTurn.id : undefined;
   const deliverSteering = async (note: PendingSteering, action: 'send' | 'check' | 'retry') => {
     const { request } = note;
@@ -1369,7 +1405,7 @@ export function useWorkbenchState() {
     setParallelGoalSeed, setPastingImages, setPermissions, setPluginState, setResearchPlan,
     setResearchSelection, setSessions, setSettings, setShowInspector, setShowJsonImport,
     setSpriteDraft, setUpdateFeedInput, setUpdaterState, settings, showInspector, showJsonImport,
-    sidebarOpen, sourceQuotes, spriteDraft, steerCurrentTurn: steeringTarget ? steerCurrentTurn : undefined,
+    sidebarOpen, sourceQuotes, linkedCheck, restoreLinkedCheck, spriteDraft, steerCurrentTurn: steeringTarget ? steerCurrentTurn : undefined,
     matchingSteering, pendingSteering: draft.pendingSteering, missingReceipts: draft.missingReceipts,
     reviewSteering, dismissSteering, retrySteering: (note: PendingSteering) => deliverSteering(note, 'retry'),
     steeringPending: draft.steeringPending, stopTurn, stopTurnId, tierLabelMap, toggleRealtimeCompanion, toggleVoiceInput,

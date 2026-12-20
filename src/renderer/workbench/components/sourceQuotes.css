@@ -78,14 +78,54 @@
   font-family: system-ui, sans-serif;
   font-size: 13px;
 }
-.source-quotes .quote-locate {
-  margin: 0 0 4px auto;
+.source-quotes .quote-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-bottom: 4px;
+  font-family: system-ui, sans-serif;
+}
+.source-quotes .quote-actions button {
   color: var(--accent-text);
 }
-.source-quotes .quote-locate:hover {
+.source-quotes .quote-actions button:hover {
   background: var(--hover);
 }
+.source-quotes .quote-actions [role='status'] {
+  margin-right: auto;
+  overflow-wrap: anywhere;
+}
 .source-quotes .quote-caption {
+  user-select: text;
   color: var(--secondary);
   font-family: system-ui, sans-serif;
+}
+
+.check-follow-up-issue,
+.check-follow-up-pending {
+  user-select: text;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 0;
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  max-height: min(32vh, 180px);
+  overflow: auto;
+}
+.check-follow-up-restore.link-btn {
+  color: var(--accent-text);
+  max-width: 100%;
+  min-height: 28px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.check-follow-up-restore.link-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }

@@ -27,7 +27,11 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
   if (input.source !== 'chat') return mode;
   if (mode === 'plan' || /^\/plan(?:\s|$)/i.test(input.prompt.trim())) return 'plan';
   if (
-    mode === 'auto' &&
+    (mode === 'auto' ||
+      ((mode === 'safe_code' || mode === 'computer_use') &&
+        input.sourceQuotes?.some(
+          (quote) => 'kind' in quote && quote.kind === 'terminal' && quote.followUp
+        ))) &&
     !input.skillId &&
     !input.sourceContext &&
     !input.imChoice &&

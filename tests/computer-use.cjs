@@ -27,6 +27,7 @@ buildSync({
       "export { verifyTableWorkbook } from './src/main/office/officeFile'; " +
       "export { parseTabLookup } from './src/main/agent/tabPageLookup'; " +
       "export { beginSnapshot, finishSnapshot, reviewSessionChange, restoreReviewFile } from './src/main/store/fileChanges'; " +
+      "export { checkFollowUp } from './src/shared/checkFollowUp'; " +
       "export { terminalQuoteProof } from './src/shared/terminalQuote'; " +
       "export { sourceQuoteContext } from './src/main/agent/sourceReferences'; " +
       "export { HarnessMemory } from './src/main/agent/harnessMemory'; export { LiveCommands } from './src/main/agent/liveCommands'; export { DurableTasks } from './src/main/agent/durableTasks'; export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { auditOfficeDelivery } from './src/main/office/deliveryAudit'; export { configureTaskChecks, verifyTaskChecks, prepareFileOutput } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
@@ -34,7 +35,7 @@ buildSync({
   },
   outfile: bundle, bundle: true, platform: 'node', external: ['electron'], logLevel: 'silent'
 });
-const { dispatchPrompt, terminalQuoteProof, sourceQuoteContext, resolveMentionInput, AgentOrchestrator, HarnessMemory, LiveCommands, DurableTasks, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
+const { dispatchPrompt, chatMode, checkFollowUp, terminalQuoteProof, sourceQuoteContext, resolveMentionInput, AgentOrchestrator, HarnessMemory, LiveCommands, DurableTasks, SemanticBrowserEngine, OSDriver, runVerifiedMessagingSkill, exportMarkdownDocument, inspectOfficeFile, patchOfficeFile,
   configureTaskChecks, verifyTaskChecks, prepareFileOutput, WorkflowRuntime, summarizeExecution, executeBuiltinTool, auditOfficeDelivery } = require(bundle);
 app.setPath('userData', path.join(scratch, 'electron'));
 app.setPath('downloads', path.join(scratch, 'downloads'));
@@ -3610,7 +3611,7 @@ require('./project-recovery.cjs')({ test, scratch, orchestrate });
 require('./mention-turn.cjs')({test,scratch,orchestrate,DurableTasks,resolveMentionInput});
 require('./source-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, dispatchPrompt, sourceQuoteContext });
 require('./review-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
-require('./quoted-recheck.cjs')({ test, scratch, orchestrate, terminalQuoteProof });
+require('./quoted-recheck.cjs')({ test, scratch, orchestrate, terminalQuoteProof, checkFollowUp, chatMode });
 require('./message-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, dispatchPrompt, sourceQuoteContext, terminalQuoteProof });
 require('./patch-recovery.cjs')({ test, scratch, orchestrate });
 require('./queued-steering-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });

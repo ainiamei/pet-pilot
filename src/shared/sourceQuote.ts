@@ -32,6 +32,8 @@ export interface MessageQuote {
 /** Select a bound command output. Drafts never store commands or output text. */
 export interface TerminalQuote {
   kind: 'terminal';
+  /** Attached by the composer for a direct follow-up. Re-resolve before dispatch. */
+  followUp?: true;
   id: string;
   sessionId: string;
   messageId: string;
@@ -127,7 +129,7 @@ export function sourceQuoteLabel(quote: TurnQuote): string {
   if ('kind' in quote && quote.kind === 'review')
     return quote.path + (quote.side === 'add' ? ':+' : ':-') + quote.line;
   if ('kind' in quote && quote.kind === 'terminal')
-    return '终端输出 · ' + (quote.end - quote.start) + ' 字符';
+    return (quote.followUp ? '关联检查 · ' : '终端输出 · ') + (quote.end - quote.start) + ' 字符';
   if ('kind' in quote)
     return (quote.role === 'user' ? '提问' : '回复') + ' · ' + (quote.end - quote.start) + ' 字符';
   return quote.path + ':' + quote.line + (quote.line === quote.endLine ? '' : '-' + quote.endLine);
@@ -188,21 +190,31 @@ function parseReviewQuote(entry: Record<string, unknown>, sessionId: string): Re
 
 function parseTextQuote(entry: Record<string, unknown>, sessionId: string): MessageQuote | TerminalQuote {
   const { id, messageId, role, logId, start, end, digest } = entry;
+  const linked = entry.kind === 'terminal' && entry.followUp === true;
   if (
-    Object.keys(entry).length !== 8 ||
+    Object.keys(entry).length !== (linked ? 9 : 8) ||
     !isSessionId(id) ||
     entry.sessionId !== sessionId ||
     !isSessionId(messageId) ||
     (start !== 0 && !positive(start)) ||
-    !positive(end) ||
-    end <= start ||
+    (!(linked && start === 0 && end === 0) && (!positive(end) || end <= start)) ||
     end - start > MAX_QUOTE_CHARACTERS ||
     typeof digest !== 'string' ||
     !/^[a-f0-9]{64}$/.test(digest)
   )
     return invalid();
   if (entry.kind === 'terminal' && isSessionId(logId))
-    return { kind: 'terminal', id, sessionId, messageId, logId, start, end, digest };
+    return {
+      kind: 'terminal',
+      id,
+      sessionId,
+      messageId,
+      logId,
+      start,
+      end,
+      digest,
+      ...(linked && { followUp: true })
+    };
   if (entry.kind !== 'message' || (role !== 'user' && role !== 'assistant')) return invalid();
   return { kind: 'message', id, sessionId, messageId, role, start, end, digest };
 }
@@ -211,6 +223,8 @@ function parseTextQuote(entry: Record<string, unknown>, sessionId: string): Mess
 export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): TurnQuote[] | undefined {
   if (raw === undefined) return;
   if (!Array.isArray(raw)) return invalid();
+  if (raw.length > 1 && raw.some((item) => isRecord(item) && item.followUp !== undefined))
+    throw new Error('请先移除自动关联的检查，再添加其他引用。');
   if (raw.length > MAX_SOURCE_QUOTES) throw new Error('每条消息最多引用 4 个片段。');
   if (!raw.length) return;
   if (!isSessionId(sessionId)) return invalid();

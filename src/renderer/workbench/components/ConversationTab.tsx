@@ -454,7 +454,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     (latestTurn?.content ? '正在回复…' : '正在准备回复…');
   const submitPending = Boolean(pendingTurn && !pendingTurn.executionId);
   const hasFiles = Boolean(attachments.length || pastedImages.length);
-  const submitDisabled = Boolean(terminal.notice) || !desktopAvailable || model.draftStorage === 'loading' || model.checkingDraft ||
+  const submitDisabled = Boolean(terminal.notice || model.linkedCheck?.issue) || !desktopAvailable || model.draftStorage === 'loading' || model.checkingDraft ||
     model.needsWorkspace || model.missingSkill || submitPending || steeringPending || pastingImages || compacting ||
     Boolean(replayingSkill) || (!promptInput.trim() && !hasFiles) || stopping;
   const queueNext = (turnRunning || queuedTurnCount > 0) && !promptInput.trimStart().startsWith('/') && !researchPlan;
@@ -1057,6 +1057,18 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         </div>}
         <div className="composer-box">
           {terminal.notice}
+          {model.linkedCheck?.issue && (
+            <div className="check-follow-up-issue" role="status">
+              <span>{model.linkedCheck.issue}</span>
+              {model.linkedCheck.restore && <button type="button" className="check-follow-up-restore link-btn"
+                onClick={model.restoreLinkedCheck}>恢复关联 · <bdi>{model.linkedCheck.restore}</bdi></button>}
+            </div>
+          )}
+          {model.linkedCheck?.pending && (
+            <div className="check-follow-up-pending" role="status">
+              正在核对关联检查…
+            </div>
+          )}
           {model.sourceQuotes?.length && currentSession?.id === currentSessionId ? <SourceQuotes quotes={model.sourceQuotes} session={currentSession} onLocate={find.locateQuote}
             draftModel={model} remove={(id) => removeSourceQuote(model, id)} /> : null}
           {(attachments.length > 0 || pastedImages.length > 0) && (
@@ -1146,7 +1158,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             onChange={(e) => {
               mentions.sync(e.currentTarget);
               if (!promptInput && e.currentTarget.value) void window.pilotAPI.prepareLocalChat?.().catch(() => {});
-              updateDraft({ prompt: e.target.value, error: '' });
+              updateDraft({ prompt: e.target.value, error: '' }, undefined, 'typing');
               setCommandIndex(0);
               setCommandsDismissed(false);
             }}

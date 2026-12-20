@@ -10,10 +10,12 @@ import {
   type TurnQuote
 } from '../../../shared/sourceQuote';
 import type { AgentSession } from '../../../shared/types';
+import { isLinkedCheck } from '../checkFollowUpDraft';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { previewTerminalQuote } from './terminalSelection';
 import { previewMessageQuote } from './messageSelection';
+import { QuoteActions } from './QuoteActions';
 import { isReviewQuote, ReviewComment, ReviewExcerpt } from './ReviewComment';
 import './sourceQuotes.css';
 
@@ -31,7 +33,7 @@ type ExcerptProps<T extends TurnQuote> = Pick<Props, 'session' | 'onLocate'> & {
 export function attachSourceQuote(model: WorkbenchState, selection: TurnQuote) {
   if (selection.sessionId !== model.currentSessionId) return;
   model.updateDraft((current) => {
-    const existing = current.sourceQuotes ?? [];
+    const existing = current.sourceQuotes?.filter((quote) => !isLinkedCheck(quote)) ?? [];
     if (existing.some((item) => sameSourceRange(item, selection))) {
       return { error: '已引用该位置。如需更新，请先移除原引用。' };
     }
@@ -86,18 +88,20 @@ function TextExcerpt({ quote, session, onLocate }: ExcerptProps<MessageQuote | T
           {preview.outcome} · 退出码 {preview.exitCode}
         </div>
       )}
-      {onLocate && (
-        <button
-          type="button"
-          className="quote-locate"
-          aria-label="定位原文"
-          onClick={(event) => onLocate(quote, preview.text, event.currentTarget)}
-        >
-          <WorkbenchIcon name="search" />
-          定位原文
-        </button>
-      )}
-      <pre dir="auto">{preview.text}</pre>
+      <QuoteActions text={preview.text}>
+        {onLocate && (
+          <button
+            type="button"
+            className="quote-locate"
+            aria-label="定位原文"
+            onClick={(event) => onLocate(quote, preview.text, event.currentTarget)}
+          >
+            <WorkbenchIcon name="search" />
+            定位原文
+          </button>
+        )}
+      </QuoteActions>
+      <pre dir="auto">{preview.text || '无终端输出'}</pre>
     </>
   );
 }
@@ -136,17 +140,20 @@ function FileExcerpt({ quote }: { quote: SourceQuote }) {
   if (!preview) return <span role="status">正在核对文件…</span>;
   if ('error' in preview) return <span role="alert">{preview.error}</span>;
   return (
-    <pre>
-      <code>{preview.text}</code>
-    </pre>
+    <>
+      <QuoteActions text={preview.text} />
+      <pre>
+        <code>{preview.text}</code>
+      </pre>
+    </>
   );
 }
 
-function QuotePreview({ quote, session, onLocate }: ExcerptProps<TurnQuote>) {
+function QuotePreview({ quote, session, onLocate, command }: ExcerptProps<TurnQuote> & { command?: string }) {
   // A preview exists only while the user has explicitly opened this excerpt.
   const [open, setOpen] = useState(false);
   const id = useId();
-  const label = sourceQuoteLabel(quote);
+  const label = isLinkedCheck(quote) && command ? '关联检查 · ' + command : sourceQuoteLabel(quote);
   return (
     <>
       <button
@@ -186,6 +193,7 @@ export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: 
   }, [quotes, session.id]);
   if (valid === null) return <span role="alert">原引用无法核对。</span>;
   if (!valid) return null;
+  const linked = valid.find(isLinkedCheck);
   const includesReview = valid.some(isReviewQuote);
   const includesMessage = valid.some((quote) => 'kind' in quote && quote.kind === 'message');
   const includesTerminal = valid.some((quote) => 'kind' in quote && quote.kind === 'terminal');
@@ -201,9 +209,15 @@ export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: 
         <div
           key={quote.id}
           data-quote-kind={'kind' in quote ? quote.kind : 'file'}
+          data-follow-up={isLinkedCheck(quote) || undefined}
           className={remove ? 'composer-source-quote' : 'sent-source-quote'}
         >
-          <QuotePreview quote={quote} session={session} onLocate={onLocate} />
+          <QuotePreview
+            quote={quote}
+            session={session}
+            onLocate={onLocate}
+            command={draftModel?.linkedCheck?.command}
+          />
           {isReviewQuote(quote) && <ReviewComment quote={quote} model={draftModel} />}
           {remove && (
             <button
@@ -218,14 +232,16 @@ export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: 
         </div>
       ))}
       {remove && (
-        <span className="quote-caption">
-          {includesReview
-            ? '随问题发送批注与所选内容'
-            : includesTerminal
-              ? '随问题发送所选内容、退出码和命令状态，请先核对隐私信息。'
-              : includesMessage
-                ? '随问题发送所选片段'
-                : '随问题发送所选代码'}
+        <span className="quote-caption" role={linked ? 'status' : undefined}>
+          {linked
+            ? draftModel?.linkedCheck?.hint
+            : includesReview
+              ? '随问题发送批注与所选内容'
+              : includesTerminal
+                ? '随问题发送所选内容、退出码和命令状态，请先核对隐私信息。'
+                : includesMessage
+                  ? '随问题发送所选片段'
+                  : '随问题发送所选代码'}
         </span>
       )}
     </div>

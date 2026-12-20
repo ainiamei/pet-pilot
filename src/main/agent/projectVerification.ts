@@ -318,6 +318,8 @@ export class ProjectVerification {
       const key = keyFor(this.state.cwd, item.command);
       this.quoted.set(key, item);
       if (item.stamp.startsWith('all:')) this.requireEveryTest = true;
+      const generic = this.required.findIndex((row) => row.kind === item.kind && !row.key);
+      if (generic >= 0) this.required.splice(generic, 1);
       this.requireCheck({ kind: item.kind, key });
     }
   }
@@ -848,8 +850,22 @@ export class ProjectVerification {
       ? this.state.receipts.filter((row) => row.key === this.script?.key && !blocked)
       : this.state.receipts.filter((row) => row.uncertain || !this.withdrawn(row));
     const rows: ProjectCheck[] = receipts.map(
-      ({ key, label, status, exitCode, durationMs, detail, tests }) => ({
+      ({
+        key,
         label,
+        status,
+        exitCode,
+        durationMs,
+        detail,
+        tests,
+        kind,
+        terminalLogId,
+        inProject,
+        uncertain
+      }) => ({
+        label,
+        kind,
+        ...(inProject && !uncertain && terminalLogId && { logId: terminalLogId }),
         ...(this.quoted.has(key) && { recheck: this.quoted.get(key)?.before }),
         tests,
         status,
@@ -877,6 +893,7 @@ export class ProjectVerification {
       )
         continue;
       rows.push({
+        kind,
         label: key && key === this.script?.key ? '指定脚本' : labels[kind],
         status: 'missing',
         ...(key && this.quoted.has(key) && { recheck: this.quoted.get(key)?.before }),

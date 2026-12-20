@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { relative } from 'node:path';
+import { checkTarget, quotedCheckIntent } from '../../shared/checkFollowUp';
 import type { TerminalQuote } from '../../shared/sourceQuote';
 import { commandResult, terminalRecord } from '../../shared/terminalQuote';
 import type {
@@ -18,6 +19,8 @@ import { assertTaskPath } from './taskPath';
 import { failedTests } from './testOutcome';
 import type { VerifyCheckKind } from './tools/codexVerifyAndReview';
 
+export { quotedCheckIntent };
+
 type Intent = 'repair' | 'rerun';
 type Inputs = NonNullable<ProjectReceipt['inputs']>;
 type Check = {
@@ -32,39 +35,6 @@ type Check = {
 const changed = '原检查的目录、入口文件或执行记录已变化。请核对项目后重新指定要执行的命令。';
 const unsupported = '无法从这条记录确认可复验的项目检查。请直接说明要执行的命令和参数。';
 const protectedTarget = '复验时只能修正原项目的源码，不能改动验收入口、测试或配置。';
-
-/** Match a direct instruction in the current turn only. Explanations, examples and quoted text never opt in. */
-export function quotedCheckIntent(input: string): Intent | undefined {
-  if (input.length > 240 || /[\r\n]/u.test(input)) return;
-  const text = input
-    .trim()
-    .normalize('NFKC')
-    .replace(/[。.!]+$/u, '');
-  const zh = text.replace(/ /g, '').replace(/^(?:请)?(?:帮我)?(?:先)?/u, '');
-  const fix =
-    /^(?:修复|修正|修好|解决)(?:一下)?(?:这(?:个|些|段|条|次)|该|上述|引用的)?(?:报错|错误|问题|失败的测试|失败用例|代码)?(?:之?后)?[,、]?(?:并且|然后|并|再)?/u.exec(
-      zh
-    );
-  const verify = fix ? zh.slice(fix[0].length) : zh;
-  if (
-    /^(?:(?:用|按|使用)(?:原来?的?|相同的?)命令)?(?:重新验证|重新检查|复验|重跑|重新运行|重新执行|再跑|再验证)(?:一下|一次|一遍)?(?:原来?的?|上次的?|这(?:个|条|些|次)|该|引用的)?(?:测试|检查|命令|用例|构建|单测)?(?:一次|一遍)?$/u.test(
-      verify
-    ) ||
-    (fix && /^(?:验证|测试)(?:一下)?$/u.test(verify))
-  )
-    return fix ? 'repair' : 'rerun';
-  const en = text.replace(/^please\s+/iu, '');
-  const repair =
-    /^(?:fix|repair|resolve)(?: (?:this|these|it|the))?(?: (?:errors?|issues?|failures?|failing tests?))?,? (?:and |then |and then )/iu.exec(
-      en
-    );
-  if (
-    /^(?:rerun|re-run|retest|recheck|verify)(?: (?:it|this|that|these|the))?(?: (?:original|same|previous|quoted))?(?: (?:tests?|checks?|command|build))?(?: again)?$/iu.test(
-      repair ? en.slice(repair[0].length) : en
-    )
-  )
-    return repair ? 'repair' : 'rerun';
-}
 
 // Classifying a command as a check does not make arbitrary shell arguments replayable.
 // Only retain literal paths, filters and common read-only test options.
@@ -128,7 +98,7 @@ function resolveCheck(session: AgentSession, quote: TerminalQuote, cwd: string) 
 
 export function bindQuotedChecks(
   session: AgentSession,
-  original: ChatMessage,
+  original: Pick<ChatMessage, 'content' | 'sourceQuotes'>,
   classify: (command: string) => VerifyCheckKind | undefined
 ) {
   const intent = quotedCheckIntent(original.content);
@@ -141,6 +111,8 @@ export function bindQuotedChecks(
     return;
   if (session.tabHandoffOrigin) throw new Error('请先结束标签页接管，再复验项目检查。');
   const cwd = projectPath(session.currentCwd || session.workspaceDir);
+  const { kinds, failed } = checkTarget(original.content);
+  if (kinds.length > 1) throw new Error('请分别指定要修复和复验的检查。');
   const selected = new Map<string, string>();
   const checks = quotes.map((quote): Check => {
     const { log, inputs, stamp } = resolveCheck(session, quote, cwd);
@@ -149,7 +121,11 @@ export function bindQuotedChecks(
       throw new Error('同一命令选中了多次执行记录，请只保留要复验的那一次。');
     selected.set(key, log.id);
     const kind = classify(log.command);
-    if (!kind || (intent === 'repair' && log.exitCode === 0 && !failedTests(log.tests)))
+    if (
+      !kind ||
+      (kinds.length && kinds[0] !== kind) ||
+      ((intent === 'repair' || failed) && log.exitCode === 0 && !failedTests(log.tests))
+    )
       throw new Error(unsupported);
     return {
       quote,

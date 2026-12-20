@@ -11,7 +11,9 @@ import {
 } from '../../../shared/sourceQuote';
 import type { AgentSession } from '../../../shared/types';
 import { sameDraftQuote } from '../../../shared/workbenchDrafts';
+import { QuoteActions } from './QuoteActions';
 import type { WorkbenchState } from '../useWorkbenchState';
+import { isLinkedCheck } from '../checkFollowUpDraft';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './reviewComment.css';
 
@@ -107,7 +109,7 @@ function saveReview(model: WorkbenchState, original: ReviewQuote, comment: strin
   if (model.currentSessionId !== original.sessionId) return '当前会话已切换。';
   try {
     model.updateDraft((current) => {
-      const existing = current.sourceQuotes ?? [];
+      const existing = current.sourceQuotes?.filter((quote) => !isLinkedCheck(quote)) ?? [];
       const index = existing.findIndex((item) => sameSourceRange(item, original));
       if (original.comment ? index < 0 || !sameDraftQuote(existing[index], original) : index >= 0)
         throw new Error('这行的批注已变化，请先核对草稿。');
@@ -337,8 +339,11 @@ export function ReviewExcerpt({ quote }: { quote: ReviewQuote }) {
   if (preview === undefined) return <span role="status">正在核对改动…</span>;
   if (preview === null) return <span role="alert">文件已变化或原改动无法核对，请重新审阅。</span>;
   return (
-    <pre>
-      <code>{preview || '（空行）'}</code>
-    </pre>
+    <>
+      <QuoteActions text={preview} />
+      <pre>
+        <code>{preview || '（空行）'}</code>
+      </pre>
+    </>
   );
 }
