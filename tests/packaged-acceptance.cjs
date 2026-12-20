@@ -12,6 +12,7 @@ const { verifyChanges } = require('./packaged-changes.cjs');
 const { verifyChangeBlocks } = require('./packaged-change-blocks.cjs');
 const { verifySourceReferences } = require('./packaged-source-references.cjs');
 const { verifyMentions } = require('./packaged-mentions.cjs');
+const { verifyLocalLookup } = require('./packaged-local-lookup.cjs');
 const { verifyPatchResume } = require('./packaged-patch-resume.cjs');
 const { verifyProjectRepair } = require('./packaged-project-repair.cjs');
 const { verifyBranch } = require('./packaged-branch.cjs');
@@ -665,6 +666,10 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
       return { reply, evidence: { selectedBundled: reply.bundled, correct: /(?:^|\D)32(?:\D|$)/.test(reply.content),
         noFixtureApiCalls: fixture.counts().apiRequests === before } };
     } },
+    { id: 'bundled-local-lookup', route: 'bundled', async run() {
+      await cloud('bundled', '');
+      return verifyLocalLookup(workbench, fixture, config.timeoutMs);
+    } },
     { id: 'bundled-reply-language', route: 'bundled', expected: 'verification', async run() {
       await cloud('bundled', '');
       const before = fixture.counts().apiRequests;
@@ -1027,6 +1032,7 @@ async function main() {
         duplicateSubmissions: result?.duplicateSubmissions ?? 0,
         durationMs: Math.round(performance.now() - started),
         ...(result?.evidence ? { evidence: result.evidence } : {}),
+        ...(result?.metrics ? { metrics: result.metrics } : {}),
         ...(result?.coverage ? { coverage: result.coverage } : {}),
         ...(failure ? { error: failure } : {})
       };

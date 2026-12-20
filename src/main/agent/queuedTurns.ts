@@ -4,7 +4,7 @@ import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
 import { resolveMentionInput } from './contextMentions';
-import { isMentionQuestion, isOrdinaryChat } from './quickChat';
+import { isLiteralQuestion, isMentionQuestion, isOrdinaryChat } from './quickChat';
 import { assertQuoteMode, sourceQuoteLabel } from '../../shared/sourceQuote';
 import {
   directImageDescription,
@@ -36,7 +36,8 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
     !input.sourceContext &&
     !session?.goal &&
     !session?.plan?.some((step) => step.status !== 'done') &&
-    (isOrdinaryChat(input.prompt, Boolean(input.sourceQuotes?.length)) ||
+    ((!input.imChoice && !input.sourcePlanId && !input.research && isLiteralQuestion(input)) ||
+      isOrdinaryChat(input.prompt, Boolean(input.sourceQuotes?.length)) ||
       (input.mentionPin && isMentionQuestion(input.prompt)))
   )
     return 'chat';

@@ -1,0 +1,255 @@
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { setImmediate: nextTurn } = require('node:timers/promises');
+const { compileFunction } = require('node:vm');
+const { buildSync } = require('esbuild');
+
+const bundle = buildSync({
+  stdin: {
+    resolveDir: path.resolve(__dirname, '../src/main'),
+    contents: "export * from './models/offlineModels';export {ModelRouter} from './agent/modelRouter';",
+    loader: 'ts'
+  },
+  bundle: true,
+  platform: 'node',
+  external: ['electron'],
+  write: false
+});
+const load = compileFunction(bundle.outputFiles[0].text, ['module', 'require', 'process', 'fetch']);
+const local = { provider: 'openai', modelMode: 'bundled' };
+const endpoint = async (config) => config.baseUrl;
+
+function fixture(t, { memoryGiB = 16, onChat = assert.fail } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-text-'));
+  const assets = path.join(root, 'offline-assets', process.platform + '-' + process.arch);
+  const weights = path.join(assets, 'models', 'text.gguf');
+  const server = path.join(
+    assets,
+    'llama',
+    process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'
+  );
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const file of [weights, server]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'fixture');
+  }
+  const children = [];
+  function spawn(file, args) {
+    assert.equal(file, server);
+    const child = new EventEmitter();
+    child.model = args[args.indexOf('--alias') + 1];
+    child.killed = false;
+    child.kill = () => {
+      child.killed = true;
+      child.emit('exit', null, 'SIGTERM');
+    };
+    children.push(child);
+    return child;
+  }
+  function createServer() {
+    return Object.assign(new EventEmitter(), {
+      listen: (_port, _host, ready) => ready(),
+      address: () => ({ port: 9000 + children.length }),
+      close: (done) => done()
+    });
+  }
+  const mocks = {
+    electron: { app: { getAppPath: () => root, getPath: () => root }, net: { isOnline: () => true } },
+    'node:os': { ...os, totalmem: () => memoryGiB * 2 ** 30 },
+    'node:net': { createServer },
+    'node:child_process': { spawn, execFile: assert.fail }
+  };
+  let gate;
+  const pauseLoading = () => {
+    gate = Promise.withResolvers();
+    return gate.resolve;
+  };
+  const probe = async (url, options) => {
+    if (new URL(url).pathname.endsWith('/chat/completions')) {
+      return onChat(new URL(url), JSON.parse(options.body));
+    }
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/v1\/models$/);
+    const id = children.at(-1).model;
+    await gate?.promise;
+    return Response.json({ data: [{ id }] });
+  };
+  const mod = {};
+  load(
+    mod,
+    (id) => mocks[id] ?? require(id),
+    { platform: process.platform, arch: process.arch, env: {} },
+    probe
+  );
+  const runtime = mod.exports;
+  t.after(() => runtime.stopOfflineModels());
+  function state(expected) {
+    const { warm, warming } = runtime.getBundledTextRuntimeState();
+    assert.deepEqual({ warm, warming }, { warm: expected === 'warm', warming: expected === 'loading' });
+  }
+  return { ...runtime, state, children, pauseLoading, weights };
+}
+
+test('cloud settings skip prewarming, local prewarm and first request share one server', async (t) => {
+  const f = fixture(t);
+  for (const modelMode of ['configured', 'auto']) {
+    assert.equal(await f.prewarmBundledText({ provider: 'openai', modelMode, apiKey: 'fixture' }), false);
+  }
+  assert.equal(f.children.length, 0);
+  f.state('cold');
+  const ready = f.pauseLoading();
+  const warmup = f.prewarmBundledText(local);
+  const stages = [];
+  const answer = f.withBundledText(local, undefined, endpoint, (stage) => stages.push(stage));
+  await nextTurn();
+  f.state('loading');
+  assert.equal(f.children.length, 1);
+  ready();
+  assert.equal(await warmup, true);
+  assert.equal(await answer, await f.withBundledText(local, undefined, endpoint));
+  assert.deepEqual(stages, ['loading', 'inference', undefined]);
+  assert.equal(f.children.length, 1);
+  f.state('warm');
+});
+
+test('cancelling the first cold request leaves the shared startup available to the next caller', async (t) => {
+  const f = fixture(t);
+  const ready = f.pauseLoading();
+  const controller = new AbortController();
+  const cancelled = f.withBundledText(local, controller.signal, assert.fail);
+  await nextTurn();
+  f.state('loading');
+  const other = f.withBundledText(local, undefined, endpoint);
+  controller.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  f.state('loading');
+  ready();
+  assert.equal(await other, 'http://127.0.0.1:9000/v1');
+  assert.equal(f.children.length, 1);
+  f.state('warm');
+});
+
+test('one inference slot skips cancelled requests, survives inference errors and resists idle release while busy', async (t) => {
+  const f = fixture(t);
+  const busy = Promise.withResolvers();
+  const first = f.withBundledText(local, undefined, () => busy.promise);
+  await nextTurn();
+  f.state('warm');
+  const controller = new AbortController();
+  const cancelled = f.withBundledText(local, controller.signal, assert.fail);
+  const stages = [];
+  const last = f.withBundledText(local, undefined, endpoint, (stage) => stages.push(stage));
+  await nextTurn();
+  assert.deepEqual(stages, ['queued']);
+  controller.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  f.releaseIdleBundledText();
+  assert.equal(f.children[0].killed, false);
+  busy.reject(new Error('inference failed'));
+  await assert.rejects(first, /inference failed/);
+  assert.equal(await last, 'http://127.0.0.1:9000/v1');
+  assert.deepEqual(stages, ['queued', 'inference', undefined]);
+  assert.equal(f.children.length, 1);
+  f.releaseIdleBundledText();
+  assert.equal(f.children[0].killed, true);
+  f.state('cold');
+});
+
+test('replacing weights at the same path and unexpected process exits both invalidate readiness', async (t) => {
+  const f = fixture(t);
+  const ask = () => f.withBundledText(local, undefined, endpoint);
+  const original = await ask();
+  f.state('warm');
+  fs.writeFileSync(f.weights, 'updated fixture');
+  const ready = f.pauseLoading();
+  const replacement = ask();
+  await nextTurn();
+  assert.equal(f.children[0].killed, true);
+  f.state('loading');
+  ready();
+  const updated = await replacement;
+  assert.notEqual(updated, original);
+  f.state('warm');
+  f.children[1].emit('exit', 1);
+  f.state('cold');
+  assert.notEqual(await ask(), updated);
+  assert.equal(f.children.length, 3);
+  f.state('warm');
+});
+
+test('a late probe from an exited prewarm cannot mark the replacement server ready', async (t) => {
+  const f = fixture(t);
+  const stale = f.pauseLoading();
+  const warmup = f.prewarmBundledText(local);
+  await nextTurn();
+  f.children[0].emit('exit', 1);
+  f.state('cold');
+  const ready = f.pauseLoading();
+  const answer = f.withBundledText(local, undefined, endpoint);
+  await nextTurn();
+  stale();
+  assert.equal(await warmup, false);
+  f.state('loading');
+  ready();
+  assert.equal(await answer, 'http://127.0.0.1:9001/v1');
+  f.state('warm');
+});
+
+test('a low-memory device defers startup until a real request', async (t) => {
+  const f = fixture(t, { memoryGiB: 8 });
+  assert.equal(await f.prewarmBundledText(local), false);
+  assert.equal(f.children.length, 0);
+  assert.equal(await f.withBundledText(local, undefined, endpoint), 'http://127.0.0.1:9000/v1');
+});
+
+test('a quota failure requests transcription before any local inference and clears the stage at first output', async (t) => {
+  const hosts = [];
+  const f = fixture(t, {
+    onChat: (url, body) => {
+      hosts.push(url.hostname);
+      if (url.hostname === 'cloud.invalid') {
+        assert.equal(body.messages.at(-1).content.at(-1).type, 'image_url');
+        return Response.json({ error: { code: 'insufficient_quota' } }, { status: 429 });
+      }
+      assert.equal(body.messages.at(-1).content, '图片识读资料');
+      const chunks = ['1', '2'].map(
+        (content) => 'data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n'
+      );
+      return new Response(chunks.join('') + 'data: [DONE]\n\n');
+    }
+  });
+  const config = {
+    provider: 'openai',
+    apiKey: 'fixture',
+    mainModel: 'mock-vision',
+    modelMode: 'auto',
+    baseUrl: 'https://cloud.invalid/v1'
+  };
+  const router = new f.ModelRouter();
+  const events = [];
+  const ask = (content) =>
+    router.streamChatWithTools(
+      config,
+      [{ role: 'user', content }],
+      [],
+      (delta) => events.push('text ' + delta),
+      undefined,
+      undefined,
+      { onFirstResponse: () => events.push('start'), onLocalStage: (stage) => events.push(stage) }
+    );
+  await assert.rejects(ask([{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }]), {
+    status: 415,
+    needsTranscription: true
+  });
+  assert.deepEqual(events, []);
+  assert.equal(f.children.length, 0);
+  assert.equal(router.usesBundledText(config), true);
+  const response = await ask('图片识读资料');
+  assert.equal(response.bundled, true);
+  assert.equal(response.content, '12');
+  assert.deepEqual(hosts, ['cloud.invalid', '127.0.0.1']);
+  assert.deepEqual(events, ['loading', 'inference', 'start', undefined, 'text 1', 'text 2']);
+});

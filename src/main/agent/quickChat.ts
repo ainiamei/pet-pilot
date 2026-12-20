@@ -1,4 +1,25 @@
-import { scanMentions } from '../../shared/contextMention';
+import { formatMention, scanMentions, type MentionPin } from '../../shared/contextMention';
+import type { SourceQuote } from '../../shared/sourceQuote';
+import { isLiteralLookup } from './literalLookup';
+
+interface LookupInput {
+  prompt: string;
+  mentionPin?: MentionPin;
+  sourceQuotes?: SourceQuote[];
+}
+
+/** A directly typed reference is resolved before inference. Queued turns must already have a pin. */
+export function isLiteralQuestion(input: LookupInput, resolveTyped = false) {
+  const { prompt, mentionPin, sourceQuotes } = input;
+  if (!sourceQuotes?.length && !mentionPin && !resolveTyped) return false;
+  if (!isLiteralLookup(prompt)) return false;
+  if (sourceQuotes?.length) return sourceQuotes.length === 1 && !mentionPin && !prompt.includes('@');
+  const [file] = scanMentions(prompt);
+  if (!file || !/^@file:/i.test(file.raw)) return false;
+  if (!mentionPin) return resolveTyped;
+  const target = file.target.replace(/\\/g, '/').replace(/^\.\//, '');
+  return mentionPin.tokens.length === 1 && mentionPin.tokens[0] === formatMention('file', target);
+}
 
 const liveContext =
   /\b(?:today|latest|current|yesterday|tomorrow|this week|my files?|my screen|our repo|search|install|download|upload|execute|send|open|delete|weather|stock price|error code|not working|failed to)\b|今天|今日|昨天|明天|最新|实时|当前|刚才|现在|今年|这周|下周|这次|那次|这张|这份|这段|上述|截图|附件|文件|知识库|我的|本机|桌面|天气|股价|股市|新闻|联网|搜索|查找|打开|安装|下载|上传|发送|运行|创建|写入|操作|记住|提醒|报错|出错|连不上|打不开|不生效|卡住|异常|删除|提交|导出|验证/i;

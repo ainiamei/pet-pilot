@@ -280,7 +280,15 @@ export interface ChatMessage {
   usage?: TokenUsage;
   durationMs?: number;
   firstTokenMs?: number;
-  latency?: { queueMs: number; firstModelMs?: number; firstReadMs?: number; firstActionMs?: number };
+  latency?: {
+    queueMs: number;
+    firstModelMs?: number;
+    firstReadMs?: number;
+    firstActionMs?: number;
+    localStage?: 'loading' | 'queued' | 'inference';
+    modelLoadMs?: number;
+    modelQueueMs?: number;
+  };
   failed?: boolean;
   retryable?: boolean;
   interruptedOnShutdown?: boolean;

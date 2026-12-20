@@ -3390,6 +3390,8 @@ const server = createServer((request, response) => {
   response.end('<p>Fixture</p>');
 });
 
+require('./vision-context-turn.cjs')({ test, scratch, orchestrate });
+require('./local-response-turn.cjs')({ test, scratch, orchestrate });
 require('./project-verification.cjs')({ test, scratch, orchestrate });
 require('./project-recovery.cjs')({ test, scratch, orchestrate });
 require('./mention-turn.cjs')({test,scratch,orchestrate,DurableTasks,resolveMentionInput});

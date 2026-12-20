@@ -21,7 +21,7 @@ import { ProjectChecks } from './ProjectChecks';
 import { extractPatchBlockFromMessage } from '../../../shared/patchProposal';
 import { PatchProgress, TurnChanges } from './TurnChanges';
 import { TurnQueue } from './TurnQueue';
-import { CommandPanel, commandOutcome, ResponseStatus, TurnProgress } from './TurnProgress';
+import { CommandPanel, commandOutcome, ResponseStatus, TurnProgress, TurnWaitTimes } from './TurnProgress';
 import { hasTextSelection } from './textSelection';
 
 function GeneratedImage({ sessionId, file }: { sessionId: string; file: string }) {
@@ -981,6 +981,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             value={promptInput}
             onChange={(e) => {
               mentions.sync(e.currentTarget);
+              if (!promptInput && e.currentTarget.value) void window.pilotAPI.prepareLocalChat?.().catch(() => {});
               updateDraft({ prompt: e.target.value, error: '' });
               setCommandIndex(0);
               setCommandsDismissed(false);
@@ -1171,7 +1172,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 </span>
               )}
               {latestTurn?.firstTokenMs !== undefined && <span title="从开始执行到收到首段文字">首字 {(latestTurn.firstTokenMs / 1000).toFixed(1)} 秒</span>}
-              {latestTurn?.latency && latestTurn.latency.queueMs > 0 && <span>排队 {(latestTurn.latency.queueMs / 1000).toFixed(1)} 秒</span>}
+              <TurnWaitTimes message={latestTurn} />
               {latestTurn?.latency?.firstReadMs !== undefined && <span>首次读取 {(latestTurn.latency.firstReadMs / 1000).toFixed(1)} 秒</span>}
               {latestTurn?.latency?.firstActionMs !== undefined && <span>首次有效动作 {(latestTurn.latency.firstActionMs / 1000).toFixed(1)} 秒</span>}
               {latestTurn?.runStatus === 'running' ? <ElapsedTime startedAt={latestTurn.createdAt} /> :

@@ -42,7 +42,7 @@ import { WinAgendaConnector } from './connectors/winAgenda';
 import type { CanvasChange, MailConnectorSettings, MorningBriefAction } from '../shared/types';
 import { RemoteGateway } from './remote/remoteGateway';
 import { RemoteChannels } from './remote/remoteSettings';
-import { checkOfflineModelFile, getBundledTextRuntimeState, managedOfflineModels, offlineModelStatus, prewarmBundledText, stopOfflineModels, useBundledText } from './models/offlineModels';
+import { checkOfflineModelFile, getBundledTextRuntimeState, managedOfflineModels, offlineModelStatus, prewarmBundledText, releaseIdleBundledText, stopOfflineModels, useBundledText } from './models/offlineModels';
 import { installQwen35VisionProjector, offlineVisionModelName, offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
@@ -1309,6 +1309,11 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
   return job;
 }
 
+function prepareLocalChat(): void {
+  if (isQuitting || !licenseStore.isActivated()) return;
+  void prewarmBundledText(store.getSettings().ai).catch(() => {});
+}
+
 function registerIPC(workers: readonly AgentOrchestrator[]): void {
   ipcMain.handle('pilot:get-init-state', async () => {
     const permissions = await osDriver.checkPermissions();
@@ -1355,6 +1360,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     const prevGhost = store.getSettings().pet.ghostMode;
     const wasVisible = store.getSettings().pet.visible !== false;
     const updated = store.updateSettings(patch);
+    if (patch.ai && !useBundledText(updated.ai)) releaseIdleBundledText();
     if (patch.pet) wakePetSimulation?.();
     if (patch.workbenchTheme) {
       nativeTheme.themeSource = updated.workbenchTheme === 'dark' ? 'dark' : 'light';
@@ -1824,6 +1830,11 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
   const canAccessDrafts = (event: Electron.IpcMainInvokeEvent) =>
     fromWorkbench(event) && event.senderFrame?.url?.split(/[?#]/, 1)[0] === workbenchPage;
   const draftAccessDenied = { ok: false, error: '请在工作台管理草稿。' };
+  ipcMain.handle('pilot:prepare-local-chat', (event) => {
+    if (!canAccessDrafts(event)) return;
+    const state = getBundledTextRuntimeState();
+    if (!state.warm && !state.warming) prepareLocalChat();
+  });
   ipcMain.handle('pilot:load-workbench-drafts', (event) =>
     canAccessDrafts(event) ? workbenchDrafts.load() : draftAccessDenied);
   ipcMain.handle('pilot:save-workbench-drafts', (event, archive: unknown, flush?: unknown) => {
@@ -1975,7 +1986,14 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     ownsSession: (id) => durableTasks.ownsSession(id),
     pendingApproval: () => currentPresence.pendingApproval ?? undefined
   });
-  registerLicenseIpc({ getLicenseStore: () => licenseStore, broadcastToAll });
+  registerLicenseIpc({
+    getLicenseStore: () => licenseStore,
+    broadcastToAll,
+    onActivationChange: (active) => {
+      if (active) setImmediate(prepareLocalChat);
+      else releaseIdleBundledText();
+    }
+  });
 
   registerBoardAndRealtimeIpc({ store, parallelBoard, realtimeCompanion, broadcastToAll });
 
@@ -2863,11 +2881,8 @@ app.whenReady().then(() => {
     osDriver.readClipboard()
   );
 
-  // Silently pre-warm local Qwen3.5-4B (+ mmproj) 3.5s after launch for instant <0.5s first-prompt response
-  const prewarmTimer = setTimeout(() => {
-    void prewarmBundledText(store.getSettings().ai).catch(() => {});
-  }, 3500);
-  prewarmTimer.unref();
+  // Let the workbench paint first. Fresh installations wait for activation.
+  setTimeout(prepareLocalChat, 300).unref();
 
   app.on('activate', () => {
     createWorkbenchWindow(true);

@@ -1,6 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { addAbortListener } from 'node:events';
 import { statSync } from 'node:fs';
 import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -12,6 +11,7 @@ import { app, nativeImage, net } from 'electron';
 import type { AIModelConfig } from '../../shared/types';
 import { ModelVersionStore, type ManagedModelKind } from './modelVersionStore';
 import { trackDiffusionSampling, type DiffusionSampling } from './diffusionProgress';
+import { TextSlot, waitForTextServer, type LocalTextProgress } from './textSlot';
 
 const run = promisify(execFile);
 const textModel = 'Qwen3.5-4B';
@@ -169,10 +169,13 @@ interface LocalServer {
   ready?: Promise<{ baseUrl: string; apiKey: string; model: string }>;
 }
 
-let activeServer: LocalServer | undefined;
+interface TextServer extends LocalServer {
+  slot: TextSlot;
+  loaded: boolean;
+}
+
+let activeServer: TextServer | undefined;
 let textIdle: ReturnType<typeof setTimeout> | undefined;
-let textWarmReady = false;
-let textWarming = false;
 let probeServer: LocalServer | undefined;
 let embeddingServer: LocalServer | undefined;
 let embeddingIdle: ReturnType<typeof setTimeout> | undefined;
@@ -235,6 +238,9 @@ export function buildLocalTextServerArgs(opts: {
     }
     if (!isBundledCpu) {
       args.push('--flash-attn', 'on');
+      if (platform === 'darwin' && opts.model === textModel && !opts.mmproj && !opts.draftModel) {
+        args.push('--no-warmup');
+      }
     } else {
       args.push('--threads', cpuThreads, '--batch-size', '256', '--ubatch-size', '128', '--no-warmup');
     }
@@ -242,16 +248,17 @@ export function buildLocalTextServerArgs(opts: {
   return args;
 }
 
-function scheduleTextIdleUnload(instance: LocalServer, idleMs = TEXT_IDLE_UNLOAD_MS): void {
-  clearTimeout(textIdle);
-  if (activeServer !== instance || instance.users !== 0) return;
+function scheduleTextIdleUnload(instance: TextServer): void {
+  if (activeServer !== instance || instance.users !== 0 || textIdle) return;
   textIdle = setTimeout(() => {
-    if (activeServer !== instance || instance.users !== 0) return;
-    activeServer = undefined;
-    textWarmReady = false;
-    instance.child?.kill();
-  }, idleMs);
+    if (activeServer === instance) releaseIdleBundledText();
+  }, TEXT_IDLE_UNLOAD_MS);
   textIdle.unref();
+}
+
+function cancelIdleUnload(): void {
+  clearTimeout(textIdle);
+  textIdle = undefined;
 }
 
 async function startServer(
@@ -292,7 +299,7 @@ async function startServer(
     failure ??= new Error(`退出状态 ${code}`);
     if (activeServer === instance) {
       activeServer = undefined;
-      textWarmReady = false;
+      cancelIdleUnload();
     }
     if (embeddingServer === instance) embeddingServer = undefined;
   });
@@ -301,7 +308,8 @@ async function startServer(
     // A freshly copied arm64 app can spend over 90 seconds validating and loading
     // its first model on a low-memory Mac. Keep the small embedding server bounded.
     const startupMs = constrainedMac && !embeddings ? 180_000 : 90_000;
-    const deadline = Date.now() + startupMs;
+    const started = Date.now();
+    const deadline = started + startupMs;
     while (!failure && isCurrent() && Date.now() < deadline) {
       const timeout = AbortSignal.timeout(1000);
       // Node fetch talks directly to loopback regardless of the Electron/system proxy.
@@ -311,11 +319,11 @@ async function startServer(
       }).catch(() => undefined);
       if (probe?.ok) {
         const body = await probe.json() as { data?: { id?: string }[] };
-        if (body.data?.some((entry) => entry.id === model)) return { baseUrl: baseUrl + '/v1', apiKey, model };
+        if (isCurrent() && !failure && body.data?.some((entry) => entry.id === model)) return { baseUrl: baseUrl + '/v1', apiKey, model };
       } else {
         await probe?.body?.cancel().catch(() => {});
       }
-      await delay(250, undefined, { signal });
+      await delay(!embeddings && Date.now() - started < 2000 ? 100 : 250, undefined, { signal });
     }
     signal?.throwIfAborted();
     throw new Error(`内置推理服务启动失败（${failure?.message || '加载超时'}）。${diagnostics.trim().split('\n').slice(-2).join(' ')}`);
@@ -325,103 +333,82 @@ async function startServer(
   }
 }
 
+function textServer(config: AIModelConfig) {
+  if (quitting) throw new Error('应用正在退出。');
+  const { server, text, textAlias, textMmproj, draftText } = files(config);
+  const fingerprints = [server, text, textMmproj, draftText].map((file) => {
+    if (!file) return null;
+    const info = fileInfo(file);
+    if (!info) throw new Error('没有找到内置推理引擎或模型，请安装包含模型的离线版。');
+    return [file, info.ino, info.mtimeMs, info.size];
+  });
+  const identity = JSON.stringify([textAlias, fingerprints]);
+  if (activeServer && activeServer.identity !== identity) {
+    if (activeServer.users) throw new Error('正在使用原模型。请在推理结束后切换模型。');
+    releaseIdleBundledText();
+  }
+  const instance: TextServer = activeServer ??= { identity, users: 0, slot: new TextSlot(), loaded: false };
+  const startup = instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj, draftText)
+    .then((connection) => {
+      if (quitting || activeServer !== instance) throw new Error('本地模型服务已停止。');
+      instance.loaded = true;
+      return connection;
+    })
+    .catch((error) => {
+      if (activeServer === instance) {
+        activeServer = undefined;
+        cancelIdleUnload();
+      }
+      throw error;
+    });
+  return { instance, startup };
+}
+
 export async function withBundledText<T>(
   config: AIModelConfig,
   signal: AbortSignal | undefined,
-  runInference: (resolved: AIModelConfig) => Promise<T>
+  runInference: (resolved: AIModelConfig) => Promise<T>,
+  progress?: LocalTextProgress
 ): Promise<T> {
   signal?.throwIfAborted();
-  const { server, text, textAlias, textMmproj, draftText } = files(config);
-  const info = fileInfo(text);
-  if (!info || !fileInfo(server)) throw new Error('没有找到内置推理引擎或模型，请安装包含模型的离线版。');
-  if (quitting) throw new Error('应用正在退出。');
-
-  const mmInfo = textMmproj ? fileInfo(textMmproj) : undefined;
-  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size, textMmproj || '', mmInfo?.size || 0, draftText || ''].join('\n');
-  if (activeServer && activeServer.identity !== identity) {
-    if (activeServer.users) throw new Error('正在使用原模型。请在推理结束后切换模型。');
-    activeServer.child?.kill();
-    activeServer = undefined;
-  }
-  const instance = activeServer ??= { identity, users: 0 };
-  clearTimeout(textIdle);
-  const startup = instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj, draftText).then((conn) => {
-    if (activeServer === instance) textWarmReady = true;
-    return conn;
-  }).catch((error) => {
-    if (activeServer === instance) {
-      activeServer = undefined;
-      textWarmReady = false;
-    }
-    throw error;
-  });
-  let abort: ReturnType<typeof addAbortListener> | undefined;
+  const { instance, startup } = textServer(config);
+  cancelIdleUnload();
   instance.users++;
   try {
-    const { model, ...connection } = await (signal ? Promise.race([
-      startup,
-      new Promise<never>((_, reject) => { abort = addAbortListener(signal, () => reject(signal.reason)); })
-    ]) : startup);
-    abort?.[Symbol.dispose]();
-    signal?.throwIfAborted();
-    return await runInference({ ...config, ...connection, modelMode: 'bundled', provider: 'openai', workspaceId: undefined,
-      mainModel: model, coderModel: model, visionModel: '', grounderModel: '' });
+    const ready = waitForTextServer(startup, signal);
+    if (!instance.loaded) progress?.('loading');
+    const { model, ...connection } = await ready;
+    return await instance.slot.run(async () => {
+      if (quitting || activeServer !== instance) throw new Error('本地模型服务已停止。');
+      return runInference({ ...config, ...connection, modelMode: 'bundled', provider: 'openai', workspaceId: undefined,
+        mainModel: model, coderModel: model, visionModel: '', grounderModel: '' });
+    }, signal, progress);
   } finally {
-    abort?.[Symbol.dispose]();
     instance.users--;
-    if (instance.users === 0 && activeServer === instance) {
-      scheduleTextIdleUnload(instance);
-    }
+    scheduleTextIdleUnload(instance);
+    progress?.(undefined);
   }
 }
 
-export function getBundledTextRuntimeState(): {
-  warm: boolean;
-  warming: boolean;
-  idleUnloadMinutes: number;
-} {
+export function getBundledTextRuntimeState() {
   return {
-    warm: textWarmReady && Boolean(activeServer),
-    warming: textWarming,
+    warm: Boolean(activeServer?.loaded),
+    warming: Boolean(activeServer && !activeServer.loaded),
     idleUnloadMinutes: Math.round(TEXT_IDLE_UNLOAD_MS / 60000)
   };
 }
 
-/**
- * Silently pre-warms the local bundled Qwen3.5-4B (+ mmproj) llama-server in the background
- * after app launch so the user's very first Option+Space / chat prompt hits a hot KV engine (<0.5s TTFT),
- * while automatically releasing Unified Memory after idle timeout.
- */
+/** Join demand loading without reserving an inference slot or extending an existing idle timer. */
 export async function prewarmBundledText(config: AIModelConfig): Promise<boolean> {
-  if (quitting || constrainedMac || activeServer || textWarming) return Boolean(textWarmReady && activeServer);
-  if (!useBundledText(config) && !allowBundledFallback(config)) return false;
-  const { server, text, textAlias, textMmproj, draftText } = files(config);
-  const info = fileInfo(text);
-  if (!info || !fileInfo(server)) return false;
-
-  const mmInfo = textMmproj ? fileInfo(textMmproj) : undefined;
-  const identity = [text, textAlias, info.ino, info.mtimeMs, info.size, textMmproj || '', mmInfo?.size || 0, draftText || ''].join('\n');
-  const instance = activeServer ??= { identity, users: 0 };
-  textWarming = true;
+  if (quitting || imageJob || totalmem() <= 8 * 2 ** 30 || !useBundledText(config)) return false;
   try {
-    await (instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, textMmproj, draftText).then((conn) => {
-      if (activeServer === instance) textWarmReady = true;
-      return conn;
-    }).catch((error) => {
-      if (activeServer === instance) {
-        activeServer = undefined;
-        textWarmReady = false;
-      }
-      throw error;
-    }));
-    if (activeServer === instance && instance.users === 0) {
-      scheduleTextIdleUnload(instance);
-    }
-    return true;
+    const { instance, startup } = textServer(config);
+    await startup;
+    scheduleTextIdleUnload(instance);
+    return activeServer === instance;
   } catch {
+    // Demand loading retries and reports diagnostics to the requesting turn.
     return false;
-  } finally {
-    textWarming = false;
   }
 }
 
@@ -477,9 +464,9 @@ export async function embedLocally(texts: string[], query = false): Promise<numb
 export function stopOfflineModels() {
   quitting = true;
   versions?.cancel();
-  clearTimeout(textIdle);
-  textWarmReady = false;
+  cancelIdleUnload();
   activeServer?.child?.kill();
+  activeServer = undefined;
   probeServer?.child?.kill();
   clearTimeout(embeddingIdle);
   embeddingServer?.child?.kill();
@@ -490,10 +477,9 @@ let imageJob: AbortController | undefined;
 
 export function releaseIdleBundledText(): void {
   if (activeServer?.users !== 0) return;
-  clearTimeout(textIdle);
+  cancelIdleUnload();
   const idle = activeServer;
   activeServer = undefined;
-  textWarmReady = false;
   idle.child?.kill();
 }
 

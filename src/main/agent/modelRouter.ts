@@ -4,6 +4,7 @@ import { clearProviderFailure, markProviderUnavailable, providerUnavailable } fr
 import { AIModelConfig, ModelProfile, TokenUsage } from '../../shared/types';
 import type { ThinkingBlock } from './adaptiveThinking';
 import { allowBundledFallback, useBundledText, withBundledText } from '../models/offlineModels';
+import type { LocalTextProgress } from '../models/textSlot';
 import { askBundledVision, offlineVisionReady } from '../models/offlineVision';
 import { independentGrounder, parseScreenLocation, type ScreenLocation } from './grounding';
 import { DEFAULT_REPLY_LANGUAGE, replyLanguageCue } from './replyLanguage';
@@ -57,6 +58,7 @@ export interface LLMStreamResult {
 interface ChatStreamOptions {
   requiredQuote?: string;
   onFirstResponse?: () => void;
+  onLocalStage?: LocalTextProgress;
   interactive?: boolean;
   deliberate?: boolean;
   fastReply?: boolean;
@@ -207,8 +209,22 @@ export class ModelRouter {
     options?: ChatStreamOptions
   ): Promise<LLMStreamResult> {
     const local = async (failoverFrom?: string) => {
+      // The provider may have fallen back after the turn was assembled for a
+      // multimodal model. Transcribe before reserving the shared inference slot.
+      if (messages.some((message) => message?.role === 'user' && !message._isVisualObservation &&
+          Array.isArray(message.content) && message.content.some((part: { type?: string }) => part?.type === 'image_url'))) {
+        throw Object.assign(new Error('本地文字模型需要先识读附件图片。'), { status: 415, needsTranscription: true });
+      }
+      let started = false;
+      const onStart = () => {
+        if (started) return;
+        started = true;
+        options?.onFirstResponse?.();
+        options?.onLocalStage?.(undefined);
+      };
       const res = await withBundledText(cfg, signal, (config) =>
-        this.streamWithProvider(config, messages, tools, onDelta, signal, undefined, options, options?.onFirstResponse)
+        this.streamWithProvider(config, messages, tools, onDelta, signal, undefined, options, onStart),
+        (stage) => { if (!started) options?.onLocalStage?.(stage); }
       );
       res.usage = enrichUsageWithCost(res.usage, res.usage.modelUsed || 'Qwen3.5-4B', 'ollama', true, failoverFrom);
       return res;

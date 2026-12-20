@@ -1,7 +1,11 @@
 const assert = require('node:assert/strict');
+const { mkdtemp, readFile, readdir, rm, writeFile } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const { runInNewContext } = require('node:vm');
 const { prepareActivation, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
+const { verifyLocalLookup } = require('./packaged-local-lookup.cjs');
 const { requiredEvidence, verifyReleaseCases } = require('./release-case-evidence.cjs');
 
 test('only the activation driver keeps the code and strips unrelated issuer overrides', () => {
@@ -198,6 +202,80 @@ test('release evidence rejects identical omissions, repeated cases and hidden du
   assert.throws(check, /duplicate case/);
 });
 
+const lookupUsage = { promptTokens: 501, completionTokens: 4, totalTokens: 505, estimated: false };
+
+test('local lookup checks the real source, turn identity and observed actions independently', async (t) => {
+  const workspace = await mkdtemp(path.join(tmpdir(), 'petpilot-lookup-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  let tamper = false;
+  let apiRequests = 0;
+  const fixture = { counts: () => ({ apiRequests, liveRequests: 0 }) };
+  const sessions = [{ id: 'prior', messages: [] }];
+  const window = { pilotAPI: { getInitState: async () => ({ sessions }) } };
+  const workbench = {
+    workspace,
+    evaluate: (source) => runInNewContext(source, { window }),
+    async send(prompt, mode, timeoutMs) {
+      assert.equal(mode, 'auto');
+      assert.equal(timeoutMs, 150000);
+      const [, token, name] = /^请从 (@file:"([^"]+)") 读取项目编号，只输出四位数字。$/.exec(prompt);
+      const source = path.join(workspace, name);
+      const [, code] = /项目编号：(\d{4})\n/.exec(await readFile(source, 'utf8'));
+      const content = tamper ? '编号为' + code : code;
+      const user = { role: 'user', executionId: 'job', content: prompt, mentionPin: { tokens: [token] } };
+      const answer = {
+        id: 'reply',
+        executionId: 'job',
+        role: 'assistant',
+        content,
+        bundledInference: !tamper,
+        firstTokenMs: 80000,
+        usage: lookupUsage
+      };
+      if (tamper) {
+        apiRequests++;
+        await writeFile(source, 'changed');
+      }
+      const sessionId = tamper ? 'prior' : 'new';
+      if (tamper) sessions[0].messages = [user, answer];
+      else sessions.push({ id: sessionId, messages: [user, answer] });
+      return {
+        sessionId,
+        replyId: answer.id,
+        status: 'answered',
+        content,
+        bundled: true,
+        calls: tamper ? [{ name: 'write_file', status: 'done' }] : [],
+        artifacts: []
+      };
+    }
+  };
+  const run = () => verifyLocalLookup(workbench, fixture, 150000);
+  const valid = await run();
+  assert.deepEqual(valid.metrics, { ...lookupUsage, firstTokenMs: 80000 });
+  assert.deepEqual(
+    valid.evidence,
+    Object.fromEntries(requiredEvidence['bundled-local-lookup'].map((key) => [key, true]))
+  );
+  tamper = true;
+  const invalid = await run();
+  for (const key of [
+    'freshTurn',
+    'selectedBundled',
+    'noProviderRequest',
+    'exactAnswer',
+    'noToolWrites',
+    'sourcePreserved'
+  ]) {
+    assert.equal(invalid.evidence[key], false, key);
+  }
+  workbench.send = async () => {
+    throw new Error('task_timeout');
+  };
+  await assert.rejects(run, /task_timeout/);
+  assert.deepEqual(await readdir(workspace), []);
+});
+
 test('packaged release requires evidence of an exact archive jump and one submission per user turn', () => {
   const cases = [
     { id: 'clean-install-and-overwrite-upgrade', status: 'installed', activation: 'retained' },
@@ -206,9 +284,29 @@ test('packaged release requires evidence of an exact archive jump and one submis
       evidence: Object.fromEntries(fields.map((key) => [key, true]))
     }))
   ].map((row) => ({ ...row, passed: true, falseCompletion: false, duplicateSubmissions: 0 }));
-  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: 0 };
-  const check = () => verifyReleaseCases({ cases, summary }, 'workbench-archive,workbench-branch');
+  const lookup = cases.find((row) => row.id === 'bundled-local-lookup');
+  const metrics = { ...lookupUsage, firstTokenMs: 2100 };
+  Object.assign(lookup, { route: 'bundled', task: true, status: 'answered', metrics });
+  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: 1 };
+  const check = () =>
+    verifyReleaseCases({ cases, summary }, 'workbench-archive,workbench-branch,bundled-local-lookup');
   check();
+  for (const key of requiredEvidence['bundled-local-lookup']) {
+    delete lookup.evidence[key];
+    assert.throws(check, new RegExp('bundled-local-lookup[.]' + key));
+    lookup.evidence[key] = true;
+  }
+  for (const invalid of [
+    undefined,
+    { firstTokenMs: -1 },
+    { promptTokens: 0 },
+    { totalTokens: 4 },
+    { estimated: 'yes' }
+  ]) {
+    lookup.metrics = invalid && { ...metrics, ...invalid };
+    assert.throws(check, /bundled-local-lookup[.]metrics/);
+  }
+  lookup.metrics = metrics;
   const changes = cases.find((row) => row.id === 'workbench-changes').evidence;
   const blocks = cases.find((row) => row.id === 'workbench-change-blocks').evidence;
   const sources = cases.find((row) => row.id === 'workbench-sources').evidence;

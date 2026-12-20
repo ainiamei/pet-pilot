@@ -218,6 +218,40 @@ export function ResponseStatus({ text, waiting = true }: { text: string; waiting
   );
 }
 
+function localModelStatus(message: ChatMessage) {
+  if (message.runStatus !== 'running') return;
+  switch (message.latency?.localStage) {
+    case 'loading':
+      return '正在加载本地模型…';
+    case 'queued':
+      return '正在等待本地模型空闲…';
+    case 'inference':
+      return '本地模型正在推理…';
+  }
+}
+
+function elapsedText(ms: number) {
+  return ms < 1000 ? Math.max(1, Math.round(ms)) + ' 毫秒' : (ms / 1000).toFixed(1) + ' 秒';
+}
+
+export function TurnWaitTimes({ message }: { message?: ChatMessage }) {
+  if (!message?.latency) return null;
+  const { queueMs, modelLoadMs = 0, modelQueueMs = 0 } = message.latency;
+  const finished = message.runStatus !== 'running';
+  const title = '本轮所有本地模型调用的累计耗时，已计入总用时。首字前的部分也计入首字耗时。';
+  return (
+    <>
+      {Number.isFinite(queueMs) && queueMs > 0 && <span>任务排队 {elapsedText(queueMs)}</span>}
+      {finished && Number.isFinite(modelLoadMs) && modelLoadMs > 0 && (
+        <span title={title}>累计加载模型 {elapsedText(modelLoadMs)}</span>
+      )}
+      {finished && Number.isFinite(modelQueueMs) && modelQueueMs > 0 && (
+        <span title={title}>累计等待模型 {elapsedText(modelQueueMs)}</span>
+      )}
+    </>
+  );
+}
+
 type Notify = (message: string) => void;
 
 export function TurnProgress({
@@ -248,7 +282,7 @@ export function TurnProgress({
     ? ['等待审批', action, approval === action ? '' : approval].filter(Boolean).join(' · ')
     : action
       ? '正在' + action
-      : fallback;
+      : (localModelStatus(message) ?? fallback);
   const step = plan.find((item) => item.status === 'in_progress');
   const failed = plan.filter((item) => item.status === 'failed').length;
   return (

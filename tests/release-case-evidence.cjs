@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { validLookupMetrics } = require('./packaged-local-lookup.cjs');
 
 const upgradeId = 'clean-install-and-overwrite-upgrade';
 const requiredEvidence = {
@@ -12,6 +13,16 @@ const requiredEvidence = {
     'historyLocated',
     'findNavigated',
     'findClosed'
+  ],
+  'bundled-local-lookup': [
+    'freshTurn',
+    'referencedSource',
+    'selectedBundled',
+    'noProviderRequest',
+    'exactAnswer',
+    'noToolWrites',
+    'sourcePreserved',
+    'metricsRecorded'
   ],
   'chat-while-desktop-waits': [
     'staleStopRejected',
@@ -210,6 +221,11 @@ function verifyReleaseCases({ cases, summary }, releaseCases) {
   for (const [id, checks] of Object.entries(requiredEvidence)) {
     for (const key of checks) assert.equal(byId.get(id)?.evidence?.[key], true, id + '.' + key);
   }
+  const lookup = byId.get('bundled-local-lookup');
+  assert.equal(lookup.route, 'bundled', 'bundled-local-lookup.route');
+  assert.equal(lookup.status, 'answered', 'bundled-local-lookup.status');
+  assert.equal(lookup.task, true, 'bundled-local-lookup.task');
+  assert.ok(validLookupMetrics(lookup.metrics), 'bundled-local-lookup.metrics');
 }
 
 module.exports = { requiredEvidence, verifyReleaseCases };

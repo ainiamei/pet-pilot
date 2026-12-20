@@ -6287,8 +6287,10 @@ rl.on('line', (l) => {
     const testPrivPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
     const testPubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
     const licStore = new OfflineLicenseStore(modWs, { publicKeyPem: testPubPem });
+    const activations = [];
     registerLicenseIpc({
       getLicenseStore: () => licStore,
+      onActivationChange: (active) => activations.push(active),
       broadcastToAll: (ch, payload) => broadcasts.push({ ch, payload }),
       ipc: { handle: (ch, fn) => handlers.set(ch, fn) }
     });
@@ -6298,10 +6300,14 @@ rl.on('line', (l) => {
       { v: 1, id: 'PP-R11-001', tier: 'pro', holder: 'R11Tester', issuedAt: new Date().toISOString() },
       testPrivPem
     );
+    assert.equal(handlers.get('pilot:license-activate')(null, 'invalid').ok, false);
+    assert.deepEqual(activations, []);
     const actRes = handlers.get('pilot:license-activate')(null, validCode);
+    assert.deepEqual(activations, [true]);
     assert.equal(actRes.ok, true);
     assert.equal(handlers.get('pilot:license-status')().activated, true);
     const deactRes = handlers.get('pilot:license-deactivate')();
+    assert.deepEqual(activations, [true, false]);
     assert.equal(deactRes.ok, true);
     assert.equal(handlers.get('pilot:license-status')().activated, false);
     assert.equal(broadcasts.length, 2);

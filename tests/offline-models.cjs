@@ -189,6 +189,7 @@ async function run() {
     let searched = 0;
     const dependencies = {
       store: {
+        getWorkflowFile: () => path.join(scratch, 'workflows.json'),
         getSettings: () => ({ ai: { ...config, modelMode: 'bundled', apiKey: '', localImageModelPath }, workspaceDir: scratch }),
         getSession: () => session, getSessions: () => [session], upsertSession: noop
       },

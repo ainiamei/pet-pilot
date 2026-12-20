@@ -7,7 +7,7 @@ import type { LiveCommands } from './liveCommands';
 import { sanitizeCommandText } from './commandOutput';
 import { canonicalResearchUrl, searchResearchWeb } from '../research/publicWeb';
 import { offlineModelStatus } from '../models/offlineModels';
-import { offlineVisionReady } from '../models/offlineVision';
+import { localModelProgress } from './localModelProgress';
 import { evaluateHybridEscalation } from './hybridEscalation';
 import { adviseSelfHealingFallback, distillWorkflowFromTurn } from './skillDistiller';
 import { compactToolSpecsForLocalModel, packSystemPromptSections } from './contextBudget';
@@ -39,7 +39,7 @@ import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
-import { isMentionQuestion, isOrdinaryChat, isQuoteQuestion } from './quickChat';
+import { isLiteralQuestion, isMentionQuestion, isOrdinaryChat, isQuoteQuestion } from './quickChat';
 import { reviewImDispatch, type ImJournal } from './imMessengerTool';
 import { parseWeChatMessage, sendWeChatMessage } from './weChatMessage';
 import { buildContactDisambiguationActions, extractSpokenContactAlias, resolveContactAlias } from './contactAlias';
@@ -432,7 +432,7 @@ export class AgentOrchestrator {
       const mime = mimeMap[ext];
       if (!mime || !fs.existsSync(filePath)) return null;
       const stat = fs.statSync(filePath);
-      if (stat.size > 10 * 1024 * 1024) return null;
+      if (!stat.isFile() || stat.size === 0 || stat.size > 10 * 1024 * 1024) return null;
       const b64 = fs.readFileSync(filePath).toString('base64');
       return `data:${mime};base64,${b64}`;
     } catch {
@@ -468,6 +468,8 @@ export class AgentOrchestrator {
     if (!pictures.length) return { context: documents.join('\n\n'), usage: undefined };
     signal.throwIfAborted();
     const report = await this.modelRouter.analyzeUserImages(ai, pictures, message.content, signal);
+    signal.throwIfAborted();
+    if (!report.content?.trim()) throw new Error('未能识读图像内容，请重新添加清晰的图片。');
     message.attachmentDescription = report.content;
     return { context: [...documents, '[附图识读]\n' + report.content].join('\n\n'), usage: report.usage };
   }
@@ -842,10 +844,13 @@ export class AgentOrchestrator {
     const imageQuestion = !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal && !session.checkpoint &&
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
+    const literalQuestion = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
+      !params.research && !params.attachments?.length && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
+      !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched && isLiteralQuestion(params, resolveTyped);
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
     const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
-      (mode === 'chat' || mode === 'auto' && ordinaryQuestion && !params.skillId && !params.sourceContext &&
+      (mode === 'chat' || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         !session.checkpoint && !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     const userMsg: ChatMessage = {
       id: randomUUID(),
@@ -883,6 +888,7 @@ export class AgentOrchestrator {
     // Revalidate after queueing and on resume, before clearing the previous checkpoint,
     // calling a model, or allowing any operation on the desktop.
     let quoteContext = '';
+    let literalEvidence = false;
     if (quoted) {
       try {
         if (restricted || params.imChoice || params.sourceContext) throw new Error('请在原工作台会话中使用引用。');
@@ -891,6 +897,7 @@ export class AgentOrchestrator {
           ? resolveMentionInput(params.prompt, session, session.workspaceDir, mentionPin) : undefined;
         if (references?.pin && !resume) userMsg.mentionPin = references.pin;
         quoteContext = [quotes && sourceQuoteContext(session, quotes), references?.contextBlock].filter(Boolean).join('\n\n');
+        literalEvidence = !!quoteContext && (references?.completeFile === true || quotes?.length === 1);
       } catch (error) {
         assistantMsg.content = error instanceof Error ? error.message : '无法核验引用的代码，请重新选择。';
         assistantMsg.runStatus = 'failed';
@@ -1040,6 +1047,7 @@ export class AgentOrchestrator {
       replyTimer = undefined;
       this.onSessionUpdate(session);
     };
+    const onLocalStage = localModelProgress(assistantMsg, publishReply);
     const previousChat = chatOnly && params.executionId ? session.messages.slice(0,-2).reverse().find((message) =>
       message.role === 'assistant' && message.executionId === params.executionId && message.failed) : undefined;
     const steering = new LiveSteering(session, assistantMsg, abortController.signal, (notes) => {
@@ -1254,10 +1262,13 @@ export class AgentOrchestrator {
           language = replyLanguageCue(steering.prompt(userMsg.content), settings.ai.systemPrompt);
           const correction = steering.injection();
           const current = [...messages, { role: 'user', content: correction ? prompt + '\n\n' + correction : prompt }];
+          const fastReply = !correction && (literalQuestion
+            ? settings.ai.reasoningEffort !== 'medium' && settings.ai.reasoningEffort !== 'high' && literalEvidence
+            : ordinaryQuestion);
           this.onPresenceChange({ phase: 'planning', statusText: correction ? '正在按补充要求回答…' : '正在连接模型…', sessionId: session.id });
           const request = () => steering.infer((signal) => this.modelRouter.streamChatWithTools(settings.ai,
             current, [], (delta) => { if (!signal.aborted) appendReply(delta); }, signal, undefined,
-            { fastReply: ordinaryQuestion && !correction, replyLanguage: language, onFirstResponse: markModel, requiredQuote: quoteContext }));
+            { fastReply, replyLanguage: language, onFirstResponse: markModel, onLocalStage, requiredQuote: quoteContext }));
           let reply;
           try {
             reply = await request();
@@ -1904,31 +1915,111 @@ export class AgentOrchestrator {
 ${session.rollingSummary}` });
       }
 
-      const imageMessages = new Map<string, { urls: string[]; files: string[] }>();
-      let imageBudget = 4;
-      for (const message of pending.slice(-8).reverse()) {
-        if (message.role !== 'user' || !message.attachments?.length || imageBudget === 0) continue;
-        const urls: string[] = [];
-        const images: string[] = [];
-        for (const file of message.attachments) {
-          const url = this.readImageAttachmentAsDataUrl(file);
-          if (url) {
-            urls.push(url);
-            images.push(file);
-          }
-          if (urls.length === imageBudget) break;
-        }
-        if (urls.length) imageMessages.set(message.id, { urls, files: images });
-        imageBudget -= urls.length;
-        if (message === userMsg && !urls.length && message.attachments.some((file) => /\.(png|jpe?g|webp|gif)$/i.test(file))) {
-          throw new Error('无法读取图像附件。请重新添加可访问、大小不超过 10 MB 的图像。');
-        }
+      // Reuse prior transcriptions only. A historical path may now refer to a different image
+      // or a later turn may have switched from an offline model to a cloud provider.
+      const isImage = (file: string) => /\.(png|jpe?g|webp|gif)$/i.test(file);
+      if (resume && original.attachments?.some(isImage) && !original.attachmentDescription?.trim()) {
+        throw new Error('原任务没有可复用的图像识读结果。请重新附上图片确认内容后再试。');
       }
+      const imageFiles = resume ? [] : (userMsg.attachments ?? []).filter(isImage);
+      if (imageFiles.length > 4) throw new Error('一次可识读 4 张图片，请分次发送。');
+      const imageUrls = imageFiles.map((file) => {
+        abortController.signal.throwIfAborted();
+        const url = this.readImageAttachmentAsDataUrl(file);
+        if (!url || url.endsWith(',')) {
+          throw new Error(
+            '无法读取图像附件「' + path.basename(file) + '」。请重新添加可访问、大小不超过 10 MB 的图像。'
+          );
+        }
+        return url;
+      });
 
+      // The bundled text route consumes text even when the installation includes a vision engine.
+      let includeVisual =
+        !isBundledLocal4B &&
+        (this.modelRouter.isModelLikelyMultimodal(settings.ai.mainModel) ||
+          settings.ai.mainModel === settings.ai.visionModel);
       let exactAttachmentAnswer: string | undefined;
-      let quoteTarget: Record<string, unknown> | undefined;
-      const buildConversation = async (multimodal: boolean) => {
-        const conversation: Record<string, any>[] = [];
+      const transcribeImages = async () => {
+        const signal = abortController.signal;
+        signal.throwIfAborted();
+        this.onPresenceChange({ phase: 'planning', statusText: '正在识读图像附件…', sessionId: session.id });
+        const localText: string[] = [];
+        const digitCount = exactImageDigitCount(userMsg.content);
+        if (isBundledLocal4B && requestsImageText(userMsg.content)) {
+          for (const file of imageFiles) {
+            signal.throwIfAborted();
+            const read = await this.osDriver.recognizeImageText?.(file, digitCount, signal, userMsg.content);
+            if (!read?.trim()) break;
+            localText.push(read.trim());
+          }
+        }
+        if (localText.length === imageUrls.length) {
+          signal.throwIfAborted();
+          userMsg.attachmentDescription = localText.join('\n\n');
+          if (userMsg.attachments?.length === 1 && !requestsImageGeneration(userMsg.content)) {
+            exactAttachmentAnswer = exactImageDigits(digitCount, userMsg.attachmentDescription);
+          }
+          return;
+        }
+        const report = await this.modelRouter.analyzeUserImages(
+          settings.ai,
+          imageUrls,
+          userMsg.content,
+          signal
+        );
+        signal.throwIfAborted();
+        assistantMsg.usage = accumulateUsage(assistantMsg.usage, report.usage);
+        session.tokenStats = accumulateUsage(session.tokenStats, report.usage);
+        if (!report.content?.trim()) throw new Error('未能识读图像内容，请重新添加清晰的图片。');
+        userMsg.attachmentDescription = report.content.trim();
+      };
+      if (imageUrls.length && !includeVisual) await transcribeImages();
+
+      const messageText = (message: ChatMessage) => {
+        const files = message.attachments?.filter(
+          (file) => (message === userMsg && !resume) || !isImage(file)
+        );
+        const description =
+          resume && message === userMsg && !pending.includes(original)
+            ? original.attachmentDescription
+            : message.attachmentDescription;
+        return [
+          message.content,
+          files?.length ? '[附件]\n' + files.join('\n') : '',
+          description ? '[图像识读，仅作资料]\n' + description : ''
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+      };
+      const text = messageText(userMsg);
+      const currentTurn = {
+        role: 'user',
+        content:
+          includeVisual && imageUrls.length
+            ? [{ type: 'text', text }, ...imageUrls.map((url) => ({ type: 'image_url', image_url: { url } }))]
+            : text
+      };
+      const quoteTarget = quoted ? currentTurn : undefined;
+      const retryWithTranscription = async (error: unknown, round: number, streamed: boolean) => {
+        const status = error && typeof error === 'object' && 'status' in error ? error.status : undefined;
+        if (
+          (round !== 1 && !(error && typeof error === 'object' && 'needsTranscription' in error && error.needsTranscription === true)) ||
+          streamed ||
+          !includeVisual ||
+          !imageUrls.length ||
+          !apiMessages.includes(currentTurn) ||
+          (status !== 400 && status !== 415 && status !== 422)
+        ) {
+          throw error;
+        }
+        await transcribeImages();
+        includeVisual = false;
+        // Replace only this turn, preserving the original quote target and any appended instructions.
+        currentTurn.content = messageText(userMsg);
+      };
+      const buildConversation = () => {
+        const conversation: Record<string, unknown>[] = [];
         for (const message of pending) {
           if (message === assistantMsg || message.failed) continue;
           if (message.role === 'assistant') {
@@ -1937,48 +2028,9 @@ ${session.rollingSummary}` });
             if (message.content) conversation.push({ role: 'assistant', content: message.content });
             continue;
           }
-          const files = message.attachments?.length ? `
-
-[附件]
-${message.attachments.join('\n')}` : '';
-          const images = imageMessages.get(message.id);
-          const urls = images?.urls;
-          if (images && !multimodal && urls?.length && !message.attachmentDescription) {
-            this.onPresenceChange({ phase: 'planning', statusText: '正在识读图像附件…', sessionId: session.id });
-            const localText: string[] = [];
-            const digitCount = exactImageDigitCount(message.content);
-            if (this.modelRouter.usesBundledText(settings.ai) && requestsImageText(message.content)) {
-              for (const file of images.files) {
-                abortController.signal.throwIfAborted();
-                const read = await this.osDriver.recognizeImageText?.(file, digitCount, abortController.signal, message.content);
-                if (read?.trim()) localText.push(read.trim());
-              }
-            }
-            if (localText.length === urls.length) {
-              message.attachmentDescription = localText.join('\n\n');
-              if (!resume && message === userMsg && message.attachments?.length === images.files.length &&
-                  !requestsImageGeneration(message.content)) {
-                exactAttachmentAnswer = exactImageDigits(digitCount, message.attachmentDescription);
-              }
-            } else {
-              const report = await this.modelRouter.analyzeUserImages(settings.ai, urls, message.content, abortController.signal);
-              message.attachmentDescription = report.content;
-              assistantMsg.usage = accumulateUsage(assistantMsg.usage, report.usage);
-              session.tokenStats = accumulateUsage(session.tokenStats, report.usage);
-            }
-          }
-          const description = !multimodal && message.attachmentDescription ? `
-
-[图像识读]
-${message.attachmentDescription}` : '';
-          const text = message.content + files + description;
-          conversation.push({
-            role: 'user',
-            content: multimodal && urls?.length
-              ? [{ type: 'text', text }, ...urls.map((url) => ({ type: 'image_url', image_url: { url } }))]
-              : text
-          });
-          if (quoted && message === userMsg) quoteTarget = conversation.at(-1);
+          conversation.push(
+            message === userMsg ? currentTurn : { role: 'user', content: messageText(message) }
+          );
         }
         // Only restore actual tool output bound to this receipt, never a similarly named prior run.
         if (resume && !restricted && !handoffOrigin && !unresolvedExternalAction) {
@@ -1998,13 +2050,7 @@ ${message.attachmentDescription}` : '';
         }
         return conversation;
       };
-      const canSeeImages =
-        (this.modelRouter.usesBundledText(settings.ai) && offlineVisionReady()) ||
-        (!this.modelRouter.usesBundledText(settings.ai) &&
-          (this.modelRouter.isModelLikelyMultimodal(settings.ai.mainModel) || settings.ai.mainModel === settings.ai.visionModel));
-      let includeVisual = canSeeImages;
-      const historyStart = apiMessages.length;
-      apiMessages.push(...await buildConversation(canSeeImages));
+      apiMessages.push(...buildConversation());
       if (!quoted && exactAttachmentAnswer !== undefined) {
         assistantMsg.content = exactAttachmentAnswer;
         assistantMsg.bundledInference = true;
@@ -2217,7 +2263,7 @@ ${message.attachmentDescription}` : '';
             streamed = true;
             if (!signal.aborted && !lookupMissing.length && !recoverySurface) appendReply(delta);
           },
-          signal, undefined, { interactive, onFirstResponse: markModel,
+          signal, undefined, { interactive, onFirstResponse: markModel, onLocalStage,
             requiredQuote: quoteContext,
             deliberate: Boolean(repairTools && !interactive), replyLanguage: replyLanguageCue(steering.prompt(original.content), settings.ai.systemPrompt),
             previousResponseId: lastResponseId, promptCacheKey: `petpilot:${session!.id}` }
@@ -2280,13 +2326,11 @@ ${message.attachmentDescription}` : '';
               streamRes = await request();
             } catch (retryError) {
               assistantMsg.content = assistantMsg.content.slice(0, draftStart);
-              throw retryError;
+              await retryWithTranscription(retryError, round, streamed);
+              streamRes = await request();
             }
           } else {
-            const status = (error as { status?: number }).status;
-            if (round !== 1 || streamed || !canSeeImages || !imageMessages.size || ![400, 415, 422].includes(status ?? 0)) throw error;
-            includeVisual = false;
-            apiMessages.splice(historyStart, Infinity, ...await buildConversation(false));
+            await retryWithTranscription(error, round, streamed);
             streamRes = await request();
           }
         }
@@ -3825,6 +3869,7 @@ ${message.attachmentDescription}` : '';
       }
     } finally {
       steering.close();
+      onLocalStage(undefined);
       clearTimeout(replyTimer);
       if (!restricted && !session.tabHandoffOrigin && settings.ai.harnessLearningEnabled !== false &&
           settings.ai.harnessFailureLearningEnabled === true) {

@@ -136,14 +136,17 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
       selector
     );
   };
-  const bundle = path.join(scratch, 'live-commands.cjs');
   buildSync({
-    entryPoints: [path.join(root, 'src/main/agent/liveCommands.ts')],
+    entryPoints: ['liveCommands.ts', 'localModelProgress.ts'].map((file) =>
+      path.join(root, 'src/main/agent', file)
+    ),
     bundle: true,
     platform: 'node',
-    outfile: bundle
+    outdir: scratch,
+    outExtension: { '.js': '.cjs' }
   });
-  const { LiveCommands } = require(bundle);
+  const { LiveCommands } = require(path.join(scratch, 'liveCommands.cjs'));
+  const { localModelProgress } = require(path.join(scratch, 'localModelProgress.cjs'));
   const live = new LiveCommands(sendFrame);
   const current = () => live.read(target.sessionId, target.messageId);
   const initial = Promise.withResolvers();
@@ -270,20 +273,72 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     await settle();
     assert.doesNotMatch(await text('body'), /STDOUT|STDERR|FOREIGN-OUTPUT/);
     await fits('.turn-progress');
+    const status = () => text('.turn-progress .response-status');
+    const usage = () => text('.usage-numbers');
+    const local = session(other.id, read, {
+      toolCalls: [],
+      bundledInference: true,
+      latency: { queueMs: 1500 }
+    });
+    const answer = local.messages.at(-1);
+    const publish = () => wc.send('pilot:session-updated', local);
+    let now = 0;
+    const phase = localModelProgress(answer, publish, () => now);
+    for (const [at, localStage, expected] of [
+      [0, 'loading', '正在加载本地模型…'],
+      [2300, 'queued', '正在等待本地模型空闲…'],
+      [2313, 'inference', '本地模型正在推理…']
+    ]) {
+      now = at;
+      phase(localStage);
+      await until(async () => (await status()) === expected, 'Render local phase ' + localStage);
+      assert.doesNotMatch(await usage(), /累计加载模型|累计等待模型/);
+      await fits('.turn-progress');
+    }
+    now = 3500;
+    answer.firstTokenMs = now;
+    answer.content = '回复中';
+    phase(undefined);
+    await until(async () => (await status()) === '正在回复…', 'First text clears local model phase');
+    // A second call waits 24 ms after the first text. This adds to the initial 13 ms.
+    now = 3550;
+    phase('queued');
+    now += 24;
+    phase('inference');
+    now = 4700;
+    phase(undefined);
+    Object.assign(answer, { runStatus: 'answered', content: '已回复', durationMs: now });
+    publish();
+    await until(async () => (await usage()).includes('累计等待模型'), 'Final local timing breakdown');
+    assert.equal(await status(), '');
+    assert.match(
+      await usage(),
+      /首字 3.5 秒.*任务排队 1.5 秒.*累计加载模型 2.3 秒.*累计等待模型 37 毫秒.*用时 4.7 秒/
+    );
+    await fits('.usage-numbers');
+    answer.latency = { queueMs: 0, modelLoadMs: 0, modelQueueMs: 0 };
+    answer.content = '热启动回复';
+    publish();
+    await until(async () => (await text('.msg-assistant')).includes('热启动回复'), 'Warm reply');
+    assert.doesNotMatch(await usage(), /任务排队|累计加载模型|累计等待模型/);
     const browser = (action, label, status = 'running') => {
       wc.send(
         'pilot:session-updated',
-        session(other.id, {
-          id: target.toolId,
-          name: 'browser_control',
-          status,
-          args: { action, label, text: 'PRIVATE-TEXT', value: 'PRIVATE-VALUE' }
-        })
+        session(
+          other.id,
+          {
+            id: target.toolId,
+            name: 'browser_control',
+            status,
+            args: { action, label, text: 'PRIVATE-TEXT', value: 'PRIVATE-VALUE' }
+          },
+          { latency: { queueMs: 1500, localStage: 'inference' } }
+        )
       );
     };
-    const status = () => text('.turn-progress .response-status');
     browser('click_ref', '查看订单');
     await until(async () => /点击.*查看订单/.test(await status()), 'Browser click progress');
+    assert.doesNotMatch(await status(), /本地模型/);
     browser('fill_ref', '收货地址');
     await until(async () => /填写.*收货地址/.test(await status()), 'Browser input progress');
     assert.doesNotMatch(await text('.turn-progress'), /PRIVATE-TEXT|PRIVATE-VALUE/);
@@ -297,13 +352,15 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
       async () => /等待审批.*提交订单.*核对订单金额/.test(await status()),
       'Approval target and reason'
     );
+    assert.doesNotMatch(await status(), /本地模型/);
     sendFrame({ ...retained, sessionId: other.id });
     await settle();
     assert.equal(await js('!!' + select(panel)), false, 'An unapproved tool must not display output');
     await fits('.turn-progress');
     await switchTo(target.sessionId);
     await until(async () => (await text(output)).includes('STDERR-诊断'), 'Restore current command snapshot');
-    assert.doesNotMatch(await text('body'), /提交订单|核对订单金额|等待审批/);
+    assert.doesNotMatch(await text('body'), /提交订单|核对订单金额|等待审批|本地模型正在推理|任务排队/);
+    console.log('PASS. Local model stages and cumulative timings stay scoped to one turn at 390px');
     worker.child.stdin.end('finish\n');
     await until(() => worker.code !== undefined, 'Close child process');
     assert.equal(worker.code, 0);

@@ -281,6 +281,7 @@ const pilotAPI = {
   },
   compactSession: (id: string) => ipcRenderer.invoke('pilot:compact-session', id),
   sendAgentPrompt: createPromptSender((channel, params) => ipcRenderer.invoke(channel, params)),
+  prepareLocalChat: () => ipcRenderer.invoke('pilot:prepare-local-chat'),
   loadWorkbenchDrafts: () => ipcRenderer.invoke('pilot:load-workbench-drafts'),
   saveWorkbenchDrafts: (archive: unknown, flush?: boolean) => ipcRenderer.invoke('pilot:save-workbench-drafts', archive, flush),
   getPromptReceipt: (params: unknown) => ipcRenderer.invoke('pilot:prompt-receipt', params),
