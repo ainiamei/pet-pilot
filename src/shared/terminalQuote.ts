@@ -1,3 +1,4 @@
+import { isTerminalDetail, validDetailText } from './terminalDetail';
 import { excerptAt, quoteOwner } from './messageQuote';
 import { isSessionId } from './sessionHistory';
 import type { TerminalQuote } from './sourceQuote';
@@ -21,7 +22,7 @@ export function commandResult(log: TerminalLogRecord) {
 
 type Conversation = Pick<AgentSession, 'id' | 'messages' | 'terminalLogs'>;
 export type TerminalTarget = Pick<TerminalQuote, 'sessionId' | 'messageId' | 'logId'>;
-export type TerminalRange = TerminalTarget & Pick<TerminalQuote, 'start' | 'end'>;
+export type TerminalRange = TerminalTarget & Pick<TerminalQuote, 'start' | 'end' | 'detail'>;
 
 export const changedTerminal = '原命令输出已变化或不在当前会话的执行记录中，请移除后重新选择。';
 
@@ -65,18 +66,15 @@ export function terminalRecord(session: Conversation | undefined, target: Termin
   return boundCommand(session, target)?.log;
 }
 
-/** Only text, outcome and exitCode may enter the prompt. The payload is local hash input. */
-export function terminalQuoteProof(session: Conversation | undefined, range: TerminalRange) {
+/** The version key never loads the extended log or changes legacy summary proofs. */
+export function terminalQuoteVersion(session: Conversation | undefined, range: TerminalRange) {
   const bound = boundCommand(session, range);
   if (!bound) throw new Error(changedTerminal);
   const { log, toolName } = bound;
-  // A silent command still has an exit receipt. Empty offsets cannot refer to nonempty output.
-  const text =
-    range.start === 0 && range.end === 0 && !log.output.trim()
-      ? ''
-      : excerptAt(terminalText(log.output), range.start, range.end);
+  const detail = range.detail ? log.detail : undefined;
+  if (range.detail && !isTerminalDetail(detail)) throw new Error(changedTerminal);
   const outcome = commandResult(log).state;
-  const payload = JSON.stringify([
+  return JSON.stringify([
     range.sessionId,
     range.messageId,
     log.id,
@@ -97,7 +95,30 @@ export function terminalQuoteProof(session: Conversation | undefined, range: Ter
     log.output,
     outcome,
     range.start,
-    range.end
+    range.end,
+    ...(detail ? ['detail', detail.digest, detail.length, detail.truncated] : [])
   ]);
-  return { payload, text, exitCode: log.exitCode, outcome };
+}
+
+/** Detail text is loaded and its digest checked by the caller. Never fall
+ * back to interpreting detail offsets against the shorter summary. */
+export function terminalQuoteProof(
+  session: Conversation | undefined,
+  range: TerminalRange,
+  detailText?: string
+) {
+  const log = terminalRecord(session, range);
+  if (!log) throw new Error(changedTerminal);
+  const payload = terminalQuoteVersion(session, range);
+  let source = terminalText(log.output);
+  if (range.detail) {
+    if (!validDetailText(detailText) || detailText.length !== log.detail?.length)
+      throw new Error(changedTerminal);
+    source = detailText;
+  }
+  const text =
+    !range.detail && range.start === 0 && range.end === 0 && !source.trim()
+      ? ''
+      : excerptAt(source, range.start, range.end);
+  return { payload, text, exitCode: log.exitCode, outcome: commandResult(log).state };
 }

@@ -168,6 +168,23 @@ test('review expectations bind a literal to one code location and leave general 
   }
 });
 
+test('a scheduling pause cannot invalidate small reviews; larger diffs still time out', (t) => {
+  const { changes } = require(bundle);
+  let time = Date.now();
+  t.mock.method(Date, 'now', () => (time += 100));
+  const original = Buffer.from('return 7;\r\nreturn 7;\r\nlast\r\n');
+  const updated = Buffer.from('return 7;\r\n  return 12;\r\nlast\r\n  kept  \r\n');
+  const edits = changes(original, updated);
+  assert.ok(edits);
+  assert.deepEqual(
+    edits.map((edit) => edit.offset),
+    [1, 3]
+  );
+  for (const padding of ['x\n'.repeat(500), 'x'.repeat(3500) + '\n' + 'y'.repeat(3500) + '\n']) {
+    assert.equal(changes(Buffer.from(padding + 'old'), Buffer.from(padding + 'new')), undefined);
+  }
+});
+
 test('exact multiline matches bind to original line and preserve CRLF, final newline and nearby bytes', () => {
   const { reviewOutcomes, changes } = require(bundle);
   for (const eol of ['\r\n', '\n'])

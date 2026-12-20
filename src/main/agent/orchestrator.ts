@@ -955,7 +955,7 @@ export class AgentOrchestrator {
       (mode === 'auto' || mode === 'computer_use') ? chatTableRequest(params.prompt) : undefined;
     const savingTable = Boolean(tabExport || tableExport);
     const tableReply = tableExport ? session.messages.at(-1) : undefined;
-    const followUpIssue = !resume && linkedFollowUp(params) ? checkRequestProblem(session, params) : undefined;
+    const followUpIssue = !resume && linkedFollowUp(params) ? checkRequestProblem(session, params, this.store.terminalDetails) : undefined;
     const terminalRead = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
@@ -1015,7 +1015,7 @@ export class AgentOrchestrator {
           ? resolveMentionInput(params.prompt, session, session.workspaceDir, mentionPin) : undefined;
         if (references?.pin && !resume) userMsg.mentionPin = references.pin;
         if (lookup?.ordered) lookupFileText = references?.completeFileText;
-        quoteContext = [quotes && sourceQuoteContext(session, quotes, reviewComments), references?.contextBlock].filter(Boolean).join('\n\n');
+        quoteContext = [quotes && sourceQuoteContext(session, quotes, reviewComments, this.store.terminalDetails), references?.contextBlock].filter(Boolean).join('\n\n');
         if (!chatOnly && !planModeActive) recheck = bindQuotedChecks(session, original, commandKind);
         literalEvidence = !!quoteContext && (references?.completeFile === true || quotes?.length === 1);
       } catch (error) {
@@ -3979,14 +3979,17 @@ ${session.rollingSummary}` });
                   return this.liveCommands!.begin(commandTarget, command, escalated, checkKind);
                 }),
                 readSource: (file) => turnSources.read(file),
-                onTerminalLog: (log) => {
+                collectTerminalDetail: Boolean(this.store.terminalDetails && !restricted),
+                onTerminalLog: (log, detail) => {
                   if (log.aborted && log.stopConfirmed === false) unresolvedExternalAction = true;
                   turnSources.terminal(log);
                   assistantMsg.sourceReferences = turnSources.references('', log.cwd);
                   session!.terminalLogs = session!.terminalLogs || [];
-                  session!.terminalLogs.unshift({ ...log, messageId: assistantMsg.id, toolId: tc.id, toolIndex });
-                  if (session!.terminalLogs.length > 30) {
-                    session!.terminalLogs = session!.terminalLogs.slice(0, 30);
+                  const record = { ...log, messageId: assistantMsg.id, toolId: tc.id, toolIndex };
+                  session!.terminalLogs.unshift(record);
+                  if (detail && !restricted) this.store.terminalDetails?.retain(session!, record, detail);
+                  for (const expired of session!.terminalLogs.splice(30)) {
+                    if (expired.detail) this.store.terminalDetails?.remove(session!.id, expired.id);
                   }
                   this.onSessionUpdate(session!);
                 },

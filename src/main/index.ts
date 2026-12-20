@@ -1285,7 +1285,7 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
       if (pin) input = { ...input, mentionPin: pin };
     }
   }
-  if (input.sourceQuotes?.length) sourceQuoteContext(sessionContext, input.sourceQuotes, new ReviewComments(store));
+  if (input.sourceQuotes?.length) sourceQuoteContext(sessionContext, input.sourceQuotes, new ReviewComments(store), store.terminalDetails);
   if (input.source === 'chat' && !sourceFile) {
     input = { ...input, requestedMode: input.mode, mode: chatMode(input, sessionContext) };
   }
@@ -2733,6 +2733,7 @@ app.whenReady().then(() => {
   const workers = { foreground: orchestrator, background: backgroundOrchestrator, research: researchWorker, chat: chatWorker };
   const workerFor = (mode: TaskInput['mode']) => workers[taskLane(mode)];
   durableTasks = new DurableTasks(path.join(dataDir, 'tasks.json'), {
+    terminalDetails: store.terminalDetails,
     steer: (request) => requestSteering(store, Object.values(workers), request),
     readSteering: (request) => readSteeringReceipt(store, request),
     available: (job) => !workerFor(job.mode).isBusy() && (taskLane(job.mode) !== 'foreground' || !demoRecorder.isBusy()) &&

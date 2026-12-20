@@ -2,6 +2,7 @@ import { conversationTransactions, selectTransaction } from '../turnUndo';
 import type { ImJournal } from '../imMessengerTool';
 import type { CommandWatch } from '../projectVerification';
 import type { CommandStream } from '../liveCommands';
+import type { TerminalDetailOutput } from '../../../shared/terminalDetail';
 import { BrowserWindow } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -152,7 +153,8 @@ export interface ToolExecutionContext {
   onScreenAction: (rec: ScreenActionRecord) => void;
   watchCommand?: (command: string, cwd: string) => CommandWatch | undefined;
   beginCommand?: (command: string, escalated: boolean, checkKind?: CommandWatch['kind']) => CommandStream;
-  onTerminalLog: (log: TerminalLogRecord) => void;
+  collectTerminalDetail?: boolean;
+  onTerminalLog: (log: TerminalLogRecord, detailOutput?: TerminalDetailOutput) => void;
   readSource?: (filePath: string) => string | undefined;
   onFileDiff: (diff: FileDiffRecord) => void;
   undoSession?: AgentSession;

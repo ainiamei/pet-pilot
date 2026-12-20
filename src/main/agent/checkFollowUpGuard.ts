@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { checkFollowUp, quotedCheckIntent } from '../../shared/checkFollowUp';
 import type { TerminalQuote, TurnQuote } from '../../shared/sourceQuote';
-import { terminalQuoteProof } from '../../shared/terminalQuote';
+import type { TerminalDetailReader } from '../store/terminalDetails';
+import { verifiedTerminalQuote } from './terminalReferences';
 import type { AgentSession, ExecutionMode } from '../../shared/types';
 import { commandKind } from './projectVerification';
 import { bindQuotedChecks } from './quotedChecks';
@@ -30,17 +31,24 @@ export function linkedFollowUp(request: Pick<Request, 'sourceQuotes'>) {
 
 /** Check a pinned target before retiring a waiting task. An explicit selection may
  * name an older attempt. An inferred reference must still resolve to the same one. */
-export function checkRequestProblem(session: AgentSession | undefined, request: Request) {
-  const quotes = request.sourceQuotes;
-  if (
-    !quotes?.length ||
-    !quotes.every((item): item is TerminalQuote => 'kind' in item && item.kind === 'terminal')
-  )
-    return;
+export function checkRequestProblem(
+  session: AgentSession | undefined,
+  request: Request,
+  details?: TerminalDetailReader
+) {
+  if (!request.sourceQuotes?.length) return;
+  const quotes = request.sourceQuotes.filter(
+    (item): item is TerminalQuote => 'kind' in item && item.kind === 'terminal'
+  );
+  if (!quotes.length) return;
   const mode = request.requestedMode ?? request.mode ?? 'auto';
-  const executing = mode !== 'chat' && mode !== 'plan' && quotedCheckIntent(request.prompt);
+  const executing =
+    quotes.length === request.sourceQuotes.length &&
+    mode !== 'chat' &&
+    mode !== 'plan' &&
+    quotedCheckIntent(request.prompt);
   const automatic = linkedFollowUp(request);
-  if (!automatic && !executing) return;
+  if (!automatic && !executing && !quotes.some((q) => q.detail)) return;
   if (!session) return expired;
   try {
     if (automatic) {
@@ -70,10 +78,7 @@ export function checkRequestProblem(session: AgentSession | undefined, request: 
       )
         return expired;
     } else {
-      for (const quote of quotes) {
-        const { payload } = terminalQuoteProof(session, quote);
-        if (createHash('sha256').update(payload).digest('hex') !== quote.digest) return expired;
-      }
+      for (const quote of quotes) verifiedTerminalQuote(session, quote, details);
     }
     if (executing) {
       bindQuotedChecks(session, { content: request.prompt, sourceQuotes: quotes }, commandKind);

@@ -1,6 +1,7 @@
 // The chat-copy fixture builds the actual workbench bundle. Exercise its native
 // selection, draft archive, and preload without touching the system clipboard.
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { ipcMain } = require('electron');
@@ -330,6 +331,226 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     await until('!' + get(quoted) + ' && ' + field + '.value===""');
     console.log(
       'PASS Terminal quotes preserve repeated multiline selections, reject changed receipts and send only explicit excerpts'
+    );
+  }
+  async function checkDetailedOutput() {
+    const match = '🧭 [E.7] 失败';
+    const rows = '处理模块 🧪\n'.repeat(840);
+    const detail = {
+      text: [
+        '开始',
+        '<img data-leak=danger>',
+        rows,
+        match,
+        rows,
+        '…（已省略中间输出）…',
+        rows,
+        match,
+        rows,
+        '结束'
+      ].join('\n'),
+      truncated: true
+    };
+    const summary = '开始\n…（已省略中间输出）…\n结束';
+    const log = {
+      id: 'detail-attempt',
+      messageId: 'details',
+      toolIndex: 0,
+      toolId: 'build-call',
+      output: summary,
+      command: 'npm run build',
+      timestamp: Date.now(),
+      exitCode: 1,
+      durationMs: 610,
+      cwd: scratch,
+      detail: {
+        length: detail.text.length,
+        digest: createHash('sha256').update(detail.text).digest('hex'),
+        truncated: detail.truncated
+      }
+    };
+    secondary = {
+      id: 'second',
+      title: '详细记录',
+      workspaceDir: scratch,
+      terminalLogs: [log],
+      messages: [
+        { id: 'detail-request', role: 'user', content: '运行构建' },
+        {
+          id: log.messageId,
+          role: 'assistant',
+          content: '构建未通过。',
+          runStatus: 'failed',
+          toolCalls: [{ id: log.toolId, name: 'run_shell', args: { command: log.command }, status: 'error' }]
+        }
+      ]
+    };
+    const initial = requests.length;
+    const reads = [];
+    const expectedTarget = { sessionId: secondary.id, messageId: log.messageId, logId: log.id };
+    const valid = { ok: true, ...detail };
+    let response = valid;
+    ipcMain.handle('pilot:read-terminal-detail', (_event, target) => {
+      reads.push(target);
+      return response;
+    });
+    const activity = '[data-message-id="details"] .turn-activity > summary';
+    const panel = '.terminal-result[data-command-id="detail-attempt"]';
+    const toggle = panel + ' [data-action="toggle-detail"]';
+    const output = panel + ' .command-output';
+    const pre = get(output);
+    const search = panel + ' .terminal-detail-search';
+    const input = search + ' input';
+    const quoted = '.composer-source-quote[data-quote-kind="terminal"]';
+    const openDetails = async () => {
+      await enter(toggle);
+      await until(pre + '?.dataset.detailState==="ready"');
+      assert.ok((await js(pre + '.textContent')) === detail.text);
+      assert.equal(await js('!!' + get(panel + ' img')), false);
+    };
+    const start = detail.text.lastIndexOf(match);
+    const end = start + match.length;
+    const visibleMatch = async (offset, highlight = 'terminal-find-active') => {
+      await until(`(() => {
+        const pre=${pre};
+        const range=CSS.highlights.get('${highlight}')?.values().next().value;
+        if(pre?.dataset.detail!=='true'||!range||range.toString()!==${JSON.stringify(match)}||
+          range.startContainer!==pre.firstChild||range.startOffset!==${offset})return false;
+        const rect=range.getClientRects()[0];
+        const inner=pre.getBoundingClientRect();
+        const outer=document.querySelector('.chat-scroll').getBoundingClientRect();
+        return rect?.width>0&&rect.top>=Math.max(inner.top,outer.top)-1&&
+          rect.bottom<=Math.min(inner.bottom,outer.bottom)+1;
+      })()`);
+      assert.equal(await js('String(getSelection())'), '');
+    };
+
+    wc.send('pilot:session-updated', secondary);
+    await enter(activity);
+    await until('!!' + get(toggle));
+    assert.equal(await js(pre + '.textContent'), summary);
+    assert.deepEqual(reads, [], 'Opening the activity must not read the full log');
+    await openDetails();
+    assert.deepEqual(reads, [expectedTarget]);
+    await until('document.activeElement===' + get(input));
+    assert.ok(await js('!!' + get(panel + ' .command-truncated')));
+    assert.ok(
+      await js(`innerWidth<=390&&[${get(panel)},${get(search)}].every(node=>{
+      const rect=node.getBoundingClientRect();
+      return rect.left>=0&&rect.right<=innerWidth+1&&node.scrollWidth<=node.clientWidth+1;
+    })`)
+    );
+    await wc.debugger.sendCommand('Input.insertText', { text: match });
+    await visibleMatch(detail.text.indexOf(match));
+    await enter(input);
+    await visibleMatch(start);
+    assert.match(await js(get(search + ' output') + '.textContent'), /2\s*\/\s*2/);
+    await enter(search + ' [data-action="previous-match"]');
+    await visibleMatch(detail.text.indexOf(match));
+    await enter(search + ' [data-action="next-match"]');
+    await visibleMatch(start);
+    const before = copied.length;
+    await enter(panel + ' [data-action="copy-output"]');
+    await until(() => copied.length > before);
+    assert.ok(
+      copied.length === before + 1 && copied[before] === detail.text,
+      'Copy the log without search decorations'
+    );
+    await js(get(input) + '.focus()');
+    for (const type of ['keyDown', 'keyUp']) {
+      await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+        type,
+        key: 'Escape',
+        code: 'Escape',
+        windowsVirtualKeyCode: 27
+      });
+    }
+    await until('document.activeElement===' + get(toggle) + '&&!CSS.highlights.has("terminal-find-active")');
+    assert.equal(await js(pre + '.textContent'), summary);
+
+    // A reversed native selection of the second occurrence must survive a
+    // reload as offsets into the original output, never the short receipt.
+    await openDetails();
+    await js(`(() => {
+      document.activeElement.blur();
+      const node=${pre}.firstChild;
+      getSelection().setBaseAndExtent(node,${end},node,${start});
+    })()`);
+    await until('!!' + get(action));
+    await clickSelected(panel + ' [data-action="quote-output"]');
+    await until(() => archive.drafts.second?.sourceQuotes?.[0]?.detail === true);
+    const [quote] = archive.drafts.second.sourceQuotes;
+    assert.deepEqual(quote, {
+      ...expectedTarget,
+      kind: 'terminal',
+      detail: true,
+      id: quote.id,
+      start,
+      end,
+      digest: quote.digest
+    });
+    assert.match(quote.digest, /^[a-f0-9]{64}$/);
+    const prompt = '请解释选中的诊断。';
+    await js(field + '.focus()');
+    await wc.debugger.sendCommand('Input.insertText', { text: prompt });
+    await until(() => archive.activeId === 'second' && archive.drafts.second?.prompt === prompt);
+    assert.doesNotMatch(JSON.stringify(archive), /处理模块|E\.7|npm run build/);
+    await show(activity);
+    await until('!!' + get(quoted));
+    await preview(quoted, match);
+    await copyExcerpt(quoted, match);
+    await enter(quoted + ' .quote-locate');
+    await visibleMatch(start, 'chat-find-active');
+    await enter('.chat-find-return');
+    await until('document.activeElement===' + get(quoted + ' .quote-locate'));
+    assert.equal(await js(field + '.value'), prompt);
+    assert.equal(requests.length, initial, 'Search and copy never send a prompt');
+    await enter('.composer-textarea');
+    await until(() => requests.length === initial + 1);
+    assert.deepEqual(requests.at(-1).sourceQuotes, [quote]);
+    const context = sourceQuoteContext(secondary, [quote], undefined, { read: () => detail });
+    assert.deepEqual(JSON.parse(context.slice(context.indexOf('\n') + 1)), [
+      { kind: 'terminal', text: match, exitCode: 1, outcome: '失败' }
+    ]);
+    assert.doesNotMatch(context, /处理模块|npm run build/);
+    await until('!' + get(quoted) + '&&' + field + '.value===""');
+    console.log(
+      'PASS Long command output is lazy, searchable and copyable. A duplicate quote reopens at the precise offset after reload'
+    );
+
+    // The same length is insufficient. Alter unselected text while keeping
+    // the command ID, summary, offsets, and both matches intact.
+    response = { ...valid, text: detail.text.replace('处理模块', '替换内容') };
+    assert.throws(
+      () => sourceQuoteContext(secondary, [quote], undefined, { read: () => response }),
+      /已变化/
+    );
+    if (await js(get(activity) + '.parentElement.open')) {
+      await enter(activity);
+      await until('!' + pre);
+    }
+    await enter(activity);
+    await enter(toggle);
+    await until('!!' + get(panel + ' [role="alert"]'));
+    assert.ok(
+      await js(
+        '!' +
+          get(panel + ' [data-action="copy-output"]') +
+          '&&!' +
+          get(panel + ' [data-action="quote-output"]')
+      )
+    );
+    await enter(toggle);
+    await until(pre + '?.textContent===' + JSON.stringify(summary));
+    assert.ok(
+      reads.every(
+        (target) =>
+          target.sessionId === 'second' && target.logId === log.id && target.messageId === log.messageId
+      )
+    );
+    assert.equal(requests.length, initial + 1);
+    console.log(
+      'PASS An equal-length replacement cannot surface through the summary or authorize a follow-up'
     );
   }
   async function checkLinkedFollowUp() {
@@ -735,8 +956,10 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     );
     await checkTerminalQuotes();
     await checkLinkedFollowUp();
+    await checkDetailedOutput();
   } finally {
     receipt.resolve();
+    ipcMain.removeHandler('pilot:read-terminal-detail');
     wc.debugger.detach();
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel);
   }

@@ -4,13 +4,8 @@ import * as path from 'node:path';
 import { marked } from 'marked';
 import { parseFragment } from 'parse5';
 import { changedMessage, messageExcerpt } from '../../shared/messageQuote';
-import {
-  changedTerminal,
-  terminalQuoteProof,
-  terminalRecord,
-  terminalText
-} from '../../shared/terminalQuote';
-import { sanitizeCommandText } from './commandOutput';
+import type { TerminalDetailReader } from '../store/terminalDetails';
+import { verifiedTerminalQuote } from './terminalReferences';
 import { transcriptText } from '../../shared/transcriptText';
 import type { FileVersionGuard } from '../../shared/fileReview';
 import {
@@ -272,7 +267,8 @@ export function accessSource(
 export function sourceQuoteContext(
   session: AgentSession | undefined,
   raw: TurnQuote[] | undefined,
-  comments?: ReviewComments
+  comments?: ReviewComments,
+  details?: TerminalDetailReader
 ) {
   const quotes = parseSourceQuotes(raw, session?.id);
   if (!quotes) return '';
@@ -284,14 +280,7 @@ export function sourceQuoteContext(
         return comments.excerpt(session, quote, selections);
       }
       if (quote.kind === 'terminal') {
-        const { payload, text, exitCode, outcome } = terminalQuoteProof(session, quote);
-        if (createHash('sha256').update(payload).digest('hex') !== quote.digest)
-          throw new Error(changedTerminal);
-        // Never send a cut-out of legacy, unfiltered output. Its selected portion
-        // could omit the surrounding key name that triggers redaction.
-        const log = terminalRecord(session, quote);
-        if (!log || sanitizeCommandText(terminalText(log.output)) !== terminalText(log.output))
-          throw new Error('此输出可能包含未遮盖的私密信息，无法直接引用。请先脱敏。');
+        const { text, exitCode, outcome } = verifiedTerminalQuote(session, quote, details);
         return { kind: 'terminal', text, exitCode, outcome };
       }
       const text = messageExcerpt(session, quote, (html) => transcriptText(parseFragment(html)));

@@ -7,6 +7,7 @@ module.exports = function registerQuotedRechecks({
   test,
   scratch,
   orchestrate,
+  TerminalDetails,
   terminalQuoteProof,
   checkFollowUp,
   chatMode
@@ -53,6 +54,9 @@ module.exports = function registerQuotedRechecks({
     const file = (name) => path.join(workspace, name);
     const text = (name) => fs.readFileSync(file(name), 'utf8');
     const marker = 'expected answer 42';
+    const retained = diagnostic?.long
+      ? new TerminalDetails(path.join(scratch, randomUUID()), { isEncryptionAvailable: () => false })
+      : undefined;
     fs.writeFileSync(file('answer.cjs'), source(1) + '\n');
     fs.writeFileSync(
       file('package.json'),
@@ -70,11 +74,22 @@ module.exports = function registerQuotedRechecks({
           ? [
               "console.log('" + diagnostic.prefix + "');",
               "console.log('x'.repeat(4000));",
-              "console.log('password=" + diagnostic.secret + "');"
+              "console.log('password=" + diagnostic.secret + "');",
+              ...(diagnostic.long
+                ? [
+                    "console.log('x'.repeat(8200));",
+                    "console.log('" + diagnostic.long + "');",
+                    "console.log('" + diagnostic.other + "');",
+                    "console.log('x'.repeat(8200));",
+                    // The assertion terminates Node. Flush the fixture pipe before throwing.
+                    "process.stdout.write('flushed\\n', () => {"
+                  ]
+                : [])
             ]
           : []),
         "require('node:fs').appendFileSync('runs.txt', String(answer) + '\\n');",
-        "require('node:assert/strict').equal(answer, 42, '" + marker + "');"
+        "require('node:assert/strict').equal(answer, 42, '" + marker + "');",
+        ...(diagnostic?.long ? ['});'] : [])
       ].join('\n')
     );
 
@@ -93,6 +108,7 @@ module.exports = function registerQuotedRechecks({
           if (pendingApproval) run.orchestrator.resolveApproval(pendingApproval.id, approve(pendingApproval));
         }
       });
+      if (retained) run.orchestrator.store.terminalDetails = retained;
       return run;
     }
 
@@ -167,8 +183,62 @@ module.exports = function registerQuotedRechecks({
       assert.ok(check, reply.content);
       assert.notEqual(check.status, 'passed');
     }
-    return { file, text, repair, passed, unfinished, resume, job, history, marker };
+    return { file, text, repair, passed, unfinished, resume, job, history, marker, retained };
   }
+
+  test('18. only the selected middle of retained output reaches repair and the exact failing test runs once more', async ({
+    browser
+  }) => {
+    const diagnostic = {
+      prefix: randomUUID(),
+      long: 'missing value: ' + randomUUID(),
+      secret: randomUUID(),
+      other: randomUUID()
+    };
+    const run = await fixture(browser, verify, diagnostic);
+    const { retained, history } = run;
+    const [log] = history.terminalLogs;
+    assert.ok(log.detail, log.output.slice(-200));
+    assert.ok(!JSON.stringify(history).includes(diagnostic.long));
+    const target = { sessionId: history.id, messageId: log.messageId, logId: log.id };
+    const { text } = retained.read(history, target);
+    assert.ok(text.includes(diagnostic.other));
+    assert.ok(!text.includes(diagnostic.secret));
+    const start = text.indexOf(diagnostic.long);
+    assert.ok(start > 6000);
+    const range = { ...target, start, end: start + diagnostic.long.length, detail: true };
+    const proof = terminalQuoteProof(history, range, text);
+    const quote = {
+      kind: 'terminal',
+      ...range,
+      id: randomUUID(),
+      digest: createHash('sha256').update(proof.payload).digest('hex')
+    };
+    const request = { sessionId: history.id, prompt, mode: 'auto', sourceQuotes: [quote] };
+    const calls = [];
+    const observe = (messages) => {
+      calls.push(JSON.stringify(messages));
+      return read;
+    };
+    const replacement = copy(history);
+    replacement.terminalLogs[0].detail.digest = '0'.repeat(64);
+    const rejected = await run
+      .job([observe, edit(1, 42)], replacement)
+      .orchestrator.sendMessage(copy(request));
+    assert.equal(last(rejected).runStatus, 'failed');
+    assert.deepEqual(rejected.checkpoint, copy(history.checkpoint));
+    assert.equal(calls.length, 0);
+    assert.equal(run.text('runs.txt'), '1\n');
+    const result = await run
+      .job([observe, edit(1, 42)], copy(history))
+      .orchestrator.sendMessage(copy(request));
+    run.passed(result, '1\n42\n');
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].includes(diagnostic.long));
+    for (const field of ['other', 'prefix', 'secret'])
+      assert.ok(!calls[0].includes(diagnostic[field]), field);
+    assert.ok(!JSON.stringify(result.messages.at(-2)).includes(diagnostic.long));
+  });
 
   test('18. check follow-ups bind status, explanation and repair to the same real failure without logging a second copy', async ({
     browser

@@ -4,6 +4,7 @@ import { CommandTextFilter } from '../agent/commandOutput';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { MAX_TERMINAL_DETAIL, type TerminalDetailOutput } from '../../shared/terminalDetail';
 import type { SandboxMode, TestSummary } from '../../shared/types';
 import { combineTests } from '../../shared/testEvidence';
 import { TestSummaryReader } from '../agent/testSummary';
@@ -13,6 +14,7 @@ import { buildSanitizedShellEnv } from '../security/shellEnvPolicy';
 
 const execAsync = promisify(exec);
 const MAX_OUTPUT_CHARS = 6000;
+const OMISSION = '\n…（已省略中间输出）…\n';
 const DIAGNOSTIC =
   /\b(?:error TS\d+|error(?:\[E\d+\])?:|\w+Error:|FAIL(?:ED)?\b|panic:|Traceback|not ok\b|ERR_|fatal:|permission denied|operation not permitted)|错误|失败/i;
 
@@ -24,6 +26,8 @@ export interface ShellSandboxOptions {
   timeoutMs?: number;
   /** Filter the two streams before cutting excerpts. The live callback has its own stream filter. */
   sanitizeOutput?: boolean;
+  /** Local foreground terminal only. Requires the per-stream output filter. */
+  collectTerminalDetail?: boolean;
   /** Evaluate runner summaries before reducing output to the terminal excerpt. */
   collectTests?: boolean;
   signal?: AbortSignal;
@@ -33,6 +37,7 @@ export interface ShellSandboxOptions {
 export interface ShellRunResult {
   tests?: TestSummary;
   output: string;
+  detailOutput?: TerminalDetailOutput;
   exitCode: number;
   newCwd: string;
   durationMs: number;
@@ -45,6 +50,59 @@ export interface ShellRunResult {
   timedOut?: boolean;
   /** Only for aborted runs. The process group/tree stopped, or the command never started. */
   stopConfirmed?: boolean;
+}
+
+// Reserve half for each pipe. If one is short, let the other use the rest.
+function stdoutBudget(stdout: number, stderr: number, budget: number) {
+  return Math.min(stdout, budget - Math.min(stderr, Math.ceil(budget / 2)));
+}
+
+// Grow on demand. Evict in large batches so tiny writes don't repeatedly
+// copy the entire window. Only filtered, line-normalized text enters here.
+class DetailStream {
+  private head = '';
+  private tail = '';
+  length = 0;
+
+  append(chunk: string) {
+    this.length += chunk.length;
+    const half = MAX_TERMINAL_DETAIL / 2;
+    const take = half - this.head.length;
+    this.head += chunk.slice(0, take);
+    this.tail += chunk.slice(take);
+    if (this.tail.length > MAX_TERMINAL_DETAIL) {
+      this.tail = Buffer.from(this.tail.slice(-half), 'utf16le').toString('utf16le');
+    }
+  }
+
+  endsLine() {
+    return (this.tail || this.head).endsWith('\n');
+  }
+
+  render(limit: number) {
+    const text = this.head + this.tail;
+    if (this.length <= limit) return text;
+    const available = limit - OMISSION.length;
+    const start = Math.floor(available / 2);
+    const prefix = text.slice(0, start).replace(/[\uD800-\uDBFF]$/, '');
+    const suffix = text.slice(start - available).replace(/^[\uDC00-\uDFFF]/, '');
+    return prefix + OMISSION + suffix;
+  }
+}
+
+function renderDetail(
+  stdout: DetailStream,
+  stderr: DetailStream,
+  status: string
+): TerminalDetailOutput | undefined {
+  // Mirror the excerpt budget so short commands never create a duplicate.
+  if (stdout.length + stderr.length <= MAX_OUTPUT_CHARS - status.length - 2) return;
+  const separator = stdout.length && stderr.length && !stdout.endsLine() ? '\n' : '';
+  const budget = MAX_TERMINAL_DETAIL - separator.length;
+  const limit = stdoutBudget(stdout.length, stderr.length, budget);
+  const text = stdout.render(limit) + separator + stderr.render(budget - limit);
+  if (!text.replaceAll(OMISSION, '').trim()) return;
+  return { text, truncated: stdout.length + stderr.length > budget };
 }
 
 // Keep independent excerpts so a noisy stdout cannot consume stderr's budget.
@@ -83,8 +141,7 @@ class OutputExcerpt {
 
   render(limit: number) {
     if (this.length <= limit) return this.head.trim();
-    const marker = '\n…（已省略中间输出）…\n';
-    const available = limit - marker.length;
+    const available = limit - OMISSION.length;
     const prefix = Math.floor(available / 3);
     // Slice only between Unicode characters, even at a truncation boundary.
     const head = this.head.slice(0, prefix).replace(/[\uD800-\uDBFF]$/, '');
@@ -92,14 +149,13 @@ class OutputExcerpt {
     const clues = this.diagnostics.filter((line) => !head.includes(line) && !end.includes(line));
     const middle = clues.length ? clues.join('\n') + '\n…\n' : '';
     const tail = this.tail.slice(prefix + middle.length - available).replace(/^[\uDC00-\uDFFF]/, '');
-    return (head + marker + middle + tail).trim();
+    return (head + OMISSION + middle + tail).trim();
   }
 }
 
 function renderOutput(stdout: OutputExcerpt, stderr: OutputExcerpt, status: string): string {
   const budget = MAX_OUTPUT_CHARS - status.length - 2;
-  const reserveError = Math.min(stderr.length, Math.ceil(budget / 2));
-  const outputLimit = Math.min(stdout.length, budget - reserveError);
+  const outputLimit = stdoutBudget(stdout.length, stderr.length, budget);
   return [stdout.render(outputLimit), stderr.render(budget - outputLimit), status]
     .filter(Boolean)
     .join('\n')
@@ -271,10 +327,20 @@ export class StatefulWorkspaceTools {
       const runners = opts.collectTests
         ? { stdout: new TestSummaryReader(), stderr: new TestSummaryReader() }
         : undefined;
+      const detail =
+        opts.sanitizeOutput === true && opts.collectTerminalDetail === true
+          ? { stdout: new DetailStream(), stderr: new DetailStream() }
+          : undefined;
       const filters = opts.sanitizeOutput
         ? {
-            stdout: new CommandTextFilter((text) => stdout.append(text)),
-            stderr: new CommandTextFilter((text) => stderr.append(text))
+            stdout: new CommandTextFilter((text) => {
+              stdout.append(text);
+              detail?.stdout.append(text);
+            }),
+            stderr: new CommandTextFilter((text) => {
+              stderr.append(text);
+              detail?.stderr.append(text);
+            })
           }
         : undefined;
       let firstOutputMs: number | undefined;
@@ -308,11 +374,13 @@ export class StatefulWorkspaceTools {
           status = (timedOut ? status : '') + '[未能确认命令已停止，请先核对进程和操作结果。]';
         }
         const output = renderOutput(stdout, stderr, status);
+        const detailOutput = detail && renderDetail(detail.stdout, detail.stderr, status);
         const tests = runners && combineTests(runners.stdout.finish(), runners.stderr.finish());
         resolve({
           ...result(timedOut ? 124 : stopped ? 130 : code, output),
           newCwd: stopped ? currentCwd : reader.cwd,
           ...(firstOutputMs !== undefined && { firstOutputMs }),
+          ...(detailOutput && { detailOutput }),
           ...(tests && { tests }),
           sandboxed: invocation.sandboxed,
           sandboxViolation:

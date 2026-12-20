@@ -56,14 +56,23 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
           launched = true;
         }
         live = ctx.beginCommand?.(command, escalated, watch?.kind);
-        const result = await ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
-          mode: escalated ? 'danger-full-access' : sandboxMode,
-          allowNetwork: escalated || allowNetwork,
-          signal: watch ? AbortSignal.any([ctx.signal, watch.signal]) : ctx.signal,
-          sanitizeOutput: true,
-          collectTests,
-          onOutputChunk: live?.write
-        });
+        // Only the local terminal sink receives the longer record. Keep it out
+        // of tool responses, escalation requests and verification evidence.
+        const collectTerminalDetail = ctx.collectTerminalDetail === true;
+        const { detailOutput, ...result } = await ctx.workspaceTools.runCommand(
+          command,
+          ctx.currentCwd,
+          ctx.workspaceDir,
+          {
+            mode: escalated ? 'danger-full-access' : sandboxMode,
+            allowNetwork: escalated || allowNetwork,
+            signal: watch ? AbortSignal.any([ctx.signal, watch.signal]) : ctx.signal,
+            sanitizeOutput: true,
+            collectTerminalDetail,
+            collectTests,
+            onOutputChunk: live?.write
+          }
+        );
         const tests = collectTests ? (result.tests ?? summarizeTests(result.output)) : undefined;
         // A cancellation request alone is not proof of exit. A timeout or
         // stopping the entire turn never authorizes the replacement check.
@@ -83,26 +92,29 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
         );
         if (!detail && result.exitCode === 0) detail = ctx.coverageIssue?.(command, tests);
         // The original and any separately approved retry have distinct exit evidence.
-        ctx.onTerminalLog({
-          id: live?.id ?? randomUUID(),
-          timestamp: Date.now(),
-          cwd: result.newCwd,
-          command: sanitizeCommandText(command),
-          output: sanitizeCommandText(result.output),
-          tests,
-          exitCode: result.exitCode,
-          durationMs: result.durationMs,
-          firstOutputMs: result.firstOutputMs,
-          sandboxed: result.sandboxed,
-          sandboxMode: result.sandboxMode,
-          sandboxViolation: result.sandboxViolation,
-          timedOut: result.timedOut,
-          aborted: result.aborted,
-          stopConfirmed: result.stopConfirmed,
-          ...(withdrawnBy && { withdrawn: true }),
-          ...(detail && { verificationIssue: detail }),
-          escalated
-        });
+        ctx.onTerminalLog(
+          {
+            id: live?.id ?? randomUUID(),
+            timestamp: Date.now(),
+            cwd: result.newCwd,
+            command: sanitizeCommandText(command),
+            output: sanitizeCommandText(result.output),
+            tests,
+            exitCode: result.exitCode,
+            durationMs: result.durationMs,
+            firstOutputMs: result.firstOutputMs,
+            sandboxed: result.sandboxed,
+            sandboxMode: result.sandboxMode,
+            sandboxViolation: result.sandboxViolation,
+            timedOut: result.timedOut,
+            aborted: result.aborted,
+            stopConfirmed: result.stopConfirmed,
+            ...(withdrawnBy && { withdrawn: true }),
+            ...(detail && { verificationIssue: detail }),
+            escalated
+          },
+          collectTerminalDetail ? detailOutput : undefined
+        );
         return { ...result, tests };
       } finally {
         watch?.close();

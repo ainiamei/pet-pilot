@@ -1,5 +1,5 @@
 import { createContext, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { terminalQuoteProof } from '../../../shared/terminalQuote';
+import { terminalQuoteVersion } from '../../../shared/terminalQuote';
 import type { TerminalQuote } from '../../../shared/sourceQuote';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { digest } from './messageSelection';
@@ -57,7 +57,7 @@ export function useTerminalComposer(model: WorkbenchState) {
     let disposed = false;
     async function confirm(pick: TerminalPick) {
       if (!session) return;
-      const resolved = resolvePick(pick, session);
+      const resolved = await resolvePick(pick, session);
       if (!resolved) return;
       const { payload, range } = resolved;
       const quote: TerminalQuote = {
@@ -68,7 +68,7 @@ export function useTerminalComposer(model: WorkbenchState) {
       };
       const active = latest.current;
       if (disposed || active?.currentSessionId !== range.sessionId) return;
-      if (terminalQuoteProof(active.currentSession ?? undefined, range).payload !== payload)
+      if (terminalQuoteVersion(active.currentSession ?? undefined, range) !== payload)
         throw new Error('原命令记录已变化，请重新选择。');
       attachSourceQuote(active, quote);
       cancel();

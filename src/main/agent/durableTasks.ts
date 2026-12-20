@@ -12,6 +12,7 @@ import {
   type RemoteProvider,
   type ResearchOptions
 } from '../../shared/types';
+import type { TerminalDetailReader } from '../store/terminalDetails';
 import { checkRequestProblem } from './checkFollowUpGuard';
 import { checkpointTarget } from '../../shared/checkpointTarget';
 import type { QueueResult } from '../../shared/turnQueue';
@@ -258,6 +259,7 @@ export class DurableTasks {
     private deps: QueueSteering & {
       available: (job: StoredTask) => boolean;
       session: (id: string) => AgentSession | undefined;
+      terminalDetails?: TerminalDetailReader;
       execute: (job: StoredTask) => Promise<AgentSession>;
       changed: (jobs: BackgroundTask[]) => void;
       stop: (job: StoredTask) => boolean | void;
@@ -407,7 +409,7 @@ export class DurableTasks {
       if ((input.action === 'edit' || input.action === 'release') && !('refreshed' in next)) {
         const candidate = next.find((job) => job.id === input.id);
         if (candidate && !candidate.resume) {
-          const issue = checkRequestProblem(session, candidate);
+          const issue = checkRequestProblem(session, candidate, this.deps.terminalDetails);
           if (issue) return { ok: false, error: issue };
         }
       }
@@ -465,7 +467,11 @@ export class DurableTasks {
       const existing = this.matchPrompt(input.promptIdentity);
       if (existing) return existing;
       if (input.sourceQuotes?.length) {
-        const issue = checkRequestProblem(this.deps.session(input.sessionId), input);
+        const issue = checkRequestProblem(
+          this.deps.session(input.sessionId),
+          input,
+          this.deps.terminalDetails
+        );
         if (issue) throw new Error(issue);
       }
       input = {
@@ -844,7 +850,8 @@ export class DurableTasks {
   private launch(job: StoredTask, lane: TaskLane) {
     const session = this.deps.session(job.sessionId);
     const problem =
-      this.sessionProblem(job, session) ?? (job.resume ? undefined : checkRequestProblem(session, job));
+      this.sessionProblem(job, session) ??
+      (job.resume ? undefined : checkRequestProblem(session, job, this.deps.terminalDetails));
     if (problem) {
       this.change(job, 'failed', problem);
       return;

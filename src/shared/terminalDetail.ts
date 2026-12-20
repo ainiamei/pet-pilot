@@ -1,0 +1,78 @@
+import { isSessionId } from './sessionHistory';
+import type { TerminalTarget } from './terminalQuote';
+
+// DOM selections, search offsets and the capture budget all use UTF-16.
+export const MAX_TERMINAL_DETAIL = 256 * 1024;
+
+export interface TerminalDetailOutput {
+  text: string;
+  truncated: boolean;
+}
+
+export interface TerminalDetail {
+  digest: string;
+  length: number;
+  truncated: boolean;
+  temporary?: true;
+}
+
+export type TerminalDetailResult = ({ ok: true } & TerminalDetailOutput) | { ok: false; message: string };
+
+export const detailUnavailable = '详细输出已过期或无法核对，仍可查看命令摘要。';
+
+export function isTerminalDetailTarget(value: unknown): value is TerminalTarget {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    Object.keys(value).length === 3 &&
+    'sessionId' in value &&
+    isSessionId(value.sessionId) &&
+    'messageId' in value &&
+    isSessionId(value.messageId) &&
+    'logId' in value &&
+    isSessionId(value.logId)
+  );
+}
+
+export function isTerminalDetail(value: unknown): value is TerminalDetail {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    'digest' in value &&
+    typeof value.digest === 'string' &&
+    /^[0-9a-f]{64}$/.test(value.digest) &&
+    'truncated' in value &&
+    typeof value.truncated === 'boolean' &&
+    'length' in value &&
+    typeof value.length === 'number' &&
+    Number.isSafeInteger(value.length) &&
+    value.length > 0 &&
+    value.length <= MAX_TERMINAL_DETAIL &&
+    (!('temporary' in value) || value.temporary === true)
+  );
+}
+
+export function validDetailText(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= MAX_TERMINAL_DETAIL &&
+    !/[\0\r\uD800-\uDFFF]/u.test(value)
+  );
+}
+
+export function parseTerminalDetailResult(value: unknown): TerminalDetailResult {
+  if (
+    value &&
+    typeof value === 'object' &&
+    'ok' in value &&
+    value.ok === true &&
+    'text' in value &&
+    validDetailText(value.text) &&
+    'truncated' in value &&
+    typeof value.truncated === 'boolean'
+  ) {
+    return { ok: true, text: value.text, truncated: value.truncated };
+  }
+  return { ok: false, message: detailUnavailable };
+}

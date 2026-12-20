@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { randomBytes, randomUUID } = require('node:crypto');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -25,6 +25,7 @@ fs.writeFileSync(
   stub,
   [
     'exports.ipcMain = {};',
+    'Object.defineProperty(exports,"safeStorage",{get:()=>exports.app.storage});',
     'exports.app = {isPackaged: true, getPath: () => exports.app.profile};',
     'exports.homedir = () => exports.app.profile;'
   ].join('\n')
@@ -36,7 +37,11 @@ buildSync({
       "import {pathToFileURL} from 'node:url'; import path from 'node:path';",
       "import {ipcMain,app} from 'electron'; import {registerSessionIpc} from './src/main/ipc/sessionIpc';",
       "import {AppStore} from './src/main/store/appStore';",
-      'export function openStore(profile) { app.profile = profile; return new AppStore(); }',
+      'export function openStore(profile, storage) { app.profile = profile; app.storage = storage; return new AppStore(); }',
+      "export { terminalQuoteProof } from './src/shared/terminalQuote';",
+      "export { checkRequestProblem } from './src/main/agent/checkFollowUpGuard';",
+      "export { sourceQuoteContext } from './src/main/agent/sourceReferences';",
+      "export { parseSourceQuotes } from './src/shared/sourceQuote';",
       "export {applyProposedPatch} from './src/main/agent/applyProposedPatch';",
       "export {ReviewComments} from './src/main/agent/reviewComments';",
       "export {reviewLines} from './src/main/store/reviewLines';",
@@ -524,12 +529,12 @@ test('failed atomic replace preserves the old encrypted archive and permits retr
 
 // Start a new instance of both stores each time, with the same encrypted profile.
 // Session creation and forks can precede the renderer's first load request.
-function sessionHistory() {
+function sessionHistory(withEncryptedLogs = false) {
   const { dir, storage } = profile();
   const file = path.join(dir, 'petpilot-data', 'workbench-drafts.json');
   const jobs = new Set();
   const restart = () => {
-    const store = openStore(dir);
+    const store = openStore(dir, withEncryptedLogs ? storage : undefined);
     assert.equal(store.getSettings().workspaceDir, dir);
     const drafts = new WorkbenchDrafts(file, storage, (id) => Boolean(store.getSession(id)));
     store.preserveTaskSessions((id) => jobs.has(id) || drafts.preservesSession(id));
@@ -1652,4 +1657,173 @@ test('source preview resolves a saved turn only in the trusted workbench frame w
   fs.writeFileSync(file, 'export const n = 2;');
   assert.equal(preview(frame, request).ok, false);
   assert.equal(reveal(frame, request).ok, false);
+});
+
+function detailedFixture(store, id = randomUUID()) {
+  const session = store.createSession('保留输出');
+  const messageId = randomUUID();
+  session.messages.push({
+    role: 'assistant',
+    id: messageId,
+    createdAt: 1,
+    content: 'done',
+    toolCalls: [{ id: 'step', name: 'run_shell', status: 'done' }]
+  });
+  const log = {
+    id,
+    messageId,
+    toolId: 'step',
+    toolIndex: 0,
+    command: 'node report.cjs',
+    timestamp: 120,
+    cwd: session.workspaceDir,
+    exitCode: 13,
+    output: 'BEGIN\n…\nEND',
+    durationMs: 13
+  };
+  session.terminalLogs = [log];
+  const target = { sessionId: session.id, messageId, logId: id };
+  const middle = '第 2 条 🎯 记录';
+  const detail =
+    'BEGIN\n' + '🧭'.repeat(5400) + '\nDO_NOT_FORWARD\n' + middle + '\npassword=never_written_here\nEND\n';
+  store.terminalDetails.retain(session, log, { text: detail, truncated: false });
+  assert.ok(log.detail);
+  store.upsertSession(session, true);
+  const read = () => store.terminalDetails.read(session, target);
+  return { session, log, target, read, middle };
+}
+
+test('only the original workbench may load retained output, including across reload and archival', () => {
+  const { restart, file } = sessionHistory(true);
+  const { store } = restart();
+  const { session, log, target, middle, read } = detailedFixture(store);
+  assert.equal(log.detail.temporary, undefined);
+  assert.ok(read().text.includes(middle));
+  assert.match(read().text, /password=\[REDACTED\]/);
+  assert.doesNotMatch(read().text, /never_written_here/);
+  assert.doesNotMatch(JSON.stringify(session), /DO_NOT_FORWARD|never_written_here/);
+  const dir = path.dirname(file);
+  const area = path.join(dir, 'terminal-details');
+  const [name] = fs.readdirSync(area);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, 'sessions.json'), 'utf8'), /DO_NOT_FORWARD/);
+  assert.doesNotMatch(fs.readFileSync(path.join(area, name), 'utf8'), /DO_NOT_FORWARD|never_written_here/);
+  const cold = restart();
+  const { handlers, sender } = register(cold.drafts, cold.store);
+  const frame = { sender, senderFrame: sender.mainFrame };
+  const preview = handlers.get('pilot:read-terminal-detail');
+  assert.deepEqual(preview(frame, target), { ok: true, ...read() });
+  assert.equal(preview({ ...frame, senderFrame: { ...sender.mainFrame } }, target).ok, false);
+  for (const patch of [
+    { sessionId: randomUUID() },
+    { logId: randomUUID() },
+    { messageId: randomUUID() },
+    { file: name },
+    { text: middle },
+    { logId: '../sessions.json' }
+  ]) {
+    assert.equal(preview(frame, { ...target, ...patch }).ok, false);
+  }
+  cold.store.manageSession({ action: 'archive', id: session.id });
+  assert.equal(preview(frame, target).ok, false);
+  cold.store.manageSession({ action: 'restore', id: session.id });
+  assert.deepEqual(preview(frame, target), { ok: true, ...read() });
+  cold.store.manageSession({ action: 'archive', id: session.id });
+  cold.store.manageSession({ action: 'deleteArchived', id: session.id });
+  assert.deepEqual(fs.readdirSync(area), []);
+});
+
+test('detail references bind to the exact session and receipt, never substituted by shorter output or other ciphertext', () => {
+  const { sourceQuoteContext, terminalQuoteProof, checkRequestProblem, parseSourceQuotes } = require(bundle);
+  const { restart, file } = sessionHistory(true);
+  const { store } = restart();
+  const { session, log, target, read, middle } = detailedFixture(store);
+  const value = read().text;
+  const start = value.indexOf(middle);
+  const range = { ...target, start, end: start + middle.length, detail: true };
+  const proof = terminalQuoteProof(session, range, value);
+  const quote = {
+    ...range,
+    id: randomUUID(),
+    kind: 'terminal',
+    digest: createHash('sha256').update(proof.payload).digest('hex')
+  };
+  const request = { mode: 'chat', prompt: '解释这条输出', sourceQuotes: [quote] };
+  const context = () => sourceQuoteContext(session, [quote], undefined, store.terminalDetails);
+  assert.equal(checkRequestProblem(session, request, store.terminalDetails), undefined);
+  assert.ok(context().includes(middle));
+  assert.doesNotMatch(context(), /DO_NOT_FORWARD|never_written_here|BEGIN|password/);
+  assert.throws(() => sourceQuoteContext(session, [quote]));
+  assert.throws(() => parseSourceQuotes([{ ...quote, followUp: true }], session.id));
+  assert.throws(() => parseSourceQuotes([{ ...quote, text: middle }], session.id));
+  assert.throws(() => parseSourceQuotes([{ ...quote, start: 262143, end: 262145 }], session.id));
+  assert.throws(() =>
+    sourceQuoteContext(session, [{ ...quote, start: start - 1 }], undefined, store.terminalDetails)
+  );
+  const other = detailedFixture(store, log.id);
+  const original = log.output;
+  log.output = original.replace('END', 'end');
+  assert.throws(read);
+  assert.throws(context);
+  log.output = original;
+  assert.equal(read().text, value);
+  const area = path.join(path.dirname(file), 'terminal-details');
+  const [a, b] = fs.readdirSync(area).map((name) => path.join(area, name));
+  const ciphertext = fs.readFileSync(a);
+  fs.copyFileSync(b, a);
+  fs.writeFileSync(b, ciphertext);
+  assert.throws(read);
+  assert.throws(other.read);
+  assert.throws(context);
+  assert.ok(checkRequestProblem(session, request, store.terminalDetails));
+  store.deleteSession(session.id);
+  assert.equal(fs.readdirSync(area).length, 1);
+  store.deleteSession(other.session.id);
+  assert.deepEqual(fs.readdirSync(area), []);
+});
+
+test('retention evicts older encrypted outputs without losing the summary or touching unrelated files', () => {
+  const { restart, file, storage } = sessionHistory(true);
+  const { store } = restart();
+  const first = detailedFixture(store);
+  const area = path.join(path.dirname(file), 'terminal-details');
+  const [name] = fs.readdirSync(area);
+  fs.utimesSync(path.join(area, name), 100, 100);
+  for (let i = 0; i < 127; i++) {
+    const other = '0'.repeat(64) + '-' + i.toString(16).padStart(64, '0') + '.log';
+    fs.writeFileSync(path.join(area, other), 'opaque');
+  }
+  fs.writeFileSync(path.join(area, 'unrelated.log'), 'keep');
+  const newest = detailedFixture(store);
+  assert.equal(fs.readdirSync(area).length, 129);
+  assert.equal(fs.readFileSync(path.join(area, 'unrelated.log'), 'utf8'), 'keep');
+  assert.throws(first.read);
+  assert.equal(first.log.output, 'BEGIN\n…\nEND');
+  assert.ok(newest.read().text.includes(newest.middle));
+  storage.encryptString = () => {
+    throw new Error('locked');
+  };
+  const locked = detailedFixture(store);
+  assert.equal(locked.log.detail.temporary, true);
+  assert.ok(locked.read().text.includes(locked.middle));
+  assert.equal(fs.readdirSync(area).length, 129);
+});
+
+test('unavailable OS storage keeps only a bounded temporary log and never persists plaintext', () => {
+  const { storage, restart, file } = sessionHistory(true);
+  storage.available = false;
+  const { store } = restart();
+  const { session, log, target, read, middle } = detailedFixture(store);
+  assert.equal(log.detail.temporary, true);
+  assert.ok(read().text.includes(middle));
+  const dir = path.dirname(file);
+  assert.equal(fs.existsSync(path.join(dir, 'terminal-details')), false);
+  const cold = restart();
+  assert.throws(() => cold.store.terminalDetails.read(cold.store.getSession(session.id), target));
+  for (let i = 0; i < 16; i++) detailedFixture(store);
+  assert.throws(read);
+  const latest = detailedFixture(store);
+  assert.ok(latest.read().text.includes(middle));
+  store.deleteSession(latest.session.id);
+  assert.throws(latest.read);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, 'sessions.json'), 'utf8'), /DO_NOT_FORWARD/);
 });

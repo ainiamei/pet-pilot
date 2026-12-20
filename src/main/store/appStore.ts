@@ -1,4 +1,5 @@
 import { app, safeStorage } from 'electron';
+import { TerminalDetails } from './terminalDetails';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -54,6 +55,7 @@ export class AppStore {
   private sessions: AgentSession[] = [];
   private keepSession?: (id: string) => boolean;
   private readonly archive: SessionArchive;
+  readonly terminalDetails: TerminalDetails;
   private readonly retired = new WeakSet<AgentSession>();
   private selectedId = '';
   private onArchived?: (ids: string[]) => void;
@@ -64,6 +66,7 @@ export class AppStore {
     fs.mkdirSync(this.snapshotDir, { recursive: true });
     this.settingsPath = path.join(this.dataDir, 'settings.json');
     this.sessionsPath = path.join(this.dataDir, 'sessions.json');
+    this.terminalDetails = new TerminalDetails(path.join(this.dataDir, 'terminal-details'), safeStorage);
     this.archive = new SessionArchive(path.join(this.dataDir, 'session-archive'));
     this.sessionWriter = new DebouncedJsonWriter(this.sessionsPath, 180);
     this.load();
@@ -561,6 +564,7 @@ export class AppStore {
       if (action === 'deleteArchived') {
         const archived = this.archive.read(id);
         this.archive.remove(id);
+        this.terminalDetails.removeSession(id);
         for (const item of archived.fileDiffs) discardSnapshot(this.snapshotDir, item);
         return;
       }
@@ -649,6 +653,7 @@ export class AppStore {
     if (!removed) return;
     this.archive.remove(id, true);
     this.commitHistory(this.sessions.filter((s) => s.id !== id), [], true);
+    this.terminalDetails.removeSession(id);
     if (this.selectedId === id) this.selectedId = '';
     for (const item of removed.fileDiffs) discardSnapshot(this.snapshotDir, item);
   }

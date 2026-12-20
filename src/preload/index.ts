@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { parseSavePatchResult, parseTurnReview } from '../shared/turnReview';
 import { createPromptSender } from './promptSubmission';
 import { createSteeringSender } from './steeringSubmission';
+import { detailUnavailable, isTerminalDetailTarget, parseTerminalDetailResult, type TerminalDetailResult } from '../shared/terminalDetail';
+import type { TerminalTarget } from '../shared/terminalQuote';
 import { parseRevealSource, parseSourcePreview, type SourceRequest } from '../shared/sourceReference';
 import { isBranchOf, type ForkRequest } from '../shared/conversationBranch';
 import { isArchivePage, isSessionId, isSessionChangeResult, type SessionChange } from '../shared/sessionHistory';
@@ -36,6 +38,10 @@ const pilotAPI = {
 
   // App state & settings
   getInitState: () => ipcRenderer.invoke('pilot:get-init-state'),
+  readTerminalDetail: async (target: TerminalTarget): Promise<TerminalDetailResult> => {
+    if (!isTerminalDetailTarget(target)) return { ok: false, message: detailUnavailable };
+    return parseTerminalDetailResult(await ipcRenderer.invoke('pilot:read-terminal-detail', target));
+  },
   getLiveCommand: async (sessionId: string, messageId: string): Promise<LiveCommand | null> => {
     const result: unknown = await ipcRenderer.invoke('pilot:get-live-command', sessionId, messageId);
     return isLiveCommand(result) && result.sessionId === sessionId && result.messageId === messageId

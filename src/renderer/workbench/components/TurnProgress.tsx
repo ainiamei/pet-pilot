@@ -1,5 +1,7 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { isLiveCommand, type LiveCommand } from '../../../shared/commandProgress';
+import { isTerminalDetail } from '../../../shared/terminalDetail';
+import { TerminalDetail } from './TerminalDetail';
 import { LocatedTerminal, TerminalComposer } from './TerminalComposer';
 import { commandResult, terminalText } from '../../../shared/terminalQuote';
 import { testCounts } from '../../../shared/testEvidence';
@@ -366,6 +368,7 @@ export function commandOutcome(log: TerminalLogRecord) {
 
 export function CommandPanel({
   record,
+  sessionId,
   notify,
   follow,
   stopping,
@@ -373,6 +376,7 @@ export function CommandPanel({
   quotable
 }: {
   record: LiveCommand | TerminalLogRecord;
+  sessionId?: string;
   notify: Notify;
   follow?: () => void;
   stopping?: boolean;
@@ -383,8 +387,24 @@ export function CommandPanel({
   const live = 'commandId' in record;
   const target = useContext(LocatedTerminal);
   const locating = !live && target?.logId === record.id && target.messageId === record.messageId;
+  const detailButton = useRef<HTMLButtonElement>(null);
+  const [requestedDetail, setRequestedDetail] = useState<string>();
+  const detail =
+    !live && sessionId && quotable && record.messageId && isTerminalDetail(record.detail)
+      ? {
+          version: JSON.stringify([sessionId, record]),
+          target: { sessionId, messageId: record.messageId, logId: record.id },
+          metadata: record.detail
+        }
+      : undefined;
+  const showingDetail =
+    detail && (locating ? target?.detail : requestedDetail === detail.version) ? detail : undefined;
+  const closeDetail = () => {
+    setRequestedDetail(undefined);
+    detailButton.current?.focus({ preventScroll: true });
+  };
   const [manualExpand, setExpanded] = useState(false);
-  const expanded = locating || manualExpand;
+  const expanded = locating || manualExpand || Boolean(showingDetail);
   const output = useRef<HTMLPreElement>(null);
   const opened = useRef(false);
   const id = useId();
@@ -439,20 +459,38 @@ export function CommandPanel({
         </span>
         {record.escalated && <span>已提权</span>}
         {live ? <Duration startedAt={record.startedAt} /> : <CommandTiming record={record} />}
-        <button
-          type="button"
-          data-action="toggle-output"
-          disabled={locating}
-          aria-controls={id}
-          aria-expanded={expanded}
-          onClick={() => {
-            if (expanded && live) showLatest();
-            setExpanded(!expanded);
-          }}
-        >
-          {expanded ? '收起输出' : '展开输出'}
-          <WorkbenchIcon name="down" />
-        </button>
+        {detail && (
+          <button
+            type="button"
+            data-action="toggle-detail"
+            ref={detailButton}
+            aria-controls={id}
+            aria-expanded={Boolean(showingDetail)}
+            disabled={locating}
+            onClick={() => {
+              if (showingDetail) closeDetail();
+              else setRequestedDetail(detail.version);
+            }}
+          >
+            {showingDetail ? '返回摘要' : '查看详细输出'}
+          </button>
+        )}
+        {!showingDetail && (
+          <button
+            type="button"
+            data-action="toggle-output"
+            disabled={locating}
+            aria-controls={id}
+            aria-expanded={expanded}
+            onClick={() => {
+              if (expanded && live) showLatest();
+              setExpanded(!expanded);
+            }}
+          >
+            {expanded ? '收起输出' : '展开输出'}
+            <WorkbenchIcon name="down" />
+          </button>
+        )}
       </header>
       <div className="command-line">
         <code className="command-text">{record.command}</code>
@@ -476,46 +514,58 @@ export function CommandPanel({
           {issue && <span className="command-issue">{issue}</span>}
         </div>
       )}
-      <div className="command-line command-stream">
-        <pre
+      {showingDetail ? (
+        <TerminalDetail
+          key={showingDetail.version}
+          target={showingDetail.target}
+          metadata={showingDetail.metadata}
           id={id}
-          ref={output}
-          className="command-output"
-          aria-label="命令输出"
-          data-empty={!shown}
-          tabIndex={0}
-          data-expanded={expanded}
-        >
-          {rendered || (live ? '等待输出…' : '无输出')}
-        </pre>
-        <div className="command-output-actions">
-          <button
-            type="button"
-            data-action="copy-output"
-            aria-label="复制输出"
-            title={pending ? '复制当前查看的输出' : '复制输出'}
-            disabled={!shown}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => void copy(shown)}
+          locating={locating}
+          close={closeDetail}
+          copy={copy}
+        />
+      ) : (
+        <div className="command-line command-stream">
+          <pre
+            id={id}
+            ref={output}
+            className="command-output"
+            aria-label="命令输出"
+            data-empty={!shown}
+            tabIndex={0}
+            data-expanded={expanded}
           >
-            <WorkbenchIcon name="copy" />
-          </button>
-          {!live && quotable && quote && record.output.trim() && (
+            {rendered || (live ? '等待输出…' : '无输出')}
+          </pre>
+          <div className="command-output-actions">
             <button
               type="button"
-              data-action="quote-output"
-              aria-label="引用命令输出"
-              title="引用选中内容，未选择时引用当前记录的全部输出"
+              data-action="copy-output"
+              aria-label="复制输出"
+              title={pending ? '复制当前查看的输出' : '复制输出'}
+              disabled={!shown}
               onMouseDown={(event) => event.preventDefault()}
-              onClick={() => {
-                if (output.current) quote(output.current);
-              }}
+              onClick={() => void copy(shown)}
             >
-              <WorkbenchIcon name="quote" />
+              <WorkbenchIcon name="copy" />
             </button>
-          )}
+            {!live && quotable && quote && record.output.trim() && (
+              <button
+                type="button"
+                data-action="quote-output"
+                aria-label="引用命令输出"
+                title="引用选中内容，未选择时引用当前记录的全部输出"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  if (output.current) quote(output.current);
+                }}
+              >
+                <WorkbenchIcon name="quote" />
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
       {frame?.truncated && <div className="command-truncated">仅保留最近的输出</div>}
       {pending && (
         <div className="command-resume">

@@ -240,3 +240,66 @@
 .terminal-quote-pending button:focus-visible {
   outline: 2px solid var(--accent);
 }
+
+.command-panel [data-action='toggle-detail'] {
+  color: var(--accent-text);
+}
+
+.command-panel [data-action='toggle-detail'] + [data-action='toggle-output'] {
+  margin-inline-start: 0;
+}
+
+.terminal-detail .command-stream[hidden] {
+  display: none;
+}
+
+.terminal-detail .command-output {
+  max-height: min(48vh, 460px);
+}
+
+.terminal-detail-search,
+.terminal-detail-field {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 4px;
+}
+
+.terminal-detail-search {
+  flex-wrap: wrap;
+  padding-block: 6px 2px;
+}
+
+.terminal-detail-field {
+  flex: 1 1 120px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--input);
+}
+
+.terminal-detail-field:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.terminal-detail-field input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--text);
+  user-select: text;
+}
+
+.terminal-detail-field output {
+  white-space: nowrap;
+}
+
+::highlight(terminal-find-active) {
+  color: #271a06;
+  background-color: #ffcb62;
+  text-decoration: underline;
+}

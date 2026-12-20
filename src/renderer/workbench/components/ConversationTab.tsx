@@ -323,7 +323,7 @@ function ToolRecord({ tool, toolIndex, message, sessionId, model }: {
     </div>}
   </details>
   {logs.map((log) => <React.Fragment key={log.id}>
-    <CommandPanel record={log} notify={model.flashBanner}
+    <CommandPanel record={log} sessionId={sessionId} notify={model.flashBanner}
       quotable={Boolean(terminalRecord(model.currentSession ?? undefined, { sessionId, messageId: message.id, logId: log.id }))} />
     <SourceNavigation sessionId={sessionId} message={message} model={model} logId={log.id} />
   </React.Fragment>)}

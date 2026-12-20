@@ -2,6 +2,7 @@
 // command stream. Only the session transport and clipboard destination are test fixtures.
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -526,6 +527,101 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     );
     console.log('PASS 16. Cross-session, unrelated calls, late snapshots and closed streams stay isolated');
 
+    // A live selection can fall outside the final summary. Resolve it only
+    // once the longer, verified record for this exact attempt is available.
+    const heldReads = [];
+    let detailedResult;
+    ipcMain.handle('pilot:read-terminal-detail', (_event, request) => {
+      heldReads.push(request);
+      return detailedResult;
+    });
+    const selectLiveDetail = async (excerpt, { gate, duplicate, truncated = false } = {}) => {
+      const liveAttempt = live.begin(target, 'node long.cjs', false);
+      liveAttempt.write(excerpt, 'stdout');
+      await until(async () => (await text(output)) === excerpt, 'Show middle of long output');
+      await quoteLive(excerpt);
+      const end = duplicate ? excerpt + '\nend' : 'end';
+      const full = {
+        ok: true,
+        truncated,
+        text: 'start\n' + 'step\n'.repeat(1800) + excerpt + '\n' + 'more\n'.repeat(1800) + end
+      };
+      const saved = {
+        ...log,
+        id: liveAttempt.id,
+        command: 'node long.cjs',
+        output: 'start\n…\n' + end,
+        detail: {
+          digest: createHash('sha256').update(full.text).digest('hex'),
+          length: full.text.length,
+          truncated
+        }
+      };
+      detailedResult = gate?.promise ?? full;
+      const initialReads = heldReads.length;
+      wc.send('pilot:session-updated', { ...primary, terminalLogs: [saved, log] });
+      liveAttempt.close();
+      if (truncated) return;
+      await until(() => heldReads.length > initialReads, 'Resolve pending selection with the longer record');
+      assert.deepEqual(heldReads.at(-1), {
+        sessionId: target.sessionId,
+        messageId: target.messageId,
+        logId: saved.id
+      });
+      return full;
+    };
+    const gate = Promise.withResolvers();
+    let delayed;
+    try {
+      const snippet = '唯一的日志行 🧪';
+      await selectLiveDetail(snippet);
+      await keyboard(chip + ' .quote-label');
+      await until(
+        async () => (await text(chip + ' .quote-preview pre')) === snippet,
+        'Preview omitted live text'
+      );
+      await keyboard(chip + ' .source-remove');
+      await until(() => js('!' + select(chip)), 'Remove live detail');
+      await selectLiveDetail('重复的诊断', { duplicate: true });
+      await until(
+        async () => (await text(pending + ' [role="alert"]')).includes('重新选择'),
+        'Two matches in the detailed output outweigh a single summary match'
+      );
+      assert.equal(await js('!!' + select(chip)), false);
+      await keyboard(pending + ' button');
+      await until(() => js('!' + select(pending)), 'Discard the ambiguous live selection');
+      await selectLiveDetail('可能在省略段重复的诊断', { truncated: true });
+      await until(
+        async () => (await text(pending + ' [role="alert"]')).includes('部分输出已省略'),
+        'Omitted output cannot establish uniqueness'
+      );
+      assert.equal(await js('!!' + select(chip)), false);
+      await keyboard(pending + ' button');
+      await until(() => js('!' + select(pending)), 'Clear a truncated selection');
+      delayed = await selectLiveDetail('尚未验证的日志行', { gate });
+      assert.ok(await js(submit + '.disabled'));
+      await switchTo('live-B');
+      gate.resolve(delayed);
+      await settle();
+      assert.equal(await js('!!' + select(chip)), false, 'No live quote can cross into another conversation');
+      const before = requests.length;
+      await switchTo(target.sessionId);
+      await until(() => requests.length > before, 'Resubscribe to the original command');
+      await settle();
+      assert.equal(
+        await js('!!' + select(chip) + '||!!' + select(pending)),
+        false,
+        'A late detail response cannot restore a cancelled quote'
+      );
+      assert.equal(await js(select(field) + '.value'), draft);
+      assert.deepEqual(dispatched, []);
+      console.log(
+        'PASS A live quote resolves only a unique detail match, while switching chats discards a delayed read'
+      );
+    } finally {
+      gate.resolve(delayed);
+      ipcMain.removeHandler('pilot:read-terminal-detail');
+    }
     const stopped = session(target.sessionId, commandTool, {
       runStatus: 'stopped',
       content: '已停止执行',

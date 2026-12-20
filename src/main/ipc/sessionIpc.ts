@@ -7,6 +7,7 @@ import { isSessionId, parseSessionChange, type SessionChangeResult } from '../..
 import type { AppStore } from '../store/appStore';
 import { parseChangeSelection, parseChangeTarget } from '../../shared/fileReview';
 import { parseForkRequest } from '../../shared/conversationBranch';
+import { detailUnavailable, isTerminalDetailTarget } from '../../shared/terminalDetail';
 import { parseSourceRequest } from '../../shared/sourceReference';
 import { accessSource } from '../agent/sourceReferences';
 
@@ -20,6 +21,7 @@ export interface SessionIpcStoreLike extends Pick<
   | 'reviewFileChange'
   | 'revertFileSnapshot'
 > {
+  terminalDetails?: Pick<AppStore['terminalDetails'], 'read'>;
   createSession: (title?: string) => AgentSession;
   deleteSession: (id: string) => void;
   getSession: (id: string) => AgentSession | undefined;
@@ -49,6 +51,7 @@ export const SESSION_IPC_CHANNELS = [
   'pilot:set-session-goal',
   'pilot:reveal-artifact',
   'pilot:preview-generated-image',
+  'pilot:read-terminal-detail',
   'pilot:preview-source',
   'pilot:reveal-source',
   'pilot:review-turn-changes',
@@ -64,6 +67,21 @@ export const SESSION_IPC_CHANNELS = [
 export function registerSessionIpc(deps: SessionIpcDeps): void {
   const ipc = deps.ipc || ipcMain;
   const reveal = deps.revealFile || ((file: string) => shell.showItemInFolder(file));
+
+  ipc.handle('pilot:read-terminal-detail', (event, raw: unknown) => {
+    if (deps.canManageSessions?.(event) && isTerminalDetailTarget(raw)) {
+      const session = deps.store.getSession(raw.sessionId);
+      if (session && deps.store.terminalDetails) {
+        try {
+          const { text, truncated } = deps.store.terminalDetails.read(session, raw);
+          return { ok: true, text, truncated };
+        } catch {
+          /* Keep paths and OS errors local. */
+        }
+      }
+    }
+    return { ok: false, message: detailUnavailable };
+  });
 
   for (const channel of ['pilot:preview-source', 'pilot:reveal-source']) {
     ipc.handle(channel, (event, raw: unknown) => {

@@ -157,6 +157,46 @@ test('approval precedes the first live frame and an approved retry has its own o
   );
 });
 
+test('retained command detail stays in its local sink across retries and never enters a tool observation', async () => {
+  const privateDetail = (attempt) => ({ text: 'detail-only-' + attempt, truncated: false });
+  for (const retain of [false, true]) {
+    const local = [];
+    const f = fixture(async (_command, options) => {
+      assert.equal(options.collectTerminalDetail, retain);
+      assert.equal(options.sanitizeOutput, true);
+      if (options.mode === 'workspace-write') {
+        return {
+          ...receipt,
+          exitCode: 1,
+          sandboxed: true,
+          output: 'permission denied',
+          detailOutput: privateDetail(1)
+        };
+      }
+      // Even an unexpected detail from a non-participating driver must not escape.
+      return { ...receipt, detailOutput: privateDetail(2) };
+    });
+    f.context.collectTerminalDetail = retain;
+    f.context.onTerminalLog = (log, detail) => {
+      f.logs.push(log);
+      local.push(detail);
+    };
+    let approval;
+    f.context.authorizeSandboxEscalation = async (request) => {
+      approval = request;
+      return 'allow_once';
+    };
+    const result = await runToolCommand('node example.cjs', f.context, 'test');
+    assert.equal(result.ok, true);
+    assert.equal('detailOutput' in result, false);
+    assert.deepEqual(local, retain ? [privateDetail(1), privateDetail(2)] : [undefined, undefined]);
+    assert.doesNotMatch(
+      JSON.stringify([result, approval, f.events, f.logs, f.checks]),
+      /detailOutput|detail-only-/
+    );
+  }
+});
+
 test('denied or already cancelled commands cannot produce running output', async () => {
   const f = fixture(() => assert.fail('not authorized'));
   f.context.authorizeVerification = async () => '未授权';

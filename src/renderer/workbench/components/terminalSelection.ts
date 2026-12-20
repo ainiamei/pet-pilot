@@ -1,8 +1,15 @@
 import { excerptAt, quoteOwner } from '../../../shared/messageQuote';
+import {
+  detailUnavailable,
+  isTerminalDetail,
+  parseTerminalDetailResult,
+  type TerminalDetail
+} from '../../../shared/terminalDetail';
 import type { TerminalQuote } from '../../../shared/sourceQuote';
 import {
   changedTerminal,
   terminalQuoteProof,
+  terminalQuoteVersion,
   terminalRecord,
   terminalText,
   type TerminalRange,
@@ -12,8 +19,25 @@ import type { AgentSession } from '../../../shared/types';
 import { digest } from './messageSelection';
 
 export type TerminalPick =
-  | { live: false; range: TerminalRange; payload: string }
+  | { live: false; range: TerminalRange; payload: string; selected?: string }
   | { live: true; range: TerminalTarget; text: string; toolIndex: number; toolId: string };
+
+/** Only ask for the bound attempt and verify the returned text before it enters the DOM. */
+export async function readDetail(target: TerminalTarget, expected: TerminalDetail | undefined) {
+  if (!isTerminalDetail(expected)) throw new Error(detailUnavailable);
+  const { sessionId, messageId, logId } = target;
+  const response = parseTerminalDetailResult(
+    await window.pilotAPI.readTerminalDetail({ sessionId, messageId, logId }).catch(() => undefined)
+  );
+  if (
+    !response.ok ||
+    response.truncated !== expected.truncated ||
+    response.text.length !== expected.length ||
+    (await digest(response.text)) !== expected.digest
+  )
+    throw new Error(detailUnavailable);
+  return response.text;
+}
 
 function output(node: Node) {
   return (node instanceof Element ? node : node.parentElement)?.closest<HTMLPreElement>('pre.command-output');
@@ -76,6 +100,12 @@ export function pickTerminal(
       toolId: bound.toolId
     };
   }
+  if (pre.dataset.detail === 'true') {
+    if (!selected) throw new Error('请先在详细输出里选择要引用的片段。');
+    const range = { ...bound.target, start, end, detail: true } as const;
+    const { payload, text } = terminalQuoteProof(session, range, visible);
+    return { live: false, range, payload, selected: text };
+  }
   const full = terminalText(bound.log.output);
   const shown = pre.dataset.expanded === 'true' ? full : full.replace(/\n+$/, '');
   if (!visible || !shown.endsWith(visible)) throw new Error(changedTerminal);
@@ -89,9 +119,14 @@ export function pickTerminal(
   return { live: false, range, payload };
 }
 
-export function resolvePick(pick: TerminalPick, session: AgentSession) {
+export async function resolvePick(pick: TerminalPick, session: AgentSession) {
   if (!pick.live) {
-    if (terminalQuoteProof(session, pick.range).payload !== pick.payload) throw new Error(changedTerminal);
+    if (terminalQuoteVersion(session, pick.range) !== pick.payload) throw new Error(changedTerminal);
+    if (pick.range.detail) {
+      const detail = await readDetail(pick.range, terminalRecord(session, pick.range)?.detail);
+      if (terminalQuoteProof(session, pick.range, detail).text !== pick.selected)
+        throw new Error(changedTerminal);
+    }
     return pick;
   }
   const record = terminalRecord(session, pick.range);
@@ -107,16 +142,26 @@ export function resolvePick(pick: TerminalPick, session: AgentSession) {
   if (record.toolId !== pick.toolId || record.toolIndex !== pick.toolIndex) throw new Error(changedTerminal);
   // The final receipt can reorder stderr/stdout, overwrite progress lines or
   // trim the middle. Never guess which duplicate or missing text the user meant.
-  const text = terminalText(record.output);
+  if (record.detail?.truncated)
+    throw new Error('部分输出已省略，无法确定片段是否唯一，请在执行记录中重新选择。');
+  const detail = record.detail ? await readDetail(pick.range, record.detail) : undefined;
+  const text = detail ?? terminalText(record.output);
   const start = text.indexOf(pick.text);
   if (start < 0 || start !== text.lastIndexOf(pick.text))
     throw new Error('最终输出中找不到唯一匹配的片段，请在执行记录中重新选择。');
-  const range = { ...pick.range, start, end: start + pick.text.length };
-  return { live: false, range, payload: terminalQuoteProof(session, range).payload } as const;
+  const range: TerminalRange = {
+    ...pick.range,
+    start,
+    end: start + pick.text.length,
+    ...(detail !== undefined && { detail: true })
+  };
+  return { live: false, range, payload: terminalQuoteProof(session, range, detail).payload } as const;
 }
 
 export async function previewTerminalQuote(session: AgentSession, quote: TerminalQuote) {
-  const { payload, text, exitCode, outcome } = terminalQuoteProof(session, quote);
+  const payload = terminalQuoteVersion(session, quote);
   if ((await digest(payload)) !== quote.digest) throw new Error(changedTerminal);
+  const detail = quote.detail ? await readDetail(quote, terminalRecord(session, quote)?.detail) : undefined;
+  const { text, exitCode, outcome } = terminalQuoteProof(session, quote, detail);
   return { text, exitCode, outcome };
 }

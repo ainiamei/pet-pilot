@@ -77,7 +77,9 @@ export function sameDraftQuote(a: TurnQuote, b: TurnQuote): boolean {
   if ('kind' in a) {
     if (!('kind' in b)) return false;
     if (a.kind === 'terminal')
-      return b.kind === 'terminal' && a.digest === b.digest && a.followUp === b.followUp;
+      return (
+        b.kind === 'terminal' && a.digest === b.digest && a.followUp === b.followUp && a.detail === b.detail
+      );
     if (a.kind === 'message') return b.kind === 'message' && a.digest === b.digest;
     return (
       b.kind === 'review' &&

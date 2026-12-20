@@ -1,4 +1,5 @@
 import { isCommentPath, type FileReview, type FileReviewLine } from './fileReview';
+import { MAX_TERMINAL_DETAIL } from './terminalDetail';
 import { isSessionId } from './sessionHistory';
 import { parseSourceLocation } from './sourceLocations';
 import { MAX_SOURCE_LINES, MAX_SOURCE_LINE_LENGTH } from './sourceReference';
@@ -34,6 +35,8 @@ export interface TerminalQuote {
   kind: 'terminal';
   /** Attached by the composer for a direct follow-up. Re-resolve before dispatch. */
   followUp?: true;
+  /** Offsets into the locally retained output, never the summary. */
+  detail?: true;
   id: string;
   sessionId: string;
   messageId: string;
@@ -112,7 +115,13 @@ export function sameSourceRange(a: TurnQuote, b: TurnQuote) {
     if (a.kind === 'review')
       return b.kind === 'review' && a.diffId === b.diffId && a.lineIndex === b.lineIndex;
     if (a.kind === 'terminal')
-      return b.kind === 'terminal' && a.logId === b.logId && a.start === b.start && a.end === b.end;
+      return (
+        b.kind === 'terminal' &&
+        a.logId === b.logId &&
+        a.detail === b.detail &&
+        a.start === b.start &&
+        a.end === b.end
+      );
     return b.kind === 'message' && a.role === b.role && a.start === b.start && a.end === b.end;
   }
   return (
@@ -129,7 +138,11 @@ export function sourceQuoteLabel(quote: TurnQuote): string {
   if ('kind' in quote && quote.kind === 'review')
     return quote.path + (quote.side === 'add' ? ':+' : ':-') + quote.line;
   if ('kind' in quote && quote.kind === 'terminal')
-    return (quote.followUp ? '关联检查 · ' : '终端输出 · ') + (quote.end - quote.start) + ' 字符';
+    return (
+      (quote.followUp ? '关联检查 · ' : quote.detail ? '详细输出 · ' : '终端输出 · ') +
+      (quote.end - quote.start) +
+      ' 字符'
+    );
   if ('kind' in quote)
     return (quote.role === 'user' ? '提问' : '回复') + ' · ' + (quote.end - quote.start) + ' 字符';
   return quote.path + ':' + quote.line + (quote.line === quote.endLine ? '' : '-' + quote.endLine);
@@ -191,8 +204,10 @@ function parseReviewQuote(entry: Record<string, unknown>, sessionId: string): Re
 function parseTextQuote(entry: Record<string, unknown>, sessionId: string): MessageQuote | TerminalQuote {
   const { id, messageId, role, logId, start, end, digest } = entry;
   const linked = entry.kind === 'terminal' && entry.followUp === true;
+  const detail = entry.kind === 'terminal' && entry.detail === true;
   if (
-    Object.keys(entry).length !== (linked ? 9 : 8) ||
+    Object.keys(entry).length !== (linked || detail ? 9 : 8) ||
+    (detail && (linked || !positive(end) || end > MAX_TERMINAL_DETAIL)) ||
     !isSessionId(id) ||
     entry.sessionId !== sessionId ||
     !isSessionId(messageId) ||
@@ -213,7 +228,8 @@ function parseTextQuote(entry: Record<string, unknown>, sessionId: string): Mess
       start,
       end,
       digest,
-      ...(linked && { followUp: true })
+      ...(linked && { followUp: true }),
+      ...(detail && { detail: true })
     };
   if (entry.kind !== 'message' || (role !== 'user' && role !== 'assistant')) return invalid();
   return { kind: 'message', id, sessionId, messageId, role, start, end, digest };

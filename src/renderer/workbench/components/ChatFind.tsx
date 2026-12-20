@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { terminalQuoteProof } from '../../../shared/terminalQuote';
+import { terminalQuoteVersion } from '../../../shared/terminalQuote';
 import type { MessageQuote, TerminalQuote } from '../../../shared/sourceQuote';
 import { quoteOwner } from '../../../shared/messageQuote';
 import type { AgentSession } from '../../../shared/types';
@@ -64,7 +64,7 @@ function centerRange(view: HTMLElement, range: Range) {
 /** Expand only the selected virtual row. Never use the user's Selection for search. */
 function useHighlight(scroller: RefObject<HTMLElement | null>, state?: QueryState, active?: FindLocation) {
   const { messageId, noteId, offset } = active ?? {};
-  const [missing, setMissing] = useState(false);
+  const [status, setStatus] = useState<'missing' | 'loading'>();
   useLayoutEffect(() => {
     const view = scroller.current;
     const quote = state?.source?.quote;
@@ -73,15 +73,22 @@ function useHighlight(scroller: RefObject<HTMLElement | null>, state?: QueryStat
         ? findRoot(view, messageId, noteId, quote?.kind === 'terminal' ? quote.logId : undefined)
         : undefined;
     if (!view || !state || offset === undefined || !root) {
-      setMissing(Boolean(state?.source));
+      setStatus(state?.source ? 'missing' : undefined);
       return;
     }
     const name = 'chat-find-active';
     let positioned = false;
     let frame = 0;
     const highlight = () => {
+      // Never interpret a detailed log offset in the summary, including while the
+      // original record is loading or if it is no longer locally available.
+      if (quote?.kind === 'terminal' && quote.detail && root.dataset.detailState !== 'ready') {
+        CSS.highlights?.delete(name);
+        setStatus(root.dataset.detailState === 'loading' ? 'loading' : 'missing');
+        return;
+      }
       const range = locateMatch(root, offset, state.query, Boolean(state.source));
-      setMissing(Boolean(state.source && !range));
+      setStatus(state.source && !range ? 'missing' : undefined);
       if (!range) {
         CSS.highlights?.delete(name);
         return;
@@ -100,19 +107,24 @@ function useHighlight(scroller: RefObject<HTMLElement | null>, state?: QueryStat
     };
     highlight();
     const observer = new MutationObserver(highlight);
-    observer.observe(root, { subtree: true, childList: true, characterData: true });
+    observer.observe(root, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributeFilter: ['data-detail-state']
+    });
     return () => {
       observer.disconnect();
       cancelAnimationFrame(frame);
       CSS.highlights?.delete(name);
     };
   }, [scroller, state, messageId, noteId, offset]);
-  return missing;
+  return status;
 }
 
 function terminalVersion(session: AgentSession | null, quote: TerminalQuote) {
   try {
-    return terminalQuoteProof(session ?? undefined, quote).payload;
+    return terminalQuoteVersion(session ?? undefined, quote);
   } catch {
     return;
   }
@@ -201,7 +213,7 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
       ? { messageId: target.messageId, offset: target.start }
       : undefined
     : results?.active;
-  const missing = useHighlight(scroller, state, active);
+  const status = useHighlight(scroller, state, active);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -240,7 +252,13 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
   };
   const bar = source ? (
     <div className="chat-find" id="chat-find" role="group" aria-label="引用位置">
-      <span role="status">{missing ? '原文已变化，请重新选择' : '已定位到所选原文'}</span>
+      <span role="status">
+        {status === 'loading'
+          ? '正在读取详细输出…'
+          : status === 'missing'
+            ? '原文已变化，请重新选择'
+            : '已定位到所选原文'}
+      </span>
       <button
         type="button"
         className="chat-find-return"

@@ -225,6 +225,116 @@ test('agent command records redact before stdout and stderr are shortened', asyn
   assert.ok(result.output.length <= 6000);
 });
 
+test('only opted-in sanitized commands retain a missing middle line without changing the short receipt', async () => {
+  const command = fixture(
+    'retained.cjs',
+    [
+      "const lines = '核对条目 🧾\\r\\n'.repeat(1800);",
+      "process.stdout.write('  start\\r\\n' + lines + '\\x1b[32m  票据 PP88888\\x1b[0m\\r\\napi_');",
+      "process.stderr.write('Authorization: Bearer sensitive\\r\\n');",
+      'setTimeout(() => {',
+      "  process.stdout.write('key=hidden\\r\\n\\x1b]52;c;hidden-clipboard\\x07' + lines + 'finish');",
+      "  process.stderr.write('Tests: 1 failed, 2 passed, 3 total\\r\\n');",
+      '  process.exitCode = 10;',
+      '}, 20);'
+    ].join('\n')
+  );
+  const options = { sanitizeOutput: true, collectTests: true };
+  const normal = await run(command, options);
+  assert.equal('detailOutput' in normal, false);
+  const result = await run(command, { ...options, collectTerminalDetail: true });
+  assert.equal(result.exitCode, 10);
+  assert.equal(result.output, normal.output);
+  assert.ok(result.output.length <= 6000);
+  assert.doesNotMatch(result.output, /PP88888/);
+  assert.equal(result.tests.failed, 1);
+  assert.equal(result.tests.passed, 2);
+  assert.deepEqual(result.tests, normal.tests);
+  const { text, truncated } = result.detailOutput;
+  assert.equal(truncated, false);
+  assert.match(text, /^  start\n核对条目 🧾\n/);
+  assert.match(text, /\n  票据 PP88888\napi_key=\[REDACTED\]\n/);
+  assert.match(text, /\nfinish\nAuthorization: \[REDACTED\]\nTests: 1 failed, 2 passed, 3 total\n$/);
+  assert.doesNotMatch(text, /hidden|sensitive|\x1b|\r|\uFFFD/);
+  assert.ok(text.isWellFormed());
+});
+
+test('detail uses a shared limit, always retaining ends and the shorter stream', async () => {
+  const command = fixture(
+    'bounded.cjs',
+    [
+      "const short='只出现一次 🐬';",
+      "const long='BEGIN\\n' + '🧭'.repeat(260000) + '\\nEND';",
+      "process.stdout.write(process.argv[2]==='err' ? short : long);",
+      "process.stderr.write(process.argv[2]==='out' ? short : long);",
+      'process.exitCode=9;'
+    ].join('\n')
+  );
+  for (const direction of ['out', 'err', 'both']) {
+    const result = await run(command + ' ' + direction, {
+      sanitizeOutput: true,
+      collectTerminalDetail: true
+    });
+    const { text, truncated } = result.detailOutput;
+    assert.equal(result.exitCode, 9);
+    assert.ok(truncated);
+    assert.ok(text.length <= 256 * 1024 && text.length >= 256 * 1024 - 4);
+    assert.ok(text.isWellFormed());
+    assert.ok(!text.includes('\uFFFD'));
+    const count = direction === 'both' ? 2 : 1;
+    for (const needle of ['BEGIN\n', '\nEND', '…（已省略中间输出）…'])
+      assert.equal(text.split(needle).length, count + 1);
+    if (direction === 'err') assert.ok(text.startsWith('只出现一次 🐬\nBEGIN\n'));
+    if (direction === 'out') assert.ok(text.endsWith('\nEND\n只出现一次 🐬'));
+    if (direction === 'both') assert.ok(text.includes('\nEND\nBEGIN\n'));
+  }
+});
+
+test('detail counts normalized, masked UTF-16 text before deciding whether to clip', async (t) => {
+  let child;
+  t.mock.method(childProcess, 'spawn', () => {
+    child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough()
+    });
+    return child;
+  });
+  const capture = async (stdout, stderr = '') => {
+    const finished = run('fixture', { collectTerminalDetail: true, sanitizeOutput: true });
+    child.stdout.end(stdout);
+    child.stderr.end(stderr);
+    child.emit('close', 0);
+    return (await finished).detailOutput;
+  };
+  const limit = 256 * 1024;
+  const redacted = 'api_key=[REDACTED]\n';
+  const stderr = '诊断🔧\n';
+  const body = ' ' + 'x'.repeat(limit - redacted.length - stderr.length - 4) + '🧾';
+  const raw = 'api_key=' + 'private'.repeat(60000) + '\r\n' + body;
+  const exact = await capture(raw + '\r\n', stderr);
+  assert.equal(exact.text.length, limit);
+  assert.equal(exact.truncated, false);
+  assert.equal(exact.text, redacted + body + '\n' + stderr);
+  assert.deepEqual(await capture(raw, stderr), exact);
+  const over = await capture(raw + '!', stderr);
+  assert.equal(over.truncated, true);
+  assert.ok(over.text.length <= limit && over.text.endsWith('🧾!\n' + stderr));
+  assert.ok(over.text.isWellFormed() && !over.text.includes('private'));
+  assert.equal(await capture(' '.repeat(limit + 1)), undefined);
+});
+
+test('short receipts and unfiltered streams never create a detail record', async () => {
+  const command = fixture('detail-disabled.cjs', "process.stdout.write('abc'.repeat(+process.argv[2]));");
+  for (const [n, sanitizeOutput] of [
+    [1, true],
+    [4000, false]
+  ]) {
+    const result = await run(command + ' ' + n, { sanitizeOutput, collectTerminalDetail: true });
+    assert.equal(result.exitCode, 0);
+    assert.equal('detailOutput' in result, false);
+  }
+});
+
 test('a passing log filter cannot hide a failing test process', async (t) => {
   const fail = fixture('fail.cjs', "console.log('validation failed'); process.exitCode = 17;");
   const result = await run(fail + (win ? ' | Out-String' : ' | cat'), {

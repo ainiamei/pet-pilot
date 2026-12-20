@@ -110,6 +110,8 @@ export interface TestSummary {
 }
 
 export interface TerminalLogRecord {
+  /** Only a descriptor crosses session IPC. The longer output is read on demand. */
+  detail?: import('./terminalDetail').TerminalDetail;
   /** Binds the original project entry points to this check, without recording another command. */
   checkStamp?: string;
   /** Only set after the user withdrew this particular attempt and its exit was confirmed. */
