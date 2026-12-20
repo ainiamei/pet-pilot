@@ -673,6 +673,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       <LocatedTerminal.Provider value={find.terminalTarget}>
       <div ref={scroller}
         className="chat-scroll"
+        onClick={(event) => {
+          if (!event.detail || !(event.target instanceof Element)) return;
+          const summary = event.target.closest('summary');
+          if (summary && hasTextSelection(summary)) event.preventDefault();
+        }}
         onScroll={(event) => {
           const viewport = event.currentTarget;
           const nearTail = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 12;
@@ -780,7 +785,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                       fontSize: 12
                     }}
                   >
-                    <summary style={{ cursor: 'pointer', fontWeight: 500, userSelect: 'none' }}>
+                    <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
                       💭 思考过程（{msg.thinkingBlocks.length} 段
                       {msg.thinkingBlocks.some((b) => b.signature) ? ' · 签名已保留' : ''}）
                     </summary>
@@ -889,7 +894,8 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 {desktopAvailable && Boolean(msg.artifacts?.length) && (
                   <div className="chat-artifact-links" aria-label="交付文件">
                     {msg.artifacts?.map((file) => <React.Fragment key={file}><button type="button" className="btn btn-ghost"
-                      onClick={async () => {
+                      onClick={async (event) => {
+                        if (event.detail > 0 && hasTextSelection(event.currentTarget)) return;
                         const found = await window.pilotAPI.revealArtifact({ sessionId: currentSessionId, file });
                         if (!found) flashBanner('这个文件已移动或不存在。');
                       }}>

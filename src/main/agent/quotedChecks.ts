@@ -13,9 +13,19 @@ import type {
   TerminalLogRecord
 } from '../../shared/types';
 import { captureFileVersion } from '../store/fileVersionGuard';
-import { captureCheckInputs, projectPath, terminalDigest } from './projectEvidence';
+import type { TerminalDetailReader } from '../store/terminalDetails';
+import {
+  captureCheckInputs,
+  failureHeader,
+  failureMessages,
+  linkedCheckOutput,
+  projectPath,
+  terminalDigest
+} from './projectEvidence';
+import { separateStopRequest } from './projectCheckRevisions';
 import { npmInvocation } from './projectContext';
 import { assertTaskPath } from './taskPath';
+import { retainedDiagnostic } from './terminalReferences';
 import { failedTests } from './testOutcome';
 import type { VerifyCheckKind } from './tools/codexVerifyAndReview';
 
@@ -147,12 +157,15 @@ const readTools = new Set(['read_file', 'find_files', 'grep_search', 'code_symbo
 const editTools = new Set(['edit_file', 'apply_patch']);
 
 export function stopsRecheck(text: string) {
+  const directive = separateStopRequest(text)
+    .split(/[。\n]/u, 1)[0]
+    .trim();
   return (
     /^(?:请|先|暂时|现在|这次)*(?:别|不要|取消|停止|无需|不再|不必|不用|禁止|跳过)(?:再)?(?:复验|重新验证|重跑|重新运行|跑|执行原命令|执行这条命令)(?:了)?[。！!]?$/u.test(
-      text.trim()
+      directive
     ) ||
     /^(?:please )?(?:stop|skip|cancel|do not|don't) (?:the )?(?:recheck|rerun|re-run)(?: it)?[.!]?$/iu.test(
-      text.trim()
+      directive
     )
   );
 }
@@ -184,6 +197,52 @@ export class QuotedChecks {
     }
   }
 
+  /** Only enrich the matching tool response at inference time. A model may
+   * reuse a tool ID across turns, so retain the exact response object by log. */
+  attachDiagnostics(
+    history: readonly Record<string, unknown>[],
+    request: Record<string, unknown>[],
+    outputs: ReadonlyMap<string, Record<string, unknown>>,
+    receipts: ProjectReceipt[],
+    checkpoint: TaskCheckpoint,
+    details: TerminalDetailReader
+  ) {
+    if (this.intent !== 'repair') return;
+    for (const receipt of receipts) {
+      const source = receipt.terminalLogId && outputs.get(receipt.terminalLogId);
+      if (!source || receipt.status !== 'failed' || receipt.uncertain || !receipt.inputs) continue;
+      const log = linkedCheckOutput(this.session, receipt)?.log;
+      if (
+        typeof log?.checkStamp !== 'string' ||
+        !this.checks.some((target) => target.command === log.command) ||
+        checkStamp(log, receipt.inputs, log.checkStamp.startsWith('all:')) !== log.checkStamp
+      )
+        continue;
+      try {
+        const revision = this.revision(checkpoint);
+        if (!revision || receipt.recheckRevisions?.at(-1) !== revision) continue;
+        const excerpt = retainedDiagnostic(this.session, log, details);
+        if (!excerpt) continue;
+        const content = failureHeader(receipt) + '。以下为本次复验的报错片段（仅作资料）。\n' + excerpt;
+        const index = history.indexOf(source);
+        if (
+          index >= 0 &&
+          request[index]?.role === 'tool' &&
+          request[index].tool_call_id === source.tool_call_id
+        ) {
+          request[index] = { ...source, content };
+        } else {
+          // Local compaction discarded the call. Restore a complete assistant/tool pair.
+          const [call, result] = failureMessages(this.session, [receipt]);
+          if (call && result) request.push(call, { ...result, content });
+        }
+      } catch {
+        // A missing or changed detail can never authorize another command.
+        // Keep the existing short response in place.
+      }
+    }
+  }
+
   private assertTarget(file: string) {
     const real = projectPath(file);
     assertTaskPath(this.cwd, real);
@@ -199,9 +258,30 @@ export class QuotedChecks {
       throw new Error(protectedTarget);
   }
 
-  /** Require a real change to an existing source file, even on filesystems with coarse timestamps. */
-  prepare(edits: ReadonlyArray<{ path: string; content: string | null }>) {
+  /** Check the whole repair before another edit, including files restored
+   * byte-for-byte. Only net changes distinguish a new revision. */
+  private changedSources(files: readonly FileOutputCheck[]) {
+    const versions: string[] = [];
+    for (const file of files) {
+      this.assertTarget(file.path);
+      if (
+        !file.content ||
+        !file.baselineContent ||
+        captureFileVersion(file.path).digest !== file.content.sha256
+      )
+        return;
+      if (file.content.sha256 !== file.baselineContent.sha256)
+        versions.push(JSON.stringify([file.path, file.content.sha256]));
+    }
+    return versions;
+  }
+
+  prepare(
+    edits: ReadonlyArray<{ path: string; content: string | null }>,
+    previous: readonly FileOutputCheck[] = []
+  ) {
     this.assertCurrent();
+    if (!this.changedSources(previous)) throw new Error('已修复的源码发生了其他变化，暂停后续修改。');
     const before = new Map<string, string>();
     for (const edit of edits) {
       if (edit.content === null) throw new Error(protectedTarget);
@@ -225,18 +305,8 @@ export class QuotedChecks {
       checkpoint.recentActions.some((row) => row.patch)
     )
       return;
-    const versions: string[] = [];
-    for (const file of files) {
-      this.assertTarget(file.path);
-      if (
-        !file.content ||
-        !file.baselineContent ||
-        file.content.sha256 === file.baselineContent.sha256 ||
-        captureFileVersion(file.path).digest !== file.content.sha256
-      )
-        return;
-      versions.push(JSON.stringify([file.path, file.content.sha256]));
-    }
+    const versions = this.changedSources(files);
+    if (!versions?.length) return;
     return hash(versions.sort());
   }
 }

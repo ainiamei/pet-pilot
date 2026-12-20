@@ -135,6 +135,10 @@ export const RichMarkdownView: React.FC<{
     }
 
     const anchor = target.closest('a') as HTMLAnchorElement | null;
+    if (anchor && e.detail > 0 && hasTextSelection(anchor)) {
+      e.preventDefault();
+      return;
+    }
     if (anchor && anchor.href && /^https?:\/\//i.test(anchor.href)) {
       e.preventDefault();
       window.pilotAPI?.openExternalUrl(anchor.href);

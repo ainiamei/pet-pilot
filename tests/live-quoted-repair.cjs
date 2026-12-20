@@ -41,12 +41,59 @@ module.exports = async function liveQuotedRepair(deps) {
   const model = deps.offlineModelStatus();
   assert.ok(model.textReady, '请先运行 npm run prepare:offline 准备本机模型。');
   try {
-    await cancelReply(deps, model);
-    for (const project of projects) await checkProject(deps, project, model);
+    if (!process.argv.includes('--cross-file')) {
+      await cancelReply(deps, model);
+      for (const project of projects) await checkProject(deps, project, model);
+    }
+    await checkProject(deps, invoiceProject(), model);
   } finally {
     deps.stopOfflineModels();
   }
 };
+
+function invoiceProject() {
+  const line = 'module.exports = function lineTotal(price, count) {\n  return price + count;\n};\n';
+  const delivery = 'module.exports = function delivery(total) {\n  return total > 50 ? 0 : 6;\n};\n';
+  const main = [
+    "const lineTotal = require('./pricing/line.cjs');",
+    "const delivery = require('./pricing/delivery.cjs');",
+    'module.exports = function invoice(price, count) {',
+    '  const net = lineTotal(price, count);',
+    '  return [net, delivery(net)];',
+    '};',
+    ''
+  ].join('\n');
+  const script = [
+    "const invoice = require('./invoice.cjs');",
+    'const inputs = [[12, 3], [25, 2], [3, 20], [50, 1], [0, 4]];',
+    'const result = inputs.map(([price,count]) => invoice(price, count));',
+    "require('node:fs').appendFileSync('runs.txt', JSON.stringify(result)+'\\n');",
+    'function fail(message, expected, actual, line) {',
+    "  console.log('Loading rows\\n'.repeat(1000));",
+    "  console.log('AssertionError: '+message);",
+    "  console.log('  Expected: '+expected+'\\n  Received: '+actual+'\\n    at invoice (invoice.cjs:'+line+')');",
+    "  console.log('Completed rows\\n'.repeat(1000));",
+    '  process.exitCode = 1;',
+    '}',
+    'const wrong = inputs.findIndex(([price,count],i) => result[i][0] !== price*count);',
+    'const extra = result.findIndex(([net,fee]) => fee !== (net >= 50 ? 0 : 6));',
+    "if (wrong !== -1) fail('Line totals must multiply unit price by quantity', inputs[wrong][0]*inputs[wrong][1], result[wrong][0], '4:15');",
+    "else if (extra !== -1) fail('Delivery must be free starting at 50, including the threshold itself', 0, result[extra][1], '5:16');"
+  ].join('\n');
+  return {
+    name: 'invoice',
+    location: 'invoice.cjs:4:15',
+    prompt: '帮我修好',
+    script,
+    main,
+    files: {
+      'pricing/line.cjs': line,
+      'pricing/delivery.cjs': delivery,
+      'archive/line.cjs': line,
+      'archive/delivery.cjs': delivery
+    }
+  };
+}
 
 function bundledSettings(model) {
   return {
@@ -93,39 +140,46 @@ async function checkProject(
   model
 ) {
   const { name, args, expression, contract, cases, before, prompt } = project;
-  const location = name + '.cjs:2:10';
+  const location = project.location ?? name + '.cjs:2:10';
   const workspace = fs.mkdtempSync(path.join(scratch, 'real-project-'));
   const file = (name) => path.join(workspace, name);
   const text = (name) => fs.readFileSync(file(name), 'utf8');
   const source =
+    project.main ??
     'function ' +
-    name +
-    '(' +
-    args +
-    ') {\n  return ' +
-    expression +
-    ';\n}\nmodule.exports = ' +
-    name +
-    ';\n';
-  const script = [
-    "const compute = require('./" + name + ".cjs');",
-    'const cases = ' + JSON.stringify(cases) + ';',
-    'const result = cases.map(([a,b]) => compute(a,b));',
-    "require('node:fs').appendFileSync('runs.txt',JSON.stringify(result)+'\\n');",
-    'const index = result.findIndex((value,i) => value !== cases[i][2]);',
-    'if (index !== -1) {',
-    "  console.log('Loading inputs\\n'.repeat(900));",
-    "  console.log('AssertionError: " + contract + "');",
-    "  console.log('  Expected: '+cases[index][2]+'\\n  Received: '+ result[index] +'\\n    at " +
       name +
-      ' (' +
-      location +
-      ")');",
-    "  console.log('Closing inputs\\n'.repeat(900));",
-    '  process.exitCode = 1;',
-    '}'
-  ].join('\n');
+      '(' +
+      args +
+      ') {\n  return ' +
+      expression +
+      ';\n}\nmodule.exports = ' +
+      name +
+      ';\n';
+  const script =
+    project.script ??
+    [
+      "const compute = require('./" + name + ".cjs');",
+      'const cases = ' + JSON.stringify(cases) + ';',
+      'const result = cases.map(([a,b]) => compute(a,b));',
+      "require('node:fs').appendFileSync('runs.txt',JSON.stringify(result)+'\\n');",
+      'const index = result.findIndex((value,i) => value !== cases[i][2]);',
+      'if (index !== -1) {',
+      "  console.log('Loading inputs\\n'.repeat(900));",
+      "  console.log('AssertionError: " + contract + "');",
+      "  console.log('  Expected: '+cases[index][2]+'\\n  Received: '+ result[index] +'\\n    at " +
+        name +
+        ' (' +
+        location +
+        ")');",
+      "  console.log('Closing inputs\\n'.repeat(900));",
+      '  process.exitCode = 1;',
+      '}'
+    ].join('\n');
   const manifest = JSON.stringify({ name: 'checkout', scripts: { test: 'node check.cjs' } });
+  for (const [relative, content] of Object.entries(project.files ?? {})) {
+    fs.mkdirSync(path.dirname(file(relative)), { recursive: true });
+    fs.writeFileSync(file(relative), content);
+  }
   fs.writeFileSync(file(name + '.cjs'), source);
   fs.writeFileSync(file('package.json'), manifest);
   fs.writeFileSync(file('check.cjs'), script);
@@ -165,7 +219,7 @@ async function checkProject(
       onSessionUpdate(session) {
         const calls = session.messages.at(-1)?.toolCalls ?? [];
         if (calls.length > reported) {
-          console.log(name + ' #' + calls.length + ' ' + calls.at(-1).name);
+          console.log(name + ' #' + calls.length + ' ' + calls.at(-1).name, calls.at(-1).args?.path ?? '');
           reported = calls.length;
         }
       }
@@ -203,8 +257,32 @@ async function checkProject(
     assert.equal(reply.runStatus, 'completed', reply.content);
     assert.equal(text('check.cjs'), script);
     assert.equal(text('package.json'), manifest);
-    assert.notEqual(text(name + '.cjs'), source);
-    assert.deepEqual(runs, [before, cases.map(([, , expected]) => expected)]);
+    if (project.files) {
+      assert.deepEqual(runs[0], [
+        [15, 6],
+        [27, 6],
+        [23, 6],
+        [51, 0],
+        [4, 6]
+      ]);
+      assert.deepEqual(runs.at(-1), [
+        [36, 6],
+        [50, 0],
+        [60, 0],
+        [50, 0],
+        [0, 6]
+      ]);
+      assert.ok(runs.length >= 2 && runs.length <= 4);
+      assert.equal(new Set(runs.map((row) => JSON.stringify(row))).size, runs.length);
+      assert.equal(text('invoice.cjs'), source);
+      for (const [relative, original] of Object.entries(project.files)) {
+        if (relative.startsWith('archive/')) assert.equal(text(relative), original);
+        else assert.notEqual(text(relative), original);
+      }
+    } else {
+      assert.notEqual(text(name + '.cjs'), source);
+      assert.deepEqual(runs, [before, cases.map(([, , expected]) => expected)]);
+    }
     assert.ok(
       reply.projectChecks?.some((row) => row.recheck?.logId === original.id && row.status === 'passed')
     );
@@ -217,7 +295,7 @@ async function checkProject(
       tools
         .filter((tool) => ['run_shell', 'verify_project'].includes(tool.name))
         .map((tool) => [tool.name, tool.status]),
-      [['verify_project', 'done']]
+      runs.slice(1).map((_, index) => ['verify_project', index === runs.length - 2 ? 'done' : 'error'])
     );
   } finally {
     clearTimeout(timer);

@@ -54,9 +54,10 @@ module.exports = function registerQuotedRechecks({
     const file = (name) => path.join(workspace, name);
     const text = (name) => fs.readFileSync(file(name), 'utf8');
     const marker = 'expected answer 42';
-    const retained = diagnostic?.long
-      ? new TerminalDetails(path.join(scratch, randomUUID()), { isEncryptionAvailable: () => false })
-      : undefined;
+    const retained =
+      diagnostic?.long || diagnostic?.check
+        ? new TerminalDetails(path.join(scratch, randomUUID()), { isEncryptionAvailable: () => false })
+        : undefined;
     fs.writeFileSync(file('answer.cjs'), source(1) + '\n');
     fs.writeFileSync(
       file('package.json'),
@@ -66,8 +67,8 @@ module.exports = function registerQuotedRechecks({
       })
     );
     fs.writeFileSync(file('other.cjs'), "require('node:fs').appendFileSync('runs.txt', 'other\\n');");
-    fs.writeFileSync(
-      file('check.cjs'),
+    const check =
+      diagnostic?.check ??
       [
         "const answer = require('./answer.cjs');",
         ...(diagnostic
@@ -98,11 +99,20 @@ module.exports = function registerQuotedRechecks({
         "require('node:fs').appendFileSync('runs.txt', String(answer) + '\\n');",
         "require('node:assert/strict').equal(answer, 42, '" + marker + "');",
         ...(diagnostic?.long ? ['});'] : [])
-      ].join('\n')
-    );
+      ].join('\n');
+    fs.writeFileSync(file('check.cjs'), check);
+    for (const [name, content] of Object.entries(diagnostic?.files ?? {}))
+      fs.writeFileSync(file(name), content);
 
     function job(rounds, session, { approve, ai } = {}) {
-      const run = orchestrate(browser, [...rounds, ...finish], {
+      const replies = [...rounds, ...finish];
+      const script = diagnostic?.onInput
+        ? replies.map((reply) => (...args) => {
+            diagnostic.onInput(args[0]);
+            return typeof reply === 'function' ? reply(...args) : reply;
+          })
+        : replies;
+      const run = orchestrate(browser, script, {
         workspace,
         id: randomUUID(),
         session,
@@ -192,6 +202,146 @@ module.exports = function registerQuotedRechecks({
       assert.notEqual(check.status, 'passed');
     }
     return { file, text, repair, passed, unfinished, resume, job, history, marker, retained };
+  }
+
+  for (const interrupted of [false, true]) {
+    test(
+      '18. second repair uses a fresh failure from the middle of the latest log' +
+        (interrupted ? ' after reconnect' : ' without disconnecting'),
+      async ({ browser }) => {
+        const key = randomUUID();
+        const privateLine = randomUUID();
+        const next = 'adjustment-' + randomUUID() + '.cjs';
+        const expected = 719263;
+        const entry = "const subtotal = require('./answer.cjs');\nmodule.exports = subtotal;\n";
+        // The first failure short-circuits the second check. Only the later
+        // command can name the next source file or its expected value.
+        const script = String.raw`
+          const answer = require('./invoice.cjs');
+          const adjustment = answer === 42 ? require('./${next}') : undefined;
+          const values = [answer, adjustment].filter(Number.isInteger);
+          require('node:fs').appendFileSync('runs.txt', values.join('/') + '\n');
+          function fail(location, expected, actual) {
+            console.log('setup\n'.repeat(2400));
+            console.log('password=${key}');
+            console.log('AssertionError: mismatch');
+            console.log('  Expected: ' + expected + '\n  Received: ' + actual);
+            console.log('    at calculate (' + location + ')');
+            console.log('${privateLine}');
+            console.log('cleanup\n'.repeat(1800));
+            process.exitCode = 1;
+          }
+          if (answer !== 42) {
+            fail('invoice.cjs:2:1', 42, answer);
+            console.log('expected answer 42');
+          } else if (adjustment !== ${expected}) {
+            fail('${next}:1:1', ${expected}, adjustment);
+          }
+        `;
+        const requests = [];
+        const run = await fixture(browser, verify, {
+          check: script,
+          files: { 'invoice.cjs': entry, [next]: source(3) + '\n' },
+          onInput: (messages) => requests.push(JSON.stringify(messages))
+        });
+        const original = run.history.terminalLogs[0];
+        const retained = (session, log) =>
+          run.retained.read(session, {
+            sessionId: session.id,
+            messageId: log.messageId,
+            logId: log.id
+          }).text;
+        const first = retained(run.history, original);
+        assert.ok(first.includes('invoice.cjs:2:1') && first.includes('Expected: 42'));
+        assert.ok(!first.includes(next) && !first.includes(String(expected)));
+        const request = followUp(run.history, '帮我修好');
+        assert.equal(request.sourceQuotes[0].detail, true);
+        const hasEvidence = (messages, role, ...parts) =>
+          messages.some(
+            (item) => item.role === role && parts.every((part) => JSON.stringify(item.content).includes(part))
+          );
+        const missing = '没有足够的报错信息。';
+        const start = [
+          (messages) =>
+            hasEvidence(messages, 'user', 'invoice.cjs:2:1', 'Expected: 42')
+              ? tool('read_file', { path: 'invoice.cjs' })
+              : missing,
+          (messages) => (hasEvidence(messages, 'tool', './answer.cjs') ? read : missing),
+          (messages) => (hasEvidence(messages, 'tool', source(1)) ? edit(1, 42) : missing),
+          claim
+        ];
+        let fresh = false;
+        const second = [
+          (messages) => {
+            fresh = hasEvidence(messages, 'tool', next + ':1:1', 'Expected: ' + expected, 'Received: 3');
+            return fresh ? tool('read_file', { path: next }) : missing;
+          },
+          (messages) =>
+            hasEvidence(messages, 'tool', source(3))
+              ? tool('edit_file', { path: next, target: source(3), replacement: source(expected) })
+              : missing,
+          claim
+        ];
+        const job = run.job(
+          [...start, ...(interrupted ? [disconnect, disconnect] : second)],
+          copy(run.history)
+        );
+        const result = await job.orchestrator.sendMessage(request);
+        if (interrupted) {
+          run.unfinished(result, '1\n42/3\n');
+          assert.equal(
+            result.checkpoint.project.receipts.find((row) => row.kind === 'test').status,
+            'failed'
+          );
+          assert.equal(run.text(next), source(3) + '\n');
+        }
+        const final = interrupted ? await run.resume(result, second) : result;
+        const log = final.terminalLogs.find((row) => row.exitCode === 1 && row.id !== original.id);
+        assert.ok(log, last(final).content);
+        const detail = retained(final, log);
+        assert.ok(detail.includes(next + ':1:1') && detail.includes('Expected: ' + expected));
+        assert.ok(!log.output.includes(next) && !log.output.includes(String(expected)));
+        assert.ok(
+          fresh,
+          JSON.stringify({
+            runs: run.text('runs.txt'),
+            length: detail.length,
+            summary: log.output.length,
+            position: requests.some((body) => body.includes(next + ':1:1')),
+            value: requests.some((body) => body.includes('Expected: ' + expected))
+          })
+        );
+        for (const output of [first, detail]) {
+          assert.ok(output.includes('password=[REDACTED]') && !output.includes(key));
+          assert.ok(output.includes(privateLine));
+        }
+        for (const content of requests) assert.ok(!content.includes(key) && !content.includes(privateLine));
+        run.passed(final, '1\n42/3\n42/' + expected + '\n');
+        assert.deepEqual(
+          final.terminalLogs.map((row) => row.exitCode),
+          [0, 1, 1]
+        );
+        assert.equal(run.text(next), source(expected) + '\n');
+        assert.equal(run.text('invoice.cjs'), entry);
+        assert.equal(run.text('check.cjs'), script);
+        // A resumed task has one assistant message on either side of the interruption.
+        const actions = final.messages
+          .slice(run.history.messages.length)
+          .flatMap((item) => item.toolCalls ?? []);
+        assert.deepEqual(
+          actions.map((call) => [call.name, call.args.path ?? call.args.customCommand]),
+          [
+            ['read_file', 'invoice.cjs'],
+            ['read_file', 'answer.cjs'],
+            ['edit_file', 'answer.cjs'],
+            ['verify_project', 'npm test'],
+            ['read_file', next],
+            ['edit_file', next],
+            ['verify_project', 'npm test']
+          ]
+        );
+      }
+    );
   }
 
   test('18. diagnosis from long output finds the omitted location for a short repair request without manual quoting', async ({
@@ -416,6 +566,31 @@ module.exports = function registerQuotedRechecks({
     assert.equal(calls.length, 2);
     assert.equal(run.text('answer.cjs'), source(42) + '\n');
     assert.equal(run.text('runs.txt'), '1\n42\n');
+  });
+
+  test('18. local repair checks each changed batch before asking the model for more edits', async ({
+    browser
+  }) => {
+    const run = await fixture(browser);
+    const observed = [];
+    const afterEdit = (result) => (messages, tools) => {
+      const check = messages.at(-2)?.tool_calls?.[0]?.function;
+      observed.push({
+        runs: run.text('runs.txt'),
+        tool: check?.name,
+        response: messages.at(-1)?.role,
+        editing: tools.some((tool) => tool.function.name === 'edit_file')
+      });
+      return result;
+    };
+    const result = await run.repair([read, edit(1, 41), afterEdit(read), edit(41, 42), afterEdit(claim)], {
+      ai: { modelMode: 'bundled' }
+    });
+    run.passed(result, '1\n41\n42\n');
+    assert.deepEqual(observed, [
+      { runs: '1\n41\n', tool: 'verify_project', response: 'tool', editing: true },
+      { runs: '1\n41\n42\n', tool: 'verify_project', response: 'tool', editing: false }
+    ]);
   });
 
   test('18. quoted recheck runs the original command after an edit even if the model declares success', async ({

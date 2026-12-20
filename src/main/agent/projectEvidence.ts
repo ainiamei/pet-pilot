@@ -174,13 +174,23 @@ export function linkedCheckOutput(session: AgentSession, receipt: ProjectReceipt
 }
 
 /** Use tool messages, not higher-priority instructions, for untrusted diagnostic text. */
-export function failureMessages(session: AgentSession, receipts: ProjectReceipt[]) {
+export function failureMessages(
+  session: AgentSession,
+  receipts: ProjectReceipt[],
+  outputs?: Map<string, Record<string, unknown>>
+) {
   return receipts.slice(-3).flatMap((receipt) => {
     const linked = linkedCheckOutput(session, receipt);
     if (!linked) return [];
     const { log, call } = linked;
     const id = 'check_' + log.id;
     const output = extractErrorDiagnostics(sanitizeCommandText(log.output), 2600);
+    const result = {
+      role: 'tool',
+      tool_call_id: id,
+      content: failureHeader(receipt) + '\n' + output
+    };
+    if (log.detail?.diagnostic) outputs?.set(log.id, result);
     return [
       {
         role: 'assistant',
@@ -196,20 +206,19 @@ export function failureMessages(session: AgentSession, receipts: ProjectReceipt[
           }
         ]
       },
-      {
-        role: 'tool',
-        tool_call_id: id,
-        content:
-          '上次' +
-          receipt.label +
-          '失败，退出码 ' +
-          log.exitCode +
-          (receipt.tests ? '\n' + testCounts(receipt.tests) : '') +
-          '\n' +
-          output
-      }
+      result
     ];
   });
+}
+
+export function failureHeader(receipt: ProjectReceipt) {
+  return (
+    '上次' +
+    receipt.label +
+    '失败，退出码 ' +
+    receipt.exitCode +
+    (receipt.tests ? '\n' + testCounts(receipt.tests) : '')
+  );
 }
 
 export function repairPaths(name: string, args: Record<string, unknown>, cwd: string) {

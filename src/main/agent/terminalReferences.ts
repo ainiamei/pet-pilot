@@ -3,10 +3,11 @@ import {
   changedTerminal,
   terminalRecord,
   terminalQuoteProof,
-  terminalText
+  terminalText,
+  type TerminalRange
 } from '../../shared/terminalQuote';
 import type { TerminalQuote } from '../../shared/sourceQuote';
-import type { AgentSession } from '../../shared/types';
+import type { AgentSession, TerminalLogRecord } from '../../shared/types';
 import type { TerminalDetailReader } from '../store/terminalDetails';
 import { sanitizeCommandText } from './commandOutput';
 
@@ -24,6 +25,39 @@ export function verifiedTerminalQuote(
     if (!suggested || suggested.start !== quote.start || suggested.end !== quote.end)
       throw new Error(changedTerminal);
   }
+  const result = verifiedExcerpt(session, log, quote, details);
+  if (createHash('sha256').update(result.payload).digest('hex') !== quote.digest)
+    throw new Error(changedTerminal);
+  return result;
+}
+
+/** Only the range chosen at capture time can supplement a failed recheck.
+ * Never substitute a slice of the short summary when local retention expires. */
+export function retainedDiagnostic(
+  session: AgentSession,
+  log: TerminalLogRecord,
+  details: TerminalDetailReader
+) {
+  const range = log.detail?.diagnostic;
+  if (!log.messageId || !range) return;
+  const target: TerminalRange = {
+    sessionId: session.id,
+    messageId: log.messageId,
+    logId: log.id,
+    detail: true,
+    start: range.start,
+    end: range.end
+  };
+  if (terminalRecord(session, target) !== log) return;
+  return verifiedExcerpt(session, log, target, details).text;
+}
+
+function verifiedExcerpt(
+  session: AgentSession,
+  log: TerminalLogRecord,
+  quote: TerminalRange,
+  details?: TerminalDetailReader
+) {
   const extended = quote.detail ? details?.read(session, quote) : undefined;
   if (
     quote.detail &&
@@ -34,8 +68,6 @@ export function verifiedTerminalQuote(
   )
     throw new Error(changedTerminal);
   const result = terminalQuoteProof(session, quote, extended?.text);
-  if (createHash('sha256').update(result.payload).digest('hex') !== quote.digest)
-    throw new Error(changedTerminal);
   // A selection can omit a secret's prefix. Check the whole source, including
   // legacy summaries that were written before the current filtering rules.
   const source = extended?.text ?? terminalText(log.output);

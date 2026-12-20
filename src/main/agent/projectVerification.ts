@@ -1,3 +1,5 @@
+import { isTerminalDetail, validDetailText } from '../../shared/terminalDetail';
+import type { TerminalDetailReader } from '../store/terminalDetails';
 import { testIssue } from '../../shared/testEvidence';
 import { failedTests, maskedTestFailure, requiresEveryTest, restoreTestReport } from './testOutcome';
 import { createHash } from 'node:crypto';
@@ -24,6 +26,7 @@ import type { VerifyCheckKind } from './tools/codexVerifyAndReview';
 
 type Kind = ProjectReceipt['kind'];
 type CheckState = NonNullable<TaskCheckpoint['project']>;
+const MAX_RECHECKS = 3;
 const labels: Record<Kind, string> = {
   typecheck: '类型检查',
   build: '项目构建',
@@ -278,6 +281,46 @@ interface RunningCheck {
   controller: AbortController;
 }
 
+// Only a rejected run can use the complete local record to recover a clipped
+// transcript. Never infer a passing result or statistics from a partial log.
+function restoreReport(
+  receipt: ProjectReceipt,
+  log: TerminalLogRecord,
+  session: AgentSession,
+  details?: TerminalDetailReader
+) {
+  if (restoreTestReport(receipt, log)) return true;
+  if (
+    !details ||
+    receipt.kind !== 'test' ||
+    receipt.status !== 'failed' ||
+    log.exitCode <= 0 ||
+    log.tests !== undefined ||
+    !log.output.includes('…（已省略中间输出）…') ||
+    !log.messageId ||
+    !receipt.inputs ||
+    typeof log.checkStamp !== 'string' ||
+    checkStamp(log, receipt.inputs, log.checkStamp.startsWith('all:')) !== log.checkStamp ||
+    !isTerminalDetail(log.detail) ||
+    log.detail.truncated
+  )
+    return false;
+  try {
+    const detail = details.read(session, { sessionId: session.id, messageId: log.messageId, logId: log.id });
+    if (
+      detail.truncated !== false ||
+      !validDetailText(detail.text) ||
+      detail.text.length !== log.detail.length ||
+      createHash('sha256').update(detail.text).digest('hex') !== log.detail.digest
+    )
+      return false;
+    if (!restoreTestReport(receipt, { ...log, output: detail.text })) return false;
+    return !testIssue(receipt.tests) || failedTests(receipt.tests);
+  } catch {
+    return false;
+  }
+}
+
 /** Only process exit records from the current turn or its checkpoint can satisfy a check. */
 export class ProjectVerification {
   private readonly required: Requirement[];
@@ -334,21 +377,75 @@ export class ProjectVerification {
     binding.targets.assertCurrent();
     const revisions = this.state.receipts.find((row) => row.key === key)?.recheckRevisions ?? [];
     const revision = binding.targets.revision(binding.checkpoint);
-    if (revision && revisions.length < 3 && !revisions.includes(revision)) return revision;
+    if (revision && revisions.length < MAX_RECHECKS && !revisions.includes(revision)) return revision;
   }
 
   coverageIssue(command: string, tests: CheckEvent['tests']) {
-    const previous = this.quoted.get(keyFor(this.state.cwd, command))?.before.tests;
-    if (
-      previous &&
-      !previous.incomplete &&
-      (!tests ||
-        tests.passed + tests.failed < previous.passed + previous.failed ||
-        tests.skipped > previous.skipped ||
-        tests.todo > previous.todo)
-    ) {
-      return '复验用例统计缺失、实际执行数量减少或新增了跳过项。';
+    const key = keyFor(this.state.cwd, command);
+    const target = this.quoted.get(key);
+    if (!target) return;
+    const receipt = this.state.receipts.find((row) => row.key === key);
+    const reports = [
+      target.before.tests,
+      ...(receipt?.priorRechecks ?? []).map((row) => row.tests),
+      receipt?.tests
+    ];
+    for (const prior of reports) {
+      if (
+        prior &&
+        !prior.incomplete &&
+        (!tests ||
+          tests.passed + tests.failed < prior.passed + prior.failed ||
+          tests.skipped > prior.skipped ||
+          tests.todo > prior.todo)
+      )
+        return '复验用例统计缺失、实际执行数量减少或新增了跳过项。';
     }
+  }
+
+  /** Re-link each previous revision to the same command before using its coverage on restart. */
+  private restoreRechecks(
+    row: ProjectReceipt,
+    command: string,
+    session: AgentSession,
+    details?: TerminalDetailReader
+  ) {
+    const previous = row.priorRechecks ?? [];
+    const revisions = row.recheckRevisions;
+    if (
+      !Array.isArray(previous) ||
+      !Array.isArray(revisions) ||
+      revisions.length > MAX_RECHECKS ||
+      previous.length !== revisions.length - 1
+    )
+      return false;
+    // A second edit can invalidate the latest attempt just before a disconnect.
+    // Its result no longer proves success, but its test counts still matter.
+    const stale = row.status === 'stale';
+    const ids = new Set(stale ? [] : [row.terminalLogId]);
+    for (const item of stale ? [...previous, row] : previous) {
+      if (!item?.terminalLogId || ids.has(item.terminalLogId) || !Number.isSafeInteger(item.exitCode))
+        return false;
+      ids.add(item.terminalLogId);
+      const prior: ProjectReceipt = {
+        ...row,
+        terminalLogId: item.terminalLogId,
+        outputDigest: item.outputDigest,
+        exitCode: item.exitCode,
+        tests: item.tests,
+        status: item.exitCode === 0 ? 'passed' : 'failed'
+      };
+      const linked = linkedCheckOutput(session, prior);
+      if (
+        !linked ||
+        linked.log.command !== command ||
+        projectPath(linked.log.cwd) !== this.state.cwd ||
+        !restoreReport(prior, linked.log, session, details)
+      )
+        return false;
+      item.tests = prior.tests;
+    }
+    return true;
   }
 
   nextRecheck() {
@@ -591,13 +688,22 @@ export class ProjectVerification {
   }
 
   /** Unknown exits block the entire batch, even if another tool uses a command alias. */
-  reviewInputs(restarting?: AgentSession) {
+  reviewInputs(restarting?: AgentSession, details?: TerminalDetailReader) {
     if (this.script) return false;
     if (this.recheck) {
       try {
         this.recheck.targets.assertCurrent();
         for (const row of this.state.receipts) {
-          if (row.status !== 'passed' || !this.activeRecheck(row.key)) continue;
+          const target = this.activeRecheck(row.key);
+          if (!target) continue;
+          if (
+            restarting &&
+            row.exitCode !== undefined &&
+            !this.restoreRechecks(row, target.command, restarting, details)
+          ) {
+            throw new Error('先前复验记录缺失或用例统计不匹配，请核对后重试。');
+          }
+          if (row.status !== 'passed') continue;
           const { targets, checkpoint } = this.recheck;
           const revision = targets.revision(checkpoint);
           const linked = linkedCheckOutput(restarting ?? targets.session, row);
@@ -610,7 +716,7 @@ export class ProjectVerification {
             this.coverageIssue(linked.log.command, linked.log.tests) ||
             !revision ||
             row.recheckRevisions?.at(-1) !== revision ||
-            linked.log.command !== this.quoted.get(row.key)?.command
+            linked.log.command !== target.command
           ) {
             throw new Error('复验结果与修复后的文件或命令记录不匹配。');
           }
@@ -634,7 +740,7 @@ export class ProjectVerification {
         (receipt.status === 'passed' || (receipt.status === 'failed' && receipt.exitCode !== undefined))
       ) {
         const linked = linkedCheckOutput(restarting, receipt);
-        if (!receipt.inputs || !linked || !restoreTestReport(receipt, linked.log)) {
+        if (!receipt.inputs || !linked || !restoreReport(receipt, linked.log, restarting, details)) {
           receipt.status = 'stale';
           receipt.uncertain = true;
           receipt.detail = '原执行日志与检查记录不匹配，已暂停自动重试。';
@@ -765,6 +871,11 @@ export class ProjectVerification {
       target && event.status === 'passed' ? this.coverageIssue(event.command, tests) : undefined;
     const status =
       event.status === 'passed' && (event.exitCode !== 0 || issue || coverageIssue) ? 'failed' : event.status;
+    let priorRechecks = prior?.priorRechecks;
+    if (target && prior?.exitCode !== undefined) {
+      const { terminalLogId, outputDigest, exitCode, tests } = prior;
+      priorRechecks = [...(priorRechecks ?? []), { terminalLogId, outputDigest, exitCode, tests }];
+    }
     const receipt: ProjectReceipt = {
       key,
       inProject: cwd === this.state.cwd,
@@ -775,6 +886,7 @@ export class ProjectVerification {
       durationMs: event.durationMs,
       tests,
       ...(revisions && { recheckRevisions: revisions }),
+      ...(priorRechecks && { priorRechecks }),
       detail: issue ?? coverageIssue ?? event.detail
     };
     const { log } = event;

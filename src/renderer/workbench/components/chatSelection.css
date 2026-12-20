@@ -1,7 +1,13 @@
 .chat-scroll,
+.chat-scroll summary,
 .chat-scroll .approval-detail {
   -webkit-user-select: text;
   user-select: text;
+}
+
+/* In Chromium, native link dragging otherwise takes precedence over text selection. */
+.chat-scroll .md-content a {
+  -webkit-user-drag: none;
 }
 
 .chat-selection-actions {

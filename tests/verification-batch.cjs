@@ -16,12 +16,14 @@ buildSync({
   stdin: {
     contents: [
       "export { checkFollowUp, checkQuestion, linkedCheckIntent } from './src/shared/checkFollowUp';",
+      "export { SessionArchive } from './src/main/store/sessionArchive';",
       "export { TerminalDetails } from './src/main/store/terminalDetails';",
       "export { checkRequestProblem } from './src/main/agent/checkFollowUpGuard';",
       "export { DurableTasks } from './src/main/agent/durableTasks';",
       "export { parseSourceQuotes } from './src/shared/sourceQuote';",
       "export { requiresEveryTest, verifiedTestReply, withdrawnCheckReply } from './src/main/agent/testOutcome';",
       "export { combineTests, testIssue } from './src/shared/testEvidence';",
+      "export { recordPlannedEdits } from './src/main/agent/editEvidence';",
       "export { ProjectVerification, commandKind } from './src/main/agent/projectVerification';",
       "export { bindQuotedChecks, quotedCheckIntent } from './src/main/agent/quotedChecks';",
       "export { executeVerifyProject, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
@@ -42,6 +44,7 @@ const {
   checkQuestion,
   linkedCheckIntent,
   TerminalDetails,
+  SessionArchive,
   DurableTasks,
   parseSourceQuotes,
   executeVerifyProject,
@@ -53,6 +56,7 @@ const {
   combineTests,
   testIssue,
   ProjectVerification,
+  recordPlannedEdits,
   commandKind,
   bindQuotedChecks,
   quotedCheckIntent
@@ -515,6 +519,39 @@ test('quoted rechecks reject legacy, redirected, masked or untrusted command rec
   assert.throws(bind, /目录/);
 });
 
+test('cross-file repairs guard previous sources and count only net changes', () => {
+  const { bind, checkpoint, file, step } = quotedFixture();
+  const { project, recheck } = bind();
+  const requirements = { outputs: [], minimumOutputs: 0, preserve: [], effects: [] };
+  const first = file('a.ts');
+  const second = file('b.ts');
+  fs.writeFileSync(first, 'before');
+  fs.writeFileSync(second, 'before');
+  function edit(path, content) {
+    const edits = [{ path, content }];
+    const preserve = recheck.prepare(edits, checkpoint.fileOutputs);
+    recordPlannedEdits(checkpoint, requirements, edits, () => {}).forEach(preserve);
+    fs.writeFileSync(path, content);
+    project.invalidate(true);
+  }
+  edit(first, 'changed');
+  assert.equal(project.nextRecheck(), step.command);
+  project.record({ ...step, status: 'pending' });
+  project.record({ ...step, status: 'failed', exitCode: 1 });
+  fs.writeFileSync(first, 'external');
+  assert.throws(() => edit(second, 'changed'), /其他变化/);
+  assert.equal(fs.readFileSync(second, 'utf8'), 'before');
+  assert.equal(project.nextRecheck(), undefined);
+  fs.writeFileSync(first, 'changed');
+  edit(first, 'before');
+  assert.equal(project.nextRecheck(), undefined);
+  edit(second, 'changed');
+  assert.equal(project.nextRecheck(), step.command);
+  edit(first, 'changed');
+  edit(second, 'before');
+  assert.equal(project.nextRecheck(), undefined, 'restored files must not unlock the same attempt');
+});
+
 test('quoted repairs require changed source bytes, exact arguments and only one attempt per revision', () => {
   const command = 'npm test -- "two  spaces"';
   const { bind, file, step, checkpoint } = quotedFixture(command);
@@ -578,12 +615,267 @@ test('a quoted failing suite cannot go green by dropping statistics, running few
   }
 });
 
+function repairBatch(initial = counts(0, 1)) {
+  const { bind, session, file, step, checkpoint } = quotedFixture('npm test', initial);
+  const details = new TerminalDetails(path.join(scratch, randomUUID()), {
+    isEncryptionAvailable: () => false
+  });
+  const archive = new SessionArchive(path.join(scratch, randomUUID()));
+  let active = bind();
+  function edit(name) {
+    const source = file(name);
+    fs.writeFileSync(source, 'before');
+    const edits = [{ path: source, content: 'after' }];
+    const preserve = active.recheck.prepare(edits, checkpoint.fileOutputs);
+    const requirements = { outputs: [], minimumOutputs: 0, preserve: [], effects: [] };
+    recordPlannedEdits(checkpoint, requirements, edits, () => {}).forEach(preserve);
+    fs.writeFileSync(source, 'after');
+    active.project.invalidate(true);
+    assert.equal(active.project.nextRecheck(), step.command);
+  }
+  function run(tests, exitCode, output = 'test result') {
+    const { project } = active;
+    assert.ok(project.record({ ...step, status: 'pending' }));
+    const issue = project.coverageIssue(step.command, tests);
+    const log = {
+      ...step,
+      id: randomUUID(),
+      messageId: randomUUID(),
+      toolIndex: 0,
+      toolId: randomUUID(),
+      timestamp: Date.now(),
+      tests,
+      exitCode,
+      output
+    };
+    session.messages.push({
+      id: log.messageId,
+      role: 'assistant',
+      toolCalls: [{ id: log.toolId, name: 'verify_project' }]
+    });
+    session.terminalLogs.unshift(log);
+    assert.ok(project.record({ ...step, status: exitCode ? 'failed' : 'passed', exitCode, tests, log }));
+    return { log, issue };
+  }
+  function restore(reader = details) {
+    archive.store({
+      ...session,
+      checkpoint,
+      title: 'repair',
+      createdAt: 1,
+      updatedAt: 2,
+      screenActions: [],
+      fileDiffs: [],
+      messages: session.messages.map((message) => ({ content: '', createdAt: 1, ...message }))
+    });
+    const saved = archive.read(session.id);
+    assert.deepEqual(saved.checkpoint, JSON.parse(JSON.stringify(checkpoint)));
+    Object.assign(checkpoint, saved.checkpoint);
+    Object.assign(session, saved);
+    active = bind();
+    return active.project.reviewInputs(session, reader);
+  }
+  return {
+    session,
+    checkpoint,
+    details,
+    edit,
+    run,
+    restore,
+    current: () => active,
+    row: () => active.project.rows()[0]
+  };
+}
+
+function counts(passed, failed, skipped = 0, todo = 0) {
+  return { total: passed + failed + skipped + todo, passed, failed, skipped, todo, cancelled: 0 };
+}
+
+for (const resume of [false, true]) {
+  test(
+    'a second file repair retains the largest prior execution count' + (resume ? ' across restart' : ''),
+    () => {
+      for (const report of [counts(1, 0), counts(5, 0), undefined]) {
+        const batch = repairBatch();
+        batch.edit('a.cjs');
+        batch.run(counts(4, 1), 1);
+        if (resume) assert.equal(batch.restore(), false);
+        batch.edit('b.cjs');
+        const { issue } = batch.run(report, 0);
+        const enough = report?.passed === 5;
+        assert.equal(batch.row().status, enough ? 'passed' : 'failed');
+        assert.equal(batch.row().recheck.tests.total, 1);
+        if (enough) {
+          assert.equal(issue, undefined);
+          assert.equal(batch.restore(), false);
+          assert.equal(batch.row().status, 'passed');
+        } else {
+          assert.match(issue, /统计/);
+          assert.match(batch.row().detail, /统计/);
+        }
+      }
+    }
+  );
+}
+
+test('a checkpoint saved after editing B still checks the superseded A receipt', () => {
+  for (const changed of [false, true]) {
+    const batch = repairBatch();
+    batch.edit('a.cjs');
+    const { log } = batch.run(counts(4, 1), 1);
+    batch.edit('b.cjs');
+    if (changed) log.tests = counts(0, 1);
+    assert.equal(batch.restore(), changed);
+    if (!changed) {
+      assert.match(batch.run(counts(1, 0), 0).issue, /统计/);
+      assert.equal(batch.row().status, 'failed');
+    }
+  }
+});
+
+test('later revisions cannot reintroduce skipped or pending tests removed by the first fix', () => {
+  for (const report of [counts(5, 0, 1, 0), counts(5, 0, 0, 1)]) {
+    const batch = repairBatch(counts(0, 1, 1, 1));
+    batch.edit('a.cjs');
+    batch.run(counts(4, 1), 1);
+    batch.edit('b.cjs');
+    assert.match(batch.run(report, 0).issue, /统计/);
+    assert.equal(batch.row().status, 'failed');
+  }
+});
+
+test('a third repair preserves earlier coverage and verifies the saved receipts', () => {
+  for (const damage of ['none', 'earlier log', 'earlier receipt', 'missing history']) {
+    const batch = repairBatch();
+    batch.edit('a.cjs');
+    const { log } = batch.run(counts(4, 1), 1);
+    batch.edit('b.cjs');
+    batch.run(counts(1, 1), 1);
+    if (damage === 'earlier log') log.tests = counts(0, 1);
+    if (damage === 'earlier receipt')
+      batch.checkpoint.project.receipts[0].priorRechecks[0].tests = counts(0, 1);
+    if (damage === 'missing history') delete batch.checkpoint.project.receipts[0].priorRechecks;
+    const interrupted = batch.restore();
+    if (damage !== 'none') {
+      assert.equal(interrupted, true, damage);
+      assert.equal(batch.row().status, 'stale');
+    } else {
+      assert.equal(interrupted, false);
+      batch.edit('c.cjs');
+      assert.match(batch.run(counts(2, 0), 0).issue, /统计/);
+      assert.equal(batch.row().status, 'failed');
+    }
+  }
+});
+
+test('only the current failed attempt can contribute a verified diagnostic at inference time', () => {
+  const batch = repairBatch();
+  const { session, checkpoint, details } = batch;
+  batch.edit('source.ts');
+  const { log } = batch.run(counts(1, 1), 1, 'short summary');
+  const excerpt = 'AssertionError: incorrect amount\n  Expected: 150\n  Received: 5';
+  details.retain(session, log, { text: 'unrelated\n' + excerpt + '\nprivate line', truncated: false });
+  const output = { role: 'tool', tool_call_id: log.toolId, content: log.output };
+  const history = [{ ...output }, output];
+  const outputs = new Map([[log.id, output]]);
+  const request = (messages = history) => {
+    const out = messages.slice();
+    const { recheck, project } = batch.current();
+    recheck.attachDiagnostics(
+      messages,
+      out,
+      outputs,
+      project.confirmedFailures(session),
+      checkpoint,
+      details
+    );
+    return out;
+  };
+  assert.equal(request()[0].content, log.output, 'a reused call ID is not sufficient');
+  assert.ok(request()[1].content.endsWith(excerpt));
+  assert.ok(!JSON.stringify(request()).includes('unrelated'));
+  assert.ok(!JSON.stringify(request()).includes('private line'));
+  assert.ok(!JSON.stringify({ history, session, checkpoint }).includes(excerpt.split('\n')[0]));
+  const compacted = request([]);
+  assert.deepEqual(
+    compacted.map((item) => item.role),
+    ['assistant', 'tool']
+  );
+  assert.equal(compacted[0].tool_calls[0].id, compacted[1].tool_call_id);
+  assert.ok(compacted[1].content.endsWith(excerpt));
+  const range = log.detail.diagnostic;
+  range.start++;
+  assert.deepEqual(request(), history);
+  range.start--;
+  assert.ok(request()[1].content.endsWith(excerpt));
+  fs.writeFileSync(checkpoint.fileOutputs[0].path, 'external');
+  assert.deepEqual(request(), history);
+});
+
+test('resume only a known failed clipped check with a verified complete local record', () => {
+  const clipped = 'start\n…（已省略中间输出）…\nend';
+  for (const scenario of [
+    'full',
+    'counts',
+    'inconsistent',
+    'missing',
+    'truncated',
+    'reader clipped',
+    'wrong bytes',
+    'zero exit',
+    'wrong stamp'
+  ]) {
+    const batch = repairBatch();
+    batch.edit('a.cjs');
+    const { log } = batch.run(undefined, scenario === 'zero exit' ? 0 : 1, clipped);
+    const diagnostic =
+      scenario === 'counts'
+        ? 'Tests: 1 failed, 4 passed, 5 total'
+        : scenario === 'inconsistent'
+          ? 'Tests: 1 failed, 3 total'
+          : 'AssertionError: wrong tax';
+    const text = 'start\n' + 'progress\n'.repeat(1000) + diagnostic + '\nend';
+    if (scenario !== 'missing')
+      batch.details.retain(batch.session, log, { text, truncated: scenario === 'truncated' });
+    if (scenario === 'wrong stamp') log.checkStamp = 'check:bad';
+    const reader =
+      scenario === 'wrong bytes'
+        ? { read: () => ({ text: text.replace('start', 'other'), truncated: false }) }
+        : scenario === 'reader clipped'
+          ? { read: () => ({ text, truncated: true }) }
+          : batch.details;
+    const interrupted = batch.restore(reader);
+    if (scenario === 'full' || scenario === 'counts') {
+      assert.equal(interrupted, false, scenario);
+      assert.equal(batch.row().status, 'failed');
+      if (scenario === 'counts') assert.deepEqual(batch.row().tests, counts(4, 1));
+      batch.edit('b.cjs');
+      batch.run(counts(5, 0), 0);
+      assert.equal(batch.row().status, 'passed');
+      assert.equal(batch.restore(), false);
+      assert.ok(!JSON.stringify(batch.checkpoint).includes('wrong tax'));
+    } else {
+      assert.equal(interrupted, true, scenario);
+      assert.equal(batch.row().status, 'stale', scenario);
+    }
+  }
+});
+
 test('a cancelled quoted recheck cannot restart before launch or after a live interruption', () => {
-  for (const note of ['不用重跑了', '停止复验', '取消这条命令', 'do not rerun it']) {
+  for (const note of [
+    '不用重跑了',
+    '停止复验',
+    '先别重跑，先看日志。',
+    '不要再运行 npm test，先看 A 为什么失败。',
+    '取消这条命令',
+    'do not rerun it'
+  ]) {
     const { bind, step } = quotedFixture('npm test', undefined, '重跑这条命令');
     const { project } = bind();
     assert.equal(project.nextRecheck(), step.command);
     const watch = project.watchCommand(step.command, step.cwd);
+    assert.equal(project.withdrawRunning('如果我说先别重跑，先看日志会怎样？', 'example'), false);
+    assert.equal(project.withdrawRunning('不要再运行 npm test，是否会影响其他检查？', 'question'), false);
     assert.ok(project.withdrawRunning(note, 'note'), note);
     assert.ok(watch.signal.aborted);
     watch.close();

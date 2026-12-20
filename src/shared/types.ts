@@ -279,6 +279,8 @@ export interface ProjectCheck {
 export interface ProjectReceipt extends ProjectCheck {
   /** Content digests already checked for this quoted repair, including before interruption. */
   recheckRevisions?: string[];
+  /** Earlier attempts keep only their linked log references and test counts, never output text. */
+  priorRechecks?: Pick<ProjectReceipt, 'terminalLogId' | 'outputDigest' | 'exitCode' | 'tests'>[];
   withdrawnBy?: string;
   terminalLogId?: string;
   outputDigest?: string;

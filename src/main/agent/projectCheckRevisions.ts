@@ -23,6 +23,21 @@ const names: Array<[VerifyCheckKind, RegExp]> = [
   ['typecheck', /^(?:类型检查|类型校验|type[- ]?check(?:ing)?)$/iu]
 ];
 
+/** Keep a leading stop separate from a follow-up question about the failure.
+ * Explanations, quoted examples and conditional requests must stay intact. */
+export function separateStopRequest(text: string) {
+  if (
+    !/^\s*(?:请|先|暂时|现在|这次|立即|马上)*(?:别|不要|取消|停止|暂停|无需|不再|不必|不用|禁止|跳过)/u.test(
+      text
+    )
+  )
+    return text;
+  return text.replace(
+    /^([^，,；;。！？!?\n“「"\x60]+)[，,；;]\s*(?=(?:请|先|帮我|只)*(?:看|查|检查|分析|排查|解释|告诉我|说明))/u,
+    '$1。'
+  );
+}
+
 /** Interpret only user directives. Never derive an executable from a model call or a tool result. */
 export function checkAmendments(
   instruction: string,
@@ -51,7 +66,7 @@ export function checkAmendments(
   const amendments: Amendment[] = [];
   // Keep the second half of a quoted example or hypothetical out of the directive parser too.
   let withdrawn = false;
-  const text = instruction
+  const text = separateStopRequest(instruction)
     .replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/gu, '…')
     .replace(/“[^”]*[，,；;][^”]*”|「[^」]*[，,；;][^」]*」|"[^"]*[，,；;][^"]*"/gu, '…')
     .replace(/\.(?=\s+[A-Z])/gu, '。');

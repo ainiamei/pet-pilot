@@ -77,7 +77,8 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   assert.ok(await js("!!document.querySelector('.md-code-pre code')"), errors.join('\n'));
   const select = async (selector, expected) => {
     const rect = await js(`(() => {
-        const node=document.querySelector('${selector}').firstChild;
+        const root=document.querySelector('${selector}');
+        const node=document.createTreeWalker(root,NodeFilter.SHOW_TEXT).nextNode();
         const range=document.createRange();
         range.setStart(node,0);
         range.setEnd(node,${expected.length});
@@ -117,15 +118,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
       return { x:rect.x+rect.width/2,y:rect.y+rect.height/2 };
     })()`);
     const before = copied.length;
-    for (const type of ['mousePressed', 'mouseReleased']) {
-      await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
-        type,
-        ...point,
-        button: 'left',
-        buttons: type === 'mousePressed' ? 1 : 0,
-        clickCount: 1
-      });
-    }
+    await clickPoint(wc, point);
     for (let i = 0; i < 100 && copied.length === before; i++) await delay(15);
     assert.deepEqual(copied.slice(before), ['回复可以复']);
     assert.equal(await js('String(window.getSelection())'), '回复可以复');
@@ -139,6 +132,8 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
     await copy('.copy-code-btn', code);
     await checkRewindMenu(wc, js);
     await checkStreamingSelection(wc, js, select, copy);
+    await checkLinkSelection(wc, js, select, copy);
+    await checkSummarySelection(wc, js, select, copy);
   } finally {
     wc.debugger.detach();
   }
@@ -164,6 +159,105 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   await require('./chat-progress.cjs')(win, root, scratch, copied);
   await require('./chat-find.cjs')(win, root, scratch);
 };
+
+async function clickPoint(wc, point) {
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
+      type,
+      ...point,
+      button: 'left',
+      buttons: type === 'mousePressed' ? 1 : 0,
+      clickCount: 1
+    });
+  }
+}
+
+async function checkSummarySelection(wc, js, select, copy) {
+  const message = {
+    id: 'summaries',
+    role: 'assistant',
+    content: '<think>示例</think>示例回复。',
+    runStatus: 'answered',
+    thinkingBlocks: [{ type: 'thinking', thinking: '示例' }],
+    toolCalls: [{ id: 'read', name: 'read_file', args: { path: 'source.ts' }, status: 'done' }]
+  };
+  await js('window.showChecks(' + JSON.stringify(message) + ')');
+  for (const [selector, prefix] of [
+    ['.turn-activity > summary > span', '执行记录'],
+    ['.thinking-disclosure > summary', '💭 思考过程'],
+    ['.think-details > summary', '💭 模型思考']
+  ]) {
+    for (let i = 0; i < 100 && !(await js(`!!document.querySelector('${selector}')`)); i++) await delay(15);
+    const isOpen = () => js(`document.querySelector('${selector}').closest('details').open`);
+    await select(selector, prefix);
+    for (let i = 0; i < 100 && !(await js("!!document.querySelector('.chat-copy-selection')")); i++)
+      await delay(15);
+    await copy('.chat-copy-selection', prefix);
+    assert.equal(await isOpen(), false, selector);
+    const summary = selector.split(' > span')[0];
+    await activateWithEnter(wc, js, summary);
+    assert.equal(await isOpen(), true, summary);
+    await activateWithEnter(wc, js, summary);
+    assert.equal(await isOpen(), false, summary);
+  }
+  console.log('PASS Drag selection copies disclosure headings without toggling them. Enter still toggles.');
+}
+
+async function checkLinkSelection(wc, js, select, copy) {
+  const link = 'https://example.invalid/docs';
+  const url = 'https://example.invalid/report';
+  const file = '/private/交付测试结果.pdf';
+  const message = {
+    id: 'links',
+    role: 'assistant',
+    content: '[在线开发手册](' + link + ')\n\n' + url,
+    runStatus: 'answered',
+    artifacts: [file]
+  };
+  const opens = [];
+  const open = (_event, target) => opens.push(target);
+  ipcMain.on('pilot:open-external', open);
+  ipcMain.handle('pilot:reveal-artifact', (_event, target) => {
+    opens.push(target);
+    return true;
+  });
+  const assertOpened = async (target) => {
+    for (let i = 0; i < 100 && !opens.length; i++) await delay(15);
+    assert.deepEqual(opens.splice(0), [target]);
+  };
+  try {
+    await js('window.showChecks(' + JSON.stringify(message) + ')');
+    for (let i = 0; i < 100 && !(await js("document.querySelectorAll('.md-content a').length===2")); i++)
+      await delay(15);
+    for (const [selector, text, target] of [
+      ['.md-content a[href$="/docs"]', '在线开发', link],
+      ['.md-content a[href$="/report"]', 'https://example', url],
+      ['.chat-artifact-links[aria-label="交付文件"] button', '交付测试', { sessionId: 'chat', file }]
+    ]) {
+      await select(selector, text);
+      assert.equal(await js("document.queryCommandEnabled('copy')"), true);
+      for (let i = 0; i < 100 && !(await js("!!document.querySelector('.chat-copy-selection')")); i++)
+        await delay(15);
+      await copy('.chat-copy-selection', text);
+      assert.deepEqual(opens, [], 'Selecting text must not open the link or file');
+      await activateWithEnter(wc, js, selector);
+      await assertOpened(target);
+      const center = await js(`(() => {
+        getSelection().removeAllRanges();
+        const rect = document.querySelector('${selector}').getBoundingClientRect();
+        return {x:rect.x+rect.width/2,y:rect.y+rect.height/2};
+      })()`);
+      await clickPoint(wc, center);
+      await assertOpened(target);
+    }
+  } finally {
+    ipcMain.off('pilot:open-external', open);
+    ipcMain.removeHandler('pilot:reveal-artifact');
+  }
+  console.log(
+    'PASS Drag selection copies link labels, URLs and filenames without activating them. Enter and clicks still open them.'
+  );
+}
 
 async function activateWithEnter(wc, js, selector) {
   await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
