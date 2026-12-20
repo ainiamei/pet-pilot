@@ -5376,8 +5376,39 @@ if (mode === 'session') {
     fs.mkdirSync(docWs, { recursive: true });
     scaffoldCodexProject(docWs);
 
-    const report = runPetPilotDoctor(docWs, { userHome: docHome, env: { ...process.env, OPENAI_API_KEY: 'sk-test-redacted' } });
-    assert.equal(report.ok, true);
+    const doctorOptions = { userHome: docHome, env: { ...process.env, OPENAI_API_KEY: 'sk-test-redacted' } };
+    function checkDisk(result, expected) {
+      assert.equal(result.checks.find((check) => check.id === 'disk-free')?.status, expected);
+      const failed = result.checks.filter((check) => check.status === 'fail').map((check) => check.id);
+      assert.deepEqual(failed, expected === 'fail' ? ['disk-free'] : []);
+      assert.equal(result.summary.fail, failed.length);
+      assert.equal(result.ok, expected !== 'fail');
+    }
+
+    // Exercise both boundaries without filling the developer's disk.
+    const statfs = fs.statfsSync;
+    const volume = statfs(docWs);
+    try {
+      for (const [mib, expected] of [
+        [1023, 'fail'],
+        [1024, 'warn'],
+        [5119, 'warn'],
+        [5120, 'pass']
+      ]) {
+        fs.statfsSync = (dir, ...args) =>
+          dir === docWs ? { ...volume, bavail: mib * 256, bsize: 4096 } : statfs(dir, ...args);
+        checkDisk(runPetPilotDoctor(docWs, doctorOptions), expected);
+      }
+    } finally {
+      fs.statfsSync = statfs;
+    }
+    function workspaceDiskStatus() {
+      const { bavail, bsize } = fs.statfsSync(docWs);
+      const bytes = bavail * bsize;
+      return bytes < 2 ** 30 ? 'fail' : bytes < 5 * 2 ** 30 ? 'warn' : 'pass';
+    }
+    const report = runPetPilotDoctor(docWs, doctorOptions);
+    checkDisk(report, workspaceDiskStatus());
     assert.ok(report.checks.length >= 10);
     assert.ok(report.checks.some((c) => c.id === 'runtime-node' && c.status === 'pass'));
     assert.ok(report.checks.some((c) => c.id === 'config-instructions' && c.status === 'pass'));
@@ -5387,15 +5418,23 @@ if (mode === 'session') {
     assert.doesNotMatch(formatted, /sk-test-redacted/);
 
     // CLI `petpilot doctor --json` + REPL `/mode` & `/doctor`
-    const { execFileSync } = require('node:child_process');
+    const { execFileSync, spawnSync } = require('node:child_process');
     const cliPath = path.join(root, 'bin', 'petpilot-cli.cjs');
-    const cliEnv = { ...process.env, HOME: docHome, ELECTRON_RUN_AS_NODE: '1', OPENAI_API_KEY: 'sk-test-redacted' };
-    const docJsonOut = execFileSync(process.execPath, [cliPath, 'doctor', '--cwd', docWs, '--json'], {
+    const cliEnv = {
+      ...process.env,
+      HOME: docHome,
+      ELECTRON_RUN_AS_NODE: '1',
+      OPENAI_API_KEY: 'sk-test-redacted'
+    };
+    const doctor = spawnSync(process.execPath, [cliPath, 'doctor', '--cwd', docWs, '--json'], {
       env: cliEnv,
       encoding: 'utf-8'
     });
-    const parsedDoc = JSON.parse(docJsonOut);
-    assert.equal(parsedDoc.ok, true);
+    assert.ifError(doctor.error);
+    const expectedDisk = workspaceDiskStatus();
+    assert.equal(doctor.status, expectedDisk === 'fail' ? 1 : 0, doctor.stderr);
+    const parsedDoc = JSON.parse(doctor.stdout);
+    checkDisk(parsedDoc, expectedDisk);
     assert.ok(Array.isArray(parsedDoc.checks) && parsedDoc.checks.length >= 10);
 
     const replModeOut = execFileSync(process.execPath, [cliPath, 'chat', '--cwd', docWs], {
