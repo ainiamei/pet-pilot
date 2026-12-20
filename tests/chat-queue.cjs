@@ -131,6 +131,7 @@ function taskFixture(wc, root, scratch) {
     'pilot:get-init-state': () => ({ sessions, permissions: { platform: 'win32' } }),
     'pilot:claude-commands-list': () => [],
     'pilot:background-tasks': () => tasks.list(),
+    'pilot:mark-task-results-read': (_, targets) => tasks.markTaskResultsRead(targets),
     'pilot:turn-checkpoint-record': () => true,
     'pilot:cancel-background-task': (_, id, target) => {
       stopTargets.push(target);
@@ -551,11 +552,31 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     });
     wc.send('pilot:presence', { phase: 'planning', sessionId: 'A' });
     await type(composer, '修改中的独立草稿');
+    // Hold only the banner callbacks. Even if cleanup cancels a timer, replay
+    // the callback as if it had already been queued before the new notice.
+    await js(`(() => {
+      const schedule = window.setTimeout;
+      const callbacks = [];
+      window.setTimeout = (callback, ms, ...args) =>
+        ms === 2600 ? -callbacks.push(() => callback(...args)) : schedule(callback, ms, ...args);
+      window.receiptClock = {
+        callbacks,
+        expire() {
+          callbacks.shift()();
+          return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
+        },
+        restore() {
+          window.setTimeout = schedule;
+          delete window.receiptClock;
+        }
+      };
+    })()`);
     promoted.resolve();
     await until(
       () => js(banner + '?.textContent.includes("当前任务已收到补充")'),
       'Success after last row disappears'
     );
+    await until(() => js('receiptClock.callbacks.length === 1'), 'Scheduled first receipt deadline');
     assert.equal(await js(select(composer) + '.value'), '修改中的独立草稿');
     await activate('.attachment-preview button');
     await exists('.steering-notes li');
@@ -578,6 +599,16 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     await act(uncertain, 'check-steering');
     await expectIds();
     await until(() => js(banner + '?.textContent.includes("原任务已收到补充")'), 'Read original receipt');
+    await until(() => js('receiptClock.callbacks.length === 2'), 'Scheduled recovered receipt deadline');
+    await js('receiptClock.expire()');
+    assert.equal(
+      await js(banner + '?.textContent'),
+      '原任务已收到补充',
+      'A stale timeout must not clear the recovered receipt'
+    );
+    await js('receiptClock.expire()');
+    await until(() => js('!' + banner), 'Recovered receipt expires at its own deadline');
+    await js('receiptClock.restore()');
     assert.equal(changes.at(-1).input.action, 'checkSteering');
     assert.deepEqual(notes(), ['标题改成月度汇总', '先只预览']);
     assert.equal(runs.length, 7);

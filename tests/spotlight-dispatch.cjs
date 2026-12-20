@@ -533,7 +533,12 @@ async function check() {
   ipcMain.handle('pilot:select-session', (_event, id) => assert.equal(typeof id, 'string'));
   ipcMain.handle('pilot:load-workbench-drafts', memoryDrafts);
   ipcMain.handle('pilot:save-workbench-drafts', memoryDrafts);
+  // Each suite shares the same renderer but has its own watchdog and failure label.
   await runSuite('chat-copy', win, root, scratch, copied);
+  await runSuite('chat-steering', win.webContents);
+  await runSuite('chat-queue', win, root, scratch, copied);
+  await runSuite('chat-progress', win, root, scratch, copied);
+  await runSuite('chat-find', win, root, scratch);
   await runSuite('task-inbox-ui', win, root, scratch, copied);
   await runSuite('task-results-ui', win, root, scratch, copied);
   await runSuite('visible-results', win, root, scratch);

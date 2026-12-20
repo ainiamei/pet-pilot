@@ -282,6 +282,21 @@ export function useWorkbenchState() {
     screenRecording: false
   });
 
+  // Each notice gets its full lifetime, even when the same text is shown
+  // twice. A timeout already queued for an older notice must not clear it.
+  const [banner, setBanner] = useState<{ text: string; duration: number }>();
+  const saveBanner = banner?.text ?? '';
+  const flashBanner = useCallback((text: string, duration = 2600) => {
+    setBanner({ text, duration });
+  }, []);
+  useEffect(() => {
+    if (!banner) return;
+    const timer = window.setTimeout(() => {
+      setBanner((current) => (current === banner ? undefined : current));
+    }, banner.duration);
+    return () => window.clearTimeout(timer);
+  }, [banner]);
+
   const draftId = currentSessionId || blankDraftId;
   const restoredActive = useRef('');
   const restoreSelection = useCallback((id: string) => {
@@ -297,9 +312,8 @@ export function useWorkbenchState() {
     if (restoredActive.current !== id || draftTouched.current || selectionRevision.current !== 0) return;
     restoredActive.current = destination;
     selectSession(destination);
-    setSaveBanner('已找回上次提交的任务，未重复发送。');
-    setTimeout(() => setSaveBanner(''), 3200);
-  }, []);
+    flashBanner('已找回上次提交的任务，未重复发送。', 3200);
+  }, [flashBanner]);
   const { drafts, readDraft, setDrafts, removeDraft, status: draftStorage, resetUnreadable, checking: checkingDraft } =
     useDraftArchive(draftId, restoreSelection, onRecovery);
   const draft = drafts[draftId] ?? emptyDraft;
@@ -445,7 +459,6 @@ export function useWorkbenchState() {
   const [macroParameters, setMacroParameters] = useState<{ id: string; values: Record<string, string> }>();
   const [macroFeedback, setMacroFeedback] = useState<{ id: string; text: string } | null>(null);
   const [detectedModels, setDetectedModels] = useState<string[]>([]);
-  const [saveBanner, setSaveBanner] = useState('');
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
 
   // Memory & Cron drafts
@@ -605,10 +618,7 @@ export function useWorkbenchState() {
     onUtteranceWav: (wavB64: string) => {
       void window.pilotAPI?.realtimeUtteranceWav(wavB64);
     },
-    onError: (msg: string) => {
-      setSaveBanner(msg);
-      setTimeout(() => setSaveBanner(''), 3200);
-    }
+    onError: (msg: string) => flashBanner(msg, 3200)
   });
 
   const toggleRealtimeCompanion = async (forceActive?: boolean) => {
@@ -621,9 +631,8 @@ export function useWorkbenchState() {
         await realtimeVadRef.current.start(vadCallbacksRef.current);
         const st = await window.pilotAPI.realtimeStart();
         if (st) setRealtimeState(st);
-      } catch (err: any) {
-        setSaveBanner(err?.message || '开启麦克风失败，请检查系统麦克风权限');
-        setTimeout(() => setSaveBanner(''), 3200);
+      } catch (err) {
+        flashBanner(err instanceof Error && err.message ? err.message : '开启麦克风失败，请检查系统麦克风权限', 3200);
       }
     } else {
       await realtimeVadRef.current?.stop();
@@ -1181,11 +1190,6 @@ export function useWorkbenchState() {
       return;
     }
     composerInput.current?.focus();
-  };
-
-  const flashBanner = (msg: string) => {
-    setSaveBanner(msg);
-    setTimeout(() => setSaveBanner(''), 2600);
   };
 
   const openRelatedSession = async (id: string, messageId?: string) => {
