@@ -119,6 +119,7 @@ export function bindQuotedChecks(
   resume?: TaskCheckpoint
 ) {
   const quotes = original.sourceQuotes;
+  if (quotes?.some((q) => 'kind' in q && q.kind === 'terminal' && q.diagnosis)) return;
   const linked = quotes?.every((q) => 'kind' in q && q.kind === 'terminal' && q.followUp);
   const intent = linked ? linkedCheckIntent(original.content) : quotedCheckIntent(original.content);
   if (

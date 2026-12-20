@@ -202,6 +202,30 @@ async function checkCombinedProject(
       assert.equal(session.terminalLogs.length, 4);
       assert.equal(text('runs.txt').trim().split('\n').length, 4);
       assert.deepEqual(session.checkpoint, checkpoint);
+      const explained = await send('分别为什么失败？');
+      console.log(
+        JSON.stringify({
+          name: 'diagnosis',
+          model: model.textModel,
+          durationMs: explained.durationMs,
+          status: explained.runStatus,
+          content: explained.content
+        })
+      );
+      assert.equal(explained.runStatus, 'answered', explained.content);
+      assert.equal(explained.routeBadge, '逐项诊断');
+      assert.equal(explained.bundledInference, true);
+      assert.equal(explained.toolCalls.length, 0);
+      assert.ok(explained.usage.totalTokens > 0);
+      const [testAnswer, buildAnswer] = explained.content.split('**2. 构建**');
+      assert.match(testAnswer, /amount\.js|单价|乘法|相乘|乘以/u);
+      assert.doesNotMatch(testAnswer, /expired\.js|TS2322/u);
+      assert.match(buildAnswer, /expired\.js|TS2322/u);
+      assert.match(buildAnswer, /boolean|布尔/u);
+      assert.doesNotMatch(buildAnswer, /amount\.js|单价/u);
+      assert.deepEqual(session.checkpoint, checkpoint);
+      assert.equal(session.terminalLogs.length, 4);
+      assert.equal(text('runs.txt').trim().split('\n').length, 4);
       input.prompt = '接着修';
       input.sourceQuotes = linkedQuotes(checkFollowUp, session, input.prompt);
     }
@@ -234,7 +258,7 @@ async function checkCombinedProject(
     );
     assert.equal(reply.bundledInference, true, reply.content);
     assert.equal(reply.runStatus, 'completed', reply.content);
-    assert.equal(result.messages.length, followUp ? 8 : 2);
+    assert.equal(result.messages.length, followUp ? 10 : 2);
     assert.deepEqual(
       calls.slice(0, 2).map((call) => call.name),
       ['verify_project', 'verify_project']

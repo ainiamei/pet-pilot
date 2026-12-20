@@ -9,12 +9,13 @@ import {
   type SourceQuote,
   type TurnQuote
 } from '../../../shared/sourceQuote';
+import { terminalQuoteVersion, terminalRecord } from '../../../shared/terminalQuote';
 import type { AgentSession } from '../../../shared/types';
 import { isLinkedCheck } from '../checkFollowUpDraft';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { previewTerminalQuote } from './terminalSelection';
-import { previewMessageQuote } from './messageSelection';
+import { digest, previewMessageQuote } from './messageSelection';
 import { QuoteActions } from './QuoteActions';
 import { isReviewQuote, ReviewComment, ReviewExcerpt } from './ReviewComment';
 import './sourceQuotes.css';
@@ -149,11 +150,54 @@ function FileExcerpt({ quote }: { quote: SourceQuote }) {
   );
 }
 
-function QuotePreview({ quote, session, onLocate, command }: ExcerptProps<TurnQuote> & { command?: string }) {
+/** Verify the bound command independently of its retained detail. Updates to
+ * unrelated turns need no new digest, and only opening a preview reads detail. */
+function SentDiagnosis({
+  quote,
+  session,
+  onLocate,
+  position
+}: ExcerptProps<TerminalQuote> & { position: number }) {
+  const receipt = useMemo(() => {
+    try {
+      return {
+        version: terminalQuoteVersion(session, quote),
+        command: terminalRecord(session, quote)?.command
+      };
+    } catch {
+      return undefined;
+    }
+  }, [session, quote]);
+  const version = receipt?.version;
+  const [proof, setProof] = useState<{ version: string; checksum?: string }>();
+  useEffect(() => {
+    if (!version) return;
+    let current = true;
+    const finish = (checksum?: string) => {
+      if (current) setProof({ version, checksum });
+    };
+    void digest(version).then(finish, () => finish());
+    return () => {
+      current = false;
+    };
+  }, [version]);
+  // Never reuse the previous label during an asynchronous replacement check.
+  const pending = version && proof?.version !== version;
+  const command =
+    version && proof?.version === version && proof.checksum === quote.digest ? receipt.command : undefined;
+  const label = `${position}. ${pending ? '核对中…' : command || '原检查无法核对'}`;
+  return <QuotePreview quote={quote} session={session} onLocate={onLocate} label={label} />;
+}
+
+function QuotePreview({
+  quote,
+  session,
+  onLocate,
+  label = sourceQuoteLabel(quote)
+}: ExcerptProps<TurnQuote> & { label?: string }) {
   // A preview exists only while the user has explicitly opened this excerpt.
   const [open, setOpen] = useState(false);
   const id = useId();
-  const label = isLinkedCheck(quote) && command ? '关联检查 · ' + command : sourceQuoteLabel(quote);
   return (
     <>
       <button
@@ -194,6 +238,7 @@ export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: 
   if (valid === null) return <span role="alert">原引用无法核对。</span>;
   if (!valid) return null;
   const linked = valid.find(isLinkedCheck);
+  const commands = draftModel?.linkedCheck?.commands;
   const includesReview = valid.some(isReviewQuote);
   const includesMessage = valid.some((quote) => 'kind' in quote && quote.kind === 'message');
   const includesTerminal = valid.some((quote) => 'kind' in quote && quote.kind === 'terminal');
@@ -212,12 +257,16 @@ export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: 
           data-follow-up={isLinkedCheck(quote) || undefined}
           className={remove ? 'composer-source-quote' : 'sent-source-quote'}
         >
-          <QuotePreview
-            quote={quote}
-            session={session}
-            onLocate={onLocate}
-            command={draftModel?.linkedCheck?.commands?.[index]}
-          />
+          {!remove && isLinkedCheck(quote) && quote.diagnosis ? (
+            <SentDiagnosis quote={quote} session={session} onLocate={onLocate} position={index + 1} />
+          ) : (
+            <QuotePreview
+              quote={quote}
+              session={session}
+              onLocate={onLocate}
+              label={isLinkedCheck(quote) && commands?.[index] ? '关联检查 · ' + commands[index] : undefined}
+            />
+          )}
           {isReviewQuote(quote) && <ReviewComment quote={quote} model={draftModel} />}
           {remove && (
             <button

@@ -18,6 +18,7 @@ buildSync({
       "export { checkFollowUp, checkQuestion, linkedCheckIntent } from './src/shared/checkFollowUp';",
       "export { SessionArchive } from './src/main/store/sessionArchive';",
       "export { TerminalDetails } from './src/main/store/terminalDetails';",
+      "export { checkDiagnoses, explainChecks } from './src/main/agent/checkDiagnosis';",
       "export { checkRequestProblem } from './src/main/agent/checkFollowUpGuard';",
       "export { DurableTasks } from './src/main/agent/durableTasks';",
       "export { parseSourceQuotes } from './src/shared/sourceQuote';",
@@ -40,6 +41,8 @@ buildSync({
 });
 const {
   checkRequestProblem,
+  checkDiagnoses,
+  explainChecks,
   checkFollowUp,
   checkQuestion,
   linkedCheckIntent,
@@ -1021,7 +1024,7 @@ test('questions, refusals, unrelated work and ambiguous checks cannot authorize 
   assert.ok(checkRequestProblem(session, request));
 });
 
-function groupFixture(size = 2, long = false) {
+function groupFixture(size = 2, long = false, allFail = false) {
   const base = followUpFixture();
   const { session, owner, input } = base;
   const cwd = session.workspaceDir;
@@ -1036,7 +1039,7 @@ function groupFixture(size = 2, long = false) {
   function recordGroup(reply) {
     const initial = new ProjectVerification({ cwd, receipts: [] }, prompt);
     const logs = commands.map((command, index) => {
-      const failure = index % 2 === 0;
+      const failure = allFail || index % 2 === 0;
       const output = failure ? 'error TS2322: wrong value' : 'all good';
       const log = {
         command,
@@ -1092,6 +1095,176 @@ function groupFixture(size = 2, long = false) {
   }
   return { ...base, answer, logs, commands, repeat };
 }
+
+test('all four diagnostic inputs fit the original budget and bind only the protected excerpt of each attempt', () => {
+  const { session, logs, input } = groupFixture(4, false, true);
+  const details = new TerminalDetails(path.join(scratch, randomUUID()), {
+    isEncryptionAvailable: () => false
+  });
+  for (const [index, log] of logs.entries()) {
+    const text =
+      '🚀 hidden setup\n' +
+      'AssertionError: total'.padEnd(2820, 'x') +
+      '\n  Expected: ' +
+      (100 + index) +
+      '\n  Actual: ' +
+      index +
+      '\n    at calculate (lib/cart.ts:' +
+      (30 + index) +
+      ':2)\nend of this run';
+    details.retain(session, log, { text, truncated: false });
+    assert.ok(log.detail?.compactDiagnostic);
+  }
+  const request = input('分别为什么失败？');
+  const quotes = request.sourceQuotes;
+  assert.equal(quotes.length, 4);
+  assert.ok(quotes.every((q) => q.detail && q.diagnosis));
+  assert.ok(quotes.reduce((length, q) => length + q.end - q.start, 0) <= 8000);
+  assert.equal(checkRequestProblem(session, request, details), undefined);
+  const entries = checkDiagnoses(session, quotes, details);
+  assert.deepEqual(
+    entries.map((e) => e.label),
+    ['测试', '构建', '静态检查', '类型检查']
+  );
+  for (const [index, entry] of entries.entries()) {
+    const selected = JSON.parse(entry.evidence).output;
+    assert.ok(selected.includes('Expected: ' + (100 + index)));
+    assert.ok(selected.includes('Actual: ' + index));
+    assert.ok(selected.includes('lib/cart.ts:' + (30 + index) + ':2'));
+    assert.doesNotMatch(selected, /hidden setup|end of this run/);
+    assert.ok(selected.isWellFormed());
+    assert.equal(selected.length, quotes[index].end - quotes[index].start);
+  }
+  const original = logs[3].detail;
+  logs[3].detail = { ...original, digest: '0'.repeat(64) };
+  assert.ok(checkRequestProblem(session, request, details));
+  assert.throws(() => checkDiagnoses(session, quotes, details));
+  logs[3].detail = original;
+  assert.equal(checkRequestProblem(session, request, details), undefined);
+  for (const log of logs) delete log.detail.compactDiagnostic;
+  assert.match(checkFollowUp(session, request.prompt, 'auto').issue, /8,000/);
+  assert.equal(checkFollowUp(session, '测试和构建为什么都失败了？', 'auto').items.length, 2);
+});
+
+test('diagnosis keeps green siblings for repair but never quotes them to the model', () => {
+  const { session, logs, input, answer } = groupFixture(4);
+  const follow = answer('分别为什么失败？');
+  assert.deepEqual(
+    follow.sourceQuotes.map((q) => q.logId),
+    [logs[0].id, logs[2].id]
+  );
+  assert.equal(input('接着修').sourceQuotes.length, 4);
+  assert.equal(input('全部重跑').sourceQuotes.length, 4);
+  assert.ok(input('全部重跑').sourceQuotes.every((q) => !q.diagnosis && !q.detail));
+  const question = answer('测试和构建为什么都失败了？');
+  assert.deepEqual(
+    question.sourceQuotes.map((q) => q.logId),
+    [logs[0].id]
+  );
+  assert.equal(question.sourceQuotes[0].diagnosis, true);
+  const request = input('接着修');
+  assert.deepEqual(
+    request.sourceQuotes.map((q) => q.logId),
+    [logs[0].id, logs[1].id]
+  );
+  assert.equal(checkRequestProblem(session, request), undefined);
+  follow.sourceQuotes[1].digest = 'c'.repeat(64);
+  assert.ok(checkRequestProblem(session, request));
+});
+
+test('an older single explanation preserves the scope it had when originally answered', () => {
+  for (const afterStatus of [false, true]) {
+    const { session, input, answer } = groupFixture();
+    if (afterStatus) answer('刚才哪项失败了？');
+    // Before group explanations, an implicit "why" used the same untagged
+    // range as a question about the one failed check.
+    const single = input('测试为什么失败了？');
+    assert.equal(single.sourceQuotes[0].diagnosis, undefined);
+    const question = '为什么失败了？';
+    assert.ok(checkRequestProblem(session, { ...single, prompt: question }));
+    const old = answer(question);
+    old.sourceQuotes = single.sourceQuotes;
+    const next = input('接着修');
+    assert.equal(next.sourceQuotes.length, afterStatus ? 2 : 1);
+    assert.equal(checkRequestProblem(session, next), undefined);
+    old.sourceQuotes[0].digest = 'f'.repeat(64);
+    assert.ok(checkRequestProblem(session, next));
+  }
+});
+
+test('late deltas, silent commands and missing inference never contaminate a later explanation', async () => {
+  const controller = new AbortController();
+  const items = ['a', 'b', 'c'].map((label, index) => ({
+    label,
+    heading: 'check ' + label,
+    evidence: index ? label : undefined
+  }));
+  const streamed = [];
+  let content = '';
+  const options = {
+    signal: controller.signal,
+    progress: () => {},
+    record: () => {},
+    append: (delta) => {
+      streamed.push(delta);
+      content += delta;
+    },
+    replace: (text) => {
+      content = text;
+    }
+  };
+  assert.equal(await explainChecks(items, options), 3);
+  assert.match(content, /没有输出[\s\S]*模型未配置/);
+  let late;
+  const sent = [];
+  const infer = async (evidence, emit) => {
+    sent.push(evidence);
+    late?.('should not reach chat');
+    late = emit;
+    emit('body ' + evidence);
+    return { toolCalls: [], content: 'body ' + evidence };
+  };
+  assert.equal(await explainChecks(items, { ...options, infer }), 1);
+  late('too late');
+  assert.deepEqual(sent, ['b', 'c']);
+  assert.doesNotMatch(streamed.join(''), /should not|too late/);
+  assert.match(content, /没有输出[\s\S]*body b[\s\S]*body c$/);
+  await assert.rejects(
+    explainChecks(items, {
+      ...options,
+      infer,
+      record: () => {
+        throw Error('record failed');
+      }
+    }),
+    /record failed/
+  );
+});
+
+test('a read-only diagnosis cannot inherit or confer command authority', () => {
+  const { session, input } = groupFixture(4, false, true);
+  const request = input('为什么失败了？');
+  assert.ok(request.sourceQuotes.every((q) => q.diagnosis));
+  const [a, b] = request.sourceQuotes;
+  const ordinary = { ...b };
+  delete ordinary.diagnosis;
+  assert.throws(() => parseSourceQuotes([a, ordinary], session.id));
+  const manual = { ...a };
+  delete manual.followUp;
+  assert.throws(() => parseSourceQuotes([manual], session.id));
+  for (const prompt of ['全部重跑', '接着修', '刚才哪些失败了？']) {
+    assert.ok(checkRequestProblem(session, { ...request, prompt }));
+    assert.equal(
+      bindQuotedChecks(session, { content: prompt, sourceQuotes: request.sourceQuotes }, commandKind),
+      undefined
+    );
+  }
+  const replay = input('全部重跑');
+  const tagged = replay.sourceQuotes.map((q) => ({ ...q, diagnosis: true }));
+  assert.ok(checkRequestProblem(session, { ...request, sourceQuotes: tagged }));
+  assert.ok(checkRequestProblem(session, { ...request, sourceQuotes: [...request.sourceQuotes].reverse() }));
+  assert.ok(checkRequestProblem(session, { ...request, sourceQuotes: [a, b] }));
+});
 
 test('group repairs reproduce every original command with its arguments, previous coverage and order', () => {
   const { session, commands, logs, match, input, file } = groupFixture();

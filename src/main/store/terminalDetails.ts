@@ -11,7 +11,7 @@ import {
   type TerminalDetail,
   type TerminalDetailOutput
 } from '../../shared/terminalDetail';
-import { detailDiagnostic } from '../../shared/terminalDiagnostics';
+import { compactDiagnostic, detailDiagnostic } from '../../shared/terminalDiagnostics';
 import {
   commandResult,
   terminalQuoteVersion,
@@ -61,6 +61,7 @@ function seal(session: AgentSession, target: TerminalTarget, detail: TerminalDet
     end: 0
   });
   const range = detail.diagnostic;
+  const compact = detail.compactDiagnostic;
   // Preserve the header of previously saved logs. A caller cannot retarget a
   // suggested excerpt to different bytes of the same retained output.
   return (
@@ -70,7 +71,8 @@ function seal(session: AgentSession, target: TerminalTarget, detail: TerminalDet
         detail.digest,
         detail.length,
         detail.truncated,
-        ...(range ? [range.start, range.end] : [])
+        ...(range ? [range.start, range.end] : []),
+        ...(compact ? [compact.start, compact.end] : [])
       ])
     ) + '\n'
   );
@@ -113,7 +115,11 @@ export class TerminalDetails implements TerminalDetailReader {
       const { state } = commandResult(log);
       if (state === '失败' || state === '核验失败') {
         const diagnostic = detailDiagnostic(text, log.output);
-        if (diagnostic) meta.diagnostic = diagnostic;
+        if (diagnostic) {
+          meta.diagnostic = diagnostic;
+          const compact = compactDiagnostic(text, diagnostic);
+          if (compact) meta.compactDiagnostic = compact;
+        }
       }
       const name = key(session.id, log.id);
       const value = seal(session, target, meta) + text;

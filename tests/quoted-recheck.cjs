@@ -273,6 +273,151 @@ module.exports = function registerQuotedRechecks({
     return run.job(rounds, copy(history), options).orchestrator.sendMessage(copy(request));
   }
 
+  test('18. diagnostic group isolates model inputs, preserves the checkpoint and repairs every original command', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 1);
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    assert.equal(run.runs(), batch(1));
+    const checkpoint = copy(history.checkpoint);
+    history.rollingSummary = 'UNRELATED_PRIVATE_SUMMARY';
+    const request = followUp(history, '分别为什么失败？');
+    assert.equal(request.mode, 'chat');
+    assert.equal(request.sourceQuotes.length, 2);
+    assert.ok(request.sourceQuotes.every((item) => item.diagnosis === true));
+    const { orchestrator } = run.job([], copy(history));
+    const actual = [];
+    const messages = ['测试要求不低于 40，实际值为 1。', '构建要求成对，1 为奇数。'];
+    orchestrator.modelRouter.streamChatWithTools = async (
+      _cfg,
+      prompt,
+      tools,
+      onDelta,
+      _signal,
+      _model,
+      opts
+    ) => {
+      const index = actual.length;
+      actual.push({ prompt, tools, required: opts.requiredQuote });
+      onDelta(messages[index]);
+      return {
+        content: messages[index],
+        toolCalls: [],
+        usage: { promptTokens: 100 + index, completionTokens: 20, totalTokens: 120 + index }
+      };
+    };
+    const answer = await orchestrator.sendMessage(request);
+    const response = last(answer);
+    assert.equal(response.runStatus, 'answered', response.content);
+    assert.equal(response.usage.totalTokens, 241);
+    assert.equal(response.toolCalls.length, 0);
+    assert.equal(actual.length, 2);
+    for (const [index, { prompt, tools, required }] of actual.entries()) {
+      assert.deepEqual(tools, []);
+      assert.deepEqual(
+        prompt.map((m) => m.role),
+        ['system', 'user']
+      );
+      assert.doesNotMatch(JSON.stringify(prompt), /UNRELATED_PRIVATE_SUMMARY/);
+      assert.equal(prompt[1].content, required);
+      const entry = JSON.parse(required);
+      assert.equal(entry.check, index ? '构建' : '测试');
+      assert.equal(entry.exitCode, 1);
+      assert.match(entry.output, index ? /build requires pairs/ : /minimum value is 40/);
+      assert.doesNotMatch(entry.output, index ? /minimum value is 40/ : /build requires pairs/);
+      assert.ok(!JSON.stringify(prompt).includes(messages[0]));
+    }
+    assert.match(response.content, /npm test[\s\S]*实际值为 1[\s\S]*npm run build[\s\S]*1 为奇数/);
+    assert.equal(run.runs(), batch(1));
+    assert.deepEqual(answer.checkpoint, checkpoint);
+    const result = await askChecks(run, answer, '接着修', [read, edit(1, 42), claim]);
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    assert.equal(run.runs(), batch(1) + batch(1) + batch(42));
+    assert.equal(run.text('bundle.txt'), '42');
+  });
+
+  test('18. diagnostic group retains the other explanation and allows a follow-up after interruption', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 1);
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    const checkpoint = copy(history.checkpoint);
+    const request = followUp(history, '为什么失败了？');
+    const result = await run
+      .job(
+        [
+          (_messages, _tools, onDelta) => {
+            onDelta('discard partial response');
+            throw new Error('PRIVATE_PROVIDER_ERROR');
+          },
+          '构建条件不满足。'
+        ],
+        copy(history)
+      )
+      .orchestrator.sendMessage(request);
+    assert.equal(last(result).runStatus, 'needs_verification', last(result).content);
+    assert.doesNotMatch(last(result).content, /discard partial|PRIVATE_PROVIDER_ERROR/);
+    assert.match(last(result).content, /未获得有效解释[\s\S]*构建条件不满足/);
+    assert.deepEqual(result.checkpoint, checkpoint);
+    const next = await askChecks(run, result, '都通过了吗？');
+    assert.match(last(next).content, /2 项未通过/);
+    assert.equal(run.runs(), batch(1));
+  });
+
+  test('18. diagnostic group verifies the last record before calling any model and rejects execution', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 1);
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    const calls = run.requests.length;
+    const request = followUp(history, '测试和构建为什么都失败了？');
+    const corrupted = copy(history);
+    corrupted.terminalLogs.find((log) => log.id === request.sourceQuotes[1].logId).output += ' replaced';
+    for (const [prior, submission] of [
+      [corrupted, request],
+      [history, { ...request, prompt: '全部重跑', mode: 'auto' }],
+      [history, { ...request, sourceQuotes: request.sourceQuotes.slice(1) }]
+    ]) {
+      const blocked = await run
+        .job([read, edit(1, 42)], copy(prior))
+        .orchestrator.sendMessage(copy(submission));
+      assert.equal(last(blocked).runStatus, 'failed', last(blocked).content);
+      assert.deepEqual(blocked.checkpoint, copy(history.checkpoint));
+    }
+    assert.equal(run.requests.length, calls);
+    const reply = await run
+      .job([edit(1, 42), shell('npm test')], copy(history))
+      .orchestrator.sendMessage(request);
+    assert.equal(last(reply).runStatus, 'needs_verification');
+    assert.equal(last(reply).toolCalls.length, 0);
+    assert.equal(run.runs(), batch(1));
+    assert.equal(run.text('answer.cjs'), source(1) + '\n');
+  });
+
+  test('18. diagnostic group stops before sending a second log when cancelled during inference', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 1);
+    const history = await startRepair(run, [claim], undefined, combinedPrompt);
+    const calls = run.requests.length;
+    const request = followUp(history, '分析一下各项失败原因');
+    const { orchestrator } = run.job(
+      [
+        () => {
+          orchestrator.stopActiveRun('测试取消', history.id);
+          return 'cancelled';
+        },
+        'should not run'
+      ],
+      copy(history)
+    );
+    const result = await orchestrator.sendMessage(request);
+    assert.equal(last(result).runStatus, 'stopped');
+    assert.equal(run.requests.length, calls + 1);
+    assert.equal(run.runs(), batch(1));
+    assert.deepEqual(result.checkpoint, copy(history.checkpoint));
+  });
+
   test('18. group follow-up answers locally and reproduces both original checks before an edit', async ({
     browser
   }) => {

@@ -1,6 +1,6 @@
 import type { ProjectCheck } from './types';
 
-type GroupIntent = 'status' | 'exit' | 'repair' | 'rerun';
+type GroupIntent = 'status' | 'exit' | 'explain' | 'repair' | 'rerun';
 
 /** Match the same normalized words used by the action parser, including full-width input. */
 export function checkTarget(prompt: string) {
@@ -34,6 +34,34 @@ function questionSubject(text: string) {
   return result.includes('@') ? '' : result;
 }
 
+// Group markers are required even when the reason itself is unambiguous.
+// "Why did it fail?" stays on the single-check route.
+function chineseExplanation(request: string) {
+  const verb = /^(?:帮我)?(?:分别|逐项)?(?:解释|分析|说明)(?:一下|下)?(?:刚才的?|上次的?|上一轮的?)?/u.exec(
+    request
+  );
+  const detail = request
+    .slice(verb?.[0].length ?? 0)
+    .replace(
+      /(?:这些|[这那]?[几两][项条个]|它们|各项|每[项个]|所有|^全部|全部(?=检查|命令|失败项))(?:检查|命令|失败项)?/u,
+      '#'
+    );
+  if (!/#|分别|各自|逐项|都|均|全部/u.test(detail) && !/分别|逐项/u.test(verb?.[0] ?? '')) return false;
+  const subject = /^(?:#|检查|命令)(?:的)?/u.exec(detail);
+  const reason = detail.slice(subject?.[0].length ?? 0).replace(/^(?:分别|各自|逐项)/u, '');
+  if (subject && /^(?:原因(?:分别|各自)?是什么|是什么原因)$/u.test(reason)) return true;
+  if (/^(?:失败|没通过|未通过|报错|错误)的?原因(?:分别|各自)?(?:是?什么)?$/u.test(reason)) return true;
+  if (verb && /^(?:失败|报错|错误|原因)$/u.test(reason)) return true;
+  if (/^(?:都|均)?(?:失败|没通过|未通过|报错|出错)了?,(?:为什么|为何|什么原因)$/u.test(reason)) return true;
+  const why = /^(?:为什么|为何|怎么会|是?因为什么)(?:会)?/u.exec(reason);
+  if (!why) return false;
+  const outcome = reason.slice(why[0].length);
+  const failure = subject ? outcome : outcome.replace(/^(?:#|检查|命令)/u, '');
+  return /^(?:全都|都|均|分别|各自|全部)?(?:会)?(?:失败|没(?:有)?通?过|未通过|报错|出错)(?:了|的)?$/u.test(
+    failure
+  );
+}
+
 function chineseQuestion(text: string, questionMark: boolean) {
   const request = text
     .replace(/ /gu, '')
@@ -41,6 +69,7 @@ function chineseQuestion(text: string, questionMark: boolean) {
       /^(?:请问|请告诉我|帮我看一下|请帮我|请)?(?:刚才的?|上次的?|上一轮的?|之前的?|这次的?|现在)?/u,
       ''
     );
+  if (chineseExplanation(request)) return 'explain';
   const group =
     /^(?:#|(?:这些|各项|每项|所有|全部)的?(?:检查|命令)?|(?:检查|命令)?(?=全都|都|全部|分别|各自))/u.exec(
       request
@@ -48,6 +77,12 @@ function chineseQuestion(text: string, questionMark: boolean) {
   const tail = request.slice(group?.[0].length ?? 0);
   const which =
     /^(?:检查|命令)?(?:中|里|里面)?(?:还有|有)?哪(?:些|一?项|一?个|几项)(?:检查|命令)?还?(?:没(?:有)?通?过|未通过|不通过|通过|过|成功|失败|报错|出错)(?:了|的)?$/u;
+  const reason = /,(?:分别|各自)?(?:为什么|为何|什么原因|原因是?什么)$/u.exec(tail);
+  if (reason) {
+    const first = tail.slice(0, reason.index);
+    if (which.test(first) && /(?:没(?:有)?通?过|未通过|不通过|失败|报错|出错)(?:了|的)?$/u.test(first))
+      return 'explain';
+  }
   const clauses = tail.split(/[,、]/u);
   if (clauses.length <= 2 && clauses.every((clause) => which.test(clause))) return 'status';
   if (!group) return;
@@ -58,10 +93,36 @@ function chineseQuestion(text: string, questionMark: boolean) {
   if (outcome && (questionMark || outcome[1])) return 'status';
 }
 
+function englishExplanation(request: string) {
+  if (
+    /^(?:explain|analyze|diagnose|what caused) (?:each (?:failure|error)|(?:all |both |each of )?(?:the |these |those )?(?:# )?(?:failures|errors|fail(?:ed|ing) checks))$/u.test(
+      request
+    )
+  )
+    return true;
+  const subject =
+    /^why did (.+) fail$/u.exec(request) ??
+    /^why didn't (.+) pass$/u.exec(request) ??
+    /^what caused (.+) to fail$/u.exec(request) ??
+    /^(?:explain|analyze) why (.+) failed$/u.exec(request);
+  return (
+    !!subject &&
+    /^(?:they|these|those|both|each|each (?:check|command)|(?:(?:all|both|each)(?: of)? )?(?:the |these |those )?(?:(?:last|previous) )?(?:checks|commands|them|#))(?: both| all| each)?$/u.test(
+      subject[1]
+    )
+  );
+}
+
 function englishQuestion(text: string) {
   const request = text.replace(/^please /u, '').replace(/’/gu, "'");
   const which =
-    /^(?:what|which)(?: (?:of (?:the|these|those) )?(?:(?:last|previous) )?(?:checks?|ones?|commands?|#))? (?:passed|succeeded|failed|did(?: not|n't) pass)$/u;
+    /^(?:what|which)(?: of (?:them|these|those|#)| (?:of (?:the|these|those) )?(?:(?:last|previous) )?(?:checks?|ones?|commands?|#))? (?:passed|succeeded|failed|did(?: not|n't) pass)$/u;
+  const reason = /,? and why$/u.exec(request);
+  if (reason) {
+    const first = request.slice(0, reason.index);
+    if (which.test(first) && / (?:failed|did(?: not|n't) pass)$/u.test(first)) return 'explain';
+  }
+  if (englishExplanation(request)) return 'explain';
   const clauses = request.split(/,? and /u);
   if (clauses.length <= 2 && clauses.every((clause) => which.test(clause))) return 'status';
   if (

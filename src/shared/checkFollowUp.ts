@@ -8,7 +8,7 @@ import {
   terminalText,
   type TerminalRange
 } from './terminalQuote';
-import { isTerminalDetail, MAX_DIAGNOSTIC_CHARS } from './terminalDetail';
+import { isTerminalDetail, MAX_DIAGNOSTIC_CHARS, COMPACT_DIAGNOSTIC_CHARS } from './terminalDetail';
 import { MAX_QUOTE_CHARACTERS, MAX_SOURCE_QUOTES, type TerminalQuote } from './sourceQuote';
 import type { AgentSession, ExecutionMode, ProjectCheck } from './types';
 
@@ -96,7 +96,7 @@ export function linkedCheckIntent(input: string): Action | undefined {
 
 export function checkQuestion(input: string) {
   const group = checkGroupIntent(input);
-  if (group === 'status' || group === 'exit') return group;
+  if (group === 'status' || group === 'exit' || group === 'explain') return group;
   const text = instruction(input).replace(/[?。.! ]+$/u, '');
   if (!text) return;
   const zh = text
@@ -136,8 +136,7 @@ export function checkQuestion(input: string) {
 }
 
 /** Keep one contiguous, inspectable excerpt. Preserve UTF-16 offsets, including non-BMP output. */
-function diagnosticRange(text: string, count: number) {
-  const limit = Math.min(MAX_DIAGNOSTIC_CHARS, Math.floor(MAX_QUOTE_CHARACTERS / count));
+function diagnosticRange(text: string, limit: number) {
   if (!text.trim()) return { start: 0, end: 0 };
   if (text.length <= limit) return { start: 0, end: text.length };
   const match =
@@ -163,9 +162,9 @@ function evidence(
   session: AgentSession,
   messageId: string,
   row: ProjectCheck,
-  count: number,
-  diagnostic: boolean
+  options: { limit: number; useDetail: boolean; diagnosis: boolean; compact?: boolean }
 ): Evidence | undefined {
+  const { limit, useDetail, diagnosis, compact } = options;
   if (!row.logId || !row.kind || row.kind === 'custom' || !['passed', 'failed'].includes(row.status)) return;
   const target = { sessionId: session.id, messageId, logId: row.logId };
   const log = terminalRecord(session, target);
@@ -182,13 +181,13 @@ function evidence(
     (commandResult(log).state === '完成') !== (row.status === 'passed')
   )
     return;
-  // A group uses only bounded summaries. Its repair starts by collecting fresh
-  // diagnostics for every command, without loading archived terminal details.
-  const detail =
-    count === 1 && diagnostic && isTerminalDetail(log.detail) ? log.detail.diagnostic : undefined;
+  const metadata = useDetail && isTerminalDetail(log.detail) ? log.detail : undefined;
+  const detail = compact ? metadata?.compactDiagnostic : metadata?.diagnostic;
+  if (compact && metadata?.diagnostic && !detail) return;
   const range: TerminalRange = detail
     ? { ...target, detail: true, start: detail.start, end: detail.end }
-    : { ...target, ...diagnosticRange(terminalText(log.output), count) };
+    : { ...target, ...diagnosticRange(terminalText(log.output), limit) };
+  if (diagnosis) range.diagnosis = true;
   try {
     const payload = range.detail
       ? terminalQuoteVersion(session, range)
@@ -199,11 +198,59 @@ function evidence(
   }
 }
 
+/** Keep full diagnostics while they fit. If a group exceeds the shared quote
+ * budget, shorten summaries first, then use only *sealed* compact excerpts.
+ * Never split an arbitrary range out of a private detailed transcript. */
+function collectEvidence(
+  session: AgentSession,
+  messageId: string,
+  rows: ProjectCheck[],
+  intent: CheckFollowUp['intent'],
+  diagnosis: boolean
+) {
+  const useDetail = diagnosis || (rows.length === 1 && (intent === 'explain' || intent === 'repair'));
+  const limit = diagnosis
+    ? MAX_DIAGNOSTIC_CHARS
+    : Math.min(MAX_DIAGNOSTIC_CHARS, Math.floor(MAX_QUOTE_CHARACTERS / rows.length));
+  const items: Evidence[] = [];
+  for (const row of rows) {
+    const item = evidence(session, messageId, row, { limit, useDetail, diagnosis });
+    if (!item || items.some((other) => other.range.logId === item.range.logId)) return stale;
+    if (!diagnosis && useDetail && !item.range.end)
+      return { issue: '本次检查没有输出，请补充报错或指定要检查的文件。' };
+    items.push(item);
+  }
+  const size = ({ range }: Evidence) => range.end - range.start;
+  let total = items.reduce((length, item) => length + size(item), 0);
+  if (total <= MAX_QUOTE_CHARACTERS) return items;
+  const order = items
+    .map((_, i) => i)
+    .sort(
+      (a, b) =>
+        Number(!!items[a].range.detail) - Number(!!items[b].range.detail) || size(items[b]) - size(items[a])
+    );
+  for (const i of order) {
+    if (size(items[i]) <= COMPACT_DIAGNOSTIC_CHARS) continue;
+    const smaller = evidence(session, messageId, rows[i], {
+      limit: COMPACT_DIAGNOSTIC_CHARS,
+      useDetail: true,
+      diagnosis: true,
+      compact: true
+    });
+    if (!smaller) continue;
+    total += size(smaller) - size(items[i]);
+    items[i] = smaller;
+    if (total <= MAX_QUOTE_CHARACTERS) return items;
+  }
+  return { issue: '这组检查的详情超过 8,000 个字符，请点名其中一项或两项分别追问。' };
+}
+
 export function sameCheckRange(a: TerminalRange, b: TerminalRange) {
   return (
     a.sessionId === b.sessionId &&
     a.messageId === b.messageId &&
     a.logId === b.logId &&
+    a.diagnosis === b.diagnosis &&
     a.detail === b.detail &&
     a.start === b.start &&
     a.end === b.end
@@ -221,18 +268,18 @@ function selection(rows: ProjectCheck[], prompt: string, intent: CheckFollowUp['
   const needFailure =
     intent === 'repair' || intent === 'explain' || (intent === 'rerun' && failedOnly && !explicitGroup);
   if (!candidates.length || (needFailure && !failed.length)) return noResult;
-  // Keep previously green siblings for a repair or a group status question.
-  // A request to explain one failure or rerun only failures never widens.
-  const group =
-    explicitGroup || (!kinds.length && intent !== 'explain' && !(intent === 'rerun' && failedOnly));
-  const selected = !group && needFailure ? failed : candidates;
+  // Diagnose failed commands only. A repair must recheck successful siblings.
+  const group = explicitGroup || (!kinds.length && !(intent === 'rerun' && failedOnly));
+  const selected = intent === 'explain' || (!group && needFailure) ? failed : candidates;
   if (selected.length > (group ? MAX_SOURCE_QUOTES : 1)) return ambiguous;
   if (
     (intent === 'repair' || intent === 'rerun') &&
     new Set(selected.map((row) => row.kind)).size !== selected.length
   )
     return ambiguous;
-  return selected;
+  const diagnosis =
+    intent === 'explain' && (explicitGroup === 'explain' || (!kinds.length && candidates.length > 1));
+  return { selected, diagnosis, scope: diagnosis ? candidates : selected };
 }
 
 /** A generated turn may own a check only when it is a verified continuation
@@ -297,7 +344,12 @@ export function checkFollowUp(
       return chain.length ? stale : undefined;
     const previous = request.executionMode === 'chat' && checkQuestion(request.content);
     if (
-      reply.runStatus !== 'answered' ||
+      (reply.runStatus !== 'answered' &&
+        !(
+          reply.runStatus === 'needs_verification' &&
+          previous === 'explain' &&
+          request.sourceQuotes?.every((q) => 'kind' in q && q.kind === 'terminal' && q.diagnosis)
+        )) ||
       reply.toolCalls?.length ||
       !previous ||
       !request.sourceQuotes?.length ||
@@ -325,34 +377,32 @@ export function checkFollowUp(
   let rows = owner.projectChecks;
   for (const step of chain.reverse()) {
     const expected = selection(rows, step.prompt, step.intent);
-    if (!Array.isArray(expected) || expected.length !== step.quotes.length) return stale;
-    // An unqualified “why?” can explain one failure without retiring the
-    // passing siblings from the group the user just reviewed.
-    const explainingGroup =
-      step.intent === 'explain' && prior.length > 0 && !checkTarget(step.prompt).kinds.length;
-    if (!explainingGroup) rows = expected;
+    if ('issue' in expected || expected.selected.length !== step.quotes.length) return stale;
+    // Older sessions could answer an implicit "why?" about one failure.
+    // They retained passing siblings only after a prior group question.
+    const legacy =
+      expected.diagnosis &&
+      step.quotes.length === 1 &&
+      step.quotes[0].diagnosis === undefined &&
+      !checkGroupIntent(step.prompt);
+    const items = collectEvidence(
+      session,
+      owner.id,
+      expected.selected,
+      step.intent,
+      expected.diagnosis && !legacy
+    );
+    if (!Array.isArray(items)) return items;
+    rows = legacy && !prior.length ? expected.selected : expected.scope;
     for (const [position, quote] of step.quotes.entries()) {
-      const item = evidence(
-        session,
-        owner.id,
-        expected[position],
-        expected.length,
-        step.intent === 'explain'
-      );
-      if (!item || !sameCheckRange(item.range, quote)) return stale;
+      const item = items[position];
+      if (!sameCheckRange(item.range, quote)) return stale;
       prior.push({ digest: quote.digest, payload: item.payload });
     }
   }
-  const selected = selection(rows, prompt, intent);
-  if (!Array.isArray(selected)) return selected;
-  const diagnostic = intent === 'repair' || intent === 'explain';
-  const items: Evidence[] = [];
-  for (const row of selected) {
-    const item = evidence(session, owner.id, row, selected.length, diagnostic);
-    if (!item || items.some((other) => other.range.logId === item.range.logId)) return stale;
-    if (selected.length === 1 && !item.range.end && diagnostic)
-      return { issue: '本次检查没有输出，请补充报错或指定要检查的文件。' };
-    items.push(item);
-  }
+  const result = selection(rows, prompt, intent);
+  if ('issue' in result) return result;
+  const items = collectEvidence(session, owner.id, result.selected, intent, result.diagnosis);
+  if (!Array.isArray(items)) return items;
   return { items, prior, intent };
 }

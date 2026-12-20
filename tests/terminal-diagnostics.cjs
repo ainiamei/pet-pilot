@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -9,12 +10,29 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-diagnostics-'));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 const bundle = path.join(root, 'diagnostics.cjs');
 buildSync({
-  entryPoints: [path.resolve(__dirname, '../src/shared/terminalDiagnostics.ts')],
+  stdin: {
+    contents: [
+      "export {detailDiagnostic} from './src/shared/terminalDiagnostics';",
+      "export {isTerminalDetail,COMPACT_DIAGNOSTIC_CHARS} from './src/shared/terminalDetail';",
+      "export {terminalQuoteVersion} from './src/shared/terminalQuote';",
+      "export {TerminalDetails} from './src/main/store/terminalDetails';",
+      "export {verifiedTerminalQuote} from './src/main/agent/terminalReferences';"
+    ].join('\n'),
+    resolveDir: path.resolve(__dirname, '..'),
+    loader: 'ts'
+  },
   outfile: bundle,
   platform: 'node',
   bundle: true
 });
-const { detailDiagnostic } = require(bundle);
+const {
+  detailDiagnostic,
+  isTerminalDetail,
+  COMPACT_DIAGNOSTIC_CHARS,
+  terminalQuoteVersion,
+  TerminalDetails,
+  verifiedTerminalQuote
+} = require(bundle);
 
 const assertion =
   'AssertionError: 合计金额不匹配\n  Expected: 42\n  Received: 17\n    at sum (src/report.ts:51:9)';
@@ -164,4 +182,105 @@ test('unbounded indentation and one remaining UTF-16 unit never yield empty exce
   assert.equal(picked(first + '\n🌙.ts:14:8', first), undefined);
   assert.equal(picked(first + '\n🌙.ts:14:8'), first);
   assert.equal(picked(' '.repeat(260000)), undefined);
+});
+
+function retained(text) {
+  const details = new TerminalDetails(root, { isEncryptionAvailable: () => false });
+  const target = { sessionId: 'session', messageId: 'assistant', logId: 'log' };
+  const log = {
+    id: target.logId,
+    messageId: target.messageId,
+    toolId: 'tool',
+    toolIndex: 0,
+    command: 'npm test',
+    timestamp: 1,
+    cwd: root,
+    exitCode: 1,
+    output: 'Tests failed'
+  };
+  const session = {
+    id: target.sessionId,
+    terminalLogs: [log],
+    messages: [
+      { id: target.messageId, role: 'assistant', toolCalls: [{ id: log.toolId, name: 'verify_project' }] }
+    ]
+  };
+  details.retain(session, log, { text, truncated: false });
+  assert.ok(log.detail?.diagnostic);
+  function verify(range, options = {}) {
+    const quote = {
+      ...target,
+      kind: 'terminal',
+      id: 'quote',
+      followUp: true,
+      detail: true,
+      ...range,
+      ...options
+    };
+    quote.digest = createHash('sha256').update(terminalQuoteVersion(session, quote)).digest('hex');
+    return verifiedTerminalQuote(session, quote, details).text;
+  }
+  return { details, target, session, meta: log.detail, verify };
+}
+
+test('a compact diagnosis stays within its selected failure and preserves the mismatch', () => {
+  const prefix = '🌙 progress\n' + compiler + '\nnot relevant\n';
+  const marker = 'AssertionError: conversion failed'.padEnd(2100, 'x');
+  const proof = '  Expected: 42\n  Received: 17\n    at sum (src/report.ts:51:9)';
+  const { meta, verify } = retained(prefix + marker + '\n' + proof + '\n' + compiler);
+  assert.ok(isTerminalDetail(meta));
+  assert.equal(verify(meta.diagnostic), marker + '\n' + proof);
+  assert.ok(meta.compactDiagnostic);
+  assert.equal(verify(meta.compactDiagnostic, { diagnosis: true }), proof);
+  assert.equal(verify(meta.diagnostic, { diagnosis: true }), marker + '\n' + proof);
+  assert.throws(() => verify(meta.compactDiagnostic));
+  assert.throws(() =>
+    verify({ ...meta.compactDiagnostic, start: meta.compactDiagnostic.start + 1 }, { diagnosis: true })
+  );
+  assert.equal(verify(meta.compactDiagnostic, { followUp: undefined }), proof);
+});
+
+test('compact selection never splits a fitting mismatch at a budget boundary', () => {
+  const proof = '  Expected: 42\n  Received: 17\n    at sum (src/report.ts:51:9)';
+  for (const size of [1971, 1977, 1985]) {
+    const heading = 'AssertionError: mismatch'.padEnd(size, 'x');
+    const { meta, verify } = retained(heading + '\n' + proof);
+    assert.equal(verify(meta.compactDiagnostic, { diagnosis: true }), proof);
+  }
+});
+
+test('long UTF-16 diagnostics have a bounded subrange with no split emoji', () => {
+  const body = 'TypeError: ' + '🌙'.repeat(2500);
+  const { meta, verify } = retained('prefix 🐾\n' + body + '\nend');
+  assert.equal(COMPACT_DIAGNOSTIC_CHARS, 2000);
+  const snippet = verify(meta.compactDiagnostic, { diagnosis: true });
+  assert.equal(snippet, body.slice(0, 1999));
+  assert.doesNotMatch(snippet, /[\uD800-\uDFFF]/u);
+  assert.equal(verify(meta.diagnostic), body.slice(0, 3199));
+  assert.equal(retained('Error: X'.padEnd(2000, 'a')).meta.compactDiagnostic, undefined);
+});
+
+test('compact metadata is contained, authenticated and optional for existing records', () => {
+  const { meta, details, session, target } = retained(
+    'start\n' + 'Error: too many arguments'.padEnd(2700, 'x') + '\nend'
+  );
+  const { diagnostic, compactDiagnostic } = meta;
+  assert.ok(compactDiagnostic);
+  for (const bad of [
+    { start: diagnostic.start - 1, end: diagnostic.start + 30 },
+    { start: diagnostic.end - 30, end: diagnostic.end + 1 },
+    { start: diagnostic.start, end: diagnostic.start + 2001 },
+    { ...compactDiagnostic, start: NaN },
+    { ...compactDiagnostic, unexpected: true }
+  ])
+    assert.equal(isTerminalDetail({ ...meta, compactDiagnostic: bad }), false);
+  assert.equal(isTerminalDetail({ ...meta, diagnostic: compactDiagnostic }), false);
+  delete meta.compactDiagnostic;
+  assert.ok(isTerminalDetail(meta));
+  assert.throws(() => details.read(session, target));
+  meta.compactDiagnostic = { ...compactDiagnostic, end: compactDiagnostic.end - 1 };
+  assert.ok(isTerminalDetail(meta));
+  assert.throws(() => details.read(session, target));
+  meta.compactDiagnostic = compactDiagnostic;
+  assert.ok(details.read(session, target));
 });

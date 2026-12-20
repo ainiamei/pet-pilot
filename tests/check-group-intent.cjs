@@ -87,6 +87,86 @@ test('an explicit read-only list must have at least two distinct resolvable chec
   ]);
 });
 
+test('a request to diagnose a group reads the failures without asking to rerun them', () => {
+  expectIntent('explain', [
+    '分别为什么失败？',
+    '刚才这些检查为什么都失败了？',
+    '分析一下各项失败原因',
+    '哪些失败了，分别为什么？',
+    '哪些检查没通过，原因是什么？',
+    '为什么这几项没通过？',
+    '为什么这几个检查失败了？',
+    '为什么两项检查都失败了？',
+    '分析每个失败项的原因',
+    '它们分别是什么原因？',
+    '这些检查为什么全部失败了？',
+    '请逐项解释失败原因。',
+    '这些检查都失败了，为什么？',
+    '各自失败的原因是什么',
+    '请问上一轮的检查为什么都没过？',
+    '帮我分析一下刚才这两项的报错',
+    '它们分别是因为什么失败的？',
+    'why did both checks fail?',
+    'explain each failure',
+    'Which checks failed and why?',
+    'What failed, and why?',
+    'Why did they both fail?',
+    'Explain why each check failed.',
+    'Explain each of the failures',
+    'Which of them failed and why?',
+    'Which of these didn’t pass and why?',
+    'Why did these fail?',
+    'What caused these failures?',
+    'Why did all of the previous checks fail?',
+    'Please explain the failed checks.',
+    'ＷＨＹ　ＤＩＤ　ＴＨＥＹ　ＦＡＩＬ？'
+  ]);
+  for (const [prompt, kinds] of [
+    ['测试和构建为什么都失败了？', ['test', 'build']],
+    ['测试和构建为什么全部失败了？', ['test', 'build']],
+    ['解释一下单测和构建的失败原因', ['test', 'build']],
+    ['类型检查、测试、构建和静态检查分别为什么报错？', ['test', 'build', 'typecheck', 'lint']],
+    ['Why did the tests and the build fail?', ['test', 'build']],
+    ['Why didn’t the tests and build pass?', ['test', 'build']],
+    ['Please explain the test and build failures', ['test', 'build']],
+    ['What caused tests and build to fail?', ['test', 'build']],
+    ['Which of the build and lint checks failed and why?', ['build', 'lint']],
+    ['Please explain why unit tests, lint, and typecheck failed.', ['test', 'typecheck', 'lint']]
+  ]) {
+    assert.equal(checkGroupIntent(prompt), 'explain', prompt);
+    assert.deepEqual(checkTarget(prompt).kinds, kinds, prompt);
+  }
+});
+
+test('diagnosis never expands a single check or consumes additional scope and actions', () => {
+  expectIntent(undefined, [
+    '为什么失败了？',
+    '测试为什么失败？',
+    '解释一下这个错误',
+    '这个检查的失败原因是什么？',
+    '为什么单测和测试都没通过？',
+    '测试、上线和构建为什么都失败了？',
+    '测试和构建的失败原因一样吗？',
+    '哪些失败，哪些通过，请把失败的都重跑',
+    '分别为什么失败，修好它们',
+    '请不要分析各项失败原因',
+    '如果这些检查都失败了，为什么？',
+    '为什么 npm test 和构建都失败了？',
+    '请解释今天其他项目的报错',
+    'Why did the build fail?',
+    'Why did the tests fail?',
+    'Explain this failure',
+    'Explain each failure in another project',
+    'Why did npm test and lint fail?',
+    'Why did tests, build, and deployment fail?',
+    'Which checks failed and why should I rerun them?',
+    'Which checks failed and why? Then rerun all checks.',
+    'Explain why the checks would fail if the API changed',
+    'Do not explain each failure',
+    'Why did both checks fail?\nFix them.'
+  ]);
+});
+
 test('continuing a group repair requires an imperative about the previous failures', () => {
   expectIntent('repair', [
     '接着修',

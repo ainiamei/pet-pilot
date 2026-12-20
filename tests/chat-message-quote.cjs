@@ -15,6 +15,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     stdin: {
       contents: [
         "export { sourceQuoteContext } from './sourceReferences';",
+        "export { checkDiagnoses } from './checkDiagnosis';",
         "export { checkStamp } from './quotedChecks';",
         "export { captureCheckInputs, projectPath } from './projectEvidence';",
         "export { checkRequestProblem } from './checkFollowUpGuard';"
@@ -26,9 +27,14 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     platform: 'node',
     outfile: bundle
   });
-  const { sourceQuoteContext, checkStamp, captureCheckInputs, projectPath, checkRequestProblem } = require(
-    bundle
-  );
+  const {
+    sourceQuoteContext,
+    checkDiagnoses,
+    checkStamp,
+    captureCheckInputs,
+    projectPath,
+    checkRequestProblem
+  } = require(bundle);
   const wc = win.webContents;
   const js = (script) => wc.executeJavaScript(script);
   const until = async (condition) => {
@@ -788,6 +794,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
         assert.equal(quote.messageId, reply.id);
         assert.equal(quote.logId, secondary.terminalLogs[index].id);
         assert.equal(quote.detail, undefined);
+        assert.equal(quote.diagnosis, undefined);
       }
       return quotes;
     };
@@ -803,6 +810,10 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
       assert.equal(checkRequestProblem(secondary, submission), undefined);
       await until('!' + get(linked) + ' && ' + field + '.value===""');
     };
+    await input('分别为什么失败？');
+    await until(caption + '?.textContent.includes("1 项失败检查")');
+    await until(() => selected()?.length === 1 && selected()[0].diagnosis === true);
+    assert.deepEqual(await js(labels), ['关联检查 · npm test']);
     await input(question);
     await group(question);
     const second = linked + ' + ' + linked;
@@ -848,6 +859,196 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     assert.equal(requests.length, initial + 2);
     console.log(
       'PASS A mixed check group can be removed, restored, narrowed and used for repair after a local answer'
+    );
+  }
+  async function checkGroupDiagnostics() {
+    const { report, marker, irrelevant, input, linked, selected, caption } = followUpFixture();
+    const prompt = '分别为什么失败？';
+    const initial = requests.length;
+    const cwd = fs.mkdtempSync(path.join(scratch, 'check-diagnostics-'));
+    const scripts = { test: 'node --test', build: 'tsc', lint: 'eslint .' };
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts }));
+    secondary = report('test', 'build', 'lint');
+    secondary.workspaceDir = cwd;
+    const [request, reply] = secondary.messages;
+    request.content = '运行测试、构建和静态检查。';
+    reply.content = '两项检查失败。';
+    reply.runStatus = 'partially_completed';
+    const [test, build, lint] = secondary.terminalLogs;
+    test.output = marker;
+    build.output = '开始构建\n…（已省略中间输出）…\n构建失败';
+    const location = 'src/price.ts(4,7): error TS2322: Type string is not assignable to type number.';
+    const prefix = 'building 🌙\n'.repeat(800);
+    const detail = { text: prefix + location + '\nstack frame'.repeat(800), truncated: false };
+    const diagnostic = { start: prefix.length, end: prefix.length + location.length };
+    build.detail = {
+      length: detail.text.length,
+      truncated: false,
+      diagnostic,
+      digest: createHash('sha256').update(detail.text).digest('hex')
+    };
+    Object.assign(lint, { command: 'npm run lint', output: 'lint succeeded', exitCode: 0 });
+    Object.assign(reply.toolCalls[2], { args: { command: lint.command }, status: 'done' });
+    Object.assign(reply.projectChecks[2], { label: '静态检查', status: 'passed', exitCode: 0 });
+    const askWhy = async (state, progress) => {
+      for (const log of state.terminalLogs) {
+        log.cwd = cwd;
+        log.checkStamp = checkStamp(log, captureCheckInputs(projectPath(cwd), log.command), false);
+        assert.ok(log.checkStamp);
+      }
+      wc.send('pilot:session-updated', state);
+      await until(
+        get('.project-checks summary') + '?.textContent.includes(' + JSON.stringify(progress) + ')'
+      );
+      await input(prompt);
+    };
+    const clear = async () => {
+      await input(irrelevant);
+      await until(() => archive.drafts.second?.prompt === irrelevant && !selected()?.length);
+    };
+    const target = { sessionId: secondary.id, messageId: reply.id, logId: build.id };
+    const reads = [];
+    let stored = detail;
+    ipcMain.handle('pilot:read-terminal-detail', (_event, pick) => {
+      reads.push(pick);
+      return { ok: true, ...stored };
+    });
+    const mixed = structuredClone(secondary);
+    mixed.terminalLogs[1].output = '';
+    delete mixed.terminalLogs[1].detail;
+    await askWhy(mixed, '1/3');
+    await until(caption + '?.textContent.includes("另有 1 项没有输出")');
+    assert.match(
+      await js(caption + '.textContent'),
+      /向模型发送 1 项失败检查.*另有 1 项没有输出，仅在本机核对/
+    );
+    await clear();
+
+    const silent = structuredClone(mixed);
+    silent.messages[1].content = '测试失败，构建和静态检查通过。';
+    silent.terminalLogs[0].output = '';
+    Object.assign(silent.terminalLogs[1], { exitCode: 0, output: 'compiled ok' });
+    silent.messages[1].toolCalls[1].status = 'done';
+    Object.assign(silent.messages[1].projectChecks[1], { status: 'passed', exitCode: 0 });
+    await askWhy(silent, '2/3');
+    await until(caption + '?.textContent.includes("证据不足")');
+    await until(() => selected()?.length === 1 && selected()[0].diagnosis === true);
+    assert.match(await js(caption + '.textContent'), /仅在本机核对.*不调用模型或执行命令/);
+    assert.equal(await js(get(linked + ' .quote-label') + '.textContent'), '关联检查 · npm test');
+    await preview(linked, '无终端输出');
+    assert.equal(reads.length, 0);
+    await clear();
+    await askWhy(secondary, '1/3');
+    await until(() => archive.drafts.second?.prompt === prompt && selected()?.length === 2);
+    await until(caption + '?.textContent.includes("2 项失败检查")');
+    assert.match(
+      await js(caption + '.textContent'),
+      /最多分 2 次向模型发送 2 项失败检查的类别、报错片段和退出状态.*用例统计.*仅解释.*不执行命令.*预览.*移除/
+    );
+    const pins = selected();
+    assert.deepEqual(
+      pins.map((q) => q.logId),
+      [test.id, build.id]
+    );
+    assert.ok(pins.every((quote) => quote.diagnosis && quote.followUp));
+    assert.equal(pins[0].detail, undefined);
+    assert.equal(pins[1].detail, true);
+    assert.equal(pins[1].start, diagnostic.start);
+    assert.equal(pins[1].end, diagnostic.end);
+    const second = linked + ' + ' + linked;
+    await preview(linked, marker);
+    await preview(second, location);
+    await copyExcerpt(second, location);
+    // An earlier successful preview must not allow a same-size replacement
+    // of just one retained diagnostic to send the rest of the group.
+    const verified = reads.length;
+    stored = { ...detail, text: detail.text.replace('TS2322', 'TS2323') };
+    await enter('.composer-textarea');
+    await until(get('.composer-feedback[role="alert"]') + '?.textContent.includes("详细输出")');
+    assert.ok(reads.length > verified);
+    assert.deepEqual(selected(), pins);
+    assert.equal(requests.length, initial);
+    stored = detail;
+    await enter('.composer-textarea');
+    await until(() => requests.length === initial + 1);
+    const submission = requests.at(-1);
+    assert.equal(submission.prompt, prompt);
+    assert.deepEqual(submission.sourceQuotes, pins);
+    assert.doesNotMatch(
+      JSON.stringify(submission),
+      /AssertionError|price\.ts|lint succeeded|building 🌙|stack frame/
+    );
+    for (const pick of reads) assert.deepEqual(pick, target);
+    const details = { read: () => detail };
+    assert.equal(checkRequestProblem(secondary, submission, details), undefined);
+    const checks = checkDiagnoses(secondary, submission.sourceQuotes, details);
+    assert.deepEqual(
+      checks.map((item) => JSON.parse(item.evidence)),
+      [
+        { check: '测试', exitCode: 1, outcome: '失败', output: marker },
+        { check: '构建', exitCode: 1, outcome: '失败', output: location }
+      ]
+    );
+    await until('!' + get(linked) + ' && ' + field + '.value===""');
+    const beforeLabels = reads.length;
+    secondary.messages.push(
+      {
+        id: 'diagnose',
+        role: 'user',
+        content: prompt,
+        executionMode: 'chat',
+        sourceQuotes: submission.sourceQuotes
+      },
+      {
+        id: 'diagnosis',
+        role: 'assistant',
+        content: checks.map((check) => check.heading).join('\n\n'),
+        runStatus: 'answered'
+      }
+    );
+    const sent = '[data-message-id="diagnose"] .sent-source-quote[data-follow-up="true"]';
+    const sentSecond = sent + ' + .sent-source-quote';
+    const label = (selector) => get(selector + ' .quote-label') + '?.textContent';
+    wc.send('pilot:session-updated', secondary);
+    await until(label(sent) + '==="1. npm test" && ' + label(sentSecond) + '==="2. npm run build"');
+    assert.equal(reads.length, beforeLabels, 'Command labels must not fetch retained output');
+    await preview(sentSecond, location);
+    await copyExcerpt(sentSecond, location);
+    const locate = sentSecond + ' .quote-locate';
+    await enter(locate);
+    await until(`(()=>{
+      const pre=${get('[data-command-id="log1"] .command-output[data-detail="true"]')};
+      const range=CSS.highlights.get('chat-find-active')?.values().next().value;
+      return !!pre && range?.startContainer===pre.firstChild && range.startOffset===${diagnostic.start} &&
+        range.endOffset===${diagnostic.end} && range.toString()===${JSON.stringify(location)};
+    })()`);
+    await enter('.chat-find-return');
+    await until('document.activeElement===' + get(locate));
+    const replaced = structuredClone(secondary);
+    replaced.terminalLogs[1].command = 'npm run audit';
+    replaced.messages[1].toolCalls[1].args.command = 'npm run audit';
+    wc.send('pilot:session-updated', replaced);
+    await until(label(sentSecond) + '==="2. 原检查无法核对"');
+    await until('!!' + get(sentSecond + ' .quote-preview [role="alert"]'));
+    assert.equal(await js(label(sent)), '1. npm test');
+    assert.equal(await js('!!' + get(locate)), false);
+    assert.equal(await js('!!' + get(sentSecond + ' .quote-copy')), false);
+    await click(sentSecond + ' .quote-label');
+    const beforeRestore = reads.length;
+    const missing = structuredClone(secondary);
+    missing.terminalLogs = missing.terminalLogs.filter((log) => log.id !== test.id);
+    wc.send('pilot:session-updated', missing);
+    await until(label(sent) + '==="1. 原检查无法核对" && ' + label(sentSecond) + '==="2. npm run build"');
+    wc.send('pilot:session-updated', secondary);
+    await until(label(sent) + '==="1. npm test" && ' + label(sentSecond) + '==="2. npm run build"');
+    assert.equal(reads.length, beforeRestore);
+    assert.equal(requests.length, initial + 1);
+    console.log(
+      'PASS Sent diagnosis labels verify command order without loading details and locate only the original attempt'
+    );
+    ipcMain.removeHandler('pilot:read-terminal-detail');
+    console.log(
+      'PASS Group diagnosis previews only failed checks and rejects a replaced detail before sending'
     );
   }
   async function checkDetailedFollowUp() {
@@ -1253,6 +1454,7 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     await checkTerminalQuotes();
     await checkLinkedFollowUp();
     await checkGroupFollowUp();
+    await checkGroupDiagnostics();
     await checkDetailedFollowUp();
     await checkDetailedOutput();
   } finally {

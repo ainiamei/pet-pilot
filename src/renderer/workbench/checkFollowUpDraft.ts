@@ -131,6 +131,16 @@ async function checkIssue(session: AgentSession, quotes: LinkedQuote[], match: C
   }
 }
 
+function diagnosisHint(quotes: readonly LinkedQuote[]) {
+  const count = quotes.filter((quote) => quote.end > quote.start).length;
+  const skipped = quotes.length - count;
+  const preview = quotes.length > 1 ? '可逐项预览或整组移除。' : '可预览或移除。';
+  if (!count) return '失败检查没有输出，证据不足。仅在本机核对，不调用模型或执行命令。' + preview;
+  const missing = skipped ? `另有 ${skipped} 项没有输出，仅在本机核对。` : '';
+  const requests = count === 1 ? '将向模型发送' : `最多分 ${count} 次向模型发送`;
+  return `${requests} ${count} 项失败检查的类别、报错片段和退出状态，含已有用例统计。仅解释，不执行命令。${missing}${preview}`;
+}
+
 interface LinkedCheckState {
   issue?: string;
   restore?: string;
@@ -174,6 +184,7 @@ export function useLinkedCheckState(
   if (!quotes?.length) return { pending: true };
   if (verified?.proof !== match || verified.quotes !== quotes) return { hint: '正在核对关联检查…' };
   if (verified.issue) return { issue: verified.issue };
+  if (match.intent === 'explain' && quotes[0].diagnosis) return { commands, hint: diagnosisHint(quotes) };
   const hint = {
     status: '仅在本机核对检查结果，不运行命令。',
     explain: '将向模型发送报错片段和退出状态，仅解释原因。',

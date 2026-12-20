@@ -35,6 +35,8 @@ export interface TerminalQuote {
   kind: 'terminal';
   /** Attached by the composer for a direct follow-up. Re-resolve before dispatch. */
   followUp?: true;
+  /** One failure in a read-only diagnostic request. Never an execution target. */
+  diagnosis?: true;
   /** Offsets into the locally retained output, never the summary. */
   detail?: true;
   id: string;
@@ -205,8 +207,9 @@ function parseTextQuote(entry: Record<string, unknown>, sessionId: string): Mess
   const { id, messageId, role, logId, start, end, digest } = entry;
   const linked = entry.kind === 'terminal' && entry.followUp === true;
   const detail = entry.kind === 'terminal' && entry.detail === true;
+  const diagnosis = linked && entry.diagnosis === true;
   if (
-    Object.keys(entry).length !== 8 + Number(linked) + Number(detail) ||
+    Object.keys(entry).length !== 8 + Number(linked) + Number(detail) + Number(diagnosis) ||
     (detail && (!positive(end) || end > MAX_TERMINAL_DETAIL)) ||
     !isSessionId(id) ||
     entry.sessionId !== sessionId ||
@@ -229,6 +232,7 @@ function parseTextQuote(entry: Record<string, unknown>, sessionId: string): Mess
       end,
       digest,
       ...(linked && { followUp: true }),
+      ...(diagnosis && { diagnosis: true }),
       ...(detail && { detail: true })
     };
   if (entry.kind !== 'message' || (role !== 'user' && role !== 'assistant')) return invalid();
@@ -251,7 +255,8 @@ export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): 
         !isRecord(item) ||
         item.kind !== 'terminal' ||
         item.followUp !== true ||
-        item.detail !== undefined ||
+        item.diagnosis !== first.diagnosis ||
+        (item.detail !== undefined && item.diagnosis !== true) ||
         item.messageId !== first.messageId ||
         typeof item.logId !== 'string' ||
         ids.has(item.logId)

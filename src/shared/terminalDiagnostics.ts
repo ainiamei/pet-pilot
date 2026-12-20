@@ -1,4 +1,4 @@
-import { MAX_DIAGNOSTIC_CHARS } from './terminalDetail';
+import { COMPACT_DIAGNOSTIC_CHARS, MAX_DIAGNOSTIC_CHARS } from './terminalDetail';
 
 const MAX_LINES = 24;
 
@@ -73,6 +73,24 @@ function classify(line: string, previous: Kind | undefined, indented: boolean): 
 
 /** Return offsets into the original sanitized text only for evidence missing from the short log. */
 export function detailDiagnostic(text: string, summary: string): { start: number; end: number } | undefined {
+  return selectDiagnostic(text, summary, MAX_DIAGNOSTIC_CHARS);
+}
+
+/** Rank only lines that belong to the selected diagnostic. Re-scanning the
+ * entire log with a smaller budget could return a different error. */
+export function compactDiagnostic(text: string, range: { start: number; end: number }) {
+  const { start, end } = range;
+  if (end - start <= COMPACT_DIAGNOSTIC_CHARS) return;
+  const selected = text.slice(start, end);
+  const shorter = selectDiagnostic(selected, '', COMPACT_DIAGNOSTIC_CHARS);
+  if (shorter) return { start: start + shorter.start, end: start + shorter.end };
+  // A single large block may no longer contain a complete assertion pair.
+  let limit = start + COMPACT_DIAGNOSTIC_CHARS;
+  if (/[\uD800-\uDBFF]/.test(text.charAt(limit - 1))) limit--;
+  return { start, end: limit };
+}
+
+function selectDiagnostic(text: string, summary: string, limit: number) {
   const known = new Set(summary.split('\n').map((line) => line.trim()));
   let best: { start: number; end: number } | undefined;
   let score = 0;
@@ -115,16 +133,22 @@ export function detailDiagnostic(text: string, summary: string): { start: number
     }
     // Never split a line to squeeze it into the preceding block. Only a single
     // oversized line can need clipping. Drop its indentation before clipping.
-    if (block.length === MAX_LINES || (block.length && next - block[0].start > MAX_DIAGNOSTIC_CHARS))
+    if (block.length === MAX_LINES || (block.length && next - block[0].start > limit)) {
+      // Only the compact pass operates within a single known diagnostic.
+      // Keep fitting lines so a long heading cannot separate expected and actual.
+      const pending =
+        limit === COMPACT_DIAGNOSTIC_CHARS ? block.filter((line) => next - line.start <= limit) : [];
       finish();
+      block = pending;
+    }
     const kind = classify(body.slice(0, 600), block.at(-1)?.kind, /^\s/.test(raw));
     if (!kind || kind === 'heading' || (kind === 'failure' && block.some((line) => line.kind === 'failure')))
       finish();
     if (!kind || (kind === 'metadata' && !block.length)) continue;
     let end = next;
-    if (raw.length > MAX_DIAGNOSTIC_CHARS) {
+    if (raw.length > limit) {
       start += raw.indexOf(body);
-      end = start + Math.min(body.length, MAX_DIAGNOSTIC_CHARS);
+      end = start + Math.min(body.length, limit);
       if (/[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end--;
     }
     block.push({

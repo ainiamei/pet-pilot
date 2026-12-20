@@ -21,8 +21,12 @@ export function verifiedTerminalQuote(
   const log = terminalRecord(session, quote);
   if (!session || !log) throw new Error(changedTerminal);
   if (quote.followUp && quote.detail) {
-    const suggested = log.detail?.diagnostic;
-    if (!suggested || suggested.start !== quote.start || suggested.end !== quote.end)
+    const matches = (range?: { start: number; end: number }) =>
+      range?.start === quote.start && range.end === quote.end;
+    if (
+      !matches(log.detail?.diagnostic) &&
+      !(quote.diagnosis === true && matches(log.detail?.compactDiagnostic))
+    )
       throw new Error(changedTerminal);
   }
   const result = verifiedExcerpt(session, log, quote, details);

@@ -128,6 +128,7 @@ import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
 import { maskedTestFailure, verifiedTestReply, withdrawnCheckReply } from './testOutcome';
+import { checkDiagnoses, diagnosisPrompt, explainChecks } from './checkDiagnosis';
 import { checkRequestProblem, linkedFollowUp, terminalStatusText } from './checkFollowUpGuard';
 import { bindProjectRepair, bindQuotedChecks } from './quotedChecks';
 import { repairPlan } from '../../shared/repairIntent';
@@ -1001,6 +1002,7 @@ export class AgentOrchestrator {
     const reviewComments = new ReviewComments(this.store,
       quotes?.length && !chatOnly && !planModeActive ? original.content : '');
     let recheck: ReturnType<typeof bindQuotedChecks>;
+    let diagnoses: ReturnType<typeof checkDiagnoses> | undefined;
     let quoteContext = '';
     let lookupFileText: string | undefined;
     let literalEvidence = false;
@@ -1019,7 +1021,12 @@ export class AgentOrchestrator {
           ? resolveMentionInput(params.prompt, session, session.workspaceDir, mentionPin) : undefined;
         if (references?.pin && !resume) userMsg.mentionPin = references.pin;
         if (lookup?.ordered) lookupFileText = references?.completeFileText;
-        quoteContext = [quotes && sourceQuoteContext(session, quotes, reviewComments, this.store.terminalDetails), references?.contextBlock].filter(Boolean).join('\n\n');
+        if (quotes?.some(quote => 'kind' in quote && quote.kind === 'terminal' && quote.diagnosis)) {
+          if (resume || !chatOnly || terminalRead !== 'explain' || references) throw new Error('请在原会话中重新选择要解释的检查。');
+          diagnoses = checkDiagnoses(session, quotes, this.store.terminalDetails);
+        } else {
+          quoteContext = [quotes && sourceQuoteContext(session, quotes, reviewComments, this.store.terminalDetails), references?.contextBlock].filter(Boolean).join('\n\n');
+        }
         if (repairKinds) recheck = bindProjectRepair(session, repairKinds, commandKind, resume);
         else if (!chatOnly && !planModeActive) recheck = bindQuotedChecks(session, original, commandKind, resume);
         if (resume?.project?.repair && !recheck?.discovery) throw new Error('无法核对原修复请求，请在项目中重新发起检查。');
@@ -1179,7 +1186,7 @@ export class AgentOrchestrator {
     const localRerun = recheck?.intent === 'rerun';
     if (localRerun) assistantMsg.routeBadge = '本地复验';
     const missingModel = settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai);
-    if (!discovery && !localRerun && !localStatus && !savingTable && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && missingModel) {
+    if (!discovery && !localRerun && !localStatus && !diagnoses && !savingTable && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && missingModel) {
       assistantMsg.failed = true;
       assistantMsg.runStatus = 'failed';
       assistantMsg.content =
@@ -1263,6 +1270,31 @@ export class AgentOrchestrator {
     };
     this.onPresenceChange({ phase: 'planning', statusText: localStatus ? '正在核对命令记录…' : chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
+      if (diagnoses) {
+        // Send one bounded excerpt per question, never the conversation history,
+        // older task summary or a list of tools to the diagnostic model.
+        const language = replyLanguageCue(userMsg.content, settings.ai.systemPrompt);
+        const system = [DEFAULT_REPLY_LANGUAGE, settings.ai.systemPrompt, diagnosisPrompt, language].filter(Boolean).join('\n');
+        const signal = abortController.signal;
+        assistantMsg.routeBadge = '逐项诊断';
+        const unresolved = await explainChecks(diagnoses, {
+          signal,
+          append: appendReply,
+          replace: text => { assistantMsg.content = text; publishReply(); },
+          progress: statusText => this.onPresenceChange({ phase: 'planning', statusText, sessionId: session.id }),
+          infer: missingModel ? undefined : (evidence, delta) => this.modelRouter.streamChatWithTools(settings.ai,
+            [{ role: 'system', content: system }, { role: 'user', content: evidence }], [], delta, signal, undefined,
+            { fastReply: true, replyLanguage: language, onFirstResponse: markModel, onLocalStage, requiredQuote: evidence }),
+          record: reply => {
+            assistantMsg.usage = accumulateUsage(assistantMsg.usage, reply.usage);
+            session.tokenStats = accumulateUsage(session.tokenStats, reply.usage);
+            assistantMsg.bundledInference = assistantMsg.bundledInference !== false && reply.bundled === true;
+          }
+        });
+        assistantMsg.runStatus = unresolved ? 'needs_verification' : 'answered';
+        this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+        return session;
+      }
       if (localStatus && quotes?.length) {
         assistantMsg.content = terminalStatusText(session, quotes);
         assistantMsg.routeBadge = '本地核对命令';
@@ -4582,7 +4614,7 @@ ${session.rollingSummary}` });
         });
       } catch {}
       if (!savingTable && !pageLookup && !planModeActive && !imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
-        const skipMemory = localRerun || localStatus || (discovery && !checkpoint.fileOutputs?.length) || declinesMemory(original.content);
+        const skipMemory = !!diagnoses || localRerun || localStatus || (discovery && !checkpoint.fileOutputs?.length) || declinesMemory(original.content);
         if (!weChatMessage && !skipMemory) {
           this.learnAfterTurn(session.id, original, recalledMemoryIds);
         }

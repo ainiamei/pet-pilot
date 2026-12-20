@@ -5,6 +5,8 @@ import type { TerminalTarget } from './terminalQuote';
 export const MAX_TERMINAL_DETAIL = 256 * 1024;
 
 export const MAX_DIAGNOSTIC_CHARS = 3200;
+// Four independent diagnostics must fit the 8,000 UTF-16 unit quote budget.
+export const COMPACT_DIAGNOSTIC_CHARS = 2000;
 
 export interface TerminalDetailOutput {
   text: string;
@@ -18,6 +20,7 @@ export interface TerminalDetail {
   temporary?: true;
   /** Offsets only. The text stays in the local output store. */
   diagnostic?: { start: number; end: number };
+  compactDiagnostic?: { start: number; end: number };
 }
 
 export type TerminalDetailResult = ({ ok: true } & TerminalDetailOutput) | { ok: false; message: string };
@@ -38,7 +41,7 @@ export function isTerminalDetailTarget(value: unknown): value is TerminalTarget 
   );
 }
 
-function validDiagnostic(value: unknown, length: number) {
+function validDiagnostic(value: unknown, length: number): value is { start: number; end: number } {
   return (
     !!value &&
     typeof value === 'object' &&
@@ -71,6 +74,13 @@ export function isTerminalDetail(value: unknown): value is TerminalDetail {
     value.length > 0 &&
     value.length <= MAX_TERMINAL_DETAIL &&
     (!('diagnostic' in value) || validDiagnostic(value.diagnostic, value.length)) &&
+    (!('compactDiagnostic' in value) ||
+      ('diagnostic' in value &&
+        validDiagnostic(value.diagnostic, value.length) &&
+        value.diagnostic.end - value.diagnostic.start > COMPACT_DIAGNOSTIC_CHARS &&
+        validDiagnostic(value.compactDiagnostic, value.diagnostic.end) &&
+        value.compactDiagnostic.start >= value.diagnostic.start &&
+        value.compactDiagnostic.end - value.compactDiagnostic.start <= COMPACT_DIAGNOSTIC_CHARS)) &&
     (!('temporary' in value) || value.temporary === true)
   );
 }

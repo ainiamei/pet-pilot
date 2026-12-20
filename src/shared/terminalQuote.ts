@@ -22,7 +22,7 @@ export function commandResult(log: TerminalLogRecord) {
 
 type Conversation = Pick<AgentSession, 'id' | 'messages' | 'terminalLogs'>;
 export type TerminalTarget = Pick<TerminalQuote, 'sessionId' | 'messageId' | 'logId'>;
-export type TerminalRange = TerminalTarget & Pick<TerminalQuote, 'start' | 'end' | 'detail'>;
+export type TerminalRange = TerminalTarget & Pick<TerminalQuote, 'start' | 'end' | 'detail' | 'diagnosis'>;
 
 export const changedTerminal = '原命令输出已变化或不在当前会话的执行记录中，请移除后重新选择。';
 
@@ -96,7 +96,8 @@ export function terminalQuoteVersion(session: Conversation | undefined, range: T
     outcome,
     range.start,
     range.end,
-    ...(detail ? ['detail', detail.digest, detail.length, detail.truncated] : [])
+    ...(detail ? ['detail', detail.digest, detail.length, detail.truncated] : []),
+    ...(range.diagnosis ? ['diagnosis'] : [])
   ]);
 }
 
