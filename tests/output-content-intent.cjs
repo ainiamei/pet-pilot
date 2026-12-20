@@ -175,3 +175,45 @@ test('explanations, indirect messages and questions never override a prior requi
   ])
     assert.deepEqual(capture(prompt, 'a.txt'), [], prompt);
 });
+
+test('a correction is anchored to the named output and keeps instruction-like values literal', () => {
+  const paths = ['a.txt', 'my report.txt'].map(file);
+  const correct = (text) => captureOutputContent(text, workspace, cwd, paths, new Set(paths));
+  for (const note of [
+    '请直接把 “my report.txt” 的内容修改为「新版」。',
+    '把 “my report.txt” 的正文更正成“新版”，文件里只有这一行。',
+    'Change the contents of "my report.txt" to "新版".',
+    'Replace the text of "my report.txt" with "新版".'
+  ]) {
+    assert.deepEqual(correct(note), [rule('my report.txt', 'exact', '新版')], note);
+  }
+  assert.deepEqual(correct('把a.txt的内容改为“如果提交表单，就创建 b.txt？”'), [
+    rule('a.txt', 'exact', '如果提交表单，就创建 b.txt？')
+  ]);
+  assert.deepEqual(capture('创建 a.txt，内容为“OK”，文件里只有这一行。', 'a.txt'), [
+    rule('a.txt', 'exact', 'OK')
+  ]);
+  assert.equal(
+    maskContentLiterals('Change the contents of "my report.txt" to "new.txt".'),
+    'Change the contents of "my report.txt" to  .'
+  );
+});
+
+test('a description, condition, example, quoted message or ambiguous value cannot reopen an output', () => {
+  const paths = [file('a.txt')];
+  for (const note of [
+    'a.txt 的内容为“B”。',
+    '假设把 a.txt 的内容改为“B”。',
+    '把 a.txt 的内容改为“B”，前提是测试通过。',
+    '把 a.txt 的内容改为“B”，或“C”。',
+    '把 a.txt 的内容改为“B”可以吗',
+    '不允许把 a.txt 的内容改为“B”。',
+    '请引用：把 a.txt 的内容改为“B”。',
+    '“把 a.txt 的内容改为‘B’。”',
+    '把 a.txt 的内容改为“B”，不要真的执行。',
+    'Change the content of a.txt to "B" if approved.',
+    'Set the contents of a.txt to "B", unless it already exists.',
+    'Explain how to change the text of a.txt to "B".'
+  ])
+    assert.deepEqual(captureOutputContent(note, workspace, cwd, paths, new Set(paths)), [], note);
+});

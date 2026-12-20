@@ -25,6 +25,35 @@ const include =
 const writeTo = /^(?:(?:请|帮我|麻烦)\s*)*(?:将|把|(?:please\s+)?(?:write|save|append)(?: exactly)?)\s*$/iu;
 const writeIn = /^(?:(?:请|帮我|麻烦)\s*)*(?:在|向|往)\s*/u;
 const coordinated = /^(?:(?:、|和|及|与|,|，|以及|\band\b)\s*)+$/iu;
+const uncertainCorrection =
+  /[?？]|(?:吗|呢|么|是否可行|有何影响)\s*(?:[。！；;!]|$)|假如|假设|如果|倘若|要是|前提是|只有[^。]*才|除非|(?:^|[，,])\s*若|(?:不要|无需|不得|禁止|不允许|别|勿)(?:再|实际|真的)?(?:执行|修改|更改|更新|写入)|\b(?:if|unless|assuming|suppose|provided that)\b/iu;
+
+// A caller may use an exact replacement to reopen a completed output. Restrict that
+// case to a direct instruction, never a description of what the file currently says.
+function correction(before: string, after: string) {
+  if (
+    after &&
+    !/^(?:[，,]\s*(?!\s|或|还是|也许|or\b)|(?:并且?|然后|再)(?:创建|生成|新建|修改|更新)|and\s+(?:create|update)\b)/iu.test(
+      after
+    )
+  )
+    return false;
+  const cue = before
+    .trim()
+    .replace(/^[，,]?\s*(?:请|帮我|麻烦|直接|再|然后|另外|并且?|please\s+|then\s+|and\s+)*/iu, '')
+    .replace(/\s*[:：=]$/u, '')
+    .replace(target, '\x01')
+    .trim();
+  return (
+    /^(?:将|把)?\s*(?:文件)?\s*(?:\x01\s*(?:文件)?(?:中|里|内)?的?\s*)?(?:内容|正文|文本)\s*(?:改|换|修改|更改|调整|改写|设置|更新|修正|更正|替换|重写)(?:为|成)$/u.test(
+      cue
+    ) ||
+    /^(?:修改|更正|更新|重写|创建|生成|新建)\s*\x01\s*[，,]?\s*的?(?:内容|正文|文本)(?:为|是)$/u.test(cue) ||
+    /^(?:change|set|replace|correct|update)\s+(?:the\s+)?(?:(?:contents?|text)(?:\s+of\s+\x01)?|\x01(?:'s)?\s+(?:contents?|text))\s+(?:to|with)(?:\s+exactly)?$/iu.test(
+      cue
+    )
+  );
+}
 
 function unquote(raw: string) {
   if (!raw.startsWith('\x60\x60\x60')) return raw.slice(1, -1);
@@ -54,6 +83,7 @@ function classify(before: string, after: string, text: string, previous?: Clause
   )
     return /追加|append/i.test(cue + after.slice(0, 2)) ? 'includes' : 'exact';
   if (fileName.test(text)) {
+    if (/\b(?:contents?|text)\s+of$/iu.test(cue)) return;
     // “保留 X.md 原样” and “写入 X.md” name files rather than required text.
     if (/(?:保留|\bkeep|\bpreserve|添加|\bwith)$/iu.test(cue)) return;
     if (/写入$/u.test(cue) && !/(?:中|里|内|内容|正文)\s*写入$/u.test(cue)) return;
@@ -65,6 +95,7 @@ function classify(before: string, after: string, text: string, previous?: Clause
 
 interface Clause {
   before: string;
+  correction: boolean;
   destination?: string;
   paired: boolean;
   kind: Kind;
@@ -73,9 +104,17 @@ interface Clause {
 
 // Parse the surrounding sentence only. Words, filenames and punctuation inside a
 // required value must never become new operations, including when invoked by fileRequirements.
-function scan(prompt: string) {
+export function tokenizeOutputLiterals(prompt: string) {
   const quotes: string[] = [];
-  const masked = prompt.replaceAll('\0', ' ').replace(literal, (raw) => '\0' + (quotes.push(raw) - 1) + '\0');
+  const masked = prompt
+    .replaceAll('\0', ' ')
+    .replace(literal, (raw) => '\0' + (quotes.push(raw) - 1) + '\0')
+    .replaceAll('\x01', ' ');
+  return { quotes, masked };
+}
+
+function scan(prompt: string) {
+  const { quotes, masked } = tokenizeOutputLiterals(prompt);
   const content = new Set<number>();
   const sentences: Clause[][] = [];
   const joined = masked.replace(/([:：])\s*\n\s*(?=\0)/gu, '$1');
@@ -90,7 +129,8 @@ function scan(prompt: string) {
       const end = match.index + match[0].length;
       const after = sentence.slice(end).trimStart();
       const previous = clauses.at(-1);
-      const kind = classify(before, after, text, previous);
+      const change = correction(before, after);
+      const kind = change ? 'exact' : classify(before, after, text, previous);
       if (!kind) continue;
       content.add(index);
       start = end;
@@ -101,6 +141,7 @@ function scan(prompt: string) {
       const paired = /分别/u.test(before) || (previous?.paired === true && coordinated.test(before.trim()));
       clauses.push({
         before,
+        correction: change,
         paired,
         destination:
           destination && /(?:将|把|\b(?:write|save|append)(?: exactly)?)\s*$/iu.test(before)
@@ -126,9 +167,11 @@ export function captureOutputContent(
   prompt: string,
   workspace: string,
   cwd: string,
-  outputPaths: readonly string[]
+  outputPaths: readonly string[],
+  existing?: ReadonlySet<string>
 ): OutputContentRule[] {
-  const { sentences, quotes } = scan(prompt);
+  const { sentences, quotes, masked } = scan(prompt);
+  const uncertain = existing?.size && uncertainCorrection.test(masked);
   const rules: OutputContentRule[] = [];
   const outputs = new Set(outputPaths);
   const seen = new Set<string>();
@@ -157,7 +200,7 @@ export function captureOutputContent(
   for (const clauses of sentences) {
     let active: readonly string[] = outputs.size === 1 ? outputPaths : [];
     let pairs: (string | undefined)[] = [];
-    for (const { before, destination, paired, kind, text } of clauses) {
+    for (const { before, destination, paired, kind, text, correction } of clauses) {
       // Keep quoted paths intact, even when the name itself contains an action word.
       const prefix = /(?:写入|追加)\s*[:：]?\s*$/u.test(before) ? writeIn.exec(before.trimStart()) : null;
       const context =
@@ -188,6 +231,7 @@ export function captureOutputContent(
         active = targets.flatMap((match) => resolveName(match, context, direct) ?? []);
       }
       for (const file of active) {
+        if (kind === 'exact' && existing?.has(file) && (uncertain || (!correction && !direct))) continue;
         const key = [file, kind, text].join('\0');
         if (seen.has(key)) continue;
         seen.add(key);

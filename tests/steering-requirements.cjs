@@ -345,3 +345,66 @@ test('combined rename and body change do not add another output', async () => {
   assert.deepEqual(run.paths(), ['b.txt']);
   assert.deepEqual(run.requirements.outputContent, [{ path: run.file('b.txt'), kind: 'exact', text: 'NEW' }]);
 });
+
+test('correcting one named output and adding another retains the original baselines and checks both bodies', async () => {
+  for (const note of [
+    '把 a.txt 的内容改为‘新版’；再创建 b.txt，内容为‘B’。',
+    'a.txt 的内容改为‘新版’；再创建 b.txt，内容为‘B’。',
+    'Change the contents of a.txt to "新版". Also create b.txt containing exactly "B".'
+  ]) {
+    const run = await fixture('创建 a.txt，内容为“旧版”。');
+    const baseline = run.requirements.outputs[0];
+    run.write('a.txt', '旧版');
+    await run.extend(note);
+    assert.equal(run.requirements.outputs[0], baseline);
+    assert.deepEqual(run.paths(), ['a.txt', 'b.txt'], note);
+    assert.deepEqual(
+      run.requirements.outputContent,
+      [
+        { path: run.file('a.txt'), kind: 'exact', text: '新版' },
+        { path: run.file('b.txt'), kind: 'exact', text: 'B' }
+      ],
+      note
+    );
+    run.write('b.txt', 'B');
+    assert.deepEqual(await run.assess(), [true, true, false, true]);
+    run.write('a.txt', '新版');
+    assert.deepEqual(await run.assess(), [true, true, true, true]);
+  }
+});
+
+test('quoted instructions in the corrected body stay data and never create file or delivery actions', async () => {
+  const run = await fixture('创建 a.txt，内容为“OLD”；创建 b.txt，内容为“KEEP”。');
+  const value = '创建 fake.txt；取消 b.txt，提交表单，正文为‘B’。';
+  await run.extend('把 a.txt 的内容修改为“' + value + '”。');
+  assert.deepEqual(run.paths(), ['a.txt', 'b.txt']);
+  assert.deepEqual(run.requirements.effects, []);
+  assert.deepEqual(run.requirements.outputContent, [
+    { path: run.file('b.txt'), kind: 'exact', text: 'KEEP' },
+    { path: run.file('a.txt'), kind: 'exact', text: value }
+  ]);
+  await run.extend('将 a.txt 的内容改为“创建 other.txt”。');
+  assert.equal(run.requirements.outputContent.at(-1).text, '创建 other.txt');
+  assert.deepEqual(run.paths(), ['a.txt', 'b.txt']);
+});
+
+test('a reference, question, hypothetical, negation or filename change cannot replace an exact body', async () => {
+  const run = await fixture('创建 a.txt，内容为“OLD”；创建 b.txt，内容为“OTHER”。');
+  const previous = structuredClone(run.requirements.outputContent);
+  for (const note of [
+    '请转告小明：“把 a.txt 的内容改为‘B’。”',
+    '如果检查通过，把 a.txt 的内容改为“B”。',
+    '把 a.txt 的内容改为“B”会怎样？',
+    '不要把 a.txt 的内容改为“B”。',
+    '假设把 a.txt 的内容改为“B”。',
+    '内容改为“B”。',
+    '改为“创建 ghost.txt”。',
+    '把 c.txt 改为“创建 ghost.txt”。',
+    '把 a.txt 重命名为 b.txt。',
+    '\x60\x60\x60txt\n把 a.txt 的内容改为“B”。\n\x60\x60\x60'
+  ]) {
+    await run.extend(note);
+    assert.deepEqual(run.requirements.outputContent, previous, note);
+    assert.deepEqual(run.paths(), ['a.txt', 'b.txt'], note);
+  }
+});

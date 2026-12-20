@@ -305,6 +305,27 @@ export function attachRequiredOutputs(requirements: TaskRequirements, checks: Ta
   }
 }
 
+/** Historical checks still verify previous writes, but only current deliveries count. */
+function meetsOutputMinimum(requirements: TaskRequirements, verified: ReadonlySet<string>) {
+  const excluded = new Set(requirements.preserve.map(({ path }) => fileIdentity(path)));
+  for (const file of requirements.withdrawnOutputs ?? []) excluded.add(fileIdentity(file));
+  const named = new Set(requirements.outputs.map(({ path }) => path));
+  const namedIds = new Set<string>();
+  const allIds = new Set<string>();
+  for (const file of verified) {
+    const identity = fileIdentity(file);
+    if (excluded.has(identity)) continue;
+    allIds.add(identity);
+    if (named.has(file)) namedIds.add(identity);
+  }
+  // Unnamed files may fill only the part of the requested count without
+  // explicit filenames. An extra log cannot make two hard links independent.
+  return (
+    allIds.size >= requirements.minimumOutputs &&
+    namedIds.size >= Math.min(named.size, requirements.minimumOutputs)
+  );
+}
+
 export async function assessTaskRequirements(
   requirements: TaskRequirements,
   checks: TaskCheck[],
@@ -326,7 +347,7 @@ export async function assessTaskRequirements(
       ? [
           {
             label: '交付至少 ' + requirements.minimumOutputs + ' 份独立文件',
-            passed: new Set([...verifiedOutputs].map(fileIdentity)).size >= requirements.minimumOutputs
+            passed: meetsOutputMinimum(requirements, verifiedOutputs)
           }
         ]
       : []),

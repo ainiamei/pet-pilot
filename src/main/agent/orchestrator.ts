@@ -1,5 +1,7 @@
 import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent, contentRepair } from './outputContent';
+import { prepareOutputRevision, reconcileOutputChecks, recordExactWrite } from './outputRevisions';
+import { normalizeCommonToolArgs } from './tools/toolResilience';
 import { sourceQuoteContext, TurnSources } from './sourceReferences';
 import { assertQuoteMode, type SourceQuote } from '../../shared/sourceQuote';
 import { selectTransaction } from './turnUndo';
@@ -1924,6 +1926,9 @@ export class AgentOrchestrator {
         ...(resume.project?.receipts.flatMap((receipt) => receipt.inputs?.paths ?? []) ?? []),
         ...(resume.project?.receipts.flatMap((receipt) => receipt.edited?.map((item) => item.path) ?? []) ?? [])
       ])] : [];
+      const protectedTextFiles = (revising?: string) => (checkpoint.fileOutputs ?? [])
+        .filter((output) => output.exactWrite && output.path !== revising)
+        .map((output) => output.path);
       if (resume) {
         const checkInterrupted = project.reviewInputs(session);
         publishProjectChecks();
@@ -1958,7 +1963,10 @@ export class AgentOrchestrator {
           const rows = await assessOutputContent(requirements, session.workspaceDir, verified);
           for (const file of verified) {
             const rules = rows.filter((row) => row.contentPath === file);
-            if (rules.length && rules.every((row) => row.passed)) checkedFiles.push(file);
+            // Exact write receipts are guarded separately, so a later explicit
+            // correction can never lift protection on a patch or project input.
+            if (rules.length && rules.every((row) => row.passed) &&
+                !edited.some((output) => output.path === file && output.exactWrite)) checkedFiles.push(file);
           }
         }
         const gone = await verifyRemovals(removed);
@@ -2188,18 +2196,15 @@ ${session.rollingSummary}` });
           rejectedContent.clear();
           delete assistantMsg.requirements;
           const amended = structuredClone(requirements);
-          const existing = new Set(amended.outputs.map((check) => check.path));
           if (!planModeActive) {
             for (const note of notes) {
               await extendTaskRequirements(amended, note.text, session.workspaceDir, session.currentCwd || session.workspaceDir, settings.memories, checkpoint);
             }
           }
           abortController.signal.throwIfAborted();
-          for (const output of amended.outputs) existing.delete(output.path);
           const previousChecks = taskChecks;
           const previousRequirements = { ...requirements };
-          taskChecks = taskChecks.filter((check) => !(check.type === 'file_output' || check.type === 'office_content') ||
-            !existing.has(check.path) || checkpoint.fileOutputs?.some((output) => output.path === check.path));
+          taskChecks = reconcileOutputChecks(requirements, amended, taskChecks, checkpoint.fileOutputs ?? []);
           checkpoint.checks = taskChecks;
           Object.assign(requirements, amended);
           try {
@@ -2968,6 +2973,10 @@ ${session.rollingSummary}` });
             if (firstReadTools && (!firstReadTools.has(requested.name) || mutating)) {
               throw new Error('当前先读取指定来源。后续步骤会根据这次读取结果重新规划。');
             }
+            if (tc.name === 'write_file' || tc.name === 'edit_file') {
+              parsedArgs = normalizeCommonToolArgs(tc.name, parsedArgs);
+              callEntry.args = commandDisplayArgs(tc.name, parsedArgs);
+            }
             if (checkpoint.workflow && mutating && tc.name !== 'workflow_ops') {
               throw new Error('正在核对旧流程的结果。继续前请完成该流程的验收。');
             }
@@ -3143,6 +3152,7 @@ ${session.rollingSummary}` });
             }
             const operationCwd = session.currentCwd || session.workspaceDir;
             pendingContent?.verify(tc.name, parsedArgs.path, operationCwd);
+            let verifyRevision: ((file: string) => void) | undefined;
             if (tc.name === 'write_file' && typeof parsedArgs.path === 'string') {
               const target = path.resolve(operationCwd, parsedArgs.path.trim());
               try {
@@ -3151,9 +3161,16 @@ ${session.rollingSummary}` });
                 rejectedContent.add(target);
                 throw error;
               }
+              const prior = checkpoint.fileOutputs?.find((output) => output.path === target && output.exactWrite);
+              if (prior) {
+                verifyRevision = prepareOutputRevision(session.workspaceDir, requirements, prior);
+                const [matches] = await verifyTaskChecks([prior], this.browserEngine, verificationDriver, pinnedProfile);
+                if (!matches) throw new Error('上次写入的正文已变化，已停止更正。请先核对文件。');
+                verifyRevision(target);
+              }
             }
             const fingerprint = mutating && tc.name !== 'browser_control' ? operationId(tc.name, parsedArgs, operationCwd) : undefined;
-            if (!retry && fingerprint && tc.name !== 'workflow_ops' && (resume || recoveredModelRound) && checkpoint.operationIds?.includes(fingerprint)) {
+            if (!verifyRevision && !retry && fingerprint && tc.name !== 'workflow_ops' && (resume || recoveredModelRound) && checkpoint.operationIds?.includes(fingerprint)) {
               throw new DuplicateOperation('中断前已尝试同一项变更。请核对已有结果，避免重复执行。');
             }
             // A fresh, explicitly revised script is a concrete file target even on resume.
@@ -3231,16 +3248,23 @@ ${session.rollingSummary}` });
                   ? path.resolve(cwd, parsedArgs.path.trim()) : undefined;
             const editedFile = tc.name === 'edit_file' && typeof parsedArgs.path === 'string'
               ? path.resolve(cwd, parsedArgs.path.trim()) : undefined;
-            protectOriginalFiles(requirements, [outputFile, editedFile], resume && !repair
-              ? [...checkedFiles, ...(checkpoint.completedPatchFiles ?? [])] : undefined);
+            if (verifyRevision) verifyRevision(outputFile ?? '');
+            protectOriginalFiles(requirements, [outputFile, editedFile], [
+              ...protectedTextFiles(verifyRevision ? outputFile : undefined),
+              ...(resume && !repair ? [...checkedFiles, ...(checkpoint.completedPatchFiles ?? [])] : [])
+            ]);
             let actionOutput: NonNullable<TaskCheckpoint['fileOutputs']>[number] | undefined;
             if (outputFile) {
               const expected = tc.name === 'write_file' ? String(parsedArgs.content ?? '') : undefined;
               const output = await prepareFileOutput(outputFile, expected);
+              verifyRevision?.(outputFile);
               if (steering.changed) throw new Error('已收到补充，原写入操作未执行。');
               actionOutput = { ...output };
               const previous = checkpoint.fileOutputs!.find((check) => check.path === output.path);
               if (previous) output.baseline = previous.baseline;
+              // Journal the intended bytes without reopening the path. A failed
+              // backup or a late conflict must also block the next model call.
+              if (previous?.exactWrite) output.exactWrite = { ...previous.exactWrite, version: null };
               checkpoint.fileOutputs = [...checkpoint.fileOutputs!.filter((check) => check.path !== output.path), output];
               if (tc.name === 'write_file') {
                 project.invalidate(true);
@@ -3409,6 +3433,7 @@ ${session.rollingSummary}` });
                   retry?.verifyEdits(edits);
                   const patch = !retry && approvedPatch && tc.name === 'apply_patch'
                     ? capturePendingPatch(session!, approvedPatch, edits) : undefined;
+                  protectOriginalFiles(requirements, edits.map((edit) => edit.path), protectedTextFiles());
                   const proofs = recordPlannedEdits(checkpoint, requirements, edits, (file) => {
                     if (restricted || tc.name === 'apply_patch') assertTaskPath(session!.workspaceDir, file);
                   });
@@ -3424,6 +3449,7 @@ ${session.rollingSummary}` });
                   publishProjectChecks();
                   saveCheckpoint(undefined, undefined, undefined, true);
                 },
+                verifyRevision,
                 verifyNewFile: pendingContent
                   ? (file) => {
                     pendingContent?.verify(tc.name, file, cwd);
@@ -3614,6 +3640,10 @@ ${session.rollingSummary}` });
                   this.onSessionUpdate(session!);
                 },
                 onFileDiff: (diff) => {
+                  if (tc.name === 'write_file' && outputFile === diff.filePath) {
+                    const written = checkpoint.fileOutputs?.find((output) => output.path === outputFile);
+                    if (written) recordExactWrite(session!.workspaceDir, requirements, written);
+                  }
                   turnSources.changed(diff);
                   for (const target of recorded?.patch?.targets ?? []) {
                     if (target.path === diff.filePath || target.path === diff.previousPath) {
@@ -3703,7 +3733,8 @@ ${session.rollingSummary}` });
                     if (this.approvalStopReason) {
                       return { text: this.approvalStopReason, outcome: 'blocked', notExecuted: true };
                     }
-                    const { name, args } = normalizeBrowserTool(requestedName, input);
+                    const { name, args: rawArgs } = normalizeBrowserTool(requestedName, input);
+                    const args = name === 'write_file' || name === 'edit_file' ? normalizeCommonToolArgs(name, rawArgs) : rawArgs;
                     const plugin = this.pluginManager.isDynamicPluginTool(name);
                     if (name === 'browser_control') await prepareBrowserAction(args);
                     if (['write_file', 'edit_file', 'office_file', 'export_office_document', 'table_aggregate'].includes(name)) {
@@ -3712,7 +3743,9 @@ ${session.rollingSummary}` });
                         : ['write_file', 'edit_file'].includes(name) ? args.path : args.outputPath;
                       if (typeof target === 'string' && target.trim()) {
                         const destination = path.resolve(toolContext.currentCwd, target.trim());
-                        protectOriginalFiles(requirements, [destination], resume ? [...checkedFiles, ...(checkpoint.completedPatchFiles ?? [])] : undefined);
+                        protectOriginalFiles(requirements, [destination], [
+                          ...protectedTextFiles(), ...(resume ? [...checkedFiles, ...(checkpoint.completedPatchFiles ?? [])] : [])
+                        ]);
                         if (name === 'write_file') assertOutputContent(requirements, destination, String(args.content ?? ''));
                       }
                     }

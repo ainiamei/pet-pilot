@@ -113,6 +113,7 @@ export interface ToolExecutionContext {
   browserEngine: SemanticBrowserEngine;
   observedBatchSubjects?: ReadonlyMap<string, string>;
   verifyNewFile?: (file: string) => void;
+  verifyRevision?: (file: string) => void;
   verifyBrowserBinding?: () => Promise<BrowserActionBinding | undefined>;
   allowBrowserDownloads?: boolean;
   browserProgress?: BrowserProgress;
@@ -1875,7 +1876,9 @@ export async function executeBuiltinTool(
       }
       const content = String(args.content ?? '');
       ctx.verifyNewFile?.(filePath);
+      ctx.verifyRevision?.(filePath);
       const verify = fs.lstatSync(filePath, { throwIfNoEntry: false }) ? guardEditTarget(filePath) : undefined;
+      if (ctx.verifyRevision && (!verify || ctx.verifyNewFile)) throw new Error('更正目标未通过核对，已停止写入。');
       const before = !ctx.store.finishFileSnapshot && verify ? fs.readFileSync(filePath, 'utf-8') : '';
       const snap = ctx.store.createFileSnapshot(filePath);
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
@@ -1887,6 +1890,7 @@ export async function executeBuiltinTool(
         fs.writeFileSync(filePath, content, { encoding: 'utf-8', flag: 'wx' });
         transaction = ledger.recordCreatedFile(filePath, label, { requireSeal: true });
       } else {
+        ctx.verifyRevision?.(filePath);
         transaction = ledger.recordFileBeforeChange(filePath, { label, requireSeal: true });
         verify();
         fs.writeFileSync(filePath, content, 'utf-8');

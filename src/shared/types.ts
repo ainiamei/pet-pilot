@@ -379,6 +379,8 @@ export type DesktopCheck =
 export type FileOutputCheck = {
   type: 'file_output'; path: string; baseline: string | null;
   content?: { bytes: number; sha256: string };
+  /** Bound only after a direct write of the user's exact text reached disk. */
+  exactWrite?: { version: string | null; ruleHash: string };
 };
 export type TaskCheck =
   | BrowserCheck
