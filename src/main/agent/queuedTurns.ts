@@ -4,7 +4,7 @@ import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
 import { resolveMentionInput } from './contextMentions';
-import { isLiteralQuestion, isMentionQuestion, isOrdinaryChat } from './quickChat';
+import { isDelimitedImageLookup, isLiteralQuestion, isMentionQuestion, isOrdinaryChat } from './quickChat';
 import { assertQuoteMode, sourceQuoteLabel } from '../../shared/sourceQuote';
 import {
   directImageDescription,
@@ -29,16 +29,22 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
       /^\/search(?:\s|$)/i.test(input.prompt));
   if (mode === 'chat' && (command || input.skillId)) return 'auto';
   if (
-    mode === 'auto' &&
-    !command &&
-    !input.skillId &&
-    !input.attachments?.length &&
-    !input.sourceContext &&
-    !session?.goal &&
-    !session?.plan?.some((step) => step.status !== 'done') &&
-    ((!input.imChoice && !input.sourcePlanId && !input.research && isLiteralQuestion(input)) ||
-      isOrdinaryChat(input.prompt, Boolean(input.sourceQuotes?.length)) ||
-      (input.mentionPin && isMentionQuestion(input.prompt)))
+    mode !== 'auto' ||
+    command ||
+    input.skillId ||
+    input.sourceContext ||
+    session?.goal ||
+    session?.plan?.some((step) => step.status !== 'done')
+  )
+    return mode;
+  const standalone = !input.imChoice && !input.sourcePlanId && !input.research;
+  if (input.attachments?.length) {
+    return standalone && !session?.checkpoint && isDelimitedImageLookup(input) ? 'chat' : mode;
+  }
+  if (
+    (standalone && isLiteralQuestion(input)) ||
+    isOrdinaryChat(input.prompt, Boolean(input.sourceQuotes?.length)) ||
+    (input.mentionPin && isMentionQuestion(input.prompt))
   )
     return 'chat';
   return mode;

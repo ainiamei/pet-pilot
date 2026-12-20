@@ -25,6 +25,7 @@ const previousReleaseCommit = 'c9c7023a751accd54dcae6de5e7ffcdbe77cbbe3';
 const exec = promisify(execFile);
 const SIG_PNG = '89504e470d0a1a0a';
 const model = 'petpilot-openai-compatible-fixture';
+const visionCases = ['bundled-vision', 'bundled-vision-shape', 'bundled-mixed-evidence'];
 
 function options(args) {
   const result = { cases: undefined, timeoutMs: 300_000, nativeRequired: false, requireVision: false, liveApi: false };
@@ -44,10 +45,7 @@ function options(args) {
   if (!result.app || !Number.isInteger(result.timeoutMs) || result.timeoutMs < 10_000 || result.timeoutMs > 300_000) throw new Error('invalid_arguments');
   if (result.cases) {
     result.cases = new Set(result.cases.split(','));
-    if (result.requireVision) {
-      result.cases.add('bundled-vision');
-      result.cases.add('bundled-vision-shape');
-    }
+    if (result.requireVision) for (const id of visionCases) result.cases.add(id);
     if (result.nativeRequired) result.cases.add('native-verification');
   }
   return result;
@@ -697,7 +695,7 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
         noFixtureApiCalls: fixture.counts().apiRequests === before
       } };
     } },
-    ...(config.requireVision || readiness.visionReady || config.cases?.has('bundled-vision') ? [{
+    ...(config.requireVision || readiness.visionReady || visionCases.some(id => config.cases?.has(id)) ? [{
       id: 'bundled-vision', route: 'bundled', async run() {
         if (!readiness.visionReady) throw new Error('packaged_vision_unavailable');
         await cloud('bundled', '');
@@ -719,6 +717,12 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
           correctShape: /rectangle|矩形|长方形/i.test(reply.content), selectedBundled: reply.bundled,
           noUnrequestedImage: reply.artifacts.length === 0 && !reply.calls.some(({ name }) => name === 'generate_image'),
           noFixtureApiCalls: fixture.counts().apiRequests === before } };
+      }
+    }, {
+      id: 'bundled-mixed-evidence', route: 'bundled', async run() {
+        if (!readiness.visionReady) throw new Error('packaged_vision_unavailable');
+        await cloud('bundled', '');
+        return verifyLocalLookup(workbench, fixture, config.timeoutMs, await workbench.visionFixture());
       }
     }] : []),
     { id: 'api-fixture-text', route: 'api-fixture', async run() {

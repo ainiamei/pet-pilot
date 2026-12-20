@@ -2,6 +2,16 @@ const assert = require('node:assert/strict');
 const { validLookupMetrics } = require('./packaged-local-lookup.cjs');
 
 const upgradeId = 'clean-install-and-overwrite-upgrade';
+const lookupEvidence = [
+  'freshTurn',
+  'referencedSource',
+  'selectedBundled',
+  'noProviderRequest',
+  'exactAnswer',
+  'noToolWrites',
+  'sourcePreserved',
+  'metricsRecorded'
+];
 const requiredEvidence = {
   'chat-text-selection': [
     'oneRequest',
@@ -14,16 +24,8 @@ const requiredEvidence = {
     'findNavigated',
     'findClosed'
   ],
-  'bundled-local-lookup': [
-    'freshTurn',
-    'referencedSource',
-    'selectedBundled',
-    'noProviderRequest',
-    'exactAnswer',
-    'noToolWrites',
-    'sourcePreserved',
-    'metricsRecorded'
-  ],
+  'bundled-local-lookup': lookupEvidence,
+  'bundled-mixed-evidence': [...lookupEvidence, 'screenshotBound', 'screenshotRead'],
   'chat-while-desktop-waits': [
     'staleStopRejected',
     'stoppedOriginal',
@@ -221,11 +223,13 @@ function verifyReleaseCases({ cases, summary }, releaseCases) {
   for (const [id, checks] of Object.entries(requiredEvidence)) {
     for (const key of checks) assert.equal(byId.get(id)?.evidence?.[key], true, id + '.' + key);
   }
-  const lookup = byId.get('bundled-local-lookup');
-  assert.equal(lookup.route, 'bundled', 'bundled-local-lookup.route');
-  assert.equal(lookup.status, 'answered', 'bundled-local-lookup.status');
-  assert.equal(lookup.task, true, 'bundled-local-lookup.task');
-  assert.ok(validLookupMetrics(lookup.metrics), 'bundled-local-lookup.metrics');
+  for (const id of ['bundled-local-lookup', 'bundled-mixed-evidence']) {
+    const lookup = byId.get(id);
+    assert.equal(lookup.route, 'bundled', id + '.route');
+    assert.equal(lookup.status, 'answered', id + '.status');
+    assert.equal(lookup.task, true, id + '.task');
+    assert.ok(validLookupMetrics(lookup.metrics), id + '.metrics');
+  }
 }
 
 module.exports = { requiredEvidence, verifyReleaseCases };

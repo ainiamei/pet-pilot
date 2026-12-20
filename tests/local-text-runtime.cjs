@@ -253,3 +253,38 @@ test('a quota failure requests transcription before any local inference and clea
   assert.deepEqual(hosts, ['cloud.invalid', '127.0.0.1']);
   assert.deepEqual(events, ['loading', 'inference', 'start', undefined, 'text 1', 'text 2']);
 });
+
+test('local OCR is only used on eligible routes and a quota failure is remembered for the final answer', async (t) => {
+  let api = 0,
+    reads = 0;
+  const f = fixture(t, {
+    onChat: () => {
+      api++;
+      return Response.json({ error: { code: 'insufficient_quota' } }, { status: 429 });
+    }
+  });
+  const config = {
+    provider: 'openai',
+    apiKey: 'fixture',
+    mainModel: 'mock-vision',
+    modelMode: 'auto',
+    baseUrl: 'https://cloud.invalid/v1'
+  };
+  const router = new f.ModelRouter();
+  const read = (cfg) =>
+    router.analyzeUserImages(cfg, ['data:image/png;base64,AA=='], '读出截图编号', undefined, async () => {
+      reads++;
+      return 'CODE 7483';
+    });
+  await assert.rejects(read({ ...config, modelMode: 'configured' }), { status: 429 });
+  assert.equal(reads, 0);
+  const result = await read(config);
+  assert.equal(api, 2);
+  assert.equal(result.content, 'CODE 7483');
+  assert.equal(result.usage.totalTokens, 0);
+  assert.equal(router.usesBundledText(config), true);
+  await read(config);
+  assert.equal(api, 2);
+  assert.equal(reads, 2);
+  assert.equal(f.children.length, 0);
+});

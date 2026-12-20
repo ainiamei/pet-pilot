@@ -14,11 +14,50 @@ export function isLiteralQuestion(input: LookupInput, resolveTyped = false) {
   if (!sourceQuotes?.length && !mentionPin && !resolveTyped) return false;
   if (!isLiteralLookup(prompt)) return false;
   if (sourceQuotes?.length) return sourceQuotes.length === 1 && !mentionPin && !prompt.includes('@');
-  const [file] = scanMentions(prompt);
-  if (!file || !/^@file:/i.test(file.raw)) return false;
-  if (!mentionPin) return resolveTyped;
+  return Boolean(singleFile(input, resolveTyped));
+}
+
+function singleFile({ prompt, mentionPin }: LookupInput, resolveTyped: boolean) {
+  const [file, second] = scanMentions(prompt);
+  if (!file || second || file.kind !== 'file' || !/^@file:/i.test(file.raw)) return;
+  if (!mentionPin) return resolveTyped ? file : undefined;
   const target = file.target.replace(/\\/g, '/').replace(/^\.\//, '');
-  return mentionPin.tokens.length === 1 && mentionPin.tokens[0] === formatMention('file', target);
+  return mentionPin.tokens.length === 1 && mentionPin.tokens[0] === formatMention('file', target)
+    ? file
+    : undefined;
+}
+
+/** Only a read of supplied material with an explicit output format can omit tools. */
+export function isDelimitedImageLookup(
+  input: LookupInput & { attachments?: string[] },
+  resolveTyped = false
+) {
+  const { prompt, attachments, mentionPin } = input;
+  if (
+    input.sourceQuotes?.length ||
+    (!mentionPin && !resolveTyped) ||
+    attachments?.length !== 1 ||
+    !/\.(?:png|jpe?g|webp|gif)$/i.test(attachments[0]) ||
+    prompt.length > 320
+  )
+    return false;
+  const file = singleFile(input, resolveTyped);
+  if (!file) return false;
+  const request = prompt.replace(file.raw, '§').trim();
+  if (!/^(?:请)?(?:读取|提取|抄录|读出|识别)|^(?:please )?(?:read|extract|transcribe)\b/i.test(request))
+    return false;
+  if (!/截图|图像|图片|\b(?:screenshot|image|picture)\b/i.test(request)) return false;
+  if (!/编号|数字|代码|文本|号码|文字|字符|\b(?:codes?|numbers?|digits?|text|ids?)\b/i.test(request))
+    return false;
+  if (
+    /写|上传|编辑|改|创建|保存|发送|发给|删除|下载|发布|导出|生成|新建|调用|交付|统计|排序|对比|翻译|搜索|联网|粘贴|复制|解释|分析|计算|判断|执行|网页|打开|转换|验证|提交|编译|运行|比较|整理|另外|然后|[\r\n@]|\b(?:and then|also|write|update|post|download|upload|convert|search|browse|sort|count|export|send|publish|save|compare|edit|calculate|open|create|delete|copy|paste|explain|run|verify|execute)\b/i.test(
+      request
+    )
+  )
+    return false;
+  return /(?:用|以)(?:空格|逗号|换行符?|分号|制表符)(?:来)?(?:隔开|分隔|分开|连接)[。.!！ ]*$|\b(?:space|comma|tab|newline)[ -](?:separated|delimited)\b/i.test(
+    request
+  );
 }
 
 const liveContext =

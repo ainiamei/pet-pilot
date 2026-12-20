@@ -173,3 +173,35 @@ test('multiple sources, ambiguous input and additional instructions stay on the 
     false
   );
 });
+
+test('only a verified file and screenshot with a formatting request can use the mixed chat shortcut', () => {
+  const file = path.join(scratch, '登记.txt');
+  fs.writeFileSync(file, 'code=4062');
+  const token = '@file:登记.txt';
+  const prompt = '提取截图和 ' + token + ' 里的订单编号，用逗号分隔。';
+  const mentionPin = resolveMentionInput(prompt, undefined, scratch).pin;
+  const job = { prompt, mentionPin, mode: 'auto', source: 'chat', attachments: ['screen.PNG'] };
+  assert.equal(chatMode(job), 'chat');
+  assert.equal(
+    chatMode({
+      ...job,
+      prompt: 'Read both codes in the screenshot and ' + token + ' as a space-separated list.'
+    }),
+    'chat'
+  );
+  for (const changes of [
+    { prompt: prompt + '发送给联系人。' },
+    { prompt: '提取截图和 ' + token + ' 里的编号并写入表格，用逗号分隔。' },
+    { prompt: '提取截图与 ' + token + ' 和 @file:other.txt 中的编号，用空格隔开。' },
+    { prompt: prompt.replace('登记', '其他') },
+    { prompt: prompt.replace('提取', '计算') },
+    { skillId: 'test' },
+    { sourcePlanId: 'plan' },
+    { attachments: ['a.png', 'b.png'] },
+    { attachments: ['archive.zip'] },
+    { mentionPin: undefined },
+    { sourceQuotes: [{}] }
+  ])
+    assert.equal(chatMode({ ...job, ...changes }), 'auto', JSON.stringify(changes));
+  assert.equal(chatMode(job, { checkpoint: {} }), 'auto');
+});

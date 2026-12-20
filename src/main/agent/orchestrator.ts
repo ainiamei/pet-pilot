@@ -39,7 +39,7 @@ import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
-import { isLiteralQuestion, isMentionQuestion, isOrdinaryChat, isQuoteQuestion } from './quickChat';
+import { isDelimitedImageLookup, isLiteralQuestion, isMentionQuestion, isOrdinaryChat, isQuoteQuestion } from './quickChat';
 import { reviewImDispatch, type ImJournal } from './imMessengerTool';
 import { parseWeChatMessage, sendWeChatMessage } from './weChatMessage';
 import { buildContactDisambiguationActions, extractSpokenContactAlias, resolveContactAlias } from './contactAlias';
@@ -445,16 +445,49 @@ export class AgentOrchestrator {
     return session.messages.slice(boundary + 1);
   }
 
+  /** Share native text recognition across pure chat, tool turns and provider failover. */
+  private async describeImages(
+    message: ChatMessage,
+    ai: AIModelConfig,
+    images: { file: string; url: string }[],
+    signal: AbortSignal
+  ) {
+    const prompt = message.content;
+    const count = exactImageDigitCount(prompt);
+    const readText = async () => {
+      const blocks: string[] = [];
+      for (const { file, url } of images) {
+        signal.throwIfAborted();
+        // A provider retry may run well after attachment capture. Never read a replacement.
+        if (this.readImageAttachmentAsDataUrl(file) !== url) throw new Error('图像附件已变化，请重新添加后再试。');
+        const text = await this.osDriver.recognizeImageText?.(file, count, signal, prompt);
+        signal.throwIfAborted();
+        if (!text?.trim()) return;
+        if (this.readImageAttachmentAsDataUrl(file) !== url) throw new Error('图像附件已变化，请重新添加后再试。');
+        blocks.push(text.trim());
+      }
+      return blocks.join('\n\n');
+    };
+    const report = await this.modelRouter.analyzeUserImages(
+      ai, images.map(({ url }) => url), prompt, signal,
+      requestsImageText(prompt) ? readText : undefined
+    );
+    signal.throwIfAborted();
+    if (!report.content?.trim()) throw new Error('未能识读图像内容，请重新添加清晰的图片。');
+    message.attachmentDescription = report.content.trim();
+    return report;
+  }
+
   private async getChatAttachments(message: ChatMessage, ai: AIModelConfig, signal: AbortSignal) {
     const documents: string[] = [];
-    const pictures: string[] = [];
+    const pictures: { file: string; url: string }[] = [];
     let textBudget = 18_000;
     for (const file of message.attachments ?? []) {
       signal.throwIfAborted();
       const image = this.readImageAttachmentAsDataUrl(file);
       if (image) {
         if (pictures.length >= 4) throw new Error('纯对话一次可识读 4 张图片。可以分次发送。');
-        pictures.push(image);
+        pictures.push({ file, url: image });
         continue;
       }
       const info = await fs.promises.stat(file).catch(() => undefined);
@@ -467,10 +500,7 @@ export class AgentOrchestrator {
     }
     if (!pictures.length) return { context: documents.join('\n\n'), usage: undefined };
     signal.throwIfAborted();
-    const report = await this.modelRouter.analyzeUserImages(ai, pictures, message.content, signal);
-    signal.throwIfAborted();
-    if (!report.content?.trim()) throw new Error('未能识读图像内容，请重新添加清晰的图片。');
-    message.attachmentDescription = report.content;
+    const report = await this.describeImages(message, ai, pictures, signal);
     return { context: [...documents, '[附图识读]\n' + report.content].join('\n\n'), usage: report.usage };
   }
 
@@ -844,13 +874,16 @@ export class AgentOrchestrator {
     const imageQuestion = !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal && !session.checkpoint &&
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
-    const literalQuestion = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
-      !params.research && !params.attachments?.length && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
-      !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched && isLiteralQuestion(params, resolveTyped);
+    const simpleRead = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
+      !params.research && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
+      !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched;
+    const literalQuestion = simpleRead && !params.attachments?.length && isLiteralQuestion(params, resolveTyped);
+    const mixedRead = simpleRead && !session.checkpoint && !session.tabHandoffOrigin &&
+      (mode === 'auto' || mode === 'chat' || mode === 'safe_code') && isDelimitedImageLookup(params, resolveTyped);
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
     const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
-      (mode === 'chat' || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
+      (mode === 'chat' || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         !session.checkpoint && !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     const userMsg: ChatMessage = {
       id: randomUUID(),
@@ -1262,13 +1295,16 @@ export class AgentOrchestrator {
           language = replyLanguageCue(steering.prompt(userMsg.content), settings.ai.systemPrompt);
           const correction = steering.injection();
           const current = [...messages, { role: 'user', content: correction ? prompt + '\n\n' + correction : prompt }];
-          const fastReply = !correction && (literalQuestion
+          if (mixedRead && !correction) {
+            language = '截图的内容来自附图识读，文档的内容来自用户引用的资料。请核对来源，按指定顺序和分隔符只输出原值，不加解释或 Markdown。不要猜测缺失的值。';
+          }
+          const fastReply = !correction && (literalQuestion || mixedRead
             ? settings.ai.reasoningEffort !== 'medium' && settings.ai.reasoningEffort !== 'high' && literalEvidence
             : ordinaryQuestion);
           this.onPresenceChange({ phase: 'planning', statusText: correction ? '正在按补充要求回答…' : '正在连接模型…', sessionId: session.id });
           const request = () => steering.infer((signal) => this.modelRouter.streamChatWithTools(settings.ai,
             current, [], (delta) => { if (!signal.aborted) appendReply(delta); }, signal, undefined,
-            { fastReply, replyLanguage: language, onFirstResponse: markModel, onLocalStage, requiredQuote: quoteContext }));
+            { fastReply, replyLanguage: language, onFirstResponse: markModel, onLocalStage, requiredQuote: mixedRead ? prompt : quoteContext }));
           let reply;
           try {
             reply = await request();
@@ -1288,7 +1324,7 @@ export class AgentOrchestrator {
           if (reply) recordUsage(reply.usage);
           if (!reply || steering.changed) continue;
           if (!reply.content.trim()) throw new Error('模型没有返回正文，请重试。');
-          if (needsChineseReply(reply.content, language)) {
+          if ((!mixedRead || correction) && needsChineseReply(reply.content, language)) {
             const text = reply.content;
             const localized = await steering.infer((signal) => this.modelRouter.streamChatWithTools(settings.ai, [
               { role: 'system', content: '把助手答复译成简体中文。保持事实、数字、代码和引文，不回答新问题，只给出译文。' },
@@ -1923,7 +1959,7 @@ ${session.rollingSummary}` });
       }
       const imageFiles = resume ? [] : (userMsg.attachments ?? []).filter(isImage);
       if (imageFiles.length > 4) throw new Error('一次可识读 4 张图片，请分次发送。');
-      const imageUrls = imageFiles.map((file) => {
+      const images = imageFiles.map((file) => {
         abortController.signal.throwIfAborted();
         const url = this.readImageAttachmentAsDataUrl(file);
         if (!url || url.endsWith(',')) {
@@ -1931,7 +1967,7 @@ ${session.rollingSummary}` });
             '无法读取图像附件「' + path.basename(file) + '」。请重新添加可访问、大小不超过 10 MB 的图像。'
           );
         }
-        return url;
+        return { file, url };
       });
 
       // The bundled text route consumes text even when the installation includes a vision engine.
@@ -1944,37 +1980,16 @@ ${session.rollingSummary}` });
         const signal = abortController.signal;
         signal.throwIfAborted();
         this.onPresenceChange({ phase: 'planning', statusText: '正在识读图像附件…', sessionId: session.id });
-        const localText: string[] = [];
-        const digitCount = exactImageDigitCount(userMsg.content);
-        if (isBundledLocal4B && requestsImageText(userMsg.content)) {
-          for (const file of imageFiles) {
-            signal.throwIfAborted();
-            const read = await this.osDriver.recognizeImageText?.(file, digitCount, signal, userMsg.content);
-            if (!read?.trim()) break;
-            localText.push(read.trim());
-          }
+        const report = await this.describeImages(userMsg, settings.ai, images, signal);
+        if (report.usage.totalTokens) {
+          assistantMsg.usage = accumulateUsage(assistantMsg.usage, report.usage);
+          session.tokenStats = accumulateUsage(session.tokenStats, report.usage);
         }
-        if (localText.length === imageUrls.length) {
-          signal.throwIfAborted();
-          userMsg.attachmentDescription = localText.join('\n\n');
-          if (userMsg.attachments?.length === 1 && !requestsImageGeneration(userMsg.content)) {
-            exactAttachmentAnswer = exactImageDigits(digitCount, userMsg.attachmentDescription);
-          }
-          return;
+        if (!quoted && userMsg.attachments?.length === 1 && !requestsImageGeneration(userMsg.content)) {
+          exactAttachmentAnswer = exactImageDigits(exactImageDigitCount(userMsg.content), report.content);
         }
-        const report = await this.modelRouter.analyzeUserImages(
-          settings.ai,
-          imageUrls,
-          userMsg.content,
-          signal
-        );
-        signal.throwIfAborted();
-        assistantMsg.usage = accumulateUsage(assistantMsg.usage, report.usage);
-        session.tokenStats = accumulateUsage(session.tokenStats, report.usage);
-        if (!report.content?.trim()) throw new Error('未能识读图像内容，请重新添加清晰的图片。');
-        userMsg.attachmentDescription = report.content.trim();
       };
-      if (imageUrls.length && !includeVisual) await transcribeImages();
+      if (images.length && !includeVisual) await transcribeImages();
 
       const messageText = (message: ChatMessage) => {
         const files = message.attachments?.filter(
@@ -1996,8 +2011,8 @@ ${session.rollingSummary}` });
       const currentTurn = {
         role: 'user',
         content:
-          includeVisual && imageUrls.length
-            ? [{ type: 'text', text }, ...imageUrls.map((url) => ({ type: 'image_url', image_url: { url } }))]
+          includeVisual && images.length
+            ? [{ type: 'text', text }, ...images.map(({ url }) => ({ type: 'image_url', image_url: { url } }))]
             : text
       };
       const quoteTarget = quoted ? currentTurn : undefined;
@@ -2007,7 +2022,7 @@ ${session.rollingSummary}` });
           (round !== 1 && !(error && typeof error === 'object' && 'needsTranscription' in error && error.needsTranscription === true)) ||
           streamed ||
           !includeVisual ||
-          !imageUrls.length ||
+          !images.length ||
           !apiMessages.includes(currentTurn) ||
           (status !== 400 && status !== 415 && status !== 422)
         ) {

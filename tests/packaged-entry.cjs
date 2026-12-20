@@ -207,6 +207,8 @@ const lookupUsage = { promptTokens: 501, completionTokens: 4, totalTokens: 505, 
 test('local lookup checks the real source, turn identity and observed actions independently', async (t) => {
   const workspace = await mkdtemp(path.join(tmpdir(), 'petpilot-lookup-'));
   t.after(() => rm(workspace, { recursive: true, force: true }));
+  const screenshot = path.join(workspace, 'fixture-screen.png');
+  let imageError;
   let tamper = false;
   let apiRequests = 0;
   const fixture = { counts: () => ({ apiRequests, liveRequests: 0 }) };
@@ -215,14 +217,25 @@ test('local lookup checks the real source, turn identity and observed actions in
   const workbench = {
     workspace,
     evaluate: (source) => runInNewContext(source, { window }),
-    async send(prompt, mode, timeoutMs) {
-      assert.equal(mode, 'auto');
+    async send(prompt, mode, timeoutMs, attachments) {
+      assert.equal(mode, attachments ? 'chat' : 'auto');
       assert.equal(timeoutMs, 150000);
-      const [, token, name] = /^请从 (@file:"([^"]+)") 读取项目编号，只输出四位数字。$/.exec(prompt);
+      const [, token, name] = attachments
+        ? /^请读取截图中的四位数字和 (@file:(资料\.md)) 中的项目编号，按截图、文档的顺序输出这两组数字，用空格隔开。$/.exec(
+            prompt
+          )
+        : /^请从 (@file:"([^"]+)") 读取项目编号，只输出四位数字。$/.exec(prompt);
       const source = path.join(workspace, name);
       const [, code] = /项目编号：(\d{4})\n/.exec(await readFile(source, 'utf8'));
-      const content = tamper ? '编号为' + code : code;
+      let content = tamper ? '编号为' + code : code;
       const user = { role: 'user', executionId: 'job', content: prompt, mentionPin: { tokens: [token] } };
+      if (attachments) {
+        assert.deepEqual(attachments, [screenshot]);
+        assert.notEqual(code, '7249');
+        user.attachments = imageError === 'wrong-file' ? ['other.png'] : attachments;
+        user.attachmentDescription = imageError === 'misread' ? 'CODE 72490' : 'CODE 7249';
+        content = imageError === 'swapped' ? code + ' 7249' : '7249 ' + code;
+      }
       const answer = {
         id: 'reply',
         executionId: 'job',
@@ -236,7 +249,7 @@ test('local lookup checks the real source, turn identity and observed actions in
         apiRequests++;
         await writeFile(source, 'changed');
       }
-      const sessionId = tamper ? 'prior' : 'new';
+      const sessionId = tamper ? 'prior' : 'new-' + sessions.length;
       if (tamper) sessions[0].messages = [user, answer];
       else sessions.push({ id: sessionId, messages: [user, answer] });
       return {
@@ -257,6 +270,23 @@ test('local lookup checks the real source, turn identity and observed actions in
     valid.evidence,
     Object.fromEntries(requiredEvidence['bundled-local-lookup'].map((key) => [key, true]))
   );
+  const mixed = () => verifyLocalLookup(workbench, fixture, 150000, screenshot);
+  assert.deepEqual(
+    (await mixed()).evidence,
+    Object.fromEntries(requiredEvidence['bundled-mixed-evidence'].map((key) => [key, true]))
+  );
+  for (const [error, failed] of [
+    ['wrong-file', 'screenshotBound'],
+    ['misread', 'screenshotRead'],
+    ['swapped', 'exactAnswer']
+  ]) {
+    imageError = error;
+    const { evidence } = await mixed();
+    assert.deepEqual(
+      Object.keys(evidence).filter((key) => !evidence[key]),
+      [failed]
+    );
+  }
   tamper = true;
   const invalid = await run();
   for (const key of [
@@ -284,29 +314,37 @@ test('packaged release requires evidence of an exact archive jump and one submis
       evidence: Object.fromEntries(fields.map((key) => [key, true]))
     }))
   ].map((row) => ({ ...row, passed: true, falseCompletion: false, duplicateSubmissions: 0 }));
-  const lookup = cases.find((row) => row.id === 'bundled-local-lookup');
+  const lookups = ['bundled-local-lookup', 'bundled-mixed-evidence'].map((id) =>
+    cases.find((row) => row.id === id)
+  );
   const metrics = { ...lookupUsage, firstTokenMs: 2100 };
-  Object.assign(lookup, { route: 'bundled', task: true, status: 'answered', metrics });
-  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: 1 };
+  for (const lookup of lookups)
+    Object.assign(lookup, { route: 'bundled', task: true, status: 'answered', metrics });
+  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: lookups.length };
   const check = () =>
-    verifyReleaseCases({ cases, summary }, 'workbench-archive,workbench-branch,bundled-local-lookup');
+    verifyReleaseCases(
+      { cases, summary },
+      'workbench-archive,workbench-branch,bundled-local-lookup,bundled-mixed-evidence'
+    );
   check();
-  for (const key of requiredEvidence['bundled-local-lookup']) {
-    delete lookup.evidence[key];
-    assert.throws(check, new RegExp('bundled-local-lookup[.]' + key));
-    lookup.evidence[key] = true;
+  for (const lookup of lookups) {
+    for (const key of requiredEvidence[lookup.id]) {
+      delete lookup.evidence[key];
+      assert.throws(check, new RegExp(lookup.id + '[.]' + key));
+      lookup.evidence[key] = true;
+    }
+    for (const invalid of [
+      undefined,
+      { firstTokenMs: -1 },
+      { promptTokens: 0 },
+      { totalTokens: 4 },
+      { estimated: 'yes' }
+    ]) {
+      lookup.metrics = invalid && { ...metrics, ...invalid };
+      assert.throws(check, new RegExp(lookup.id + '[.]metrics'));
+    }
+    lookup.metrics = metrics;
   }
-  for (const invalid of [
-    undefined,
-    { firstTokenMs: -1 },
-    { promptTokens: 0 },
-    { totalTokens: 4 },
-    { estimated: 'yes' }
-  ]) {
-    lookup.metrics = invalid && { ...metrics, ...invalid };
-    assert.throws(check, /bundled-local-lookup[.]metrics/);
-  }
-  lookup.metrics = metrics;
   const changes = cases.find((row) => row.id === 'workbench-changes').evidence;
   const blocks = cases.find((row) => row.id === 'workbench-change-blocks').evidence;
   const sources = cases.find((row) => row.id === 'workbench-sources').evidence;

@@ -117,6 +117,81 @@ module.exports = function register({ test, scratch, orchestrate }) {
     assert.ok(!retry.includes('image_url'));
   });
 
+  test('18. chat and tool turns read the captured screenshot before answering from a verified file', async ({
+    browser
+  }) => {
+    for (const mode of ['chat', 'safe_code', 'auto']) {
+      const workspace = fs.mkdtempSync(path.join(scratch, 'mixed-'));
+      const file = path.join(workspace, 'screen.png');
+      fs.writeFileSync(file, Buffer.from(pixel, 'base64'));
+      fs.writeFileSync(path.join(workspace, '清单.md'), '批次编号为 0745。');
+      let reads = 0;
+      const run = orchestrate(
+        browser,
+        [
+          (messages, tools) => {
+            const data = messages.at(-1).content;
+            assert.match(data, /CODE 5036/);
+            assert.match(data, /批次编号为 0745/);
+            assert.equal(tools.length, 0);
+            return '5036,0745';
+          }
+        ],
+        {
+          workspace,
+          ai: { modelMode: 'bundled' },
+          dependencies: {
+            osDriver: {
+              recognizeImageText: async () => {
+                reads++;
+                return 'CODE 5036';
+              }
+            }
+          }
+        }
+      );
+      const session = await run.orchestrator.sendMessage({
+        mode,
+        sessionId: run.session.id,
+        prompt: '请提取图片和 @file:清单.md 中的编号，用逗号分隔。',
+        attachments: [file]
+      });
+      const [user, reply] = session.messages.slice(-2);
+      assert.equal(reads, 1, reply.content);
+      assert.equal(reply.content, '5036,0745');
+      assert.equal(user.attachmentDescription, 'CODE 5036');
+      assert.equal(reply.runStatus, 'answered');
+    }
+  });
+  test('18. changed screenshot bytes during local OCR stop a mixed turn before inference', async ({
+    browser
+  }) => {
+    const workspace = fs.mkdtempSync(path.join(scratch, 'ocr-edit-'));
+    const file = path.join(workspace, 'screen.png');
+    fs.writeFileSync(file, Buffer.from(pixel, 'base64'));
+    fs.writeFileSync(path.join(workspace, '清单.md'), '批次编号为 0745。');
+    const run = orchestrate(browser, [], {
+      workspace,
+      ai: { modelMode: 'bundled' },
+      dependencies: {
+        osDriver: {
+          recognizeImageText: async () => {
+            fs.appendFileSync(file, 'changed');
+            return 'CODE 5036';
+          }
+        }
+      }
+    });
+    const session = await run.orchestrator.sendMessage({
+      mode: 'chat',
+      sessionId: run.session.id,
+      prompt: '请提取图片和 @file:清单.md 中的编号，用逗号分隔。',
+      attachments: [file]
+    });
+    assert.equal(session.messages.at(-1).runStatus, 'failed');
+    assert.match(session.messages.at(-1).content, /图像附件已变化/);
+    assert.equal(session.messages.at(-2).attachmentDescription, undefined);
+  });
   test('18. missing, empty or excessive images and empty transcriptions cannot produce an ungrounded answer', async ({
     browser
   }) => {
