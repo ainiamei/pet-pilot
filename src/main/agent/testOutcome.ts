@@ -44,7 +44,13 @@ export function maskedTestFailure(check: Pick<ProjectCheck, 'exitCode' | 'tests'
 /** For old checkpoints the only available evidence is the original, linked
  * terminal text. Never reconstruct statistics from an abbreviated transcript. */
 export function restoreTestReport(receipt: ProjectReceipt, log: TerminalLogRecord): boolean {
-  if (receipt.kind !== 'test' && receipt.kind !== 'custom') return true;
+  if (
+    receipt.kind !== 'test' &&
+    receipt.kind !== 'custom' &&
+    log.tests === undefined &&
+    receipt.tests === undefined
+  )
+    return true;
   if (log.tests !== undefined) {
     return (
       isTestSummary(receipt.tests) &&

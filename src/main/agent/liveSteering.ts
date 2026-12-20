@@ -273,17 +273,16 @@ export class LiveSteering {
         if (replacingScript && /^(?:别|不要|不再|停止)(?:再)?执行原命令(?:了)?$/u.test(directive))
           return false;
         if (
-          replacingScript &&
-          /^(?:(?:别|不要|不再|停止|禁止)(?:再)?(?:执行|运行|跑)(?:任何|所有|一切)(?:脚本|命令)|(?:please )?(?:do not|don't|never) (?:execute|run) any (?:scripts?|commands?))/iu.test(
+          /^(?:(?:别|不要|不再|停止|禁止)(?:再)?(?:执行|运行|跑)(?:任何|所有|一切)(?:脚本|命令)|(?:please )?(?:do not|don't|never) (?:execute|run) any (?:scripts?|commands?))(?:了)?[.]?$/iu.test(
             directive
           )
         )
           return true;
         return (
-          /^(?:只读(?:模式|操作|检查|分析)?|只(?:需|要)?查看|(?:别|不要|不再|停止)(?:再)?(?:做任何|执行任何)?(?:修改任何|改动任何|执行原命令|(?:执行|操作|改动|修改|写入)(?:文件|操作|命令)?(?:了)?$))/u.test(
+          /^(?:只读(?:模式|操作|检查|分析)?|只(?:需|要)?查看|(?:别|不要|不再|停止)(?:再)?(?:做任何|执行任何)?(?:修改任何|(?:改|修改|改动)(?:代码|源码|源代码)(?:了)?$|改动任何|执行原命令|(?:执行|操作|改动|修改|写入)(?:文件|操作|命令)?(?:了)?$))/u.test(
             directive
           ) ||
-          /^(?:read[- ]only\b|(?:please )?(?:do not|don't) (?:execute|run|edit|modify|write)(?: any(?:thing)?| files?)?\.?$)/i.test(
+          /^(?:read[- ]only\b|(?:please )?(?:do not|don't) (?:execute|run|edit|modify|write)(?: any(?:thing)?| files?| (?:the )?(?:source )?code)?\.?$)/i.test(
             directive
           )
         );

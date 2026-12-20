@@ -15,7 +15,7 @@ buildSync({
       "export { repairCommand } from './src/main/agent/projectContext';",
       "export { captureCheckInputs } from './src/main/agent/projectEvidence';",
       "export { commandKind } from './src/main/agent/projectVerification';",
-      "export { checkStamp } from './src/main/agent/quotedChecks';"
+      "export { checkStamp, bindProjectRepair } from './src/main/agent/quotedChecks';"
     ].join('\n'),
     resolveDir: path.resolve(__dirname, '..'),
     loader: 'ts'
@@ -24,7 +24,7 @@ buildSync({
   bundle: true,
   outfile: bundle
 });
-const { repairCommand, commandKind, checkStamp, captureCheckInputs } = require(bundle);
+const { bindProjectRepair, repairCommand, commandKind, checkStamp, captureCheckInputs } = require(bundle);
 
 function fixture() {
   return fs.mkdtempSync(path.join(scratch, 'project-'));
@@ -40,6 +40,38 @@ function expectCheck(cwd, kind, expected) {
   assert.equal(commandKind(command), kind);
   assert.ok(checkStamp({ command, cwd, exitCode: 1 }, captureCheckInputs(cwd, command), false), command);
 }
+
+test('repair checkpoints preserve legacy single checks and bind the full ordered list on resume', () => {
+  const dir = fixture();
+  manifest(dir, { test: 'node test.cjs', build: 'node build.cjs' });
+  const session = { workspaceDir: dir };
+  const single = bindProjectRepair(session, ['test'], commandKind);
+  const legacy = { project: { cwd: single.cwd, repair: single.discovery[0] } };
+  assert.deepEqual(bindProjectRepair(session, ['test'], commandKind, legacy).discovery, single.discovery);
+
+  const kinds = ['test', 'build'];
+  const { cwd, discovery, sourceStamp } = bindProjectRepair(session, kinds, commandKind);
+  const resume = (repair) =>
+    bindProjectRepair(session, kinds, commandKind, {
+      project: { cwd, repair, repairSourceStamp: sourceStamp }
+    });
+  assert.deepEqual(resume(discovery).discovery, discovery);
+  assert.throws(() => resume(legacy.project.repair), /原检查/u);
+  assert.throws(() => resume([...discovery].reverse()), /原检查/u);
+  assert.throws(() => resume([discovery[0], { ...discovery[1], stamp: 'untrusted' }]), /原检查/u);
+  fs.writeFileSync(path.join(dir, 'new-source.js'), 'module.exports = 1;');
+  assert.throws(() => resume(discovery), /源码/u);
+});
+
+test('combined checks cannot repair a generated copy excluded from source verification', () => {
+  const dir = fixture();
+  manifest(dir, { test: 'node test.cjs', build: 'node build.cjs' });
+  fs.mkdirSync(path.join(dir, 'dist'));
+  const file = path.join(dir, 'dist', 'price.js');
+  fs.writeFileSync(file, 'module.exports = 1;');
+  const bound = bindProjectRepair({ workspaceDir: dir }, ['test', 'build'], commandKind);
+  assert.throws(() => bound.prepare([{ path: file, content: 'module.exports = 2;' }]), /源码/u);
+});
 
 test('discovery uses the actual package manager and returns only fixed script invocations', (t) => {
   for (const method of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync']) {

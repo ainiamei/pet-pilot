@@ -122,8 +122,10 @@ module.exports = function registerQuotedRechecks({
           requireApprovalForSensitive: Boolean(approve),
           ...(approve && { approvalPolicy: 'untrusted' })
         },
-        onPresenceChange({ pendingApproval }) {
-          if (pendingApproval) run.orchestrator.resolveApproval(pendingApproval.id, approve(pendingApproval));
+        onPresenceChange({ pendingApproval, statusText }) {
+          diagnostic?.onStatus?.(statusText);
+          if (pendingApproval)
+            run.orchestrator.resolveApproval(pendingApproval.id, approve(pendingApproval, run));
         }
       });
       if (retained) run.orchestrator.store.terminalDetails = retained;
@@ -219,6 +221,371 @@ module.exports = function registerQuotedRechecks({
       sessionId: session.id,
       requestedMode: input.mode,
       mode: chatMode(input, session)
+    });
+  }
+
+  const combinedPrompt = '修好测试并确保构建通过';
+  const batch = (value) => 'test ' + value + '\nbuild ' + value + '\n';
+
+  // Independent requirements: 2 builds but fails tests, 41 passes tests but
+  // breaks the build, and 42 satisfies both. A stale bundle is not a new build.
+  function combinedProject(browser, initial = 2) {
+    const requests = [];
+    const progress = [];
+    const testEntry = [
+      "const value = require('./answer.cjs');",
+      "require('node:fs').appendFileSync('runs.txt', 'test ' + value + '\\n');",
+      "require('node:assert/strict').ok(value >= 40, 'minimum value is 40');"
+    ].join('\n');
+    const buildEntry = [
+      "const value = require('./answer.cjs');",
+      "const fs = require('node:fs');",
+      "fs.appendFileSync('runs.txt', 'build ' + value + '\\n');",
+      "require('node:assert/strict').equal(value % 2, 0, 'build requires pairs');",
+      "fs.writeFileSync('bundle.txt', String(value));"
+    ].join('\n');
+    const runs = () => (fs.existsSync(run.file('runs.txt')) ? run.text('runs.txt') : '');
+    const run = project(browser, {
+      check: testEntry,
+      onStatus(message) {
+        if (/^(首次检查|修改后复验) \d/u.test(message)) progress.push(message);
+      },
+      files: {
+        'package.json': JSON.stringify({ scripts: { test: 'node check.cjs', build: 'node bundle.cjs' } }),
+        'bundle.cjs': buildEntry,
+        'answer.cjs': source(initial) + '\n'
+      },
+      onInput(messages) {
+        const evidence = messages.filter((item) => item.role === 'tool').map((item) => item.content);
+        requests.push({ runs: runs(), evidence: evidence.join('\n') });
+      }
+    });
+    return { ...run, runs, requests, testEntry, buildEntry, progress };
+  }
+
+  test('18. combined repair reruns a previously green build and preserves both original receipts across reconnect', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const first = await startRepair(
+      run,
+      [read, edit(2, 41), disconnect, disconnect],
+      undefined,
+      combinedPrompt
+    );
+    const afterEdit = batch(2) + batch(41);
+    assert.equal(run.requests[0]?.runs, batch(2), last(first).content);
+    assert.match(run.requests[0].evidence, /minimum value is 40/);
+    assert.equal(run.requests[2]?.runs, afterEdit);
+    assert.match(run.requests[2].evidence, /build requires pairs/);
+    assert.equal(run.runs(), afterEdit);
+    assert.equal(run.text('bundle.txt'), '2');
+    assert.ok(first.checkpoint, last(first).content);
+    assert.notEqual(last(first).runStatus, 'completed');
+
+    const count = run.requests.length;
+    const resumed = run.job([read, edit(41, 42), claim], copy(first));
+    const result = await resumed.orchestrator.resumeTask(first.id, first.checkpoint.assistantMessageId);
+    assert.equal(run.requests[count]?.runs, afterEdit, last(result).content);
+    assert.match(run.requests[count].evidence, /build requires pairs/);
+    assert.equal(run.runs(), afterEdit + batch(42));
+    const recheck = ['修改后复验 1/2 · npm test', '修改后复验 2/2 · npm run build'];
+    assert.deepEqual(run.progress, [
+      '首次检查 1/2 · npm test',
+      '首次检查 2/2 · npm run build',
+      ...recheck,
+      ...recheck
+    ]);
+    assert.equal(run.text('answer.cjs'), source(42) + '\n');
+    assert.equal(run.text('bundle.txt'), '42');
+    assert.equal(run.text('check.cjs'), run.testEntry);
+    assert.equal(run.text('bundle.cjs'), run.buildEntry);
+    const reply = last(result);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(result.checkpoint, undefined);
+    const logs = result.terminalLogs.slice().reverse();
+    assert.deepEqual(
+      logs.map((row) => [row.command, row.exitCode]),
+      [
+        ['npm test', 1],
+        ['npm run build', 0],
+        ['npm test', 0],
+        ['npm run build', 1],
+        ['npm test', 0],
+        ['npm run build', 0]
+      ]
+    );
+    assert.equal(reply.projectChecks.length, 2);
+    for (const [index, kind] of ['test', 'build'].entries()) {
+      const row = reply.projectChecks.find((item) => item.kind === kind);
+      assert.equal(row?.status, 'passed');
+      assert.equal(row.logId, logs[index + 4].id);
+      assert.equal(row.recheck?.logId, logs[index].id);
+      assert.equal(row.recheck.exitCode, logs[index].exitCode);
+      assert.equal(row.recheck.source, 'initial');
+    }
+  });
+
+  test('18. combined repair cannot use a stale successful build or a passing test as proof of both', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const result = await startRepair(
+      run,
+      [read, edit(2, 41), shell('npm test'), claim],
+      undefined,
+      combinedPrompt
+    );
+    const reply = last(result);
+    assert.equal(run.runs(), batch(2) + batch(41), reply.content);
+    assert.equal(run.text('bundle.txt'), '2');
+    assert.notEqual(reply.runStatus, 'completed');
+    assert.doesNotMatch(reply.content, /已修复/);
+    assert.equal(reply.projectChecks.find((row) => row.kind === 'test')?.status, 'passed');
+    assert.equal(reply.projectChecks.find((row) => row.kind === 'build')?.status, 'failed');
+    assert.ok(result.checkpoint);
+  });
+
+  test('18. combined repair leaves passing sources unchanged and skips inference only after both checks', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 42);
+    const result = await startRepair(run, [read, edit(42, 1), claim], undefined, combinedPrompt);
+    assert.equal(run.runs(), batch(42), last(result).content);
+    assert.equal(run.requests.length, 0);
+    assert.equal(run.text('answer.cjs'), source(42) + '\n');
+    assert.equal(run.text('bundle.txt'), '42');
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    assert.equal(last(result).projectChecks.length, 2);
+    assert.ok(last(result).projectChecks.every((row) => row.status === 'passed'));
+    assert.match(last(result).content, /未复现/);
+  });
+
+  test('18. combined repair rejects a build that reports failed tests despite exiting zero', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 42);
+    fs.appendFileSync(run.file('bundle.cjs'), "\nconsole.log('Tests: 1 failed, 1 total');\n");
+    const result = await startRepair(run, [claim], undefined, combinedPrompt);
+    const reply = last(result);
+    assert.equal(run.runs(), batch(42), reply.content);
+    const [build, testLog] = result.terminalLogs;
+    assert.equal(testLog.exitCode, 0);
+    assert.equal(build.command, 'npm run build');
+    assert.equal(build.exitCode, 0);
+    assert.match(build.output, /Tests: 1 failed, 1 total/);
+    assert.equal(build.tests?.failed, 1);
+    assert.equal(reply.projectChecks.find((row) => row.kind === 'test')?.status, 'passed');
+    const failed = reply.projectChecks.find((row) => row.kind === 'build');
+    assert.equal(failed?.status, 'failed');
+    assert.equal(failed.logId, build.id);
+    assert.equal(failed.tests?.failed, 1);
+    assert.notEqual(reply.runStatus, 'completed');
+    assert.doesNotMatch(reply.content, /已修复|未复现/);
+  });
+
+  test('18. combined repair stops when unedited source changes during build approval', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 42);
+    const approvals = [];
+    const result = await startRepair(
+      run,
+      [read, edit(2, 42), claim],
+      {
+        approve(request) {
+          if (request.toolName !== 'run_shell') return true;
+          approvals.push(request.detail);
+          // 42 passed the test. 2 still builds but would now fail that same test.
+          if (approvals.length === 2) fs.writeFileSync(run.file('answer.cjs'), source(2) + '\n');
+          return true;
+        }
+      },
+      combinedPrompt
+    );
+    const reply = last(result);
+    assert.equal(approvals.length, 2, reply.content);
+    assert.match(approvals[1], /npm run build/);
+    assert.equal(run.runs(), 'test 42\n', reply.content);
+    assert.equal(run.text('answer.cjs'), source(2) + '\n');
+    assert.ok(!fs.existsSync(run.file('bundle.txt')));
+    assert.equal(run.requests.length, 0);
+    assert.notEqual(reply.runStatus, 'completed');
+    assert.doesNotMatch(reply.content, /已修复|未复现/);
+  });
+
+  test('18. combined repair cannot reuse two failures on externally changed source after reconnect', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 1);
+    const first = await startRepair(run, [disconnect, disconnect], undefined, combinedPrompt);
+    assert.ok(first.checkpoint, last(first).content);
+    assert.equal(run.runs(), batch(1));
+    assert.deepEqual(
+      first.terminalLogs.map((row) => row.exitCode),
+      [1, 1]
+    );
+    const count = run.requests.length;
+    assert.ok(count > 0);
+    fs.writeFileSync(run.file('answer.cjs'), source(3) + '\n');
+    const resumed = run.job([read, edit(3, 42), claim], copy(first));
+    const result = await resumed.orchestrator.resumeTask(first.id, first.checkpoint.assistantMessageId);
+    assert.equal(run.text('answer.cjs'), source(3) + '\n', last(result).content);
+    assert.equal(run.runs(), batch(1));
+    assert.equal(run.requests.length, count);
+    assert.notEqual(last(result).runStatus, 'completed');
+  });
+
+  test('18. combined repair restores all four failed commands in the requested order before editing', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 1);
+    const kinds = ['test', 'typecheck', 'build', 'lint'];
+    const scripts = { test: 'node check.cjs', build: 'node bundle.cjs' };
+    for (const kind of ['lint', 'typecheck']) {
+      scripts[kind] = 'node ' + kind + '.cjs';
+      fs.writeFileSync(
+        run.file(kind + '.cjs'),
+        [
+          "const value = require('./answer.cjs');",
+          "require('node:fs').appendFileSync('runs.txt', '" + kind + " ' + value + '\\n');",
+          "require('node:assert/strict').equal(value, 42, '" + kind + " requires 42');"
+        ].join('\n')
+      );
+    }
+    fs.writeFileSync(run.file('package.json'), JSON.stringify({ scripts }));
+    const first = await startRepair(
+      run,
+      [disconnect, disconnect],
+      undefined,
+      '测试、类型检查、构建和静态检查都失败了，帮我修好'
+    );
+    const order = (value) => kinds.map((kind) => kind + ' ' + value + '\n').join('');
+    assert.equal(run.runs(), order(1), last(first).content);
+    assert.ok(first.checkpoint);
+    const count = run.requests.length;
+    const resumed = run.job([read, edit(1, 42), claim], copy(first));
+    const result = await resumed.orchestrator.resumeTask(first.id, first.checkpoint.assistantMessageId);
+    const request = run.requests[count];
+    assert.equal(request?.runs, order(1), last(result).content);
+    for (const clue of [
+      'minimum value is 40',
+      'typecheck requires 42',
+      'build requires pairs',
+      'lint requires 42'
+    ]) {
+      assert.ok(request.evidence.includes(clue), clue);
+    }
+    assert.equal(run.runs(), order(1) + order(42));
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    assert.equal(last(result).projectChecks.length, kinds.length);
+    assert.ok(last(result).projectChecks.every((row) => row.status === 'passed'));
+  });
+
+  test('18. combined repair does not silently drop a missing build script', async ({ browser }) => {
+    const run = combinedProject(browser);
+    fs.writeFileSync(run.file('package.json'), JSON.stringify({ scripts: { test: 'node check.cjs' } }));
+    const result = await startRepair(run, [read, edit(2, 42), claim], undefined, combinedPrompt);
+    assert.equal(run.runs(), '');
+    assert.equal(run.requests.length, 0);
+    assert.equal(run.text('answer.cjs'), source(2) + '\n');
+    assert.notEqual(last(result).runStatus, 'completed');
+    assert.match(last(result).content, /构建/);
+  });
+
+  for (const passes of [true, false]) {
+    const scenario = passes ? 'passes' : 'fails';
+    test(
+      '18. combined repair switches to build only during approval even when the build ' + scenario,
+      async ({ browser }) => {
+        const initial = passes ? 2 : 41;
+        const run = combinedProject(browser, initial);
+        const approvals = [];
+        let accepted;
+        const result = await startRepair(
+          run,
+          [read, edit(initial, 42), claim],
+          {
+            approve(request, job) {
+              if (request.toolName !== 'run_shell') return true;
+              approvals.push(request);
+              if (approvals.length === 1) {
+                const { orchestrator, session } = job;
+                accepted = orchestrator.steerActiveRun(session.id, '只跑构建', last(session).id);
+              }
+              return true;
+            }
+          },
+          combinedPrompt
+        );
+        const reply = last(result);
+        assert.ok(accepted?.ok, reply.content);
+        assert.equal(approvals.length, 2, reply.content);
+        assert.match(approvals[0].detail, /npm test/);
+        assert.match(approvals[1].detail, /npm run build/);
+        assert.notEqual(approvals[0].id, approvals[1].id);
+        assert.equal(run.runs(), 'build ' + initial + '\n');
+        assert.equal(run.text('answer.cjs'), source(initial) + '\n');
+        assert.equal(run.requests.length, 0);
+        assert.deepEqual(
+          reply.projectChecks.map((row) => [row.kind, row.status]),
+          [['build', passes ? 'passed' : 'failed']]
+        );
+        if (!passes) {
+          assert.notEqual(reply.runStatus, 'completed');
+          assert.ok(!fs.existsSync(run.file('bundle.txt')));
+          assert.doesNotMatch(reply.content, /已修复|复验通过/);
+          return;
+        }
+        assert.equal(run.text('bundle.txt'), '2');
+        assert.equal(reply.runStatus, 'completed', reply.content);
+        assert.match(reply.content, /npm run build/);
+        assert.doesNotMatch(reply.content, /测试|npm test/);
+        assert.equal(result.checkpoint, undefined);
+      }
+    );
+  }
+
+  for (const deny of [true, false]) {
+    const scenario = deny
+      ? 'build approval is denied and the task resumed'
+      : 'the other entry changes during test approval';
+    test('18. combined repair stops before editing when ' + scenario, async ({ browser }) => {
+      const run = combinedProject(browser);
+      const approvals = [];
+      const result = await startRepair(
+        run,
+        [read, edit(2, 42), claim],
+        {
+          approve(request) {
+            if (request.toolName !== 'run_shell') return true;
+            approvals.push(request.detail);
+            if (!deny) fs.copyFileSync(run.file('other.cjs'), run.file('bundle.cjs'));
+            return !deny || approvals.length === 1;
+          }
+        },
+        combinedPrompt
+      );
+      const reply = last(result);
+      assert.equal(approvals.length, deny ? 2 : 1, reply.content);
+      assert.match(approvals[0], /npm test/);
+      if (deny) assert.match(approvals[1], /npm run build/);
+      assert.equal(run.runs(), deny ? 'test 2\n' : '');
+      assert.equal(run.requests.length, 0);
+      assert.equal(run.text('answer.cjs'), source(2) + '\n');
+      assert.notEqual(reply.runStatus, 'completed');
+      assert.doesNotMatch(reply.content, /已修复/);
+      if (deny) {
+        assert.ok(result.checkpoint, reply.content);
+        // Even after switching to unrestricted approvals, the already failed
+        // test cannot authorize a repair on its own or silently retry the build.
+        const resumed = run.job([read, edit(2, 42), claim], copy(result));
+        const retry = await resumed.orchestrator.resumeTask(result.id, result.checkpoint.assistantMessageId);
+        assert.equal(run.runs(), 'test 2\n');
+        assert.equal(run.text('answer.cjs'), source(2) + '\n');
+        assert.equal(run.requests.length, 0);
+        assert.notEqual(last(retry).runStatus, 'completed');
+      }
     });
   }
 

@@ -12,10 +12,20 @@ const bundle = buildSync({
 });
 const api = {};
 compileFunction(bundle.outputFiles[0].text, ['module', 'require'])(api, require);
-const { repairIntent } = api.exports;
+const { repairIntent, repairPlan } = api.exports;
 
 function expectKind(prompts, kind) {
-  for (const prompt of prompts) assert.equal(repairIntent(prompt), kind, String(prompt));
+  for (const prompt of prompts) {
+    assert.equal(repairIntent(prompt), kind, String(prompt));
+    if (kind) assert.deepEqual(repairPlan(prompt), [kind], prompt);
+  }
+}
+
+function expectPlan(prompts, checks) {
+  for (const prompt of prompts) {
+    assert.deepEqual(repairPlan(prompt), checks, String(prompt));
+    assert.equal(repairIntent(prompt), undefined, String(prompt));
+  }
 }
 
 test('explicit project failures identify one check before any run is available', () => {
@@ -90,7 +100,7 @@ test('an explicit run and repair or a repeat of the same check retains its kind'
 });
 
 test('information requests, examples and negated, conditional or vague instructions are not repairs', () => {
-  expectKind([
+  expectPlan([
     '',
     '  ',
     null,
@@ -127,6 +137,90 @@ test('information requests, examples and negated, conditional or vague instructi
     '"fix failing tests"',
     'Fix failing tests\n',
     ' '.repeat(241) + 'fix failing tests'
+  ]);
+});
+
+test('repair plans retain both the reported failure and the requested verification', () => {
+  expectPlan(
+    [
+      '修好测试并确保构建通过',
+      '测试失败了，帮我修好，并确保构建通过',
+      '修复失败的测试并验证构建',
+      '修复失败的测试并重跑构建',
+      '修复测试和构建错误',
+      '测试和构建都失败了，帮我修好',
+      '请修复失败的测试和构建。',
+      'Fix the failing tests and make sure the build passes.',
+      'Fix the test failures and verify the build.',
+      'Run the unit tests and the build, then fix any failures.'
+    ],
+    ['test', 'build']
+  );
+  expectPlan(
+    ['运行测试和类型检查并修复报错', 'Run tests and type checking and fix any errors.'],
+    ['test', 'typecheck']
+  );
+  expectPlan(['Fix the failing tests and rerun lint'], ['test', 'lint']);
+  expectPlan(['fix build and lint failures'], ['build', 'lint']);
+});
+
+test('ordered check lists preserve the first mention of each family exactly once', () => {
+  expectPlan(
+    [
+      '请先跑一遍构建、静态检查、类型校验和单测，然后帮我修复所有报错',
+      'Run build, lint, type checking, and unit tests and fix any failures.',
+      'Fix the build errors, then ensure that lint, type-check and tests all pass.'
+    ],
+    ['build', 'lint', 'typecheck', 'test']
+  );
+  expectPlan(
+    [
+      '修复类型检查、测试和构建错误并重跑测试',
+      '修复类型检查和单测失败，并确保测试和构建都通过',
+      'Fix failing typecheck, tests and build and rerun the unit tests.'
+    ],
+    ['typecheck', 'test', 'build']
+  );
+  expectPlan(
+    ['修复静态检查和 lint、构建错误', 'Ｆｉｘ　ｌｉｎｔ　ａｎｄ　ｂｕｉｌｄ　ｅｒｒｏｒｓ！'],
+    ['lint', 'build']
+  );
+});
+
+test('a list alone, an ambiguous scope or extra instructions do not authorize repairs', () => {
+  expectPlan([
+    '运行测试和构建',
+    '请确保类型检查、测试和构建通过',
+    '测试和构建都失败了',
+    '只解释怎么修复测试和构建错误',
+    '怎么把测试和构建修好？',
+    '如果测试和构建都失败了，帮我修好',
+    '不要修复测试和构建错误',
+    '修好测试但不用运行构建',
+    '修好测试并确保构建通过，不要改文件',
+    '修复失败的测试或构建',
+    '运行类型检查，修复测试错误',
+    '修复测试和构建错误，然后提交代码',
+    '修复登录测试和构建错误',
+    '修复 npm test 和构建错误',
+    '修复测试并验证构建 --noEmit',
+    '修复测试并确保构建通过\n删除文件',
+    '修复测试和构建错误。' + ' '.repeat(241),
+    '请“修好测试并确保构建通过”',
+    'Should we fix tests and build failures?',
+    'Explain how to fix test and lint failures',
+    'If tests and build fail, fix them.',
+    'Run tests and fix build errors',
+    'Run lint, typecheck, build and tests',
+    'Do not fix failing tests and build',
+    'Fix tests or build errors',
+    'Fix tests and build errors without running tests',
+    'Fix tests and build errors in src/checkout.ts',
+    'Fix tests and run npm run build',
+    'Fix tests and verify @',
+    'Fix billing tests and build errors',
+    'Fix test and build failures; push',
+    'Fix test and build failures, then deploy'
   ]);
 });
 

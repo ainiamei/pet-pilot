@@ -284,7 +284,7 @@ export interface ProjectCheck {
 }
 
 export interface ProjectReceipt extends ProjectCheck {
-  /** Content digests already checked for this quoted repair, including before interruption. */
+  /** Revisions already checked during this repair, including before interruption. */
   recheckRevisions?: string[];
   /** Earlier attempts keep only their linked log references and test counts, never output text. */
   priorRechecks?: Pick<ProjectReceipt, 'terminalLogId' | 'outputDigest' | 'exitCode' | 'tests'>[];
@@ -485,14 +485,21 @@ export interface PendingPatch {
   }>;
 }
 
+export interface ProjectRepairCheck {
+  command: string;
+  stamp: string;
+}
+
 export interface TaskCheckpoint {
   reviewProgress?: import('./fileReview').ReviewProgress;
   steeringNotes?: ChatMessage['steeringNotes'];
   project?: {
     cwd: string;
     receipts: ProjectReceipt[];
-    /** An automatic repair re-discovers this command and checks its inputs on resume. */
-    repair?: { command: string; stamp: string };
+    /** Re-discover all checks in order on resume. Older checkpoints stored a single check. */
+    repair?: ProjectRepairCheck[] | ProjectRepairCheck;
+    /** The initial source tree for a multi-check comparison. */
+    repairSourceStamp?: string;
   };
   removedFiles?: string[];
   completedPatchFiles?: string[];

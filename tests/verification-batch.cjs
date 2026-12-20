@@ -865,6 +865,10 @@ test('a cancelled quoted recheck cannot restart before launch or after a live in
   for (const note of [
     '不用重跑了',
     '停止复验',
+    '停止所有检查',
+    '不要再执行任何命令',
+    'do not run any commands',
+    'Cancel all checks.',
     '先别重跑，先看日志。',
     '不要再运行 npm test，先看 A 为什么失败。',
     '取消这条命令',
@@ -1050,10 +1054,15 @@ test('only direct requests about the latest known check attach evidence or reque
     assert.throws(() => quotedFixture('npm run build', undefined, text).bind(), /复验/, text);
   for (const text of [
     '修复测试报错并重跑构建',
-    '修复刚才的测试报错并重跑类型检查',
     'fix failing tests and rerun build',
-    '重跑刚才的ｌｉｎｔ'
+    '修复失败的测试并重跑构建'
   ]) {
+    // A new multi-check task must not retain a draft's single implicit quote.
+    assert.equal(linkedCheckIntent(text), undefined, text);
+    assert.equal(match(text), undefined, text);
+    assert.throws(() => quotedFixture('npm test', undefined, text).bind(), /分别指定/, text);
+  }
+  for (const text of ['修复刚才的测试报错并重跑类型检查', '重跑刚才的ｌｉｎｔ']) {
     assert.ok(match(text)?.issue, text);
     assert.throws(() => quotedFixture('npm test', undefined, text).bind(), undefined, text);
   }

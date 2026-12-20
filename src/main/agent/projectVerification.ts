@@ -328,6 +328,7 @@ export class ProjectVerification {
   private readonly bound = new Map<string, BoundChecks['checks'][number]>();
   private recheck?: { targets: BoundChecks; checkpoint: TaskCheckpoint };
   private recheckIssue?: string;
+  private checksOnly = false;
   private running?: RunningCheck;
   requireEveryTest: boolean;
   private readonly revisedKinds = new Set<Kind>();
@@ -377,11 +378,34 @@ export class ProjectVerification {
     return MAX_RECHECKS + (this.recheck?.targets.discovery ? 1 : 0);
   }
 
+  activeRepairCommands() {
+    return [...this.bound].filter(([key]) => this.activeRecheck(key)).map(([, item]) => item.command);
+  }
+
+  progressLabel(command?: string) {
+    if (!command || !this.recheck?.targets.discovery) return;
+    const commands = this.activeRepairCommands();
+    const index = commands.indexOf(command);
+    if (index < 0) return;
+    const phase = this.recheck.checkpoint.fileOutputs?.length ? '修改后复验' : '首次检查';
+    return `${phase} ${index + 1}/${commands.length} · ${command}`;
+  }
+
   canRepair(session: AgentSession) {
-    return this.confirmedFailures(session).some(
-      (row) =>
-        this.activeRecheck(row.key) && row.recheckRevisions && row.recheckRevisions.length < this.checkLimit
-    );
+    if (this.checksOnly) return false;
+    const failures = new Set(this.confirmedFailures(session));
+    if (!failures.size) return false;
+    // A failed command cannot authorize an edit while another check is missing,
+    // refused, on a different revision or out of retries.
+    return this.required.every(({ key }) => {
+      if (!key || !this.activeRecheck(key)) return false;
+      const row = this.state.receipts.find((item) => item.key === key);
+      return (
+        row?.recheckRevisions &&
+        row.recheckRevisions.length < this.checkLimit &&
+        (row.status === 'passed' || failures.has(row))
+      );
+    });
   }
 
   private recheckVersion(key: string) {
@@ -463,9 +487,12 @@ export class ProjectVerification {
   }
 
   nextRecheck() {
-    if (!this.recheck || this.reviewInputs()) return;
+    if (!this.recheck || this.recheckIssue || this.reviewInputs()) return;
     for (const [key, item] of this.bound) {
+      if (!this.activeRecheck(key)) continue;
       const prior = this.state.receipts.find((row) => row.key === key);
+      if (this.recheck.targets.discovery && prior?.status === 'failed' && prior.exitCode === undefined)
+        return;
       if (prior && prior.status !== 'stale' && prior.status !== 'missing') continue;
       if (this.recheckVersion(key)) return item.command;
     }
@@ -592,7 +619,9 @@ export class ProjectVerification {
     });
     for (const amendment of checkAmendments(instruction, commandKind)) {
       if (amendment.action === 'withdrawActive') {
-        if (this.recheck && !interrupted && this.bound.size === 1) {
+        if (this.recheck && !interrupted && (this.bound.size === 1 || this.recheck.targets.discovery)) {
+          // There is no exit to identify a command cancelled during approval.
+          // Never guess which other command may now run.
           for (const [key, { kind }] of this.bound) this.withdrawCheck({ kind, key });
         }
         // Resolve "this check" only against the attempt paired with this note.
@@ -611,7 +640,15 @@ export class ProjectVerification {
         this.withdrawCheck(item);
         continue;
       }
-      if (amendment.action === 'replace') {
+      if (amendment.action === 'replace' && amendment.only && this.recheck?.targets.discovery) {
+        this.checksOnly = true;
+        // A narrower request during approval revokes all other checks, including
+        // ones which have not launched. A generic name keeps the pinned command.
+        for (const [key, { kind }] of this.bound) {
+          if (item.kind !== kind || (item.key && item.key !== key)) this.withdrawCheck({ kind, key });
+          else item.key = key;
+        }
+      } else if (amendment.action === 'replace') {
         const previous = amendment.previous
           ? requirement(amendment.previous)
           : (interrupted ?? (this.required.length === 1 ? this.required[0] : undefined));
@@ -664,6 +701,8 @@ export class ProjectVerification {
   }
 
   assertAllowedTool(name: string, args: Record<string, unknown>) {
+    if (this.checksOnly && (name === 'edit_file' || name === 'apply_patch'))
+      throw new Error('已按补充要求改为仅执行检查，不再修改源码。');
     if (this.recheck) {
       if (!this.recheck.targets.allows(name) || (name === 'verify_project' && args.action === 'review_diff'))
         throw new Error('本轮仅允许针对已确认的检查核对、修复和复验。');
@@ -701,12 +740,19 @@ export class ProjectVerification {
     return Boolean(this.script);
   }
 
+  /** Recheck unedited files only at execution boundaries, never on each
+   * inference read. Edited files are validated separately by revision(). */
+  reviewRevision() {
+    return this.reviewInputs(undefined, undefined, true);
+  }
+
   /** Unknown exits block the entire batch, even if another tool uses a command alias. */
-  reviewInputs(restarting?: AgentSession, details?: TerminalDetailReader) {
+  reviewInputs(restarting?: AgentSession, details?: TerminalDetailReader, includeSources = false) {
     if (this.script) return false;
     if (this.recheck) {
       try {
         this.recheck.targets.assertCurrent();
+        if (includeSources) this.recheck.targets.assertSources(this.recheck.checkpoint);
         for (const row of this.state.receipts) {
           const target = this.activeRecheck(row.key);
           if (!target) continue;
@@ -980,7 +1026,7 @@ export class ProjectVerification {
     const linked = linkedCheckOutput(this.recheck.targets.session, {
       ...row,
       ...first,
-      status: 'failed',
+      status: first.exitCode === 0 ? 'passed' : 'failed',
       withdrawnBy: undefined
     });
     if (!linked || linked.log.command !== target.command) return {};

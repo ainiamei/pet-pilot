@@ -65,6 +65,33 @@ function worker(sessionId = 'work', assistantMessageId = 'turn', prior = []) {
 
 const texts = (notes) => notes.map((note) => note.text);
 
+test('explicit withdrawals stay read-only on resume without interpreting questions as instructions', () => {
+  for (const text of [
+    '不要再改代码',
+    '请不要修改源码',
+    '不要再执行任何命令。',
+    'Do not run any commands.',
+    'Do not edit the code.'
+  ]) {
+    const run = worker();
+    assert.ok(run.send(text).ok);
+    run.live.deliver(run.live.pending());
+    assert.equal(run.live.readOnly, true, text);
+    assert.equal(worker('work', 'next', run.message.steeringNotes).live.readOnly, true, text);
+  }
+  for (const text of [
+    '不要再改代码吗？',
+    '如果不执行任何命令会怎样？',
+    'Do not run any commands?',
+    '只跑构建'
+  ]) {
+    const run = worker();
+    assert.ok(run.send(text).ok);
+    run.live.deliver(run.live.pending());
+    assert.equal(run.live.readOnly, false, text);
+  }
+});
+
 test('routing requires both session and turn even when different workers reuse one ID', () => {
   const other = worker('personal', 'turn');
   const stale = worker('work', 'earlier');

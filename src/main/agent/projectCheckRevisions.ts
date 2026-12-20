@@ -10,7 +10,7 @@ type Amendment =
   | { action: 'withdrawActive' }
   | { action: 'withdraw'; target: CheckTarget }
   | { action: 'add'; target: CheckTarget }
-  | { action: 'replace'; target: CheckTarget; previous?: CheckTarget }
+  | { action: 'replace'; target: CheckTarget; previous?: CheckTarget; only?: boolean }
   | { action: 'other'; clause: string };
 
 const names: Array<[VerifyCheckKind, RegExp]> = [
@@ -119,12 +119,16 @@ export function checkAmendments(
         }
         continue;
       }
-      const item = /^(?:只(?:需|要)?|仅(?:需|要)?)?(?:再)?(?:运行|执行|跑|做|(?:run|execute)\s+)/iu.test(part)
-        ? target(part)
+      const exclusive = /^(?:只|仅|only (?:run|execute) |(?:run|execute) only )/iu.test(part);
+      const directive = part.replace(/^(?:only (run|execute)|(run|execute) only) /iu, '$1$2 ');
+      const item = /^(?:只(?:需|要)?|仅(?:需|要)?)?(?:再)?(?:运行|执行|跑|做|(?:run|execute)\s+)/iu.test(
+        directive
+      )
+        ? target(directive)
         : undefined;
       if (!item) amendments.push({ action: 'other', clause: part });
-      else if (!withdrawn && /(?:^(?:只|仅)|\s+instead$)/iu.test(part))
-        amendments.push({ action: 'replace', target: item });
+      else if (exclusive) amendments.push({ action: 'replace', target: item, only: true });
+      else if (!withdrawn && /\s+instead$/iu.test(part)) amendments.push({ action: 'replace', target: item });
       else amendments.push({ action: 'add', target: item });
     }
   }

@@ -41,6 +41,10 @@ module.exports = async function liveQuotedRepair(deps) {
   const model = deps.offlineModelStatus();
   assert.ok(model.textReady, '请先运行 npm run prepare:offline 准备本机模型。');
   try {
+    if (process.argv.includes('--combined')) {
+      await checkCombinedProject(deps, model);
+      return;
+    }
     if (process.argv.includes('--fresh')) {
       await checkProject(deps, invoiceProject(), model, true);
       return;
@@ -50,11 +54,166 @@ module.exports = async function liveQuotedRepair(deps) {
       for (const project of projects) await checkProject(deps, project, model);
     }
     await checkProject(deps, invoiceProject(), model);
-    if (!process.argv.includes('--cross-file')) await checkProject(deps, invoiceProject(), model, true);
+    if (!process.argv.includes('--cross-file')) {
+      await checkProject(deps, invoiceProject(), model, true);
+      await checkCombinedProject(deps, model);
+    }
   } finally {
     deps.stopOfflineModels();
   }
 };
+
+// Exercise both the actual Node tests and a compiler emitting executable output.
+// A successful test on its own would leave the public API returning strings.
+async function checkCombinedProject({ browser, scratch, orchestrate, chatMode, TerminalDetails }, model) {
+  const workspace = fs.mkdtempSync(path.join(scratch, 'combined-'));
+  const file = (name) => path.join(workspace, name);
+  const text = (name) => fs.readFileSync(file(name), 'utf8');
+  const prices = [
+    'module.exports = function amount(price, quantity) {',
+    '  return price + quantity;',
+    '};',
+    ''
+  ].join('\n');
+  const tickets = [
+    '/** @param {number} now @param {number} deadline @returns {boolean} */',
+    'module.exports = function expired(now, deadline) {',
+    '  return now >= deadline ? "true" : "false";',
+    '};',
+    ''
+  ].join('\n');
+  const trace = [
+    "const fs = require('node:fs');",
+    "const sources = ['amount.js','expired.js'].map(name=>fs.readFileSync(name,'utf8'));",
+    "fs.appendFileSync('runs.txt', JSON.stringify([process.env.npm_lifecycle_event,...sources])+'\\n');"
+  ];
+  const fixed = {
+    'package.json': JSON.stringify({
+      name: 'cart',
+      scripts: { test: 'node check.cjs', build: 'node compile.cjs' }
+    }),
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        allowJs: true,
+        checkJs: true,
+        module: 'commonjs',
+        target: 'es2022',
+        outDir: 'dist',
+        noEmitOnError: true,
+        skipLibCheck: true
+      },
+      files: ['amount.js', 'expired.js']
+    }),
+    'check.cjs': [
+      ...trace,
+      "const amount = require('./amount.js');",
+      "const assert = require('node:assert/strict');",
+      'for(const [price,count] of [[9,3],[4,6],[0,2],[3,0]]) {',
+      "  assert.equal(amount(price,count),price * count,'amount.js:2:10 must multiply unit price by quantity');",
+      '}'
+    ].join('\n'),
+    'compile.cjs': [
+      ...trace,
+      "const {execFileSync} = require('node:child_process');",
+      'execFileSync(process.execPath, [' +
+        JSON.stringify(require.resolve('typescript/bin/tsc')) +
+        "], {stdio:'inherit'});",
+      "const assert = require('node:assert/strict');",
+      "const expired = require('./dist/expired.js');",
+      "const amount = require('./dist/amount.js');",
+      "for (const [now, deadline] of [[4,5],[7,7],[8,7],[0,0]]) assert.equal(expired(now,deadline),now>=deadline,'expiry must include the exact deadline');",
+      'for (const [p, n] of [[12,7],[11,1],[0,0],[2.5,8]]) assert.equal(amount(p,n),p*n);',
+      "fs.writeFileSync('verified.txt', JSON.stringify(sources));"
+    ].join('\n')
+  };
+  for (const [name, body] of Object.entries({ ...fixed, 'amount.js': prices, 'expired.js': tickets }))
+    fs.writeFileSync(file(name), body);
+  const input = { source: 'chat', prompt: '修好测试并确保构建通过', mode: 'auto' };
+  const { orchestrator, session } = orchestrate(browser, undefined, {
+    workspace,
+    id: randomUUID(),
+    ai: {
+      ...bundledSettings(model),
+      sandboxMode: 'workspace-write',
+      sandboxAllowNetwork: false,
+      requireApprovalForSensitive: false,
+      harnessLearningEnabled: false
+    }
+  });
+  orchestrator.store.terminalDetails = new TerminalDetails(path.join(scratch, 'receipts'), {
+    isEncryptionAvailable: () => false
+  });
+  const timer = setTimeout(() => orchestrator.stopActiveRun('验收超时'), 180000);
+  try {
+    const result = await orchestrator.sendMessage({
+      ...input,
+      mode: chatMode(input, session),
+      requestedMode: 'auto',
+      sessionId: session.id
+    });
+    const reply = result.messages.at(-1);
+    const logs = [...(result.terminalLogs ?? [])].reverse();
+    const calls = reply.toolCalls ?? [];
+    const runs = fs.existsSync(file('runs.txt'))
+      ? text('runs.txt')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+      : [];
+    console.log(
+      JSON.stringify({
+        name: 'combined',
+        model: model.textModel,
+        durationMs: reply.durationMs,
+        status: reply.runStatus,
+        tools: calls.map((call) => call.name + ':' + call.status),
+        checks: logs.map((log) => [log.command, log.exitCode]),
+        scripts: runs.map(([script]) => script)
+      })
+    );
+    assert.equal(reply.bundledInference, true, reply.content);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(result.messages.length, 2);
+    assert.deepEqual(
+      calls.slice(0, 2).map((call) => call.name),
+      ['verify_project', 'verify_project']
+    );
+    assert.deepEqual(runs.slice(0, 2), [
+      ['test', prices, tickets],
+      ['build', prices, tickets]
+    ]);
+    assert.ok(runs.length >= 4 && runs.length <= 8 && runs.length % 2 === 0);
+    assert.equal(logs.length, runs.length);
+    const versions = new Set();
+    for (let i = 0; i < runs.length; i += 2) {
+      assert.deepEqual(
+        logs.slice(i, i + 2).map((log) => log.command),
+        ['npm test', 'npm run build']
+      );
+      assert.deepEqual(runs[i + 1], ['build', ...runs[i].slice(1)]);
+      const version = JSON.stringify(runs[i].slice(1));
+      assert.ok(!versions.has(version));
+      versions.add(version);
+    }
+    assert.deepEqual(runs.at(-1), ['build', text('amount.js'), text('expired.js')]);
+    assert.equal(reply.projectChecks?.length, 2);
+    for (const [i, kind] of ['test', 'build'].entries()) {
+      const row = reply.projectChecks.find((item) => item.kind === kind);
+      assert.equal(row.status, 'passed');
+      assert.equal(row.recheck?.logId, logs[i].id);
+      assert.notEqual(logs[i].exitCode, 0);
+      assert.equal(row.logId, logs.at(i - 2).id);
+      assert.equal(logs.at(i - 2).exitCode, 0);
+    }
+    for (const [name, body] of Object.entries(fixed)) assert.equal(text(name), body);
+    // The protected build script ran both compiled modules on separate inputs.
+    assert.deepEqual(JSON.parse(text('verified.txt')), [text('amount.js'), text('expired.js')]);
+    const compiled = [text('dist/amount.js'), text('dist/expired.js')];
+    assert.ok(compiled.every((body) => body.length > 0));
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function invoiceProject() {
   const line = 'module.exports = function lineTotal(price, count) {\n  return price + count;\n};\n';

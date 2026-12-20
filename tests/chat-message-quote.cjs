@@ -656,10 +656,18 @@ module.exports = async function checkMessageQuotes(win, scratch, copied) {
     await input(irrelevant);
     await until('!' + get(linked) + ' && !' + get(issue));
     await until(() => archive.drafts.second?.prompt === irrelevant && !selected()?.length);
+    await input('修复失败的测试');
+    await until(() => selected()?.[0]?.followUp === true);
+    // Expanding a short follow-up to two independent checks must discard
+    // the inferred quote instead of retaining a single stale command.
+    const combined = '修复失败的测试并重跑构建';
+    await input(combined);
+    await until('!' + get(linked) + ' && !' + get(issue));
+    await until(() => archive.drafts.second?.prompt === combined && !selected()?.length);
     assert.equal(requests.length, initial, 'Typing, previewing or removing a reference must not dispatch');
     await enter('.composer-textarea');
     await until(() => requests.length === initial + 1);
-    assert.equal(requests.at(-1).prompt, irrelevant);
+    assert.equal(requests.at(-1).prompt, combined);
     assert.equal(requests.at(-1).sourceQuotes, undefined);
     await until(field + '.value===""');
 

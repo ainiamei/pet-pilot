@@ -1,3 +1,4 @@
+import { repairPlan } from './repairIntent';
 import {
   commandResult,
   terminalQuoteProof,
@@ -61,6 +62,9 @@ export function quotedCheckIntent(input: string): Action | undefined {
 /** A short imperative may name a single failed check in the immediately
  * preceding exchange. It never grants replay authority to arbitrary quotes. */
 export function linkedCheckIntent(input: string): Action | undefined {
+  // A multi-check task needs fresh evidence for every check. Drop an implicit
+  // single-check reference as soon as the user expands the draft.
+  if ((repairPlan(input)?.length ?? 0) > 1) return;
   const repeat = quotedCheckIntent(input);
   if (repeat) return repeat;
   const text = instruction(input);

@@ -180,7 +180,8 @@ export function failureMessages(
   receipts: ProjectReceipt[],
   outputs?: Map<string, Record<string, unknown>>
 ) {
-  return receipts.slice(-3).flatMap((receipt) => {
+  // A combined repair may have four distinct failed checks on the same revision.
+  return receipts.slice(-4).flatMap((receipt) => {
     const linked = linkedCheckOutput(session, receipt);
     if (!linked) return [];
     const { log, call } = linked;

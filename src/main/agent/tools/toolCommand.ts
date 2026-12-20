@@ -40,7 +40,9 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
     }
     ctx.signal.throwIfAborted();
     const detected = commandKind(command);
-    const collectTests = detected === 'test' || kind === 'test' || (kind === 'custom' && !detected);
+    // A custom check can wrap a test runner inside a build or lint script.
+    // Use the same test evidence for the terminal, task receipt and tool result.
+    const collectTests = detected === 'test' || kind === 'test' || kind === 'custom';
     const placeholder = detected && isPlaceholderScript(command, ctx.currentCwd);
     const sandboxMode = resolveEffectiveSandboxMode(ctx.aiConfig);
     const allowNetwork = ctx.aiConfig.sandboxAllowNetwork ?? sandboxMode !== 'read-only';

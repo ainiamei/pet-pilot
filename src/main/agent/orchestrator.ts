@@ -132,7 +132,7 @@ import { SubAgentSwarmRunner } from './subAgentSwarm';
 import { maskedTestFailure, verifiedTestReply, withdrawnCheckReply } from './testOutcome';
 import { checkRequestProblem, linkedFollowUp } from './checkFollowUpGuard';
 import { bindProjectRepair, bindQuotedChecks } from './quotedChecks';
-import { repairIntent } from '../../shared/repairIntent';
+import { repairPlan } from '../../shared/repairIntent';
 import { type CheckEvent, commandKind, ProjectVerification } from './projectVerification';
 import { failureMessages, prepareProjectRepair, priorEdits, projectPath, repairPaths } from './projectEvidence';
 import { recordPlannedEdits, verifyRemovals } from './editEvidence';
@@ -1006,14 +1006,14 @@ export class AgentOrchestrator {
     let quoteContext = '';
     let lookupFileText: string | undefined;
     let literalEvidence = false;
-    const repairKind = !quoted && !chatOnly && !planModeActive && !restricted && (mode === 'auto' || mode === 'safe_code') &&
+    const repairKinds = !quoted && !chatOnly && !planModeActive && !restricted && (mode === 'auto' || mode === 'safe_code') &&
       !params.skillId && !params.sourceContext && !params.imChoice && !params.research && !session.tabHandoffOrigin &&
       !original.attachments?.length && !original.originalPrompt && !original.sourceContext && !original.inputContext?.generated &&
       !original.inputContext?.skillId && !original.inputContext?.goal && (!resume || resume.project?.repair)
-      ? repairIntent(original.content) : undefined;
-    if (quoted || resume?.reviewProgress !== undefined || repairKind || resume?.project?.repair) {
+      ? repairPlan(original.content) : undefined;
+    if (quoted || resume?.reviewProgress !== undefined || repairKinds || resume?.project?.repair) {
       try {
-        if (resume?.project?.repair && !repairKind) throw new Error('无法核对原修复请求，请在项目中重新发起检查。');
+        if (resume?.project?.repair && !repairKinds) throw new Error('无法核对原修复请求，请在项目中重新发起检查。');
         if (followUpIssue) throw new Error(followUpIssue);
         reviewComments.bind(session, original, resume);
         if (restricted || params.imChoice || params.sourceContext) throw new Error('请在原工作台会话中使用引用。');
@@ -1023,7 +1023,7 @@ export class AgentOrchestrator {
         if (references?.pin && !resume) userMsg.mentionPin = references.pin;
         if (lookup?.ordered) lookupFileText = references?.completeFileText;
         quoteContext = [quotes && sourceQuoteContext(session, quotes, reviewComments, this.store.terminalDetails), references?.contextBlock].filter(Boolean).join('\n\n');
-        if (repairKind) recheck = bindProjectRepair(session, repairKind, commandKind, resume);
+        if (repairKinds) recheck = bindProjectRepair(session, repairKinds, commandKind, resume);
         else if (!chatOnly && !planModeActive) recheck = bindQuotedChecks(session, original, commandKind);
         literalEvidence = !!quoteContext && (references?.completeFile === true || quotes?.length === 1);
       } catch (error) {
@@ -1121,7 +1121,9 @@ export class AgentOrchestrator {
       fileOutputs: [...(resume?.fileOutputs ?? [])],
       removedFiles: [...(resume?.removedFiles ?? [])],
       completedPatchFiles: resume?.completedPatchFiles,
-      project: structuredClone(resume?.project ?? { cwd: session.currentCwd || session.workspaceDir, receipts: [], repair: discovery }),
+      project: structuredClone(resume?.project ?? {
+        cwd: session.currentCwd || session.workspaceDir, receipts: [], repair: discovery, repairSourceStamp: recheck?.sourceStamp
+      }),
       olderUnverifiedActions: resume?.olderUnverifiedActions,
       recentActions: (resume?.recentActions ?? []).map((entry) => ({ ...entry })),
       operationIds: [...(resume?.operationIds ?? [])]
@@ -2882,7 +2884,7 @@ ${session.rollingSummary}` });
           if (incompletePatch && !changedProof) results.push(false);
           if (changedProof) project.invalidate();
           results.push(...removals);
-          if (project.reviewInputs()) projectRetryBlocked = true;
+          if (project.reviewRevision()) projectRetryBlocked = true;
           const projectChecks = publishProjectChecks();
           const unverified = projectChecks.filter((row) => row.status !== 'passed');
           results.push(...projectChecks.map((row) => row.status === 'passed'));
@@ -3066,10 +3068,10 @@ ${session.rollingSummary}` });
           }
           if (status === 'completed' && projectChecks.length) {
             if (discovery) {
-              const command = '`' + discovery.command + '`';
+              const commands = project.activeRepairCommands().map(command => '`' + command + '`').join('、');
               assistantMsg.content = checkpoint.fileOutputs?.length
-                ? '已修改 ' + checkpoint.fileOutputs.length + ' 个源码文件，原命令 ' + command + ' 复验通过。'
-                : command + ' 检查通过，未复现失败，没有修改源码。';
+                ? '已修改 ' + checkpoint.fileOutputs.length + ' 个源码文件，' + commands + ' 复验通过。'
+                : commands + ' 检查通过，未复现失败，没有修改源码。';
             }
             if (localRerun) assistantMsg.content = '已按原参数复验，' + projectChecks.length + ' 项检查通过。';
             assistantMsg.content = verifiedTestReply(assistantMsg.content, projectChecks);
@@ -3291,7 +3293,7 @@ ${session.rollingSummary}` });
           this.onSessionUpdate(session);
 
           const phase = this.phaseForTool(tc.name);
-          const briefLabel =
+          const briefLabel = project.progressLabel(scheduledCheck) ?? (
             tc.name === 'desktop_app_control'
               ? `语义操控: ${String(parsedArgs.app || '')} ${String(parsedArgs.action || '')} ${String(parsedArgs.selector || '')}`
               : tc.name === 'browser_control'
@@ -3304,7 +3306,7 @@ ${session.rollingSummary}` });
                       ? `🔌 MCP 插件: ${tc.name.replace(/^mcp__/, '')}`
                       : tc.name.startsWith('plugin__')
                         ? `🧩 本地插件: ${tc.name.replace(/^plugin__/, '')}`
-                        : `执行 ${tc.name}…`;
+                        : `执行 ${tc.name}…`);
 
           this.onPresenceChange({
             phase,
@@ -3392,6 +3394,11 @@ ${session.rollingSummary}` });
               throw new Error(inputProblem + '。本次没有执行，请按工具定义修正参数。');
             }
             if (steering.changed) throw new Error('已收到补充，原步骤未执行。');
+            if (discovery && (tc.name === 'verify_project' || tc.name === 'run_shell') &&
+                (!scheduledCheck || tc.name !== 'verify_project' || parsedArgs.action !== 'verify' ||
+                  parsedArgs.customCommand !== scheduledCheck || parsedArgs.checks !== undefined)) {
+              throw new Error('本轮由执行器按已确认的检查顺序运行，未执行替代命令。');
+            }
             project.assertAllowedTool(tc.name, parsedArgs);
             if (tc.name === 'run_shell' && project.hasRevisions) {
               const command = parsedArgs.command;
@@ -3746,6 +3753,7 @@ ${session.rollingSummary}` });
                     if (recheck && event.status === 'pending') throw new Error('无法确认原检查的执行状态，已停止复验。');
                     return false;
                   }
+                  if (recheck?.sourceStamp && event.exitCode !== undefined && project.reviewRevision()) projectRetryBlocked = true;
                   publishProjectChecks();
                   const failedAssertion = maskedTestFailure(event);
                   if (event.withdrawnBy && tc.name === 'run_shell') excludedMutationCalls.add(callEntry);
@@ -3789,7 +3797,7 @@ ${session.rollingSummary}` });
                     }, false, isolated);
                   if (steering.changed) return '已收到补充，原验收操作未执行。';
                   if (denied) projectRetryBlocked = true;
-                  if (!project.singleScript && (project.reviewInputs() ||
+                  if (!project.singleScript && (project.reviewRevision() ||
                     projectPath(toolContext.currentCwd) !== projectPath(session!.currentCwd || session!.workspaceDir))) {
                     projectRetryBlocked = true;
                     return '审批期间项目目录或验收入口发生变化，命令未执行。';
@@ -3833,6 +3841,7 @@ ${session.rollingSummary}` });
                     throw new Error('补丁超出了已核对的源码范围，未写入。');
                   }
                   // An interrupted patch has its own per-file preflight for the unwritten part.
+                  recheck?.assertSources(checkpoint);
                   const preserveBaseline = recheck?.prepare(edits, retry ? undefined : checkpoint.fileOutputs);
                   reviewComments.prepare(edits);
                   retry?.verifyEdits(edits);
@@ -4361,7 +4370,7 @@ ${session.rollingSummary}` });
               }
             }
           } catch (toolErr: any) {
-            if (discovery && tc.name === 'verify_project') projectRetryBlocked = true;
+            if (discovery && scheduledCheck && tc.name === 'verify_project' && !steering.changed) projectRetryBlocked = true;
             if (!recorded && tc.name === 'run_shell' && typeof parsedArgs.command === 'string' &&
                 (steering.changed || project.withdrawnCommand(parsedArgs.command))) {
               excludedMutationCalls.add(callEntry);
