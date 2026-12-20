@@ -685,10 +685,10 @@ test('the 41st chat preserves the exact first conversation and searchable text t
       createdAt: 2,
       steeringNotes: [{ id: 'n1', text: '用中文', createdAt: 1 }],
       artifacts: ['final.xlsx'],
-      toolCalls: [{ id: 'c', name: 'read', result: 'private tool output' }]
+      toolCalls: [{ id: 'c', name: 'read', result: 'PRIVATE_ARCHIVE_FIXTURE:tool' }]
     }
   );
-  session.terminalLogs = [{ text: 'private output' }];
+  session.terminalLogs = [{ text: 'PRIVATE_ARCHIVE_FIXTURE:terminal' }];
   session.fileDiffs = [{ id: 'f', snapshotId: 'old' }];
   first.store.upsertSession(session, true);
   const evictions = [];
@@ -699,7 +699,11 @@ test('the 41st chat preserves the exact first conversation and searchable text t
   assert.deepEqual(evictions, [id]);
   assert.equal(first.store.getSessions().length, 40);
   assert.equal(first.store.getSession(id), undefined);
-  assert.equal(JSON.stringify(await api.page()).includes('private'), false);
+  // The workspace path may legitimately start with /private/tmp on macOS.
+  const archived = await api.page();
+  assert.doesNotMatch(JSON.stringify(archived), /PRIVATE_ARCHIVE_FIXTURE/);
+  assert.equal(archived.sessions[0].terminalLogs?.length ?? 0, 0);
+  assert.equal(archived.sessions[0].messages[1].toolCalls?.length ?? 0, 0);
   const cold = restart();
   const history = historyApi(cold);
   const {
