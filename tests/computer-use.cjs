@@ -3394,6 +3394,7 @@ require('./vision-context-turn.cjs')({ test, scratch, orchestrate });
 require('./ordered-lookup-turn.cjs')({ test, scratch, orchestrate });
 require('./output-content-turn.cjs')({ test, scratch, orchestrate });
 require('./steered-output-turn.cjs')({ test, scratch, orchestrate });
+require('./output-repair-guard.cjs')({ test, scratch, orchestrate });
 require('./local-response-turn.cjs')({ test, scratch, orchestrate });
 require('./project-verification.cjs')({ test, scratch, orchestrate });
 require('./project-recovery.cjs')({ test, scratch, orchestrate });

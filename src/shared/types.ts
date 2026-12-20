@@ -410,6 +410,7 @@ export interface RequirementResult {
   passed: boolean;
   detail?: string;
   contentPath?: string;
+  repair?: 'pending' | 'verified' | 'incomplete';
 }
 
 export interface TaskRequirements {

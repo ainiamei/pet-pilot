@@ -1,0 +1,51 @@
+.delivery-checks {
+  margin-block-start: 8px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.delivery-checks [role='status'] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  min-inline-size: 0;
+}
+
+.delivery-checks strong {
+  font-weight: 600;
+}
+
+.delivery-checks ul {
+  list-style: none;
+  margin: 4px 0 8px 12px;
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: 12px;
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+.delivery-checks li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 12px;
+  padding-block: 5px;
+}
+
+.delivery-checks p {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+
+.delivery-checks [data-state='pending'] {
+  color: var(--accent-text);
+}
+
+.delivery-checks [data-state='passed'] {
+  color: var(--success-text);
+}
+
+.delivery-checks [data-state='incomplete'] {
+  color: var(--danger-text);
+}

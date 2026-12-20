@@ -1,5 +1,6 @@
 import { assertTaskPath } from './taskPath';
-import { assessOutputContent, assertOutputContent, contentRepair } from './outputContent';
+import { assessOutputContent, assertOutputContent } from './outputContent';
+import { TextDeliveryReview } from './outputRepair';
 import { prepareOutputRevision, reconcileOutputChecks, recordExactWrite } from './outputRevisions';
 import { normalizeCommonToolArgs } from './tools/toolResilience';
 import { sourceQuoteContext, TurnSources } from './sourceReferences';
@@ -19,7 +20,7 @@ import { buildCodexProjectPromptBlock } from './projectContext';
 import { buildAgentSkillsIndexPrompt } from './agentSkillsLoader';
 import { loadLifecycleHooks, runLifecycleHooks } from './lifecycleHooks';
 import { isSafeParallelReadOnlyTool } from './parallelToolBatch';
-import { evaluateSessionBudget } from './costAndFailover';
+import { evaluateSessionBudget, isFailoverWorthyError } from './costAndFailover';
 import { resolveMentionInput } from './contextMentions';
 import { mentionsIn, type MentionPin } from '../../shared/contextMention';
 import { expandClaudeSlashCommand } from './claudeCompatLoader';
@@ -102,7 +103,7 @@ import { LocalKnowledgeBase } from '../rag/localKnowledgeBase';
 import { AppStore } from '../store/appStore';
 import { matchRelevantAppSkills } from './appSkills';
 import { matchRecordedSkillByPrompt } from '../drivers/macroParameters';
-import { ModelRouter } from './modelRouter';
+import { ModelRouter, type LLMStreamResult } from './modelRouter';
 import { actionPreview } from './actionApproval';
 import { BrowserEffectJournal, browserDraftOnly, draftFieldInstruction, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect } from './browserEffects';
 import { reviewBrowserEvidence, sameEvidenceTarget, type EvidenceTarget } from './browserEvidenceReview';
@@ -1504,6 +1505,8 @@ export class AgentOrchestrator {
         ? { outputs: [], minimumOutputs: 0, preserve: [], effects: [] }
         : checkpoint.requirements ?? await captureTaskRequirements(original.content, session.workspaceDir, session.currentCwd, settings.memories);
       checkpoint.requirements = requirements;
+      const textDelivery = new TextDeliveryReview(session.workspaceDir);
+      if (!resume) textDelivery.observe(requirements);
       const checkProject = !planModeActive && mode !== 'chat';
       const project = new ProjectVerification(checkpoint.project!,
         checkProject ? original.content : '', resume ? undefined : session.workspaceDir);
@@ -2171,7 +2174,7 @@ ${session.rollingSummary}` });
         this.onPresenceChange({ phase: 'needs_verification', statusText: '等待核对当前状态', sessionId: session.id });
       };
       let retriedFields = false;
-      let pendingContent: ReturnType<typeof contentRepair>;
+      let pendingContent: ReturnType<TextDeliveryReview['plan']>;
       const rejectedContent = new Set<string>();
       let browserReviewUsed = false;
       let handoffResult: boolean | undefined;
@@ -2214,6 +2217,7 @@ ${session.rollingSummary}` });
             checkpoint.requirements = previousRequirements;
             throw error;
           }
+          if (!resume) textDelivery.observe(requirements);
           for (const note of notes) {
             if (!planModeActive) project.addRequirements(note.text, session.workspaceDir);
             if (browserDraftOnly(note.text)) browserEffects.restrictToDraft();
@@ -2233,7 +2237,8 @@ ${session.rollingSummary}` });
 
         this.onPresenceChange({
           phase: 'planning',
-          statusText: round === 1 ? '正在拆解任务…' : `正在推理第 ${round} 步…`,
+          statusText: pendingContent ? `正在补写并核对 ${pendingContent.count} 份文件…` :
+            round === 1 ? '正在拆解任务…' : `正在推理第 ${round} 步…`,
           stepProgress: `${round}/${MAX_AGENT_ROUNDS}`,
           plan: session.plan,
           sessionId: session.id
@@ -2295,6 +2300,9 @@ ${session.rollingSummary}` });
         const lookupMissing = !resume && !restricted && !hasRequirements && ['auto', 'safe_code'].includes(mode) && !actionAttempted
           ? missingIntentSources(intent, requestTools, assistantMsg.toolCalls ?? []) : [];
         const draftStart = assistantMsg.content.length;
+        // A file turn can end with a convincing but false completion claim.
+        // Stream actions as usual, but publish the verdict only after readback.
+        const verifyBeforeReply = requirements.outputs.length > 0 || requirements.minimumOutputs > 0;
         const repairTools = repairToolNames;
         const recoverySurface = observationRecovery;
         repairToolNames = undefined;
@@ -2359,7 +2367,7 @@ ${session.rollingSummary}` });
           offeredTools,
           (delta) => {
             streamed = true;
-            if (!signal.aborted && !lookupMissing.length && !recoverySurface) appendReply(delta);
+            if (!signal.aborted && !lookupMissing.length && !recoverySurface && !verifyBeforeReply) appendReply(delta);
           },
           signal, undefined, { interactive, onFirstResponse: markModel, onLocalStage,
             requiredQuote: quoteContext,
@@ -2372,7 +2380,8 @@ ${session.rollingSummary}` });
             ? (local4BMicroRoute ? `${localTag} · 微路由(${offeredTools.length}工具)` : localTag)
             : `☁️ ${settings.ai.mainModel || '云端模型'}`;
         }
-        const midCompact = await autoCompactIfNeeded({
+        const budgetCheck = evaluateSessionBudget(session.tokenStats, activeAiConfig.sessionBudgetUsd);
+        const midCompact = budgetCheck.exceeded ? undefined : await autoCompactIfNeeded({
           messages: apiMessages,
           workspaceDir: session.workspaceDir,
           sessionId: session.id,
@@ -2383,7 +2392,7 @@ ${session.rollingSummary}` });
           readOnly: planModeActive,
           planSteps: session.plan
         });
-        if (midCompact.compacted) {
+        if (midCompact?.compacted) {
           if (midCompact.mode === 'server' && midCompact.nextResponseId) {
             lastResponseId = midCompact.nextResponseId;
           } else if (midCompact.mode === 'local') {
@@ -2392,12 +2401,39 @@ ${session.rollingSummary}` });
           }
           this.onPresenceChange({ phase: 'planning', statusText: midCompact.summary, sessionId: session.id });
         }
-        const budgetCheck = evaluateSessionBudget(session.tokenStats, activeAiConfig.sessionBudgetUsd);
-        if (budgetCheck.exceeded) {
+        if (budgetCheck.exceeded && !pendingContent) {
           appendReply(`\n\n${budgetCheck.summary}\n可在「设置 → AI 模型 → 单会话成本预算上限」中调高预算或新建会话后继续。`);
           publishReply();
           break;
         }
+        const requestWithRecovery = async () => {
+          try {
+            return await request();
+          } catch (error) {
+            if (isModelInterruption(error) && !abortController.signal.aborted) {
+              assistantMsg.content = assistantMsg.content.slice(0, draftStart);
+              recoveredModelRound = true;
+              this.onPresenceChange({ phase: 'planning', statusText: '正在重连推理，保留已执行步骤…', sessionId: session!.id });
+              publishReply();
+              try {
+                return await request();
+              } catch (retryError) {
+                assistantMsg.content = assistantMsg.content.slice(0, draftStart);
+                await retryWithTranscription(retryError, round, streamed);
+              }
+            } else {
+              await retryWithTranscription(error, round, streamed);
+            }
+            return request();
+          }
+        };
+        // Missing the model's closing sentence does not invalidate the files
+        // already on disk. Take the normal terminal verification path.
+        let reviewNotice: string | undefined;
+        const reviewFromDisk = (notice: string): LLMStreamResult => {
+          reviewNotice = notice;
+          return { content: '', toolCalls: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, bundled: undefined };
+        };
         let streamRes;
         const retry = pendingRetry;
         pendingRetry = undefined;
@@ -2413,24 +2449,13 @@ ${session.rollingSummary}` });
             streamRes = { content: '', toolCalls: [{ id: randomUUID(), name: 'workflow_ops',
               argumentsJson: JSON.stringify({ action: 'run', workflowId: id, inputs, runKey: key }) }],
               usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, bundled: undefined };
-          } else streamRes = await request();
+          } else if (budgetCheck.exceeded) {
+            streamRes = reviewFromDisk(budgetCheck.summary);
+          } else streamRes = await requestWithRecovery();
         } catch (error) {
-          if (isModelInterruption(error) && !abortController.signal.aborted) {
-            assistantMsg.content = assistantMsg.content.slice(0, draftStart);
-            recoveredModelRound = true;
-            this.onPresenceChange({ phase: 'planning', statusText: '正在重连推理，保留已执行步骤…', sessionId: session.id });
-            publishReply();
-            try {
-              streamRes = await request();
-            } catch (retryError) {
-              assistantMsg.content = assistantMsg.content.slice(0, draftStart);
-              await retryWithTranscription(retryError, round, streamed);
-              streamRes = await request();
-            }
-          } else {
-            await retryWithTranscription(error, round, streamed);
-            streamRes = await request();
-          }
+          if (!pendingContent || abortController.signal.aborted ||
+              !(isModelInterruption(error) || isFailoverWorthyError(error))) throw error;
+          streamRes = reviewFromDisk('模型暂时不可用，已重新读取文件并核对本轮交付。');
         }
 
         if (streamRes) {
@@ -2546,6 +2571,16 @@ ${session.rollingSummary}` });
           attachRequiredOutputs(requirements, checks);
           const results = verify ? await verifyTaskChecks(checks, this.browserEngine, verificationDriver, pinnedProfile) : [];
           if (abortController.signal.aborted) break;
+          const directTextTurn = !resume && !restricted && !handoffOrigin && !checkpoint.workflow &&
+            workflowVerification === undefined && mutations.every((call) => call.name === 'write_file') &&
+            !assistantMsg.toolCalls?.some((call) => this.pluginManager.isDynamicPluginTool(call.name));
+          if (directTextTurn || pendingContent) {
+            for (const [index, check] of checks.entries()) {
+              if (check.type !== 'file_output' || !results[index]) continue;
+              if ((pendingContent && !pendingContent.accepts(check.path)) ||
+                  (directTextTurn && !textDelivery.hasRequiredReceipt(check.path, outputActions))) results[index] = false;
+            }
+          }
           const registeredCheckResults = results.slice();
           const removals = await verifyRemovals(checkpoint.removedFiles);
           const changedProof = removals.includes(false) || checks.some((check, index) =>
@@ -2669,6 +2704,7 @@ ${session.rollingSummary}` });
             if (handoffOrigin && handoffVerifiedReceipt) evidence.push({ key: 'handed-off-tab', kind: 'submit', at: Date.now(),
               receipt: { confirmed: true, check: { type: 'page_text', url: handoffOrigin, expected: handoffVerifiedReceipt } } });
             assistantMsg.requirements = await assessTaskRequirements(requirements, checks, registeredCheckResults, evidence, session.workspaceDir, imDispatches);
+            pendingContent?.finish(assistantMsg.requirements);
             // attachRequiredOutputs already counted each named file once, including failed ones.
             results.push(...assistantMsg.requirements.slice(requirements.outputs.length).map(({ passed }) => passed));
           }
@@ -2677,13 +2713,13 @@ ${session.rollingSummary}` });
             discardObsoleteDraft();
             continue;
           }
-          if (rejectedContent.size && !pendingContent && assistantMsg.requirements && !resume && !projectRetryBlocked &&
-              !restricted && !planModeActive && !handoffOrigin && !unresolvedExternalAction &&
-              !changedProof && !projectChecks.length && workflowVerification === undefined &&
-              !requirements.effects.length && !requirements.deliveries?.length && !checkpoint.workflow &&
-              allowedTools.has('write_file') && mutations.every((call) => call.name === 'write_file') &&
-              round + 1 < MAX_AGENT_ROUNDS) {
-            pendingContent = contentRepair(requirements, assistantMsg.requirements, session.workspaceDir, rejectedContent);
+          if (directTextTurn && !pendingContent && assistantMsg.requirements && !projectRetryBlocked &&
+              !planModeActive && !unresolvedExternalAction && !removals.includes(false) && !incompletePatch && !projectChecks.length &&
+              !checkpoint.fileOutputs?.some((output) => !passedChecks.some((check) => check.type === 'file_output' && check.path === output.path)) &&
+              !requirements.effects.length && !requirements.deliveries?.length &&
+              allowedTools.has('write_file') && round + 1 < MAX_AGENT_ROUNDS) {
+            pendingContent = textDelivery.plan(currentPrompt, session.currentCwd || session.workspaceDir,
+              requirements, assistantMsg.requirements, rejectedContent, outputActions);
             if (pendingContent) {
               if (streamRes.content) apiMessages.push({ role: 'assistant', content: streamRes.content });
               assistantMsg.content = assistantMsg.content.slice(0, draftStart);
@@ -2697,6 +2733,10 @@ ${session.rollingSummary}` });
           const status = !verify ? 'answered' : !passed ? 'needs_verification' :
             passed === results.length ? 'completed' : 'partially_completed';
           assistantMsg.runStatus = status;
+          if (verifyBeforeReply && status === 'completed' && !streamRes.toolCalls.length && streamRes.content) {
+            assistantMsg.content += streamRes.content;
+            assistantMsg.firstTokenMs ??= Date.now() - assistantMsg.createdAt;
+          }
           if (assistantMsg.harnessBrowserProfile && this.browserEngine.isUsingExternalCdp()) {
             delete assistantMsg.harnessBrowserProfile;
           }
@@ -2735,7 +2775,9 @@ ${session.rollingSummary}` });
               assistantMsg.content = '没有核实到本次操作的成功回执。请先查看原页面或历史记录，避免重复提交。';
             }
             const outstanding = assistantMsg.requirements?.filter((item) => !item.passed).map((item) => item.label);
-            assistantMsg.content += `\n\n${statusText}。` + (outstanding?.length ? '\n待核验：' + outstanding.join('、') + '。' : '');
+            if (reviewNotice) assistantMsg.content += reviewNotice;
+            assistantMsg.content += (assistantMsg.content ? '\n\n' : '') + statusText + '。' +
+              (outstanding?.length ? '\n待核验：' + outstanding.join('、') + '。' : '');
           }
           this.store.upsertSession(session);
           this.onSessionUpdate(session);
@@ -3641,6 +3683,7 @@ ${session.rollingSummary}` });
                 },
                 onFileDiff: (diff) => {
                   if (tc.name === 'write_file' && outputFile === diff.filePath) {
+                    textDelivery.record(outputFile);
                     const written = checkpoint.fileOutputs?.find((output) => output.path === outputFile);
                     if (written) recordExactWrite(session!.workspaceDir, requirements, written);
                   }

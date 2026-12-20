@@ -18,6 +18,7 @@ import { useVisibleResults } from './useVisibleResults';
 import { WindowedMessage } from './WindowedMessage';
 import { useChatFind, type TranscriptJump } from './ChatFind';
 import { HunkApprovalModal } from './HunkApprovalModal';
+import { DeliveryChecks } from './DeliveryChecks';
 import { ProjectChecks } from './ProjectChecks';
 import { extractPatchBlockFromMessage } from '../../../shared/patchProposal';
 import { PatchProgress, TurnChanges } from './TurnChanges';
@@ -860,18 +861,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   </div>
                 )}
                 <ProjectChecks checks={msg.projectChecks} />
-                {Boolean(msg.requirements?.length) && <details className="turn-activity" open={msg.requirements?.some((item) => !item.passed)}>
-                  <summary>
-                    <WorkbenchIcon name={msg.requirements?.every((item) => item.passed) ? 'check' : 'alert'} />
-                    <span>交付核验 {msg.requirements?.filter((item) => item.passed).length}/{msg.requirements?.length}</span>
-                    <WorkbenchIcon name="down" />
-                  </summary>
-                  <ul className="activity-workers" aria-label="用户原始要求">
-                    {msg.requirements?.map((item, index) => <li key={index}>
-                      {item.label} <span>{item.passed ? '已核验' : item.detail || '待核验'}</span>
-                    </li>)}
-                  </ul>
-                </details>}
+                <DeliveryChecks
+                  checks={msg.requirements}
+                  running={msg.runStatus === 'running' && msg.id === latestTurn?.id && !msg.inherited && !stopping}
+                  awaitingApproval={Boolean(approval)}
+                />
                 {desktopAvailable && !msg.inherited && <TurnChanges session={currentSession} message={msg} />}
                 {msg.content && <ReplyActions message={msg} session={currentSession} model={model} />}
                 <BranchLinks model={model} messageId={msg.id} />

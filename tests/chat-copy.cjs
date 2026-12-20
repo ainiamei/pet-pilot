@@ -42,9 +42,9 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
           return <ConversationTab model={useWorkbenchState()}/>;
         }
         window.showLiveConversation = () => root.render(<LiveConversation/>);
-        window.showChecks = (message, checkpoint) => {
+        window.showChecks = (message, checkpoint, presence = model.presence) => {
           const currentSession = { ...model.currentSession, messages:[model.currentSession.messages[0], message], checkpoint };
-          root.render(<ConversationTab model={{ ...model, currentSession, latestTurn:message,
+          root.render(<ConversationTab model={{ ...model, currentSession, presence, latestTurn:message,
             settings:{ai:{modelMode:'configured'},pet:{}},
             restorePrompt(original,mode){document.body.dataset.restored=JSON.stringify([original.id,mode]);},
             handleSend(){document.body.dataset.resent='true';}
@@ -156,6 +156,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
     'PASS 7. Native selection survives streaming prose and code. Copy works for partial and final replies, tools, prompts, supplements and Spotlight'
   );
   await checkProjectResults(wc, js);
+  await checkDeliveryResults(wc, js);
   await require('./chat-steering.cjs')(wc);
   await require('./chat-queue.cjs')(win, root, scratch, copied);
   await require('./chat-progress.cjs')(win, root, scratch, copied);
@@ -405,4 +406,122 @@ async function checkProjectResults(wc, js) {
   } finally {
     ipcMain.removeHandler('pilot:resume-task');
   }
+}
+
+async function checkDeliveryResults(wc, js) {
+  const initial = [
+    { label: '交付 one.txt', passed: true },
+    {
+      label: '正文 two.txt · 须包含指定文字',
+      contentPath: '/private/deliveries/two.txt',
+      repair: 'pending',
+      passed: false,
+      detail: '尚未确认本轮交付的文件。'
+    },
+    {
+      label: '正文 two.txt · 不得出现草稿',
+      contentPath: '/private/deliveries/two.txt',
+      repair: 'pending',
+      passed: false
+    },
+    {
+      label: '正文 three.txt · ' + 'long'.repeat(60),
+      contentPath: 'C:\\private\\three.txt',
+      repair: 'pending',
+      passed: false,
+      detail: '<img src=x> 缺少指定文字。'
+    }
+  ];
+  let revision = 0;
+  async function show(runStatus, requirements, waiting = false) {
+    const routeBadge = 'delivery-' + ++revision;
+    const message = {
+      id: 'output',
+      role: 'assistant',
+      content: '核验文件',
+      runStatus,
+      requirements,
+      routeBadge,
+      createdAt: Date.now()
+    };
+    const presence = waiting
+      ? {
+          sessionId: 'chat',
+          phase: 'approval_needed',
+          pendingApproval: {
+            id: 'confirm',
+            sessionId: 'chat',
+            title: '审批文件写入',
+            detail: 'two.txt',
+            toolName: 'write_file',
+            createdAt: Date.now()
+          }
+        }
+      : {};
+    await js(`window.showChecks(${JSON.stringify(message)},undefined,${JSON.stringify(presence)})`);
+    for (let i = 0; i < 80; i++) {
+      if (await js("document.querySelector('.tier-tag')?.textContent===" + JSON.stringify(routeBadge))) break;
+      await delay(15);
+    }
+    assert.equal(await js("document.querySelector('.tier-tag')?.textContent"), routeBadge);
+    return js(`(() => {
+      const panel=document.querySelector('.delivery-checks');
+      const box=panel.getBoundingClientRect();
+      return {
+        summary: panel.querySelector('summary [role=status]').textContent,
+        list:[...panel.querySelectorAll('ul[aria-label="用户原始要求"] li')].map(li=>li.textContent),
+        open:panel.open,html:panel.outerHTML,
+        fits:box.left>=0 && box.right<=innerWidth && panel.scrollWidth<=panel.clientWidth
+      };
+    })()`);
+  }
+  for (const theme of ['dark', 'light']) {
+    await js(`document.documentElement.dataset.theme='${theme}'`);
+    const pending = await show('running', initial);
+    assert.match(pending.summary, /交付核验 1\/4/);
+    assert.match(pending.summary, /正在补齐 2 份文件/);
+    assert.equal(pending.list.length, 4);
+    assert.match(pending.list[1], /尚未确认本轮交付/);
+    assert.match(pending.list[3], /<img src=x> 缺少指定文字/);
+    assert.doesNotMatch(pending.html, /private|<img /);
+    assert.ok(pending.open && pending.fits, theme);
+  }
+  const awaiting = await show('running', initial, true);
+  assert.match(awaiting.summary, /需补齐 2 份文件，等待审批/);
+  assert.doesNotMatch(awaiting.summary, /正在补齐/);
+  for (const status of ['stopped', 'failed', 'partially_completed', 'needs_verification']) {
+    const ended = await show(status, initial);
+    assert.match(ended.summary, /2 份文件仍待处理/);
+    assert.doesNotMatch(ended.html, /正在补齐|补齐中|等待审批/);
+  }
+  const repaired = initial.map((row) =>
+    row.repair ? { ...row, repair: 'verified', passed: true, detail: undefined } : row
+  );
+  const mixed = await show('partially_completed', [
+    ...repaired.slice(0, 3),
+    { ...initial[3], repair: 'incomplete' }
+  ]);
+  assert.match(mixed.summary, /已补齐 1 份文件/);
+  assert.match(mixed.summary, /1 份文件仍待处理/);
+  assert.ok(mixed.open && mixed.fits);
+  const done = await show('completed', repaired);
+  assert.match(done.summary, /交付核验 4\/4/);
+  assert.match(done.summary, /已补齐 2 份文件/);
+  assert.equal(done.open, false);
+  wc.debugger.attach();
+  try {
+    const selector = '.delivery-checks > summary';
+    await activateWithEnter(wc, js, selector);
+    assert.equal(await js("document.querySelector('.delivery-checks').open"), true);
+    assert.notEqual(await js('getComputedStyle(document.activeElement).outlineStyle'), 'none');
+    await activateWithEnter(wc, js, selector);
+    assert.equal(await js("document.querySelector('.delivery-checks').open"), false);
+  } finally {
+    wc.debugger.detach();
+  }
+  const ordinary = await show('completed', [initial[0]]);
+  assert.equal(ordinary.summary, '交付核验 1/1');
+  console.log(
+    'PASS Delivery checks count files separately, retain reasons and stop reporting pending repairs after interruption'
+  );
 }
