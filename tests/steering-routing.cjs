@@ -1,20 +1,41 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
-const { after, test } = require('node:test');
+const { test } = require('node:test');
+const { compileFunction } = require('node:vm');
 const { buildSync } = require('esbuild');
 
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-steering-routing-'));
-after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
-const bundle = path.join(scratch, 'steering.cjs');
-buildSync({
-  entryPoints: [path.resolve(__dirname, '../src/main/agent/liveSteering.ts')],
+const bundle = buildSync({
+  stdin: {
+    contents: [
+      "export * from './src/main/agent/liveSteering';",
+      "export { isSteeringRequest } from './src/shared/steeringReceipt';",
+      "export { AgentOrchestrator } from './src/main/agent/orchestrator';"
+    ].join('\n'),
+    resolveDir: path.resolve(__dirname, '..'),
+    loader: 'ts'
+  },
   bundle: true,
   platform: 'node',
-  outfile: bundle
+  packages: 'external',
+  write: false
 });
-const { LiveSteering, priorInstructions, routeSteering } = require(bundle);
+const core = {};
+compileFunction(bundle.outputFiles[0].text, ['module', 'require', '__dirname', '__filename'])(
+  core,
+  (id) => (id === 'electron' ? {} : require(id)),
+  __dirname,
+  __filename
+);
+const {
+  LiveSteering,
+  priorInstructions,
+  routeSteering,
+  readSteeringReceipt,
+  requestSteering,
+  isSteeringRequest,
+  AgentOrchestrator
+} = core.exports;
 
 function worker(sessionId = 'work', assistantMessageId = 'turn', prior = []) {
   const message = { id: assistantMessageId, role: 'assistant', runStatus: 'running', content: '' };
@@ -253,4 +274,196 @@ test('a correction interrupts only its own inference after saving, not the task 
     run.live.infer(() => assert.fail('stopped task ran inference')),
     { name: 'AbortError' }
   );
+});
+
+function withReceipts(run = worker()) {
+  const store = { getSessions: () => [run.session] };
+  const input = { ...run.payload('只保留第一个结果'), requestId: randomUUID() };
+  const approvals = new Map();
+  const decisions = [];
+  const orchestrator = {
+    activeSteering: run.live,
+    pendingApprovals: approvals,
+    resolveApproval(id, allowed) {
+      decisions.push([id, allowed]);
+      approvals.delete(id);
+    },
+    onPresenceChange() {},
+    steerActiveRun: AgentOrchestrator.prototype.steerActiveRun
+  };
+  const lookup = (data = input) => readSteeringReceipt(store, data);
+  const submit = (data = input) => requestSteering(store, [orchestrator], data);
+  return { ...run, store, input, approvals, decisions, orchestrator, lookup, submit };
+}
+
+test('the IPC contract requires a canonical v4 request ID and exact unmodified turn and instruction text', () => {
+  const { input, storage } = withReceipts();
+  const valid = { ...input, requestId: '45ef23ab-43fc-44f4-8cfa-cfbaa97563df' };
+  assert.equal(isSteeringRequest(valid), true);
+  assert.equal(isSteeringRequest({ ...valid, instruction: '字'.repeat(4000) }), true);
+  const store = { getSessions: () => assert.fail('invalid input reached session storage') };
+  for (const data of [
+    null,
+    false,
+    [],
+    {},
+    { ...valid, requestId: undefined },
+    { ...valid, requestId: valid.requestId.toUpperCase() },
+    { ...valid, requestId: valid.requestId.replace('-44f4-', '-54f4-') },
+    { ...valid, requestId: valid.requestId.replace('-8cfa-', '-1cfa-') },
+    { ...valid, sessionId: 'draft-foo' },
+    { ...valid, assistantMessageId: 'constructor' },
+    { ...valid, sessionId: 'x/y' },
+    { ...valid, assistantMessageId: '' },
+    { ...valid, active: true },
+    ...['', ' ', ' 前导空格', '结尾空格 ', '有\0空字符', 'x'.repeat(4001), 2].map((instruction) => ({
+      ...valid,
+      instruction
+    }))
+  ]) {
+    assert.equal(isSteeringRequest(data), false);
+    assert.equal(requestSteering(store, [], data).ok, false);
+    assert.equal(readSteeringReceipt(store, data).ok, false);
+  }
+  assert.equal(storage.writes.length, 0);
+});
+
+test('one durable write and one cancelled approval survive replay before and after delivery and after restart', async () => {
+  const run = withReceipts();
+  const { instruction, ...ids } = run.input;
+  run.approvals.set('before', true);
+  assert.equal(run.lookup().notFound, true);
+  assert.deepEqual(run.decisions, []);
+  const accepted = { ok: true, ...ids, active: true, queued: 1 };
+  assert.deepEqual(run.submit(), accepted);
+  assert.deepEqual(run.decisions, [['before', false]]);
+  assert.equal(run.storage.writes[0][0].id, 'steer_' + ids.requestId);
+  const pending = { ...accepted, recovered: true, applied: false };
+  assert.deepEqual(run.lookup(), pending);
+  assert.deepEqual(run.submit(), pending);
+  assert.equal(run.storage.writes.length, 1);
+  run.live.deliver(run.live.pending());
+  const writes = run.storage.writes.length;
+  const updates = run.storage.updates.length;
+  run.approvals.set('after', true);
+  const applied = { ...pending, applied: true, queued: 0 };
+  await run.live.infer(async (signal) => {
+    assert.deepEqual(run.submit(), applied);
+    assert.deepEqual(run.lookup(), applied);
+    assert.equal(routeSteering([run.orchestrator], run.input).recovered, true);
+    assert.equal(signal.aborted, false);
+  });
+  assert.ok(run.approvals.has('after'));
+  assert.deepEqual(run.decisions, [['before', false]]);
+  assert.equal(run.storage.writes.length, writes);
+  assert.equal(run.storage.updates.length, updates);
+  run.live.close();
+  run.message.runStatus = 'completed';
+  const disk = JSON.parse(JSON.stringify(run.session));
+  const restarted = { getSessions: () => [disk] };
+  const terminal = { ...applied, active: false };
+  assert.deepEqual(readSteeringReceipt(restarted, run.input), terminal);
+  assert.deepEqual(requestSteering(restarted, [], run.input), terminal);
+  assert.ok(!JSON.stringify(terminal).includes(instruction));
+});
+
+test('the same ID cannot migrate to another session, turn, resumed checkpoint or different text', () => {
+  const run = withReceipts();
+  run.submit();
+  const other = worker('other', 'turn');
+  const sessions = [run.session, other.session];
+  const store = { getSessions: () => sessions };
+  const resumed = worker('work', 'next', run.message.steeringNotes);
+  run.session.messages.push(resumed.message);
+  for (const change of [
+    { sessionId: 'other' },
+    { assistantMessageId: 'next' },
+    { instruction: '更改文本' }
+  ]) {
+    const data = { ...run.input, ...change };
+    const lookup = readSteeringReceipt(store, data);
+    assert.equal(lookup.ok, false);
+    assert.ok(!lookup.notFound);
+    const result = requestSteering(store, [run.target, resumed.target, other.target], data);
+    assert.deepEqual(result, lookup);
+    assert.ok(!JSON.stringify(lookup).includes(run.input.instruction));
+  }
+  assert.deepEqual(resumed.storage.writes, []);
+  assert.deepEqual(other.storage.writes, []);
+  assert.equal(run.storage.writes.length, 1);
+  const prior = resumed.session.messages[0];
+  prior.id = run.input.assistantMessageId;
+  resumed.live.deliver(resumed.live.pending());
+  const receipt = readSteeringReceipt({ getSessions: () => [resumed.session] }, run.input);
+  assert.equal(receipt.ok, true);
+  assert.equal(receipt.applied, true);
+  assert.equal(receipt.active, false);
+});
+
+test('same text under another ID is never acknowledged by legacy adjacent deduplication', () => {
+  const run = withReceipts();
+  assert.equal(run.submit().ok, true);
+  const other = { ...run.input, requestId: randomUUID() };
+  run.approvals.set('new', true);
+  assert.equal(run.submit(other).ok, false);
+  assert.equal(run.lookup(other).notFound, true);
+  assert.deepEqual(run.decisions, []);
+  assert.equal(run.storage.writes.length, 1);
+  assert.equal(run.lookup().ok, true);
+  const legacy = withReceipts();
+  legacy.send(legacy.input.instruction);
+  assert.equal(legacy.submit().ok, false);
+  assert.equal(legacy.lookup().notFound, true);
+  assert.equal(legacy.storage.writes.length, 1);
+});
+
+test('a missing or ambiguous owner is not proof of non-delivery and must not dispatch another action', () => {
+  const run = withReceipts();
+  const orphan = { id: 'steer_' + run.input.requestId, text: run.input.instruction, createdAt: 1 };
+  for (const sessions of [
+    [],
+    [{ ...run.session, messages: [] }],
+    [{ ...run.session, messages: [run.message, run.message] }],
+    [{ ...run.session, messages: [{ ...run.message, inherited: true }] }],
+    [{ ...run.session, checkpoint: { steeringNotes: [orphan] } }]
+  ]) {
+    const store = { getSessions: () => sessions };
+    for (const result of [
+      readSteeringReceipt(store, run.input),
+      requestSteering(store, [run.target], run.input)
+    ]) {
+      assert.equal(result.ok, false);
+      assert.equal(result.uncertain, true);
+      assert.ok(!result.notFound);
+    }
+  }
+  assert.equal(run.storage.writes.length, 0);
+  const falsePositive = { steerActiveRun: () => ({ ok: true, active: true, queued: 1 }) };
+  assert.equal(requestSteering(run.store, [falsePositive], run.input).uncertain, true);
+  assert.equal(run.lookup().notFound, true);
+});
+
+test('failed persistence can retry the same ID, whereas a lost acknowledgement only reads the saved note', () => {
+  const run = withReceipts();
+  run.storage.fail = true;
+  assert.equal(run.submit().ok, false);
+  assert.equal(run.lookup().notFound, true);
+  assert.deepEqual(run.storage.writes, []);
+  run.storage.fail = false;
+  let attempts = 0;
+  const lost = {
+    steerActiveRun(...args) {
+      attempts++;
+      run.target.steerActiveRun(...args);
+      throw new Error('transport failed ' + run.input.instruction);
+    }
+  };
+  const receipt = requestSteering(run.store, [lost], run.input);
+  assert.equal(receipt.ok, true);
+  assert.equal(receipt.recovered, true);
+  assert.deepEqual(receipt, run.lookup());
+  assert.deepEqual(requestSteering(run.store, [lost], run.input), receipt);
+  assert.ok(!JSON.stringify(receipt).includes(run.input.instruction));
+  assert.equal(attempts, 1);
+  assert.equal(run.storage.writes.length, 1);
 });

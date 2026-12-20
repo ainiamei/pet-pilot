@@ -1,0 +1,41 @@
+.steering-receipts {
+  margin: 6px 0 0;
+  padding: 0;
+  max-height: min(26vh, 180px);
+  overflow: auto;
+  list-style: none;
+  font-size: 13px;
+  user-select: text;
+}
+
+.steering-receipts li {
+  display: flex;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.steering-receipts li > div:first-child {
+  flex: 1 1 180px;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.steering-receipts strong {
+  margin-inline-end: 8px;
+}
+
+.steering-receipt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.steering-receipt-actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

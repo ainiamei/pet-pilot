@@ -29,12 +29,13 @@ import { commandChoices, type ComposerChoice } from './components/ComposerComman
 import { type ResearchSelection } from './components/ResearchOptionsPanel';
 
 import { type PreviewArtifact } from './components/RichMarkdownView';
-import { hasDraft, isBlankDraftId, type PendingSubmission } from '../../shared/workbenchDrafts';
+import { hasDraft, isBlankDraftId, type PendingSteering, type PendingSubmission } from '../../shared/workbenchDrafts';
 import { assertQuoteMode, parseSourceQuotes } from '../../shared/sourceQuote';
 import type { TaskStopTarget } from '../../shared/turnQueue';
 import { isSessionChangeResult, type SessionChange } from '../../shared/sessionHistory';
 import { branchDraft, editableMessage, isBranchOf, visiblePrompt, type BranchKind } from '../../shared/conversationBranch';
-import { consumeSubmission, emptyDraft, matchesSubmission, useDraftArchive, type ComposerDraft } from './useDraftArchive';
+import { isSteeringRequest } from '../../shared/steeringReceipt';
+import { consumeSubmission, emptyDraft, matchesSubmission, settleSteering, steeringReceipt, useDraftArchive, type ComposerDraft } from './useDraftArchive';
 
 
 
@@ -322,7 +323,7 @@ export function useWorkbenchState() {
     const revision = selectionRevision.current;
     if ((action === 'delete' || action === 'archive') &&
         (submitting.current.has(id) || steeringRequests.current.has(id) || drafts[id]?.pastingImages ||
-          drafts[id]?.unconfirmed || checkingDraft || (isRecordingVoice && voiceSession.current === id))) {
+          drafts[id]?.unconfirmed || drafts[id]?.pendingSteering?.length || checkingDraft || (isRecordingVoice && voiceSession.current === id))) {
       throw new Error('正在处理输入或核对提交，请稍后重试。');
     }
     const result: unknown = await window.pilotAPI.manageSession(change);
@@ -829,6 +830,7 @@ export function useWorkbenchState() {
     flashBanner(`📄 已导出交互式 HTML 回放：${res.filePath}`);
   };
 
+  const matchingSteering = draft.pendingSteering?.find(({ request }) => request.instruction === promptInput.trim());
   const retryingPrompt = matchesSubmission(draft, draft.unconfirmed);
   const workspacePath = currentSession?.currentCwd || currentSession?.workspaceDir || settings?.workspaceDir || '~';
   const needsWorkspace = Boolean((!currentSessionId || mentionsIn(promptInput)) && draft.workspaceDir &&
@@ -915,6 +917,7 @@ export function useWorkbenchState() {
   const handleSend = async (overridePrompt?: string, approvedQueries?: string[], overrideMode?: ExecutionMode, checkOnly = false, sourcePlanId?: string) => {
     if (checkingDraft || draftStorage === 'loading' || !desktopAvailable || compacting || pastingImages || replayingSkill || submitting.current.has(draftId) ||
         steeringRequests.current.has(draftId)) return;
+    if (!overridePrompt && !checkOnly && matchingSteering) return reviewSteering(matchingSteering);
     const action = Boolean(overridePrompt && !approvedQueries);
     const files = overridePrompt ? [] : [...attachments, ...pastedImages.map((image) => image.path)];
     let text = (overridePrompt ?? promptInput).trim() || (files.length ? '请分析这些附件。' : '');
@@ -1059,7 +1062,7 @@ export function useWorkbenchState() {
     requestAnimationFrame(() => composerInput.current?.setSelectionRange(composerInput.current.value.length, composerInput.current.value.length));
   };
 
-  const restorePrompt = (message: ChatMessage) => {
+  const restorePrompt = (message: ChatMessage, mode?: ExecutionMode) => {
     if (hasDraft(draft)) {
       updateDraft({ error: '当前输入框已有草稿，请先处理草稿，再恢复这条指令。' });
       return;
@@ -1070,7 +1073,7 @@ export function useWorkbenchState() {
         prompt: visiblePrompt(message),
         attachments: message.attachments ?? [],
         sourceQuotes: quotes?.map((quote) => ({ ...quote, id: crypto.randomUUID() })),
-        mode: message.inputContext?.mode ?? message.executionMode ?? execMode,
+        mode: mode ?? message.inputContext?.mode ?? message.executionMode ?? execMode,
         error: ''
       });
     } catch (error) {
@@ -1153,26 +1156,59 @@ export function useWorkbenchState() {
   const steeringTarget = desktopAvailable && currentSessionId && latestRunning && !retryingPrompt &&
     latestTurn.acceptsSteering === true && !attachments.length && !pastedImages.length && !sourceQuotes.length && !selectedSkill &&
     !researchPlan && !mentionsIn(promptInput) && !promptInput.trimStart().startsWith('/') ? latestTurn.id : undefined;
-  const steerCurrentTurn = async () => {
-    const instruction = promptInput.trim();
-    if (!steeringTarget || !instruction || compacting || pastingImages || replayingSkill ||
+  const deliverSteering = async (note: PendingSteering, action: 'send' | 'check' | 'retry') => {
+    const { request } = note;
+    const initial = action === 'send';
+    if (request.sessionId !== draftId || checkingDraft || draftStorage === 'loading' ||
         submitting.current.has(draftId) || steeringRequests.current.has(draftId)) return;
-    // Guard before awaiting IPC, even when two events arrive in the same render.
+    if (!initial && !draft.pendingSteering?.some((item) => item.request.requestId === request.requestId)) return;
+    if (action === 'retry' && (!draft.missingReceipts?.includes(request.requestId) ||
+        !latestRunning || latestTurn?.id !== request.assistantMessageId || !latestTurn.acceptsSteering)) return;
     steeringRequests.current.add(draftId);
-    updateDraft({ steeringPending: true, error: '' });
+    const revision = selectionRevision.current;
     try {
-      const result = await window.pilotAPI.steerAgentRun(currentSessionId, instruction, steeringTarget);
-      if (result?.ok !== true || result.active !== true) {
-        updateDraft({ error: result?.error || '当前任务没有接收补充，请确认任务状态后再发送。' });
-        return;
-      }
-      updateDraft((current) => current.promptRevision === draft.promptRevision ? { prompt: '' } : {});
-    } catch {
-      updateDraft({ error: '无法确认补充是否送达，请先查看任务里的补充记录。' });
+      await setDrafts((all) => {
+        const current = all[draftId] ?? emptyDraft;
+        return { ...all, [draftId]: {
+          ...current, error: '', steeringPending: true,
+          pendingSteering: initial ? [...(current.pendingSteering ?? []), note] : current.pendingSteering
+        } };
+      }, initial);
+      const result = await steeringReceipt(note, action === 'check');
+      updateDraft((current) => {
+        const { prompt, ...rest } = settleSteering(current, note, result, initial);
+        return current.prompt === prompt ? rest : { ...rest, prompt };
+      });
+      if (result.ok && result.recovered && revision === selectionRevision.current && (result.applied || result.active))
+        flashBanner(result.applied ? '原任务已收到并开始处理这条补充。' : '原任务已收到这条补充，正在等待处理。');
+    } catch (error) {
+      // A failed draft flush must not dispatch anything.
+      updateDraft((current) => ({
+        error: error instanceof Error ? error.message : '补充保存失败，请重试。',
+        ...(initial && { pendingSteering: current.pendingSteering?.filter((entry) => entry.request.requestId !== request.requestId) })
+      }));
     } finally {
       steeringRequests.current.delete(draftId);
       updateDraft({ steeringPending: false });
     }
+  };
+  const reviewSteering = (note: PendingSteering) => deliverSteering(note, 'check');
+  const steerCurrentTurn = async () => {
+    if (matchingSteering) return reviewSteering(matchingSteering);
+    if (!steeringTarget || compacting || pastingImages || replayingSkill) return;
+    const request = { sessionId: currentSessionId, instruction: promptInput.trim(),
+      assistantMessageId: steeringTarget, requestId: crypto.randomUUID() };
+    if (!isSteeringRequest(request)) return updateDraft({ error: '补充内容需为 1 至 4000 个字符。' });
+    if ((draft.pendingSteering?.length ?? 0) >= 24) return updateDraft({ error: '请先核对之前的补充。' });
+    await deliverSteering({ request, promptRevision: draft.promptRevision ?? 0 }, 'send');
+  };
+  const dismissSteering = (requestId: string) => {
+    if (steeringRequests.current.has(draftId) || checkingDraft) return;
+    updateDraft((current) => ({
+      pendingSteering: current.pendingSteering?.filter((item) => item.request.requestId !== requestId),
+      missingReceipts: current.missingReceipts?.filter((id) => id !== requestId),
+      error: ''
+    }));
   };
   const pendingEntry = submittedTurns[draftId];
   const pendingTurn = pendingEntry && (!pendingEntry.executionId || (
@@ -1260,6 +1296,8 @@ export function useWorkbenchState() {
     setResearchSelection, setSessions, setSettings, setShowInspector, setShowJsonImport,
     setSpriteDraft, setUpdateFeedInput, setUpdaterState, settings, showInspector, showJsonImport,
     sidebarOpen, sourceQuotes, spriteDraft, steerCurrentTurn: steeringTarget ? steerCurrentTurn : undefined,
+    matchingSteering, pendingSteering: draft.pendingSteering, missingReceipts: draft.missingReceipts,
+    reviewSteering, dismissSteering, retrySteering: (note: PendingSteering) => deliverSteering(note, 'retry'),
     steeringPending: draft.steeringPending, stopTurn, stopTurnId, tierLabelMap, toggleRealtimeCompanion, toggleVoiceInput,
     toolbarNavigation, totalPluginTools, turnRunning, updateDraft, updateFeedInput,
     updaterState, useSession, vadCallbacksRef, workspaceName, workspacePath,

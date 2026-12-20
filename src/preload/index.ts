@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { createPromptSender } from './promptSubmission';
+import { createSteeringSender } from './steeringSubmission';
 import { parseRevealSource, parseSourcePreview, type SourceRequest } from '../shared/sourceReference';
 import { isBranchOf, type ForkRequest } from '../shared/conversationBranch';
 import { isArchivePage, isSessionId, isSessionChangeResult, type SessionChange } from '../shared/sessionHistory';
@@ -334,8 +335,7 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:flag-wrong-action', { sessionId, messageId, wrong, toolCallId }),
   stopAgentRun: (sessionId?: string, assistantMessageId?: string): Promise<boolean> =>
     ipcRenderer.invoke('pilot:stop-run', sessionId, assistantMessageId),
-  steerAgentRun: (sessionId: string, instruction: string, assistantMessageId: string): Promise<{ ok: boolean; queued: number; active: boolean; error?: string }> =>
-    ipcRenderer.invoke('pilot:steer-run', { sessionId, instruction, assistantMessageId }),
+  steerAgentRun: createSteeringSender((channel, input) => ipcRenderer.invoke(channel, input)),
   resolveApproval: (id: string, approved: boolean, opts?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }) =>
     ipcRenderer.invoke('pilot:resolve-approval', { id, approved, rememberPrefix: opts?.rememberPrefix, hunkDecisions: opts?.hunkDecisions }),
   listExecPolicyRules: () => ipcRenderer.invoke('pilot:execpolicy-list'),

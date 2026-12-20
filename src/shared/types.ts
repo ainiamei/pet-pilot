@@ -16,6 +16,9 @@ export type AgentPhase =
 export const EXECUTION_MODES = ['auto', 'chat', 'safe_code', 'plan', 'computer_use', 'deep_research', 'background'] as const;
 export type ExecutionMode = (typeof EXECUTION_MODES)[number];
 
+export const FOREGROUND_APPROVAL_MESSAGE =
+  '这一步需要前台审批，后台任务已停止。请在输入框下方选择「代码与受控浏览器」，发送尚未完成的要求并核对审批内容。';
+
 export interface PlanStep {
   title: string;
   status: 'pending' | 'in_progress' | 'done' | 'failed';
@@ -293,6 +296,8 @@ export interface ChatMessage {
   };
   failed?: boolean;
   retryable?: boolean;
+  /** The isolated worker cannot resume this action. Keep any prior checkpoint for review. */
+  requiresForegroundApproval?: boolean;
   interruptedOnShutdown?: boolean;
   runStatus?: 'running' | 'answered' | 'awaiting_user' | 'completed' | 'needs_verification' | 'partially_completed' | 'failed' | 'stopped';
   taskOriginId?: string;

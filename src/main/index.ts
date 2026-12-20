@@ -46,7 +46,7 @@ import { checkOfflineModelFile, getBundledTextRuntimeState, managedOfflineModels
 import { installQwen35VisionProjector, offlineVisionModelName, offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
-import { routeSteering } from './agent/liveSteering';
+import { readSteeringReceipt, requestSteering } from './agent/liveSteering';
 import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type StoredTask, type TaskInput } from './agent/durableTasks';
 import { dispatchPrompt } from './agent/promptReceipt';
 import { mentionsIn } from '../shared/contextMention';
@@ -1979,7 +1979,10 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     return true;
   });
 
-  ipcMain.handle('pilot:steer-run', (_e, data: unknown) => routeSteering(workers, data));
+  ipcMain.handle('pilot:steer-run', (event, data: unknown) =>
+    canAccessDrafts(event) ? requestSteering(store, workers, data) : { ok: false, error: '请在工作台补充要求。' });
+  ipcMain.handle('pilot:steer-receipt', (event, data: unknown) =>
+    canAccessDrafts(event) ? readSteeringReceipt(store, data) : { ok: false, error: '请在工作台核对补充记录。' });
 
   registerCodexIpc({
     store, broadcastToAll, canManageSessions: canAccessDrafts,

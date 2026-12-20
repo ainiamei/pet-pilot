@@ -1,4 +1,5 @@
 import { browserDraftOnly } from './browserEffects';
+import { isSteeringRequest, type SteeringRequest, type SteeringResult } from '../../shared/steeringReceipt';
 import type { AgentSession, ChatMessage } from '../../shared/types';
 import { createSteeringNote, formatSteeringInjection, type SteeringNote } from './planAndSteering';
 
@@ -7,10 +8,16 @@ interface SteerResult {
   queued: number;
   active: boolean;
   error?: string;
+  recovered?: boolean;
 }
 
 interface SteeringWorker {
-  steerActiveRun(sessionId: string, instruction: string, assistantMessageId: string): SteerResult;
+  steerActiveRun(
+    sessionId: string,
+    instruction: string,
+    assistantMessageId: string,
+    requestId?: string
+  ): SteerResult;
 }
 
 export const retiredTurn = (): SteerResult => ({
@@ -34,11 +41,103 @@ export function routeSteering(workers: readonly SteeringWorker[], data: unknown)
     typeof data.instruction !== 'string'
   )
     return retiredTurn();
+  const requestId = isSteeringRequest(data) ? data.requestId : undefined;
+  if ('requestId' in data && !requestId) return retiredTurn();
   for (const worker of workers) {
-    const result = worker.steerActiveRun(data.sessionId, data.instruction, data.assistantMessageId);
-    if (result.active) return result;
+    const result = worker.steerActiveRun(
+      data.sessionId,
+      data.instruction,
+      data.assistantMessageId,
+      requestId
+    );
+    if (result.active || result.recovered) return result;
   }
   return retiredTurn();
+}
+
+interface SteeringStore {
+  getSessions(): readonly AgentSession[];
+}
+
+const invalidRequest = (): SteeringResult => ({ ok: false, error: '补充请求无效，请核对轮次和输入内容。' });
+const uncertain = (): SteeringResult => ({
+  ok: false,
+  error: '无法核对原会话的补充记录，请先核实送达情况。',
+  uncertain: true
+});
+const noteId = (requestId: string) => 'steer_' + requestId;
+
+// The original reply owns the receipt, even if a later turn applied a resumed note.
+// A checkpoint alone cannot prove ownership because it can contain earlier turns' notes.
+function lookupReceipt(sessions: readonly AgentSession[], request: SteeringRequest): SteeringResult {
+  const { sessionId, assistantMessageId, requestId, instruction } = request;
+  const id = noteId(requestId);
+  let owner: ChatMessage | undefined;
+  let saved: SteeringNote | undefined;
+  let checkpointOnly = false;
+  for (const session of sessions) {
+    if (session.checkpoint?.steeringNotes?.some((item) => item.id === id)) checkpointOnly = true;
+    for (const message of session.messages) {
+      if (session.id === sessionId && message.id === assistantMessageId) {
+        if (owner || message.role !== 'assistant' || message.inherited) return uncertain();
+        owner = message;
+      }
+      for (const note of message.steeringNotes ?? []) {
+        if (note.id !== id) continue;
+        if (owner !== message || saved || note.text !== instruction) {
+          return { ok: false, error: '该补充编号与原记录不匹配，未重复发送。' };
+        }
+        saved = note;
+      }
+    }
+  }
+  if (!owner || (!saved && checkpointOnly)) return uncertain();
+  if (!saved) return { ok: false, error: '在本轮中未找到这条补充。', notFound: true };
+  return {
+    ok: true,
+    sessionId,
+    assistantMessageId,
+    requestId,
+    recovered: true,
+    active: owner.runStatus === 'running' && owner.acceptsSteering === true,
+    queued: owner.steeringNotes?.filter((note) => !note.appliedAt).length ?? 0,
+    applied: Boolean(saved.appliedAt)
+  };
+}
+
+/** Read-only even when no receipt can be found. */
+export function readSteeringReceipt(store: SteeringStore, data: unknown): SteeringResult {
+  if (!isSteeringRequest(data)) return invalidRequest();
+  try {
+    return lookupReceipt(store.getSessions(), data);
+  } catch {
+    return uncertain();
+  }
+}
+
+export function requestSteering(
+  store: SteeringStore,
+  workers: readonly SteeringWorker[],
+  data: unknown
+): SteeringResult {
+  if (!isSteeringRequest(data)) return invalidRequest();
+  const existing = readSteeringReceipt(store, data);
+  if (existing.ok || !existing.notFound) return existing;
+
+  let result: SteerResult;
+  try {
+    result = routeSteering(workers, data);
+  } catch {
+    // A notification may have failed after the synchronous durable write.
+    const saved = readSteeringReceipt(store, data);
+    return saved.ok ? saved : uncertain();
+  }
+  if (!result.ok) return { ok: false, error: result.error ?? '无法提交补充要求。' };
+  const saved = readSteeringReceipt(store, data);
+  if (!saved.ok) return uncertain();
+  if (result.recovered || !saved.active || saved.applied) return saved;
+  const { sessionId, assistantMessageId, requestId } = data;
+  return { ok: true, sessionId, assistantMessageId, requestId, active: true, queued: result.queued };
 }
 
 export function priorInstructions(message: ChatMessage, exclude: ReadonlySet<string> = new Set()): string {
@@ -72,7 +171,12 @@ export class LiveSteering {
     this.controller?.abort();
   }
 
-  submit(sessionId: string, instruction: string, assistantMessageId: string): SteerResult {
+  submit(
+    sessionId: string,
+    instruction: string,
+    assistantMessageId: string,
+    requestId?: string
+  ): SteerResult {
     if (
       !this.message.acceptsSteering ||
       this.message.id !== assistantMessageId ||
@@ -92,7 +196,17 @@ export class LiveSteering {
     if (typeof instruction !== 'string' || !instruction.trim() || instruction.length > 4000) {
       return reject('补充内容需为 1 至 4000 个字符。');
     }
+    if (requestId !== undefined) {
+      const request = { requestId, sessionId, assistantMessageId, instruction };
+      if (!isSteeringRequest(request)) return reject('补充请求无效。');
+      const existing = lookupReceipt([this.session], request);
+      if (existing.ok) return { ok: true, active: true, queued: pending.length, recovered: true };
+      if (!existing.notFound) return reject(existing.error);
+      if (this.notes.some((note) => note.id === noteId(requestId)))
+        return reject('该补充编号已用于其他轮次。');
+    }
     if (pending.at(-1)?.text === instruction.trim()) {
+      if (requestId !== undefined) return reject('相同的补充正在等待处理，未重复发送。');
       return { ok: true, queued: pending.length, active: true };
     }
     if (
@@ -102,7 +216,10 @@ export class LiveSteering {
     ) {
       return reject('这轮补充内容已达上限，可将新要求作为下一条消息排队。');
     }
-    const note = createSteeringNote(instruction.trim());
+    const note: SteeringNote =
+      requestId === undefined
+        ? createSteeringNote(instruction.trim())
+        : { id: noteId(requestId), text: instruction, createdAt: Date.now() };
     const previous = this.message.steeringNotes;
     this.notes.push(note);
     this.message.steeringNotes = [...(previous ?? []), note];

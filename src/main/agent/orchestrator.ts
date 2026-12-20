@@ -32,6 +32,7 @@ import {
   PLAN_MODE_SYSTEM_INSTRUCTION
 } from './planAndSteering';
 import { LiveSteering, priorInstructions, retiredTurn } from './liveSteering';
+import { chatAttemptHistory, retrySteeringNotes } from './chatAttempts';
 import { extendTaskRequirements } from './steeringRequirements';
 import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
@@ -77,6 +78,7 @@ import {
   BrowserCheck,
   DesktopCheck,
   ExecutionMode,
+  FOREGROUND_APPROVAL_MESSAGE,
   PetPresenceState,
   PlanStep,
   TokenUsage,
@@ -149,6 +151,12 @@ function exactImageDigitCount(prompt: string): number | undefined {
 }
 
 class DuplicateOperation extends Error {}
+
+class ForegroundApprovalRequired extends Error {
+  constructor() {
+    super(FOREGROUND_APPROVAL_MESSAGE);
+  }
+}
 
 interface AuthorizedBrowserAction {
   fields?: ReadonlyMap<string, string>;
@@ -363,9 +371,9 @@ export class AgentOrchestrator {
     return Boolean(this.activeAbort);
   }
 
-  steerActiveRun(sessionId: string, instruction: string, assistantMessageId: string) {
-    const result = this.activeSteering?.submit(sessionId, instruction, assistantMessageId) ?? retiredTurn();
-    if (result.ok && this.pendingApprovals.size) {
+  steerActiveRun(sessionId: string, instruction: string, assistantMessageId: string, requestId?: string) {
+    const result = this.activeSteering?.submit(sessionId, instruction, assistantMessageId, requestId) ?? retiredTurn();
+    if (result.ok && !result.recovered && this.pendingApprovals.size) {
       for (const id of this.pendingApprovals.keys()) this.resolveApproval(id, false);
       this.onPresenceChange({ phase: 'planning', statusText: '旧审批已撤回，正在按补充要求调整…', sessionId });
     }
@@ -440,7 +448,7 @@ export class AgentOrchestrator {
 
   private getActiveHistory(session: AgentSession): ChatMessage[] {
     const boundary = session.messages.findIndex((message) => message.id === session.compactedThroughMessageId);
-    return session.messages.slice(boundary + 1);
+    return chatAttemptHistory(session.messages.slice(boundary + 1));
   }
 
   /** Share native text recognition across pure chat, tool turns and provider failover. */
@@ -635,7 +643,7 @@ export class AgentOrchestrator {
       bind();
       return;
     }
-    if (unattended) return '此操作需要交互审批，请在前台会话执行。';
+    if (unattended) throw new ForegroundApprovalRequired();
     const checkInputs = name === 'run_shell' && typeof args.command === 'string' && commandKind(args.command)
       ? captureCheckInputs(cwd, args.command) : undefined;
     const rememberPrefix = 'rememberPrefix' in safety ? safety.rememberPrefix : undefined;
@@ -717,6 +725,9 @@ export class AgentOrchestrator {
     const original = session?.messages.find((message) => message.id === checkpoint?.userMessageId);
     if (!checkpoint || checkpoint.assistantMessageId !== assistantMessageId || !original) {
       throw new Error('这个任务检查点已经失效。');
+    }
+    if (session?.messages.some((message) => message.id === assistantMessageId && message.requiresForegroundApproval === true)) {
+      throw new ForegroundApprovalRequired();
     }
     clearTimeout(this.takeoverTimers.get(sessionId));
     this.takeoverTimers.delete(sessionId);
@@ -1085,8 +1096,7 @@ export class AgentOrchestrator {
       this.onSessionUpdate(session);
     };
     const onLocalStage = localModelProgress(assistantMsg, publishReply);
-    const previousChat = chatOnly && params.executionId ? session.messages.slice(0,-2).reverse().find((message) =>
-      message.role === 'assistant' && message.executionId === params.executionId && message.failed) : undefined;
+    const previousNotes = chatOnly ? retrySteeringNotes(session.messages, params.executionId) : undefined;
     const steering = new LiveSteering(session, assistantMsg, abortController.signal, (notes) => {
       if (chatOnly) {
         this.store.upsertSession(session!, true);
@@ -1102,7 +1112,7 @@ export class AgentOrchestrator {
           throw error;
         }
       }
-    }, publishReply, resume?.steeringNotes ?? previousChat?.steeringNotes);
+    }, publishReply, resume?.steeringNotes ?? previousNotes);
     const openSteering = () => {
       if (params.remote) return;
       this.activeSteering = steering;
@@ -3168,6 +3178,13 @@ ${session.rollingSummary}` });
             const observedFile = await observation.beforeRead(tc.name, parsedArgs, operationCwd);
             abortController.signal.throwIfAborted();
             if (steering.changed) throw new Error('补充要求已更新，旧步骤已撤回。');
+            const reviewPatch = settings.ai.requireApprovalForSensitive &&
+              resolveEffectiveApprovalPolicy(settings.ai) !== 'never';
+            // A background worker has no approval surface. Stop before recording
+            // an attempted mutation, including when the general file policy allows it.
+            if (isolated && reviewPatch && tc.name === 'apply_patch' && !parsedArgs.dryRun) {
+              throw new ForegroundApprovalRequired();
+            }
             if (project.singleScript && tc.name === 'run_shell' &&
                 (!project.matchesScript(parsedArgs.command, session.currentCwd || session.workspaceDir) ||
                   revisedVersion() !== expectedVersion)) {
@@ -3416,9 +3433,10 @@ ${session.rollingSummary}` });
                       ? 'default'
                       : 'acceptEdits',
                 authorizePatchHunks:
-                  settings.ai.requireApprovalForSensitive && resolveEffectiveApprovalPolicy(settings.ai) !== 'never'
+                  reviewPatch
                     ? async (plan, patchText) => {
                         if (steering.changed) return null;
+                        if (isolated) throw new ForegroundApprovalRequired();
                         const approval: ApprovalRequest = {
                           id: randomUUID(),
                           sessionId: session!.id,
@@ -3460,6 +3478,7 @@ ${session.rollingSummary}` });
                   !project.singleScript && resolveEffectiveApprovalPolicy(settings.ai) !== 'never'
                     ? async (req) => {
                         if (steering.changed) return 'deny';
+                        if (isolated) throw new ForegroundApprovalRequired();
                         const prefixTokens = req.command.trim().split(/\s+/).filter(Boolean);
                         const rememberPrefix = prefixTokens.slice(0, 2).join(' ') || req.command.trim();
                         const approval: ApprovalRequest = {
@@ -3862,6 +3881,18 @@ ${session.rollingSummary}` });
               });
             }
           } catch (toolErr: any) {
+            if (toolErr instanceof ForegroundApprovalRequired) {
+              callEntry.status = 'error';
+              callEntry.durationMs = Date.now() - startTs;
+              callEntry.result = toolErr.message;
+              assistantMsg.content = toolErr.message;
+              assistantMsg.runStatus = 'needs_verification';
+              assistantMsg.requiresForegroundApproval = true;
+              if (session.checkpoint === checkpoint) saveCheckpoint(toolErr.message, undefined, undefined, true);
+              else this.store.upsertSession(session, true);
+              this.onPresenceChange({ phase: 'needs_verification', statusText: toolErr.message, sessionId: session.id });
+              return session;
+            }
             if (toolErr instanceof TakeoverRequired) {
               callEntry.status = 'error';
               callEntry.result = toolErr.message;

@@ -20,6 +20,7 @@ import { HunkApprovalModal } from './HunkApprovalModal';
 import { ProjectChecks } from './ProjectChecks';
 import { extractPatchBlockFromMessage } from '../../../shared/patchProposal';
 import { PatchProgress, TurnChanges } from './TurnChanges';
+import { SteeringReceipts } from './SteeringReceipts';
 import { TurnQueue } from './TurnQueue';
 import { CommandPanel, commandOutcome, ResponseStatus, TurnProgress, TurnWaitTimes } from './TurnProgress';
 import { hasTextSelection } from './textSelection';
@@ -382,7 +383,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const resumeTarget = desktopAvailable && checkpoint && currentSession?.messages.some((message) =>
     message.role === 'user' && message.id === checkpoint.userMessageId)
     ? currentSession.messages.find((message) => message.role === 'assistant' &&
-        message.id === checkpoint.assistantMessageId && message.runStatus !== 'completed' &&
+        message.id === checkpoint.assistantMessageId && !message.requiresForegroundApproval && message.runStatus !== 'completed' &&
         message.runStatus !== 'answered' && message.runStatus !== 'running')
     : undefined;
 
@@ -784,7 +785,16 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     </button>
                   </div>
                 )}
-                {!msg.inherited && (msg.failed || msg.runStatus === 'stopped') && resumeTarget?.id !== msg.id &&
+                {!msg.inherited && msg.requiresForegroundApproval && !turnRunning && latestTurn?.id === msg.id &&
+                  currentSession.messages[index - 1]?.role === 'user' && (
+                    <div className="turn-recovery">
+                      <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1], 'safe_code')}>
+                        转到前台编辑指令
+                      </button>
+                      <span>核对已完成的步骤，保留剩余要求后再发送。</span>
+                    </div>
+                  )}
+                {!msg.inherited && !msg.requiresForegroundApproval && (msg.failed || msg.runStatus === 'stopped') && resumeTarget?.id !== msg.id &&
                   currentSession.messages[index - 1]?.role === 'user' && (
                   <div className="turn-recovery">
                     <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1])}>
@@ -1078,7 +1088,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   disabled={pastingImages || isRecordingVoice}
                   title={model.draftStorage === 'saved' ? '草稿在本机加密保存。点击清空当前草稿' : '点击清空当前草稿'}
                   onClick={() => {
-                    if (!model.unconfirmedPrompt || window.confirm('上次提交还没有核实。清空草稿会移除本次查询入口，已提交的任务仍会执行。确定清空吗？')) model.clearCurrentDraft();
+                    if ((!model.unconfirmedPrompt && !model.pendingSteering?.length) || window.confirm('仍有消息或补充没有核实。清空草稿会移除查询入口，已送达的要求仍会执行。确定清空吗？')) model.clearCurrentDraft();
                   }}>
                   <span>{model.draftStorage === 'memory' ? '仅本次保留' : '草稿'}</span>
                   <WorkbenchIcon name="close" />
@@ -1102,7 +1112,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   {stopping ? '正在停止…' : '停止'}
                 </button>
               )}
-              {steerCurrentTurn && (
+              {steerCurrentTurn && !model.matchingSteering && (
                 <button
                   type="button"
                   className="btn btn-ghost queue-turn-button"
@@ -1122,19 +1132,20 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 className="btn btn-primary"
                 disabled={submitDisabled}
                 aria-keyshortcuts={commandOptions.length ? undefined : 'Enter'}
-                title={steerCurrentTurn ? '补充当前任务，下一步处理' : queueNext ? '按排队顺序处理这条消息' : undefined}
+                title={model.matchingSteering ? '只查原任务，不会重发' : steerCurrentTurn ? '补充当前任务，下一步处理' : queueNext ? '按排队顺序处理这条消息' : undefined}
                 onClick={() => {
                   composerInput.current?.focus({ preventScroll: true });
                   submitComposer();
                 }}
               >
                 <span>{steeringPending ? '补充中…' : submitPending ? '正在提交…' :
-                  model.checkingDraft ? '正在核对…' : model.retryingPrompt ? '核对并重试' : steerCurrentTurn ? '补充当前任务' : queueNext ? '排队' : '发送'}</span>
+                  model.checkingDraft ? '正在核对…' : model.matchingSteering ? '核对补充' : model.retryingPrompt ? '核对并重试' : steerCurrentTurn ? '补充当前任务' : queueNext ? '排队' : '发送'}</span>
                 <WorkbenchIcon name="send" />
               </button>
             </div>
           </div>
         </div>
+        <SteeringReceipts model={model} />
         {(composerError || model.unconfirmedPrompt) && (
           <div className="composer-feedback" role="alert">
             {composerError || (submitPending || model.checkingDraft ? '正在核对原任务…' : '上次提交尚未确认。')}

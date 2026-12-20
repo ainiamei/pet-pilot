@@ -104,7 +104,14 @@ module.exports = async function checkSteering(wc) {
       });
     }
   };
-  const accepted = { ok: true, active: true, queued: 1 };
+  const accepted = ({ sessionId, assistantMessageId, requestId }) => ({
+    ok: true,
+    active: true,
+    queued: 1,
+    sessionId,
+    assistantMessageId,
+    requestId
+  });
   for (const [channel, handler] of Object.entries(handlers)) {
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, handler);
@@ -123,7 +130,9 @@ module.exports = async function checkSteering(wc) {
     await enter();
     await until(() => requests.length || prompts.length);
     assert.deepEqual(prompts, [], 'Enter must reach the active turn without creating a new task');
+    assert.match(requests[0].input.requestId, /^[0-9a-f-]{36}$/);
     assert.deepEqual(requests[0].input, {
+      requestId: requests[0].input.requestId,
       sessionId: 'a',
       instruction: '先备份',
       assistantMessageId: 'answer-a'
@@ -136,13 +145,15 @@ module.exports = async function checkSteering(wc) {
     await type('保留原文');
     await js(primary + '.click();' + primary + '.click()');
     await until(() => requests.length >= 2);
+    assert.match(requests[1].input.requestId, /^[0-9a-f-]{36}$/);
     assert.deepEqual(requests[1].input, {
+      requestId: requests[1].input.requestId,
       sessionId: 'b',
       instruction: '保留原文',
       assistantMessageId: 'answer-b'
     });
-    requests[0].resolve(accepted);
-    requests[1].resolve({ ok: false, active: false, queued: 0, error: '该任务已结束' });
+    requests[0].resolve(accepted(requests[0].input));
+    requests[1].resolve({ ok: false, error: '该任务已结束' });
     await until(() => js("document.querySelector('.composer-feedback')?.innerText.includes('该任务已结束')"));
     assert.equal(await js(field + '.value'), '保留原文');
     assert.equal(requests.length, 2);
@@ -160,7 +171,7 @@ module.exports = async function checkSteering(wc) {
     await type('保留公式');
     await enter();
     await until(() => requests.length === 3);
-    requests[2].resolve(accepted);
+    requests[2].resolve(accepted(requests[2].input));
     await until(() => js(field + ".value === ''"));
     const steeringNotes = [
       { id: 'n1', createdAt: 1, text: '先备份', appliedAt: 3 },
@@ -211,7 +222,7 @@ module.exports = async function checkSteering(wc) {
     await until(() => stops.length === 2);
     assert.deepEqual(stops, ['task-a', 'task-b']);
     wc.send('pilot:session-updated', session('b', { id: 'another-turn', executionId: 'task-c' }));
-    requests[3].resolve({ ok: false, active: false, queued: 0, error: '补充未送达' });
+    requests[3].resolve({ ok: false, error: '补充未送达' });
     await until(() => js("document.querySelector('.composer-feedback')?.innerText.includes('补充未送达')"));
     assert.equal(await js(field + '.value'), '任务还在运行吗');
     assert.equal(requests.length, 4);
@@ -221,7 +232,7 @@ module.exports = async function checkSteering(wc) {
     assert.equal(requests[4].input.assistantMessageId, 'another-turn');
     await type('重新编辑');
     await type('任务还在运行吗');
-    requests[4].resolve(accepted);
+    requests[4].resolve(accepted(requests[4].input));
     await until(() => js('!' + primary + ".innerText.includes('补充中')"));
     assert.equal(await js(field + '.value'), '任务还在运行吗');
     console.log(

@@ -170,6 +170,36 @@ test('coalesces rapid edits and persists only ciphertext, never the last draft a
   assert.deepEqual(open().load(), saved);
 });
 
+test('unacknowledged steering keeps the encrypted original request when later typing clears the editor', async () => {
+  const { file, open, save } = fixture();
+  const archive = one('', 'sess_1');
+  const request = {
+    requestId: randomUUID(),
+    sessionId: 'sess_1',
+    assistantMessageId: 'reply',
+    instruction: '保留项目原始编号'
+  };
+  const note = { request, promptRevision: 1 };
+  const draft = archive.drafts.sess_1;
+  draft.pendingSteering = [note];
+  assert.deepEqual(await save(archive, true), saved);
+  const raw = fs.readFileSync(file, 'utf8');
+  for (const value of Object.values(request)) assert.ok(!raw.includes(value));
+  assert.deepEqual(open().load(), { ...saved, archive });
+  for (const entries of [
+    [note, note],
+    [{ ...note, promptRevision: -1 }],
+    [{ ...note, request: { ...request, sessionId: 'sess_2' } }],
+    [{ ...note, request: { ...request, requestId: 'not-a-receipt' } }],
+    [{ ...note, request: { ...request, instruction: ' ' } }]
+  ]) {
+    const invalid = one('', 'sess_1');
+    invalid.drafts.sess_1.pendingSteering = entries;
+    assert.equal((await save(invalid, true)).ok, false);
+  }
+  assert.deepEqual(open().load(), { ...saved, archive });
+});
+
 function quote(sessionId = 'sess_1') {
   return {
     id: randomUUID(),

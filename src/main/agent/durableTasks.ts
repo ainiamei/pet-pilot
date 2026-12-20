@@ -1,14 +1,15 @@
 import fs from 'node:fs';
 import { writeJsonAtomicSync } from '../store/atomicPersistence';
 import { randomUUID } from 'node:crypto';
-import type {
-  AgentSession,
-  BackgroundTask,
-  BrowserProfile,
-  ChatQuickAction,
-  ExecutionMode,
-  RemoteProvider,
-  ResearchOptions
+import {
+  FOREGROUND_APPROVAL_MESSAGE,
+  type AgentSession,
+  type BackgroundTask,
+  type BrowserProfile,
+  type ChatQuickAction,
+  type ExecutionMode,
+  type RemoteProvider,
+  type ResearchOptions
 } from '../../shared/types';
 import type { QueueResult } from '../../shared/turnQueue';
 import { parseSourceQuotes, assertQuoteMode, type SourceQuote } from '../../shared/sourceQuote';
@@ -366,6 +367,8 @@ export class DurableTasks {
     );
     if (!job) return false;
     if (session?.checkpoint?.assistantMessageId !== assistantId) throw new Error('任务检查点已变化。');
+    if (this.result(session, job)?.requiresForegroundApproval === true)
+      throw new Error(FOREGROUND_APPROVAL_MESSAGE);
     if (this.jobs.some((item) => item.sessionId === sessionId && item.status === 'running'))
       throw new Error('请等待当前任务结束。');
     this.change(job, 'queued', undefined, {
@@ -496,6 +499,14 @@ export class DurableTasks {
       return;
     }
     const result = this.result(session, job);
+    if (result?.requiresForegroundApproval === true) {
+      // The session can reach disk before the final queue update. Keep its
+      // checkpoint as evidence, without offering another isolated execution.
+      job.status = 'failed';
+      job.detail = FOREGROUND_APPROVAL_MESSAGE;
+      delete job.resume;
+      return;
+    }
     if (result?.runStatus === 'completed' || result?.runStatus === 'answered') {
       job.status = 'completed';
       return;
@@ -656,6 +667,10 @@ export class DurableTasks {
     try {
       session = await this.deps.execute(job);
     } catch {
+      if (this.result(this.deps.session(job.sessionId), job)?.requiresForegroundApproval === true) {
+        this.change(job, 'failed', FOREGROUND_APPROVAL_MESSAGE, { resume: undefined });
+        return;
+      }
       const resume = this.checkpoint(job);
       if (resume) this.change(job, 'waiting', '运行中断，请核对检查点。', { resume });
       else this.change(job, 'failed', '任务执行中断。');
@@ -664,7 +679,10 @@ export class DurableTasks {
     const reply = this.result(session, job);
     const ownCheckpoint =
       reply && session.checkpoint?.assistantMessageId === reply.id ? session.checkpoint : undefined;
-    if (reply?.runStatus === 'completed' || reply?.runStatus === 'answered') this.change(job, 'completed');
+    if (reply?.requiresForegroundApproval === true) {
+      this.change(job, 'failed', FOREGROUND_APPROVAL_MESSAGE, { resume: undefined });
+    } else if (reply?.runStatus === 'completed' || reply?.runStatus === 'answered')
+      this.change(job, 'completed');
     else if (reply?.runStatus === 'stopped') this.change(job, 'cancelled');
     else if (
       reply?.runStatus === 'failed' &&

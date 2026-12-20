@@ -1,6 +1,7 @@
 import { mentionsIn } from './contextMention';
 import { assertQuoteMode, parseSourceQuotes, sameSourceRange, type SourceQuote } from './sourceQuote';
 import { isSessionId } from './sessionHistory';
+import { isSteeringRequest, type SteeringRequest } from './steeringReceipt';
 import { BROWSER_PROFILES, EXECUTION_MODES, type BrowserProfile, type ExecutionMode } from './types';
 
 export interface DraftImage {
@@ -36,9 +37,15 @@ export interface PendingSubmission {
   draft?: DraftContents;
 }
 
+export interface PendingSteering {
+  request: SteeringRequest;
+  promptRevision: number;
+}
+
 export interface SavedDraft extends DraftContents {
   prompt: string;
   unconfirmed?: PendingSubmission;
+  pendingSteering?: PendingSteering[];
   workspaceDir?: string;
 }
 
@@ -58,7 +65,8 @@ export function hasDraft(draft: SavedDraft): boolean {
     draft.images.length ||
     draft.sourceQuotes?.length ||
     draft.skillId ||
-    draft.unconfirmed
+    draft.unconfirmed ||
+    draft.pendingSteering?.length
   );
 }
 
@@ -208,6 +216,21 @@ export function parseDraftArchive(value: unknown): DraftArchive {
       ...contents(raw, isBlankDraftId(id) ? undefined : id)
     };
     if (raw.workspaceDir !== undefined) draft.workspaceDir = nonempty(raw.workspaceDir);
+    if (raw.pendingSteering !== undefined) {
+      const pending = raw.pendingSteering;
+      ensure(!isBlankDraftId(id) && Array.isArray(pending) && pending.length <= 24);
+      if (pending.length)
+        draft.pendingSteering = pending.map((item: unknown) => {
+          object(item);
+          const { request, promptRevision } = item;
+          ensure(isSteeringRequest(request) && request.sessionId === id && !ids.has(request.requestId));
+          ensure(
+            typeof promptRevision === 'number' && Number.isSafeInteger(promptRevision) && promptRevision >= 0
+          );
+          ids.add(request.requestId);
+          return { request, promptRevision };
+        });
+    }
     if (raw.unconfirmed !== undefined) {
       const submission = pendingSubmission(raw.unconfirmed, id);
       ensure(!ids.has(submission.requestId));

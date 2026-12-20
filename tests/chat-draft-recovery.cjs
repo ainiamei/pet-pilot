@@ -1,6 +1,7 @@
 // Reuse the real workbench bundle from chat-copy and the isolated preload from
 // spotlight-dispatch. Document reloads reset both React and the preload sender.
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -16,7 +17,19 @@ module.exports = async function checkDraftRecovery(win, scratch) {
     }
     assert.fail('Draft recovery timed out waiting for ' + String(condition));
   };
-  const session = (id) => ({ id, title: '会话 ' + id, workspaceDir: scratch, messages: [] });
+  let messages = [];
+  const session = (id) => ({
+    id,
+    title: '会话 ' + id,
+    workspaceDir: scratch,
+    messages: id === 'a' ? messages : []
+  });
+  const postedNotes = [];
+  const lookedUpNotes = [];
+  const lostNote = Promise.withResolvers();
+  const lateNote = Promise.withResolvers();
+  let lookupNote;
+  let steer;
   const sent = [];
   const queried = [];
   const checkpoints = [];
@@ -63,6 +76,14 @@ module.exports = async function checkDraftRecovery(win, scratch) {
       }
     }),
     'pilot:turn-checkpoint-record': (_, input) => checkpoints.push(input),
+    'pilot:steer-run': (_, input) => {
+      postedNotes.push(serialized(input));
+      return steer(input);
+    },
+    'pilot:steer-receipt': (_, input) => {
+      lookedUpNotes.push(serialized(input));
+      return lookupNote(input);
+    },
     'pilot:send-prompt': (_, input) => {
       sent.push({ input: serialized(input), saved: archive?.drafts.a?.unconfirmed });
       if (sent.length === 1) return lostResponse.promise;
@@ -270,7 +291,189 @@ module.exports = async function checkDraftRecovery(win, scratch) {
     console.log(
       'PASS Restoring in a different workspace requires user review, and clearing one draft preserves the other'
     );
+
+    // Exercise the actual renderer -> preload -> archive handoff. A renderer reload
+    // loses the first IPC response, while the original turn finishes in the background.
+    workspaceDir = scratch;
+    const turn = (id, runStatus) => [
+      { id: 'user-' + id, role: 'user', content: '整理资料 ' + id },
+      {
+        id,
+        role: 'assistant',
+        executionId: 'job-' + id,
+        content: runStatus === 'running' ? '' : '处理结束',
+        runStatus,
+        acceptsSteering: runStatus === 'running'
+      }
+    ];
+    const receipt = ({ sessionId, assistantMessageId, requestId }) => ({
+      ok: true,
+      sessionId,
+      assistantMessageId,
+      requestId,
+      active: false,
+      queued: 0,
+      recovered: true,
+      applied: true
+    });
+    const panel = "document.querySelector('.steering-receipts')";
+    const retry =
+      "Array.from(document.querySelectorAll('.steering-receipts button')).find(b=>b.textContent==='重试原补充')";
+    const missingNote = { ok: false, notFound: true, error: '原任务未查到这条补充' };
+    const promptCounts = () => [sent.length, queried.length, checkpoints.length];
+    const originalCounts = promptCounts();
+    const noNextTurn = () => {
+      assert.deepEqual(
+        promptCounts(),
+        originalCounts,
+        'a pending correction cannot submit, look up or checkpoint a new prompt'
+      );
+    };
+    messages = turn('original', 'running');
+    wc.send('pilot:session-updated', session('a'));
+    wc.send('pet:command', { type: 'switchWorkbenchTab', tab: 'tasks', sessionId: 'a' });
+    await title('a');
+    await until(() => js(primary + ".innerText.includes('补充当前任务')"));
+    await type('请保留原始数据');
+    steer = () => lostNote.promise;
+    await enter();
+    await until(() => postedNotes.length === 1);
+    const firstNote = postedNotes[0];
+    const draft = flushed.at(-1).drafts.a;
+    assert.deepEqual(draft.pendingSteering, [{ request: firstNote, promptRevision: draft.promptRevision }]);
+    assert.equal(firstNote.assistantMessageId, 'original');
+    assert.equal(firstNote.instruction, draft.prompt);
+    assert.deepEqual(archive.drafts.a, draft);
+    messages = turn('original', 'completed');
+    lookupNote = receipt;
+    await show(true);
+    lostNote.resolve({ ok: false, error: '旧窗口已关闭' });
+    await until(() => lookedUpNotes.length === 1 && !archive.drafts.a);
+    await until(() => js(field + ".value==='' && !" + panel));
+    assert.deepEqual(lookedUpNotes, [firstNote]);
+    assert.equal(postedNotes.length, 1);
+    assert.equal(archive.drafts.b.prompt, '会话里的内容');
+    noNextTurn();
+    console.log(
+      'PASS Reload recovers a completed turn by its original steering ID and consumes only its saved prompt'
+    );
+
+    const reloadPending = async (instruction, lookup, revision = draft.promptRevision) => {
+      const request = { ...firstNote, requestId: randomUUID(), instruction };
+      const { promptRevision } = draft;
+      archive.drafts.a = {
+        ...draft,
+        prompt: instruction,
+        promptRevision: revision,
+        pendingSteering: [{ request, promptRevision }]
+      };
+      archive.activeId = 'a';
+      const before = lookedUpNotes.length;
+      lookupNote = lookup;
+      await show(true);
+      await until(() => lookedUpNotes.length === before + 1);
+      assert.deepEqual(lookedUpNotes.at(-1), request);
+      return request;
+    };
+    const slow = await reloadPending('恢复上一项要求', () => lateNote.promise);
+    await until(() => js(panel + "?.innerText.includes('正在核对')"));
+    await type('核对过程中输入的新内容');
+    lateNote.resolve(receipt(slow));
+    await until(
+      () => archive.drafts.a?.prompt === '核对过程中输入的新内容' && !archive.drafts.a.pendingSteering
+    );
+    assert.equal(await js(field + '.value'), '核对过程中输入的新内容');
+    assert.equal(postedNotes.length, 1);
+    noNextTurn();
+    const repeated = await reloadPending('相同文字的新草稿', receipt, draft.promptRevision + 1);
+    await until(() => archive.drafts.a?.prompt === repeated.instruction && !archive.drafts.a.pendingSteering);
+    assert.equal(await js(field + '.value'), repeated.instruction);
+    assert.equal(postedNotes.length, 1);
+    noNextTurn();
+    console.log(
+      'PASS A late steering receipt preserves new edits, even when the new revision has identical text'
+    );
+
+    messages = [...turn('original', 'failed'), ...turn('other', 'running')];
+    const notApplied = await reloadPending('旧任务中未生效的补充', (request) => ({
+      ...receipt(request),
+      applied: false
+    }));
+    await until(() => js(panel + ' && !' + primary + '.disabled'));
+    const beforeCheck = lookedUpNotes.length;
+    await enter();
+    await until(() => lookedUpNotes.length === beforeCheck + 1);
+    await until(() => js(panel + ' && !' + primary + '.disabled'));
+    assert.deepEqual(lookedUpNotes.at(-1), notApplied);
+    assert.equal(postedNotes.length, 1);
+    assert.equal(await js(field + '.value'), notApplied.instruction);
+    noNextTurn();
+    const restoreMissing = async (instruction) => {
+      messages = turn('original', 'running');
+      const note = await reloadPending(instruction, () => missingNote);
+      await until(() => js(retry + '?.disabled===false'));
+      assert.match(await js(panel + '.innerText'), /未查到/);
+      assert.equal(await js(field + '.value'), instruction);
+      assert.deepEqual(archive.drafts.a.pendingSteering[0].request, note);
+      return note;
+    };
+    const verifyEnterChecksOnly = async (note) => {
+      const before = lookedUpNotes.length;
+      const writes = postedNotes.length;
+      await enter();
+      await until(() => lookedUpNotes.length === before + 1);
+      await until(() => js(panel + "?.innerText.includes('未查到') && !" + primary + '.disabled'));
+      assert.deepEqual(lookedUpNotes.at(-1), note);
+      assert.equal(postedNotes.length, writes);
+      assert.deepEqual(archive.drafts.a.pendingSteering[0].request, note);
+      noNextTurn();
+    };
+    const missingRequest = await restoreMissing('请按编号整理');
+    await verifyEnterChecksOnly(missingRequest);
+    assert.equal(postedNotes.length, 1);
+    steer = ({ sessionId, assistantMessageId, requestId }) => ({
+      ok: true,
+      sessionId,
+      assistantMessageId,
+      requestId,
+      active: true,
+      queued: 1
+    });
+    await js(retry + '.click()');
+    await until(() => postedNotes.length === 2 && !archive.drafts.a);
+    await until(() => js(field + ".value==='' && !" + panel));
+    assert.deepEqual(postedNotes.at(-1), missingRequest);
+    noNextTurn();
+    console.log(
+      'PASS Enter only checks a missing steering receipt, while explicit retry reuses the exact ID on the live turn'
+    );
+
+    const refused = await restoreMissing('只在本轮有效');
+    steer = () => ({ ok: false, error: '原任务已结束' });
+    await js(retry + '.click()');
+    await until(() => js("document.querySelector('.composer-feedback')?.innerText.includes('原任务已结束')"));
+    assert.equal(postedNotes.length, 3);
+    assert.deepEqual(postedNotes.at(-1), refused);
+    for (const history of [
+      turn('original', 'failed'),
+      [...turn('original', 'completed'), ...turn('different', 'running')]
+    ]) {
+      messages = history;
+      wc.send('pilot:session-updated', session('a'));
+      const expected = history.at(-1).id === 'different' ? '整理资料 different' : '处理结束';
+      await until(() => js('document.body.innerText.includes(' + JSON.stringify(expected) + ')'));
+      await verifyEnterChecksOnly(refused);
+      assert.equal(await js('Boolean(' + retry + ')'), false);
+      assert.equal(await js(field + '.value'), refused.instruction);
+    }
+    assert.equal(postedNotes.length, 3);
+    noNextTurn();
+    console.log(
+      'PASS Failed retries remain attached to the original reply after termination and cannot steer a different task'
+    );
   } finally {
+    lostNote.resolve();
+    lateNote.resolve();
     initialFlush.resolve();
     lostResponse.resolve();
     recovered.resolve(missing);

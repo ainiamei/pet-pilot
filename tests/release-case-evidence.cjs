@@ -82,6 +82,20 @@ const requiredEvidence = {
     'approvalOffered',
     'fixtureOnly'
   ],
+  'steering-receipt': [
+    'firstPrompt',
+    'missingBeforeSend',
+    'accepted',
+    'deliveredOnce',
+    'replayRecovered',
+    'conflictRejected',
+    'completedReceipt',
+    'singleNote',
+    'singleTurn',
+    'singleTask',
+    'exactReply',
+    'noExtraRequests'
+  ],
   'lost-prompt-receipt': [
     'missingBeforeSend',
     'receiptRecovered',

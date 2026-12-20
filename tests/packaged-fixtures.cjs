@@ -153,8 +153,9 @@ async function serveFixtures(live) {
           return;
         }
         if (probe && !available.has('write_file')) hiddenWriteProbes++;
-        step.inspectMessages?.(body.messages);
-        sse(response, step);
+        await step.inspectMessages?.(body.messages);
+        // Steering may have cancelled this inference while the fixture held its response.
+        if (!response.destroyed) sse(response, step);
         return;
       }
       response.writeHead(404).end();

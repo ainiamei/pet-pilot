@@ -7,6 +7,7 @@ const { launchWorkbench, poll } = require('./packaged-workbench.cjs');
 const { serveFixtures } = require('./packaged-fixtures.cjs');
 const { verifyReadOnlyPlan } = require('./packaged-plan.cjs');
 const { verifyLostPromptReceipt } = require('./packaged-receipt.cjs');
+const { verifySteering } = require('./packaged-steering.cjs');
 const { verifyWorkbenchDrafts } = require('./packaged-drafts.cjs');
 const { verifyChanges } = require('./packaged-changes.cjs');
 const { verifyChangeBlocks } = require('./packaged-change-blocks.cjs');
@@ -893,6 +894,8 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
       run: () => verifyCustomPet(fixture, workbench, restart) },
     { id: 'plan-no-write', route: 'api-fixture', expected: 'verification',
       run: () => verifyReadOnlyPlan({ workbench, fixture, begin, step, artifact }) },
+    { id: 'steering-receipt', route: 'api-fixture', expected: 'verification',
+      run: () => verifySteering(workbench, fixture, config.timeoutMs) },
     { id: 'lost-prompt-receipt', route: 'api-fixture', expected: 'verification',
       run: () => verifyLostPromptReceipt({ workbench, fixture, begin, step, artifact, restart, timeoutMs: config.timeoutMs }) },
     { id: 'workbench-changes', route: 'workbench', expected: 'verification',

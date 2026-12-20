@@ -6,14 +6,17 @@ import {
   sameDraftQuote,
   sameDraftQuotes,
   type DraftArchive,
+  type PendingSteering,
   type PendingSubmission,
   type SavedDraft
 } from '../../shared/workbenchDrafts';
 import type { QueueEdit } from './components/TurnQueue';
+import type { SteeringResult } from '../../shared/steeringReceipt';
 
 export interface ComposerDraft extends SavedDraft {
   error: string;
   steeringPending?: boolean;
+  missingReceipts?: string[];
   pastingImages?: boolean;
   queueEdit?: QueueEdit;
 }
@@ -64,6 +67,58 @@ export function consumeSubmission(current: ComposerDraft, submission: PendingSub
   return next;
 }
 
+export async function steeringReceipt(pending: PendingSteering, checkOnly: boolean): Promise<SteeringResult> {
+  const { sessionId, instruction, assistantMessageId, requestId } = pending.request;
+  try {
+    const result = await window.pilotAPI.steerAgentRun(
+      sessionId,
+      instruction,
+      assistantMessageId,
+      requestId,
+      checkOnly
+    );
+    if (!result.ok) return result;
+    if (
+      result.sessionId === sessionId &&
+      result.assistantMessageId === assistantMessageId &&
+      result.requestId === requestId &&
+      (!checkOnly || result.recovered)
+    )
+      return result;
+  } catch {
+    // The workbench may have lost contact after the main process saved the instruction.
+  }
+  return { ok: false, uncertain: true, error: '补充的送达状态未知。请核对原任务。' };
+}
+
+export function settleSteering(
+  current: ComposerDraft,
+  pending: PendingSteering,
+  result: SteeringResult,
+  initial = false
+): ComposerDraft {
+  const { requestId, instruction } = pending.request;
+  if (!current.pendingSteering?.some((item) => item.request.requestId === requestId)) return current;
+  const unchanged =
+    (current.promptRevision ?? 0) === pending.promptRevision && current.prompt.trim() === instruction;
+  const missing = (current.missingReceipts ?? []).filter((id) => id !== requestId);
+  if (!result.ok && result.notFound) missing.push(requestId);
+  // An explicit rejection allows the original editor contents to be sent again.
+  // If the editor has changed, the pending entry may be the only copy left.
+  const unhandled = result.ok && result.recovered && !result.active && !result.applied;
+  const consume = result.ok ? !unhandled : initial && unchanged && !result.uncertain;
+  const remaining = current.pendingSteering.filter(
+    (item) => !consume || item.request.requestId !== requestId
+  );
+  return {
+    ...current,
+    prompt: result.ok && unchanged && !unhandled ? '' : current.prompt,
+    error: !result.ok ? result.error : unhandled ? '原任务已结束，补充已记录但未处理。请查看原任务。' : '',
+    pendingSteering: remaining.length ? remaining : undefined,
+    missingReceipts: missing.length ? missing : undefined
+  };
+}
+
 function snapshot(drafts: Drafts, selected: string): DraftArchive {
   const entries: Record<string, SavedDraft> = {};
   for (const [id, draft] of Object.entries(drafts)) {
@@ -77,7 +132,8 @@ function snapshot(drafts: Drafts, selected: string): DraftArchive {
       mode,
       skillId,
       workspaceDir,
-      unconfirmed
+      unconfirmed,
+      pendingSteering
     } = draft;
     entries[id] = {
       prompt,
@@ -88,7 +144,8 @@ function snapshot(drafts: Drafts, selected: string): DraftArchive {
       mode,
       skillId,
       workspaceDir,
-      unconfirmed
+      unconfirmed,
+      pendingSteering
     };
   }
   return { drafts: entries, activeId: Object.hasOwn(entries, selected) ? selected : '' };
@@ -197,21 +254,29 @@ export function useDraftArchive(
       const editedWhileLoading = Object.keys(current.current).length > 0;
       const merged = { ...current.current };
       const recoveries: Array<[string, PendingSubmission]> = [];
+      const notes: Array<[string, PendingSteering[]]> = [];
       for (const [id, saved] of Object.entries(archive.drafts)) {
         const fresh = merged[id];
         const pending = saved.unconfirmed;
         const restored = { ...saved, error: '' };
         if (fresh && hasDraft(fresh)) {
           // A user may have started typing during a delayed load.
-          if (pending)
+          if (pending || saved.pendingSteering)
             merged[id] = {
               ...fresh,
-              promptRevision: (pending.draft?.promptRevision ?? 0) + 1,
+              promptRevision:
+                Math.max(
+                  fresh.promptRevision ?? 0,
+                  pending?.draft?.promptRevision ?? 0,
+                  ...(saved.pendingSteering ?? []).map((note) => note.promptRevision)
+                ) + 1,
+              pendingSteering: saved.pendingSteering,
               unconfirmed: pending
             };
         } else {
           merged[id] = restored;
         }
+        if (saved.pendingSteering) notes.push([id, saved.pendingSteering]);
         if (pending) {
           if (id === archive.activeId) recoveries.unshift([id, pending]);
           else recoveries.push([id, pending]);
@@ -221,10 +286,25 @@ export function useDraftArchive(
       current.current = merged;
       renderDrafts(merged);
       setStatus(storageStatus(result));
-      setChecking(recoveries.map(([id]) => id));
+      setChecking([...recoveries, ...notes].map(([id]) => id));
       if (archive.activeId) restoreSelection(archive.activeId);
       if (editedWhileLoading) void save();
 
+      // Recover independent sessions concurrently. No lookup ever submits a new instruction.
+      for (const [id, pending] of notes) {
+        void Promise.all(pending.map((note) => steeringReceipt(note, true))).then((results) => {
+          if (!alive) return;
+          void setDrafts((all) => {
+            if (!all[id]) return all;
+            const restored = pending.reduce(
+              (draft, note, index) => settleSteering(draft, note, results[index]),
+              all[id]
+            );
+            return { ...all, [id]: restored };
+          });
+          setChecking((ids) => ids.filter((_, index) => index !== ids.indexOf(id)));
+        });
+      }
       for (const [id, pending] of recoveries) {
         // Recovery is always read-only. Only an explicit retry may enqueue.
         let receipt: unknown;
@@ -237,7 +317,7 @@ export function useDraftArchive(
           receipt = undefined;
         }
         if (!alive) return;
-        setChecking((ids) => ids.filter((item) => item !== id));
+        setChecking((ids) => ids.filter((_, index) => index !== ids.indexOf(id)));
         const draft = current.current[id];
         if (draft?.unconfirmed?.requestId !== pending.requestId) continue;
         if (

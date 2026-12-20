@@ -46,6 +46,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
           const currentSession = { ...model.currentSession, messages:[model.currentSession.messages[0], message], checkpoint };
           root.render(<ConversationTab model={{ ...model, currentSession, latestTurn:message,
             settings:{ai:{modelMode:'configured'},pet:{}},
+            restorePrompt(original,mode){document.body.dataset.restored=JSON.stringify([original.id,mode]);},
             handleSend(){document.body.dataset.resent='true';}
           }}/>);
         };
@@ -347,6 +348,21 @@ async function checkProjectResults(wc, js) {
       { ...checkpoint, userMessageId: 'expired' }
     );
     assert.deepEqual(await js(buttons + '.map(b=>b.textContent)'), ['恢复指令到输入框']);
+    await show(
+      {
+        id: 'failed',
+        role: 'assistant',
+        runStatus: 'needs_verification',
+        requiresForegroundApproval: true,
+        content: '该操作需要前台审批'
+      },
+      checkpoint
+    );
+    assert.deepEqual(await js(buttons + '.map(b=>b.textContent)'), ['转到前台编辑指令']);
+    await js(buttons + '[0].click()');
+    assert.equal(await js('document.body.dataset.restored'), JSON.stringify(['ask', 'safe_code']));
+    assert.equal(await js('document.body.dataset.resent'), undefined);
+    assert.equal(calls.length, 1);
     await js("document.documentElement.dataset.theme='light'");
     await show(
       {
