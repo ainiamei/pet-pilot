@@ -21,19 +21,64 @@ export function draftFieldInstruction(
   request: string,
   label: string
 ): { preserve: true } | { expected: string } | undefined {
+  const rule = parseFieldInstruction(request, label, 'draft');
+  return rule && 'checked' in rule ? undefined : rule;
+}
+
+export function handoffFieldInstruction(
+  request: string,
+  label: string
+): { preserve: true } | { expected: string } | { checked: boolean } | undefined {
+  return parseFieldInstruction(request, label, 'handoff');
+}
+
+// Match the whole command so a question, a partial name or a reference to a
+// different control cannot be interpreted as permission to toggle this one.
+function checkboxCommand(named: string, checked: boolean): RegExp {
+  const chinese = checked
+    ? '(?:勾选上?|勾上|打勾|开启|打开|启用)'
+    : '(?:取消勾选|取消打勾|去掉勾选|关闭|禁用|(?:不要|别|勿|不)\\s*再?\\s*勾选)';
+  const english = checked
+    ? '(?:check|tick|enable|turn on)'
+    : "(?:uncheck|untick|disable|turn off|(?:do not|don't|never)\\s+(?:check|tick))";
+  const chineseTarget = named + '(?:\\s*复选框)?';
+  const target = '(?:the\\s+)?' + named + '(?:\\s+checkbox)?';
+  const variants = [
+    chinese + '\\s*' + chineseTarget,
+    '(?:把|将|在)?\\s*' + chineseTarget + '\\s*' + chinese,
+    english + '\\s+' + target,
+    '(?:leave|keep)\\s+' + target + '\\s+' + (checked ? 'checked' : 'unchecked')
+  ];
+  return new RegExp('^(?:' + variants.join('|') + ')$', 'iu');
+}
+
+function parseFieldInstruction(
+  request: string,
+  label: string,
+  mode: 'draft' | 'handoff'
+): { preserve: true } | { expected: string } | { checked: boolean } | undefined {
   const name = label.trim();
   if (!name || /[\0\x01]/u.test(name)) return;
 
   // Split only outside literal values. A quote matching this label can also
   // occupy the field position, but its contents must never become an instruction.
   const { masked, quotes } = tokenizeOutputLiterals(request);
-  const text = masked
+  let text = masked
     // Never treat the rest of an unmatched or multiline quote as editable fields.
     .replace(/(?:[“”‘’「」『』"\x60]|(?<!\w)').*$/su, '\0')
     .replace(/\0(\d+)\0/gu, (token, id: string) =>
       quotes[Number(id)].slice(1, -1) === name ? '\x01' : token
     )
     .replace(/(?:并且?|然后|同时)(?=保留|保持|别改|不要改|不要修改)/gu, '，');
+  if (mode === 'handoff') {
+    text = text
+      // A bare 再 can be part of a negation, for example 不要再勾选.
+      .replace(/(?:并且?|然后|同时)再?\s*(?=(?:取消|不要|不|别|勿)?勾选|开启|打开|关闭|启用|禁用)/gu, '，')
+      .replace(
+        /,?\s+(?:and|then)\s+(?=(?:check|uncheck|tick|untick|enable|disable|turn on|turn off|keep|leave)\s)/giu,
+        ', '
+      );
+  }
   const field = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const named = '(?:' + field + '|\\x01)';
   const preserve = new RegExp(
@@ -41,7 +86,7 @@ export function draftFieldInstruction(
       [
         '(?:保留|保持)\\s*' + named + '\\s*(?:原样|不变|原值)?',
         '(?:不要|别|勿|禁止|不得)\\s*(?:修改|改动|更改|改|动|填写?|覆盖)\\s*' + named,
-        named + '\\s*(?:保持不变|保留原样|不变|不改|不要改动|不要修改)',
+        named + '\\s*(?:保持不变|保留原样|不变|不改|不要改动|不要修改|不要更改|不要切换)',
         '(?:leave|keep)\\s+(?:the\\s+)?' + named + '\\s+(?:unchanged|as is)',
         "(?:do not|don't|never)\\s+(?:change|edit|modify)\\s+(?:the\\s+)?" + named
       ].join('|') +
@@ -51,9 +96,19 @@ export function draftFieldInstruction(
   const chinese =
     '(?:把|将|在)?\\s*(?:(?:原|当前|已授权的)?(?:网页|页面|标签页|表单)的)?' +
     named +
-    '\\s*(?:填写[为成]?|填[为入成]?|选择?|设为|改[为成]|输入)';
+    '\\s*(?:(?:下拉框|下拉菜单)(?:中|里)?\\s*)?(?:填写[为成]?|填[为入成]?|选[择中]?[为成]?|切换[为到]|设置?为|改[为成]|输入)';
   const english = '(?:set|change|fill)\\s+(?:the\\s+)?' + named + '\\s+(?:to|with)\\s+';
   const assignment = new RegExp('^(?:' + chinese + '|' + english + ')', 'iu');
+  const choose =
+    mode === 'handoff'
+      ? new RegExp(
+          '^(?:select|choose)\\s+(.+?)\\s+(?:for|from|in)\\s+(?:the\\s+)?' + named + '(?:\\s+dropdown)?$',
+          'iu'
+        )
+      : undefined;
+  const enable = mode === 'handoff' && checkboxCommand(named, true);
+  const disable = mode === 'handoff' && checkboxCommand(named, false);
+  let checked: boolean | undefined;
   let expected: string | undefined;
   for (const sentence of text.split(/[。；！;!\n]|\.(?=\s|$)/u)) {
     if (/[?？]|^\s*(?:例如|比如|示例|如果|假如|假设|如何|怎么|是否|if\b|for example\b)/iu.test(sentence))
@@ -61,24 +116,32 @@ export function draftFieldInstruction(
     for (const part of sentence.split(/[，、]|,(?=\s|\p{Script=Han})/u)) {
       const clause = part
         .trim()
-        .replace(/^(?:请(?:帮我|务必)?|帮我|务必|然后|再|please\s+|and\s+|then\s+)\s*/iu, '');
-      if (preserve.test(clause)) return { preserve: true };
-      if (expected !== undefined) continue;
-      const prefix = assignment.exec(clause);
-      if (!prefix) continue;
-      const value = clause
-        .slice(prefix[0].length)
+        .replace(/^(?:请(?:帮我|务必)?|帮我|务必|然后|再|please\s+|and\s+|then\s+)\s*/iu, '')
         .replace(
           /(?:(?:并且?|然后|再)(?:提交|发送|发布)(?:表单|申请|订单)?|\band\s+submit(?:\s+the\s+form)?)$/iu,
           ''
         )
         .trim();
+      if (preserve.test(clause)) return { preserve: true };
+      if (enable && disable) {
+        const on = enable.test(clause);
+        if (on || disable.test(clause)) {
+          if (checked !== undefined && checked !== on) return { preserve: true };
+          checked = on;
+          continue;
+        }
+      }
+      if (expected !== undefined) continue;
+      const prefix = assignment.exec(clause);
+      const value = prefix ? clause.slice(prefix[0].length).trim() : choose?.exec(clause)?.[1].trim();
+      if (!value) continue;
       const token = /^\0(\d+)\0$/u.exec(value);
       if (token) expected = quotes[Number(token[1])].slice(1, -1);
       else if (value === '\x01') expected = name;
       else if (value && !/[\0\x01“”「」『』"]/u.test(value)) expected = value;
     }
   }
+  if (checked !== undefined) return expected === undefined ? { checked } : { preserve: true };
   return expected === undefined ? undefined : { expected };
 }
 

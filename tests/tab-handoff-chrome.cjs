@@ -251,6 +251,215 @@ async function checkDrafts(tab, command, devtools) {
   console.log('PASS a fresh correction invalidates the old batch without rewriting the unchanged note');
 }
 
+const mixedPage = `<!doctype html><html lang="zh"><body>
+  <form>
+    <input id="project" aria-label="项目名称">
+    <label>区域<select id="region">
+      <option value="private-option-west">西南</option>
+      <option value="private-option-east">华东</option>
+      <option hidden value="private-option-hidden">已下线区域</option>
+      <optgroup disabled label="暂不可用"><option value="private-option-unavailable">停用区域</option></optgroup>
+    </select></label>
+    <label><input id="digest" type="checkbox">每日简报</label>
+    <select id="account" aria-label="当前账号">
+      <option value="private-option-north">北区工作号</option>
+      <option value="private-option-south">南区工作号</option>
+    </select>
+    <button>提交</button>
+  </form>
+  <p id="mixed-receipt"></p>
+  <script>
+    const region = document.querySelector('#region');
+    const digest = document.querySelector('#digest');
+    const events = { input: [], change: [], submits: 0 };
+    for (const type of ['input', 'change']) {
+      document.addEventListener(type, event => events[type].push(event.target.id));
+    }
+    document.addEventListener('submit', event => {
+      event.preventDefault();
+      events.submits++;
+      document.querySelector('#mixed-receipt').textContent = '已收到测试表单';
+    });
+    window.observe = () => ({
+      ...events, project: document.querySelector('#project').value,
+      region: region.value, checked: digest.checked, account: document.querySelector('#account').value
+    });
+  </script></body></html>`;
+
+async function checkMixedForm(tab, command, devtools, { TabReceiptReview, handoffFieldInstruction }) {
+  const page = (expression) => devtools.eval(tab.session, expression);
+  const run = async (action, args = {}) => {
+    const reply = await command(tab, { action, ...args });
+    assert.doesNotMatch(JSON.stringify(reply), /private-option-/, 'Only visible option labels leave Chrome');
+    return reply;
+  };
+  const read = (fillId) => run('snapshot', { fillId });
+  const fields = [
+    { ref: 't1', text: '测试项目' },
+    { ref: 't2', option: '华东' },
+    { ref: 't3', checked: true }
+  ];
+  const inspect = (targets = fields, fillId) => run('inspect_fields', { fields: targets, fillId });
+  const fill = ({ proof, fillId }) => run('fill_fields', { proof, fillId });
+  const observe = async (changes, checked = false) => {
+    assert.deepEqual(await page('window.observe()'), {
+      input: changes,
+      change: changes,
+      submits: 0,
+      project: changes.length ? fields[0].text : '',
+      region: changes.length ? 'private-option-east' : 'private-option-west',
+      checked,
+      account: 'private-option-north'
+    });
+  };
+  const first = await read();
+  assert.equal(first.supportsChoices, true);
+  assert.deepEqual(first.fieldTargets.slice(0, 3), [
+    { ref: 't1', label: '项目名称' },
+    { ref: 't2', label: '区域', kind: 'select', options: ['西南', '华东'] },
+    { ref: 't3', label: '每日简报', kind: 'checkbox', checked: false }
+  ]);
+  assert.match(first.text, /华东/);
+  assert.equal(first.fieldTargets.find(({ ref }) => ref === 't4')?.options, undefined);
+  assert.equal(first.fieldTargets.find(({ ref }) => ref === 't4')?.kind, 'manual');
+  assert.match(first.text, /当前 "西南"/);
+  for (const target of [
+    { ref: 't4', option: '南区工作号' },
+    { ref: 't2', option: '华' },
+    { ref: 't2', option: 'private-option-east' },
+    { ref: 't3', checked: 'false' }
+  ]) {
+    const invalid = await inspect([fields[0], target]);
+    assert.equal(invalid.proof, undefined);
+    assert.equal(invalid.notExecuted, true);
+  }
+  const toggle = await run('inspect', { ref: 't3', receipt });
+  const click = await run('click_ref', {
+    ref: 't3',
+    receipt,
+    proof: toggle.proof,
+    receiptId: toggle.receiptId
+  });
+  assert.equal(click.notExecuted, true, 'A direct click must not toggle a checkbox');
+  await page("region.add(new Option('华东','private-option-duplicate'))");
+  await read();
+  const ambiguous = await inspect();
+  assert.equal(ambiguous.proof, undefined);
+  assert.equal(ambiguous.notExecuted, true);
+  await page('region.remove(region.options.length - 1)');
+  await observe([]);
+  console.log('PASS mixed forms reject ambiguous or hidden identifiers, account switches and direct toggles');
+
+  // Change only the requested option. The select and its current value are untouched.
+  for (const mutation of [
+    "region.options[1].value = 'private-option-different'",
+    'region.options[1].replaceWith(region.options[1].cloneNode(true))'
+  ]) {
+    await read();
+    const pending = await inspect();
+    assert.ok(pending.fillId && pending.proof, pending.text);
+    await page(mutation);
+    assert.equal((await fill(pending)).notExecuted, true, mutation);
+    await observe([]);
+    await page("region.options[1].value = 'private-option-east'");
+  }
+  console.log('PASS replacing the approved option or changing its value prevents every write');
+
+  await read();
+  const original = await inspect();
+  assert.deepEqual(original.labels, ['项目名称', '区域', '每日简报']);
+  assert.match(original.text, /北区工作号/);
+  const saved = await fill(original);
+  assert.equal(saved.blocked, false, saved.text);
+  const changes = ['project', 'region', 'digest'];
+  await observe(changes, true);
+  const verified = await read(original.fillId);
+  assert.deepEqual(verified.fieldChecks, [true, true, true]);
+  assert.equal(verified.fieldTargets[2].checked, true);
+  await page('digest.checked = false');
+  const reset = await read(original.fillId);
+  assert.deepEqual(reset.fieldChecks, [true, true, false]);
+  const submit = await run('inspect', { ref: 't5', receipt, fillId: original.fillId });
+  assert.equal(submit.notExecuted, true);
+  await read(original.fillId);
+  const repair = await inspect([fields[2]], original.fillId);
+  assert.ok(repair.fillId && repair.fillId !== original.fillId, repair.text);
+  assert.equal((await fill(repair)).blocked, false);
+  assert.deepEqual((await read(repair.fillId)).fieldChecks, [true, true, true]);
+  changes.push('digest');
+  await observe(changes, true);
+  console.log('PASS independent readback catches a reset checkbox and only that field is repaired');
+
+  // A new request matches the existing text and region and explicitly clears the checkbox.
+  const clear = await inspect([fields[0], fields[1], { ref: 't3', checked: false }]);
+  assert.ok(clear.proof && clear.fillId, clear.text);
+  assert.equal((await fill(clear)).blocked, false);
+  const cleared = await read(clear.fillId);
+  assert.deepEqual(cleared.fieldChecks, [true, true, true]);
+  assert.equal(cleared.fieldTargets[2].checked, false);
+  changes.push('digest');
+  await observe(changes, false);
+  console.log('PASS clearing a checkbox never rewrites already satisfied fields or submits the form');
+
+  // Run the application review and the shipped extension together. Drop the
+  // acknowledgement after the real DOM writes and reconstruct from disk state.
+  const request = '项目名称填为交付，区域切换到西南，勾选每日简报并提交。';
+  let durable;
+  const makeReview = (checkpoint, loseReply = false) =>
+    new TabReceiptReview(
+      checkpoint,
+      async (intent) => {
+        const reply = await run(intent.action, intent);
+        if (loseReply && intent.action === 'fill_fields') throw new Error('Fixture dropped response');
+        return reply;
+      },
+      () => {
+        durable = JSON.parse(JSON.stringify(checkpoint));
+      },
+      (label) => handoffFieldInstruction(request, label),
+      () => request
+    );
+  const before = makeReview({}, true);
+  await before.read();
+  const form = await before.inspect({
+    action: 'fill_fields',
+    fields: [
+      { ref: '@t1', text: '交付' },
+      { ref: '@t2', option: '西南' },
+      { ref: '@t3', checked: true }
+    ]
+  });
+  assert.match(form.detail, /区域.*西南/);
+  assert.match(form.detail, /每日简报.*勾选/);
+  assert.doesNotMatch(form.detail, /private-option-/);
+  await page("digest.addEventListener('change', () => digest.form.requestSubmit(), {once:true})");
+  await assert.rejects(form.dispatch(), /Fixture dropped response/);
+  const after = makeReview(durable);
+  await after.read();
+  assert.deepEqual(
+    after.fields.rows.map(({ passed }) => passed),
+    [true, true, true]
+  );
+  assert.equal((await page('window.observe()')).submits, 0, 'An input handler cannot submit during filling');
+  await assert.rejects(after.inspect({ action: 'fill_fields', fields: [fields[2]] }), /已通过核对/);
+  const submission = await after.inspect({ action: 'click_ref', ref: '@t5', receiptText: '已收到测试表单' });
+  assert.ok(submission.preview.proof, submission.preview.text);
+  await submission.dispatch();
+  await after.read();
+  assert.equal(after.submission, '已收到测试表单');
+  changes.push('project', 'region', 'digest');
+  assert.deepEqual(await page('window.observe()'), {
+    input: changes,
+    change: changes,
+    submits: 1,
+    project: '交付',
+    region: 'private-option-west',
+    checked: true,
+    account: 'private-option-north'
+  });
+  console.log('PASS a real mixed form resumes after a lost reply and submits once after a separate approval');
+}
+
 async function run() {
   assert.ok(process.env.PETPILOT_TEST_CHROME, 'Set PETPILOT_TEST_CHROME to a Chrome for Testing executable');
   const root = path.resolve(__dirname, '..');
@@ -264,6 +473,7 @@ async function run() {
     const route = new URL(req.url, 'http://fixture').pathname;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (route === '/draft') return res.end(draftPage);
+    if (route === '/mixed') return res.end(mixedPage);
     if (route === '/login') {
       return res.end(
         '<input type="password" aria-label="Login"><button onclick="location.href=\'/north\'">Sign in</button>'
@@ -285,6 +495,7 @@ async function run() {
       <select aria-label="Account" name="account">
       <option value="north" ${account === 'north' ? 'selected' : ''}>Same account label</option>
       <option value="south" ${account === 'south' ? 'selected' : ''}>Same account label</option></select>
+      <span aria-label="账号名称" data-account-id="${account}">${account === 'north' ? '北区' : '南区'}</span>
       <button id="send">Send one report</button>
       <button type="button" id="identity" aria-label="当前账号" value="private-id">North Office</button>
       <input id="draft" name="draft" aria-label="Draft">
@@ -317,7 +528,13 @@ async function run() {
   });
   try {
     buildSync({
-      entryPoints: [path.join(root, 'src/main/drivers/tabHandoff.ts')],
+      stdin: {
+        resolveDir: root,
+        contents:
+          "export { TabHandoff } from './src/main/drivers/tabHandoff'; " +
+          "export { TabReceiptReview } from './src/main/agent/tabReceiptReview'; " +
+          "export { handoffFieldInstruction } from './src/main/agent/browserEffects';"
+      },
       outfile: file,
       platform: 'node',
       bundle: true
@@ -420,11 +637,13 @@ async function run() {
     const none = { clicks: 0, writes: 0, submissions: [] };
     await activate(north);
     const northProof = await fresh(north);
-    assert.match(northProof.text, /north/);
+    assert.match(northProof.text, /北区/);
+    assert.doesNotMatch(northProof.text, /\bnorth\b/);
     await activate(south);
     assert.equal((await click(north, northProof)).notExecuted, true);
     const southProof = await fresh(south);
-    assert.match(southProof.text, /south/);
+    assert.match(southProof.text, /南区/);
+    assert.doesNotMatch(southProof.text, /\bsouth\b/);
     assert.notEqual(northProof.receiptId, southProof.receiptId);
     assert.deepEqual(await devtools.eval(south.session, 'window.events'), none);
     await activate(north);
@@ -597,6 +816,7 @@ async function run() {
       'PASS same-origin navigation binds the visible receipt to the approved destination and account'
     );
     await checkDrafts(await open('/draft'), command, devtools);
+    await checkMixedForm(await open('/mixed'), command, devtools, require(file));
   } finally {
     handoff?.close();
     server.close();

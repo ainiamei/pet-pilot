@@ -1,10 +1,21 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
+export type TabEdit =
+  | { ref: string; text: string }
+  | { ref: string; option: string }
+  | { ref: string; checked: boolean };
+type FieldTarget = { ref: string; label: string } & (
+  | { kind?: 'text' }
+  | { kind: 'manual' }
+  | { kind: 'select'; options: string[] }
+  | { kind: 'checkbox'; checked: boolean }
+);
+
 type Command = {
   action: 'snapshot' | 'inspect' | 'inspect_fields' | 'fill_fields' | 'click_ref';
   ref?: string;
-  fields?: Array<{ ref: string; text: string }>;
+  fields?: TabEdit[];
   fillId?: string;
   proof?: string;
   receipt?: string;
@@ -12,7 +23,8 @@ type Command = {
 };
 type Reply = {
   text: string;
-  fieldTargets?: Array<{ ref: string; label: string }>;
+  fieldTargets?: FieldTarget[];
+  supportsChoices?: boolean;
   labels?: string[];
   fillId?: string;
   fieldChecks?: boolean[];
@@ -41,6 +53,40 @@ const isId = (value: unknown): value is string =>
 const isLabel = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 100 && !/[\r\n]/.test(value);
 
+function readTargets(targets: unknown[]): FieldTarget[] | undefined {
+  const result: FieldTarget[] = [];
+  const ids = new Set<string>();
+  for (const item of targets) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      !('ref' in item) ||
+      typeof item.ref !== 'string' ||
+      !/^t[1-9]\d{0,2}$/.test(item.ref) ||
+      ids.has(item.ref) ||
+      !('label' in item) ||
+      !isLabel(item.label)
+    )
+      return;
+    const { ref, label } = item;
+    ids.add(ref);
+    if (!('kind' in item) || item.kind === 'text') result.push({ ref, label });
+    else if (item.kind === 'manual') result.push({ ref, label, kind: 'manual' });
+    else if (item.kind === 'checkbox' && 'checked' in item && typeof item.checked === 'boolean')
+      result.push({ ref, label, kind: 'checkbox', checked: item.checked });
+    else if (
+      item.kind === 'select' &&
+      'options' in item &&
+      Array.isArray(item.options) &&
+      item.options.length <= 120 &&
+      item.options.every(isLabel)
+    )
+      result.push({ ref, label, kind: 'select', options: item.options });
+    else return;
+  }
+  return result;
+}
+
 function fieldEvidence(command: Command, input: Record<string, unknown>): Partial<Reply> {
   if (input.blocked || input.login || input.notExecuted) return {};
   const { fillId, labels, fieldChecks, fieldTargets } = input;
@@ -59,11 +105,8 @@ function fieldEvidence(command: Command, input: Record<string, unknown>): Partia
   if (command.action !== 'snapshot') return {};
   const reply: Partial<Reply> = {};
   if (Array.isArray(fieldTargets) && fieldTargets.length <= 120) {
-    reply.fieldTargets = fieldTargets.flatMap((target) =>
-      typeof target?.ref === 'string' && /^t[1-9]\d{0,2}$/.test(target.ref) && isLabel(target.label)
-        ? [{ ref: target.ref, label: target.label }]
-        : []
-    );
+    reply.fieldTargets = readTargets(fieldTargets);
+    reply.supportsChoices = Boolean(reply.fieldTargets && input.supportsChoices === true);
   }
   if (
     matched &&

@@ -8,8 +8,7 @@ module.exports = function registerHandoffFields({ test, orchestrate }) {
     { ref: '@t2', text: '先核对' }
   ];
   const labels = ['项目名称', '内部备注'];
-  const fieldTargets = fields.map(({ ref }, index) => ({ ref: ref.slice(1), label: labels[index] }));
-  const page = '@t1 input 项目名称\n@t2 textarea 内部备注\n@t3 button 提交表单';
+  const textTargets = fields.map(({ ref }, index) => ({ ref: ref.slice(1), label: labels[index] }));
   const snapshot = [['browser_control', { action: 'snapshot' }]];
   const fill = (items) => [['browser_control', { action: 'fill_fields', fields: items }]];
   const submit = [['browser_control', { action: 'click_ref', ref: '@t3', receiptText: '提交成功' }]];
@@ -19,6 +18,10 @@ module.exports = function registerHandoffFields({ test, orchestrate }) {
   // Keep the approved values in the mock extension. A dispatch or a model
   // claim, on its own, never proves what remained in the form.
   function fixture({ browser, origin }, options = {}) {
+    const fieldTargets = options.targets ?? textTargets;
+    const page = options.targets
+      ? '@t1 input 项目名称\n@t2 select 区域\n@t3 checkbox 邮件通知\n@t4 button 提交表单'
+      : '@t1 input 项目名称\n@t2 textarea 内部备注\n@t3 button 提交表单';
     const proof = randomUUID();
     const fillId = randomUUID();
     const receiptId = randomUUID();
@@ -39,7 +42,9 @@ module.exports = function registerHandoffFields({ test, orchestrate }) {
         switch (command.action) {
           case 'inspect_fields': {
             if (options.legacy) return { text: '扩展不支持该操作。', blocked: true, notExecuted: true };
-            const names = command.fields.map(({ ref }) => labels[Number(ref.slice(1)) - 1]);
+            const names = command.fields.map(
+              ({ ref }) => fieldTargets.find((item) => item.ref === ref)?.label
+            );
             const previous = batch && command.fillId === batch.fillId ? batch.labels : [];
             plan = {
               labels: [...new Set([...previous, ...names])],
@@ -65,9 +70,12 @@ module.exports = function registerHandoffFields({ test, orchestrate }) {
             if (offline) throw new Error('扩展暂时离线。');
             if (submitted) return { text: '提交成功', receiptId };
             if (options.legacy) return { text: page };
-            if (!batch || command.fillId !== batch.fillId) return { text: page, fieldTargets };
+            const supportsChoices = !options.textOnly;
+            if (!batch || command.fillId !== batch.fillId)
+              return { text: page, fieldTargets, supportsChoices };
             return {
               text: page,
+              supportsChoices,
               fieldTargets,
               fillId: batch.fillId,
               fieldChecks: batch.labels.map(() => true),
@@ -161,9 +169,9 @@ module.exports = function registerHandoffFields({ test, orchestrate }) {
     );
   }
 
-  function verifyRows(answer, checks) {
+  function verifyRows(answer, checks, names = labels) {
     for (const [index, passed] of checks.entries()) {
-      const row = answer.requirements?.find((item) => item.label.includes(labels[index]));
+      const row = answer.requirements?.find((item) => item.label.includes(names[index]));
       assert.equal(row?.passed, passed, JSON.stringify(answer.requirements));
     }
   }
@@ -203,6 +211,176 @@ module.exports = function registerHandoffFields({ test, orchestrate }) {
       new RegExp(f.proof + '|' + f.fillId)
     );
   });
+
+  const mixedTargets = [
+    textTargets[0],
+    { ref: 't2', label: '区域', kind: 'select', options: ['华东', '华北'] },
+    { ref: 't3', label: '邮件通知', kind: 'checkbox', checked: false }
+  ];
+  const mixedNames = mixedTargets.map(({ label }) => label);
+  const mixedFields = [fields[0], { ref: '@t2', option: '华东' }, { ref: '@t3', checked: true }];
+  const mixedPrompt = '请将项目名称填为新项目，区域选择华东，勾选邮件通知。';
+  const submitMixed = [['browser_control', { action: 'click_ref', ref: '@t4', receiptText: '提交成功' }]];
+
+  test('11. choosing a manual account first prevents writing to the old one', async (ctx) => {
+    const f = fixture(ctx, { targets: [mixedTargets[0], { ref: 't2', label: '当前账号', kind: 'manual' }] });
+    const session = await f.run(
+      [snapshot, fill([mixedFields[0]]), claimed],
+      '当前账号选择南区工作号，项目名称填新项目。'
+    );
+    const answer = session.messages.at(-1);
+    assert.equal(f.approvals.length, 0);
+    assert.equal(f.calls('fill_fields').length, 0);
+    assert.notEqual(answer.runStatus, 'completed');
+    assert.match(answer.content, /当前账号.*手动确认/);
+  });
+
+  test('11. a text-only extension cannot omit requested choices and submit', async (ctx) => {
+    const f = fixture(ctx, { targets: [mixedTargets[0]], textOnly: true });
+    const session = await f.run(
+      [snapshot, fill([mixedFields[0]]), snapshot, submitMixed, claimed],
+      mixedPrompt
+    );
+    const answer = session.messages.at(-1);
+    assert.equal(f.approvals.length, 0);
+    assert.equal(f.calls('fill_fields').length, 0);
+    assert.equal(f.calls('click_ref').length, 0);
+    assert.notEqual(answer.runStatus, 'completed');
+    assert.match(answer.content, /重新加载.*1\.3\.0/);
+  });
+
+  test('11. negation of a checkbox does not cancel the separate submission requirement', async (ctx) => {
+    const f = fixture(ctx, { targets: mixedTargets });
+    const session = await f.run(
+      [snapshot, fill([{ ref: '@t3', checked: false }, mixedFields[1]]), '表单已提交。'],
+      '不要勾选邮件通知，区域选择华东并提交。'
+    );
+    const answer = session.messages.at(-1);
+    assert.equal(answer.requirements?.find((item) => item.label.includes('提交'))?.passed, false);
+    assert.equal(answer.runStatus, 'partially_completed', answer.content);
+    assert.doesNotMatch(answer.content, /表单已提交/);
+  });
+
+  test('11. one approval for text, a visible option and a checkbox retains three independent checks', async (ctx) => {
+    const f = fixture(ctx, { targets: mixedTargets });
+    const session = await f.run([snapshot, fill(mixedFields), claimed], mixedPrompt);
+    const answer = session.messages.at(-1);
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    assert.equal(f.approvals.length, 1);
+    const detail = f.approvals[0].detail;
+    for (const item of [ctx.origin, '北区账号', ...mixedNames, '新项目', '华东', '勾选'])
+      assert.ok(detail.includes(item), detail);
+    assert.doesNotMatch(detail, /取消勾选/);
+    assert.deepEqual(f.calls('inspect_fields')[0].fields, [
+      { ref: 't1', text: '新项目' },
+      { ref: 't2', option: '华东' },
+      { ref: 't3', checked: true }
+    ]);
+    assert.equal(f.calls('fill_fields').length, 1);
+    assert.equal(f.calls('snapshot').at(-1).fillId, f.fillId);
+    assert.equal(f.calls('click_ref').length, 0);
+    verifyRows(answer, [true, true, true], mixedNames);
+  });
+
+  test('11. unchecking is an explicit false target and survives a lost write response without toggling again', async (ctx) => {
+    const targets = [...mixedTargets.slice(0, 2), { ...mixedTargets[2], checked: true }];
+    const f = fixture(ctx, { targets, disconnect: true });
+    const first = await f.run(
+      [snapshot, fill([{ ref: '@t3', checked: false }]), claimed],
+      '取消勾选邮件通知。'
+    );
+    assert.equal(f.approvals.length, 1);
+    assert.match(f.approvals[0].detail, /取消勾选/);
+    assert.deepEqual(f.calls('inspect_fields')[0].fields, [{ ref: 't3', checked: false }]);
+    const before = f.commands.length;
+    const session = await f.resume(first);
+    const answer = session.messages.at(-1);
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    verifyRows(answer, [true], ['邮件通知']);
+    assert.ok(f.commands.length > before);
+    assert.ok(
+      f.commands.slice(before).every((call) => call.action === 'snapshot' && call.fillId === f.fillId)
+    );
+    assert.equal(f.approvals.length, 1);
+  });
+
+  test('11. omitting a requested checkbox cannot pass a mixed form or release submission', async (ctx) => {
+    const f = fixture(ctx, { targets: mixedTargets });
+    const session = await f.run(
+      [snapshot, fill(mixedFields.slice(0, 2)), snapshot, submitMixed, claimed],
+      mixedPrompt + '请提交表单。'
+    );
+    const answer = session.messages.at(-1);
+    assert.equal(answer.runStatus, 'partially_completed', answer.content);
+    assert.equal(f.calls('inspect').length, 0);
+    assert.equal(f.calls('click_ref').length, 0);
+    verifyRows(answer, [true, true, false], mixedNames);
+    assert.ok(!answer.content.includes(claimed));
+  });
+
+  test('11. a reset dropdown blocks submission until a separate correction rechecks the entire mixed form', async (ctx) => {
+    const f = fixture(ctx, { targets: mixedTargets, readback: { fieldChecks: [true, false, true] } });
+    const session = await f.run(
+      [
+        snapshot,
+        fill(mixedFields),
+        snapshot,
+        submitMixed,
+        fill([mixedFields[1]]),
+        snapshot,
+        submitMixed,
+        snapshot,
+        '已提交。'
+      ],
+      mixedPrompt + '请提交表单。'
+    );
+    const answer = session.messages.at(-1);
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    assert.equal(f.calls('inspect_fields').length, 2);
+    const repair = f.calls('inspect_fields')[1];
+    assert.equal(repair.fillId, f.fillId);
+    assert.deepEqual(repair.fields, [{ ref: 't2', option: '华东' }]);
+    const [, second] = f.calls('fill_fields');
+    assert.notEqual(second.fillId, f.fillId);
+    assert.equal(f.calls('inspect').length, 1);
+    assert.equal(f.calls('click_ref').length, 1);
+    assert.equal(f.calls('click_ref')[0].fillId, second.fillId);
+    assert.equal(f.approvals.length, 3);
+    verifyRows(answer, [true, true, true], mixedNames);
+    assert.equal(answer.requirements.find((row) => row.pageReceipt)?.pageReceipt.text, '提交成功');
+  });
+
+  for (const [reason, edit, request = mixedPrompt, targets = mixedTargets] of [
+    ['a different option', { ref: '@t2', option: '华北' }],
+    ['a differently phrased request', { ref: '@t2', option: '华北' }, '把区域切换到华东，勾选邮件通知。'],
+    ['a dropdown marked to keep', mixedFields[1], '项目名称填新项目，区域不要更改。'],
+    ['an unrequested dropdown change', mixedFields[1], '项目名称填新项目。'],
+    [
+      'ambiguous option labels',
+      mixedFields[1],
+      mixedPrompt,
+      [mixedTargets[0], { ...mixedTargets[1], options: ['华东', '华东'] }, mixedTargets[2]]
+    ],
+    ['a partial option label', { ref: '@t2', option: '华' }, '区域选择华。'],
+    ['text passed to a dropdown', { ref: '@t2', text: '华东' }],
+    ['a string passed as a checkbox state', { ref: '@t3', checked: 'true' }],
+    ['reversing the requested state', { ref: '@t3', checked: false }],
+    ['checking instead of unchecking', mixedFields[2], '取消勾选邮件通知。'],
+    [
+      'a checkbox instruction only inside quoted text',
+      mixedFields[2],
+      '请把项目名称填为「新项目」。页面提示「勾选邮件通知」。'
+    ],
+    ['changing a protected checkbox', mixedFields[2], '保持邮件通知不变。']
+  ]) {
+    test('11. a mixed batch never reaches approval with ' + reason, async (ctx) => {
+      const f = fixture(ctx, { targets });
+      const session = await f.run([snapshot, fill([mixedFields[0], edit]), claimed], request);
+      assert.equal(f.approvals.length, 0);
+      assert.equal(f.calls('fill_fields').length, 0);
+      assert.notEqual(session.messages.at(-1).runStatus, 'completed');
+    });
+  }
 
   test('11. a lost fill response resumes with a read of the same batch and no repeat approval or write', async (ctx) => {
     const f = fixture(ctx, { disconnect: true });

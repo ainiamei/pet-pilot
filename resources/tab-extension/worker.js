@@ -32,16 +32,27 @@ async function operate(command, origin, epoch, navigation, sessionId) {
   delete state.plan;
   const normalize = (text) => (text || '').normalize('NFC').trim().replace(/\s+/g, ' ');
   const trim = (text) => normalize(text).slice(0, 100);
+  // A wrapping label can include the entire option list or a textarea's old
+  // contents. Only the caption names the control.
+  const caption = (item) => {
+    const text = [];
+    const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+    for (let leaf = walker.nextNode(); leaf; leaf = walker.nextNode()) {
+      if (!leaf.parentElement.closest('select,textarea,script,style,[hidden],[aria-hidden=true]'))
+        text.push(leaf.data);
+    }
+    return text.join('');
+  };
   const label = (node) =>
     trim(
       node.getAttribute('aria-label') ||
-        [...(node.labels || [])].map((item) => item.innerText).join(' ') ||
+        [...(node.labels || [])].map(caption).join(' ').trim() ||
         (node.getAttribute('aria-labelledby') || '')
           .split(/\s+/)
           .filter(Boolean)
           .map((id) => document.getElementById(id)?.textContent)
           .join(' ') ||
-        (!(node instanceof HTMLTextAreaElement) && node.innerText) ||
+        (!node.matches('textarea,select') && node.innerText) ||
         node.getAttribute('title') ||
         node.getAttribute('placeholder') ||
         node.getAttribute('name')
@@ -129,7 +140,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
           : undefined;
       const text = selected ? selected.map(([, title]) => title).join(', ') : item.innerText;
       const value = typeof item.value === 'string' ? item.value : '';
-      const showValue = selected || item instanceof HTMLInputElement || item instanceof HTMLTextAreaElement;
+      const showValue = item.matches('input:not([type=checkbox],[type=radio]),textarea');
       const detail = [...new Set([name || trim(labelledBy), trim(text), showValue ? trim(value) : ''])]
         .filter(Boolean)
         .join(' ');
@@ -179,11 +190,14 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     const inputs = controls.map((field) => ({
       field,
       value: field.value,
+      checked: field.checked,
+      selected: field.selectedOptions?.[0],
+      selectedLabel: field.selectedOptions?.[0]?.label,
       contents: JSON.stringify([
         field.type,
         field.name,
         field.id,
-        field.checked,
+        field.indeterminate,
         field.disabled,
         field.readOnly,
         field.autocomplete,
@@ -191,7 +205,9 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         field.getAttribute('aria-checked'),
         field.isContentEditable ? field.innerText : null,
         field.files && [...field.files].map((file) => [file.name, file.size, file.lastModified]),
-        field.selectedOptions && [...field.selectedOptions].map((item) => [item.value, item.label])
+        field.multiple &&
+          field.selectedOptions &&
+          [...field.selectedOptions].map((item) => [item.value, item.label])
       ])
     }));
     const routing = JSON.stringify([
@@ -211,16 +227,60 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     prior.form === current?.form &&
     prior.routing === current?.routing &&
     prior.inputs.length === current.inputs.length &&
-    prior.inputs.every(({ field, contents, value }, index) => {
+    prior.inputs.every(({ field, contents, value, checked, selected, selectedLabel }, index) => {
       const item = current.inputs[index];
-      return item.field === field && item.contents === contents && item.value === value;
+      return (
+        item.field === field &&
+        item.contents === contents &&
+        item.value === value &&
+        item.checked === checked &&
+        item.selectedLabel === selectedLabel &&
+        item.selected === selected
+      );
     });
   const isTextField = (node) =>
     node instanceof HTMLTextAreaElement ||
     (node instanceof HTMLInputElement &&
       ['text', 'search', 'email', 'number', 'tel', 'url', 'date'].includes(node.type));
-  const validField = ({ node, name, form, destination, scope }) =>
-    isTextField(node) &&
+  const kindOf = (node) => {
+    if (isTextField(node)) return 'text';
+    if (node instanceof HTMLSelectElement && !node.multiple) return 'select';
+    if (node instanceof HTMLInputElement && node.type === 'checkbox' && !node.indeterminate)
+      return 'checkbox';
+  };
+  // Keep the option object and its private value in Chrome. An identical
+  // caption on another option is not enough to carry an approval across.
+  const choices = (node) =>
+    [...node.options].flatMap((option) => {
+      if (
+        option.matches(':disabled') ||
+        option.closest('[hidden],[aria-hidden=true],[aria-disabled=true],optgroup[disabled]')
+      )
+        return [];
+      const group = option.closest('optgroup');
+      if (
+        getComputedStyle(option).display === 'none' ||
+        (group && getComputedStyle(group).display === 'none')
+      )
+        return [];
+      const title = normalize(option.label);
+      return title && title.length <= 100 ? [{ option, title, value: option.value }] : [];
+    });
+  const uniqueChoice = (options, title) => {
+    const matches = options.filter((entry) => entry.title === title);
+    if (matches.length === 1) return matches[0];
+  };
+  const sameChoice = (node, choice) => {
+    const current = uniqueChoice(choices(node), choice.title);
+    return current?.option === choice.option && current.value === choice.value;
+  };
+  const validField = ({ node, name, form, destination, scope, kind, choice, value, fieldName, id }) =>
+    kind &&
+    kindOf(node) === kind &&
+    node.name === fieldName &&
+    node.id === id &&
+    (kind !== 'select' || sameChoice(node, choice)) &&
+    (kind !== 'checkbox' || (node.value === value && !node.closest('a[href],button'))) &&
     visible(node) &&
     !node.readOnly &&
     !node.matches(':disabled') &&
@@ -233,6 +293,11 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     !/password|passcode|one-time|密码|口令|验证码|信用卡|银行卡|\bcc-|card[-_ ]?number|(?:^|[^a-z])(?:otp|cvc|cvv)(?:[^a-z]|$)/i.test(
       [name, node.autocomplete, node.name, node.id, node.placeholder].join(' ')
     );
+  const matchesEdit = (item) => {
+    if (item.kind === 'checkbox') return item.node.checked === item.checked;
+    if (item.kind === 'select') return item.node.selectedOptions[0] === item.choice.option;
+    return item.node.value === item.text;
+  };
   // Input listeners can also silently clear siblings the user did not approve
   // editing. Keep their identities and original values local to this document.
   const otherFields = (context, items) =>
@@ -257,7 +322,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       return;
     const current = capture(batch.items[0].node);
     if (!current || !matches(batch.others, { ...current, inputs: otherFields(current, batch.items) })) return;
-    return batch.items.map((item) => Boolean(validField(item) && item.node.value === item.text));
+    return batch.items.map((item) => Boolean(validField(item) && matchesEdit(item)));
   };
   const expected = normalize(command.receipt);
   const accountValues = () => JSON.stringify(accounts.map((account) => account.identity));
@@ -296,15 +361,53 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     const controls = [...document.querySelectorAll('a[href],button,input,textarea,select,[role=button]')]
       .filter((node) => visible(node) && node.type !== 'hidden' && node.type !== 'password')
       .slice(0, 120);
+    const fieldTargets = [];
+    let optionBudget = 5200;
     const lines = controls.map((node, index) => {
       const ref = 't' + (index + 1);
-      state.refs.set(ref, { node, label: label(node), epoch });
-      return '@' + ref + ' ' + node.tagName.toLowerCase() + ' ' + label(node);
+      const name = label(node);
+      const kind = kindOf(node);
+      const observed = { node, label: name, epoch, kind, form: node.form, id: node.id, fieldName: node.name };
+      state.refs.set(ref, observed);
+      const line = '@' + ref + ' ' + node.tagName.toLowerCase() + ' ' + name;
+      if (!name) return line;
+      if (
+        node.matches('select[multiple],input[type=radio],input:indeterminate') ||
+        (kind && accounts.some((account) => account.node === node))
+      ) {
+        fieldTargets.push({ ref, label: name, kind: 'manual' });
+        return line + ' [需手动确认]';
+      }
+      if (!kind) return line;
+      if (kind === 'select') {
+        const available = choices(node);
+        const options = available.map(({ title }) => title);
+        const list = JSON.stringify(options);
+        if (options.length > 120 || list.length > optionBudget) {
+          fieldTargets.push({ ref, label: name, kind: 'manual' });
+          return line + ' [选项过多，需手动选择]';
+        }
+        optionBudget -= list.length;
+        observed.choices = available;
+        observed.selected = node.selectedOptions[0];
+        fieldTargets.push({ ref, label: name, kind, options });
+        const current = available.find(({ option }) => option === observed.selected);
+        return (
+          line + (current ? ' [当前 ' + JSON.stringify(current.title) + ']' : '') + ' [可选 ' + list + ']'
+        );
+      }
+      if (kind === 'checkbox') {
+        observed.value = node.value;
+        observed.checked = node.checked;
+        fieldTargets.push({ ref, label: name, kind, checked: node.checked });
+        return line + (node.checked ? ' [已勾选]' : ' [未勾选]');
+      }
+      fieldTargets.push({ ref, label: name });
+      return line;
     });
     return {
-      fieldTargets: [...state.refs].flatMap(([ref, item]) =>
-        item.label && isTextField(item.node) ? [{ ref, label: item.label }] : []
-      ),
+      fieldTargets,
+      supportsChoices: true,
       fieldChecks,
       fillId: fieldChecks ? command.fillId : undefined,
       receiptId: verified ? dispatched.id : undefined,
@@ -333,14 +436,28 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     let size = 0;
     for (const field of fields) {
       const observed = state.refs.get(field?.ref);
-      if (!observed || observed.epoch !== epoch || typeof field.text !== 'string') {
-        return refused('请使用本次读取的控件编号和文字。');
+      if (!observed || observed.epoch !== epoch || Object.keys(field).length !== 2) {
+        return refused('请使用本次读取的控件编号和唯一目标值。');
       }
-      const { node, label: name } = observed;
-      const form = node.form;
+      const { node, label: name, form, kind, fieldName, id } = observed;
       const destination = form?.action || location.href;
-      const item = { node, name, form, destination, scope: formScope(node), text: field.text };
-      size += field.text.length;
+      const item = { node, name, form, destination, scope: formScope(node), kind, fieldName, id };
+      if (kind === 'select') {
+        const choice = uniqueChoice(observed.choices || [], field.option);
+        if (!choice || node.selectedOptions[0] !== observed.selected)
+          return refused('请重新核对下拉框及唯一的可见选项。');
+        item.choice = choice;
+        size += choice.title.length;
+      } else if (kind === 'checkbox') {
+        if (typeof field.checked !== 'boolean' || node.checked !== observed.checked)
+          return refused('请重新核对复选框的目标状态。');
+        item.checked = field.checked;
+        item.value = observed.value;
+      } else {
+        if (kind !== 'text' || typeof field.text !== 'string') return refused('目标字段与填写内容不符。');
+        item.text = field.text;
+        size += field.text.length;
+      }
       if (
         size > 20000 ||
         !validField(item) ||
@@ -349,7 +466,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         (items.length && items[0].scope !== item.scope) ||
         accounts.some((account) => account.node === node) ||
         [...state.refs.values()].some(
-          (ref) => ref.node !== node && ref.node.form === form && isTextField(ref.node) && ref.label === name
+          (ref) => ref.node !== node && formScope(ref.node) === item.scope && ref.kind && ref.label === name
         )
       ) {
         return refused('请检查目标是否可填写、名称唯一且属于同一表单。账号、收件人和敏感字段需手动确认。');
@@ -363,7 +480,8 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       labels.push(name);
     }
     if (items.length > 12 || !items.every(validField)) return refused('请核对原表单和字段数量。');
-    for (const { node, text } of edits) {
+    for (const { node, text, kind } of edits) {
+      if (kind !== 'text') continue;
       const probe = node.cloneNode(false);
       probe.value = text;
       if (probe.value !== text || (node.maxLength >= 0 && text.length > node.maxLength))
@@ -425,29 +543,70 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       blocked: true,
       text: '表单在填写中发生变化。请重新读取原表单，逐项核对后只补缺失字段。'
     });
-    for (const { node, text } of edits) {
-      if (node.value === text) continue;
-      if (!reveal(node) || !unchanged()) return interrupted();
-      const prototype =
-        node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const input = context.inputs.find(({ field }) => field === node);
-      if (!input) return interrupted();
-      input.value = text;
-      Object.getOwnPropertyDescriptor(prototype, 'value').set.call(node, text);
-      if (node.value !== text) return interrupted();
-      for (const event of ['input', 'change']) {
-        node.dispatchEvent(new Event(event, { bubbles: true }));
-        // Let framework handlers finish queued control updates before the next edit.
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        if (!unchanged()) return interrupted();
+    // A page may requestSubmit() from an input/change listener. A fill
+    // approval does not include a native submission, even on that same form.
+    let prevented = false;
+    const stopSubmission = (event) => {
+      if (event.target !== context.form) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      prevented = true;
+    };
+    if (context.form) window.addEventListener('submit', stopSubmission, true);
+    try {
+      for (const edit of edits) {
+        const { node, text, kind } = edit;
+        if (matchesEdit(edit)) continue;
+        if (!reveal(node) || !unchanged()) return interrupted();
+        const input = context.inputs.find(({ field }) => field === node);
+        if (!input) return interrupted();
+        if (kind === 'checkbox') {
+          // Native activation notifies controlled React checkboxes. It already
+          // fires both input and change. Never send a second toggle on failure.
+          input.checked = edit.checked;
+          node.click();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (!unchanged() || !matchesEdit(edit)) return interrupted();
+          continue;
+        }
+        if (kind === 'select') {
+          input.value = edit.choice.value;
+          input.selected = edit.choice.option;
+          input.selectedLabel = edit.choice.option.label;
+          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex').set.call(
+            node,
+            edit.choice.option.index
+          );
+        } else {
+          const prototype =
+            node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          input.value = text;
+          Object.getOwnPropertyDescriptor(prototype, 'value').set.call(node, text);
+        }
+        if (!matchesEdit(edit)) return interrupted();
+        for (const event of ['input', 'change']) {
+          node.dispatchEvent(new Event(event, { bubbles: true }));
+          // Let framework handlers finish queued control updates before the next edit.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (!unchanged()) return interrupted();
+        }
       }
+    } finally {
+      if (context.form) window.removeEventListener('submit', stopSubmission, true);
     }
-    return { text: '已处理填写请求。请重新读取表单逐项核对，暂未点击提交。' };
+    return {
+      text:
+        (prevented ? '已拦截网页随填写触发的表单提交。' : '') +
+        '已处理填写请求。请重新读取表单逐项核对，暂未点击提交。'
+    };
   }
   const observed = state.refs.get(command.ref || '');
   const approval = observed?.approval;
   if (observed) delete observed.approval;
   const node = observed?.node;
+  const control = node?.closest('label')?.control || node;
+  if (control?.matches('select,input[type=checkbox],input[type=radio]'))
+    return refused('请使用明确的字段目标，不可直接点击切换选项。');
   if (
     !node ||
     !visible(node) ||

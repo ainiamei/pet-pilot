@@ -106,7 +106,7 @@ import { matchRelevantAppSkills } from './appSkills';
 import { matchRecordedSkillByPrompt } from '../drivers/macroParameters';
 import { ModelRouter, type LLMStreamResult } from './modelRouter';
 import { actionPreview } from './actionApproval';
-import { BrowserEffectJournal, browserDraftOnly, draftFieldInstruction, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect } from './browserEffects';
+import { BrowserEffectJournal, browserDraftOnly, draftFieldInstruction, handoffFieldInstruction, DRAFT_SUBMISSION_BLOCKED, inspectBrowserEffect } from './browserEffects';
 import { reviewBrowserEvidence, sameEvidenceTarget, type EvidenceTarget } from './browserEvidenceReview';
 import { offlineBrowserField, readLabelledPageValue } from './offlineBrowserField';
 import { isDocumentFormat, resolveOfficeOutputPath } from '../export/documentExporter';
@@ -1172,20 +1172,22 @@ export class AgentOrchestrator {
     this.onPresenceChange({ phase: 'planning', statusText: chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
       const handoffOrigin = !restricted && !planModeActive && session.tabHandoffOrigin;
-      const fieldInstruction = (label: string) => {
+      const latestFieldInstruction = <T extends object>(parse: (text: string, label: string) => T | undefined, label: string) => {
         for (const note of steering.applied.reverse()) {
-          const update = draftFieldInstruction(note.text, label);
+          const update = parse(note.text, label);
           if (update) return { ...update, revision: note.id };
         }
-        return draftFieldInstruction(original.content, label);
+        return parse(original.content, label);
       };
+      const fieldInstruction = (label: string) => latestFieldInstruction(draftFieldInstruction, label);
       const tabReview = new TabReceiptReview(checkpoint, (command) => {
         const bridge = this.tabHandoff;
         if (!handoffOrigin || !bridge || bridge.origin(session.id) !== handoffOrigin) {
           throw new Error('请回到原浏览器标签页重新授权。');
         }
         return bridge.run(session.id, command, abortController.signal);
-      }, (reason) => saveCheckpoint(reason, undefined, undefined, true), fieldInstruction);
+      }, (reason) => saveCheckpoint(reason, undefined, undefined, true),
+      (label) => latestFieldInstruction(handoffFieldInstruction, label), () => steering.prompt(original.content));
       if (priorTabTask) {
         // A new task must never use an old submission to prove its own
         // success. Keep the original task's continuation on the new reply.
@@ -1780,12 +1782,14 @@ export class AgentOrchestrator {
       const availableTools = orderIntentTools([...baseTools.filter(({ function: { name } }) =>
         (!restricted || restrictedTools.has(name)) && (!handoffOrigin || handoffTools.has(name)) &&
         (name !== 'generate_image' || canDraw)).map((tool) => handoffOrigin && tool.function.name === 'browser_control' ? {
-          ...tool, function: { ...tool.function, description: '只操作授权的原标签页。先 snapshot 获取 @t 编号。同一表单多项用一次 fill_fields，字段为 ref、text。填写后 snapshot 核对，缺失时只补未通过项。填写不含提交。点击需另行审批并登记一行新回执，点击后 snapshot 核验。结果未明或已有回执都不要重复点击。',
+          ...tool, function: { ...tool.function, description: '只操作授权的原标签页。先 snapshot 获取 @t 编号。同一表单用一次 fill_fields，每项含 ref 和一个目标值。文本框用 text，单选下拉框用 option，复选框按用户明确要求用 checked。不要点击复选框。填写后 snapshot 核对，只补未通过项。填写不含提交。点击需另行审批并登记一行新回执，点击后 snapshot 核验。结果未明或已有回执都不要重复点击。',
             parameters: { type: 'object', required: ['action'], properties: {
               action: { type: 'string', enum: ['snapshot', 'fill_ref', 'fill_fields', 'click_ref'] },
               fields: { type: 'array', minItems: 1, maxItems: 12, items: {
-                type: 'object', required: ['ref', 'text'],
-                properties: { ref: { type: 'string' }, text: { type: 'string' } }
+                type: 'object', required: ['ref'], additionalProperties: false,
+                properties: { ref: { type: 'string' }, text: { type: 'string' },
+                  option: { type: 'string', description: '下拉选项的完整可见文字' },
+                  checked: { type: 'boolean', description: 'true 勾选，false 取消勾选' } }
               } },
               ref: { type: 'string' }, text: { type: 'string' }, receiptText: { type: 'string', description: '点击成功后应该新出现的同站可见文字' }
             } }
