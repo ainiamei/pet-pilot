@@ -664,6 +664,83 @@ async function checkReadOnly(tab, command, devtools, switchTabs) {
   );
 }
 
+async function checkPageExport(
+  tab,
+  command,
+  devtools,
+  { origin, scratch, parseTabExport, readTabPage, exportWorkbook, inspectOfficeFile }
+) {
+  const page = (expression) => devtools.eval(tab.session, expression);
+  const request = parseTabExport('把当前表格中状态为待发货的订单号和状态导出为待发货.xlsx');
+  assert.ok(request?.lookup, request?.clarification);
+  assert.equal(request.filename, '待发货.xlsx');
+  // Keep the visible matches out of ID order and make the hidden row match too.
+  await page(`{
+    const orders = document.querySelector('tbody');
+    orders.prepend(orders.lastElementChild);
+    orders.querySelector('tr[hidden]').cells[2].textContent = '待发货';
+  }`);
+  const signal = AbortSignal.timeout(25000);
+  const calls = [];
+  const read = (run) =>
+    readTabPage(request.lookup, origin, run, signal, (call) => void calls.push(call), undefined, {
+      spreadsheet: true
+    });
+  const answer = await read((action) => command(tab, action));
+  assert.equal(answer.reason, '');
+  assert.deepEqual(answer.matrix, [
+    ['订单号', '状态'],
+    ['A-19', '待发货'],
+    ['A-18', '待发货']
+  ]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].verification, 'readback');
+  assert.deepEqual(
+    answer.checks.map(({ passed, pageSource }) => passed && pageSource),
+    ['A-19', 'A-18'].map((id) => ({ origin, text: '订单号：' + id + ' | 状态：待发货' }))
+  );
+  const outputPath = path.join(scratch, request.filename);
+  const { data } = await exportWorkbook(
+    { markdown: answer.content, outputPath, expectedRows: answer.matrix },
+    { signal, store: { getWorkflowFile: () => path.join(scratch, 'test-flows.json') } }
+  );
+  assert.equal(data.rowCount, 2);
+  const { sheets } = await inspectOfficeFile(outputPath);
+  assert.equal(sheets.length, 1);
+  const { cells } = await inspectOfficeFile(outputPath, { sheet: sheets[0] });
+  assert.deepEqual(
+    cells.map(({ cell, value }) => [cell, value]),
+    [
+      ['A1', '订单号'],
+      ['B1', '状态'],
+      ['A2', 'A-19'],
+      ['B2', '待发货'],
+      ['A3', 'A-18'],
+      ['B3', '待发货']
+    ]
+  );
+  assert.ok(cells.every(({ formula }) => formula === undefined));
+  assert.doesNotMatch(
+    JSON.stringify({ answer, calls, sheets }),
+    /readId|followId|private-|excluded-|A-17|A-20|A-99|已发货|段落仿冒|备注|操作|ZX-781/
+  );
+  console.log('PASS a verified filtered page exports only the requested rows and columns to an Excel file');
+
+  // A previously excluded order enters the filter between the two real snapshots.
+  const changed = await read(async (action) => {
+    if (action.readId) await page("document.querySelector('#delivery').textContent='待发货'");
+    return command(tab, action);
+  });
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].status, 'error');
+  assert.match(changed.reason, /无法复核/);
+  assert.deepEqual(changed.checks, []);
+  assert.doesNotMatch(JSON.stringify({ changed, calls }), /readId|followId|private-|excluded-|A-\d+|\|/);
+  assert.deepEqual(await page('window.events'), { click: 0, submit: 0, input: 0, change: 0 });
+  assert.equal(await page("document.querySelector('#notes').value"), 'excluded-input');
+  console.log('PASS changed order status prevents a spreadsheet answer without clicking or editing controls');
+}
+
 async function run() {
   assert.ok(process.env.PETPILOT_TEST_CHROME, 'Set PETPILOT_TEST_CHROME to a Chrome for Testing executable');
   const root = path.resolve(__dirname, '..');
@@ -738,6 +815,9 @@ async function run() {
         contents:
           "export { TabHandoff } from './src/main/drivers/tabHandoff'; " +
           "export { parseTabLookup, readTabPage } from './src/main/agent/tabPageLookup'; " +
+          "export { parseTabExport } from './src/main/agent/tabExportIntent'; " +
+          "export { exportWorkbook } from './src/main/agent/chatTableExport'; " +
+          "export { inspectOfficeFile } from './src/main/office/officeFile'; " +
           "export { TabReceiptReview } from './src/main/agent/tabReceiptReview'; " +
           "export { handoffFieldInstruction } from './src/main/agent/browserEffects';"
       },
@@ -1074,6 +1154,7 @@ async function run() {
       await activate(south);
       await activate(readOnly);
     });
+    await checkPageExport(readOnly, command, devtools, { origin, scratch, ...require(file) });
   } finally {
     handoff?.close();
     server.close();

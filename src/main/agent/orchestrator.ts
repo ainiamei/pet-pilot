@@ -1,8 +1,11 @@
-import { chatTableRequest, exportWorkbook, tableDestination, tableSource } from './chatTableExport';
+import { chatTableRequest } from './chatTableExport';
 import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
-import { readTabPage, TabPageConversation } from './tabPageLookup';
+import { parseTabExport } from './tabExportIntent';
+import { runWorkbookTurn } from './workbookTurn';
+import type { PageRequest } from './tabLookupIntent';
+import { readTabPage, TabPageConversation, type TabReadOptions } from './tabPageLookup';
 import type { TabCommand } from './tabFieldReview';
 import { TabReceiptReview } from './tabReceiptReview';
 import { prepareOutputRevision, reconcileOutputChecks, recordExactWrite } from './outputRevisions';
@@ -929,16 +932,23 @@ export class AgentOrchestrator {
       (mode === 'auto' || mode === 'chat' || mode === 'safe_code') ? delimitedImageLookup(params, resolveTyped) : undefined;
     const mixedRead = !!lookup;
     const lookupOrigin = resume ? resume.pageLookupOrigin : session.tabHandoffOrigin;
-    const pageLookup = lookupOrigin && !restricted && !quoted && !imageRequest && !imagePreview &&
+    const pageEligible = lookupOrigin && !restricted && !quoted && !imageRequest && !imagePreview &&
       (mode === 'auto' || mode === 'computer_use') && !params.attachments?.length &&
-      (resume ? !resume.actionAttempted && !resume.steeringNotes?.length && !resume.handedOffAction : simpleRead)
-      ? this.tabConversation.resolve(session, lookupOrigin, previous?.content ?? params.prompt, Boolean(resume)) : undefined;
-    const tableExport = simpleRead && !quoted && !imageRequest && !imagePreview && !params.attachments?.length &&
+      (resume ? !resume.steeringNotes?.length && !resume.handedOffAction : simpleRead);
+    const pagePrompt = previous?.content ?? params.prompt;
+    const requestedExport = pageEligible && (!resume || resume.pageExport) ? parseTabExport(pagePrompt) : undefined;
+    // A saved export can never fall through to a model or be interpreted as a new write.
+    const tabExport = resume?.pageExport && (!requestedExport || (resume.actionAttempted && !resume.pageExport.publication))
+      ? { clarification: '未能核实原网页导出要求，未重复操作。请重新确认目标。' } : requestedExport;
+    const pageLookup = pageEligible && lookupOrigin && !resume?.actionAttempted && !tabExport
+      ? this.tabConversation.resolve(session, lookupOrigin, pagePrompt, Boolean(resume)) : undefined;
+    const tableExport = !tabExport && simpleRead && !quoted && !imageRequest && !imagePreview && !params.attachments?.length &&
       (mode === 'auto' || mode === 'computer_use') ? chatTableRequest(params.prompt) : undefined;
+    const savingTable = Boolean(tabExport || tableExport);
     const tableReply = tableExport ? session.messages.at(-1) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
-    const chatOnly = !tableExport && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const chatOnly = !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
@@ -1005,7 +1015,7 @@ export class AgentOrchestrator {
       session.checkpoint?.handedOffAction ? session.checkpoint : undefined;
     // A side question must not discard a form recovery or file review.
     const keepCheckpoint = !resume && !priorTabTask && session.checkpoint &&
-      (tableExport || (pageLookup && !session.checkpoint.pageLookupOrigin));
+      (savingTable || (pageLookup && (!session.checkpoint.pageLookupOrigin || session.checkpoint.pageExport)));
     if (!resume && !chatOnly && !imagePreview && !priorTabTask && !keepCheckpoint) {
       session.plan = [];
       delete session.checkpoint;
@@ -1034,6 +1044,8 @@ export class AgentOrchestrator {
       assistantMsg.assistedExecution = true;
     }
     const checkpoint: TaskCheckpoint = {
+      pageLookupOrigin: resume?.pageLookupOrigin,
+      pageExport: resume?.pageExport,
       steeringNotes: resume?.steeringNotes,
       workflow: resume?.workflow,
       handedOffAction: resume?.handedOffAction,
@@ -1111,7 +1123,7 @@ export class AgentOrchestrator {
     this.store.upsertSession(session);
     this.onSessionUpdate(session);
 
-    if (!tableExport && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
+    if (!savingTable && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
       assistantMsg.failed = true;
       assistantMsg.runStatus = 'failed';
       assistantMsg.content =
@@ -1129,7 +1141,7 @@ export class AgentOrchestrator {
     this.activeAbort = abortController;
     this.activeSessionId = session.id;
     this.activeExecutionId = assistantMsg.executionId;
-    if (!tableExport && !chatOnly && !imageRequest && !imagePreview && !searchRequest && !isolated && mode !== 'deep_research') {
+    if (!savingTable && !chatOnly && !imageRequest && !imagePreview && !searchRequest && !isolated && mode !== 'deep_research') {
       this.onHideTransientUi?.();
       this.startShakeMonitor();
     }
@@ -1230,61 +1242,11 @@ export class AgentOrchestrator {
         this.onPresenceChange({ phase: 'needs_verification', statusText: '已保留原任务，未重复提交', sessionId: session.id });
         return session;
       }
-      if (tableExport) {
-        assistantMsg.routeBadge = '本地表格导出';
-        const call: ToolCallEntry = {
-          id: randomUUID(), name: 'export_office_document', args: { format: 'xlsx' }, status: 'running'
-        };
-        assistantMsg.toolCalls!.push(call);
-        try {
-          if (keepCheckpoint) throw new Error('已保留原任务的检查点。请在目标表格旁选择「保存 Excel」。');
-          const markdown = tableSource(tableReply);
-          const destination = tableDestination(tableExport, session.workspaceDir, session.currentCwd || session.workspaceDir);
-          call.args.outputPath = destination.outputPath;
-          if (tableExport.tableIndex !== undefined) call.args.tableIndex = tableExport.tableIndex;
-          this.onPresenceChange({ phase: 'computer_use', statusText: '正在保存并核对表格…', sessionId: session.id });
-          publishReply();
-          const denied = await this.authorize(call.name, call.args, session,
-            Boolean(settings.ai.requireApprovalForSensitive), abortController.signal, (waiting) => {
-              call.status = waiting ? 'awaiting_approval' : 'running';
-              if (waiting) assistantMsg.assistedExecution = true;
-            });
-          if (denied) throw new Error(denied);
-          markTool(true);
-          const result = await exportWorkbook({
-            markdown, outputPath: destination.outputPath, tableIndex: tableExport.tableIndex
-          }, {
-            store: this.store, signal: abortController.signal, undoSession: session,
-            verifyNewFile: destination.verifyDestination, onUndoTransaction: registerUndo
-          });
-          call.status = 'done';
-          call.verification = 'artifact';
-          call.result = result.text;
-          assistantMsg.artifacts = [result.data.filePath];
-          assistantMsg.requirements = [{ label: '核对 Excel 工作表、行列顺序和单元格内容', passed: true, detail: result.text }];
-          assistantMsg.runStatus = 'completed';
-          assistantMsg.content = result.text;
-          this.onPresenceChange({ phase: 'completed', statusText: '已保存并核对 Excel', sessionId: session.id });
-        } catch (error) {
-          abortController.signal.throwIfAborted();
-          call.status = 'error';
-          call.result = error instanceof Error ? error.message : '无法导出表格。';
-          assistantMsg.content = '未能导出 Excel。' + call.result;
-          assistantMsg.requirements = [{ label: '导出 Excel 工作簿', passed: false, detail: call.result }];
-          assistantMsg.runStatus = 'needs_verification';
-          this.onPresenceChange({ phase: 'needs_verification', statusText: call.result, sessionId: session.id });
-        }
-        call.durationMs = assistantMsg.firstTokenMs = Date.now() - startedAt;
-        return session;
-      }
-      if (lookupOrigin && pageLookup) {
-        checkpoint.pageLookupOrigin = lookupOrigin;
-        assistantMsg.routeBadge = '本地核对网页';
-        const followUp = 'clarification' in pageLookup || Boolean(pageLookup.followId);
-        const result = await readTabPage(pageLookup, lookupOrigin, async (command) => {
-          if (handoffOrigin !== lookupOrigin) throw new Error('需要原标签页授权。');
+      const readPage = (lookup: PageRequest, origin: string, options?: TabReadOptions) =>
+        readTabPage(lookup, origin, async (command) => {
+          if (handoffOrigin !== origin) throw new Error('需要原标签页授权。');
           const reply = await runInTab(command);
-          if (session.tabHandoffOrigin !== lookupOrigin || this.tabHandoff?.origin(session.id) !== lookupOrigin) {
+          if (session.tabHandoffOrigin !== origin || this.tabHandoff?.origin(session.id) !== origin) {
             throw new Error('原标签页授权已改变。');
           }
           return reply;
@@ -1294,7 +1256,25 @@ export class AgentOrchestrator {
             statusText: checking ? '正在复核网页原文…' : '正在读取授权标签页…' });
           markTool(false);
           publishReply();
-        }, (query, id) => this.tabConversation.remember(session.id, assistantMsg.id, lookupOrigin, query, id));
+        }, (query, id) => this.tabConversation.remember(session.id, assistantMsg.id, origin, query, id), options);
+      const workbookSource = tabExport ? { tabExport } : tableExport ? { tableExport, tableReply } : undefined;
+      if (workbookSource) {
+        await runWorkbookTurn(workbookSource, {
+          session, assistantMsg, original, checkpoint, keepCheckpoint: Boolean(keepCheckpoint),
+          lookupOrigin, startedAt, store: this.store, signal: abortController.signal,
+          authorize: (call, waiting) => this.authorize(call.name, call.args, session,
+            Boolean(settings.ai.requireApprovalForSensitive), abortController.signal, waiting),
+          readPage, activeOrigin: () => this.tabHandoff?.origin(session.id),
+          onPresenceChange: this.onPresenceChange, publishReply, registerUndo, markTool, pauseForTakeover,
+          persist: (reason) => saveCheckpoint(reason, undefined, undefined, true)
+        });
+        return session;
+      }
+      if (lookupOrigin && pageLookup) {
+        checkpoint.pageLookupOrigin = lookupOrigin;
+        assistantMsg.routeBadge = '本地核对网页';
+        const followUp = 'clarification' in pageLookup || Boolean(pageLookup.followId);
+        const result = await readPage(pageLookup, lookupOrigin);
         abortController.signal.throwIfAborted();
         assistantMsg.firstTokenMs = Date.now() - startedAt;
         if (result.login && !keepCheckpoint) {
@@ -4332,7 +4312,7 @@ ${session.rollingSummary}` });
       try {
         const telemetryFile = path.join(path.dirname(this.store.getWorkflowFile()), 'telemetry.jsonl');
         const badge = assistantMsg.routeBadge || '';
-        const route: TelemetryRouteKind = tableExport || pageLookup || badge.includes('快车道')
+        const route: TelemetryRouteKind = savingTable || pageLookup || badge.includes('快车道')
           ? 'fast_lane'
           : badge.includes('本地起跑')
             ? 'hybrid_escalated'
@@ -4354,7 +4334,7 @@ ${session.rollingSummary}` });
           }))
         });
       } catch {}
-      if (!tableExport && !pageLookup && !planModeActive && !imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
+      if (!savingTable && !pageLookup && !planModeActive && !imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
         const skipMemory = declinesMemory(original.content);
         if (!weChatMessage && !skipMemory) {
           this.learnAfterTurn(session.id, original, recalledMemoryIds);

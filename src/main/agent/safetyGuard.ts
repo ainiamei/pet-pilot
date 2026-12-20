@@ -135,6 +135,16 @@ export async function evaluateToolSafety(
         sandboxEscalation: true
       };
     }
+    if (toolName === 'export_office_document' && args.format === 'xlsx') {
+      const file = resolveOfficeOutputPath(args.outputPath, 'xlsx', baseCwd);
+      return {
+        requiresApproval: true,
+        riskLevel: 'medium',
+        title: '允许本次保存 Excel 工作簿？',
+        detail: `当前为只读模式。本次将新建文件 ${file}，不会覆盖已有文件。`,
+        sandboxEscalation: true
+      };
+    }
     return {
       requiresApproval: true,
       riskLevel: 'medium',

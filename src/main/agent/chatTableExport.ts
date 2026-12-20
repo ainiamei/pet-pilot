@@ -1,12 +1,12 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { ChatMessage } from '../../shared/types';
-import { writeSpreadsheet } from '../export/spreadsheetExport';
+import { writeSpreadsheet, type SpreadsheetExport } from '../export/spreadsheetExport';
 import { getSharedUndoLedger } from '../store/undoLedger';
 import { assertTaskPath } from './taskPath';
 import type { ToolExecutionContext } from './tools/builtinTools';
 
-interface TableRequest {
+export interface TableRequest {
   filename?: string;
   tableIndex?: number;
 }
@@ -106,7 +106,7 @@ type ExportContext = Pick<
 
 /** Both tool-based creation and local follow-ups publish a new, undoable file. */
 export async function exportWorkbook(
-  request: { markdown: string; outputPath: string; tableIndex?: number },
+  request: Omit<SpreadsheetExport, 'signal' | 'verifyDestination'>,
   ctx: ExportContext
 ) {
   const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));

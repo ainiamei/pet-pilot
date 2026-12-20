@@ -46,14 +46,20 @@ export function continuation(lookup: PageLookup, checks: RequirementResult[]): P
   return { scope: { kind: 'records', entity, keys }, labels: labels.length ? labels : lookup.labels };
 }
 
-function finish(checks: RequirementResult[], answer: string) {
+function finish(checks: RequirementResult[], answer: string, matrix?: string[][]) {
   const missing = checks.filter((check) => !check.passed);
   const reason = !missing.length
     ? ''
     : missing.length === 1
       ? missing[0].label + '未通过。' + missing[0].detail
       : '还有 ' + missing.length + ' 项未核实，请展开「交付核验」查看。';
-  return { checks, content: [answer, reason].filter(Boolean).join('\n\n'), reason, login: false };
+  return {
+    checks,
+    content: [answer, reason].filter(Boolean).join('\n\n'),
+    reason,
+    login: false,
+    ...(!reason && matrix && { matrix })
+  };
 }
 
 function blocked(detail: string) {
@@ -120,7 +126,8 @@ function records(
   scope: Extract<LookupScope, { kind: 'records' }>,
   labels: string[],
   rows: Cells[],
-  origin: string
+  origin: string,
+  keyHeader?: string
 ) {
   const names = new Set(['', '号', '编号', 'id', ' id'].map((suffix) => scope.entity + suffix));
   const checks: RequirementResult[] = [];
@@ -133,19 +140,21 @@ function records(
       continue;
     }
     const column = identifiers[0]?.name;
-    if (scope.keys.length === 1) return individual(matching, labels, origin, key, column);
+    if (!keyHeader && scope.keys.length === 1) return individual(matching, labels, origin, key, column);
     const result = selectFields(matching, labels, origin, key, column);
     checks.push(...result.checks);
     if (result.values.size) values.push([key, ...labels.map((name) => result.values.get(name) ?? '未核实')]);
   }
-  return finish(checks, table([scope.entity, ...labels], values));
+  const headers = [keyHeader ?? scope.entity, ...labels];
+  return finish(checks, table(headers, values), keyHeader ? [headers, ...values] : undefined);
 }
 
 function list(
   scope: Extract<LookupScope, { kind: 'list' }>,
   labels: string[],
   rows: Cells[],
-  origin: string
+  origin: string,
+  spreadsheet: boolean
 ) {
   const { filter } = scope;
   const columns = new Set(labels.map(normalize));
@@ -179,18 +188,30 @@ function list(
   const content = values.length
     ? '当前表格中已核实 ' + values.length + ' 条记录。\n\n' + table(labels, values)
     : '';
-  return finish(checks, content);
+  return finish(checks, content, spreadsheet && values.length ? [labels, ...values] : undefined);
+}
+
+// A whole-table request takes its column names from untrusted page content.
+// Do not expand it to credentials, hidden controls or executable markup.
+function exportableColumn(header: string): boolean {
+  return (
+    !/[<>\x60[\]|]|密码|验证码|密钥|口令|令牌|password|secret|token|otp|api[ _-]?key|private[ _-]?key|cookie|passcode/iu.test(
+      header
+    ) && !/^(?:操作|动作|选项|actions?|controls?)$/iu.test(header)
+  );
 }
 
 export function reviewPage(
   lookup: PageLookup,
   lines: string[],
   tables: PageTable[] | undefined,
-  origin: string
+  origin: string,
+  spreadsheet = false
 ) {
   const { scope, labels } = lookup;
   const raw = lines.map(parseRow);
   if (scope.kind === 'fields') {
+    if (spreadsheet) return blocked('请指定要导出的表格和列名。');
     const rows = raw.filter(
       (cells, index) =>
         !tables ||
@@ -201,7 +222,8 @@ export function reviewPage(
   }
   if (!tables) {
     // 1.4 supported single-record lookup, but cannot establish table boundaries.
-    if (scope.kind === 'records' && scope.keys.length === 1) return records(scope, labels, raw, origin);
+    if (!spreadsheet && scope.kind === 'records' && scope.keys.length === 1)
+      return records(scope, labels, raw, origin);
     return blocked('请更新并重新加载 PetPilot 标签页接管扩展 1.5.0。');
   }
   const candidates = tables.filter(({ headers }) => {
@@ -218,5 +240,28 @@ export function reviewPage(
   const [target] = candidates;
   if (!target.complete) return blocked('无法确认表格范围，请先筛选并展开完整记录。');
   const rows = raw.slice(target.start, target.start + target.count);
-  return scope.kind === 'records' ? records(scope, labels, rows, origin) : list(scope, labels, rows, origin);
+  if (!spreadsheet)
+    return scope.kind === 'records'
+      ? records(scope, labels, rows, origin)
+      : list(scope, labels, rows, origin, false);
+
+  const requested = labels.length ? labels : target.headers;
+  const columns = requested.map(
+    (label) => target.headers.find((name) => normalize(name) === normalize(label)) ?? ''
+  );
+  if (
+    columns.some((name) => !name || !exportableColumn(name)) ||
+    (scope.kind === 'list' && scope.filter && !exportableColumn(scope.filter.label))
+  ) {
+    return blocked('表格含敏感列、操作列或无法核对的列。请明确列出需要导出的数据列。');
+  }
+  if (scope.kind === 'list') return list(scope, columns, rows, origin, true);
+  const identifiers = target.headers.filter((name) =>
+    ['', '号', '编号', 'id', ' id'].some((suffix) => normalize(name) === scope.entity + suffix)
+  );
+  if (identifiers.length !== 1 || !exportableColumn(identifiers[0]))
+    return blocked('无法唯一核对记录编号列。');
+  const selected = columns.filter((name) => name !== identifiers[0]);
+  if (!selected.length) return blocked('请提供记录编号和需要导出的字段。');
+  return records(scope, selected, rows, origin, identifiers[0]);
 }

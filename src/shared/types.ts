@@ -451,6 +451,13 @@ export interface TaskCheckpoint {
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
   handedOffAction?: { receipt?: string; receiptId?: string; submit?: boolean };
   pageLookupOrigin?: string;
+  pageExport?: {
+    requestId: string;
+    outputPath: string;
+    destination: import('./fileReview').FileVersionGuard;
+    observed?: boolean;
+    publication?: import('./fileReview').FileVersionGuard;
+  };
   handedOffFields?: { fillId: string; labels: string[]; required: string[]; revisions: string[] };
   handedOffReceipts?: Array<{ receipt: string; submit?: boolean }>;
   weChatDispatch?: WeChatDispatch;
