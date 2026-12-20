@@ -293,12 +293,13 @@ export class AgentOrchestrator {
 
   private activeAbort: AbortController | null = null;
   private activeSessionId?: string;
+  private activeExecutionId?: string;
   private activeSteering?: LiveSteering;
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private approvalStopReason?: string;
   private shakeTimer: NodeJS.Timeout | null = null;
   private isExecutingPhysicalMouse = false;
-  private takeoverTimers = new Map<string, NodeJS.Timeout>();
+  private takeoverTimers = new Map<string, { messageId: string; timer: NodeJS.Timeout }>();
   private onTakeoverReady?: (sessionId: string, messageId: string) => boolean;
   private researchBrowser?: SemanticBrowserEngine;
   private replayRecordedSkill?: ToolExecutionContext['replayRecordedSkill'];
@@ -394,6 +395,9 @@ export class AgentOrchestrator {
   }
 
   private requestApproval(request: ApprovalRequest, session: AgentSession): Promise<ApprovalDecision> {
+    if (this.activeSessionId === session.id && this.activeExecutionId) {
+      request.executionId = this.activeExecutionId;
+    }
     const decision = new Promise<ApprovalDecision>((settle) => {
       const timer = setTimeout(() => this.resolveApproval(request.id, false), approvalLifetimeMs);
       this.pendingApprovals.set(request.id, {
@@ -733,32 +737,39 @@ export class AgentOrchestrator {
     return this.runTurn(params);
   }
 
-  resumeTask(sessionId: string, assistantMessageId: string): Promise<AgentSession> {
+  cancelTakeover(sessionId: string, messageId: string): void {
+    const pending = this.takeoverTimers.get(sessionId);
+    if (!pending || pending.messageId !== messageId) return;
+    clearTimeout(pending.timer);
+    this.takeoverTimers.delete(sessionId);
+  }
+
+  resumeTask(sessionId: string, assistantMessageId: string, executionId?: string): Promise<AgentSession> {
     const session = this.store.getSession(sessionId);
     const checkpoint = session?.checkpoint;
-    const original = session?.messages.find((message) => message.id === checkpoint?.userMessageId);
-    if (!checkpoint || checkpoint.assistantMessageId !== assistantMessageId || !original) {
+    const original = session?.messages.find((message) => message.role === 'user' && message.id === checkpoint?.userMessageId);
+    const reply = session?.messages.find((message) => message.role === 'assistant' && message.id === assistantMessageId);
+    if (session?.id !== sessionId || !checkpoint || checkpoint.assistantMessageId !== assistantMessageId ||
+        !original || original.inherited || reply?.inherited ||
+        (executionId !== undefined && (reply?.executionId !== executionId ||
+          (reply.taskOriginId ? reply.taskOriginId !== original.id : original.executionId !== executionId)))) {
       throw new Error('这个任务检查点已经失效。');
     }
-    if (session?.messages.some((message) => message.id === assistantMessageId && message.requiresForegroundApproval === true)) {
-      throw new ForegroundApprovalRequired();
-    }
-    clearTimeout(this.takeoverTimers.get(sessionId));
-    this.takeoverTimers.delete(sessionId);
+    if (reply?.requiresForegroundApproval) throw new ForegroundApprovalRequired();
+    this.cancelTakeover(sessionId, assistantMessageId);
     return this.runTurn({ sessionId, prompt: '继续原任务，先核对当前状态。', mode: original.executionMode,
-      executionId: original.executionId, remote: checkpoint.restricted }, checkpoint);
+      executionId: reply?.executionId ?? original.executionId, remote: checkpoint.restricted }, checkpoint);
   }
 
   private observeTakeover(sessionId: string, messageId: string, gate: TakeoverGate): void {
     if (gate.surface !== 'browser' || !gate.tabId) return;
-    clearTimeout(this.takeoverTimers.get(sessionId));
+    clearTimeout(this.takeoverTimers.get(sessionId)?.timer);
     const deadline = Date.now() + 5 * 60 * 1000;
     const valid = () => this.store.getSession(sessionId)?.checkpoint?.assistantMessageId === messageId;
-    const poll = async () => {
-      const timer = this.takeoverTimers.get(sessionId);
-      if (!timer) return;
+    const poll = async (timer: NodeJS.Timeout) => {
+      if (this.takeoverTimers.get(sessionId)?.timer !== timer) return;
       const resolved = valid() && await browserTakeoverResolved(this.browserEngine, gate).catch(() => false);
-      if (this.takeoverTimers.get(sessionId) !== timer) return;
+      if (this.takeoverTimers.get(sessionId)?.timer !== timer) return;
       if (resolved && valid() && !this.isBusy()) {
         let accepted = false;
         try {
@@ -768,15 +779,16 @@ export class AgentOrchestrator {
             accepted = true;
           }
         } catch {}
+        if (this.takeoverTimers.get(sessionId)?.timer !== timer) return;
         if (accepted) { this.takeoverTimers.delete(sessionId); return; }
       }
       if (Date.now() < deadline && valid()) schedule();
       else this.takeoverTimers.delete(sessionId);
     };
     const schedule = () => {
-      const timer = setTimeout(() => void poll(), 1500);
+      const timer = setTimeout(() => void poll(timer), 1500);
       timer.unref();
-      this.takeoverTimers.set(sessionId, timer);
+      this.takeoverTimers.set(sessionId, { timer, messageId });
     };
     schedule();
   }
@@ -813,7 +825,7 @@ export class AgentOrchestrator {
     }).catch(() => {});
   }
 
-  async reopenCheckpointPage(sessionId: string, assistantMessageId: string): Promise<void> {
+  async reopenCheckpointPage(sessionId: string, assistantMessageId: string, current?: () => boolean): Promise<void> {
     if (this.isBusy()) throw new Error('请等待当前前台任务结束。');
     const session = this.store.getSession(sessionId);
     const checkpoint = session?.checkpoint;
@@ -835,6 +847,7 @@ export class AgentOrchestrator {
       else {
         const tabId = await this.browserEngine.newTab(checkpoint.browserUrl, checkpoint.browserProfile);
         controller.signal.throwIfAborted();
+        if (current && !current()) throw new Error('任务已停止或检查点已变化。');
         checkpoint.browserRecoveryTabId = tabId;
         this.store.upsertSession(session, true);
         this.onSessionUpdate(session);
@@ -1091,6 +1104,7 @@ export class AgentOrchestrator {
     this.approvalStopReason = undefined;
     this.activeAbort = abortController;
     this.activeSessionId = session.id;
+    this.activeExecutionId = assistantMsg.executionId;
     if (!chatOnly && !imageRequest && !imagePreview && !searchRequest && !isolated && mode !== 'deep_research') {
       this.onHideTransientUi?.();
       this.startShakeMonitor();
@@ -4079,6 +4093,7 @@ ${session.rollingSummary}` });
       if (this.activeAbort === abortController) {
         this.activeAbort = null;
         this.activeSessionId = undefined;
+        this.activeExecutionId = undefined;
         this.activeSteering = undefined;
         this.stopShakeMonitor();
       }

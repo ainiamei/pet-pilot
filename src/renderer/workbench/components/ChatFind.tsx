@@ -199,5 +199,12 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
       </button>
     </div>
   );
-  return { bar, open, close, active: Boolean(results?.active), messageId: results?.active?.messageId };
+  return {
+    bar,
+    open,
+    close,
+    dismiss: () => setSearch(undefined),
+    active: Boolean(results?.active),
+    messageId: results?.active?.messageId
+  };
 }

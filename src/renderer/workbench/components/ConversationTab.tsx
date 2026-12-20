@@ -21,10 +21,12 @@ import { ProjectChecks } from './ProjectChecks';
 import { extractPatchBlockFromMessage } from '../../../shared/patchProposal';
 import { PatchProgress, TurnChanges } from './TurnChanges';
 import { SteeringReceipts } from './SteeringReceipts';
+import { TakeoverActions } from './TakeoverActions';
 import { TurnQueue } from './TurnQueue';
 import { CommandPanel, commandOutcome, ResponseStatus, TurnProgress, TurnWaitTimes } from './TurnProgress';
 import { hasTextSelection } from './textSelection';
 import { ChatSelection } from './ChatSelection';
+import { liveApproval, resumeMessage, taskKey } from '../taskInbox';
 
 function GeneratedImage({ sessionId, file }: { sessionId: string; file: string }) {
   const [src, setSrc] = useState<string>();
@@ -364,8 +366,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     replace: prompt => updateDraft({ prompt, error: '' })
   });
   const currentPresence = presence.sessionId === currentSessionId ? presence : undefined;
-  const waiting = presence.phase === 'approval_needed' && presence.pendingApproval?.sessionId === presence.sessionId
-    ? presence.pendingApproval : undefined;
+  const waiting = liveApproval(presence, model.backgroundTasks ?? []);
   const approval = currentPresence ? waiting : undefined;
   const approvalCard = useRef<HTMLDivElement>(null);
   const pendingReview = useRef<string | undefined>(undefined);
@@ -411,12 +412,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   };
   const checkpoint = currentSession?.checkpoint;
   const pendingPatch = checkpoint?.recentActions?.at(-1)?.patch;
-  const resumeTarget = desktopAvailable && checkpoint && currentSession?.messages.some((message) =>
-    message.role === 'user' && message.id === checkpoint.userMessageId)
-    ? currentSession.messages.find((message) => message.role === 'assistant' &&
-        message.id === checkpoint.assistantMessageId && !message.requiresForegroundApproval && message.runStatus !== 'completed' &&
-        message.runStatus !== 'answered' && message.runStatus !== 'running')
-    : undefined;
+  const resumeTarget = desktopAvailable ? resumeMessage(currentSession, model.backgroundTasks ?? []) : undefined;
 
   const resume = async () => {
     if (!currentSession || !resumeTarget || turnRunning || pendingResume.current) return;
@@ -432,6 +428,19 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       setResuming(false);
     }
   };
+
+  const wait = resumeTarget?.runStatus === 'awaiting_user' ? model.inbox?.find((item) =>
+    item.kind === 'takeover' && item.sessionId === currentSessionId && item.id === resumeTarget.executionId &&
+    item.messageId === resumeTarget.id) : undefined;
+  const takeoverButtons = currentSession && checkpoint && resumeTarget?.runStatus === 'awaiting_user' && (
+    <>
+      {(checkpoint.browserTabId || checkpoint.takeoverGate?.tabId || checkpoint.takeoverGate?.appName) && <button type="button" className="btn btn-ghost" onClick={async () => {
+        const result = await window.pilotAPI.reopenCheckpointPage(currentSession.id, resumeTarget.id);
+        if (!result.ok) flashBanner(result.error);
+      }}>唤起目标窗口</button>}
+      <button type="button" className="btn btn-primary" disabled={resuming} onClick={resume}>我已完成，立即继续</button>
+    </>
+  );
 
   const followLatest = () => {
     followTail.current = true;
@@ -453,6 +462,41 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     requestedApproval.current = undefined;
   }, [currentSessionId, approval?.id]);
   const find = useChatFind({ session: currentSession, scroller, composerInput, jump, onJumpHandled });
+  const taskFocus = model.taskFocus?.sessionId === currentSessionId ? model.taskFocus : undefined;
+  useLayoutEffect(() => {
+    const viewport = scroller.current;
+    if (!taskFocus || !viewport) return;
+    if (find.bar) find.dismiss();
+    if (taskFocus.queue) return;
+    if (!model.inbox.some((item) => taskKey(item) === taskKey(taskFocus))) {
+      flashBanner('任务状态已变化，请重新查看任务动态。');
+      return;
+    }
+    const row = taskFocus.messageId
+      ? viewport.querySelector<HTMLElement>('[data-message-id="' + CSS.escape(taskFocus.messageId) + '"]')
+      : undefined;
+    const element = taskFocus.approvalId
+      ? (taskFocus.approvalId === approval?.id ? approvalCard.current : undefined)
+      : row?.querySelector<HTMLElement>('.turn-recovery') ?? row;
+    if (!element) {
+      flashBanner(taskFocus.kind === 'queued' ? '任务排队中，开始后会显示进度。' : '请在当前会话核对任务进度。');
+      return;
+    }
+    const position = () => {
+      element.scrollIntoView({ block: element.clientHeight > viewport.clientHeight ? 'start' : 'center' });
+      const nearTail = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 12;
+      followTail.current = nearTail;
+      setAwayFromTail(!nearTail);
+    };
+    element.tabIndex = -1;
+    element.focus({ preventScroll: true });
+    position();
+    // The surrounding virtual rows settle one frame after mounting.
+    const frame = requestAnimationFrame(() => {
+      if (document.activeElement === element) position();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [taskFocus]);
   const anchorId = model.branchAnchor?.sessionId === currentSessionId ? model.branchAnchor?.messageId : undefined;
   useLayoutEffect(() => {
     if (!anchorId) return;
@@ -548,11 +592,10 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       {currentSession && checkpoint && resumeTarget?.runStatus === 'awaiting_user' && !turnRunning && (
         <section className="takeover-banner" aria-label="需要接管">
           <div role="status">{checkpoint.reason || '请协助完成目标界面操作。'}</div>
-          {(checkpoint.browserTabId || checkpoint.takeoverGate?.tabId || checkpoint.takeoverGate?.appName) && <button type="button" className="btn btn-ghost" onClick={async () => {
-            const result = await window.pilotAPI.reopenCheckpointPage(currentSession.id, resumeTarget.id);
-            if (!result.ok) flashBanner(result.error);
-          }}>唤起目标窗口</button>}
-          <button type="button" className="btn btn-primary" disabled={resuming} onClick={resume}>我已完成，立即继续</button>
+          {wait?.version ? (
+            <TakeoverActions key={taskKey(wait)} taskId={wait.id} sessionId={wait.sessionId} version={wait.version}
+              notify={flashBanner} disabled={resuming}>{takeoverButtons}</TakeoverActions>
+          ) : takeoverButtons}
         </section>
       )}
       {find.bar}
@@ -616,7 +659,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         )}
         {currentSession?.messages.map((msg, index, history) => (
           <WindowedMessage key={currentSession.id + ':' + msg.id} defer={history.length > 80 && index < history.length - 12}
-            messageId={msg.id} pinned={find.messageId === msg.id || anchorId === msg.id}
+            messageId={msg.id} pinned={find.messageId === msg.id || anchorId === msg.id || taskFocus?.messageId === msg.id}
             estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
             {() => msg.role === 'user' ? <>
               <ChatPrompt {...msg} content={visiblePrompt(msg)} notify={flashBanner}
@@ -929,6 +972,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           </div>
         )}
         {desktopAvailable && currentSessionId && <TurnQueue key={currentSessionId} sessionId={currentSessionId}
+          focusRequest={taskFocus?.queue} onFocusHandled={model.finishQueueFocus}
           summaries={model.queuedTurns} edit={model.queueEdit} onEdit={(queueEdit) => updateDraft({ queueEdit })} />}
         {model.draftStorage === 'unreadable' && <div className="draft-warning" role="alert">
           无法读取加密草稿。旧内容已保留，当前输入仅在窗口内有效。

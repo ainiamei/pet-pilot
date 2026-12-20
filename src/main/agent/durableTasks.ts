@@ -11,6 +11,7 @@ import {
   type RemoteProvider,
   type ResearchOptions
 } from '../../shared/types';
+import { checkpointTarget } from '../../shared/checkpointTarget';
 import type { QueueResult } from '../../shared/turnQueue';
 import { parseSourceQuotes, assertQuoteMode, type SourceQuote } from '../../shared/sourceQuote';
 import { validMentionPin, type MentionPin } from '../../shared/contextMention';
@@ -151,6 +152,7 @@ function validJob(item: unknown): item is StoredTask {
     (job.attachments === undefined ||
       (Array.isArray(job.attachments) && job.attachments.every((value) => typeof value === 'string'))) &&
     (job.paused === undefined || typeof job.paused === 'boolean') &&
+    (job.resume === undefined || (typeof job.resume === 'string' && !!job.resume)) &&
     (job.queueVersion === undefined || typeof job.queueVersion === 'string') &&
     (job.blockedBy === undefined || typeof job.blockedBy?.id === 'string')
   );
@@ -175,6 +177,7 @@ export class DurableTasks {
       execute: (job: StoredTask) => Promise<AgentSession>;
       changed: (jobs: BackgroundTask[]) => void;
       stop: (job: StoredTask) => boolean | void;
+      retireTakeover?: (sessionId: string, assistantId: string) => void;
     }
   ) {
     const stored: unknown = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
@@ -215,6 +218,7 @@ export class DurableTasks {
           updatedAt,
           detail: this.pendingResults.has(id) ? '执行已结束，正在重试保存结果。' : detail,
           lane: taskLane(mode),
+          ...(status === 'waiting' && job.resume ? { checkpointMessageId: job.resume } : {}),
           ...(status === 'queued' || status === 'running' || status === 'waiting'
             ? { queueVersion: job.queueVersion }
             : {}),
@@ -354,21 +358,51 @@ export class DurableTasks {
       .reverse();
   }
 
-  resume(sessionId: string, assistantId: string): boolean {
+  /** A later chat reply in this conversation does not own an older checkpoint. */
+  private checkpointOwner(sessionId: string, assistantId: string, automatic: boolean) {
+    if (typeof sessionId !== 'string' || !sessionId || typeof assistantId !== 'string' || !assistantId)
+      return;
     const session = this.deps.session(sessionId);
-    const job = this.jobs.find(
-      (item) =>
-        item.sessionId === sessionId &&
-        ((item.status === 'waiting' && item.resume === assistantId) ||
-          (localTurn(item) &&
-            item.status === 'cancelled' &&
-            this.result(session, item)?.runStatus === 'stopped' &&
-            this.result(session, item)?.id === assistantId))
-    );
+    const checkpoint = session?.checkpoint;
+    if (session?.id !== sessionId || checkpoint?.assistantMessageId !== assistantId) return;
+    const reply = checkpointTarget(session);
+    if (!reply) return;
+    if (automatic && (reply.runStatus !== 'awaiting_user' || checkpoint.takeoverGate?.surface !== 'browser'))
+      return;
+    if (reply.executionId === undefined) {
+      // A cancelled job is still an owner even when its lane has become idle.
+      if (
+        this.ownsSession(sessionId) ||
+        this.jobs.some((item) => item.sessionId === sessionId && item.resume === assistantId)
+      )
+        return;
+      return 'legacy' as const;
+    }
+    const job = this.jobs.find((item) => item.id === reply.executionId && item.sessionId === sessionId);
+    if (!job || this.sessionProblem(job, session) || this.result(session, job)?.id !== assistantId) return;
+    if (job.status === 'waiting' && job.resume === assistantId) return job;
+    if (
+      !automatic &&
+      job.status === 'cancelled' &&
+      localTurn(job) &&
+      reply.runStatus === 'stopped' &&
+      !reply.interruptedOnShutdown
+    )
+      return job;
+  }
+
+  canReopenCheckpoint(sessionId: string, assistantId: string) {
+    return Boolean(this.checkpointOwner(sessionId, assistantId, false));
+  }
+
+  resume(
+    sessionId: string,
+    assistantId: string,
+    options: { automatic?: boolean; legacy?: () => boolean } = {}
+  ): boolean {
+    const job = this.checkpointOwner(sessionId, assistantId, options.automatic === true);
     if (!job) return false;
-    if (session?.checkpoint?.assistantMessageId !== assistantId) throw new Error('任务检查点已变化。');
-    if (this.result(session, job)?.requiresForegroundApproval === true)
-      throw new Error(FOREGROUND_APPROVAL_MESSAGE);
+    if (job === 'legacy') return options.legacy?.() ?? false;
     if (this.jobs.some((item) => item.sessionId === sessionId && item.status === 'running'))
       throw new Error('请等待当前任务结束。');
     this.change(job, 'queued', undefined, {
@@ -425,6 +459,7 @@ export class DurableTasks {
 
   private checkpoint(job: StoredTask) {
     const session = this.deps.session(job.sessionId);
+    if (session?.id !== job.sessionId) return;
     const target = session?.checkpoint?.assistantMessageId;
     return target && target === this.result(session, job)?.id ? target : undefined;
   }
@@ -474,8 +509,24 @@ export class DurableTasks {
     // Side effects can only start after the new queue is on disk. A failed
     // write leaves both the pending rows and every previously issued version intact.
     writeJsonAtomicSync(this.file, jobs, { durable: true, backup: false, pretty: false });
+    const previous = this.jobs;
     this.jobs = jobs;
     this.writeFailed = false;
+    // Disarm after the queue commit, including when another task replaces
+    // the waiting one. A failed write must leave the original wait intact.
+    if (this.deps.retireTakeover) {
+      const waiting = new Map(
+        jobs.filter((job) => job.status === 'waiting').map((job) => [job.id, job.resume])
+      );
+      for (const job of previous) {
+        if (job.status !== 'waiting' || !job.resume || waiting.get(job.id) === job.resume) continue;
+        try {
+          this.deps.retireTakeover(job.sessionId, job.resume);
+        } catch (error) {
+          console.error('Could not dismiss the old takeover request', error);
+        }
+      }
+    }
     this.publish();
   }
 
@@ -592,7 +643,7 @@ export class DurableTasks {
       return;
     }
     const checkpoint = session?.checkpoint?.assistantMessageId;
-    if (job.resume && job.resume !== checkpoint) {
+    if (job.resume && job.resume !== this.checkpoint(job)) {
       this.change(job, 'failed', '原检查点已失效，已停止恢复。');
       return;
     }
@@ -663,6 +714,10 @@ export class DurableTasks {
   private async execute(job: StoredTask) {
     await Promise.resolve();
     if (!this.starting.delete(job.id)) return;
+    if (job.resume && job.resume !== this.checkpoint(job)) {
+      this.change(job, 'failed', '原检查点已失效，已停止恢复。');
+      return;
+    }
     let session: AgentSession;
     try {
       session = await this.deps.execute(job);

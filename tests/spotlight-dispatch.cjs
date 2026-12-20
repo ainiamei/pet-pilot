@@ -476,6 +476,7 @@ async function check() {
   ipcMain.handle('pilot:load-workbench-drafts', memoryDrafts);
   ipcMain.handle('pilot:save-workbench-drafts', memoryDrafts);
   await runSuite('chat-copy', win, root, scratch, copied);
+  await runSuite('task-inbox-ui', win, root, scratch, copied);
   await runSuite('hunk-approval-ui', win, root, scratch, copied);
   await runSuite('git-review-ui', win, root, scratch);
   await runSuite('composer-mentions', win, root, scratch);

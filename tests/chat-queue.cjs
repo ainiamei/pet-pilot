@@ -1,6 +1,7 @@
 // Runs in the isolated Electron fixture from spotlight-dispatch. Keep the real
 // task queue, preload and workbench. Only the model and file-paste receipt are synthetic.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { ipcMain } = require('electron');
@@ -49,7 +50,10 @@ function taskFixture(wc, root, scratch) {
       if (job.resume) {
         session.messages.splice(-1, 1, answer);
       } else {
-        session.messages.push({ id: userMessageId, role: 'user', content: job.prompt }, answer);
+        session.messages.push(
+          { id: userMessageId, role: 'user', content: job.prompt, executionId: job.id },
+          answer
+        );
       }
       delete session.checkpoint;
       wc.send('pilot:session-updated', session);
@@ -451,8 +455,129 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     console.log(
       'PASS A stopped task can resume, accept a queued turn, and stop again without changing chats'
     );
+    await checkQueueFocus({ win, root, scratch, fixture, js, until, key, type });
   } finally {
     wc.debugger.detach();
     fixture.close();
   }
 };
+
+// Mount the same queue with an explicit navigation request. Delay only the IPC replies.
+async function checkQueueFocus({ win, root, scratch, fixture, js, until, key, type }) {
+  buildSync({
+    stdin: {
+      contents: `
+        import { createRoot } from 'react-dom/client';
+        import './src/renderer/workbench/workbench.css';
+        import { TurnQueue } from './src/renderer/workbench/components/TurnQueue';
+        const root = createRoot(document.querySelector('main'));
+        window.reports = [];
+        window.edits = 0;
+        window.showQueue = (sessionId, summaries, request) => root.render(
+          <TurnQueue key={sessionId} sessionId={sessionId} summaries={summaries}
+            focusRequest={request}
+            onFocusHandled={(target, found) => window.reports.push({ target, found })}
+            onEdit={() => window.edits++} />
+        );
+      `,
+      loader: 'tsx',
+      resolveDir: root
+    },
+    jsx: 'automatic',
+    bundle: true,
+    platform: 'browser',
+    outfile: path.join(scratch, 'queue-focus.js')
+  });
+  const page = path.join(scratch, 'queue-focus.html');
+  fs.writeFileSync(
+    page,
+    '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="queue-focus.css"><main></main><textarea id="draft"></textarea><script src="queue-focus.js"></script>'
+  );
+  await win.loadFile(page);
+  const { tasks, changes, resumes } = fixture;
+  const before = [changes.length, resumes.length];
+  fixture.enqueue('定位第二条消息', 'B');
+  const [first, second] = tasks.getQueuedTurns('B').turns.map(({ id, version }) => ({ id, version }));
+  const summaries = (id) => tasks.list().filter((task) => task.sessionId === id && task.status === 'queued');
+  const reads = [];
+  ipcMain.removeHandler('pilot:get-queued-turns');
+  ipcMain.handle('pilot:get-queued-turns', (_e, id) => {
+    const { promise, resolve } = Promise.withResolvers();
+    const result = tasks.getQueuedTurns(id);
+    reads.push(() => resolve(result));
+    return promise;
+  });
+  const show = (id, request, turns = summaries(id)) =>
+    js(`showQueue(...${JSON.stringify([id, turns, request])})`);
+  const report = async (target, found) => {
+    await until(() => js('reports.length'), 'Queue focus result');
+    assert.deepEqual(await js('reports.shift()'), { target, found });
+  };
+  const idle = () =>
+    until(
+      () => js("document.querySelector('ol')?.getAttribute('aria-busy')==='false'"),
+      'Queue details loaded'
+    );
+  const focused = (target) => js(`document.activeElement===${select(row(target.id))}`);
+  await show('B');
+  await until(() => reads.length === 1, 'Deferred read');
+  await js("document.querySelector('.queue-summary').click()");
+  await until(() => js("document.querySelector('ol').hidden"), 'Collapse during read');
+  await show('B', second);
+  reads.shift()();
+  await report(second, true);
+  assert.ok(await focused(second));
+  assert.ok(
+    await js(`(() => {
+    const row = document.activeElement;
+    const list = row.parentElement;
+    return !list.hidden && list.scrollTop>0 && row.getBoundingClientRect().top>=list.getBoundingClientRect().top-1 &&
+      getComputedStyle(row).outlineStyle!=='none';
+  })()`)
+  );
+  await key();
+  await show('B', first);
+  await report(first, true);
+  assert.ok(await focused(first));
+  await js("document.querySelector('#draft').focus()");
+  for (const stale of [
+    { ...second, version: 'expired' },
+    { ...second, id: 'missing' }
+  ]) {
+    await show('B', stale);
+    await report(stale, false);
+  }
+  // The summary changed, but the actual details still have an older version.
+  const changed = { ...second, version: 'different' };
+  const changedRows = summaries('B').map((task) =>
+    task.id === second.id ? { ...task, queueVersion: changed.version } : task
+  );
+  await show('B', changed, changedRows);
+  await until(() => reads.length === 1, 'Updated summary read');
+  reads.shift()();
+  await report(changed, false);
+  assert.equal(await js('document.activeElement.id'), 'draft');
+
+  await show('B', second);
+  await until(() => reads.length === 1, 'Waiting for target');
+  await type('#draft', '不要打断我');
+  reads.shift()();
+  await report(second, false);
+  await idle();
+  assert.equal(await js('document.activeElement.id'), 'draft');
+  assert.equal(await js('document.querySelector("#draft").value'), '不要打断我');
+
+  await show('B', first, changedRows);
+  await until(() => reads.length === 1, 'Leaving pending focus');
+  await show('A', first);
+  await report(first, false);
+  await until(() => reads.length === 2, 'Switched sessions');
+  for (const read of reads) read();
+  await idle();
+  assert.equal(await js('document.activeElement.id'), 'draft');
+  assert.deepEqual(await js('[edits,reports]'), [0, []]);
+  assert.deepEqual([changes.length, resumes.length], before);
+  console.log(
+    'PASS Queue navigation expands and focuses only the requested version, respects subsequent input and never modifies a queued turn'
+  );
+}

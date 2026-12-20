@@ -1,5 +1,7 @@
 import { mentionsIn } from '../../shared/contextMention';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { TaskInbox } from './components/TaskInbox';
+import { collectInbox, taskKey, type InboxTask } from './taskInbox';
 import type {
 AgentSession,
 AppSettings,
@@ -224,11 +226,21 @@ export function useWorkbenchState() {
     if (activeNav !== 'tasks') selectionRevision.current++;
   }, [activeNav]);
   const [branchAnchor, setBranchAnchor] = useState<{ sessionId: string; messageId: string }>();
+  const [taskFocus, setTaskFocus] = useState<InboxTask>();
+  useEffect(() => {
+    if (activeNav !== 'tasks') setTaskFocus(undefined);
+  }, [activeNav]);
   const draftTouched = useRef(false);
   const [submittedTurns, setSubmittedTurns] = useState<Record<string, SubmittedTurn>>({});
   const [backgroundTasks, setBackgroundTasks] = useState<BackgroundTask[]>([]);
   const taskRevision = useRef(0);
   const [presence, setPresence] = useState<PetPresenceState>({ phase: 'idle', statusText: '' });
+  const inbox = useMemo(() => collectInbox(sessions, backgroundTasks, presence), [sessions, backgroundTasks, presence]);
+  const threadTasks = useMemo(() => {
+    const primary = new Map<string, InboxTask>();
+    for (const task of inbox) if (!primary.has(task.sessionId)) primary.set(task.sessionId, task);
+    return primary;
+  }, [inbox]);
   const [permissions, setPermissions] = useState<SystemPermissions>({
     platform: 'darwin',
     accessibility: false,
@@ -297,6 +309,7 @@ export function useWorkbenchState() {
   const setCurrentSessionId = useCallback((id: string) => {
     selectionRevision.current++;
     setBranchAnchor(undefined);
+    setTaskFocus(undefined);
     selectSession(id);
     setResearchPlan(undefined);
     setCommandIndex(0);
@@ -574,15 +587,25 @@ export function useWorkbenchState() {
 
   useEffect(() => {
     let livePresence = false;
+    let loading = true;
+    let mounted = true;
+    const changedSessions = new Map<string, AgentSession | null>();
     window.pilotAPI?.getInitState().then((init: any) => {
+      if (!mounted) return;
+      loading = false;
       if (init.settings) setSettings(init.settings);
       if (!livePresence && init.presence) setPresence(init.presence);
       if (init.controlledBrowser) setBrowserState(init.controlledBrowser);
       if (Array.isArray(init.clipboardHistory)) setClipboardHistory(init.clipboardHistory);
       if (Array.isArray(init.builtinSkills)) setBuiltinSkills(init.builtinSkills);
       if (Array.isArray(init.sessions)) {
-        setSessions(init.sessions);
-        if (!restoredActive.current && selectionRevision.current === 0 && !draftTouched.current) selectSession(init.sessions[0]?.id || '');
+        const initial = [
+          ...[...changedSessions.values()].filter((item) => item !== null),
+          ...init.sessions.filter((item: AgentSession) => !changedSessions.has(item.id))
+        ];
+        setSessions(initial);
+        changedSessions.clear();
+        if (!restoredActive.current && selectionRevision.current === 0 && !draftTouched.current) selectSession(initial[0]?.id || '');
       }
       if (init.permissions) setPermissions(init.permissions);
       if (Array.isArray(init.displays)) setDisplays(init.displays);
@@ -600,10 +623,12 @@ export function useWorkbenchState() {
     });
 
     const unsubArchived = window.pilotAPI?.onSessionsArchived?.((ids: string[]) => {
+      if (loading) ids.forEach((id) => changedSessions.set(id, null));
       const moved = new Set(ids);
       setSessions((previous) => previous.filter(({ id }) => !moved.has(id)));
     });
     const unsubSession = window.pilotAPI?.onSessionUpdate((updated: AgentSession) => {
+      if (loading) changedSessions.set(updated.id, updated);
       setSessions((prev) => {
         const idx = prev.findIndex((s) => s.id === updated.id);
         if (idx >= 0) {
@@ -629,7 +654,7 @@ export function useWorkbenchState() {
       setBackgroundTasks(tasks);
     });
     void window.pilotAPI?.backgroundTasks?.().then((tasks: BackgroundTask[]) => {
-      if (!tasksChanged) setBackgroundTasks(tasks);
+      if (mounted && !tasksChanged) setBackgroundTasks(tasks);
     }).catch(() => {});
 
     const unsubSettings = window.pilotAPI?.onSettingsUpdate((next: AppSettings) => {
@@ -677,6 +702,7 @@ export function useWorkbenchState() {
     });
 
     return () => {
+      mounted = false;
       void realtimeVadRef.current?.stop();
       unsubPresence?.();
       unsubSession?.();
@@ -1254,10 +1280,27 @@ export function useWorkbenchState() {
   };
 
   const workspaceName = workspacePath.split(/[\\/]/).filter(Boolean).at(-1) || workspacePath;
+  const openTask = (selected: InboxTask) => {
+    const target = inbox.find((item) => taskKey(item) === taskKey(selected));
+    if (!target) return flashBanner('任务状态已变化，请重新查看任务动态。');
+    if (target.sessionId !== currentSessionId) setCurrentSessionId(target.sessionId);
+    else {
+      selectionRevision.current++;
+      setBranchAnchor(undefined);
+    }
+    setTaskFocus({ ...target, queue: target.queue && { ...target.queue } });
+    setActiveNav('tasks');
+  };
+  const finishQueueFocus = (request: NonNullable<InboxTask['queue']>, found: boolean) => {
+    if (taskFocus?.queue !== request) return;
+    setTaskFocus(undefined);
+    if (!found) flashBanner('未定位到该排队消息，请查看当前队列。');
+  };
   const toolbarNavigation = (
     <div className="toolbar-navigation" role="group" aria-label="工作台操作">
       <ToolbarButton icon="sidebar" label={sidebarOpen ? '隐藏侧边栏' : '显示侧边栏'}
         controls="workbench-sidebar" expanded={sidebarOpen} onClick={() => setSidebarOpen((open) => !open)} />
+      {desktopAvailable && <TaskInbox items={inbox} onSelect={openTask} />}
       {!sidebarOpen && <button type="button" className="new-chat-button" disabled={!desktopAvailable} aria-label="新聊天"
         aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+N' : 'Control+N'} onClick={handleNewSession}>
         <WorkbenchIcon name="compose" /><span>新聊天</span>
@@ -1283,6 +1326,7 @@ export function useWorkbenchState() {
     openBlankDraft, savedDrafts, retryingPrompt, checkingDraft, draftStorage, resetUnreadable,
     manageSession, removeDraft, hasCurrentDraft: hasDraft(draft),
     branchAnchor, branchConversation, openRelatedSession,
+    inbox, threadTasks, backgroundTasks, taskFocus, openTask, finishQueueFocus,
     savedSessionDrafts: new Set(Object.keys(drafts).filter(id => !isBlankDraftId(id) && hasDraft(drafts[id]))),
     clearCurrentDraft: () => { removeDraft(draftId); setResearchPlan(undefined); composerInput.current?.focus(); },
     missingSkill: Boolean(draft.skillId && !selectedSkill),

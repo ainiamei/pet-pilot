@@ -32,6 +32,7 @@
   color: var(--accent-text);
 }
 
+.thread-task,
 .thread-more {
   display: grid;
   place-items: center;
@@ -42,6 +43,21 @@
   border: none;
   border-radius: 6px;
   cursor: pointer;
+}
+
+.thread-task {
+  flex: none;
+  width: 24px;
+}
+
+.thread-task[data-attention='true'] {
+  color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.thread-task:hover {
+  color: var(--text);
+  background: var(--hover);
 }
 
 .thread-more .wb-icon {

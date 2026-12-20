@@ -3404,6 +3404,7 @@ require('./background-approval.cjs')({ test, scratch, orchestrate, DurableTasks 
 require('./approval-boundary.test.cjs')({ test, scratch, orchestrate });
 require('./steering-retry.cjs')({ test, scratch, orchestrate, DurableTasks });
 require('./queue-recovery.cjs')({ test, scratch, orchestrate, DurableTasks });
+require('./checkpoint-ownership.cjs')({ test, scratch, orchestrate, DurableTasks, SemanticBrowserEngine });
 require('./command-run.cjs')({ test, scratch, orchestrate, LiveCommands });
 require('./plan-run.cjs')({ test, scratch, orchestrate });
 require('./learned-file-output.cjs')({ test, scratch, orchestrate, HarnessMemory });

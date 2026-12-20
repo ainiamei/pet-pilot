@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type Ke
 import type { AgentSession } from '../../../shared/types';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { WorkbenchIcon, type WorkbenchIconName } from '../WorkbenchIcon';
+import { taskLabels, needsAttention } from '../taskInbox';
 import './threadList.css';
 
 type Action = 'pin' | 'unpin' | 'rename' | 'archive' | 'delete';
@@ -312,6 +313,7 @@ export function ThreadList({ model, onOpenArchive }: ThreadListProps) {
           const current = model.activeNav === 'tasks' && session.id === model.currentSessionId;
           const draft = model.savedSessionDrafts.has(session.id);
           const title = session.title || '未命名会话';
+          const task = model.threadTasks?.get(session.id);
           return (
             <div
               key={session.id}
@@ -337,6 +339,25 @@ export function ThreadList({ model, onOpenArchive }: ThreadListProps) {
                 {draft && <span className="thread-draft-hint">草稿</span>}
                 {title}
               </button>
+              {task && (
+                <button
+                  type="button"
+                  className="thread-task"
+                  title={taskLabels[task.kind]}
+                  aria-label={taskLabels[task.kind] + ' · ' + title}
+                  data-attention={needsAttention(task)}
+                  onClick={() => {
+                    if (compact) list.current?.hidePopover();
+                    model.openTask(task);
+                  }}
+                >
+                  <WorkbenchIcon
+                    name={
+                      needsAttention(task) ? 'inbox' : task.kind === 'running' ? 'activity' : 'memory_cron'
+                    }
+                  />
+                </button>
+              )}
               <ThreadMenu
                 session={session}
                 hasDraft={draft}

@@ -31,6 +31,7 @@
 }
 
 .turn-queue button:focus-visible,
+.turn-queue li:focus,
 .turn-queue textarea:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;

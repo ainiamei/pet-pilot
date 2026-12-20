@@ -751,7 +751,10 @@ async function testDurableTasks() {
   const job = first.enqueue({ sessionId: 'one', source: 'remote', label: 'fixture', prompt: 'fixture', mode: 'safe_code', key: 'event-one' });
   assert.equal(first.enqueue({ ...job }).id, job.id);
   const reply = { id: 'before', role: 'assistant', executionId: job.id, runStatus: 'running' };
-  sessions.set('one', { messages: [reply], checkpoint: { assistantMessageId: reply.id, actionAttempted: true } });
+  const request = { id: 'ask', role: 'user', executionId: job.id, content: job.prompt };
+  const checkpoint = { userMessageId: request.id, assistantMessageId: reply.id, actionAttempted: true };
+  const original = { id: 'one', messages: [request, reply], checkpoint };
+  sessions.set('one', original);
   first.drain();
   await until(() => released, 'Queue did not dispatch');
   assert.equal(JSON.parse(fs.readFileSync(file))[0].status, 'running');
@@ -760,6 +763,12 @@ async function testDurableTasks() {
   assert.equal(recovered.list()[0].status, 'waiting');
   assert.equal(calls, 1);
   assert.equal(recovered.resume('one', 'invalid'), false);
+  sessions.set('one', { ...original, messages: [reply] });
+  assert.equal(recovered.resume('one', 'before'), false);
+  sessions.set('one', { ...original, id: 'another' });
+  assert.equal(recovered.resume('one', 'before'), false);
+  assert.equal(calls, 1);
+  sessions.set('one', original);
   assert.equal(recovered.resume('one', 'before'), true);
   recovered.drain();
   await until(() => recovered.list()[0].status === 'completed', 'Checkpoint did not resume');

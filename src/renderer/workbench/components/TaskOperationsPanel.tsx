@@ -5,13 +5,15 @@ const blankRule: PersonalEventRule = { id: '', name: '', source: 'folder', targe
 const statuses = { queued: '排队中', running: '执行中', waiting: '待继续', completed: '完成', failed: '失败', cancelled: '已停止' };
 const sources = { folder: '文件更新', calendar: '日历变化', mail: '新邮件', webpage: '网页/API 异动盯盘' };
 
-export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
+export function TaskOperationsPanel({ jobs, rules, macOS, openSession, notify }: {
+  jobs: readonly BackgroundTask[];
   rules: PersonalEventRule[];
   macOS: boolean;
-  openSession: (id: string) => void;
+  openSession: (job: BackgroundTask) => void;
   notify: (message: string) => void;
 }) {
-  const [jobs, setJobs] = useState<BackgroundTask[]>([]);
+  const activeJob = (job: BackgroundTask) => ['queued', 'waiting', 'running'].includes(job.status);
+  const visibleJobs = [...jobs.filter(activeJob), ...jobs.filter((job) => !activeJob(job)).slice(0, 15)];
   const [sourceStatus, setSourceStatus] = useState<{ mail: PersonalEventSource[]; errors: Record<string, string> }>({ mail: [], errors: {} });
   const [rule, setRule] = useState<PersonalEventRule>(blankRule);
   const [saving, setSaving] = useState(false);
@@ -25,17 +27,9 @@ export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
         if (active) setSourceStatus(status);
       } catch {}
     }
-    let updated = false;
-    const unsubscribe = window.pilotAPI.onBackgroundTasks((tasks: BackgroundTask[]) => {
-      updated = true;
-      if (active) setJobs(tasks);
-    });
-    void window.pilotAPI.backgroundTasks().then((initial: BackgroundTask[]) => {
-      if (active && !updated) setJobs(initial);
-    }).catch(() => {});
     void refresh();
     const timer = setInterval(refresh, 1800);
-    return () => { active = false; clearInterval(timer); unsubscribe(); };
+    return () => { active = false; clearInterval(timer); };
   }, []);
 
   async function save() {
@@ -54,14 +48,14 @@ export function TaskOperationsPanel({ rules, macOS, openSession, notify }: {
       <h3>任务队列</h3>
       <p className="settings-hint">通过手机或事件创建的任务也会出现在这里。中断后待核验的任务可打开会话继续。</p>
       {jobs.length === 0 && <p className="settings-hint">暂无任务。</p>}
-      {jobs.slice(0, 15).map((job) => <div className="connection-actions" key={job.id}>
-        <button type="button" className="link-btn" onClick={() => openSession(job.sessionId)}>{job.label}</button>
+      {visibleJobs.map((job) => <div className="connection-actions" key={job.id}>
+        <button type="button" className="link-btn" onClick={() => openSession(job)}>{job.label}</button>
         <span className="tier-tag">{job.lane === 'chat' ? '问答 · ' : job.lane === 'research' ? '研究 · ' : job.lane === 'background' ? '后台 · ' : ''}
           {job.queueHeld && job.status === 'queued' ? '已暂停' : statuses[job.status]}</span>
         {job.detail && <span className="settings-hint">{job.detail}</span>}
         {job.source === 'chat' && job.status === 'queued'
-          ? <button type="button" className="btn btn-ghost" onClick={() => openSession(job.sessionId)}>管理排队消息</button>
-          : ['queued', 'waiting', 'running'].includes(job.status) && <button type="button" className="btn btn-ghost"
+          ? <button type="button" className="btn btn-ghost" onClick={() => openSession(job)}>管理排队消息</button>
+          : activeJob(job) && <button type="button" className="btn btn-ghost"
           onClick={async () => {
             try {
               const target = { sessionId: job.sessionId, queueVersion: job.queueVersion };

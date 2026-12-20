@@ -1314,6 +1314,18 @@ function prepareLocalChat(): void {
   void prewarmBundledText(store.getSettings().ai).catch(() => {});
 }
 
+function resumeCheckpoint(sessionId: string, assistantMessageId: string, automatic = false) {
+  if (automatic && demoRecorder.isBusy()) return false;
+  return durableTasks.resume(sessionId, assistantMessageId, {
+    automatic,
+    legacy: () => {
+      if (orchestrator.isBusy() || demoRecorder.isBusy()) return false;
+      void orchestrator.resumeTask(sessionId, assistantMessageId).catch((error) => console.error('Resume task:', error.message));
+      return true;
+    }
+  });
+}
+
 function registerIPC(workers: readonly AgentOrchestrator[]): void {
   ipcMain.handle('pilot:get-init-state', async () => {
     const permissions = await osDriver.checkPermissions();
@@ -1801,9 +1813,9 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
 
   ipcMain.handle('pilot:resume-task', (_e, data: { sessionId: string; assistantMessageId: string }) => {
     try {
-      if (durableTasks.resume(data.sessionId, data.assistantMessageId)) return { ok: true };
-      if (durableTasks.ownsSession(data.sessionId) || orchestrator.isBusy() || demoRecorder.isBusy()) throw new Error('已有任务或录制正在进行。');
-      void orchestrator.resumeTask(data.sessionId, data.assistantMessageId).catch((error) => console.error('Resume task:', error.message));
+      if (!resumeCheckpoint(data?.sessionId, data?.assistantMessageId)) {
+        throw new Error('任务已停止、正在执行或检查点已变化，请核对当前任务。');
+      }
       return { ok: true };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
@@ -1812,7 +1824,9 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
   ipcMain.handle('pilot:reopen-checkpoint-page', async (_e, data: { sessionId: string; assistantMessageId: string }) => {
     try {
       if (demoRecorder.isBusy()) throw new Error('请等待当前录制或重放结束。');
-      await orchestrator.reopenCheckpointPage(data.sessionId, data.assistantMessageId);
+      const current = () => durableTasks.canReopenCheckpoint(data?.sessionId, data?.assistantMessageId);
+      if (!current()) throw new Error('任务已停止或检查点已变化，请核对当前任务。');
+      await orchestrator.reopenCheckpointPage(data.sessionId, data.assistantMessageId, current);
       return { ok: true };
     } catch (error) { return { ok: false, error: (error as Error).message }; }
   });
@@ -2638,12 +2652,7 @@ app.whenReady().then(() => {
     harnessReplay,
     harnessMemory,
     onHideTransientUi: () => selectionCompanion?.hide(),
-    onTakeoverReady: (sessionId, messageId) => {
-      if (demoRecorder.isBusy()) return false;
-      if (durableTasks.ownsSession(sessionId)) return durableTasks.resume(sessionId, messageId);
-      void orchestrator.resumeTask(sessionId, messageId).catch((error) => console.error('Resume verified takeover:', error.message));
-      return true;
-    },
+    onTakeoverReady: (sessionId, messageId) => resumeCheckpoint(sessionId, messageId, true),
     onPresenceChange: (state) => {
       currentPresence = { ...state, isRecordingDemo: demoRecorder.isRecording() };
       syncDockPresence(currentPresence);
@@ -2679,6 +2688,7 @@ app.whenReady().then(() => {
     researchBrowser: options.research ? browserEngine : undefined,
     readOnlyChatWorker: options.chat,
     getPetWindow: () => null, getWorkbenchWindow: () => null,
+    onTakeoverReady: (sessionId, messageId) => resumeCheckpoint(sessionId, messageId, true),
     onPresenceChange: () => {},
     onSessionUpdate: (session) => broadcastToAll('pilot:session-updated', session),
     onSettingsChanged: () => {},
@@ -2695,7 +2705,7 @@ app.whenReady().then(() => {
     session: (id) => store.getSession(id),
     execute: (job) => {
       const worker = workerFor(job.mode);
-      const run = () => job.resume ? worker.resumeTask(job.sessionId, job.resume) : worker.sendMessage({
+      const run = () => job.resume ? worker.resumeTask(job.sessionId, job.resume, job.id) : worker.sendMessage({
         sessionId: job.sessionId, prompt: job.prompt, mode: job.mode, requestedMode: job.requestedMode,
         executionId: job.id, attachments: job.attachments, sourceQuotes: job.sourceQuotes, mentionPin: job.mentionPin,
         queuedAt: job.createdAt, imChoice: job.imChoice,
@@ -2706,6 +2716,15 @@ app.whenReady().then(() => {
       return job.owner ? remoteGateway.runPersisted(job.owner, job.sessionId, job.createdAt, run, isolatedTask(job.mode)) : run();
     },
     changed: (jobs) => broadcastToAll('pilot:background-updated', jobs),
+    retireTakeover: (sessionId, messageId) => {
+      for (const worker of Object.values(workers)) worker.cancelTakeover(sessionId, messageId);
+      if (currentPresence.phase !== 'awaiting_user' || currentPresence.sessionId !== sessionId ||
+          currentPresence.takeoverMessageId !== messageId) return;
+      currentPresence = { ...currentPresence, phase: 'idle', statusText: '', takeoverMessageId: undefined,
+        takeoverTargetAvailable: false };
+      syncDockPresence(currentPresence);
+      broadcastToAll('pilot:presence', currentPresence);
+    },
     stop: (job) => workerFor(job.mode).stopActiveRun(undefined, job.sessionId)
   });
   store.preserveTaskSessions((id) => durableTasks.ownsSession(id) || workbenchDrafts.preservesSession(id));

@@ -88,6 +88,10 @@ function fixture(t, onDispatch, onStop) {
   const record = (job, runStatus, options = {}) => {
     const state = session(job.sessionId);
     const id = job.id + '-' + state.messages.length;
+    const userMessageId = 'request-' + job.id;
+    if (!state.messages.some((message) => message.id === userMessageId)) {
+      state.messages.push({ id: userMessageId, role: 'user', executionId: job.id });
+    }
     state.messages.push({
       id,
       role: 'assistant',
@@ -96,7 +100,12 @@ function fixture(t, onDispatch, onStop) {
       retryable: options.retryable
     });
     if (options.checkpoint)
-      state.checkpoint = { assistantMessageId: id, actionAttempted: true, reason: '待核实回执' };
+      state.checkpoint = {
+        userMessageId,
+        assistantMessageId: id,
+        actionAttempted: true,
+        reason: '待核实回执'
+      };
     if (options.resolved) delete state.checkpoint;
     return id;
   };

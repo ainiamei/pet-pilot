@@ -23,11 +23,15 @@ export interface QueueEdit {
   release: boolean;
 }
 
+type QueueFocus = Pick<QueuedTurn, 'id' | 'version'>;
+
 interface QueueProps {
   sessionId: string;
   summaries: readonly BackgroundTask[];
   edit?: QueueEdit;
   onEdit: (edit?: QueueEdit) => void;
+  focusRequest?: QueueFocus;
+  onFocusHandled?: (request: QueueFocus, found: boolean) => void;
 }
 
 interface Feedback {
@@ -63,6 +67,7 @@ function useQueueRows(sessionId: string, summaries: readonly BackgroundTask[]) {
     ? JSON.stringify(summaries.map((task) => [task.id, task.queueVersion ?? task.updatedAt, task.queueHeld]))
     : '';
   const [rows, setRows] = useState<QueuedTurn[]>([]);
+  const [loadedSignal, setLoadedSignal] = useState('');
   const [loading, setLoading] = useState(Boolean(signal));
   const [busy, setBusy] = useState(false);
   const [readError, setReadError] = useState('');
@@ -88,6 +93,7 @@ function useQueueRows(sessionId: string, summaries: readonly BackgroundTask[]) {
     if (!signal) {
       if (locked.current) refreshAfterChange.current = true;
       setRows([]);
+      setLoadedSignal('');
       setReadError('');
       setLoading(false);
       return;
@@ -107,7 +113,10 @@ function useQueueRows(sessionId: string, summaries: readonly BackgroundTask[]) {
       } catch (error) {
         if (id === readId.current) setReadError(error instanceof Error ? error.message : '读取队列失败。');
       } finally {
-        if (id === readId.current) setLoading(false);
+        if (id === readId.current) {
+          setLoadedSignal(signal);
+          setLoading(false);
+        }
       }
     })();
     return () => {
@@ -127,6 +136,7 @@ function useQueueRows(sessionId: string, summaries: readonly BackgroundTask[]) {
       if (!current.current) return;
       const turns = ownTurns(result, sessionId);
       setRows(turns);
+      setLoadedSignal(signal);
       setReadError('');
       return turns;
     } catch (error) {
@@ -149,7 +159,8 @@ function useQueueRows(sessionId: string, summaries: readonly BackgroundTask[]) {
   const queuedIds = new Set(summaries.map((task) => task.id));
   return {
     rows: rows.filter((row) => queuedIds.has(row.id)),
-    loading,
+    // A layout effect can run before the new summary's async read starts.
+    loading: loading || Boolean(signal && loadedSignal !== signal),
     busy,
     readError,
     feedback,
@@ -167,13 +178,22 @@ function requiresConfirmation(row: QueuedTurn) {
   return row.hold === 'predecessor' || row.predecessorFailed || row.replacesCheckpoint;
 }
 
-export function TurnQueue({ sessionId, summaries = [], edit, onEdit }: QueueProps) {
+export function TurnQueue({
+  sessionId,
+  summaries = [],
+  edit,
+  onEdit,
+  focusRequest,
+  onFocusHandled
+}: QueueProps) {
   const { rows, loading, busy, readError, feedback, setFeedback, change, refresh } = useQueueRows(
     sessionId,
     summaries
   );
   const [collapsed, setCollapsed] = useState(false);
   const [confirm, setConfirm] = useState<{ id: string; version: string }>();
+  const target = useRef<HTMLLIElement>(null);
+  const handled = useRef<QueueFocus | undefined>(undefined);
   const locked = busy || Boolean(edit) || Boolean(readError);
   const held = rows.filter((row) => row.hold).length;
   const editing = rows.find((row) => row.id === edit?.id);
@@ -183,6 +203,49 @@ export function TurnQueue({ sessionId, summaries = [], edit, onEdit }: QueueProp
   const release = Boolean(
     edit?.release && editing?.version === edit.version && !requiresConfirmation(editing)
   );
+
+  useLayoutEffect(() => {
+    if (!focusRequest) {
+      handled.current = undefined;
+      return;
+    }
+    if (handled.current === focusRequest) return;
+    const finish = (found: boolean) => {
+      if (handled.current === focusRequest) return;
+      handled.current = focusRequest;
+      onFocusHandled?.(focusRequest, found);
+    };
+    const task = summaries.find((item) => item.id === focusRequest.id);
+    if (
+      !task ||
+      task.sessionId !== sessionId ||
+      task.source !== 'chat' ||
+      task.status !== 'queued' ||
+      !focusRequest.version ||
+      task.queueVersion !== focusRequest.version
+    )
+      return finish(false);
+
+    if (loading || busy) {
+      // Navigation loses priority as soon as the user starts another interaction.
+      const cancel = () => finish(false);
+      const events = ['pointerdown', 'keydown', 'compositionstart', 'beforeinput', 'input'];
+      for (const event of events) document.addEventListener(event, cancel, true);
+      return () => {
+        for (const event of events) document.removeEventListener(event, cancel, true);
+      };
+    }
+    const row = target.current;
+    if (!row || readError) return finish(false);
+    if (collapsed) {
+      setCollapsed(false);
+      return;
+    }
+    row.focus({ preventScroll: true });
+    if (document.activeElement !== row) return finish(false);
+    row.scrollIntoView({ block: 'start', inline: 'nearest' });
+    finish(true);
+  }, [busy, collapsed, focusRequest, loading, onFocusHandled, readError, sessionId, summaries]);
 
   const copy = async (prompt: string) => {
     try {
@@ -330,7 +393,18 @@ export function TurnQueue({ sessionId, summaries = [], edit, onEdit }: QueueProp
           const label = `第 ${i + 1} 条消息`;
           const status = row.hold ? '已暂停' : '排队中';
           return (
-            <li key={row.id} data-turn-id={row.id}>
+            <li
+              key={row.id}
+              data-turn-id={row.id}
+              tabIndex={-1}
+              ref={
+                row.sessionId === sessionId &&
+                row.id === focusRequest?.id &&
+                row.version === focusRequest.version
+                  ? target
+                  : undefined
+              }
+            >
               <div className="queue-row">
                 <span className="queued-index">{i + 1}</span>
                 <div className="queued-content">

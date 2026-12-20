@@ -1,6 +1,8 @@
 import type { ReactElement } from 'react';
 
 const icons = {
+  inbox: 'M3 13l3-9h12l3 9v6H3zM3 13h5l2 3h4l2-3h5M9 9h6',
+  pause: 'M8 5v14M16 5v14',
   branch: 'M6 3a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5ZM6 8v8m0 0a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5ZM6 13.5h6a6 6 0 0 0 6-6M15.5 5a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0Z',
   edit: 'M14 5l5 5M4 15 16 3a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 3L9 20l-6 1z',
   archive: 'M3 4h18v4H3zM5 8v12h14V8M10 12h4',

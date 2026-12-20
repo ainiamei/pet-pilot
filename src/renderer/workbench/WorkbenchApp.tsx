@@ -50,7 +50,8 @@ export const WorkbenchApp: React.FC = () => {
         <div className="wb-brand">
           <span className="wb-brand-logo"><WorkbenchIcon name="pet_studio" /></span>
           <span className="wb-brand-title">PetPilot</span>
-          <span className={`presence-dot ${isBusy ? 'busy' : ''}`} title={isBusy ? '正在运行' : '空闲'} />
+          <span className={`presence-dot ${isBusy || model.inbox.length ? 'busy' : ''}`}
+            title={model.inbox.length ? model.inbox.length + ' 项任务' : isBusy ? '正在运行' : '空闲'} />
         </div>
 
         <button type="button" className="new-chat-button sidebar-new-chat" aria-label="新聊天" title="新聊天"

@@ -24,8 +24,15 @@ export default function PersonalHubRoute({ model }: { model: WorkbenchState }) {
         else flashBanner('来源会话已删除。');
       }}
     >
-      {desktopAvailable && <TaskOperationsPanel macOS={permissions.platform === 'darwin'} rules={settings.eventRules ?? []}
-        openSession={(id) => { const session = sessions.find((entry) => entry.id === id); if (session) useSession(session); }} notify={flashBanner} />}
+      {desktopAvailable && <TaskOperationsPanel jobs={model.backgroundTasks} macOS={permissions.platform === 'darwin'} rules={settings.eventRules ?? []}
+        openSession={(job) => {
+          const item = model.inbox.find((task) => task.id === job.id && task.sessionId === job.sessionId &&
+            task.version === job.queueVersion);
+          if (item) return model.openTask(item);
+          const session = sessions.find((entry) => entry.id === job.sessionId);
+          if (session) useSession(session);
+          else flashBanner('原会话已归档或删除。');
+        }} notify={flashBanner} />}
     </PersonalHubTab>
     </>
   );

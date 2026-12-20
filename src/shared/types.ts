@@ -71,6 +71,8 @@ export interface ExecPolicyRule {
 export interface ApprovalRequest {
   id: string;
   sessionId: string;
+  /** Queue owner, when the approval belongs to a durable execution. */
+  executionId?: string;
   toolName: string;
   title: string;
   detail: string;
@@ -487,6 +489,7 @@ export interface TakeoverGate {
 }
 
 export interface BackgroundTask {
+  checkpointMessageId?: string;
   queueVersion?: string;
   queueHeld?: boolean;
   id: string;

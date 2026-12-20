@@ -1,0 +1,221 @@
+.wb-topbar .task-inbox-trigger {
+  position: relative;
+  margin-inline-end: 5px;
+  border: 0;
+  background: transparent;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+.task-inbox-trigger > span {
+  font:
+    650 10px/15px system-ui,
+    sans-serif;
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 15px;
+  border-radius: 10px;
+  padding-inline: 3px;
+  background: var(--raised);
+  color: var(--secondary);
+  outline: 1px solid var(--canvas);
+}
+.task-inbox-trigger[data-attention='true'] > span {
+  background: var(--primary);
+  color: var(--primary-ink);
+}
+.takeover-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.takeover-confirm .btn:last-child {
+  color: var(--danger-text);
+}
+.task-inbox {
+  width: min(510px, 100vw - 24px);
+  max-width: none;
+  max-height: min(580px, 100dvh - 32px);
+  margin: auto;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--canvas);
+  color: var(--text);
+  box-shadow: 0 18px 58px var(--overlay-shadow);
+  padding: 0;
+  text-align: left;
+  overscroll-behavior: contain;
+}
+.task-inbox[open] {
+  display: flex;
+  flex-direction: column;
+}
+.task-inbox::backdrop {
+  background: rgb(7 13 25 / 40%);
+}
+.task-inbox header {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 14px 14px 10px 18px;
+}
+.task-inbox h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.task-inbox header span {
+  font-size: 12px;
+  color: var(--muted);
+}
+.task-inbox header button {
+  margin-left: auto;
+  flex: none;
+}
+.task-inbox > label {
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  gap: 8px;
+  margin: 0 16px 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--muted);
+}
+.task-inbox > label:focus-within,
+.task-inbox-trigger:focus-visible,
+.task-inbox button:focus-visible,
+.chat-scroll .turn-recovery:focus,
+.chat-scroll .msg-block:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.task-inbox input[type='search'] {
+  background: transparent;
+  color: var(--text);
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-size: 14px;
+  outline: none;
+  min-width: 0;
+  flex: 1;
+}
+.task-inbox input::placeholder {
+  color: var(--muted);
+}
+.task-inbox-list {
+  overflow: auto;
+  padding: 0 10px 12px;
+  overscroll-behavior: contain;
+  scroll-padding: 8px;
+}
+.task-inbox-list p {
+  margin: 24px 8px 30px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--muted);
+}
+.task-inbox-list h3 {
+  margin: 10px 8px 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.task-inbox-list section + section {
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+}
+.task-inbox-list button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 54px;
+  padding: 9px;
+  border-radius: 9px;
+  color: var(--muted);
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  border: none;
+  text-align: start;
+}
+.task-inbox-list button:is(:hover, :focus-visible) {
+  background: var(--hover);
+}
+.task-inbox-list .wb-icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.task-inbox-list .task-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 69px;
+}
+.task-inbox-list [data-attention='true'] .task-kind {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.task-inbox-title {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.task-inbox-title > * {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-inbox-title strong {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 550;
+}
+.task-inbox-title small {
+  font-size: 12px;
+}
+.task-inbox-list time {
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 700px) {
+  .wb-topbar .new-chat-button span {
+    display: none;
+  }
+  .section-header .topbar-start > h1 {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .wb-topbar .toolbar-navigation:has(.task-inbox-trigger) {
+    gap: 1px;
+  }
+  .wb-topbar .topbar-start:has(.task-inbox-trigger) {
+    min-width: 80px;
+    gap: 4px;
+  }
+  .wb-topbar .topbar-start:has(.task-inbox-trigger + .new-chat-button) {
+    min-width: 120px;
+  }
+  .wb-topbar .topbar-start:has(.task-inbox-trigger) .topbar-title {
+    min-width: 0;
+    overflow: hidden;
+  }
+}
+@media (max-width: 410px) {
+  .task-inbox-list time {
+    display: none;
+  }
+  .task-inbox-list button {
+    gap: 6px;
+  }
+}
