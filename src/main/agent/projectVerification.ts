@@ -1,5 +1,6 @@
 import { isTerminalDetail, validDetailText } from '../../shared/terminalDetail';
 import type { TerminalDetailReader } from '../store/terminalDetails';
+import { commandResult } from '../../shared/terminalQuote';
 import { testIssue } from '../../shared/testEvidence';
 import { failedTests, maskedTestFailure, requiresEveryTest, restoreTestReport } from './testOutcome';
 import { createHash } from 'node:crypto';
@@ -18,7 +19,7 @@ import {
   sameCheckInputs,
   terminalDigest
 } from './projectEvidence';
-import { checkStamp, stopsRecheck, type QuotedChecks } from './quotedChecks';
+import { checkStamp, stopsRecheck, type BoundChecks } from './quotedChecks';
 import { sanitizeCommandText } from './commandOutput';
 import { npmInvocation } from './projectContext';
 import { checkAmendments, checkCommands, type CheckTarget } from './projectCheckRevisions';
@@ -324,8 +325,8 @@ function restoreReport(
 /** Only process exit records from the current turn or its checkpoint can satisfy a check. */
 export class ProjectVerification {
   private readonly required: Requirement[];
-  private readonly quoted = new Map<string, QuotedChecks['checks'][number]>();
-  private recheck?: { targets: QuotedChecks; checkpoint: TaskCheckpoint };
+  private readonly bound = new Map<string, BoundChecks['checks'][number]>();
+  private recheck?: { targets: BoundChecks; checkpoint: TaskCheckpoint };
   private recheckIssue?: string;
   private running?: RunningCheck;
   requireEveryTest: boolean;
@@ -354,13 +355,13 @@ export class ProjectVerification {
     }
   }
 
-  bindRecheck(targets: QuotedChecks, checkpoint: TaskCheckpoint) {
+  bindRecheck(targets: BoundChecks, checkpoint: TaskCheckpoint) {
     if (targets.cwd !== this.state.cwd || this.script) throw new Error('无法核对原检查的工作目录。');
     this.recheck = { targets, checkpoint };
     for (const item of targets.checks) {
       const key = keyFor(this.state.cwd, item.command);
-      this.quoted.set(key, item);
-      if (item.stamp.startsWith('all:')) this.requireEveryTest = true;
+      this.bound.set(key, item);
+      if (item.reference?.stamp.startsWith('all:')) this.requireEveryTest = true;
       const generic = this.required.findIndex((row) => row.kind === item.kind && !row.key);
       if (generic >= 0) this.required.splice(generic, 1);
       this.requireCheck({ kind: item.kind, key });
@@ -368,7 +369,19 @@ export class ProjectVerification {
   }
 
   private activeRecheck(key: string) {
-    return this.required.some((row) => row.key === key) && this.quoted.get(key);
+    return this.required.some((row) => row.key === key) && this.bound.get(key);
+  }
+
+  private get checkLimit() {
+    // The initial reproduction is not an edit attempt.
+    return MAX_RECHECKS + (this.recheck?.targets.discovery ? 1 : 0);
+  }
+
+  canRepair(session: AgentSession) {
+    return this.confirmedFailures(session).some(
+      (row) =>
+        this.activeRecheck(row.key) && row.recheckRevisions && row.recheckRevisions.length < this.checkLimit
+    );
   }
 
   private recheckVersion(key: string) {
@@ -377,16 +390,16 @@ export class ProjectVerification {
     binding.targets.assertCurrent();
     const revisions = this.state.receipts.find((row) => row.key === key)?.recheckRevisions ?? [];
     const revision = binding.targets.revision(binding.checkpoint);
-    if (revision && revisions.length < MAX_RECHECKS && !revisions.includes(revision)) return revision;
+    if (revision && revisions.length < this.checkLimit && !revisions.includes(revision)) return revision;
   }
 
   coverageIssue(command: string, tests: CheckEvent['tests']) {
     const key = keyFor(this.state.cwd, command);
-    const target = this.quoted.get(key);
+    const target = this.bound.get(key);
     if (!target) return;
     const receipt = this.state.receipts.find((row) => row.key === key);
     const reports = [
-      target.before.tests,
+      target.reference?.before.tests,
       ...(receipt?.priorRechecks ?? []).map((row) => row.tests),
       receipt?.tests
     ];
@@ -415,7 +428,8 @@ export class ProjectVerification {
     if (
       !Array.isArray(previous) ||
       !Array.isArray(revisions) ||
-      revisions.length > MAX_RECHECKS ||
+      revisions.length > this.checkLimit ||
+      (this.recheck?.targets.discovery && revisions[0] !== 'baseline') ||
       previous.length !== revisions.length - 1
     )
       return false;
@@ -450,7 +464,7 @@ export class ProjectVerification {
 
   nextRecheck() {
     if (!this.recheck || this.reviewInputs()) return;
-    for (const [key, item] of this.quoted) {
+    for (const [key, item] of this.bound) {
       const prior = this.state.receipts.find((row) => row.key === key);
       if (prior && prior.status !== 'stale' && prior.status !== 'missing') continue;
       if (this.recheckVersion(key)) return item.command;
@@ -569,7 +583,7 @@ export class ProjectVerification {
     const interrupted = noteId ? this.state.receipts.find((row) => row.withdrawnBy === noteId) : undefined;
     if (interrupted) this.withdrawCheck(interrupted);
     if (this.recheck && stopsRecheck(instruction)) {
-      for (const [key, { kind }] of this.quoted) this.withdrawCheck({ kind, key });
+      for (const [key, { kind }] of this.bound) this.withdrawCheck({ kind, key });
       return;
     }
     const requirement = ({ kind, command }: CheckTarget): Requirement => ({
@@ -578,8 +592,8 @@ export class ProjectVerification {
     });
     for (const amendment of checkAmendments(instruction, commandKind)) {
       if (amendment.action === 'withdrawActive') {
-        if (this.recheck && !interrupted && this.quoted.size === 1) {
-          for (const [key, { kind }] of this.quoted) this.withdrawCheck({ kind, key });
+        if (this.recheck && !interrupted && this.bound.size === 1) {
+          for (const [key, { kind }] of this.bound) this.withdrawCheck({ kind, key });
         }
         // Resolve "this check" only against the attempt paired with this note.
         // A later task must never acquire the cancelled attempt's identity.
@@ -642,7 +656,7 @@ export class ProjectVerification {
     if (this.recheck) {
       const target = this.activeRecheck(keyFor(this.state.cwd, command));
       if (!target || target.command !== command)
-        throw new Error('只允许按原参数复验引用的检查，未执行替代命令。');
+        throw new Error('只允许按原参数执行已确认的检查，未执行替代命令。');
     }
     if (this.withdrawnCommand(command)) {
       throw new Error('用户已撤回这项工程检查，命令未执行。请只运行最新要求的检查。');
@@ -652,7 +666,7 @@ export class ProjectVerification {
   assertAllowedTool(name: string, args: Record<string, unknown>) {
     if (this.recheck) {
       if (!this.recheck.targets.allows(name) || (name === 'verify_project' && args.action === 'review_diff'))
-        throw new Error('本轮仅允许针对引用的检查核对、修复和复验。');
+        throw new Error('本轮仅允许针对已确认的检查核对、修复和复验。');
       if (name === 'run_shell' || name === 'verify_project') {
         const command = name === 'run_shell' ? args.command : args.customCommand;
         if (typeof command === 'string') this.assertAllowedCommand(command);
@@ -703,7 +717,9 @@ export class ProjectVerification {
           ) {
             throw new Error('先前复验记录缺失或用例统计不匹配，请核对后重试。');
           }
-          if (row.status !== 'passed') continue;
+          const reproduction =
+            !target.reference && row.status === 'failed' && row.exitCode !== undefined && !row.withdrawnBy;
+          if (row.status !== 'passed' && !reproduction) continue;
           const { targets, checkpoint } = this.recheck;
           const revision = targets.revision(checkpoint);
           const linked = linkedCheckOutput(restarting ?? targets.session, row);
@@ -713,7 +729,7 @@ export class ProjectVerification {
             !row.inputs ||
             linked.log.checkStamp !==
               checkStamp(linked.log, row.inputs, linked.log.checkStamp.startsWith('all:')) ||
-            this.coverageIssue(linked.log.command, linked.log.tests) ||
+            (row.status === 'passed' && this.coverageIssue(linked.log.command, linked.log.tests)) ||
             !revision ||
             row.recheckRevisions?.at(-1) !== revision ||
             linked.log.command !== target.command
@@ -854,7 +870,7 @@ export class ProjectVerification {
       )
         return false;
     }
-    const target = this.quoted.get(key);
+    const target = this.bound.get(key);
     let revisions = prior?.recheckRevisions;
     if (target && event.status === 'pending') {
       const revision = this.recheckVersion(key);
@@ -956,13 +972,37 @@ export class ProjectVerification {
     }
   }
 
+  private comparison(row: ProjectReceipt): Pick<ProjectCheck, 'recheck'> {
+    const target = this.bound.get(row.key);
+    if (target?.reference) return { recheck: target.reference.before };
+    const first = row.priorRechecks?.[0];
+    if (!target || !this.recheck || !first || row.recheckRevisions?.[0] !== 'baseline') return {};
+    const linked = linkedCheckOutput(this.recheck.targets.session, {
+      ...row,
+      ...first,
+      status: 'failed',
+      withdrawnBy: undefined
+    });
+    if (!linked || linked.log.command !== target.command) return {};
+    const { log } = linked;
+    return {
+      recheck: {
+        source: 'initial',
+        logId: log.id,
+        exitCode: log.exitCode,
+        outcome: commandResult(log).state,
+        tests: log.tests
+      }
+    };
+  }
+
   rows(): ProjectCheck[] {
     const blocked = this.scriptBlockedReason;
     const receipts = this.script
       ? this.state.receipts.filter((row) => row.key === this.script?.key && !blocked)
       : this.state.receipts.filter((row) => row.uncertain || !this.withdrawn(row));
-    const rows: ProjectCheck[] = receipts.map(
-      ({
+    const rows: ProjectCheck[] = receipts.map((row) => {
+      const {
         key,
         label,
         status,
@@ -974,11 +1014,12 @@ export class ProjectVerification {
         terminalLogId,
         inProject,
         uncertain
-      }) => ({
+      } = row;
+      return {
         label,
         kind,
         ...(inProject && !uncertain && terminalLogId && { logId: terminalLogId }),
-        ...(this.quoted.has(key) && { recheck: this.quoted.get(key)?.before }),
+        ...this.comparison(row),
         tests,
         status,
         exitCode,
@@ -992,8 +1033,8 @@ export class ProjectVerification {
               : this.previousFailures.has(key)
                 ? '复验已通过，上次退出码 ' + this.previousFailures.get(key) + '。'
                 : undefined)
-      })
-    );
+      };
+    });
     for (const { kind, key } of this.required) {
       if (
         receipts.some(
@@ -1008,7 +1049,7 @@ export class ProjectVerification {
         kind,
         label: key && key === this.script?.key ? '指定脚本' : labels[kind],
         status: 'missing',
-        ...(key && this.quoted.has(key) && { recheck: this.quoted.get(key)?.before }),
+        ...(key && this.bound.get(key)?.reference && { recheck: this.bound.get(key)?.reference?.before }),
         detail:
           this.recheckIssue ??
           (key && key === this.script?.key && blocked

@@ -950,7 +950,7 @@ test('short repairs bind one failed project check, never an arbitrary manual quo
     const bound = bindQuotedChecks(session, original, commandKind);
     assert.equal(bound.intent, 'repair');
     assert.deepEqual(
-      bound.checks.map((item) => item.before.logId),
+      bound.checks.map((item) => item.reference.before.logId),
       [log.id]
     );
     const manual = structuredClone(original);

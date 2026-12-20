@@ -23,7 +23,8 @@ import {
   terminalDigest
 } from './projectEvidence';
 import { separateStopRequest } from './projectCheckRevisions';
-import { npmInvocation } from './projectContext';
+import { npmInvocation, repairCommand } from './projectContext';
+import { protectedCheckPath, repairDigest } from './repairSource';
 import { assertTaskPath } from './taskPath';
 import { retainedDiagnostic } from './terminalReferences';
 import { failedTests } from './testOutcome';
@@ -34,12 +35,14 @@ export { quotedCheckIntent };
 type Intent = 'repair' | 'rerun';
 type Inputs = NonNullable<ProjectReceipt['inputs']>;
 type Check = {
-  quote: TerminalQuote;
   kind: VerifyCheckKind;
   command: string;
-  stamp: string;
   inputs: Inputs;
-  before: NonNullable<ProjectCheck['recheck']>;
+  reference?: {
+    quote: TerminalQuote;
+    stamp: string;
+    before: NonNullable<ProjectCheck['recheck']>;
+  };
 };
 
 const changed = '原检查的目录、入口文件或执行记录已变化。请核对项目后重新指定要执行的命令。';
@@ -142,15 +145,39 @@ export function bindQuotedChecks(
     )
       throw new Error(unsupported);
     return {
-      quote,
       kind,
       command: log.command,
       inputs,
-      stamp,
-      before: { logId: log.id, exitCode: log.exitCode, outcome: commandResult(log).state, tests: log.tests }
+      reference: {
+        quote,
+        stamp,
+        before: { logId: log.id, exitCode: log.exitCode, outcome: commandResult(log).state, tests: log.tests }
+      }
     };
   });
-  return new QuotedChecks(session, cwd, intent, checks);
+  return new BoundChecks(session, cwd, intent, checks);
+}
+
+/** Select a standard project check from local metadata. A checkpoint is only
+ * evidence of the past selection, never a source of executable commands. */
+export function bindProjectRepair(
+  session: AgentSession,
+  kind: VerifyCheckKind,
+  classify: (command: string) => VerifyCheckKind | undefined,
+  resume?: TaskCheckpoint
+) {
+  const cwd = projectPath(session.currentCwd || session.workspaceDir);
+  const command = repairCommand(session.workspaceDir, cwd, kind);
+  if (!literalCheck(command) || classify(command) !== kind) throw new Error(unsupported);
+  const inputs = captureCheckInputs(cwd, command);
+  const saved = resume?.project;
+  if (
+    resume &&
+    (saved?.cwd !== cwd || saved.repair?.command !== command || saved.repair.stamp !== inputs.stamp)
+  ) {
+    throw new Error(changed);
+  }
+  return new BoundChecks(session, cwd, 'repair', [{ kind, command, inputs }]);
 }
 
 const readTools = new Set(['read_file', 'find_files', 'grep_search', 'code_symbols', 'update_plan']);
@@ -171,7 +198,7 @@ export function stopsRecheck(text: string) {
 }
 
 /** Bind execution to local records. No command, working directory or approval comes from model text. */
-export class QuotedChecks {
+export class BoundChecks {
   private readonly protectedFiles: Set<string>;
   constructor(
     readonly session: AgentSession,
@@ -180,6 +207,11 @@ export class QuotedChecks {
     readonly checks: Check[]
   ) {
     this.protectedFiles = new Set(checks.flatMap((item) => item.inputs.paths.map(projectPath)));
+  }
+
+  get discovery() {
+    const [first] = this.checks;
+    if (first && !first.reference) return { command: first.command, stamp: first.inputs.stamp };
   }
 
   allows(name: string) {
@@ -193,7 +225,16 @@ export class QuotedChecks {
 
   assertCurrent() {
     for (const item of this.checks) {
-      if (resolveCheck(this.session, item.quote, this.cwd).stamp !== item.stamp) throw new Error(changed);
+      if (item.reference) {
+        if (resolveCheck(this.session, item.reference.quote, this.cwd).stamp !== item.reference.stamp)
+          throw new Error(changed);
+      } else if (
+        projectPath(this.session.currentCwd || this.session.workspaceDir) !== this.cwd ||
+        repairCommand(this.session.workspaceDir, this.cwd, item.kind) !== item.command ||
+        captureCheckInputs(this.cwd, item.command).stamp !== item.inputs.stamp
+      ) {
+        throw new Error(changed);
+      }
     }
   }
 
@@ -250,9 +291,7 @@ export class QuotedChecks {
     if (
       this.intent !== 'repair' ||
       this.protectedFiles.has(real) ||
-      /(?:^|[\\/._-])(?:tests?|__tests__|specs?|fixtures?|snapshots?|__snapshots__|config|node_modules|vendor|git)(?:[\\/._-]|$)/iu.test(
-        name
-      ) ||
+      protectedCheckPath(name) ||
       !/\.(?:[cm]?[jt]sx?|vue|svelte|css|html|py|rs|go|swift|cs|java|kt|rb|php|c|cpp|cc|h|hpp)$/iu.test(name)
     )
       throw new Error(protectedTarget);
@@ -286,9 +325,9 @@ export class QuotedChecks {
     for (const edit of edits) {
       if (edit.content === null) throw new Error(protectedTarget);
       this.assertTarget(edit.path);
-      const file = captureFileVersion(edit.path);
-      if (!file.digest) throw new Error(protectedTarget);
-      before.set(edit.path, file.digest);
+      const digest = repairDigest(edit.path, projectPath(edit.path), edit.content);
+      if (!digest) throw new Error(protectedTarget);
+      before.set(edit.path, digest);
     }
     return (proof: FileOutputCheck) => {
       const sha256 = before.get(proof.path);
@@ -299,12 +338,8 @@ export class QuotedChecks {
   revision(checkpoint: TaskCheckpoint) {
     if (this.intent === 'rerun') return 'rerun';
     const files = checkpoint.fileOutputs;
-    if (
-      !files?.length ||
-      checkpoint.removedFiles?.length ||
-      checkpoint.recentActions.some((row) => row.patch)
-    )
-      return;
+    if (checkpoint.removedFiles?.length || checkpoint.recentActions.some((row) => row.patch)) return;
+    if (!files?.length) return this.discovery ? 'baseline' : undefined;
     const versions = this.changedSources(files);
     if (!versions?.length) return;
     return hash(versions.sort());

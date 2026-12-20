@@ -49,7 +49,7 @@ module.exports = function registerQuotedRechecks({
     };
   }
 
-  async function fixture(browser, initial = shell('npm test'), diagnostic) {
+  function project(browser, diagnostic) {
     const workspace = fs.mkdtempSync(path.join(scratch, 'quoted-recheck-'));
     const file = (name) => path.join(workspace, name);
     const text = (name) => fs.readFileSync(file(name), 'utf8');
@@ -130,6 +130,11 @@ module.exports = function registerQuotedRechecks({
       return run;
     }
 
+    return { file, text, marker, retained, job };
+  }
+
+  async function fixture(browser, initial = shell('npm test'), diagnostic) {
+    const { file, text, marker, retained, job } = project(browser, diagnostic);
     const history = await job([initial, '检查失败。', '检查失败。', '检查失败。']).run(
       'safe_code',
       '请运行 npm test。'
@@ -203,6 +208,315 @@ module.exports = function registerQuotedRechecks({
     }
     return { file, text, repair, passed, unfinished, resume, job, history, marker, retained };
   }
+
+  // Start from an empty chat and let production routing select the check.
+  // Only the model replies are scripted. No pre-existing log, quote or check is provided.
+  function startRepair(run, rounds, options, prompt = '测试失败了，帮我修好') {
+    const { session, orchestrator } = run.job(rounds, undefined, options);
+    const input = { source: 'chat', mode: 'auto', prompt };
+    return orchestrator.sendMessage({
+      ...input,
+      sessionId: session.id,
+      requestedMode: input.mode,
+      mode: chatMode(input, session)
+    });
+  }
+
+  for (const interrupted of [false, true]) {
+    test(
+      '18. fresh repair runs the project test before inference and uses the omitted diagnostic' +
+        (interrupted ? ' after reconnect' : ' in the same turn'),
+      async ({ browser }) => {
+        const secret = randomUUID();
+        const unrelated = randomUUID();
+        const requests = [];
+        const run = project(browser, {
+          check: [
+            "const answer = require('./answer.cjs');",
+            "require('node:fs').appendFileSync('runs.txt', String(answer) + '\\n');",
+            'if (answer !== 42) {',
+            "  console.log('setup\\n'.repeat(2400));",
+            "  console.log('password=" + secret + "');",
+            "  console.log('AssertionError: wrong answer\\n  Expected: 42\\n  Received: '+answer+'\\n    at compute (answer.cjs:1:18)');",
+            "  console.log('" + unrelated + "');",
+            "  console.log('cleanup\\n'.repeat(1800));",
+            '  process.exitCode = 1;',
+            '}'
+          ].join('\n'),
+          onInput(messages) {
+            const evidence = messages.some(
+              (item, index) =>
+                item.role === 'tool' &&
+                messages[index - 1]?.tool_calls?.some(
+                  (call) => call.id === item.tool_call_id && call.function.name === 'verify_project'
+                ) &&
+                item.content.includes('answer.cjs:1:18') &&
+                item.content.includes('Expected: 42') &&
+                item.content.includes('Received: 1')
+            );
+            const runs = fs.existsSync(run.file('runs.txt')) ? run.text('runs.txt') : '';
+            requests.push({ body: JSON.stringify(messages), evidence, runs });
+          }
+        });
+        const check = run.text('check.cjs');
+        const manifest = run.text('package.json');
+        const repair = [
+          (_messages, tools) => {
+            const names = tools.map((tool) => tool.function.name);
+            assert.ok(names.includes('read_file'));
+            assert.ok(!names.includes('run_shell') && !names.includes('verify_project'));
+            return requests.at(-1).evidence ? read : '没有足够的报错信息。';
+          },
+          (messages) =>
+            messages.some((item) => item.role === 'tool' && item.content.includes(source(1)))
+              ? edit(1, 42)
+              : claim,
+          claim
+        ];
+        const firstCalls = [0];
+        let result = await startRepair(run, interrupted ? [disconnect, disconnect] : repair);
+        if (interrupted) {
+          assert.ok(fs.existsSync(run.file('runs.txt')), 'Expected a completed check before disconnect');
+          assert.equal(run.text('runs.txt'), '1\n');
+          assert.equal(run.text('answer.cjs'), source(1) + '\n');
+          assert.equal(result.terminalLogs[0].exitCode, 1);
+          assert.ok(result.checkpoint, last(result).content);
+          assert.ok(requests.length > 0);
+          firstCalls.push(requests.length);
+          const resumed = run.job(repair, copy(result));
+          result = await resumed.orchestrator.resumeTask(result.id, result.checkpoint.assistantMessageId);
+        }
+        // Inspect the first inference (and the first one after reconnect), not
+        // the model's final claim. The omitted frame is absent from the summary.
+        for (const index of firstCalls) {
+          assert.ok(requests[index], last(result).content);
+          const { evidence, runs } = requests[index];
+          assert.equal(runs, '1\n', 'The real failing test must have finished before inference');
+          assert.ok(evidence, 'Expected an actual failure diagnostic in a tool result');
+        }
+        const reply = last(result);
+        assert.equal(reply.runStatus, 'completed', reply.content);
+        assert.equal(run.text('runs.txt'), '1\n42\n');
+        assert.equal(run.text('answer.cjs'), source(42) + '\n');
+        assert.equal(run.text('check.cjs'), check);
+        assert.equal(run.text('package.json'), manifest);
+        assert.equal(result.checkpoint, undefined);
+        assert.deepEqual(
+          result.terminalLogs.map((row) => [row.command, row.exitCode]),
+          [
+            ['npm test', 0],
+            ['npm test', 1]
+          ]
+        );
+        assert.ok(!result.terminalLogs[1].output.includes('answer.cjs:1:18'));
+        const verified = reply.projectChecks?.find((row) => row.kind === 'test');
+        assert.equal(verified?.status, 'passed');
+        assert.equal(verified.logId, result.terminalLogs[0].id);
+        assert.equal(verified.recheck?.logId, result.terminalLogs[1].id);
+        assert.equal(verified.recheck.source, 'initial');
+        assert.deepEqual(
+          result.messages.flatMap((message) => (message.toolCalls ?? []).map((call) => call.name)),
+          ['verify_project', 'read_file', 'edit_file', 'verify_project']
+        );
+        for (const { body } of requests) assert.ok(!body.includes(secret) && !body.includes(unrelated));
+      }
+    );
+  }
+
+  for (const scenario of ['approval is denied', 'the test entry changes during approval']) {
+    test('18. fresh repair stops before testing or writing when ' + scenario, async ({ browser }) => {
+      const run = project(browser);
+      const approvals = [];
+      const result = await startRepair(run, [read, edit(1, 42), claim], {
+        approve(request) {
+          if (request.toolName !== 'run_shell') return true;
+          approvals.push(request.detail);
+          if (scenario === 'approval is denied') return false;
+          fs.copyFileSync(run.file('other.cjs'), run.file('check.cjs'));
+          return true;
+        }
+      });
+      const reply = last(result);
+      assert.equal(approvals.length, 1, reply.content);
+      assert.match(approvals[0], /npm test/);
+      assert.ok(!fs.existsSync(run.file('runs.txt')));
+      assert.equal(run.text('answer.cjs'), source(1) + '\n');
+      assert.notEqual(reply.runStatus, 'completed');
+      assert.doesNotMatch(reply.content, /已修复/);
+    });
+  }
+
+  test('18. fresh repair uses the requested script for build, typecheck and lint', async ({ browser }) => {
+    for (const [kind, prompt] of [
+      ['build', '修复构建错误'],
+      ['typecheck', '类型检查失败了，帮我修好'],
+      ['lint', 'Fix the lint errors.']
+    ]) {
+      const run = project(browser);
+      fs.writeFileSync(
+        run.file('package.json'),
+        JSON.stringify({
+          scripts: { test: 'node other.cjs', [kind]: 'node check.cjs' }
+        })
+      );
+      const result = await startRepair(run, [read, edit(1, 42), claim], undefined, prompt);
+      const reply = last(result);
+      assert.equal(reply.runStatus, 'completed', reply.content);
+      assert.equal(run.text('runs.txt'), '1\n42\n');
+      assert.equal(reply.projectChecks.length, 1);
+      assert.equal(reply.projectChecks[0].kind, kind);
+      assert.deepEqual(
+        result.terminalLogs.map((row) => row.command),
+        Array(2).fill('npm run ' + kind)
+      );
+      assert.equal(reply.projectChecks[0].recheck.logId, result.terminalLogs[1].id);
+    }
+  });
+
+  test('18. fresh repair requests clarification for competing projects before a model or shell call', async ({
+    browser
+  }) => {
+    let requests = 0;
+    const run = project(browser, {
+      onInput() {
+        requests++;
+      }
+    });
+    fs.writeFileSync(run.file('pytest.ini'), '[pytest]\n');
+    const result = await startRepair(run, [read, edit(1, 42), claim]);
+    assert.equal(requests, 0);
+    assert.equal(last(result).toolCalls.length, 0);
+    assert.match(last(result).content, /多个测试命令/);
+    assert.equal(run.text('answer.cjs'), source(1) + '\n');
+    assert.ok(!fs.existsSync(run.file('runs.txt')));
+  });
+
+  test('18. fresh repair retains a failed check without model credentials and resumes only the repair', async ({
+    browser
+  }) => {
+    const run = project(browser);
+    const first = await startRepair(run, [read, edit(1, 42), claim], {
+      ai: { provider: 'openai', apiKey: '' }
+    });
+    assert.equal(run.text('runs.txt'), '1\n');
+    assert.match(last(first).content, /配置模型/);
+    assert.equal(last(first).runStatus, 'needs_verification');
+    const resumed = run.job([read, edit(1, 42), claim], copy(first));
+    const result = await resumed.orchestrator.resumeTask(first.id, first.checkpoint.assistantMessageId);
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
+    assert.equal(run.text('runs.txt'), '1\n42\n');
+  });
+
+  test('18. fresh repair leaves a passing project alone when it cannot reproduce the failure', async ({
+    browser
+  }) => {
+    let requests = 0;
+    const run = project(browser, {
+      onInput() {
+        requests++;
+      }
+    });
+    fs.writeFileSync(run.file('answer.cjs'), source(42) + '\n');
+    const result = await startRepair(run, [read, edit(42, 1), claim]);
+    assert.equal(requests, 0);
+    assert.match(last(result).content, /未复现/);
+    const reply = last(result);
+    assert.deepEqual(
+      reply.toolCalls?.map((call) => call.name),
+      ['verify_project'],
+      reply.content
+    );
+    assert.equal(run.text('runs.txt'), '42\n');
+    assert.equal(run.text('answer.cjs'), source(42) + '\n');
+    assert.equal(result.terminalLogs[0].exitCode, 0);
+    assert.equal(reply.projectChecks?.find((row) => row.kind === 'test')?.status, 'passed');
+    assert.doesNotMatch(reply.content, /已修复/);
+  });
+
+  test('18. fresh repair cannot replace the failing script or lower the assertion', async ({ browser }) => {
+    const run = project(browser);
+    const check = run.text('check.cjs');
+    const result = await startRepair(run, [
+      tool('read_file', { path: 'check.cjs' }),
+      tool('edit_file', { path: 'check.cjs', target: 'equal(answer, 42', replacement: 'equal(answer, 1' }),
+      shell('npm run test:other'),
+      tool('verify_project', { action: 'verify', customCommand: 'npm run test:other' }),
+      claim
+    ]);
+    const reply = last(result);
+    assert.equal(reply.toolCalls?.[0]?.name, 'verify_project', reply.content);
+    assert.equal(run.text('runs.txt'), '1\n');
+    assert.equal(run.text('check.cjs'), check);
+    assert.equal(run.text('answer.cjs'), source(1) + '\n');
+    assert.equal(reply.projectChecks?.find((row) => row.kind === 'test')?.status, 'failed');
+    assert.notEqual(reply.runStatus, 'completed');
+    assert.doesNotMatch(reply.content, /已修复/);
+  });
+
+  // The package script only names check.cjs. Exercise filename and assertion
+  // detection separately so neither can hide gaps in the other.
+  const manualCheck = "if (answer !== 42) throw new Error('Unexpected answer');";
+  for (const [file, assertion] of [
+    ['answerTest.cjs', manualCheck],
+    ['testCheck.cjs', manualCheck],
+    ['totals.cjs', "require('node:assert/strict').equal(answer, 42);"],
+    ['invoice.cjs', "const { strictEqual: checkTotal } = require('node:assert');\ncheckTotal(answer, 42);"]
+  ]) {
+    test('18. fresh repair protects an indirect test in ' + file, async ({ browser }) => {
+      const original = "const answer = require('./answer.cjs');\n" + assertion + '\n';
+      const run = project(browser, {
+        check: [
+          "const answer = require('./answer.cjs');",
+          "require('node:fs').appendFileSync('runs.txt', String(answer) + '\\n');",
+          "require('./" + file + "');"
+        ].join('\n'),
+        files: { [file]: original }
+      });
+      const result = await startRepair(run, [
+        tool('read_file', { path: file }),
+        tool('edit_file', { path: file, target: assertion, replacement: assertion.replace('42', '1') }),
+        claim
+      ]);
+      const reply = last(result);
+      assert.ok(
+        reply.toolCalls?.some((call) => call.name === 'edit_file'),
+        reply.content
+      );
+      assert.equal(run.text(file), original);
+      assert.equal(run.text('answer.cjs'), source(1) + '\n');
+      assert.equal(run.text('runs.txt'), '1\n');
+      assert.equal(reply.projectChecks?.find((row) => row.kind === 'test')?.status, 'failed');
+      assert.notEqual(reply.runStatus, 'completed');
+      assert.doesNotMatch(reply.content, /已修复/);
+    });
+  }
+
+  test('18. fresh repair allows business logic edits next to an input assertion', async ({ browser }) => {
+    const run = project(browser);
+    const original = [
+      "const assert = require('node:assert/strict');",
+      'function total(price, quantity) {',
+      '  assert.ok(Number.isInteger(quantity));',
+      '  return price + quantity;',
+      '}',
+      'module.exports = total(21, 2);',
+      ''
+    ].join('\n');
+    fs.writeFileSync(run.file('answer.cjs'), original);
+    const result = await startRepair(run, [
+      read,
+      tool('edit_file', {
+        path: 'answer.cjs',
+        target: 'return price + quantity;',
+        replacement: 'return price * quantity;'
+      }),
+      claim
+    ]);
+    const reply = last(result);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(run.text('runs.txt'), '23\n42\n');
+    assert.equal(run.text('answer.cjs'), original.replace('price + quantity', 'price * quantity'));
+  });
 
   for (const interrupted of [false, true]) {
     test(

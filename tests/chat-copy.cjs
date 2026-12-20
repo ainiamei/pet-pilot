@@ -781,6 +781,18 @@ async function checkCaseCounts(wc, js, show, select, copy) {
       await js('getSelection().removeAllRanges()');
 
       await show(
+        message('修复后已按原命令复验。', [{ ...check, recheck: { ...recheck, source: 'initial' } }])
+      );
+      assert.deepEqual(await comparedRows(), ['首次检查', previous, '本次复验', now]);
+      const firstLabel = comparison + ' dt:first-of-type';
+      await js(`document.querySelector('${firstLabel}').scrollIntoView({block:'center',behavior:'instant'})`);
+      await select(firstLabel, '首次检查');
+      for (let i = 0; i < 100 && !(await js("!!document.querySelector('.chat-copy-selection')")); i++)
+        await delay(15);
+      await copy('.chat-copy-selection', '首次检查');
+      await js('getSelection().removeAllRanges()');
+
+      await show(
         message('尚无本次复验结果。', [
           { ...check, recheck, status: 'stale' },
           { ...check, recheck, status: 'pending' },

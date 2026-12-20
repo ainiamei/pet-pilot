@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { captureFileVersion } from '../store/fileVersionGuard';
 import { buildCustomAgentsIndexPrompt } from './customAgentsLoader';
 import { expandInstructionImports } from './claudeCompatLoader';
 import { buildProjectAutoMemoryPromptBlock } from './projectAutoMemory';
@@ -43,15 +44,27 @@ const REPO_MAP_SKIP = new Set([
   '.local-app'
 ]);
 
-const MANIFESTS = [
-  'package.json',
-  'pyproject.toml',
-  'requirements.txt',
-  'pytest.ini',
-  'Cargo.toml',
-  'go.mod',
-  'Package.swift'
+type CheckKind = 'test' | 'typecheck' | 'build' | 'lint';
+
+const toolchains: ReadonlyArray<{
+  stack: string;
+  manifests: string[];
+  commands: Partial<Record<CheckKind, string>>;
+}> = [
+  {
+    stack: 'Python',
+    manifests: ['pyproject.toml', 'requirements.txt', 'pytest.ini'],
+    commands: { test: 'pytest' }
+  },
+  {
+    stack: 'Rust',
+    manifests: ['Cargo.toml'],
+    commands: { typecheck: 'cargo check', build: 'cargo build', test: 'cargo test' }
+  },
+  { stack: 'Go', manifests: ['go.mod'], commands: { build: 'go build ./...', test: 'go test ./...' } },
+  { stack: 'Swift', manifests: ['Package.swift'], commands: { build: 'swift build', test: 'swift test' } }
 ];
+const MANIFESTS = ['package.json', ...toolchains.flatMap(({ manifests }) => manifests)];
 
 // Git rules and the tree summary belong to the repository. Commands belong to
 // the nearest project, even when its manifest does not provide a given check.
@@ -74,23 +87,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function readPackage(dir: string) {
+function packageProfile(pkg: unknown) {
+  if (!isRecord(pkg)) throw new Error('无效的 package.json');
   const scripts = new Map<string, string>();
-  let typescript = false;
-  try {
-    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-    if (isRecord(pkg)) {
-      typescript = isRecord(pkg.devDependencies) && typeof pkg.devDependencies.typescript === 'string';
-      if (isRecord(pkg.scripts)) {
-        for (const [name, body] of Object.entries(pkg.scripts)) {
-          if (typeof body === 'string') scripts.set(name, body.trim());
-        }
-      }
+  const typescript = isRecord(pkg.devDependencies) && typeof pkg.devDependencies.typescript === 'string';
+  if (isRecord(pkg.scripts)) {
+    for (const [name, body] of Object.entries(pkg.scripts)) {
+      if (typeof body === 'string') scripts.set(name, body.trim());
     }
+  }
+  return { scripts, typescript, packageManager: pkg.packageManager };
+}
+
+function readPackage(dir: string) {
+  try {
+    return packageProfile(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')));
   } catch {
     // An absent or unreadable package file supplies no runnable scripts.
+    return packageProfile({});
   }
-  return { scripts, typescript };
 }
 
 /** Normalize only npm aliases and global display flags. Do not change script arguments. */
@@ -136,6 +151,130 @@ function placeholder(
   });
   checked.set(name, result);
   return result;
+}
+
+function projectScripts(scripts: ReadonlyMap<string, string>) {
+  const checked = new Map<string, boolean>();
+  const runnable = (name: string) => scripts.has(name) && !placeholder(name, scripts, checked);
+  return {
+    available: [...scripts.keys()].filter(runnable),
+    test: runnable('test') ? 'test' : runnable('test:unit') ? 'test:unit' : undefined,
+    build: runnable('build') ? 'build' : undefined,
+    lint: runnable('lint') ? 'lint' : undefined,
+    typecheck: runnable('typecheck') ? 'typecheck' : undefined
+  };
+}
+
+const lockFiles = new Map([
+  ['package-lock.json', 'npm'],
+  ['pnpm-lock.yaml', 'pnpm'],
+  ['yarn.lock', 'yarn'],
+  ['bun.lock', 'bun'],
+  ['bun.lockb', 'bun']
+]);
+
+function repairRoot(workspaceDir: string, cwd: string) {
+  if (
+    typeof workspaceDir !== 'string' ||
+    typeof cwd !== 'string' ||
+    !path.isAbsolute(workspaceDir) ||
+    !path.isAbsolute(cwd)
+  )
+    throw new Error('请先选择有效的工作区与项目目录。');
+  let root: string;
+  let current: string;
+  try {
+    root = fs.realpathSync.native(workspaceDir);
+    current = fs.realpathSync.native(cwd);
+    if (!fs.statSync(current).isDirectory()) throw new Error();
+  } catch {
+    throw new Error('无法读取工作区或当前项目目录，请检查路径与访问权限。');
+  }
+  const relative = path.relative(root, current);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
+    throw new Error('当前目录不在工作区内，请切换到工作区中的项目根目录。');
+  const project = projectDirectory(current, root);
+  // Checks such as pytest and go test ./... would silently test only the subtree.
+  if (project !== current)
+    throw new Error('请切换到项目根目录「' + project + '」后重试，以免漏掉其他目录的检查。');
+  return current;
+}
+
+function projectFile(dir: string, name: string) {
+  let file: fs.Stats | undefined;
+  try {
+    file = fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
+  } catch {
+    throw new Error('无法检查项目文件 ' + name + '，请核对文件权限。');
+  }
+  if (file && (!file.isFile() || file.nlink !== 1))
+    throw new Error(name + ' 不是独立的普通文件，无法自动选择检查命令。');
+  return Boolean(file);
+}
+
+function repairScript(dir: string, kind: CheckKind) {
+  let pkg: ReturnType<typeof packageProfile>;
+  try {
+    const file = path.join(dir, 'package.json');
+    const chunks: Buffer[] = [];
+    captureFileVersion(file, { realPath: file, maxBytes: 1024 * 1024, chunks });
+    pkg = packageProfile(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  } catch {
+    throw new Error('无法核对 package.json，请检查文件格式、位置和大小。');
+  }
+  const scripts = projectScripts(pkg.scripts);
+  const script = scripts[kind];
+  if (
+    kind === 'test' &&
+    script !== 'test' &&
+    scripts.available.filter((name) => name.startsWith('test:')).length > 1
+  )
+    throw new Error('当前项目有多个测试脚本，请指定要修复的测试命令。');
+  if (!script) return;
+
+  const managers = new Set<string>();
+  const field = pkg.packageManager;
+  if (field !== undefined) {
+    const match =
+      typeof field === 'string' &&
+      /^(npm|pnpm|yarn|bun)(?:@\d+(?:\.\d+){0,2}(?:-[\w.-]+)?(?:\+[\w.-]+)?)?$/.exec(field);
+    if (!match) throw new Error('无法识别 package.json 中的 packageManager，请指定检查命令。');
+    managers.add(match[1]);
+  }
+  for (const [name, manager] of lockFiles) {
+    if (projectFile(dir, name)) managers.add(manager);
+  }
+  if (managers.size > 1) throw new Error('包管理器声明或锁文件有冲突，请核对后指定检查命令。');
+  const [manager = 'npm'] = managers;
+  // bun test invokes the built-in runner, not the project's test script.
+  return manager + (script === 'test' && manager !== 'bun' ? ' ' : ' run ') + script;
+}
+
+/**
+ * Resolve a single standard check without running git, scanning the tree, or
+ * treating package script bodies or model text as shell commands.
+ */
+export function repairCommand(workspaceDir: string, cwd: string, kind: CheckKind): string {
+  const labels = { test: '测试', typecheck: '类型检查', build: '构建', lint: '静态检查' };
+  if (typeof kind !== 'string' || !Object.hasOwn(labels, kind))
+    throw new Error('无法识别检查类型，请明确指定项目检查。');
+  const project = repairRoot(workspaceDir, cwd);
+  const files = new Set(MANIFESTS.filter((name) => projectFile(project, name)));
+  const candidates: string[] = [];
+  if (files.has('package.json')) {
+    const command = repairScript(project, kind);
+    if (command) candidates.push(command);
+  }
+  for (const { manifests, commands } of toolchains) {
+    const command = commands[kind];
+    if (command && manifests.some((name) => files.has(name))) candidates.push(command);
+  }
+  if (candidates.length > 1)
+    throw new Error('检测到多个' + labels[kind] + '命令（' + candidates.join('、') + '），请指定其中一个。');
+  // The repo map can suggest npx, but automatic repair must not install a compiler.
+  if (!candidates.length)
+    throw new Error('当前项目未找到可用的' + labels[kind] + '命令，请核对项目根目录或指定命令。');
+  return candidates[0];
 }
 
 /** Re-read the active package so a later edit to a placeholder can be verified. */
@@ -262,50 +401,24 @@ export function buildWorkspaceRepoMap(workspaceDir: string, currentCwd?: string)
   if (fs.existsSync(pkgPath)) {
     stacks.push('Node.js');
     const { scripts, typescript } = readPackage(project);
-    const checked = new Map<string, boolean>();
-    const runnable = (name: string) => scripts.has(name) && !placeholder(name, scripts, checked);
-    availableScripts = [...scripts.keys()].filter(runnable).slice(0, 18);
-    const typecheck = runnable('typecheck');
-    if (typecheck || fs.existsSync(path.join(project, 'tsconfig.json')) || typescript) {
+    const checks = projectScripts(scripts);
+    availableScripts = checks.available.slice(0, 18);
+    if (checks.typecheck || fs.existsSync(path.join(project, 'tsconfig.json')) || typescript) {
       stacks.push('TypeScript');
-      typecheckCmd = typecheck ? 'npm run typecheck' : 'npx tsc --noEmit';
+      typecheckCmd = checks.typecheck ? 'npm run typecheck' : 'npx tsc --noEmit';
     }
-    if (runnable('build')) buildCmd = 'npm run build';
-    if (runnable('test')) testCmd = 'npm test';
-    else if (runnable('test:unit')) testCmd = 'npm run test:unit';
-    if (runnable('lint')) lintCmd = 'npm run lint';
+    if (checks.build) buildCmd = 'npm run build';
+    if (checks.test) testCmd = checks.test === 'test' ? 'npm test' : 'npm run ' + checks.test;
+    if (checks.lint) lintCmd = 'npm run lint';
   }
 
-  // Python
-  if (
-    fs.existsSync(path.join(project, 'pyproject.toml')) ||
-    fs.existsSync(path.join(project, 'requirements.txt')) ||
-    fs.existsSync(path.join(project, 'pytest.ini'))
-  ) {
-    stacks.push('Python');
-    testCmd ??= 'pytest';
-  }
-
-  // Rust
-  if (fs.existsSync(path.join(project, 'Cargo.toml'))) {
-    stacks.push('Rust');
-    typecheckCmd ??= 'cargo check';
-    buildCmd ??= 'cargo build';
-    testCmd ??= 'cargo test';
-  }
-
-  // Go
-  if (fs.existsSync(path.join(project, 'go.mod'))) {
-    stacks.push('Go');
-    buildCmd ??= 'go build ./...';
-    testCmd ??= 'go test ./...';
-  }
-
-  // Swift
-  if (fs.existsSync(path.join(project, 'Package.swift'))) {
-    stacks.push('Swift');
-    buildCmd ??= 'swift build';
-    testCmd ??= 'swift test';
+  for (const { stack, manifests, commands } of toolchains) {
+    if (!manifests.some((file) => fs.existsSync(path.join(project, file)))) continue;
+    stacks.push(stack);
+    testCmd ??= commands.test;
+    typecheckCmd ??= commands.typecheck;
+    buildCmd ??= commands.build;
+    lintCmd ??= commands.lint;
   }
 
   // Git branch & dirty count (bounded 1.2s timeout)

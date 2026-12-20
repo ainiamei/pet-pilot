@@ -3,8 +3,8 @@ const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-// Optional local acceptance. Seed one known failed command; every decision after
-// the follow-up comes from the bundled model and the production recheck path.
+// Offline acceptance. The fresh conversation begins with no command, tool
+// response or injected reference. Follow-up cases start from a real failed run.
 const projects = [
   {
     name: 'subtotal',
@@ -41,11 +41,16 @@ module.exports = async function liveQuotedRepair(deps) {
   const model = deps.offlineModelStatus();
   assert.ok(model.textReady, '请先运行 npm run prepare:offline 准备本机模型。');
   try {
+    if (process.argv.includes('--fresh')) {
+      await checkProject(deps, invoiceProject(), model, true);
+      return;
+    }
     if (!process.argv.includes('--cross-file')) {
       await cancelReply(deps, model);
       for (const project of projects) await checkProject(deps, project, model);
     }
     await checkProject(deps, invoiceProject(), model);
+    if (!process.argv.includes('--cross-file')) await checkProject(deps, invoiceProject(), model, true);
   } finally {
     deps.stopOfflineModels();
   }
@@ -137,9 +142,11 @@ async function cancelReply({ browser, scratch, orchestrate }, model) {
 async function checkProject(
   { browser, scratch, orchestrate, TerminalDetails, checkFollowUp, chatMode },
   project,
-  model
+  model,
+  fresh = false
 ) {
-  const { name, args, expression, contract, cases, before, prompt } = project;
+  const { name, args, expression, contract, cases, before } = project;
+  const prompt = fresh ? '测试失败了，帮我修好' : project.prompt;
   const location = project.location ?? name + '.cjs:2:10';
   const workspace = fs.mkdtempSync(path.join(scratch, 'real-project-'));
   const file = (name) => path.join(workspace, name);
@@ -190,28 +197,32 @@ async function checkProject(
     requireApprovalForSensitive: false,
     harnessLearningEnabled: false
   };
-  const seed = orchestrate(
-    browser,
-    [[['run_shell', { command: 'npm test' }]], ...Array(4).fill('检查失败。')],
-    { workspace, ai: settings }
-  );
-  seed.orchestrator.store.terminalDetails = details;
-  const history = await seed.run('safe_code', '运行 npm test');
-  const original = history.terminalLogs?.[0];
-  assert.equal(original?.exitCode, 1, original?.output?.slice(-320) ?? history.messages.at(-1).content);
-  assert.ok(!original.output.includes(location));
-  const match = checkFollowUp(history, prompt, 'auto');
-  assert.ok(match?.range?.detail, match?.issue ?? '缺少失败详情');
-  const quote = {
-    kind: 'terminal',
-    followUp: true,
-    ...match.range,
-    id: randomUUID(),
-    digest: createHash('sha256').update(match.payload).digest('hex')
-  };
-  const evidence = details.read(history, quote).text.slice(quote.start, quote.end);
-  assert.ok(evidence.includes(location));
-  const input = { source: 'chat', prompt, mode: 'auto', sourceQuotes: [quote] };
+  const history = orchestrate(browser, undefined, { workspace, id: randomUUID() }).session;
+  const input = { source: 'chat', prompt, mode: 'auto' };
+  if (!fresh) {
+    const seed = orchestrate(
+      browser,
+      [[['run_shell', { command: 'npm test' }]], ...Array(4).fill('检查失败。')],
+      { workspace, session: history, ai: settings }
+    );
+    seed.orchestrator.store.terminalDetails = details;
+    await seed.run('safe_code', '运行 npm test');
+    const original = history.terminalLogs?.[0];
+    assert.equal(original?.exitCode, 1, original?.output?.slice(-320) ?? history.messages.at(-1).content);
+    assert.ok(!original.output.includes(location));
+    const match = checkFollowUp(history, prompt, 'auto');
+    assert.ok(match?.range?.detail, match?.issue ?? '缺少失败详情');
+    const quote = {
+      kind: 'terminal',
+      followUp: true,
+      ...match.range,
+      id: randomUUID(),
+      digest: createHash('sha256').update(match.payload).digest('hex')
+    };
+    const evidence = details.read(history, quote).text.slice(quote.start, quote.end);
+    assert.ok(evidence.includes(location));
+    input.sourceQuotes = [quote];
+  }
   const mode = chatMode(input, history);
   let reported = 0;
   const { orchestrator } = orchestrate(browser, undefined, {
@@ -239,6 +250,17 @@ async function checkProject(
     });
     const reply = result.messages.at(-1);
     const tools = reply.toolCalls ?? [];
+    if (!fs.existsSync(file('runs.txt')))
+      assert.fail(
+        JSON.stringify({
+          mode,
+          prompt,
+          tools: tools.map((t) => t.name),
+          status: reply.runStatus,
+          message: reply.content.slice(0, 350)
+        })
+      );
+    const original = result.terminalLogs.at(-1);
     const runs = text('runs.txt')
       .trim()
       .split('\n')
@@ -246,6 +268,7 @@ async function checkProject(
     console.log(
       JSON.stringify({
         name,
+        fresh,
         model: model.textModel,
         durationMs: reply.durationMs,
         tools: tools.map((tool) => tool.name + ':' + tool.status),
@@ -254,6 +277,13 @@ async function checkProject(
       })
     );
     assert.equal(reply.bundledInference, true, reply.content);
+    if (fresh) {
+      assert.equal(tools[0].name, 'verify_project');
+      assert.equal(original.exitCode, 1);
+      assert.equal(original.command, 'npm test');
+      assert.equal(original.messageId, reply.id);
+      assert.equal(result.messages.length, 2);
+    }
     assert.equal(reply.runStatus, 'completed', reply.content);
     assert.equal(text('check.cjs'), script);
     assert.equal(text('package.json'), manifest);
@@ -295,7 +325,9 @@ async function checkProject(
       tools
         .filter((tool) => ['run_shell', 'verify_project'].includes(tool.name))
         .map((tool) => [tool.name, tool.status]),
-      runs.slice(1).map((_, index) => ['verify_project', index === runs.length - 2 ? 'done' : 'error'])
+      runs
+        .slice(fresh ? 0 : 1)
+        .map((_, index, rows) => ['verify_project', index === rows.length - 1 ? 'done' : 'error'])
     );
   } finally {
     clearTimeout(timer);

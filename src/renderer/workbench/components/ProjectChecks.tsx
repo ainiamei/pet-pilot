@@ -69,7 +69,7 @@ function CheckResult({ item }: { item: ProjectCheck }) {
   if (!recheck) return result;
   return (
     <dl className="check-comparison" aria-label={item.label + '复验对比'}>
-      <dt>引用记录</dt>
+      <dt>{recheck.source === 'initial' ? '首次检查' : '引用记录'}</dt>
       <dd>
         <span>{(typeof recheck.outcome === 'string' && recheck.outcome.trim()) || '状态未知'}</span>
         <span className="check-measurements">{measurements(recheck)}</span>

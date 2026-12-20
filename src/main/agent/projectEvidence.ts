@@ -6,6 +6,7 @@ import type { AgentSession, ProjectReceipt, TaskCheckpoint, TerminalLogRecord } 
 import { sanitizeCommandText } from './commandOutput';
 import { projectDirectory, scriptName } from './projectContext';
 import { fileVersion } from './taskChecks';
+import { protectedCheckPath } from './repairSource';
 import { assertTaskPath } from './taskPath';
 import { parseCodexOrUnifiedPatch } from './tools/codexPatchEngine';
 import { extractErrorDiagnostics } from './tools/codexVerifyAndReview';
@@ -251,9 +252,7 @@ export function prepareProjectRepair(
       path.isAbsolute(relative) ||
       relative.startsWith('..') ||
       protectedFiles.has(projectPath(file)) ||
-      /(?:^|[\\/._-])(?:tests?|__tests__|specs?|fixtures?|snapshots?|__snapshots__|config)(?:[\\/._-]|$)/i.test(
-        relative
-      )
+      protectedCheckPath(relative)
     )
       return;
   }

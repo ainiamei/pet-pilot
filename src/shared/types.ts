@@ -267,7 +267,14 @@ export interface ProjectCheck {
   logId?: string;
   kind?: 'typecheck' | 'build' | 'test' | 'lint' | 'custom';
   /** Historical evidence shown for comparison only. */
-  recheck?: { logId: string; exitCode: number; outcome: string; tests?: TestSummary };
+  recheck?: {
+    logId: string;
+    exitCode: number;
+    outcome: string;
+    tests?: TestSummary;
+    /** Older messages always compare against a selected terminal record. */
+    source?: 'initial' | 'quote';
+  };
   tests?: TestSummary;
   label: string;
   status: 'pending' | 'passed' | 'failed' | 'stale' | 'missing';
@@ -481,7 +488,12 @@ export interface PendingPatch {
 export interface TaskCheckpoint {
   reviewProgress?: import('./fileReview').ReviewProgress;
   steeringNotes?: ChatMessage['steeringNotes'];
-  project?: { cwd: string; receipts: ProjectReceipt[] };
+  project?: {
+    cwd: string;
+    receipts: ProjectReceipt[];
+    /** An automatic repair re-discovers this command and checks its inputs on resume. */
+    repair?: { command: string; stamp: string };
+  };
   removedFiles?: string[];
   completedPatchFiles?: string[];
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
