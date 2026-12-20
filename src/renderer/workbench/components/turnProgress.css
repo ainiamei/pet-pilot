@@ -163,6 +163,28 @@
   margin-top: 4px;
 }
 
+.command-first-output {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.command-resume {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 8px;
+  margin-top: 4px;
+}
+
+.command-resume button {
+  color: var(--accent-text);
+}
+
 .tool-section-title {
   display: flex;
   align-items: center;

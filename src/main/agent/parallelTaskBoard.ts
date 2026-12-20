@@ -803,6 +803,7 @@ export class ParallelTaskBoardManager {
         output: res.output.slice(0, 6000),
         exitCode,
         durationMs,
+        firstOutputMs: res.firstOutputMs,
         tests,
         timedOut,
         aborted,

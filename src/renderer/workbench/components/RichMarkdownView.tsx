@@ -56,7 +56,7 @@ export const RichMarkdownView: React.FC<{
   );
   // A selection can pin the old DOM past the last streaming update. Keep its
   // exact source with it, even if two versions produce the same HTML.
-  const visible = useSelectableText(container, rendered);
+  const { visible } = useSelectableText(container, rendered);
   const { html, thinkText } = visible;
   const paused = visible.text !== text || html !== rendered.html || thinkText !== rendered.thinkText;
   const markup = useMemo(() => ({ __html: html }), [html]);

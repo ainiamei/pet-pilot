@@ -130,6 +130,7 @@ export interface TerminalLogRecord {
   output: string;
   exitCode: number;
   durationMs: number;
+  firstOutputMs?: number;
   sandboxed?: boolean;
   sandboxMode?: SandboxMode;
   sandboxViolation?: boolean;

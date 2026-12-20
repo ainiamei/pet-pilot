@@ -234,3 +234,17 @@ test('multiline quoted credentials and CR-only private-key records cannot escape
   assert.match(sanitizeCommandText(lines), /--verbose\nOK/);
   assert.doesNotMatch(sanitizeCommandText('-----BEGIN PRIVATE KEY-----\rprivateTail'), /privateTail/);
 });
+
+test('a burst of short lines is sanitized and delivered in bounded batches on every read', () => {
+  const pieces = [];
+  const filter = new CommandTextFilter((text) => pieces.push(text));
+  filter.write('first\n');
+  assert.deepEqual(pieces, ['first\n']);
+  const repeated = 'build output 📝\n'.repeat(16000);
+  filter.write(repeated + 'api_key=hide_this_value\nlast');
+  assert.ok(pieces.length < 36);
+  assert.ok(pieces.every((text) => text.length <= limit * 3 && text.isWellFormed()));
+  assert.equal(pieces.join(''), 'first\n' + repeated + 'api_key=[REDACTED]\n');
+  filter.finish();
+  assert.equal(pieces.at(-1), 'last');
+});

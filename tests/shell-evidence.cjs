@@ -61,6 +61,54 @@ test('the Windows wrapper sends plain output and keeps progress metadata off std
   assert.ok(script.includes("Write-Output '中文'"));
   assert.ok(script.includes('$PWD.Path'));
   assert.doesNotMatch(script, /Get-Location/i);
+  assert.ok(script.indexOf('Import-Module') > 0);
+  for (const suffix of ['Utility', 'Management']) {
+    const name = 'Microsoft.PowerShell.' + suffix;
+    assert.ok(script.includes('"$PSHOME\\Modules\\' + name + '\\' + name + '.psd1"'));
+  }
+  assert.doesNotMatch(script, /PSModulePath|UserProfile/i);
+});
+
+test('Windows cmdlet loading leaves native commands untouched and installs policy guards last', () => {
+  const scriptFor = (command) => {
+    const { args } = resolvePlatformSandboxInvocation({
+      platform: 'win32',
+      wsRoot: scratch,
+      command,
+      innerPosixScript: '',
+      cwdSentinel: 'cwd',
+      opts: { mode: 'read-only', allowNetwork: false }
+    });
+    return Buffer.from(args.at(-1), 'base64').toString('utf16le');
+  };
+  assert.doesNotMatch(scriptFor('node index.cjs'), /Import-Module/);
+  assert.doesNotMatch(scriptFor('npm run test:ci'), /Import-Module/);
+  for (const command of [
+    "Set-Location -LiteralPath '文件夹'",
+    'node main.cjs | Out-String',
+    'Get-ChildItem',
+    'cd src',
+    '& .\\build.ps1'
+  ]) {
+    const script = scriptFor(command);
+    const start = script.indexOf('Import-Module');
+    const guard = script.indexOf('function Set-Content');
+    assert.ok(start > 0 && start < guard && guard < script.indexOf(command), command);
+    assert.ok(script.indexOf('function Invoke-WebRequest') > start);
+  }
+});
+
+test('Windows cmdlet startup preserves the read-only file guard', { skip: !win }, async (t) => {
+  const target = path.join(scratch, 'guard-check.txt');
+  const result = await run("Set-Content -LiteralPath 'guard-check.txt' -Value 'blocked'", {
+    mode: 'read-only',
+    allowNetwork: false
+  });
+  t.diagnostic('Guarded cmdlet (ms) close=' + result.durationMs);
+  assert.equal(result.sandboxViolation, true);
+  assert.match(result.output, /SANDBOX_VIOLATION/);
+  assert.notEqual(result.exitCode, 0);
+  assert.equal(fs.existsSync(target), false);
 });
 
 test('long mixed output keeps both ends of each stream, the final failure and changed directory', async (t) => {
@@ -69,26 +117,53 @@ test('long mixed output keeps both ends of each stream, the final failure and ch
   const script = fixture(
     'large.cjs',
     `
+    const fs=require('node:fs');
     const chunk = ('x'.repeat(512) + '\\n').repeat(10240);
-    process.stdout.write('BUILD_START\\n' + chunk + 'BUILD_END\\n');
-    process.stderr.write('CHECK_START\\n' + chunk.slice(-65536) + 'FAIL src/math.ts:93 expected 5\\n');
-    process.exitCode = 23;
+    process.stdout.write('BUILD_START\\n');
+    const deadline=Date.now()+7000;
+    const poll=setInterval(()=>{
+      if(!fs.existsSync('ready.signal')){
+        if(Date.now()>deadline) {clearInterval(poll); process.exitCode=24;}
+        return;
+      }
+      clearInterval(poll);
+      process.stdout.write(chunk + 'BUILD_END\\n');
+      process.stderr.write('CHECK_START\\n' + chunk.slice(-65536) + 'FAIL src/math.ts:93 expected 5\\n');
+      process.exitCode = 23;
+    },15);
   `
   );
   const enter = win ? "Set-Location -LiteralPath 'folder with spaces'" : "cd 'folder with spaces'";
   const start = Date.now();
   let first, last;
+  let initial = '';
+  let notified = false;
   const result = await run(enter + '\n' + script.replace('large.cjs', '../large.cjs'), {
     // This stress test checks 5 MiB of output and both exit paths. The dedicated
     // timeout and cancellation tests below use their own short deadlines.
     ...(win ? { timeoutMs: 90000 } : {}),
-    onOutputChunk() {
+    onOutputChunk(chunk, stream) {
       last = Date.now() - start;
       first ??= last;
+      if (stream === 'stdout' && !notified) {
+        initial += chunk;
+        if (initial.includes('BUILD_START')) {
+          // Only a live delivery can unblock the child. A replay at exit is too late.
+          fs.writeFileSync(path.join(scratch, subdir, 'ready.signal'), 'go');
+          notified = true;
+        }
+      }
     }
   });
   t.diagnostic(`Mixed output (ms) first=${first}, last=${last}, close=${result.durationMs}`);
   assert.equal(result.exitCode, 23);
+  assert.ok(notified);
+  assert.ok(
+    Number.isSafeInteger(result.firstOutputMs) &&
+      result.firstOutputMs >= 0 &&
+      result.firstOutputMs < result.durationMs
+  );
+  assert.ok(first < 15000, 'first output took ' + first + ' ms');
   assert.match(result.output, /BUILD_START/);
   assert.match(result.output, /BUILD_END/);
   assert.match(result.output, /CHECK_START/);
@@ -150,13 +225,15 @@ test('agent command records redact before stdout and stderr are shortened', asyn
   assert.ok(result.output.length <= 6000);
 });
 
-test('a passing log filter cannot hide a failing test process', async () => {
+test('a passing log filter cannot hide a failing test process', async (t) => {
   const fail = fixture('fail.cjs', "console.log('validation failed'); process.exitCode = 17;");
   const result = await run(fail + (win ? ' | Out-String' : ' | cat'), {
     mode: 'workspace-write',
     allowNetwork: false
   });
+  t.diagnostic('Filtered output (ms) first=' + result.firstOutputMs + ', close=' + result.durationMs);
   assert.equal(result.exitCode, 17);
+  assert.ok(result.firstOutputMs < 15000, 'filter took ' + result.firstOutputMs + ' ms');
   assert.match(result.output, /validation failed/);
   const success = await run(fixture('pass.cjs', "console.log('passed');"));
   assert.equal(success.exitCode, 0);
@@ -428,4 +505,18 @@ test('a split compiler diagnostic halfway through a long build survives truncati
   assert.match(result.output, /^BEGIN/);
   assert.match(result.output, /END$/);
   assert.ok(result.output.length <= 6000);
+});
+
+test('the private directory marker is never counted as output, while stderr alone is timed', async () => {
+  const silent = await run(win ? '$null = 1' : ':');
+  assert.equal(silent.exitCode, 0);
+  assert.equal(silent.firstOutputMs, undefined);
+  const error = await run(fixture('error.cjs', "process.stderr.write('诊断信息');process.exitCode=5;"));
+  assert.equal(error.exitCode, 5);
+  assert.equal(error.output, '诊断信息');
+  assert.ok(
+    Number.isSafeInteger(error.firstOutputMs) &&
+      error.firstOutputMs >= 0 &&
+      error.firstOutputMs <= error.durationMs
+  );
 });

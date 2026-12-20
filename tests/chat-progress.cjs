@@ -190,6 +190,8 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
   let stream, worker;
   const panel = '.live-command';
   const output = panel + ' .command-output';
+  const resume = panel + ' [data-action="resume-output"]';
+  const liveCopy = panel + ' [data-action="copy-output"]';
   try {
     await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
     await js(`
@@ -247,6 +249,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     assert.equal(await js(select(toggle) + ".getAttribute('aria-expanded')"), 'true');
     await fits(panel);
     await copy(panel + ' [data-action="copy-command"]', command);
+    const selectedVersion = await text(output);
     await js(`(() => {
       const text=${select(output)}.firstChild;
       document.addEventListener('selectionchange', () => { window.selectionReady = true; }, { once: true });
@@ -257,12 +260,20 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     worker.child.stdin.write('next\n');
     await until(() => current()?.output.includes('STDERR-诊断'), 'Receive stderr while selecting text');
     await settle();
+    await until(() => js('!!' + select(resume)), 'Signal new output while selecting');
     assert.equal(await js('String(getSelection())'), '第一行');
+    await copy('.chat-copy-selection', '第一行');
+    await copy(liveCopy, selectedVersion);
+    assert.equal(
+      await js('String(getSelection())'),
+      '第一行',
+      'Copying the displayed frame keeps its selection'
+    );
     await js('getSelection().removeAllRanges()');
     await until(async () => (await text(output)).includes('STDERR-诊断'), 'stderr before process exit');
     assert.equal(worker.code, undefined);
     assert.equal(await js('!!document.querySelector(".live-command img")'), false);
-    await copy(panel + ' [data-action="copy-output"]', current().output);
+    await copy(liveCopy, current().output);
     console.log(
       'PASS 15. A real child streams stdout and stderr through preload, with keyboard expansion and copy'
     );
@@ -483,7 +494,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     await until(async () => (await text(output)).includes('BACKGROUND-STREAM'), 'Second command is visible');
     assert.match(await text(panel), /命令已截短/);
     assert.equal(await js('!!' + select(panel + ' [data-action="copy-command"]')), false);
-    await copy(panel + ' [data-action="copy-output"]', 'BACKGROUND-STREAM');
+    await copy(liveCopy, 'BACKGROUND-STREAM');
     await fits(panel);
     await quoteLive('BACKGROUND-STREAM');
     const repeated = {
@@ -547,6 +558,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
         toolId: 'cancel',
         toolIndex: 3,
         output: '用户停止',
+        firstOutputMs: 0,
         aborted: true,
         exitCode: 130
       }
@@ -568,6 +580,8 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     );
     const result = (id) => '.terminal-result[data-command-id="' + id + '"]';
     assert.match(await text(result(stream.id) + ' .command-state'), /完成|成功|退出码 0/);
+    assert.doesNotMatch(await text(result(stream.id) + ' .command-duration'), /首次输出/);
+    assert.match(await text(result('interrupted') + ' .command-duration'), /首次输出 0 毫秒/);
     assert.match(await text(result('timed-out') + ' .command-state'), /超时/);
     assert.match(await text(result('interrupted') + ' .command-state'), /已取消|中断|已停止/);
     assert.doesNotMatch(await text('body'), /UNRELATED-LOG|STALE-AFTER-STOP/);
@@ -638,6 +652,106 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     await copy(result('withdrawn') + ' [data-action="copy-command"]', 'npm test');
     console.log(
       'PASS Terminal verification shows failed tests, strict checks and withdrawal without changing copied logs'
+    );
+
+    // Scroll back while the real bounded output buffer advances by more than a
+    // whole window. Keeping the same numeric scrollTop is insufficient when the
+    // text has been evicted. Copy and resume must use different snapshots.
+    const rolling = { ...target, messageId: 'rolling-run' };
+    wc.send('pilot:session-updated', session(target.sessionId, commandTool, { id: rolling.messageId }));
+    await until(() => requests.some(([, id]) => id === rolling.messageId), 'Subscribe to the rolling log');
+    stream = live.begin(rolling, command, false);
+    const node = select(output);
+    const bottom = () => js(`((pre) => pre.scrollHeight - pre.scrollTop - pre.clientHeight < 2)(${node})`);
+    const scroll = (top) =>
+      js(`(() => {
+      const pre = ${node};
+      pre.focus({preventScroll:true});
+      pre.scrollTop = ${top ?? 'pre.scrollHeight'};
+      pre.dispatchEvent(new Event('scroll'));
+      return pre.scrollTop;
+    })()`);
+    // One long line can also be scrolled in the collapsed view. A progress
+    // rewrite must not move the reader or replace their copy target.
+    const compact = '等待下载进度 '.repeat(90) + '1%';
+    stream.write(compact, 'stdout');
+    await until(async () => (await text(output)) === compact && (await bottom()), 'Compact tail');
+    const compactTop = await scroll(32);
+    assert.ok(compactTop > 0 && !(await bottom()));
+    const initialLines = Array.from({ length: 75 }, (_, i) => '原始行 🧭 ' + i + '\n').join('');
+    stream.write('\r' + initialLines, 'stdout');
+    const latest = () => live.read(rolling.sessionId, rolling.messageId);
+    await until(() => latest()?.output === initialLines, 'Overwrite progress with the new log');
+    await until(() => js('!!' + select(resume)), 'Compact progress pauses during scrollback');
+    assert.equal(await text(output), compact);
+    assert.equal(await js(node + '.scrollTop'), compactTop);
+    await copy(liveCopy, compact);
+    await scroll();
+    await until(async () => (await text(output)).includes('🧭 74'), 'Show the initial rolling log');
+    await keyboard(toggle);
+    await until(async () => (await text(output)) === initialLines, 'Expand rolling log');
+    const end = await scroll();
+    const position = await scroll(76);
+    assert.ok(position > 0 && position < end);
+    const incoming = Array.from({ length: 900 }, (_, i) => '后续输出 ' + i + '\n').join('');
+    stream.write(incoming, 'stdout');
+    await until(
+      () => latest()?.truncated && latest().output.endsWith('输出 899\n'),
+      'Evict earlier live lines'
+    );
+    await settle();
+    assert.ok(!latest().output.includes('原始行'));
+    assert.ok((await text(output)) === initialLines, 'Reading text must survive eviction from live output');
+    assert.equal(await js(node + '.scrollTop'), position);
+    await until(() => js('!!' + select(resume)), 'Offer to return to the latest frame');
+    assert.equal(await js(select(resume) + '.getAttribute("aria-controls")'), await js(node + '.id'));
+    assert.doesNotMatch(await text(panel), /仅保留最近的输出/);
+    await copy(liveCopy, initialLines);
+    await fits(panel);
+    stream.write('末尾新诊断 🚀\n', 'stderr');
+    await until(() => latest()?.output.includes('末尾新诊断'), 'Another frame arrives during review');
+    await settle();
+    assert.equal(await js(node + '.scrollTop'), position);
+    await keyboard(resume);
+    await until(async () => (await text(output)) === latest().output, 'Return to latest retained output');
+    await until(bottom, 'Resume at bottom of the log');
+    assert.equal(await js('document.activeElement === ' + node), true);
+    assert.equal(await js('!!' + select(resume)), false);
+    assert.match(await text(panel), /仅保留最近的输出/);
+    await copy(liveCopy, latest().output);
+    stream.write('报告已更新\n', 'stdout');
+    await until(async () => (await text(output)).includes('报告已更新'), 'Resume following incoming lines');
+    await until(bottom, 'Follow the new tail');
+
+    // Exit while paused. The historical result can differ from both displayed
+    // and pending live text because the runner independently retains both ends.
+    await scroll(48);
+    stream.write('运行结束\n', 'stdout');
+    await until(() => js('!!' + select(resume)), 'Read an older frame before exit');
+    stream.close();
+    const finished = session(target.sessionId, commandTool, {
+      id: rolling.messageId,
+      runStatus: 'completed',
+      content: '检查完成',
+      toolCalls: [read, { ...commandTool, status: 'done' }]
+    });
+    const finalOutput = '原始行 🧭 0\n…\n报告已更新\n运行结束\n';
+    finished.terminalLogs = [
+      { ...log, id: stream.id, messageId: rolling.messageId, output: finalOutput, firstOutputMs: 37 }
+    ];
+    wc.send('pilot:session-updated', finished);
+    await until(async () => (await text('.msg-assistant')).includes('检查完成'), 'Show completed log');
+    assert.equal(await js('!!' + select(panel)), false);
+    if (!(await js(select('.turn-activity') + '.open'))) await keyboard('.turn-activity > summary');
+    await until(() => js('!!' + select(result(stream.id))), 'Show the final receipt');
+    assert.equal(await js('!!' + select('[data-action="resume-output"]')), false);
+    const duration = result(stream.id) + ' .command-duration';
+    assert.equal(await js(select(duration) + '.title'), '首次输出 37 毫秒');
+    assert.match(await text(duration), /首次输出 37 毫秒/);
+    await copy(result(stream.id) + ' [data-action="copy-output"]', finalOutput);
+    assert.deepEqual(dispatched, []);
+    console.log(
+      'PASS Scrollback and copy survive live log eviction, resume follows the latest tail and exit restores only the final record'
     );
 
     const next = { ...target, messageId: 'test-run' };

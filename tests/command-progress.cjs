@@ -118,10 +118,10 @@ test('approval precedes the first live frame and an approved retry has its own o
     assert.equal(command, 'node example.cjs');
     if (opts.mode === 'workspace-write') {
       opts.onOutputChunk('permission denied', 'stderr');
-      return { ...receipt, exitCode: 1, sandboxed: true, output: 'permission denied' };
+      return { ...receipt, firstOutputMs: 0, exitCode: 1, sandboxed: true, output: 'permission denied' };
     }
     opts.onOutputChunk('success', 'stdout');
-    return receipt;
+    return { ...receipt, firstOutputMs: 9 };
   });
   f.context.authorizeVerification = () => gate.promise;
   f.context.authorizeSandboxEscalation = async () => {
@@ -142,6 +142,10 @@ test('approval precedes the first live frame and an approved retry has its own o
     ]
   );
   assert.notEqual(f.logs[0].id, f.logs[1].id);
+  assert.deepEqual(
+    f.logs.map((log) => log.firstOutputMs),
+    [0, 9]
+  );
   assert.deepEqual(
     f.events.filter((e) => e.closed).map((e) => e.commandId),
     f.logs.map((log) => log.id)

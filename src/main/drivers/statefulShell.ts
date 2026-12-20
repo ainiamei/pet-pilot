@@ -36,6 +36,8 @@ export interface ShellRunResult {
   exitCode: number;
   newCwd: string;
   durationMs: number;
+  /** First process output, excluding the shell's private working directory marker. */
+  firstOutputMs?: number;
   sandboxed?: boolean;
   sandboxMode?: SandboxMode;
   sandboxViolation?: boolean;
@@ -213,7 +215,8 @@ export class StatefulWorkspaceTools {
     workspaceRoot?: string,
     sandboxInput: boolean | ShellSandboxOptions = false
   ): Promise<ShellRunResult> {
-    const startTs = Date.now();
+    const startTs = performance.now();
+    const elapsed = () => Math.round(performance.now() - startTs);
     const opts: ShellSandboxOptions =
       typeof sandboxInput === 'boolean'
         ? { mode: sandboxInput ? 'workspace-write' : 'danger-full-access', allowNetwork: true }
@@ -223,7 +226,7 @@ export class StatefulWorkspaceTools {
       exitCode,
       output: output || `(命令执行完毕，退出码 ${exitCode})`,
       newCwd: currentCwd,
-      durationMs: Date.now() - startTs,
+      durationMs: elapsed(),
       sandboxMode: opts.mode
     });
     const cancelled = '[命令已取消]';
@@ -274,8 +277,10 @@ export class StatefulWorkspaceTools {
             stderr: new CommandTextFilter((text) => stderr.append(text))
           }
         : undefined;
+      let firstOutputMs: number | undefined;
       const receive = (chunk: string, stream: 'stdout' | 'stderr') => {
         if (!chunk || finished) return;
+        if (!stopped && child.pid) firstOutputMs ??= elapsed();
         runners?.[stream].write(chunk);
         if (filters) filters[stream].write(chunk);
         else (stream === 'stdout' ? stdout : stderr).append(chunk);
@@ -307,6 +312,7 @@ export class StatefulWorkspaceTools {
         resolve({
           ...result(timedOut ? 124 : stopped ? 130 : code, output),
           newCwd: stopped ? currentCwd : reader.cwd,
+          ...(firstOutputMs !== undefined && { firstOutputMs }),
           ...(tests && { tests }),
           sandboxed: invocation.sandboxed,
           sandboxViolation:

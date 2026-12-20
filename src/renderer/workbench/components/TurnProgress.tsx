@@ -7,7 +7,7 @@ import type { ChatMessage, PlanStep, TerminalLogRecord, ToolCallEntry } from '..
 import { tableReadProgress } from '../../../shared/tableRead';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
-import { hasTextSelection } from './textSelection';
+import { hasTextSelection, useSelectableText } from './textSelection';
 import './turnProgress.css';
 
 const browserActions: Record<string, string> = {
@@ -342,6 +342,20 @@ function Duration({ startedAt }: { startedAt: number }) {
   return <span className="command-duration">{elapsed} 秒</span>;
 }
 
+function CommandTiming({ record }: { record: TerminalLogRecord }) {
+  const first = record.firstOutputMs;
+  const hint =
+    typeof first === 'number' && Number.isFinite(first) && first >= 0
+      ? '首次输出 ' + first + ' 毫秒'
+      : undefined;
+  return (
+    <span className="command-duration" title={hint}>
+      {record.durationMs} 毫秒
+      {hint && <span className="command-first-output">，{hint}</span>}
+    </span>
+  );
+}
+
 function tail(text: string) {
   return terminalText(text).replace(/\n+$/, '').split('\n').slice(-3).join('\n');
 }
@@ -371,25 +385,35 @@ export function CommandPanel({
   const locating = !live && target?.logId === record.id && target.messageId === record.messageId;
   const [manualExpand, setExpanded] = useState(false);
   const expanded = locating || manualExpand;
-  const [selection, setSelection] = useState<string>();
   const output = useRef<HTMLPreElement>(null);
-  const stick = useRef(true);
+  const opened = useRef(false);
   const id = useId();
-  const rendered = selection ?? (expanded ? terminalText(record.output) : tail(record.output));
-  useEffect(() => {
-    const pre = output.current;
-    if (!live || !pre) return;
-    // Keep the text node stable while Chromium has an active selection in the stream.
-    const sync = () => setSelection(hasTextSelection(pre) ? (pre.textContent ?? '') : undefined);
-    document.addEventListener('selectionchange', sync);
-    return () => document.removeEventListener('selectionchange', sync);
-  }, [live]);
+  // A rolling buffer may evict the entire section being read. Keep at most one
+  // displayed frame and always copy its full text, even in the three-line view.
+  const { visible, held, showLatest } = useSelectableText(output, live ? record : undefined, true);
+  const frame = live ? visible : undefined;
+  const shown = frame?.output ?? record.output;
+  const pending =
+    held &&
+    live &&
+    frame !== undefined &&
+    (frame.output !== record.output || frame.truncated !== record.truncated);
+  const rendered = expanded ? terminalText(shown) : tail(shown);
   useLayoutEffect(() => {
     const pre = output.current;
-    if (!pre || selection !== undefined || hasTextSelection(pre)) return;
-    if (stick.current) pre.scrollTop = pre.scrollHeight;
-    if (!expanded) follow?.();
-  }, [rendered, expanded, follow, selection]);
+    if (!pre || hasTextSelection(pre)) return;
+    if (expanded && !opened.current) pre.scrollTop = 0;
+    else if (!held) pre.scrollTop = pre.scrollHeight;
+    opened.current = expanded;
+    if (!held && !expanded) follow?.();
+  }, [rendered, expanded, follow, held]);
+  const resume = () => {
+    const pre = output.current;
+    if (!pre) return;
+    if (hasTextSelection(pre)) pre.ownerDocument.getSelection()?.removeAllRanges();
+    showLatest();
+    pre.focus({ preventScroll: true });
+  };
   const copy = async (value: string) => {
     try {
       await copyText(value);
@@ -414,11 +438,7 @@ export function CommandPanel({
           {!live && ' · 退出码 ' + record.exitCode}
         </span>
         {record.escalated && <span>已提权</span>}
-        {live ? (
-          <Duration startedAt={record.startedAt} />
-        ) : (
-          <span className="command-duration">{record.durationMs} 毫秒</span>
-        )}
+        {live ? <Duration startedAt={record.startedAt} /> : <CommandTiming record={record} />}
         <button
           type="button"
           data-action="toggle-output"
@@ -426,9 +446,7 @@ export function CommandPanel({
           aria-controls={id}
           aria-expanded={expanded}
           onClick={() => {
-            stick.current = expanded;
-            if (!expanded && output.current) output.current.scrollTop = 0;
-            setSelection(undefined);
+            if (expanded && live) showLatest();
             setExpanded(!expanded);
           }}
         >
@@ -464,13 +482,9 @@ export function CommandPanel({
           ref={output}
           className="command-output"
           aria-label="命令输出"
-          data-empty={!record.output}
+          data-empty={!shown}
           tabIndex={0}
           data-expanded={expanded}
-          onScroll={(event) => {
-            const pre = event.currentTarget;
-            stick.current = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 8;
-          }}
         >
           {rendered || (live ? '等待输出…' : '无输出')}
         </pre>
@@ -479,9 +493,10 @@ export function CommandPanel({
             type="button"
             data-action="copy-output"
             aria-label="复制输出"
-            title="复制输出"
-            disabled={!record.output}
-            onClick={() => void copy(record.output)}
+            title={pending ? '复制当前查看的输出' : '复制输出'}
+            disabled={!shown}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => void copy(shown)}
           >
             <WorkbenchIcon name="copy" />
           </button>
@@ -501,7 +516,22 @@ export function CommandPanel({
           )}
         </div>
       </div>
-      {live && record.truncated && <div className="command-truncated">仅保留最近的输出</div>}
+      {frame?.truncated && <div className="command-truncated">仅保留最近的输出</div>}
+      {pending && (
+        <div className="command-resume">
+          <span role="status">有新输出</span>
+          <button
+            type="button"
+            data-action="resume-output"
+            aria-controls={id}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={resume}
+          >
+            查看最新输出
+            <WorkbenchIcon name="down" />
+          </button>
+        </div>
+      )}
       {live && correction && (
         <div className="command-guidance">点「停止」结束整轮。只调整这一步，可补充「{correction}」。</div>
       )}

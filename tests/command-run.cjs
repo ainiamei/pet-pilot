@@ -77,6 +77,11 @@ module.exports = function registerCommandRuns({ test, scratch, orchestrate, Live
         assert.equal(result.terminalLogs.length, 1);
         const [log] = result.terminalLogs;
         assert.equal(log.exitCode, 0);
+        assert.ok(
+          Number.isSafeInteger(log.firstOutputMs) &&
+            log.firstOutputMs >= 0 &&
+            log.firstOutputMs < log.durationMs
+        );
         assert.equal(msg.runStatus, 'completed', msg.content);
         assert.match(msg.content, /退出码 0/);
         assert.equal(log.id, snapshot.commandId);

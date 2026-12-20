@@ -196,6 +196,8 @@ class TerminalLine {
 /** Per-pipe filter. Mask before an excerpt or UI truncation can separate a key from its prefix. */
 export class CommandTextFilter {
   private line?: TerminalLine;
+  private pending = '';
+
   constructor(private readonly emit: (text: string) => void) {
     this.line = new TerminalLine(
       (text) => {
@@ -207,11 +209,22 @@ export class CommandTextFilter {
   }
 
   private publish(text: string) {
-    if (text) this.emit(text.replace(/[\uD800-\uDFFF]/gu, ''));
+    // Bundle completed lines from one pipe read before updating the bounded
+    // excerpt. Otherwise each short line copies the entire trailing window.
+    this.pending += text;
+    if (this.pending.length >= LIMIT) this.flush();
+  }
+
+  private flush() {
+    if (!this.pending) return;
+    const text = this.pending;
+    this.pending = '';
+    this.emit(text.replace(/[\uD800-\uDFFF]/gu, ''));
   }
 
   write(chunk: string) {
     this.line?.write(chunk);
+    this.flush();
   }
 
   finish() {
@@ -219,6 +232,7 @@ export class CommandTextFilter {
     if (!line) return;
     this.line = undefined;
     this.publish(line.current());
+    this.flush();
   }
 }
 

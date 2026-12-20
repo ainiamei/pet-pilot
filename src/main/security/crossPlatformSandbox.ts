@@ -68,6 +68,31 @@ export function buildLinuxBwrapSandboxArgs(
 }
 
 /**
+ * Windows PowerShell can scan every installed module on the first cmdlet in
+ * a stripped environment. Load the inbox cmdlets directly from the engine's
+ * installation first. Keep plain native invocations on their existing path.
+ * This is only a startup hint. PowerShell still parses the entire command.
+ */
+function windowsCmdletPrelude(command: string): string[] {
+  const usesCmdlets =
+    /(?:^|[\s;|&({=])(?:[a-z]+-[a-z]\w*|cd|dir|ls|cat|echo|pwd|type|gc|gci|select|where|sort|tee)\b|\.ps1\b/i.test(
+      command
+    );
+  if (!usesCmdlets) return [];
+  const manifests = ['Management', 'Utility'].map((suffix) => {
+    const name = 'Microsoft.PowerShell.' + suffix;
+    return '"$PSHOME\\Modules\\' + name + '\\' + name + '.psd1"';
+  });
+  // Don't import aliases or change PSModulePath. If a manifest is absent, let
+  // normal command discovery handle that host. Install policy guards afterwards.
+  return [
+    'Import-Module -Name ' +
+      manifests.join(',') +
+      " -Cmdlet '*' -ErrorAction Ignore -WarningAction SilentlyContinue"
+  ];
+}
+
+/**
  * Builds a Windows PowerShell restricted execution wrapper enforcing `read-only` write blocks
  * and optional outbound-network command blocking when running outside danger-full-access.
  */
@@ -81,6 +106,7 @@ export function buildWindowsRestrictedScript(
     // The encoded CLI otherwise serializes module-load progress into stderr as CLIXML.
     "$ProgressPreference = 'SilentlyContinue'",
     '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    ...windowsCmdletPrelude(command),
     '$global:LASTEXITCODE = 0',
     `$env:PETPILOT_SANDBOX_MODE = "${opts.mode}"`,
     `$env:PETPILOT_WORKSPACE_ROOT = '${path.resolve(wsRoot).replaceAll("'", "''")}'`
