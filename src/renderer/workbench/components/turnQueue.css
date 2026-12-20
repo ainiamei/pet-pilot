@@ -137,6 +137,8 @@
   transform: rotate(180deg);
 }
 
+.queue-actions [data-action='steer'],
+.queue-actions [data-action='check-steering'],
 .queue-actions [data-action='release'],
 .queue-actions [data-action='save'],
 .queue-actions [data-action='confirm-release'] {

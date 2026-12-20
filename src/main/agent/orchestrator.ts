@@ -1656,6 +1656,7 @@ export class AgentOrchestrator {
       const publishProjectChecks = () => {
         const rows = project.rows();
         if (rows.length) assistantMsg.projectChecks = rows;
+        else delete assistantMsg.projectChecks;
         return rows;
       };
       const initialChecks = publishProjectChecks();
@@ -1728,6 +1729,7 @@ export class AgentOrchestrator {
         : undefined;
       const readbacks = new Map<ToolCallEntry, HarnessCheck[]>();
       const outputActions = new Map<string, ToolCallEntry>();
+      const withdrawnShellCalls = new Set<ToolCallEntry>();
       let workflowVerification: boolean | undefined;
       let workflowOutputs: Extract<TaskCheck, { type: 'file_output' }>[] = [];
       const agendaResults: boolean[] = [];
@@ -2684,7 +2686,8 @@ ${session.rollingSummary}` });
           }
           const observedBrowser = assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' && call.status === 'done' &&
             ['navigate', 'snapshot', 'wait_for_text', 'wait_for'].includes(String(call.args?.action)));
-          const mutations = (assistantMsg.toolCalls ?? []).filter((call) => changesExternalState(call.name, call.args ?? {}));
+          const mutations = (assistantMsg.toolCalls ?? []).filter((call) =>
+            !withdrawnShellCalls.has(call) && changesExternalState(call.name, call.args ?? {}));
           const fieldRows = handoffOrigin ? tabReview.fields.rows : [];
           if (fieldRows.length && !browserEffects.draftOnly && !requirements.effects.includes('submit') &&
               tabReview.fields.requestsSubmission(currentPrompt)) {
@@ -3208,6 +3211,7 @@ ${session.rollingSummary}` });
               throw new Error(inputProblem + '。本次没有执行，请按工具定义修正参数。');
             }
             if (steering.changed) throw new Error('已收到补充，原步骤未执行。');
+            project.assertAllowedTool(tc.name, parsedArgs);
             const scriptTool = project.singleScript && (tc.name === 'run_shell' || tc.name === 'verify_project');
             if (scriptTool) {
               if (project.scriptBlockedReason) throw new Error(project.scriptBlockedReason);
@@ -3562,8 +3566,12 @@ ${session.rollingSummary}` });
                 osDriver: this.osDriver,
                 somAnnotator: this.somAnnotator,
                 browserEngine: this.browserEngine,
-                verificationDisposition: (resume || recoveredModelRound) && !project.singleScript
-                  ? (dir, command) => project.disposition(dir, command) : undefined,
+                verificationDisposition: (dir, command) => {
+                  if ((resume || recoveredModelRound) && !project.singleScript) return project.disposition(dir, command);
+                  // Preflight the entire resolved batch before it can publish plans or begin the first check.
+                  project.assertAllowedCommand(command);
+                  return 'run';
+                },
                 authorizeVerification: async (command) => {
                   if (this.approvalStopReason) return this.approvalStopReason;
                   if (steering.changed) return '已收到补充，原验收操作未执行。';
@@ -3593,6 +3601,8 @@ ${session.rollingSummary}` });
                   return denied;
                 },
                 onProjectCheck: (event) => {
+                  // A withdrawn approval ends before launch. Keep the replacement runnable.
+                  if (steering.changed && event.status === 'failed' && !event.uncertain && event.exitCode === undefined) return;
                   if (singleVerification && (event.status === 'missing' || event.status === 'pending' ||
                       (steering.changed && !project.scriptReceipt))) return;
                   recordProjectCheck(event);
@@ -3912,6 +3922,7 @@ ${session.rollingSummary}` });
                     }
                     const { name, args: rawArgs } = normalizeBrowserTool(requestedName, input);
                     const args = name === 'write_file' || name === 'edit_file' ? normalizeCommonToolArgs(name, rawArgs) : rawArgs;
+                    project.assertAllowedTool(name, args);
                     const plugin = this.pluginManager.isDynamicPluginTool(name);
                     if (name === 'browser_control') await prepareBrowserAction(args);
                     if (['write_file', 'edit_file', 'office_file', 'export_office_document', 'table_aggregate'].includes(name)) {
@@ -4129,6 +4140,10 @@ ${session.rollingSummary}` });
               });
             }
           } catch (toolErr: any) {
+            if (!recorded && tc.name === 'run_shell' && typeof parsedArgs.command === 'string' &&
+                (steering.changed || project.withdrawnCommand(parsedArgs.command))) {
+              withdrawnShellCalls.add(callEntry);
+            }
             if (toolErr instanceof ForegroundApprovalRequired) {
               callEntry.status = 'error';
               callEntry.durationMs = Date.now() - startTs;

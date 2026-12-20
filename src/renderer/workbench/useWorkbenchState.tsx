@@ -951,7 +951,8 @@ export function useWorkbenchState() {
           completed: '已结束', waiting: '等待确认', failed: '执行未成功', cancelled: '已取消',
           queued: '正在排队', running: '正在执行'
         };
-        const status = result.queueHeld ? '排队已暂停' : states[result.status] || '请核对执行记录';
+        const status = result.steeredTo ? '已转为本轮补充' :
+          result.queueHeld ? '排队已暂停' : states[result.status] || '请核对执行记录';
         flashBanner('已找回原任务，' + status + '，未重复提交。');
       }
     }

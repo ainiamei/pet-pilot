@@ -1,5 +1,7 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { mentionsIn } from '../../shared/contextMention';
+import { isSessionId } from '../../shared/sessionHistory';
 import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
@@ -65,6 +67,7 @@ export function holdsCheckpoint(job: StoredTask): boolean {
 
 export function editable(job: StoredTask) {
   return (
+    !job.steeringTransfer &&
     !job.resume &&
     !job.retries &&
     !job.retryAt &&
@@ -72,6 +75,30 @@ export function editable(job: StoredTask) {
     !job.sourcePlanId &&
     !job.key &&
     !job.research?.approvedQueries?.length
+  );
+}
+
+/** Only convert a plain message. References and execution options must never be silently discarded. */
+export function canSteer(job: StoredTask): boolean {
+  return (
+    localTurn(job) &&
+    editable(job) &&
+    !job.blockedBy &&
+    !job.confirmedCheckpoint &&
+    !job.skillId &&
+    !job.attachments?.length &&
+    !job.sourceQuotes?.length &&
+    !job.mentionPin &&
+    !job.mentionCwd &&
+    !job.research &&
+    job.mode !== 'background' &&
+    job.mode !== 'deep_research' &&
+    job.prompt.length > 0 &&
+    job.prompt.length <= 4000 &&
+    job.prompt.trim() === job.prompt &&
+    !job.prompt.includes('\0') &&
+    !job.prompt.startsWith('/') &&
+    !mentionsIn(job.prompt)
   );
 }
 
@@ -84,7 +111,7 @@ export function pendingTurns(jobs: readonly StoredTask[], sessionId: string) {
 }
 
 export function queueHold(job: StoredTask): QueuedTurn['hold'] {
-  return job.paused ? 'manual' : job.blockedBy ? 'predecessor' : undefined;
+  return job.paused || job.steeringTransfer ? 'manual' : job.blockedBy ? 'predecessor' : undefined;
 }
 
 export function queuedTurn(job: StoredTask): QueuedTurn {
@@ -95,6 +122,8 @@ export function queuedTurn(job: StoredTask): QueuedTurn {
     mode: job.mode,
     prompt: job.prompt,
     editable: editable(job),
+    ...(canSteer(job) && { canSteer: true }),
+    ...(job.steeringTransfer && { steeringPending: true }),
     attachmentNames: [
       ...(job.attachments ?? []).map((file) => path.win32.basename(file)),
       ...(job.sourceQuotes ?? []).map(sourceQuoteLabel)
@@ -102,11 +131,13 @@ export function queuedTurn(job: StoredTask): QueuedTurn {
     hold: queueHold(job),
     replacesCheckpoint: Boolean(job.blockedBy?.checkpoint),
     predecessorFailed: Boolean(job.blockedBy),
-    detail: job.blockedBy?.checkpoint
-      ? '上一项任务仍有检查点。'
-      : job.blockedBy
-        ? '上一项任务未完成。'
-        : job.detail
+    detail: job.steeringTransfer
+      ? '补充送达情况待核对，已暂停单独执行。'
+      : job.blockedBy?.checkpoint
+        ? '上一项任务仍有检查点。'
+        : job.blockedBy
+          ? '上一项任务未完成。'
+          : job.detail
   };
 }
 
@@ -114,6 +145,8 @@ export function validQueueChange(data: unknown): data is QueueChange {
   if (
     !data ||
     typeof data !== 'object' ||
+    Array.isArray(data) ||
+    (Object.getPrototypeOf(data) !== null && Object.getPrototypeOf(data) !== Object.prototype) ||
     !('sessionId' in data) ||
     typeof data.sessionId !== 'string' ||
     !data.sessionId ||
@@ -128,6 +161,17 @@ export function validQueueChange(data: unknown): data is QueueChange {
     return false;
 
   switch (data.action) {
+    case 'steer':
+      return (
+        Object.keys(data).length === 6 &&
+        isSessionId(data.sessionId) &&
+        'assistantMessageId' in data &&
+        isSessionId(data.assistantMessageId) &&
+        'executionId' in data &&
+        isSessionId(data.executionId)
+      );
+    case 'checkSteering':
+      return Object.keys(data).length === 4 && isSessionId(data.sessionId);
     case 'pause':
     case 'release':
     case 'cancel':
@@ -178,10 +222,12 @@ export function updateQueuedTurn(jobs: StoredTask[], input: QueueChange, session
       status: keepCheckpoint ? 'waiting' : 'cancelled',
       detail: keepCheckpoint ? '已撤回本次恢复，原检查点保留。' : '已从队列撤回。',
       paused: undefined,
+      steeringTransfer: undefined,
       blockedBy: undefined
     });
     return job.resume || job.retries ? settleFollowers(result, cancelled, job.resume) : result;
   }
+  if (job.steeringTransfer) throw new Error('请先核对这条补充的送达情况。');
   if (input.action === 'pause') {
     if (job.paused) throw new Error('这条消息已经暂停。');
     change({ paused: true });

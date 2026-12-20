@@ -15,6 +15,7 @@ import {
   terminalDigest
 } from './projectEvidence';
 import { sanitizeCommandText } from './commandOutput';
+import { checkAmendments, checkCommands, type CheckTarget } from './projectCheckRevisions';
 import type { VerifyCheckKind } from './tools/codexVerifyAndReview';
 
 type Kind = ProjectReceipt['kind'];
@@ -51,6 +52,12 @@ export function commandKind(command: string): VerifyCheckKind | undefined {
   )
     return;
   if (/\s(?:-C\S+|-w(?:\s|=)|--workspace(?:s)?\b|['"]?(?:\/|[a-z]:[\\/]|\.\.[\\/]))/i.test(text)) return;
+  return invocationKind(text);
+}
+
+// An invocation can run a withdrawn check even if redirection or flags would
+// prevent it from being accepted as evidence.
+function invocationKind(text: string): VerifyCheckKind | undefined {
   const script =
     /^(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run(?:-script)?\s+)?(test|build|typecheck|lint)(?::[\w.-]+)?(?:\s|$)/.exec(
       text
@@ -267,6 +274,7 @@ function requestedChecks(prompt: string, cwd: string): Requirement[] {
 /** Only process exit records from the current turn or its checkpoint can satisfy a check. */
 export class ProjectVerification {
   private readonly required: Requirement[];
+  private readonly revisedKinds = new Set<Kind>();
   private readonly reused = new Set<string>();
   private readonly previousFailures = new Map<string, number>();
   private readonly script?: { command: string; key: string; revision: number; stopped?: string };
@@ -309,10 +317,88 @@ export class ProjectVerification {
         script.stopped = undefined;
         this.required[0].key = script.key;
       }
+      for (const item of requestedChecks(instruction, this.state.cwd)) this.requireCheck(item);
+      return;
     }
-    for (const item of requestedChecks(instruction, this.state.cwd)) {
-      if (!this.required.some((prior) => prior.kind === item.kind && (!item.key || prior.key === item.key)))
-        this.required.push(item);
+    const requirement = ({ kind, command }: CheckTarget): Requirement => ({
+      kind,
+      key: command ? keyFor(this.state.cwd, command) : undefined
+    });
+    for (const amendment of checkAmendments(instruction, commandKind)) {
+      if (amendment.action === 'other') {
+        for (const item of requestedChecks(amendment.clause, this.state.cwd)) {
+          // Mentioning a withdrawn command cannot restore permission to run it.
+          if (!this.revisedKinds.has(item.kind)) this.requireCheck(item);
+        }
+        continue;
+      }
+      const item = requirement(amendment.target);
+      if (amendment.action === 'withdraw') {
+        this.withdrawCheck(item);
+        continue;
+      }
+      if (amendment.action === 'replace') {
+        const previous = amendment.previous
+          ? requirement(amendment.previous)
+          : this.required.length === 1
+            ? this.required[0]
+            : undefined;
+        if (previous) this.withdrawCheck(previous);
+      }
+      if (!item.key) this.revisedKinds.delete(item.kind);
+      this.requireCheck(item);
+    }
+  }
+
+  private requireCheck(item: Requirement) {
+    if (!this.required.some((prior) => prior.kind === item.kind && (!item.key || prior.key === item.key)))
+      this.required.push(item);
+  }
+
+  private withdrawCheck({ kind, key }: Requirement) {
+    // Restrict the affected runner to the explicitly retained checks. This
+    // prevents swapping npm test for another spelling or a filtered rerun.
+    this.revisedKinds.add(kind);
+    for (let i = this.required.length - 1; i >= 0; i--) {
+      const row = this.required[i];
+      if (row.kind === kind && (!key || !row.key || row.key === key)) this.required.splice(i, 1);
+    }
+  }
+
+  private withdrawn({ kind, key }: Requirement) {
+    return (
+      this.revisedKinds.has(kind) &&
+      !this.required.some((row) => row.kind === kind && (!row.key || row.key === key))
+    );
+  }
+
+  withdrawnCommand(command: string) {
+    if (!this.revisedKinds.size) return false;
+    return checkCommands(command).some((segment) => {
+      const kind = invocationKind(segment);
+      return kind && this.withdrawn({ kind, key: keyFor(this.state.cwd, segment) });
+    });
+  }
+
+  assertAllowedCommand(command: string) {
+    if (this.withdrawnCommand(command)) {
+      throw new Error('用户已撤回这项工程检查，命令未执行。请只运行最新要求的检查。');
+    }
+  }
+
+  assertAllowedTool(name: string, args: Record<string, unknown>) {
+    if (!this.revisedKinds.size) return;
+    if (name === 'run_shell' || (name === 'background_process' && args.action === 'start')) {
+      if (typeof args.command === 'string') this.assertAllowedCommand(args.command);
+    } else if (name === 'verify_project' && args.action !== 'review_diff') {
+      if (typeof args.customCommand === 'string') this.assertAllowedCommand(args.customCommand);
+      if (Array.isArray(args.checks)) {
+        for (const kind of this.revisedKinds) {
+          if (args.checks.includes(kind) && !this.required.some((row) => row.kind === kind)) {
+            throw new Error('用户已撤回这项工程检查，本批未执行。请只运行最新要求的检查。');
+          }
+        }
+      }
     }
   }
 
@@ -348,6 +434,7 @@ export class ProjectVerification {
   }
 
   disposition(cwd: string, command: string) {
+    this.assertAllowedCommand(command);
     const dir = projectPath(cwd);
     if (dir !== this.state.cwd || this.reviewInputs()) return 'uncertain';
     const receipt = this.state.receipts.find((row) => row.key === keyFor(dir, command));
@@ -412,8 +499,11 @@ export class ProjectVerification {
     if (!kind) return false;
     const cwd = projectPath(event.cwd);
     const key = this.script?.key ?? keyFor(cwd, event.command || 'missing:' + kind);
+    if (this.withdrawn({ kind, key })) return false;
     const prior = this.state.receipts.find((row) => row.key === key);
     if (!this.script && prior?.uncertain) return false;
+    // Merely planning the next batch cannot replace evidence from a real execution.
+    if (prior?.exitCode !== undefined && event.status === 'missing') return false;
     this.reused.delete(key);
     if (prior?.exitCode !== undefined && prior.exitCode > 0 && !prior.uncertain) {
       this.previousFailures.set(key, prior.exitCode);
@@ -491,7 +581,7 @@ export class ProjectVerification {
     const blocked = this.scriptBlockedReason;
     const receipts = this.script
       ? this.state.receipts.filter((row) => row.key === this.script?.key && !blocked)
-      : this.state.receipts;
+      : this.state.receipts.filter((row) => !this.withdrawn(row));
     const rows: ProjectCheck[] = receipts.map(({ key, label, status, exitCode, durationMs, detail }) => ({
       label,
       status,

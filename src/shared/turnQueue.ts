@@ -9,6 +9,8 @@ export interface QueuedTurn {
   mode: ExecutionMode;
   attachmentNames: string[];
   editable: boolean;
+  canSteer?: boolean;
+  steeringPending?: boolean;
   hold?: 'manual' | 'predecessor';
   replacesCheckpoint?: boolean;
   predecessorFailed?: boolean;
@@ -17,6 +19,8 @@ export interface QueuedTurn {
 
 export type QueueChange = { sessionId: string; id: string; version: string } & (
   | { action: 'pause' | 'release' | 'cancel' }
+  | { action: 'steer'; assistantMessageId: string; executionId: string }
+  | { action: 'checkSteering' }
   | { action: 'edit'; prompt: string; release: boolean }
   | { action: 'move'; otherId: string }
 );

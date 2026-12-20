@@ -17,7 +17,8 @@ const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
 buildSync({
   stdin: {
-    contents: "export { dispatchPrompt } from './src/main/agent/promptReceipt'; " +
+    contents: "export { requestSteering, readSteeringReceipt } from './src/main/agent/liveSteering'; " +
+      "export { dispatchPrompt } from './src/main/agent/promptReceipt'; " +
       "export { resolveMentionInput } from './src/main/agent/contextMentions'; " +
       "export { draftFieldInstruction, handoffFieldInstruction } from './src/main/agent/browserEffects'; " +
       "export { chatTableRequest } from './src/main/agent/chatTableExport'; " +
@@ -3466,10 +3467,12 @@ require('./steered-output-turn.cjs')({ test, scratch, orchestrate });
 require('./output-repair-guard.cjs')({ test, scratch, orchestrate });
 require('./local-response-turn.cjs')({ test, scratch, orchestrate });
 require('./project-verification.cjs')({ test, scratch, orchestrate });
+require('./project-revision-turn.cjs')({ test, scratch, orchestrate });
 require('./project-recovery.cjs')({ test, scratch, orchestrate });
 require('./mention-turn.cjs')({test,scratch,orchestrate,DurableTasks,resolveMentionInput});
 require('./source-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, dispatchPrompt, sourceQuoteContext });
 require('./patch-recovery.cjs')({ test, scratch, orchestrate });
+require('./queued-steering-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
 require('./live-steering.cjs')({ test, scratch, orchestrate, currentContents });
 require('./background-approval.cjs')({ test, scratch, orchestrate, DurableTasks });
 require('./approval-boundary.test.cjs')({ test, scratch, orchestrate });

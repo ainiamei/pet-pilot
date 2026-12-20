@@ -10,12 +10,18 @@ const { buildSync } = require('esbuild');
 function taskFixture(wc, root, scratch) {
   const output = path.join(scratch, 'durable-tasks.cjs');
   buildSync({
-    entryPoints: [path.join(root, 'src/main/agent/durableTasks.ts')],
+    stdin: {
+      contents: `
+        export { DurableTasks } from './src/main/agent/durableTasks';
+        export { LiveSteering, readSteeringReceipt, requestSteering } from './src/main/agent/liveSteering';
+      `,
+      resolveDir: root
+    },
     bundle: true,
     platform: 'node',
     outfile: output
   });
-  const { DurableTasks } = require(output);
+  const { DurableTasks, LiveSteering, readSteeringReceipt, requestSteering } = require(output);
   const sessions = ['A', 'B'].map((id) => ({
     id,
     title: '队列 ' + id,
@@ -28,11 +34,23 @@ function taskFixture(wc, root, scratch) {
   const stopTargets = [];
   const changes = [];
   const resumes = [];
+  const store = { getSessions: () => sessions };
+  const receipts = { uncertain: false };
+  let steering;
   const attachment = path.join(scratch, 'private', '附图-月度对账.png');
   const tasks = new DurableTasks(path.join(scratch, 'task-fixture.json'), {
     available: (job) => job.sessionId === 'A',
     session: byId,
     changed: (jobs) => wc.send('pilot:background-updated', jobs),
+    steer: (request) => {
+      const worker = { steerActiveRun: steering.submit.bind(steering) };
+      const result = requestSteering(store, [worker], request);
+      return receipts.uncertain ? { ok: false, uncertain: true, error: '补充待核对' } : result;
+    },
+    readSteering: (request) =>
+      receipts.uncertain
+        ? { ok: false, uncertain: true, error: '补充待核对' }
+        : readSteeringReceipt(store, request),
     stop: (job) => stopped.push(job.id),
     execute: async (job) => {
       const session = byId(job.sessionId);
@@ -43,7 +61,6 @@ function taskFixture(wc, root, scratch) {
         executionId: job.id,
         role: 'assistant',
         runStatus: 'running',
-        acceptsSteering: true,
         createdAt: Date.now(),
         content: ''
       };
@@ -56,16 +73,27 @@ function taskFixture(wc, root, scratch) {
         );
       }
       delete session.checkpoint;
-      wc.send('pilot:session-updated', session);
+      steering = new LiveSteering(
+        session,
+        answer,
+        new AbortController().signal,
+        () => {},
+        () => {
+          wc.send('pilot:session-updated', session);
+        }
+      );
+      steering.open();
       const completion = Promise.withResolvers();
       runs.push({
         id: job.id,
+        answer,
         prompt: job.prompt,
         attachments: job.attachments,
         resume: job.resume,
         finish: completion.resolve
       });
       const status = await completion.promise;
+      steering.close();
       const failed = status === 'failed';
       const stopped = status === 'stopped';
       Object.assign(answer, {
@@ -148,6 +176,7 @@ function taskFixture(wc, root, scratch) {
     stopTargets,
     changes,
     resumes,
+    receipts,
     attachment,
     delayChange,
     close,
@@ -220,16 +249,19 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     assert.equal(result.ok, true, result.error);
     return result.turns;
   };
+  const pasteImage = async () => {
+    await js(`(() => {
+      const data=new DataTransfer();
+      data.items.add(new File(['a'],'attachment.png',{type:'image/png'}));
+      ${select(composer)}.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
+    })()`);
+    await exists('.attachment-preview');
+  };
   const submit = async (text, withImage = false) => {
     const before = pending().length;
     await type(composer, text);
     if (withImage) {
-      await js(`(() => {
-        const data=new DataTransfer();
-        data.items.add(new File(['a'],'attachment.png',{type:'image/png'}));
-        ${select(composer)}.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
-      })()`);
-      await exists('.attachment-preview');
+      await pasteImage();
       await activate('.composer-actions .btn-primary');
     } else {
       await activate('.queue-turn-button');
@@ -254,6 +286,8 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     const remove = await submit('待撤回');
     const second = await submit('生成附表');
     await expectIds(first, last, remove, second);
+    await exists(control(last, 'steer'));
+    assert.equal(await js('!!' + select(control(first, 'steer'))), false, 'Keep attached files in the queue');
     assert.equal(await js(select(row(first) + ' .queued-prompt') + '.textContent'), original);
     assert.equal(await js(select(row(first) + ' .queued-mode') + '.innerText.trim()'), '自动');
     assert.match(await js(select(row(first) + ' .queued-attachments') + '.innerText'), /附图-月度对账.png/);
@@ -302,6 +336,7 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     assert.equal(changes[0].input.otherId, remove);
     await switchTo('B');
     await expectIds(other.id);
+    assert.equal(await js('!!' + select(control(other.id, 'steer'))), false, 'No running turn in B');
     delayed.resolve();
     await js('new Promise(resolve => setTimeout(resolve, 0))');
     assert.deepEqual(await ids(), [other.id]);
@@ -323,8 +358,40 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     assert.equal(runs.length, 1);
     console.log('PASS 11. Reordering and withdrawal stay session-bound and never cancel the active job');
 
+    const banner = select('.topbar-title [role="status"]');
+    const lost = await submit('保留编号');
+    const missingReceipt = fixture.delayChange();
+    await act(lost, 'steer');
+    await expectIds(first, second, last);
+    missingReceipt.reject(new Error('test transport'));
+    await until(
+      () => js(select('.queue-feedback[role="alert"]') + '?.textContent.includes("无法确认送达")'),
+      'No success claim after a missing receipt'
+    );
+    assert.equal(await js(banner + '?.textContent.includes("已收到补充") ?? false'), false);
+    await activate('.queue-feedback[role="alert"] button');
+    const late = await submit('不要删除原文');
+    const delayedSteering = fixture.delayChange();
+    await act(late, 'steer');
+    await expectIds(first, second, last);
+    await switchTo('B');
+    await type(composer, '乙会话自己的草稿');
+    delayedSteering.resolve();
+    await js('new Promise(resolve => requestAnimationFrame(resolve))');
+    assert.equal(await js(banner + '?.textContent.includes("已收到补充") ?? false'), false);
+    assert.equal(await js(select(composer) + '.value'), '乙会话自己的草稿');
+    await switchTo('A');
+    await expectIds(first, second, last);
+    await exists(control(second, 'steer'));
+    assert.deepEqual(
+      runs[0].answer.steeringNotes.map((note) => note.text),
+      ['保留编号', '不要删除原文']
+    );
+    console.log('PASS Missing and late steering receipts never claim success or affect another conversation');
+
     await act(last, 'edit');
     await type(editor, '不会保存');
+    assert.equal(await js(select(control(second, 'steer')) + '.disabled'), true);
     await key('Escape');
     await until(() => js('!' + select(editor)), 'Escape cancels the edit');
     assert.equal(pending().at(-1).hold, 'manual');
@@ -440,6 +507,82 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     assert.equal(await js(select('.composer-actions .btn-primary') + '.disabled'), false);
     assert.equal(await js(select('.queue-turn-button') + '.disabled'), false);
     assert.equal(await js(select(composer) + '.value'), '请保留原始文件');
+    const correction = await submit('调整标题');
+    const approval = select('.approval-actions .btn-primary');
+    await exists(control(correction, 'steer'));
+    wc.send(
+      'pilot:background-updated',
+      tasks.list().map((task) => (task.id === resumable.id ? { ...task, id: 'different-execution' } : task))
+    );
+    await until(() => js('!' + select(control(correction, 'steer'))), 'Hide steering for mismatched replies');
+    wc.send('pilot:background-updated', tasks.list());
+    await act(correction, 'pause');
+    await act(correction, 'edit');
+    await type(editor, '标题改成月度汇总');
+    await act(correction, 'save');
+    await until(() => pending()[0]?.prompt === '标题改成月度汇总', 'Save corrected message');
+    const paused = pending()[0];
+    assert.equal(paused.hold, 'manual');
+    await type(composer, '独立草稿');
+    await pasteImage();
+    wc.send('pilot:presence', {
+      phase: 'approval_needed',
+      sessionId: 'A',
+      pendingApproval: {
+        sessionId: 'A',
+        id: 'old-title',
+        executionId: resumable.id,
+        title: '确认旧标题？',
+        detail: '旧标题'
+      }
+    });
+    await until(() => js(approval + ' && !' + approval + '.disabled'), 'Original approval ready');
+    const promoted = fixture.delayChange();
+    await act(correction, 'steer');
+    await until(() => js(approval + '?.disabled'), 'Prevent approval during steering');
+    await until(() => !pending().length, 'Remove delivered message from the queue');
+    assert.deepEqual(changes.at(-1).input, {
+      action: 'steer',
+      sessionId: 'A',
+      id: correction,
+      version: paused.version,
+      executionId: resumable.id,
+      assistantMessageId: runs[6].answer.id
+    });
+    wc.send('pilot:presence', { phase: 'planning', sessionId: 'A' });
+    await type(composer, '修改中的独立草稿');
+    promoted.resolve();
+    await until(
+      () => js(banner + '?.textContent.includes("当前任务已收到补充")'),
+      'Success after last row disappears'
+    );
+    assert.equal(await js(select(composer) + '.value'), '修改中的独立草稿');
+    await activate('.attachment-preview button');
+    await exists('.steering-notes li');
+    await expectIds();
+    const notes = () => runs[6].answer.steeringNotes.map((note) => note.text);
+    assert.deepEqual(notes(), ['标题改成月度汇总']);
+    console.log(
+      'PASS A paused edit reaches the resumed turn by keyboard without disturbing approval or the draft'
+    );
+
+    const uncertain = await submit('先只预览');
+    fixture.receipts.uncertain = true;
+    await act(uncertain, 'steer');
+    await exists(control(uncertain, 'check-steering'));
+    for (const action of ['steer', 'edit', 'release', 'pause']) {
+      assert.equal(await js('!!' + select(control(uncertain, action))), false);
+    }
+    assert.equal(pending()[0].steeringPending, true);
+    fixture.receipts.uncertain = false;
+    await act(uncertain, 'check-steering');
+    await expectIds();
+    await until(() => js(banner + '?.textContent.includes("原任务已收到补充")'), 'Read original receipt');
+    assert.equal(changes.at(-1).input.action, 'checkSteering');
+    assert.deepEqual(notes(), ['标题改成月度汇总', '先只预览']);
+    assert.equal(runs.length, 7);
+    console.log('PASS Checking uncertain queue steering recovers the receipt without a second send');
+
     const queued = await submit('另一个独立要求');
     await activate('.stop-turn-button');
     await until(() => stopped.length === 2, 'Cancel the resumed attempt');

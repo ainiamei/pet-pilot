@@ -16,6 +16,13 @@ import { checkpointTarget } from '../../shared/checkpointTarget';
 import type { QueueResult } from '../../shared/turnQueue';
 import { parseSourceQuotes, assertQuoteMode, type SourceQuote } from '../../shared/sourceQuote';
 import { validMentionPin, type MentionPin } from '../../shared/contextMention';
+import {
+  compatibleTurn,
+  transferQueuedTurn,
+  validTransfer,
+  type QueueSteering,
+  type SteeringTransfer
+} from './queueSteering';
 import { validPromptIdentity, type PromptIdentity } from './promptReceipt';
 import {
   holdsCheckpoint,
@@ -66,6 +73,7 @@ export type StoredTask = BackgroundTask &
     paused?: boolean;
     blockedBy?: { id: string; checkpoint?: string };
     confirmedCheckpoint?: string;
+    steeringTransfer?: SteeringTransfer;
   };
 
 const lanes = ['foreground', 'chat', 'background', 'research'] as const;
@@ -146,6 +154,7 @@ function validJob(item: unknown): item is StoredTask {
     typeof job.label === 'string' &&
     typeof job.prompt === 'string' &&
     validPromptOwner(job) &&
+    validTransfer(job) &&
     typeof job.createdAt === 'number' &&
     typeof job.updatedAt === 'number' &&
     ['chat', 'schedule', 'event', 'remote'].includes(job.source ?? '') &&
@@ -226,6 +235,7 @@ export class DurableTasks {
   private timer?: ReturnType<typeof setInterval>;
   private wake?: ReturnType<typeof setImmediate>;
   private readonly starting = new Set<string>();
+  private readonly transferring = new Set<string>();
   // Only retry the disk commit of a finished worker. The worker itself may have
   // already written a file or submitted a form.
   private readonly pendingResults = new Map<string, () => void>();
@@ -234,7 +244,7 @@ export class DurableTasks {
 
   constructor(
     private file: string,
-    private deps: {
+    private deps: QueueSteering & {
       available: (job: StoredTask) => boolean;
       session: (id: string) => AgentSession | undefined;
       execute: (job: StoredTask) => Promise<AgentSession>;
@@ -330,11 +340,54 @@ export class DurableTasks {
 
   getQueuedTurns(sessionId: unknown): QueueResult {
     if (typeof sessionId !== 'string' || !sessionId) return { ok: false, error: '请选择会话。' };
-    return { ok: true, turns: pendingTurns(this.jobs, sessionId).map(queuedTurn) };
+    const active = [...this.active.values()].find((job) => job.sessionId === sessionId);
+    const session = active && this.deps.session(sessionId);
+    const turns = pendingTurns(this.jobs, sessionId).map((job) => {
+      const row = queuedTurn(job);
+      if (row.canSteer && active && (!session || !compatibleTurn(job, session, active))) delete row.canSteer;
+      return row;
+    });
+    return { ok: true, turns };
   }
 
   changeQueuedTurn(input: unknown): QueueResult {
     if (!validQueueChange(input)) return { ok: false, error: '排队消息或操作无效。' };
+    if (this.transferring.has(input.id)) return { ok: false, error: '正在核对这条补充。' };
+    if (input.action === 'steer' || input.action === 'checkSteering') {
+      const job = pendingTurns(this.jobs, input.sessionId).find((row) => row.id === input.id);
+      if (!job || job.queueVersion !== input.version)
+        return { ok: false, error: '排队消息已变化，请核对最新队列。' };
+      const active = [...this.active.values()].find(
+        (row) =>
+          row.sessionId === input.sessionId &&
+          !this.starting.has(row.id) &&
+          !this.pendingResults.has(row.id) &&
+          this.jobs.includes(row)
+      );
+      this.transferring.add(job.id);
+      try {
+        transferQueuedTurn(
+          job,
+          input,
+          this.deps.session(input.sessionId),
+          active,
+          this.deps,
+          (previous, next) => {
+            if (!this.jobs.includes(previous)) throw new Error('这条排队消息已变化。');
+            this.save(this.jobs.map((row) => (row === previous ? next : row)));
+          }
+        );
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : '无法保存排队消息，请核对最新队列。'
+        };
+      } finally {
+        this.transferring.delete(job.id);
+      }
+      this.requestDrain();
+      return this.getQueuedTurns(input.sessionId);
+    }
     let next: ReturnType<typeof updateQueuedTurn>;
     try {
       next = updateQueuedTurn(this.jobs, input, this.deps.session(input.sessionId));
@@ -374,6 +427,8 @@ export class DurableTasks {
       executionId: job.id,
       status: job.status,
       ...(job.status === 'queued' && { queueHeld: Boolean(queueHold(job)) }),
+      ...(job.status === 'cancelled' &&
+        job.steeringTransfer && { steeredTo: job.steeringTransfer.assistantMessageId }),
       ...(job.detail && { detail: job.detail }),
       ...(session?.id === job.sessionId ? { session: structuredClone(session) } : { sessionMissing: true })
     };
@@ -537,14 +592,19 @@ export class DurableTasks {
 
   cancel(id: string, target?: unknown): boolean {
     const job = this.jobs.find((item) => item.id === id);
-    if (!job || this.pendingResults.has(id) || (target !== undefined && !this.matchesStop(job, target)))
+    if (
+      !job ||
+      this.transferring.has(id) ||
+      this.pendingResults.has(id) ||
+      (target !== undefined && !this.matchesStop(job, target))
+    )
       return false;
     if (job.status === 'running' && job.id === this.active.get(taskLane(job.mode))?.id) {
       if (this.starting.delete(id)) this.change(job, 'cancelled');
       else if (this.deps.stop(job) === false) return false;
       return true;
     } else if (job.status === 'queued' || job.status === 'waiting') {
-      this.change(job, 'cancelled');
+      this.change(job, 'cancelled', undefined, { steeringTransfer: undefined });
       this.requestDrain();
       return true;
     }

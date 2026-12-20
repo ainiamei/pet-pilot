@@ -380,7 +380,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     queuedTurnCount, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner, scheduledTurn, selectedSkill,
     setCommandIndex, setCommandsDismissed, setCurrentSessionId,
     setPastingImages, setResearchPlan, setResearchSelection, setSettings,
-    setShowInspector, settings, showInspector, steerCurrentTurn, steeringPending, stopTurnId, stopTurn,
+    setShowInspector, settings, showInspector, steerCurrentTurn, stopTurnId, stopTurn,
     toggleVoiceInput, toolbarNavigation,
     turnRunning, updateDraft, useSession,
   } = model;
@@ -408,7 +408,16 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const approvalCard = useRef<HTMLDivElement>(null);
   const pendingReview = useRef<string | undefined>(undefined);
   const [submittingApproval, setSubmittingApproval] = useState<string>();
+  const [queueSteering, setQueueSteering] = useState<string[]>([]);
+  const steeringPending = model.steeringPending || queueSteering.includes(currentSessionId);
   const approvalBusy = !!approval && (submittingApproval === approval.id || steeringPending);
+  // The queued message owns its input. An unrelated composer draft may contain files or a command.
+  const queueTarget = !stopping && !steeringPending && !approvalBusy &&
+    currentSession?.id === currentSessionId && scheduledTurn?.sessionId === currentSessionId &&
+    scheduledTurn.source === 'chat' && scheduledTurn.status === 'running' &&
+    latestTurn?.executionId === scheduledTurn.id && latestTurn.runStatus === 'running' &&
+    latestTurn.acceptsSteering === true && !latestTurn.inherited
+    ? { assistantMessageId: latestTurn.id, executionId: scheduledTurn.id } : undefined;
   const submitApproval = async (id: string, approved: boolean,
     options?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, unknown> }) => {
     if (pendingReview.current === id || approval?.id !== id || steeringPending) return false;
@@ -1014,6 +1023,9 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         )}
         {desktopAvailable && currentSessionId && <TurnQueue key={currentSessionId} sessionId={currentSessionId}
           focusRequest={taskFocus?.queue} onFocusHandled={model.finishQueueFocus}
+          steeringTarget={queueTarget} notify={flashBanner}
+          onSteeringPending={(pending) => setQueueSteering((ids) => pending
+            ? [...ids, currentSessionId] : ids.filter((id) => id !== currentSessionId))}
           summaries={model.queuedTurns} edit={model.queueEdit} onEdit={(queueEdit) => updateDraft({ queueEdit })} />}
         {model.draftStorage === 'unreadable' && <div className="draft-warning" role="alert">
           无法读取加密草稿。旧内容已保留，当前输入仅在窗口内有效。

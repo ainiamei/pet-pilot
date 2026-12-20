@@ -14,6 +14,7 @@ const modes: Record<ExecutionMode, string> = {
   deep_research: '深度研究',
   background: '后台文件任务'
 };
+const uncertainDelivery = '暂时无法确认送达，请核对本轮补充和排队消息，避免重复发送。';
 
 export interface QueueEdit {
   id: string;
@@ -28,6 +29,9 @@ type QueueFocus = Pick<QueuedTurn, 'id' | 'version'>;
 interface QueueProps {
   sessionId: string;
   summaries: readonly BackgroundTask[];
+  steeringTarget?: { assistantMessageId: string; executionId: string };
+  onSteeringPending: (pending: boolean) => void;
+  notify: (message: string) => void;
   edit?: QueueEdit;
   onEdit: (edit?: QueueEdit) => void;
   focusRequest?: QueueFocus;
@@ -40,7 +44,7 @@ interface Feedback {
 }
 
 function ownTurns(result: QueueResult, sessionId: string): QueuedTurn[] {
-  if (!result.ok) throw new Error(result.error);
+  if (result.ok !== true) throw new Error(result.error);
   if (
     !Array.isArray(result.turns) ||
     !result.turns.every(
@@ -50,6 +54,9 @@ function ownTurns(result: QueueResult, sessionId: string): QueuedTurn[] {
         typeof row.version === 'string' &&
         typeof row.prompt === 'string' &&
         typeof row.editable === 'boolean' &&
+        (row.canSteer === undefined || typeof row.canSteer === 'boolean') &&
+        (row.steeringPending === undefined || typeof row.steeringPending === 'boolean') &&
+        (!row.steeringPending || (!row.editable && !row.canSteer && row.hold === 'manual')) &&
         Object.hasOwn(modes, row.mode) &&
         Array.isArray(row.attachmentNames) &&
         row.attachmentNames.every((name) => typeof name === 'string')
@@ -61,10 +68,18 @@ function ownTurns(result: QueueResult, sessionId: string): QueuedTurn[] {
 }
 
 /** Only one mounted conversation requests queue details. An action supersedes any older read. */
-function useQueueRows(sessionId: string, summaries: readonly BackgroundTask[]) {
+function useQueueRows(
+  sessionId: string,
+  summaries: readonly BackgroundTask[],
+  onSteeringPending: QueueProps['onSteeringPending'],
+  executionId?: string
+) {
   // Ignore updates to other sessions. A changed order, hold or version refreshes this queue.
   const signal = summaries.length
-    ? JSON.stringify(summaries.map((task) => [task.id, task.queueVersion ?? task.updatedAt, task.queueHeld]))
+    ? JSON.stringify([
+        executionId,
+        summaries.map((task) => [task.id, task.queueVersion ?? task.updatedAt, task.queueHeld])
+      ])
     : '';
   const [rows, setRows] = useState<QueuedTurn[]>([]);
   const [loadedSignal, setLoadedSignal] = useState('');
@@ -131,10 +146,19 @@ function useQueueRows(sessionId: string, summaries: readonly BackgroundTask[]) {
     setLoading(false);
     setBusy(true);
     setFeedback(undefined);
+    const steering = input.action === 'steer' || input.action === 'checkSteering';
+    let result: QueueResult | undefined;
+    if (input.action === 'steer') onSteeringPending(true);
     try {
-      const result: QueueResult = await window.pilotAPI.changeQueuedTurn(input);
+      result = await window.pilotAPI.changeQueuedTurn(input);
       if (!current.current) return;
+      if (!result) throw new Error('未收到排队消息的操作结果。');
       const turns = ownTurns(result, sessionId);
+      if (steering) {
+        const row = turns.find((item) => item.id === input.id);
+        if (row && (input.action === 'steer' || row.steeringPending || row.hold !== 'manual'))
+          throw new Error(uncertainDelivery);
+      }
       setRows(turns);
       setLoadedSignal(signal);
       setReadError('');
@@ -142,10 +166,12 @@ function useQueueRows(sessionId: string, summaries: readonly BackgroundTask[]) {
     } catch (error) {
       if (current.current) {
         refreshAfterChange.current = true;
-        setFeedback({ error: true, text: error instanceof Error ? error.message : '未能更新排队消息。' });
+        const message = error instanceof Error ? error.message : '未能更新排队消息。';
+        setFeedback({ error: true, text: steering && !result ? uncertainDelivery : message });
       }
     } finally {
       locked.current = false;
+      if (input.action === 'steer') onSteeringPending(false);
       if (current.current) {
         setBusy(false);
         if (refreshAfterChange.current) {
@@ -181,6 +207,9 @@ function requiresConfirmation(row: QueuedTurn) {
 export function TurnQueue({
   sessionId,
   summaries = [],
+  steeringTarget,
+  onSteeringPending,
+  notify,
   edit,
   onEdit,
   focusRequest,
@@ -188,7 +217,9 @@ export function TurnQueue({
 }: QueueProps) {
   const { rows, loading, busy, readError, feedback, setFeedback, change, refresh } = useQueueRows(
     sessionId,
-    summaries
+    summaries,
+    onSteeringPending,
+    steeringTarget?.executionId
   );
   const [collapsed, setCollapsed] = useState(false);
   const [confirm, setConfirm] = useState<{ id: string; version: string }>();
@@ -306,9 +337,22 @@ export function TurnQueue({
         text: {
           pause: '已暂停这条消息。',
           release: '已继续这条消息，仍按队列顺序处理。',
-          cancel: '已撤回这条消息。'
+          cancel: row.steeringPending ? '已移除排队记录，已送达的补充仍会生效。' : '已撤回这条消息。'
         }[action]
       });
+  };
+
+  const steer = async (row: QueuedTurn) => {
+    if (locked || loading) return;
+    setConfirm(undefined);
+    if (row.steeringPending) {
+      const updated = await change({ ...identity(row), action: 'checkSteering' });
+      if (!updated) return;
+      notify(updated.some((item) => item.id === row.id) ? '未查到补充，消息仍暂停' : '原任务已收到补充');
+    } else if (row.canSteer && steeringTarget) {
+      const updated = await change({ ...identity(row), action: 'steer', ...steeringTarget });
+      if (updated) notify('当前任务已收到补充');
+    }
   };
 
   const move = async (row: QueuedTurn, other: QueuedTurn) => {
@@ -391,7 +435,7 @@ export function TurnQueue({
           const active = edit?.id === row.id;
           const confirming = confirm?.id === row.id && confirm.version === row.version;
           const label = `第 ${i + 1} 条消息`;
-          const status = row.hold ? '已暂停' : '排队中';
+          const status = row.steeringPending ? '补充待核对' : row.hold ? '已暂停' : '排队中';
           return (
             <li
               key={row.id}
@@ -422,6 +466,30 @@ export function TurnQueue({
                 </div>
                 {!active && (
                   <div className="queue-actions" role="group" aria-label={label}>
+                    {row.steeringPending ? (
+                      <button
+                        type="button"
+                        data-action="check-steering"
+                        disabled={locked || loading}
+                        title="只查原任务，不会重发"
+                        onClick={() => void steer(row)}
+                      >
+                        核对送达
+                      </button>
+                    ) : (
+                      row.canSteer &&
+                      steeringTarget && (
+                        <button
+                          type="button"
+                          data-action="steer"
+                          disabled={locked || loading}
+                          title="把这条消息交给当前任务，不再单独排队"
+                          onClick={() => void steer(row)}
+                        >
+                          补充当前任务
+                        </button>
+                      )
+                    )}
                     <button
                       type="button"
                       data-action="copy"
@@ -461,7 +529,7 @@ export function TurnQueue({
                         编辑
                       </button>
                     )}
-                    {row.hold ? (
+                    {row.steeringPending ? null : row.hold ? (
                       <button
                         type="button"
                         data-action="release"
@@ -489,7 +557,7 @@ export function TurnQueue({
                       disabled={busy || Boolean(readError)}
                       onClick={() => void operate(row, 'cancel')}
                     >
-                      撤回
+                      {row.steeringPending ? '移除记录' : '撤回'}
                     </button>
                   </div>
                 )}

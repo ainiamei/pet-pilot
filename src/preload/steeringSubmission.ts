@@ -1,67 +1,14 @@
-import { isSteeringRequest, type SteeringRequest, type SteeringResult } from '../shared/steeringReceipt';
+import {
+  isSteeringRequest,
+  parseSteeringReceipt,
+  type SteeringRequest,
+  type SteeringResult
+} from '../shared/steeringReceipt';
 
 type Invoke = (
   channel: 'pilot:steer-run' | 'pilot:steer-receipt',
   input: SteeringRequest
 ) => Promise<unknown>;
-const successFields = new Set([
-  'ok',
-  'requestId',
-  'sessionId',
-  'assistantMessageId',
-  'active',
-  'queued',
-  'recovered',
-  'applied'
-]);
-
-function receipt(value: unknown, input: SteeringRequest, lookup: boolean): SteeringResult | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return;
-  const fields = Object.keys(value);
-  if (!('ok' in value)) return;
-  if (value.ok === false) {
-    if (!('error' in value) || typeof value.error !== 'string' || !value.error.trim()) return;
-    if (!lookup && fields.length === 2) return { ok: false, error: value.error };
-    if (lookup && fields.length === 3 && 'notFound' in value && value.notFound === true) {
-      return { ok: false, notFound: true, error: '暂未查到这条补充，没有重新发送。' };
-    }
-    return;
-  }
-  if (
-    value.ok !== true ||
-    !fields.every((key) => successFields.has(key)) ||
-    !('requestId' in value) ||
-    value.requestId !== input.requestId ||
-    !('sessionId' in value) ||
-    value.sessionId !== input.sessionId ||
-    !('assistantMessageId' in value) ||
-    value.assistantMessageId !== input.assistantMessageId ||
-    !('active' in value) ||
-    typeof value.active !== 'boolean' ||
-    !('queued' in value) ||
-    typeof value.queued !== 'number' ||
-    !Number.isSafeInteger(value.queued) ||
-    value.queued < 0
-  )
-    return;
-  const recovered = 'recovered' in value ? value.recovered : undefined;
-  const applied = 'applied' in value ? value.applied : undefined;
-  if ((lookup || !value.active) && recovered !== true) return;
-  if (recovered !== undefined && typeof recovered !== 'boolean') return;
-  if (applied !== undefined && typeof applied !== 'boolean') return;
-  return {
-    ok: true,
-    requestId: input.requestId,
-    sessionId: input.sessionId,
-    assistantMessageId: input.assistantMessageId,
-    active: value.active,
-    queued: value.queued,
-    ...(recovered !== undefined && { recovered }),
-    ...(applied !== undefined && { applied })
-  };
-}
 
 /** A lost acknowledgement may follow a successful write. Only query the same request. */
 export function createSteeringSender(invoke: Invoke, timeoutMs = 8000, lookupMs = 3000) {
@@ -75,7 +22,7 @@ export function createSteeringSender(invoke: Invoke, timeoutMs = 8000, lookupMs 
           timer = setTimeout(() => resolve(undefined), lookup ? lookupMs : timeoutMs);
         })
       ]);
-      return receipt(reply, input, lookup);
+      return parseSteeringReceipt(reply, input, lookup);
     } catch {
       // IPC errors can include private main-process paths or payloads.
       return undefined;

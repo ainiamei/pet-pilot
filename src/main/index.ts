@@ -1885,9 +1885,9 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
   ipcMain.handle('pilot:mark-task-results-read', (event, targets: unknown) =>
     canAccessDrafts(event) && durableTasks.markTaskResultsRead(targets));
   ipcMain.handle('pilot:get-queued-turns', (event, sessionId: unknown) =>
-    fromWorkbench(event) ? durableTasks.getQueuedTurns(sessionId) : { ok: false, error: '请在工作台查看排队消息。' });
+    canAccessDrafts(event) ? durableTasks.getQueuedTurns(sessionId) : { ok: false, error: '请在工作台查看排队消息。' });
   ipcMain.handle('pilot:change-queued-turn', (event, input: unknown) =>
-    fromWorkbench(event) ? durableTasks.changeQueuedTurn(input) : { ok: false, error: '请在工作台调整排队消息。' });
+    canAccessDrafts(event) ? durableTasks.changeQueuedTurn(input) : { ok: false, error: '请在工作台调整排队消息。' });
   ipcMain.handle('pilot:cancel-background-task', (_e, id: unknown, target?: unknown) =>
     typeof id === 'string' && target !== undefined && durableTasks.cancel(id, target));
   ipcMain.handle('pilot:personal-event-status', () => ({ mail: pluginManager.personalMailSources(), errors: personalEvents.statuses() }));
@@ -2732,6 +2732,8 @@ app.whenReady().then(() => {
   const workers = { foreground: orchestrator, background: backgroundOrchestrator, research: researchWorker, chat: chatWorker };
   const workerFor = (mode: TaskInput['mode']) => workers[taskLane(mode)];
   durableTasks = new DurableTasks(path.join(dataDir, 'tasks.json'), {
+    steer: (request) => requestSteering(store, Object.values(workers), request),
+    readSteering: (request) => readSteeringReceipt(store, request),
     available: (job) => !workerFor(job.mode).isBusy() && (taskLane(job.mode) !== 'foreground' || !demoRecorder.isBusy()) &&
       (!job.owner || remoteGateway?.hasOwner(job.owner)),
     session: (id) => store.getSession(id),
