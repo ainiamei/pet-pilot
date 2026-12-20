@@ -9,14 +9,42 @@ function Invoke-FixtureAction([hashtable]$request) {
     return (Invoke-PilotCmd -cArgs @('im-act', $encoded) | ConvertFrom-Json).ok
 }
 
-function Get-FixtureControls([string]$expectedDraft, [bool]$checkLegacy = $false) {
+# The first WPF render can be slow on a cold runner. Only start the UIA
+# deadline once the child has published a handle from its message loop.
+function Wait-FixtureWindow([Diagnostics.Process]$child, [string]$statePath, [string]$name) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $diagnostic = 'waiting for the first form timer tick'
+    $phase = 'no timer state'
+    while ($watch.ElapsedMilliseconds -lt 45000) {
+        if ($child.HasExited) { throw "$name exited during startup with code $($child.ExitCode)" }
+        try {
+            $raw = [IO.File]::ReadAllText($statePath)
+            if ($raw) {
+                $state = $raw | ConvertFrom-Json
+                if ($state.windowHandle -is [string] -and $state.windowHandle -cmatch '^[1-9][0-9]*$') {
+                    Write-Host "$name ready after $($watch.ElapsedMilliseconds) ms"
+                    return $state.windowHandle
+                }
+                $phase = 'invalid window handle'
+            }
+        } catch {
+            # The timer rewrites the file every 100 ms. Retry a partial read
+            # without logging any form content.
+            $phase = 'state read failed: ' + $_.Exception.GetType().Name
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    throw "$name startup timed out after 45 seconds ($phase)"
+}
+
+function Get-FixtureControls([string]$handle, [string]$expectedDraft, [bool]$checkLegacy = $false) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $diagnostic = 'no readable state after startup'
     while ($watch.ElapsedMilliseconds -lt 12000) {
         Start-Sleep -Milliseconds 150
         if ($proc.HasExited) { throw "Fixture exited with code $($proc.ExitCode)" }
         try { $ready = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json } catch { continue }
         if (-not $ready.windowHandle) { continue }
+        if ($ready.windowHandle -cne $handle) { throw 'Fixture window replaced after startup' }
         $front = Get-PilotForegroundWindow
         if ($front.pid -ne $proc.Id -or $front.title -cne 'Pilot desktop fixture' -or
             $front.handle -cne $ready.windowHandle) {
@@ -60,7 +88,8 @@ function Test-PilotWindow([string]$file, [bool]$legacy) {
     $proc = Start-Process -FilePath powershell.exe -ArgumentList $arguments -NoNewWindow -PassThru
 
     try {
-        $request = Get-FixtureControls '' $legacy
+        $handle = Wait-FixtureWindow $proc $stateFile $file
+        $request = Get-FixtureControls $handle '' $legacy
         $request.action = 'fill'
         $request.value = 'Fixture A 12.5'
         # Some legacy WinForms windows expose only named panes. In this case
@@ -79,7 +108,7 @@ function Test-PilotWindow([string]$file, [bool]$legacy) {
         }
         if (-not (Invoke-FixtureAction $request)) { throw "UIA fill failed for $file" }
         if (Invoke-FixtureAction $request) { throw 'Overwrote an existing draft' }
-        $request = Get-FixtureControls 'Fixture A 12.5'
+        $request = Get-FixtureControls $handle 'Fixture A 12.5'
         if ($request.editor.value -cne 'Fixture A 12.5') { throw 'Unexpected draft' }
         $request.action = 'send'
         $id = $request.button.runtimeId
