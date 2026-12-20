@@ -40,12 +40,7 @@ import {
 } from '../agent/projectAutoMemory';
 import { scaffoldCodexProject } from '../agent/projectScaffoldInit';
 import { normalizeRewindMode, TurnRewindManager, type RewindMode } from '../agent/turnRewindEngine';
-import {
-  getFileGitDiff,
-  getWorkspaceGitChanges,
-  revertWorkspaceFile,
-  stageWorkspaceFile
-} from '../agent/gitDiffWorkbench';
+import { registerGitReviewIpc } from './gitReviewIpc';
 import {
   deleteLifecycleHookRule,
   loadLifecycleHooks,
@@ -266,32 +261,7 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
     }
   );
 
-  ipcMain.handle(
-    'pilot:git-diff-list',
-    (_e, data?: { cwd?: string; scope?: 'all' | 'unstaged' | 'staged' | 'base'; baseRef?: string }) => {
-      return getWorkspaceGitChanges(data?.cwd || store.getSettings().workspaceDir, data?.scope || 'all', data?.baseRef);
-    }
-  );
-
-  ipcMain.handle(
-    'pilot:git-diff-file',
-    (_e, data: { cwd?: string; file: string; scope?: 'all' | 'unstaged' | 'staged' | 'base'; baseRef?: string }) => {
-      return getFileGitDiff(
-        data.cwd || store.getSettings().workspaceDir,
-        data.file,
-        data.scope || 'all',
-        data.baseRef
-      );
-    }
-  );
-
-  ipcMain.handle('pilot:git-diff-revert', (_e, data: { cwd?: string; file: string }) => {
-    return revertWorkspaceFile(data.cwd || store.getSettings().workspaceDir, data.file);
-  });
-
-  ipcMain.handle('pilot:git-diff-stage', (_e, data: { cwd?: string; file: string; unstage?: boolean }) => {
-    return stageWorkspaceFile(data.cwd || store.getSettings().workspaceDir, data.file, Boolean(data.unstage));
-  });
+  registerGitReviewIpc(deps);
 
   ipcMain.handle(
     'pilot:session-worktree-create',

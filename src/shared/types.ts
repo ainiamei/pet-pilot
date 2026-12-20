@@ -299,7 +299,7 @@ export interface ChatMessage {
   wrongAction?: boolean;
   wrongActionToolId?: string;
   regressionCase?: RegressionCase;
-  requirements?: Array<{ label: string; passed: boolean }>;
+  requirements?: RequirementResult[];
   harnessBrowserProfile?: BrowserProfile;
   harnessRetained?: boolean;
   harnessForgotten?: boolean;
@@ -388,7 +388,21 @@ export interface BrowserEffectRecord {
   receipt?: { check: BrowserCheck; confirmed: boolean };
 }
 
+export interface OutputContentRule {
+  path: string;
+  kind: 'exact' | 'includes' | 'excludes';
+  text: string;
+}
+
+export interface RequirementResult {
+  label: string;
+  passed: boolean;
+  detail?: string;
+  contentPath?: string;
+}
+
 export interface TaskRequirements {
+  outputContent?: OutputContentRule[];
   withdrawnOutputs?: string[];
   outputs: FileOutputCheck[];
   minimumOutputs: number;

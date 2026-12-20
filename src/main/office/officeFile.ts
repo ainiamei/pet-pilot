@@ -210,6 +210,41 @@ function paragraphText(node: Element) {
   return nodes(node, 't').filter((text) => text.namespaceURI === node.namespaceURI);
 }
 
+/** Read body paragraphs or stored cell values without the preview's pagination limit. */
+export async function readOfficeBody(file: string, limit: number): Promise<string> {
+  const { format, doc, zip, members } = await openPackage(file);
+  const lines: string[] = [];
+  let length = 0;
+  const append = (line: string) => {
+    length += line.length + 1;
+    if (length > limit) throw new Error('正文过长，无法完整核对。');
+    lines.push(line);
+  };
+  const appendParagraphs = (part: Document) => {
+    for (const paragraph of paragraphs(part, format)) {
+      append(paragraphText(paragraph).map((node) => node.textContent ?? '').join(''));
+    }
+  };
+  if (format === 'docx') appendParagraphs(doc);
+  if (format === 'pptx') {
+    for (const member of members) appendParagraphs(await readXml(zip, member.file, 'sld'));
+  }
+  if (format === 'xlsx') {
+    const shared = await readStrings(zip);
+    for (const member of members) {
+      const sheet = await readXml(zip, member.file, 'worksheet');
+      for (const cell of nodes(sheet, 'c')) {
+        const value = cellValue(cell, shared);
+        if (value !== null) append(String(value));
+        else if (child(cell, 'f') || cell.getAttribute('t') === 's') {
+          throw new Error('工作表包含未解析的单元格。');
+        }
+      }
+    }
+  }
+  return lines.join('\n');
+}
+
 export async function inspectOfficeFile(file: string, query: { sheet?: string; range?: string; slide?: number; start?: number; limit?: number } = {}) {
   const { format, zip, doc, members } = await openPackage(file);
   const start = Math.max(1, Math.trunc(query.start || 1));

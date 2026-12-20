@@ -2999,15 +2999,22 @@ print(f"SUM={sum(vals)},AVG={sum(vals)/len(vals)}")
     assert.equal(revertWorkspaceFile(diffRepo, '../escape.txt').ok, false);
 
     // Stage -> appears in staged scope; unstage -> disappears from staged scope
-    assert.equal(stageWorkspaceFile(diffRepo, 'service.ts', false).ok, true);
+    assert.equal(stageWorkspaceFile(diffRepo, 'service.ts', false, 'all', trackedDiff.revision).ok, true);
     assert.equal(getWorkspaceGitChanges(diffRepo, 'staged').files.some((f) => f.path === 'service.ts'), true);
-    assert.equal(stageWorkspaceFile(diffRepo, 'service.ts', true).ok, true);
+    const staged = getFileGitDiff(diffRepo, 'service.ts', 'staged');
+    assert.equal(stageWorkspaceFile(diffRepo, 'service.ts', true, 'staged', staged.revision).ok, true);
     assert.equal(getWorkspaceGitChanges(diffRepo, 'staged').files.length, 0);
 
     // Revert restores tracked file to HEAD and removes untracked file cleanly
-    assert.equal(revertWorkspaceFile(diffRepo, 'service.ts').ok, true);
+    const backups = path.join(scratch, 'git-review-backups');
+    const refreshed = getFileGitDiff(diffRepo, 'service.ts', 'unstaged');
+    const undo = revertWorkspaceFile(diffRepo, 'service.ts', 'unstaged', refreshed.revision, backups);
+    assert.equal(undo.ok, true, undo.message);
+    assert.match(fs.readFileSync(undo.backupPath, 'utf8'), /return x \* 3/);
     assert.ok(fs.readFileSync(path.join(diffRepo, 'service.ts'), 'utf-8').includes('return x * 2;'));
-    assert.equal(revertWorkspaceFile(diffRepo, 'untracked.ts').ok, true);
+    const removed = revertWorkspaceFile(diffRepo, 'untracked.ts', 'all', untrackedDiff.revision, backups);
+    assert.equal(removed.ok, true, removed.message);
+    assert.match(fs.readFileSync(removed.backupPath, 'utf8'), /fresh = true/);
     assert.equal(fs.existsSync(path.join(diffRepo, 'untracked.ts')), false);
     assert.equal(getWorkspaceGitChanges(diffRepo, 'all').files.length, 0);
 

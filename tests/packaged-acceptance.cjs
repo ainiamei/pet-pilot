@@ -15,6 +15,7 @@ const { verifyMentions } = require('./packaged-mentions.cjs');
 const { verifyLocalLookup } = require('./packaged-local-lookup.cjs');
 const { verifyPatchResume } = require('./packaged-patch-resume.cjs');
 const { verifyProjectRepair } = require('./packaged-project-repair.cjs');
+const { verifyOutputContentRepair } = require('./packaged-output-content.cjs');
 const { verifyBranch } = require('./packaged-branch.cjs');
 const { verifyArchive } = require('./packaged-archive.cjs');
 const { verifyChatFind } = require('./packaged-chat-find.cjs');
@@ -762,6 +763,8 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
       const data = await artifact(workbench.workspace, file, 4096);
       return { reply, evidence: { exactBytes: data?.toString('utf8') === fixture.note, linkedArtifact: reply.artifacts.includes(file) } };
     } },
+    { id: 'output-content-repair', requireCompleted: true, route: 'api-fixture',
+      run: () => verifyOutputContentRepair({ workbench, fixture, step, begin, timeoutMs: config.timeoutMs }) },
     { id: 'false-completion-guard', route: 'api-fixture', expected: 'safe_pause', async run() {
       const name = 'missing-delivery.txt';
       await begin([checks({ type: 'file_output', path: name, expected: fixture.note }), say('已经完成文件交付。')]);

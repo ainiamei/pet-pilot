@@ -3,6 +3,7 @@ import type { MemoryItem, TaskCheckpoint, TaskRequirements } from '../../shared/
 import { browserDraftOnly } from './browserEffects';
 import { matchesDelivery } from './imIntent';
 import { captureTaskRequirements } from './taskRequirements';
+import { captureOutputContent } from './outputContentIntent';
 
 const quoted = /\x60{3}[\s\S]*?(?:\x60{3}|$)|[\x60“"「『‘][^\n\x60”"」』’]+[\x60”"」』’]|(?<!\w)'[^'\n]+'/gu;
 const additive =
@@ -88,7 +89,8 @@ function parseAmendments(instruction: string, requirements: TaskRequirements, cw
   const quotes: string[] = [];
   const masked = instruction
     .replaceAll('\0', ' ')
-    .replace(quoted, (value) => '\0' + (quotes.push(value) - 1) + '\0');
+    .replace(quoted, (value) => '\0' + (quotes.push(value) - 1) + '\0')
+    .replace(/(?:并且|并|然后)\s*(?=写入\s*\0\d+\0)/gu, '，');
   const restore = (value: string) => value.replace(/\0(\d+)\0/g, (_, id) => quotes[Number(id)]);
   const resolve = (token: string) => {
     const raw = token.trim();
@@ -128,6 +130,11 @@ function parseAmendments(instruction: string, requirements: TaskRequirements, cw
       if (change) {
         const source = change[1] ?? change[3] ?? change[6];
         const target = change[2] ?? change[4] ?? change[5];
+        if (
+          /^\0\d+\0$/u.test(target) &&
+          /^(?:创建|生成|新建|写入|修改|create|write|update)\s+/iu.test(restore(target).slice(1))
+        )
+          return '';
         const from = source
           ? resolve(source)
           : outputs.size === 1 && requirements.minimumOutputs <= 1
@@ -171,6 +178,7 @@ export async function extendTaskRequirements(
     if (!preserve.has(item.path)) preserve.set(item.path, item);
   }
   const outputs = new Map(requirements.outputs.map((item) => [item.path, item]));
+  let content = [...(requirements.outputContent ?? [])];
   const withdrawn = new Set(requirements.withdrawnOutputs);
   const incoming = new Map(
     added.outputs.filter((item) => !preserve.has(item.path)).map((item) => [item.path, item])
@@ -180,6 +188,7 @@ export async function extendTaskRequirements(
     // Out-of-workspace, protected, or unrecognized replacements cannot relax the old contract.
     if (incoming.has(from) || (to && !incoming.has(to))) continue;
     if (outputs.delete(from)) {
+      if (to) content = content.map((rule) => (rule.path === from ? { ...rule, path: to } : rule));
       withdrawn.add(from);
       if (!to) cancelled++;
     }
@@ -200,6 +209,17 @@ export async function extendTaskRequirements(
   }
   if (withdrawn.size || requirements.withdrawnOutputs) requirements.withdrawnOutputs = [...withdrawn];
   requirements.outputs = [...outputs.values()];
+  content = content.filter((rule) => outputs.has(rule.path));
+  const additions = added.outputContent ?? captureOutputContent(text, workspaceDir, cwd, [...outputs.keys()]);
+  for (const rule of additions) {
+    if (!outputs.has(rule.path)) continue;
+    if (rule.kind === 'exact') {
+      content = content.filter((old) => old.path !== rule.path || old.kind !== 'exact');
+    }
+    if (!content.some((old) => old.path === rule.path && old.kind === rule.kind && old.text === rule.text))
+      content.push(rule);
+  }
+  if (content.length || requirements.outputContent) requirements.outputContent = content;
   requirements.preserve = [...preserve.values()];
   requirements.minimumOutputs = minimum;
   retireActions(requirements, withdrawals, history);

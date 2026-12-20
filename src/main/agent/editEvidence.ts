@@ -3,6 +3,7 @@ import { lstat } from 'node:fs/promises';
 import type { FileOutputCheck, TaskCheckpoint, TaskRequirements } from '../../shared/types';
 import { fileOutputContent, fileVersion } from './taskChecks';
 import { protectOriginalFiles } from './taskRequirements';
+import { assertOutputContent } from './outputContent';
 
 /** Record the expected bytes before the first write. Prior edits to the same file share one baseline. */
 export function recordPlannedEdits(
@@ -16,6 +17,10 @@ export function recordPlannedEdits(
     edits.map((edit) => edit.path)
   );
   const outputs = new Map((checkpoint.fileOutputs ?? []).map((output) => [output.path, output]));
+  if (requirements.outputContent?.length) {
+    const final = new Map(edits.map((edit) => [edit.path, edit.content]));
+    for (const [file, body] of final) assertOutputContent(requirements, file, body);
+  }
   const removed = new Set(checkpoint.removedFiles);
   const proofs: FileOutputCheck[] = [];
   for (const { path, content } of edits) {

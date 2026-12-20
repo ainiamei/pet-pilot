@@ -1,4 +1,5 @@
 import { assertTaskPath } from './taskPath';
+import { assessOutputContent, assertOutputContent, contentRepair } from './outputContent';
 import { sourceQuoteContext, TurnSources } from './sourceReferences';
 import { assertQuoteMode, type SourceQuote } from '../../shared/sourceQuote';
 import { selectTransaction } from './turnUndo';
@@ -79,6 +80,7 @@ import {
   TokenUsage,
   TaskCheck,
   TaskCheckpoint,
+  TaskRequirements,
   TakeoverGate,
   ResearchOptions,
   ToolCallEntry
@@ -1434,7 +1436,7 @@ export class AgentOrchestrator {
       if (!isolated && params.remote) this.browserEngine.disconnectExternalBrowser();
       if (!planModeActive && pinnedProfile && this.browserEngine.getState().profile !== pinnedProfile) await this.browserEngine.switchProfile(pinnedProfile);
       // A plan describes future deliverables. Capture their baselines only in the approved execution.
-      const requirements = planModeActive
+      const requirements: TaskRequirements = planModeActive
         ? { outputs: [], minimumOutputs: 0, preserve: [], effects: [] }
         : checkpoint.requirements ?? await captureTaskRequirements(original.content, session.workspaceDir, session.currentCwd, settings.memories);
       checkpoint.requirements = requirements;
@@ -1889,6 +1891,14 @@ export class AgentOrchestrator {
         }
         const current = await verifyTaskChecks(edited, this.browserEngine, verificationDriver, pinnedProfile);
         edited.forEach((output, index) => latestFiles.set(output.path, current[index]));
+        if (requirements.outputContent?.length) {
+          const verified = new Set(edited.filter((_, i) => current[i]).map((item) => item.path));
+          const rows = await assessOutputContent(requirements, session.workspaceDir, verified);
+          for (const file of verified) {
+            const rules = rows.filter((row) => row.contentPath === file);
+            if (rules.length && rules.every((row) => row.passed)) checkedFiles.push(file);
+          }
+        }
         const gone = await verifyRemovals(removed);
         removed.forEach((file, index) => latestFiles.set(file, gone[index]));
         const review = reviewPatch?.(latestFiles);
@@ -2091,6 +2101,8 @@ ${session.rollingSummary}` });
         this.onPresenceChange({ phase: 'needs_verification', statusText: '等待核对当前状态', sessionId: session.id });
       };
       let retriedFields = false;
+      let pendingContent: ReturnType<typeof contentRepair>;
+      const rejectedContent = new Set<string>();
       let browserReviewUsed = false;
       let handoffResult: boolean | undefined;
       let handoffSnapshot: string | undefined;
@@ -2110,6 +2122,9 @@ ${session.rollingSummary}` });
         // Incorporate a batch atomically. An arrival during baseline capture stays pending for the next pass.
         const notes = steering.pending();
         if (notes.length) {
+          pendingContent = undefined;
+          rejectedContent.clear();
+          delete assistantMsg.requirements;
           const amended = structuredClone(requirements);
           const existing = new Set(amended.outputs.map((check) => check.path));
           if (!planModeActive) {
@@ -2241,6 +2256,7 @@ ${session.rollingSummary}` });
               : undefined)
           : undefined;
         const rawOfferedTools = requestTools.filter(({ function: fn }) =>
+          (!pendingContent || fn.name === 'write_file') &&
           (!firstReadTools || firstReadTools.has(fn.name)) &&
           (!focusedBundledTools || focusedBundledTools.has(fn.name)) &&
           (recoverySurface ? recoveryTools(recoverySurface).includes(fn.name) : !repairTools || repairTools.has(fn.name)));
@@ -2380,7 +2396,10 @@ ${session.rollingSummary}` });
           discardObsoleteDraft();
           continue;
         }
-        if (streamRes.toolCalls.length === 0) {
+        // A correction is finite even if the model keeps requesting more tools.
+        const repairExhausted = pendingContent && (pendingContent.remainingBatches === 0 || round === MAX_AGENT_ROUNDS);
+        if (streamRes.toolCalls.length === 0 || repairExhausted) {
+          if (streamRes.toolCalls.length) assistantMsg.content = assistantMsg.content.slice(0, draftStart);
           if (recoverySurface) {
             pauseForObservation();
             break;
@@ -2591,6 +2610,22 @@ ${session.rollingSummary}` });
             discardObsoleteDraft();
             continue;
           }
+          if (rejectedContent.size && !pendingContent && assistantMsg.requirements && !resume && !projectRetryBlocked &&
+              !restricted && !planModeActive && !handoffOrigin && !unresolvedExternalAction &&
+              !changedProof && !projectChecks.length && workflowVerification === undefined &&
+              !requirements.effects.length && !requirements.deliveries?.length && !checkpoint.workflow &&
+              allowedTools.has('write_file') && mutations.every((call) => call.name === 'write_file') &&
+              round + 1 < MAX_AGENT_ROUNDS) {
+            pendingContent = contentRepair(requirements, assistantMsg.requirements, session.workspaceDir, rejectedContent);
+            if (pendingContent) {
+              if (streamRes.content) apiMessages.push({ role: 'assistant', content: streamRes.content });
+              assistantMsg.content = assistantMsg.content.slice(0, draftStart);
+              apiMessages.push({ role: 'user', content: pendingContent.feedback });
+              saveCheckpoint('补写尚未通过正文核验的文件。', undefined, undefined, true);
+              this.onSessionUpdate(session);
+              continue;
+            }
+          }
           const passed = results.filter(Boolean).length;
           const status = !verify ? 'answered' : !passed ? 'needs_verification' :
             passed === results.length ? 'completed' : 'partially_completed';
@@ -2617,6 +2652,9 @@ ${session.rollingSummary}` });
           if (status === 'completed' || status === 'answered') delete session.checkpoint;
           else if (session.checkpoint || hasRequirements || projectChecks.length) saveCheckpoint(statusText, undefined, undefined, true);
           if (verify) {
+            if (assistantMsg.requirements?.some((item) => !item.passed && item.contentPath)) {
+              assistantMsg.content = assistantMsg.content.slice(0, draftStart);
+            }
             if (incompletePatch) {
               assistantMsg.content = assistantMsg.content.slice(0, draftStart) +
                 (patchIssue || '文件修改尚未完成。继续时会核对已写入的内容，只补做未完成的修改。');
@@ -2649,7 +2687,8 @@ ${session.rollingSummary}` });
           break;
         }
 
-        const takeover = streamRes.toolCalls.find((call) => ['request_user_takeover', 'request_human_takeover'].includes(call.name) &&
+        if (pendingContent) pendingContent.remainingBatches--;
+        const takeover = !pendingContent && streamRes.toolCalls.find((call) => ['request_user_takeover', 'request_human_takeover'].includes(call.name) &&
           allowedTools.has(call.name));
         if (takeover) {
           let args: Record<string, unknown>;
@@ -2698,6 +2737,7 @@ ${session.rollingSummary}` });
           streamRes.toolCalls.length >= 2 &&
           !handoffOrigin &&
           !batchRecovery &&
+          !pendingContent &&
           !firstReadTools &&
           !repairTools &&
           !checkpoint.workflow &&
@@ -2844,6 +2884,7 @@ ${session.rollingSummary}` });
             if (!allowedTools.has(requested.name) || (tc.name === 'replay_recorded_skill' && !effectiveSkillId)) {
               throw new Error(restricted ? '该工具需要在桌面端运行。' : '当前执行模式未开放该工具。');
             }
+            pendingContent?.verify(tc.name, parsedArgs.path, session.currentCwd || session.workspaceDir);
             if (!restricted && !planModeActive) {
               const preHook = await runLifecycleHooks({
                 event: 'PreToolUse',
@@ -3040,6 +3081,16 @@ ${session.rollingSummary}` });
               }
             }
             const operationCwd = session.currentCwd || session.workspaceDir;
+            pendingContent?.verify(tc.name, parsedArgs.path, operationCwd);
+            if (tc.name === 'write_file' && typeof parsedArgs.path === 'string') {
+              const target = path.resolve(operationCwd, parsedArgs.path.trim());
+              try {
+                assertOutputContent(requirements, target, String(parsedArgs.content ?? ''));
+              } catch (error) {
+                rejectedContent.add(target);
+                throw error;
+              }
+            }
             const fingerprint = mutating && tc.name !== 'browser_control' ? operationId(tc.name, parsedArgs, operationCwd) : undefined;
             if (!retry && fingerprint && tc.name !== 'workflow_ops' && (resume || recoveredModelRound) && checkpoint.operationIds?.includes(fingerprint)) {
               throw new DuplicateOperation('中断前已尝试同一项变更。请核对已有结果，避免重复执行。');
@@ -3102,6 +3153,7 @@ ${session.rollingSummary}` });
             if (mutating && !browserField) checkpoint.canVerifyBrowserFields = false;
             if (mutating && !desktopField) checkpoint.canVerifyDesktopFields = false;
             const cwd = session.currentCwd || session.workspaceDir;
+            pendingContent?.verify(tc.name, parsedArgs.path, cwd);
             const outputFile = tc.name === 'export_office_document' && isDocumentFormat(parsedArgs.format)
               ? resolveOfficeOutputPath(parsedArgs.outputPath, parsedArgs.format, cwd)
               : (tc.name === 'table_aggregate' || (tc.name === 'office_file' && mutating)) &&
@@ -3150,6 +3202,13 @@ ${session.rollingSummary}` });
               const browserUrl = this.browserEngine.getState().profile === pinnedProfile ? this.browserEngine.getActiveTaskUrl() : undefined;
               const tabId = !this.browserEngine.isUsingExternalCdp() ? this.browserEngine.getActionTabId() : undefined;
               const requestedChecks = await configureTaskChecks(parsedArgs.checks, cwd, browserUrl);
+              if (Array.isArray(parsedArgs.checks)) {
+                for (const check of parsedArgs.checks) {
+                  if (check?.type === 'file_output' && typeof check.expected === 'string') {
+                    assertOutputContent(requirements, path.resolve(cwd, check.path.trim()), check.expected);
+                  }
+                }
+              }
               if (browserEvidenceTarget && !desktopState.front && !desktopState.background &&
                   requestedChecks.some((check) => check.type === 'window_title' || check.type === 'desktop_text')) {
                 throw new Error('网页结果请使用 input_value、page_text 或 browser_health 验收。要验收原生桌面窗口，请先读取该应用。');
@@ -3286,7 +3345,12 @@ ${session.rollingSummary}` });
                   publishProjectChecks();
                   saveCheckpoint(undefined, undefined, undefined, true);
                 },
-                verifyNewFile: observation.creationGuard(tc.name, outputFile),
+                verifyNewFile: pendingContent
+                  ? (file) => {
+                    pendingContent?.verify(tc.name, file, cwd);
+                    observation.creationGuard(tc.name, outputFile)?.(file);
+                  }
+                  : observation.creationGuard(tc.name, outputFile),
                 observedBatchSubjects: boundBrowser?.fields ?? observedBatchSubjects,
                 verifyBrowserBinding: boundBrowser?.verify,
                 allowBrowserDownloads: readsDownload && !restricted && Boolean(releaseProfile),
@@ -3573,8 +3637,11 @@ ${session.rollingSummary}` });
                       const target = name === 'export_office_document' && isDocumentFormat(args.format)
                         ? resolveOfficeOutputPath(args.outputPath, args.format, toolContext.currentCwd)
                         : ['write_file', 'edit_file'].includes(name) ? args.path : args.outputPath;
-                      if (typeof target === 'string' && target.trim()) protectOriginalFiles(requirements, [path.resolve(toolContext.currentCwd, target.trim())],
-                        resume ? [...checkedFiles, ...(checkpoint.completedPatchFiles ?? [])] : undefined);
+                      if (typeof target === 'string' && target.trim()) {
+                        const destination = path.resolve(toolContext.currentCwd, target.trim());
+                        protectOriginalFiles(requirements, [destination], resume ? [...checkedFiles, ...(checkpoint.completedPatchFiles ?? [])] : undefined);
+                        if (name === 'write_file') assertOutputContent(requirements, destination, String(args.content ?? ''));
+                      }
                     }
                     const changing = plugin || changesExternalState(name, args);
                     if (changing) await observation.verify(name, args, toolContext.currentCwd);

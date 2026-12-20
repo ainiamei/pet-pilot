@@ -9,6 +9,17 @@ import type { QueueChange, QueueResult, TaskStopTarget } from '../shared/turnQue
 import { isLiveCommand, type LiveCommand } from '../shared/commandProgress';
 import { isFileReview, parseChangeSelection, parseRevertResult, type ChangeSelection, type FileReview } from '../shared/fileReview';
 
+interface GitView {
+  sessionId?: string;
+  scope: 'all' | 'unstaged' | 'staged' | 'base';
+  baseRef?: string;
+}
+
+interface GitSelection extends GitView {
+  file: string;
+  revision: string;
+}
+
 const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
   getFilePath(file: File): string {
@@ -427,13 +438,11 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:worktree-merge', data),
   discardWorktreePatch: (data: { patchPath?: string; worktreePath?: string; repoDir?: string }) =>
     ipcRenderer.invoke('pilot:worktree-discard', data),
-  listWorkspaceGitChanges: (data?: { cwd?: string; scope?: 'all' | 'unstaged' | 'staged' | 'base'; baseRef?: string }) =>
-    ipcRenderer.invoke('pilot:git-diff-list', data),
-  getWorkspaceFileGitDiff: (data: { cwd?: string; file: string; scope?: 'all' | 'unstaged' | 'staged' | 'base'; baseRef?: string }) =>
+  listWorkspaceGitChanges: (data: GitView) => ipcRenderer.invoke('pilot:git-diff-list', data),
+  getWorkspaceFileGitDiff: (data: GitView & { file: string }) =>
     ipcRenderer.invoke('pilot:git-diff-file', data),
-  revertWorkspaceFile: (data: { cwd?: string; file: string }) =>
-    ipcRenderer.invoke('pilot:git-diff-revert', data),
-  stageWorkspaceFile: (data: { cwd?: string; file: string; unstage?: boolean }) =>
+  revertWorkspaceFile: (data: GitSelection) => ipcRenderer.invoke('pilot:git-diff-revert', data),
+  stageWorkspaceFile: (data: GitSelection & { unstage: boolean }) =>
     ipcRenderer.invoke('pilot:git-diff-stage', data),
   forkSession: async (data: ForkRequest) => {
     const result: unknown = await ipcRenderer.invoke('pilot:fork-session', data);

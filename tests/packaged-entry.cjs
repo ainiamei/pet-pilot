@@ -6,6 +6,7 @@ const test = require('node:test');
 const { runInNewContext } = require('node:vm');
 const { prepareActivation, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
 const { verifyLocalLookup } = require('./packaged-local-lookup.cjs');
+const { verifyOutputContentRepair } = require('./packaged-output-content.cjs');
 const { requiredEvidence, verifyReleaseCases } = require('./release-case-evidence.cjs');
 
 test('only the activation driver keeps the code and strips unrelated issuer overrides', () => {
@@ -306,6 +307,80 @@ test('local lookup checks the real source, turn identity and observed actions in
   assert.deepEqual(await readdir(workspace), []);
 });
 
+test('output repair verifies the rejected write before the final bytes and checks both requirements per file', async (t) => {
+  const workspace = await mkdtemp(path.join(tmpdir(), 'petpilot-output-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const run = async (tamper) => {
+    let script;
+    let session;
+    let apiRequests = 0;
+    const workbench = {
+      workspace,
+      evaluate: (expression) =>
+        runInNewContext(expression, {
+          window: { pilotAPI: { getInitState: async () => ({ sessions: [session] }) } }
+        }),
+      async send(prompt, mode) {
+        assert.equal(mode, 'safe_code');
+        const [first, wrong, premature, second, done] = script;
+        const [a, b, c] = [first, wrong, second].map((item) => item.calls[0][1]);
+        assert.equal(prompt, `创建 ${a.path}，内容为“${a.content}”；创建 ${c.path}，内容为“${c.content}”。`);
+        assert.equal(b.path, c.path);
+        assert.notEqual(b.content, c.content);
+        const paths = [a, c].map((item) => path.join(workspace, item.path));
+        await writeFile(paths[0], a.content, { flag: 'wx' });
+        wrong.inspectMessages();
+        if (tamper) await writeFile(paths[1], b.content);
+        premature.inspectMessages();
+        second.inspectMessages([{ role: 'user', content: '[执行器验收反馈] ' + (tamper ? a.path : c.path) }]);
+        await writeFile(paths[1], c.content);
+        done.inspectMessages();
+        const requirements = [a, c].flatMap((item) => [
+          { label: '交付 ' + item.path, passed: true },
+          { label: '正文 ' + item.path + ' · ' + item.content, passed: true }
+        ]);
+        if (tamper) requirements.pop();
+        const fileDiffs = paths.map((filePath) => ({ messageId: 'm', filePath, operation: 'write' }));
+        if (tamper) fileDiffs.push(fileDiffs[0]);
+        session = { id: 's', messages: [{ id: 'm', requirements }], fileDiffs };
+        apiRequests = script.length;
+        return {
+          sessionId: 's',
+          replyId: 'm',
+          artifacts: paths,
+          status: 'completed',
+          content: (tamper ? premature.text : '') + done.text,
+          calls: ['done', 'error', 'done'].map((status) => ({ name: 'write_file', status, result: '正文' }))
+        };
+      }
+    };
+    return verifyOutputContentRepair({
+      workbench,
+      fixture: { counts: () => ({ apiRequests, apiFailures: 0, liveRequests: 0 }) },
+      step: (name, args) => ({ calls: [[name, args]] }),
+      begin: async (steps) => {
+        script = steps;
+      }
+    });
+  };
+  const { evidence } = await run(false);
+  assert.deepEqual(
+    evidence,
+    Object.fromEntries(requiredEvidence['output-content-repair'].map((key) => [key, true]))
+  );
+  const bad = (await run(true)).evidence;
+  assert.equal(bad.exactBytes, true);
+  for (const key of [
+    'secondAbsentUntilRepair',
+    'targetedFeedback',
+    'firstWrittenOnce',
+    'requirementsPassed',
+    'verifiedReply'
+  ]) {
+    assert.equal(bad[key], false, key);
+  }
+});
+
 test('packaged release requires evidence of an exact archive jump and one submission per user turn', () => {
   const cases = [
     { id: 'clean-install-and-overwrite-upgrade', status: 'installed', activation: 'retained' },
@@ -320,13 +395,23 @@ test('packaged release requires evidence of an exact archive jump and one submis
   const metrics = { ...lookupUsage, firstTokenMs: 2100 };
   for (const lookup of lookups)
     Object.assign(lookup, { route: 'bundled', task: true, status: 'answered', metrics });
-  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: lookups.length };
+  const output = cases.find((row) => row.id === 'output-content-repair');
+  Object.assign(output, { route: 'api-fixture', status: 'completed', task: true });
+  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: lookups.length + 1 };
   const check = () =>
     verifyReleaseCases(
       { cases, summary },
-      'workbench-archive,workbench-branch,bundled-local-lookup,bundled-mixed-evidence'
+      'workbench-archive,workbench-branch,bundled-local-lookup,bundled-mixed-evidence,output-content-repair'
     );
   check();
+  for (const key of requiredEvidence[output.id]) {
+    delete output.evidence[key];
+    assert.throws(check, new RegExp(output.id + '[.]' + key));
+    output.evidence[key] = true;
+  }
+  output.status = 'answered';
+  assert.throws(check, /output-content-repair[.]status/);
+  output.status = 'completed';
   for (const lookup of lookups) {
     for (const key of requiredEvidence[lookup.id]) {
       delete lookup.evidence[key];

@@ -316,3 +316,32 @@ test('cautions, quoted text and questions must not retire outstanding actions', 
     assert.equal(run.requirements.deliveries.length, 1, note);
   }
 });
+
+test('carry literal requirements through rename, change text explicitly and retire on cancellation', async () => {
+  const task = await fixture('创建 draft.txt，内容为“ONE”；创建 notes.txt，保留原文中的“不可改动”这一句。');
+  await task.extend('把 draft.txt 改名为 final.txt。');
+  assert.deepEqual(task.requirements.outputContent, [
+    { path: task.file('final.txt'), kind: 'exact', text: 'ONE' },
+    { path: task.file('notes.txt'), kind: 'includes', text: '不可改动' }
+  ]);
+  await task.extend('把 final.txt 的内容改为“TWO”。');
+  task.write('final.txt', 'ONE');
+  task.write('notes.txt', '不可改动');
+  assert.deepEqual(await task.assess(), [true, true, true, false]);
+  task.write('final.txt', 'TWO');
+  assert.deepEqual(await task.assess(), [true, true, true, true]);
+  await task.extend('取消生成 notes.txt。');
+  assert.deepEqual(task.requirements.outputContent, [
+    { path: task.file('final.txt'), kind: 'exact', text: 'TWO' }
+  ]);
+  assert.deepEqual(await task.assess(), [true, true]);
+});
+
+test('combined rename and body change do not add another output', async () => {
+  const run = await fixture('创建 a.txt，内容为“OLD”。');
+  await run.extend('改为“创建 b.txt”。');
+  assert.deepEqual(run.paths(), ['a.txt']);
+  await run.extend('把文件名改为 b.txt 并写入“NEW”。');
+  assert.deepEqual(run.paths(), ['b.txt']);
+  assert.deepEqual(run.requirements.outputContent, [{ path: run.file('b.txt'), kind: 'exact', text: 'NEW' }]);
+});

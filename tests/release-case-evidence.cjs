@@ -192,6 +192,18 @@ const requiredEvidence = {
   ],
   'browser-submission': ['browserActuallyLoaded', 'oneRealSubmission'],
   'file-delivery': ['exactBytes', 'linkedArtifact'],
+  'output-content-repair': [
+    'incorrectWriteRejected',
+    'secondAbsentUntilRepair',
+    'targetedFeedback',
+    'firstWrittenOnce',
+    'secondWrittenOnce',
+    'exactBytes',
+    'linkedArtifacts',
+    'requirementsPassed',
+    'verifiedReply',
+    'fixtureOnly'
+  ],
   'false-completion-guard': ['completionWithheld', 'noFabricatedFile'],
   'login-to-editable-office': [
     'pausedSafely',
@@ -223,6 +235,10 @@ function verifyReleaseCases({ cases, summary }, releaseCases) {
   for (const [id, checks] of Object.entries(requiredEvidence)) {
     for (const key of checks) assert.equal(byId.get(id)?.evidence?.[key], true, id + '.' + key);
   }
+  const repair = byId.get('output-content-repair');
+  assert.equal(repair.route, 'api-fixture', repair.id + '.route');
+  assert.equal(repair.status, 'completed', repair.id + '.status');
+  assert.equal(repair.task, true, repair.id + '.task');
   for (const id of ['bundled-local-lookup', 'bundled-mixed-evidence']) {
     const lookup = byId.get(id);
     assert.equal(lookup.route, 'bundled', id + '.route');

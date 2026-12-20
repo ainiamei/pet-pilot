@@ -12,6 +12,8 @@ import type {
   TaskRequirements
 } from '../../shared/types';
 import { prepareFileOutput } from './taskChecks';
+import { captureOutputContent, maskContentLiterals } from './outputContentIntent';
+import { assessOutputContent } from './outputContent';
 
 // Mask quoted names before matching verbs so paths such as "docs/edit me.md"
 // remain intact. Quoted prompts and fenced code are data, not instructions.
@@ -95,6 +97,7 @@ function fileRequirements(prompt: string, workspace: string, cwd: string) {
       if (!quotedFile.test(name)) return ' ';
       return '\0' + (quotedPaths.push(name) - 1) + '\0';
     })
+    .replace(/(?:发(?:送)?(?:一?[条句](?:话|消息)|消息)|转述|告诉他|告诉她)\s*[:：][^。！？；;!?\n]*/gu, ' ')
     .replace(/\n\s*(?:[-*+]|\d+[.)、])\s+/g, '、')
     .replace(/\n(?=\s*(?:\0\d+\0|[a-z0-9_./\\-]+\.[a-z0-9]+)\s*(?:\n|$))/giu, '、');
   const outputFiles = new Set<string>();
@@ -198,10 +201,16 @@ export async function captureTaskRequirements(
   cwd: string,
   memories?: MemoryItem[]
 ): Promise<TaskRequirements> {
-  const { protectedFiles, outputFiles, minimumOutputs } = fileRequirements(text, workspace, cwd);
-  const deliveries = deliveryRequirements(text, memories);
+  const instructions = maskContentLiterals(text);
+  const { protectedFiles, outputFiles, minimumOutputs } = fileRequirements(instructions, workspace, cwd);
+  const outputContent = captureOutputContent(text, workspace, cwd, [...outputFiles]).filter(
+    (rule) => !protectedFiles.has(rule.path)
+  );
+  for (const rule of outputContent) outputFiles.add(rule.path);
+  const deliveries = deliveryRequirements(instructions, memories);
+  const actions = instructions.replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/gu, ' ').replace(quoted, ' ');
   const effects: TaskRequirements['effects'] = [];
-  for (const clause of text.split(/[，。！？；;!?\n]/)) {
+  for (const clause of actions.split(/[，。！？；;!?\n]/)) {
     if (
       /不要|不得|无需|不(?:点击|要|发送|提交|上传)|禁止|仅|只(?:填|检查|下载)|\b(?:no|not|without|only|don't)\b/i.test(
         clause
@@ -209,7 +218,7 @@ export async function captureTaskRequirements(
     )
       continue;
     if (
-      /(?:微信|企微|飞书|钉钉|wechat|wecom|lark|feishu|dingtalk)/iu.test(text) &&
+      /(?:微信|企微|飞书|钉钉|wechat|wecom|lark|feishu|dingtalk)/iu.test(actions) &&
       /(?:发送|发给|发到|转发|发(?:一)?(?:条|句)(?:话|消息)|\bsend\b)/iu.test(clause) &&
       !/邮件|表单|申请|订单/.test(clause)
     )
@@ -229,6 +238,7 @@ export async function captureTaskRequirements(
   }
   return {
     outputs: await Promise.all([...outputFiles].map((file) => prepareFileOutput(file))),
+    ...(outputContent.length ? { outputContent } : {}),
     minimumOutputs,
     preserve: await Promise.all(
       [...protectedFiles].map(async (file) => ({ path: file, digest: await currentDigest(file) }))
@@ -241,6 +251,7 @@ export async function captureTaskRequirements(
 export function hasTaskRequirements(contract: TaskRequirements): boolean {
   return Boolean(
     contract.outputs.length ||
+    contract.outputContent?.length ||
     contract.minimumOutputs ||
     contract.preserve.length ||
     contract.effects.length ||
@@ -325,6 +336,7 @@ export async function assessTaskRequirements(
         passed: digest !== null && digest === (await currentDigest(file))
       }))
     )),
+    ...(await assessOutputContent(requirements, workspace, verifiedOutputs)),
     ...assessDeliveries(requirements.deliveries ?? [], messages),
     ...requirements.effects.map((kind) =>
       kind === 'message'

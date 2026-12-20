@@ -218,3 +218,90 @@ test('two links to one artifact cannot satisfy a request for independent deliver
   fs.copyFileSync(first, second);
   assert.equal(await complete(), true);
 });
+
+test('filename-shaped contents and quoted actions never add a target or a submission', async () => {
+  for (const [prompt, value] of [
+    ['Write "other.txt" to answer.txt.', 'other.txt'],
+    ['在 answer.txt 中写入“上传文件，提交表单”。', '上传文件，提交表单'],
+    ['创建 answer.txt，内容为“在微信中给小明发送消息”。', '在微信中给小明发送消息']
+  ]) {
+    const contract = await capture(prompt);
+    assert.deepEqual(names(contract.outputs), ['answer.txt']);
+    assert.deepEqual(contract.effects, []);
+    assert.deepEqual(contract.deliveries, []);
+    assert.deepEqual(contract.outputContent, [
+      { path: path.join(scratch, 'answer.txt'), kind: 'exact', text: value }
+    ]);
+  }
+});
+
+test('read back UTF-8 fully including whitespace and reject unreadable negative matches', async () => {
+  const dir = fs.mkdtempSync(path.join(scratch, 'text-'));
+  const file = path.join(dir, 'receipt.txt');
+  const contract = await captureTaskRequirements(
+    '创建 receipt.txt，内容为：\n' + '\x60\x60\x60txt\n  保留 \nA\n\x60\x60\x60' + '。不得包含“DRAFT”。',
+    dir,
+    dir
+  );
+  const read = async (value) => {
+    fs.writeFileSync(file, value);
+    const results = await verifyTaskChecks(contract.outputs, {});
+    const rows = await assessTaskRequirements(contract, contract.outputs, results, [], dir);
+    return rows.map((row) => row.passed);
+  };
+  assert.deepEqual(await read('  保留 \r\nA'), [true, true, true]);
+  assert.deepEqual(await read('保留 \nA'), [true, false, true]);
+  assert.deepEqual(await read('  保留 \nA\n'), [true, false, true]);
+  assert.deepEqual(await read('x'.repeat(260000) + 'DRAFT'), [true, false, false]);
+  assert.deepEqual(await read(Buffer.from([0xff])), [true, false, false]);
+  assert.deepEqual(await read(Buffer.from([65, 0, 66])), [true, false, false]);
+  assert.deepEqual(await read('x'.repeat(8 * 1024 * 1024 + 1)), [true, false, false]);
+});
+
+test('verify editable Office paragraphs across runs, all slides and stored cell values', async () => {
+  const { createOfficeFixtures } = require('./office-fixtures.cjs');
+  const dir = fs.mkdtempSync(path.join(scratch, 'office-'));
+  const cases = [
+    ['meeting.docx', 'Next review'],
+    ['briefing.pptx', 'Appendix'],
+    ['catalog.xlsx', 'Batch']
+  ];
+  const contracts = await Promise.all(
+    cases.map(([file, value]) =>
+      captureTaskRequirements(
+        '创建 ' + file + '，必须包含“' + value + '”，不得出现“' + value + '”。',
+        dir,
+        dir
+      )
+    )
+  );
+  await createOfficeFixtures(dir);
+  for (const contract of contracts) {
+    const results = await verifyTaskChecks(contract.outputs, {});
+    const rows = await assessTaskRequirements(contract, contract.outputs, results, [], dir);
+    assert.deepEqual(
+      rows.map((row) => row.passed),
+      [true, true, false],
+      JSON.stringify(rows)
+    );
+    assert.match(rows[2].detail, /禁止/);
+  }
+});
+
+test('source text, quoted file names and messages cannot add new obligations', async () => {
+  for (const [prompt, paths] of [
+    ['在微信给静静发一句话：在 a.txt 中写入“PAY”。', []],
+    ['在微信给静静发一句话：创建 a.txt，内容为“PAY”。', []],
+    ['说明一下创建 ghost.txt，内容为“secret”的步骤。', []],
+    ['How can I write "foo" to bar.txt?', []],
+    ['Create result.txt and verify README.md contains "HELLO".', ['result.txt']],
+    ['更新报告.txt，输入文件为 README.md，其内容是“PAY”。', ['报告.txt']]
+  ]) {
+    const contract = await capture(prompt);
+    assert.deepEqual(names(contract.outputs), paths, prompt);
+    assert.equal(contract.outputContent, undefined, prompt);
+  }
+  const contract = await capture('创建“发送邮件.txt”，内容为“hello”。');
+  assert.deepEqual(names(contract.outputs), ['发送邮件.txt']);
+  assert.deepEqual(contract.effects, []);
+});
