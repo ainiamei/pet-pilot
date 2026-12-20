@@ -1,6 +1,14 @@
-import { Fragment, useEffect, useId, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useId, useRef, useState } from 'react';
 import type { AgentSession, ChatMessage, FileDiffRecord, PendingPatch } from '../../../shared/types';
-import type { ChangeSelection, FileReview, FileReviewBlock } from '../../../shared/fileReview';
+import type {
+  ChangeSelection,
+  FileReview,
+  FileReviewBlock,
+  FileReviewLine
+} from '../../../shared/fileReview';
+import { reviewedLine, type ReviewQuote } from '../../../shared/sourceQuote';
+import type { WorkbenchState } from '../useWorkbenchState';
+import { isReviewQuote, ReviewEditor } from './ReviewComment';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './turnChanges.css';
@@ -54,6 +62,7 @@ function confirmText(change: FileDiffRecord) {
 }
 
 interface ChangeProps {
+  model: WorkbenchState;
   sessionId: string;
   change: FileDiffRecord;
   running: boolean;
@@ -65,7 +74,85 @@ const blockLabels = {
   conflict: '有冲突，已保留'
 };
 
-interface ReviewLinesProps {
+interface ReviewRowProps {
+  index: number;
+  row: FileReviewLine;
+  checked: boolean;
+  source?: Pick<ReviewQuote, 'sessionId' | 'messageId' | 'diffId' | 'revision' | 'path'>;
+  comment?: ReviewQuote;
+  editing: boolean;
+  disabled: boolean;
+  tabStop: boolean;
+  onFocus: (index: number) => void;
+  onEdit: (button: HTMLButtonElement, quote: ReviewQuote) => void;
+}
+
+// Editing the composer should not rebuild every code row and comment control.
+const ReviewRow = memo(function ReviewRow({
+  index,
+  row: { kind, text, oldLine, newLine },
+  checked,
+  source,
+  comment,
+  editing,
+  disabled,
+  tabStop,
+  onFocus,
+  onEdit
+}: ReviewRowProps) {
+  const line = kind === 'add' ? newLine : oldLine;
+  const label = (comment ? '编辑批注' : '批注') + (kind === 'add' ? '新增' : '删除') + '第 ' + line + ' 行';
+
+  return (
+    <div data-kind={kind} data-selected={checked || undefined}>
+      <span>{oldLine}</span>
+      <span>{newLine}</span>
+      <span>{mark[kind]}</span>
+      <code>{text}</code>
+      {source && line && (kind === 'add' || kind === 'remove') && (
+        <button
+          type="button"
+          className="change-comment"
+          aria-label={label}
+          aria-expanded={editing}
+          title={label + ' · ↑ ↓ 切换行'}
+          disabled={disabled}
+          data-commented={comment ? true : undefined}
+          tabIndex={tabStop ? 0 : -1}
+          onFocus={() => onFocus(index)}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            event.preventDefault();
+            const buttons = event.currentTarget
+              .closest('.change-lines')
+              ?.querySelectorAll<HTMLButtonElement>('.change-comment:enabled');
+            if (!buttons) return;
+            const offset = Array.from(buttons).indexOf(event.currentTarget);
+            buttons[offset + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
+          }}
+          onClick={(event) => {
+            onEdit(
+              event.currentTarget,
+              comment ?? {
+                ...source,
+                kind: 'review',
+                id: crypto.randomUUID(),
+                lineIndex: index,
+                side: kind,
+                line,
+                comment: ''
+              }
+            );
+          }}
+        >
+          <WorkbenchIcon name={comment ? 'edit' : 'tasks'} />
+        </button>
+      )}
+    </div>
+  );
+});
+
+interface ReviewLinesProps extends Pick<ChangeProps, 'model' | 'sessionId' | 'change'> {
   review: FileReview;
   selectedIds: ReadonlySet<string>;
   selectedState?: FileReviewBlock['state'];
@@ -73,8 +160,45 @@ interface ReviewLinesProps {
   onToggle: (id: string) => void;
 }
 
-function ReviewLines({ review, selectedIds, selectedState, disabled, onToggle }: ReviewLinesProps) {
+function ReviewLines({
+  model,
+  sessionId,
+  change,
+  review,
+  selectedIds,
+  selectedState,
+  disabled,
+  onToggle
+}: ReviewLinesProps) {
   const [copied, setCopied] = useState('');
+  const [editor, setEditor] = useState<ReviewQuote>();
+  const origin = useRef<HTMLButtonElement>(null);
+  const [tabStop, setTabStop] = useState<number>();
+  const { commentRevision, commentPath } = review;
+  const { id: diffId, messageId } = change;
+  const source = useMemo(() => {
+    if (model.currentSessionId !== sessionId || !messageId || !commentRevision || !commentPath) return;
+    return { sessionId, messageId, diffId, revision: commentRevision, path: commentPath };
+  }, [model.currentSessionId, sessionId, messageId, diffId, commentRevision, commentPath]);
+  const onEdit = useCallback((button: HTMLButtonElement, quote: ReviewQuote) => {
+    origin.current = button;
+    setEditor(quote);
+  }, []);
+  const firstLine = review.lines.findIndex((item) => item.kind === 'add' || item.kind === 'remove');
+  const comments = new Map<number, ReviewQuote>();
+  if (source) {
+    for (const quote of model.sourceQuotes) {
+      if (
+        isReviewQuote(quote) &&
+        quote.diffId === change.id &&
+        quote.messageId === messageId &&
+        quote.sessionId === sessionId &&
+        reviewedLine(quote, review)
+      ) {
+        comments.set(quote.lineIndex, quote);
+      }
+    }
+  }
   const copy = async () => {
     try {
       await copyText(review.lines.map(({ kind, text }) => mark[kind] + text).join('\n'));
@@ -93,9 +217,10 @@ function ReviewLines({ review, selectedIds, selectedState, disabled, onToggle }:
   return (
     <>
       <div className="change-lines" role="region" tabIndex={0} aria-label="修改前和修改后的行号与内容">
-        <div>
-          {review.lines.map(({ kind, text, oldLine, newLine }, index) => {
+        <div data-reviewable={source ? true : undefined}>
+          {review.lines.map((row, index) => {
             const entry = byLine.get(index);
+            const editing = editor?.lineIndex === index && reviewedLine(editor, review);
             const block = entry?.block;
             const checked = Boolean(block && selectedIds.has(block.id));
             return (
@@ -116,12 +241,29 @@ function ReviewLines({ review, selectedIds, selectedState, disabled, onToggle }:
                     第 {entry?.order} 处 · {blockLabels[block.state]}
                   </label>
                 )}
-                <div data-kind={kind} data-selected={checked || undefined}>
-                  <span>{oldLine}</span>
-                  <span>{newLine}</span>
-                  <span>{mark[kind]}</span>
-                  <code>{text}</code>
-                </div>
+                <ReviewRow
+                  index={index}
+                  row={row}
+                  checked={checked}
+                  source={source}
+                  comment={comments.get(index)}
+                  editing={!!editing}
+                  disabled={disabled || !!editor}
+                  tabStop={(tabStop ?? firstLine) === index}
+                  onFocus={setTabStop}
+                  onEdit={onEdit}
+                />
+                {editor && editing && (
+                  <ReviewEditor
+                    model={model}
+                    quote={editor}
+                    disabled={disabled}
+                    onClose={(cancelled) => {
+                      setEditor(undefined);
+                      if (cancelled) requestAnimationFrame(() => origin.current?.focus());
+                    }}
+                  />
+                )}
               </Fragment>
             );
           })}
@@ -146,7 +288,7 @@ function ReviewLines({ review, selectedIds, selectedState, disabled, onToggle }:
 
 type ChangeAction = ChangeSelection['direction'] | 'whole';
 
-function ChangeReview({ sessionId, change, running }: ChangeProps) {
+function ChangeReview({ model, sessionId, change, running }: ChangeProps) {
   const [loaded, setLoaded] = useState<{ key: string; review?: FileReview; error?: string }>();
   const [refresh, setRefresh] = useState(0);
   const [notice, setNotice] = useState('');
@@ -259,6 +401,10 @@ function ChangeReview({ sessionId, change, running }: ChangeProps) {
     <>
       {review && (
         <ReviewLines
+          key={review.commentRevision}
+          sessionId={sessionId}
+          change={change}
+          model={model}
           review={review}
           selectedIds={selectedIds}
           selectedState={selectedBlocks[0]?.state}
@@ -414,7 +560,15 @@ function FileChange(props: ChangeProps & { order?: number }) {
 }
 
 // The inspector lists all retained entries. A reply only owns changes explicitly bound to it.
-export function TurnChanges({ session, message }: { session: AgentSession; message?: ChatMessage }) {
+export function TurnChanges({
+  model,
+  session,
+  message
+}: {
+  model: WorkbenchState;
+  session: AgentSession;
+  message?: ChatMessage;
+}) {
   if (message && (message.role !== 'assistant' || message.inherited)) return null;
   const changes = (session.fileDiffs ?? []).filter(
     (entry) =>
@@ -434,6 +588,7 @@ export function TurnChanges({ session, message }: { session: AgentSession; messa
       {changes.map((change, index) => (
         <FileChange
           key={session.id + '/' + change.id}
+          model={model}
           sessionId={session.id}
           change={change}
           order={message && changes.length > 1 ? changes.length - index : undefined}

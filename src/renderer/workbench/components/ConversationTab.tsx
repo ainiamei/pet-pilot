@@ -8,6 +8,7 @@ import { ComposerCommands } from './ComposerCommands';
 import { ResearchOptionsPanel } from './ResearchOptionsPanel';
 import { SourceNavigation } from './SourceNavigation';
 import { SourceQuotes } from './SourceQuotes';
+import { focusPendingReview, removeSourceQuote } from './ReviewComment';
 import { ControlledBrowserBar } from '../ControlledBrowserBar';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import { clipboardImageFiles, storePastedImage } from '../../shared/pastedImages';
@@ -452,7 +453,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     Boolean(replayingSkill) || (!promptInput.trim() && !hasFiles) || stopping;
   const queueNext = (turnRunning || queuedTurnCount > 0) && !promptInput.trimStart().startsWith('/') && !researchPlan;
   const submitComposer = () => {
-    if (submitDisabled) return;
+    if (submitDisabled || focusPendingReview(model)) return;
     if (steerCurrentTurn) void steerCurrentTurn();
     else void handleSend();
   };
@@ -904,7 +905,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   running={msg.runStatus === 'running' && msg.id === latestTurn?.id && !msg.inherited && !stopping}
                   awaitingApproval={Boolean(approval)}
                 />
-                {desktopAvailable && !msg.inherited && <TurnChanges session={currentSession} message={msg} />}
+                {desktopAvailable && !msg.inherited && <TurnChanges model={model} session={currentSession} message={msg} />}
                 </ReplyContent>
                 <BranchLinks model={model} messageId={msg.id} />
                 {checkpoint && !turnRunning && resumeTarget?.id === msg.id && (
@@ -1046,10 +1047,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         </div>}
         <div className="composer-box">
           {model.sourceQuotes?.length && currentSession?.id === currentSessionId ? <SourceQuotes quotes={model.sourceQuotes} session={currentSession} onLocate={find.locateQuote}
-            remove={id=>{
-              updateDraft(current=>({sourceQuotes:current.sourceQuotes?.filter(item=>item.id!==id),error:''}));
-              composerInput.current?.focus();
-            }} /> : null}
+            draftModel={model} remove={(id) => removeSourceQuote(model, id)} /> : null}
           {(attachments.length > 0 || pastedImages.length > 0) && (
             <div className="attach-pills composer-attachments">
               {pastedImages.map((image) => (
@@ -1274,6 +1272,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   title="当前任务结束后再处理这条消息"
                   aria-label="排队到下一轮"
                   onClick={() => {
+                    if (focusPendingReview(model)) return;
                     composerInput.current?.focus({ preventScroll: true });
                     void handleSend();
                   }}

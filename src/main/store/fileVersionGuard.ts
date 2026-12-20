@@ -1,7 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { FileVersionGuard } from '../../shared/fileReview';
+import { isCommentPath, type FileVersionGuard } from '../../shared/fileReview';
+
+export function sourceFileName(workspace: string, file: string): string | undefined {
+  if (!path.isAbsolute(workspace) || !path.isAbsolute(file)) return;
+  const relative = path.relative(workspace, file).split(path.sep).join('/');
+  if (isCommentPath(relative)) return relative;
+}
 
 function identity(stat: fs.BigIntStats): string {
   return [stat.dev, stat.ino, stat.birthtimeNs].join('/');

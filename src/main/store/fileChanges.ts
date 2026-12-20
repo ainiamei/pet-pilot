@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
@@ -8,8 +8,9 @@ import {
   type FileVersionGuard,
   type FileReview
 } from '../../shared/fileReview';
-import type { FileDiffRecord } from '../../shared/types';
-import { captureFileVersion, matchesFileVersion, restoreExisting } from './fileVersionGuard';
+import { isSessionId } from '../../shared/sessionHistory';
+import type { AgentSession, FileDiffRecord } from '../../shared/types';
+import { captureFileVersion, matchesFileVersion, restoreExisting, sourceFileName } from './fileVersionGuard';
 import { reviewLines, unavailableReview, type CapturedEdit } from './reviewLines';
 import { commitSelection, isCapturedEdits, planSelection } from './changeBlocks';
 
@@ -47,8 +48,19 @@ export function beginSnapshot(dir: string, filePath: string): PendingSnapshot {
 
 function previewBytes(file: string, version: FileVersionGuard | undefined) {
   if (!version?.exists) return Buffer.alloc(0);
-  if (typeof version.size !== 'number' || version.size > 2 * 1024 * 1024) return;
-  return fs.readFileSync(file);
+  const maxBytes = 2 * 1024 * 1024;
+  if (typeof version.size !== 'number' || version.size > maxBytes) return;
+  // Read through the same descriptor used to verify the digest and identity.
+  const chunks: Buffer[] = [];
+  const actual = captureFileVersion(file, { realPath: version.realPath, maxBytes, chunks });
+  if (
+    !actual.exists ||
+    actual.identity !== version.identity ||
+    actual.digest !== version.digest ||
+    actual.size !== version.size
+  )
+    throw new Error('生成预览时文件已变更。');
+  return Buffer.concat(chunks);
 }
 
 export function finishSnapshot(
@@ -139,14 +151,11 @@ function detectedConflict(dir: string, change: FileDiffRecord): string | undefin
 
 function readReview(dir: string, change: FileDiffRecord) {
   const file = files(dir, change.snapshotId).preview;
-  if (
-    !change.review?.preview?.exists ||
-    !matchesFileVersion(file, change.review.preview) ||
-    fs.statSync(file).size > 2 * 1024 * 1024
-  )
-    throw new Error('差异记录不可用。');
-  const stored: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!isFileReview(stored) || stored.blocks || !matchesFileVersion(file, change.review.preview))
+  if (!change.review?.preview?.exists) throw new Error('差异记录不可用。');
+  const bytes = previewBytes(file, change.review.preview);
+  if (!bytes) throw new Error('差异记录不可用。');
+  const stored: unknown = JSON.parse(bytes.toString('utf8'));
+  if (!isFileReview(stored) || stored.blocks || 'commentRevision' in stored || 'commentPath' in stored)
     throw new Error('差异格式错误。');
   if (!('edits' in stored)) return { review: stored };
   const { edits, ...review } = stored;
@@ -182,6 +191,66 @@ export function reviewSnapshot(dir: string, change: FileDiffRecord): FileReview 
     };
   } catch {
     return unavailableReview('差异备份已丢失或损坏，请手动核对文件。');
+  }
+}
+
+/** Resolve a review from session history. Only a complete, unchanged diff may be quoted. */
+export function reviewSessionChange(
+  dir: string,
+  session: Pick<AgentSession, 'id' | 'workspaceDir' | 'messages' | 'fileDiffs'>,
+  diffId: string
+): FileReview {
+  const records = session.fileDiffs.filter((item) => item.id === diffId);
+  if (records.length !== 1) throw new Error('无法确定此会话的文件变更记录。');
+  const change = records[0];
+  const review = reviewSnapshot(dir, change);
+  const { filePath, messageId, operation, snapshotId, review: proof } = change;
+  if (
+    !review.canRevert ||
+    review.truncated ||
+    review.notice ||
+    !review.lines.some((line) => line.kind === 'add' || line.kind === 'remove') ||
+    !proof?.result.exists ||
+    change.selectionVersion ||
+    (operation !== 'write' && operation !== 'edit') ||
+    !isSessionId(session.id) ||
+    !isSessionId(diffId) ||
+    !isSessionId(messageId)
+  )
+    return review;
+  const owners = session.messages.filter((message) => message.id === messageId);
+  if (owners.length !== 1 || owners[0].role !== 'assistant' || owners[0].inherited) return review;
+  try {
+    // Resolve only the workspace root. A symlink or junction below it must
+    // never turn a visible relative path into another file or a private path.
+    if (!path.isAbsolute(session.workspaceDir) || path.resolve(filePath) !== filePath) return review;
+    const root = fs.realpathSync.native(session.workspaceDir);
+    const commentPath = sourceFileName(session.workspaceDir, filePath) ?? sourceFileName(root, filePath);
+    if (!commentPath || path.resolve(root, commentPath) !== proof.result.realPath) return review;
+    const stat = fs.lstatSync(filePath, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n) return review;
+    const commentRevision = createHash('sha256')
+      .update(
+        JSON.stringify([
+          session.id,
+          messageId,
+          diffId,
+          snapshotId,
+          operation,
+          commentPath,
+          proof.result.realPath,
+          proof.result.identity,
+          proof.result.digest,
+          proof.preview.digest,
+          proof.backup?.digest,
+          String(stat.mtimeNs),
+          String(stat.ctimeNs)
+        ])
+      )
+      .digest('hex');
+    return { ...review, commentPath, commentRevision };
+  } catch {
+    return review;
   }
 }
 

@@ -39,6 +39,8 @@ buildSync({
       'export function openStore(profile) { app.profile = profile; return new AppStore(); }',
       "export {applyProposedPatch} from './src/main/agent/applyProposedPatch';",
       "export {reviewLines} from './src/main/store/reviewLines';",
+      "export {captureFileVersion} from './src/main/store/fileVersionGuard';",
+      "export {isFileReview} from './src/shared/fileReview';",
       "export {TurnSources} from './src/main/agent/sourceReferences';",
       "export {WorkbenchDrafts} from './src/main/store/workbenchDrafts';",
       "export {consumeSubmission, matchesSubmission} from './src/renderer/workbench/useDraftArchive';",
@@ -1033,6 +1035,106 @@ test('a branch requires a trusted frame, an unambiguous anchor, and the right me
   assert.equal(store.getSessions().length, 1);
 });
 
+test('review comments bind each saved file, session and assistant turn and reject replaced files', () => {
+  const { isFileReview } = require(bundle);
+  const { restart } = sessionHistory();
+  const { store } = restart();
+  const session = store.createSession('核对任务');
+  const filePath = path.join(session.workspaceDir, '代码', '入口 文件.ts');
+  fs.mkdirSync(path.dirname(filePath));
+  const snapshot = store.createFileSnapshot(filePath);
+  const code = 'export const value = 1;\n';
+  fs.writeFileSync(filePath, code);
+  const change = store.finishFileSnapshot(snapshot, { filePath, operation: 'write' });
+  session.fileDiffs.push(change);
+  const review = () => store.reviewFileChange(session.id, change.id);
+  assert.equal(review().commentRevision, undefined);
+  const owner = { id: randomUUID(), role: 'assistant', content: '已修改', createdAt: Date.now() };
+  change.messageId = owner.id;
+  const invalid = [[], [owner, { ...owner }], [{ ...owner, inherited: true }], [{ ...owner, role: 'user' }]];
+  for (const messages of invalid) {
+    session.messages = messages;
+    assert.equal(review().commentRevision, undefined);
+  }
+  session.messages = [owner];
+  session.fileDiffs.push({ ...change });
+  assert.throws(review);
+  session.fileDiffs.pop();
+
+  const first = review();
+  assert.ok(isFileReview(first));
+  assert.equal(first.commentPath, '代码/入口 文件.ts');
+  assert.match(first.commentRevision, /^[a-f0-9]{64}$/);
+  assert.equal(first.blocks, undefined);
+  for (const fields of [
+    { commentPath: undefined },
+    { commentPath: '../other.ts' },
+    { commentRevision: undefined },
+    { commentRevision: 'bogus' },
+    { truncated: true }
+  ])
+    assert.equal(isFileReview({ ...first, ...fields }), false);
+  store.upsertSession(session, true);
+  assert.equal(
+    restart().store.reviewFileChange(session.id, change.id).commentRevision,
+    first.commentRevision
+  );
+  const other = store.createSession();
+  other.messages = [owner];
+  other.fileDiffs = [change];
+  assert.notEqual(store.reviewFileChange(other.id, change.id).commentRevision, first.commentRevision);
+  const past = new Date(2001, 0, 1);
+  fs.utimesSync(filePath, past, past);
+  assert.notEqual(review().commentRevision, first.commentRevision);
+  fs.renameSync(filePath, filePath + '.old');
+  fs.writeFileSync(filePath, code);
+  assert.equal(review().commentRevision, undefined);
+  assert.deepEqual(review().lines, first.lines);
+});
+
+test('review comments exclude private, incomplete, aliased and untrusted previews', () => {
+  const { captureFileVersion } = require(bundle);
+  const { store } = sessionHistory().restart();
+  const session = store.createSession('工作区范围');
+  const root = session.workspaceDir;
+  const owner = { id: randomUUID(), role: 'assistant', content: '已生成', createdAt: Date.now() };
+  session.messages.push(owner);
+  const create = (filePath, text = 'ok\n') => {
+    const snapshot = store.createFileSnapshot(filePath);
+    fs.writeFileSync(filePath, text);
+    const change = store.finishFileSnapshot(snapshot, { filePath, operation: 'write' });
+    change.messageId = owner.id;
+    session.fileDiffs.push(change);
+    return change;
+  };
+  const review = (change) => store.reviewFileChange(session.id, change.id);
+  const other = profile().dir;
+  const link = path.join(root, 'link');
+  fs.symlinkSync(other, link, process.platform === 'win32' ? 'junction' : 'dir');
+  for (const change of [
+    create(path.join(other, 'outside.ts')),
+    create(path.join(link, 'alias.ts')),
+    create(path.join(root, '.env')),
+    create(path.join(root, 'secrets.txt')),
+    create(path.join(root, 'private.key')),
+    create(path.join(root, 'binary.txt'), Buffer.from([0xff])),
+    create(path.join(root, 'long.ts'), 'x'.repeat(5000))
+  ]) {
+    const value = review(change);
+    assert.ok(value.canRevert, change.filePath);
+    assert.equal(value.commentRevision, undefined, change.filePath);
+    assert.equal(value.commentPath, undefined, change.filePath);
+  }
+
+  const change = create(path.join(root, 'entry.ts'));
+  const preview = change.review.preview.realPath;
+  const injected = { ...review(change), commentRevision: 'a'.repeat(64) };
+  fs.writeFileSync(preview, JSON.stringify(injected));
+  change.review.preview = captureFileVersion(preview);
+  assert.equal(review(change).commentRevision, undefined);
+  assert.deepEqual(review(change).lines, []);
+});
+
 test('review is tied to one session, detects changes after confirmation and survives archive and restart', () => {
   const { restart } = sessionHistory();
   const { store } = restart();
@@ -1045,6 +1147,8 @@ test('review is tied to one session, detects changes after confirmation and surv
   const snap = store.createFileSnapshot(filePath);
   fs.writeFileSync(filePath, prefix + '新内容');
   const change = store.finishFileSnapshot(snap, { filePath, operation: 'edit' });
+  change.messageId = 'edit';
+  parent.messages.push({ id: 'edit', role: 'assistant', content: '已编辑', createdAt: Date.now() });
   const query = { sessionId, diffId: change.id };
   parent.fileDiffs.push(change);
   store.upsertSession(parent, true);
@@ -1064,6 +1168,8 @@ test('review is tied to one session, detects changes after confirmation and surv
   assert.equal(revert(frame, { ...query, sessionId: other.id }).ok, false);
   const before = review(frame, query);
   assert.equal(before.canRevert, true);
+  assert.equal(before.commentPath, '稿件.txt');
+  assert.match(before.commentRevision, /^[a-f0-9]{64}$/);
   assert.deepEqual(
     before.lines.find((l) => l.kind === 'add'),
     { kind: 'add', newLine: 351, text: '新内容' }
@@ -1072,6 +1178,7 @@ test('review is tied to one session, detects changes after confirmation and surv
   assert.equal(before.deletions, 1);
   busy = true;
   assert.equal(review(frame, query).canRevert, false);
+  assert.equal(review(frame, query).commentRevision, before.commentRevision);
   assert.equal(revert(frame, query).ok, false);
   busy = false;
   fs.appendFileSync(filePath, '人工修改');
@@ -1080,8 +1187,10 @@ test('review is tied to one session, detects changes after confirmation and surv
   const stale = review(frame, query);
   assert.deepEqual(stale.lines, before.lines);
   assert.equal(stale.canRevert, false);
+  assert.equal(stale.commentRevision, undefined);
   fs.writeFileSync(filePath, prefix + '新内容');
   assert.equal(revert(frame, query).ok, true);
+  assert.equal(review(frame, query).commentRevision, undefined);
   assert.equal(fs.readFileSync(filePath, 'utf8'), prefix + '旧内容');
   assert.equal(revert(frame, query).ok, false);
   assert.equal(restart().store.getSession(sessionId).fileDiffs[0].reverted, true);
@@ -1103,6 +1212,8 @@ test('partial undo only accepts current workbench selections and survives archiv
   const snapshot = store.createFileSnapshot(filePath);
   fs.writeFileSync(filePath, after);
   const change = store.finishFileSnapshot(snapshot, { filePath, operation: 'edit' });
+  change.messageId = 'partial';
+  session.messages.push({ id: 'partial', role: 'assistant', content: '已修改', createdAt: Date.now() });
   session.fileDiffs.push(change);
   store.upsertSession(session, true);
   const target = { sessionId, diffId: change.id };
@@ -1113,6 +1224,7 @@ test('partial undo only accepts current workbench selections and survives archiv
   const edit = handlers.get('pilot:apply-change-selection');
   const revert = handlers.get('pilot:revert-snapshot');
   const first = preview();
+  assert.ok(first.commentRevision);
   assert.equal(first.blocks.length, 2);
   assert.equal('edits' in first, false);
   const choose = (review, direction) => ({
@@ -1144,11 +1256,13 @@ test('partial undo only accepts current workbench selections and survives archiv
   const tab = { sender: other.sender, senderFrame: other.sender.mainFrame };
   const review = () => other.handlers.get('pilot:review-file-change')(tab, target);
   const partial = review();
+  assert.equal(partial.commentRevision, undefined);
   assert.deepEqual(
     partial.blocks.map((row) => row.state),
     ['active', 'reverted']
   );
   assert.ok(other.handlers.get('pilot:apply-change-selection')(tab, choose(partial, 'redo')).ok);
+  assert.equal(review().commentRevision, undefined);
   assert.equal(fs.readFileSync(filePath, 'utf8'), after);
   assert.equal(other.handlers.get('pilot:apply-change-selection')(tab, request).ok, false);
   assert.ok(other.handlers.get('pilot:revert-snapshot')(tab, target).ok);
@@ -1238,6 +1352,7 @@ test('manual patch review binds the exact proposed text and directory, and canno
   assert.equal(result.ok, true, result.summary);
   assert.equal(session.fileDiffs.length, 1);
   assert.equal(session.fileDiffs[0].messageId, 'proposal');
+  assert.equal(store.reviewFileChange(session.id, session.fileDiffs[0].id).commentPath, 'added.txt');
   assert.ok(fs.existsSync(file));
   assert.equal(fs.existsSync(path.join(input.cwd, 'skip.txt')), false);
   assert.throws(() => apply());

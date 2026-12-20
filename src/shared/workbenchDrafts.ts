@@ -74,7 +74,18 @@ export function hasDraft(draft: SavedDraft): boolean {
 // acknowledgement of the previous selection.
 export function sameDraftQuote(a: TurnQuote, b: TurnQuote): boolean {
   if (a.id !== b.id || a.messageId !== b.messageId || !sameSourceRange(a, b)) return false;
-  if ('kind' in a) return 'kind' in b && a.digest === b.digest;
+  if ('kind' in a) {
+    if (!('kind' in b)) return false;
+    if (a.kind === 'message') return b.kind === 'message' && a.digest === b.digest;
+    return (
+      b.kind === 'review' &&
+      a.comment === b.comment &&
+      a.revision === b.revision &&
+      a.path === b.path &&
+      a.side === b.side &&
+      a.line === b.line
+    );
+  }
   return !('kind' in b) && a.referenceId === b.referenceId;
 }
 

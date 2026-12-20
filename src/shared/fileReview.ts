@@ -1,4 +1,5 @@
 import { isSessionId } from './sessionHistory';
+import { parseSourceLocation } from './sourceLocations';
 
 export interface FileVersionGuard {
   realPath: string;
@@ -41,11 +42,27 @@ export interface FileReview {
   lines: FileReviewLine[];
   blocks?: FileReviewBlock[];
   revision?: string;
+  /** Issued together for a verified file in this session, independent of undo controls. */
+  commentPath?: string;
+  commentRevision?: string;
   additions: number;
   deletions: number;
   truncated: boolean;
   canRevert: boolean;
   notice?: string;
+}
+
+const PRIVATE_SEGMENT =
+  /^(?:\.|node_modules$|library$|appdata$|devices?$|con$|aux$|prn$|nul$|(?:com|lpt)\d$)|(?:^|[-_. ])(?:credentials?|passwords?|secrets?|tokens?|private[-_]?key|id_rsa|id_ed25519)(?:$|[-_. ])/i;
+
+/** A portable, workspace-relative path. The caller still verifies the real file on disk. */
+export function isCommentPath(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    parseSourceLocation(value)?.path === value &&
+    !/\.(?:pem|p12|pfx|key|kdbx|jks|env|der|crt|log|sqlite|db|gpg)$/i.test(value) &&
+    value.split('/').every((part) => part && !PRIVATE_SEGMENT.test(part) && !/[:\\]|[. ]$/.test(part))
+  );
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -116,6 +133,8 @@ export function isFileReview(value: unknown): value is FileReview {
     record(value) &&
     typeof value.canRevert === 'boolean' &&
     typeof value.truncated === 'boolean' &&
+    ((value.commentRevision === undefined && value.commentPath === undefined) ||
+      (!value.truncated && validRevision(value.commentRevision) && isCommentPath(value.commentPath))) &&
     (value.notice === undefined || typeof value.notice === 'string') &&
     count(value.additions) &&
     count(value.deletions) &&

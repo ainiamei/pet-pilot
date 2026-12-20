@@ -12,12 +12,14 @@ import type { AgentSession } from '../../../shared/types';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { previewMessageQuote } from './messageSelection';
+import { isReviewQuote, ReviewComment, ReviewExcerpt } from './ReviewComment';
 import './sourceQuotes.css';
 
 interface Props {
   session: AgentSession;
   quotes: TurnQuote[];
   remove?: (id: string) => void;
+  draftModel?: WorkbenchState;
   onLocate?: (quote: MessageQuote, text: string, origin: HTMLButtonElement) => void;
 }
 
@@ -140,7 +142,9 @@ function QuotePreview({ quote, session, onLocate }: ExcerptProps<TurnQuote>) {
       </button>
       <div id={id} className="quote-preview" hidden={!open}>
         {open &&
-          ('kind' in quote ? (
+          (isReviewQuote(quote) ? (
+            <ReviewExcerpt quote={quote} />
+          ) : 'kind' in quote ? (
             <MessageExcerpt quote={quote} session={session} onLocate={onLocate} />
           ) : (
             <FileExcerpt quote={quote} />
@@ -150,7 +154,7 @@ function QuotePreview({ quote, session, onLocate }: ExcerptProps<TurnQuote>) {
   );
 }
 
-export function SourceQuotes({ session, quotes, remove, onLocate }: Props) {
+export function SourceQuotes({ session, quotes, remove, draftModel, onLocate }: Props) {
   // Parsing creates fresh objects. Keep them stable while typing so an open
   // preview does not render the entire quoted Markdown and hash it on every key.
   const valid = useMemo(() => {
@@ -162,12 +166,13 @@ export function SourceQuotes({ session, quotes, remove, onLocate }: Props) {
   }, [quotes, session.id]);
   if (valid === null) return <span role="alert">原引用无法核对。</span>;
   if (!valid) return null;
-  const includesMessage = valid.some((quote) => 'kind' in quote);
+  const includesReview = valid.some(isReviewQuote);
+  const includesMessage = valid.some((quote) => 'kind' in quote && quote.kind === 'message');
   return (
     <div
       className={'source-quotes ' + (remove ? 'draft-quotes' : 'sent-quotes')}
       role="group"
-      aria-label={includesMessage ? '引用的片段' : '引用的代码'}
+      aria-label={includesReview ? '批注与引用' : includesMessage ? '引用的片段' : '引用的代码'}
     >
       {valid.map((quote) => (
         <div
@@ -176,11 +181,12 @@ export function SourceQuotes({ session, quotes, remove, onLocate }: Props) {
           className={remove ? 'composer-source-quote' : 'sent-source-quote'}
         >
           <QuotePreview quote={quote} session={session} onLocate={onLocate} />
+          {isReviewQuote(quote) && <ReviewComment quote={quote} model={draftModel} />}
           {remove && (
             <button
               type="button"
               className="source-remove"
-              aria-label={'移除引用 ' + sourceQuoteLabel(quote)}
+              aria-label={(isReviewQuote(quote) ? '移除批注 ' : '移除引用 ') + sourceQuoteLabel(quote)}
               onClick={() => remove(quote.id)}
             >
               <WorkbenchIcon name="close" />
@@ -189,7 +195,13 @@ export function SourceQuotes({ session, quotes, remove, onLocate }: Props) {
         </div>
       ))}
       {remove && (
-        <span className="quote-caption">{includesMessage ? '随问题发送所选片段' : '随问题发送所选代码'}</span>
+        <span className="quote-caption">
+          {includesReview
+            ? '随问题发送批注与所选内容'
+            : includesMessage
+              ? '随问题发送所选片段'
+              : '随问题发送所选代码'}
+        </span>
       )}
     </div>
   );

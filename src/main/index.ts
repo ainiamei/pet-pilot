@@ -51,6 +51,7 @@ import { DurableTasks, isolatedTask, taskLane, type RemoteTaskOwner, type Stored
 import { dispatchPrompt } from './agent/promptReceipt';
 import { mentionsIn } from '../shared/contextMention';
 import { resolveMentionInput } from './agent/contextMentions';
+import { ReviewComments } from './agent/reviewComments';
 import { sourceQuoteContext } from './agent/sourceReferences';
 import { sameDraftQuotes } from '../shared/workbenchDrafts';
 import { recordRegression } from './agent/regressionFeedback';
@@ -1284,7 +1285,7 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
       if (pin) input = { ...input, mentionPin: pin };
     }
   }
-  if (input.sourceQuotes?.length) sourceQuoteContext(sessionContext, input.sourceQuotes);
+  if (input.sourceQuotes?.length) sourceQuoteContext(sessionContext, input.sourceQuotes, new ReviewComments(store));
   if (input.source === 'chat' && !sourceFile) {
     input = { ...input, requestedMode: input.mode, mode: chatMode(input, sessionContext) };
   }

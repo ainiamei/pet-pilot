@@ -1,3 +1,4 @@
+import { isCommentPath, type FileReview, type FileReviewLine } from './fileReview';
 import { isSessionId } from './sessionHistory';
 import { parseSourceLocation } from './sourceLocations';
 import { MAX_SOURCE_LINES, MAX_SOURCE_LINE_LENGTH } from './sourceReference';
@@ -28,8 +29,33 @@ export interface MessageQuote {
   digest: string;
 }
 
+/** The reviewer supplies the comment. Resolve the code from the saved diff at send time. */
+export interface ReviewQuote {
+  kind: 'review';
+  id: string;
+  sessionId: string;
+  messageId: string;
+  diffId: string;
+  revision: string;
+  path: string;
+  lineIndex: number;
+  side: 'add' | 'remove';
+  line: number;
+  comment: string;
+}
+
+export const MAX_REVIEW_COMMENT = 1000;
+
+export function reviewedLine(quote: ReviewQuote, review: FileReview): FileReviewLine | undefined {
+  if (review.truncated || review.commentRevision !== quote.revision || review.commentPath !== quote.path)
+    return;
+  const line = review.lines[quote.lineIndex];
+  if (line?.kind !== quote.side || (line.kind === 'add' ? line.newLine : line.oldLine) !== quote.line) return;
+  return line;
+}
+
 // Existing file selections have no discriminator, including drafts from older releases.
-export type TurnQuote = SourceQuote | MessageQuote;
+export type TurnQuote = SourceQuote | MessageQuote | ReviewQuote;
 
 export const MAX_SOURCE_QUOTES = 4;
 export const MAX_QUOTE_CHARACTERS = 8000;
@@ -64,15 +90,11 @@ function isRecord(raw: unknown): raw is Record<string, unknown> {
 
 export function sameSourceRange(a: TurnQuote, b: TurnQuote) {
   if ('kind' in a || 'kind' in b) {
-    return (
-      'kind' in a &&
-      'kind' in b &&
-      a.sessionId === b.sessionId &&
-      a.messageId === b.messageId &&
-      a.role === b.role &&
-      a.start === b.start &&
-      a.end === b.end
-    );
+    if (!('kind' in a && 'kind' in b) || a.sessionId !== b.sessionId || a.messageId !== b.messageId)
+      return false;
+    if (a.kind === 'review')
+      return b.kind === 'review' && a.diffId === b.diffId && a.lineIndex === b.lineIndex;
+    return b.kind === 'message' && a.role === b.role && a.start === b.start && a.end === b.end;
   }
   return (
     a.sessionId === b.sessionId &&
@@ -85,9 +107,44 @@ export function sameSourceRange(a: TurnQuote, b: TurnQuote) {
 }
 
 export function sourceQuoteLabel(quote: TurnQuote): string {
+  if ('kind' in quote && quote.kind === 'review')
+    return quote.path + (quote.side === 'add' ? ':+' : ':-') + quote.line;
   if ('kind' in quote)
     return (quote.role === 'user' ? '提问' : '回复') + ' · ' + (quote.end - quote.start) + ' 字符';
   return quote.path + ':' + quote.line + (quote.line === quote.endLine ? '' : '-' + quote.endLine);
+}
+
+function validPath(path: unknown): path is string {
+  return (
+    typeof path === 'string' &&
+    parseSourceLocation(path)?.path === path &&
+    !/[:\\]/.test(path) &&
+    !path.split('/').some((part) => !part || part.startsWith('.'))
+  );
+}
+
+function parseReviewQuote(entry: Record<string, unknown>, sessionId: string): ReviewQuote {
+  const { id, messageId, diffId, revision, path, lineIndex, side, line, comment } = entry;
+  if (
+    Object.keys(entry).length !== 11 ||
+    !isSessionId(id) ||
+    entry.sessionId !== sessionId ||
+    !isSessionId(messageId) ||
+    !isSessionId(diffId) ||
+    typeof revision !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(revision) ||
+    !isCommentPath(path) ||
+    (lineIndex !== 0 && !positive(lineIndex)) ||
+    lineIndex >= 1000 ||
+    (side !== 'add' && side !== 'remove') ||
+    !positive(line) ||
+    typeof comment !== 'string' ||
+    !comment.trim() ||
+    comment.length > MAX_REVIEW_COMMENT ||
+    comment.includes('\0')
+  )
+    return invalid();
+  return { kind: 'review', id, sessionId, messageId, diffId, revision, path, lineIndex, side, line, comment };
 }
 
 function parseMessageQuote(entry: Record<string, unknown>, sessionId: string): MessageQuote {
@@ -121,13 +178,13 @@ export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): 
   let length = 0;
   function add(quote: TurnQuote) {
     if (result.some((item) => item.id === quote.id || sameSourceRange(item, quote))) return invalid();
-    if ('kind' in quote) length += quote.end - quote.start;
+    if ('kind' in quote) length += quote.kind === 'review' ? quote.comment.length : quote.end - quote.start;
     if (length > MAX_QUOTE_CHARACTERS) throw new Error('引用总长度超过 8,000 个字符，请缩小选区。');
     result.push(quote);
   }
   for (const entry of raw) {
     if (isRecord(entry) && 'kind' in entry) {
-      add(parseMessageQuote(entry, sessionId));
+      add(entry.kind === 'review' ? parseReviewQuote(entry, sessionId) : parseMessageQuote(entry, sessionId));
       continue;
     }
     if (!isRecord(entry) || Object.keys(entry).some((key) => !fields.has(key))) return invalid();
@@ -137,12 +194,7 @@ export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): 
       entry.sessionId !== sessionId ||
       !isSessionId(messageId) ||
       !isSessionId(referenceId) ||
-      typeof path !== 'string' ||
-      !path ||
-      parseSourceLocation(path)?.path !== path ||
-      path.startsWith('/') ||
-      /[:\\]/.test(path) ||
-      path.split('/').some((part) => !part || part.startsWith('.')) ||
+      !validPath(path) ||
       !positive(line) ||
       !positive(endLine) ||
       endLine < line ||

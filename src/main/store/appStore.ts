@@ -11,7 +11,7 @@ import { compactSession, SessionArchive } from './sessionArchive';
 import type { SessionChange } from '../../shared/sessionHistory';
 import type { ChangeSelection } from '../../shared/fileReview';
 import { getSharedUndoLedger } from './undoLedger';
-import { applyChangeSelection, beginSnapshot, discardSnapshot, finishSnapshot, restoreSnapshot, reviewSnapshot, type FinishedChange, type PendingSnapshot } from './fileChanges';
+import { applyChangeSelection, beginSnapshot, discardSnapshot, finishSnapshot, restoreSnapshot, reviewSessionChange, type FinishedChange, type PendingSnapshot } from './fileChanges';
 import { executeGitOpsTool } from '../agent/tools/gitOpsTool';
 
 const KEYCHAIN_PREFIX = '__KEYCHAIN_ENC__:';
@@ -376,9 +376,9 @@ export class AppStore {
   }
 
   reviewFileChange(sessionId: string, diffId: string) {
-    const change = this.getSession(sessionId)?.fileDiffs.find((item) => item.id === diffId);
-    if (!change) throw new Error('找不到此会话的文件变更记录。');
-    return reviewSnapshot(this.snapshotDir, change);
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error('找不到此会话的文件变更记录。');
+    return reviewSessionChange(this.snapshotDir, session, diffId);
   }
 
   revertFileSnapshot(

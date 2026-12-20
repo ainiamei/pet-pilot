@@ -135,7 +135,7 @@ export default function SessionInspector({ model }: { model: WorkbenchState }) {
 
         {inspectorTab === 'diffs' &&
           (currentSession?.fileDiffs?.length ? (
-            <TurnChanges session={currentSession} />
+            <TurnChanges model={model} session={currentSession} />
           ) : (
             <p className="change-empty">还没有文件改动。助手写入、编辑或应用补丁后，可以在这里审阅差异。</p>
           ))}

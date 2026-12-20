@@ -30,6 +30,8 @@ buildSync({
       "import { dispatchPrompt } from './src/main/agent/promptReceipt';",
       "import { resolveMentionInput } from './src/main/agent/contextMentions';",
       "import { mentionsIn } from './src/shared/contextMention';",
+      "import { ReviewComments } from './src/main/agent/reviewComments';",
+      "export { beginSnapshot, finishSnapshot, reviewSessionChange } from './src/main/store/fileChanges';",
       "import { sourceQuoteContext } from './src/main/agent/sourceReferences';",
       "import { sameDraftQuotes } from './src/shared/workbenchDrafts';",
       "export { TurnSources } from './src/main/agent/sourceReferences';",
@@ -657,6 +659,59 @@ test('only the original workbench can submit bound excerpts and receipts survive
   assert.equal(f.send({ ...input, requestId: randomUUID() }).ok, false);
   assert.equal(f.disk().length, 1);
   assert.equal(f.runs.length, 0);
+});
+
+test('review comments bind dispatch, plan approval and durable receipts to the exact comment and version', (t) => {
+  const { beginSnapshot, finishSnapshot, reviewSessionChange } = require(bundle);
+  const f = fixture(t);
+  const session = f.store.createSession('审阅');
+  f.store.reviewFileChange = (id, diff) => reviewSessionChange(f.dir, f.store.getSession(id), diff);
+  const filePath = path.join(f.dir, 'index.ts');
+  const before = beginSnapshot(f.dir, filePath);
+  const token = randomUUID();
+  fs.writeFileSync(filePath, token);
+  const change = finishSnapshot(f.dir, before, { filePath, operation: 'write' });
+  const messageId = randomUUID();
+  session.fileDiffs = [{ ...change, messageId }];
+  session.messages.push({ id: messageId, role: 'assistant', content: '已保存' });
+  const review = f.store.reviewFileChange(session.id, change.id);
+  const quote = {
+    kind: 'review',
+    id: randomUUID(),
+    sessionId: session.id,
+    messageId,
+    diffId: change.id,
+    revision: review.commentRevision,
+    path: review.commentPath,
+    lineIndex: 0,
+    side: 'add',
+    line: 1,
+    comment: '修正这里。'
+  };
+  const prompt = '执行已确认的计划';
+  const plan = { role: 'assistant', id: randomUUID(), quickActions: [{ kind: 'approve_plan', prompt }] };
+  session.messages.push({ id: randomUUID(), role: 'user', sourceQuotes: [quote] }, plan);
+  const input = request({
+    sessionId: session.id,
+    sourcePlanId: plan.id,
+    mode: 'safe_code',
+    prompt,
+    sourceQuotes: [quote]
+  });
+  for (const win of f.windows.slice(1)) assert.equal(f.send(input, win).ok, false);
+  const altered = { ...input, sourceQuotes: [{ ...quote, comment: '更改目标' }] };
+  assert.equal(f.send(altered).ok, false);
+  const response = f.send(input);
+  assert.equal(response.ok, true, response.error);
+  assert.deepEqual(f.queue.getQueuedTurns(session.id).turns[0].attachmentNames, ['index.ts:+1']);
+  assert.deepEqual(f.disk()[0].sourceQuotes, [quote]);
+  assert.ok(!fs.readFileSync(f.file, 'utf8').includes(token));
+  fs.writeFileSync(filePath, 'replacement');
+  f.restart();
+  assert.equal(f.send(input).executionId, response.executionId);
+  assert.equal(f.send(altered).ok, false);
+  assert.equal(f.send({ ...input, requestId: randomUUID() }).ok, false);
+  assert.equal(f.disk().length, 1);
 });
 
 test('plan approval binds exact source metadata, revalidates before enqueue and preserves the unrelated draft', (t) => {

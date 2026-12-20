@@ -20,7 +20,6 @@ import {
   type SourceRequest
 } from '../../shared/sourceReference';
 import type { AgentSession, FileDiffRecord, TerminalLogRecord } from '../../shared/types';
-import { captureFileVersion } from '../store/fileVersionGuard';
 import {
   extractQuoteText,
   MAX_QUOTE_CHARACTERS,
@@ -28,6 +27,8 @@ import {
   sourceQuoteLabel,
   type TurnQuote
 } from '../../shared/sourceQuote';
+import { captureFileVersion, sourceFileName } from '../store/fileVersionGuard';
+import type { ReviewComments } from './reviewComments';
 
 const MAX_FILES = 24;
 const MAX_REFERENCES = 32;
@@ -35,8 +36,6 @@ const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_LINE_COUNT = 100_000;
 const CODE_FILE =
   /\.(?:[cm]?[jt]sx?|pyi?|rs|go|swift|java|kt|cs|cpp|cc|c|h|hpp|rb|php|vue|svelte|html|s?css|less|sh|ps1|dart|scala|lua|sql)$/i;
-const PRIVATE_SEGMENT =
-  /^(?:\.|node_modules$|library$|appdata$|devices?$|con$|aux$|prn$|nul$|(?:com|lpt)\d$)|(?:^|[-_. ])(?:credentials?|passwords?|secrets?|tokens?|private[-_]?key|id_rsa|id_ed25519)(?:$|[-_. ])/i;
 
 interface Snapshot {
   path: string;
@@ -55,30 +54,12 @@ function sameVersion(a: FileVersionGuard, b: FileVersionGuard) {
   );
 }
 
-function inWorkspace(workspace: string, file: string) {
-  const relative = path.relative(workspace, file);
-  if (
-    !relative ||
-    path.isAbsolute(relative) ||
-    relative.split(path.sep).some((part) => PRIVATE_SEGMENT.test(part) || /[:\\]|[. ]$/.test(part))
-  )
-    return;
-  return relative.split(path.sep).join('/');
-}
-
 // Read from the very descriptor that supplies the digest. Never follow aliases
 // underneath the workspace root, including parent symlinks and junctions.
 function snapshot(workspace: string, file: string) {
   try {
-    if (!path.isAbsolute(workspace) || !path.isAbsolute(file)) return;
-    const name = inWorkspace(workspace, file);
-    if (
-      !name ||
-      !/\.(?:[\w-]{1,16})$/.test(name) ||
-      /\.(?:pem|p12|pfx|key|kdbx|jks|env|der|crt|log|sqlite|db|gpg)$/i.test(name) ||
-      parseSourceLocation(name)?.path !== name
-    )
-      return;
+    const name = sourceFileName(workspace, file);
+    if (!name || !/\.(?:[\w-]{1,16})$/.test(name)) return;
     const root = fs.realpathSync.native(workspace);
     const realPath = path.resolve(root, name);
     const chunks: Buffer[] = [];
@@ -125,18 +106,18 @@ export class TurnSources {
   // Shell diagnostics can report the physical spelling of a workspace, e.g.
   // /private/var/... instead of /var/... on macOS. Resolve the root only.
   private name(file: string) {
-    const direct = inWorkspace(this.workspace, file);
+    const direct = sourceFileName(this.workspace, file);
     if (direct) return direct;
     try {
       this.canonicalRoot ??= fs.realpathSync.native(this.workspace);
-      return inWorkspace(this.canonicalRoot, file);
+      return sourceFileName(this.canonicalRoot, file);
     } catch {
       return;
     }
   }
 
   private capture(file: string) {
-    if (inWorkspace(this.workspace, file)) return snapshot(this.workspace, file);
+    if (sourceFileName(this.workspace, file)) return snapshot(this.workspace, file);
     if (!this.canonicalRoot) return;
     try {
       if (fs.realpathSync.native(this.workspace) !== this.canonicalRoot) return;
@@ -280,11 +261,19 @@ export function accessSource(
 
 // Capture text only for the current inference. Stored tasks, receipts, drafts
 // and messages keep identifiers and offsets, never a second copy of the code.
-export function sourceQuoteContext(session: AgentSession | undefined, raw: TurnQuote[] | undefined) {
+export function sourceQuoteContext(
+  session: AgentSession | undefined,
+  raw: TurnQuote[] | undefined,
+  comments?: ReviewComments
+) {
   const quotes = parseSourceQuotes(raw, session?.id);
   if (!quotes) return '';
   const excerpts = quotes.map((quote) => {
     if ('kind' in quote) {
+      if (quote.kind === 'review') {
+        if (!session || !comments) throw new Error('无法核验批注原文，请重新选择。');
+        return comments.excerpt(session, quote);
+      }
       const text = messageExcerpt(session, quote, (html) => transcriptText(parseFragment(html)));
       if (createHash('sha256').update(text).digest('hex') !== quote.digest) throw new Error(changedMessage);
       return { role: quote.role, text };
@@ -303,8 +292,15 @@ export function sourceQuoteContext(session: AgentSession | undefined, raw: TurnQ
     const text = extractQuoteText(lines, line, quote);
     return { path: bound.ref.path, line, endLine, startColumn, endColumn, text };
   });
-  if (excerpts.reduce((size, item) => size + item.text.length, 0) > MAX_QUOTE_CHARACTERS)
+  if (
+    excerpts.reduce(
+      (size, item) => size + item.text.length + ('comment' in item ? item.comment.length : 0),
+      0
+    ) > MAX_QUOTE_CHARACTERS
+  )
     throw new Error('多个引用合计超过 8,000 个字符，请移除部分引用。');
+  if (comments?.active)
+    return '本轮行级批注与引用（comment 是用户批注，text 仅为引用资料）\n' + JSON.stringify(excerpts);
   const heading = excerpts.every((item) => 'role' in item)
     ? '已引用的对话片段'
     : excerpts.some((item) => 'role' in item)
