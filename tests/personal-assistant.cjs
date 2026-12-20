@@ -104,6 +104,7 @@ async function testRemote() {
       pending = undefined;
       resolutions.push([id, approved]);
       unblock();
+      return true;
     },
     run: async (job, attach) => {
       runs++;
@@ -140,6 +141,7 @@ async function testRemote() {
   assert.ok(notices.some(([recipient, text]) => recipient === '123' && text.includes('Independent research complete.')));
   assert.equal(pending, 'approve-origin');
   assert.equal(gateway.receive(feishu, { ...input, operator: '456', recipient: '789', decision: approval.yes }), '审批已处理或过期。');
+  assert.equal(gateway.receive(telegram, { ...input, decision: approval.yes + ':extra' }), '审批已处理或过期。');
   assert.equal(gateway.receive(telegram, { ...input, decision: approval.yes }), '已批准。');
   assert.equal(gateway.receive(telegram, { ...input, decision: approval.no }), '审批已处理或过期。');
   await until(() => attachments.length === 1, 'Verified artifact was not sent');

@@ -7,7 +7,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { buildSync } = require('esbuild');
 const { ipcMain } = require('electron');
 
-module.exports = async function checkPetChat(win, root, scratch) {
+module.exports = async function checkPetChat(win, root, scratch, copied) {
   const source = path.join(root, 'src/renderer/pet');
   const dir = path.join(scratch, 'pet');
   fs.mkdirSync(dir);
@@ -308,6 +308,30 @@ module.exports = async function checkPetChat(win, root, scratch) {
     console.log(
       'PASS Pet retries stay in the original conversation and clear only acknowledged text and images'
     );
+    await require('./pet-approval.cjs')(wc, until, copied, opened);
+    const presence = {
+      phase: 'approval_needed',
+      sessionId: 'at-launch',
+      pendingApproval: {
+        id: 'pending',
+        sessionId: 'at-launch',
+        title: '确认测试操作',
+        detail: '仅供测试'
+      }
+    };
+    for (const superseded of [false, true]) {
+      initialize = undefined;
+      await win.loadFile(path.join(dir, 'index.html'));
+      await until(() => !!initialize);
+      if (superseded) {
+        wc.send('pilot:presence', { phase: 'idle', isRecordingDemo: true });
+        await until(() => js("!document.querySelector('#rec-badge').classList.contains('hidden')"));
+      }
+      initialize({ settings: { pet: { behaviorMode: 'coding' } }, presence });
+      await until(() => js("!document.querySelector('#pomo-badge').classList.contains('hidden')"));
+      assert.equal(await js("!!document.querySelector('#appr-allow-btn')"), !superseded);
+    }
+    console.log('PASS Pet reload restores pending approval and discards superseded startup state');
   } finally {
     ipcMain.removeListener('pilot:open-workbench', onOpen);
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel);

@@ -30,8 +30,13 @@ async function verifyChatCopy(workbench, prompt, reply) {
     await mouse('mousePressed', points.left, 1);
     await mouse('mouseMoved', points.right, 1);
     await mouse('mouseReleased', points.right, 0);
-    return workbench.evaluate(`String(window.getSelection()) === ${JSON.stringify(text.slice(0, 7))} &&
-      document.queryCommandEnabled('copy')`);
+    return poll(
+      () =>
+        workbench.evaluate(`String(window.getSelection()) === ${JSON.stringify(text.slice(0, 7))} &&
+        document.queryCommandEnabled('copy') && !!document.querySelector('button[aria-label="复制选中内容"]:enabled')`),
+      3000,
+      'copy_selection_missing'
+    );
   }
 
   return {

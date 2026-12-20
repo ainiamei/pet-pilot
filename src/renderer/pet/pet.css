@@ -47,6 +47,22 @@ html, body {
   pointer-events: auto;
 }
 
+.hud-text {
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.interactive-hud :focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 1px;
+}
+
+.hud-text::selection {
+  background: #bae6fd;
+  color: #0c2945;
+}
+
 #badge-row {
   display: flex;
   align-items: center;
@@ -205,6 +221,14 @@ html, body {
   text-overflow: ellipsis;
 }
 
+#agent-status-text {
+  min-width: 0;
+  max-height: 48px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .nav-actions {
   display: flex;
   justify-content: flex-end;
@@ -213,6 +237,7 @@ html, body {
 }
 
 .nav-actions button {
+  min-height: 24px;
   padding: 2px 8px;
   border-radius: 6px;
   border: 1px solid rgba(148, 163, 184, 0.3);
@@ -244,6 +269,13 @@ html, body {
   font-size: 12px;
   font-weight: 700;
   color: #fde047;
+  overflow-wrap: anywhere;
+  max-height: 48px;
+  overflow-y: auto;
+}
+
+.appr-title::before {
+  content: '⚠ ';
 }
 
 .appr-detail {
@@ -253,6 +285,12 @@ html, body {
   max-height: 48px;
   overflow-y: auto;
   word-break: break-all;
+  white-space: pre-wrap;
+}
+
+#appr-notice:not(:empty) {
+  font-size: 11px;
+  margin-top: 4px;
 }
 
 .appr-btns {
@@ -263,22 +301,29 @@ html, body {
 
 .appr-btns button {
   flex: 1;
+  min-height: 24px;
   padding: 4px 0;
   border-radius: 7px;
   border: none;
   font-size: 11.5px;
   font-weight: 700;
   cursor: pointer;
-}
-
-.allow-btn {
-  background: #10b981;
+  background: #334155;
   color: #fff;
 }
 
-.deny-btn {
-  background: #ef4444;
-  color: #fff;
+.appr-btns .allow-btn {
+  background: #047857;
+}
+
+.appr-btns .deny-btn {
+  background: #b91c1c;
+}
+
+.appr-btns button:disabled {
+  cursor: default;
+  background: #374151;
+  color: #cbd5e1;
 }
 
 /* Drag & Feed Card */
@@ -363,8 +408,6 @@ html, body {
   overflow-y: auto;
   word-break: break-word;
   white-space: pre-wrap;
-  user-select: text;
-  -webkit-user-select: text;
 }
 
 #speech-footer {

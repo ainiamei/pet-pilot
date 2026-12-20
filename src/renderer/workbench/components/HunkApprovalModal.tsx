@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { copyText } from '../../shared/copyText';
+import './hunkApproval.css';
 
 export type HunkDecisionAction = 'accept' | 'reject' | 'comment';
 
@@ -35,7 +37,7 @@ export interface HunkApprovalModalProps {
   origin?: { sessionId: string; messageId: string };
   permissionMode?: string;
   onClose: () => void;
-  onResolveDecisions?: (decisions: Record<string, HunkDecision>) => void | Promise<void>;
+  onResolveDecisions?: (decisions: Record<string, HunkDecision>) => Promise<boolean>;
   onApplied?: (result: {
     ok: boolean;
     appliedCount: number;
@@ -45,14 +47,65 @@ export interface HunkApprovalModalProps {
   }) => void;
 }
 
-/**
- * Interactive Pre-Apply Per-Hunk Diff Approval Modal.
- * Calls `window.pilotAPI.prepareHunkReview` to split a proposed patch into discrete hunks,
- * lets the user Accept / Reject / Comment each hunk independently, and invokes
- * `window.pilotAPI.applyHunkDecisions` cleanly before disk mutation.
- */
-export function HunkApprovalModal({
-  open,
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function count(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPlan(value: unknown, mode: string): value is PatchHunkReviewPlanView {
+  return (
+    record(value) &&
+    (value.action === 'auto_approve' || value.action === 'require_approval') &&
+    value.permissionMode === mode &&
+    count(value.totalAdditions) &&
+    count(value.totalDeletions) &&
+    Array.isArray(value.hunks) &&
+    value.hunks.length > 0 &&
+    value.hunks.every(
+      (hunk: unknown, index) =>
+        record(hunk) &&
+        hunk.id === `hunk-${index + 1}` &&
+        typeof hunk.filePath === 'string' &&
+        hunk.filePath.trim().length > 0 &&
+        (hunk.opKind === 'update' || hunk.opKind === 'delete' || hunk.opKind === 'add') &&
+        count(hunk.hunkIndex) &&
+        typeof hunk.header === 'string' &&
+        typeof hunk.rawDiff === 'string' &&
+        count(hunk.additions) &&
+        count(hunk.deletions)
+    )
+  );
+}
+
+const actions = { accept: '采纳', reject: '拒绝', comment: '批注打回' } as const;
+const operations = { add: '新增', delete: '删除', update: '修改' } as const;
+
+function selectAll(
+  plan: PatchHunkReviewPlanView,
+  action: 'accept' | 'reject',
+  current?: Record<string, HunkDecision>
+) {
+  return Object.fromEntries(plan.hunks.map(({ id }) => [id, { ...current?.[id], action }]));
+}
+
+export function HunkApprovalModal(props: HunkApprovalModalProps) {
+  if (!props.open) return null;
+  // Hunk IDs restart at 1 for every patch. Never render a previous decision, even for one frame.
+  const target = JSON.stringify([
+    props.approvalId,
+    props.origin?.sessionId,
+    props.origin?.messageId,
+    props.workspaceDir,
+    props.permissionMode,
+    Boolean(props.onResolveDecisions)
+  ]);
+  return <HunkReview key={target + props.patchText} {...props} />;
+}
+
+function HunkReview({
   patchText,
   workspaceDir,
   approvalId,
@@ -62,86 +115,82 @@ export function HunkApprovalModal({
   onResolveDecisions,
   onApplied
 }: HunkApprovalModalProps) {
-  const [plan, setPlan] = useState<PatchHunkReviewPlanView | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const submitting = useRef(false);
+  const [plan, setPlan] = useState<PatchHunkReviewPlanView>();
   const [decisions, setDecisions] = useState<Record<string, HunkDecision>>({});
-  const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState('');
   const [preview, setPreview] = useState('');
-  useEffect(() => setPreview(''), [decisions, patchText]);
+  const [copyStatus, setCopyStatus] = useState('');
+
+  useLayoutEffect(() => {
+    const node = dialog.current;
+    if (!node) return;
+    node.showModal();
+    return () => node.close();
+  }, []);
 
   useEffect(() => {
-    if (!open || !patchText.trim()) return;
     let cancelled = false;
-    setLoading(true);
-    setError('');
-    setPreview('');
-    window.pilotAPI
-      ?.prepareHunkReview?.({ patchText, permissionMode })
-      .then((res: PatchHunkReviewPlanView) => {
+    const prepare = async () => {
+      try {
+        if (!patchText.trim()) throw new Error('没有可审阅的补丁。');
+        const result: unknown = await window.pilotAPI.prepareHunkReview({ patchText, permissionMode });
         if (cancelled) return;
-        setPlan(res);
-        const init: Record<string, HunkDecision> = {};
-        for (const h of res?.hunks || []) {
-          init[h.id] = { action: 'accept' };
+        if (record(result) && result.action === 'blocked') {
+          throw new Error((typeof result.reason === 'string' && result.reason) || '当前模式不允许修改文件。');
         }
-        setDecisions(init);
-      })
-      .catch((err: any) => {
-        if (!cancelled) setError(err?.message || String(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+        if (!isPlan(result, permissionMode)) throw new Error('无法核对补丁中的改动，请重新打开审阅。');
+        setDecisions(selectAll(result, 'accept'));
+        setPlan(result);
+      } catch (cause) {
+        if (!cancelled) setError(cause instanceof Error ? cause.message : '加载补丁失败。');
+      }
+    };
+    void prepare();
     return () => {
       cancelled = true;
     };
-  }, [open, patchText, permissionMode]);
+  }, [patchText, permissionMode]);
 
-  if (!open) return null;
-
-  const setHunkAction = (id: string, action: HunkDecisionAction) => {
-    setDecisions((prev) => ({
-      ...prev,
-      [id]: { action, comment: prev[id]?.comment || '' }
-    }));
-  };
-
-  const setHunkComment = (id: string, comment: string) => {
-    setDecisions((prev) => ({
-      ...prev,
-      [id]: { action: prev[id]?.action === 'accept' ? 'comment' : (prev[id]?.action || 'comment'), comment }
-    }));
-  };
-
-  const setAll = (action: HunkDecisionAction) => {
-    if (!plan) return;
-    const next: Record<string, HunkDecision> = {};
-    for (const h of plan.hunks) {
-      next[h.id] = { action, comment: decisions[h.id]?.comment || '' };
-    }
+  const update = (next: Record<string, HunkDecision>) => {
+    setPreview('');
+    setError('');
     setDecisions(next);
   };
 
-  const handleApply = async (dryRun = false) => {
-    if (!plan) return;
-    if (!dryRun && onResolveDecisions) {
-      setApplying(true);
-      try {
-        await onResolveDecisions(decisions);
-        onClose();
-      } catch (err: any) {
-        setError(err?.message || String(err));
-      } finally {
-        setApplying(false);
-      }
-      return;
+  const copy = async (text: string) => {
+    try {
+      await copyText(text);
+      setCopyStatus('已复制');
+    } catch {
+      setCopyStatus('复制失败，请选中文字后复制。');
     }
+  };
+
+  const acceptedCount = Object.values(decisions).filter((d) => d.action === 'accept').length;
+  const rejectedCount = (plan?.hunks.length ?? 0) - acceptedCount;
+  const ready = Boolean(plan) && !applying;
+
+  const handleApply = async (dryRun: boolean) => {
+    if (!ready || submitting.current || !dialog.current?.open) return;
+    submitting.current = true;
     setApplying(true);
     setError('');
     setPreview('');
     try {
-      const res = await window.pilotAPI?.applyHunkDecisions?.({
+      if (Boolean(approvalId) !== Boolean(onResolveDecisions)) {
+        throw new Error('审批已变化，请重新打开审阅。');
+      }
+      if (!dryRun && onResolveDecisions) {
+        const confirmed = await onResolveDecisions(decisions);
+        if (!dialog.current?.open) return;
+        if (confirmed === true) onClose();
+        else setError('未确认提交，请核对当前审批。');
+        return;
+      }
+      const result: unknown = await window.pilotAPI.applyHunkDecisions({
         patchText,
         decisions,
         approvalId,
@@ -150,237 +199,193 @@ export function HunkApprovalModal({
         cwd: workspaceDir,
         dryRun
       });
-      if (!res?.ok) {
-        setError(res?.summary || '应用补丁失败');
-        return;
+      if (!dialog.current?.open) return;
+      if (
+        !record(result) ||
+        result.ok !== true ||
+        typeof result.summary !== 'string' ||
+        result.appliedCount !== acceptedCount ||
+        result.rejectedCount !== rejectedCount
+      ) {
+        throw new Error(
+          record(result) && result.ok === false && typeof result.summary === 'string'
+            ? result.summary
+            : '无法确认应用结果，请核对文件。'
+        );
       }
       if (dryRun) {
         setPreview('预演通过，未修改文件。');
       } else {
-        onApplied?.(res);
+        onApplied?.({
+          ok: true,
+          appliedCount: acceptedCount,
+          rejectedCount,
+          summary: result.summary,
+          reworkFeedbackPrompt:
+            typeof result.reworkFeedbackPrompt === 'string' ? result.reworkFeedbackPrompt : undefined
+        });
         onClose();
       }
-    } catch (err: any) {
-      setError(err?.message || String(err));
+    } catch (cause) {
+      if (dialog.current?.open) setError(cause instanceof Error ? cause.message : '应用补丁失败。');
     } finally {
-      setApplying(false);
+      submitting.current = false;
+      if (dialog.current?.open) setApplying(false);
     }
   };
 
-  const acceptedCount = Object.values(decisions).filter((d) => d.action === 'accept').length;
-  const rejectedCount = Object.values(decisions).filter((d) => d.action !== 'accept').length;
-
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="逐块 Diff 审阅与审批"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 1200,
-        background: 'rgba(10, 14, 24, 0.68)',
-        backdropFilter: 'blur(6px)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 20
+    <dialog
+      ref={dialog}
+      className="hunk-review"
+      aria-label="逐块审阅补丁"
+      onKeyDown={(event) => event.stopPropagation()}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!applying) onClose();
       }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !applying) onClose();
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !applying) onClose();
       }}
     >
-      <div
-        style={{
-          width: 'min(900px, 94vw)',
-          maxHeight: '86vh',
-          display: 'flex',
-          flexDirection: 'column',
-          borderRadius: 14,
-          background: 'var(--bg-elevated, #151923)',
-          color: 'var(--text-primary, #e6edf3)',
-          border: '1px solid var(--border-subtle, rgba(148,163,184,0.28))',
-          boxShadow: '0 24px 64px rgba(0,0,0,0.45)',
-          overflow: 'hidden'
-        }}
-      >
-        <div
-          style={{
-            padding: '14px 18px',
-            borderBottom: '1px solid var(--border-subtle, rgba(148,163,184,0.2))',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 10,
-            flexWrap: 'wrap'
-          }}
-        >
-          <div>
-            <strong style={{ fontSize: 15 }}>🔍 逐块补丁审阅（Pre-Apply Hunk Approval）</strong>
-            {plan && (
-              <div style={{ fontSize: 12, opacity: 0.8, marginTop: 2 }}>
-                共 {plan.hunks.length} 处改动块 ·{' '}
-                <span style={{ color: '#22c55e' }}>+{plan.totalAdditions}</span>{' '}
-                <span style={{ color: '#ef4444' }}>-{plan.totalDeletions}</span> · 已勾选采纳 {acceptedCount}，拒绝/批注 {rejectedCount}
-              </div>
-            )}
-          </div>
-          <div style={{ display: 'flex', gap: 6 }}>
-            <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={() => setAll('accept')}>
-              全部采纳
-            </button>
-            <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={() => setAll('reject')}>
-              全部拒绝
-            </button>
-            <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={onClose} disabled={applying}>
-              关闭
-            </button>
-          </div>
-        </div>
-
-        <div style={{ padding: 16, overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {loading && <div style={{ fontSize: 13, opacity: 0.75 }}>正在解析补丁块…</div>}
-          {preview && <div role="status">{preview}</div>}
-          {error && (
-            <div style={{ padding: '8px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.14)', color: '#f87171', fontSize: 12.5 }}>
-              ⚠️ {error}
-            </div>
+      <header>
+        <div>
+          <h2>逐块审阅补丁</h2>
+          {plan && (
+            <p>
+              共 {plan.hunks.length} 处 · <span className="hunk-added">+{plan.totalAdditions}</span>{' '}
+              <span className="hunk-removed">−{plan.totalDeletions}</span> · 采纳 {acceptedCount}，拒绝或批注{' '}
+              {rejectedCount}
+            </p>
           )}
-          {!loading && plan && plan.hunks.length === 0 && (
-            <div style={{ fontSize: 13, opacity: 0.75 }}>未解析到可审阅的代码改动块。</div>
-          )}
-          {!loading &&
-            plan?.hunks.map((hunk) => {
-              const dec = decisions[hunk.id] || { action: 'accept' };
-              return (
-                <div
-                  key={hunk.id}
-                  style={{
-                    borderRadius: 10,
-                    border:
-                      dec.action === 'accept'
-                        ? '1px solid rgba(34,197,94,0.4)'
-                        : dec.action === 'reject'
-                          ? '1px solid rgba(239,68,68,0.4)'
-                          : '1px solid rgba(245,158,11,0.45)',
-                    background: 'rgba(128,128,128,0.06)',
-                    overflow: 'hidden'
-                  }}
-                >
-                  <div
-                    style={{
-                      padding: '8px 12px',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 8,
-                      flexWrap: 'wrap',
-                      background: 'rgba(128,128,128,0.09)'
-                    }}
-                  >
-                    <div style={{ fontSize: 12.5, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
-                      <strong>{hunk.filePath}</strong>{' '}
-                      <span style={{ opacity: 0.7 }}>({hunk.opKind})</span>{' '}
-                      <span style={{ color: '#22c55e' }}>+{hunk.additions}</span>{' '}
-                      <span style={{ color: '#ef4444' }}>-{hunk.deletions}</span>
-                    </div>
-                    <div style={{ display: 'flex', gap: 5 }}>
-                      <button
-                        type="button"
-                        className={dec.action === 'accept' ? 'btn btn-primary' : 'btn btn-ghost'}
-                        style={{ fontSize: 11, padding: '3px 9px' }}
-                        onClick={() => setHunkAction(hunk.id, 'accept')}
-                      >
-                        ✅ 采纳
-                      </button>
-                      <button
-                        type="button"
-                        className={dec.action === 'reject' ? 'btn btn-primary' : 'btn btn-ghost'}
-                        style={{ fontSize: 11, padding: '3px 9px' }}
-                        onClick={() => setHunkAction(hunk.id, 'reject')}
-                      >
-                        ❌ 拒绝
-                      </button>
-                      <button
-                        type="button"
-                        className={dec.action === 'comment' ? 'btn btn-primary' : 'btn btn-ghost'}
-                        style={{ fontSize: 11, padding: '3px 9px' }}
-                        onClick={() => setHunkAction(hunk.id, 'comment')}
-                      >
-                        💬 批注打回
-                      </button>
-                    </div>
-                  </div>
-                  <pre
-                    style={{
-                      margin: 0,
-                      padding: '10px 12px',
-                      fontSize: 11.5,
-                      lineHeight: 1.48,
-                      overflowX: 'auto',
-                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace'
-                    }}
-                  >
-                    {hunk.rawDiff.split('\n').map((line, idx) => {
-                      const color = line.startsWith('+')
-                        ? '#4ade80'
-                        : line.startsWith('-')
-                          ? '#f87171'
-                          : line.startsWith('@@')
-                            ? '#60a5fa'
-                            : 'inherit';
-                      return (
-                        <div key={idx} style={{ color }}>
-                          {line || ' '}
-                        </div>
-                      );
-                    })}
-                  </pre>
-                  {dec.action !== 'accept' && (
-                    <div style={{ padding: '8px 12px', borderTop: '1px solid rgba(148,163,184,0.16)' }}>
-                      <input
-                        className="input"
-                        style={{ width: '100%', fontSize: 12 }}
-                        placeholder="填写拒绝理由或返工意见（会自动回传给模型按批注重写）…"
-                        value={dec.comment || ''}
-                        onChange={(e) => setHunkComment(hunk.id, e.target.value)}
-                      />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
         </div>
-
-        <div
-          style={{
-            padding: '12px 18px',
-            borderTop: '1px solid var(--border-subtle, rgba(148,163,184,0.2))',
-            display: 'flex',
-            justifyContent: 'flex-end',
-            gap: 8
-          }}
-        >
+        <div className="hunk-controls">
           <button
             type="button"
             className="btn btn-ghost"
-            style={{ fontSize: 12 }}
-            disabled={applying || !plan?.hunks.length}
+            disabled={!ready}
+            onClick={() => plan && update(selectAll(plan, 'accept'))}
+          >
+            全部采纳
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!ready}
+            onClick={() => plan && update(selectAll(plan, 'reject', decisions))}
+          >
+            全部拒绝
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!patchText}
+            onClick={() => void copy(patchText)}
+          >
+            复制完整补丁
+          </button>
+          <button type="button" className="btn btn-ghost" disabled={applying} onClick={onClose}>
+            关闭
+          </button>
+        </div>
+      </header>
+      <div className="hunk-body">
+        {!plan && !error && <p role="status">正在解析补丁…</p>}
+        {plan?.hunks.map((hunk, index) => {
+          const { id, rawDiff } = hunk;
+          const decision = decisions[id];
+          const label = `第 ${index + 1} 处`;
+          return (
+            <section key={id} aria-label={`${label} · ${hunk.filePath}`}>
+              <header>
+                <p>
+                  {operations[hunk.opKind]} <bdi>{hunk.filePath}</bdi>{' '}
+                  <span className="hunk-added">+{hunk.additions}</span>{' '}
+                  <span className="hunk-removed">−{hunk.deletions}</span>
+                </p>
+                <div className="hunk-controls">
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    aria-label={`复制${label}差异`}
+                    disabled={!rawDiff}
+                    onClick={() => void copy(rawDiff)}
+                  >
+                    复制差异
+                  </button>
+                  {(['accept', 'reject', 'comment'] as const).map((action) => (
+                    <button
+                      key={action}
+                      type="button"
+                      disabled={applying}
+                      className={decision.action === action ? 'btn btn-primary' : 'btn btn-ghost'}
+                      aria-pressed={decision.action === action}
+                      onClick={() =>
+                        update({
+                          ...decisions,
+                          [id]: action === 'accept' ? { action } : { ...decision, action }
+                        })
+                      }
+                    >
+                      {actions[action]}
+                    </button>
+                  ))}
+                </div>
+              </header>
+              <pre tabIndex={0} aria-label={`${label}差异`}>
+                {rawDiff.split('\n').map((line, i) => (
+                  <span
+                    key={i}
+                    className={
+                      line.startsWith('+') ? 'hunk-added' : line.startsWith('-') ? 'hunk-removed' : undefined
+                    }
+                  >
+                    {i > 0 ? '\n' : ''}
+                    {line}
+                  </span>
+                ))}
+              </pre>
+              {decision.action !== 'accept' && (
+                <input
+                  aria-label={`${label}的返工意见`}
+                  placeholder="填写拒绝理由或返工意见"
+                  disabled={applying}
+                  value={decision.comment || ''}
+                  onChange={(event) =>
+                    update({ ...decisions, [id]: { ...decision, comment: event.target.value } })
+                  }
+                />
+              )}
+            </section>
+          );
+        })}
+      </div>
+      <footer>
+        {error && <p role="alert">{error}</p>}
+        <span role="status">{[preview, copyStatus].filter(Boolean).join(' · ')}</span>
+        <div className="hunk-controls">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!ready}
             onClick={() => void handleApply(true)}
           >
-            🧪 预演校验 (Dry-Run)
+            预演校验
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            style={{ fontSize: 12 }}
-            disabled={applying || !plan?.hunks.length}
+            disabled={!ready}
             onClick={() => void handleApply(false)}
           >
-            {applying ? '应用中…' : `✅ 应用已采纳的 ${acceptedCount} 处改动`}
+            {applying
+              ? '处理中…'
+              : plan && !acceptedCount
+                ? '提交全部拒绝'
+                : `应用已采纳的 ${acceptedCount} 处改动`}
           </button>
         </div>
-      </div>
-    </div>
+      </footer>
+    </dialog>
   );
 }

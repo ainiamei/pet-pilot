@@ -3401,6 +3401,7 @@ require('./source-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, d
 require('./patch-recovery.cjs')({ test, scratch, orchestrate });
 require('./live-steering.cjs')({ test, scratch, orchestrate, currentContents });
 require('./background-approval.cjs')({ test, scratch, orchestrate, DurableTasks });
+require('./approval-boundary.test.cjs')({ test, scratch, orchestrate });
 require('./steering-retry.cjs')({ test, scratch, orchestrate, DurableTasks });
 require('./queue-recovery.cjs')({ test, scratch, orchestrate, DurableTasks });
 require('./command-run.cjs')({ test, scratch, orchestrate, LiveCommands });

@@ -336,8 +336,8 @@ const pilotAPI = {
   stopAgentRun: (sessionId?: string, assistantMessageId?: string): Promise<boolean> =>
     ipcRenderer.invoke('pilot:stop-run', sessionId, assistantMessageId),
   steerAgentRun: createSteeringSender((channel, input) => ipcRenderer.invoke(channel, input)),
-  resolveApproval: (id: string, approved: boolean, opts?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }) =>
-    ipcRenderer.invoke('pilot:resolve-approval', { id, approved, rememberPrefix: opts?.rememberPrefix, hunkDecisions: opts?.hunkDecisions }),
+  resolveApproval: async (id: string, approved: boolean, opts?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, unknown> }): Promise<boolean> =>
+    (await ipcRenderer.invoke('pilot:resolve-approval', { id, approved, rememberPrefix: opts?.rememberPrefix, hunkDecisions: opts?.hunkDecisions })) === true,
   listExecPolicyRules: () => ipcRenderer.invoke('pilot:execpolicy-list'),
   saveExecPolicyRule: (rule: { prefix: string; effect: 'allow' | 'prompt' | 'deny'; reason?: string; scope?: 'project' | 'user' }) =>
     ipcRenderer.invoke('pilot:execpolicy-save', rule),

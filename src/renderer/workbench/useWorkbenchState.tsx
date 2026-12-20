@@ -573,9 +573,10 @@ export function useWorkbenchState() {
   };
 
   useEffect(() => {
+    let livePresence = false;
     window.pilotAPI?.getInitState().then((init: any) => {
       if (init.settings) setSettings(init.settings);
-      if (init.presence) setPresence(init.presence);
+      if (!livePresence && init.presence) setPresence(init.presence);
       if (init.controlledBrowser) setBrowserState(init.controlledBrowser);
       if (Array.isArray(init.clipboardHistory)) setClipboardHistory(init.clipboardHistory);
       if (Array.isArray(init.builtinSkills)) setBuiltinSkills(init.builtinSkills);
@@ -594,6 +595,7 @@ export function useWorkbenchState() {
     });
 
     const unsubPresence = window.pilotAPI?.onPresenceUpdate((p: PetPresenceState) => {
+      livePresence = true;
       setPresence(p);
     });
 

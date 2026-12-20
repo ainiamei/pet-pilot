@@ -40,6 +40,7 @@ export interface SelectiveHunkApplyResult {
   appliedCount: number;
   rejectedCount: number;
   patchResult?: ApplyPatchResult;
+  reviewNotes?: string;
   reworkFeedbackPrompt?: string;
   summary: string;
 }
@@ -215,7 +216,7 @@ export function selectPatchHunks(
       ? `用户对本次补丁完成了逐块审查（已采纳 ${appliedCount} 块，驳回/批注 ${rejectedCount} 块）。请针对以下未采纳块按意见修改：\n${reworkNotes.join('\n')}`
       : undefined;
 
-  return { text: rebuiltLines.join('\n'), appliedCount, rejectedCount, reworkFeedbackPrompt };
+  return { text: rebuiltLines.join('\n'), appliedCount, rejectedCount, reworkFeedbackPrompt, reviewNotes: reworkNotes.join('\n') };
 }
 
 /** Only accepted hunks may reach the write engine and its recovery journal. */
@@ -225,7 +226,7 @@ export function applySelectiveHunkDecisions(
   decisions: Record<string, HunkDecision>,
   opts?: PatchOptions
 ): SelectiveHunkApplyResult {
-  const { text, appliedCount, rejectedCount, reworkFeedbackPrompt } = selectPatchHunks(
+  const { text, appliedCount, rejectedCount, reworkFeedbackPrompt, reviewNotes } = selectPatchHunks(
     patchText, (id) => decisions[id] || { action: 'reject' }
   );
   if (appliedCount === 0) {
@@ -233,6 +234,7 @@ export function applySelectiveHunkDecisions(
       ok: true,
       appliedCount: 0,
       rejectedCount,
+      reviewNotes,
       reworkFeedbackPrompt,
       summary: `已驳回全部 ${rejectedCount} 个代码变更块，工作区文件保持不变。`
     };
@@ -248,6 +250,7 @@ export function applySelectiveHunkDecisions(
     appliedCount,
     rejectedCount,
     patchResult,
+    reviewNotes,
     reworkFeedbackPrompt,
     summary: patchResult.ok
       ? `✅ 已按逐块审批落盘（采纳 ${appliedCount} 块 / 跳过 ${rejectedCount} 块）。`

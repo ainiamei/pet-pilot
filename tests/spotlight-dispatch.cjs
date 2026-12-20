@@ -476,11 +476,12 @@ async function check() {
   ipcMain.handle('pilot:load-workbench-drafts', memoryDrafts);
   ipcMain.handle('pilot:save-workbench-drafts', memoryDrafts);
   await runSuite('chat-copy', win, root, scratch, copied);
+  await runSuite('hunk-approval-ui', win, root, scratch, copied);
   await runSuite('git-review-ui', win, root, scratch);
   await runSuite('composer-mentions', win, root, scratch);
   await runSuite('source-selection', win, root, scratch, copied);
   await runSuite('activation-ui', win, root, scratch, copied);
-  await runSuite('pet-dispatch', win, root, scratch);
+  await runSuite('pet-dispatch', win, root, scratch, copied);
   ipcMain.removeHandler('pilot:load-workbench-drafts');
   ipcMain.removeHandler('pilot:save-workbench-drafts');
   await runSuite('chat-draft-recovery', win, scratch);

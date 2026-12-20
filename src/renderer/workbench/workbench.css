@@ -378,10 +378,6 @@ html, body, #root {
 .starter-card .wb-icon { color: var(--accent); }
 
 /* Messages & Tool Calls */
-.chat-scroll {
-  user-select: text;
-}
-
 .msg-block {
   display: flex;
   flex-direction: column;
@@ -494,6 +490,7 @@ html, body, #root {
   background: var(--warning-bg);
   border: 1px solid rgba(250, 204, 21, 0.5);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -1514,8 +1511,12 @@ html, body, #root {
 .activity-details { margin: 4px 0 10px; padding-inline-start: 10px; border-inline-start: 1px solid var(--line); }
 .activity-plan, .activity-workers { padding-inline-start: 19px; margin: 4px 0 7px; }
 .activity-plan span, .activity-workers span { margin-inline-start: 5px; color: var(--muted); }
+.approval-body { min-width: 0; flex: 1 1 260px; overflow-wrap: anywhere; }
+.approval-heading { display: flex; align-items: center; gap: 8px; }
+.approval-heading .toolbar-button { flex: none; }
 .approval-detail { font-size: 12px; color: var(--secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
-.approval-actions { display: flex; flex-wrap: wrap; flex: 0 0 auto; gap: 8px; }
+.approval-actions { display: flex; flex-wrap: wrap; min-width: 0; gap: 8px; }
+.approval-actions .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 
 .section-header h1 {
   font-size: 18px;

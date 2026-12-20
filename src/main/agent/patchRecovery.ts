@@ -4,6 +4,7 @@ import type { AgentSession, PendingPatch, TaskCheckpoint } from '../../shared/ty
 import { selectPatchHunks } from './hunkApprovalEngine';
 import { fileOutputContent, fileVersion } from './taskChecks';
 import { assertTaskPath } from './taskPath';
+import { parseCodexOrUnifiedPatch } from './tools/codexPatchEngine';
 
 type Target = PendingPatch['targets'][number];
 type Edit = { path: string; content: string | null };
@@ -90,6 +91,26 @@ function checkLocation(plan: PendingPatch, location: Location, target: Target) {
     changed(file);
   }
   return version(file);
+}
+
+/** A filename can point at a different file by the time the review closes. Include both ends of moves. */
+export function guardPatchApproval(location: Location, text: string) {
+  const cwd = location.currentCwd || location.workspaceDir;
+  const files = new Set<string>();
+  for (const op of parseCodexOrUnifiedPatch(text)) {
+    files.add(path.resolve(cwd, op.filePath));
+    if (op.moveTo) files.add(path.resolve(cwd, op.moveTo));
+  }
+  const snapshot = capturePendingPatch(
+    location,
+    text,
+    [...files].map((file) => ({ path: file, content: null }))
+  );
+  return () => {
+    for (const target of snapshot.targets) {
+      if (checkLocation(snapshot, location, target) !== target.before) changed(target.path);
+    }
+  };
 }
 
 export interface PatchRetry {

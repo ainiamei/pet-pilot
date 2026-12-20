@@ -1971,12 +1971,18 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     return true;
   });
 
-  ipcMain.handle('pilot:resolve-approval', (_e, data: { id: string; approved: boolean; rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }) => {
-    orchestrator.resolveApproval(data.id, data.approved, {
-      rememberPrefix: Boolean(data.rememberPrefix),
-      hunkDecisions: data.hunkDecisions
-    });
-    return true;
+  const petPage = !app.isPackaged && renderer
+    ? new URL(renderer + '/pet/index.html').href
+    : pathToFileURL(path.join(__dirname, '../renderer/pet/index.html')).href;
+  ipcMain.handle('pilot:resolve-approval', (event, data: unknown) => {
+    const fromPet = event.sender === petWindow?.webContents && event.senderFrame === event.sender.mainFrame &&
+      event.senderFrame?.url?.split(/[?#]/, 1)[0] === petPage;
+    if (!fromPet && !canAccessDrafts(event)) return false;
+    if (!data || typeof data !== 'object' || !('id' in data) || typeof data.id !== 'string' ||
+      !('approved' in data) || typeof data.approved !== 'boolean') return false;
+    if (fromPet && (('rememberPrefix' in data && data.rememberPrefix !== undefined) ||
+      ('hunkDecisions' in data && data.hunkDecisions !== undefined))) return false;
+    return orchestrator.resolveApproval(data.id, data.approved, data);
   });
 
   ipcMain.handle('pilot:steer-run', (event, data: unknown) =>
@@ -2714,7 +2720,7 @@ app.whenReady().then(() => {
   });
   remoteGateway = new RemoteGateway({
     available: () => !orchestrator.isBusy() && !demoRecorder.isBusy(),
-    stillPending: (id) => currentPresence.pendingApproval?.id === id,
+    stillPending: (id) => orchestrator.isApprovalPending(id),
     resolve: (id, approved) => orchestrator.resolveApproval(id, approved),
     transcribe: (bytes) => voiceEngine.transcribeRemoteAudio(bytes, store.getSettings().ai),
     onDeliveryError: (provider) => remoteChannels.flagDeliveryError(provider),

@@ -49,7 +49,7 @@ export class RemoteGateway {
     available: () => boolean;
     run?: (job: Queued, attach: (id: string) => void) => Promise<AgentSession>;
     stillPending: (id: string) => boolean;
-    resolve: (id: string, approved: boolean) => void;
+    resolve: (id: string, approved: boolean) => boolean;
     onDeliveryError?: (provider: RemoteProvider) => void;
     persist?: (owner: RemoteTaskOwner, input: { id: string; text: string; research: boolean; profile: RemoteChannelSettings['profile'] }) => void;
     command?: (owner: RemoteTaskOwner, command: RemoteCommand, goal?: string) => RemoteCommandResult | Promise<RemoteCommandResult>;
@@ -88,13 +88,13 @@ export class RemoteGateway {
     if (this.connections.get(key) !== stage || !input.direct ||
         input.recipient !== stage.settings.recipient || input.operator !== stage.settings.operator) return '无权处理。';
     if (input.decision) {
-      const [action, token] = input.decision.split(':');
+      const [action, token, extra] = input.decision.split(':');
       const pending = this.pending.get(token);
-      if (!['yes', 'no'].includes(action) || !pending || pending.job !== this.active?.job ||
+      if (extra !== undefined || !['yes', 'no'].includes(action) || !pending || pending.job !== this.active?.job ||
           pending.job.stage !== stage || !this.deps.stillPending(pending.approval.id)) return '审批已处理或过期。';
       this.pending.delete(token);
       clearTimeout(pending.expires);
-      this.deps.resolve(pending.approval.id, action === 'yes');
+      if (!this.deps.resolve(pending.approval.id, action === 'yes')) return '审批已处理或过期。';
       return action === 'yes' ? '已批准。' : '已拒绝。';
     }
     const now = Date.now();

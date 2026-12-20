@@ -357,9 +357,44 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     await settle();
     assert.equal(await js('!!' + select(panel)), false, 'An unapproved tool must not display output');
     await fits('.turn-progress');
+    await fits('.inline-approval');
+    await copy('[aria-label="复制审批详情"]', '核对订单金额\n确认后再继续');
     await switchTo(target.sessionId);
     await until(async () => (await text(output)).includes('STDERR-诊断'), 'Restore current command snapshot');
     assert.doesNotMatch(await text('body'), /提交订单|核对订单金额|等待审批|本地模型正在推理|任务排队/);
+    assert.match(await text('body'), /另一会话正在等待你的审批/);
+    await keyboard('.workbench-context-note .link-btn');
+    await until(
+      () => js("document.activeElement.matches('.inline-approval')"),
+      'Focus the card, not approval'
+    );
+    const submissions = [];
+    const decision = Promise.withResolvers();
+    ipcMain.handle('pilot:resolve-approval', (_, data) => {
+      submissions.push(data);
+      return decision.promise;
+    });
+    try {
+      await js(`(() => {
+        const button = document.querySelector('.approval-actions .btn-danger');
+        button.click();
+        button.click();
+      })()`);
+      await until(() => submissions.length > 0, 'Missing approval decision');
+      assert.equal(await js("!!document.querySelector('.approval-actions .btn-primary:disabled')"), true);
+      decision.resolve(false);
+      await until(async () => (await text('body')).includes('审批已处理'), 'Stale approval not reported');
+      assert.deepEqual(
+        submissions.map(({ id, approved }) => [id, approved]),
+        [['review', false]]
+      );
+    } finally {
+      ipcMain.removeHandler('pilot:resolve-approval');
+    }
+    wc.send('pilot:presence', { phase: 'idle', statusText: '' });
+    await switchTo(target.sessionId);
+    await until(async () => (await text(output)).includes('STDERR-诊断'), 'Resume after approval navigation');
+    console.log('PASS. Copy approval text, return to the correct card and reject stale receipts');
     console.log('PASS. Local model stages and cumulative timings stay scoped to one turn at 390px');
     worker.child.stdin.end('finish\n');
     await until(() => worker.code !== undefined, 'Close child process');

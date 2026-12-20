@@ -23,7 +23,9 @@ import { mentionsIn, type MentionPin } from '../../shared/contextMention';
 import { expandClaudeSlashCommand } from './claudeCompatLoader';
 import { accumulateTokenUsage as accumulateUsage, buildWindowedMessages } from './orchestratorWindowing';
 import { autoCompactIfNeeded } from './autoCompactionEngine';
-import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode, saveExecPolicyRule } from './execPolicy';
+import { resolveEffectiveApprovalPolicy, resolveEffectiveSandboxMode } from './execPolicy';
+import { approvalLifetimeMs, parseApprovalDecision, type ApprovalDecision, type PendingApproval } from './approvalDecision';
+import { approvalPrefix, guardCommandApproval } from './commandApproval';
 import {
   buildPlanApprovalAction,
   filterToolsForPlanMode,
@@ -112,10 +114,10 @@ import { mailAccountIdentity } from '../connectors/mailConnector';
 import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
-import { type CheckEvent, commandKind, ProjectVerification } from './projectVerification';
-import { captureCheckInputs, failureMessages, prepareProjectRepair, priorEdits, projectPath, sameCheckInputs } from './projectEvidence';
+import { type CheckEvent, ProjectVerification } from './projectVerification';
+import { failureMessages, prepareProjectRepair, priorEdits, projectPath } from './projectEvidence';
 import { recordPlannedEdits, verifyRemovals } from './editEvidence';
-import { capturePendingPatch, rememberCompletedPatch, observePendingPatch, type PatchRetry } from './patchRecovery';
+import { capturePendingPatch, guardPatchApproval, rememberCompletedPatch, observePendingPatch, type PatchRetry } from './patchRecovery';
 import { browserFieldChecks, configureTaskChecks, fileOutputContent, fileVersion, prepareFileOutput, verifyTaskChecks } from './taskChecks';
 import { assessTaskRequirements, attachRequiredOutputs, captureTaskRequirements, hasTaskRequirements, protectOriginalFiles } from './taskRequirements';
 import type { VisualActionState } from './tools/visualControl';
@@ -292,9 +294,8 @@ export class AgentOrchestrator {
   private activeAbort: AbortController | null = null;
   private activeSessionId?: string;
   private activeSteering?: LiveSteering;
-  private pendingApprovals = new Map<string, (approved: boolean) => void>();
-  private pendingApprovalMeta = new Map<string, { workspaceDir: string; rememberPrefix?: string }>();
-  private pendingApprovalResults = new Map<string, { rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }>();
+  private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private approvalStopReason?: string;
   private shakeTimer: NodeJS.Timeout | null = null;
   private isExecutingPhysicalMouse = false;
   private takeoverTimers = new Map<string, NodeJS.Timeout>();
@@ -385,7 +386,6 @@ export class AgentOrchestrator {
     this.activeAbort.abort();
     this.stopShakeMonitor();
     for (const id of this.pendingApprovals.keys()) this.resolveApproval(id, false);
-    this.pendingApprovalMeta.clear();
     if (this.activeSessionId) {
       this.onPresenceChange({ phase: 'planning', statusText: '正在停止任务…', sessionId: this.activeSessionId });
     }
@@ -393,36 +393,50 @@ export class AgentOrchestrator {
     return true;
   }
 
-  resolveApproval(
-    approvalId: string,
-    approved: boolean,
-    opts?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, any> }
-  ): void {
-    const fn = this.pendingApprovals.get(approvalId);
-    if (!fn) return;
-    const meta = this.pendingApprovalMeta.get(approvalId);
-    this.pendingApprovalMeta.delete(approvalId);
-    if (opts?.rememberPrefix || opts?.hunkDecisions) {
-      this.pendingApprovalResults.set(approvalId, {
-        rememberPrefix: opts.rememberPrefix,
-        hunkDecisions: opts.hunkDecisions
+  private requestApproval(request: ApprovalRequest, session: AgentSession): Promise<ApprovalDecision> {
+    const decision = new Promise<ApprovalDecision>((settle) => {
+      const timer = setTimeout(() => this.resolveApproval(request.id, false), approvalLifetimeMs);
+      this.pendingApprovals.set(request.id, {
+        request,
+        settle: (result) => {
+          clearTimeout(timer);
+          settle(result);
+        }
+      });
+    });
+    this.onPresenceChange({
+      phase: 'approval_needed', statusText: request.title, plan: session.plan,
+      sessionId: session.id, pendingApproval: request
+    });
+    this.onSessionUpdate(session);
+    return decision;
+  }
+
+  isApprovalPending(id: string): boolean {
+    const pending = this.pendingApprovals.get(id);
+    return !!pending && Date.now() < pending.request.createdAt + approvalLifetimeMs;
+  }
+
+  /** Acknowledge only the first valid decision, even if the expiry timer was suspended during sleep. */
+  resolveApproval(approvalId: string, approved: boolean, opts?: unknown): boolean {
+    const pending = this.pendingApprovals.get(approvalId);
+    if (!pending) return false;
+    const expired = !this.isApprovalPending(approvalId);
+    const decision = expired ? { approved: false } : parseApprovalDecision(pending.request, approved, opts);
+    if (!decision) return false;
+    this.pendingApprovals.delete(approvalId);
+    const withdrawn = this.activeSteering?.changed || this.activeAbort?.signal.aborted;
+    if (!withdrawn && !decision.approved) {
+      this.approvalStopReason = expired ? '审批已过期，已停止本轮操作。' : '用户拒绝了此次操作。';
+    }
+    pending.settle(decision);
+    if (!withdrawn && !this.pendingApprovals.size) {
+      this.onPresenceChange({
+        phase: 'planning', sessionId: pending.request.sessionId,
+        statusText: this.approvalStopReason || '已收到审批，正在核对操作目标…'
       });
     }
-    if (approved && opts?.rememberPrefix && meta?.rememberPrefix && meta.workspaceDir) {
-      try {
-        saveExecPolicyRule(meta.workspaceDir, {
-          prefix: meta.rememberPrefix,
-          effect: 'allow',
-          reason: '用户审批并记住该命令前缀'
-        }, { scope: 'project' });
-      } catch {
-        // best-effort persistence
-      }
-    }
-    if (fn) {
-      this.pendingApprovals.delete(approvalId);
-      fn(approved);
-    }
+    return !expired && !withdrawn;
   }
 
   private readImageAttachmentAsDataUrl(filePath: string): string | null {
@@ -644,9 +658,10 @@ export class AgentOrchestrator {
       return;
     }
     if (unattended) throw new ForegroundApprovalRequired();
-    const checkInputs = name === 'run_shell' && typeof args.command === 'string' && commandKind(args.command)
-      ? captureCheckInputs(cwd, args.command) : undefined;
-    const rememberPrefix = 'rememberPrefix' in safety ? safety.rememberPrefix : undefined;
+    const checkCommand = name === 'run_shell' && typeof args.command === 'string'
+      ? guardCommandApproval(session, args.command) : undefined;
+    const rememberPrefix = 'rememberPrefix' in safety && typeof args.command === 'string'
+      ? approvalPrefix(args.command, safety.rememberPrefix) : undefined;
     const sandboxEscalation = 'sandboxEscalation' in safety ? safety.sandboxEscalation : undefined;
     const approval: ApprovalRequest = {
       id: randomUUID(), sessionId: session.id, toolName: name,
@@ -657,28 +672,27 @@ export class AgentOrchestrator {
       rememberPrefix,
       sandboxEscalation
     };
-    if (rememberPrefix) {
-      this.pendingApprovalMeta.set(approval.id, { workspaceDir: session.workspaceDir, rememberPrefix });
-    }
-    const decision = new Promise<boolean>((resolve) => this.pendingApprovals.set(approval.id, resolve));
-    const expiry = setTimeout(() => this.resolveApproval(approval.id, false), 10 * 60_000);
     onWait?.(true);
-    this.onPresenceChange({
-      phase: 'approval_needed', statusText: approval.title, plan: session.plan,
-      sessionId: session.id, pendingApproval: approval
-    });
-    this.onSessionUpdate(session);
-    const approved = await decision.finally(() => clearTimeout(expiry));
+    const decision = await this.requestApproval(approval, session);
     onWait?.(false);
     signal.throwIfAborted();
     if (this.activeSteering?.changed) return '已收到补充，旧审批已失效。';
-    if (!approved) return '用户拒绝了此次操作。';
-    if (checkInputs && !sameCheckInputs(session.currentCwd || session.workspaceDir, checkInputs)) {
-      return '审批期间验收脚本或项目目录发生变化，未执行。';
-    }
+    if (!decision.approved) return this.approvalStopReason || '用户拒绝了此次操作。';
     if (preview) {
       try { await verifyBinding(); }
-      catch (error) { return '批准后' + (error as Error).message; }
+      catch (error) {
+        signal.throwIfAborted();
+        const reason = '批准后' + (error as Error).message;
+        if (!this.activeSteering?.changed) this.approvalStopReason = reason;
+        return reason;
+      }
+    }
+    signal.throwIfAborted();
+    if (this.activeSteering?.changed) return '已收到补充，旧审批已失效。';
+    const commandError = checkCommand?.(decision.rememberPrefix ? rememberPrefix : undefined);
+    if (commandError) {
+      this.approvalStopReason = commandError;
+      return commandError;
     }
     bind();
     signal.throwIfAborted();
@@ -1074,6 +1088,7 @@ export class AgentOrchestrator {
 
     const abortController = new AbortController();
     let recalledMemoryIds: string[] = [];
+    this.approvalStopReason = undefined;
     this.activeAbort = abortController;
     this.activeSessionId = session.id;
     if (!chatOnly && !imageRequest && !imagePreview && !searchRequest && !isolated && mode !== 'deep_research') {
@@ -2899,6 +2914,7 @@ ${session.rollingSummary}` });
           const desktopField = tc.name === 'desktop_app_control' && parsedArgs.action === 'set_element_value';
           let recorded: TaskCheckpoint['recentActions'][number] | undefined;
           let planValidated = false;
+          let patchReviewSummary: string | undefined;
           let releaseProfile: (() => void) | undefined;
           let fieldKey: string | undefined;
           const trackUnverifiedField = () => {
@@ -3023,15 +3039,13 @@ ${session.rollingSummary}` });
                   detail: preview.text + (action === 'fill_ref' ? '\n填写 ' + (value ?? '').slice(0, 250) : '\n预期回执 ' + receipt),
                   riskLevel: 'high', createdAt: Date.now()
                 };
-                const decision = new Promise<boolean>((resolve) => this.pendingApprovals.set(approval.id, resolve));
-                const expiry = setTimeout(() => this.resolveApproval(approval.id, false), 10 * 60_000);
                 callEntry.status = 'awaiting_approval';
                 assistantMsg.assistedExecution = true;
-                this.onPresenceChange({ phase: 'approval_needed', statusText: approval.title, sessionId: session.id, pendingApproval: approval });
-                const approved = await decision.finally(() => clearTimeout(expiry));
+                const { approved } = await this.requestApproval(approval, session);
+                callEntry.status = 'running';
                 handoffSignal.throwIfAborted();
                 if (steering.changed) throw new Error('补充要求已更新，原标签页操作已撤回。');
-                if (!approved) throw new Error('用户拒绝了此次操作。');
+                if (!approved) throw new Error(this.approvalStopReason || '用户拒绝了此次操作。');
                 handoffResult = false;
                 actionAttempted = checkpoint.actionAttempted = true;
                 checkpoint.handedOffAction = { receipt: receipt || undefined };
@@ -3220,21 +3234,27 @@ ${session.rollingSummary}` });
                 checkpoint.removedFiles = checkpoint.removedFiles?.filter((file) => file !== output.path);
               }
             }
-            if (retry) {
-              recorded = retry.action;
-              recorded.status = 'pending';
-              saveCheckpoint(undefined, undefined, undefined, true);
-            } else if (mutating) {
+            // A review can end without a single approved edit. Only journal a new
+            // reviewed patch once the selected edits have passed preflight.
+            const reviewingPatch = !retry && reviewPatch && tc.name === 'apply_patch' && !parsedArgs.dryRun;
+            const recordAttempt = (entry: TaskCheckpoint['recentActions'][number]) => {
               actionAttempted = true;
               checkpoint.actionAttempted = true;
-              recorded = { tool: tc.name, action: typeof parsedArgs.action === 'string' ? parsedArgs.action : undefined,
-                status: 'pending', proof: actionOutput };
               if (fingerprint && !checkpoint.operationIds!.includes(fingerprint)) {
                 checkpoint.operationIds = [...checkpoint.operationIds!, fingerprint].slice(-256);
               }
               const oldest = checkpoint.recentActions.length >= 8 ? checkpoint.recentActions[0] : undefined;
               if (oldest && blocksMutationRecovery(oldest)) checkpoint.olderUnverifiedActions = true;
-              checkpoint.recentActions = [...checkpoint.recentActions, recorded].slice(-8);
+              checkpoint.recentActions = [...checkpoint.recentActions, entry].slice(-8);
+            };
+            if (retry) {
+              recorded = retry.action;
+              recorded.status = 'pending';
+              saveCheckpoint(undefined, undefined, undefined, true);
+            } else if (mutating && !reviewingPatch) {
+              recorded = { tool: tc.name, action: typeof parsedArgs.action === 'string' ? parsedArgs.action : undefined,
+                status: 'pending', proof: actionOutput };
+              recordAttempt(recorded);
               saveCheckpoint(undefined, tc.name === 'browser_control' ? this.browserEngine.getActiveTaskUrl() : undefined, undefined, true);
             }
             if (tc.name === 'set_task_checks') {
@@ -3324,6 +3344,7 @@ ${session.rollingSummary}` });
                 verificationDisposition: (resume || recoveredModelRound) && !project.singleScript
                   ? (dir, command) => project.disposition(dir, command) : undefined,
                 authorizeVerification: async (command) => {
+                  if (this.approvalStopReason) return this.approvalStopReason;
                   if (steering.changed) return '已收到补充，原验收操作未执行。';
                   if (unresolvedExternalAction || projectRetryBlocked) return '请先核对上次操作或授权结果。';
                   const denied = await this.authorize('run_shell', { command }, session!,
@@ -3377,6 +3398,10 @@ ${session.rollingSummary}` });
                   const proofs = recordPlannedEdits(checkpoint, requirements, edits, (file) => {
                     if (restricted || tc.name === 'apply_patch') assertTaskPath(session!.workspaceDir, file);
                   });
+                  if (reviewingPatch && !recorded) {
+                    recorded = { tool: tc.name, status: 'pending' };
+                    recordAttempt(recorded);
+                  }
                   if (recorded && patch) recorded.patch = patch;
                   planValidated = true;
                   if (recorded && !retry && proofs.length === 1) recorded.proof = proofs[0];
@@ -3448,26 +3473,24 @@ ${session.rollingSummary}` });
                           patchText,
                           hunkCount: plan.hunks.length
                         };
-                        const decision = new Promise<boolean>((resolve) => this.pendingApprovals.set(approval.id, resolve));
-                        const expiry = setTimeout(() => this.resolveApproval(approval.id, false), 10 * 60_000);
+                        const verifyPatch = guardPatchApproval(session!, patchText);
                         callEntry.status = 'awaiting_approval';
                         assistantMsg.assistedExecution = true;
-                        this.onPresenceChange({
-                          phase: 'approval_needed',
-                          statusText: approval.title,
-                          plan: session!.plan,
-                          sessionId: session!.id,
-                          pendingApproval: approval
-                        });
-                        this.onSessionUpdate(session!);
-                        const approved = await decision.finally(() => clearTimeout(expiry));
+                        const decision = await this.requestApproval(approval, session!);
                         callEntry.status = 'running';
-                        const resMeta = this.pendingApprovalResults.get(approval.id);
-                        this.pendingApprovalResults.delete(approval.id);
                         abortController.signal.throwIfAborted();
-                        if (!approved || steering.changed) return null;
-                        if (resMeta?.hunkDecisions && Object.keys(resMeta.hunkDecisions).length > 0) {
-                          return resMeta.hunkDecisions;
+                        if (!decision.approved || steering.changed) return null;
+                        try {
+                          verifyPatch();
+                        } catch {
+                          this.approvalStopReason = '审批期间补丁目标或目录已变化，未写入。请重新核对文件。';
+                          throw new Error(this.approvalStopReason);
+                        }
+                        if (decision.hunkDecisions) {
+                          if (Object.values(decision.hunkDecisions).some((h) => h.action !== 'accept')) {
+                            this.approvalStopReason = '已按逐块审批结果停止后续操作。';
+                          }
+                          return decision.hunkDecisions;
                         }
                         const accepted: Record<string, { action: 'accept' }> = {};
                         for (const h of plan.hunks) accepted[h.id] = { action: 'accept' };
@@ -3480,7 +3503,7 @@ ${session.rollingSummary}` });
                         if (steering.changed) return 'deny';
                         if (isolated) throw new ForegroundApprovalRequired();
                         const prefixTokens = req.command.trim().split(/\s+/).filter(Boolean);
-                        const rememberPrefix = prefixTokens.slice(0, 2).join(' ') || req.command.trim();
+                        const rememberPrefix = approvalPrefix(req.command, prefixTokens.slice(0, 2).join(' '));
                         const approval: ApprovalRequest = {
                           id: randomUUID(),
                           sessionId: session!.id,
@@ -3492,32 +3515,23 @@ ${session.rollingSummary}` });
                           rememberPrefix,
                           sandboxEscalation: true
                         };
-                        this.pendingApprovalMeta.set(approval.id, {
-                          workspaceDir: session!.workspaceDir,
-                          rememberPrefix
-                        });
-                        const decision = new Promise<boolean>((resolve) => this.pendingApprovals.set(approval.id, resolve));
-                        const expiry = setTimeout(() => this.resolveApproval(approval.id, false), 10 * 60_000);
+                        const checkCommand = guardCommandApproval(session!, req.command);
                         callEntry.status = 'awaiting_approval';
                         assistantMsg.assistedExecution = true;
-                        this.onPresenceChange({
-                          phase: 'approval_needed',
-                          statusText: approval.title,
-                          plan: session!.plan,
-                          sessionId: session!.id,
-                          pendingApproval: approval
-                        });
-                        this.onSessionUpdate(session!);
-                        const approved = await decision.finally(() => clearTimeout(expiry));
+                        const decision = await this.requestApproval(approval, session!);
                         callEntry.status = 'running';
-                        const resMeta = this.pendingApprovalResults.get(approval.id);
-                        this.pendingApprovalResults.delete(approval.id);
                         abortController.signal.throwIfAborted();
-                        if (!approved || steering.changed) {
+                        if (!decision.approved || steering.changed) {
                           projectRetryBlocked = true;
                           return 'deny';
                         }
-                        return resMeta?.rememberPrefix ? 'allow_persist' : 'allow_once';
+                        const commandError = checkCommand(decision.rememberPrefix ? rememberPrefix : undefined, true);
+                        if (commandError) {
+                          this.approvalStopReason = commandError;
+                          projectRetryBlocked = true;
+                          return 'deny';
+                        }
+                        return decision.rememberPrefix ? 'allow_persist' : 'allow_once';
                       }
                     : undefined,
                 workspaceTools: this.workspaceTools,
@@ -3672,6 +3686,9 @@ ${session.rollingSummary}` });
                   recoverDownload: ({ tabId, source, previousIds }) =>
                     this.browserEngine.linkedDownload(tabId, source, new Set(previousIds), 3500, toolContext.signal),
                   call: async (requestedName, input) => {
+                    if (this.approvalStopReason) {
+                      return { text: this.approvalStopReason, outcome: 'blocked', notExecuted: true };
+                    }
                     const { name, args } = normalizeBrowserTool(requestedName, input);
                     const plugin = this.pluginManager.isDynamicPluginTool(name);
                     if (name === 'browser_control') await prepareBrowserAction(args);
@@ -3741,6 +3758,13 @@ ${session.rollingSummary}` });
 
 
               callEntry.status = out.outcome === 'blocked' ? 'error' : 'done';
+              if (this.approvalStopReason && tc.name === 'apply_patch' && out.data && typeof out.data === 'object' &&
+                  'rejectedCount' in out.data && 'summary' in out.data && typeof out.data.summary === 'string') {
+                // Expose the user's comments without the model instruction to attempt a rewrite.
+                const notes = 'reviewNotes' in out.data && typeof out.data.reviewNotes === 'string' ? out.data.reviewNotes : '';
+                patchReviewSummary = [out.data.summary, notes].filter(Boolean).join('\n');
+                if (!planValidated) callEntry.status = 'error';
+              }
               if (out.quickActions?.length) assistantMsg.quickActions = [
                 ...(assistantMsg.quickActions ?? []).filter((action) => action.kind === 'undo_transaction'),
                 ...out.quickActions
@@ -3752,7 +3776,7 @@ ${session.rollingSummary}` });
                   recorded.status = 'verified';
                 }
               }
-              if (out.outcome !== 'blocked' && !['update_plan', 'set_task_checks', 'workflow_ops'].includes(tc.name)) markTool(mutating);
+              if (callEntry.status === 'done' && !['update_plan', 'set_task_checks', 'workflow_ops'].includes(tc.name)) markTool(mutating);
               callEntry.durationMs = Date.now() - startTs;
               callEntry.result = enterRequested && parsedArgs.pressEnter === false
                 ? `${browserEffects.draftOnly ? '按草稿要求取消了回车提交。' : '目标没有关联表单，未发送回车。'}\n${out.text}` : out.text;
@@ -3760,7 +3784,7 @@ ${session.rollingSummary}` });
                 const log = session.terminalLogs?.find((entry) => entry.messageId === assistantMsg.id && entry.toolIndex === toolIndex);
                 if (log) callEntry.result = `指定脚本退出码 ${log.exitCode}\n${log.output}`;
               }
-              if (!restricted && !planModeActive) {
+              if (!restricted && !planModeActive && !this.approvalStopReason) {
                 const postHook = await runLifecycleHooks({
                   event: 'PostToolUse',
                   sessionId: session.id,
@@ -3943,6 +3967,23 @@ ${session.rollingSummary}` });
             this.isExecutingPhysicalMouse = false;
             this.store.upsertSession(session);
             this.onSessionUpdate(session);
+          }
+          // The rejected operation cannot be delegated to another tool in this
+          // batch or a later model round. Finish the approved work's journal first.
+          if (this.approvalStopReason) {
+            const reason = this.approvalStopReason;
+            const partial = checkpoint.recentActions.some((entry) =>
+              entry.status === 'reported' || entry.status === 'verified' ||
+              entry.patch?.targets.some((target) => target.applied)) ||
+              imDispatches.some((entry) => entry.verified || entry.fileVerified);
+            if (!patchReviewSummary) callEntry.status = 'error';
+            callEntry.result = patchReviewSummary || reason;
+            assistantMsg.runStatus = partial ? 'partially_completed' : 'needs_verification';
+            assistantMsg.content = [patchReviewSummary, reason, '本轮已停止，未执行后续步骤。'].filter(Boolean).join('\n\n');
+            if (session.checkpoint === checkpoint) saveCheckpoint(reason, undefined, undefined, true);
+            else this.store.upsertSession(session, true);
+            this.onPresenceChange({ phase: 'needs_verification', statusText: reason, sessionId: session.id });
+            return session;
           }
           // No other tool, including a scripted fallback in the same batch, may retry a disputed send.
           if (tc.name === 'im_messenger' && (!steering.changed || imDispatches.some((entry) => !entry.verified)) &&

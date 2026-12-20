@@ -7008,7 +7008,8 @@ rl.on('line', (l) => {
     assert.match(convSrc, /onResolveDecisions/);
     assert.match(convSrc, /hunkDecisions/);
     assert.match(convSrc, /记住并永久放行/);
-    assert.match(orchSrc, /pendingApprovalResults/);
+    assert.match(orchSrc, /parseApprovalDecision/);
+    assert.match(orchSrc, /guardPatchApproval/);
     assert.match(orchSrc, /allow_persist/);
     console.log('PASS 114. Live per-hunk approval (Desktop modal + CLI y/n/a/c) and 3-state sandbox escalation work end-to-end');
   }

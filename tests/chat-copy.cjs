@@ -109,6 +109,29 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
     await select('.msg-user > div', prompt.slice(0, 5));
     await select('.steering-notes li > span:nth-child(2)', supplement.slice(0, 5));
     await select('.md-content p', '回复可以复');
+    for (let i = 0; i < 100 && !(await js("!!document.querySelector('.chat-copy-selection')")); i++)
+      await delay(15);
+    const point = await js(`(() => {
+      const rect=document.querySelector('.chat-copy-selection').getBoundingClientRect();
+      return { x:rect.x+rect.width/2,y:rect.y+rect.height/2 };
+    })()`);
+    const before = copied.length;
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
+        type,
+        ...point,
+        button: 'left',
+        buttons: type === 'mousePressed' ? 1 : 0,
+        clickCount: 1
+      });
+    }
+    for (let i = 0; i < 100 && copied.length === before; i++) await delay(15);
+    assert.deepEqual(copied.slice(before), ['回复可以复']);
+    assert.equal(await js('String(window.getSelection())'), '回复可以复');
+    await js('window.getSelection().removeAllRanges()');
+    for (let i = 0; i < 100 && (await js("!!document.querySelector('.chat-copy-selection')")); i++)
+      await delay(15);
+    assert.equal(await js("!!document.querySelector('.chat-copy-selection')"), false);
     await copy('[aria-label="复制提问"]', prompt);
     await copy('[aria-label="复制回复"]', reply);
     await copy('[aria-label="复制补充要求"]', supplement);

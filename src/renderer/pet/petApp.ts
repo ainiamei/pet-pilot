@@ -1,9 +1,10 @@
 import { actionFrame, parsePetActions, type PetActionId } from '../../shared/petActions';
 import { parsePetMotion } from '../../shared/petMotion';
 import { PetMotionPlayer } from '../shared/petMotionPlayer';
-import type { ApprovalRequest, PetPresenceState } from '../../shared/types';
+import type { PetPresenceState } from '../../shared/types';
 import { clipboardImageFiles, PastedImage, storePastedImage } from '../shared/pastedImages';
 import { WavVoiceRecorder } from '../shared/wavRecorder';
+import { bindCopy, createApprovalCard, updateText } from './approvalCard';
 
 declare global {
   interface Window {
@@ -42,14 +43,11 @@ let proactiveHideTimer: ReturnType<typeof setTimeout> | null = null;
 const agentNavBarEl = document.getElementById('agent-nav-bar')!;
 const agentPhaseIconEl = document.getElementById('agent-phase-icon')!;
 const agentStatusTextEl = document.getElementById('agent-status-text')!;
+bindCopy(document.querySelector<HTMLButtonElement>('#agent-copy-btn')!, () => agentStatusTextEl.textContent ?? '');
 const agentOpenWbBtn = document.getElementById('agent-open-wb-btn')!;
 const agentStopBtn = document.getElementById('agent-stop-btn')!;
 
-const approvalCardEl = document.getElementById('approval-card')!;
-const apprTitleEl = document.getElementById('appr-title')!;
-const apprDetailEl = document.getElementById('appr-detail')!;
-const apprAllowBtn = document.getElementById('appr-allow-btn')!;
-const apprDenyBtn = document.getElementById('appr-deny-btn')!;
+const showApproval = createApprovalCard(document.getElementById('approval-card')!);
 
 const dropFeedCardEl = document.getElementById('drop-feed-card')!;
 const dropSummaryEl = document.getElementById('drop-summary')!;
@@ -132,7 +130,7 @@ const state = {
   motion: 'idle',
   agentPhase: 'idle' as PetPresenceState['phase'],
   activeSessionId: '' as string,
-  pendingApproval: null as ApprovalRequest | null,
+  pendingApprovalId: undefined as string | undefined,
   droppedFiles: [] as string[],
 
   facing: 1,
@@ -230,7 +228,7 @@ function say(
     speechAiTagEl.textContent = `✨ ${activeChar().name} · 灵爪助手`;
     speakAloudIfEnabled(cleaned);
   }
-  if (speechTextEl.textContent !== cleaned) speechTextEl.textContent = cleaned;
+  updateText(speechTextEl, cleaned);
   bubbleEl.classList.remove('hidden');
 
   if (bubbleTimeout) clearTimeout(bubbleTimeout);
@@ -303,6 +301,14 @@ function doBackflipTrick(announce = true): void {
 
 // --- Dynamic Cross-Platform Click-Through Hit Testing ---
 let lastHitTestable = false;
+let selectingText = false;
+hudTopEl.addEventListener('mousedown', (event) => {
+  if (!(event.target instanceof Element) || !event.target.closest('.hud-text')) return;
+  if (event.button === 0) selectingText = true;
+  if (event.button === 0 || event.button === 2) window.pilotAPI?.setPetFocusNeeded(true);
+});
+window.addEventListener('mouseup', () => { selectingText = false; });
+window.addEventListener('blur', () => { selectingText = false; });
 function isPointInPetBody(clientX: number, clientY: number): boolean {
   const lx = clientX / viewScale;
   const ly = clientY / viewScale;
@@ -314,7 +320,7 @@ window.addEventListener('mousemove', (e) => {
   const target = e.target as HTMLElement | null;
   const onHud = Boolean(target && target.closest('.interactive-hud'));
   const onPet = isPointInPetBody(e.clientX, e.clientY);
-  const shouldHit = state.chatOpen || isPointerDragging || onHud || onPet;
+  const shouldHit = state.chatOpen || selectingText || isPointerDragging || onHud || onPet;
   if (shouldHit !== lastHitTestable) {
     lastHitTestable = shouldHit;
     window.pilotAPI?.setPetHitTestable(shouldHit);
@@ -720,9 +726,6 @@ agentOpenWbBtn.addEventListener('click', () => {
 bubbleOpenWbBtn.addEventListener('click', () => {
   window.pilotAPI?.openWorkbench('tasks', bubbleSessionId ?? state.activeSessionId);
 });
-speechTextEl.addEventListener('mousedown', (event) => {
-  if (event.button === 0) window.pilotAPI?.setPetFocusNeeded(true);
-});
 bubbleTakeoverOpen.addEventListener('click', async () => {
   if (!takeover) return;
   const result = await window.pilotAPI?.reopenCheckpointPage(takeover.sessionId, takeover.messageId);
@@ -751,17 +754,6 @@ proactiveRunBtn.addEventListener('click', () => {
 proactiveCloseBtn.addEventListener('click', () => {
   pendingProactivePrompt = '';
   proactivePillEl.classList.add('hidden');
-});
-
-apprAllowBtn.addEventListener('click', () => {
-  if (state.pendingApproval) {
-    window.pilotAPI?.resolveApproval(state.pendingApproval.id, true);
-  }
-});
-apprDenyBtn.addEventListener('click', () => {
-  if (state.pendingApproval) {
-    window.pilotAPI?.resolveApproval(state.pendingApproval.id, false);
-  }
 });
 
 function applySettingsToPet(settings: any): void {
@@ -810,10 +802,14 @@ function applySettingsToPet(settings: any): void {
 // Subscribe to Main Process IPC
 // Startup tips always yield to an active conversation, approval or error.
 let receivedPetSettings = false;
+let receivedPresence = false;
 window.pilotAPI?.getInitState().then((init: unknown) => {
+  if (!receivedPresence && init && typeof init === 'object' && 'presence' in init) {
+    state.pendingApprovalId = showApproval(init.presence);
+  }
   if (receivedPetSettings || !init || typeof init !== 'object' || !('settings' in init)) return;
   applySettingsToPet(init.settings);
-  if (state.chatOpen || petSubmitting || state.pendingApproval || state.agentPhase !== 'idle' ||
+  if (state.chatOpen || petSubmitting || state.pendingApprovalId || state.agentPhase !== 'idle' ||
       !bubbleEl.classList.contains('hidden')) return;
   say(`你好呀！我是灵爪超级助手「${activeChar().name}」，按住 Option 或 Alt 单击我就能下达任务，也可以直接拖入文件。`, 5200);
 }).catch(() => {
@@ -827,6 +823,7 @@ window.pilotAPI?.onSettingsUpdate((settings: any) => {
 });
 
 window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
+  receivedPresence = true;
   state.agentPhase = presence.phase;
   if (presence.sessionId) {
     state.activeSessionId = presence.sessionId;
@@ -836,7 +833,11 @@ window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
       chatSessionId = presence.sessionId;
     }
   }
-  state.pendingApproval = presence.pendingApproval || null;
+  const previousApproval = state.pendingApprovalId;
+  state.pendingApprovalId = showApproval(presence);
+  if (state.pendingApprovalId && state.pendingApprovalId !== previousApproval && state.jumpY === 0) {
+    state.jumpVy = 220;
+  }
   takeover = presence.phase === 'awaiting_user' && presence.sessionId && presence.takeoverMessageId
     ? { sessionId: presence.sessionId, messageId: presence.takeoverMessageId } : undefined;
   bubbleTakeoverOpen.classList.toggle('hidden', !takeover || !presence.takeoverTargetAvailable);
@@ -858,7 +859,7 @@ window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
       computer_use: '🧭'
     };
     agentPhaseIconEl.textContent = icons[presence.phase] || '⚡';
-    agentStatusTextEl.textContent = presence.statusText || '正在执行任务…';
+    updateText(agentStatusTextEl, presence.statusText || '正在执行任务…');
   } else if (hasRealtime) {
     const rtIcons: Record<string, string> = {
       listening: '🎙️',
@@ -874,10 +875,10 @@ window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
     };
     const rp = presence.realtimeVoicePhase || 'listening';
     agentPhaseIconEl.textContent = rtIcons[rp] || '🎙️';
-    agentStatusTextEl.textContent = rtLabels[rp] || '实时屏幕伴读中…';
+    updateText(agentStatusTextEl, rtLabels[rp] || '实时屏幕伴读中…');
   } else if (parallelCnt > 0) {
     agentPhaseIconEl.textContent = '🐝';
-    agentStatusTextEl.textContent = `${parallelCnt} 个 Worktree 并行研发中…`;
+    updateText(agentStatusTextEl, `${parallelCnt} 个 Worktree 并行研发中…`);
   }
 
   recBadgeEl.classList.toggle('hidden', !presence.isRecordingDemo);
@@ -886,27 +887,21 @@ window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
   if (workers.length > 0) {
     const doneCnt = workers.filter((w) => w.status === 'done' || w.status === 'error').length;
     const pct = Math.round((doneCnt / workers.length) * 100);
-    swarmTitleEl.textContent = `🐝 多智能体并行协同 (${doneCnt}/${workers.length})`;
+    updateText(swarmTitleEl, `🐝 多智能体并行协同 (${doneCnt}/${workers.length})`);
     swarmFillEl.style.width = `${pct}%`;
-    swarmWorkersEl.innerHTML = workers
-      .map((w) => {
-        const icon = w.status === 'done' ? '✓' : w.status === 'error' ? '✕' : '⏳';
-        return `<span class="swarm-chip">${icon} ${w.title}</span>`;
-      })
-      .join('');
+    workers.forEach((worker, index) => {
+      const icon = worker.status === 'done' ? '✓' : worker.status === 'error' ? '✕' : '⏳';
+      const chip = swarmWorkersEl.children[index] ?? document.createElement('span');
+      if (!chip.parentNode) {
+        chip.className = 'swarm-chip hud-text';
+        swarmWorkersEl.append(chip);
+      }
+      updateText(chip, `${icon} ${worker.title}`);
+    });
+    while (swarmWorkersEl.childElementCount > workers.length) swarmWorkersEl.lastElementChild?.remove();
     swarmBarEl.classList.remove('hidden');
   } else {
     swarmBarEl.classList.add('hidden');
-  }
-
-  if (presence.phase === 'approval_needed' && presence.pendingApproval) {
-    apprTitleEl.textContent = `⚠️ ${presence.pendingApproval.title}`;
-    apprDetailEl.textContent = presence.pendingApproval.detail;
-    approvalCardEl.classList.remove('hidden');
-    if (state.jumpY === 0) state.jumpVy = 220;
-    window.pilotAPI?.setPetHitTestable(true);
-  } else {
-    approvalCardEl.classList.add('hidden');
   }
 });
 

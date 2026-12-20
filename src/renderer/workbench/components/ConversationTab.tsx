@@ -24,6 +24,7 @@ import { SteeringReceipts } from './SteeringReceipts';
 import { TurnQueue } from './TurnQueue';
 import { CommandPanel, commandOutcome, ResponseStatus, TurnProgress, TurnWaitTimes } from './TurnProgress';
 import { hasTextSelection } from './textSelection';
+import { ChatSelection } from './ChatSelection';
 
 function GeneratedImage({ sessionId, file }: { sessionId: string; file: string }) {
   const [src, setSrc] = useState<string>();
@@ -363,7 +364,37 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     replace: prompt => updateDraft({ prompt, error: '' })
   });
   const currentPresence = presence.sessionId === currentSessionId ? presence : undefined;
-  const approval = currentPresence?.phase === 'approval_needed' ? currentPresence.pendingApproval : undefined;
+  const waiting = presence.phase === 'approval_needed' && presence.pendingApproval?.sessionId === presence.sessionId
+    ? presence.pendingApproval : undefined;
+  const approval = currentPresence ? waiting : undefined;
+  const approvalCard = useRef<HTMLDivElement>(null);
+  const pendingReview = useRef<string | undefined>(undefined);
+  const [submittingApproval, setSubmittingApproval] = useState<string>();
+  const approvalBusy = !!approval && submittingApproval === approval.id;
+  const submitApproval = async (id: string, approved: boolean,
+    options?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, unknown> }) => {
+    if (pendingReview.current === id || approval?.id !== id) return false;
+    pendingReview.current = id;
+    setSubmittingApproval(id);
+    try {
+      const received = await window.pilotAPI.resolveApproval(id, approved, options);
+      if (!received) flashBanner('审批已处理、已过期或内容有误，请核对当前操作。');
+      return received;
+    } catch {
+      flashBanner('未能确认审批结果，请先核对当前操作。');
+      return false;
+    } finally {
+      if (pendingReview.current === id) {
+        pendingReview.current = undefined;
+        setSubmittingApproval(undefined);
+      }
+    }
+  };
+  useLayoutEffect(() => {
+    if (!reviewApprovalId || reviewApprovalId === approval?.id) return;
+    setReviewApprovalId(null);
+    setReviewPatchText(null);
+  }, [approval?.id, reviewApprovalId]);
   const activeWorkers = currentPresence?.swarmWorkers ?? [];
   const runStatusText = approval ? '等待你的审批' : (isBusy && currentPresence?.statusText) ||
     (latestTurn?.content ? '正在回复…' : '正在准备回复…');
@@ -409,6 +440,18 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     if (viewport) viewport.scrollTop = viewport.scrollHeight;
   };
   useLayoutEffect(followLatest, [currentSessionId]);
+  const requestedApproval = useRef<string | undefined>(undefined);
+  const showApproval = () => {
+    const card = approvalCard.current;
+    if (!card) return;
+    card.scrollIntoView({ block: card.clientHeight > (scroller.current?.clientHeight ?? 0) ? 'start' : 'nearest' });
+    card.focus({ preventScroll: true });
+  };
+  useLayoutEffect(() => {
+    if (!requestedApproval.current) return;
+    if (requestedApproval.current === approval?.id) showApproval();
+    requestedApproval.current = undefined;
+  }, [currentSessionId, approval?.id]);
   const find = useChatFind({ session: currentSession, scroller, composerInput, jump, onJumpHandled });
   const anchorId = model.branchAnchor?.sessionId === currentSessionId ? model.branchAnchor?.messageId : undefined;
   useLayoutEffect(() => {
@@ -452,6 +495,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       <header className="wb-topbar conversation-header">
         <div className="topbar-start">
           {toolbarNavigation}
+          <ChatSelection key={currentSessionId} scroller={scroller} notify={flashBanner} />
           <div className="topbar-title">
             <span title={currentSession?.title}>{currentSession?.title || '新聊天'}</span>
             {saveBanner && <span className="phase-badge" role="status">{saveBanner}</span>}
@@ -489,9 +533,12 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       )}
       {runningElsewhere && (
         <div className="workbench-context-note">
-          <span>另一会话正在执行</span>
-          <button type="button" className="link-btn" onClick={() => setCurrentSessionId(presence.sessionId!)}>
-            查看运行中的会话
+          <span role="status">{waiting ? '另一会话正在等待你的审批' : '另一会话正在执行'}</span>
+          <button type="button" className="link-btn" onClick={() => {
+            requestedApproval.current = waiting?.id;
+            setCurrentSessionId(presence.sessionId!);
+          }}>
+            {waiting ? '查看待审批操作' : '查看运行中的会话'}
           </button>
         </div>
       )}
@@ -820,9 +867,13 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         {(pendingTurn || (scheduledTurn && latestTurn?.runStatus !== 'running')) && <div className="msg-block">
           <ResponseStatus text={submitPending ? '正在提交…' : '正在准备回复…'} />
         </div>}
-        {approval && <div className="inline-approval" aria-label="操作审批">
-          <div>
-            <strong>{approval.title}</strong>
+        {approval && <div key={approval.id} ref={approvalCard} tabIndex={-1} role="group"
+          className="inline-approval" aria-label="操作审批" aria-busy={approvalBusy}>
+          <div className="approval-body">
+            <div className="approval-heading">
+              <strong>{approval.title}</strong>
+              <CopyMessage text={approval.title + '\n' + approval.detail} label="复制审批详情" notify={flashBanner} />
+            </div>
             <div className="approval-detail">{approval.detail}</div>
           </div>
           <div className="approval-actions">
@@ -830,6 +881,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
               <button
                 type="button"
                 className="btn btn-primary"
+                disabled={approvalBusy}
                 onClick={() => {
                   setReviewOrigin(undefined);
                   setReviewApprovalId(approval.id);
@@ -839,7 +891,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 🔍 逐块审阅 ({approval.hunkCount || 1} 处)
               </button>
             )}
-            <button type="button" className={approval.patchText ? 'btn' : 'btn btn-primary'} onClick={() => void window.pilotAPI.resolveApproval(approval.id, true)}>
+            <button type="button" disabled={approvalBusy} className={approval.patchText ? 'btn' : 'btn btn-primary'} onClick={() => void submitApproval(approval.id, true)}>
               {approval.patchText ? '全部批准' : approval.sandboxEscalation ? '仅本次提权放行' : '批准执行'}
             </button>
             {approval.rememberPrefix && (
@@ -847,17 +899,22 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 type="button"
                 className="btn"
                 title={`将前缀 "${approval.rememberPrefix}" 加入项目 ExecPolicy 白名单`}
-                onClick={() => void window.pilotAPI.resolveApproval(approval.id, true, { rememberPrefix: true })}
+                disabled={approvalBusy}
+                onClick={() => void submitApproval(approval.id, true, { rememberPrefix: true })}
               >
                 {approval.sandboxEscalation ? `记住并永久放行 (${approval.rememberPrefix})` : `批准并记住 (${approval.rememberPrefix})`}
               </button>
             )}
-            <button type="button" className="btn btn-danger" onClick={() => void window.pilotAPI.resolveApproval(approval.id, false)}>拦截</button>
+            <button type="button" disabled={approvalBusy} className="btn btn-danger" onClick={() => void submitApproval(approval.id, false)}>拦截</button>
           </div>
         </div>}
       </div>
-      {awayFromTail && <button type="button" className="chat-jump" onClick={() => { find.close(); followLatest(); }}>
-        <WorkbenchIcon name="down" /> 回到最新
+      {awayFromTail && <button type="button" className="chat-jump" onClick={() => {
+        find.close();
+        if (approval) showApproval();
+        else followLatest();
+      }}>
+        <WorkbenchIcon name="down" /> {approval ? '查看待审批操作' : '回到最新'}
       </button>}
       </div>
       <div className="composer-wrap chat-composer">
@@ -1270,13 +1327,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         }}
         onResolveDecisions={
           reviewApprovalId
-            ? async (decisions) => {
-                const targetId = reviewApprovalId;
-                setReviewApprovalId(null);
-                setReviewPatchText(null);
-                await window.pilotAPI.resolveApproval(targetId, true, { hunkDecisions: decisions });
-                flashBanner('✅ 已提交逐块审批决定，代理继续执行…');
-              }
+            ? (decisions) => submitApproval(reviewApprovalId, true, { hunkDecisions: decisions })
             : undefined
         }
         onApplied={(res) => {
