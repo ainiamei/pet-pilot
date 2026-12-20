@@ -8,16 +8,19 @@ const path = require('node:path');
 const { setTimeout: wait } = require('node:timers/promises');
 const { buildSync } = require('esbuild');
 
-async function until(read, timeout = 10000) {
+async function until(read, timeout = 10000, stage = 'Chrome fixture') {
   const stop = Date.now() + timeout;
+  let lastError;
   do {
     try {
       const value = await read();
       if (value) return value;
-    } catch {}
+    } catch (error) {
+      lastError = error;
+    }
     await wait(150);
   } while (Date.now() < stop);
-  throw new Error('Chrome fixture did not become ready');
+  throw new Error(`${stage} did not become ready within ${timeout}ms`, { cause: lastError });
 }
 
 class DevTools {
@@ -115,8 +118,19 @@ async function run() {
     devtools = new DevTools(version.webSocketDebuggerUrl);
     await devtools.ready();
     const targets = async () => (await devtools.call('Target.getTargets')).targetInfos;
-    const worker = await until(async () => (await targets()).find(({ url, type }) => type === 'service_worker' &&
-      url.startsWith('chrome-extension://') && url.endsWith('/worker.js')));
+    // On a cold Windows runner DevTools can open before the unpacked
+    // extension registers. Only startup gets extra time, never a user action.
+    const started = Date.now();
+    const worker = await until(
+      async () =>
+        (await targets()).find(
+          ({ url, type }) =>
+            type === 'service_worker' && url.startsWith('chrome-extension://') && url.endsWith('/worker.js')
+        ),
+      45000,
+      'PetPilot extension worker'
+    );
+    console.log(`PetPilot extension worker ready after ${Date.now() - started}ms`);
     const popupTarget = await devtools.call('Target.createTarget', { url: new URL('/popup.html', worker.url).href });
     const popup = await devtools.attach(popupTarget.targetId);
     await until(() => devtools.eval(popup, 'document.readyState === "complete"'));
