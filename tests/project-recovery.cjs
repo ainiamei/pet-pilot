@@ -84,6 +84,117 @@ module.exports = function register({ test, scratch, orchestrate }) {
     return { file, read, writes, config, job, disconnect, resume };
   }
 
+  test('17. resume preserves an all-skipped result without reusing it as a pass or relaunching it', async ({
+    browser
+  }) => {
+    const run = fixture(browser);
+    fs.writeFileSync(run.file('package.json'), run.config('node --test sample.cjs'));
+    fs.writeFileSync(
+      run.file('sample.cjs'),
+      [
+        "const test = require('node:test');",
+        "require('node:fs').appendFileSync('attempts.txt', 'suite\\n');",
+        "test.skip('disabled', () => require('node:assert/strict').fail());"
+      ].join('\n')
+    );
+    const saved = await run.disconnect([verify('test')], '请运行 npm test。');
+    const [receipt] = saved.checkpoint.project.receipts;
+    assert.equal(receipt.exitCode, 0);
+    assert.equal(receipt.status, 'failed');
+    assert.equal(receipt.tests.skipped, 1);
+    assert.equal(receipt.tests.passed, 0);
+    assert.deepEqual(saved.terminalLogs[0].tests, receipt.tests);
+    assert.equal(run.read('attempts.txt'), 'suite\n');
+    const result = await run.resume(saved, [custom('npm run test')]);
+    assert.equal(run.read('attempts.txt'), 'suite\n');
+    const reply = last(result);
+    assert.notEqual(reply.runStatus, 'completed', reply.content);
+    assert.doesNotMatch(reply.content, /已经全部通过/);
+    const [row] = reply.projectChecks;
+    assert.equal(row.status, 'failed');
+    assert.deepEqual(row.tests, receipt.tests);
+    assert.ok(result.checkpoint);
+    assert.equal(result.terminalLogs.length, 1);
+  });
+
+  test('17. a cancelled runner exiting nonzero cannot license a source rewrite on resume', async ({
+    browser
+  }) => {
+    const run = fixture(browser);
+    fs.writeFileSync(run.file('package.json'), run.config('node --test sample.cjs'));
+    fs.writeFileSync(
+      run.file('sample.cjs'),
+      [
+        "require('node:fs').appendFileSync('attempts.txt', require('./answer.cjs') + '\\n');",
+        "require('node:test')('cancelled', () => new Promise(() => {}));"
+      ].join('\n')
+    );
+    const saved = await run.disconnect([patch(41), verify('test')]);
+    const [receipt] = saved.checkpoint.project.receipts;
+    assert.equal(receipt.exitCode, 1);
+    const result = await run.resume(saved, [readSource, edit(41, 42), verify('test')]);
+    assert.deepEqual(run.writes, ['answer.cjs']);
+    assert.equal(receipt.tests.cancelled, 1);
+    assert.equal(receipt.tests.failed, 0);
+    assert.equal(run.read('answer.cjs'), source(41) + '\n');
+    assert.equal(run.read('attempts.txt'), '41\n');
+    assert.notEqual(last(result).runStatus, 'completed');
+    assert.ok(result.checkpoint);
+  });
+
+  test('17. a hidden failure with exit zero can be repaired on resume and must earn a fresh pass', async ({
+    browser
+  }) => {
+    const run = fixture(browser);
+    fs.writeFileSync(run.file('package.json'), run.config('node wrapper.cjs sample.cjs'));
+    // Spawn the real runner but intentionally do not relay its exit code.
+    fs.writeFileSync(
+      run.file('wrapper.cjs'),
+      [
+        "const { spawnSync } = require('node:child_process');",
+        "spawnSync(process.execPath, ['--test', '--test-reporter=tap', process.argv[2]], { stdio: 'inherit' });"
+      ].join('\n')
+    );
+    fs.writeFileSync(
+      run.file('sample.cjs'),
+      [
+        "require('node:test')('answer', () => {",
+        "  const answer = require('./answer.cjs');",
+        "  require('node:fs').appendFileSync('attempts.txt', answer + '\\n');",
+        "  require('node:assert/strict').equal(answer, 42, 'answer must equal 42');",
+        '});'
+      ].join('\n')
+    );
+    const saved = await run.disconnect([patch(41), verify('test')]);
+    const [receipt] = saved.checkpoint.project.receipts;
+    assert.equal(receipt.exitCode, 0);
+    assert.equal(receipt.status, 'failed');
+    assert.equal(receipt.tests.failed, 1);
+    assert.equal(run.read('attempts.txt'), '41\n');
+    let diagnostics;
+    const result = await run.resume(saved, [
+      (messages) => {
+        diagnostics = JSON.stringify(messages);
+        return readSource;
+      },
+      edit(41, 42),
+      verify('test')
+    ]);
+    assert.match(diagnostics, /answer must equal 42/);
+    assert.equal(run.read('attempts.txt'), '41\n42\n');
+    assert.deepEqual(run.writes, ['answer.cjs', 'answer.cjs']);
+    assert.equal(run.read('answer.cjs'), source(42) + '\n');
+    const reply = last(result);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(reply.projectChecks.length, 1);
+    const [row] = reply.projectChecks;
+    assert.equal(row.status, 'passed');
+    assert.equal(row.exitCode, 0);
+    assert.equal(row.tests.passed, 1);
+    assert.equal(row.tests.failed, 0);
+    assert.equal(result.checkpoint, undefined);
+  });
+
   test('17. a resumed verification batch runs only the check without a receipt', async ({ browser }) => {
     const run = fixture(browser);
     fs.writeFileSync(run.file('answer.cjs'), source(42) + '\n');

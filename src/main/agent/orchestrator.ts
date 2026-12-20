@@ -127,6 +127,7 @@ import { mailAccountIdentity } from '../connectors/mailConnector';
 import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
+import { maskedTestFailure, verifiedTestReply } from './testOutcome';
 import { type CheckEvent, ProjectVerification } from './projectVerification';
 import { failureMessages, prepareProjectRepair, priorEdits, projectPath } from './projectEvidence';
 import { recordPlannedEdits, verifyRemovals } from './editEvidence';
@@ -2946,6 +2947,9 @@ ${session.rollingSummary}` });
             assistantMsg.content += streamRes.content;
             assistantMsg.firstTokenMs ??= Date.now() - assistantMsg.createdAt;
           }
+          if (status === 'completed' && projectChecks.length) {
+            assistantMsg.content = verifiedTestReply(assistantMsg.content, projectChecks);
+          }
           if (assistantMsg.harnessBrowserProfile && this.browserEngine.isUsingExternalCdp()) {
             delete assistantMsg.harnessBrowserProfile;
           }
@@ -3600,8 +3604,9 @@ ${session.rollingSummary}` });
                     entry.messageId === assistantMsg.id && entry.toolIndex === toolIndex && entry.toolId === tc.id);
                   if (!project.record({ ...event, log, edited: event.status === 'pending' ? priorEdits(checkpoint) : undefined })) return false;
                   publishProjectChecks();
-                  if (event.status === 'failed' && (event.exitCode === undefined || event.detail)) projectRetryBlocked = true;
-                  if (recorded && tc.name === 'run_shell' && event.exitCode !== undefined && !event.detail) {
+                  const failedAssertion = maskedTestFailure(event);
+                  if (event.status === 'failed' && (event.exitCode === undefined || (event.detail && !failedAssertion))) projectRetryBlocked = true;
+                  if (recorded && tc.name === 'run_shell' && event.exitCode !== undefined && (!event.detail || failedAssertion)) {
                     recorded.status = 'verified';
                   }
                   saveCheckpoint(undefined, undefined, undefined, true);
@@ -3621,6 +3626,7 @@ ${session.rollingSummary}` });
                 osDriver: this.osDriver,
                 somAnnotator: this.somAnnotator,
                 browserEngine: this.browserEngine,
+                requireEveryTest: project.requireEveryTest,
                 verificationDisposition: (dir, command) => {
                   if ((resume || recoveredModelRound) && !project.singleScript) return project.disposition(dir, command);
                   // Preflight the entire resolved batch before it can publish plans or begin the first check.

@@ -462,8 +462,8 @@ export class CodexAppServer {
             {
               workspaceDir: cwd,
               runCommand: async (command) => {
-                const r = await sh.runCommand(command, cwd, cwd, { mode: 'workspace-write', allowNetwork: true });
-                return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+                const r = await sh.runCommand(command, cwd, cwd, { mode: 'workspace-write', allowNetwork: true, collectTests: true });
+                return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs, tests: r.tests };
               }
             }
           );

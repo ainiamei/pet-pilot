@@ -98,7 +98,19 @@ export interface ScreenActionRecord {
   semanticDump?: string;
 }
 
+/** Counts reported by a test runner, independent of the parent process exit code. */
+export interface TestSummary {
+  passed: number;
+  failed: number;
+  skipped: number;
+  todo: number;
+  cancelled: number;
+  total: number;
+  incomplete?: boolean;
+}
+
 export interface TerminalLogRecord {
+  tests?: TestSummary;
   id: string;
   messageId?: string;
   toolId?: string;
@@ -242,6 +254,7 @@ export interface ChatThinkingBlock {
 }
 
 export interface ProjectCheck {
+  tests?: TestSummary;
   label: string;
   status: 'pending' | 'passed' | 'failed' | 'stale' | 'missing';
   exitCode?: number;
@@ -1001,6 +1014,7 @@ export interface ParallelTaskItem {
   autoTestHeal: boolean;
   testCommand?: string;
   testPassed?: boolean;
+  lastCheck?: ProjectCheck;
   testedTree?: string;
   lastTestOutput?: string;
   healAttempts: number;

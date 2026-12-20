@@ -103,6 +103,175 @@ module.exports = function registerProjectTests({ test, scratch, orchestrate }) {
     assert.equal(right.projectChecks.length, 1);
   });
 
+  function checkTests(reply, expected, state, exitCode = 0) {
+    const checks = reply.projectChecks.filter((row) => row.label === '自动化测试');
+    assert.equal(checks.length, 1, JSON.stringify(reply.projectChecks));
+    const [check] = checks;
+    assert.equal(check.exitCode, exitCode, JSON.stringify(check));
+    assert.equal(check.status, state, JSON.stringify(check));
+    assert.ok(check.tests, 'missing test summary');
+    const counts = { passed: 0, failed: 0, skipped: 0, todo: 0, cancelled: 0, ...expected };
+    for (const [key, value] of Object.entries(counts)) assert.equal(check.tests[key], value, key);
+    assert.equal(
+      check.tests.total,
+      Object.values(counts).reduce((sum, n) => sum + n, 0)
+    );
+    assert.ok(!check.tests.incomplete);
+    assert.doesNotMatch(reply.content, /全部测试通过/);
+    return check.tests;
+  }
+
+  for (const [scenario, body, invocation, request, counts] of [
+    [
+      'all skipped through the shell',
+      "test.skip('not yet supported', () => assert.fail());",
+      command('node --test sample.cjs'),
+      '请运行 node --test sample.cjs。',
+      { skipped: 1 }
+    ],
+    [
+      'only TODO through project verification',
+      "test.todo('implement the check');",
+      verify('test'),
+      '请运行 npm test。',
+      { todo: 1 }
+    ],
+    [
+      'a passing build followed by skipped tests',
+      "test.skip('unavailable on this machine', () => assert.fail());",
+      verify('build', 'test'),
+      '运行 npm run build，然后运行 npm test。',
+      { skipped: 1 }
+    ]
+  ]) {
+    test('17. reject a zero exit with ' + scenario, async ({ browser }) => {
+      const { file, read, job } = fixture(browser, { test: 'node --test sample.cjs' });
+      fs.writeFileSync(
+        file('sample.cjs'),
+        [
+          "const test = require('node:test');",
+          "const assert = require('node:assert/strict');",
+          "require('node:fs').appendFileSync('attempts.txt', 'run\\n');",
+          body
+        ].join('\n')
+      );
+      const result = await job([invocation, ...stop]).run('safe_code', request);
+      const reply = last(result);
+      assert.equal(read('attempts.txt'), 'run\n');
+      assert.notEqual(reply.runStatus, 'completed', reply.content);
+      const tests = checkTests(reply, counts, 'failed');
+      assert.equal(reply.toolCalls[0].status, 'error');
+      const receipt = result.checkpoint.project.receipts.find((row) => row.kind === 'test');
+      assert.equal(receipt.status, 'failed');
+      assert.deepEqual(receipt.tests, tests);
+      if (invocation[0][1].checks?.includes('build')) {
+        const build = reply.projectChecks.find((row) => row.label === '项目构建');
+        assert.equal(build.status, 'passed');
+        assert.equal(build.tests, undefined);
+        assert.equal(reply.runStatus, 'partially_completed');
+      }
+    });
+  }
+
+  for (const strict of [false, true]) {
+    const policy = strict ? 'rejects omissions when expressly forbidden' : 'reports skipped and TODO cases';
+    test('17. a real passing test with omissions ' + policy, async ({ browser }) => {
+      const { file, read, job } = fixture(browser, { test: 'node --test sample.cjs' });
+      fs.writeFileSync(
+        file('sample.cjs'),
+        [
+          "const test = require('node:test');",
+          "const assert = require('node:assert/strict');",
+          "test('computed', () => {",
+          "  assert.equal(require('./answer.cjs'), 1);",
+          "  require('node:fs').appendFileSync('attempts.txt', 'checked\\n');",
+          '});',
+          "test.skip('disabled', () => assert.fail());",
+          "test.todo('future');"
+        ].join('\n')
+      );
+      const request = strict ? '请运行 npm test。不要跳过任何测试用例。' : '请运行 npm test。';
+      const result = await job([verify('test'), ...stop]).run('safe_code', request);
+      const reply = last(result);
+      assert.equal(read('attempts.txt'), 'checked\n');
+      checkTests(reply, { passed: 1, skipped: 1, todo: 1 }, strict ? 'failed' : 'passed');
+      if (strict) {
+        assert.notEqual(reply.runStatus, 'completed', reply.content);
+        assert.ok(result.checkpoint);
+        return;
+      }
+      assert.equal(reply.runStatus, 'completed', reply.content);
+      assert.match(reply.content, /跳过/);
+      assert.match(reply.content, /待办|TODO/i);
+      assert.equal(result.checkpoint, undefined);
+    });
+  }
+
+  test('17. a cancelled test stays distinct from a skipped case and retains the actual nonzero exit', async ({
+    browser
+  }) => {
+    const { file, job } = fixture(browser);
+    fs.writeFileSync(
+      file('sample.cjs'),
+      [
+        "const test = require('node:test');",
+        "test('completed', () => {});",
+        // Nothing keeps the event loop alive. Node cancels this pending test before exiting.
+        "test('cancelled', () => new Promise(() => {}));"
+      ].join('\n')
+    );
+    const result = await job([command('node --test sample.cjs'), ...stop]).run(
+      'safe_code',
+      '请运行 node --test sample.cjs。'
+    );
+    const reply = last(result);
+    assert.notEqual(reply.runStatus, 'completed', reply.content);
+    assert.equal(result.terminalLogs[0].exitCode, 1);
+    checkTests(reply, { passed: 1, cancelled: 1 }, 'failed', 1);
+  });
+
+  test('17. a failed suite in the omitted middle of stdout is not cleared by a later pass or exit zero', async ({
+    browser
+  }) => {
+    const { file, read, job } = fixture(browser, { test: 'node wrapped.cjs' });
+    for (const expected of [42, 1]) {
+      fs.writeFileSync(
+        file('sample-' + expected + '.cjs'),
+        [
+          "const test = require('node:test');",
+          "test('actual value', () => {",
+          "  require('node:fs').appendFileSync('attempts.txt', '" + expected + "\\n');",
+          "  require('node:assert/strict').equal(require('./answer.cjs'), " + expected + ');',
+          '});'
+        ].join('\n')
+      );
+    }
+    // Model a wrapper running two independent suites that only returns the last exit status.
+    fs.writeFileSync(
+      file('wrapped.cjs'),
+      [
+        "const { spawnSync } = require('node:child_process');",
+        'function check(name) {',
+        "  console.log('noise'.repeat(4000));",
+        "  return spawnSync(process.execPath, ['--test', '--test-reporter=tap', name], { stdio: 'inherit' }).status;",
+        '}',
+        "require('node:assert/strict').equal(check('sample-42.cjs'), 1);",
+        "process.exitCode = check('sample-1.cjs');"
+      ].join('\n')
+    );
+    const result = await job([command('npm test'), ...stop]).run('safe_code', '请运行 npm test。');
+    const reply = last(result);
+    assert.equal(read('attempts.txt'), '42\n1\n');
+    assert.equal(result.terminalLogs.length, 1);
+    assert.equal(result.terminalLogs[0].exitCode, 0);
+    assert.match(result.terminalLogs[0].output, /已省略中间输出/);
+    assert.notEqual(reply.runStatus, 'completed', reply.content);
+    const tests = checkTests(reply, { passed: 1, failed: 1 }, 'failed');
+    assert.equal(reply.toolCalls[0].status, 'error');
+    assert.deepEqual(result.checkpoint.project.receipts[0].tests, tests);
+    assert.deepEqual(result.terminalLogs[0].tests, tests);
+  });
+
   test('17. a placeholder test script exiting zero does not count as test evidence', async ({ browser }) => {
     const { job } = fixture(browser, { test: 'echo success' });
     const result = await job([command('npm test'), ...stop]).run('safe_code', '请运行 npm test。');

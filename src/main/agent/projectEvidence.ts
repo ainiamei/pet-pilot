@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import * as path from 'node:path';
+import { testCounts } from '../../shared/testEvidence';
 import type { AgentSession, ProjectReceipt, TaskCheckpoint, TerminalLogRecord } from '../../shared/types';
 import { sanitizeCommandText } from './commandOutput';
 import { projectDirectory, scriptName } from './projectContext';
@@ -126,6 +127,7 @@ export function terminalDigest(log: TerminalLogRecord) {
     log.cwd,
     log.command,
     log.exitCode,
+    ...(log.tests === undefined ? [] : [log.tests]),
     log.output
   ]);
 }
@@ -176,7 +178,14 @@ export function failureMessages(session: AgentSession, receipts: ProjectReceipt[
       {
         role: 'tool',
         tool_call_id: id,
-        content: '上次' + receipt.label + '失败，退出码 ' + log.exitCode + '\n' + output
+        content:
+          '上次' +
+          receipt.label +
+          '失败，退出码 ' +
+          log.exitCode +
+          (receipt.tests ? '\n' + testCounts(receipt.tests) : '') +
+          '\n' +
+          output
       }
     ];
   });

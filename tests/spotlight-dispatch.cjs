@@ -323,6 +323,64 @@ async function check() {
   console.log(
     'PASS 6. Retries preserve a live turn and completion without an assistant receipt stays unverified'
   );
+  const selected = () => js('document.getSelection().toString()');
+  const selectStreamingResult = async (id) => {
+    enqueue = () => receipt(id);
+    await submit(id);
+    assert.equal((await waitFor(/已排队/)).body, '');
+    assert.equal(await selected(), '');
+    session(message(id, 'running', '这段文字可复制'));
+    assert.equal((await waitFor(/正在执行/)).body, '这段文字可复制');
+    await js(`{
+      const text = document.getElementById('result-body').firstChild;
+      document.getSelection().setBaseAndExtent(text, text.length, text, 2);
+    }`);
+    assert.equal(await selected(), '文字可复制');
+  };
+  await selectStreamingResult('stream');
+  session(message('stream', 'running', '这段文字可复制，仍在输出'));
+  assert.equal((await state()).body, '这段文字可复制，仍在输出');
+  assert.equal(await selected(), '文字可复制');
+  const final = '这段文字可复制，仍在输出。已结束。';
+  session(message('stream', 'answered', final));
+  const answer = await waitFor(/已回答/);
+  assert.equal(answer.body, final);
+  assert.doesNotMatch(answer.hide, /自动收起/);
+  assert.equal(await selected(), '文字可复制');
+  await js("document.getElementById('copy-result-btn').click()");
+  for (let i = 0; i < 100 && copied.at(-1) !== final; i++) await delay(10);
+  assert.equal(copied.at(-1), final);
+  await selectStreamingResult('stop-selection');
+  queue('stop-selection', 'cancelled');
+  await waitFor(/已停止/);
+  assert.equal(await selected(), '文字可复制');
+  await selectStreamingResult('failed-selection');
+  session(message('failed-selection', 'running', '重试中'));
+  assert.match((await state()).hide, /取消选中/);
+  session(message('failed-selection', 'running', '这段文字可复制'));
+  assert.equal((await state()).hide, '');
+  session(message('failed-selection', 'failed', '请求失败'));
+  assert.match((await waitFor(/执行中断/)).hide, /取消选中/);
+  await js("document.getElementById('copy-result-btn').click()");
+  for (let i = 0; i < 100 && copied.at(-1) !== '请求失败'; i++) await delay(10);
+  assert.equal(copied.at(-1), '请求失败');
+  assert.equal(await selected(), '文字可复制');
+  await js('document.getSelection().removeAllRanges()');
+  for (let i = 0; i < 100 && (await state()).body !== '请求失败'; i++) await delay(10);
+  assert.equal((await state()).body, '请求失败');
+  await selectStreamingResult('old-selection');
+  session(message('old-selection', 'completed', '旧任务改写了内容'));
+  await waitFor(/已完成/);
+  assert.equal(await selected(), '文字可复制');
+  await selectStreamingResult('new-selection');
+  session(message('new-selection', 'completed', '这段文字可复制，新结果'));
+  assert.equal((await waitFor(/已完成/)).body, '这段文字可复制，新结果');
+  await js('document.getSelection().removeAllRanges()');
+  assert.equal((await state()).body, '这段文字可复制，新结果');
+  console.log(
+    'PASS Spotlight preserves streaming selections through completion, stop and failure and resets on dispatch'
+  );
+
   const input = "document.getElementById('cmd-input')";
   const edit = (text) =>
     js(`${input}.value = ${JSON.stringify(text)}; ${input}.dispatchEvent(new Event('input'))`);

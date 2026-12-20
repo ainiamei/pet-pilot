@@ -1177,11 +1177,12 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
                       if (superseded()) return { exitCode: 130, output: skippedReason(), durationMs: 0 };
                       const r = await shell.runCommand(command, currentCwd, cwd, {
                         mode: sandboxMode,
+                        collectTests: true,
                         allowNetwork,
                         signal: opts.signal,
                         onOutputChunk: (chunk, stream) => emit('tool.output', { id: item.id, name, stream, chunk })
                       });
-                      return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+                      return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs, tests: r.tests };
                     }
                   }
                 );

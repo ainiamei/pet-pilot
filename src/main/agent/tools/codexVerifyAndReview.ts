@@ -1,3 +1,6 @@
+import type { TestSummary } from '../../../shared/types';
+import { testCounts, testIssue } from '../../../shared/testEvidence';
+import { summarizeTests } from '../testSummary';
 import { execFileSync } from 'node:child_process';
 import { buildWorkspaceRepoMap } from '../projectContext';
 import { analyzeDiffForStructuredFindings, type StructuredReviewReport } from '../structuredCodeReview';
@@ -17,6 +20,7 @@ export interface VerifyStepResult {
   exitCode: number;
   durationMs: number;
   diagnostics: string;
+  tests?: TestSummary;
 }
 
 export interface DiffReviewFinding {
@@ -154,7 +158,7 @@ export async function executeVerifyProject(
     runCommand: (
       command: string,
       kind: VerifyStepResult['kind']
-    ) => Promise<{ ok?: boolean; exitCode: number; output: string; durationMs: number }>;
+    ) => Promise<{ ok?: boolean; exitCode: number; output: string; durationMs: number; tests?: TestSummary }>;
     onUnavailable?: (kind: VerifyStepResult['kind']) => void;
     onPlanned?: (kind: VerifyStepResult['kind'], command: string) => void;
   }
@@ -232,7 +236,10 @@ export async function executeVerifyProject(
 
   for (const item of runnable) {
     const res = await deps.runCommand(item.command, item.kind);
-    const ok = res.exitCode === 0 && res.ok !== false;
+    const tests =
+      item.kind === 'test' || item.kind === 'custom' ? (res.tests ?? summarizeTests(res.output)) : undefined;
+    const issue = testIssue(tests);
+    const ok = res.exitCode === 0 && res.ok !== false && !issue;
     if (!ok) allOk = false;
     steps.push({
       kind: item.kind,
@@ -240,21 +247,29 @@ export async function executeVerifyProject(
       ok,
       exitCode: res.exitCode,
       durationMs: res.durationMs,
-      diagnostics: ok ? 'PASS' : extractErrorDiagnostics(res.output, 2600)
+      tests,
+      diagnostics: ok
+        ? 'PASS'
+        : [
+            issue && !res.output.includes(issue) ? issue : undefined,
+            extractErrorDiagnostics(res.output, 2600)
+          ]
+            .filter(Boolean)
+            .join('\n')
     });
     if (!ok && stopOnFailure) break;
   }
 
   const lines = [
     allOk
-      ? `✅ 项目工程验收全部通过，共 ${steps.length + reused.length} 项检查（${map.stacks.join('/') || '通用'}）。`
+      ? `✅ 工程检查通过，共 ${steps.length + reused.length} 项检查（${map.stacks.join('/') || '通用'}）。`
       : '❌ 项目工程验收未通过。请核对未完成项，修复后重新验收。',
     ...reused.map(({ kind, command }) => `- [${kind}] \`${command}\` 已通过，沿用原验收记录，未重复执行。`),
     ...missing.map((kind) => `- [${kind}] 未找到可用命令，该项尚未验收。`),
     ...runnable.slice(steps.length).map(({ kind }) => `- [${kind}] 前一项检查失败，该项尚未执行。`),
     ...steps.map(
       (s) =>
-        `- ${s.ok ? '✅' : '❌'} [${s.kind}] \`${s.command}\` (${(s.durationMs / 1000).toFixed(2)}s, exit=${s.exitCode})${
+        `- ${s.ok ? '✅' : '❌'} [${s.kind}] \`${s.command}\` (${(s.durationMs / 1000).toFixed(2)}s, exit=${s.exitCode})${s.tests ? ' · ' + testCounts(s.tests) : ''}${
           s.ok ? '' : `\n${s.diagnostics}`
         }`
     )

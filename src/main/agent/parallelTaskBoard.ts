@@ -17,6 +17,9 @@ import {
   WorktreeDiffLine,
   WorktreeFileDiff
 } from '../../shared/types';
+import { testCounts, testIssue } from '../../shared/testEvidence';
+import { isPlaceholderScript } from './projectContext';
+import { failedTests, qualifyTestClaims, requiresEveryTest } from './testOutcome';
 import { SemanticBrowserEngine } from '../drivers/browserEngine';
 import { OSDriver } from '../drivers/osDriver';
 import { SoMAnnotator } from '../drivers/somAnnotator';
@@ -151,6 +154,25 @@ export function parseUnifiedGitDiff(rawDiff: string): WorktreeFileDiff[] {
   return files;
 }
 
+function hasValidCheck(task: ParallelTaskItem): boolean {
+  const check = task.lastCheck;
+  return task.testPassed === true && check?.status === 'passed' && check.exitCode === 0 &&
+    !testIssue(check.tests, requiresEveryTest(task.prompt));
+}
+
+function qualifyBoardSummary(task: ParallelTaskItem) {
+  if (!task.summary) return;
+  task.summary = qualifyTestClaims(task.summary, '测试结果见工程核验');
+}
+
+function interruptVerification(task: ParallelTaskItem, detail: string) {
+  qualifyBoardSummary(task);
+  task.testedTree = undefined;
+  task.testPassed = false;
+  task.lastCheck = { label: '验证命令', status: 'stale', detail };
+  task.stepText = detail;
+}
+
 export class ParallelTaskBoardManager {
   private store: AppStore;
   private modelRouter: ModelRouter;
@@ -204,6 +226,9 @@ export class ParallelTaskBoardManager {
       if (!Array.isArray(parsed)) return;
       // Recover any interrupted 'running' / 'testing' / 'queued' tasks cleanly after app restart
       this.tasks = parsed.map((t: ParallelTaskItem) => {
+        if ((t.testPassed && !hasValidCheck(t)) || t.lastCheck?.status === 'pending') {
+          interruptVerification(t, '上次验证记录不完整，请重新运行验证。');
+        }
         if (t.status === 'running' || t.status === 'testing' || t.status === 'queued') {
           return {
             ...t,
@@ -524,7 +549,6 @@ export class ParallelTaskBoardManager {
         return;
       }
 
-      // Optional Edit -> Test -> Self-Heal Loop!
       if (task.autoTestHeal && task.testCommand) {
         await this.performAutoTestAndHeal(
           task,
@@ -537,16 +561,23 @@ export class ParallelTaskBoardManager {
         );
       }
 
+      controller.signal.throwIfAborted();
       await this.refreshTaskDiff(task.id, false);
+      controller.signal.throwIfAborted();
       task.durationMs = Date.now() - startedAt;
       task.status = 'review';
-      task.stepText =
-        task.diffs.length > 0
-          ? `已完成 · ${task.diffs.length} 个文件待审查提交`
-          : '已完成 ✓';
+      if (task.autoTestHeal && !task.testCommand) {
+        qualifyBoardSummary(task);
+        task.stepText = '缺少验证命令，请填写后运行。';
+        task.lastCheck = { label: '验证命令', status: 'missing', detail: task.stepText };
+      } else if (!task.autoTestHeal) {
+        task.stepText = task.testCommand ? '等待运行验证' : '已完成';
+      }
+      if (task.diffs.length) task.stepText += ' · ' + task.diffs.length + ' 个文件待审查';
       task.updatedAt = Date.now();
       this.emit();
     } catch (err: any) {
+      if (task.lastCheck?.status === 'pending') interruptVerification(task, '验证已中断，请重新运行。');
       await this.refreshTaskDiff(task.id, false).catch(() => {});
       task.durationMs = Date.now() - startedAt;
       if (controller.signal.aborted) {
@@ -734,49 +765,74 @@ export class ParallelTaskBoardManager {
     const cmd = (task.testCommand || '').trim();
     if (!cmd) return;
 
+    const directory = task.worktreePath || task.repoRoot || task.workspaceDir;
+    const strict = requiresEveryTest(task.prompt);
     for (let attempt = 0; attempt <= 2; attempt++) {
-      if (signal.aborted) return;
+      signal.throwIfAborted();
       task.status = 'testing';
       task.testedTree = undefined;
-      task.stepText =
-        attempt === 0
-          ? `🧪 运行验证命令: ${cmd}`
-          : `🔧 自愈修复后重跑验证 (第 ${attempt}/2 次): ${cmd}`;
+      task.testPassed = undefined;
+      qualifyBoardSummary(task);
+      task.lastTestOutput = undefined;
+      task.lastCheck = { label: '验证命令', status: 'pending' };
+      task.stepText = attempt === 0 ? '正在验证改动' : '修复后重新验证（第 ' + attempt + '/2 次）';
       task.updatedAt = Date.now();
       this.emit();
 
-      const res = await workspaceTools.runCommand(
-        cmd,
-        taskCwd,
-        task.worktreePath || task.workspaceDir,
-        Boolean(aiConfig.enableOsSandbox)
-      );
+      const tree = task.branchName ? await this.readWorktreeTree(directory).catch(() => undefined) : undefined;
+      signal.throwIfAborted();
+      if (task.branchName && !tree) {
+        interruptVerification(task, '无法确定待验证的文件版本，请检查工作目录。');
+        this.emit();
+        return;
+      }
+      const placeholder = isPlaceholderScript(cmd, taskCwd);
+      const res = await workspaceTools.runCommand(cmd, taskCwd, task.worktreePath || task.workspaceDir, {
+        mode: aiConfig.enableOsSandbox ? 'workspace-write' : 'danger-full-access',
+        allowNetwork: true,
+        signal,
+        collectTests: true,
+        sanitizeOutput: true
+      });
+      const { tests, durationMs, exitCode, timedOut, aborted } = res;
       const logEntry: TerminalLogRecord = {
-        id: `tlog_${Date.now()}`,
+        id: 'tlog_' + randomUUID(),
         timestamp: Date.now(),
         cwd: taskCwd,
         command: cmd,
         output: res.output.slice(0, 6000),
-        exitCode: res.exitCode,
-        durationMs: res.durationMs,
+        exitCode,
+        durationMs,
+        tests,
+        timedOut,
+        aborted,
         sandboxed: res.sandboxed
       };
       task.terminalLogs = [...task.terminalLogs.slice(-29), logEntry];
       task.lastTestOutput = res.output.slice(0, 4000);
+      signal.throwIfAborted();
 
-      if (res.exitCode === 0) {
-        if (task.branchName) {
-          task.testedTree = await this.readWorktreeTree(task.worktreePath || task.repoRoot || task.workspaceDir).catch(() => undefined);
-        }
-        task.testPassed = true;
-        task.stepText = '✅ 测试验证全部通过';
+      // A command can edit inputs itself. Never certify a later tree with a prior result.
+      const changed = tree && tree !== await this.readWorktreeTree(directory).catch(() => undefined);
+      signal.throwIfAborted();
+      const blocked = aborted ? '验证已取消。' : timedOut ? '验证超时。'
+        : changed ? '验证期间文件版本发生变化，请重新运行。'
+        : placeholder ? '命令没有实际执行检查。' : undefined;
+      const issue = testIssue(tests, strict && exitCode === 0);
+      const detail = blocked ?? issue;
+      task.testPassed = exitCode === 0 && !detail;
+      task.lastCheck = {
+        label: '验证命令', status: changed ? 'stale' : task.testPassed ? 'passed' : 'failed',
+        tests, exitCode, durationMs, detail
+      };
+      if (task.testPassed) {
+        task.testedTree = tree;
+        task.stepText = tests ? testCounts(tests) : '验证命令通过';
         this.emit();
         return;
       }
-
-      task.testPassed = false;
-      if (attempt >= 2) {
-        task.stepText = '⚠️ 测试仍未通过，请人工审阅日志与 Diff';
+      if (blocked || (issue && !failedTests(tests)) || attempt >= 2) {
+        task.stepText = detail || '验证未通过，请审阅日志与改动。';
         this.emit();
         return;
       }
@@ -791,6 +847,7 @@ export class ParallelTaskBoardManager {
         content: [
           `验证命令 \`${cmd}\` 执行失败（exitCode=${res.exitCode}），报错输出如下：`,
           '```',
+          tests ? testCounts(tests) : '',
           res.output.slice(-3200),
           '```',
           '请定位失败根因并直接调用 edit_file / write_file 修复，修复后简要说明原因。'
@@ -816,11 +873,15 @@ export class ParallelTaskBoardManager {
   ): Promise<{ ok: boolean; testPassed?: boolean; error?: string }> {
     const task = this.findTask(taskId);
     if (!task) return { ok: false, error: '找不到该任务' };
-    if (task.status === 'running' || task.status === 'testing') {
+    if (this.controllers.has(taskId) || ['queued', 'running', 'testing'].includes(task.status)) {
       return { ok: false, error: '该任务正在运行中' };
     }
 
-    const targetRoot = task.worktreePath || task.workspaceDir;
+    let targetRoot = task.worktreePath || task.workspaceDir;
+    if (task.worktreePath && task.repoRoot) {
+      const relative = path.relative(task.repoRoot, task.workspaceDir);
+      if (!relative.startsWith('..') && !path.isAbsolute(relative)) targetRoot = path.join(task.worktreePath, relative);
+    }
     if (!fs.existsSync(targetRoot)) {
       return { ok: false, error: '任务对应的 Worktree 目录已被清理' };
     }
@@ -856,14 +917,18 @@ export class ParallelTaskBoardManager {
         targetRoot,
         controller.signal
       );
+      controller.signal.throwIfAborted();
       await this.refreshTaskDiff(taskId, false);
+      controller.signal.throwIfAborted();
       task.status = task.commitSha && task.diffSource === 'branch_commits' ? 'committed' : 'review';
       this.emit();
       return { ok: true, testPassed: task.testPassed };
-    } catch (err: any) {
-      task.status = 'review';
+    } catch (err) {
+      const cancelled = controller.signal.aborted;
+      task.status = cancelled ? 'cancelled' : 'review';
+      interruptVerification(task, cancelled ? '验证已取消。' : '验证中断，请重新运行。');
       this.emit();
-      return { ok: false, error: err?.message || '运行测试自愈异常' };
+      return { ok: false, error: !cancelled && err instanceof Error ? err.message : task.stepText };
     } finally {
       this.controllers.delete(taskId);
     }
@@ -1162,9 +1227,9 @@ export class ParallelTaskBoardManager {
       }
       const branch = await execFileAsync('git', ['branch', '--show-current'], { cwd: targetDir, timeout: 5000 });
       if (branch.stdout.trim() !== task.branchName) return { ok: false, error: '工作树已切换分支，请切回该任务的分支。' };
-      if (task.testCommand) {
+      if (task.testCommand || task.autoTestHeal) {
         const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: targetDir, timeout: 5000 });
-        if (task.testPassed !== true || task.testedTree !== stdout.trim()) {
+        if (!hasValidCheck(task) || task.testedTree !== stdout.trim()) {
           return { ok: false, error: '待推送提交与通过测试的文件版本不同。请先提交所选 Hunk，再运行测试。' };
         }
       }

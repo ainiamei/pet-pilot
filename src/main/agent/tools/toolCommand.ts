@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { ToolExecutionContext } from './builtinTools';
 import { sanitizeCommandText } from '../commandOutput';
-import { type CheckEvent, commandKind, emptyTestRun } from '../projectVerification';
+import { testIssue } from '../../../shared/testEvidence';
+import { failedTests } from '../testOutcome';
+import { summarizeTests } from '../testSummary';
+import { type CheckEvent, commandKind } from '../projectVerification';
 import { isPlaceholderScript } from '../projectContext';
 import { resolveEffectiveSandboxMode } from '../execPolicy';
 import { runCommandWithSandboxEscalation } from '../sandboxEscalation';
@@ -17,6 +20,7 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
     }
     ctx.signal.throwIfAborted();
     const detected = commandKind(command);
+    const collectTests = detected === 'test' || kind === 'test' || (kind === 'custom' && !detected);
     const placeholder = detected && isPlaceholderScript(command, ctx.currentCwd);
     const sandboxMode = resolveEffectiveSandboxMode(ctx.aiConfig);
     const allowNetwork = ctx.aiConfig.sandboxAllowNetwork ?? sandboxMode !== 'read-only';
@@ -33,8 +37,10 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
           allowNetwork: escalated || allowNetwork,
           signal: ctx.signal,
           sanitizeOutput: true,
+          collectTests,
           onOutputChunk: live?.write
         });
+        const tests = collectTests ? (result.tests ?? summarizeTests(result.output)) : undefined;
         // The original and any separately approved retry have distinct exit evidence.
         ctx.onTerminalLog({
           id: live?.id ?? randomUUID(),
@@ -42,6 +48,7 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
           cwd: result.newCwd,
           command: sanitizeCommandText(command),
           output: sanitizeCommandText(result.output),
+          tests,
           exitCode: result.exitCode,
           durationMs: result.durationMs,
           sandboxed: result.sandboxed,
@@ -51,7 +58,7 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
           aborted: result.aborted,
           escalated
         });
-        return result;
+        return { ...result, tests };
       } finally {
         live?.close();
       }
@@ -72,13 +79,11 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
       ? '执行超时。'
       : res.aborted
         ? '执行已取消。'
-        : res.exitCode !== 0
+        : res.exitCode !== 0 && (!res.tests || failedTests(res.tests))
           ? undefined
           : placeholder
             ? '当前脚本只输出文字，没有实际执行检查。'
-            : (detected === 'test' || kind === 'test') && emptyTestRun(res.output)
-              ? '没有找到可执行的测试。'
-              : undefined;
+            : testIssue(res.tests, !!ctx.requireEveryTest && collectTests);
     const ok = res.exitCode === 0 && !detail;
     ctx.onProjectCheck?.({
       ...step,
@@ -86,6 +91,7 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
       uncertain: Boolean(res.timedOut || res.aborted),
       exitCode: res.exitCode,
       durationMs: res.durationMs,
+      tests: res.tests,
       detail
     });
     return {

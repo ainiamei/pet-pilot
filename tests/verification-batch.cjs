@@ -13,6 +13,8 @@ fs.writeFileSync(stub, 'module.exports = {};');
 buildSync({
   stdin: {
     contents: [
+      "export { requiresEveryTest, verifiedTestReply } from './src/main/agent/testOutcome';",
+      "export { combineTests, testIssue } from './src/shared/testEvidence';",
       "export { ProjectVerification } from './src/main/agent/projectVerification';",
       "export { executeVerifyProject, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
       "export { tryExecuteCodexBuiltinTool } from './src/main/agent/tools/codexToolDispatch';"
@@ -30,6 +32,10 @@ const {
   executeVerifyProject,
   extractErrorDiagnostics,
   tryExecuteCodexBuiltinTool,
+  requiresEveryTest,
+  verifiedTestReply,
+  combineTests,
+  testIssue,
   ProjectVerification
 } = require(bundle);
 
@@ -241,4 +247,139 @@ test('the dispatcher checks the active project and preserves approval for outsta
     ['approve npm test']
   );
   assert.ok(events.every((event) => event.endsWith('npm test')));
+});
+
+const mixed = { total: 3, passed: 1, skipped: 1, todo: 1, failed: 0, cancelled: 0 };
+
+test('a stronger no-skips instruction affects previous checks without changing ordinary prompts', () => {
+  for (const phrase of [
+    '测试一个也不能跳过',
+    '所有测试用例都必须执行',
+    '不能有跳过的测试',
+    '不要跳过任何单测',
+    'Do not skip any tests.'
+  ]) {
+    assert.equal(requiresEveryTest(phrase), true, phrase);
+  }
+  for (const phrase of [
+    '运行所有测试',
+    '为什么不能跳过测试？',
+    '只运行匹配的测试',
+    '解释「全部测试必须通过」',
+    'Example: no skipped tests'
+  ]) {
+    assert.equal(requiresEveryTest(phrase), false, phrase);
+  }
+  const { cwd } = fixture();
+  const project = new ProjectVerification({ cwd, receipts: [] }, '运行 npm test。');
+  project.record({ cwd, command: 'npm test', status: 'passed', exitCode: 0, tests: mixed });
+  assert.equal(project.rows()[0].status, 'passed');
+  project.addRequirements('这次测试一个也不能跳过。');
+  assert.equal(project.rows()[0].status, 'failed');
+  assert.match(project.rows()[0].detail, /跳过/);
+  assert.equal(testIssue(undefined), undefined);
+  assert.match(testIssue(undefined, true), /统计/);
+  const custom = new ProjectVerification({ cwd, receipts: [] }, '不要跳过任何测试。');
+  custom.record({
+    cwd,
+    command: 'node custom-check.cjs',
+    kind: 'custom',
+    status: 'passed',
+    exitCode: 0,
+    tests: mixed
+  });
+  assert.equal(custom.rows()[0].status, 'failed');
+});
+
+test('test corrections preserve prose, quoted code and examples and do not repeat counts', () => {
+  const tick = String.fromCharCode(96);
+  const code = [tick + '全部测试通过' + tick, tick.repeat(3) + 'txt', '全部测试通过', tick.repeat(3)].join(
+    '\n'
+  );
+  const rows = [{ status: 'passed', tests: mixed }];
+  const answer = verifiedTestReply('构建全部通过。全部测试通过。All tests passed.\n' + code, rows);
+  assert.ok(answer.includes(code));
+  assert.ok(answer.startsWith('构建全部通过。已执行的用例通过。'));
+  assert.doesNotMatch(answer, /All tests passed/i);
+  assert.match(answer, /1 项通过，1 项跳过，1 项待办/);
+  assert.equal(verifiedTestReply(answer, rows), answer);
+  assert.equal(verifiedTestReply('未运行', [{ status: 'stale', tests: mixed }]), '未运行');
+});
+
+test('verify_project respects failed tests behind a zero exit without a desktop observer', async () => {
+  const { deps } = fixture();
+  const report = await executeVerifyProject(
+    { checks: ['test', 'build'] },
+    {
+      ...deps,
+      runCommand: async () => ({ exitCode: 0, durationMs: 3, output: 'Tests: 1 failed, 1 passed, 2 total' })
+    }
+  );
+  assert.equal(report.ok, false);
+  assert.equal(report.steps.length, 1);
+  assert.equal(report.steps[0].tests.failed, 1);
+  assert.match(report.summary, /1 项失败/);
+  assert.equal(report.steps[0].exitCode, 0);
+  const invalid = combineTests(mixed, { ...mixed, total: 2 });
+  assert.match(testIssue(invalid), /统计/);
+  assert.match(testIssue({ ...mixed, passed: '1' }), /统计/);
+  assert.match(testIssue(combineTests(mixed, { ...mixed, passed: 0, total: 2 })), /统计/);
+  assert.deepEqual(combineTests(mixed, mixed), { ...mixed, passed: 2, total: 6, todo: 2, skipped: 2 });
+});
+
+function resumeCheck(output, tests) {
+  const { cwd } = fixture();
+  const command = 'npm test';
+  const state = { cwd, receipts: [] };
+  const project = new ProjectVerification(state, '运行 npm test。');
+  const log = {
+    id: 'log',
+    messageId: 'reply',
+    toolId: 'test',
+    toolIndex: 0,
+    cwd,
+    command,
+    exitCode: 0,
+    output,
+    tests
+  };
+  project.record({ cwd, command, status: 'pending' });
+  project.record({ cwd, command, status: 'passed', exitCode: 0, tests, log });
+  const session = {
+    terminalLogs: [structuredClone(log)],
+    messages: [{ id: 'reply', role: 'assistant', toolCalls: [{ id: 'test', name: 'verify_project' }] }]
+  };
+  const saved = structuredClone(state);
+  const restore = () => {
+    const resumed = new ProjectVerification(saved, '运行 npm test。');
+    resumed.reviewInputs(session);
+    return resumed;
+  };
+  return { saved, session, restore };
+}
+
+test('old zero exits are rechecked from linked complete terminal output before reuse', () => {
+  const old = resumeCheck('Tests: 3 skipped, 3 total');
+  const restored = old.restore();
+  assert.equal(restored.rows()[0].status, 'failed');
+  assert.equal(restored.rows()[0].tests.skipped, 3);
+  assert.equal(restored.confirmedFailures(old.session).length, 0);
+  assert.equal(
+    resumeCheck('…（已省略中间输出）…\nTests: 1 passed, 1 total').restore().rows()[0].status,
+    'stale'
+  );
+  const good = resumeCheck('Tests: 1 passed, 1 total');
+  assert.equal(good.restore().rows()[0].status, 'passed');
+  assert.equal(good.restore().rows()[0].tests.passed, 1);
+});
+
+test('test counts are bound to the exact command output, including clipped logs', () => {
+  const clipped = '…（已省略中间输出）…';
+  assert.equal(resumeCheck(clipped, mixed).restore().rows()[0].status, 'passed');
+  for (const target of ['log', 'receipt', 'both']) {
+    const { saved, session, restore } = resumeCheck(clipped, mixed);
+    if (target !== 'receipt') session.terminalLogs[0].tests.passed += 1;
+    if (target !== 'log') saved.receipts[0].tests.passed += 1;
+    assert.equal(restore().rows()[0].status, 'stale', target);
+  }
 });

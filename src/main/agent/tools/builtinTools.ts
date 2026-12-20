@@ -128,6 +128,7 @@ export interface ToolExecutionContext {
   authorizeImSend?: (summary: string) => Promise<boolean>;
   permissionMode?: ClaudePermissionMode;
   onProjectCheck?: (event: CheckEvent) => void;
+  requireEveryTest?: boolean;
   verificationDisposition?: VerificationDisposition;
   authorizeVerification?: (command: string) => Promise<string | undefined>;
   onPlannedEdits?: (edits: ReadonlyArray<{ path: string; content: string | null }>, approvedPatch?: string) => void;

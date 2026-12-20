@@ -4,7 +4,9 @@ import { CommandTextFilter } from '../agent/commandOutput';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import type { SandboxMode } from '../../shared/types';
+import type { SandboxMode, TestSummary } from '../../shared/types';
+import { combineTests } from '../../shared/testEvidence';
+import { TestSummaryReader } from '../agent/testSummary';
 import { loadLayeredCodexConfig, type ShellEnvPolicyConfig } from '../agent/codexConfigToml';
 import { resolvePlatformSandboxInvocation } from '../security/crossPlatformSandbox';
 import { buildSanitizedShellEnv } from '../security/shellEnvPolicy';
@@ -22,11 +24,14 @@ export interface ShellSandboxOptions {
   timeoutMs?: number;
   /** Filter the two streams before cutting excerpts. The live callback has its own stream filter. */
   sanitizeOutput?: boolean;
+  /** Evaluate runner summaries before reducing output to the terminal excerpt. */
+  collectTests?: boolean;
   signal?: AbortSignal;
   onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
 }
 
 export interface ShellRunResult {
+  tests?: TestSummary;
   output: string;
   exitCode: number;
   newCwd: string;
@@ -256,6 +261,9 @@ export class StatefulWorkspaceTools {
         stdio: ['ignore', 'pipe', 'pipe']
       });
 
+      const runners = opts.collectTests
+        ? { stdout: new TestSummaryReader(), stderr: new TestSummaryReader() }
+        : undefined;
       const filters = opts.sanitizeOutput
         ? {
             stdout: new CommandTextFilter((text) => stdout.append(text)),
@@ -264,6 +272,7 @@ export class StatefulWorkspaceTools {
         : undefined;
       const receive = (chunk: string, stream: 'stdout' | 'stderr') => {
         if (!chunk || finished) return;
+        runners?.[stream].write(chunk);
         if (filters) filters[stream].write(chunk);
         else (stream === 'stdout' ? stdout : stderr).append(chunk);
         if (!stopped) opts.onOutputChunk?.(chunk, stream);
@@ -286,9 +295,11 @@ export class StatefulWorkspaceTools {
         const timedOut = stopped === 'timeout';
         const status = timedOut ? `[命令超时，已等待 ${timeoutMs}ms]` : stopped ? cancelled : '';
         const output = renderOutput(stdout, stderr, status);
+        const tests = runners && combineTests(runners.stdout.finish(), runners.stderr.finish());
         resolve({
           ...result(timedOut ? 124 : stopped ? 130 : code, output),
           newCwd: stopped ? currentCwd : reader.cwd,
+          ...(tests && { tests }),
           sandboxed: invocation.sandboxed,
           sandboxViolation:
             !stopped && invocation.sandboxed && detectSandboxViolation(output, code, opts.mode),

@@ -238,8 +238,8 @@ export async function collectPrFailureContext(opts: {
       {
         workspaceDir: cwd,
         runCommand: async (command) => {
-          const r = await sh.runCommand(command, cwd, cwd, { mode: 'workspace-write', allowNetwork: false });
-          return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+          const r = await sh.runCommand(command, cwd, cwd, { mode: 'workspace-write', allowNetwork: false, collectTests: true });
+          return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs, tests: r.tests };
         }
       }
     );
@@ -365,8 +365,8 @@ export async function runPrFixWorkflow(opts: {
       {
         workspaceDir: path.resolve(opts.cwd),
         runCommand: async (command) => {
-          const r = await sh.runCommand(command, opts.cwd, opts.cwd, { mode: 'workspace-write', allowNetwork: false });
-          return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+          const r = await sh.runCommand(command, opts.cwd, opts.cwd, { mode: 'workspace-write', allowNetwork: false, collectTests: true });
+          return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs, tests: r.tests };
         }
       }
     );

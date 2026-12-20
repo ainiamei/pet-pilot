@@ -156,7 +156,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   console.log(
     'PASS 7. Native selection survives streaming prose and code. Copy works for partial and final replies, tools, prompts, supplements and Spotlight'
   );
-  await checkProjectResults(wc, js);
+  await checkProjectResults(wc, js, select, copy);
   await checkDeliveryResults(wc, js, select, copy);
   await checkTableActions(wc, js, copied);
   await require('./chat-steering.cjs')(wc);
@@ -420,7 +420,7 @@ async function checkStreamingSelection(wc, js, select, copy) {
   await copy('[aria-label="复制执行返回"]', result);
 }
 
-async function checkProjectResults(wc, js) {
+async function checkProjectResults(wc, js, select, copy) {
   const calls = [];
   ipcMain.handle('pilot:resume-task', async (_event, input) => {
     calls.push(input);
@@ -541,12 +541,124 @@ async function checkProjectResults(wc, js) {
     );
     assert.deepEqual(await js(buttons + '.map(b=>b.textContent)'), []);
     assert.match(await js("document.querySelector('.project-checks > summary').textContent"), /1\/1 通过/);
+    await checkCaseCounts(wc, js, show, select, copy);
     console.log(
       'PASS 8. Structured project checks and checkpoint-only recovery survive keyboard input and narrow layouts'
     );
   } finally {
     ipcMain.removeHandler('pilot:resume-task');
   }
+}
+
+async function checkCaseCounts(wc, js, show, select, copy) {
+  const message = (content, projectChecks) => ({
+    id: 'project-counts',
+    role: 'assistant',
+    runStatus: projectChecks.every((row) => row.status === 'passed') ? 'completed' : 'needs_verification',
+    content,
+    projectChecks
+  });
+  const check = {
+    label: '自动化测试',
+    status: 'passed',
+    exitCode: 0,
+    durationMs: 1230,
+    tests: { total: 24, passed: 21, failed: 0, skipped: 2, todo: 1, cancelled: 0 }
+  };
+  const counts = '24 个用例 · 21 项通过，2 项跳过，1 项待办';
+  const summary = '.project-checks > summary';
+  const headline = () => js(`document.querySelector('${summary}').innerText`);
+  wc.debugger.attach();
+  try {
+    for (const theme of ['light', 'dark']) {
+      await js(`document.documentElement.dataset.theme='${theme}'`);
+      await show(
+        message('已验证修改，仍有跳过和待办的用例。', [
+          { label: '类型检查', status: 'passed', exitCode: 0, durationMs: 416 },
+          check
+        ])
+      );
+      assert.equal(await js("document.querySelector('.project-checks').open"), false);
+      assert.match(await headline(), /工程核验 2\/2 通过/);
+      assert.ok((await headline()).includes(counts));
+      await activateWithEnter(wc, js, summary);
+      assert.ok(
+        await js(`(() => {
+        const summary = document.querySelector('${summary}');
+        const list = summary.parentElement;
+        return list.open && document.activeElement===summary &&
+          getComputedStyle(summary).outlineStyle!=='none' && summary.getBoundingClientRect().height>=24 &&
+          list.scrollWidth<=list.clientWidth && list.getBoundingClientRect().right<=innerWidth &&
+          getComputedStyle(list.querySelector('.check-case-detail')).userSelect==='text';
+      })()`),
+        theme
+      );
+      const line = '.project-checks .check-case-detail';
+      assert.equal(await js(`document.querySelector('${line}').textContent`), counts);
+      await js(`document.querySelector('${line}').scrollIntoView({block:'center',behavior:'instant'})`);
+      await select(line, '24 个用例');
+      for (let i = 0; i < 100 && !(await js("!!document.querySelector('.chat-copy-selection')")); i++)
+        await delay(15);
+      await copy('.chat-copy-selection', '24 个用例');
+      await js('getSelection().removeAllRanges()');
+      await activateWithEnter(wc, js, summary);
+
+      const failed = {
+        ...check,
+        status: 'failed',
+        tests: { total: 3, passed: 0, failed: 1, skipped: 0, todo: 0, cancelled: 2 },
+        detail: '有用例执行失败，请检查测试日志。'
+      };
+      await show(message('检查未通过。', [check, failed, { ...check, status: 'stale' }]));
+      assert.match(await headline(), /工程核验 1\/3 通过/);
+      assert.match(await headline(), /27 个用例.*21 项通过.*1 项失败.*2 项跳过.*1 项待办.*2 项取消/);
+      await activateWithEnter(wc, js, summary);
+      const rows = await js("[...document.querySelectorAll('.project-checks li')].map(item=>item.innerText)");
+      assert.match(rows[1], /退出码 0/);
+      assert.match(rows[1], /1 项失败.*2 项取消/);
+      assert.match(rows[1], /测试日志/);
+      assert.ok(rows[2].includes('上次记录 · ' + counts));
+      assert.ok(
+        await js(`(() => {
+        const box = document.querySelector('.project-checks');
+        return box.scrollWidth<=box.clientWidth && box.getBoundingClientRect().right<=innerWidth;
+      })()`),
+        theme
+      );
+      await activateWithEnter(wc, js, summary);
+
+      await show(
+        message('没有实际通过的测试。', [
+          { ...check, status: 'failed', tests: { ...check.tests, total: 3, passed: 0 } }
+        ])
+      );
+      assert.match(await headline(), /未运行用例.*2 项跳过.*1 项待办/);
+      const empty = {
+        ...check,
+        status: 'failed',
+        tests: { ...check.tests, total: 0, passed: 0, skipped: 0, todo: 0 }
+      };
+      await show(message('未执行测试。', [empty]));
+      assert.match(await headline(), /未发现测试用例/);
+      await show(message('另一组没有找到用例。', [check, empty]));
+      assert.match(await headline(), /24 个用例.*另有 1 项检查未发现用例/);
+      await show(message('统计互相矛盾。', [{ ...check, tests: { ...check.tests, total: 1 } }]));
+      assert.match(await headline(), /用例统计不完整/);
+      assert.doesNotMatch(await headline(), /21 项通过/);
+      await show(message('上次结果缺失。', [{ ...check, tests: { ...check.tests, incomplete: true } }]));
+      assert.match(await headline(), /工程核验 0\/1 通过.*失败/s);
+      assert.match(await headline(), /统计不完整/);
+      await show(message('历史记录损坏。', [{ ...check, tests: { ...check.tests, passed: '<img src=x>' } }]));
+      assert.match(await headline(), /用例统计不可用/);
+      assert.doesNotMatch(await headline(), /img|NaN/);
+    }
+  } finally {
+    wc.debugger.detach();
+    await js("document.documentElement.dataset.theme='light'");
+  }
+  console.log(
+    'PASS Project test counts distinguish skipped, cancelled, stale and empty runs with keyboard and copy'
+  );
 }
 
 async function checkDeliveryResults(wc, js, select, copy) {

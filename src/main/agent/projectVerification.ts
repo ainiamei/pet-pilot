@@ -1,3 +1,5 @@
+import { testIssue } from '../../shared/testEvidence';
+import { failedTests, maskedTestFailure, requiresEveryTest, restoreTestReport } from './testOutcome';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import type {
@@ -29,6 +31,7 @@ const labels: Record<Kind, string> = {
 };
 
 export interface CheckEvent {
+  tests?: ProjectCheck['tests'];
   kind?: Kind;
   command: string;
   cwd: string;
@@ -83,15 +86,6 @@ function invocationKind(text: string): VerifyCheckKind | undefined {
   if (/^(?:(?:npx )?tsc --noEmit|cargo check)(?:\s|$)/.test(text)) return 'typecheck';
   if (/^(?:go|cargo|swift|dotnet) build(?:\s|$)/.test(text)) return 'build';
   if (/^(?:npx )?(?:eslint|biome lint)(?:\s|$)/.test(text)) return 'lint';
-}
-
-/** Require a real test run even when a runner returns zero for an empty suite. */
-export function emptyTestRun(output: string): boolean {
-  const text = output.replace(/\u001b\[[0-9;]*m/g, '');
-  if (/^(?:#|ℹ)\s+tests\s+[1-9]\d*\s*$/m.test(text)) return false;
-  return /^(?:(?:#|ℹ)\s+tests\s+0|(?:No tests found|No test files found|no tests ran|collected 0 items)\b.*)$/im.test(
-    text
-  );
 }
 
 function keyFor(cwd: string, command: string): string {
@@ -274,6 +268,7 @@ function requestedChecks(prompt: string, cwd: string): Requirement[] {
 /** Only process exit records from the current turn or its checkpoint can satisfy a check. */
 export class ProjectVerification {
   private readonly required: Requirement[];
+  requireEveryTest: boolean;
   private readonly revisedKinds = new Set<Kind>();
   private readonly reused = new Set<string>();
   private readonly previousFailures = new Map<string, number>();
@@ -283,6 +278,7 @@ export class ProjectVerification {
     prompt: string,
     workspaceDir?: string
   ) {
+    this.requireEveryTest = requiresEveryTest(prompt);
     const script = requestedScript(prompt);
     state.cwd = projectPath(script?.workspace && workspaceDir ? workspaceDir : state.cwd);
     this.script = script && { command: script.command, key: keyFor(state.cwd, script.command), revision: 0 };
@@ -299,6 +295,17 @@ export class ProjectVerification {
   }
 
   addRequirements(instruction: string, workspaceDir?: string) {
+    if (!this.requireEveryTest && requiresEveryTest(instruction)) {
+      this.requireEveryTest = true;
+      for (const receipt of this.state.receipts) {
+        if (receipt.status !== 'passed' || (receipt.kind !== 'test' && receipt.kind !== 'custom')) continue;
+        const reason = testIssue(receipt.tests, true);
+        if (reason) {
+          receipt.status = 'failed';
+          receipt.detail = reason;
+        }
+      }
+    }
     const script = this.script;
     if (script) {
       const change = scriptAmendment(instruction, script.command);
@@ -416,12 +423,22 @@ export class ProjectVerification {
         !receipt.uncertain &&
         (receipt.status === 'passed' || (receipt.status === 'failed' && receipt.exitCode !== undefined))
       ) {
-        if (!receipt.inputs || !linkedCheckOutput(restarting, receipt)) {
+        const linked = linkedCheckOutput(restarting, receipt);
+        if (!receipt.inputs || !linked || !restoreTestReport(receipt, linked.log)) {
           receipt.status = 'stale';
           receipt.uncertain = true;
           receipt.detail = '原执行日志与检查记录不匹配，已暂停自动重试。';
         } else if (receipt.status === 'passed') {
-          this.reused.add(receipt.key);
+          const issue = testIssue(
+            receipt.tests,
+            this.requireEveryTest && (receipt.kind === 'test' || receipt.kind === 'custom')
+          );
+          if (issue) {
+            receipt.status = 'failed';
+            receipt.detail = issue;
+          } else {
+            this.reused.add(receipt.key);
+          }
         }
       }
       if (receipt.inProject && receipt.inputs && !sameCheckInputs(this.state.cwd, receipt.inputs)) {
@@ -452,9 +469,11 @@ export class ProjectVerification {
         row.inProject &&
         row.kind !== 'custom' &&
         row.status === 'failed' &&
-        !row.detail &&
-        row.exitCode !== undefined &&
-        row.exitCode > 0 &&
+        ((!row.detail &&
+          row.exitCode !== undefined &&
+          row.exitCode > 0 &&
+          (!testIssue(row.tests) || failedTests(row.tests))) ||
+          maskedTestFailure(row)) &&
         this.required.some((req) => req.kind === row.kind && (!req.key || req.key === row.key)) &&
         linkedCheckOutput(session, row)
     );
@@ -517,7 +536,12 @@ export class ProjectVerification {
       )
         return false;
     }
-    const status = event.status === 'passed' && event.exitCode !== 0 ? 'failed' : event.status;
+    const tests = event.tests;
+    const issue =
+      event.status === 'passed'
+        ? testIssue(tests, this.requireEveryTest && (kind === 'test' || kind === 'custom'))
+        : undefined;
+    const status = event.status === 'passed' && (event.exitCode !== 0 || issue) ? 'failed' : event.status;
     const receipt: ProjectReceipt = {
       key,
       inProject: cwd === this.state.cwd,
@@ -526,7 +550,8 @@ export class ProjectVerification {
       label: this.script ? '指定脚本' : labels[kind],
       exitCode: event.exitCode,
       durationMs: event.durationMs,
-      detail: event.detail
+      tests,
+      detail: issue ?? event.detail
     };
     const { log } = event;
     if (
@@ -568,7 +593,7 @@ export class ProjectVerification {
           !receipt.uncertain &&
           receipt.status === 'failed' &&
           receipt.exitCode !== undefined &&
-          !receipt.detail &&
+          (!receipt.detail || maskedTestFailure(receipt)) &&
           receipt.kind !== 'custom')
       ) {
         receipt.status = 'stale';
@@ -582,21 +607,24 @@ export class ProjectVerification {
     const receipts = this.script
       ? this.state.receipts.filter((row) => row.key === this.script?.key && !blocked)
       : this.state.receipts.filter((row) => !this.withdrawn(row));
-    const rows: ProjectCheck[] = receipts.map(({ key, label, status, exitCode, durationMs, detail }) => ({
-      label,
-      status,
-      exitCode,
-      durationMs,
-      detail:
-        detail ??
-        (status !== 'passed'
-          ? undefined
-          : this.reused.has(key)
-            ? '已核对上次通过的记录，本轮未重复执行。'
-            : this.previousFailures.has(key)
-              ? '复验已通过，上次退出码 ' + this.previousFailures.get(key) + '。'
-              : undefined)
-    }));
+    const rows: ProjectCheck[] = receipts.map(
+      ({ key, label, status, exitCode, durationMs, detail, tests }) => ({
+        label,
+        tests,
+        status,
+        exitCode,
+        durationMs,
+        detail:
+          detail ??
+          (status !== 'passed'
+            ? undefined
+            : this.reused.has(key)
+              ? '已核对上次通过的记录，本轮未重复执行。'
+              : this.previousFailures.has(key)
+                ? '复验已通过，上次退出码 ' + this.previousFailures.get(key) + '。'
+                : undefined)
+      })
+    );
     for (const { kind, key } of this.required) {
       if (
         receipts.some(

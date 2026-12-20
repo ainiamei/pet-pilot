@@ -131,7 +131,9 @@ function placeholder(
 /** Re-read the active package so a later edit to a placeholder can be verified. */
 export function isPlaceholderScript(command: string, cwd: string): boolean {
   const name = scriptName(command);
-  return name !== undefined && placeholder(name, readPackage(projectDirectory(cwd)).scripts);
+  if (name) return placeholder(name, readPackage(projectDirectory(cwd)).scripts);
+  // Apply the same banner-only check to a command entered directly on the task board.
+  return placeholder('', new Map([['', command]]));
 }
 
 function findGitRoot(startDir: string): string | undefined {

@@ -87,6 +87,7 @@ let inputRevision = 0;
 let running: Turn | undefined;
 let hoverLock = false;
 let autoHideTimer: ReturnType<typeof setTimeout> | null = null;
+let latestResult = '';
 let slashWorkflows: SpotlightWorkflowItem[] = [];
 const voiceRecorder = new WavVoiceRecorder();
 let voiceTranscribing = false;
@@ -173,35 +174,83 @@ function clearAutoHide(): void {
     clearTimeout(autoHideTimer);
     autoHideTimer = null;
   }
-  autoHideNoteEl.textContent = '';
+  if (latestResult === resultBodyEl.textContent) autoHideNoteEl.textContent = '';
 }
 
 function scheduleAutoHide(delayMs = 2600): void {
+  if (selectingResult()) return;
   clearAutoHide();
   if (hoverLock || inputEl.value.trim()) return;
   autoHideNoteEl.textContent = '完成后自动收起…';
   autoHideTimer = setTimeout(() => {
-    if (!hoverLock && !running) {
+    if (!hoverLock && !running && !selectingResult()) {
       void api.hideSpotlight();
     }
   }, delayMs);
 }
 
-new MutationObserver(() => {
-  copyResultBtn.disabled = !resultBodyEl.textContent;
+function selectingResult() {
+  const selection = document.getSelection();
+  return Boolean(selection && !selection.isCollapsed && selection.containsNode(resultBodyEl, true));
+}
+
+function renderResult(event?: Event) {
+  const selecting =
+    selectingResult() || (resultBodyEl.matches(':active') && (!event || event.type === 'selectionchange'));
+  if (selecting && autoHideTimer) clearAutoHide();
+  const text = resultBodyEl.firstChild;
+  const current = text?.textContent ?? '';
+  if (event && current === latestResult) return;
+  // Keep the same text node for streaming suffixes. A rewrite must wait for the
+  // selection to clear, even if the turn has already failed or stopped.
+  const append = text instanceof Text && latestResult.startsWith(current);
+  if (selecting && !append) {
+    autoHideNoteEl.textContent = '取消选中后显示最新结果';
+    copyResultBtn.textContent = '复制最新结果';
+    return;
+  }
+  autoHideNoteEl.textContent = '';
   copyResultBtn.textContent = '复制结果';
-}).observe(resultBodyEl, { childList: true });
+  if (current === latestResult) return;
+  const follow =
+    !selecting && resultBodyEl.scrollHeight - resultBodyEl.clientHeight - resultBodyEl.scrollTop < 16;
+  if (append) text.appendData(latestResult.slice(current.length));
+  else resultBodyEl.textContent = latestResult;
+  if (follow) resultBodyEl.scrollTop = resultBodyEl.scrollHeight;
+  syncHeight();
+}
+
+function updateResult(content: string) {
+  if (latestResult === content) return;
+  latestResult = content;
+  copyResultBtn.disabled = !content;
+  renderResult();
+}
+
+function resetResult() {
+  if (selectingResult()) document.getSelection()?.removeAllRanges();
+  latestResult = '';
+  resultBodyEl.textContent = '';
+  autoHideNoteEl.textContent = '';
+  copyResultBtn.disabled = true;
+  copyResultBtn.textContent = '复制结果';
+}
+
+document.addEventListener('selectionchange', renderResult);
+document.addEventListener('pointerup', renderResult, true);
+document.addEventListener('pointercancel', renderResult, true);
+window.addEventListener('blur', renderResult);
 
 copyResultBtn.addEventListener('focus', clearAutoHide);
 copyResultBtn.addEventListener('click', async () => {
   clearAutoHide();
-  const content = resultBodyEl.textContent;
+  const content = latestResult;
   if (!content) return;
   try {
     await copyText(content);
-    if (content === resultBodyEl.textContent) copyResultBtn.textContent = '已复制';
+    if (content === latestResult) copyResultBtn.textContent = '已复制';
   } catch {
-    if (content === resultBodyEl.textContent) copyResultBtn.textContent = '复制失败';
+    if (content === latestResult) copyResultBtn.textContent = '复制失败';
   }
 });
 
@@ -288,7 +337,7 @@ function renderQuickActions(actions?: ChatQuickAction[]): void {
         const res = await api.rollbackUndoTransaction(action.undoTxId).catch(() => undefined);
         if (running || !btn.isConnected) return;
         setStatus(res?.ok ? '↩️ 已撤销变更' : '⚠️ 无法撤销', res?.ok ? 'ok' : 'warn');
-        if (res?.summary) resultBodyEl.textContent = res.summary;
+        if (res?.summary) updateResult(res.summary);
         quickActionsEl.classList.add('hidden');
         syncHeight();
       } else if (action.prompt) {
@@ -315,7 +364,7 @@ function finish(turn: Turn, status: string, tone: 'ok' | 'warn' | 'err', detail?
   runBtn.disabled = false;
   micBtn.disabled = voiceTranscribing;
   stopBtn.classList.add('hidden');
-  if (detail) resultBodyEl.textContent = detail;
+  if (detail) updateResult(detail);
   renderQuickActions(turn.reply?.quickActions);
   if (tone === 'ok' && !turn.reply?.quickActions?.length && (turn.reply?.content.length ?? 0) < 220)
     scheduleAutoHide();
@@ -325,12 +374,7 @@ function finish(turn: Turn, status: string, tone: 'ok' | 'warn' | 'err', detail?
 function refresh(turn: Turn) {
   if (turn !== running || !turn.executionId) return;
   const { job, reply } = turn;
-  if (reply && resultBodyEl.textContent !== reply.content) {
-    const atBottom = resultBodyEl.scrollHeight - resultBodyEl.clientHeight - resultBodyEl.scrollTop < 16;
-    resultBodyEl.textContent = reply.content || '';
-    if (atBottom) resultBodyEl.scrollTop = resultBodyEl.scrollHeight;
-    syncHeight();
-  }
+  if (reply) updateResult(reply.content);
   if (job?.status === 'cancelled' || reply?.runStatus === 'stopped') {
     finish(turn, '已停止', 'warn', reply?.content || job?.detail);
     return;
@@ -464,7 +508,7 @@ async function dispatch(submit: () => Promise<unknown>, openWorkbench = false, p
   resultCardEl.classList.remove('hidden');
   renderQuickActions();
   setStatus('正在提交…', '');
-  resultBodyEl.textContent = '';
+  resetResult();
   syncHeight();
   try {
     const receipt = await submit();
@@ -564,18 +608,18 @@ async function toggleVoiceCommand(autoSubmit = true): Promise<void> {
   clearAutoHide();
 
   if (!voiceRecorder.isRecording()) {
+    resetResult();
     try {
       await voiceRecorder.start();
       micBtn.classList.add('recording');
       micBtn.textContent = '⏹';
       resultCardEl.classList.remove('hidden');
       setStatus('🎙️ 正在聆听语音指令… 说完点 ⏹ 或按 Enter 自动执行', '');
-      resultBodyEl.textContent = '';
       syncHeight();
     } catch (err) {
       resultCardEl.classList.remove('hidden');
       setStatus('⚠️ 无法开启麦克风', 'err');
-      resultBodyEl.textContent = err instanceof Error ? err.message : '请检查系统麦克风权限。';
+      updateResult(err instanceof Error ? err.message : '请检查系统麦克风权限。');
       syncHeight();
     }
     return;
@@ -598,7 +642,7 @@ async function toggleVoiceCommand(autoSubmit = true): Promise<void> {
     const recognized = (res?.text || '').trim();
     if (!res?.ok || !recognized) {
       setStatus('⚠️ 语音识别未检测到有效内容', 'warn');
-      resultBodyEl.textContent = res?.error || '请靠近麦克风重试。';
+      updateResult(res?.error || '请靠近麦克风重试。');
       return;
     }
     const hasDraft = Boolean(inputEl.value.trim());
@@ -611,7 +655,7 @@ async function toggleVoiceCommand(autoSubmit = true): Promise<void> {
     }
   } catch (err) {
     setStatus('⚠️ 语音识别失败', 'err');
-    resultBodyEl.textContent = err instanceof Error ? err.message : String(err);
+    updateResult(err instanceof Error ? err.message : String(err));
   } finally {
     voiceTranscribing = false;
     micBtn.disabled = Boolean(running);
@@ -702,6 +746,7 @@ api.onSpotlightOpen((payload) => {
     (keepDraft || running) && payload.sessionId !== activeSessionId ? undefined : payload.ambient
   );
   if (!running && !keepDraft) {
+    resetResult();
     renderQuickActions();
     resultCardEl.classList.add('hidden');
     starterStripEl.innerHTML = defaultStarterHtml;

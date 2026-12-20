@@ -5,6 +5,7 @@ import type {
   ParallelTaskItem,
   WorktreeFileDiff
 } from '../../../shared/types';
+import { ProjectChecks } from '../components/ProjectChecks';
 import { RichMarkdownView } from '../components/RichMarkdownView';
 import { InteractiveTerminalDrawer } from '../components/InteractiveTerminalDrawer';
 
@@ -548,12 +549,12 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                     )}
                     {task.testPassed === true && (
                       <span className="tier-tag" style={{ color: 'var(--success-text)' }}>
-                        ✅ 测试通过{task.healAttempts > 0 ? ` (自愈${task.healAttempts}次)` : ''}
+                        验证通过{task.healAttempts > 0 ? ` (自愈${task.healAttempts}次)` : ''}
                       </span>
                     )}
                     {task.testPassed === false && (
                       <span className="tier-tag" style={{ color: 'var(--danger-text)' }}>
-                        ⚠️ 测试未过
+                        {task.lastCheck?.status === 'stale' ? '需要重新验证' : '验证未通过'}
                       </span>
                     )}
                   </div>
@@ -737,7 +738,7 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                 </div>
               )}
 
-              {/* Test & Self-Heal Runner Bar */}
+              {selectedTask.lastCheck && <ProjectChecks checks={[selectedTask.lastCheck]} />}
               <div
                 style={{
                   display: 'flex',
@@ -754,6 +755,7 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                 <span style={{ fontSize: 12, fontWeight: 600 }}>🧪 验证与 AI 自愈闭环：</span>
                 <input
                   type="text"
+                  aria-label="验证命令"
                   placeholder="输入测试命令（如 npm test / npx tsc --noEmit）"
                   value={testCmdDrafts[selectedTask.id] ?? selectedTask.testCommand ?? ''}
                   onChange={(e) =>
@@ -777,8 +779,8 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                       if (res?.ok) {
                         flashBanner(
                           res.testPassed
-                            ? '✅ 验证测试全部通过！'
-                            : '⚠️ 测试仍有报错，请查看终端与工具流日志'
+                            ? '验证通过，详见工程核验。'
+                            : '验证未通过，详见工程核验。'
                         );
                       } else if (res?.error) {
                         flashBanner(res.error);
@@ -921,7 +923,7 @@ const ParallelBoardTab: React.FC<ParallelBoardTabProps> = ({
                             type="button"
                             className="btn btn-ghost"
                             disabled={busyAction !== '' || !selectedTask.commitSha ||
-                              (Boolean(selectedTask.testCommand) && selectedTask.testPassed !== true)}
+                              ((selectedTask.autoTestHeal || Boolean(selectedTask.testCommand)) && selectedTask.testPassed !== true)}
                             title="先提交选中的 Hunk，并通过已配置的测试"
                             onClick={async () => {
                               setBusyAction('pr');

@@ -230,8 +230,8 @@ export class PetPilotMcpServer {
             {
               workspaceDir: this.cwd,
               runCommand: async (command) => {
-                const r = await this.shell.runCommand(command, this.cwd, this.cwd, { mode: 'workspace-write', allowNetwork: true });
-                return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+                const r = await this.shell.runCommand(command, this.cwd, this.cwd, { mode: 'workspace-write', allowNetwork: true, collectTests: true });
+                return { exitCode: r.exitCode, output: r.output, durationMs: r.durationMs, tests: r.tests };
               }
             }
           );

@@ -155,7 +155,7 @@ export async function tryExecuteCodexBuiltinTool(
           onPlanned: (kind, command) => ctx.onProjectCheck?.({ cwd, kind, command, status: 'missing', detail: '尚未执行。' }),
           runCommand: async (command, kind) => {
             const r = await runToolCommand(command, ctx, kind);
-            return { ok: r.ok, exitCode: r.exitCode, output: r.output, durationMs: r.durationMs };
+            return { ok: r.ok, exitCode: r.exitCode, output: r.output, durationMs: r.durationMs, tests: r.tests };
           }
         }
       );
