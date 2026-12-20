@@ -14,6 +14,8 @@ type FieldTarget = { ref: string; label: string } & (
 
 type Command = {
   action: 'snapshot' | 'inspect' | 'inspect_fields' | 'fill_fields' | 'click_ref';
+  readOnly?: true;
+  readId?: string;
   ref?: string;
   fields?: TabEdit[];
   fillId?: string;
@@ -23,6 +25,9 @@ type Command = {
 };
 type Reply = {
   text: string;
+  readId?: string;
+  readLines?: string[];
+  upgradeRequired?: boolean;
   fieldTargets?: FieldTarget[];
   supportsChoices?: boolean;
   labels?: string[];
@@ -52,6 +57,37 @@ const isId = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
 const isLabel = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 100 && !/[\r\n]/.test(value);
+
+// A read can never mint an action proof, a field reference or a submission receipt.
+// Do not fall back to parsing the ordinary snapshot from older extensions.
+export function pageObservation(input: Record<string, unknown>, expectedId?: string) {
+  const { readId, readLines } = input;
+  if (
+    input.blocked ||
+    input.notExecuted ||
+    input.login ||
+    !isId(readId) ||
+    (expectedId !== undefined && readId !== expectedId) ||
+    !Array.isArray(readLines) ||
+    !readLines.length ||
+    readLines.length > 120
+  )
+    return;
+  const lines: string[] = [];
+  for (const line of readLines) {
+    if (
+      typeof line !== 'string' ||
+      !line ||
+      line.length > 500 ||
+      line !== line.normalize('NFC').trim().replace(/\s+/g, ' ') ||
+      /@[tb]\d+\b|[\u200b\u202a-\u202e\u2066-\u2069]/iu.test(line)
+    )
+      return;
+    lines.push(line);
+  }
+  const text = lines.join('\n');
+  if (text.length <= 14000 && text === input.text) return { text, readId, readLines: lines };
+}
 
 function readTargets(targets: unknown[]): FieldTarget[] | undefined {
   const result: FieldTarget[] = [];
@@ -268,6 +304,22 @@ export class TabHandoff {
         const pending = grant.pending;
         if (!pending?.sent || pending.id !== input.id || typeof input.text !== 'string') return send(409, {});
         const { action, receipt, receiptId } = pending.command;
+        if (action === 'snapshot' && pending.command.readOnly) {
+          const observation = pageObservation(input, pending.command.readId);
+          pending.finish(
+            observation
+              ? { ...observation, blocked: false }
+              : {
+                  blocked: true,
+                  notExecuted: true,
+                  login: input.login === true,
+                  upgradeRequired:
+                    !input.blocked && !input.login && !input.notExecuted && !input.readId && !input.readLines,
+                  text: '未能核实授权标签页的正文。'
+                }
+          );
+          return send(200, {});
+        }
         const acceptsReceipt =
           receipt &&
           (action === 'inspect' || (action === 'snapshot' && receiptId && receiptId === input.receiptId));

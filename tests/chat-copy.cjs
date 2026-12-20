@@ -156,7 +156,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
     'PASS 7. Native selection survives streaming prose and code. Copy works for partial and final replies, tools, prompts, supplements and Spotlight'
   );
   await checkProjectResults(wc, js);
-  await checkDeliveryResults(wc, js);
+  await checkDeliveryResults(wc, js, select, copy);
   await require('./chat-steering.cjs')(wc);
   await require('./chat-queue.cjs')(win, root, scratch, copied);
   await require('./chat-progress.cjs')(win, root, scratch, copied);
@@ -408,7 +408,7 @@ async function checkProjectResults(wc, js) {
   }
 }
 
-async function checkDeliveryResults(wc, js) {
+async function checkDeliveryResults(wc, js, select, copy) {
   const initial = [
     { label: '交付 one.txt', passed: true },
     {
@@ -489,6 +489,7 @@ async function checkDeliveryResults(wc, js) {
     const check = { label: '核对提交或发送结果', passed: true, pageReceipt };
     const proof = await show('completed', [check]);
     assert.match(proof.summary, /已核对网页回执/);
+    assert.doesNotMatch(proof.summary, /网页原文/);
     assert.ok(proof.list[0].includes(pageReceipt.origin + pageReceipt.text));
     assert.doesNotMatch(proof.html, /<img /);
     await js("document.querySelector('.delivery-checks summary').click()");
@@ -501,6 +502,33 @@ async function checkDeliveryResults(wc, js) {
     );
     const disputed = await show('needs_verification', [{ ...check, passed: false }]);
     assert.doesNotMatch(disputed.html, /已核对网页回执|订单已确认/);
+
+    const pageSource = { origin: 'https://shop.test', text: '订单号：  A-17 <img src=x>' };
+    const source = { label: '核对订单号', passed: true, pageSource };
+    const verified = await show('completed', [source]);
+    assert.match(verified.summary, /已核对网页原文/);
+    assert.doesNotMatch(verified.html, /网页回执|<img /);
+    assert.ok(verified.list[0].includes(pageSource.origin + pageSource.text));
+    await js("document.querySelector('.delivery-checks summary').click()");
+    wc.debugger.attach();
+    try {
+      for (const [part, expected] of [
+        ['first', pageSource.origin],
+        ['last', '订单号：  A-17']
+      ]) {
+        const selector = '[aria-label="网页原文"] bdi:' + part + '-child';
+        await js(`document.querySelector('${selector}').scrollIntoView({block:'center',behavior:'instant'})`);
+        await select(selector, expected);
+        for (let i = 0; i < 100 && !(await js("!!document.querySelector('.chat-copy-selection')")); i++)
+          await delay(15);
+        await copy('.chat-copy-selection', expected);
+        await js('window.getSelection().removeAllRanges()');
+      }
+    } finally {
+      wc.debugger.detach();
+    }
+    const unverified = await show('needs_verification', [{ ...source, passed: false }]);
+    assert.doesNotMatch(unverified.html, /网页原文|shop\.test|A-17/);
   }
   const awaiting = await show('running', initial, true);
   assert.match(awaiting.summary, /需补齐 2 份文件，等待审批/);

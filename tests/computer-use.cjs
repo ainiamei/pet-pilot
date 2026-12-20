@@ -20,6 +20,7 @@ buildSync({
     contents: "export { dispatchPrompt } from './src/main/agent/promptReceipt'; " +
       "export { resolveMentionInput } from './src/main/agent/contextMentions'; " +
       "export { draftFieldInstruction, handoffFieldInstruction } from './src/main/agent/browserEffects'; " +
+      "export { parseTabLookup } from './src/main/agent/tabPageLookup'; " +
       "export { sourceQuoteContext } from './src/main/agent/sourceReferences'; " +
       "export { HarnessMemory } from './src/main/agent/harnessMemory'; export { LiveCommands } from './src/main/agent/liveCommands'; export { DurableTasks } from './src/main/agent/durableTasks'; export { AgentOrchestrator } from './src/main/agent/orchestrator'; export { SemanticBrowserEngine } from './src/main/drivers/browserEngine'; export { OSDriver } from './src/main/drivers/osDriver'; export { runVerifiedMessagingSkill } from './src/main/agent/verifiedMessagingSkill'; export { exportMarkdownDocument } from './src/main/export/documentExporter'; export { inspectOfficeFile, patchOfficeFile } from './src/main/office/officeFile'; export { auditOfficeDelivery } from './src/main/office/deliveryAudit'; export { configureTaskChecks, verifyTaskChecks, prepareFileOutput } from './src/main/agent/taskChecks'; export { WorkflowRuntime } from './src/main/agent/workflowRuntime'; export { summarizeExecution } from './src/main/agent/executionQuality'; export { executeBuiltinTool } from './src/main/agent/tools/builtinTools';",
     resolveDir: root, loader: 'ts'
@@ -1829,6 +1830,7 @@ require('./handoff-receipts.cjs')({ test, orchestrate });
 require('./draft-field-instructions.cjs')({ test, draftFieldInstruction: require(bundle).draftFieldInstruction,
   handoffFieldInstruction: require(bundle).handoffFieldInstruction });
 require('./handoff-fields.cjs')({ test, orchestrate });
+require('./handoff-readonly.cjs')({ test, orchestrate, parseTabLookup: require(bundle).parseTabLookup });
 
 test('11. approval shows live account and recipient, then refuses a changed destination', async ({ browser, origin }) => {
   const url = origin + '/approval';

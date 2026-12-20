@@ -8,6 +8,21 @@ interface DeliveryChecksProps {
   awaitingApproval: boolean;
 }
 
+function PageEvidence({
+  label,
+  evidence
+}: {
+  label: string;
+  evidence: NonNullable<RequirementResult['pageSource']>;
+}) {
+  return (
+    <div className="delivery-page-receipt" role="group" aria-label={label}>
+      <bdi>{evidence.origin}</bdi>
+      <bdi style={{ whiteSpace: 'pre-wrap' }}>{evidence.text}</bdi>
+    </div>
+  );
+}
+
 // One file can have several requirements. Never count a single passing rule as
 // a completed repair while another rule for the same file still fails.
 function summarizeRepairs(checks: readonly RequirementResult[], running: boolean) {
@@ -41,6 +56,7 @@ export function DeliveryChecks({ checks, running, awaitingApproval }: DeliveryCh
   if (!checks?.length) return null;
   const passed = checks.filter((item) => item.passed).length;
   const hasReceipt = checks.some((item) => item.passed && item.pageReceipt);
+  const hasSource = checks.some((item) => item.passed && item.pageSource);
   const { pending, verified, incomplete } = summarizeRepairs(checks, running);
   const unresolved = passed !== checks.length || pending > 0 || incomplete > 0;
   return (
@@ -58,6 +74,7 @@ export function DeliveryChecks({ checks, running, awaitingApproval }: DeliveryCh
           )}
           {verified > 0 && <strong data-state="passed">已补齐 {verified} 份文件</strong>}
           {hasReceipt && <strong data-state="passed">已核对网页回执</strong>}
+          {hasSource && <strong data-state="passed">已核对网页原文</strong>}
           {incomplete > 0 && <strong data-state="incomplete">{incomplete} 份文件仍待处理</strong>}
         </span>
         <WorkbenchIcon name="down" />
@@ -75,11 +92,9 @@ export function DeliveryChecks({ checks, running, awaitingApproval }: DeliveryCh
               </span>
               {!item.passed && item.detail && <p>{item.detail}</p>}
               {item.passed && item.pageReceipt && (
-                <div className="delivery-page-receipt">
-                  <bdi>{item.pageReceipt.origin}</bdi>
-                  <bdi>{item.pageReceipt.text}</bdi>
-                </div>
+                <PageEvidence label="网页回执" evidence={item.pageReceipt} />
               )}
+              {item.passed && item.pageSource && <PageEvidence label="网页原文" evidence={item.pageSource} />}
             </li>
           );
         })}

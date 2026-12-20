@@ -30,6 +30,9 @@ async function operate(command, origin, epoch, navigation, sessionId) {
   const state = globalThis.petPilotHandoff;
   const plan = state.plan;
   delete state.plan;
+  // Consume the baseline even on a failed check or an intervening command.
+  const priorRead = state.read;
+  delete state.read;
   const normalize = (text) => (text || '').normalize('NFC').trim().replace(/\s+/g, ' ');
   const trim = (text) => normalize(text).slice(0, 100);
   // A wrapping label can include the entire option list or a textarea's old
@@ -166,6 +169,185 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     current.every(
       ({ node, identity }, index) => node === prior[index].node && identity === prior[index].identity
     );
+  if (command.readOnly !== undefined || command.readId !== undefined) {
+    state.refs.clear();
+    if (
+      command.action !== 'snapshot' ||
+      command.readOnly !== true ||
+      Object.keys(command).some((key) => !['action', 'readOnly', 'readId'].includes(key))
+    )
+      return refused('只读核验不能与其他操作混用。');
+    const checking = command.readId !== undefined;
+    if (
+      document.hidden ||
+      !document.body ||
+      (checking &&
+        (!priorRead ||
+          priorRead.id !== command.readId ||
+          priorRead.url !== location.href ||
+          priorRead.epoch !== epoch ||
+          priorRead.expires <= Date.now() ||
+          !sameAccounts(priorRead.accounts)))
+    )
+      return refused('原只读记录已失效，请回到授权标签页重新读取。');
+
+    // Keep rendered body text separate from the title, control descriptions
+    // and form values used by the interactive snapshot.
+    const excluded =
+      'title,h1,h2,h3,h4,h5,h6,script,style,template,noscript,svg,canvas,iframe,object,embed,' +
+      'header,footer,nav,aside,menu,a,button,input,label,legend,textarea,select,option,datalist,summary,output,' +
+      '[hidden],[inert],[aria-hidden="true" i],[contenteditable],[onclick],[aria-haspopup],' +
+      '[role=heading i],[role=navigation i],[role=banner i],[role=menu i],[role=menuitem i],' +
+      '[role=link i],[role=button i],[role=textbox i],[role=combobox i],[role=listbox i],' +
+      '[role=checkbox i],[role=radio i],[role=switch i],[role=tab i],[role=toolbar i],[role=option i]';
+    const labels = new Set();
+    for (const node of document.querySelectorAll('[aria-labelledby]')) {
+      if (!node.matches(excluded)) continue;
+      for (const id of node.getAttribute('aria-labelledby').split(/\s+/)) if (id) labels.add(id);
+    }
+    const readable = (node) => {
+      if (labels.has(node.id) || node.matches(excluded)) return false;
+      const style = getComputedStyle(node);
+      const box = node.getBoundingClientRect();
+      return (
+        node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+        box.width > 0 &&
+        box.height > 0 &&
+        box.right + scrollX > 0 &&
+        box.bottom + scrollY > 0 &&
+        style.clip === 'auto' &&
+        style.clipPath === 'none' &&
+        !style.filter.includes('opacity(0)') &&
+        !(['clip', 'hidden'].includes(style.overflowX) && node.scrollWidth > node.clientWidth) &&
+        !(['clip', 'hidden'].includes(style.overflowY) && node.scrollHeight > node.clientHeight) &&
+        style.fontSize !== '0px' &&
+        !/(?:^rgba\(.*,|\/)\s*0\)$/.test(style.webkitTextFillColor || style.color)
+      );
+    };
+    const readLines = [];
+    let length = 0;
+    let overflow = false;
+    const add = (value) => {
+      const line = normalize(value);
+      if (!line || /@[tb]\d+\b|[\u200b\u202a-\u202e\u2066-\u2069]/iu.test(line)) return;
+      length += line.length + (readLines.length ? 1 : 0);
+      if (line.length > 500 || readLines.length >= 120 || length > 14000) overflow = true;
+      else readLines.push(line);
+    };
+    // Do not reduce a partially hidden or interactive cell to a different
+    // value. Reject ambiguous column mappings, including merged cells.
+    const field = (node, container) => {
+      for (let parent = node; parent !== container; parent = parent.parentElement) {
+        if (!readable(parent)) return '';
+      }
+      if (node.querySelector('table,dl,br') || ![...node.querySelectorAll('*')].every(readable)) return '';
+      const value = normalize(node.innerText);
+      return value.includes('|') ? '' : value;
+    };
+    const captionKey = (name) => name.replace(/[：:]$/, '').trim();
+    const table = (node) => {
+      const [header, ...rows] = node.rows;
+      if (!header || !header.cells.length) return;
+      const values = (row) =>
+        [...row.cells].map((cell) => (cell.colSpan === 1 && cell.rowSpan === 1 ? field(cell, node) : ''));
+      // Detail views often use a row header followed by a single value.
+      if (header.cells[1]?.tagName === 'TD') {
+        const entries = [header, ...rows];
+        if (
+          !entries.every(
+            ({ cells }) =>
+              cells.length === 2 &&
+              cells[0].tagName === 'TH' &&
+              cells[0].scope !== 'col' &&
+              cells[1].tagName === 'TD'
+          )
+        )
+          return;
+        for (const entry of entries) {
+          if (overflow) return;
+          const [name, value] = values(entry);
+          if (captionKey(name) && value) add(captionKey(name) + '：' + value);
+        }
+        return;
+      }
+      if ([...header.cells].some((cell) => cell.tagName !== 'TH')) return;
+      const names = values(header).map(captionKey);
+      if (!names.every(Boolean) || new Set(names).size !== names.length) return;
+      for (const row of rows) {
+        if (
+          overflow ||
+          row.cells.length !== names.length ||
+          [...row.cells].some((cell) => cell.rowSpan !== 1 || cell.colSpan !== 1)
+        )
+          return;
+        // Bind by the original column index before dropping any unreadable
+        // cells. An Actions column with buttons must not shift the other fields.
+        const parts = values(row).flatMap((cell, index) => (cell ? [names[index] + '：' + cell] : []));
+        if (parts.length) add(parts.join(' | '));
+      }
+    };
+    const definitions = (node) => {
+      const items = [...node.querySelectorAll('dt,dd')].filter((item) => item.closest('dl') === node);
+      for (let index = 0; index < items.length; index += 2) {
+        const term = items[index];
+        const detail = items[index + 1];
+        if (overflow || term.tagName !== 'DT' || detail?.tagName !== 'DD') return;
+        const name = captionKey(field(term, node));
+        const value = field(detail, node);
+        if (name && value) add(name + '：' + value);
+      }
+    };
+    let pending = '';
+    let incomplete = false;
+    const flush = () => {
+      if (!incomplete) add(pending);
+      pending = '';
+      incomplete = false;
+    };
+    const visit = (node, depth) => {
+      if (depth > 128) {
+        overflow = true;
+        return;
+      }
+      if (node.tagName === 'BR') return flush();
+      if (!readable(node)) {
+        // An excluded inline fragment must not turn a partial field into a
+        // complete one (e.g. a visible prefix of an order number).
+        incomplete = true;
+        return;
+      }
+      const style = getComputedStyle(node);
+      const block = style.display !== 'inline';
+      if (block) flush();
+      if (node.tagName === 'TABLE') return table(node);
+      if (node.tagName === 'DL') return definitions(node);
+      for (const child of node.childNodes) {
+        if (overflow) return;
+        if (child.nodeType === Node.ELEMENT_NODE) visit(child, depth + 1);
+        if (child.nodeType !== Node.TEXT_NODE) continue;
+        if (/^(pre|break-spaces)/.test(style.whiteSpace) && child.data.includes('\n')) {
+          for (const [index, part] of child.data.split('\n').entries()) {
+            if (overflow) return;
+            if (index) flush();
+            pending += part;
+          }
+        } else pending += child.data;
+      }
+      if (block) flush();
+    };
+    if (!document.documentElement.matches(excluded)) visit(document.body, 0);
+    flush();
+    if (overflow) return refused('可见正文超出只读核验范围，请先缩小页面结果范围。');
+    if (!readLines.length) return refused('没有可独立核验的可见正文。');
+    const text = readLines.join('\n');
+    if (checking) {
+      if (priorRead.text !== text) return refused('页面正文已改变，请重新读取。');
+      return { text, readId: priorRead.id, readLines };
+    }
+    const readId = crypto.randomUUID();
+    state.read = { id: readId, url: location.href, epoch, accounts, text, expires: Date.now() + 90_000 };
+    return { text, readId, readLines };
+  }
   const accountDetails = () => {
     const details = accounts.slice(0, 20).map((item) => item.detail);
     if (accounts.length > details.length)
@@ -698,12 +880,14 @@ async function operate(command, origin, epoch, navigation, sessionId) {
 const redirects = new Map();
 async function perform(grant, command) {
   try {
+    const epoch = processId + ':' + focusEpoch;
     const tab = await chrome.tabs.get(grant.tab);
     const window = await chrome.windows.getLastFocused();
     if (!tab.active || tab.windowId !== window.id || new URL(tab.url).origin !== grant.origin) {
       return reject('目前活动的标签页已切换或离开授权站点。');
     }
-    const redirect = redirects.get(grant.tab);
+    const reading = command.readOnly !== undefined || command.readId !== undefined;
+    const redirect = reading ? undefined : redirects.get(grant.tab);
     const navigation =
       command.action === 'snapshot' &&
       redirect?.sessionId === grant.sessionId &&
@@ -723,8 +907,9 @@ async function perform(grant, command) {
     const [reply] = await chrome.scripting.executeScript({
       target: { tabId: grant.tab, frameIds: [0] },
       func: operate,
-      args: [command, grant.origin, processId + ':' + focusEpoch, navigation, grant.sessionId]
+      args: [command, grant.origin, epoch, navigation, grant.sessionId]
     });
+    if (reading && epoch !== processId + ':' + focusEpoch) return reject('标签页焦点已改变，请重新读取。');
     if (!reply?.result) return { blocked: true, text: '没有读取到授权页面。' };
     const { redirect: next, ...result } = reply.result;
     if (next && command.action === 'click_ref' && next.id === command.receiptId) {

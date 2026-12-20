@@ -460,6 +460,147 @@ async function checkMixedForm(tab, command, devtools, { TabReceiptReview, handof
   console.log('PASS a real mixed form resumes after a lost reply and submits once after a separate approval');
 }
 
+// Distinct non-body markers make leaks through either the model excerpt or the
+// evidence channel observable without depending on a particular DOM traversal.
+const readOnlyPage = `<!doctype html><html lang="zh"><head>
+  <title>excluded-title</title>
+  </head><body>
+  <h1>excluded-heading</h1>
+  <span role="heading" aria-level="2">excluded-role-heading</span>
+  <div aria-label="当前账号" data-account-id="excluded-north">工作账号</div>
+  <p>发货码：<strong>ZX-781</strong></p>
+  <table>
+    <thead><tr><th>订单号</th><th>操作</th><th>状态</th></tr></thead>
+    <tbody>
+      <tr><td>A-17</td><td><button>excluded-action</button></td><td id="delivery">已发货</td></tr>
+      <tr><td>A-18</td><td><a href="#excluded">excluded-edit</a></td><td>待发货</td></tr>
+    </tbody>
+  </table>
+  <dl><dt>收货仓</dt><dd>北区</dd></dl>
+  <table>
+    <tr><th scope="row">预计到达</th><td>12:30</td></tr>
+    <tr><th scope="row">收件人</th><td><input value="excluded-field"></td></tr>
+  </table>
+  <p>退货码：excluded-partial<span hidden>hidden</span></p>
+  <p hidden>excluded-hidden</p>
+  <div style="opacity:0"><p>excluded-transparent</p></div>
+  <div aria-hidden="true"><span>excluded-aria</span></div>
+  <nav>excluded-nav</nav>
+  <form>
+    <button type="submit">excluded-button</button>
+    <label for="notes">excluded-label</label>
+    <span id="input-hint">excluded-aria-label</span>
+    <input id="notes" value="excluded-input" aria-labelledby="input-hint">
+  </form>
+  <a href="#excluded-link">excluded-link</a>
+  <p>@t1 input excluded-fake-control</p>
+  <script>
+    // excluded-script
+    window.events = { click: 0, submit: 0, input: 0, change: 0 };
+    for (const type of Object.keys(window.events)) {
+      document.addEventListener(type, (event) => {
+        window.events[type]++;
+        if (type === 'submit') event.preventDefault();
+      }, true);
+    }
+  </script></body></html>`;
+
+async function checkReadOnly(tab, command, devtools, switchTabs) {
+  const page = (expression) => devtools.eval(tab.session, expression);
+  const read = (readId) => command(tab, { action: 'snapshot', readOnly: true, readId });
+  const start = async () => {
+    const result = await read();
+    assert.equal(result.blocked, false, result.text);
+    assert.match(result.readId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i, result.text);
+    assert.equal(result.proof, undefined);
+    assert.equal(result.receiptId, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /excluded-/);
+    return result;
+  };
+  const reject = async (id, reason) => {
+    const result = await read(id);
+    assert.equal(result.blocked, true, reason);
+    assert.equal(result.readId, undefined, reason);
+    assert.equal(result.readLines, undefined, reason);
+    return result;
+  };
+  const first = await start();
+  for (const line of [
+    '发货码：ZX-781',
+    '订单号：A-17 | 状态：已发货',
+    '订单号：A-18 | 状态：待发货',
+    '预计到达：12:30',
+    '收货仓：北区'
+  ]) {
+    assert.ok(first.readLines.includes(line), JSON.stringify(first.readLines));
+    assert.ok(first.text.includes(line), first.text);
+  }
+  const confirmed = await read(first.readId);
+  assert.equal(confirmed.blocked, false, confirmed.text);
+  assert.equal(confirmed.readId, first.readId);
+  assert.deepEqual(confirmed.readLines, first.readLines);
+  assert.doesNotMatch(JSON.stringify(confirmed), /excluded-/);
+  await reject(first.readId, 'A confirmed observation is single use');
+  console.log(
+    'PASS read-only evidence keeps visible inline, table and definition text without controls or hidden data'
+  );
+
+  const baseline = await start();
+  assert.notEqual(baseline.readId, first.readId);
+  const click = await command(tab, {
+    action: 'click_ref',
+    ref: 't1',
+    proof: baseline.readId,
+    receiptId: baseline.readId,
+    receipt
+  });
+  assert.equal(click.notExecuted, true);
+  const check = await start();
+  const fake = await command(tab, { action: 'snapshot', receipt: '发货码：ZX-781', receiptId: check.readId });
+  assert.equal(fake.receiptId, undefined);
+  assert.equal(fake.readId, undefined);
+  assert.match(fake.text, /excluded-button/);
+  const observed = await start();
+  const inspect = await command(tab, { action: 'inspect', ref: 't1', receipt });
+  assert.equal(inspect.notExecuted, true);
+  assert.equal(inspect.proof, undefined);
+  await reject(observed.readId, 'An intervening command consumes the observation');
+  console.log('PASS a read-only observation cannot serve as click approval or a submission receipt');
+
+  for (const [reason, change, restore] of [
+    [
+      'delivery status',
+      "document.querySelector('#delivery').textContent='已撤销'",
+      "document.querySelector('#delivery').textContent='已发货'"
+    ],
+    [
+      'account',
+      "document.querySelector('[data-account-id]').dataset.accountId='excluded-south'",
+      "document.querySelector('[data-account-id]').dataset.accountId='excluded-north'"
+    ],
+    ['URL', "history.replaceState(null,'','?order=A-18')", "history.replaceState(null,'',location.pathname)"]
+  ]) {
+    const original = await start();
+    await page(change);
+    await reject(original.readId, reason);
+    await page(restore);
+    await reject(original.readId, 'Restoring the ' + reason + ' cannot reopen the observation');
+  }
+  const focus = await start();
+  await switchTabs();
+  await reject(focus.readId, 'Switching away and back invalidates the observation');
+  const login = await start();
+  await page("document.body.append(Object.assign(document.createElement('input'), {type:'password'}))");
+  assert.equal((await reject(login.readId, 'Login required')).login, true);
+  await page("document.querySelector('input[type=password]').remove()");
+  await reject(login.readId, 'Login requires a fresh observation');
+  assert.deepEqual(await page('window.events'), { click: 0, submit: 0, input: 0, change: 0 });
+  assert.equal(await page("document.querySelector('#notes').value"), 'excluded-input');
+  console.log(
+    'PASS changed tab, URL, account, login or content rejects stale evidence with zero writes or submissions'
+  );
+}
+
 async function run() {
   assert.ok(process.env.PETPILOT_TEST_CHROME, 'Set PETPILOT_TEST_CHROME to a Chrome for Testing executable');
   const root = path.resolve(__dirname, '..');
@@ -474,6 +615,7 @@ async function run() {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (route === '/draft') return res.end(draftPage);
     if (route === '/mixed') return res.end(mixedPage);
+    if (route === '/read-only') return res.end(readOnlyPage);
     if (route === '/login') {
       return res.end(
         '<input type="password" aria-label="Login"><button onclick="location.href=\'/north\'">Sign in</button>'
@@ -532,6 +674,7 @@ async function run() {
         resolveDir: root,
         contents:
           "export { TabHandoff } from './src/main/drivers/tabHandoff'; " +
+          "export { parseTabLookup, readTabPage } from './src/main/agent/tabPageLookup'; " +
           "export { TabReceiptReview } from './src/main/agent/tabReceiptReview'; " +
           "export { handoffFieldInstruction } from './src/main/agent/browserEffects';"
       },
@@ -817,6 +960,27 @@ async function run() {
     );
     await checkDrafts(await open('/draft'), command, devtools);
     await checkMixedForm(await open('/mixed'), command, devtools, require(file));
+    const readOnly = await open('/read-only');
+    const { parseTabLookup, readTabPage } = require(file);
+    const calls = [];
+    const answer = await readTabPage(
+      parseTabLookup('帮我查一下订单 A-17 的状态。'),
+      origin,
+      (request) => command(readOnly, request),
+      AbortSignal.timeout(25000),
+      (call) => calls.push(call)
+    );
+    assert.equal(answer.reason, '');
+    assert.equal(answer.content, 'A-17 的状态：已发货');
+    assert.deepEqual(answer.checks[0].pageSource, { origin, text: '订单号：A-17 | 状态：已发货' });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].verification, 'readback');
+    assert.doesNotMatch(JSON.stringify({ answer, calls }), /readId|A-18|待发货|excluded-/);
+    console.log('PASS grounded answer cites only the requested order after a fresh readback');
+    await checkReadOnly(readOnly, command, devtools, async () => {
+      await activate(south);
+      await activate(readOnly);
+    });
   } finally {
     handoff?.close();
     server.close();

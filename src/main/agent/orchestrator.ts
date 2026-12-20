@@ -1,6 +1,8 @@
 import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
+import { parseTabLookup, readTabPage } from './tabPageLookup';
+import type { TabCommand } from './tabFieldReview';
 import { TabReceiptReview } from './tabReceiptReview';
 import { prepareOutputRevision, reconcileOutputChecks, recordExactWrite } from './outputRevisions';
 import { normalizeCommonToolArgs } from './tools/toolResilience';
@@ -924,9 +926,14 @@ export class AgentOrchestrator {
     const lookup = simpleRead && !session.checkpoint && !session.tabHandoffOrigin &&
       (mode === 'auto' || mode === 'chat' || mode === 'safe_code') ? delimitedImageLookup(params, resolveTyped) : undefined;
     const mixedRead = !!lookup;
+    const lookupOrigin = resume ? resume.pageLookupOrigin : session.tabHandoffOrigin;
+    const pageLookup = lookupOrigin && !restricted && !quoted && !imageRequest && !imagePreview &&
+      (mode === 'auto' || mode === 'computer_use') && !params.attachments?.length &&
+      (resume ? !resume.actionAttempted && !resume.steeringNotes?.length && !resume.handedOffAction : simpleRead)
+      ? parseTabLookup(previous?.content ?? params.prompt) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
-    const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const chatOnly = !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
@@ -991,7 +998,9 @@ export class AgentOrchestrator {
     }
     const priorTabTask = !resume && !chatOnly && !imagePreview && session.tabHandoffOrigin &&
       session.checkpoint?.handedOffAction ? session.checkpoint : undefined;
-    if (!resume && !chatOnly && !imagePreview && !priorTabTask) {
+    // A side question must not discard a form recovery or file review.
+    const keepCheckpoint = !resume && pageLookup && !priorTabTask && session.checkpoint && !session.checkpoint.pageLookupOrigin;
+    if (!resume && !chatOnly && !imagePreview && !priorTabTask && !keepCheckpoint) {
       session.plan = [];
       delete session.checkpoint;
     }
@@ -1096,7 +1105,7 @@ export class AgentOrchestrator {
     this.store.upsertSession(session);
     this.onSessionUpdate(session);
 
-    if (!priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
+    if (!pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai)) {
       assistantMsg.failed = true;
       assistantMsg.runStatus = 'failed';
       assistantMsg.content =
@@ -1180,14 +1189,16 @@ export class AgentOrchestrator {
         return parse(original.content, label);
       };
       const fieldInstruction = (label: string) => latestFieldInstruction(draftFieldInstruction, label);
-      const tabReview = new TabReceiptReview(checkpoint, (command) => {
+      const runInTab = (command: TabCommand) => {
         const bridge = this.tabHandoff;
         if (!handoffOrigin || !bridge || bridge.origin(session.id) !== handoffOrigin) {
           throw new Error('请回到原浏览器标签页重新授权。');
         }
         return bridge.run(session.id, command, abortController.signal);
-      }, (reason) => saveCheckpoint(reason, undefined, undefined, true),
-      (label) => latestFieldInstruction(handoffFieldInstruction, label), () => steering.prompt(original.content));
+      };
+      const tabReview = new TabReceiptReview(checkpoint, runInTab,
+        (reason) => saveCheckpoint(reason, undefined, undefined, true),
+        (label) => latestFieldInstruction(handoffFieldInstruction, label), () => steering.prompt(original.content));
       if (priorTabTask) {
         // A new task must never use an old submission to prove its own
         // success. Keep the original task's continuation on the new reply.
@@ -1203,6 +1214,45 @@ export class AgentOrchestrator {
           ? '上次操作的结果仍需核实。'
           : '已核实上次点击的回执。') + '本次没有重新提交。可从检查点继续原任务，或切换到聊天模式直接提问。';
         this.onPresenceChange({ phase: 'needs_verification', statusText: '已保留原任务，未重复提交', sessionId: session.id });
+        return session;
+      }
+      if (lookupOrigin && pageLookup) {
+        checkpoint.pageLookupOrigin = lookupOrigin;
+        assistantMsg.routeBadge = '本地核对网页';
+        const result = await readTabPage(pageLookup, lookupOrigin, async (command) => {
+          if (handoffOrigin !== lookupOrigin) throw new Error('需要原标签页授权。');
+          const reply = await runInTab(command);
+          if (session.tabHandoffOrigin !== lookupOrigin || this.tabHandoff?.origin(session.id) !== lookupOrigin) {
+            throw new Error('原标签页授权已改变。');
+          }
+          return reply;
+        }, abortController.signal, (call, checking) => {
+          assistantMsg.toolCalls!.push(call);
+          this.onPresenceChange({ phase: 'browsing', sessionId: session.id,
+            statusText: checking ? '正在复核网页原文…' : '正在读取授权标签页…' });
+          markTool(false);
+          publishReply();
+        });
+        abortController.signal.throwIfAborted();
+        assistantMsg.firstTokenMs = Date.now() - startedAt;
+        if (result.login && !keepCheckpoint) {
+          pauseForTakeover(result.content);
+          return session;
+        }
+        assistantMsg.content = result.content;
+        assistantMsg.requirements = result.checks;
+        if (result.reason) {
+          assistantMsg.runStatus = result.checks.some((item) => item.passed) ? 'partially_completed' : 'needs_verification';
+          if (!keepCheckpoint) saveCheckpoint(result.reason, undefined, undefined, true);
+          else assistantMsg.content = result.login
+            ? '请登录后重新提问。已保留原任务的检查点。'
+            : result.content + '\n\n已保留原任务的检查点。';
+          this.onPresenceChange({ phase: 'needs_verification', statusText: result.reason, sessionId: session.id });
+        } else {
+          assistantMsg.runStatus = 'completed';
+          if (!keepCheckpoint) delete session.checkpoint;
+          this.onPresenceChange({ phase: 'completed', statusText: '已核对网页原文', sessionId: session.id });
+        }
         return session;
       }
       if (resume && imDispatches.length) {
@@ -2738,7 +2788,9 @@ ${session.rollingSummary}` });
             checkedPrematureFinish = true;
             if (streamRes.content) apiMessages.push({ role: 'assistant', content: streamRes.content });
             assistantMsg.content = assistantMsg.content.slice(0, draftStart);
-            apiMessages.push({ role: 'user', content: '[执行器验收反馈] 这一轮只观察了网页，没有登记验收条件。请重新对照用户原任务。若用户要求改动或交付，继续执行还没做的动作。若只需获取网页信息，请按真实观察登记 page_text 验收。无法完成时如实说明。' });
+            apiMessages.push({ role: 'user', content: handoffOrigin
+              ? '[执行器验收反馈] 只观察了授权标签页。请核对原任务，继续用户明确要求的操作或文件交付。只读查询不得为验收而改动页面。无法核实时如实说明。'
+              : '[执行器验收反馈] 这一轮只观察了网页，没有登记验收条件。请重新对照用户原任务。若用户要求改动或交付，继续执行还没做的动作。若只需获取网页信息，请按真实观察登记 page_text 验收。无法完成时如实说明。' });
             this.onSessionUpdate(session);
             continue;
           }
@@ -4202,7 +4254,7 @@ ${session.rollingSummary}` });
       assistantMsg.sourceReferences = turnSources.references(assistantMsg.content, session.currentCwd || session.workspaceDir);
       this.store.upsertSession(session);
       this.onSessionUpdate(session);
-      if (!chatOnly && !imagePreview && session.checkpoint && (assistantMsg.runStatus === 'failed' || assistantMsg.runStatus === 'stopped')) {
+      if (!chatOnly && !keepCheckpoint && !imagePreview && session.checkpoint && (assistantMsg.runStatus === 'failed' || assistantMsg.runStatus === 'stopped')) {
         saveCheckpoint(assistantMsg.runStatus === 'stopped' ? '任务已停止。继续前请重新核对实际状态。' :
           '任务执行中断。继续前请核对已经发出的动作。');
       }
@@ -4225,7 +4277,7 @@ ${session.rollingSummary}` });
       try {
         const telemetryFile = path.join(path.dirname(this.store.getWorkflowFile()), 'telemetry.jsonl');
         const badge = assistantMsg.routeBadge || '';
-        const route: TelemetryRouteKind = badge.includes('快车道')
+        const route: TelemetryRouteKind = pageLookup || badge.includes('快车道')
           ? 'fast_lane'
           : badge.includes('本地起跑')
             ? 'hybrid_escalated'
@@ -4247,7 +4299,7 @@ ${session.rollingSummary}` });
           }))
         });
       } catch {}
-      if (!planModeActive && !imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
+      if (!pageLookup && !planModeActive && !imageRequest && !imagePreview && !searchRequest && !restricted && !resume && ['answered', 'completed'].includes(assistantMsg.runStatus ?? '')) {
         const skipMemory = declinesMemory(original.content);
         if (!weChatMessage && !skipMemory) {
           this.learnAfterTurn(session.id, original, recalledMemoryIds);
