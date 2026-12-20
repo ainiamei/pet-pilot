@@ -2262,7 +2262,7 @@ async function handleBrowserControl(
     return { text: JSON.stringify(data), data, outcome: data.ref ? 'ok' : 'blocked' };
   }
   if (action === 'list_tabs' || action === 'new_tab' || action === 'switch_tab' || action === 'close_tab') {
-    if (action === 'new_tab') await ctx.browserEngine.newTab(typeof args.url === 'string' ? args.url : undefined);
+    if (action === 'new_tab') await ctx.browserEngine.openActiveTab(typeof args.url === 'string' ? args.url : undefined);
     if (action === 'switch_tab' || action === 'close_tab') {
       const tabId = String(args.tabId || '');
       const current = ctx.browserEngine.getState();

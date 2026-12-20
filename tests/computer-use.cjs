@@ -3102,8 +3102,67 @@ test('16. autonomous local page health checks distinguish failures and the fixed
     }, '已核验修复页面。'
   ]);
   assert.equal(status(await fixed.run()), 'completed');
-  await browser.newTab(origin + '/form');
-  assert.equal(browser.readPageDiagnostics(url), undefined);
+  const original = browser.getActionTabId();
+  const other = await browser.newTab(origin + '/form');
+  try {
+    assert.equal(browser.readPageDiagnostics(url), undefined);
+  } finally {
+    browser.switchTab(original);
+    browser.closeTab(other);
+  }
+  assert.equal(browser.readPageDiagnostics(url, original)?.errorCount, 0);
+});
+
+test('16. a new tab finishes loading before a follow-up navigation and retains its identity', async ({ browser, origin }) => {
+  const original = browser.getActionTabId();
+  const first = origin + '/form';
+  const second = origin + '/durable-submit?case=consecutive';
+  const id = await browser.newTab(first);
+  try {
+    const state = browser.getState();
+    assert.equal(state.activeTabId, id);
+    assert.equal(state.url, first);
+    assert.equal(state.loading, false, 'newTab returned while the previous navigation was still finishing');
+    const page = await browser.navigate(second);
+    assert.equal(page.url, second);
+    assert.equal(browser.getActionTabId(), id);
+    assert.equal(await currentContents(second).executeJavaScript('window.submits'), 0);
+  } finally {
+    if (original) browser.switchTab(original);
+    browser.closeTab(id);
+  }
+});
+
+test('16. parallel profile tabs finish independently without taking focus from the last tab', async ({ origin }) => {
+  const isolated = new SemanticBrowserEngine();
+  try {
+    const profiles = ['personal', 'work', 'test'];
+    const ids = await Promise.all(profiles.map((profile) => isolated.newTab(origin + '/form', profile)));
+    const state = isolated.getState();
+    assert.equal(state.activeTabId, ids.at(-1));
+    assert.equal(new Set(ids).size, profiles.length);
+    for (const [index, id] of ids.entries()) {
+      const tab = state.tabs.find((item) => item.id === id);
+      assert.equal(tab.profile, profiles[index]);
+      assert.equal(tab.loading, false);
+    }
+  } finally {
+    isolated.destroy();
+  }
+});
+
+test('16. switching away while a new tab opens does not hand the next action to another tab', async ({ origin }) => {
+  const isolated = new SemanticBrowserEngine();
+  try {
+    const first = await isolated.newTab(origin + '/form');
+    const pending = isolated.openActiveTab(origin + '/durable-submit?case=switched');
+    isolated.switchTab(first);
+    await assert.rejects(pending, /新标签页已切换/);
+    assert.equal(isolated.getActionTabId(), first);
+    assert.equal(isolated.getState().url, origin + '/form');
+  } finally {
+    isolated.destroy();
+  }
 });
 
 test('16. ambiguous labels and a missing web key emit no input', async ({ browser, origin }) => {

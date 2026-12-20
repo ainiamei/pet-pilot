@@ -910,8 +910,23 @@ export class SemanticBrowserEngine {
     this.disconnectExternalBrowser();
     const tab = this.registerTab(new BrowserWindow(this.windowOptions(profile)), profile);
     this.activateTab(tab);
+    const contents = tab.window.webContents;
     await tab.window.loadURL(address);
+    // Electron can resolve loadURL at did-finish-load, before did-stop-loading.
+    // A second navigation in that interval can receive the first page's stop.
+    await this.waitForMainFrame(contents);
+    if (contents.isDestroyed() || contents.isLoadingMainFrame()) {
+      throw new Error('新标签页已关闭或仍在加载，请核对当前页面。');
+    }
     return tab.id;
+  }
+
+  // Background callers may open several profiles in parallel. Only callers
+  // that will act on the foreground page need exclusive ownership of it.
+  async openActiveTab(url?: string, profile = this.profile): Promise<string> {
+    const id = await this.newTab(url, profile);
+    if (this.getActionTabId() !== id) throw new Error('新标签页已切换，请核对当前页面。');
+    return id;
   }
 
   async switchProfile(profile: BrowserProfile): Promise<void> {
@@ -919,7 +934,7 @@ export class SemanticBrowserEngine {
     if (!BROWSER_PROFILES.includes(profile)) throw new Error('未知的浏览器身份。');
     const existing = [...this.tabs.values()].filter((tab) => tab.profile === profile && !tab.window.isDestroyed()).at(-1);
     if (existing) this.switchTab(existing.id);
-    else await this.newTab(undefined, profile);
+    else await this.openActiveTab(undefined, profile);
   }
 
   switchTab(tabId: string): void {
@@ -1151,7 +1166,7 @@ export class SemanticBrowserEngine {
       await this.loadPage(command.url);
       return;
     }
-    if (command.action === 'new_tab') { await this.newTab(command.url, command.profile); return; }
+    if (command.action === 'new_tab') { await this.openActiveTab(command.url, command.profile); return; }
     if (command.action === 'switch_profile') { await this.switchProfile(command.profile); return; }
     if (command.action === 'switch_tab') { this.switchTab(command.tabId); return; }
     if (command.action === 'close_tab') { this.closeTab(command.tabId); return; }
@@ -1217,8 +1232,10 @@ export class SemanticBrowserEngine {
     }
     try {
       await this.ensureWindow().loadURL(url);
-    } catch {
-      throw new Error(this.getState().error || '网页导航未完成，请重试。');
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error && typeof error.code === 'string' &&
+        /^ERR_[A-Z0-9_]{1,60}$/.test(error.code) ? '（' + error.code + '）' : '';
+      throw new Error(this.getState().error || '网页导航未完成' + code + '，请重试。');
     }
   }
 
@@ -1544,21 +1561,24 @@ export class SemanticBrowserEngine {
     throw new SnapshotInvalidated('页面仍在切换，请重新读取快照。');
   }
 
+  private async waitForMainFrame(contents: WebContents) {
+    if (contents.isDestroyed() || !contents.isLoadingMainFrame()) return;
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timeout);
+        contents.removeListener('did-stop-loading', finish);
+        contents.removeListener('destroyed', finish);
+        resolve();
+      };
+      const timeout = setTimeout(finish, 450);
+      contents.once('did-stop-loading', finish);
+      contents.once('destroyed', finish);
+    });
+  }
+
   private async snapshotAfterAction(): Promise<BrowserSemanticSnapshot> {
     const contents = this.isUsingExternalCdp() || this.win?.isDestroyed() ? undefined : this.win?.webContents;
-    if (contents?.isLoadingMainFrame()) {
-      await new Promise<void>((resolve) => {
-        const finish = () => {
-          clearTimeout(timeout);
-          contents.removeListener('did-stop-loading', finish);
-          contents.removeListener('destroyed', finish);
-          resolve();
-        };
-        const timeout = setTimeout(finish, 450);
-        contents.once('did-stop-loading', finish);
-        contents.once('destroyed', finish);
-      });
-    }
+    if (contents) await this.waitForMainFrame(contents);
     try {
       return await this.snapshot();
     } catch (error) {

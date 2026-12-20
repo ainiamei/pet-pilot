@@ -859,7 +859,7 @@ export class AgentOrchestrator {
         (tab.id === checkpoint.browserTabId && (tab.url === checkpoint.browserUrl || tab.id === checkpoint.takeoverGate?.tabId)));
       if (savedTab?.profile === checkpoint.browserProfile) this.browserEngine.switchTab(savedTab.id);
       else {
-        const tabId = await this.browserEngine.newTab(checkpoint.browserUrl, checkpoint.browserProfile);
+        const tabId = await this.browserEngine.openActiveTab(checkpoint.browserUrl, checkpoint.browserProfile);
         controller.signal.throwIfAborted();
         if (current && !current()) throw new Error('任务已停止或检查点已变化。');
         checkpoint.browserRecoveryTabId = tabId;
