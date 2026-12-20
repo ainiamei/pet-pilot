@@ -31,6 +31,13 @@ export interface ReviewProgress {
 }
 
 export interface ChangeProof {
+  /** Source identity is independent of the backup's file identity. */
+  original?: FileVersionGuard;
+  executableBefore?: boolean;
+  executableAfter?: boolean;
+  /** Verified end of the chain after the user's undo/redo. Never changes the historical diff. */
+  adjusted?: FileVersionGuard;
+  adjustedPrevious?: FileVersionGuard;
   result: FileVersionGuard;
   previous?: FileVersionGuard;
   backup?: FileVersionGuard;

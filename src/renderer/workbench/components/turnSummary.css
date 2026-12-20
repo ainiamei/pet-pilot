@@ -1,0 +1,141 @@
+.net-heading,
+.net-toolbar,
+.net-total,
+.net-actions,
+.net-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.net-heading,
+.net-toolbar {
+  justify-content: space-between;
+}
+
+.turn-changes .net-toggle,
+.turn-changes .net-save:enabled {
+  color: var(--accent-text);
+}
+
+.net-toggle[aria-expanded='true'],
+.net-save:enabled {
+  background: var(--accent-bg);
+}
+
+.net-review {
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-variant-numeric: tabular-nums;
+}
+
+.net-toolbar {
+  padding: 5px 6px 5px 10px;
+}
+
+.net-total {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.net-actions {
+  gap: 2px;
+  margin-left: auto;
+}
+
+.net-actions button[aria-disabled='true'] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.net-review p {
+  padding: 0 10px 6px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.net-review .net-status {
+  color: var(--accent-text);
+}
+
+.net-status:empty,
+.net-total:empty {
+  display: none;
+}
+
+.net-file {
+  border-top: 1px solid var(--line);
+}
+
+.net-file summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+
+.net-file summary:hover {
+  background: var(--hover);
+}
+
+.net-file summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.net-file .wb-icon {
+  flex: none;
+}
+
+.net-file bdi {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.net-file[data-operation='unavailable'] summary {
+  color: var(--danger-text);
+}
+
+.net-file .change-lines {
+  border-bottom: 0;
+}
+
+.net-file:last-child .change-lines {
+  border-radius: 0 0 9px 9px;
+}
+
+@container (width < 440px) {
+  .net-file .change-lines > div {
+    grid-template-columns: repeat(2, minmax(2ch, auto)) 2.5ch 1fr;
+  }
+
+  .net-refresh span {
+    display: none;
+  }
+}
+
+@container (width < 300px) {
+  .net-file summary {
+    flex-wrap: wrap;
+  }
+
+  .net-file bdi {
+    flex: 1 0 calc(100% - 22px);
+  }
+
+  .net-file summary > span:first-of-type {
+    margin-left: 22px;
+  }
+
+  .net-actions button {
+    padding-inline: 5px;
+  }
+}

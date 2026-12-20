@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import { parseSavePatchResult, parseTurnReview } from '../shared/turnReview';
 import { createPromptSender } from './promptSubmission';
 import { createSteeringSender } from './steeringSubmission';
 import { parseRevealSource, parseSourcePreview, type SourceRequest } from '../shared/sourceReference';
@@ -123,6 +124,10 @@ const pilotAPI = {
     parseSourcePreview(await ipcRenderer.invoke('pilot:preview-source', request)),
   revealSource: async (request: SourceRequest) =>
     parseRevealSource(await ipcRenderer.invoke('pilot:reveal-source', request)),
+  reviewTurnChanges: async (sessionId: string, messageId: string) =>
+    parseTurnReview(await ipcRenderer.invoke('pilot:review-turn-changes', { sessionId, messageId })),
+  saveTurnPatch: async (sessionId: string, messageId: string, revision: string) =>
+    parseSavePatchResult(await ipcRenderer.invoke('pilot:save-turn-patch', { sessionId, messageId, revision })),
   reviewFileChange: async (sessionId: string, diffId: string): Promise<FileReview> => {
     const result: unknown = await ipcRenderer.invoke('pilot:review-file-change', { sessionId, diffId });
     if (!isFileReview(result)) throw new Error('变更记录不完整，请刷新后重试。');

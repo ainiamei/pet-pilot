@@ -1,9 +1,42 @@
 // Reuse the workbench built by chat-find, with the real preload and a private
 // profile. The window sees two same-named files with separate review receipts.
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { ipcMain } = require('electron');
+const { buildSync } = require('esbuild');
+
+// Apply the actual text sent to the clipboard IPC against a clean copy. Never
+// use the developer's clipboard, repository, attributes or global Git settings.
+function applyCopiedPatch(scratch, patch, before, after, test) {
+  const cwd = fs.mkdtempSync(path.join(scratch, 'net-patch-'));
+  fs.mkdirSync(path.join(cwd, 'src'));
+  const file = path.join(cwd, 'src/index.ts');
+  fs.writeFileSync(file, before);
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !/^(?:GIT_|XDG_CONFIG_HOME$)/i.test(key))
+  );
+  Object.assign(env, {
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: path.join(cwd, 'no-settings'),
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_CEILING_DIRECTORIES: fs.realpathSync.native(scratch),
+    XDG_CONFIG_HOME: cwd
+  });
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'core.autocrlf=false', 'apply', ...args, '-'], {
+      env,
+      cwd,
+      input: patch,
+      windowsHide: true
+    });
+  git('--check');
+  git();
+  assert.equal(fs.readFileSync(file, 'utf8'), after);
+  assert.equal(fs.readFileSync(path.join(cwd, 'test/index.ts'), 'utf8'), test);
+}
 
 module.exports = async function checkChatReview(win, scratch, copied) {
   const wc = win.webContents;
@@ -152,6 +185,7 @@ module.exports = async function checkChatReview(win, scratch, copied) {
   const tasks = [];
   const resumes = [];
   const resumeReceipt = Promise.withResolvers();
+  const aggregate = { reads: [], saves: [] };
   const handlers = {
     'pilot:license-status': () => ({ activated: true }),
     'pilot:get-init-state': () => ({
@@ -187,6 +221,14 @@ module.exports = async function checkChatReview(win, scratch, copied) {
       assert.equal(target.sessionId, session.id);
       return reviews[target.diffId];
     },
+    'pilot:review-turn-changes': (_, target) => {
+      aggregate.reads.push(target);
+      return typeof aggregate.review === 'function' ? aggregate.review() : aggregate.review;
+    },
+    'pilot:save-turn-patch': (_, target) => {
+      aggregate.saves.push(target);
+      return aggregate.save;
+    },
     'pilot:send-prompt': (_, input) => {
       requests.push(input);
       return receipt.promise;
@@ -202,9 +244,216 @@ module.exports = async function checkChatReview(win, scratch, copied) {
   const suggestion = '\tconst value = Number(total);  \n\treturn Math.round(value); ';
   const suggested = draft + ':nth-child(3)';
   const question = '请逐条解释是否应该修改，先不要写文件。';
+  async function checkFinalChanges() {
+    const target = { sessionId: session.id, messageId: 'reply' };
+    const button = '.turn-changes[data-turn-id="reply"] .net-toggle';
+    const panel = '.net-review';
+    const copy = panel + ' .net-copy';
+    const save = panel + ' .net-save';
+    const refresh = panel + ' .net-refresh';
+    const status = (word) =>
+      until(
+        get(panel + ' .net-status[role="status"]') + '?.textContent.includes(' + JSON.stringify(word) + ')'
+      );
+    const disabled = (selector) =>
+      '(' + get(selector) + '?.matches(":disabled,[aria-disabled=true]")===true)';
+    const unavailable = async () => {
+      await until(disabled(copy) + ' && ' + disabled(save));
+      await js(get(copy) + '.click(); ' + get(save) + '.click()');
+    };
+    const name = 'src/index.ts';
+    const other = 'test/index.ts';
+    const start = 'export const price = Math.trunc;';
+    const middle = 'export const price = Math.floor;';
+    const end = 'export const price = Math.round;';
+    const specLine = 'expect(price(6.5)).toBe(7);';
+    // Capture two edits to the same file around a creation at another path.
+    // Keep IPC under test control for delayed, malformed and missing responses.
+    const bundle = path.join(scratch, 'turn-review.cjs');
+    buildSync({
+      stdin: {
+        contents: "export * from './fileChanges'; export * from './turnReview';",
+        resolveDir: path.resolve(__dirname, '../src/main/store')
+      },
+      outfile: bundle,
+      platform: 'node',
+      bundle: true
+    });
+    const { beginSnapshot, finishSnapshot, reviewSnapshot, reviewTurnChanges } = require(bundle);
+    const snapshots = fs.mkdtempSync(path.join(scratch, 'snapshots-'));
+    const project = fs.realpathSync.native(fs.mkdtempSync(path.join(scratch, 'project-')));
+    const originalDiffs = session.fileDiffs;
+    session.workspaceDir = project;
+    session.fileDiffs = [];
+    const write = (file, text) => {
+      const filePath = path.join(project, file);
+      const snapshot = beginSnapshot(snapshots, filePath);
+      const operation = snapshot.existedBefore ? 'edit' : 'write';
+      fs.writeFileSync(filePath, text + '\n');
+      const entry = finishSnapshot(snapshots, snapshot, { filePath, operation });
+      session.fileDiffs.unshift({ ...entry, messageId: target.messageId });
+      return entry;
+    };
+    for (const dir of ['src', 'test']) fs.mkdirSync(path.join(project, dir));
+    fs.writeFileSync(path.join(project, name), start + '\n');
+    write(name, middle);
+    const created = write(other, specLine);
+    const latest = write(name, end);
+    const latestRow = '.chat-scroll [data-diff-id="' + latest.id + '"]';
+    reviews[latest.id] = reviewSnapshot(snapshots, latest);
+    const read = () => reviewTurnChanges(snapshots, session, target.messageId);
+    aggregate.review = read;
+    const review = read();
+    const patch = review.patch;
+    assert.ok(patch, JSON.stringify(review));
+    await show(390);
+    await reachable(button);
+    assert.equal(await js(get(button) + '.getAttribute("aria-expanded")'), 'false');
+    assert.deepEqual(aggregate.reads, [], 'Read final differences only after opening the panel');
+    await activate(button);
+    await until(get(copy) + ' && !' + disabled(copy));
+    assert.deepEqual(aggregate.reads, [target]);
+    assert.equal(await js(get(button) + '.getAttribute("aria-expanded")'), 'true');
+    assert.equal(await js('getComputedStyle(' + get(button) + ').outlineStyle'), 'solid');
+    assert.deepEqual(
+      await js('Array.from(document.querySelectorAll(".net-file summary bdi"), el => el.textContent)'),
+      [name, other]
+    );
+    const firstFile = panel + ' .net-file[data-operation="edit"]';
+    const nextFile = panel + ' .net-file[data-operation="create"]';
+    const addedCode = firstFile + ' [data-kind="add"] code';
+    assert.match(await js(get(firstFile) + '.textContent'), /2 次操作/);
+    assert.equal(await js(get(firstFile + ' [data-kind="remove"] code') + '.textContent'), start);
+    assert.equal(await js(get(addedCode) + '.textContent'), end);
+    assert.equal(await js(get(panel) + '.textContent.includes(' + JSON.stringify(middle) + ')'), false);
+    assert.match(await js(get(panel + ' .net-total') + '.textContent'), /\+2.*[-−]1/);
+    await fits(panel);
+    await reachable(copy);
+    await reachable(save);
+    await reachable(refresh);
+    await activate(nextFile + ' summary');
+    await until(get(nextFile) + '.open');
+    await copySelection(addedCode, end);
+    await copySelection(nextFile + ' [data-kind="add"] code', specLine);
+    await js("document.documentElement.dataset.theme='dark'");
+    await fits(panel);
+    const count = copied.length;
+    await activate(copy);
+    await status('已复制补丁');
+    assert.deepEqual(aggregate.reads, [target, target]);
+    assert.deepEqual(copied.slice(count), [patch]);
+    applyCopiedPatch(scratch, copied[count], start + '\n', end + '\n', specLine + '\n');
+    // Even an identical patch with a different version must be reviewed again.
+    const later = new Date(Date.now() + 10_000);
+    fs.utimesSync(path.join(project, name), later, later);
+    const changed = read();
+    assert.notEqual(changed.revision, review.revision);
+    assert.equal(changed.patch, patch);
+    await click(copy);
+    await status('重新审阅');
+    assert.equal(copied.length, count + 1);
+    const saving = Promise.withResolvers();
+    aggregate.save = saving.promise;
+    await activate(save);
+    await until(() => aggregate.saves.length > 0);
+    await unavailable();
+    saving.resolve({ ok: true, message: '已保存本轮补丁' });
+    await status('已保存本轮补丁');
+    assert.deepEqual(aggregate.saves, [{ ...target, revision: changed.revision }]);
+    aggregate.save = { ok: false, message: '已取消保存' };
+    await click(save);
+    await status('已取消保存');
+    const partial = {
+      revision: '3'.repeat(64),
+      files: [
+        review.files[0],
+        { path: other, changes: 1, operation: 'unavailable', notice: '原始快照已丢失' }
+      ],
+      notice: '部分内容无法核验'
+    };
+    aggregate.review = partial;
+    await activate(copy);
+    await status('重新审阅');
+    await focused(refresh);
+    await unavailable();
+    assert.equal(await js(get(addedCode) + '.textContent'), end);
+    assert.ok(await js(get(panel) + '.textContent.includes("原始快照已丢失")'));
+    // An incomplete result carrying a patch is invalid. Hide the old version as well.
+    aggregate.review = { ...partial, patch };
+    await click(refresh);
+    await status('刷新');
+    assert.equal(await js('!!' + get(addedCode)), false);
+    aggregate.review = changed;
+    await click(refresh);
+    await until(get(addedCode) + ' && !' + disabled(copy));
+    const delayed = Promise.withResolvers();
+    aggregate.review = delayed.promise;
+    const reads = aggregate.reads.length;
+    await activate(copy);
+    await until(() => aggregate.reads.length > reads);
+    await unavailable();
+    await key('Escape');
+    await focused(button);
+    await until('!' + get(panel));
+    delayed.resolve(changed);
+    aggregate.review = {
+      ...changed,
+      files: [{ path: name, changes: 2, operation: 'unchanged' }],
+      patch: undefined,
+      notice: '没有净变化'
+    };
+    await activate(button);
+    await until(get(panel) + '?.textContent.includes("没有净变化")');
+    await unavailable();
+    aggregate.review = review;
+    await click(refresh);
+    await until(get(addedCode) + ' && !' + disabled(copy));
+    assert.equal(copied.length, count + 1);
+    assert.equal(aggregate.saves.length, 2);
+    await show(1190);
+    await activate(button);
+    await until('!!' + get(addedCode));
+    await reachable(save);
+    await click(latestRow + ' .file-change-toggle');
+    await until('!!' + get(latestRow + ' .change-lines code'));
+    assert.equal(await js(get(latestRow + ' [data-kind="remove"] code') + '.textContent'), middle);
+    assert.equal(await js(get(firstFile + ' [data-kind="remove"] code') + '.textContent'), start);
+    // A second view can undo the turn while copy is pending. The original
+    // response must not restore the preview or change the clipboard.
+    const pending = Promise.withResolvers();
+    aggregate.review = pending.promise;
+    const previous = aggregate.reads.length;
+    await click(copy);
+    await until(() => aggregate.reads.length > previous);
+    aggregate.review = partial;
+    wc.send('pilot:session-updated', {
+      ...session,
+      fileDiffs: session.fileDiffs.map((item) =>
+        item.id === created.id ? { ...item, reverted: true, selectionVersion: 1 } : item
+      )
+    });
+    await until(get(panel) + '?.textContent.includes("原始快照已丢失")');
+    pending.resolve(review);
+    await activate(refresh);
+    await status('已刷新');
+    await unavailable();
+    assert.equal(copied.length, count + 1);
+    assert.deepEqual(
+      aggregate.reads,
+      aggregate.reads.map(() => target)
+    );
+    assert.equal(requests.length, 0);
+    session.workspaceDir = scratch;
+    session.fileDiffs = originalDiffs;
+    delete reviews[latest.id];
+    console.log(
+      'PASS Final turn review copies one applicable patch, protects stale results and saves only a reviewed version'
+    );
+  }
   for (const [channel, handler] of Object.entries(handlers)) ipcMain.handle(channel, handler);
   wc.debugger.attach();
   try {
+    await checkFinalChanges();
     await show(390);
     await click(first + '.file-change-toggle');
     await until('!!' + get(first + '.change-lines code'));

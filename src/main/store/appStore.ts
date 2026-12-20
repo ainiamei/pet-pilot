@@ -11,6 +11,7 @@ import { compactSession, SessionArchive } from './sessionArchive';
 import type { SessionChange } from '../../shared/sessionHistory';
 import type { ChangeSelection, ReviewFileReceipt } from '../../shared/fileReview';
 import { getSharedUndoLedger } from './undoLedger';
+import { recordTurnAdjustment, reviewTurnChanges } from './turnReview';
 import { applyChangeSelection, beginSnapshot, discardSnapshot, finishSnapshot, restoreSnapshot, restoreReviewFile, reviewSessionChange, type FinishedChange, type PendingSnapshot } from './fileChanges';
 import { executeGitOpsTool } from '../agent/tools/gitOpsTool';
 
@@ -372,7 +373,18 @@ export class AppStore {
     const current = session.fileDiffs[0]?.messageId;
     const expired = session.fileDiffs.findIndex((item, i) => i >= 100 && item.messageId !== current);
     if (expired < 0) return;
-    for (const item of session.fileDiffs.splice(expired)) discardSnapshot(this.snapshotDir, item);
+    const removed = session.fileDiffs.splice(expired);
+    const expiredReplies = new Set(removed.map((item) => item.messageId));
+    for (const message of session.messages) {
+      if (expiredReplies.has(message.id)) message.changeHistoryTruncated = true;
+    }
+    for (const item of removed) discardSnapshot(this.snapshotDir, item);
+  }
+
+  reviewTurnChanges(sessionId: string, messageId: string) {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error('找不到原会话。');
+    return reviewTurnChanges(this.snapshotDir, session, messageId);
   }
 
   reviewFileChange(sessionId: string, diffId: string) {
@@ -398,9 +410,11 @@ export class AppStore {
     const action = selection?.direction === 'redo' ? '重新应用' : '撤销';
     try {
       if (selection) {
-        applyChangeSelection(this.snapshotDir, change, selection);
+        const receipt = applyChangeSelection(this.snapshotDir, change, selection);
+        recordTurnAdjustment(session, change, receipt);
       } else {
-        restoreSnapshot(this.snapshotDir, change);
+        const receipts = restoreSnapshot(this.snapshotDir, change);
+        for (const receipt of receipts) recordTurnAdjustment(session, change, receipt);
         change.reverted = true;
         delete change.revertedBlocks;
         change.selectionVersion = (change.selectionVersion ?? 0) + 1;

@@ -9,6 +9,7 @@ import type {
 import { reviewedLine, type ReviewQuote } from '../../../shared/sourceQuote';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { isReviewQuote, ReviewEditor } from './ReviewComment';
+import { TurnSummary } from './TurnSummary';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './turnChanges.css';
@@ -582,9 +583,18 @@ export function TurnChanges({
   const label = message ? '本轮改动' : '文件改动';
   return (
     <section className="turn-changes" data-turn-id={message?.id} aria-label={label}>
-      <div className="change-heading">
-        {label} · {changes.length} 项
-      </div>
+      {message && !running ? (
+        <TurnSummary
+          key={session.id + '/' + message.id}
+          sessionId={session.id}
+          messageId={message.id}
+          changes={changes}
+        />
+      ) : (
+        <div className="change-heading">
+          {label} · {changes.length} 项
+        </div>
+      )}
       {changes.map((change, index) => (
         <FileChange
           key={session.id + '/' + change.id}

@@ -15,7 +15,7 @@ import { parseSourceQuotes, reviewedLine } from '../../shared/sourceQuote';
 import type { AgentSession, FileDiffRecord } from '../../shared/types';
 import { captureFileVersion, matchesFileVersion, restoreExisting, sourceFileName } from './fileVersionGuard';
 import { reviewLines, unavailableReview, type CapturedEdit } from './reviewLines';
-import { commitSelection, isCapturedEdits, planSelection } from './changeBlocks';
+import { commitSelection, isCapturedEdits, planSelection, selectedBytes } from './changeBlocks';
 
 export interface PendingSnapshot {
   snapshotId: string;
@@ -49,7 +49,7 @@ export function beginSnapshot(dir: string, filePath: string): PendingSnapshot {
   return { snapshotId, existedBefore: true, backup: version, original };
 }
 
-function previewBytes(file: string, version: FileVersionGuard | undefined) {
+export function previewBytes(file: string, version: FileVersionGuard | undefined) {
   if (!version?.exists) return Buffer.alloc(0);
   const maxBytes = 2 * 1024 * 1024;
   if (typeof version.size !== 'number' || version.size > maxBytes) return;
@@ -115,7 +115,16 @@ export function finishSnapshot(
     const stored =
       recordText && Buffer.byteLength(recordText) <= 2 * 1024 * 1024 ? recordText : JSON.stringify(review);
     fs.writeFileSync(saved.preview, stored, { flag: 'wx', mode: 0o600 });
-    record.review = { result, previous, backup, transactionId, preview: captureFileVersion(saved.preview) };
+    record.review = {
+      original,
+      result,
+      previous,
+      backup,
+      transactionId,
+      preview: captureFileVersion(saved.preview),
+      executableBefore: backup ? executable(saved.backup) : undefined,
+      executableAfter: result.exists ? executable(filePath) : undefined
+    };
   } catch {
     // Without the review field the UI offers inspection only.
   }
@@ -164,6 +173,64 @@ function readReview(dir: string, change: FileDiffRecord) {
   const { edits, ...review } = stored;
   if (stored.truncated || !isCapturedEdits(edits, stored.lines.length)) throw new Error('差异块格式错误。');
   return { review, edits };
+}
+
+export function executable(file: string) {
+  return process.platform !== 'win32' && (fs.lstatSync(file).mode & 0o100) !== 0;
+}
+
+/** Read the sealed inputs once. Never infer selected blocks from the live file. */
+export function turnSnapshot(dir: string, change: FileDiffRecord) {
+  const proof = change.review;
+  if (
+    !proof ||
+    typeof change.existedBefore !== 'boolean' ||
+    change.existedBefore !== Boolean(proof.backup?.exists) ||
+    (change.operation !== 'write' && !change.existedBefore) ||
+    !['write', 'edit', 'move', 'delete'].includes(change.operation) ||
+    (change.operation === 'move') !== Boolean(change.previousPath) ||
+    (change.operation === 'move') !== Boolean(proof.previous) ||
+    proof.previous?.exists ||
+    (change.operation === 'delete') === proof.result.exists
+  )
+    throw new Error('缺少原始文件或变更记录。');
+  const { edits } = readReview(dir, change);
+  const backup = files(dir, change.snapshotId).backup;
+  const before = proof.backup ? previewBytes(backup, proof.backup) : undefined;
+  if (proof.backup && !before) throw new Error('文件超过预览范围。');
+  if (
+    proof.original &&
+    (proof.original.realPath !== (proof.previous ?? proof.result).realPath ||
+      proof.original.exists !== change.existedBefore ||
+      proof.original.digest !== proof.backup?.digest ||
+      proof.original.size !== proof.backup?.size ||
+      (proof.original.exists && proof.result.exists && proof.original.identity !== proof.result.identity))
+  )
+    throw new Error('原始文件与备份不符。');
+  let result = proof.adjusted ?? proof.result;
+  if (!proof.original && !proof.adjusted && change.revertedBlocks?.length && !change.reverted) {
+    if (!edits || !before || !result.exists) throw new Error('分段撤销记录不完整。');
+    const selected = selectedBytes(before, edits, change);
+    result = {
+      ...result,
+      size: selected.length,
+      digest: createHash('sha256').update(selected).digest('hex')
+    };
+  }
+  const wasExecutable = before ? (proof.executableBefore ?? executable(backup)) : undefined;
+  // Legacy edits and moves preserved the file's identity. An old deletion has
+  // no surviving identity and cannot prove continuity with an earlier edit.
+  const original =
+    proof.original ??
+    (before && proof.result.exists
+      ? {
+          ...proof.result,
+          realPath: (proof.previous ?? proof.result).realPath,
+          digest: proof.backup?.digest,
+          size: before.length
+        }
+      : undefined);
+  return { proof, before, result, wasExecutable, original };
 }
 
 export function reviewSnapshot(dir: string, change: FileDiffRecord): FileReview {
@@ -420,7 +487,7 @@ export function applyChangeSelection(dir: string, change: FileDiffRecord, input:
   const { edits } = readReview(dir, change);
   if (!edits) throw new Error('此记录不支持分段撤销。');
   const plan = planSelection(files(dir, change.snapshotId).backup, change, edits);
-  commitSelection(dir, change, plan, selection);
+  return commitSelection(dir, change, plan, selection);
 }
 
 export function restoreSnapshot(dir: string, change: FileDiffRecord) {
@@ -448,6 +515,15 @@ export function restoreSnapshot(dir: string, change: FileDiffRecord) {
     (previousPath && fs.existsSync(filePath))
   )
     throw new Error('未能核验还原结果，请检查文件。');
+  if (previousPath && review.previous) {
+    const removed = captureFileVersion(filePath);
+    if (removed.exists) throw new Error('移动后的路径又被占用，请核对文件。');
+    return [
+      { from: review.previous, to: restored },
+      { from: review.result, to: removed }
+    ];
+  }
+  return [{ from: review.result, to: restored }];
 }
 
 export function discardSnapshot(dir: string, change: FileDiffRecord) {

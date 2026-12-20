@@ -267,6 +267,8 @@ export interface ChatMessage {
   /** Conversation context only. Never represents work performed in this session. */
   inherited?: boolean;
   patchApplied?: boolean;
+  /** At least one of this reply's snapshots has expired. */
+  changeHistoryTruncated?: boolean;
   undoTransactionIds?: string[];
   /** Composer text before local mention and slash command expansion. */
   originalPrompt?: string;

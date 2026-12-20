@@ -1,5 +1,7 @@
-import { ipcMain, shell } from 'electron';
+import { dialog, ipcMain, shell } from 'electron';
 import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { parsePatchTarget, parseTurnTarget } from '../../shared/turnReview';
 import type { AgentSession } from '../../shared/types';
 import { isSessionId, parseSessionChange, type SessionChangeResult } from '../../shared/sessionHistory';
 import type { AppStore } from '../store/appStore';
@@ -14,6 +16,7 @@ export interface SessionIpcStoreLike extends Pick<
   | 'archivedSessions'
   | 'selectSession'
   | 'forkSession'
+  | 'reviewTurnChanges'
   | 'reviewFileChange'
   | 'revertFileSnapshot'
 > {
@@ -31,6 +34,7 @@ export interface SessionIpcDeps {
   onSessionDeleted?: () => void;
   broadcastToAll: (channel: string, payload: unknown) => void;
   readGeneratedImage: (file: string) => Promise<string | null> | string | null;
+  choosePatchFile?: () => Promise<string | undefined>;
   revealFile?: (file: string) => void;
   ipc?: Pick<typeof ipcMain, 'handle'>;
 }
@@ -47,6 +51,8 @@ export const SESSION_IPC_CHANNELS = [
   'pilot:preview-generated-image',
   'pilot:preview-source',
   'pilot:reveal-source',
+  'pilot:review-turn-changes',
+  'pilot:save-turn-patch',
   'pilot:review-file-change',
   'pilot:apply-change-selection',
   'pilot:revert-snapshot'
@@ -187,6 +193,63 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
       return deps.readGeneratedImage(file);
     }
   );
+
+  function turnReview(event: Electron.IpcMainInvokeEvent, raw: unknown) {
+    if (!deps.canManageSessions?.(event)) throw new Error('请在工作台查看本轮改动。');
+    const { sessionId, messageId } = parseTurnTarget(raw);
+    if (deps.ownsSession(sessionId)) throw new Error('该会话仍有任务，请在结束后查看。');
+    return deps.store.reviewTurnChanges(sessionId, messageId);
+  }
+  ipc.handle('pilot:review-turn-changes', turnReview);
+
+  let choosing = false;
+  ipc.handle('pilot:save-turn-patch', async (event, raw: unknown) => {
+    const target = parsePatchTarget(raw);
+    const stale = { ok: false, message: '文件或会话已变化，请刷新后重新审阅。' };
+    if (choosing) return { ok: false, message: '已有补丁在等待保存。' };
+    const original = turnReview(event, target);
+    if (!original.patch || original.revision !== target.revision) return stale;
+    choosing = true;
+    try {
+      const file = deps.choosePatchFile
+        ? await deps.choosePatchFile()
+        : await dialog
+            .showSaveDialog({
+              title: '保存本轮补丁',
+              defaultPath: 'petpilot.patch',
+              filters: [{ name: 'Git 补丁', extensions: ['patch'] }]
+            })
+            .then((result) => (result.canceled ? undefined : result.filePath));
+      if (!file) return { ok: false, message: '已取消保存。' };
+      if (!path.isAbsolute(file) || path.extname(file).toLowerCase() !== '.patch') {
+        return { ok: false, message: '请选择以 .patch 结尾的新文件。' };
+      }
+      // Dialogs are asynchronous. Never save a different revision or trust a
+      // patch body or destination supplied by the renderer.
+      const current = turnReview(event, target);
+      if (current.revision !== target.revision || current.patch !== original.patch) return stale;
+      const session = deps.store.getSession(target.sessionId);
+      if (!session) return stale;
+      const at = (root: string, name: string) => path.resolve(root, name).normalize('NFC').toLowerCase();
+      const workspace = fs.realpathSync.native(session.workspaceDir);
+      const dest = at(fs.realpathSync.native(path.dirname(file)), path.basename(file));
+      if (current.files.some((item) => at(workspace, item.path) === dest)) {
+        return { ok: false, message: '请将补丁保存到本轮改动以外的新路径。' };
+      }
+      try {
+        fs.writeFileSync(file, current.patch, { flag: 'wx', mode: 0o600, flush: true });
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'EEXIST')
+          return { ok: false, message: '文件已存在，请选择新名称。' };
+        return { ok: false, message: '未能完整保存，请检查目标文件和可用空间。' };
+      }
+      return { ok: true, message: '已保存补丁。' };
+    } catch {
+      return { ok: false, message: '未能保存补丁，请重新核对当前会话和文件。' };
+    } finally {
+      choosing = false;
+    }
+  });
 
   ipc.handle('pilot:review-file-change', (event, raw: unknown) => {
     if (!deps.canManageSessions?.(event)) throw new Error('请在工作台审阅文件。');

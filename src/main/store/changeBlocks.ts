@@ -83,6 +83,12 @@ function reconstruct(original: string[], edits: CapturedEdit[], change: FileDiff
   return { ids, reverted, expected, replacements };
 }
 
+/** Only captured content participates in the turn diff, never intervening user edits. */
+export function selectedBytes(original: Buffer, edits: CapturedEdit[], change: FileDiffRecord) {
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(original);
+  return Buffer.from(reconstruct(lines(text), edits, change).expected.join(''));
+}
+
 // Require a contiguous match at the same alignment in both directions. An
 // insertion into a deleted range or a choice between duplicates is a conflict.
 function alignment(source: string[], live: string[]) {
@@ -244,6 +250,7 @@ export function commitSelection(dir: string, change: FileDiffRecord, plan: Plan,
     change.revertedBlocks = blocks.filter((block) => reverted.has(block.id)).map((block) => block.id);
     change.reverted = reverted.size === blocks.length;
     change.selectionVersion = (change.selectionVersion ?? 0) + 1;
+    return { from: current, to: { ...current, size: source.size, digest: source.digest } };
   } finally {
     try {
       fs.unlinkSync(staged);
