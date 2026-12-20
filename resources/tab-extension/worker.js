@@ -37,8 +37,9 @@ async function operate(command, origin, epoch, navigation, sessionId) {
   delete state.follow;
   const priorPage = state.page;
   delete state.page;
-  const advancing = command.action === 'next_page';
-  const paginating = advancing || 'pagination' in command || 'advanceId' in command;
+  const scrolling = command.action === 'scroll_rows' || 'scrollRows' in command;
+  const advancing = command.action === 'next_page' || command.action === 'scroll_rows';
+  const paginating = advancing || scrolling || 'pagination' in command || 'advanceId' in command;
   const normalize = (text) => (text || '').normalize('NFC').trim().replace(/\s+/g, ' ');
   const trim = (text) => normalize(text).slice(0, 100);
   // A wrapping label can include the entire option list or a textarea's old
@@ -295,6 +296,34 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       const value = normalize(node.innerText);
       return value.includes('|') ? '' : value;
     };
+    // A plain identifier can be wrapped in a link to its detail page. Only
+    // its visible text is evidence. Never follow or serialize the destination.
+    const linkedId = (cell, name, container) => {
+      if (!/(?:编号|单号|序列号|号|(?:^|[ _-])(?:id|sku|number))$/iu.test(name)) return '';
+      for (let parent = cell; parent !== container; parent = parent.parentElement) {
+        if (!readable(parent)) return '';
+      }
+      const link = cell.firstElementChild;
+      if (
+        !link?.matches('a[href]') ||
+        cell.childElementCount !== 1 ||
+        link.childElementCount ||
+        link.matches(
+          '[download],[onclick],[hidden],[inert],[contenteditable],[aria-hidden=true i],[role],[aria-label],[aria-labelledby]'
+        ) ||
+        link.origin !== location.origin ||
+        !/^https?:$/.test(link.protocol) ||
+        !rendered(link) ||
+        labels.has(link.id)
+      )
+        return '';
+      const value = normalize(link.innerText);
+      return value === normalize(cell.textContent) &&
+        /^[\p{L}\p{N}_.\/-]{1,80}$/u.test(value) &&
+        /\d/.test(value)
+        ? value
+        : '';
+    };
     const captionKey = (name) => name.replace(/[：:]$/, '').trim();
     const table = (node) => {
       const [header, ...rows] = node.rows;
@@ -328,10 +357,33 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         new Set(names.map((name) => name.toLowerCase())).size !== names.length
       )
         return;
+      // Keep original column indexes until after binding. Omit a dedicated
+      // action column only if every row consists exclusively of controls.
+      const omitted = new Set();
+      if (paginating) {
+        for (const [index, name] of names.entries()) {
+          if (!/^(?:操作|动作|actions?|controls?)$/i.test(name)) continue;
+          const controlsOnly = rows.every((row) => {
+            const cell = row.cells[index];
+            return (
+              cell?.childElementCount &&
+              [...cell.childNodes].every((node) =>
+                node.nodeType === Node.TEXT_NODE
+                  ? !node.data.trim()
+                  : node.nodeType === Node.ELEMENT_NODE && node.matches('button,a[href]') && visible(node)
+              )
+            );
+          });
+          if (controlsOnly) omitted.add(index);
+        }
+      }
+      const headers = names.filter((_, index) => !omitted.has(index));
       const start = readLines.length;
       let complete =
-        !node.closest('[aria-busy="true" i],[aria-rowcount],[aria-colcount],[data-virtualized]') &&
-        !node.querySelector('[aria-rowindex],[aria-colindex],tfoot');
+        !node.closest('[aria-busy="true" i],[aria-colcount]') &&
+        !node.querySelector('[aria-colindex],tfoot') &&
+        (scrolling ||
+          (!node.closest('[aria-rowcount],[data-virtualized]') && !node.querySelector('[aria-rowindex]')));
       for (const row of rows) {
         if (overflow) return;
         if (row.closest('[hidden],[aria-hidden="true" i]') || getComputedStyle(row).display === 'none') {
@@ -347,8 +399,12 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         }
         // Bind by the original column index before dropping any unreadable
         // cells. An Actions column with buttons must not shift the other fields.
-        const parts = values(row).flatMap((cell, index) => (cell ? [names[index] + '：' + cell] : []));
-        if (paginating && parts.length !== names.length) complete = false;
+        const parts = values(row).flatMap((cell, index) => {
+          if (omitted.has(index)) return [];
+          const value = cell || linkedId(row.cells[index], names[index], node);
+          return value ? [names[index] + '：' + value] : [];
+        });
+        if (paginating && parts.length !== headers.length) complete = false;
         const before = readLines.length;
         if (parts.length) add(parts.join(' | '));
         if (readLines.length === before) complete = false;
@@ -360,7 +416,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         overflow = true;
         return;
       }
-      readTables.push({ start, count, headers: names, complete });
+      readTables.push({ start, count, headers, complete });
     };
     const definitions = (node) => {
       const items = [...node.querySelectorAll('dt,dd')].filter((item) => item.closest('dl') === node);
@@ -425,6 +481,8 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     const [pager] = pagers;
     const tables = document.querySelectorAll('table');
     const [table] = tables;
+    const rect = pager?.getBoundingClientRect();
+    const offscreen = rect && (rect.top >= innerHeight || rect.bottom <= 0);
     if (
       pagers.length !== 1 ||
       tables.length !== 1 ||
@@ -435,27 +493,38 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       pager.querySelector(
         'form,a,input,select,textarea,label,[contenteditable],[hidden],[inert],[aria-hidden=true i],[role]:not(button)'
       ) ||
-      ![pager, ...pager.querySelectorAll('*')].every((node) => rendered(node) && exposed(node))
+      ![pager, ...pager.querySelectorAll('*')].every((node) => rendered(node) && (offscreen || exposed(node)))
     )
       return;
     let next;
+    let selected;
+    let numbers = 0;
     for (const button of pager.querySelectorAll('button')) {
       const name = normalize(button.innerText);
-      if (/^(?:上一页|previous(?: page)?)$/i.test(name)) continue;
       if (
-        next ||
         !(button instanceof HTMLButtonElement) ||
         button.type !== 'button' ||
         button.form ||
         button.matches(
           '[form],[formaction],[formmethod],[formtarget],[formenctype],[formnovalidate],[command],[commandfor],[popovertarget],[aria-labelledby],[role]'
         ) ||
-        !/^(?:下一页|next(?: page)?)$/i.test(name) ||
         name !== label(button) ||
         name !== normalize(button.textContent) ||
         (button.title && normalize(button.title) !== name)
       )
         return;
+      if (/^[1-9]\d?$/.test(name)) {
+        numbers++;
+        if (Number(name) !== numbers || numbers > 20) return;
+        if (button.getAttribute('aria-current') === 'page') {
+          if (selected) return;
+          selected = numbers;
+        } else if (button.hasAttribute('aria-current') && button.getAttribute('aria-current') !== 'false')
+          return;
+        continue;
+      }
+      if (/^(?:上一页|previous(?: page)?)$/i.test(name)) continue;
+      if (next || !/^(?:下一页|next(?: page)?)$/i.test(name)) return;
       next = button;
     }
     const walker = document.createTreeWalker(pager, NodeFilter.SHOW_TEXT);
@@ -468,9 +537,10 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       /^第\s*([1-9]\d*)\s*页\s*[，,]\s*共\s*([1-9]\d*)\s*页$/.exec(position) ||
       /^page ([1-9]\d*) of ([1-9]\d*)$/i.exec(position) ||
       /^([1-9]\d*)\s*\/\s*([1-9]\d*)$/.exec(position);
-    if (!match) return;
-    const index = Number(match[1]);
-    const total = Number(match[2]);
+    if (!match && (position || !numbers || !selected)) return;
+    const index = match ? Number(match[1]) : selected;
+    const total = match ? Number(match[2]) : numbers;
+    if (numbers && (numbers !== total || selected !== index)) return;
     const enabled = next && !next.matches(':disabled') && !next.closest('[aria-disabled=true i]');
     const hasMore = index < total;
     if (index > total || total > 20 || Boolean(enabled) !== hasMore) return;
@@ -482,6 +552,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       pager,
       next,
       table,
+      offscreen,
       caption: normalize(pager.innerText),
       headers: JSON.stringify(headers),
       rows: body.readLines.slice(start, start + count),
@@ -489,20 +560,80 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     };
   }
 
+  // aria-rowcount includes the header. In the bridge we count data
+  // records from 1. A scroll must preserve at least one known row.
+  function inspectRange() {
+    const tables = document.querySelectorAll('table');
+    if (tables.length !== 1 || document.querySelector('[aria-label="分页"],[aria-label="pagination" i]'))
+      return;
+    const [table] = tables;
+    const integer = (node, key) => {
+      const value = node.getAttribute(key);
+      return /^[1-9]\d{0,3}$/.test(value) ? Number(value) : 0;
+    };
+    const total = integer(table, 'aria-rowcount') - 1;
+    if (total < 1 || total > 2400 || table.rows.length > 121) return;
+    const [header, ...rows] = table.rows;
+    if (!rows.length || (header.hasAttribute('aria-rowindex') && integer(header, 'aria-rowindex') !== 1))
+      return;
+    const start = integer(rows[0], 'aria-rowindex') - 1;
+    const end = start + rows.length - 1;
+    if (start < 1 || end > total || rows.some((row, i) => integer(row, 'aria-rowindex') !== start + i + 1))
+      return;
+    let scroller = table.parentElement;
+    while (scroller && !/^(auto|scroll)$/.test(getComputedStyle(scroller).overflowY)) {
+      scroller = scroller.parentElement;
+    }
+    if (
+      !scroller ||
+      !exposed(scroller) ||
+      !visible(scroller) ||
+      (end < total &&
+        (rows.length < 2 || scroller.scrollHeight <= scroller.clientHeight + scroller.scrollTop))
+    )
+      return;
+    const body = readBody();
+    if (body.blocked || body.readTables.length !== 1) return;
+    const [source] = body.readTables;
+    if (!source.complete || rows.length !== source.count) return;
+    // Limit movement by both the viewport and the actual mounted window.
+    const distance = rows.at(-1).getBoundingClientRect().top - rows[0].getBoundingClientRect().top;
+    const step = Math.floor(Math.min(distance, scroller.clientHeight * 0.7));
+    if (step <= 0 && end < total) return;
+    return {
+      table,
+      scroller,
+      step,
+      top: scroller.scrollTop,
+      headers: JSON.stringify(source.headers),
+      rows: body.readLines.slice(source.start, source.start + source.count),
+      snapshot: { ...body, range: { start, end, total } }
+    };
+  }
+
   async function readPage() {
     const checking = 'readId' in command;
+    const mode = scrolling ? 'scrollRows' : 'pagination';
     const valid = advancing
       ? Object.keys(command).length === 2 && typeof command.advanceId === 'string'
       : command.action === 'snapshot' &&
         command.readOnly === true &&
-        command.pagination === true &&
-        Object.keys(command).every((key) => ['action', 'readOnly', 'pagination', 'readId'].includes(key));
+        command[mode] === true &&
+        Object.keys(command).every((key) => ['action', 'readOnly', mode, 'readId'].includes(key));
     if (!valid) return refused('分页核验不能与其他操作混用。');
     const url = location.href;
-    const current = !document.hidden && document.body && inspectPage();
-    if (!current) return refused('请确认仅有一张完整可读的表格，且页码和下一页按钮清晰可见。');
-    const { index, total } = current.snapshot.page;
+    const inspect = scrolling ? inspectRange : inspectPage;
+    const current = !document.hidden && document.body && inspect();
+    if (!current) {
+      const tableIssue = scrolling ? 'rowBounds' : 'pager';
+      return { ...refused('未能确定完整的表格范围。'), tableIssue };
+    }
+    const { index, total } = current.snapshot.page ?? current.snapshot.range;
+    const range = current.snapshot.range;
     const samePage = (a, b) =>
+      a.scroller === b.scroller &&
+      a.top === b.top &&
+      a.step === b.step &&
       a.pager === b.pager &&
       a.next === b.next &&
       a.table === b.table &&
@@ -513,7 +644,10 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       state.page = { readId, url, epoch, accounts, view, expires: Date.now() + 90_000 };
       return { ...view.snapshot, readId };
     };
-    if (!checking && !advancing) return index === 1 ? begin(current) : refused('请先回到列表第一页。');
+    if (!checking && !advancing) {
+      const atStart = range ? range.start === 1 && current.top === 0 : index === 1;
+      return atStart ? begin(current) : { ...refused('请先回到列表开头。'), tableIssue: 'notAtStart' };
+    }
     if (
       !priorPage ||
       (advancing
@@ -525,10 +659,10 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       !sameAccounts(priorPage.accounts) ||
       !samePage(priorPage.view, current)
     )
-      return refused('原分页记录、页面或账号已变化，请从第一页重新核对。');
+      return { ...refused('读取期间页面已改变。'), tableIssue: 'changed' };
     if (checking) {
       const result = { ...current.snapshot, readId: priorPage.readId };
-      if (index === total) return result;
+      if ((range ? range.end : index) === total) return result;
       const advanceId = crypto.randomUUID();
       state.page = { advanceId, url, epoch, accounts, view: current, expires: priorPage.expires };
       return { ...result, advanceId };
@@ -536,7 +670,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
 
     // A pager may change its number before replacing the rows. Wait for two
     // matching observations of the new data, without ever retrying the click.
-    const interrupted = { blocked: true, text: '翻页后未能核实相邻页，请在原标签页检查列表。' };
+    const interrupted = { blocked: true, text: '未能核实相邻记录。', tableIssue: 'changed' };
     let cancelled = false;
     const prevent = (event) => {
       cancelled = true;
@@ -549,7 +683,30 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     try {
       const deadline = Date.now() + 2_000;
       let candidate;
-      current.next.click();
+      if (scrolling) {
+        current.scroller.scrollBy({ top: current.step, behavior: 'instant' });
+      } else if (current.offscreen) {
+        // Scrolling can trigger asynchronous rerenders. Return to the worker
+        // to recheck the tab and focus epoch before attempting a click.
+        if (priorPage.repositioned) return interrupted;
+        current.pager.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const visiblePage = inspectPage();
+        if (
+          cancelled ||
+          document.hidden ||
+          location.href !== url ||
+          isLogin() ||
+          !sameAccounts(accounts, readAccounts()) ||
+          !visiblePage ||
+          visiblePage.offscreen ||
+          !samePage(current, visiblePage)
+        )
+          return { ...refused('滚动后页面已改变，没有点击下一页。'), tableIssue: 'changed' };
+        const repositionId = crypto.randomUUID();
+        state.page = { ...priorPage, advanceId: repositionId, repositioned: true };
+        return { repositionId };
+      } else current.next.click();
       do {
         await new Promise((resolve) => setTimeout(resolve, 100));
         if (
@@ -562,17 +719,35 @@ async function operate(command, origin, epoch, navigation, sessionId) {
           !sameAccounts(accounts, readAccounts())
         )
           return interrupted;
-        const view = inspectPage();
+        const view = inspect();
         if (view) {
-          const page = view.snapshot.page;
-          if (
-            page.total !== total ||
-            (page.index !== index && page.index !== index + 1) ||
-            view.headers !== current.headers ||
-            view.pager !== current.pager
-          )
-            return interrupted;
-          if (page.index === index + 1 && view.rows.every((row) => !current.rows.includes(row))) {
+          if (view.headers !== current.headers || view.pager !== current.pager) return interrupted;
+          let ready;
+          if (range) {
+            const part = view.snapshot.range;
+            if (
+              view.table !== current.table ||
+              view.scroller !== current.scroller ||
+              part.total !== total ||
+              part.start < range.start ||
+              part.start > range.end ||
+              view.top <= current.top
+            )
+              return interrupted;
+            const overlap = range.end - part.start + 1;
+            if (
+              overlap > view.rows.length ||
+              current.rows.slice(-overlap).some((line, i) => line !== view.rows[i])
+            )
+              return interrupted;
+            ready = part.end > range.end;
+          } else {
+            const page = view.snapshot.page;
+            if (page.total !== total || (page.index !== index && page.index !== index + 1))
+              return interrupted;
+            ready = page.index === index + 1 && view.rows.every((row) => !current.rows.includes(row));
+          }
+          if (ready) {
             if (candidate && samePage(candidate, view)) return begin(view);
             candidate = view;
             continue;
@@ -580,7 +755,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         }
         candidate = undefined;
       } while (Date.now() < deadline);
-      return interrupted;
+      return { ...interrupted, tableIssue: 'noProgress' };
     } finally {
       window.removeEventListener('submit', prevent, true);
       window.navigation.removeEventListener('navigate', prevent, true);
@@ -1119,7 +1294,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
 const redirects = new Map();
 // Consume even if Chrome rejects the request before script injection.
 const continuations = new Map();
-async function perform(grant, command) {
+async function perform(grant, command, requestId) {
   const previous = continuations.get(grant.tab);
   continuations.delete(grant.tab);
   try {
@@ -1134,8 +1309,9 @@ async function perform(grant, command) {
     if (!tab.active || tab.windowId !== window.id || new URL(tab.url).origin !== grant.origin) {
       return reject('目前活动的标签页已切换或离开授权站点。');
     }
-    const advancing = command.action === 'next_page';
-    const paginating = advancing || 'pagination' in command || 'advanceId' in command;
+    const advancing = command.action === 'next_page' || command.action === 'scroll_rows';
+    const paginating =
+      advancing || 'pagination' in command || 'scrollRows' in command || 'advanceId' in command;
     const continuing = paginating && (advancing || 'readId' in command);
     const handle = advancing ? 'advanceId' : 'readId';
     if (
@@ -1172,13 +1348,36 @@ async function perform(grant, command) {
         command.action !== 'snapshot')
     )
       redirects.delete(grant.tab);
-    const [reply] = await chrome.scripting.executeScript({
-      target: continuing
-        ? { tabId: grant.tab, documentIds: [previous.documentId] }
-        : { tabId: grant.tab, frameIds: [0] },
-      func: operate,
-      args: [command, grant.origin, epoch, navigation, grant.sessionId]
-    });
+    const inject = async (request) => {
+      const [reply] = await chrome.scripting.executeScript({
+        target: continuing
+          ? { tabId: grant.tab, documentIds: [previous.documentId] }
+          : { tabId: grant.tab, frameIds: [0] },
+        func: operate,
+        args: [request, grant.origin, epoch, navigation, grant.sessionId]
+      });
+      return reply;
+    };
+    let reply = await inject(command);
+    if (command.action === 'next_page' && reply?.result?.repositionId) {
+      const current = await chrome.tabs.get(grant.tab);
+      const active = await chrome.windows.getLastFocused();
+      const [stored] = Object.values(await chrome.storage.session.get(key(grant.tab)));
+      // The desktop may cancel while scroll handlers are running. Check the
+      // original pending request again, even when the tab still has a grant.
+      const pending = await post('/still-current', grant.token, { ...target(grant), id: requestId });
+      if (
+        pending.active !== true ||
+        stored?.sessionId !== grant.sessionId ||
+        !current.active ||
+        current.windowId !== active.id ||
+        current.windowId !== tab.windowId ||
+        current.url !== tab.url ||
+        epoch !== processId + ':' + focusEpoch
+      )
+        return reject('滚动后原标签页已改变，已取消点击。');
+      reply = await inject({ action: 'next_page', advanceId: reply.result.repositionId });
+    }
     if (reading && epoch !== processId + ':' + focusEpoch) {
       const text = '标签页焦点已改变，请重新读取。';
       return advancing ? { blocked: true, text } : reject(text);
@@ -1234,7 +1433,7 @@ async function poll(grant) {
   await post('/result', grant.token, {
     ...target(grant),
     id: reply.id,
-    ...(await perform(grant, reply.command))
+    ...(await perform(grant, reply.command, reply.id))
   });
 }
 

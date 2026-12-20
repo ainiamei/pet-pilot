@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { isLiveCommand, type LiveCommand } from '../../../shared/commandProgress';
 import type { ChatMessage, PlanStep, TerminalLogRecord, ToolCallEntry } from '../../../shared/types';
+import { tableReadProgress } from '../../../shared/tableRead';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import { hasTextSelection } from './textSelection';
@@ -102,24 +103,8 @@ function operation(tool: ToolCallEntry) {
     return ['填写并核对网页表单', fields ? fields + ' 个字段' : '', page(args.url)].filter(Boolean).join(' ');
   }
   if (name === 'browser_control') {
-    const { pageNumber, pageCount } = args;
-    if (
-      (action === 'snapshot' || action === 'next_page') &&
-      typeof pageNumber === 'number' &&
-      Number.isInteger(pageNumber) &&
-      pageNumber > 0 &&
-      pageNumber <= 20
-    ) {
-      const total =
-        typeof pageCount === 'number' &&
-        Number.isInteger(pageCount) &&
-        pageCount >= pageNumber &&
-        pageCount <= 20
-          ? '/' + pageCount
-          : '';
-      const step = action === 'next_page' ? '翻到' : args.checking === true ? '复核' : '读取';
-      return step + '第 ' + pageNumber + total + ' 页';
-    }
+    const progress = tableReadProgress(args);
+    if (progress) return progress;
     const verb = Object.hasOwn(browserActions, action) ? browserActions[action] : '操作网页';
     const target = text(args.label) || text(args.ref) || text(args.tabId) || text(args.key) || page(args.url);
     return [verb, target].filter(Boolean).join(' ');

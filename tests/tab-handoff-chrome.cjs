@@ -1,5 +1,6 @@
 /** Runs the actual Manifest V3 extension in an isolated Chrome for Testing profile. */
 const assert = require('node:assert/strict');
+const checkScrollingTable = require('./scroll-table-chrome.cjs');
 const { spawn } = require('node:child_process');
 const { createServer } = require('node:http');
 const { mkdtemp, readFile, rm } = require('node:fs/promises');
@@ -767,8 +768,15 @@ const paginatedPage = `<!doctype html><html lang="zh"><body>
     let mode;
     function render(number) {
       index = number;
-      document.querySelector('nav span').textContent = '第 ' + number + ' 页，共 3 页';
-      document.querySelector('nav button').disabled = number === orders.length;
+      const pager = document.querySelector('nav');
+      if (mode === 'office') {
+        pager.firstElementChild.disabled = number === 1;
+        pager.querySelector('[aria-current]')?.removeAttribute('aria-current');
+        pager.children[number].setAttribute('aria-current', 'page');
+      } else {
+        pager.querySelector('span').textContent = '第 ' + number + ' 页，共 3 页';
+      }
+      pager.lastElementChild.disabled = number === orders.length;
       if (mode === 'stale' && number === 2) return;
       const rows = orders[number - 1].slice();
       if (mode === 'overlap' && number === 2) rows[0] = ['A-21', '50'];
@@ -776,8 +784,16 @@ const paginatedPage = `<!doctype html><html lang="zh"><body>
       body.replaceChildren();
       for (const [id, amount] of rows) {
         const row = body.insertRow();
-        row.insertCell().textContent = id;
-        row.insertCell().textContent = 'private-' + id;
+        if (mode === 'office') {
+          const link = document.createElement('a');
+          link.href = '/details/private-' + id;
+          link.textContent = id;
+          row.insertCell().append(link);
+          row.insertCell().innerHTML = '<button type="button">编辑</button><button type="button">删除</button>';
+        } else {
+          row.insertCell().textContent = id;
+          row.insertCell().textContent = 'private-' + id;
+        }
         row.insertCell().textContent = amount;
       }
     }
@@ -785,12 +801,37 @@ const paginatedPage = `<!doctype html><html lang="zh"><body>
       document.querySelector('main').replaceWith(original.cloneNode(true));
       mode = scenario;
       window.events = { clicks: [], submissions: 0 };
+      if (mode === 'office') {
+        window.scrollTo(0, 0);
+        window.scrolls = 0;
+        document.querySelector('th:nth-child(2)').textContent = '操作';
+        const pager = document.querySelector('nav');
+        pager.style.marginTop = '300vh';
+        pager.setAttribute('aria-label', 'Pagination');
+        pager.innerHTML =
+          '<button type="button" title="Previous page">Previous page</button>' +
+          '<button type="button">1</button><button type="button">2</button><button type="button">3</button>' +
+          '<button type="button" title="Next page">Next page</button>';
+      }
       render(1);
     };
     window.prepare();
+    window.addEventListener('scroll', () => {
+      if (mode === 'office' && scrollY > 0) window.scrolls++;
+    });
+    window.officeAtTop = () =>
+      !scrollY && !window.scrolls && document.querySelector('nav').getBoundingClientRect().top > 2 * innerHeight;
     document.addEventListener('click', (event) => {
-      window.events.clicks.push(index);
-      if (!event.target.matches('nav button')) return;
+      if (mode === 'office') {
+        event.preventDefault();
+        const target = event.target;
+        const { x, y, width, height } = target.getBoundingClientRect();
+        const exposed = document.elementFromPoint(x + width / 2, y + height / 2) === target;
+        window.events.clicks.push([index, target.innerText, scrollY > 0 && exposed]);
+      } else {
+        window.events.clicks.push(index);
+      }
+      if (!event.target.matches('nav button:last-child')) return;
       setTimeout(() => {
         if (mode === 'switch') document.querySelector('[data-account-id]').dataset.accountId = 'private-south';
         render(mode === 'skip' ? 3 : index + 1);
@@ -868,6 +909,66 @@ async function checkPagerGuards(tab, command, devtools, switchTabs) {
   await reject({ ...advance(token), readOnly: true }, 'A read-only command cannot click');
   await reject(advance(token), 'A rejected attempt consumes the allowance');
   console.log('PASS read handles and mixed or reused requests cannot authorize pagination');
+
+  for (const edit of [
+    'pager.children[1].removeAttribute("aria-current")',
+    'pager.children[2].remove()',
+    'pager.children[2].setAttribute("aria-current", "page")',
+    'document.querySelector("a").innerHTML += "<span hidden>-suffix</span>"',
+    'document.querySelector("td:nth-child(2)").append("private-note")',
+    'document.querySelector("td:last-child").innerHTML = "<input value=36.50>"'
+  ]) {
+    await page(`{ window.prepare('office'); const pager = document.querySelector('nav'); ${edit} }`);
+    await reject(pageSnapshot, edit);
+    assert.ok(await page('window.officeAtTop()'), edit);
+  }
+  for (const edit of [
+    'document.querySelector("[data-account-id]").dataset.accountId = "private-south"',
+    'next.replaceWith(next.cloneNode(true))',
+    'next.closest("main").append(cover)'
+  ]) {
+    await page(`{
+      window.prepare('office');
+      window.mutated = false;
+      const next = document.querySelector('nav button:last-child');
+      // Clicking an old, detached button would bypass document-level listeners.
+      next.addEventListener('click', () => window.events.clicks.push('original'));
+      const cover = document.createElement('div');
+      cover.style.cssText = 'position: fixed; inset: 0; background: white';
+      window.onscroll = () => {
+        if (!scrollY) return;
+        window.onscroll = null;
+        ${edit};
+        window.mutated = true;
+      };
+    }`);
+    const allowance = await confirm();
+    assert.ok(await page('window.officeAtTop()'), edit);
+    await reject(advance(allowance), edit);
+    assert.equal(await page('window.mutated'), true, edit);
+    await reject(advance(allowance), 'Cannot retry after a scroll changed the page');
+  }
+  console.log('PASS ambiguous numbered pagers, incomplete fields and scroll-time changes prevent all clicks');
+  await page("window.prepare('office')");
+  const approval = await confirm();
+  const controller = new AbortController();
+  const scrolled = page(
+    "new Promise(resolve => window.addEventListener('scroll', () => resolve(true), {once: true}))"
+  );
+  const pendingClick = assert.rejects(command(tab, advance(approval), controller.signal), /未返回结果/);
+  await Promise.race([
+    scrolled,
+    wait(5000).then(() => {
+      throw new Error('Pager never scrolled into view');
+    })
+  ]);
+  controller.abort();
+  await pendingClick;
+  // Wait for the next successful bridge round-trip before checking the DOM.
+  await read();
+  assert.ok(await page('window.scrolls > 0'));
+  assert.deepEqual(await page('window.events'), { clicks: [], submissions: 0 });
+  console.log('PASS cancelling after the pager scroll prevents the pending click');
 }
 
 async function checkPaginatedExport(tab, command, devtools, context) {
@@ -898,6 +999,7 @@ async function checkPaginatedExport(tab, command, devtools, context) {
         spreadsheet: true,
         pagination,
         beforeConfirmation: async (pageCount) => {
+          if (scenario === 'office') assert.ok(await page('window.officeAtTop()'));
           approvals.push({ pages: pageCount, reads: replies.length, events: await page('window.events') });
         }
       }
@@ -962,12 +1064,8 @@ async function checkPaginatedExport(tab, command, devtools, context) {
     answer.checks.map(({ passed, pageSource }) => passed && pageSource),
     expected.slice(1).map(([id, amount]) => ({ origin, text: '订单号：' + id + ' | 金额：' + amount }))
   );
-  const sheets = await checkWorkbook(
-    answer,
-    request.filename,
-    [expected[0], ...expected.slice(1).map(([id, amount]) => [id, Number(amount)])],
-    context
-  );
+  const expectedCells = [expected[0], ...expected.slice(1).map(([id, amount]) => [id, Number(amount)])];
+  const sheets = await checkWorkbook(answer, request.filename, expectedCells, context);
   assert.doesNotMatch(JSON.stringify(sheets), /private-|备注/);
   console.log(
     'PASS one approval, two asynchronous clicks and six reads produce a verified five-row workbook'
@@ -990,6 +1088,34 @@ async function checkPaginatedExport(tab, command, devtools, context) {
     assert.deepEqual(await page('window.events'), { clicks: [1], submissions: 0 }, scenario);
   }
   console.log('PASS skipped, unchanged or overlapping rows and an account change stop after one click');
+
+  const single = await collect('office');
+  assert.deepEqual(single.answer.matrix, expected.slice(0, 3));
+  assert.ok(await page('window.officeAtTop()'));
+  assert.deepEqual(await page('window.events'), { clicks: [], submissions: 0 });
+
+  const office = await collect('office', request.pagination);
+  assert.equal(office.answer.reason, '');
+  assert.deepEqual(office.answer.matrix, expected);
+  assert.equal(office.replies.length, 6);
+  for (const reply of office.replies) {
+    assert.deepEqual(
+      reply.readTables.map(({ headers }) => headers),
+      [expected[0]]
+    );
+  }
+  assert.doesNotMatch(JSON.stringify(office), /操作|编辑|删除|private-|\/details\//);
+  assert.ok(await page('window.scrolls > 0'));
+  assert.deepEqual(await page('window.events'), {
+    clicks: [
+      [1, 'Next page', true],
+      [2, 'Next page', true]
+    ],
+    submissions: 0
+  });
+  assert.equal(await page('document.querySelector("nav button:last-child").disabled'), true);
+  await checkWorkbook(office.answer, '办公订单.xlsx', expectedCells, context);
+  console.log('PASS office export scrolls after approval, clicks only Next and saves link text in row order');
 }
 
 async function run() {
@@ -1008,6 +1134,7 @@ async function run() {
     if (route === '/mixed') return res.end(mixedPage);
     if (route === '/read-only') return res.end(readOnlyPage);
     if (route === '/paginated') return res.end(paginatedPage);
+    if (route === '/scroll-table') return res.end(checkScrollingTable.html);
     if (route === '/login') {
       return res.end(
         '<input type="password" aria-label="Login"><button onclick="location.href=\'/north\'">Sign in</button>'
@@ -1153,7 +1280,8 @@ async function run() {
       await devtools.call('Target.activateTarget', { targetId });
       await wait(180);
     };
-    const command = (grant, request) => handoff.run(grant.id, request, AbortSignal.timeout(10000));
+    const command = (grant, request, signal = AbortSignal.timeout(10000)) =>
+      handoff.run(grant.id, request, signal);
     const snapshot = (grant) => command(grant, { action: 'snapshot' });
     const inspectSend = (grant) => command(grant, { action: 'inspect', ref: 't2', receipt });
     const fresh = async (grant) => {
@@ -1414,6 +1542,10 @@ async function run() {
       await activate(paginated);
     });
     await checkPaginatedExport(paginated, command, devtools, exportContext);
+    await checkScrollingTable(await open('/scroll-table'), command, devtools, {
+      ...exportContext,
+      checkWorkbook
+    });
   } finally {
     handoff?.close();
     server.close();

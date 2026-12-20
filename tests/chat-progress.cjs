@@ -345,13 +345,17 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     for (const [action, extra, expected] of [
       ['snapshot', { pageNumber: 1 }, '正在读取第 1 页'],
       ['next_page', { pageNumber: 2, pageCount: 3 }, '正在翻到第 2/3 页'],
-      ['snapshot', { pageNumber: 2, pageCount: 3, checking: true }, '正在复核第 2/3 页']
+      ['snapshot', { pageNumber: 2, pageCount: 3, checking: true }, '正在复核第 2/3 页'],
+      ['scroll_rows', { lastRow: 5, rowCount: 12 }, '正在读取滚动表格，已核对 5/12 行'],
+      ['snapshot', { lastRow: 9, rowCount: 12, checking: true }, '正在复核滚动表格，已核对 9/12 行']
     ]) {
       browser(action, 'PRIVATE-LABEL', 'running', extra);
       await until(async () => (await status()) === expected, expected);
       await fits('.turn-progress');
     }
-    console.log('PASS Narrow chat shows the verified page count during a paginated export');
+    console.log(
+      'PASS Narrow chat shows verified pages and row counts during paginated and scrolling exports'
+    );
     browser('click_ref', '提交订单', 'awaiting_approval');
     wc.send('pilot:presence', {
       sessionId: other.id,

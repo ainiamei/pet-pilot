@@ -130,6 +130,133 @@ test('only explicit all-page table requests opt in and preserve the exact query'
   );
 });
 
+test('explicit scrolling exports preserve projection, exact filter and destination without pagination', () => {
+  for (const prompt of [
+    '请把当前表格的订单号和金额滚动导出为订单.xlsx',
+    '滚动导出当前表格的订单号和金额为订单.xlsx',
+    '把当前虚拟化表格的所有行中的订单号和金额导出为订单.xlsx'
+  ]) {
+    assert.deepEqual(
+      parseTabExport(prompt),
+      {
+        lookup: { scope: { kind: 'list' }, labels: ['订单号', '金额'] },
+        filename: '订单.xlsx',
+        scrollRows: true
+      },
+      prompt
+    );
+  }
+  for (const prompt of [
+    '把当前滚动表格中状态为待发货的订单号和金额导出为发货.xlsx',
+    '请滚动导出当前表格中状态为待发货的订单号和金额为发货.xlsx'
+  ]) {
+    assert.deepEqual(
+      parseTabExport(prompt),
+      {
+        lookup: {
+          scope: { kind: 'list', filter: { label: '状态', value: '待发货' } },
+          labels: ['订单号', '金额']
+        },
+        filename: '发货.xlsx',
+        scrollRows: true
+      },
+      prompt
+    );
+  }
+  assert.deepEqual(parseTabExport('Export ID and Total from the entire scrolling table to orders.xlsx'), {
+    lookup: { scope: { kind: 'list' }, labels: ['ID', 'Total'] },
+    filename: 'orders.xlsx',
+    scrollRows: true
+  });
+  assert.deepEqual(
+    parseTabExport('Export ID from all rows of the current virtualized table where State is Paid to Excel'),
+    {
+      lookup: { scope: { kind: 'list', filter: { label: 'State', value: 'Paid' } }, labels: ['ID'] },
+      scrollRows: true
+    }
+  );
+});
+
+test('explicit scrolling and virtualized tables can request every row and column', () => {
+  for (const prompt of [
+    '把当前滚动表格的全部记录导出为 Excel',
+    '请将已授权网页上的虚拟滚动表格的所有行导出为 Excel',
+    '请把当前表格滚动导出为 Excel',
+    'Export all rows from the current scrolling table to Excel',
+    'Please export the entire virtualized table as Excel',
+    'Export all records of the virtualized table to Excel'
+  ]) {
+    assert.deepEqual(
+      parseTabExport(prompt),
+      { lookup: { scope: { kind: 'list' }, labels: [] }, scrollRows: true },
+      prompt
+    );
+  }
+});
+
+test('scrolling exports reject partial ranges, negations, compounds and mixed navigation', () => {
+  for (const prompt of [
+    '把当前表格的滚动导出为 Excel',
+    '把当前表格的订单号和滚动导出为 Excel',
+    '把当前表格的自动滚动导出为 Excel',
+    '把当前表格的虚拟滚动导出为 Excel',
+    '把当前表格的订单号别滚动导出为 Excel',
+    '把当前表格的订单号不允许滚动导出为 Excel',
+    '不要把当前滚动表格的全部记录导出为 Excel',
+    '把当前网页的订单号滚动导出为 Excel',
+    '把当前滚动表格中订单 A-17 的状态导出为 Excel',
+    '把当前滚动表格的前3行导出为 Excel',
+    '把当前虚拟化表格的2到4行导出为 Excel',
+    '把当前表格的可见记录滚动导出为 Excel',
+    '把当前滚动表格中显示的记录导出为 Excel',
+    '把当前滚动表格的首屏记录导出为 Excel',
+    '把当前滚动表格中状态为待发货且金额为零的订单号导出为 Excel',
+    '把当前表格的订单号和所有列滚动导出为 Excel',
+    '把当前表格的订单号滚动导出为 Excel 再点击下一页',
+    '把当前滚动表格的订单号排序并导出为 Excel',
+    '把当前滚动表格的订单号跨页导出为 Excel',
+    '把当前表格所有页面的订单号滚动导出为 Excel',
+    '把当前表格的订单号滚动跨页导出为 Excel',
+    '把当前滚动表格的所有页面导出为 Excel',
+    'Export all pages of the current scrolling table to Excel',
+    'Export ID from all pages of the current virtualized table to Excel',
+    'Export rows 2-5 from the entire scrolling table to Excel',
+    'Export the first 3 rows from the virtualized table to Excel',
+    'Export all visible rows from the current scrolling table to Excel',
+    'Export no rows from the virtualized table to Excel',
+    'Export one row from the current scrolling table to Excel',
+    'Export ID and click Next from the scrolling table to Excel',
+    'Export ID from the entire scrolling table to Excel and email it',
+    'Do not export the entire scrolling table to Excel'
+  ]) {
+    const result = parseTabExport(prompt);
+    assert.ok(
+      !result || (result.clarification && !result.lookup && !result.pagination && !result.scrollRows),
+      prompt
+    );
+  }
+});
+
+test('scrolling words in ordinary columns, filters and filenames do not expand the read', () => {
+  assert.deepEqual(parseTabExport('把当前表格的全部记录导出为滚动导出.xlsx'), {
+    lookup: { scope: { kind: 'list' }, labels: [] },
+    filename: '滚动导出.xlsx'
+  });
+  assert.deepEqual(parseTabExport('把当前表格中状态为滚动的编号和滚动次数导出为 Excel'), {
+    lookup: {
+      scope: { kind: 'list', filter: { label: '状态', value: '滚动' } },
+      labels: ['编号', '滚动次数']
+    }
+  });
+  assert.deepEqual(
+    parseTabExport('Export Scrolling from the current table to "entire scrolling table.xlsx"'),
+    {
+      lookup: { scope: { kind: 'list' }, labels: ['Scrolling'] },
+      filename: 'entire scrolling table.xlsx'
+    }
+  );
+});
+
 test('all visible rows and page words in filenames keep the single-page default', () => {
   assert.deepEqual(parseTabExport('把当前表格的所有行导出为全部分页.xlsx'), {
     lookup: { scope: { kind: 'list' }, labels: [] },

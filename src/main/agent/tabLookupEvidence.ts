@@ -154,7 +154,8 @@ function list(
   labels: string[],
   rows: Cells[],
   origin: string,
-  spreadsheet: boolean
+  spreadsheet: boolean,
+  rowOffset = 0
 ) {
   const { filter } = scope;
   const columns = new Set(labels.map(normalize));
@@ -162,7 +163,7 @@ function list(
   const checks: RequirementResult[] = [];
   const values: string[][] = [];
   for (const [index, cells] of rows.entries()) {
-    const check = { label: '核对表格第 ' + (index + 1) + ' 行', passed: false };
+    const check = { label: '核对表格第 ' + (rowOffset + index + 1) + ' 行', passed: false };
     const entry = new Map(cells.map((cell) => [cell.name, cell.value]));
     if (filter) {
       const value = entry.get(normalize(filter.label));
@@ -206,7 +207,8 @@ export function reviewPage(
   lines: string[],
   tables: PageTable[] | undefined,
   origin: string,
-  spreadsheet = false
+  spreadsheet = false,
+  rowOffset = 0
 ) {
   const { scope, labels } = lookup;
   const raw = lines.map(parseRow);
@@ -224,7 +226,7 @@ export function reviewPage(
     // 1.4 supported single-record lookup, but cannot establish table boundaries.
     if (!spreadsheet && scope.kind === 'records' && scope.keys.length === 1)
       return records(scope, labels, raw, origin);
-    return blocked('请更新并重新加载 PetPilot 标签页接管扩展 1.6.0。');
+    return blocked('请更新并重新加载 PetPilot 标签页接管扩展 1.7.0。');
   }
   const candidates = tables.filter(({ headers }) => {
     const names = new Set(headers.map(normalize));
@@ -255,7 +257,7 @@ export function reviewPage(
   ) {
     return blocked('表格含敏感列、操作列或无法核对的列。请明确列出需要导出的数据列。');
   }
-  if (scope.kind === 'list') return list(scope, columns, rows, origin, true);
+  if (scope.kind === 'list') return list(scope, columns, rows, origin, true, rowOffset);
   const identifiers = target.headers.filter((name) =>
     ['', '号', '编号', 'id', ' id'].some((suffix) => normalize(name) === scope.entity + suffix)
   );

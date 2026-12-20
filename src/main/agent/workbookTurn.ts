@@ -114,7 +114,9 @@ export async function runWorkbookTurn(source: WorkbookSource, ctx: WorkbookConte
       const answer = await ctx.readPage(tabExport.lookup, lookupOrigin, {
         spreadsheet: true,
         pagination: tabExport.pagination,
-        beforeConfirmation: async (pageCount) => {
+        scrollRows: tabExport.scrollRows,
+        beforeConfirmation: async (pageCount, rowCount) => {
+          if (rowCount) call.args.rowCount = rowCount;
           if (pageCount) call.args.pageCount = pageCount;
           checkpoint.pageExport = { ...bound.pin, observed: true };
           ctx.persist('请核实原页面后再导出。');
@@ -122,11 +124,11 @@ export async function runWorkbookTurn(source: WorkbookSource, ctx: WorkbookConte
         },
         beforeAdvance: () => {
           if (!approved || session.tabHandoffOrigin !== lookupOrigin || ctx.activeOrigin() !== lookupOrigin)
-            throw new Error('原网页的授权已改变，已停止翻页。');
+            throw new Error('原网页的授权已改变，已停止读取。');
           bound.verifyDestination(bound.outputPath);
           if (!checkpoint.actionAttempted) {
             checkpoint.actionAttempted = true;
-            ctx.persist('跨页读取已开始。中断后请回到第一页重新发起导出。');
+            ctx.persist('表格读取已开始。中断后请回到列表开头重新发起导出。');
           }
         }
       });

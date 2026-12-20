@@ -1,6 +1,8 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
+import { MAX_TABLE_PAGES, MAX_TABLE_ROWS } from '../../shared/tableRead';
+
 export type TabEdit =
   | { ref: string; text: string }
   | { ref: string; option: string }
@@ -24,8 +26,22 @@ interface PagePosition {
   total: number;
 }
 
+export interface RowRange {
+  start: number;
+  end: number;
+  total: number;
+}
+
 type Command = {
-  action: 'snapshot' | 'inspect' | 'inspect_fields' | 'fill_fields' | 'click_ref' | 'next_page';
+  action:
+    | 'snapshot'
+    | 'inspect'
+    | 'inspect_fields'
+    | 'fill_fields'
+    | 'click_ref'
+    | 'next_page'
+    | 'scroll_rows';
+  scrollRows?: true;
   pagination?: true;
   advanceId?: string;
   readOnly?: true;
@@ -44,9 +60,11 @@ type Reply = {
   readLines?: string[];
   readTables?: PageTable[];
   page?: PagePosition;
+  range?: RowRange;
   advanceId?: string;
   followId?: string;
   upgradeRequired?: boolean;
+  tableIssue?: string;
   fieldTargets?: FieldTarget[];
   supportsChoices?: boolean;
   labels?: string[];
@@ -76,6 +94,18 @@ const isId = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
 const isLabel = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 100 && !/[\r\n]/.test(value);
+
+// Never render an untrusted page or extension error as an instruction.
+const tableIssues = new Map([
+  [
+    'rowBounds',
+    '网页没有提供可核对的总行数、连续行号或独立滚动区域。请展开完整表格，或使用网站自带的导出功能。'
+  ],
+  ['pager', '请确认只有一张完整表格，分页栏能显示当前页和总页数，且总页数不超过 20 页。'],
+  ['notAtStart', '请回到第一页或滚动至表格顶部，再重新导出。'],
+  ['changed', '表格、控件或账号发生变化。请核对原标签页，回到列表开头重新导出。'],
+  ['noProgress', '页面未能加载连续且稳定的新记录。请检查列表是否已加载完毕，然后从头重新导出。']
+]);
 
 // Only rows identified by the extension can participate in a table query.
 // A prose line containing pipes is not evidence that a table exists.
@@ -143,15 +173,37 @@ function pagePosition(input: unknown): PagePosition | undefined {
     !Number.isInteger(total) ||
     index < 1 ||
     index > total ||
-    total > 20
+    total > MAX_TABLE_PAGES
   )
     return;
   return { index, total };
 }
 
+function rowRange(input: unknown, count: number): RowRange | undefined {
+  if (!input || typeof input !== 'object' || !('start' in input) || !('end' in input) || !('total' in input))
+    return;
+  const { start, end, total } = input;
+  if (
+    typeof start !== 'number' ||
+    typeof end !== 'number' ||
+    typeof total !== 'number' ||
+    ![start, end, total].every(Number.isInteger) ||
+    start < 1 ||
+    end - start + 1 !== count ||
+    end > total ||
+    total > MAX_TABLE_ROWS
+  )
+    return;
+  return { start, end, total };
+}
+
 // A read can never mint an action proof, a field reference or a submission receipt.
 // Do not fall back to parsing the ordinary snapshot from older extensions.
-export function pageObservation(input: Record<string, unknown>, expectedId?: string, pagination = false) {
+export function pageObservation(
+  input: Record<string, unknown>,
+  expectedId?: string,
+  mode?: 'page' | 'scroll'
+) {
   const { readId, readLines, followId } = input;
   if (
     input.blocked ||
@@ -183,21 +235,24 @@ export function pageObservation(input: Record<string, unknown>, expectedId?: str
   if ((input.readTables !== undefined || followId !== undefined) && !readTables) return;
   const observation = { text, readId, readLines: lines, readTables, followId };
   const { advanceId } = input;
-  if (!pagination) {
-    if (input.page !== undefined || advanceId !== undefined) return;
-    return { ...observation, page: undefined, advanceId: undefined };
+  if (!mode) {
+    if (input.page !== undefined || input.range !== undefined || advanceId !== undefined) return;
+    return { ...observation, page: undefined, range: undefined, advanceId: undefined };
   }
-  const page = pagePosition(input.page);
-  if (!page || followId !== undefined || readTables?.length !== 1 || !readTables[0].complete) return;
+  if (followId !== undefined || readTables?.length !== 1 || !readTables[0].complete) return;
   const { start, count, headers } = readTables[0];
   if (lines.slice(start, start + count).some((line) => line.split(' | ').length !== headers.length)) return;
-  // Only a confirmed, non-final page can confer a single forward step.
-  if (expectedId && page.index < page.total) {
+  const page = pagePosition(input.page);
+  const range = rowRange(input.range, count);
+  if (mode === 'scroll' ? !range || input.page !== undefined : !page || input.range !== undefined) return;
+  const more = range ? range.end < range.total : page && page.index < page.total;
+  // A confirmation permits exactly one movement, scoped to the same mode.
+  if (expectedId && more) {
     if (!isId(advanceId) || advanceId === readId) return;
-    return { ...observation, page, advanceId };
+    return { ...observation, page, range, advanceId };
   }
   if (advanceId !== undefined) return;
-  return { ...observation, page, advanceId: undefined };
+  return { ...observation, page, range, advanceId: undefined };
 }
 
 function readTargets(targets: unknown[]): FieldTarget[] | undefined {
@@ -411,22 +466,38 @@ export class TabHandoff {
         pending.sent = true;
         return send(200, { id: pending.id, command: pending.command });
       }
+      if (req.url === '/still-current') {
+        const pending = grant.pending;
+        const active =
+          pending?.sent === true && pending.id === input.id && pending.command.action === 'next_page';
+        return send(200, { active });
+      }
       if (req.url === '/result') {
         const pending = grant.pending;
         if (!pending?.sent || pending.id !== input.id || typeof input.text !== 'string') return send(409, {});
         const { action, receipt, receiptId } = pending.command;
-        if ((action === 'snapshot' && pending.command.readOnly) || action === 'next_page') {
-          const pagination = action === 'next_page' || pending.command.pagination === true;
+        const advancing = action === 'next_page' || action === 'scroll_rows';
+        if ((action === 'snapshot' && pending.command.readOnly) || advancing) {
+          const mode =
+            action === 'scroll_rows' || pending.command.scrollRows
+              ? 'scroll'
+              : action === 'next_page' || pending.command.pagination
+                ? 'page'
+                : undefined;
           const observation =
             pending.command.followId === input.followId || pending.command.readId
-              ? pageObservation(input, pending.command.readId, pagination)
+              ? pageObservation(input, pending.command.readId, mode)
               : undefined;
           pending.finish(
             observation
               ? { ...observation, blocked: false }
               : {
                   blocked: true,
-                  notExecuted: action !== 'next_page' || input.notExecuted === true,
+                  notExecuted: !advancing || input.notExecuted === true,
+                  tableIssue:
+                    mode && input.blocked === true && typeof input.tableIssue === 'string'
+                      ? tableIssues.get(input.tableIssue)
+                      : undefined,
                   login: input.login === true,
                   upgradeRequired:
                     !input.blocked && !input.login && !input.notExecuted && !input.readId && !input.readLines,

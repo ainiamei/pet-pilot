@@ -81,12 +81,12 @@ test('navigation metadata requires a complete table, a bounded counter and a fre
     page: { index: 1, total: 2 }
   };
   const confirmed = { ...base, advanceId };
-  assert.ok(pageObservation(base, undefined, true));
-  assert.equal(pageObservation(confirmed, readId, true)?.advanceId, advanceId);
+  assert.ok(pageObservation(base, undefined, 'page'));
+  assert.equal(pageObservation(confirmed, readId, 'page')?.advanceId, advanceId);
   assert.equal(pageObservation(base), undefined);
   assert.equal(pageObservation(confirmed, readId), undefined);
-  assert.equal(pageObservation(confirmed, undefined, true), undefined);
-  assert.equal(pageObservation(base, readId, true), undefined);
+  assert.equal(pageObservation(confirmed, undefined, 'page'), undefined);
+  assert.equal(pageObservation(base, readId, 'page'), undefined);
   for (const extra of [
     { page: null },
     { page: { index: 0, total: 1 } },
@@ -100,7 +100,38 @@ test('navigation metadata requires a complete table, a bounded counter and a fre
     { readTables: [{ ...table, complete: false }] },
     { readTables: [{ ...table, headers: [...headers, '额外列'] }] }
   ])
-    assert.equal(pageObservation({ ...confirmed, ...extra }, readId, true), undefined);
+    assert.equal(pageObservation({ ...confirmed, ...extra }, readId, 'page'), undefined);
+});
+
+test('a scrolling range must match its mounted row count and cannot authorize paging', () => {
+  const readId = randomUUID();
+  const base = {
+    text: lines.join('\n'),
+    readId,
+    readLines: lines,
+    readTables: [table],
+    range: { start: 1, end: 2, total: 5 }
+  };
+  assert.deepEqual(pageObservation(base, undefined, 'scroll').range, base.range);
+  assert.equal(pageObservation(base), undefined);
+  assert.equal(pageObservation(base, undefined, 'page'), undefined);
+  assert.equal(pageObservation(base, readId, 'scroll'), undefined);
+  assert.equal(pageObservation({ ...base, advanceId: randomUUID() }, undefined, 'scroll'), undefined);
+  const final = { ...base, range: { start: 4, end: 5, total: 5 } };
+  assert.ok(pageObservation(final, readId, 'scroll'));
+  assert.equal(pageObservation({ ...final, advanceId: randomUUID() }, readId, 'scroll'), undefined);
+  for (const range of [
+    null,
+    {},
+    { start: 1, end: 2, total: 2401 },
+    { start: 1, end: 2, total: 1 },
+    { start: 0, end: 1, total: 5 },
+    { start: '1', end: 2, total: 5 },
+    { start: 1, end: 3, total: 5 },
+    { start: 1.5, end: 2.5, total: 5 }
+  ]) {
+    assert.equal(pageObservation({ ...base, range }, undefined, 'scroll'), undefined);
+  }
 });
 
 test('a list preserves original order, an explicit key list preserves requested order', async () => {

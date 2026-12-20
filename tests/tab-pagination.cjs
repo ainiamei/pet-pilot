@@ -46,7 +46,7 @@ module.exports = function register({
     ];
   }
 
-  function fixture({ browser, origin }, data, { approval, during, session } = {}) {
+  function fixture({ browser, origin }, data, { approval, during, session, scroll = false } = {}) {
     const workspace = session?.workspaceDir ?? fs.mkdtempSync(path.join(scratch, 'paged-export-'));
     const output = path.join(workspace, '待发货.xlsx');
     const events = [];
@@ -85,7 +85,7 @@ module.exports = function register({
       onPresenceChange({ pendingApproval }) {
         if (!pendingApproval) return;
         events.push('approve');
-        assert.match(pendingApproval.detail, /下一页.*3 页/);
+        assert.match(pendingApproval.detail, scroll ? /滚动.*5 行/ : /下一页.*3 页/);
         assert.ok(pendingApproval.detail.includes(output));
         if (approval === 'stop') job.orchestrator.stopActiveRun();
         else job.orchestrator.resolveApproval(pendingApproval.id, approval === 'yes');
@@ -96,7 +96,9 @@ module.exports = function register({
       events.push('model');
       throw new Error('跨页导出不应调用模型');
     };
-    const run = () => job.run(chatMode({ prompt, source: 'chat', mode: 'auto' }, job.session), prompt);
+    const request = scroll ? '把当前滚动表格中状态为待发货的金额导出为待发货.xlsx' : prompt;
+    const run = () =>
+      job.run(chatMode({ prompt: request, source: 'chat', mode: 'auto' }, job.session), request);
     const check = () => {
       const answer = job.session.messages.at(-1);
       const traces = JSON.stringify([saved, updates, job.session, job.phases]);
@@ -120,6 +122,100 @@ module.exports = function register({
     assert.deepEqual(fs.readdirSync(job.workspace), []);
     return result;
   }
+
+  function windows() {
+    const rows = [
+      ['A-31', '已发货', 8],
+      ['A-14', '待发货', 39],
+      ['A-17', '待发货', 42],
+      ['A-18', '部分待发货', 78],
+      ['A-19', '待发货', 39]
+    ];
+    return [1, 2, 3].flatMap((start) =>
+      pair(start, rows.slice(start - 1, start + 2)).map(({ page, ...reply }) => ({
+        ...reply,
+        range: { start, end: start + 2, total: 5 }
+      }))
+    );
+  }
+
+  test('11. scrolling Excel reconciles overlapping raw rows before filtering and writes each match once', async (ctx) => {
+    const data = windows();
+    const job = fixture(ctx, data, { scroll: true, approval: 'yes' });
+    await job.run();
+    const result = job.check();
+    assert.equal(result.runStatus, 'completed', result.content);
+    const snapshot = { action: 'snapshot', readOnly: true, scrollRows: true };
+    assert.deepEqual(job.events, [
+      snapshot,
+      'approve',
+      { ...snapshot, readId: data[0].readId },
+      { action: 'scroll_rows', advanceId: data[1].advanceId },
+      { ...snapshot, readId: data[2].readId },
+      { action: 'scroll_rows', advanceId: data[3].advanceId },
+      { ...snapshot, readId: data[4].readId }
+    ]);
+    assert.deepEqual(result.artifacts, [job.output]);
+    assert.equal(result.undoTransactionIds.length, 1);
+    assert.match(result.content, /已核对 5 行.*3 条/);
+    assert.ok(job.phases.some((event) => event.statusText?.includes('已核对 4/5 行')));
+    const checks = result.requirements.filter((item) => item.pageSource);
+    assert.deepEqual(
+      checks.map((item) => item.label),
+      [2, 3, 5].map((n) => '核对表格第 ' + n + ' 行')
+    );
+    const { sheets } = await inspectOfficeFile(job.output);
+    await verifyTableWorkbook(job.output, [{ name: sheets[0], rows: [['金额'], [39], [42], [39]] }]);
+  });
+
+  test('11. scrolling Excel refuses gaps, edited overlaps, cross-mode replies and interrupted reads', async (ctx) => {
+    for (const [count, edit] of [
+      [1, (data) => (data[0].range = { start: 2, end: 4, total: 5 })],
+      [1, (data) => (data[0].page = { index: 1, total: 3 })],
+      [1, (data) => (data[0].range.total = 2401)],
+      [2, (data) => (data[1].range.end = 2)],
+      [3, (data) => (data[2].range.total = 9)],
+      [3, (data) => (data[2] = login)],
+      [
+        4,
+        (data) =>
+          data.splice(
+            2,
+            2,
+            ...data.slice(2, 4).map((item) => {
+              const readLines = item.readLines.map((line) => line.replace('内部数据', '内部数据已更新'));
+              return { ...item, readLines, text: readLines.join('\n') };
+            })
+          )
+      ],
+      [
+        4,
+        (data) =>
+          data.splice(
+            2,
+            2,
+            ...pair(3, [['A-19', '待发货', 39]]).map(({ page, ...reply }) => ({
+              ...reply,
+              range: { start: 5, end: 5, total: 5 }
+            }))
+          )
+      ],
+      [5, (data) => (data[4] = new Error('滚动中断'))],
+      [6, (data) => (data[5].range = { start: 2, end: 4, total: 5 })]
+    ]) {
+      const data = windows();
+      edit(data);
+      const job = fixture(ctx, data, { scroll: true });
+      await job.run();
+      const answer = blocked(job, count);
+      if (count > 2) assert.equal(answer.runStatus, 'partially_completed');
+      assert.ok(!job.events.some((event) => event.action === 'next_page'));
+    }
+    const denied = fixture(ctx, windows(), { scroll: true, approval: 'no' });
+    await denied.run();
+    blocked(denied, 2);
+    assert.equal(denied.events.at(-1), 'approve');
+  });
 
   test('11. paginated Excel confirms before advancing, scans empty matches and retains equal amounts for distinct orders', async (ctx) => {
     const data = replies();

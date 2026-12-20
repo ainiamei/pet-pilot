@@ -138,7 +138,8 @@ export async function evaluateToolSafety(
     if (toolName === 'export_office_document' && args.format === 'xlsx') {
       const file = resolveOfficeOutputPath(args.outputPath, 'xlsx', baseCwd);
       const paging = typeof args.pageCount === 'number' && args.pageCount > 1
-        ? `将依次点击授权表格的“下一页”，核对全部 ${args.pageCount} 页。` : '';
+        ? `将依次点击授权表格的“下一页”，核对全部 ${args.pageCount} 页。`
+        : typeof args.rowCount === 'number' ? `将滚动授权表格并核对全部 ${args.rowCount} 行。` : '';
       return {
         requiresApproval: true,
         riskLevel: 'medium',
