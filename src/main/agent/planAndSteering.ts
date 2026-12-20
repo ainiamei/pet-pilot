@@ -7,6 +7,7 @@ export interface SteeringNote {
   text: string;
   createdAt: number;
   appliedAt?: number;
+  control?: 'stop';
 }
 
 const PLAN_MODE_ALWAYS_ALLOWED_TOOLS = new Set([

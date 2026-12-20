@@ -1,7 +1,10 @@
 const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { PassThrough } = require('node:stream');
 const { after, test } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 const { buildSync } = require('esbuild');
@@ -157,6 +160,7 @@ test('a passing log filter cannot hide a failing test process', async () => {
   assert.match(result.output, /validation failed/);
   const success = await run(fixture('pass.cjs', "console.log('passed');"));
   assert.equal(success.exitCode, 0);
+  assert.equal(success.stopConfirmed, undefined);
 });
 
 test('a missing directory never silently runs a command in the application directory', async () => {
@@ -169,6 +173,7 @@ test('a missing directory never silently runs a command in the application direc
 test('an already cancelled command is never spawned', async () => {
   const result = await run('invalid-spawn-argument\0', { signal: AbortSignal.abort() });
   assert.equal(result.aborted, true);
+  assert.equal(result.stopConfirmed, true);
   assert.equal(result.exitCode, 130);
   assert.notEqual(result.timedOut, true);
 });
@@ -178,6 +183,7 @@ test('timeout is distinguishable from cancellation even after verbose output', a
   const result = await run(command, { timeoutMs: win ? 3000 : 1000 });
   assert.equal(result.aborted, true);
   assert.equal(result.timedOut, true);
+  assert.equal(result.stopConfirmed, true);
   assert.equal(result.exitCode, 124);
   assert.match(result.output, /timed out|超时/i);
   assert.ok(result.durationMs < 8000);
@@ -210,11 +216,146 @@ test('mid-run cancellation stops the process tree before a delayed write', async
   });
   assert.match(live, /CHILD_READY/);
   assert.equal(result.aborted, true);
+  assert.equal(result.stopConfirmed, true);
   assert.notEqual(result.timedOut, true);
   assert.equal(result.exitCode, 130);
   assert.match(result.output, /aborted|取消/i);
   await delay(2000);
   assert.equal(fs.existsSync(path.join(scratch, 'unwanted.txt')), false);
+});
+
+test('cancel and timeout stop descendants with closed stdio before resuming, without stopping a neighbouring task', async () => {
+  fixture(
+    'quiet-child.cjs',
+    `
+      const fs = require('node:fs');
+      const name = process.argv[2];
+      process.on('SIGTERM', () => {});
+      process.send('ready');
+      process.disconnect();
+      const poll = setInterval(() => {
+        if (fs.existsSync(name + '.resume')) {
+          fs.writeFileSync(name + '.late', 'unexpected');
+          clearInterval(poll);
+        }
+      }, 20);
+      setTimeout(() => clearInterval(poll), 12000).unref();
+    `
+  );
+  const launch = fixture(
+    'quiet-parent.cjs',
+    `
+      const leaf = require('node:child_process').fork('quiet-child.cjs', [process.argv[2]], {
+        stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+      });
+      leaf.on('message', () => console.log('LEAF_READY'));
+    `
+  );
+  const neighbour = run(
+    fixture(
+      'neighbour.cjs',
+      `
+      const fs = require('node:fs');
+      const poll = setInterval(() => {
+        if (fs.existsSync('cancel.resume') && fs.existsSync('timeout.resume')) {
+          clearInterval(poll);
+          console.log('NEIGHBOUR_FINISHED');
+        }
+      }, 20);
+      setTimeout(() => process.exit(7), 15000).unref();
+    `
+    )
+  );
+  const attempts = ['cancel', 'timeout'].map(async (name) => {
+    const controller = new AbortController();
+    const timeoutMs = name === 'timeout' ? (win ? 4500 : 1800) : 9000;
+    let output = '';
+    const result = await run(launch + ' ' + name, {
+      timeoutMs,
+      signal: controller.signal,
+      onOutputChunk(chunk) {
+        output += chunk;
+        if (name === 'cancel' && output.includes('LEAF_READY')) controller.abort();
+      }
+    });
+    fs.writeFileSync(path.join(scratch, name + '.resume'), '');
+    return { name, output, result };
+  });
+  const results = await Promise.all(attempts);
+  const control = await neighbour;
+  assert.equal(control.exitCode, 0);
+  assert.match(control.output, /NEIGHBOUR_FINISHED/);
+  await delay(300);
+  for (const { name, output, result } of results) {
+    assert.match(output, /LEAF_READY/);
+    assert.equal(result.exitCode, name === 'cancel' ? 130 : 124);
+    assert.equal(fs.existsSync(path.join(scratch, name + '.late')), false);
+    assert.equal(result.stopConfirmed, true);
+  }
+});
+
+test('Windows waits for taskkill even after early shell close and distinguishes tree cleanup failure', async (t) => {
+  const target = path.join(scratch, 'win-shell.cjs');
+  buildSync({
+    entryPoints: [path.resolve(__dirname, '../src/main/drivers/statefulShell.ts')],
+    define: { 'process.platform': '"win32"' },
+    outfile: target,
+    platform: 'node',
+    bundle: true
+  });
+  const windowsShell = new (require(target).StatefulWorkspaceTools)();
+  let child;
+  let complete;
+  t.mock.method(childProcess, 'spawn', () => {
+    child = Object.assign(new EventEmitter(), {
+      pid: 7777,
+      exitCode: null,
+      signalCode: null,
+      unref() {},
+      stdout: new PassThrough(),
+      stderr: new PassThrough()
+    });
+    return child;
+  });
+  t.mock.method(childProcess, 'execFile', (file, args, opts, callback) => {
+    assert.match(file, /taskkill\.exe$/i);
+    assert.deepEqual(args, ['/PID', String(child.pid), '/T', '/F']);
+    complete = callback;
+  });
+  const start = () => {
+    const controller = new AbortController();
+    const attempt = windowsShell.runCommand('test', scratch, scratch, {
+      mode: 'danger-full-access',
+      envPolicy: { inherit: 'none' },
+      signal: controller.signal
+    });
+    controller.abort();
+    return attempt;
+  };
+  for (const [error, stderr] of [
+    [null, ''],
+    [new Error('taskkill failed'), ''],
+    [null, 'Access denied']
+  ]) {
+    const run = start();
+    child.emit('close', 1);
+    assert.equal(await Promise.race([run, delay(20, 'pending')]), 'pending');
+    complete(error, '', stderr);
+    const result = await run;
+    assert.equal(result.stopConfirmed, !error && !stderr);
+    if (error || stderr) assert.match(result.output, /未能确认/);
+  }
+  // Either a stalled taskkill or an inherited pipe can outlast the shell.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const closed of [true, false]) {
+    const run = start();
+    if (closed) child.emit('close', 1);
+    else complete(null, '', '');
+    t.mock.timers.tick(2500);
+    const result = await run;
+    assert.equal(result.stopConfirmed, false);
+    assert.match(result.output, /未能确认/);
+  }
 });
 
 test('cancelled and timed out commands never ask to run a second time', async () => {

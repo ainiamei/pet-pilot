@@ -110,6 +110,10 @@ export interface TestSummary {
 }
 
 export interface TerminalLogRecord {
+  /** Only set after the user withdrew this particular attempt and its exit was confirmed. */
+  withdrawn?: boolean;
+  stopConfirmed?: boolean;
+  verificationIssue?: string;
   tests?: TestSummary;
   id: string;
   messageId?: string;
@@ -263,6 +267,7 @@ export interface ProjectCheck {
 }
 
 export interface ProjectReceipt extends ProjectCheck {
+  withdrawnBy?: string;
   terminalLogId?: string;
   outputDigest?: string;
   uncertain?: boolean;
@@ -335,7 +340,7 @@ export interface ChatMessage {
   quickActions?: ChatQuickAction[];
   acceptsSteering?: boolean;
   steeringHint?: string;
-  steeringNotes?: Array<{ id: string; text: string; createdAt: number; appliedAt?: number }>;
+  steeringNotes?: Array<{ id: string; text: string; createdAt: number; appliedAt?: number; control?: 'stop' }>;
 }
 
 export interface ChatQuickAction {
@@ -507,7 +512,7 @@ export interface TaskCheckpoint {
     action?: string;
     imDispatchId?: string;
     patch?: PendingPatch;
-    status: 'pending' | 'reported' | 'unconfirmed' | 'verified';
+    status: 'pending' | 'reported' | 'unconfirmed' | 'verified' | 'withdrawn';
     proof?: FileOutputCheck | Extract<DesktopCheck, { type: 'desktop_value' }>;
   }>;
 }

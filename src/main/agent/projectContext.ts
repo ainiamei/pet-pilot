@@ -93,9 +93,19 @@ function readPackage(dir: string) {
   return { scripts, typescript };
 }
 
+/** Normalize only npm aliases and global display flags. Do not change script arguments. */
+export function npmInvocation(command: string): string {
+  return command
+    .trim()
+    .replace(/^npm(?:\.cmd)?[ \t]+(?:(?:--silent|--quiet|-s|-q|--no-progress)[ \t]+)*/, 'npm ')
+    .replace(/^npm (?:t|tst)(?=\s|$)/, 'npm test')
+    .replace(/^npm run(?:-script)?[ \t]+/, 'npm run ')
+    .replace(/^npm run test(?=\s|$)/, 'npm test');
+}
+
 export function scriptName(command: string): string | undefined {
   const match = /^(npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:(run|run-script)\s+)?([\w.:-]+)(?:\s|$)/.exec(
-    command.trim()
+    npmInvocation(command)
   );
   if (!match || (!match[2] && match[1] === 'npm' && match[3] !== 'test')) return;
   if (match[1] === 'bun' && !match[2] && match[3] === 'test') return;

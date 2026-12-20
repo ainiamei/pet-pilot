@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { isLiveCommand, type LiveCommand } from '../../../shared/commandProgress';
+import { testCounts, testIssue } from '../../../shared/testEvidence';
 import type { ChatMessage, PlanStep, TerminalLogRecord, ToolCallEntry } from '../../../shared/types';
 import { tableReadProgress } from '../../../shared/tableRead';
 import { copyText } from '../../shared/copyText';
@@ -258,6 +259,14 @@ export function TurnWaitTimes({ message }: { message?: ChatMessage }) {
 
 type Notify = (message: string) => void;
 
+const corrections = {
+  test: '取消测试，改跑静态检查',
+  build: '取消构建',
+  typecheck: '取消类型检查',
+  lint: '取消静态检查',
+  custom: '停止当前脚本'
+};
+
 export function TurnProgress({
   message,
   sessionId,
@@ -282,11 +291,18 @@ export function TurnProgress({
     : [...tools].reverse().find((tool) => tool.status === 'awaiting_approval' || tool.status === 'running');
   const waiting = approval !== undefined || current?.status === 'awaiting_approval';
   const action = current ? operation(current) : '';
+  const stopping = Boolean(!waiting && command?.checkKind && fallback === '已收到补充，正在停止原命令…');
+  const correction =
+    !waiting && !stopping && message.acceptsSteering && command?.checkKind
+      ? corrections[command.checkKind]
+      : undefined;
   const status = waiting
     ? ['等待审批', action, approval === action ? '' : approval].filter(Boolean).join(' · ')
-    : action
-      ? '正在' + action
-      : (localModelStatus(message) ?? fallback);
+    : stopping
+      ? fallback
+      : action
+        ? '正在' + action
+        : (localModelStatus(message) ?? fallback);
   const step = plan.find((item) => item.status === 'in_progress');
   const failed = plan.filter((item) => item.status === 'failed').length;
   return (
@@ -299,7 +315,16 @@ export function TurnProgress({
           {step && <span> · {step.title}</span>}
         </div>
       )}
-      {command && <CommandPanel key={command.commandId} record={command} notify={notify} follow={follow} />}
+      {command && (
+        <CommandPanel
+          key={command.commandId}
+          record={command}
+          notify={notify}
+          follow={follow}
+          stopping={stopping}
+          correction={correction}
+        />
+      )}
     </div>
   );
 }
@@ -319,20 +344,37 @@ function tail(text: string) {
   return text.replace(/\r\n?/g, '\n').replace(/\n+$/, '').split('\n').slice(-3).join('\n');
 }
 
+function commandResult(log: TerminalLogRecord) {
+  const reportedIssue = typeof log.verificationIssue === 'string' ? log.verificationIssue.trim() : '';
+  if (log.stopConfirmed === false && (log.aborted || log.timedOut)) {
+    return {
+      state: log.timedOut ? '超时 · 停止待确认' : '停止待确认',
+      issue: reportedIssue || '尚未确认原命令已退出，请核对后再继续。'
+    };
+  }
+  if (log.timedOut) return { state: '超时' };
+  if (log.withdrawn === true) return { state: '已撤回', issue: reportedIssue };
+  if (log.aborted) return { state: '已取消' };
+  const issue = reportedIssue || testIssue(log.tests);
+  return { state: issue ? '核验失败' : log.exitCode === 0 ? '完成' : '失败', issue };
+}
+
 export function commandOutcome(log: TerminalLogRecord) {
-  if (log.timedOut) return '超时';
-  if (log.aborted) return '已取消';
-  return log.exitCode === 0 ? '完成' : '失败';
+  return commandResult(log).state;
 }
 
 export function CommandPanel({
   record,
   notify,
-  follow
+  follow,
+  stopping,
+  correction
 }: {
   record: LiveCommand | TerminalLogRecord;
   notify: Notify;
   follow?: () => void;
+  stopping?: boolean;
+  correction?: string;
 }) {
   const live = 'commandId' in record;
   const [expanded, setExpanded] = useState(false);
@@ -363,7 +405,7 @@ export function CommandPanel({
       notify('复制失败，可选中文字手动复制。');
     }
   };
-  const state = live ? '运行中' : commandOutcome(record);
+  const { state, issue } = live ? { state: stopping ? '正在停止' : '运行中' } : commandResult(record);
   return (
     <section
       className={'command-panel ' + (live ? 'live-command' : 'terminal-result')}
@@ -414,6 +456,12 @@ export function CommandPanel({
           </button>
         )}
       </div>
+      {!live && (record.tests !== undefined || issue) && (
+        <div className="command-checks">
+          {record.tests !== undefined && <span>{testCounts(record.tests)}</span>}
+          {issue && <span className="command-issue">{issue}</span>}
+        </div>
+      )}
       <div className="command-line command-stream">
         <pre
           id={id}
@@ -441,6 +489,9 @@ export function CommandPanel({
         </button>
       </div>
       {live && record.truncated && <div className="command-truncated">仅保留最近的输出</div>}
+      {live && correction && (
+        <div className="command-guidance">点「停止」结束整轮。只调整这一步，可补充「{correction}」。</div>
+      )}
     </section>
   );
 }

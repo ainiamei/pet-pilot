@@ -41,6 +41,8 @@ export interface ShellRunResult {
   sandboxViolation?: boolean;
   aborted?: boolean;
   timedOut?: boolean;
+  /** Only for aborted runs. The process group/tree stopped, or the command never started. */
+  stopConfirmed?: boolean;
 }
 
 // Keep independent excerpts so a noisy stdout cannot consume stderr's budget.
@@ -225,7 +227,7 @@ export class StatefulWorkspaceTools {
       sandboxMode: opts.mode
     });
     const cancelled = '[命令已取消]';
-    if (opts.signal?.aborted) return { ...result(130, cancelled), aborted: true };
+    if (opts.signal?.aborted) return { ...result(130, cancelled), aborted: true, stopConfirmed: true };
     if (!directoryExists(currentCwd) || !directoryExists(wsRoot)) {
       return result(1, '工作目录不存在或无法访问，未执行命令。请核对当前目录和工作区。');
     }
@@ -250,7 +252,9 @@ export class StatefulWorkspaceTools {
       const stderr = new OutputExcerpt();
       let stopped: 'aborted' | 'timeout' | undefined;
       let finished = false;
-      let hardKill: NodeJS.Timeout | undefined;
+      let closed = false;
+      let treeStopped: boolean | undefined;
+      let groupCheck: NodeJS.Timeout | undefined;
       let release: NodeJS.Timeout | undefined;
 
       const child = spawn(invocation.bin, invocation.args, {
@@ -286,14 +290,18 @@ export class StatefulWorkspaceTools {
         if (finished) return;
         opts.signal?.removeEventListener('abort', onAbort);
         clearTimeout(timer);
-        clearTimeout(hardKill);
+        clearTimeout(groupCheck);
         clearTimeout(release);
         reader.finish();
         filters?.stdout.finish();
         filters?.stderr.finish();
         finished = true;
         const timedOut = stopped === 'timeout';
-        const status = timedOut ? `[命令超时，已等待 ${timeoutMs}ms]` : stopped ? cancelled : '';
+        const stopConfirmed = closed && treeStopped === true;
+        let status = timedOut ? `[命令超时，已等待 ${timeoutMs}ms]` : stopped ? cancelled : '';
+        if (stopped && !stopConfirmed) {
+          status = (timedOut ? status : '') + '[未能确认命令已停止，请先核对进程和操作结果。]';
+        }
         const output = renderOutput(stdout, stderr, status);
         const tests = runners && combineTests(runners.stdout.finish(), runners.stderr.finish());
         resolve({
@@ -303,38 +311,70 @@ export class StatefulWorkspaceTools {
           sandboxed: invocation.sandboxed,
           sandboxViolation:
             !stopped && invocation.sandboxed && detectSandboxViolation(output, code, opts.mode),
-          ...(stopped && { aborted: true, timedOut })
+          ...(stopped && { aborted: true, timedOut, stopConfirmed })
         });
       };
 
-      const killGroup = (signal: NodeJS.Signals) => {
-        if (!child.pid || finished) return;
-        try {
-          process.kill(-child.pid, signal);
-        } catch {
-          child.kill(signal);
-        }
+      // A child with redirected stdio can outlive both the shell and its pipes.
+      // Wait for independent cleanup evidence even when 'close' arrives first.
+      const cleanupComplete = (confirmed: boolean) => {
+        treeStopped = confirmed;
+        if (closed) finalize(1);
+      };
+
+      const stopGroup = (pid: number) => {
+        // Detached POSIX children start a new session and process group. Never
+        // signal the parent group (0), all processes (-1), or a positive PID.
+        if (pid <= 1) return cleanupComplete(false);
+        const grace = performance.now() + 350;
+        let forced = false;
+        const check = (signal: NodeJS.Signals | 0) => {
+          if (finished) return;
+          try {
+            process.kill(-pid, signal);
+          } catch (error) {
+            // Never signal this ID again once the group disappears.
+            return cleanupComplete(error instanceof Error && 'code' in error && error.code === 'ESRCH');
+          }
+          groupCheck = setTimeout(() => {
+            if (!forced && performance.now() >= grace) {
+              forced = true;
+              check('SIGKILL');
+            } else check(0);
+          }, 20);
+        };
+        check('SIGTERM');
       };
 
       const stop = (reason: 'aborted' | 'timeout') => {
         if (finished || stopped) return;
         stopped = reason;
         clearTimeout(timer);
-        if (!child.pid) return finalize(1);
+        if (!child.pid) {
+          closed = true;
+          return cleanupComplete(true);
+        }
         if (process.platform === 'win32') {
           // Killing only PowerShell leaves test runners running with inherited output handles.
           const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
-          execFile(
-            taskkill,
-            ['/PID', String(child.pid), '/T', '/F'],
-            { windowsHide: true, timeout: 1500 },
-            (error) => {
-              if (error && !finished) child.kill();
-            }
-          );
+          if (child.exitCode !== null || child.signalCode !== null) {
+            // The shell exited while another process kept a pipe open. Its old
+            // PID is no longer a reliable taskkill target.
+            cleanupComplete(false);
+          } else {
+            execFile(
+              taskkill,
+              ['/PID', String(child.pid), '/T', '/F'],
+              { windowsHide: true, timeout: 1500 },
+              (error, _stdout, stderr) => {
+                if (finished) return;
+                if (error && !closed) child.kill();
+                cleanupComplete(!error && !stderr.trim());
+              }
+            );
+          }
         } else {
-          killGroup('SIGTERM');
-          hardKill = setTimeout(() => killGroup('SIGKILL'), 350);
+          stopGroup(child.pid);
         }
         // A detached descendant can keep the pipes open after the shell has exited.
         // Do not make cancellation wait forever for its streams to close.
@@ -353,9 +393,12 @@ export class StatefulWorkspaceTools {
       opts.signal?.addEventListener('abort', onAbort, { once: true });
       child.on('error', (error) => {
         receive('\n' + error.message, 'stderr');
-        finalize(1);
+        if (!stopped) finalize(1);
       });
-      child.on('close', (code) => finalize(code ?? 1));
+      child.on('close', (code) => {
+        closed = true;
+        if (!stopped || treeStopped !== undefined) finalize(code ?? 1);
+      });
     });
   }
 

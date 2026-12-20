@@ -1,5 +1,6 @@
 import { conversationTransactions, selectTransaction } from '../turnUndo';
 import type { ImJournal } from '../imMessengerTool';
+import type { CommandWatch } from '../projectVerification';
 import type { CommandStream } from '../liveCommands';
 import { BrowserWindow } from 'electron';
 import * as fs from 'fs';
@@ -148,7 +149,8 @@ export interface ToolExecutionContext {
   onPlanUpdate: (steps: PlanStep[]) => void;
   onSwarmProgress?: (workers: SubAgentWorkerStatus[]) => void;
   onScreenAction: (rec: ScreenActionRecord) => void;
-  beginCommand?: (command: string, escalated: boolean) => CommandStream;
+  watchCommand?: (command: string, cwd: string) => CommandWatch | undefined;
+  beginCommand?: (command: string, escalated: boolean, checkKind?: CommandWatch['kind']) => CommandStream;
   onTerminalLog: (log: TerminalLogRecord) => void;
   readSource?: (filePath: string) => string | undefined;
   onFileDiff: (diff: FileDiffRecord) => void;

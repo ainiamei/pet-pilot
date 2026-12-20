@@ -26,6 +26,40 @@ module.exports = function registerSteering({ test, scratch, orchestrate, current
       steer: (text, id = last(run.session).id) => run.orchestrator.steerActiveRun(run.session.id, text, id)
     };
   }
+  for (const mode of ['chat', 'safe_code']) {
+    test(
+      '18. ' + mode + ' a literal stop halts inference without generating a fresh answer',
+      async ({ browser }) => {
+        let calls = 0;
+        let accepted;
+        let aborted;
+        const run = fixture(browser, [
+          (_messages, _tools, stream, signal) => {
+            calls++;
+            stream('已经生成的部分');
+            accepted = run.steer('停止');
+            aborted = signal.aborted;
+            stream('不应出现');
+            signal.throwIfAborted();
+            return '过时的结果';
+          },
+          () => {
+            calls++;
+            return '不应重新回答';
+          }
+        ]);
+        const result = await run.run(mode, '请给出一个检查方案');
+        assert.ok(accepted.ok);
+        assert.ok(aborted);
+        assert.equal(calls, 1);
+        const reply = last(result);
+        assert.equal(reply.runStatus, 'stopped', reply.content);
+        assert.doesNotMatch(reply.content, /不应|过时/);
+        assert.equal(reply.steeringNotes.at(-1).control, 'stop');
+      }
+    );
+  }
+
   test('18. a real streaming connection closes on a mid-reply correction before the new answer', async ({
     browser
   }) => {

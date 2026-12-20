@@ -141,14 +141,24 @@ export function requestSteering(
 }
 
 export function priorInstructions(message: ChatMessage, exclude: ReadonlySet<string> = new Set()): string {
-  const applied = message.steeringNotes?.filter((note) => note.appliedAt && !exclude.has(note.id));
+  const applied = message.steeringNotes?.filter(
+    (note) => note.appliedAt && !note.control && !exclude.has(note.id)
+  );
   return applied?.length ? '该轮用户补充：\n' + applied.map((note) => note.text).join('\n') : '';
+}
+
+/** A standalone control message must not become a prompt on a later resume. */
+export function isTurnStop(text: string): boolean {
+  return /^(?:(?:请|先|马上|立即|现在|暂时)*(?:停|停下|停止|暂停|终止|取消)(?:一下)?(?:当前|这个|本轮|这次|这轮|本次)?(?:任务|执行|回答|生成)?(?:吧|了)?|(?:please\s+)?(?:stop|pause|cancel)(?:\s+(?:(?:this|the|current|the current)\s+)?(?:turn|task|generation|execution|response|run))?(?:\s+now)?)(?:[!！。.]*)$/iu.test(
+    text.trim()
+  );
 }
 
 /** Open only while a turn can still apply a correction before its next action. */
 export class LiveSteering {
   private controller?: AbortController;
-  private onInstruction?: (instruction: string) => void;
+  private onInstruction?: (instruction: string, noteId: string) => void;
+  private stopTurn?: () => void;
   private readonly notes: SteeringNote[];
 
   constructor(
@@ -162,7 +172,8 @@ export class LiveSteering {
     this.notes = prior.map((note) => ({ ...note }));
   }
 
-  open(onInstruction?: (instruction: string) => void) {
+  open(onInstruction?: (instruction: string, noteId: string) => void, stopTurn?: () => void) {
+    this.stopTurn = stopTurn;
     this.onInstruction = onInstruction;
     this.message.acceptsSteering = true;
     this.notify();
@@ -170,6 +181,7 @@ export class LiveSteering {
 
   close() {
     this.onInstruction = undefined;
+    this.stopTurn = undefined;
     delete this.message.acceptsSteering;
     delete this.message.steeringHint;
     this.controller?.abort();
@@ -209,14 +221,16 @@ export class LiveSteering {
       if (this.notes.some((note) => note.id === noteId(requestId)))
         return reject('该补充编号已用于其他轮次。');
     }
-    if (pending.at(-1)?.text === instruction.trim()) {
+    const stop = isTurnStop(instruction) ? this.stopTurn : undefined;
+    if (!stop && pending.at(-1)?.text === instruction.trim()) {
       if (requestId !== undefined) return reject('相同的补充正在等待处理，未重复发送。');
       return { ok: true, queued: pending.length, active: true };
     }
     if (
-      this.notes.length >= 24 ||
-      pending.length >= 8 ||
-      this.notes.reduce((size, note) => size + note.text.length, instruction.length) > 12000
+      !stop &&
+      (this.notes.length >= 24 ||
+        pending.length >= 8 ||
+        this.notes.reduce((size, note) => size + note.text.length, instruction.length) > 12000)
     ) {
       return reject('这轮补充内容已达上限，可将新要求作为下一条消息排队。');
     }
@@ -224,6 +238,10 @@ export class LiveSteering {
       requestId === undefined
         ? createSteeringNote(instruction.trim())
         : { id: noteId(requestId), text: instruction, createdAt: Date.now() };
+    if (stop) {
+      note.control = 'stop';
+      note.appliedAt = note.createdAt;
+    }
     const previous = this.message.steeringNotes;
     this.notes.push(note);
     this.message.steeringNotes = [...(previous ?? []), note];
@@ -235,10 +253,11 @@ export class LiveSteering {
       return reject('未能保存补充内容，请检查可用空间后重试。');
     }
     // Cancel obsolete inference. Each deterministic path owns any interruptible reads.
-    this.onInstruction?.(note.text);
+    if (stop) stop();
+    else this.onInstruction?.(note.text, note.id);
     this.controller?.abort();
     this.notify();
-    return { ok: true, queued: pending.length + 1, active: true };
+    return { ok: true, queued: pending.length + (stop ? 0 : 1), active: true };
   }
 
   get readOnly() {
@@ -286,7 +305,7 @@ export class LiveSteering {
     return this.notes.some((note) => !note.appliedAt);
   }
   get applied() {
-    return this.notes.filter((note) => note.appliedAt);
+    return this.notes.filter((note) => note.appliedAt && !note.control);
   }
 
   deliver(notes: readonly SteeringNote[]) {

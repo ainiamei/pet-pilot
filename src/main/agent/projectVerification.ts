@@ -17,6 +17,7 @@ import {
   terminalDigest
 } from './projectEvidence';
 import { sanitizeCommandText } from './commandOutput';
+import { npmInvocation } from './projectContext';
 import { checkAmendments, checkCommands, type CheckTarget } from './projectCheckRevisions';
 import type { VerifyCheckKind } from './tools/codexVerifyAndReview';
 
@@ -31,6 +32,7 @@ const labels: Record<Kind, string> = {
 };
 
 export interface CheckEvent {
+  withdrawnBy?: string;
   tests?: ProjectCheck['tests'];
   kind?: Kind;
   command: string;
@@ -55,7 +57,7 @@ export function commandKind(command: string): VerifyCheckKind | undefined {
   )
     return;
   if (/\s(?:-C\S+|-w(?:\s|=)|--workspace(?:s)?\b|['"]?(?:\/|[a-z]:[\\/]|\.\.[\\/]))/i.test(text)) return;
-  return invocationKind(text);
+  return invocationKind(npmInvocation(text));
 }
 
 // An invocation can run a withdrawn check even if redirection or flags would
@@ -91,11 +93,7 @@ function invocationKind(text: string): VerifyCheckKind | undefined {
 function keyFor(cwd: string, command: string): string {
   // Normalize the npm invocation only. Quoted spaces and test filters must
   // remain part of the identity of the original user-requested check.
-  const normalized = command
-    .trim()
-    .replace(/^npm(?:\.cmd)?[ \t]+/, 'npm ')
-    .replace(/^npm run(?:-script)?[ \t]+/, 'npm run ')
-    .replace(/^npm run test(?=\s|$)/, 'npm test');
+  const normalized = npmInvocation(command);
   return createHash('sha256')
     .update(JSON.stringify([resolve(cwd), normalized]))
     .digest('hex');
@@ -137,7 +135,7 @@ interface Requirement {
 // Interpret only directives addressed to the current script. A mention, example or
 // a formatting request cannot select a new executable. Reuse the original literal
 // command parser for replacements, including its restrictions on shell syntax.
-function scriptAmendment(instruction: string, current: string) {
+function scriptAmendment(instruction: string, current: string, checkCancellationOnly = false) {
   const [runner, file] = current.split(/\s+/);
   const target = runner + ' ' + file;
   const refersToCurrent = (text: string) => {
@@ -164,7 +162,7 @@ function scriptAmendment(instruction: string, current: string) {
       .replace(/[.！!]$/u, '');
     if (!part || /[?？]|解释|\bexplain\b/iu.test(part)) continue;
     const stop =
-      /^(?:(?:取消|停止|别|不要|不用|不再|无需|禁止)(?:再)?(?:执行|运行|启动|跑)?|(?:cancel|stop|do not|don't|never)\b(?:\s+(?:run|execute|running))?)\s*(.*?)(?:了)?$/iu.exec(
+      /^(?:(?:取消|停止|暂停|终止|别|不要|不用|不再|无需|禁止)(?:再)?(?:执行|运行|启动|跑)?|(?:cancel|stop|do not|don't|never)\b(?:\s+(?:run|execute|running))?)\s*(.*?)(?:了)?$/iu.exec(
         part
       );
     if (stop) {
@@ -194,6 +192,7 @@ function scriptAmendment(instruction: string, current: string) {
       invalid = true;
     }
   }
+  if (checkCancellationOnly) return cancelled ? 'cancelled' : undefined;
   if (invalid || (cancelled && replacement?.command === current)) return 'ambiguous';
   if (replacement) return replacement;
   if (cancelled) return 'cancelled';
@@ -221,7 +220,7 @@ function requestedChecks(prompt: string, cwd: string): Requirement[] {
     )
       continue;
     const commands =
-      /\b(?:npm|yarn|pnpm|bun)(?:\.cmd)?[ \t]+(?:run(?:-script)?[ \t]+)?(?:test|typecheck|build|lint)(?::[\w.-]+)?\b|\b(?:node --test|npx tsc --noEmit|pytest|cargo test|go test \.\/\.\.\.)/g;
+      /\b(?:npm(?:\.cmd)?[ \t]+(?:(?:--silent|--quiet|-s|-q|--no-progress)[ \t]+)*(?:tst|t)(?=\s|$|[，。！？.,;])|(?:npm|yarn|pnpm|bun)(?:\.cmd)?[ \t]+(?:(?:--silent|--quiet|-s|-q|--no-progress)[ \t]+)*(?:run(?:-script)?[ \t]+)?(?:test|typecheck|build|lint))(?::[\w.-]+)?\b|\b(?:node --test|npx tsc --noEmit|pytest|cargo test|go test \.\/\.\.\.)/g;
     for (const match of text.matchAll(commands)) {
       const kind = commandKind(match[0]);
       if (!kind) continue;
@@ -265,9 +264,23 @@ function requestedChecks(prompt: string, cwd: string): Requirement[] {
   return checks;
 }
 
+export interface CommandWatch {
+  kind: Kind;
+  signal: AbortSignal;
+  withdrawnBy?: string;
+  close: () => void;
+}
+
+interface RunningCheck {
+  command: string;
+  watch: CommandWatch;
+  controller: AbortController;
+}
+
 /** Only process exit records from the current turn or its checkpoint can satisfy a check. */
 export class ProjectVerification {
   private readonly required: Requirement[];
+  private running?: RunningCheck;
   requireEveryTest: boolean;
   private readonly revisedKinds = new Set<Kind>();
   private readonly reused = new Set<string>();
@@ -294,7 +307,82 @@ export class ProjectVerification {
     }
   }
 
-  addRequirements(instruction: string, workspaceDir?: string) {
+  /** Bind steering to this attempt only, never to a command printed by a tool. */
+  watchCommand(command: string, cwd: string): CommandWatch | undefined {
+    if (projectPath(cwd) !== this.state.cwd) return;
+    const kind = this.singleScript
+      ? this.matchesScript(command, cwd)
+        ? 'custom'
+        : undefined
+      : commandKind(command);
+    if (!kind) return;
+    const controller = new AbortController();
+    const watch: CommandWatch = {
+      kind,
+      signal: controller.signal,
+      close: () => {
+        if (this.running?.watch === watch) this.running = undefined;
+      }
+    };
+    this.running = { command, watch, controller };
+    return watch;
+  }
+
+  withdrawRunning(instruction: string, noteId: string): boolean {
+    const active = this.running;
+    if (!active || active.controller.signal.aborted) return false;
+    const { command, watch, controller } = active;
+    if (watch.kind === 'custom') {
+      // A changed script is a different operation. Only an explicit stop can
+      // interrupt an already started script. It never approves its replacement.
+      if (scriptAmendment(instruction, command, true) !== 'cancelled') return false;
+    } else {
+      const key = keyFor(this.state.cwd, command);
+      const matches = (target: CheckTarget, allowWholeSuite = false) => {
+        if (target.kind !== watch.kind) return false;
+        if (!target.command || keyFor(this.state.cwd, target.command) === key) return true;
+        if (!allowWholeSuite) return false;
+        // Withdrawing a runner by name can stop its active filtered invocation.
+        // A different named test or a different filter cannot.
+        const runner = npmInvocation(target.command);
+        return (
+          commandKind(runner) === watch.kind &&
+          /^(?:(?:npm|pnpm|yarn|bun) (?:run )?[\w.:-]+|node --test|(?:npx )?(?:jest|vitest)|(?:go|cargo|swift|dotnet) test|pytest)$/u.test(
+            runner
+          ) &&
+          npmInvocation(command).startsWith(runner + ' ')
+        );
+      };
+      if (
+        !checkAmendments(instruction, commandKind).some((item) => {
+          if (item.action === 'withdrawActive') return true;
+          if (item.action === 'withdraw') return matches(item.target, true);
+          return (
+            item.action === 'replace' &&
+            (!item.previous || matches(item.previous, true)) &&
+            !matches(item.target)
+          );
+        })
+      )
+        return false;
+    }
+    watch.withdrawnBy = noteId;
+    controller.abort();
+    return true;
+  }
+
+  get hasWithdrawnCheck() {
+    return (
+      !this.singleScript &&
+      this.state.receipts.some((row) => row.withdrawnBy && !row.uncertain && this.withdrawn(row))
+    );
+  }
+
+  get hasRevisions() {
+    return this.revisedKinds.size > 0;
+  }
+
+  addRequirements(instruction: string, workspaceDir?: string, noteId?: string) {
     if (!this.requireEveryTest && requiresEveryTest(instruction)) {
       this.requireEveryTest = true;
       for (const receipt of this.state.receipts) {
@@ -327,11 +415,18 @@ export class ProjectVerification {
       for (const item of requestedChecks(instruction, this.state.cwd)) this.requireCheck(item);
       return;
     }
+    const interrupted = noteId ? this.state.receipts.find((row) => row.withdrawnBy === noteId) : undefined;
+    if (interrupted) this.withdrawCheck(interrupted);
     const requirement = ({ kind, command }: CheckTarget): Requirement => ({
       kind,
       key: command ? keyFor(this.state.cwd, command) : undefined
     });
     for (const amendment of checkAmendments(instruction, commandKind)) {
+      if (amendment.action === 'withdrawActive') {
+        // Resolve "this check" only against the attempt paired with this note.
+        // A later task must never acquire the cancelled attempt's identity.
+        continue;
+      }
       if (amendment.action === 'other') {
         for (const item of requestedChecks(amendment.clause, this.state.cwd)) {
           // Mentioning a withdrawn command cannot restore permission to run it.
@@ -347,9 +442,7 @@ export class ProjectVerification {
       if (amendment.action === 'replace') {
         const previous = amendment.previous
           ? requirement(amendment.previous)
-          : this.required.length === 1
-            ? this.required[0]
-            : undefined;
+          : (interrupted ?? (this.required.length === 1 ? this.required[0] : undefined));
         if (previous) this.withdrawCheck(previous);
       }
       if (!item.key) this.revisedKinds.delete(item.kind);
@@ -559,11 +652,17 @@ export class ProjectVerification {
       log.exitCode === event.exitCode &&
       log.command === sanitizeCommandText(event.command) &&
       projectPath(log.cwd) === cwd &&
-      !log.aborted &&
+      (!log.aborted ||
+        (event.withdrawnBy &&
+          log.stopConfirmed &&
+          log.withdrawn &&
+          log.exitCode === 130 &&
+          event.status === 'failed')) &&
       !log.timedOut
     ) {
+      if (event.withdrawnBy && log.withdrawn && log.aborted) receipt.withdrawnBy = event.withdrawnBy;
       receipt.terminalLogId = log.id;
-      receipt.outputDigest = terminalDigest(log);
+      receipt.outputDigest = terminalDigest(log, receipt.withdrawnBy);
     }
     if (!this.script && event.command && receipt.inProject) {
       if (event.status === 'missing' || event.status === 'pending') {
@@ -606,7 +705,7 @@ export class ProjectVerification {
     const blocked = this.scriptBlockedReason;
     const receipts = this.script
       ? this.state.receipts.filter((row) => row.key === this.script?.key && !blocked)
-      : this.state.receipts.filter((row) => !this.withdrawn(row));
+      : this.state.receipts.filter((row) => row.uncertain || !this.withdrawn(row));
     const rows: ProjectCheck[] = receipts.map(
       ({ key, label, status, exitCode, durationMs, detail, tests }) => ({
         label,

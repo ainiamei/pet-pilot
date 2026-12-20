@@ -376,3 +376,32 @@ test('no success from a missing, interrupted or nonzero script exit, including a
     assert.equal(resumed.rows()[0].status, 'failed');
   }
 });
+
+test('a cancellation request is not proof of exit or permission to start the replacement', async () => {
+  for (const outcome of [
+    { exitCode: 130, aborted: true },
+    { exitCode: 130, aborted: true, stopConfirmed: false },
+    { exitCode: 124, aborted: true, timedOut: true, stopConfirmed: true },
+    { exitCode: 130, aborted: true, stopConfirmed: true }
+  ]) {
+    const project = new ProjectVerification({ cwd: scratch, receipts: [] }, '运行 npm test。');
+    const f = fixture(async (_command, opts) => {
+      assert.equal(project.withdrawRunning('取消测试，改为运行 npm run lint。', 'cancel'), true);
+      assert.equal(opts.signal.aborted, true);
+      return { ...receipt, ...outcome };
+    });
+    f.context.watchCommand = (command, cwd) => project.watchCommand(command, cwd);
+    f.context.beginCommand = (command, escalated, kind) => f.commands.begin(target, command, escalated, kind);
+    const result = await runToolCommand('npm test', f.context, 'test');
+    const withdrawn = outcome.stopConfirmed === true && !outcome.timedOut;
+    assert.equal(result.ok, false);
+    assert.equal(f.context.signal.aborted, false);
+    assert.equal(f.events[0].checkKind, 'test');
+    assert.ok(isLiveCommand(f.events[0]));
+    assert.equal(isLiveCommand({ ...f.events[0], checkKind: 'unknown' }), false);
+    assert.equal(Boolean(f.logs[0].withdrawn), withdrawn);
+    assert.equal(f.checks.at(-1).uncertain, !withdrawn);
+    assert.equal(f.checks.at(-1).withdrawnBy, withdrawn ? 'cancel' : undefined);
+    assert.equal(project.withdrawRunning('取消测试', 'again'), false);
+  }
+});

@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -409,7 +410,9 @@ module.exports = function registerCommandRuns({ test, scratch, orchestrate, Live
   }) => {
     let accepted;
     const commands = new LiveCommands((event) => {
-      if (!accepted && event.output.includes('SCRIPT_RESULT')) accepted = steer(job, correction);
+      // A new target alone doesn't retract an operation already underway.
+      if (!accepted && event.output.includes('SCRIPT_RESULT'))
+        accepted = steer(job, '改为运行 ' + revisedCommand + '。');
     });
     const job = amended(browser, [[shell, custom], [revisedCustom, shell], '新脚本已成功执行。'], {
       dependencies: { liveCommands: commands }
@@ -427,6 +430,98 @@ module.exports = function registerCommandRuns({ test, scratch, orchestrate, Live
       result.terminalLogs.map((entry) => entry.command),
       [command]
     );
+  });
+
+  test('18. explicitly cancelling a running script and naming a replacement never starts a second script', async ({
+    browser
+  }) => {
+    let accepted;
+    const liveCommands = new LiveCommands((event) => {
+      if (!accepted && event.output.includes('SCRIPT_RESULT')) accepted = steer(job, correction);
+    });
+    const job = amended(browser, [[custom], [revised, shell], '已经替换成功。'], {
+      dependencies: { liveCommands }
+    });
+    fs.appendFileSync(
+      path.join(job.session.workspaceDir, 'worker.cjs'),
+      "\nsetTimeout(()=>require('node:fs').appendFileSync('attempts.txt','late\\n'),1500);\n"
+    );
+    const result = await job.run('safe_code', request);
+    assert.ok(accepted?.ok);
+    assert.equal(result.terminalLogs.length, 1);
+    assert.equal(result.terminalLogs[0].exitCode, 130);
+    assert.equal(result.terminalLogs[0].withdrawn, true);
+    assert.equal(result.terminalLogs[0].stopConfirmed, true);
+    assert.equal(fs.readFileSync(job.file, 'utf8'), 'worker.cjs\n');
+    assert.equal(last(result).runStatus, 'needs_verification');
+    assert.doesNotMatch(last(result).content, /已经替换成功/);
+  });
+
+  test('18. live script withdrawal prevents the final write and blocks both old and different scripts', async ({
+    browser
+  }) => {
+    // Use a real Python process where installed and a Node equivalent on Windows.
+    const python =
+      process.platform !== 'win32' && spawnSync('python3', ['--version'], { timeout: 2500 }).status === 0;
+    const file = python ? 'worker.py' : 'worker.cjs';
+    const original = python ? 'python3 worker.py' : command;
+    const start = ['run_shell', { command: original }];
+    let accepted;
+    const liveCommands = new LiveCommands((event) => {
+      if (!accepted && event.output.includes('SCRIPT_READY')) {
+        accepted = steer(job, '不要再执行 ' + original + '，只说明原因。');
+      }
+    });
+    const job = amended(browser, [[start], [start, revisedCustom], '撤销原脚本。'], {
+      dependencies: { liveCommands }
+    });
+    fs.writeFileSync(
+      path.join(job.session.workspaceDir, file),
+      python
+        ? [
+            'import time',
+            "with open('attempts.txt', 'a', encoding='utf-8') as log:",
+            "    log.write('start\\n')",
+            '    log.flush()',
+            "    print('SCRIPT_READY', flush=True)",
+            '    time.sleep(1.2)',
+            "    log.write('end\\n')"
+          ].join('\n')
+        : [
+            "const write = text => require('node:fs').appendFileSync('attempts.txt', text + '\\n');",
+            "write('start');",
+            "console.log('SCRIPT_READY');",
+            "setTimeout(() => write('end'), 1200);"
+          ].join('\n')
+    );
+    const result = await job.run('safe_code', '运行 ' + original + ' 并汇报执行结果。');
+    assert.ok(accepted?.ok);
+    assert.equal(fs.readFileSync(job.file, 'utf8'), 'start\n');
+    assert.equal(result.terminalLogs.length, 1);
+    assert.equal(result.terminalLogs[0].aborted, true);
+    assert.equal(result.terminalLogs[0].withdrawn, true);
+    assert.equal(result.terminalLogs[0].exitCode, 130);
+    assert.notEqual(last(result).runStatus, 'completed');
+  });
+
+  test('18. live questions and formatting instructions let the original script finish exactly once', async ({
+    browser
+  }) => {
+    let accepted;
+    const run = fixture(browser, custom, script, (event, file) => {
+      if (accepted || !event.output.includes('FIRST_READY')) return;
+      accepted = ['如果我说停止脚本，会怎样？', '汇报格式改为表格，只列退出码。'].map((note) =>
+        steer(run, note)
+      );
+      fs.writeFileSync(file('continue.txt'), 'ack');
+    });
+    const result = await run.run('safe_code', request);
+    assert.ok(accepted?.every((receipt) => receipt.ok));
+    assert.equal(fs.readFileSync(run.file('attempts.txt'), 'utf8'), '1');
+    assert.equal(result.terminalLogs.length, 1);
+    assert.equal(result.terminalLogs[0].exitCode, 0);
+    assert.match(result.terminalLogs[0].output, /SECOND_FINISHED/);
+    assert.equal(last(result).runStatus, 'completed', last(result).content);
   });
 
   test('18. a formatting note keeps the original target and its one real exit', async ({ browser }) => {

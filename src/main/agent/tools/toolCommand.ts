@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import type { ShellRunResult } from '../../drivers/statefulShell';
+import type { CommandStream } from '../liveCommands';
 import type { ToolExecutionContext } from './builtinTools';
 import { sanitizeCommandText } from '../commandOutput';
 import { testIssue } from '../../../shared/testEvidence';
@@ -8,6 +10,24 @@ import { type CheckEvent, commandKind } from '../projectVerification';
 import { isPlaceholderScript } from '../projectContext';
 import { resolveEffectiveSandboxMode } from '../execPolicy';
 import { runCommandWithSandboxEscalation } from '../sandboxEscalation';
+
+/** The tool result and terminal panel must agree even for a zero exit.
+ * Ordinary assertion failures keep the normal diagnostic and repair path. */
+function commandIssue(
+  result: ShellRunResult,
+  withdrawn: boolean,
+  placeholder: boolean,
+  strict: boolean
+): string | undefined {
+  if (result.timedOut)
+    return result.stopConfirmed === false ? '执行超时，尚未确认命令已停止，请先核对进程。' : '执行超时。';
+  if (withdrawn) return '已按补充要求停止原命令，已执行的操作不会自动撤销。';
+  if (result.aborted)
+    return result.stopConfirmed === false ? '尚未确认命令已停止，请核对后再继续。' : '执行已取消。';
+  if (result.exitCode !== 0 && (!result.tests || failedTests(result.tests))) return;
+  if (placeholder) return '当前脚本只输出文字，没有实际执行检查。';
+  return testIssue(result.tests, strict);
+}
 
 export async function runToolCommand(command: string, ctx: ToolExecutionContext, kind?: CheckEvent['kind']) {
   const step = { command, kind, cwd: ctx.currentCwd };
@@ -24,23 +44,43 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
     const placeholder = detected && isPlaceholderScript(command, ctx.currentCwd);
     const sandboxMode = resolveEffectiveSandboxMode(ctx.aiConfig);
     const allowNetwork = ctx.aiConfig.sandboxAllowNetwork ?? sandboxMode !== 'read-only';
+    let withdrawnBy: string | undefined;
+    let detail: string | undefined;
     const execute = async (escalated: boolean) => {
       ctx.signal.throwIfAborted();
-      if (!launched) {
-        ctx.onProjectCheck?.({ ...step, status: 'pending' });
-        launched = true;
-      }
-      const live = ctx.beginCommand?.(command, escalated);
+      const watch = ctx.watchCommand?.(command, ctx.currentCwd);
+      let live: CommandStream | undefined;
       try {
+        if (!launched) {
+          ctx.onProjectCheck?.({ ...step, status: 'pending' });
+          launched = true;
+        }
+        live = ctx.beginCommand?.(command, escalated, watch?.kind);
         const result = await ctx.workspaceTools.runCommand(command, ctx.currentCwd, ctx.workspaceDir, {
           mode: escalated ? 'danger-full-access' : sandboxMode,
           allowNetwork: escalated || allowNetwork,
-          signal: ctx.signal,
+          signal: watch ? AbortSignal.any([ctx.signal, watch.signal]) : ctx.signal,
           sanitizeOutput: true,
           collectTests,
           onOutputChunk: live?.write
         });
         const tests = collectTests ? (result.tests ?? summarizeTests(result.output)) : undefined;
+        // A cancellation request alone is not proof of exit. A timeout or
+        // stopping the entire turn never authorizes the replacement check.
+        withdrawnBy =
+          result.aborted &&
+          result.exitCode === 130 &&
+          result.stopConfirmed &&
+          !result.timedOut &&
+          !ctx.signal.aborted
+            ? watch?.withdrawnBy
+            : undefined;
+        detail = commandIssue(
+          { ...result, tests },
+          Boolean(withdrawnBy),
+          Boolean(placeholder),
+          !!ctx.requireEveryTest && collectTests
+        );
         // The original and any separately approved retry have distinct exit evidence.
         ctx.onTerminalLog({
           id: live?.id ?? randomUUID(),
@@ -56,10 +96,14 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
           sandboxViolation: result.sandboxViolation,
           timedOut: result.timedOut,
           aborted: result.aborted,
+          stopConfirmed: result.stopConfirmed,
+          ...(withdrawnBy && { withdrawn: true }),
+          ...(detail && { verificationIssue: detail }),
           escalated
         });
         return { ...result, tests };
       } finally {
+        watch?.close();
         live?.close();
       }
     };
@@ -75,20 +119,12 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
       requestEscalation: ctx.authorizeSandboxEscalation
     });
 
-    const detail = res.timedOut
-      ? '执行超时。'
-      : res.aborted
-        ? '执行已取消。'
-        : res.exitCode !== 0 && (!res.tests || failedTests(res.tests))
-          ? undefined
-          : placeholder
-            ? '当前脚本只输出文字，没有实际执行检查。'
-            : testIssue(res.tests, !!ctx.requireEveryTest && collectTests);
     const ok = res.exitCode === 0 && !detail;
     ctx.onProjectCheck?.({
       ...step,
       status: ok ? 'passed' : 'failed',
-      uncertain: Boolean(res.timedOut || res.aborted),
+      uncertain: Boolean(res.timedOut || (res.aborted && !withdrawnBy)),
+      ...(withdrawnBy && { withdrawnBy }),
       exitCode: res.exitCode,
       durationMs: res.durationMs,
       tests: res.tests,

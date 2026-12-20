@@ -210,3 +210,102 @@ test('an explicit switch applies to each supported project check family', () => 
     );
   }
 });
+
+test('only the active isolated check can be interrupted, including aliases and real filtered commands', () => {
+  const { project, cwd } = fixture('运行 npm test，再运行 npm run build。');
+  assert.equal(project.watchCommand('npm test && echo done', cwd), undefined);
+  assert.equal(project.watchCommand('echo npm test', cwd), undefined);
+  assert.equal(project.watchCommand('npm test', path.dirname(cwd)), undefined);
+  for (const command of [
+    'npm t',
+    'npm.cmd tst',
+    'npm --silent test',
+    'npm run test -- --silent',
+    'npm run-script test'
+  ]) {
+    const attempt = project.watchCommand(command, cwd);
+    assert.equal(attempt.kind, 'test');
+    for (const note of [
+      '取消构建',
+      '改为运行 npm test -- --silent 会怎么样？',
+      '不要取消测试',
+      '取消 npm run test:e2e',
+      '例如：取消测试。',
+      '取消 npm test -- --only'
+    ]) {
+      assert.equal(project.withdrawRunning(note, 'other'), false, note);
+    }
+    assert.equal(project.withdrawRunning('不要运行 npm test。', 'stop'), true, command);
+    assert.ok(attempt.signal.aborted);
+    assert.equal(project.withdrawRunning('取消测试', 'later'), false);
+    assert.equal(attempt.withdrawnBy, 'stop');
+    attempt.close();
+    assert.equal(project.withdrawRunning('取消测试', 'closed'), false);
+  }
+  const active = project.watchCommand('npm run build', cwd);
+  assert.equal(project.withdrawRunning('如果停止检查，现在只读会怎样？', 'hypothetical'), false);
+  assert.ok(project.withdrawRunning('停止检查，现在只读。', 'stop'));
+  assert.equal(active.signal.aborted, true);
+  active.close();
+  const unit = project.watchCommand('npm run test:unit', cwd);
+  const build = project.watchCommand('npm run build', cwd);
+  unit.close();
+  assert.equal(project.withdrawRunning('取消测试。', 'lost'), false);
+  assert.ok(project.withdrawRunning('停止当前命令。', 'build'));
+  assert.equal(unit.signal.aborted, false);
+  assert.equal(build.signal.aborted, true);
+  build.close();
+});
+
+test('a withdrawal stays bound to the original log, note and command when a project is reopened', () => {
+  const prompt = '运行 npm run build，再运行 npm test。';
+  const { project, cwd, state } = fixture(prompt);
+  const note = { text: '改跑 npm run lint。', id: 'note', appliedAt: 10, createdAt: 1 };
+  const command = 'npm test';
+  const log = {
+    id: 'log',
+    toolId: 'tool',
+    messageId: 'msg',
+    toolIndex: 0,
+    command,
+    cwd,
+    output: 'partial',
+    aborted: true,
+    withdrawn: true,
+    stopConfirmed: true,
+    exitCode: 130
+  };
+  const owner = {
+    id: 'msg',
+    role: 'assistant',
+    toolCalls: [{ id: 'tool', name: 'run_shell' }],
+    steeringNotes: [note]
+  };
+  project.record({ command, cwd, status: 'pending' });
+  project.record({ command, cwd, status: 'failed', exitCode: 130, withdrawnBy: note.id, log });
+  function restore(saved, entry, msg) {
+    const replay = new ProjectVerification(saved, prompt);
+    replay.addRequirements(note.text, cwd, note.id);
+    return {
+      uncertain: replay.reviewInputs({ terminalLogs: [entry], messages: [msg] }),
+      rows: replay.rows()
+    };
+  }
+  const restored = restore(structuredClone(state), log, owner);
+  assert.equal(restored.uncertain, false);
+  assert.deepEqual(
+    restored.rows.map((row) => row.label),
+    ['项目构建', '静态检查']
+  );
+  for (const change of [
+    { stopConfirmed: false },
+    { withdrawn: false },
+    { output: 'replaced' },
+    { toolIndex: 1 }
+  ]) {
+    assert.ok(restore(structuredClone(state), { ...log, ...change }, owner).uncertain);
+  }
+  assert.ok(restore(structuredClone(state), log, { ...owner, steeringNotes: [] }).uncertain);
+  state.receipts[0].withdrawnBy = 'another';
+  assert.ok(restore(state, log, { ...owner, steeringNotes: [{ ...note, id: 'another' }] }).uncertain);
+});

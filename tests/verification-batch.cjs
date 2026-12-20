@@ -13,7 +13,7 @@ fs.writeFileSync(stub, 'module.exports = {};');
 buildSync({
   stdin: {
     contents: [
-      "export { requiresEveryTest, verifiedTestReply } from './src/main/agent/testOutcome';",
+      "export { requiresEveryTest, verifiedTestReply, withdrawnCheckReply } from './src/main/agent/testOutcome';",
       "export { combineTests, testIssue } from './src/shared/testEvidence';",
       "export { ProjectVerification } from './src/main/agent/projectVerification';",
       "export { executeVerifyProject, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
@@ -34,10 +34,23 @@ const {
   tryExecuteCodexBuiltinTool,
   requiresEveryTest,
   verifiedTestReply,
+  withdrawnCheckReply,
   combineTests,
   testIssue,
   ProjectVerification
 } = require(bundle);
+
+test('withdrawn checks drop unsupported verdicts without losing follow-up explanations', () => {
+  const notice = withdrawnCheckReply('');
+  assert.match(notice, /停止/);
+  for (const claim of ['已全部通过。', '测试通过，退出码 0。', 'All tests passed.', 'Build succeeded.']) {
+    assert.equal(withdrawnCheckReply(claim), notice);
+  }
+  const explanation = '类型检查通过静态分析帮助找出错误。';
+  assert.equal(withdrawnCheckReply(explanation), explanation);
+  assert.equal(withdrawnCheckReply('测试已通过。' + explanation), notice + '\n\n' + explanation);
+  assert.equal(withdrawnCheckReply('All tests passed. Here is why.'), notice + '\n\nHere is why.');
+});
 
 test('npm aliases share receipts but quoted test filters and entry files retain their identity', () => {
   const { cwd } = fixture();

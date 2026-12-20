@@ -467,3 +467,63 @@ test('failed persistence can retry the same ID, whereas a lost acknowledgement o
   assert.equal(attempts, 1);
   assert.equal(run.storage.writes.length, 1);
 });
+
+test('a standalone stop targets only this turn and its receipt never becomes an instruction on resume', () => {
+  const run = withReceipts();
+  let stops = 0;
+  const stop = { ...run.input, instruction: '请停止当前任务！' };
+  run.live.open(
+    () => assert.fail('stop became a model instruction'),
+    () => {
+      stops++;
+      assert.equal(run.storage.writes.at(-1)[0].control, 'stop');
+      run.task.abort();
+    }
+  );
+  assert.equal(run.submit({ ...stop, assistantMessageId: 'other' }).ok, false);
+  assert.equal(stops, 0);
+  assert.equal(run.submit(stop).applied, true);
+  assert.equal(run.submit(stop).applied, true);
+  assert.equal(stops, 1);
+  const old = run.storage.writes.at(-1);
+  const restarted = worker('work', 'next', old);
+  assert.equal(restarted.live.injection(), '');
+  assert.equal(restarted.live.prompt('原始任务'), '原始任务');
+  assert.equal(priorInstructions(run.message), '');
+  assert.deepEqual(restarted.live.pending(), []);
+});
+
+test('a stop can still be delivered with eight pending corrections and leaves those notes intact', () => {
+  const run = worker();
+  for (let i = 0; i < 8; i++) assert.equal(run.send('更正' + i).ok, true);
+  let stopped = false;
+  run.live.open(undefined, () => {
+    stopped = true;
+  });
+  assert.equal(run.send('第九个要求').ok, false);
+  assert.equal(run.send('Stop this task.').ok, true);
+  assert.ok(stopped);
+  assert.equal(run.live.pending().length, 8);
+});
+
+test('targeted changes, quotes, examples, and questions do not stop an entire turn', () => {
+  const run = worker();
+  const seen = [];
+  run.live.open(
+    (text, id) => seen.push({ text, id }),
+    () => assert.fail('unrelated text stopped the entire turn')
+  );
+  for (const note of [
+    '只停止测试',
+    '不要停止',
+    '“停止”',
+    '如果停止呢？',
+    '停止当前脚本',
+    'stop npm test',
+    'Please stop?'
+  ]) {
+    assert.equal(run.send(note).ok, true);
+    assert.equal(seen.at(-1).text, note);
+    assert.equal(seen.at(-1).id, run.storage.writes.at(-1).at(-1).id);
+  }
+});

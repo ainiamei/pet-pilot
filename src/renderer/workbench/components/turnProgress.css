@@ -49,8 +49,25 @@
   color: var(--accent-text);
 }
 
-.command-state[data-error='true'] {
+.command-state[data-error='true'],
+.command-issue {
   color: var(--danger-text);
+}
+
+.command-checks,
+.command-guidance {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.command-checks {
+  display: grid;
+  gap: 2px;
+}
+
+.command-guidance {
+  color: var(--muted);
 }
 
 .command-panel button {

@@ -1,3 +1,5 @@
+import type { ProjectReceipt } from './types';
+
 /** A short-lived snapshot for the local workbench, never a completion receipt. */
 export interface CommandTarget {
   sessionId: string;
@@ -8,6 +10,7 @@ export interface CommandTarget {
 }
 
 export interface LiveCommand extends CommandTarget {
+  checkKind?: ProjectReceipt['kind'];
   commandId: string;
   sequence: number;
   startedAt: number;
@@ -28,6 +31,12 @@ export function isLiveCommand(value: unknown): value is LiveCommand {
     typeof event.messageId === 'string' &&
     Boolean(event.messageId) &&
     typeof event.toolId === 'string' &&
+    (event.checkKind === undefined ||
+      event.checkKind === 'test' ||
+      event.checkKind === 'lint' ||
+      event.checkKind === 'build' ||
+      event.checkKind === 'typecheck' ||
+      event.checkKind === 'custom') &&
     typeof event.commandId === 'string' &&
     Boolean(event.commandId) &&
     typeof event.toolIndex === 'number' &&

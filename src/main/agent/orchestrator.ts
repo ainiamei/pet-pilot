@@ -127,8 +127,8 @@ import { mailAccountIdentity } from '../connectors/mailConnector';
 import { WorkflowRuntime } from './workflowRuntime';
 import { evaluateToolSafety } from './safetyGuard';
 import { SubAgentSwarmRunner } from './subAgentSwarm';
-import { maskedTestFailure, verifiedTestReply } from './testOutcome';
-import { type CheckEvent, ProjectVerification } from './projectVerification';
+import { maskedTestFailure, verifiedTestReply, withdrawnCheckReply } from './testOutcome';
+import { type CheckEvent, commandKind, ProjectVerification } from './projectVerification';
 import { failureMessages, prepareProjectRepair, priorEdits, projectPath } from './projectEvidence';
 import { recordPlannedEdits, verifyRemovals } from './editEvidence';
 import { capturePendingPatch, guardPatchApproval, rememberCompletedPatch, observePendingPatch, type PatchRetry } from './patchRecovery';
@@ -269,6 +269,7 @@ function operationId(name: string, args: Record<string, unknown>, cwd: string): 
 
 function blocksMutationRecovery(entry: TaskCheckpoint['recentActions'][number]): boolean {
   if (entry.patch) return true;
+  if (entry.tool === 'run_shell' && entry.status === 'withdrawn') return false;
   if (['browser_control', 'workflow_ops'].includes(entry.tool) || entry.status === 'verified') return false;
   return entry.status !== 'reported' || ['desktop_app_control', 'visual_screen_fallback', 'os_script', 'execute_gui_macro',
     'run_app_skill', 'im_messenger', 'native_desktop_skill', 'personal_agenda', 'run_shell'].includes(entry.tool) || /^(?:mcp|plugin)__/.test(entry.tool);
@@ -1205,10 +1206,11 @@ export class AgentOrchestrator {
         }
       }
     }, publishReply, resume?.steeringNotes ?? previousNotes);
-    const openSteering = (onInstruction?: (instruction: string) => void) => {
+    const stopTurn = () => this.stopActiveRun('已按要求停止当前任务', session.id);
+    const openSteering = (onInstruction?: (instruction: string, noteId: string) => void, stop = !onInstruction) => {
       if (params.remote) return;
       this.activeSteering = steering;
-      steering.open(onInstruction);
+      steering.open(onInstruction, stop ? stopTurn : undefined);
     };
     const resumedNoteIds = new Set(resume?.steeringNotes?.map((note) => note.id));
     const appendReply = (delta: string) => {
@@ -1668,7 +1670,7 @@ export class AgentOrchestrator {
       const project = new ProjectVerification(checkpoint.project!,
         checkProject ? original.content : '', resume ? undefined : session.workspaceDir);
       if (checkProject) {
-        for (const note of steering.applied) project.addRequirements(note.text, session.workspaceDir);
+        for (const note of steering.applied) project.addRequirements(note.text, session.workspaceDir, note.id);
       }
       if (project.singleScript && !resume && !restricted) session.currentCwd = checkpoint.project!.cwd;
       const publishProjectChecks = () => {
@@ -1747,7 +1749,7 @@ export class AgentOrchestrator {
         : undefined;
       const readbacks = new Map<ToolCallEntry, HarnessCheck[]>();
       const outputActions = new Map<string, ToolCallEntry>();
-      const withdrawnShellCalls = new Set<ToolCallEntry>();
+      const excludedMutationCalls = new Set<ToolCallEntry>();
       let workflowVerification: boolean | undefined;
       let workflowOutputs: Extract<TaskCheck, { type: 'file_output' }>[] = [];
       const agendaResults: boolean[] = [];
@@ -2348,7 +2350,11 @@ ${session.rollingSummary}` });
       if (planModeActive && !assistantMsg.routeBadge) {
         assistantMsg.routeBadge = '🧭 只读规划模式 (Plan Mode)';
       }
-      openSteering();
+      openSteering((instruction, noteId) => {
+        if (project.withdrawRunning(instruction, noteId)) {
+          this.onPresenceChange({ phase: 'coding', statusText: '已收到补充，正在停止原命令…', sessionId: session.id });
+        }
+      }, true);
       for (let round = 1; round <= MAX_AGENT_ROUNDS; round++) {
         if (abortController.signal.aborted) break;
 
@@ -2379,7 +2385,7 @@ ${session.rollingSummary}` });
           }
           if (!resume) textDelivery.observe(requirements);
           for (const note of notes) {
-            if (!planModeActive) project.addRequirements(note.text, session.workspaceDir);
+            if (!planModeActive) project.addRequirements(note.text, session.workspaceDir, note.id);
             if (browserDraftOnly(note.text)) browserEffects.restrictToDraft();
           }
           hasRequirements = publishProjectChecks().length > 0 || hasTaskRequirements(requirements);
@@ -2711,13 +2717,15 @@ ${session.rollingSummary}` });
           const observedBrowser = assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' && call.status === 'done' &&
             ['navigate', 'snapshot', 'wait_for_text', 'wait_for'].includes(String(call.args?.action)));
           const mutations = (assistantMsg.toolCalls ?? []).filter((call) =>
-            !withdrawnShellCalls.has(call) && changesExternalState(call.name, call.args ?? {}));
+            !excludedMutationCalls.has(call) && changesExternalState(call.name, call.args ?? {}));
           const fieldRows = handoffOrigin ? tabReview.fields.rows : [];
           if (fieldRows.length && !browserEffects.draftOnly && !requirements.effects.includes('submit') &&
               tabReview.fields.requestsSubmission(currentPrompt)) {
             requirements.effects.push('submit');
           }
-          const verify = reviewComments.editing || hasRequirements || fieldRows.length > 0 || mode === 'computer_use' || actionAttempted || mutations.length > 0 || taskChecks.length > 0 ||
+          const onlyWithdrawn = project.hasWithdrawnCheck && !checkpoint.olderUnverifiedActions &&
+            checkpoint.recentActions.every(entry => entry.tool === 'run_shell' && entry.status === 'withdrawn');
+          const verify = reviewComments.editing || hasRequirements || fieldRows.length > 0 || mode === 'computer_use' || (actionAttempted && !onlyWithdrawn) || mutations.length > 0 || taskChecks.length > 0 ||
             Boolean(checkpoint.fileOutputs?.length || checkpoint.removedFiles?.length || project.rows().length) ||
             Boolean(session.plan?.some((step) => step.status !== 'done')) || workflowVerification !== undefined;
           let checks = checkpoint.canVerifyBrowserFields && !checkpoint.unverifiedBrowserFields?.length
@@ -2946,6 +2954,10 @@ ${session.rollingSummary}` });
           if (verifyBeforeReply && (status === 'completed' || status === 'answered') && !streamRes.toolCalls.length && streamRes.content) {
             assistantMsg.content += streamRes.content;
             assistantMsg.firstTokenMs ??= Date.now() - assistantMsg.createdAt;
+          }
+          if (status === 'answered' && onlyWithdrawn && !projectChecks.length) {
+            assistantMsg.content = assistantMsg.content.slice(0, draftStart) +
+              withdrawnCheckReply(assistantMsg.content.slice(draftStart));
           }
           if (status === 'completed' && projectChecks.length) {
             assistantMsg.content = verifiedTestReply(assistantMsg.content, projectChecks);
@@ -3268,6 +3280,12 @@ ${session.rollingSummary}` });
             }
             if (steering.changed) throw new Error('已收到补充，原步骤未执行。');
             project.assertAllowedTool(tc.name, parsedArgs);
+            if (tc.name === 'run_shell' && typeof parsedArgs.command === 'string' &&
+                project.hasRevisions && commandKind(parsedArgs.command) &&
+                project.disposition(session.currentCwd || session.workspaceDir, parsedArgs.command) === 'passed') {
+              excludedMutationCalls.add(callEntry);
+              throw new DuplicateOperation('本轮已通过这项检查，未重复执行。');
+            }
             const scriptTool = project.singleScript && (tc.name === 'run_shell' || tc.name === 'verify_project');
             if (scriptTool) {
               if (project.scriptBlockedReason) throw new Error(project.scriptBlockedReason);
@@ -3281,6 +3299,8 @@ ${session.rollingSummary}` });
             }
             const revisedFile = scriptTool ? project.revisedScriptFile : undefined;
             if (steering.isReadOnly(Boolean(revisedFile)) && !isToolAllowedInPlanMode(tc.name, parsedArgs).allowed) {
+              // The read-only guard runs before dispatch. There is no side effect to verify.
+              excludedMutationCalls.add(callEntry);
               throw new Error('用户在补充要求中限定只读操作。');
             }
             if (steering.blocksSend(tc.name, parsedArgs)) {
@@ -3605,9 +3625,10 @@ ${session.rollingSummary}` });
                   if (!project.record({ ...event, log, edited: event.status === 'pending' ? priorEdits(checkpoint) : undefined })) return false;
                   publishProjectChecks();
                   const failedAssertion = maskedTestFailure(event);
-                  if (event.status === 'failed' && (event.exitCode === undefined || (event.detail && !failedAssertion))) projectRetryBlocked = true;
-                  if (recorded && tc.name === 'run_shell' && event.exitCode !== undefined && (!event.detail || failedAssertion)) {
-                    recorded.status = 'verified';
+                  if (event.withdrawnBy && tc.name === 'run_shell') excludedMutationCalls.add(callEntry);
+                  if (!event.withdrawnBy && event.status === 'failed' && (event.exitCode === undefined || (event.detail && !failedAssertion))) projectRetryBlocked = true;
+                  if (recorded && tc.name === 'run_shell' && event.exitCode !== undefined && (!event.detail || failedAssertion || event.withdrawnBy)) {
+                    recorded.status = event.withdrawnBy ? 'withdrawn' : 'verified';
                   }
                   saveCheckpoint(undefined, undefined, undefined, true);
                   this.onSessionUpdate(session!);
@@ -3628,7 +3649,7 @@ ${session.rollingSummary}` });
                 browserEngine: this.browserEngine,
                 requireEveryTest: project.requireEveryTest,
                 verificationDisposition: (dir, command) => {
-                  if ((resume || recoveredModelRound) && !project.singleScript) return project.disposition(dir, command);
+                  if ((resume || recoveredModelRound || project.hasRevisions) && !project.singleScript) return project.disposition(dir, command);
                   // Preflight the entire resolved batch before it can publish plans or begin the first check.
                   project.assertAllowedCommand(command);
                   return 'run';
@@ -3876,15 +3897,17 @@ ${session.rollingSummary}` });
                   }
                   this.onSessionUpdate(session!);
                 },
-                beginCommand: this.liveCommands && ((command, escalated) => {
+                watchCommand: assistantMsg.acceptsSteering ? (command, cwd) => project.watchCommand(command, cwd) : undefined,
+                beginCommand: this.liveCommands && ((command, escalated, checkKind) => {
                   // A verification or retry may have just dismissed a modal approval.
                   this.onPresenceChange({ phase: 'coding', statusText: '正在运行命令…',
                     sessionId: session!.id, plan: session!.plan });
                   if (assistantMsg.assistedExecution) this.onSessionUpdate(session!);
-                  return this.liveCommands!.begin(commandTarget, command, escalated);
+                  return this.liveCommands!.begin(commandTarget, command, escalated, checkKind);
                 }),
                 readSource: (file) => turnSources.read(file),
                 onTerminalLog: (log) => {
+                  if (log.aborted && log.stopConfirmed === false) unresolvedExternalAction = true;
                   turnSources.terminal(log);
                   assistantMsg.sourceReferences = turnSources.references('', log.cwd);
                   session!.terminalLogs = session!.terminalLogs || [];
@@ -4205,7 +4228,7 @@ ${session.rollingSummary}` });
           } catch (toolErr: any) {
             if (!recorded && tc.name === 'run_shell' && typeof parsedArgs.command === 'string' &&
                 (steering.changed || project.withdrawnCommand(parsedArgs.command))) {
-              withdrawnShellCalls.add(callEntry);
+              excludedMutationCalls.add(callEntry);
             }
             if (toolErr instanceof ForegroundApprovalRequired) {
               callEntry.status = 'error';
@@ -4249,7 +4272,7 @@ ${session.rollingSummary}` });
           } finally {
             releaseProfile?.();
             if (recorded) {
-              if (recorded.status !== 'verified') recorded.status = !abortController.signal.aborted && callEntry.status === 'done' ? 'reported' : 'unconfirmed';
+              if (recorded.status !== 'verified' && recorded.status !== 'withdrawn') recorded.status = !abortController.signal.aborted && callEntry.status === 'done' ? 'reported' : 'unconfirmed';
               const patch = recorded.patch;
               if (patch) {
                 if (recorded.status === 'reported' && planValidated) {

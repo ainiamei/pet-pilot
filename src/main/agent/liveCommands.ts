@@ -24,7 +24,12 @@ export class LiveCommands {
     return event?.messageId === messageId ? { ...event } : null;
   }
 
-  begin(target: CommandTarget, command: string, escalated: boolean): CommandStream {
+  begin(
+    target: CommandTarget,
+    command: string,
+    escalated: boolean,
+    checkKind?: LiveCommand['checkKind']
+  ): CommandStream {
     const { sessionId } = target;
     const output = new CommandOutput();
     const id = randomUUID();
@@ -36,6 +41,7 @@ export class LiveCommands {
     const attempt = {
       ...target,
       commandId: id,
+      ...(checkKind && { checkKind }),
       startedAt: Date.now(),
       command: label,
       commandTruncated: safeCommand.length > MAX_COMMAND_LENGTH,

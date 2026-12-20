@@ -509,6 +509,100 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     console.log(
       'PASS 17. Completed, timed-out and interrupted commands retain only the correct copyable results'
     );
+
+    const empty = { total: 0, passed: 0, failed: 0, todo: 0, skipped: 0, cancelled: 0 };
+    const mixed = { ...empty, total: 5, passed: 2, skipped: 2, todo: 1 };
+    const strictIssue = '仍有跳过或待办用例，未满足逐项执行要求。';
+    const runs = [
+      ['failed', { tests: { ...empty, total: 2, failed: 1, passed: 1 } }, /失败/, /1 项通过.*1 项失败/],
+      ['empty', { tests: empty }, /失败/, /没有找到可执行的测试/],
+      ['skipped', { tests: { ...empty, total: 1, skipped: 1 } }, /失败/, /1 项跳过.*没有实际通过/],
+      ['cancelled-case', { tests: { ...empty, total: 1, cancelled: 1 } }, /失败/, /1 项测试被取消/],
+      ['todo', { tests: { ...empty, total: 1, todo: 1 } }, /失败/, /1 项待办.*没有实际通过/],
+      ['invalid', { tests: { ...empty, passed: 2 } }, /失败/, /统计不完整/],
+      ['partial', { tests: mixed }, /完成/, /2 项通过.*2 项跳过.*1 项待办/],
+      ['strict', { tests: mixed, verificationIssue: strictIssue }, /失败/, /未满足逐项执行/],
+      ['missing', { verificationIssue: '缺少可复核的统计' }, /失败/, /缺少可复核的统计/],
+      ['withdrawn', { withdrawn: true, aborted: true, exitCode: 130 }, /已撤回/],
+      [
+        'awaiting-exit',
+        { aborted: true, stopConfirmed: false, exitCode: 130, verificationIssue: '仍有子进程在运行。' },
+        /停止待确认/,
+        /仍有子进程在运行/
+      ],
+      [
+        'unconfirmed-timeout',
+        { timedOut: true, stopConfirmed: false, exitCode: 124 },
+        /超时.*停止待确认/,
+        /未确认原命令已退出/
+      ],
+      ['timeout', { withdrawn: true, timedOut: true, aborted: true, exitCode: 124 }, /超时/]
+    ];
+    const checks = session(target.sessionId, commandTool, {
+      runStatus: 'completed',
+      toolCalls: runs.map(([id]) => ({ ...commandTool, id, status: 'done', args: { command: 'npm test' } }))
+    });
+    checks.terminalLogs = runs.map(([id, evidence], toolIndex) => ({
+      ...log,
+      ...evidence,
+      id,
+      toolId: id,
+      toolIndex,
+      command: 'npm test',
+      output: id + ' 原始输出\n'
+    }));
+    wc.send('pilot:session-updated', checks);
+    await until(() => js('!!' + select(result('strict'))), 'Display test outcomes');
+    for (const theme of ['light', 'dark']) {
+      await js('document.documentElement.dataset.theme=' + JSON.stringify(theme));
+      for (const [id, evidence, outcome, explanation] of runs) {
+        const status = await text(result(id) + ' .command-state');
+        assert.match(status, outcome, id);
+        if (evidence.stopConfirmed === false) assert.doesNotMatch(status, /已取消|已撤回/, id);
+        assert.ok(status.includes('退出码 ' + (evidence.exitCode ?? 0)), id);
+        if (explanation) assert.match(await text(result(id)), explanation, id);
+        await fits(result(id));
+      }
+    }
+    await keyboard(result('strict') + ' [data-action="toggle-output"]');
+    await copy(result('strict') + ' [data-action="copy-output"]', 'strict 原始输出\n');
+    await copy(result('withdrawn') + ' [data-action="copy-command"]', 'npm test');
+    console.log(
+      'PASS Terminal verification shows failed tests, strict checks and withdrawal without changing copied logs'
+    );
+
+    const next = { ...target, messageId: 'test-run' };
+    const nextTool = { ...commandTool, args: { command: 'npm test' } };
+    const nextSession = (acceptsSteering) =>
+      wc.send(
+        'pilot:session-updated',
+        session(target.sessionId, nextTool, { id: next.messageId, acceptsSteering })
+      );
+    nextSession(true);
+    await until(() => requests.some(([, id]) => id === next.messageId), 'Listen for next test run');
+    stream = live.begin(next, 'npm test', false);
+    await until(() => js('!!' + select(panel)), 'Show ordinary command');
+    assert.doesNotMatch(await text(panel), /取消测试/);
+    stream.close();
+    stream = live.begin(next, 'npm test', false, 'test');
+    await until(
+      async () => (await text(panel)).includes('取消测试，改跑静态检查'),
+      'Show supported command correction'
+    );
+    assert.match(await text(panel), /「停止」结束整轮/);
+    await fits(panel);
+    nextSession(false);
+    await until(async () => !(await text(panel)).includes('取消测试'), 'No hints after steering closes');
+    nextSession(true);
+    await until(async () => (await text(panel)).includes('取消测试'), 'Restore correction for active turn');
+    const waiting = '已收到补充，正在停止原命令…';
+    wc.send('pilot:presence', { sessionId: target.sessionId, phase: 'coding', statusText: waiting });
+    await until(async () => (await status()) === waiting, 'Waiting for the previous command to exit');
+    assert.equal(await text(panel + ' .command-state'), '正在停止');
+    assert.doesNotMatch(await text(panel), /取消测试/);
+    await fits('.turn-progress');
+    await copy(panel + ' [data-action="copy-command"]', 'npm test');
+    console.log('PASS Only cancellable tests show a correction example and wait for confirmed exit');
   } finally {
     initial.resolve(null);
     stream?.close();

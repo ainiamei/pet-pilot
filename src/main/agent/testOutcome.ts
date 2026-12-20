@@ -81,6 +81,19 @@ export function qualifyTestClaims(content: string, replacement: string) {
     .join('');
 }
 
+/** Keep unrelated explanations when a withdrawn command left no passing result. */
+export function withdrawnCheckReply(content: string): string {
+  const notice = '已按要求停止原检查，停止前发生的操作不会自动撤销。';
+  if (!content.trim()) return notice;
+  const verdict =
+    /(?:已经|已|均|全部|都|全数|成功)\s*(?:通过|成功|完成)|(?:测试|检查|构建|用例|执行)\s*(?:通过(?=[\s。，！,.!]|$)|成功|完成)|(?:^|[，,：:])\s*(?:通过|成功)(?=[\s。，！,.!]|$)|退出码\s*[:：]?\s*0|\b(?:passed|succeeded|exit(?: code)?\s*[:=]?\s*0)\b/iu;
+  const parts = content.split(/(?<=[。！\n])|(?<=\.)(?=\s+[A-Z])/u);
+  const remaining = parts.filter((part) => !verdict.test(part));
+  if (parts.length === remaining.length) return content;
+  const explanation = remaining.join('').trim();
+  return explanation ? notice + '\n\n' + explanation : notice;
+}
+
 /** Preserve the work description and display the measured results once. */
 export function verifiedTestReply(content: string, checks: readonly ProjectCheck[]) {
   let summary: TestSummary | undefined;

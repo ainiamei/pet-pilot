@@ -118,7 +118,7 @@ export function priorEdits(checkpoint: TaskCheckpoint) {
   });
 }
 
-export function terminalDigest(log: TerminalLogRecord) {
+export function terminalDigest(log: TerminalLogRecord, withdrawnBy?: string) {
   return hash([
     log.id,
     log.messageId,
@@ -127,6 +127,7 @@ export function terminalDigest(log: TerminalLogRecord) {
     log.cwd,
     log.command,
     log.exitCode,
+    ...(log.withdrawn ? ['withdrawn', log.stopConfirmed, withdrawnBy] : []),
     ...(log.tests === undefined ? [] : [log.tests]),
     log.output
   ]);
@@ -138,15 +139,24 @@ export function linkedCheckOutput(session: AgentSession, receipt: ProjectReceipt
   if (
     !log ||
     log.toolIndex === undefined ||
-    log.aborted ||
+    Boolean(log.aborted) !== Boolean(receipt.withdrawnBy) ||
+    Boolean(log.withdrawn) !== Boolean(receipt.withdrawnBy) ||
     log.timedOut ||
     log.exitCode !== receipt.exitCode ||
-    terminalDigest(log) !== receipt.outputDigest
+    terminalDigest(log, receipt.withdrawnBy) !== receipt.outputDigest
   )
     return;
   const owner = session.messages.find(
     (message) => message.role === 'assistant' && message.id === log.messageId
   );
+  if (
+    receipt.withdrawnBy &&
+    (!log.stopConfirmed ||
+      log.exitCode !== 130 ||
+      receipt.status !== 'failed' ||
+      !owner?.steeringNotes?.some((note) => note.id === receipt.withdrawnBy))
+  )
+    return;
   const call = owner?.toolCalls?.[log.toolIndex];
   if (!call || call.id !== log.toolId || !['run_shell', 'verify_project'].includes(call.name)) return;
   return { log, call };

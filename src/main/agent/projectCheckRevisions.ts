@@ -7,6 +7,7 @@ export interface CheckTarget {
 }
 
 type Amendment =
+  | { action: 'withdrawActive' }
   | { action: 'withdraw'; target: CheckTarget }
   | { action: 'add'; target: CheckTarget }
   | { action: 'replace'; target: CheckTarget; previous?: CheckTarget }
@@ -65,13 +66,22 @@ export function checkAmendments(
       const part = clause
         .trim()
         .replace(/[.。！!]$/u, '')
-        .replace(/^(?:请|先|现在|这次|暂时|还是|同时|还要|还需要|继续|(?:please|also)\s+)+/iu, '');
+        .replace(/^(?:请|先|现在|这次|暂时|立即|马上|还是|同时|还要|还需要|继续|(?:please|also)\s+)+/iu, '');
       if (!part) continue;
       const stop =
-        /^(?:取消|停止|跳过|别|不要|不用|不再|无需|不必|禁止|不(?=跑|执行|运行)|(?:cancel|skip|stop|do not|don't|never)\b)\s*(.*)$/iu.exec(
+        /^(?:取消|停止|暂停|终止|跳过|别|不要|不用|不再|无需|不必|禁止|不(?=跑|执行|运行)|(?:cancel|skip|stop|do not|don't|never)\b)\s*(.*)$/iu.exec(
           part
         );
       if (stop) {
+        if (
+          /^(?:(?:当前|正在运行|这条|这个)?(?:的)?(?:命令|检查)(?:了)?|(?:the current |this )?(?:command|check))$/iu.test(
+            stop[1]
+          )
+        ) {
+          amendments.push({ action: 'withdrawActive' });
+          withdrawn = true;
+          continue;
+        }
         const item = target(stop[1]);
         if (item) {
           amendments.push({ action: 'withdraw', target: item });
