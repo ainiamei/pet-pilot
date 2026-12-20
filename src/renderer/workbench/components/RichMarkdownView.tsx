@@ -3,6 +3,14 @@ import { parseStreamingMarkdown, isPreviewableBlock } from './chatMarkdown';
 import { copyText } from '../../shared/copyText';
 import { hasTextSelection, useSelectableText } from './textSelection';
 import type { SourceReference } from '../../../shared/sourceReference';
+import './chatTable.css';
+
+// Read the displayed table (which may be paused during streaming), preserving
+// its column boundaries. Spreadsheet programs should treat formulas as text.
+function cellText(cell: HTMLTableCellElement) {
+  const value = cell.innerText.replace(/[\t\r\n]+/g, ' ').trim();
+  return /^[=+@-]/.test(value) && !/^[+-]?\d+(?:\.\d+)?$/.test(value) ? "'" + value : value;
+}
 
 export interface PreviewArtifact {
   title: string;
@@ -59,6 +67,23 @@ export const RichMarkdownView: React.FC<{
         lang: kind,
         code
       });
+      return;
+    }
+
+    const tableButton = target.closest<HTMLButtonElement>('.copy-table-btn');
+    if (tableButton) {
+      const table = tableButton.closest('.md-table-block')?.querySelector('table');
+      if (!table) return;
+      const rows = Array.from(table.rows, (row) => Array.from(row.cells, cellText).join('\t'));
+      try {
+        await copyText(rows.join('\n'));
+        tableButton.textContent = '已复制';
+      } catch {
+        tableButton.textContent = '复制失败';
+      }
+      setTimeout(() => {
+        tableButton.textContent = '复制表格';
+      }, 1500);
       return;
     }
 

@@ -33,6 +33,8 @@ async function operate(command, origin, epoch, navigation, sessionId) {
   // Consume the baseline even on a failed check or an intervening command.
   const priorRead = state.read;
   delete state.read;
+  const priorFollow = state.follow;
+  delete state.follow;
   const normalize = (text) => (text || '').normalize('NFC').trim().replace(/\s+/g, ' ');
   const trim = (text) => normalize(text).slice(0, 100);
   // A wrapping label can include the entire option list or a textarea's old
@@ -169,15 +171,28 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     current.every(
       ({ node, identity }, index) => node === prior[index].node && identity === prior[index].identity
     );
-  if (command.readOnly !== undefined || command.readId !== undefined) {
+  if (command.readOnly !== undefined || command.readId !== undefined || command.followId !== undefined) {
     state.refs.clear();
+    const checking = command.readId !== undefined;
+    const following = command.followId !== undefined;
     if (
       command.action !== 'snapshot' ||
       command.readOnly !== true ||
-      Object.keys(command).some((key) => !['action', 'readOnly', 'readId'].includes(key))
+      (checking && following) ||
+      Object.keys(command).some((key) => !['action', 'readOnly', 'readId', 'followId'].includes(key))
     )
       return refused('只读核验不能与其他操作混用。');
-    const checking = command.readId !== undefined;
+    // Between questions the user may focus PetPilot and the page may
+    // change. Start a new two-read check in the same document and account.
+    if (
+      following &&
+      (!priorFollow ||
+        command.followId !== priorFollow.id ||
+        priorFollow.url !== location.href ||
+        priorFollow.expires <= Date.now() ||
+        !sameAccounts(priorFollow.accounts))
+    )
+      return refused('追问所需的页面或账号已变化，请重新指定查询对象。');
     if (
       document.hidden ||
       !document.body ||
@@ -225,6 +240,8 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       );
     };
     const readLines = [];
+    const readTables = [];
+    let headerSize = 0;
     let length = 0;
     let overflow = false;
     const add = (value) => {
@@ -272,19 +289,41 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       }
       if ([...header.cells].some((cell) => cell.tagName !== 'TH')) return;
       const names = values(header).map(captionKey);
-      if (!names.every(Boolean) || new Set(names).size !== names.length) return;
+      if (
+        !names.every((name) => name && name.length <= 80 && !/[:：|\p{Cc}\p{Cf}]|@[tb]\d+\b/iu.test(name)) ||
+        new Set(names.map((name) => name.toLowerCase())).size !== names.length
+      )
+        return;
+      const start = readLines.length;
+      let complete =
+        !node.closest('[aria-busy="true" i],[aria-rowcount],[aria-colcount],[data-virtualized]') &&
+        !node.querySelector('[aria-rowindex],[aria-colindex],tfoot');
       for (const row of rows) {
+        if (overflow) return;
+        if (row.closest('[hidden],[aria-hidden="true" i]') || getComputedStyle(row).display === 'none')
+          continue;
         if (
-          overflow ||
           row.cells.length !== names.length ||
-          [...row.cells].some((cell) => cell.rowSpan !== 1 || cell.colSpan !== 1)
-        )
-          return;
+          [...row.cells].some((cell) => cell.tagName !== 'TD' || cell.rowSpan !== 1 || cell.colSpan !== 1)
+        ) {
+          complete = false;
+          break;
+        }
         // Bind by the original column index before dropping any unreadable
         // cells. An Actions column with buttons must not shift the other fields.
         const parts = values(row).flatMap((cell, index) => (cell ? [names[index] + '：' + cell] : []));
+        const before = readLines.length;
         if (parts.length) add(parts.join(' | '));
+        if (readLines.length === before) complete = false;
       }
+      const count = readLines.length - start;
+      if (!count) return;
+      headerSize += names.reduce((total, name) => total + name.length, 0);
+      if (readTables.length >= 24 || names.length > 40 || headerSize > 6000) {
+        overflow = true;
+        return;
+      }
+      readTables.push({ start, count, headers: names, complete });
     };
     const definitions = (node) => {
       const items = [...node.querySelectorAll('dt,dd')].filter((item) => item.closest('dl') === node);
@@ -341,12 +380,23 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     if (!readLines.length) return refused('没有可独立核验的可见正文。');
     const text = readLines.join('\n');
     if (checking) {
-      if (priorRead.text !== text) return refused('页面正文已改变，请重新读取。');
-      return { text, readId: priorRead.id, readLines };
+      if (priorRead.text !== text || JSON.stringify(priorRead.readTables) !== JSON.stringify(readTables))
+        return refused('页面正文或表格已改变，请重新读取。');
+      const followId = crypto.randomUUID();
+      state.follow = { id: followId, url: location.href, accounts, expires: Date.now() + 600_000 };
+      return { text, readId: priorRead.id, readLines, readTables, followId };
     }
     const readId = crypto.randomUUID();
-    state.read = { id: readId, url: location.href, epoch, accounts, text, expires: Date.now() + 90_000 };
-    return { text, readId, readLines };
+    state.read = {
+      id: readId,
+      url: location.href,
+      epoch,
+      accounts,
+      text,
+      readTables,
+      expires: Date.now() + 90_000
+    };
+    return { text, readId, readLines, readTables, ...(following && { followId: priorFollow.id }) };
   }
   const accountDetails = () => {
     const details = accounts.slice(0, 20).map((item) => item.detail);
@@ -878,15 +928,25 @@ async function operate(command, origin, epoch, navigation, sessionId) {
 // It must be the approved link/form destination and retain the same identity.
 // Never serialize this data to the bridge or to disk.
 const redirects = new Map();
+// Consume even if Chrome rejects the request before script injection.
+const followUps = new Map();
 async function perform(grant, command) {
+  const previous = followUps.get(grant.tab);
+  followUps.delete(grant.tab);
   try {
+    if (
+      command.followId !== undefined &&
+      (previous?.id !== command.followId || previous.sessionId !== grant.sessionId)
+    )
+      return reject('追问已失效，请重新指定查询对象。');
     const epoch = processId + ':' + focusEpoch;
     const tab = await chrome.tabs.get(grant.tab);
     const window = await chrome.windows.getLastFocused();
     if (!tab.active || tab.windowId !== window.id || new URL(tab.url).origin !== grant.origin) {
       return reject('目前活动的标签页已切换或离开授权站点。');
     }
-    const reading = command.readOnly !== undefined || command.readId !== undefined;
+    const reading =
+      command.readOnly !== undefined || command.readId !== undefined || command.followId !== undefined;
     const redirect = reading ? undefined : redirects.get(grant.tab);
     const navigation =
       command.action === 'snapshot' &&
@@ -912,6 +972,8 @@ async function perform(grant, command) {
     if (reading && epoch !== processId + ':' + focusEpoch) return reject('标签页焦点已改变，请重新读取。');
     if (!reply?.result) return { blocked: true, text: '没有读取到授权页面。' };
     const { redirect: next, ...result } = reply.result;
+    if (command.readId && result.followId && !result.blocked)
+      followUps.set(grant.tab, { id: result.followId, sessionId: grant.sessionId });
     if (next && command.action === 'click_ref' && next.id === command.receiptId) {
       // A later manual visit to this URL must not revive the approval.
       redirects.set(grant.tab, {
@@ -932,6 +994,7 @@ async function poll(grant) {
   const reply = await post('/poll', grant.token, target(grant));
   if (reply.revoked) {
     redirects.delete(grant.tab);
+    followUps.delete(grant.tab);
     return chrome.storage.session.remove(key(grant.tab));
   }
   if (!reply.id) return;
@@ -967,6 +1030,7 @@ void chrome.alarms.create('handoff', { periodInMinutes: 0.5 });
 
 async function revoke(tab) {
   redirects.delete(tab);
+  followUps.delete(tab);
   const grant = (await chrome.storage.session.get(key(tab)))[key(tab)];
   if (grant) {
     await chrome.storage.session.remove(key(tab));

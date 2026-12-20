@@ -12,9 +12,17 @@ type FieldTarget = { ref: string; label: string } & (
   | { kind: 'checkbox'; checked: boolean }
 );
 
+export interface PageTable {
+  start: number;
+  count: number;
+  headers: string[];
+  complete: boolean;
+}
+
 type Command = {
   action: 'snapshot' | 'inspect' | 'inspect_fields' | 'fill_fields' | 'click_ref';
   readOnly?: true;
+  followId?: string;
   readId?: string;
   ref?: string;
   fields?: TabEdit[];
@@ -27,6 +35,8 @@ type Reply = {
   text: string;
   readId?: string;
   readLines?: string[];
+  readTables?: PageTable[];
+  followId?: string;
   upgradeRequired?: boolean;
   fieldTargets?: FieldTarget[];
   supportsChoices?: boolean;
@@ -58,15 +68,72 @@ const isId = (value: unknown): value is string =>
 const isLabel = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 100 && !/[\r\n]/.test(value);
 
+// Only rows identified by the extension can participate in a table query.
+// A prose line containing pipes is not evidence that a table exists.
+function validateTables(input: unknown, lines: readonly string[]): PageTable[] | undefined {
+  if (!Array.isArray(input) || input.length > 24) return;
+  const result: PageTable[] = [];
+  let end = 0;
+  let size = 0;
+  for (const raw of input) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const { start, count, headers, complete }: Record<string, unknown> = raw;
+    if (
+      typeof start !== 'number' ||
+      !Number.isInteger(start) ||
+      start < end ||
+      typeof count !== 'number' ||
+      !Number.isInteger(count) ||
+      count < 1 ||
+      start + count > lines.length ||
+      typeof complete !== 'boolean' ||
+      !Array.isArray(headers) ||
+      !headers.length ||
+      headers.length > 40
+    )
+      return;
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const header of headers) {
+      if (
+        !isLabel(header) ||
+        header.length > 80 ||
+        /[:：|\p{Cc}\p{Cf}]/u.test(header) ||
+        header !== header.normalize('NFC').trim().replace(/\s+/g, ' ') ||
+        seen.has(header.toLowerCase())
+      )
+        return;
+      size += header.length;
+      if (size > 6000) return;
+      seen.add(header.toLowerCase());
+      names.push(header);
+    }
+    end = start + count;
+    for (const line of lines.slice(start, end)) {
+      let column = -1;
+      for (const segment of line.split(' | ')) {
+        const pair = /^([^：:]+)[:：]\s*(.+)$/.exec(segment);
+        if (!pair || pair[2].includes('|')) return;
+        const index = names.indexOf(pair[1], column + 1);
+        if (index < 0) return;
+        column = index;
+      }
+    }
+    result.push({ start, count, headers: names, complete });
+  }
+  return result;
+}
+
 // A read can never mint an action proof, a field reference or a submission receipt.
 // Do not fall back to parsing the ordinary snapshot from older extensions.
 export function pageObservation(input: Record<string, unknown>, expectedId?: string) {
-  const { readId, readLines } = input;
+  const { readId, readLines, followId } = input;
   if (
     input.blocked ||
     input.notExecuted ||
     input.login ||
     !isId(readId) ||
+    (followId !== undefined && (!isId(followId) || followId === readId)) ||
     (expectedId !== undefined && readId !== expectedId) ||
     !Array.isArray(readLines) ||
     !readLines.length ||
@@ -86,7 +153,10 @@ export function pageObservation(input: Record<string, unknown>, expectedId?: str
     lines.push(line);
   }
   const text = lines.join('\n');
-  if (text.length <= 14000 && text === input.text) return { text, readId, readLines: lines };
+  if (text.length > 14000 || text !== input.text) return;
+  const readTables = validateTables(input.readTables, lines);
+  if ((input.readTables !== undefined || followId !== undefined) && !readTables) return;
+  return { text, readId, readLines: lines, readTables, followId };
 }
 
 function readTargets(targets: unknown[]): FieldTarget[] | undefined {
@@ -305,7 +375,10 @@ export class TabHandoff {
         if (!pending?.sent || pending.id !== input.id || typeof input.text !== 'string') return send(409, {});
         const { action, receipt, receiptId } = pending.command;
         if (action === 'snapshot' && pending.command.readOnly) {
-          const observation = pageObservation(input, pending.command.readId);
+          const observation =
+            pending.command.followId === input.followId || pending.command.readId
+              ? pageObservation(input, pending.command.readId)
+              : undefined;
           pending.finish(
             observation
               ? { ...observation, blocked: false }

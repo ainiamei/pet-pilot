@@ -1831,6 +1831,7 @@ require('./draft-field-instructions.cjs')({ test, draftFieldInstruction: require
   handoffFieldInstruction: require(bundle).handoffFieldInstruction });
 require('./handoff-fields.cjs')({ test, orchestrate });
 require('./handoff-readonly.cjs')({ test, orchestrate, parseTabLookup: require(bundle).parseTabLookup });
+require('./handoff-conversation.cjs')({ test, orchestrate });
 
 test('11. approval shows live account and recipient, then refuses a changed destination', async ({ browser, origin }) => {
   const url = origin + '/approval';

@@ -27,6 +27,14 @@ function createRenderer(references: readonly SourceReference[]) {
     return `<button type="button" class="source-link" data-source-id="${escapeText(ref.id)}" title="${title}" aria-haspopup="dialog">${label}</button>`;
   }
   const customRenderer = new marked.Renderer();
+  const defaultTable = customRenderer.table;
+  customRenderer.table = function (token) {
+    const body = defaultTable.call(this, token);
+    return `<div class="md-table-block">
+      <button type="button" class="copy-table-btn" aria-live="polite" title="复制为可粘贴到电子表格的行和列">复制表格</button>
+      <div class="md-table-scroll" role="region" aria-label="表格内容" tabindex="0">${body}</div>
+    </div>`;
+  };
   let inLink = false;
   const defaultCodeSpan = customRenderer.codespan;
   customRenderer.codespan = function (token) {

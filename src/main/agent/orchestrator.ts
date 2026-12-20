@@ -1,7 +1,7 @@
 import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
-import { parseTabLookup, readTabPage } from './tabPageLookup';
+import { readTabPage, TabPageConversation } from './tabPageLookup';
 import type { TabCommand } from './tabFieldReview';
 import { TabReceiptReview } from './tabReceiptReview';
 import { prepareOutputRevision, reconcileOutputChecks, recordExactWrite } from './outputRevisions';
@@ -313,6 +313,7 @@ export class AgentOrchestrator {
   private readonly readOnlyChatWorker: boolean;
   private readonly harnessMemory?: HarnessMemory;
   private readonly tabHandoff?: TabHandoff;
+  private readonly tabConversation = new TabPageConversation();
   private readonly failureLearning?: FailureLearning;
   private readonly adaptiveToolWindow: boolean;
   private memoryWrites = Promise.resolve();
@@ -930,7 +931,7 @@ export class AgentOrchestrator {
     const pageLookup = lookupOrigin && !restricted && !quoted && !imageRequest && !imagePreview &&
       (mode === 'auto' || mode === 'computer_use') && !params.attachments?.length &&
       (resume ? !resume.actionAttempted && !resume.steeringNotes?.length && !resume.handedOffAction : simpleRead)
-      ? parseTabLookup(previous?.content ?? params.prompt) : undefined;
+      ? this.tabConversation.resolve(session, lookupOrigin, previous?.content ?? params.prompt, Boolean(resume)) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
     const chatOnly = !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
@@ -1219,6 +1220,7 @@ export class AgentOrchestrator {
       if (lookupOrigin && pageLookup) {
         checkpoint.pageLookupOrigin = lookupOrigin;
         assistantMsg.routeBadge = '本地核对网页';
+        const followUp = 'clarification' in pageLookup || Boolean(pageLookup.followId);
         const result = await readTabPage(pageLookup, lookupOrigin, async (command) => {
           if (handoffOrigin !== lookupOrigin) throw new Error('需要原标签页授权。');
           const reply = await runInTab(command);
@@ -1232,7 +1234,7 @@ export class AgentOrchestrator {
             statusText: checking ? '正在复核网页原文…' : '正在读取授权标签页…' });
           markTool(false);
           publishReply();
-        });
+        }, (query, id) => this.tabConversation.remember(session.id, assistantMsg.id, lookupOrigin, query, id));
         abortController.signal.throwIfAborted();
         assistantMsg.firstTokenMs = Date.now() - startedAt;
         if (result.login && !keepCheckpoint) {
@@ -1243,8 +1245,8 @@ export class AgentOrchestrator {
         assistantMsg.requirements = result.checks;
         if (result.reason) {
           assistantMsg.runStatus = result.checks.some((item) => item.passed) ? 'partially_completed' : 'needs_verification';
-          if (!keepCheckpoint) saveCheckpoint(result.reason, undefined, undefined, true);
-          else assistantMsg.content = result.login
+          if (!keepCheckpoint && !followUp) saveCheckpoint(result.reason, undefined, undefined, true);
+          if (keepCheckpoint) assistantMsg.content = result.login
             ? '请登录后重新提问。已保留原任务的检查点。'
             : result.content + '\n\n已保留原任务的检查点。';
           this.onPresenceChange({ phase: 'needs_verification', statusText: result.reason, sessionId: session.id });

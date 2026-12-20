@@ -469,11 +469,14 @@ const readOnlyPage = `<!doctype html><html lang="zh"><head>
   <span role="heading" aria-level="2">excluded-role-heading</span>
   <div aria-label="当前账号" data-account-id="excluded-north">工作账号</div>
   <p>发货码：<strong>ZX-781</strong></p>
+  <p>订单号：A-20 | 状态：段落仿冒</p>
   <table>
-    <thead><tr><th>订单号</th><th>操作</th><th>状态</th></tr></thead>
+    <thead><tr><th>订单号</th><th>操作</th><th>状态</th><th>备注</th></tr></thead>
     <tbody>
-      <tr><td>A-17</td><td><button>excluded-action</button></td><td id="delivery">已发货</td></tr>
-      <tr><td>A-18</td><td><a href="#excluded">excluded-edit</a></td><td>待发货</td></tr>
+      <tr><td>A-17</td><td><button>excluded-action</button></td><td id="delivery">已发货</td><td>private-17</td></tr>
+      <tr hidden><td>A-99</td><td></td><td>excluded-hidden-row</td><td>private-99</td></tr>
+      <tr><td>A-18</td><td><a href="#excluded">excluded-edit</a></td><td>待发货</td><td>private-18</td></tr>
+      <tr><td>A-19</td><td><button>excluded-repeat</button></td><td>待发货</td><td>private-19</td></tr>
     </tbody>
   </table>
   <dl><dt>收货仓</dt><dd>北区</dd></dl>
@@ -508,42 +511,95 @@ const readOnlyPage = `<!doctype html><html lang="zh"><head>
 async function checkReadOnly(tab, command, devtools, switchTabs) {
   const page = (expression) => devtools.eval(tab.session, expression);
   const read = (readId) => command(tab, { action: 'snapshot', readOnly: true, readId });
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  const follow = (followId) => command(tab, { action: 'snapshot', readOnly: true, followId });
   const start = async () => {
     const result = await read();
     assert.equal(result.blocked, false, result.text);
-    assert.match(result.readId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i, result.text);
+    assert.match(result.readId, uuid, result.text);
+    assert.equal(result.followId, undefined);
     assert.equal(result.proof, undefined);
     assert.equal(result.receiptId, undefined);
     assert.doesNotMatch(JSON.stringify(result), /excluded-/);
     return result;
   };
-  const reject = async (id, reason) => {
-    const result = await read(id);
+  const reject = async (id, reason, request = read) => {
+    const result = await request(id);
     assert.equal(result.blocked, true, reason);
     assert.equal(result.readId, undefined, reason);
     assert.equal(result.readLines, undefined, reason);
+    assert.equal(result.readTables, undefined, reason);
+    assert.equal(result.followId, undefined, reason);
     return result;
   };
   const first = await start();
+  const tableLines = [
+    '订单号：A-17 | 状态：已发货 | 备注：private-17',
+    '订单号：A-18 | 状态：待发货 | 备注：private-18',
+    '订单号：A-19 | 状态：待发货 | 备注：private-19'
+  ];
   for (const line of [
     '发货码：ZX-781',
-    '订单号：A-17 | 状态：已发货',
-    '订单号：A-18 | 状态：待发货',
+    '订单号：A-20 | 状态：段落仿冒',
+    ...tableLines,
     '预计到达：12:30',
     '收货仓：北区'
   ]) {
     assert.ok(first.readLines.includes(line), JSON.stringify(first.readLines));
     assert.ok(first.text.includes(line), first.text);
   }
+  const offset = first.readLines.indexOf(tableLines[0]);
+  assert.deepEqual(first.readTables, [
+    { start: offset, count: 3, headers: ['订单号', '操作', '状态', '备注'], complete: true }
+  ]);
+  assert.deepEqual(first.readLines.slice(offset, offset + 3), tableLines);
+  assert.doesNotMatch(first.text, /A-99|private-99/);
   const confirmed = await read(first.readId);
   assert.equal(confirmed.blocked, false, confirmed.text);
   assert.equal(confirmed.readId, first.readId);
   assert.deepEqual(confirmed.readLines, first.readLines);
+  assert.deepEqual(confirmed.readTables, first.readTables);
+  assert.match(confirmed.followId, uuid);
+  assert.notEqual(confirmed.followId, first.readId);
   assert.doesNotMatch(JSON.stringify(confirmed), /excluded-/);
   await reject(first.readId, 'A confirmed observation is single use');
   console.log(
     'PASS read-only evidence keeps visible inline, table and definition text without controls or hidden data'
   );
+
+  const nextTurn = async () => {
+    const observation = await start();
+    const reply = await read(observation.readId);
+    assert.match(reply.followId, uuid);
+    return reply;
+  };
+  const previous = await nextTurn();
+  await page("document.querySelector('#delivery').textContent='已送达'");
+  const current = await follow(previous.followId);
+  assert.equal(current.blocked, false, current.text);
+  assert.equal(current.followId, previous.followId);
+  assert.match(current.readId, uuid);
+  assert.notEqual(current.readId, previous.readId);
+  assert.ok(current.readLines.includes('订单号：A-17 | 状态：已送达 | 备注：private-17'));
+  const rechecked = await read(current.readId);
+  assert.equal(rechecked.readId, current.readId);
+  assert.deepEqual(rechecked.readLines, current.readLines);
+  assert.match(rechecked.followId, uuid);
+  assert.notEqual(rechecked.followId, previous.followId);
+  assert.notEqual(rechecked.followId, current.readId);
+  await reject(previous.followId, 'Follow-up association is single use', follow);
+  await page("document.querySelector('#delivery').textContent='已发货'");
+  const ticket = await nextTurn();
+  const invalidClick = await command(tab, {
+    action: 'click_ref',
+    ref: 't1',
+    proof: ticket.followId,
+    receiptId: ticket.followId,
+    receipt
+  });
+  assert.equal(invalidClick.notExecuted, true);
+  await reject(ticket.followId, 'An intervening click consumes the association', follow);
+  console.log('PASS a follow-up reads updated values, rotates its association and cannot authorize a click');
 
   const baseline = await start();
   assert.notEqual(baseline.readId, first.readId);
@@ -585,6 +641,13 @@ async function checkReadOnly(tab, command, devtools, switchTabs) {
     await reject(original.readId, reason);
     await page(restore);
     await reject(original.readId, 'Restoring the ' + reason + ' cannot reopen the observation');
+    if (reason !== 'delivery status') {
+      const { followId } = await nextTurn();
+      await page(change);
+      await reject(followId, 'A new ' + reason + ' rejects the follow-up', follow);
+      await page(restore);
+      await reject(followId, 'Restoring the ' + reason + ' cannot reopen the follow-up', follow);
+    }
   }
   const focus = await start();
   await switchTabs();
@@ -975,8 +1038,38 @@ async function run() {
     assert.deepEqual(answer.checks[0].pageSource, { origin, text: '订单号：A-17 | 状态：已发货' });
     assert.equal(calls.length, 2);
     assert.equal(calls[1].verification, 'readback');
-    assert.doesNotMatch(JSON.stringify({ answer, calls }), /readId|A-18|待发货|excluded-/);
+    assert.doesNotMatch(JSON.stringify({ answer, calls }), /readId|followId|private-|A-18|待发货|excluded-/);
     console.log('PASS grounded answer cites only the requested order after a fresh readback');
+    const listing = await readTabPage(
+      parseTabLookup('请列出当前表格的订单号和状态'),
+      origin,
+      (request) => command(readOnly, request),
+      AbortSignal.timeout(25000),
+      (call) => calls.push(call)
+    );
+    assert.equal(listing.reason, '');
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].verification, 'readback');
+    const expected = [
+      ['A-17', '已发货'],
+      ['A-18', '待发货'],
+      ['A-19', '待发货']
+    ];
+    assert.deepEqual(
+      listing.content.split('\n').filter((line) => line.startsWith('| A-')),
+      expected.map(([id, status]) => '| ' + id + ' | ' + status + ' |')
+    );
+    assert.deepEqual(
+      listing.checks.map(({ passed, pageSource }) => passed && pageSource),
+      expected.map(([id, status]) => ({ origin, text: '订单号：' + id + ' | 状态：' + status }))
+    );
+    assert.doesNotMatch(
+      JSON.stringify({ listing, calls }),
+      /readId|followId|private-|excluded-|A-20|A-99|段落仿冒|备注|操作/
+    );
+    console.log(
+      'PASS real table boundaries retain repeated values without hidden rows, prose lookalikes or unrequested columns'
+    );
     await checkReadOnly(readOnly, command, devtools, async () => {
       await activate(south);
       await activate(readOnly);

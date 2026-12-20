@@ -157,6 +157,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   );
   await checkProjectResults(wc, js);
   await checkDeliveryResults(wc, js, select, copy);
+  await checkTableCopy(wc, js, copied);
   await require('./chat-steering.cjs')(wc);
   await require('./chat-queue.cjs')(win, root, scratch, copied);
   await require('./chat-progress.cjs')(win, root, scratch, copied);
@@ -176,6 +177,57 @@ async function activateWithEnter(wc, js, selector) {
       windowsVirtualKeyCode: 13
     });
   }
+}
+
+async function checkTableCopy(wc, js, copied) {
+  const body = [
+    '| 单号 | 金额 | 备注 |',
+    '| --- | --- | --- |',
+    '| **A-17** | -20 | =1+2 |',
+    '| A-18 | | ' + 'x'.repeat(180) + ' |',
+    '',
+    '另一张表',
+    '',
+    '| 编号 |',
+    '| --- |',
+    '| B-29 |'
+  ].join('\n');
+  const message = {
+    id: 'query',
+    role: 'assistant',
+    content: body,
+    runStatus: 'completed',
+    createdAt: Date.now()
+  };
+  await js(`window.showChecks(${JSON.stringify(message)})`);
+  for (let i = 0; i < 80 && !(await js("document.querySelectorAll('.copy-table-btn').length===2")); i++)
+    await delay(15);
+  wc.debugger.attach();
+  try {
+    for (const theme of ['light', 'dark']) {
+      await js(`document.documentElement.dataset.theme='${theme}'`);
+      const before = copied.length;
+      await activateWithEnter(wc, js, '.copy-table-btn');
+      for (let i = 0; i < 80 && copied.length === before; i++) await delay(15);
+      assert.deepEqual(copied.slice(before), [
+        "单号\t金额\t备注\nA-17\t-20\t'=1+2\nA-18\t\t" + 'x'.repeat(180)
+      ]);
+      assert.ok(
+        await js(`(() => {
+        const scroll=document.querySelector('.md-table-scroll');
+        const bounds=scroll.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= innerWidth && scroll.tabIndex===0 &&
+          getComputedStyle(scroll).overflowX==='auto' && getComputedStyle(document.activeElement).outlineStyle!=='none';
+      })()`),
+        theme
+      );
+    }
+  } finally {
+    wc.debugger.detach();
+  }
+  console.log(
+    'PASS Keyboard copy keeps the selected table, empty cells and numeric signs in narrow light and dark layouts'
+  );
 }
 
 async function checkRewindMenu(wc, js) {
