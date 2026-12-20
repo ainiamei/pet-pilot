@@ -42,9 +42,12 @@ export interface ReviewQuote {
   side: 'add' | 'remove';
   line: number;
   comment: string;
+  /** User-authored complete replacement lines, without the final line terminator. */
+  replacement?: string;
 }
 
 export const MAX_REVIEW_COMMENT = 1000;
+export const MAX_REVIEW_REPLACEMENT = 4000;
 
 export function reviewedLine(quote: ReviewQuote, review: FileReview): FileReviewLine | undefined {
   if (review.truncated || review.commentRevision !== quote.revision || review.commentPath !== quote.path)
@@ -124,9 +127,16 @@ function validPath(path: unknown): path is string {
 }
 
 function parseReviewQuote(entry: Record<string, unknown>, sessionId: string): ReviewQuote {
-  const { id, messageId, diffId, revision, path, lineIndex, side, line, comment } = entry;
+  const { id, messageId, diffId, revision, path, lineIndex, side, line, comment, replacement } = entry;
   if (
-    Object.keys(entry).length !== 11 ||
+    Object.keys(entry).length !== (replacement === undefined ? 11 : 12) ||
+    (replacement !== undefined &&
+      (side !== 'add' ||
+        typeof replacement !== 'string' ||
+        !replacement.trim() ||
+        replacement.length > MAX_REVIEW_REPLACEMENT ||
+        /[\r\0]|\n$/.test(replacement) ||
+        /[\uD800-\uDFFF]/u.test(replacement))) ||
     !isSessionId(id) ||
     entry.sessionId !== sessionId ||
     !isSessionId(messageId) ||
@@ -144,7 +154,20 @@ function parseReviewQuote(entry: Record<string, unknown>, sessionId: string): Re
     comment.includes('\0')
   )
     return invalid();
-  return { kind: 'review', id, sessionId, messageId, diffId, revision, path, lineIndex, side, line, comment };
+  return {
+    kind: 'review',
+    id,
+    sessionId,
+    messageId,
+    diffId,
+    revision,
+    path,
+    lineIndex,
+    side,
+    line,
+    comment,
+    ...(replacement !== undefined && { replacement })
+  };
 }
 
 function parseMessageQuote(entry: Record<string, unknown>, sessionId: string): MessageQuote {
@@ -178,7 +201,11 @@ export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): 
   let length = 0;
   function add(quote: TurnQuote) {
     if (result.some((item) => item.id === quote.id || sameSourceRange(item, quote))) return invalid();
-    if ('kind' in quote) length += quote.kind === 'review' ? quote.comment.length : quote.end - quote.start;
+    if ('kind' in quote)
+      length +=
+        quote.kind === 'review'
+          ? quote.comment.length + (quote.replacement?.length ?? 0)
+          : quote.end - quote.start;
     if (length > MAX_QUOTE_CHARACTERS) throw new Error('引用总长度超过 8,000 个字符，请缩小选区。');
     result.push(quote);
   }

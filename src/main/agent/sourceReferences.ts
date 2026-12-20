@@ -25,6 +25,7 @@ import {
   MAX_QUOTE_CHARACTERS,
   parseSourceQuotes,
   sourceQuoteLabel,
+  type ReviewQuote,
   type TurnQuote
 } from '../../shared/sourceQuote';
 import { captureFileVersion, sourceFileName } from '../store/fileVersionGuard';
@@ -268,11 +269,12 @@ export function sourceQuoteContext(
 ) {
   const quotes = parseSourceQuotes(raw, session?.id);
   if (!quotes) return '';
+  const selections = quotes.filter((item): item is ReviewQuote => 'kind' in item && item.kind === 'review');
   const excerpts = quotes.map((quote) => {
     if ('kind' in quote) {
       if (quote.kind === 'review') {
         if (!session || !comments) throw new Error('无法核验批注原文，请重新选择。');
-        return comments.excerpt(session, quote);
+        return comments.excerpt(session, quote, selections);
       }
       const text = messageExcerpt(session, quote, (html) => transcriptText(parseFragment(html)));
       if (createHash('sha256').update(text).digest('hex') !== quote.digest) throw new Error(changedMessage);
@@ -294,7 +296,10 @@ export function sourceQuoteContext(
   });
   if (
     excerpts.reduce(
-      (size, item) => size + item.text.length + ('comment' in item ? item.comment.length : 0),
+      (size, item) =>
+        size +
+        item.text.length +
+        ('comment' in item ? item.comment.length + (item.replacement?.length ?? 0) : 0),
       0
     ) > MAX_QUOTE_CHARACTERS
   )

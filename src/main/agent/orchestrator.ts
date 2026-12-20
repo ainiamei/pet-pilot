@@ -1856,8 +1856,11 @@ export class AgentOrchestrator {
       const ignoredBrowserClicks = new Set<string>();
       const visualState: VisualActionState = {};
       const desktopState: DesktopActionState = { nextOcrRef: 1, nextAxRef: 1 };
-      const observation = new ActionObservations(this.browserEngine, this.osDriver, desktopState, visualState,
-        Boolean(resume), lesson?.surfaces ?? new Set(), lesson?.adaptiveSurfaces, lesson?.scopedSurfaces, scopeOrigin, lesson?.scopedActions);
+      const surfaces = new Set<ObservationSurface>(lesson?.surfaces);
+      if (reviewComments.editing) surfaces.add('file');
+      const createObservation = () => new ActionObservations(this.browserEngine, this.osDriver, desktopState, visualState,
+        Boolean(resume), surfaces, lesson?.adaptiveSurfaces, lesson?.scopedSurfaces, scopeOrigin, lesson?.scopedActions);
+      let observation = createObservation();
       if (lesson && !lesson.fileFeedback) observation.observeNewOutputs(session.workspaceDir, requirements.outputs);
       let recoveredModelRound = false;
       let previousBundled: boolean | undefined;
@@ -2866,6 +2869,23 @@ ${session.rollingSummary}` });
             this.onSessionUpdate(session);
             continue;
           }
+          if (reviewComments.editing && !projectRetryBlocked && !this.approvalStopReason &&
+              !unresolvedExternalAction && !incompletePatch && !changedProof && !restricted &&
+              !planModeActive && !handoffOrigin && !project.singleScript && round + 1 < MAX_AGENT_ROUNDS) {
+            const feedback = reviewComments.correctionFeedback();
+            if (feedback) {
+              // A pre-edit read must not authorize the next attempt. Keep normal approval
+              // and verification in the loop, including when the whole patch was rejected.
+              observation = createObservation();
+              assistantMsg.content = assistantMsg.content.slice(0, draftStart);
+              if (streamRes.content) apiMessages.push({ role: 'assistant', content: streamRes.content });
+              apiMessages.push({ role: 'user', content: feedback });
+              saveCheckpoint('批注与当前内容不符，正在重新核对。', undefined, undefined, true);
+              this.onPresenceChange({ phase: 'coding', statusText: '批注未通过核验，正在重新核对文件…', sessionId: session.id });
+              this.onSessionUpdate(session);
+              continue;
+            }
+          }
           if (unverified.length && !project.singleScript && !abortController.signal.aborted && !projectRetryBlocked && !restricted &&
               !planModeActive && !unresolvedExternalAction && !changedProof && round < MAX_AGENT_ROUNDS &&
               projectRepairs < 2 && allowedTools.has('verify_project')) {
@@ -2965,8 +2985,8 @@ ${session.rollingSummary}` });
             } else if (handoffOrigin && checkpoint.handedOffAction) {
               assistantMsg.content = '还没核实原标签页的操作结果。继续时只核对原回执，不会重复执行。';
             } else if (reviewed.some((row) => !row.passed)) {
-              assistantMsg.content = '未核实以下批注位置的改动，请核对最新文件。\n' +
-                reviewed.filter((row) => !row.passed).map((row) => row.label).join('\n');
+              assistantMsg.content = '以下批注尚未通过核验。\n' +
+                reviewed.filter((row) => !row.passed).map((row) => row.label + '　' + row.detail).join('\n');
             } else if (fieldRows.some((row) => !row.passed)) {
               assistantMsg.content = '还有字段未通过核对。请回到原标签页，继续时只补未通过的字段。';
             } else if (receipts.includes(false) && status === 'needs_verification') {
@@ -3402,7 +3422,7 @@ ${session.rollingSummary}` });
             const repair = resume && !restricted && !handoffOrigin && !retry &&
               (tc.name === 'edit_file' || tc.name === 'apply_patch')
               ? prepareProjectRepair(session, project.confirmedFailures(session), tc.name, parsedArgs) : undefined;
-            const reviewTargets = resume && reviewComments.editing && !retry && tc.name === 'apply_patch'
+            const reviewTargets = reviewComments.editing && !retry && tc.name === 'apply_patch' && parsedArgs.dryRun !== true
               ? reviewComments.patchTargets(parsedArgs.patch, operationCwd) : undefined;
             const observedTargets = repair?.files ?? reviewTargets;
             const verifyFiles = async () => {

@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   MAX_REVIEW_COMMENT,
+  MAX_REVIEW_REPLACEMENT,
   parseSourceQuotes,
   reviewedLine,
   sameSourceRange,
@@ -15,6 +16,7 @@ import { WorkbenchIcon } from '../WorkbenchIcon';
 import './reviewComment.css';
 
 const reviewPrompt = '请按这些批注修改代码，并验证结果。';
+const replacementComment = '请按指定内容替换这一行。';
 
 export function isReviewQuote(quote: TurnQuote): quote is ReviewQuote {
   return 'kind' in quote && quote.kind === 'review';
@@ -49,6 +51,18 @@ export function reviewProgressFor(session: AgentSession) {
   }
 }
 
+function ReviewReplacement({ quote }: { quote: ReviewQuote }) {
+  if (!quote.replacement) return null;
+  return (
+    <figure className="review-replacement">
+      <figcaption>指定替换内容</figcaption>
+      <pre>
+        <code>{quote.replacement}</code>
+      </pre>
+    </figure>
+  );
+}
+
 export function ReviewProgress({ rows, count }: NonNullable<ReturnType<typeof reviewProgressFor>>) {
   return (
     <details className="review-progress">
@@ -61,6 +75,7 @@ export function ReviewProgress({ rows, count }: NonNullable<ReturnType<typeof re
             <code>{sourceQuoteLabel(quote)}</code>
             <span data-verified={done}>{done ? '已核验' : '待处理'}</span>
             <div>{quote.comment}</div>
+            <ReviewReplacement quote={quote} />
           </li>
         ))}
       </ul>
@@ -88,7 +103,7 @@ export function removeSourceQuote(model: WorkbenchState, id: string) {
 
 // The chat and inspector may have opened editors for the same line.
 // Never overwrite an intervening edit or resurrect a removed comment.
-function saveReview(model: WorkbenchState, original: ReviewQuote, comment: string) {
+function saveReview(model: WorkbenchState, original: ReviewQuote, comment: string, replacement?: string) {
   if (model.currentSessionId !== original.sessionId) return '当前会话已切换。';
   try {
     model.updateDraft((current) => {
@@ -97,7 +112,10 @@ function saveReview(model: WorkbenchState, original: ReviewQuote, comment: strin
       if (original.comment ? index < 0 || !sameDraftQuote(existing[index], original) : index >= 0)
         throw new Error('这行的批注已变化，请先核对草稿。');
       const next = [...existing];
-      next[index < 0 ? next.length : index] = { ...original, comment };
+      const updated = { ...original, comment };
+      if (replacement === undefined) delete updated.replacement;
+      else updated.replacement = replacement;
+      next[index < 0 ? next.length : index] = updated;
       return {
         sourceQuotes: parseSourceQuotes(next, original.sessionId),
         error: '',
@@ -130,14 +148,38 @@ interface EditorProps {
   disabled?: boolean;
 }
 
+function replacementError(code: string) {
+  if (code.length > MAX_REVIEW_REPLACEMENT) return `替换内容不能超过 ${MAX_REVIEW_REPLACEMENT} 个字符。`;
+  if (!code.trim()) return '替换内容不能只有空白字符。';
+  if (code.endsWith('\n')) return '请移除替换内容末尾的多余换行。';
+  if (/[\0\uD800-\uDFFF]/u.test(code)) return '替换内容含有无效字符。';
+  return '';
+}
+
 export function ReviewEditor({ quote, model, onClose, disabled }: EditorProps) {
   const [original] = useState(quote);
   const [text, setText] = useState(original.comment);
+  const [replacing, setReplacing] = useState(original.replacement !== undefined);
+  const [code, setCode] = useState(original.replacement ?? '');
+  const codeId = useId();
+  const codeInput = useRef<HTMLTextAreaElement>(null);
   const [error, setError] = useState('');
   const label = '批注 ' + sourceQuoteLabel(original);
+  // Ignore one final line break from a pasted line without trimming any indentation or spaces.
+  const replacement = replacing ? code.replace(/\n$/, '') : undefined;
+  const codeError = replacement ? replacementError(replacement) : '';
+  const canSave = !disabled && !codeError && (replacing ? !!replacement : !!text.trim());
+  const pendingCode = replacing && code !== original.replacement;
+  const pendingText = text !== original.comment || (!replacing && original.replacement !== undefined);
+  const toggleReplacement = () => {
+    setError('');
+    setReplacing(!replacing);
+    if (!replacing) requestAnimationFrame(() => codeInput.current?.focus());
+    else if (original.replacement && text === replacementComment) setText('');
+  };
   const save = () => {
-    if (disabled || !text.trim()) return;
-    const issue = saveReview(model, original, text.trim());
+    if (!canSave) return;
+    const issue = saveReview(model, original, text.trim() || replacementComment, replacement);
     if (issue) setError(issue);
     else onClose(false);
   };
@@ -164,27 +206,74 @@ export function ReviewEditor({ quote, model, onClose, disabled }: EditorProps) {
         <textarea
           value={text}
           autoFocus
-          data-pending-review={text !== original.comment ? original.sessionId : undefined}
+          data-pending-review={pendingText && !pendingCode ? original.sessionId : undefined}
           rows={2}
           maxLength={MAX_REVIEW_COMMENT}
-          placeholder="这行需要怎样改进？"
+          placeholder={replacing ? '补充说明（选填）' : '这行需要怎样改进？'}
           onChange={(event) => {
             setText(event.currentTarget.value);
             setError('');
           }}
         />
       </label>
-      {error && <p role="alert">{error}</p>}
       <div className="review-controls">
         <small>
           {text.length} / {MAX_REVIEW_COMMENT}
         </small>
-        <button type="button" onClick={() => onClose(true)}>
-          取消
-        </button>
-        <button type="button" disabled={disabled || !text.trim()} className="review-save" onClick={save}>
-          {original.comment ? '保存批注' : '加入草稿'}
-        </button>
+        {original.side === 'add' && (
+          <button
+            type="button"
+            className="review-replacement-toggle"
+            aria-expanded={replacing}
+            aria-controls={replacing ? codeId : undefined}
+            onClick={toggleReplacement}
+          >
+            <WorkbenchIcon name={replacing ? 'close' : 'down'} />
+            {replacing ? '移除替换内容' : '指定替换内容'}
+          </button>
+        )}
+        {replacement !== undefined && (
+          <>
+            <label>
+              替换内容（整行，含缩进，可多行）
+              <textarea
+                id={codeId}
+                ref={codeInput}
+                className="review-replacement-input"
+                data-pending-review={pendingCode ? original.sessionId : undefined}
+                value={code}
+                required
+                rows={3}
+                spellCheck={false}
+                autoCorrect="off"
+                autoCapitalize="off"
+                aria-invalid={!!codeError}
+                aria-describedby={codeError ? codeId + '-error' : undefined}
+                onChange={(event) => {
+                  setCode(event.currentTarget.value.replace(/\r\n?/g, '\n'));
+                  setError('');
+                }}
+              />
+            </label>
+            {codeError && (
+              <p role="alert" id={codeId + '-error'}>
+                {codeError}
+              </p>
+            )}
+            <small>
+              {replacement.length} / {MAX_REVIEW_REPLACEMENT}
+            </small>
+          </>
+        )}
+        {error && <p role="alert">{error}</p>}
+        <div className="review-actions">
+          <button type="button" onClick={() => onClose(true)}>
+            取消
+          </button>
+          <button type="button" disabled={!canSave} className="review-save" onClick={save}>
+            {original.comment ? '保存批注' : '加入草稿'}
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -217,9 +306,12 @@ export function ReviewComment({ quote, model }: { quote: ReviewQuote; model?: Wo
           }}
         />
       ) : (
-        <div dir="auto" className="review-comment">
-          {quote.comment}
-        </div>
+        <>
+          <div dir="auto" className="review-comment">
+            {quote.comment}
+          </div>
+          <ReviewReplacement quote={quote} />
+        </>
       )}
     </>
   );

@@ -80,6 +80,7 @@ export function sameDraftQuote(a: TurnQuote, b: TurnQuote): boolean {
     return (
       b.kind === 'review' &&
       a.comment === b.comment &&
+      a.replacement === b.replacement &&
       a.revision === b.revision &&
       a.path === b.path &&
       a.side === b.side &&

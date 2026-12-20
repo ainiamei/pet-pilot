@@ -37,6 +37,17 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     }
   };
   const focused = (selector) => until('document.activeElement===' + get(selector));
+  const fits = async (selector) => {
+    assert.ok(
+      await js(`(() => {
+        const element = ${get(selector)};
+        const bounds = element.getBoundingClientRect();
+        return innerWidth === 390 && bounds.left >= 0 && bounds.right <= innerWidth &&
+          element.scrollWidth <= element.clientWidth;
+      })()`),
+      selector + ' fits in a 390px window'
+    );
+  };
   const reachable = async (selector) => {
     await until('!!' + get(selector));
     await js(get(selector) + '.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"})');
@@ -44,7 +55,7 @@ module.exports = async function checkChatReview(win, scratch, copied) {
       const control=${get(selector)};
       const rect=control.getBoundingClientRect();
       return rect.width >= 24 && rect.height >= 24 && rect.left >= 0 && rect.right <= innerWidth &&
-        document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2)?.closest("button, summary")===control;
+        document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2)?.closest("button, summary, textarea")===control;
     })()`);
   };
   const activate = async (selector) => {
@@ -54,8 +65,29 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     await key('Enter');
   };
   const type = (text) => wc.debugger.sendCommand('Input.insertText', { text });
+  const copySelection = async (selector, expected) => {
+    const previousCopies = copied.length;
+    assert.equal(await js('getComputedStyle(' + get(selector) + ').userSelect'), 'text');
+    await js(`(() => {
+      const range = document.createRange();
+      range.selectNodeContents(${get(selector)});
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    })()`);
+    assert.equal(await js('window.getSelection().toString()'), expected);
+    await click('.chat-copy-selection');
+    assert.equal(await js('!!' + get('.chat-quote-selection')), false);
+    await until(() => copied.length > previousCopies);
+    assert.deepEqual(copied.slice(previousCopies), [expected]);
+    await js('window.getSelection().removeAllRanges()');
+  };
   const field = '.composer-textarea';
   const editor = '.review-editor textarea';
+  const toggle = '.review-replacement-toggle';
+  const replacement = 'textarea.review-replacement-input';
+  const code = '.review-replacement code';
+  const shortcut = process.platform === 'darwin' ? 4 : 2;
   const draft = '.composer-source-quote[data-quote-kind="review"]';
   const sent = '.sent-source-quote[data-quote-kind="review"]';
   const count = (n) => until('document.querySelectorAll(' + JSON.stringify(draft) + ').length===' + n);
@@ -167,6 +199,8 @@ module.exports = async function checkChatReview(win, scratch, copied) {
   const original = '保留四舍五入。';
   const edited = '保留四舍五入。\n负数也要核对。';
   const example = '加一个 6.5 的边界用例。';
+  const suggestion = '\tconst value = Number(total);  \n\treturn Math.round(value); ';
+  const suggested = draft + ':nth-child(3)';
   const question = '请逐条解释是否应该修改，先不要写文件。';
   for (const [channel, handler] of Object.entries(handlers)) ipcMain.handle(channel, handler);
   wc.debugger.attach();
@@ -194,6 +228,28 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     assert.equal(await js(get(editor) + '.labels.length'), 1);
     assert.ok(await js(get('.review-save') + '.disabled'));
     await type('取消这条批注。');
+    await key('Tab');
+    await focused(toggle);
+    await reachable(toggle);
+    assert.equal(await js(get(toggle) + '.getAttribute("aria-expanded")'), 'false');
+    await key('Enter');
+    await focused(replacement);
+    await reachable(replacement);
+    await fits('.review-editor');
+    assert.equal(await js(get(replacement) + '.labels.length'), 1);
+    assert.equal(await js('getComputedStyle(document.activeElement).outlineStyle'), 'solid');
+    assert.ok(await js(get('.review-save') + '.disabled'));
+    await type(' \t ');
+    assert.ok(await js(get('.review-save') + '.disabled'));
+    await js('document.activeElement.select()');
+    await type('x'.repeat(4000));
+    assert.equal(await js(get('.review-save') + '.disabled'), false);
+    await type('x');
+    await until('!!' + get('.review-editor [role="alert"]'));
+    assert.ok(await js(get('.review-save') + '.disabled'));
+    await key('Enter', shortcut);
+    await focused(replacement);
+    await count(0);
     await key('Escape');
     await focused(added);
     assert.equal(await js('getComputedStyle(document.activeElement).outlineStyle'), 'solid');
@@ -203,6 +259,7 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     await focused(removed);
     await key('Enter');
     await focused(editor);
+    assert.equal(await js('!!' + get(toggle)), false, 'Removed lines only allow comments');
     assert.equal(await js(get(editor) + '.value'), '');
     await type(original);
     await reachable('.review-save');
@@ -211,7 +268,7 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     }))`);
     await focused(editor);
     await count(0);
-    await key('Enter', process.platform === 'darwin' ? 4 : 2);
+    await key('Enter', shortcut);
     await count(1);
     await focused(field);
     assert.match(await js(get(field) + '.value'), /批注/);
@@ -264,9 +321,26 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     await click('.review-save');
     await count(2);
     await until(() => archive.drafts.comments.sourceQuotes?.length === 2);
+
+    // A replacement alone is a complete review. Preserve indentation and strip only the final newline.
+    await click(first + '.file-change-toggle');
+    await activate(added);
+    await focused(editor);
+    await activate(toggle);
+    await focused(replacement);
+    await type(suggestion.replace('\n', '\r\n'));
+    await key('Enter');
+    assert.equal(await js(get(replacement) + '.value'), suggestion + '\n');
+    await activate(field);
+    await focused(replacement);
+    assert.equal(requests.length, 0, 'Do not send while only replacement code is unsaved');
+    await key('Enter', shortcut);
+    await focused(field);
+    await count(3);
+    await until(() => archive.drafts.comments.sourceQuotes?.length === 3);
     const saved = archive.drafts.comments.sourceQuotes;
     assert.equal(requests.length, 0, 'Saving a comment should never dispatch a prompt');
-    assert.notEqual(saved[0].id, saved[1].id);
+    assert.equal(new Set(saved.map((quote) => quote.id)).size, 3);
     assert.deepEqual(saved, [
       {
         id: saved[0].id,
@@ -293,14 +367,30 @@ module.exports = async function checkChatReview(win, scratch, copied) {
         side: 'add',
         line: 1,
         comment: example
+      },
+      {
+        id: saved[2].id,
+        kind: 'review',
+        sessionId: session.id,
+        messageId: 'reply',
+        diffId: 'price',
+        path: price.commentPath,
+        revision: price.commentRevision,
+        lineIndex: 2,
+        side: 'add',
+        line: 25,
+        comment: '请按指定内容替换这一行。',
+        replacement: suggestion
       }
     ]);
     assert.doesNotMatch(JSON.stringify(archive), /round\(total\)|floor\(total\)|toBe\(7\)|临时批注|过期编辑/);
 
     await show(390);
     await js("document.documentElement.dataset.theme='dark'");
-    await count(2);
+    await count(3);
     assert.equal(await js(get(field) + '.value'), question);
+    assert.equal(await js(get(suggested + ' ' + code) + '.textContent'), suggestion);
+    await fits(suggested);
     assert.equal(await js(get(draft + ' .quote-label bdi') + '.textContent'), 'src/index.ts:-25');
     await click(draft + ' .quote-label');
     await until(
@@ -332,7 +422,7 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     assert.equal(input.prompt, question);
     assert.deepEqual(input.sourceQuotes, saved);
     assert.deepEqual(archive.drafts.comments.unconfirmed.input.sourceQuotes, saved);
-    await count(2);
+    await count(3);
     // An acknowledgement consumes the submitted versions only.
     const newest = '这是下一轮的新批注。';
     await activate(draft + ' .review-edit');
@@ -341,9 +431,39 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     await type(newest);
     await click('.review-save');
     await until(get(draft + ' .review-comment') + '?.textContent===' + JSON.stringify(newest));
+    const updated = suggestion.replace('Math.round(value)', 'Math.round(Math.abs(value)) * Math.sign(value)');
+    await activate(suggested + ' .review-edit');
+    await focused(editor);
+    assert.equal(await js(get(toggle) + '.getAttribute("aria-expanded")'), 'true');
+    await reachable(replacement);
+    assert.equal(await js(get(replacement) + '.value'), suggestion);
+    await js(get(replacement) + '.focus();' + get(replacement) + '.select()');
+    await type(updated);
+    await reachable('.review-save');
+    await key('Enter', shortcut);
+    await until(() => archive.drafts.comments.sourceQuotes?.[2]?.replacement === updated);
+    assert.deepEqual(archive.drafts.comments.unconfirmed.input.sourceQuotes, saved);
     receipt.resolve({ ok: true, sessionId: session.id, executionId: 'job', requestId: input.requestId });
-    await count(1);
+    await count(2);
+    await until(() => !archive.drafts.comments.unconfirmed);
+    assert.deepEqual(archive.drafts.comments.sourceQuotes, [
+      { ...saved[0], comment: newest },
+      { ...saved[2], replacement: updated }
+    ]);
     assert.equal(await js(get(draft + ' .review-comment') + '.textContent'), newest);
+    await click(draft + ' .source-remove');
+    await count(1);
+    assert.equal(await js(get(draft + ' ' + code) + '.textContent'), updated);
+    await activate(draft + ' .review-edit');
+    await focused(editor);
+    await activate(toggle);
+    assert.equal(await js('!!' + get(replacement)), false);
+    assert.ok(await js(get('.review-save') + '.disabled'));
+    await js(get(editor) + '.focus()');
+    await type(original);
+    await click('.review-save');
+    await until(() => archive.drafts.comments.sourceQuotes?.[0]?.comment === original);
+    assert.equal('replacement' in archive.drafts.comments.sourceQuotes[0], false);
     await click(draft + ' .source-remove');
     await count(0);
     session.messages.push({
@@ -354,9 +474,10 @@ module.exports = async function checkChatReview(win, scratch, copied) {
       sourceQuotes: saved
     });
     wc.send('pilot:session-updated', session);
-    await until('document.querySelectorAll(' + JSON.stringify(sent) + ').length===2');
+    await until('document.querySelectorAll(' + JSON.stringify(sent) + ').length===3');
     assert.equal(await js(get(sent + ' .review-comment') + '.textContent'), edited);
     assert.equal(await js('!!' + get(sent + ' :is(.source-remove, .review-edit)')), false);
+    await copySelection(sent + ' ' + code, suggestion);
     reviews.price = {
       ...price,
       commentRevision: undefined,
@@ -372,7 +493,7 @@ module.exports = async function checkChatReview(win, scratch, copied) {
     assert.ok(await js('!!' + get(first + '.change-copy')));
     assert.equal(requests.length, 1);
     console.log(
-      'PASS Line comments from chat and inspector survive editing, copy, reload, stale previews and one acknowledged follow-up'
+      'PASS Line comments and replacements survive copy, reload and stale previews. Acknowledgements retain newer edits to either field'
     );
 
     // The first request was read-only. A subsequent edit stopped after verifying the second comment.
@@ -383,7 +504,7 @@ module.exports = async function checkChatReview(win, scratch, copied) {
         path: 'src/features/' + 'calculateRoundedPriceForNegativeTotals'.repeat(3) + '.ts',
         comment: edited + ' 请检查 ' + 'calculatePrice'.repeat(10)
       },
-      { ...saved[1], id: 'boundary' }
+      { ...saved[1], id: 'boundary', replacement: 'expect(price(6.5)).toBe(7);' }
     ];
     const instruction = '请按这两条批注修改代码并验证。';
     session.messages.push(
@@ -461,29 +582,9 @@ module.exports = async function checkChatReview(win, scratch, copied) {
         'Match status by comment ID for ' + note.path
       );
     }
-    assert.ok(
-      await js(`(() => {
-        const list = ${get(progress)};
-        const bounds = list.getBoundingClientRect();
-        return bounds.left >= 0 && bounds.right <= innerWidth && list.scrollWidth <= list.clientWidth;
-      })()`),
-      'Expanded review comments fit in a 390px window'
-    );
-    const previousCopies = copied.length;
-    const content = progress + ' li:first-child div';
-    assert.equal(await js('getComputedStyle(' + get(content) + ').userSelect'), 'text');
-    await js(`(() => {
-      const range = document.createRange();
-      range.selectNodeContents(${get(content)});
-      const selection = window.getSelection();
-      selection.removeAllRanges();
-      selection.addRange(range);
-    })()`);
-    assert.equal(await js('window.getSelection().toString()'), notes[0].comment);
-    await click('.chat-copy-selection');
-    await until(() => copied.length > previousCopies);
-    assert.deepEqual(copied.slice(previousCopies), [notes[0].comment]);
-    await js('window.getSelection().removeAllRanges()');
+    await fits(progress);
+    await copySelection(progress + ' li:first-child div', notes[0].comment);
+    await copySelection(progress + ' li:last-child ' + code, notes[1].replacement);
     await activate(summary);
     await until('!' + get(progress) + '.open');
     await key('Enter');

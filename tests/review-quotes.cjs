@@ -14,6 +14,7 @@ buildSync({
     contents: [
       "export { sourceQuoteContext } from './src/main/agent/sourceReferences';",
       "export { changes, reviewProgress, currentLine, protectReviewedEdits } from './src/main/agent/reviewRecovery';",
+      "export { expectedReviewLine, reviewOutcomes } from './src/main/agent/reviewExpectations';",
       "export { ReviewComments } from './src/main/agent/reviewComments';",
       "export { parseSourceQuotes, sourceQuoteLabel } from './src/shared/sourceQuote';",
       "export { parseDraftArchive, sameDraftQuote } from './src/shared/workbenchDrafts';",
@@ -100,6 +101,97 @@ test('review drafts keep comments but no file contents and never acknowledge sub
   const duplicate = { ...note, comment: '另一个意见', id: randomUUID() };
   assert.throws(() => parseSourceQuotes([note, duplicate], 's'));
   assert.throws(() => parseDraftArchive({ activeId: 't', drafts: { t: entry } }));
+});
+
+test('suggestions preserve the complete user input through drafts, budget checks and receipt matching', () => {
+  const quote = {
+    ...note,
+    side: 'add',
+    lineIndex: 1,
+    replacement: '  const icon = "✨";  \n\treturn icon; '
+  };
+  const entry = { prompt: '请修改', mode: 'auto', attachments: [], images: [], sourceQuotes: [quote] };
+  const saved = parseDraftArchive({ activeId: 's', drafts: { s: entry } }).drafts.s.sourceQuotes;
+  assert.deepEqual(saved, [quote]);
+  assert.equal(sameDraftQuote(quote, { ...quote, replacement: quote.replacement.trim() }), false);
+  const { data } = resolve(saved);
+  assert.equal(JSON.parse(data.slice(data.indexOf('[')))[0].replacement, quote.replacement);
+  for (const replacement of [
+    null,
+    false,
+    1,
+    {},
+    [],
+    '',
+    ' ',
+    '\t\n',
+    'a\n',
+    'a\r\nb',
+    'a\0b',
+    '\ud800',
+    'a'.repeat(4001)
+  ]) {
+    assert.throws(() => parseSourceQuotes([{ ...quote, replacement }], 's'));
+  }
+  assert.throws(() => parseSourceQuotes([{ ...quote, side: 'remove' }], 's'));
+  assert.throws(() => parseSourceQuotes([{ ...quote, code: 'other' }], 's'));
+  assert.throws(() => resolve([{ ...quote, replacement: 'new' }], {}, '修改代码'), /相同/);
+  const long = { ...quote, replacement: 'a'.repeat(4000) };
+  assert.ok(parseSourceQuotes([long], 's'));
+  assert.throws(() => parseSourceQuotes([long, { ...long, id: 'other', diffId: 'other' }], 's'), /8,000/);
+  const lines = review.lines.map((row) => ({ ...row, text: 'b'.repeat(4000) }));
+  assert.throws(() => resolve([long], { lines }), /8,000/);
+});
+
+test('review expectations bind a literal to one code location and leave general comments alone', () => {
+  const { expectedReviewLine } = require(bundle);
+  const match = (comment, line = 'return 7;') => expectedReviewLine({ ...note, comment }, line);
+  assert.equal(match('请改成 12。'), 'return 12;');
+  assert.equal(match('这里应当返回 -8.75'), 'return -8.75;');
+  assert.equal(match('改成 true', 'const enabled = false;'), 'const enabled = true;');
+  assert.equal(match('把 7 改为 12', 'return sum(7, 3);'), 'return sum(12, 3);');
+  assert.equal(match('replace 7 with 12'), 'return 12;');
+  assert.equal(match('将「旧」换成「新」', 'label = "旧";'), 'label = "新";');
+  assert.equal(match('replace \x60before\x60 with \x60after\x60', 'return before;'), 'return after;');
+  assert.equal(match('改成 12', 'return sum(7, 3);'), null);
+  assert.equal(match('把 7 改成 12', 'return 17;'), null);
+  assert.equal(match('改成 12', 'return v7;'), null);
+  for (const comment of [
+    '输出保留 12 位',
+    '不要改成 12',
+    '改成 12 还是 13？',
+    '只解释',
+    '保留第 7 行',
+    '这里加上注释'
+  ]) {
+    assert.equal(match(comment), undefined, comment);
+  }
+});
+
+test('exact multiline matches bind to original line and preserve CRLF, final newline and nearby bytes', () => {
+  const { reviewOutcomes, changes } = require(bundle);
+  for (const eol of ['\r\n', '\n'])
+    for (const final of ['', eol]) {
+      const original = Buffer.from(['return 7;', 'return 7;', 'last'].join(eol) + final);
+      const goal = (id, line, replacement) => ({
+        quote: { ...note, id, side: 'add', line, replacement },
+        range: { start: line - 1, end: line },
+        expected: replacement
+      });
+      const rules = [goal('last', 3, 'last\n  kept  '), goal('mid', 2, '  return 12;')];
+      const check = (lines, ending = final) => {
+        const candidate = Buffer.from(lines.join(eol) + ending);
+        const result = reviewOutcomes(rules, original, candidate, changes(original, candidate));
+        return [result.get('mid'), result.get('last')];
+      };
+      const both = ['return 7;', '  return 12;', 'last', '  kept  '];
+      assert.deepEqual(check(both), ['verified', 'verified']);
+      assert.deepEqual(check(['return 7;', '  return 12;', 'last']), ['verified', 'untouched']);
+      assert.deepEqual(check(['return 7;', 'return 7;', 'last', '  kept  ']), ['untouched', 'verified']);
+      assert.deepEqual(check(['  return 12;', 'return 7;', 'last']), ['mismatch', 'mismatch']);
+      assert.deepEqual(check(both, final ? '' : eol), ['mismatch', 'mismatch']);
+      assert.deepEqual(check([...both, 'extra()']), ['mismatch', 'mismatch']);
+    }
 });
 
 test('review attachments reject fabricated text, private paths, invalid rows and out-of-budget input', () => {

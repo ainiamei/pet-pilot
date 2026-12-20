@@ -59,6 +59,50 @@
   user-select: text;
 }
 
+.review-replacement {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
+  user-select: text;
+}
+
+.source-quotes .review-replacement {
+  margin: 0 9px 7px;
+}
+
+.review-replacement figcaption {
+  margin-bottom: 3px;
+  color: var(--secondary);
+  font:
+    12px / 1.5 system-ui,
+    sans-serif;
+}
+
+.review-replacement pre {
+  margin: 0;
+  padding: 5px 8px;
+  color: var(--text);
+  background: var(--input);
+  border-left: 2px solid var(--accent);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-replacement pre,
+.review-editor .review-replacement-input {
+  font:
+    12px / 1.6 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+  tab-size: 4;
+}
+
+.review-replacement code {
+  font: inherit;
+}
+
 .review-editor {
   grid-column: 1 / -1;
   min-width: 0;
@@ -95,17 +139,28 @@
 }
 
 .review-editor [role='alert'] {
+  margin: 4px 0;
   color: var(--danger-text);
   overflow-wrap: anywhere;
 }
 
-.review-controls {
+.review-controls,
+.review-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
   justify-content: flex-end;
   align-items: center;
+}
+
+.review-controls {
   margin-top: 5px;
+}
+
+.review-controls label,
+.review-controls [role='alert'] {
+  flex-basis: 100%;
+  min-width: 0;
 }
 
 .review-controls small {
@@ -113,6 +168,10 @@
   color: var(--secondary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+.review-controls .review-replacement-toggle {
+  color: var(--accent-text);
 }
 
 .review-controls .review-save,

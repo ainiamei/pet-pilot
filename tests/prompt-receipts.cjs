@@ -686,7 +686,8 @@ test('review comments bind dispatch, plan approval and durable receipts to the e
     lineIndex: 0,
     side: 'add',
     line: 1,
-    comment: '修正这里。'
+    comment: '修正这里。',
+    replacement: '  return 12;'
   };
   const prompt = '执行已确认的计划';
   const plan = { role: 'assistant', id: randomUUID(), quickActions: [{ kind: 'approve_plan', prompt }] };
@@ -701,6 +702,8 @@ test('review comments bind dispatch, plan approval and durable receipts to the e
   for (const win of f.windows.slice(1)) assert.equal(f.send(input, win).ok, false);
   const altered = { ...input, sourceQuotes: [{ ...quote, comment: '更改目标' }] };
   assert.equal(f.send(altered).ok, false);
+  const differentCode = { ...input, sourceQuotes: [{ ...quote, replacement: 'return 12;' }] };
+  assert.equal(f.send(differentCode).ok, false);
   const response = f.send(input);
   assert.equal(response.ok, true, response.error);
   assert.deepEqual(f.queue.getQueuedTurns(session.id).turns[0].attachmentNames, ['index.ts:+1']);
@@ -709,6 +712,7 @@ test('review comments bind dispatch, plan approval and durable receipts to the e
   fs.writeFileSync(filePath, 'replacement');
   f.restart();
   assert.equal(f.send(input).executionId, response.executionId);
+  assert.equal(f.send(differentCode).ok, false);
   assert.equal(f.send(altered).ok, false);
   assert.equal(f.send({ ...input, requestId: randomUUID() }).ok, false);
   assert.equal(f.disk().length, 1);

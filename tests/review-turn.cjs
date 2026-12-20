@@ -46,8 +46,8 @@ module.exports = function registerReviewTurns({
         ai: { harnessLearningEnabled: false, requireApprovalForSensitive: Boolean(approve) },
         onPresenceChange({ pendingApproval }) {
           if (!pendingApproval) return;
-          approve?.(pendingApproval, file);
-          run.orchestrator.resolveApproval(pendingApproval.id, true);
+          const accepted = approve?.(pendingApproval, file) !== false;
+          run.orchestrator.resolveApproval(pendingApproval.id, accepted);
         }
       });
       const { store } = run.orchestrator;
@@ -83,10 +83,10 @@ module.exports = function registerReviewTurns({
     const messageId = randomUUID();
     const hidden = randomUUID();
     session.messages.push({ id: messageId, role: 'assistant', content: hidden, createdAt: Date.now() });
-    function comment(name, side = 'add', before, text = '改成 12') {
+    function comment(name, side = 'add', before, text = '改成 12', following = '// unchanged') {
       if (before) fs.writeFileSync(file(name), before);
       const snapshot = beginSnapshot(dir, file(name));
-      fs.writeFileSync(file(name), '// ' + hidden + '\nreturn 7;\n// unchanged\n// end\n');
+      fs.writeFileSync(file(name), '// ' + hidden + '\nreturn 7;\n' + following + '\n// end\n');
       const change = finishSnapshot(dir, snapshot, {
         filePath: file(name),
         operation: before ? 'edit' : 'write'
@@ -127,6 +127,379 @@ module.exports = function registerReviewTurns({
   const locations = (result) =>
     result.requirements?.filter((row) => row.label.startsWith('批注位置')).map((row) => row.passed);
   const fix = (name) => edit(name, 'return 7;', 'return 12;');
+
+  function suggestion(f, name = 'a.ts', replacement = 'return 12;') {
+    return { ...f.comment(name, 'add', undefined, '按建议替换这一行'), replacement };
+  }
+
+  function followingLine(first, values) {
+    return { ...first, id: randomUUID(), lineIndex: first.lineIndex + 1, line: first.line + 1, ...values };
+  }
+
+  function actions(result) {
+    return result.toolCalls.map(({ name, status }) => [name, status]);
+  }
+
+  test('18. review comments reject wrong values, numeric prefixes, comments and adjacent insertions', async ({
+    browser
+  }) => {
+    for (const proposed of [
+      'return 8;',
+      'return 120;',
+      'return 8; // 12',
+      'return 8 /* 12 */;',
+      'return 7;\nreturn 12;'
+    ]) {
+      let claims = 0;
+      const finish = () => {
+        claims++;
+        return claim;
+      };
+      const f = fixture(browser, [read('a.ts'), edit('a.ts', 'return 7;', proposed), finish, finish, finish]);
+      const result = await f.send([f.comment('a.ts')]);
+      assert.deepEqual(f.writes, ['a.ts']);
+      assert.ok(f.content('a.ts').includes(proposed));
+      assert.equal(result.runStatus, 'partially_completed', proposed + '\n' + result.content);
+      assert.deepEqual(locations(result), [false]);
+      assert.ok(!result.content.includes(claim));
+      assert.equal(claims, 2, proposed);
+      assert.deepEqual(f.session.checkpoint.reviewProgress.verified, []);
+    }
+  });
+
+  test('18. review comments give a wrong numeric edit one chance to reread and fix the file', async ({
+    browser
+  }) => {
+    let feedback;
+    const f = fixture(browser, [
+      read('a.ts'),
+      edit('a.ts', 'return 7;', 'return 8;'),
+      claim,
+      (messages) => {
+        feedback = messages.at(-1).content;
+        return edit('a.ts', 'return 8;', 'return 12;');
+      },
+      read('a.ts'),
+      edit('a.ts', 'return 8;', 'return 12;'),
+      '已核对返回值。'
+    ]);
+    const result = await f.send([f.comment('a.ts')]);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.match(feedback, /^\[执行器批注核验反馈\]/);
+    assert.match(feedback, /a\.ts/);
+    assert.match(feedback, /12/);
+    assert.ok(!result.content.includes(claim));
+    assert.deepEqual(locations(result), [true]);
+    assert.deepEqual(actions(result), [
+      ['read_file', 'done'],
+      ['edit_file', 'done'],
+      ['edit_file', 'error'],
+      ['read_file', 'done'],
+      ['edit_file', 'done']
+    ]);
+    assert.deepEqual(f.writes, ['a.ts', 'a.ts']);
+    assert.match(f.content('a.ts'), /return 12;/);
+    assert.equal(f.session.checkpoint, undefined);
+  });
+
+  test('18. adjacent numeric review comments keep their own values through a restart', async ({
+    browser
+  }) => {
+    const original = 'return 7;\nreturn 9;';
+    const correct = 'return 12;\nreturn 24;';
+    for (const swapped of [true, false]) {
+      const proposed = swapped ? 'return 24;\nreturn 12;' : 'return 12;\nreturn 8;';
+      const f = fixture(browser, [read('a.ts'), edit('a.ts', original, proposed), claim, claim]);
+      const first = f.comment('a.ts', 'add', undefined, '改成 12', 'return 9;');
+      const second = followingLine(first, { comment: '改成 24' });
+      const result = await f.send([first, second]);
+      assert.equal(result.runStatus, 'partially_completed', result.content);
+      assert.deepEqual(locations(result), [!swapped, false]);
+      assert.deepEqual(f.session.checkpoint.reviewProgress.verified, swapped ? [] : [first.id]);
+      assert.deepEqual(f.writes, ['a.ts']);
+      const overwrite = swapped ? [] : [read('a.ts'), edit('a.ts', proposed, 'return 99;\nreturn 24;')];
+      const repair = swapped ? edit('a.ts', proposed, correct) : edit('a.ts', 'return 8;', 'return 24;');
+      const next = f.restart([...overwrite, read('a.ts'), repair, claim]);
+      next.session.checkpoint.reviewProgress.verified = [first.id, second.id];
+      const done = await next.resume();
+      assert.equal(done.runStatus, 'completed', done.content);
+      if (!swapped) assert.deepEqual(actions(done)[1], ['edit_file', 'error']);
+      assert.deepEqual(locations(done), [true, true]);
+      assert.deepEqual(f.writes, ['a.ts', 'a.ts']);
+      assert.ok(f.content('a.ts').includes(correct));
+      assert.equal(next.session.checkpoint, undefined);
+    }
+  });
+
+  test('18. exact review suggestions block incomplete, misplaced or extra code before writing', async ({
+    browser
+  }) => {
+    const replacement = '  const answer = 12;\n  return answer;';
+    for (const [target, proposed] of [
+      ['return 7;', replacement.trimStart()],
+      ['return 7;', '  const answer = 12;'],
+      ['return 7;', replacement + '\nrunOtherTask();'],
+      ['return 7;', 'return 7;\n' + replacement],
+      ['// end', replacement]
+    ]) {
+      const f = fixture(browser, [read('a.ts'), edit('a.ts', target, proposed), claim, claim]);
+      const note = suggestion(f, 'a.ts', replacement);
+      const before = f.content('a.ts');
+      const result = await f.send([note]);
+      assert.equal(result.runStatus, 'needs_verification', proposed + '\n' + result.content);
+      assert.deepEqual(locations(result), [false]);
+      assert.deepEqual(actions(result), [
+        ['read_file', 'done'],
+        ['edit_file', 'error']
+      ]);
+      assert.ok(!result.content.includes(claim));
+      assert.equal(f.content('a.ts'), before);
+      assert.deepEqual(f.writes, []);
+    }
+  });
+
+  test('18. a rejected suggestion provides feedback, stops after one retry and remains resumable', async ({
+    browser
+  }) => {
+    let error, feedback;
+    const f = fixture(browser, [
+      read('a.ts'),
+      edit('a.ts', 'return 7;', 'return 8;'),
+      (messages) => {
+        error = messages.at(-1).content;
+        return claim;
+      },
+      (messages) => {
+        feedback = messages.at(-1).content;
+        return claim;
+      }
+    ]);
+    const note = suggestion(f);
+    const result = await f.send([note]);
+    assert.equal(result.runStatus, 'needs_verification', result.content);
+    assert.match(error, /批注|替换|建议/);
+    assert.match(feedback, /^\[执行器批注核验反馈\]/);
+    assert.match(feedback, /a\.ts/);
+    assert.ok(feedback.includes(note.replacement), feedback);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.session.checkpoint.reviewProgress.files, []);
+    const forged = f.restart([read('a.ts'), fix('a.ts'), claim]);
+    const source = forged.session.messages.find((msg) => msg.id === forged.session.checkpoint.userMessageId);
+    source.sourceQuotes[0].replacement = 'return 8;';
+    assert.equal((await forged.resume()).runStatus, 'failed');
+    assert.deepEqual(f.writes, []);
+    const next = f.restart([read('a.ts'), fix('a.ts'), claim]);
+    const done = await next.resume();
+    assert.equal(done.runStatus, 'completed', done.content);
+    assert.deepEqual(locations(done), [true]);
+    assert.deepEqual(f.writes, ['a.ts']);
+    assert.match(f.content('a.ts'), /return 12;/);
+  });
+
+  test('18. adjacent exact suggestions reject swapped code and accept a fresh multiline edit', async ({
+    browser
+  }) => {
+    const replacement = '  const answer = 12;\n  return answer;';
+    const following = '  // checked';
+    const original = 'return 7;\n// unchanged';
+    const expected = replacement + '\n' + following;
+    let error;
+    const f = fixture(browser, [
+      read('a.ts'),
+      edit('a.ts', original, following + '\n' + replacement),
+      (messages) => {
+        error = messages.at(-1).content;
+        return read('a.ts');
+      },
+      edit('a.ts', original, expected),
+      claim
+    ]);
+    const first = suggestion(f, 'a.ts', replacement);
+    const second = followingLine(first, { replacement: following });
+    const before = f.content('a.ts');
+    const result = await f.send([first, second]);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.match(error, /批注|替换|建议/);
+    assert.deepEqual(locations(result), [true, true]);
+    assert.deepEqual(actions(result), [
+      ['read_file', 'done'],
+      ['edit_file', 'error'],
+      ['read_file', 'done'],
+      ['edit_file', 'done']
+    ]);
+    assert.deepEqual(f.writes, ['a.ts']);
+    assert.equal(f.content('a.ts'), before.replace(original, expected));
+  });
+
+  test('18. exact review restart preserves an accepted multiline suggestion beside a pending one', async ({
+    browser
+  }) => {
+    const replacement = '  const answer = 12;\n  return answer;';
+    const f = fixture(browser, [read('a.ts'), edit('a.ts', 'return 7;', replacement), claim]);
+    const first = suggestion(f, 'a.ts', replacement);
+    const second = followingLine(first, { replacement: '  // checked' });
+    const before = f.content('a.ts');
+    const result = await f.send([first, second]);
+    assert.equal(result.runStatus, 'partially_completed', result.content);
+    assert.deepEqual(locations(result), [true, false]);
+    assert.deepEqual(f.session.checkpoint.reviewProgress.verified, [first.id]);
+    assert.deepEqual(f.writes, ['a.ts']);
+    const next = f.restart([
+      read('a.ts'),
+      edit('a.ts', replacement + '\n// unchanged', 'return 7;\n' + second.replacement),
+      read('a.ts'),
+      edit('a.ts', '// unchanged', second.replacement),
+      claim
+    ]);
+    const done = await next.resume();
+    assert.equal(done.runStatus, 'completed', done.content);
+    assert.deepEqual(actions(done)[1], ['edit_file', 'error']);
+    assert.deepEqual(locations(done), [true, true]);
+    assert.deepEqual(f.writes, ['a.ts', 'a.ts']);
+    assert.equal(
+      f.content('a.ts'),
+      before.replace('return 7;', replacement).replace('// unchanged', second.replacement)
+    );
+  });
+
+  test('18. exact review suggestions never authorize the same change in an unquoted file', async ({
+    browser
+  }) => {
+    const f = fixture(browser, [read('b.ts'), fix('b.ts'), claim]);
+    const note = suggestion(f);
+    f.comment('b.ts');
+    const result = await f.send([note]);
+    assert.equal(result.runStatus, 'needs_verification', result.content);
+    assert.deepEqual(locations(result), [false]);
+    assert.deepEqual(actions(result), [
+      ['read_file', 'done'],
+      ['edit_file', 'error']
+    ]);
+    assert.deepEqual(f.writes, []);
+    for (const name of ['a.ts', 'b.ts']) assert.match(f.content(name), /return 7;/);
+  });
+
+  test('18. one incorrect suggestion blocks an approved patch across files until fresh approval', async ({
+    browser
+  }) => {
+    const wrong = patch('a.ts', 'b.ts');
+    const corrected = patch('a.ts', 'b.ts');
+    corrected[0][1].patch = corrected[0][1].patch.replace(
+      'return 12;\n*** End Patch',
+      'return 24;\n*** End Patch'
+    );
+    for (const allowCorrection of [true, false]) {
+      const approvals = [];
+      const f = fixture(
+        browser,
+        [
+          read('a.ts'),
+          read('b.ts'),
+          wrong,
+          claim,
+          read('a.ts'),
+          corrected,
+          read('b.ts'),
+          allowCorrection ? corrected : [...corrected, ...fix('a.ts')],
+          claim
+        ],
+        (approval) => {
+          if (!approval.patchText) return;
+          approvals.push(approval.patchText);
+          return approvals.length === 1 || allowCorrection;
+        }
+      );
+      const result = await f.send([suggestion(f), suggestion(f, 'b.ts', 'return 24;')], request, 'safe_code');
+      assert.deepEqual(approvals, [wrong[0][1].patch, corrected[0][1].patch]);
+      assert.deepEqual(actions(result), [
+        ['read_file', 'done'],
+        ['read_file', 'done'],
+        ['apply_patch', 'error'],
+        ['read_file', 'done'],
+        ['apply_patch', 'error'],
+        ['read_file', 'done'],
+        ['apply_patch', allowCorrection ? 'done' : 'error']
+      ]);
+      if (allowCorrection) {
+        assert.equal(result.runStatus, 'completed', result.content);
+        assert.deepEqual(locations(result), [true, true]);
+        assert.deepEqual(f.writes, ['a.ts', 'b.ts']);
+        assert.match(f.content('a.ts'), /return 12;/);
+        assert.match(f.content('b.ts'), /return 24;/);
+      } else {
+        assert.equal(result.runStatus, 'needs_verification', result.content);
+        assert.match(result.content, /本轮已停止/);
+        assert.deepEqual(f.writes, []);
+        for (const name of ['a.ts', 'b.ts']) assert.match(f.content(name), /return 7;/);
+      }
+    }
+  });
+
+  test('18. a passing suite on the wrong value expires and must run on the correction', async ({
+    browser
+  }) => {
+    const verify = [['verify_project', { action: 'verify', checks: ['test'] }]];
+    const f = fixture(browser, [
+      read('a.ts'),
+      edit('a.ts', 'return 7;', 'return 8;'),
+      verify,
+      claim,
+      read('a.ts'),
+      edit('a.ts', 'return 8;', 'return 12;'),
+      claim,
+      (messages) => {
+        assert.match(messages.at(-1).content, /工程检查/);
+        return verify;
+      },
+      '本次修改已通过核验。'
+    ]);
+    fs.writeFileSync(
+      f.file('package.json'),
+      JSON.stringify({ name: 'inline-test', scripts: { test: 'node check.cjs' } })
+    );
+    fs.writeFileSync(
+      f.file('check.cjs'),
+      [
+        "const fs = require('node:fs');",
+        "const [line] = fs.readFileSync('a.ts','utf8').match(/^return \\d+;$/m);",
+        "fs.appendFileSync('checks.txt', line + '\\n');",
+        "require('node:assert/strict').match(line, /^return \\d+;$/);"
+      ].join('\n')
+    );
+    const result = await f.send([f.comment('a.ts')], '请按批注修改代码，并运行 npm test。', 'safe_code');
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(f.content('checks.txt'), 'return 8;\nreturn 12;\n');
+    assert.deepEqual(locations(result), [true]);
+    assert.equal(result.projectChecks.find((row) => row.label === '自动化测试')?.status, 'passed');
+    assert.deepEqual(f.writes, ['a.ts', 'a.ts']);
+    assert.ok(!result.content.includes(claim));
+  });
+
+  test('18. a replacement in a discussion is only quoted, even if it contains commands', async ({
+    browser
+  }) => {
+    const replacement = '  // /image @file:never-open.txt\n  return 12;';
+    let input, tools;
+    const f = fixture(browser, [
+      (messages, specs) => {
+        input = messages.find(
+          (msg) => msg.role === 'user' && msg.content.includes('never-open.txt')
+        )?.content;
+        tools = specs.map((spec) => spec.function.name);
+        return '这项建议会把返回值改成 12。';
+      }
+    ]);
+    const result = await f.send([suggestion(f, 'a.ts', replacement)], '只讨论批注，不要修改。', 'safe_code');
+    assert.equal(result.runStatus, 'answered', result.content);
+    const [quoted] = JSON.parse(input.split('\n').find((line) => line.includes('never-open.txt')));
+    assert.equal(quoted.replacement, replacement);
+    assert.equal(quoted.text, 'return 7;');
+    assert.ok(!input.includes(f.hidden));
+    for (const tool of ['edit_file', 'apply_patch', 'write_file', 'run_shell', 'verify_project']) {
+      assert.ok(!tools.includes(tool), tool);
+    }
+    assert.deepEqual(f.writes, []);
+  });
 
   test('18. review restart reopens the waiting queue job under its original execution ID', async ({
     browser
