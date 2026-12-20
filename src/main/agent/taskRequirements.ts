@@ -338,6 +338,9 @@ export async function assessTaskRequirements(
     checks.flatMap((check, index) => (check.type === 'file_output' && results[index] ? [check.path] : []))
   );
   const label = (file: string) => path.relative(workspace, file);
+  const tabCheck = receipts.find(
+    (record) => record.kind === 'submit' && record.key === 'handed-off-tab' && record.receipt?.confirmed
+  )?.receipt?.check;
   return [
     ...requirements.outputs.map((check) => ({
       label: '交付 ' + label(check.path),
@@ -367,6 +370,9 @@ export async function assessTaskRequirements(
           }
         : {
             label: kind === 'submit' ? '核对提交或发送结果' : '核对上传结果',
+            ...(kind === 'submit' && tabCheck?.type === 'page_text'
+              ? { pageReceipt: { origin: tabCheck.url, text: tabCheck.expected } }
+              : {}),
             passed: receipts.some((receipt) => receipt.kind === kind && receipt.receipt?.confirmed)
           }
     )

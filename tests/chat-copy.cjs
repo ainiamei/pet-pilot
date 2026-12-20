@@ -485,6 +485,22 @@ async function checkDeliveryResults(wc, js) {
     assert.match(pending.list[3], /<img src=x> 缺少指定文字/);
     assert.doesNotMatch(pending.html, /private|<img /);
     assert.ok(pending.open && pending.fits, theme);
+    const pageReceipt = { origin: 'https://example.test', text: '订单已确认 <img src=x> ' + 'X'.repeat(160) };
+    const check = { label: '核对提交或发送结果', passed: true, pageReceipt };
+    const proof = await show('completed', [check]);
+    assert.match(proof.summary, /已核对网页回执/);
+    assert.ok(proof.list[0].includes(pageReceipt.origin + pageReceipt.text));
+    assert.doesNotMatch(proof.html, /<img /);
+    await js("document.querySelector('.delivery-checks summary').click()");
+    assert.ok(
+      await js(`(() => {
+      const line = document.querySelector('.delivery-page-receipt bdi:last-child');
+      return getComputedStyle(line).userSelect === 'text' && line.scrollWidth <= line.clientWidth &&
+        line.getBoundingClientRect().right <= innerWidth;
+    })()`)
+    );
+    const disputed = await show('needs_verification', [{ ...check, passed: false }]);
+    assert.doesNotMatch(disputed.html, /已核对网页回执|订单已确认/);
   }
   const awaiting = await show('running', initial, true);
   assert.match(awaiting.summary, /需补齐 2 份文件，等待审批/);

@@ -8,6 +8,8 @@ const path = require('node:path');
 const { setTimeout: wait } = require('node:timers/promises');
 const { buildSync } = require('esbuild');
 
+const receipt = 'Fixture receipt';
+
 async function until(read, timeout = 10000, stage = 'Chrome fixture') {
   const stop = Date.now() + timeout;
   let lastError;
@@ -37,11 +39,16 @@ class DevTools {
       }
     });
   }
-  async ready() { await until(() => this.sock.readyState === WebSocket.OPEN); }
+  async ready() {
+    await until(() => this.sock.readyState === WebSocket.OPEN);
+  }
   async call(method, params = {}, sessionId) {
     const id = ++this.serial;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.waiting.delete(id); reject(new Error(method + ' timed out')); }, 12000);
+      const timer = setTimeout(() => {
+        this.waiting.delete(id);
+        reject(new Error(method + ' timed out'));
+      }, 12000);
       this.waiting.set(id, (result) => {
         clearTimeout(timer);
         if (result.error) reject(new Error(result.error.message));
@@ -51,8 +58,13 @@ class DevTools {
     });
   }
   async eval(session, expression) {
-    const result = await this.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, session);
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+    const result = await this.call(
+      'Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise: true },
+      session
+    );
+    if (result.exceptionDetails)
+      throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
     return result.result.value;
   }
   async attach(targetId) {
@@ -68,26 +80,68 @@ async function run() {
   let browser;
   let devtools;
   let handoff;
+  const receiptVisits = [];
   const server = createServer((req, res) => {
     const route = new URL(req.url, 'http://fixture').pathname;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (route === '/login') {
-      return res.end('<input type="password" aria-label="Login"><button onclick="location.href=\'/north\'">Sign in</button>');
+      return res.end(
+        '<input type="password" aria-label="Login"><button onclick="location.href=\'/north\'">Sign in</button>'
+      );
+    }
+    const navigation = /^\/(outgoing|issued)\/(same|changed)$/.exec(route);
+    if (navigation) {
+      const [, page, scenario] = navigation;
+      const issued = page === 'issued';
+      const account = issued && scenario === 'changed' ? 'south' : 'north';
+      if (issued) receiptVisits.push(route);
+      // Keep the account caption identical across both documents. Only the ID can disambiguate it.
+      return res.end(`<!doctype html>
+        <span aria-label="Current account" data-account-id="${account}">Office</span>
+        ${issued ? `<p role="status">${receipt}</p>` : `<a href="/issued/${scenario}">Open confirmation</a>`}`);
     }
     const account = route === '/south' ? 'south' : 'north';
-    return res.end(`<h1>Workspace</h1><select aria-label="Account">
+    return res.end(`<!doctype html><h1>Workspace</h1><form>
+      <select aria-label="Account" name="account">
       <option value="north" ${account === 'north' ? 'selected' : ''}>Same account label</option>
       <option value="south" ${account === 'south' ? 'selected' : ''}>Same account label</option></select>
-      <button id="send">Send one report</button><p id="status">Waiting</p>
-      <button id="identity" aria-label="当前账号" value="private-id">North Office</button>
-      <input id="draft" aria-label="Draft">
+      <button id="send">Send one report</button>
+      <button type="button" id="identity" aria-label="当前账号" value="private-id">North Office</button>
+      <input id="draft" name="draft" aria-label="Draft">
       <span data-recipient="original" aria-label="收件人">Recipient Green</span>
+      </form>
+      <p id="status" role="status">Waiting</p>
       <input aria-label="Account one-time code" autocomplete="one-time-code" value="private-code" hidden>
-      <script>window.sends=0; document.querySelector('#send').onclick=()=>{window.sends++; document.querySelector('#status').textContent='Fixture receipt';};</script>`);
+      <input id="filter" aria-label="Filter">
+      <button type="button" style="display:block" id="history">History</button>
+      <script>
+        window.events = { clicks: 0, writes: 0, submissions: [] };
+        // Observe the page's events, even when a control is replaced in place.
+        document.addEventListener('click', event => {
+          if (event.target.id === 'send') window.events.clicks++;
+        });
+        document.addEventListener('input', event => {
+          if (event.target.id === 'draft') window.events.writes++;
+        });
+        document.addEventListener('submit', event => {
+          event.preventDefault();
+          window.events.submissions.push(Object.fromEntries(new FormData(event.target)));
+          // Matching text in page chrome or controls arrives before the real response.
+          const message = ${JSON.stringify(receipt)};
+          document.title = message;
+          document.querySelector('#filter').value = message;
+          document.querySelector('#history').textContent = message;
+          window.finish = () => { document.querySelector('#status').textContent = message; };
+        });
+      </script>`);
   });
   try {
-    buildSync({ entryPoints: [path.join(root, 'src/main/drivers/tabHandoff.ts')],
-      outfile: file, platform: 'node', bundle: true });
+    buildSync({
+      entryPoints: [path.join(root, 'src/main/drivers/tabHandoff.ts')],
+      outfile: file,
+      platform: 'node',
+      bundle: true
+    });
     const { TabHandoff } = require(file);
     const sessions = [];
     handoff = new TabHandoff(() => {
@@ -113,7 +167,10 @@ async function run() {
       ],
       { stdio: 'ignore' }
     );
-    const port = await until(async () => (await readFile(path.join(scratch, 'DevToolsActivePort'), 'utf8')).split('\n')[0], 25000);
+    const port = await until(
+      async () => (await readFile(path.join(scratch, 'DevToolsActivePort'), 'utf8')).split('\n')[0],
+      25000
+    );
     const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
     devtools = new DevTools(version.webSocketDebuggerUrl);
     await devtools.ready();
@@ -131,97 +188,234 @@ async function run() {
       'PetPilot extension worker'
     );
     console.log(`PetPilot extension worker ready after ${Date.now() - started}ms`);
-    const popupTarget = await devtools.call('Target.createTarget', { url: new URL('/popup.html', worker.url).href });
+    const popupTarget = await devtools.call('Target.createTarget', {
+      url: new URL('/popup.html', worker.url).href
+    });
     const popup = await devtools.attach(popupTarget.targetId);
     await until(() => devtools.eval(popup, 'document.readyState === "complete"'));
     const open = async (route) => {
       const { targetId } = await devtools.call('Target.createTarget', { url: origin + route });
       const session = await devtools.attach(targetId);
-      await until(() => devtools.eval(session, 'document.readyState === "complete" && location.href === ' + JSON.stringify(origin + route)));
-      const tab = await devtools.eval(popup, `chrome.tabs.query({url: ${JSON.stringify(origin + route)}}).then(([t])=>t.id)`);
+      await until(() =>
+        devtools.eval(
+          session,
+          'document.readyState === "complete" && location.href === ' + JSON.stringify(origin + route)
+        )
+      );
+      const tab = await devtools.eval(
+        popup,
+        `chrome.tabs.query({url: ${JSON.stringify(origin + route)}}).then(([t])=>t.id)`
+      );
       await devtools.call('Target.activateTarget', { targetId });
-      const grant = await devtools.eval(popup, `chrome.runtime.sendMessage(${JSON.stringify({ action: 'grant', tab, code })})`);
+      const grant = await devtools.eval(
+        popup,
+        `chrome.runtime.sendMessage(${JSON.stringify({ action: 'grant', tab, code })})`
+      );
       assert.equal(grant?.ok, true, grant?.error);
       return { targetId, session, id: sessions.at(-1) };
     };
-    const activate = async ({ targetId }) => { await devtools.call('Target.activateTarget', { targetId }); await wait(180); };
-    const command = (grant, action, ref, proof) =>
-      handoff.run(grant.id, { action, ref, proof }, AbortSignal.timeout(10000));
+    const activate = async ({ targetId }) => {
+      await devtools.call('Target.activateTarget', { targetId });
+      await wait(180);
+    };
+    const command = (grant, request) => handoff.run(grant.id, request, AbortSignal.timeout(10000));
+    const snapshot = (grant) => command(grant, { action: 'snapshot' });
+    const inspectSend = (grant) => command(grant, { action: 'inspect', ref: 't2', receipt });
+    const fresh = async (grant) => {
+      const result = await snapshot(grant);
+      assert.match(result.text, /@t2 button Send one report/);
+      const approval = await inspectSend(grant);
+      assert.ok(approval.proof, approval.text);
+      assert.match(approval.receiptId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+      assert.notEqual(approval.proof, approval.receiptId);
+      return approval;
+    };
+    const click = (grant, { proof, receiptId }, expected = receipt) =>
+      command(grant, { action: 'click_ref', ref: 't2', proof, receipt: expected, receiptId });
+    const review = (grant, { receiptId }) => command(grant, { action: 'snapshot', receipt, receiptId });
     const north = await open('/north');
     const south = await open('/south');
+    const onNorth = (expression) => devtools.eval(north.session, expression);
+    const editPage = (edit, value) => onNorth(`(${edit})(${JSON.stringify(value)})`);
+    const none = { clicks: 0, writes: 0, submissions: [] };
     await activate(north);
-    const fresh = async (grant) => {
-      const result = await command(grant, 'snapshot');
-      assert.match(result.text, /@t2 button Send one report/);
-      return (await command(grant, 'inspect', 't2')).proof;
-    };
     const northProof = await fresh(north);
-    assert.ok(northProof);
-    assert.match((await command(north, 'inspect', 't2')).text, /north/);
+    assert.match(northProof.text, /north/);
     await activate(south);
-    assert.equal((await command(north, 'click_ref', 't2', northProof)).blocked, true);
-    await fresh(south);
-    assert.match((await command(south, 'inspect', 't2')).text, /south/);
-    assert.equal(await devtools.eval(south.session, 'window.sends'), 0);
+    assert.equal((await click(north, northProof)).notExecuted, true);
+    const southProof = await fresh(south);
+    assert.match(southProof.text, /south/);
+    assert.notEqual(northProof.receiptId, southProof.receiptId);
+    assert.deepEqual(await devtools.eval(south.session, 'window.events'), none);
     await activate(north);
-    assert.equal((await command(north, 'click_ref', 't2', northProof)).blocked, true);
+    assert.equal((await click(north, northProof)).notExecuted, true);
     const proof = await fresh(north);
-    await devtools.eval(north.session, 'document.querySelector("select").value="south"');
-    assert.equal((await command(north, 'click_ref', 't2', proof)).blocked, true);
-    assert.equal(await devtools.eval(north.session, 'window.sends'), 0);
+    await onNorth('document.querySelector("select").value="south"');
+    assert.equal((await click(north, proof)).notExecuted, true);
+    await onNorth('document.querySelector("select").value="north"');
     const beforeSwitch = await fresh(north);
-    await devtools.eval(north.session, 'document.querySelector("#identity").textContent="South Office"');
-    const switched = await command(north, 'click_ref', 't2', beforeSwitch);
+    await onNorth('document.querySelector("#identity").textContent="South Office"');
+    const switched = await click(north, beforeSwitch);
     assert.equal(switched.notExecuted, true, 'A fixed aria-label must not mask an account change');
-    assert.equal(await devtools.eval(north.session, 'window.sends'), 0);
-    await command(north, 'snapshot');
-    await devtools.eval(north.session, 'document.querySelector("#identity").textContent="West Office"');
-    const stale = await command(north, 'inspect', 't2');
+    await snapshot(north);
+    await onNorth('document.querySelector("#identity").textContent="West Office"');
+    const stale = await inspectSend(north);
     assert.equal(stale.notExecuted, true, 'A changed account requires a new observation before approval');
     assert.equal(stale.proof, undefined);
-    await command(north, 'snapshot');
-    const draft = await command(north, 'inspect', 't4');
+    await snapshot(north);
+    const inspectDraft = () => command(north, { action: 'inspect', ref: 't4' });
+    const fill = ({ proof }) =>
+      command(north, { action: 'fill_ref', ref: 't4', proof, text: 'private draft' });
+    const draft = await inspectDraft();
     assert.match(draft.text, /West Office/);
     assert.match(draft.text, /Recipient Green/);
     assert.doesNotMatch(draft.text, /private-id|private-code/);
     assert.ok(draft.proof);
     assert.doesNotMatch(draft.proof, /West Office|Recipient Green|private-code/);
-    await devtools.eval(
-      north.session,
-      'document.querySelector("[data-recipient]").dataset.recipient="different"'
-    );
-    const rejected = await handoff.run(
-      north.id,
-      { action: 'fill_ref', ref: 't4', proof: draft.proof, text: 'private draft' },
-      AbortSignal.timeout(10000)
-    );
-    assert.equal(rejected.notExecuted, true);
-    assert.equal(await devtools.eval(north.session, 'document.querySelector("#draft").value'), '');
-    const beforeReplacement = await fresh(north);
-    await devtools.eval(
-      north.session,
-      'const id = document.querySelector("#identity"); id.replaceWith(id.cloneNode(true))'
-    );
-    assert.equal((await command(north, 'click_ref', 't2', beforeReplacement)).notExecuted, true);
-    assert.equal(await devtools.eval(north.session, 'window.sends'), 0);
+    await onNorth('document.querySelector("[data-recipient]").dataset.recipient="different"');
+    assert.equal((await fill(draft)).notExecuted, true);
+    assert.equal(await onNorth('document.querySelector("#draft").value'), '');
+    for (const id of ['identity', 'send']) {
+      const beforeReplacement = await fresh(north);
+      await editPage((key) => {
+        const node = document.getElementById(key);
+        node.replaceWith(node.cloneNode(true));
+      }, id);
+      assert.equal((await click(north, beforeReplacement)).notExecuted, true, 'Replaced ' + id);
+    }
+    assert.deepEqual(await onNorth('window.events'), none);
     console.log('PASS identity changes before inspection and dispatch prevent both clicks and draft writes');
+
+    await snapshot(north);
+    const approvedDraft = await inspectDraft();
+    assert.ok(approvedDraft.proof);
+    assert.equal((await fill(approvedDraft)).blocked, false);
+    assert.equal((await fill(approvedDraft)).notExecuted, true, 'A fill proof may only be used once');
+    assert.equal(await onNorth('document.querySelector("#draft").value'), 'private draft');
+
+    const changed = await fresh(north);
+    await onNorth('document.querySelector("#draft").value="edited while waiting"');
+    assert.equal((await click(north, changed)).notExecuted, true, 'The approved form payload changed');
+    await onNorth('document.querySelector("#draft").value="private draft"');
+    const obstructed = await fresh(north);
+    await editPage(() => {
+      const overlay = document.createElement('div');
+      overlay.id = 'overlay';
+      overlay.style.cssText = 'position:fixed;inset:0;background:white;z-index:100';
+      document.body.append(overlay);
+    });
+    assert.equal((await click(north, obstructed)).notExecuted, true, 'The target is covered');
+    await onNorth('document.querySelector("#overlay").remove()');
+
+    // This line is below the snapshot excerpt. Inspect must check the whole page.
+    await editPage((text) => {
+      const old = document.createElement('div');
+      old.id = 'old';
+      old.innerText = 'x'.repeat(4400) + '\n' + text;
+      document.body.append(old);
+    }, receipt);
+    assert.ok(await onNorth('document.body.innerText.indexOf("Fixture receipt") > 4200'));
+    assert.doesNotMatch((await snapshot(north)).text, /Fixture receipt/);
+    const old = await inspectSend(north);
+    assert.equal(old.notExecuted, true, 'An earlier receipt beyond the excerpt must prevent approval');
+    assert.equal(old.proof, undefined);
+    await onNorth('document.querySelector("#old").remove()');
+
+    const early = await fresh(north);
+    await editPage((text) => {
+      const early = document.createElement('p');
+      early.id = 'early';
+      early.textContent = text;
+      document.body.append(early);
+    }, receipt);
+    assert.equal((await click(north, early)).notExecuted, true, 'The receipt appeared before dispatch');
+    assert.equal((await review(north, early)).receiptId, undefined, 'Page text alone cannot prove a click');
+    await onNorth('document.querySelector("#early").remove()');
+    const mixed = await fresh(north);
+    assert.equal((await click(north, { ...mixed, receiptId: southProof.receiptId })).notExecuted, true);
+    const redirected = await fresh(north);
+    assert.equal((await click(north, redirected, 'Different receipt')).notExecuted, true);
+    assert.deepEqual(await onNorth('window.events'), { ...none, writes: 1 });
+    console.log('PASS changed drafts, covered targets and pre-existing receipts block dispatch');
+
     const correct = await fresh(north);
-    assert.equal((await command(north, 'click_ref', 't2', correct)).blocked, false);
+    assert.equal((await click(north, correct)).blocked, false);
+    assert.equal((await click(north, correct)).notExecuted, true, 'An approval may only be used once');
+    const waiting = await review(north, correct);
+    assert.match(waiting.text, /Fixture receipt/);
+    assert.equal(waiting.receiptId, undefined, 'A title, input value or button is not a receipt');
+    await onNorth('window.finish()');
     assert.equal(
-      (await command(north, 'click_ref', 't2', correct)).notExecuted,
-      true,
-      'An approval may only be used once'
+      (await review(north, southProof)).receiptId,
+      undefined,
+      'A different action cannot claim this receipt'
     );
-    assert.match((await command(north, 'snapshot')).text, /Fixture receipt/);
-    assert.equal(await devtools.eval(north.session, 'window.sends'), 1);
-    console.log('PASS actual Chrome extension isolates same-site accounts, rejects tab switching and binds dispatch to fresh proof');
+    for (let read = 1; read <= 2; read++) {
+      const result = await review(north, correct);
+      assert.equal(result.blocked, false, result.text);
+      assert.equal(result.receiptId, correct.receiptId, 'Original receipt read ' + read);
+    }
+    await onNorth('document.querySelector("select").value="south"');
+    assert.equal(
+      (await review(north, correct)).receiptId,
+      undefined,
+      'An account switch must invalidate the receipt'
+    );
+    assert.deepEqual(await onNorth('window.events'), {
+      clicks: 1,
+      writes: 1,
+      submissions: [{ account: 'north', draft: 'private draft' }]
+    });
+    console.log(
+      'PASS actual Chrome extension isolates same-site accounts, rejects tab switching and binds dispatch to fresh proof'
+    );
+    console.log(
+      'PASS the original action recovers its receipt twice with one write, one click and one submission'
+    );
 
     const login = await open('/login');
-    assert.equal((await command(login, 'snapshot')).login, true);
+    assert.equal((await snapshot(login)).login, true);
     await devtools.eval(login.session, 'document.querySelector("button").click()');
-    await until(() => devtools.eval(login.session, 'document.readyState==="complete" && location.pathname==="/north"'));
-    assert.match((await command(login, 'snapshot')).text, /Send one report/);
+    await until(() =>
+      devtools.eval(login.session, 'document.readyState==="complete" && location.pathname==="/north"')
+    );
+    assert.match((await snapshot(login)).text, /Send one report/);
     console.log('PASS login handoff resumes with the original authorized tab');
+
+    for (const scenario of ['same', 'changed']) {
+      const tab = await open('/outgoing/' + scenario);
+      const destination = origin + '/issued/' + scenario;
+      const identity = () =>
+        devtools.eval(tab.session, 'document.querySelector("[data-account-id]").dataset.accountId');
+      assert.equal(await identity(), 'north');
+      assert.equal(await devtools.eval(tab.session, 'document.querySelector("a").href'), destination);
+      assert.match((await snapshot(tab)).text, /@t1 a Open confirmation/);
+      const approval = await command(tab, { action: 'inspect', ref: 't1', receipt });
+      assert.ok(approval.proof && approval.receiptId, approval.text);
+      const sent = await command(tab, {
+        action: 'click_ref',
+        ref: 't1',
+        receipt,
+        receiptId: approval.receiptId,
+        proof: approval.proof
+      });
+      assert.equal(sent.blocked, false, sent.text);
+      await until(() =>
+        devtools.eval(
+          tab.session,
+          'document.readyState === "complete" && location.href === ' + JSON.stringify(destination)
+        )
+      );
+      assert.equal(await identity(), scenario === 'same' ? 'north' : 'south');
+      const result = await review(tab, approval);
+      assert.equal(result.blocked, false, result.text);
+      assert.match(result.text, /Fixture receipt/);
+      assert.equal(result.receiptId, scenario === 'same' ? approval.receiptId : undefined);
+    }
+    assert.deepEqual(receiptVisits, ['/issued/same', '/issued/changed']);
+    console.log(
+      'PASS same-origin navigation binds the visible receipt to the approved destination and account'
+    );
   } finally {
     handoff?.close();
     server.close();
@@ -235,4 +429,7 @@ async function run() {
   }
 }
 
-run().catch((error) => { console.error(error); process.exitCode = 1; });
+run().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

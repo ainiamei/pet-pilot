@@ -3,3 +3,4 @@
 *.cjs text eol=lf
 *.mjs text eol=lf
 *.css text eol=lf
+resources/tab-extension/*.js text eol=lf

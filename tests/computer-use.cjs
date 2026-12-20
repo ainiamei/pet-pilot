@@ -1824,6 +1824,7 @@ test('10. clicking Continue resumes the saved workflow before asking the model t
 });
 
 require('./browser-binding.cjs')({ test, currentContents, orchestrate, findRef, status });
+require('./handoff-receipts.cjs')({ test, orchestrate });
 
 test('11. approval shows live account and recipient, then refuses a changed destination', async ({ browser, origin }) => {
   const url = origin + '/approval';

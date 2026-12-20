@@ -1,18 +1,45 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
-type Command = { action: 'snapshot' | 'inspect' | 'fill_ref' | 'click_ref'; ref?: string; text?: string; proof?: string };
-type Reply = { text: string; proof?: string; blocked?: boolean; login?: boolean; notExecuted?: boolean };
+type Command = {
+  action: 'snapshot' | 'inspect' | 'fill_ref' | 'click_ref';
+  ref?: string;
+  text?: string;
+  proof?: string;
+  receipt?: string;
+  receiptId?: string;
+};
+type Reply = {
+  text: string;
+  proof?: string;
+  receiptId?: string;
+  effect?: 'submit' | 'navigate' | 'click';
+  blocked?: boolean;
+  login?: boolean;
+  notExecuted?: boolean;
+};
 type Pending = { id: string; command: Command; sent: boolean; finish: (value?: Reply) => void };
-type Grant = { token: string; extension: string; origin: string; tab: number; touched: number; pending?: Pending };
+type Grant = {
+  token: string;
+  extension: string;
+  origin: string;
+  tab: number;
+  touched: number;
+  pending?: Pending;
+};
 const port = 43782;
 const secret = () => randomBytes(32).toString('hex');
 const extensionOrigin = /^chrome-extension:\/\/[a-p]{32}$/;
 const limit = 192 * 1024;
 
 function equals(actual: unknown, expected?: string) {
-  return typeof actual === 'string' && expected && actual.length === expected.length &&
-    Buffer.byteLength(actual) === expected.length && timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+  return (
+    typeof actual === 'string' &&
+    expected &&
+    actual.length === expected.length &&
+    Buffer.byteLength(actual) === expected.length &&
+    timingSafeEqual(Buffer.from(actual), Buffer.from(expected))
+  );
 }
 
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -51,7 +78,9 @@ export class TabHandoff {
     return this.pairing.token;
   }
 
-  origin(sessionId: string) { return this.grants.get(sessionId)?.origin; }
+  origin(sessionId: string) {
+    return this.grants.get(sessionId)?.origin;
+  }
 
   revoke() {
     this.pairing = undefined;
@@ -59,12 +88,16 @@ export class TabHandoff {
     this.grants.clear();
   }
 
-  close() { this.revoke(); this.server?.close(); }
+  close() {
+    this.revoke();
+    this.server?.close();
+  }
 
   async run(sessionId: string, command: Command, signal: AbortSignal): Promise<Reply> {
     signal.throwIfAborted();
     const grant = this.grants.get(sessionId);
-    if (!grant || Date.now() - grant.touched > 90_000) throw new Error('浏览器接管已离线。请在原标签页重新授权。');
+    if (!grant || Date.now() - grant.touched > 90_000)
+      throw new Error('浏览器接管已离线。请在原标签页重新授权。');
     if (grant.pending) throw new Error('该标签页正在执行另一个动作。');
     return new Promise((resolve, reject) => {
       const finish = (reply?: Reply) => {
@@ -84,8 +117,11 @@ export class TabHandoff {
   private async handle(req: IncomingMessage, res: ServerResponse) {
     const origin = req.headers.origin ?? '';
     const send = (code: number, data: unknown) => {
-      res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
-        ...(extensionOrigin.test(origin) ? { 'Access-Control-Allow-Origin': origin } : {}) });
+      res.writeHead(code, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        ...(extensionOrigin.test(origin) ? { 'Access-Control-Allow-Origin': origin } : {})
+      });
       res.end(JSON.stringify(data));
     };
     if (req.headers.host !== `127.0.0.1:${port}` || !extensionOrigin.test(origin)) return send(403, {});
@@ -99,20 +135,34 @@ export class TabHandoff {
     const token = req.headers.authorization?.replace(/^Bearer /, '');
     try {
       if (req.url === '/claim') {
-        if (!this.pairing || Date.now() > this.pairing.expires || !equals(token, this.pairing.token)) return send(401, {});
+        if (!this.pairing || Date.now() > this.pairing.expires || !equals(token, this.pairing.token))
+          return send(401, {});
         const input = await body(req);
         const url = new URL(String(input.origin ?? ''));
-        if (!['http:', 'https:'].includes(url.protocol) || url.origin !== input.origin || !Number.isInteger(input.tab) ||
-            Number(input.tab) < 0 || this.grants.size >= 12) return send(400, {});
+        if (
+          !['http:', 'https:'].includes(url.protocol) ||
+          url.origin !== input.origin ||
+          !Number.isInteger(input.tab) ||
+          Number(input.tab) < 0 ||
+          this.grants.size >= 12
+        )
+          return send(400, {});
         const sessionId = this.openSession(url.origin);
-        const grant = { token: secret(), extension: origin, origin: url.origin, tab: Number(input.tab), touched: Date.now() };
+        const grant = {
+          token: secret(),
+          extension: origin,
+          origin: url.origin,
+          tab: Number(input.tab),
+          touched: Date.now()
+        };
         this.grants.set(sessionId, grant);
         return send(200, { sessionId, token: grant.token });
       }
       const input = await body(req);
       const id = typeof input.sessionId === 'string' ? input.sessionId : '';
       const grant = this.grants.get(id);
-      if (!grant || grant.extension !== origin || !equals(token, grant.token) || input.tab !== grant.tab) return send(401, {});
+      if (!grant || grant.extension !== origin || !equals(token, grant.token) || input.tab !== grant.tab)
+        return send(401, {});
       grant.touched = Date.now();
       if (req.url === '/revoke') {
         this.grants.delete(id);
@@ -128,9 +178,31 @@ export class TabHandoff {
       if (req.url === '/result') {
         const pending = grant.pending;
         if (!pending?.sent || pending.id !== input.id || typeof input.text !== 'string') return send(409, {});
-        pending.finish({ text: input.text.slice(0, 14000),
+        const { action, receipt, receiptId } = pending.command;
+        const acceptsReceipt =
+          receipt &&
+          (action === 'inspect' || (action === 'snapshot' && receiptId && receiptId === input.receiptId));
+        pending.finish({
+          text: input.text.slice(0, 14000),
+          effect:
+            action === 'inspect' &&
+            (input.effect === 'submit' || input.effect === 'navigate' || input.effect === 'click')
+              ? input.effect
+              : undefined,
+          receiptId:
+            acceptsReceipt &&
+            !input.blocked &&
+            !input.notExecuted &&
+            !input.login &&
+            typeof input.receiptId === 'string' &&
+            /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(input.receiptId)
+              ? input.receiptId
+              : undefined,
           proof: typeof input.proof === 'string' ? input.proof.slice(0, 8192) : undefined,
-          blocked: input.blocked === true, login: input.login === true, notExecuted: input.notExecuted === true });
+          blocked: input.blocked === true,
+          login: input.login === true,
+          notExecuted: input.notExecuted === true
+        });
         return send(200, {});
       }
       return send(404, {});

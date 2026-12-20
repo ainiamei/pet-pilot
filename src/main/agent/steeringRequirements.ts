@@ -19,7 +19,7 @@ interface Amendment {
 
 type ActionHistory = Pick<
   TaskCheckpoint,
-  'browserEffects' | 'imDispatches' | 'handedOffAction' | 'weChatDispatch'
+  'browserEffects' | 'imDispatches' | 'handedOffAction' | 'handedOffReceipts' | 'weChatDispatch'
 >;
 type Withdrawal = 'submit' | 'send' | 'message' | 'draft';
 
@@ -75,7 +75,9 @@ function retireActions(requirements: TaskRequirements, withdrawn: Set<Withdrawal
   requirements.effects = requirements.effects.filter((kind) => {
     if (kind === 'submit' && submit)
       return Boolean(
-        history?.handedOffAction || history?.browserEffects?.some((entry) => entry.kind === kind)
+        history?.handedOffAction ||
+        history?.handedOffReceipts?.some((item) => item.submit) ||
+        history?.browserEffects?.some((entry) => entry.kind === kind)
       );
     if (kind === 'message' && send) return Boolean(dispatched.length || history?.weChatDispatch);
     return true;

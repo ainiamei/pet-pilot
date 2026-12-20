@@ -40,6 +40,7 @@ function summarizeRepairs(checks: readonly RequirementResult[], running: boolean
 export function DeliveryChecks({ checks, running, awaitingApproval }: DeliveryChecksProps) {
   if (!checks?.length) return null;
   const passed = checks.filter((item) => item.passed).length;
+  const hasReceipt = checks.some((item) => item.passed && item.pageReceipt);
   const { pending, verified, incomplete } = summarizeRepairs(checks, running);
   const unresolved = passed !== checks.length || pending > 0 || incomplete > 0;
   return (
@@ -56,6 +57,7 @@ export function DeliveryChecks({ checks, running, awaitingApproval }: DeliveryCh
             </strong>
           )}
           {verified > 0 && <strong data-state="passed">已补齐 {verified} 份文件</strong>}
+          {hasReceipt && <strong data-state="passed">已核对网页回执</strong>}
           {incomplete > 0 && <strong data-state="incomplete">{incomplete} 份文件仍待处理</strong>}
         </span>
         <WorkbenchIcon name="down" />
@@ -72,6 +74,12 @@ export function DeliveryChecks({ checks, running, awaitingApproval }: DeliveryCh
                 {item.passed ? '已核验' : active ? pendingLabel : item.repair ? '待处理' : '待核验'}
               </span>
               {!item.passed && item.detail && <p>{item.detail}</p>}
+              {item.passed && item.pageReceipt && (
+                <div className="delivery-page-receipt">
+                  <bdi>{item.pageReceipt.origin}</bdi>
+                  <bdi>{item.pageReceipt.text}</bdi>
+                </div>
+              )}
             </li>
           );
         })}

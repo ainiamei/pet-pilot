@@ -5,8 +5,12 @@ let pumping = false;
 let timer;
 
 async function post(route, token, data) {
-  const response = await fetch(endpoint + route, { method: 'POST', signal: AbortSignal.timeout(4500),
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+  const response = await fetch(endpoint + route, {
+    method: 'POST',
+    signal: AbortSignal.timeout(4500),
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
+  });
   if (response.status === 401) return { revoked: true };
   if (!response.ok) throw new Error('授权已失效或本机应用不可用。');
   return response.json();
@@ -17,21 +21,71 @@ const target = (grant) => ({ tab: grant.tab, sessionId: grant.sessionId });
 const reject = (text) => ({ text, blocked: true, notExecuted: true });
 
 // Only this bundled function is injected into Chrome's extension world.
-function operate(command, origin, epoch) {
+function operate(command, origin, epoch, navigation) {
   const refused = (text) => ({ blocked: true, notExecuted: true, text });
   if (location.origin !== origin) return refused('页面已离开授权站点。');
   const state = (globalThis.petPilotHandoff ??= { refs: new Map(), accounts: [] });
-  const trim = (text) => (text || '').trim().replace(/\s+/g, ' ').slice(0, 100);
-  const label = (node) => trim(node.getAttribute('aria-label') || [...(node.labels || [])].map((item) => item.innerText).join(' ') ||
-    node.innerText || node.getAttribute('title') || node.getAttribute('placeholder') || node.getAttribute('name'));
+  const normalize = (text) => (text || '').normalize('NFC').trim().replace(/\s+/g, ' ');
+  const trim = (text) => normalize(text).slice(0, 100);
+  const label = (node) =>
+    trim(
+      node.getAttribute('aria-label') ||
+        [...(node.labels || [])].map((item) => item.innerText).join(' ') ||
+        node.innerText ||
+        node.getAttribute('title') ||
+        node.getAttribute('placeholder') ||
+        node.getAttribute('name')
+    );
   const visible = (node) => {
     const box = node.getBoundingClientRect();
     const style = getComputedStyle(node);
-    return node.isConnected && box.width > 0 && box.height > 0 && style.visibility === 'visible' && style.display !== 'none';
+    return (
+      node.isConnected &&
+      box.width > 0 &&
+      box.height > 0 &&
+      style.visibility === 'visible' &&
+      style.display !== 'none' &&
+      node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+    );
   };
-  const isLogin = [...document.querySelectorAll('input[type=password],input[autocomplete=one-time-code]')].some(visible);
+  const exposed = (node) => {
+    const box = node.getBoundingClientRect();
+    const left = Math.max(0, box.left);
+    const right = Math.min(innerWidth, box.right);
+    const top = Math.max(0, box.top);
+    const bottom = Math.min(innerHeight, box.bottom);
+    if (right <= left || bottom <= top) return false;
+    const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+    return hit === node || (hit && node.contains(hit));
+  };
+  // The excerpt also contains the page title and synthesized control labels.
+  // Only independently rendered page text can establish a receipt.
+  const hasReceipt = (body, expected) => {
+    if (!body.split(/\r?\n/).some((line) => normalize(line) === expected)) return false;
+    const control =
+      'a,button,input,textarea,option,select,[contenteditable],[role="button"],[role="link"],[role="textbox"],[aria-hidden="true"],[inert]';
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let leaf = walker.nextNode(); leaf; leaf = walker.nextNode()) {
+      const part = normalize(leaf.data);
+      if (!part || !(part.includes(expected) || expected.startsWith(part))) continue;
+      let item = leaf.parentElement;
+      if (!item || item.closest(control) || !visible(item)) continue;
+      if (leaf.data.split(/\r?\n/).some((line) => normalize(line) === expected)) return true;
+      // Receipts can contain inline formatting, e.g. a bold order number.
+      for (let depth = 0; depth < 4 && item && item !== document.body; depth++, item = item.parentElement) {
+        if (item.querySelector(control) || item.textContent.length > 2048) break;
+        if (normalize(item.innerText) === expected && [...item.querySelectorAll('*')].every(visible))
+          return true;
+      }
+    }
+    return false;
+  };
+  const isLogin = [
+    ...document.querySelectorAll('input[type=password],input[autocomplete=one-time-code]')
+  ].some(visible);
   if (isLogin) {
     state.refs.clear();
+    delete state.dispatched;
     return { ...refused('请在授权的原标签页完成登录或验证，然后从检查点继续。'), login: true };
   }
   // Keep exact nodes and full comparison values in Chrome's isolated extension world.
@@ -82,10 +136,44 @@ function operate(command, origin, epoch) {
     ]);
     accounts.push({ node: item, identity, detail });
   }
+  const sameAccounts = (prior) =>
+    prior.length === accounts.length &&
+    accounts.every(
+      ({ node, identity }, index) => node === prior[index].node && identity === prior[index].identity
+    );
+  const expected = normalize(command.receipt);
+  const accountValues = () => JSON.stringify(accounts.map((account) => account.identity));
   if (command.action === 'snapshot') {
+    const body = document.body?.innerText || '';
+    // Compare to the dispatch first. A plain observation must not reset the
+    // baseline of a pending action to whichever account is currently shown.
+    if (
+      state.dispatched &&
+      (!sameAccounts(state.dispatched.accounts) ||
+        state.dispatched.url !== location.href ||
+        Date.now() > state.dispatched.expires)
+    ) {
+      delete state.dispatched;
+    }
+    if (
+      navigation &&
+      !state.url &&
+      navigation.destination === location.href &&
+      navigation.identities === accountValues() &&
+      navigation.expires >= Date.now()
+    ) {
+      state.dispatched = { ...navigation, accounts, url: location.href };
+    }
+    const dispatched = state.dispatched;
+    const verified =
+      dispatched &&
+      dispatched.id === command.receiptId &&
+      dispatched.receipt === expected &&
+      hasReceipt(body, expected);
     state.refs.clear();
     state.accounts = accounts;
     state.url = location.href;
+    state.pageText = normalize(body);
     const controls = [...document.querySelectorAll('a[href],button,input,textarea,select,[role=button]')]
       .filter((node) => visible(node) && node.type !== 'hidden' && node.type !== 'password')
       .slice(0, 120);
@@ -95,76 +183,160 @@ function operate(command, origin, epoch) {
       return '@' + ref + ' ' + node.tagName.toLowerCase() + ' ' + label(node);
     });
     return {
-      text: [document.title, location.origin, ...lines, document.body?.innerText?.slice(0, 4200) || ''].join(
-        '\n'
-      )
+      receiptId: verified ? dispatched.id : undefined,
+      text: [document.title, location.origin, ...lines, body.slice(0, 4200)].join('\n')
     };
   }
-  if (
-    state.url !== location.href ||
-    state.accounts.length !== accounts.length ||
-    accounts.some(
-      ({ node, identity }, index) =>
-        node !== state.accounts[index].node || identity !== state.accounts[index].identity
-    )
-  ) {
+  if (state.url !== location.href || !sameAccounts(state.accounts)) {
     state.refs.clear();
     return refused('账号、收件人或页面已变化。请重新读取网页。');
   }
   const observed = state.refs.get(command.ref || '');
+  const approval = observed?.approval;
+  if (observed) delete observed.approval;
   const node = observed?.node;
   if (
     !node ||
     !visible(node) ||
-    node.disabled ||
+    node.matches(':disabled') ||
     node.closest('[inert],[aria-disabled=true]') ||
     observed.epoch !== epoch ||
     observed.label !== label(node)
   ) {
     return refused('目标控件已变化。请重新读取网页。');
   }
+  if (command.action === 'inspect' && !exposed(node)) {
+    node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  }
+  if (!exposed(node)) return refused('目标控件已被遮挡或移出可见区域。请重新读取网页。');
+  const form = node.form || node.closest('form');
   const destination =
     node instanceof HTMLAnchorElement
       ? node.href
-      : node.getAttribute('formaction') || node.form?.action || location.href;
+      : (node.hasAttribute('formaction') && node.formAction) || form?.action || location.href;
+  if (new URL(destination, location.href).origin !== origin) return refused('目标已离开授权站点。');
+  if (
+    command.receipt !== undefined &&
+    (!expected ||
+      expected.length > 200 ||
+      /[\r\n]/.test(command.receipt) ||
+      state.pageText.includes(expected) ||
+      normalize(document.body.innerText).includes(expected))
+  ) {
+    return refused('回执文字无效或点击前已在页面出现。未执行点击。');
+  }
+  // Sensitive values never leave the isolated world. Include controls linked
+  // via form=, not just descendants. Compare both node identity and value.
+  const controls = form
+    ? [...form.elements]
+    : [
+        ...(node.closest('[role=form],dialog,[role=dialog]') || document).querySelectorAll(
+          'input,select,textarea,[contenteditable=true]'
+        )
+      ];
+  if (!controls.includes(node)) controls.push(node);
+  const inputs = controls.map((field) => ({
+    field,
+    contents: JSON.stringify([
+      field.type,
+      field.name,
+      field.value,
+      field.checked,
+      field.disabled,
+      field.readOnly,
+      field.autocomplete,
+      field.getAttribute('aria-label'),
+      field.getAttribute('aria-checked'),
+      field.isContentEditable ? field.innerText : null,
+      field.files && [...field.files].map((file) => [file.name, file.size, file.lastModified]),
+      field.selectedOptions && [...field.selectedOptions].map((item) => [item.value, item.label])
+    ])
+  }));
+  const routing = JSON.stringify([
+    destination,
+    node.formMethod,
+    node.formTarget,
+    node.target,
+    form?.method,
+    form?.target,
+    form?.enctype,
+    node.formEnctype,
+    node.formNoValidate
+  ]);
   if (command.action === 'inspect') {
     const proof = crypto.randomUUID();
-    observed.approval = { proof, destination };
+    const receiptId = expected ? crypto.randomUUID() : undefined;
+    observed.approval = { proof, routing, form, inputs, receiptId, expected };
     const details = accounts.slice(0, 20).map((item) => item.detail);
     if (accounts.length > details.length)
       details.push('另有 ' + (accounts.length - details.length) + ' 项账号或收件人信息。');
-    return { text: [location.origin, label(node), ...details].join('\n'), proof };
+    const effect =
+      node instanceof HTMLAnchorElement
+        ? 'navigate'
+        : (node.type === 'submit' && form) ||
+            /发送|提交|确认下单|发布|\b(?:send|submit|publish|place order)\b/i.test(label(node))
+          ? 'submit'
+          : 'click';
+    return { text: [location.origin, label(node), ...details].join('\n'), proof, receiptId, effect };
   }
-  const approval = observed.approval;
-  delete observed.approval;
   if (
     !approval ||
     command.proof !== approval.proof ||
-    approval.destination !== destination ||
-    new URL(destination, location.href).origin !== origin
+    approval.receiptId !== command.receiptId ||
+    approval.expected !== expected ||
+    (command.action === 'click_ref') !== Boolean(expected) ||
+    approval.routing !== routing ||
+    approval.form !== form ||
+    approval.inputs.length !== inputs.length ||
+    inputs.some(
+      ({ field, contents }, i) =>
+        approval.inputs[i].field !== field || approval.inputs[i].contents !== contents
+    )
   ) {
-    return refused('账号、控件或站点已变化。本次动作未执行。');
+    return refused('审批与当前表单、目标或操作不匹配。未执行操作。');
   }
   if (command.action === 'fill_ref') {
     const allowedTypes = ['text', 'search', 'email', 'number', 'tel', 'url', 'date'];
-    if (!(node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement && allowedTypes.includes(node.type)) ||
-        node.readOnly || /password|one-time|密码|验证码|信用卡|\bcc-/i.test(label(node) + ' ' + node.autocomplete)) {
+    if (
+      !(
+        node instanceof HTMLTextAreaElement ||
+        (node instanceof HTMLInputElement && allowedTypes.includes(node.type))
+      ) ||
+      node.readOnly ||
+      /password|one-time|密码|验证码|信用卡|\bcc-/i.test(label(node) + ' ' + node.autocomplete)
+    ) {
       return refused('目标字段无法安全填写。');
     }
-    const prototype = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const prototype =
+      node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(prototype, 'value').set.call(node, command.text || '');
     node.dispatchEvent(new Event('input', { bubbles: true }));
     node.dispatchEvent(new Event('change', { bubbles: true }));
-    return node.value === command.text ? { text: '已填写并读回目标字段。' } :
-      { blocked: true, text: '填写后值与要求不符，请重新读取。' };
+    return node.value === command.text
+      ? { text: '已填写并读回目标字段。' }
+      : { blocked: true, text: '填写后值与要求不符，请重新读取。' };
   }
-  if (command.action !== 'click_ref' || node instanceof HTMLInputElement && ['file', 'password'].includes(node.type)) {
+  if (
+    command.action !== 'click_ref' ||
+    (node instanceof HTMLInputElement && ['file', 'password'].includes(node.type))
+  ) {
     return refused('该动作不受支持。');
   }
+  const dispatched = { id: approval.receiptId, receipt: expected, expires: Date.now() + 15 * 60_000 };
+  const url = location.href;
+  const redirect =
+    accounts.length && destination !== url && (node instanceof HTMLAnchorElement || node.type === 'submit')
+      ? { ...dispatched, destination, identities: accountValues() }
+      : undefined;
   node.click();
-  return { text: '点击已发出。请读取站点实际回执后再判断结果。' };
+  state.dispatched = { ...dispatched, accounts, url };
+  return { text: '点击已发出。请读取站点实际回执后再判断结果。', redirect };
 }
 
+// At most one same-origin navigation can carry the action to a new document.
+// It must be the approved link/form destination and retain the same identity.
+// Never serialize this data to the bridge or to disk.
+const redirects = new Map();
 async function perform(grant, command) {
   try {
     const tab = await chrome.tabs.get(grant.tab);
@@ -172,12 +344,41 @@ async function perform(grant, command) {
     if (!tab.active || tab.windowId !== window.id || new URL(tab.url).origin !== grant.origin) {
       return reject('目前活动的标签页已切换或离开授权站点。');
     }
+    const redirect = redirects.get(grant.tab);
+    const navigation =
+      command.action === 'snapshot' &&
+      redirect?.sessionId === grant.sessionId &&
+      redirect.expires >= Date.now() &&
+      redirect.destination === tab.url
+        ? redirect
+        : null;
+    if (
+      redirect &&
+      (navigation ||
+        redirect.expires < Date.now() ||
+        redirect.sessionId !== grant.sessionId ||
+        redirect.source !== tab.url ||
+        command.action !== 'snapshot')
+    )
+      redirects.delete(grant.tab);
     const [reply] = await chrome.scripting.executeScript({
       target: { tabId: grant.tab, frameIds: [0] },
       func: operate,
-      args: [command, grant.origin, processId + ':' + focusEpoch]
+      args: [command, grant.origin, processId + ':' + focusEpoch, navigation]
     });
-    return reply?.result || { blocked: true, text: '没有读取到授权页面。' };
+    if (!reply?.result) return { blocked: true, text: '没有读取到授权页面。' };
+    const { redirect: next, ...result } = reply.result;
+    if (next && command.action === 'click_ref' && next.id === command.receiptId) {
+      // A later manual visit to this URL must not revive the approval.
+      redirects.set(grant.tab, {
+        ...next,
+        source: tab.url,
+        sessionId: grant.sessionId,
+        expires: Date.now() + 15_000
+      });
+    }
+    if (result.receiptId && command.action === 'snapshot') redirects.delete(grant.tab);
+    return result;
   } catch {
     return { blocked: true, text: '当前页面无法接管，请回到原标签页核对结果。' };
   }
@@ -185,9 +386,16 @@ async function perform(grant, command) {
 
 async function poll(grant) {
   const reply = await post('/poll', grant.token, target(grant));
-  if (reply.revoked) return chrome.storage.session.remove(key(grant.tab));
+  if (reply.revoked) {
+    redirects.delete(grant.tab);
+    return chrome.storage.session.remove(key(grant.tab));
+  }
   if (!reply.id) return;
-  await post('/result', grant.token, { ...target(grant), id: reply.id, ...await perform(grant, reply.command) });
+  await post('/result', grant.token, {
+    ...target(grant),
+    id: reply.id,
+    ...(await perform(grant, reply.command))
+  });
 }
 
 async function pump() {
@@ -198,10 +406,14 @@ async function pump() {
     const grants = Object.values(await chrome.storage.session.get(null));
     await Promise.allSettled(grants.map(poll));
     if (grants.length) timer = setTimeout(() => void pump(), 600);
-  } finally { pumping = false; }
+  } finally {
+    pumping = false;
+  }
 }
 
-chrome.tabs.onActivated.addListener(() => { focusEpoch++; });
+chrome.tabs.onActivated.addListener(() => {
+  focusEpoch++;
+});
 chrome.windows.onFocusChanged.addListener((id) => {
   if (id !== chrome.windows.WINDOW_ID_NONE) focusEpoch++;
 });
@@ -210,6 +422,7 @@ chrome.alarms.onAlarm.addListener(() => void pump());
 void chrome.alarms.create('handoff', { periodInMinutes: 0.5 });
 
 async function revoke(tab) {
+  redirects.delete(tab);
   const grant = (await chrome.storage.session.get(key(tab)))[key(tab)];
   if (grant) {
     await chrome.storage.session.remove(key(tab));
@@ -224,7 +437,8 @@ chrome.runtime.onMessage.addListener((request, sender, respond) => {
       await revoke(request.tab);
       return { ok: true };
     }
-    if (request.action !== 'grant' || !/^[a-f0-9]{64}$/.test(request.code)) throw new Error('请输入有效的 PetPilot 配对码。');
+    if (request.action !== 'grant' || !/^[a-f0-9]{64}$/.test(request.code))
+      throw new Error('请输入有效的 PetPilot 配对码。');
     const tab = await chrome.tabs.get(request.tab);
     if (!tab.active) throw new Error('请先选中要接管的标签页。');
     const url = new URL(tab.url);

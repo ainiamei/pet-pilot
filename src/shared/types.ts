@@ -409,6 +409,7 @@ export interface RequirementResult {
   label: string;
   passed: boolean;
   detail?: string;
+  pageReceipt?: { origin: string; text: string };
   contentPath?: string;
   repair?: 'pending' | 'verified' | 'incomplete';
 }
@@ -445,7 +446,8 @@ export interface TaskCheckpoint {
   removedFiles?: string[];
   completedPatchFiles?: string[];
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
-  handedOffAction?: { receipt?: string };
+  handedOffAction?: { receipt?: string; receiptId?: string; submit?: boolean };
+  handedOffReceipts?: Array<{ receipt: string; submit?: boolean }>;
   weChatDispatch?: WeChatDispatch;
   imDispatches?: ImDispatchRecord[];
   requirements?: TaskRequirements;
