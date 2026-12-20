@@ -81,6 +81,7 @@ export async function runToolCommand(command: string, ctx: ToolExecutionContext,
           Boolean(placeholder),
           !!ctx.requireEveryTest && collectTests
         );
+        if (!detail && result.exitCode === 0) detail = ctx.coverageIssue?.(command, tests);
         // The original and any separately approved retry have distinct exit evidence.
         ctx.onTerminalLog({
           id: live?.id ?? randomUUID(),

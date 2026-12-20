@@ -89,9 +89,20 @@ export function captureCheckInputs(cwd: string, command: string): Inputs {
       config.scripts &&
       typeof config.scripts === 'object'
     ) {
-      for (const [key, body] of Object.entries(config.scripts)) {
-        if (typeof body === 'string' && [script, 'pre' + script, 'post' + script].includes(key))
+      // A test script may delegate its actual entry point to another package script.
+      // Follow literal local aliases, including hooks, without executing manifest content.
+      const scripts = new Map<string, unknown>(Object.entries(config.scripts));
+      const pending = new Set([script]);
+      for (const name of pending) {
+        for (const key of [name, 'pre' + name, 'post' + name]) {
+          const body = scripts.get(key);
+          if (typeof body !== 'string') continue;
           inputs(body, root);
+          for (const segment of body.split(/[;&|\r\n]/u)) {
+            const nested = scriptName(segment.trim());
+            if (nested && scripts.has(nested)) pending.add(nested);
+          }
+        }
       }
     }
   }
@@ -201,7 +212,7 @@ export function failureMessages(session: AgentSession, receipts: ProjectReceipt[
   });
 }
 
-function repairPaths(name: string, args: Record<string, unknown>, cwd: string) {
+export function repairPaths(name: string, args: Record<string, unknown>, cwd: string) {
   if (name === 'edit_file' && typeof args.path === 'string') return [path.resolve(cwd, args.path.trim())];
   if (name !== 'apply_patch' || typeof args.patch !== 'string' || args.dryRun) return [];
   const ops = parseCodexOrUnifiedPatch(args.patch);

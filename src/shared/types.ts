@@ -110,6 +110,8 @@ export interface TestSummary {
 }
 
 export interface TerminalLogRecord {
+  /** Binds the original project entry points to this check, without recording another command. */
+  checkStamp?: string;
   /** Only set after the user withdrew this particular attempt and its exit was confirmed. */
   withdrawn?: boolean;
   stopConfirmed?: boolean;
@@ -258,6 +260,8 @@ export interface ChatThinkingBlock {
 }
 
 export interface ProjectCheck {
+  /** Historical evidence shown for comparison only. */
+  recheck?: { logId: string; exitCode: number; outcome: string; tests?: TestSummary };
   tests?: TestSummary;
   label: string;
   status: 'pending' | 'passed' | 'failed' | 'stale' | 'missing';
@@ -267,6 +271,8 @@ export interface ProjectCheck {
 }
 
 export interface ProjectReceipt extends ProjectCheck {
+  /** Content digests already checked for this quoted repair, including before interruption. */
+  recheckRevisions?: string[];
   withdrawnBy?: string;
   terminalLogId?: string;
   outputDigest?: string;

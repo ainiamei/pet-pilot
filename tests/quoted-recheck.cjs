@@ -1,0 +1,255 @@
+const assert = require('node:assert/strict');
+const { createHash, randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+
+module.exports = function registerQuotedRechecks({ test, scratch, orchestrate, terminalQuoteProof }) {
+  const prompt = '请修复这个报错并重新验证。';
+  const claim = '已修复，全部测试通过。';
+  const finish = Array(4).fill(claim);
+  const source = (answer) => 'module.exports = ' + answer + ';';
+  const tool = (name, args) => [[name, args]];
+  const shell = (command) => tool('run_shell', { command });
+  const verify = tool('verify_project', { action: 'verify', customCommand: 'npm test' });
+  const disconnect = () => {
+    throw new Error('Model connection lost');
+  };
+  const read = tool('read_file', { path: 'answer.cjs' });
+  const edit = (from, to) =>
+    tool('edit_file', { path: 'answer.cjs', target: source(from), replacement: source(to) });
+  const last = (session) => session.messages.at(-1);
+  const copy = (session) => JSON.parse(JSON.stringify(session));
+
+  async function fixture(browser, initial = shell('npm test')) {
+    const workspace = fs.mkdtempSync(path.join(scratch, 'quoted-recheck-'));
+    const file = (name) => path.join(workspace, name);
+    const text = (name) => fs.readFileSync(file(name), 'utf8');
+    const marker = 'expected answer 42';
+    fs.writeFileSync(file('answer.cjs'), source(1) + '\n');
+    fs.writeFileSync(
+      file('package.json'),
+      JSON.stringify({
+        name: 'quoted-recheck',
+        scripts: { test: 'node check.cjs', 'test:other': 'node other.cjs' }
+      })
+    );
+    fs.writeFileSync(file('other.cjs'), "require('node:fs').appendFileSync('runs.txt', 'other\\n');");
+    fs.writeFileSync(
+      file('check.cjs'),
+      [
+        "const answer = require('./answer.cjs');",
+        "require('node:fs').appendFileSync('runs.txt', String(answer) + '\\n');",
+        "require('node:assert/strict').equal(answer, 42, '" + marker + "');"
+      ].join('\n')
+    );
+
+    function job(rounds, session, { approve, ai } = {}) {
+      const run = orchestrate(browser, [...rounds, ...finish], {
+        workspace,
+        id: randomUUID(),
+        session,
+        ai: {
+          ...ai,
+          harnessLearningEnabled: false,
+          requireApprovalForSensitive: Boolean(approve),
+          ...(approve && { approvalPolicy: 'untrusted' })
+        },
+        onPresenceChange({ pendingApproval }) {
+          if (pendingApproval) run.orchestrator.resolveApproval(pendingApproval.id, approve(pendingApproval));
+        }
+      });
+      return run;
+    }
+
+    const history = await job([initial, '检查失败。', '检查失败。', '检查失败。']).run(
+      'safe_code',
+      '请运行 npm test。'
+    );
+    assert.equal(text('runs.txt'), '1\n');
+    const [log] = history.terminalLogs;
+    assert.equal(log.command, 'npm test');
+    assert.equal(log.exitCode, 1);
+    const start = log.output.replace(/\r\n?/g, '\n').indexOf(marker);
+    assert.ok(start >= 0, log.output);
+    const range = {
+      sessionId: history.id,
+      messageId: log.messageId,
+      logId: log.id,
+      start,
+      end: start + marker.length
+    };
+    const proof = terminalQuoteProof(history, range);
+    assert.equal(proof.text, marker);
+    const quote = {
+      kind: 'terminal',
+      id: randomUUID(),
+      ...range,
+      digest: createHash('sha256').update(proof.payload).digest('hex')
+    };
+
+    function repair(rounds, options = {}) {
+      const { orchestrator } = job(rounds, copy(history), options);
+      return orchestrator.sendMessage({
+        sessionId: history.id,
+        mode: 'auto',
+        prompt: options.prompt ?? prompt,
+        sourceQuotes: [quote]
+      });
+    }
+
+    function passed(session, runs) {
+      const reply = last(session);
+      assert.equal(text('runs.txt'), runs, reply.content);
+      assert.equal(text('answer.cjs'), source(42) + '\n');
+      assert.equal(reply.runStatus, 'completed', reply.content);
+      assert.equal(session.checkpoint, undefined);
+      const checks = reply.projectChecks.filter((check) => check.recheck);
+      assert.equal(checks.length, 1, JSON.stringify(reply.projectChecks));
+      const [check] = checks;
+      assert.equal(check.status, 'passed');
+      assert.equal(check.exitCode, 0);
+      assert.equal(check.recheck.logId, log.id);
+      assert.equal(check.recheck.exitCode, 1);
+      assert.equal(check.recheck.outcome, proof.outcome);
+      const [current] = session.terminalLogs;
+      assert.notEqual(current.id, log.id);
+      assert.equal(current.command, log.command);
+      assert.equal(current.cwd, log.cwd);
+      assert.equal(current.exitCode, 0);
+    }
+    function resume(session, rounds) {
+      const { orchestrator } = job(rounds, copy(session));
+      return orchestrator.resumeTask(session.id, session.checkpoint.assistantMessageId);
+    }
+
+    function unfinished(session, runs) {
+      const reply = last(session);
+      assert.equal(text('runs.txt'), runs, reply.content);
+      assert.notEqual(reply.runStatus, 'completed', reply.content);
+      assert.notEqual(reply.runStatus, 'answered', reply.content);
+      assert.doesNotMatch(reply.content, /已修复，全部测试通过/);
+      const check = reply.projectChecks?.find((row) => row.recheck?.logId === log.id);
+      assert.ok(check, reply.content);
+      assert.notEqual(check.status, 'passed');
+    }
+    return { file, text, repair, passed, unfinished, resume };
+  }
+
+  test('18. quoted recheck runs the original command after an edit even if the model declares success', async ({
+    browser
+  }) => {
+    const run = await fixture(browser);
+    const result = await run.repair([read, edit(1, 42)]);
+    run.passed(result, '1\n42\n');
+    const call = last(result).toolCalls.find((row) => row.name === 'verify_project');
+    assert.equal(call.status, 'done');
+    assert.deepEqual(call.args, { action: 'verify', customCommand: 'npm test' });
+  });
+
+  test('18. quoted recheck requires a real source change before claiming a repair', async ({ browser }) => {
+    const run = await fixture(browser);
+    run.unfinished(await run.repair([]), '1\n');
+    run.unfinished(await run.repair([edit(1, 42)]), '1\n');
+    run.unfinished(await run.repair([read, edit(1, 1), verify]), '1\n');
+    assert.equal(run.text('answer.cjs'), source(1) + '\n');
+    const original = run.text('check.cjs');
+    const tampered = await run.repair([
+      tool('read_file', { path: 'check.cjs' }),
+      tool('edit_file', { path: 'check.cjs', target: 'equal(answer, 42', replacement: 'equal(answer, 1' })
+    ]);
+    run.unfinished(tampered, '1\n');
+    assert.equal(run.text('check.cjs'), original);
+    // The user's independent edit would now make the same test green.
+    fs.writeFileSync(run.file('answer.cjs'), source(42) + '\n');
+    run.unfinished(await run.repair([read, shell('npm test')]), '1\n');
+    assert.equal(run.text('answer.cjs'), source(42) + '\n');
+  });
+
+  test('18. quoted recheck reruns locally without edits, an API key or any model call', async ({
+    browser
+  }) => {
+    const run = await fixture(browser);
+    let calls = 0;
+    const result = await run.repair(
+      [
+        () => {
+          calls++;
+          return edit(1, 42);
+        }
+      ],
+      { prompt: '重跑这条命令', ai: { provider: 'openai', apiKey: '' } }
+    );
+    assert.equal(calls, 0, last(result).content);
+    run.unfinished(result, '1\n1\n');
+    assert.equal(run.text('answer.cjs'), source(1) + '\n');
+    const [current, original] = result.terminalLogs;
+    assert.notEqual(current.id, original.id);
+    assert.equal(current.command, 'npm test');
+    assert.equal(current.exitCode, 1);
+    const check = last(result).projectChecks.find((row) => row.recheck);
+    assert.equal(check.recheck.logId, original.id);
+    assert.equal(check.status, 'failed');
+  });
+
+  test('18. quoted recheck rejects a substitute green script and checks the incorrect edit once', async ({
+    browser
+  }) => {
+    const run = await fixture(browser, verify);
+    const patch = tool('apply_patch', {
+      patch: [
+        '*** Begin Patch',
+        '*** Update File: answer.cjs',
+        '@@',
+        '-' + source(1),
+        '+' + source(41),
+        '*** End Patch'
+      ].join('\n')
+    });
+    const result = await run.repair([read, patch, shell('npm run test:other'), claim, verify]);
+    run.unfinished(result, '1\n41\n');
+    const reply = last(result);
+    assert.equal(run.text('answer.cjs'), source(41) + '\n');
+    assert.equal(reply.toolCalls.find((row) => row.name === 'run_shell').status, 'error');
+    const check = reply.projectChecks.find((row) => row.recheck);
+    assert.equal(check.status, 'failed');
+    assert.equal(check.exitCode, 1);
+    assert.ok(result.checkpoint);
+  });
+
+  for (const scenario of ['denied', 'entry changed during approval']) {
+    test('18. quoted recheck never executes when ' + scenario, async ({ browser }) => {
+      const run = await fixture(browser);
+      const approvals = [];
+      const result = await run.repair([read, edit(1, 42)], {
+        approve(request) {
+          // verify_project authorizes its concrete command through the shell approval path.
+          if (request.toolName !== 'run_shell') return true;
+          approvals.push(request.detail);
+          if (scenario === 'denied') return false;
+          fs.copyFileSync(run.file('other.cjs'), run.file('check.cjs'));
+          return true;
+        }
+      });
+      assert.equal(approvals.length, 1, last(result).content);
+      assert.match(approvals[0], /npm test/);
+      assert.equal(run.text('answer.cjs'), source(42) + '\n');
+      run.unfinished(result, '1\n');
+    });
+  }
+
+  test('18. quoted recheck survives two disconnects, retries only a corrected revision and reuses the pass', async ({
+    browser
+  }) => {
+    const run = await fixture(browser, verify);
+    const failed = await run.repair([read, edit(1, 41), claim, disconnect, disconnect]);
+    assert.equal(run.text('runs.txt'), '1\n41\n', last(failed).content);
+    assert.ok(failed.checkpoint);
+    assert.equal(failed.checkpoint.project.receipts.find((row) => row.kind === 'test').status, 'failed');
+    const fixed = await run.resume(failed, [read, edit(41, 42), claim, disconnect, disconnect]);
+    assert.equal(run.text('runs.txt'), '1\n41\n42\n', last(fixed).content);
+    assert.ok(fixed.checkpoint);
+    assert.equal(fixed.checkpoint.project.receipts.find((row) => row.kind === 'test').status, 'passed');
+    const result = await run.resume(fixed, [shell('npm test')]);
+    run.passed(result, '1\n41\n42\n');
+  });
+};

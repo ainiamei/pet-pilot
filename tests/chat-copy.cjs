@@ -651,6 +651,68 @@ async function checkCaseCounts(wc, js, show, select, copy) {
       await show(message('历史记录损坏。', [{ ...check, tests: { ...check.tests, passed: '<img src=x>' } }]));
       assert.match(await headline(), /用例统计不可用/);
       assert.doesNotMatch(await headline(), /img|NaN/);
+
+      const recheck = {
+        logId: 'original-test',
+        outcome: '核验失败',
+        exitCode: 1,
+        tests: { total: 23, passed: 21, failed: 2, skipped: 0, todo: 0, cancelled: 0 }
+      };
+      await show(message('修复后已重跑测试。', [{ ...check, recheck }]));
+      assert.match(await headline(), /工程核验 1\/1 通过 · 复验对比/);
+      assert.ok((await headline()).includes(counts));
+      assert.doesNotMatch(await headline(), /23 个用例|2 项失败/);
+      await activateWithEnter(wc, js, summary);
+      const comparison = '.project-checks .check-comparison';
+      assert.ok(
+        await js(`(() => {
+          const box = document.querySelector('${comparison}');
+          const list = box.closest('details');
+          return innerWidth <= 390 && list.open && document.activeElement === list.querySelector('summary') &&
+            list.scrollWidth <= list.clientWidth && list.getBoundingClientRect().right <= innerWidth &&
+            [...box.children].every(child => child.scrollWidth <= child.clientWidth);
+        })()`),
+        theme
+      );
+      const comparedRows = () =>
+        js(`[...document.querySelectorAll('${comparison} > *')].map(node => node.innerText)`);
+      const [before, previous, after, now] = await comparedRows();
+      assert.equal(before, '引用记录');
+      assert.match(previous, /核验失败.*退出码 1.*23 个用例 · 21 项通过，2 项失败/s);
+      assert.equal(after, '本次复验');
+      assert.match(now, /已通过.*退出码 0 · 1.2 秒/s);
+      assert.ok(now.includes(counts));
+      const original = comparison + ' dd:first-of-type .check-case-detail';
+      await js(`document.querySelector('${original}').scrollIntoView({block:'center',behavior:'instant'})`);
+      await select(original, '23 个用例');
+      for (let i = 0; i < 100 && !(await js("!!document.querySelector('.chat-copy-selection')")); i++)
+        await delay(15);
+      await copy('.chat-copy-selection', '23 个用例');
+      await js('getSelection().removeAllRanges()');
+
+      await show(
+        message('尚无本次复验结果。', [
+          { ...check, recheck, status: 'stale' },
+          { ...check, recheck, status: 'pending' },
+          { ...check, recheck, status: 'missing' },
+          { ...check, recheck, exitCode: undefined }
+        ])
+      );
+      assert.match(await headline(), /工程核验 0\/4 通过/);
+      assert.doesNotMatch(await headline(), /个用例/);
+      assert.deepEqual(
+        (await comparedRows()).filter((_, index) => index % 4 === 3),
+        ['需重跑', '等待结果', '结果缺失', '结果缺失']
+      );
+      await show(
+        message('退出码为零，但仍有测试失败。', [
+          { ...check, recheck: { ...recheck, exitCode: 0 }, tests: failed.tests }
+        ])
+      );
+      assert.match(await headline(), /工程核验 0\/1 通过.*3 个用例/s);
+      assert.match((await comparedRows())[1], /核验失败.*退出码 0/s);
+      assert.match((await comparedRows())[3], /失败.*退出码 0.*1 项失败/s);
+      await activateWithEnter(wc, js, summary);
     }
   } finally {
     wc.debugger.detach();

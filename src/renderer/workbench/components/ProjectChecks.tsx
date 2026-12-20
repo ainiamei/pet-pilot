@@ -11,7 +11,7 @@ const labels = {
   pending: '等待结果'
 } satisfies Record<ProjectCheck['status'], string>;
 
-function measurements({ exitCode, durationMs }: ProjectCheck) {
+function measurements({ exitCode, durationMs }: Pick<ProjectCheck, 'exitCode' | 'durationMs'>) {
   const values: string[] = [];
   if (Number.isSafeInteger(exitCode)) values.push(`退出码 ${exitCode}`);
   if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0) {
@@ -45,8 +45,42 @@ function caseCounts(results: readonly TestSummary[]) {
 
 // Older entries can have an exit code without a count. Never infer test
 // counts from that code, or include a previously invalidated result.
-function displayStatus({ status, tests }: ProjectCheck) {
-  return status === 'passed' && testIssue(tests) ? 'failed' : status;
+function displayStatus({ status, tests, recheck, exitCode }: ProjectCheck): ProjectCheck['status'] {
+  if (status !== 'passed') return status;
+  if (recheck && !Number.isSafeInteger(exitCode)) return 'missing';
+  return testIssue(tests) || (recheck && exitCode !== 0) ? 'failed' : status;
+}
+
+function CheckResult({ item }: { item: ProjectCheck }) {
+  const { status, tests, recheck } = item;
+  const current = status === 'passed' || status === 'failed';
+  const result = (
+    <>
+      <span data-state={status}>{labels[status]}</span>
+      {(current || !recheck) && <span className="check-measurements">{measurements(item)}</span>}
+      {tests !== undefined && (current || (!recheck && status === 'stale')) && (
+        <span className="check-case-detail">
+          {status === 'stale' && '上次记录 · '}
+          {caseCounts([tests])}
+        </span>
+      )}
+    </>
+  );
+  if (!recheck) return result;
+  return (
+    <dl className="check-comparison" aria-label={item.label + '复验对比'}>
+      <dt>引用记录</dt>
+      <dd>
+        <span>{(typeof recheck.outcome === 'string' && recheck.outcome.trim()) || '状态未知'}</span>
+        <span className="check-measurements">{measurements(recheck)}</span>
+        {recheck.tests !== undefined && (
+          <span className="check-case-detail">{caseCounts([recheck.tests])}</span>
+        )}
+      </dd>
+      <dt>本次复验</dt>
+      <dd>{result}</dd>
+    </dl>
+  );
 }
 
 export function ProjectChecks({ checks }: { checks?: readonly ProjectCheck[] }) {
@@ -74,6 +108,7 @@ export function ProjectChecks({ checks }: { checks?: readonly ProjectCheck[] }) 
         <span role="status" aria-atomic="true">
           <span>
             工程核验 {passed}/{checks.length} 通过{unresolved.length > 0 && ' · ' + unresolved.join(' · ')}
+            {rows.some((item) => item.recheck) && ' · 复验对比'}
           </span>
           {counts && <span className="check-case-summary">{counts}</span>}
         </span>
@@ -83,14 +118,7 @@ export function ProjectChecks({ checks }: { checks?: readonly ProjectCheck[] }) 
         {rows.map((item, index) => (
           <li key={index}>
             <span>{item.label}</span>
-            <span data-state={item.status}>{labels[item.status]}</span>
-            <span className="check-measurements">{measurements(item)}</span>
-            {item.tests !== undefined && item.status !== 'pending' && item.status !== 'missing' && (
-              <span className="check-case-detail">
-                {item.status === 'stale' && '上次记录 · '}
-                {caseCounts([item.tests])}
-              </span>
-            )}
+            <CheckResult item={item} />
             {item.detail && <p>{item.detail}</p>}
           </li>
         ))}

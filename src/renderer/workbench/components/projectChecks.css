@@ -18,3 +18,29 @@
   color: var(--text);
   user-select: text;
 }
+
+.project-checks .check-comparison {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 12px;
+  flex-basis: 100%;
+  min-inline-size: 0;
+  padding-block: 4px;
+  user-select: text;
+}
+
+.check-comparison dt {
+  font-weight: 500;
+}
+
+.check-comparison dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.check-comparison dt:first-of-type,
+.check-comparison dd:first-of-type,
+.check-comparison dd:first-of-type .check-case-detail {
+  color: var(--muted);
+}

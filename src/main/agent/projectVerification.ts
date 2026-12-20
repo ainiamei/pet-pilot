@@ -16,6 +16,7 @@ import {
   sameCheckInputs,
   terminalDigest
 } from './projectEvidence';
+import { checkStamp, stopsRecheck, type QuotedChecks } from './quotedChecks';
 import { sanitizeCommandText } from './commandOutput';
 import { npmInvocation } from './projectContext';
 import { checkAmendments, checkCommands, type CheckTarget } from './projectCheckRevisions';
@@ -280,6 +281,9 @@ interface RunningCheck {
 /** Only process exit records from the current turn or its checkpoint can satisfy a check. */
 export class ProjectVerification {
   private readonly required: Requirement[];
+  private readonly quoted = new Map<string, QuotedChecks['checks'][number]>();
+  private recheck?: { targets: QuotedChecks; checkpoint: TaskCheckpoint };
+  private recheckIssue?: string;
   private running?: RunningCheck;
   requireEveryTest: boolean;
   private readonly revisedKinds = new Set<Kind>();
@@ -304,6 +308,53 @@ export class ProjectVerification {
         receipt.uncertain = true;
         receipt.detail = '上次执行已中断，未收到退出状态。';
       }
+    }
+  }
+
+  bindRecheck(targets: QuotedChecks, checkpoint: TaskCheckpoint) {
+    if (targets.cwd !== this.state.cwd || this.script) throw new Error('无法核对原检查的工作目录。');
+    this.recheck = { targets, checkpoint };
+    for (const item of targets.checks) {
+      const key = keyFor(this.state.cwd, item.command);
+      this.quoted.set(key, item);
+      if (item.stamp.startsWith('all:')) this.requireEveryTest = true;
+      this.requireCheck({ kind: item.kind, key });
+    }
+  }
+
+  private activeRecheck(key: string) {
+    return this.required.some((row) => row.key === key) && this.quoted.get(key);
+  }
+
+  private recheckVersion(key: string) {
+    const binding = this.recheck;
+    if (!binding || !this.activeRecheck(key) || this.recheckIssue) return;
+    binding.targets.assertCurrent();
+    const revisions = this.state.receipts.find((row) => row.key === key)?.recheckRevisions ?? [];
+    const revision = binding.targets.revision(binding.checkpoint);
+    if (revision && revisions.length < 3 && !revisions.includes(revision)) return revision;
+  }
+
+  coverageIssue(command: string, tests: CheckEvent['tests']) {
+    const previous = this.quoted.get(keyFor(this.state.cwd, command))?.before.tests;
+    if (
+      previous &&
+      !previous.incomplete &&
+      (!tests ||
+        tests.passed + tests.failed < previous.passed + previous.failed ||
+        tests.skipped > previous.skipped ||
+        tests.todo > previous.todo)
+    ) {
+      return '复验用例统计缺失、实际执行数量减少或新增了跳过项。';
+    }
+  }
+
+  nextRecheck() {
+    if (!this.recheck || this.reviewInputs()) return;
+    for (const [key, item] of this.quoted) {
+      const prior = this.state.receipts.find((row) => row.key === key);
+      if (prior && prior.status !== 'stale' && prior.status !== 'missing') continue;
+      if (this.recheckVersion(key)) return item.command;
     }
   }
 
@@ -354,6 +405,7 @@ export class ProjectVerification {
         );
       };
       if (
+        !(this.recheck && stopsRecheck(instruction)) &&
         !checkAmendments(instruction, commandKind).some((item) => {
           if (item.action === 'withdrawActive') return true;
           if (item.action === 'withdraw') return matches(item.target, true);
@@ -379,7 +431,7 @@ export class ProjectVerification {
   }
 
   get hasRevisions() {
-    return this.revisedKinds.size > 0;
+    return !!this.recheck || this.revisedKinds.size > 0;
   }
 
   addRequirements(instruction: string, workspaceDir?: string, noteId?: string) {
@@ -417,12 +469,19 @@ export class ProjectVerification {
     }
     const interrupted = noteId ? this.state.receipts.find((row) => row.withdrawnBy === noteId) : undefined;
     if (interrupted) this.withdrawCheck(interrupted);
+    if (this.recheck && stopsRecheck(instruction)) {
+      for (const [key, { kind }] of this.quoted) this.withdrawCheck({ kind, key });
+      return;
+    }
     const requirement = ({ kind, command }: CheckTarget): Requirement => ({
       kind,
       key: command ? keyFor(this.state.cwd, command) : undefined
     });
     for (const amendment of checkAmendments(instruction, commandKind)) {
       if (amendment.action === 'withdrawActive') {
+        if (this.recheck && !interrupted && this.quoted.size === 1) {
+          for (const [key, { kind }] of this.quoted) this.withdrawCheck({ kind, key });
+        }
         // Resolve "this check" only against the attempt paired with this note.
         // A later task must never acquire the cancelled attempt's identity.
         continue;
@@ -481,12 +540,35 @@ export class ProjectVerification {
   }
 
   assertAllowedCommand(command: string) {
+    if (this.recheck) {
+      const target = this.activeRecheck(keyFor(this.state.cwd, command));
+      if (!target || target.command !== command)
+        throw new Error('只允许按原参数复验引用的检查，未执行替代命令。');
+    }
     if (this.withdrawnCommand(command)) {
       throw new Error('用户已撤回这项工程检查，命令未执行。请只运行最新要求的检查。');
     }
   }
 
   assertAllowedTool(name: string, args: Record<string, unknown>) {
+    if (this.recheck) {
+      if (!this.recheck.targets.allows(name) || (name === 'verify_project' && args.action === 'review_diff'))
+        throw new Error('本轮仅允许针对引用的检查核对、修复和复验。');
+      if (name === 'run_shell' || name === 'verify_project') {
+        const command = name === 'run_shell' ? args.command : args.customCommand;
+        if (typeof command === 'string') this.assertAllowedCommand(command);
+        else if (
+          !Array.isArray(args.checks) ||
+          !args.checks.length ||
+          args.checks.some(
+            (kind) =>
+              !this.required.some((item) => item.kind === kind && item.key && this.activeRecheck(item.key))
+          )
+        ) {
+          throw new Error('请使用原项目检查，执行器会按原参数复验。');
+        }
+      }
+    }
     if (!this.revisedKinds.size) return;
     if (name === 'run_shell' || (name === 'background_process' && args.action === 'start')) {
       if (typeof args.command === 'string') this.assertAllowedCommand(args.command);
@@ -509,6 +591,39 @@ export class ProjectVerification {
   /** Unknown exits block the entire batch, even if another tool uses a command alias. */
   reviewInputs(restarting?: AgentSession) {
     if (this.script) return false;
+    if (this.recheck) {
+      try {
+        this.recheck.targets.assertCurrent();
+        for (const row of this.state.receipts) {
+          if (row.status !== 'passed' || !this.activeRecheck(row.key)) continue;
+          const { targets, checkpoint } = this.recheck;
+          const revision = targets.revision(checkpoint);
+          const linked = linkedCheckOutput(restarting ?? targets.session, row);
+          if (
+            !linked ||
+            !linked.log.checkStamp ||
+            !row.inputs ||
+            linked.log.checkStamp !==
+              checkStamp(linked.log, row.inputs, linked.log.checkStamp.startsWith('all:')) ||
+            this.coverageIssue(linked.log.command, linked.log.tests) ||
+            !revision ||
+            row.recheckRevisions?.at(-1) !== revision ||
+            linked.log.command !== this.quoted.get(row.key)?.command
+          ) {
+            throw new Error('复验结果与修复后的文件或命令记录不匹配。');
+          }
+        }
+      } catch (error) {
+        this.recheckIssue = error instanceof Error ? error.message : '原检查已变化，请核对后重试。';
+        for (const row of this.state.receipts) {
+          if (!this.activeRecheck(row.key)) continue;
+          row.status = 'stale';
+          row.uncertain = true;
+          row.detail = this.recheckIssue;
+        }
+        return true;
+      }
+    }
     for (const receipt of this.state.receipts) {
       if (
         restarting &&
@@ -549,6 +664,7 @@ export class ProjectVerification {
     if (dir !== this.state.cwd || this.reviewInputs()) return 'uncertain';
     const receipt = this.state.receipts.find((row) => row.key === keyFor(dir, command));
     if (receipt?.status === 'passed' && receipt.exitCode === 0) return 'passed';
+    if (this.recheck && !this.recheckVersion(keyFor(dir, command))) return 'failed';
     if (receipt?.status === 'failed')
       return receipt.exitCode === undefined && receipt.uncertain === false ? 'run' : 'failed';
     if (receipt?.status === 'pending') return 'uncertain';
@@ -612,6 +728,7 @@ export class ProjectVerification {
     const cwd = projectPath(event.cwd);
     const key = this.script?.key ?? keyFor(cwd, event.command || 'missing:' + kind);
     if (this.withdrawn({ kind, key })) return false;
+    if (this.recheck && !this.activeRecheck(key)) return false;
     const prior = this.state.receipts.find((row) => row.key === key);
     if (!this.script && prior?.uncertain) return false;
     // Merely planning the next batch cannot replace evidence from a real execution.
@@ -629,12 +746,23 @@ export class ProjectVerification {
       )
         return false;
     }
+    const target = this.quoted.get(key);
+    let revisions = prior?.recheckRevisions;
+    if (target && event.status === 'pending') {
+      const revision = this.recheckVersion(key);
+      if (cwd !== this.state.cwd || target.command !== event.command || !revision || prior?.uncertain)
+        throw new Error('原检查或修改后的文件无法确认，未重复运行。');
+      revisions = [...(revisions ?? []), revision];
+    }
     const tests = event.tests;
     const issue =
       event.status === 'passed'
         ? testIssue(tests, this.requireEveryTest && (kind === 'test' || kind === 'custom'))
         : undefined;
-    const status = event.status === 'passed' && (event.exitCode !== 0 || issue) ? 'failed' : event.status;
+    const coverageIssue =
+      target && event.status === 'passed' ? this.coverageIssue(event.command, tests) : undefined;
+    const status =
+      event.status === 'passed' && (event.exitCode !== 0 || issue || coverageIssue) ? 'failed' : event.status;
     const receipt: ProjectReceipt = {
       key,
       inProject: cwd === this.state.cwd,
@@ -644,7 +772,8 @@ export class ProjectVerification {
       exitCode: event.exitCode,
       durationMs: event.durationMs,
       tests,
-      detail: issue ?? event.detail
+      ...(revisions && { recheckRevisions: revisions }),
+      detail: issue ?? coverageIssue ?? event.detail
     };
     const { log } = event;
     if (
@@ -672,6 +801,18 @@ export class ProjectVerification {
       }
       receipt.edited = event.status === 'pending' ? event.edited : prior?.edited;
       receipt.uncertain = event.uncertain;
+      if (
+        log &&
+        receipt.outputDigest &&
+        receipt.inputs &&
+        prior?.status === 'pending' &&
+        log.command === event.command &&
+        !event.uncertain &&
+        commandKind(event.command)
+      ) {
+        const stamp = checkStamp(log, receipt.inputs, this.requireEveryTest);
+        if (stamp) log.checkStamp = stamp;
+      }
     }
     const receipts = this.state.receipts;
     const index = receipts.findIndex((row) => row.key === key);
@@ -709,6 +850,7 @@ export class ProjectVerification {
     const rows: ProjectCheck[] = receipts.map(
       ({ key, label, status, exitCode, durationMs, detail, tests }) => ({
         label,
+        ...(this.quoted.has(key) && { recheck: this.quoted.get(key)?.before }),
         tests,
         status,
         exitCode,
@@ -727,19 +869,24 @@ export class ProjectVerification {
     for (const { kind, key } of this.required) {
       if (
         receipts.some(
-          (row) => row.inProject && row.kind === kind && (!key || row.key === key || row.status === 'missing')
+          (row) =>
+            row.inProject &&
+            row.kind === kind &&
+            (!key || row.key === key || (!this.recheck && row.status === 'missing'))
         )
       )
         continue;
       rows.push({
         label: key && key === this.script?.key ? '指定脚本' : labels[kind],
         status: 'missing',
+        ...(key && this.quoted.has(key) && { recheck: this.quoted.get(key)?.before }),
         detail:
-          key && key === this.script?.key && blocked
+          this.recheckIssue ??
+          (key && key === this.script?.key && blocked
             ? blocked
             : key
               ? '还未在原项目执行指定命令。'
-              : '还未取得原项目的检查结果。'
+              : '还未取得原项目的检查结果。')
       });
     }
     return rows;

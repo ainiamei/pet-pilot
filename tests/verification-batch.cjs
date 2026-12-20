@@ -15,7 +15,8 @@ buildSync({
     contents: [
       "export { requiresEveryTest, verifiedTestReply, withdrawnCheckReply } from './src/main/agent/testOutcome';",
       "export { combineTests, testIssue } from './src/shared/testEvidence';",
-      "export { ProjectVerification } from './src/main/agent/projectVerification';",
+      "export { ProjectVerification, commandKind } from './src/main/agent/projectVerification';",
+      "export { bindQuotedChecks, quotedCheckIntent } from './src/main/agent/quotedChecks';",
       "export { executeVerifyProject, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
       "export { tryExecuteCodexBuiltinTool } from './src/main/agent/tools/codexToolDispatch';"
     ].join('\n'),
@@ -37,7 +38,10 @@ const {
   withdrawnCheckReply,
   combineTests,
   testIssue,
-  ProjectVerification
+  ProjectVerification,
+  commandKind,
+  bindQuotedChecks,
+  quotedCheckIntent
 } = require(bundle);
 
 test('withdrawn checks drop unsupported verdicts without losing follow-up explanations', () => {
@@ -395,4 +399,201 @@ test('test counts are bound to the exact command output, including clipped logs'
     if (target !== 'log') saved.receipts[0].tests.passed += 1;
     assert.equal(restore().rows()[0].status, 'stale', target);
   }
+});
+
+test('quoted check intent requires an explicit instruction to repeat the selected check', () => {
+  for (const input of [
+    '请修复这个报错并重新验证。',
+    '修好后按原命令重跑',
+    'Fix this error and rerun the original test.'
+  ]) {
+    assert.equal(quotedCheckIntent(input), 'repair', input);
+  }
+  for (const input of ['重跑这条命令', '重新运行原检查', 'Please rerun the same command.']) {
+    assert.equal(quotedCheckIntent(input), 'rerun', input);
+  }
+  for (const input of [
+    '为什么会失败？',
+    '解释“请修复这个报错并重新验证。”',
+    '如果修好后重新验证会怎样',
+    '修复后不要重跑',
+    '改跑 npm run test:other',
+    '修复后重跑？',
+    '重新验证并提交',
+    'do not rerun',
+    'how to fix and rerun?'
+  ]) {
+    assert.equal(quotedCheckIntent(input), undefined, input);
+  }
+});
+
+function quotedFixture(command = 'npm test', tests, instruction = '修复后重新验证') {
+  const { cwd } = fixture();
+  const file = (name) => path.join(cwd, name);
+  fs.writeFileSync(file('tests.cjs'), 'before');
+  const original = { cwd, receipts: [] };
+  const start = new ProjectVerification(original, '运行 npm test');
+  const step = { command, cwd };
+  const log = {
+    ...step,
+    id: 'log',
+    toolId: 'id',
+    toolIndex: 0,
+    messageId: 'owner',
+    timestamp: 1,
+    output: 'error\nnpm run test:other',
+    tests,
+    exitCode: 1
+  };
+  const owner = {
+    id: 'owner',
+    role: 'assistant',
+    toolCalls: [{ id: 'id', name: 'run_shell', args: { command } }]
+  };
+  const session = { id: 'session', workspaceDir: cwd, messages: [owner], terminalLogs: [log] };
+  const quote = { kind: 'terminal', sessionId: session.id, messageId: owner.id, logId: log.id };
+  const prompt = { content: instruction, sourceQuotes: [quote, quote] };
+  start.record({ ...step, status: 'pending' });
+  start.record({ ...step, status: 'failed', exitCode: 1, tests, log });
+  const checkpoint = { project: { cwd, receipts: [] }, fileOutputs: [], recentActions: [] };
+  const bind = () => {
+    const recheck = bindQuotedChecks(session, prompt, commandKind);
+    const project = new ProjectVerification(checkpoint.project, prompt.content);
+    project.bindRecheck(recheck, checkpoint);
+    return { project, recheck };
+  };
+  return { bind, session, log, file, step, checkpoint };
+}
+
+test('quoted rechecks reject legacy, redirected, masked or untrusted command records before any operation', () => {
+  for (const command of [
+    'npm test && echo ok',
+    'npm test -- --updateSnapshot',
+    'npm test -- "--updateSnapshot"',
+    'pytest "-p" foo',
+    'npm test -- --"update"Snapshot',
+    'node --test --eval=arg',
+    'npm test -- "../other.test.js"',
+    'npm test -- [REDACTED]',
+    'npm test -- --prefix=subdir',
+    'node other.cjs'
+  ]) {
+    const { bind, log } = quotedFixture(command);
+    assert.equal(log.checkStamp, undefined, command);
+    assert.throws(bind, /无法.*复验/, command);
+  }
+  for (const changes of [
+    { checkStamp: undefined },
+    { aborted: true },
+    { timedOut: true },
+    { escalated: true },
+    { sandboxViolation: true },
+    { command: 'npm run test:other' },
+    { output: 'changed' }
+  ]) {
+    const { bind, log } = quotedFixture();
+    assert.ok(log.checkStamp);
+    Object.assign(log, changes);
+    assert.throws(bind);
+  }
+  const { bind, session, step } = quotedFixture();
+  session.currentCwd = path.join(step.cwd, 'different');
+  assert.throws(bind, /目录/);
+});
+
+test('quoted repairs require changed source bytes, exact arguments and only one attempt per revision', () => {
+  const command = 'npm test -- "two  spaces"';
+  const { bind, file, step, checkpoint } = quotedFixture(command);
+  const { project, recheck } = bind();
+  assert.equal(project.rows().length, 1);
+  assert.equal(project.nextRecheck(), undefined);
+  assert.equal(project.disposition(step.cwd, command), 'failed');
+  for (const bad of ['npm test', 'npm test -- "two spaces"', 'npm run test:other', 'npm test && echo ok']) {
+    assert.throws(() => project.disposition(step.cwd, bad), /原参数/);
+  }
+  for (const name of [
+    'package.json',
+    'tests.cjs',
+    'src.test.ts',
+    'spec/unit.py',
+    'test/entry.cjs',
+    'app.config.ts'
+  ]) {
+    fs.mkdirSync(path.dirname(file(name)), { recursive: true });
+    if (!fs.existsSync(file(name))) fs.writeFileSync(file(name), 'before');
+    assert.throws(() => recheck.prepare([{ path: file(name), content: 'skip' }]), /不能改动/);
+  }
+  const source = file('source.ts');
+  fs.writeFileSync(source, 'before');
+  const { createHash } = require('node:crypto');
+  const edit = (content) => {
+    const prepare = recheck.prepare([{ path: source, content }]);
+    const proof = checkpoint.fileOutputs[0] ?? { path: source, baseline: 'old' };
+    proof.content = { sha256: createHash('sha256').update(content).digest('hex') };
+    prepare(proof);
+    checkpoint.fileOutputs = [proof];
+    project.invalidate(true);
+    fs.writeFileSync(source, content);
+  };
+  edit('before');
+  assert.equal(project.nextRecheck(), undefined);
+  for (const version of ['first', 'second', 'third']) {
+    edit(version);
+    assert.equal(project.nextRecheck(), command);
+    project.record({ ...step, status: 'pending' });
+    project.record({ ...step, status: 'failed', exitCode: 1 });
+    edit(version);
+    assert.equal(project.nextRecheck(), undefined);
+  }
+  edit('fourth');
+  assert.equal(project.nextRecheck(), undefined);
+  assert.equal(bind().project.nextRecheck(), undefined);
+});
+
+test('a quoted failing suite cannot go green by dropping statistics, running fewer cases or adding skips', () => {
+  const tests = { total: 2, passed: 1, failed: 1, todo: 0, skipped: 0, cancelled: 0 };
+  for (const report of [undefined, { ...tests, total: 1, failed: 0 }, { ...tests, failed: 0, skipped: 1 }]) {
+    const { bind, step } = quotedFixture('npm test', tests, '重跑这条命令');
+    const { project } = bind();
+    assert.equal(project.nextRecheck(), step.command);
+    project.record({ ...step, status: 'pending' });
+    project.record({ ...step, status: 'passed', exitCode: 0, tests: report });
+    assert.equal(project.rows()[0].status, 'failed');
+    assert.match(project.rows()[0].detail, /统计/);
+    assert.deepEqual(project.rows()[0].recheck.tests, tests);
+  }
+});
+
+test('a cancelled quoted recheck cannot restart before launch or after a live interruption', () => {
+  for (const note of ['不用重跑了', '停止复验', '取消这条命令', 'do not rerun it']) {
+    const { bind, step } = quotedFixture('npm test', undefined, '重跑这条命令');
+    const { project } = bind();
+    assert.equal(project.nextRecheck(), step.command);
+    const watch = project.watchCommand(step.command, step.cwd);
+    assert.ok(project.withdrawRunning(note, 'note'), note);
+    assert.ok(watch.signal.aborted);
+    watch.close();
+    project.addRequirements(note);
+    assert.equal(project.nextRecheck(), undefined);
+    assert.throws(() => project.assertAllowedCommand(step.command));
+  }
+});
+
+test('indirect npm scripts and lifecycle hooks are protected even for cycles', () => {
+  const { cwd } = fixture();
+  const manifest = {
+    scripts: {
+      test: 'npm run unit',
+      unit: 'node checks.cjs',
+      preunit: 'node prepare.cjs',
+      postunit: 'npm run test'
+    }
+  };
+  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify(manifest));
+  const state = { cwd, receipts: [] };
+  const project = new ProjectVerification(state, '运行 npm test');
+  project.record({ cwd, command: 'npm test', status: 'pending' });
+  const names = state.receipts[0].inputs.paths.map((file) => path.basename(file));
+  assert.equal(names.filter((name) => name === 'checks.cjs').length, 1);
+  assert.ok(names.includes('prepare.cjs'));
 });

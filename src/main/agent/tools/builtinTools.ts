@@ -129,6 +129,7 @@ export interface ToolExecutionContext {
   authorizeImSend?: (summary: string) => Promise<boolean>;
   permissionMode?: ClaudePermissionMode;
   onProjectCheck?: (event: CheckEvent) => void;
+  coverageIssue?: (command: string, tests: CheckEvent['tests']) => string | undefined;
   requireEveryTest?: boolean;
   verificationDisposition?: VerificationDisposition;
   authorizeVerification?: (command: string) => Promise<string | undefined>;
