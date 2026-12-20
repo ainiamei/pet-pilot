@@ -32,10 +32,12 @@ function missingVersion(absolute: string): FileVersionGuard {
 /** Capture the actual file, including its identity when replaced with identical bytes. */
 export function captureFileVersion(
   filePath: string,
-  read?: { realPath: string; maxBytes: number; chunks: Buffer[] }
+  read?: { realPath: string; maxBytes: number; chunks: Buffer[] },
+  expected?: fs.BigIntStats
 ): FileVersionGuard {
   const absolute = path.resolve(filePath);
   const initial = fs.lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
+  if (!initial && expected) throw new Error('核验期间文件已消失。');
   if (!initial) return missingVersion(absolute);
   const check = (stat: fs.BigIntStats) => {
     if (!stat.isFile() || stat.nlink !== 1n) throw new Error('仅支持没有链接的普通文件。');
@@ -49,6 +51,7 @@ export function captureFileVersion(
     }
   };
   check(initial);
+  if (expected) check(expected);
   const realPath = fs.realpathSync.native(absolute);
   if (read && (read.realPath !== realPath || initial.size > BigInt(read.maxBytes))) {
     throw new Error('文件路径或大小超出预览范围。');
@@ -77,6 +80,19 @@ export function captureFileVersion(
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** HFS and some shared drives can report identical metadata across edits.
+ * Hash in fixed-size chunks, skipping the extra pass on high-resolution clocks. */
+export function coarseFileDigest(file: string, info: fs.BigIntStats) {
+  if (
+    !info.isFile() ||
+    info.nlink !== 1n ||
+    info.mtimeNs % 1_000_000n !== 0n ||
+    info.ctimeNs % 1_000_000n !== 0n
+  )
+    return undefined;
+  return captureFileVersion(file, undefined, info).digest;
 }
 
 export function matchesFileVersion(filePath: string, expected: FileVersionGuard): boolean {

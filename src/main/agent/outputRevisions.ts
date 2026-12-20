@@ -1,7 +1,7 @@
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import type { FileOutputCheck, TaskCheck, TaskRequirements } from '../../shared/types';
-import { fileOutputContent, fileVersion } from './taskChecks';
+import { fileOutputContent, guardedTextVersion } from './taskChecks';
 import { assertTaskPath } from './taskPath';
 
 function exactText(requirements: TaskRequirements, file: string) {
@@ -30,7 +30,14 @@ export function reconcileOutputChecks(
       if (text !== undefined && text !== exactText(before, check.path)) {
         // The latest write's digest is merged at verification. Text rules are
         // checked independently, including the case where no rewrite occurred.
-        return [{ type: check.type, path: check.path, baseline: check.baseline }];
+        return [
+          {
+            type: check.type,
+            path: check.path,
+            baseline: check.baseline,
+            baselineContent: check.baselineContent
+          }
+        ];
       }
     }
     return [check];
@@ -41,7 +48,7 @@ function targetVersion(workspace: string, file: string) {
   try {
     assertTaskPath(workspace, file);
     const stat = lstatSync(file, { bigint: true });
-    return stat.nlink === 1n ? fileVersion(stat) : null;
+    return stat.nlink === 1n ? guardedTextVersion(file, stat) : null;
   } catch {
     return null;
   }

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { coarseFileDigest } from '../../store/fileVersionGuard';
 
 const execFileAsync = promisify(execFile);
 
@@ -431,6 +432,7 @@ export type CompletedPatchChange =
 export function guardEditTarget(filePath: string): () => void {
   const before = fs.lstatSync(filePath, { bigint: true });
   if (!before.isFile() || before.nlink !== 1n) throw new Error(`目标必须是无链接的普通文件：${filePath}`);
+  const digest = coarseFileDigest(filePath, before);
   return () => {
     const current = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
     if (
@@ -440,7 +442,8 @@ export function guardEditTarget(filePath: string): () => void {
       before.ino !== current.ino ||
       before.size !== current.size ||
       before.mtimeNs !== current.mtimeNs ||
-      before.ctimeNs !== current.ctimeNs
+      before.ctimeNs !== current.ctimeNs ||
+      (digest !== undefined && digest !== coarseFileDigest(filePath, current))
     ) {
       throw new Error(`写入前目标已变化，请重新读取：${filePath}`);
     }

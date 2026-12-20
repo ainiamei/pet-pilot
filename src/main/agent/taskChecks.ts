@@ -1,5 +1,6 @@
-import { open, stat } from 'node:fs/promises';
-import { constants, type BigIntStats } from 'node:fs';
+import { lstat, open, stat } from 'node:fs/promises';
+import { constants, lstatSync, type BigIntStats } from 'node:fs';
+import { coarseFileDigest } from '../store/fileVersionGuard';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import type { SemanticBrowserEngine } from '../drivers/browserEngine';
@@ -10,6 +11,28 @@ import type { BrowserCheck, BrowserProfile, DesktopCheck, FileOutputCheck, TaskC
 
 export function fileVersion(info: BigIntStats): string | null {
   return info.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/') : null;
+}
+
+/** Only take a content baseline for an actual write. A model-supplied
+ * verification rule alone cannot request that an existing file be read. */
+export function prepareTextWrite(filePath: string, expected: string): FileOutputCheck {
+  const info = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  const baseline = info ? fileVersion(info) : null;
+  const content = fileOutputContent(expected);
+  const check: FileOutputCheck = { type: 'file_output', path: filePath, baseline, content };
+  // A different size already proves a change. Avoid scanning a large unrelated
+  // input when the proposed replacement is small.
+  if (baseline && info && (info.size === BigInt(content.bytes) || info.size <= 2n * 1024n * 1024n)) {
+    const sha256 = coarseFileDigest(filePath, info);
+    if (sha256) check.baselineContent = { version: baseline, sha256 };
+  }
+  return check;
+}
+
+export function guardedTextVersion(filePath: string, info: BigIntStats) {
+  const version = fileVersion(info);
+  const digest = coarseFileDigest(filePath, info);
+  return digest && version ? version + '/' + digest : version;
 }
 
 export async function prepareFileOutput(filePath: string, expected?: string): Promise<FileOutputCheck> {
@@ -200,7 +223,21 @@ export async function verifyTaskChecks(
         handle = await open(check.path, constants.O_RDONLY | constants.O_NONBLOCK);
         const info = await handle.stat({ bigint: true });
         const version = fileVersion(info);
-        if (!version || version === check.baseline) return false;
+        if (!version) return false;
+        if (version === check.baseline) {
+          // Matching timestamps alone prove nothing on a coarse volume.
+          // Require a different pre-write digest AND exact readback below.
+          const before = check.baselineContent;
+          if (
+            !before ||
+            before.version !== version ||
+            !check.content ||
+            !/^[a-f0-9]{64}$/.test(before.sha256) ||
+            before.sha256 === check.content.sha256 ||
+            info.nlink !== 1n
+          )
+            return false;
+        }
         const format = officeFormat(check.path);
         if (format === 'pptx') {
           const layout = await inspectOfficeDelivery(check.path);
@@ -211,9 +248,16 @@ export async function verifyTaskChecks(
         if (check.content) {
           if (info.size === 0n || info.size !== BigInt(check.content.bytes)) return false;
           const buffer = Buffer.alloc(check.content.bytes);
-          return (await handle.read(buffer, 0, buffer.length, 0)).bytesRead === buffer.length &&
-            createHash('sha256').update(buffer).digest('hex') === check.content.sha256 &&
-            fileVersion(await stat(check.path, { bigint: true })) === version;
+          if (
+            (await handle.read(buffer, 0, buffer.length, 0)).bytesRead !== buffer.length ||
+            createHash('sha256').update(buffer).digest('hex') !== check.content.sha256
+          )
+            return false;
+          const latest =
+            version === check.baseline
+              ? await lstat(check.path, { bigint: true })
+              : await stat(check.path, { bigint: true });
+          return fileVersion(latest) === version;
         }
         if (format) return fileVersion(await stat(check.path, { bigint: true })) === version;
         const buffer = Buffer.alloc(1);

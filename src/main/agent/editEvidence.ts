@@ -1,7 +1,7 @@
-import { lstatSync, statSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import type { FileOutputCheck, TaskCheckpoint, TaskRequirements } from '../../shared/types';
-import { fileOutputContent, fileVersion } from './taskChecks';
+import { fileOutputContent, prepareTextWrite } from './taskChecks';
 import { protectOriginalFiles } from './taskRequirements';
 import { assertOutputContent } from './outputContent';
 
@@ -33,17 +33,15 @@ export function recordPlannedEdits(
       continue;
     }
     const previous = outputs.get(path);
-    const baseline = previous
-      ? previous.baseline
-      : entry
-        ? fileVersion(statSync(path, { bigint: true }))
-        : null;
-    const proof: FileOutputCheck = {
-      type: 'file_output',
-      path,
-      baseline,
-      content: fileOutputContent(content)
-    };
+    const proof: FileOutputCheck = previous
+      ? {
+          type: 'file_output',
+          path,
+          baseline: previous.baseline,
+          baselineContent: previous.baselineContent,
+          content: fileOutputContent(content)
+        }
+      : prepareTextWrite(path, content);
     proofs.push(proof);
     outputs.set(path, proof);
     removed.delete(path);

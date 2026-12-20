@@ -378,6 +378,8 @@ export type DesktopCheck =
   | { type: 'desktop_value'; app: string; windowId: string; label: string; role: string; expected: string };
 export type FileOutputCheck = {
   type: 'file_output'; path: string; baseline: string | null;
+  /** Digest of the original bytes on coarse clocks. Never supplied by the model. */
+  baselineContent?: { version: string; sha256: string };
   content?: { bytes: number; sha256: string };
   /** Bound only after a direct write of the user's exact text reached disk. */
   exactWrite?: { version: string | null; ruleHash: string };

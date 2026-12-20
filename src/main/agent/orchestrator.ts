@@ -122,7 +122,7 @@ import { type CheckEvent, ProjectVerification } from './projectVerification';
 import { failureMessages, prepareProjectRepair, priorEdits, projectPath } from './projectEvidence';
 import { recordPlannedEdits, verifyRemovals } from './editEvidence';
 import { capturePendingPatch, guardPatchApproval, rememberCompletedPatch, observePendingPatch, type PatchRetry } from './patchRecovery';
-import { browserFieldChecks, configureTaskChecks, fileOutputContent, fileVersion, prepareFileOutput, verifyTaskChecks } from './taskChecks';
+import { browserFieldChecks, configureTaskChecks, fileOutputContent, guardedTextVersion, prepareFileOutput, prepareTextWrite, verifyTaskChecks } from './taskChecks';
 import { assessTaskRequirements, attachRequiredOutputs, captureTaskRequirements, hasTaskRequirements, protectOriginalFiles } from './taskRequirements';
 import type { VisualActionState } from './tools/visualControl';
 import { BrowserProgress, BUILTIN_TOOL_SPECS, executeBuiltinTool, type DesktopActionState, type ToolExecutionContext, type ToolExecutionOutput } from './tools/builtinTools';
@@ -2607,7 +2607,7 @@ ${session.rollingSummary}` });
           for (const output of checkpoint.fileOutputs ?? []) {
             const index = checks.findIndex((check) => check.type === 'file_output' && check.path === output.path);
             const check = checks[index];
-            if (check?.type === 'file_output') checks[index] = { ...check, content: check.content ?? output.content };
+            if (check?.type === 'file_output') checks[index] = { ...check, content: check.content ?? output.content, baselineContent: output.baselineContent };
             else if (!checks.some((item) => item.type === 'office_content' && item.path === output.path)) checks.push(output);
           }
           attachRequiredOutputs(requirements, checks);
@@ -3241,7 +3241,7 @@ ${session.rollingSummary}` });
               if (!revisedFile) return;
               assertTaskPath(operationCwd, revisedFile);
               const target = fs.realpathSync.native(path.resolve(operationCwd, revisedFile));
-              const version = fileVersion(fs.statSync(target, { bigint: true }));
+              const version = guardedTextVersion(target, fs.statSync(target, { bigint: true }));
               if (!version) throw new Error('指定脚本不是普通文件。');
               return target + '/' + version;
             };
@@ -3318,12 +3318,15 @@ ${session.rollingSummary}` });
             let actionOutput: NonNullable<TaskCheckpoint['fileOutputs']>[number] | undefined;
             if (outputFile) {
               const expected = tc.name === 'write_file' ? String(parsedArgs.content ?? '') : undefined;
-              const output = await prepareFileOutput(outputFile, expected);
+              const output = expected === undefined ? await prepareFileOutput(outputFile) : prepareTextWrite(outputFile, expected);
               verifyRevision?.(outputFile);
               if (steering.changed) throw new Error('已收到补充，原写入操作未执行。');
               actionOutput = { ...output };
               const previous = checkpoint.fileOutputs!.find((check) => check.path === output.path);
-              if (previous) output.baseline = previous.baseline;
+              if (previous) {
+                output.baseline = previous.baseline;
+                output.baselineContent = previous.baselineContent;
+              }
               // Journal the intended bytes without reopening the path. A failed
               // backup or a late conflict must also block the next model call.
               if (previous?.exactWrite) output.exactWrite = { ...previous.exactWrite, version: null };
@@ -3384,7 +3387,8 @@ ${session.rollingSummary}` });
                 }
                 if (check.type !== 'file_output') return check;
                 const output = checkpoint.fileOutputs?.find((file) => file.path === check.path);
-                return output ? { ...check, baseline: output.baseline, content: check.content ?? output.content } : check;
+                return output ? { ...check, baseline: output.baseline, baselineContent: output.baselineContent,
+                  content: check.content ?? output.content } : check;
               });
               checkpoint.checks = taskChecks;
               saveCheckpoint();

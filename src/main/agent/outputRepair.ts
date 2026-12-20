@@ -2,7 +2,7 @@ import { lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { RequirementResult, TaskRequirements, ToolCallEntry } from '../../shared/types';
 import { permitsOutputRepair } from './outputRepairIntent';
-import { fileVersion } from './taskChecks';
+import { guardedTextVersion } from './taskChecks';
 import { assertTaskPath } from './taskPath';
 
 // A missing document is never permission to put plaintext in a binary format.
@@ -24,7 +24,7 @@ function parentIdentity(workspace: string, file: string) {
 
 function currentVersion(file: string) {
   const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  return stat?.nlink === 1n ? fileVersion(stat) : null;
+  return stat?.nlink === 1n ? guardedTextVersion(file, stat) : null;
 }
 
 /** Track only this run's direct text deliveries. Neither a proposed tool call
