@@ -9,6 +9,7 @@ const { setTimeout: wait } = require('node:timers/promises');
 const { buildSync } = require('esbuild');
 
 const receipt = 'Fixture receipt';
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 async function until(read, timeout = 10000, stage = 'Chrome fixture') {
   const stop = Date.now() + timeout;
@@ -511,7 +512,6 @@ const readOnlyPage = `<!doctype html><html lang="zh"><head>
 async function checkReadOnly(tab, command, devtools, switchTabs) {
   const page = (expression) => devtools.eval(tab.session, expression);
   const read = (readId) => command(tab, { action: 'snapshot', readOnly: true, readId });
-  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const follow = (followId) => command(tab, { action: 'snapshot', readOnly: true, followId });
   const start = async () => {
     const result = await read();
@@ -664,12 +664,32 @@ async function checkReadOnly(tab, command, devtools, switchTabs) {
   );
 }
 
-async function checkPageExport(
-  tab,
-  command,
-  devtools,
-  { origin, scratch, parseTabExport, readTabPage, exportWorkbook, inspectOfficeFile }
-) {
+async function checkWorkbook(answer, filename, expected, { scratch, exportWorkbook, inspectOfficeFile }) {
+  const outputPath = path.join(scratch, filename);
+  const { data } = await exportWorkbook(
+    { markdown: answer.content, outputPath, expectedRows: answer.matrix },
+    {
+      signal: AbortSignal.timeout(25000),
+      store: { getWorkflowFile: () => path.join(scratch, 'test-flows.json') }
+    }
+  );
+  assert.equal(data.rowCount, expected.length - 1);
+  const { sheets } = await inspectOfficeFile(outputPath);
+  assert.equal(sheets.length, 1);
+  const { cells } = await inspectOfficeFile(outputPath, { sheet: sheets[0] });
+  assert.deepEqual(
+    cells.map(({ cell, value }) => [cell, value]),
+    expected.flatMap(([a, b], index) => [
+      ['A' + (index + 1), a],
+      ['B' + (index + 1), b]
+    ])
+  );
+  assert.ok(cells.every(({ formula }) => formula === undefined));
+  return sheets;
+}
+
+async function checkPageExport(tab, command, devtools, context) {
+  const { origin, parseTabExport, readTabPage } = context;
   const page = (expression) => devtools.eval(tab.session, expression);
   const request = parseTabExport('把当前表格中状态为待发货的订单号和状态导出为待发货.xlsx');
   assert.ok(request?.lookup, request?.clarification);
@@ -688,38 +708,19 @@ async function checkPageExport(
     });
   const answer = await read((action) => command(tab, action));
   assert.equal(answer.reason, '');
-  assert.deepEqual(answer.matrix, [
+  const expected = [
     ['订单号', '状态'],
     ['A-19', '待发货'],
     ['A-18', '待发货']
-  ]);
+  ];
+  assert.deepEqual(answer.matrix, expected);
   assert.equal(calls.length, 2);
   assert.equal(calls[1].verification, 'readback');
   assert.deepEqual(
     answer.checks.map(({ passed, pageSource }) => passed && pageSource),
     ['A-19', 'A-18'].map((id) => ({ origin, text: '订单号：' + id + ' | 状态：待发货' }))
   );
-  const outputPath = path.join(scratch, request.filename);
-  const { data } = await exportWorkbook(
-    { markdown: answer.content, outputPath, expectedRows: answer.matrix },
-    { signal, store: { getWorkflowFile: () => path.join(scratch, 'test-flows.json') } }
-  );
-  assert.equal(data.rowCount, 2);
-  const { sheets } = await inspectOfficeFile(outputPath);
-  assert.equal(sheets.length, 1);
-  const { cells } = await inspectOfficeFile(outputPath, { sheet: sheets[0] });
-  assert.deepEqual(
-    cells.map(({ cell, value }) => [cell, value]),
-    [
-      ['A1', '订单号'],
-      ['B1', '状态'],
-      ['A2', 'A-19'],
-      ['B2', '待发货'],
-      ['A3', 'A-18'],
-      ['B3', '待发货']
-    ]
-  );
-  assert.ok(cells.every(({ formula }) => formula === undefined));
+  const sheets = await checkWorkbook(answer, request.filename, expected, context);
   assert.doesNotMatch(
     JSON.stringify({ answer, calls, sheets }),
     /readId|followId|private-|excluded-|A-17|A-20|A-99|已发货|段落仿冒|备注|操作|ZX-781/
@@ -741,6 +742,256 @@ async function checkPageExport(
   console.log('PASS changed order status prevents a spreadsheet answer without clicking or editing controls');
 }
 
+// The page changes in place after an asynchronous load. Observe every click,
+// including clicks on a replaced button, independently of extension replies.
+const paginatedPage = `<!doctype html><html lang="zh"><body>
+  <main>
+    <div aria-label="当前账号" data-account-id="private-north">工作账号</div>
+    <table>
+      <thead><tr><th>订单号</th><th>备注</th><th>金额</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <nav aria-label="分页">
+      <span></span>
+      <button type="button">下一页</button>
+    </nav>
+  </main>
+  <script>
+    const original = document.querySelector('main').cloneNode(true);
+    const orders = [
+      [['A-26', '36.50'], ['A-21', '42']],
+      [['A-23', '42'], ['A-25', '18.75']],
+      [['A-22', '0']]
+    ];
+    let index;
+    let mode;
+    function render(number) {
+      index = number;
+      document.querySelector('nav span').textContent = '第 ' + number + ' 页，共 3 页';
+      document.querySelector('nav button').disabled = number === orders.length;
+      if (mode === 'stale' && number === 2) return;
+      const rows = orders[number - 1].slice();
+      if (mode === 'overlap' && number === 2) rows[0] = ['A-21', '50'];
+      const body = document.querySelector('tbody');
+      body.replaceChildren();
+      for (const [id, amount] of rows) {
+        const row = body.insertRow();
+        row.insertCell().textContent = id;
+        row.insertCell().textContent = 'private-' + id;
+        row.insertCell().textContent = amount;
+      }
+    }
+    window.prepare = (scenario) => {
+      document.querySelector('main').replaceWith(original.cloneNode(true));
+      mode = scenario;
+      window.events = { clicks: [], submissions: 0 };
+      render(1);
+    };
+    window.prepare();
+    document.addEventListener('click', (event) => {
+      window.events.clicks.push(index);
+      if (!event.target.matches('nav button')) return;
+      setTimeout(() => {
+        if (mode === 'switch') document.querySelector('[data-account-id]').dataset.accountId = 'private-south';
+        render(mode === 'skip' ? 3 : index + 1);
+      }, 120);
+    }, true);
+    document.addEventListener('submit', (event) => {
+      event.preventDefault();
+      window.events.submissions++;
+    }, true);
+  </script></body></html>`;
+
+const pageSnapshot = { action: 'snapshot', readOnly: true, pagination: true };
+const advance = (advanceId) => ({ action: 'next_page', advanceId });
+
+async function checkPagerGuards(tab, command, devtools, switchTabs) {
+  const page = (expression) => devtools.eval(tab.session, expression);
+  const read = async () => {
+    const first = await command(tab, pageSnapshot);
+    assert.match(first.readId, uuid, first.text);
+    assert.equal(first.advanceId, undefined);
+    return { ...pageSnapshot, readId: first.readId };
+  };
+  const confirm = async () => {
+    const reply = await command(tab, await read());
+    assert.match(reply.advanceId, uuid, reply.text);
+    return reply.advanceId;
+  };
+  const reject = async (request, reason) => {
+    const reply = await command(tab, request);
+    assert.equal(reply.blocked, true, reason);
+    assert.equal(reply.notExecuted, true, reason);
+    for (const key of ['readId', 'readTables', 'readLines', 'page', 'followId', 'advanceId']) {
+      assert.equal(reply[key], undefined, reason);
+    }
+    assert.deepEqual(await page('window.events'), { clicks: [], submissions: 0 }, reason);
+  };
+
+  for (const edit of [
+    'next.after(next.cloneNode(true))',
+    'next.disabled = true',
+    'next.type = "submit"',
+    'next.closest("nav").removeAttribute("aria-label")',
+    'next.closest("nav").before(document.createElement("form")); document.forms[0].append(next.parentNode)',
+    'next.closest("nav").before(document.createElement("form")); document.forms[0].id = "order"; next.setAttribute("form", "order")',
+    'const table = document.querySelector("table"); table.after(table.cloneNode(true))'
+  ]) {
+    await page(`{ window.prepare(); const next = document.querySelector('button'); ${edit} }`);
+    await reject(pageSnapshot, edit);
+  }
+  await page('window.prepare()');
+  const pending = await read();
+  const replace = 'const next = document.querySelector("button"); next.replaceWith(next.cloneNode(true))';
+  await page('{' + replace + '}');
+  await reject(pending, 'Control replaced between the two reads');
+  for (const edit of [
+    replace,
+    'document.querySelector("[data-account-id]").dataset.accountId = "private-south"',
+    'document.querySelector("td").textContent = "A-81"',
+    'document.querySelector("nav").style.visibility = "hidden"'
+  ]) {
+    await page('window.prepare()');
+    const token = await confirm();
+    await page('{' + edit + '}');
+    await reject(advance(token), edit);
+  }
+  await page('window.prepare()');
+  const inactive = await confirm();
+  await switchTabs();
+  await reject(advance(inactive), 'Returning to the original tab cannot restore a pending click');
+  console.log('PASS ambiguous, form-linked or changed controls and stale page context never trigger clicks');
+
+  const { readId } = await read();
+  await reject(advance(readId), 'An initial read cannot advance');
+  const token = await confirm();
+  await reject({ ...advance(token), readOnly: true }, 'A read-only command cannot click');
+  await reject(advance(token), 'A rejected attempt consumes the allowance');
+  console.log('PASS read handles and mixed or reused requests cannot authorize pagination');
+}
+
+async function checkPaginatedExport(tab, command, devtools, context) {
+  const { origin, parseTabExport, readTabPage } = context;
+  const page = (expression) => devtools.eval(tab.session, expression);
+  const request = parseTabExport('把当前表格的订单号和金额跨页导出为订单.xlsx');
+  assert.ok(request?.lookup && request.pagination, request?.clarification);
+  assert.equal(request.filename, '订单.xlsx');
+  const collect = async (scenario, pagination) => {
+    await page(`window.prepare(${JSON.stringify(scenario)})`);
+    const calls = [];
+    const requests = [];
+    const replies = [];
+    const approvals = [];
+    const answer = await readTabPage(
+      request.lookup,
+      origin,
+      async (action) => {
+        requests.push(action);
+        const result = await command(tab, action);
+        replies.push(result);
+        return result;
+      },
+      AbortSignal.timeout(25000),
+      (call) => void calls.push(call),
+      undefined,
+      {
+        spreadsheet: true,
+        pagination,
+        beforeConfirmation: async (pageCount) => {
+          approvals.push({ pages: pageCount, reads: replies.length, events: await page('window.events') });
+        }
+      }
+    );
+    assert.deepEqual(
+      approvals,
+      [{ pages: pagination ? 3 : undefined, reads: 1, events: { clicks: [], submissions: 0 } }],
+      scenario
+    );
+    assert.doesNotMatch(JSON.stringify({ answer, calls }), /readId|followId|advanceId|private-|备注/);
+    return { answer, requests, replies };
+  };
+
+  const expected = [
+    ['订单号', '金额'],
+    ['A-26', '36.50'],
+    ['A-21', '42'],
+    ['A-23', '42'],
+    ['A-25', '18.75'],
+    ['A-22', '0']
+  ];
+  const ordinary = await collect('current page');
+  assert.deepEqual(ordinary.answer.matrix, expected.slice(0, 3));
+  assert.equal(ordinary.requests.length, 2);
+  assert.ok(ordinary.replies.every((reply) => !reply.advanceId && !reply.page));
+  const { followId } = ordinary.replies[1];
+  assert.match(followId, uuid);
+  assert.equal((await command(tab, advance(followId))).blocked, true);
+  assert.deepEqual(await page('window.events'), { clicks: [], submissions: 0 });
+  console.log('PASS a default export reads only the current page and follow-up IDs cannot advance it');
+
+  const { answer, requests, replies } = await collect('all pages', request.pagination);
+  assert.equal(answer.reason, '');
+  assert.deepEqual(answer.matrix, expected);
+  assert.deepEqual(await page('window.events'), { clicks: [1, 2], submissions: 0 });
+  assert.equal(requests.length, 6);
+  const ids = new Set();
+  for (const index of [1, 2, 3]) {
+    const offset = (index - 1) * 2;
+    const [first, confirmed] = replies.slice(offset, offset + 2);
+    assert.deepEqual(requests[offset], index === 1 ? pageSnapshot : advance(replies[offset - 1].advanceId));
+    assert.deepEqual(requests[offset + 1], { ...pageSnapshot, readId: first.readId });
+    assert.match(first.readId, uuid);
+    ids.add(first.readId);
+    assert.equal(first.advanceId, undefined);
+    assert.equal(first.followId, undefined);
+    assert.deepEqual(first.page, { index, total: 3 });
+    const { advanceId } = confirmed;
+    assert.deepEqual(confirmed, { ...first, advanceId });
+    if (index === 3) assert.equal(advanceId, undefined);
+    else {
+      assert.match(advanceId, uuid);
+      ids.add(advanceId);
+    }
+  }
+  assert.equal(ids.size, 5, 'Each read and each permitted click needs a distinct handle');
+  assert.deepEqual(
+    answer.checks.map(({ label }) => label.split(' · ')[0]),
+    ['第 1 页', '第 1 页', '第 2 页', '第 2 页', '第 3 页']
+  );
+  assert.deepEqual(
+    answer.checks.map(({ passed, pageSource }) => passed && pageSource),
+    expected.slice(1).map(([id, amount]) => ({ origin, text: '订单号：' + id + ' | 金额：' + amount }))
+  );
+  const sheets = await checkWorkbook(
+    answer,
+    request.filename,
+    [expected[0], ...expected.slice(1).map(([id, amount]) => [id, Number(amount)])],
+    context
+  );
+  assert.doesNotMatch(JSON.stringify(sheets), /private-|备注/);
+  console.log(
+    'PASS one approval, two asynchronous clicks and six reads produce a verified five-row workbook'
+  );
+
+  // Restore the original rows on the same controls so only the consumed handle
+  // prevents a replay, not a disabled button or a mismatched page number.
+  await page('render(1)');
+  const replay = await command(tab, advance(replies[1].advanceId));
+  assert.equal(replay.blocked, true);
+  assert.equal(replay.notExecuted, true);
+  assert.deepEqual(await page('window.events'), { clicks: [1, 2], submissions: 0 });
+
+  for (const scenario of ['skip', 'stale', 'switch', 'overlap']) {
+    const failed = await collect(scenario, request.pagination);
+    assert.ok(failed.answer.reason, scenario);
+    assert.equal(failed.answer.matrix, undefined, scenario);
+    assert.doesNotMatch(failed.answer.content, /A-\d+|\|/, scenario);
+    assert.doesNotMatch(JSON.stringify(failed.answer.checks), /A-23|A-25|A-22|金额：50/, scenario);
+    assert.deepEqual(await page('window.events'), { clicks: [1], submissions: 0 }, scenario);
+  }
+  console.log('PASS skipped, unchanged or overlapping rows and an account change stop after one click');
+}
+
 async function run() {
   assert.ok(process.env.PETPILOT_TEST_CHROME, 'Set PETPILOT_TEST_CHROME to a Chrome for Testing executable');
   const root = path.resolve(__dirname, '..');
@@ -756,6 +1007,7 @@ async function run() {
     if (route === '/draft') return res.end(draftPage);
     if (route === '/mixed') return res.end(mixedPage);
     if (route === '/read-only') return res.end(readOnlyPage);
+    if (route === '/paginated') return res.end(paginatedPage);
     if (route === '/login') {
       return res.end(
         '<input type="password" aria-label="Login"><button onclick="location.href=\'/north\'">Sign in</button>'
@@ -909,7 +1161,7 @@ async function run() {
       assert.match(result.text, /@t2 button Send one report/);
       const approval = await inspectSend(grant);
       assert.ok(approval.proof, approval.text);
-      assert.match(approval.receiptId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+      assert.match(approval.receiptId, uuid);
       assert.notEqual(approval.proof, approval.receiptId);
       return approval;
     };
@@ -1154,7 +1406,14 @@ async function run() {
       await activate(south);
       await activate(readOnly);
     });
-    await checkPageExport(readOnly, command, devtools, { origin, scratch, ...require(file) });
+    const exportContext = { origin, scratch, ...require(file) };
+    await checkPageExport(readOnly, command, devtools, exportContext);
+    const paginated = await open('/paginated');
+    await checkPagerGuards(paginated, command, devtools, async () => {
+      await activate(south);
+      await activate(paginated);
+    });
+    await checkPaginatedExport(paginated, command, devtools, exportContext);
   } finally {
     handoff?.close();
     server.close();

@@ -2,7 +2,7 @@ import type { RequirementResult } from '../../shared/types';
 import type { PageTable } from '../drivers/tabHandoff';
 import { isKey, normalize, type PageLookup, type LookupScope } from './tabLookupIntent';
 
-function parseRow(line: string) {
+export function parseRow(line: string) {
   const cells = [];
   for (const segment of line.split(' | ')) {
     const pair = /^([^:：]{1,80})[:：]\s*(.+)$/.exec(segment);
@@ -70,7 +70,7 @@ function literal(value: string) {
   return value.replace(/[\\*_~&]/g, (char) => '\\' + char);
 }
 
-function table(headers: string[], values: string[][]) {
+export function table(headers: string[], values: string[][]) {
   if (!values.length) return '';
   const row = (cells: string[]) => '| ' + cells.map(literal).join(' | ') + ' |';
   return [row(headers), row(headers.map(() => '---')), ...values.map(row)].join('\n');
@@ -224,7 +224,7 @@ export function reviewPage(
     // 1.4 supported single-record lookup, but cannot establish table boundaries.
     if (!spreadsheet && scope.kind === 'records' && scope.keys.length === 1)
       return records(scope, labels, raw, origin);
-    return blocked('请更新并重新加载 PetPilot 标签页接管扩展 1.5.0。');
+    return blocked('请更新并重新加载 PetPilot 标签页接管扩展 1.6.0。');
   }
   const candidates = tables.filter(({ headers }) => {
     const names = new Set(headers.map(normalize));

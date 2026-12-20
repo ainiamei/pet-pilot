@@ -321,7 +321,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     publish();
     await until(async () => (await text('.msg-assistant')).includes('热启动回复'), 'Warm reply');
     assert.doesNotMatch(await usage(), /任务排队|累计加载模型|累计等待模型/);
-    const browser = (action, label, status = 'running') => {
+    const browser = (action, label, status = 'running', extra = {}) => {
       wc.send(
         'pilot:session-updated',
         session(
@@ -330,7 +330,7 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
             id: target.toolId,
             name: 'browser_control',
             status,
-            args: { action, label, text: 'PRIVATE-TEXT', value: 'PRIVATE-VALUE' }
+            args: { action, label, text: 'PRIVATE-TEXT', value: 'PRIVATE-VALUE', ...extra }
           },
           { latency: { queueMs: 1500, localStage: 'inference' } }
         )
@@ -342,6 +342,16 @@ module.exports = async function checkChatProgress(win, root, scratch, copied) {
     browser('fill_ref', '收货地址');
     await until(async () => /填写.*收货地址/.test(await status()), 'Browser input progress');
     assert.doesNotMatch(await text('.turn-progress'), /PRIVATE-TEXT|PRIVATE-VALUE/);
+    for (const [action, extra, expected] of [
+      ['snapshot', { pageNumber: 1 }, '正在读取第 1 页'],
+      ['next_page', { pageNumber: 2, pageCount: 3 }, '正在翻到第 2/3 页'],
+      ['snapshot', { pageNumber: 2, pageCount: 3, checking: true }, '正在复核第 2/3 页']
+    ]) {
+      browser(action, 'PRIVATE-LABEL', 'running', extra);
+      await until(async () => (await status()) === expected, expected);
+      await fits('.turn-progress');
+    }
+    console.log('PASS Narrow chat shows the verified page count during a paginated export');
     browser('click_ref', '提交订单', 'awaiting_approval');
     wc.send('pilot:presence', {
       sessionId: other.id,

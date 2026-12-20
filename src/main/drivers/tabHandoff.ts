@@ -19,8 +19,15 @@ export interface PageTable {
   complete: boolean;
 }
 
+interface PagePosition {
+  index: number;
+  total: number;
+}
+
 type Command = {
-  action: 'snapshot' | 'inspect' | 'inspect_fields' | 'fill_fields' | 'click_ref';
+  action: 'snapshot' | 'inspect' | 'inspect_fields' | 'fill_fields' | 'click_ref' | 'next_page';
+  pagination?: true;
+  advanceId?: string;
   readOnly?: true;
   followId?: string;
   readId?: string;
@@ -36,6 +43,8 @@ type Reply = {
   readId?: string;
   readLines?: string[];
   readTables?: PageTable[];
+  page?: PagePosition;
+  advanceId?: string;
   followId?: string;
   upgradeRequired?: boolean;
   fieldTargets?: FieldTarget[];
@@ -124,9 +133,25 @@ function validateTables(input: unknown, lines: readonly string[]): PageTable[] |
   return result;
 }
 
+function pagePosition(input: unknown): PagePosition | undefined {
+  if (!input || typeof input !== 'object' || !('index' in input) || !('total' in input)) return;
+  const { index, total } = input;
+  if (
+    typeof index !== 'number' ||
+    typeof total !== 'number' ||
+    !Number.isInteger(index) ||
+    !Number.isInteger(total) ||
+    index < 1 ||
+    index > total ||
+    total > 20
+  )
+    return;
+  return { index, total };
+}
+
 // A read can never mint an action proof, a field reference or a submission receipt.
 // Do not fall back to parsing the ordinary snapshot from older extensions.
-export function pageObservation(input: Record<string, unknown>, expectedId?: string) {
+export function pageObservation(input: Record<string, unknown>, expectedId?: string, pagination = false) {
   const { readId, readLines, followId } = input;
   if (
     input.blocked ||
@@ -156,7 +181,23 @@ export function pageObservation(input: Record<string, unknown>, expectedId?: str
   if (text.length > 14000 || text !== input.text) return;
   const readTables = validateTables(input.readTables, lines);
   if ((input.readTables !== undefined || followId !== undefined) && !readTables) return;
-  return { text, readId, readLines: lines, readTables, followId };
+  const observation = { text, readId, readLines: lines, readTables, followId };
+  const { advanceId } = input;
+  if (!pagination) {
+    if (input.page !== undefined || advanceId !== undefined) return;
+    return { ...observation, page: undefined, advanceId: undefined };
+  }
+  const page = pagePosition(input.page);
+  if (!page || followId !== undefined || readTables?.length !== 1 || !readTables[0].complete) return;
+  const { start, count, headers } = readTables[0];
+  if (lines.slice(start, start + count).some((line) => line.split(' | ').length !== headers.length)) return;
+  // Only a confirmed, non-final page can confer a single forward step.
+  if (expectedId && page.index < page.total) {
+    if (!isId(advanceId) || advanceId === readId) return;
+    return { ...observation, page, advanceId };
+  }
+  if (advanceId !== undefined) return;
+  return { ...observation, page, advanceId: undefined };
 }
 
 function readTargets(targets: unknown[]): FieldTarget[] | undefined {
@@ -374,17 +415,18 @@ export class TabHandoff {
         const pending = grant.pending;
         if (!pending?.sent || pending.id !== input.id || typeof input.text !== 'string') return send(409, {});
         const { action, receipt, receiptId } = pending.command;
-        if (action === 'snapshot' && pending.command.readOnly) {
+        if ((action === 'snapshot' && pending.command.readOnly) || action === 'next_page') {
+          const pagination = action === 'next_page' || pending.command.pagination === true;
           const observation =
             pending.command.followId === input.followId || pending.command.readId
-              ? pageObservation(input, pending.command.readId)
+              ? pageObservation(input, pending.command.readId, pagination)
               : undefined;
           pending.finish(
             observation
               ? { ...observation, blocked: false }
               : {
                   blocked: true,
-                  notExecuted: true,
+                  notExecuted: action !== 'next_page' || input.notExecuted === true,
                   login: input.login === true,
                   upgradeRequired:
                     !input.blocked && !input.login && !input.notExecuted && !input.readId && !input.readLines,

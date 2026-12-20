@@ -70,6 +70,39 @@ test('the table schema cannot overlap, change column order or claim lines outsid
   assert.equal(pageObservation({ ...data, followId: readId, readTables: [table] }), undefined);
 });
 
+test('navigation metadata requires a complete table, a bounded counter and a fresh confirmation', () => {
+  const readId = randomUUID();
+  const advanceId = randomUUID();
+  const base = {
+    text: lines.join('\n'),
+    readId,
+    readLines: lines,
+    readTables: [table],
+    page: { index: 1, total: 2 }
+  };
+  const confirmed = { ...base, advanceId };
+  assert.ok(pageObservation(base, undefined, true));
+  assert.equal(pageObservation(confirmed, readId, true)?.advanceId, advanceId);
+  assert.equal(pageObservation(base), undefined);
+  assert.equal(pageObservation(confirmed, readId), undefined);
+  assert.equal(pageObservation(confirmed, undefined, true), undefined);
+  assert.equal(pageObservation(base, readId, true), undefined);
+  for (const extra of [
+    { page: null },
+    { page: { index: 0, total: 1 } },
+    { page: { index: '1', total: 2 } },
+    { page: { index: 1, total: 2.5 } },
+    { page: { index: 1, total: 21 } },
+    { page: { index: 2, total: 2 } },
+    { followId: randomUUID() },
+    { advanceId: readId },
+    { advanceId: 'invalid' },
+    { readTables: [{ ...table, complete: false }] },
+    { readTables: [{ ...table, headers: [...headers, '额外列'] }] }
+  ])
+    assert.equal(pageObservation({ ...confirmed, ...extra }, readId, true), undefined);
+});
+
 test('a list preserves original order, an explicit key list preserves requested order', async () => {
   const listed = await answer('列出当前表格的设备号和电量');
   assert.equal(listed.reason, '');

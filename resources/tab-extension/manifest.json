@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PetPilot 标签页接管",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "把当前已登录的标签页交给本机 PetPilot。",
   "permissions": ["activeTab", "scripting", "storage", "alarms"],
   "host_permissions": ["http://127.0.0.1/*"],

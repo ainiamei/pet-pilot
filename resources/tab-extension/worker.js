@@ -35,6 +35,10 @@ async function operate(command, origin, epoch, navigation, sessionId) {
   delete state.read;
   const priorFollow = state.follow;
   delete state.follow;
+  const priorPage = state.page;
+  delete state.page;
+  const advancing = command.action === 'next_page';
+  const paginating = advancing || 'pagination' in command || 'advanceId' in command;
   const normalize = (text) => (text || '').normalize('NFC').trim().replace(/\s+/g, ' ');
   const trim = (text) => normalize(text).slice(0, 100);
   // A wrapping label can include the entire option list or a textarea's old
@@ -171,6 +175,10 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     current.every(
       ({ node, identity }, index) => node === prior[index].node && identity === prior[index].identity
     );
+  if (paginating) {
+    state.refs.clear();
+    return readPage();
+  }
   if (command.readOnly !== undefined || command.readId !== undefined || command.followId !== undefined) {
     state.refs.clear();
     const checking = command.readId !== undefined;
@@ -206,6 +214,49 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     )
       return refused('原只读记录已失效，请回到授权标签页重新读取。');
 
+    const snapshot = readBody();
+    if (snapshot.blocked) return snapshot;
+    const { text, readTables } = snapshot;
+    if (checking) {
+      if (priorRead.text !== text || JSON.stringify(priorRead.readTables) !== JSON.stringify(readTables))
+        return refused('页面正文或表格已改变，请重新读取。');
+      const followId = crypto.randomUUID();
+      state.follow = { id: followId, url: location.href, accounts, expires: Date.now() + 600_000 };
+      return { ...snapshot, readId: priorRead.id, followId };
+    }
+    const readId = crypto.randomUUID();
+    state.read = {
+      id: readId,
+      url: location.href,
+      epoch,
+      accounts,
+      text,
+      readTables,
+      expires: Date.now() + 90_000
+    };
+    return { ...snapshot, readId, ...(following && { followId: priorFollow.id }) };
+  }
+
+  function rendered(node) {
+    const style = getComputedStyle(node);
+    const box = node.getBoundingClientRect();
+    return (
+      node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+      box.width > 0 &&
+      box.height > 0 &&
+      box.right + scrollX > 0 &&
+      box.bottom + scrollY > 0 &&
+      style.clip === 'auto' &&
+      style.clipPath === 'none' &&
+      !style.filter.includes('opacity(0)') &&
+      !(['clip', 'hidden'].includes(style.overflowX) && node.scrollWidth > node.clientWidth) &&
+      !(['clip', 'hidden'].includes(style.overflowY) && node.scrollHeight > node.clientHeight) &&
+      style.fontSize !== '0px' &&
+      !/(?:^rgba\(.*,|\/)\s*0\)$/.test(style.webkitTextFillColor || style.color)
+    );
+  }
+
+  function readBody(pager) {
     // Keep rendered body text separate from the title, control descriptions
     // and form values used by the interactive snapshot.
     const excluded =
@@ -220,25 +271,8 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       if (!node.matches(excluded)) continue;
       for (const id of node.getAttribute('aria-labelledby').split(/\s+/)) if (id) labels.add(id);
     }
-    const readable = (node) => {
-      if (labels.has(node.id) || node.matches(excluded)) return false;
-      const style = getComputedStyle(node);
-      const box = node.getBoundingClientRect();
-      return (
-        node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
-        box.width > 0 &&
-        box.height > 0 &&
-        box.right + scrollX > 0 &&
-        box.bottom + scrollY > 0 &&
-        style.clip === 'auto' &&
-        style.clipPath === 'none' &&
-        !style.filter.includes('opacity(0)') &&
-        !(['clip', 'hidden'].includes(style.overflowX) && node.scrollWidth > node.clientWidth) &&
-        !(['clip', 'hidden'].includes(style.overflowY) && node.scrollHeight > node.clientHeight) &&
-        style.fontSize !== '0px' &&
-        !/(?:^rgba\(.*,|\/)\s*0\)$/.test(style.webkitTextFillColor || style.color)
-      );
-    };
+    const readable = (node) =>
+      node !== pager && !labels.has(node.id) && !node.matches(excluded) && rendered(node);
     const readLines = [];
     const readTables = [];
     let headerSize = 0;
@@ -300,8 +334,10 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         !node.querySelector('[aria-rowindex],[aria-colindex],tfoot');
       for (const row of rows) {
         if (overflow) return;
-        if (row.closest('[hidden],[aria-hidden="true" i]') || getComputedStyle(row).display === 'none')
+        if (row.closest('[hidden],[aria-hidden="true" i]') || getComputedStyle(row).display === 'none') {
+          if (paginating) complete = false;
           continue;
+        }
         if (
           row.cells.length !== names.length ||
           [...row.cells].some((cell) => cell.tagName !== 'TD' || cell.rowSpan !== 1 || cell.colSpan !== 1)
@@ -312,6 +348,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         // Bind by the original column index before dropping any unreadable
         // cells. An Actions column with buttons must not shift the other fields.
         const parts = values(row).flatMap((cell, index) => (cell ? [names[index] + '：' + cell] : []));
+        if (paginating && parts.length !== names.length) complete = false;
         const before = readLines.length;
         if (parts.length) add(parts.join(' | '));
         if (readLines.length === before) complete = false;
@@ -378,26 +415,178 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     flush();
     if (overflow) return refused('可见正文超出只读核验范围，请先缩小页面结果范围。');
     if (!readLines.length) return refused('没有可独立核验的可见正文。');
-    const text = readLines.join('\n');
-    if (checking) {
-      if (priorRead.text !== text || JSON.stringify(priorRead.readTables) !== JSON.stringify(readTables))
-        return refused('页面正文或表格已改变，请重新读取。');
-      const followId = crypto.randomUUID();
-      state.follow = { id: followId, url: location.href, accounts, expires: Date.now() + 600_000 };
-      return { text, readId: priorRead.id, readLines, readTables, followId };
-    }
-    const readId = crypto.randomUUID();
-    state.read = {
-      id: readId,
-      url: location.href,
-      epoch,
-      accounts,
-      text,
-      readTables,
-      expires: Date.now() + 90_000
-    };
-    return { text, readId, readLines, readTables, ...(following && { followId: priorFollow.id }) };
+    return { text: readLines.join('\n'), readLines, readTables };
   }
+
+  // Page numbers come from the rendered pager, never from body prose, a URL,
+  // or a label supplied by the caller. Only the native forward button can act.
+  function inspectPage() {
+    const pagers = document.querySelectorAll('[aria-label="分页"],[aria-label="pagination" i]');
+    const [pager] = pagers;
+    const tables = document.querySelectorAll('table');
+    const [table] = tables;
+    if (
+      pagers.length !== 1 ||
+      tables.length !== 1 ||
+      !pager.matches('nav,div,section,[role=navigation i]') ||
+      pager.closest(
+        'form,[role=form i],a,label,button,[contenteditable],[inert],[hidden],[aria-hidden=true i],[aria-disabled=true i]'
+      ) ||
+      pager.querySelector(
+        'form,a,input,select,textarea,label,[contenteditable],[hidden],[inert],[aria-hidden=true i],[role]:not(button)'
+      ) ||
+      ![pager, ...pager.querySelectorAll('*')].every((node) => rendered(node) && exposed(node))
+    )
+      return;
+    let next;
+    for (const button of pager.querySelectorAll('button')) {
+      const name = normalize(button.innerText);
+      if (/^(?:上一页|previous(?: page)?)$/i.test(name)) continue;
+      if (
+        next ||
+        !(button instanceof HTMLButtonElement) ||
+        button.type !== 'button' ||
+        button.form ||
+        button.matches(
+          '[form],[formaction],[formmethod],[formtarget],[formenctype],[formnovalidate],[command],[commandfor],[popovertarget],[aria-labelledby],[role]'
+        ) ||
+        !/^(?:下一页|next(?: page)?)$/i.test(name) ||
+        name !== label(button) ||
+        name !== normalize(button.textContent) ||
+        (button.title && normalize(button.title) !== name)
+      )
+        return;
+      next = button;
+    }
+    const walker = document.createTreeWalker(pager, NodeFilter.SHOW_TEXT);
+    let position = '';
+    for (let leaf = walker.nextNode(); leaf; leaf = walker.nextNode()) {
+      if (!leaf.parentElement.closest('button')) position += leaf.data;
+    }
+    position = normalize(position);
+    const match =
+      /^第\s*([1-9]\d*)\s*页\s*[，,]\s*共\s*([1-9]\d*)\s*页$/.exec(position) ||
+      /^page ([1-9]\d*) of ([1-9]\d*)$/i.exec(position) ||
+      /^([1-9]\d*)\s*\/\s*([1-9]\d*)$/.exec(position);
+    if (!match) return;
+    const index = Number(match[1]);
+    const total = Number(match[2]);
+    const enabled = next && !next.matches(':disabled') && !next.closest('[aria-disabled=true i]');
+    const hasMore = index < total;
+    if (index > total || total > 20 || Boolean(enabled) !== hasMore) return;
+
+    const body = readBody(pager);
+    if (body.blocked || body.readTables.length !== 1 || !body.readTables[0].complete) return;
+    const { start, count, headers } = body.readTables[0];
+    return {
+      pager,
+      next,
+      table,
+      caption: normalize(pager.innerText),
+      headers: JSON.stringify(headers),
+      rows: body.readLines.slice(start, start + count),
+      snapshot: { ...body, page: { index, total } }
+    };
+  }
+
+  async function readPage() {
+    const checking = 'readId' in command;
+    const valid = advancing
+      ? Object.keys(command).length === 2 && typeof command.advanceId === 'string'
+      : command.action === 'snapshot' &&
+        command.readOnly === true &&
+        command.pagination === true &&
+        Object.keys(command).every((key) => ['action', 'readOnly', 'pagination', 'readId'].includes(key));
+    if (!valid) return refused('分页核验不能与其他操作混用。');
+    const url = location.href;
+    const current = !document.hidden && document.body && inspectPage();
+    if (!current) return refused('请确认仅有一张完整可读的表格，且页码和下一页按钮清晰可见。');
+    const { index, total } = current.snapshot.page;
+    const samePage = (a, b) =>
+      a.pager === b.pager &&
+      a.next === b.next &&
+      a.table === b.table &&
+      a.caption === b.caption &&
+      JSON.stringify(a.snapshot) === JSON.stringify(b.snapshot);
+    const begin = (view) => {
+      const readId = crypto.randomUUID();
+      state.page = { readId, url, epoch, accounts, view, expires: Date.now() + 90_000 };
+      return { ...view.snapshot, readId };
+    };
+    if (!checking && !advancing) return index === 1 ? begin(current) : refused('请先回到列表第一页。');
+    if (
+      !priorPage ||
+      (advancing
+        ? priorPage.advanceId !== command.advanceId
+        : !priorPage.readId || priorPage.readId !== command.readId) ||
+      priorPage.epoch !== epoch ||
+      priorPage.url !== url ||
+      priorPage.expires <= Date.now() ||
+      !sameAccounts(priorPage.accounts) ||
+      !samePage(priorPage.view, current)
+    )
+      return refused('原分页记录、页面或账号已变化，请从第一页重新核对。');
+    if (checking) {
+      const result = { ...current.snapshot, readId: priorPage.readId };
+      if (index === total) return result;
+      const advanceId = crypto.randomUUID();
+      state.page = { advanceId, url, epoch, accounts, view: current, expires: priorPage.expires };
+      return { ...result, advanceId };
+    }
+
+    // A pager may change its number before replacing the rows. Wait for two
+    // matching observations of the new data, without ever retrying the click.
+    const interrupted = { blocked: true, text: '翻页后未能核实相邻页，请在原标签页检查列表。' };
+    let cancelled = false;
+    const prevent = (event) => {
+      cancelled = true;
+      if (event.userInitiated) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    window.addEventListener('submit', prevent, true);
+    window.navigation.addEventListener('navigate', prevent, true);
+    try {
+      const deadline = Date.now() + 2_000;
+      let candidate;
+      current.next.click();
+      do {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (
+          cancelled ||
+          globalThis.petPilotHandoff !== state ||
+          document.hidden ||
+          !document.body ||
+          location.href !== url ||
+          isLogin() ||
+          !sameAccounts(accounts, readAccounts())
+        )
+          return interrupted;
+        const view = inspectPage();
+        if (view) {
+          const page = view.snapshot.page;
+          if (
+            page.total !== total ||
+            (page.index !== index && page.index !== index + 1) ||
+            view.headers !== current.headers ||
+            view.pager !== current.pager
+          )
+            return interrupted;
+          if (page.index === index + 1 && view.rows.every((row) => !current.rows.includes(row))) {
+            if (candidate && samePage(candidate, view)) return begin(view);
+            candidate = view;
+            continue;
+          }
+        }
+        candidate = undefined;
+      } while (Date.now() < deadline);
+      return interrupted;
+    } finally {
+      window.removeEventListener('submit', prevent, true);
+      window.navigation.removeEventListener('navigate', prevent, true);
+    }
+  }
+
   const accountDetails = () => {
     const details = accounts.slice(0, 20).map((item) => item.detail);
     if (accounts.length > details.length)
@@ -929,14 +1118,14 @@ async function operate(command, origin, epoch, navigation, sessionId) {
 // Never serialize this data to the bridge or to disk.
 const redirects = new Map();
 // Consume even if Chrome rejects the request before script injection.
-const followUps = new Map();
+const continuations = new Map();
 async function perform(grant, command) {
-  const previous = followUps.get(grant.tab);
-  followUps.delete(grant.tab);
+  const previous = continuations.get(grant.tab);
+  continuations.delete(grant.tab);
   try {
     if (
       command.followId !== undefined &&
-      (previous?.id !== command.followId || previous.sessionId !== grant.sessionId)
+      (previous?.followId !== command.followId || previous.sessionId !== grant.sessionId)
     )
       return reject('追问已失效，请重新指定查询对象。');
     const epoch = processId + ':' + focusEpoch;
@@ -945,8 +1134,27 @@ async function perform(grant, command) {
     if (!tab.active || tab.windowId !== window.id || new URL(tab.url).origin !== grant.origin) {
       return reject('目前活动的标签页已切换或离开授权站点。');
     }
+    const advancing = command.action === 'next_page';
+    const paginating = advancing || 'pagination' in command || 'advanceId' in command;
+    const continuing = paginating && (advancing || 'readId' in command);
+    const handle = advancing ? 'advanceId' : 'readId';
+    if (
+      paginating &&
+      (epoch !== processId + ':' + focusEpoch ||
+        (continuing &&
+          (!previous?.documentId ||
+            previous.sessionId !== grant.sessionId ||
+            previous.epoch !== epoch ||
+            previous.url !== tab.url ||
+            !previous[handle] ||
+            previous[handle] !== command[handle])))
+    )
+      return reject('原分页记录已失效，请重新读取。');
     const reading =
-      command.readOnly !== undefined || command.readId !== undefined || command.followId !== undefined;
+      paginating ||
+      command.readOnly !== undefined ||
+      command.readId !== undefined ||
+      command.followId !== undefined;
     const redirect = reading ? undefined : redirects.get(grant.tab);
     const navigation =
       command.action === 'snapshot' &&
@@ -965,15 +1173,40 @@ async function perform(grant, command) {
     )
       redirects.delete(grant.tab);
     const [reply] = await chrome.scripting.executeScript({
-      target: { tabId: grant.tab, frameIds: [0] },
+      target: continuing
+        ? { tabId: grant.tab, documentIds: [previous.documentId] }
+        : { tabId: grant.tab, frameIds: [0] },
       func: operate,
       args: [command, grant.origin, epoch, navigation, grant.sessionId]
     });
-    if (reading && epoch !== processId + ':' + focusEpoch) return reject('标签页焦点已改变，请重新读取。');
+    if (reading && epoch !== processId + ':' + focusEpoch) {
+      const text = '标签页焦点已改变，请重新读取。';
+      return advancing ? { blocked: true, text } : reject(text);
+    }
     if (!reply?.result) return { blocked: true, text: '没有读取到授权页面。' };
     const { redirect: next, ...result } = reply.result;
-    if (command.readId && result.followId && !result.blocked)
-      followUps.set(grant.tab, { id: result.followId, sessionId: grant.sessionId });
+    if (paginating && !result.blocked) {
+      const current = await chrome.tabs.get(grant.tab);
+      if (
+        !current.active ||
+        current.url !== tab.url ||
+        current.windowId !== tab.windowId ||
+        epoch !== processId + ':' + focusEpoch
+      )
+        return { blocked: true, text: '分页期间授权标签页已变化，请重新读取。' };
+      if (!command.readId || result.advanceId) {
+        const nextHandle = command.readId ? 'advanceId' : 'readId';
+        continuations.set(grant.tab, {
+          [nextHandle]: result[nextHandle],
+          sessionId: grant.sessionId,
+          documentId: reply.documentId,
+          url: tab.url,
+          epoch
+        });
+      }
+    } else if (command.readId && result.followId && !result.blocked) {
+      continuations.set(grant.tab, { followId: result.followId, sessionId: grant.sessionId });
+    }
     if (next && command.action === 'click_ref' && next.id === command.receiptId) {
       // A later manual visit to this URL must not revive the approval.
       redirects.set(grant.tab, {
@@ -994,7 +1227,7 @@ async function poll(grant) {
   const reply = await post('/poll', grant.token, target(grant));
   if (reply.revoked) {
     redirects.delete(grant.tab);
-    followUps.delete(grant.tab);
+    continuations.delete(grant.tab);
     return chrome.storage.session.remove(key(grant.tab));
   }
   if (!reply.id) return;
@@ -1024,13 +1257,18 @@ chrome.tabs.onActivated.addListener(() => {
 chrome.windows.onFocusChanged.addListener((id) => {
   if (id !== chrome.windows.WINDOW_ID_NONE) focusEpoch++;
 });
+// Returning to a document via history cannot restore an earlier grant to advance.
+chrome.tabs.onUpdated.addListener((tab, change) => {
+  if ((change.url || change.status === 'loading') && continuations.get(tab)?.documentId)
+    continuations.delete(tab);
+});
 chrome.tabs.onRemoved.addListener((tab) => void revoke(tab));
 chrome.alarms.onAlarm.addListener(() => void pump());
 void chrome.alarms.create('handoff', { periodInMinutes: 0.5 });
 
 async function revoke(tab) {
   redirects.delete(tab);
-  followUps.delete(tab);
+  continuations.delete(tab);
   const grant = (await chrome.storage.session.get(key(tab)))[key(tab)];
   if (grant) {
     await chrome.storage.session.remove(key(tab));

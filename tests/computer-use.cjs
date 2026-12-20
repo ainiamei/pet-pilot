@@ -1838,6 +1838,7 @@ require('./handoff-readonly.cjs')({ test, orchestrate, parseTabLookup: require(b
 require('./handoff-conversation.cjs')({ test, orchestrate });
 require('./chat-table-export.cjs')({ test, orchestrate, scratch, ...require(bundle) });
 require('./tab-export.cjs')({ test, orchestrate, scratch, ...require(bundle) });
+require('./tab-pagination.cjs')({ test, orchestrate, scratch, ...require(bundle) });
 require('./tab-export-recovery.cjs')({ test, orchestrate, scratch, ...require(bundle) });
 
 test('11. approval shows live account and recipient, then refuses a changed destination', async ({ browser, origin }) => {

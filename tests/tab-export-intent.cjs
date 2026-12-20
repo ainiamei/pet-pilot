@@ -75,6 +75,72 @@ test('explicit record keys preserve order without broadening into a list', () =>
   });
 });
 
+test('only explicit all-page table requests opt in and preserve the exact query', () => {
+  for (const prompt of [
+    '把当前表格所有页面中状态为待发货的订单号和金额导出为待发货.xlsx',
+    '请导出当前表格所有页面中状态为待发货的订单号和金额为待发货.xlsx',
+    '把已授权网页上的表格的全部分页中状态为待发货的订单号和金额导出为待发货.xlsx'
+  ]) {
+    assert.deepEqual(
+      parseTabExport(prompt),
+      {
+        lookup: {
+          scope: { kind: 'list', filter: { label: '状态', value: '待发货' } },
+          labels: ['订单号', '金额']
+        },
+        filename: '待发货.xlsx',
+        pagination: true
+      },
+      prompt
+    );
+  }
+  assert.deepEqual(parseTabExport('请把当前表格的全部分页导出为Excel'), {
+    lookup: { scope: { kind: 'list' }, labels: [] },
+    pagination: true
+  });
+  assert.deepEqual(parseTabExport('把当前表格中所有页面的订单号导出为 Excel'), {
+    lookup: { scope: { kind: 'list' }, labels: ['订单号'] },
+    pagination: true
+  });
+  assert.deepEqual(parseTabExport('把当前表格所有页面中状态为不合格的类别导出为 Excel'), {
+    lookup: { scope: { kind: 'list', filter: { label: '状态', value: '不合格' } }, labels: ['类别'] },
+    pagination: true
+  });
+  assert.deepEqual(parseTabExport('把当前表格的订单号和金额跨页导出为订单.xlsx'), {
+    lookup: { scope: { kind: 'list' }, labels: ['订单号', '金额'] },
+    filename: '订单.xlsx',
+    pagination: true
+  });
+  assert.deepEqual(parseTabExport('Export ID and Total from all pages of the current table to orders.xlsx'), {
+    lookup: { scope: { kind: 'list' }, labels: ['ID', 'Total'] },
+    filename: 'orders.xlsx',
+    pagination: true
+  });
+  assert.deepEqual(parseTabExport('Export all pages from the current table to sales.xlsx'), {
+    lookup: { scope: { kind: 'list' }, labels: [] },
+    filename: 'sales.xlsx',
+    pagination: true
+  });
+  assert.deepEqual(
+    parseTabExport('Export ID from all pages of the current table where Status is Paid to Excel'),
+    {
+      lookup: { scope: { kind: 'list', filter: { label: 'Status', value: 'Paid' } }, labels: ['ID'] },
+      pagination: true
+    }
+  );
+});
+
+test('all visible rows and page words in filenames keep the single-page default', () => {
+  assert.deepEqual(parseTabExport('把当前表格的所有行导出为全部分页.xlsx'), {
+    lookup: { scope: { kind: 'list' }, labels: [] },
+    filename: '全部分页.xlsx'
+  });
+  assert.deepEqual(parseTabExport('Export all rows from the current table to "all pages.xlsx"'), {
+    lookup: { scope: { kind: 'list' }, labels: [] },
+    filename: 'all pages.xlsx'
+  });
+});
+
 test('only explicit tables or records request all visible columns', () => {
   for (const prompt of [
     '把当前表格导出为 Excel',
@@ -99,6 +165,10 @@ test('chat follow-ups, unrelated work, negations and questions do not request a 
     '把当前网页保存为 PDF',
     '请告诉我如何把当前表格导出为 Excel',
     '不要把当前表格导出为 Excel',
+    '不要把当前表格所有页面的记录导出为 Excel',
+    '把当前表格的订单号不要跨页导出为订单.xlsx',
+    '把当前表格的全部分页导出为 Excel 吗？',
+    'Never export ID from all pages of the current table to Excel',
     '把当前表格导出为 Excel 吗？',
     'Export this table to sales.xlsx',
     'Save the previous table as report.xlsx',
@@ -106,6 +176,39 @@ test('chat follow-ups, unrelated work, negations and questions do not request a 
     'Do not export the current table as Excel'
   ]) {
     assert.equal(parseTabExport(prompt), undefined, prompt);
+  }
+});
+
+test('partial, conflicting or compound pagination never produces a fresh lookup', () => {
+  for (const prompt of [
+    '把当前表格前3页导出为 Excel',
+    '把当前表格前 N 页跨页导出为 Excel',
+    '把当前表格所有页面的前2行导出为 Excel',
+    '把当前表格的前两页跨页导出为 Excel',
+    '把当前表格第 2 页的订单号导出为 Excel',
+    '把当前表格的部分分页导出为 Excel',
+    '把当前表格的订单号不跨页导出为 Excel',
+    '把当前表格的订单号不允许跨页导出为 Excel',
+    '把当前表格的订单号别跨页导出为 Excel',
+    '把当前表格所有页面的订单号别导出为 Excel',
+    '把当前网页的所有页面导出为 Excel',
+    '把当前表格中状态为所有页面的订单号导出为 Excel',
+    '把当前表格的全部分页的部分行导出为 Excel',
+    '把当前表格所有页面的金额是多少导出为 Excel',
+    '把当前表格所有页面的订单号和所有列导出为 Excel',
+    '把当前表格所有页面中订单 A-17 的状态导出为 Excel',
+    '把当前表格所有页面中状态为已发货且金额为零的订单号导出为 Excel',
+    '把当前表格所有页面的订单号跨页导出为 Excel',
+    '把当前表格所有页面的金额排序并导出为 Excel',
+    '把当前表格的全部分页导出为 Excel 后发送给同事',
+    'Export ID from the first 3 pages of the current table to Excel',
+    'Export ID from all pages of the current tab to Excel',
+    'Export data from all pages of the current table to Excel',
+    'Export ID and print from all pages of the current table to Excel',
+    'Export ID from all pages of the current table to sales.xlsx and email it'
+  ]) {
+    const result = parseTabExport(prompt);
+    assert.ok(result?.clarification && !result.lookup && !result.pagination, prompt);
   }
 });
 
@@ -120,7 +223,6 @@ test('ambiguous page scope, compound commands and invalid destinations require c
     '把当前表格中状态为待发货且区域为北区的记录导出为 Excel',
     '把当前表格中状态不为已发货的记录导出为 Excel',
     '把当前表格中状态为待发货的订单号和所有列导出为 Excel',
-    '把当前表格中所有页面的订单号导出为 Excel',
     '把当前网页中的全站记录导出为 Excel',
     '把当前表格的金额按降序排序并导出为 Excel',
     '把当前表格的订单号和订单号导出为 Excel',
@@ -131,7 +233,6 @@ test('ambiguous page scope, compound commands and invalid destinations require c
     '把当前表格导出为“未配对.xlsx',
     'Export data from the current page as Excel',
     'Save all data from the current table as Excel',
-    'Export all pages from the current table to sales.xlsx',
     'Export ID from the current table where State is Paid and City is Rome to sales.xlsx',
     'Export ID from the current table to sales.xlsx and email it'
   ]) {

@@ -137,11 +137,13 @@ export async function evaluateToolSafety(
     }
     if (toolName === 'export_office_document' && args.format === 'xlsx') {
       const file = resolveOfficeOutputPath(args.outputPath, 'xlsx', baseCwd);
+      const paging = typeof args.pageCount === 'number' && args.pageCount > 1
+        ? `将依次点击授权表格的“下一页”，核对全部 ${args.pageCount} 页。` : '';
       return {
         requiresApproval: true,
         riskLevel: 'medium',
         title: '允许本次保存 Excel 工作簿？',
-        detail: `当前为只读模式。本次将新建文件 ${file}，不会覆盖已有文件。`,
+        detail: `当前为只读模式。${paging}本次将新建文件 ${file}，不会覆盖已有文件。`,
         sandboxEscalation: true
       };
     }

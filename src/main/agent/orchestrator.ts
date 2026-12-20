@@ -1244,7 +1244,7 @@ export class AgentOrchestrator {
       }
       const readPage = (lookup: PageRequest, origin: string, options?: TabReadOptions) =>
         readTabPage(lookup, origin, async (command) => {
-          if (handoffOrigin !== origin) throw new Error('需要原标签页授权。');
+          if (handoffOrigin !== origin || session.tabHandoffOrigin !== origin) throw new Error('需要原标签页授权。');
           const reply = await runInTab(command);
           if (session.tabHandoffOrigin !== origin || this.tabHandoff?.origin(session.id) !== origin) {
             throw new Error('原标签页授权已改变。');
@@ -1252,9 +1252,12 @@ export class AgentOrchestrator {
           return reply;
         }, abortController.signal, (call, checking) => {
           assistantMsg.toolCalls!.push(call);
-          this.onPresenceChange({ phase: 'browsing', sessionId: session.id,
-            statusText: checking ? '正在复核网页原文…' : '正在读取授权标签页…' });
-          markTool(false);
+          const { pageNumber, pageCount } = call.args;
+          const statusText = pageNumber
+            ? (checking ? '正在复核' : '正在读取') + '第 ' + pageNumber + (pageCount ? '/' + pageCount : '') + ' 页…'
+            : checking ? '正在复核网页原文…' : '正在读取授权标签页…';
+          this.onPresenceChange({ phase: 'browsing', sessionId: session.id, statusText });
+          markTool(call.args.action === 'next_page');
           publishReply();
         }, (query, id) => this.tabConversation.remember(session.id, assistantMsg.id, origin, query, id), options);
       const workbookSource = tabExport ? { tabExport } : tableExport ? { tableExport, tableReply } : undefined;
