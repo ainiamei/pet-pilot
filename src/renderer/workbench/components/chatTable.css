@@ -14,9 +14,14 @@
 .md-table-scroll :is(th, td) {
   min-width: 6em;
 }
-.copy-table-btn {
-  display: block;
-  margin: 0 0 4px auto;
+.md-table-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.md-table-actions button {
   padding: 4px 9px;
   min-height: 30px;
   font: inherit;
@@ -27,12 +32,18 @@
   border-radius: 7px;
   cursor: pointer;
 }
-.copy-table-btn:hover {
+.md-table-actions button:hover {
   background: var(--hover);
   color: var(--text);
 }
-.copy-table-btn:focus-visible,
+.md-table-actions button:focus-visible,
 .md-table-scroll:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
+}
+.md-content[data-paused] .save-table-btn {
+  display: none;
+}
+.save-table-btn[aria-busy='true'] {
+  cursor: progress;
 }

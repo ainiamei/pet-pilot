@@ -1,4 +1,5 @@
 import { marked } from 'marked';
+import { markdownBody } from '../../../shared/markdownBody';
 import type { SourceReference } from '../../../shared/sourceReference';
 
 export function isPreviewableBlock(lang: string, text: string): 'html' | 'svg' | 'mermaid' | null {
@@ -20,7 +21,7 @@ function escapeText(text: string) {
     .replaceAll('"', '&quot;');
 }
 
-function createRenderer(references: readonly SourceReference[]) {
+function createRenderer(references: readonly SourceReference[], tableAction: (hasRows: boolean) => string) {
   const sources = new Map(references.filter((ref) => !ref.logId).map((ref) => [ref.target, ref]));
   function button(ref: SourceReference, label: string) {
     const title = escapeText(ref.path + ':' + ref.line + (ref.endLine > ref.line ? '-' + ref.endLine : ''));
@@ -30,8 +31,14 @@ function createRenderer(references: readonly SourceReference[]) {
   const defaultTable = customRenderer.table;
   customRenderer.table = function (token) {
     const body = defaultTable.call(this, token);
+    const hasData =
+      token.header.some((cell) => cell.text.trim()) &&
+      token.rows.some((row) => row.some((cell) => cell.text.trim()));
     return `<div class="md-table-block">
-      <button type="button" class="copy-table-btn" aria-live="polite" title="复制为可粘贴到电子表格的行和列">复制表格</button>
+      <div class="md-table-actions">
+        <button type="button" class="copy-table-btn" aria-live="polite" title="复制为可粘贴到电子表格的行和列">复制表格</button>
+        ${tableAction(hasData)}
+      </div>
       <div class="md-table-scroll" role="region" aria-label="表格内容" tabindex="0">${body}</div>
     </div>`;
   };
@@ -89,31 +96,26 @@ function createRenderer(references: readonly SourceReference[]) {
 
 export function parseStreamingMarkdown(
   raw: string,
-  references: readonly SourceReference[] = []
-): { thinkText: string; html: string } {
-  let body = raw || '';
-  let thinkText = '';
+  references: readonly SourceReference[] = [],
+  enableExcel = false
+) {
+  const { body, thinkText } = markdownBody(raw || '');
 
-  const closedThink = body.match(/<think>([\s\S]*?)<\/think>/i);
-  if (closedThink) {
-    thinkText = closedThink[1].trim();
-    body = body.replace(closedThink[0], '').trim();
-  } else if (body.includes('<think>')) {
-    const idx = body.indexOf('<think>');
-    thinkText = body.slice(idx + 7).trim();
-    body = body.slice(0, idx).trim();
+  // Count every rendered table, including empty ones, to preserve the Markdown
+  // document order used by the exporter. Never infer a target from cell text.
+  let tableCount = 0;
+  let hasEmptyTable = false;
+  function tableAction(hasRows: boolean) {
+    const index = tableCount++;
+    if (!hasRows) hasEmptyTable = true;
+    if (!enableExcel || !hasRows) return '';
+    return `<button type="button" class="save-table-btn" data-table-index="${index}" aria-label="保存 Excel（第 ${index + 1} 张表）" title="仅将这张表保存为 Excel 工作簿">保存 Excel</button>`;
   }
-
-  const fenceMatches = body.match(/```/g);
-  if (fenceMatches && fenceMatches.length % 2 === 1) {
-    body += '\n```';
-  }
-
   const html = marked.parse(body, {
     async: false,
     gfm: true,
     breaks: true,
-    renderer: createRenderer(references)
+    renderer: createRenderer(references, tableAction)
   });
-  return { thinkText, html };
+  return { thinkText, html, tableCount, hasEmptyTable };
 }

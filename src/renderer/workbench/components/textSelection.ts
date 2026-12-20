@@ -6,7 +6,10 @@ export function hasTextSelection(element: HTMLElement) {
 }
 
 /** Keep the rendered Markdown subtree stable across a drag, stream updates and the final reply. */
-export function useSelectableText(container: RefObject<HTMLElement | null>, text: string) {
+export function useSelectableText<T extends string | object>(
+  container: RefObject<HTMLElement | null>,
+  text: T
+) {
   const [visible, setVisible] = useState(text);
   useLayoutEffect(() => {
     if (text === visible) return;

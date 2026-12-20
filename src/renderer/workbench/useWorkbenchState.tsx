@@ -198,6 +198,31 @@ interface SubmittedTurn {
   executionId?: string;
 }
 
+export function createReplyExporter(title: string | undefined, notify: (message: string) => void) {
+  return async (markdown: string, format: 'docx' | 'pdf' | 'csv' | 'pptx' | 'xlsx', tableIndex?: number) => {
+    const documentName = format === 'xlsx' ? 'Excel 工作簿' : `${format.toUpperCase()} 文档`;
+    const failure = `导出 ${documentName} 失败，请重试。`;
+    try {
+      const result: unknown = await window.pilotAPI.exportDocument({
+        title: title || '灵爪助手报告',
+        markdown,
+        format,
+        ...(tableIndex !== undefined && { tableIndex })
+      });
+      if (result && typeof result === 'object' && 'ok' in result) {
+        if (result.ok === true) return notify(`已导出 ${documentName}`);
+        if (result.ok === false && 'canceled' in result && result.canceled === true) {
+          return notify(`已取消导出 ${documentName}`);
+        }
+        if ('error' in result && typeof result.error === 'string' && result.error) return notify(result.error);
+      }
+      notify(failure);
+    } catch (error) {
+      notify(error instanceof Error && error.message ? error.message : failure);
+    }
+  };
+}
+
 export function useWorkbenchState() {
 
   const desktopAvailable = Boolean(window.pilotAPI);
@@ -1169,17 +1194,7 @@ export function useWorkbenchState() {
     }
   };
 
-  const exportReply = async (markdown: string, format: 'docx' | 'pdf' | 'csv' | 'pptx') => {
-    try {
-      const result = await window.pilotAPI.exportDocument({
-        title: currentSession?.title || '灵爪助手报告', markdown, format
-      });
-      if (result?.ok) flashBanner(`已导出 ${format.toUpperCase()} 文档`);
-      else if (result?.error) flashBanner(result.error);
-    } catch (error) {
-      flashBanner((error as Error).message);
-    }
-  };
+  const exportReply = createReplyExporter(currentSession?.title, flashBanner);
 
   const builtinChars = window.PetCatalog ? Object.values(window.PetCatalog.BUILTIN_CHARACTERS) : [];
   const sessionTasks = backgroundTasks.filter((task) => task.sessionId === currentSessionId);

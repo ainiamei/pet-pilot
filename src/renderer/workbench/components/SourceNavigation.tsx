@@ -8,7 +8,7 @@ import {
 } from '../../../shared/sourceQuote';
 import type { ChatMessage } from '../../../shared/types';
 import type { WorkbenchState } from '../useWorkbenchState';
-import { RichMarkdownView, type PreviewArtifact } from './RichMarkdownView';
+import { RichMarkdownView, type PreviewArtifact, type TableExport } from './RichMarkdownView';
 import { SourcePreview } from './SourcePreview';
 import './sourceNavigation.css';
 
@@ -17,11 +17,12 @@ interface Props {
   message: ChatMessage;
   sessionId: string;
   logId?: string;
+  tableExport?: TableExport;
   onOpenPreview?: (artifact: PreviewArtifact) => void;
 }
 
 /** Text and diagnostic links share exactly the same preview and draft insertion. */
-export function SourceNavigation({ message, sessionId, model, logId, onOpenPreview }: Props) {
+export function SourceNavigation({ message, sessionId, model, logId, onOpenPreview, tableExport }: Props) {
   const [selected, setSelected] = useState<SourceReference>();
   const references =
     model.desktopAvailable && !message.inherited && model.currentSession?.id === sessionId
@@ -74,6 +75,7 @@ export function SourceNavigation({ message, sessionId, model, logId, onOpenPrevi
           references={references}
           onSource={setSelected}
           onOpenPreview={onOpenPreview}
+          tableExport={tableExport}
         />
       )}
       {selected && references?.some((item) => item.id === selected.id) && (

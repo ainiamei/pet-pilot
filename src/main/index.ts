@@ -2184,24 +2184,30 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     clipboard.writeText(text);
   });
 
-  // Export Assistant Reply to Official Word (.docx), PDF (.pdf), or Excel (.csv)
+  // Save replies via a native file chooser. Renderer callers cannot specify a path.
   ipcMain.handle(
     'pilot:export-document',
-    async (_e, params: { title: string; markdown: string; format: OfficeDocumentFormat }) => {
+    async (_e, params: { title: string; markdown: string; format: OfficeDocumentFormat; tableIndex?: number }) => {
       const fmt = params?.format;
       if (!isDocumentFormat(fmt)) return { ok: false, error: '不支持的文档格式。' };
+      if (typeof params.title !== 'string' || typeof params.markdown !== 'string' ||
+          (params.tableIndex !== undefined && (fmt !== 'xlsx' || !Number.isSafeInteger(params.tableIndex) ||
+            params.tableIndex < 0 || params.tableIndex >= 20))) {
+        return { ok: false, error: '导出内容或表格序号无效。' };
+      }
       const safeTitle =
         (params.title || '灵爪助手报告').replace(/[\\/:*?"<>|]/g, '_').slice(0, 32) || '报告';
       const res = await dialog.showSaveDialog({
         title: `导出为 ${fmt.toUpperCase()} 正式文档`,
         defaultPath: path.join(app.getPath('documents'), `${safeTitle}.${fmt}`),
-        filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }]
+        filters: [{ name: fmt === 'xlsx' ? 'Excel 工作簿' : fmt.toUpperCase(), extensions: [fmt] }]
       });
       if (res.canceled || !res.filePath) return { ok: false, canceled: true };
       const out = await exportMarkdownDocument({
         title: params.title || '灵爪助手报告',
         markdown: params.markdown || '',
         format: fmt,
+        tableIndex: params.tableIndex,
         outputPath: res.filePath
       });
       if (out.ok) {

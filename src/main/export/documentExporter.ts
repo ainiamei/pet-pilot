@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Marked, Renderer } from 'marked';
 import { homedir } from 'node:os';
+import { writeSpreadsheet } from './spreadsheetExport';
 import { writePresentation } from './presentationExporter';
 
 function escapeXml(s: string): string {
@@ -268,16 +269,17 @@ function extractCsvFromMarkdown(markdown: string): string {
   return `\uFEFF${csvBody}`;
 }
 
-export type OfficeDocumentFormat = 'docx' | 'pdf' | 'csv' | 'pptx';
+export type OfficeDocumentFormat = 'docx' | 'pdf' | 'csv' | 'pptx' | 'xlsx';
 
 export function resolveOfficeOutputPath(input: unknown, format: OfficeDocumentFormat, cwd: string): string {
   const raw = String(input || `report.${format}`).replace(/^~(?=$|[\\/])/, homedir());
   const filePath = path.resolve(cwd, raw);
-  return format === 'pptx' && !filePath.toLowerCase().endsWith('.pptx') ? filePath + '.pptx' : filePath;
+  return (format === 'pptx' || format === 'xlsx') && !filePath.toLowerCase().endsWith('.' + format)
+    ? filePath + '.' + format : filePath;
 }
 
 export function isDocumentFormat(value: unknown): value is OfficeDocumentFormat {
-  return value === 'docx' || value === 'pdf' || value === 'csv' || value === 'pptx';
+  return value === 'docx' || value === 'pdf' || value === 'csv' || value === 'pptx' || value === 'xlsx';
 }
 
 export async function exportMarkdownDocument(params: {
@@ -288,9 +290,16 @@ export async function exportMarkdownDocument(params: {
   slides?: unknown;
   charts?: ReportChart[];
   outputPath: string;
-}): Promise<{ ok: boolean; filePath: string; error?: string }> {
+  signal?: AbortSignal;
+  tableIndex?: number;
+}): Promise<{ ok: boolean; filePath: string; error?: string; rowCount?: number; sheetCount?: number }> {
   const outPath = resolveOfficeOutputPath(params.outputPath, params.format, process.cwd());
   try {
+    if (params.format === 'xlsx') {
+      const summary = await writeSpreadsheet({ ...params, outputPath: outPath });
+      return { ok: true, filePath: outPath, ...summary };
+    }
+    if (outPath.toLowerCase().endsWith('.xlsx')) throw new Error('请用 xlsx 格式导出 Excel 工作簿。');
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     if (params.format === 'pptx') {
       await writePresentation({ ...params, outputPath: outPath });

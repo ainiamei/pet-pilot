@@ -45,15 +45,15 @@ export const BUILTIN_APP_SKILLS: AppSkillDefinition[] = [
     appName: 'Excel / WPS 表格',
     keywords: ['excel', 'wps', '表格', 'xlsx', 'csv', '单元格'],
     icon: '📊',
-    summary: '脚本读写优先 + Ctrl+G 名称框精准跳单元格',
+    summary: '新建工作簿，按单元格核对并编辑副本',
     macPlaybook: [
       '【Excel / WPS 表格黄金准则】：',
-      '1. 如果是新建或批量处理本地 .csv / .xlsx 数据，**100% 优先用 run_shell (Python/Node 脚本) 或 write_file 直接处理文件**，比界面点击快 100 倍且零误差！',
+      '1. 新建 .xlsx 或 .csv 用 export_office_document，按格式传入完整表格。现有工作簿先用 office_file 检查，再编辑副本并核对目标单元格。',
       '2. 如果必须操作已打开的桌面表格窗口：用 hotkey "ctrl+g"（定位单元格对话框）输入如 "B12" 回车即可精准跳到任意单元格，绝不肉眼数格子点击！'
     ].join('\n'),
     winPlaybook: [
       '【Excel / WPS Windows 黄金准则】：',
-      '1. 本地表格数据优先使用 run_shell / os_script (PowerShell Excel.Application COM) 直接精准读写单元格。',
+      '1. 新建 .xlsx 或 .csv 用 export_office_document，按格式传入完整表格。现有工作簿先用 office_file 检查，再编辑副本并核对目标单元格。',
       '2. 界面操作使用 hotkey "ctrl+g" 或 "f5" 输入单元格坐标（如 A1）回车直达。'
     ].join('\n'),
     builtin: true

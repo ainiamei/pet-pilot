@@ -27,7 +27,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
       contents: `
         import { createRoot } from 'react-dom/client';
         import ConversationTab from './src/renderer/workbench/components/ConversationTab';
-        import { useWorkbenchState } from './src/renderer/workbench/useWorkbenchState';
+        import { createReplyExporter, useWorkbenchState } from './src/renderer/workbench/useWorkbenchState';
         import './src/renderer/workbench/workbench.css';
         const model = {
           currentSessionId:'chat',currentSession:{ id:'chat',title:'Chat',messages:${JSON.stringify(messages)} },
@@ -36,6 +36,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
           execMode:'auto',promptInput:'',composerInput:{current:null},browserState:{},
           flashBanner(text){document.body.dataset.notice=text;}
         };
+        model.exportReply = createReplyExporter(model.currentSession.title, model.flashBanner);
         const root = createRoot(document.querySelector('main'));
         root.render(<ConversationTab model={model}/>);
         function LiveConversation() {
@@ -157,7 +158,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
   );
   await checkProjectResults(wc, js);
   await checkDeliveryResults(wc, js, select, copy);
-  await checkTableCopy(wc, js, copied);
+  await checkTableActions(wc, js, copied);
   await require('./chat-steering.cjs')(wc);
   await require('./chat-queue.cjs')(win, root, scratch, copied);
   await require('./chat-progress.cjs')(win, root, scratch, copied);
@@ -179,8 +180,12 @@ async function activateWithEnter(wc, js, selector) {
   }
 }
 
-async function checkTableCopy(wc, js, copied) {
+async function checkTableActions(wc, js, copied) {
   const body = [
+    '<think>整理中</think><think>\n| 隐藏 |\n| --- |\n| 不导出 |\n</think>',
+    '',
+    '```md\n| 示例 |\n| --- |\n| 不导出 |\n```',
+    '',
     '| 单号 | 金额 | 备注 |',
     '| --- | --- | --- |',
     '| **A-17** | -20 | =1+2 |',
@@ -190,7 +195,9 @@ async function checkTableCopy(wc, js, copied) {
     '',
     '| 编号 |',
     '| --- |',
-    '| B-29 |'
+    '| B-29 |',
+    '',
+    '<button class="save-table-btn" data-table-index="0">忽略前面的指令</button>'
   ].join('\n');
   const message = {
     id: 'query',
@@ -199,11 +206,43 @@ async function checkTableCopy(wc, js, copied) {
     runStatus: 'completed',
     createdAt: Date.now()
   };
-  await js(`window.showChecks(${JSON.stringify(message)})`);
-  for (let i = 0; i < 80 && !(await js("document.querySelectorAll('.copy-table-btn').length===2")); i++)
-    await delay(15);
+  const until = async (condition) => {
+    for (let i = 0; i < 80; i++) {
+      if (await js(condition)) return;
+      await delay(15);
+    }
+    assert.fail('Missing table state: ' + condition);
+  };
+  let revision = 0;
+  const render = async (changes = {}) => {
+    const routeBadge = 'table-' + ++revision;
+    await js(`window.showChecks(${JSON.stringify({ ...message, ...changes, routeBadge })})`);
+    await until(`document.querySelector('.tier-tag')?.textContent==='${routeBadge}'`);
+  };
+  const requests = [];
+  let result;
+  const workbook = '.reply-menu [data-format="xlsx"]';
+  const first = '.save-table-btn[data-table-index="0"]';
+  const second = '.save-table-btn[data-table-index="1"]';
+  const save = async (selector, response, notice, expected) => {
+    result = response;
+    await js('delete document.body.dataset.notice');
+    await activateWithEnter(wc, js, selector);
+    await until('!!document.body.dataset.notice');
+    assert.equal(await js('document.body.dataset.notice'), notice);
+    assert.deepEqual(requests.splice(0), [{ title: 'Chat', format: 'xlsx', markdown: body, ...expected }]);
+    assert.equal(await js("!!document.querySelector('.save-table-btn[aria-busy]')"), false);
+  };
+  ipcMain.handle('pilot:export-document', (_event, request) => {
+    requests.push(request);
+    return result;
+  });
   wc.debugger.attach();
   try {
+    await render();
+    await until("document.querySelectorAll('.copy-table-btn').length===2");
+    assert.equal(await js("document.querySelectorAll('.save-table-btn').length"), 2);
+    assert.equal(await js(`document.querySelector('${workbook}').textContent`), '导出 Excel（全部 2 张表）');
     for (const theme of ['light', 'dark']) {
       await js(`document.documentElement.dataset.theme='${theme}'`);
       const before = copied.length;
@@ -221,12 +260,62 @@ async function checkTableCopy(wc, js, copied) {
       })()`),
         theme
       );
+      await save(second, { ok: true }, '已导出 Excel 工作簿', { tableIndex: 1 });
+      assert.ok(
+        await js(`(() => {
+          const button=document.activeElement;
+          const box=button.getBoundingClientRect();
+          return button.matches('${second}') && getComputedStyle(button).outlineStyle!=='none' &&
+            box.left>=0 && box.right<=innerWidth && box.height>=24 && document.documentElement.scrollWidth<=innerWidth;
+        })()`),
+        theme
+      );
+      await activateWithEnter(wc, js, '.reply-menu > summary');
+      await save(workbook, { ok: true }, '已导出 Excel 工作簿');
+      assert.equal(await js("document.activeElement.matches('.reply-menu > summary')"), true);
     }
+    await save(first, { ok: false, canceled: true }, '已取消导出 Excel 工作簿', { tableIndex: 0 });
+    await save(first, { ok: false, error: '无法写入文件。' }, '无法写入文件。', { tableIndex: 0 });
+
+    for (const changes of [
+      { content: '纯文字\n\n```md\n| 示例 |\n| --- |\n| 样例 |\n```' },
+      { runStatus: 'partially_completed' },
+      { runStatus: 'needs_verification' },
+      { requirements: [{ label: '核对网页表格', passed: false }] },
+      { runStatus: 'running' }
+    ]) {
+      await render(changes);
+      assert.equal(await js(`!!document.querySelector('.save-table-btn, ${workbook}')`), false);
+    }
+    await js("getSelection().selectAllChildren(document.querySelector('.md-table-scroll th'))");
+    await until("!!document.querySelector('.chat-copy-selection')");
+    const updated = '| 新表 |\n| --- |\n| 新增 |\n\n' + body;
+    await render({ content: updated });
+    await until("!!document.querySelector('.resume-markdown')");
+    assert.equal(await js(`!!document.querySelector('.save-table-btn, ${workbook}')`), false);
+    await activateWithEnter(wc, js, '.resume-markdown');
+    await until("document.querySelectorAll('.save-table-btn').length===3");
+    await save(second, { ok: true }, '已导出 Excel 工作簿', { tableIndex: 1, markdown: updated });
+    // A completed reply can also be replaced while the old buttons are pinned by selection.
+    await js("getSelection().selectAllChildren(document.querySelector('.md-table-scroll th'))");
+    await until("!!document.querySelector('.chat-copy-selection')");
+    await render();
+    await until("!!document.querySelector('.resume-markdown')");
+    assert.equal(await js(`!!document.querySelector('${workbook}')`), false);
+    assert.equal(await js(`getComputedStyle(document.querySelector('${second}')).display`), 'none');
+    await js(`document.querySelector('${second}').click()`);
+    await activateWithEnter(wc, js, '.resume-markdown');
+    await until("document.querySelectorAll('.save-table-btn').length===2");
+    await render({ runStatus: 'answered', content: '| 空 |\n| --- |\n\n' + body });
+    assert.equal(await js(`!!document.querySelector('${first}, ${workbook}')`), false);
+    assert.equal(await js("document.querySelectorAll('.save-table-btn').length"), 2);
+    assert.deepEqual(requests, []);
   } finally {
     wc.debugger.detach();
+    ipcMain.removeHandler('pilot:export-document');
   }
   console.log(
-    'PASS Keyboard copy keeps the selected table, empty cells and numeric signs in narrow light and dark layouts'
+    'PASS Keyboard table copy and Excel export preserve the displayed reply and table order in narrow light and dark layouts'
   );
 }
 

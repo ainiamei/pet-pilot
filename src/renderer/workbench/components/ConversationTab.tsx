@@ -176,8 +176,39 @@ function ElapsedTime({ startedAt }: { startedAt: number }) {
   return <span>{Math.floor(Math.max(0, elapsed) / 1000)} 秒</span>;
 }
 
-function ReplyActions({ message, session, model }: { message: ChatMessage; session: AgentSession; model: WorkbenchState }) {
+interface ReplyProps {
+  message: ChatMessage;
+  session: AgentSession;
+  model: WorkbenchState;
+}
+
+function ReplyContent({ message, session, model, children }: React.PropsWithChildren<ReplyProps>) {
+  const [tableCount, setTableCount] = useState(0);
+  const { content, runStatus } = message;
+  const ready = model.desktopAvailable && (runStatus === 'completed' || runStatus === 'answered') &&
+    !message.failed && message.lookupCheck !== 'ambiguous' &&
+    !message.requirements?.some((check) => check.passed !== true);
+  const tableExport = ready ? {
+    save: (index: number) => model.exportReply(content, 'xlsx', index),
+    onWorkbookSize: setTableCount
+  } : undefined;
+
+  return <>
+    {message.content && <SourceNavigation sessionId={session.id} message={message} model={model}
+      tableExport={tableExport} onOpenPreview={(item) => {
+        model.setActiveArtifact({ sessionId: session.id, item });
+        model.setInspectorTab('artifacts');
+        model.setShowInspector(true);
+      }} />}
+    {children}
+    {message.content && <ReplyActions message={message} session={session} model={model}
+      tableCount={ready ? tableCount : 0} />}
+  </>;
+}
+
+function ReplyActions({ message, session, model, tableCount }: ReplyProps & { tableCount: number }) {
   const menu = useRef<HTMLDetailsElement>(null);
+  const { content } = message;
   const { desktopAvailable, exportReply, flashBanner, useSession } = model;
   const closeMenu = () => {
     if (!menu.current) return;
@@ -230,9 +261,13 @@ function ReplyActions({ message, session, model }: { message: ChatMessage; sessi
         {([['docx', 'Word'], ['pdf', 'PDF'], ['csv', 'CSV'], ['pptx', 'PPT']] as const).map(([format, label]) => (
           <button key={format} type="button" className="link-btn" onClick={() => {
             closeMenu();
-            void exportReply(message.content, format);
+            void exportReply(content, format);
           }}>导出 {label}</button>
         ))}
+        {tableCount > 0 && <button type="button" className="link-btn" data-format="xlsx" onClick={() => {
+          closeMenu();
+          void exportReply(content, 'xlsx');
+        }}>导出 Excel{tableCount > 1 ? `（全部 ${tableCount} 张表）` : ''}</button>}
       </div>
     </details>}
   </div>;
@@ -343,8 +378,8 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     desktopAvailable, execMode, flashBanner, handleSend, isBusy,
     isRecordingVoice, latestTurn, pastedImages, pastingImages, pendingTurn, presence, promptInput, replayingSkill,
     queuedTurnCount, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner, scheduledTurn, selectedSkill,
-    setActiveArtifact, setCommandIndex, setCommandsDismissed, setCurrentSessionId,
-    setInspectorTab, setPastingImages, setResearchPlan, setResearchSelection, setSettings,
+    setCommandIndex, setCommandsDismissed, setCurrentSessionId,
+    setPastingImages, setResearchPlan, setResearchSelection, setSettings,
     setShowInspector, settings, showInspector, steerCurrentTurn, steeringPending, stopTurnId, stopTurn,
     toggleVoiceInput, toolbarNavigation,
     turnRunning, updateDraft, useSession,
@@ -753,13 +788,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     </div>
                   </details>
                 )}
-                {msg.content && (
-                  <SourceNavigation sessionId={currentSession.id} message={msg} model={model} onOpenPreview={(item) => {
-                    setActiveArtifact({ sessionId: currentSession.id, item });
-                    setInspectorTab('artifacts');
-                    setShowInspector(true);
-                  }} />
-                )}
+                <ReplyContent message={msg} session={currentSession} model={model}>
                 {desktopAvailable && !msg.inherited && (() => {
                   const patchCandidate = extractPatchBlockFromMessage(msg);
                   if (!patchCandidate) return null;
@@ -867,7 +896,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   awaitingApproval={Boolean(approval)}
                 />
                 {desktopAvailable && !msg.inherited && <TurnChanges session={currentSession} message={msg} />}
-                {msg.content && <ReplyActions message={msg} session={currentSession} model={model} />}
+                </ReplyContent>
                 <BranchLinks model={model} messageId={msg.id} />
                 {checkpoint && !turnRunning && resumeTarget?.id === msg.id && (
                   <div className="turn-recovery">

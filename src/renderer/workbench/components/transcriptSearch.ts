@@ -36,7 +36,7 @@ function transcriptText(root: Node, runs?: TextRun[]): string {
       }
     } else if (node instanceof HTMLBRElement) {
       text += '\n';
-    } else if (!(node instanceof Element && node.classList.contains('md-code-top'))) {
+    } else if (!(node instanceof Element && node.matches('.md-code-top, .md-table-actions'))) {
       for (const child of node.childNodes) visit(child);
     }
   }

@@ -201,6 +201,40 @@ function cellValue(node: Element, shared: string[]): CellValue {
   return Number.isFinite(Number(value)) ? Number(value) : value;
 }
 
+/** Read every cell through the Office reader, including rows beyond the interactive preview limit. */
+export async function verifyTableWorkbook(
+  file: string,
+  expected: ReadonlyArray<{ name: string; rows: Array<Array<string | number>> }>,
+  signal?: AbortSignal
+): Promise<void> {
+  const { format, zip, members } = await openPackage(file);
+  if (format !== 'xlsx' || !members.length || members.length !== expected.length) {
+    throw new Error('工作簿的工作表数量与原表不符。');
+  }
+  const shared = await readStrings(zip);
+  for (const [index, member] of members.entries()) {
+    signal?.throwIfAborted();
+    const { name, rows } = expected[index];
+    const grid = await readXml(zip, member.file, 'worksheet');
+    const records = nodes(grid, 'row');
+    if (member.name !== name || records.length !== rows.length || nodes(grid, 'f').length) {
+      throw new Error(`工作表「${name}」的名称、行数或公式核验失败。`);
+    }
+    for (const [i, record] of records.entries()) {
+      const cells = nodes(record, 'c');
+      if (record.getAttribute('r') !== String(i + 1) || cells.length !== rows[i].length) {
+        throw new Error(`工作表「${name}」第 ${i + 1} 行的列数或顺序不符。`);
+      }
+      for (const [j, cell] of cells.entries()) {
+        const key = cellKey(j + 1, i + 1);
+        if (cell.getAttribute('r') !== key || cellValue(cell, shared) !== rows[i][j]) {
+          throw new Error(`工作表「${name}」的 ${key} 与原表不符。`);
+        }
+      }
+    }
+  }
+}
+
 function paragraphs(doc: Document, format: Format) {
   return nodes(doc, 'p').filter((node) => format === 'docx' ? node.namespaceURI?.includes('wordprocessingml') :
     node.namespaceURI?.includes('drawingml'));

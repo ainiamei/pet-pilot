@@ -21,6 +21,7 @@ import {
   SubAgentWorkerStatus,
   TerminalLogRecord
 } from '../../../shared/types';
+import { exportWorkbook } from '../chatTableExport';
 import { exportMarkdownDocument, isDocumentFormat, resolveOfficeOutputPath } from '../../export/documentExporter';
 import { type BrowserActionBinding, type BrowserActionResult, type BrowserFieldEdit, type BrowserSemanticSnapshot, SemanticBrowserEngine } from '../../drivers/browserEngine';
 import { desktopControlRef, MouseClickMode, OcrTextBlock, OSDriver, UIElementNode, type CapturedScreen, type ObservedDesktopContext } from '../../drivers/osDriver';
@@ -801,7 +802,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: '创建或覆盖 UTF-8 文本文件，写入后按实际文本验收并保留快照。生成可编辑的 Word 或 PowerPoint 文件请调用 export_office_document。',
+      description: '创建或覆盖 UTF-8 文本文件，写入后按实际文本验收并保留快照。生成可编辑的 Word、Excel 或 PowerPoint 文件请调用 export_office_document。',
       parameters: {
         type: 'object',
         properties: {
@@ -1369,13 +1370,13 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'export_office_document',
       description:
-        '【正式办公文档导出 (.docx / .pdf / .csv / .pptx)】当用户要求生成或导出正式的 Word 文档(.docx)、PDF 报告(.pdf)、Excel 可打开的表格(.csv)或可编辑的 PowerPoint (.pptx) 时调用，自动排版标题与表格并写入本地路径。',
+        '【正式办公文档导出】生成 Word (.docx)、PDF、CSV、Excel (.xlsx) 或 PowerPoint (.pptx)。新建 Excel 用 xlsx，markdown 须提供含表头和数据行的完整 Markdown 表格，每表一个工作表，公式按文本保存，不能覆盖已有文件。',
       parameters: {
         type: 'object',
         properties: {
           title: { type: 'string', description: '文档标题' },
           markdown: { type: 'string', description: '完整的 Markdown 文档或表格正文内容' },
-          format: { type: 'string', enum: ['docx', 'pdf', 'csv', 'pptx'], description: '导出格式' },
+          format: { type: 'string', enum: ['docx', 'pdf', 'csv', 'xlsx', 'pptx'], description: '导出格式' },
           subtitle: { type: 'string', description: 'PPT 封面副标题，可选' },
           slides: {
             type: 'array',
@@ -1872,7 +1873,7 @@ export async function executeBuiltinTool(
     case 'write_file': {
       const filePath = resolvePath(args.path);
       if (officeFormat(filePath)) {
-        return { outcome: 'blocked', text: '请用 export_office_document 生成可编辑的 Word 或 PowerPoint，或用 office_file 修改现有 Office 文件。' };
+        return { outcome: 'blocked', text: '请用 export_office_document 生成可编辑的 Word、Excel 或 PowerPoint，或用 office_file 修改现有 Office 文件。' };
       }
       const content = String(args.content ?? '');
       ctx.verifyNewFile?.(filePath);
@@ -2198,6 +2199,18 @@ export async function executeBuiltinTool(
       const fmt = args.format;
       if (!isDocumentFormat(fmt)) return { outcome: 'blocked', text: '不支持的文档格式。' };
       const finalPath = resolveOfficeOutputPath(args.outputPath, fmt, ctx.currentCwd);
+      if (fmt === 'xlsx') {
+        if (typeof args.markdown !== 'string' || typeof args.outputPath !== 'string' || !args.outputPath.trim()) {
+          return { outcome: 'blocked', text: '新建 Excel 需要完整表格和输出文件名。' };
+        }
+        try {
+          return await exportWorkbook({ markdown: args.markdown, outputPath: finalPath }, ctx);
+        } catch (error) {
+          ctx.signal.throwIfAborted();
+          return { outcome: 'blocked', text: error instanceof Error ? error.message : 'Excel 文件导出失败。' };
+        }
+      }
+      if (finalPath.toLowerCase().endsWith('.xlsx')) return { outcome: 'blocked', text: '请用 xlsx 格式导出 Excel 工作簿。' };
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
       const transaction = ledger.recordFileBeforeChange(finalPath, {
         label: `导出 ${fmt.toUpperCase()} 文档 ${path.basename(finalPath)}`,

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useLayoutEffect, useMemo, useRef } from 'react';
 import { parseStreamingMarkdown, isPreviewableBlock } from './chatMarkdown';
 import { copyText } from '../../shared/copyText';
 import { hasTextSelection, useSelectableText } from './textSelection';
@@ -16,6 +16,11 @@ export interface PreviewArtifact {
   title: string;
   lang: 'html' | 'svg' | 'mermaid';
   code: string;
+}
+
+export interface TableExport {
+  save: (tableIndex: number) => Promise<void>;
+  onWorkbookSize: (tableCount: number) => void;
 }
 
 export function extractLatestArtifact(raw: string): PreviewArtifact | null {
@@ -41,12 +46,25 @@ export const RichMarkdownView: React.FC<{
   references?: SourceReference[];
   onSource?: (ref: SourceReference) => void;
   onOpenPreview?: (artifact: PreviewArtifact) => void;
-}> = ({ text, references, onSource, onOpenPreview }) => {
+  tableExport?: TableExport;
+}> = ({ text, references, onSource, onOpenPreview, tableExport }) => {
   const container = useRef<HTMLDivElement>(null);
-  const rendered = useMemo(() => parseStreamingMarkdown(text, references), [text, references]);
-  const html = useSelectableText(container, rendered.html);
-  const thinkText = useSelectableText(container, rendered.thinkText);
+  const enableExcel = Boolean(tableExport);
+  const rendered = useMemo(
+    () => ({ text, ...parseStreamingMarkdown(text, references, enableExcel) }),
+    [text, references, enableExcel]
+  );
+  // A selection can pin the old DOM past the last streaming update. Keep its
+  // exact source with it, even if two versions produce the same HTML.
+  const visible = useSelectableText(container, rendered);
+  const { html, thinkText } = visible;
+  const paused = visible.text !== text || html !== rendered.html || thinkText !== rendered.thinkText;
   const markup = useMemo(() => ({ __html: html }), [html]);
+  const onWorkbookSize = tableExport?.onWorkbookSize;
+  const workbookSize = paused || visible.hasEmptyTable ? 0 : visible.tableCount;
+  useLayoutEffect(() => {
+    onWorkbookSize?.(workbookSize);
+  }, [onWorkbookSize, workbookSize]);
 
   const handleContainerClick = async (e: React.MouseEvent<HTMLDivElement>) => {
     if (!(e.target instanceof Element)) return;
@@ -67,6 +85,20 @@ export const RichMarkdownView: React.FC<{
         lang: kind,
         code
       });
+      return;
+    }
+
+    const saveTable = target.closest<HTMLButtonElement>('button.save-table-btn');
+    if (saveTable) {
+      if (paused || !tableExport || saveTable.ariaBusy === 'true') return;
+      const index = Number(saveTable.dataset.tableIndex);
+      if (!Number.isInteger(index) || index < 0 || index >= visible.tableCount) return;
+      saveTable.ariaBusy = 'true';
+      try {
+        await tableExport.save(index);
+      } finally {
+        saveTable.ariaBusy = null;
+      }
       return;
     }
 
@@ -117,8 +149,15 @@ export const RichMarkdownView: React.FC<{
           <div style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>{thinkText}</div>
         </details>
       )}
-      {html && <div className="md-content" onClick={handleContainerClick} dangerouslySetInnerHTML={markup} />}
-      {(html !== rendered.html || thinkText !== rendered.thinkText) && (
+      {html && (
+        <div
+          className="md-content"
+          data-paused={paused || undefined}
+          onClick={handleContainerClick}
+          dangerouslySetInnerHTML={markup}
+        />
+      )}
+      {paused && (
         <button
           type="button"
           className="link-btn resume-markdown"
