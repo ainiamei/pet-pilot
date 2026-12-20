@@ -18,6 +18,7 @@ const { verifyProjectRepair } = require('./packaged-project-repair.cjs');
 const { verifyOutputContentRepair } = require('./packaged-output-content.cjs');
 const { verifyBranch } = require('./packaged-branch.cjs');
 const { verifyArchive } = require('./packaged-archive.cjs');
+const { verifyChatCopy } = require('./packaged-chat-copy.cjs');
 const { verifyChatFind } = require('./packaged-chat-find.cjs');
 const { prepareActivation, sendFromComposer, takeAcceptanceLicense } = require('./packaged-first-turn.cjs');
 const JSZip = require('jszip');
@@ -287,23 +288,10 @@ async function verifyChatSelection(fixture, workbench) {
   const message = '复制这段测试文字后核对选区。';
   fixture.script([{ text: message }]);
   const before = fixture.counts().apiRequests;
-  const reply = await sendFromComposer(workbench, '请回复选区测试消息');
+  const prompt = '请回复选区测试消息';
+  const reply = await sendFromComposer(workbench, prompt);
   if (reply.status !== 'answered' || !reply.content.includes(message)) throw new Error('chat_reply_unconfirmed');
-  const points = await poll(() => workbench.evaluate(`(() => {
-    const line = Array.from(document.querySelectorAll('.md-content p'))
-      .find((paragraph) => paragraph.textContent === ${JSON.stringify(message)});
-    if (!line?.firstChild) return null;
-    const range = document.createRange();
-    range.setStart(line.firstChild, 0);
-    range.setEnd(line.firstChild, 7);
-    const rect = range.getBoundingClientRect();
-    return rect.width ? { left: rect.left + 1, right: rect.right - 1, y: (rect.top + rect.bottom) / 2 } : null;
-  })()`), 8000, 'copy_reply_missing');
-  const mouse = (type, x, params) => workbench.input('dispatchMouseEvent', { type, x, y: points.y, ...params });
-  await mouse('mousePressed', points.left, { button: 'left', buttons: 1, clickCount: 1 });
-  await mouse('mouseMoved', points.right, { button: 'left', buttons: 1 });
-  await mouse('mouseReleased', points.right, { button: 'left', buttons: 0, clickCount: 1 });
-  const selection = await workbench.evaluate(`String(window.getSelection())`);
+  const copy = await verifyChatCopy(workbench, prompt, message);
   const composer = await workbench.evaluate(`Boolean(document.querySelector('.composer-box textarea'))`);
   const petCanSelect = await workbench.evaluatePet(`getComputedStyle(document.querySelector('#speech-text')).userSelect === 'text'`);
   const invalidCopyRejected = await workbench.evaluate('window.pilotAPI.copyText({}).then(() => false, () => true)');
@@ -312,7 +300,7 @@ async function verifyChatSelection(fixture, workbench) {
     ...search,
     oneRequest: fixture.counts().apiRequests === before + 1,
     composerCleared: await workbench.evaluate("document.querySelector('.composer-textarea')?.value === ''"),
-    replyTextSelected: selection === message.slice(0, 7),
+    ...copy,
     composerAvailable: composer,
     petTextSelectable: petCanSelect === true,
     invalidCopyRejected: invalidCopyRejected === true

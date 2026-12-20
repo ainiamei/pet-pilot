@@ -9,6 +9,8 @@ import * as path from 'path';
 import { promisify } from 'util';
 import { DeterministicMacroStep, DisplayInfo, MacSystemPermission, SystemPermissions } from '../../shared/types';
 import { recognizeOfflineText } from '../models/offlineOcr';
+import { exactImageDigits, hasConflictingImageDigits } from '../models/imageDigits';
+import { nativeDigitEvidence } from '../models/ocrEvidence';
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -904,26 +906,39 @@ export class OSDriver {
     return Array.isArray(data.ocr) ? data.ocr : [];
   }
 
-  async recognizeImageText(file: string, digitCount?: number, signal?: AbortSignal, languageHint?: string): Promise<string> {
+  async recognizeImageText(
+    file: string,
+    digitCount?: number,
+    signal?: AbortSignal,
+    languageHint?: string
+  ): Promise<string> {
     signal?.throwIfAborted();
+    // Do not retry a clear conflict: a second engine missing one of the
+    // readings would make the remaining value appear unique.
+    const decisive = (text: string) =>
+      hasConflictingImageDigits(digitCount, text) || exactImageDigits(digitCount, text) !== undefined;
     if (process.platform !== 'darwin' || digitCount) {
-      const text = await recognizeOfflineText(file, Boolean(digitCount), signal, languageHint);
-      if (process.platform !== 'darwin' ||
-          (text.normalize('NFKC').match(/[0-9]+/g) ?? []).some((item) => item.length === digitCount)) return text;
+      const text = await recognizeOfflineText(file, digitCount ?? false, signal, languageHint);
+      if (!digitCount || decisive(text)) return text;
+      if (process.platform !== 'darwin') return '';
     }
     // Keep attachment OCR separate from the interactive driver queue and any GPU inference.
     const read = async (mode: 'cpu' | 'digits', timeout: number) => {
+      signal?.throwIfAborted();
       const data = await this.runNativeOneShot(['ocr-file', file, '0', '0', '1000', '1000', mode], timeout)
-        .then((raw) => JSON.parse(raw) as { ocr?: OcrTextBlock[] }).catch(() => undefined);
+        .then((raw) => JSON.parse(raw) as { ocr?: OcrTextBlock[] })
+        .catch(() => undefined);
+      signal?.throwIfAborted();
+      if (digitCount) return nativeDigitEvidence(data?.ocr, digitCount);
       return data?.ocr?.map((entry) => entry.text).join('\n').slice(0, 12_000) || '';
     };
     if (digitCount) {
       const fast = await read('digits', 8000);
-      const found = new Set((fast.normalize('NFKC').match(/[0-9]+/g) ?? []).filter((item) => item.length === digitCount));
-      if (found.size === 1) return fast;
+      if (decisive(fast)) return fast;
     }
     const text = await read('cpu', 24000);
-    return text || (digitCount ? '' : recognizeOfflineText(file, false, signal, languageHint));
+    if (digitCount) return decisive(text) ? text : '';
+    return text || recognizeOfflineText(file, false, signal, languageHint);
   }
 
   private async captureMacScreen(displayId: number, bounds: CapturedScreen['displayBounds'], width: number, withOcr: boolean) {

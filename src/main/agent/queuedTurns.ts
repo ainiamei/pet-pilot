@@ -4,7 +4,7 @@ import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
 import { resolveMentionInput } from './contextMentions';
-import { isDelimitedImageLookup, isLiteralQuestion, isMentionQuestion, isOrdinaryChat } from './quickChat';
+import { delimitedImageLookup, isLiteralQuestion, isMentionQuestion, isOrdinaryChat } from './quickChat';
 import { assertQuoteMode, sourceQuoteLabel } from '../../shared/sourceQuote';
 import {
   directImageDescription,
@@ -39,7 +39,7 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
     return mode;
   const standalone = !input.imChoice && !input.sourcePlanId && !input.research;
   if (input.attachments?.length) {
-    return standalone && !session?.checkpoint && isDelimitedImageLookup(input) ? 'chat' : mode;
+    return standalone && !session?.checkpoint && delimitedImageLookup(input) ? 'chat' : mode;
   }
   if (
     (standalone && isLiteralQuestion(input)) ||

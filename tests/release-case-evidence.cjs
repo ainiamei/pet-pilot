@@ -8,15 +8,29 @@ const lookupEvidence = [
   'selectedBundled',
   'noProviderRequest',
   'exactAnswer',
+  'answerStored',
+  'digitGroupsPresent',
+  'digitsCorrect',
+  'noExtraExplanation',
   'noToolWrites',
   'sourcePreserved',
   'metricsRecorded'
+];
+const mixedEvidence = [
+  ...lookupEvidence,
+  'screenshotBound',
+  'sourcesChecked',
+  'screenshotRead',
+  'answerOrderCorrect',
+  'separatorCorrect'
 ];
 const requiredEvidence = {
   'chat-text-selection': [
     'oneRequest',
     'composerCleared',
+    'promptTextSelected',
     'replyTextSelected',
+    'copyActionsAvailable',
     'composerAvailable',
     'petTextSelectable',
     'invalidCopyRejected',
@@ -25,7 +39,11 @@ const requiredEvidence = {
     'findClosed'
   ],
   'bundled-local-lookup': lookupEvidence,
-  'bundled-mixed-evidence': [...lookupEvidence, 'screenshotBound', 'screenshotRead'],
+  'bundled-mixed-evidence': [
+    ...mixedEvidence,
+    'documentFirstNewSession',
+    ...mixedEvidence.map((key) => 'documentFirst' + key[0].toUpperCase() + key.slice(1))
+  ],
   'chat-while-desktop-waits': [
     'staleStopRejected',
     'stoppedOriginal',
@@ -245,6 +263,9 @@ function verifyReleaseCases({ cases, summary }, releaseCases) {
     assert.equal(lookup.status, 'answered', id + '.status');
     assert.equal(lookup.task, true, id + '.task');
     assert.ok(validLookupMetrics(lookup.metrics), id + '.metrics');
+    if (id === 'bundled-mixed-evidence') {
+      assert.ok(validLookupMetrics(lookup.metrics.documentFirst), id + '.metrics.documentFirst');
+    }
   }
 }
 

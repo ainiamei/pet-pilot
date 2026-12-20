@@ -187,7 +187,9 @@ test('release evidence rejects identical omissions, repeated cases and hidden du
   assert.throws(check, /composerCleared/);
   Object.assign(cases[1].evidence, {
     composerCleared: true,
+    promptTextSelected: true,
     replyTextSelected: true,
+    copyActionsAvailable: true,
     composerAvailable: true,
     petTextSelectable: true,
     invalidCopyRejected: true
@@ -204,12 +206,14 @@ test('release evidence rejects identical omissions, repeated cases and hidden du
 });
 
 const lookupUsage = { promptTokens: 501, completionTokens: 4, totalTokens: 505, estimated: false };
+const secondUsage = { promptTokens: 625, completionTokens: 5, totalTokens: 630, estimated: true };
 
 test('local lookup checks the real source, turn identity and observed actions independently', async (t) => {
   const workspace = await mkdtemp(path.join(tmpdir(), 'petpilot-lookup-'));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const screenshot = path.join(workspace, 'fixture-screen.png');
   let imageError;
+  let documentError;
   let tamper = false;
   let apiRequests = 0;
   const fixture = { counts: () => ({ apiRequests, liveRequests: 0 }) };
@@ -221,42 +225,74 @@ test('local lookup checks the real source, turn identity and observed actions in
     async send(prompt, mode, timeoutMs, attachments) {
       assert.equal(mode, attachments ? 'chat' : 'auto');
       assert.equal(timeoutMs, 150000);
-      const [, token, name] = attachments
-        ? /^请读取截图中的四位数字和 (@file:(资料\.md)) 中的项目编号，按截图、文档的顺序输出这两组数字，用空格隔开。$/.exec(
+      const documentFirst = attachments && prompt.startsWith('请从 ');
+      const fault = documentFirst ? documentError : imageError;
+      const [, token, name] = documentFirst
+        ? /^请从 (@file:"(核对 B\.md)") 读取项目编号和截图中的四位数字，按文档、截图的顺序输出这两组数字，用英文逗号隔开，只输出数字和逗号。$/.exec(
             prompt
           )
-        : /^请从 (@file:"([^"]+)") 读取项目编号，只输出四位数字。$/.exec(prompt);
+        : attachments
+          ? /^请读取截图中的四位数字和 (@file:(资料\.md)) 中的项目编号，按截图、文档的顺序输出这两组数字，用空格隔开。$/.exec(
+              prompt
+            )
+          : /^请从 (@file:"([^"]+)") 读取项目编号，只输出四位数字。$/.exec(prompt);
       const source = path.join(workspace, name);
-      const [, code] = /项目编号：(\d{4})\n/.exec(await readFile(source, 'utf8'));
+      const contents = await readFile(source, 'utf8');
+      if (fault === 'timeout') throw new Error('task_timeout');
+      const [, code] = /项目编号：(\d{4})\n/.exec(contents);
       let content = tamper ? '编号为' + code : code;
       const user = { role: 'user', executionId: 'job', content: prompt, mentionPin: { tokens: [token] } };
       if (attachments) {
         assert.deepEqual(attachments, [screenshot]);
         assert.notEqual(code, '7249');
-        user.attachments = imageError === 'wrong-file' ? ['other.png'] : attachments;
-        user.attachmentDescription = imageError === 'misread' ? 'CODE 72490' : 'CODE 7249';
-        content = imageError === 'swapped' ? code + ' 7249' : '7249 ' + code;
+        user.attachments = fault === 'wrong-file' ? ['other.png'] : attachments;
+        user.attachmentDescription = fault === 'misread' ? 'CODE 72490' : 'CODE 7249';
+        if (documentFirst) {
+          const [, reference] = /^参考编号：([1-9]\d{3})\n项目编号：0[1-9]\d{2}\n$/.exec(contents);
+          assert.notEqual(reference, '7249');
+          content =
+            {
+              swapped: '7249,' + code,
+              distractor: reference + ',7249',
+              stripped: code.slice(1) + ',7249',
+              separator: code + ' 7249',
+              explanation: '不应写入报告的说明：' + code + ',7249'
+            }[fault] ?? code + ',7249';
+        } else {
+          content =
+            {
+              swapped: code + ' 7249',
+              explanation: '不应写入报告的说明：7249 ' + code,
+              wrong: '7249 0000',
+              missing: '7249',
+              separator: '7249，' + code,
+              spacing: '7249  ' + code
+            }[fault] ?? '7249 ' + code;
+        }
       }
       const answer = {
         id: 'reply',
         executionId: 'job',
         role: 'assistant',
-        content,
+        content: fault === 'storage' ? '不应写入报告的内容' : content,
         bundledInference: !tamper,
-        firstTokenMs: 80000,
-        usage: lookupUsage
+        lookupCheck: fault === 'unchecked' ? undefined : 'repaired',
+        firstTokenMs: fault === 'metrics' ? '不应写入报告的内容' : documentFirst ? 4000 : 80000,
+        usage: documentFirst ? secondUsage : lookupUsage
       };
       if (tamper) {
         apiRequests++;
         await writeFile(source, 'changed');
       }
-      const sessionId = tamper ? 'prior' : 'new-' + sessions.length;
+      if (fault === 'provider') apiRequests++;
+      const sessionId = tamper ? 'prior' : fault === 'reuse' ? sessions.at(-1).id : 'new-' + sessions.length;
       if (tamper) sessions[0].messages = [user, answer];
+      else if (fault === 'reuse') sessions.at(-1).messages = [user, answer];
       else sessions.push({ id: sessionId, messages: [user, answer] });
       return {
         sessionId,
         replyId: answer.id,
-        status: 'answered',
+        status: fault === 'status' ? 'completed' : 'answered',
         content,
         bundled: true,
         calls: tamper ? [{ name: 'write_file', status: 'done' }] : [],
@@ -272,22 +308,75 @@ test('local lookup checks the real source, turn identity and observed actions in
     Object.fromEntries(requiredEvidence['bundled-local-lookup'].map((key) => [key, true]))
   );
   const mixed = () => verifyLocalLookup(workbench, fixture, 150000, screenshot);
+  const mixedMetrics = { ...valid.metrics, documentFirst: { ...secondUsage, firstTokenMs: 4000 } };
+  const both = await mixed();
+  assert.deepEqual(both.metrics, mixedMetrics);
   assert.deepEqual(
-    (await mixed()).evidence,
+    both.evidence,
     Object.fromEntries(requiredEvidence['bundled-mixed-evidence'].map((key) => [key, true]))
   );
-  for (const [error, failed] of [
+  const verifyFailure = async (error, failed) => {
+    const { evidence, metrics, reply } = await mixed();
+    assert.deepEqual(
+      Object.keys(evidence)
+        .filter((key) => !evidence[key])
+        .sort(),
+      failed.sort(),
+      error
+    );
+    assert.ok(Object.values(evidence).every((value) => typeof value === 'boolean'));
+    assert.deepEqual(metrics, error === 'metrics' ? valid.metrics : mixedMetrics);
+    assert.equal(reply.status, error === 'status' ? 'completed' : 'answered');
+  };
+  for (const [error, ...failed] of [
     ['wrong-file', 'screenshotBound'],
+    ['unchecked', 'sourcesChecked'],
     ['misread', 'screenshotRead'],
-    ['swapped', 'exactAnswer']
+    ['swapped', 'exactAnswer', 'answerOrderCorrect'],
+    ['explanation', 'exactAnswer', 'noExtraExplanation'],
+    ['wrong', 'exactAnswer', 'digitsCorrect', 'answerOrderCorrect'],
+    [
+      'missing',
+      'exactAnswer',
+      'digitGroupsPresent',
+      'digitsCorrect',
+      'answerOrderCorrect',
+      'separatorCorrect'
+    ],
+    ['separator', 'exactAnswer', 'separatorCorrect'],
+    ['spacing', 'exactAnswer', 'separatorCorrect'],
+    ['status', 'exactAnswer'],
+    ['storage', 'exactAnswer', 'answerStored']
   ]) {
     imageError = error;
-    const { evidence } = await mixed();
-    assert.deepEqual(
-      Object.keys(evidence).filter((key) => !evidence[key]),
-      [failed]
+    await verifyFailure(error, failed);
+  }
+  imageError = undefined;
+  for (const [error, ...failed] of [
+    ['swapped', 'ExactAnswer', 'AnswerOrderCorrect'],
+    ['distractor', 'ExactAnswer', 'DigitsCorrect', 'AnswerOrderCorrect'],
+    ['stripped', 'ExactAnswer', 'DigitsCorrect', 'AnswerOrderCorrect'],
+    ['separator', 'ExactAnswer', 'SeparatorCorrect'],
+    ['explanation', 'ExactAnswer', 'NoExtraExplanation'],
+    ['storage', 'ExactAnswer', 'AnswerStored'],
+    ['wrong-file', 'ScreenshotBound'],
+    ['unchecked', 'SourcesChecked'],
+    ['misread', 'ScreenshotRead'],
+    ['reuse', 'NewSession', 'FreshTurn'],
+    ['status', 'ExactAnswer'],
+    ['metrics', 'MetricsRecorded'],
+    ['provider', 'NoProviderRequest']
+  ]) {
+    documentError = error;
+    await verifyFailure(
+      error,
+      failed.map((key) => 'documentFirst' + key)
     );
   }
+  documentError = 'timeout';
+  await assert.rejects(mixed, /task_timeout/);
+  assert.deepEqual(await readdir(workspace), []);
+  documentError = undefined;
   tamper = true;
   const invalid = await run();
   for (const key of [
@@ -295,6 +384,7 @@ test('local lookup checks the real source, turn identity and observed actions in
     'selectedBundled',
     'noProviderRequest',
     'exactAnswer',
+    'noExtraExplanation',
     'noToolWrites',
     'sourcePreserved'
   ]) {
@@ -395,6 +485,9 @@ test('packaged release requires evidence of an exact archive jump and one submis
   const metrics = { ...lookupUsage, firstTokenMs: 2100 };
   for (const lookup of lookups)
     Object.assign(lookup, { route: 'bundled', task: true, status: 'answered', metrics });
+  const mixed = lookups[1];
+  const documentFirst = { ...secondUsage, firstTokenMs: 3200 };
+  mixed.metrics = { ...metrics, documentFirst };
   const output = cases.find((row) => row.id === 'output-content-repair');
   Object.assign(output, { route: 'api-fixture', status: 'completed', task: true });
   const summary = { attempts: cases.length, passed: cases.length, taskAttempts: lookups.length + 1 };
@@ -428,8 +521,17 @@ test('packaged release requires evidence of an exact archive jump and one submis
       lookup.metrics = invalid && { ...metrics, ...invalid };
       assert.throws(check, new RegExp(lookup.id + '[.]metrics'));
     }
-    lookup.metrics = metrics;
+    lookup.metrics = lookup === mixed ? { ...metrics, documentFirst } : metrics;
   }
+  for (const invalid of [
+    undefined,
+    { ...documentFirst, firstTokenMs: -1 },
+    { ...documentFirst, totalTokens: 1 }
+  ]) {
+    mixed.metrics.documentFirst = invalid;
+    assert.throws(check, /bundled-mixed-evidence[.]metrics[.]documentFirst/);
+  }
+  mixed.metrics.documentFirst = documentFirst;
   const changes = cases.find((row) => row.id === 'workbench-changes').evidence;
   const blocks = cases.find((row) => row.id === 'workbench-change-blocks').evidence;
   const sources = cases.find((row) => row.id === 'workbench-sources').evidence;

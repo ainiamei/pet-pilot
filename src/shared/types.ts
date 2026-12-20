@@ -275,6 +275,8 @@ export interface ChatMessage {
   attachments?: string[];
   attachmentDescription?: string;
   bundledInference?: boolean;
+  /** How the final response compared with the two captured source values. */
+  lookupCheck?: 'matched' | 'repaired' | 'ambiguous';
   routeBadge?: string;
   sourceContext?: string;
   usage?: TokenUsage;

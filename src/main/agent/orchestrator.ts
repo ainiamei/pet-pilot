@@ -40,7 +40,9 @@ import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
-import { isDelimitedImageLookup, isLiteralQuestion, isMentionQuestion, isOrdinaryChat, isQuoteQuestion } from './quickChat';
+import { delimitedImageLookup, isLiteralQuestion, isMentionQuestion, isOrdinaryChat, isQuoteQuestion } from './quickChat';
+import { checkOrderedAnswer } from './orderedAnswer';
+import { exactImageDigits, hasConflictingImageDigits } from '../models/imageDigits';
 import { reviewImDispatch, type ImJournal } from './imMessengerTool';
 import { parseWeChatMessage, sendWeChatMessage } from './weChatMessage';
 import { buildContactDisambiguationActions, extractSpokenContactAlias, resolveContactAlias } from './contactAlias';
@@ -144,12 +146,6 @@ function exactImageDigitCount(prompt: string): number | undefined {
   const count = english ? (Number(english) || words.indexOf(english))
     : chinese ? (Number(chinese) || '〇一二三四五六七八九十'.indexOf(chinese)) : 0;
   if (Number.isInteger(count) && count >= 1 && count <= 24) return count;
-}
-
-function exactImageDigits(count: number | undefined, recognized: string): string | undefined {
-  if (!count) return;
-  const matches = [...new Set((recognized.normalize('NFKC').match(/[0-9]+/g) ?? []).filter((item) => item.length === count))];
-  if (matches.length === 1) return matches[0];
 }
 
 class DuplicateOperation extends Error {}
@@ -452,10 +448,12 @@ export class AgentOrchestrator {
     message: ChatMessage,
     ai: AIModelConfig,
     images: { file: string; url: string }[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    requestedDigits?: number
   ) {
     const prompt = message.content;
-    const count = exactImageDigitCount(prompt);
+    const count = requestedDigits ?? exactImageDigitCount(prompt);
+    let localText: string | undefined;
     const readText = async () => {
       const blocks: string[] = [];
       for (const { file, url } of images) {
@@ -468,19 +466,20 @@ export class AgentOrchestrator {
         if (this.readImageAttachmentAsDataUrl(file) !== url) throw new Error('图像附件已变化，请重新添加后再试。');
         blocks.push(text.trim());
       }
-      return blocks.join('\n\n');
+      localText = blocks.join('\n\n');
+      return localText;
     };
     const report = await this.modelRouter.analyzeUserImages(
       ai, images.map(({ url }) => url), prompt, signal,
-      requestsImageText(prompt) ? readText : undefined
+      count || requestsImageText(prompt) ? readText : undefined
     );
     signal.throwIfAborted();
     if (!report.content?.trim()) throw new Error('未能识读图像内容，请重新添加清晰的图片。');
     message.attachmentDescription = report.content.trim();
-    return report;
+    return { ...report, localOcr: localText === message.attachmentDescription };
   }
 
-  private async getChatAttachments(message: ChatMessage, ai: AIModelConfig, signal: AbortSignal) {
+  private async getChatAttachments(message: ChatMessage, ai: AIModelConfig, signal: AbortSignal, requestedDigits?: number) {
     const documents: string[] = [];
     const pictures: { file: string; url: string }[] = [];
     let textBudget = 18_000;
@@ -502,8 +501,8 @@ export class AgentOrchestrator {
     }
     if (!pictures.length) return { context: documents.join('\n\n'), usage: undefined };
     signal.throwIfAborted();
-    const report = await this.describeImages(message, ai, pictures, signal);
-    return { context: [...documents, '[附图识读]\n' + report.content].join('\n\n'), usage: report.usage };
+    const report = await this.describeImages(message, ai, pictures, signal, requestedDigits);
+    return { context: [...documents, '[附图识读]\n' + report.content].join('\n\n'), usage: report.usage, localOcr: report.localOcr };
   }
 
   private async summarizeHistory(
@@ -880,8 +879,9 @@ export class AgentOrchestrator {
       !params.research && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
       !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched;
     const literalQuestion = simpleRead && !params.attachments?.length && isLiteralQuestion(params, resolveTyped);
-    const mixedRead = simpleRead && !session.checkpoint && !session.tabHandoffOrigin &&
-      (mode === 'auto' || mode === 'chat' || mode === 'safe_code') && isDelimitedImageLookup(params, resolveTyped);
+    const lookup = simpleRead && !session.checkpoint && !session.tabHandoffOrigin &&
+      (mode === 'auto' || mode === 'chat' || mode === 'safe_code') ? delimitedImageLookup(params, resolveTyped) : undefined;
+    const mixedRead = !!lookup;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
     const chatOnly = !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
@@ -923,6 +923,7 @@ export class AgentOrchestrator {
     // Revalidate after queueing and on resume, before clearing the previous checkpoint,
     // calling a model, or allowing any operation on the desktop.
     let quoteContext = '';
+    let lookupFileText: string | undefined;
     let literalEvidence = false;
     if (quoted) {
       try {
@@ -931,6 +932,7 @@ export class AgentOrchestrator {
         const references = mentionPin || resolveTyped
           ? resolveMentionInput(params.prompt, session, session.workspaceDir, mentionPin) : undefined;
         if (references?.pin && !resume) userMsg.mentionPin = references.pin;
+        if (lookup?.ordered) lookupFileText = references?.completeFileText;
         quoteContext = [quotes && sourceQuoteContext(session, quotes), references?.contextBlock].filter(Boolean).join('\n\n');
         literalEvidence = !!quoteContext && (references?.completeFile === true || quotes?.length === 1);
       } catch (error) {
@@ -1220,6 +1222,16 @@ export class AgentOrchestrator {
           this.onPresenceChange({ phase: 'planning', statusText: '正在本机识读图片…', sessionId: session.id });
           const digitCount = imageDigitCount;
           const printed = digitCount ? await this.osDriver.recognizeImageText?.(file, digitCount, signal) : '';
+          signal.throwIfAborted();
+          if (digitCount && this.readImageAttachmentAsDataUrl(file) !== image) {
+            throw new Error('图像附件已变化，请重新添加后再试。');
+          }
+          if (hasConflictingImageDigits(digitCount, printed || '')) {
+            assistantMsg.content = '截图中有多组符合位数的数字。请裁剪到目标编号后重试。';
+            assistantMsg.runStatus = 'needs_verification';
+            this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+            return session;
+          }
           const extracted = exactImageDigits(digitCount, printed || '');
           if (extracted) {
             userMsg.attachmentDescription = printed;
@@ -1279,7 +1291,7 @@ export class AgentOrchestrator {
           }
         }
         if (userMsg.attachments?.length) this.onPresenceChange({ phase: 'planning', statusText: '正在读取附件…', sessionId: session.id });
-        const attachments = await this.getChatAttachments(userMsg, settings.ai, abortController.signal);
+        const attachments = await this.getChatAttachments(userMsg, settings.ai, abortController.signal, lookup?.ordered?.digits);
         if (attachments.usage) {
           assistantMsg.usage = accumulateUsage(assistantMsg.usage, attachments.usage);
           session.tokenStats = accumulateUsage(session.tokenStats, attachments.usage);
@@ -1296,6 +1308,7 @@ export class AgentOrchestrator {
           steering.deliver(steering.pending());
           language = replyLanguageCue(steering.prompt(userMsg.content), settings.ai.systemPrompt);
           const correction = steering.injection();
+          const verify = !correction ? lookup?.ordered : undefined;
           const current = [...messages, { role: 'user', content: correction ? prompt + '\n\n' + correction : prompt }];
           if (mixedRead && !correction) {
             language = '截图的内容来自附图识读，文档的内容来自用户引用的资料。请核对来源，按指定顺序和分隔符只输出原值，不加解释或 Markdown。不要猜测缺失的值。';
@@ -1305,7 +1318,7 @@ export class AgentOrchestrator {
             : ordinaryQuestion);
           this.onPresenceChange({ phase: 'planning', statusText: correction ? '正在按补充要求回答…' : '正在连接模型…', sessionId: session.id });
           const request = () => steering.infer((signal) => this.modelRouter.streamChatWithTools(settings.ai,
-            current, [], (delta) => { if (!signal.aborted) appendReply(delta); }, signal, undefined,
+            current, [], (delta) => { if (!signal.aborted && !verify) appendReply(delta); }, signal, undefined,
             { fastReply, replyLanguage: language, onFirstResponse: markModel, onLocalStage, requiredQuote: mixedRead ? prompt : quoteContext }));
           let reply;
           try {
@@ -1326,6 +1339,16 @@ export class AgentOrchestrator {
           if (reply) recordUsage(reply.usage);
           if (!reply || steering.changed) continue;
           if (!reply.content.trim()) throw new Error('模型没有返回正文，请重试。');
+          if (verify) {
+            // Do not publish a guessed value for even a single streaming frame.
+            const result = checkOrderedAnswer(verify, lookupFileText, userMsg.attachmentDescription,
+              attachments.localOcr === true, reply.content);
+            assistantMsg.lookupCheck = result.check;
+            assistantMsg.bundledInference = reply.bundled;
+            appendReply(result.content);
+            assistantMsg.runStatus = result.check === 'ambiguous' ? 'needs_verification' : 'answered';
+            break;
+          }
           if ((!mixedRead || correction) && needsChineseReply(reply.content, language)) {
             const text = reply.content;
             const localized = await steering.infer((signal) => this.modelRouter.streamChatWithTools(settings.ai, [

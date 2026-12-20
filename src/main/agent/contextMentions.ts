@@ -23,6 +23,8 @@ export interface ExpandedMentionResult {
   pin?: MentionPin;
   /** One nonempty file, visible in full in this turn. Never persist on the pin. */
   completeFile?: boolean;
+  /** Ephemeral body only, excluding the prompt, reference metadata and filename. */
+  completeFileText?: string;
 }
 
 const SKIP_DIRS = new Set([
@@ -229,7 +231,7 @@ export function expandPromptContextMentions(
   const hash = createHash('sha256').update(JSON.stringify([workspaceDir, root]));
   const sections: string[] = [];
   const tokens: string[] = [];
-  let completeFile = false;
+  let completeFileText: string | undefined;
   for (const item of mentions) {
     try {
       let text: string;
@@ -253,7 +255,9 @@ export function expandPromptContextMentions(
           : item.kind === 'skill'
             ? 12000
             : (opts.maxFileChars ?? 8000);
-      completeFile = mentions.length === 1 && item.kind === 'file' && text.length <= max && !!text.trim();
+      if (mentions.length === 1 && item.kind === 'file' && text.length <= max && text.trim()) {
+        completeFileText = text;
+      }
       sections.push(
         JSON.stringify({
           type: item.kind === 'diff' ? 'referenced_git_diff' : 'referenced_' + item.kind,
@@ -272,7 +276,8 @@ export function expandPromptContextMentions(
     mentions,
     contextBlock,
     promptWithContext: prompt + '\n\n' + contextBlock,
-    completeFile,
+    completeFile: completeFileText !== undefined,
+    completeFileText,
     pin: { digest: hash.digest('hex'), tokens }
   };
 }
