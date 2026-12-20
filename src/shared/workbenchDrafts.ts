@@ -1,5 +1,5 @@
 import { mentionsIn } from './contextMention';
-import { assertQuoteMode, parseSourceQuotes, sameSourceRange, type SourceQuote } from './sourceQuote';
+import { assertQuoteMode, parseSourceQuotes, sameSourceRange, type TurnQuote } from './sourceQuote';
 import { isSessionId } from './sessionHistory';
 import { isSteeringRequest, type SteeringRequest } from './steeringReceipt';
 import { BROWSER_PROFILES, EXECUTION_MODES, type BrowserProfile, type ExecutionMode } from './types';
@@ -14,7 +14,7 @@ export interface DraftContents {
   promptRevision?: number;
   attachments: string[];
   images: DraftImage[];
-  sourceQuotes?: SourceQuote[];
+  sourceQuotes?: TurnQuote[];
   mode: ExecutionMode;
   skillId?: string;
 }
@@ -26,7 +26,7 @@ export interface PendingSubmission {
     sessionId?: string;
     prompt: string;
     attachments: string[];
-    sourceQuotes?: SourceQuote[];
+    sourceQuotes?: TurnQuote[];
     sourcePlanId?: string;
     mentionCwd?: string;
     mode: ExecutionMode;
@@ -72,13 +72,13 @@ export function hasDraft(draft: SavedDraft): boolean {
 
 // A new selection at the same coordinates has its own ID and must survive
 // acknowledgement of the previous selection.
-export function sameDraftQuote(a: SourceQuote, b: SourceQuote): boolean {
-  return (
-    a.id === b.id && a.messageId === b.messageId && a.referenceId === b.referenceId && sameSourceRange(a, b)
-  );
+export function sameDraftQuote(a: TurnQuote, b: TurnQuote): boolean {
+  if (a.id !== b.id || a.messageId !== b.messageId || !sameSourceRange(a, b)) return false;
+  if ('kind' in a) return 'kind' in b && a.digest === b.digest;
+  return !('kind' in b) && a.referenceId === b.referenceId;
 }
 
-export function sameDraftQuotes(a: SourceQuote[] = [], b: SourceQuote[] = []): boolean {
+export function sameDraftQuotes(a: TurnQuote[] = [], b: TurnQuote[] = []): boolean {
   return a.length === b.length && a.every((item, index) => sameDraftQuote(item, b[index]));
 }
 

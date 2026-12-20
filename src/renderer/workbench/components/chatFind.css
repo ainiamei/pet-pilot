@@ -62,6 +62,13 @@
   flex-shrink: 0;
 }
 
+.chat-find .chat-find-return {
+  width: auto;
+  padding: 0 9px;
+  color: var(--accent);
+  font: inherit;
+}
+
 .chat-find button:enabled:hover {
   background: var(--hover);
 }

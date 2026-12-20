@@ -1,39 +1,126 @@
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import {
   extractQuoteText,
   parseSourceQuotes,
+  sameSourceRange,
   sourceQuoteLabel,
-  type SourceQuote
+  type MessageQuote,
+  type SourceQuote,
+  type TurnQuote
 } from '../../../shared/sourceQuote';
+import type { AgentSession } from '../../../shared/types';
 import { WorkbenchIcon } from '../WorkbenchIcon';
+import type { WorkbenchState } from '../useWorkbenchState';
+import { previewMessageQuote } from './messageSelection';
 import './sourceQuotes.css';
 
 interface Props {
-  sessionId: string;
-  quotes: SourceQuote[];
+  session: AgentSession;
+  quotes: TurnQuote[];
   remove?: (id: string) => void;
+  onLocate?: (quote: MessageQuote, text: string, origin: HTMLButtonElement) => void;
 }
 
-function QuotePreview({ quote }: { quote: SourceQuote }) {
-  const [preview, setPreview] = useState<{ text: string } | { error: string }>();
-  const generation = useRef(0);
-  const { sessionId, messageId, referenceId, line, endLine } = quote;
-  const load = async () => {
-    const current = ++generation.current;
-    try {
-      const page = await window.pilotAPI.previewSource({ sessionId, messageId, referenceId, line, endLine });
-      if (current !== generation.current) return;
-      if (!page.ok) {
-        setPreview({ error: page.message });
-        return;
-      }
-      if (page.path !== quote.path) throw new Error('文件位置已变化。');
-      setPreview({ text: extractQuoteText(page.lines, page.firstLine, quote) });
-    } catch {
-      if (current !== generation.current) return;
-      setPreview({ error: '无法核对原文，请重新选择代码。' });
+type ExcerptProps<T extends TurnQuote> = Pick<Props, 'session' | 'onLocate'> & { quote: T };
+
+/** Apply to the latest draft, including any edits made while the selection was being checked. */
+export function attachSourceQuote(model: WorkbenchState, selection: TurnQuote) {
+  if (selection.sessionId !== model.currentSessionId) return;
+  model.updateDraft((current) => {
+    const existing = current.sourceQuotes ?? [];
+    if (existing.some((item) => sameSourceRange(item, selection))) {
+      return { error: '已引用该位置。如需更新，请先移除原引用。' };
     }
-  };
+    try {
+      const sourceQuotes = parseSourceQuotes([...existing, selection], selection.sessionId);
+      return { sourceQuotes, error: '' };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : '无法添加引用，请重新选择。' };
+    }
+  }, selection.sessionId);
+  model.composerInput.current?.focus();
+}
+
+type Preview = { text: string } | { error: string };
+
+function MessageExcerpt({ quote, session, onLocate }: ExcerptProps<MessageQuote>) {
+  const [preview, setPreview] = useState<Preview>();
+  useEffect(() => {
+    let current = true;
+    void previewMessageQuote(quote, session).then(
+      (text) => {
+        if (current) setPreview({ text });
+      },
+      (error: unknown) => {
+        if (current)
+          setPreview({ error: error instanceof Error ? error.message : '无法核对原文，请重新选择。' });
+      }
+    );
+    return () => {
+      current = false;
+    };
+  }, [quote, session]);
+  if (!preview) return <span role="status">正在核对原文…</span>;
+  if ('error' in preview) return <span role="alert">{preview.error}</span>;
+  return (
+    <>
+      {onLocate && (
+        <button
+          type="button"
+          className="quote-locate"
+          aria-label="定位原文"
+          onClick={(event) => onLocate(quote, preview.text, event.currentTarget)}
+        >
+          <WorkbenchIcon name="search" />
+          定位原文
+        </button>
+      )}
+      <pre dir="auto">{preview.text}</pre>
+    </>
+  );
+}
+
+function FileExcerpt({ quote }: { quote: SourceQuote }) {
+  const [preview, setPreview] = useState<Preview>();
+  const { sessionId, messageId, referenceId, path, line, endLine, startColumn, endColumn } = quote;
+  useEffect(() => {
+    let current = true;
+    const load = async () => {
+      try {
+        const page = await window.pilotAPI.previewSource({
+          sessionId,
+          messageId,
+          referenceId,
+          line,
+          endLine
+        });
+        if (!current) return;
+        if (!page.ok) {
+          setPreview({ error: page.message });
+          return;
+        }
+        if (page.path !== path) throw new Error('文件位置已变化。');
+        const text = extractQuoteText(page.lines, page.firstLine, { line, endLine, startColumn, endColumn });
+        setPreview({ text });
+      } catch {
+        if (current) setPreview({ error: '无法核对原文，请重新选择代码。' });
+      }
+    };
+    void load();
+    return () => {
+      current = false;
+    };
+  }, [sessionId, messageId, referenceId, path, line, endLine, startColumn, endColumn]);
+  if (!preview) return <span role="status">正在核对文件…</span>;
+  if ('error' in preview) return <span role="alert">{preview.error}</span>;
+  return (
+    <pre>
+      <code>{preview.text}</code>
+    </pre>
+  );
+}
+
+function QuotePreview({ quote, session, onLocate }: ExcerptProps<TurnQuote>) {
   // A preview exists only while the user has explicitly opened this excerpt.
   const [open, setOpen] = useState(false);
   const id = useId();
@@ -46,52 +133,49 @@ function QuotePreview({ quote }: { quote: SourceQuote }) {
         aria-expanded={open}
         aria-controls={id}
         title={label + ' · 查看引用内容'}
-        onClick={() => {
-          if (!open) {
-            setPreview(undefined);
-            void load();
-          } else generation.current++;
-          setOpen(!open);
-        }}
+        onClick={() => setOpen(!open)}
       >
         <WorkbenchIcon name={open ? 'up' : 'down'} />
         <bdi>{label}</bdi>
       </button>
       <div id={id} className="quote-preview" hidden={!open}>
         {open &&
-          (preview ? (
-            'text' in preview ? (
-              <pre>
-                <code>{preview.text}</code>
-              </pre>
-            ) : (
-              <span role="alert">{preview.error}</span>
-            )
+          ('kind' in quote ? (
+            <MessageExcerpt quote={quote} session={session} onLocate={onLocate} />
           ) : (
-            <span role="status">正在核对文件…</span>
+            <FileExcerpt quote={quote} />
           ))}
       </div>
     </>
   );
 }
 
-export function SourceQuotes({ sessionId, quotes, remove }: Props) {
-  let valid: SourceQuote[] | undefined;
-  try {
-    valid = parseSourceQuotes(quotes, sessionId);
-  } catch {
-    return <span role="alert">原引用无法核对。</span>;
-  }
+export function SourceQuotes({ session, quotes, remove, onLocate }: Props) {
+  // Parsing creates fresh objects. Keep them stable while typing so an open
+  // preview does not render the entire quoted Markdown and hash it on every key.
+  const valid = useMemo(() => {
+    try {
+      return parseSourceQuotes(quotes, session.id);
+    } catch {
+      return null;
+    }
+  }, [quotes, session.id]);
+  if (valid === null) return <span role="alert">原引用无法核对。</span>;
   if (!valid) return null;
+  const includesMessage = valid.some((quote) => 'kind' in quote);
   return (
     <div
       className={'source-quotes ' + (remove ? 'draft-quotes' : 'sent-quotes')}
       role="group"
-      aria-label="引用的代码"
+      aria-label={includesMessage ? '引用的片段' : '引用的代码'}
     >
       {valid.map((quote) => (
-        <div key={quote.id} className={remove ? 'composer-source-quote' : 'sent-source-quote'}>
-          <QuotePreview quote={quote} />
+        <div
+          key={quote.id}
+          data-quote-kind={'kind' in quote ? quote.kind : 'file'}
+          className={remove ? 'composer-source-quote' : 'sent-source-quote'}
+        >
+          <QuotePreview quote={quote} session={session} onLocate={onLocate} />
           {remove && (
             <button
               type="button"
@@ -104,7 +188,9 @@ export function SourceQuotes({ sessionId, quotes, remove }: Props) {
           )}
         </div>
       ))}
-      {remove && <span className="quote-caption">随问题发送所选代码</span>}
+      {remove && (
+        <span className="quote-caption">{includesMessage ? '随问题发送所选片段' : '随问题发送所选代码'}</span>
+      )}
     </div>
   );
 }

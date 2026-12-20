@@ -74,6 +74,17 @@
   font: inherit;
   user-select: text;
 }
+.source-quotes [data-quote-kind='message'] {
+  font-family: system-ui, sans-serif;
+  font-size: 13px;
+}
+.source-quotes .quote-locate {
+  margin: 0 0 4px auto;
+  color: var(--accent-text);
+}
+.source-quotes .quote-locate:hover {
+  background: var(--hover);
+}
 .source-quotes .quote-caption {
   color: var(--secondary);
   font-family: system-ui, sans-serif;

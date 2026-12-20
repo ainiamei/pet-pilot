@@ -1012,7 +1012,7 @@ export function useWorkbenchState() {
         throw new Error('工作区引用只用于当前会话，请切换为对话、自动或编程模式。');
       }
       if (quotes) {
-        if (!action && !promptInput.trim()) throw new Error('请填写与引用代码相关的问题。');
+        if (!action && !promptInput.trim()) throw new Error('请填写与引用内容相关的问题。');
         assertQuoteMode(activeMode, text);
       }
       const slash = text.match(/^\/(goal|skill|research|new|compact|brief|image|search)(?:\s+([\s\S]+))?$/i);
@@ -1118,7 +1118,7 @@ export function useWorkbenchState() {
     } else if (item.insert.endsWith(' ')) {
       updateDraft({ prompt: item.insert, error: '' });
     } else if (sourceQuotes.length) {
-      updateDraft({ error: '请移除代码引用后再执行这条命令。' });
+      updateDraft({ error: '请移除引用后再执行这条命令。' });
     } else {
       void handleSend(item.insert);
     }
@@ -1141,7 +1141,7 @@ export function useWorkbenchState() {
         error: ''
       });
     } catch (error) {
-      updateDraft({ error: error instanceof Error ? error.message : '无法核对原指令的代码引用。' });
+      updateDraft({ error: error instanceof Error ? error.message : '无法核对原指令的引用。' });
       return;
     }
     composerInput.current?.focus();

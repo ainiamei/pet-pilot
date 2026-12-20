@@ -109,9 +109,9 @@ function parsePrompt(data: unknown, lookup: boolean) {
     sourcePlanId !== undefined &&
     ((!sourceQuotes && !mentionsIn(prompt)) || !isSessionId(sourcePlanId) || mode !== 'safe_code' || skillId)
   )
-    throw new Error('计划的代码引用无效。');
+    throw new Error('计划的引用无效。');
   if (sourceQuotes) {
-    if (!requestId(id) || !prompt) throw new Error('请在原会话填写与引用代码相关的问题。');
+    if (!requestId(id) || !prompt) throw new Error('请在原会话填写与引用片段相关的问题。');
     assertQuoteMode(mode ?? 'auto', prompt);
   }
   if (!prompt && !attachments.length) throw new Error('请输入任务或添加附件。');

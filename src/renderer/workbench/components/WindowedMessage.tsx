@@ -55,15 +55,17 @@ export function WindowedMessage({
     const node = element.current;
     if (!defer || !node) return;
     return track(node, (visible) => {
-      // Unmounting either end of a drag selection clears the native clipboard range.
+      // Keep both ends of a drag selection and a pinned quote's return button
+      // mounted as the viewport moves. Refocus can precede the next intersection event.
       const selection = window.getSelection();
       setNearby(
         visible ||
+          pinned ||
           node.contains(document.activeElement) ||
           Boolean(selection && !selection.isCollapsed && selection.containsNode(node, true))
       );
     });
-  }, [defer]);
+  }, [defer, pinned]);
 
   useLayoutEffect(() => {
     const node = element.current;

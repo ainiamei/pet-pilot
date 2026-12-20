@@ -488,6 +488,7 @@ async function check() {
   ipcMain.removeHandler('pilot:load-workbench-drafts');
   ipcMain.removeHandler('pilot:save-workbench-drafts');
   await runSuite('chat-draft-recovery', win, scratch);
+  await runSuite('chat-message-quote', win, scratch, copied);
   ipcMain.removeHandler('pilot:prepare-local-chat');
   assert.ok(preparations.length > 0);
   assert.ok(

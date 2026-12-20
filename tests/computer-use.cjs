@@ -3471,6 +3471,7 @@ require('./project-revision-turn.cjs')({ test, scratch, orchestrate });
 require('./project-recovery.cjs')({ test, scratch, orchestrate });
 require('./mention-turn.cjs')({test,scratch,orchestrate,DurableTasks,resolveMentionInput});
 require('./source-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, dispatchPrompt, sourceQuoteContext });
+require('./message-quote-turn.cjs')({ test, scratch, orchestrate, DurableTasks, dispatchPrompt, sourceQuoteContext });
 require('./patch-recovery.cjs')({ test, scratch, orchestrate });
 require('./queued-steering-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
 require('./live-steering.cjs')({ test, scratch, orchestrate, currentContents });

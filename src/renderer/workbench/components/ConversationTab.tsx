@@ -601,7 +601,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       <header className="wb-topbar conversation-header">
         <div className="topbar-start">
           {toolbarNavigation}
-          <ChatSelection key={currentSessionId} scroller={scroller} notify={flashBanner} />
+          <ChatSelection key={currentSessionId} scroller={scroller} model={model} />
           <div className="topbar-title">
             <span title={currentSession?.title}>{currentSession?.title || '新聊天'}</span>
             {saveBanner && <span className="phase-badge" role="status">{saveBanner}</span>}
@@ -721,12 +721,12 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         )}
         {currentSession?.messages.map((msg, index, history) => (
           <WindowedMessage key={currentSession.id + ':' + msg.id} defer={history.length > 80 && index < history.length - 12}
-            messageId={msg.id} pinned={find.messageId === msg.id || anchorId === msg.id || taskFocus?.messageId === msg.id}
+            messageId={msg.id} pinned={find.messageId === msg.id || find.returnMessageId === msg.id || anchorId === msg.id || taskFocus?.messageId === msg.id}
             estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
             {() => msg.role === 'user' ? <>
               <ChatPrompt {...msg} content={visiblePrompt(msg)} notify={flashBanner}
                 onEdit={desktopAvailable && editableMessage(msg) ? () => void model.branchConversation(msg, 'edit') : undefined} />
-              {!msg.inherited && msg.sourceQuotes?.length ? <SourceQuotes quotes={msg.sourceQuotes} sessionId={currentSession.id} /> : null}
+              {!msg.inherited && msg.sourceQuotes?.length ? <SourceQuotes quotes={msg.sourceQuotes} session={currentSession} onLocate={find.locateQuote} /> : null}
               <BranchLinks model={model} messageId={msg.id} />
             </> : (
               <div className="msg-assistant" data-outcome-id={msg.runStatus !== 'running' &&
@@ -1045,7 +1045,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           <button type="button" className="link-btn" onClick={() => updateDraft({ skillId: undefined })}>移除技能</button>
         </div>}
         <div className="composer-box">
-          {model.sourceQuotes?.length ? <SourceQuotes quotes={model.sourceQuotes} sessionId={currentSessionId}
+          {model.sourceQuotes?.length && currentSession?.id === currentSessionId ? <SourceQuotes quotes={model.sourceQuotes} session={currentSession} onLocate={find.locateQuote}
             remove={id=>{
               updateDraft(current=>({sourceQuotes:current.sourceQuotes?.filter(item=>item.id!==id),error:''}));
               composerInput.current?.focus();

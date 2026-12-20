@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import type { MessageQuote } from '../../../shared/sourceQuote';
+import { quoteOwner } from '../../../shared/messageQuote';
 import type { AgentSession } from '../../../shared/types';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import { findInTranscript, locateMatch, type FindLocation, type FindTarget } from './transcriptSearch';
@@ -13,6 +15,12 @@ interface QueryState {
   sessionId: string;
   query: string;
   preferred?: FindTarget & { offset?: number };
+  source?: {
+    quote: MessageQuote;
+    trigger: HTMLButtonElement;
+    returnMessageId?: string;
+    scrollTop: number;
+  };
 }
 
 function findRoot(view: HTMLElement, messageId?: string, noteId?: string) {
@@ -43,16 +51,20 @@ function centerRange(view: HTMLElement, range: Range) {
 /** Expand only the selected virtual row. Never use the user's Selection for search. */
 function useHighlight(scroller: RefObject<HTMLElement | null>, state?: QueryState, active?: FindLocation) {
   const { messageId, noteId, offset } = active ?? {};
+  const [missing, setMissing] = useState(false);
   useLayoutEffect(() => {
     const view = scroller.current;
-    if (!view || !state || offset === undefined) return;
-    const root = findRoot(view, messageId, noteId);
-    if (!root) return;
+    const root = view && state && offset !== undefined ? findRoot(view, messageId, noteId) : undefined;
+    if (!view || !state || offset === undefined || !root) {
+      setMissing(Boolean(state?.source));
+      return;
+    }
     const name = 'chat-find-active';
     let positioned = false;
     let frame = 0;
     const highlight = () => {
-      const range = locateMatch(root, offset, state.query);
+      const range = locateMatch(root, offset, state.query, Boolean(state.source));
+      setMissing(Boolean(state.source && !range));
       if (!range) {
         CSS.highlights?.delete(name);
         return;
@@ -78,6 +90,7 @@ function useHighlight(scroller: RefObject<HTMLElement | null>, state?: QueryStat
       CSS.highlights?.delete(name);
     };
   }, [scroller, state, messageId, noteId, offset]);
+  return missing;
 }
 
 interface ChatFindOptions {
@@ -93,8 +106,11 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
   const [search, setSearch] = useState<QueryState>();
   const sessionId = session?.id;
   const state = sessionId === search?.sessionId ? search : undefined;
+  const source = state?.source;
+  const returnButton = useRef<HTMLButtonElement>(null);
   const results = useMemo(
-    () => (session && state ? findInTranscript(session, state.query, state.preferred) : undefined),
+    () =>
+      session && state && !state.source ? findInTranscript(session, state.query, state.preferred) : undefined,
     [session, state]
   );
   const focus = useCallback(() => {
@@ -106,6 +122,29 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
     if (input.current) focus();
     else setSearch({ sessionId, query: '' });
   }, [focus, sessionId]);
+  const locateQuote = (quote: MessageQuote, text: string, trigger: HTMLButtonElement) => {
+    const view = scroller.current;
+    if (!view || sessionId !== quote.sessionId || !trigger.isConnected) return;
+    const returnMessageId = trigger.closest<HTMLElement>('[data-message-id]')?.dataset.messageId;
+    setSearch({
+      sessionId,
+      query: text,
+      source: { quote, trigger, returnMessageId, scrollTop: view.scrollTop }
+    });
+  };
+  const returnToQuote = useCallback(() => {
+    if (!source) return;
+    const view = scroller.current;
+    const { trigger, scrollTop } = source;
+    setSearch(undefined);
+    if (view) view.scrollTop = scrollTop;
+    if (!trigger.isConnected) {
+      composerInput.current?.focus({ preventScroll: true });
+      return;
+    }
+    trigger.focus({ preventScroll: true });
+    if (view?.contains(trigger)) trigger.scrollIntoView({ block: 'nearest' });
+  }, [composerInput, scroller, source]);
   const close = useCallback(() => {
     setSearch(undefined);
     composerInput.current?.focus({ preventScroll: true });
@@ -117,8 +156,17 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
       onJumpHandled?.();
     } else if (search && !state) setSearch(undefined);
   }, [jump, onJumpHandled, sessionId, search, state]);
-  useLayoutEffect(focus, [focus, state?.sessionId, jump]);
-  useHighlight(scroller, state, results?.active);
+  useLayoutEffect(() => {
+    if (source) returnButton.current?.focus({ preventScroll: true });
+    else focus();
+  }, [focus, state?.sessionId, jump, source]);
+  const target = source?.quote;
+  const active = target
+    ? session && quoteOwner(session, target.messageId, target.role)
+      ? { messageId: target.messageId, offset: target.start }
+      : undefined
+    : results?.active;
+  const missing = useHighlight(scroller, state, active);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -141,12 +189,13 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
         open();
       } else if (state && event.key === 'Escape' && !document.querySelector(':popover-open')) {
         event.preventDefault();
-        close();
+        if (source) returnToQuote();
+        else close();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [sessionId, open, close, state]);
+  }, [sessionId, open, close, state, source, returnToQuote]);
 
   const move = (step: number) => {
     if (!state || !results?.count) return;
@@ -154,57 +203,75 @@ export function useChatFind({ session, scroller, composerInput, jump, onJumpHand
     setSearch({ ...state, preferred });
     input.current?.focus({ preventScroll: true });
   };
-  const bar = state && results && (
-    <div className="chat-find" id="chat-find" role="search" aria-label="在会话中查找">
-      <div className="chat-find-field">
-        <WorkbenchIcon name="search" />
-        <input
-          ref={input}
-          aria-label="查找会话内容"
-          value={state.query}
-          placeholder="在会话中查找"
-          spellCheck={false}
-          autoComplete="off"
-          onChange={(event) => setSearch({ sessionId: state.sessionId, query: event.target.value })}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return;
-            event.preventDefault();
-            move(event.shiftKey ? -1 : 1);
-          }}
-        />
-        <output aria-live="polite" aria-atomic="true">
-          {results.count ? results.index + 1 + ' / ' + results.count : state.query.trim() ? '无匹配' : ''}
-        </output>
-      </div>
+  const bar = source ? (
+    <div className="chat-find" id="chat-find" role="group" aria-label="引用位置">
+      <span role="status">{missing ? '原文已变化，请重新选择' : '已定位到所选原文'}</span>
       <button
         type="button"
-        aria-label="上一个匹配"
-        title="上一个匹配 (Shift+Enter)"
-        disabled={!results.count}
-        onClick={() => move(-1)}
+        className="chat-find-return"
+        ref={returnButton}
+        title="返回引用 (Esc)"
+        onClick={returnToQuote}
       >
-        <WorkbenchIcon name="up" />
-      </button>
-      <button
-        type="button"
-        aria-label="下一个匹配"
-        title="下一个匹配 (Enter)"
-        disabled={!results.count}
-        onClick={() => move(1)}
-      >
-        <WorkbenchIcon name="down" />
-      </button>
-      <button type="button" aria-label="关闭查找" title="关闭查找 (Esc)" onClick={close}>
-        <WorkbenchIcon name="close" />
+        返回引用
       </button>
     </div>
+  ) : (
+    state &&
+    results && (
+      <div className="chat-find" id="chat-find" role="search" aria-label="在会话中查找">
+        <div className="chat-find-field">
+          <WorkbenchIcon name="search" />
+          <input
+            ref={input}
+            aria-label="查找会话内容"
+            value={state.query}
+            placeholder="在会话中查找"
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => setSearch({ sessionId: state.sessionId, query: event.target.value })}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.preventDefault();
+              move(event.shiftKey ? -1 : 1);
+            }}
+          />
+          <output aria-live="polite" aria-atomic="true">
+            {results.count ? results.index + 1 + ' / ' + results.count : state.query.trim() ? '无匹配' : ''}
+          </output>
+        </div>
+        <button
+          type="button"
+          aria-label="上一个匹配"
+          title="上一个匹配 (Shift+Enter)"
+          disabled={!results.count}
+          onClick={() => move(-1)}
+        >
+          <WorkbenchIcon name="up" />
+        </button>
+        <button
+          type="button"
+          aria-label="下一个匹配"
+          title="下一个匹配 (Enter)"
+          disabled={!results.count}
+          onClick={() => move(1)}
+        >
+          <WorkbenchIcon name="down" />
+        </button>
+        <button type="button" aria-label="关闭查找" title="关闭查找 (Esc)" onClick={close}>
+          <WorkbenchIcon name="close" />
+        </button>
+      </div>
+    )
   );
   return {
     bar,
     open,
     close,
     dismiss: () => setSearch(undefined),
-    active: Boolean(results?.active),
-    messageId: results?.active?.messageId
+    active: Boolean(active),
+    locateQuote,
+    returnMessageId: source?.returnMessageId,
+    messageId: active?.messageId
   };
 }

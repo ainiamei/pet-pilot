@@ -1,12 +1,12 @@
 import { formatMention, scanMentions, type MentionPin } from '../../shared/contextMention';
-import type { SourceQuote } from '../../shared/sourceQuote';
+import type { TurnQuote } from '../../shared/sourceQuote';
 import { isLiteralLookup } from './literalLookup';
 import { parseOrderedLookup, type OrderedLookup } from './orderedLookup';
 
 interface LookupInput {
   prompt: string;
   mentionPin?: MentionPin;
-  sourceQuotes?: SourceQuote[];
+  sourceQuotes?: TurnQuote[];
 }
 
 /** A directly typed reference is resolved before inference. Queued turns must already have a pin. */
@@ -77,27 +77,30 @@ const explanation =
 const comparison =
   /^(?:[\p{L}\p{N} .()_-]{1,40}\s*(?:和|与|跟)\s*[\p{L}\p{N} .()_-]{1,40}\s*(?:有什么区别|的区别是什么)|what(?:'s| is) the difference between [\p{L}\p{N} .()_-]{1,40} and [\p{L}\p{N} .()_-]{1,40})$/iu;
 
+const quoteNeedsTools =
+  /[\r\n@]|https?:|(?:然后|接着|并且|并帮|再帮|顺便|我的|实际|联网|搜索|仓库|项目里|当前页面|浏览器里|打开|上传|改写|修改|修复|重构|执行|运行|部署|写入|导出|提交|安装|发送|发给|收件箱|最近的邮件|保存|写到|存到|新建|创建|下载|点击|粘贴|转发|发布|删除|添加|更新)|\b(?:my|then|open|fetch|search|run|install|write|edit|fix|refactor|deploy|send|commit|upload|inbox|repo|save|create|post|update|delete|paste|export|publish)\b/iu;
+
 /** Domain words in a request to explain a selection are not requests to open personal accounts. */
 export function isQuoteQuestion(prompt: string): boolean {
   const text = prompt.trim().normalize('NFKC');
+  if (!text || text.length > 300 || quoteNeedsTools.test(text)) return false;
   if (
-    !text ||
-    text.length > 300 ||
-    /[\r\n@]|https?:|(?:然后|接着|并且|并帮|再帮|顺便|我的|实际|联网|搜索|仓库|项目里|当前页面|浏览器里|打开|上传|改写|修改|修复|重构|执行|运行|部署|写入|导出|提交|安装|发送给|发给|收件箱|最近的邮件)|\b(?:my|then|open|fetch|search|run|install|write|edit|fix|refactor|deploy|send|commit|upload|inbox|repo)\b/iu.test(
+    /^(?:(?:请|帮我|请帮我)?(?:详细|简单|简要|逐句|逐行)?(?:解释|总结|分析|讲解|翻译|举例说明)(?:一下)?(?:这(?:一)?(?:段|句话|句|部分|一点))?(?:是什么意思|的含义|到中文|成中文|成英文)?|(?:这是什么意思|什么意思|为什么|能举个例子吗)|(?:please )?(?:explain|summarize|translate|clarify)(?: (?:this|it))?)[。!?. ]*$/iu.test(
       text
     )
   )
-    return false;
+    return true;
   const selection =
-    /(?:这(?:一)?段|这些|引用的?|选中的?|所选的?|摘录的?)(?:代码|函数|片段|逻辑|方法|内容)|\b(?:this|these|selected|quoted)\s+(?:code|lines|snippet|function)\b/iu;
+    /(?:这(?:一)?段|这些|引用的?|选中的?|所选的?|摘录的?)(?:代码|函数|片段|逻辑|方法|内容|话|文字|回复|提问)|(?:这(?:一)?(?:句话|句|一点|部分))|\b(?:this|these|selected|quoted)\s+(?:code|lines?|snippet|function|passage|quote|text|reply|paragraph|sentence)\b/iu;
   const analysis =
-    /(?:解释|分析|讲解|说明|总结|列出|看看|看一下|含义|意思|什么|怎么|如何|为何|作用|问题|区别)|\b(?:explain|summarize|what|how|why|compare|analy[zs]e)\b/iu;
+    /(?:解释|分析|讲解|说明|总结|列出|看看|看一下|含义|意思|翻译|举例|什么|怎么|如何|为何|作用|问题|区别)|\b(?:explain|summarize|what|how|why|compare|translate|clarify|analy[zs]e)\b/iu;
   return selection.test(text) && analysis.test(text);
 }
 
 // Only route short, self-contained prompts automatically. The chat mode is available for other questions.
 export function isOrdinaryChat(prompt: string, quoted = false): boolean {
   const text = prompt.trim().normalize('NFKC');
+  if (quoted && quoteNeedsTools.test(text)) return false;
   if (quoted && isQuoteQuestion(text)) return true;
   if (!text || text.length > 180 || /[\r\n/\\`@]|https?:/i.test(text) || liveContext.test(text)) return false;
   const words = text

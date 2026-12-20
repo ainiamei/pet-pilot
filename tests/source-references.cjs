@@ -17,7 +17,7 @@ buildSync({
       "export {requireCompleteExcerpt} from './src/main/agent/quotedInput';",
       "export {trimMessagesToTokenBudget} from './src/main/agent/orchestratorWindowing';",
       "export {chatMode} from './src/main/agent/queuedTurns';",
-      "export {parseStreamingMarkdown} from './src/renderer/workbench/components/chatMarkdown';",
+      "export {parseStreamingMarkdown} from './src/shared/chatMarkdown';",
       "export {parseSourcePreview} from './src/shared/sourceReference';",
       "export { captureFileVersion } from './src/main/store/fileVersionGuard';",
       "export { parseSourceRequest } from './src/shared/sourceReference';"

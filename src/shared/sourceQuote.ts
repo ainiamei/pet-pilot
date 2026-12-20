@@ -16,6 +16,21 @@ export interface SourceQuote {
   endColumn: number;
 }
 
+/** UTF-16 offsets into the rendered message. Durable records never carry a second copy of the text. */
+export interface MessageQuote {
+  kind: 'message';
+  id: string;
+  sessionId: string;
+  messageId: string;
+  role: 'user' | 'assistant';
+  start: number;
+  end: number;
+  digest: string;
+}
+
+// Existing file selections have no discriminator, including drafts from older releases.
+export type TurnQuote = SourceQuote | MessageQuote;
+
 export const MAX_SOURCE_QUOTES = 4;
 export const MAX_QUOTE_CHARACTERS = 8000;
 const fields = new Set([
@@ -31,7 +46,7 @@ const fields = new Set([
 ]);
 
 function invalid(): never {
-  throw new Error('代码引用已失效或不属于当前会话，请移除后重新选择。');
+  throw new Error('引用已失效或不属于当前会话，请移除后重新选择。');
 }
 
 function positive(raw: unknown): raw is number {
@@ -39,10 +54,26 @@ function positive(raw: unknown): raw is number {
 }
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {
-  return !!raw && typeof raw === 'object' && !Array.isArray(raw);
+  return (
+    !!raw &&
+    typeof raw === 'object' &&
+    !Array.isArray(raw) &&
+    (Object.getPrototypeOf(raw) === Object.prototype || Object.getPrototypeOf(raw) === null)
+  );
 }
 
-export function sameSourceRange(a: SourceQuote, b: SourceQuote) {
+export function sameSourceRange(a: TurnQuote, b: TurnQuote) {
+  if ('kind' in a || 'kind' in b) {
+    return (
+      'kind' in a &&
+      'kind' in b &&
+      a.sessionId === b.sessionId &&
+      a.messageId === b.messageId &&
+      a.role === b.role &&
+      a.start === b.start &&
+      a.end === b.end
+    );
+  }
   return (
     a.sessionId === b.sessionId &&
     a.path === b.path &&
@@ -53,18 +84,52 @@ export function sameSourceRange(a: SourceQuote, b: SourceQuote) {
   );
 }
 
-export function sourceQuoteLabel(quote: SourceQuote): string {
+export function sourceQuoteLabel(quote: TurnQuote): string {
+  if ('kind' in quote)
+    return (quote.role === 'user' ? '提问' : '回复') + ' · ' + (quote.end - quote.start) + ' 字符';
   return quote.path + ':' + quote.line + (quote.line === quote.endLine ? '' : '-' + quote.endLine);
 }
 
-/** The path is a display label. The main process looks up the original turn by ID. */
-export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): SourceQuote[] | undefined {
+function parseMessageQuote(entry: Record<string, unknown>, sessionId: string): MessageQuote {
+  const { id, messageId, role, start, end, digest } = entry;
+  if (
+    Object.keys(entry).length !== 8 ||
+    entry.kind !== 'message' ||
+    !isSessionId(id) ||
+    entry.sessionId !== sessionId ||
+    !isSessionId(messageId) ||
+    (role !== 'user' && role !== 'assistant') ||
+    (start !== 0 && !positive(start)) ||
+    !positive(end) ||
+    end <= start ||
+    end - start > MAX_QUOTE_CHARACTERS ||
+    typeof digest !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(digest)
+  )
+    return invalid();
+  return { kind: 'message', id, sessionId, messageId, role, start, end, digest };
+}
+
+/** The main process looks up the original turn, never a renderer-supplied excerpt. */
+export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): TurnQuote[] | undefined {
   if (raw === undefined) return;
-  if (!Array.isArray(raw) || raw.length > MAX_SOURCE_QUOTES) return invalid();
+  if (!Array.isArray(raw)) return invalid();
+  if (raw.length > MAX_SOURCE_QUOTES) throw new Error('每条消息最多引用 4 个片段。');
   if (!raw.length) return;
   if (!isSessionId(sessionId)) return invalid();
-  const result: SourceQuote[] = [];
+  const result: TurnQuote[] = [];
+  let length = 0;
+  function add(quote: TurnQuote) {
+    if (result.some((item) => item.id === quote.id || sameSourceRange(item, quote))) return invalid();
+    if ('kind' in quote) length += quote.end - quote.start;
+    if (length > MAX_QUOTE_CHARACTERS) throw new Error('引用总长度超过 8,000 个字符，请缩小选区。');
+    result.push(quote);
+  }
   for (const entry of raw) {
+    if (isRecord(entry) && 'kind' in entry) {
+      add(parseMessageQuote(entry, sessionId));
+      continue;
+    }
     if (!isRecord(entry) || Object.keys(entry).some((key) => !fields.has(key))) return invalid();
     const { id, messageId, referenceId, path, line, endLine, startColumn, endColumn } = entry;
     if (
@@ -89,9 +154,7 @@ export function parseSourceQuotes(raw: unknown, sessionId: string | undefined): 
       (line === endLine && startColumn >= endColumn)
     )
       return invalid();
-    const quote = { id, sessionId, messageId, referenceId, path, line, endLine, startColumn, endColumn };
-    if (result.some((item) => item.id === id || sameSourceRange(item, quote))) return invalid();
-    result.push(quote);
+    add({ id, sessionId, messageId, referenceId, path, line, endLine, startColumn, endColumn });
   }
   return result;
 }
@@ -102,7 +165,7 @@ export function assertQuoteMode(mode: ExecutionMode, prompt: string) {
     mode === 'deep_research' ||
     /^\/(?!plan(?:\s|$))[^\s/]+(?:\s|$)/i.test(prompt.trim())
   ) {
-    throw new Error('引用代码仅用于当前会话。请切换到问答或编程模式，或移除引用。');
+    throw new Error('引用片段仅用于当前会话。请切换到问答或编程模式，或移除引用。');
   }
 }
 

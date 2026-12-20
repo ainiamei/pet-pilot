@@ -14,7 +14,7 @@ import {
 } from '../../shared/types';
 import { checkpointTarget } from '../../shared/checkpointTarget';
 import type { QueueResult } from '../../shared/turnQueue';
-import { parseSourceQuotes, assertQuoteMode, type SourceQuote } from '../../shared/sourceQuote';
+import { parseSourceQuotes, assertQuoteMode, type TurnQuote } from '../../shared/sourceQuote';
 import { validMentionPin, type MentionPin } from '../../shared/contextMention';
 import {
   compatibleTurn,
@@ -50,7 +50,7 @@ export interface TaskInput {
   source: BackgroundTask['source'];
   prompt: string;
   sourceContext?: string;
-  sourceQuotes?: SourceQuote[];
+  sourceQuotes?: TurnQuote[];
   sourcePlanId?: string;
   mentionPin?: MentionPin;
   mentionCwd?: string;

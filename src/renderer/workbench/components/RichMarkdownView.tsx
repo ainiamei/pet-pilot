@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useMemo, useRef } from 'react';
-import { parseStreamingMarkdown, isPreviewableBlock } from './chatMarkdown';
+import { parseStreamingMarkdown, isPreviewableBlock } from '../../../shared/chatMarkdown';
 import { copyText } from '../../shared/copyText';
 import { hasTextSelection, useSelectableText } from './textSelection';
 import type { SourceReference } from '../../../shared/sourceReference';

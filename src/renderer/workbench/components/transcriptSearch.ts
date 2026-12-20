@@ -1,6 +1,7 @@
 import type { AgentSession, ChatMessage } from '../../../shared/types';
 import { visiblePrompt } from '../../../shared/conversationBranch';
-import { parseStreamingMarkdown } from './chatMarkdown';
+import { transcriptText } from '../../../shared/transcriptText';
+import { parseStreamingMarkdown } from '../../../shared/chatMarkdown';
 import { validSourceReferences } from '../../../shared/sourceReference';
 
 /** Each part can be located without mounting a turn. A missing message ID denotes the summary. */
@@ -23,25 +24,6 @@ export function sameTarget(a: FindTarget, b: FindTarget) {
 interface TextRun {
   node: Text;
   offset: number;
-}
-
-/** Use identical text offsets in inert Markdown and the live DOM, including split inline runs. */
-function transcriptText(root: Node, runs?: TextRun[]): string {
-  let text = '';
-  function visit(node: Node) {
-    if (node instanceof Text) {
-      if (node.length) {
-        runs?.push({ node, offset: text.length });
-        text += node.data;
-      }
-    } else if (node instanceof HTMLBRElement) {
-      text += '\n';
-    } else if (!(node instanceof Element && node.matches('.md-code-top, .md-table-actions'))) {
-      for (const child of node.childNodes) visit(child);
-    }
-  }
-  visit(root);
-  return text;
 }
 
 const searchableReplies = new WeakMap<ChatMessage, string>();
@@ -119,15 +101,22 @@ export function findInTranscript(
 }
 
 /** CSS highlights leave Markdown, user selection and the clipboard untouched. */
-export function locateMatch(root: HTMLElement, offset: number, query: string) {
+export function locateMatch(root: HTMLElement, offset: number, query: string, exact = false) {
   const runs: TextRun[] = [];
-  const text = transcriptText(root, runs);
-  const pattern = literalPattern(query);
-  if (!pattern) return;
-  pattern.lastIndex = offset;
-  const match = pattern.exec(text);
-  if (!match || match.index !== offset) return;
-  const end = offset + match[0].length;
+  const text = transcriptText(root, (node, offset) => {
+    if (node instanceof Text) runs.push({ node, offset });
+  });
+  let end = offset + query.length;
+  if (exact) {
+    if (!query || text.slice(offset, end) !== query) return;
+  } else {
+    const pattern = literalPattern(query);
+    if (!pattern) return;
+    pattern.lastIndex = offset;
+    const match = pattern.exec(text);
+    if (!match || match.index !== offset) return;
+    end = offset + match[0].length;
+  }
   const startRun = runs.find((run) => run.offset <= offset && run.offset + run.node.length > offset);
   const endRun = runs.find((run) => run.offset < end && run.offset + run.node.length >= end);
   if (!startRun || !endRun) return;

@@ -4,38 +4,58 @@
   user-select: text;
 }
 
-.chat-copy-selection {
+.chat-selection-actions {
+  display: inline-flex;
+  gap: 4px;
+  flex: none;
+}
+
+.chat-selection-actions button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-height: 32px;
-  flex: none;
   border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--surface);
-  color: var(--accent);
+  color: var(--accent-text);
   font: inherit;
   font-size: 13px;
   cursor: pointer;
   padding: 4px 9px;
   white-space: nowrap;
 }
-.chat-copy-selection:hover {
+.chat-selection-actions button:hover {
   background: var(--hover);
 }
-.chat-copy-selection:focus-visible,
+.chat-selection-actions button:focus-visible,
 .inline-approval:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.chat-copy-selection + .topbar-title > span:first-child {
+.chat-selection-actions + .topbar-title > span:first-child {
   display: none;
 }
-@media (max-width: 680px) {
-  .chat-copy-selection span {
+.wb-topbar.conversation-header .topbar-start:has(.chat-selection-actions) {
+  min-width: min-content;
+}
+.chat-selection-actions + .topbar-title .phase-badge {
+  min-width: 0;
+}
+@media (max-width: 880px) {
+  .chat-selection-actions button span {
     display: none;
   }
-  .chat-copy-selection {
+  .chat-selection-actions button {
     padding: 5px;
+  }
+}
+@media (max-width: 410px) {
+  .wb-topbar.conversation-header:has(.chat-selection-actions) {
+    padding-inline: 8px;
+    gap: 5px;
+  }
+  .wb-topbar.conversation-header .topbar-start:has(.chat-selection-actions) {
+    gap: 3px;
   }
 }

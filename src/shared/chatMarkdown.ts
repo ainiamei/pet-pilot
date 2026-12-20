@@ -1,6 +1,6 @@
 import { marked } from 'marked';
-import { markdownBody } from '../../../shared/markdownBody';
-import type { SourceReference } from '../../../shared/sourceReference';
+import { markdownBody } from './markdownBody';
+import type { SourceReference } from './sourceReference';
 
 export function isPreviewableBlock(lang: string, text: string): 'html' | 'svg' | 'mermaid' | null {
   const l = (lang || '').toLowerCase().trim();
