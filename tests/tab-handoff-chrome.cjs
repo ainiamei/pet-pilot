@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const checkScrollingTable = require('./scroll-table-chrome.cjs');
 const { spawn } = require('node:child_process');
 const { createServer } = require('node:http');
-const { mkdtemp, readFile, rm } = require('node:fs/promises');
+const { mkdtemp, readdir, readFile, rm } = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: wait } = require('node:timers/promises');
@@ -971,10 +971,100 @@ async function checkPagerGuards(tab, command, devtools, switchTabs) {
   console.log('PASS cancelling after the pager scroll prevents the pending click');
 }
 
+const paginatedPrompt = '把当前表格的订单号和金额跨页导出为订单.xlsx';
+
+async function checkRevisedExport(tab, command, page, context, expected) {
+  const { origin, scratch, parseTabExport, readTabPage, runWorkbookTurn, LiveSteering } = context;
+  const noop = () => {};
+  async function run(switchAccount) {
+    await page('window.prepare()');
+    const workspaceDir = await mkdtemp(path.join(scratch, 'revision-'));
+    const session = { id: tab.id, workspaceDir, tabHandoffOrigin: origin };
+    const assistantMsg = { id: 'reply', runStatus: 'running', content: '' };
+    const signal = AbortSignal.timeout(25000);
+    const steering = new LiveSteering(session, assistantMsg, signal, noop, noop);
+    const approvals = [];
+    const actions = [];
+    const read = async (action) => {
+      actions.push(action.action);
+      const reply = await command(tab, action, signal);
+      if (!switchAccount && action.action === 'next_page' && reply.page?.index === 2) {
+        steering.submit(tab.id, '只保留金额', assistantMsg.id);
+      }
+      return reply;
+    };
+    await runWorkbookTurn(
+      { tabExport: parseTabExport(paginatedPrompt) },
+      {
+        session,
+        assistantMsg,
+        original: { id: 'request', content: paginatedPrompt },
+        checkpoint: {},
+        lookupOrigin: origin,
+        activeOrigin: () => origin,
+        startedAt: Date.now(),
+        store: { getWorkflowFile: () => path.join(scratch, 'test-flows.json') },
+        signal,
+        steering,
+        openSteering: (onInstruction) => steering.open(onInstruction),
+        async authorize({ args }) {
+          approvals.push(structuredClone(args));
+          if (switchAccount && approvals.length === 1) {
+            await page('document.querySelector("[data-account-id]").dataset.accountId = "private-south"');
+            steering.submit(tab.id, '文件名改成精简.xlsx', assistantMsg.id);
+          }
+        },
+        readPage: (query, source, options) =>
+          readTabPage(query, source, read, signal, noop, undefined, options),
+        onPresenceChange: noop,
+        publishReply: noop,
+        registerUndo: noop,
+        markTool: noop,
+        persist: noop,
+        pauseForTakeover: noop
+      }
+    );
+    steering.close();
+    assert.ok(assistantMsg.steeringNotes?.[0].appliedAt, assistantMsg.content);
+    assert.equal(approvals.length, 2);
+    assert.equal(approvals[0].outputPath, path.join(workspaceDir, '订单.xlsx'));
+    assert.doesNotMatch(JSON.stringify(assistantMsg), /readId|advanceId|private-|A-\d+|备注/);
+    return { answer: assistantMsg, workspaceDir, actions, revised: approvals[1] };
+  }
+
+  const { answer, workspaceDir, actions, revised } = await run(false);
+  assert.equal(answer.runStatus, 'completed', answer.content);
+  assert.deepEqual(revised.columns, ['金额']);
+  assert.deepEqual(actions, ['snapshot', 'snapshot', 'next_page', 'snapshot', 'next_page', 'snapshot']);
+  assert.deepEqual(await page('window.events'), { clicks: [1, 2], submissions: 0 });
+  assert.deepEqual(await readdir(workspaceDir), ['订单.xlsx']);
+  const file = path.join(workspaceDir, '订单.xlsx');
+  assert.deepEqual(answer.artifacts, [file]);
+  const amounts = expected.slice(1).map(([, amount]) => amount);
+  const { sheets } = await context.inspectOfficeFile(file);
+  await context.verifyTableWorkbook(file, [
+    { name: sheets[0], rows: [['金额'], ...amounts.map((value) => [Number(value)])] }
+  ]);
+  assert.deepEqual(
+    answer.requirements.filter((item) => item.pageSource).map((item) => item.passed && item.pageSource),
+    amounts.map((amount) => ({ origin, text: '金额：' + amount }))
+  );
+  console.log('PASS a page-two correction keeps only amounts in the workbook and evidence without replay');
+
+  const blocked = await run(true);
+  assert.equal(blocked.revised.outputPath, path.join(blocked.workspaceDir, '精简.xlsx'));
+  assert.equal(blocked.answer.runStatus, 'needs_verification', blocked.answer.content);
+  assert.match(blocked.answer.content, /账号发生变化/);
+  assert.deepEqual(blocked.actions, ['snapshot', 'snapshot']);
+  assert.deepEqual(await page('window.events'), { clicks: [], submissions: 0 });
+  assert.deepEqual(await readdir(blocked.workspaceDir), []);
+  console.log('PASS renaming during approval cannot bypass the account check or authorize a click');
+}
+
 async function checkPaginatedExport(tab, command, devtools, context) {
   const { origin, parseTabExport, readTabPage } = context;
   const page = (expression) => devtools.eval(tab.session, expression);
-  const request = parseTabExport('把当前表格的订单号和金额跨页导出为订单.xlsx');
+  const request = parseTabExport(paginatedPrompt);
   assert.ok(request?.lookup && request.pagination, request?.clarification);
   assert.equal(request.filename, '订单.xlsx');
   const collect = async (scenario, pagination) => {
@@ -1089,6 +1179,8 @@ async function checkPaginatedExport(tab, command, devtools, context) {
   }
   console.log('PASS skipped, unchanged or overlapping rows and an account change stop after one click');
 
+  await checkRevisedExport(tab, command, page, context, expected);
+
   const single = await collect('office');
   assert.deepEqual(single.answer.matrix, expected.slice(0, 3));
   assert.ok(await page('window.officeAtTop()'));
@@ -1196,7 +1288,9 @@ async function run() {
           "export { parseTabLookup, readTabPage } from './src/main/agent/tabPageLookup'; " +
           "export { parseTabExport } from './src/main/agent/tabExportIntent'; " +
           "export { exportWorkbook } from './src/main/agent/chatTableExport'; " +
-          "export { inspectOfficeFile } from './src/main/office/officeFile'; " +
+          "export { runWorkbookTurn } from './src/main/agent/workbookTurn'; " +
+          "export { LiveSteering } from './src/main/agent/liveSteering'; " +
+          "export { inspectOfficeFile, verifyTableWorkbook } from './src/main/office/officeFile'; " +
           "export { TabReceiptReview } from './src/main/agent/tabReceiptReview'; " +
           "export { handoffFieldInstruction } from './src/main/agent/browserEffects';"
       },

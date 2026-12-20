@@ -408,10 +408,10 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const approvalCard = useRef<HTMLDivElement>(null);
   const pendingReview = useRef<string | undefined>(undefined);
   const [submittingApproval, setSubmittingApproval] = useState<string>();
-  const approvalBusy = !!approval && submittingApproval === approval.id;
+  const approvalBusy = !!approval && (submittingApproval === approval.id || steeringPending);
   const submitApproval = async (id: string, approved: boolean,
     options?: { rememberPrefix?: boolean; hunkDecisions?: Record<string, unknown> }) => {
-    if (pendingReview.current === id || approval?.id !== id) return false;
+    if (pendingReview.current === id || approval?.id !== id || steeringPending) return false;
     pendingReview.current = id;
     setSubmittingApproval(id);
     try {
@@ -1089,7 +1089,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           <textarea
             ref={composerInput}
             className="composer-textarea"
-            placeholder={steerCurrentTurn ? '补充当前任务，按 Enter 发送，或选择排队留到下一轮…' :
+            placeholder={steerCurrentTurn ? (latestTurn?.steeringHint || '补充当前任务，按 Enter 发送，或选择排队留到下一轮…') :
               selectedSkill ? '输入要交给该技能的任务…' : '提问、交代任务，输入 / 查看命令，或 @ 引用文件 / diff / skill…'}
             aria-autocomplete="list"
             aria-controls={commandOptions.length ? 'composer-commands' : mentions.listId}

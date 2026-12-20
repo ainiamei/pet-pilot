@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { ChatMessage } from '../../shared/types';
 import { writeSpreadsheet, type SpreadsheetExport } from '../export/spreadsheetExport';
 import { getSharedUndoLedger } from '../store/undoLedger';
+import { isWorkbookFilename } from './tableRevision';
 import { assertTaskPath } from './taskPath';
 import type { ToolExecutionContext } from './tools/builtinTools';
 
@@ -74,14 +75,7 @@ export function tableDestination(request: TableRequest, workspace: string, cwd: 
   const folder = realpathSync(cwd);
   assertTaskPath(workspace, cwd);
   const filename = request.filename;
-  if (
-    filename &&
-    (!/^[\p{L}\p{N}_()（） -][\p{L}\p{N}_()（） .-]{0,99}\.xlsx$/iu.test(filename) ||
-      filename !== filename.trim() ||
-      filename.includes('..') ||
-      Buffer.byteLength(filename) > 240 ||
-      /^(?:con|prn|aux|nul|com\d|lpt\d)\s*\./i.test(filename))
-  ) {
+  if (filename && !isWorkbookFilename(filename)) {
     throw new Error('请只指定当前目录下的文件名。如需选择其他目录，请在表格旁点击「保存 Excel」。');
   }
   const verifyDestination = (file: string) => {

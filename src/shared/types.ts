@@ -319,6 +319,7 @@ export interface ChatMessage {
   morningActions?: MorningBriefAction[];
   quickActions?: ChatQuickAction[];
   acceptsSteering?: boolean;
+  steeringHint?: string;
   steeringNotes?: Array<{ id: string; text: string; createdAt: number; appliedAt?: number }>;
 }
 

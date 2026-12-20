@@ -16,11 +16,13 @@ export function bindTabWorkbook(
   session: AgentSession,
   original: ChatMessage,
   origin: string,
-  previous?: Publication
+  previous?: Publication,
+  revision?: { filename?: string; notes: NonNullable<TaskCheckpoint['steeringNotes']> }
 ) {
   const workspace = session.workspaceDir;
   const cwd = session.currentCwd || workspace;
-  const outputPath = previous?.outputPath ?? tableDestination(request, workspace, cwd).outputPath;
+  const destination = { filename: revision?.filename ?? request.filename };
+  const outputPath = previous?.outputPath ?? tableDestination(destination, workspace, cwd).outputPath;
   const identity = () =>
     createHash('sha256')
       .update(
@@ -32,7 +34,10 @@ export function bindTabWorkbook(
           session.workspaceDir,
           session.currentCwd || session.workspaceDir,
           outputPath,
-          request
+          request,
+          // Preserve older pins with no revisions. A recovery must match the
+          // exact ordered edits and can only verify the already published file.
+          ...(revision?.notes.length ? [revision.notes.map(({ id, text }) => [id, text])] : [])
         ])
       )
       .digest('hex');

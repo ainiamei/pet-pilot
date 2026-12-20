@@ -3,16 +3,20 @@ import type { ToolCallEntry } from '../../shared/types';
 import { pageObservation } from '../drivers/tabHandoff';
 import type { TabCommand, TabResult } from './tabFieldReview';
 import { continuation, reviewPage } from './tabLookupEvidence';
-import type { PageLookup, PageRequest } from './tabLookupIntent';
+import { normalize, type PageLookup, type PageRequest } from './tabLookupIntent';
 import { TablePages } from './tabPagination';
 
 export { parseTabLookup, TabPageConversation } from './tabLookupIntent';
 
 export interface TabReadOptions {
   spreadsheet: true;
+  readSignal?: AbortSignal;
+  onFollowUp?: (remember: () => void) => void;
   pagination?: true;
   scrollRows?: true;
-  beforeConfirmation?: (pageCount?: number, rowCount?: number) => Promise<void>;
+  beforeConfirmation?: (pageCount?: number, rowCount?: number, headers?: string[]) => Promise<void>;
+  // A correction must not discard the original read handle or cause a second traversal.
+  beforeNextRead?: () => Promise<void> | undefined;
   beforeAdvance?: () => void;
 }
 
@@ -50,6 +54,11 @@ export async function readTabPage(
   // next step, and no handle is included in a logged tool call.
   while (true) {
     signal.throwIfAborted();
+    if (first || index > 1) {
+      const pending = options?.beforeNextRead?.();
+      if (pending) await pending;
+      signal.throwIfAborted();
+    }
     const checking = Boolean(first);
     const command: TabCommand = advanceId
       ? { action: mode === 'scroll' ? 'scroll_rows' : 'next_page', advanceId }
@@ -174,7 +183,15 @@ export async function readTabPage(
       const preview = reviewPage(lookup, first.readLines, first.readTables, origin, true);
       if (pages && preview.reason) return reject(preview.reason);
       if (pages || preview.matrix)
-        await options.beforeConfirmation(current.page?.total, current.range?.total);
+        await options.beforeConfirmation(
+          current.page?.total,
+          current.range?.total,
+          preview.matrix?.[0] ??
+            current.readTables?.[0]?.headers.filter(
+              (name) =>
+                !lookup.labels.length || lookup.labels.some((label) => normalize(label) === normalize(name))
+            )
+        );
     }
   }
 }

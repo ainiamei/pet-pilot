@@ -121,7 +121,22 @@ module.exports = async function checkSteering(wc) {
     await wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
     await js('window.showLiveConversation()');
     await switchTo('a');
-    await type('先备份');
+    const steeringHint = '按 Enter 补充，如「只保留金额」「改名为清单.xlsx」「只预览」或「停止」';
+    wc.send('pilot:session-updated', session('a', { steeringHint, routeBadge: '网页表格导出' }));
+    wc.send('pilot:presence', {
+      sessionId: 'a',
+      phase: 'approval_needed',
+      pendingApproval: {
+        id: 'xlsx',
+        sessionId: 'a',
+        title: '允许本次保存 Excel 工作簿？',
+        detail: '保存原表.xlsx'
+      }
+    });
+    const allowWorkbook = "document.querySelector('.approval-actions .btn-primary')";
+    await until(() => js(allowWorkbook + ' && !' + allowWorkbook + '.disabled'));
+    assert.equal(await js(field + '.placeholder'), steeringHint);
+    await type('改名为清单.xlsx');
     await js(
       field + ".dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true}))"
     );
@@ -134,11 +149,15 @@ module.exports = async function checkSteering(wc) {
     assert.deepEqual(requests[0].input, {
       requestId: requests[0].input.requestId,
       sessionId: 'a',
-      instruction: '先备份',
+      instruction: '改名为清单.xlsx',
       assistantMessageId: 'answer-a'
     });
     await enter();
     assert.equal(await js(primary + '.disabled'), true);
+    assert.equal(await js(allowWorkbook + '.disabled'), true);
+    assert.equal(await js("document.querySelector('[aria-label=复制审批详情]').disabled"), false);
+    wc.send('pilot:presence', { sessionId: 'a', phase: 'planning' });
+    await until(() => js('!' + allowWorkbook));
     await type('新的输入');
     await pasteImage();
     await switchTo('b');
@@ -174,7 +193,7 @@ module.exports = async function checkSteering(wc) {
     requests[2].resolve(accepted(requests[2].input));
     await until(() => js(field + ".value === ''"));
     const steeringNotes = [
-      { id: 'n1', createdAt: 1, text: '先备份', appliedAt: 3 },
+      { id: 'n1', createdAt: 1, text: '改名为清单.xlsx', appliedAt: 3 },
       { id: 'n2', createdAt: 2, text: '保留公式 <img src=x>' + 'a'.repeat(160) }
     ];
     wc.send('pilot:session-updated', session('a', { steeringNotes }));

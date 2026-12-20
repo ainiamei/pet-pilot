@@ -72,6 +72,13 @@ export function containsSensitiveUiKeyword(text: string): string | undefined {
   return SENSITIVE_UI_KEYWORDS.find((kw) => lower.includes(kw));
 }
 
+function tableNavigation(args: Record<string, unknown>): string {
+  if (typeof args.pageCount === 'number' && args.pageCount > 1)
+    return `将依次点击授权表格的“下一页”，核对全部 ${args.pageCount} 页。`;
+  if (typeof args.rowCount === 'number') return `将滚动授权表格并核对全部 ${args.rowCount} 行。`;
+  return '';
+}
+
 export async function evaluateToolSafety(
   toolName: string,
   args: Record<string, unknown>,
@@ -113,6 +120,18 @@ export async function evaluateToolSafety(
     }
   }
 
+  // A preview withdrawn from a pending export must not inherit permission
+  // to advance the page. The preview path cannot publish a file.
+  if (toolName === 'preview_tab_table' && effectiveSandboxMode === 'read-only') {
+    return {
+      requiresApproval: true,
+      denied: effectiveApprovalPolicy === 'never',
+      riskLevel: 'medium',
+      title: '允许继续读取表格？',
+      detail: tableNavigation(args) + '仅在对话中预览，不会写入文件。'
+    };
+  }
+
   // 2. Enforce read-only sandbox guard on file mutation tools
   const undo = toolName === 'undo_last_action' && args.action === 'rollback';
   const isFileMutationTool =
@@ -137,14 +156,15 @@ export async function evaluateToolSafety(
     }
     if (toolName === 'export_office_document' && args.format === 'xlsx') {
       const file = resolveOfficeOutputPath(args.outputPath, 'xlsx', baseCwd);
-      const paging = typeof args.pageCount === 'number' && args.pageCount > 1
-        ? `将依次点击授权表格的“下一页”，核对全部 ${args.pageCount} 页。`
-        : typeof args.rowCount === 'number' ? `将滚动授权表格并核对全部 ${args.rowCount} 行。` : '';
+      const paging = tableNavigation(args);
+      const columns = Array.isArray(args.columns) && args.columns.length > 0 && args.columns.length <= 8 &&
+        args.columns.every((name) => typeof name === 'string' && /^[\p{L}\p{N} _-]{1,48}$/u.test(name))
+        ? '保留列为「' + args.columns.join('、') + '」。' : '';
       return {
         requiresApproval: true,
         riskLevel: 'medium',
         title: '允许本次保存 Excel 工作簿？',
-        detail: `当前为只读模式。${paging}本次将新建文件 ${file}，不会覆盖已有文件。`,
+        detail: `当前为只读模式。${paging}${columns}本次将新建文件 ${file}，不会覆盖已有文件。`,
         sandboxEscalation: true
       };
     }

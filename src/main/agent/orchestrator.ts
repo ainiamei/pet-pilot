@@ -935,7 +935,7 @@ export class AgentOrchestrator {
     const lookupOrigin = resume ? resume.pageLookupOrigin : session.tabHandoffOrigin;
     const pageEligible = lookupOrigin && !restricted && !quoted && !imageRequest && !imagePreview &&
       (mode === 'auto' || mode === 'computer_use') && !params.attachments?.length &&
-      (resume ? !resume.steeringNotes?.length && !resume.handedOffAction : simpleRead);
+      (resume ? (!resume.steeringNotes?.length || resume.pageExport?.publication) && !resume.handedOffAction : simpleRead);
     const pagePrompt = previous?.content ?? params.prompt;
     const requestedExport = pageEligible && (!resume || resume.pageExport) ? parseTabExport(pagePrompt) : undefined;
     // A saved export can never fall through to a model or be interpreted as a new write.
@@ -1172,7 +1172,8 @@ export class AgentOrchestrator {
     const onLocalStage = localModelProgress(assistantMsg, publishReply);
     const previousNotes = chatOnly ? retrySteeringNotes(session.messages, params.executionId) : undefined;
     const steering = new LiveSteering(session, assistantMsg, abortController.signal, (notes) => {
-      if (chatOnly) {
+      if (chatOnly || tableExport) {
+        // A saved chat table is not a resumable model task.
         this.store.upsertSession(session!, true);
       } else {
         const previous = session!.checkpoint;
@@ -1187,10 +1188,10 @@ export class AgentOrchestrator {
         }
       }
     }, publishReply, resume?.steeringNotes ?? previousNotes);
-    const openSteering = () => {
+    const openSteering = (onInstruction?: (instruction: string) => void) => {
       if (params.remote) return;
       this.activeSteering = steering;
-      steering.open();
+      steering.open(onInstruction);
     };
     const resumedNoteIds = new Set(resume?.steeringNotes?.map((note) => note.id));
     const appendReply = (delta: string) => {
@@ -1216,12 +1217,12 @@ export class AgentOrchestrator {
         return parse(original.content, label);
       };
       const fieldInstruction = (label: string) => latestFieldInstruction(draftFieldInstruction, label);
-      const runInTab = (command: TabCommand) => {
+      const runInTab = (command: TabCommand, signal = abortController.signal) => {
         const bridge = this.tabHandoff;
         if (!handoffOrigin || !bridge || bridge.origin(session.id) !== handoffOrigin) {
           throw new Error('请回到原浏览器标签页重新授权。');
         }
-        return bridge.run(session.id, command, abortController.signal);
+        return bridge.run(session.id, command, signal);
       };
       const tabReview = new TabReceiptReview(checkpoint, runInTab,
         (reason) => saveCheckpoint(reason, undefined, undefined, true),
@@ -1246,7 +1247,7 @@ export class AgentOrchestrator {
       const readPage = (lookup: PageRequest, origin: string, options?: TabReadOptions) =>
         readTabPage(lookup, origin, async (command) => {
           if (handoffOrigin !== origin || session.tabHandoffOrigin !== origin) throw new Error('需要原标签页授权。');
-          const reply = await runInTab(command);
+          const reply = await runInTab(command, options?.readSignal);
           if (session.tabHandoffOrigin !== origin || this.tabHandoff?.origin(session.id) !== origin) {
             throw new Error('原标签页授权已改变。');
           }
@@ -1258,12 +1259,16 @@ export class AgentOrchestrator {
           this.onPresenceChange({ phase: 'browsing', sessionId: session.id, statusText });
           markTool(call.args.action === 'next_page' || call.args.action === 'scroll_rows');
           publishReply();
-        }, (query, id) => this.tabConversation.remember(session.id, assistantMsg.id, origin, query, id), options);
+        }, (query, id) => {
+          // Remember only fields and record keys that actually reached the answer.
+          if (options?.onFollowUp) options.onFollowUp(() => this.tabConversation.remember(session.id, assistantMsg.id, origin, query, id));
+          else this.tabConversation.remember(session.id, assistantMsg.id, origin, query, id);
+        }, options);
       const workbookSource = tabExport ? { tabExport } : tableExport ? { tableExport, tableReply } : undefined;
       if (workbookSource) {
         await runWorkbookTurn(workbookSource, {
           session, assistantMsg, original, checkpoint, keepCheckpoint: Boolean(keepCheckpoint),
-          lookupOrigin, startedAt, store: this.store, signal: abortController.signal,
+          lookupOrigin, startedAt, store: this.store, signal: abortController.signal, steering, openSteering,
           authorize: (call, waiting) => this.authorize(call.name, call.args, session,
             Boolean(settings.ai.requireApprovalForSensitive), abortController.signal, waiting),
           readPage, activeOrigin: () => this.tabHandoff?.origin(session.id),

@@ -67,7 +67,7 @@ function blocked(detail: string) {
 }
 
 function literal(value: string) {
-  return value.replace(/[\\*_~&]/g, (char) => '\\' + char);
+  return value.replace(/[\\*_~&|\x60<>\[\]]/g, (char) => '\\' + char);
 }
 
 export function table(headers: string[], values: string[][]) {

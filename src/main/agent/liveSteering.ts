@@ -145,9 +145,10 @@ export function priorInstructions(message: ChatMessage, exclude: ReadonlySet<str
   return applied?.length ? '该轮用户补充：\n' + applied.map((note) => note.text).join('\n') : '';
 }
 
-/** Active only for paths that can actually feed a new instruction to the model. */
+/** Open only while a turn can still apply a correction before its next action. */
 export class LiveSteering {
   private controller?: AbortController;
+  private onInstruction?: (instruction: string) => void;
   private readonly notes: SteeringNote[];
 
   constructor(
@@ -161,13 +162,16 @@ export class LiveSteering {
     this.notes = prior.map((note) => ({ ...note }));
   }
 
-  open() {
+  open(onInstruction?: (instruction: string) => void) {
+    this.onInstruction = onInstruction;
     this.message.acceptsSteering = true;
     this.notify();
   }
 
   close() {
+    this.onInstruction = undefined;
     delete this.message.acceptsSteering;
+    delete this.message.steeringHint;
     this.controller?.abort();
   }
 
@@ -230,7 +234,8 @@ export class LiveSteering {
       this.message.steeringNotes = previous;
       return reject('未能保存补充内容，请检查可用空间后重试。');
     }
-    // Only the obsolete inference is interrupted. A tool may already have performed a real action.
+    // Cancel obsolete inference. Each deterministic path owns any interruptible reads.
+    this.onInstruction?.(note.text);
     this.controller?.abort();
     this.notify();
     return { ok: true, queued: pending.length + 1, active: true };
