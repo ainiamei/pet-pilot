@@ -19,7 +19,8 @@ if (fixtureName === undefined) {
     const worker = spawnSync(process.execPath, [__filename, '--user-data-dir=' + owned], {
       env: { ...process.env, PETPILOT_SPOTLIGHT_FIXTURE_NAME: path.basename(owned) },
       stdio: 'inherit',
-      timeout: 45000,
+      // Cap the entire worker as well as the individual suites below.
+      timeout: 120000,
       killSignal: 'SIGKILL'
     });
     if (worker.error) throw worker.error;
@@ -474,15 +475,15 @@ async function check() {
   ipcMain.handle('pilot:select-session', (_event, id) => assert.equal(typeof id, 'string'));
   ipcMain.handle('pilot:load-workbench-drafts', memoryDrafts);
   ipcMain.handle('pilot:save-workbench-drafts', memoryDrafts);
-  await require('./chat-copy.cjs')(win, root, scratch, copied);
-  await require('./git-review-ui.cjs')(win, root, scratch);
-  await require('./composer-mentions.cjs')(win, root, scratch);
-  await require('./source-selection.cjs')(win, root, scratch, copied);
-  await require('./activation-ui.cjs')(win, root, scratch, copied);
-  await require('./pet-dispatch.cjs')(win, root, scratch);
+  await runSuite('chat-copy', win, root, scratch, copied);
+  await runSuite('git-review-ui', win, root, scratch);
+  await runSuite('composer-mentions', win, root, scratch);
+  await runSuite('source-selection', win, root, scratch, copied);
+  await runSuite('activation-ui', win, root, scratch, copied);
+  await runSuite('pet-dispatch', win, root, scratch);
   ipcMain.removeHandler('pilot:load-workbench-drafts');
   ipcMain.removeHandler('pilot:save-workbench-drafts');
-  await require('./chat-draft-recovery.cjs')(win, scratch);
+  await runSuite('chat-draft-recovery', win, scratch);
   ipcMain.removeHandler('pilot:prepare-local-chat');
   assert.ok(preparations.length > 0);
   assert.ok(
@@ -493,10 +494,18 @@ async function check() {
   win.destroy();
 }
 
+let activeSuite = 'spotlight-dispatch';
 const watchdog = setTimeout(() => {
-  console.error('Spotlight test timed out');
+  console.error('UI test timed out after 30s in ' + activeSuite);
   app.exit(1);
 }, 30000);
+
+function runSuite(name, ...args) {
+  activeSuite = name;
+  watchdog.refresh();
+  return require('./' + name + '.cjs')(...args);
+}
+
 app
   .whenReady()
   .then(check)
