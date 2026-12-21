@@ -23,7 +23,8 @@ jobs:
   dispatch:
     name: Task dispatch on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The Windows job can reach the Chrome suite after 12 minutes on a cold runner.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
