@@ -500,6 +500,10 @@ export interface TaskCheckpoint {
     repair?: ProjectRepairCheck[] | ProjectRepairCheck;
     /** The initial source tree for a multi-check comparison. */
     repairSourceStamp?: string;
+    /** Optional original inventory for expanding a single check during execution. */
+    steeringSourceStamp?: string;
+    /** Proofs only. Additional commands are rediscovered from the user's saved instructions. */
+    checkAdditions?: Array<{ stamp: string; revision: string }>;
   };
   removedFiles?: string[];
   completedPatchFiles?: string[];

@@ -265,7 +265,12 @@ export function prepareProjectRepair(
       throw new Error('测试入口或原始执行记录已变化，停止自动修复。');
     }
     for (const file of files) {
-      assertTaskPath(session.workspaceDir, file);
+      // The command may have established a canonical cwd under a workspace
+      // spelled through a system alias (e.g. /var and /private/var).
+      const root = session.workspaceDir;
+      const relative = path.relative(root, file);
+      const outside = path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep);
+      assertTaskPath(outside ? projectPath(root) : root, file);
       if (fileRevision(file) !== versions.get(file)) throw new Error('上次测试后文件已变化，保留现有内容。');
     }
   };

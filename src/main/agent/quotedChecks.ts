@@ -40,6 +40,9 @@ type Check = {
   kind: VerifyCheckKind;
   command: string;
   inputs: Inputs;
+  /** First eligible revision for a check requested during this task. */
+  addedAtRevision?: string;
+  afterRepair?: boolean;
   reference?: {
     quote: TerminalQuote;
     stamp: string;
@@ -165,7 +168,21 @@ export function bindQuotedChecks(
     if (intent === 'repair' && !hasFailure) throw new Error(unsupported);
     return scheduledChecks(session, cwd, intent, checks, resume);
   }
-  return new BoundChecks(session, cwd, intent, checks);
+  // Several manually selected excerpts can refer to one original attempt.
+  // Keep the passages in chat while binding the executable only once.
+  const distinct = [...new Map(checks.map((item) => [item.reference?.before.logId, item])).values()];
+  return new BoundChecks(session, cwd, intent, distinct);
+}
+
+export function discoverCheck(
+  session: AgentSession,
+  cwd: string,
+  kind: VerifyCheckKind,
+  classify: (command: string) => VerifyCheckKind | undefined
+): Check {
+  const command = repairCommand(session.workspaceDir, cwd, kind);
+  if (!literalCheck(command) || classify(command) !== kind) throw new Error(unsupported);
+  return { kind, command, inputs: captureCheckInputs(cwd, command) };
 }
 
 /** Resolve the full request before authorizing its first command. Checkpoints
@@ -178,11 +195,7 @@ export function bindProjectRepair(
 ) {
   if (!kinds.length || new Set(kinds).size !== kinds.length) throw new Error(unsupported);
   const cwd = projectPath(session.currentCwd || session.workspaceDir);
-  const checks = kinds.map((kind) => {
-    const command = repairCommand(session.workspaceDir, cwd, kind);
-    if (!literalCheck(command) || classify(command) !== kind) throw new Error(unsupported);
-    return { kind, command, inputs: captureCheckInputs(cwd, command) };
-  });
+  const checks = kinds.map((kind) => discoverCheck(session, cwd, kind, classify));
   return scheduledChecks(session, cwd, 'repair', checks, resume);
 }
 
@@ -383,8 +396,13 @@ export class BoundChecks {
     };
   }
 
+  // A quoted single check may already have a receipt when its scope expands.
+  get startedWithSingleQuote() {
+    return !!this.checks[0]?.reference && (this.checks.length === 1 || !!this.checks[1].addedAtRevision);
+  }
+
   revision(checkpoint: TaskCheckpoint) {
-    if (this.intent === 'rerun') return this.discovery ? 'baseline' : 'rerun';
+    if (this.intent === 'rerun') return this.startedWithSingleQuote ? 'rerun' : 'baseline';
     const files = checkpoint.fileOutputs;
     if (checkpoint.removedFiles?.length || checkpoint.recentActions.some((row) => row.patch)) return;
     if (!files?.length) return this.discovery ? 'baseline' : undefined;

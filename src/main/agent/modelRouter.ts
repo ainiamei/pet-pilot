@@ -14,6 +14,7 @@ import { streamGeminiChat } from './geminiAdapter';
 import { streamOpenAIResponsesChat } from './openaiResponsesAdapter';
 import { buildFailoverCandidates, enrichUsageWithCost, executeWithProfileFailover } from './costAndFailover';
 import { estimateConversationTokens, trimMessagesToTokenBudget } from './orchestratorWindowing';
+import { LocalReplyBudget } from './localReplyBudget';
 import { requireCompleteExcerpt } from './quotedInput';
 
 const visibleMatches = {
@@ -56,6 +57,8 @@ export interface LLMStreamResult {
 }
 
 interface ChatStreamOptions {
+  /** Shared by reconnects for one prompt only. Never stored on the router. */
+  localReply?: { directUsage?: TokenUsage };
   requiredQuote?: string;
   onFirstResponse?: () => void;
   onLocalStage?: LocalTextProgress;
@@ -359,7 +362,14 @@ export class ModelRouter {
       : normalizedMessages;
     let contextTrimRetries = 0;
 
-    for (let attempt = 0; attempt < 4; attempt++) {
+    const adaptiveReply = bundled && cfg.reasoningEffort === undefined && !tools.length &&
+      reasoningParams.localEnableThinking && !options?.deliberate;
+    const localReply = adaptiveReply ? options?.localReply : undefined;
+    let retryUsage = localReply?.directUsage;
+    // Only the call that switches mode gets an extra HTTP attempt.
+    let maxAttempts = 4;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      signal?.throwIfAborted();
       requireCompleteExcerpt(outboundMessages, options?.requiredQuote);
       const bodyObj: Record<string, unknown> = {
         model,
@@ -368,7 +378,7 @@ export class ModelRouter {
         messages: outboundMessages
       };
       if (bundled) {
-        bodyObj.chat_template_kwargs = { enable_thinking: Boolean(reasoningParams.localEnableThinking) };
+        bodyObj.chat_template_kwargs = { enable_thinking: !retryUsage && Boolean(reasoningParams.localEnableThinking) };
         if (reasoningParams.localMaxTokens) bodyObj.max_tokens = reasoningParams.localMaxTokens;
       }
       if (disableOllamaThinking) bodyObj.reasoning_effort = 'none';
@@ -422,6 +432,7 @@ export class ModelRouter {
       if (!res.body) throw streamInterruption();
 
       const reader = modelStreamReader(res, signal);
+      const budget = adaptiveReply && !retryUsage ? new LocalReplyBudget(reader.cancel) : undefined;
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let fullContent = '';
@@ -435,6 +446,7 @@ export class ModelRouter {
 
       while (true) {
         const { value, done } = await reader.read().catch((error) => {
+          budget?.close();
           if (signal?.aborted || isModelInterruption(error)) throw error;
           throw streamInterruption();
         });
@@ -466,6 +478,11 @@ export class ModelRouter {
             if (typeof choice.finish_reason === 'string') finishReason = choice.finish_reason;
 
             const delta = choice.delta || choice.message || {};
+            if (budget) {
+              if ((typeof delta.content === 'string' && delta.content.length) ||
+                  (Array.isArray(delta.tool_calls) && delta.tool_calls.length)) budget.accept();
+              else budget.count(delta.reasoning_content || delta.reasoning);
+            }
             if (typeof delta.content === 'string' && delta.content.length > 0) {
               onAccepted?.();
               fullContent += delta.content;
@@ -502,9 +519,19 @@ export class ModelRouter {
             // Ignore partial SSE comment lines
           }
         }
-        if (doneMarker) reader.cancel();
-        signal?.throwIfAborted();
-        if (done || doneMarker) break;
+        if (signal?.aborted || done || doneMarker || budget?.exhausted) break;
+      }
+      budget?.close();
+      if (doneMarker || budget?.exhausted) reader.cancel();
+      signal?.throwIfAborted();
+      if (budget?.exhausted) {
+        // Stay on the same local model, within the same inference slot. Never
+        // send a partial answer, hidden content or a second prompt to the cloud.
+        retryUsage = budget.usage(reportedPromptTokens ?? estimateConversationTokens(outboundMessages),
+          reportedCompletionTokens);
+        if (localReply) localReply.directUsage = retryUsage;
+        maxAttempts++;
+        continue;
       }
       const toolsComplete = [...toolCallMap.values()].every((call) => {
         if (!call.name) return false;
@@ -538,12 +565,13 @@ export class ModelRouter {
         );
 
       const usage: TokenUsage = {
-        promptTokens: estPrompt,
-        completionTokens: estComp,
-        totalTokens: estPrompt + estComp,
+        promptTokens: estPrompt + (retryUsage?.promptTokens ?? 0),
+        completionTokens: estComp + (retryUsage?.completionTokens ?? 0),
+        totalTokens: estPrompt + estComp + (retryUsage?.totalTokens ?? 0),
         ...(reportedCachedTokens > 0 ? { cachedTokens: reportedCachedTokens } : {}),
-        estimated: reportedPromptTokens === undefined || reportedCompletionTokens === undefined
+        estimated: !!retryUsage || reportedPromptTokens === undefined || reportedCompletionTokens === undefined
       };
+      if (localReply) delete localReply.directUsage;
       this.usageListener.getStore()?.(usage);
       return {
         content: fullContent,

@@ -558,6 +558,425 @@ module.exports = function registerQuotedRechecks({
     assert.equal(run.text('answer.cjs'), source(42) + '\n');
   });
 
+  const addBuild = '再跑一下构建';
+  function steerRepair({ orchestrator, session }, instruction = addBuild) {
+    return orchestrator.steerActiveRun(session.id, instruction, last(session).id);
+  }
+
+  function buildAtApproval({ index = 0, decide = () => true, instruction = addBuild } = {}) {
+    const shells = [];
+    let delivery;
+    return {
+      shells,
+      approve(request, job) {
+        if (request.toolName !== 'run_shell') return true;
+        shells.push(request);
+        if (shells.length === index + 1) delivery = steerRepair(job, instruction);
+        return decide(request);
+      },
+      assertDelivered(result) {
+        const reply = last(result);
+        assert.ok(delivery?.ok, reply.content);
+        assert.ok(
+          reply.steeringNotes?.some((note) => note.text === instruction && note.appliedAt),
+          reply.content
+        );
+        assert.equal(new Set(shells.map((request) => request.id)).size, shells.length);
+      }
+    };
+  }
+
+  function assertBothPassed(run, result, expectedRuns) {
+    const reply = last(result);
+    assert.equal(run.runs(), expectedRuns, reply.content);
+    assert.equal(run.text('answer.cjs'), source(42) + '\n');
+    assert.equal(run.text('bundle.txt'), '42');
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(result.checkpoint, undefined);
+    assert.deepEqual(
+      reply.projectChecks.map((row) => [row.kind, row.status, row.exitCode]),
+      [
+        ['test', 'passed', 0],
+        ['build', 'passed', 0]
+      ]
+    );
+    assert.deepEqual(
+      reply.projectChecks.map((row) => row.logId),
+      result.terminalLogs
+        .slice(0, 2)
+        .reverse()
+        .map((log) => log.id)
+    );
+  }
+
+  test('18. added check pauses an ambiguous restriction and does not substitute commands', async ({
+    browser
+  }) => {
+    for (const instruction of [
+      '顺便再跑一下构建，别动其它文件',
+      'also run pnpm run build',
+      '再跑一下 npm run build -- --verbose'
+    ]) {
+      const run = combinedProject(browser);
+      const options = buildAtApproval({ instruction });
+      const result = await startRepair(run, [read, edit(2, 42), claim], options);
+      options.assertDelivered(result);
+      assert.equal(last(result).runStatus, 'needs_verification', last(result).content);
+      assert.match(last(result).content, /未能执行/);
+      assert.equal(run.runs(), '');
+      assert.equal(run.requests.length, 0);
+      assert.equal(run.text('answer.cjs'), source(2) + '\n');
+    }
+  });
+
+  test('18. added check reads source after an unobserved edit and keeps the original diagnostics', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const options = buildAtApproval({ instruction: '再跑一下 npm run build，完成后告诉我结果' });
+    const result = await startRepair(run, [edit(2, 99), read, edit(2, 42), claim], options);
+    options.assertDelivered(result);
+    assertBothPassed(run, result, batch(2) + batch(42));
+    const calls = last(result).toolCalls;
+    assert.ok(
+      calls.some((call) => call.name === 'edit_file' && call.harnessFailure === 'observation_required')
+    );
+    assert.equal(calls.filter((call) => call.name === 'edit_file' && call.status === 'done').length, 1);
+  });
+
+  test('18. added check revokes the first approval and verifies both commands on every revision', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const options = buildAtApproval();
+    const result = await startRepair(run, [read, edit(2, 42), claim], options);
+    options.assertDelivered(result);
+    assertBothPassed(run, result, batch(2) + batch(42));
+    const details = options.shells.map((request) => request.detail);
+    // Approving the superseded request must not actually launch its command.
+    assert.equal(details.length, 5);
+    for (const [i, command] of [
+      'npm test',
+      'npm test',
+      'npm run build',
+      'npm test',
+      'npm run build'
+    ].entries()) {
+      assert.ok(details[i].endsWith(command), details[i]);
+    }
+    assert.equal(run.requests[0]?.runs, batch(2));
+    assert.equal(run.text('check.cjs'), run.testEntry);
+    assert.equal(run.text('bundle.cjs'), run.buildEntry);
+  });
+
+  test('18. added check after a fix waits until the original test passes on an edited revision', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const options = buildAtApproval({ instruction: '修完再跑构建' });
+    const result = await startRepair(run, [read, edit(2, 3), read, edit(3, 42), claim], options);
+    options.assertDelivered(result);
+    assertBothPassed(run, result, 'test 2\ntest 3\n' + batch(42));
+    assert.equal(run.requests[0]?.runs, 'test 2\n');
+    assert.equal(run.requests[2]?.runs, 'test 2\ntest 3\n');
+    assert.equal(options.shells.filter((request) => request.detail.endsWith('npm run build')).length, 1);
+  });
+
+  test('18. added check after a fix is not claimed as passed when the original project already passes', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser, 42);
+    const options = buildAtApproval({ instruction: '修完再跑构建' });
+    const result = await startRepair(run, [read, edit(42, 3), claim], options);
+    options.assertDelivered(result);
+    const reply = last(result);
+    assert.equal(run.runs(), 'test 42\n', reply.content);
+    assert.equal(run.requests.length, 0);
+    assert.equal(run.text('answer.cjs'), source(42) + '\n');
+    assert.equal(fs.existsSync(run.file('bundle.txt')), false);
+    assert.equal(
+      options.shells.some((request) => request.detail.endsWith('npm run build')),
+      false
+    );
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(result.checkpoint, undefined);
+    assert.equal(
+      reply.projectChecks.some((check) => check.kind === 'build' && check.status === 'passed'),
+      false
+    );
+    assert.match(reply.content, /构建|npm run build/);
+    assert.match(reply.content, /未触发|未执行|未运行|没有执行|没有运行|无需执行|无需运行|跳过/);
+  });
+
+  async function addBuildAfterFailure(run, rounds, beforeAddition) {
+    let job;
+    let delivery;
+    const first = await startRepair(
+      run,
+      [
+        () => {
+          beforeAddition?.();
+          delivery = steerRepair(job);
+          return edit(2, 99);
+        },
+        ...rounds
+      ],
+      {
+        approve(_request, active) {
+          job = active;
+          return true;
+        }
+      }
+    );
+    assert.ok(delivery?.ok, last(first).content);
+    assert.equal(run.requests[0]?.runs, 'test 2\n');
+    return first;
+  }
+
+  test('18. added check rejects source changed between the original result and the instruction', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const result = await addBuildAfterFailure(run, [read, edit(4, 42), claim], () => {
+      fs.writeFileSync(run.file('answer.cjs'), source(4) + '\n');
+    });
+    const reply = last(result);
+    assert.equal(reply.runStatus, 'needs_verification', reply.content);
+    assert.match(reply.content, /源码/);
+    assert.equal(run.requests.length, 1);
+    assert.equal(run.runs(), 'test 2\n');
+    assert.equal(run.text('answer.cjs'), source(4) + '\n');
+    assert.equal(fs.existsSync(run.file('bundle.txt')), false);
+    assert.equal(
+      reply.toolCalls.some((call) => call.name === 'edit_file'),
+      false
+    );
+  });
+
+  test('18. added check after the first failure survives a disconnect without replaying the old test', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const first = await addBuildAfterFailure(run, [read, edit(2, 41), disconnect, disconnect]);
+    const reply = last(first);
+    assert.equal(run.requests[1]?.runs, batch(2));
+    assert.equal(run.runs(), batch(2) + batch(41), reply.content);
+    assert.equal(run.text('bundle.txt'), '2');
+    assert.ok(first.checkpoint?.steeringNotes?.some((note) => note.text === addBuild && note.appliedAt));
+    assert.notEqual(reply.runStatus, 'completed');
+    assert.deepEqual(
+      reply.projectChecks.map((row) => [row.kind, row.status]),
+      [
+        ['test', 'passed'],
+        ['build', 'failed']
+      ]
+    );
+    const count = run.requests.length;
+    const resumed = run.job([read, edit(41, 42), claim], copy(first));
+    const result = await resumed.orchestrator.resumeTask(first.id, first.checkpoint.assistantMessageId);
+    assertBothPassed(run, result, batch(2) + batch(41) + batch(42));
+    assert.equal(run.requests[count]?.runs, batch(2) + batch(41));
+    assert.match(run.requests[count].evidence, /build requires pairs/);
+  });
+
+  test('18. added check cannot replay altered instructions, a lost withdrawal or swapped bindings', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    const manifest = JSON.parse(run.text('package.json'));
+    manifest.scripts.lint = 'node other.cjs';
+    fs.writeFileSync(run.file('package.json'), JSON.stringify(manifest));
+    const instructions = ['再跑一下构建和 lint', '取消静态检查'];
+    let deliveries;
+    const first = await startRepair(run, [disconnect, disconnect], {
+      approve(request, job) {
+        if (request.toolName === 'run_shell' && !deliveries)
+          deliveries = instructions.map((text) => steerRepair(job, text));
+        return true;
+      }
+    });
+    assert.ok(
+      deliveries?.every((item) => item.ok),
+      last(first).content
+    );
+    assert.equal(run.runs(), batch(2), last(first).content);
+    assert.ok(first.checkpoint, last(first).content);
+    assert.deepEqual(
+      first.checkpoint.steeringNotes.map((note) => note.text),
+      instructions
+    );
+    assert.equal(first.checkpoint.project.checkAdditions.length, 2);
+    const count = run.requests.length;
+    const resume = (session) => {
+      const job = run.job([read, edit(2, 42), claim], session);
+      return job.orchestrator.resumeTask(first.id, first.checkpoint.assistantMessageId);
+    };
+    for (const alter of [
+      (checkpoint) => checkpoint.steeringNotes.pop(),
+      (checkpoint) => {
+        checkpoint.steeringNotes[0].text = '再跑一下构建';
+      },
+      (checkpoint) => checkpoint.project.checkAdditions.reverse()
+    ]) {
+      const invalid = copy(first);
+      alter(invalid.checkpoint);
+      const blocked = await resume(invalid);
+      assert.equal(last(blocked).runStatus, 'failed', last(blocked).content);
+      assert.equal(run.requests.length, count);
+      assert.equal(run.runs(), batch(2));
+      assert.equal(run.text('answer.cjs'), source(2) + '\n');
+    }
+    // The unmodified checkpoint still permits the two retained checks.
+    assertBothPassed(run, await resume(copy(first)), batch(2) + batch(42));
+  });
+
+  for (const { index, instruction, interrupted, label } of [
+    {
+      index: 1,
+      instruction: addBuild,
+      interrupted: false,
+      label: 'during post-edit approval detects a broken build on the current source'
+    },
+    {
+      index: 1,
+      instruction: addBuild,
+      interrupted: true,
+      label: 'during post-edit approval recovers a broken build after disconnect'
+    },
+    {
+      index: 0,
+      instruction: '修完再跑构建',
+      interrupted: true,
+      label: 'after a fix recovers its first failed build without replaying either command'
+    }
+  ]) {
+    test('18. added check ' + label, async ({ browser }) => {
+      const run = combinedProject(browser);
+      const options = buildAtApproval({ index, instruction });
+      const fix = [read, edit(41, 42), claim];
+      const first = await startRepair(
+        run,
+        [read, edit(2, 41), ...(interrupted ? [disconnect, disconnect] : fix)],
+        options
+      );
+      options.assertDelivered(first);
+      const before = 'test 2\n' + batch(41);
+      assert.equal(run.requests[2]?.runs, before);
+      assert.match(run.requests[2].evidence, /build requires pairs/);
+      let result = first;
+      if (interrupted) {
+        assert.ok(first.checkpoint, last(first).content);
+        assert.notEqual(last(first).runStatus, 'completed');
+        assert.equal(run.runs(), before);
+        assert.equal(fs.existsSync(run.file('bundle.txt')), false);
+        const count = run.requests.length;
+        const resumed = run.job(fix, copy(first));
+        result = await resumed.orchestrator.resumeTask(first.id, first.checkpoint.assistantMessageId);
+        assert.equal(run.requests[count]?.runs, before, last(result).content);
+        assert.match(run.requests[count].evidence, /build requires pairs/);
+      }
+      assertBothPassed(run, result, before + batch(42));
+    });
+  }
+
+  test('18. added check missing from the project prevents a partial repair and a success claim', async ({
+    browser
+  }) => {
+    const run = combinedProject(browser);
+    fs.writeFileSync(run.file('package.json'), JSON.stringify({ scripts: { test: 'node check.cjs' } }));
+    const options = buildAtApproval();
+    const result = await startRepair(run, [read, edit(2, 42), claim], options);
+    options.assertDelivered(result);
+    assert.equal(run.runs(), '');
+    assert.equal(run.requests.length, 0);
+    assert.equal(run.text('answer.cjs'), source(2) + '\n');
+    assert.notEqual(last(result).runStatus, 'completed');
+    assert.match(last(result).content, /构建/);
+    assert.doesNotMatch(last(result).content, /已修复|复验通过/);
+  });
+
+  for (const interrupt of ['denied', 'source changed', 'entry replaced']) {
+    test(
+      '18. added check stops before launch when ' + interrupt + ' at build approval',
+      async ({ browser }) => {
+        const run = combinedProject(browser);
+        const options = buildAtApproval({
+          decide(request) {
+            if (!request.detail.endsWith('npm run build')) return true;
+            if (interrupt === 'source changed') fs.writeFileSync(run.file('answer.cjs'), source(42) + '\n');
+            if (interrupt === 'entry replaced')
+              fs.copyFileSync(run.file('other.cjs'), run.file('bundle.cjs'));
+            return interrupt !== 'denied';
+          }
+        });
+        const result = await startRepair(run, [read, edit(2, 42), claim], options);
+        options.assertDelivered(result);
+        assert.equal(options.shells.length, 3, last(result).content);
+        assert.match(options.shells[2].detail, /npm run build/);
+        assert.equal(run.runs(), 'test 2\n');
+        assert.equal(run.requests.length, 0);
+        assert.equal(run.text('answer.cjs'), source(interrupt === 'source changed' ? 42 : 2) + '\n');
+        assert.equal(fs.existsSync(run.file('bundle.txt')), false);
+        assert.notEqual(last(result).runStatus, 'completed');
+        assert.doesNotMatch(last(result).content, /已修复|复验通过/);
+        if (interrupt === 'denied') {
+          assert.ok(result.checkpoint, last(result).content);
+          const resumed = run.job([read, edit(2, 42), claim], copy(result));
+          const retry = await resumed.orchestrator.resumeTask(
+            result.id,
+            result.checkpoint.assistantMessageId
+          );
+          assert.equal(run.runs(), 'test 2\n');
+          assert.equal(run.requests.length, 0);
+          assert.equal(run.text('answer.cjs'), source(2) + '\n');
+          assert.notEqual(last(retry).runStatus, 'completed');
+        }
+      }
+    );
+  }
+
+  for (const interrupted of [false, true]) {
+    test(
+      '18. added check during a quoted repair preserves the original filter ' +
+        (interrupted ? 'after reconnect' : 'and compares the exact attempt'),
+      async ({ browser }) => {
+        const run = combinedProject(browser);
+        const command = 'npm test -- --test-name-pattern=cart';
+        fs.appendFileSync(
+          run.file('check.cjs'),
+          "\nrequire('node:assert/strict').deepEqual(process.argv.slice(2), ['--test-name-pattern=cart']);\n"
+        );
+        const history = await run
+          .job([shell(command), ...Array(3).fill('检查失败。')])
+          .run('safe_code', '请运行 ' + command + '。');
+        assert.equal(run.runs(), 'test 2\n');
+        const input = followUp(history, '帮我修好');
+        assert.equal(input.sourceQuotes.length, 1);
+        const options = buildAtApproval();
+        const rounds = interrupted
+          ? [read, edit(2, 41), claim, disconnect, disconnect]
+          : [read, edit(2, 42), claim];
+        const job = run.job(rounds, copy(history), options);
+        const first = await job.orchestrator.sendMessage(input);
+        options.assertDelivered(first);
+        let result = first;
+        if (interrupted) {
+          assert.ok(first.checkpoint, last(first).content);
+          assert.notEqual(last(first).runStatus, 'completed');
+          assert.equal(run.runs(), 'test 2\n' + batch(41));
+          const resumed = run.job([read, edit(41, 42), claim], copy(first));
+          result = await resumed.orchestrator.resumeTask(first.id, first.checkpoint.assistantMessageId);
+        }
+        assertBothPassed(run, result, 'test 2\n' + (interrupted ? batch(41) : '') + batch(42));
+        assert.deepEqual(
+          result.terminalLogs.map((log) => log.command),
+          ['npm run build', command, ...(interrupted ? ['npm run build', command] : []), command]
+        );
+        assert.equal(last(result).projectChecks[0].recheck?.logId, history.terminalLogs[0].id);
+      }
+    );
+  }
+
   test('18. combined repair reruns a previously green build and preserves both original receipts across reconnect', async ({
     browser
   }) => {

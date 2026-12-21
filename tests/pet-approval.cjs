@@ -87,6 +87,124 @@ module.exports = async function checkPetApproval(wc, until, copied, opened) {
     );
     return data;
   };
+  const checkSpeech = async () => {
+    // Control only timers inside this disposable renderer. The mouse, DOM
+    // selection, keyboard, preload and copy requests are real.
+    await js(`
+      const bubble = document.querySelector('#speech-bubble');
+      const speech = document.querySelector('#speech-text');
+      const speechClock = (() => {
+        const set = window.setTimeout, clear = window.clearTimeout;
+        const timers = new Map();
+        let now = 0, id = 0;
+        window.setTimeout = (callback, delay, ...args) => {
+          timers.set(--id, { end: now + delay, run: () => callback(...args) });
+          return id;
+        };
+        window.clearTimeout = token => {
+          if (!timers.delete(token)) clear(token);
+        };
+        return {
+          advance(ms) {
+            now += ms;
+            for (const [token, timer] of [...timers]) {
+              if (timer.end <= now && timers.delete(token)) timer.run();
+            }
+            return !bubble.classList.contains('hidden');
+          },
+          restore() {
+            window.setTimeout = set;
+            window.clearTimeout = clear;
+          }
+        };
+      })();
+    `);
+    const advance = (ms) => js(`speechClock.advance(${ms})`);
+    const speak = async (text) => {
+      wc.send('pet:command', { type: 'speak', text });
+      await wait(`speech.textContent === ${JSON.stringify(text)} && !bubble.classList.contains('hidden')`);
+    };
+    const move = (point) => cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+    const outside = { x: 1, y: 1 };
+    const message = '气泡选区可以直接复制。';
+    try {
+      await speak(message);
+      const point = await js(`(() => {
+        const { x, y, height } = speech.getBoundingClientRect();
+        return { x:x+1, y:y+height/2 };
+      })()`);
+      await move(point);
+      assert.ok(await advance(8600), 'Closing timer interrupted hover');
+      await mouse('mousePressed', point);
+      await mouse('mouseMoved', outside);
+      assert.ok(await advance(8600), 'Closing timer interrupted a drag outside the bubble');
+      await mouse('mouseReleased', outside);
+      await js('getSelection().removeAllRanges()');
+      await select('#speech-text', '气泡选区', { phase: 'idle' });
+      const button = await js(`(() => {
+        const { x, y, width, height } = document.querySelector('#speech-copy-btn').getBoundingClientRect();
+        return { x:x+width/2, y:y+height/2 };
+      })()`);
+      const before = copied.length;
+      await mouse('mousePressed', button);
+      await mouse('mouseReleased', button);
+      await until(() => copied.length === before + 1);
+      assert.equal(copied[before], '气泡选区');
+      assert.equal(await js('String(getSelection())'), '气泡选区');
+      await move(outside);
+      assert.ok(await advance(8400));
+      await js('document.dispatchEvent(new ClipboardEvent("copy"))');
+      assert.ok(await advance(1000), 'Native copy must get a fresh reading interval');
+      assert.equal(await advance(7600), false, 'A stale selection must not pin the bubble');
+
+      await speak('键盘可以复制完整气泡。');
+      await enter('speech-copy-btn');
+      await until(() => copied.length === before + 2);
+      assert.equal(copied[before + 1], '键盘可以复制完整气泡。');
+      assert.ok(await advance(8600), 'Keyboard focus should keep the bubble open');
+      await js("document.querySelector('#speech-copy-btn').blur()");
+      assert.equal(await advance(8600), false);
+
+      const longText = '长文本复制需要滚动阅读。'.repeat(24);
+      await speak('先读上一条回复。'.repeat(40));
+      assert.ok(await js('(speech.scrollTop = 100, speech.scrollTop > 0)'));
+      await speak(longText);
+      assert.equal(await js('speech.scrollTop'), 0, 'A new message must start at its first line');
+      const rows = await js('speech.clientHeight / parseFloat(getComputedStyle(speech).lineHeight)');
+      assert.ok(Math.abs(rows - Math.round(rows)) < 0.05, 'Show whole lines before scrolling');
+      await select('#speech-text', '长文本复制', { phase: 'idle' });
+      await move(outside);
+      assert.equal(await advance(8600), false, 'Mouse focus on scrollable text must not pin it');
+      await speak(longText);
+      await enter('speech-copy-btn');
+      await until(() => copied.length === before + 3);
+      assert.equal(copied[before + 2], longText, 'A second reply must not inherit the first selection');
+      await js("window.dispatchEvent(new Event('blur'))");
+      assert.equal(await advance(8600), false, 'Losing the window must release focus');
+
+      await speak('上一条');
+      assert.ok(await advance(8000));
+      await speak('下一条');
+      assert.ok(await advance(1000), 'An older timer must not dismiss a newer reply');
+      await move(
+        await js('(() => { const { x, y } = speech.getBoundingClientRect(); return { x:x+1,y:y+1 }; })()')
+      );
+      assert.equal(await advance(61000), false, 'Abandoned hover must expire');
+      await move(outside);
+      wc.send('pilot:presence', {
+        phase: 'awaiting_user',
+        sessionId: 'takeover',
+        takeoverMessageId: 'login'
+      });
+      await wait("!document.querySelector('#bubble-takeover-resume').classList.contains('hidden')");
+      assert.ok(await advance(61000), 'The active login request has no dismissal timer');
+      wc.send('pilot:presence', { phase: 'idle' });
+      await wait("bubble.classList.contains('hidden')");
+      console.log('PASS Pet speech survives hover, drag, selection copy and keyboard focus, then expires');
+    } finally {
+      await js('speechClock.restore()');
+    }
+  };
   try {
     await cdp('Emulation.setFocusEmulationEnabled', { enabled: true });
     await js(`
@@ -96,6 +214,7 @@ module.exports = async function checkPetApproval(wc, until, copied, opened) {
       const allow = () => card.querySelector('#appr-allow-btn');
       const deny = () => card.querySelector('#appr-deny-btn');
     `);
+    await checkSpeech();
     const running = { sessionId: 'live', phase: 'coding', statusText: '当前正在核对文件内容。' };
     wc.send('pilot:presence', running);
     await wait("document.querySelector('#agent-status-text').textContent.includes('正在核对')");

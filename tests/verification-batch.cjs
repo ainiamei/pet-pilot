@@ -26,7 +26,8 @@ buildSync({
       "export { combineTests, testIssue } from './src/shared/testEvidence';",
       "export { recordPlannedEdits } from './src/main/agent/editEvidence';",
       "export { ProjectVerification, commandKind } from './src/main/agent/projectVerification';",
-      "export { bindQuotedChecks, quotedCheckIntent } from './src/main/agent/quotedChecks';",
+      "export { extendRepairChecks, reserveRepairSource } from './src/main/agent/repairAdditions';",
+      "export { bindQuotedChecks, bindProjectRepair, quotedCheckIntent } from './src/main/agent/quotedChecks';",
       "export { executeVerifyProject, extractErrorDiagnostics } from './src/main/agent/tools/codexVerifyAndReview';",
       "export { tryExecuteCodexBuiltinTool } from './src/main/agent/tools/codexToolDispatch';"
     ].join('\n'),
@@ -62,6 +63,9 @@ const {
   recordPlannedEdits,
   commandKind,
   bindQuotedChecks,
+  bindProjectRepair,
+  reserveRepairSource,
+  extendRepairChecks,
   quotedCheckIntent
 } = require(bundle);
 
@@ -520,6 +524,140 @@ test('quoted rechecks reject legacy, redirected, masked or untrusted command rec
   const { bind, session, step } = quotedFixture();
   session.currentCwd = path.join(step.cwd, 'different');
   assert.throws(bind, /目录/);
+});
+
+test('incremental additions survive a restart in order without restoring a withdrawn check', () => {
+  const { cwd } = fixture();
+  const notes = [];
+  const session = {
+    workspaceDir: cwd,
+    messages: [
+      { id: 'original', role: 'user' },
+      { id: 'owner', role: 'assistant', steeringNotes: notes }
+    ]
+  };
+  const original = bindProjectRepair(session, ['test'], commandKind);
+  const checkpoint = {
+    userMessageId: 'original',
+    project: { cwd: original.cwd, receipts: [] },
+    recentActions: []
+  };
+  reserveRepairSource(original, checkpoint);
+  const project = new ProjectVerification(checkpoint.project, '');
+  let current = original;
+  project.bindRecheck(current, checkpoint);
+  function add(text) {
+    const note = { id: randomUUID(), text, createdAt: 1, appliedAt: 2 };
+    notes.push(note);
+    const result = extendRepairChecks(current, checkpoint, [note], commandKind);
+    current = result.targets;
+    checkpoint.project.checkAdditions = result.proofs;
+    checkpoint.steeringNotes = structuredClone(notes);
+    project.bindRecheck(current, checkpoint);
+    project.addRequirements(note.text, cwd, note.id);
+  }
+  add('再跑一下构建');
+  add('取消测试');
+  add('also run npm run lint');
+  add('再跑一下构建');
+  assert.deepEqual(project.activeRepairCommands(), ['npm run build', 'npm run lint']);
+  assert.equal(checkpoint.project.checkAdditions.length, 2);
+  const replay = (saved) => {
+    const { targets } = extendRepairChecks(original, saved, saved.steeringNotes, commandKind, true);
+    const resumed = new ProjectVerification(saved.project, '');
+    resumed.bindRecheck(targets, saved);
+    for (const note of saved.steeringNotes) resumed.addRequirements(note.text, cwd, note.id);
+    return resumed.activeRepairCommands();
+  };
+  assert.deepEqual(replay(checkpoint), project.activeRepairCommands());
+  for (const mutate of [
+    (saved) => saved.steeringNotes.splice(1, 1),
+    (saved) => saved.steeringNotes.reverse(),
+    (saved) => (saved.steeringNotes[0].text = '也跑一下测试'),
+    (saved) => saved.project.checkAdditions.reverse(),
+    (saved) => (saved.project.checkAdditions[0].revision = 'a'.repeat(64)),
+    (saved) => delete saved.project.checkAdditions,
+    (saved) => delete saved.project.steeringSourceStamp
+  ]) {
+    const saved = structuredClone(checkpoint);
+    mutate(saved);
+    assert.throws(() => replay(saved));
+  }
+  add('取消静态检查');
+  assert.deepEqual(replay(checkpoint), ['npm run build']);
+});
+
+test('adding a check never broadens explicit filters, swaps runners or falls back to a partial group', () => {
+  const { bind, checkpoint } = quotedFixture('npm test -- --test-name-pattern=cart');
+  const { recheck } = bind();
+  reserveRepairSource(recheck, checkpoint);
+  const expand = (text) =>
+    extendRepairChecks(recheck, checkpoint, [{ id: 'note', text }], commandKind).targets;
+  assert.deepEqual(
+    expand('再加上构建和 lint').checks.map((row) => row.command),
+    ['npm test -- --test-name-pattern=cart', 'npm run build', 'npm run lint']
+  );
+  assert.throws(() => expand('再跑一下 npm test'), /原检查参数/);
+  assert.throws(() => expand('also run pnpm run build'), /不一致/);
+  assert.throws(() => expand('再加上构建和类型检查'), /类型检查/);
+  assert.equal(recheck.checks.length, 1);
+  assert.equal(checkpoint.project.receipts.length, 0);
+  delete checkpoint.project.steeringSourceStamp;
+  assert.throws(() => expand('再跑一下构建'), /源码/);
+});
+
+test('adding a check after a quoted edit never grants a fourth distinct repair attempt', () => {
+  const { bind, checkpoint, file, step, session } = quotedFixture();
+  const { project, recheck } = bind();
+  const source = file('price.ts');
+  fs.writeFileSync(source, 'before');
+  reserveRepairSource(recheck, checkpoint);
+  const note = { id: 'late', text: '再跑一下构建' };
+  let targets = recheck;
+  for (let index = 0; index < 4; index++) {
+    const edits = [{ path: source, content: 'version ' + index }];
+    const protect = targets.prepare(edits, checkpoint.fileOutputs);
+    recordPlannedEdits(
+      checkpoint,
+      { outputs: [], minimumOutputs: 0, preserve: [], effects: [] },
+      edits,
+      () => {}
+    ).forEach(protect);
+    fs.writeFileSync(source, edits[0].content);
+    project.invalidate(true);
+    if (!index) {
+      targets = extendRepairChecks(targets, checkpoint, [note], commandKind).targets;
+      project.bindRecheck(targets, checkpoint);
+      project.addRequirements(note.text, session.workspaceDir, note.id);
+    }
+    if (index === 3) {
+      assert.equal(project.nextRecheck(), undefined);
+      assert.equal(project.canRepair(session), false);
+      break;
+    }
+    for (const command of ['npm test', 'npm run build']) {
+      const id = randomUUID();
+      const toolId = randomUUID();
+      const owner = session.messages[0];
+      const log = {
+        ...step,
+        command,
+        id,
+        toolId,
+        toolIndex: owner.toolCalls.length,
+        messageId: owner.id,
+        timestamp: index + 2,
+        exitCode: 1,
+        output: 'error'
+      };
+      owner.toolCalls.push({ id: toolId, name: 'verify_project' });
+      session.terminalLogs.unshift(log);
+      assert.equal(project.nextRecheck(), command);
+      project.record({ ...step, command, status: 'pending' });
+      project.record({ ...step, command, status: 'failed', exitCode: 1, log });
+    }
+    assert.equal(project.canRepair(session), index < 2);
+  }
 });
 
 test('cross-file repairs guard previous sources and count only net changes', () => {

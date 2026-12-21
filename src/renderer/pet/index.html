@@ -89,7 +89,17 @@
 
       <!-- Speech Bubble -->
       <div id="speech-bubble" class="interactive-hud hidden">
-        <div id="speech-ai-tag" class="hidden">✨ 灵爪助手</div>
+        <div id="speech-header">
+          <div id="speech-ai-tag" class="hidden">✨ 灵爪助手</div>
+          <button
+            id="speech-copy-btn"
+            type="button"
+            aria-label="复制气泡文字"
+            title="复制选中文字，未选择时复制整条气泡"
+          >
+            复制
+          </button>
+        </div>
         <div id="speech-text" class="hud-text"></div>
         <div id="speech-footer" class="hidden">
           <button id="bubble-open-wb" type="button">🖥️ 在工作台查看完整执行记录 →</button>

@@ -5,6 +5,7 @@ import type { PetPresenceState } from '../../shared/types';
 import { clipboardImageFiles, PastedImage, storePastedImage } from '../shared/pastedImages';
 import { WavVoiceRecorder } from '../shared/wavRecorder';
 import { bindCopy, createApprovalCard, updateText } from './approvalCard';
+import { createSpeechBubble } from './speechBubble';
 
 declare global {
   interface Window {
@@ -186,7 +187,7 @@ function activeChar(): any {
   return characters[state.character] || characters.cat;
 }
 
-let bubbleTimeout: ReturnType<typeof setTimeout> | null = null;
+const speechBubble = createSpeechBubble(bubbleEl, speechTextEl);
 
 function cleanBubbleMarkdown(raw: string): string {
   return raw
@@ -228,15 +229,7 @@ function say(
     speechAiTagEl.textContent = `✨ ${activeChar().name} · 灵爪助手`;
     speakAloudIfEnabled(cleaned);
   }
-  updateText(speechTextEl, cleaned);
-  bubbleEl.classList.remove('hidden');
-
-  if (bubbleTimeout) clearTimeout(bubbleTimeout);
-  if (duration > 0) {
-    bubbleTimeout = setTimeout(() => {
-      bubbleEl.classList.add('hidden');
-    }, duration);
-  }
+  speechBubble.show(cleaned, duration);
 }
 
 function impulseSquash(sx: number, sy: number): void {
@@ -843,6 +836,7 @@ window.pilotAPI?.onPresenceUpdate((presence: PetPresenceState) => {
   bubbleTakeoverOpen.classList.toggle('hidden', !takeover || !presence.takeoverTargetAvailable);
   bubbleTakeoverResume.classList.toggle('hidden', !takeover);
   if (takeover) say('请协助完成目标窗口中的登录或验证。', 0, { force: true, showWbLink: true });
+  else speechBubble.endTakeover();
 
   const activePhases = ['planning', 'coding', 'browsing', 'computer_use'];
   const hasRealtime = Boolean(presence.realtimeVoicePhase && presence.realtimeVoicePhase !== 'idle');

@@ -12,7 +12,8 @@ const bundle = buildSync({
 });
 const api = {};
 compileFunction(bundle.outputFiles[0].text, ['module', 'require'])(api, require);
-const { repairIntent, repairPlan } = api.exports;
+const { additionalChecks, additionalCommands, afterRepair, ambiguousAddition, repairIntent, repairPlan } =
+  api.exports;
 
 function expectKind(prompts, kind) {
   for (const prompt of prompts) {
@@ -258,4 +259,285 @@ test('no implicit check replaces commands, scope restrictions, external objects 
     'fix failing tests and rerun @',
     'fix failing tests and rerun ＠'
   ]);
+});
+
+test('an additive directive lists the requested generic checks once without starting a repair', () => {
+  const examples = [
+    ['再跑一下构建', ['build']],
+    ['修完也跑一下构建', ['build']],
+    ['修好后，再验证一遍构建。', ['build']],
+    ['请帮我把构建也跑一下', ['build']],
+    ['也要确保构建通过', ['build']],
+    ['构建也要通过', ['build']],
+    ['别忘了跑构建', ['build']],
+    ['加一个构建检查', ['build']],
+    ['再加上类型检查和 lint', ['typecheck', 'lint']],
+    ['修完再跑测试和构建', ['test', 'build']],
+    ['还要运行单元测试', ['test']],
+    ['顺便跑下代码静态检查', ['lint']],
+    ['另外，再跑一下构建', ['build']],
+    ['修完帮我跑一下构建', ['build']],
+    ['请在修复完成后再执行构建', ['build']],
+    ['顺便也跑一下类型检查', ['typecheck']],
+    ['再跑一下静态检查，完成后告诉我结果', ['lint']],
+    ['再跑一下静态检查并告诉我结果。', ['lint']],
+    ['修完后，再验证构建和静态检查，然后汇报运行结果。', ['build', 'lint']],
+    ['Also run the build and lint and tell me the results.', ['build', 'lint']],
+    ['再加一个类型检查', ['typecheck']],
+    ['再跑一下静态检查和 lint', ['lint']],
+    ['请一并运行类型校验、构建、单测和 lint', ['typecheck', 'build', 'test', 'lint']],
+    ['再跑测试、构建和单元测试', ['test', 'build']],
+    ['also run the build and lint', ['build', 'lint']],
+    ['Please run typecheck too.', ['typecheck']],
+    ['Please also make sure the tests and build both pass.', ['test', 'build']],
+    ['Don’t forget to run unit tests!', ['test']],
+    ['After the fix, run lint and the build.', ['lint', 'build']],
+    ['Run type checking as well.', ['typecheck']],
+    ['Add a build check.', ['build']],
+    ['Ａｌｓｏ　ｒｕｎ　ＬＩＮＴ！', ['lint']]
+  ];
+  for (const [prompt, expected] of examples) {
+    assert.deepEqual(additionalChecks(prompt), expected, prompt);
+    assert.equal(additionalCommands(prompt), undefined, prompt);
+    assert.equal(ambiguousAddition(prompt), false, prompt);
+    assert.equal(repairPlan(prompt), undefined, prompt);
+  }
+});
+
+test('literal package commands retain the exact runner and script independently of generic names', () => {
+  for (const [prompt, command, kind] of [
+    ['再跑一下 npm run build', 'npm run build', 'build'],
+    ['再加上 `npm run lint`', 'npm run lint', 'lint'],
+    ['also run pnpm test', 'pnpm test', 'test'],
+    ['Please also run yarn test.', 'yarn test', 'test'],
+    ['修复后也运行 npm test', 'npm test', 'test'],
+    ['修好再跑一下 npm run build，完成后告诉我结果。', 'npm run build', 'build'],
+    ['After the fix, run pnpm test, then report the results.', 'pnpm test', 'test'],
+    ['Run bun run typecheck too.', 'bun run typecheck', 'typecheck']
+  ]) {
+    assert.deepEqual(additionalCommands(prompt), [{ kind, command }], prompt);
+    assert.equal(additionalChecks(prompt), undefined, prompt);
+    assert.equal(ambiguousAddition(prompt), false, prompt);
+    assert.equal(repairPlan(prompt), undefined, prompt);
+  }
+  for (const runner of ['npm', 'yarn', 'pnpm', 'bun']) {
+    for (const kind of ['test', 'build', 'lint', 'typecheck']) {
+      const command = runner + ' run ' + kind;
+      assert.deepEqual(additionalCommands('再跑 ' + command), [{ kind, command }]);
+    }
+  }
+});
+
+test('questions, replacements, restrictions and unrelated follow-ups cannot add checks', () => {
+  for (const prompt of [
+    '',
+    undefined,
+    null,
+    [],
+    7,
+    ' '.repeat(241) + '再跑构建',
+    '构建',
+    '运行构建',
+    '构建失败了',
+    '取消测试，改跑构建',
+    '改为构建',
+    '只跑构建',
+    '别再跑构建',
+    '不用再加上类型检查和 lint',
+    '再跑测试或构建',
+    '要不要再跑一下构建',
+    '再跑一下构建？',
+    '再跑一下构建吗',
+    '怎么再跑构建',
+    '如果修完了，再跑一下构建',
+    '也跑构建，但不要修改代码',
+    '先别写文件，再跑一下构建',
+    '别忘了跑构建并部署',
+    '修完再跑构建，提交代码',
+    '「再跑构建」',
+    '请解释“再跑构建”',
+    '再加上测试用例',
+    '顺便跑一下构建脚本',
+    '再跑支付测试',
+    '再跑一下测试 ./src/one.ts',
+    '再跑一下 @',
+    '再跑一下 ＠',
+    '再跑一下测试\n',
+    '再跑一下构建\u2028提交代码',
+    '还要运行 npm test 和构建',
+    '只运行 npm test',
+    '再跑 npm run lint，不修改源码',
+    '修完再跑 npm run build？',
+    'run build',
+    'add tests',
+    'also add tests',
+    'run only lint',
+    'run lint instead',
+    'also run typecheck?',
+    'if needed, also run lint',
+    'please explain how to also run tests',
+    'also run all billing tests',
+    'also run lint and commit',
+    'also run the build without editing',
+    'also run the build or lint',
+    'also run tests in src/app.ts',
+    'also run lint --fix',
+    'also run npm run lint and npm test',
+    'also run npm run build instead'
+  ]) {
+    assert.equal(additionalChecks(prompt), undefined, String(prompt));
+    assert.equal(additionalCommands(prompt), undefined, String(prompt));
+    assert.equal(afterRepair(prompt), false, String(prompt));
+  }
+});
+
+test('scripts must be single, literal and unmodified by normalization', () => {
+  for (const command of [
+    'npm build',
+    'npm t',
+    'npm.cmd test',
+    'npm run-script lint',
+    'bun test',
+    'npm run test:unit',
+    'npm run build:prod',
+    'npm run lint --fix',
+    'npm run typecheck -- --noEmit',
+    'npm run deploy',
+    'node --test',
+    'npx tsc --noEmit',
+    'go test ./...',
+    'pytest',
+    'cargo test',
+    'npm run build > out',
+    'npm test && npm run build',
+    'npm run build; git status',
+    'npm test | cat',
+    'npm test ./file.ts',
+    'npm RUN build',
+    'npm run Build',
+    'NPM test',
+    'ｎｐｍ run build',
+    'npm run ｂｕｉｌｄ',
+    'npm  run build',
+    'npm run\tbuild',
+    'npm　test',
+    'npm run test\u200b',
+    'npm run build\n',
+    'pnpm run lint -q'
+  ]) {
+    for (const prompt of ['再跑一下 ' + command, 'also run ' + command]) {
+      assert.equal(additionalCommands(prompt), undefined, prompt);
+      assert.equal(additionalChecks(prompt), undefined, prompt);
+    }
+    assert.equal(afterRepair('修完再跑一下 ' + command), false, command);
+    assert.equal(afterRepair('After the fix, run ' + command), false, command);
+  }
+  for (const prompt of ['npm run build', '再跑一下 \x60npm run lint', 'npm test too', '“再跑 npm test”'])
+    assert.equal(additionalCommands(prompt), undefined, prompt);
+});
+
+test('only explicit post-repair timing on an accepted addition delays a check', () => {
+  for (const prompt of [
+    '修完之后再跑一下构建',
+    '请帮我改完再加上类型检查和 lint',
+    '修好也要确保构建通过',
+    '请在修复完成后再执行构建',
+    '修复后也运行 npm test',
+    '修好再跑一下 npm run build，完成后告诉我结果。',
+    '修改完成以后，再加上 \x60npm run lint\x60',
+    'After the fix, run lint and the build.',
+    'Please after the repair also run pnpm test.',
+    'After the changes, run \x60bun run typecheck\x60.'
+  ])
+    assert.equal(afterRepair(prompt), true, prompt);
+  for (const prompt of [
+    '再跑一下构建',
+    '再加上 npm run lint',
+    '别忘了跑测试',
+    'Please also run pnpm test.',
+    'Run typecheck too.',
+    '修完之后',
+    '修好之后只跑构建',
+    '修完后不要跑测试',
+    '改完再跑构建和 npm run lint',
+    '修完后先解释怎么运行构建',
+    '修好测试并确保构建通过',
+    'After the fix, can you run lint?',
+    'After the fix, run lint then commit.',
+    'After the repair run npm run lint --fix.'
+  ])
+    assert.equal(afterRepair(prompt), false, prompt);
+});
+
+test('a clear request plus an unsupported condition cannot silently become a broader command', () => {
+  for (const prompt of [
+    '顺便再跑一下 lint，别动其它文件',
+    '再跑一下静态检查，完成后告诉我结果并提交代码',
+    '再跑一下构建，并只改源码',
+    '修完再跑测试和构建，提交代码',
+    '也跑构建，但不要修改代码',
+    '另外，再跑一下构建然后部署',
+    '还要运行 npm test 和构建',
+    '再跑 npm run lint --fix',
+    '再跑一下 npm run test -- --filter=checkout',
+    '再跑测试 ./app.test.ts',
+    'also run tests components/cart.test.ts',
+    '修完再跑测试\n然后提交',
+    '再跑 npm run lint --if-present',
+    'also run npm test -- --grep @slow',
+    '再加上 \x60npm run test:unit\x60',
+    '修完再跑一下 npm run ｂｕｉｌｄ',
+    '别忘了跑构建并部署',
+    'also run lint and commit',
+    'also run lint --fix',
+    'After the fix, run yarn run lint --fix',
+    'run lint too, but do not edit files',
+    'run \x60npm run lint\x60 too, but do not edit files',
+    'also run the build without editing',
+    'also run tests in src/checkout.test.ts',
+    'also run npm run lint and npm test'
+  ]) {
+    assert.equal(additionalChecks(prompt), undefined, prompt);
+    assert.equal(additionalCommands(prompt), undefined, prompt);
+    assert.equal(afterRepair(prompt), false, prompt);
+    assert.equal(ambiguousAddition(prompt), true, prompt);
+  }
+});
+
+test('unrelated work, questions and withdrawals do not block the current task', () => {
+  for (const prompt of [
+    null,
+    undefined,
+    9,
+    '只改源码',
+    '只跑构建',
+    '改为运行测试',
+    '不要再跑测试',
+    '再跑构建，改为只跑测试',
+    '再跑测试还是算了',
+    '取消测试，改跑构建',
+    '再跑测试，先取消这条',
+    '再跑构建之前先停止',
+    '再跑测试，别再跑构建',
+    '再跑测试，会不会失败',
+    '再跑一下构建，需要多久',
+    '再跑一下 lint 会怎样',
+    '再跑 npm run lint --fix 有副作用吗',
+    '顺便再跑一下 lint，别动其它文件？',
+    '例如再跑构建，提交代码',
+    '如果修完再跑构建，应该怎么做',
+    '再跑测试，举个例子',
+    '请解释“再跑一下构建并部署”',
+    '再跑一下摄像头测试，别动源码',
+    'please run lint --fix',
+    'run lint instead',
+    'also run lint instead of the tests',
+    'Do not also run build',
+    'also run npm run build --quiet?',
+    'What if I also run tests and lint?',
+    'also run tests, cancel that',
+    'for example, also run build with --verbose',
+    'after the fix, could you please run tests'
+  ])
+    assert.equal(ambiguousAddition(prompt), false, String(prompt));
 });

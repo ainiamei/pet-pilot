@@ -19,6 +19,7 @@ import {
   sameCheckInputs,
   terminalDigest
 } from './projectEvidence';
+import { requestedAdditions } from './repairAdditions';
 import { checkStamp, stopsRecheck, type BoundChecks } from './quotedChecks';
 import { sanitizeCommandText } from './commandOutput';
 import { npmInvocation } from './projectContext';
@@ -361,7 +362,11 @@ export class ProjectVerification {
     this.recheck = { targets, checkpoint };
     for (const item of targets.checks) {
       const key = keyFor(this.state.cwd, item.command);
+      // Only the note that added a check activates it. Rebinding must not
+      // restore previously withdrawn siblings, including during replay.
+      const known = this.bound.has(key);
       this.bound.set(key, item);
+      if (known || item.addedAtRevision) continue;
       if (item.reference?.stamp.startsWith('all:')) this.requireEveryTest = true;
       const generic = this.required.findIndex((row) => row.kind === item.kind && !row.key);
       if (generic >= 0) this.required.splice(generic, 1);
@@ -373,13 +378,43 @@ export class ProjectVerification {
     return this.required.some((row) => row.key === key) && this.bound.get(key);
   }
 
-  private get checkLimit() {
-    // The initial reproduction is not an edit attempt.
-    return MAX_RECHECKS + (this.recheck?.targets.discovery ? 1 : 0);
+  private checkLimit(revisions: readonly string[]) {
+    // Only an actual baseline is free. A check introduced after an edit
+    // cannot grant a fourth repair attempt.
+    return MAX_RECHECKS + (revisions[0] === 'baseline' ? 1 : 0);
+  }
+
+  private immediatePassed() {
+    const immediate = this.required.filter(({ key }) => !key || !this.bound.get(key)?.afterRepair);
+    return (
+      immediate.length > 0 &&
+      immediate.every(
+        ({ key }) =>
+          key &&
+          this.activeRecheck(key) &&
+          this.state.receipts.some((row) => row.key === key && row.status === 'passed' && !row.uncertain)
+      )
+    );
+  }
+
+  private deferred(key: string) {
+    return (
+      this.bound.get(key)?.afterRepair &&
+      (!this.recheck?.checkpoint.fileOutputs?.length || !this.immediatePassed())
+    );
+  }
+
+  untriggeredCommands() {
+    if (this.recheck?.checkpoint.fileOutputs?.length || !this.immediatePassed()) return [];
+    return [...this.bound]
+      .filter(([key, item]) => item.afterRepair && this.activeRecheck(key))
+      .map(([, item]) => item.command);
   }
 
   activeRepairCommands() {
-    return [...this.bound].filter(([key]) => this.activeRecheck(key)).map(([, item]) => item.command);
+    return [...this.bound]
+      .filter(([key]) => this.activeRecheck(key) && !this.deferred(key))
+      .map(([, item]) => item.command);
   }
 
   progressLabel(command?: string) {
@@ -400,9 +435,10 @@ export class ProjectVerification {
     return this.required.every(({ key }) => {
       if (!key || !this.activeRecheck(key)) return false;
       const row = this.state.receipts.find((item) => item.key === key);
+      if (this.deferred(key) && (!row || row.status === 'stale') && !row?.uncertain) return true;
       return (
         row?.recheckRevisions &&
-        row.recheckRevisions.length < this.checkLimit &&
+        row.recheckRevisions.length < this.checkLimit(row.recheckRevisions) &&
         (row.status === 'passed' || failures.has(row))
       );
     });
@@ -410,11 +446,12 @@ export class ProjectVerification {
 
   private recheckVersion(key: string) {
     const binding = this.recheck;
-    if (!binding || !this.activeRecheck(key) || this.recheckIssue) return;
+    if (!binding || !this.activeRecheck(key) || this.deferred(key) || this.recheckIssue) return;
     binding.targets.assertCurrent();
     const revisions = this.state.receipts.find((row) => row.key === key)?.recheckRevisions ?? [];
     const revision = binding.targets.revision(binding.checkpoint);
-    if (revision && revisions.length < this.checkLimit && !revisions.includes(revision)) return revision;
+    if (revision && revisions.length < this.checkLimit(revisions) && !revisions.includes(revision))
+      return revision;
   }
 
   coverageIssue(command: string, tests: CheckEvent['tests']) {
@@ -449,11 +486,17 @@ export class ProjectVerification {
   ) {
     const previous = row.priorRechecks ?? [];
     const revisions = row.recheckRevisions;
+    const target = this.bound.get(row.key);
+    const first =
+      target?.addedAtRevision ?? (this.recheck?.targets.startedWithSingleQuote ? undefined : 'baseline');
     if (
       !Array.isArray(previous) ||
       !Array.isArray(revisions) ||
-      revisions.length > this.checkLimit ||
-      (this.recheck?.targets.discovery && revisions[0] !== 'baseline') ||
+      revisions.length > this.checkLimit(revisions) ||
+      new Set(revisions).size !== revisions.length ||
+      (target?.afterRepair
+        ? !/^[a-f0-9]{64}$/u.test(revisions[0])
+        : this.recheck?.targets.discovery && first && revisions[0] !== first) ||
       previous.length !== revisions.length - 1
     )
       return false;
@@ -489,7 +532,7 @@ export class ProjectVerification {
   nextRecheck() {
     if (!this.recheck || this.recheckIssue || this.reviewInputs()) return;
     for (const [key, item] of this.bound) {
-      if (!this.activeRecheck(key)) continue;
+      if (!this.activeRecheck(key) || this.deferred(key)) continue;
       const prior = this.state.receipts.find((row) => row.key === key);
       if (this.recheck.targets.discovery && prior?.status === 'failed' && prior.exitCode === undefined)
         return;
@@ -521,7 +564,7 @@ export class ProjectVerification {
 
   withdrawRunning(instruction: string, noteId: string): boolean {
     const active = this.running;
-    if (!active || active.controller.signal.aborted) return false;
+    if (!active || active.controller.signal.aborted || requestedAdditions(instruction)) return false;
     const { command, watch, controller } = active;
     if (watch.kind === 'custom') {
       // A changed script is a different operation. Only an explicit stop can
@@ -605,6 +648,17 @@ export class ProjectVerification {
         this.required[0].key = script.key;
       }
       for (const item of requestedChecks(instruction, this.state.cwd)) this.requireCheck(item);
+      return;
+    }
+    const additions = requestedAdditions(instruction);
+    if (additions) {
+      for (const { kind, command } of additions) {
+        const bound = [...this.bound].find(([, item]) => item.kind === kind);
+        this.requireCheck({
+          kind,
+          key: bound?.[0] ?? (command ? keyFor(this.state.cwd, command) : undefined)
+        });
+      }
       return;
     }
     const interrupted = noteId ? this.state.receipts.find((row) => row.withdrawnBy === noteId) : undefined;
@@ -1094,6 +1148,7 @@ export class ProjectVerification {
         )
       )
         continue;
+      if (key && this.bound.get(key)?.afterRepair && this.untriggeredCommands().length) continue;
       rows.push({
         kind,
         label: key && key === this.script?.key ? '指定脚本' : labels[kind],
@@ -1101,11 +1156,13 @@ export class ProjectVerification {
         ...(key && this.bound.get(key)?.reference && { recheck: this.bound.get(key)?.reference?.before }),
         detail:
           this.recheckIssue ??
-          (key && key === this.script?.key && blocked
-            ? blocked
-            : key
-              ? '还未在原项目执行指定命令。'
-              : '还未取得原项目的检查结果。')
+          (key && this.deferred(key)
+            ? '等待修复并通过原检查。'
+            : key && key === this.script?.key && blocked
+              ? blocked
+              : key
+                ? '还未在原项目执行指定命令。'
+                : '还未取得原项目的检查结果。')
       });
     }
     return rows;

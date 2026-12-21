@@ -41,8 +41,16 @@ module.exports = async function liveQuotedRepair(deps) {
   const model = deps.offlineModelStatus();
   assert.ok(model.textReady, '请先运行 npm run prepare:offline 准备本机模型。');
   try {
+    if (process.argv.includes('--first-reply')) {
+      await cancelReply(deps, model);
+      return;
+    }
+    if (process.argv.includes('--add-check')) {
+      await checkCombinedProject(deps, model, 'addition');
+      return;
+    }
     if (process.argv.includes('--follow-up')) {
-      await checkCombinedProject(deps, model, true);
+      await checkCombinedProject(deps, model, 'follow-up');
       return;
     }
     if (process.argv.includes('--combined')) {
@@ -61,7 +69,8 @@ module.exports = async function liveQuotedRepair(deps) {
     if (!process.argv.includes('--cross-file')) {
       await checkProject(deps, invoiceProject(), model, true);
       await checkCombinedProject(deps, model);
-      await checkCombinedProject(deps, model, true);
+      await checkCombinedProject(deps, model, 'follow-up');
+      await checkCombinedProject(deps, model, 'addition');
     }
   } finally {
     deps.stopOfflineModels();
@@ -85,8 +94,10 @@ function linkedQuotes(checkFollowUp, session, prompt) {
 async function checkCombinedProject(
   { browser, scratch, orchestrate, chatMode, checkFollowUp, TerminalDetails },
   model,
-  followUp = false
+  scenario = 'combined'
 ) {
+  const followUp = scenario === 'follow-up';
+  const adding = scenario === 'addition';
   const workspace = fs.mkdtempSync(path.join(scratch, 'combined-'));
   const file = (name) => path.join(workspace, name);
   const text = (name) => fs.readFileSync(file(name), 'utf8');
@@ -149,10 +160,24 @@ async function checkCombinedProject(
   };
   for (const [name, body] of Object.entries({ ...fixed, 'amount.js': prices, 'expired.js': tickets }))
     fs.writeFileSync(file(name), body);
-  const input = { source: 'chat', prompt: '修好测试并确保构建通过', mode: 'auto' };
+  const input = {
+    source: 'chat',
+    prompt: adding ? '测试失败了，帮我修好' : '修好测试并确保构建通过',
+    mode: 'auto'
+  };
+  const instruction = '再跑一下构建';
+  let delivery;
+  function onSessionUpdate(current) {
+    const message = current.messages.at(-1);
+    // Inject only after a real test exit, before the model can edit.
+    if (delivery || !message?.acceptsSteering || message.projectChecks?.[0]?.status !== 'failed') return;
+    delivery = { ok: false };
+    delivery = orchestrator.steerActiveRun(current.id, instruction, message.id);
+  }
   const { orchestrator, session } = orchestrate(browser, undefined, {
     workspace,
     id: randomUUID(),
+    dependencies: adding ? { onSessionUpdate } : {},
     ai: {
       ...bundledSettings(model),
       sandboxMode: 'workspace-write',
@@ -247,7 +272,7 @@ async function checkCombinedProject(
       : [];
     console.log(
       JSON.stringify({
-        name: followUp ? 'group-follow-up' : 'combined',
+        name: followUp ? 'group-follow-up' : scenario,
         model: model.textModel,
         durationMs: reply.durationMs,
         status: reply.runStatus,
@@ -259,6 +284,11 @@ async function checkCombinedProject(
     assert.equal(reply.bundledInference, true, reply.content);
     assert.equal(reply.runStatus, 'completed', reply.content);
     assert.equal(result.messages.length, followUp ? 10 : 2);
+    if (adding) {
+      assert.ok(delivery?.ok);
+      assert.ok(reply.steeringNotes?.some((note) => note.text === instruction && note.appliedAt));
+      assert.equal(result.checkpoint, undefined);
+    }
     assert.deepEqual(
       calls.slice(0, 2).map((call) => call.name),
       ['verify_project', 'verify_project']
@@ -374,13 +404,20 @@ async function cancelReply({ browser, scratch, orchestrate }, model) {
       }
     }
   });
+  const startedAt = performance.now();
   const result = await run.run('chat', '请从一数到一百，每个数字占一行。');
   const reply = result.messages.at(-1);
   assert.ok(stoppedAt);
   assert.equal(reply.runStatus, 'stopped');
   const elapsed = Math.round(performance.now() - stoppedAt);
   assert.ok(elapsed < 3000, 'stopping a streaming reply took ' + elapsed + 'ms');
-  console.log('Stopped an active local reply in ' + elapsed + 'ms');
+  console.log(
+    'First visible local reply in ' +
+      Math.round(stoppedAt - startedAt) +
+      'ms. Stopped an active local reply in ' +
+      elapsed +
+      'ms'
+  );
 }
 
 async function checkProject(

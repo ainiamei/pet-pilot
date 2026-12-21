@@ -42,6 +42,7 @@ import { approvalPrefix, guardCommandApproval } from './commandApproval';
 import {
   buildPlanApprovalAction,
   filterToolsForPlanMode,
+  formatSteeringInjection,
   isPlanModeRequest,
   isToolAllowedInPlanMode,
   PLAN_MODE_SYSTEM_INSTRUCTION
@@ -130,6 +131,7 @@ import { SubAgentSwarmRunner } from './subAgentSwarm';
 import { maskedTestFailure, verifiedTestReply, withdrawnCheckReply } from './testOutcome';
 import { checkDiagnoses, diagnosisPrompt, explainChecks } from './checkDiagnosis';
 import { checkRequestProblem, linkedFollowUp, terminalStatusText } from './checkFollowUpGuard';
+import { extendRepairChecks, requestedAdditions, reserveRepairSource } from './repairAdditions';
 import { bindProjectRepair, bindQuotedChecks } from './quotedChecks';
 import { repairPlan } from '../../shared/repairIntent';
 import { type CheckEvent, commandKind, ProjectVerification } from './projectVerification';
@@ -1011,7 +1013,7 @@ export class AgentOrchestrator {
       !original.attachments?.length && !original.originalPrompt && !original.sourceContext && !original.inputContext?.generated &&
       !original.inputContext?.skillId && !original.inputContext?.goal && (!resume || resume.project?.repair)
       ? repairPlan(original.content) : undefined;
-    if (quoted || resume?.reviewProgress !== undefined || repairKinds || resume?.project?.repair) {
+    if (quoted || resume?.reviewProgress !== undefined || repairKinds || resume?.project?.repair || resume?.project?.checkAdditions) {
       try {
         if (followUpIssue) throw new Error(followUpIssue);
         reviewComments.bind(session, original, resume);
@@ -1030,6 +1032,10 @@ export class AgentOrchestrator {
         if (repairKinds) recheck = bindProjectRepair(session, repairKinds, commandKind, resume);
         else if (!chatOnly && !planModeActive) recheck = bindQuotedChecks(session, original, commandKind, resume);
         if (resume?.project?.repair && !recheck?.discovery) throw new Error('无法核对原修复请求，请在项目中重新发起检查。');
+        if (resume?.project?.checkAdditions && !recheck) throw new Error('无法核对补充检查的原任务，请重新发起检查。');
+        if (resume && recheck) {
+          recheck = extendRepairChecks(recheck, resume, resume.steeringNotes ?? [], commandKind, true).targets;
+        }
         // Prior excerpts identify the group. Only the new run can diagnose the current source.
         if (recheck?.discovery) quoteContext = '';
         literalEvidence = !!quoteContext && (references?.completeFile === true || quotes?.length === 1);
@@ -1054,7 +1060,7 @@ export class AgentOrchestrator {
       const request = session.messages[index - 1];
       if (request?.role === 'user') quoteOwners.add(request.id);
     }
-    const discovery = recheck?.discovery;
+    let discovery = recheck?.discovery;
     const quotePolicy = [
       reviewComments.policy,
       recheck ? (discovery ? '已按项目配置运行检查，依据最新的失败记录定位问题。' : '已绑定用户引用的项目检查。') +
@@ -1594,9 +1600,10 @@ export class AgentOrchestrator {
             ? settings.ai.reasoningEffort !== 'medium' && settings.ai.reasoningEffort !== 'high' && literalEvidence
             : ordinaryQuestion);
           this.onPresenceChange({ phase: 'planning', statusText: correction ? '正在按补充要求回答…' : '正在连接模型…', sessionId: session.id });
+          const localReply = {};
           const request = () => steering.infer((signal) => this.modelRouter.streamChatWithTools(settings.ai,
             current, [], (delta) => { if (!signal.aborted && !verify) appendReply(delta); }, signal, undefined,
-            { fastReply, replyLanguage: language, onFirstResponse: markModel, onLocalStage, requiredQuote: mixedRead ? prompt : quoteContext }));
+            { fastReply, localReply, replyLanguage: language, onFirstResponse: markModel, onLocalStage, requiredQuote: mixedRead ? prompt : quoteContext }));
           let reply;
           try {
             reply = await request();
@@ -1745,7 +1752,10 @@ export class AgentOrchestrator {
       const checkProject = !planModeActive && mode !== 'chat';
       const project = new ProjectVerification(checkpoint.project!,
         checkProject ? original.content : '', resume ? undefined : session.workspaceDir);
-      if (recheck) project.bindRecheck(recheck, checkpoint);
+      if (recheck) {
+        if (!resume && !params.remote) reserveRepairSource(recheck, checkpoint);
+        project.bindRecheck(recheck, checkpoint);
+      }
       if (checkProject) {
         for (const note of steering.applied) project.addRequirements(note.text, session.workspaceDir, note.id);
       }
@@ -2459,12 +2469,31 @@ ${session.rollingSummary}` });
           taskChecks = reconcileOutputChecks(requirements, amended, taskChecks, checkpoint.fileOutputs ?? []);
           checkpoint.checks = taskChecks;
           Object.assign(requirements, amended);
+          const savedAdditions = checkpoint.project!.checkAdditions;
+          let additionIssue: string | undefined;
+          let expanded: ReturnType<typeof extendRepairChecks> | undefined;
+          if (recheck) {
+            try {
+              expanded = extendRepairChecks(recheck, checkpoint, notes, commandKind);
+              if (expanded.targets !== recheck) checkpoint.project!.checkAdditions = expanded.proofs;
+            } catch (error) {
+              additionIssue = error instanceof Error ? error.message : '未能核对补充检查，请重新发起项目检查。';
+            }
+          }
           try {
+            // Persist the new bindings and delivery timestamps together.
             steering.deliver(notes);
           } catch (error) {
+            checkpoint.project!.checkAdditions = savedAdditions;
             taskChecks = checkpoint.checks = previousChecks;
             checkpoint.requirements = previousRequirements;
             throw error;
+          }
+          if (expanded && expanded.targets !== recheck) {
+            recheck = expanded.targets;
+            discovery = recheck.discovery;
+            quoteContext = '';
+            project.bindRecheck(recheck, checkpoint);
           }
           if (!resume) textDelivery.observe(requirements);
           for (const note of notes) {
@@ -2472,6 +2501,13 @@ ${session.rollingSummary}` });
             if (browserDraftOnly(note.text)) browserEffects.restrictToDraft();
           }
           hasRequirements = publishProjectChecks().length > 0 || hasTaskRequirements(requirements);
+          if (additionIssue) {
+            assistantMsg.runStatus = 'needs_verification';
+            assistantMsg.content = '补充检查未能执行。' + additionIssue;
+            saveCheckpoint(assistantMsg.content, undefined, undefined, true);
+            this.onPresenceChange({ phase: 'needs_verification', statusText: '补充检查需要核对', sessionId: session.id });
+            return session;
+          }
           intent = currentIntent();
           retriedIntentRead = false;
           lastResponseId = undefined;
@@ -2482,7 +2518,12 @@ ${session.rollingSummary}` });
         }
         if (steering.changed) continue;
         const currentPrompt = steering.prompt(original.content);
-        const correction = steering.injection();
+        // The executor owns the added checks. Keep them beside the request,
+        // not after the latest compiler output as a replacement task.
+        const applied = steering.applied;
+        const boundNotes = recheck ? applied.filter(note => requestedAdditions(note.text)) : [];
+        const otherNotes = applied.filter(note => !boundNotes.includes(note));
+        const correction = otherNotes.length ? formatSteeringInjection(otherNotes) : '';
 
         this.onPresenceChange({
           phase: 'planning',
@@ -2590,7 +2631,10 @@ ${session.rollingSummary}` });
         const lastChecks = localRepair && lastTool?.status === 'done' && lastTool.name === 'verify_project'
           ? project.rows() : [];
         const readyToSummarize = lastChecks.length > 0 && lastChecks.every((row) => row.status === 'passed');
+        const needsSourceRead = localRepair && !assistantMsg.toolCalls?.some(call =>
+          call.name === 'read_file' && call.status === 'done');
         const rawOfferedTools = readyToSummarize ? [] : requestTools.filter(({ function: fn }) =>
+          (!needsSourceRead || !['edit_file', 'apply_patch'].includes(fn.name)) &&
           (!pendingContent || fn.name === 'write_file') &&
           (!firstReadTools || firstReadTools.has(fn.name)) &&
           (!focusedBundledTools || focusedBundledTools.has(fn.name)) &&
@@ -2603,8 +2647,9 @@ ${session.rollingSummary}` });
             recheck?.attachDiagnostics(apiMessages, messages, repairOutputs, project.confirmedFailures(session!), checkpoint, this.store.terminalDetails);
           }
           // Attach at inference time only. Historical lookup and compaction never see raw snippets.
+          const turnIndex = quoteContext || boundNotes.length ? messages.indexOf(currentTurn) : -1;
           if (quoteContext) {
-            const target = quoteTarget ? messages.indexOf(quoteTarget) : -1;
+            const target = quoteTarget ? turnIndex : -1;
             if (target >= 0) {
               const content = messages[target].content;
               messages[target] = {role:'user', content: Array.isArray(content)
@@ -2613,6 +2658,16 @@ ${session.rollingSummary}` });
               // A local compaction may have discarded the turn. Retain its question
               // and selected text together, before any new assistant/tool deltas.
               messages.splice(1,0,{role:'user', content: original.content + '\n\n' + quoteContext});
+            }
+          }
+          if (boundNotes.length && !lastResponseId) {
+            const position = turnIndex;
+            const instruction = boundNotes.map(note => note.text).join('\n') +
+              '\n以上检查已由执行器安排。请继续根据本轮报错读取并修复源码。';
+            if (position >= 0 && typeof messages[position].content === 'string') {
+              messages[position] = { role: 'user', content: messages[position].content + '\n' + instruction };
+            } else {
+              messages.splice(1, 0, { role: 'user', content: original.content + '\n' + instruction });
             }
           }
           // Keep current instructions outside the compactable history, including image fallback and retries.
@@ -2624,6 +2679,7 @@ ${session.rollingSummary}` });
           ].filter(Boolean).join('\n') };
           return messages;
         };
+        const localReply = {};
         const request = () => steering.infer((signal) => this.modelRouter.streamChatWithTools(
           activeAiConfig,
           requestMessages(),
@@ -2632,7 +2688,7 @@ ${session.rollingSummary}` });
             streamed = true;
             if (!signal.aborted && !lookupMissing.length && !recoverySurface && !verifyBeforeReply) appendReply(delta);
           },
-          signal, undefined, { interactive, onFirstResponse: markModel, onLocalStage,
+          signal, undefined, { interactive, localReply, onFirstResponse: markModel, onLocalStage,
             requiredQuote: quoteContext,
             deliberate: Boolean(repairTools && !interactive), replyLanguage: replyLanguageCue(steering.prompt(original.content), settings.ai.systemPrompt),
             previousResponseId: lastResponseId, promptCacheKey: `petpilot:${session!.id}` }
@@ -2700,10 +2756,10 @@ ${session.rollingSummary}` });
           return { content: '', toolCalls: [], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, bundled: undefined };
         };
         const checkAllowed = () => recheck && round < MAX_AGENT_ROUNDS &&
-          !budgetCheck.exceeded && !recoverySurface && !pendingContent && !unresolvedExternalAction &&
+          !budgetCheck.exceeded && !pendingContent && !unresolvedExternalAction &&
           !projectRetryBlocked && !this.approvalStopReason && !steering.isReadOnly(false) &&
           allowedTools.has('verify_project');
-        const nextBoundCheck = () => checkAllowed() ? project.nextRecheck() : undefined;
+        const nextBoundCheck = () => !recoverySurface && checkAllowed() ? project.nextRecheck() : undefined;
         const canRepair = !discovery || (checkAllowed() && !missingModel && repairable);
         let streamRes;
         let scheduledCheck: string | undefined;
@@ -3098,6 +3154,9 @@ ${session.rollingSummary}` });
               assistantMsg.content = checkpoint.fileOutputs?.length
                 ? '已修改 ' + checkpoint.fileOutputs.length + ' 个源码文件，' + commands + ' 复验通过。'
                 : commands + ' 检查通过，未复现失败，没有修改源码。';
+              const skipped = project.untriggeredCommands();
+              if (skipped.length) assistantMsg.content += '未触发“修完后”的条件，未执行 ' +
+                skipped.map(command => '`' + command + '`').join('、') + '。';
             }
             if (localRerun) assistantMsg.content = '已按原参数复验，' + projectChecks.length + ' 项检查通过。';
             assistantMsg.content = verifiedTestReply(assistantMsg.content, projectChecks);

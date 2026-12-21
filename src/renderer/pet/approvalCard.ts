@@ -28,6 +28,11 @@ export function bindCopy(button: HTMLButtonElement, read: () => string) {
       button.textContent = label;
     }, 1600);
   });
+  return () => {
+    revision++;
+    clearTimeout(timer);
+    button.textContent = label;
+  };
 }
 
 type CardRequest = Pick<ApprovalRequest, 'id' | 'sessionId' | 'title' | 'detail'>;
