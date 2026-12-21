@@ -1,8 +1,17 @@
 import type { AgentSession } from '../../shared/types';
 
+/** In-memory only. The digest lets us recheck identifiers the user did not ask to see. */
+export interface FieldAnchor {
+  /** Table header set, independent of column order. Absent for a detail view. */
+  schema?: string;
+  columns: string[];
+  digest: string;
+  citedColumn?: string;
+}
+
 type Filter = { label: string; value: string };
 export type LookupScope =
-  | { kind: 'fields' }
+  | { kind: 'fields'; anchor?: FieldAnchor }
   | { kind: 'records'; entity: string; keys: string[] }
   | { kind: 'list'; filter?: Filter };
 
@@ -130,10 +139,13 @@ export class TabPageConversation {
     this.recent.delete(session.id);
     const text = cleanPrompt(prompt);
     if (!text) return;
-    if (resume || !/^(?:那|再看|再查|还有|换成|换到|它|这些记录|这条|这笔|这单)/u.test(text)) {
+    if (resume) return parseTabLookup(prompt);
+    const english = /^(?:(?:what|how) about|what is|and)\s+(its|their)\s+(.{1,110})$/iu.exec(text);
+    if (!english && !/^(?:那|再看|再查|还有|换成|换到|它|这些记录|这条|这笔|这单)/u.test(text)) {
       return parseTabLookup(prompt);
     }
     const next =
+      english ??
       /^(?:那么|那|再看看|再看|再查|还有|换成|换到)?\s*(它们|它|这些记录|这条记录|这笔|这条|这单)?(?:的)?\s*(.{1,110}?)\s*(?:呢|是多少|是什么|怎么样|如何)$/u.exec(
         text
       );
@@ -161,7 +173,7 @@ export class TabPageConversation {
         if (request) return { ...request, followId };
       }
     }
-    const plural = reference === '它们' || reference === '这些记录';
+    const plural = reference === '它们' || reference === '这些记录' || reference?.toLowerCase() === 'their';
     if (scope.kind === 'list')
       return { clarification: '表格里的记录可能变化。请指定编号或重新给出筛选条件。' };
     const multiple = scope.kind === 'records' && scope.keys.length > 1;

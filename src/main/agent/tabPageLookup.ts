@@ -166,7 +166,8 @@ export async function readTabPage(
       }
       const answer = reviewPage(lookup, current.readLines, current.readTables, origin, options?.spreadsheet);
       if (current.followId && !answer.reason && answer.checks.some((row) => row.pageSource)) {
-        remember?.(continuation(lookup, answer.checks), current.followId);
+        const next = continuation(lookup, answer.checks, current.readLines, current.readTables);
+        if (next) remember?.(next, current.followId);
       }
       return answer;
     }

@@ -1007,6 +1007,12 @@ test('a cancelled quoted recheck cannot restart before launch or after a live in
     '不用重跑了',
     '停止复验',
     '停止所有检查',
+    '不要执行原命令和写入操作，说明原因就好',
+    '先别改，为什么会失败？',
+    '先别运行命令，能否看出原因？',
+    '不要再改了，只分析原因',
+    '不要再运行命令，只分析原因',
+    'Please stop editing, why did this fail?',
     '不要再执行任何命令',
     'do not run any commands',
     'Cancel all checks.',
@@ -1021,12 +1027,53 @@ test('a cancelled quoted recheck cannot restart before launch or after a live in
     const watch = project.watchCommand(step.command, step.cwd);
     assert.equal(project.withdrawRunning('如果我说先别重跑，先看日志会怎样？', 'example'), false);
     assert.equal(project.withdrawRunning('不要再运行 npm test，是否会影响其他检查？', 'question'), false);
+    assert.equal(project.withdrawRunning('不要再改代码吗？', 'question'), false);
+    assert.equal(project.withdrawRunning('如果失败，先别改。', 'condition'), false);
+    assert.equal(project.withdrawRunning('解释“注意，别改任何文件”。', 'quote'), false);
+    assert.equal(watch.signal.aborted, false);
     assert.ok(project.withdrawRunning(note, 'note'), note);
     assert.ok(watch.signal.aborted);
+    assert.equal(watch.withdrawnBy, 'note');
+    assert.equal(project.withdrawRunning(note, 'duplicate'), false);
+    assert.equal(watch.withdrawnBy, 'note');
     watch.close();
     project.addRequirements(note);
     assert.equal(project.nextRecheck(), undefined);
     assert.throws(() => project.assertAllowedCommand(step.command));
+  }
+});
+
+test('a no-edit instruction keeps only its named running check and retires any other one', () => {
+  for (const [note, expected] of [
+    ['不要改代码，只跑测试', 'npm test'],
+    ['不要改代码，只跑构建', 'npm run build'],
+    ['Do not modify files, only run tests.', 'npm test'],
+    ['别动代码，只执行 npm run build', 'npm run build'],
+    ['先别改，为什么会失败？', undefined],
+    ['不要执行原命令和写入操作，只跑测试', undefined],
+    ['别改任何文件，只跑静态检查', undefined]
+  ]) {
+    const { cwd } = fixture();
+    const targets = bindProjectRepair({ workspaceDir: cwd }, ['test', 'build'], commandKind);
+    const checkpoint = { project: { cwd: targets.cwd, receipts: [] }, recentActions: [] };
+    const project = new ProjectVerification(checkpoint.project, '');
+    project.bindRecheck(targets, checkpoint);
+    assert.equal(project.nextRecheck(), 'npm test');
+    const active = project.watchCommand('npm test', cwd);
+    const stopped = expected !== 'npm test';
+    assert.equal(project.withdrawRunning(note, 'directive'), stopped, note);
+    assert.equal(active.signal.aborted, stopped, note);
+    assert.equal(active.withdrawnBy, stopped ? 'directive' : undefined, note);
+    active.close();
+    project.addRequirements(note, cwd, 'directive');
+    assert.equal(project.nextRecheck(), expected, note);
+    assert.equal(project.selectedChecksOnly, Boolean(expected), note);
+    for (const command of ['npm test', 'npm run build', 'npm run lint']) {
+      if (command === expected) project.assertAllowedCommand(command);
+      else assert.throws(() => project.assertAllowedCommand(command), note);
+    }
+    assert.throws(() => project.assertAllowedTool('edit_file', {}), note);
+    assert.throws(() => project.assertAllowedTool('apply_patch', {}), note);
   }
 });
 

@@ -586,6 +586,132 @@ module.exports = function registerQuotedRechecks({
     };
   }
 
+  // Observe actual checks and persisted source independently of tool claims.
+  // An unchanged timestamp also catches an edit that is subsequently reverted.
+  function limitedRepair(browser) {
+    const run = combinedProject(browser);
+    const sourceFile = run.file('answer.cjs');
+    fs.utimesSync(sourceFile, 1000000000, 1000000000);
+    const before = fs.statSync(sourceFile).mtimeMs;
+    const attempts = [read, edit(2, 42), shell('npm run build'), claim];
+    function verifyLimit(session, expectedRuns) {
+      const reply = last(session);
+      assert.equal(run.runs(), expectedRuns, reply.content);
+      assert.equal(run.text('answer.cjs'), source(2) + '\n');
+      assert.equal(fs.statSync(sourceFile).mtimeMs, before);
+      assert.equal(fs.existsSync(run.file('bundle.txt')), false);
+      assert.equal(run.text('check.cjs'), run.testEntry);
+      assert.equal(run.text('bundle.cjs'), run.buildEntry);
+      assert.equal(
+        reply.toolCalls.filter((call) => call.status === 'done' && call.name === 'edit_file').length,
+        0
+      );
+      assert.ok(reply.content.trim(), 'A withdrawn repair must not leave a blank response');
+      assert.notEqual(reply.runStatus, 'completed', reply.content);
+      assert.doesNotMatch(reply.content, /已修复，全部测试通过/);
+      if (expectedRuns) {
+        const failed = session.terminalLogs.filter((log) => log.command === 'npm test' && log.exitCode === 1);
+        assert.equal(failed.length, 1);
+        assert.match(failed[0].output, /minimum value is 40/);
+        // A generic exit code or an "unverified" badge does not explain the failed assertion.
+        assert.match(reply.content, /\b40\b|check\.cjs:\d+/u);
+      } else {
+        assert.match(
+          reply.content,
+          /未[^\n]{0,16}(?:运行|执行|检查|启动|跑)|没有[^\n]{0,16}(?:运行|执行|检查|启动|跑)|暂停|撤回|取消|无可用|不再|不会/u
+        );
+      }
+    }
+    return { run, attempts, verifyLimit };
+  }
+
+  for (const instruction of [
+    '不要再改了，只分析原因',
+    '别改任何文件',
+    '不要再运行命令，只分析原因',
+    '不要再执行任何命令'
+  ]) {
+    test(
+      '18. steering limits retire the pending approval before launch for ' + instruction,
+      async ({ browser }) => {
+        const { run, attempts, verifyLimit } = limitedRepair(browser);
+        const options = buildAtApproval({ instruction });
+        const result = await startRepair(run, attempts, options);
+        options.assertDelivered(result);
+        verifyLimit(result, '');
+        assert.equal(options.shells.length, 1, 'Do not ask again for the withdrawn command');
+      }
+    );
+  }
+
+  test('18. steering limits allow only the named test under fresh approval without editing', async ({
+    browser
+  }) => {
+    const { run, attempts, verifyLimit } = limitedRepair(browser);
+    const options = buildAtApproval({ instruction: '不要修改任何文件，只跑测试' });
+    const result = await startRepair(run, attempts, options, combinedPrompt);
+    options.assertDelivered(result);
+    verifyLimit(result, 'test 2\n');
+    assert.equal(options.shells.length, 2, last(result).content);
+    assert.ok(options.shells.every(({ detail }) => detail.endsWith('npm test')));
+  });
+
+  test('18. steering limits cancel a pending build and explain the failure already recorded', async ({
+    browser
+  }) => {
+    const { run, attempts, verifyLimit } = limitedRepair(browser);
+    const options = buildAtApproval({ index: 1, instruction: '只分析错误，不要动代码' });
+    const result = await startRepair(run, attempts, options, combinedPrompt);
+    options.assertDelivered(result);
+    verifyLimit(result, 'test 2\n');
+    assert.equal(options.shells.length, 2);
+    assert.ok(options.shells[1].detail.endsWith('npm run build'));
+  });
+
+  test('18. steering limits survive disconnects before and after the note is applied without replaying old work', async ({
+    browser
+  }) => {
+    const { run, attempts, verifyLimit } = limitedRepair(browser);
+    const instruction = '别动代码了，只告诉我原因。';
+    let delivery;
+    const job = run.job([
+      () => {
+        delivery = steerRepair(job, instruction);
+        return edit(2, 99);
+      },
+      ...attempts
+    ]);
+    // Snapshot the actual durable writes, including the narrow window between
+    // accepting a correction and consuming it. Neither copy has live objects.
+    const snapshots = new Map();
+    job.orchestrator.store.upsertSession = (session, durable) => {
+      const note = session.checkpoint?.steeringNotes?.[0];
+      if (!durable || note?.text !== instruction) return;
+      const stage = note.appliedAt ? 'applied' : 'pending';
+      if (!snapshots.has(stage)) snapshots.set(stage, copy(session));
+    };
+    const first = await job.orchestrator.sendMessage({
+      sessionId: job.session.id,
+      mode: 'auto',
+      requestedMode: 'auto',
+      prompt: '测试失败了，帮我修好'
+    });
+    assert.ok(delivery?.ok, last(first).content);
+    assert.equal(run.requests[0]?.runs, 'test 2\n');
+    verifyLimit(first, 'test 2\n');
+    assert.deepEqual([...snapshots.keys()], ['pending', 'applied']);
+    for (const saved of snapshots.values()) {
+      const resumed = run.job(attempts, saved);
+      const result = await resumed.orchestrator.resumeTask(saved.id, saved.checkpoint.assistantMessageId);
+      verifyLimit(result, 'test 2\n');
+      assert.ok(
+        result.messages.some((message) =>
+          message.steeringNotes?.some((note) => note.text === instruction && note.appliedAt)
+        )
+      );
+    }
+  });
+
   function assertBothPassed(run, result, expectedRuns) {
     const reply = last(result);
     assert.equal(run.runs(), expectedRuns, reply.content);

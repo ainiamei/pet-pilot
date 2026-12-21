@@ -35,7 +35,7 @@ const filePattern = new RegExp(
   'giu'
 );
 const generate =
-  /生成|创建|新建|新增|添加|制作|交付|输出|导出|另存(?:为)?|保存(?:到|为)?|写(?:入|出)|(?<![\w./\\-])(?:create|generate|deliver|export|save(?: as)?|write|add|copy)(?![\w./\\-])/iu;
+  /生成|创建|新建|新增|添加|补(?:充|写|上|齐)(?=\s*(?:单元|回归|集成|自动化)?(?:测试|单测|用例))|制作|交付|输出|导出|另存(?:为)?|保存(?:到|为)?|写(?:入|出)|(?<![\w./\\-])(?:create|generate|deliver|export|save(?: as)?|write|add|copy)(?![\w./\\-])/iu;
 const edit =
   /修改|改动|改写|更改|变更|改为|改成|修复|修正|更新|编辑|调整|重构|替换|覆盖|追加|(?<![\w./\\-])(?:fix|edit|modify|update|patch|change|rewrite|refactor|overwrite|append)(?![\w./\\-])/iu;
 const keep =
@@ -87,6 +87,24 @@ function mentionedFiles(text: string, quotedPaths: string[], workspace: string, 
   return files;
 }
 
+// In "keep a.ts, b.ts, in c.test.ts add a case", only the final
+// prepositional phrase belongs to the test addition. A comma alone is
+// never enough to relax a list of protected files.
+function testDestination(before: string, action: string) {
+  // An explicit target after the verb wins over "keep tests in old.js".
+  if (/^(?:add|append|write)\b[^，,]{0,60}\b(?:in|to|into)\s+(?:\0\d+\0|[^\s，,]+\.\w+)/iu.test(action))
+    return;
+  if (
+    !/^(?:新增|添加|追加|补充|补写|补上|补齐|add\b|append\b|write\b)[^，,]{0,40}(?:测试|单测|用例|\b(?:tests?|cases?)\b)/iu.test(
+      action
+    )
+  )
+    return;
+  return /(?:^|[，,]|并且?|然后|再|\b(?:and|then|tests?|cases?)\b)\s*(?:在\s*([^，,]+?)\s*(?:中|里|内)|in\s+([^\s，,]+)(?:\s+and)?)\s*$/iu.exec(
+    before
+  );
+}
+
 function fileRequirements(prompt: string, workspace: string, cwd: string) {
   const quotedPaths: string[] = [];
   const text = prompt
@@ -131,6 +149,11 @@ function fileRequirements(prompt: string, workspace: string, cwd: string) {
       let phrase = preserve
         ? span.split(/原样|不变|不动|\b(?:unchanged|intact)\b/iu, 1)[0]
         : span.split(sourceCue, 1)[0];
+      const next = matches[index + 1];
+      if (preserve && next) {
+        const destination = testDestination(span, clause.slice(next.index));
+        if (destination) phrase = phrase.slice(0, destination.index);
+      }
       // "Create a copy of source.csv as report.csv" only names one output.
       if (/^copy$/i.test(verb) || /^\s*(?:a\s+)?copy of\b/iu.test(phrase)) {
         phrase = phrase.split(/\s+(?:as|to)\s+/iu)[1] ?? '';
@@ -138,8 +161,10 @@ function fileRequirements(prompt: string, workspace: string, cwd: string) {
       // "把 a.ts 改为从 b.ts 导入" and "在 a.ts 中新增..." identify
       // the destination before the verb and may name inputs after it.
       const subject = /(?:将|把|在)\s*([^，,]*)$/u.exec(before);
-      const preposed =
-        subject && (edit.test(verb) || /新增|添加/u.test(verb))
+      const destination = !preserve && testDestination(before, clause.slice(match.index));
+      const preposed = destination
+        ? mentionedFiles(destination[1] ?? destination[2], quotedPaths, workspace, cwd)
+        : subject && (edit.test(verb) || /新增|添加/u.test(verb))
           ? mentionedFiles(subject[1], quotedPaths, workspace, cwd)
           : [];
       const files = preposed.length ? preposed : mentionedFiles(phrase, quotedPaths, workspace, cwd);

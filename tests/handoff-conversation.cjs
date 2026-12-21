@@ -131,6 +131,50 @@ module.exports = function register({ test, orchestrate }) {
     assert.doesNotMatch(JSON.stringify(other), /A-180|A-17|¥12005|¥49007/);
   });
 
+  test('11. field follow-ups keep the same row through sorting and two live updates', async (ctx) => {
+    const ask = conversation(ctx);
+    const firstRead = await ask('请只读当前标签页，告诉我订单号和金额', [first]);
+    assert.equal(firstRead.runStatus, 'completed', firstRead.content);
+    const changed = await ask('那它的状态呢？', [second, row(17, '运输中', 12001)]);
+    verify(changed, ctx.origin, [['A-17', '运输中']]);
+    assert.doesNotMatch(JSON.stringify(changed), /A-18|未发货|¥12001|已发货/);
+    const refreshed = await ask(amount, [row(17, '待签收', 42009), second]);
+    verify(refreshed, ctx.origin, [['A-17', '¥42009']]);
+    assert.doesNotMatch(JSON.stringify(refreshed), /A-18|待签收|¥68003|¥23001/);
+  });
+
+  test('11. field follow-ups reject changed, missing, duplicate, unreadable or incomplete identities', async (ctx) => {
+    for (const [rows, issue] of [
+      [[second]],
+      [[neighbor]],
+      [[row(17, '新状态', 92001), row(17, '新状态', 92001)]],
+      [['状态：新状态 | 金额：¥92001']],
+      [[row(17, '新状态', 92001)], 'incomplete'],
+      [[row(17, '新状态', 92001)], 'prose'],
+      [[row(17, '新状态', 92001)], 'conflict'],
+      [['订单号：A-17 | 状态：新状态', second]]
+    ]) {
+      const ask = conversation(ctx);
+      assert.equal((await ask('请读取当前页面的订单号和状态', [first])).runStatus, 'completed');
+      const answer = await ask(amount, rows, issue);
+      assert.equal(answer.runStatus, 'needs_verification', answer.content);
+      assert.ok(!answer.requirements.some((row) => row.passed));
+      assert.doesNotMatch(JSON.stringify(answer), /A-18|A-170|A-180|¥[0-9]+|新状态/);
+    }
+  });
+
+  test('11. field follow-ups use only the same record without exposing an unrequested identifier', async (ctx) => {
+    const ask = conversation(ctx);
+    const firstRead = await ask('请只读当前标签页，告诉我金额', [first]);
+    assert.equal(firstRead.runStatus, 'completed', firstRead.content);
+    const next = await ask('那它的状态呢？', [second, row(17, '派送中', 45900)]);
+    assert.equal(next.runStatus, 'completed', next.content);
+    assert.equal(next.content, '状态：派送中');
+    const stopped = await ask(amount, [second]);
+    assert.equal(stopped.runStatus, 'needs_verification', stopped.content);
+    assert.doesNotMatch(JSON.stringify([firstRead, next, stopped]), /A-17|A-18|¥45900|¥68003|未发货/);
+  });
+
   test('11. a stale follow-up handle, switched account or disconnect cannot expose either observation', async (ctx) => {
     for (const issue of ['wrongId', 'account', 'disconnect']) {
       const ask = conversation(ctx);

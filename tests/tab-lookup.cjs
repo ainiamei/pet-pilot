@@ -189,3 +189,158 @@ test('a field query cannot absorb unrelated chat, a new operation, or a differen
   assert.ok(context.resolve(session, 'https://another.test', '那它的区域呢？', false).clarification);
   assert.ok(resume('那它的区域呢？').clarification);
 });
+
+function fieldConversation() {
+  const context = new TabPageConversation();
+  const session = { id: randomUUID(), messages: [] };
+  let previous;
+  return async function ask(prompt, readLines, readTables = []) {
+    const query = context.resolve(session, origin, prompt, false);
+    assert.ok(query, prompt);
+    assert.doesNotMatch(JSON.stringify(query), /secret-42|note-51/);
+    const id = randomUUID();
+    const readId = randomUUID();
+    const followId = randomUUID();
+    const snapshot = { readId, readLines, readTables, text: readLines.join('\n') };
+    let reads = 0;
+    const answer = await readTabPage(
+      query,
+      origin,
+      async (command) => {
+        assert.equal(command.action, 'snapshot');
+        assert.equal(command.readOnly, true);
+        if (++reads === 1) {
+          assert.equal(command.followId, previous);
+          return { ...snapshot, followId: previous };
+        }
+        assert.equal(command.readId, readId);
+        return { ...snapshot, followId };
+      },
+      new AbortController().signal,
+      () => {},
+      (lookup, next) => context.remember(session.id, id, origin, lookup, next)
+    );
+    assert.equal(reads, 'clarification' in query ? 0 : 2);
+    previous = followId;
+    session.messages.push({ id, role: 'assistant', requirements: answer.checks });
+    return answer;
+  };
+}
+
+test('a detail view keeps the original identifier across live updates and several field questions', async () => {
+  for (const name of [
+    '包裹编号',
+    '追蹤號',
+    '设备编码',
+    '注文番号',
+    'Order ID',
+    'Ticket No',
+    'SKU',
+    'itemId',
+    'Serial Number'
+  ]) {
+    const ask = fieldConversation();
+    const first = await ask('Read the current tab and tell me the ' + name + ' and Price.', [
+      name + ': A-017',
+      'Price: 100'
+    ]);
+    assert.equal(first.reason, '', name);
+    const fresh = await ask('What about its status?', ['Status: ready', name + ': A-017']);
+    assert.equal(fresh.content, 'status：ready', name);
+    const other = await ask('And its price?', [name + ': A-17', 'Price: 900']);
+    assert.ok(other.reason, name);
+    assert.doesNotMatch(JSON.stringify(other), /900|A-17/);
+  }
+});
+
+test('a missing, duplicate or relocated key cannot authorize other detail values', async () => {
+  for (const fields of [
+    ['金额：1299'],
+    ['单号：B-08', '金额：1299'],
+    ['单号：B-07', '单号：B-07', '金额：1299'],
+    ['单号：B-07', '单号：B-08', '金额：1299'],
+    ['单号：B-07 | 金额：1299'],
+    ['单号：B-07', '单号：B-09 | 金额：1299']
+  ]) {
+    const ask = fieldConversation();
+    const first = await ask('请读取当前页面的单号和状态', ['单号：B-07', '状态：已付款']);
+    assert.equal(first.reason, '');
+    const readTables = fields.at(-1).includes('|')
+      ? [{ start: fields.length - 1, count: 1, headers: ['单号', '金额'], complete: true }]
+      : [];
+    const next = await ask('那它的金额呢？', fields, readTables);
+    assert.ok(next.reason);
+    assert.doesNotMatch(JSON.stringify(next), /1299|B-08|B-09/);
+  }
+});
+
+test('implicit detail identifiers are private, and pages without identifiers retain ordinary follow-ups', async () => {
+  const ask = fieldConversation();
+  const first = await ask('请核对当前页面的状态', ['工单号：secret-42', '状态：已接单']);
+  assert.equal(first.content, '状态：已接单');
+  const next = await ask('那它的进度呢？', ['工单号：secret-42', '进度：80%']);
+  assert.equal(next.content, '进度：80%');
+  const changed = await ask('那它的状态呢？', ['工单号：note-51', '状态：已完成']);
+  assert.ok(changed.reason);
+  assert.doesNotMatch(JSON.stringify([first, next, changed]), /secret-42|note-51|已完成/);
+  const plain = fieldConversation();
+  assert.equal((await plain('请核对当前页面的区域', ['区域：东区'])).content, '区域：东区');
+  assert.equal((await plain('那温度呢？', ['温度：23°C'])).content, '温度：23°C');
+});
+
+test('the first field answer must not join separate rows, tables or detail sources', async () => {
+  const order = '订单号：C-81';
+  const status = '状态：目标取值';
+  const headers = ['订单号', '状态'];
+  const root = { start: 0, count: 1, headers, complete: true };
+  for (const tables of [
+    [{ ...root, count: 2 }],
+    [root, { ...root, start: 1 }],
+    [root],
+    [{ ...root, start: 1 }]
+  ]) {
+    const result = await fieldConversation()('请告诉我当前页面的订单号和状态', [order, status], tables);
+    assert.ok(result.reason);
+    assert.doesNotMatch(JSON.stringify(result), /C-81|目标取值/);
+    assert.ok(!result.checks.some((check) => check.passed));
+  }
+});
+
+test('table field identity tolerates column reordering but rejects a replacement schema with the same key', async () => {
+  const ask = fieldConversation();
+  const root = { start: 0, count: 1, headers: ['订单号', '金额', '状态'], complete: true };
+  const first = await ask(
+    '请读取当前标签页的订单号和状态',
+    ['订单号：C-81 | 金额：120 | 状态：待发货'],
+    [root]
+  );
+  assert.equal(first.reason, '');
+  const current = await ask(
+    '那它的金额呢？',
+    ['金额：210 | 状态：发货中 | 订单号：C-81'],
+    [{ ...root, headers: ['金额', '状态', '订单号'] }]
+  );
+  assert.equal(current.content, 'C-81 的金额：210');
+  assert.equal(current.checks[0].pageSource.text, '金额：210 | 订单号：C-81');
+  const replaced = await ask(
+    '那它的状态呢？',
+    ['订单号：C-81 | 部门：新部门 | 状态：其他值'],
+    [{ ...root, headers: ['订单号', '部门', '状态'] }]
+  );
+  assert.ok(replaced.reason);
+  assert.doesNotMatch(JSON.stringify(replaced), /其他值|新部门/);
+});
+
+test('detail names must be unique even when duplicate fields have the same value', async () => {
+  const ask = fieldConversation();
+  const fields = ['设备号：D-08', '电量：79%', '电量：79%'];
+  const first = await ask('请读取当前页面的设备号', fields);
+  assert.equal(first.reason, '');
+  for (const answer of [
+    await ask('那它的电量呢？', fields),
+    await fieldConversation()('请读取当前页面的电量', fields)
+  ]) {
+    assert.ok(answer.reason);
+    assert.doesNotMatch(JSON.stringify(answer), /79%/);
+  }
+});

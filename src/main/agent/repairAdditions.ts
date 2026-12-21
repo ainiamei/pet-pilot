@@ -9,6 +9,7 @@ import type { TaskCheckpoint } from '../../shared/types';
 import type { SteeringNote } from './planAndSteering';
 import { npmInvocation } from './projectContext';
 import { BoundChecks, discoverCheck } from './quotedChecks';
+import { steeringLimit } from './steeringLimits';
 import { repairSourceStamp } from './repairSnapshot';
 import type { VerifyCheckKind } from './tools/codexVerifyAndReview';
 
@@ -48,7 +49,13 @@ function verifyOwners(targets: BoundChecks, checkpoint: TaskCheckpoint) {
   // A missing withdrawal or read-only instruction could re-enable a check.
   if (
     !checkpoint.project?.checkAdditions &&
-    ![...owners, ...notes].some((note) => requestedAdditions(note.text) || ambiguousAddition(note.text))
+    ![...owners, ...notes].some(
+      (note) =>
+        steeringLimit(note.text) ||
+        requestedAdditions(note.text) ||
+        ambiguousAddition(note.text) ||
+        /(?:只|仅)(?:需|要)?(?:跑|运行|执行)|\bonly (?:run|execute)\b/iu.test(note.text)
+    )
   )
     return;
   if (

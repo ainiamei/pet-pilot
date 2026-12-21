@@ -65,6 +65,14 @@ test('prefer a missing mismatch and source location to generic failures and know
   assert.equal(picked(text, summary + '\n' + assertion.trim().replaceAll(/\n +/g, '\n')), undefined);
 });
 
+test('an assertion and its source location outrank the detached boolean footer', () => {
+  const issue = 'AssertionError [ERR_ASSERTION]: minimum value is 40\n    at test (src/tax.cjs:3:4)';
+  assert.equal(
+    picked(issue + '\n    at node:internal/modules/foo:7:8\n  actual: false,\n  expected: true,'),
+    issue
+  );
+});
+
 for (const [format, message] of [
   [
     'TypeScript',

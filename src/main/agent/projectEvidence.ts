@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import * as path from 'node:path';
+import { detailDiagnostic, compactDiagnostic } from '../../shared/terminalDiagnostics';
+import { retainedDiagnostic } from './terminalReferences';
+import type { TerminalDetailReader } from '../store/terminalDetails';
 import { testCounts } from '../../shared/testEvidence';
 import type { AgentSession, ProjectReceipt, TaskCheckpoint, TerminalLogRecord } from '../../shared/types';
 import { sanitizeCommandText } from './commandOutput';
@@ -172,6 +175,34 @@ export function linkedCheckOutput(session: AgentSession, receipt: ProjectReceipt
   const call = owner?.toolCalls?.[log.toolIndex];
   if (!call || call.id !== log.toolId || !['run_shell', 'verify_project'].includes(call.name)) return;
   return { log, call };
+}
+
+/** After a user stops a repair, report only already verified, local
+ * diagnostics. Never start another inference or interpret the log as markup. */
+export function failureExcerpts(
+  session: AgentSession,
+  failures: readonly ProjectReceipt[],
+  details: TerminalDetailReader
+) {
+  return failures
+    .slice(-4)
+    .flatMap((receipt) => {
+      const log = linkedCheckOutput(session, receipt)?.log;
+      if (!log) return [];
+      let output = sanitizeCommandText(log.output);
+      if (log.detail?.diagnostic) {
+        try {
+          output = retainedDiagnostic(session, log, details) ?? output;
+        } catch {
+          // The retained detail may have expired. The signed summary is independent.
+        }
+      }
+      const range = detailDiagnostic(output, '') ?? { start: 0, end: output.length };
+      const { start, end } = compactDiagnostic(output, range) ?? range;
+      const excerpt = output.slice(start, end).trim().replaceAll('`', 'ˋ');
+      return [failureHeader(receipt) + (excerpt ? '\n```text\n' + excerpt + '\n```' : '，未找到具体报错。')];
+    })
+    .join('\n\n');
 }
 
 /** Use tool messages, not higher-priority instructions, for untrusted diagnostic text. */

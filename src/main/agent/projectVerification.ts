@@ -19,6 +19,7 @@ import {
   sameCheckInputs,
   terminalDigest
 } from './projectEvidence';
+import { steeringLimit } from './steeringLimits';
 import { requestedAdditions } from './repairAdditions';
 import { checkStamp, stopsRecheck, type BoundChecks } from './quotedChecks';
 import { sanitizeCommandText } from './commandOutput';
@@ -330,6 +331,15 @@ export class ProjectVerification {
   private recheck?: { targets: BoundChecks; checkpoint: TaskCheckpoint };
   private recheckIssue?: string;
   private checksOnly = false;
+  private suspended = false;
+
+  get repairSuspended() {
+    return this.suspended;
+  }
+
+  get selectedChecksOnly() {
+    return this.checksOnly && !this.suspended;
+  }
   private running?: RunningCheck;
   requireEveryTest: boolean;
   private readonly revisedKinds = new Set<Kind>();
@@ -427,7 +437,7 @@ export class ProjectVerification {
   }
 
   canRepair(session: AgentSession) {
-    if (this.checksOnly) return false;
+    if (this.suspended || this.checksOnly) return false;
     const failures = new Set(this.confirmedFailures(session));
     if (!failures.size) return false;
     // A failed command cannot authorize an edit while another check is missing,
@@ -530,7 +540,7 @@ export class ProjectVerification {
   }
 
   nextRecheck() {
-    if (!this.recheck || this.recheckIssue || this.reviewInputs()) return;
+    if (this.suspended || !this.recheck || this.recheckIssue || this.reviewInputs()) return;
     for (const [key, item] of this.bound) {
       if (!this.activeRecheck(key) || this.deferred(key)) continue;
       const prior = this.state.receipts.find((row) => row.key === key);
@@ -562,10 +572,42 @@ export class ProjectVerification {
     return watch;
   }
 
+  /** A restriction cannot introduce an executable. The only exception to
+   * pausing is a named subset of the checks already pinned to this repair. */
+  private pauseChecks(instruction: string) {
+    if (this.suspended) return true;
+    const limit = steeringLimit(instruction);
+    if (!limit) return false;
+    if (limit === 'readOnly' || !this.recheck) return true;
+    const changes = checkAmendments(instruction, commandKind);
+    const only = changes.filter((item) => item.action === 'replace' && item.only);
+    const selected = only[0];
+    if (
+      only.length !== 1 ||
+      selected.action !== 'replace' ||
+      changes.some((item) => item.action === 'add' || (item.action === 'replace' && !item.only))
+    )
+      return true;
+    const { kind, command } = selected.target;
+    return (
+      [...this.bound].filter(
+        ([key, item]) =>
+          item.kind === kind &&
+          this.activeRecheck(key) &&
+          (!command || keyFor(this.state.cwd, command) === key)
+      ).length !== 1
+    );
+  }
+
   withdrawRunning(instruction: string, noteId: string): boolean {
     const active = this.running;
     if (!active || active.controller.signal.aborted || requestedAdditions(instruction)) return false;
     const { command, watch, controller } = active;
+    if (this.pauseChecks(instruction)) {
+      watch.withdrawnBy = noteId;
+      controller.abort();
+      return true;
+    }
     if (watch.kind === 'custom') {
       // A changed script is a different operation. Only an explicit stop can
       // interrupt an already started script. It never approves its replacement.
@@ -650,6 +692,16 @@ export class ProjectVerification {
       for (const item of requestedChecks(instruction, this.state.cwd)) this.requireCheck(item);
       return;
     }
+    if (this.recheck && (this.pauseChecks(instruction) || stopsRecheck(instruction))) {
+      this.suspended = true;
+      for (const [key, { kind }] of this.bound) {
+        // Keep completed evidence available for explanation. A withdrawn
+        // command, pending approval or never-started sibling is not a failure.
+        const receipt = this.state.receipts.find((item) => item.key === key);
+        if (!receipt?.terminalLogId || receipt.withdrawnBy) this.withdrawCheck({ kind, key });
+      }
+      return;
+    }
     const additions = requestedAdditions(instruction);
     if (additions) {
       for (const { kind, command } of additions) {
@@ -663,10 +715,6 @@ export class ProjectVerification {
     }
     const interrupted = noteId ? this.state.receipts.find((row) => row.withdrawnBy === noteId) : undefined;
     if (interrupted) this.withdrawCheck(interrupted);
-    if (this.recheck && stopsRecheck(instruction)) {
-      for (const [key, { kind }] of this.bound) this.withdrawCheck({ kind, key });
-      return;
-    }
     const requirement = ({ kind, command }: CheckTarget): Requirement => ({
       kind,
       key: command ? keyFor(this.state.cwd, command) : undefined
@@ -694,7 +742,7 @@ export class ProjectVerification {
         this.withdrawCheck(item);
         continue;
       }
-      if (amendment.action === 'replace' && amendment.only && this.recheck?.targets.discovery) {
+      if (amendment.action === 'replace' && amendment.only && this.recheck) {
         this.checksOnly = true;
         // A narrower request during approval revokes all other checks, including
         // ones which have not launched. A generic name keeps the pinned command.
@@ -744,6 +792,7 @@ export class ProjectVerification {
   }
 
   assertAllowedCommand(command: string) {
+    if (this.suspended) throw new Error('已按补充要求停止后续命令。');
     if (this.recheck) {
       const target = this.activeRecheck(keyFor(this.state.cwd, command));
       if (!target || target.command !== command)
@@ -755,7 +804,7 @@ export class ProjectVerification {
   }
 
   assertAllowedTool(name: string, args: Record<string, unknown>) {
-    if (this.checksOnly && (name === 'edit_file' || name === 'apply_patch'))
+    if ((this.suspended || this.checksOnly) && (name === 'edit_file' || name === 'apply_patch'))
       throw new Error('已按补充要求改为仅执行检查，不再修改源码。');
     if (this.recheck) {
       if (!this.recheck.targets.allows(name) || (name === 'verify_project' && args.action === 'review_diff'))

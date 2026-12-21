@@ -9,6 +9,7 @@ const bundle = buildSync({
   stdin: {
     contents: [
       "export * from './src/main/agent/liveSteering';",
+      "export { steeringLimit } from './src/main/agent/steeringLimits';",
       "export { isSteeringRequest } from './src/shared/steeringReceipt';",
       "export { AgentOrchestrator } from './src/main/agent/orchestrator';"
     ].join('\n'),
@@ -29,6 +30,7 @@ compileFunction(bundle.outputFiles[0].text, ['module', 'require', '__dirname', '
 );
 const {
   LiveSteering,
+  steeringLimit,
   priorInstructions,
   routeSteering,
   readSteeringReceipt,
@@ -69,6 +71,14 @@ test('explicit withdrawals stay read-only on resume without interpreting questio
   for (const text of [
     '不要再改代码',
     '请不要修改源码',
+    '先别改，为什么会失败？',
+    '不要改文件，先告诉我为什么失败。',
+    '先别运行命令，能否看出原因？',
+    '不要执行原命令和写入操作，说明原因就好',
+    '不要再改了，只分析原因',
+    '别改任何文件',
+    '只分析为什么失败。',
+    "Don't touch any files, why did this fail?",
     '不要再执行任何命令。',
     'Do not run any commands.',
     'Do not edit the code.'
@@ -81,6 +91,20 @@ test('explicit withdrawals stay read-only on resume without interpreting questio
   }
   for (const text of [
     '不要再改代码吗？',
+    '先别改吗，为什么？',
+    '为什么不改，先别改吗？',
+    '先别改，是否合适？',
+    '如果检查失败，先别改。',
+    '假设检查不通过，先别改，说明原因就好。',
+    '举例说明，先别改，为什么会失败？',
+    '请翻译「不要执行原命令和写入操作，说明原因就好」',
+    '开发者说‘命令失败，先别改，检查一下’。',
+    '日志内容为 `执行出错，先别改，检查一下`',
+    '参考下文\n> 出错时，先别改，解释原因。',
+    'If this fails, do not edit the code.',
+    'Please quote "do not edit the code, just explain".',
+    '不要修改 npm test 的脚本。',
+    '不要跑测试，改为运行 npm run lint。',
     '如果不执行任何命令会怎样？',
     'Do not run any commands?',
     '只跑构建'
@@ -89,6 +113,30 @@ test('explicit withdrawals stay read-only on resume without interpreting questio
     assert.ok(run.send(text).ok);
     run.live.deliver(run.live.pending());
     assert.equal(run.live.readOnly, false, text);
+  }
+});
+
+test('editing restrictions can retain a named check, while a command ban takes precedence', () => {
+  assert.equal(steeringLimit('先别改，为什么会失败？'), 'noEdits');
+  assert.equal(steeringLimit('不要修改任何文件，只跑测试'), 'noEdits');
+  assert.equal(steeringLimit('Do not modify files, only run tests.'), 'noEdits');
+  assert.equal(steeringLimit('先别改，只分析原因'), 'readOnly');
+  assert.equal(steeringLimit('只读检查，不要改代码'), 'readOnly');
+  assert.equal(steeringLimit('不要执行原命令和写入操作，说明原因就好'), 'readOnly');
+  assert.equal(steeringLimit('不要执行命令或进行任何写入操作'), 'readOnly');
+});
+
+test('replacing a script waives only the standalone prohibition against the old command', () => {
+  for (const [instruction, restricted] of [
+    ['不要执行原命令，改为运行 node next.cjs。', false],
+    ['不要执行原命令和写入操作，改为运行 node next.cjs。', true],
+    ['不要执行原命令，改为运行 node next.cjs。先别改，为什么会失败？', true]
+  ]) {
+    const run = worker();
+    assert.ok(run.send(instruction).ok);
+    run.live.deliver(run.live.pending());
+    assert.equal(run.live.readOnly, true, instruction);
+    assert.equal(run.live.isReadOnly(true), restricted, instruction);
   }
 });
 

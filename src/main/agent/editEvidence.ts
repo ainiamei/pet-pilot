@@ -10,7 +10,8 @@ export function recordPlannedEdits(
   checkpoint: TaskCheckpoint,
   requirements: TaskRequirements,
   edits: ReadonlyArray<{ path: string; content: string | null }>,
-  assertPath: (file: string) => void
+  assertPath: (file: string) => void,
+  capture?: (proof: FileOutputCheck, previous?: FileOutputCheck) => void
 ) {
   protectOriginalFiles(
     requirements,
@@ -42,6 +43,7 @@ export function recordPlannedEdits(
           content: fileOutputContent(content)
         }
       : prepareTextWrite(path, content);
+    capture?.(proof, previous);
     proofs.push(proof);
     outputs.set(path, proof);
     removed.delete(path);

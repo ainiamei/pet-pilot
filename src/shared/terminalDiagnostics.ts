@@ -109,7 +109,10 @@ function selectDiagnostic(text: string, summary: string, limit: number) {
     const added = [...novel].reduce((sum, kind) => sum + weights[kind], 0);
     if (!added) return;
     const hasLocation = kinds.has('location') || kinds.has('pythonFrame');
-    const rank = added + (paired ? 6 : 0) + (hasLocation ? 2 : 0);
+    // A bare Node assertion footer can say only "false" vs "true". Keep
+    // the assertion message and its source frame ahead of that detached pair.
+    const rank =
+      added + (paired ? 6 : 0) + (hasLocation ? 2 : 0) + (kinds.has('failure') && hasLocation ? 5 : 0);
     if (rank > score) {
       score = rank;
       best = { start: lines[0].start, end: lines[lines.length - 1].end };

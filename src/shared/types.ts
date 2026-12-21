@@ -418,7 +418,19 @@ export type DesktopCheck =
   | { type: 'desktop_text'; app?: string; expected: string; backgroundWindowId?: string; expectedWindowId?: string }
   | { type: 'window_title'; app?: string; expected: string; backgroundWindowId?: string; expectedWindowId?: string }
   | { type: 'desktop_value'; app: string; windowId: string; label: string; role: string; expected: string };
+/** Pre-edit evidence for code tasks. Retains fingerprints only, never source or test titles. */
+export interface SourceBaseline {
+  stamp: string;
+  code: string;
+  suite: boolean;
+  tests: string[];
+  testBodies?: string[];
+  returned?: string;
+  replacement?: string;
+}
+
 export type FileOutputCheck = {
+  sourceBaseline?: SourceBaseline;
   type: 'file_output'; path: string; baseline: string | null;
   /** Digest of the original bytes on coarse clocks. Never supplied by the model. */
   baselineContent?: { version: string; sha256: string };

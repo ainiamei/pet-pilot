@@ -51,6 +51,110 @@ module.exports = function registerProjectTests({ test, scratch, orchestrate }) {
     return { file, read, job };
   }
 
+  const featureRequest = '实现订单金额计算函数并补充单元测试，最后运行 npm test。';
+  const amount = tool('write_file', {
+    path: 'amount.cjs',
+    content: 'module.exports = (price, quantity) => price * quantity;\n'
+  });
+  const testAmount = tool('write_file', {
+    path: 'amount.test.cjs',
+    content: [
+      "require('node:test')('amount for three units', () => {",
+      "  require('node:fs').appendFileSync('new-runs.txt', 'new\\n');",
+      "  require('node:assert/strict').equal(require('./amount.cjs')(12, 3), 36);",
+      '});'
+    ].join('\n')
+  });
+  function originalSuite(browser, includeNew = false) {
+    const run = fixture(browser, { test: 'node --test ' + (includeNew ? '' : 'existing.test.cjs') });
+    fs.writeFileSync(
+      run.file('existing.test.cjs'),
+      [
+        "require('node:test')('existing type check', () => {",
+        "  const answer = require('./answer.cjs');",
+        "  require('node:fs').appendFileSync('attempts.txt', answer + '\\n');",
+        "  require('node:assert/strict').equal(typeof answer, 'number');",
+        '});'
+      ].join('\n')
+    );
+    return run;
+  }
+
+  test('17. source obligations cannot be satisfied by green tests with incomplete writes', async ({
+    browser
+  }) => {
+    for (const [changes, expected] of [
+      [[], [false, false, false]],
+      [[tool('write_file', { path: 'README.md', content: '已实现。' })], [false, false, false]],
+      [[amount], [true, false, false]],
+      [[testAmount], [false, true, false]],
+      [
+        [amount, testAmount],
+        [true, true, false]
+      ]
+    ]) {
+      const { job, file, read } = originalSuite(browser);
+      const session = await job([...changes, verify('test'), ...stop]).run('safe_code', featureRequest);
+      const reply = last(session);
+      assert.equal(reply.runStatus, 'partially_completed', reply.content);
+      assert.ok(session.checkpoint);
+      assert.ok(reply.projectChecks.some((row) => row.kind === 'test' && row.status === 'passed'));
+      assert.deepEqual(
+        reply.requirements.map((row) => row.passed),
+        expected
+      );
+      assert.equal(read('attempts.txt'), '1\n');
+      assert.equal(fs.existsSync(file('new-runs.txt')), false);
+    }
+  });
+
+  test('17. source obligations accept a new test only after the revised implementation is exercised', async ({
+    browser
+  }) => {
+    const { job, read } = originalSuite(browser, true);
+    const session = await job([
+      verify('test'),
+      claim,
+      (messages) => {
+        assert.match(messages.at(-1).content, /源码/);
+        assert.match(messages.at(-1).content, /测试/);
+        return amount;
+      },
+      testAmount,
+      verify('test'),
+      ...stop
+    ]).run('safe_code', featureRequest);
+    const reply = last(session);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(session.checkpoint, undefined);
+    assert.deepEqual(
+      reply.requirements.map((row) => row.passed),
+      [true, true, true]
+    );
+    assert.equal(read('attempts.txt'), '1\n1\n');
+    assert.equal(read('new-runs.txt'), 'new\n');
+  });
+
+  test('17. source obligations verify the requested result and exact replacement separately from the suite', async ({
+    browser
+  }) => {
+    for (const request of [
+      prompt,
+      '在 answer.cjs 中把「module.exports = 1;」替换为「module.exports = 42;」，然后运行 npm test。'
+    ]) {
+      for (const value of [2, 42]) {
+        const { job, read } = originalSuite(browser);
+        const reply = last(
+          await job([edit('1', String(value)), verify('test'), ...stop]).run('safe_code', request)
+        );
+        assert.equal(reply.runStatus, value === 42 ? 'completed' : 'partially_completed', reply.content);
+        assert.ok(reply.projectChecks.some((row) => row.status === 'passed'));
+        assert.equal(reply.requirements.at(-1).passed, value === 42);
+        assert.equal(read('attempts.txt'), value + '\n');
+      }
+    }
+  });
+
   test('17. checking help, printing success and changing projects never verify a requested suite', async ({
     browser
   }) => {

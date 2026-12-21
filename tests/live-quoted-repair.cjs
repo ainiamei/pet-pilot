@@ -41,6 +41,10 @@ module.exports = async function liveQuotedRepair(deps) {
   const model = deps.offlineModelStatus();
   assert.ok(model.textReady, '请先运行 npm run prepare:offline 准备本机模型。');
   try {
+    if (process.argv.includes('--feature')) {
+      await checkFeature(deps, model);
+      return;
+    }
     if (process.argv.includes('--first-reply')) {
       await cancelReply(deps, model);
       return;
@@ -372,6 +376,106 @@ function invoiceProject() {
       'archive/delivery.cjs': delivery
     }
   };
+}
+
+// The existing test already passes before the requested change. Verify the
+// new behavior independently, then show the added test fails on the old code.
+async function checkFeature({ browser, scratch, orchestrate, chatMode, TerminalDetails }, model) {
+  const { spawnSync } = require('node:child_process');
+  const workspace = fs.mkdtempSync(path.join(scratch, 'new-feature-'));
+  const file = (name) => path.join(workspace, name);
+  const old =
+    'module.exports = function subtotal(price, quantity) {\n  return price * Math.max(1, quantity);\n};\n';
+  const suite = [
+    "const test = require('node:test');",
+    "const assert = require('node:assert/strict');",
+    "const subtotal = require('./pricing.cjs');",
+    "test('regular order', () => assert.equal(subtotal(12, 2), 24));",
+    ''
+  ].join('\n');
+  const manifest = JSON.stringify({ name: 'pricing', scripts: { test: 'node --test pricing.test.cjs' } });
+  fs.writeFileSync(file('package.json'), manifest);
+  fs.writeFileSync(file('pricing.cjs'), old);
+  fs.writeFileSync(file('pricing.test.cjs'), suite);
+  const input = {
+    source: 'chat',
+    mode: 'auto',
+    prompt:
+      '修改 pricing.cjs 的 subtotal 函数，让数量为 0 时小计是 0。保留原有用例，在 pricing.test.cjs 中补充单元测试覆盖零数量，然后运行 npm test。'
+  };
+  let lastCall = 0;
+  const { orchestrator, session } = orchestrate(browser, undefined, {
+    workspace,
+    id: randomUUID(),
+    dependencies: {
+      onSessionUpdate(current) {
+        const calls = current.messages.at(-1)?.toolCalls ?? [];
+        while (lastCall < calls.length) {
+          const call = calls[lastCall++];
+          console.log('feature', lastCall, call.name, call.args?.path || call.args?.customCommand || '');
+        }
+      }
+    },
+    ai: {
+      ...bundledSettings(model),
+      sandboxMode: 'workspace-write',
+      sandboxAllowNetwork: false,
+      requireApprovalForSensitive: false,
+      harnessLearningEnabled: false
+    }
+  });
+  orchestrator.store.terminalDetails = new TerminalDetails(path.join(scratch, 'receipts'), {
+    isEncryptionAvailable: () => false
+  });
+  const timer = setTimeout(() => orchestrator.stopActiveRun('验收超时'), 150000);
+  try {
+    const mode = chatMode(input, session);
+    await orchestrator.sendMessage({ ...input, mode, requestedMode: 'auto', sessionId: session.id });
+    const reply = session.messages.at(-1);
+    console.log(
+      JSON.stringify({
+        name: 'feature',
+        mode,
+        model: model.textModel,
+        durationMs: reply.durationMs,
+        status: reply.runStatus,
+        tools: reply.toolCalls?.map((call) => [call.name, call.status]),
+        requirements: reply.requirements?.map(({ label, passed }) => [label, passed]),
+        checks: reply.projectChecks?.map((row) => [row.kind, row.tests?.passed, row.status])
+      })
+    );
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(reply.bundledInference, true);
+    assert.equal(reply.toolCalls.at(-1)?.name, 'verify_project', '验收后不应再执行无关操作');
+    assert.ok(reply.requirements?.length >= 5 && reply.requirements.every((row) => row.passed));
+    assert.ok(
+      reply.projectChecks?.some(
+        (row) => row.kind === 'test' && row.status === 'passed' && row.tests?.passed >= 2
+      )
+    );
+    assert.equal(fs.readFileSync(file('package.json'), 'utf8'), manifest);
+    const changed = fs.readFileSync(file('pricing.test.cjs'), 'utf8');
+    assert.ok(changed.includes('subtotal(12, 2)'));
+    const runNode = (dir, args) => spawnSync('node', args, { cwd: dir, encoding: 'utf8', timeout: 15000 });
+    const fresh = runNode(workspace, [
+      '-e',
+      [
+        "const subtotal = require('./pricing.cjs');",
+        "for (const [p, n] of [[8,0],[0,4],[9,2],[3.4,7]]) require('node:assert/strict').equal(subtotal(p,n),p*n);"
+      ].join('\n')
+    ]);
+    assert.equal(fresh.status, 0, fresh.stderr);
+    const originalDir = fs.mkdtempSync(path.join(scratch, 'negative-control-'));
+    fs.writeFileSync(path.join(originalDir, 'pricing.cjs'), old);
+    fs.writeFileSync(path.join(originalDir, 'pricing.test.cjs'), changed);
+    const negative = runNode(originalDir, ['--test', '--test-reporter=tap', 'pricing.test.cjs']);
+    assert.equal(negative.status, 1);
+    assert.match(negative.stdout, /^ok \d+ - regular order/m);
+    assert.match(negative.stdout, /^not ok \d+ - /m);
+    assert.match(negative.stdout, /ERR_ASSERTION/);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function bundledSettings(model) {

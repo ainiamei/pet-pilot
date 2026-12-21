@@ -133,9 +133,11 @@ import { checkDiagnoses, diagnosisPrompt, explainChecks } from './checkDiagnosis
 import { checkRequestProblem, linkedFollowUp, terminalStatusText } from './checkFollowUpGuard';
 import { extendRepairChecks, requestedAdditions, reserveRepairSource } from './repairAdditions';
 import { bindProjectRepair, bindQuotedChecks } from './quotedChecks';
+import { SourceReview } from './sourceReview';
+import { sourceObligations } from './sourceObligations';
 import { repairPlan } from '../../shared/repairIntent';
 import { type CheckEvent, commandKind, ProjectVerification } from './projectVerification';
-import { failureMessages, prepareProjectRepair, priorEdits, projectPath, repairPaths } from './projectEvidence';
+import { failureExcerpts, failureMessages, prepareProjectRepair, priorEdits, projectPath, repairPaths } from './projectEvidence';
 import { recordPlannedEdits, verifyRemovals } from './editEvidence';
 import { capturePendingPatch, guardPatchApproval, rememberCompletedPatch, observePendingPatch, type PatchRetry } from './patchRecovery';
 import { browserFieldChecks, configureTaskChecks, fileOutputContent, guardedTextVersion, prepareFileOutput, prepareTextWrite, verifyTaskChecks } from './taskChecks';
@@ -1767,7 +1769,11 @@ export class AgentOrchestrator {
         return rows;
       };
       const initialChecks = publishProjectChecks();
-      let hasRequirements = hasTaskRequirements(requirements) || initialChecks.length > 0;
+      const sourcePlan = checkProject && !project.singleScript && !restricted && !recheck &&
+        !handoffOrigin && !reviewComments.editing && (mode === 'safe_code' || (mode === 'auto' && initialChecks.length)) ?
+        sourceObligations(original.content, session.workspaceDir, checkpoint.project!.cwd) : undefined;
+      const sourceReview = sourcePlan ? new SourceReview(sourcePlan, session, checkpoint, this.store.terminalDetails) : undefined;
+      let hasRequirements = !!sourceReview || hasTaskRequirements(requirements) || initialChecks.length > 0;
       const fieldRead = !handoffOrigin && !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal &&
         !params.attachments?.length && !hasRequirements && (mode === 'auto' || mode === 'computer_use') &&
         !this.browserEngine.isUsingExternalCdp() && this.modelRouter.usesBundledText(settings.ai)
@@ -2064,8 +2070,15 @@ export class AgentOrchestrator {
       }
 
       const isBundledLocal4B = this.modelRouter.usesBundledText(settings.ai);
+      // Keep small local models on journaled writes while working on a self-contained
+      // coding request. Shell redirection has no pre-write proof for the verifier.
+      const localCoding = isBundledLocal4B && this.adaptiveToolWindow && sourcePlan && initialChecks.length &&
+        !original.attachments?.length && !original.sourceContext && !session.goal && !effectiveSkillId && !params.remote &&
+        !isolated && intent.sources.every(item => item.tools.includes('read_file')) &&
+        !/提交|推送|发布|安装|部署|浏览器|上传|下载|联网|终端|\b(?:commit|push|pull request|deploy|install|browser|download|upload|shell|terminal)\b/iu.test(original.content);
+      const codingTools = new Set(['read_file', 'find_files', 'grep_search', 'code_symbols', 'edit_file', 'write_file', 'verify_project', 'update_plan']);
       const local4BMicroRoute =
-        !recheck && isBundledLocal4B && this.adaptiveToolWindow && !restricted && !handoffOrigin && !isolated
+        !localCoding && !recheck && isBundledLocal4B && this.adaptiveToolWindow && !restricted && !handoffOrigin && !isolated
           ? routeLocal4BMicroTools(original.content)
           : undefined;
       const controlledState = this.browserEngine.getState();
@@ -2101,6 +2114,7 @@ export class AgentOrchestrator {
               isolated ? '这是隔离后台任务。只使用已提供的文件工具和公开网页检索；附件及产物均在当前任务目录。' : '',
               project.singleScript ? '按用户最新明确指定的命令和参数，在原目录运行一次脚本并汇报真实输出和退出码。用户已取消或已有执行记录时禁止再次运行。' :
               !recheck && initialChecks.length ? '用户明确要求执行工程检查。完成编辑后用 verify_project 或指定命令核验。根据真实报错修复后重新检查，禁止以其他命令或降低检查标准代替。' : '',
+              localCoding ? '使用 read_file 查看涉及的源码和测试，edit_file 的 target 精确匹配原文、replacement 是替换后文字。新文件用 write_file。需要新增测试时保留旧断言，追加独立命名的测试和断言。改完全部文件后用 verify_project，action 为 verify，customCommand 填用户要求的检查命令。' : '',
               hasRequirements ? '用户原始要求由执行器独立验收。逐项完成指定交付及操作，保留要求不变的来源。文件交付要实际生成并保存。' : '',
               browserEffects.draftOnly ? '当前网页任务只填草稿。填写后的验收只登记实际要求填写的 input_value 字段。禁止点击提交按钮或按回车提交。' : '',
               params.remote ? '这是已授权单聊发起的远程任务。使用本次任务目录中的相对路径生成报告和办公文件，执行后按实际回执确认。需要桌面接管时告知用户。' : '',
@@ -2500,7 +2514,7 @@ ${session.rollingSummary}` });
             if (!planModeActive) project.addRequirements(note.text, session.workspaceDir, note.id);
             if (browserDraftOnly(note.text)) browserEffects.restrictToDraft();
           }
-          hasRequirements = publishProjectChecks().length > 0 || hasTaskRequirements(requirements);
+          hasRequirements = publishProjectChecks().length > 0 || !!sourceReview || hasTaskRequirements(requirements);
           if (additionIssue) {
             assistantMsg.runStatus = 'needs_verification';
             assistantMsg.content = '补充检查未能执行。' + additionIssue;
@@ -2517,6 +2531,27 @@ ${session.rollingSummary}` });
           projectRepairs = 0;
         }
         if (steering.changed) continue;
+        if (project.repairSuspended) {
+          // The instruction supersedes even an already prepared retry. Do not
+          // ask a model to decide whether to restart the old operation.
+          const rows = publishProjectChecks();
+          const uncertain = rows.some(row => row.status !== 'passed' && row.exitCode === undefined);
+          const edits = checkpoint.fileOutputs?.length ?? 0;
+          const failed = failureExcerpts(session, project.confirmedFailures(session), this.store.terminalDetails);
+          assistantMsg.content = [
+            '已按补充要求停止后续检查，不再修改文件。',
+            edits ? '停止前已有 ' + edits + ' 份文件写入，未自动撤销。' : '',
+            uncertain ? '有检查未确认退出状态，请先核对执行记录。' : '',
+            failed || (rows.length ? '现有记录未提供可核实的失败原因。' : '没有可用的失败记录，未运行新的检查。')
+          ].filter(Boolean).join('\n\n');
+          assistantMsg.runStatus = uncertain || edits ? 'needs_verification' : 'answered';
+          if (uncertain || edits) saveCheckpoint(assistantMsg.content.split('\n')[0], undefined, undefined, true);
+          else delete session.checkpoint;
+          this.store.upsertSession(session);
+          this.onSessionUpdate(session);
+          this.onPresenceChange({ phase: uncertain || edits ? 'needs_verification' : 'idle', statusText: '', sessionId: session.id });
+          break;
+        }
         const currentPrompt = steering.prompt(original.content);
         // The executor owns the added checks. Keep them beside the request,
         // not after the latest compiler output as a replacement task.
@@ -2575,10 +2610,15 @@ ${session.rollingSummary}` });
         const activeAiConfig = escalatedAiConfig ?? settings.ai;
         const isBundledText = !escalatedToCloud && baseBundledText;
         const hasImMessenger = availableTools.some((t) => t.function.name === 'im_messenger');
+        const focusOnCode = localCoding && isBundledText && !steering.applied.length && !repairToolNames &&
+          !observationRecovery && !pendingContent && round <= 8;
         const requestTools = availableTools.filter((tool) => {
+          if (focusOnCode && !codingTools.has(tool.function.name)) return false;
           // An exact recheck belongs to the executor. Preserve both tools in
           // allowedTools for its guarded dispatch, but don't ask the model to
           // invent another command or duplicate an already scheduled check.
+          if (steering.readOnly && !isToolAllowedInPlanMode(tool.function.name).allowed &&
+              !(project.revisedScriptFile && scriptTools.has(tool.function.name))) return false;
           if ((recheck || project.scriptBlockedReason) && ['run_shell', 'verify_project'].includes(tool.function.name)) return false;
           if (tool.function.name === 'replay_recorded_skill') return Boolean(effectiveSkillId && this.replayRecordedSkill &&
             settings.customSkills?.some((skill) => skill.id === effectiveSkillId && skill.macroSteps?.length));
@@ -2595,7 +2635,7 @@ ${session.rollingSummary}` });
         const draftStart = assistantMsg.content.length;
         // A file turn can end with a convincing but false completion claim.
         // Stream actions as usual, but publish the verdict only after readback.
-        const verifyBeforeReply = !!recheck || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
+        const verifyBeforeReply = !!recheck || !!sourceReview || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
           Boolean(handoffOrigin && (requirements.effects.length || actionAttempted || mode === 'computer_use' ||
             checkpoint.handedOffAction || tabReview.fields.rows.length || assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' &&
               ['click_ref', 'fill_ref', 'fill_fields'].includes(String(call.args.action)))));
@@ -2605,7 +2645,7 @@ ${session.rollingSummary}` });
         const firstReadTools = !correction && this.adaptiveToolWindow && round === 1 && !handoffOrigin && lookupMissing.length === 1 &&
           !original.attachments?.length && !original.sourceContext && !session.goal
           ? new Set(lookupMissing[0].tools) : undefined;
-        const focusedBundledTools = !recheck && !project.singleScript && !correction && !firstReadTools && this.adaptiveToolWindow && isBundledText && round === 1 && !handoffOrigin && !session.goal
+        const focusedBundledTools = !focusOnCode && !recheck && !project.singleScript && !correction && !firstReadTools && this.adaptiveToolWindow && isBundledText && round === 1 && !handoffOrigin && !session.goal
           ? local4BMicroRoute?.allowedToolNames ??
             (intent.sources.length > 0
               ? new Set([
@@ -2628,7 +2668,10 @@ ${session.rollingSummary}` });
           : undefined;
         const lastTool = recent.at(-1);
         const localRepair = isBundledText && recheck?.intent === 'repair' && !correction;
-        const lastChecks = localRepair && lastTool?.status === 'done' && lastTool.name === 'verify_project'
+        // After a green check, collect a draft with no more actions. If the independent
+        // review finds a gap its user feedback reopens editing on the next round.
+        const afterLocalCheck = focusOnCode && apiMessages.at(-1)?.role === 'tool';
+        const lastChecks = (localRepair || afterLocalCheck) && lastTool?.status === 'done' && lastTool.name === 'verify_project'
           ? project.rows() : [];
         const readyToSummarize = lastChecks.length > 0 && lastChecks.every((row) => row.status === 'passed');
         const needsSourceRead = localRepair && !assistantMsg.toolCalls?.some(call =>
@@ -2757,7 +2800,7 @@ ${session.rollingSummary}` });
         };
         const checkAllowed = () => recheck && round < MAX_AGENT_ROUNDS &&
           !budgetCheck.exceeded && !pendingContent && !unresolvedExternalAction &&
-          !projectRetryBlocked && !this.approvalStopReason && !steering.isReadOnly(false) &&
+          !projectRetryBlocked && !this.approvalStopReason && (!steering.readOnly || project.selectedChecksOnly) &&
           allowedTools.has('verify_project');
         const nextBoundCheck = () => !recoverySurface && checkAllowed() ? project.nextRecheck() : undefined;
         const canRepair = !discovery || (checkAllowed() && !missingModel && repairable);
@@ -2779,9 +2822,10 @@ ${session.rollingSummary}` });
               usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, bundled: undefined };
           } else if (budgetCheck.exceeded) {
             streamRes = reviewWithoutModel(budgetCheck.summary);
-          } else if (localRerun) {
+          } else if (localRerun || project.selectedChecksOnly) {
             scheduledCheck = nextBoundCheck();
-            streamRes = reviewWithoutModel('');
+            streamRes = reviewWithoutModel(!scheduledCheck && project.selectedChecksOnly
+              ? failureExcerpts(session, project.confirmedFailures(session), this.store.terminalDetails) : '');
           } else if (discovery) {
             // Reproduce before the first inference and recheck each changed revision.
             // A passing or untrusted result never authorizes an edit.
@@ -3131,6 +3175,27 @@ ${session.rollingSummary}` });
               continue;
             }
           }
+          const sourceRows = sourceReview?.assess(passedChecks, projectChecks) ?? [];
+          const missingSource = sourceRows.filter(row => !row.passed);
+          if (sourceReview && missingSource.length && !steering.readOnly && !this.approvalStopReason &&
+              !projectRetryBlocked && !unresolvedExternalAction && !changedProof && !incompletePatch &&
+              !unverified.length && !pendingContent && !checkpoint.workflow && round + 1 < MAX_AGENT_ROUNDS &&
+              mutations.every(call => ['write_file', 'apply_patch', 'edit_file', 'verify_project', 'run_shell'].includes(call.name))) {
+            const correction = sourceReview.correction(missingSource.map(row => row.label));
+            if (correction) {
+              observation = createObservation();
+              assistantMsg.content = assistantMsg.content.slice(0, draftStart);
+              if (streamRes.content) apiMessages.push({role: 'assistant', content: streamRes.content});
+              apiMessages.push({ role: 'user', content: correction });
+              saveCheckpoint('正在补齐尚未通过验收的源码和测试。', undefined, undefined, true);
+              this.onPresenceChange({phase:'coding',statusText:'正在核对源码改动和测试覆盖…',sessionId:session.id});
+              continue;
+            }
+          }
+          if (sourceRows.length) {
+            (assistantMsg.requirements ??= []).push(...sourceRows);
+            results.push(...sourceRows.map(row => row.passed));
+          }
           const reviewed = reviewComments.results();
           if (reviewed.length) {
             (assistantMsg.requirements ??= []).push(...reviewed);
@@ -3195,6 +3260,10 @@ ${session.rollingSummary}` });
               assistantMsg.content = assistantMsg.content.slice(0, draftStart) +
                 '工程检查尚未通过。' + unverified.map((row) =>
                   row.label + (row.exitCode ? '退出码为 ' + row.exitCode + '。' : '需复验。') + (row.detail ?? '')).join(' ');
+            }
+            if (missingSource.length) {
+              if (!unverified.length && !incompletePatch) assistantMsg.content = assistantMsg.content.slice(0, draftStart);
+              assistantMsg.content += (assistantMsg.content ? '\n' : '') + missingSource.map(item => item.detail).join('\n');
             }
             if (handoffOrigin && tabReview.notice && status !== 'completed') {
               assistantMsg.content = tabReview.notice;
@@ -3507,7 +3576,9 @@ ${session.rollingSummary}` });
               }
             }
             const revisedFile = scriptTool ? project.revisedScriptFile : undefined;
-            if (steering.isReadOnly(Boolean(revisedFile)) && !isToolAllowedInPlanMode(tc.name, parsedArgs).allowed) {
+            const selectedCheck = project.selectedChecksOnly && tc.name === 'verify_project' &&
+              Boolean(scheduledCheck) && parsedArgs.customCommand === scheduledCheck;
+            if (!selectedCheck && steering.isReadOnly(Boolean(revisedFile)) && !isToolAllowedInPlanMode(tc.name, parsedArgs).allowed) {
               // The read-only guard runs before dispatch. There is no side effect to verify.
               excludedMutationCalls.add(callEntry);
               throw new Error('用户在补充要求中限定只读操作。');
@@ -3738,6 +3809,7 @@ ${session.rollingSummary}` });
                 output.baseline = previous.baseline;
                 output.baselineContent = previous.baselineContent;
               }
+              if (tc.name === 'write_file') sourceReview?.capture(output, previous);
               // Journal the intended bytes without reopening the path. A failed
               // backup or a late conflict must also block the next model call.
               if (previous?.exactWrite) output.exactWrite = { ...previous.exactWrite, version: null };
@@ -3935,7 +4007,7 @@ ${session.rollingSummary}` });
                   protectOriginalFiles(requirements, edits.map((edit) => edit.path), protectedTextFiles());
                   const proofs = recordPlannedEdits(checkpoint, requirements, edits, (file) => {
                     if (restricted || tc.name === 'apply_patch') assertTaskPath(session!.workspaceDir, file);
-                  });
+                  }, (proof, previous) => sourceReview?.capture(proof, previous));
                   if (preserveBaseline) proofs.forEach(preserveBaseline);
                   if (recordAtPreflight && !recorded) {
                     recorded = { tool: tc.name, status: 'pending' };

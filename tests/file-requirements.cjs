@@ -37,6 +37,29 @@ const capture = (prompt) => captureTaskRequirements(prompt, scratch, scratch);
 const names = (files) =>
   files.map(({ path: file }) => path.relative(scratch, file).split(path.sep).join('/'));
 const examples = [
+  [
+    '修改 pricing.cjs 的 subtotal 函数，让数量为 0 时小计是 0。保留原有用例，在 pricing.test.cjs 中补充单元测试覆盖零数量，然后运行 npm test。',
+    ['pricing.cjs', 'pricing.test.cjs']
+  ],
+  ['保留原有测试，在「tests/unit price.test.ts」里补写回归用例。', ['tests/unit price.test.ts']],
+  ['保留已有用例，在 billing.test.ts 中添加测试。', ['billing.test.ts']],
+  ['Keep the existing tests, in pricing.test.cjs add a regression test.', ['pricing.test.cjs']],
+  ['Preserve existing tests in pricing.test.cjs and add a test.', ['pricing.test.cjs']],
+  ['Keep existing cases, add a new test in pricing.test.cjs.', ['pricing.test.cjs']],
+  ['保留 a.ts，b.ts，在 c.test.ts 中新增测试。', ['c.test.ts'], ['a.ts', 'b.ts']],
+  ['Keep a.js, b.js, in c.test.js add a new test.', ['c.test.js'], ['a.js', 'b.js']],
+  ['保留 a.ts，b.ts，c.test.ts。', [], ['a.ts', 'b.ts', 'c.test.ts']],
+  ['保留 a.ts，b.ts，新增 c.test.ts。', ['c.test.ts'], ['a.ts', 'b.ts']],
+  ['不要修改 pricing.test.cjs，在 pricing.test.cjs 中补充单元测试。', [], ['pricing.test.cjs']],
+  ['Keep pricing.test.cjs intact, add tests in other.test.cjs.', ['other.test.cjs'], ['pricing.test.cjs']],
+  [
+    'Keep existing tests in base.test.js unchanged and add tests in extra.test.js.',
+    ['extra.test.js'],
+    ['base.test.js']
+  ],
+  ['Keep existing tests in old.test.js and add tests in new.test.js.', ['new.test.js'], ['old.test.js']],
+  ['Keep existing tests in "unit price.test.js" and add a test.', ['unit price.test.js']],
+
   ['修改 answer.cjs 的返回值为 42，然后运行 npm test。', ['answer.cjs']],
   ['修改 answer.cjs，保留 KEEP.md 不变。', ['answer.cjs'], ['KEEP.md']],
   ['如何运行测试？', []],

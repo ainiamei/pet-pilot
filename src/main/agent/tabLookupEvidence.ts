@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import type { RequirementResult } from '../../shared/types';
 import type { PageTable } from '../drivers/tabHandoff';
-import { isKey, normalize, type PageLookup, type LookupScope } from './tabLookupIntent';
+import { isKey, normalize, type FieldAnchor, type PageLookup, type LookupScope } from './tabLookupIntent';
 
 export function parseRow(line: string) {
   const cells = [];
@@ -31,9 +32,116 @@ function simpleValue(label: string, value: string) {
 
 type Cells = ReturnType<typeof parseRow>;
 
+// Detail views expose one label per line. In a grid, each row is a distinct
+// record. A prose line with separators cannot introduce a new table.
+function fieldRecords(rows: Cells[], tables: PageTable[]) {
+  const details = rows.filter(
+    (row, index) =>
+      row.length === 1 && !tables.some(({ start, count }) => index >= start && index < start + count)
+  );
+  return [
+    {
+      table: false,
+      complete: true,
+      cells: details.flat(),
+      rows: details,
+      headers: details.map(([cell]) => cell.segment.split(/[:：]/, 1)[0])
+    },
+    ...tables.flatMap(({ start, count, headers, complete }) =>
+      rows.slice(start, start + count).map((cells) => ({
+        table: true,
+        complete,
+        cells,
+        rows: [cells],
+        headers
+      }))
+    )
+  ];
+}
+
+function matchingRecords(records: ReturnType<typeof fieldRecords>, labels: string[]) {
+  const requested = new Set(labels.map(normalize));
+  return records.filter((record) => record.cells.some((cell) => requested.has(cell.name)));
+}
+
+function schema(headers: string[]) {
+  // A replacement grid can reuse both the key's label and its value.
+  return createHash('sha256')
+    .update(JSON.stringify(headers.map(normalize).sort()))
+    .digest('hex');
+}
+
+function identifier(label: string) {
+  return (
+    /(?:编号|編號|编码|編碼|号码?|代碼|代码|番号|號|(?:^|[ _-]|\p{Script=Han})(?:id|no|number|identifier|sku|code))$/iu.test(
+      label
+    ) || /[a-z](?:Id|ID|Code|Number|No)$/.test(label)
+  );
+}
+
+function fingerprint(cells: Cells, columns: string[]) {
+  const values: string[] = [];
+  for (const column of columns) {
+    const matches = cells.filter((cell) => cell.name === column);
+    if (matches.length !== 1 || !/^[\p{L}\p{N}_.\/-]{1,80}$/u.test(matches[0].value)) return;
+    values.push(matches[0].value);
+  }
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+}
+
+// Never switch to an unbound query when a key disappears, changes or becomes
+// ambiguous. Only the original record may supply the newly requested fields.
+function anchoredRecord(anchor: FieldAnchor, records: ReturnType<typeof fieldRecords>) {
+  let found;
+  for (const record of records) {
+    if (
+      record.table !== (anchor.schema !== undefined) ||
+      !anchor.columns.every((column) => record.headers.some((name) => normalize(name) === column))
+    )
+      continue;
+    const digest = fingerprint(record.cells, anchor.columns);
+    if (!record.complete || !digest) return;
+    if (digest !== anchor.digest) continue;
+    if (found || (record.table && schema(record.headers) !== anchor.schema)) return;
+    found = record;
+  }
+  return found;
+}
+
+function fieldContinuation(lookup: PageLookup, lines: string[], tables: PageTable[]): PageLookup | undefined {
+  const labels = lookup.labels.map(normalize);
+  const records = fieldRecords(lines.map(parseRow), tables);
+  const matches = matchingRecords(records, labels);
+  const columns = [...new Set(matches.flatMap((record) => record.headers.filter(identifier).map(normalize)))];
+  if (!columns.length) return lookup;
+  if (matches.length !== 1 || !matches[0].complete) return;
+  const record = matches[0];
+  const requested = columns.filter((column) => labels.includes(column));
+  const keys = requested.length ? requested : columns;
+  const digest = fingerprint(record.cells, keys);
+  if (!digest) return;
+  // If the user actually requested this key, later evidence can quote it
+  // alongside a cell from the same row. Never expose an implicit identifier.
+  const citedColumn = record.table && requested.length === 1 ? requested[0] : undefined;
+  const anchor = {
+    schema: record.table ? schema(record.headers) : undefined,
+    columns: keys,
+    digest,
+    citedColumn
+  };
+  if (!anchoredRecord(anchor, records)) return;
+  return { labels: lookup.labels, scope: { kind: 'fields', anchor } };
+}
+
 // A follow-up about "those records" must not rerun a moving filter and
 // silently substitute new matches. Only use identifiers the user received.
-export function continuation(lookup: PageLookup, checks: RequirementResult[]): PageLookup {
+export function continuation(
+  lookup: PageLookup,
+  checks: RequirementResult[],
+  lines: string[],
+  tables: PageTable[] = []
+): PageLookup | undefined {
+  if (lookup.scope.kind === 'fields' && !lookup.scope.anchor) return fieldContinuation(lookup, lines, tables);
   if (lookup.scope.kind !== 'list' || checks.length > 12) return lookup;
   const ids = lookup.labels.filter((label) => /(?:编号|号|\bid)$/iu.test(label));
   if (ids.length !== 1) return lookup;
@@ -92,19 +200,19 @@ function selectFields(rows: Cells[], labels: string[], origin: string, key?: str
     const name = key ? key + ' 的' + label : label;
     const check = { label: '核对「' + name + '」', passed: false };
     const target = normalize(label);
-    const answers = new Map<string, Cells>();
-    for (const cells of rows) {
-      const matches = cells.filter((cell) => cell.name === target);
-      if (matches.length > 1 || (key && rows.length > 1)) {
-        return { ...check, detail: '存在多个结果，请指定唯一记录。' };
-      }
-      const [cell] = matches;
-      if (cell) answers.set(cell.value, cells);
-    }
-    if (answers.size > 1) return { ...check, detail: '存在多个结果，请指定唯一记录。' };
+    // Two distinct occurrences do not prove the same field, even when the
+    // current values happen to match.
+    const answers = rows.flatMap((cells) =>
+      cells.filter((cell) => cell.name === target).map((cell) => ({ cell, cells }))
+    );
+    if (answers.length > 1 || (key && rows.length > 1))
+      return { ...check, detail: '存在多个结果，请指定唯一记录。' };
     const [entry] = answers;
     if (!entry) return { ...check, detail: '当前页未找到对应记录和字段。' };
-    const [value, cells] = entry;
+    const {
+      cell: { value },
+      cells
+    } = entry;
     if (!simpleValue(label, value)) return { ...check, detail: '请在原页核对复合值。' };
     values.set(label, value);
     const columns = new Set([target]);
@@ -214,13 +322,18 @@ export function reviewPage(
   const raw = lines.map(parseRow);
   if (scope.kind === 'fields') {
     if (spreadsheet) return blocked('请指定要导出的表格和列名。');
-    const rows = raw.filter(
-      (cells, index) =>
-        !tables ||
-        cells.length < 2 ||
-        tables.some(({ start, count }) => index >= start && index < start + count)
-    );
-    return individual(rows, labels, origin);
+    if (scope.anchor) {
+      const record = anchoredRecord(scope.anchor, fieldRecords(raw, tables ?? []));
+      if (!record) return blocked('未能唯一核对上次查询的编号。请确认原记录后重新指定编号和字段。');
+      const { citedColumn } = scope.anchor;
+      const key = record.cells.find((cell) => cell.name === citedColumn)?.value;
+      return individual(record.rows, labels, origin, key, citedColumn);
+    }
+    if (!tables) return individual(raw, labels, origin);
+    const matches = matchingRecords(fieldRecords(raw, tables), labels);
+    if (matches.length > 1 || matches[0]?.complete === false)
+      return blocked('无法确认所需字段来自同一条完整记录。请指定编号后重新查询。');
+    return individual(matches[0]?.rows ?? [], labels, origin);
   }
   if (!tables) {
     // 1.4 supported single-record lookup, but cannot establish table boundaries.

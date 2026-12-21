@@ -510,6 +510,53 @@ const readOnlyPage = `<!doctype html><html lang="zh"><head>
     }
   </script></body></html>`;
 
+async function checkFieldTarget(tab, command, devtools, origin, { readTabPage, TabPageConversation }) {
+  const page = (expression) => devtools.eval(tab.session, expression);
+  const context = new TabPageConversation();
+  const session = { id: tab.id, messages: [] };
+  const ask = async (prompt) => {
+    const id = 'answer-' + session.messages.length;
+    const request = context.resolve(session, origin, prompt, false);
+    assert.ok(request && !request.clarification);
+    const calls = [];
+    const result = await readTabPage(
+      request,
+      origin,
+      (input) => command(tab, input),
+      AbortSignal.timeout(25000),
+      (call) => calls.push(call),
+      (lookup, followId) => context.remember(session.id, id, origin, lookup, followId)
+    );
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every((call) => call.args.readOnly && call.args.action === 'snapshot'));
+    assert.doesNotMatch(JSON.stringify({ result, calls }), /readId|followId|private-|excluded-/);
+    session.messages.push({ role: 'assistant', id, requirements: result.checks });
+    return result;
+  };
+  // A single-page app can re-use the same element for another order. Mutate
+  // only the fixture data, leaving the account, URL and document untouched.
+  await page("document.querySelectorAll('tbody tr:nth-child(n+3)').forEach(row => row.hidden = true)");
+  try {
+    const initial = await ask('请读取当前标签页的订单号');
+    assert.equal(initial.content, '订单号：A-17');
+    await page("document.querySelector('#delivery').textContent = '运输中'");
+    const latest = await ask('那它的状态呢？');
+    assert.equal(latest.checks[0].pageSource.text, '订单号：A-17 | 状态：运输中');
+    await page("document.querySelector('#delivery').parentElement.cells[0].textContent = 'A-88'");
+    await page("document.querySelector('#delivery').textContent = '其他订单状态'");
+    const replaced = await ask('那它的状态呢？');
+    assert.match(replaced.reason, /编号/);
+    assert.doesNotMatch(JSON.stringify(replaced), /A-88|其他订单状态/);
+    assert.ok(replaced.checks.every((check) => !check.passed));
+    assert.deepEqual(await page('window.events'), { click: 0, submit: 0, input: 0, change: 0 });
+  } finally {
+    await page("document.querySelectorAll('tbody tr:nth-child(n+3)').forEach(row => row.hidden = false)");
+    await page("document.querySelector('#delivery').parentElement.cells[0].textContent = 'A-17'");
+    await page("document.querySelector('#delivery').textContent = '已发货'");
+  }
+  console.log('PASS field follow-ups refresh an order but reject a replacement in the same DOM row');
+}
+
 async function checkReadOnly(tab, command, devtools, switchTabs) {
   const page = (expression) => devtools.eval(tab.session, expression);
   const read = (readId) => command(tab, { action: 'snapshot', readOnly: true, readId });
@@ -1285,7 +1332,7 @@ async function run() {
         resolveDir: root,
         contents:
           "export { TabHandoff } from './src/main/drivers/tabHandoff'; " +
-          "export { parseTabLookup, readTabPage } from './src/main/agent/tabPageLookup'; " +
+          "export { parseTabLookup, readTabPage, TabPageConversation } from './src/main/agent/tabPageLookup'; " +
           "export { parseTabExport } from './src/main/agent/tabExportIntent'; " +
           "export { exportWorkbook } from './src/main/agent/chatTableExport'; " +
           "export { runWorkbookTurn } from './src/main/agent/workbookTurn'; " +
@@ -1624,6 +1671,7 @@ async function run() {
     console.log(
       'PASS real table boundaries retain repeated values without hidden rows, prose lookalikes or unrequested columns'
     );
+    await checkFieldTarget(readOnly, command, devtools, origin, require(file));
     await checkReadOnly(readOnly, command, devtools, async () => {
       await activate(south);
       await activate(readOnly);
