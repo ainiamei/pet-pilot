@@ -137,7 +137,9 @@ buildSync({
       "export { registerBoardAndRealtimeIpc } from './src/main/ipc/boardAndRealtimeIpc';",
       "export { exportSessionToInteractiveHtml, compactDesktopSessionWithFocus } from './src/main/agent/sessionReplayAndCompact';",
       "export { downloadFileResumable, computeFileSha256, OfflineModelDownloadManager } from './src/main/models/offlineModelDownloader';",
-      "export { searchSessionsFullText, rankPaletteActions } from './src/renderer/workbench/components/commandPaletteSearch';"
+      "export { searchSessionsFullText, rankPaletteActions } from './src/renderer/workbench/components/commandPaletteSearch';",
+      "export { isOrdinaryChat, isFastChatEligible } from './src/main/agent/quickChat';",
+      "export { ModelRouter } from './src/main/agent/modelRouter';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -491,7 +493,10 @@ const {
   computeFileSha256,
   OfflineModelDownloadManager,
   searchSessionsFullText,
-  rankPaletteActions
+  rankPaletteActions,
+  isOrdinaryChat,
+  isFastChatEligible,
+  ModelRouter
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -7781,6 +7786,105 @@ rl.on('line', (l) => {
     assert.match(dryOut, /certbot --nginx -d "dl\.example\.com"/);
     assert.match(dryOut, /Accept-Ranges bytes/);
     console.log('PASS 127. Windows latest.yml parity and ECS HTTPS Certbot helper work end-to-end');
+  }
+
+  // 128. Simple-prompt fast-reply lane (identity/small-talk/short translation) + Cloud fastReply thinking downgrade + HTTP 400 fallback
+  {
+    for (const q of [
+      '你是谁',
+      '你好，你是谁啊？',
+      '你叫什么名字呀',
+      '介绍一下你自己',
+      '你能做什么呢',
+      'who are you?',
+      'what can you do',
+      '在吗',
+      '讲个笑话',
+      '苹果用英文怎么说',
+      '爱因斯坦是谁'
+    ]) {
+      assert.equal(isOrdinaryChat(q), true, `Expected ordinary fast-lane chat for: ${q}`);
+    }
+    for (const nonFast of [
+      '读取物料编号，只输出数字。',
+      '今天上海天气怎么样',
+      '打开微信给张三发消息',
+      '帮我修复 src/auth.ts 的 bug'
+    ]) {
+      assert.equal(isOrdinaryChat(nonFast), false, `Must NOT treat task/lookup prompt as ordinary chat: ${nonFast}`);
+    }
+
+    assert.equal(isFastChatEligible('周末去哪玩比较放松'), true);
+    assert.equal(isFastChatEligible('读取物料编号，只输出数字。'), false);
+    assert.equal(isFastChatEligible('深度思考分析并发死锁原因'), false);
+    assert.equal(isFastChatEligible('帮我解释一下这段代码'), false);
+
+    // Local bundled & cloud reasoning params under fastReply vs deliberate
+    assert.deepEqual(
+      computeReasoningParams(undefined, { bundled: true, hasTools: false, fastReply: true }),
+      { localEnableThinking: false, localMaxTokens: 384 }
+    );
+    assert.deepEqual(
+      computeReasoningParams(undefined, { bundled: true, hasTools: false, deliberate: true }),
+      { localEnableThinking: true, localMaxTokens: 2048 }
+    );
+    assert.deepEqual(
+      computeReasoningParams(undefined, { bundled: false, hasTools: false, fastReply: true }),
+      { cloudReasoningEffort: 'low', cloudDisableThinking: true }
+    );
+    assert.deepEqual(
+      computeReasoningParams('high', { bundled: false, hasTools: false, fastReply: true }),
+      { cloudReasoningEffort: 'high' }
+    );
+
+    // Verify ModelRouter sends enable_thinking:false + reasoning_effort:'low' on Qwen3/DeepSeek fastReply,
+    // and cleanly strips both & retries if a strict server returns HTTP 400 mentioning enable_thinking
+    const http = require('node:http');
+    const seenBodies = [];
+    const mockCloud = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        const body = JSON.parse(raw);
+        seenBodies.push(body);
+        if (seenBodies.length === 1) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'unsupported parameter enable_thinking' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end('data: {"choices":[{"delta":{"content":"我是 Intovo 助手。"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+      });
+    });
+    await new Promise((resolve) => mockCloud.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = mockCloud.address().port;
+      const router = new ModelRouter();
+      const out = await router.streamChatWithTools(
+        {
+          provider: 'openai',
+          modelMode: 'configured',
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          apiKey: 'test-key',
+          mainModel: 'qwen3-max'
+        },
+        [{ role: 'user', content: '你是谁' }],
+        [],
+        () => {},
+        undefined,
+        undefined,
+        { fastReply: true }
+      );
+      assert.equal(out.content, '我是 Intovo 助手。');
+      assert.equal(seenBodies.length, 2);
+      assert.equal(seenBodies[0].enable_thinking, false);
+      assert.equal(seenBodies[0].reasoning_effort, 'low');
+      assert.equal(seenBodies[1].enable_thinking, undefined);
+      assert.equal(seenBodies[1].reasoning_effort, undefined);
+    } finally {
+      mockCloud.close();
+    }
+    console.log('PASS 128. Simple prompts bypass heavy reasoning on local & cloud models with safe HTTP 400 fallback');
   }
 }
 

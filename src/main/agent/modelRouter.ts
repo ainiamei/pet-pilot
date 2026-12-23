@@ -282,10 +282,14 @@ export class ModelRouter {
     headersMs?: number
   ): Promise<LLMStreamResult> {
     const bundled = cfg.modelMode === 'bundled';
+    const effectiveCloudCfg =
+      !bundled && options?.fastReply === true && !options?.deliberate && cfg.reasoningEffort !== 'high'
+        ? { ...cfg, reasoningEffort: 'low' as const }
+        : cfg;
     if (!bundled && cfg.provider === 'anthropic') {
       const normalizedMessages = this.coalesceSystemMessages(messages);
       const result = await streamAnthropicChat(
-        cfg,
+        effectiveCloudCfg,
         normalizedMessages,
         tools,
         onDelta,
@@ -300,7 +304,7 @@ export class ModelRouter {
     if (!bundled && cfg.provider === 'gemini') {
       const normalizedMessages = this.coalesceSystemMessages(messages);
       const result = await streamGeminiChat(
-        cfg,
+        effectiveCloudCfg,
         normalizedMessages,
         tools,
         onDelta,
@@ -315,7 +319,7 @@ export class ModelRouter {
     if (!bundled && cfg.provider === 'openai_responses') {
       const normalizedMessages = this.coalesceSystemMessages(messages);
       const result = await streamOpenAIResponsesChat(
-        cfg,
+        effectiveCloudCfg,
         normalizedMessages,
         tools,
         onDelta,
@@ -356,6 +360,10 @@ export class ModelRouter {
       deliberate: options?.deliberate
     });
     let allowReasoningEffort = Boolean(reasoningParams.cloudReasoningEffort);
+    let allowDisableCloudThinking =
+      !bundled &&
+      Boolean(reasoningParams.cloudDisableThinking) &&
+      /dashscope|qwen3|qwq|deepseek/i.test(`${cfg.baseUrl || ''} ${model}`);
     // Proactively keep local bundled llama-server requests within its finite ctx window
     let outboundMessages = bundled
       ? trimMessagesToTokenBudget(cleanMessages, 11_000)
@@ -385,6 +393,9 @@ export class ModelRouter {
       else if (allowReasoningEffort && reasoningParams.cloudReasoningEffort) {
         bodyObj.reasoning_effort = reasoningParams.cloudReasoningEffort;
       }
+      if (allowDisableCloudThinking) {
+        bodyObj.enable_thinking = false;
+      }
       if (includeUsage) {
         bodyObj.stream_options = { include_usage: true };
       }
@@ -403,9 +414,10 @@ export class ModelRouter {
       let errorText: string | undefined;
       if (res.status === 400) {
         errorText = await modelErrorText(res);
-        if ((disableOllamaThinking || allowReasoningEffort) && /reasoning.effort|thinking/i.test(errorText)) {
+        if ((disableOllamaThinking || allowReasoningEffort || allowDisableCloudThinking) && /reasoning.effort|thinking/i.test(errorText)) {
           disableOllamaThinking = false;
           allowReasoningEffort = false;
+          allowDisableCloudThinking = false;
           continue;
         }
         if (includeUsage && /stream_options|include_usage/i.test(errorText)) {

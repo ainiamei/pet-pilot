@@ -68,15 +68,24 @@ export function delimitedImageLookup(
 const liveContext =
   /\b(?:today|latest|current|yesterday|tomorrow|this week|my files?|my screen|our repo|search|install|download|upload|execute|send|open|delete|weather|stock price|error code|not working|failed to)\b|今天|今日|昨天|明天|最新|实时|当前|刚才|现在|今年|这周|下周|这次|那次|这张|这份|这段|上述|截图|附件|文件|知识库|我的|本机|桌面|天气|股价|股市|新闻|联网|搜索|查找|打开|安装|下载|上传|发送|运行|创建|写入|操作|记住|提醒|报错|出错|连不上|打不开|不生效|卡住|异常|删除|提交|导出|验证/i;
 const greeting =
-  /^(?:你好(?:呀|啊|吗)?|您好|哈[啰喽]|嗨|早上好|下午好|晚上好|谢谢(?:你|啦)?|感谢|hi|hello|hey|good (?:morning|afternoon|evening)|thank(?:s| you))$/i;
+  /^(?:你好(?:呀|啊|吗)?|您好|哈[啰喽]|嗨|早上好|下午好|晚上好|早安|午安|晚安|谢谢(?:你|啦)?|多谢|感谢|不客气|拜拜|再见|hi|hello|hey|good (?:morning|afternoon|evening|night)|thank(?:s| you)|bye|goodbye)$/i;
+const identityQuestion =
+  /^(?:(?:请问|你好|您好|哈[啰喽]|嗨)[，,、\s]*)?(?:(?:你(?:是|叫|究竟是|到底是)(?:谁|什么(?:名字|模型|助手|ai|人工智能)?)|介绍一下(?:你)?自己|自我介绍(?:一下)?|你(?:能|可以|会)(?:帮我)?(?:做|干)(?:什么|啥|哪些事?)|你有什么(?:功能|能力|本领)|你是干(?:嘛|啥|什么)的)(?:呀|啊|呢|吗|嘛|哦|噢|啦)?|who are you|what(?:'s| is) your name|what model are you|introduce yourself|tell me about yourself|what can you do)$/iu;
+const smallTalk =
+  /^(?:(?:在吗|在不在|还在吗|你还在吗|干嘛呢|忙吗|吃饭了吗|好的|好吧|明白|知道了|收到|辛苦了|太棒了|厉害|没问题|(?:请|给我)?讲个笑话)(?:呀|啊|呢|哦|噢|啦)?|ok|okay|got it|how are you|are you there|tell me a joke)$/iu;
 const arithmetic =
   /^(?:(?:请)?(?:算一下|计算|告诉我)\s*)?-?\d+(?:\.\d+)?\s*(?:[+−×÷*\-]|加|减|乘(?:以)?|除以)\s*-?\d+(?:\.\d+)?\s*(?:等于多少|是多少|等于几|是几|=)?$/u;
 const definition =
-  /^(?:(?:什么是|(?:请|帮我)?(?:(?:用[\p{L}\p{N}]{1,10}|通俗|简单|简要|白话|简短)地?){0,2}解释(?:一下)?(?:什么是)?)\s*[\p{L}\p{N} .()_-]{1,70}|[\p{L}\p{N} .()_-]{1,70}\s*(?:是什么意思|是什么)|what (?:is|are)\s+[\p{L}\p{N} .()_-]{1,70})$/iu;
+  /^(?:(?:什么是|(?:请|帮我)?(?:(?:用[\p{L}\p{N}]{1,10}|通俗|简单|简要|白话|简短)地?){0,2}解释(?:一下)?(?:什么是)?)\s*[\p{L}\p{N} .()_-]{1,70}|[\p{L}\p{N} .()_-]{1,70}\s*(?:是什么意思|是什么|是谁)|(?:who|what) (?:is|are)\s+[\p{L}\p{N} .()_-]{1,70})$/iu;
 const explanation =
   /^(?:为什么\s*[\p{L}\p{N} .()_-]{2,70}|why (?:does|do|is|are) [\p{L}\p{N} .()_-]{2,70}|how (?:does|do) [\p{L}\p{N} .()_-]{2,60} work)$/iu;
 const comparison =
   /^(?:[\p{L}\p{N} .()_-]{1,40}\s*(?:和|与|跟)\s*[\p{L}\p{N} .()_-]{1,40}\s*(?:有什么区别|的区别是什么)|what(?:'s| is) the difference between [\p{L}\p{N} .()_-]{1,40} and [\p{L}\p{N} .()_-]{1,40})$/iu;
+const shortTranslation =
+  /^(?:(?:请|帮我)?(?:把)?["'「『]?[\p{L}\p{N} ,.'-]{1,60}["'」』]?\s*(?:翻译成|译成|用)(?:中文|英文|英语|日语|法语|德语|韩语)(?:怎么说|是什么)?|[\p{L}\p{N} '-]{1,40}\s*(?:用英文|用中文|用英语|用日语)(?:怎么说|是什么)|translate\s+["']?[\p{L}\p{N} ,.'-]{1,60}["']?\s+(?:to|into)\s+[a-z]{2,15})$/iu;
+
+const deepOrLookupChatSignal =
+  /读取|提取|抄录|识别|分析|排查|重构|架构|死锁|安全审计|深度思考|彻底分析|对比方案|设计方案|证明|推导|解释一下|代码|函数|脚本|算法|公式|表格|物料|编号|\b(?:read|extract|analy[sz]e|debug|refactor|architect|prove|derive|ultrathink|megathink|think\s+hard|algorithm|code|explain)\b/iu;
 
 const quoteNeedsTools =
   /[\r\n@]|https?:|(?:然后|接着|并且|并帮|再帮|顺便|我的|实际|联网|搜索|仓库|项目里|当前页面|浏览器里|打开|上传|改写|修改|修复|重构|重跑|再跑|重试|改成|执行|运行|部署|写入|导出|提交|安装|发送|发给|收件箱|最近的邮件|保存|写到|存到|新建|创建|下载|点击|粘贴|转发|发布|删除|添加|更新)|\b(?:my|then|open|fetch|search|run|install|write|edit|fix|rerun|retry|apply|patch|modify|refactor|deploy|send|commit|upload|inbox|repo|save|create|post|update|delete|paste|export|publish)\b/iu;
@@ -173,11 +182,27 @@ export function isOrdinaryChat(prompt: string, quoted = false): boolean {
     .replace(/[。.!?！？~～\s]+$/u, '');
   return (
     greeting.test(words) ||
+    identityQuestion.test(words) ||
+    smallTalk.test(words) ||
     arithmetic.test(words) ||
     definition.test(words) ||
     explanation.test(words) ||
-    comparison.test(words)
+    comparison.test(words) ||
+    shortTranslation.test(words)
   );
+}
+
+/**
+ * In explicit `chat` mode (with no attachments, quotes, or @mentions), short everyday
+ * conversational prompts that do not request deep reasoning or literal extraction can
+ * skip hidden chain-of-thought for instant replies.
+ */
+export function isFastChatEligible(prompt: string): boolean {
+  const text = prompt.trim().normalize('NFKC');
+  if (!text || text.length > 90) return false;
+  if (/[\r\n/\\`@]|https?:/i.test(text)) return false;
+  if (liveContext.test(text) || deepOrLookupChatSignal.test(text)) return false;
+  return true;
 }
 
 /** A short explanation of supplied material can run while the desktop is occupied. */

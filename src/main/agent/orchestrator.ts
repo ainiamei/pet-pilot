@@ -57,7 +57,8 @@ import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
 import { browserOrigin, type HarnessMemory } from './harnessMemory';
 import { normalizeBrowserTool } from './harnessEvidence';
-import { delimitedImageLookup, isLiteralQuestion, isMentionQuestion, isOrdinaryChat, isQuoteQuestion, terminalQuestion } from './quickChat';
+import { delimitedImageLookup, isFastChatEligible, isLiteralQuestion, isMentionQuestion, isOrdinaryChat, isQuoteQuestion, terminalQuestion } from './quickChat';
+import { detectAdaptiveThinkingEffort } from './adaptiveThinking';
 import { checkOrderedAnswer } from './orderedAnswer';
 import { exactImageDigits, hasConflictingImageDigits } from '../models/imageDigits';
 import { reviewImDispatch, type ImJournal } from './imMessengerTool';
@@ -1626,14 +1627,24 @@ export class AgentOrchestrator {
           if (mixedRead && !correction) {
             language = '截图的内容来自附图识读，文档的内容来自用户引用的资料。请核对来源，按指定顺序和分隔符只输出原值，不加解释或 Markdown。不要猜测缺失的值。';
           }
-          const fastReply = !correction && (literalQuestion || mixedRead
+          const adaptiveThink = detectAdaptiveThinkingEffort(userMsg.content, settings.ai.reasoningEffort);
+          const deliberateChat = !correction && !ordinaryQuestion && adaptiveThink.upgraded;
+          const fastChat =
+            mode === 'chat' &&
+            !userMsg.attachments?.length &&
+            !quoted &&
+            !mentionPin &&
+            settings.ai.reasoningEffort !== 'medium' &&
+            settings.ai.reasoningEffort !== 'high' &&
+            isFastChatEligible(userMsg.content);
+          const fastReply = !correction && !deliberateChat && (literalQuestion || mixedRead
             ? settings.ai.reasoningEffort !== 'medium' && settings.ai.reasoningEffort !== 'high' && literalEvidence
-            : ordinaryQuestion);
+            : (ordinaryQuestion || fastChat));
           this.onPresenceChange({ phase: 'planning', statusText: correction ? '正在按补充要求回答…' : '正在连接模型…', sessionId: session.id });
           const localReply = {};
           const request = () => steering.infer((signal) => this.modelRouter.streamChatWithTools(settings.ai,
             current, [], (delta) => { if (!signal.aborted && !verify) appendReply(delta); }, signal, undefined,
-            { fastReply, localReply, replyLanguage: language, onFirstResponse: markModel, onLocalStage, requiredQuote: mixedRead ? prompt : quoteContext }));
+            { fastReply, deliberate: deliberateChat || undefined, localReply, replyLanguage: language, onFirstResponse: markModel, onLocalStage, requiredQuote: mixedRead ? prompt : quoteContext }));
           let reply;
           try {
             reply = await request();

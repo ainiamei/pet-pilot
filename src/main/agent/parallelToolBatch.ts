@@ -134,6 +134,7 @@ export function extractCachedTokensFromUsage(usageObj: unknown): number {
 
 export interface ComputedReasoningParams {
   cloudReasoningEffort?: 'low' | 'medium' | 'high';
+  cloudDisableThinking?: boolean;
   localEnableThinking?: boolean;
   localMaxTokens?: number;
 }
@@ -164,6 +165,9 @@ export function computeReasoningParams(
     };
   }
 
+  if (opts.fastReply === true && opts.deliberate !== true && effort !== 'high') {
+    return { cloudReasoningEffort: 'low', cloudDisableThinking: true };
+  }
   if (effort === 'low' || effort === 'medium' || effort === 'high') {
     return { cloudReasoningEffort: effort };
   }
