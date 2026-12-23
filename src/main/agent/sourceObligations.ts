@@ -6,6 +6,7 @@ import { captureFileVersion, sourceFileName } from '../store/fileVersionGuard';
 import { trackedRepairSource } from './repairSnapshot';
 import { sourceFile, type SourceObligations } from './sourceIntent';
 import { sourceSyntax } from './sourceSyntax';
+import { testScope, type SourceTestReport } from './sourceTestScope';
 import { fileVersion } from './taskChecks';
 import { assertTaskPath } from './taskPath';
 
@@ -125,28 +126,15 @@ function resultMatches(target: Target, baseline: SourceBaseline, syntax: ReturnT
   );
 }
 
-/** Require a named pass in the current runner's report. Exit code, shell
- * command echoes, comments, skips and duplicate titles cannot prove coverage. */
-function passedTitles(report: string) {
-  const titles = new Map<string, number>();
-  for (const line of report.split(/\r?\n/u)) {
-    const pass = /^\s*(?:ok\s+\d+\s*-\s*|[✔✓]\s+|--- PASS:\s+)(.+?)\s*$/u.exec(line);
-    if (!pass || /#\s*(?:skip|todo)\b/iu.test(line)) continue;
-    const name = pass[1].replace(/\s+(?:\([\d.]+\s*m?s\)|[\d.]+\s*m?s)$/u, '').trim();
-    titles.set(name, (titles.get(name) ?? 0) + 1);
-  }
-  return titles;
-}
-
 export function assessSourceObligations(
   plan: SourceObligations,
   workspace: string,
   outputs: readonly FileOutputCheck[],
   verified: ReadonlySet<string>,
-  testOutput?: string
+  testReports?: readonly SourceTestReport[]
 ): RequirementResult[] {
   const changes = new Set<string>();
-  const added: string[] = [];
+  const added: Array<{ file: string; name: string }> = [];
   let preserved = true;
   const matched = new Set<Target>();
   const occurrences = new Map<string, number>();
@@ -179,7 +167,9 @@ export function assessSourceObligations(
         }
         if (fresh.size > before.tests.length && keptNames) {
           const previous = new Set(before.tests);
-          added.push(...syntax.names.filter((name) => name && !previous.has(digest(name))));
+          for (const name of syntax.names) {
+            if (name && !previous.has(digest(name))) added.push({ file: output.path, name });
+          }
         }
       } else if (
         !plan.targets.length ||
@@ -229,9 +219,11 @@ export function assessSourceObligations(
         ? '未核验到新增的具名测试与断言。仅运行已有测试不算新增用例。'
         : '原测试缺失、重名或内容有变动，无法确认保留了原有用例。'
     );
-    if (testOutput !== undefined) {
-      const titles = passedTitles(testOutput);
-      const unverified = added.filter((title) => titles.get(title) !== 1 || occurrences.get(title) !== 1);
+    if (testReports !== undefined) {
+      const reports = testReports.map((report) => testScope(workspace, report));
+      const unverified = added.filter(
+        ({ file, name }) => occurrences.get(name) !== 1 || !reports.some((includes) => includes?.(file, name))
+      );
       check(
         '执行新增测试用例',
         preserved && added.length > 0 && !unverified.length,
@@ -241,7 +233,7 @@ export function assessSourceObligations(
             ? '本轮测试记录未能唯一确认通过 ' +
               unverified
                 .slice(0, 4)
-                .map((title) => title.slice(0, 80))
+                .map(({ file, name }) => path.relative(workspace, file) + ' · ' + name.slice(0, 80))
                 .join('、')
             : '尚无可核对的新增用例。'
       );

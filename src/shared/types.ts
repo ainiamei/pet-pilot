@@ -531,6 +531,10 @@ export interface TaskCheckpoint {
   };
   handedOffFields?: { fillId: string; labels: string[]; required: string[]; revisions: string[] };
   handedOffReceipts?: Array<{ receipt: string; submit?: boolean }>;
+  weChatTarget?: import('./imDispatch').WeChatTarget;
+  /** A paste may have reached this editor. Never paste again during recovery. */
+  weChatDraft?: WeChatDispatch;
+  desktopPermission?: import('./desktopAccess').DesktopPermissionIssue;
   weChatDispatch?: WeChatDispatch;
   imDispatches?: ImDispatchRecord[];
   requirements?: TaskRequirements;
@@ -963,6 +967,8 @@ export interface DisplayInfo {
 }
 
 export interface SystemPermissions {
+  /** The native query failed or returned an invalid payload. No denial was observed. */
+  unavailable?: boolean;
   platform: 'darwin' | 'win32' | 'linux';
   accessibility: boolean;
   screenRecording: boolean;

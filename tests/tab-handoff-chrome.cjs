@@ -548,13 +548,35 @@ async function checkFieldTarget(tab, command, devtools, origin, { readTabPage, T
     assert.match(replaced.reason, /编号/);
     assert.doesNotMatch(JSON.stringify(replaced), /A-88|其他订单状态/);
     assert.ok(replaced.checks.every((check) => !check.passed));
+    await page("document.querySelector('#delivery').parentElement.cells[0].textContent = 'A-17'");
+    const visible = await ask('请读取当前标签页的订单号');
+    assert.equal(visible.content, '订单号：A-17');
+    await page(`(()=>{
+      const grid = document.querySelector('table');
+      grid.replaceWith(grid.cloneNode(true));
+      document.querySelector('#delivery').textContent='另一业务状态';
+    })()`);
+    const switched = await ask('那它的状态呢？');
+    assert.match(switched.reason, /来源/);
+    assert.doesNotMatch(JSON.stringify(switched), /另一业务状态/);
+    assert.ok(!switched.checks.some((check) => check.passed));
+    await page(
+      `document.body.insertAdjacentHTML('beforeend','<div id="separate-details"><article><p>工单号：K-71</p></article><article><p>区域：其它工区</p></article></div>')`
+    );
+    const split = await ask('请读取当前标签页的工单号和区域');
+    assert.ok(split.reason);
+    assert.doesNotMatch(JSON.stringify(split), /K-71|其它工区/);
     assert.deepEqual(await page('window.events'), { click: 0, submit: 0, input: 0, change: 0 });
   } finally {
+    await page("document.getElementById('separate-details')?.remove()");
     await page("document.querySelectorAll('tbody tr:nth-child(n+3)').forEach(row => row.hidden = false)");
     await page("document.querySelector('#delivery').parentElement.cells[0].textContent = 'A-17'");
     await page("document.querySelector('#delivery').textContent = '已发货'");
   }
   console.log('PASS field follow-ups refresh an order but reject a replacement in the same DOM row');
+  console.log(
+    'PASS a cloned grid with identical keys and distinct detail cards cannot supply a verified answer'
+  );
 }
 
 async function checkReadOnly(tab, command, devtools, switchTabs) {
@@ -577,6 +599,7 @@ async function checkReadOnly(tab, command, devtools, switchTabs) {
     assert.equal(result.readId, undefined, reason);
     assert.equal(result.readLines, undefined, reason);
     assert.equal(result.readTables, undefined, reason);
+    assert.equal(result.readSources, undefined, reason);
     assert.equal(result.followId, undefined, reason);
     return result;
   };
@@ -607,6 +630,9 @@ async function checkReadOnly(tab, command, devtools, switchTabs) {
   assert.equal(confirmed.readId, first.readId);
   assert.deepEqual(confirmed.readLines, first.readLines);
   assert.deepEqual(confirmed.readTables, first.readTables);
+  assert.equal(first.readSources.length, first.readLines.length);
+  assert.deepEqual(confirmed.readSources, first.readSources);
+  assert.equal(new Set(first.readSources.slice(offset, offset + 3)).size, 1);
   assert.match(confirmed.followId, uuid);
   assert.notEqual(confirmed.followId, first.readId);
   assert.doesNotMatch(JSON.stringify(confirmed), /excluded-/);
@@ -649,6 +675,26 @@ async function checkReadOnly(tab, command, devtools, switchTabs) {
   await reject(ticket.followId, 'An intervening click consumes the association', follow);
   console.log('PASS a follow-up reads updated values, rotates its association and cannot authorize a click');
 
+  await page(`document.body.insertAdjacentHTML('beforeend', \`<section id="sources">
+    <div><p>详情甲：甲</p><p>详情乙：乙</p></div><div><p>详情丙：丙</p></div>
+    <dl><dt>详情丁</dt><dd>丁</dd></dl><dl><dt>详情戊</dt><dd>戊</dd></dl>
+    <table><tr><th scope="row">详情己</th><td>己</td></tr></table>
+    <table><tr><th scope="row">详情庚</th><td>庚</td></tr></table>
+  </section>\`)`);
+  try {
+    const view = await start();
+    const ids = [...'甲乙丙丁戊己庚'].map(
+      (key) => view.readSources[view.readLines.indexOf('详情' + key + '：' + key)]
+    );
+    for (const id of ids) assert.match(id, uuid);
+    assert.equal(ids[0], ids[1]);
+    assert.equal(new Set(ids).size, 6);
+  } finally {
+    await page("document.getElementById('sources')?.remove()");
+  }
+  const oldGrid = await start();
+  await page("document.querySelector('table').replaceWith(document.querySelector('table').cloneNode(true))");
+  await reject(oldGrid.readId, 'Even an identical table replacement invalidates a readback');
   const baseline = await start();
   assert.notEqual(baseline.readId, first.readId);
   const click = await command(tab, {

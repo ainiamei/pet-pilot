@@ -19,6 +19,7 @@ import { useVisibleResults } from './useVisibleResults';
 import { WindowedMessage } from './WindowedMessage';
 import { useChatFind, type TranscriptJump } from './ChatFind';
 import { HunkApprovalModal } from './HunkApprovalModal';
+import { DesktopPermissionRecovery } from './DesktopPermissionRecovery';
 import { DeliveryChecks } from './DeliveryChecks';
 import { ProjectChecks } from './ProjectChecks';
 import { extractPatchBlockFromMessage } from '../../../shared/patchProposal';
@@ -466,6 +467,8 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const checkpoint = currentSession?.checkpoint;
   const pendingPatch = checkpoint?.recentActions?.at(-1)?.patch;
   const resumeTarget = desktopAvailable ? resumeMessage(currentSession, model.backgroundTasks ?? []) : undefined;
+  const showDesktopRecovery = Boolean(resumeTarget && !turnRunning && checkpoint?.desktopPermission &&
+    (checkpoint.weChatTarget || checkpoint.weChatDispatch) && model.permissions.platform === 'darwin');
   const reviewState = resumeTarget && currentSession ? reviewProgressFor(currentSession) : undefined;
 
   const resume = async () => {
@@ -637,10 +640,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       {!desktopAvailable && (
         <div className="workbench-context-note" role="status">网页界面预览。任务执行和受控浏览器在 PetPilot 桌面 App 中可用。</div>
       )}
-      {desktopAvailable && model.permissions.platform === 'darwin' && (!model.permissions.accessibility || !model.permissions.screenRecording) && (
+      {desktopAvailable && !showDesktopRecovery && model.permissions.platform === 'darwin' && (!model.permissions.accessibility || !model.permissions.screenRecording) && (
         <div className="workbench-context-note desktop-permission-note">
           <span role="status">
-            桌面操作需要{[!model.permissions.accessibility && '辅助功能', !model.permissions.screenRecording && '屏幕录制'].filter(Boolean).join('和')}权限
+            {model.permissions.unavailable ? '暂时无法检测桌面权限' :
+              '桌面操作需要' + [!model.permissions.accessibility && '辅助功能', !model.permissions.screenRecording && '屏幕录制'].filter(Boolean).join('和') + '权限'}
           </span>
           <button type="button" className="link-btn" onClick={model.openPermissionSettings}>管理权限</button>
         </div>
@@ -934,11 +938,14 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                         } catch (error) { flashBanner((error as Error).message); }
                       }}>打开检查点网页</button>
                     )}
-                    <button type="button" className="btn btn-ghost" disabled={resuming} onClick={resume}>
+                    {showDesktopRecovery ? (
+                      <DesktopPermissionRecovery key={msg.id} checkpoint={checkpoint} update={model.setPermissions}
+                        settings={model.openPermissionSettings} resume={resume} resuming={resuming} />
+                    ) : <button type="button" className="btn btn-ghost" disabled={resuming} onClick={resume}>
                       {checkpoint.weChatDispatch || checkpoint.imDispatches?.some((entry) => !entry.verified)
-                        ? '核对原发送记录' : reviewState ? '核对并继续批注' : pendingPatch ? '核对文件并继续' :
+                        ? '核对原发送记录' : checkpoint.weChatDraft ? '核对原草稿' : reviewState ? '核对并继续批注' : pendingPatch ? '核对文件并继续' :
                           msg.runStatus === 'awaiting_user' ? '我已处理，继续任务' : '从检查点继续'}
-                    </button>
+                    </button>}
                   </div>
                 )}
                 {!msg.inherited && msg.requiresForegroundApproval && !turnRunning && latestTurn?.id === msg.id &&

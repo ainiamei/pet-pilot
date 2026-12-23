@@ -33,7 +33,39 @@ function javascript(file: string, text: string) {
         : printer.printNode(ts.EmitHint.Expression, expr, tree)
     );
   }
-  function visit(node: ts.Node, disabled: boolean) {
+  // An enabled callback is required for execution evidence. A same-named
+  // test elsewhere can pass even when this registration is disabled.
+  function inactiveOptions(args: readonly ts.Expression[]) {
+    if (args.length < 3) return false;
+    const options = args[1];
+    if (!ts.isObjectLiteralExpression(options)) return true;
+    return options.properties.some((property) => {
+      if (
+        !ts.isPropertyAssignment(property) ||
+        (!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name))
+      )
+        return true;
+      return (
+        /^(?:skip|todo|only|fixme)$/u.test(property.name.text) &&
+        property.initializer.kind !== ts.SyntaxKind.FalseKeyword
+      );
+    });
+  }
+  function visit(node: ts.Node, disabled: boolean, testCallback = false) {
+    if (ts.isFunctionLike(node) && !testCallback) disabled = true;
+    let registerChildren = false;
+    if (
+      ts.isIfStatement(node) ||
+      ts.isConditionalExpression(node) ||
+      ts.isSwitchStatement(node) ||
+      (ts.isBinaryExpression(node) &&
+        [
+          ts.SyntaxKind.AmpersandAmpersandToken,
+          ts.SyntaxKind.BarBarToken,
+          ts.SyntaxKind.QuestionQuestionToken
+        ].includes(node.operatorToken.kind))
+    )
+      disabled = true;
     if (
       ts.isImportDeclaration(node) &&
       ts.isStringLiteral(node.moduleSpecifier) &&
@@ -47,7 +79,11 @@ function javascript(file: string, text: string) {
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
       const nested = ts.isPropertyAccessExpression(callee);
-      if (nested && /^(?:skip|todo|fixme)$/u.test(callee.name.text)) disabled = true;
+      if (nested && /^(?:skip|todo|fixme|only)$/u.test(callee.name.text)) disabled = true;
+      if (ts.isIdentifier(callee) && /^(?:describe|suite)$/u.test(callee.text)) {
+        registerChildren = true;
+        if (inactiveOptions(node.arguments)) disabled = true;
+      }
       if (testModule.test(moduleName(node))) suite = true;
       if (
         (ts.isIdentifier(callee) && calls.has(callee.text)) ||
@@ -55,6 +91,8 @@ function javascript(file: string, text: string) {
         (nested && /^(?:Deno|t)$/u.test(callee.expression.getText(tree)) && callee.name.text === 'test')
       ) {
         suite = true;
+        registerChildren = true;
+        if (inactiveOptions(node.arguments)) disabled = true;
         const [title] = node.arguments;
         const callback = node.arguments.at(-1);
         if (
@@ -99,7 +137,9 @@ function javascript(file: string, text: string) {
       !ts.isFunctionExpression(node.right)
     )
       collectResult(node.right);
-    ts.forEachChild(node, (child) => visit(child, disabled));
+    ts.forEachChild(node, (child) =>
+      visit(child, disabled, registerChildren && ts.isCallExpression(node) && node.arguments.at(-1) === child)
+    );
   }
   visit(tree, false);
   return { code, suite, names, values, testBodies };

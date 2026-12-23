@@ -1,3 +1,5 @@
+import { desktopPermissionNotice } from '../../shared/desktopAccess';
+import { checkDesktopAccess } from './desktopAccess';
 import { execFile } from 'node:child_process';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -151,21 +153,8 @@ async function focusAndReadMacApp(
   pinnedBundle?: string
 ): Promise<{ ok: true; bundleId: string; frame: WindowText } | { ok: false; detail: string }> {
   const spec = APP_BUNDLE_CANDIDATES[appId];
-  if (driver.checkPermissions) {
-    const perms = await driver.checkPermissions().catch(() => undefined);
-    if (perms && perms.platform === 'darwin' && (!perms.accessibility || !perms.screenRecording)) {
-      const missing = [
-        !perms.accessibility ? '「辅助功能」' : '',
-        !perms.screenRecording ? '「屏幕录制」' : ''
-      ]
-        .filter(Boolean)
-        .join('和');
-      return {
-        ok: false,
-        detail: `操控${spec.label}需要 macOS ${missing}权限。请先点击工作台顶部的「🚀 一键安装至 /Applications」并在系统设置中开启授权。`
-      };
-    }
-  }
+  const issue = await checkDesktopAccess(driver);
+  if (issue) return {ok: false, detail: desktopPermissionNotice(issue) + '请在「设置 → 权限与安全」检查后再继续。'};
 
   let focusedBundle = '';
   for (const candidate of spec.bundles) {

@@ -2114,6 +2114,44 @@ module.exports = function registerQuotedRechecks({
     ]);
   });
 
+  test('18. failed local patch requires fresh source before an exact edit and one verified recheck', async ({
+    browser
+  }) => {
+    const run = await fixture(browser);
+    const badPatch = tool('apply_patch', {
+      patch:
+        '*** Begin Patch\n*** Update File: answer.cjs\n@@\n-module.exports = 99;\n+module.exports = 42;\n*** End Patch'
+    });
+    const offers = [];
+    const capture = (next) => (_messages, tools) => {
+      offers.push(tools.map((item) => item.function.name));
+      return next;
+    };
+    const session = await run.repair([read, badPatch, capture(read), capture(edit(1, 42)), claim], {
+      ai: { modelMode: 'bundled' }
+    });
+    assert.deepEqual(offers[0], ['read_file']);
+    assert.ok(offers[1].includes('edit_file'));
+    assert.ok(!offers[1].includes('apply_patch'));
+    run.passed(session, '1\n42\n');
+    assert.equal(last(session).toolCalls.filter((item) => item.name === 'apply_patch').length, 1);
+  });
+
+  test('18. failed local patch loop pauses without more edits, duplicate checks or a success claim', async ({
+    browser
+  }) => {
+    const run = await fixture(browser);
+    const rejected = tool('apply_patch', { patch: 'bad patch' });
+    const result = await run.repair([read, ...Array(8).fill(rejected), edit(1, 42), claim], {
+      ai: { modelMode: 'bundled' }
+    });
+    run.unfinished(result, '1\n');
+    assert.equal(run.text('answer.cjs'), source(1) + '\n');
+    assert.ok(last(result).toolCalls.filter((item) => item.name === 'apply_patch').length <= 3);
+    assert.match(last(result).content, /连续|重复/);
+    assert.ok(result.checkpoint);
+  });
+
   test('18. quoted recheck runs the original command after an edit even if the model declares success', async ({
     browser
   }) => {

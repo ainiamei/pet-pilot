@@ -46,8 +46,9 @@ function fixture(prompt) {
     verified.add(file);
     return proof;
   }
-  function rows(output) {
-    return assessSourceObligations(plan, dir, JSON.parse(JSON.stringify(writes)), verified, output).map(
+  function rows(output, command = 'node --test') {
+    const reports = typeof output === 'string' ? [{ cwd: dir, command, output }] : output;
+    return assessSourceObligations(plan, dir, JSON.parse(JSON.stringify(writes)), verified, reports).map(
       (row) => row.passed
     );
   }
@@ -246,4 +247,86 @@ test('duplicate test titles across files are ambiguous even with one matching pa
   change('a.test.ts', null, suite('same'));
   change('b.test.ts', null, suite('same'));
   assert.deepEqual(rows('ok 1 - same'), [true, false]);
+});
+
+test('a test pass must be for the edited file in the same command and project', () => {
+  const { dir, change, rows } = fixture('补充测试并运行 npm test。');
+  const ok = 'ok 1 - zero type';
+  change('new/a.test.cjs', null, suite('zero type'));
+  const report = (command, output) => ({ command, output, cwd: dir });
+  assert.deepEqual(
+    rows([report('node --test old/b.test.cjs', ok), report('node --test new/a.test.cjs', 'ok 1 - previous')]),
+    [true, false]
+  );
+  assert.deepEqual(
+    rows([report('node --test new/a.test.cjs', ok), report('node --test old/b.test.cjs', ok)]),
+    [true, true]
+  );
+  for (const command of [
+    'node --test old/*.test.cjs',
+    'node --test --test-name-pattern=old',
+    'node --test && echo ok',
+    'node --test ../new/a.test.cjs',
+    'node --test --test-skip-pattern zero'
+  ]) {
+    assert.deepEqual(rows(ok, command), [true, false], command);
+  }
+  for (const command of [
+    'node --test',
+    'node --test ./new/a.test.cjs',
+    'node --test new/*.test.cjs',
+    'node --test "new/**/*.test.cjs"',
+    'node --test --test-reporter tap new/a.test.cjs'
+  ]) {
+    assert.deepEqual(rows(ok, command), [true, true], command);
+  }
+  assert.deepEqual(rows(ok + ' # SKIP\nok 2 - zero type'), [true, false]);
+});
+
+test('default Node discovery differs from explicitly selecting a file or following a script alias', () => {
+  const { dir, change, rows } = fixture('补充测试并运行 npm test。');
+  change('spec/billing cases.cjs', null, suite('quantity'));
+  const log = 'ok 1 - quantity';
+  const script = (test, extra = {}) => {
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ scripts: { test, ...extra } }));
+    return rows(log, 'npm test');
+  };
+  assert.deepEqual(rows(log), [true, false]);
+  assert.deepEqual(script('npm run unit', { unit: 'node --test "spec/billing cases.cjs"' }), [true, true]);
+  assert.deepEqual(script('node --test spec/*.cjs'), [true, true]);
+  assert.deepEqual(script('node --test spec/*.cjs', { pretest: 'node --test old.cjs' }), [true, false]);
+  assert.deepEqual(script('npm run unit', { unit: 'npm test' }), [true, false]);
+  assert.deepEqual(script('node --test other/*.cjs'), [true, false]);
+  assert.deepEqual(script('node --test "$TARGET"'), [true, false]);
+});
+
+test('a disabled registration cannot borrow another passing test with the same name', () => {
+  for (const body of [
+    "test('case', {skip:true},()=>assert(true));",
+    "test('case', {todo:'later'},()=>assert(true));",
+    "describe('billing', {skip:true},()=>test('case',()=>assert(true)));",
+    "describe.skip('billing',()=>test('case',()=>assert(true)));",
+    "function hidden(){test('case',()=>assert(true));}",
+    "if (false) test('case',()=>assert(true));"
+  ]) {
+    const { change, rows } = fixture('补充测试并运行 npm test。');
+    change('name.test.cjs', null, body);
+    assert.deepEqual(rows('ok 1 - case'), [false, false], body);
+  }
+  const { change, rows } = fixture('补充测试并运行 npm test。');
+  change('name.test.cjs', null, "describe('billing',()=>test('case',{skip:false},()=>assert(true)));");
+  assert.deepEqual(rows('ok 1 - case'), [true, true]);
+});
+
+test('verbose Jest and Vitest reports must identify the correct suite', () => {
+  const { change, rows } = fixture('新增测试');
+  change('components/a.spec.ts', null, "it('new',()=>expect(1).toBe(1));");
+  for (const file of ['components/a.spec.ts', 'other/a.spec.ts']) {
+    const expected = file.startsWith('components/');
+    assert.deepEqual(rows('PASS ' + file + '\n  ✓ new (5 ms)', 'npx jest --verbose'), [true, expected]);
+    assert.deepEqual(rows(' ✓ ' + file + ' > new 11ms', 'npx vitest run --reporter verbose'), [
+      true,
+      expected
+    ]);
+  }
 });

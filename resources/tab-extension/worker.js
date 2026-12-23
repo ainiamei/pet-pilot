@@ -180,6 +180,8 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     state.refs.clear();
     return readPage();
   }
+  const detailGroups =
+    'article,section,main,li,fieldset,[role=article i],[role=region i],[role=group i],[role=listitem i],[data-record-id]';
   if (command.readOnly !== undefined || command.readId !== undefined || command.followId !== undefined) {
     state.refs.clear();
     const checking = command.readId !== undefined;
@@ -215,14 +217,47 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     )
       return refused('原只读记录已失效，请回到授权标签页重新读取。');
 
-    const snapshot = readBody();
+    // Share opaque source labels only along this two-read/follow-up chain.
+    // Keep DOM references and business captions in Chrome's isolated world.
+    const previous = (checking ? priorRead : following ? priorFollow : undefined)?.sources;
+    const sources = new WeakMap();
+    const sourceTitle = (node) =>
+      node && [
+        node.id,
+        node.getAttribute('data-record-id'),
+        node.getAttribute('aria-label'),
+        node.getAttribute('aria-labelledby'),
+        node
+          .getAttribute('aria-labelledby')
+          ?.split(/\s+/)
+          .map((id) => document.getElementById(id)?.innerText),
+        node.caption?.innerText,
+        node.querySelector(':scope > :is(h1,h2,h3,h4,h5,h6,[role=heading i])')?.innerText
+      ];
+    const sourceId = (node) => {
+      if (sources.has(node)) return sources.get(node).id;
+      const old = previous?.get(node);
+      const region = node.parentElement?.closest(detailGroups);
+      const title = JSON.stringify([sourceTitle(node), sourceTitle(region)]);
+      const id =
+        old && old.parent === node.parentElement && old.region === region && old.title === title
+          ? old.id
+          : crypto.randomUUID();
+      sources.set(node, { id, title, parent: node.parentElement, region });
+      return id;
+    };
+    const snapshot = readBody(undefined, sourceId);
     if (snapshot.blocked) return snapshot;
-    const { text, readTables } = snapshot;
+    const { text, readTables, readSources } = snapshot;
     if (checking) {
-      if (priorRead.text !== text || JSON.stringify(priorRead.readTables) !== JSON.stringify(readTables))
+      if (
+        priorRead.text !== text ||
+        JSON.stringify(priorRead.readTables) !== JSON.stringify(readTables) ||
+        JSON.stringify(priorRead.readSources) !== JSON.stringify(readSources)
+      )
         return refused('页面正文或表格已改变，请重新读取。');
       const followId = crypto.randomUUID();
-      state.follow = { id: followId, url: location.href, accounts, expires: Date.now() + 600_000 };
+      state.follow = { id: followId, url: location.href, accounts, sources, expires: Date.now() + 600_000 };
       return { ...snapshot, readId: priorRead.id, followId };
     }
     const readId = crypto.randomUUID();
@@ -233,6 +268,8 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       accounts,
       text,
       readTables,
+      readSources,
+      sources,
       expires: Date.now() + 90_000
     };
     return { ...snapshot, readId, ...(following && { followId: priorFollow.id }) };
@@ -257,7 +294,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     );
   }
 
-  function readBody(pager) {
+  function readBody(pager, sourceId) {
     // Keep rendered body text separate from the title, control descriptions
     // and form values used by the interactive snapshot.
     const excluded =
@@ -276,15 +313,19 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       node !== pager && !labels.has(node.id) && !node.matches(excluded) && rendered(node);
     const readLines = [];
     const readTables = [];
+    const readSources = [];
     let headerSize = 0;
     let length = 0;
     let overflow = false;
-    const add = (value) => {
+    const add = (value, owner) => {
       const line = normalize(value);
       if (!line || /@[tb]\d+\b|[\u200b\u202a-\u202e\u2066-\u2069]/iu.test(line)) return;
       length += line.length + (readLines.length ? 1 : 0);
       if (line.length > 500 || readLines.length >= 120 || length > 14000) overflow = true;
-      else readLines.push(line);
+      else {
+        readLines.push(line);
+        if (sourceId) readSources.push(sourceId(owner));
+      }
     };
     // Do not reduce a partially hidden or interactive cell to a different
     // value. Reject ambiguous column mappings, including merged cells.
@@ -346,7 +387,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         for (const entry of entries) {
           if (overflow) return;
           const [name, value] = values(entry);
-          if (captionKey(name) && value) add(captionKey(name) + '：' + value);
+          if (captionKey(name) && value) add(captionKey(name) + '：' + value, node);
         }
         return;
       }
@@ -406,7 +447,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         });
         if (paginating && parts.length !== headers.length) complete = false;
         const before = readLines.length;
-        if (parts.length) add(parts.join(' | '));
+        if (parts.length) add(parts.join(' | '), node);
         if (readLines.length === before) complete = false;
       }
       const count = readLines.length - start;
@@ -426,15 +467,28 @@ async function operate(command, origin, epoch, navigation, sessionId) {
         if (overflow || term.tagName !== 'DT' || detail?.tagName !== 'DD') return;
         const name = captionKey(field(term, node));
         const value = field(detail, node);
-        if (name && value) add(name + '：' + value);
+        if (name && value) add(name + '：' + value, node);
       }
     };
     let pending = '';
+    let owner;
     let incomplete = false;
     const flush = () => {
-      if (!incomplete) add(pending);
+      if (!incomplete && pending) add(pending, owner);
       pending = '';
+      owner = undefined;
       incomplete = false;
+    };
+    const append = (text, node) => {
+      if (sourceId && text.trim()) {
+        // Group sibling lines of a detail card, but keep distinct wrappers
+        // separate even when the page uses plain divs for its records.
+        const block = node.closest('p,div,pre,' + detailGroups);
+        const container = (block?.matches(detailGroups) ? block : block?.parentElement) || document.body;
+        if (owner && owner !== container) incomplete = true;
+        owner = container;
+      }
+      pending += text;
     };
     const visit = (node, depth) => {
       if (depth > 128) {
@@ -461,9 +515,9 @@ async function operate(command, origin, epoch, navigation, sessionId) {
           for (const [index, part] of child.data.split('\n').entries()) {
             if (overflow) return;
             if (index) flush();
-            pending += part;
+            append(part, node);
           }
-        } else pending += child.data;
+        } else append(child.data, node);
       }
       if (block) flush();
     };
@@ -471,7 +525,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
     flush();
     if (overflow) return refused('可见正文超出只读核验范围，请先缩小页面结果范围。');
     if (!readLines.length) return refused('没有可独立核验的可见正文。');
-    return { text: readLines.join('\n'), readLines, readTables };
+    return { text: readLines.join('\n'), readLines, readTables, ...(sourceId && { readSources }) };
   }
 
   // Page numbers come from the rendered pager, never from body prose, a URL,

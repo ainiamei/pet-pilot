@@ -141,6 +141,7 @@ export async function readTabPage(
         current.text !== first.text ||
         JSON.stringify(current.range) !== JSON.stringify(first.range) ||
         JSON.stringify(current.readTables) !== JSON.stringify(first.readTables) ||
+        JSON.stringify(current.readSources) !== JSON.stringify(first.readSources) ||
         (followId && (!current.followId || current.followId === followId))
       )
         return reject(followId ? expired : changed);
@@ -164,9 +165,23 @@ export async function readTabPage(
         index++;
         continue;
       }
-      const answer = reviewPage(lookup, current.readLines, current.readTables, origin, options?.spreadsheet);
+      const answer = reviewPage(
+        lookup,
+        current.readLines,
+        current.readTables,
+        origin,
+        options?.spreadsheet,
+        0,
+        current.readSources
+      );
       if (current.followId && !answer.reason && answer.checks.some((row) => row.pageSource)) {
-        const next = continuation(lookup, answer.checks, current.readLines, current.readTables);
+        const next = continuation(
+          lookup,
+          answer.checks,
+          current.readLines,
+          current.readTables,
+          current.readSources
+        );
         if (next) remember?.(next, current.followId);
       }
       return answer;
@@ -181,7 +196,15 @@ export async function readTabPage(
     first = current;
     // A change during approval must invalidate the confirmation read.
     if (index === 1 && options?.beforeConfirmation) {
-      const preview = reviewPage(lookup, first.readLines, first.readTables, origin, true);
+      const preview = reviewPage(
+        lookup,
+        first.readLines,
+        first.readTables,
+        origin,
+        true,
+        0,
+        first.readSources
+      );
       if (pages && preview.reason) return reject(preview.reason);
       if (pages || preview.matrix)
         await options.beforeConfirmation(

@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import * as path from 'path';
 import { promisify } from 'util';
 import { DeterministicMacroStep, DisplayInfo, MacSystemPermission, SystemPermissions } from '../../shared/types';
+import { macSystemPermissions } from '../../shared/desktopAccess';
 import { recognizeOfflineText } from '../models/offlineOcr';
 import { exactImageDigits, hasConflictingImageDigits } from '../models/imageDigits';
 import { nativeDigitEvidence } from '../models/ocrEvidence';
@@ -288,16 +289,9 @@ export class OSDriver {
       return { platform, accessibility: true, screenRecording: true };
     }
     try {
-      const out = await this.runNative(['permissions']);
-      const parsed = JSON.parse(out);
-      return {
-        platform,
-        accessibility: Boolean(parsed.accessibility),
-        screenRecording: Boolean(parsed.screenRecording),
-        inputMonitoring: Boolean(parsed.inputMonitoring)
-      };
+      return macSystemPermissions(JSON.parse(await this.runNative(['permissions'])));
     } catch {
-      return { platform, accessibility: false, screenRecording: false };
+      return macSystemPermissions(undefined);
     }
   }
 

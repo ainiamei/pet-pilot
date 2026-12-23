@@ -9,6 +9,7 @@ import type {
 } from '../../shared/types';
 import type { TerminalDetailReader } from '../store/terminalDetails';
 import { linkedCheckOutput, priorEdits } from './projectEvidence';
+import type { SourceTestReport } from './sourceTestScope';
 import { assessSourceObligations, captureSourceBaseline, type SourceObligations } from './sourceObligations';
 
 // Do not use a passed test from an earlier revision. In particular, a green
@@ -20,8 +21,8 @@ function currentTests(
   details: TerminalDetailReader
 ) {
   const files = priorEdits(checkpoint);
-  const reports: string[] = [];
-  if (!files?.length || files.length !== checkpoint.fileOutputs?.length) return '';
+  const reports: SourceTestReport[] = [];
+  if (!files?.length || files.length !== checkpoint.fileOutputs?.length) return reports;
   for (const row of checks) {
     if (row.kind !== 'test' || row.status !== 'passed' || !row.logId) continue;
     const receipt = checkpoint.project?.receipts.find((r) => r.terminalLogId === row.logId);
@@ -37,8 +38,9 @@ function currentTests(
       continue;
     const log = linkedCheckOutput(session, receipt)?.log;
     if (!log?.messageId) continue;
+    const identity = { command: log.command, cwd: log.cwd };
     if (!log.detail) {
-      if (!log.output.includes('…（已省略中间输出）…')) reports.push(log.output);
+      if (!log.output.includes('…（已省略中间输出）…')) reports.push({ ...identity, output: log.output });
       continue;
     }
     if (!isTerminalDetail(log.detail) || log.detail.truncated) continue;
@@ -53,12 +55,12 @@ function currentTests(
         validDetailText(output.text) &&
         createHash('sha256').update(output.text).digest('hex') === log.detail.digest
       )
-        reports.push(output.text);
+        reports.push({ ...identity, output: output.text });
     } catch {
       // An expired full report cannot prove uniqueness of a test title.
     }
   }
-  return reports.join('\n');
+  return reports;
 }
 
 export class SourceReview {
@@ -90,6 +92,27 @@ export class SourceReview {
       verified,
       report
     );
+  }
+
+  /** Scheduling hint only. The regular final review still checks each file
+   * and the actual report after the command has run. */
+  readyForCheck() {
+    const files = this.checkpoint.fileOutputs;
+    const requirements = this.checkpoint.requirements;
+    if (
+      !this.plan.tests ||
+      !files?.length ||
+      !requirements ||
+      requirements.effects.length ||
+      requirements.deliveries?.length ||
+      requirements.minimumOutputs > files.length ||
+      requirements.outputs.some((required) => !files.some((file) => file.path === required.path)) ||
+      this.checkpoint.removedFiles?.length ||
+      this.checkpoint.workflow
+    )
+      return false;
+    const rows = this.assess(files, []);
+    return rows.length > 0 && rows.every((row) => row.passed);
   }
 
   correction(missing: readonly string[]) {

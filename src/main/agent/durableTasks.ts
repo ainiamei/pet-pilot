@@ -123,7 +123,14 @@ function validPromptOwner(input: Partial<TaskInput>) {
 
 function safeAutomaticRetry(job: StoredTask, checkpoint: AgentSession['checkpoint']) {
   // A new process cannot inherit the original browser grant or a pending approval.
-  if (checkpoint?.pageExport) return false;
+  if (
+    checkpoint?.pageExport ||
+    checkpoint?.weChatTarget ||
+    checkpoint?.weChatDraft ||
+    checkpoint?.weChatDispatch ||
+    checkpoint?.desktopPermission
+  )
+    return false;
   if (!job.promptIdentity || !checkpoint) return !checkpoint?.actionAttempted;
   // An external action may already have its own journal entry when the
   // generic attempt flag has not yet been updated. Require a read-only state.

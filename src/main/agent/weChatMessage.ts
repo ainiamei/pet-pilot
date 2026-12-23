@@ -1,3 +1,5 @@
+import { desktopPermissionNotice, type DesktopPermissionIssue } from '../../shared/desktopAccess';
+import { checkDesktopAccess } from './desktopAccess';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as path from 'node:path';
 import type { WeChatDispatch, WeChatFileDispatch } from '../../shared/imDispatch';
@@ -309,6 +311,7 @@ type Driver = Pick<
   Partial<Pick<OSDriver, 'pressVerifiedWindowEnter' | 'pasteVerifiedWindow' | 'pasteFilesNonDestructive' | 'checkPermissions'>>;
 
 export interface SendResult {
+  desktopPermission?: DesktopPermissionIssue;
   status: 'sent' | 'blocked' | 'uncertain';
   detail: string;
   candidates?: string[];
@@ -319,7 +322,8 @@ export async function openVerifiedWeChatConversation(
   recipient: string,
   driver: Driver,
   signal: AbortSignal,
-  markRead?: () => void
+  markRead?: () => void,
+  targetValid?: () => boolean
 ): Promise<
   | {
       ok: true;
@@ -327,23 +331,13 @@ export async function openVerifiedWeChatConversation(
       frame: WindowText;
       view: NonNullable<ReturnType<typeof conversation>>;
     }
-  | { ok: false; detail: string; candidates?: string[] }
+  | { ok: false; detail: string; candidates?: string[]; desktopPermission?: DesktopPermissionIssue }
 > {
-  if (driver.checkPermissions) {
-    const perms = await driver.checkPermissions().catch(() => undefined);
-    if (perms && perms.platform === 'darwin' && (!perms.accessibility || !perms.screenRecording)) {
-      const missing = [
-        !perms.accessibility ? '「辅助功能」' : '',
-        !perms.screenRecording ? '「屏幕录制」' : ''
-      ]
-        .filter(Boolean)
-        .join('和');
-      return {
-        ok: false,
-        detail: `当前正在运行的 PetPilot 实例尚未获得 macOS ${missing}授权（注意：若电脑上有多个旧打包版 PetPilot.app，系统设置里的旧开关不会对当前运行程序生效！请打开工作台「设置 → 系统授权」，点击「在访达中定位当前运行的 PetPilot.app」将其拖入系统隐私列表，然后点击「一键重启应用」即可永久生效）。`
-      };
-    }
-  }
+  const issue = await checkDesktopAccess(driver);
+  signal.throwIfAborted();
+  if (issue) return { ok: false, detail: desktopPermissionNotice(issue) + '完成授权后请返回原任务继续。', desktopPermission: issue };
+  const changed = { ok: false as const, detail: '联系人备注已变化，未填写消息。' };
+  if (targetValid && !targetValid()) return changed;
   const poll = async <T>(
     check: (frame: WindowText) => T | undefined | Promise<T | undefined>,
     timeoutMs = 3900
@@ -411,6 +405,7 @@ export async function openVerifiedWeChatConversation(
   if (!(await key('cmd+a'))) {
     return { ok: false, detail: '微信搜索框焦点已改变。' };
   }
+  if (targetValid && !targetValid()) return changed;
   await paste(recipient);
 
   let previousHit: { windowId: number; hit: OcrTextBlock } | undefined;
@@ -507,10 +502,13 @@ interface SendPartOptions {
   content: string;
   filePath?: string;
   prior?: DispatchProof;
+  prepared?: WeChatDispatch;
+  beforePaste?: (draft: WeChatDispatch) => void;
   // A caption must remain in the original chat, even when the file succeeded.
   boundTo?: DispatchProof;
   approve?: () => Promise<boolean>;
   markRead?: () => void;
+  targetValid?: () => boolean;
   beforeDispatch: (proof: DispatchProof) => void;
   forceOverwriteDraft?: boolean;
 }
@@ -527,7 +525,7 @@ async function sendWeChatPart(
   driver: Driver,
   signal: AbortSignal
 ): Promise<SendResult> {
-  const { recipient, content, filePath, prior, boundTo } = options;
+  const { recipient, content, filePath, prior, boundTo, prepared } = options;
   const blocked = (detail: string, candidates?: string[]): SendResult => ({
     status: 'blocked',
     detail,
@@ -577,9 +575,21 @@ async function sendWeChatPart(
   };
 
   let dispatched = Boolean(prior);
+  let writeBlocked: SendResult | undefined;
+  const checkWrite = async (draft = false): Promise<SendResult | undefined> => {
+    const issue = await checkDesktopAccess(driver);
+    signal.throwIfAborted();
+    const suffix = draft ? '未点击发送，请先核对微信中的草稿。' : '未发送。';
+    if (issue) return { ...blocked(desktopPermissionNotice(issue) + suffix), desktopPermission: issue };
+    if (options.targetValid && !options.targetValid()) return blocked('联系人备注已变化。' + suffix);
+  };
   try {
     signal.throwIfAborted();
     if (prior) {
+      const issue = await checkDesktopAccess(driver);
+      signal.throwIfAborted();
+      if (issue) return { ...uncertain, desktopPermission: issue,
+        detail: desktopPermissionNotice(issue) + '继续时只核对原发送记录，不会重发。' };
       await driver.focusMacBundle(bundle);
       return await verify(prior);
     }
@@ -589,21 +599,44 @@ async function sendWeChatPart(
     if (!recipient.trim() || !content.trim()) return blocked('请提供收件人和完整的发送内容。');
 
     let frame: WindowText;
-    if (boundTo) {
+    if (prepared) {
+      if (filePath || prepared.recipient !== recipient || prepared.text !== content ||
+          typeof prepared.heading !== 'string' || !prepared.heading ||
+          !Number.isSafeInteger(prepared.previousCount) || prepared.previousCount < 0) {
+        return blocked('原微信草稿记录与任务不一致，未发送。');
+      }
+      const issue = await checkWrite(true);
+      if (issue) return issue;
+      await driver.focusMacBundle(bundle);
+      const current = await read();
+      const view = current && boundConversation(current, recipient, prepared);
+      if (!current || !view) return blocked('原微信草稿窗口或联系人已变化，未发送。');
+      const count = outgoing(current, view.editorTop);
+      if (!view.drafts.length && count === prepared.previousCount + 1) {
+        const result = await verify(prepared);
+        if (result.status !== 'sent') return result;
+        return { status: 'sent', detail: `已核实「${recipient}」会话中有符合原草稿的新消息，本次没有再次发送。` };
+      }
+      if (count !== prepared.previousCount || !exactDraft(view.drafts, content))
+        return blocked('原微信草稿或会话记录已变化，未重新粘贴或发送。请在微信中核对。');
+      if (!options.approve)
+        return blocked('已保留微信中的原草稿。请在微信中确认发送，或在「权限与安全」开启逐条确认后继续。');
+      frame = current;
+    } else if (boundTo) {
       const current = await read();
       if (!current || !boundConversation(current, recipient, boundTo)) {
         return blocked('微信会话已变化，未填写附言。');
       }
       frame = current;
     } else {
-      const opened = await openVerifiedWeChatConversation(recipient, driver, signal, options.markRead);
-      if (!opened.ok) return blocked(opened.detail, opened.candidates);
+      const opened = await openVerifiedWeChatConversation(recipient, driver, signal, options.markRead, options.targetValid);
+      if (!opened.ok) return { ...blocked(opened.detail, opened.candidates), desktopPermission: opened.desktopPermission };
       frame = opened.frame;
     }
 
     let initial = conversation(frame, recipient);
     if (!initial) return blocked('微信会话未能核实。');
-    if (initial.drafts.length && !options.forceOverwriteDraft) {
+    if (!prepared && initial.drafts.length && !options.forceOverwriteDraft) {
       return blocked(`「${recipient}」会话输入框里已有未发送草稿。请先处理现有草稿后再试。`);
     }
 
@@ -612,7 +645,8 @@ async function sendWeChatPart(
     let baseline = outgoing(frame, initial.editorTop);
     if (filePath && options.approve) {
       if (!(await options.approve())) return blocked('已取消发送，未粘贴文件。');
-      signal.throwIfAborted();
+      const issue = await checkWrite();
+      if (issue) return issue;
       await driver.focusMacBundle(bundle);
       const current = await read();
       initial = current && boundConversation(current, recipient, target);
@@ -622,11 +656,17 @@ async function sendWeChatPart(
       }
     }
     const paste = async () => {
+      writeBlocked = await checkWrite();
+      if (writeBlocked) throw new Error(writeBlocked.detail);
       const current = await read();
       const view = current && boundConversation(current, recipient, target);
       if (!current || !view || (view.drafts.length && !options.forceOverwriteDraft) ||
           (filePath && attachmentVersion(filePath) !== identity)) {
         throw new Error('粘贴前微信目标、草稿或文件已变化。');
+      }
+      if (options.targetValid && !options.targetValid()) {
+        writeBlocked = blocked('联系人备注已变化，未粘贴消息。');
+        throw new Error(writeBlocked.detail);
       }
       if (filePath) {
         // Some clients send on paste. Persist the baseline before the first
@@ -636,6 +676,11 @@ async function sendWeChatPart(
         }
         options.beforeDispatch({ ...target, previousCount: baseline });
         dispatched = true;
+        signal.throwIfAborted();
+      }
+      if (!filePath && options.beforePaste) {
+        if (outgoing(current, view.editorTop) !== baseline) throw new Error('粘贴前会话记录已变化。');
+        options.beforePaste({ ...target, recipient, text: content, previousCount: baseline });
         signal.throwIfAborted();
       }
       const pasted = driver.pasteVerifiedWindow
@@ -650,18 +695,20 @@ async function sendWeChatPart(
       if (!pasted) throw new Error('微信窗口或剪贴板已变化。');
     };
 
-    if (!(await driver.clickWindowText(bundle, windowId, initial.editor.x, initial.editor.y))) {
-      return blocked('未能聚焦微信输入框。');
-    }
-    if (initial.drafts.length && options.forceOverwriteDraft &&
-        !(await driver.keyInWindow(bundle, windowId, 'cmd+a'))) {
-      return blocked('未能选中原有草稿。');
-    }
-    if (filePath) {
-      if (!driver.pasteFilesNonDestructive) return blocked('当前驱动不支持文件粘贴。');
-      await driver.pasteFilesNonDestructive([filePath], signal, paste);
-    } else {
-      await driver.pasteTextNonDestructive(content, signal, undefined, paste);
+    if (!prepared) {
+      if (!(await driver.clickWindowText(bundle, windowId, initial.editor.x, initial.editor.y))) {
+        return blocked('未能聚焦微信输入框。');
+      }
+      if (initial.drafts.length && options.forceOverwriteDraft &&
+          !(await driver.keyInWindow(bundle, windowId, 'cmd+a'))) {
+        return blocked('未能选中原有草稿。');
+      }
+      if (filePath) {
+        if (!driver.pasteFilesNonDestructive) return blocked('当前驱动不支持文件粘贴。');
+        await driver.pasteFilesNonDestructive([filePath], signal, paste);
+      } else {
+        await driver.pasteTextNonDestructive(content, signal, undefined, paste);
+      }
     }
 
     const checkDraft = (current: WindowText) => {
@@ -683,12 +730,16 @@ async function sendWeChatPart(
       if (!draft) return await verify({ ...target, previousCount: baseline });
     }
     if (!draft) return blocked('未能核实完整的微信草稿，已停止发送。');
+    if (options.beforePaste && outgoing(draft.frame, draft.view.editorTop) !== baseline) {
+      return blocked('微信草稿对应的会话记录有变化，未点击发送。');
+    }
     if (!filePath && options.approve) {
       baseline = Math.max(baseline, outgoing(draft.frame, draft.view.editorTop));
       if (!(await options.approve())) {
         return blocked('草稿已保留在微信输入框，未发送。');
       }
-      signal.throwIfAborted();
+      const issue = await checkWrite(true);
+      if (issue) return issue;
       await driver.focusMacBundle(bundle);
       const current = await read();
       draft = current && checkDraft(current);
@@ -721,7 +772,7 @@ async function sendWeChatPart(
   } catch {
     if (dispatched) return uncertain;
     signal.throwIfAborted();
-    return blocked('微信窗口连接中断或发送目标已变化，未发送。');
+    return writeBlocked ?? blocked('微信窗口连接中断或发送目标已变化，未发送。');
   }
 }
 
@@ -731,8 +782,11 @@ export async function sendWeChatMessage(
   signal: AbortSignal,
   options: {
     prior?: WeChatDispatch;
+    prepared?: WeChatDispatch;
+    beforePaste?: (draft: WeChatDispatch) => void;
     approve?: () => Promise<boolean>;
     markRead?: () => void;
+    targetValid?: () => boolean;
     beforeDispatch: (dispatch: WeChatDispatch) => void;
     forceOverwriteDraft?: boolean;
   }

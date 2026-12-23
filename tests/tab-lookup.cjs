@@ -70,6 +70,76 @@ test('the table schema cannot overlap, change column order or claim lines outsid
   assert.equal(pageObservation({ ...data, followId: readId, readTables: [table] }), undefined);
 });
 
+test('source labels cannot be reused for a second table, another record type or a read capability', () => {
+  const readId = randomUUID();
+  const first = randomUUID();
+  const second = randomUUID();
+  const base = { readId, readLines: lines, text: lines.join('\n'), readTables: [table] };
+  assert.deepEqual(pageObservation({ ...base, readSources: [first, second, second] })?.readSources, [
+    first,
+    second,
+    second
+  ]);
+  for (const readSources of [
+    null,
+    [first],
+    [first, second, first],
+    [first, second, 0],
+    ['new', second, second],
+    [first, first, first],
+    [readId, second, second]
+  ]) {
+    assert.equal(pageObservation({ ...base, readSources }), undefined);
+  }
+  const split = [
+    { ...table, count: 1 },
+    { ...table, count: 1, start: 2 }
+  ];
+  assert.equal(
+    pageObservation({ ...base, readTables: split, readSources: [first, second, second] }),
+    undefined
+  );
+  assert.equal(
+    pageObservation({ ...base, readSources: [first, second, second], followId: first }),
+    undefined
+  );
+});
+
+test('an identical readback from a different source cannot mint a continuation', async () => {
+  const readId = randomUUID();
+  const query = parseTabLookup('请读取当前标签页的单号和状态');
+  const readLines = ['单号：B-17', '状态：其它值'];
+  const shared = randomUUID(),
+    swapped = randomUUID();
+  const snapshot = { readId, readLines, readTables: [], text: readLines.join('\n') };
+  for (const [first, second] of [
+    [
+      [shared, shared],
+      [swapped, swapped]
+    ],
+    [[shared, shared], undefined],
+    [
+      [shared, swapped],
+      [shared, swapped]
+    ],
+    [undefined, undefined]
+  ]) {
+    const answer = await readTabPage(
+      query,
+      origin,
+      async (command) =>
+        command.readId
+          ? { ...snapshot, readSources: second, followId: randomUUID() }
+          : { ...snapshot, readSources: first },
+      AbortSignal.timeout(5000),
+      () => {},
+      () => assert.fail('unverified sources must not be remembered')
+    );
+    assert.ok(answer.reason);
+    assert.doesNotMatch(JSON.stringify(answer), /B-17|其它值/);
+  }
+});
+
 test('navigation metadata requires a complete table, a bounded counter and a fresh confirmation', () => {
   const readId = randomUUID();
   const advanceId = randomUUID();
@@ -194,14 +264,19 @@ function fieldConversation() {
   const context = new TabPageConversation();
   const session = { id: randomUUID(), messages: [] };
   let previous;
-  return async function ask(prompt, readLines, readTables = []) {
+  const detail = randomUUID();
+  const table = randomUUID();
+  return async function ask(prompt, readLines, readTables = [], source = table) {
     const query = context.resolve(session, origin, prompt, false);
     assert.ok(query, prompt);
     assert.doesNotMatch(JSON.stringify(query), /secret-42|note-51/);
     const id = randomUUID();
     const readId = randomUUID();
     const followId = randomUUID();
-    const snapshot = { readId, readLines, readTables, text: readLines.join('\n') };
+    const readSources = readLines.map(() => detail);
+    for (const [i, { start, count }] of readTables.entries())
+      readSources.fill(i ? randomUUID() : source, start, start + count);
+    const snapshot = { readId, readLines, readTables, readSources, text: readLines.join('\n') };
     let reads = 0;
     const answer = await readTabPage(
       query,
@@ -221,6 +296,7 @@ function fieldConversation() {
       (lookup, next) => context.remember(session.id, id, origin, lookup, next)
     );
     assert.equal(reads, 'clarification' in query ? 0 : 2);
+    for (const id of readSources) assert.ok(!JSON.stringify(answer).includes(id));
     previous = followId;
     session.messages.push({ id, role: 'assistant', requirements: answer.checks });
     return answer;
@@ -250,6 +326,45 @@ test('a detail view keeps the original identifier across live updates and severa
     const other = await ask('And its price?', [name + ': A-17', 'Price: 900']);
     assert.ok(other.reason, name);
     assert.doesNotMatch(JSON.stringify(other), /900|A-17/);
+  }
+});
+
+test('an old extension can answer an independent query but cannot authorize a source-free follow-up', async () => {
+  const context = new TabPageConversation();
+  const session = { id: randomUUID(), messages: [] };
+  const msg = randomUUID();
+  const query = context.resolve(session, origin, '请查一下设备 D-01 的电量', false);
+  const snapshot = { readId: randomUUID(), readLines: lines, text: lines.join('\n'), readTables: [table] };
+  const answer = await readTabPage(
+    query,
+    origin,
+    async (command) => (command.readId ? { ...snapshot, followId: randomUUID() } : snapshot),
+    AbortSignal.timeout(5000),
+    () => {},
+    (lookup, next) => context.remember(session.id, msg, origin, lookup, next)
+  );
+  assert.equal(answer.reason, '');
+  session.messages.push({ role: 'assistant', id: msg, requirements: answer.checks });
+  assert.match(context.resolve(session, origin, '那它的区域呢？', false).clarification, /重新指定/);
+});
+
+test('a source change cannot silently redirect a field or an explicit record after a sort', async () => {
+  const source = { start: 0, count: 1, headers, complete: true };
+  for (const prompt of [
+    '请读取当前标签页的设备号',
+    '请查一下设备 D-02 的区域',
+    '列出当前表格的设备号和区域'
+  ]) {
+    const ask = fieldConversation();
+    assert.equal((await ask(prompt, [lines[1]], [source])).reason, '');
+    const reordered = { ...source, count: 2, headers: [...headers].reverse() };
+    const changed = [lines[2], lines[1]].map((line) => line.split(' | ').reverse().join(' | '));
+    const latest = await ask('那它的电量呢？', changed, [reordered]);
+    assert.equal(latest.reason, '', prompt);
+    assert.match(latest.content, /51%/);
+    const replaced = await ask('那它的电量呢？', changed, [reordered], randomUUID());
+    assert.match(replaced.reason, /来源/);
+    assert.doesNotMatch(JSON.stringify(replaced), /51%|98%/);
   }
 });
 

@@ -59,6 +59,7 @@ type Reply = {
   readId?: string;
   readLines?: string[];
   readTables?: PageTable[];
+  readSources?: string[];
   page?: PagePosition;
   range?: RowRange;
   advanceId?: string;
@@ -163,6 +164,29 @@ function validateTables(input: unknown, lines: readonly string[]): PageTable[] |
   return result;
 }
 
+// Tables belong to exactly one DOM source each. A detail line cannot
+// borrow a table's source, even if it repeats a visible record identifier.
+function sourceLabels(
+  input: unknown,
+  lines: readonly string[],
+  tables: PageTable[],
+  readId: string,
+  followId?: string
+) {
+  if (!Array.isArray(input) || input.length !== lines.length) return;
+  const ids: string[] = [];
+  const owners = new Map<string, PageTable | undefined>();
+  for (const [line, id] of input.entries()) {
+    if (!isId(id) || id === readId || id === followId) return;
+    const table = tables.find((t) => line >= t.start && line < t.start + t.count);
+    if (table && line !== table.start && ids[table.start] !== id) return;
+    if (owners.has(id) && owners.get(id) !== table) return;
+    ids.push(id);
+    owners.set(id, table);
+  }
+  return ids;
+}
+
 function pagePosition(input: unknown): PagePosition | undefined {
   if (!input || typeof input !== 'object' || !('index' in input) || !('total' in input)) return;
   const { index, total } = input;
@@ -233,7 +257,13 @@ export function pageObservation(
   if (text.length > 14000 || text !== input.text) return;
   const readTables = validateTables(input.readTables, lines);
   if ((input.readTables !== undefined || followId !== undefined) && !readTables) return;
-  const observation = { text, readId, readLines: lines, readTables, followId };
+  let readSources: string[] | undefined;
+  if (input.readSources !== undefined) {
+    if (!readTables || mode) return;
+    readSources = sourceLabels(input.readSources, lines, readTables, readId, followId);
+    if (!readSources) return;
+  }
+  const observation = { text, readId, readLines: lines, readTables, readSources, followId };
   const { advanceId } = input;
   if (!mode) {
     if (input.page !== undefined || input.range !== undefined || advanceId !== undefined) return;

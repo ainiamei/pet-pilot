@@ -539,6 +539,38 @@ export class ProjectVerification {
     return true;
   }
 
+  /** Exact, unfiltered final check on a local coding request. Never infer
+   * an executable from model output, examples or a prefix of a shell line. */
+  postEditCommand(prompt: string, cwd: string) {
+    if (
+      this.required.length !== 1 ||
+      this.script ||
+      this.hasRevisions ||
+      this.suspended ||
+      this.state.cwd !== projectPath(cwd) ||
+      this.state.receipts.length !== 0
+    )
+      return;
+    if (
+      /[?？]|如果|除非|仅当|示例|例如|举例|比如|假如|假设|确认|同意|批准|审批|授权|允许|许可|等(?!于)|先问|先说|再说|稍后|暂|请示|不要|不必|不准|不自动|不可以|禁止|只读|无需|别跑|别执行|别运行|不用|取消|不执行|不运行|手动|说明如何|\b(?:if|only|when|once|after|before|until|wait|later|ask|approv\w*|permit\w*|permission|confirm\w*|unless|example|assume|suppose|explain|never|without|skip|don['’]t|not|no|manual\w*|pause|hold)\b/iu.test(
+        prompt
+      )
+    )
+      return;
+    const match =
+      /(?:^|[，,。；;\n]|\band\s+)\s*(?:(?:再|然后|最后|并且?|接着)\s*|(?:finally|then)\s+)?(?:执行|运行|跑|(?:run|execute)\s+)\s*(\x60?)((?:npm|pnpm|yarn|bun)(?: run)? (?:test|lint|build|typecheck)|node --test|pytest|go test \.\/\.\.\.|cargo test)\1[。.!！]?\s*$/iu.exec(
+        prompt
+      );
+    const command = match?.[2];
+    if (
+      command &&
+      this.required[0].key === keyFor(this.state.cwd, command) &&
+      this.required[0].kind === commandKind(command) &&
+      !this.withdrawnCommand(command)
+    )
+      return command;
+  }
+
   nextRecheck() {
     if (this.suspended || !this.recheck || this.recheckIssue || this.reviewInputs()) return;
     for (const [key, item] of this.bound) {

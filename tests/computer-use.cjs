@@ -1105,6 +1105,7 @@ function weChatDriver({ ambiguous = false, interrupted = false } = {}) {
 }
 
 if (process.platform === 'darwin') {
+  require('./wechat-permission-recovery.cjs')({ test, orchestrate, weChatDriver, OSDriver });
   test('5. explicit WeChat instructions send one verified message without a model call', async ({ browser }) => {
     const driver = weChatDriver();
     const mock = orchestrate(browser, [], { dependencies: { osDriver: driver }, ai: { requireApprovalForSensitive: true } });

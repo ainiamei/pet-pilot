@@ -11,8 +11,8 @@ export interface FieldAnchor {
 
 type Filter = { label: string; value: string };
 export type LookupScope =
-  | { kind: 'fields'; anchor?: FieldAnchor }
-  | { kind: 'records'; entity: string; keys: string[] }
+  | { kind: 'fields'; sourceId?: string; anchor?: FieldAnchor }
+  | { kind: 'records'; entity: string; keys: string[]; sourceId?: string; schema?: string }
   | { kind: 'list'; filter?: Filter };
 
 export interface PageLookup {

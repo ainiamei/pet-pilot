@@ -18,7 +18,8 @@ module.exports = function register({ test, orchestrate }) {
   function conversation({ browser, origin }) {
     const commands = [];
     const updates = [];
-    const secrets = [];
+    const tableSource = randomUUID();
+    const secrets = [tableSource];
     const approvals = [];
     let replies = [];
     let prior;
@@ -60,7 +61,11 @@ module.exports = function register({ test, orchestrate }) {
       if (issue === 'prose') readTables.length = 0;
       const readId = randomUUID();
       const followId = randomUUID();
-      const base = { readId, readLines, readTables, text: readLines.join('\n') };
+      const source = issue === 'replaced' ? randomUUID() : tableSource;
+      const readSources = [randomUUID(), ...rows.map(() => source)];
+      if (issue === 'conflict') readSources.push(randomUUID());
+      secrets.push(...readSources);
+      const base = { readId, readLines, readTables, readSources, text: readLines.join('\n') };
       const initial = prior ? { ...base, followId: prior } : base;
       const confirmed = { ...base, followId };
       secrets.push(readId, followId);
@@ -129,6 +134,18 @@ module.exports = function register({ test, orchestrate }) {
     const other = await ask('那 A-18 呢？', [neighbor, first, second]);
     verify(other, ctx.origin, [['A-18', '¥68003']]);
     assert.doesNotMatch(JSON.stringify(other), /A-180|A-17|¥12005|¥49007/);
+  });
+
+  test('11. switching tables with the same keys and headers cannot satisfy field, record or list follow-ups', async (ctx) => {
+    for (const prompt of ['请只读当前标签页，告诉我订单号和状态', lookup, list]) {
+      const ask = conversation(ctx);
+      const firstRead = await ask(prompt, [first]);
+      assert.equal(firstRead.runStatus, 'completed', firstRead.content);
+      const answer = await ask(amount, [row(17, '其它业务', 42009)], 'replaced');
+      assert.equal(answer.runStatus, 'needs_verification', answer.content);
+      assert.doesNotMatch(JSON.stringify(answer), /42009|其它业务/);
+      assert.ok(!answer.requirements.some((item) => item.passed));
+    }
   });
 
   test('11. field follow-ups keep the same row through sorting and two live updates', async (ctx) => {

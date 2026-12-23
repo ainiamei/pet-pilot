@@ -34,22 +34,29 @@ type Cells = ReturnType<typeof parseRow>;
 
 // Detail views expose one label per line. In a grid, each row is a distinct
 // record. A prose line with separators cannot introduce a new table.
-function fieldRecords(rows: Cells[], tables: PageTable[]) {
-  const details = rows.filter(
-    (row, index) =>
-      row.length === 1 && !tables.some(({ start, count }) => index >= start && index < start + count)
-  );
+function fieldRecords(rows: Cells[], tables: PageTable[], sources: string[] | undefined) {
+  const details = new Map<string | undefined, Cells[]>();
+  rows.forEach((row, index) => {
+    if (row.length !== 1 || tables.some(({ start, count }) => index >= start && index < start + count))
+      return;
+    const id = sources?.[index];
+    const group = details.get(id) ?? [];
+    group.push(row);
+    details.set(id, group);
+  });
   return [
-    {
+    ...[...details].map(([sourceId, group]) => ({
       table: false,
+      sourceId,
       complete: true,
-      cells: details.flat(),
-      rows: details,
-      headers: details.map(([cell]) => cell.segment.split(/[:：]/, 1)[0])
-    },
+      cells: group.flat(),
+      rows: group,
+      headers: group.map(([cell]) => cell.segment.split(/[:：]/, 1)[0])
+    })),
     ...tables.flatMap(({ start, count, headers, complete }) =>
       rows.slice(start, start + count).map((cells) => ({
         table: true,
+        sourceId: sources?.[start],
         complete,
         cells,
         rows: [cells],
@@ -108,14 +115,22 @@ function anchoredRecord(anchor: FieldAnchor, records: ReturnType<typeof fieldRec
   return found;
 }
 
-function fieldContinuation(lookup: PageLookup, lines: string[], tables: PageTable[]): PageLookup | undefined {
+function fieldContinuation(
+  lookup: PageLookup,
+  lines: string[],
+  tables: PageTable[],
+  sources: string[]
+): PageLookup | undefined {
   const labels = lookup.labels.map(normalize);
-  const records = fieldRecords(lines.map(parseRow), tables);
+  const records = fieldRecords(lines.map(parseRow), tables, sources);
   const matches = matchingRecords(records, labels);
   const columns = [...new Set(matches.flatMap((record) => record.headers.filter(identifier).map(normalize)))];
-  if (!columns.length) return lookup;
   if (matches.length !== 1 || !matches[0].complete) return;
   const record = matches[0];
+  const { sourceId } = record;
+  if (!sourceId) return;
+  if (!columns.length)
+    return record.table ? undefined : { labels: lookup.labels, scope: { kind: 'fields', sourceId } };
   const requested = columns.filter((column) => labels.includes(column));
   const keys = requested.length ? requested : columns;
   const digest = fingerprint(record.cells, keys);
@@ -130,7 +145,23 @@ function fieldContinuation(lookup: PageLookup, lines: string[], tables: PageTabl
     citedColumn
   };
   if (!anchoredRecord(anchor, records)) return;
-  return { labels: lookup.labels, scope: { kind: 'fields', anchor } };
+  return { labels: lookup.labels, scope: { kind: 'fields', sourceId, anchor } };
+}
+
+function matchingTables(
+  scope: Exclude<LookupScope, { kind: 'fields' }>,
+  labels: string[],
+  tables: PageTable[]
+) {
+  return tables.filter(({ headers }) => {
+    const names = new Set(headers.map(normalize));
+    if (scope.kind === 'records')
+      return ['', '号', '编号', 'id', ' id'].some((suffix) => names.has(scope.entity + suffix));
+    return (
+      labels.every((label) => names.has(normalize(label))) &&
+      (!scope.filter || names.has(normalize(scope.filter.label)))
+    );
+  });
 }
 
 // A follow-up about "those records" must not rerun a moving filter and
@@ -139,10 +170,19 @@ export function continuation(
   lookup: PageLookup,
   checks: RequirementResult[],
   lines: string[],
-  tables: PageTable[] = []
+  tables: PageTable[] | undefined,
+  sources: string[] | undefined
 ): PageLookup | undefined {
-  if (lookup.scope.kind === 'fields' && !lookup.scope.anchor) return fieldContinuation(lookup, lines, tables);
-  if (lookup.scope.kind !== 'list' || checks.length > 12) return lookup;
+  if (!tables || !sources) return;
+  const { scope } = lookup;
+  if (scope.kind === 'fields')
+    return scope.anchor ? lookup : fieldContinuation(lookup, lines, tables, sources);
+  const matches = matchingTables(scope, lookup.labels, tables);
+  if (matches.length !== 1) return;
+  const table = matches[0];
+  const binding = { sourceId: sources[table.start], schema: schema(table.headers) };
+  if (scope.kind === 'records') return { labels: lookup.labels, scope: { ...scope, ...binding } };
+  if (checks.length > 12) return lookup;
   const ids = lookup.labels.filter((label) => /(?:编号|号|\bid)$/iu.test(label));
   if (ids.length !== 1) return lookup;
   const entity = normalize(ids[0]);
@@ -151,7 +191,10 @@ export function continuation(
   );
   if (!keys.every(isKey) || new Set(keys).size !== keys.length) return lookup;
   const labels = lookup.labels.filter((label) => label !== ids[0]);
-  return { scope: { kind: 'records', entity, keys }, labels: labels.length ? labels : lookup.labels };
+  return {
+    scope: { kind: 'records', entity, keys, ...binding },
+    labels: labels.length ? labels : lookup.labels
+  };
 }
 
 function finish(checks: RequirementResult[], answer: string, matrix?: string[][]) {
@@ -316,21 +359,32 @@ export function reviewPage(
   tables: PageTable[] | undefined,
   origin: string,
   spreadsheet = false,
-  rowOffset = 0
+  rowOffset = 0,
+  sources?: string[]
 ) {
   const { scope, labels } = lookup;
   const raw = lines.map(parseRow);
+  const stale = '上次查询的表格或详情来源已改变。请核对页面后重新指定记录和字段。';
+  if (scope.kind !== 'list' && scope.sourceId && !sources) return blocked(stale);
   if (scope.kind === 'fields') {
     if (spreadsheet) return blocked('请指定要导出的表格和列名。');
+    if (!sources && labels.length > 1) {
+      const requested = new Set(labels.map(normalize));
+      const matching = raw.filter((row) => row.some((cell) => requested.has(cell.name)));
+      if (matching.length > 1)
+        return blocked('旧版扩展无法确认这些字段属于同一条记录。请更新并重新加载标签页接管扩展。');
+    }
     if (scope.anchor) {
-      const record = anchoredRecord(scope.anchor, fieldRecords(raw, tables ?? []));
+      const record = anchoredRecord(scope.anchor, fieldRecords(raw, tables ?? [], sources));
       if (!record) return blocked('未能唯一核对上次查询的编号。请确认原记录后重新指定编号和字段。');
+      if (record.sourceId !== scope.sourceId) return blocked(stale);
       const { citedColumn } = scope.anchor;
       const key = record.cells.find((cell) => cell.name === citedColumn)?.value;
       return individual(record.rows, labels, origin, key, citedColumn);
     }
     if (!tables) return individual(raw, labels, origin);
-    const matches = matchingRecords(fieldRecords(raw, tables), labels);
+    const matches = matchingRecords(fieldRecords(raw, tables, sources), labels);
+    if (scope.sourceId && matches[0]?.sourceId !== scope.sourceId) return blocked(stale);
     if (matches.length > 1 || matches[0]?.complete === false)
       return blocked('无法确认所需字段来自同一条完整记录。请指定编号后重新查询。');
     return individual(matches[0]?.rows ?? [], labels, origin);
@@ -341,18 +395,16 @@ export function reviewPage(
       return records(scope, labels, raw, origin);
     return blocked('请更新并重新加载 PetPilot 标签页接管扩展 1.7.0。');
   }
-  const candidates = tables.filter(({ headers }) => {
-    const names = new Set(headers.map(normalize));
-    if (scope.kind === 'records')
-      return ['', '号', '编号', 'id', ' id'].some((suffix) => names.has(scope.entity + suffix));
-    return (
-      labels.every((label) => names.has(normalize(label))) &&
-      (!scope.filter || names.has(normalize(scope.filter.label)))
-    );
-  });
+  const candidates = matchingTables(scope, labels, tables);
   if (!candidates.length) return blocked('未找到包含指定列的可读表格，请核对表头。');
   if (candidates.length > 1) return blocked('多个表格符合要求，请先定位到一个表格。');
   const [target] = candidates;
+  if (
+    scope.kind === 'records' &&
+    scope.sourceId &&
+    (sources?.[target.start] !== scope.sourceId || scope.schema !== schema(target.headers))
+  )
+    return blocked(stale);
   if (!target.complete) return blocked('无法确认表格范围，请先筛选并展开完整记录。');
   const rows = raw.slice(target.start, target.start + target.count);
   if (!spreadsheet)

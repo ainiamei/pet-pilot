@@ -536,6 +536,7 @@ async function check() {
   // Each suite shares the same renderer but has its own watchdog and failure label.
   await runSuite('chat-copy', win, root, scratch, copied);
   await runSuite('chat-steering', win.webContents);
+  await runSuite('chat-permission-recovery', win, scratch);
   await runSuite('chat-queue', win, root, scratch, copied);
   await runSuite('chat-progress', win, root, scratch, copied);
   await runSuite('chat-find', win, root, scratch);

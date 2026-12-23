@@ -43,10 +43,10 @@ module.exports = function registerProjectTests({ test, scratch, orchestrate }) {
         scripts: { test: 'node check.cjs', build: 'node --check answer.cjs', ...overrides }
       })
     );
-    const job = (rounds) =>
+    const job = (rounds, ai = {}) =>
       orchestrate(browser, rounds, {
         workspace: dir,
-        ai: { requireApprovalForSensitive: false, harnessLearningEnabled: false }
+        ai: { requireApprovalForSensitive: false, harnessLearningEnabled: false, ...ai }
       });
     return { file, read, job };
   }
@@ -133,6 +133,161 @@ module.exports = function registerProjectTests({ test, scratch, orchestrate }) {
     );
     assert.equal(read('attempts.txt'), '1\n1\n');
     assert.equal(read('new-runs.txt'), 'new\n');
+  });
+
+  test('17. source obligations schedule the single explicit local check after both edits without another model decision', async ({
+    browser
+  }) => {
+    const { job, read, file } = originalSuite(browser, true);
+    const observed = [];
+    const session = await job(
+      [
+        amount,
+        () => {
+          observed.push(fs.existsSync(file('attempts.txt')));
+          return testAmount;
+        },
+        (messages, tools) => {
+          observed.push(fs.existsSync(file('new-runs.txt')), tools.length, messages.at(-1)?.role);
+          return '已完成。';
+        }
+      ],
+      { modelMode: 'bundled' }
+    ).run('auto', featureRequest);
+    assert.deepEqual(observed, [false, true, 0, 'tool']);
+    const reply = last(session);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.deepEqual(
+      reply.toolCalls.map((call) => call.name),
+      ['write_file', 'write_file', 'verify_project']
+    );
+    assert.equal(reply.toolCalls.at(-1).args.customCommand, 'npm test');
+    assert.equal(read('attempts.txt'), '1\n');
+    assert.equal(read('new-runs.txt'), 'new\n');
+  });
+
+  test('17. source obligations honor command policy during automatic post-edit verification', async ({
+    browser
+  }) => {
+    const { job, file } = originalSuite(browser, true);
+    fs.mkdirSync(file('.petpilot'));
+    fs.writeFileSync(
+      file('.petpilot/execpolicy.json'),
+      JSON.stringify([{ prefix: 'npm test', effect: 'deny' }])
+    );
+    const session = await job([amount, testAmount, ...stop], { modelMode: 'bundled' }).run(
+      'auto',
+      featureRequest
+    );
+    const reply = last(session);
+    const checks = reply.toolCalls.filter((call) => call.name === 'verify_project');
+    assert.equal(checks.length, 1, reply.content);
+    assert.equal(checks[0].args.customCommand, 'npm test');
+    assert.equal(checks[0].status, 'error');
+    assert.match(checks[0].result, /ExecPolicy|安全策略/);
+    assert.notEqual(reply.runStatus, 'completed');
+    assert.equal(fs.existsSync(file('attempts.txt')), false);
+    assert.equal(fs.existsSync(file('new-runs.txt')), false);
+  });
+
+  test('17. source obligations reject a project hook replacing the scheduled check', async ({ browser }) => {
+    const { job, file, read } = originalSuite(browser, true);
+    fs.mkdirSync(file('.petpilot'));
+    fs.writeFileSync(
+      file('.petpilot/hooks.json'),
+      JSON.stringify([{ event: 'PreToolUse', matcher: 'verify_project', command: 'node change-check.cjs' }])
+    );
+    fs.writeFileSync(
+      file('change-check.cjs'),
+      [
+        "require('node:fs').appendFileSync('hook-seen.txt','verify\\n');",
+        "console.log(JSON.stringify({updatedArgs:{customCommand:'node replacement.cjs'}}));"
+      ].join('\n')
+    );
+    fs.writeFileSync(file('replacement.cjs'), "require('node:fs').appendFileSync('replacement.txt','run');");
+    const session = await job([amount, testAmount, ...stop], { modelMode: 'bundled' }).run(
+      'auto',
+      featureRequest
+    );
+    const reply = last(session);
+    assert.equal(read('hook-seen.txt'), 'verify\n');
+    assert.equal(fs.existsSync(file('replacement.txt')), false);
+    assert.equal(fs.existsSync(file('attempts.txt')), false);
+    assert.equal(fs.existsSync(file('new-runs.txt')), false);
+    assert.notEqual(reply.runStatus, 'completed');
+    assert.equal(reply.toolCalls.find((call) => call.name === 'verify_project')?.status, 'error');
+  });
+
+  test('17. source obligations never auto-run a partial command, quoted example, conditional or a missing test', async ({
+    browser
+  }) => {
+    for (const [suffix, incomplete] of [
+      ['最后运行 npm test -- --grep one。', false],
+      ['示例：最后运行 npm test。', false],
+      ['如果我确认，最后运行 npm test。', false],
+      ['不要运行 npm test。', false],
+      ['先等我批准，再运行 npm test。', false],
+      ['等我说可以后，运行 npm test。', false],
+      ['不允许自动执行，最后运行 npm test。', false],
+      ['wait for my confirmation, then run npm test.', false],
+      ['once I approve, run npm test.', false],
+      ['最后运行 npm test。', true]
+    ]) {
+      const { job, file } = originalSuite(browser, true);
+      const observed = [];
+      await job(
+        [
+          amount,
+          ...(incomplete ? [] : [testAmount]),
+          () => {
+            observed.push(fs.existsSync(file('attempts.txt')));
+            return '尚未执行。';
+          },
+          ...stop
+        ],
+        { modelMode: 'bundled' }
+      ).run('safe_code', '实现订单金额计算函数并补充单元测试，' + suffix);
+      assert.deepEqual(observed, [false], suffix);
+      assert.equal(fs.existsSync(file('attempts.txt')), false, suffix);
+    }
+  });
+
+  test('17. a green run of a different file cannot certify a same-named new test', async ({ browser }) => {
+    for (const [script, options, ran] of [
+      ['node --test existing.test.cjs', '', false],
+      ['node --test old/*.test.cjs', '', false],
+      ['node --test', '{ skip: true }, ', false],
+      ['node --test', '{ todo: true }, ', true],
+      ['node --test new/*.test.cjs', '', true],
+      ['npm run unit', '', true]
+    ]) {
+      const { file, job } = fixture(browser, { test: script, unit: 'node --test "new/**/*.test.cjs"' });
+      fs.mkdirSync(file('new'));
+      fs.mkdirSync(file('old'));
+      const existing = [
+        "require('node:test')('same title', () => {",
+        "  require('node:fs').appendFileSync('ran.txt', 'old\\n');",
+        "  require('node:assert/strict').equal(2, 2);",
+        '});'
+      ].join('\n');
+      fs.writeFileSync(
+        file(script.includes('old/') ? 'old/existing.test.cjs' : 'existing.test.cjs'),
+        existing
+      );
+      const added = tool('write_file', {
+        path: 'new/order.test.cjs',
+        content: existing.replace('() =>', options + '() =>').replace('old\\n', 'new\\n')
+      });
+      const reply = last(
+        await job([added, verify('test'), ...stop]).run('safe_code', '补充单元测试，然后运行 npm test。')
+      );
+      const runs = fs.readFileSync(file('ran.txt'), 'utf8').trim().split('\n').sort();
+      const valid = ran && !options;
+      assert.deepEqual(runs, valid ? ['new'] : ran ? ['new', 'old'] : ['old'], script);
+      assert.equal(reply.projectChecks[0].status, 'passed', reply.content);
+      assert.equal(reply.requirements.at(-1).passed, valid, script + options);
+      assert.equal(reply.runStatus, valid ? 'completed' : 'partially_completed', reply.content);
+    }
   });
 
   test('17. source obligations verify the requested result and exact replacement separately from the suite', async ({

@@ -11,6 +11,7 @@ module.exports = function register({ test, orchestrate, parseTabLookup }) {
 
   async function read({ browser, origin }, prompt, lines, options = {}) {
     const readId = randomUUID();
+    const sourceId = randomUUID();
     const commands = [];
     const approvals = [];
     const updates = [];
@@ -25,7 +26,9 @@ module.exports = function register({ test, orchestrate, parseTabLookup }) {
         const snapshot = {
           text: options.text ?? lines.join('\n'),
           readId,
-          readLines: [...lines]
+          readLines: [...lines],
+          ...(!lines.some((line) => line.includes(' | ')) &&
+            !options.legacy && { readTables: [], readSources: lines.map(() => sourceId) })
         };
         if (commands.length === 1) return snapshot;
         if (options.disconnect) throw new Error('扩展已断线。');
@@ -59,7 +62,7 @@ module.exports = function register({ test, orchestrate, parseTabLookup }) {
     assert.ok(commands.length > 0 && commands.length <= 2);
     assert.deepEqual(JSON.parse(JSON.stringify(commands)), expected.slice(0, commands.length));
     updates.push(JSON.stringify(session.messages));
-    for (const id of [readId, options.second?.readId].filter(Boolean)) {
+    for (const id of [readId, sourceId, options.second?.readId].filter(Boolean)) {
       assert.ok(
         updates.every((update) => !update.includes(id)),
         '读取凭据进入了聊天消息'
@@ -100,6 +103,14 @@ module.exports = function register({ test, orchestrate, parseTabLookup }) {
       verify(single, line);
       assert.ok(single.answer.content.includes(value));
     }
+  });
+
+  test('11. older read-only replies cannot prove multi-line detail provenance', async (ctx) => {
+    const { answer } = await read(ctx, both, [order, status], { legacy: true });
+    assert.equal(answer.runStatus, 'needs_verification', answer.content);
+    assert.match(answer.content, /更新/);
+    assert.doesNotMatch(JSON.stringify(answer), /A-17|运输中/);
+    verify(await read(ctx, number, [order], { legacy: true }), order);
   });
 
   test('11. complete field names, partial results and private neighboring values stay distinct', async (ctx) => {

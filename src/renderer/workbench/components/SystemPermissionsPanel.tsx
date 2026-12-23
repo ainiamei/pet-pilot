@@ -37,7 +37,7 @@ export function SystemPermissionsPanel({ permissions, setPermissions, workspaceD
     refreshBundleInfo();
   }, [permissions.platform]);
 
-  const status = (granted?: boolean) => granted === undefined ? '待检查' : granted ? '已授权' : '待开启';
+  const status = (granted?: boolean) => permissions.unavailable ? '暂时无法检测' : granted === undefined ? '待检查' : granted ? '已授权' : '待开启';
   const rows: Array<{ target: MacSystemPermission; label: string; detail: string; status: string }> = [
     { target: 'accessibility', label: '辅助功能', detail: '识别和操作桌面控件。', status: status(permissions.accessibility) },
     { target: 'screen-recording', label: '屏幕录制', detail: '识别截图和自绘界面。', status: status(permissions.screenRecording) },
@@ -61,7 +61,7 @@ export function SystemPermissionsPanel({ permissions, setPermissions, workspaceD
         {backToDraft && <button type="button" className="link-btn" onClick={backToDraft}>返回聊天</button>}
       </div>
       {permissions.platform === 'darwin' && <>
-        <p className="settings-hint">请在系统设置中选中当前使用的 PetPilot。更换应用副本或更新后若仍提示缺少权限，可重新核对并刷新状态。</p>
+        <p className="settings-hint">桌面操作用到辅助功能和屏幕录制，录制示范时才需要输入监控。完全磁盘访问用于受保护的文件。请在系统设置中选中当前使用的 PetPilot。</p>
         {bundleInfo && (
           <div style={{ margin: '8px 0 12px', padding: '10px 12px', borderRadius: 8, background: bundleInfo.isCanonical && bundleInfo.duplicateBundles.length === 0 ? 'var(--panel-2, rgba(34,197,94,0.08))' : 'var(--warning-bg)', border: '1px solid var(--line)', fontSize: 12, lineHeight: 1.6 }}>
             <div>
@@ -90,7 +90,7 @@ export function SystemPermissionsPanel({ permissions, setPermissions, workspaceD
               <p className="settings-hint">{row.detail}</p>
             </div>
             <span className="phase-badge">{row.status}</span>
-            <button type="button" className={row.target === 'full-disk-access' ? 'btn btn-primary' : 'btn btn-ghost'}
+            <button type="button" className={row.status === '待开启' && (row.target === 'accessibility' || row.target === 'screen-recording') ? 'btn btn-primary' : 'btn btn-ghost'}
               aria-label={`打开${row.label}设置`} disabled={busy}
               onClick={() => void run(() => window.pilotAPI.requestPermissions(row.target), '无法打开系统设置。请在 macOS 的「隐私与安全性」中查看这项授权。')}>
               打开设置

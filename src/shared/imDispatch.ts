@@ -21,6 +21,13 @@ interface WindowProof {
   heading?: string;
 }
 
+/** Bound before opening the app. No send has been attempted yet. */
+export interface WeChatTarget {
+  alias: string;
+  recipient: string;
+  text: string;
+}
+
 export interface WeChatDispatch extends WindowProof {
   recipient: string;
   text: string;
