@@ -127,7 +127,7 @@ export async function captureCrossAppRelayContext(
 
   if (!snapshot.activeBrowser && opts?.controlledBrowserTab?.url) {
     snapshot.activeBrowser = {
-      browser: 'PetPilot 受控浏览器',
+      browser: 'Intovo 受控浏览器',
       title: opts.controlledBrowserTab.title || opts.controlledBrowserTab.url,
       url: opts.controlledBrowserTab.url
     };

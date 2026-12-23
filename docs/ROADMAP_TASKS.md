@@ -1,4 +1,4 @@
-# PetPilot（灵爪超级个人助手）下一阶段研发任务规划与实施规格书
+# Intovo 下一阶段研发任务规划与实施规格书
 
 > [!IMPORTANT]
 > **适用对象**：本文档专为交由 **GPT / Codex / 协作开发智能体** 直接落地编码而编写。每个任务均明确了**基线上下文、边界约束、精确改动文件、核心接口设计与可自动化验证的验收标准（DoD）**，可直接按单任务或按无冲突批次复制派单。
@@ -188,7 +188,7 @@ flowchart LR
 2. **晨间简报 2.0（冲突检测与一键动作卡）**：
    - 升级 `formatMorningBrief` 与前端展示：自动计算今日日历事件的**时间重叠冲突**（如 `10:00-11:00` 同时有两个会议）与“未来 2 小时内即将开始但尚无会议纪要备忘录”的会议，生成结构化可点击动作建议（如「📝 一键创建会前纪要备忘录」、「📧 总结昨晚重要未读邮件」）。
 3. **Windows 日程与待办对等适配 `src/main/connectors/winAgenda.ts`**：
-   - 在 Windows 平台下支持通过 PowerShell 读取本地 Outlook Calendar/Tasks（若已安装）或自动回退读写工作区/个人目录标准 `.ics` 日历与 PetPilot 本地 `todos`，消除 Windows 端直接报错不可用的割裂感。
+   - 在 Windows 平台下支持通过 PowerShell 读取本地 Outlook Calendar/Tasks（若已安装）或自动回退读写工作区/个人目录标准 `.ics` 日历与 Intovo 本地 `todos`，消除 Windows 端直接报错不可用的割裂感。
 
 #### 3) 验收标准（Acceptance Criteria）
 - [x] IMAP 模拟授权码加密写入，读回与原值一致。邮件清洗夹具过滤脚本、隐藏样式和内嵌操作指令。
@@ -302,7 +302,7 @@ flowchart LR
 你可以每次复制下面这段话（替换其中的 `Task XX` 章节内容）直接交给 GPT 执行：
 
 ```markdown
-你现在负责开发跨平台超级个人助手项目 PetPilot（仓库位于当前目录，远端 https://github.com/ainiamei/pet-pilot.git 的 main 分支，当前多人多端在同一分支协作开发）。
+你现在负责开发跨平台超级个人助手项目 Intovo（仓库位于当前目录，远端 https://github.com/ainiamei/pet-pilot.git 的 main 分支，当前多人多端在同一分支协作开发）。
 
 请严格按以下工程流程完成【Task XX】：
 1. 开始修改任何文件前，先执行 `git pull --rebase origin main` 获取最新代码，并阅读相关现有源码与类型定义（`src/shared/types.ts`），严禁破坏现有接口兼容性和安全护栏。

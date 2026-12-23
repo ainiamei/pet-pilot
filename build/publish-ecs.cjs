@@ -66,14 +66,14 @@ function main() {
   const candidates = [
     {
       kind: 'lite',
-      filename: `PetPilot-mac-arm64-${version}-Lite.dmg`,
+      filename: `Intovo-mac-arm64-${version}-Lite.dmg`,
       label: '轻量极速版（云端 / 按需下载模型）',
       subtitle: 'macOS Apple Silicon (arm64) · 秒级下载，开箱支持云端模型并在应用内按需拉取离线模型',
       recommended: true
     },
     {
       kind: 'offline',
-      filename: `PetPilot-mac-arm64-${version}-Qwen3.5-4B.dmg`,
+      filename: `Intovo-mac-arm64-${version}-Qwen3.5-4B.dmg`,
       label: '全离线完整版（内置 Qwen3.5-4B 模型）',
       subtitle: 'macOS Apple Silicon (arm64) · 零联网完全离线可用（内置 4B 文本 + 视觉 + 向量模型）',
       recommended: false

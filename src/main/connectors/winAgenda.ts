@@ -99,7 +99,7 @@ export class WinAgendaConnector {
     if (agenda.reminders) {
       const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
       agenda.reminders.push(...this.todos().filter((item) => !item.done && item.dueAt && item.dueAt < end).slice(0, 50)
-        .map((item) => ({ title: item.title, due: new Date(item.dueAt!).toISOString(), list: 'PetPilot 待办' })));
+        .map((item) => ({ title: item.title, due: new Date(item.dueAt!).toISOString(), list: 'Intovo 待办' })));
     }
     if (options.notes) agenda.errors.push('Windows 上可从工作区保存会议纪要文件。');
     return agenda;
@@ -121,7 +121,7 @@ export class WinAgendaConnector {
     const file = path.join(root, `PetPilot-${identity}.ics`);
     const calendar = new ICAL.Component('vcalendar');
     calendar.addPropertyWithValue('version', '2.0');
-    calendar.addPropertyWithValue('prodid', '-//PetPilot//Personal Calendar//EN');
+    calendar.addPropertyWithValue('prodid', '-//Intovo//Personal Calendar//EN');
     const event = new ICAL.Event();
     event.uid = identity;
     event.summary = title;

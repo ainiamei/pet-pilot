@@ -154,7 +154,7 @@ export function executeGitOpsTool(
       ]).trim();
       return {
         ok: true,
-        text: out ? `🛡️ 已保存的 Git 安全检查点：\n${out}` : '当前仓库暂无已保存的 PetPilot Git 安全检查点。'
+        text: out ? `🛡️ 已保存的 Git 安全检查点：\n${out}` : '当前仓库暂无已保存的 Intovo Git 安全检查点。'
       };
     }
 

@@ -6,7 +6,7 @@ import type { CanonicalBundleStatus, CanonicalInstallResult } from '../../shared
 
 const execFileAsync = promisify(execFile);
 
-export const CANONICAL_MAC_APP_PATH = '/Applications/PetPilot.app';
+export const CANONICAL_MAC_APP_PATH = '/Applications/Intovo.app';
 export const CANONICAL_BUNDLE_ID = 'com.petpilot.assistant';
 const LSREGISTER_BIN =
   '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
@@ -61,7 +61,7 @@ export function selectPreferredSigningIdentity(
   const appleDev = available.find((name) => /^(?:Apple Development|Mac Developer):/i.test(name));
   if (appleDev) return { arg: appleDev, mode: 'apple_development', label: appleDev };
 
-  const custom = available.find((name) => /PetPilot/i.test(name)) || available[0];
+  const custom = available.find((name) => /Intovo|PetPilot/i.test(name)) || available[0];
   if (custom) return { arg: custom, mode: 'custom_cert', label: custom };
 
   return {
@@ -134,7 +134,7 @@ export async function findDuplicatePetPilotBundles(
     const { stdout } = await execFileAsync(
       '/usr/bin/mdfind',
       [
-        `kMDItemCFBundleIdentifier == '${CANONICAL_BUNDLE_ID}' || kMDItemCFBundleIdentifier == 'com.petpilot.assistant.dev' || kMDItemFSName == 'PetPilot.app'`
+        `kMDItemCFBundleIdentifier == '${CANONICAL_BUNDLE_ID}' || kMDItemCFBundleIdentifier == 'com.petpilot.assistant.dev' || kMDItemFSName == 'Intovo.app'`
       ],
       { timeout: 3500 }
     );
@@ -146,15 +146,15 @@ export async function findDuplicatePetPilotBundles(
       try {
         real = fs.realpathSync(candidate);
       } catch {}
-      if (!excluded.has(real) && path.basename(real) === 'PetPilot.app') {
+      if (!excluded.has(real) && path.basename(real) === 'Intovo.app') {
         found.add(real);
       }
     }
   } catch {}
 
-  // Also check local workspace .local-app/PetPilot.app explicitly since Spotlight skips hidden dot-folders
+  // Also check local workspace .local-app/Intovo.app explicitly since Spotlight skips hidden dot-folders
   const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT || process.cwd();
-  const localDevBundle = path.join(wsRoot, '.local-app', 'PetPilot.app');
+  const localDevBundle = path.join(wsRoot, '.local-app', 'Intovo.app');
   if (fs.existsSync(localDevBundle)) {
     let realLocal = path.resolve(localDevBundle);
     try {
@@ -232,7 +232,7 @@ function buildWorkspaceBootstrapFiles(defaultWorkspaceRoot: string) {
   const pkgJson = JSON.stringify(
     {
       name: 'pet-pilot',
-      productName: 'PetPilot',
+      productName: 'Intovo',
       version: '1.0.3',
       main: 'bootstrap.cjs'
     },
@@ -245,13 +245,14 @@ function buildWorkspaceBootstrapFiles(defaultWorkspaceRoot: string) {
     "const fs = require('node:fs');",
     "const path = require('node:path');",
     "const { app } = require('electron');",
-    "app.setName('PetPilot');",
+    "app.setName('Intovo');",
     `let ws = ${JSON.stringify(path.resolve(defaultWorkspaceRoot))};`,
     'try {',
     "  const argDir = process.argv.slice(1).find((a) => a && !a.startsWith('-') && fs.existsSync(path.join(a, 'out/main/index.js')));",
     '  if (argDir) ws = path.resolve(argDir);',
     '  else {',
-    "    const cfgFile = path.join(app.getPath('userData'), 'canonical-workspace.json');",
+    "    const profile = app.commandLine.getSwitchValue('user-data-dir') || path.join(app.getPath('appData'), 'PetPilot');",
+    "    const cfgFile = path.join(profile, 'canonical-workspace.json');",
     '    if (fs.existsSync(cfgFile)) {',
     "      const parsed = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));",
     "      if (parsed && parsed.workspaceRoot && fs.existsSync(path.join(parsed.workspaceRoot, 'out/main/index.js'))) {",
@@ -273,15 +274,15 @@ async function applyPlistBranding(bundlePath: string): Promise<void> {
   const plist = path.join(bundlePath, 'Contents', 'Info.plist');
   if (!fs.existsSync(plist)) return;
   const entries: Array<[string, string]> = [
-    ['CFBundleName', 'PetPilot'],
-    ['CFBundleDisplayName', 'PetPilot'],
+    ['CFBundleName', 'Intovo'],
+    ['CFBundleDisplayName', 'Intovo'],
     ['CFBundleIdentifier', CANONICAL_BUNDLE_ID],
     ['CFBundleIconFile', 'icon.icns'],
-    ['NSCalendarsUsageDescription', 'PetPilot 需要读取您的日历以生成日程简报与会议提醒。'],
-    ['NSCalendarsFullAccessUsageDescription', 'PetPilot 需要读取与创建您指定的日历日程。'],
-    ['NSRemindersUsageDescription', 'PetPilot 需要访问提醒事项以帮您查询和创建待办提醒。'],
-    ['NSRemindersFullAccessUsageDescription', 'PetPilot 需要访问提醒事项以帮您查询和创建待办提醒。'],
-    ['NSAppleEventsUsageDescription', 'PetPilot 需要通过自动化控制备忘录、访达、浏览器与音乐等桌面应用。']
+    ['NSCalendarsUsageDescription', 'Intovo 需要读取您的日历以生成日程简报与会议提醒。'],
+    ['NSCalendarsFullAccessUsageDescription', 'Intovo 需要读取与创建您指定的日历日程。'],
+    ['NSRemindersUsageDescription', 'Intovo 需要访问提醒事项以帮您查询和创建待办提醒。'],
+    ['NSRemindersFullAccessUsageDescription', 'Intovo 需要访问提醒事项以帮您查询和创建待办提醒。'],
+    ['NSAppleEventsUsageDescription', 'Intovo 需要通过自动化控制备忘录、访达、浏览器与音乐等桌面应用。']
   ];
   for (const [key, val] of entries) {
     try {
@@ -319,7 +320,7 @@ export async function cleanupDuplicatePetPilotBundles(opts: {
         const trashDest = path.join(
           process.env.HOME || '/tmp',
           '.Trash',
-          `PetPilot-old-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.app`
+          `Intovo-old-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.app`
         );
         fs.renameSync(dup, trashDest);
       }
@@ -351,7 +352,7 @@ export async function installCanonicalMacApp(opts: {
       signingMode: 'adhoc_sealed',
       signingIdentity: '仅适用于 macOS',
       cleanedDuplicates: [],
-      error: '固定 /Applications/PetPilot.app 安装仅适用于 macOS。'
+      error: '固定 /Applications/Intovo.app 安装仅适用于 macOS。'
     };
   }
 
@@ -390,7 +391,7 @@ export async function installCanonicalMacApp(opts: {
       if (!sourceBundle || !fs.existsSync(sourceBundle)) {
         if (workspaceRoot) {
           const electronDist = path.join(workspaceRoot, 'node_modules/electron/dist/Electron.app');
-          const localApp = path.join(workspaceRoot, '.local-app/PetPilot.app');
+          const localApp = path.join(workspaceRoot, '.local-app/Intovo.app');
           sourceBundle = fs.existsSync(electronDist)
             ? electronDist
             : fs.existsSync(localApp)
@@ -407,7 +408,7 @@ export async function installCanonicalMacApp(opts: {
 
       const parentDir = path.dirname(canonicalPath);
       fs.mkdirSync(parentDir, { recursive: true });
-      const stagingPath = path.join(parentDir, `.PetPilot-installing-${process.pid}.app`);
+      const stagingPath = path.join(parentDir, `.Intovo-installing-${process.pid}.app`);
       await execFileAsync('/bin/rm', ['-rf', stagingPath], { timeout: 10_000 });
 
       await execFileAsync('/usr/bin/ditto', [sourceBundle, stagingPath], { timeout: 30_000 });
@@ -423,7 +424,7 @@ export async function installCanonicalMacApp(opts: {
 
       await applyPlistBranding(stagingPath);
 
-      // If installing from workspace (non-asar), embed immutable bootstrap.cjs launcher so future JS builds never mutate /Applications/PetPilot.app!
+      // If installing from workspace (non-asar), embed immutable bootstrap.cjs launcher so future JS builds never mutate /Applications/Intovo.app!
       const hasAsar = fs.existsSync(path.join(resDir, 'app.asar'));
       if (!opts.isStandalonePackaged && !hasAsar && workspaceRoot) {
         const appDir = path.join(resDir, 'app');

@@ -68,8 +68,7 @@ body {
 }
 
 .brand-dot {
-  font-size: 20px;
-  line-height: 1;
+  flex: none;
   user-select: none;
 }
 

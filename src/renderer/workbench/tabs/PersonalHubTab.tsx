@@ -64,7 +64,7 @@ const PersonalHubTab: React.FC<{
       <div className="panel-card">
         <h3>📋 个人智能待办清单与到点闹钟提醒 (Smart Todos)</h3>
         <p style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 10 }}>
-          直接在此添加，或在对话中对灵爪说“提醒我 20 分钟后开会 / 把写周报加入待办”；到点时桌面宠物会在右下角翻跟头并弹窗提醒你！
+          直接在此添加，或在对话中对 Intovo 说“提醒我 20 分钟后开会 / 把写周报加入待办”；到点时桌面宠物会在右下角翻跟头并弹窗提醒你！
         </p>
         <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
           <select
@@ -230,7 +230,7 @@ const PersonalHubTab: React.FC<{
                       onJumpAsk(`请帮我分析处理以下剪贴板内容：\n\n\`\`\`\n${item.text}\n\`\`\``)
                     }
                   >
-                    ↗ 交由灵爪处理
+                    ↗ 交由 Intovo 处理
                   </button>
                 </div>
               </div>
@@ -447,7 +447,7 @@ const PersonalHubTab: React.FC<{
       <div className="panel-card">
         <h3>🪪 个人常用资料卡（填表 / 开票 / 写邮件自动调用）</h3>
         <p style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 10 }}>
-          保存你的常用抬头、税号、收件地址、联系方式或自我介绍。当你在对话里让灵爪“帮我填报销单 / 发开票信息 / 写自我介绍邮件”时会自动带入；勾选敏感的字段在提交或外发前会先请你确认。
+          保存你的常用抬头、税号、收件地址、联系方式或自我介绍。当你在对话里让 Intovo“帮我填报销单 / 发开票信息 / 写自我介绍邮件”时会自动带入；勾选敏感的字段在提交或外发前会先请你确认。
         </p>
         <div className="grid-3" style={{ gap: 8, marginBottom: 8 }}>
           <select
@@ -683,7 +683,7 @@ const PersonalHubTab: React.FC<{
         </div>
         {entityGraph.nodes.length === 0 ? (
           <div style={{ color: '#64748b', fontSize: 12 }}>
-            暂未积累实体图谱。用灵爪给联系人发消息、发文件或生成报告后，会自动在此呈现关系网。
+            暂未积累实体图谱。用 Intovo 给联系人发消息、发文件或生成报告后，会自动在此呈现关系网。
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 280, overflowY: 'auto' }}>

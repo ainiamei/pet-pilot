@@ -1,4 +1,4 @@
-; PetPilot Windows Installer Custom Hook - WebView2 Runtime Detection & Auto-Bootstrap
+; Intovo Windows Installer Custom Hook - WebView2 Runtime Detection & Auto-Bootstrap
 !macro customInit
   ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
   ${If} $0 == ""

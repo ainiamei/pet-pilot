@@ -281,7 +281,7 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
                   window.pilotAPI.realtimeUpdateOptions({ coReadScreen: e.target.checked })
                 }
               />
-              同步感知当前屏幕画面、前台窗口与选中文本（自动穿透 PetPilot 自身窗口）
+              同步感知当前屏幕画面、前台窗口与选中文本（自动穿透 Intovo 自身窗口）
             </label>
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
@@ -432,7 +432,7 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
                 fontSize: 12
               }}
             >
-              开启伴读或点击「🔄 刷新画面」后，此处将实时展示灵爪伴读看到的窗口与屏幕快照。
+              开启伴读或点击「🔄 刷新画面」后，此处将实时展示 Intovo 伴读看到的窗口与屏幕快照。
             </div>
           )}
         </div>
@@ -473,7 +473,7 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
         >
           {realtimeState.turns.length === 0 && !realtimeState.streamingReply && (
             <div style={{ color: 'var(--muted)', fontSize: 12.5, padding: '16px 4px' }}>
-              你可以切到任意代码编辑器、浏览器文章、PDF 论文或报表窗口，直接开口问：“这页的核心结论是什么？”、“这个报错应该怎么改？”；如果灵爪正在朗读，你随时开口说话即可毫秒级打断它！
+              你可以切到任意代码编辑器、浏览器文章、PDF 论文或报表窗口，直接开口问：“这页的核心结论是什么？”、“这个报错应该怎么改？”；如果 Intovo 正在朗读，你随时开口说话即可毫秒级打断它！
             </div>
           )}
 
@@ -499,7 +499,7 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
                   marginBottom: 4
                 }}
               >
-                <strong>{turn.role === 'user' ? '🗣️ 你' : '🐾 灵爪伴读'}</strong>
+                <strong>{turn.role === 'user' ? '🗣️ 你' : 'Intovo 伴读'}</strong>
                 <span>{new Date(turn.createdAt).toLocaleTimeString()}</span>
                 {turn.screenApp && (
                   <span className="tier-tag">
@@ -568,7 +568,7 @@ const VoiceCompanionTab: React.FC<VoiceCompanionTabProps> = ({
               }}
             >
               <div style={{ fontSize: 11, color: 'var(--accent-text)', marginBottom: 4 }}>
-                🔊 灵爪正在实时回应（开口即可随时插话打断）…
+                🔊 Intovo 正在实时回应（开口即可随时插话打断）…
               </div>
               <RichMarkdownView text={realtimeState.streamingReply} />
             </div>

@@ -220,7 +220,7 @@ export async function runGoldenStabilitySuite(): Promise<GoldenEvalReport> {
   const passRatePct = Math.round((passed / Math.max(1, total)) * 100);
   const durationMs = Date.now() - t0;
   const lines = [
-    `# PetPilot Golden Stability Eval`,
+    `# Intovo Golden Stability Eval`,
     `- Score: **${passed}/${total} (${passRatePct}%)** · ${durationMs}ms`,
     ...(failures.length
       ? ['', '## Failures', ...failures.map((f) => `- ❌ \`${f.id}\` (${f.title}): ${f.error}`)]

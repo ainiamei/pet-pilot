@@ -78,10 +78,10 @@ jobs:
           version=$(node -p "require('./package.json').version")
           if [[ "$DISTRIBUTION_PACKAGES" == true ]]; then
             npm run pack:mac
-            app="release/macos-arm64-offline/$version/PetPilot-Offline-mac-arm64-$version.dmg"
+            app="release/macos-arm64-offline/$version/Intovo-Offline-mac-arm64-$version.dmg"
           else
             npm run pack:mac -- --dir
-            app="release/macos-arm64-offline-app/$version/mac-arm64/PetPilot.app"
+            app="release/macos-arm64-offline-app/$version/mac-arm64/Intovo.app"
           fi
           echo "ACCEPT_APP=$app" >> "$GITHUB_ENV"
       - name: Run macOS acceptance
@@ -103,11 +103,11 @@ jobs:
             npm run pack:win
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $version = node -p "require('./package.json').version"
-            $app = "release/windows-x64-offline/PetPilot-Offline-win-x64-$version.zip"
+            $app = "release/windows-x64-offline/Intovo-Offline-win-x64-$version.zip"
           } else {
             npm run pack:win -- --dir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $app = 'release/windows-x64-offline/win-unpacked/PetPilot.exe'
+            $app = 'release/windows-x64-offline/win-unpacked/Intovo.exe'
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "ACCEPT_APP=$app" >> $env:GITHUB_ENV

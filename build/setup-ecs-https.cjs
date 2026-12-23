@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * One-command HTTPS (Nginx + Let's Encrypt Certbot) setup helper for PetPilot ECS Download Center.
+ * One-command HTTPS (Nginx + Let's Encrypt Certbot) setup helper for Intovo ECS Download Center.
  *
  * Usage:
  *   npm run setup:ecs:https -- --domain dl.example.com --email ops@example.com --dry-run

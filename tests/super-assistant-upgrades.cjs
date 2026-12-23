@@ -740,7 +740,7 @@ async function runAll() {
   assert.equal(deniedRes.status, 'blocked');
   assert.match(deniedRes.detail, /辅助功能/);
   assert.match(deniedRes.detail, /屏幕录制/);
-  assert.match(deniedRes.detail, /PetPilot\.app/);
+  assert.match(deniedRes.detail, /Intovo\.app/);
 
   // 6b. WeChat 4.2.1 empty search box has NO green border on cmd+f until top-left search box is clicked & text pasted
   let w42SearchActive = false;
@@ -833,7 +833,7 @@ async function runAll() {
   assert.deepEqual(w42Sent, ['今天几点下班？']);
   console.log('PASS 6. WeChat 4.2.1 borderless search focus, pill OCR tolerance, and multi-copy TCC diagnostic');
 
-  // 7. Upgrade 1: Canonical /Applications/PetPilot.app installer, signing identity preference & immutable CDHash reuse
+  // 7. Upgrade 1: Canonical /Applications/Intovo.app installer, signing identity preference & immutable CDHash reuse
   assert.equal(
     selectPreferredSigningIdentity(['Apple Development: Dev (ABC)', 'Developer ID Application: Corp (XYZ)']).mode,
     'developer_id'
@@ -844,7 +844,7 @@ async function runAll() {
   assert.equal(readLinkedWorkspaceRoot(testUserData), root);
   if (process.platform === 'darwin' && fs.existsSync(path.join(root, 'node_modules/electron/dist/Electron.app'))) {
     const mockAppsDir = path.join(scratch, 'MockApplications');
-    const canonicalTarget = path.join(mockAppsDir, 'PetPilot.app');
+    const canonicalTarget = path.join(mockAppsDir, 'Intovo.app');
     const firstInstall = await installCanonicalMacApp({
       workspaceRoot: root,
       targetCanonicalPath: canonicalTarget,
@@ -852,7 +852,11 @@ async function runAll() {
       cleanDuplicates: false
     });
     assert.equal(firstInstall.ok, true, firstInstall.error);
-    assert.ok(fs.existsSync(path.join(canonicalTarget, 'Contents/Resources/app/bootstrap.cjs')));
+    const resources = path.join(canonicalTarget, 'Contents/Resources/app');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(resources, 'package.json'), 'utf8')).productName, 'Intovo');
+    const bootstrap = fs.readFileSync(path.join(resources, 'bootstrap.cjs'), 'utf8');
+    assert.match(bootstrap, /app\.setName\('Intovo'\)/);
+    assert.match(bootstrap, /'PetPilot'/, 'launcher must still read the existing workspace link');
     assert.ok(firstInstall.cdHash && firstInstall.cdHash.length >= 16);
     // Re-running install WITHOUT forceResign MUST reuse exact CDHash so macOS TCC never invalidates!
     const secondInstall = await installCanonicalMacApp({
@@ -5414,7 +5418,7 @@ if (mode === 'session') {
     assert.ok(report.checks.some((c) => c.id === 'config-instructions' && c.status === 'pass'));
     assert.ok(report.checks.some((c) => c.id === 'provider-env' && c.status === 'pass'));
     const formatted = formatDoctorReport(report);
-    assert.match(formatted, /PetPilot Doctor/);
+    assert.match(formatted, /Intovo Doctor/);
     assert.doesNotMatch(formatted, /sk-test-redacted/);
 
     // CLI `petpilot doctor --json` + REPL `/mode` & `/doctor`
@@ -5444,7 +5448,7 @@ if (mode === 'session') {
     });
     assert.match(replModeOut, /sandbox=read-only/);
     assert.match(replModeOut, /AcceptEdits/);
-    assert.match(replModeOut, /PetPilot Doctor/);
+    assert.match(replModeOut, /Intovo Doctor/);
     console.log('PASS 90. Claude Code 4-tier permission modes and `petpilot doctor` CLI/REPL diagnostics work end-to-end');
   }
 
@@ -5453,7 +5457,7 @@ if (mode === 'session') {
     const sampleArtifacts = [
       {
         kind: 'lite',
-        filename: 'PetPilot-mac-arm64-1.0.3-Lite.dmg',
+        filename: 'Intovo-mac-arm64-1.0.3-Lite.dmg',
         sizeBytes: 155 * 1024 * 1024,
         sha256: 'a'.repeat(64),
         label: '轻量极速版',
@@ -5462,7 +5466,7 @@ if (mode === 'session') {
       },
       {
         kind: 'offline',
-        filename: 'PetPilot-mac-arm64-1.0.3-Qwen3.5-4B.dmg',
+        filename: 'Intovo-mac-arm64-1.0.3-Qwen3.5-4B.dmg',
         sizeBytes: 4032621665,
         sha256: 'b'.repeat(64),
         label: '全离线完整版',
@@ -5474,8 +5478,8 @@ if (mode === 'session') {
     assert.equal(formatHumanBytes(4032621665), '3.76 GiB');
 
     const sums = buildSha256SumsText(sampleArtifacts);
-    assert.match(sums, /a{64}  PetPilot-mac-arm64-1\.0\.3-Lite\.dmg/);
-    assert.match(sums, /b{64}  PetPilot-mac-arm64-1\.0\.3-Qwen3\.5-4B\.dmg/);
+    assert.match(sums, /a{64}  Intovo-mac-arm64-1\.0\.3-Lite\.dmg/);
+    assert.match(sums, /b{64}  Intovo-mac-arm64-1\.0\.3-Qwen3\.5-4B\.dmg/);
 
     const yml = buildLatestMacYml({
       version: '1.0.3',
@@ -5484,7 +5488,7 @@ if (mode === 'session') {
       artifacts: sampleArtifacts
     });
     assert.match(yml, /^version: 1\.0\.3/m);
-    assert.match(yml, /^path: PetPilot-mac-arm64-1\.0\.3-Lite\.dmg/m);
+    assert.match(yml, /^path: Intovo-mac-arm64-1\.0\.3-Lite\.dmg/m);
     assert.match(yml, /size: 4032621665/);
 
     const html = buildReleaseDownloadHtml({
@@ -5492,9 +5496,9 @@ if (mode === 'session') {
       baseUrl: 'http://106.14.137.99/downloads/petpilot',
       artifacts: sampleArtifacts
     });
-    assert.match(html, /PetPilot-mac-arm64-1\.0\.3-Lite\.dmg/);
-    assert.match(html, /PetPilot-mac-arm64-1\.0\.3-Qwen3\.5-4B\.dmg/);
-    assert.match(html, /xattr -cr \/Applications\/PetPilot\.app/);
+    assert.match(html, /Intovo-mac-arm64-1\.0\.3-Lite\.dmg/);
+    assert.match(html, /Intovo-mac-arm64-1\.0\.3-Qwen3\.5-4B\.dmg/);
+    assert.match(html, /xattr -cr \/Applications\/Intovo\.app/);
     assert.match(html, /latest-mac\.yml/);
     assert.match(html, /SHA256SUMS\.txt/);
     console.log('PASS 91. Dual-edition release manifest generator produces SHA256SUMS, latest-mac.yml, and Gatekeeper-guided HTML cleanly');

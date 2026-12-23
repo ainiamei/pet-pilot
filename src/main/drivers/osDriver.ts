@@ -312,7 +312,7 @@ export class OSDriver {
         return stdout
           .split(',')
           .map((s) => s.trim())
-          .filter((s) => s && s !== 'Electron' && !s.includes('PetPilot'));
+          .filter((s) => s && s !== 'Electron' && !/Intovo|PetPilot/i.test(s));
       } else if (process.platform === 'win32') {
         const { stdout } = await execAsync(
           `powershell -NoProfile -Command "Get-Process | Where-Object {$_.MainWindowTitle} | Select-Object -ExpandProperty ProcessName -Unique"`,
@@ -814,7 +814,7 @@ export class OSDriver {
       }
     }
 
-    // Fallback Path (Windows or macOS 13): Evade PetPilot windows cleanly via desktopCapturer
+    // Fallback Path (Windows or macOS 13): Evade Intovo windows cleanly via desktopCapturer
     const visibleWins = windowsToEvade.filter(
       (w): w is BrowserWindow => Boolean(w && !w.isDestroyed() && w.isVisible())
     );
@@ -841,7 +841,7 @@ export class OSDriver {
         const rawMsg = String(err?.message || err || '');
         if (process.platform === 'darwin' && /failed to get sources/i.test(rawMsg)) {
           throw new Error(
-            '无法获取屏幕画面：当前正在运行的 PetPilot 实例尚未获得 macOS「屏幕录制」权限（若本机存在多个 PetPilot.app 副本，系统设置里的开关可能授权给了旧路径副本）。请点击工作台顶部的「📂 定位当前应用」，将其拖入「系统设置 -> 隐私与安全性 -> 屏幕录制」并点击「🔄 授权后重启生效」。'
+            '无法获取屏幕画面：当前正在运行的 Intovo 实例尚未获得 macOS「屏幕录制」权限（若本机存在多个 Intovo.app 副本，系统设置里的开关可能授权给了旧路径副本）。请点击工作台顶部的「📂 定位当前应用」，将其拖入「系统设置 -> 隐私与安全性 -> 屏幕录制」并点击「🔄 授权后重启生效」。'
           );
         }
         throw err;

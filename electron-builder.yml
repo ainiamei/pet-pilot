@@ -1,5 +1,5 @@
 appId: com.petpilot.assistant
-productName: PetPilot
+productName: Intovo
 artifactName: ${productName}-${os}-${arch}-${version}.${ext}
 
 directories:
@@ -19,6 +19,10 @@ extraResources:
     to: tab-extension
   - from: build/icon.png
     to: icon.png
+  - from: build/trayTemplate.png
+    to: trayTemplate.png
+  - from: build/trayTemplate@2x.png
+    to: trayTemplate@2x.png
   - from: resources/bin
     to: bin
     filter:
@@ -36,14 +40,14 @@ mac:
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
-    NSMicrophoneUsageDescription: "PetPilot 需要访问麦克风以提供端侧离线语音指令输入。"
-    NSSpeechRecognitionUsageDescription: "PetPilot 需要系统语音识别权限以将您的语音离线转换为任务文本。"
+    NSMicrophoneUsageDescription: "Intovo 需要访问麦克风以提供端侧离线语音指令输入。"
+    NSSpeechRecognitionUsageDescription: "Intovo 需要系统语音识别权限以将您的语音离线转换为任务文本。"
     NSCalendarsUsageDescription: "读取日历以生成日程简报，或按您的指示创建事件。"
     NSCalendarsFullAccessUsageDescription: "读取日历以生成日程简报，或按您的指示创建事件。"
     NSRemindersUsageDescription: "读取提醒事项以生成简报，或按您的指示创建提醒。"
     NSRemindersFullAccessUsageDescription: "读取提醒事项以生成简报，或按您的指示创建提醒。"
-    NSAppleEventsUsageDescription: "PetPilot 需要自动化权限以执行原生 AppleScript 与桌面应用快捷控制。"
-    NSScreenCaptureUsageDescription: "PetPilot 在视觉兜底模式下需要屏幕录制权限以定位无语义自绘控件。"
+    NSAppleEventsUsageDescription: "Intovo 需要自动化权限以执行原生 AppleScript 与桌面应用快捷控制。"
+    NSScreenCaptureUsageDescription: "Intovo 在视觉兜底模式下需要屏幕录制权限以定位无语义自绘控件。"
   target:
     - target: dmg
       arch:
@@ -76,7 +80,7 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: PetPilot 灵爪助手
+  shortcutName: Intovo
   include: build/installer.nsh
 
 publish:

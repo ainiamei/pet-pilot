@@ -64,7 +64,7 @@ export function DesktopPermissionRecovery({ checkpoint, update, resume, resuming
       await window.pilotAPI.requestPermissions(permission);
       await refresh();
     } catch {
-      setNotice('无法打开系统设置。请在“隐私与安全性”中检查 PetPilot 的授权。');
+      setNotice('无法打开系统设置。请在“隐私与安全性”中检查 Intovo 的授权。');
     } finally {
       setOpening(false);
     }

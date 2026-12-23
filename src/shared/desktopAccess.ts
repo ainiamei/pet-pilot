@@ -53,7 +53,7 @@ export function desktopPermissionNotice(issue: DesktopPermissionIssue) {
   if (issue.unavailable) return '暂时无法检测桌面权限，请重新检查。';
   const labels = issue.missing.map((name) => '「' + desktopPermissionLabels[name] + '」').join('和');
   return (
-    `请在 macOS 系统设置中为当前运行的 PetPilot.app 开启${labels}。` +
+    `请在 macOS 系统设置中为当前运行的 Intovo.app 开启${labels}。` +
     '如有多个副本，可在工作台「设置 → 系统权限」中点「在访达中显示当前应用」核对。'
   );
 }

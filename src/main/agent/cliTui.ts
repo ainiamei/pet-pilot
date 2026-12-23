@@ -185,7 +185,7 @@ export function formatStatusDashboard(info: {
   const cachePct =
     info.sessionTokens > 0 ? Math.round((info.sessionCached / info.sessionTokens) * 100) : 0;
   const lines = [
-    '╭─ 🐾 PetPilot Session Status ───────────────────────────────',
+    '╭─ Intovo Session Status ───────────────────────────────',
     `│ Thread   : ${info.threadId} (${info.turnCount} turns)`,
     `│ Workspace: ${info.cwd}`,
     `│ Model    : ${info.model} (${info.provider})`,
@@ -253,7 +253,7 @@ export function formatMcpStatusSummary(cwd: string): string {
     }
   }
   if (!servers.length) {
-    return '🔌 当前工作区未检测到项目级 MCP 服务器配置（可在 .mcp.json 或 .claude/settings.json 中配置 mcpServers，或运行 `petpilot mcp-serve` 将 PetPilot 暴露为 MCP Server）。';
+    return '🔌 当前工作区未检测到项目级 MCP 服务器配置（可在 .mcp.json 或 .claude/settings.json 中配置 mcpServers，或运行 `petpilot mcp-serve` 将 Intovo 暴露为 MCP Server）。';
   }
   return `🔌 已发现 ${servers.length} 个项目级 MCP 服务器：\n${servers.join('\n')}`;
 }

@@ -104,8 +104,8 @@ async function launchWorkbench(location, scratch, { preserveProfile = false } = 
   const isMac = process.platform === 'darwin';
   if (!isMac && process.platform !== 'win32') throw new Error('requires_macos_or_windows');
   const target = await realpath(location);
-  const executable = isMac ? path.join(target, 'Contents', 'MacOS', 'PetPilot')
-    : target.toLowerCase().endsWith('.exe') ? target : path.join(target, 'PetPilot.exe');
+  const executable = isMac ? path.join(target, 'Contents', 'MacOS', path.basename(target, '.app'))
+    : target.toLowerCase().endsWith('.exe') ? target : path.join(target, 'Intovo.exe');
   const resources = isMac ? path.join(target, 'Contents', 'Resources') : path.join(path.dirname(executable), 'resources');
   if (!(await stat(path.join(resources, 'app.asar'))).isFile()) throw new Error('requires_packaged_app');
   const profile = path.join(scratch, 'profile');

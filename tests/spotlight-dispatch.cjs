@@ -16,7 +16,9 @@ if (fixtureName === undefined) {
   const owned = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-spotlight-test-'));
   let status = 1;
   try {
-    const worker = spawnSync(process.execPath, [__filename, '--user-data-dir=' + owned], {
+    const userData = path.join(owned, 'renderer');
+    fs.mkdirSync(userData);
+    const worker = spawnSync(process.execPath, [__filename, '--user-data-dir=' + userData], {
       env: { ...process.env, PETPILOT_SPOTLIGHT_FIXTURE_NAME: path.basename(owned) },
       stdio: 'inherit',
       // Cap the entire worker as well as the individual suites below.
@@ -41,8 +43,35 @@ if (fixtureName === undefined) {
 
 assert.match(fixtureName, /^petpilot-spotlight-test-[a-zA-Z0-9]{6}$/);
 const root = path.resolve(__dirname, '..');
-const scratch = path.join(os.tmpdir(), fixtureName);
-app.setPath('userData', scratch);
+const profile = path.join(os.tmpdir(), fixtureName);
+const scratch = path.join(profile, 'renderer');
+fs.copyFileSync(path.join(root, 'src/renderer/public/intovo.png'), path.join(profile, 'intovo.png'));
+
+const identity = path.join(profile, 'identity.cjs');
+buildSync({
+  entryPoints: [path.join(root, 'src/main/system/productIdentity.ts')],
+  bundle: true,
+  platform: 'node',
+  outfile: identity
+});
+const { configureProductIdentity } = require(identity);
+const paths = new Map();
+configureProductIdentity({
+  commandLine: { getSwitchValue: () => '' },
+  getPath: (key) => {
+    assert.equal(key, 'appData');
+    return profile;
+  },
+  setName: (name) => assert.equal(name, 'Intovo'),
+  setPath: (key, dir) => paths.set(key, dir)
+});
+for (const key of ['userData', 'sessionData']) assert.equal(paths.get(key), path.join(profile, 'PetPilot'));
+configureProductIdentity(app);
+assert.equal(app.getName(), 'Intovo');
+for (const key of ['userData', 'sessionData']) {
+  assert.equal(fs.realpathSync(app.getPath(key)), fs.realpathSync(scratch));
+}
+console.log('PASS Intovo retains the legacy data path and honors isolated Electron profiles');
 app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 const preload = path.join(scratch, 'preload.cjs');
@@ -155,6 +184,8 @@ async function check() {
   const open = (sessionId) =>
     send('pilot:spotlight-open', { sessionId, modelLabel: 'local', isLocalModel: true });
   await win.loadFile(path.join(scratch, 'index.html'));
+  assert.equal(win.webContents.getTitle(), 'Intovo Spotlight');
+  assert.equal(await js("document.querySelector('.brand-dot').naturalWidth"), 80);
 
   open(sid);
   enqueue = () => {

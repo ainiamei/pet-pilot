@@ -191,7 +191,7 @@ function PaletteDialog({
       items.push({
         id: 'act:run-doctor',
         group: '快捷操作',
-        title: '运行 PetPilot Doctor 环境体检',
+        title: '运行 Intovo Doctor 环境体检',
         subtitle: '检查 Git、磁盘、MCP、离线激活状态与运行环境健康度',
         keywords: 'doctor health diagnostic check',
         icon: 'activity',

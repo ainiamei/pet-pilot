@@ -109,7 +109,7 @@ export async function readTabPage(
       }
       if (pages && result.tableIssue) return reject(result.tableIssue);
       if (result.upgradeRequired || (pages && !result.blocked && !result.page && !result.range))
-        return reject('请更新并重新加载 PetPilot 标签页接管扩展 1.7.0，再授权当前页。');
+        return reject('请更新并重新加载 Intovo 标签页接管扩展 1.7.0，再授权当前页。');
       if (mode === 'scroll')
         return reject(
           '无法核实滚动表格。请使用接管扩展 1.7.0，从列表顶部开始，确认行号连续、总行数可读且账号未变。'

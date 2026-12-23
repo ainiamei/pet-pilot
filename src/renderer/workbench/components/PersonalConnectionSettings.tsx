@@ -150,7 +150,7 @@ export function PersonalConnectionSettings({ macOS, windows, morning, openSessio
   return <section id="settings-connections" className="panel-card settings-connections">
     <h2>远程与日程</h2>
     <h3>远程网关</h3>
-    <p className="settings-hint">允许指定单聊派单和审批。PetPilot 需要保持运行并联网。任务产物会回传给发起者。</p>
+    <p className="settings-hint">允许指定单聊派单和审批。Intovo 需要保持运行并联网。任务产物会回传给发起者。</p>
     <div className="connection-providers" role="group" aria-label="远程渠道">
       {REMOTE_PROVIDERS.map((name) => <button type="button" className="btn btn-ghost" key={name}
         aria-pressed={provider === name} onClick={() => setProvider(name)}>{titles[name]}</button>)}

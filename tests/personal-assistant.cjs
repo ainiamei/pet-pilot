@@ -304,7 +304,7 @@ async function testResearch() {
   assert.match(fs.readFileSync(report.artifacts.find((file) => file.endsWith('.html')), 'utf8'), /<details>.*?Counts differed/);
 
   const cancel = new AbortController();
-  const before = fs.readdirSync(path.join(scratch, 'PetPilot Research'));
+  const before = fs.readdirSync(path.join(scratch, 'Intovo Research'));
   await assert.rejects(runDeepResearch('Cancelled fixture', scratch, {
     signal: cancel.signal,
     approvedQueries: ['approved'],
@@ -315,7 +315,7 @@ async function testResearch() {
     read: async () => assert.fail('Cancelled ADK work must not fetch more sources'),
     ask: async () => assert.fail('Cancelled ADK work must not call a model')
   }), /fixture research stopped/);
-  assert.deepEqual(fs.readdirSync(path.join(scratch, 'PetPilot Research')), before);
+  assert.deepEqual(fs.readdirSync(path.join(scratch, 'Intovo Research')), before);
 }
 
 async function testPrivateResearch() {
@@ -809,6 +809,13 @@ function testImageRequests() {
   assert.equal(selectGeneratedImage(linked, { open: true }), file);
   assert.equal(selectGeneratedImage(linked, { open: true, fileName: 'PetPilot-1e23fd6a-1cd.png' }), undefined);
   assert.equal(generatedImagePrompt(linked, file), '红色的花');
+  const current = path.join(scratch, 'Intovo-c24f9c2a-d83.png');
+  linked.push({ role: 'assistant', artifacts: [current], runStatus: 'completed' });
+  for (const expected of [file, current]) {
+    const intent = imagePreviewIntent({ prompt: '打开 ' + path.basename(expected) });
+    assert.equal(intent.fileName, path.basename(expected));
+    assert.equal(selectGeneratedImage(linked, intent), expected);
+  }
 }
 
 async function testSameSessionFollowUp() {

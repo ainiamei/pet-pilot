@@ -220,7 +220,7 @@ function buildStyledPrintHtml(markdown: string, title: string, charts: ReportCha
 </head>
 <body>
   <h1>${escapeXml(title)}</h1>
-  <div class="doc-meta">由 PetPilot 灵爪超级助手生成 · ${new Date().toLocaleString()}</div>
+  <div class="doc-meta">由 Intovo 生成 · ${new Date().toLocaleString()}</div>
   ${bodyHtml}
   ${renderReportCharts(charts)}
 </body>

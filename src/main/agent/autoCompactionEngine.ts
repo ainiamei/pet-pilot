@@ -136,7 +136,7 @@ export function compactConversationHistory(
 
   for (const m of older) {
     const txt = extractText(m.content).trim();
-    if (m.role === 'user' && txt && !txt.startsWith('[PetPilot 上下文压缩摘要')) {
+    if (m.role === 'user' && txt && !/^\[(?:Intovo|PetPilot) 上下文压缩摘要/.test(txt)) {
       userGoals.push(txt.replace(/\s+/g, ' ').slice(0, 140));
     }
     if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
@@ -161,7 +161,7 @@ export function compactConversationHistory(
   }
 
   const digestLines: string[] = [
-    `[PetPilot 上下文压缩摘要｜已折叠较早 ${older.length} 条消息]`
+    `[Intovo 上下文压缩摘要｜已折叠较早 ${older.length} 条消息]`
   ];
   if (opts.focus?.trim()) {
     digestLines.push(`🎯 用户指定重点保留：${opts.focus.trim()}`);

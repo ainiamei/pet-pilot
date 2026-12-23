@@ -193,7 +193,7 @@ async function operate(command, origin, epoch, navigation, sessionId) {
       Object.keys(command).some((key) => !['action', 'readOnly', 'readId', 'followId'].includes(key))
     )
       return refused('只读核验不能与其他操作混用。');
-    // Between questions the user may focus PetPilot and the page may
+    // Between questions the user may focus Intovo and the page may
     // change. Start a new two-read check in the same document and account.
     if (
       following &&
@@ -1537,14 +1537,14 @@ chrome.runtime.onMessage.addListener((request, sender, respond) => {
       return { ok: true };
     }
     if (request.action !== 'grant' || !/^[a-f0-9]{64}$/.test(request.code))
-      throw new Error('请输入有效的 PetPilot 配对码。');
+      throw new Error('请输入有效的 Intovo 配对码。');
     const tab = await chrome.tabs.get(request.tab);
     if (!tab.active) throw new Error('请先选中要接管的标签页。');
     const url = new URL(tab.url);
     if (!['https:', 'http:'].includes(url.protocol)) throw new Error('仅支持普通 HTTP(S) 网页。');
     await revoke(tab.id);
     const claim = await post('/claim', request.code, { origin: url.origin, tab: tab.id });
-    if (claim.revoked) throw new Error('配对码已过期，请从 PetPilot 托盘重新复制。');
+    if (claim.revoked) throw new Error('配对码已过期，请从 Intovo 托盘重新复制。');
     await chrome.storage.session.set({ [key(tab.id)]: { ...claim, tab: tab.id, origin: url.origin } });
     void pump();
     return { ok: true };

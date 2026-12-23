@@ -177,7 +177,7 @@ export async function captureAmbientContext(
         { timeout: timeoutMs, maxBuffer: 1024 * 1024 }
       );
       const parsed = JSON.parse(stdout.trim());
-      if (parsed.frontmostApp && !String(parsed.frontmostApp).includes('PetPilot')) {
+      if (parsed.frontmostApp && !/Intovo|PetPilot/i.test(String(parsed.frontmostApp))) {
         snapshot.frontmostApp = parsed.frontmostApp;
       }
       if (Array.isArray(parsed.selectedFiles)) {

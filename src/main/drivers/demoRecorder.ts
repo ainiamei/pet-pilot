@@ -378,7 +378,7 @@ export class DemoRecorder {
         `用户刚刚在电脑上亲手操作演示了一遍软件流程，以下是底层无障碍树捕获到的真实操作轨迹：`,
         taskHint ? `【用户补充说明】：${taskHint}` : '',
         `【捕获到的操作事件序列】：\n${traceLines || '(仅用户文字说明)'}`,
-        `请将上述人类示范提炼为一张高可靠、可复用的 PetPilot 专属应用技能卡（结合 execute_gui_macro 快捷键连招与 desktop_app_control 的 @u 控件点击），严格只输出如下 JSON 对象（不要输出多余解释）：`,
+        `请将上述人类示范提炼为一张高可靠、可复用的 Intovo 专属应用技能卡（结合 execute_gui_macro 快捷键连招与 desktop_app_control 的 @u 控件点击），严格只输出如下 JSON 对象（不要输出多余解释）：`,
         `{`,
         `  "appName": "目标软件名与技能名",`,
         `  "keywords": ["触发词1", "触发词2"],`,

@@ -102,7 +102,7 @@ async function pack() {
       }
     });
     if (dirOnly) {
-      const bundle = path.join('mac-arm64', 'PetPilot.app');
+      const bundle = path.join('mac-arm64', 'Intovo.app');
       await fs.stat(path.join(staging, bundle));
       await fs.rename(staging, output);
       console.log('已验证本地 App 签名完整性。');

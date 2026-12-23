@@ -226,7 +226,7 @@ function say(
   speechFooterEl.classList.toggle('hidden', !opts.showWbLink);
   bubbleSessionId = opts.sessionId;
   if (opts.isAI) {
-    speechAiTagEl.textContent = `✨ ${activeChar().name} · 灵爪助手`;
+    speechAiTagEl.textContent = `✨ ${activeChar().name} · Intovo`;
     speakAloudIfEnabled(cleaned);
   }
   speechBubble.show(cleaned, duration);
@@ -804,7 +804,7 @@ window.pilotAPI?.getInitState().then((init: unknown) => {
   applySettingsToPet(init.settings);
   if (state.chatOpen || petSubmitting || state.pendingApprovalId || state.agentPhase !== 'idle' ||
       !bubbleEl.classList.contains('hidden')) return;
-  say(`你好呀！我是灵爪超级助手「${activeChar().name}」，按住 Option 或 Alt 单击我就能下达任务，也可以直接拖入文件。`, 5200);
+  say(`你好呀！我是 Intovo 的桌面伙伴「${activeChar().name}」，按住 Option 或 Alt 单击我就能下达任务，也可以直接拖入文件。`, 5200);
 }).catch(() => {
   // A subsequent settings event can still initialize the pet.
   console.warn('暂时无法加载桌宠设置。');

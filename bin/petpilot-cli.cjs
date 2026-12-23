@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * PetPilot Headless Codex CLI (`petpilot`)
+ * Intovo Headless Codex CLI (`petpilot`)
  *
  * Usage:
  *   petpilot context [--cwd <dir>] [--json]
@@ -172,7 +172,7 @@ async function main() {
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
     process.stdout.write(
       [
-        'PetPilot Headless Codex CLI',
+        'Intovo Headless Codex CLI',
         '',
         'Commands:',
         '  petpilot context [--cwd <dir>] [--json]                              Inspect hierarchical AGENTS.md + Repo Map',
@@ -188,7 +188,7 @@ async function main() {
         '  petpilot export  [<id> | --last] [--format md|json|jsonl] [-o file]  Export persisted CLI session transcript',
         '  petpilot chat    [--cwd <dir>] [--resume <id|--last>] [options]      Start interactive multi-turn terminal REPL',
         '  petpilot serve   [--stdio | --port <n>] [--token <secret>]           Start Codex-style JSON-RPC 2.0 App-Server',
-        '  petpilot mcp-serve [--cwd <dir>] [--read-only] [--allow-tools a,b]   Expose PetPilot tools as a standard MCP stdio server',
+        '  petpilot mcp-serve [--cwd <dir>] [--read-only] [--allow-tools a,b]   Expose Intovo tools as a standard MCP stdio server',
         '  petpilot eval    [--suite <file>] [--offline-smoke] [--report <md>]  Run standardized Agent benchmark & cost/latency scorecard',
         '  petpilot pr-fix  [--pr <n>] [--log <file>] [--cmd "<c>"] [--dry-run] Auto-triage CI/test failures, patch root cause, and re-verify',
         '',
@@ -202,7 +202,7 @@ async function main() {
         '  --image <file> (-i)                                      Attach local image(s) for multimodal vision input (repeatable)',
         '  --base-url <url> --api-key <key> --model <name>          Override PETPILOT_API_BASE / PETPILOT_API_KEY / PETPILOT_MODEL',
         '  --provider openai|anthropic|gemini|ollama                Explicitly select wire protocol (auto-detected by default)',
-        '  --profile <name>                                         Load named model profile from ~/.petpilot/cli-profiles.json or PetPilot settings',
+        '  --profile <name>                                         Load named model profile from ~/.petpilot/cli-profiles.json or Intovo settings',
         '  --max-rounds <n>                                         Max agent tool rounds (default: 12)'
       ].join('\n') + '\n'
     );
@@ -575,7 +575,7 @@ async function main() {
 
     const rewindMgr = new core.TurnRewindManager(effectiveCwd, thread.id);
 
-    process.stdout.write(`🐾 PetPilot Interactive TUI [${thread.id}] (${effectiveCwd} | model=${model} | sandbox=${sandboxMode})\n`);
+    process.stdout.write(`Intovo Interactive TUI [${thread.id}] (${effectiveCwd} | model=${model} | sandbox=${sandboxMode})\n`);
     process.stdout.write('支持 Tab 补全 /命令 与 @文件，Ctrl+C 中断当前轮次不退出。常用：/status /diff /review /resume /mcp /rewind /mode /doctor /compact /verify /exit\n');
 
     const rl = readline.createInterface({
@@ -964,7 +964,7 @@ async function main() {
 
     if (flags.stdio || !flags.port) {
       server.attachStdio(process.stdin, process.stdout);
-      process.stderr.write('PetPilot JSON-RPC 2.0 App-Server listening on stdio\n');
+      process.stderr.write('Intovo JSON-RPC 2.0 App-Server listening on stdio\n');
       return;
     }
 
@@ -974,7 +974,7 @@ async function main() {
     printOut(
       asJson
         ? { ok: true, transport: 'http', url: httpSrv.url, rpcEndpoint: `${httpSrv.url}/rpc`, eventsEndpoint: `${httpSrv.url}/events` }
-        : `PetPilot JSON-RPC 2.0 App-Server listening on ${httpSrv.url} (POST /rpc, GET /events, GET /health)`,
+        : `Intovo JSON-RPC 2.0 App-Server listening on ${httpSrv.url} (POST /rpc, GET /events, GET /health)`,
       asJson
     );
     return;
@@ -990,7 +990,7 @@ async function main() {
       allowTools
     });
     mcp.attachStdio(process.stdin, process.stdout);
-    process.stderr.write(`PetPilot MCP stdio server ready (cwd=${cwd}, tools=${mcp.listTools().length})\n`);
+    process.stderr.write(`Intovo MCP stdio server ready (cwd=${cwd}, tools=${mcp.listTools().length})\n`);
     return;
   }
 

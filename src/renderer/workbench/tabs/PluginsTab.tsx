@@ -810,7 +810,7 @@ export default function PluginsTab({ model }: { model: WorkbenchState }) {
         >
           {'把任意 Webhook、飞书/企微群机器人、公司内部接口或公开 API 的 '}
           <code>{'curl'}</code>
-          {' 命令粘贴进来，PetPilot 自动提取 URL、请求头与 JSON 参数生成热加载本地插件，大模型立即就能按自然语言调用！'}
+          {' 命令粘贴进来，Intovo 自动提取 URL、请求头与 JSON 参数生成热加载本地插件，大模型立即就能按自然语言调用！'}
         </div>
         <div className="grid-3">
           <div className="form-field">

@@ -1,6 +1,6 @@
 import Cocoa
 
-func renderIcon(size: Int) -> Data {
+func renderIcon(size: Int, menuTemplate: Bool = false) -> Data {
     let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil,
         pixelsWide: size,
@@ -21,135 +21,61 @@ func renderIcon(size: Int) -> Data {
     ctx.setAllowsAntialiasing(true)
     ctx.setShouldAntialias(true)
 
-    let s = CGFloat(size)
-    let pad = s * 0.088
-    let cardRect = NSRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
-    let radius = cardRect.width * 0.225
-
-    // 1. macOS Squircle Background with Deep Indigo -> Cyan-Blue Gradient
-    let bgPath = NSBezierPath(roundedRect: cardRect, xRadius: radius, yRadius: radius)
-    let bgGrad = NSGradient(colors: [
-        NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.22, alpha: 1.0),
-        NSColor(calibratedRed: 0.11, green: 0.24, blue: 0.52, alpha: 1.0),
-        NSColor(calibratedRed: 0.08, green: 0.58, blue: 0.78, alpha: 1.0)
-    ])!
-    bgGrad.draw(in: bgPath, angle: 55)
-
-    // Subtle radial aurora glow behind mascot
-    ctx.saveGState()
-    bgPath.addClip()
-    let glowColors = [
-        NSColor(calibratedRed: 0.22, green: 0.86, blue: 0.98, alpha: 0.42).cgColor,
-        NSColor(calibratedRed: 0.22, green: 0.86, blue: 0.98, alpha: 0.0).cgColor
-    ] as CFArray
-    let glowGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glowColors, locations: [0.0, 1.0])!
-    ctx.drawRadialGradient(
-        glowGrad,
-        startCenter: CGPoint(x: s * 0.5, y: s * 0.56),
-        startRadius: 0,
-        endCenter: CGPoint(x: s * 0.5, y: s * 0.56),
-        endRadius: s * 0.38,
-        options: []
-    )
-
-    // Glassy inner rim highlight
-    NSColor(calibratedWhite: 1.0, alpha: 0.24).setStroke()
-    bgPath.lineWidth = max(1.5, s * 0.012)
-    bgPath.stroke()
-
-    let cx = s * 0.5
-    let cy = s * 0.53
-
-    // 2. Stylized Spirit Cat Ears (Left & Right)
-    func drawEar(sign: CGFloat) {
-        let earOuter = NSBezierPath()
-        earOuter.move(to: NSPoint(x: cx + sign * s * 0.09, y: cy + s * 0.12))
-        earOuter.line(to: NSPoint(x: cx + sign * s * 0.25, y: cy + s * 0.29))
-        earOuter.line(to: NSPoint(x: cx + sign * s * 0.27, y: cy + s * 0.04))
-        earOuter.close()
-        NSColor(calibratedRed: 0.96, green: 0.98, blue: 1.0, alpha: 1.0).setFill()
-        earOuter.fill()
-
-        let earInner = NSBezierPath()
-        earInner.move(to: NSPoint(x: cx + sign * s * 0.13, y: cy + s * 0.12))
-        earInner.line(to: NSPoint(x: cx + sign * s * 0.23, y: cy + s * 0.24))
-        earInner.line(to: NSPoint(x: cx + sign * s * 0.24, y: cy + s * 0.07))
-        earInner.close()
-        NSColor(calibratedRed: 1.0, green: 0.48, blue: 0.64, alpha: 1.0).setFill()
-        earInner.fill()
-    }
-    drawEar(sign: -1)
-    drawEar(sign: 1)
-
-    // 3. Rounded Cat Head
-    let headW = s * 0.54
-    let headH = s * 0.44
-    let headRect = NSRect(x: cx - headW / 2, y: cy - headH * 0.48, width: headW, height: headH)
-    let headPath = NSBezierPath(roundedRect: headRect, xRadius: headH * 0.46, yRadius: headH * 0.46)
-    let headGrad = NSGradient(
-        starting: NSColor(calibratedRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
-        ending: NSColor(calibratedRed: 0.88, green: 0.94, blue: 1.0, alpha: 1.0)
-    )!
-    headGrad.draw(in: headPath, angle: -90)
-
-    // 4. Cyber Visor Face Mask
-    let visorW = s * 0.42
-    let visorH = s * 0.22
-    let visorRect = NSRect(x: cx - visorW / 2, y: cy - s * 0.07, width: visorW, height: visorH)
-    let visorPath = NSBezierPath(roundedRect: visorRect, xRadius: visorH * 0.48, yRadius: visorH * 0.48)
-    NSColor(calibratedRed: 0.07, green: 0.13, blue: 0.26, alpha: 1.0).setFill()
-    visorPath.fill()
-
-    // Glowing Neon Cyan Eyes inside Visor
-    for sign: CGFloat in [-1, 1] {
-        let eyeW = s * 0.072
-        let eyeH = s * 0.092
-        let ex = cx + sign * s * 0.105 - eyeW / 2
-        let ey = cy - s * 0.005
-        let eyePath = NSBezierPath(ovalIn: NSRect(x: ex, y: ey, width: eyeW, height: eyeH))
-        NSColor(calibratedRed: 0.22, green: 0.92, blue: 1.0, alpha: 1.0).setFill()
-        eyePath.fill()
-
-        let spec = NSBezierPath(ovalIn: NSRect(x: ex + eyeW * 0.24, y: ey + eyeH * 0.52, width: eyeW * 0.34, height: eyeW * 0.34))
-        NSColor.white.setFill()
-        spec.fill()
+    // Use a 100-unit, top-left origin for all sizes. The menu bar needs
+    // only the silhouette so macOS can tint it against any wallpaper.
+    let scale = CGFloat(size) / 100
+    ctx.translateBy(x: 0, y: CGFloat(size))
+    ctx.scaleBy(x: scale, y: -scale)
+    if menuTemplate {
+        ctx.translateBy(x: -22, y: -22)
+        ctx.scaleBy(x: 1.44, y: 1.44)
+    } else {
+        let inset: CGFloat = size <= 32 ? 4 : 8
+        let tile = NSBezierPath(roundedRect: NSRect(x: inset, y: inset, width: 100 - 2 * inset, height: 100 - 2 * inset),
+                                xRadius: 19, yRadius: 19)
+        let blue = NSGradient(colors: [
+            NSColor(srgbRed: 0.035, green: 0.046, blue: 0.60, alpha: 1),
+            NSColor(srgbRed: 0.047, green: 0.11, blue: 0.91, alpha: 1),
+            NSColor(srgbRed: 0.02, green: 0.33, blue: 1, alpha: 1)
+        ])!
+        blue.draw(in: tile, angle: 53)
     }
 
-    // Cute Coral Nose
-    let nose = NSBezierPath()
-    nose.move(to: NSPoint(x: cx - s * 0.024, y: cy - s * 0.025))
-    nose.line(to: NSPoint(x: cx + s * 0.024, y: cy - s * 0.025))
-    nose.line(to: NSPoint(x: cx, y: cy - s * 0.052))
-    nose.close()
-    NSColor(calibratedRed: 1.0, green: 0.46, blue: 0.62, alpha: 1.0).setFill()
-    nose.fill()
+    let small = size <= 32
+    let dot = NSBezierPath(ovalIn: NSRect(x: 32, y: small ? 20 : 22, width: 16, height: 16))
+    let mint = NSColor(srgbRed: 0.09, green: 0.95, blue: 0.82, alpha: 1)
+    (menuTemplate ? NSColor.black : mint).setFill()
+    dot.fill()
 
-    // 5. Golden-Cyan Glowing Spirit Paw Badge at Bottom-Right
-    let px = s * 0.69
-    let py = s * 0.27
-    let badgeR = s * 0.145
-    let badgeRect = NSRect(x: px - badgeR, y: py - badgeR, width: badgeR * 2, height: badgeR * 2)
-    let badgePath = NSBezierPath(ovalIn: badgeRect)
-    let badgeGrad = NSGradient(
-        starting: NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.22, alpha: 1.0),
-        ending: NSColor(calibratedRed: 0.98, green: 0.45, blue: 0.18, alpha: 1.0)
-    )!
-    badgeGrad.draw(in: badgePath, angle: -45)
-    NSColor(calibratedWhite: 1.0, alpha: 0.9).setStroke()
-    badgePath.lineWidth = max(1.2, s * 0.015)
-    badgePath.stroke()
-
-    // White Paw Pad + 4 Toe Beans inside Badge
-    NSColor.white.setFill()
-    let mainPad = NSBezierPath(ovalIn: NSRect(x: px - s * 0.052, y: py - s * 0.062, width: s * 0.104, height: s * 0.082))
-    mainPad.fill()
-    let toes: [(CGFloat, CGFloat)] = [(-0.062, 0.022), (-0.022, 0.055), (0.022, 0.055), (0.062, 0.022)]
-    for (tx, ty) in toes {
-        let bean = NSBezierPath(ovalIn: NSRect(x: px + s * tx - s * 0.019, y: py + s * ty - s * 0.024, width: s * 0.038, height: s * 0.048))
-        bean.fill()
+    // The stem of the italic i turns into a single rising stroke.
+    let stroke = NSBezierPath()
+    stroke.move(to: NSPoint(x: 25, y: 47))
+    stroke.curve(to: NSPoint(x: 39, y: 41), controlPoint1: NSPoint(x: 29, y: 43), controlPoint2: NSPoint(x: 34, y: 41))
+    stroke.curve(to: NSPoint(x: 43, y: 49), controlPoint1: NSPoint(x: 44, y: 41), controlPoint2: NSPoint(x: 46, y: 44))
+    stroke.curve(to: NSPoint(x: 39, y: 65), controlPoint1: NSPoint(x: 39, y: 56), controlPoint2: NSPoint(x: 31, y: 65))
+    stroke.curve(to: NSPoint(x: 74, y: 48), controlPoint1: NSPoint(x: 49, y: 65), controlPoint2: NSPoint(x: 66, y: 48))
+    stroke.curve(to: NSPoint(x: 73, y: 56), controlPoint1: NSPoint(x: 80, y: 48), controlPoint2: NSPoint(x: 78, y: 52))
+    stroke.curve(to: NSPoint(x: 35, y: 78), controlPoint1: NSPoint(x: 62, y: 65), controlPoint2: NSPoint(x: 46, y: 78))
+    stroke.curve(to: NSPoint(x: 23, y: 69), controlPoint1: NSPoint(x: 28, y: 78), controlPoint2: NSPoint(x: 24, y: 74))
+    stroke.curve(to: NSPoint(x: 29, y: 50), controlPoint1: NSPoint(x: 22, y: 63), controlPoint2: NSPoint(x: 26, y: 56))
+    stroke.curve(to: NSPoint(x: 25, y: 48), controlPoint1: NSPoint(x: 31, y: 46), controlPoint2: NSPoint(x: 29, y: 46))
+    stroke.curve(to: NSPoint(x: 25, y: 47), controlPoint1: NSPoint(x: 24, y: 48.5), controlPoint2: NSPoint(x: 24, y: 48))
+    stroke.close()
+    (menuTemplate ? NSColor.black : NSColor.white).setFill()
+    stroke.fill()
+    if !small && !menuTemplate {
+        ctx.saveGState()
+        stroke.addClip()
+        let fold = NSBezierPath()
+        fold.move(to: NSPoint(x: 22, y: 67))
+        fold.curve(to: NSPoint(x: 74, y: 54), controlPoint1: NSPoint(x: 29, y: 83), controlPoint2: NSPoint(x: 62, y: 61))
+        fold.line(to: NSPoint(x: 74, y: 80))
+        fold.line(to: NSPoint(x: 22, y: 80))
+        fold.close()
+        NSGradient(starting: NSColor.white.withAlphaComponent(0),
+                   ending: NSColor(srgbRed: 0.48, green: 0.82, blue: 1, alpha: 1))!.draw(in: fold, angle: 90)
+        ctx.restoreGState()
     }
-
-    ctx.restoreGState()
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
 }
@@ -161,6 +87,11 @@ try? fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
 // Write master 1024x1024 PNG
 let png1024 = renderIcon(size: 1024)
 try! png1024.write(to: buildDir.appendingPathComponent("icon.png"))
+
+let rendererDir = URL(fileURLWithPath: "src/renderer/public")
+try renderIcon(size: 80).write(to: rendererDir.appendingPathComponent("intovo.png"))
+try renderIcon(size: 16, menuTemplate: true).write(to: buildDir.appendingPathComponent("trayTemplate.png"))
+try renderIcon(size: 32, menuTemplate: true).write(to: buildDir.appendingPathComponent("trayTemplate@2x.png"))
 
 // Generate complete Apple .iconset for iconutil -> icon.icns
 let iconsetDir = buildDir.appendingPathComponent("icon.iconset")

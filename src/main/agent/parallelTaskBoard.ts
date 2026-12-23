@@ -382,7 +382,7 @@ export class ParallelTaskBoardManager {
           {
             role: 'system',
             content: [
-              '你是 PetPilot 的并行研发任务架构师（对标 OpenAI Codex 多 Worktree 调度器）。',
+              '你是 Intovo 的并行研发任务架构师（对标 OpenAI Codex 多 Worktree 调度器）。',
               `当前工作区目录：${ws}。`,
               '请将用户的大目标拆解为 2 到 4 个相互独立、文件边界清晰、可同时在不同 Git Worktree 中并行执行的子任务。',
               '只输出严格合法的 JSON 数组（不要包裹额外说明），数组每项结构为：',
@@ -530,7 +530,7 @@ export class ParallelTaskBoardManager {
         {
           role: 'system',
           content: [
-            `你是 PetPilot 并行任务看板中的独立智能体「${task.role}」，负责任务：「${task.title}」。`,
+            `你是 Intovo 并行任务看板中的独立智能体「${task.role}」，负责任务：「${task.title}」。`,
             `工作目录：${taskCwd}${task.branchName ? `（独立 Git Worktree 分支：${task.branchName}，与主工作区物理隔离，可放心修改代码与运行检查）` : ''}。`,
             '请先按需调用 update_plan 制定清晰步骤，阅读相关文件后精准完成代码修改、验证或调研任务。',
             '不要执行 git commit 或 git push（代码审查与按 Hunk 提交将由用户在看板审阅台完成）。',
@@ -905,7 +905,7 @@ export class ParallelTaskBoardManager {
       const messages: Record<string, any>[] = [
         {
           role: 'system',
-          content: `你是 PetPilot 代码测试自愈引擎。当前工作目录：${targetRoot}。负责任务：${task.title}。`
+          content: `你是 Intovo 代码测试自愈引擎。当前工作目录：${targetRoot}。负责任务：${task.title}。`
         }
       ];
 
@@ -1242,7 +1242,7 @@ export class ParallelTaskBoardManager {
       });
 
       const prTitle = (params.title || task.commitMessage || task.title).trim();
-      const prBody = (params.body || task.summary || `Created by PetPilot Parallel Task Board (${task.branchName})`).trim();
+      const prBody = (params.body || task.summary || `Created by Intovo Parallel Task Board (${task.branchName})`).trim();
 
       // Try GitHub CLI (`gh pr create`) first
       try {

@@ -205,7 +205,7 @@ export function createReplyExporter(title: string | undefined, notify: (message:
     const failure = `导出 ${documentName} 失败，请重试。`;
     try {
       const result: unknown = await window.pilotAPI.exportDocument({
-        title: title || '灵爪助手报告',
+        title: title || 'Intovo 报告',
         markdown,
         format,
         ...(tableIndex !== undefined && { tableIndex })

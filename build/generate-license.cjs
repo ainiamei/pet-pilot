@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * PetPilot Offline Activation Code Issuer (`npm run license:gen`)
+ * Intovo Offline Activation Code Issuer (`npm run license:gen`)
  *
  * Uses your local Ed25519 private key at `~/.petpilot-issuer/license-signing-private.pem`
  * (or PETPILOT_LICENSE_PRIVATE_KEY) to mint cryptographically signed offline activation codes.

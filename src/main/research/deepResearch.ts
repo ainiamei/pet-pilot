@@ -253,7 +253,7 @@ async function composeResearch(question: string, workspace: string, queries: str
     ...sources.map((source, index) => `${index + 1}. ${citation(index + 1)} ${source.kind === 'web' ? safeText(source.title, 150) : ''}`)
   ];
   const markdown = lines.join('\n\n');
-  const outputDir = path.join(workspace, 'PetPilot Research', randomUUID());
+  const outputDir = path.join(workspace, 'Intovo Research', randomUUID());
   await fs.mkdir(outputDir, { recursive: true });
   const report = path.join(outputDir, '研究报告.md');
   const pdf = path.join(outputDir, '研究报告.pdf');

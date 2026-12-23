@@ -393,7 +393,7 @@ export function reviewPage(
     // 1.4 supported single-record lookup, but cannot establish table boundaries.
     if (!spreadsheet && scope.kind === 'records' && scope.keys.length === 1)
       return records(scope, labels, raw, origin);
-    return blocked('请更新并重新加载 PetPilot 标签页接管扩展 1.7.0。');
+    return blocked('请更新并重新加载 Intovo 标签页接管扩展 1.7.0。');
   }
   const candidates = matchingTables(scope, labels, tables);
   if (!candidates.length) return blocked('未找到包含指定列的可读表格，请核对表头。');

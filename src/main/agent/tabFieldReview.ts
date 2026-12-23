@@ -137,7 +137,7 @@ export class TabFieldReview {
         tokenizeOutputLiterals(this.prompt()).masked
       );
     if (this.unsupportedChoices) {
-      this.notice = '当前扩展无法核对选项。请更新并重新加载 PetPilot 标签页接管 1.3.0 或更高版本。';
+      this.notice = '当前扩展无法核对选项。请更新并重新加载 Intovo 标签页接管 1.3.0 或更高版本。';
       return this.notice + '\n';
     }
     this.notice = undefined;
@@ -175,7 +175,7 @@ export class TabFieldReview {
     if (this.notice) throw new Error(this.notice);
     const fields = parseFields(args);
     if (!this.targets) {
-      this.notice = '填写需要逐项核对。请更新并重新加载 PetPilot 标签页接管 1.3.0 或更高版本。';
+      this.notice = '填写需要逐项核对。请更新并重新加载 Intovo 标签页接管 1.3.0 或更高版本。';
       throw new Error(this.notice);
     }
     const previous = this.checkpoint.handedOffFields;

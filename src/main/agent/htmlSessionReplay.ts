@@ -46,7 +46,7 @@ function renderDiffOrPre(text: string): string {
  * with collapsible thinking blocks, tool call traces, colored diffs, and token/USD cost attribution.
  */
 export function renderInteractiveHtmlReplay(input: ReplayThreadInput): string {
-  const title = input.title || input.id || 'PetPilot Session Replay';
+  const title = input.title || input.id || 'Intovo Session Replay';
   const promptTok = Number(input.usage?.promptTokens || 0);
   const compTok = Number(input.usage?.completionTokens || 0);
   const totalTok = Number(input.usage?.totalTokens || promptTok + compTok);
@@ -59,7 +59,7 @@ export function renderInteractiveHtmlReplay(input: ReplayThreadInput): string {
     .map((m, idx) => {
       const role = String(m?.role || 'unknown');
       const roleLabel =
-        role === 'user' ? '👤 User' : role === 'assistant' ? '🐾 Assistant' : role === 'tool' ? '🔧 Tool Output' : role;
+        role === 'user' ? '👤 User' : role === 'assistant' ? 'Assistant' : role === 'tool' ? '🔧 Tool Output' : role;
       const contentStr =
         typeof m?.content === 'string'
           ? m.content
@@ -119,7 +119,7 @@ export function renderInteractiveHtmlReplay(input: ReplayThreadInput): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${escapeHtml(title)} · PetPilot Session Replay</title>
+  <title>${escapeHtml(title)} · Intovo Session Replay</title>
   <style>
     :root { --bg: #0b1120; --panel: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; }
     * { box-sizing: border-box; }
@@ -151,7 +151,7 @@ export function renderInteractiveHtmlReplay(input: ReplayThreadInput): string {
 </head>
 <body>
   <header>
-    <h1>🐾 ${escapeHtml(title)}</h1>
+    <h1>${escapeHtml(title)}</h1>
     <div class="meta">Thread: <code>${escapeHtml(input.id)}</code> · Model: <code>${escapeHtml(input.model || 'default')}</code> · CWD: <code>${escapeHtml(input.cwd || '')}</code></div>
   </header>
 

@@ -76,7 +76,16 @@ async function artifact(root, file, limit) {
   return readFile(actual);
 }
 
-async function installBundle(input, destination) {
+async function installBundle(input, destination, { previous = false } = {}) {
+  // Only an upgrade baseline can use the pre-rename executable. Never
+  // accept a stale PetPilot artifact in place of a current Intovo build.
+  const bundle = async (directory, suffix) => {
+    const files = await readdir(directory);
+    const names = previous ? ['Intovo', 'PetPilot'] : ['Intovo'];
+    const name = names.find((candidate) => files.includes(candidate + suffix));
+    if (!name) throw new Error('missing_packaged_application');
+    return path.join(directory, name + suffix);
+  };
   const resolved = await realpath(input);
   await mkdir(destination, { recursive: true });
   if (process.platform === 'darwin' && resolved.toLowerCase().endsWith('.dmg')) {
@@ -84,8 +93,9 @@ async function installBundle(input, destination) {
     await mkdir(mount);
     await exec('hdiutil', ['attach', resolved, '-nobrowse', '-readonly', '-mountpoint', mount], { timeout: 120_000 });
     try {
-      const target = path.join(destination, 'PetPilot.app');
-      await exec('/bin/cp', ['-cR', path.join(mount, 'PetPilot.app'), target], { timeout: 180_000 });
+      const source = await bundle(mount, '.app');
+      const target = path.join(destination, path.basename(source));
+      await exec('/bin/cp', ['-cR', source, target], { timeout: 180_000 });
       await exec('/usr/bin/codesign', ['--verify', '--deep', '--strict', target], { timeout: 120_000 });
       return target;
     } finally {
@@ -93,14 +103,16 @@ async function installBundle(input, destination) {
     }
   }
   if (process.platform === 'darwin') {
-    const target = path.join(destination, 'PetPilot.app');
+    const name = path.basename(resolved);
+    if (name !== 'Intovo.app' && !(previous && name === 'PetPilot.app')) throw new Error('unexpected_bundle_name');
+    const target = path.join(destination, name);
     await exec('/bin/cp', ['-cR', resolved, target], { timeout: 180_000 });
     await exec('/usr/bin/codesign', ['--verify', '--deep', '--strict', target], { timeout: 120_000 });
     return target;
   }
   if (resolved.toLowerCase().endsWith('.zip')) {
     await exec('tar.exe', ['-xf', resolved, '-C', destination], { timeout: 240_000 });
-    return path.join(destination, 'PetPilot.exe');
+    return bundle(destination, '.exe');
   }
   const source = resolved.toLowerCase().endsWith('.exe') ? path.dirname(resolved) : resolved;
   const weights = path.join(source, 'resources', 'offline', 'models');
@@ -111,7 +123,7 @@ async function installBundle(input, destination) {
     // The disposable installation shares immutable weights on the runner's volume.
     await link(path.join(weights, file), path.join(installedWeights, file));
   }
-  return path.join(destination, 'PetPilot.exe');
+  return bundle(destination, '.exe');
 }
 
 async function buildPreviousRelease(scratch) {
@@ -971,7 +983,7 @@ async function main() {
     let previousActivation;
     const beforeUpgrade = performance.now();
     if (previous) {
-      workbench = await launchWorkbench(await installBundle(previous, install), scratch);
+      workbench = await launchWorkbench(await installBundle(previous, install, { previous: true }), scratch);
       previousActivation = await prepareActivation(workbench, testLicense, { previous: true });
       await workbench.settings({ provider: 'openai', apiKey: fixture.token, modelMode: 'configured',
         baseUrl: fixture.origin + '/api/v1', mainModel: model });
@@ -982,7 +994,8 @@ async function main() {
       workbench = undefined;
       await rm(install, { recursive: true, force: true, maxRetries: 4 });
     }
-    workbench = await launchWorkbench(await installBundle(config.app, install), scratch, { preserveProfile: Boolean(previous) });
+    const installedApp = await installBundle(config.app, install);
+    workbench = await launchWorkbench(installedApp, scratch, { preserveProfile: Boolean(previous) });
     const activation = await prepareActivation(workbench, testLicense, { expectRetained: previousActivation === 'activated' });
     cases.push({
       activation,
@@ -996,7 +1009,7 @@ async function main() {
     const scenarios = getScenarios(fixture, workbench, scratch, config, live, readiness, async () => {
       await workbench.close();
       workbench = undefined;
-      workbench = await launchWorkbench(path.join(install, process.platform === 'darwin' ? 'PetPilot.app' : 'PetPilot.exe'),
+      workbench = await launchWorkbench(installedApp,
         scratch, { preserveProfile: true });
       return workbench;
     });

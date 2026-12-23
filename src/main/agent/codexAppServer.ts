@@ -189,7 +189,7 @@ export function exportCliThreadTranscript(
   }
 
   const md: string[] = [
-    `# PetPilot CLI 会话记录 · ${thread.title || thread.id}`,
+    `# Intovo CLI 会话记录 · ${thread.title || thread.id}`,
     '',
     `- **Session ID**：\`${thread.id}\``,
     `- **工作目录**：\`${thread.cwd}\``,

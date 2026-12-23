@@ -1,4 +1,4 @@
-﻿# PetPilot v3 Semantic Native Driver (Windows 10/11 - Stateful UIAutomation + Win32 + Pre-Click HitTest)
+﻿# Intovo v3 Semantic Native Driver (Windows 10/11 - Stateful UIAutomation + Win32 + Pre-Click HitTest)
 param(
     [Parameter(Position=0)][string]$Cmd = "help",
     [Parameter(Position=1)][string]$A1 = "",
@@ -442,7 +442,7 @@ function Get-TargetWindowElements([string]$appQuery, [bool]$updateCache = $true,
 
     foreach ($w in $wins) {
         $wName = $w.Current.Name
-        if (-not $wName -or $wName -match "PetPilot") { continue }
+        if (-not $wName -or $wName -match "Intovo|PetPilot") { continue }
         $process = Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue
         if (-not $process) { continue }
         $ownerName = $process.ProcessName
@@ -760,7 +760,7 @@ function Invoke-PilotCmd([string[]]$cArgs) {
             if (-not $el) { return '{"ok":false,"trusted":true}' }
             $proc = Get-Process -Id $el.Current.ProcessId -ErrorAction SilentlyContinue
             $appName = if ($proc) { $proc.ProcessName } else { "" }
-            if ($appName -match "electron|PetPilot") { return '{"ok":false,"trusted":true,"isSelf":true}' }
+            if ($appName -match "electron|Intovo|PetPilot") { return '{"ok":false,"trusted":true,"isSelf":true}' }
             $role = Get-PilotControlRole $el.Current.ControlType
             $label = $el.Current.Name
             $val = Get-ElementValueString $el

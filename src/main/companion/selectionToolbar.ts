@@ -77,7 +77,7 @@ const SELECTION_HTML = `<!DOCTYPE html>
 <body>
   <div class="card">
     <div class="bar">
-      <span class="logo">🐾</span>
+      <span class="logo">✦</span>
       <button class="act" data-kind="translate">🌐 翻译</button>
       <button class="act" data-kind="polish">✨ 润色</button>
       <button class="act" data-kind="explain">🧐 解释排错</button>
@@ -104,7 +104,7 @@ const SELECTION_HTML = `<!DOCTYPE html>
         const kind = btn.getAttribute('data-kind');
         if (kind !== 'memory' && kind !== 'canvas') {
           pane.classList.add('open');
-          txt.textContent = '⏳ 灵爪助手正在处理选中文本…';
+          txt.textContent = '⏳ Intovo 正在处理选中文本…';
         }
         window.pilotAPI?.runSelectionAction(kind);
       });

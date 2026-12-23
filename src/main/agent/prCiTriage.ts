@@ -282,7 +282,7 @@ export function buildPrFixPrompt(triage: PrFailureTriageContext, verifyCmd?: str
     .join('\n');
 
   return [
-    '你正在执行 PetPilot PR/CI 失败自动诊断与修复闭环。',
+    '你正在执行 Intovo PR/CI 失败自动诊断与修复闭环。',
     '请以最小、精准的改动修复下方失败用例或编译报错，切勿破坏无关逻辑：',
     '',
     '【1. 提取到的报错定位】',

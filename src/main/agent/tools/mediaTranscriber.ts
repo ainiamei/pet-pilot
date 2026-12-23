@@ -464,7 +464,7 @@ export async function executeMediaTranscribeTool(
   const summaryHeader = [
     `🎙️ 音视频离线转写与会议纪要已完成（总时长 ${formatTimestamp(totalSeconds)}，共 ${chunks.length} 片，跳过 ${skippedSilent} 片静音，产出 ${segments.length} 段有效文本）。`,
     `📄 纪要文件已保存：${outPath}`,
-    syncedTodos > 0 ? `✅ 已自动将 ${syncedTodos} 条行动项同步至 PetPilot 待办列表。` : '',
+    syncedTodos > 0 ? `✅ 已自动将 ${syncedTodos} 条行动项同步至 Intovo 待办列表。` : '',
     '',
     minutes.markdown.slice(0, 4200)
   ]

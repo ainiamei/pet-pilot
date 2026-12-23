@@ -549,7 +549,7 @@ export async function generateLocalImage(
         size: inferenceSize, steps: options.steps ?? (inferenceSize < size ? 12 : 20), timeout: 600000, signal: activeSignal,
         negativePrompt: options.negativePrompt, randomSeed: options.randomSeed, onSampling: options.onSampling
       });
-      const destination = path.join(workspace, `PetPilot-${randomUUID().slice(0, 12)}.png`);
+      const destination = path.join(workspace, `Intovo-${randomUUID().slice(0, 12)}.png`);
       if (inferenceSize !== size) {
         const image = nativeImage.createFromPath(output).resize({ width: size, height: size, quality: 'best' });
         await writeFile(output, image.toPNG());

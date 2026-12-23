@@ -124,7 +124,7 @@ export function formatProactiveDigest(params: {
   todos?: TodoItem[];
   recentDownloads?: RecentDownloadItem[];
 }): string {
-  const lines: string[] = ['📋 PetPilot 主动副驾驶实时简报'];
+  const lines: string[] = ['📋 Intovo 主动副驾驶实时简报'];
   const events = params.agenda?.events || [];
   if (events.length > 0) {
     lines.push(`\n📅 今日日程 (${events.length} 项)：`);

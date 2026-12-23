@@ -241,7 +241,7 @@ module.exports = function registerHandoffReceipts({ test, orchestrate }) {
     assert.equal(f.approvals.length, 0);
     assert.equal(f.commands.filter((command) => command.action === 'inspect').length, 1);
     assert.equal(session.messages.at(-1).runStatus, 'needs_verification');
-    assert.match(session.messages.at(-1).content, /重新加载 PetPilot/);
+    assert.match(session.messages.at(-1).content, /重新加载 Intovo/);
   });
 
   test('11. authorized tab resumes after a lost click response by checking the original receipt once', async (ctx) => {

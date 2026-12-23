@@ -42,7 +42,7 @@ export function SystemPermissionsPanel({ permissions, setPermissions, workspaceD
     { target: 'accessibility', label: '辅助功能', detail: '识别和操作桌面控件。', status: status(permissions.accessibility) },
     { target: 'screen-recording', label: '屏幕录制', detail: '识别截图和自绘界面。', status: status(permissions.screenRecording) },
     { target: 'input-monitoring', label: '输入监控', detail: '录制键鼠示范。', status: status(permissions.inputMonitoring) },
-    { target: 'full-disk-access', label: '完全磁盘访问权限', detail: '访问受保护的文件。请在列表中开启 PetPilot，缺少该项时用「+」添加应用。', status: '在系统设置确认' }
+    { target: 'full-disk-access', label: '完全磁盘访问权限', detail: '访问受保护的文件。请在列表中开启 Intovo，缺少该项时用「+」添加应用。', status: '在系统设置确认' }
   ];
 
   async function run(action: () => Promise<void>, failure: string) {
@@ -61,7 +61,7 @@ export function SystemPermissionsPanel({ permissions, setPermissions, workspaceD
         {backToDraft && <button type="button" className="link-btn" onClick={backToDraft}>返回聊天</button>}
       </div>
       {permissions.platform === 'darwin' && <>
-        <p className="settings-hint">桌面操作用到辅助功能和屏幕录制，录制示范时才需要输入监控。完全磁盘访问用于受保护的文件。请在系统设置中选中当前使用的 PetPilot。</p>
+        <p className="settings-hint">桌面操作用到辅助功能和屏幕录制，录制示范时才需要输入监控。完全磁盘访问用于受保护的文件。请在系统设置中选中当前使用的 Intovo。</p>
         {bundleInfo && (
           <div style={{ margin: '8px 0 12px', padding: '10px 12px', borderRadius: 8, background: bundleInfo.isCanonical && bundleInfo.duplicateBundles.length === 0 ? 'var(--panel-2, rgba(34,197,94,0.08))' : 'var(--warning-bg)', border: '1px solid var(--line)', fontSize: 12, lineHeight: 1.6 }}>
             <div>
@@ -104,14 +104,14 @@ export function SystemPermissionsPanel({ permissions, setPermissions, workspaceD
             <button type="button" className="btn btn-primary" disabled={busy}
               onClick={() => void run(async () => {
                 const warning = bundleInfo?.isCanonical
-                  ? '确认清理其他 PetPilot 应用副本并校验当前签名吗？'
-                  : '确认安装到「应用程序」、清理其他 PetPilot 应用副本并重新启动吗？';
+                  ? '确认清理其他 Intovo 应用副本并校验当前签名吗？'
+                  : '确认安装到「应用程序」、清理其他 Intovo 应用副本并重新启动吗？';
                 if (!window.confirm(warning)) return;
                 const res = await window.pilotAPI.installCanonicalApp({ relaunch: !bundleInfo?.isCanonical });
                 if (!res.ok) throw new Error(res.error || '安装失败');
                 setNotice(`已安装至 ${res.canonicalPath}，清理了 ${res.cleanedDuplicates.length} 个旧副本${res.relaunching ? '，正在切换至标准应用重启…' : '。'}`);
                 refreshBundleInfo();
-              }, '安装至 /Applications/PetPilot.app 失败，请检查 /Applications 写入权限。')}>
+              }, '安装至 /Applications/Intovo.app 失败，请检查 /Applications 写入权限。')}>
               {bundleInfo?.isCanonical ? `清理 ${bundleInfo.duplicateBundles.length} 个旧副本并校验签名` : '安装到「应用程序」并清理其他副本'}
             </button>
           )}
@@ -121,7 +121,7 @@ export function SystemPermissionsPanel({ permissions, setPermissions, workspaceD
           </button>
           <button type="button" className="btn btn-ghost" disabled={busy}
             onClick={() => void window.pilotAPI?.relaunchApp?.()}>
-            重新启动 PetPilot
+            重新启动 Intovo
           </button>
           <button type="button" className="btn btn-ghost" disabled={busy}
             onClick={() => void run(async () => {

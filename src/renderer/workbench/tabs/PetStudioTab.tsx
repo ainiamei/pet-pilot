@@ -195,7 +195,7 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
             >
               {typeof c.spriteUrl === 'string' && c.spriteUrl.startsWith('petpilot-pet://')
                 ? <img className="pet-char-thumbnail" src={c.spriteUrl} alt="" loading="lazy" />
-                : <span style={{ fontSize: 22 }} aria-hidden="true">{c.emoji || '🐾'}</span>}
+                : <span style={{ fontSize: 22 }} aria-hidden="true">{c.emoji || '✦'}</span>}
               <span className="pet-char-description">
                 <strong>{c.name}</strong>
                 <span>
@@ -380,7 +380,7 @@ export default function PetStudioTab({ model }: { model: WorkbenchState }) {
             </select>
           </div>
           <div className="form-field">
-            <label>✨ 全局划词灵爪悬浮伴侣（Option+Q）</label>
+            <label>✨ 全局划词助手（Option+Q）</label>
             <select
               value={settings.pet.selectionCompanionEnabled !== false ? 'on' : 'off'}
               onChange={async (e) => {

@@ -366,7 +366,7 @@ export async function openVerifiedWeChatConversation(
   if (!first) {
     return {
       ok: false,
-      detail: '无法读取微信窗口。请确认已登录，并在 macOS 设置中允许 PetPilot 使用辅助功能和屏幕录制。'
+      detail: '无法读取微信窗口。请确认已登录，并在 macOS 设置中允许 Intovo 使用辅助功能和屏幕录制。'
     };
   }
 

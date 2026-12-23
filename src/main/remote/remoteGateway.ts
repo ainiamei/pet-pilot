@@ -113,7 +113,7 @@ export class RemoteGateway {
     if (!prompt || prompt.length > 6000) return '请输入 1–6,000 字的任务。';
     this.seen.set(event, now);
     if (/^\/start(?:\s|$)/i.test(prompt)) {
-      this.notify(stage, 'PetPilot 已连接。可发文字/语音任务，或使用：/fetch 关键词（远程取回电脑文件）、/digest（今日简报）、/list、/stop、/screen、/parallel 目标。');
+      this.notify(stage, 'Intovo 已连接。可发文字/语音任务，或使用：/fetch 关键词（远程取回电脑文件）、/digest（今日简报）、/list、/stop、/screen、/parallel 目标。');
       return '已连接。';
     }
     const match = /^\/(status|continue|resume|list|stop|cancel|screen|parallel|fetch|get|digest|brief)(?:\s+([\s\S]+))?$/i.exec(prompt);
@@ -268,7 +268,7 @@ export class RemoteGateway {
     this.active = active;
     void Promise.resolve().then(() => run(job, (id) => { active.sessionId = id; }))
       .then((session) => this.deliver(job, session))
-      .catch(() => this.notify(job.stage, '执行中断或回传失败，请在 PetPilot 工作台查看记录。'))
+      .catch(() => this.notify(job.stage, '执行中断或回传失败，请在 Intovo 工作台查看记录。'))
       .finally(() => {
         for (const [key, item] of this.pending) {
           if (item.job !== job) continue;
@@ -288,7 +288,7 @@ export class RemoteGateway {
     const reply = [...session.messages].reverse().find((message) => message.role === 'assistant');
     if (!reply) return;
     const status = reply.runStatus === 'completed' ? '任务已核验完成' :
-      reply.runStatus === 'answered' ? '收到答复' : reply.runStatus === 'awaiting_user' ? '请到 PetPilot 窗口接管。处理后可在工作台继续，或发送 /resume。' : '任务待核对或继续';
+      reply.runStatus === 'answered' ? '收到答复' : reply.runStatus === 'awaiting_user' ? '请到 Intovo 窗口接管。处理后可在工作台继续，或发送 /resume。' : '任务待核对或继续';
     await transport.sendText(settings.recipient, scrubOutbound(`${status}\n\n${reply.content.slice(0, 2600)}`));
     if (reply.runStatus !== 'completed' && reply.runStatus !== 'partially_completed') return;
     const root = await fs.realpath(session.workspaceDir);

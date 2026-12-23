@@ -13,7 +13,7 @@ export interface ProjectScaffoldResult {
 }
 
 /**
- * Generates tailored Codex/PetPilot engineering governance scaffolding for any repository:
+ * Generates tailored Codex/Intovo engineering governance scaffolding for any repository:
  * - `AGENTS.md`: auto-populated with detected tech stack, verification commands, and repo structure
  * - `.petpilot/config.toml`: safe defaults (`workspace-write`, `on-request`, `shell_environment_policy.inherit = "core"`)
  * - `.agents/agents/code-reviewer.md`: starter read-only PR/diff reviewer custom subagent
@@ -52,7 +52,7 @@ export function scaffoldCodexProject(
   const agentsMd = [
     `# ${projectName} — AGENTS.md`,
     '',
-    '> 由 PetPilot `/init` 自动扫描生成，可自由补充团队规范并提交至 Git 仓库共享。',
+    '> 由 Intovo `/init` 自动扫描生成，可自由补充团队规范并提交至 Git 仓库共享。',
     '',
     '## 技术栈与目录结构',
     `- **检测技术栈**：${map.stacks.length ? map.stacks.join(' / ') : '通用项目'}`,
@@ -71,7 +71,7 @@ export function scaffoldCodexProject(
     .join('\n');
 
   const configToml = [
-    '# PetPilot / Codex 项目级分层配置（覆盖用户全局配置）',
+    '# Intovo / Codex 项目级分层配置（覆盖用户全局配置）',
     'approval_policy = "on-request"',
     'sandbox_mode = "workspace-write"',
     'model_reasoning_effort = "medium"',

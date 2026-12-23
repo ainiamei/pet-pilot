@@ -35,12 +35,12 @@ export async function runAdkWorkflow(name: string, stages: Stage[], signal: Abor
     }
   }));
 
-  // ADK sequences application callbacks. Models and tools continue to use PetPilot's runtime.
+  // ADK sequences application callbacks. Models and tools continue to use Intovo's runtime.
   const agent = new Workflow({ name, edges: [[START, ...nodes]] });
-  const runner = new InMemoryRunner({ appName: 'PetPilot', agent });
+  const runner = new InMemoryRunner({ appName: 'Intovo', agent });
   try {
     const userId = 'local';
-    const session = await runner.sessionService.createSession({ appName: 'PetPilot', userId });
+    const session = await runner.sessionService.createSession({ appName: 'Intovo', userId });
     for await (const event of runner.runAsync({
       userId, sessionId: session.id, newMessage: { role: 'user', parts: [{ text: name }] }, abortSignal: signal
     })) {

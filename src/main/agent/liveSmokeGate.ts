@@ -49,7 +49,7 @@ const REQUIRED_CORE_TOOLS = [
  * Unified Pre-Release Smoke Acceptance Gate (`npm run eval:smoke`).
  * Verifies:
  *  1. 20/20 Golden Stability Eval suite (fast-lanes, SSRF, micro-router, WeChat noise guard)
- *  2. PetPilot Doctor environment & engineering health checks
+ *  2. Intovo Doctor environment & engineering health checks
  *  3. Ed25519 offline activation crypto & embedded public key self-check
  *  4. Core Codex/Claude-Code tool surface integrity
  *  5. Optional live OpenAI-compatible LLM ping (`--live`) for zero HTTP 400/500 & latency sanity
@@ -87,7 +87,7 @@ export async function runPreReleaseSmokeGate(
     }
   }
 
-  // 2. PetPilot Doctor diagnostics
+  // 2. Intovo Doctor diagnostics
   {
     const t0 = Date.now();
     try {
@@ -95,7 +95,7 @@ export async function runPreReleaseSmokeGate(
       const failed = doc.checks.filter((c) => c.status === 'fail');
       checks.push({
         id: 'doctor',
-        name: 'PetPilot Environment Doctor',
+        name: 'Intovo Environment Doctor',
         status: failed.length === 0 ? 'pass' : 'fail',
         durationMs: Date.now() - t0,
         detail:
@@ -106,7 +106,7 @@ export async function runPreReleaseSmokeGate(
     } catch (err: any) {
       checks.push({
         id: 'doctor',
-        name: 'PetPilot Environment Doctor',
+        name: 'Intovo Environment Doctor',
         status: 'fail',
         durationMs: Date.now() - t0,
         detail: err?.message || String(err)
@@ -261,7 +261,7 @@ export async function runPreReleaseSmokeGate(
 export function formatSmokeGateReport(report: PreReleaseSmokeGateReport): string {
   const icon = (s: SmokeCheckResult['status']) => (s === 'pass' ? '✅' : s === 'fail' ? '❌' : '⏭️');
   const lines = [
-    `=== PetPilot Pre-Release Smoke Acceptance Gate (${report.ok ? 'PASS' : 'FAIL'}) ===`,
+    `=== Intovo Pre-Release Smoke Acceptance Gate (${report.ok ? 'PASS' : 'FAIL'}) ===`,
     `Summary: ${report.summary.pass} pass · ${report.summary.fail} fail · ${report.summary.skip} skip (${report.totalDurationMs}ms)`,
     ''
   ];

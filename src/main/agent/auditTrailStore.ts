@@ -140,7 +140,7 @@ export function summarizeAuditTrail(entries: AuditTrailEntry[]): AuditTrailSumma
 export function exportAuditTrailMarkdown(entries: AuditTrailEntry[]): string {
   const sum = summarizeAuditTrail(entries);
   const lines: string[] = [
-    '# PetPilot 操作审计时间线 (Audit Trail)',
+    '# Intovo 操作审计时间线 (Audit Trail)',
     '',
     `- 总记录数：**${sum.total}**（✅ ${sum.okCount} · ⛔ ${sum.blockedCount} · ❌ ${sum.errorCount}）`,
     `- 累计模型费用：**$${sum.totalCostUsd.toFixed(4)}**`,

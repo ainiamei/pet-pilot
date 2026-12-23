@@ -240,7 +240,7 @@ test('each original input is bound before resolving a browser tab or creating a 
   const first = f.send(params);
   assert.ok(first.ok, first.error);
   assert.notEqual(first.sessionId, id);
-  const workspace = path.join(f.dir, 'PetPilot Tasks');
+  const workspace = path.join(f.dir, 'Intovo Tasks');
   f.restart();
   f.controls.profile = 'test';
   recovered(
@@ -422,7 +422,7 @@ test('a full queue can recover a receipt but cannot create an orphan session or 
   const rejectedRequest = f.send(request({ mode: 'background', attachments: ['missing.txt'] }));
   rejected(rejectedRequest);
   assert.match(rejectedRequest.error, /队列已满/);
-  assert.ok(!fs.existsSync(path.join(f.dir, 'PetPilot Tasks')));
+  assert.ok(!fs.existsSync(path.join(f.dir, 'Intovo Tasks')));
   assert.equal(f.sessions.size, 1);
 });
 
@@ -436,7 +436,7 @@ test('a failed initial disk commit cannot create a receipt or run work, then the
     assert.equal(f.sessions.size, 0);
     assert.equal(f.runs.length, 0);
     assert.equal(f.queue.list().length, 0);
-    assert.equal(fs.readdirSync(path.join(f.dir, 'PetPilot Tasks')).length, 0);
+    assert.equal(fs.readdirSync(path.join(f.dir, 'Intovo Tasks')).length, 0);
     assert.deepEqual(f.lookup(params), { ok: false, notFound: true });
   } finally {
     restore();

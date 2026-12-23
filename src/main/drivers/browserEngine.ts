@@ -763,7 +763,7 @@ export class SemanticBrowserEngine {
       minHeight: 290,
       show: false,
       fullscreenable: false,
-      title: 'PetPilot 受控浏览器',
+      title: 'Intovo 受控浏览器',
       icon: this.iconPath,
       webPreferences: {
         partition: profile === 'personal' ? 'persist:petpilot-browser' : `persist:petpilot-browser-${profile}`,
@@ -1059,7 +1059,7 @@ export class SemanticBrowserEngine {
       this.notify();
     };
     try {
-      const folder = path.join(app.getPath('downloads'), 'PetPilot');
+      const folder = path.join(app.getPath('downloads'), 'Intovo');
       fs.mkdirSync(folder, { recursive: true });
       const destination = fs.mkdtempSync(path.join(folder, 'download-'));
       const savePath = path.join(destination, fileName);

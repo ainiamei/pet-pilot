@@ -346,7 +346,7 @@ export function materializeBenchmarkTaskRepo(task: CodingBenchmarkTask, parentDi
   }
   execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'bench@petpilot.local'], { cwd: repoDir, stdio: 'ignore' });
-  execFileSync('git', ['config', 'user.name', 'PetPilot Bench'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Intovo Bench'], { cwd: repoDir, stdio: 'ignore' });
   execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'initial failing baseline'], { cwd: repoDir, stdio: 'ignore' });
   return repoDir;
@@ -454,7 +454,7 @@ export async function runCodingBenchmarkSuite(opts: {
   const p95DurationMs = percentile(durations, 95);
 
   const md = [
-    `# PetPilot SWE Coding Benchmark (${mode} · ${model})`,
+    `# Intovo SWE Coding Benchmark (${mode} · ${model})`,
     '',
     `- **pass@1**: ${passed}/${total} (${passAt1Pct}%)`,
     `- **First-Try Patch Apply**: ${firstTryPatchRatePct}%`,

@@ -4,7 +4,7 @@
 
 ## 按实际操作链路对照
 
-| 维度 | Codex | Claude Code | PetPilot |
+| 维度 | Codex | Claude Code | Intovo |
 | --- | --- | --- | --- |
 | 浏览器与登录态 | 内置浏览器和外部 Chromium 扩展。浏览器站点和本地文件权限可管理。 | Chrome 扩展复用登录态，浏览器任务使用会话标签组，遇到登录或验证码可接管。 | 内置 Chromium 隔离个人、工作和测试身份，也可连接已启用 CDP 的外部浏览器。检测到登录或身份验证时暂停，由用户处理后在原标签续跑。免调试端口连接及按站点授权仍待实现。[Codex 浏览器](https://learn.chatgpt.com/docs/browser) · [Claude Code Chrome](https://code.claude.com/docs/en/chrome) |
 | 网页流转与批量执行 | 公开支持多标签、以页面或元素指定范围，并优化浏览器往返。 | Chrome 文档公开浏览器批处理，会按操作触发相应权限要求。 | 同页表单可批量填写，要求地址和控件匹配，结束时逐项读回。明确要求只填草稿时，执行前阻止提交按钮、回车提交与填完即提交。允许提交的任务单独核验回执。可继续扩展带断言的多页面步骤。[Codex 浏览器](https://learn.chatgpt.com/docs/browser) · [Claude Code 批处理权限](https://code.claude.com/docs/en/chrome#browser-tools-in-plan-mode) |
@@ -15,7 +15,7 @@
 
 ## 评测口径
 
-PetPilot 使用独立 Electron 用户目录、本地 HTTP 夹具和 Ollama 跑测试，单独检查实际字段、提交次数、文件内容和结果状态。对照表依据厂商公开能力，实测指标来自 PetPilot 的固定夹具。
+Intovo 使用独立 Electron 用户目录、本地 HTTP 夹具和 Ollama 跑测试，单独检查实际字段、提交次数、文件内容和结果状态。对照表依据厂商公开能力，实测指标来自 Intovo 的固定夹具。
 
 - 默认 6 个网页用例，以相同模型及时限对比成功率、误判完成率、模型轮数和端到端耗时。
 - `PETPILOT_BENCH_CASES=7,8` 扩展到可编辑 Word 交付和五字段草稿，核对文件真实内容、保留字段和提交次数。

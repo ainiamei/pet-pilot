@@ -179,8 +179,8 @@ function ActivationDialog({
       onKeyDown={(event) => event.stopPropagation()}
     >
       <div className="activation-brand">
-        <WorkbenchIcon name="pet_studio" />
-        PetPilot
+        <img src="../intovo.png" alt="" width="26" height="26" />
+        Intovo
       </div>
       <h2 id="activation-gate-title">{unavailable ? '暂时无法读取激活状态' : '激活这台设备'}</h2>
       {unavailable ? (

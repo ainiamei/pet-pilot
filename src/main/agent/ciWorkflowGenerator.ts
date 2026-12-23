@@ -21,7 +21,7 @@ export interface CiWorkflowScaffoldResult {
 export function buildGitHubReviewWorkflowYaml(opts?: { nodeVersion?: string }): string {
   const nodeVer = opts?.nodeVersion || '22';
   return [
-    'name: PetPilot PR Review',
+    'name: Intovo PR Review',
     '',
     'on:',
     '  pull_request:',
@@ -50,7 +50,7 @@ export function buildGitHubReviewWorkflowYaml(opts?: { nodeVersion?: string }): 
     '        with:',
     `          node-version: '${nodeVer}'`,
     '',
-    '      - name: Run PetPilot Structured P0-P3 Review',
+    '      - name: Run Intovo Structured P0-P3 Review',
     '        env:',
     '          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}',
     '          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}',
@@ -68,7 +68,7 @@ export function buildGitHubReviewWorkflowYaml(opts?: { nodeVersion?: string }): 
 export function buildGitHubCiFixWorkflowYaml(opts?: { nodeVersion?: string }): string {
   const nodeVer = opts?.nodeVersion || '22';
   return [
-    'name: PetPilot CI Self-Heal',
+    'name: Intovo CI Self-Heal',
     '',
     'on:',
     '  issue_comment:',

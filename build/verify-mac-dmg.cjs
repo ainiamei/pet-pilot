@@ -38,9 +38,9 @@ async function verifyMacDmg(image, { local = true } = {}) {
     await run('/usr/bin/hdiutil', ['attach', '-readonly', '-nobrowse', '-mountpoint', mount, dmg]);
     mounted = true;
     try {
-      const mountedApp = path.join(mount, 'PetPilot.app');
+      const mountedApp = path.join(mount, 'Intovo.app');
       await verifyApp(mountedApp, local);
-      const copiedApp = path.join(temporary, 'PetPilot.app');
+      const copiedApp = path.join(temporary, 'Intovo.app');
       await run('/usr/bin/ditto', [mountedApp, copiedApp]);
       await verifyApp(copiedApp, local);
       if (!local) await run('/usr/sbin/spctl', ['--assess', '--type', 'execute', '--verbose=2', copiedApp]);

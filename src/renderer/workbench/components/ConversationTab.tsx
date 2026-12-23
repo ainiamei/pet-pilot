@@ -638,7 +638,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       </header>
       <BranchOrigin key={currentSessionId} model={model} />
       {!desktopAvailable && (
-        <div className="workbench-context-note" role="status">网页界面预览。任务执行和受控浏览器在 PetPilot 桌面 App 中可用。</div>
+        <div className="workbench-context-note" role="status">网页界面预览。任务执行和受控浏览器在 Intovo 桌面 App 中可用。</div>
       )}
       {desktopAvailable && !showDesktopRecovery && model.permissions.platform === 'darwin' && (!model.permissions.accessibility || !model.permissions.screenRecording) && (
         <div className="workbench-context-note desktop-permission-note">
@@ -855,7 +855,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                             flashBanner(res.ok ? '已选择「' + action.contactChoice.resolvedName + '」，正在排队核对。' : res.error || '选择失败。');
                           } else if (action.kind === 'install_canonical') {
                             const res = await window.pilotAPI.installCanonicalApp({ relaunch: true });
-                            flashBanner(res.ok ? '已安装至 /Applications/PetPilot.app，正在重启…' : (res.error || '安装失败'));
+                            flashBanner(res.ok ? '已安装至 /Applications/Intovo.app，正在重启…' : (res.error || '安装失败'));
                           } else if (action.kind === 'save_workflow' && action.workflowDraft) {
                             const res = await window.pilotAPI.saveDistilledWorkflow(action.workflowDraft);
                             flashBanner(
@@ -880,7 +880,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     ))}
                   </div>
                 )}
-                {desktopAvailable && msg.artifacts?.filter((file) => /(?:^|[\\/])PetPilot-[a-f0-9-]{12}\.png$/.test(file))
+                {desktopAvailable && msg.artifacts?.filter((file) => /(?:^|[\\/])(?:Intovo|PetPilot)-[a-f0-9-]{12}\.png$/.test(file))
                   .map((file) => <GeneratedImage key={file} sessionId={currentSession.id} file={file} />)}
                 {desktopAvailable && msg.artifacts?.filter((file) => /\.(?:svg|csv|tsv)$/i.test(file) || /\.petpilot-app\.html$/i.test(file))
                   .slice(0, 3)

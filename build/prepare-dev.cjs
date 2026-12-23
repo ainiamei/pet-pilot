@@ -14,7 +14,7 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
     if ((result.status ?? 1) !== 0) process.exit(result.status ?? 1);
   }
 
-  // 2. Ensure bespoke PetPilot icon.icns exists
+  // 2. Ensure bespoke Intovo icon.icns exists
   const icnsPath = path.join(root, 'build/icon.icns');
   const iconSwift = path.join(root, 'build/generate-icon.swift');
   if (!fs.existsSync(icnsPath) && fs.existsSync(iconSwift)) {
@@ -26,11 +26,11 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
     }
   }
 
-  // 3. Brand local dev Electron.app AND create dedicated .local-app/PetPilot.app so Dock & Cmd+Tab NEVER show generic Electron!
+  // 3. Brand local dev Electron.app AND create dedicated .local-app/Intovo.app so Dock & Cmd+Tab NEVER show generic Electron!
   //    Preserves valid ad-hoc code signature (required by macOS TCC Accessibility / Screen Recording) and skips re-signing once valid.
   const srcElectronApp = path.join(root, 'node_modules/electron/dist/Electron.app');
   const localAppDir = path.join(root, '.local-app');
-  const petPilotDevApp = path.join(localAppDir, 'PetPilot.app');
+  const devApp = path.join(localAppDir, 'Intovo.app');
 
   function isBundleHealthyAndBranded(appBundlePath, expectedStamp) {
     if (!fs.existsSync(appBundlePath)) return false;
@@ -61,15 +61,15 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
           } catch {}
         }
       };
-      setPlist('CFBundleName', 'PetPilot');
-      setPlist('CFBundleDisplayName', 'PetPilot');
+      setPlist('CFBundleName', 'Intovo');
+      setPlist('CFBundleDisplayName', 'Intovo');
       setPlist('CFBundleIdentifier', bundleId);
       setPlist('CFBundleIconFile', 'icon.icns');
-      setPlist('NSCalendarsUsageDescription', 'PetPilot can read your calendar for the morning brief.');
-      setPlist('NSCalendarsFullAccessUsageDescription', 'PetPilot can read your calendar and create events you request.');
-      setPlist('NSRemindersUsageDescription', 'PetPilot can read reminders for the morning brief.');
-      setPlist('NSRemindersFullAccessUsageDescription', 'PetPilot can read and create reminders you request.');
-      setPlist('NSAppleEventsUsageDescription', 'PetPilot can read and create notes you request in Apple Notes.');
+      setPlist('NSCalendarsUsageDescription', 'Intovo can read your calendar for the morning brief.');
+      setPlist('NSCalendarsFullAccessUsageDescription', 'Intovo can read your calendar and create events you request.');
+      setPlist('NSRemindersUsageDescription', 'Intovo can read reminders for the morning brief.');
+      setPlist('NSRemindersFullAccessUsageDescription', 'Intovo can read and create reminders you request.');
+      setPlist('NSAppleEventsUsageDescription', 'Intovo can read and create notes you request in Apple Notes.');
       fs.writeFileSync(path.join(resDir, '.petpilot-brand-stamp'), expectedStamp, 'utf-8');
 
       // Re-seal signature (prefers Apple Developer cert / PETPILOT_CODESIGN_IDENTITY, falling back to designated ad-hoc seal)
@@ -103,25 +103,25 @@ if (process.platform === 'darwin' && process.arch === 'arm64') {
 
   if (fs.existsSync(srcElectronApp) && fs.existsSync(icnsPath)) {
     const icnsStat = fs.statSync(icnsPath);
-    const stamp = `${icnsStat.size}:${Math.floor(icnsStat.mtimeMs)}:personal-agenda-v1`;
+    const stamp = `${icnsStat.size}:${Math.floor(icnsStat.mtimeMs)}:intovo-v1`;
 
     if (!isBundleHealthyAndBranded(srcElectronApp, `${stamp}:dev`)) {
       applyBrandingToBundle(srcElectronApp, 'com.petpilot.assistant.dev', `${stamp}:dev`);
     }
 
-    const canonicalApp = '/Applications/PetPilot.app';
+    const canonicalApp = '/Applications/Intovo.app';
     const canonicalValid =
       fs.existsSync(canonicalApp) &&
       spawnSync('/usr/bin/codesign', ['-v', canonicalApp], { stdio: 'ignore' }).status === 0;
 
-    // Only build .local-app/PetPilot.app when canonical /Applications/PetPilot.app is not yet installed!
-    if (!canonicalValid && !isBundleHealthyAndBranded(petPilotDevApp, `${stamp}:app`)) {
+    // Only build .local-app/Intovo.app when canonical /Applications/Intovo.app is not yet installed!
+    if (!canonicalValid && !isBundleHealthyAndBranded(devApp, `${stamp}:app`)) {
       fs.mkdirSync(localAppDir, { recursive: true });
-      fs.rmSync(petPilotDevApp, { recursive: true, force: true });
-      spawnSync('/usr/bin/ditto', [srcElectronApp, petPilotDevApp]);
-      applyBrandingToBundle(petPilotDevApp, 'com.petpilot.assistant', `${stamp}:app`);
-    } else if (canonicalValid && fs.existsSync(petPilotDevApp)) {
-      fs.rmSync(petPilotDevApp, { recursive: true, force: true });
+      fs.rmSync(devApp, { recursive: true, force: true });
+      spawnSync('/usr/bin/ditto', [srcElectronApp, devApp]);
+      applyBrandingToBundle(devApp, 'com.petpilot.assistant', `${stamp}:app`);
+    } else if (canonicalValid && fs.existsSync(devApp)) {
+      fs.rmSync(devApp, { recursive: true, force: true });
     }
   }
 }

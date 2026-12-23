@@ -158,7 +158,7 @@ function feishu(settings: RemoteChannelSettings, secret: string, receive: Incomi
       const buttons = [[approve, '批准', 'primary'], [deny, '拒绝', 'default']] as const;
       await channel.send(recipient, { card: {
         schema: '2.0', config: { wide_screen_mode: true },
-        header: { title: { tag: 'plain_text', content: 'PetPilot 审批' } },
+        header: { title: { tag: 'plain_text', content: 'Intovo 审批' } },
         body: { elements: [
           { tag: 'div', text: { tag: 'plain_text', content: approvalText(approval) } },
           { tag: 'column_set', columns: buttons.map(([token, label, type]) => ({

@@ -1,5 +1,5 @@
 /**
- * PetPilot Live Qwen3.5-4B Golden Spoken-Chinese Benchmark (`npm run eval:4b`)
+ * Intovo Live Qwen3.5-4B Golden Spoken-Chinese Benchmark (`npm run eval:4b`)
  *
  * Boots the real local `llama-server` with `text.gguf` (+ `text-mmproj.gguf` if present)
  * using the exact production Flash-Attn + KV-Cache reuse flags, and measures:
@@ -284,7 +284,7 @@ async function runEval() {
             max_tokens: 220,
             chat_template_kwargs: { enable_thinking: false },
             messages: [
-              { role: 'system', content: '你是 PetPilot 个人助手，请用简洁中文直接回答。' },
+              { role: 'system', content: '你是 Intovo 个人助手，请用简洁中文直接回答。' },
               { role: 'user', content: effectivePrompt }
             ]
           })
@@ -308,7 +308,7 @@ async function runEval() {
             id: 'core',
             priority: 1,
             required: true,
-            content: '你是 PetPilot 个人超级助手。请根据用户需求直接调用最匹配的一个工具并填入准确参数。'
+            content: '你是 Intovo 个人超级助手。请根据用户需求直接调用最匹配的一个工具并填入准确参数。'
           },
           { id: 'fewshot', priority: 2, content: microRoute?.fewShotGuidance || '' }
         ],

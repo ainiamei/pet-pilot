@@ -72,6 +72,7 @@ import {
   installCanonicalMacApp
 } from './system/canonicalInstall';
 import { IM_APP_LABELS, pendingContactChoice, saveContactAliasToMemories } from './agent/contactAlias';
+import { configureProductIdentity } from './system/productIdentity';
 import { auditOfficeDelivery } from './office/deliveryAudit';
 import { ParallelTaskBoardManager } from './agent/parallelTaskBoard';
 import { SelectionCompanionManager } from './companion/selectionToolbar';
@@ -108,15 +109,15 @@ function toSafeInt(value: unknown, fallback = 0): number {
   return Object.is(rounded, -0) ? 0 : rounded | 0;
 }
 
-function resolveBrandIconPath(): string {
+function resolveBrandIconPath(file = 'icon.png'): string {
   const candidates = app.isPackaged
     ? [
-        path.join(process.resourcesPath, 'icon.png'),
-        path.join(app.getAppPath(), 'build', 'icon.png')
+        path.join(process.resourcesPath, file),
+        path.join(app.getAppPath(), 'build', file)
       ]
     : [
-        path.join(app.getAppPath(), 'build', 'icon.png'),
-        path.resolve(__dirname, '../../build/icon.png')
+        path.join(app.getAppPath(), 'build', file),
+        path.resolve(__dirname, '../../build', file)
       ];
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
@@ -124,10 +125,10 @@ function resolveBrandIconPath(): string {
   return '';
 }
 
-app.setName('PetPilot');
+configureProductIdentity(app);
 if (process.platform === 'win32') app.setAppUserModelId('com.petpilot.assistant');
 
-// Seamlessly migrate legacy ~/Library/Application Support/pet-pilot data to PetPilot on first rebrand launch
+// The older pet-pilot development profile predates the shared PetPilot profile.
 function migrateLegacyUserDataIfNeeded(): void {
   try {
     const appDataDir = app.getPath('appData');
@@ -623,7 +624,7 @@ function createWorkbenchWindow(showImmediately = true): void {
     height: 760,
     minWidth: 820,
     minHeight: 600,
-    title: 'PetPilot · 灵爪超级个人助手',
+    title: 'Intovo · 个人助手',
     ...(iconPath ? { icon: iconPath } : {}),
     backgroundColor: store.getSettings().workbenchTheme === 'dark' ? '#10141d' : '#fff',
     show: showImmediately,
@@ -664,7 +665,7 @@ const taskAlerts = new TaskAlerts(
   () => !isQuitting && store.getSettings().taskNotifications === true &&
     (!workbenchWindow || workbenchWindow.isDestroyed() || !workbenchWindow.isFocused()) && Notification.isSupported(),
   (body, open) => {
-    const notification = new Notification({ title: 'PetPilot · 任务动态', body, silent: true });
+    const notification = new Notification({ title: 'Intovo · 任务动态', body, silent: true });
     notification.once('click', open);
     notification.show();
     return () => notification.close();
@@ -714,7 +715,7 @@ function buildSharedMenu(): Menu {
   const isBusy = currentPresence.phase !== 'idle' && currentPresence.phase !== 'completed';
 
   return Menu.buildFromTemplate([
-    { label: '🐾 PetPilot · 灵爪超级助手', enabled: false },
+    { label: 'Intovo · 个人助手', enabled: false },
     { type: 'separator' },
     {
       label: '⚡ 悬浮指令条… (Option+Space)',
@@ -861,7 +862,7 @@ function buildSharedMenu(): Menu {
     },
     { type: 'separator' },
     {
-      label: '🚪 完全退出 PetPilot',
+      label: '🚪 完全退出 Intovo',
       click: () => {
         isQuitting = true;
         app.quit();
@@ -871,12 +872,13 @@ function buildSharedMenu(): Menu {
 }
 
 function setupTray(): void {
-  const iconPath = resolveBrandIconPath();
-  const icon = process.platform === 'darwin' || !iconPath ? nativeImage.createEmpty() :
-    nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
-  tray = new Tray(icon);
-  tray.setTitle('🐾');
-  tray.setToolTip('PetPilot · 灵爪超级助手');
+  const mac = process.platform === 'darwin';
+  const iconPath = resolveBrandIconPath(mac ? 'trayTemplate.png' : 'icon.png');
+  const icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+  if (mac && !icon.isEmpty()) icon.setTemplateImage(true);
+  tray = new Tray(mac || icon.isEmpty() ? icon : icon.resize({ width: 16, height: 16 }));
+  if (icon.isEmpty()) tray.setTitle('Intovo');
+  tray.setToolTip('Intovo · 个人助手');
   tray.on('click', () => {
     tray?.popUpContextMenu(buildSharedMenu());
   });
@@ -948,18 +950,18 @@ function setupMacDockAndAppMenu(): void {
     Menu.setApplicationMenu(
       Menu.buildFromTemplate([
         {
-          label: 'PetPilot',
+          label: 'Intovo',
           submenu: [
-            { role: 'about', label: '关于 PetPilot 灵爪助手' },
+            { role: 'about', label: '关于 Intovo' },
             { type: 'separator' },
             { label: '设置…', accelerator: 'CmdOrCtrl+,', click: () => openWorkbenchSettings() },
             { type: 'separator' },
-            { role: 'hide', label: '隐藏 PetPilot' },
+            { role: 'hide', label: '隐藏 Intovo' },
             { role: 'hideOthers', label: '隐藏其他应用' },
             { role: 'unhide', label: '全部显示' },
             { type: 'separator' },
             {
-              label: '完全退出 PetPilot',
+              label: '完全退出 Intovo',
               accelerator: 'CmdOrCtrl+Q',
               click: () => {
                 isQuitting = true;
@@ -1180,7 +1182,7 @@ async function produceMorningBrief(config: MorningBriefSettings, prompt: boolean
     const settings = store.updateSettings({ morningBrief: { ...live, lastDate: date } });
     broadcastToAll('pilot:settings-updated', settings);
     broadcastToAll('pilot:session-updated', session);
-    if (Notification.isSupported()) new Notification({ title: 'PetPilot 晨间简报', body: '今天的个人日程已汇总到工作台。' }).show();
+    if (Notification.isSupported()) new Notification({ title: 'Intovo 晨间简报', body: '今天的个人日程已汇总到工作台。' }).show();
     await remoteGateway.sendMorningBrief(text.slice(0, 2600));
     return { agenda, text, actions };
   } finally { morningBriefRunning = false; }
@@ -1295,7 +1297,7 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
   if (existing && (input.source !== 'chat' ? durableTasks.ownsSession(existing.id) : durableTasks.hasExternalOwner(existing.id))) {
     throw new Error('该会话由其他任务通道使用。请在本地会话发送新问题。');
   }
-  const workspace = input.source === 'chat' && !isolated ? undefined : path.join(store.getSettings().workspaceDir, 'PetPilot Tasks', randomUUID());
+  const workspace = input.source === 'chat' && !isolated ? undefined : path.join(store.getSettings().workspaceDir, 'Intovo Tasks', randomUUID());
   if (workspace) {
     fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
     try {
@@ -1557,7 +1559,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     try {
       if ((event.sender !== workbenchWindow?.webContents && event.sender !== spotlightWindow?.webContents) ||
           event.senderFrame !== event.sender.mainFrame) throw new Error('请在当前聊天窗口选择联系人。');
-      if (licenseStore && !licenseStore.isActivated()) throw new Error('请先激活 PetPilot。');
+      if (licenseStore && !licenseStore.isActivated()) throw new Error('请先激活 Intovo。');
       const session = typeof payload?.sessionId === 'string' ? store.getSession(payload.sessionId) : undefined;
       const pending = session && pendingContactChoice(session, payload.choice);
       if (!session || !pending) throw new Error('这组联系人选项已失效，请查看最新回复。');
@@ -2197,7 +2199,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
         return { ok: false, error: '导出内容或表格序号无效。' };
       }
       const safeTitle =
-        (params.title || '灵爪助手报告').replace(/[\\/:*?"<>|]/g, '_').slice(0, 32) || '报告';
+        (params.title || 'Intovo 报告').replace(/[\\/:*?"<>|]/g, '_').slice(0, 32) || '报告';
       const res = await dialog.showSaveDialog({
         title: `导出为 ${fmt.toUpperCase()} 正式文档`,
         defaultPath: path.join(app.getPath('documents'), `${safeTitle}.${fmt}`),
@@ -2205,7 +2207,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
       });
       if (res.canceled || !res.filePath) return { ok: false, canceled: true };
       const out = await exportMarkdownDocument({
-        title: params.title || '灵爪助手报告',
+        title: params.title || 'Intovo 报告',
         markdown: params.markdown || '',
         format: fmt,
         tableIndex: params.tableIndex,
@@ -2460,7 +2462,7 @@ function startAutomationDaemon(): void {
           });
           if (Notification.isSupported()) {
             new Notification({
-              title: '🐾 PetPilot 到点待办提醒',
+              title: 'Intovo 到点待办提醒',
               body: todo.title
             }).show();
           }

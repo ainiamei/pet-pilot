@@ -11,7 +11,7 @@ const { version } = require('../package.json');
 const root = path.resolve(__dirname, '..');
 const outRoot = path.join(root, 'release', `v${version}`);
 const stageDir = path.join(outRoot, 'mac-arm64-lite');
-const dmgName = `PetPilot-mac-arm64-${version}-Lite.dmg`;
+const dmgName = `Intovo-mac-arm64-${version}-Lite.dmg`;
 const dmgPath = path.join(outRoot, dmgName);
 
 function run(cmd, args, opts = {}) {
@@ -43,20 +43,20 @@ function main() {
   ]);
 
   const packedDir = path.join(outRoot, 'mac-arm64');
-  if (!fs.existsSync(path.join(packedDir, 'PetPilot.app'))) {
-    throw new Error(`Expected unpacked app at ${packedDir}/PetPilot.app`);
+  if (!fs.existsSync(path.join(packedDir, 'Intovo.app'))) {
+    throw new Error(`Expected unpacked app at ${packedDir}/Intovo.app`);
   }
   fs.renameSync(packedDir, stageDir);
 
   // Ensure no multi-GB offline model weights crept into the Lite bundle
-  const offlineDir = path.join(stageDir, 'PetPilot.app', 'Contents', 'Resources', 'offline');
+  const offlineDir = path.join(stageDir, 'Intovo.app', 'Contents', 'Resources', 'offline');
   if (fs.existsSync(offlineDir)) {
     fs.rmSync(offlineDir, { recursive: true, force: true });
   }
 
   // Ad-hoc sign cleanly so macOS local launch stays consistent
   try {
-    execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', '-i', 'com.petpilot.assistant', path.join(stageDir, 'PetPilot.app')], {
+    execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', '-i', 'com.petpilot.assistant', path.join(stageDir, 'Intovo.app')], {
       stdio: 'inherit'
     });
   } catch (err) {
@@ -72,7 +72,7 @@ function main() {
   run('hdiutil', [
     'create',
     '-volname',
-    `PetPilot ${version} Lite`,
+    `Intovo ${version} Lite`,
     '-srcfolder',
     stageDir,
     '-ov',

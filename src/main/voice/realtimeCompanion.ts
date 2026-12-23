@@ -501,7 +501,7 @@ export class RealtimeScreenCompanion {
 
     // Build concise conversation history (last 8 turns) + live screen co-reading context
     const sysPrompt = [
-      '你是 PetPilot 灵爪全双工实时语音屏幕伴读搭档（对标 Muse 实时多模态共创伴侣）。',
+      '你是 Intovo 全双工实时语音屏幕伴读搭档（对标 Muse 实时多模态共创伴侣）。',
       DEFAULT_REPLY_LANGUAGE,
       '你正坐在用户身边，一边实时看着用户的电脑屏幕画面与前台窗口，一边和用户自然语音交谈。',
       '回答原则：',

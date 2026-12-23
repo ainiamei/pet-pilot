@@ -183,7 +183,7 @@ export async function handleVisualFallback(args: Record<string, unknown>, ctx: T
     if (!sameDisplay(observation.shot, current)) throw new VisualBlocked('显示器布局已变化，请重新截图。');
     for (const target of targets) {
       const hit = await driver.inspectElementAtPoint(target.x, target.y);
-      if (hit.isSelf) throw new VisualBlocked('PetPilot 窗口遮挡了目标。请移开窗口后重新截图。');
+      if (hit.isSelf) throw new VisualBlocked('Intovo 窗口遮挡了目标。请移开窗口后重新截图。');
       if (belongsToOtherApp(hit, observation.front)) {
         throw new VisualBlocked('目标位置被其他应用的窗口遮挡。请移开遮挡后重新截图。');
       }

@@ -45,7 +45,7 @@ function escapeHtmlAttr(s: string): string {
  * with modern dark/light adaptive styling and zero external network permissions.
  */
 export function wrapSandboxedCanvasDocument(title: string, rawHtml: string): string {
-  const cleanTitle = escapeHtmlAttr(title.trim() || 'PetPilot 交互画布');
+  const cleanTitle = escapeHtmlAttr(title.trim() || 'Intovo 交互画布');
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;">`;
   const trimmed = rawHtml.trim();
 

@@ -50,7 +50,7 @@ export function exportSessionToInteractiveHtml(
 
   const html = renderInteractiveHtmlReplay({
     id: session.id,
-    title: session.title || 'PetPilot Session Replay',
+    title: session.title || 'Intovo Session Replay',
     cwd: session.currentCwd || session.workspaceDir,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,

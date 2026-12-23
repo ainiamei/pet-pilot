@@ -2457,7 +2457,7 @@ if (process.platform === 'darwin' && process.env.PETPILOT_TEST_NATIVE_CAPTURE ==
   });
 }
 
-test('15. visual clicks reject hidden PetPilot overlays and malformed model grounding', async () => {
+test('15. visual clicks reject hidden Intovo overlays and malformed model grounding', async () => {
   const f = visualFixture();
   const observationId = await f.screenshot();
   f.driver.inspectElementAtPoint = async () => ({ ok: true, trusted: true, isSelf: true });

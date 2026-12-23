@@ -115,14 +115,6 @@ html, body, #root {
   padding: 4px 8px 10px;
 }
 
-.wb-brand-logo {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  color: var(--accent-text);
-}
-
 .wb-brand-title {
   flex: 1;
   font-size: 14px;
@@ -1185,11 +1177,6 @@ html, body, #root {
   height: 17px;
   flex: 0 0 auto;
   vertical-align: middle;
-}
-
-.wb-brand-logo .wb-icon {
-  width: 20px;
-  height: 20px;
 }
 
 .wb-shell button:focus-visible,

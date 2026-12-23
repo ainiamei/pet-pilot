@@ -177,7 +177,7 @@ function setupEvalWorkspace(task: EvalTaskCase): string {
   if (task.initGit) {
     execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.email', 'eval@petpilot.local'], { cwd: dir, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.name', 'PetPilot Eval'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Intovo Eval'], { cwd: dir, stdio: 'ignore' });
     execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'eval baseline'], { cwd: dir, stdio: 'ignore' });
     for (const [rel, content] of Object.entries(task.dirtyFilesAfterCommit || {})) {
@@ -344,7 +344,7 @@ export async function runEvalSuite(opts: {
 
 export function formatEvalReportMarkdown(report: EvalSuiteReport): string {
   const lines = [
-    `# PetPilot Agent 评测报告 · ${report.suiteName}`,
+    `# Intovo Agent 评测报告 · ${report.suiteName}`,
     '',
     `- **模型 / 协议**：\`${report.model}\` (\`${report.provider}\`)`,
     `- **通过率**：**${report.passedCases} / ${report.totalCases} (${report.passRate}%)**`,

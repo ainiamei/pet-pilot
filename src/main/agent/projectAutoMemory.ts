@@ -139,7 +139,7 @@ function rebuildMemoryIndexFile(memDir: string, scope: 'user' | 'repo'): void {
   const lines: string[] = [
     '# Project Auto-Memory Index',
     '',
-    '<!-- Managed by PetPilot ProjectAutoMemory. Keep entries concise; details live in topic files. -->',
+    '<!-- Managed by Intovo ProjectAutoMemory. Keep entries concise; details live in topic files. -->',
     ''
   ];
 

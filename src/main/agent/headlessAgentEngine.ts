@@ -547,7 +547,7 @@ export async function runHeadlessCodexAgent(opts: HeadlessAgentOptions): Promise
     : '';
 
   const systemPrompt = [
-    `你是 PetPilot Headless Codex Agent。当前工作区：${cwd}，沙箱档位：${sandboxMode}。`,
+    `你是 Intovo Headless Codex Agent。当前工作区：${cwd}，沙箱档位：${sandboxMode}。`,
     sandboxMode === 'read-only'
       ? '当前为严格只读沙箱，禁止写入文件或修改工作区。'
       : '修改代码请优先使用 apply_patch，改完后运行 verify_project 复验。',

@@ -44,7 +44,7 @@ export class TabReceiptReview {
   get notice(): string | undefined {
     if (this.fields.notice) return this.fields.notice;
     return this.updateRequired
-      ? '扩展无法核验回执，未执行点击。请在扩展管理页更新并重新加载 PetPilot 标签页接管 1.3.0 或更高版本。'
+      ? '扩展无法核验回执，未执行点击。请在扩展管理页更新并重新加载 Intovo 标签页接管 1.3.0 或更高版本。'
       : undefined;
   }
 

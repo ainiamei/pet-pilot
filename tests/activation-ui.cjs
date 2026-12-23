@@ -62,6 +62,8 @@ module.exports = async function checkActivation(win, root, scratch, copied) {
     await win.loadFile(path.join(scratch, 'activation.html'));
     const field = "document.querySelector('#offline-activation-code')";
     await until("!!document.querySelector('dialog:modal [role=alert]')");
+    await until("document.querySelector('.activation-brand img')?.naturalWidth > 0");
+    assert.equal(await js("document.querySelector('.activation-brand').textContent.trim()"), 'Intovo');
     assert.equal(reads, 2);
     const retry = "document.querySelector('dialog:modal .btn-primary')";
     await js(retry + '.click()');

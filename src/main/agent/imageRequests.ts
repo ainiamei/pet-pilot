@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { ChatMessage, ExecutionMode } from '../../shared/types';
 
-const imageName = /^PetPilot-[a-f0-9-]{12}\.png$/i;
+const imageName = /^(?:Intovo|PetPilot)-[a-f0-9-]{12}\.png$/i;
 const actor = /^(?:(?:您好|你好)[，,。!！\s]+)?\s*(?:请|麻烦|能不能|可以)?\s*(?:你)?\s*(?:直接)?\s*(?:帮我|给我|为我|替我)?\s*/u;
 const chained = /https?:\/\/|(?:并且?|然后|接着|再|并把)\s*(?:把.{0,12})?(?:发送|提交|删除|改写|修改|运行|执行|上传|发布|搜索|查询|下载|写入|保存到|导出到|插入|嵌入)|(?:保存|另存|输出|存放|写入)\s*(?:到|至)\s*[^，。]+|\b(?:and|then)\s+(?:send|email|post|submit|delete|edit|run|execute|upload|publish|download|search|save\s+to|insert)\b/iu;
 const chineseDrawing = /^(?:画出|绘制|绘画|帮忙画|画(?!图(?:的|用|需要)|画(?:的|技巧)))(?:一个|一只|一幅|一张)?\s*/u;
@@ -47,9 +47,9 @@ export function imagePreviewIntent({ prompt, attachments, skillId, sourceContext
   const explicit = /^(?:(?:直接)?(?:打开|预览|显示|展示|再发|发|给我看|看看|看)|我(?:想|需要|要)(?:打开|预览|看)|(?:open|preview|show)(?:\s+me)?\b)/iu.test(text);
   const where = /^(?:(?:所以)?(?:刚才|上面|上一张|生成的|那张|这张|我的|第[一二三四五六七八九十\d]+\s*张)\s*)*(?:图片|图像|图|插画|画)\s*(?:呢|在哪(?:儿|里)?|在哪里|没看到)\s*[？?。！!\s]*$/u.test(text);
   if (!explicit && !where) return;
-  if (!where && !/图片|图像|插画|(?:上|这|那)一?张|刚才(?:画的|生成的)|\b(?:image|picture|illustration)\b|PetPilot-[a-f0-9-]{12}\.png/i.test(text)) return;
+  if (!where && !/图片|图像|插画|(?:上|这|那)一?张|刚才(?:画的|生成的)|\b(?:image|picture|illustration)\b|(?:Intovo|PetPilot)-[a-f0-9-]{12}\.png/i.test(text)) return;
   if (/(?:打开|预览)[^，。!！?？]{0,24}(?:设置|网页|教程|软件|浏览器|文件夹|生成器|窗口)|\b(?:generator|editor|settings|website|tutorial|folder)\b/iu.test(text)) return;
-  const fileName = /\bPetPilot-[a-f0-9-]{12}\.png\b/i.exec(text)?.[0];
+  const fileName = /\b(?:Intovo|PetPilot)-[a-f0-9-]{12}\.png\b/i.exec(text)?.[0];
   const number = /第([1-9]\d*|[一二三四五六七八九十])张/u.exec(text)?.[1];
   const ordinal = number ? Number(number) || '〇一二三四五六七八九十'.indexOf(number) : undefined;
   return { open: /^(?:直接)?(?:打开|我(?:想|需要|要)打开)|^open\b/i.test(text), fileName, ordinal };

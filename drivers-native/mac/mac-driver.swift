@@ -7,11 +7,11 @@ import Vision
 import ScreenCaptureKit
 import EventKit
 
-// PetPilot v3 High-Precision Semantic + Zero-Flicker Vision Native Driver (macOS)
+// Intovo v3 High-Precision Semantic + Zero-Flicker Vision Native Driver (macOS)
 // Capabilities:
 // 1. Stateful @u1..@uN AXUIElement handle cache with per-app IPC timeout isolation (0.35s) & deep container piercing
 // 2. Menu bar, context menu (AXMenu), sheet & dialog inspection + AXShowMenu / AXConfirm / AXPress / AXSetValue
-// 3. Zero-flicker native display screenshot excluding PetPilot process (ScreenCaptureKit) + Apple Vision OCR
+// 3. Zero-flicker native display screenshot excluding Intovo process (ScreenCaptureKit) + Apple Vision OCR
 // 4. Safe full-keyboard combo mapping (never silently defaults unknown keys to Enter!) + modifier-aware clicks/drags
 // 5. Coordinate-to-AX hit-testing (element-at) for pre-click safety guard & elastic window-relative macro replay
 
@@ -40,7 +40,7 @@ func isSelfApp(_ app: NSRunningApplication) -> Bool {
     }
     let name = (app.localizedName ?? "").lowercased()
     let bid = (app.bundleIdentifier ?? "").lowercased()
-    if name.contains("petpilot") || bid.contains("petpilot") {
+    if name.contains("intovo") || name.contains("petpilot") || bid.contains("petpilot") {
         return true
     }
     if name == "electron" && bid == "com.github.electron" && app.processIdentifier == parentProcessPid {
@@ -346,7 +346,7 @@ func desktopUnionBounds() -> CGRect {
     return unionRect.insetBy(dx: -80, dy: -80)
 }
 
-// Find target NSRunningApplication (automatically skips PetPilot so we NEVER inspect ourselves!)
+// Find target NSRunningApplication (automatically skips Intovo so we NEVER inspect ourselves!)
 func resolveTargetApps(appQuery: String) -> [NSRunningApplication] {
     let allGuiApps = NSWorkspace.shared.runningApplications.filter { app in
         guard app.activationPolicy == .regular || app.activationPolicy == .accessory else { return false }
@@ -730,7 +730,7 @@ func captureCleanDisplaySC(displayId: UInt32, maxWidth: Int, outPath: String?, w
             }
             let bid = app.bundleIdentifier.lowercased()
             let name = app.applicationName.lowercased()
-            return bid.contains("petpilot") || name.contains("petpilot")
+            return bid.contains("petpilot") || name.contains("intovo") || name.contains("petpilot")
         }
 
         let filter = SCContentFilter(display: targetDisp, excludingApplications: excludedApps, exceptingWindows: [])

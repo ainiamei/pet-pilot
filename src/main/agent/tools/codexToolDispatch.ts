@@ -540,7 +540,7 @@ export async function tryExecuteCodexBuiltinTool(
                 [
                   {
                     role: 'system',
-                    content: `你是 PetPilot 后台专家子代理（角色：${role}，工作目录：${cwd}）。请直接、结构化、务实地完成主代理委派的分析/评审任务。`
+                    content: `你是 Intovo 后台专家子代理（角色：${role}，工作目录：${cwd}）。请直接、结构化、务实地完成主代理委派的分析/评审任务。`
                   },
                   { role: 'user', content: prompt }
                 ],

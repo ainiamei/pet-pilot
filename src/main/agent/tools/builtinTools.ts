@@ -1825,7 +1825,7 @@ export async function executeBuiltinTool(
         const code = (error as NodeJS.ErrnoException).code;
         if (code === 'ENOENT' || code === 'ENOTDIR') return { outcome: 'blocked', text: `文件不存在：${filePath}` };
         if (process.platform === 'darwin' && isFilesystemAccessDenied(error)) {
-          return { outcome: 'blocked', text: `macOS 拒绝读取文件 ${filePath}。可在 PetPilot 的「设置 → 权限与安全」检查系统授权，或选择可访问的目录。` };
+          return { outcome: 'blocked', text: `macOS 拒绝读取文件 ${filePath}。可在 Intovo 的「设置 → 权限与安全」检查系统授权，或选择可访问的目录。` };
         }
         throw error;
       }
@@ -1992,7 +1992,7 @@ export async function executeBuiltinTool(
       if (act === 'write') {
         const txt = String(args.text ?? '');
         ctx.osDriver.writeClipboard(txt);
-        history.record(txt, 'PetPilot');
+        history.record(txt, 'Intovo');
         return { text: `已写入剪贴板（${txt.length} 字符）。` };
       }
       if (act === 'history') {
@@ -2223,7 +2223,7 @@ export async function executeBuiltinTool(
         requireSeal: true
       });
       const res = await exportMarkdownDocument({
-        title: String(args.title || '灵爪助手报告'),
+        title: String(args.title || 'Intovo 报告'),
         markdown: String(args.markdown || ''),
         format: fmt,
         subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,

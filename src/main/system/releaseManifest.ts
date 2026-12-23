@@ -104,7 +104,7 @@ export function buildReleaseJson(input: ReleaseManifestInput): string {
     releaseDate,
     downloadUrl: `${baseUrl}/${encodeURIComponent(primary.filename)}`,
     landingUrl: `${baseUrl}/`,
-    notes: `PetPilot v${input.version} 官方发布包（包含 ${input.artifacts.map((a) => a.label).join(' / ')}，支持 HTTP Range 断点续传）。`,
+    notes: `Intovo v${input.version} 官方发布包（包含 ${input.artifacts.map((a) => a.label).join(' / ')}，支持 HTTP Range 断点续传）。`,
     artifacts: input.artifacts.map((a) => ({
       kind: a.kind,
       filename: a.filename,
@@ -161,7 +161,7 @@ export function buildReleaseDownloadHtml(input: ReleaseManifestInput): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>PetPilot（灵爪助手）v${escapeHtml(input.version)} 下载中心</title>
+  <title>Intovo v${escapeHtml(input.version)} 下载中心</title>
   <style>
     :root { --bg: #f8fafc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #2563eb; }
     * { box-sizing: border-box; }
@@ -193,7 +193,7 @@ export function buildReleaseDownloadHtml(input: ReleaseManifestInput): string {
 </head>
 <body>
   <div class="hero">
-    <h1>🐾 PetPilot（灵爪助手）v${escapeHtml(input.version)}</h1>
+    <h1>Intovo v${escapeHtml(input.version)}</h1>
     <p>macOS Apple Silicon (arm64) · 更新日期：${escapeHtml(releaseDate)} · 支持 HTTP Range 断点续传</p>
   </div>
 
@@ -202,11 +202,11 @@ export function buildReleaseDownloadHtml(input: ReleaseManifestInput): string {
   <div class="guide">
     <h3>🛡 macOS 首次打开提示「无法验证开发者 / 已损坏」怎么办？</h3>
     <ol>
-      <li>双击打开 <code>.dmg</code> 后，将 <strong>PetPilot.app</strong> 拖入 <strong>Applications（应用程序）</strong> 文件夹。</li>
-      <li>在「访达 → 应用程序」中<strong>按住 Control 键点击（或右键）PetPilot → 打开</strong>，弹窗中点击「仍要打开」即可。</li>
+      <li>双击打开 <code>.dmg</code> 后，将 <strong>Intovo.app</strong> 拖入 <strong>Applications（应用程序）</strong> 文件夹。</li>
+      <li>在「访达 → 应用程序」中<strong>按住 Control 键点击（或右键）Intovo → 打开</strong>，弹窗中点击「仍要打开」即可。</li>
       <li>若系统仍拦截，可在终端运行下方一键解除隔离属性命令后再打开：</li>
     </ol>
-    <pre>xattr -cr /Applications/PetPilot.app &amp;&amp; open /Applications/PetPilot.app</pre>
+    <pre>xattr -cr /Applications/Intovo.app &amp;&amp; open /Applications/Intovo.app</pre>
   </div>
 
   <div class="footer">

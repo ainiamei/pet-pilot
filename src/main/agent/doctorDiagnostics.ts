@@ -191,7 +191,7 @@ export function runPetPilotDoctor(
   if (env.OPENAI_API_KEY) detectedProviders.push('OpenAI');
   if (env.ANTHROPIC_API_KEY) detectedProviders.push('Anthropic');
   if (env.GEMINI_API_KEY || env.GOOGLE_API_KEY) detectedProviders.push('Gemini');
-  if (env.PETPILOT_API_KEY || env.PETPILOT_API_BASE) detectedProviders.push('PetPilot Custom');
+  if (env.PETPILOT_API_KEY || env.PETPILOT_API_BASE) detectedProviders.push('Intovo Custom');
   checks.push({
     id: 'provider-env',
     category: 'provider',
@@ -250,7 +250,7 @@ export function runPetPilotDoctor(
 export function formatDoctorReport(report: DoctorReport): string {
   const icon = (s: DoctorCheckStatus) => (s === 'pass' ? '✅' : s === 'warn' ? '⚠️' : '❌');
   const lines: string[] = [
-    `🩺 PetPilot Doctor 环境健康体检（${report.cwd} · ${report.platform}）`,
+    `🩺 Intovo Doctor 环境健康体检（${report.cwd} · ${report.platform}）`,
     `   结果：${report.summary.pass} PASS · ${report.summary.warn} WARN · ${report.summary.fail} FAIL（共 ${report.summary.total} 项）`,
     ''
   ];

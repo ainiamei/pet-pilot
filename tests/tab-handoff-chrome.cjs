@@ -1434,9 +1434,9 @@ async function run() {
             type === 'service_worker' && url.startsWith('chrome-extension://') && url.endsWith('/worker.js')
         ),
       45000,
-      'PetPilot extension worker'
+      'Intovo extension worker'
     );
-    console.log(`PetPilot extension worker ready after ${Date.now() - started}ms`);
+    console.log(`Intovo extension worker ready after ${Date.now() - started}ms`);
     const popupTarget = await devtools.call('Target.createTarget', {
       url: new URL('/popup.html', worker.url).href
     });
