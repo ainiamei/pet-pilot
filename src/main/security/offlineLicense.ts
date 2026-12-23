@@ -3,6 +3,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { readRevocations } from './revocations';
 
 /**
  * Embedded Ed25519 public key for zero-network offline activation verification.
@@ -86,7 +87,12 @@ export function normalizeMachineId(raw: string): string {
 export function getLocalMachineFingerprint(): string {
   if (cachedMachineId) return cachedMachineId;
   const seed = readHardwareUuid();
-  const hex = crypto.createHash('sha256').update(`petpilot:machine:v1:${seed}`).digest('hex').slice(0, 16).toUpperCase();
+  const hex = crypto
+    .createHash('sha256')
+    .update(`petpilot:machine:v1:${seed}`)
+    .digest('hex')
+    .slice(0, 16)
+    .toUpperCase();
   cachedMachineId = `${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}`;
   return cachedMachineId;
 }
@@ -107,10 +113,9 @@ export function signOfflineActivationCode(payload: OfflineLicensePayload, privat
   return `${signingInput}.${sig.toString('base64url')}`;
 }
 
-export function verifyOfflineActivationCode(
-  rawCode: string,
-  opts?: { publicKeyPem?: string; machineId?: string; now?: Date; revokedIds?: readonly string[] }
-): OfflineLicenseVerifyResult {
+// The administrator also needs to inspect the signed fields of expired records.
+// Only verifyOfflineActivationCode applies the client activation policy.
+export function readSignedLicense(rawCode: string, publicKeyPem?: string): OfflineLicenseVerifyResult {
   const cleaned = String(rawCode || '')
     .trim()
     .replace(/^["'`\s]+|["'`\s]+$/g, '')
@@ -135,7 +140,7 @@ export function verifyOfflineActivationCode(
     return { valid: false, error: '激活码编码损坏，请重新复制完整激活码。' };
   }
 
-  const pubPem = opts?.publicKeyPem || PETPILOT_LICENSE_PUBLIC_KEY_PEM;
+  const pubPem = publicKeyPem || PETPILOT_LICENSE_PUBLIC_KEY_PEM;
   let verified = false;
   try {
     verified = crypto.verify(null, Buffer.from(signingInput, 'utf-8'), pubPem, sigBuf);
@@ -157,9 +162,23 @@ export function verifyOfflineActivationCode(
     return { valid: false, error: '激活码版本或编号无效。' };
   }
 
+  return { valid: true, payload, normalizedCode: cleaned };
+}
+
+export function verifyOfflineActivationCode(
+  rawCode: string,
+  opts?: { publicKeyPem?: string; machineId?: string; now?: Date; revokedIds?: readonly string[] }
+): OfflineLicenseVerifyResult {
+  const checked = readSignedLicense(rawCode, opts?.publicKeyPem);
+  if (!checked.valid || !checked.payload) return checked;
+  const payload = checked.payload;
   const revokedSet = new Set(
     [...EMBEDDED_REVOKED_LICENSE_IDS, ...(opts?.revokedIds || [])]
-      .map((id) => String(id || '').trim().toUpperCase())
+      .map((id) =>
+        String(id || '')
+          .trim()
+          .toUpperCase()
+      )
       .filter(Boolean)
   );
   if (revokedSet.has(payload.id.trim().toUpperCase())) {
@@ -170,7 +189,10 @@ export function verifyOfflineActivationCode(
   if (payload.expiresAt) {
     const exp = Date.parse(payload.expiresAt);
     if (!Number.isFinite(exp) || now.getTime() > exp) {
-      return { valid: false, error: `该激活码已于 ${payload.expiresAt.slice(0, 10)} 过期，请联系获取新激活码。` };
+      return {
+        valid: false,
+        error: `该激活码已于 ${payload.expiresAt.slice(0, 10)} 过期，请联系获取新激活码。`
+      };
     }
   }
 
@@ -185,11 +207,7 @@ export function verifyOfflineActivationCode(
     }
   }
 
-  return {
-    valid: true,
-    payload,
-    normalizedCode: cleaned
-  };
+  return checked;
 }
 
 interface PersistedLicenseRecord {
@@ -202,7 +220,9 @@ export class OfflineLicenseStore {
   private readonly filePath: string;
   private readonly publicKeyPem?: string;
   private readonly machineIdOverride?: string;
-  private readonly revokedIds?: readonly string[];
+  private readonly revocationPath: string;
+  private revokedIds: string[];
+  private revocationError = false;
 
   constructor(
     storageDir: string,
@@ -212,7 +232,36 @@ export class OfflineLicenseStore {
     this.filePath = path.join(storageDir, 'offline-license.json');
     this.publicKeyPem = opts?.publicKeyPem;
     this.machineIdOverride = opts?.machineId;
-    this.revokedIds = opts?.revokedIds;
+    this.revokedIds = [...(opts?.revokedIds ?? [])];
+    this.revocationPath = path.join(storageDir, 'offline-revocations.intovo');
+    if (fs.existsSync(this.revocationPath)) {
+      try {
+        const entries = readRevocations(
+          fs.readFileSync(this.revocationPath, 'utf8'),
+          this.publicKeyPem ?? PETPILOT_LICENSE_PUBLIC_KEY_PEM
+        );
+        for (const id of entries) this.revokedIds.push(id);
+      } catch {
+        this.revocationError = true;
+      }
+    }
+  }
+
+  importRevocations(raw: string): number {
+    const next = new Set(readRevocations(raw, this.publicKeyPem ?? PETPILOT_LICENSE_PUBLIC_KEY_PEM));
+    if (this.revokedIds.some((id) => !next.has(id)))
+      throw new Error('名单缺少已撤销的授权，请向管理员获取最新的完整名单。');
+    const temp = this.revocationPath + '.' + crypto.randomUUID() + '.tmp';
+    try {
+      fs.writeFileSync(temp, raw, { mode: 0o600, flag: 'wx' });
+      fs.renameSync(temp, this.revocationPath);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+    const added = next.size - new Set(this.revokedIds).size;
+    this.revokedIds = [...next];
+    this.revocationError = false;
+    return added;
   }
 
   getMachineId(): string {
@@ -221,6 +270,8 @@ export class OfflineLicenseStore {
 
   getStatus(now = new Date()): OfflineLicenseStatus {
     const machineId = this.getMachineId();
+    if (this.revocationError)
+      return { activated: false, machineId, reason: '本地撤销名单损坏，请重新导入管理员签发的完整名单。' };
     if (process.env.PETPILOT_BYPASS_ACTIVATION === '1') {
       return {
         activated: true,
@@ -270,6 +321,8 @@ export class OfflineLicenseStore {
   }
 
   activate(rawCode: string, now = new Date()): { ok: boolean; status: OfflineLicenseStatus; error?: string } {
+    if (this.revocationError)
+      return { ok: false, status: this.getStatus(now), error: '请先重新导入撤销名单。' };
     const machineId = this.getMachineId();
     const checked = verifyOfflineActivationCode(rawCode, {
       publicKeyPem: this.publicKeyPem,

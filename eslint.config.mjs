@@ -2,7 +2,12 @@ import tsParser from '@typescript-eslint/parser';
 
 export default [
   {
-    files: ['src/**/*.{ts,tsx}', 'tests/**/*.cjs', 'resources/tab-extension/worker.js'],
+    files: [
+      'src/**/*.{ts,tsx}',
+      'tests/**/*.cjs',
+      'license-manager/**/*.{ts,tsx,cjs}',
+      'resources/tab-extension/worker.js'
+    ],
     languageOptions: { parser: tsParser, ecmaVersion: 'latest' },
     rules: {
       'no-async-promise-executor': 'error',

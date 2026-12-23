@@ -8,6 +8,7 @@ on:
       - 'resources/bin/**'
       - 'resources/tab-extension/**'
       - 'src/**'
+      - 'license-manager/**'
       - 'tests/**'
       - 'package*.json'
       - '.github/workflows/assistant-regression.yml'
@@ -48,6 +49,8 @@ jobs:
       - if: runner.os == 'macOS'
         run: npm run build:mac-driver
       - run: npm run build
+      - run: npm run test:manager
+      - run: npm run pack:manager -- --dir
       - run: npm run test:dispatch
       - run: npm run test:computer-use -- 3 5 10 11 16 17 18
       - run: npm run test:harness

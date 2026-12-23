@@ -256,6 +256,7 @@ const pilotAPI = {
 
   // Offline License Activation
   getLicenseStatus: () => ipcRenderer.invoke('pilot:license-status'),
+  importLicenseRevocations: () => ipcRenderer.invoke('pilot:license-import-revocations'),
   activateLicense: (code: string) => ipcRenderer.invoke('pilot:license-activate', code),
   deactivateLicense: () => ipcRenderer.invoke('pilot:license-deactivate'),
   onLicenseUpdate: (cb: (status: any) => void) => {

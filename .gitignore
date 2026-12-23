@@ -23,3 +23,9 @@ npm-debug.log*
 .env
 .env.*
 !.env.example
+
+# Offline issuer data
+.petpilot-issuer/
+license-signing-private.pem
+issued-ledger.csv
+manager-v1.json

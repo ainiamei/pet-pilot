@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { copyText } from '../../shared/copyText';
 import { WorkbenchIcon } from '../WorkbenchIcon';
+import { ImportRevocations } from './ImportRevocations';
 import './activationGate.css';
 
 type GateState = 'checking' | 'unavailable' | 'active' | { machineId: string; reason?: string };
@@ -268,6 +269,7 @@ function ActivationDialog({
               {submitting ? '正在校验…' : '激活并继续'}
             </button>
           </form>
+          <ImportRevocations />
         </>
       )}
     </dialog>

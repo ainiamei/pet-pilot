@@ -4,6 +4,7 @@ AppSettings
 } from '../../../shared/types';
 import { PersonalConnectionSettings } from '../components/PersonalConnectionSettings';
 import { SystemPermissionsPanel } from '../components/SystemPermissionsPanel';
+import {ImportRevocations} from '../components/ImportRevocations';
 import { EngineeringGovernancePanel } from '../components/EngineeringGovernancePanel';
 import { OfflineModelDownloaderCard } from '../components/OfflineModelDownloaderCard';
 import { ModelProfilesBar } from '../components/ModelProfilesBar';
@@ -1009,6 +1010,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
                 设备码：<code>{licenseStatus.machineId}</code>
               </div>
             </div>
+            <ImportRevocations/>
             {licenseStatus.activated && (
               <button
                 type="button"
