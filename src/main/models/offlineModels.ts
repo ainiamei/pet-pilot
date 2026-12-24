@@ -38,6 +38,45 @@ export function managedOfflineModels(): ModelVersionStore {
   return versions;
 }
 
+export function resolveDiscoveredOfflineWeights(opts: {
+  userModelsDir: string;
+  bundledModelsDir: string;
+  managedTextFile?: string;
+  selectedTextFile?: string;
+}): {
+  text: string;
+  textMmproj?: string;
+  embedding: string;
+  fromUserDownload: { text: boolean; mmproj: boolean; embedding: boolean };
+} {
+  const userText = path.join(opts.userModelsDir, 'text.gguf');
+  const bundledText = path.join(opts.bundledModelsDir, 'text.gguf');
+  const userTextExists = Boolean(fileInfo(userText));
+
+  const userMmproj = path.join(opts.userModelsDir, 'text-mmproj.gguf');
+  const bundledMmproj = path.join(opts.bundledModelsDir, 'text-mmproj.gguf');
+  const userMmprojExists = Boolean(fileInfo(userMmproj));
+  const textMmproj = userMmprojExists ? userMmproj : fileInfo(bundledMmproj) ? bundledMmproj : undefined;
+
+  const userEmbedding = path.join(opts.userModelsDir, 'embedding.gguf');
+  const bundledEmbedding = path.join(opts.bundledModelsDir, 'embedding.gguf');
+  const userEmbeddingExists = Boolean(fileInfo(userEmbedding));
+  const embedding = userEmbeddingExists ? userEmbedding : bundledEmbedding;
+
+  const fallbackText = userTextExists ? userText : bundledText;
+  const text = opts.managedTextFile ?? opts.selectedTextFile ?? fallbackText;
+  return {
+    text,
+    textMmproj,
+    embedding,
+    fromUserDownload: {
+      text: !opts.managedTextFile && !opts.selectedTextFile && userTextExists,
+      mmproj: userMmprojExists,
+      embedding: userEmbeddingExists
+    }
+  };
+}
+
 function files(config: ModelPaths = {}) {
   const wsRoot = process.env.PETPILOT_WORKSPACE_ROOT;
   const root = app.isPackaged && !wsRoot
@@ -48,11 +87,17 @@ function files(config: ModelPaths = {}) {
   const managedImage = registry.selectedWeight('image');
   const selectedText = modelPath(config.localTextModelPath, '.gguf');
   const selectedImage = modelPath(config.localImageModelPath, '.safetensors');
-  const bundledMmproj = path.join(root, 'models', 'text-mmproj.gguf');
-  const userMmproj = path.join(app.getPath('userData'), 'offline-models', 'text-mmproj.gguf');
-  const textMmproj = fileInfo(userMmproj) ? userMmproj : fileInfo(bundledMmproj) ? bundledMmproj : undefined;
-  const bundledText = path.join(root, 'models', 'text.gguf');
-  const activeText = managedText?.file ?? selectedText ?? bundledText;
+  const bundledModelsDir = path.join(root, 'models');
+  const userModelsDir = path.join(app.getPath('userData'), 'offline-models');
+  const bundledText = path.join(bundledModelsDir, 'text.gguf');
+  const discovered = resolveDiscoveredOfflineWeights({
+    userModelsDir,
+    bundledModelsDir,
+    managedTextFile: managedText?.file,
+    selectedTextFile: selectedText
+  });
+  const activeText = discovered.text;
+  const textMmproj = discovered.textMmproj;
   const explicitDraft = modelPath(config.localDraftModelPath, '.gguf');
   const autoDraft =
     config.enableSpeculativeDecoding !== false &&
@@ -71,13 +116,13 @@ function files(config: ModelPaths = {}) {
       : undefined;
   return {
     server: path.join(root, 'llama', 'llama-server' + exe),
-    embedding: path.join(root, 'models', 'embedding.gguf'),
+    embedding: discovered.embedding,
     diffusion: path.join(root, 'diffusion', 'sd-cli' + exe),
     text: activeText,
     bundledText,
     draftText,
     textMmproj,
-    image: managedImage?.file ?? selectedImage ?? path.join(root, 'models', 'image.safetensors'),
+    image: managedImage?.file ?? selectedImage ?? path.join(bundledModelsDir, 'image.safetensors'),
     textAlias: managedText ? 'PetPilot-Managed' : selectedText ? 'PetPilot-Local' : textModel,
     textName: managedText?.version ?? (selectedText ? path.basename(selectedText) : textModel),
     imageName: managedImage?.version ?? (selectedImage ? path.basename(selectedImage) : imageModel)

@@ -43,7 +43,7 @@ buildSync({
       "export { addEntityAlias, removeEntityEdge, removeEntityNode } from './src/main/memory/entityGraph';",
       "export { buildInlineArtifactPreview } from './src/main/store/artifactPreview';",
       "export { appendTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from './src/main/store/telemetryStore';",
-      "export { buildLocalTextServerArgs, getBundledTextRuntimeState } from './src/main/models/offlineModels';",
+      "export { buildLocalTextServerArgs, getBundledTextRuntimeState, resolveDiscoveredOfflineWeights } from './src/main/models/offlineModels';",
       "export { exportPersonalBackupBundle, parsePersonalBackupBundle, mergePersonalBackup } from './src/main/store/profileBackup';",
       "export { validateInteractiveCanvasHtml, executeInteractiveCanvasTool } from './src/main/agent/tools/interactiveCanvas';",
       "export { scheduleDagWaves, SubAgentSwarmRunner } from './src/main/agent/subAgentSwarm';",
@@ -496,7 +496,8 @@ const {
   rankPaletteActions,
   isOrdinaryChat,
   isFastChatEligible,
-  ModelRouter
+  ModelRouter,
+  resolveDiscoveredOfflineWeights
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -7885,6 +7886,43 @@ rl.on('line', (l) => {
       mockCloud.close();
     }
     console.log('PASS 128. Simple prompts bypass heavy reasoning on local & cloud models with safe HTTP 400 fallback');
+  }
+
+  // 129. P0-1: Lite Edition Zero-Config Auto-Discovery for downloaded offline models (text.gguf, mmproj, embedding.gguf)
+  {
+    const userDir = path.join(scratch, 'p0-1-user-models');
+    const bundledDir = path.join(scratch, 'p0-1-bundled-models');
+    fs.mkdirSync(userDir, { recursive: true });
+    fs.mkdirSync(bundledDir, { recursive: true });
+
+    // Before download: falls back to bundled paths
+    const before = resolveDiscoveredOfflineWeights({ userModelsDir: userDir, bundledModelsDir: bundledDir });
+    assert.equal(before.text, path.join(bundledDir, 'text.gguf'));
+    assert.equal(before.embedding, path.join(bundledDir, 'embedding.gguf'));
+    assert.equal(before.textMmproj, undefined);
+    assert.equal(before.fromUserDownload.text, false);
+
+    // After Lite downloader places text.gguf, text-mmproj.gguf, embedding.gguf into userData/offline-models
+    fs.writeFileSync(path.join(userDir, 'text.gguf'), 'GGUF_TEXT_MOCK');
+    fs.writeFileSync(path.join(userDir, 'text-mmproj.gguf'), 'GGUF_MMPROJ_MOCK');
+    fs.writeFileSync(path.join(userDir, 'embedding.gguf'), 'GGUF_EMBED_MOCK');
+    const after = resolveDiscoveredOfflineWeights({ userModelsDir: userDir, bundledModelsDir: bundledDir });
+    assert.equal(after.text, path.join(userDir, 'text.gguf'));
+    assert.equal(after.textMmproj, path.join(userDir, 'text-mmproj.gguf'));
+    assert.equal(after.embedding, path.join(userDir, 'embedding.gguf'));
+    assert.deepEqual(after.fromUserDownload, { text: true, mmproj: true, embedding: true });
+
+    // Explicit user-selected custom model still wins over downloaded default
+    const customPath = path.join(scratch, 'custom-qwen.gguf');
+    fs.writeFileSync(customPath, 'GGUF_CUSTOM');
+    const overridden = resolveDiscoveredOfflineWeights({
+      userModelsDir: userDir,
+      bundledModelsDir: bundledDir,
+      selectedTextFile: customPath
+    });
+    assert.equal(overridden.text, customPath);
+    assert.equal(overridden.fromUserDownload.text, false);
+    console.log('PASS 129. Lite offline model downloader auto-discovers text.gguf, text-mmproj.gguf, and embedding.gguf with zero config');
   }
 }
 

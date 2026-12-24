@@ -30,6 +30,7 @@ import { ScheduledPatrolStore } from '../agent/scheduledPatrolEngine';
 import { pullEncryptedSyncFromTarget, pushEncryptedSyncToTarget } from '../store/encryptedCloudSync';
 import { compactDesktopSessionWithFocus, exportSessionToInteractiveHtml } from '../agent/sessionReplayAndCompact';
 import { sharedOfflineModelDownloadManager } from '../models/offlineModelDownloader';
+import { offlineModelStatus } from '../models/offlineModels';
 import {
   deleteProjectMemoryNote,
   listProjectMemoryNotes,
@@ -567,6 +568,9 @@ export function registerCodexIpc(deps: CodexIpcDeps): void {
           broadcastToAll('pilot:offline-model-progress', info);
         }
       });
+      if (res.ok) {
+        broadcastToAll('pilot:offline-models-ready', offlineModelStatus(store.getSettings().ai));
+      }
       return res;
     }
   );
