@@ -5,6 +5,7 @@ import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { ThreadList } from './components/ThreadList';
 import type { TranscriptJump } from './components/ChatFind';
 import { ActivationGateModal } from './components/ActivationGateModal';
+import { LicenseExpiryBanner } from './components/LicenseExpiryBanner';
 import { useWorkbenchState, navigation } from './useWorkbenchState';
 
 const ParallelBoardTab = React.lazy(() => import('./tabs/ParallelBoardTab'));
@@ -128,6 +129,11 @@ export const WorkbenchApp: React.FC = () => {
 
       {/* Main Column */}
       <main className="wb-main">
+        <LicenseExpiryBanner
+          desktopAvailable={desktopAvailable}
+          onOpenSettings={() => setActiveNav('settings')}
+          onNotify={flashBanner}
+        />
         {activeNav !== 'tasks' && (
           <header className="wb-topbar section-header">
             <div className="topbar-start">

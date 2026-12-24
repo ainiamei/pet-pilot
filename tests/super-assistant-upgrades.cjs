@@ -139,7 +139,8 @@ buildSync({
       "export { downloadFileResumable, computeFileSha256, OfflineModelDownloadManager } from './src/main/models/offlineModelDownloader';",
       "export { searchSessionsFullText, rankPaletteActions } from './src/renderer/workbench/components/commandPaletteSearch';",
       "export { isOrdinaryChat, isFastChatEligible } from './src/main/agent/quickChat';",
-      "export { ModelRouter } from './src/main/agent/modelRouter';"
+      "export { ModelRouter } from './src/main/agent/modelRouter';",
+      "export { computeLicenseExpiryWarning } from './src/renderer/workbench/components/LicenseExpiryBanner';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -498,7 +499,8 @@ const {
   isFastChatEligible,
   ModelRouter,
   resolveDiscoveredOfflineWeights,
-  resolveEffectiveTextMmproj
+  resolveEffectiveTextMmproj,
+  computeLicenseExpiryWarning
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -8044,6 +8046,52 @@ rl.on('line', (l) => {
       mm
     );
     console.log('PASS 131. Local text-only cold start defers mmproj projector & enables --no-warmup until vision is needed');
+  }
+
+  // 132. P1-2: Offline License Pre-Expiry Renewal Warning Banner (<=7 days)
+  {
+    const baseNow = Date.parse('2026-12-24T00:00:00Z');
+    // Permanent license -> no banner
+    assert.equal(
+      computeLicenseExpiryWarning({ activated: true, machineId: 'AAAA-BBBB-CCCC-DDDD', license: { id: 'PP-PERM' } }, baseNow),
+      null
+    );
+    // 14 days remaining -> no banner
+    assert.equal(
+      computeLicenseExpiryWarning(
+        { activated: true, machineId: 'AAAA-BBBB-CCCC-DDDD', license: { id: 'PP-FAR', expiresAt: '2027-01-07T00:00:00Z' } },
+        baseNow
+      ),
+      null
+    );
+    // 5 days remaining -> gentle warning (non-urgent)
+    const warn5 = computeLicenseExpiryWarning(
+      { activated: true, machineId: 'AAAA-BBBB-CCCC-DDDD', license: { id: 'PP-5D', expiresAt: '2026-12-29T00:00:00Z' } },
+      baseNow
+    );
+    assert.ok(warn5);
+    assert.equal(warn5.daysLeft, 5);
+    assert.equal(warn5.urgent, false);
+    assert.match(warn5.message, /剩余 5 天/);
+
+    // 1 day remaining -> urgent warning
+    const warn1 = computeLicenseExpiryWarning(
+      { activated: true, machineId: 'AAAA-BBBB-CCCC-DDDD', license: { id: 'PP-1D', expiresAt: '2026-12-25T00:00:00Z' } },
+      baseNow
+    );
+    assert.ok(warn1);
+    assert.equal(warn1.daysLeft, 1);
+    assert.equal(warn1.urgent, true);
+
+    // Already expired -> null (ActivationGateModal locks instead)
+    assert.equal(
+      computeLicenseExpiryWarning(
+        { activated: true, machineId: 'AAAA-BBBB-CCCC-DDDD', license: { id: 'PP-EXP', expiresAt: '2026-12-20T00:00:00Z' } },
+        baseNow
+      ),
+      null
+    );
+    console.log('PASS 132. Offline license expiry warning banner alerts within <=7 days and escalates urgency at <=2 days');
   }
 }
 
