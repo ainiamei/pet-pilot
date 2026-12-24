@@ -67,6 +67,7 @@ function main() {
     {
       kind: 'lite',
       filename: `Intovo-mac-arm64-${version}-Lite.dmg`,
+      legacyFilenames: [`PetPilot-mac-arm64-${version}-Lite.dmg`],
       label: '轻量极速版（云端 / 按需下载模型）',
       subtitle: 'macOS Apple Silicon (arm64) · 秒级下载，开箱支持云端模型并在应用内按需拉取离线模型',
       recommended: true
@@ -74,6 +75,7 @@ function main() {
     {
       kind: 'offline',
       filename: `Intovo-mac-arm64-${version}-Qwen3.5-4B.dmg`,
+      legacyFilenames: [`PetPilot-mac-arm64-${version}-Qwen3.5-4B.dmg`],
       label: '全离线完整版（内置 Qwen3.5-4B 模型）',
       subtitle: 'macOS Apple Silicon (arm64) · 零联网完全离线可用（内置 4B 文本 + 视觉 + 向量模型）',
       recommended: false
@@ -94,34 +96,39 @@ function main() {
         sha256: sha256File(fullPath)
       });
     } else if (!dryRun && fs.existsSync(sshKey)) {
-      // Preserve already-published remote artifact in manifests when doing a Lite-only update
-      try {
-        const probe = execFileSync(
-          'ssh',
-          [
-            '-i',
-            sshKey,
-            `${ecsUser}@${ecsHost}`,
-            `if [ -f "${remoteDir}/${c.filename}" ]; then stat -c %s "${remoteDir}/${c.filename}"; grep -F "  ${c.filename}" "${remoteDir}/SHA256SUMS.txt" 2>/dev/null | awk '{print $1}' | head -n 1; fi`
-          ],
-          { encoding: 'utf-8', timeout: 15_000 }
-        )
-          .trim()
-          .split(/\r?\n/)
-          .filter(Boolean);
-        const remoteSize = Number(probe[0] || 0);
-        const remoteSha = (probe[1] || '').trim();
-        if (remoteSize > 0 && /^[a-f0-9]{64}$/i.test(remoteSha)) {
-          console.log(`☁️ 保留远端已有安装包清单：${c.filename} (${(remoteSize / (1024 * 1024)).toFixed(1)} MB)`);
-          artifacts.push({
-            ...c,
-            localUpload: false,
-            sizeBytes: remoteSize,
-            sha256: remoteSha
-          });
+      // Preserve already-published remote artifact (current or legacy filename) when doing a Lite-only update
+      const remoteNames = [c.filename, ...(c.legacyFilenames || [])];
+      for (const remoteName of remoteNames) {
+        try {
+          const probe = execFileSync(
+            'ssh',
+            [
+              '-i',
+              sshKey,
+              `${ecsUser}@${ecsHost}`,
+              `if [ -f "${remoteDir}/${remoteName}" ]; then stat -c %s "${remoteDir}/${remoteName}"; grep -F "  ${remoteName}" "${remoteDir}/SHA256SUMS.txt" 2>/dev/null | awk '{print $1}' | head -n 1; fi`
+            ],
+            { encoding: 'utf-8', timeout: 15_000 }
+          )
+            .trim()
+            .split(/\r?\n/)
+            .filter(Boolean);
+          const remoteSize = Number(probe[0] || 0);
+          const remoteSha = (probe[1] || '').trim();
+          if (remoteSize > 0 && /^[a-f0-9]{64}$/i.test(remoteSha)) {
+            console.log(`☁️ 保留远端已有安装包清单：${remoteName} (${(remoteSize / (1024 * 1024)).toFixed(1)} MB)`);
+            artifacts.push({
+              ...c,
+              filename: remoteName,
+              localUpload: false,
+              sizeBytes: remoteSize,
+              sha256: remoteSha
+            });
+            break;
+          }
+        } catch {
+          // ignore probe failure
         }
-      } catch {
-        // ignore probe failure
       }
     }
   }
@@ -194,6 +201,15 @@ function main() {
     }
     console.log(`✅ 公网实测通过（HTTP 200 + 206 Range）：${url}`);
   }
+
+  // Verify live release.json feed is valid JSON and returns HTTP 200
+  const releaseJsonUrl = `${publicUrl}/release.json`;
+  const liveReleaseRaw = execFileSync('curl', ['-sSf', releaseJsonUrl], { encoding: 'utf-8' });
+  const liveRelease = JSON.parse(liveReleaseRaw);
+  if (liveRelease.version !== version) {
+    throw new Error(`公网 release.json 版本不匹配：期望 ${version}，实际 ${liveRelease.version}`);
+  }
+  console.log(`✅ 公网更新源实测通过（HTTP 200）：${releaseJsonUrl}`);
 
   console.log(`\n🎉 发布完成！下载引导页：${publicUrl}/`);
 }

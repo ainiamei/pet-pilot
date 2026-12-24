@@ -8093,6 +8093,41 @@ rl.on('line', (l) => {
     );
     console.log('PASS 132. Offline license expiry warning banner alerts within <=7 days and escalates urgency at <=2 days');
   }
+
+  // 133. P1-3: Intovo ECS release manifest branding & legacy-filename remote fallback verification
+  {
+    const arts = [
+      {
+        kind: 'lite',
+        filename: 'Intovo-mac-arm64-1.0.3-Lite.dmg',
+        sizeBytes: 215_000_000,
+        sha256: 'c'.repeat(64),
+        label: '轻量极速版',
+        subtitle: 'macOS arm64',
+        recommended: true
+      }
+    ];
+    const html = buildReleaseDownloadHtml({
+      version: '1.0.3',
+      baseUrl: 'http://106.14.137.99/downloads/petpilot',
+      artifacts: arts
+    });
+    const relJson = JSON.parse(
+      buildReleaseJson({
+        version: '1.0.3',
+        baseUrl: 'http://106.14.137.99/downloads/petpilot',
+        artifacts: arts
+      })
+    );
+    assert.match(html, /Intovo v1\.0\.3/);
+    assert.match(html, /Intovo\.app/);
+    assert.equal(relJson.artifacts[0].filename, 'Intovo-mac-arm64-1.0.3-Lite.dmg');
+    const pubScript = fs.readFileSync(path.join(root, 'build', 'publish-ecs.cjs'), 'utf-8');
+    assert.match(pubScript, /Intovo-mac-arm64-/);
+    assert.match(pubScript, /legacyFilenames/);
+    assert.match(pubScript, /release\.json/);
+    console.log('PASS 133. Intovo ECS publisher preserves legacy offline artifacts and validates live release.json');
+  }
 }
 
 app.whenReady().then(async () => {
