@@ -898,6 +898,12 @@ export interface UpdaterState {
   latestVersion?: string;
   releaseNotes?: string;
   downloadUrl?: string;
+  downloadSha256?: string;
+  downloading?: boolean;
+  downloadPercent?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  downloadedFilePath?: string;
   statusMessage: string;
 }
 

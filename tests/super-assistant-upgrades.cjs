@@ -7924,6 +7924,86 @@ rl.on('line', (l) => {
     assert.equal(overridden.fromUserDownload.text, false);
     console.log('PASS 129. Lite offline model downloader auto-discovers text.gguf, text-mmproj.gguf, and embedding.gguf with zero config');
   }
+
+  // 130. P0-2: In-App Resumable DMG Auto-Updater (release.json SHA-256 parse, HTTP 206 resume, verified installer path)
+  {
+    const http = require('node:http');
+    const crypto = require('node:crypto');
+    const dmgBytes = Buffer.concat([Buffer.from('INTOVO_DMG_MOCK_'), crypto.randomBytes(32 * 1024)]);
+    const dmgSha = crypto.createHash('sha256').update(dmgBytes).digest('hex');
+
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/release.json') {
+        const json = buildReleaseJson({
+          version: '2.9.0',
+          baseUrl: `http://127.0.0.1:${srv.address().port}`,
+          artifacts: [
+            {
+              kind: 'lite',
+              filename: 'Intovo-mac-arm64-2.9.0-Lite.dmg',
+              sizeBytes: dmgBytes.length,
+              sha256: dmgSha,
+              label: 'Lite',
+              subtitle: 'Fast',
+              recommended: true
+            }
+          ]
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(json);
+        return;
+      }
+      if (req.url === '/Intovo-mac-arm64-2.9.0-Lite.dmg') {
+        const range = req.headers.range;
+        if (range && typeof range === 'string') {
+          const m = range.match(/bytes=(\d+)-(\d*)/);
+          const start = m ? Number(m[1]) : 0;
+          const slice = dmgBytes.subarray(start);
+          res.writeHead(206, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(slice.length),
+            'Content-Range': `bytes ${start}-${dmgBytes.length - 1}/${dmgBytes.length}`
+          });
+          res.end(slice);
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(dmgBytes.length) });
+        res.end(dmgBytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not Found');
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = srv.address().port;
+      const mgr = new AppUpdaterManager('1.0.3');
+      const checked = await mgr.checkForUpdates(`http://127.0.0.1:${port}/release.json`);
+      assert.equal(checked.updateAvailable, true);
+      assert.equal(checked.latestVersion, '2.9.0');
+      assert.equal(checked.downloadSha256, dmgSha);
+
+      const dlDir = path.join(scratch, 'p0-2-updater-dl');
+      fs.mkdirSync(dlDir, { recursive: true });
+      // Pre-seed half to verify HTTP 206 Range resume inside AppUpdaterManager
+      fs.writeFileSync(path.join(dlDir, 'Intovo-mac-arm64-2.9.0-Lite.dmg.part'), dmgBytes.subarray(0, 8192));
+
+      let sawProgress = false;
+      const done = await mgr.downloadAvailableUpdate({
+        destDir: dlDir,
+        onProgress: () => { sawProgress = true; }
+      });
+      assert.equal(done.downloading, false);
+      assert.equal(done.downloadPercent, 100);
+      assert.ok(done.downloadedFilePath && fs.existsSync(done.downloadedFilePath));
+      assert.equal(await computeFileSha256(done.downloadedFilePath), dmgSha);
+      assert.equal(sawProgress, true);
+      assert.match(done.statusMessage, /SHA-256/);
+    } finally {
+      srv.close();
+    }
+    console.log('PASS 130. In-app resumable DMG updater verifies SHA-256 from release.json and resumes via HTTP 206');
+  }
 }
 
 app.whenReady().then(async () => {

@@ -2142,7 +2142,20 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
 
   // Updater & Packaging IPC
   ipcMain.handle('pilot:check-updates', async (_e, feedUrl?: string) => {
-    return await appUpdater.checkForUpdates(feedUrl);
+    const st = await appUpdater.checkForUpdates(feedUrl);
+    broadcastToAll('pilot:updater-updated', st);
+    return st;
+  });
+  ipcMain.handle('pilot:download-update', async () => {
+    return await appUpdater.downloadAvailableUpdate({
+      onProgress: (st) => broadcastToAll('pilot:updater-updated', st)
+    });
+  });
+  ipcMain.handle('pilot:cancel-update-download', () => {
+    return { ok: appUpdater.cancelUpdateDownload() };
+  });
+  ipcMain.handle('pilot:install-downloaded-update', () => {
+    return { ok: appUpdater.openDownloadedInstaller() };
   });
   ipcMain.handle('pilot:open-dist-folder', () => {
     return appUpdater.openDistFolder();

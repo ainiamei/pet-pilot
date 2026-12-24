@@ -1053,13 +1053,57 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
           >
             {updaterState.checking ? '检查中…' : '🔄 检查更新'}
           </button>
-          {updaterState.updateAvailable && updaterState.downloadUrl && (
+          {updaterState.updateAvailable && updaterState.downloadUrl && !updaterState.downloadedFilePath && (
+            updaterState.downloading ? (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={async () => {
+                  await window.pilotAPI?.cancelUpdateDownload?.();
+                  flashBanner('⏸ 已暂停下载更新包（断点已保留）');
+                }}
+              >
+                ⏸ 暂停下载 ({updaterState.downloadPercent ?? 0}%)
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={async () => {
+                  const unsub = window.pilotAPI?.onUpdaterUpdated?.((st: any) => {
+                    if (st) setUpdaterState(st);
+                  });
+                  try {
+                    const st = await window.pilotAPI?.downloadUpdate?.();
+                    if (st) setUpdaterState(st);
+                  } finally {
+                    unsub?.();
+                  }
+                }}
+              >
+                ⬇ 应用内断点下载 v{updaterState.latestVersion}
+              </button>
+            )
+          )}
+          {updaterState.downloadedFilePath && (
             <button
               type="button"
               className="btn btn-primary"
+              onClick={async () => {
+                const res = await window.pilotAPI?.installDownloadedUpdate?.();
+                if (res?.ok) flashBanner('🚀 正在挂载新版安装包，请拖入「应用程序」完成升级。');
+              }}
+            >
+              🚀 一键挂载安装 v{updaterState.latestVersion}
+            </button>
+          )}
+          {updaterState.updateAvailable && updaterState.downloadUrl && (
+            <button
+              type="button"
+              className="btn btn-ghost"
               onClick={() => window.open(updaterState.downloadUrl, '_blank')}
             >
-              ⬇ 下载 v{updaterState.latestVersion}
+              🌐 浏览器下载
             </button>
           )}
           <button
@@ -1070,6 +1114,14 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
             📂 打开安装包目录 (release/)
           </button>
         </div>
+        {updaterState.downloading && (
+          <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div style={{ flex: 1, height: 6, borderRadius: 999, background: 'rgba(128,128,128,0.22)', overflow: 'hidden' }}>
+              <div style={{ width: `${updaterState.downloadPercent ?? 0}%`, height: '100%', background: '#3b82f6' }} />
+            </div>
+            <span style={{ fontSize: 12 }}>{updaterState.downloadPercent ?? 0}%</span>
+          </div>
+        )}
         {updaterState.updateAvailable && updaterState.releaseNotes && (
           <div style={{ marginTop: 8, fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
             {updaterState.releaseNotes}

@@ -252,6 +252,14 @@ const pilotAPI = {
 
   // Auto-Updater & Distribution
   checkForUpdates: (feedUrl?: string) => ipcRenderer.invoke('pilot:check-updates', feedUrl),
+  downloadUpdate: () => ipcRenderer.invoke('pilot:download-update'),
+  cancelUpdateDownload: () => ipcRenderer.invoke('pilot:cancel-update-download'),
+  installDownloadedUpdate: () => ipcRenderer.invoke('pilot:install-downloaded-update'),
+  onUpdaterUpdated: (cb: (state: any) => void) => {
+    const handler = (_e: unknown, state: any) => cb(state);
+    ipcRenderer.on('pilot:updater-updated', handler);
+    return () => ipcRenderer.removeListener('pilot:updater-updated', handler);
+  },
   openDistFolder: () => ipcRenderer.invoke('pilot:open-dist-folder'),
 
   // Offline License Activation
