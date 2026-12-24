@@ -8128,6 +8128,19 @@ rl.on('line', (l) => {
     assert.match(pubScript, /release\.json/);
     console.log('PASS 133. Intovo ECS publisher preserves legacy offline artifacts and validates live release.json');
   }
+
+  // 134. P2-1: Modularized EngineeringGovernancePanel sub-tabs (Skills/Agents, BgAgents, CloudSync)
+  {
+    const govDir = path.join(root, 'src/renderer/workbench/components/governance');
+    assert.equal(fs.existsSync(path.join(govDir, 'GovernanceSkillsAgentsTabs.tsx')), true);
+    assert.equal(fs.existsSync(path.join(govDir, 'GovernanceBgAgentsTab.tsx')), true);
+    assert.equal(fs.existsSync(path.join(govDir, 'GovernanceCloudSyncTab.tsx')), true);
+    const govLines = fs
+      .readFileSync(path.join(root, 'src/renderer/workbench/components/EngineeringGovernancePanel.tsx'), 'utf-8')
+      .split('\n').length;
+    assert.ok(govLines < 1000, `EngineeringGovernancePanel.tsx should be slimmed under 1000 lines, got ${govLines}`);
+    console.log(`PASS 134. EngineeringGovernancePanel modularized into governance/ sub-tabs (${govLines} lines)`);
+  }
 }
 
 app.whenReady().then(async () => {

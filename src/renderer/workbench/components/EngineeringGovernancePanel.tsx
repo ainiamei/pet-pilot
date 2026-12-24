@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { ExecPolicyEffect, ExecPolicyRule } from '../../../shared/types';
+import {
+  GovernanceAgentsTab,
+  GovernanceSkillsTab,
+  type CodexConfigSnapshot,
+  type CustomAgentItem,
+  type DiscoveredSkillItem
+} from './governance/GovernanceSkillsAgentsTabs';
+import { GovernanceBgAgentsTab, type BackgroundSubagentView } from './governance/GovernanceBgAgentsTab';
+import { GovernanceCloudSyncTab } from './governance/GovernanceCloudSyncTab';
 
 type HookEventType =
   | 'SessionStart'
@@ -59,34 +68,6 @@ interface DoctorReportView {
   checks: DoctorCheckView[];
 }
 
-interface DiscoveredSkillItem {
-  name: string;
-  description: string;
-  dir: string;
-  skillFile: string;
-  scope: 'user' | 'project';
-  hasScripts: boolean;
-  hasReferences: boolean;
-}
-
-interface CustomAgentItem {
-  name: string;
-  description: string;
-  scope: 'user' | 'project';
-  model?: string;
-  sandboxMode?: string;
-  tools?: string[];
-  sourcePath: string;
-}
-
-interface CodexConfigSnapshot {
-  sources: string[];
-  model?: string;
-  sandboxMode?: string;
-  approvalPolicy?: string;
-  shellEnvironmentPolicy?: { inherit?: string };
-}
-
 interface AuditEntryView {
   id: string;
   ts: number;
@@ -122,19 +103,6 @@ interface AutomationInboxItemView {
   diffPreview?: string;
 }
 
-interface BackgroundSubagentView {
-  taskId: string;
-  title: string;
-  role: string;
-  status: 'running' | 'completed' | 'failed' | 'stopped';
-  startedAt: number;
-  finishedAt?: number;
-  durationMs?: number;
-  outputLog: string[];
-  finalResult?: string;
-  error?: string;
-}
-
 export function EngineeringGovernancePanel({
   workspaceDir,
   onNotify
@@ -167,13 +135,6 @@ export function EngineeringGovernancePanel({
 
   // Background subagents state
   const [bgTasks, setBgTasks] = useState<BackgroundSubagentView[]>([]);
-
-  // Encrypted Cloud Sync state
-  const [syncTarget, setSyncTarget] = useState('');
-  const [syncPassphrase, setSyncPassphrase] = useState('');
-  const [syncSshKey, setSyncSshKey] = useState('');
-  const [syncBusy, setSyncBusy] = useState(false);
-  const [syncStatusMsg, setSyncStatusMsg] = useState('');
 
   // Project Memory form
   const [memTopic, setMemTopic] = useState('');
@@ -603,139 +564,14 @@ export function EngineeringGovernancePanel({
         </div>
       )}
 
-      {subTab === 'skills' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontSize: 11.5, opacity: 0.78 }}>
-              自动发现 `~/.petpilot/skills`、`~/.agents/skills`、`~/.codex/skills` 及项目 `.agents/skills` 中的 `SKILL.md`。
-            </span>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              style={{ fontSize: 11.5, padding: '3px 9px' }}
-              onClick={() => void window.pilotAPI?.openAgentSkillsDir?.()}
-            >
-              📂 打开技能目录
-            </button>
-          </div>
-          {skills.length === 0 ? (
-            <div style={{ fontSize: 11.5, opacity: 0.65, padding: '8px 0' }}>
-              尚未检测到 `SKILL.md` 技能目录。可点击右上角打开 `~/.petpilot/skills`，放入任意标准 Skill 文件夹即刻生效。
-            </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              {skills.map((s) => (
-                <div
-                  key={`${s.scope}:${s.name}`}
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: 8,
-                    padding: '6px 10px',
-                    borderRadius: 8,
-                    background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
-                    fontSize: 12
-                  }}
-                >
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <strong>{s.name}</strong>
-                      <span className="tier-tag">{s.scope === 'project' ? '项目级' : '用户全局'}</span>
-                      {s.hasScripts && <span className="tier-tag">scripts</span>}
-                      {s.hasReferences && <span className="tier-tag">refs</span>}
-                    </div>
-                    <div style={{ fontSize: 11.5, opacity: 0.75, marginTop: 2 }}>{s.description}</div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{ fontSize: 11, padding: '2px 7px' }}
-                    onClick={() => void window.pilotAPI?.openAgentSkillsDir?.(s.dir)}
-                  >
-                    打开
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      {subTab === 'skills' && <GovernanceSkillsTab skills={skills} />}
       {subTab === 'agents' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 11.5, opacity: 0.78 }}>
-              分层加载 `.codex/config.toml` / `.petpilot/config.toml` 与 `.agents/agents/*.md` 团队自定义子代理。
-            </span>
-            <button
-              type="button"
-              className="btn btn-primary"
-              style={{ fontSize: 11.5, padding: '3px 10px' }}
-              onClick={async () => {
-                const res = await window.pilotAPI?.initCodexProject?.();
-                onNotify(res?.summary || '已初始化 Codex 工程脚手架');
-                void refreshAll();
-              }}
-            >
-              ✨ 一键初始化脚手架 (/init)
-            </button>
-          </div>
-
-          <div
-            style={{
-              padding: '8px 10px',
-              borderRadius: 8,
-              background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
-              fontSize: 12,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4
-            }}
-          >
-            <div>
-              <strong>📄 生效 `config.toml` 来源：</strong>
-              {codexCfg?.sources?.length ? codexCfg.sources.join(' → ') : '（当前项目未放置 config.toml，使用默认安全策略）'}
-            </div>
-            <div style={{ opacity: 0.8 }}>
-              Shell 凭据隔离：<code>inherit = {codexCfg?.shellEnvironmentPolicy?.inherit || 'core'}</code>
-              {codexCfg?.sandboxMode ? ` · 沙箱=${codexCfg.sandboxMode}` : ''}
-              {codexCfg?.model ? ` · 默认模型=${codexCfg.model}` : ''}
-            </div>
-          </div>
-
-          {customAgents.length === 0 ? (
-            <div style={{ fontSize: 11.5, opacity: 0.65, padding: '6px 0' }}>
-              尚未检测到自定义子代理。点击右上角「一键初始化脚手架」即可生成只读 `code-reviewer` 子代理模板。
-            </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              {customAgents.map((a) => (
-                <div
-                  key={`${a.scope}:${a.name}`}
-                  style={{
-                    padding: '6px 10px',
-                    borderRadius: 8,
-                    background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
-                    fontSize: 12
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <strong>🤖 {a.name}</strong>
-                    <span className="tier-tag">{a.scope === 'project' ? '项目级' : '全局'}</span>
-                    {a.sandboxMode && <span className="tier-tag">{a.sandboxMode}</span>}
-                    {a.model && <span className="tier-tag">{a.model}</span>}
-                  </div>
-                  <div style={{ fontSize: 11.5, opacity: 0.78, marginTop: 2 }}>{a.description}</div>
-                  {a.tools?.length ? (
-                    <div style={{ fontSize: 11, opacity: 0.65, marginTop: 2 }}>
-                      工具白名单：{a.tools.join(', ')}
-                    </div>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <GovernanceAgentsTab
+          codexCfg={codexCfg}
+          customAgents={customAgents}
+          onNotify={onNotify}
+          onRefresh={() => void refreshAll()}
+        />
       )}
 
       {subTab === 'memory' && (
@@ -1118,179 +954,24 @@ export function EngineeringGovernancePanel({
       )}
 
       {subTab === 'bg_agents' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontSize: 11.5, opacity: 0.78 }}>
-              非阻塞异步后台子代理队列（由 background_agent 工具派发，可随时查看日志或中止）。
-            </span>
-            <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5, padding: '3px 9px' }} onClick={() => void refreshAll()}>
-              🔄 刷新列表
-            </button>
-          </div>
-          {bgTasks.length === 0 ? (
-            <div style={{ fontSize: 12, opacity: 0.7 }}>当前没有后台子代理任务。</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {bgTasks.map((task) => (
-                <div
-                  key={task.taskId}
-                  style={{
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    background: 'var(--bg-subtle, rgba(128,128,128,0.08))',
-                    fontSize: 12
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <div>
-                      <strong>
-                        {task.status === 'running' ? '🟢' : task.status === 'completed' ? '✅' : task.status === 'stopped' ? '🛑' : '❌'}{' '}
-                        [{task.role}] {task.title}
-                      </strong>
-                      <span style={{ marginLeft: 8, opacity: 0.72, fontSize: 11 }}>
-                        {task.taskId}
-                        {task.durationMs != null ? ` · ${(task.durationMs / 1000).toFixed(1)}s` : ''}
-                      </span>
-                    </div>
-                    {task.status === 'running' && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        style={{ fontSize: 11, color: '#f87171' }}
-                        onClick={async () => {
-                          await window.pilotAPI?.stopBackgroundSubagent?.(task.taskId);
-                          onNotify(`🛑 已终止后台子代理 ${task.taskId}`);
-                          void refreshAll();
-                        }}
-                      >
-                        终止
-                      </button>
-                    )}
-                  </div>
-                  {(task.outputLog.length > 0 || task.finalResult || task.error) && (
-                    <pre
-                      style={{
-                        margin: '6px 0 0',
-                        padding: '6px 8px',
-                        borderRadius: 6,
-                        background: 'rgba(0,0,0,0.18)',
-                        fontSize: 11,
-                        maxHeight: 110,
-                        overflowY: 'auto',
-                        whiteSpace: 'pre-wrap',
-                        wordBreak: 'break-word'
-                      }}
-                    >
-                      {task.finalResult || task.error || task.outputLog.slice(-6).join('\n')}
-                    </pre>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <GovernanceBgAgentsTab
+          bgTasks={bgTasks}
+          onRefresh={() => void refreshAll()}
+          onStop={async (taskId) => {
+            await window.pilotAPI?.stopBackgroundSubagent?.(taskId);
+            onNotify(`🛑 已终止后台子代理 ${taskId}`);
+            void refreshAll();
+          }}
+        />
       )}
 
       {subTab === 'cloud_sync' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
-          <div style={{ fontSize: 11.5, opacity: 0.8, lineHeight: 1.5 }}>
-            端到端 AES-256-GCM 零知识加密同步（PBKDF2 衍生密钥）：将全局记忆、ExecPolicy、Hooks 与巡检任务加密推送至本地同步目录（如 iCloud/Dropbox）或远程 ECS/SSH 路径，支持多设备三方合并。
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-            <input
-              type="text"
-              className="input"
-              style={{ fontSize: 12 }}
-              placeholder="同步目标路径或 user@host:/path/petpilot.sync.enc"
-              value={syncTarget}
-              onChange={(e) => setSyncTarget(e.target.value)}
-            />
-            <input
-              type="password"
-              className="input"
-              style={{ fontSize: 12 }}
-              placeholder="加密口令（至少 6 位，仅本地加解密，绝不上传）"
-              value={syncPassphrase}
-              onChange={(e) => setSyncPassphrase(e.target.value)}
-            />
-          </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <input
-              type="text"
-              className="input"
-              style={{ flex: 1, minWidth: 180, fontSize: 12 }}
-              placeholder="可选：SSH 私钥路径（远程同步时填写，如 ~/.ssh/id_ed25519）"
-              value={syncSshKey}
-              onChange={(e) => setSyncSshKey(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn btn-primary"
-              style={{ fontSize: 12 }}
-              disabled={syncBusy || !syncTarget.trim() || syncPassphrase.length < 6}
-              onClick={async () => {
-                setSyncBusy(true);
-                setSyncStatusMsg('');
-                try {
-                  const res = await window.pilotAPI?.cloudSyncPush?.({
-                    target: syncTarget.trim(),
-                    passphrase: syncPassphrase,
-                    sshKey: syncSshKey.trim() || undefined
-                  });
-                  const msg = res?.ok
-                    ? `☁️ 加密推送成功（${res.itemCount ?? 0} 项 -> ${res.target || syncTarget.trim()}）`
-                    : `推送失败：${res?.error || '未知错误'}`;
-                  setSyncStatusMsg(msg);
-                  onNotify(msg);
-                } catch (err: any) {
-                  const msg = `推送失败：${err?.message || String(err)}`;
-                  setSyncStatusMsg(msg);
-                  onNotify(msg);
-                } finally {
-                  setSyncBusy(false);
-                }
-              }}
-            >
-              {syncBusy ? '处理中…' : '⬆️ 加密推送 (Push)'}
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              style={{ fontSize: 12 }}
-              disabled={syncBusy || !syncTarget.trim() || syncPassphrase.length < 6}
-              onClick={async () => {
-                setSyncBusy(true);
-                setSyncStatusMsg('');
-                try {
-                  const res = await window.pilotAPI?.cloudSyncPull?.({
-                    target: syncTarget.trim(),
-                    passphrase: syncPassphrase,
-                    sshKey: syncSshKey.trim() || undefined
-                  });
-                  const msg = res?.ok
-                    ? `📥 解密拉取并合并完成（更新 ${res.appliedCount ?? 0} 项）`
-                    : `拉取失败：${res?.error || '口令错误或目标不可达'}`;
-                  setSyncStatusMsg(msg);
-                  onNotify(msg);
-                  if (res?.ok) void refreshAll();
-                } catch (err: any) {
-                  const msg = `拉取失败：${err?.message || String(err)}`;
-                  setSyncStatusMsg(msg);
-                  onNotify(msg);
-                } finally {
-                  setSyncBusy(false);
-                }
-              }}
-            >
-              ⬇️ 拉取合并 (Pull)
-            </button>
-          </div>
-          {syncStatusMsg && (
-            <div style={{ fontSize: 11.5, padding: '6px 10px', borderRadius: 6, background: 'var(--bg-subtle, rgba(128,128,128,0.1))' }}>
-              {syncStatusMsg}
-            </div>
-          )}
-        </div>
+        <GovernanceCloudSyncTab
+          onPush={(req) => window.pilotAPI?.cloudSyncPush?.(req)}
+          onPull={(req) => window.pilotAPI?.cloudSyncPull?.(req)}
+          onNotify={onNotify}
+          onSynced={() => void refreshAll()}
+        />
       )}
     </div>
   );
