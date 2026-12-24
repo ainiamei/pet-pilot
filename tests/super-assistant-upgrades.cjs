@@ -43,7 +43,7 @@ buildSync({
       "export { addEntityAlias, removeEntityEdge, removeEntityNode } from './src/main/memory/entityGraph';",
       "export { buildInlineArtifactPreview } from './src/main/store/artifactPreview';",
       "export { appendTurnTelemetry, loadTurnTelemetry, summarizeTelemetry } from './src/main/store/telemetryStore';",
-      "export { buildLocalTextServerArgs, getBundledTextRuntimeState, resolveDiscoveredOfflineWeights } from './src/main/models/offlineModels';",
+      "export { buildLocalTextServerArgs, getBundledTextRuntimeState, resolveDiscoveredOfflineWeights, resolveEffectiveTextMmproj } from './src/main/models/offlineModels';",
       "export { exportPersonalBackupBundle, parsePersonalBackupBundle, mergePersonalBackup } from './src/main/store/profileBackup';",
       "export { validateInteractiveCanvasHtml, executeInteractiveCanvasTool } from './src/main/agent/tools/interactiveCanvas';",
       "export { scheduleDagWaves, SubAgentSwarmRunner } from './src/main/agent/subAgentSwarm';",
@@ -497,7 +497,8 @@ const {
   isOrdinaryChat,
   isFastChatEligible,
   ModelRouter,
-  resolveDiscoveredOfflineWeights
+  resolveDiscoveredOfflineWeights,
+  resolveEffectiveTextMmproj
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -8003,6 +8004,46 @@ rl.on('line', (l) => {
       srv.close();
     }
     console.log('PASS 130. In-app resumable DMG updater verifies SHA-256 from release.json and resumes via HTTP 206');
+  }
+
+  // 131. P1-1: Fast local text-only cold start defers mmproj & preserves --no-warmup until vision is requested
+  {
+    const mm = '/tmp/models/text-mmproj.gguf';
+    // Pure-text startup skips mmproj and keeps --no-warmup on macOS GPU
+    const textOnlyMm = resolveEffectiveTextMmproj({ textMmproj: mm, requireVision: false, visionProjectorActivated: false });
+    assert.equal(textOnlyMm, undefined);
+    const fastArgs = buildLocalTextServerArgs({
+      text: '/tmp/models/text.gguf',
+      model: 'Qwen3.5-4B',
+      port: 18080,
+      mmproj: textOnlyMm,
+      platform: 'darwin',
+      isConstrainedMac: false,
+      isBundledCpu: false
+    });
+    assert.equal(fastArgs.includes('--mmproj'), false);
+    assert.equal(fastArgs.includes('--no-warmup'), true);
+
+    // First vision request attaches mmproj cleanly
+    const visionMm = resolveEffectiveTextMmproj({ textMmproj: mm, requireVision: true, visionProjectorActivated: false });
+    assert.equal(visionMm, mm);
+    const visionArgs = buildLocalTextServerArgs({
+      text: '/tmp/models/text.gguf',
+      model: 'Qwen3.5-4B',
+      port: 18080,
+      mmproj: visionMm,
+      platform: 'darwin',
+      isConstrainedMac: false,
+      isBundledCpu: false
+    });
+    assert.equal(visionArgs.includes('--mmproj'), true);
+
+    // Once activated, subsequent text turns reuse the unified engine without restarting
+    assert.equal(
+      resolveEffectiveTextMmproj({ textMmproj: mm, requireVision: false, visionProjectorActivated: true }),
+      mm
+    );
+    console.log('PASS 131. Local text-only cold start defers mmproj projector & enables --no-warmup until vision is needed');
   }
 }
 

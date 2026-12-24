@@ -296,7 +296,9 @@ export async function askBundledVision(images: string[], prompt: string, options
         const content = data.choices?.[0]?.message?.content?.trim();
         if (!content) throw new Error('本地多模态视觉模型没有返回可用结果。');
         return { content, usage: data.usage };
-      }
+      },
+      undefined,
+      { requireVision: true }
     );
   }
 
