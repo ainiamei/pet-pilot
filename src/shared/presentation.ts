@@ -67,6 +67,21 @@ export interface SlideChart extends SlideSeries {
   height: number;
 }
 
+/** One-based paragraph positions refer to DrawingML order on this slide only. */
+export interface SlideCell {
+  paragraphs: number[];
+  editable: boolean;
+  merged: boolean;
+}
+export interface SlideTable {
+  rows: SlideCell[][];
+  available: boolean;
+}
+export interface SlideGroup {
+  name: string;
+  paragraphs: number[];
+}
+
 export interface SlideContent {
   chart?: SlideChart;
   background: string;
@@ -74,7 +89,13 @@ export interface SlideContent {
   paragraphs: string[];
   notes: string;
   textOnly: boolean;
-  editing?: { title?: number; paragraphs: number[]; native: boolean };
+  editing?: {
+    title?: number;
+    paragraphs: number[];
+    native: boolean;
+    tables: SlideTable[];
+    groups: SlideGroup[];
+  };
 }
 
 export interface SlideDeck {

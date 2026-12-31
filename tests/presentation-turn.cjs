@@ -364,6 +364,111 @@ module.exports = ({
       assert.deepEqual(fs.readdirSync(workspace), []);
     }
   });
+
+  const {
+    structureFixture,
+    checkStructure,
+    prompt: structurePrompt
+  } = require('./presentation-structures.cjs');
+  test('6. editable slide tables and nested groups target exact cells, keep duplicates and support a blank field after reload', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(folder(), '在途项目.pptx');
+    const original = await structureFixture();
+    fs.writeFileSync(file, original);
+    const task = orchestrate(browser, [], { workspace });
+    const reply = await fromFiles(task, [file], structurePrompt);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.deepEqual(
+      reply.toolCalls.map((c) => c.args.action),
+      ['inspect', 'patch']
+    );
+    assert.equal(reply.usage?.totalTokens ?? 0, 0);
+    assert.equal(reply.artifacts.length, 1);
+    const bytes = fs.readFileSync(reply.artifacts[0]);
+    const result = await checkStructure(original, bytes);
+    assert.deepEqual(result.tables[0], [
+      ['区域', '交付量', '说明'],
+      ['华东', '55', '确认中'],
+      ['华南', '68', '']
+    ]);
+    assert.deepEqual(result.groups, [
+      ['华东进度', '华东进度待复核'],
+      ['华南进度', '华南进度已验收'],
+      ['验收状态', '已验收']
+    ]);
+    const next = orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(task.session)) });
+    const updated = (
+      await next.run('auto', '第 1 页，第 1 张表 C3 填入「本周验收」，第 1 页表格第 2 行第 2 列从 55 改成 60')
+    ).messages.at(-1);
+    assert.equal(updated.runStatus, 'completed', updated.content);
+    const revised = await checkStructure(original, fs.readFileSync(updated.artifacts[0]));
+    assert.deepEqual(revised.tables[0], [
+      ['区域', '交付量', '说明'],
+      ['华东', '60', '确认中'],
+      ['华南', '68', '本周验收']
+    ]);
+    assert.deepEqual(revised.groups, result.groups);
+    assert(fs.readFileSync(file).equals(original));
+    assert(fs.readFileSync(reply.artifacts[0]).equals(bytes));
+  });
+  test('6. structure targeting rejects stale, ambiguous, merged and out-of-range requests before any write', async ({
+    browser
+  }) => {
+    for (const [options, request, error] of [
+      [{ duplicate: true }, '表格里「华东」的「交付量」改成 70', /不唯一/],
+      [{ duplicateHeader: true }, '表格里华南的交付量改成 70', /不唯一/],
+      [{ second: true }, '表格 B3 改为 70', /多张表/],
+      [{ merged: true }, '表格 B3 改成 70', /合并单元格/],
+      [{ merged: true }, '表格 A3 改成 70', /合并单元格/],
+      [{}, '表格第2行第5列改为 70', /超出/],
+      [{}, '表格里华南的交付量从 50 改为 70', /原值/],
+      [{}, '表格 B3 填入 70', /原值/],
+      [{}, '表格 B3 改为 70，第1页表格B3改为 80', /多项修改/],
+      [{}, '表格 B3 改为 70，第1页组合「不存在」里的「待复核」改成「已处理」', /组合/],
+      [{}, '组合里的「待复核」改成「已处理」', /出现多次/],
+      [{ duplicateGroup: true }, '组合「华东进度」内「待复核」改为「已通过」', /同名组合/],
+      [{}, '把「区域」改成「全区」', /出现多次/]
+    ]) {
+      const workspace = folder();
+      const input = path.join(workspace, '待核对.pptx');
+      const original = await structureFixture(options);
+      fs.writeFileSync(input, original);
+      const task = orchestrate(browser, [], { workspace });
+      const reply = await fromFiles(task, [input], '修改附件第1页' + request);
+      assert.notEqual(reply.runStatus, 'completed', request);
+      assert.match(reply.content, error, request);
+      assert.deepEqual(
+        reply.toolCalls?.map((c) => c.args.action),
+        ['inspect'],
+        request
+      );
+      assert(!reply.artifacts?.length);
+      assert(fs.readFileSync(input).equals(original));
+      assert.deepEqual(fs.readdirSync(workspace), ['待核对.pptx']);
+    }
+  });
+  test('6. explicit second table keeps the same cell in the first table and edits nested group once', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const input = path.join(workspace, '双表.pptx');
+    const original = await structureFixture({ second: true });
+    fs.writeFileSync(input, original);
+    const task = orchestrate(browser, [], { workspace });
+    const reply = await fromFiles(
+      task,
+      [input],
+      '附件第一页第二张表 b3 从「55」改成「65%」，第一页组合图形「验收状态」中把「待复核」改为「完成」'
+    );
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const result = await checkStructure(original, fs.readFileSync(reply.artifacts[0]));
+    assert.equal(result.tables[0][2][1], '55');
+    assert.equal(result.tables[1][2][1], '65%');
+    assert.equal(result.groups[0][1], '华东进度待复核');
+    assert.equal(result.groups[2][1], '完成');
+  });
   const memo = [
     '# 海港改造评审',
     '## 投入范围',

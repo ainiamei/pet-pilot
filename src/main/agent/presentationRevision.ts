@@ -9,14 +9,17 @@ import { pageCount, presentationCall, presentationName, type PresentationWriter 
 import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
 import type { LLMStreamResult } from './modelRouter';
 
+import { structureEdit, resolveStructure, type StructureEdit } from './slideStructureEdit';
+
 type Change =
+  | StructureEdit
   | { kind: 'title'; to: string }
   | { kind: 'replace'; from: string; to: string }
   | { kind: 'rewrite'; request: string; locked: string[] };
 type Instruction = Change | { kind: 'preview' };
 interface ExactChange {
   slide: number;
-  instruction: Extract<Change, { kind: 'title' | 'replace' }>;
+  instruction: Exclude<Change, { kind: 'rewrite' }>;
 }
 interface Selection {
   others?: ExactChange[];
@@ -61,6 +64,8 @@ function parseCommand(text: string): { slide?: number; instruction: Instruction 
     .replace(/^[\s，,：:的]+/u, '')
     .trim();
   if (!tail || page.test(tail) || /第\s*[\d一二三四五六七八九十两]+\s*页/.test(tail)) return;
+  const structured = !keep && structureEdit(tail);
+  if (structured) return { slide, instruction: structured };
   const rename = tail.match(
     /^(?:(?:将|把)?(?:主)?标题)\s*(?:改成|设为|换成|改为|替换为|改一下为|为(?=\s*[「“"]))\s*(?:[「“"]([^「」“”"\n]{1,80})[」”"]|([^，。；,;「」“”"\n]{1,60}))$/u
   );
@@ -209,9 +214,11 @@ async function editsFor(
   progress: (message: string) => void
 ) {
   const { slide, instruction } = selection;
+  const view = deck.slides[slide - 1];
+  if (instruction.kind === 'table' || instruction.kind === 'group')
+    return { edits: [resolveStructure(view, slide, instruction)] };
   const rows = editableRows(deck, slide);
   if (!rows.length) throw Error('该页没有可编辑的正文。');
-  const view = deck.slides[slide - 1];
   const heading = rows.find((row) => row.paragraph === view.editing?.title);
   if (instruction.kind === 'title') {
     if (!heading) throw Error('无法唯一确定标题。请指定原文和替换文字。');
@@ -219,7 +226,11 @@ async function editsFor(
   }
   if (instruction.kind === 'replace') {
     const hits = rows.filter((row) => row.from.includes(instruction.from));
-    if (hits.length !== 1 || hits[0].from.split(instruction.from).length !== 2)
+    if (
+      hits.length !== 1 ||
+      hits[0].from.split(instruction.from).length !== 2 ||
+      view.paragraphs.filter((text) => text.includes(instruction.from)).length !== 1
+    )
       throw Error('原文未找到或出现多次，请指定一处唯一的原文。');
     return { edits: [{ slide, paragraph: hits[0].paragraph, from: instruction.from, to: instruction.to }] };
   }
@@ -233,7 +244,7 @@ async function editsFor(
     throw Error('指定保留的文字在本页正文中不存在，原稿未变。');
   const data = {
     要求: instruction.request,
-    标题: rows[0].from,
+    标题: heading.from,
     正文: original,
     各行必须保留的词: original.map((line) =>
       Array.from(
@@ -417,6 +428,8 @@ export class PresentationRevision {
             (s, i) =>
               s.notes !== deck.slides[i].notes ||
               JSON.stringify(s.chart) !== JSON.stringify(deck.slides[i].chart) ||
+              JSON.stringify(s.editing?.tables) !== JSON.stringify(deck.slides[i].editing?.tables) ||
+              JSON.stringify(s.editing?.groups) !== JSON.stringify(deck.slides[i].editing?.groups) ||
               JSON.stringify(s.paragraphs) !== JSON.stringify(expected[i])
           )
         )

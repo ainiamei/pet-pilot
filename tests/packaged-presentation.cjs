@@ -385,6 +385,77 @@ async function verifyImportedSlides(workbench, read, timeoutMs) {
   };
 }
 
+async function verifySlideCells(workbench, read, timeoutMs) {
+  const { structureFixture, checkStructure, prompt } = require('./presentation-structures.cjs');
+  const original = await structureFixture();
+  const file = path.join(workbench.workspace, '区域进度.pptx');
+  await writeFile(file, original, { flag: 'wx' });
+  const reply = await workbench.send(prompt, 'auto', timeoutMs, [file]);
+  if (reply.status !== 'completed' || reply.artifacts.length !== 1)
+    throw Error('presentation_structure_delivery');
+  const bytes = await read(reply.artifacts[0]);
+  const first = await checkStructure(original, bytes);
+  const wait = (script, reason) => poll(() => workbench.evaluate(script), 15000, reason);
+  const selected =
+    'document.querySelector(' +
+    JSON.stringify('.thread-item[data-session-id="' + reply.sessionId + '"] .thread-title') +
+    ')';
+  const view =
+    'document.querySelector(' +
+    JSON.stringify('[data-message-id="' + reply.replyId + '"] .slide-preview') +
+    ')';
+  await wait('!!' + selected, 'presentation_table_session');
+  await workbench.evaluate(selected + '.click()');
+  const cell = (ref) => view + '?.querySelector(' + JSON.stringify('[data-slide-cell="1:' + ref + '"]') + ')';
+  await wait(
+    cell('B3') + "?.innerText==='68' && " + cell('B2') + "?.innerText==='55'",
+    'presentation_table_values'
+  );
+  await workbench.evaluate(view + ".querySelector('.slide-compare summary').click()");
+  const locations = view + ".querySelector('.slide-compare-body')";
+  await wait(
+    locations + "?.innerText.includes('第 1 张表 B3') && " + locations + "?.innerText.includes('华南进度')",
+    'presentation_table_locations'
+  );
+  const active =
+    "document.activeElement===document.querySelector('.composer-textarea') && document.activeElement.value===";
+  const prefix = '修改《' + path.basename(reply.artifacts[0]) + '》第 1 页，第 1 张表 ';
+  for (const ref of ['B2', 'C3']) {
+    await workbench.evaluate(cell(ref) + '.click()');
+    await wait(active + JSON.stringify(prefix + ref + ' 改为'), 'presentation_table_draft');
+  }
+  const value = '「本周验收」';
+  await workbench.input('insertText', { text: value });
+  await wait(active + JSON.stringify(prefix + 'C3 改为' + value), 'presentation_table_input');
+  const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 0 };
+  for (const type of ['rawKeyDown', 'keyUp']) await workbench.input('dispatchKeyEvent', { ...enter, type });
+  const next = await workbench.awaitTurn(reply.sessionId, { after: reply.replyId, timeoutMs });
+  if (next.status !== 'completed' || next.artifacts.length !== 1) throw Error('presentation_table_repeat');
+  const updated = await checkStructure(original, await read(next.artifacts[0]));
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const expected = [
+    ['区域', '交付量', '说明'],
+    ['华东', '55', '确认中'],
+    ['华南', '68', '']
+  ];
+  return {
+    targetedSlideCells:
+      same(first.tables, [expected]) &&
+      original.equals(await read(file)) &&
+      [reply, next].every((r) => r.calls.map((c) => c.action).join('|') === 'inspect|patch'),
+    nestedGroupPreserved:
+      same(first.groups, [
+        ['华东进度', '华东进度待复核'],
+        ['华南进度', '华南进度已验收'],
+        ['验收状态', '已验收']
+      ]) && same(updated.groups, first.groups),
+    cellEditorDelivered:
+      reply.sessionId === next.sessionId &&
+      bytes.equals(await read(reply.artifacts[0])) &&
+      same(updated.tables, [[expected[0], expected[1], ['华南', '68', '本周验收']]])
+  };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -478,6 +549,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const repeat = await verifyFormulaSlide(workbench, read, timeoutMs, true);
   const selected = await verifySelectedMetric(workbench, read, timeoutMs);
   const imported = await verifyImportedSlides(workbench, read, timeoutMs);
+  const structures = await verifySlideCells(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -488,6 +560,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ...data,
       ...selected,
       ...imported,
+      ...structures,
       formulaChartVerified: formula.verified,
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),

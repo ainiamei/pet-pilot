@@ -475,7 +475,7 @@ export async function readPresentation(file: string, snapshot: Buffer): Promise<
     if (remaining < 0 || text.length > 300) throw new Error('幻灯片内容过多。');
     const linked = await linkedSeries(zip, member.file, slide, width, height);
     const content = slideContent(slide, text, notes, width, height, linked?.chart);
-    content.editing = slideEditing(rows, text);
+    content.editing = slideEditing(slide, rows, text);
     slides.push(content);
   }
   return { aspect: width / height, slides };
@@ -715,6 +715,26 @@ function resizeSlideParagraph(node: Element) {
   for (const run of nodes(node, 'rPr')) run.setAttribute('sz', String(size * 100));
 }
 
+/** A blank PowerPoint cell may have only a paragraph terminator and no text run. */
+function fillBlankSlideCell(slide: Document, rows: Element[], node: Element, edit: TextEdit) {
+  const text = rows.map((p) => paragraphText(p).map((t) => t.textContent ?? '').join(''));
+  const { tables } = slideEditing(slide, rows, text);
+  if (!edit.to.trim() || text[edit.paragraph - 1] !== '' ||
+      !tables.some((table) => table.available && table.rows.some((row) =>
+        row.some((cell) => cell.editable && cell.paragraphs[0] === edit.paragraph)))) {
+    throw new Error('无法确认空白单元格。');
+  }
+  let target = paragraphText(node)[0];
+  if (!target) {
+    const run = make(node, 'r');
+    target = make(run, 't');
+    run.appendChild(target);
+    node.insertBefore(run, child(node, 'endParaRPr') ?? null);
+  }
+  target.textContent = edit.to;
+  target.setAttributeNS(XML_SPACE, 'xml:space', 'preserve');
+}
+
 function replaceParagraph(node: Element, edit: TextEdit) {
   const runs = paragraphText(node);
   const entire = runs.map((run) => run.textContent ?? '').join('');
@@ -790,13 +810,16 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
     for (const operation of rawEdits as OfficeEdit[]) {
       signal?.throwIfAborted();
       if (!operation || typeof operation !== 'object' || !('paragraph' in operation) || !Number.isInteger(operation.paragraph) ||
-        typeof operation.from !== 'string' || !operation.from || typeof operation.to !== 'string') throw new Error('文档编辑需要指定段落、原文字和替换文字。');
+        typeof operation.from !== 'string' || (!operation.from && !(guard && format === 'pptx')) ||
+        typeof operation.to !== 'string') throw new Error('文档编辑需要指定段落、原文字和替换文字。');
       const member = format === 'pptx' ? members[(operation.slide ?? 0) - 1] : undefined;
       if (format === 'pptx' && !member) throw new Error('编辑页码超出范围。');
       const current = member ? await load(member.file, 'sld') : doc;
-      const node = paragraphs(current, format)[operation.paragraph - 1];
+      const rows = paragraphs(current, format);
+      const node = rows[operation.paragraph - 1];
       if (!node) throw new Error('段落编号超出范围。');
-      replaceParagraph(node, operation);
+      if (operation.from === '') fillBlankSlideCell(current, rows, node, operation);
+      else replaceParagraph(node, operation);
       if (member && guard) resizeSlideParagraph(node);
       if (!member) changed.set(main, doc);
     }

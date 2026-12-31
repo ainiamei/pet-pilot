@@ -3,23 +3,118 @@ import type {
   PresentationPreview as Preview,
   PresentationTarget,
   PresentationFile,
+  SlideTable,
   SlideContent,
   SlideDeck
 } from '../../../shared/presentation';
+import { slideCellAddress, slideCellText, slideCellLocation } from '../../../shared/slideTables';
 import { SlideChartPreview } from './SlideChartPreview';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './presentationPreview.css';
 
-function SlideCanvas({ aspect, slide }: { aspect: number; slide: SlideContent }) {
-  if (slide.textOnly)
-    return (
-      <div className="slide-text-view">
-        <span>文字预览 · 图表和图片请查看原文件</span>
-        {slide.paragraphs.map((line, index) => (
-          <p key={index}>{line}</p>
-        ))}
-      </div>
-    );
+type CellPick = (table: number, address: string) => void;
+
+function TablePreview({
+  table,
+  number,
+  slide,
+  onCell
+}: {
+  table: SlideTable;
+  number: number;
+  slide: SlideContent;
+  onCell: CellPick;
+}) {
+  const name = '第 ' + number + ' 张表';
+  const editable = table.rows.some((row) => row.some((cell) => cell.editable));
+  return (
+    <div className="slide-table-wrap">
+      <table className="slide-table">
+        <caption>
+          {name}
+          {editable && <span>选择单元格后，在聊天框输入新值</span>}
+        </caption>
+        <thead>
+          <tr>
+            <td />
+            {table.rows[0].map((_, index) => (
+              <th key={index} scope="col">
+                {slideCellAddress(1, index + 1).slice(0, -1)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {table.rows.map((cells, i) => (
+            <tr key={i}>
+              <th scope="row">{i + 1}</th>
+              {cells.map((cell, j) => {
+                const address = slideCellAddress(i + 1, j + 1);
+                const value = slideCellText(cell, slide.paragraphs);
+                const label = name + ' ' + address;
+                return (
+                  <td key={j}>
+                    {cell.editable ? (
+                      <button
+                        type="button"
+                        title={'修改' + label}
+                        aria-label={'修改' + label + '，' + (value || '空白')}
+                        data-slide-cell={number + ':' + address}
+                        onClick={() => onCell(number, address)}
+                      >
+                        {value || <span>空白</span>}
+                      </button>
+                    ) : (
+                      <span title={cell.merged ? '合并单元格' : '只读'}>{value || '—'}</span>
+                    )}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function TextPreview({ slide, onCell }: { slide: SlideContent; onCell: CellPick }) {
+  const tables = slide.editing?.tables ?? [];
+  const positions = new Map<number, number>();
+  const first = new Set<number>();
+  tables.forEach((table, index) => {
+    if (!table.available) return;
+    const ids = table.rows.flatMap((row) => row.flatMap((cell) => cell.paragraphs));
+    ids.forEach((id) => positions.set(id, index));
+    first.add(ids[0]);
+  });
+  const groups = slide.editing?.groups ?? [];
+  return (
+    <div className="slide-text-view">
+      <span>{positions.size ? '文字与表格预览' : '文字预览'} · 图表和图片请查看原文件</span>
+      {slide.paragraphs.map((line, index) => {
+        const id = index + 1;
+        const table = positions.get(id);
+        if (table !== undefined)
+          return first.has(id) ? (
+            <TablePreview key={id} table={tables[table]} number={table + 1} slide={slide} onCell={onCell} />
+          ) : null;
+        const names = groups
+          .filter((group) => group.name && group.paragraphs[0] === id)
+          .map((group) => group.name);
+        return (
+          <p key={id}>
+            {names.length > 0 && <small>组合 · {names.join(' / ')}</small>}
+            {line}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+function SlideCanvas({ aspect, slide, onCell }: { aspect: number; slide: SlideContent; onCell: CellPick }) {
+  if (slide.textOnly) return <TextPreview slide={slide} onCell={onCell} />;
   return (
     <div className="slide-canvas" style={{ aspectRatio: aspect, backgroundColor: slide.background }}>
       {slide.chart && <SlideChartPreview chart={slide.chart} />}
@@ -121,7 +216,16 @@ function SlideReader({
           </button>
         )}
       </header>
-      <SlideCanvas slide={slide} aspect={deck.aspect} />
+      <SlideCanvas
+        slide={slide}
+        aspect={deck.aspect}
+        onCell={(table, address) => {
+          if (large) modal.current?.close();
+          onEdit(
+            '修改《' + title + '》第 ' + (index + 1) + ' 页，第 ' + table + ' 张表 ' + address + ' 改为'
+          );
+        }}
+      />
       <div className="slide-tools">
         <div className="slide-pages">
           <button type="button" aria-label="上一页" disabled={index === 0} onClick={() => move(index - 1)}>
@@ -153,7 +257,12 @@ function SlideReader({
               备注 <WorkbenchIcon name={notes ? 'up' : 'down'} />
             </button>
           )}
-          {(!slide.textOnly || Boolean(slide.editing?.paragraphs.length)) && (
+          {(!slide.textOnly ||
+            Boolean(
+              slide.editing?.paragraphs.length ||
+              slide.editing?.groups.length ||
+              slide.editing?.tables.some((t) => t.available)
+            )) && (
             <button
               type="button"
               onClick={() => {
@@ -212,6 +321,7 @@ type ComparisonProps = PresentationTarget & {
 interface SlideChange {
   page: number;
   paragraph: number;
+  location?: string;
   before: string;
   after: string;
 }
@@ -235,7 +345,8 @@ function ChangedText({ sessionId, messageId, file, original, onPick }: Compariso
       }
       const changes: SlideChange[] = [];
       for (const page of pages.split(',').map(Number)) {
-        const base = before.deck.slides[page - 1]?.paragraphs;
+        const prior = before.deck.slides[page - 1];
+        const base = prior?.paragraphs;
         const changed = after.deck.slides[page - 1]?.paragraphs;
         if (!base || !changed || base.length !== changed.length) {
           setResult('页面结构不一致，无法逐条对照。');
@@ -243,7 +354,18 @@ function ChangedText({ sessionId, messageId, file, original, onPick }: Compariso
         }
         base.forEach((line, index) => {
           if (line !== changed[index])
-            changes.push({ page, paragraph: index + 1, before: line, after: changed[index] });
+            changes.push({
+              page,
+              paragraph: index + 1,
+              before: line,
+              after: changed[index],
+              location:
+                slideCellLocation(prior.editing?.tables ?? [], index + 1) ??
+                prior.editing?.groups
+                  .filter((g) => g.name && g.paragraphs.includes(index + 1))
+                  .map((g) => g.name)
+                  .join(' / ')
+            });
         });
       }
       setResult(changes);
@@ -281,9 +403,10 @@ function ChangedText({ sessionId, messageId, file, original, onPick }: Compariso
                   查看第 {item.page} 页
                 </button>
               )}
+              {item.location && <small>{item.location}</small>}
               <div>
                 <span>原文</span>
-                <del>{item.before}</del>
+                <del>{item.before || '（空白）'}</del>
               </div>
               <div>
                 <span>改为</span>

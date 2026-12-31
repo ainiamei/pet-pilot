@@ -934,7 +934,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   <PresentationPreview key={currentSession.id + msg.id + item.file + item.version.digest}
                     file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide} revisedFrom={item.revisedFrom} onReady={followProgress}
                     onEdit={prefix => {
-                      updateDraft(current => ({ prompt: prefix + current.prompt.replace(/^修改《[^》]+\.pptx》第 \d+ 页，/iu, ''), error: '' }));
+                      updateDraft(current => ({ prompt: prefix + current.prompt.replace(/^修改《[^》]+\.pptx》第 \d+ 页，(?:第 \d+ 张表 [A-Z]+\d+ 改为)?/iu, ''), error: '' }));
                       composerInput.current?.focus();
                     }} />)}
                 {desktopAvailable && Boolean(msg.artifacts?.length) && (
