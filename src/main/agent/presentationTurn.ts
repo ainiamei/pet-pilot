@@ -520,13 +520,35 @@ function fitAdjacentSections(slides: Slide[]) {
   slides.splice(chosen.index, 2, chosen.page);
 }
 
+/** Compare continuous phrases against this turn's actual drafting instructions.
+ * Material provided by the user or the selected source always takes precedence. */
+function writingEcho(instructions: string, material: string) {
+  const compact = (value: string) =>
+    value
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/[\s\p{P}]/gu, '');
+  const rules = compact(instructions);
+  const provided = compact(material);
+  return (value: string) => {
+    const text = compact(value);
+    const span = 10;
+    for (let start = 0; start <= text.length - span; start++) {
+      const phrase = text.slice(start, start + span);
+      if (rules.includes(phrase) && !provided.includes(phrase)) return true;
+    }
+    return false;
+  };
+}
+
 function parse(
   text: string,
   count: number | undefined,
   sources: Reference[],
   bound: Reference[],
   prompt: string,
-  sections: string[]
+  sections: string[],
+  repeatsInstructions: (value: string) => boolean
 ): Draft {
   const requireNotes =
     /(?:附|带|写|加|包含|提供|需要|配|含|有)(?:上|有|好|一段|每页的?)?\s*(?:演讲者?|讲者|讲解|演示|演说)?(?:备注|讲稿|讲解词|演讲稿)|\bspeaker notes\b/iu.test(
@@ -587,9 +609,12 @@ function parse(
         slides.length +
         ' 页正文。'
     );
+  if (repeatsInstructions(title)) throw Error('封面出现写作要求，请直接写出用户的主题。');
   if (new Set(slides.map((s) => s.title)).size !== slides.length) throw Error('每页需要不同的标题。');
   if (bound.length && slides.length < bound.length) throw Error('每条指定的资料各需要一页。');
   for (const [index, page] of slides.entries()) {
+    if ([page.title, ...page.bullets, page.notes ?? ''].some(repeatsInstructions))
+      throw new PageIssue(index, '复述了写作要求，请改为听众能直接用到的具体内容。');
     const source = bound[index];
     const evidence = prompt + ' ' + (source ? source.title + ' ' + source.snippet : '');
     if (
@@ -896,7 +921,10 @@ export class PresentationTurn {
         : '围绕主题和听众，先讲关键结论，再给具体原理、实例、局限和行动建议。标题要直接表达结论。',
       '不要占位符，不虚构事实、机构、数字、日期或来源。没有依据时不要自行规定比例、金额或考核阈值。正文要原样写出用户提供的金额、百分比、上下限和单位。',
       '用自然的短句，每条要点只讲一件事，保留标点和停顿。不要编造材料没有提供的具体周期、频率、硬性时限或采购要求。不同页面分别回答不同问题，不能换个标题重复上一页。讲流程时把动作按实际顺序分开，讲对比时标题写明对比对象，正文每个方案各用一行，按相同的判断标准说明适用情形与不足。备注用一个情境、追问或演示方法帮助听众理解，避免复述正文。备注也不能添加虚构的数字或规定。',
-      '验证只用隔离样本，操作必须可逆。讲指标时给出口径、比较对象和核对步骤。没有数据时只讲观察方法，不填假设数值，不断言成效或因果。',
+      '写作要求仅供作者遵循，正文和讲稿只面向听众，不要复述写作要求。不建议破坏性操作。',
+      /评估|分析|指标|成效|效果/u.test(prompt)
+        ? '讲指标时给出口径、比较对象和核对步骤。没有数据时只讲观察方法，不填假设数值，不断言成效或因果。'
+        : '',
       bound.length
         ? [
             '逐页对应所给资料。保留英文产品名，来源由程序添加。标题写最重要的变化，不夸大效果。',
@@ -931,6 +959,9 @@ export class PresentationTurn {
             .join('\n')
         : '') +
       (conclusion ? '\n' + conclusion : '');
+    const revision =
+      '你是演示文稿编辑。仅输出一页 Markdown。第一行 ## 原定标题，然后三行 - 要点，最后一行 > 演讲备注。不要封面、其他页面、链接或工具调用。只用原题给出的事实，讲方法和条件，不能编造数字、时限、结果，不得建议破坏性测试。';
+    const repeatsInstructions = writingEcho(instructions + '\n' + revision, material);
     let issue = '';
     let repair: ReturnType<typeof pageRepair>;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -940,10 +971,7 @@ export class PresentationTurn {
       let result;
       try {
         result = repair
-          ? await ask(
-              '你是演示文稿编辑。仅输出一页 Markdown。第一行 ## 原定标题，然后三行 - 要点，最后一行 > 演讲备注。不要封面、其他页面、链接或工具调用。只用原题给出的事实，讲方法和条件，不能编造数字、时限、结果，不得建议破坏性测试。',
-              prompt + '\n' + repair.request
-            )
+          ? await ask(revision, prompt + '\n' + repair.request)
           : await ask(
               instructions,
               material + (issue ? '\n上次检查发现问题，请重新输出完整文稿。' + issue : '')
@@ -960,7 +988,7 @@ export class PresentationTurn {
       const candidate = repair ? repair.merge(result.content) : result.content;
       try {
         if (result.toolCalls.length) throw Error('请直接撰写正文，禁止调用工具。');
-        draft = parse(candidate, pageTarget, evidence, bound, prompt, sections);
+        draft = parse(candidate, pageTarget, evidence, bound, prompt, sections, repeatsInstructions);
       } catch (error) {
         recordRejected(result.usage);
         repair = error instanceof PageIssue ? pageRepair(candidate, sections, error) : undefined;

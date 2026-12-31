@@ -362,6 +362,40 @@ module.exports = ({
       assert(!JSON.stringify(view).includes('95%'));
     }
   });
+  test('6. copied writing instructions are repaired before export but source text is retained', async ({
+    browser
+  }) => {
+    const copied = '用自然的短句，每条要点只讲一件事，保留标点和停顿。';
+    const revised = draft().replace(pages[0][1], copied);
+    for (const [request, auth] of [
+      [prompt, false],
+      [prompt + '演讲中要讲解“' + copied + '”', true]
+    ]) {
+      let attempts = 0;
+      const run = orchestrate(
+        browser,
+        [
+          (messages) => {
+            assert(messages.some((m) => m.content.includes(copied)));
+            attempts++;
+            return revised;
+          },
+          (messages) => {
+            attempts++;
+            assert.match(messages.at(-1).content, /第 2 页.*写作要求/);
+            return draft();
+          }
+        ],
+        { workspace: folder() }
+      );
+      const done = (await run.run('auto', request)).messages.at(-1);
+      assert.equal(done.runStatus, 'completed', done.content);
+      assert.equal(attempts, auth ? 1 : 2);
+      const [file] = done.artifacts;
+      const view = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(view.slides[1].paragraphs.includes(copied), auth);
+    }
+  });
   test('6. duplicated pages and unsupported deadlines are caught before export with bounded repair', async ({
     browser
   }) => {
