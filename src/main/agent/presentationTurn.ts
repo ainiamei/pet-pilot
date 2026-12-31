@@ -492,28 +492,45 @@ function pageRepair(candidate: string, sections: string[], problem: PageIssue) {
 
 /** A writer can count the cover twice. Group two adjacent, short sections
  * only after both pass review, preserving their original order and notes. */
-function fitAdjacentSections(slides: Slide[]) {
-  let chosen: { index: number; score: number; page: Slide } | undefined;
+function fitAdjacentSections(slides: Slide[], prompt: string) {
+  let chosen: { index: number; common: number; score: number; page: Slide } | undefined;
   for (const [index, first] of slides.entries()) {
     const second = slides[index + 1];
     if (!second || first.source || second.source) continue;
     const title = first.title + ' · ' + second.title;
-    const bullets = [...first.bullets, ...second.bullets];
-    if (
-      title.length > 34 ||
-      bullets.length > 6 ||
-      bullets.some((point) => presentationLines(point).length !== 1) ||
-      new Set(bullets).size !== bullets.length
-    )
-      continue;
     const shared = Array.from(first.title.matchAll(/(?=([\p{L}\p{N}]{2}))/gu)).filter(([, pair]) =>
       second.title.includes(pair)
     ).length;
+    const overlap = first.bullets.filter((point) => second.bullets.includes(point));
+    // Keep procedural repetitions and user-supplied text intact. Never use
+    // approximate matching here: punctuation or a negation can change a claim.
+    if (
+      overlap.length &&
+      (overlap.length !== 1 ||
+        !shared ||
+        overlap[0].length < 10 ||
+        Math.min(first.bullets.length, second.bullets.length) < 3 ||
+        /步骤|流程|清单|顺序|操作规程|\b(?:steps?|checklist|procedure)\b/iu.test(title) ||
+        /^(?:先|再|接着|然后|最后|第|[一二三四五\d])/u.test(overlap[0]) ||
+        /逐字|原样|重复|保留|分别|每页|[一二三四五\d]\s*条|\b(?:repeat|verbatim)\b/iu.test(prompt) ||
+        prompt.includes(overlap[0]) ||
+        quantitativeClaims(overlap[0]).length ||
+        cutoffs(overlap[0]).length)
+    )
+      continue;
+    const bullets = [...new Set([...first.bullets, ...second.bullets])];
+    if (
+      title.length > 34 ||
+      bullets.length > 6 ||
+      bullets.some((point) => presentationLines(point).length !== 1)
+    )
+      continue;
     const summary = /结论|小结|概述|概览|总结|建议|下一步|回顾/u.test(title);
     const score = shared * 100 + (summary ? 50 : 0) - bullets.length * 4 - title.length;
-    if (!chosen || score > chosen.score) {
+    const common = overlap.length;
+    if (!chosen || common > chosen.common || (common === chosen.common && score > chosen.score)) {
       const notes = [first.notes, second.notes].filter(Boolean).join('\n');
-      chosen = { index, score, page: { title, bullets, notes: notes || undefined } };
+      chosen = { index, common, score, page: { title, bullets, notes: notes || undefined } };
     }
   }
   if (!chosen) throw Error('多了一页正文，内容过长，无法在保留全部要点的同时合并到一页。请按指定页数精简。');
@@ -730,7 +747,7 @@ function reviewDraft(
   }
   reviewContent(slides);
   if (canGroup) {
-    fitAdjacentSections(slides);
+    fitAdjacentSections(slides, prompt);
     reviewContent(slides);
   }
   const missing = missingFigure(prompt.replace(/[\p{L}\p{N}_.-]+\.pptx\b/giu, ''), [

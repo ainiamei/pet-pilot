@@ -188,6 +188,52 @@ module.exports = ({
       pages.slice(1).map((p) => p[0])
     );
   });
+  test('6. neighboring sections can share one statement without merging separate steps or dropping any notes', async ({
+    browser
+  }) => {
+    const common = '定期更换存储介质防止物理损坏。';
+    const sections = [
+      ['本地备份的方式与限制', '在离线硬盘中保留原文件。', common, '设备故障时需要异地副本。'],
+      ['云端备份的成本与限制', '在服务器上保留数据副本。', common, '云端账号需要定期核对权限。'],
+      ['本地与云端备份的对比分析', '本地硬盘离线可读。', '云端更适合跨设备协作。', '定期检查副本的可用性。'],
+      pages[2],
+      pages[3]
+    ];
+    const make = async (items, extra = '') => {
+      const run = orchestrate(browser, [draft(items)], { workspace: folder() });
+      const result = (
+        await run.run(
+          'auto',
+          '给摄影师做一份 5 页照片备份 PPT，对比本地与云端，讲清恢复演练的步骤和交付检查清单，附演讲备注。' +
+            extra
+        )
+      ).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      const [file] = result.artifacts;
+      return (await readPresentation(file, fs.readFileSync(file))).slides;
+    };
+    const view = await make(sections);
+    assert.equal(view.length, 5);
+    const together = view[1];
+    assert(together.paragraphs[0].includes(sections[0][0]));
+    assert(together.paragraphs[0].includes(sections[1][0]));
+    assert(together.notes.includes(notes[0]) && together.notes.includes(notes[1]));
+    assert.deepEqual(together.paragraphs.slice(1, -1), [
+      ...new Set(sections.slice(0, 2).flatMap((page) => page.slice(1)))
+    ]);
+    const kept = await make(sections, '保留各节中的相同提醒。');
+    assert.equal(kept.flatMap((s) => s.paragraphs).filter((s) => s === common).length, 2);
+    const ordered = structuredClone(sections);
+    ordered[0][0] = '本地备份操作步骤';
+    ordered[1][0] = '云端备份操作步骤';
+    const sequence = await make(ordered);
+    assert.equal(sequence.flatMap((s) => s.paragraphs).filter((s) => s === common).length, 2);
+    const distinct = structuredClone(sections);
+    distinct[1][2] = '不要定期更换存储介质防止物理损坏。';
+    const opposite = (await make(distinct)).flatMap((s) => s.paragraphs);
+    assert(opposite.includes(common) && opposite.includes(distinct[1][2]));
+  });
+
   test('6. general tool turns count the cover and every physical page before publishing', async ({
     browser
   }) => {
