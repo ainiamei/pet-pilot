@@ -548,8 +548,13 @@ function parse(
   bound: Reference[],
   prompt: string,
   sections: string[],
-  repeatsInstructions: (value: string) => boolean
+  repeatsInstructions: (value: string) => boolean,
+  retry: boolean
 ): Draft {
+  const recover =
+    retry &&
+    !sources.length &&
+    !/(?:每页|各页|每一页|逐字|原样|正文.{0,5}[两二三四五\d].{0,2}(?:条|点|行))/u.test(prompt);
   const requireNotes =
     /(?:附|带|写|加|包含|提供|需要|配|含|有)(?:上|有|好|一段|每页的?)?\s*(?:演讲者?|讲者|讲解|演示|演说)?(?:备注|讲稿|讲解词|演讲稿)|\bspeaker notes\b/iu.test(
       prompt
@@ -577,12 +582,15 @@ function parse(
     }
     const slide = slides.at(-1);
     if (!slide) throw Error('请用一个 # 写封面标题，两个 ## 写每页标题。');
-    const note = /^(?:>|(?:讲稿|讲者备注|备注|notes?)[：:])\s*(.+)/i.exec(line);
-    if (note) {
-      slide.notes = [slide.notes, note[1]].filter(Boolean).join('\n');
+    const marker = /^(?:[-*+•·–—－▪●]|\d+[.)、．）]|[（(]\d+[）)])\s*/u;
+    const note = line.replace(marker, '').trim();
+    const label = /^(?:【|\[)?(?:讲稿|(?:演讲者?|讲者|讲解)?备注|(?:speaker )?notes?)(?:】|\])?\s*[：:]\s*/iu;
+    if (note.startsWith('>') || label.test(note)) {
+      const detail = note.replace(/^>\s*/u, '').replace(label, '').trim();
+      if (detail) slide.notes = [slide.notes, detail].filter(Boolean).join('\n');
       continue;
     }
-    const body = /^(?:[-*+•]|\d+[.)、])\s*(.+)/.exec(line)?.[1]?.trim();
+    const body = marker.test(line) ? line.replace(marker, '').trim() : '';
     if (!body || body.length > 120) throw Error('每条正文须以短横线开头，长度不超过 120 字。');
     slide.bullets.push(body);
   }
@@ -617,15 +625,15 @@ function parse(
       throw new PageIssue(index, '复述了写作要求，请改为听众能直接用到的具体内容。');
     const source = bound[index];
     const evidence = prompt + ' ' + (source ? source.title + ' ' + source.snippet : '');
-    if (
-      [title, page.title, ...page.bullets, page.notes ?? ''].some((line) =>
-        unsupportedDeadline(line, evidence)
-      )
-    )
-      throw Error(
-        '第 ' +
-          (index + 2) +
-          ' 页出现无依据的时限，请改为说明在什么条件下开始或结束，不得自行规定天数或截止时间。'
+    const deadline = (line: string) => unsupportedDeadline(line, evidence);
+    if (recover) {
+      page.bullets = page.bullets.filter((line) => !deadline(line));
+      if (page.notes && deadline(page.notes)) delete page.notes;
+    }
+    if ([title, page.title, ...page.bullets, page.notes ?? ''].some(deadline))
+      throw new PageIssue(
+        index,
+        '出现无依据的时限，请改为说明在什么条件下开始或结束，不得自行规定天数或截止时间。'
       );
     // Distinguish a proposed schedule requested by the user from an invented obligation.
     if (!/排期|频率|周期安排|计划表|日程|时间表/u.test(prompt)) {
@@ -678,6 +686,25 @@ function parse(
       delete page.notes;
     if ([page.title, ...page.bullets, page.notes ?? ''].some(destructiveTest))
       throw new PageIssue(index, '包含破坏性测试建议。请在隔离的副本上进行可逆验证，保留原件。');
+    // After a failed draft a spare explanatory point can become the speaker's
+    // supporting detail. Never invent a note, move a step or hide a supplied figure.
+    const detail = page.bullets.at(-1);
+    if (
+      recover &&
+      requireNotes &&
+      !page.notes?.trim() &&
+      detail &&
+      detail.length >= 10 &&
+      page.bullets.length >= 3 &&
+      page.bullets.length <= 5 &&
+      !/步骤|流程|清单|顺序/u.test(page.title) &&
+      !/^(?:最后|再|然后|接着|第|[一二三四五])/u.test(detail) &&
+      !quantitativeClaims(detail).length &&
+      !prompt.includes(detail) &&
+      !page.bullets.slice(0, -1).some((value) => normalized(value) === normalized(detail))
+    ) {
+      page.notes = page.bullets.pop();
+    }
     // Source metadata added below is never a replacement for the requested speaker notes.
     if (requireNotes && !page.notes?.trim())
       throw new PageIssue(index, '缺少可用的演讲备注。请用 > 写一句讲解提示，避免没有依据的数字和结论。');
@@ -988,7 +1015,16 @@ export class PresentationTurn {
       const candidate = repair ? repair.merge(result.content) : result.content;
       try {
         if (result.toolCalls.length) throw Error('请直接撰写正文，禁止调用工具。');
-        draft = parse(candidate, pageTarget, evidence, bound, prompt, sections, repeatsInstructions);
+        draft = parse(
+          candidate,
+          pageTarget,
+          evidence,
+          bound,
+          prompt,
+          sections,
+          repeatsInstructions,
+          attempt > 0
+        );
       } catch (error) {
         recordRejected(result.usage);
         repair = error instanceof PageIssue ? pageRepair(candidate, sections, error) : undefined;

@@ -396,6 +396,27 @@ module.exports = ({
       assert.equal(view.slides[1].paragraphs.includes(copied), auth);
     }
   });
+  test('6. recover common list markers and only retain grounded detail on a retry', async ({ browser }) => {
+    const original = draft().replaceAll('- ', '– ').replaceAll('> ', '- **演讲者备注：** ');
+    const retry = original
+      .replace(pages[0][1], '在 7 天内检查全部操作记录。')
+      .replace(notes[4], '最近通过率已经达到 96%。');
+    const run = orchestrate(browser, ['# 无正文', retry], { workspace: folder() });
+    const done = (await run.run('auto', prompt)).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    const [file] = done.artifacts;
+    const view = await readPresentation(file, fs.readFileSync(file));
+    assert(!JSON.stringify(view).includes('7 天内'));
+    assert(!JSON.stringify(view).includes('96%'));
+    assert.equal(view.slides[1].notes, notes[0]);
+    assert(view.slides[5].notes.includes(pages[4].at(-1)));
+    assert.deepEqual(view.slides[5].paragraphs.slice(1, -1), pages[4].slice(1, 3));
+    const incomplete = retry.replace(notes[1], '成本节省 80%。');
+    const weak = orchestrate(browser, Array(3).fill(incomplete), { workspace: folder() });
+    const failure = (await weak.run('auto', prompt)).messages.at(-1);
+    assert.notEqual(failure.runStatus, 'completed');
+    assert(!failure.artifacts?.length);
+  });
   test('6. duplicated pages and unsupported deadlines are caught before export with bounded repair', async ({
     browser
   }) => {
