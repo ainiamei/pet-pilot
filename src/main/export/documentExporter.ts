@@ -288,6 +288,7 @@ export async function exportMarkdownDocument(params: {
   format: OfficeDocumentFormat;
   subtitle?: string;
   slides?: unknown;
+  exclusive?: boolean;
   charts?: ReportChart[];
   outputPath: string;
   signal?: AbortSignal;

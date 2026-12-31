@@ -3,6 +3,7 @@ import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
+import { PresentationTurn, presentationRequest } from './presentationTurn';
 import { runWorkbookTurn } from './workbookTurn';
 import type { PageRequest } from './tabLookupIntent';
 import { readTabPage, TabPageConversation, type TabReadOptions } from './tabPageLookup';
@@ -2054,6 +2055,14 @@ export class AgentOrchestrator {
           (!recheck || recheck.allows(tool.function.name)) && reviewComments.allows(tool.function.name) && (!project.singleScript || scriptTools.has(tool.function.name))), intent);
       const toolDefinitions = new Map(availableTools.map((tool) => [tool.function.name, tool.function]));
       const allowedTools = new Set(toolDefinitions.keys());
+      // Draft slide content in a small, tool-free request. The generated call still passes
+      // the same path checks, approval, action journal, undo and file verification as any export.
+      const deckRequest = !resume && !planModeActive && !recheck && !reviewComments.editing &&
+        !params.remote && !handoffOrigin && !quoted && !session.goal && !original.attachments?.length &&
+        !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
+        allowedTools.has('export_office_document') && ['auto', 'background', 'computer_use'].includes(mode)
+        ? presentationRequest(original.content, requirements) : undefined;
+      let deck = deckRequest ? new PresentationTurn(deckRequest) : undefined;
       const toolHint = recheck ? '' : intentGuidance(intent, availableTools);
 
       const platformName =
@@ -2593,6 +2602,7 @@ ${session.rollingSummary}` });
           break;
         }
         const currentPrompt = steering.prompt(original.content);
+        if (steering.applied.length || steering.readOnly) deck = undefined;
         // The executor owns the added checks. Keep them beside the request,
         // not after the latest compiler output as a replacement task.
         const applied = steering.applied;
@@ -2670,12 +2680,12 @@ ${session.rollingSummary}` });
           if (isBundledText && this.adaptiveToolWindow && tool.function.name === 'request_human_takeover') return false;
           return true;
         });
-        const lookupMissing = !resume && !restricted && !hasRequirements && ['auto', 'safe_code'].includes(mode) && !actionAttempted
+        const lookupMissing = !deck && !resume && !restricted && !hasRequirements && ['auto', 'safe_code'].includes(mode) && !actionAttempted
           ? missingIntentSources(intent, requestTools, assistantMsg.toolCalls ?? []) : [];
         const draftStart = assistantMsg.content.length;
         // A file turn can end with a convincing but false completion claim.
         // Stream actions as usual, but publish the verdict only after readback.
-        const verifyBeforeReply = !!recheck || !!sourceReview || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
+        const verifyBeforeReply = !!deck || !!recheck || !!sourceReview || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
           Boolean(handoffOrigin && (requirements.effects.length || actionAttempted || mode === 'computer_use' ||
             checkpoint.handedOffAction || tabReview.fields.rows.length || assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' &&
               ['click_ref', 'fill_ref', 'fill_fields'].includes(String(call.args.action)))));
@@ -2866,8 +2876,25 @@ ${session.rollingSummary}` });
             streamRes = { content: '', toolCalls: [{ id: randomUUID(), name: 'workflow_ops',
               argumentsJson: JSON.stringify({ action: 'run', workflowId: id, inputs, runKey: key }) }],
               usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, bundled: undefined };
+          } else if (deck?.delivered) {
+            streamRes = reviewWithoutModel('');
           } else if (budgetCheck.exceeded) {
             streamRes = reviewWithoutModel(budgetCheck.summary);
+          } else if (deck) {
+            assistantMsg.routeBadge = 'PowerPoint 制作';
+            streamRes = await deck.next(assistantMsg.toolCalls ?? [], session.currentCwd || session.workspaceDir,
+              allowedTools.has('web_search_and_read'), (system, content) => steering.infer((signal) =>
+                this.modelRouter.streamChatWithTools(activeAiConfig, [
+                  { role: 'system', content: [settings.ai.systemPrompt, system, replyLanguageCue(original.content, settings.ai.systemPrompt)].filter(Boolean).join('\n') },
+                  { role: 'user', content }
+                ], [], () => {}, signal, undefined, { onFirstResponse: markModel, onLocalStage, fastReply: true, documentDraft: true })
+              ), (statusText) => this.onPresenceChange({ phase: 'planning', statusText, sessionId: session!.id }),
+              (usage) => {
+                session!.tokenStats = accumulateUsage(session!.tokenStats, usage);
+                assistantMsg.usage = accumulateUsage(assistantMsg.usage, usage);
+                const budget = evaluateSessionBudget(session!.tokenStats, activeAiConfig.sessionBudgetUsd);
+                if (budget.exceeded) throw new Error(budget.summary);
+              });
           } else if (editRecovery?.stop) {
             projectRetryBlocked = true;
             streamRes = reviewWithoutModel(editRecovery.instruction);
@@ -3256,6 +3283,23 @@ ${session.rollingSummary}` });
           if (reviewed.length) {
             (assistantMsg.requirements ??= []).push(...reviewed);
             results.push(...reviewed.map((row) => row.passed));
+          }
+          if (deck?.delivered) {
+            const destination = path.resolve(session.currentCwd || session.workspaceDir, deck.delivered);
+            const published = assistantMsg.artifacts?.includes(destination) &&
+              outputActions.get(destination)?.status === 'done' && checks.some((check, index) =>
+                check.type === 'file_output' && check.path === destination && results[index]);
+            if (published) {
+              assistantMsg.content = deck.summary;
+              if (deck.incomplete) {
+                results.push(false);
+                (assistantMsg.requirements ??= []).push({ label: '核实最新资料', passed: false });
+              }
+            } else {
+              if (!results.includes(false)) results.push(false);
+              const failure = assistantMsg.toolCalls?.find(call => call.name === 'export_office_document' && call.status === 'error');
+              assistantMsg.content = failure?.result || '没有核实到本轮导出的 PowerPoint 文件。';
+            }
           }
           const passed = results.filter(Boolean).length;
           const status = !verify ? 'answered' : !passed ? 'needs_verification' :

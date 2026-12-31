@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { rename, rm } from 'node:fs/promises';
+import { link, rename, rm } from 'node:fs/promises';
+import { inspectOfficeDelivery, verifyPresentationPages } from '../office/officeFile';
 import PptxGenJS from 'pptxgenjs';
 import type { ReportChart } from './documentExporter';
 
@@ -7,6 +8,7 @@ interface Section {
   title: string;
   points: string[];
   notes?: string;
+  source?: string;
 }
 
 const PAGE_LIMIT = 48;
@@ -48,16 +50,17 @@ function parseSections(markdown: string, deckTitle: string): Section[] {
 }
 
 function validateSections(input: unknown, markdown: string, title: string): Section[] {
-  if (input === undefined) return parseSections(markdown, title);
+  if (input === undefined || (Array.isArray(input) && !input.length && markdown.trim())) return parseSections(markdown, title);
   if (!Array.isArray(input) || input.length > PAGE_LIMIT) throw new Error('PPT 需要有效的页面数组。');
   return input.map((entry: unknown) => {
-    const { title, bullets, notes } = (entry || {}) as { title?: unknown; bullets?: unknown; notes?: unknown };
+    const { title, bullets, notes, source } = (entry || {}) as { title?: unknown; bullets?: unknown; notes?: unknown; source?: unknown };
     if (typeof title !== 'string' || !title.trim() || !Array.isArray(bullets) ||
       !bullets.length || bullets.some((item) => typeof item !== 'string' || !item.trim()) ||
-      (notes !== undefined && typeof notes !== 'string')) {
+      (notes !== undefined && typeof notes !== 'string') ||
+      (source !== undefined && (typeof source !== 'string' || source.length > 100))) {
       throw new Error('每页 PPT 需要标题和至少一条正文。');
     }
-    return { title: title.trim(), points: bullets.map((bullet: string) => bullet.trim()), notes };
+    return { title: title.trim(), points: bullets.map((bullet: string) => bullet.trim()), notes, source };
   });
 }
 
@@ -68,6 +71,8 @@ export async function writePresentation(options: {
   subtitle?: string;
   slides?: unknown;
   charts?: ReportChart[];
+  exclusive?: boolean;
+  signal?: AbortSignal;
 }): Promise<void> {
   const title = options.title.trim() || '演示文稿';
   const sections = validateSections(options.slides, options.markdown, title);
@@ -90,6 +95,7 @@ export async function writePresentation(options: {
     return parts.map((part, index) => ({
       title: section.title,
       points: part,
+      source: section.source,
       notes: index === 0 ? section.notes : undefined
     }));
   });
@@ -105,40 +111,51 @@ export async function writePresentation(options: {
   const cover = deck.addSlide();
   cover.background = { color: '102235' };
   cover.addShape(deck.ShapeType.rect, {
-    x: 0.8, y: 1.5, w: 0.08, h: 3.62, fill: { color: '52D6C0' }, line: { transparency: 100 }
+    x: 0.92, y: 1.7, w: 1.0, h: 0.065, fill: { color: '52D6C0' }, line: { transparency: 100 }
   });
   cover.addText(title, {
-    x: 1.15, y: 1.65, w: 10.9, h: 2.65, fontFace, color: 'F4F9FD', fontSize: 45, bold: true,
+    x: 0.88, y: 2.05, w: 11.5, h: 2.65, fontFace, color: 'F4F9FD', fontSize: title.length <= 15 ? 50 : title.length > 34 ? 31 : 41, bold: true,
     fit: 'shrink', margin: 0
   });
   if (options.subtitle?.trim()) {
     cover.addText(options.subtitle.trim(), {
-      x: 1.15, y: 4.65, w: 10.7, h: 1.1, fontFace, fontSize: 23, color: 'B9D5E5', fit: 'shrink', margin: 0
+      x: 0.92, y: 4.86, w: 10.7, h: 1.1, fontFace, fontSize: 23, color: 'B9D5E5', fit: 'shrink', margin: 0
     });
   }
 
-  pages.forEach((page) => {
+  pages.forEach((page, index) => {
     const slide = deck.addSlide();
-    slide.background = { color: 'F5F8FA' };
+    slide.background = { color: 'FCFDFC' };
     slide.addShape(deck.ShapeType.rect, {
       x: 0.82, y: 0.55, w: 0.5, h: 0.06, fill: { color: '087B71' }, line: { transparency: 100 }
     });
     slide.addText(page.title, {
-      x: 0.82, y: 0.75, w: 11.6, h: 1.15, fontFace, fontSize: 33, bold: true,
+      x: 0.82, y: 0.75, w: 11.6, h: 1.15, fontFace, fontSize: page.title.length > 24 ? 26 : 33, bold: true,
       color: '102235', margin: 0, fit: 'shrink'
     });
-    let y = 2.02;
-    for (const entry of page.points) {
-      const height = entry.length * 0.37;
-      slide.addShape(deck.ShapeType.ellipse, {
-        x: 0.89, y: y + 0.13, w: 0.075, h: 0.075, fill: { color: '087B71' }, line: { transparency: 100 }
-      });
+    const lines = page.points.flat().length;
+    const roomy = lines <= 5;
+    const lineHeight = roomy ? 0.63 : 0.41;
+    const gap = Math.min(0.67, (4.46 - lines * lineHeight) / Math.max(1, page.points.length - 1));
+    let y = roomy ? 2.27 : 2.02;
+    for (const [position, entry] of page.points.entries()) {
+      const height = entry.length * lineHeight;
+      const lead = roomy && !position;
+      const longest = Math.max(...entry.map(line =>
+        Array.from(line).reduce((width, char) => width + (char.codePointAt(0)! > 0x2e7f ? 2 : 1.1), 0)));
       slide.addText(entry.join('\n'), {
-        x: 1.14, y, w: 11.25, h: height, fontFace, fontSize: 20, color: '223B4C',
-        margin: 0, valign: 'top', fit: 'shrink'
+        x: 0.83, y, w: 11.65, h: height, fontFace,
+        fontSize: Math.min(lead ? 26 : roomy ? 23 : 19, Math.floor(1570 / longest)),
+        color: lead ? '06695F' : '263E50', bold: lead, margin: 0, valign: 'middle', fit: 'shrink'
       });
-      y += height + 0.16;
+      y += height + gap;
     }
+    if (page.source) slide.addText(page.source, {
+      x: 0.85, y: 6.78, w: 10.5, h: 0.35, fontFace, fontSize: 13, color: '435E73', margin: 0, fit: 'shrink'
+    });
+    slide.addText(String(index + 2).padStart(2, '0'), {
+      x: 11.65, y: 6.78, w: 0.8, h: 0.35, fontFace, fontSize: 13, color: '435E73', margin: 0, align: 'right'
+    });
     if (page.notes?.trim()) slide.addNotes(page.notes.trim());
   });
 
@@ -159,7 +176,29 @@ export async function writePresentation(options: {
   const staging = `${options.outputPath}.${randomUUID()}.pptx`;
   try {
     await deck.writeFile({ fileName: staging, compression: true });
-    await rename(staging, options.outputPath);
+    options.signal?.throwIfAborted();
+    const inspection = await inspectOfficeDelivery(staging);
+    await verifyPresentationPages(staging, [
+      { text: [title, options.subtitle?.trim() || ''] },
+      ...pages.map(page => ({ text: [page.title, ...page.points.flat(), page.source ?? ''], notes: page.notes }))
+    ]);
+    if (inspection.pages.length !== pages.length + (options.charts?.length ?? 0) + 1 ||
+        inspection.pages.some(page => page.outsideCanvas || !page.textBlocks)) {
+      throw new Error('PowerPoint 回读发现正文缺失、页数不符或文字超出页面，未交付文件。');
+    }
+    options.signal?.throwIfAborted();
+    if (options.exclusive) {
+      try {
+        await link(staging, options.outputPath);
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'EEXIST') {
+          throw new Error('同名演示文稿已存在，请换一个文件名。原文件未改动。');
+        }
+        throw error;
+      }
+    } else {
+      await rename(staging, options.outputPath);
+    }
   } finally {
     await rm(staging, { force: true }).catch(() => {});
   }

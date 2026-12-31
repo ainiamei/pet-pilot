@@ -65,6 +65,7 @@ interface ChatStreamOptions {
   interactive?: boolean;
   deliberate?: boolean;
   fastReply?: boolean;
+  documentDraft?: boolean;
   replyLanguage?: string;
   previousResponseId?: string;
   promptCacheKey?: string;
@@ -387,7 +388,8 @@ export class ModelRouter {
       };
       if (bundled) {
         bodyObj.chat_template_kwargs = { enable_thinking: !retryUsage && Boolean(reasoningParams.localEnableThinking) };
-        if (reasoningParams.localMaxTokens) bodyObj.max_tokens = reasoningParams.localMaxTokens;
+        if (options?.documentDraft) bodyObj.max_tokens = 4096;
+        else if (reasoningParams.localMaxTokens) bodyObj.max_tokens = reasoningParams.localMaxTokens;
       }
       if (disableOllamaThinking) bodyObj.reasoning_effort = 'none';
       else if (allowReasoningEffort && reasoningParams.cloudReasoningEffort) {
@@ -555,7 +557,7 @@ export class ModelRouter {
         }
       });
       if (!toolsComplete || (!doneMarker && !finishReason) ||
-          (toolCallMap.size && ['length', 'content_filter'].includes(finishReason ?? ''))) {
+          ((toolCallMap.size || options?.documentDraft) && ['length', 'content_filter'].includes(finishReason ?? ''))) {
         throw streamInterruption();
       }
 

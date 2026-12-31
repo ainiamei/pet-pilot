@@ -462,10 +462,11 @@ export class AppStore {
       return { ...srv, env: encEnv };
     });
 
-    const encryptedProfiles = (settings.modelProfiles || []).map((p) => ({
-      ...p,
-      apiKey: encryptSecretValue(p.apiKey)
-    }));
+    const encryptedProfiles = (settings.modelProfiles || []).map((p) => {
+      const apiKey = p.apiKey ? encryptPrivateCredential(p.apiKey) : '';
+      if (apiKey === undefined) throw new Error('系统钥匙串不可用，无法保存模型档案密钥。');
+      return { ...p, apiKey };
+    });
 
     const diskCopy: AppSettings = {
       ...settings,

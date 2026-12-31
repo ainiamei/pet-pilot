@@ -71,7 +71,23 @@ module.exports = async function checkChatFind(win, root, scratch) {
   tail.runStatus = 'running';
   const history = { id: 'B', title: '历史会话', messages, rollingSummary: '早期约束是分箱装运。' };
   const settings = {
-    ai: { modelMode: 'auto' },
+    ai: {
+      modelMode: 'auto',
+      provider: 'openai',
+      mainModel: 'primary',
+      baseUrl: 'https://primary.example/v1',
+      workspaceId: 'work'
+    },
+    modelProfiles: [
+      {
+        id: 'new',
+        name: '演示文稿模型',
+        provider: 'openai',
+        baseUrl: 'https://secondary.example/v1',
+        mainModel: 'second',
+        apiKey: ''
+      }
+    ],
     pet: {},
     automations: [],
     eventRules: [],
@@ -91,6 +107,7 @@ module.exports = async function checkChatFind(win, root, scratch) {
     }),
     'pilot:update-settings': (_event, patch) => {
       writes.push(patch);
+      if (patch.activeModelProfileId) settings.activeModelProfileId = patch.activeModelProfileId;
       settings.ai = { ...settings.ai, ...patch.ai };
       return settings;
     },
@@ -217,6 +234,17 @@ module.exports = async function checkChatFind(win, root, scratch) {
     })()`)
     );
     assert.deepEqual(writes, [], 'Opening the popover must not change routing');
+    const picker = menu + ".querySelector('select')";
+    await js(
+      picker +
+        ".focus();document.activeElement.value='new';document.activeElement.dispatchEvent(new Event('change',{bubbles:true}))"
+    );
+    await until(picker + ".value==='new' && !" + picker + ".matches(':disabled')");
+    const switchRequest = writes.shift();
+    assert.equal(switchRequest.activeModelProfileId, 'new');
+    assert.equal(switchRequest.ai.workspaceId, undefined);
+    assert.equal(switchRequest.ai.mainModel, 'second');
+    assert.equal(switchRequest.ai.modelMode, 'auto');
     await js(menu + ".querySelector('.conversation-modes button:nth-child(2)').focus()");
     await enter();
     await until(

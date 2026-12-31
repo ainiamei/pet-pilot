@@ -1,3 +1,4 @@
+import { activeProfile, profileSwitch } from '../../../shared/modelProfiles';
 import { useId, useRef, useState } from 'react';
 import type { AIModelConfig } from '../../../shared/types';
 import type { WorkbenchState } from '../useWorkbenchState';
@@ -118,6 +119,33 @@ export function ConversationOptions({ model }: { model: WorkbenchState }) {
             ))}
           </div>
           <p role="status">{mode.hint}</p>
+          {mode.id !== 'bundled' && !!settings.modelProfiles?.length && (
+            <label>
+              模型档案
+              <select
+                value={activeProfile(settings)?.id ?? ''}
+                onChange={(event) => {
+                  const profileId = event.target.value;
+                  void apply(async () => {
+                    const next = await window.pilotAPI.updateSettings(profileSwitch(settings, profileId));
+                    if (activeProfile(next)?.id !== profileId) throw new Error('模型档案未切换，请重试。');
+                    model.setSettings(next);
+                  });
+                }}
+              >
+                {!activeProfile(settings) && (
+                  <option value="" disabled>
+                    当前自定义配置
+                  </option>
+                )}
+                {settings.modelProfiles.map((profile) => (
+                  <option key={profile.id} value={profile.id}>
+                    {profile.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {mode.id !== 'configured' && (
             <label>
               <input

@@ -1,3 +1,4 @@
+import { modelSettingsPatch } from '../../shared/modelProfiles';
 import React, { useEffect, useState } from 'react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import ConversationTab from './components/ConversationTab';
@@ -145,7 +146,7 @@ export const WorkbenchApp: React.FC = () => {
                 {saveBanner && <span className="phase-badge" role="status">{saveBanner}</span>}
                 <button type="button" className="btn btn-primary" onClick={async () => {
                   try {
-                    const saved = await window.pilotAPI.updateSettings({ ai: settings.ai });
+                    const saved = await window.pilotAPI.updateSettings(modelSettingsPatch(settings));
                     setSettings(saved);
                     flashBanner('设置已保存');
                   } catch (error) {

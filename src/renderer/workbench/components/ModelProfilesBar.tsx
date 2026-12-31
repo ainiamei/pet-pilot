@@ -1,3 +1,10 @@
+import {
+  activeProfile,
+  applyModelProfileToSettings,
+  deleteModelProfile,
+  upsertModelProfile
+} from '../../../shared/modelProfiles';
+import './modelProfiles.css';
 import React from 'react';
 import type { AppSettings } from '../../../shared/types';
 
@@ -10,128 +17,79 @@ export function ModelProfilesBar({
   setSettings: React.Dispatch<React.SetStateAction<AppSettings | null>>;
   flashBanner: (msg: string) => void;
 }) {
+  const profiles = settings.modelProfiles ?? [];
+  const primary = activeProfile(settings);
+  const backups = settings.ai.failoverProfileIds ?? [];
+  const stage = (draft: AppSettings) => {
+    setSettings(draft);
+    flashBanner('模型档案已更改，请点击「保存设置」应用。');
+  };
   return (
-    <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 8, background: 'var(--bg-subtle, rgba(128,128,128,0.08))' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <span style={{ fontSize: 12, fontWeight: 600 }}>🗂️ 多模型配置档案（一键切换 · 容灾备选 · Keychain 加密）</span>
+    <section className="model-profiles" aria-label="模型档案">
+      <header>
+        <strong>模型档案</strong>
         <button
           type="button"
           className="btn btn-ghost"
-          style={{ fontSize: 11.5, padding: '3px 9px' }}
+          disabled={!settings.ai.mainModel?.trim() || !settings.ai.baseUrl?.trim()}
           onClick={() => {
-            const name = `${settings.ai.provider}:${settings.ai.mainModel || 'default'}`;
-            const nextProfile = {
-              id: `mp_${Date.now().toString(36)}`,
-              name,
-              provider: settings.ai.provider,
-              baseUrl: settings.ai.baseUrl,
-              apiKey: settings.ai.apiKey,
-              mainModel: settings.ai.mainModel,
-              coderModel: settings.ai.coderModel,
-              visionModel: settings.ai.visionModel,
-              reasoningEffort: settings.ai.reasoningEffort,
-              updatedAt: Date.now()
-            };
-            const rest = (settings.modelProfiles || []).filter((p) => p.name !== name);
-            setSettings({
-              ...settings,
-              modelProfiles: [...rest, nextProfile],
-              activeModelProfileId: nextProfile.id
-            });
-            flashBanner(`已保存模型档案「${name}」（点击下方“保存设置”持久化）`);
+            const ai = settings.ai;
+            const name = primary?.name ?? ai.provider + ':' + ai.mainModel.trim();
+            const updated = upsertModelProfile(settings, { ...ai, name });
+            stage(updated.settings);
           }}
         >
-          + 保存当前为档案
+          保存当前为档案
         </button>
-      </div>
-      {Boolean(settings.modelProfiles?.length) && (
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
-          {settings.modelProfiles?.map((prof) => {
-            const active = settings.activeModelProfileId === prof.id;
-            const isFailover = (settings.ai.failoverProfileIds || []).includes(prof.id);
+      </header>
+      {profiles.length > 0 && (
+        <>
+          <p>按备选顺序重试。更改后请点击「保存设置」。</p>
+          {profiles.map((profile) => {
+            const selected = profile.id === primary?.id;
+            const index = backups.filter((id) => id !== primary?.id).indexOf(profile.id);
             return (
-              <span
-                key={prof.id}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  padding: '2px 8px',
-                  borderRadius: 999,
-                  fontSize: 11.5,
-                  border: active
-                    ? '1px solid var(--accent)'
-                    : '1px solid var(--border-subtle, rgba(128,128,128,0.28))'
-                }}
-              >
+              <div key={profile.id}>
                 <button
                   type="button"
-                  className="link-btn"
-                  style={{ fontSize: 11.5, fontWeight: active ? 700 : 500 }}
-                  onClick={() => {
-                    setSettings({
-                      ...settings,
-                      activeModelProfileId: prof.id,
-                      ai: {
-                        ...settings.ai,
-                        provider: prof.provider,
-                        baseUrl: prof.baseUrl,
-                        apiKey: prof.apiKey,
-                        mainModel: prof.mainModel,
-                        coderModel: prof.coderModel ?? settings.ai.coderModel,
-                        visionModel: prof.visionModel ?? settings.ai.visionModel,
-                        reasoningEffort: prof.reasoningEffort ?? settings.ai.reasoningEffort
-                      }
-                    });
-                    flashBanner(`已切换至档案「${prof.name}」`);
-                  }}
+                  aria-pressed={selected}
+                  title={profile.name}
+                  onClick={() => stage(applyModelProfileToSettings(settings, profile.id))}
                 >
-                  {active ? '✓ ' : ''}
-                  {prof.name}
+                  {selected ? '当前 · ' : ''}
+                  {profile.name}
                 </button>
-                {!active && (
+                {!selected && (
                   <button
                     type="button"
-                    className="link-btn"
-                    title="主模型 429/5xx 不可用时自动容灾切换到此档案"
-                    style={{ fontSize: 10.5, opacity: isFailover ? 1 : 0.55 }}
-                    onClick={() => {
-                      const prev = settings.ai.failoverProfileIds || [];
-                      const next = isFailover ? prev.filter((id) => id !== prof.id) : [...prev, prof.id];
-                      setSettings({
+                    aria-pressed={index >= 0}
+                    aria-label={'设为备选 ' + profile.name}
+                    onClick={() =>
+                      stage({
                         ...settings,
-                        ai: { ...settings.ai, failoverProfileIds: next }
-                      });
-                    }}
+                        ai: {
+                          ...settings.ai,
+                          failoverProfileIds:
+                            index >= 0 ? backups.filter((id) => id !== profile.id) : [...backups, profile.id]
+                        }
+                      })
+                    }
                   >
-                    {isFailover ? '⚡备选✓' : '⚡备选'}
+                    {index >= 0 ? '备选 ' + (index + 1) : '设为备选'}
                   </button>
                 )}
                 <button
                   type="button"
-                  className="link-btn"
-                  aria-label={`删除档案 ${prof.name}`}
-                  style={{ fontSize: 11, opacity: 0.65 }}
-                  onClick={() => {
-                    setSettings({
-                      ...settings,
-                      modelProfiles: (settings.modelProfiles || []).filter((p) => p.id !== prof.id),
-                      activeModelProfileId:
-                        settings.activeModelProfileId === prof.id ? undefined : settings.activeModelProfileId,
-                      ai: {
-                        ...settings.ai,
-                        failoverProfileIds: (settings.ai.failoverProfileIds || []).filter((id) => id !== prof.id)
-                      }
-                    });
-                  }}
+                  aria-label={'删除档案 ' + profile.name}
+                  onClick={() => stage(deleteModelProfile(settings, profile.id))}
                 >
-                  ×
+                  删除
                 </button>
-              </span>
+              </div>
             );
           })}
-        </div>
+        </>
       )}
-    </div>
+    </section>
   );
 }

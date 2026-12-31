@@ -929,6 +929,7 @@ export interface CustomSlashWorkflow {
 }
 
 export interface ModelProfile {
+  workspaceId?: string;
   id: string;
   name: string;
   provider: 'openai' | 'openai_responses' | 'ollama' | 'anthropic' | 'gemini';

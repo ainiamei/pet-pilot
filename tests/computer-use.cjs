@@ -17,7 +17,8 @@ const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
 buildSync({
   stdin: {
-    contents: "export { requestSteering, readSteeringReceipt } from './src/main/agent/liveSteering'; " +
+    contents: "export { presentationRequest } from './src/main/agent/presentationTurn'; " +
+      "export { requestSteering, readSteeringReceipt } from './src/main/agent/liveSteering'; " +
       "export { dispatchPrompt } from './src/main/agent/promptReceipt'; " +
       "export { resolveMentionInput } from './src/main/agent/contextMentions'; " +
       "export { draftFieldInstruction, handoffFieldInstruction } from './src/main/agent/browserEffects'; " +
@@ -3604,6 +3605,7 @@ const server = createServer((request, response) => {
 
 require('./vision-context-turn.cjs')({ test, scratch, orchestrate });
 require('./ordered-lookup-turn.cjs')({ test, scratch, orchestrate });
+require('./presentation-turn.cjs')({test, scratch, orchestrate, inspectOfficeFile, patchOfficeFile, presentationRequest: require(bundle).presentationRequest});
 require('./output-content-turn.cjs')({ test, scratch, orchestrate });
 require('./steered-output-turn.cjs')({ test, scratch, orchestrate });
 require('./output-repair-guard.cjs')({ test, scratch, orchestrate });
@@ -3636,7 +3638,10 @@ server.listen(0, '127.0.0.1', async () => {
     browser = new SemanticBrowserEngine();
     const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-8])$/.test(arg));
     const measurements = [];
-    const selected = process.argv.includes('--live-quoted-repair')
+    const selected = process.argv.includes('--live-presentation')
+      ? [{ name: 'live. editable presentation with bundled inference', run: () =>
+          require('./live-presentation.cjs')({ browser, root, scratch, orchestrate, ...require(bundle) }) }]
+      : process.argv.includes('--live-quoted-repair')
       ? [{ name: 'live. repair a failed check with bundled inference', run: () =>
           require('./live-quoted-repair.cjs')({ browser, root, scratch, orchestrate, ...require(bundle) }) }]
       : cases;

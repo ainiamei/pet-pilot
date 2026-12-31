@@ -244,6 +244,25 @@ function paragraphText(node: Element) {
   return nodes(node, 't').filter((text) => text.namespaceURI === node.namespaceURI);
 }
 
+/** Check the exporter’s own numbered PPTX parts before publishing the file. */
+export async function verifyPresentationPages(file: string, pages: { text: string[]; notes?: string }[]) {
+  const { format, zip, members } = await openPackage(file);
+  if (format !== 'pptx' || members.length < pages.length) throw new Error('PowerPoint 页面缺失。');
+  const normalized = (text: string) => text.replace(/\s+/gu, '');
+  const extract = (part: Document) => normalized(paragraphs(part, 'pptx')
+    .flatMap(node => paragraphText(node).map(text => text.textContent ?? '')).join(''));
+  for (const [index, page] of pages.entries()) {
+    const body = extract(await readXml(zip, members[index].file, 'sld'));
+    if (page.text.some(fragment => !body.includes(normalized(fragment)))) {
+      throw new Error(`PowerPoint 第 ${index + 1} 页缺少正文。`);
+    }
+    if (page.notes?.trim()) {
+      const notes = extract(await readXml(zip, `ppt/notesSlides/notesSlide${index + 1}.xml`, 'notes'));
+      if (!notes.includes(normalized(page.notes))) throw new Error(`PowerPoint 第 ${index + 1} 页缺少演讲备注。`);
+    }
+  }
+}
+
 /** Read body paragraphs or stored cell values without the preview's pagination limit. */
 export async function readOfficeBody(file: string, limit: number): Promise<string> {
   const { format, doc, zip, members } = await openPackage(file);

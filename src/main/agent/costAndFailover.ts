@@ -1,3 +1,4 @@
+import { profileSwitchConfig } from '../../shared/modelProfiles';
 import type { AIModelConfig, ModelProfile, SessionTokenStats, TokenUsage } from '../../shared/types';
 import { clearProviderFailure, markProviderUnavailable, providerUnavailable } from './modelAvailability';
 
@@ -168,21 +169,11 @@ export function isFailoverWorthyError(error: unknown): boolean {
 }
 
 function configFingerprint(cfg: AIModelConfig): string {
-  return `${cfg.provider}|${(cfg.baseUrl || '').trim().replace(/\/+$/, '')}|${(cfg.mainModel || '').trim()}`;
+  return `${cfg.provider}|${(cfg.baseUrl || '').trim().replace(/\/+$/, '')}|${(cfg.mainModel || '').trim()}|${(cfg.workspaceId || '').trim()}`;
 }
 
 export function profileToModelConfig(baseCfg: AIModelConfig, profile: ModelProfile): AIModelConfig {
-  return {
-    ...baseCfg,
-    modelMode: 'configured',
-    provider: profile.provider,
-    baseUrl: profile.baseUrl,
-    apiKey: profile.apiKey,
-    mainModel: profile.mainModel,
-    coderModel: profile.coderModel || profile.mainModel,
-    visionModel: profile.visionModel || baseCfg.visionModel,
-    reasoningEffort: profile.reasoningEffort || baseCfg.reasoningEffort
-  };
+  return { ...profileSwitchConfig(baseCfg, profile), modelMode: 'configured' };
 }
 
 /**

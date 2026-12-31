@@ -1,0 +1,54 @@
+.model-profiles {
+  margin-top: 12px;
+  padding-block: 10px;
+  border-block: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.model-profiles header,
+.model-profiles > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.model-profiles p {
+  color: var(--secondary);
+  margin: 4px 0;
+}
+
+.model-profiles > div button {
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.model-profiles > div button:first-child {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-profiles > div button:hover {
+  background: var(--hover);
+}
+
+.model-profiles > div button[aria-pressed='true'] {
+  color: var(--accent-text);
+  background: var(--accent-bg);
+  font-weight: 600;
+}
+
+.model-profiles button:focus-visible,
+.conversation-options select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

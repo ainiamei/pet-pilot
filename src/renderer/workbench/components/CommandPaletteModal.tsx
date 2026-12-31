@@ -1,3 +1,4 @@
+import { profileSwitch } from '../../../shared/modelProfiles';
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { WorkbenchIcon, type WorkbenchIconName } from '../WorkbenchIcon';
 import { navigation, type WorkbenchState } from '../useWorkbenchState';
@@ -234,20 +235,7 @@ function PaletteDialog({
           icon: 'settings',
           badge: active ? '当前' : undefined,
           run: async () => {
-            const updated = await window.pilotAPI.updateSettings({
-              activeModelProfileId: prof.id,
-              ai: {
-                ...settings.ai,
-                modelMode: 'configured',
-                provider: prof.provider,
-                baseUrl: prof.baseUrl,
-                apiKey: prof.apiKey,
-                mainModel: prof.mainModel,
-                coderModel: prof.coderModel ?? settings.ai.coderModel,
-                visionModel: prof.visionModel ?? settings.ai.visionModel,
-                reasoningEffort: prof.reasoningEffort ?? settings.ai.reasoningEffort
-              }
-            });
+            const updated = await window.pilotAPI.updateSettings(profileSwitch(settings, prof.id));
             setSettings(updated);
             flashBanner(`已切换模型档案：${prof.name}`);
           }

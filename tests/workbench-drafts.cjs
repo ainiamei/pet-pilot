@@ -38,6 +38,8 @@ buildSync({
       "import {ipcMain,app} from 'electron'; import {registerSessionIpc} from './src/main/ipc/sessionIpc';",
       "import {AppStore} from './src/main/store/appStore';",
       'export function openStore(profile, storage) { app.profile = profile; app.storage = storage; return new AppStore(); }',
+      "export * from './src/shared/modelProfiles';",
+      "export {buildFailoverCandidates} from './src/main/agent/costAndFailover';",
       "export { terminalQuoteProof } from './src/shared/terminalQuote';",
       "export { checkRequestProblem } from './src/main/agent/checkFollowUpGuard';",
       "export { sourceQuoteContext } from './src/main/agent/sourceReferences';",
@@ -100,6 +102,70 @@ function profile() {
   };
   return { dir, storage, secrets };
 }
+
+test('model settings keep encrypted fallback profiles after save, switch, restart and deletion', () => {
+  const { dir, storage } = profile();
+  const {
+    upsertModelProfile,
+    modelSettingsPatch,
+    profileSwitch,
+    buildFailoverCandidates,
+    deleteModelProfile
+  } = require(bundle);
+  const open = () => openStore(dir, storage);
+  const store = open();
+  const primary = {
+    ...store.getSettings().ai,
+    apiKey: 'primary-test-credential',
+    provider: 'openai',
+    mainModel: 'writer',
+    baseUrl: 'https://primary.example/v1',
+    visionModel: 'eyes',
+    workspaceId: 'work',
+    modelMode: 'auto'
+  };
+  const first = upsertModelProfile({ ...store.getSettings(), ai: primary }, { ...primary, name: 'primary' });
+  const next = {
+    name: 'backup',
+    provider: 'openai',
+    baseUrl: 'https://secondary.example/v1',
+    apiKey: 'backup-test-credential',
+    mainModel: 'spare'
+  };
+  const fallback = upsertModelProfile(first.settings, next);
+  const revised = upsertModelProfile(fallback.settings, { ...next, baseUrl: next.baseUrl + '/' });
+  assert.equal(fallback.profile.id, revised.profile.id);
+  const patch = profileSwitch(revised.settings, first.profile.id);
+  patch.ai.failoverProfileIds = [fallback.profile.id];
+  store.updateSettings(patch);
+  const saved = fs.readFileSync(path.join(dir, 'petpilot-data', 'settings.json'), 'utf8');
+  assert.doesNotMatch(saved, /test-credential/);
+  assert.match(saved, /__KEYCHAIN_ENC__/);
+  const current = open().getSettings();
+  assert.equal(current.activeModelProfileId, first.profile.id);
+  const candidates = buildFailoverCandidates(current.ai, current.modelProfiles);
+  assert.deepEqual(
+    candidates.map((c) => c.config.mainModel),
+    ['writer', 'spare']
+  );
+  assert.equal(candidates[1].config.workspaceId, undefined);
+  assert.equal(candidates[1].config.apiKey, next.apiKey);
+  const switched = open().updateSettings(profileSwitch(current, fallback.profile.id));
+  assert.equal(switched.ai.visionModel, 'spare');
+  assert.equal(switched.ai.modelMode, 'auto');
+  assert.equal(open().getSettings().activeModelProfileId, fallback.profile.id);
+  open().updateSettings(modelSettingsPatch(deleteModelProfile(switched, fallback.profile.id)));
+  const afterDelete = open().getSettings();
+  assert.equal(afterDelete.activeModelProfileId, undefined);
+  assert.deepEqual(afterDelete.ai.failoverProfileIds, []);
+  assert.equal(afterDelete.modelProfiles.length, 1);
+  storage.available = false;
+  assert.throws(() => open().updateSettings(patch), /钥匙串/);
+  assert.doesNotMatch(
+    fs.readFileSync(path.join(dir, 'petpilot-data', 'settings.json'), 'utf8'),
+    /test-credential/
+  );
+});
 
 function fixture(platform = process.platform) {
   const { dir, storage, secrets } = profile();

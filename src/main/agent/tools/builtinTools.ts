@@ -34,6 +34,7 @@ import type { VerificationDisposition } from './codexVerifyAndReview';
 import type { CheckEvent } from '../projectVerification';
 import { runPostEditAutoDiagnostics } from '../editDiagnosticsAndCompaction';
 import { LocalKnowledgeBase } from '../../rag/localKnowledgeBase';
+import { recentPublications } from '../../research/publications';
 import { inspectOfficeFile, officeFormat, patchOfficeFile } from '../../office/officeFile';
 import { auditOfficeDelivery } from '../../office/deliveryAudit';
 import { AppStore } from '../../store/appStore';
@@ -1376,7 +1377,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     function: {
       name: 'export_office_document',
       description:
-        '【正式办公文档导出】生成 Word (.docx)、PDF、CSV、Excel (.xlsx) 或 PowerPoint (.pptx)。新建 Excel 用 xlsx，markdown 须提供含表头和数据行的完整 Markdown 表格，每表一个工作表，公式按文本保存，不能覆盖已有文件。',
+        'PowerPoint 必须提供 slides（每页有 title 与 bullets）或带 ## 分页标题和正文的 markdown。仅标题和路径无法导出。生成 Word (.docx)、PDF、CSV、Excel (.xlsx) 或 PowerPoint (.pptx)。新建 Excel 用 xlsx，markdown 须提供含表头和数据行的完整 Markdown 表格，每表一个工作表，公式按文本保存，不能覆盖已有文件。',
       parameters: {
         type: 'object',
         properties: {
@@ -2094,6 +2095,10 @@ export async function executeBuiltinTool(
 
     case 'web_search_and_read': {
       const act = String(args.action || 'search');
+      if (act === 'search' && args.recent === true && typeof args.query === 'string') {
+        const sources = await recentPublications(args.query, ctx.signal);
+        if (sources.length) return { text: JSON.stringify({ publications: sources }) };
+      }
       if (ctx.publicWebOnly) {
         if (act === 'read_url') {
           const page = await readResearchSource(String(args.url ?? ''), ctx.signal);
@@ -2205,6 +2210,10 @@ export async function executeBuiltinTool(
       const fmt = args.format;
       if (!isDocumentFormat(fmt)) return { outcome: 'blocked', text: '不支持的文档格式。' };
       const finalPath = resolveOfficeOutputPath(args.outputPath, fmt, ctx.currentCwd);
+      if (fmt === 'pptx' && (!Array.isArray(args.slides) || !args.slides.length) &&
+          (typeof args.markdown !== 'string' || !args.markdown.trim())) {
+        return { outcome: 'blocked', text: '缺少 PPT 正文。请先写出每一页的标题和具体要点，再用 slides 或 markdown 完整提交，不能仅提供标题和路径。' };
+      }
       if (fmt === 'xlsx') {
         if (typeof args.markdown !== 'string' || typeof args.outputPath !== 'string' || !args.outputPath.trim()) {
           return { outcome: 'blocked', text: '新建 Excel 需要完整表格和输出文件名。' };
@@ -2228,6 +2237,8 @@ export async function executeBuiltinTool(
         format: fmt,
         subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,
         slides: args.slides,
+        exclusive: fmt === 'pptx',
+        signal: ctx.signal,
         outputPath: finalPath
       });
       if (!res.ok) return { outcome: 'blocked', text: `导出文档失败：${res.error}` };

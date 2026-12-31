@@ -1,4 +1,4 @@
-import type { AIModelConfig, AppSettings, ModelProfile, TokenUsage } from '../../shared/types';
+import type { AIModelConfig, TokenUsage } from '../../shared/types';
 import type { ThinkingBlock } from './adaptiveThinking';
 import { assertModelResponse, modelFetch, modelStreamReader, streamInterruption } from './modelTransport';
 import type { LLMStreamResult, LLMToolCall, LLMToolSpec } from './modelRouter';
@@ -314,58 +314,4 @@ export async function streamAnthropicChat(
   };
 }
 
-export function upsertModelProfile(
-  settings: AppSettings,
-  input: Omit<ModelProfile, 'id' | 'updatedAt'> & { id?: string }
-): { settings: AppSettings; profile: ModelProfile } {
-  const existing = settings.modelProfiles || [];
-  const profile: ModelProfile = {
-    id: input.id?.trim() || `mp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-    name: input.name.trim() || `${input.provider}:${input.mainModel}`,
-    provider: input.provider,
-    baseUrl: input.baseUrl.trim(),
-    apiKey: input.apiKey,
-    mainModel: input.mainModel.trim(),
-    coderModel: input.coderModel?.trim() || undefined,
-    visionModel: input.visionModel?.trim() || undefined,
-    reasoningEffort: input.reasoningEffort,
-    updatedAt: Date.now()
-  };
-  const nextList = [...existing.filter((p) => p.id !== profile.id), profile];
-  return {
-    profile,
-    settings: {
-      ...settings,
-      modelProfiles: nextList,
-      activeModelProfileId: profile.id
-    }
-  };
-}
-
-export function applyModelProfileToSettings(settings: AppSettings, profileId: string): AppSettings {
-  const profile = (settings.modelProfiles || []).find((p) => p.id === profileId);
-  if (!profile) return settings;
-  return {
-    ...settings,
-    activeModelProfileId: profile.id,
-    ai: {
-      ...settings.ai,
-      provider: profile.provider,
-      baseUrl: profile.baseUrl,
-      apiKey: profile.apiKey,
-      mainModel: profile.mainModel,
-      coderModel: profile.coderModel ?? settings.ai.coderModel,
-      visionModel: profile.visionModel ?? settings.ai.visionModel,
-      reasoningEffort: profile.reasoningEffort ?? settings.ai.reasoningEffort
-    }
-  };
-}
-
-export function deleteModelProfile(settings: AppSettings, profileId: string): AppSettings {
-  const nextList = (settings.modelProfiles || []).filter((p) => p.id !== profileId);
-  return {
-    ...settings,
-    modelProfiles: nextList,
-    activeModelProfileId: settings.activeModelProfileId === profileId ? undefined : settings.activeModelProfileId
-  };
-}
+export { upsertModelProfile, applyModelProfileToSettings, deleteModelProfile } from '../../shared/modelProfiles';

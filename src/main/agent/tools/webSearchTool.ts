@@ -375,7 +375,10 @@ export function isPoisonedSerpResult(query: string, items: SearchResultItem[]): 
     .slice(0, 5)
     .map((r) => `${r.title} ${r.snippet}`.toLowerCase())
     .join('\n');
-  return !tokens.some((tok) => corpus.includes(tok));
+  const meaningful = [...new Set(tokens.filter(token => !/^(?:19|20)\d{2}$|^(?:the|and|latest|new|of|for|in|to|最新|近期|当前)$/iu.test(token)))];
+  if (!meaningful.length) return !tokens.some(token => corpus.includes(token));
+  const hits = meaningful.filter(token => corpus.includes(token));
+  return hits.length < Math.min(2, Math.ceil(meaningful.length / 3));
 }
 
 function formatSearchResults(query: string, items: SearchResultItem[]): string {
@@ -430,8 +433,11 @@ export async function fastWebSearch(query: string): Promise<string> {
     });
     const html = await resp.text();
     const structured = parseDuckDuckGoResults(html, 8);
-    if (structured.length > 0) {
+    if (structured.length > 0 && !isPoisonedSerpResult(q, structured)) {
       return formatSearchResults(q, structured);
+    }
+    if (structured.length || !resp.ok || /captcha|anomaly-modal|complete the following challenge|bots use DuckDuckGo/i.test(html)) {
+      return '检索未返回相关的可用网页，不能把验证页面或无关摘要作为依据。';
     }
     const cleaned = htmlFragmentToMarkdown(html).slice(0, 3500);
     return `🌐 联网检索摘要：\n${cleaned}`;

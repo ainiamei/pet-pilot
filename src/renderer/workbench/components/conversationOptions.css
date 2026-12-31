@@ -75,6 +75,17 @@
   accent-color: var(--accent);
 }
 
+.conversation-options select {
+  min-width: 0;
+  flex: 1;
+  background: var(--canvas);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px;
+  font: inherit;
+}
+
 .conversation-options section {
   border-top: 1px solid var(--line);
   margin-top: 12px;
