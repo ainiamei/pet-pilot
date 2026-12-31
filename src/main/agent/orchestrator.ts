@@ -5,7 +5,7 @@ import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
 import { PresentationRevision, presentationFollowUp, selectedSlides } from './presentationRevision';
 import { rememberPresentation } from '../office/presentationFiles';
-import { exactPresentationPages, PresentationTurn, presentationRequest } from './presentationTurn';
+import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest } from './presentationTurn';
 import { runWorkbookTurn } from './workbookTurn';
 import type { PageRequest } from './tabLookupIntent';
 import { readTabPage, TabPageConversation, type TabReadOptions } from './tabPageLookup';
@@ -954,6 +954,9 @@ export class AgentOrchestrator {
       ? presentationFollowUp(session, params.prompt) : undefined;
     const slides = followUp && ('error' in followUp || followUp.instruction.kind === 'preview' ||
       (mode !== 'chat' && !session.checkpoint)) ? followUp : undefined;
+    const brief = simpleRead && !params.remote && !session.tabHandoffOrigin && !session.checkpoint &&
+      !quoted && !params.attachments?.length && !imageRequest && !imagePreview && !searchRequest && !slides &&
+      (mode === 'auto' || mode === 'computer_use') ? presentationBrief(session.messages, params.prompt) : undefined;
     const literalQuestion = simpleRead && !params.attachments?.length && isLiteralQuestion(params, resolveTyped);
     const lookup = simpleRead && !session.checkpoint && !session.tabHandoffOrigin &&
       (mode === 'auto' || mode === 'chat' || mode === 'safe_code') ? delimitedImageLookup(params, resolveTyped) : undefined;
@@ -979,7 +982,7 @@ export class AgentOrchestrator {
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
-    const chatOnly = !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const chatOnly = !brief?.prompt && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || !!terminalRead || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
@@ -1014,8 +1017,19 @@ export class AgentOrchestrator {
     userMsg.executionId = params.executionId;
     assistantMsg.executionId = params.executionId;
     session.messages.push(assistantMsg);
+    if (brief?.question) {
+      assistantMsg.content = brief.question;
+      assistantMsg.presentationTopicFor = userMsg.id;
+      assistantMsg.runStatus = 'answered';
+      assistantMsg.firstTokenMs = Date.now() - assistantMsg.createdAt;
+      this.store.upsertSession(session);
+      this.onSessionUpdate(session);
+      this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+      return session;
+    }
     const turnSources = new TurnSources(session.workspaceDir);
-    const original = resume ? session.messages.find((message) => message.id === resume.userMessageId)! : userMsg;
+    const original = resume ? session.messages.find((message) => message.id === resume.userMessageId)!
+      : brief?.prompt ? { ...userMsg, content: brief.prompt } : userMsg;
     // Revalidate after queueing and on resume, before clearing the previous checkpoint,
     // calling a model, or allowing any operation on the desktop.
     const reviewComments = new ReviewComments(this.store,

@@ -324,6 +324,8 @@ export interface ChatMessage {
   /** How the final response compared with the two captured source values. */
   lookupCheck?: 'matched' | 'repaired' | 'ambiguous';
   routeBadge?: string;
+  /** Local topic question bound to the preceding user request in this conversation. */
+  presentationTopicFor?: string;
   sourceContext?: string;
   usage?: TokenUsage;
   durationMs?: number;

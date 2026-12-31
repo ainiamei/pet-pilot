@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { ChatMessage, TaskRequirements, ToolCallEntry } from '../../shared/types';
+import { isOrdinaryChat } from './quickChat';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { tableSource as answerTable } from './chatTableExport';
 import { markdownTables } from '../export/markdownTables';
@@ -137,6 +138,86 @@ export function exactPresentationPages(prompt: string) {
   )
     return;
   return pageCount(target[0]);
+}
+
+const emptyBrief =
+  /^(?:麻烦|请|可以)?(?:你)?(?:给我|帮我|替我)?(?:制作|写|做|创建|起草|生成|准备|设计)(?:一下)?(?:一?[个份套])?(?:[一二两三四五六七八九十\d]{1,3}页的?)?(?:可编辑的?)?(?:PPTX?|演示文稿|幻灯片|PowerPoint)(?:[,，]?(?:共)?[一二两三四五六七八九十\d]{1,3}页)?(?:[,，]?(?:附|带|加|包含)(?:上)?(?:演讲者?|讲者)?(?:备注|讲稿))?(?:吧|谢谢)?[！!。]?$/iu;
+
+/** Only consume the answer directly following our own local topic question.
+ * Keep the user's actual reply in history, and bind the combined task to this turn. */
+export function presentationBrief(messages: readonly ChatMessage[], input: string) {
+  const compact = (value: string) => value.normalize('NFKC').replace(/\s/gu, '');
+  if (input.length > 400) return;
+  const text = compact(input);
+  if (emptyBrief.test(text)) {
+    const count = pageCount(text);
+    if (count !== undefined && (count < 2 || count > 32)) return;
+    return {
+      question:
+        '这份 PPT 想讲什么主题？' +
+        (count ? '我会按 ' + count + ' 页制作，含封面。' : '回复主题就可以，也可以加上听众和页数。')
+    };
+  }
+  const reply = messages.at(-1);
+  const first = messages.at(-2);
+  if (
+    !reply ||
+    reply.role !== 'assistant' ||
+    reply.runStatus !== 'answered' ||
+    reply.inherited ||
+    !first ||
+    first.role !== 'user' ||
+    first.inherited ||
+    reply.presentationTopicFor !== first.id ||
+    !emptyBrief.test(compact(first.content)) ||
+    first.attachments?.length ||
+    first.inputContext?.generated
+  )
+    return;
+  if (
+    presentation.test(text) ||
+    freshness.test(text) ||
+    isOrdinaryChat(input) ||
+    /[?？]|不要|取消|算了|不用|不做|不需要|暂停|停下|停止|换个|先不|稍后|等一下|谢谢|帮我|给我|先别|不想|发给|聊天|保存|另外|发消息|多少|什么|吗[。!！]?$|^(?:请|你|好的?|是的|可以|继续|行了|嗯|没问题|查|搜|换|写|编写|读|改写|跑|运行|执行|画|制作|生成|创建|删除|打开|播放|提醒|推荐|设置|总结|翻译|分析一下|解释一下|今天|明天|现在|天气|算一下|\/)/iu.test(
+      text
+    )
+  )
+    return;
+  const detail = input.trim().normalize('NFKC');
+  const counts = detail.match(/[一二两三四五六七八九十\d]{1,3}\s*页/gu) ?? [];
+  if (
+    counts.length > 1 ||
+    /第\s*[一二两三四五六七八九十\d]|[一二两三四五六七八九十\d]\s*[-~至到–—]|至少|最多|大约|不含封面/u.test(
+      detail
+    )
+  )
+    return;
+  const subject = detail
+    .replace(/(?:改为|改成|共|总共)?\s*[一二两三四五六七八九十\d]{1,3}\s*页(?:的)?/u, '')
+    .replace(/^[，,\s]+|[,，\s]+(?=[,，。]|$)/gu, '')
+    .trim();
+  const title = subject
+    .replace(/[,]?(?:附|加|包含|带)(?:上)?(?:演讲者?|讲者)?(?:讲稿|备注)[。!！]?$/u, '')
+    .trim();
+  if (
+    !/^(?:主题(?:为|是|叫|[:：])|关于|面向|给.{1,25}(?:讲|介绍)|讲解|介绍|以.{2,40}为主题|[《「“"])/u.test(
+      subject
+    ) &&
+    !/^[\p{L}\p{N} ·-]{2,34}[。！!]?$/u.test(title)
+  )
+    return;
+  if (title.replace(/^(?:主题[为是叫:]?|关于|介绍|讲解)/u, '').replace(/[^\p{L}\p{N}]/gu, '').length < 2)
+    return;
+  const count = pageCount(detail) ?? pageCount(first.content);
+  const notes = /备注|讲稿/u.test(first.content) && !/备注|讲稿/u.test(subject) ? '，附演讲者备注' : '';
+  const prompt =
+    '制作一份' +
+    (count ? ' ' + count + ' 页的' : '') +
+    ' PPT，主题为' +
+    subject.replace(/^主题(?:为|是|叫|[:：])\s*/u, '') +
+    notes;
+  if (!standaloneRequest(prompt) || (count !== undefined && (count < 2 || count > 32))) return;
+  return { prompt };
 }
 
 export function presentationRequest(
@@ -482,6 +563,14 @@ function parse(
           (index + 2) +
           ' 页出现无依据的时限，请改为说明在什么条件下开始或结束，不得自行规定天数或截止时间。'
       );
+    // Distinguish a proposed schedule requested by the user from an invented obligation.
+    if (!/排期|频率|周期安排|计划表|日程|时间表/u.test(prompt)) {
+      const recurring =
+        /每(?:隔?[一二两三四五六七八九十\d]+个?)?(?:天|日|周|月|季|年)(?=.{0,5}(?:执行|检查|核验|完成|进行|安排|更新|至少|备份|测试))/gu;
+      const schedule = [page.title, ...page.bullets, page.notes ?? ''].join('\n').match(recurring);
+      if (schedule?.some((period) => !evidence.includes(period)))
+        throw new PageIssue(index, '自行设定了执行频率，请改为写清在什么条件下需要复核。');
+    }
     const basis = normalized(evidence);
     const supported = new Set(
       quantitativeClaims(prompt + ' ' + (source ? source.title + ' ' + source.snippet : ''))

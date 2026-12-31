@@ -38,7 +38,14 @@ const draft = (items = pages) =>
     ...items.flatMap(([title, ...body], i) => ['## ' + title, ...body.map((s) => '- ' + s), '> ' + notes[i]])
   ].join('\n');
 
-module.exports = ({ test, scratch, orchestrate, presentationRequest, readPresentation }) => {
+module.exports = ({
+  test,
+  scratch,
+  orchestrate,
+  presentationBrief,
+  presentationRequest,
+  readPresentation
+}) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
   test('6. a question in a requested topic is distinct from asking for authoring advice', () => {
     const req = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
@@ -66,6 +73,91 @@ module.exports = ({ test, scratch, orchestrate, presentationRequest, readPresent
       '做一份 PPT，如何排版更好？'
     ])
       assert.equal(presentationRequest(question, req), undefined, question);
+  });
+  test('6. a bare PPT request asks only for its topic locally and accepts a brief on the next turn', async ({
+    browser
+  }) => {
+    for (const [first, next, total] of [
+      ['帮我写个 PPT', '给摄影师讲照片备份，5 页，附演讲备注。', 5],
+      ['请做一份 6 页的演示文稿，附演讲备注。', '主题是照片备份与恢复。', 6],
+      ['请做一个 PPT', '照片备份，5 页，附演讲备注。', 5],
+      ['帮我生成一个六页 PPT', '改为 5 页，主题为照片备份，包含演讲者备注。', 5]
+    ]) {
+      const workspace = folder();
+      const input = pages.slice(0, total - 1);
+      const run = orchestrate(
+        browser,
+        [
+          (messages, tools) => {
+            assert.equal(tools.length, 0);
+            assert.match(messages.at(-1).content, /照片备份/);
+            assert(messages.some((m) => m.content.includes('共 ' + total + ' 页')));
+            assert(messages.some((m) => m.content.includes('演讲备注') || m.content.includes('演讲者备注')));
+            return draft(input);
+          }
+        ],
+        { workspace }
+      );
+      const state = await run.run('auto', first);
+      const question = state.messages.at(-1);
+      assert.equal(question.runStatus, 'answered', question.content);
+      assert.match(question.content, /主题/);
+      assert(!state.checkpoint);
+      assert(!question.toolCalls?.length);
+      assert.equal(fs.readdirSync(workspace).length, 0);
+      const answer = await run.run('auto', next);
+      assert.equal(answer.messages.at(-2).content, next);
+      const done = answer.messages.at(-1);
+      assert.equal(done.runStatus, 'completed', done.content);
+      assert.deepEqual(
+        done.toolCalls.map((c) => c.name),
+        ['export_office_document']
+      );
+      const [file] = done.artifacts;
+      const view = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(view.slides.length, total);
+    }
+  });
+  test('6. a topic question cannot silently bind a later chat, an inherited question, commands or a cancelled task', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const run = orchestrate(browser, ['你好。'], { workspace });
+    const state = await run.run('auto', '帮我写个PPT');
+    const pair = state.messages.slice(-2);
+    const [first, reply] = pair;
+    const topic = '光合作用';
+    assert.match(presentationBrief(pair, topic).prompt, /光合作用/);
+    assert.equal(presentationBrief([first, { ...reply, inherited: true }], topic), undefined);
+    assert.equal(presentationBrief([{ ...first, id: 'different' }, reply], topic), undefined);
+    assert.equal(presentationBrief([first, { ...reply, presentationTopicFor: undefined }], topic), undefined);
+    for (const later of [
+      '不要做了',
+      '换个话题',
+      '暂停',
+      '你好',
+      '现在几点了',
+      '你会画图吗',
+      '写一封信',
+      '打开文件夹',
+      '删除文件',
+      '把它发给小明',
+      '算一下二加二',
+      '先给我一个大纲',
+      '取消',
+      '停止',
+      '不需要了',
+      '谢谢',
+      '主题是什么？',
+      'How are you?',
+      '帮我做个表格'
+    ]) {
+      assert.equal(presentationBrief(pair, later), undefined, later);
+    }
+    const chat = await run.run('auto', '你好');
+    assert.equal(chat.messages.at(-1).runStatus, 'answered');
+    assert.equal(presentationBrief(chat.messages, topic), undefined);
+    assert.deepEqual(fs.readdirSync(workspace), []);
   });
   test('6. general tool turns count the cover and every physical page before publishing', async ({
     browser
@@ -255,6 +347,7 @@ module.exports = ({ test, scratch, orchestrate, presentationRequest, readPresent
     for (const [bad, reason] of [
       [draft(duplicate), /重复/],
       [draft().replace('先按项目', '提前一周按项目'), /时限/],
+      [draft().replace('先按项目', '每周执行一次核验，每月按项目'), /频率/],
       [draft().replace(pages[0][1], '定期断电测试是验证数据完整性的关键步骤。'), /破坏性/],
       [draft().replace(notes[2], '请演示如何删除原件以验证备份。'), /破坏性/],
       [draft().replace('> ' + notes[0], ''), /备注/]

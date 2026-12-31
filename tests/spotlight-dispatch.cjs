@@ -21,8 +21,9 @@ if (fixtureName === undefined) {
     const worker = spawnSync(process.execPath, [__filename, '--user-data-dir=' + userData], {
       env: { ...process.env, PETPILOT_SPOTLIGHT_FIXTURE_NAME: path.basename(owned) },
       stdio: 'inherit',
-      // Cap the entire worker as well as the individual suites below.
-      timeout: 120000,
+      // Windows CI can exceed two minutes across the whole renderer run.
+      // The 30-second watchdog still applies to every individual suite.
+      timeout: process.platform === 'win32' ? 240000 : 120000,
       killSignal: 'SIGKILL'
     });
     if (worker.error) throw worker.error;
