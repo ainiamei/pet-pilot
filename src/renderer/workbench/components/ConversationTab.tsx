@@ -476,6 +476,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     }
   };
   const checkpoint = currentSession?.checkpoint;
+  // The final reply can arrive before its queue snapshot. Do not offer to stop
+  // that finished attempt or replace a draft while its checkpoint is settling.
+  const settlingReply = latestTurn?.executionId && latestTurn.runStatus && latestTurn.runStatus !== 'running' &&
+    latestTurn.id === checkpoint?.assistantMessageId && latestTurn.executionId === scheduledTurn?.id
+    ? latestTurn.id : undefined;
   const pendingPatch = checkpoint?.recentActions?.at(-1)?.patch;
   const resumeTarget = desktopAvailable ? resumeMessage(currentSession, model.backgroundTasks ?? []) : undefined;
   const showDesktopRecovery = Boolean(resumeTarget && !turnRunning && checkpoint?.desktopPermission &&
@@ -968,6 +973,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 {desktopAvailable && !msg.inherited && <TurnChanges model={model} session={currentSession} message={msg} />}
                 </ReplyContent>
                 <BranchLinks model={model} messageId={msg.id} />
+                {settlingReply === msg.id && <span role="status">正在核对任务状态…</span>}
                 {checkpoint && !turnRunning && resumeTarget?.id === msg.id && (
                   <div className="turn-recovery">
                     {reviewState && <ReviewProgress {...reviewState} />}
@@ -999,7 +1005,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                       <span>核对已完成的步骤，保留剩余要求后再发送。</span>
                     </div>
                   )}
-                {!msg.inherited && !msg.requiresForegroundApproval && (msg.failed || msg.runStatus === 'stopped') && resumeTarget?.id !== msg.id &&
+                {!msg.inherited && !msg.requiresForegroundApproval && (msg.failed || msg.runStatus === 'stopped') && resumeTarget?.id !== msg.id && settlingReply !== msg.id &&
                   currentSession.messages[index - 1]?.role === 'user' && (
                   <div className="turn-recovery">
                     <button type="button" className="link-btn" onClick={() => restorePrompt(currentSession.messages[index - 1])}>
@@ -1327,7 +1333,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   <WorkbenchIcon name="close" />
                 </button>
               )}
-              {stopTurn && stopTurnId && (
+              {stopTurn && stopTurnId && !settlingReply && (
                 <button
                   type="button"
                   className="btn stop-turn-button"

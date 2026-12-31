@@ -36,12 +36,23 @@ function taskFixture(wc, root, scratch) {
   const resumes = [];
   const store = { getSessions: () => sessions };
   const receipts = { uncertain: false };
+  // Publish the session first, then release the queue snapshot independently as in real IPC.
+  let heldTasks;
+  const holdTaskUpdates = () => {
+    heldTasks = tasks.list();
+    return () => {
+      heldTasks = undefined;
+      wc.send('pilot:background-updated', tasks.list());
+    };
+  };
   let steering;
   const attachment = path.join(scratch, 'private', '附图-月度对账.png');
   const tasks = new DurableTasks(path.join(scratch, 'task-fixture.json'), {
     available: (job) => job.sessionId === 'A',
     session: byId,
-    changed: (jobs) => wc.send('pilot:background-updated', jobs),
+    changed: (jobs) => {
+      if (!heldTasks) wc.send('pilot:background-updated', jobs);
+    },
     steer: (request) => {
       const worker = { steerActiveRun: steering.submit.bind(steering) };
       const result = requestSteering(store, [worker], request);
@@ -130,7 +141,7 @@ function taskFixture(wc, root, scratch) {
   const handlers = {
     'pilot:get-init-state': () => ({ sessions, permissions: { platform: 'win32' } }),
     'pilot:claude-commands-list': () => [],
-    'pilot:background-tasks': () => tasks.list(),
+    'pilot:background-tasks': () => heldTasks ?? tasks.list(),
     'pilot:mark-task-results-read': (_, targets) => tasks.markTaskResultsRead(targets),
     'pilot:turn-checkpoint-record': () => true,
     'pilot:cancel-background-task': (_, id, target) => {
@@ -180,6 +191,7 @@ function taskFixture(wc, root, scratch) {
     receipts,
     attachment,
     delayChange,
+    holdTaskUpdates,
     close,
     enqueue
   };
@@ -441,16 +453,27 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
       'PASS 12. Editing pauses dispatch, keeps attachments and drafts, and resumes only previously active messages'
     );
 
+    await exists('.stop-turn-button');
+    const publish = fixture.holdTaskUpdates();
     runs[1].finish('failed');
     await until(() => pending()[0]?.hold === 'predecessor', 'Remaining queue held on failure');
-    await exists('.turn-recovery button');
+    const failedRow = '[data-message-id="reply-' + first + '"]';
+    const recovery = failedRow + ' .turn-recovery button';
+    await until(() => js(select(failedRow) + "?.innerText.includes('执行中断')"), 'Failure ahead of queue');
+    assert.equal(await js("!!document.querySelector('.stop-turn-button')"), false, 'No stale stop');
+    assert.equal(await js('!!' + select(recovery)), false, 'No provisional restore in place of resume');
+    assert.equal(await js(select(failedRow) + ".innerText.includes('正在核对任务状态')"), true);
+    assert.equal(await js(select(composer) + '.value'), '独立草稿');
+    publish();
+    await exists(recovery);
+    assert.equal(await js(select(recovery) + '.textContent'), '从检查点继续');
     assert.equal(await js("!!document.querySelector('.stop-turn-button')"), false);
     await act(second, 'release');
     await exists(control(second, 'discard-release'));
     assert.equal(runs.length, 2);
     await act(second, 'discard-release');
     assert.equal(pending()[0].hold, 'predecessor');
-    await activate('.turn-recovery button');
+    await activate(recovery);
     await until(() => runs.length === 3, 'Resume original checkpoint');
     assert.deepEqual(resumes, [{ sessionId: 'A', assistantMessageId: 'reply-' + first }]);
     assert.equal(runs[2].resume, 'reply-' + first);
@@ -497,9 +520,16 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     await until(() => stopped.length === 1, 'Cancel initial attempt');
     assert.deepEqual(fixture.stopTargets, [stopTarget()]);
     await until(() => js(select('.stop-turn-button') + '?.disabled'), 'Lock pending stop');
+    const publishStop = fixture.holdTaskUpdates();
     runs[5].finish('stopped');
     await until(() => tasks.list().some((t) => t.id === resumable.id && t.status === 'cancelled'), 'Stopped');
-    await activate('.turn-recovery .btn-ghost');
+    const stoppedRow = '[data-message-id="reply-' + resumable.id + '"]';
+    await until(() => js(select(stoppedRow) + "?.innerText.includes('已停止')"), 'Stop before queue update');
+    assert.equal(await js("!!document.querySelector('.stop-turn-button')"), false);
+    assert.equal(await js('!!' + select(stoppedRow + ' .turn-recovery button')), false);
+    assert.equal(await js(select(composer) + '.value'), '请保留原始文件');
+    publishStop();
+    await activate(stoppedRow + ' .turn-recovery .btn-ghost');
     await until(() => runs.length === 7, 'Resume the stopped task with its original execution ID');
     assert.equal(runs[6].id, resumable.id);
     assert.equal(runs[6].resume, 'reply-' + resumable.id);
