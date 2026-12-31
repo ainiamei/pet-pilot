@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import JSZip from 'jszip';
 import type { SlideDeck, SlideSeries } from '../../shared/presentation';
 import { labelBelow } from '../../shared/slideSeries';
+import { calculatedCell, numericReader, SharedFormulas, type CalculatedCell, type NumericInput, type NumericSheets } from './numericFormula';
 import { slideChart, slideContent } from './slideContent';
 
 type Format = 'xlsx' | 'docx' | 'pptx';
@@ -213,8 +214,8 @@ function cellValue(node: Element, shared: string[]): CellValue {
   return Number.isFinite(Number(value)) ? Number(value) : value;
 }
 
-/** Read a rectangular data range from the immutable attachment without evaluating formulas. */
-export async function readChartSheets(snapshot: Buffer) {
+/** Read the requested chart ranges and evaluate numeric dependencies against the same snapshot. */
+export async function readChartSheets(snapshot: Buffer, selectedSheet?: string) {
   const { zip, doc, members } = await openPackage('source.xlsx', snapshot);
   if (!members.length || members.length > 16) throw Error('请选择包含 1 到 16 张数据表的工作簿。');
   const strings = await readStrings(zip);
@@ -226,22 +227,77 @@ export async function readChartSheets(snapshot: Buffer) {
   const sheets = [];
   const visible = nodes(doc, 'sheet');
   const dates1904 = /^(?:true|1)$/.test(nodes(doc,'workbookPr')[0]?.getAttribute('date1904') ?? '');
+  const inputs: NumericSheets = new Map();
+  const tabs = [];
   for (const [index, member] of members.entries()) {
     const { name } = member;
+    const id = name.toUpperCase();
+    if (!name || name.length > 31 || /[\p{Cc}[\]!]/u.test(name) || inputs.has(id))
+      throw Error('工作表名称无效或重复，请先确认要制图的工作表。');
     const state = visible[index].getAttribute('state');
     if (state && state !== 'visible') throw Error('工作簿包含隐藏工作表，请另存需要制图的数据。');
     const sheet = await readXml(zip, member.file, 'worksheet');
     if (nodes(sheet,'mergeCell').length || nodes(sheet,'col').some(col => /^(?:1|true)$/.test(col.getAttribute('hidden') ?? '')))
       throw Error('请先展开隐藏列并取消合并单元格。');
-    const rows: string[][] = [];
+    const numbers = new Map<string, NumericInput>();
+    const shared = new SharedFormulas();
+    inputs.set(id, numbers);
+    const seen = new Set<string>();
+    const data = [];
+    const selected = !selectedSheet || name.normalize('NFKC') === selectedSheet;
     for (const row of nodes(sheet,'row')) {
       if (/^(?:1|true)$/.test(row.getAttribute('hidden') ?? '')) throw Error('表格包含隐藏行，请先确认制图范围。');
-      const cells: string[] = [];
+      const entries = [];
       for (const cell of nodes(row, 'c')) {
-        const { row: n, col, key } = address(cell.getAttribute('r'));
-        if (child(cell,'f') || cell.getAttribute('t') === 'e')
-          throw Error('「' + name + '」' + key + ' 含公式或错误，请核算后粘贴为值再制图。');
-        const value = cellValue(cell, strings);
+        const location = address(cell.getAttribute('r'));
+        const { key } = location;
+        if (seen.has(key)) throw Error('工作表含重复单元格 ' + key + '。');
+        seen.add(key);
+        const f = child(cell,'f');
+        const type = cell.getAttribute('t');
+        if (f) {
+          const mode = f.getAttribute('t');
+          // Never use <v> for a formula, including a cached Excel error.
+          const formula = f.textContent || '';
+          if (mode === 'shared') {
+            try {
+              numbers.set(key, shared.input(location, f.getAttribute('si') ?? '', formula, f.getAttribute('ref') ?? ''));
+            } catch {
+              throw Error('「' + name + '」' + key + ' 共享公式的引用范围无效。');
+            }
+          } else numbers.set(key, { formula: !mode || mode === 'normal' ? formula : '' });
+        } else if (!type || type === 'n') {
+          const raw = child(cell,'v')?.textContent?.trim();
+          if (raw && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/iu.test(raw))
+            numbers.set(key, { value: Number(raw) });
+        }
+        if (selected) entries.push({ location, cell, computed: Boolean(f) });
+      }
+      if (entries.length) data.push(entries);
+    }
+    if (selected) tabs.push({ name, data });
+  }
+  if (selectedSheet && tabs.length !== 1)
+    throw Error('找不到唯一的工作表「' + selectedSheet + '」，请核对表名。');
+  const calculate = numericReader(inputs);
+  for (const { name, data } of tabs) {
+    const rows: string[][] = [];
+    const calculated = new Map<string, CalculatedCell>();
+    for (const entries of data) {
+      const cells: string[] = [];
+      for (const { location: { row: n, col, key }, cell, computed } of entries) {
+        if (!computed && cell.getAttribute('t') === 'e')
+          throw Error('「' + name + '」' + key + ' 含错误值，请核对原表。');
+        let value: CellValue;
+        if (computed) {
+          if (col === 1 || n === 1)
+            throw Error('「' + name + '」' + key + ' 的表头和分类请用文本代替公式。');
+          try {
+            value = calculate(name, key);
+          } catch (error) {
+            throw Error('「' + name + '」' + key + ' ' + (error instanceof Error ? error.message : '公式重算失败。'));
+          }
+        } else value = cellValue(cell, strings);
         if (value === null || value === '') continue;
         if (n !== rows.length + 1 || col !== cells.length + 1 || col > 26 || n > 501)
           throw Error('请提供从 A1 起、无缺项的连续表格，每表最多 26 列、500 条数据。');
@@ -256,7 +312,7 @@ export async function readChartSheets(snapshot: Buffer) {
           }
           if (style === 9 || style === 10 || /^(?:0|#|,|\.)+%$/u.test(code)) {
             text = String(Number((value * 100).toPrecision(15))) + '%';
-            if (Number(text.slice(0, -1) + 'e-2') !== value)
+            if (!computed && Number(text.slice(0, -1) + 'e-2') !== value)
               throw Error('请将 ' + key + ' 的百分比转换成可精确表示的数值。');
           } else if ((style >= 14 && style <= 22) || /[yd]/i.test(code)) {
             if (col !== 1 || !Number.isInteger(value) || value < (dates1904 ? 0 : 61) || value > 2957000)
@@ -266,12 +322,13 @@ export async function readChartSheets(snapshot: Buffer) {
           } else if (code && !/^(?:"[¥￥$]")?[#0,]+(?:\.[#0]+)?$/u.test(code)) {
             throw Error('无法安全还原 ' + key + ' 的自定义显示格式，请先转换为普通数值。');
           } else if (/^"[¥￥$]"/u.test(code)) text = code[1] + text;
+          if (computed) calculated.set(key, calculatedCell(value, style, code));
         }
         cells.push(text);
       }
       if (cells.length) rows.push(cells);
     }
-    sheets.push({ name, rows });
+    sheets.push({ name, rows, calculated });
   }
   return sheets;
 }

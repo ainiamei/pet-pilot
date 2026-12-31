@@ -18,6 +18,7 @@ const bundle = path.join(scratch, 'app.cjs');
 buildSync({
   stdin: {
     contents: "export { outlineDocuments } from './src/main/agent/presentationOutline'; " +
+      "export { ActionObservations } from './src/main/agent/actionObservations'; " +
       "export { presentationRequest } from './src/main/agent/presentationTurn'; " +
       "export { requestSteering, readSteeringReceipt } from './src/main/agent/liveSteering'; " +
       "export { dispatchPrompt } from './src/main/agent/promptReceipt'; " +
@@ -3607,7 +3608,7 @@ const server = createServer((request, response) => {
 
 require('./vision-context-turn.cjs')({ test, scratch, orchestrate });
 require('./ordered-lookup-turn.cjs')({ test, scratch, orchestrate });
-require('./presentation-data.cjs')({test, scratch, orchestrate, verifyPresentationPages: require(bundle).verifyPresentationPages, readPresentation: require(bundle).readPresentation,
+require('./presentation-data.cjs')({test, scratch, orchestrate, ActionObservations: require(bundle).ActionObservations, verifyPresentationPages: require(bundle).verifyPresentationPages, readPresentation: require(bundle).readPresentation,
   buildWorkbook: require(bundle).buildWorkbook, presentationRequest: require(bundle).presentationRequest});
 require('./presentation-turn.cjs')({test, scratch, orchestrate, inspectOfficeFile, patchOfficeFile,
   verifyPresentationPages: require(bundle).verifyPresentationPages, outlineDocuments: require(bundle).outlineDocuments,

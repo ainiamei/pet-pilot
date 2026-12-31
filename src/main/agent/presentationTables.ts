@@ -4,11 +4,16 @@ import { chartValue } from '../../shared/slideSeries';
 import { markdownTables } from '../export/markdownTables';
 import { classifyWorkbookCell, type WorkbookSheet } from '../export/spreadsheetWorkbook';
 import { readChartSheets } from '../office/officeFile';
+import type { CalculatedCell } from '../office/numericFormula';
 import type { SourceRequest } from './presentationSources';
+
+interface ChartSheet extends WorkbookSheet {
+  calculated?: Map<string, CalculatedCell>;
+}
 
 export interface TableSource {
   name: string;
-  tables: WorkbookSheet[];
+  tables: ChartSheet[];
 }
 
 export type ChartKind = SlideSeries['kind'] | 'auto';
@@ -51,8 +56,8 @@ function delimited(body: string, separator: string) {
   return rows;
 }
 
-export async function tableSource(name: string, bytes: Buffer): Promise<TableSource> {
-  if (/\.xlsx$/i.test(name)) return { name, tables: await readChartSheets(bytes) };
+export async function tableSource(name: string, bytes: Buffer, sheet?: string): Promise<TableSource> {
+  if (/\.xlsx$/i.test(name)) return { name, tables: await readChartSheets(bytes, sheet) };
   const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   if (body.length > 120000) throw Error('表格过大，请缩小制图范围。');
   const tables = /\.(?:md|markdown)$/i.test(name)
@@ -62,7 +67,7 @@ export async function tableSource(name: string, bytes: Buffer): Promise<TableSou
   return { name, tables };
 }
 
-function seriesFor(source: string, table: WorkbookSheet, requested: ChartKind) {
+function seriesFor(source: string, table: ChartSheet, requested: ChartKind) {
   const [header, ...data] = table.rows;
   if (
     !header ||
@@ -91,7 +96,10 @@ function seriesFor(source: string, table: WorkbookSheet, requested: ChartKind) {
     const column = String.fromCharCode(66 + index);
     if (name.length > 40) throw Error('请缩短「' + column + '」列标题。');
     const cells = data.map((row, i) => {
-      const cell = classifyWorkbookCell(row[index + 1], name);
+      const computed = table.calculated?.get(column + (i + 2));
+      const cell = computed
+        ? { type: 'number' as const, ...computed }
+        : classifyWorkbookCell(row[index + 1], name);
       if (cell.type !== 'number' || !Number.isFinite(cell.value) || Math.abs(cell.value) > 1e12)
         throw Error(
           '「' + source + '」' + column + (i + 2) + ' 不是可核对的数值，请将单位移到表头并检查原表。'
@@ -113,7 +121,8 @@ function seriesFor(source: string, table: WorkbookSheet, requested: ChartKind) {
     if (kind === 'pie' && (values.some((v) => v < 0) || !values.some((v) => v > 0) || values.length > 8))
       throw Error('饼图需要最多 8 个非负数，且总和大于零。可改用柱状图。');
     const series: SlideSeries = { kind, name, format, labels, values };
-    return { source, column, series, time };
+    const recalculated = data.map((_, i) => table.calculated?.has(column + (i + 2)) ?? false);
+    return { source, column, series, time, recalculated };
   });
 }
 
@@ -199,7 +208,7 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
     allocations[weights.indexOf(max)]++;
     chartPages++;
   }
-  for (const [index, { source, column, series }] of metrics.entries()) {
+  for (const [index, { source, column, series, recalculated }] of metrics.entries()) {
     const n = series.labels.length;
     const parts = allocations[index];
     for (let p = 0; p < parts; p++) {
@@ -232,7 +241,8 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
           column +
           (i + start + 2) +
           ' ' +
-          chartValue(chart.values[i], chart.format)
+          chartValue(chart.values[i], chart.format) +
+          (recalculated[start + i] ? '（本机重算）' : '')
       );
       slides.push({
         title: chart.name + (parts > 1 ? '（' + (p + 1) + '/' + parts + '）' : ''),
@@ -257,5 +267,6 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
   ];
   if (request.locks.some((lock) => !visible.some((line) => line.includes(lock))))
     throw Error('原表中未找到指定保留的内容，请核对附件。');
-  return { title, slides, points };
+  const recalculated = metrics.reduce((n, m) => n + m.recalculated.filter(Boolean).length, 0);
+  return { title, slides, points, recalculated };
 }

@@ -44,6 +44,8 @@ const requiredEvidence = {
     'locationsMatch',
     'nativeDataChart',
     'editableChartData',
+    'formulaChartVerified',
+    'repeatedDeckPreserved',
     'selectedBundled',
     'singleExport',
     'editablePages',

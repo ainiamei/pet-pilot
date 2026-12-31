@@ -22,6 +22,7 @@ export interface DocumentSource {
 export interface SourceRequest {
   files: string[];
   chart?: ChartKind;
+  sheet?: string;
   chat?: string | ChatMessage;
   locks: string[];
   title?: string;
@@ -75,6 +76,7 @@ export function documentInputs(text: string, attachments: readonly string[], cha
   );
   for (const file of files) command = command.replaceAll(path.basename(file), '附件');
   let chart: ChartKind | undefined;
+  let sheet: string | undefined;
   const sheets = Boolean(chat) || attachments.every((file) => /\.(?:xlsx|csv|tsv)$/iu.test(file));
   const hasTables =
     sheets ||
@@ -84,6 +86,24 @@ export function documentInputs(text: string, attachments: readonly string[], cha
   if (!hasTables && /对比/.test(command)) return;
   if (hasTables) {
     if (/\.(?:xlsx|csv|tsv)\b/iu.test(command)) return;
+    const selector =
+      /(?:[「《“"]([^」》”"\r\n]{1,31})[」》”"]\s*(?:工作表|sheet)|(?:工作表|sheet)\s*[「《“"]([^」》”"\r\n]{1,31})[」》”"])/iu.exec(
+        command
+      );
+    if (selector) {
+      if (files.length !== 1 || !/\.xlsx$/iu.test(files[0])) return;
+      sheet = selector[1] ?? selector[2];
+      const prefix = command
+        .slice(0, selector.index)
+        .replace(
+          /(?:只|仅)(?:使用|选取|读取|用|取|看|选)\s*(?:(?:附件|Excel|工作簿)\s*(?:里|中)?的?\s*)?$/iu,
+          ''
+        );
+      command = prefix + '附件' + command.slice(selector.index + selector[0].length);
+    } else {
+      command = command.replace(/(?:全部|所有|各个?)工作表/gu, '附件');
+    }
+    if (/工作表|\bsheets?\b|第.{0,4}张表/iu.test(command)) return;
     // Do not swallow a second output, a filter, or a requested computation.
     if (
       /(?:另存(?:为)?|另做|导出(?:为|成)?|生成|制作|及|和|与|and)\s*(?:一[份个])?\s*(?:excel|xlsx|csv|tsv|工作簿)|只[取用看含画做选]|仅[取用看含画做选]|筛选|排[序名]|前\s*\d+|折线和柱|图文|占比分析|同比|环比|预测|估算|堆叠|散点|组合图|双轴|雷达|条形图|瀑布图|计算|汇率|透视|第.{0,3}[列行]|不含|去掉|\b(?:filter|exclude|top|forecast|scatter|stacked)\b/iu.test(
@@ -118,7 +138,15 @@ export function documentInputs(text: string, attachments: readonly string[], cha
       '资料制作'
     )
     .replace(/\bfrom\b/giu, ' ');
-  const sources: SourceRequest = { files, locks, chart, chat, title: titleMatch?.[1].trim(), localOnly };
+  const sources: SourceRequest = {
+    files,
+    locks,
+    chart,
+    sheet,
+    chat,
+    title: titleMatch?.[1].trim(),
+    localOnly
+  };
   return { command, sources };
 }
 
@@ -184,7 +212,7 @@ export class PresentationSources {
     this.versions.set(file, version);
     const bytes = Buffer.concat(chunks);
     if (this.request.chart) {
-      const input = await tableSource(name, bytes);
+      const input = await tableSource(name, bytes, this.request.sheet);
       signal.throwIfAborted();
       this.total += JSON.stringify(input.tables).length;
       if (this.total > maxCharacters) throw Error('表格数据量过大，请拆分后再试。');

@@ -138,10 +138,16 @@ function cellSize(value: string, header: boolean) {
   return { width: Math.min(52, width), lines };
 }
 
+interface WorkbookOptions {
+  textFirstColumn?: boolean;
+  /** Preserve chart point precision independently from the displayed label. */
+  chartSeries?: { values: readonly number[]; format: string };
+}
+
 function worksheetXml(
   { rows }: WorkbookSheet,
   formats: Map<string, number>,
-  textFirstColumn: boolean
+  { textFirstColumn, chartSeries }: WorkbookOptions
 ): string {
   const columns = rows[0].map((_, index) => columnName(index));
   const range = `A1:${columns.at(-1)}${rows.length}`;
@@ -156,7 +162,11 @@ function worksheetXml(
       widths[col] = Math.max(widths[col], size.width);
       height = Math.max(height, Math.min(409, 17 * size.lines + 4));
       const cell =
-        index === 0 || (textFirstColumn && col === 0) ? undefined : classifyWorkbookCell(value, rows[0][col]);
+        index === 0 || (textFirstColumn && col === 0)
+          ? undefined
+          : chartSeries && col === 1
+            ? { type: 'number' as const, value: chartSeries.values[index - 1], format: chartSeries.format }
+            : classifyWorkbookCell(value, rows[0][col]);
       const stripe = (index + 1) % 2;
       if (cell?.type === 'number') {
         const id = formats.get(cell.format) ?? formats.size;
@@ -228,12 +238,22 @@ function stylesXml(formats: Map<string, number>): string {
 /** Build an editable .xlsx package in memory. Invalid or oversized sheets are rejected. */
 export async function buildWorkbook(
   sheets: readonly WorkbookSheet[],
-  { textFirstColumn = false } = {}
+  options: WorkbookOptions = {}
 ): Promise<Buffer> {
   if (!Array.isArray(sheets) || sheets.length < 1 || sheets.length > 20) {
     throw new Error('Excel 工作簿需要 1 至 20 个工作表。');
   }
   validateSheets(sheets);
+  const series = options.chartSeries;
+  if (
+    series &&
+    (sheets.length !== 1 ||
+      sheets[0].rows[0].length !== 2 ||
+      series.values.length !== sheets[0].rows.length - 1 ||
+      series.values.some((v) => !Number.isFinite(v)) ||
+      !/^(?:"[¥￥$]")?0(?:\.0{1,6})?%?$/u.test(series.format))
+  )
+    throw Error('图表数据格式不匹配。');
   const zip = new JSZip();
   const formats = new Map<string, number>();
   const types = [
@@ -246,7 +266,7 @@ export async function buildWorkbook(
   for (const [index, sheet] of sheets.entries()) {
     const id = index + 1;
     const file = `worksheets/sheet${id}.xml`;
-    const xml = worksheetXml(sheet, formats, textFirstColumn);
+    const xml = worksheetXml(sheet, formats, options);
     const sheetBytes = Buffer.byteLength(xml);
     bytes += sheetBytes;
     if (sheetBytes > MAX_XML_BYTES || bytes > MAX_WORKBOOK_BYTES) throw new Error('Excel 工作簿内容过大。');

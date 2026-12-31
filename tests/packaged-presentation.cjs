@@ -2,6 +2,7 @@ const path = require('node:path');
 const { writeFile } = require('node:fs/promises');
 const JSZip = require('jszip');
 const { DOMParser } = require('@xmldom/xmldom');
+const { formulaWorkbook, formulaPrompt } = require('./formula-workbook.cjs');
 const { poll } = require('./packaged-workbench.cjs');
 const { sendFromComposer } = require('./packaged-first-turn.cjs');
 
@@ -123,6 +124,59 @@ async function verifyDataSlide(workbench, read, timeoutMs) {
   };
 }
 
+async function verifyFormulaSlide(workbench, read, timeoutMs, revised = false) {
+  const file = path.join(workbench.workspace, revised ? '修订经营数据.xlsx' : '月度经营数据.xlsx');
+  const source = await formulaWorkbook(revised ? { cached: false, firstFormula: '96+24' } : {});
+  await writeFile(file, source, { flag: 'wx' });
+  const reply = await workbench.send(formulaPrompt, 'auto', timeoutMs, [file]);
+  const bytes = await read(reply.artifacts[0]);
+  const slides = await contents(bytes);
+  const zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
+  const byIndex = (a, b) => a.localeCompare(b, 'en', { numeric: true });
+  const charts = Object.keys(zip.files)
+    .filter((n) => /^ppt\/charts\/chart\d+\.xml$/u.test(n))
+    .sort(byIndex);
+  const books = Object.keys(zip.files)
+    .filter((n) => n.endsWith('.xlsx'))
+    .sort(byIndex);
+  const expected = [
+    [revised ? 120 : 180, 100, -30, 420],
+    [revised ? 0.5 : 0.75, 100 / 150, 0, 1.05]
+  ];
+  if (charts.length !== 2 || books.length !== 2 || slides.length !== 4)
+    throw Error('presentation_formula_parts');
+  const parse = async (pkg, name) =>
+    new DOMParser().parseFromString(await pkg.file(name).async('string'), 'application/xml');
+  const nodes = (p, t) => Array.from(p.getElementsByTagNameNS('*', t));
+  for (const [i, values] of expected.entries()) {
+    const chart = await parse(zip, charts[i]);
+    const points = nodes(nodes(chart, 'val')[0], 'v').map((n) => Number(n.textContent));
+    const data = await JSZip.loadAsync(await zip.file(books[i]).async('nodebuffer'), { checkCRC32: true });
+    const sheet = await parse(data, 'xl/worksheets/sheet1.xml');
+    const numbers = nodes(sheet, 'c')
+      .filter((c) => c.getAttribute('t') === 'n')
+      .map((c) => Number(c.textContent));
+    if (
+      !nodes(chart, 'lineChart').length ||
+      nodes(sheet, 'f').length ||
+      points.length !== 4 ||
+      numbers.length !== 4 ||
+      !values.every((v, j) => v === points[j] && v === numbers[j])
+    )
+      throw Error('presentation_formula_numbers');
+  }
+  const verified =
+    reply.status === 'completed' &&
+    reply.artifacts.length === 1 &&
+    reply.calls.map((c) => c.name).join('|') === 'read_file|export_office_document' &&
+    source.equals(await read(file)) &&
+    slides[2].notes.includes('经营概览') &&
+    slides[2].notes.includes('B4 -30') &&
+    slides[3].notes.includes('C3 66.67%') &&
+    slides[3].notes.includes('本机重算');
+  return { verified, file: reply.artifacts[0], bytes };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -207,6 +261,8 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   );
   const attachment = await verifyAttachment(workbench, read, timeoutMs);
   const data = await verifyDataSlide(workbench, read, timeoutMs);
+  const formula = await verifyFormulaSlide(workbench, read, timeoutMs);
+  const repeat = await verifyFormulaSlide(workbench, read, timeoutMs, true);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -215,6 +271,9 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
     evidence: {
       ...attachment,
       ...data,
+      formulaChartVerified: formula.verified,
+      repeatedDeckPreserved:
+        repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),
       selectedBundled: initial.bundled && initial.status === 'completed',
       singleExport:
         initial.artifacts.length === 1 &&

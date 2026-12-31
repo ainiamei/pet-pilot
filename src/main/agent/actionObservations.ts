@@ -76,6 +76,7 @@ export class ActionObservations {
   };
   private desktopEvidence?: { front?: ObservedDesktopContext; background?: DesktopActionState['background']; at: number };
   private readonly officeCopies = new Map<string, (target: string) => void>();
+  private readonly presentationCreates = new Map<string, (target: string) => void>();
   private readonly requestedCreates = new Map<string, (target: string) => void>();
   private readonly files = new Map<string, { identity: string; at: number }>();
 
@@ -109,10 +110,14 @@ export class ActionObservations {
       name === 'office_file' && ['patch', 'recalculate', 'audit'].includes(String(args.action));
   }
 
-  // A prior successful delivery can require observation, even for an explicitly
-  // named, brand-new file. Bind absence before inference, not on the model's say-so.
-  observeNewOutputs(workspace: string, outputs: readonly FileOutputCheck[], officeCopy = false) {
-    if (this.resuming || !(officeCopy ? this.requires('file', 'office_file', { action: 'patch' }) : this.requires('file', 'write_file', {}))) return;
+  // Only the task planner can bind a fresh destination. Keep each tool's
+  // observation separate and re-check the parent identity before publication.
+  observeNewOutputs(workspace: string, outputs: readonly FileOutputCheck[],
+    tool: 'write_file' | 'office_file' | 'export_office_document' = 'write_file') {
+    const args = tool === 'office_file' ? { action: 'patch' } : tool === 'export_office_document' ? { format: 'pptx' } : {};
+    if (this.resuming || !this.requires('file', tool, args)) return;
+    const guards = tool === 'office_file' ? this.officeCopies :
+      tool === 'export_office_document' ? this.presentationCreates : this.requestedCreates;
     for (const { path: file, baseline } of outputs) {
       if (baseline !== null) continue;
       const parent = path.dirname(file);
@@ -124,7 +129,7 @@ export class ActionObservations {
         const initial = statSync(parent, { bigint: true });
         if (!initial.isDirectory() || lstatSync(file, { throwIfNoEntry: false })) continue;
         const at = Date.now();
-        (officeCopy ? this.officeCopies : this.requestedCreates).set(file, (target) => {
+        guards.set(file, (target) => {
           try {
             const current = statSync(parent, { bigint: true });
             if (path.resolve(target) === file && recent(at) && realpathSync.native(parent) === directory &&
@@ -142,7 +147,9 @@ export class ActionObservations {
   }
 
   creationGuard(name: string, file?: string) {
-    if (name !== 'write_file' || !file) return;
+    if (!file) return;
+    if (name === 'export_office_document') return this.presentationCreates.get(file);
+    if (name !== 'write_file') return;
     const observed = this.files.get(file);
     if (!observed || observed.identity.startsWith('absent:')) return this.requestedCreates.get(file);
   }

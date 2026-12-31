@@ -460,7 +460,7 @@ export class PresentationTurn {
         const attempted = calls.find((call) => call.name === 'read_file' && call.args.path === pending);
         if (attempted) {
           const cause = typeof attempted.result === 'string' ? attempted.result : '';
-          const hint = /含公式或错误|隐藏行|隐藏工作表|取消合并|普通数值|连续表格|百分比/.test(cause)
+          const hint = /公式|含错误值|工作表|隐藏行|隐藏工作表|取消合并|普通数值|连续表格|百分比/.test(cause)
             ? cause.slice(0, 135)
             : '';
           throw Error('未能完整读取「' + path.basename(pending) + '」，未写入演示文稿。' + hint);
@@ -486,7 +486,12 @@ export class PresentationTurn {
         materials.series = draft.slides.map((s) => s.chart);
         const charts = materials.series.filter(Boolean).length;
         this.materialSummary =
-          '已核对 ' + charts + ' 张可编辑图表和 ' + draft.points + ' 个数据点。来源和单元格位置见备注。';
+          (draft.recalculated ? '已在本机重算 ' + draft.recalculated + ' 个图表公式单元格。' : '') +
+          '已核对 ' +
+          charts +
+          ' 张可编辑图表和 ' +
+          draft.points +
+          ' 个数据点。来源和单元格位置见备注。';
         progress('正在写入图表，逐项核对内嵌 Excel 数据…');
         return presentationCall('export_office_document', {
           title: draft.title,

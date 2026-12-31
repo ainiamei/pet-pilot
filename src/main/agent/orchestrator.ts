@@ -2935,7 +2935,14 @@ ${session.rollingSummary}` });
                 if (budget.exceeded) throw new Error(budget.summary);
               });
             if (deck instanceof PresentationRevision && deck.delivered) {
-              observation.observeNewOutputs(session.workspaceDir, [{ type: 'file_output', path: deck.delivered, baseline: null }], true);
+              observation.observeNewOutputs(session.workspaceDir, [{ type: 'file_output', path: deck.delivered, baseline: null }], 'office_file');
+            } else if (deck instanceof PresentationTurn && deck.delivered && !lesson?.fileFeedback) {
+              // Automatic names (including collision suffixes) are only known after drafting.
+              const destination = resolveOfficeOutputPath(deck.delivered, 'pptx', session.currentCwd || session.workspaceDir);
+              const planned = requirements.outputs.find((item) => item.path === destination);
+              observation.observeNewOutputs(session.workspaceDir, [
+                planned ?? { type: 'file_output', path: destination, baseline: null }
+              ], 'export_office_document');
             }
           } else if (editRecovery?.stop) {
             projectRetryBlocked = true;

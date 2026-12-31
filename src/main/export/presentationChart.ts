@@ -119,7 +119,10 @@ export async function writeChartFile(deck: PptxGenJS, file: string, charts: Slid
       ['分类', chart.name],
       ...chart.labels.map((label, index) => [label, chartValue(chart.values[index], chart.format)])
     ];
-    zip.file(entry, await buildWorkbook([{ name: 'Sheet1', rows }], { textFirstColumn: true }));
+    zip.file(
+      entry,
+      await buildWorkbook([{ name: 'Sheet1', rows }], { textFirstColumn: true, chartSeries: chart })
+    );
   }
   await writeFile(file, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), {
     flag: 'wx',

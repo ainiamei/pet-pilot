@@ -2245,7 +2245,10 @@ export async function executeBuiltinTool(
         subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,
         slides: args.slides,
         exclusive: fmt === 'pptx',
-        verifySources: ctx.slideDocuments?.verify,
+        verifySources: () => {
+          ctx.slideDocuments?.verify();
+          if (fmt === 'pptx') ctx.verifyNewFile?.(finalPath);
+        },
         series: ctx.slideDocuments?.series,
         signal: ctx.signal,
         outputPath: finalPath

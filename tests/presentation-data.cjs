@@ -4,6 +4,7 @@ const path = require('node:path');
 const JSZip = require('jszip');
 const { DOMParser } = require('@xmldom/xmldom');
 
+const { formulaWorkbook, formulaPrompt } = require('./formula-workbook.cjs');
 const content = async (zip, name) =>
   new DOMParser().parseFromString(await zip.file(name).async('string'), 'application/xml');
 const get = (node, tag) => Array.from(node.getElementsByTagNameNS('*', tag));
@@ -20,6 +21,7 @@ module.exports = ({
   test,
   scratch,
   orchestrate,
+  ActionObservations,
   verifyPresentationPages,
   readPresentation,
   buildWorkbook,
@@ -37,6 +39,223 @@ module.exports = ({
     ).messages.at(-1);
   const query = '把附件 Excel 做成 4 页可编辑的 PPT，标题为「经营指标」，用折线图展示趋势，不联网。';
   const workbook = () => buildWorkbook([{ name: '月度数据', rows }]);
+  test('6. formulas with missing or stale cached values are recalculated, including cross-sheet references', async ({
+    browser
+  }) => {
+    for (const cached of [true, false]) {
+      const workspace = folder();
+      const file = path.join(workspace, '经营数据.xlsx');
+      const original = await formulaWorkbook({ cached });
+      fs.writeFileSync(file, original);
+      const reply = await ask(orchestrate(browser, [], { workspace }), file, formulaPrompt);
+      assert.equal(reply.runStatus, 'completed', reply.content);
+      assert.equal(reply.usage?.totalTokens ?? 0, 0);
+      assert.match(reply.content, /重算.*8/);
+      assert.deepEqual(
+        reply.toolCalls.map((c) => c.name),
+        ['read_file', 'export_office_document']
+      );
+      const [out] = reply.artifacts;
+      const view = await readPresentation(out, fs.readFileSync(out));
+      assert.equal(view.slides.length, 4);
+      const [, , income, ratio] = view.slides;
+      assert.deepEqual(income.chart.values, [180, 100, -30, 420]);
+      assert.equal(ratio.chart.format, '0.00%');
+      assert.deepEqual(ratio.chart.values, [0.75, 100 / 150, 0, 1.05]);
+      const deck = await JSZip.loadAsync(fs.readFileSync(out));
+      const chart = await content(
+        deck,
+        Object.keys(deck.files)
+          .filter((n) => /^ppt\/charts\/chart\d+\.xml$/u.test(n))
+          .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))[1]
+      );
+      const axis = get(chart, 'valAx')[0];
+      const limit = Number(get(axis, 'min')[0].getAttribute('val'));
+      const step = Number(get(axis, 'majorUnit')[0].getAttribute('val'));
+      assert(step > 0 && limit <= -step, 'zero at a valley needs space between its value and category label');
+      assert.match(ratio.notes, /C3 66.67%/);
+      assert.match(income.notes, /经营概览.*B2:B5/);
+      assert.match(income.notes, /重算/);
+      assert(fs.readFileSync(file).equals(original));
+    }
+  });
+  test('6. a valid formula is used instead of the wrong cached zero even without a sheet selector', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '月度数据.xlsx');
+    const zip = await JSZip.loadAsync(await workbook());
+    const sheet = 'xl/worksheets/sheet1.xml';
+    zip.file(sheet, (await zip.file(sheet).async('string')).replace('<v>0</v>', '<f>9+2</f><v>0</v>'));
+    fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    const reply = await ask(orchestrate(browser, [], { workspace }), file, query);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [out] = reply.artifacts;
+    const view = await readPresentation(out, fs.readFileSync(out));
+    assert.equal(view.slides[2].chart.values[0], 11);
+  });
+  test('6. shared formula references shift on both axes but fixed rows and columns stay put', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '共享.xlsx');
+    const zip = await JSZip.loadAsync(await formulaWorkbook());
+    const part = 'xl/worksheets/sheet2.xml';
+    const doc = await content(zip, part);
+    for (const c of get(doc, 'c')) {
+      const f = get(c, 'f')[0];
+      if (!f) continue;
+      f.setAttribute('t', 'shared');
+      f.setAttribute('si', '0');
+      f.textContent = '';
+      if (c.getAttribute('r') === 'B2') {
+        f.setAttribute('ref', 'B2:C5');
+        f.textContent = "('业务 明细'!B2+'业务 明细'!$D2)/'业务 明细'!$E$2";
+      }
+    }
+    zip.file(part, doc.toString());
+    fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    const reply = await ask(
+      orchestrate(browser, [], { workspace }),
+      file,
+      formulaPrompt.replace('「经营概览」工作表', '工作表“经营概览”')
+    );
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [out] = reply.artifacts;
+    const view = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(
+      view.slides[2].chart.values,
+      [100, 84, 30, 205].map((v) => v / 240)
+    );
+    assert.deepEqual(
+      view.slides[3].chart.values,
+      [140, 106, 30, 245].map((v) => v / 240)
+    );
+  });
+  test('6. numeric functions respect grouping, cross-sheet ranges, percent literals and conditional branches', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '函数.xlsx');
+    const zip = await JSZip.loadAsync(await formulaWorkbook());
+    const part = 'xl/worksheets/sheet2.xml';
+    const doc = await content(zip, part);
+    const formulas = [
+      'ROUND(-1.005,2)+ABS(-3)*50%',
+      "AVERAGE('业务 明细'!$B$2:$C$3)",
+      "IF(1+2*3>=7,MIN(5,2)+MAX(3,7)+COUNT('业务 明细'!B2:C3),2/0)",
+      'SUM(10,1.2e2,(-5-5)/2)'
+    ];
+    for (const c of get(doc, 'c')) {
+      const key = c.getAttribute('r');
+      if (/^B[2-5]$/u.test(key)) get(c, 'f')[0].textContent = formulas[Number(key[1]) - 2];
+    }
+    zip.file(part, doc.toString());
+    fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    const reply = await ask(orchestrate(browser, [], { workspace }), file, formulaPrompt);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [out] = reply.artifacts;
+    const view = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(view.slides[2].chart.values, [0.49, 82.5, 13, 125]);
+  });
+  test('6. unsafe, unsupported, unresolved and excessively nested formulas never publish data or use a cached value', async ({
+    browser
+  }) => {
+    for (const [firstFormula, reason] of [
+      ['1/0', /B2.*除数为零/],
+      ['C2+1', /B2.*循环引用/],
+      ["'业务 明细'!Z9", /B2.*Z9.*缺失/],
+      ["'[other.xlsx]Sheet1'!B2", /B2.*公式/],
+      ['INDIRECT("B3")', /B2.*不支持/],
+      ['WEBSERVICE("https://example.invalid/")', /B2.*不支持/],
+      ['1e200', /B2.*范围/],
+      ['('.repeat(80) + '1' + ')'.repeat(80), /B2.*公式/],
+      ['1 2', /B2.*公式/],
+      ['4+1', /找不到唯一的工作表/]
+    ]) {
+      const workspace = folder();
+      const file = path.join(workspace, '问题.xlsx');
+      const bytes = await formulaWorkbook({ firstFormula });
+      fs.writeFileSync(file, bytes);
+      const prompt = firstFormula === '4+1' ? formulaPrompt.replace('经营概览', '营销概览') : formulaPrompt;
+      const reply = await ask(orchestrate(browser, [], { workspace }), file, prompt);
+      assert.notEqual(reply.runStatus, 'completed');
+      assert.match(reply.content, reason, reply.content);
+      assert.deepEqual(
+        reply.toolCalls.map((c) => c.name),
+        ['read_file']
+      );
+      assert(!fs.readdirSync(workspace).some((n) => n.endsWith('.pptx')));
+      assert(fs.readFileSync(file).equals(bytes));
+    }
+  });
+  test('6. a verified delivery never blocks a second PPT with the same title and an updated source', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const first = path.join(workspace, '原始.xlsx');
+    const second = path.join(workspace, '修订.xlsx');
+    fs.writeFileSync(first, await formulaWorkbook());
+    fs.writeFileSync(second, await formulaWorkbook({ cached: false, firstFormula: '96+24' }));
+    const task = orchestrate(browser, [], {
+      workspace,
+      dependencies: { harnessReplay: { check: () => 'passed' } }
+    });
+    const initial = await ask(task, first, formulaPrompt);
+    assert.equal(initial.runStatus, 'completed', initial.content);
+    const [original] = initial.artifacts;
+    const bytes = fs.readFileSync(original);
+    const update = await ask(task, second, formulaPrompt);
+    assert.equal(update.runStatus, 'completed', update.content + ' ' + update.toolCalls.at(-1).result);
+    assert.equal(update.artifacts.length, 1);
+    const [out] = update.artifacts;
+    assert.equal(path.basename(out), '经营数据回顾-2.pptx');
+    assert(fs.readFileSync(original).equals(bytes));
+    const revised = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(revised.slides[2].chart.values, [120, 100, -30, 420]);
+    assert.equal(update.toolCalls.filter((c) => c.name === 'export_office_document').length, 1);
+  });
+  test('6. automatic presentation names are bound only to the original empty destination and its directory', async ({
+    browser
+  }) => {
+    const context = (resume = false) =>
+      new ActionObservations(browser, {}, {}, {}, resume, new Set(), new Set(['file']));
+    const root = folder();
+    const dest = path.join(root, 'slides');
+    fs.mkdirSync(dest);
+    const file = path.join(dest, '经营-2.pptx');
+    const bind = (guard, target = file) =>
+      guard.observeNewOutputs(
+        root,
+        [{ type: 'file_output', path: target, baseline: null }],
+        'export_office_document'
+      );
+    const verify = (guard, target = file) =>
+      guard.verify('export_office_document', { outputPath: target, format: 'pptx' }, root);
+    const guard = context();
+    bind(guard);
+    await verify(guard);
+    assert.equal(guard.creationGuard('write_file', file), undefined);
+    await assert.rejects(verify(guard, path.join(dest, 'other.pptx')), /观察/);
+    const outside = path.join(folder(), 'outside.pptx');
+    bind(guard, outside);
+    await assert.rejects(verify(guard, outside), /观察/);
+    const resumed = context(true);
+    bind(resumed);
+    await assert.rejects(verify(resumed), /观察/);
+    const publish = guard.creationGuard('export_office_document', file);
+    fs.writeFileSync(file, 'already here');
+    assert.throws(() => publish(file), /变化/);
+    const occupied = context();
+    bind(occupied);
+    await assert.rejects(verify(occupied), /观察/);
+    fs.renameSync(dest, path.join(root, 'previous'));
+    fs.mkdirSync(dest);
+    await assert.rejects(verify(guard), /变化/);
+    assert.throws(() => publish(file), /变化/);
+    assert.equal(fs.readFileSync(path.join(root, 'previous', '经营-2.pptx'), 'utf8'), 'already here');
+    assert(!fs.existsSync(file));
+  });
   test('6. attached spreadsheet charts retain every source number, editable workbooks, units, and slide bindings', async ({
     browser
   }) => {
@@ -232,7 +451,7 @@ module.exports = ({
     assert(view.slides[2].chart.format.includes('¥'));
     assert.match(view.slides[2].notes, /¥0/);
   });
-  test('6. chart preparation rejects missing cells, invented pagination, invalid pie values, mixed units and formulas', async ({
+  test('6. chart preparation rejects missing cells, invented pagination, invalid pie values, mixed units and cyclic formulas', async ({
     browser
   }) => {
     for (const [body, prompt] of [
@@ -251,7 +470,7 @@ module.exports = ({
       else {
         const zip = await JSZip.loadAsync(await workbook());
         const sheet = 'xl/worksheets/sheet1.xml';
-        zip.file(sheet, (await zip.file(sheet).async('string')).replace('<v>0</v>', '<f>9+2</f><v>0</v>'));
+        zip.file(sheet, (await zip.file(sheet).async('string')).replace('<v>0</v>', '<f>B2+2</f><v>0</v>'));
         fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
       }
       const task = orchestrate(browser, [], { workspace });
@@ -265,7 +484,12 @@ module.exports = ({
   test('6. spreadsheet shortcuts never swallow a request for another output or an unsupported analysis', () => {
     const files = [path.resolve('工作簿.xlsx')];
     const req = { outputs: [], effects: [], preserve: [], minimumOutputs: 0 };
+    for (const prompt of ['只用附件里的“汇报”工作表做成 PPT', '把工作表「汇报」做成 PPT']) {
+      assert.equal(presentationRequest(prompt, req, files)?.sources?.sheet, '汇报', prompt);
+    }
     for (const prompt of [
+      '把「汇报」工作表和「明细」工作表制成 PPT',
+      '将第一张表做成 PPT',
       '根据附件生成 PPT 和 Excel',
       '生成 PPT 并发给同事',
       '把附件做成 PPT，预测下月营收',
