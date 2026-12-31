@@ -1077,6 +1077,7 @@ export interface ParallelTaskItem {
   workspaceDir: string;
   repoRoot?: string;
   worktreePath?: string;
+  worktreeSubdir?: string;
   branchName?: string;
   baseCommit?: string;
   useWorktree: boolean;

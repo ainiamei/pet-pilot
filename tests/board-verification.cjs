@@ -52,11 +52,13 @@ const skip = "test.skip('disabled', () => assert.fail());";
 
 async function fixture(
   body,
-  { auto = true, prompt = '运行测试', repair = false, testCommand = command, beforeSetup } = {}
+  { auto = true, prompt = '运行测试', repair = false, testCommand = command, beforeSetup, subdir = '' } = {}
 ) {
-  const workspaceDir = fs.mkdtempSync(path.join(scratch, 'repo-'));
+  const root = fs.mkdtempSync(path.join(scratch, 'repo-'));
+  const workspaceDir = path.join(root, subdir);
+  fs.mkdirSync(workspaceDir, { recursive: true });
   const dataDir = fs.mkdtempSync(path.join(scratch, 'data-'));
-  const git = (...args) => execFileSync('git', args, { cwd: workspaceDir, encoding: 'utf8' }).trim();
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   git('init', '-q');
   fs.writeFileSync(path.join(workspaceDir, 'value.cjs'), 'module.exports = 42;\n');
   fs.writeFileSync(
@@ -202,6 +204,19 @@ test('an isolated task pins the selected commit even when the main branch advanc
   assert.equal(task.status, 'review', task.error);
   assert.equal(task.baseCommit, git('rev-parse', 'HEAD~1'));
   assert.equal(git('rev-parse', task.branchName), task.baseCommit);
+});
+
+test('automatic and reopened manual checks stay in the Git-reported project subdirectory', async () => {
+  const { task, open, git } = await fixture(pass, { subdir: '项目 甲/测试目录' });
+  assert.equal(task.worktreeSubdir, '项目 甲/测试目录/');
+  assert.equal(task.testPassed, true, task.error || task.lastTestOutput);
+  const board = open();
+  const result = await board.runManualTestAndHeal(task.id);
+  assert.equal(result.testPassed, true, result.error);
+  const restored = board.getState().tasks[0];
+  restored.worktreeSubdir = '../';
+  assert.equal((await board.runManualTestAndHeal(task.id)).ok, false);
+  assert.equal(git('status', '--porcelain'), '');
 });
 
 test('explicit shared workspace mode remains available without Git', async () => {

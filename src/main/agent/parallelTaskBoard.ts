@@ -17,6 +17,7 @@ import {
   WorktreeDiffLine,
   WorktreeFileDiff
 } from '../../shared/types';
+import { assertTaskPath } from './taskPath';
 import { testCounts, testIssue } from '../../shared/testEvidence';
 import { isPlaceholderScript } from './projectContext';
 import { failedTests, qualifyTestClaims, requiresEveryTest } from './testOutcome';
@@ -273,19 +274,21 @@ export class ParallelTaskBoardManager {
     };
   }
 
-  private async detectGitRepo(dir: string): Promise<{ repoRoot: string; headSha: string } | null> {
+  private async detectGitRepo(dir: string) {
     try {
-      const { stdout: topOut } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
-        cwd: dir,
-        timeout: 4000
-      });
-      const repoRoot = topOut.trim();
-      if (!repoRoot) return null;
-      const { stdout: shaOut } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
-        cwd: repoRoot,
-        timeout: 4000
-      });
-      return { repoRoot, headSha: shaOut.trim() };
+      // Git and Node can use different spellings for a Windows temp directory.
+      // Ask Git for the prefix instead of subtracting paths from the two APIs.
+      const { stdout } = await execFileAsync(
+        'git',
+        ['rev-parse', '--show-toplevel', '--show-prefix', 'HEAD'],
+        { cwd: dir, timeout: 4000 }
+      );
+      const lines = stdout.replace(/\r?\n$/u, '').split(/\r?\n/u);
+      if (lines.length !== 3) return null;
+      const [repoRoot, prefix, headSha] = lines;
+      if (!path.isAbsolute(repoRoot) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(headSha)) return null;
+      if (path.isAbsolute(prefix) || prefix.split(/[\\/]/u).includes('..')) return null;
+      return { repoRoot, prefix, headSha };
     } catch {
       return null;
     }
@@ -530,13 +533,9 @@ export class ParallelTaskBoardManager {
           });
           task.worktreePath = wt.worktreePath;
           task.branchName = wt.branchName;
-          const relative = path.relative(
-            fs.realpathSync(gitInfo.repoRoot),
-            fs.realpathSync(task.workspaceDir)
-          );
-          if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
-            throw new Error('当前目录不在所选 Git 仓库内，未在原目录执行任务。');
-          taskCwd = path.join(wt.worktreePath, relative);
+          task.worktreeSubdir = gitInfo.prefix;
+          taskCwd = path.resolve(wt.worktreePath, gitInfo.prefix);
+          assertTaskPath(wt.worktreePath, taskCwd);
           if (!fs.existsSync(taskCwd)) throw new Error('Git Worktree 中缺少所选子目录，请先提交该目录。');
         }
       }
@@ -913,8 +912,13 @@ export class ParallelTaskBoardManager {
     if (missingIsolation(task)) return { ok: false, error: noWorktree };
     let targetRoot = task.worktreePath || task.workspaceDir;
     if (task.worktreePath && task.repoRoot) {
-      const relative = path.relative(task.repoRoot, task.workspaceDir);
-      if (!relative.startsWith('..') && !path.isAbsolute(relative)) targetRoot = path.join(task.worktreePath, relative);
+      const relative = task.worktreeSubdir ?? path.relative(task.repoRoot, task.workspaceDir);
+      targetRoot = path.resolve(task.worktreePath, relative);
+      try {
+        assertTaskPath(task.worktreePath, targetRoot);
+      } catch {
+        return { ok: false, error: '无法核对 Git Worktree 中的任务目录，请重新派发。' };
+      }
     }
     if (!fs.existsSync(targetRoot)) {
       return { ok: false, error: '任务对应的 Worktree 目录已被清理' };
