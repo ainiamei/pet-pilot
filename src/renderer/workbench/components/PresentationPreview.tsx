@@ -285,7 +285,7 @@ export function PresentationPreview(props: Props) {
             if (active) setResult({ ok: false, message: '预览暂时不可用，请在本地查看。' });
           });
       },
-      { rootMargin: '200px' }
+      { root: container.current?.closest('.chat-scroll'), rootMargin: '200px' }
     );
     if (container.current) observer.observe(container.current);
     return () => {

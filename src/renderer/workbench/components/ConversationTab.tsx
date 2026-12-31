@@ -395,6 +395,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const commandOptions = terminal.notice ? [] : availableCommands;
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
+  const lastBottom = useRef(0);
+  const alignBottom = useCallback((viewport: HTMLDivElement) => {
+    lastBottom.current = viewport.scrollHeight;
+    viewport.scrollTop = lastBottom.current;
+  }, []);
   const [awayFromTail, setAwayFromTail] = useState(false);
   const [pendingStops, setPendingStops] = useState<Record<string, string>>({});
   const pendingStop = pendingStops[currentSessionId];
@@ -508,7 +513,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     followTail.current = true;
     setAwayFromTail(false);
     const viewport = scroller.current;
-    if (viewport) viewport.scrollTop = viewport.scrollHeight;
+    if (viewport) alignBottom(viewport);
   };
   useLayoutEffect(followLatest, [currentSessionId]);
   const requestedApproval = useRef<string | undefined>(undefined);
@@ -604,8 +609,15 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     const viewport = scroller.current;
     if (!viewport || find.active || !followTail.current || hasTextSelection(viewport)) return;
     if (viewport.querySelector('.command-panel[data-expanded="true"]:focus-within')) return;
-    viewport.scrollTop = viewport.scrollHeight;
-  }, [find.active]);
+    alignBottom(viewport);
+  }, [find.active, alignBottom]);
+  useLayoutEffect(() => {
+    const viewport = scroller.current;
+    if (!viewport) return;
+    const observer = new ResizeObserver(followProgress);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [followProgress]);
   useLayoutEffect(() => {
     if (!followTail.current) return;
     if (pendingTurn || latestTurn?.presentationFiles?.length) followProgress();
@@ -690,7 +702,15 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
         }}
         onScroll={(event) => {
           const viewport = event.currentTarget;
-          const nearTail = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 12;
+          const bottom = viewport.scrollTop + viewport.clientHeight;
+          const nearTail = viewport.scrollHeight - bottom <= 12;
+          // A composer resize can clamp scrollTop before the next message arrives.
+          // The delayed scroll event still points at the previous end of the chat.
+          if (!nearTail && followTail.current && Math.abs(bottom - lastBottom.current) <= 1) {
+            followProgress();
+            return;
+          }
+          if (nearTail) lastBottom.current = viewport.scrollHeight;
           if (followTail.current === nearTail) return;
           followTail.current = nearTail;
           setAwayFromTail(!nearTail);

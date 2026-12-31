@@ -161,6 +161,25 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     send('session-updated', session);
     await until("el('[data-message-id=revision] .slide-pages select')?.value==='1'");
     await until(chat + '.scrollHeight-' + chat + '.scrollTop-' + chat + '.clientHeight<=12');
+    // Chromium can clamp scrollTop as the composer collapses, then deliver the
+    // scroll event after a new progress row has already increased scrollHeight.
+    const clamped = await js(`(() => {
+      const view = ${chat};
+      const start = view.scrollTop;
+      view.style.height = (view.clientHeight + 24) + 'px';
+      const offset = start - view.scrollTop;
+      view.style.paddingBottom = (parseFloat(getComputedStyle(view).paddingBottom) + 67) + 'px';
+      return offset;
+    })()`);
+    assert(Math.abs(clamped - 24) <= 1, 'The browser moved the viewport to its shorter scroll range');
+    const settleScroll = () =>
+      js('new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))');
+    await settleScroll();
+    const atBottom = chat + '.scrollHeight-' + chat + '.scrollTop-' + chat + '.clientHeight<=12';
+    assert(await js(atBottom), 'Composer resize and new output in the same frame should keep following');
+    await js(chat + ".style.removeProperty('padding-bottom');" + chat + ".style.removeProperty('height')");
+    await settleScroll();
+    assert(await js(atBottom), 'Follow through a return to the original composer height');
     await js(chat + '.scrollTop=0');
     await until("!!el('.chat-jump')");
     session.updatedAt++;
