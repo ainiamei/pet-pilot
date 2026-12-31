@@ -117,6 +117,7 @@ export interface ToolExecutionContext {
   browserEngine: SemanticBrowserEngine;
   observedBatchSubjects?: ReadonlyMap<string, string>;
   presentationSource?: (input: string) => Buffer;
+  slideDocuments?: import('../presentationSources').PresentationSources;
   officePatchGuard?: import('../../office/officeFile').OfficePatchGuard;
   verifyNewFile?: (file: string) => void;
   verifyRevision?: (file: string) => void;
@@ -1806,6 +1807,10 @@ export async function executeBuiltinTool(
 
     case 'read_file': {
       const filePath = resolvePath(args.path);
+      if (ctx.slideDocuments) {
+        const text = await ctx.slideDocuments.read(filePath, ctx.signal);
+        return { text, data: { filePath } };
+      }
       if (path.extname(filePath).toLowerCase() === '.pdf') {
         if (!fs.existsSync(filePath)) return { outcome: 'blocked', text: `文件不存在：${filePath}` };
         const pdf = await extractPdfTextUniversal(filePath, {
@@ -2240,6 +2245,7 @@ export async function executeBuiltinTool(
         subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,
         slides: args.slides,
         exclusive: fmt === 'pptx',
+        verifySources: ctx.slideDocuments?.verify,
         signal: ctx.signal,
         outputPath: finalPath
       });

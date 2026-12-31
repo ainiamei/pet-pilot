@@ -1,4 +1,5 @@
 const path = require('node:path');
+const { writeFile } = require('node:fs/promises');
 const JSZip = require('jszip');
 const { DOMParser } = require('@xmldom/xmldom');
 const { poll } = require('./packaged-workbench.cjs');
@@ -26,6 +27,58 @@ async function contents(bytes) {
     pages.push({ paragraphs, notes: note ? await note.async('string') : '' });
   }
   return pages;
+}
+
+async function verifyAttachment(workbench, read, timeoutMs) {
+  const name = '放行核验.md';
+  const input = path.join(workbench.workspace, name);
+  const source = Buffer.from(
+    [
+      '# 现场放行流程',
+      '## 物资清点',
+      '项目组只更换一号泊位的旧设备。',
+      '预算上限为 1.5 万元，由王芳审核。',
+      '## 验收与交接',
+      '未完成复核前禁止付款。',
+      '李敏负责移交原始凭证。'
+    ].join('\n')
+  );
+  await writeFile(input, source, { flag: 'wx' });
+  const reply = await workbench.send(
+    '把附件整理成 3 页 PPT，保留“王芳”和“原始凭证”，不要联网。',
+    'auto',
+    timeoutMs,
+    [input]
+  );
+  const pages = await contents(await read(reply.artifacts[0]));
+  const notes = pages.slice(1).map((p) => p.notes);
+  return {
+    attachmentReadOnce:
+      reply.status === 'completed' &&
+      reply.artifacts.length === 1 &&
+      reply.calls.length === 2 &&
+      reply.calls.every(
+        (c, i) => c.status === 'done' && c.name === ['read_file', 'export_office_document'][i]
+      ) &&
+      source.equals(await read(input)),
+    excerptsMatch:
+      pages.length === 3 &&
+      pages[0].paragraphs[0] === '现场放行流程' &&
+      ['项目组只更换一号泊位的旧设备。', '预算上限为 1.5 万元，由王芳审核。'].every((line) =>
+        pages[1].paragraphs.includes(line)
+      ) &&
+      ['未完成复核前禁止付款。', '李敏负责移交原始凭证。'].every((line) =>
+        pages[2].paragraphs.includes(line)
+      ),
+    locationsMatch:
+      notes.length === 2 &&
+      notes.every(
+        (note, i) =>
+          note.includes(name + ' · 第 ' + (3 + i * 3) + ' 行') &&
+          note.includes(name + ' · 第 ' + (4 + i * 3) + ' 行') &&
+          !note.includes(workbench.workspace)
+      )
+  };
 }
 
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
@@ -110,12 +163,14 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       JSON.stringify(reply.replyId) +
       ' && !(messages[3].usage?.totalTokens)})'
   );
+  const attachment = await verifyAttachment(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
   return {
     reply,
     evidence: {
+      ...attachment,
       selectedBundled: initial.bundled && initial.status === 'completed',
       singleExport:
         initial.artifacts.length === 1 &&

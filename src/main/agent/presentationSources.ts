@@ -1,0 +1,148 @@
+import { lstatSync, realpathSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { readWordOutline } from '../office/officeFile';
+import { extractPdfTextUniversal } from '../office/pdfExtractor';
+import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
+
+const maxBytes = 12 * 1024 * 1024;
+const maxCharacters = 120000;
+
+export interface DocumentSource {
+  name: string;
+  body: string;
+  kind: 'word' | 'pdf' | 'text';
+}
+
+export interface SourceRequest {
+  files: string[];
+  locks: string[];
+  title?: string;
+  localOnly: boolean;
+}
+
+/** Only user-attached documents can participate. Do not resolve file names from prose. */
+export function documentInputs(text: string, attachments: readonly string[]) {
+  const privatePreference =
+    /不(?:要|用|许|可|得)?(?:联网|上传|调用模型|用模型|使用云端|外传)|禁止(?:联网|上传)|(?:仅|只)?(?:在|用)?(?:本机|本地)(?:处理|生成|模型)?|断网|离线|\boffline\b|\blocal(?:ly)? only\b/giu;
+  const intent = text.replace(privatePreference, ' ');
+  if (
+    !attachments.length ||
+    !attachments.every((file) => path.isAbsolute(file) && /\.(?:txt|md|markdown|docx|pdf)$/iu.test(file)) ||
+    /联网|网络搜索|上网|新闻|外部资料|结合网页|查证|对比|(?:转换为|另存为|生成|输出|导出|制作|转(?:换成|成|为)?|和|与|及|以及|and)\s*(?:一[份个]|另[一1]份|an?\s+)?\s*(?:Word|PDF|Markdown)\b|逐字|原封不动|逐页|全文翻译|翻译成|不要使用|忽略附件|不参考|不使用|排除|除外|\b(?:search|compare|translate|exclude|ignore)\b/iu.test(
+      intent
+    )
+  )
+    return;
+  const files = [...new Set(attachments.map((file) => path.resolve(file)))];
+  const titleMatch =
+    /(?:主题|主标题|标题|题目|命名)(?:定)?(?:为|叫|是|用|写作|改为|设为|[:：])\s*[「《“"]([^」》”"\r\n]{1,48})[」》”"]/u.exec(
+      text
+    );
+  const locks: string[] = [];
+  const commandText = intent.replace(titleMatch?.[0] ?? '', '');
+  let command = commandText.replace(
+    /(?:原样)?保留\s*((?:[“「"][^”」"\r\n]{1,80}[”」"](?:\s*[、和及与]\s*)?){1,12})/gu,
+    (match) => {
+      for (const part of match.matchAll(/[“「"]([^”」"\r\n]+)[”」"]/gu)) locks.push(part[1]);
+      return ' ';
+    }
+  );
+  for (const file of files) command = command.replaceAll(path.basename(file), '附件');
+  if (/(?:\.(?:txt|md|markdown|docx|pdf)\b)|仅用|只用第|只根据第|只读第|只看第/iu.test(command)) return;
+  const localOnly = intent !== text || /保密|敏感|隐私|内部资料|不可外传|不得外传/.test(text);
+  command = command
+    .replace(
+      /(?:按|根据|利用|结合|基于|以|从|把|将|用|读取|整理|总结)?\s*(?:这些|这份|这个|上传的|已上传的|以下|这几份|所附的?)?\s*(?:附件|附上的|文档|材料|资料|文件(?!夹)|Word|PDF|Markdown|文本文件|attached|attachments?|documents?)\s*(?:里的|中的|内容)?/giu,
+      ' 资料 '
+    )
+    .replace(
+      /(?:转换成|转化成|转成|转为|转做|改成|整理为|汇总成|提炼成|整理成|生成一套|\bconvert\b)/giu,
+      '制作'
+    )
+    .replace(
+      /(?:把|将|把这份|将这份)?\s*资料\s*(?:转|成)\s*(?=(?:一份)?(?:\d+\s*页)?\s*(?:PPT|幻灯片|演示文稿))/giu,
+      '资料制作'
+    )
+    .replace(/\bfrom\b/giu, ' ');
+  const sources: SourceRequest = { files, locks, title: titleMatch?.[1].trim(), localOnly };
+  return { command, sources };
+}
+
+async function extractPdf(bytes: Buffer, signal: AbortSignal) {
+  // The native PDF readers need a pathname. Never reopen the caller's mutable path.
+  const directory = await mkdtemp(path.join(tmpdir(), 'intovo-slides-'));
+  try {
+    const copy = path.join(directory, 'source.pdf');
+    await writeFile(copy, bytes, { flag: 'wx', mode: 0o600 });
+    signal.throwIfAborted();
+    const result = await extractPdfTextUniversal(copy, {
+      maxPages: 80,
+      maxChars: maxCharacters + 1,
+      enableOcr: true
+    });
+    if (!result.ok || result.engine === 'node_fallback' || result.pageCount > 80)
+      throw Error('PDF 未能完整读取，请提供可识读的文档或拆分后重试。');
+    if (
+      result.engine === 'pdfkit_vision' &&
+      (result.text.match(/^--- 第 \d+ 页 ---$/gm)?.length ?? 0) !== result.pageCount
+    )
+      throw Error('PDF 中有页面未能识读，请核对原件。');
+    return result.text;
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+/** Holds per-turn snapshots only. Tool receipts and model context never get the raw binary. */
+export class PresentationSources {
+  private readonly versions = new Map<string, ReturnType<typeof captureFileVersion>>();
+  readonly documents: DocumentSource[] = [];
+  private total = 0;
+  constructor(readonly request: SourceRequest) {
+    if (request.files.length > 8) throw Error('请将资料分批，每次最多选择 8 份文档。');
+    if (new Set(request.files.map((file) => path.basename(file))).size !== request.files.length)
+      throw Error('不同目录中有同名资料，请先改名以便核对来源。');
+  }
+
+  get pending() {
+    return this.request.files[this.documents.length];
+  }
+
+  readonly verify = () => {
+    for (const [file, version] of this.versions) {
+      const info = lstatSync(file, { throwIfNoEntry: false });
+      if (!info?.isFile() || info.size !== version.size || !matchesFileVersion(file, version))
+        throw Error('附件「' + path.basename(file) + '」已变更，请重新添加后再生成。');
+    }
+  };
+
+  readonly read = async (file: string, signal: AbortSignal) => {
+    if (file !== this.pending) throw Error('读取的文件与本次选择的附件不一致。');
+    signal.throwIfAborted();
+    const name = path.basename(file);
+    const chunks: Buffer[] = [];
+    const info = lstatSync(file, { bigint: true });
+    if (!info.isFile() || info.size > BigInt(maxBytes) || info.nlink !== 1n)
+      throw Error('请选择不超过 12 MB 且没有链接的普通文档。');
+    const version = captureFileVersion(file, { realPath: realpathSync.native(file), chunks, maxBytes }, info);
+    this.versions.set(file, version);
+    const bytes = Buffer.concat(chunks);
+    const kind = /\.pdf$/iu.test(name) ? 'pdf' : /\.docx$/iu.test(name) ? 'word' : 'text';
+    const body =
+      kind === 'pdf'
+        ? await extractPdf(bytes, signal)
+        : kind === 'word'
+          ? await readWordOutline(file, bytes, maxCharacters)
+          : new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    signal.throwIfAborted();
+    if (!body.trim() || body.includes('\0')) throw Error('附件「' + name + '」没有可用正文。');
+    this.total += body.length;
+    if (this.total > maxCharacters) throw Error('文档正文总计超过 12 万字，请拆分后再试。');
+    this.verify();
+    this.documents.push({ name, body, kind });
+    return '已读取「' + name + '」正文，共 ' + body.length + ' 字。';
+  };
+}

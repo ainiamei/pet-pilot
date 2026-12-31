@@ -2090,10 +2090,11 @@ export class AgentOrchestrator {
       // Draft slide content in a small, tool-free request. The generated call still passes
       // the same path checks, approval, action journal, undo and file verification as any export.
       const deckRequest = !resume && !planModeActive && !recheck && !reviewComments.editing &&
-        !params.remote && !handoffOrigin && !quoted && !session.goal && !original.attachments?.length &&
+        !params.remote && !handoffOrigin && !quoted && !session.goal &&
+        (!original.attachments?.length || (allowedTools.has('read_file') && !restricted && !session.checkpoint)) &&
         !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
         allowedTools.has('export_office_document') && ['auto', 'background', 'computer_use'].includes(mode)
-        ? presentationRequest(original.content, requirements) : undefined;
+        ? presentationRequest(original.content, requirements, original.attachments) : undefined;
       let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
           !initialChecks.length && allowedTools.has('office_file')
         ? new PresentationRevision(session.workspaceDir, slides)
@@ -4170,6 +4171,7 @@ ${session.rollingSummary}` });
                 },
                 verifyRevision,
                 presentationSource: deck instanceof PresentationRevision ? deck.snapshot : undefined,
+                slideDocuments: deck instanceof PresentationTurn ? deck.documents : undefined,
                 officePatchGuard: deck instanceof PresentationRevision ? deck.guard : undefined,
                 verifyNewFile: pendingContent
                   ? (file) => {

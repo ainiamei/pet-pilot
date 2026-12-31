@@ -103,7 +103,7 @@ async function openPackage(file: string, snapshot?: Buffer) {
   const info = snapshot ? undefined : await stat(file);
   if ((info && !info.isFile()) || (info?.size ?? snapshot?.length ?? 0) > MAX_PACKAGE) throw new Error('Office 文件不可用或超过 80 MB。');
   const zip = await JSZip.loadAsync(snapshot ?? await readFile(file));
-  if (snapshot && format === 'pptx') previewBudgets.set(zip, MAX_XML);
+  if (snapshot) previewBudgets.set(zip, MAX_XML);
   if (Object.keys(zip.files).length > 6000) throw new Error('Office 文件部件过多。');
   const [main, root] = MAIN_PARTS[format];
   const types = await readXml(zip, '[Content_Types].xml', 'Types');
@@ -294,15 +294,55 @@ export async function verifyPresentationPages(file: string, pages: { text: strin
   const extract = (part: Document) => normalized(paragraphs(part, 'pptx')
     .flatMap(node => paragraphText(node).map(text => text.textContent ?? '')).join(''));
   for (const [index, page] of pages.entries()) {
-    const body = extract(await readXml(zip, members[index].file, 'sld'));
-    if (page.text.some(fragment => !body.includes(normalized(fragment)))) {
-      throw new Error(`PowerPoint 第 ${index + 1} 页缺少正文。`);
+    const slide = await readXml(zip, members[index].file, 'sld');
+    const shapes = nodes(slide, 'sp').filter((sp) => nodes(sp, 't').some((t) => t.textContent?.trim()));
+    const expected = page.text.map(normalized).filter(Boolean);
+    if (shapes.length !== expected.length || shapes.some((sp, i) =>
+        normalized(nodes(sp, 't').map((t) => t.textContent ?? '').join('')) !== expected[i])) {
+      throw new Error(`PowerPoint 第 ${index + 1} 页文字内容、顺序或数量不符。`);
+    }
+    // Only our own, unrotated text shapes are subject to this layout contract.
+    const boxes = shapes.map((sp) => {
+      const transform = nodes(sp, 'xfrm')[0];
+      const offset = transform && child(transform, 'off');
+      const extent = transform && child(transform, 'ext');
+      const x = Number(offset?.getAttribute('x'));
+      const y = Number(offset?.getAttribute('y'));
+      const w = Number(extent?.getAttribute('cx'));
+      const h = Number(extent?.getAttribute('cy'));
+      if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0)
+        throw new Error(`PowerPoint 第 ${index + 1} 页文本框位置无效。`);
+      return { x, y, right: x + w, bottom: y + h };
+    });
+    if (boxes.some((a, i) => boxes.slice(i + 1).some((b) =>
+        Math.min(a.right, b.right) - Math.max(a.x, b.x) > 1 &&
+        Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y) > 1))) {
+      throw new Error(`PowerPoint 第 ${index + 1} 页文本框重叠。`);
     }
     if (page.notes?.trim()) {
       const notes = extract(await readXml(zip, `ppt/notesSlides/notesSlide${index + 1}.xml`, 'notes'));
       if (!notes.includes(normalized(page.notes))) throw new Error(`PowerPoint 第 ${index + 1} 页缺少演讲备注。`);
     }
   }
+}
+
+/** Preserve Word paragraph positions and explicit outline styles in the attachment snapshot. */
+export async function readWordOutline(file: string, snapshot: Buffer, limit: number): Promise<string> {
+  const { format, doc } = await openPackage(file, snapshot);
+  if (format !== 'docx') throw new Error('需要 Word 文档。');
+  let length = 0;
+  const attr = (element?: Element) => element?.getAttributeNS(element.namespaceURI, 'val');
+  return paragraphs(doc, format).map((node) => {
+    const text = paragraphText(node).map((part) => part.textContent ?? '').join('').replace(/[\r\n]+/g, ' ').trim();
+    length += text.length + 1;
+    if (length > limit) throw new Error('Word 正文过长，请拆分后重试。');
+    const props = child(node, 'pPr');
+    const style = props && attr(child(props, 'pStyle'));
+    const level = props && attr(child(props, 'outlineLvl'));
+    const heading = /^(?:heading|标题)\s*[1-9]$/iu.test(style ?? '') || /^[0-8]$/.test(level ?? '');
+    const prefix = /^(?:title|标题)$/iu.test(style ?? '') ? '# ' : heading ? '## ' : '';
+    return text ? prefix + text : '';
+  }).join('\n');
 }
 
 /** Read body paragraphs or stored cell values without the preview's pagination limit. */

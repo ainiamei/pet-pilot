@@ -39,6 +39,9 @@ const requiredEvidence = {
     'findClosed'
   ],
   'bundled-presentation': [
+    'attachmentReadOnce',
+    'excerptsMatch',
+    'locationsMatch',
     'selectedBundled',
     'singleExport',
     'editablePages',

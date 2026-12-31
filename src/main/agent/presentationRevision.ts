@@ -124,7 +124,9 @@ function editableRows(deck: SlideDeck, slide: number) {
     text.trim() &&
     !(
       index > 0 &&
-      (/^\d{1,3}$/.test(text) || /https?:\/\/|\b[\w.-]+\.[a-z]{2,}\s+\d{4}-\d\d-\d\d/i.test(text))
+      (/^\d{1,3}$/.test(text) ||
+        /^来源：/.test(text) ||
+        /https?:\/\/|\b[\w.-]+\.[a-z]{2,}\s+\d{4}-\d\d-\d\d/i.test(text))
     )
       ? [{ paragraph: index + 1, from: text, slide }]
       : []

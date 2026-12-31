@@ -289,6 +289,7 @@ export async function exportMarkdownDocument(params: {
   subtitle?: string;
   slides?: unknown;
   exclusive?: boolean;
+  verifySources?: () => void;
   charts?: ReportChart[];
   outputPath: string;
   signal?: AbortSignal;

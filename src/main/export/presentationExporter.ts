@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { link, rename, rm } from 'node:fs/promises';
 import { inspectOfficeDelivery, verifyPresentationPages } from '../office/officeFile';
+import { presentationLines } from './presentationLines';
 import PptxGenJS from 'pptxgenjs';
 import type { ReportChart } from './documentExporter';
 
@@ -12,24 +13,6 @@ interface Section {
 }
 
 const PAGE_LIMIT = 48;
-
-function wrap(text: string, width: number): string[] {
-  const lines: string[] = [];
-  let line = '';
-  let used = 0;
-  for (const char of text) {
-    const units = char.codePointAt(0)! > 0x2e7f ? 2 : 1;
-    if (used + units > width) {
-      lines.push(line.trimEnd());
-      line = '';
-      used = 0;
-    }
-    line += char;
-    used += units;
-  }
-  if (line.trim()) lines.push(line.trim());
-  return lines;
-}
 
 function parseSections(markdown: string, deckTitle: string): Section[] {
   const sections: Section[] = [];
@@ -72,6 +55,7 @@ export async function writePresentation(options: {
   slides?: unknown;
   charts?: ReportChart[];
   exclusive?: boolean;
+  verifySources?: () => void;
   signal?: AbortSignal;
 }): Promise<void> {
   const title = options.title.trim() || '演示文稿';
@@ -79,7 +63,7 @@ export async function writePresentation(options: {
   if (!sections.length) throw new Error('没有可导出为 PowerPoint 的正文。');
   const pages = sections.flatMap((section) => {
     const entries = section.points.flatMap((point) => {
-      const lines = point.split(/\r?\n/).flatMap((part) => wrap(part, 76));
+      const lines = point.split(/\r?\n/).flatMap(presentationLines);
       return Array.from({ length: Math.ceil(lines.length / 3) }, (_, i) => lines.slice(i * 3, i * 3 + 3));
     });
     const parts: string[][][] = [[]];
@@ -180,13 +164,16 @@ export async function writePresentation(options: {
     const inspection = await inspectOfficeDelivery(staging);
     await verifyPresentationPages(staging, [
       { text: [title, options.subtitle?.trim() || ''] },
-      ...pages.map(page => ({ text: [page.title, ...page.points.flat(), page.source ?? ''], notes: page.notes }))
+      ...pages.map((page, index) => ({
+        text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(index + 2).padStart(2, '0')], notes: page.notes
+      }))
     ]);
     if (inspection.pages.length !== pages.length + (options.charts?.length ?? 0) + 1 ||
         inspection.pages.some(page => page.outsideCanvas || !page.textBlocks)) {
       throw new Error('PowerPoint 回读发现正文缺失、页数不符或文字超出页面，未交付文件。');
     }
     options.signal?.throwIfAborted();
+    options.verifySources?.();
     if (options.exclusive) {
       try {
         await link(staging, options.outputPath);

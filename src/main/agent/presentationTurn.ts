@@ -3,6 +3,8 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { TaskRequirements, ToolCallEntry } from '../../shared/types';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
+import { documentInputs, PresentationSources } from './presentationSources';
+import { outlineDocuments } from './presentationOutline';
 import { containsMemorySecret } from '../memory/memoryEngine';
 import type { LLMStreamResult } from './modelRouter';
 import { isFailoverWorthyError } from './costAndFailover';
@@ -73,8 +75,16 @@ function topicOf(prompt: string) {
   );
 }
 
-export function presentationRequest(prompt: string, requirements: TaskRequirements) {
-  const text = prompt.normalize('NFKC').trim();
+export function presentationRequest(
+  prompt: string,
+  requirements: TaskRequirements,
+  attachments: readonly string[] = []
+) {
+  const input = prompt.normalize('NFKC').trim();
+  if (input.length > 1800 || !presentation.test(input)) return;
+  const material = attachments.length ? documentInputs(input, attachments) : undefined;
+  if (attachments.length && !material) return;
+  const text = material?.command ?? input;
   if (
     text.length > 1800 ||
     !presentation.test(text) ||
@@ -109,13 +119,13 @@ export function presentationRequest(prompt: string, requirements: TaskRequiremen
       ))
   )
     return;
-  const topic = topicOf(text.replace(/\S+\.pptx\b/gi, ''));
+  const topic = material ? '附件资料' : topicOf(text.replace(/\S+\.pptx\b/gi, ''));
   if (
     topic.length < 2 ||
     /^(?:[一二两]?[份个套]|吧|谢谢|一下|一下吧|给领导|给汇报|给|用|有关|幻灯)$/u.test(topic)
   )
     return;
-  const current = freshness.test(text);
+  const current = !material && freshness.test(text);
   // Do not send arbitrary task text, identifiers, or an intranet project to search.
   const query =
     current &&
@@ -128,7 +138,7 @@ export function presentationRequest(prompt: string, requirements: TaskRequiremen
     !/\d{6}/.test(topic)
       ? topic
       : undefined;
-  return { prompt, file, count, current, query };
+  return { prompt, file, count, current, query, sources: material?.sources };
 }
 type Request = NonNullable<ReturnType<typeof presentationRequest>>;
 
@@ -405,8 +415,11 @@ export class PresentationTurn {
   private output?: string;
   private pages = 0;
   private evidenceMissing = false;
+  readonly documents?: PresentationSources;
+  private materialSummary = '';
   constructor(request: Request) {
     this.request = request;
+    if (request.sources) this.documents = new PresentationSources(request.sources);
   }
   get delivered() {
     return this.output;
@@ -421,6 +434,7 @@ export class PresentationTurn {
       ' 页可编辑演示文稿《' +
       path.basename(this.output ?? '') +
       '》。' +
+      this.materialSummary +
       (this.evidenceMissing ? '未找到足够的带日期资料，已生成草稿，时效性仍需核对。' : '')
     );
   }
@@ -433,6 +447,47 @@ export class PresentationTurn {
     recordRejected: (usage: LLMStreamResult['usage']) => void
   ): Promise<LLMStreamResult | undefined> {
     const { query, prompt, current, count, file } = this.request;
+    const materials = this.documents;
+    if (materials) {
+      const pending = materials.pending;
+      if (pending) {
+        if (calls.some((call) => call.name === 'read_file' && call.args.path === pending))
+          throw Error('未能完整读取「' + path.basename(pending) + '」，未写入演示文稿。');
+        progress('正在读取「' + path.basename(pending) + '」…');
+        return presentationCall('read_file', { path: pending });
+      }
+      materials.verify();
+      progress('正在整理附件章节和原文位置…');
+      const draft = await outlineDocuments(
+        materials.documents,
+        materials.request,
+        prompt,
+        count,
+        ask,
+        progress
+      );
+      if (!draft) return;
+      materials.verify();
+      this.pages = draft.slides.length + 1;
+      this.output = file ?? presentationName(draft.title, cwd);
+      this.materialSummary =
+        '已核对 ' +
+        materials.documents.length +
+        ' 份附件，选用 ' +
+        draft.kept +
+        '/' +
+        draft.total +
+        ' 条原文。可在备注中查看出处。' +
+        (draft.offlineFallback ? '模型暂时不可用，本次使用本地原文摘录。' : '');
+      progress('正在生成并核对 ' + this.pages + ' 页 PowerPoint 和原文出处…');
+      const call = presentationCall('export_office_document', {
+        title: draft.title,
+        slides: draft.slides,
+        format: 'pptx',
+        outputPath: this.output
+      });
+      return { ...call, usage: draft.response?.usage ?? call.usage, bundled: draft.response?.bundled };
+    }
     const searched = calls.find((c) => c.name === 'web_search_and_read' && c.args.query === query);
     if (query && searchAllowed && !searched) {
       progress('正在查找公开资料…');

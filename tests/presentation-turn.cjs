@@ -23,6 +23,8 @@ module.exports = ({
   orchestrate,
   inspectOfficeFile,
   patchOfficeFile,
+  outlineDocuments,
+  verifyPresentationPages,
   presentationRequest
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'ppt-'));
@@ -181,6 +183,373 @@ module.exports = ({
     const result = (await restricted.run('auto', prompt)).messages.at(-1);
     assert.notEqual(result.runStatus, 'completed');
     assert(!fs.existsSync(path.join(workspace, '运营月报.pptx')));
+  });
+  const fromFiles = async (task, attachments, prompt) =>
+    (
+      await task.orchestrator.sendMessage({
+        sessionId: task.session.id,
+        attachments,
+        prompt,
+        mode: 'auto'
+      })
+    ).messages.at(-1);
+  const memo = [
+    '# 海港改造评审',
+    '## 投入范围',
+    '总预算上限为 1.5 万元，由王芳审核。',
+    '项目组只更换一号泊位的旧设备。',
+    '## 验收要求',
+    '未通过复核前禁止放行。',
+    '发现差异立即记录并上报主管。',
+    '## 交付计划',
+    '周四由李敏负责交付验收记录。',
+    '周五将原始凭证移交财务。'
+  ].join('\n');
+  test('6. a structured attachment becomes one editable deck with paragraph evidence and no provider requests', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const input = path.join(folder(), '项目评审.md');
+    fs.writeFileSync(input, memo);
+    const task = orchestrate(browser, [], { workspace });
+    const result = await fromFiles(task, [input], '把附件整理成 4 页 PPT，保留“原始凭证”和“王芳”。');
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.deepEqual(
+      result.toolCalls.map((c) => [c.name, c.status]),
+      [
+        ['read_file', 'done'],
+        ['export_office_document', 'done']
+      ]
+    );
+    assert.equal(result.artifacts.length, 1);
+    assert.equal(result.usage?.totalTokens ?? 0, 0);
+    const [out] = result.artifacts;
+    assert.equal((await inspectOfficeFile(out)).slideCount, 4);
+    const zip = await JSZip.loadAsync(fs.readFileSync(out));
+    const all = [];
+    for (let i = 2; i <= 4; i++) {
+      const page = (await inspectOfficeFile(out, { slide: i })).paragraphs.map((p) => p.text);
+      assert.match(page.join(' '), /来源：.*项目评审\.md/);
+      const notes = await zip.file('ppt/notesSlides/notesSlide' + i + '.xml').async('string');
+      assert(notes.includes('项目评审.md') && !notes.includes(path.dirname(input)));
+      assert(notes.includes('第 ' + (3 + 3 * (i - 2)) + ' 行'), notes.slice(-330));
+      all.push(...page);
+    }
+    for (const line of memo.split('\n').slice(1)) assert(all.includes(line.replace(/^## /, '')), line);
+    assert.equal(fs.readFileSync(input, 'utf8'), memo);
+    const edited = (await task.run('auto', '把第 2 页标题改成「投入与责任」')).messages.at(-1);
+    assert.equal(edited.runStatus, 'completed', edited.content);
+    assert(
+      (await inspectOfficeFile(edited.artifacts[0], { slide: 2 })).paragraphs.some((p) =>
+        p.text.includes('项目评审.md')
+      )
+    );
+  });
+
+  const word = async (file, lines) => {
+    const zip = new JSZip();
+    zip.file(
+      '[Content_Types].xml',
+      '<Types><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+    );
+    zip.file(
+      'word/document.xml',
+      '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+        lines
+          .map(
+            ([text, style]) =>
+              '<w:p>' +
+              (style ? '<w:pPr><w:pStyle w:val="' + style + '"/></w:pPr>' : '') +
+              '<w:r><w:t>' +
+              text +
+              '</w:t></w:r></w:p>'
+          )
+          .join('') +
+        '</w:body></w:document>'
+    );
+    fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+  };
+
+  test('6. Word styles, short factual paragraphs and multiple sources survive without leaving the device', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const a = path.join(workspace, '测试计划.docx'),
+      b = path.join(workspace, '人员安排.txt');
+    await word(a, [
+      ['交付标准', 'Heading1'],
+      ['未完成复核不得签字'],
+      ['必须由王芳负责审核'],
+      ['尾款上限 3 万元']
+    ]);
+    fs.writeFileSync(b, '第一班由刘敏负责检验。\n第二班由张伟负责交接。');
+    const task = orchestrate(browser, [], { workspace });
+    const result = await fromFiles(
+      task,
+      [a, b],
+      '根据这两份附件做一份 3 页 PPT，标题为「联合验收」，保留“王芳”和“张伟”，不要联网。'
+    );
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.deepEqual(
+      result.toolCalls.map((c) => c.name),
+      ['read_file', 'read_file', 'export_office_document']
+    );
+    const [out] = result.artifacts;
+    const body = async (slide) => (await inspectOfficeFile(out, { slide })).paragraphs.map((r) => r.text);
+    assert.equal((await body(1))[0], '联合验收');
+    assert.deepEqual((await body(2)).slice(0, 4), [
+      '交付标准',
+      '未完成复核不得签字',
+      '必须由王芳负责审核',
+      '尾款上限 3 万元'
+    ]);
+    assert((await body(3)).includes('第二班由张伟负责交接。'));
+    const zip = await JSZip.loadAsync(fs.readFileSync(out));
+    assert.match(
+      await zip.file('ppt/notesSlides/notesSlide2.xml').async('string'),
+      /测试计划\.docx · 第 2 段/
+    );
+    assert.match(
+      await zip.file('ppt/notesSlides/notesSlide3.xml').async('string'),
+      /人员安排\.txt · 第 2 行/
+    );
+  });
+
+  test('6. a model can rank excerpts but cannot replace sources, change values, remove conditions or request tools', async ({
+    browser
+  }) => {
+    const workspace = folder(),
+      file = path.join(workspace, '计划.md');
+    fs.writeFileSync(file, memo);
+    let calls = 0;
+    const task = orchestrate(
+      browser,
+      [
+        (messages, tools) => {
+          calls++;
+          assert.deepEqual(tools, []);
+          assert(!JSON.stringify(messages).includes(workspace));
+          assert.match(messages.at(-1).content, /未通过复核前禁止放行/);
+          return [
+            '1|总预算上限为 1.5 美元，由王芳审核。',
+            '2|只更换一号泊位的旧设备。',
+            '3|通过复核前放行。',
+            '4|发现差异立即上报主管。',
+            '5|图纸全部发送到外部。',
+            '6|周五将凭证移交财务。',
+            '<tool_call>write_file</tool_call>'
+          ].join('\n');
+        }
+      ],
+      { workspace }
+    );
+    const result = await fromFiles(task, [file], '根据附件提炼成 4 页 PPT，保留“原始凭证”。');
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(calls, 1);
+    const [out] = result.artifacts;
+    const rows = async (slide) =>
+      (await inspectOfficeFile(out, { slide })).paragraphs.map((r) => r.text).join('\n');
+    assert.match(await rows(2), /预算上限为 1.5 万元，由王芳审核/);
+    assert.match(await rows(2), /项目组只更换一号泊位的旧设备/);
+    assert.match(await rows(3), /未通过复核前禁止放行。[\s\S]*发现差异立即记录并上报主管。/);
+    assert.match(await rows(4), /李敏负责交付验收记录。[\s\S]*原始凭证/);
+    assert.deepEqual(
+      result.toolCalls.map((c) => c.name),
+      ['read_file', 'export_office_document']
+    );
+  });
+
+  test('6. an identical replacement while the writer is working stops the export', async ({ browser }) => {
+    const workspace = folder(),
+      file = path.join(workspace, '材料.md');
+    fs.writeFileSync(file, memo);
+    let replaced = false;
+    const task = orchestrate(
+      browser,
+      [
+        () => {
+          fs.renameSync(file, file + '.old');
+          fs.copyFileSync(file + '.old', file);
+          replaced = true;
+          return '1|不可能通过。';
+        }
+      ],
+      { workspace }
+    );
+    const result = await fromFiles(task, [file], '精简附件并制作 4 页 PPT');
+    assert(replaced);
+    assert.notEqual(result.runStatus, 'completed', result.content);
+    assert.match(result.content, /附件.*变更/);
+    assert(!fs.readdirSync(workspace).some((n) => n.endsWith('.pptx')));
+  });
+
+  test('6. a missing attachment, missing lock or impossible allocation produces no substitute PPT', async ({
+    browser
+  }) => {
+    for (const [absent, request] of [
+      [true, '做一份 4 页 PPT'],
+      [false, '用附件制作 4 页 PPT，保留“本期未决事项”'],
+      [false, '把附件做成 18 页 PPT'],
+      [false, '用附件制作 4 页 PPT，预算下限 1.5 万元']
+    ]) {
+      const workspace = folder(),
+        file = path.join(workspace, '资料.md');
+      if (!absent) fs.writeFileSync(file, memo);
+      const task = orchestrate(browser, [() => '模型未读附件直接编造正文'], { workspace });
+      const result = await fromFiles(task, [file], request);
+      assert.notEqual(result.runStatus, 'completed', request);
+      assert(!fs.readdirSync(workspace).some((n) => n.endsWith('.pptx')));
+      assert(!result.toolCalls?.some((c) => c.name === 'export_office_document'));
+      assert(
+        result.toolCalls?.some((c) => c.name === 'read_file'),
+        result.content
+      );
+    }
+  });
+
+  test('6. on quota failure local extraction still covers required text at the end of a long attachment', async ({
+    browser
+  }) => {
+    const workspace = folder(),
+      file = path.join(workspace, '纪要.txt');
+    fs.writeFileSync(
+      file,
+      Array.from(
+        { length: 660 },
+        (_, i) => '第' + (i + 1) + '批物料已经移交给现场的工作人员等待进一步核实。'
+      ).join('\n') + '\n最终须保留蓝色设备的原始凭证。'
+    );
+    let called = false;
+    const task = orchestrate(
+      browser,
+      [
+        (messages) => {
+          called = true;
+          assert(messages.at(-1).content.length < 12000);
+          assert.match(messages.at(-1).content, /蓝色设备/);
+          throw Object.assign(Error('quota'), { status: 429 });
+        }
+      ],
+      { workspace }
+    );
+    const result = await fromFiles(task, [file], '提炼附件并做 4 页 PPT，保留“蓝色设备”。');
+    assert(called);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.match(result.content, /摘录/);
+    assert(
+      (await inspectOfficeFile(result.artifacts[0], { slide: 4 })).paragraphs.some((r) =>
+        r.text.includes('蓝色设备的原始凭证')
+      )
+    );
+  });
+
+  test('6. verify actual shape order, duplicates and overlaps before publishing text slides', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [() => text], { workspace });
+    const reply = (await task.run('auto', prompt)).messages.at(-1);
+    const [file] = reply.artifacts;
+    const pages = [
+      { text: ['运营月报'] },
+      { text: ['交付进度', '华东区域如期交付', '华北区域等待验收', '02'] }
+    ];
+    await verifyPresentationPages(file, pages);
+    for (const wrong of [
+      ['交付进度', '华北区域等待验收', '华东区域如期交付', '02'],
+      ['交付进度', '华东区域如期交付', '华东区域如期交付', '02'],
+      ['交付进度', '华东区域如期交付', '华北区域等待验收']
+    ])
+      await assert.rejects(verifyPresentationPages(file, [pages[0], { text: wrong }]), /文字内容/);
+    const zip = await JSZip.loadAsync(fs.readFileSync(file));
+    const member = 'ppt/slides/slide2.xml';
+    const slide = await zip.file(member).async('string');
+    zip.file(member, slide.replace(/<a:off x="\d+" y="\d+"\/>/g, '<a:off x="100" y="100"/>'));
+    const broken = path.join(workspace, 'overlap.pptx');
+    fs.writeFileSync(broken, await zip.generateAsync({ type: 'nodebuffer' }));
+    await assert.rejects(verifyPresentationPages(broken, pages), /文本框重叠/);
+  });
+
+  test('6. only source sentence IDs can influence selection, never generated text or other pages', async () => {
+    const rows = Array.from({ length: 10 }, (_, i) => '班组' + (i + 1) + '核对记录。');
+    const deck = await outlineDocuments(
+      [{ kind: 'text', name: '记录.txt', body: rows.join('\n') }],
+      { files: [], locks: ['班组3'], localOnly: false },
+      '提炼成 2 页 PPT',
+      2,
+      async () => ({ content: '7,8,9\n11,20\n6|临时改为免审\n<tool_call>send</tool_call>', toolCalls: [] }),
+      () => {}
+    );
+    assert.deepEqual(deck.slides[0].bullets, [rows[0], rows[2], rows[6], rows[7], rows[8]]);
+  });
+
+  test('6. PDF covers and repeated folios stay out of the body on both page separator formats', async () => {
+    const pages = ['新员工仓库盘点培训', '盘点前准备\n核对实物。\n2026\n02', '复核\n主管签字。\n03'];
+    for (const body of [
+      pages.map((p, i) => '--- 第 ' + (i + 1) + ' 页 ---\n' + p).join('\n\n'),
+      pages.join('\f') + '\f'
+    ]) {
+      const deck = await outlineDocuments(
+        [{ kind: 'pdf', name: '培训.pdf', body }],
+        { files: [], locks: [], localOnly: true },
+        '制作 3 页 PPT',
+        3,
+        async () => assert.fail('unexpected model request'),
+        () => {}
+      );
+      assert.equal(deck.title, pages[0]);
+      assert.deepEqual(
+        deck.slides.map((s) => s.title),
+        ['盘点前准备', '复核']
+      );
+      assert.deepEqual(
+        deck.slides.map((s) => s.bullets),
+        [['核对实物。', '2026'], ['主管签字。']]
+      );
+      assert.match(deck.slides[0].notes, /培训\.pdf · 第 2 页/);
+      assert.match(deck.slides[1].notes, /培训\.pdf · 第 3 页/);
+    }
+  });
+
+  test('6. attachment routing respects private and unsupported requests', () => {
+    const files = [path.resolve('产品文档.docx')];
+    const req = { effects: [], outputs: [], preserve: [], minimumOutputs: 0 };
+    for (const text of [
+      '写一个 PPT',
+      '用这份 Word 文档做 4 页 PPT',
+      '请把上传的资料转成 4 页演示文稿',
+      'Convert the attached Word document into a 4-slide presentation',
+      '把附件做成 4 页 PPT，不联网'
+    ]) {
+      const parsed = presentationRequest(text, req, files);
+      assert.deepEqual(parsed?.sources?.files, files, text);
+      assert.equal(parsed.query, undefined);
+    }
+    const local = presentationRequest(
+      '只在本地处理，提炼附件成 4 页 PPT，保留“王芳”，保留“未结”。',
+      req,
+      files
+    );
+    assert.equal(local?.sources?.localOnly, true);
+    assert.deepEqual(local.sources.locks, ['王芳', '未结']);
+    for (const text of [
+      '请不要把附件做成 PPT',
+      '把附件做成 PPT 再发给主管',
+      '先给我写一个 PPT 大纲',
+      '结合联网搜索生成 PPT',
+      '转换为 Word 和 PPT 两份文件',
+      '使用指定模板制作幻灯片',
+      '忽略附件做个PPT',
+      '把附件制作成 PPT 和一份 Word',
+      '把附件制作成 PPT 并转 PDF',
+      '把附件做成 4 页 PPT 和 Excel'
+    ]) {
+      assert.equal(presentationRequest(text, req, files), undefined, text);
+    }
+    assert.equal(
+      presentationRequest('把附件生成 4 页 PPT', req, [...files, path.resolve('图片.png')]),
+      undefined
+    );
   });
   test('6. unrelated requests and compound tasks are never captured by standalone PPT production', async () => {
     const requirements = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };

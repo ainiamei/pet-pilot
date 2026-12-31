@@ -17,7 +17,8 @@ const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
 buildSync({
   stdin: {
-    contents: "export { presentationRequest } from './src/main/agent/presentationTurn'; " +
+    contents: "export { outlineDocuments } from './src/main/agent/presentationOutline'; " +
+      "export { presentationRequest } from './src/main/agent/presentationTurn'; " +
       "export { requestSteering, readSteeringReceipt } from './src/main/agent/liveSteering'; " +
       "export { dispatchPrompt } from './src/main/agent/promptReceipt'; " +
       "export { resolveMentionInput } from './src/main/agent/contextMentions'; " +
@@ -25,7 +26,7 @@ buildSync({
       "export { chatTableRequest } from './src/main/agent/chatTableExport'; " +
       "export { chatMode } from './src/main/agent/queuedTurns'; " +
       "export { getSharedUndoLedger } from './src/main/store/undoLedger'; " +
-      "export { verifyTableWorkbook } from './src/main/office/officeFile'; " +
+      "export { verifyTableWorkbook, verifyPresentationPages } from './src/main/office/officeFile'; " +
       "export { parseTabLookup } from './src/main/agent/tabPageLookup'; " +
       "export { beginSnapshot, finishSnapshot, reviewSessionChange, restoreReviewFile } from './src/main/store/fileChanges'; " +
       "export { stopOfflineModels, offlineModelStatus } from './src/main/models/offlineModels'; " +
@@ -3605,7 +3606,9 @@ const server = createServer((request, response) => {
 
 require('./vision-context-turn.cjs')({ test, scratch, orchestrate });
 require('./ordered-lookup-turn.cjs')({ test, scratch, orchestrate });
-require('./presentation-turn.cjs')({test, scratch, orchestrate, inspectOfficeFile, patchOfficeFile, presentationRequest: require(bundle).presentationRequest});
+require('./presentation-turn.cjs')({test, scratch, orchestrate, inspectOfficeFile, patchOfficeFile,
+  verifyPresentationPages: require(bundle).verifyPresentationPages, outlineDocuments: require(bundle).outlineDocuments,
+  presentationRequest: require(bundle).presentationRequest});
 require('./output-content-turn.cjs')({ test, scratch, orchestrate });
 require('./steered-output-turn.cjs')({ test, scratch, orchestrate });
 require('./output-repair-guard.cjs')({ test, scratch, orchestrate });
