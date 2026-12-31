@@ -38,6 +38,13 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
         labels: ['一月', '二月', '三月', '四月'],
         values: [0, 32, -8, 21],
         format: '0'
+      },
+      {
+        kind: 'line',
+        name: '季度走势',
+        labels: ['一月', '二月', '三月'],
+        values: [0, 0.75, 0],
+        format: '0.00%'
       }
     ],
     slides: [
@@ -47,7 +54,12 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
         notes: '交接时核对批次与仓位。'
       },
       { title: '下月目标', bullets: ['分配验收责任人', '统一入库单格式'] },
-      { title: '月度结余', bullets: ['最高 · 二月', '32', '最低 · 三月', '-8'], source: '来源：测试.xlsx' }
+      { title: '月度结余', bullets: ['最高 · 二月', '32', '最低 · 三月', '-8'], source: '来源：测试.xlsx' },
+      {
+        title: '季度走势',
+        bullets: ['最高 · 二月', '75.00%', '最低 · 一月 等', '0.00%'],
+        source: '来源：测试.xlsx'
+      }
     ]
   });
   const message = {
@@ -137,6 +149,16 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
       await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
       await capture('figure');
     }
+    await key('ArrowRight');
+    await until(figure + "?.getAttribute('aria-label')?.includes('折线图')");
+    const below = await js(
+      'Array.from(' +
+        figure +
+        ".querySelectorAll('g circle'), c=>{const t=c.parentElement.querySelector('text');return Number(t.getAttribute('y'))>Number(c.getAttribute('cy'))})"
+    );
+    assert.deepEqual(below, [true, false, true]);
+    await key('ArrowLeft');
+    await until(figure + "?.getAttribute('aria-label')?.includes('柱状图')");
     await key('ArrowLeft');
     await until("el('dialog.slide-modal .slide-canvas').innerText.includes('下月目标')");
     await key('Escape');

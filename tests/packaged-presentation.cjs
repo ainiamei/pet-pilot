@@ -221,6 +221,12 @@ async function verifySelectedMetric(workbench, read, timeoutMs) {
   const expected = [0.75, 100 / 150, 0];
   const values = cache('val').map(Number);
   return {
+    endpointLabelClear:
+      nodes(parse(chart), 'dLbl').some(
+        (label) =>
+          nodes(label, 'idx')[0]?.getAttribute('val') === '2' &&
+          nodes(label, 'dLblPos')[0]?.getAttribute('val') === 'b'
+      ) && Number(nodes(parse(chart), 'min')[0]?.getAttribute('val')) < 0,
     selectedChartScope:
       source.equals(await read(file)) &&
       result.calls.map((c) => c.name).join('|') === 'read_file|export_office_document' &&

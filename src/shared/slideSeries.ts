@@ -10,11 +10,12 @@ export function chartValue(value: number, format: string): string {
   return currency + (percent ? value * 100 : value).toFixed(places) + (percent ? '%' : '');
 }
 
-/** Keep valley labels clear of the connecting lines in both renderers. */
+/** Face away from rising segments, including a one-sided minimum at either end. */
 export function labelBelow(values: number[], index: number) {
-  return (
-    index > 0 && index < values.length - 1 && values[index] < Math.min(values[index - 1], values[index + 1])
-  );
+  const value = values[index];
+  const left = values[index - 1] ?? value;
+  const right = values[index + 1] ?? value;
+  return value <= Math.min(left, right) && value < Math.max(left, right);
 }
 
 export function chartDomain(chart: SlideSeries) {

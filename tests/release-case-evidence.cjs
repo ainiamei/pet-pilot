@@ -46,6 +46,7 @@ const requiredEvidence = {
     'editableChartData',
     'formulaChartVerified',
     'selectedChartScope',
+    'endpointLabelClear',
     'unselectedDataExcluded',
     'repeatedDeckPreserved',
     'selectedBundled',

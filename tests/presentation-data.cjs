@@ -174,6 +174,44 @@ module.exports = ({
       assert(fs.readFileSync(file).equals(original));
     }
   });
+
+  test('6. line chart endpoint labels face away from the line with room above the category axis', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '折线端点.csv');
+    fs.writeFileSync(
+      file,
+      [
+        '月份,下行,上行,持平,回升,回落,负数',
+        '一月,75%,0%,0,0,8,-30',
+        '二月,66.67%,66.67%,0,0,0,-10',
+        '三月,0%,75%,0,8,0,-25'
+      ].join('\n')
+    );
+    const done = await ask(orchestrate(browser, [], { workspace }), file, '把附件做成 PPT，用折线图。');
+    assert.equal(done.runStatus, 'completed', done.content);
+    const [out] = done.artifacts;
+    const deck = await JSZip.loadAsync(fs.readFileSync(out));
+    const charts = Object.keys(deck.files)
+      .filter((n) => /^ppt\/charts\/chart\d+\.xml$/u.test(n))
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    assert.equal(charts.length, 6);
+    const expected = [[2], [0], [], [1], [1], [0, 2]];
+    for (const [idx, name] of charts.entries()) {
+      const chart = await content(deck, name);
+      const below = get(chart, 'dLbl')
+        .filter((label) => get(label, 'dLblPos')[0]?.getAttribute('val') === 'b')
+        .map((label) => Number(get(label, 'idx')[0].getAttribute('val')));
+      assert.deepEqual(below, expected[idx], name);
+      const axis = get(chart, 'valAx')[0];
+      const minimum = Number(get(axis, 'min')[0].getAttribute('val'));
+      const maximum = Number(get(axis, 'max')[0].getAttribute('val'));
+      const values = texts(get(chart, 'val')[0], 'v').map(Number);
+      for (const i of below) assert(values[i] - minimum >= (maximum - minimum) * 0.1, name);
+    }
+  });
+
   test('6. a valid formula is used instead of the wrong cached zero even without a sheet selector', async ({
     browser
   }) => {
