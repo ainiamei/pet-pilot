@@ -167,6 +167,8 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:entity-graph-delete-edge', params),
   addEntityGraphAlias: (params: { nodeId: string; alias: string }) =>
     ipcRenderer.invoke('pilot:entity-graph-add-alias', params),
+  previewPresentation: (params: import('../shared/presentation').PresentationTarget):
+    Promise<import('../shared/presentation').PresentationPreview> => ipcRenderer.invoke('pilot:preview-presentation', params),
   previewArtifactInline: (params: { sessionId: string; file: string }) =>
     ipcRenderer.invoke('pilot:preview-artifact-inline', params),
   getTelemetrySummary: () => ipcRenderer.invoke('pilot:telemetry-summary'),

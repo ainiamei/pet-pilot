@@ -572,6 +572,7 @@ async function check() {
   await runSuite('chat-progress', win, root, scratch, copied);
   await runSuite('chat-find', win, root, scratch);
   await runSuite('task-inbox-ui', win, root, scratch, copied);
+  await runSuite('presentation-preview', win, root, scratch, copied);
   await runSuite('task-results-ui', win, root, scratch, copied);
   await runSuite('visible-results', win, root, scratch);
   await runSuite('hunk-approval-ui', win, root, scratch, copied);

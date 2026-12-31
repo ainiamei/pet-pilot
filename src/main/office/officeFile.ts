@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import JSZip from 'jszip';
+import type { SlideDeck } from '../../shared/presentation';
+import { slideContent } from './slideContent';
 
 type Format = 'xlsx' | 'docx' | 'pptx';
 type CellValue = string | number | boolean | null;
@@ -42,6 +44,8 @@ function make(parent: Element, local: string): Element {
     parent.prefix ? parent.prefix + ':' + local : local);
 }
 
+const previewBudgets = new WeakMap<JSZip, number>();
+
 async function readXml(zip: JSZip, entry: string, root?: string): Promise<Document> {
   const file = zip.file(entry);
   if (!file) throw new Error(`文件缺少 ${entry}。`);
@@ -51,7 +55,9 @@ async function readXml(zip: JSZip, entry: string, root?: string): Promise<Docume
     const source = file.nodeStream('nodebuffer');
     source.on('data', (part: Buffer) => {
       size += part.length;
-      if (size > MAX_XML) {
+      const remaining = previewBudgets.get(zip);
+      if (remaining !== undefined) previewBudgets.set(zip, remaining - part.length);
+      if (size > MAX_XML || (remaining !== undefined && remaining < part.length)) {
         source.pause();
         reject(new Error('Office 文件的内部 XML 超过处理上限。'));
         return;
@@ -91,12 +97,13 @@ async function parts(zip: JSZip, main: string, doc: Document, tag: string, type:
   });
 }
 
-async function openPackage(file: string) {
+async function openPackage(file: string, snapshot?: Buffer) {
   const format = officeFormat(file);
   if (!format) throw new Error('支持标准 .xlsx、.docx 和 .pptx 文件。');
-  const info = await stat(file);
-  if (!info.isFile() || info.size > MAX_PACKAGE) throw new Error('Office 文件不可用或超过 80 MB。');
-  const zip = await JSZip.loadAsync(await readFile(file));
+  const info = snapshot ? undefined : await stat(file);
+  if ((info && !info.isFile()) || (info?.size ?? snapshot?.length ?? 0) > MAX_PACKAGE) throw new Error('Office 文件不可用或超过 80 MB。');
+  const zip = await JSZip.loadAsync(snapshot ?? await readFile(file));
+  if (snapshot && format === 'pptx') previewBudgets.set(zip, MAX_XML);
   if (Object.keys(zip.files).length > 6000) throw new Error('Office 文件部件过多。');
   const [main, root] = MAIN_PARTS[format];
   const types = await readXml(zip, '[Content_Types].xml', 'Types');
@@ -244,6 +251,41 @@ function paragraphText(node: Element) {
   return nodes(node, 't').filter((text) => text.namespaceURI === node.namespaceURI);
 }
 
+/** Read linked slide parts in presentation order. Never execute a document or fetch external resources. */
+export async function readPresentation(file: string, snapshot: Buffer): Promise<SlideDeck> {
+  const { format, doc, members, zip } = await openPackage(file, snapshot);
+  if (format !== 'pptx' || !members.length || members.length > 64) throw new Error('无法预览该演示文稿。');
+  const size = nodes(doc, 'sldSz')[0];
+  const width = Number(size?.getAttribute('cx'));
+  const height = Number(size?.getAttribute('cy'));
+  if (!(width > 0 && height > 0 && width / height >= 0.5 && width / height <= 4)) throw new Error('画布尺寸无效。');
+  const slides: SlideDeck['slides'] = [];
+  let remaining = 240_000;
+  for (const member of members) {
+    const slide = await readXml(zip, member.file, 'sld');
+    const text = paragraphs(slide, 'pptx').map(p => paragraphText(p).map(t => t.textContent ?? '').join(''));
+    const relPath = path.posix.join(path.posix.dirname(member.file), '_rels', path.posix.basename(member.file) + '.rels');
+    let notes = '';
+    if (zip.file(relPath)) {
+      const refs = nodes(await readXml(zip, relPath, 'Relationships'), 'Relationship');
+      const link = refs.find(r => r.getAttribute('Type')?.endsWith('/notesSlide'));
+      const target = link?.getAttribute('Target');
+      if (target && !link?.getAttribute('TargetMode')) {
+        const name = path.posix.normalize(target.startsWith('/') ? target.slice(1) : path.posix.join(path.posix.dirname(member.file), target));
+        if (/^ppt\/notesSlides\/notesSlide\d+\.xml$/.test(name) && zip.file(name)) {
+          const part = await readXml(zip, name, 'notes');
+          const body = nodes(part, 'sp').filter(shape => nodes(shape, 'ph')[0]?.getAttribute('type') === 'body');
+          notes = body.flatMap(shape => nodes(shape, 't').map(n => n.textContent ?? '')).join('\n').trim();
+        }
+      }
+    }
+    remaining -= text.join('').length + notes.length;
+    if (remaining < 0 || text.length > 300) throw new Error('幻灯片内容过多。');
+    slides.push(slideContent(slide, text, notes, width, height));
+  }
+  return { aspect: width / height, slides };
+}
+
 /** Check the exporter’s own numbered PPTX parts before publishing the file. */
 export async function verifyPresentationPages(file: string, pages: { text: string[]; notes?: string }[]) {
   const { format, zip, members } = await openPackage(file);
@@ -298,8 +340,8 @@ export async function readOfficeBody(file: string, limit: number): Promise<strin
   return lines.join('\n');
 }
 
-export async function inspectOfficeFile(file: string, query: { sheet?: string; range?: string; slide?: number; start?: number; limit?: number } = {}) {
-  const { format, zip, doc, members } = await openPackage(file);
+export async function inspectOfficeFile(file: string, query: { sheet?: string; range?: string; slide?: number; start?: number; limit?: number } = {}, snapshot?: Buffer) {
+  const { format, zip, doc, members } = await openPackage(file, snapshot);
   const start = Math.max(1, Math.trunc(query.start || 1));
   const limit = Math.min(150, Math.max(1, Math.trunc(query.limit || 50)));
   if (format === 'xlsx') {
@@ -411,10 +453,17 @@ function replaceParagraph(node: Element, edit: TextEdit) {
   }
 }
 
-export async function patchOfficeFile(input: string, output: string, rawEdits: unknown, signal?: AbortSignal) {
+export interface OfficePatchGuard {
+  source: Buffer;
+  check(input: string, output: string): void;
+  verify(staged: string): Promise<void>;
+}
+
+export async function patchOfficeFile(input: string, output: string, rawEdits: unknown, signal?: AbortSignal, guard?: OfficePatchGuard) {
   if (officeFormat(input) !== officeFormat(output)) throw new Error('输出须与原文件格式一致。');
   if (!Array.isArray(rawEdits) || !rawEdits.length || rawEdits.length > 100) throw new Error('需要 1 至 100 个编辑操作。');
-  const { format, zip, doc, main, members } = await openPackage(input);
+  guard?.check(input, output);
+  const { format, zip, doc, main, members } = await openPackage(input, guard?.source);
   const changed = new Map<string, Document>();
   const load = async (part: string, root: string) => {
     let current = changed.get(part);
@@ -469,12 +518,17 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
   }
   for (const [part, xml] of changed) zip.file(part, serialize.serializeToString(xml));
   signal?.throwIfAborted();
-  await mkdir(path.dirname(output), { recursive: true });
+  if (guard) guard.check(input, output);
+  else await mkdir(path.dirname(output), { recursive: true });
   const staged = path.join(path.dirname(output), `.petpilot-${randomUUID()}${path.extname(output)}`);
   try {
-    await writeFile(staged, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), { flag: 'wx' });
+    const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+    guard?.check(input, output);
+    await writeFile(staged, buffer, { flag: 'wx' });
     await validateOfficeFile(staged);
+    await guard?.verify(staged);
     signal?.throwIfAborted();
+    guard?.check(input, output);
     await link(staged, output);
   } finally {
     await rm(staged, { force: true }).catch(() => {});

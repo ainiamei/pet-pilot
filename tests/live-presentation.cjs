@@ -45,6 +45,31 @@ module.exports = async function checkLivePresentation({
       assert(slide.paragraphs.length >= (i === 1 ? 1 : 3));
       console.log(i, slide.paragraphs[0].text.slice(0, 80));
     }
+    if (!process.env.INTOVO_PPT_PROMPT || process.env.INTOVO_PPT_REVISE) {
+      const bytes = fs.readFileSync(file);
+      const edit = (await task.run('auto', '把第2页的标题改成「盘点前的三项准备」，保留原稿。')).messages.at(
+        -1
+      );
+      console.log(
+        'Edit',
+        edit.runStatus,
+        edit.durationMs,
+        edit.usage?.totalTokens,
+        edit.toolCalls?.map((c) => [c.name, c.status]),
+        edit.content.slice(0, 160)
+      );
+      assert.equal(edit.runStatus, 'completed');
+      const [copy] = edit.artifacts;
+      assert.notEqual(copy, file);
+      assert(fs.readFileSync(file).equals(bytes));
+      assert.equal((await inspectOfficeFile(copy, { slide: 2 })).paragraphs[0].text, '盘点前的三项准备');
+      assert.equal((await inspectOfficeFile(copy)).slideCount, read.slideCount);
+      const preview = (await task.run('auto', '预览刚才的 PPT 第2页')).messages.at(-1);
+      assert.deepEqual(preview.artifacts, [copy]);
+      assert.equal(preview.presentationFiles[0].slide, 2);
+      assert.equal(preview.toolCalls?.length ?? 0, 0);
+      console.log('Preview', preview.runStatus, preview.durationMs);
+    }
     if (process.env.INTOVO_PPT_OUTPUT)
       fs.copyFileSync(file, process.env.INTOVO_PPT_OUTPUT, fs.constants.COPYFILE_EXCL);
   } finally {

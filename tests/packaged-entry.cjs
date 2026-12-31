@@ -488,15 +488,25 @@ test('packaged release requires evidence of an exact archive jump and one submis
   const mixed = lookups[1];
   const documentFirst = { ...secondUsage, firstTokenMs: 3200 };
   mixed.metrics = { ...metrics, documentFirst };
+  const slides = cases.find((row) => row.id === 'bundled-presentation');
+  Object.assign(slides, { route: 'bundled', status: 'completed', task: true });
   const output = cases.find((row) => row.id === 'output-content-repair');
   Object.assign(output, { route: 'api-fixture', status: 'completed', task: true });
-  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: lookups.length + 1 };
+  const summary = { attempts: cases.length, passed: cases.length, taskAttempts: lookups.length + 2 };
   const check = () =>
     verifyReleaseCases(
       { cases, summary },
       'workbench-archive,workbench-branch,bundled-local-lookup,bundled-mixed-evidence,output-content-repair'
     );
   check();
+  for (const key of requiredEvidence[slides.id]) {
+    delete slides.evidence[key];
+    assert.throws(check, new RegExp(slides.id + '[.]' + key));
+    slides.evidence[key] = true;
+  }
+  slides.status = 'answered';
+  assert.throws(check, /bundled-presentation[.]status/);
+  slides.status = 'completed';
   for (const key of requiredEvidence[output.id]) {
     delete output.evidence[key];
     assert.throws(check, new RegExp(output.id + '[.]' + key));

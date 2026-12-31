@@ -1,0 +1,215 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import type {
+  PresentationPreview as Preview,
+  PresentationTarget,
+  SlideContent,
+  SlideDeck
+} from '../../../shared/presentation';
+import { WorkbenchIcon } from '../WorkbenchIcon';
+import './presentationPreview.css';
+
+function SlideCanvas({ aspect, slide }: { aspect: number; slide: SlideContent }) {
+  if (slide.textOnly)
+    return (
+      <div className="slide-text-view">
+        <span>文字预览 · 图表和图片请查看原文件</span>
+        {slide.paragraphs.map((line, index) => (
+          <p key={index}>{line}</p>
+        ))}
+      </div>
+    );
+  return (
+    <div className="slide-canvas" style={{ aspectRatio: aspect, backgroundColor: slide.background }}>
+      {slide.blocks.map((block, i) => (
+        <span
+          key={i}
+          aria-hidden={!block.text}
+          style={{
+            left: block.x * 100 + '%',
+            top: block.y * 100 + '%',
+            width: block.width * 100 + '%',
+            height: block.height * 100 + '%',
+            color: block.color,
+            backgroundColor: block.background,
+            fontWeight: block.bold ? 700 : 400,
+            fontSize: block.size * 100 + 'cqw',
+            textAlign: block.align,
+            justifyContent: block.vertical
+          }}
+        >
+          {block.text}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+interface Props extends PresentationTarget {
+  initialSlide?: number;
+  onEdit: (prompt: string) => void;
+}
+
+function SlideReader({
+  deck,
+  file,
+  initialSlide,
+  onEdit
+}: { deck: SlideDeck } & Pick<Props, 'file' | 'initialSlide' | 'onEdit'>) {
+  const [index, setIndex] = useState((initialSlide ?? 1) - 1);
+  const [expanded, setExpanded] = useState(false);
+  const [notes, setNotes] = useState(false);
+  const modal = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (expanded) modal.current?.showModal();
+  }, [expanded]);
+  const count = deck.slides.length;
+  const slide = deck.slides[index];
+  const title = file.split(/[\\/]/).pop() || '演示文稿';
+  const move = (value: number) => setIndex(Math.max(0, Math.min(count - 1, value)));
+  const navigate = (event: KeyboardEvent) => {
+    if (
+      event.target instanceof HTMLSelectElement ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return;
+    if (event.key === 'ArrowLeft') move(index - 1);
+    else if (event.key === 'ArrowRight') move(index + 1);
+    else if (event.key === 'Home') move(0);
+    else if (event.key === 'End') move(count - 1);
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  if (!slide) return <p role="status">无法打开指定页。</p>;
+  const view = (large: boolean) => (
+    <section className="slide-reader" onKeyDown={navigate} aria-label={title + ' 幻灯片预览'} tabIndex={0}>
+      <header>
+        <span className="slide-type" aria-hidden="true">
+          P
+        </span>
+        <strong title={title}>{title}</strong>
+        {large ? (
+          <button type="button" aria-label="关闭大图" onClick={() => modal.current?.close()}>
+            <WorkbenchIcon name="close" />
+          </button>
+        ) : (
+          <button type="button" title="放大预览" aria-label="放大预览" onClick={() => setExpanded(true)}>
+            <WorkbenchIcon name="popup" />
+          </button>
+        )}
+      </header>
+      <SlideCanvas slide={slide} aspect={deck.aspect} />
+      <div className="slide-tools">
+        <div className="slide-pages">
+          <button type="button" aria-label="上一页" disabled={index === 0} onClick={() => move(index - 1)}>
+            <WorkbenchIcon name="back" />
+          </button>
+          <select
+            aria-label="跳至幻灯片"
+            value={index}
+            onChange={(event) => move(Number(event.target.value))}
+          >
+            {deck.slides.map((_, i) => (
+              <option key={i} value={i}>
+                {i + 1} / {count}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            aria-label="下一页"
+            disabled={index === count - 1}
+            onClick={() => move(index + 1)}
+          >
+            <WorkbenchIcon name="forward" />
+          </button>
+        </div>
+        <div className="slide-actions">
+          {slide.notes && (
+            <button type="button" aria-expanded={notes} onClick={() => setNotes(!notes)}>
+              备注 <WorkbenchIcon name={notes ? 'up' : 'down'} />
+            </button>
+          )}
+          {!slide.textOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                if (large) modal.current?.close();
+                onEdit('修改《' + title + '》第 ' + (index + 1) + ' 页，');
+              }}
+            >
+              <WorkbenchIcon name="edit" />
+              修改此页
+            </button>
+          )}
+        </div>
+      </div>
+      <span className="slide-announce" aria-live="polite">
+        第 {index + 1} 页，共 {count} 页。{slide.paragraphs[0]}
+      </span>
+      {notes && slide.notes && (
+        <div className="slide-notes" tabIndex={0} aria-label="演讲者备注">
+          {slide.notes}
+        </div>
+      )}
+    </section>
+  );
+  return (
+    <>
+      {view(false)}
+      <dialog
+        className="slide-modal"
+        ref={modal}
+        aria-label={'放大预览 ' + title}
+        onClose={() => setExpanded(false)}
+      >
+        {expanded && view(true)}
+      </dialog>
+    </>
+  );
+}
+
+export function PresentationPreview(props: Props) {
+  const { sessionId, messageId, file } = props;
+  const [result, setResult] = useState<Preview>();
+  const container = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let active = true;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting) || !active) return;
+        observer.disconnect();
+        void window.pilotAPI
+          .previewPresentation({ sessionId, messageId, file })
+          .then((response: Preview) => {
+            if (active) setResult(response);
+          })
+          .catch(() => {
+            if (active) setResult({ ok: false, message: '预览暂时不可用，请在本地查看。' });
+          });
+      },
+      { rootMargin: '200px' }
+    );
+    if (container.current) observer.observe(container.current);
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [sessionId, messageId, file]);
+  return (
+    <div className="slide-preview" ref={container}>
+      {!result ? (
+        <div role="status" className="slide-loading">
+          正在读取演示文稿…
+        </div>
+      ) : result.ok ? (
+        <SlideReader {...props} deck={result.deck} />
+      ) : (
+        <p role="status">{result.message}</p>
+      )}
+    </div>
+  );
+}

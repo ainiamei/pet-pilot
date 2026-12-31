@@ -9,6 +9,7 @@ import { parseChangeSelection, parseChangeTarget } from '../../shared/fileReview
 import { parseForkRequest } from '../../shared/conversationBranch';
 import { detailUnavailable, isTerminalDetailTarget } from '../../shared/terminalDetail';
 import { parseSourceRequest } from '../../shared/sourceReference';
+import { previewPresentation } from '../office/presentationFiles';
 import { accessSource } from '../agent/sourceReferences';
 
 export interface SessionIpcStoreLike extends Pick<
@@ -51,6 +52,7 @@ export const SESSION_IPC_CHANNELS = [
   'pilot:set-session-goal',
   'pilot:reveal-artifact',
   'pilot:preview-generated-image',
+  'pilot:preview-presentation',
   'pilot:read-terminal-detail',
   'pilot:preview-source',
   'pilot:reveal-source',
@@ -67,6 +69,24 @@ export const SESSION_IPC_CHANNELS = [
 export function registerSessionIpc(deps: SessionIpcDeps): void {
   const ipc = deps.ipc || ipcMain;
   const reveal = deps.revealFile || ((file: string) => shell.showItemInFolder(file));
+
+  ipc.handle('pilot:preview-presentation', (event, raw: unknown) => {
+    if (
+      deps.canManageSessions?.(event) &&
+      raw &&
+      typeof raw === 'object' &&
+      'sessionId' in raw &&
+      typeof raw.sessionId === 'string' &&
+      'messageId' in raw &&
+      typeof raw.messageId === 'string' &&
+      'file' in raw &&
+      typeof raw.file === 'string' &&
+      /\.pptx$/i.test(raw.file)
+    ) {
+      return previewPresentation(deps.store.getSession(raw.sessionId), raw.messageId, raw.file);
+    }
+    return { ok: false, message: '请在工作台预览已交付的演示文稿。' };
+  });
 
   ipc.handle('pilot:read-terminal-detail', (event, raw: unknown) => {
     if (deps.canManageSessions?.(event) && isTerminalDetailTarget(raw)) {

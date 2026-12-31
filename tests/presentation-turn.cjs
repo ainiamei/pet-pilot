@@ -280,6 +280,125 @@ module.exports = ({
       global.fetch = realFetch;
     }
   });
+  test('6. slide edits and previews follow actual chat deliveries without another model call', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const run = orchestrate(browser, [text], { workspace });
+    const start = (await run.run('auto', prompt)).messages.at(-1);
+    assert.equal(start.presentationFiles?.length, 1);
+    const [src] = start.artifacts;
+    const before = fs.readFileSync(src);
+    const edited = (await run.run('auto', '把第2页的标题改成「本月交付情况」，保留原稿。')).messages.at(-1);
+    assert.equal(edited.runStatus, 'completed', JSON.stringify([edited.content, edited.toolCalls]));
+    const [copy] = edited.artifacts;
+    assert.notEqual(src, copy);
+    assert(before.equals(fs.readFileSync(src)));
+    assert.deepEqual(
+      edited.toolCalls.map((c) => [c.name, c.args.action, c.status]),
+      [
+        ['office_file', 'inspect', 'done'],
+        ['office_file', 'patch', 'done']
+      ]
+    );
+    assert.equal((await inspectOfficeFile(copy, { slide: 2 })).paragraphs[0].text, '本月交付情况');
+    const preview = (await run.run('auto', '预览刚才的 PPT 第2页')).messages.at(-1);
+    assert.equal(preview.runStatus, 'completed', preview.content);
+    assert.deepEqual(preview.artifacts, [copy]);
+    assert.equal(preview.presentationFiles[0].slide, 2);
+    assert.equal(preview.toolCalls?.length ?? 0, 0);
+  });
+  test('6. a page selected in chat stays bound to that delivery across revisions and filename collisions', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [text], { workspace });
+    const run = async (request) => (await task.run('auto', request)).messages.at(-1);
+    const first = await run(prompt);
+    const [src] = first.artifacts;
+    const before = fs.readFileSync(src);
+    const title = await run('修改《运营月报.pptx》第 2 页，标题改成「修订后的进度」');
+    assert.equal(title.runStatus, 'completed', title.content);
+    const changed = await run('修改《运营月报.pptx》第 2 页，把「华东区域如期交付」改成「东部已经验收」');
+    assert.equal(changed.runStatus, 'completed', changed.content);
+    assert.deepEqual(changed.artifacts, [path.join(workspace, '运营月报-修订-2.pptx')]);
+    const page = async (file) => (await inspectOfficeFile(file, { slide: 2 })).paragraphs.map((p) => p.text);
+    assert.deepEqual((await page(changed.artifacts[0])).slice(0, 3), [
+      '交付进度',
+      '东部已经验收',
+      '华北区域等待验收'
+    ]);
+    assert.deepEqual((await page(title.artifacts[0])).slice(0, 2), ['修订后的进度', '华东区域如期交付']);
+    assert(before.equals(fs.readFileSync(src)));
+    const missing = await run('预览第8页');
+    assert.notEqual(missing.runStatus, 'completed');
+    assert.match(missing.content, /4 页/);
+  });
+  test('6. rewriting one slide exposes only its text and rejects unsupported metrics before retry', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    let attempts = 0;
+    const draft = (messages, tools) => {
+      assert.deepEqual(tools, []);
+      assert.match(messages.at(-1).content, /华东区域/);
+      assert.doesNotMatch(messages.at(-1).content, /下月安排|说明验收责任人/);
+      return ++attempts === 1 ? '华东完成90%\n华北待验收' : '华东如期交付\n华北待验收';
+    };
+    const task = orchestrate(browser, [text, draft, draft], { workspace });
+    const [src] = (await task.run('auto', prompt)).messages.at(-1).artifacts;
+    const before = fs.readFileSync(src);
+    const result = (await task.run('auto', '把第2页改得更简洁')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(attempts, 2);
+    const [copy] = result.artifacts;
+    const page = await inspectOfficeFile(copy, { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(0, 3).map((p) => p.text),
+      ['交付进度', '华东如期交付', '华北待验收']
+    );
+    const zip = await JSZip.loadAsync(fs.readFileSync(copy));
+    assert.match(await zip.file('ppt/notesSlides/notesSlide2.xml').async('string'), /说明验收责任人/);
+    assert(before.equals(fs.readFileSync(src)));
+  });
+  test('6. version changes, duplicate matches and occupied output paths never publish a revision', async ({
+    browser
+  }) => {
+    for (const scenario of ['replaced', 'raced', 'occupied', 'ambiguous']) {
+      const workspace = folder();
+      const output = path.join(workspace, '运营月报-修订.pptx');
+      const src = path.join(workspace, '运营月报.pptx');
+      const replace = () => {
+        fs.renameSync(src, src + '.bak');
+        fs.copyFileSync(src + '.bak', src);
+      };
+      const task = orchestrate(browser, [text], {
+        workspace,
+        onPresenceChange: ({ statusText }) => {
+          if (!statusText?.includes('正在核对修改内容')) return;
+          if (scenario === 'occupied') fs.writeFileSync(output, 'occupied');
+          if (scenario === 'raced') replace();
+        }
+      });
+      const first = (await task.run('auto', prompt)).messages.at(-1);
+      assert.equal(first.runStatus, 'completed');
+      const before = fs.readFileSync(src);
+      if (scenario === 'replaced') replace();
+      const result = (
+        await task.run(
+          'auto',
+          scenario === 'ambiguous' ? '把第2页的「区域」改成「区」' : '把第2页标题改成「新标题」'
+        )
+      ).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed', scenario + result.content);
+      assert(!result.artifacts?.length);
+      assert(result.toolCalls?.every((c) => c.name === 'office_file'));
+      assert(before.equals(fs.readFileSync(src)));
+      if (scenario === 'occupied') assert.equal(fs.readFileSync(output, 'utf8'), 'occupied');
+      else assert(!fs.existsSync(output));
+      if (scenario === 'raced') assert(fs.existsSync(src + '.bak'));
+    }
+  });
   test('6. missing research is visible, no bogus search citations or empty success', async ({ browser }) => {
     const workspace = folder();
     const task = orchestrate(browser, [text], { workspace });

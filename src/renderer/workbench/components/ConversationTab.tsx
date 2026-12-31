@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { BranchLinks, BranchOrigin } from './ConversationBranches';
 import { editableMessage, visiblePrompt } from '../../../shared/conversationBranch';
+import { PresentationPreview } from './PresentationPreview';
 import { ConversationOptions } from './ConversationOptions';
 import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorkerStatus, ToolCallEntry } from '../../../shared/types';
 import { useComposerMentions } from './ComposerMentions';
@@ -895,6 +896,13 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                       }}
                     />
                   ))}
+                {desktopAvailable && msg.presentationFiles?.filter(item => msg.artifacts?.includes(item.file)).map(item =>
+                  <PresentationPreview key={currentSession.id + msg.id + item.file + item.version.digest}
+                    file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide}
+                    onEdit={prefix => {
+                      updateDraft(current => ({ prompt: prefix + current.prompt.replace(/^修改《[^》]+\.pptx》第 \d+ 页，/iu, ''), error: '' }));
+                      composerInput.current?.focus();
+                    }} />)}
                 {desktopAvailable && Boolean(msg.artifacts?.length) && (
                   <div className="chat-artifact-links" aria-label="交付文件">
                     {msg.artifacts?.map((file) => <React.Fragment key={file}><button type="button" className="btn btn-ghost"

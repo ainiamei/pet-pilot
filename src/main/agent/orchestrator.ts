@@ -3,6 +3,8 @@ import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
+import { PresentationRevision, presentationFollowUp, selectedSlides } from './presentationRevision';
+import { rememberPresentation } from '../office/presentationFiles';
 import { PresentationTurn, presentationRequest } from './presentationTurn';
 import { runWorkbookTurn } from './workbookTurn';
 import type { PageRequest } from './tabLookupIntent';
@@ -947,6 +949,11 @@ export class AgentOrchestrator {
     const simpleRead = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
       !params.research && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
       !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched;
+    const followUp = simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted && !params.attachments?.length &&
+      !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'computer_use' || mode === 'chat')
+      ? presentationFollowUp(session, params.prompt) : undefined;
+    const slides = followUp && ('error' in followUp || followUp.instruction.kind === 'preview' ||
+      (mode !== 'chat' && !session.checkpoint)) ? followUp : undefined;
     const literalQuestion = simpleRead && !params.attachments?.length && isLiteralQuestion(params, resolveTyped);
     const lookup = simpleRead && !session.checkpoint && !session.tabHandoffOrigin &&
       (mode === 'auto' || mode === 'chat' || mode === 'safe_code') ? delimitedImageLookup(params, resolveTyped) : undefined;
@@ -971,7 +978,7 @@ export class AgentOrchestrator {
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
-    const chatOnly = !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const chatOnly = !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || !!terminalRead || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
@@ -1086,7 +1093,7 @@ export class AgentOrchestrator {
     // A side question must not discard a form recovery or file review.
     const keepCheckpoint = !resume && !priorTabTask && session.checkpoint &&
       (savingTable || (pageLookup && (!session.checkpoint.pageLookupOrigin || session.checkpoint.pageExport)));
-    if (!resume && !chatOnly && !imagePreview && !priorTabTask && !keepCheckpoint) {
+    if (!resume && !chatOnly && !imagePreview && !slides && !priorTabTask && !keepCheckpoint) {
       session.plan = [];
       delete session.checkpoint;
     }
@@ -1224,7 +1231,7 @@ export class AgentOrchestrator {
     this.activeAbort = abortController;
     this.activeSessionId = session.id;
     this.activeExecutionId = assistantMsg.executionId;
-    if (!savingTable && !chatOnly && !imageRequest && !imagePreview && !searchRequest && !isolated && mode !== 'deep_research') {
+    if (!slides && !savingTable && !chatOnly && !imageRequest && !imagePreview && !searchRequest && !isolated && mode !== 'deep_research') {
       this.onHideTransientUi?.();
       this.startShakeMonitor();
     }
@@ -1694,6 +1701,28 @@ export class AgentOrchestrator {
         this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
         return session;
       }
+      if (slides && ('error' in slides || slides.instruction.kind === 'preview')) {
+        if ('error' in slides) {
+          assistantMsg.content = slides.error;
+          assistantMsg.runStatus = 'answered';
+        } else {
+          try {
+            const { deck } = await selectedSlides(session.workspaceDir, slides);
+            abortController.signal.throwIfAborted();
+            assistantMsg.artifacts = [slides.source.file];
+            assistantMsg.presentationFiles = [{ ...slides.source, slide: slides.slide }];
+            assistantMsg.content = '《' + path.basename(slides.source.file) + '》第 ' + slides.slide +
+              ' 页，共 ' + deck.slides.length + ' 页。' + (slides.source.provisional ? '资料时效性仍需核对。' : '');
+            assistantMsg.runStatus = 'completed';
+          } catch (error) {
+            abortController.signal.throwIfAborted();
+            assistantMsg.content = error instanceof Error ? error.message : '无法预览这份演示文稿。';
+            assistantMsg.runStatus = 'needs_verification';
+          }
+        }
+        this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+        return session;
+      }
       if (imagePreview) {
         const file = selectGeneratedImage(session.messages, imagePreview);
         if (!file) {
@@ -1785,9 +1814,12 @@ export class AgentOrchestrator {
       if (!isolated && params.remote) this.browserEngine.disconnectExternalBrowser();
       if (!planModeActive && pinnedProfile && this.browserEngine.getState().profile !== pinnedProfile) await this.browserEngine.switchProfile(pinnedProfile);
       // A plan describes future deliverables. Capture their baselines only in the approved execution.
+      // A named slide selection identifies the protected input. Only a newly verified copy is a delivery.
+      const requirementPrompt = slides && 'source' in slides
+        ? original.content.replace('《' + path.basename(slides.source.file) + '》', '演示文稿') : original.content;
       const requirements: TaskRequirements = planModeActive
         ? { outputs: [], minimumOutputs: 0, preserve: [], effects: [] }
-        : checkpoint.requirements ?? await captureTaskRequirements(original.content, session.workspaceDir, session.currentCwd, settings.memories);
+        : checkpoint.requirements ?? await captureTaskRequirements(requirementPrompt, session.workspaceDir, session.currentCwd, settings.memories);
       checkpoint.requirements = requirements;
       const textDelivery = new TextDeliveryReview(session.workspaceDir);
       if (!resume) textDelivery.observe(requirements);
@@ -2062,7 +2094,10 @@ export class AgentOrchestrator {
         !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
         allowedTools.has('export_office_document') && ['auto', 'background', 'computer_use'].includes(mode)
         ? presentationRequest(original.content, requirements) : undefined;
-      let deck = deckRequest ? new PresentationTurn(deckRequest) : undefined;
+      let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
+          !initialChecks.length && allowedTools.has('office_file')
+        ? new PresentationRevision(session.workspaceDir, slides)
+        : deckRequest ? new PresentationTurn(deckRequest) : undefined;
       const toolHint = recheck ? '' : intentGuidance(intent, availableTools);
 
       const platformName =
@@ -2881,7 +2916,7 @@ ${session.rollingSummary}` });
           } else if (budgetCheck.exceeded) {
             streamRes = reviewWithoutModel(budgetCheck.summary);
           } else if (deck) {
-            assistantMsg.routeBadge = 'PowerPoint 制作';
+            assistantMsg.routeBadge = deck instanceof PresentationRevision ? 'PowerPoint 修改' : 'PowerPoint 制作';
             streamRes = await deck.next(assistantMsg.toolCalls ?? [], session.currentCwd || session.workspaceDir,
               allowedTools.has('web_search_and_read'), (system, content) => steering.infer((signal) =>
                 this.modelRouter.streamChatWithTools(activeAiConfig, [
@@ -2895,6 +2930,9 @@ ${session.rollingSummary}` });
                 const budget = evaluateSessionBudget(session!.tokenStats, activeAiConfig.sessionBudgetUsd);
                 if (budget.exceeded) throw new Error(budget.summary);
               });
+            if (deck instanceof PresentationRevision && deck.delivered) {
+              observation.observeNewOutputs(session.workspaceDir, [{ type: 'file_output', path: deck.delivered, baseline: null }], true);
+            }
           } else if (editRecovery?.stop) {
             projectRetryBlocked = true;
             streamRes = reviewWithoutModel(editRecovery.instruction);
@@ -3297,7 +3335,7 @@ ${session.rollingSummary}` });
               }
             } else {
               if (!results.includes(false)) results.push(false);
-              const failure = assistantMsg.toolCalls?.find(call => call.name === 'export_office_document' && call.status === 'error');
+              const failure = assistantMsg.toolCalls?.find(call => (call.name === 'export_office_document' || call.name === 'office_file') && call.status === 'error');
               assistantMsg.content = failure?.result || '没有核实到本轮导出的 PowerPoint 文件。';
             }
           }
@@ -4129,6 +4167,8 @@ ${session.rollingSummary}` });
                   saveCheckpoint(undefined, undefined, undefined, true);
                 },
                 verifyRevision,
+                presentationSource: deck instanceof PresentationRevision ? deck.snapshot : undefined,
+                officePatchGuard: deck instanceof PresentationRevision ? deck.guard : undefined,
                 verifyNewFile: pendingContent
                   ? (file) => {
                     pendingContent?.verify(tc.name, file, cwd);
@@ -4609,6 +4649,9 @@ ${session.rollingSummary}` });
                   (tc.name !== 'office_file' || mutating)) {
                 const newArts = [...(typeof file === 'string' ? [file] : []), ...extraArtifacts];
                 assistantMsg.artifacts = [...new Set([...(assistantMsg.artifacts ?? []), ...newArts])].slice(-12);
+                if ((tc.name === 'office_file' || tc.name === 'export_office_document') && typeof file === 'string' && /\.pptx$/i.test(file)) {
+                  rememberPresentation(session, assistantMsg, file, deck instanceof PresentationRevision ? deck.slide : undefined, deck?.incomplete);
+                }
                 if (tc.name === 'generate_image' && typeof file === 'string') {
                   const output = { type: 'file_output' as const, path: file, baseline: null };
                   checkpoint.fileOutputs!.push(output);

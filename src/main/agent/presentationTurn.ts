@@ -24,7 +24,10 @@ interface Reference {
   snippet: string;
   published?: string;
 }
-type Ask = (instructions: string, prompt: string) => Promise<LLMStreamResult | undefined>;
+export type PresentationWriter = (
+  instructions: string,
+  prompt: string
+) => Promise<LLMStreamResult | undefined>;
 
 const presentation = /(?:pptx?|power\s*point|演示文稿|幻灯片|演示稿|slide\s*deck|presentation|slides\b)/iu;
 const write =
@@ -38,7 +41,7 @@ const freshness =
 const controls =
   /<\/?(?:tool_call|function|parameter|think|script|system|assistant|tool_response)(?:\s|=|>)|<\|[^>]*\|>/i;
 
-function pageCount(prompt: string) {
+export function pageCount(prompt: string) {
   const n = prompt.match(
     /(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*(?:页|张(?:幻灯片|PPT)|[- ]?slides?\b)/iu
   )?.[1];
@@ -360,7 +363,7 @@ function parse(
   return { title, slides };
 }
 
-function call(name: string, args: unknown): LLMStreamResult {
+export function presentationCall(name: string, args: unknown): LLMStreamResult {
   return {
     content: '',
     usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
@@ -368,7 +371,7 @@ function call(name: string, args: unknown): LLMStreamResult {
   };
 }
 
-function outputName(title: string, cwd: string) {
+export function presentationName(title: string, cwd: string) {
   const safe = title
     .normalize('NFKC')
     .replace(/[^\p{L}\p{N}_（）() -]+/gu, ' ')
@@ -412,7 +415,7 @@ export class PresentationTurn {
     calls: ToolCallEntry[],
     cwd: string,
     searchAllowed: boolean,
-    ask: Ask,
+    ask: PresentationWriter,
     progress: (message: string) => void,
     recordRejected: (usage: LLMStreamResult['usage']) => void
   ): Promise<LLMStreamResult | undefined> {
@@ -420,7 +423,7 @@ export class PresentationTurn {
     const searched = calls.find((c) => c.name === 'web_search_and_read' && c.args.query === query);
     if (query && searchAllowed && !searched) {
       progress('正在查找公开资料…');
-      return call('web_search_and_read', { action: 'search', query, recent: true });
+      return presentationCall('web_search_and_read', { action: 'search', query, recent: true });
     }
     const evidence = query && searched?.status === 'done' ? references(String(searched.result), query) : [];
     const bound = evidence.filter((source) => source.published).slice(0, Math.min(5, (count ?? 7) - 1));
@@ -498,7 +501,7 @@ export class PresentationTurn {
         continue;
       }
       this.pages = draft.slides.length + 1;
-      this.output = file ?? outputName(draft.title, cwd);
+      this.output = file ?? presentationName(draft.title, cwd);
       this.evidenceMissing = current && !bound.length;
       progress('正在生成并回读 ' + this.pages + ' 页 PowerPoint…');
       const subtitle = bound.length
@@ -508,7 +511,7 @@ export class PresentationTurn {
             .sort()
             .at(-1)
         : undefined;
-      const step = call('export_office_document', {
+      const step = presentationCall('export_office_document', {
         ...draft,
         subtitle,
         format: 'pptx',

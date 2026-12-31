@@ -1,0 +1,137 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { buildSync } = require('esbuild');
+const { runTaskWorkbench } = require('./task-inbox-ui.cjs');
+
+module.exports = async function checkSlides(win, root, scratch, copied) {
+  const bundle = path.join(scratch, 'slides-ipc.cjs');
+  buildSync({
+    stdin: {
+      contents: [
+        "export {registerSessionIpc} from './src/main/ipc/sessionIpc';",
+        "export {writePresentation} from './src/main/export/presentationExporter';",
+        "export {rememberPresentation} from './src/main/office/presentationFiles';"
+      ].join('\n'),
+      resolveDir: root,
+      loader: 'ts'
+    },
+    outfile: bundle,
+    platform: 'node',
+    bundle: true,
+    external: ['electron']
+  });
+  const { registerSessionIpc, writePresentation, rememberPresentation } = require(bundle);
+  const file = path.join(scratch, '运营月报.pptx');
+  await writePresentation({
+    title: '运营月报',
+    markdown: '',
+    outputPath: file,
+    exclusive: true,
+    slides: [
+      {
+        title: '本月交付情况',
+        bullets: ['仓库新到一批钢材', '周一前完成入库复核'],
+        notes: '交接时核对批次与仓位。'
+      },
+      { title: '下月目标', bullets: ['分配验收责任人', '统一入库单格式'] }
+    ]
+  });
+  const message = {
+    id: 'delivered',
+    role: 'assistant',
+    runStatus: 'completed',
+    content: '已交付演示文稿。',
+    artifacts: [file],
+    createdAt: 2
+  };
+  const session = {
+    id: 'draft',
+    title: '运营分析',
+    workspaceDir: scratch,
+    currentCwd: scratch,
+    messages: [message],
+    screenActions: [],
+    fileDiffs: [],
+    createdAt: 1,
+    updatedAt: 2
+  };
+  rememberPresentation(session, message, file);
+  assert.equal(message.presentationFiles.length, 1);
+  const handlers = {};
+  const channel = 'pilot:preview-presentation';
+  const wc = win.webContents;
+  registerSessionIpc({
+    ipc: {
+      handle: (name, fn) => {
+        if (name === channel) handlers[name] = fn;
+      }
+    },
+    store: { getSession: (id) => (id === session.id ? session : undefined) },
+    canManageSessions: (event) => event.sender === wc && event.senderFrame === wc.mainFrame
+  });
+  const target = { file, sessionId: session.id, messageId: message.id };
+  assert.equal((await handlers[channel]({}, target)).ok, false);
+  const scenario = { sessions: [session], tasks: [], actions: [], handlers };
+  const capture = async (name) => {
+    if (process.env.INTOVO_PREVIEW_TEST_DIR) {
+      const image = await wc.capturePage();
+      fs.writeFileSync(path.join(process.env.INTOVO_PREVIEW_TEST_DIR, name + '.png'), image.toPNG());
+    }
+  };
+  await runTaskWorkbench(win, root, scratch, copied, scenario, async ({ js, until, key }) => {
+    const preview = "el('.slide-preview')";
+    const canvas = "el('.slide-preview .slide-canvas')";
+    const click = (selector) => js("el('.slide-preview " + selector + "').click()");
+    await until('!!' + canvas);
+    await until(canvas + ".innerText.includes('运营月报')");
+    assert(await js("el('.slide-pages button').disabled"));
+    assert.equal(await js(canvas + '.querySelectorAll("span").length'), 2);
+    await capture('cover');
+    await click('button[aria-label=下一页]');
+    await until(canvas + ".innerText.includes('本月交付情况')");
+    await click('.slide-actions button[aria-expanded]');
+    await until("el('.slide-notes').textContent.includes('仓位')");
+    await capture('body');
+    await click('button[aria-label=放大预览]');
+    await until("!!el('dialog.slide-modal[open] .slide-reader')");
+    await until("el('dialog.slide-modal .slide-reader').contains(document.activeElement)");
+    await key('ArrowRight');
+    await until("el('dialog.slide-modal .slide-canvas').innerText.includes('下月目标')");
+    await key('Escape');
+    await until("!el('dialog.slide-modal[open]')");
+    await js("el('.slide-reader').focus()");
+    await key('ArrowLeft');
+    await until(canvas + ".innerText.includes('本月交付情况')");
+    win.setContentSize(390, 744);
+    await until('window.innerWidth===390');
+    await js(preview + ".scrollIntoView({block:'center'})");
+    await until(preview + '.getBoundingClientRect().right<=innerWidth');
+    assert(await js("el('.slide-tools').scrollWidth<=el('.slide-tools').clientWidth"));
+    await capture('narrow');
+    await click('.slide-actions button:last-child');
+    await until(
+      "document.activeElement===el('.composer-textarea') && el('.composer-textarea').value==='修改《运营月报.pptx》第 2 页，这里保留未发送草稿'"
+    );
+    for (const args of [
+      { ...target, messageId: 'wrong' },
+      { ...target, sessionId: 'wrong' },
+      { ...target, file: bundle }
+    ]) {
+      assert.equal(
+        await js('window.pilotAPI.previewPresentation(' + JSON.stringify(args) + ').then(r=>r.ok)'),
+        false
+      );
+    }
+    fs.renameSync(file, file + '.old');
+    fs.copyFileSync(file + '.old', file);
+    assert.equal(
+      await js('window.pilotAPI.previewPresentation(' + JSON.stringify(target) + ').then(r=>r.ok)'),
+      false
+    );
+    win.setSize(980, 740);
+  });
+  console.log(
+    'PASS PowerPoint preview binds the delivered version, exposes editable text and notes, and retains drafts'
+  );
+};

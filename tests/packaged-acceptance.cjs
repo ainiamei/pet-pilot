@@ -18,6 +18,7 @@ const { verifyPatchResume } = require('./packaged-patch-resume.cjs');
 const { verifyProjectRepair } = require('./packaged-project-repair.cjs');
 const { verifyOutputContentRepair } = require('./packaged-output-content.cjs');
 const { verifyBranch } = require('./packaged-branch.cjs');
+const { verifyPresentation } = require('./packaged-presentation.cjs');
 const { verifyArchive } = require('./packaged-archive.cjs');
 const { verifyChatCopy } = require('./packaged-chat-copy.cjs');
 const { verifyChatFind } = require('./packaged-chat-find.cjs');
@@ -665,6 +666,10 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
       const reply = await run('请直接回答：17 加 15 等于多少？请只输出数字。');
       return { reply, evidence: { selectedBundled: reply.bundled, correct: /(?:^|\D)32(?:\D|$)/.test(reply.content),
         noFixtureApiCalls: fixture.counts().apiRequests === before } };
+    } },
+    { id: 'bundled-presentation', route: 'bundled', requireCompleted: true, async run() {
+      await cloud('bundled', '');
+      return verifyPresentation({ workbench, fixture, artifact, timeoutMs: config.timeoutMs });
     } },
     { id: 'bundled-local-lookup', route: 'bundled', async run() {
       await cloud('bundled', '');

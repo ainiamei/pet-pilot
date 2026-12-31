@@ -38,6 +38,17 @@ const requiredEvidence = {
     'findNavigated',
     'findClosed'
   ],
+  'bundled-presentation': [
+    'selectedBundled',
+    'singleExport',
+    'editablePages',
+    'previewOnRevisedPage',
+    'originalPreserved',
+    'onlyTitleChanged',
+    'singleRevision',
+    'sameChatWithoutInference',
+    'noProviderRequest'
+  ],
   'bundled-local-lookup': lookupEvidence,
   'bundled-mixed-evidence': [
     ...mixedEvidence,
@@ -267,6 +278,10 @@ function verifyReleaseCases({ cases, summary }, releaseCases) {
   for (const [id, checks] of Object.entries(requiredEvidence)) {
     for (const key of checks) assert.equal(byId.get(id)?.evidence?.[key], true, id + '.' + key);
   }
+  const presentation = byId.get('bundled-presentation');
+  assert.equal(presentation.route, 'bundled', presentation.id + '.route');
+  assert.equal(presentation.status, 'completed', presentation.id + '.status');
+  assert.equal(presentation.task, true, presentation.id + '.task');
   const repair = byId.get('output-content-repair');
   assert.equal(repair.route, 'api-fixture', repair.id + '.route');
   assert.equal(repair.status, 'completed', repair.id + '.status');

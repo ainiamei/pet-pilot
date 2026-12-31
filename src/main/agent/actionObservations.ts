@@ -75,6 +75,7 @@ export class ActionObservations {
     document: string; url: string; subjects: Set<string>; fields: ReadonlyMap<string, string | undefined>; focus?: string; at: number;
   };
   private desktopEvidence?: { front?: ObservedDesktopContext; background?: DesktopActionState['background']; at: number };
+  private readonly officeCopies = new Map<string, (target: string) => void>();
   private readonly requestedCreates = new Map<string, (target: string) => void>();
   private readonly files = new Map<string, { identity: string; at: number }>();
 
@@ -110,8 +111,8 @@ export class ActionObservations {
 
   // A prior successful delivery can require observation, even for an explicitly
   // named, brand-new file. Bind absence before inference, not on the model's say-so.
-  observeNewOutputs(workspace: string, outputs: readonly FileOutputCheck[]) {
-    if (this.resuming || !this.requires('file', 'write_file', {})) return;
+  observeNewOutputs(workspace: string, outputs: readonly FileOutputCheck[], officeCopy = false) {
+    if (this.resuming || !(officeCopy ? this.requires('file', 'office_file', { action: 'patch' }) : this.requires('file', 'write_file', {}))) return;
     for (const { path: file, baseline } of outputs) {
       if (baseline !== null) continue;
       const parent = path.dirname(file);
@@ -123,7 +124,7 @@ export class ActionObservations {
         const initial = statSync(parent, { bigint: true });
         if (!initial.isDirectory() || lstatSync(file, { throwIfNoEntry: false })) continue;
         const at = Date.now();
-        this.requestedCreates.set(file, (target) => {
+        (officeCopy ? this.officeCopies : this.requestedCreates).set(file, (target) => {
           try {
             const current = statSync(parent, { bigint: true });
             if (path.resolve(target) === file && recent(at) && realpathSync.native(parent) === directory &&
@@ -253,7 +254,9 @@ export class ActionObservations {
       if (!this.requires('file', name, args)) return;
       const files = fileTargets(name, args, cwd);
       for (const file of files) {
-        const guard = this.creationGuard(name, file);
+        const guard = name === 'office_file' && args.action === 'patch' && typeof args.outputPath === 'string' &&
+          path.resolve(cwd, args.outputPath) === file && typeof args.path === 'string' && path.resolve(cwd, args.path) !== file
+          ? this.officeCopies.get(file) : this.creationGuard(name, file);
         if (guard) {
           guard(file);
           continue;

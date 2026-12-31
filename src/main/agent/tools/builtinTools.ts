@@ -116,6 +116,8 @@ export interface ToolExecutionContext {
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
   observedBatchSubjects?: ReadonlyMap<string, string>;
+  presentationSource?: (input: string) => Buffer;
+  officePatchGuard?: import('../../office/officeFile').OfficePatchGuard;
   verifyNewFile?: (file: string) => void;
   verifyRevision?: (file: string) => void;
   verifyBrowserBinding?: () => Promise<BrowserActionBinding | undefined>;
@@ -1784,14 +1786,14 @@ export async function executeBuiltinTool(
           range: typeof args.range === 'string' ? args.range : undefined,
           slide: typeof args.slide === 'number' ? args.slide : undefined,
           start: Number(args.start), limit: Number(args.limit)
-        });
+        }, ctx.presentationSource?.(input));
         return { text: JSON.stringify(result), data: result };
       }
       if (args.action !== 'patch' || typeof args.outputPath !== 'string' || !args.outputPath.trim()) {
         throw new Error('修改 Office 文件需要指定新副本路径和编辑操作。');
       }
       const patchOut = resolvePath(args.outputPath);
-      const result = await patchOfficeFile(input, patchOut, args.edits, ctx.signal);
+      const result = await patchOfficeFile(input, patchOut, args.edits, ctx.signal, ctx.officePatchGuard);
       // The Office helper creates the output exclusively. Never claim a pre-existing file on failure.
       const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
       const transaction = ledger.recordCreatedFile(patchOut, `修改 Office 文档 ${path.basename(patchOut)}`, {

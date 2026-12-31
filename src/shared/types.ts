@@ -356,6 +356,7 @@ export interface ChatMessage {
   executionMode?: ExecutionMode;
   imagePrompt?: string;
   artifacts?: string[];
+  presentationFiles?: import('./presentation').PresentationFile[];
   toolCalls?: ToolCallEntry[];
   morningActions?: MorningBriefAction[];
   quickActions?: ChatQuickAction[];
