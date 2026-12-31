@@ -2258,7 +2258,9 @@ export class AgentOrchestrator {
       const sysPrompt = packedSys.prompt;
 
       let pending = turnHistory(session);
-      if (!discovery && !quoteOwners.size && (pending.length > 16 || pending.reduce((length, message) => length + message.content.length, 0) > 30000)) {
+      // Deck generation and edits use their own bounded input. A summary would
+      // delay local edits and send unrelated history before the selected slide.
+      if (!deck && !discovery && !quoteOwners.size && (pending.length > 16 || pending.reduce((length, message) => length + message.content.length, 0) > 30000)) {
         try {
           while (true) {
             const usage = await this.summarizeHistory(session, settings.ai, RECENT_MESSAGES + 2, abortController.signal);
@@ -2834,7 +2836,7 @@ ${session.rollingSummary}` });
         }
         const budgetCheck = evaluateSessionBudget(session.tokenStats, activeAiConfig.sessionBudgetUsd);
         const repairable = !discovery || project.canRepair(session);
-        const midCompact = budgetCheck.exceeded || !repairable || missingModel ? undefined : await autoCompactIfNeeded({
+        const midCompact = deck || budgetCheck.exceeded || !repairable || missingModel ? undefined : await autoCompactIfNeeded({
           messages: apiMessages,
           workspaceDir: session.workspaceDir,
           sessionId: session.id,

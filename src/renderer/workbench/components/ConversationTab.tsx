@@ -396,6 +396,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
   const lastBottom = useRef(0);
+  const releaseBottom = () => { lastBottom.current = 0; };
   const alignBottom = useCallback((viewport: HTMLDivElement) => {
     lastBottom.current = viewport.scrollHeight;
     viewport.scrollTop = lastBottom.current;
@@ -614,7 +615,10 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   useLayoutEffect(() => {
     const viewport = scroller.current;
     if (!viewport) return;
-    const observer = new ResizeObserver(followProgress);
+    const observer = new ResizeObserver(() => {
+      viewport.style.setProperty('--chat-height', viewport.clientHeight + 'px');
+      followProgress();
+    });
     observer.observe(viewport);
     return () => observer.disconnect();
   }, [followProgress]);
@@ -695,6 +699,9 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
       <LocatedTerminal.Provider value={find.terminalTarget}>
       <div ref={scroller}
         className="chat-scroll"
+        onWheelCapture={releaseBottom}
+        onPointerDownCapture={releaseBottom}
+        onKeyDownCapture={releaseBottom}
         onClick={(event) => {
           if (!event.detail || !(event.target instanceof Element)) return;
           const summary = event.target.closest('summary');
@@ -704,9 +711,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           const viewport = event.currentTarget;
           const bottom = viewport.scrollTop + viewport.clientHeight;
           const nearTail = viewport.scrollHeight - bottom <= 12;
-          // A composer resize can clamp scrollTop before the next message arrives.
-          // The delayed scroll event still points at the previous end of the chat.
-          if (!nearTail && followTail.current && Math.abs(bottom - lastBottom.current) <= 1) {
+          // Chromium can clamp scrollTop more than once before dispatching
+          // a single scroll event. Follow new content unless the reader intervened.
+          const samePage = Math.abs(bottom - lastBottom.current) < viewport.clientHeight;
+          if (!nearTail && followTail.current && lastBottom.current && samePage &&
+              viewport.scrollHeight > lastBottom.current) {
             followProgress();
             return;
           }

@@ -180,6 +180,33 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     await js(chat + ".style.removeProperty('padding-bottom');" + chat + ".style.removeProperty('height')");
     await settleScroll();
     assert(await js(atBottom), 'Follow through a return to the original composer height');
+    // Two rapid layout changes can restore the initial height before the pending
+    // scroll event is dispatched. The previous clamped position is still stale.
+    await js(`(() => {
+      const view = ${chat};
+      view.style.height = (view.clientHeight + 21) + 'px';
+      const requested = view.scrollTop;
+      view.style.paddingBottom = (parseFloat(getComputedStyle(view).paddingBottom) + 67) + 'px';
+      view.style.removeProperty('height');
+      return requested;
+    })()`);
+    await settleScroll();
+    assert(await js(atBottom), 'Coalesced resize events must keep the new revision in view');
+    await js(chat + ".style.removeProperty('padding-bottom')");
+    await settleScroll();
+    win.setContentSize(1180, 732);
+    await until('window.innerWidth===1180');
+    await settleScroll();
+    const visiblePage = `(() => {
+      const frame = ${chat}.getBoundingClientRect();
+      const page = el('[data-message-id=revision] .slide-canvas').getBoundingClientRect();
+      return page.top >= frame.top && page.bottom <= frame.bottom && page.width > 0;
+    })()`;
+    assert(await js(visiblePage), 'The delivered slide must be visible, including its title');
+    win.setContentSize(390, 744);
+    await until('window.innerWidth===390');
+    await settleScroll();
+
     await js(chat + '.scrollTop=0');
     await until("!!el('.chat-jump')");
     session.updatedAt++;

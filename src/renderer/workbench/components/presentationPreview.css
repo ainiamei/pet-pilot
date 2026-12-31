@@ -1,5 +1,6 @@
 .slide-preview {
-  max-width: 640px;
+  /* Leave room for the reader controls, revision summary and message actions. */
+  max-width: clamp(360px, calc((var(--chat-height, 640px) - 244px) * 16 / 9), 640px);
   width: 100%;
   margin-block: 12px;
   color: var(--text);

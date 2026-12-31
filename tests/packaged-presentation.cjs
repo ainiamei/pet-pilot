@@ -79,7 +79,10 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       updated +
       ".querySelector('.slide-canvas')?.innerText.includes(" +
       JSON.stringify(title) +
-      ')',
+      ') && ((slide) => { const frame = slide.closest(".chat-scroll").getBoundingClientRect(); ' +
+      'const rect = slide.getBoundingClientRect(); return rect.top >= frame.top && rect.bottom <= frame.bottom && rect.width > 0; })(' +
+      updated +
+      '.querySelector(".slide-canvas"))',
     'presentation_revision_preview'
   );
   const compare = updated + ".closest('.slide-preview').querySelector('.slide-compare')";

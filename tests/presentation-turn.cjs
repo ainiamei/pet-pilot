@@ -311,6 +311,30 @@ module.exports = ({
     assert.equal(preview.presentationFiles[0].slide, 2);
     assert.equal(preview.toolCalls?.length ?? 0, 0);
   });
+  test('6. repeated local slide edits never send old messages for summarization or stall at the history threshold', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const requests = [];
+    const respond = (messages) => {
+      requests.push(messages);
+      return requests.length === 1 ? text : '不应请求摘要';
+    };
+    const task = orchestrate(browser, Array(16).fill(respond), { workspace });
+    const original = (await task.run('auto', prompt)).messages.at(-1).artifacts[0];
+    const before = fs.readFileSync(original);
+    for (let i = 1; i <= 10; i++) {
+      const title = '第' + i + '次交付核对';
+      const revision = (
+        await task.run('auto', '修改《运营月报.pptx》第 2 页，标题改成「' + title + '」')
+      ).messages.at(-1);
+      assert.equal(revision.runStatus, 'completed', revision.content);
+      assert.equal((await inspectOfficeFile(revision.artifacts[0], { slide: 2 })).paragraphs[0].text, title);
+      assert.equal(requests.length, 1, 'Unexpected inference after revision ' + i);
+      assert.equal(task.session.rollingSummary, undefined);
+    }
+    assert(before.equals(fs.readFileSync(original)));
+  });
   test('6. a page selected in chat stays bound to that delivery across revisions and filename collisions', async ({
     browser
   }) => {
