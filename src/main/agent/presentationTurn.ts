@@ -828,9 +828,12 @@ export class PresentationTurn {
         const attempted = calls.find((call) => call.name === 'read_file' && call.args.path === pending);
         if (attempted) {
           const cause = typeof attempted.result === 'string' ? attempted.result : '';
-          const hint = /公式|含错误值|工作表|隐藏行|隐藏工作表|取消合并|普通数值|连续表格|百分比/.test(cause)
-            ? cause.slice(0, 135)
-            : '';
+          const hint =
+            /制图范围|制图字段|公式|含错误值|工作表|隐藏行|隐藏工作表|取消合并|普通数值|连续表格|百分比/.test(
+              cause
+            )
+              ? cause.slice(0, 135)
+              : '';
           throw Error('未能完整读取「' + path.basename(pending) + '」，未写入演示文稿。' + hint);
         }
         progress('正在读取「' + path.basename(pending) + '」…');
@@ -854,6 +857,7 @@ export class PresentationTurn {
         materials.series = draft.slides.map((s) => s.chart);
         const charts = materials.series.filter(Boolean).length;
         this.materialSummary =
+          draft.selectionSummary +
           (draft.recalculated ? '已在本机重算 ' + draft.recalculated + ' 个图表公式单元格。' : '') +
           '已核对 ' +
           charts +

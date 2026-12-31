@@ -189,6 +189,57 @@ async function verifyFormulaSlide(workbench, read, timeoutMs, revised = false) {
   return { verified, file: reply.artifacts[0], bytes };
 }
 
+async function verifySelectedMetric(workbench, read, timeoutMs) {
+  const file = path.join(workbench.workspace, '范围核验.xlsx');
+  const source = await formulaWorkbook();
+  await writeFile(file, source, { flag: 'wx' });
+  const result = await workbench.send(
+    '把「经营概览」工作表的 A1:C4 做成 PPT，以“月份”为横轴，只展示“完成率”，用折线图，不联网。',
+    'auto',
+    timeoutMs,
+    [file]
+  );
+  if (result.status !== 'completed' || result.artifacts.length !== 1)
+    throw Error('presentation_scope_delivery');
+  const bytes = await read(result.artifacts[0]);
+  const deck = await contents(bytes);
+  const zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
+  const charts = Object.keys(zip.files).filter((n) => /^ppt\/charts\/chart\d+\.xml$/u.test(n));
+  const books = Object.keys(zip.files).filter((n) => n.endsWith('.xlsx'));
+  if (charts.length !== 1 || books.length !== 1 || deck.length !== 2) throw Error('presentation_scope_parts');
+  const chart = await zip.file(charts[0]).async('string');
+  const data = await JSZip.loadAsync(await zip.file(books[0]).async('nodebuffer'), { checkCRC32: true });
+  const sheets = Object.keys(data.files).filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/u.test(n));
+  if (sheets.length !== 1) throw Error('presentation_scope_sheets');
+  const sheet = await data.file(sheets[0]).async('string');
+  const parse = (xml) => new DOMParser().parseFromString(xml, 'application/xml');
+  const nodes = (doc, name) => Array.from(doc.getElementsByTagNameNS('*', name));
+  const cache = (name) => nodes(nodes(parse(chart), name)[0], 'v').map((c) => c.textContent);
+  const cells = nodes(parse(sheet), 'c');
+  const numbers = cells.filter((c) => c.getAttribute('t') === 'n').map((c) => Number(c.textContent));
+  const labels = cells.filter((c) => /^A[2-4]$/u.test(c.getAttribute('r'))).map((c) => c.textContent);
+  const expected = [0.75, 100 / 150, 0];
+  const values = cache('val').map(Number);
+  return {
+    selectedChartScope:
+      source.equals(await read(file)) &&
+      result.calls.map((c) => c.name).join('|') === 'read_file|export_office_document' &&
+      cache('cat').join('|') === '1月|2月|3月' &&
+      labels.join('|') === '1月|2月|3月' &&
+      values.length === 3 &&
+      numbers.length === 3 &&
+      expected.every((n, i) => values[i] === n && numbers[i] === n) &&
+      deck[1].notes.includes('A2:A4 / C2:C4') &&
+      deck[1].notes.includes('C3 66.67%') &&
+      deck[1].notes.includes('本机重算'),
+    unselectedDataExcluded:
+      cells.length === 8 &&
+      !nodes(parse(sheet), 'f').length &&
+      chart.includes('完成率') &&
+      !/净收入|4月|99999/u.test(sheet + chart + JSON.stringify(deck))
+  };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -280,6 +331,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const data = await verifyDataSlide(workbench, read, timeoutMs);
   const formula = await verifyFormulaSlide(workbench, read, timeoutMs);
   const repeat = await verifyFormulaSlide(workbench, read, timeoutMs, true);
+  const selected = await verifySelectedMetric(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -288,6 +340,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
     evidence: {
       ...attachment,
       ...data,
+      ...selected,
       formulaChartVerified: formula.verified,
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),

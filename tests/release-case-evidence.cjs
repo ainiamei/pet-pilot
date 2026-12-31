@@ -45,6 +45,8 @@ const requiredEvidence = {
     'nativeDataChart',
     'editableChartData',
     'formulaChartVerified',
+    'selectedChartScope',
+    'unselectedDataExcluded',
     'repeatedDeckPreserved',
     'selectedBundled',
     'singleExport',

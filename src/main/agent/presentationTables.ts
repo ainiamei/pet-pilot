@@ -4,10 +4,17 @@ import { chartValue } from '../../shared/slideSeries';
 import { markdownTables } from '../export/markdownTables';
 import { classifyWorkbookCell, type WorkbookSheet } from '../export/spreadsheetWorkbook';
 import { readChartSheets } from '../office/officeFile';
+import {
+  columnName,
+  selectChartCells,
+  type ChartLocation,
+  type ChartSelection
+} from '../office/chartSelection';
 import type { CalculatedCell } from '../office/numericFormula';
 import type { SourceRequest } from './presentationSources';
 
 interface ChartSheet extends WorkbookSheet {
+  location?: ChartLocation;
   calculated?: Map<string, CalculatedCell>;
 }
 
@@ -56,8 +63,13 @@ function delimited(body: string, separator: string) {
   return rows;
 }
 
-export async function tableSource(name: string, bytes: Buffer, sheet?: string): Promise<TableSource> {
-  if (/\.xlsx$/i.test(name)) return { name, tables: await readChartSheets(bytes, sheet) };
+export async function tableSource(
+  name: string,
+  bytes: Buffer,
+  sheet?: string,
+  selection?: ChartSelection
+): Promise<TableSource> {
+  if (/\.xlsx$/i.test(name)) return { name, tables: await readChartSheets(bytes, sheet, selection) };
   const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   if (body.length > 120000) throw Error('表格过大，请缩小制图范围。');
   const tables = /\.(?:md|markdown)$/i.test(name)
@@ -65,6 +77,20 @@ export async function tableSource(name: string, bytes: Buffer, sheet?: string): 
     : [{ name: '', rows: delimited(body, /\.tsv$/i.test(name) ? '\t' : ',') }];
   if (!tables.length) throw Error('附件中没有可用于制图的表格。');
   return { name, tables };
+}
+
+function selectedTable(table: ChartSheet, selection?: ChartSelection): ChartSheet {
+  if (!selection || table.location) return table;
+  const cells = table.rows.flatMap((values, index) =>
+    values.map((text, col) => ({ text, row: index + 1, col: col + 1 }))
+  );
+  const { location, rows } = selectChartCells(
+    selection,
+    cells,
+    (entry) => entry,
+    (entry) => entry.text
+  );
+  return { name: table.name, rows: rows.map((row) => row.map((cell) => cell.text)), location };
 }
 
 function seriesFor(source: string, table: ChartSheet, requested: ChartKind) {
@@ -92,17 +118,19 @@ function seriesFor(source: string, table: ChartSheet, requested: ChartKind) {
     throw Error('首列需要唯一的短标签，请先分组并移除汇总行，避免重复计算。');
   const time = /年|月|日|时间|周|季度|日期|date|time|year|month|week|quarter/iu.test(header[0]);
   const kind = requested === 'auto' ? (time ? 'line' : 'column') : requested;
+  const firstRow = (table.location?.headerRow ?? 1) + 1;
+  const category = columnName(table.location?.columns[0] ?? 1);
   return header.slice(1).map((name, index) => {
-    const column = String.fromCharCode(66 + index);
+    const column = columnName(table.location?.columns[index + 1] ?? index + 2);
     if (name.length > 40) throw Error('请缩短「' + column + '」列标题。');
     const cells = data.map((row, i) => {
-      const computed = table.calculated?.get(column + (i + 2));
+      const computed = table.calculated?.get(column + (i + firstRow));
       const cell = computed
         ? { type: 'number' as const, ...computed }
         : classifyWorkbookCell(row[index + 1], name);
       if (cell.type !== 'number' || !Number.isFinite(cell.value) || Math.abs(cell.value) > 1e12)
         throw Error(
-          '「' + source + '」' + column + (i + 2) + ' 不是可核对的数值，请将单位移到表头并检查原表。'
+          '「' + source + '」' + column + (i + firstRow) + ' 不是可核对的数值，请将单位移到表头并检查原表。'
         );
       return cell;
     });
@@ -121,8 +149,8 @@ function seriesFor(source: string, table: ChartSheet, requested: ChartKind) {
     if (kind === 'pie' && (values.some((v) => v < 0) || !values.some((v) => v > 0) || values.length > 8))
       throw Error('饼图需要最多 8 个非负数，且总和大于零。可改用柱状图。');
     const series: SlideSeries = { kind, name, format, labels, values };
-    const recalculated = data.map((_, i) => table.calculated?.has(column + (i + 2)) ?? false);
-    return { source, column, series, time, recalculated };
+    const recalculated = data.map((_, i) => table.calculated?.has(column + (i + firstRow)) ?? false);
+    return { source, column, category, firstRow, series, time, recalculated };
   });
 }
 
@@ -136,9 +164,15 @@ function extremes(chart: SlideSeries) {
 }
 
 export function chartOutline(inputs: TableSource[], request: SourceRequest, count?: number) {
+  if (request.selection && (inputs.length !== 1 || inputs[0].tables.length !== 1))
+    throw Error('选择制图范围或字段时，请明确使用一张表格。');
   const metrics = inputs.flatMap((input) =>
     input.tables.flatMap((table) =>
-      seriesFor(input.name + (table.name ? ' · ' + table.name : ''), table, request.chart ?? 'auto')
+      seriesFor(
+        input.name + (table.name ? ' · ' + table.name : ''),
+        selectedTable(table, request.selection),
+        request.chart ?? 'auto'
+      )
     )
   );
   const title =
@@ -208,7 +242,7 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
     allocations[weights.indexOf(max)]++;
     chartPages++;
   }
-  for (const [index, { source, column, series, recalculated }] of metrics.entries()) {
+  for (const [index, { source, column, category, firstRow, series, recalculated }] of metrics.entries()) {
     const n = series.labels.length;
     const parts = allocations[index];
     for (let p = 0; p < parts; p++) {
@@ -219,27 +253,17 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
         labels: series.labels.slice(start, end),
         values: series.values.slice(start, end)
       };
-      const ref =
-        source +
-        ' · A' +
-        (start + 2) +
-        ':A' +
-        (end + 1) +
-        ' / ' +
-        column +
-        (start + 2) +
-        ':' +
-        column +
-        (end + 1);
+      const cells = (col: string) => col + (start + firstRow) + ':' + col + (end + firstRow - 1);
+      const ref = source + ' · ' + cells(category) + ' / ' + cells(column);
       const notes = chart.labels.map(
         (label, i) =>
-          'A' +
-          (i + start + 2) +
+          category +
+          (i + start + firstRow) +
           ' ' +
           label +
           ' · ' +
           column +
-          (i + start + 2) +
+          (i + start + firstRow) +
           ' ' +
           chartValue(chart.values[i], chart.format) +
           (recalculated[start + i] ? '（本机重算）' : '')
@@ -268,5 +292,16 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
   if (request.locks.some((lock) => !visible.some((line) => line.includes(lock))))
     throw Error('原表中未找到指定保留的内容，请核对附件。');
   const recalculated = metrics.reduce((n, m) => n + m.recalculated.filter(Boolean).length, 0);
-  return { title, slides, points, recalculated };
+  let selectionSummary = '';
+  if (request.selection) {
+    const { category, firstRow, series } = metrics[0];
+    const span = (column: string) => column + firstRow + ':' + column + (firstRow + series.labels.length - 1);
+    selectionSummary =
+      '已选 ' +
+      span(category) +
+      ' 作为分类，指标取自 ' +
+      metrics.map((m) => span(m.column)).join('、') +
+      '。';
+  }
+  return { title, slides, points, recalculated, selectionSummary };
 }

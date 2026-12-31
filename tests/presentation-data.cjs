@@ -39,6 +39,101 @@ module.exports = ({
     ).messages.at(-1);
   const query = '把附件 Excel 做成 4 页可编辑的 PPT，标题为「经营指标」，用折线图展示趋势，不联网。';
   const workbook = () => buildWorkbook([{ name: '月度数据', rows }]);
+  test('6. a requested metric is a real output boundary even when it depends on omitted formula columns', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '数据.xlsx');
+    const source = await formulaWorkbook();
+    fs.writeFileSync(file, source);
+    const reply = await ask(
+      orchestrate(browser, [], { workspace }),
+      file,
+      '把附件的「经营概览」工作表做成可编辑 PPT，只展示“完成率”，按月份画折线图，不联网。'
+    );
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.deepEqual(
+      reply.toolCalls.map((c) => c.name),
+      ['read_file', 'export_office_document']
+    );
+    assert.equal(reply.usage?.totalTokens ?? 0, 0);
+    const [out] = reply.artifacts;
+    const bytes = fs.readFileSync(out);
+    const { slides } = await readPresentation(out, bytes);
+    assert.equal(slides.length, 2, 'Only the selected metric may be published.');
+    const page = slides[1];
+    assert.equal(page.chart.name, '完成率');
+    assert.deepEqual(page.chart.values, [0.75, 100 / 150, 0, 1.05]);
+    assert.match(page.notes, /A2:A5 \/ C2:C5/);
+    assert.match(page.notes, /C3 66\.67%（本机重算）/);
+    assert.match(reply.content, /重算 4 个/);
+    assert.match(reply.content, /A2:A5.*C2:C5/);
+    assert.doesNotMatch(JSON.stringify(slides), /净收入|99999/);
+    const zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
+    const books = Object.keys(zip.files).filter((n) => /^ppt\/embeddings\/.*\.xlsx$/.test(n));
+    assert.equal(books.length, 1);
+    const book = await JSZip.loadAsync(await zip.file(books[0]).async('nodebuffer'));
+    const cells = get(await content(book, 'xl/worksheets/sheet1.xml'), 'c');
+    assert.deepEqual(
+      cells.filter((c) => c.getAttribute('t') === 'n').map((c) => Number(c.textContent)),
+      page.chart.values
+    );
+    assert(!cells.some((c) => c.textContent.includes('净收入')));
+    assert(fs.readFileSync(file).equals(source));
+  });
+
+  test('6. an offset Excel range binds a non-first category, metric order and original cell coordinates', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '门店.xlsx');
+    const zip = await JSZip.loadAsync(
+      await buildWorkbook([
+        {
+          name: '门店',
+          rows: [
+            ['说明', '不导出', '产品', '数据', '摘要', '备注'],
+            ['内部', '保密', '保密', '保密', '保密', '保密'],
+            ['记录', '负责人', '退货率', '月份', '净收入（万元）', '批注'],
+            ['01', '内部甲', '5%', '一月', '0', '不公开'],
+            ['02', '内部乙', '0%', '二月', '6', '不公开'],
+            ['03', '内部丙', '20%', '三月', '-3', '不公开'],
+            ['04', '内部合计', '25%', '合计', '3', '不公开']
+          ]
+        }
+      ])
+    );
+    const sheet = 'xl/worksheets/sheet1.xml';
+    const xml = await zip.file(sheet).async('string');
+    zip.file(
+      sheet,
+      xml
+        .replace(/<c r="B4"[^>]*>.*?<\/c>/u, '<c r="B4"><f>UNSUPPORTED(99)</f><v>1000</v></c>')
+        .replace(/<c r="E5"[^>]*>.*?<\/c>/u, '<c r="E5"><f>9+E6</f><v>99999</v></c>')
+    );
+    const source = await zip.generateAsync({ type: 'nodebuffer' });
+    fs.writeFileSync(file, source);
+    const result = await ask(
+      orchestrate(browser, [], { workspace }),
+      file,
+      '把 Excel 中的 B3:E6 做成 4 页 PPT，以“月份”为横轴，只展示“净收入（万元）”和“退货率”，用折线图。'
+    );
+    assert.equal(result.runStatus, 'completed', result.content);
+    const [out] = result.artifacts;
+    const deck = await readPresentation(out, fs.readFileSync(out));
+    assert.equal(deck.slides.length, 4);
+    const [income, rate] = deck.slides.slice(2);
+    assert.equal(income.chart.name, '净收入（万元）');
+    assert.deepEqual(income.chart.labels, ['一月', '二月', '三月']);
+    assert.deepEqual(income.chart.values, [0, 6, -3]);
+    assert.deepEqual(rate.chart.values, [0.05, 0, 0.2]);
+    assert.match(income.notes, /D4:D6 \/ E4:E6/);
+    assert.match(income.notes, /D5 二月 · E5 6（本机重算）/);
+    assert.match(rate.notes, /D4:D6 \/ C4:C6/);
+    assert.doesNotMatch(JSON.stringify(deck.slides), /负责人|内部甲|合计|不公开|99999/);
+    assert(fs.readFileSync(file).equals(source));
+  });
+
   test('6. formulas with missing or stale cached values are recalculated, including cross-sheet references', async ({
     browser
   }) => {
@@ -451,6 +546,124 @@ module.exports = ({
     assert(view.slides[2].chart.format.includes('¥'));
     assert.match(view.slides[2].notes, /¥0/);
   });
+
+  test('6. selected CSV fields keep original positions through chart pagination and never publish excluded cells', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '经营.csv');
+    const body = Array.from({ length: 23 }, (_, i) => ['内部' + i, i + 1 + '日', String(i - 2), '不展示']);
+    fs.writeFileSync(
+      file,
+      [['姓名', '日期', '件数', '备注'], ...body].map((row) => row.join(',')).join('\n')
+    );
+    const result = await ask(
+      orchestrate(browser, [], { workspace }),
+      file,
+      '把附件做成 PPT，以日期为横轴，只展示件数，不联网。'
+    );
+    assert.equal(result.runStatus, 'completed', result.content);
+    const [output] = result.artifacts;
+    const deck = await readPresentation(output, fs.readFileSync(output));
+    assert.deepEqual(
+      deck.slides.slice(1).flatMap((s) => s.chart.values),
+      body.map((row) => Number(row[2]))
+    );
+    assert.deepEqual(
+      deck.slides.slice(1).flatMap((s) => s.chart.labels),
+      body.map((row) => row[1])
+    );
+    assert(deck.slides.slice(1).every((s) => s.chart.kind === 'line'));
+    assert.match(deck.slides.at(-1).notes, /B24 23日 · C24 20/);
+    assert.doesNotMatch(JSON.stringify(deck.slides), /内部|姓名|不展示/);
+  });
+
+  test('6. qualified Excel addresses limit rows even with absolute references and a separate calculation sheet', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '数据.xlsx');
+    fs.writeFileSync(file, await formulaWorkbook());
+    const result = await ask(
+      orchestrate(browser, [], { workspace }),
+      file,
+      "把 Excel 的 '经营概览'!$A$1:$C$4 制作成 PPT，横轴为月份，指标为完成率。"
+    );
+    assert.equal(result.runStatus, 'completed', result.content);
+    const [out] = result.artifacts;
+    const deck = await readPresentation(out, fs.readFileSync(out));
+    assert.equal(deck.slides.length, 2);
+    assert.deepEqual(deck.slides[1].chart.labels, ['1月', '2月', '3月']);
+    assert.deepEqual(deck.slides[1].chart.values, [0.75, 100 / 150, 0]);
+    assert.match(result.content, /A2:A4.*C2:C4/);
+    assert.doesNotMatch(JSON.stringify(deck.slides), /4月|净收入/);
+  });
+
+  test('6. absolute bounds on pasted tables exclude total rows and retain source coordinates', async ({
+    browser
+  }) => {
+    const text = [
+      '把下面表格做成 PPT，用柱状图，范围 $B$1:$C$3。',
+      '|备注|省份|票数|',
+      '|---|---|---:|',
+      '|内部|江苏|13|',
+      '|外部|浙江|0|',
+      '|不用|总计|13|'
+    ].join('\n');
+    const run = orchestrate(browser, [], { workspace: folder() });
+    const done = (await run.run('auto', text)).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    assert.deepEqual(
+      done.toolCalls.map((c) => c.name),
+      ['export_office_document']
+    );
+    const [output] = done.artifacts;
+    const deck = await readPresentation(output, fs.readFileSync(output));
+    assert.equal(deck.slides.length, 2);
+    const page = deck.slides[1];
+    assert.deepEqual(page.chart.labels, ['江苏', '浙江']);
+    assert.deepEqual(page.chart.values, [13, 0]);
+    assert.match(page.notes, /B2:B3 \/ C2:C3/);
+  });
+
+  test('6. missing, ambiguous and out-of-bounds selections never fall back to all fields or cached data', async ({
+    browser
+  }) => {
+    const csv = '月份,销量,收入\n一月,4,5\n二月,3,4';
+    for (const [body, filter, reason] of [
+      [csv, '只展示“利润”', /利润.*表头/],
+      [csv, '只展示“销量”和“销量”', /重复/],
+      [csv, '以“销量”为横轴，只展示“销量”', /分类列/],
+      [csv, '范围 B1:C3，只展示“月份”', /月份.*表头/],
+      [csv, '数据区域 A1:C4', /制图范围/],
+      [csv, '范围 B3:A1', /制图范围/],
+      [csv, '范围 A1:AA3', /制图范围/],
+      [csv, '范围 A1:B2', /制图范围/],
+      [csv.replace('3,4', ',4'), '只展示“销量”', /B3/],
+      [csv.replace('销量,收入', '净额（元）,净额(元)'), '只展示“净额（元）”', /唯一匹配/],
+      [null, '只展示“完成率”', /工作表/],
+      [null, '指定「经营概览」工作表，只展示“完成率”', /公式/]
+    ]) {
+      const workspace = folder();
+      const file = path.join(workspace, body ? '数据.csv' : '数据.xlsx');
+      const source = body ? Buffer.from(body) : await formulaWorkbook({ firstFormula: 'B2+1' });
+      fs.writeFileSync(file, source);
+      const result = await ask(
+        orchestrate(browser, [], { workspace }),
+        file,
+        '把附件做成 PPT，' + filter + '，不联网。'
+      );
+      assert.notEqual(result.runStatus, 'completed', filter);
+      assert.match(result.content, reason, filter + ' ' + result.content);
+      assert.deepEqual(
+        result.toolCalls.map((c) => c.name),
+        ['read_file']
+      );
+      assert.deepEqual(fs.readdirSync(workspace), [path.basename(file)]);
+      assert(fs.readFileSync(file).equals(source));
+    }
+  });
+
   test('6. chart preparation rejects missing cells, invented pagination, invalid pie values, mixed units and cyclic formulas', async ({
     browser
   }) => {
@@ -496,6 +709,10 @@ module.exports = ({
       '读取附件做一份 PPT，只看第三列',
       '制作 PPT，使用堆叠柱状图',
       '做 PPT 再导出为 PDF',
+      '把附件做成 PPT，只展示“营收”，把结果发给团队',
+      '把附件做成 PPT，以“日期”为横轴，按“区域”筛选',
+      '把附件做成 PPT，范围 A1:B2 和 D5:G8',
+      '把附件做成 PPT，只展示“利润”和“营收”，再生成 Excel',
       '把附件制作成 PPT，不要图表'
     ]) {
       assert.equal(presentationRequest(prompt, req, files), undefined, prompt);

@@ -6,6 +6,7 @@ import JSZip from 'jszip';
 import type { SlideDeck, SlideSeries } from '../../shared/presentation';
 import { labelBelow } from '../../shared/slideSeries';
 import { calculatedCell, numericReader, SharedFormulas, type CalculatedCell, type NumericInput, type NumericSheets } from './numericFormula';
+import { selectChartCells, type ChartSelection } from './chartSelection';
 import { slideTextSize } from '../export/presentationLines';
 import { slideChart, slideContent } from './slideContent';
 
@@ -216,7 +217,7 @@ function cellValue(node: Element, shared: string[]): CellValue {
 }
 
 /** Read the requested chart ranges and evaluate numeric dependencies against the same snapshot. */
-export async function readChartSheets(snapshot: Buffer, selectedSheet?: string) {
+export async function readChartSheets(snapshot: Buffer, selectedSheet?: string, selection?: ChartSelection) {
   const { zip, doc, members } = await openPackage('source.xlsx', snapshot);
   if (!members.length || members.length > 16) throw Error('请选择包含 1 到 16 张数据表的工作簿。');
   const strings = await readStrings(zip);
@@ -280,18 +281,31 @@ export async function readChartSheets(snapshot: Buffer, selectedSheet?: string) 
   }
   if (selectedSheet && tabs.length !== 1)
     throw Error('找不到唯一的工作表「' + selectedSheet + '」，请核对表名。');
+  if (selection && tabs.length !== 1)
+    throw Error('请指定唯一的工作表后再选择制图范围或字段。');
   const calculate = numericReader(inputs);
   for (const { name, data } of tabs) {
     const rows: string[][] = [];
     const calculated = new Map<string, CalculatedCell>();
-    for (const entries of data) {
+    // Keep the entire formula dependency graph. Only render cells in the requested projection.
+    const projected = selection
+      ? selectChartCells(
+          selection,
+          data.flat(),
+          (entry) => entry.location,
+          ({ cell, computed }) => (computed ? '=' : String(cellValue(cell, strings) ?? ''))
+        )
+      : undefined;
+    const location = projected?.location;
+    const category = location?.columns[0] ?? 1;
+    for (const entries of projected?.rows ?? data) {
       const cells: string[] = [];
       for (const { location: { row: n, col, key }, cell, computed } of entries) {
         if (!computed && cell.getAttribute('t') === 'e')
           throw Error('「' + name + '」' + key + ' 含错误值，请核对原表。');
         let value: CellValue;
         if (computed) {
-          if (col === 1 || n === 1)
+          if (col === category || n === (location?.headerRow ?? 1))
             throw Error('「' + name + '」' + key + ' 的表头和分类请用文本代替公式。');
           try {
             value = calculate(name, key);
@@ -300,7 +314,7 @@ export async function readChartSheets(snapshot: Buffer, selectedSheet?: string) 
           }
         } else value = cellValue(cell, strings);
         if (value === null || value === '') continue;
-        if (n !== rows.length + 1 || col !== cells.length + 1 || col > 26 || n > 501)
+        if (!location && (n !== rows.length + 1 || col !== cells.length + 1 || col > 26 || n > 501))
           throw Error('请提供从 A1 起、无缺项的连续表格，每表最多 26 列、500 条数据。');
         let text = String(value).trim();
         if (typeof value === 'number') {
@@ -316,7 +330,7 @@ export async function readChartSheets(snapshot: Buffer, selectedSheet?: string) 
             if (!computed && Number(text.slice(0, -1) + 'e-2') !== value)
               throw Error('请将 ' + key + ' 的百分比转换成可精确表示的数值。');
           } else if ((style >= 14 && style <= 22) || /[yd]/i.test(code)) {
-            if (col !== 1 || !Number.isInteger(value) || value < (dates1904 ? 0 : 61) || value > 2957000)
+            if (col !== category || !Number.isInteger(value) || value < (dates1904 ? 0 : 61) || value > 2957000)
               throw Error('请将日期和时刻列转成可见文本后制图。');
             text = new Date(Date.UTC(dates1904 ? 1904 : 1899, dates1904 ? 0 : 11, dates1904 ? 1 : 30)
               + value * 86400000).toISOString().slice(0,10);
@@ -329,7 +343,7 @@ export async function readChartSheets(snapshot: Buffer, selectedSheet?: string) 
       }
       if (cells.length) rows.push(cells);
     }
-    sheets.push({ name, rows, calculated });
+    sheets.push({ name, rows, calculated, location });
   }
   return sheets;
 }
