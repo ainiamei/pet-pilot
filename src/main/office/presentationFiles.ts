@@ -14,7 +14,8 @@ export function rememberPresentation(
   message: ChatMessage,
   file: string,
   slide?: number,
-  provisional?: boolean
+  provisional?: boolean,
+  input?: PresentationFile
 ) {
   if (!/\.pptx$/i.test(file) || !path.isAbsolute(file)) return;
   try {
@@ -23,9 +24,26 @@ export function rememberPresentation(
     if (!info.isFile() || info.size > BigInt(maxBytes)) return;
     const version = captureFileVersion(file, undefined, info);
     if (!version.exists) return;
+    // Persist the source reference only. Reopen both verified versions when the user asks for a comparison.
+    const previous =
+      input &&
+      session.messages.find(
+        (candidate) =>
+          candidate.role === 'assistant' &&
+          candidate.id !== message.id &&
+          candidate.artifacts?.includes(input.file) &&
+          candidate.presentationFiles?.some(
+            (item) =>
+              item.file === input.file &&
+              item.version.identity === input.version.identity &&
+              item.version.digest === input.version.digest
+          )
+      );
+    const revisedFrom =
+      previous && input && slide ? { messageId: previous.id, file: input.file, slide } : undefined;
     message.presentationFiles = [
       ...(message.presentationFiles ?? []).filter((item) => item.file !== file),
-      { file, version, slide, provisional }
+      { file, version, slide, provisional, revisedFrom }
     ].slice(-12);
   } catch {
     // External and linked deliveries remain available through the normal file controls.

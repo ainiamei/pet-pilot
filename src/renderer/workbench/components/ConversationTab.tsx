@@ -903,7 +903,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   ))}
                 {desktopAvailable && msg.presentationFiles?.filter(item => msg.artifacts?.includes(item.file)).map(item =>
                   <PresentationPreview key={currentSession.id + msg.id + item.file + item.version.digest}
-                    file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide} onReady={followProgress}
+                    file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide} revisedFrom={item.revisedFrom} onReady={followProgress}
                     onEdit={prefix => {
                       updateDraft(current => ({ prompt: prefix + current.prompt.replace(/^修改《[^》]+\.pptx》第 \d+ 页，/iu, ''), error: '' }));
                       composerInput.current?.focus();

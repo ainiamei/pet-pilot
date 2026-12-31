@@ -193,6 +193,8 @@ module.exports = ({
       '基于附件制作 PPT',
       '帮我做 2 份 PPT',
       '生成 PPT 配上图表',
+      '请生成不超过 5 页的培训 PPT',
+      '请生成 5 页左右的培训 PPT',
       '帮我写一份上面的材料的PPT'
     ])
       assert.equal(presentationRequest(question, requirements), undefined, question);
@@ -293,6 +295,7 @@ module.exports = ({
     assert.equal(edited.runStatus, 'completed', JSON.stringify([edited.content, edited.toolCalls]));
     const [copy] = edited.artifacts;
     assert.notEqual(src, copy);
+    assert.deepEqual(edited.presentationFiles[0].revisedFrom, { file: src, messageId: start.id, slide: 2 });
     assert(before.equals(fs.readFileSync(src)));
     assert.deepEqual(
       edited.toolCalls.map((c) => [c.name, c.args.action, c.status]),
@@ -398,6 +401,141 @@ module.exports = ({
       else assert(!fs.existsSync(output));
       if (scenario === 'raced') assert(fs.existsSync(src + '.bak'));
     }
+  });
+  test('6. a rewrite must repair lost owners, qualifications and release conditions before a single write', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const before = [
+      '发现差异立即记录并上报主管确认原因。',
+      '未通过复核之前，严禁调整原始凭证。',
+      '预算上限为 1.5 万元，必须由王芳负责审核。'
+    ];
+    const bad = ['发现差异立即记录上报确认原因。', '通过复核后调整凭证。', '预算为1.5 万美元，由李明审核。'];
+    const good = [
+      '发现差异立即记录并上报主管确认原因',
+      '复核未通过前，严禁调整原始凭证',
+      '预算上限1.5万元，必须由王芳负责审核'
+    ];
+    const deck = text.replace(
+      '- 华东区域如期交付\n- 华北区域等待验收',
+      before.map((s) => '- ' + s).join('\n')
+    );
+    const input = prompt + ' 预算上限为 1.5 万元。';
+    let attempts = 0;
+    const draft = (messages, tools) => {
+      assert.deepEqual(tools, []);
+      assert.doesNotMatch(JSON.stringify(messages), /下月安排|仓库可优先/);
+      attempts++;
+      if (attempts === 1) return bad.join('\n');
+      assert.match(JSON.stringify(messages), /第 ?1 ?[条行]/);
+      return good.join('\n');
+    };
+    const task = orchestrate(browser, [deck, draft, draft], { workspace });
+    const initial = (await task.run('auto', input)).messages.at(-1);
+    assert.equal(initial.runStatus, 'completed', initial.content);
+    const [original] = initial.artifacts;
+    const snapshot = fs.readFileSync(original);
+    const result = (await task.run('auto', '把第2页正文改得更简洁')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 4).map((p) => p.text),
+      good
+    );
+    assert.equal(attempts, 2);
+    assert.equal(result.toolCalls.filter((c) => c.args.action === 'patch').length, 1);
+    assert(snapshot.equals(fs.readFileSync(original)));
+  });
+  test('6. do not invent operating quotas or ungrounded amounts in a new presentation', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const extra = ['抽查比例不低于五分之一', '专项经费为十五万元', '每月新增预算为 1200 元'];
+    const body = text.replace('## 交付进度', '## 交付进度\n' + extra.map((s) => '- ' + s).join('\n'));
+    const task = orchestrate(browser, [body, text], { workspace });
+    const result = (await task.run('auto', prompt)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, -1).map((p) => p.text),
+      ['华东区域如期交付', '华北区域等待验收']
+    );
+  });
+  test('6. keep a verified improvement when a second line loses a protected detail twice', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const body = text
+      .replace('华东区域如期交付', '华东区域按计划如期完成全部交付任务')
+      .replace('华北区域等待验收', '华北区域等待蓝色玻璃容器验收');
+    const task = orchestrate(
+      browser,
+      [body, '华东区域如期交付\n华北待验收', '华东已完成99%\n华北区域等待验收'],
+      { workspace }
+    );
+    const original = (await task.run('auto', prompt)).messages.at(-1);
+    const result = (await task.run('auto', '把第 2 页正文改得更简洁，保留「蓝色玻璃容器」')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(result.toolCalls.filter((call) => call.args.action === 'patch').length, 1);
+    assert.equal(result.presentationFiles[0].revisedFrom.messageId, original.id);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 3).map((row) => row.text),
+      ['华东区域如期交付', '华北区域等待蓝色玻璃容器验收']
+    );
+    assert.match(result.content, /1 条正文沿用原文/);
+  });
+  test('6. no copy or extra tools when all attempts violate a fact or request a nonexistent locked term', async ({
+    browser
+  }) => {
+    for (const missing of [true, false]) {
+      const workspace = folder();
+      let attempts = 0;
+      const body = text
+        .replace('华东区域如期交付', '华东项目由王芳负责')
+        .replace('华北区域等待验收', '未经批准不得付款');
+      const invalid = () => {
+        attempts++;
+        return '由李明负责\n批准后付款';
+      };
+      const task = orchestrate(browser, [body, invalid, invalid], { workspace });
+      const first = (await task.run('auto', prompt)).messages.at(-1);
+      const [file] = first.artifacts;
+      const baseline = fs.readFileSync(file);
+      const result = (
+        await task.run('auto', '第 2 页文字更简洁' + (missing ? '，保留「根本没有的词」' : ''))
+      ).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed', result.content);
+      assert.equal(attempts, missing ? 0 : 2);
+      assert(!result.artifacts?.length);
+      assert.deepEqual(
+        result.toolCalls.map((c) => [c.name, c.args.action]),
+        [['office_file', 'inspect']]
+      );
+      assert.deepEqual(
+        fs.readdirSync(workspace).filter((f) => f.endsWith('.pptx')),
+        [path.basename(file)]
+      );
+      assert(fs.readFileSync(file).equals(baseline));
+    }
+  });
+  test('6. keep stated limits in visible content even if a candidate substitutes another currency or reverses the limit', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const add = (value) =>
+      text.replace('## 交付进度', '## 交付进度\n- ' + value).replace('说明验收责任人', '预算不超过 1.5 万元');
+    const task = orchestrate(
+      browser,
+      [add('预算上限1.5 万美元'), add('经费预算下限为1.5万元'), add('经费预算上限为1.5万元')],
+      { workspace }
+    );
+    const result = (await task.run('auto', prompt + '预算不超过 1.5 万元。')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.equal(page.paragraphs[1].text, '经费预算上限为1.5万元');
+    assert.equal(result.toolCalls.filter((call) => call.name === 'export_office_document').length, 1);
   });
   test('6. missing research is visible, no bogus search citations or empty success', async ({ browser }) => {
     const workspace = folder();

@@ -43,6 +43,7 @@ const requiredEvidence = {
     'singleExport',
     'editablePages',
     'previewOnRevisedPage',
+    'comparedWithOriginal',
     'originalPreserved',
     'onlyTitleChanged',
     'singleRevision',

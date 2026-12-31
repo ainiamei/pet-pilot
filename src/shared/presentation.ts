@@ -6,6 +6,7 @@ export interface PresentationFile {
   version: FileVersionGuard;
   slide?: number;
   provisional?: boolean;
+  revisedFrom?: { messageId: string; file: string; slide: number };
 }
 
 export interface SlideBlock {

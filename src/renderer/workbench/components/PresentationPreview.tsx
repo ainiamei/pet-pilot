@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from
 import type {
   PresentationPreview as Preview,
   PresentationTarget,
+  PresentationFile,
   SlideContent,
   SlideDeck
 } from '../../../shared/presentation';
@@ -46,6 +47,7 @@ function SlideCanvas({ aspect, slide }: { aspect: number; slide: SlideContent })
 
 interface Props extends PresentationTarget {
   initialSlide?: number;
+  revisedFrom?: PresentationFile['revisedFrom'];
   onReady: () => void;
   onEdit: (prompt: string) => void;
 }
@@ -173,6 +175,93 @@ function SlideReader({
   );
 }
 
+type ComparisonProps = PresentationTarget & { original: NonNullable<PresentationFile['revisedFrom']> };
+interface SlideChange {
+  paragraph: number;
+  before: string;
+  after: string;
+}
+
+function ChangedText({ sessionId, messageId, file, original }: ComparisonProps) {
+  const [result, setResult] = useState<SlideChange[] | string>();
+  const list = useRef<HTMLDivElement>(null);
+  const { messageId: priorId, file: priorFile, slide } = original;
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      const [before, after]: [Preview, Preview] = await Promise.all([
+        window.pilotAPI.previewPresentation({ sessionId, messageId: priorId, file: priorFile }),
+        window.pilotAPI.previewPresentation({ sessionId, messageId, file })
+      ]);
+      if (!active) return;
+      if (!before.ok || !after.ok) {
+        setResult('原稿或修订版已不可用，请重新核对这两份文件。');
+        return;
+      }
+      const base = before.deck.slides[slide - 1]?.paragraphs;
+      const changed = after.deck.slides[slide - 1]?.paragraphs;
+      if (!base || !changed || base.length !== changed.length) {
+        setResult('页面结构不一致，无法逐条对照。');
+        return;
+      }
+      setResult(
+        base.flatMap((line, index) =>
+          line === changed[index] ? [] : [{ paragraph: index + 1, before: line, after: changed[index] }]
+        )
+      );
+    }
+    void load().catch(() => {
+      if (active) setResult('无法读取对照内容，请稍后重试。');
+    });
+    return () => {
+      active = false;
+    };
+  }, [sessionId, messageId, file, priorFile, priorId, slide]);
+
+  useLayoutEffect(() => {
+    const view = list.current;
+    if (result && view?.previousElementSibling === document.activeElement)
+      view.parentElement?.scrollIntoView({ block: 'nearest' });
+  }, [result]);
+  return (
+    <div className="slide-compare-body" ref={list} tabIndex={0} aria-label="本页文字对照">
+      {!result || typeof result === 'string' ? (
+        <p role="status">{result ?? '正在核对原稿与修订版…'}</p>
+      ) : !result.length ? (
+        <p role="status">本页文字没有变化。</p>
+      ) : (
+        <ol>
+          {result.map((item) => (
+            <li key={item.paragraph}>
+              <div>
+                <span>原文</span>
+                <del>{item.before}</del>
+              </div>
+              <div>
+                <span>改为</span>
+                <ins>{item.after}</ins>
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+function SlideComparison(props: ComparisonProps) {
+  const [open, setOpen] = useState(false);
+  const name = props.original.file.split(/[\\/]/).pop();
+  return (
+    <details className="slide-compare" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>
+        对照第 {props.original.slide} 页修改<span title={name}>{name}</span>
+      </summary>
+      {open && <ChangedText {...props} />}
+    </details>
+  );
+}
+
 export function PresentationPreview(props: Props) {
   const { sessionId, messageId, file } = props;
   const [result, setResult] = useState<Preview>();
@@ -211,7 +300,17 @@ export function PresentationPreview(props: Props) {
           正在读取演示文稿…
         </div>
       ) : result.ok ? (
-        <SlideReader {...props} deck={result.deck} />
+        <>
+          <SlideReader {...props} deck={result.deck} />
+          {props.revisedFrom && (
+            <SlideComparison
+              sessionId={sessionId}
+              messageId={messageId}
+              file={file}
+              original={props.revisedFrom}
+            />
+          )}
+        </>
       ) : (
         <p role="status">{result.message}</p>
       )}

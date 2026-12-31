@@ -11,7 +11,8 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
       contents: [
         "export {registerSessionIpc} from './src/main/ipc/sessionIpc';",
         "export {writePresentation} from './src/main/export/presentationExporter';",
-        "export {rememberPresentation} from './src/main/office/presentationFiles';"
+        "export {rememberPresentation} from './src/main/office/presentationFiles';",
+        "export {patchOfficeFile} from './src/main/office/officeFile';"
       ].join('\n'),
       resolveDir: root,
       loader: 'ts'
@@ -21,7 +22,7 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     bundle: true,
     external: ['electron']
   });
-  const { registerSessionIpc, writePresentation, rememberPresentation } = require(bundle);
+  const { registerSessionIpc, writePresentation, rememberPresentation, patchOfficeFile } = require(bundle);
   const file = path.join(scratch, '运营月报.pptx');
   await writePresentation({
     title: '运营月报',
@@ -137,14 +138,21 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     await key('Enter');
     await until("el('.composer-textarea').value===''");
     assert.deepEqual(sent, ['修改《运营月报.pptx》第 2 页，这里保留未发送草稿']);
+    const copy = path.join(scratch, '运营月报-修订.pptx');
+    await patchOfficeFile(file, copy, [
+      { slide: 2, paragraph: 1, from: '本月交付情况', to: '最新进度与交接安排' }
+    ]);
     const revision = {
       ...message,
       id: 'revision',
       executionId: 'slide-edit',
       createdAt: 4,
       content: '已保留原稿。',
-      presentationFiles: message.presentationFiles.map((item) => ({ ...item, slide: 2 }))
+      presentationFiles: undefined,
+      artifacts: [copy]
     };
+    rememberPresentation(session, revision, copy, 2, false, message.presentationFiles[0]);
+    assert.equal(revision.presentationFiles[0].revisedFrom.messageId, message.id);
     session.messages.push(
       { id: 'question', role: 'user', executionId: 'slide-edit', content: sent[0], createdAt: 3 },
       revision
@@ -161,12 +169,25 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     await until("el('[data-message-id=revision]').innerText.includes('备注已保留')");
     await js('new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))');
     assert.equal(await js(chat + '.scrollTop'), 0);
+    const compare = "el('[data-message-id=revision] .slide-compare')";
+    await js(compare + ".scrollIntoView({block:'center'});" + compare + ".querySelector('summary').focus()");
+    await key('Enter');
+    await until(compare + ".querySelector('ins')?.innerText==='最新进度与交接安排'");
+    assert.equal(await js(compare + ".querySelector('del').innerText"), '本月交付情况');
+    assert.equal(await js(compare + ".querySelectorAll('li').length"), 1);
+    assert(await js(compare + '.scrollWidth<=' + compare + '.clientWidth'));
+    await capture('review');
+    await key('Enter');
+    await until('!' + compare + '.open');
     fs.renameSync(file, file + '.old');
     fs.copyFileSync(file + '.old', file);
     assert.equal(
       await js('window.pilotAPI.previewPresentation(' + JSON.stringify(target) + ').then(r=>r.ok)'),
       false
     );
+    await key('Enter');
+    await until(compare + ".innerText.includes('不可用')");
+    assert.equal(await js(compare + ".querySelectorAll('del,ins').length"), 0);
     win.setSize(980, 740);
   });
   console.log(

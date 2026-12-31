@@ -4650,7 +4650,8 @@ ${session.rollingSummary}` });
                 const newArts = [...(typeof file === 'string' ? [file] : []), ...extraArtifacts];
                 assistantMsg.artifacts = [...new Set([...(assistantMsg.artifacts ?? []), ...newArts])].slice(-12);
                 if ((tc.name === 'office_file' || tc.name === 'export_office_document') && typeof file === 'string' && /\.pptx$/i.test(file)) {
-                  rememberPresentation(session, assistantMsg, file, deck instanceof PresentationRevision ? deck.slide : undefined, deck?.incomplete);
+                  const revision = deck instanceof PresentationRevision ? deck : undefined;
+                  rememberPresentation(session, assistantMsg, file, revision?.slide, deck?.incomplete, revision?.input);
                 }
                 if (tc.name === 'generate_image' && typeof file === 'string') {
                   const output = { type: 'file_output' as const, path: file, baseline: null };

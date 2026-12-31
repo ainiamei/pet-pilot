@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { TaskRequirements, ToolCallEntry } from '../../shared/types';
+import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { containsMemorySecret } from '../memory/memoryEngine';
 import type { LLMStreamResult } from './modelRouter';
 import { isFailoverWorthyError } from './costAndFailover';
@@ -103,7 +104,9 @@ export function presentationRequest(prompt: string, requirements: TaskRequiremen
     count !== undefined &&
     (count < 2 ||
       count > 32 ||
-      /不超过|以内|左右|至少|至多|含封面以外|不含封面|正文\s*\d+|至少|at least|at most/i.test(text))
+      /含封面以外|不含封面|正文\s*\d+|at least|at most|(?:至少|至多|不超过|最多|大约)\s*(?:写|生成|制作|包含)?\s*[一二两三四五六七八九十\d]+\s*(?:页|张)|(?:页|张(?:幻灯片|PPT))\s*(?:以内|左右)/iu.test(
+        text
+      ))
   )
     return;
   const topic = topicOf(text.replace(/\S+\.pptx\b/gi, ''));
@@ -196,7 +199,7 @@ function normalized(value: string) {
 function claims(value: string) {
   return Array.from(
     normalized(value).matchAll(
-      /(?:gpt|gemini|qwen|claude|llama|deepseek|kimi)[-]?(?:[a-z]+-)?\d+(?:\.\d+)*|\d+(?:\.\d+)?-?(?:%|倍|个百分点|毫秒|亿元|小时|分钟|万美元|万亿|亿个|美元|万字|万条)|[一二两三四五六七八九十百千万]+(?:倍|个百分点|毫秒|亿元)/gu
+      /(?:gpt|gemini|qwen|claude|llama|deepseek|kimi)[-]?(?:[a-z]+-)?\d+(?:\.\d+)*|\d+(?:\.\d+)?-?(?:毫秒|小时|分钟|万亿|亿个|万字|万条)|[一二两三四五六七八九十百千万]+毫秒/gu
     ),
     (m) => m[0]
   );
@@ -272,7 +275,11 @@ function parse(
   for (const [index, page] of slides.entries()) {
     const source = bound[index];
     const basis = normalized(prompt + ' ' + (source ? source.title + ' ' + source.snippet : ''));
+    const supported = new Set(
+      quantitativeClaims(prompt + ' ' + (source ? source.title + ' ' + source.snippet : ''))
+    );
     const unsupported = (text: string) =>
+      quantitativeClaims(text).some((value) => !supported.has(value)) ||
       claims(text).some((c) => {
         if (!/^\d/.test(c)) return !new RegExp(c.replaceAll('.', '\\.') + '(?![\\d.])', 'u').test(basis);
         const numeric = /^\d+(?:\.\d+)?/.exec(c)?.[0];
@@ -360,6 +367,12 @@ function parse(
         .filter(Boolean)
         .join('\n');
   }
+  const missing = missingFigure(prompt.replace(/[\p{L}\p{N}_.-]+\.pptx\b/giu, ''), [
+    title,
+    ...slides.flatMap((s) => [s.title, ...s.bullets])
+  ]);
+  if (missing)
+    throw Error('须在可见正文中准确保留用户提供的' + missing.limit + missing.figure + '和对应条件。');
   return { title, slides };
 }
 
@@ -440,7 +453,7 @@ export class PresentationTurn {
       pageTarget
         ? '共 ' + pageTarget + ' 页，封面 1 页，必须恰好 ' + (pageTarget - 1) + ' 个 ## 标题。'
         : '封面后写 6 页正文。',
-      '围绕主题和听众，先讲关键结论，再给具体原理、实例、局限和行动建议。不要占位符，不虚构事实、机构、数字、日期或来源。',
+      '围绕主题和听众，先讲关键结论，再给具体原理、实例、局限和行动建议。不要占位符，不虚构事实、机构、数字、日期或来源。没有依据时不要自行规定比例、金额或考核阈值。正文要原样写出用户提供的金额、百分比、上下限和单位。',
       '今天是 ' + new Date().toISOString().slice(0, 10) + '。',
       bound.length
         ? [

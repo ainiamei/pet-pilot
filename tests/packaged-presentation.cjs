@@ -82,6 +82,22 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ')',
     'presentation_revision_preview'
   );
+  const compare = updated + ".closest('.slide-preview').querySelector('.slide-compare')";
+  await wait('!!' + compare, 'presentation_source_link');
+  await workbench.evaluate(compare + ".querySelector('summary').click()");
+  const compared = await wait(
+    compare +
+      ".querySelector('del')?.innerText===" +
+      JSON.stringify(expected[1].paragraphs[0]) +
+      ' && ' +
+      compare +
+      ".querySelector('ins')?.innerText===" +
+      JSON.stringify(title) +
+      ' && ' +
+      compare +
+      ".querySelectorAll('li').length===1",
+    'presentation_wrong_comparison'
+  );
   const receipt = await workbench.evaluate(
     'window.pilotAPI.getInitState().then(({sessions})=>{const messages=sessions.find(s=>s.id===' +
       JSON.stringify(initial.sessionId) +
@@ -110,6 +126,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
         ) &&
         /盘点/.test(actual.flatMap((page) => page.paragraphs).join('')),
       previewOnRevisedPage: preview === true,
+      comparedWithOriginal: compared === true,
       originalPreserved:
         original !== copy && reply.artifacts.length === 1 && bytes.equals(await read(original)),
       onlyTitleChanged: titleChanged && JSON.stringify(actual) === JSON.stringify(expected),
