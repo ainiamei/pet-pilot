@@ -9,6 +9,39 @@ import { readPresentation } from './officeFile';
 const maxBytes = 12 * 1024 * 1024;
 const stale = '这份演示文稿已移动或发生变化，请重新添加文件。';
 
+/** Pin a single file chosen in this turn. An attachment never authorizes reading its siblings. */
+export function attachedPresentation(file: string, attachmentId: string): PresentationFile {
+  if (!path.isAbsolute(file) || !/\.pptx$/iu.test(file)) throw Error(stale);
+  const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!info?.isFile() || info.nlink !== 1n || info.size > BigInt(maxBytes))
+    throw Error('请添加一份不超过 12 MB 的普通 PPTX 文件，不支持快捷方式或链接。');
+  const version = captureFileVersion(file, undefined, info);
+  if (!version.exists) throw Error(stale);
+  return { file, version, attachmentId };
+}
+
+function pinnedInput(session: AgentSession, source: PresentationFile) {
+  const message = session.messages.find((m) => m.id === source.attachmentId);
+  if (
+    !message ||
+    message.role !== 'user' ||
+    message.inherited ||
+    message.attachments?.length !== 1 ||
+    message.attachments[0] !== source.file
+  )
+    return;
+  const original = message.presentationFiles?.find(
+    (p) => p.attachmentId === message.id && p.file === source.file
+  );
+  if (
+    original?.version.identity === source.version.identity &&
+    original?.version.digest === source.version.digest &&
+    original?.version.realPath === source.version.realPath &&
+    original?.version.size === source.version.size
+  )
+    return message;
+}
+
 export function rememberPresentation(
   session: AgentSession,
   message: ChatMessage,
@@ -16,7 +49,8 @@ export function rememberPresentation(
   slide?: number,
   provisional?: boolean,
   input?: PresentationFile,
-  chartSource?: PresentationFile['chartSource']
+  chartSource?: PresentationFile['chartSource'],
+  changedSlides?: number[]
 ) {
   if (!/\.pptx$/i.test(file) || !path.isAbsolute(file)) return;
   try {
@@ -28,20 +62,29 @@ export function rememberPresentation(
     // Persist the source reference only. Reopen both verified versions when the user asks for a comparison.
     const previous =
       input &&
-      session.messages.find(
-        (candidate) =>
-          candidate.role === 'assistant' &&
-          candidate.id !== message.id &&
-          candidate.artifacts?.includes(input.file) &&
-          candidate.presentationFiles?.some(
-            (item) =>
-              item.file === input.file &&
-              item.version.identity === input.version.identity &&
-              item.version.digest === input.version.digest
-          )
-      );
+      (input.attachmentId
+        ? pinnedInput(session, input)
+        : session.messages.find(
+            (candidate) =>
+              candidate.role === 'assistant' &&
+              candidate.id !== message.id &&
+              candidate.artifacts?.includes(input.file) &&
+              candidate.presentationFiles?.some(
+                (item) =>
+                  item.file === input.file &&
+                  item.version.identity === input.version.identity &&
+                  item.version.digest === input.version.digest
+              )
+          ));
     const revisedFrom =
-      previous && input && slide ? { messageId: previous.id, file: input.file, slide } : undefined;
+      previous && input && slide
+        ? {
+            messageId: previous.id,
+            file: input.file,
+            slide,
+            ...(changedSlides && changedSlides.length > 1 ? { slides: changedSlides } : {})
+          }
+        : undefined;
     message.presentationFiles = [
       ...(message.presentationFiles ?? []).filter((item) => item.file !== file),
       { file, version, slide, provisional, revisedFrom, chartSource }
@@ -51,11 +94,13 @@ export function rememberPresentation(
   }
 }
 
-export function presentationSnapshot(workspace: string, source: PresentationFile) {
+export function presentationSnapshot(session: AgentSession, source: PresentationFile) {
   const { file, version } = source;
   const chunks: Buffer[] = [];
   try {
-    assertTaskPath(workspace, file);
+    if (source.attachmentId) {
+      if (!pinnedInput(session, source)) throw Error(stale);
+    } else assertTaskPath(session.workspaceDir, file);
     const current = captureFileVersion(file, { realPath: version.realPath, maxBytes, chunks });
     if (
       current.exists &&
@@ -77,12 +122,15 @@ export async function previewPresentation(
   messageId: string,
   file: string
 ): Promise<PresentationPreview> {
-  const message = session?.messages.find((m) => m.id === messageId && m.role === 'assistant');
+  const message = session?.messages.find((m) => m.id === messageId);
   const source = message?.presentationFiles?.find((item) => item.file === file);
-  if (!session || !message?.artifacts?.includes(file) || !source)
-    return { ok: false, message: '当前会话中未找到这份演示文稿。' };
+  const selected =
+    message?.role === 'assistant'
+      ? message.artifacts?.includes(file)
+      : message?.role === 'user' && source?.attachmentId === message.id;
+  if (!session || !selected || !source) return { ok: false, message: '当前会话中未找到这份演示文稿。' };
   try {
-    const bytes = presentationSnapshot(session.workspaceDir, source);
+    const bytes = presentationSnapshot(session, source);
     const deck = await readPresentation(file, bytes);
     return { ok: true, deck };
   } catch (error) {

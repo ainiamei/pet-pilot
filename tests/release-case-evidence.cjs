@@ -47,6 +47,8 @@ const requiredEvidence = {
     'formulaChartVerified',
     'selectedChartScope',
     'chartRevisionVerified',
+    'importedSlidesVerified',
+    'importedComparisonVerified',
     'endpointLabelClear',
     'unselectedDataExcluded',
     'repeatedDeckPreserved',

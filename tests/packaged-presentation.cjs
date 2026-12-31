@@ -312,6 +312,79 @@ async function verifySelectedMetric(workbench, read, timeoutMs) {
   };
 }
 
+async function verifyImportedSlides(workbench, read, timeoutMs) {
+  const { authoredDeck, checkRevision } = require('./attached-presentation.cjs');
+  const original = await authoredDeck();
+  const input = path.join(workbench.workspace, '项目交付复核.pptx');
+  await writeFile(input, original, { flag: 'wx' });
+  const reply = await workbench.send(
+    '修改附件第1页标题为「交付背景」，第2页把「试运行」改成「已验收」，第3页标题改成「验收安排」。',
+    'auto',
+    timeoutMs,
+    [input]
+  );
+  if (reply.status !== 'completed' || reply.artifacts.length !== 1)
+    throw Error('presentation_import_delivery');
+  const bytes = await read(reply.artifacts[0]);
+  const updated = await checkRevision(original, bytes, [1, 2, 3]);
+  const parts = await contents(bytes);
+  const selected =
+    'document.querySelector(' +
+    JSON.stringify('.thread-item[data-session-id="' + reply.sessionId + '"]') +
+    ')';
+  const wait = (script, reason) => poll(() => workbench.evaluate(script), 15000, reason);
+  const view =
+    'document.querySelector(' +
+    JSON.stringify('[data-message-id="' + reply.replyId + '"] .slide-preview') +
+    ')';
+  await wait('!!' + selected, 'presentation_import_session');
+  await workbench.evaluate(selected + ".querySelector('.thread-title').click()");
+  await wait(
+    view + "?.querySelector('.slide-compare summary')?.innerText.includes('对照 3 页修改')",
+    'presentation_import_compare'
+  );
+  await workbench.evaluate(view + ".querySelector('.slide-compare summary').click()");
+  const rows = view + ".querySelectorAll('.slide-compare-body li')";
+  await wait(rows + '.length===3', 'presentation_import_diffs');
+  await workbench.evaluate(rows + "[1].querySelector('button').click()");
+  const jumped = await wait(
+    view +
+      ".querySelector('.slide-pages select')?.value==='1' && !!" +
+      view +
+      ".querySelector('.slide-text-view') && !!" +
+      view +
+      ".querySelector('.slide-actions button:last-child')",
+    'presentation_import_page'
+  );
+  const differences = await workbench.evaluate(
+    'Array.from(' + rows + ",row=>[row.querySelector('del')?.innerText,row.querySelector('ins')?.innerText])"
+  );
+  return {
+    importedSlidesVerified:
+      original.equals(await read(input)) &&
+      reply.artifacts[0] !== input &&
+      reply.calls.map((c) => c.action).join('|') === 'inspect|inspect|inspect|patch' &&
+      parts.length === 3 &&
+      parts[0].paragraphs.includes('交付背景') &&
+      parts[2].paragraphs.includes('验收安排') &&
+      updated.title === '区域交付进度' &&
+      JSON.stringify(updated.body) ===
+        JSON.stringify([
+          ['华东区域 · ', '002233'],
+          ['已验收', 'B04C21'],
+          [' · 8 月', '006633']
+        ]),
+    importedComparisonVerified:
+      jumped === true &&
+      JSON.stringify(differences) ===
+        JSON.stringify([
+          ['交付计划', '交付背景'],
+          ['华东区域 · 试运行 · 8 月', '华东区域 · 已验收 · 8 月'],
+          ['后续安排', '验收安排']
+        ])
+  };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -404,6 +477,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const formula = await verifyFormulaSlide(workbench, read, timeoutMs);
   const repeat = await verifyFormulaSlide(workbench, read, timeoutMs, true);
   const selected = await verifySelectedMetric(workbench, read, timeoutMs);
+  const imported = await verifyImportedSlides(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -413,6 +487,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ...attachment,
       ...data,
       ...selected,
+      ...imported,
       formulaChartVerified: formula.verified,
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),

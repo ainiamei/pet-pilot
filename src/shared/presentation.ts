@@ -33,7 +33,8 @@ export interface PresentationFile {
   slide?: number;
   provisional?: boolean;
   chartSource?: ChartSource;
-  revisedFrom?: { messageId: string; file: string; slide: number };
+  attachmentId?: string;
+  revisedFrom?: { messageId: string; file: string; slide: number; slides?: number[] };
 }
 
 export interface SlideBlock {
@@ -73,6 +74,7 @@ export interface SlideContent {
   paragraphs: string[];
   notes: string;
   textOnly: boolean;
+  editing?: { title?: number; paragraphs: number[]; native: boolean };
 }
 
 export interface SlideDeck {

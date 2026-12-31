@@ -4,7 +4,7 @@ import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
 import { chartFollowUp, rememberChart } from './chartFollowUp';
-import { PresentationRevision, presentationFollowUp, selectedSlides } from './presentationRevision';
+import { PresentationRevision, presentationAttachment, presentationFollowUp, selectedSlides } from './presentationRevision';
 import { rememberPresentation } from '../office/presentationFiles';
 import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest } from './presentationTurn';
 import { runWorkbookTurn } from './workbookTurn';
@@ -950,9 +950,13 @@ export class AgentOrchestrator {
     const simpleRead = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
       !params.research && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
       !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched;
-    const followUp = simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted && !params.attachments?.length &&
+    const userMessageId = randomUUID();
+    const followUp = simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
       !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'computer_use' || mode === 'chat')
-      ? presentationFollowUp(session, params.prompt) : undefined;
+      ? params.attachments?.length
+        ? presentationAttachment(params.prompt, params.attachments, userMessageId, mode !== 'chat' && !session.checkpoint)
+        : presentationFollowUp(session, params.prompt)
+      : undefined;
     const slides = followUp && ('error' in followUp || followUp.instruction.kind === 'preview' ||
       (mode !== 'chat' && !session.checkpoint)) ? followUp : undefined;
     const mayEditDeck = simpleRead && !params.remote && !session.tabHandoffOrigin && !session.checkpoint &&
@@ -990,7 +994,8 @@ export class AgentOrchestrator {
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     const userMsg: ChatMessage = {
-      id: randomUUID(),
+      id: userMessageId,
+      ...(slides && 'source' in slides && slides.source.attachmentId === userMessageId && { presentationFiles: [slides.source] }),
       role: 'user',
       content: effectiveUserPrompt,
       originalPrompt: effectiveUserPrompt === params.prompt ? undefined : params.prompt,
@@ -1725,7 +1730,7 @@ export class AgentOrchestrator {
           assistantMsg.runStatus = 'answered';
         } else {
           try {
-            const { deck } = await selectedSlides(session.workspaceDir, slides);
+            const { deck } = await selectedSlides(session, slides);
             abortController.signal.throwIfAborted();
             assistantMsg.artifacts = [slides.source.file];
             assistantMsg.presentationFiles = [{ ...slides.source, slide: slides.slide }];
@@ -2117,7 +2122,7 @@ export class AgentOrchestrator {
       if (chartChange && !deckRequest) throw Error('当前模式无法核对原表或写入修改后的演示文稿。');
       let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
           !initialChecks.length && allowedTools.has('office_file')
-        ? new PresentationRevision(session.workspaceDir, slides)
+        ? new PresentationRevision(session, slides)
         : deckRequest ? new PresentationTurn(deckRequest) : undefined;
       const toolHint = recheck ? '' : intentGuidance(intent, availableTools);
 
@@ -4685,7 +4690,8 @@ ${session.rollingSummary}` });
                 if ((tc.name === 'office_file' || tc.name === 'export_office_document') && typeof file === 'string' && /\.pptx$/i.test(file)) {
                   const revision = deck instanceof PresentationRevision ? deck : undefined;
                   rememberPresentation(session, assistantMsg, file, revision?.slide, deck?.incomplete, revision?.input,
-                    deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count) : undefined);
+                    deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count) : undefined,
+                    revision?.changedSlides);
                 }
                 if (tc.name === 'generate_image' && typeof file === 'string') {
                   const output = { type: 'file_output' as const, path: file, baseline: null };

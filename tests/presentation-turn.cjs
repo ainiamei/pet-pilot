@@ -193,6 +193,177 @@ module.exports = ({
         mode: 'auto'
       })
     ).messages.at(-1);
+
+  const imported = require('./attached-presentation.cjs');
+  test('6. an attached presentation uses the real title placeholder and preserves rich text, media, notes and charts', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const input = path.join(folder(), '原稿.pptx');
+    const original = await imported.authoredDeck();
+    fs.writeFileSync(input, original);
+    const task = orchestrate(browser, [], { workspace });
+    const reply = await fromFiles(task, [input], imported.request);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.deepEqual(
+      reply.toolCalls.map((c) => c.args.action),
+      ['inspect', 'patch']
+    );
+    assert.equal(reply.usage?.totalTokens ?? 0, 0);
+    assert.deepEqual(reply.artifacts, [path.join(workspace, '原稿-修订.pptx')]);
+    const [file] = reply.artifacts;
+    const bytes = fs.readFileSync(file);
+    const first = await imported.checkRevision(original, bytes, [2]);
+    assert.equal(first.title, '三季度交付复盘');
+    assert.deepEqual(first.body, [
+      ['华东区域 · ', '002233'],
+      ['试运行', 'B04C21'],
+      [' · 8 月', '006633']
+    ]);
+    assert.equal(reply.presentationFiles[0].revisedFrom.file, input);
+    const reopened = orchestrate(browser, [], {
+      workspace,
+      session: JSON.parse(JSON.stringify(task.session))
+    });
+    const second = (await reopened.run('auto', imported.edit)).messages.at(-1);
+    assert.equal(second.runStatus, 'completed', second.content);
+    const revised = await imported.checkRevision(original, fs.readFileSync(second.artifacts[0]), [2]);
+    assert.equal(revised.title, first.title);
+    assert.deepEqual(revised.body, [first.body[0], ['已验收', 'B04C21'], first.body[2]]);
+    assert(fs.readFileSync(input).equals(original));
+    assert(fs.readFileSync(file).equals(bytes));
+    assert.deepEqual(fs.readdirSync(path.dirname(input)), ['原稿.pptx']);
+  });
+  test('6. one explicit multi-page request creates one verified copy, or none when a later target is ambiguous', async ({
+    browser
+  }) => {
+    for (const valid of [true, false]) {
+      const workspace = folder();
+      const input = path.join(workspace, '原稿.pptx');
+      const original = await imported.authoredDeck();
+      fs.writeFileSync(input, original);
+      const task = orchestrate(browser, [], { workspace });
+      const prompt =
+        '修改附件第1页标题为「背景」，第2页把「试运行」改成「已验收」，第3页把「' +
+        (valid ? '后续安排' : '不存在') +
+        '」改成「验收计划」。';
+      const answer = await fromFiles(task, [input], prompt);
+      assert(fs.readFileSync(input).equals(original));
+      if (!valid) {
+        assert.notEqual(answer.runStatus, 'completed');
+        assert.match(answer.content, /第\s*3\s*页.*未找到/);
+        assert(!answer.artifacts?.length);
+        assert.deepEqual(fs.readdirSync(workspace), ['原稿.pptx']);
+        continue;
+      }
+      assert.equal(answer.runStatus, 'completed', answer.content);
+      assert.equal(answer.artifacts.length, 1);
+      const [file] = answer.artifacts;
+      const changed = await imported.checkRevision(original, fs.readFileSync(file), [1, 2, 3]);
+      assert.deepEqual(changed.body[1], ['已验收', 'B04C21']);
+      assert.equal(changed.title, '区域交付进度');
+      assert.equal((await inspectOfficeFile(file, { slide: 1 })).paragraphs[1].text, '背景');
+      assert.equal((await inspectOfficeFile(file, { slide: 3 })).paragraphs[1].text, '验收计划');
+      assert.equal(answer.toolCalls.filter((c) => c.args.action === 'patch').length, 1);
+      assert.equal(answer.usage?.totalTokens ?? 0, 0);
+    }
+  });
+
+  test('6. a preview only keeps authority for its exact attached file and rechecks replacements before write', async ({
+    browser
+  }) => {
+    const original = await imported.authoredDeck();
+    for (const kind of ['preview', 'replace', 'race', 'unlink', 'revoke', 'ambiguous', 'unnamed', 'linked']) {
+      const workspace = folder();
+      const dir = folder();
+      const file = path.join(dir, '客户来稿.pptx');
+      let bytes = original;
+      if (kind === 'ambiguous' || kind === 'unnamed') {
+        const zip = await JSZip.loadAsync(original);
+        const page = 'ppt/slides/slide2.xml';
+        const xml = await zip.file(page).async('string');
+        const marker = xml.match(/<p:ph\b[^>]*\/>/u)[0];
+        const updated =
+          kind === 'unnamed'
+            ? xml.replace(marker, '')
+            : xml.replace('<p:nvPr></p:nvPr>', '<p:nvPr>' + marker + '</p:nvPr>');
+        assert.notEqual(updated, xml);
+        zip.file(page, updated);
+        bytes = await zip.generateAsync({ type: 'nodebuffer' });
+      }
+      fs.writeFileSync(file, bytes);
+      if (kind === 'linked') fs.linkSync(file, file + '.copy');
+      const task = orchestrate(browser, [], { workspace });
+      const preview = await fromFiles(task, [file], '预览附件 PPT 第 2 页');
+      if (kind === 'linked') {
+        assert.notEqual(preview.runStatus, 'completed');
+        assert(!preview.artifacts?.length);
+        continue;
+      }
+      assert.equal(preview.runStatus, 'completed', preview.content);
+      assert.deepEqual(preview.artifacts, [file]);
+      assert.equal(preview.presentationFiles[0].slide, 2);
+      const replace = () => {
+        fs.renameSync(file, file + '.old');
+        fs.writeFileSync(file, bytes);
+      };
+      if (kind === 'replace') replace();
+      if (kind === 'unlink') fs.unlinkSync(file);
+      if (kind === 'revoke') task.session.messages[0].attachments = [];
+      let raced = false;
+      const next = orchestrate(browser, [], {
+        workspace,
+        session: JSON.parse(JSON.stringify(task.session)),
+        onPresenceChange: ({ statusText }) => {
+          if (kind === 'race' && !raced && statusText?.includes('正在核对修改内容')) {
+            raced = true;
+            replace();
+          }
+        }
+      });
+      const reply = (await next.run('auto', '修改《客户来稿.pptx》第2页，标题改成「本月回顾」')).messages.at(
+        -1
+      );
+      if (kind === 'preview') {
+        assert.equal(reply.runStatus, 'completed', reply.content);
+        assert.equal(path.dirname(reply.artifacts[0]), workspace);
+        continue;
+      }
+      if (kind === 'race') assert(raced);
+      assert.notEqual(reply.runStatus, 'completed', kind + reply.content);
+      if (kind === 'ambiguous' || kind === 'unnamed') assert.match(reply.content, /无法唯一确定标题/);
+      assert(!reply.artifacts?.length, kind);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+      if (kind !== 'unlink') assert(fs.readFileSync(file).equals(bytes));
+    }
+  });
+
+  test('6. an attachment edit does not claim unsupported actions, extra files, or explicit no-write turns', async ({
+    browser
+  }) => {
+    const bytes = await imported.authoredDeck();
+    for (const [prompt, mode, extra] of [
+      ['不要改附件第 2 页标题，只告诉我怎么操作。', 'auto'],
+      ['把附件第 2 页标题改成「交付」，并发送邮件。', 'auto'],
+      ['修改《另一个.pptx》第2页标题改成「交付」。', 'auto'],
+      [imported.request, 'auto', true],
+      [imported.request, 'chat'],
+      ['第 1 页标题改成「开场」，第 3 页删除图片。', 'auto']
+    ]) {
+      const workspace = folder();
+      const files = (extra ? ['客户来稿', '旧稿'] : ['客户来稿']).map((name) =>
+        path.join(folder(), name + '.pptx')
+      );
+      for (const file of files) fs.writeFileSync(file, bytes);
+      const task = orchestrate(browser, ['已收到。'], { workspace });
+      const reply = (
+        await task.orchestrator.sendMessage({ sessionId: task.session.id, attachments: files, mode, prompt })
+      ).messages.at(-1);
+      assert(!reply.toolCalls?.some((c) => c.name === 'office_file'), prompt);
+      assert(!reply.artifacts?.length, prompt);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+  });
   const memo = [
     '# 海港改造评审',
     '## 投入范围',

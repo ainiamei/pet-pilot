@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import type { AgentSession, ToolCallEntry } from '../../shared/types';
 import type { PresentationFile, SlideDeck } from '../../shared/presentation';
 import { type OfficePatchGuard, readPresentation } from '../office/officeFile';
-import { presentationSnapshot } from '../office/presentationFiles';
+import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
 import { pageCount, presentationCall, presentationName, type PresentationWriter } from './presentationTurn';
 import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
@@ -14,7 +14,12 @@ type Change =
   | { kind: 'replace'; from: string; to: string }
   | { kind: 'rewrite'; request: string; locked: string[] };
 type Instruction = Change | { kind: 'preview' };
+interface ExactChange {
+  slide: number;
+  instruction: Extract<Change, { kind: 'title' | 'replace' }>;
+}
 interface Selection {
+  others?: ExactChange[];
   source: PresentationFile;
   slide: number;
   instruction: Instruction;
@@ -57,7 +62,7 @@ function parseCommand(text: string): { slide?: number; instruction: Instruction 
     .trim();
   if (!tail || page.test(tail) || /第\s*[\d一二三四五六七八九十两]+\s*页/.test(tail)) return;
   const rename = tail.match(
-    /^(?:(?:将|把)?(?:主)?标题)\s*(?:改成|设为|换成|改为|替换为|改一下为)\s*(?:[「“"]([^「」“”"\n]{1,80})[」”"]|([^，。；,;「」“”"\n]{1,60}))$/u
+    /^(?:(?:将|把)?(?:主)?标题)\s*(?:改成|设为|换成|改为|替换为|改一下为|为(?=\s*[「“"]))\s*(?:[「“"]([^「」“”"\n]{1,80})[」”"]|([^，。；,;「」“”"\n]{1,60}))$/u
   );
   if (rename && !keep) {
     const to = (rename[1] ?? rename[2]).trim();
@@ -81,11 +86,68 @@ function parseCommand(text: string): { slide?: number; instruction: Instruction 
   }
 }
 
+function pageCommands(text: string) {
+  const first = parseCommand(text);
+  if (first) return first;
+  if (text.length > 1200) return;
+  // Split only at an unquoted new page instruction, never inside replacement text.
+  const parts: string[] = [];
+  let start = 0;
+  for (const token of text.matchAll(
+    /[「“"][^」”"\r\n]*[」”"]|[，,；;\n]\s*(?:再|并)?(?=(?:把|将|修改)?第\s*[一二两三四五六七八九十\d]+\s*页)/gu
+  )) {
+    if (/^[「“"]/u.test(token[0])) continue;
+    parts.push(text.slice(start, token.index));
+    start = token.index + token[0].length;
+  }
+  if (!parts.length || parts.length > 11) return;
+  parts.push(text.slice(start));
+  const commands: ExactChange[] = [];
+  for (const part of parts) {
+    const parsed = parseCommand(part);
+    if (!parsed?.slide || parsed.instruction.kind === 'preview' || parsed.instruction.kind === 'rewrite')
+      return;
+    commands.push({ slide: parsed.slide, instruction: parsed.instruction });
+  }
+  return { ...commands[0], others: commands.slice(1) };
+}
+
+/** A user attachment always takes precedence over older artifacts with the same name. */
+export function presentationAttachment(
+  prompt: string,
+  attachments: readonly string[],
+  messageId: string,
+  canEdit: boolean
+): SlideRequest | undefined {
+  if (
+    attachments.length !== 1 ||
+    !path.isAbsolute(attachments[0]) ||
+    !/\.pptx$/iu.test(attachments[0]) ||
+    prompt.length > 1200
+  )
+    return;
+  const file = attachments[0];
+  const named = /《([^《》/\\\r\n]+\.pptx)》/iu.exec(prompt)?.[1];
+  if (named && named !== path.basename(file)) return;
+  const commandText = (named ? prompt.replace('《' + named + '》', 'PPT') : prompt).replace(
+    /^((?:请你?|麻烦)?(?:帮我|给我)?\s*(?:修改|预览|查看|打开预览|把|将)?\s*)(?:上传的|这份|这个)?(?:附件(?:里|中)?的?|上传的)\s*(?:这份)?(?:PPTX?|幻灯片|演示文稿)?\s*的?/iu,
+    '$1PPT'
+  );
+  const command = pageCommands(commandText);
+  if (!command || (!canEdit && command.instruction.kind !== 'preview')) return;
+  try {
+    const source = attachedPresentation(file, messageId);
+    return { ...command, source, slide: command.slide ?? 1 };
+  } catch {
+    return { error: '无法核对原稿，请添加一份不超过 12 MB 且无链接的 PPTX 文件。' };
+  }
+}
+
 /** Resolve from actual deliveries in this chat, never from assistant prose or arbitrary paths. */
 export function presentationFollowUp(session: AgentSession, prompt: string): SlideRequest | undefined {
-  if (prompt.length > 420 || !session.messages.length) return;
+  if (prompt.length > 1200 || !session.messages.length) return;
   const named = /《([^《》/\\\r\n]+\.pptx)》/iu.exec(prompt)?.[1];
-  const command = parseCommand(named ? prompt.replace('《' + named + '》', 'PPT') : prompt);
+  const command = pageCommands(named ? prompt.replace('《' + named + '》', 'PPT') : prompt);
   if (!command) return;
   const selected = new Map<string, PresentationFile | undefined>();
   for (let i = session.messages.length - 1; i >= 0; i--) {
@@ -106,22 +168,27 @@ export function presentationFollowUp(session: AgentSession, prompt: string): Sli
   if (selected.size !== 1) return { error: '有多份演示文稿，请从需要的那份预览中选择「修改此页」。' };
   const source = selected.values().next().value;
   if (!source) return { error: '没有可核对的文件版本，请重新添加演示文稿。' };
-  return { source, slide: command.slide ?? source.slide ?? 1, instruction: command.instruction };
+  return { ...command, source, slide: command.slide ?? source.slide ?? 1 };
 }
 
-export async function selectedSlides(workspace: string, selection: Selection) {
-  const bytes = presentationSnapshot(workspace, selection.source);
+export async function selectedSlides(session: AgentSession, selection: Selection) {
+  const bytes = presentationSnapshot(session, selection.source);
   const deck = await readPresentation(selection.source.file, bytes);
-  if (!deck.slides[selection.slide - 1])
+  if ([selection, ...(selection.others ?? [])].some((item) => !deck.slides[item.slide - 1]))
     throw Error('这份演示文稿只有 ' + deck.slides.length + ' 页，请重新指定页码。');
   return { deck, bytes };
 }
 
 function editableRows(deck: SlideDeck, slide: number) {
   const view = deck.slides[slide - 1];
-  if (view.textOnly) throw Error('该页含有复杂图形或表格，无法安全地自动改写。');
-  if (view.chart) return view.paragraphs[0] ? [{ paragraph: 1, from: view.paragraphs[0], slide }] : [];
+  const targets = view.editing;
+  if (!targets) return [];
+  if (view.chart)
+    return targets.title
+      ? [{ paragraph: targets.title, from: view.paragraphs[targets.title - 1], slide }]
+      : [];
   return view.paragraphs.flatMap((text, index) =>
+    targets.paragraphs.includes(index + 1) &&
     text.trim() &&
     !(
       index > 0 &&
@@ -144,15 +211,21 @@ async function editsFor(
   const { slide, instruction } = selection;
   const rows = editableRows(deck, slide);
   if (!rows.length) throw Error('该页没有可编辑的正文。');
-  if (instruction.kind === 'title') return { edits: [{ ...rows[0], to: instruction.to }] };
+  const view = deck.slides[slide - 1];
+  const heading = rows.find((row) => row.paragraph === view.editing?.title);
+  if (instruction.kind === 'title') {
+    if (!heading) throw Error('无法唯一确定标题。请指定原文和替换文字。');
+    return { edits: [{ ...heading, to: instruction.to }] };
+  }
   if (instruction.kind === 'replace') {
     const hits = rows.filter((row) => row.from.includes(instruction.from));
     if (hits.length !== 1 || hits[0].from.split(instruction.from).length !== 2)
       throw Error('原文未找到或出现多次，请指定一处唯一的原文。');
-    return { edits: [{ ...hits[0], to: hits[0].from.replace(instruction.from, () => instruction.to) }] };
+    return { edits: [{ slide, paragraph: hits[0].paragraph, from: instruction.from, to: instruction.to }] };
   }
   if (instruction.kind !== 'rewrite') throw Error('无效的修改请求。');
-  const body = rows.slice(1);
+  if (!heading || view.textOnly) throw Error('该页无法可靠区分标题与正文，请指定原文和替换文字。');
+  const body = rows.filter((row) => row !== heading);
   if (!body.length || body.length > 10 || body.some((row) => row.from.length > 200))
     throw Error('该页内容不适合逐条改写，请指定原文和替换文字。');
   const original = body.map((row) => row.from);
@@ -227,18 +300,22 @@ async function editsFor(
 
 export class PresentationRevision {
   private output?: string;
-  private inspected = false;
+  private readonly inspected = new Set<number>();
+  private changed: number[] = [];
   private retained = 0;
   guard?: OfficePatchGuard;
   constructor(
-    private readonly workspace: string,
+    private readonly session: AgentSession,
     private readonly selection: Selection
   ) {}
   get input() {
     return this.selection.source;
   }
+  get changedSlides() {
+    return this.changed;
+  }
   get slide() {
-    return this.selection.slide;
+    return this.changed[0] ?? this.selection.slide;
   }
   get delivered() {
     return this.output;
@@ -249,7 +326,7 @@ export class PresentationRevision {
   get summary() {
     return (
       '已修改第 ' +
-      this.slide +
+      this.changed.join('、') +
       ' 页，另存为《' +
       path.basename(this.output ?? '') +
       '》。原稿已保留。' +
@@ -259,7 +336,7 @@ export class PresentationRevision {
   }
   readonly snapshot = (file: string) => {
     if (file !== this.selection.source.file) throw Error('演示文稿选择已变化。');
-    return presentationSnapshot(this.workspace, this.selection.source);
+    return presentationSnapshot(this.session, this.selection.source);
   };
   async next(
     calls: ToolCallEntry[],
@@ -269,28 +346,50 @@ export class PresentationRevision {
     progress: (message: string) => void,
     recordRejected: (usage: LLMStreamResult['usage']) => void
   ): Promise<LLMStreamResult | undefined> {
-    const { source, slide, instruction } = this.selection;
-    if (!this.inspected) {
-      this.inspected = true;
-      progress('正在读取原稿第 ' + slide + ' 页…');
-      return presentationCall('office_file', { action: 'inspect', path: source.file, slide });
+    const { source, instruction } = this.selection;
+    const requests = [this.selection, ...(this.selection.others ?? []).map((edit) => ({ ...edit, source }))];
+    const pages = new Set(requests.map((req) => req.slide));
+    for (const slide of pages) {
+      if (!this.inspected.has(slide)) {
+        this.inspected.add(slide);
+        progress('正在读取原稿第 ' + slide + ' 页…');
+        return presentationCall('office_file', { action: 'inspect', path: source.file, slide });
+      }
+      const inspected = calls.find(
+        (c) =>
+          c.name === 'office_file' &&
+          c.args.action === 'inspect' &&
+          c.args.path === source.file &&
+          c.args.slide === slide
+      );
+      if (inspected?.status !== 'done') throw Error('未能读取指定页（第 ' + slide + ' 页），原稿未变。');
     }
-    const inspected = calls.find(
-      (c) =>
-        c.name === 'office_file' &&
-        c.args.action === 'inspect' &&
-        c.args.path === source.file &&
-        c.args.slide === slide
-    );
-    if (inspected?.status !== 'done') throw Error('未能读取指定页，原稿未变。');
-    const { deck, bytes } = await selectedSlides(this.workspace, this.selection);
-    if (instruction.kind === 'rewrite') progress('正在改写第 ' + slide + ' 页正文…');
-    const draft = await editsFor(this.selection, deck, ask, recordRejected, progress);
-    if (!draft) return;
-    const { edits, result } = draft;
-    this.retained = draft.retained ?? 0;
-    if (edits.every((edit) => edit.from === edit.to)) throw Error('原稿已经是指定文字，无需修改。');
-    const parent = path.dirname(source.file);
+    const { deck, bytes } = await selectedSlides(this.session, this.selection);
+    if (instruction.kind === 'rewrite') progress('正在改写第 ' + this.slide + ' 页正文…');
+    const expected = deck.slides.map((s) => [...s.paragraphs]);
+    const edits: Array<{ slide: number; paragraph: number; from: string; to: string }> = [];
+    let result: LLMStreamResult | undefined;
+    for (const request of requests) {
+      const draft = await editsFor(request, deck, ask, recordRejected, progress).catch((error) => {
+        if (pages.size === 1 || !(error instanceof Error)) throw error;
+        throw Error('第 ' + request.slide + ' 页：' + error.message + ' 未写入任何修改。');
+      });
+      if (!draft) return;
+      this.retained += draft.retained ?? 0;
+      result = draft.result;
+      for (const edit of draft.edits) {
+        if (edit.from === edit.to) continue;
+        const row = expected[edit.slide - 1];
+        const before = row[edit.paragraph - 1];
+        if (before !== deck.slides[edit.slide - 1].paragraphs[edit.paragraph - 1])
+          throw Error('同一段文字有多项修改，请合并成一次替换。');
+        row[edit.paragraph - 1] = before.replace(edit.from, () => edit.to);
+        edits.push(edit);
+      }
+    }
+    if (!edits.length) throw Error('原稿已经是指定文字，无需修改。');
+    this.changed = [...new Set(edits.map((edit) => edit.slide))];
+    const parent = source.attachmentId ? this.session.workspaceDir : path.dirname(source.file);
     const output = path.join(
       parent,
       presentationName(
@@ -303,8 +402,6 @@ export class PresentationRevision {
     );
     const version = captureFileVersion(output);
     if (version.exists) throw Error('同名文件已存在，请重新选择。');
-    const expected = deck.slides.map((s) => [...s.paragraphs]);
-    for (const edit of edits) expected[slide - 1][edit.paragraph - 1] = edit.to;
     this.guard = {
       source: bytes,
       check: (input, file) => {

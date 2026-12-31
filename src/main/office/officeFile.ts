@@ -9,6 +9,7 @@ import { calculatedCell, numericReader, SharedFormulas, type CalculatedCell, typ
 import { selectChartCells, type ChartSelection } from './chartSelection';
 import { slideTextSize } from '../export/presentationLines';
 import { slideChart, slideContent } from './slideContent';
+import { slideEditing } from './slideEditing';
 
 type Format = 'xlsx' | 'docx' | 'pptx';
 type CellValue = string | number | boolean | null;
@@ -453,7 +454,8 @@ export async function readPresentation(file: string, snapshot: Buffer): Promise<
   let remaining = 240_000;
   for (const member of members) {
     const slide = await readXml(zip, member.file, 'sld');
-    const text = paragraphs(slide, 'pptx').map(p => paragraphText(p).map(t => t.textContent ?? '').join(''));
+    const rows = paragraphs(slide, 'pptx');
+    const text = rows.map(p => paragraphText(p).map(t => t.textContent ?? '').join(''));
     const relPath = path.posix.join(path.posix.dirname(member.file), '_rels', path.posix.basename(member.file) + '.rels');
     let notes = '';
     if (zip.file(relPath)) {
@@ -472,7 +474,9 @@ export async function readPresentation(file: string, snapshot: Buffer): Promise<
     remaining -= text.join('').length + notes.length;
     if (remaining < 0 || text.length > 300) throw new Error('幻灯片内容过多。');
     const linked = await linkedSeries(zip, member.file, slide, width, height);
-    slides.push(slideContent(slide, text, notes, width, height, linked?.chart));
+    const content = slideContent(slide, text, notes, width, height, linked?.chart);
+    content.editing = slideEditing(rows, text);
+    slides.push(content);
   }
   return { aspect: width / height, slides };
 }

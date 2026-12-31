@@ -184,10 +184,23 @@
   text-decoration: none;
   user-select: text;
 }
-.slide-compare-body li > div:first-child {
+.slide-compare-link {
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 4px 0;
+  min-height: 28px;
+}
+.slide-compare-link:hover {
+  text-decoration: underline;
+}
+.slide-compare-body li > div:first-of-type {
   color: var(--secondary);
 }
-.slide-compare-body li > div:nth-child(2) span {
+.slide-compare-body li > div:nth-of-type(2) span {
   color: var(--accent);
   font-weight: 600;
 }

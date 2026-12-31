@@ -63,8 +63,12 @@ function SlideReader({
   deck,
   file,
   initialSlide,
+  sessionId,
+  messageId,
+  revisedFrom,
   onEdit
-}: { deck: SlideDeck } & Pick<Props, 'file' | 'initialSlide' | 'onEdit'>) {
+}: { deck: SlideDeck } & Props) {
+  const reader = useRef<HTMLElement>(null);
   const [index, setIndex] = useState((initialSlide ?? 1) - 1);
   const [expanded, setExpanded] = useState(false);
   const [notes, setNotes] = useState(false);
@@ -95,7 +99,13 @@ function SlideReader({
   };
   if (!slide) return <p role="status">无法打开指定页。</p>;
   const view = (large: boolean) => (
-    <section className="slide-reader" onKeyDown={navigate} aria-label={title + ' 幻灯片预览'} tabIndex={0}>
+    <section
+      ref={large ? undefined : reader}
+      className="slide-reader"
+      onKeyDown={navigate}
+      aria-label={title + ' 幻灯片预览'}
+      tabIndex={0}
+    >
       <header>
         <span className="slide-type" aria-hidden="true">
           P
@@ -143,7 +153,7 @@ function SlideReader({
               备注 <WorkbenchIcon name={notes ? 'up' : 'down'} />
             </button>
           )}
-          {!slide.textOnly && (
+          {(!slide.textOnly || Boolean(slide.editing?.paragraphs.length)) && (
             <button
               type="button"
               onClick={() => {
@@ -158,7 +168,7 @@ function SlideReader({
         </div>
       </div>
       <span className="slide-announce" aria-live="polite">
-        第 {index + 1} 页，共 {count} 页。{slide.paragraphs[0]}
+        第 {index + 1} 页，共 {count} 页。{slide.paragraphs[(slide.editing?.title ?? 1) - 1]}
       </span>
       {notes && slide.notes && (
         <div className="slide-notes" tabIndex={0} aria-label="演讲者备注">
@@ -178,21 +188,39 @@ function SlideReader({
       >
         {expanded && view(true)}
       </dialog>
+      {revisedFrom && (
+        <SlideComparison
+          sessionId={sessionId}
+          messageId={messageId}
+          file={file}
+          original={revisedFrom}
+          onPick={(page) => {
+            move(page - 1);
+            reader.current?.focus({ preventScroll: true });
+            reader.current?.scrollIntoView({ block: 'nearest' });
+          }}
+        />
+      )}
     </>
   );
 }
 
-type ComparisonProps = PresentationTarget & { original: NonNullable<PresentationFile['revisedFrom']> };
+type ComparisonProps = PresentationTarget & {
+  original: NonNullable<PresentationFile['revisedFrom']>;
+  onPick: (page: number) => void;
+};
 interface SlideChange {
+  page: number;
   paragraph: number;
   before: string;
   after: string;
 }
 
-function ChangedText({ sessionId, messageId, file, original }: ComparisonProps) {
+function ChangedText({ sessionId, messageId, file, original, onPick }: ComparisonProps) {
   const [result, setResult] = useState<SlideChange[] | string>();
   const list = useRef<HTMLDivElement>(null);
   const { messageId: priorId, file: priorFile, slide } = original;
+  const pages = (original.slides ?? [slide]).join(',');
   useEffect(() => {
     let active = true;
     async function load() {
@@ -205,17 +233,20 @@ function ChangedText({ sessionId, messageId, file, original }: ComparisonProps) 
         setResult('原稿或修订版已不可用，请重新核对这两份文件。');
         return;
       }
-      const base = before.deck.slides[slide - 1]?.paragraphs;
-      const changed = after.deck.slides[slide - 1]?.paragraphs;
-      if (!base || !changed || base.length !== changed.length) {
-        setResult('页面结构不一致，无法逐条对照。');
-        return;
+      const changes: SlideChange[] = [];
+      for (const page of pages.split(',').map(Number)) {
+        const base = before.deck.slides[page - 1]?.paragraphs;
+        const changed = after.deck.slides[page - 1]?.paragraphs;
+        if (!base || !changed || base.length !== changed.length) {
+          setResult('页面结构不一致，无法逐条对照。');
+          return;
+        }
+        base.forEach((line, index) => {
+          if (line !== changed[index])
+            changes.push({ page, paragraph: index + 1, before: line, after: changed[index] });
+        });
       }
-      setResult(
-        base.flatMap((line, index) =>
-          line === changed[index] ? [] : [{ paragraph: index + 1, before: line, after: changed[index] }]
-        )
-      );
+      setResult(changes);
     }
     void load().catch(() => {
       if (active) setResult('无法读取对照内容，请稍后重试。');
@@ -223,7 +254,7 @@ function ChangedText({ sessionId, messageId, file, original }: ComparisonProps) 
     return () => {
       active = false;
     };
-  }, [sessionId, messageId, file, priorFile, priorId, slide]);
+  }, [sessionId, messageId, file, priorFile, priorId, pages]);
 
   useLayoutEffect(() => {
     const view = list.current;
@@ -231,7 +262,12 @@ function ChangedText({ sessionId, messageId, file, original }: ComparisonProps) 
       view.parentElement?.scrollIntoView({ block: 'nearest' });
   }, [result]);
   return (
-    <div className="slide-compare-body" ref={list} tabIndex={0} aria-label="本页文字对照">
+    <div
+      className="slide-compare-body"
+      ref={list}
+      tabIndex={0}
+      aria-label={original.slides ? '多页文字对照' : '本页文字对照'}
+    >
       {!result || typeof result === 'string' ? (
         <p role="status">{result ?? '正在核对原稿与修订版…'}</p>
       ) : !result.length ? (
@@ -239,7 +275,12 @@ function ChangedText({ sessionId, messageId, file, original }: ComparisonProps) 
       ) : (
         <ol>
           {result.map((item) => (
-            <li key={item.paragraph}>
+            <li key={item.page + '-' + item.paragraph}>
+              {original.slides && (
+                <button className="slide-compare-link" type="button" onClick={() => onPick(item.page)}>
+                  查看第 {item.page} 页
+                </button>
+              )}
               <div>
                 <span>原文</span>
                 <del>{item.before}</del>
@@ -262,7 +303,10 @@ function SlideComparison(props: ComparisonProps) {
   return (
     <details className="slide-compare" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>
-        对照第 {props.original.slide} 页修改<span title={name}>{name}</span>
+        {props.original.slides
+          ? '对照 ' + props.original.slides.length + ' 页修改'
+          : '对照第 ' + props.original.slide + ' 页修改'}
+        <span title={name}>{name}</span>
       </summary>
       {open && <ChangedText {...props} />}
     </details>
@@ -307,17 +351,7 @@ export function PresentationPreview(props: Props) {
           正在读取演示文稿…
         </div>
       ) : result.ok ? (
-        <>
-          <SlideReader {...props} deck={result.deck} />
-          {props.revisedFrom && (
-            <SlideComparison
-              sessionId={sessionId}
-              messageId={messageId}
-              file={file}
-              original={props.revisedFrom}
-            />
-          )}
-        </>
+        <SlideReader {...props} deck={result.deck} />
       ) : (
         <p role="status">{result.message}</p>
       )}
