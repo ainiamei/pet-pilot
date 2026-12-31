@@ -463,7 +463,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   const submitComposer = () => {
     if (submitDisabled || focusPendingReview(model)) return;
     if (steerCurrentTurn) void steerCurrentTurn();
-    else void handleSend();
+    else {
+      // A new turn sent while reading an earlier result should follow its own response.
+      if (!queueNext && !researchPlan && !promptInput.trimStart().startsWith('/') && !find.active) followLatest();
+      void handleSend();
+    }
   };
   const checkpoint = currentSession?.checkpoint;
   const pendingPatch = checkpoint?.recentActions?.at(-1)?.patch;
@@ -604,9 +608,10 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   }, [find.active]);
   useLayoutEffect(() => {
     if (!followTail.current) return;
+    if (pendingTurn || latestTurn?.presentationFiles?.length) followProgress();
     const frame = requestAnimationFrame(followProgress);
     return () => cancelAnimationFrame(frame);
-  }, [currentSession?.messages, pendingTurn, scheduledTurn, approval, runStatusText, followProgress]);
+  }, [currentSession?.messages, pendingTurn, scheduledTurn, approval, runStatusText, followProgress, latestTurn?.presentationFiles]);
 
   return (
     <TerminalComposer.Provider value={terminal.capture}>
@@ -898,7 +903,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   ))}
                 {desktopAvailable && msg.presentationFiles?.filter(item => msg.artifacts?.includes(item.file)).map(item =>
                   <PresentationPreview key={currentSession.id + msg.id + item.file + item.version.digest}
-                    file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide}
+                    file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide} onReady={followProgress}
                     onEdit={prefix => {
                       updateDraft(current => ({ prompt: prefix + current.prompt.replace(/^修改《[^》]+\.pptx》第 \d+ 页，/iu, ''), error: '' }));
                       composerInput.current?.focus();

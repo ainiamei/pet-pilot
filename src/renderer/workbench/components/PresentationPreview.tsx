@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type {
   PresentationPreview as Preview,
   PresentationTarget,
@@ -46,6 +46,7 @@ function SlideCanvas({ aspect, slide }: { aspect: number; slide: SlideContent })
 
 interface Props extends PresentationTarget {
   initialSlide?: number;
+  onReady: () => void;
   onEdit: (prompt: string) => void;
 }
 
@@ -175,6 +176,10 @@ function SlideReader({
 export function PresentationPreview(props: Props) {
   const { sessionId, messageId, file } = props;
   const [result, setResult] = useState<Preview>();
+  const { onReady } = props;
+  useLayoutEffect(() => {
+    if (result) onReady();
+  }, [result, onReady]);
   const container = useRef<HTMLDivElement>(null);
   useEffect(() => {
     let active = true;

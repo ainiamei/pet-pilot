@@ -137,9 +137,18 @@ async function test() {
     assert.equal(ledger.snapshot().rows.length, 6);
     assert.equal(ledger.snapshot().rows[0].expiresAt, undefined);
     assert.equal(ledger.snapshot().rows[0].machineId, '1234-5678-ABCD-ABCD');
-    for (const width of [1210, 740]) {
-      win.setSize(width, 800);
-      await delay(200);
+    // Hidden windows may retain their previous native bounds on the Windows runner.
+    // Exercise the actual CSS breakpoint and wait for the new renderer viewport.
+    for (const width of [1210, 1041, 1040, 740]) {
+      win.webContents.enableDeviceEmulation({
+        screenPosition: 'desktop',
+        screenSize: { width, height: 800 },
+        viewPosition: { x: 0, y: 0 },
+        deviceScaleFactor: 1,
+        viewSize: { width, height: 800 },
+        scale: 1
+      });
+      await waitFor('innerWidth===' + width);
       if (process.env.INTOVO_TEST_SCREENSHOTS)
         fs.writeFileSync(
           path.join(process.env.INTOVO_TEST_SCREENSHOTS, 'manager-' + width + '.png'),

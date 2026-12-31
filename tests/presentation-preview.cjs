@@ -72,6 +72,13 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
   });
   const target = { file, sessionId: session.id, messageId: message.id };
   assert.equal((await handlers[channel]({}, target)).ok, false);
+  const sent = [];
+  handlers['pilot:send-prompt'] = (_, input) => {
+    sent.push(input.prompt);
+    return { ok: true, sessionId: session.id, requestId: input.requestId, executionId: 'slide-edit' };
+  };
+  handlers['pilot:turn-checkpoint-record'] = () => true;
+  handlers['pilot:get-queued-turns'] = () => ({ ok: true, turns: [] });
   const scenario = { sessions: [session], tasks: [], actions: [], handlers };
   const capture = async (name) => {
     if (process.env.INTOVO_PREVIEW_TEST_DIR) {
@@ -79,7 +86,7 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
       fs.writeFileSync(path.join(process.env.INTOVO_PREVIEW_TEST_DIR, name + '.png'), image.toPNG());
     }
   };
-  await runTaskWorkbench(win, root, scratch, copied, scenario, async ({ js, until, key }) => {
+  await runTaskWorkbench(win, root, scratch, copied, scenario, async ({ js, until, key, send }) => {
     const preview = "el('.slide-preview')";
     const canvas = "el('.slide-preview .slide-canvas')";
     const click = (selector) => js("el('.slide-preview " + selector + "').click()");
@@ -123,6 +130,37 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
         false
       );
     }
+    // Follow a user submission from an earlier page, including a late preview resize.
+    const chat = "el('.chat-scroll')";
+    await js(chat + '.scrollTop=0');
+    await until("!!el('.chat-jump')");
+    await key('Enter');
+    await until("el('.composer-textarea').value===''");
+    assert.deepEqual(sent, ['修改《运营月报.pptx》第 2 页，这里保留未发送草稿']);
+    const revision = {
+      ...message,
+      id: 'revision',
+      executionId: 'slide-edit',
+      createdAt: 4,
+      content: '已保留原稿。',
+      presentationFiles: message.presentationFiles.map((item) => ({ ...item, slide: 2 }))
+    };
+    session.messages.push(
+      { id: 'question', role: 'user', executionId: 'slide-edit', content: sent[0], createdAt: 3 },
+      revision
+    );
+    session.updatedAt = 4;
+    send('session-updated', session);
+    await until("el('[data-message-id=revision] .slide-pages select')?.value==='1'");
+    await until(chat + '.scrollHeight-' + chat + '.scrollTop-' + chat + '.clientHeight<=12');
+    await js(chat + '.scrollTop=0');
+    await until("!!el('.chat-jump')");
+    session.updatedAt++;
+    revision.content += ' 备注已保留。';
+    send('session-updated', session);
+    await until("el('[data-message-id=revision]').innerText.includes('备注已保留')");
+    await js('new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))');
+    assert.equal(await js(chat + '.scrollTop'), 0);
     fs.renameSync(file, file + '.old');
     fs.copyFileSync(file + '.old', file);
     assert.equal(
