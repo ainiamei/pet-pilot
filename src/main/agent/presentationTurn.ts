@@ -5,6 +5,7 @@ import type { ChatMessage, TaskRequirements, ToolCallEntry } from '../../shared/
 import { isOrdinaryChat } from './quickChat';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { tableSource as answerTable } from './chatTableExport';
+import { presentationLines } from '../export/presentationLines';
 import { markdownTables } from '../export/markdownTables';
 import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
 import { chartOutline } from './presentationTables';
@@ -489,6 +490,36 @@ function pageRepair(candidate: string, sections: string[], problem: PageIssue) {
   };
 }
 
+/** A writer can count the cover twice. Group two adjacent, short sections
+ * only after both pass review, preserving their original order and notes. */
+function fitAdjacentSections(slides: Slide[]) {
+  let chosen: { index: number; score: number; page: Slide } | undefined;
+  for (const [index, first] of slides.entries()) {
+    const second = slides[index + 1];
+    if (!second || first.source || second.source) continue;
+    const title = first.title + ' · ' + second.title;
+    const bullets = [...first.bullets, ...second.bullets];
+    if (
+      title.length > 34 ||
+      bullets.length > 6 ||
+      bullets.some((point) => presentationLines(point).length !== 1) ||
+      new Set(bullets).size !== bullets.length
+    )
+      continue;
+    const shared = Array.from(first.title.matchAll(/(?=([\p{L}\p{N}]{2}))/gu)).filter(([, pair]) =>
+      second.title.includes(pair)
+    ).length;
+    const summary = /结论|小结|概述|概览|总结|建议|下一步|回顾/u.test(title);
+    const score = shared * 100 + (summary ? 50 : 0) - bullets.length * 4 - title.length;
+    if (!chosen || score > chosen.score) {
+      const notes = [first.notes, second.notes].filter(Boolean).join('\n');
+      chosen = { index, score, page: { title, bullets, notes: notes || undefined } };
+    }
+  }
+  if (!chosen) throw Error('多了一页正文，内容过长，无法在保留全部要点的同时合并到一页。请按指定页数精简。');
+  slides.splice(chosen.index, 2, chosen.page);
+}
+
 function parse(
   text: string,
   count: number | undefined,
@@ -533,12 +564,20 @@ function parse(
     if (!body || body.length > 120) throw Error('每条正文须以短横线开头，长度不超过 120 字。');
     slide.bullets.push(body);
   }
+  const canGroup =
+    count !== undefined &&
+    slides.length === count &&
+    !sources.length &&
+    !sections.length &&
+    !/(?:分别|单独|独立|各占|每页|逐页|一页一|第\s*[\d一二三四五六七八九十]+\s*页|one per slide|separate slides)/iu.test(
+      prompt
+    );
   if (
     !title ||
     title.length > 68 ||
     !slides.length ||
     slides.length > 32 ||
-    (count !== undefined && slides.length !== count - 1) ||
+    (count !== undefined && slides.length !== count - 1 && !canGroup) ||
     (!count && slides.length < 3)
   )
     throw Error(
@@ -673,6 +712,10 @@ function parse(
         .join('\n');
   }
   reviewContent(slides);
+  if (canGroup) {
+    fitAdjacentSections(slides);
+    reviewContent(slides);
+  }
   const missing = missingFigure(prompt.replace(/[\p{L}\p{N}_.-]+\.pptx\b/giu, ''), [
     title,
     ...slides.flatMap((s) => [s.title, ...s.bullets])

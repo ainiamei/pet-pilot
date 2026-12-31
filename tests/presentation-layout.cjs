@@ -159,6 +159,35 @@ module.exports = ({
     assert.equal(presentationBrief(chat.messages, topic), undefined);
     assert.deepEqual(fs.readdirSync(workspace), []);
   });
+  test('6. an extra short section fits alongside a neighbor without losing headings, bullets or notes', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const run = orchestrate(browser, [draft()], { workspace });
+    await run.run('auto', '帮我写个 PPT');
+    const done = (await run.run('auto', '给摄影师讲照片备份，5 页，附演讲备注。')).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    assert.equal(done.toolCalls.length, 1);
+    const [file] = done.artifacts;
+    const view = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(view.slides.length, 5);
+    for (const [i, [title, ...points]] of pages.entries()) {
+      const page = view.slides.find((s) => s.paragraphs[0]?.includes(title));
+      assert(page, title);
+      for (const point of points) assert(page.paragraphs.includes(point), point);
+      assert(page.notes.includes(notes[i]));
+    }
+    const locked = '给摄影师制作 5 页 PPT，讲清本地与云端、恢复演练、交付前的检查和下一步行动，附演讲备注。';
+    const fixed = orchestrate(browser, [draft(), draft(pages.slice(1))], { workspace: folder() });
+    const answer = (await fixed.run('auto', locked)).messages.at(-1);
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    const [out] = answer.artifacts;
+    const exact = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(
+      exact.slides.slice(1).map((p) => p.paragraphs[0]),
+      pages.slice(1).map((p) => p[0])
+    );
+  });
   test('6. general tool turns count the cover and every physical page before publishing', async ({
     browser
   }) => {

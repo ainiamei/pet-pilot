@@ -30,6 +30,9 @@ function layoutFor(page: Page, index: number, total: number): Layout {
   const { title, points } = page;
   if (page.chart || points.length < 2 || points.length > 5 || points.some((item) => item.length !== 1))
     return 'plain';
+  // A combined page may include a process and an unrelated conclusion.
+  // Do not turn all of its points into steps or competing options.
+  if (title.includes(' · ')) return 'plain';
   const count = points.length;
   if (
     count <= 4 &&
