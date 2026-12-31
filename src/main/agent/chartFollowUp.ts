@@ -1,0 +1,163 @@
+import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
+import path from 'node:path';
+
+import type { ChartSource, ChartWindow, SlideSeries } from '../../shared/presentation';
+import type { AgentSession } from '../../shared/types';
+import { matchesFileVersion } from '../store/fileVersionGuard';
+import { metricNames } from './chartSelectionIntent';
+import { chartWindow } from './chartWindow';
+import { tableSource as answerTable } from './chatTableExport';
+import { chatTableInput, type PresentationSources, type SourceRequest } from './presentationSources';
+import { assertTaskPath } from './taskPath';
+
+function digest(value: string) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+export function rememberChart(
+  materials: PresentationSources | undefined,
+  messageId: string,
+  pages?: number
+): ChartSource | undefined {
+  if (!materials?.singleTable || !materials.series?.length) return;
+  const { chart, sheet, selection, window, locks, title, chat, revision } = materials.request;
+  if (!chart) return;
+  let origin = revision?.origin;
+  if (!origin) {
+    if (chat) {
+      origin =
+        typeof chat === 'string'
+          ? { messageId, role: 'user', digest: digest(chat) }
+          : { messageId: chat.id, role: 'assistant', digest: digest(answerTable(chat)) };
+    } else {
+      const version = materials.tableVersion;
+      if (!version?.exists) return;
+      origin = { messageId, version };
+    }
+  }
+  return { origin, chart, sheet, selection, window, locks, title, pages };
+}
+
+interface Edit {
+  chart?: SlideSeries['kind'];
+  window?: ChartWindow | null;
+  metrics?: string[];
+}
+
+/** Require a complete edit request. No file paths, unrelated actions, or values from slide prose. */
+function chartEdit(prompt: string) {
+  if (
+    prompt.length > 300 ||
+    /[?？\n\r/\\]|不要|不能|禁止|如何|怎么|能否|可不可以|发送|发给|另存|覆盖|上传|导出|筛选|排序|删除|添加|生成|提交|预测|计算/u.test(
+      prompt
+    )
+  )
+    return;
+  const text = prompt
+    .normalize('NFKC')
+    .trim()
+    .replace(/[。!]+$/u, '')
+    .replace(/^(?:请你?|麻烦你?)?(?:帮我|给我)?\s*/u, '');
+  const edit: Edit = {};
+  for (const term of text.split(/\s*[,;]\s*/u)) {
+    const type =
+      /^(?:把|将)?(?:图表?|图表类型)?\s*(?:改成|换成|改用|改为|换为|换用|用)\s*(折线|曲线|柱状|柱形|饼状?)图$/u.exec(
+        term
+      );
+    if (type) {
+      if (edit.chart) return;
+      edit.chart = type[1].startsWith('柱') ? 'column' : type[1].startsWith('饼') ? 'pie' : 'line';
+      continue;
+    }
+    if (/^(?:恢复|改回|显示|展示)(?:全部|所有)(?:月份|数据|行|时间段)$/u.test(term)) {
+      if (edit.window !== undefined) return;
+      edit.window = null;
+      continue;
+    }
+    const marker =
+      /^(?:(?:把|将)?(?:指标|纵轴|数值列|数据系列))?(?:改成|改为|改用|换成|换用|换为)?\s*(?:(?:只|仅)(?:展示|显示|看|保留|选取|取|用))?\s*/u.exec(
+        term
+      )?.[0];
+    if (!marker?.trim()) return;
+    const tail = term.slice(marker.length);
+    const window = chartWindow(tail);
+    if (window) {
+      if (edit.window !== undefined) return;
+      edit.window = window;
+      continue;
+    }
+    if (
+      edit.metrics ||
+      (!/^[「《“"]/u.test(tail) && !/指标|纵轴|数值列|系列|只看|仅看|只展示|只显示/u.test(marker))
+    )
+      return;
+    const fields = metricNames(tail);
+    if (!fields || fields.rest.trim()) return;
+    edit.metrics = fields.names;
+  }
+  return edit;
+}
+
+export function chartFollowUp(session: AgentSession, prompt: string) {
+  const last = session.messages.at(-1);
+  if (
+    last?.role !== 'assistant' ||
+    last.runStatus !== 'completed' ||
+    last.inherited ||
+    last.artifacts?.length !== 1 ||
+    last.presentationFiles?.length !== 1
+  )
+    return;
+  const deck = last.presentationFiles[0];
+  const prior = deck.chartSource;
+  if (!prior || deck.file !== last.artifacts[0] || deck.provisional) return;
+  const edit = chartEdit(prompt);
+  if (!edit) return;
+
+  // Run file checks only inside the task's error boundary, after tool access has been checked.
+  return () => {
+    const { origin, chart, sheet, selection, window, title, locks } = prior;
+    const message = session.messages.find((m) => m.id === origin.messageId);
+    const stale = '原表已变更或找不到原始数据，请重新添加表格。';
+    if (!message || message.inherited) throw Error(stale);
+    const verify = () => {
+      assertTaskPath(session.workspaceDir, deck.file);
+      const info = lstatSync(deck.file, { throwIfNoEntry: false });
+      if (!info?.isFile() || info.size !== deck.version.size || !matchesFileVersion(deck.file, deck.version))
+        throw Error('上一份演示文稿已移动或发生变化，请核对后再修改。');
+    };
+    verify();
+    const sources: SourceRequest = {
+      files: [],
+      chart: edit.chart ?? chart,
+      sheet,
+      selection: edit.metrics ? { ...selection, metrics: edit.metrics } : selection,
+      window: edit.window === null ? undefined : (edit.window ?? window),
+      title,
+      locks,
+      localOnly: true,
+      revision: { origin, verify }
+    };
+    if ('version' in origin) {
+      const file = message.attachments?.[0];
+      if (
+        message.role !== 'user' ||
+        message.attachments?.length !== 1 ||
+        !file ||
+        !path.isAbsolute(file) ||
+        !/\.(?:xlsx|csv|tsv|md|markdown)$/iu.test(file)
+      )
+        throw Error(stale);
+      const info = lstatSync(file, { throwIfNoEntry: false });
+      if (!info?.isFile() || info.size !== origin.version.size) throw Error(stale);
+      sources.files = [path.resolve(file)];
+    } else {
+      if (message.role !== origin.role) throw Error(stale);
+      const body = message.role === 'user' ? chatTableInput(message.content)?.chat : answerTable(message);
+      if (typeof body !== 'string' || digest(body) !== origin.digest) throw Error(stale);
+      sources.chat = message.role === 'user' ? body : message;
+    }
+    return { prompt, current: false, query: undefined, file: undefined, count: prior.pages, sources };
+  };
+}

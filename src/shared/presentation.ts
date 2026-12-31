@@ -1,11 +1,38 @@
 import type { FileVersionGuard } from './fileReview';
 
+export interface ChartSelection {
+  range?: string;
+  category?: string;
+  metrics?: string[];
+}
+
+export interface ChartWindow {
+  direction: 'first' | 'last';
+  count: number;
+  unit: 'rows' | 'months';
+}
+
+/** Keep the input identity, never a second copy of a private table or a path from model text. */
+export interface ChartSource {
+  origin:
+    | { messageId: string; version: FileVersionGuard }
+    | { messageId: string; digest: string; role: 'user' | 'assistant' };
+  chart: SlideSeries['kind'] | 'auto';
+  sheet?: string;
+  selection?: ChartSelection;
+  window?: ChartWindow;
+  pages?: number;
+  locks: string[];
+  title?: string;
+}
+
 /** A page selection refers to the original bytes, even across relaunches and follow-up turns. */
 export interface PresentationFile {
   file: string;
   version: FileVersionGuard;
   slide?: number;
   provisional?: boolean;
+  chartSource?: ChartSource;
   revisedFrom?: { messageId: string; file: string; slide: number };
 }
 

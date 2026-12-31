@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import type { ChatMessage } from '../../shared/types';
-import type { SlideSeries } from '../../shared/presentation';
+import { extractChartWindow } from './chartWindow';
+import type { ChartSource, SlideSeries } from '../../shared/presentation';
 import { tableSource, type TableSource, type ChartKind } from './presentationTables';
 import { chartSelection } from './chartSelectionIntent';
 import type { ChartSelection } from '../office/chartSelection';
@@ -26,6 +27,8 @@ export interface SourceRequest {
   chart?: ChartKind;
   sheet?: string;
   selection?: ChartSelection;
+  window?: ChartSource['window'];
+  revision?: { origin: ChartSource['origin']; verify: () => void };
   chat?: string | ChatMessage;
   locks: string[];
   title?: string;
@@ -81,6 +84,7 @@ export function documentInputs(text: string, attachments: readonly string[], cha
   let chart: ChartKind | undefined;
   let sheet: string | undefined;
   let selection: ChartSelection | undefined;
+  let window: ChartSource['window'];
   const sheets = Boolean(chat) || attachments.every((file) => /\.(?:xlsx|csv|tsv)$/iu.test(file));
   const hasTables =
     sheets ||
@@ -119,7 +123,9 @@ export function documentInputs(text: string, attachments: readonly string[], cha
       command = command.replace(/(?:全部|所有|各个?)工作表/gu, '附件');
     }
     if (/工作表|\bsheets?\b|第.{0,4}张表/iu.test(command)) return;
-    const scoped = chartSelection(command);
+    const subset = extractChartWindow(command);
+    window = subset.window;
+    const scoped = chartSelection(subset.command);
     if (!scoped) return;
     selection = scoped.selection;
     command = scoped.command;
@@ -163,6 +169,7 @@ export function documentInputs(text: string, attachments: readonly string[], cha
     chart,
     sheet,
     selection,
+    window,
     chat,
     title: titleMatch?.[1].trim(),
     localOnly
@@ -201,6 +208,7 @@ export class PresentationSources {
   readonly documents: DocumentSource[] = [];
   readonly tables: TableSource[] = [];
   series?: Array<SlideSeries | undefined>;
+  singleTable = false;
   private total = 0;
   constructor(readonly request: SourceRequest) {
     if (request.files.length > 8) throw Error('请将资料分批，每次最多选择 8 份文档。');
@@ -208,11 +216,17 @@ export class PresentationSources {
       throw Error('不同目录中有同名资料，请先改名以便核对来源。');
   }
 
+  get tableVersion() {
+    if (this.request.files.length === 1) return this.versions.get(this.request.files[0]);
+    return undefined;
+  }
+
   get pending() {
     return this.request.files[this.documents.length + this.tables.length];
   }
 
   readonly verify = () => {
+    this.request.revision?.verify();
     for (const [file, version] of this.versions) {
       const info = lstatSync(file, { throwIfNoEntry: false });
       if (!info?.isFile() || info.size !== version.size || !matchesFileVersion(file, version))
@@ -229,6 +243,16 @@ export class PresentationSources {
     if (!info.isFile() || info.size > BigInt(maxBytes) || info.nlink !== 1n)
       throw Error('请选择不超过 12 MB 且没有链接的普通文档。');
     const version = captureFileVersion(file, { realPath: realpathSync.native(file), chunks, maxBytes }, info);
+    const origin = this.request.revision?.origin;
+    if (
+      origin &&
+      'version' in origin &&
+      (origin.version.realPath !== version.realPath ||
+        origin.version.identity !== version.identity ||
+        origin.version.digest !== version.digest ||
+        origin.version.size !== version.size)
+    )
+      throw Error('原表已变更，请重新添加附件。');
     this.versions.set(file, version);
     const bytes = Buffer.concat(chunks);
     if (this.request.chart) {

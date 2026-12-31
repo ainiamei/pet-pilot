@@ -39,6 +39,233 @@ module.exports = ({
     ).messages.at(-1);
   const query = '把附件 Excel 做成 4 页可编辑的 PPT，标题为「经营指标」，用折线图展示趋势，不联网。';
   const workbook = () => buildWorkbook([{ name: '月度数据', rows }]);
+
+  test('6. chart revisions stop before publication if the source or the earlier deck changes', async ({
+    browser
+  }) => {
+    for (const mutation of [
+      'replaced',
+      'changed',
+      'deleted',
+      'deck',
+      'during-read',
+      'during-export',
+      'message'
+    ]) {
+      const workspace = folder();
+      const file = path.join(workspace, '业绩.csv');
+      const input = '月份,收入\n1月,80\n2月,70\n3月,60';
+      fs.writeFileSync(file, input);
+      const task = orchestrate(browser, [], { workspace });
+      const first = await ask(task, file, '把附件做成 PPT，画折线图。');
+      assert.equal(first.runStatus, 'completed', first.content);
+      const [deck] = first.artifacts;
+      const change = () => fs.writeFileSync(file, input.replace('70', '75'));
+      if (mutation === 'replaced') {
+        fs.renameSync(file, file + '.old');
+        fs.writeFileSync(file, input);
+      }
+      if (mutation === 'deleted') fs.unlinkSync(file);
+      if (mutation === 'changed') change();
+      if (mutation === 'deck') fs.appendFileSync(deck, '!');
+      if (mutation === 'message') task.session.messages.find((m) => m.role === 'user').attachments = [];
+      let raced = false;
+      const runner = orchestrate(browser, [], {
+        workspace,
+        session: task.session,
+        onPresenceChange: ({ statusText }) => {
+          if (raced) return;
+          if (mutation === 'during-read' && statusText?.includes('正在读取')) {
+            raced = true;
+            change();
+          }
+          if (mutation === 'during-export' && statusText?.includes('正在写入图表')) {
+            raced = true;
+            fs.appendFileSync(deck, '!');
+          }
+        }
+      });
+      const result = (await runner.run('auto', '只看最后两个月')).messages.at(-1);
+      if (mutation.startsWith('during')) assert.ok(raced, mutation);
+      assert.notEqual(result.runStatus, 'completed', mutation);
+      assert.match(
+        result.content,
+        /原表|已变更|发生变化|重新添加|未能完整读取|未能交付|导出文档失败/,
+        mutation + ' ' + result.content
+      );
+      assert(!result.artifacts?.length);
+      assert.deepEqual(
+        fs.readdirSync(workspace).filter((n) => n.endsWith('.pptx')),
+        [path.basename(deck)]
+      );
+    }
+  });
+  test('6. first and last month filters stay inside a chosen rectangle and keep the original category column', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '业绩.tsv');
+    fs.writeFileSync(
+      file,
+      '说明\n备注\t支出\t月份\t利润\n错\t2\t2025-11\t-1\n错\t3\t2025-12\t5\n错\t4\t2026-01\t6\n错\t8\t2026-02\t10\n错\t88\t2026-03\t12'
+    );
+    const task = orchestrate(browser, [], { workspace });
+    const first = await ask(
+      task,
+      file,
+      '把附件的 B2:D6 做成 PPT，以“月份”为横轴，只展示“支出”，只看前三个月，用折线图，标题为《经营明细》。'
+    );
+    assert.equal(first.runStatus, 'completed', first.content);
+    const open = async (reply) => readPresentation(reply.artifacts[0], fs.readFileSync(reply.artifacts[0]));
+    assert.deepEqual((await open(first)).slides[1].chart.values, [2, 3, 4]);
+    const answer = (await task.run('auto', '只看最近2个月，指标改为利润')).messages.at(-1);
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    const { slides } = await open(answer);
+    assert(slides[0].paragraphs.includes('经营明细'));
+    assert.deepEqual(slides[1].chart.labels, ['2026-01', '2026-02']);
+    assert.deepEqual(slides[1].chart.values, [6, 10]);
+    assert.match(slides[1].notes, /C5:C6 \/ D5:D6/);
+    const all = (await task.run('auto', '恢复全部月份')).messages.at(-1);
+    assert.deepEqual((await open(all)).slides[1].chart.values, [-1, 5, 6, 10]);
+  });
+  test('6. a time request never treats unverified, unordered or missing months as consecutive data', async ({
+    browser
+  }) => {
+    for (const [labels, command] of [
+      [['甲', '乙', '丙'], '只看前两个月'],
+      [['1月', '3月', '2月'], '只保留最后两个月'],
+      [['一月', '二月', '四月'], '只看最近两个月'],
+      [['1月', '2月', '3月'], '只看前四个月'],
+      [['1月', '2月', '3月'], '改成只看最后一行'],
+      [['1月', '2月', '3月'], '换成「利润」']
+    ]) {
+      const workspace = folder();
+      const file = path.join(workspace, '趋势.csv');
+      fs.writeFileSync(file, ['月份,收入', ...labels.map((s, i) => s + ',' + i)].join('\n'));
+      const task = orchestrate(browser, [], { workspace });
+      const first = await ask(task, file, '把附件做成 PPT，画折线图。');
+      assert.equal(first.runStatus, 'completed', first.content);
+      const result = (await task.run('auto', command)).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed', result.content);
+      assert.match(result.content, /月份|区间|制图字段|唯一匹配/);
+      assert(!result.artifacts?.length);
+    }
+  });
+
+  test('6. chart corrections keep explicit page counts and leave unrelated requests alone', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '业绩.csv');
+    fs.writeFileSync(file, '月份,收入\n1月,80\n2月,70\n3月,60\n4月,50');
+    const task = orchestrate(browser, [], { workspace });
+    const first = await ask(task, file, '把附件做成 3 页 PPT，画折线图。');
+    assert.equal(first.runStatus, 'completed', first.content);
+    const preview = (await task.run('auto', '预览第 2 页')).messages.at(-1);
+    assert.equal(preview.runStatus, 'completed', preview.content);
+    const change = (await task.run('auto', '换成柱状图')).messages.at(-1);
+    assert.equal(change.runStatus, 'completed', change.content);
+    const [copy] = change.artifacts;
+    const { slides } = await readPresentation(copy, fs.readFileSync(copy));
+    assert.equal(slides.length, 3);
+    assert.equal(slides[2].chart.kind, 'column');
+    for (const command of [
+      '不要换成折线图。',
+      '怎么换成折线图？',
+      '改成只看前三个月，然后发给老板。',
+      '改成只看前三个月，改用柱状图，换成折线图。',
+      '换成中文',
+      '换成折线图，另存为 PDF',
+      '换成折线图，删除旧版'
+    ]) {
+      const runner = orchestrate(browser, ['已收到。'], {
+        workspace,
+        session: JSON.parse(JSON.stringify(task.session))
+      });
+      const result = (await runner.run('auto', command)).messages.at(-1);
+      assert(!result.artifacts?.length, command);
+      assert(
+        !result.toolCalls?.some((c) => ['read_file', 'export_office_document'].includes(c.name)),
+        command
+      );
+    }
+    const next = orchestrate(browser, ['已收到。'], {
+      workspace,
+      session: JSON.parse(JSON.stringify(task.session))
+    });
+    next.session.messages.push({
+      role: 'assistant',
+      runStatus: 'answered',
+      id: 'newer',
+      content: '最新话题'
+    });
+    const result = (await next.run('auto', '换成折线图')).messages.at(-1);
+    assert(!result.artifacts?.length);
+    assert(!result.toolCalls?.length);
+  });
+
+  const scopePrompt = '把附件的「经营概览」工作表做成可编辑 PPT，只展示“完成率”，按月份画折线图，不联网。';
+
+  test('6. successive chart corrections rebind to the exact workbook and keep earlier copies after reload', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '指标.xlsx');
+    const bytes = await formulaWorkbook();
+    fs.writeFileSync(file, bytes);
+    let runner = orchestrate(browser, [], { workspace });
+    const first = await ask(runner, file, scopePrompt);
+    assert.equal(first.runStatus, 'completed', first.content);
+    const saved = new Map([
+      [file, bytes],
+      [first.artifacts[0], fs.readFileSync(first.artifacts[0])]
+    ]);
+    for (const [command, name, kind, labels, values, ref] of [
+      ['改成只看前三个月。', '完成率', 'line', ['1月', '2月', '3月'], [0.75, 100 / 150, 0], /A2:A4 \/ C2:C4/],
+      [
+        '换成“净收入（万元）”，改用柱状图。',
+        '净收入（万元）',
+        'column',
+        ['1月', '2月', '3月'],
+        [180, 100, -30],
+        /A2:A4 \/ B2:B4/
+      ],
+      ['只保留最后两个月', '净收入（万元）', 'column', ['3月', '4月'], [-30, 420], /A4:A5 \/ B4:B5/],
+      ['换成折线图', '净收入（万元）', 'line', ['3月', '4月'], [-30, 420], /A4:A5 \/ B4:B5/],
+      [
+        '恢复全部月份',
+        '净收入（万元）',
+        'line',
+        ['1月', '2月', '3月', '4月'],
+        [180, 100, -30, 420],
+        /A2:A5 \/ B2:B5/
+      ]
+    ]) {
+      const session = JSON.parse(JSON.stringify(runner.session));
+      runner = orchestrate(browser, [], { session, workspace });
+      const answer = (await runner.run('auto', command)).messages.at(-1);
+      assert.equal(answer.runStatus, 'completed', command + ' ' + answer.content);
+      assert.equal(answer.usage?.totalTokens ?? 0, 0);
+      assert.deepEqual(
+        answer.toolCalls.map((c) => c.name),
+        ['read_file', 'export_office_document']
+      );
+      assert.equal(answer.toolCalls[0].args.path, file);
+      const [out] = answer.artifacts;
+      assert(!saved.has(out));
+      for (const [previous, data] of saved) assert(fs.readFileSync(previous).equals(data));
+      saved.set(out, fs.readFileSync(out));
+      const { slides } = await readPresentation(out, saved.get(out));
+      assert.equal(slides.length, 2);
+      assert.deepEqual(slides[1].chart.labels, labels);
+      assert.equal(slides[1].chart.name, name);
+      assert.equal(slides[1].chart.kind, kind);
+      assert.deepEqual(slides[1].chart.values, values);
+      assert.match(slides[1].notes, ref);
+      assert(!slides[1].notes.includes('99999'));
+    }
+  });
+
   test('6. a requested metric is a real output boundary even when it depends on omitted formula columns', async ({
     browser
   }) => {
@@ -556,6 +783,16 @@ module.exports = ({
       assert.equal(view.slides[1].chart.kind, 'pie');
       assert.deepEqual(view.slides[1].chart.values, [32, 0, 68]);
       assert(view.slides[1].notes.includes(inline ? '本条消息' : '上一条回复'));
+      const change = (await task.run('auto', '只看最后两行，改用柱状图。')).messages.at(-1);
+      assert.equal(change.runStatus, 'completed', change.content);
+      const edited = await readPresentation(change.artifacts[0], fs.readFileSync(change.artifacts[0]));
+      assert.deepEqual(edited.slides[1].chart.values, [0, 68]);
+      assert.equal(edited.slides[1].chart.kind, 'column');
+      assert.match(edited.slides[1].notes, /A3:A4 \/ B3:B4/);
+      task.session.messages[0].content = task.session.messages[0].content.replace('68', '78');
+      const invalid = (await task.run('auto', '换成折线图')).messages.at(-1);
+      assert.match(invalid.content, /原表已变更/);
+      assert(!invalid.artifacts?.length);
     }
     const task = orchestrate(browser, [], { workspace: folder() });
     task.session.messages.push(

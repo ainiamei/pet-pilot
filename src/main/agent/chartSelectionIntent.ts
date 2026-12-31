@@ -15,7 +15,7 @@ function field(value: string) {
 }
 
 /** Stop at the boundary of a list. Additional actions must reach the outer intent checks. */
-function metricNames(text: string) {
+export function metricNames(text: string) {
   const names: string[] = [];
   let rest = text;
   for (;;) {

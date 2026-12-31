@@ -15,7 +15,8 @@ export function rememberPresentation(
   file: string,
   slide?: number,
   provisional?: boolean,
-  input?: PresentationFile
+  input?: PresentationFile,
+  chartSource?: PresentationFile['chartSource']
 ) {
   if (!/\.pptx$/i.test(file) || !path.isAbsolute(file)) return;
   try {
@@ -43,7 +44,7 @@ export function rememberPresentation(
       previous && input && slide ? { messageId: previous.id, file: input.file, slide } : undefined;
     message.presentationFiles = [
       ...(message.presentationFiles ?? []).filter((item) => item.file !== file),
-      { file, version, slide, provisional, revisedFrom }
+      { file, version, slide, provisional, revisedFrom, chartSource }
     ].slice(-12);
   } catch {
     // External and linked deliveries remain available through the normal file controls.

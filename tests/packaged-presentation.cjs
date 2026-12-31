@@ -220,7 +220,73 @@ async function verifySelectedMetric(workbench, read, timeoutMs) {
   const labels = cells.filter((c) => /^A[2-4]$/u.test(c.getAttribute('r'))).map((c) => c.textContent);
   const expected = [0.75, 100 / 150, 0];
   const values = cache('val').map(Number);
+
+  const ask = async (previous, prompt) => {
+    const receipt = await workbench.call('sendAgentPrompt', {
+      sessionId: result.sessionId,
+      mode: 'auto',
+      prompt
+    });
+    if (!receipt.ok || receipt.sessionId !== result.sessionId) throw Error('presentation_revision_session');
+    const reply = await workbench.awaitTurn(result.sessionId, {
+      after: previous.replyId,
+      executionId: receipt.executionId,
+      timeoutMs
+    });
+    if (
+      reply.status !== 'completed' ||
+      reply.artifacts.length !== 1 ||
+      reply.calls.map((c) => c.name).join('|') !== 'read_file|export_office_document'
+    )
+      throw Error('presentation_revision_delivery');
+    return reply;
+  };
+  const shortened = await ask(result, '改成只看最后两个月。');
+  const firstCopy = await read(shortened.artifacts[0]);
+  const firstPages = await contents(firstCopy);
+  const revised = await ask(shortened, '换成“净收入（万元）”，改用柱状图。');
+  const copy = await read(revised.artifacts[0]);
+  const pages = await contents(copy);
+  const archive = await JSZip.loadAsync(copy, { checkCRC32: true });
+  const only = async (zip, pattern, type) => {
+    const parts = zip.file(pattern);
+    if (parts.length !== 1) throw Error('presentation_revision_parts');
+    return parts[0].async(type);
+  };
+  const plot = parse(await only(archive, /^ppt\/charts\/chart\d+\.xml$/u, 'string'));
+  const excel = await JSZip.loadAsync(await only(archive, /\.xlsx$/u, 'nodebuffer'), { checkCRC32: true });
+  const revisedSheet = parse(await only(excel, /^xl\/worksheets\/sheet\d+\.xml$/u, 'string'));
+  const sourceCells = nodes(revisedSheet, 'c');
+  const chartRevisionVerified =
+    new Set([result, shortened, revised].map((reply) => reply.artifacts[0])).size === 3 &&
+    bytes.equals(await read(result.artifacts[0])) &&
+    firstCopy.equals(await read(shortened.artifacts[0])) &&
+    firstPages.length === 2 &&
+    firstPages[1].notes.includes('A3:A4 / C3:C4') &&
+    firstPages[1].notes.includes('C3 66.67%') &&
+    pages.length === 2 &&
+    pages[1].notes.includes('A3:A4 / B3:B4') &&
+    nodes(plot, 'barDir')[0]?.getAttribute('val') === 'col' &&
+    nodes(nodes(plot, 'cat')[0], 'v')
+      .map((n) => n.textContent)
+      .join('|') === '2月|3月' &&
+    nodes(nodes(plot, 'val')[0], 'v')
+      .map((n) => Number(n.textContent))
+      .join('|') === '100|-30' &&
+    sourceCells.length === 6 &&
+    !nodes(revisedSheet, 'f').length &&
+    sourceCells
+      .filter((c) => c.getAttribute('t') === 'n')
+      .map((c) => Number(c.textContent))
+      .join('|') === '100|-30' &&
+    sourceCells
+      .filter((c) => /^A[23]$/u.test(c.getAttribute('r')))
+      .map((c) => c.textContent)
+      .join('|') === '2月|3月' &&
+    JSON.stringify(pages).includes('净收入') &&
+    !/完成率|1月|4月|99999/u.test(JSON.stringify(pages));
   return {
+    chartRevisionVerified,
     endpointLabelClear:
       nodes(parse(chart), 'dLbl').some(
         (label) =>

@@ -11,6 +11,7 @@ import {
   type ChartSelection
 } from '../office/chartSelection';
 import type { CalculatedCell } from '../office/numericFormula';
+import { rowBounds } from './chartWindow';
 import type { SourceRequest } from './presentationSources';
 
 interface ChartSheet extends WorkbookSheet {
@@ -93,14 +94,19 @@ function selectedTable(table: ChartSheet, selection?: ChartSelection): ChartShee
   return { name: table.name, rows: rows.map((row) => row.map((cell) => cell.text)), location };
 }
 
-function seriesFor(source: string, table: ChartSheet, requested: ChartKind) {
-  const [header, ...data] = table.rows;
+function seriesFor(
+  source: string,
+  table: ChartSheet,
+  requested: ChartKind,
+  window?: SourceRequest['window']
+) {
+  const [header, ...rows] = table.rows;
   if (
     !header ||
     header.length < 2 ||
     header.length > 26 ||
-    data.length < 2 ||
-    data.length > 500 ||
+    rows.length < 2 ||
+    rows.length > 500 ||
     new Set(header).size !== header.length ||
     table.rows.some(
       (row) =>
@@ -108,6 +114,8 @@ function seriesFor(source: string, table: ChartSheet, requested: ChartKind) {
     )
   )
     throw Error('请提供完整表头、首列分类和至少两行数据，不得有缺项或重复列名。');
+  const { start, end } = rowBounds(rows, window);
+  const data = rows.slice(start, end);
   const labels = data.map((row) => row[0]);
   if (
     new Set(labels).size !== data.length ||
@@ -118,7 +126,7 @@ function seriesFor(source: string, table: ChartSheet, requested: ChartKind) {
     throw Error('首列需要唯一的短标签，请先分组并移除汇总行，避免重复计算。');
   const time = /年|月|日|时间|周|季度|日期|date|time|year|month|week|quarter/iu.test(header[0]);
   const kind = requested === 'auto' ? (time ? 'line' : 'column') : requested;
-  const firstRow = (table.location?.headerRow ?? 1) + 1;
+  const firstRow = (table.location?.headerRow ?? 1) + 1 + start;
   const category = columnName(table.location?.columns[0] ?? 1);
   return header.slice(1).map((name, index) => {
     const column = columnName(table.location?.columns[index + 1] ?? index + 2);
@@ -164,14 +172,15 @@ function extremes(chart: SlideSeries) {
 }
 
 export function chartOutline(inputs: TableSource[], request: SourceRequest, count?: number) {
-  if (request.selection && (inputs.length !== 1 || inputs[0].tables.length !== 1))
+  if ((request.selection || request.window) && (inputs.length !== 1 || inputs[0].tables.length !== 1))
     throw Error('选择制图范围或字段时，请明确使用一张表格。');
   const metrics = inputs.flatMap((input) =>
     input.tables.flatMap((table) =>
       seriesFor(
         input.name + (table.name ? ' · ' + table.name : ''),
         selectedTable(table, request.selection),
-        request.chart ?? 'auto'
+        request.chart ?? 'auto',
+        request.window
       )
     )
   );
@@ -293,7 +302,7 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
     throw Error('原表中未找到指定保留的内容，请核对附件。');
   const recalculated = metrics.reduce((n, m) => n + m.recalculated.filter(Boolean).length, 0);
   let selectionSummary = '';
-  if (request.selection) {
+  if (request.selection || request.window) {
     const { category, firstRow, series } = metrics[0];
     const span = (column: string) => column + firstRow + ':' + column + (firstRow + series.labels.length - 1);
     selectionSummary =

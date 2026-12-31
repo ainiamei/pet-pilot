@@ -244,7 +244,7 @@ export function presentationRequest(
     )
   )
     return;
-  const file = requirements.outputs[0]?.path;
+  const file = requirements.outputs.at(0)?.path;
   if (
     (file && !/\.pptx$/i.test(file)) ||
     (!file && /\.pptx?\b/i.test(text)) ||
@@ -785,14 +785,12 @@ export function presentationName(title: string, cwd: string) {
 
 /** Only the local executor chooses tools and paths. The writer returns content, never actions. */
 export class PresentationTurn {
-  private readonly request: Request;
   private output?: string;
   private pages = 0;
   private evidenceMissing = false;
   readonly documents?: PresentationSources;
   private materialSummary = '';
-  constructor(request: Request) {
-    this.request = request;
+  constructor(readonly request: Request) {
     if (request.sources) this.documents = new PresentationSources(request.sources);
   }
   get delivered() {
@@ -829,7 +827,7 @@ export class PresentationTurn {
         if (attempted) {
           const cause = typeof attempted.result === 'string' ? attempted.result : '';
           const hint =
-            /制图范围|制图字段|公式|含错误值|工作表|隐藏行|隐藏工作表|取消合并|普通数值|连续表格|百分比/.test(
+            /已变更|制图范围|制图字段|公式|含错误值|工作表|隐藏行|隐藏工作表|取消合并|普通数值|连续表格|百分比/.test(
               cause
             )
               ? cause.slice(0, 135)
@@ -846,17 +844,23 @@ export class PresentationTurn {
         const tables = chat
           ? [
               {
-                name: typeof chat === 'string' ? '本条消息' : '上一条回复',
+                name: materials.request.revision
+                  ? '原始对话表格'
+                  : typeof chat === 'string'
+                    ? '本条消息'
+                    : '上一条回复',
                 tables: markdownTables(typeof chat === 'string' ? chat : answerTable(chat))
               }
             ]
           : materials.tables;
         const draft = chartOutline(tables, materials.request, count);
+        materials.singleTable = tables.length === 1 && tables[0].tables.length === 1;
         this.pages = draft.slides.length + 1;
         this.output = file ?? presentationName(draft.title, cwd);
         materials.series = draft.slides.map((s) => s.chart);
         const charts = materials.series.filter(Boolean).length;
         this.materialSummary =
+          (materials.request.revision ? '已另存新稿，原稿已保留。' : '') +
           draft.selectionSummary +
           (draft.recalculated ? '已在本机重算 ' + draft.recalculated + ' 个图表公式单元格。' : '') +
           '已核对 ' +

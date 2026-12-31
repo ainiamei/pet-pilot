@@ -1,9 +1,5 @@
-/** A table selection is resolved against a single source before interpreting values. */
-export interface ChartSelection {
-  range?: string;
-  category?: string;
-  metrics?: string[];
-}
+import type { ChartSelection } from '../../shared/presentation';
+export type { ChartSelection } from '../../shared/presentation';
 
 /** One-based addresses in the original table, in chart order (category first). */
 export interface ChartLocation {

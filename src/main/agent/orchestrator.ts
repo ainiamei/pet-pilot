@@ -3,6 +3,7 @@ import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
+import { chartFollowUp, rememberChart } from './chartFollowUp';
 import { PresentationRevision, presentationFollowUp, selectedSlides } from './presentationRevision';
 import { rememberPresentation } from '../office/presentationFiles';
 import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest } from './presentationTurn';
@@ -954,9 +955,11 @@ export class AgentOrchestrator {
       ? presentationFollowUp(session, params.prompt) : undefined;
     const slides = followUp && ('error' in followUp || followUp.instruction.kind === 'preview' ||
       (mode !== 'chat' && !session.checkpoint)) ? followUp : undefined;
-    const brief = simpleRead && !params.remote && !session.tabHandoffOrigin && !session.checkpoint &&
+    const mayEditDeck = simpleRead && !params.remote && !session.tabHandoffOrigin && !session.checkpoint &&
       !quoted && !params.attachments?.length && !imageRequest && !imagePreview && !searchRequest && !slides &&
-      (mode === 'auto' || mode === 'computer_use') ? presentationBrief(session.messages, params.prompt) : undefined;
+      (mode === 'auto' || mode === 'computer_use') && !planModeActive;
+    const chartChange = mayEditDeck ? chartFollowUp(session, params.prompt) : undefined;
+    const brief = mayEditDeck && !chartChange ? presentationBrief(session.messages, params.prompt) : undefined;
     const literalQuestion = simpleRead && !params.attachments?.length && isLiteralQuestion(params, resolveTyped);
     const lookup = simpleRead && !session.checkpoint && !session.tabHandoffOrigin &&
       (mode === 'auto' || mode === 'chat' || mode === 'safe_code') ? delimitedImageLookup(params, resolveTyped) : undefined;
@@ -982,7 +985,7 @@ export class AgentOrchestrator {
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
-    const chatOnly = !brief?.prompt && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const chatOnly = !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || !!terminalRead || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
@@ -2109,7 +2112,9 @@ export class AgentOrchestrator {
         (!original.attachments?.length || (allowedTools.has('read_file') && !restricted && !session.checkpoint)) &&
         !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
         allowedTools.has('export_office_document') && ['auto', 'background', 'computer_use'].includes(mode)
-        ? presentationRequest(original.content, requirements, original.attachments, previousReply) : undefined;
+        ? chartChange ? (allowedTools.has('read_file') ? chartChange() : undefined)
+          : presentationRequest(original.content, requirements, original.attachments, previousReply) : undefined;
+      if (chartChange && !deckRequest) throw Error('当前模式无法核对原表或写入修改后的演示文稿。');
       let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
           !initialChecks.length && allowedTools.has('office_file')
         ? new PresentationRevision(session.workspaceDir, slides)
@@ -2934,7 +2939,7 @@ ${session.rollingSummary}` });
           } else if (budgetCheck.exceeded) {
             streamRes = reviewWithoutModel(budgetCheck.summary);
           } else if (deck) {
-            assistantMsg.routeBadge = deck instanceof PresentationRevision ? 'PowerPoint 修改' : 'PowerPoint 制作';
+            assistantMsg.routeBadge = deck instanceof PresentationRevision || chartChange ? 'PowerPoint 修改' : 'PowerPoint 制作';
             streamRes = await deck.next(assistantMsg.toolCalls ?? [], session.currentCwd || session.workspaceDir,
               allowedTools.has('web_search_and_read'), (system, content) => steering.infer((signal) =>
                 this.modelRouter.streamChatWithTools(activeAiConfig, [
@@ -4679,7 +4684,8 @@ ${session.rollingSummary}` });
                 assistantMsg.artifacts = [...new Set([...(assistantMsg.artifacts ?? []), ...newArts])].slice(-12);
                 if ((tc.name === 'office_file' || tc.name === 'export_office_document') && typeof file === 'string' && /\.pptx$/i.test(file)) {
                   const revision = deck instanceof PresentationRevision ? deck : undefined;
-                  rememberPresentation(session, assistantMsg, file, revision?.slide, deck?.incomplete, revision?.input);
+                  rememberPresentation(session, assistantMsg, file, revision?.slide, deck?.incomplete, revision?.input,
+                    deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count) : undefined);
                 }
                 if (tc.name === 'generate_image' && typeof file === 'string') {
                   const output = { type: 'file_output' as const, path: file, baseline: null };
