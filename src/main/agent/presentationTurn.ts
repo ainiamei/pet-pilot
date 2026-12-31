@@ -15,17 +15,16 @@ import type { LLMStreamResult } from './modelRouter';
 import { isFailoverWorthyError } from './costAndFailover';
 import { isModelInterruption } from './modelTransport';
 import { isPoisonedSerpResult } from './tools/webSearchTool';
+import {
+  draftText,
+  MissingNotes,
+  noteInstructions,
+  readDraft,
+  type Draft,
+  type NoteTarget,
+  type Slide
+} from './presentationDraft';
 
-interface Slide {
-  title: string;
-  bullets: string[];
-  notes?: string;
-  source?: string;
-}
-interface Draft {
-  title: string;
-  slides: Slide[];
-}
 interface Reference {
   title: string;
   url: string;
@@ -46,9 +45,6 @@ const forbid =
   /(?:别|禁止|不用|无需|不需要|不要|仅需|只要|只写|先给|暂不|如何|怎么|可以吗|能不能|是否|教程|建议一下|提示词|大纲|提纲|[?？]|\b(?:do not|don't|avoid|without|only|outline|how to|can I|explain)\b)/iu;
 const freshness =
   /(?:当前|前沿|最新|近期|最近|今年|今天|实时|联网|搜索|调研|引用|参考来源|\b(?:current|latest|recent|sources|today|up-to-date)\b)/iu;
-const controls =
-  /<\/?(?:tool_call|function|parameter|think|script|system|assistant|tool_response)(?:\s|=|>)|<\|[^>]*\|>/i;
-
 export function pageCount(prompt: string) {
   const n = prompt.match(
     /(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*(?:页|张(?:幻灯片|PPT)|[- ]?slides?\b)/iu
@@ -343,19 +339,29 @@ function references(result: string, query: string) {
   return sources;
 }
 
-function clean(text: string) {
-  return text.replace(/\*\*/g, '').trim();
-}
 function normalized(value: string) {
   return value
     .normalize('NFKC')
     .replace(/[‐‑–—−\s]/g, '-')
     .toLowerCase();
 }
+/** Compare whole amounts. “十五分钟” must not authorize “五分钟”, even in notes. */
+function cutoffs(value: string) {
+  const amount = String.raw`(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万半]+)`;
+  const range = new RegExp(amount + '(?:[至到~～—-]' + amount + ')?(?:周岁|岁|毫秒|秒|分钟|个?小时)', 'gu');
+  return (
+    value
+      .normalize('NFKC')
+      .replace(/(\d+(?:\.\d+)?)\s*hours?\b/giu, '$1小时')
+      .replace(/\s+/gu, '')
+      .match(range) ?? []
+  );
+}
+
 function claims(value: string) {
   return Array.from(
     normalized(value).matchAll(
-      /(?:gpt|gemini|qwen|claude|llama|deepseek|kimi)[-]?(?:[a-z]+-)?\d+(?:\.\d+)*|\d+(?:\.\d+)?-?(?:毫秒|小时|分钟|万亿|亿个|万字|万条)|[一二两三四五六七八九十百千万]+毫秒/gu
+      /(?:gpt|gemini|qwen|claude|llama|deepseek|kimi)[-]?(?:[a-z]+-)?\d+(?:\.\d+)*|\d+(?:\.\d+)?-?(?:万亿|亿个|万字|万条)/gu
     ),
     (m) => m[0]
   );
@@ -369,13 +375,14 @@ function sourceNames(source: Reference) {
     )
   ];
 }
+const canonical = (value: string) =>
+  value
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\p{P}]/gu, '');
+
 /** Reject repeated substance even when headings and punctuation have changed. */
 function reviewContent(slides: Slide[]) {
-  const canonical = (value: string) =>
-    value
-      .normalize('NFKC')
-      .toLowerCase()
-      .replace(/[\s\p{P}]/gu, '');
   const previous: Set<string>[] = [];
   for (const [index, page] of slides.entries()) {
     const position = '第 ' + (index + 2) + ' 页';
@@ -465,13 +472,6 @@ function destructiveTest(text: string) {
   });
 }
 
-function draftText(text: string) {
-  return text
-    .trim()
-    .replace(/^<think>[\s\S]*?<\/think>/i, '')
-    .trim();
-}
-
 /** Limit repairs to a single named section. The resulting deck still passes
  * the full parser and all cross-page checks before it can reach the writer. */
 function pageRepair(candidate: string, sections: string[], problem: PageIssue) {
@@ -523,15 +523,10 @@ function fitAdjacentSections(slides: Slide[]) {
 /** Compare continuous phrases against this turn's actual drafting instructions.
  * Material provided by the user or the selected source always takes precedence. */
 function writingEcho(instructions: string, material: string) {
-  const compact = (value: string) =>
-    value
-      .normalize('NFKC')
-      .toLowerCase()
-      .replace(/[\s\p{P}]/gu, '');
-  const rules = compact(instructions);
-  const provided = compact(material);
+  const rules = canonical(instructions);
+  const provided = canonical(material);
   return (value: string) => {
-    const text = compact(value);
+    const text = canonical(value);
     const span = 10;
     for (let start = 0; start <= text.length - span; start++) {
       const phrase = text.slice(start, start + span);
@@ -541,8 +536,8 @@ function writingEcho(instructions: string, material: string) {
   };
 }
 
-function parse(
-  text: string,
+function reviewDraft(
+  raw: Draft,
   count: number | undefined,
   sources: Reference[],
   bound: Reference[],
@@ -559,41 +554,10 @@ function parse(
     /(?:附|带|写|加|包含|提供|需要|配|含|有)(?:上|有|好|一段|每页的?)?\s*(?:演讲者?|讲者|讲解|演示|演说)?(?:备注|讲稿|讲解词|演讲稿)|\bspeaker notes\b/iu.test(
       prompt
     );
-  const content = draftText(text);
-  if (
-    content.length > 50000 ||
-    controls.test(content) ||
-    /https?:\/\/|待补充|待填写|此处填写|插入内容|待完善|\bTODO\b/i.test(content)
-  )
-    throw Error('正文中含工具片段、占位符或未核对的链接。');
-  const slides: Slide[] = [];
-  let title = '';
-  for (const raw of content.split(/\r?\n/)) {
-    const line = clean(raw);
-    if (!line || /^---+$/.test(line)) continue;
-    if (/^#\s/.test(line) && !title && !slides.length) {
-      title = line.slice(2).trim();
-      continue;
-    }
-    const heading = /^#{2,3}\s+(.+)/.exec(line);
-    if (heading) {
-      slides.push({ title: heading[1].trim(), bullets: [] });
-      continue;
-    }
-    const slide = slides.at(-1);
-    if (!slide) throw Error('请用一个 # 写封面标题，两个 ## 写每页标题。');
-    const marker = /^(?:[-*+•·–—－▪●]|\d+[.)、．）]|[（(]\d+[）)])\s*/u;
-    const note = line.replace(marker, '').trim();
-    const label = /^(?:【|\[)?(?:讲稿|(?:演讲者?|讲者|讲解)?备注|(?:speaker )?notes?)(?:】|\])?\s*[：:]\s*/iu;
-    if (note.startsWith('>') || label.test(note)) {
-      const detail = note.replace(/^>\s*/u, '').replace(label, '').trim();
-      if (detail) slide.notes = [slide.notes, detail].filter(Boolean).join('\n');
-      continue;
-    }
-    const body = marker.test(line) ? line.replace(marker, '').trim() : '';
-    if (!body || body.length > 120) throw Error('每条正文须以短横线开头，长度不超过 120 字。');
-    slide.bullets.push(body);
-  }
+
+  const { title } = raw;
+  const slides = raw.slides.map((page) => ({ ...page, bullets: [...page.bullets] }));
+  const missingNotes: NoteTarget[] = [];
   const canGroup =
     count !== undefined &&
     slides.length === count &&
@@ -626,10 +590,8 @@ function parse(
     const source = bound[index];
     const evidence = prompt + ' ' + (source ? source.title + ' ' + source.snippet : '');
     const deadline = (line: string) => unsupportedDeadline(line, evidence);
-    if (recover) {
-      page.bullets = page.bullets.filter((line) => !deadline(line));
-      if (page.notes && deadline(page.notes)) delete page.notes;
-    }
+    if (recover) page.bullets = page.bullets.filter((line) => !deadline(line));
+    if ((requireNotes || recover) && page.notes && deadline(page.notes)) delete page.notes;
     if ([title, page.title, ...page.bullets, page.notes ?? ''].some(deadline))
       throw new PageIssue(
         index,
@@ -644,19 +606,13 @@ function parse(
         throw new PageIssue(index, '自行设定了执行频率，请改为写清在什么条件下需要复核。');
     }
     const basis = normalized(evidence);
-    const supported = new Set(
-      quantitativeClaims(prompt + ' ' + (source ? source.title + ' ' + source.snippet : ''))
-    );
+    const supported = new Set(quantitativeClaims(evidence));
+    const eligibleCutoffs = new Set(cutoffs(evidence));
     const unsupported = (text: string) =>
       quantitativeClaims(text).some((value) => !supported.has(value)) ||
+      cutoffs(text).some((value) => !eligibleCutoffs.has(value)) ||
       claims(text).some((c) => {
         if (!/^\d/.test(c)) return !new RegExp(c.replaceAll('.', '\\.') + '(?![\\d.])', 'u').test(basis);
-        const numeric = /^\d+(?:\.\d+)?/.exec(c)?.[0];
-        // Durations may be translated. Match both the numeric value and the unit in the evidence.
-        if (numeric && /小时$/.test(c))
-          return !new RegExp('(?<![\\d.])' + numeric.replaceAll('.', '\\.') + '-?(?:hours?\\b|小时)').test(
-            basis
-          );
         return !new RegExp('(?<![\\d.])' + c.replaceAll('.', '\\.') + '(?![\\d.])', 'u').test(basis);
       });
     // A benchmark estimate cannot support an absolute claim about deployment performance.
@@ -678,6 +634,15 @@ function parse(
       throw Error('准确复述资料，标题只描述场景或能力，不评价效果强弱。');
     page.bullets = page.bullets.filter((b) => !unsupported(b) && !overstated(b));
     if (page.notes && unsupported(page.notes)) delete page.notes;
+    if (requireNotes && page.notes) {
+      const note = canonical(page.notes);
+      if (
+        !note ||
+        /^(?:无|略|待定|暂无|无备注|同上|none|na)$/u.test(note) ||
+        [page.title, ...page.bullets].some((value) => canonical(value) === note)
+      )
+        delete page.notes;
+    }
     if (
       bound.length &&
       page.notes &&
@@ -707,7 +672,7 @@ function parse(
     }
     // Source metadata added below is never a replacement for the requested speaker notes.
     if (requireNotes && !page.notes?.trim())
-      throw new PageIssue(index, '缺少可用的演讲备注。请用 > 写一句讲解提示，避免没有依据的数字和结论。');
+      missingNotes.push({ number: index + 2, title: page.title, bullets: [...page.bullets] });
     if (source) {
       const marks = sourceNames(source);
       if (
@@ -774,6 +739,7 @@ function parse(
   ]);
   if (missing)
     throw Error('须在可见正文中准确保留用户提供的' + missing.limit + missing.figure + '和对应条件。');
+  if (missingNotes.length) throw new MissingNotes(raw, missingNotes, retry);
   return { title, slides };
 }
 
@@ -988,21 +954,28 @@ export class PresentationTurn {
       (conclusion ? '\n' + conclusion : '');
     const revision =
       '你是演示文稿编辑。仅输出一页 Markdown。第一行 ## 原定标题，然后三行 - 要点，最后一行 > 演讲备注。不要封面、其他页面、链接或工具调用。只用原题给出的事实，讲方法和条件，不能编造数字、时限、结果，不得建议破坏性测试。';
-    const repeatsInstructions = writingEcho(instructions + '\n' + revision, material);
+    const repeatsInstructions = writingEcho([instructions, revision, noteInstructions].join('\n'), material);
     let issue = '';
     let repair: ReturnType<typeof pageRepair>;
+    let noteRepair: MissingNotes | undefined;
     for (let attempt = 0; attempt < 3; attempt++) {
       progress(
-        issue ? '正在修正幻灯片内容，第 ' + (attempt + 1) + ' 次生成…' : '正在撰写逐页内容和演讲备注…'
+        noteRepair
+          ? '正在补写缺失的演讲备注…'
+          : issue
+            ? '正在修正幻灯片内容，第 ' + (attempt + 1) + ' 次生成…'
+            : '正在撰写逐页内容和演讲备注…'
       );
       let result;
       try {
-        result = repair
-          ? await ask(revision, prompt + '\n' + repair.request)
-          : await ask(
-              instructions,
-              material + (issue ? '\n上次检查发现问题，请重新输出完整文稿。' + issue : '')
-            );
+        result = noteRepair
+          ? await ask(noteInstructions, noteRepair.request)
+          : repair
+            ? await ask(revision, prompt + '\n' + repair.request)
+            : await ask(
+                instructions,
+                material + (issue ? '\n上次检查发现问题，请重新输出完整文稿。' + issue : '')
+              );
       } catch (error) {
         if (attempt < 2 && (isModelInterruption(error) || (attempt === 0 && isFailoverWorthyError(error)))) {
           issue = '上次输出中断。';
@@ -1015,19 +988,24 @@ export class PresentationTurn {
       const candidate = repair ? repair.merge(result.content) : result.content;
       try {
         if (result.toolCalls.length) throw Error('请直接撰写正文，禁止调用工具。');
-        draft = parse(
-          candidate,
+        draft = reviewDraft(
+          noteRepair ? noteRepair.merge(candidate) : readDraft(candidate),
           pageTarget,
           evidence,
           bound,
           prompt,
           sections,
           repeatsInstructions,
-          attempt > 0
+          noteRepair?.revisedDraft ?? attempt > 0
         );
       } catch (error) {
         recordRejected(result.usage);
-        repair = error instanceof PageIssue ? pageRepair(candidate, sections, error) : undefined;
+        if (error instanceof MissingNotes) {
+          noteRepair = error;
+          repair = undefined;
+        } else if (!noteRepair) {
+          repair = error instanceof PageIssue ? pageRepair(candidate, sections, error) : undefined;
+        }
         issue = error instanceof Error ? error.message : '页面结构不完整。';
         continue;
       }

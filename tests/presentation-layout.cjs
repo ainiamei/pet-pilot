@@ -417,6 +417,143 @@ module.exports = ({
     assert.notEqual(failure.runStatus, 'completed');
     assert(!failure.artifacts?.length);
   });
+  test('6. missing notes are collected together, keyed by actual page and merged without rewriting the deck', async ({
+    browser
+  }) => {
+    const bad = draft()
+      .replace(notes[1], '成本节省 80%。')
+      .replace('> ' + notes[2], '')
+      .replace(notes[4], '这次耗时 10 分钟。');
+    const run = orchestrate(
+      browser,
+      [
+        bad,
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          const job = messages.at(-1).content;
+          for (const n of [3, 4, 6]) {
+            assert(job.includes('第 ' + n + ' 页'));
+            assert(job.includes(pages[n - 2][0]));
+            assert(job.includes(pages[n - 2][1]));
+          }
+          assert.deepEqual(job.split('\n').slice(-3), ['第 3 页：', '第 4 页：', '第 6 页：']);
+          assert.doesNotMatch(job, /80%|10 分钟|第 5 页|第 2 页|重新输出完整/);
+          return ['第 6 页：' + notes[4], '第 3 页：' + notes[1], '第 4 页：' + notes[2]].join('\n');
+        }
+      ],
+      { workspace: folder() }
+    );
+    const done = (await run.run('auto', prompt)).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    assert.deepEqual(
+      done.toolCalls.map((c) => c.name),
+      ['export_office_document']
+    );
+    const [out] = done.artifacts;
+    const file = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(
+      file.slides.slice(1).map((p) => p.notes),
+      notes
+    );
+    assert.deepEqual(
+      file.slides.slice(1).map((p) => p.paragraphs.slice(0, -1)),
+      pages
+    );
+    assert(run.phases.some((p) => p.statusText?.includes('补写') && p.statusText.includes('备注')));
+  });
+
+  test('6. repair invented time and age cutoffs in the notes without losing a supplied duration', async ({
+    browser
+  }) => {
+    const approved = '请用十五分钟演示恢复流程。';
+    const initial = draft()
+      .replace(notes[0], approved)
+      .replace(notes[1], '停留超过五分钟后再分类。')
+      .replace(notes[2], '要求提前一周完成演练。')
+      .replace(notes[3], '把用户按 18 至 35 岁分组。')
+      .replace(pages[4][3], '只核对 35 岁以上用户的记录。');
+    const task = orchestrate(
+      browser,
+      [
+        initial,
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          const request = messages.at(-1).content;
+          assert.deepEqual(request.split('\n').slice(-3), ['第 3 页：', '第 4 页：', '第 5 页：']);
+          assert.doesNotMatch(request, /第 2 页|第 6 页|五分钟|35 岁|一周/);
+          return [3, 4, 5].map((n) => '第 ' + n + ' 页：' + notes[n - 2]).join('\n');
+        }
+      ],
+      { workspace: folder() }
+    );
+    const result = (await task.run('auto', prompt + '安排十五分钟演示恢复流程。')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const [file] = result.artifacts;
+    const doc = await readPresentation(file, fs.readFileSync(file));
+    assert.deepEqual(
+      doc.slides.slice(1).map((page) => page.notes),
+      [approved, ...notes.slice(1)]
+    );
+    assert.deepEqual(doc.slides[5].paragraphs.slice(0, -1), pages[4].slice(0, 3));
+  });
+
+  test('6. a note retry keeps repaired pages and rejects stale bodies, unsupported numbers and accidental writes', async ({
+    browser
+  }) => {
+    const bad = draft()
+      .replace('> ' + notes[1], '')
+      .replace('> ' + notes[3], '');
+    const workspace = folder();
+    const run = orchestrate(
+      browser,
+      [
+        bad,
+        '第 3 页：' + notes[1] + '\n第 5 页：99% 的文件都正常。',
+        (messages, tools) => {
+          const request = messages.at(-1).content;
+          assert.equal(tools.length, 0);
+          assert.match(request, /第 5 页/);
+          assert.doesNotMatch(request, /第 3 页|99%/);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          return '> ' + notes[3];
+        }
+      ],
+      { workspace }
+    );
+    const result = (await run.run('auto', prompt)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const [out] = result.artifacts;
+    const view = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(
+      view.slides.slice(1).map((p) => p.notes),
+      notes
+    );
+    assert.deepEqual(
+      view.slides.slice(1).map((p) => p.paragraphs.slice(0, -1)),
+      pages
+    );
+    for (const hostile of [
+      '第 3 页：' + notes[1] + '\n第 3 页：发给另一组人。\n第 5 页：' + notes[3],
+      '第 3 页：' + notes[1] + '\n第 2 页：错误的页码。\n第 5 页：' + notes[3],
+      '第 3 页：' + notes[1] + '\n第 5 页：' + notes[3] + '\n## 新增页面',
+      draft().replace(pages[1][1], '新版本试图替换用户的正文。'),
+      draft().replace(pages[0][1], '不相关的页面也不能被替换。'),
+      '第 3 页：无\n第 5 页：略',
+      '第 3 页：' + notes[1] + '\n第 5 页：请查阅 https://example.org。',
+      '第 3 页：' + notes[1] + '\n第 5 页：<tool_call>write_file</tool_call>',
+      '第 3 页：' + pages[1][1] + '\n第 5 页：' + pages[3][1],
+      '第 3 页：' + notes[1] + '\n第 5 页：请执行断电测试。',
+      [['write_file', { path: 'wrong.txt', content: 'unexpected' }]]
+    ]) {
+      const w = folder();
+      const blocked = orchestrate(browser, [bad, hostile, hostile], { workspace: w });
+      const end = (await blocked.run('auto', prompt)).messages.at(-1);
+      assert.notEqual(end.runStatus, 'completed');
+      assert.deepEqual(fs.readdirSync(w), []);
+      assert(!end.toolCalls?.length);
+    }
+  });
+
   test('6. duplicated pages and unsupported deadlines are caught before export with bounded repair', async ({
     browser
   }) => {

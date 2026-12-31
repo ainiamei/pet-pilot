@@ -623,9 +623,27 @@ module.exports = ({
         '- 先选取公开的实验记录',
         '- 对照人工复核的结果'
       ].join('\n');
-      const task = orchestrate(browser, [body.replace('Codex', 'Gemini'), body], { workspace });
+      const task = orchestrate(
+        browser,
+        [
+          body.replace('Codex', 'Gemini'),
+          body,
+          (messages, tools) => {
+            const request = messages.at(-1).content;
+            assert.equal(tools.length, 0);
+            assert.match(request, /第 3 页.*试用辅助研究工具/u);
+            assert.match(request, /第 4 页.*试点建议/u);
+            assert.doesNotMatch(request, /第 2 页|https?:|实测显示|GPT-99|90%/u);
+            return '第 3 页：请用公开样本与人工复核结果做对照。\n第 4 页：讨论哪些异常应当中止试点。';
+          }
+        ],
+        { workspace }
+      );
       const response = (
-        await task.run('auto', '帮我写一个 关于 当前大模型最前沿技术的分享 ppt  我需要给老板汇报')
+        await task.run(
+          'auto',
+          '帮我写一个 关于 当前大模型最前沿技术的分享 ppt  我需要给老板汇报，附演讲者备注。'
+        )
       ).messages.at(-1);
       assert.equal(response.runStatus, 'completed', response.content);
       assert.deepEqual(
@@ -644,7 +662,10 @@ module.exports = ({
         const page = await archive.file('ppt/slides/slide' + index + '.xml').async('string');
         assert(page.includes(host));
         if (index === 3) assert.match(page, /预估性能上限的 87%/);
-        assert(notes.includes('https://' + host + '/report'));
+        assert.equal(notes.split('https://' + host + '/report').length, 2);
+        assert(
+          notes.includes(index === 2 ? '出现分歧时由研究人员核对' : '请用公开样本与人工复核结果做对照。')
+        );
         assert.doesNotMatch(notes + page, /bad-origin|\/old|90%|GPT-99|显著提升|实测显示/);
       }
     } finally {

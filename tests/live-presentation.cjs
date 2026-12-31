@@ -9,7 +9,8 @@ module.exports = async function checkLivePresentation({
   orchestrate,
   offlineModelStatus,
   stopOfflineModels,
-  inspectOfficeFile
+  inspectOfficeFile,
+  readPresentation
 }) {
   process.env.PETPILOT_WORKSPACE_ROOT = root;
   const model = offlineModelStatus();
@@ -106,6 +107,71 @@ module.exports = async function checkLivePresentation({
       assert(after.join('').length < lines.join('').length);
       assert(fs.readFileSync(first.artifacts[0]).equals(bytes));
       console.log('Controlled rewrite with bundled inference', revised.durationMs, JSON.stringify(after));
+    }
+
+    if (!process.env.INTOVO_PPT_PROMPT) {
+      // Start with known gaps. All subsequent requests use the real bundled model.
+      const pages = [
+        ['分组依据', '区分首次体验和回访的用户。', '根据使用场景比较相似的用户。'],
+        ['观察指标', '记录用户是否独立完成首次操作。', '核对统计中有没有重复的访问。'],
+        ['异常排查', '检查版本之间的记录格式差异。', '回看中断前的操作记录。']
+      ];
+      const preserved = '请听众举一个不宜直接比较的用户群体。';
+      const markdown = [
+        '# 新手引导分析',
+        ...pages.flatMap(([title, ...points], i) => [
+          '## ' + title,
+          ...points.map((point) => '- ' + point),
+          i === 0 ? '> ' + preserved : i === 1 ? '> 已有 97% 的用户完成。' : ''
+        ])
+      ].join('\n');
+      const trial = orchestrate(browser, null, {
+        workspace,
+        ai: { provider: 'openai', modelMode: 'bundled', mainModel: model.textModel, apiKey: '' }
+      });
+      const router = trial.orchestrator.modelRouter;
+      const infer = router.streamChatWithTools.bind(router);
+      let tries = 0;
+      router.streamChatWithTools = async (...args) => {
+        tries++;
+        if (tries === 1)
+          return {
+            content: markdown,
+            toolCalls: [],
+            usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+          };
+        const request = args[1].at(-1).content;
+        assert.doesNotMatch(request, /97%|分组依据|重新输出完整/u);
+        assert.match(request, /第 [34] 页/u);
+        assert.equal(args[2].length, 0);
+        return infer(...args);
+      };
+      const repaired = (
+        await trial.run('auto', '为产品团队做一份 4 页新手引导分析 PPT，包含演讲者备注。')
+      ).messages.at(-1);
+      assert.equal(repaired.runStatus, 'completed', repaired.content);
+      assert.equal(repaired.bundledInference, true);
+      assert(tries >= 2 && tries <= 3);
+      assert.deepEqual(
+        repaired.toolCalls.map((c) => c.name),
+        ['export_office_document']
+      );
+      const [output] = repaired.artifacts;
+      const deck = await readPresentation(output, fs.readFileSync(output));
+      assert.equal(deck.slides.length, 4);
+      for (const [index, expected] of pages.entries()) {
+        const slide = deck.slides[index + 1];
+        assert.deepEqual(slide.paragraphs.slice(0, -1), expected);
+        assert(slide.notes?.trim() && !slide.notes.includes('97%'));
+      }
+      assert.equal(deck.slides[1].notes, preserved);
+      console.log(
+        'Controlled note repair with bundled inference',
+        tries - 1,
+        'calls',
+        repaired.durationMs,
+        'ms'
+      );
     }
     if (process.env.INTOVO_PPT_OUTPUT)
       fs.copyFileSync(file, process.env.INTOVO_PPT_OUTPUT, fs.constants.COPYFILE_EXCL);
