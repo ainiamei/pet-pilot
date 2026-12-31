@@ -116,6 +116,7 @@ export interface ToolExecutionContext {
   somAnnotator: SoMAnnotator;
   browserEngine: SemanticBrowserEngine;
   observedBatchSubjects?: ReadonlyMap<string, string>;
+  expectedSlideCount?: number;
   presentationSource?: (input: string) => Buffer;
   slideDocuments?: import('../presentationSources').PresentationSources;
   officePatchGuard?: import('../../office/officeFile').OfficePatchGuard;
@@ -2249,6 +2250,7 @@ export async function executeBuiltinTool(
           ctx.slideDocuments?.verify();
           if (fmt === 'pptx') ctx.verifyNewFile?.(finalPath);
         },
+        expectedSlideCount: ctx.expectedSlideCount,
         series: ctx.slideDocuments?.series,
         signal: ctx.signal,
         outputPath: finalPath

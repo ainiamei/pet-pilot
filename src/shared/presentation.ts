@@ -10,6 +10,7 @@ export interface PresentationFile {
 }
 
 export interface SlideBlock {
+  geometry?: 'rect' | 'ellipse' | 'chevron';
   x: number;
   y: number;
   width: number;

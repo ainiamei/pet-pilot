@@ -5,7 +5,7 @@ import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
 import { PresentationRevision, presentationFollowUp, selectedSlides } from './presentationRevision';
 import { rememberPresentation } from '../office/presentationFiles';
-import { PresentationTurn, presentationRequest } from './presentationTurn';
+import { exactPresentationPages, PresentationTurn, presentationRequest } from './presentationTurn';
 import { runWorkbookTurn } from './workbookTurn';
 import type { PageRequest } from './tabLookupIntent';
 import { readTabPage, TabPageConversation, type TabReadOptions } from './tabPageLookup';
@@ -4180,6 +4180,8 @@ ${session.rollingSummary}` });
                 verifyRevision,
                 presentationSource: deck instanceof PresentationRevision ? deck.snapshot : undefined,
                 slideDocuments: deck instanceof PresentationTurn ? deck.documents : undefined,
+                expectedSlideCount: tc.name === 'export_office_document' && parsedArgs.format === 'pptx'
+                  ? exactPresentationPages(steering.prompt(original.content)) : undefined,
                 officePatchGuard: deck instanceof PresentationRevision ? deck.guard : undefined,
                 verifyNewFile: pendingContent
                   ? (file) => {

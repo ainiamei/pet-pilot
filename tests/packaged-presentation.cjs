@@ -25,7 +25,18 @@ async function contents(bytes) {
       )
       .filter(Boolean);
     const note = zip.file(part.replace('/slides/slide', '/notesSlides/notesSlide'));
-    pages.push({ paragraphs, notes: note ? await note.async('string') : '' });
+    const shapes = Array.from(doc.getElementsByTagNameNS('*', 'sp'), (sp) => {
+      const attr = (tag, key) => sp.getElementsByTagNameNS('*', tag).item(0)?.getAttribute(key);
+      return {
+        geometry: attr('prstGeom', 'prst'),
+        x: Number(attr('off', 'x')),
+        y: Number(attr('off', 'y')),
+        w: Number(attr('ext', 'cx')),
+        h: Number(attr('ext', 'cy')),
+        text: Boolean(sp.getElementsByTagNameNS('*', 't').length)
+      };
+    });
+    pages.push({ paragraphs, shapes, notes: note ? await note.async('string') : '' });
   }
   return pages;
 }
@@ -64,6 +75,7 @@ async function verifyAttachment(workbench, read, timeoutMs) {
       source.equals(await read(input)),
     excerptsMatch:
       pages.length === 3 &&
+      pages[1].shapes.some((s) => s.text && s.x > 914400 * 3 && s.y < 914400 * 6) &&
       pages[0].paragraphs[0] === '现场放行流程' &&
       ['项目组只更换一号泊位的旧设备。', '预算上限为 1.5 万元，由王芳审核。'].every((line) =>
         pages[1].paragraphs.includes(line)
@@ -197,6 +209,11 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const wait = (condition, reason) => poll(() => workbench.evaluate(condition), 15000, reason);
   const view = reader(initial);
   await wait(view + "?.querySelector('.slide-pages select')?.value==='0'", 'presentation_preview_missing');
+  const coverArt = await workbench.evaluate(
+    'Array.from(' +
+      view +
+      '.querySelectorAll(".slide-canvas span[aria-hidden=true]")).filter(node=>node.style.borderRadius==="50%"&&node.style.backgroundColor).length'
+  );
   await workbench.evaluate(view + ".querySelector('[aria-label=下一页]').click()");
   await wait(
     view +
@@ -286,6 +303,12 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
           ({ paragraphs }, i) => paragraphs.filter((p) => /\p{L}/u.test(p)).length >= (i ? 3 : 1)
         ) &&
         /盘点/.test(actual.flatMap((page) => page.paragraphs).join('')),
+      editableComposition:
+        coverArt >= 2 &&
+        expected[0].shapes.filter((s) => s.geometry === 'ellipse' && !s.text).length === coverArt &&
+        expected.slice(1).every((p) => p.shapes.some((s) => !s.text)) &&
+        expected.every((p) => p.shapes.every((s) => s.w > 0 && s.h > 0)) &&
+        actual.every((p, i) => JSON.stringify(p.shapes) === JSON.stringify(expected[i].shapes)),
       previewOnRevisedPage: preview === true,
       comparedWithOriginal: compared === true,
       originalPreserved:

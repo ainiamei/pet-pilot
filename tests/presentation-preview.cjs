@@ -106,7 +106,14 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     await until('!!' + canvas);
     await until(canvas + ".innerText.includes('运营月报')");
     assert(await js("el('.slide-pages button').disabled"));
-    assert.equal(await js(canvas + '.querySelectorAll("span").length'), 2);
+    assert.equal(await js(canvas + '.querySelectorAll("span:not([aria-hidden=true])").length'), 1);
+    assert(
+      await js(
+        'Array.from(' +
+          canvas +
+          '.querySelectorAll("span[aria-hidden=true]")).some(b=>b.style.borderRadius==="50%" && !b.innerText)'
+      )
+    );
     await capture('cover');
     await click('button[aria-label=下一页]');
     await until(canvas + ".innerText.includes('本月交付情况')");

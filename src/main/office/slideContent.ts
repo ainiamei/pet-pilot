@@ -92,6 +92,7 @@ export function slideContent(
   const blocks: SlideContent['blocks'] = [];
   for (const shape of shapes) {
     const props = first(shape, 'spPr');
+    const geometry = first(props, 'prstGeom')?.getAttribute('prst');
     const transform = first(props, 'xfrm');
     const pos = first(transform, 'off');
     const extent = first(transform, 'ext');
@@ -100,7 +101,7 @@ export function slideContent(
       !pos ||
       !extent ||
       Number(transform?.getAttribute('rot')) ||
-      first(props, 'prstGeom')?.getAttribute('prst') !== 'rect'
+      (geometry !== 'rect' && geometry !== 'ellipse' && geometry !== 'chevron')
     )
       return fallback;
     const x = Number(pos.getAttribute('x')) / width;
@@ -120,7 +121,9 @@ export function slideContent(
     const text = lines.join('\n');
     const size = (Number(run?.getAttribute('sz')) * 127) / width;
     if (text && !(size > 0 && size <= 0.3)) return fallback;
+    if (geometry !== 'rect' && (text || first(props, 'gd'))) return fallback;
     blocks.push({
+      geometry,
       x,
       y,
       width: w,

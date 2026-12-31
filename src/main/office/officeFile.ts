@@ -1,4 +1,4 @@
-import { DOMParser, XMLSerializer, type Document, type Element } from '@xmldom/xmldom';
+import { DOMParser, XMLSerializer, type Document, type Element, type Node as XmlNode } from '@xmldom/xmldom';
 import { randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -6,6 +6,7 @@ import JSZip from 'jszip';
 import type { SlideDeck, SlideSeries } from '../../shared/presentation';
 import { labelBelow } from '../../shared/slideSeries';
 import { calculatedCell, numericReader, SharedFormulas, type CalculatedCell, type NumericInput, type NumericSheets } from './numericFormula';
+import { slideTextSize } from '../export/presentationLines';
 import { slideChart, slideContent } from './slideContent';
 
 type Format = 'xlsx' | 'docx' | 'pptx';
@@ -674,6 +675,28 @@ function setCell(doc: Document, edit: CellEdit, shared: string[]) {
   }
 }
 
+function isXmlElement(node?: XmlNode | null): node is Element {
+  return node?.nodeType === 1;
+}
+
+/** Reflow only Intovo's single-paragraph frames, leaving external authoring styles alone. */
+function resizeSlideParagraph(node: Element) {
+  const shape = node.parentNode?.parentNode;
+  if (!isXmlElement(shape) || shape.localName !== 'sp') return;
+  const marker = nodes(shape, 'cNvPr')[0]?.getAttribute('name') ?? '';
+  const match = /^Intovo Text (\d{2})$/.exec(marker);
+  if (!match || nodes(shape, 'p').length !== 1) return;
+  const transform = nodes(shape, 'xfrm')[0];
+  const extent = transform && child(transform, 'ext');
+  if (!extent || !Number(match[1])) return;
+  const width = Number(extent?.getAttribute('cx')) / 914400;
+  const height = Number(extent?.getAttribute('cy')) / 914400;
+  const text = paragraphText(node).map(t => t.textContent ?? '').join('');
+  const size = slideTextSize(text, width, height, Number(match[1]));
+  if (!size) throw Error('新文字超出该页可读范围，请缩短文字。原稿未改动。');
+  for (const run of nodes(node, 'rPr')) run.setAttribute('sz', String(size * 100));
+}
+
 function replaceParagraph(node: Element, edit: TextEdit) {
   const runs = paragraphText(node);
   const entire = runs.map((run) => run.textContent ?? '').join('');
@@ -756,6 +779,7 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
       const node = paragraphs(current, format)[operation.paragraph - 1];
       if (!node) throw new Error('段落编号超出范围。');
       replaceParagraph(node, operation);
+      if (member && guard) resizeSlideParagraph(node);
       if (!member) changed.set(main, doc);
     }
   }

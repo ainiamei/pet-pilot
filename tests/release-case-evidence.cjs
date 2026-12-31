@@ -49,6 +49,7 @@ const requiredEvidence = {
     'selectedBundled',
     'singleExport',
     'editablePages',
+    'editableComposition',
     'previewOnRevisedPage',
     'comparedWithOriginal',
     'originalPreserved',

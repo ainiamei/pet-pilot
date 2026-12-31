@@ -3,6 +3,7 @@ import { link, rename, rm } from 'node:fs/promises';
 import { inspectOfficeDelivery, verifyPresentationPages } from '../office/officeFile';
 import type { SlideSeries } from '../../shared/presentation';
 import { addChartPage, writeChartFile } from './presentationChart';
+import { addCover, addFolio, addPageLayout } from './presentationLayout';
 import { presentationLines } from './presentationLines';
 import PptxGenJS from 'pptxgenjs';
 import type { ReportChart } from './documentExporter';
@@ -58,6 +59,7 @@ export async function writePresentation(options: {
   charts?: ReportChart[];
   exclusive?: boolean;
   verifySources?: () => void;
+  expectedSlideCount?: number;
   series?: Array<SlideSeries | undefined>;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -96,6 +98,11 @@ export async function writePresentation(options: {
   });
   if (pages.length + (options.charts?.length ?? 0) > PAGE_LIMIT) throw new Error(`内容分页后超过 ${PAGE_LIMIT} 页，请分批导出。`);
 
+  const totalSlides = 1 + pages.length + (options.charts?.length ?? 0);
+  if (options.expectedSlideCount !== undefined && totalSlides !== options.expectedSlideCount)
+    throw new Error('要求共 ' + options.expectedSlideCount + ' 页，排版后为 ' + totalSlides +
+      ' 页。系统会自动添加 1 页封面，请调整正文页数或缩短过长内容后重试。');
+
   const deck = new PptxGenJS();
   deck.layout = 'LAYOUT_WIDE';
   deck.title = title;
@@ -103,34 +110,13 @@ export async function writePresentation(options: {
     process.platform === 'win32' ? 'Microsoft YaHei' : 'Noto Sans CJK SC';
   deck.theme = { headFontFace: fontFace, bodyFontFace: fontFace };
 
-  const cover = deck.addSlide();
-  cover.background = { color: '102235' };
-  cover.addShape(deck.ShapeType.rect, {
-    x: 0.92, y: 1.7, w: 1.0, h: 0.065, fill: { color: '52D6C0' }, line: { transparency: 100 }
-  });
-  cover.addText(title, {
-    x: 0.88, y: 2.05, w: 11.5, h: 2.65, fontFace, color: 'F4F9FD', fontSize: title.length <= 15 ? 50 : title.length > 34 ? 31 : 41, bold: true,
-    fit: 'shrink', margin: 0
-  });
-  if (options.subtitle?.trim()) {
-    cover.addText(options.subtitle.trim(), {
-      x: 0.92, y: 4.86, w: 10.7, h: 1.1, fontFace, fontSize: 23, color: 'B9D5E5', fit: 'shrink', margin: 0
-    });
-  }
-
+  addCover(deck, fontFace, title, options.subtitle?.trim());
   pages.forEach((page, index) => {
     const slide = deck.addSlide();
-    slide.background = { color: 'FCFDFC' };
-    slide.addShape(deck.ShapeType.rect, {
-      x: 0.82, y: 0.55, w: 0.5, h: 0.06, fill: { color: '087B71' }, line: { transparency: 100 }
-    });
-    slide.addText(page.title, {
-      x: 0.82, y: 0.75, w: 11.6, h: 1.15, fontFace, fontSize: page.title.length > 24 ? 26 : 33, bold: true,
-      color: '102235', margin: 0, fit: 'shrink'
-    });
+    const composed = addPageLayout(deck, slide, fontFace, page, index, pages.length);
     if (page.chart) {
       addChartPage(deck, slide, page.chart, page.points.flat(), fontFace);
-    } else {
+    } else if (!composed) {
       const lines = page.points.flat().length;
       const roomy = lines <= 5;
       const lineHeight = roomy ? 0.63 : 0.41;
@@ -149,12 +135,7 @@ export async function writePresentation(options: {
         y += height + gap;
       }
     }
-    if (page.source) slide.addText(page.source, {
-      x: 0.85, y: 6.78, w: 10.5, h: 0.35, fontFace, fontSize: 13, color: '435E73', margin: 0, fit: 'shrink'
-    });
-    slide.addText(String(index + 2).padStart(2, '0'), {
-      x: 11.65, y: 6.78, w: 0.8, h: 0.35, fontFace, fontSize: 13, color: '435E73', margin: 0, align: 'right'
-    });
+    addFolio(deck, slide, fontFace, page.source, index, pages.length);
     if (page.notes?.trim()) slide.addNotes(page.notes.trim());
   });
 

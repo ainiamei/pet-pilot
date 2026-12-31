@@ -1,0 +1,288 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const JSZip = require('jszip');
+
+const pages = [
+  [
+    '先确定要保护的资料',
+    '原始照片和编辑副本需要分开存放。',
+    '先按项目整理原片，保留拍摄时间和作者。',
+    '列出不能重新拍摄的素材，优先制作副本。'
+  ],
+  [
+    '本地与云端的区别',
+    '本地硬盘可以离线恢复，设备损坏时需要异地副本。',
+    '云端便于异地协作，恢复大文件时依赖网络。'
+  ],
+  [
+    '恢复演练流程',
+    '先在独立文件夹选一组照片。',
+    '再从备份还原文件并核对原片。',
+    '最后用编辑器打开副本，确认色彩和图层完整。'
+  ],
+  ['交付前的检查清单', '逐个确认原始文件可打开。', '核对交付目录中的文件总数。', '向接收人确认共享权限。'],
+  ['下一步行动', '将恢复结果写进交接记录。', '标出失败的文件并安排重试。', '由接收人用另一台设备核对副本。']
+];
+const notes = [
+  '请大家指出不可替代的原始素材。',
+  '请听众举一个断网时需要恢复的例子。',
+  '用一个测试目录现场演示。',
+  '让接收人试着下载一张照片。',
+  '把确认记录交给下一位负责人。'
+];
+const prompt = '为摄影师做一份 6 页的照片备份培训 PPT，说明备份方式、恢复流程和交付检查，附演讲者备注。';
+const draft = (items = pages) =>
+  [
+    '# 照片备份与恢复',
+    ...items.flatMap(([title, ...body], i) => ['## ' + title, ...body.map((s) => '- ' + s), '> ' + notes[i]])
+  ].join('\n');
+
+module.exports = ({ test, scratch, orchestrate, presentationRequest, readPresentation }) => {
+  const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
+  test('6. a question in a requested topic is distinct from asking for authoring advice', () => {
+    const req = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
+    for (const topic of [
+      '为产品团队制作一份 5 页的 PPT，解释如何判断新用户引导是否有效，讲清用户分组和指标。',
+      '帮我做一份关于如何选择镜头的可编辑 PPT',
+      '制作一份介绍有线传输和无线传输区别的 PPT',
+      '给学生做一套幻灯片，主题是怎么识别误导性数据。',
+      '请做一份 PPT，介绍识别风险的不同方法。',
+      'Create a 5-slide presentation about how to test a prototype.'
+    ])
+      assert(presentationRequest(topic, req), topic);
+    for (const question of [
+      '如何做一份 PPT',
+      '怎么写年度复盘的 PPT',
+      '能不能教我如何生成 PPT',
+      '给我讲解如何制作一份 PPT',
+      '可编辑的 PPT 怎么做',
+      '请别制作 PPT，给出建议',
+      '帮我做一份 PPT，先解释如何生成 PPT',
+      '做一份培训 PPT，讲如何排查故障，然后发给老板',
+      '做一份 PPT，关于怎么制作 PPT 的代码示例',
+      '帮我做 PPT，讲清怎么使用它，不要生成文件',
+      'Explain how to make a presentation',
+      '做一份 PPT，如何排版更好？'
+    ])
+      assert.equal(presentationRequest(question, req), undefined, question);
+  });
+  test('6. general tool turns count the cover and every physical page before publishing', async ({
+    browser
+  }) => {
+    for (const version of ['extra', 'wrap']) {
+      const workspace = folder();
+      const destination = path.join(workspace, '计划.pptx');
+      const body = pages.slice(0, 2).map(([title, ...bullets]) => ({ title, bullets }));
+      const wrong =
+        version === 'extra'
+          ? [...body, { title: '多余页', bullets: ['不应交付'] }]
+          : [{ title: '被拆开的正文', bullets: Array.from({ length: 14 }, (_, i) => '要点 ' + i) }, body[1]];
+      const call = (slides) => [
+        ['export_office_document', { format: 'pptx', outputPath: '计划.pptx', title: '交付计划', slides }]
+      ];
+      const task = orchestrate(
+        browser,
+        [
+          call(wrong),
+          () => {
+            assert(!fs.existsSync(destination), 'no provisional file before retry');
+            return call(body);
+          },
+          '已生成演示文稿。'
+        ],
+        { workspace }
+      );
+      const result = (
+        await task.orchestrator.sendMessage({
+          sessionId: task.session.id,
+          prompt: '制作一份 3 页的交付计划 PPT。',
+          mode: 'auto',
+          sourceContext: '任务附带的授权来源。'
+        })
+      ).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.match(result.toolCalls[0].result, /要求共 3 页.*4 页/);
+      assert.equal(result.artifacts.length, 1);
+      const view = await readPresentation(destination, fs.readFileSync(destination));
+      assert.equal(view.slides.length, 3);
+    }
+  });
+  test('6. meaningful layouts survive PowerPoint readback, chat preview and title edits without flattening content', async ({
+    browser
+  }) => {
+    const run = orchestrate(browser, [draft()], { workspace: folder() });
+    const result = (await run.run('auto', prompt)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const [file] = result.artifacts;
+    const original = fs.readFileSync(file);
+    const view = await readPresentation(file, original);
+    assert.equal(view.slides.length, 6);
+    assert(view.slides.every((slide) => !slide.textOnly));
+    const [cover, focus, comparison, processPage, checklist, closing] = view.slides;
+    const text = (slide) => slide.blocks.filter((b) => b.text);
+    for (const [i, page] of pages.entries()) {
+      const slide = view.slides[i + 1];
+      assert.deepEqual(slide.paragraphs, [...page, String(i + 2).padStart(2, '0')]);
+      assert.equal(slide.notes.trim(), notes[i]);
+    }
+    assert(
+      cover.blocks.some((b) => b.geometry === 'ellipse' && b.background),
+      'native cover illustration'
+    );
+    assert(
+      text(focus)[1].x + text(focus)[1].width < text(focus)[2].x,
+      'separate thesis and supporting facts'
+    );
+    const [left, right] = text(comparison).slice(1);
+    assert(left.x + left.width < right.x && Math.abs(left.y - right.y) < 0.001);
+    const steps = text(processPage).slice(1, -1);
+    assert.equal(new Set(steps.map((b) => b.x)).size, 3);
+    assert.equal(new Set(steps.map((b) => b.y)).size, 1);
+    assert.equal(processPage.blocks.filter((b) => b.geometry === 'chevron').length, 2);
+    assert.equal(
+      new Set(
+        text(checklist)
+          .slice(1, -1)
+          .map((b) => b.y)
+      ).size,
+      3
+    );
+    assert.notEqual(closing.background, checklist.background);
+    const zip = await JSZip.loadAsync(original);
+    assert(!Object.keys(zip.files).some((name) => /^ppt\/media\/.+/.test(name)));
+    const longTitle = '用备用设备进行现场还原和复核，确认色彩配置、原始图层和拍摄日期均保持完整';
+    const edit = (await run.run('auto', '把第 4 页的标题改为「' + longTitle + '」')).messages.at(-1);
+    assert.equal(edit.runStatus, 'completed', edit.content);
+    const [out] = edit.artifacts;
+    const revised = await readPresentation(out, fs.readFileSync(out));
+    assert.equal(revised.slides[3].paragraphs[0], longTitle);
+    assert(
+      text(revised.slides[3])[0].size < text(processPage)[0].size,
+      'resize when a long heading replaces a short title'
+    );
+    assert.deepEqual(
+      revised.slides[3].blocks.filter((b) => !b.text),
+      processPage.blocks.filter((b) => !b.text)
+    );
+    assert.equal(revised.slides[3].notes, processPage.notes);
+    assert(fs.readFileSync(file).equals(original));
+  });
+  test('6. explicit sections guide writing and a missing topic or unsupported note triggers repair', async ({
+    browser
+  }) => {
+    const goal =
+      '为摄影师制作一份 5 页的 PPT，解释如何备份拍摄素材，讲清本地与云端、恢复演练、交付前的检查和下一步行动，包含演讲者备注。';
+    const good = draft(pages.slice(1));
+    const wrong = good.replace('## 恢复演练流程', '## 选择器材');
+    const noisy = good.replace('> ' + notes[0], '> 已恢复 95% 的资料。');
+    const run = orchestrate(
+      browser,
+      [
+        (messages) => {
+          assert.match(
+            messages.at(-1).content,
+            /## 本地与云端\n## 恢复演练\n## 交付前的检查\n## 下一步行动/u
+          );
+          return wrong;
+        },
+        (messages) => {
+          assert.match(messages.at(-1).content, /第 3 页.*恢复演练/u);
+          return noisy;
+        },
+        (messages) => {
+          assert.match(messages.at(-1).content, /第 2 页.*备注.*依据/u);
+          return good;
+        }
+      ],
+      { workspace: folder() }
+    );
+    const result = (await run.run('auto', goal)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.deepEqual(
+      result.toolCalls.map((call) => call.name),
+      ['export_office_document']
+    );
+    const [out] = result.artifacts;
+    const view = await readPresentation(out, fs.readFileSync(out));
+    assert.equal(view.slides.length, 5);
+    assert.equal(view.slides[2].paragraphs[0], '恢复演练流程');
+    assert(!JSON.stringify(view).includes('95%'));
+  });
+  test('6. repair an unsupported metric on its own page and recheck the combined deck', async ({
+    browser
+  }) => {
+    const goal = '制作一份 5 页 PPT，讲清本地与云端、恢复演练、交付前的检查和下一步行动，包含演讲者备注。';
+    const good = draft(pages.slice(1));
+    const wrong = good.replace(pages[2][1], '已恢复 95% 的资料。').replace(pages[2][2], '第二轮提升了 20%。');
+    for (const note of ['使用副本核对结果，切勿断电测试。', '先在测试目录中还原副本。']) {
+      const run = orchestrate(
+        browser,
+        [
+          wrong,
+          (messages) => {
+            assert.match(messages.at(-1).content, /只重写第 3 页.*恢复演练/u);
+            assert.doesNotMatch(messages.at(-1).content, /95%/);
+            return ['## 恢复演练', '- 先选出备份样本。', '- 再恢复至空白目录核对文件。', '> ' + note].join(
+              '\n'
+            );
+          }
+        ],
+        { workspace: folder() }
+      );
+      const result = (await run.run('auto', goal)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      const [out] = result.artifacts;
+      const view = await readPresentation(out, fs.readFileSync(out));
+      assert.equal(view.slides.length, 5);
+      assert.equal(view.slides[2].paragraphs[1], '先选出备份样本。');
+      assert.equal(view.slides[1].paragraphs[1], pages[1][1]);
+      assert.equal(view.slides[4].paragraphs[1], pages[4][1]);
+      assert(!JSON.stringify(view).includes('95%'));
+    }
+  });
+  test('6. duplicated pages and unsupported deadlines are caught before export with bounded repair', async ({
+    browser
+  }) => {
+    const duplicate = pages.map((p) => [...p]);
+    duplicate[3] = [
+      duplicate[3][0],
+      ...duplicate[0]
+        .slice(1)
+        .reverse()
+        .map((s) => s.replace('。', '！'))
+    ];
+    for (const [bad, reason] of [
+      [draft(duplicate), /重复/],
+      [draft().replace('先按项目', '提前一周按项目'), /时限/],
+      [draft().replace(pages[0][1], '定期断电测试是验证数据完整性的关键步骤。'), /破坏性/],
+      [draft().replace(notes[2], '请演示如何删除原件以验证备份。'), /破坏性/],
+      [draft().replace('> ' + notes[0], ''), /备注/]
+    ]) {
+      let attempts = 0;
+      const tryDraft = (messages) => {
+        attempts++;
+        if (attempts === 1) return bad;
+        assert.match(messages.at(-1).content, reason);
+        return draft();
+      };
+      const run = orchestrate(browser, [tryDraft, tryDraft], { workspace: folder() });
+      const result = (await run.run('auto', prompt)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.equal(attempts, 2, 'Expected one repair for ' + reason);
+      assert.deepEqual(
+        result.toolCalls.map((c) => c.name),
+        ['export_office_document']
+      );
+      const [out] = result.artifacts;
+      const doc = await readPresentation(out, fs.readFileSync(out));
+      assert.deepEqual(doc.slides[4].paragraphs.slice(0, -1), pages[3]);
+      assert(!JSON.stringify(doc).includes('提前一周'));
+    }
+    const run = orchestrate(browser, Array(3).fill(draft(duplicate)), { workspace: folder() });
+    const failure = (await run.run('auto', prompt)).messages.at(-1);
+    assert.notEqual(failure.runStatus, 'completed');
+    assert(!failure.artifacts?.length);
+    assert(!failure.toolCalls?.some((c) => c.name === 'export_office_document'));
+  });
+};

@@ -34,6 +34,11 @@ function SlideCanvas({ aspect, slide }: { aspect: number; slide: SlideContent })
             height: block.height * 100 + '%',
             color: block.color,
             backgroundColor: block.background,
+            borderRadius: block.geometry === 'ellipse' ? '50%' : undefined,
+            clipPath:
+              block.geometry === 'chevron'
+                ? 'polygon(0 0,50% 0,100% 50%,50% 100%,0 100%,50% 50%)'
+                : undefined,
             fontWeight: block.bold ? 700 : 400,
             fontSize: block.size * 100 + 'cqw',
             textAlign: block.align,

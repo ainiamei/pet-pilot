@@ -290,6 +290,7 @@ export async function exportMarkdownDocument(params: {
   slides?: unknown;
   exclusive?: boolean;
   verifySources?: () => void;
+  expectedSlideCount?: number;
   series?: Array<import('../../shared/presentation').SlideSeries | undefined>;
   charts?: ReportChart[];
   outputPath: string;
