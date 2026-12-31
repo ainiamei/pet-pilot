@@ -33,6 +33,12 @@ import { BUILTIN_TOOL_SPECS, executeBuiltinTool, ToolExecutionContext } from './
 
 const execFileAsync = promisify(execFile);
 
+const noWorktree = '没有可用的独立 Git Worktree。请在已有提交的 Git 仓库中重新派发任务。';
+
+function missingIsolation(task: ParallelTaskItem) {
+  return (task.useWorktree || task.requireWorktree) && !task.worktreePath;
+}
+
 const PARALLEL_TASK_TOOLS = new Set([
   'update_plan',
   'run_shell',
@@ -189,6 +195,8 @@ export class ParallelTaskBoardManager {
   private tasks: ParallelTaskItem[] = [];
   private controllers = new Map<string, AbortController>();
   private maxConcurrency = 4;
+  // Only Git registration in one repository is serialized. The tasks still execute concurrently.
+  private readonly worktreeSetup = new Map<string, Promise<void>>();
 
   constructor(deps: {
     dataDir: string;
@@ -321,48 +329,57 @@ export class ParallelTaskBoardManager {
 
   private async createIsolatedWorktree(
     repoRoot: string,
-    shortId: string
-  ): Promise<{ worktreePath: string; branchName: string } | null> {
-    try {
+    shortId: string,
+    baseCommit: string,
+    signal: AbortSignal
+  ): Promise<{ worktreePath: string; branchName: string }> {
+    const previous = this.worktreeSetup.get(repoRoot) ?? Promise.resolve();
+    const setup = previous.then(async () => {
+      signal.throwIfAborted();
       const baseDir = path.join(os.tmpdir(), 'petpilot-worktrees');
-      fs.mkdirSync(baseDir, { recursive: true });
+      fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
       const worktreePath = path.join(baseDir, `wt-${shortId}`);
       const branchName = `petpilot/task-${shortId}`;
 
-      fs.rmSync(worktreePath, { recursive: true, force: true });
-      await execFileAsync('git', ['worktree', 'prune'], { cwd: repoRoot, timeout: 4000 }).catch(
-        () => {}
-      );
-      await execFileAsync('git', ['branch', '-D', branchName], {
-        cwd: repoRoot,
-        timeout: 4000
-      }).catch(() => {});
-
-      await execFileAsync('git', ['worktree', 'add', '-b', branchName, worktreePath, 'HEAD'], {
-        cwd: repoRoot,
-        timeout: 12000
-      });
-
-      // Symlink git-ignored dependency folders (node_modules / .venv) so tests & tsc work in 0ms!
-      for (const depDir of ['node_modules', '.venv', 'venv']) {
-        const srcDep = path.join(repoRoot, depDir);
-        const dstDep = path.join(worktreePath, depDir);
-        if (!fs.existsSync(srcDep) || fs.existsSync(dstDep)) continue;
-        try {
-          await execFileAsync('git', ['check-ignore', '-q', depDir], {
-            cwd: repoRoot,
-            timeout: 2500
-          });
-          fs.symlinkSync(srcDep, dstDep, process.platform === 'win32' ? 'junction' : 'dir');
-        } catch {
-          // Not git-ignored; skip symlink so git status stays pristine
-        }
+      // Neither remove a colliding directory nor prune somebody else's branch.
+      fs.mkdirSync(worktreePath, { mode: 0o700 });
+      try {
+        await execFileAsync('git', ['worktree', 'add', '-b', branchName, worktreePath, baseCommit], {
+          cwd: repoRoot,
+          timeout: 12000
+        });
+      } catch (error) {
+        // Only drop our empty reservation. Preserve any files Git or the user wrote.
+        await fs.promises.rmdir(worktreePath).catch(() => {});
+        throw error;
       }
-
       return { worktreePath, branchName };
-    } catch {
-      return null;
+    });
+    const done = setup.then(
+      () => {},
+      () => {}
+    );
+    this.worktreeSetup.set(repoRoot, done);
+    const { worktreePath, branchName } = await setup.finally(() => {
+      if (this.worktreeSetup.get(repoRoot) === done) this.worktreeSetup.delete(repoRoot);
+    });
+
+    // Reuse only ignored dependencies in the new checkout.
+    for (const depDir of ['node_modules', '.venv', 'venv']) {
+      const srcDep = path.join(repoRoot, depDir);
+      const dstDep = path.join(worktreePath, depDir);
+      if (!fs.existsSync(srcDep) || fs.existsSync(dstDep)) continue;
+      try {
+        await execFileAsync('git', ['check-ignore', '-q', depDir], {
+          cwd: repoRoot,
+          timeout: 2500
+        });
+        fs.symlinkSync(srcDep, dstDep, process.platform === 'win32' ? 'junction' : 'dir');
+      } catch {
+        // Not git-ignored or unavailable. Keep the checkout usable without the link.
+      }
     }
+    return { worktreePath, branchName };
   }
 
   async aiSplitGoalIntoTasks(
@@ -497,23 +514,38 @@ export class ParallelTaskBoardManager {
       if (gitInfo) {
         task.repoRoot = gitInfo.repoRoot;
         task.baseCommit = gitInfo.headSha;
-        if (task.useWorktree && !task.worktreePath) {
+        if (task.useWorktree || task.requireWorktree) {
           task.stepText = '正在创建独立 Git Worktree 分支…';
           this.emit();
           const shortId = task.id.replace(/^ptask_/, '');
-          const wt = await this.createIsolatedWorktree(gitInfo.repoRoot, shortId);
-          if (wt) {
-            task.worktreePath = wt.worktreePath;
-            task.branchName = wt.branchName;
-            // Preserve relative subdir if workspaceDir was a subdirectory inside repoRoot
-            const relSub = path.relative(gitInfo.repoRoot, task.workspaceDir);
-            const candidateSub =
-              relSub && !relSub.startsWith('..') ? path.join(wt.worktreePath, relSub) : wt.worktreePath;
-            taskCwd = fs.existsSync(candidateSub) ? candidateSub : wt.worktreePath;
-          }
+          const wt = await this.createIsolatedWorktree(
+            gitInfo.repoRoot,
+            shortId,
+            gitInfo.headSha,
+            controller.signal
+          ).catch(() => {
+            throw new Error(
+              '无法创建独立 Git Worktree，请检查目录、分支名称冲突和写入权限。未在原目录执行任务。'
+            );
+          });
+          task.worktreePath = wt.worktreePath;
+          task.branchName = wt.branchName;
+          const relative = path.relative(
+            fs.realpathSync(gitInfo.repoRoot),
+            fs.realpathSync(task.workspaceDir)
+          );
+          if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
+            throw new Error('当前目录不在所选 Git 仓库内，未在原目录执行任务。');
+          taskCwd = path.join(wt.worktreePath, relative);
+          if (!fs.existsSync(taskCwd)) throw new Error('Git Worktree 中缺少所选子目录，请先提交该目录。');
         }
       }
-      if (task.requireWorktree && !task.worktreePath) throw new Error('远程并行任务需要成功创建独立 Git Worktree。');
+      controller.signal.throwIfAborted();
+      if (missingIsolation(task)) {
+        throw new Error(
+          task.requireWorktree ? noWorktree : noWorktree + '如要直接使用原目录，请取消勾选分支隔离。'
+        );
+      }
 
       if (task.autoTestHeal && !task.testCommand) {
         const autoCmd = this.detectDefaultTestCommand(taskCwd);
@@ -878,6 +910,7 @@ export class ParallelTaskBoardManager {
       return { ok: false, error: '该任务正在运行中' };
     }
 
+    if (missingIsolation(task)) return { ok: false, error: noWorktree };
     let targetRoot = task.worktreePath || task.workspaceDir;
     if (task.worktreePath && task.repoRoot) {
       const relative = path.relative(task.repoRoot, task.workspaceDir);
@@ -937,7 +970,7 @@ export class ParallelTaskBoardManager {
 
   async refreshTaskDiff(taskId: string, shouldEmit = true): Promise<WorktreeFileDiff[]> {
     const task = this.findTask(taskId);
-    if (!task) return [];
+    if (!task || missingIsolation(task)) return [];
     const targetDir = task.worktreePath || task.repoRoot || task.workspaceDir;
     if (!fs.existsSync(targetDir)) return task.diffs;
 
@@ -1045,6 +1078,7 @@ export class ParallelTaskBoardManager {
     const task = this.findTask(params.taskId);
     if (!task) return { ok: false, error: '找不到该并行任务' };
 
+    if (missingIsolation(task)) return { ok: false, error: noWorktree };
     const targetDir = task.worktreePath || task.repoRoot || task.workspaceDir;
     if (!fs.existsSync(targetDir)) {
       return { ok: false, error: '目标工作区目录不存在' };
@@ -1216,6 +1250,7 @@ export class ParallelTaskBoardManager {
     const task = this.findTask(params.taskId);
     if (!task) return { ok: false, error: '找不到该并行任务' };
 
+    if (missingIsolation(task)) return { ok: false, error: noWorktree };
     const targetDir = task.worktreePath || task.repoRoot || task.workspaceDir;
     if (!task.branchName) {
       return { ok: false, error: '该任务未启用独立 Git Worktree 分支，请先提交至独立分支' };

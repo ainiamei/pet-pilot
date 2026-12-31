@@ -52,7 +52,7 @@ const skip = "test.skip('disabled', () => assert.fail());";
 
 async function fixture(
   body,
-  { auto = true, prompt = '运行测试', repair = false, testCommand = command } = {}
+  { auto = true, prompt = '运行测试', repair = false, testCommand = command, beforeSetup } = {}
 ) {
   const workspaceDir = fs.mkdtempSync(path.join(scratch, 'repo-'));
   const dataDir = fs.mkdtempSync(path.join(scratch, 'data-'));
@@ -91,6 +91,7 @@ async function fixture(
       },
       pluginManager: { getDynamicToolSpecs: () => [], isDynamicPluginTool: () => false },
       onUpdate({ tasks: [task] }) {
+        if (task.baseCommit && !task.worktreePath && task.status === 'running') beforeSetup?.(git);
         if (!['queued', 'running', 'testing'].includes(task.status)) ready.resolve();
       }
     });
@@ -104,6 +105,132 @@ async function fixture(
   assert.ok(task.worktreePath, task.error || 'Expected an isolated Git worktree');
   return { board, task, calls, open, dataDir, git };
 }
+
+test('isolated initialization errors never reach the model, project diff, test runner or commit path', async () => {
+  for (const mode of ['blocked', 'unborn', 'outside', 'remote', 'occupied', 'branch']) {
+    const workspaceDir = fs.mkdtempSync(path.join(scratch, 'blocked-'));
+    const dataDir = fs.mkdtempSync(path.join(scratch, 'data-'));
+    const git = (...args) => execFileSync('git', args, { cwd: workspaceDir, encoding: 'utf8' }).trim();
+    const initialized = !['unborn', 'outside'].includes(mode);
+    let occupied;
+    let branch;
+    if (mode !== 'outside') git('init', '-q');
+    const file = path.join(workspaceDir, 'value.cjs');
+    if (initialized) {
+      fs.writeFileSync(file, 'module.exports = 1;\n');
+      git('add', '.');
+      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'Initial');
+      // A normal user branch prevents creation of petpilot/task-... refs.
+      if (mode === 'blocked' || mode === 'remote') git('branch', 'petpilot');
+    }
+    fs.writeFileSync(file, 'module.exports = 2;\n');
+    const done = Promise.withResolvers();
+    let calls = 0;
+    const board = new ParallelTaskBoardManager({
+      dataDir,
+      store: { getSettings: () => ({ workspaceDir, ai: {} }) },
+      modelRouter: {
+        async streamChatWithTools() {
+          calls++;
+          return { content: 'Done.', toolCalls: [] };
+        }
+      },
+      pluginManager: { getDynamicToolSpecs: () => [] },
+      onUpdate({ tasks: [task] }) {
+        if (task?.status === 'queued') {
+          const short = task.id.replace(/^ptask_/, '');
+          if (mode === 'occupied') {
+            occupied = path.join(scratch, 'petpilot-worktrees', 'wt-' + short, 'keep.txt');
+            fs.mkdirSync(path.dirname(occupied), { recursive: true });
+            fs.writeFileSync(occupied, 'owned by another task');
+          }
+          if (mode === 'branch') {
+            branch = 'petpilot/task-' + short;
+            git('branch', branch);
+          }
+        }
+        if (task && !['running', 'queued', 'testing'].includes(task.status)) done.resolve(task);
+      }
+    });
+    await board.dispatchTasks(
+      [{ title: '隔离检查', prompt: '检查代码', useWorktree: mode !== 'remote', autoTestHeal: false }],
+      undefined,
+      mode === 'remote' ? { onCreated() {} } : undefined
+    );
+    const task = await done.promise;
+    assert.equal(task.status, 'failed', mode);
+    assert.match(task.error, /Worktree/);
+    assert.equal(calls, 0);
+    assert.equal(task.worktreePath, undefined);
+    assert.deepEqual(task.diffs, []);
+    assert.deepEqual(await board.refreshTaskDiff(task.id), []);
+    const test = await board.runManualTestAndHeal(task.id, 'node --version');
+    assert.equal(test.ok, false);
+    assert.match(test.error, /Worktree/);
+    const commit = await board.commitSelectedHunks({
+      taskId: task.id,
+      selectedHunkIds: ['stale'],
+      commitMessage: 'test'
+    });
+    assert.equal(commit.ok, false);
+    assert.match(commit.error, /Worktree/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'module.exports = 2;\n');
+    if (initialized) {
+      assert.equal(git('status', '--porcelain'), 'M value.cjs');
+      if (occupied) assert.equal(fs.readFileSync(occupied, 'utf8'), 'owned by another task');
+      else assert.equal(git('rev-parse', branch ?? 'petpilot'), git('rev-parse', 'HEAD'));
+    }
+  }
+});
+
+test('an isolated task pins the selected commit even when the main branch advances during setup', async () => {
+  const { task, git } = await fixture(pass, {
+    auto: false,
+    beforeSetup: (run) => {
+      run(
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.org',
+        'commit',
+        '--allow-empty',
+        '-qm',
+        'Later'
+      );
+    }
+  });
+  assert.equal(task.status, 'review', task.error);
+  assert.equal(task.baseCommit, git('rev-parse', 'HEAD~1'));
+  assert.equal(git('rev-parse', task.branchName), task.baseCommit);
+});
+
+test('explicit shared workspace mode remains available without Git', async () => {
+  const workspaceDir = fs.mkdtempSync(path.join(scratch, 'shared-'));
+  const dataDir = fs.mkdtempSync(path.join(scratch, 'data-'));
+  const done = Promise.withResolvers();
+  let calls = 0;
+  const board = new ParallelTaskBoardManager({
+    dataDir,
+    store: { getSettings: () => ({ workspaceDir, ai: {} }) },
+    modelRouter: {
+      async streamChatWithTools() {
+        calls++;
+        return { content: 'Done.', toolCalls: [] };
+      }
+    },
+    pluginManager: { getDynamicToolSpecs: () => [] },
+    onUpdate({ tasks: [task] }) {
+      if (task && !['queued', 'running', 'testing'].includes(task.status)) done.resolve(task);
+    }
+  });
+  await board.dispatchTasks([
+    { title: '原目录检查', prompt: '查看文件', useWorktree: false, autoTestHeal: false }
+  ]);
+  const task = await done.promise;
+  assert.equal(task.status, 'review', task.error);
+  assert.equal(calls, 1);
+  assert.equal(task.worktreePath, undefined);
+});
 
 function assertUnverified({ task, calls }, status, code) {
   assert.notEqual(task.testPassed, true, task.stepText);
