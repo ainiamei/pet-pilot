@@ -42,6 +42,8 @@ const requiredEvidence = {
     'attachmentReadOnce',
     'excerptsMatch',
     'locationsMatch',
+    'nativeDataChart',
+    'editableChartData',
     'selectedBundled',
     'singleExport',
     'editablePages',

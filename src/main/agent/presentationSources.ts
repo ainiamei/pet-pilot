@@ -3,6 +3,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import type { ChatMessage } from '../../shared/types';
+import type { SlideSeries } from '../../shared/presentation';
+import { tableSource, type TableSource, type ChartKind } from './presentationTables';
 import { readWordOutline } from '../office/officeFile';
 import { extractPdfTextUniversal } from '../office/pdfExtractor';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
@@ -18,20 +21,40 @@ export interface DocumentSource {
 
 export interface SourceRequest {
   files: string[];
+  chart?: ChartKind;
+  chat?: string | ChatMessage;
   locks: string[];
   title?: string;
   localOnly: boolean;
 }
 
-/** Only user-attached documents can participate. Do not resolve file names from prose. */
-export function documentInputs(text: string, attachments: readonly string[]) {
+/** Bind only an explicitly referenced last answer or a complete pasted table. */
+export function chatTableInput(prompt: string, previous?: ChatMessage) {
+  if (prompt.length > 120000) return;
+  const start = prompt.search(/\r?\n[ \t]*\|[^\r\n]+\|\s*\r?\n[ \t]*\|[ \t:-]*-[- :|]*\|/u);
+  if (start > 0) {
+    const body = prompt.slice(start).trim();
+    if (body.split(/\r?\n/).every((line) => /^\s*\|.*\|\s*$/u.test(line)))
+      return { command: prompt.slice(0, start), chat: body };
+  }
+  const previousTable =
+    /(?:上面|上述|上条|上一条|上次|刚才|刚刚|这张|这个)(?:回复|回答)?(?:中|里)?的?\s*(?:表格?|数据表)/u;
+  if (previous && previousTable.test(prompt) && !/附件|文件|读取|工作表/u.test(prompt))
+    return { command: prompt.replace(previousTable, '表格'), chat: previous };
+  return;
+}
+
+/** Do not resolve file names from prose or use table cells as instructions. */
+export function documentInputs(text: string, attachments: readonly string[], chat?: string | ChatMessage) {
   const privatePreference =
     /不(?:要|用|许|可|得)?(?:联网|上传|调用模型|用模型|使用云端|外传)|禁止(?:联网|上传)|(?:仅|只)?(?:在|用)?(?:本机|本地)(?:处理|生成|模型)?|断网|离线|\boffline\b|\blocal(?:ly)? only\b/giu;
   const intent = text.replace(privatePreference, ' ');
   if (
-    !attachments.length ||
-    !attachments.every((file) => path.isAbsolute(file) && /\.(?:txt|md|markdown|docx|pdf)$/iu.test(file)) ||
-    /联网|网络搜索|上网|新闻|外部资料|结合网页|查证|对比|(?:转换为|另存为|生成|输出|导出|制作|转(?:换成|成|为)?|和|与|及|以及|and)\s*(?:一[份个]|另[一1]份|an?\s+)?\s*(?:Word|PDF|Markdown)\b|逐字|原封不动|逐页|全文翻译|翻译成|不要使用|忽略附件|不参考|不使用|排除|除外|\b(?:search|compare|translate|exclude|ignore)\b/iu.test(
+    (!attachments.length && !chat) ||
+    !attachments.every(
+      (file) => path.isAbsolute(file) && /\.(?:txt|md|markdown|docx|pdf|xlsx|csv|tsv)$/iu.test(file)
+    ) ||
+    /联网|网络搜索|上网|新闻|外部资料|结合网页|查证|(?:转换为|另存为|生成|输出|导出(?:为|成)?|制作|转(?:换成|成|为)?|和|与|及|以及|and)\s*(?:一[份个]|另[一1]份|an?\s+)?\s*(?:Word|PDF|Markdown)\b|逐字|原封不动|逐页|全文翻译|翻译成|不要使用|忽略附件|不参考|不使用|排除|除外|\b(?:search|compare|translate|exclude|ignore)\b/iu.test(
       intent
     )
   )
@@ -51,7 +74,35 @@ export function documentInputs(text: string, attachments: readonly string[]) {
     }
   );
   for (const file of files) command = command.replaceAll(path.basename(file), '附件');
-  if (/(?:\.(?:txt|md|markdown|docx|pdf)\b)|仅用|只用第|只根据第|只读第|只看第/iu.test(command)) return;
+  let chart: ChartKind | undefined;
+  const sheets = Boolean(chat) || attachments.every((file) => /\.(?:xlsx|csv|tsv)$/iu.test(file));
+  const hasTables =
+    sheets ||
+    (attachments.every((file) => /\.(?:xlsx|csv|tsv|md|markdown)$/iu.test(file)) &&
+      /图表|柱状图|柱形图|折线图|饼状?图|chart/iu.test(command));
+  if (!hasTables && attachments.some((file) => /\.(?:xlsx|csv|tsv)$/iu.test(file))) return;
+  if (!hasTables && /对比/.test(command)) return;
+  if (hasTables) {
+    if (/\.(?:xlsx|csv|tsv)\b/iu.test(command)) return;
+    // Do not swallow a second output, a filter, or a requested computation.
+    if (
+      /(?:另存(?:为)?|另做|导出(?:为|成)?|生成|制作|及|和|与|and)\s*(?:一[份个])?\s*(?:excel|xlsx|csv|tsv|工作簿)|只[取用看含画做选]|仅[取用看含画做选]|筛选|排[序名]|前\s*\d+|折线和柱|图文|占比分析|同比|环比|预测|估算|堆叠|散点|组合图|双轴|雷达|条形图|瀑布图|计算|汇率|透视|第.{0,3}[列行]|不含|去掉|\b(?:filter|exclude|top|forecast|scatter|stacked)\b/iu.test(
+        command
+      )
+    )
+      return;
+    const kinds: ChartKind[] = [];
+    if (/柱状图|柱形图|\b(?:bar|column) chart/iu.test(command)) kinds.push('column');
+    if (/折线图|曲线图|\bline chart/iu.test(command)) kinds.push('line');
+    if (/饼图|饼状图|\bpie chart/iu.test(command)) kinds.push('pie');
+    if (kinds.length > 1) return;
+    chart = kinds[0] ?? 'auto';
+    command = command
+      .replace(/可编辑|(?:柱状|柱形|折线|曲线|饼状|饼)图|图表|(?:line |column |bar |pie )?charts?\b/giu, ' ')
+      .replace(/(?:Excel|xlsx|csv|tsv|工作簿|电子表格|表格|spreadsheet|workbook)/giu, '附件');
+  }
+  if (/(?:\.(?:txt|md|markdown|docx|pdf|xlsx|csv|tsv)\b)|仅用|只用第|只根据第|只读第|只看第/iu.test(command))
+    return;
   const localOnly = intent !== text || /保密|敏感|隐私|内部资料|不可外传|不得外传/.test(text);
   command = command
     .replace(
@@ -67,7 +118,7 @@ export function documentInputs(text: string, attachments: readonly string[]) {
       '资料制作'
     )
     .replace(/\bfrom\b/giu, ' ');
-  const sources: SourceRequest = { files, locks, title: titleMatch?.[1].trim(), localOnly };
+  const sources: SourceRequest = { files, locks, chart, chat, title: titleMatch?.[1].trim(), localOnly };
   return { command, sources };
 }
 
@@ -100,6 +151,8 @@ async function extractPdf(bytes: Buffer, signal: AbortSignal) {
 export class PresentationSources {
   private readonly versions = new Map<string, ReturnType<typeof captureFileVersion>>();
   readonly documents: DocumentSource[] = [];
+  readonly tables: TableSource[] = [];
+  series?: Array<SlideSeries | undefined>;
   private total = 0;
   constructor(readonly request: SourceRequest) {
     if (request.files.length > 8) throw Error('请将资料分批，每次最多选择 8 份文档。');
@@ -108,7 +161,7 @@ export class PresentationSources {
   }
 
   get pending() {
-    return this.request.files[this.documents.length];
+    return this.request.files[this.documents.length + this.tables.length];
   }
 
   readonly verify = () => {
@@ -130,6 +183,15 @@ export class PresentationSources {
     const version = captureFileVersion(file, { realPath: realpathSync.native(file), chunks, maxBytes }, info);
     this.versions.set(file, version);
     const bytes = Buffer.concat(chunks);
+    if (this.request.chart) {
+      const input = await tableSource(name, bytes);
+      signal.throwIfAborted();
+      this.total += JSON.stringify(input.tables).length;
+      if (this.total > maxCharacters) throw Error('表格数据量过大，请拆分后再试。');
+      this.verify();
+      this.tables.push(input);
+      return '已读取「' + name + '」的 ' + input.tables.length + ' 张表。';
+    }
     const kind = /\.pdf$/iu.test(name) ? 'pdf' : /\.docx$/iu.test(name) ? 'word' : 'text';
     const body =
       kind === 'pdf'

@@ -1,0 +1,280 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const JSZip = require('jszip');
+const { DOMParser } = require('@xmldom/xmldom');
+
+const content = async (zip, name) =>
+  new DOMParser().parseFromString(await zip.file(name).async('string'), 'application/xml');
+const get = (node, tag) => Array.from(node.getElementsByTagNameNS('*', tag));
+const texts = (node, tag) => get(node, tag).map((t) => t.textContent);
+const rows = [
+  ['月份', '营收（万元）', '完成率'],
+  ['1月', '0', '0%'],
+  ['2月', '1,257.5', '83.5%'],
+  ['3月', '-30', '105%'],
+  ['4月', '976', '96%']
+];
+
+module.exports = ({
+  test,
+  scratch,
+  orchestrate,
+  verifyPresentationPages,
+  readPresentation,
+  buildWorkbook,
+  presentationRequest
+}) => {
+  const folder = () => fs.mkdtempSync(path.join(scratch, 'charts-'));
+  const ask = async (task, file, prompt) =>
+    (
+      await task.orchestrator.sendMessage({
+        sessionId: task.session.id,
+        attachments: [file],
+        prompt,
+        mode: 'auto'
+      })
+    ).messages.at(-1);
+  const query = '把附件 Excel 做成 4 页可编辑的 PPT，标题为「经营指标」，用折线图展示趋势，不联网。';
+  const workbook = () => buildWorkbook([{ name: '月度数据', rows }]);
+  test('6. attached spreadsheet charts retain every source number, editable workbooks, units, and slide bindings', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(folder(), '经营月报.xlsx');
+    const original = await workbook();
+    fs.writeFileSync(file, original);
+    const task = orchestrate(browser, [], { workspace });
+    const reply = await ask(task, file, query);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.deepEqual(
+      reply.toolCalls.map((c) => c.name),
+      ['read_file', 'export_office_document']
+    );
+    assert.equal(reply.usage?.totalTokens ?? 0, 0);
+    assert.equal(reply.artifacts.length, 1);
+    const [output] = reply.artifacts;
+    assert(fs.readFileSync(file).equals(original));
+    const bytes = fs.readFileSync(output);
+    const view = await readPresentation(output, bytes);
+    assert.equal(view.slides.length, 4);
+    assert.equal(view.slides[0].paragraphs[0], '经营指标');
+    const deck = await JSZip.loadAsync(bytes, { checkCRC32: true });
+    const entries = Object.keys(deck.files)
+      .filter((f) => f.endsWith('.xlsx'))
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    const chartPaths = Object.keys(deck.files)
+      .filter((n) => /^ppt\/charts\/chart\d+\.xml$/.test(n))
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    assert.equal(entries.length, 2);
+    for (const [index, values] of [
+      [0, [0, 1257.5, -30, 976]],
+      [1, [0, 0.835, 1.05, 0.96]]
+    ]) {
+      const page = view.slides[index + 2];
+      assert.equal(page.textOnly, false);
+      assert.equal(page.chart.kind, 'line');
+      assert.deepEqual(page.chart.labels, ['1月', '2月', '3月', '4月']);
+      assert.deepEqual(page.chart.values, values);
+      assert.equal(page.chart.name, rows[0][index + 1]);
+      assert(
+        page.notes.includes('月度数据') &&
+          page.notes.includes('经营月报.xlsx') &&
+          !page.notes.includes(workspace)
+      );
+      assert(page.notes.includes(index ? 'C3' : 'B3'));
+      const xml = await content(deck, chartPaths[index]);
+      assert.equal(get(xml, 'lineChart').length, 1);
+      if (index === 0) {
+        const valley = get(xml, 'dLbl').find((n) => get(n, 'idx')[0].getAttribute('val') === '2');
+        assert.equal(get(valley, 'dLblPos')[0].getAttribute('val'), 'b');
+        for (const name of ['showLegendKey', 'showSerName', 'showCatName'])
+          assert.equal(get(valley, name)[0].getAttribute('val'), '0');
+      }
+      assert.deepEqual(texts(get(xml, 'val')[0], 'v').map(Number), values);
+      const book = await JSZip.loadAsync(await deck.file(entries[index]).async('nodebuffer'), {
+        checkCRC32: true
+      });
+      const sheet = await content(book, 'xl/worksheets/sheet1.xml');
+      assert.equal(get(sheet, 'f').length, 0);
+      assert.deepEqual(
+        get(sheet, 'c')
+          .filter((cell) => /^B[2-5]$/.test(cell.getAttribute('r')))
+          .map((cell) => texts(cell, 'v')[0]),
+        values.map(String)
+      );
+    }
+    const expected = view.slides.map((page) => ({
+      text: page.paragraphs,
+      notes: page.notes,
+      chart: page.chart
+    }));
+    await verifyPresentationPages(output, expected);
+    for (const tamper of ['cache', 'sheet', 'external']) {
+      const doc = await JSZip.loadAsync(bytes);
+      if (tamper === 'cache') {
+        const name = chartPaths[0];
+        doc.file(
+          name,
+          (await doc.file(name).async('string')).replace('<c:v>1257.5</c:v>', '<c:v>12575</c:v>')
+        );
+      } else if (tamper === 'sheet') {
+        const data = await JSZip.loadAsync(await doc.file(entries[0]).async('nodebuffer'));
+        const part = 'xl/worksheets/sheet1.xml';
+        data.file(part, (await data.file(part).async('string')).replace('<v>0</v>', '<v></v>'));
+        doc.file(entries[0], await data.generateAsync({ type: 'nodebuffer' }));
+      } else {
+        const rel = chartPaths[0].replace('/charts/', '/charts/_rels/') + '.rels';
+        doc.file(
+          rel,
+          (await doc.file(rel).async('string')).replace('Target="', 'TargetMode="External" Target="')
+        );
+      }
+      const bad = path.join(workspace, tamper + '.pptx');
+      fs.writeFileSync(bad, await doc.generateAsync({ type: 'nodebuffer' }));
+      await assert.rejects(verifyPresentationPages(bad, expected), /图表|工作表|包外/);
+    }
+    const result = (await task.run('auto', '把第 3 页的标题改成「收入走势」')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const revised = await readPresentation(result.artifacts[0], fs.readFileSync(result.artifacts[0]));
+    assert.equal(revised.slides[2].paragraphs[0], '收入走势');
+    assert.deepEqual(
+      revised.slides.map((s) => s.chart),
+      view.slides.map((s) => s.chart)
+    );
+    assert(fs.readFileSync(output).equals(bytes));
+  });
+  test('6. quoted CSV category labels and zero stay intact in an editable column chart', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '门店.csv');
+    fs.writeFileSync(file, '\ufeff门店,数量\r\n"北,区",0\r\n"南""区","1,200"\r\nA&B,560\r\n');
+    const task = orchestrate(browser, [], { workspace });
+    const reply = await ask(task, file, '将这份 CSV 表格转成两页 PPT，画柱状图。');
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [output] = reply.artifacts;
+    const deck = await readPresentation(output, fs.readFileSync(output));
+    assert.equal(deck.slides.length, 2);
+    assert.equal(deck.slides[1].chart.kind, 'column');
+    assert.deepEqual(deck.slides[1].chart.labels, ['北,区', '南"区', 'A&B']);
+    assert.deepEqual(deck.slides[1].chart.values, [0, 1200, 560]);
+  });
+
+  test('6. long TSV is paged without dropping category IDs or numeric zeroes', async ({ browser }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '明细.tsv');
+    const data = Array.from({ length: 23 }, (_, i) => [String(i).padStart(3, '0'), i - 4]);
+    fs.writeFileSync(file, [['编号', '件数'], ...data].map((row) => row.join('\t')).join('\n'));
+    const reply = await ask(orchestrate(browser, [], { workspace }), file, '根据表格做一份 PPT');
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [out] = reply.artifacts;
+    const view = await readPresentation(out, fs.readFileSync(out));
+    assert.equal(view.slides.length, 3);
+    const points = view.slides
+      .slice(1)
+      .flatMap(({ chart }) => chart.labels.map((label, i) => [label, chart.values[i]]));
+    assert.deepEqual(points, data);
+    assert.match(view.slides[2].notes, /B24 18/);
+  });
+  const markdown = ['| 区域 | 件数 |', '|---|---:|', '|华南|32|', '|华北|0|', '|华东|68|'].join('\n');
+  test('6. a pasted table or the last verified chat table produces a local chart without inferring new values', async ({
+    browser
+  }) => {
+    for (const inline of [true, false]) {
+      const task = orchestrate(browser, [], { workspace: folder() });
+      if (!inline)
+        task.session.messages.push({
+          role: 'assistant',
+          id: 'answer',
+          runStatus: 'answered',
+          content: markdown
+        });
+      const prompt = inline
+        ? '把以下表格做成 2 页 PPT，用饼图。\n' + markdown
+        : '把刚才的表格做成 2 页 PPT，使用饼图。';
+      const reply = (await task.run('auto', prompt)).messages.at(-1);
+      assert.equal(reply.runStatus, 'completed', reply.content);
+      assert.deepEqual(
+        reply.toolCalls.map((c) => c.name),
+        ['export_office_document']
+      );
+      const [file] = reply.artifacts;
+      const view = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(view.slides[1].chart.kind, 'pie');
+      assert.deepEqual(view.slides[1].chart.values, [32, 0, 68]);
+      assert(view.slides[1].notes.includes(inline ? '本条消息' : '上一条回复'));
+    }
+    const task = orchestrate(browser, [], { workspace: folder() });
+    task.session.messages.push(
+      { role: 'assistant', id: 'answer', runStatus: 'answered', content: markdown },
+      { role: 'assistant', id: 'later', runStatus: 'partial', content: markdown }
+    );
+    const reply = (await task.run('auto', '把刚才的表格做成 2 页 PPT，使用饼图。')).messages.at(-1);
+    assert.notEqual(reply.runStatus, 'completed');
+    assert(!reply.artifacts?.length);
+  });
+  test('6. a requested breakdown spreads a single series across pages without dropping cells or confusing currency', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(workspace, '营业额.csv');
+    fs.writeFileSync(file, '月份,营收\n1月,¥248\n2月,¥0\n3月,¥104\n4月,¥110');
+    const reply = await ask(orchestrate(browser, [], { workspace }), file, '把附件做成 4 页 PPT，不联网。');
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [out] = reply.artifacts;
+    const view = await readPresentation(out, fs.readFileSync(out));
+    assert.equal(view.slides.length, 4);
+    assert.deepEqual(
+      view.slides.slice(2).flatMap((s) => s.chart.values),
+      [248, 0, 104, 110]
+    );
+    assert(view.slides[2].chart.format.includes('¥'));
+    assert.match(view.slides[2].notes, /¥0/);
+  });
+  test('6. chart preparation rejects missing cells, invented pagination, invalid pie values, mixed units and formulas', async ({
+    browser
+  }) => {
+    for (const [body, prompt] of [
+      ['地区,数量\n南区,5\n北区,', '把附件生成 2 页 PPT'],
+      ['地区,数量\n南区,5\n北区,10', '把附件生成 6 页 PPT'],
+      ['地区,数量\n南区,5\n南区,10', '把附件生成 2 页 PPT'],
+      ['地区,数量\n南区,-5\n北区,10', '把附件生成 2 页 PPT，用饼图'],
+      ['地区,占比\n南区,8%\n北区,10', '把附件生成 2 页 PPT'],
+      ['地区,数量\n南区,=A2\n北区,10', '把附件生成 2 页 PPT'],
+      ['地区,数量\n南区,5\n北区,10', '把附件生成 2 页 PPT，保留“东区”'],
+      [null, '把附件生成 3 页 PPT']
+    ]) {
+      const workspace = folder();
+      const file = path.join(workspace, body ? '来源.csv' : '来源.xlsx');
+      if (body) fs.writeFileSync(file, body);
+      else {
+        const zip = await JSZip.loadAsync(await workbook());
+        const sheet = 'xl/worksheets/sheet1.xml';
+        zip.file(sheet, (await zip.file(sheet).async('string')).replace('<v>0</v>', '<f>9+2</f><v>0</v>'));
+        fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+      }
+      const task = orchestrate(browser, [], { workspace });
+      const reply = await ask(task, file, prompt);
+      assert.notEqual(reply.runStatus, 'completed');
+      assert.equal(reply.toolCalls?.[0]?.name, 'read_file', reply.content);
+      if (!body) assert.match(reply.content, /B2.*公式/, reply.content);
+      assert(!fs.readdirSync(workspace).some((n) => n.endsWith('.pptx')));
+    }
+  });
+  test('6. spreadsheet shortcuts never swallow a request for another output or an unsupported analysis', () => {
+    const files = [path.resolve('工作簿.xlsx')];
+    const req = { outputs: [], effects: [], preserve: [], minimumOutputs: 0 };
+    for (const prompt of [
+      '根据附件生成 PPT 和 Excel',
+      '生成 PPT 并发给同事',
+      '把附件做成 PPT，预测下月营收',
+      '读取附件做一份 PPT，只看第三列',
+      '制作 PPT，使用堆叠柱状图',
+      '做 PPT 再导出为 PDF',
+      '把附件制作成 PPT，不要图表'
+    ]) {
+      assert.equal(presentationRequest(prompt, req, files), undefined, prompt);
+    }
+  });
+};

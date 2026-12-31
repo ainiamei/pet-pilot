@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { link, rename, rm } from 'node:fs/promises';
 import { inspectOfficeDelivery, verifyPresentationPages } from '../office/officeFile';
+import type { SlideSeries } from '../../shared/presentation';
+import { addChartPage, writeChartFile } from './presentationChart';
 import { presentationLines } from './presentationLines';
 import PptxGenJS from 'pptxgenjs';
 import type { ReportChart } from './documentExporter';
@@ -56,12 +58,20 @@ export async function writePresentation(options: {
   charts?: ReportChart[];
   exclusive?: boolean;
   verifySources?: () => void;
+  series?: Array<SlideSeries | undefined>;
   signal?: AbortSignal;
 }): Promise<void> {
   const title = options.title.trim() || '演示文稿';
   const sections = validateSections(options.slides, options.markdown, title);
   if (!sections.length) throw new Error('没有可导出为 PowerPoint 的正文。');
-  const pages = sections.flatMap((section) => {
+  if (options.series && sections.length !== options.series.length) throw new Error('图表与指定页数不符。');
+  type Page = Omit<Section, 'points'> & { points: string[][]; chart?: SlideSeries };
+  const pages = sections.flatMap<Page>((section, position) => {
+    const chart = options.series?.[position];
+    if (chart) {
+      if (section.points.length !== 4) throw new Error('图表缺少对应的数据说明。');
+      return [{ title: section.title, points: section.points.map(point => [point]), source: section.source, notes: section.notes, chart }];
+    }
     const entries = section.points.flatMap((point) => {
       const lines = point.split(/\r?\n/).flatMap(presentationLines);
       return Array.from({ length: Math.ceil(lines.length / 3) }, (_, i) => lines.slice(i * 3, i * 3 + 3));
@@ -80,6 +90,7 @@ export async function writePresentation(options: {
       title: section.title,
       points: part,
       source: section.source,
+      chart,
       notes: index === 0 ? section.notes : undefined
     }));
   });
@@ -117,22 +128,26 @@ export async function writePresentation(options: {
       x: 0.82, y: 0.75, w: 11.6, h: 1.15, fontFace, fontSize: page.title.length > 24 ? 26 : 33, bold: true,
       color: '102235', margin: 0, fit: 'shrink'
     });
-    const lines = page.points.flat().length;
-    const roomy = lines <= 5;
-    const lineHeight = roomy ? 0.63 : 0.41;
-    const gap = Math.min(0.67, (4.46 - lines * lineHeight) / Math.max(1, page.points.length - 1));
-    let y = roomy ? 2.27 : 2.02;
-    for (const [position, entry] of page.points.entries()) {
-      const height = entry.length * lineHeight;
-      const lead = roomy && !position;
-      const longest = Math.max(...entry.map(line =>
-        Array.from(line).reduce((width, char) => width + (char.codePointAt(0)! > 0x2e7f ? 2 : 1.1), 0)));
-      slide.addText(entry.join('\n'), {
-        x: 0.83, y, w: 11.65, h: height, fontFace,
-        fontSize: Math.min(lead ? 26 : roomy ? 23 : 19, Math.floor(1570 / longest)),
-        color: lead ? '06695F' : '263E50', bold: lead, margin: 0, valign: 'middle', fit: 'shrink'
-      });
-      y += height + gap;
+    if (page.chart) {
+      addChartPage(deck, slide, page.chart, page.points.flat(), fontFace);
+    } else {
+      const lines = page.points.flat().length;
+      const roomy = lines <= 5;
+      const lineHeight = roomy ? 0.63 : 0.41;
+      const gap = Math.min(0.67, (4.46 - lines * lineHeight) / Math.max(1, page.points.length - 1));
+      let y = roomy ? 2.27 : 2.02;
+      for (const [position, entry] of page.points.entries()) {
+        const height = entry.length * lineHeight;
+        const lead = roomy && !position;
+        const longest = Math.max(...entry.map(line =>
+          Array.from(line).reduce((width, char) => width + (char.codePointAt(0)! > 0x2e7f ? 2 : 1.1), 0)));
+        slide.addText(entry.join('\n'), {
+          x: 0.83, y, w: 11.65, h: height, fontFace,
+          fontSize: Math.min(lead ? 26 : roomy ? 23 : 19, Math.floor(1570 / longest)),
+          color: lead ? '06695F' : '263E50', bold: lead, margin: 0, valign: 'middle', fit: 'shrink'
+        });
+        y += height + gap;
+      }
     }
     if (page.source) slide.addText(page.source, {
       x: 0.85, y: 6.78, w: 10.5, h: 0.35, fontFace, fontSize: 13, color: '435E73', margin: 0, fit: 'shrink'
@@ -159,13 +174,15 @@ export async function writePresentation(options: {
 
   const staging = `${options.outputPath}.${randomUUID()}.pptx`;
   try {
-    await deck.writeFile({ fileName: staging, compression: true });
+    const data = pages.flatMap(page => page.chart ? [page.chart] : []);
+    if (data.length) await writeChartFile(deck, staging, data);
+    else await deck.writeFile({ fileName: staging, compression: true });
     options.signal?.throwIfAborted();
     const inspection = await inspectOfficeDelivery(staging);
     await verifyPresentationPages(staging, [
       { text: [title, options.subtitle?.trim() || ''] },
       ...pages.map((page, index) => ({
-        text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(index + 2).padStart(2, '0')], notes: page.notes
+        text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(index + 2).padStart(2, '0')], notes: page.notes, chart: page.chart
       }))
     ]);
     if (inspection.pages.length !== pages.length + (options.charts?.length ?? 0) + 1 ||

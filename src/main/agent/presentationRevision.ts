@@ -120,6 +120,7 @@ export async function selectedSlides(workspace: string, selection: Selection) {
 function editableRows(deck: SlideDeck, slide: number) {
   const view = deck.slides[slide - 1];
   if (view.textOnly) throw Error('该页含有复杂图形或表格，无法安全地自动改写。');
+  if (view.chart) return view.paragraphs[0] ? [{ paragraph: 1, from: view.paragraphs[0], slide }] : [];
   return view.paragraphs.flatMap((text, index) =>
     text.trim() &&
     !(
@@ -317,7 +318,9 @@ export class PresentationRevision {
           copy.slides.length !== deck.slides.length ||
           copy.slides.some(
             (s, i) =>
-              s.notes !== deck.slides[i].notes || JSON.stringify(s.paragraphs) !== JSON.stringify(expected[i])
+              s.notes !== deck.slides[i].notes ||
+              JSON.stringify(s.chart) !== JSON.stringify(deck.slides[i].chart) ||
+              JSON.stringify(s.paragraphs) !== JSON.stringify(expected[i])
           )
         )
           throw Error('修改后回读发现额外变化，未交付副本。');

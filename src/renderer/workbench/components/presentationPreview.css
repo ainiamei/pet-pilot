@@ -95,6 +95,10 @@
   line-height: 1.22;
   outline: 1px solid var(--line);
 }
+.slide-canvas .slide-chart {
+  position: absolute;
+  font-family: 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+}
 .slide-canvas span {
   display: flex;
   flex-direction: column;

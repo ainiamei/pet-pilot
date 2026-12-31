@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import type { TaskRequirements, ToolCallEntry } from '../../shared/types';
+import type { ChatMessage, TaskRequirements, ToolCallEntry } from '../../shared/types';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
-import { documentInputs, PresentationSources } from './presentationSources';
+import { tableSource as answerTable } from './chatTableExport';
+import { markdownTables } from '../export/markdownTables';
+import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
+import { chartOutline } from './presentationTables';
 import { outlineDocuments } from './presentationOutline';
 import { containsMemorySecret } from '../memory/memoryEngine';
 import type { LLMStreamResult } from './modelRouter';
@@ -78,12 +81,15 @@ function topicOf(prompt: string) {
 export function presentationRequest(
   prompt: string,
   requirements: TaskRequirements,
-  attachments: readonly string[] = []
+  attachments: readonly string[] = [],
+  previous?: ChatMessage
 ) {
-  const input = prompt.normalize('NFKC').trim();
+  if (prompt.length > 120000) return;
+  const data = attachments.length ? undefined : chatTableInput(prompt, previous);
+  const input = (data?.command ?? prompt).normalize('NFKC').trim();
   if (input.length > 1800 || !presentation.test(input)) return;
-  const material = attachments.length ? documentInputs(input, attachments) : undefined;
-  if (attachments.length && !material) return;
+  const material = attachments.length || data ? documentInputs(input, attachments, data?.chat) : undefined;
+  if ((attachments.length || data) && !material) return;
   const text = material?.command ?? input;
   if (
     text.length > 1800 ||
@@ -451,12 +457,50 @@ export class PresentationTurn {
     if (materials) {
       const pending = materials.pending;
       if (pending) {
-        if (calls.some((call) => call.name === 'read_file' && call.args.path === pending))
-          throw Error('未能完整读取「' + path.basename(pending) + '」，未写入演示文稿。');
+        const attempted = calls.find((call) => call.name === 'read_file' && call.args.path === pending);
+        if (attempted) {
+          const cause = typeof attempted.result === 'string' ? attempted.result : '';
+          const hint = /含公式或错误|隐藏行|隐藏工作表|取消合并|普通数值|连续表格|百分比/.test(cause)
+            ? cause.slice(0, 135)
+            : '';
+          throw Error('未能完整读取「' + path.basename(pending) + '」，未写入演示文稿。' + hint);
+        }
         progress('正在读取「' + path.basename(pending) + '」…');
         return presentationCall('read_file', { path: pending });
       }
       materials.verify();
+      if (materials.request.chart) {
+        progress('正在按原始表格核对分类、数值和单位…');
+        const chat = materials.request.chat;
+        const tables = chat
+          ? [
+              {
+                name: typeof chat === 'string' ? '本条消息' : '上一条回复',
+                tables: markdownTables(typeof chat === 'string' ? chat : answerTable(chat))
+              }
+            ]
+          : materials.tables;
+        const draft = chartOutline(tables, materials.request, count);
+        this.pages = draft.slides.length + 1;
+        this.output = file ?? presentationName(draft.title, cwd);
+        materials.series = draft.slides.map((s) => s.chart);
+        const charts = materials.series.filter(Boolean).length;
+        this.materialSummary =
+          '已核对 ' + charts + ' 张可编辑图表和 ' + draft.points + ' 个数据点。来源和单元格位置见备注。';
+        progress('正在写入图表，逐项核对内嵌 Excel 数据…');
+        return presentationCall('export_office_document', {
+          title: draft.title,
+          subtitle: charts + ' 张图表  /  ' + draft.points + ' 个数据点',
+          slides: draft.slides.map(({ title, bullets, source, notes }) => ({
+            title,
+            bullets,
+            source,
+            notes
+          })),
+          format: 'pptx',
+          outputPath: this.output
+        });
+      }
       progress('正在整理附件章节和原文位置…');
       const draft = await outlineDocuments(
         materials.documents,

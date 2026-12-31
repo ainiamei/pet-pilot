@@ -3,8 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import JSZip from 'jszip';
-import type { SlideDeck } from '../../shared/presentation';
-import { slideContent } from './slideContent';
+import type { SlideDeck, SlideSeries } from '../../shared/presentation';
+import { labelBelow } from '../../shared/slideSeries';
+import { slideChart, slideContent } from './slideContent';
 
 type Format = 'xlsx' | 'docx' | 'pptx';
 type CellValue = string | number | boolean | null;
@@ -46,10 +47,10 @@ function make(parent: Element, local: string): Element {
 
 const previewBudgets = new WeakMap<JSZip, number>();
 
-async function readXml(zip: JSZip, entry: string, root?: string): Promise<Document> {
+async function readPart(zip: JSZip, entry: string): Promise<Buffer> {
   const file = zip.file(entry);
   if (!file) throw new Error(`文件缺少 ${entry}。`);
-  const text = await new Promise<string>((resolve, reject) => {
+  return new Promise<Buffer>((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
     const source = file.nodeStream('nodebuffer');
@@ -65,9 +66,13 @@ async function readXml(zip: JSZip, entry: string, root?: string): Promise<Docume
       chunks.push(part);
     });
     source.on('error', reject);
-    source.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    source.on('end', () => resolve(Buffer.concat(chunks)));
     source.resume();
   });
+}
+
+async function readXml(zip: JSZip, entry: string, root?: string): Promise<Document> {
+  const text = (await readPart(zip, entry)).toString('utf8');
   if (/<!DOCTYPE|<!ENTITY/i.test(text)) throw new Error('Office 文件包含不支持的 XML 声明。');
   const document = parser.parseFromString(text, 'application/xml');
   if (!document.documentElement || (root && document.documentElement.localName !== root)) {
@@ -208,13 +213,77 @@ function cellValue(node: Element, shared: string[]): CellValue {
   return Number.isFinite(Number(value)) ? Number(value) : value;
 }
 
+/** Read a rectangular data range from the immutable attachment without evaluating formulas. */
+export async function readChartSheets(snapshot: Buffer) {
+  const { zip, doc, members } = await openPackage('source.xlsx', snapshot);
+  if (!members.length || members.length > 16) throw Error('请选择包含 1 到 16 张数据表的工作簿。');
+  const strings = await readStrings(zip);
+  const styles = zip.file('xl/styles.xml') ? await readXml(zip, 'xl/styles.xml', 'styleSheet') : undefined;
+  const custom = new Map(styles && nodes(styles, 'numFmt').map(node =>
+    [Number(node.getAttribute('numFmtId')), node.getAttribute('formatCode') || ''] as const));
+  const xfs = styles && nodes(styles, 'cellXfs')[0];
+  const formats = xfs ? nodes(xfs, 'xf').map(node => Number(node.getAttribute('numFmtId'))) : [0];
+  const sheets = [];
+  const visible = nodes(doc, 'sheet');
+  const dates1904 = /^(?:true|1)$/.test(nodes(doc,'workbookPr')[0]?.getAttribute('date1904') ?? '');
+  for (const [index, member] of members.entries()) {
+    const { name } = member;
+    const state = visible[index].getAttribute('state');
+    if (state && state !== 'visible') throw Error('工作簿包含隐藏工作表，请另存需要制图的数据。');
+    const sheet = await readXml(zip, member.file, 'worksheet');
+    if (nodes(sheet,'mergeCell').length || nodes(sheet,'col').some(col => /^(?:1|true)$/.test(col.getAttribute('hidden') ?? '')))
+      throw Error('请先展开隐藏列并取消合并单元格。');
+    const rows: string[][] = [];
+    for (const row of nodes(sheet,'row')) {
+      if (/^(?:1|true)$/.test(row.getAttribute('hidden') ?? '')) throw Error('表格包含隐藏行，请先确认制图范围。');
+      const cells: string[] = [];
+      for (const cell of nodes(row, 'c')) {
+        const { row: n, col, key } = address(cell.getAttribute('r'));
+        if (child(cell,'f') || cell.getAttribute('t') === 'e')
+          throw Error('「' + name + '」' + key + ' 含公式或错误，请核算后粘贴为值再制图。');
+        const value = cellValue(cell, strings);
+        if (value === null || value === '') continue;
+        if (n !== rows.length + 1 || col !== cells.length + 1 || col > 26 || n > 501)
+          throw Error('请提供从 A1 起、无缺项的连续表格，每表最多 26 列、500 条数据。');
+        let text = String(value).trim();
+        if (typeof value === 'number') {
+          const style = formats[Number(cell.getAttribute('s') ?? 0)];
+          if (style === undefined) throw Error('单元格 ' + key + ' 的数字格式无法识别。');
+          const code = custom.get(style) || '';
+          if ((style >= 5 && style <= 8) || (style >= 27 && style <= 58 && style !== 49) ||
+              (style >= 164 && !code) || /^0{2,}/u.test(code) || /,$/u.test(code)) {
+            throw Error('请将 ' + key + ' 的特殊显示格式转换成文本或普通数值，以免丢失单位和前导零。');
+          }
+          if (style === 9 || style === 10 || /^(?:0|#|,|\.)+%$/u.test(code)) {
+            text = String(Number((value * 100).toPrecision(15))) + '%';
+            if (Number(text.slice(0, -1) + 'e-2') !== value)
+              throw Error('请将 ' + key + ' 的百分比转换成可精确表示的数值。');
+          } else if ((style >= 14 && style <= 22) || /[yd]/i.test(code)) {
+            if (col !== 1 || !Number.isInteger(value) || value < (dates1904 ? 0 : 61) || value > 2957000)
+              throw Error('请将日期和时刻列转成可见文本后制图。');
+            text = new Date(Date.UTC(dates1904 ? 1904 : 1899, dates1904 ? 0 : 11, dates1904 ? 1 : 30)
+              + value * 86400000).toISOString().slice(0,10);
+          } else if (code && !/^(?:"[¥￥$]")?[#0,]+(?:\.[#0]+)?$/u.test(code)) {
+            throw Error('无法安全还原 ' + key + ' 的自定义显示格式，请先转换为普通数值。');
+          } else if (/^"[¥￥$]"/u.test(code)) text = code[1] + text;
+        }
+        cells.push(text);
+      }
+      if (cells.length) rows.push(cells);
+    }
+    sheets.push({ name, rows });
+  }
+  return sheets;
+}
+
 /** Read every cell through the Office reader, including rows beyond the interactive preview limit. */
 export async function verifyTableWorkbook(
   file: string,
   expected: ReadonlyArray<{ name: string; rows: Array<Array<string | number>> }>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  snapshot?: Buffer
 ): Promise<void> {
-  const { format, zip, members } = await openPackage(file);
+  const { format, zip, members } = await openPackage(file, snapshot);
   if (format !== 'xlsx' || !members.length || members.length !== expected.length) {
     throw new Error('工作簿的工作表数量与原表不符。');
   }
@@ -251,6 +320,55 @@ function paragraphText(node: Element) {
   return nodes(node, 't').filter((text) => text.namespaceURI === node.namespaceURI);
 }
 
+/** Follow the slide's package relationships instead of guessing which chart belongs to a page. */
+async function linkedSeries(zip: JSZip, file: string, slide: Document, width: number, height: number) {
+  const frames = nodes(slide, 'graphicFrame');
+  if (frames.length !== 1 || nodes(frames[0], 'cNvPr')[0]?.getAttribute('name') !== 'Intovo Data') return;
+  const charts = await parts(zip, file, slide, 'chart', 'chart');
+  if (charts.length !== 1 || !/^ppt\/charts\/chart\d+\.xml$/.test(charts[0].file)) return;
+  const doc = await readXml(zip, charts[0].file, 'chartSpace');
+  const books = await parts(zip, charts[0].file, doc, 'externalData', 'package');
+  if (books.length !== 1 || !/^ppt\/embeddings\/Microsoft_Excel_Worksheet\d+\.xlsx$/.test(books[0].file)) return;
+  const chart = slideChart(frames[0], doc, width, height);
+  if (chart) return { chart, book: books[0].file, xml: doc, file: charts[0].file };
+}
+
+/** Each new chart has its own linked workbook. Part IDs can span multiple exports. */
+export async function prepareChartWorkbooks(zip: JSZip) {
+  const file = 'ppt/presentation.xml';
+  const doc = await readXml(zip, file, 'presentation');
+  const size = nodes(doc, 'sldSz')[0];
+  const sheets: string[] = [];
+  for (const member of await parts(zip, file, doc, 'sldId', 'slide')) {
+    const slide = await readXml(zip, member.file, 'sld');
+    const link = await linkedSeries(zip, member.file, slide,
+      Number(size?.getAttribute('cx')), Number(size?.getAttribute('cy')));
+    if (!link) continue;
+    sheets.push(link.book);
+    if (link.chart.kind !== 'line') continue;
+    const labels = nodes(nodes(link.xml, 'ser')[0], 'dLbls')[0];
+    if (!labels) continue;
+    const first = labels.firstChild;
+    for (const [i] of link.chart.values.entries()) {
+      if (!labelBelow(link.chart.values, i)) continue;
+      const override = make(labels, 'dLbl');
+      const idx = make(override, 'idx');
+      idx.setAttribute('val', String(i));
+      override.appendChild(idx);
+      // Some readers do not inherit the series' label settings for a single point.
+      for (const tag of ['numFmt', 'txPr', 'dLblPos', 'showLegendKey', 'showVal',
+        'showCatName', 'showSerName', 'showPercent', 'showBubbleSize']) {
+        const field = child(labels, tag)?.cloneNode(true);
+        if (field) override.appendChild(field);
+      }
+      child(override, 'dLblPos')?.setAttribute('val', 'b');
+      labels.insertBefore(override, first);
+    }
+    zip.file(link.file, serialize.serializeToString(link.xml));
+  }
+  return sheets;
+}
+
 /** Read linked slide parts in presentation order. Never execute a document or fetch external resources. */
 export async function readPresentation(file: string, snapshot: Buffer): Promise<SlideDeck> {
   const { format, doc, members, zip } = await openPackage(file, snapshot);
@@ -281,20 +399,40 @@ export async function readPresentation(file: string, snapshot: Buffer): Promise<
     }
     remaining -= text.join('').length + notes.length;
     if (remaining < 0 || text.length > 300) throw new Error('幻灯片内容过多。');
-    slides.push(slideContent(slide, text, notes, width, height));
+    const linked = await linkedSeries(zip, member.file, slide, width, height);
+    slides.push(slideContent(slide, text, notes, width, height, linked?.chart));
   }
   return { aspect: width / height, slides };
 }
 
 /** Check the exporter’s own numbered PPTX parts before publishing the file. */
-export async function verifyPresentationPages(file: string, pages: { text: string[]; notes?: string }[]) {
-  const { format, zip, members } = await openPackage(file);
+export async function verifyPresentationPages(file: string, pages: { text: string[]; notes?: string; chart?: SlideSeries }[]) {
+  const { format, zip, members, doc } = await openPackage(file);
+  const size = nodes(doc, 'sldSz')[0];
+  const linkedBooks = new Set<string>();
   if (format !== 'pptx' || members.length < pages.length) throw new Error('PowerPoint 页面缺失。');
   const normalized = (text: string) => text.replace(/\s+/gu, '');
   const extract = (part: Document) => normalized(paragraphs(part, 'pptx')
     .flatMap(node => paragraphText(node).map(text => text.textContent ?? '')).join(''));
   for (const [index, page] of pages.entries()) {
     const slide = await readXml(zip, members[index].file, 'sld');
+    if (page.chart) {
+      const linked = await linkedSeries(zip, members[index].file, slide,
+        Number(size?.getAttribute('cx')), Number(size?.getAttribute('cy')));
+      const expected = page.chart;
+      const actual = linked?.chart;
+      if (!linked || !actual || linkedBooks.has(linked.book) ||
+          actual.kind !== expected.kind || actual.name !== expected.name || actual.format !== expected.format ||
+          JSON.stringify(actual.labels) !== JSON.stringify(expected.labels) ||
+          JSON.stringify(actual.values) !== JSON.stringify(expected.values)) {
+        throw Error('图表分类、数值、单位或关联数据不符。');
+      }
+      linkedBooks.add(linked.book);
+      const bytes = await readPart(zip, linked.book);
+      await verifyTableWorkbook('chart.xlsx', [{ name: 'Sheet1', rows: [
+        ['分类', expected.name], ...expected.labels.map((label, i) => [label, expected.values[i]])
+      ] }], undefined, bytes);
+    }
     const shapes = nodes(slide, 'sp').filter((sp) => nodes(sp, 't').some((t) => t.textContent?.trim()));
     const expected = page.text.map(normalized).filter(Boolean);
     if (shapes.length !== expected.length || shapes.some((sp, i) =>
@@ -314,6 +452,14 @@ export async function verifyPresentationPages(file: string, pages: { text: strin
         throw new Error(`PowerPoint 第 ${index + 1} 页文本框位置无效。`);
       return { x, y, right: x + w, bottom: y + h };
     });
+    if (page.chart) {
+      const frame = nodes(slide, 'graphicFrame')[0];
+      const origin = nodes(frame, 'off')[0];
+      const extent = nodes(frame, 'ext')[0];
+      const x = Number(origin.getAttribute('x'));
+      const y = Number(origin.getAttribute('y'));
+      boxes.push({ x, y, right: x + Number(extent.getAttribute('cx')), bottom: y + Number(extent.getAttribute('cy')) });
+    }
     if (boxes.some((a, i) => boxes.slice(i + 1).some((b) =>
         Math.min(a.right, b.right) - Math.max(a.x, b.x) > 1 &&
         Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y) > 1))) {

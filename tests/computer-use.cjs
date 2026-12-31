@@ -26,7 +26,8 @@ buildSync({
       "export { chatTableRequest } from './src/main/agent/chatTableExport'; " +
       "export { chatMode } from './src/main/agent/queuedTurns'; " +
       "export { getSharedUndoLedger } from './src/main/store/undoLedger'; " +
-      "export { verifyTableWorkbook, verifyPresentationPages } from './src/main/office/officeFile'; " +
+      "export { buildWorkbook } from './src/main/export/spreadsheetWorkbook'; " +
+      "export { verifyTableWorkbook, verifyPresentationPages, readPresentation } from './src/main/office/officeFile'; " +
       "export { parseTabLookup } from './src/main/agent/tabPageLookup'; " +
       "export { beginSnapshot, finishSnapshot, reviewSessionChange, restoreReviewFile } from './src/main/store/fileChanges'; " +
       "export { stopOfflineModels, offlineModelStatus } from './src/main/models/offlineModels'; " +
@@ -3606,6 +3607,8 @@ const server = createServer((request, response) => {
 
 require('./vision-context-turn.cjs')({ test, scratch, orchestrate });
 require('./ordered-lookup-turn.cjs')({ test, scratch, orchestrate });
+require('./presentation-data.cjs')({test, scratch, orchestrate, verifyPresentationPages: require(bundle).verifyPresentationPages, readPresentation: require(bundle).readPresentation,
+  buildWorkbook: require(bundle).buildWorkbook, presentationRequest: require(bundle).presentationRequest});
 require('./presentation-turn.cjs')({test, scratch, orchestrate, inspectOfficeFile, patchOfficeFile,
   verifyPresentationPages: require(bundle).verifyPresentationPages, outlineDocuments: require(bundle).outlineDocuments,
   presentationRequest: require(bundle).presentationRequest});

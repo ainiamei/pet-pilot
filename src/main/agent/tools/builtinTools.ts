@@ -2246,6 +2246,7 @@ export async function executeBuiltinTool(
         slides: args.slides,
         exclusive: fmt === 'pptx',
         verifySources: ctx.slideDocuments?.verify,
+        series: ctx.slideDocuments?.series,
         signal: ctx.signal,
         outputPath: finalPath
       });

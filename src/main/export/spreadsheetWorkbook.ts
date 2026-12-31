@@ -138,7 +138,11 @@ function cellSize(value: string, header: boolean) {
   return { width: Math.min(52, width), lines };
 }
 
-function worksheetXml({ rows }: WorkbookSheet, formats: Map<string, number>): string {
+function worksheetXml(
+  { rows }: WorkbookSheet,
+  formats: Map<string, number>,
+  textFirstColumn: boolean
+): string {
   const columns = rows[0].map((_, index) => columnName(index));
   const range = `A1:${columns.at(-1)}${rows.length}`;
   const widths = columns.map(() => 12);
@@ -151,7 +155,8 @@ function worksheetXml({ rows }: WorkbookSheet, formats: Map<string, number>): st
       const size = cellSize(value, index === 0);
       widths[col] = Math.max(widths[col], size.width);
       height = Math.max(height, Math.min(409, 17 * size.lines + 4));
-      const cell = index === 0 ? undefined : classifyWorkbookCell(value, rows[0][col]);
+      const cell =
+        index === 0 || (textFirstColumn && col === 0) ? undefined : classifyWorkbookCell(value, rows[0][col]);
       const stripe = (index + 1) % 2;
       if (cell?.type === 'number') {
         const id = formats.get(cell.format) ?? formats.size;
@@ -221,7 +226,10 @@ function stylesXml(formats: Map<string, number>): string {
 }
 
 /** Build an editable .xlsx package in memory. Invalid or oversized sheets are rejected. */
-export async function buildWorkbook(sheets: readonly WorkbookSheet[]): Promise<Buffer> {
+export async function buildWorkbook(
+  sheets: readonly WorkbookSheet[],
+  { textFirstColumn = false } = {}
+): Promise<Buffer> {
   if (!Array.isArray(sheets) || sheets.length < 1 || sheets.length > 20) {
     throw new Error('Excel 工作簿需要 1 至 20 个工作表。');
   }
@@ -238,7 +246,7 @@ export async function buildWorkbook(sheets: readonly WorkbookSheet[]): Promise<B
   for (const [index, sheet] of sheets.entries()) {
     const id = index + 1;
     const file = `worksheets/sheet${id}.xml`;
-    const xml = worksheetXml(sheet, formats);
+    const xml = worksheetXml(sheet, formats, textFirstColumn);
     const sheetBytes = Buffer.byteLength(xml);
     bytes += sheetBytes;
     if (sheetBytes > MAX_XML_BYTES || bytes > MAX_WORKBOOK_BYTES) throw new Error('Excel 工作簿内容过大。');

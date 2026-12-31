@@ -1,0 +1,261 @@
+import path from 'node:path';
+import type { SlideSeries } from '../../shared/presentation';
+import { chartValue } from '../../shared/slideSeries';
+import { markdownTables } from '../export/markdownTables';
+import { classifyWorkbookCell, type WorkbookSheet } from '../export/spreadsheetWorkbook';
+import { readChartSheets } from '../office/officeFile';
+import type { SourceRequest } from './presentationSources';
+
+export interface TableSource {
+  name: string;
+  tables: WorkbookSheet[];
+}
+
+export type ChartKind = SlideSeries['kind'] | 'auto';
+
+function delimited(body: string, separator: string) {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let value = '';
+  let quoted = false;
+  let closed = false;
+  const invalid = () => Error('第 ' + (rows.length + 1) + ' 行的引号不完整或列数过多，请检查分隔符。');
+  for (let i = 0; i <= body.length; i++) {
+    const c = body[i] ?? '\n';
+    if (quoted) {
+      if (c !== '"') value += c;
+      else if (body[i + 1] === '"') {
+        value += '"';
+        i++;
+      } else {
+        closed = true;
+        quoted = false;
+      }
+    } else if (c === separator || c === '\n' || c === '\r') {
+      if (row.length >= 26 || rows.length > 501) throw invalid();
+      row.push(value.trim());
+      value = '';
+      closed = false;
+      if (c !== separator) {
+        if (row.length > 1 || row[0] || i < body.length) rows.push(row);
+        row = [];
+        if (c === '\r' && body[i + 1] === '\n') i++;
+      }
+    } else if (closed) throw invalid();
+    else if (c === '"') {
+      if (value) throw invalid();
+      quoted = true;
+    } else value += c;
+  }
+  if (quoted) throw invalid();
+  return rows;
+}
+
+export async function tableSource(name: string, bytes: Buffer): Promise<TableSource> {
+  if (/\.xlsx$/i.test(name)) return { name, tables: await readChartSheets(bytes) };
+  const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  if (body.length > 120000) throw Error('表格过大，请缩小制图范围。');
+  const tables = /\.(?:md|markdown)$/i.test(name)
+    ? markdownTables(body)
+    : [{ name: '', rows: delimited(body, /\.tsv$/i.test(name) ? '\t' : ',') }];
+  if (!tables.length) throw Error('附件中没有可用于制图的表格。');
+  return { name, tables };
+}
+
+function seriesFor(source: string, table: WorkbookSheet, requested: ChartKind) {
+  const [header, ...data] = table.rows;
+  if (
+    !header ||
+    header.length < 2 ||
+    header.length > 26 ||
+    data.length < 2 ||
+    data.length > 500 ||
+    new Set(header).size !== header.length ||
+    table.rows.some(
+      (row) =>
+        row.length !== header.length || row.some((text) => !text.trim() || /[\p{Cc}\p{Cs}]/u.test(text))
+    )
+  )
+    throw Error('请提供完整表头、首列分类和至少两行数据，不得有缺项或重复列名。');
+  const labels = data.map((row) => row[0]);
+  if (
+    new Set(labels).size !== data.length ||
+    labels.some(
+      (label) => label.length > 20 || /^(?:合计|总计|小计|total|subtotal|grand total)$/i.test(label)
+    )
+  )
+    throw Error('首列需要唯一的短标签，请先分组并移除汇总行，避免重复计算。');
+  const time = /年|月|日|时间|周|季度|日期|date|time|year|month|week|quarter/iu.test(header[0]);
+  const kind = requested === 'auto' ? (time ? 'line' : 'column') : requested;
+  return header.slice(1).map((name, index) => {
+    const column = String.fromCharCode(66 + index);
+    if (name.length > 40) throw Error('请缩短「' + column + '」列标题。');
+    const cells = data.map((row, i) => {
+      const cell = classifyWorkbookCell(row[index + 1], name);
+      if (cell.type !== 'number' || !Number.isFinite(cell.value) || Math.abs(cell.value) > 1e12)
+        throw Error(
+          '「' + source + '」' + column + (i + 2) + ' 不是可核对的数值，请将单位移到表头并检查原表。'
+        );
+      return cell;
+    });
+    const units = new Set(cells.map((cell) => cell.format.match(/[¥￥$%]/)?.[0] ?? ''));
+    if (units.size !== 1) throw Error('「' + name + '」混用了百分比、货币或普通数字，无法确认单位。');
+    const places = Math.max(...cells.map((cell) => cell.format.split('.')[1]?.match(/0+/)?.[0].length ?? 0));
+    const unit = [...units][0];
+    const format =
+      (unit && unit !== '%' ? '"' + unit + '"' : '') +
+      '0' +
+      (places ? '.' + '0'.repeat(places) : '') +
+      (unit === '%' ? '%' : '');
+    const values = cells.map((cell) => cell.value);
+    if (places > 6 || values.some((v) => chartValue(v, format).length > 15))
+      throw Error('「' + name + '」数值过长，请调整计量单位或小数位。');
+    if (kind === 'pie' && (values.some((v) => v < 0) || !values.some((v) => v > 0) || values.length > 8))
+      throw Error('饼图需要最多 8 个非负数，且总和大于零。可改用柱状图。');
+    const series: SlideSeries = { kind, name, format, labels, values };
+    return { source, column, series, time };
+  });
+}
+
+function extremes(chart: SlideSeries) {
+  const { values, labels, format } = chart;
+  const high = Math.max(...values);
+  const low = Math.min(...values);
+  const key = (n: number) =>
+    labels[values.indexOf(n)] + (values.filter((v) => v === n).length > 1 ? ' 等' : '');
+  return ['最高 · ' + key(high), chartValue(high, format), '最低 · ' + key(low), chartValue(low, format)];
+}
+
+export function chartOutline(inputs: TableSource[], request: SourceRequest, count?: number) {
+  const metrics = inputs.flatMap((input) =>
+    input.tables.flatMap((table) =>
+      seriesFor(input.name + (table.name ? ' · ' + table.name : ''), table, request.chart ?? 'auto')
+    )
+  );
+  const title =
+    request.title ||
+    (request.chat &&
+      metrics
+        .map((m) => m.series.name)
+        .join(' · ')
+        .slice(0, 46)) ||
+    inputs
+      .map((s) => path.parse(s.name).name)
+      .join(' · ')
+      .slice(0, 46);
+  const slides: Array<{
+    title: string;
+    bullets: string[];
+    notes: string;
+    source: string;
+    chart?: SlideSeries;
+  }> = [];
+  const allocations = metrics.map(({ series }) => {
+    const longest = Math.max(...series.values.map((v) => chartValue(v, series.format).length));
+    const capacity = series.kind === 'pie' ? 8 : Math.min(12, Math.floor(66 / (longest + 1)));
+    return Math.ceil(series.labels.length / capacity);
+  });
+  let chartPages = allocations.reduce((n, parts) => n + parts, 0);
+  if (chartPages > 31) throw Error('表格超过 31 页图表容量，请缩小制图范围。');
+  if (metrics.length <= 5 && (count === undefined ? metrics.length > 1 : count > chartPages + 1)) {
+    const bullets = metrics.map(({ series, time }) => {
+      if (time) {
+        const { labels, values, format } = series;
+        const last = values.length - 1;
+        const trend = values[0] === values[last] ? '同为' : values[0] < values[last] ? '增至' : '降至';
+        return (
+          series.name +
+          '　' +
+          labels[0] +
+          '为 ' +
+          chartValue(values[0], format) +
+          '，' +
+          labels[last] +
+          trend +
+          ' ' +
+          chartValue(values[last], format)
+        );
+      }
+      const [a, b, c, d] = extremes(series);
+      return series.name + '　' + a + ' ' + b + '　' + c + ' ' + d;
+    });
+    if (bullets.every((line) => Array.from(line).length <= 37))
+      slides.push({
+        title: metrics.every((m) => m.time) ? '期初与期末对比' : '指标概览',
+        bullets,
+        source: '来源：各指标的明细和单元格位置见后页备注',
+        notes: metrics.map((m) => m.series.name + ' · ' + m.source).join('\n')
+      });
+  }
+  // Split the densest series first, retaining at least two comparable categories on every page.
+  while (count !== undefined && chartPages + slides.length + 1 < count) {
+    const weights = metrics.map(({ series }, i) =>
+      series.kind === 'pie' || series.values.length < 2 * (allocations[i] + 1)
+        ? 0
+        : series.values.length / allocations[i]
+    );
+    const max = Math.max(...weights);
+    if (!max) break;
+    allocations[weights.indexOf(max)]++;
+    chartPages++;
+  }
+  for (const [index, { source, column, series }] of metrics.entries()) {
+    const n = series.labels.length;
+    const parts = allocations[index];
+    for (let p = 0; p < parts; p++) {
+      const start = Math.floor((n * p) / parts);
+      const end = Math.floor((n * (p + 1)) / parts);
+      const chart = {
+        ...series,
+        labels: series.labels.slice(start, end),
+        values: series.values.slice(start, end)
+      };
+      const ref =
+        source +
+        ' · A' +
+        (start + 2) +
+        ':A' +
+        (end + 1) +
+        ' / ' +
+        column +
+        (start + 2) +
+        ':' +
+        column +
+        (end + 1);
+      const notes = chart.labels.map(
+        (label, i) =>
+          'A' +
+          (i + start + 2) +
+          ' ' +
+          label +
+          ' · ' +
+          column +
+          (i + start + 2) +
+          ' ' +
+          chartValue(chart.values[i], chart.format)
+      );
+      slides.push({
+        title: chart.name + (parts > 1 ? '（' + (p + 1) + '/' + parts + '）' : ''),
+        bullets: extremes(chart),
+        chart,
+        source: '来源：' + (ref.length <= 56 ? ref : '详见备注'),
+        notes: [ref, chart.name, ...notes].join('\n')
+      });
+    }
+  }
+  const points = metrics.reduce((total, m) => total + m.series.values.length, 0);
+  if (!slides.length || slides.length > 31 || (count !== undefined && count !== slides.length + 1))
+    throw Error('完整呈现原表需要 ' + (slides.length + 1) + ' 页（含封面），请调整页数或数据范围。');
+  const visible = [
+    title,
+    ...slides.flatMap((s) => [
+      s.title,
+      ...s.bullets,
+      ...(s.chart?.labels ?? []),
+      ...(s.chart?.values.map((v) => chartValue(v, s.chart!.format)) ?? [])
+    ])
+  ];
+  if (request.locks.some((lock) => !visible.some((line) => line.includes(lock))))
+    throw Error('原表中未找到指定保留的内容，请核对附件。');
+  return { title, slides, points };
+}

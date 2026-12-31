@@ -6,6 +6,7 @@ import type {
   SlideContent,
   SlideDeck
 } from '../../../shared/presentation';
+import { SlideChartPreview } from './SlideChartPreview';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './presentationPreview.css';
 
@@ -21,6 +22,7 @@ function SlideCanvas({ aspect, slide }: { aspect: number; slide: SlideContent })
     );
   return (
     <div className="slide-canvas" style={{ aspectRatio: aspect, backgroundColor: slide.background }}>
+      {slide.chart && <SlideChartPreview chart={slide.chart} />}
       {slide.blocks.map((block, i) => (
         <span
           key={i}

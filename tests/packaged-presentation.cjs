@@ -81,6 +81,48 @@ async function verifyAttachment(workbench, read, timeoutMs) {
   };
 }
 
+async function verifyDataSlide(workbench, read, timeoutMs) {
+  const file = path.join(workbench.workspace, '区域结余.csv');
+  const source = Buffer.from('区域,结余（万元）\n华东,0\n华南,31.5\n华北,-12');
+  await writeFile(file, source, { flag: 'wx' });
+  const result = await workbench.send('把附件做成 2 页 PPT，画柱状图，不联网。', 'auto', timeoutMs, [file]);
+  const bytes = await read(result.artifacts[0]);
+  const slides = await contents(bytes);
+  const zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
+  const chartFiles = Object.keys(zip.files).filter((n) => /^ppt\/charts\/chart\d+\.xml$/u.test(n));
+  const sheets = Object.keys(zip.files).filter((n) => n.endsWith('.xlsx'));
+  if (chartFiles.length !== 1 || sheets.length !== 1) throw Error('presentation_chart_members');
+  const parse = async (pkg, name) =>
+    new DOMParser().parseFromString(await pkg.file(name).async('string'), 'application/xml');
+  const nodes = (p, t) => Array.from(p.getElementsByTagNameNS('*', t));
+  const chart = await parse(zip, chartFiles[0]);
+  const texts = (part) =>
+    nodes(nodes(chart, part)[0], 'v')
+      .map((n) => n.textContent)
+      .join('|');
+  const data = await JSZip.loadAsync(await zip.file(sheets[0]).async('nodebuffer'), { checkCRC32: true });
+  const sheet = await parse(data, 'xl/worksheets/sheet1.xml');
+  const numbers = nodes(sheet, 'c')
+    .filter((c) => c.getAttribute('t') === 'n')
+    .map((c) => c.textContent)
+    .join('|');
+  return {
+    nativeDataChart:
+      result.status === 'completed' &&
+      result.artifacts.length === 1 &&
+      slides.length === 2 &&
+      nodes(chart, 'barDir')[0]?.getAttribute('val') === 'col' &&
+      texts('cat') === '华东|华南|华北' &&
+      texts('val') === '0|31.5|-12',
+    editableChartData:
+      numbers === '0|31.5|-12' &&
+      !nodes(sheet, 'f').length &&
+      source.equals(await read(file)) &&
+      slides[1].notes.includes('区域结余.csv') &&
+      slides[1].notes.includes('B4 -12')
+  };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -164,6 +206,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ' && !(messages[3].usage?.totalTokens)})'
   );
   const attachment = await verifyAttachment(workbench, read, timeoutMs);
+  const data = await verifyDataSlide(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -171,6 +214,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
     reply,
     evidence: {
       ...attachment,
+      ...data,
       selectedBundled: initial.bundled && initial.status === 'completed',
       singleExport:
         initial.artifacts.length === 1 &&

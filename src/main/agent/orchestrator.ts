@@ -973,6 +973,7 @@ export class AgentOrchestrator {
       (mode === 'auto' || mode === 'computer_use') ? chatTableRequest(params.prompt) : undefined;
     const savingTable = Boolean(tabExport || tableExport);
     const tableReply = tableExport ? session.messages.at(-1) : undefined;
+    const previousReply = simpleRead && !session.checkpoint ? session.messages.at(-1) : undefined;
     const followUpIssue = !resume && linkedFollowUp(params) ? checkRequestProblem(session, params, this.store.terminalDetails) : undefined;
     const terminalRead = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
@@ -2094,7 +2095,7 @@ export class AgentOrchestrator {
         (!original.attachments?.length || (allowedTools.has('read_file') && !restricted && !session.checkpoint)) &&
         !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
         allowedTools.has('export_office_document') && ['auto', 'background', 'computer_use'].includes(mode)
-        ? presentationRequest(original.content, requirements, original.attachments) : undefined;
+        ? presentationRequest(original.content, requirements, original.attachments, previousReply) : undefined;
       let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
           !initialChecks.length && allowedTools.has('office_file')
         ? new PresentationRevision(session.workspaceDir, slides)

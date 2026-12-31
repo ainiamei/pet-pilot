@@ -23,7 +23,23 @@ export interface SlideBlock {
   vertical: 'start' | 'center' | 'end';
 }
 
+export interface SlideSeries {
+  kind: 'column' | 'line' | 'pie';
+  name: string;
+  labels: string[];
+  values: number[];
+  format: string;
+}
+
+export interface SlideChart extends SlideSeries {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface SlideContent {
+  chart?: SlideChart;
   background: string;
   blocks: SlideBlock[];
   paragraphs: string[];
