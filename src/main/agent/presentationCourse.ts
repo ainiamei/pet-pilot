@@ -55,6 +55,7 @@ interface Reading {
   topic: RegExp;
   detail: RegExp;
   guidance: string;
+  example?: string;
   article: string;
 }
 
@@ -95,7 +96,8 @@ const resources = {
     {
       topic: /公式|计算|求和/u,
       detail: /等号|=[A-Z0-9]|公式|单元格引用/iu,
-      guidance: '公式以等号开头。可以用单元格地址引用数值，例如在 C2 中输入 =A2+B2 计算两项之和。',
+      guidance: '公式以等号开头。可以用单元格地址引用数值。',
+      example: '例如在 C2 中输入 =A2+B2 计算两项之和。',
       article: 'create-a-simple-formula-in-excel'
     },
     {
@@ -112,6 +114,46 @@ function productIn(text: string) {
     new RegExp('(?<![a-z0-9])' + name + '(?![a-z0-9])', 'iu').test(text)
   );
   return names.length === 1 ? names[0] : undefined;
+}
+
+/** Bind one literal example to a named agenda item. This is slide text,
+ * never an expression to evaluate or a change to a workbook. */
+export function courseFormula(prompt: string, sections: readonly string[]) {
+  if (
+    !sections.length ||
+    productIn(prompt) !== 'Excel' ||
+    prompt.match(/原样|逐字/gu)?.length !== 1 ||
+    prompt.match(/=/gu)?.length !== 1
+  )
+    return;
+  const request =
+    /(?:^|[。，,；;\n])\s*(?:请)?在\s*([\p{L}\p{N} ]{2,22}?)\s*页(?:上|中)?\s*(?:原样|逐字)(?:写出|展示|保留|列出|写入)(?:公式)?\s*[:：]?\s*(=[A-Z0-9$+*():.-]{2,70})\s*(?=[。；;，,\n]|$)/iu.exec(
+      prompt
+    );
+  if (!request) return;
+  const index = sections.indexOf(request[1].trim());
+  const text = request[2];
+  if (index < 0 || !/(?<![A-Z])[A-Z]{1,3}\$?[1-9]\d*/iu.test(text)) return;
+  return { index, text };
+}
+
+/** Never transplant an explanation or a result from a different expression.
+ * Reinstate only the supplied text when its original sentence was rejected. */
+export function retainFormula(page: Slide, text: string) {
+  const matches = (line: string) => {
+    if (line.includes('＝')) return false;
+    const start = line.indexOf('=');
+    return (
+      start < 0 ||
+      (line.startsWith(text, start) &&
+        line.lastIndexOf('=') === start &&
+        !/^\s*[A-Za-z0-9_$+*/:().^&%-]/u.test(line.slice(start + text.length)))
+    );
+  };
+  page.bullets = page.bullets.filter(matches);
+  if (page.notes && !matches(page.notes)) delete page.notes;
+  if (!page.bullets.some((line) => line.includes(text))) page.bullets.unshift('练习公式为 ' + text + '。');
+  if (page.bullets.length === 1) page.bullets.push('逐一对照原表，核对公式引用的单元格地址。');
 }
 
 export function courseConflict(subject: string, heading: string, line: string) {
@@ -153,7 +195,17 @@ export function courseGuide(prompt: string) {
     ? '\n以下是 ' +
       product +
       ' 的功能说明，可用于相关页面。只写与主题相关的内容。\n' +
-      selected.map((item) => item.guidance).join('\n')
+      selected
+        .map(
+          (item: Reading) =>
+            item.guidance +
+            (item.example
+              ? prompt.includes('=')
+                ? '请沿用题目中的公式，核对引用的单元格和计算结果。'
+                : item.example
+              : '')
+        )
+        .join('\n')
     : '';
   return {
     product,

@@ -208,6 +208,45 @@ module.exports = ({
     assert(!refusal.artifacts?.length);
     assert(fs.readFileSync(attachment).equals(bytes));
   });
+  test('6. exact Excel examples survive a missing or wrong formula and unsupported interface claims', async ({
+    browser
+  }) => {
+    for (const [formula, generated, unsupportedOnly] of [
+      ['=A2+B2', '输入 =A2+B2 后系统会自动保存并上传。'],
+      ['=D7-E7', '填写 =D7-E70，核对余额。'],
+      ['=SUM(C3:C9)', '核算本月的费用总和。'],
+      ['=B2*C2', '将 =B2*C2+1 填入结果单元格。'],
+      ['=D5+E5', '输入 ＝D5+E50 查看结果。', true],
+      ['=A2+B2', '在合计单元格输入 =A2+B2。']
+    ]) {
+      const workspace = folder();
+      const prompt =
+        '给新员工做一份 4 页的 Excel 入门 PPT，讲清数据录入、公式计算和结果检查。在公式计算页原样写出 ' +
+        formula +
+        '。';
+      const body = draft([
+        ['数据录入', '选中单元格输入报销单上的金额。', '核对数字格式与原件是否一致。'],
+        [
+          '公式计算',
+          generated,
+          '系统会自动同步到所有设备。',
+          unsupportedOnly ? '系统会自动保存。' : '先核对参与运算的单元格地址。'
+        ],
+        ['结果检查', '用同一份报销单手工计算。', '逐项比较表内金额和复算结果。']
+      ]).replace('照片备份与恢复', 'Excel 入门');
+      const job = orchestrate(browser, [body], { workspace });
+      const result = (await job.run('auto', prompt)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      const [file] = result.artifacts;
+      const slides = (await readPresentation(file, fs.readFileSync(file))).slides;
+      const text = slides[2].paragraphs.join(' ');
+      assert.equal(slides.length, 4);
+      assert(text.includes(formula), text);
+      assert.doesNotMatch(text, /自动|E70|E50|C2\+1/);
+      assert.match(text, unsupportedOnly ? /对照原表/ : /先核对参与运算的单元格地址/);
+      assert.equal(text.split('=').length, 2);
+    }
+  });
   test('6. teaching figures preserve quoted code and omit a guessed cell for ambiguous addresses', async ({
     browser
   }) => {

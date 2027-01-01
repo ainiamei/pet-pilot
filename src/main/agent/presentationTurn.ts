@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { ChatMessage, TaskRequirements, ToolCallEntry } from '../../shared/types';
 import { isOrdinaryChat } from './quickChat';
 import { practiceReview } from './presentationGrounding';
-import { courseCommand, courseGuide, presentation } from './presentationCourse';
+import { courseCommand, courseFormula, courseGuide, presentation, retainFormula } from './presentationCourse';
 import { hasPresentationFact, presentationFacts } from './presentationFacts';
 import { measurements, missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { designForBrief } from '../export/presentationDesign';
@@ -820,6 +820,7 @@ function reviewDraft(
   if (new Set(slides.map((s) => s.title)).size !== slides.length) throw Error('每页需要不同的标题。');
   if (bound.length && slides.length < bound.length) throw Error('每条指定的资料各需要一页。');
   const ungrounded: PageIssue[] = [];
+  const formula = courseFormula(prompt, sections);
   const reviewPrompt = practiceReview([prompt]);
   const coverIssue = reviewPrompt(title) ?? facts.check(title);
   if (coverIssue) throw Error('封面信息与原始数据不符。' + coverIssue);
@@ -915,7 +916,12 @@ function reviewDraft(
       rejectedPractice ??= problem;
       return !problem;
     });
-    if (rejectedPractice && (page.bullets.length < 2 || /逐字|原样|每页.{0,5}(?:条|点|行)/u.test(prompt))) {
+    if (formula?.index === index) retainFormula(page, formula.text);
+    const strictCopy = !formula && /逐字|原样/u.test(prompt);
+    if (
+      rejectedPractice &&
+      (page.bullets.length < 2 || strictCopy || /每页.{0,5}(?:条|点|行)/u.test(prompt))
+    ) {
       const retained = page.bullets.length === 1 ? { heading: page.title, text: page.bullets[0] } : undefined;
       ungrounded.push(new PageIssue(index, rejectedPractice, retained));
       continue;
