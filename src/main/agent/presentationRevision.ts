@@ -10,6 +10,7 @@ import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuar
 import { pageCount, presentationCall, presentationName, type PresentationWriter } from './presentationTurn';
 import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
 import type { LLMStreamResult } from './modelRouter';
+import { revisedChartSource } from './chartText';
 import { structureEdit, resolveStructure, type StructureEdit } from './slideStructureEdit';
 
 type Change =
@@ -386,6 +387,7 @@ export class PresentationRevision {
   private changed: number[] = [];
   private retained = 0;
   guard?: OfficePatchGuard;
+  chartSource?: PresentationFile['chartSource'];
   constructor(
     private readonly session: AgentSession,
     private readonly selection: Selection
@@ -530,6 +532,7 @@ export class PresentationRevision {
     this.choices.verifyConsumed();
     if (!edits.length) throw Error('原稿已经是指定文字，无需修改。');
     this.changed = [...new Set(edits.map((edit) => edit.slide))];
+    if (source.chartSource) this.chartSource = revisedChartSource(source.chartSource, deck, expected);
     const parent = source.attachmentId ? this.session.workspaceDir : path.dirname(source.file);
     const output = path.join(
       parent,

@@ -816,7 +816,25 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
   const updated = await readOne(revised);
   const full = await edit(revised, '恢复全部月份，改成柱状图。');
   const before = await readOne(full);
-  const conflict = await edit(full, '把2月的成本从90万元改为68万元。');
+  const renamed = await edit(
+    full,
+    '把第1页的标题改为「季度经营会」，第4页的标题改为「各月直接成本」，第7页的标题改为「下周跟进事项」。'
+  );
+  if (
+    renamed.status !== 'completed' ||
+    renamed.bundled ||
+    renamed.artifacts.length !== 1 ||
+    renamed.calls.length !== 4 ||
+    !renamed.calls.every(
+      (call, i) =>
+        call.name === 'office_file' &&
+        call.status === 'done' &&
+        call.action === (i === 3 ? 'patch' : 'inspect')
+    )
+  )
+    throw Error('metric_title_revision');
+  const titled = await read(renamed.artifacts[0]);
+  const conflict = await edit(renamed, '把2月的成本从90万元改为68万元。');
   if (
     conflict.status !== 'answered' ||
     conflict.bundled ||
@@ -910,6 +928,15 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
     );
   };
   return {
+    mixedRevisionVerified:
+      (await inspect(titled, false)) &&
+      (await Promise.all([titled, corrected, latest].map(contents))).every(
+        (pages) =>
+          pages[0].paragraphs[0] === '季度经营会' &&
+          pages[3].paragraphs[0] === '各月直接成本' &&
+          pages[6].paragraphs[0] === '下周跟进事项'
+      ) &&
+      titled.equals(await read(renamed.artifacts[0])),
     metricReviewVerified: await inspect(original, false),
     correctionConflictVerified:
       (await inspect(before, false)) && before.equals(await read(full.artifacts[0])),
@@ -919,7 +946,7 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
       (await inspect(latest, true, true)) &&
       corrected.equals(await read(correction.artifacts[0])) &&
       updated.equals(await read(revised.artifacts[0])) &&
-      new Set([initial, revised, full, correction, narrowed].map((r) => r.artifacts[0])).size === 5,
+      new Set([initial, revised, full, renamed, correction, narrowed].map((r) => r.artifacts[0])).size === 6,
     metricRevisionVerified:
       (await inspect(updated, true)) &&
       initial.artifacts[0] !== revised.artifacts[0] &&

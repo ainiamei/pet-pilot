@@ -35,6 +35,16 @@ export interface ChartCorrectionRef {
   addresses: string[];
 }
 
+/** One-based locations in a verified revision. Store fingerprints, never a copy of slide text. */
+export interface ChartTextEdit {
+  slide: number;
+  paragraph: number;
+  original: string;
+  template: string;
+  numbers: string;
+  revised: string;
+}
+
 /** Keep the input identity, never a second copy of a private table or a path from model text. */
 export interface ChartSource {
   origin:
@@ -44,6 +54,7 @@ export interface ChartSource {
   review?: ChartReview;
   instruction?: { messageId: string; digest: string };
   corrections?: ChartCorrectionRef[];
+  textEdits?: ChartTextEdit[];
   fieldHints?: string[];
   sheet?: string;
   selection?: ChartSelection;

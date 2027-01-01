@@ -52,6 +52,154 @@ module.exports = ({
     const { slides } = await readPresentation(file, bytes);
     return { file, bytes, slides, charts: slides.flatMap((s) => (s.chart ? [s.chart] : [])) };
   };
+  const renameReview =
+    '把第1页的标题改为「季度经营会」，第4页的标题改为「各月直接成本」，第7页的标题改为「下周跟进事项」。';
+  const assertHeadings = ({ slides }) =>
+    assert.deepEqual(
+      [0, 3, 6].map((i) => slides[i].paragraphs[0]),
+      ['季度经营会', '各月直接成本', '下周跟进事项']
+    );
+
+  test('6. a title batch and revised wording survive recalculation, relaunch and a smaller chart window', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    let task = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const first = await inspectCharts(await run(operatingReview));
+    const renamed = await inspectCharts(await run(renameReview));
+    assertHeadings(renamed);
+    await inspectCharts(await run('把第2页的「成本合计」替换为「全部支出」'));
+    const modified = await inspectCharts(await run('把第2页的「全部支出」替换为「直接支出」'));
+    task = orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(task.session)) });
+    const msg = await run(correction);
+    const corrected = await inspectCharts(msg);
+    assertHeadings(corrected);
+    assert.deepEqual(
+      msg.toolCalls.map((t) => t.name),
+      ['export_office_document']
+    );
+    assert.doesNotMatch(
+      JSON.stringify(msg.presentationFiles[0].chartSource),
+      /季度经营会|直接支出|成本合计|288万元/
+    );
+    assert.match(corrected.slides[1].paragraphs.join(' '), /直接支出 268万元.*利润合计 132万元.*33\.00%/);
+    const next = await inspectCharts(await run('只看最后两个月，改成折线图'));
+    assertHeadings(next);
+    assert.match(next.slides[1].paragraphs.join(' '), /直接支出 208万元.*25\.71%/);
+    assert.deepEqual(next.charts[2].values, [12, 60]);
+    assert(next.charts.every((c) => c.kind === 'line'));
+    await inspectCharts(await run('把第4页的标题改成「支出明细」'));
+    const changed = await inspectCharts(await run('把2月成本从68万元改为70万元'));
+    assert.equal(changed.slides[3].paragraphs[0], '支出明细');
+    assert.match(changed.slides[1].paragraphs.join(' '), /直接支出 210万元/);
+    assert.deepEqual(changed.charts[2].values, [10, 60]);
+    for (const { file, bytes } of [first, renamed, modified, corrected, next])
+      assert(fs.readFileSync(file).equals(bytes));
+  });
+
+  test('6. reflow refuses to overwrite conflicting totals and retry can use an explicit reset', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    await inspectCharts(await run(operatingReview));
+    const changed = await inspectCharts(await run('把第2页的「288万元」替换为「300万元」'));
+    const refused = await run(correction);
+    assert.equal(refused.runStatus, 'answered', refused.content);
+    assert.match(refused.content, /第 2 页.*冲突.*恢复自动文案/);
+    assert(!refused.artifacts?.length);
+    assert.equal(fs.readdirSync(workspace).length, 2);
+    const confirmed = await inspectCharts(await run('恢复自动文案，' + correction));
+    assert.match(confirmed.slides[1].paragraphs.join(' '), /成本合计 268万元/);
+    assert(fs.readFileSync(changed.file).equals(changed.bytes));
+    assert.deepEqual((await inspectCharts(await run('改成折线图'))).charts[1].values, [60, 68, 140]);
+  });
+
+  test('6. a changed unit cannot be silently carried into a chart, undo restores the normal calculation', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    await inspectCharts(await run(operatingReview));
+    const manual = await inspectCharts(await run('把第2页的「288万元」替换为「288元」'));
+    for (const command of [correction, '换成折线图']) {
+      const refused = await run(command);
+      assert.equal(refused.runStatus, 'answered', refused.content);
+      assert.match(refused.content, /第 2 页.*冲突/);
+      assert(!refused.artifacts?.length);
+      assert.equal(fs.readdirSync(workspace).length, 2);
+    }
+    const undo = await run('把第2页的「288元」替换为「288万元」');
+    await inspectCharts(undo);
+    assert(!undo.presentationFiles[0].chartSource.textEdits?.length);
+    const refreshed = await inspectCharts(await run(correction));
+    assert.match(refreshed.slides[1].paragraphs.join(' '), /成本合计 268万元/);
+    assert(fs.readFileSync(manual.file).equals(manual.bytes));
+  });
+
+  test('6. changing an action verb and a cover caption preserves units and updates linked positive and negative numbers', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    await inspectCharts(await run(operatingReview));
+    await inspectCharts(
+      await run(
+        '把第1页的「整体利润率」改为「综合利润率」，第7页的「在本次比较中最低」改为「本期最低」，第7页的「核对」改为「复查」'
+      )
+    );
+    const updated = await inspectCharts(await run(correction));
+    assert.equal(updated.slides[0].paragraphs[1], '综合利润率 33.00%');
+    assert.match(
+      updated.slides[6].paragraphs.join(' '),
+      /2月的利润为 12万元，本期最低。.*复查2月的销售额 80万元和成本 68万元/
+    );
+    const reversed = await inspectCharts(await run('把2月成本从68万元改为98万元'));
+    assert.equal(reversed.slides[0].paragraphs[1], '综合利润率 25.50%');
+    assert.match(
+      reversed.slides[6].paragraphs.join(' '),
+      /2月的利润为 -18万元，本期最低。.*复查2月的销售额 80万元和成本 98万元/
+    );
+  });
+
+  test('6. edited Excel chart titles follow their metric, never the neighboring page', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const file = path.join(folder(), '概览.xlsx');
+    fs.writeFileSync(file, await formulaWorkbook());
+    const initial = await inspectCharts(
+      await ask(
+        task,
+        file,
+        '把附件的「经营概览」工作表做成 PPT，只展示“净收入（万元）”和“完成率”，用折线图。'
+      )
+    );
+    const page = initial.slides.findIndex((s) => s.chart?.name === '完成率') + 1;
+    assert(page > 1);
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    await inspectCharts(await run('把第' + page + '页的标题改为「目标达成情况」'));
+    const single = await inspectCharts(await run('只看“完成率”'));
+    assert.deepEqual(
+      single.charts.map((c) => c.name),
+      ['完成率']
+    );
+    assert.equal(single.slides.find((s) => s.chart).paragraphs[0], '目标达成情况');
+    const refused = await run('换成“净收入（万元）”');
+    assert.equal(refused.runStatus, 'answered', refused.content);
+    assert.match(refused.content, /冲突/);
+    assert(!refused.artifacts?.length);
+    fs.appendFileSync(single.file, 'changed');
+    const stale = await run('换成柱状图');
+    assert.match(stale.content, /发生变化/);
+    assert(!stale.artifacts?.length);
+  });
+
   test('6. a spoken correction rebuilds the original deck, totals, dependent charts and advice without a model', async ({
     browser
   }) => {

@@ -346,17 +346,7 @@ function buildChartOutline(inputs: TableSource[], request: SourceRequest, count?
   const points = metrics.reduce((total, m) => total + m.series.values.length, 0);
   if (!slides.length || slides.length > 31 || (count !== undefined && count !== slides.length + 1))
     throw Error('完整呈现原表需要 ' + (slides.length + 1) + ' 页（含封面），请调整页数或数据范围。');
-  const visible = [
-    title,
-    ...slides.flatMap((s) => [
-      s.title,
-      ...s.bullets,
-      ...(s.chart?.labels ?? []),
-      ...(s.chart?.values.map((v) => chartValue(v, s.chart!.format)) ?? [])
-    ])
-  ];
-  if (request.locks.some((lock) => !visible.some((line) => line.includes(lock))))
-    throw Error('原表中未找到指定保留的内容，请核对附件。');
+  verifyChartLocks({ title, slides }, request.locks);
   const recalculated = metrics.reduce((n, m) => n + m.recalculated.filter(Boolean).length, 0);
   let selectionSummary = (patch?.summary ?? '') + (report?.total ? report.total + '。' : '');
   if (request.selection || request.window) {
@@ -378,4 +368,21 @@ function buildChartOutline(inputs: TableSource[], request: SourceRequest, count?
     subtitle: report?.subtitle,
     correctedCells: patch?.addresses
   };
+}
+
+export function verifyChartLocks(
+  { title, slides }: Pick<ReturnType<typeof chartOutline>, 'title' | 'slides'>,
+  locks: readonly string[]
+) {
+  const visible = [
+    title,
+    ...slides.flatMap((s) => [
+      s.title,
+      ...s.bullets,
+      ...(s.chart?.labels ?? []),
+      ...(s.chart?.values.map((v) => chartValue(v, s.chart!.format)) ?? [])
+    ])
+  ];
+  if (locks.some((lock) => !visible.some((line) => line.includes(lock))))
+    throw Error('原表中未找到指定保留的内容，请核对附件。');
 }

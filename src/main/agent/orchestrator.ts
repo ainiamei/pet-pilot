@@ -4694,7 +4694,7 @@ ${session.rollingSummary}` });
                 if ((tc.name === 'office_file' || tc.name === 'export_office_document') && typeof file === 'string' && /\.pptx$/i.test(file)) {
                   const revision = deck instanceof PresentationRevision ? deck : undefined;
                   rememberPresentation(session, assistantMsg, file, revision?.slide, deck?.incomplete, revision?.input,
-                    deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count) : undefined,
+                    deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count) : revision?.chartSource,
                     revision?.changedSlides);
                 }
                 if (tc.name === 'generate_image' && typeof file === 'string') {

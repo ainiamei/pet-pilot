@@ -4,6 +4,8 @@ import path from 'node:path';
 
 import type { ChartSource, ChartWindow, SlideSeries } from '../../shared/presentation';
 import type { AgentSession } from '../../shared/types';
+import { readPresentation } from '../office/officeFile';
+import { presentationSnapshot } from '../office/presentationFiles';
 import { matchesFileVersion } from '../store/fileVersionGuard';
 import { chartCorrection, chartFields, refersToChart } from './chartCorrections';
 import { metricNames } from './chartSelectionIntent';
@@ -58,6 +60,7 @@ export function rememberChart(
     review,
     instruction,
     corrections,
+    textEdits: materials.textEdits,
     fieldHints: chartFields(materials.series)
   };
 }
@@ -122,6 +125,11 @@ function chartEdit(prompt: string) {
   return edit;
 }
 
+// A reset only applies to a complete chart command and never alters earlier copies.
+function chartCommand(prompt: string) {
+  return prompt.replace(/^\s*恢复自动文案\s*[,，]\s*/u, '');
+}
+
 export function chartFollowUp(session: AgentSession, prompt: string) {
   const reply = session.messages.at(-1);
   const last =
@@ -142,7 +150,8 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
   const deck = last.presentationFiles[0];
   const prior = deck.chartSource;
   if (!prior || deck.file !== last.artifacts[0] || deck.provisional) return;
-  const current = chartCorrection(prompt);
+  const command = prior.textEdits?.length ? chartCommand(prompt) : prompt;
+  const current = chartCorrection(command);
   if (
     current &&
     prior.fieldHints &&
@@ -150,7 +159,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
     !refersToChart(current, prior.fieldHints)
   )
     return;
-  const edit: Edit | undefined = current ? {} : chartEdit(prompt);
+  const edit: Edit | undefined = current ? {} : chartEdit(command);
   if (!edit) return;
 
   // Run file checks only inside the task's error boundary, after tool access has been checked.
@@ -162,7 +171,8 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
     const instruction = prior.instruction;
     const history = (prior.corrections ?? []).map((ref) => {
       const turn = session.messages.find((m) => m.id === ref.messageId);
-      const edit = turn?.role === 'user' && !turn.inherited ? chartCorrection(turn.content) : undefined;
+      const edit =
+        turn?.role === 'user' && !turn.inherited ? chartCorrection(chartCommand(turn.content)) : undefined;
       if (!edit || edit.changes.length !== ref.addresses.length)
         throw Error('历史更正记录已变更，请重新提供数据。');
       return { edit, ref };
@@ -188,6 +198,14 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       files: [],
       chart: edit.chart ?? chart,
       review: prior.review,
+      chartText:
+        prior.textEdits?.length && command === prompt
+          ? {
+              sourceId: last.id,
+              edits: prior.textEdits,
+              load: () => readPresentation(deck.file, presentationSnapshot(session, deck))
+            }
+          : undefined,
       corrections: current || history.length ? { sourceId: last.id, current, history } : undefined,
       sheet,
       selection: edit.metrics ? { ...selection, metrics: edit.metrics } : selection,

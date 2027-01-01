@@ -6,7 +6,8 @@ import { isOrdinaryChat } from './quickChat';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { presentationLines } from '../export/presentationLines';
 import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
-import { chartInputs, chartOutline } from './presentationTables';
+import { restoreChartText } from './chartText';
+import { chartInputs, chartOutline, verifyChartLocks } from './presentationTables';
 import { outlineDocuments } from './presentationOutline';
 import { containsMemorySecret } from '../memory/memoryEngine';
 import type { LLMStreamResult } from './modelRouter';
@@ -881,14 +882,22 @@ export class PresentationTurn {
         progress('正在按原始表格核对分类、数值和单位…');
         const tables = chartInputs(materials.request, materials.tables);
         const draft = chartOutline(tables, materials.request, count);
+        const charts = draft.slides.filter((slide) => slide.chart).length;
+        draft.subtitle ??= charts + ' 张图表  /  ' + draft.points + ' 个数据点';
+        if (materials.request.chartText) {
+          progress('正在核对修订稿的标题和正文，更新相关数值…');
+          materials.textEdits = await restoreChartText(materials.request.chartText, draft);
+          materials.verify();
+          verifyChartLocks(draft, materials.request.locks);
+        }
         materials.correctedCells = draft.correctedCells;
         materials.singleTable = tables.length === 1 && tables[0].tables.length === 1;
         this.pages = draft.slides.length + 1;
         this.output = file ?? presentationName(draft.title, cwd);
         materials.series = draft.slides.map((s) => s.chart);
-        const charts = materials.series.filter(Boolean).length;
         this.materialSummary =
           (materials.request.revision ? '已另存新稿，原稿已保留。' : '') +
+          (materials.textEdits?.length ? '已保留 ' + materials.textEdits.length + ' 处手动修改。' : '') +
           draft.selectionSummary +
           (draft.recalculated ? '已在本机重算 ' + draft.recalculated + ' 个图表公式单元格。' : '') +
           '已核对 ' +
@@ -899,7 +908,7 @@ export class PresentationTurn {
         progress('正在写入图表，逐项核对内嵌 Excel 数据…');
         return presentationCall('export_office_document', {
           title: draft.title,
-          subtitle: draft.subtitle ?? charts + ' 张图表  /  ' + draft.points + ' 个数据点',
+          subtitle: draft.subtitle,
           slides: draft.slides.map(({ title, bullets, source, notes }) => ({
             title,
             bullets,

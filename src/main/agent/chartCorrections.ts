@@ -24,9 +24,10 @@ export interface CorrectionPlan {
 export class ChartCorrectionIssue extends Error {
   constructor(
     readonly sourceId: string,
-    message: string
+    message: string,
+    guidance = '请重新说明要更正的分类、指标和数值。'
   ) {
-    super(message + ' 未生成新稿，请重新说明要更正的分类、指标和数值。');
+    super(message + ' 未生成新稿。' + guidance);
   }
 }
 

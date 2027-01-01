@@ -67,6 +67,7 @@ const requiredEvidence = {
     'correctionConflictVerified',
     'correctedChartsVerified',
     'correctedWindowVerified',
+    'mixedRevisionVerified',
     'endpointLabelClear',
     'unselectedDataExcluded',
     'repeatedDeckPreserved',
