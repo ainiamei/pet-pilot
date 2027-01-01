@@ -1286,7 +1286,9 @@ module.exports = ({
       const item = (host, day, path) =>
         '<item><title>Introducing ' +
         (host === 'openai.com' ? 'Codex' : 'Gemini') +
-        ' agents</title><description>Test model agents can help during supervised experiments and reach 87% of the estimated performance ceiling.</description><link>https://' +
+        ' agents</title><description>Test model agents can help during supervised experiments and reach 87% of the estimated performance ceiling.' +
+        (host === 'openai.com' ? '平台自动同步进度。' : '') +
+        '</description><link>https://' +
         host +
         '/' +
         path +
@@ -1307,12 +1309,14 @@ module.exports = ({
         '## 研究人员监督实验',
         '- Codex 支持需要人工审核的实验',
         '- 可以逐条核对实验中的决定',
+        '- 平台自动同步进度',
         '- 实验耗时缩短 90%',
         '- 该方法显著提升工作效率',
         '> 出现分歧时由研究人员核对',
         '## 试用辅助研究工具',
         '- Gemini 可在人工监督下协助实验',
         '- 用相同的任务比较差错情况',
+        '- 平台自动同步进度',
         '- 达到性能上限的 87%',
         '> 实测显示结果可信',
         '- 采用 GPT-99 进一步提高效率',
@@ -1358,6 +1362,7 @@ module.exports = ({
         const notes = await archive.file('ppt/notesSlides/notesSlide' + index + '.xml').async('string');
         const page = await archive.file('ppt/slides/slide' + index + '.xml').async('string');
         assert(page.includes(host));
+        assert.equal(page.includes('平台自动同步进度'), index === 2);
         if (index === 3) assert.match(page, /预估性能上限的 87%/);
         assert.equal(notes.split('https://' + host + '/report').length, 2);
         assert(
@@ -1518,6 +1523,228 @@ module.exports = ({
       .replace('- 华东区域如期交付\n- 华北区域等待验收', lines.map((line) => '- ' + line).join('\n'))
       .replace('说明验收责任人', note)
       .replace('## 下月安排', '> 请仓库负责人说明调拨条件。\n## 下月安排') + '\n> 请经办人汇报跟进情况。';
+  test('6. unsupported operating rules trigger a local repair even without figures', async ({ browser }) => {
+    const good = ['对照清单确认交付内容', '将差异反馈给经办人'];
+    for (const [brief, wrong] of [
+      ['', ['登记员需核对读者身份证', '电子登记系统自动同步数据']],
+      ['仅核对身份证，不得留存。', ['扫描身份证并存档', '复印身份证交给前台']],
+      ['不得收取押金。', ['现场缴纳押金', '与经办人确认交接地点']],
+      ['可自愿登记手机号。', ['必须填写手机号码', '与经办人确认交接地点']],
+      ['核验来访人身份证。', ['核对身份证并复印', '与经办人确认交接地点']],
+      ['不收集身份证。', ['需要收集身份证', '与经办人确认交接地点']],
+      ['如有异常则通知本人。', ['如果逾期，系统自动扣款', '与经办人确认交接地点']],
+      ['可自愿登记姓名。', ['到场人员必须签字', '与经办人确认交接地点']],
+      ['若平台支持，可自动提醒。', ['系统将自动提醒', '平台自动扣款']],
+      ['核对护照，登记姓名。', ['登记护照号码', '与经办人确认交接地点']],
+      ['', ['将参与者姓名、证件号码及到场日期记录在登记簿上', '与经办人确认交接地点']],
+      ['', ['未按时归还将暂停使用权限', '与经办人确认交接地点']],
+      ['', ['损坏物品需承担维修或赔偿费用', '与经办人确认交接地点']],
+      ['', ['确认无逾期后再允许领取物品', '与经办人确认交接地点']]
+    ]) {
+      const workspace = folder();
+      const task = orchestrate(
+        browser,
+        [
+          factDeck(wrong),
+          (messages, tools) => {
+            assert.deepEqual(tools, []);
+            assert.deepEqual(fs.readdirSync(workspace), []);
+            assert.match(messages.at(-1).content, /只重写第 2 页「交付进度」/);
+            assert(!messages.at(-1).content.includes(wrong[0]));
+            return factDeck(good).replace('仓库可优先调拨现货', '不该改动的正文');
+          }
+        ],
+        { workspace }
+      );
+      const result = (await task.run('auto', prompt + brief)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.equal(result.toolCalls.length, 1);
+      const file = result.artifacts[0];
+      const page = await inspectOfficeFile(file, { slide: 2 });
+      assert.deepEqual(
+        page.paragraphs.slice(1, 3).map((p) => p.text),
+        good
+      );
+      const other = await inspectOfficeFile(file, { slide: 3 });
+      assert(other.paragraphs.some((p) => p.text === '仓库可优先调拨现货'));
+    }
+  });
+  test('6. label a suggested process on the cover and retain expressly supplied signing rules', async ({
+    browser
+  }) => {
+    const input = '做一份4页的物品交接流程PPT。';
+    const signature = '管理员核对物品状态，确认无误后发放并签字。';
+    const candidate = factDeck(['检查物品是否有破损', '标注物品名称和当前状态', signature])
+      .replace('运营月报', '物品交接')
+      .replace('交付进度', '物品登记');
+    for (const rule of ['', signature]) {
+      const workspace = folder();
+      const task = orchestrate(browser, [candidate], { workspace });
+      const result = (await task.run('auto', input + rule)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      const doc = await JSZip.loadAsync(fs.readFileSync(result.artifacts[0]));
+      const cover = await doc.file('ppt/slides/slide1.xml').async('string');
+      const page = await doc.file('ppt/slides/slide2.xml').async('string');
+      assert.equal(cover.includes('流程示例'), !rule);
+      assert.equal(result.content.includes('流程示例'), !rule);
+      assert.equal(page.includes(signature), !!rule);
+    }
+  });
+  test('6. repair several invented procedures together and keep unrelated approved slides', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const bad = [
+      '# 志愿者培训',
+      '## 物品登记',
+      '- 核对参与者身份信息是否与系统一致',
+      '- 扫描物品条码并绑定用户',
+      '## 物品归还',
+      '- 归还时需在出口处扫码',
+      '- 核对外观是否完好',
+      '## 处理异常',
+      '- 破损物品可申请免费更换',
+      '- 确认损坏部位并记录',
+      '## 活动总结',
+      '- 汇总仍待核对的记录',
+      '- 与下一班志愿者完成交接'
+    ].join('\n');
+    const task = orchestrate(
+      browser,
+      [
+        bad,
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          const request = messages.at(-1).content;
+          for (const heading of ['物品登记', '物品归还', '处理异常']) assert(request.includes(heading));
+          assert.doesNotMatch(request, /活动总结|免费更换|参与者身份信息/u);
+          // Partial, reordered response with an unsolicited fourth page and duplicate headings.
+          return [
+            '## 物品归还',
+            '- 核对实物与清单是否一致',
+            '- 标记已归还的物品',
+            '## 物品登记',
+            '- 逐件清点物品数量',
+            '- 对照名单核实去向',
+            '## 处理异常',
+            '- 内容不能被采纳',
+            '- 重复的页标题',
+            '## 处理异常',
+            '- 顺序无法确定',
+            '- 有歧义的页面',
+            '## 活动总结',
+            '- 不应被修改的页面',
+            '- 这条不应出现'
+          ].join('\n');
+        },
+        (messages) => {
+          assert.match(messages.at(-1).content, /只重写第 4 页「处理异常」/);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          return '## 处理异常\n- 核对损坏部位并记录\n- 联系负责人确认处理方法';
+        }
+      ],
+      { workspace }
+    );
+    const result = (await task.run('auto', '帮我写一份5页的志愿者培训 PPT。')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(result.toolCalls.length, 1);
+    for (const [i, line] of [
+      '逐件清点物品数量',
+      '核对实物与清单是否一致',
+      '核对损坏部位并记录',
+      '汇总仍待核对的记录'
+    ].entries()) {
+      const page = await inspectOfficeFile(result.artifacts[0], { slide: i + 2 });
+      assert.equal(page.paragraphs[1].text, line);
+    }
+  });
+  test('6. grounded practices and warnings survive while unsupported extras and notes do not', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const allowed = [
+      '核验来访者身份证',
+      '切勿留存证件复印件',
+      '若系统支持，可自动提醒',
+      '收取设备押金',
+      '将姓名记录在清单上'
+    ];
+    const note = '演示如何逐项比对设备状态。';
+    const task = orchestrate(
+      browser,
+      [
+        factDeck([...allowed, '登记姓名、手机号和家庭住址'], '就像工作人员快速扫描身份证，既安全又高效。'),
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          assert.match(messages.at(-1).content, /第 2 页「交付进度」缺少备注/);
+          assert.doesNotMatch(messages.at(-1).content, /手机号|扫描身份证/);
+          return '第 2 页：' + note;
+        }
+      ],
+      { workspace }
+    );
+    const result = (
+      await task.run('auto', prompt + '附演讲备注。核对身份证，登记姓名，收取设备押金。')
+    ).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const file = result.artifacts[0];
+    const page = await inspectOfficeFile(file, { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 1 + allowed.length).map((p) => p.text),
+      allowed
+    );
+    const doc = await JSZip.loadAsync(fs.readFileSync(file));
+    const notes = await doc.file('ppt/notesSlides/notesSlide2.xml').async('string');
+    assert(notes.includes(note));
+    assert.doesNotMatch(notes, /扫描身份证/);
+    assert.doesNotMatch(await doc.file('ppt/slides/slide2.xml').async('string'), /手机号/);
+  });
+  test('6. persistent invented requirements in headings, points or notes never reach disk', async ({
+    browser
+  }) => {
+    for (const failures of [
+      Array(3).fill(text.replace('# 运营月报', '# 签到需出示护照')),
+      Array(3).fill(text.replace('## 交付进度', '## 系统自动发送通知')),
+      Array(3).fill(factDeck(['参与人员须缴纳保证金', '提交本人的身份证复印件'])),
+      [
+        factDeck(['核对资料是否齐全', '对照交接台账记录差异'], '收集人脸信息。'),
+        '第 2 页：登记家庭住址。',
+        '第 2 页：记录护照号码。'
+      ]
+    ]) {
+      const workspace = folder();
+      const task = orchestrate(browser, failures, { workspace });
+      const result = (await task.run('auto', prompt + '附演讲备注。')).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed', result.content);
+      assert.equal(result.toolCalls.length, 0);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+  });
+  test('6. a shorter rewrite cannot add a new registration requirement', async ({ browser }) => {
+    const workspace = folder();
+    const good = ['核对到场情况', '记录差异'];
+    const task = orchestrate(
+      browser,
+      [
+        factDeck(['现场请逐一核对人员到场情况', '请逐一记录清单中的差异']),
+        '核对到场人员身份证\n记录差异',
+        good.join('\n')
+      ],
+      { workspace }
+    );
+    const first = (await task.run('auto', prompt)).messages.at(-1);
+    const original = fs.readFileSync(first.artifacts[0]);
+    const result = (await task.run('auto', '把第 2 页正文改得更简洁')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 3).map((p) => p.text),
+      good
+    );
+    assert(original.equals(fs.readFileSync(first.artifacts[0])));
+  });
   test('6. crossed owners, metrics, direction and acceptance status trigger page-only repair', async ({
     browser
   }) => {
