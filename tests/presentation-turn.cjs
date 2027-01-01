@@ -30,6 +30,37 @@ module.exports = ({
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'ppt-'));
   const prompt = '请帮我做一份 4 页的运营月报 PPT，给总经理汇报。';
+  test('6. slide PDF accounts for font overhang and still rejects a genuinely clipped title', async ({
+    browser
+  }) => {
+    for (const clip of [false, true]) {
+      const task = orchestrate(browser, [text], { workspace: folder() });
+      const { app } = require('electron');
+      let exercised = false;
+      const prepare = (_event, win) => {
+        const view = win.webContents;
+        const execute = view.executeJavaScript.bind(view);
+        view.executeJavaScript = async (script, ...rest) => {
+          if (!script.includes('document.fonts.ready')) return execute(script, ...rest);
+          exercised = await execute(
+            '(()=>{const title=Array.from(document.querySelectorAll(".slide-canvas > span")).find(el=>el.textContent);if(!title)return false;title.style.justifyContent="start";title.style.lineHeight="0.55";' +
+              (clip ? 'title.style.height="2px";title.style.width="8px";' : '') +
+              'const range=document.createRange();range.selectNodeContents(title);return range.getBoundingClientRect().top<title.getBoundingClientRect().top-1;})()'
+          );
+          return execute(script, ...rest);
+        };
+      };
+      app.once('browser-window-created', prepare);
+      try {
+        const output = (await task.run('auto', prompt + '同时导出一份 PDF。')).messages.at(-1);
+        assert(exercised);
+        assert.equal(output.runStatus, clip ? 'partially_completed' : 'completed', output.content);
+        assert.equal(output.artifacts.length, clip ? 1 : 2);
+      } finally {
+        app.removeListener('browser-window-created', prepare);
+      }
+    }
+  });
   test('6. slide PDF exports only visible content of a drafted deck and preserves the editable version', async ({
     browser
   }) => {

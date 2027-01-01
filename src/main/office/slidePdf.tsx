@@ -3,26 +3,41 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { SlidePage } from '../../shared/SlidePage';
 import { readPresentation } from './officeFile';
 
-// Measure actual local font metrics before printing. Only text boxes may
-// shrink, never the chart, slide size or following pages.
+// Font ascent/descent may extend beyond the CSS line box, particularly
+// with CJK fallbacks. Reposition the text alone inside its original shape
+// before trying a smaller font, then measure again on the local renderer.
 const fitText = `(async () => {
   await document.fonts.ready;
-  for (const box of document.querySelectorAll('.slide-canvas span')) {
-    if (!box.textContent) continue;
-    const range = document.createRange();
-    range.selectNodeContents(box);
-    const bounds = box.getBoundingClientRect();
-    const initial = parseFloat(getComputedStyle(box).fontSize);
-    for (let n = 0; ; n++) {
-      const text = range.getBoundingClientRect();
-      if (text.width && text.left >= bounds.left - 1 && text.right <= bounds.right + 1 &&
-          text.top >= bounds.top - 1 && text.bottom <= bounds.bottom + 1) break;
-      if (n === 10) return false;
-      box.style.fontSize = initial * (1 - (n + 1) * 0.03) + 'px';
+  const slides = document.querySelectorAll('.slide-canvas');
+  const offset = (min, start, end, max) => Math.max(min - start, Math.min(0, max - end));
+  for (const [index, slide] of slides.entries()) {
+    for (const box of slide.querySelectorAll(':scope > span')) {
+      if (!box.textContent.trim()) continue;
+      const content = document.createElement('span');
+      content.textContent = box.textContent;
+      box.replaceChildren(content);
+      const range = document.createRange();
+      range.selectNodeContents(content);
+      const bounds = box.getBoundingClientRect();
+      const initial = parseFloat(getComputedStyle(box).fontSize);
+      for (let n = 0; ; n++) {
+        content.style.transform = 'none';
+        content.style.fontSize = initial * (1 - n * 0.03) + 'px';
+        const text = range.getBoundingClientRect();
+        if (text.width > 0 && text.height > 0 && text.width <= bounds.width + 1 && text.height <= bounds.height + 1) {
+          const dx = offset(bounds.left, text.left, text.right, bounds.right);
+          const dy = offset(bounds.top, text.top, text.bottom, bounds.bottom);
+          if (dx || dy) content.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
+          const fit = range.getBoundingClientRect();
+          if (fit.left >= bounds.left - 1 && fit.right <= bounds.right + 1 &&
+              fit.top >= bounds.top - 1 && fit.bottom <= bounds.bottom + 1) break;
+        }
+        if (n === 10) return -(index + 1);
+      }
     }
   }
   await document.fonts.ready;
-  return document.querySelectorAll('.slide-canvas').length;
+  return slides.length;
 })()`;
 
 export async function printSlidePdf(file: string, bytes: Buffer, signal?: AbortSignal) {
@@ -47,7 +62,8 @@ export async function printSlidePdf(file: string, bytes: Buffer, signal?: AbortS
       font-family:"Hiragino Sans GB","Microsoft YaHei",sans-serif;break-inside:avoid}
     .slide-canvas + .slide-canvas {break-before:page}
     .slide-chart {position:absolute}
-    .slide-canvas span {position:absolute;display:flex;flex-direction:column;overflow-wrap:anywhere}
+    .slide-canvas > span {position:absolute;display:flex;flex-direction:column;overflow-wrap:anywhere}
+    .slide-canvas > span > span {display:block;flex:none;width:100%}
     </style></head><body>${pages}</body></html>`;
   signal?.throwIfAborted();
   const url = 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
@@ -73,8 +89,10 @@ export async function printSlidePdf(file: string, bytes: Buffer, signal?: AbortS
     view.setWindowOpenHandler(() => ({ action: 'deny' }));
     view.on('will-navigate', (event) => event.preventDefault());
     await window.loadURL(url);
-    if ((await view.executeJavaScript(fitText)) !== slides.length)
-      throw Error('部分文字超出幻灯片，已停止导出 PDF。');
+    const result: unknown = await view.executeJavaScript(fitText);
+    if (typeof result === 'number' && result < 0)
+      throw Error('第 ' + -result + ' 页文字超出幻灯片，已停止导出 PDF。');
+    if (result !== slides.length) throw Error('未能核对幻灯片排版，已停止导出 PDF。');
     const pdf = await view.printToPDF({
       printBackground: true,
       preferCSSPageSize: true,
