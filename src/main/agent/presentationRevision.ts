@@ -15,7 +15,15 @@ import { planRestyle, prepareDiagram } from '../export/presentationRestyle';
 import { type OfficePatchGuard, readPresentation } from '../office/officeFile';
 import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
-import { pageCount, presentationCall, presentationName, type PresentationWriter } from './presentationTurn';
+import {
+  pageCount,
+  presentationCall,
+  presentationName,
+  type PresentationWriter,
+  unsafeSpeech
+} from './presentationTurn';
+import { narrationEdit, narrationPages, type NarrationEdit } from './slideNarration';
+import { speakerScripts } from './presentationSpeech';
 import { practiceReview } from './presentationGrounding';
 import { courseConflict } from './presentationCourse';
 import { presentationFacts } from './presentationFacts';
@@ -32,6 +40,7 @@ type Change =
   | { kind: 'rewrite'; request: string; locked: string[] };
 type Instruction =
   | Change
+  | NarrationEdit
   | SlideOrderEdit
   | { kind: 'preview' }
   | { kind: 'design'; design: PresentationDesign };
@@ -150,6 +159,9 @@ function tableCommands(text: string) {
 }
 
 function pageCommands(text: string) {
+  const narration = narrationEdit(text);
+  if (narration)
+    return { instruction: narration, slide: typeof narration.target === 'number' ? narration.target : 1 };
   const order = slideOrderEdit(text, pageCount);
   if (order) return { instruction: order, slide: 1 };
   const design = designChange(text);
@@ -177,6 +189,7 @@ function pageCommands(text: string) {
     if (
       !parsed?.slide ||
       parsed.instruction.kind === 'preview' ||
+      parsed.instruction.kind === 'narration' ||
       parsed.instruction.kind === 'order' ||
       parsed.instruction.kind === 'rewrite' ||
       parsed.instruction.kind === 'design'
@@ -248,13 +261,15 @@ function deliveredCommand(messages: AgentSession['messages'], prompt: string): S
   const named = /《([^《》/\\\r\n]+\.pptx)》/iu.exec(prompt)?.[1];
   const command = pageCommands(named ? prompt.replace('《' + named + '》', 'PPT') : prompt);
   if (!command) return;
+  if (command.instruction.kind === 'narration' && /附件|上传的/u.test(prompt))
+    return { error: '请附上要补充讲稿的 PPTX 文件，以免改到其他演示文稿。' };
   const selected = new Map<string, PresentationFile | undefined>();
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.role !== 'assistant') continue;
     const files = message.artifacts ?? [];
     if (
-      command.instruction.kind === 'design' &&
+      (command.instruction.kind === 'design' || command.instruction.kind === 'narration') &&
       !named &&
       !/pptx?|幻灯片|演示文稿|deck|presentation|slides/iu.test(prompt) &&
       (!files.length || files.some((file) => !/\.pptx$/iu.test(file)))
@@ -450,6 +465,18 @@ export class PresentationRevision {
   }
   get summary() {
     const instruction = this.selection.instruction;
+    if (instruction.kind === 'narration')
+      return (
+        '已为' +
+        (instruction.target === 'all'
+          ? '全部 ' + this.changed.length + ' 页'
+          : '第 ' + this.changed[0] + ' 页') +
+        (instruction.literal ? '补充备注' : '补写讲稿') +
+        '，可在预览中展开「备注」。已核对正文和原有备注，另存为《' +
+        path.basename(this.output ?? '') +
+        '》。原稿已保留。' +
+        (this.incomplete ? '原稿资料的时效性仍需核对。' : '')
+      );
     if (this.sequence) {
       const { order, focus } = this.sequence;
       const summary =
@@ -503,7 +530,9 @@ export class PresentationRevision {
     const { source, instruction } = this.selection;
     let current = this.selection;
     if (current.clarification && !this.inspected.size) this.snapshot(source.file);
-    if (current.inferTablePage || instruction.kind === 'design' || instruction.kind === 'order') {
+    const whole =
+      instruction.kind === 'design' || instruction.kind === 'order' || instruction.kind === 'narration';
+    if (current.inferTablePage || whole) {
       if (!this.inspected.has(0)) {
         this.inspected.add(0);
         progress(
@@ -511,7 +540,9 @@ export class PresentationRevision {
             ? '正在核对原稿页序、图表和演讲备注…'
             : instruction.kind === 'design'
               ? '正在读取整份演示文稿的版式和图表…'
-              : '正在定位演示文稿中的表格…'
+              : instruction.kind === 'narration'
+                ? '正在核对原稿、图表和已有备注…'
+                : '正在定位演示文稿中的表格…'
         );
         return presentationCall('office_file', { action: 'inspect', path: source.file });
       }
@@ -543,14 +574,13 @@ export class PresentationRevision {
       }
       if (this.tablePage) current = { ...current, slide: this.tablePage };
     }
-    const requests =
-      instruction.kind === 'design' || instruction.kind === 'order'
-        ? []
-        : [
-            current,
-            ...(current.others ?? []).map((edit) => ({ ...edit, source })),
-            ...(current.sameTable ?? []).map((instruction) => ({ source, slide: current.slide, instruction }))
-          ];
+    const requests = whole
+      ? []
+      : [
+          current,
+          ...(current.others ?? []).map((edit) => ({ ...edit, source })),
+          ...(current.sameTable ?? []).map((instruction) => ({ source, slide: current.slide, instruction }))
+        ];
     const pages = new Set(requests.map((req) => req.slide));
     for (const slide of pages) {
       if (!this.inspected.has(slide)) {
@@ -608,8 +638,34 @@ export class PresentationRevision {
     const restyle = instruction.kind === 'design' ? planRestyle(deck, instruction.design) : undefined;
     const sequence =
       instruction.kind === 'order' ? resolveSlideOrder(instruction, deck, this.choices) : undefined;
+    let narration: Map<number, string> | undefined;
     this.choices.verifyConsumed();
-    if (sequence) {
+    if (instruction.kind === 'narration') {
+      const material = instruction.literal ? deck : await readPresentation(source.file, bytes, true);
+      const targets = narrationPages(material, instruction);
+      if (instruction.literal) {
+        narration = new Map();
+        for (const number of targets.keys()) narration.set(number, instruction.literal);
+      } else {
+        const written = await speakerScripts(
+          targets,
+          '保持原稿页码。只为给出的页面撰写讲稿，不复述页码。',
+          ask,
+          progress,
+          recordRejected,
+          unsafeSpeech
+        );
+        if (!written) return;
+        result = written.response;
+        narration = written.scripts;
+      }
+      for (const [number, script] of narration) {
+        if (deck.slides[number - 1].notes.split('\n').includes(script)) narration.delete(number);
+      }
+      if (!narration.size) throw Error('指定备注已存在，未重复写入。');
+      this.changed = [...narration.keys()].sort((a, b) => a - b);
+      this.chartSource = source.chartSource;
+    } else if (sequence) {
       this.sequence = sequence;
       this.changed = sequence.changed;
       if (source.chartSource) this.chartSource = reorderedChartSource(source.chartSource, sequence.order);
@@ -637,6 +693,7 @@ export class PresentationRevision {
     this.guard = {
       source: bytes,
       pageOrder: sequence?.order,
+      narration,
       restyle,
       prepareSlide: (index, xml, layoutOrder) =>
         prepareDiagram(deck, index, xml, expected[index], layoutOrder),
@@ -662,7 +719,7 @@ export class PresentationRevision {
           copy.slides.length !== deck.slides.length ||
           copy.slides.some(
             (s, i) =>
-              s.notes !== deck.slides[i].notes ||
+              s.notes !== [narration?.get(i + 1), deck.slides[i].notes].filter(Boolean).join('\n') ||
               JSON.stringify(s.chart) !== JSON.stringify(charts[i]) ||
               JSON.stringify(s.editing?.tables) !== JSON.stringify(deck.slides[i].editing?.tables) ||
               JSON.stringify(s.editing?.groups) !== JSON.stringify(deck.slides[i].editing?.groups) ||
@@ -674,17 +731,25 @@ export class PresentationRevision {
     };
     this.output = output;
     progress(
-      sequence
-        ? '正在移动原页并核对图表、页码和备注…'
-        : restyle
-          ? '正在重排版式并核对原文、备注和图表数据…'
-          : '正在核对修改内容与其他页面…'
+      narration
+        ? '正在写入演讲者备注，逐页核对原文和图表…'
+        : sequence
+          ? '正在移动原页并核对图表、页码和备注…'
+          : restyle
+            ? '正在重排版式并核对原文、备注和图表数据…'
+            : '正在核对修改内容与其他页面…'
     );
     const call = presentationCall('office_file', {
       action: 'patch',
       path: source.file,
       outputPath: output,
-      edits: sequence ? [{ pageOrder: [...sequence.order] }] : restyle ? [{ design: restyle.design }] : edits
+      edits: narration
+        ? [{ addNotes: [...this.changed] }]
+        : sequence
+          ? [{ pageOrder: [...sequence.order] }]
+          : restyle
+            ? [{ design: restyle.design }]
+            : edits
     });
     return result ? { ...call, usage: result.usage, bundled: result.bundled } : call;
   }

@@ -45,6 +45,7 @@ module.exports = ({
   exactPresentationPages,
   presentationBrief,
   presentationRequest,
+  presentationFollowUp,
   readPresentation
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
@@ -56,6 +57,260 @@ module.exports = ({
     '交付之前，我们先确认文件能正常打开。请大家再和接收人一起核对交付目录和共享权限。'
   ];
   const numbered = (n) => '第 ' + n + ' 页：' + scripts[n - 1];
+  const attachNotes = async (task, input, prompt) =>
+    (
+      await task.orchestrator.sendMessage({
+        sessionId: task.session.id,
+        mode: 'auto',
+        attachments: [input],
+        prompt
+      })
+    ).messages.at(-1);
+  test('6. follow-up narration patches only the selected note in an external deck with charts and media', async ({
+    browser
+  }) => {
+    const source = await require('./attached-presentation.cjs').authoredDeck();
+    const file = path.join(folder(), '进度简报.pptx');
+    fs.writeFileSync(file, source);
+    const script = '请看区域交付进度，目前华东区域处于试运行阶段。我们可以对照两组的数量与表格检查进度。';
+    const task = orchestrate(
+      browser,
+      [
+        (messages, tools) => {
+          const request = messages.at(-1).content;
+          assert.equal(tools.length, 0);
+          assert.match(request, /第 2 页「区域交付进度」/);
+          assert.match(request, /一组 55、二组 32/);
+          assert.doesNotMatch(request, /第 2 页备注|后续安排/);
+          return '第 2 页：' + script;
+        }
+      ],
+      { workspace: folder() }
+    );
+    const done = await attachNotes(task, file, '附件 PPT 第 2 页加一段演讲稿，保留原有备注。');
+    assert.equal(done.runStatus, 'completed', done.content);
+    const [out] = done.artifacts;
+    const copy = fs.readFileSync(out);
+    const slides = (await readPresentation(out, copy)).slides;
+    assert.equal(slides[1].notes, script + '\n第 2 页备注 · 原有数据保持不变');
+    const a = await JSZip.loadAsync(source);
+    const b = await JSZip.loadAsync(copy, { checkCRC32: true });
+    for (const [name, entry] of Object.entries(a.files)) {
+      if (entry.dir || name === 'ppt/notesSlides/notesSlide2.xml') continue;
+      assert.deepEqual(await b.file(name).async('nodebuffer'), await entry.async('nodebuffer'), name);
+    }
+    assert.deepEqual(fs.readFileSync(file), source);
+  });
+  test('6. follow-up narration creates a missing notes master and reciprocal links without changing other pages', async ({
+    browser
+  }) => {
+    const original = await require('./attached-presentation.cjs').authoredDeck();
+    const file = path.join(folder(), '没有备注.pptx');
+    const pkg = await JSZip.loadAsync(original);
+    pkg.remove('ppt/notesSlides');
+    pkg.remove('ppt/notesMasters');
+    for (const name of [
+      '[Content_Types].xml',
+      'ppt/presentation.xml',
+      'ppt/_rels/presentation.xml.rels',
+      ...[1, 2, 3].map((n) => 'ppt/slides/_rels/slide' + n + '.xml.rels')
+    ]) {
+      const xml = await pkg.file(name).async('string');
+      pkg.file(
+        name,
+        xml
+          .replace(/<p:notesMasterIdLst>[\s\S]*?<\/p:notesMasterIdLst>/gu, '')
+          .replace(/<(?:Override|Relationship)\s[^>]*notes(?:Slide|Master)[^>]*\/>/gu, '')
+      );
+    }
+    fs.writeFileSync(file, await pkg.generateAsync({ type: 'nodebuffer' }));
+    const task = orchestrate(browser, [], { workspace: folder() });
+    const done = await attachNotes(task, file, '附件 PPT 第2页添加备注「核对数字后请同事提问。」');
+    assert.equal(done.runStatus, 'completed', done.content);
+    const [out] = done.artifacts;
+    const copy = fs.readFileSync(out);
+    const slides = (await readPresentation(out, copy)).slides;
+    assert.deepEqual(
+      slides.map((s) => s.notes),
+      ['', '核对数字后请同事提问。', '']
+    );
+    const zip = await JSZip.loadAsync(copy);
+    assert(zip.file('ppt/notesMasters/notesMaster1.xml'));
+    assert.match(
+      await zip.file('ppt/_rels/presentation.xml.rels').async('string'),
+      /notesMasters\/notesMaster1.xml/
+    );
+    assert.match(await zip.file('ppt/presentation.xml').async('string'), /notesMasterIdLst/);
+    assert.match(
+      await zip.file('ppt/notesSlides/_rels/notesSlide2.xml.rels').async('string'),
+      /slides\/slide2.xml/
+    );
+    assert(!zip.file('ppt/notesSlides/notesSlide1.xml'));
+  });
+  test('6. follow-up narration follows a moved cover and guards a swapped notes relationship', async ({
+    browser
+  }) => {
+    const task = orchestrate(browser, [draft(pages.slice(0, 4))], { workspace: folder() });
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const first = await run('做一份5页的照片备份PPT。');
+    const moved = await run('把第 1 页移到第 5 页。');
+    assert.equal(moved.runStatus, 'completed', moved.content);
+    const done = await run('给封面加一句备注「大家好，欢迎参加照片备份分享会。」');
+    assert.equal(done.runStatus, 'completed', done.content);
+    const [out] = done.artifacts;
+    const copy = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(
+      copy.slides.map((s) => s.notes),
+      [...notes.slice(0, 4), '大家好，欢迎参加照片备份分享会。']
+    );
+    assert.equal(done.presentationFiles[0].slide, 5);
+    const bad = await JSZip.loadAsync(fs.readFileSync(first.artifacts[0]));
+    const part = 'ppt/notesSlides/_rels/notesSlide2.xml.rels';
+    bad.file(part, (await bad.file(part).async('string')).replace('slides/slide2.xml', 'slides/slide3.xml'));
+    const input = path.join(folder(), '错误备注.pptx');
+    fs.writeFileSync(input, await bad.generateAsync({ type: 'nodebuffer' }));
+    const other = orchestrate(browser, [], { workspace: folder() });
+    const rejected = await attachNotes(other, input, '附件 PPT 第2页添加备注「核对数字。」');
+    assert.notEqual(rejected.runStatus, 'completed');
+    assert(!rejected.artifacts?.length);
+    assert.match(rejected.content, /对应关系/);
+  });
+  test('6. follow-up narration binds to the delivered deck across reload and keeps every original hint', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const original = orchestrate(browser, [draft(pages.slice(0, 4))], { workspace });
+    const first = (await original.run('auto', '给摄影师做一份5页的照片备份培训PPT。')).messages.at(-1);
+    const [file] = first.artifacts;
+    const bytes = fs.readFileSync(file);
+    const task = orchestrate(
+      browser,
+      [
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          const request = messages.at(-1).content;
+          assert.match(request, /第 1 页「照片备份与恢复」开场白/);
+          assert.match(request, /第 5 页「交付前的检查清单」/);
+          for (const hint of notes) assert(!request.includes(hint));
+          return [5, 4, 3, 2, 1].map(numbered).join('\n');
+        }
+      ],
+      { workspace, session: JSON.parse(JSON.stringify(original.session)) }
+    );
+    const done = (
+      await task.run(
+        'auto',
+        '给刚才的 PPT 每页都补一段能直接读的讲稿，封面也要有开场白，保留原有备注和正文。'
+      )
+    ).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    assert.deepEqual(
+      done.toolCalls.map((c) => c.args.action),
+      ['inspect', 'patch']
+    );
+    assert.equal(done.toolCalls[0].args.path, file);
+    assert.deepEqual(done.toolCalls[1].args.edits, [{ addNotes: [1, 2, 3, 4, 5] }]);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    const [out] = done.artifacts;
+    assert.notEqual(out, file);
+    const edited = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(
+      edited.slides.map((s) => s.notes),
+      scripts.map((s, i) => (i ? s + '\n' + notes[i - 1] : s))
+    );
+    const copied = fs.readFileSync(out);
+    const exact = (await task.run('auto', '给第3页加一句备注「确认 A & B < C，再继续。」')).messages.at(-1);
+    assert.equal(exact.runStatus, 'completed', exact.content);
+    assert.deepEqual(fs.readFileSync(out), copied);
+    const result = await readPresentation(exact.artifacts[0], fs.readFileSync(exact.artifacts[0]));
+    assert.deepEqual(
+      result.slides.map((s) => s.notes),
+      edited.slides.map((s, i) => (i === 2 ? '确认 A & B < C，再继续。\n' : '') + s.notes)
+    );
+    assert.equal(exact.usage?.totalTokens ?? 0, 0);
+    assert.equal(exact.presentationFiles[0].slide, 3);
+  });
+  test('6. follow-up narration excludes mixed instructions, missing attachments and invented experience', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(
+      browser,
+      [
+        draft(pages.slice(0, 4)),
+        '第 3 页：我参加了公司专门的照片恢复培训，体验了本地硬盘恢复。设备损坏时需要异地副本才能完整找回文件。',
+        numbered(3)
+      ],
+      { workspace }
+    );
+    const original = await task.run('auto', '做一份5页的照片备份PPT。');
+    const [file] = original.messages.at(-1).artifacts;
+    for (const prompt of [
+      '给每页补讲稿并发送给客户',
+      '给第 3 页加讲稿，同时删掉封面',
+      '怎么给每页加讲稿？',
+      '写一份讲稿'
+    ]) {
+      assert.equal(presentationFollowUp(original, prompt), undefined, prompt);
+    }
+    assert.match(presentationFollowUp(original, '给附件PPT每页加讲稿').error, /附上/);
+    const done = (
+      await task.run('auto', '修改《' + path.basename(file) + '》第 3 页，补写一段讲稿。')
+    ).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    const [out] = done.artifacts;
+    const edited = await readPresentation(out, fs.readFileSync(out));
+    assert.equal(edited.slides[2].notes.split('\n')[0], scripts[2]);
+  });
+  test('6. follow-up narration rejects a changed source after inference', async ({ browser }) => {
+    const workspace = folder();
+    let file;
+    const task = orchestrate(
+      browser,
+      [
+        draft(pages.slice(0, 4)),
+        (messages) => {
+          const request = messages.at(-1).content;
+          assert.match(request, /第 3 页「本地与云端的区别」/);
+          assert.doesNotMatch(request, /第 [1245] 页|交付前的检查清单/);
+          fs.appendFileSync(file, 'changed');
+          return numbered(3);
+        }
+      ],
+      { workspace }
+    );
+    const done = (await task.run('auto', '做一份5页的照片备份PPT。')).messages.at(-1);
+    [file] = done.artifacts;
+    const failed = (await task.run('auto', '请只给第 3 页加一段讲稿，其他页保持不变。')).messages.at(-1);
+    assert.notEqual(failed.runStatus, 'completed');
+    assert(!failed.artifacts?.length);
+    assert(fs.readFileSync(file).subarray(-7).equals(Buffer.from('changed')), failed.content);
+    assert.equal(fs.readdirSync(workspace).filter((n) => n.endsWith('.pptx')).length, 1);
+  });
+  test('6. follow-up narration keeps the requested period and never turns a single week into a multi-week plan', async ({
+    browser
+  }) => {
+    const text = draft(pages.slice(0, 4)).replace('先确定要保护的资料', '第一周目标');
+    const job = orchestrate(
+      browser,
+      [
+        text.replace('本地与云端的区别', '第二周重点'),
+        (messages) => {
+          assert.match(messages.at(-1).content, /只讲用户指定的第一周/);
+          return text;
+        }
+      ],
+      { workspace: folder() }
+    );
+    const done = (await job.run('auto', '帮我做 5 页 PPT，介绍第一周怎样备份照片。')).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    assert.doesNotMatch(JSON.stringify(done.toolCalls), /第二周重点/);
+    const multiple = orchestrate(browser, [text.replace('本地与云端的区别', '第二周重点')], {
+      workspace: folder()
+    });
+    const multi = (await multiple.run('auto', '做5页照片备份PPT，讲第一周到第二周的计划。')).messages.at(-1);
+    assert.equal(multi.runStatus, 'completed', multi.content);
+  });
   test('6. speaker scripts follow the checked order and repair only missing, unsafe or ambiguous pages', async ({
     browser
   }) => {

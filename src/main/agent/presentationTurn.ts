@@ -547,6 +547,38 @@ function unsupportedDeadline(line: string, basis: string) {
   return false;
 }
 
+export function unsafeSpeech(text: string, basis: string) {
+  return Boolean(
+    unsupportedDeadline(text, basis) ||
+    inventedSchedule(text, basis) ||
+    destructiveTest(text) ||
+    cutoffs(text).some((amount) => !cutoffs(basis).includes(amount))
+  );
+}
+
+/** A deck on the first week must not turn into a multi-week programme.
+ * Only bind a single explicit period. Ranges and comparisons are open. */
+function periodScope(text: string) {
+  const ordinal = /第\s*(\d{1,2}|[一二三四五六七八九十两]{1,3})\s*(?:个)?(季度|星期|周|月|天|年)/gu;
+  const periods = [...text.matchAll(ordinal)];
+  if (
+    periods.length !== 1 ||
+    /(?:到|至|和|与|[-~—、])\s*第?[一二三四五六七八九十两\d]+个?(?:季度|星期|周|月|天|年)|对比|比较|之后|以后|开始的/u.test(
+      text
+    )
+  )
+    return;
+  const [period, n, unit] = periods[0];
+  const normalize = (value: string) => value.replace('星期', '周');
+  return {
+    period,
+    outside: (line: string) =>
+      Array.from(line.matchAll(ordinal)).some(
+        ([, number, kind]) => normalize(kind) === normalize(unit) && parseCount(number) !== parseCount(n)
+      )
+  };
+}
+
 function inventedSchedule(line: string, evidence: string) {
   const recurring =
     /(?:每(?:隔?[一二两三四五六七八九十\d]+个?)?(?:天|日|周|月|季|年)(?:(?:最后|第)[一二三四五\d](?:周|天|日)|初|末)?|(?:本|下)(?:周|月|季度)(?!安排$)(?:内|初|末|底)?)(?=.{0,6}(?:执行|检查|核验|完成|进行|组织|启动|安排|更新|至少|备份|测试|召开|清点|盘点|汇总|回访|复盘))/gu;
@@ -846,6 +878,9 @@ function reviewDraft(
   const ungrounded: PageIssue[] = [];
   const formula = courseFormula(prompt, sections);
   const reviewPrompt = practiceReview([prompt]);
+  const scope = sources.length ? undefined : periodScope(prompt);
+  if (scope && [title, ...slides.flatMap((p) => [p.title, ...p.bullets, p.notes ?? ''])].some(scope.outside))
+    throw Error('只讲用户指定的' + scope.period + '。各页按不同任务展开，不能按页码往后推算时间。');
   const coverIssue = reviewPrompt(title) ?? facts.check(title);
   if (coverIssue) throw Error('封面信息与原始数据不符。' + coverIssue);
   for (const [index, page] of slides.entries()) {
@@ -1333,7 +1368,10 @@ export class PresentationTurn {
             : '根据主题选一个具体例子贯穿讲解。说明遇到什么情况、该做什么、怎样判断结果，不罗列泛泛口号。没有已核对的外部资料。只写稳妥的通用知识或用户提供的事实，不说最新、不作排名、不引用编号。'
     ].join('\n');
     const course = !current && !evidence.length && !factual ? courseGuide(prompt) : undefined;
-    const lesson = prompt + (course?.context ?? '') + (exercise ? '\n' + exercise : '');
+    const period = !evidence.length && periodScope(prompt)?.period;
+    const timing = period ? '全部页面都在' + period + '内展开，按行动和场景划分，标题不用时间编号。' : '';
+    const lesson =
+      prompt + (course?.context ?? '') + (exercise ? '\n' + exercise : '') + (timing ? '\n' + timing : '');
     const material =
       lesson +
       (this.topics.length && !agenda.length
@@ -1370,7 +1408,7 @@ export class PresentationTurn {
         : '');
     const revision =
       '你是演示文稿编辑。检查意见不属于正文，直接给出修订后的内容。仅输出要求重写的页面，每页使用 Markdown。每页第一行用 ## 和空格开头，后面仅写指定的标题文字。然后三行 - 要点，最后一行 > 演讲备注。不要封面、其他页面、链接或工具调用。只用原题给出的事实，讲方法和条件。优先用可手工完成的例子，讲清如何记录状态、核对差异。不要增加个人信息、准入和处罚规定。不能编造数字、时限、结果，不得建议破坏性测试。';
-    const editorial = [instructions, revision, noteInstructions, examplePlan, exampleGuide, exercise];
+    const editorial = [instructions, revision, noteInstructions, examplePlan, exampleGuide, exercise, timing];
     const regularOutline =
       !evidence.length &&
       !current &&
@@ -1447,7 +1485,7 @@ export class PresentationTurn {
           prompt,
           sections,
           this.topics,
-          writingEcho(editorial.join('\n'), exercise ? material.replace(exercise, '') : material),
+          writingEcho(editorial.join('\n'), material.replace(exercise, '').replace(timing, '')),
           noteRepair?.revisedDraft ?? attempt > 0,
           attempt + 1 === maxAttempts,
           repair?.issues
@@ -1530,14 +1568,7 @@ export class PresentationTurn {
       this.evidenceMissing = current && !bound.length;
       let coverNotes: string | undefined;
       if (speech) {
-        const narration = await writeSpeech(draft, prompt, ask, progress, recordUsage, (text, basis) =>
-          Boolean(
-            unsupportedDeadline(text, basis) ||
-            inventedSchedule(text, basis) ||
-            destructiveTest(text) ||
-            cutoffs(text).some((amount) => !cutoffs(basis).includes(amount))
-          )
-        );
+        const narration = await writeSpeech(draft, prompt, ask, progress, recordUsage, unsafeSpeech);
         if (!narration) return;
         coverNotes = narration.cover;
         this.materialSummary += '含封面开场白和逐页讲稿，可在演讲者备注中查看。';

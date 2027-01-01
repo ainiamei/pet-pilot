@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import JSZip from 'jszip';
+import { addSlideNotes } from './slideNotes';
 import type { SlideDeck, SlideSeries } from '../../shared/presentation';
 import type { planRestyle } from '../export/presentationRestyle';
 import { labelBelow } from '../../shared/slideSeries';
@@ -872,6 +873,7 @@ function replaceParagraph(node: Element, edit: TextEdit) {
 
 export interface OfficePatchGuard {
   source: Buffer;
+  narration?: ReadonlyMap<number,string>;
   pageOrder?: readonly number[];
   restyle?: ReturnType<typeof planRestyle>;
   prepareSlide?(index: number, original: Document, layoutOrder?: number[]): Promise<Document>;
@@ -890,7 +892,13 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
     if (!current) { current = await readXml(zip, part, root); changed.set(part, current); }
     return current;
   };
-  if (guard?.pageOrder) {
+  if (guard?.narration) {
+    const pages = [...guard.narration.keys()].sort((a,b)=>a-b);
+    if (format !== 'pptx' || guard.restyle || guard.pageOrder || rawEdits.length !== 1 ||
+        !rawEdits[0] || Object.keys(rawEdits[0]).length !== 1 ||
+        JSON.stringify(rawEdits[0].addNotes) !== JSON.stringify(pages)) throw Error('备注页码发生变化，未写入副本。');
+    await addSlideNotes(zip, doc, members, guard.narration, readXml, changed, signal);
+  } else if (guard?.pageOrder) {
     const order = rawEdits[0]?.pageOrder;
     if (format !== 'pptx' || guard.restyle || rawEdits.length !== 1 || !Array.isArray(order) ||
         Object.keys(rawEdits[0]).length !== 1 || order.length !== guard.pageOrder.length ||

@@ -964,6 +964,36 @@ async function verifyPreviousAnswer(workbench, read, timeoutMs) {
   };
 }
 
+function speakerText(page) {
+  const doc = new DOMParser().parseFromString(page.notes, 'application/xml');
+  const nodes = (node, tag) => Array.from(node.getElementsByTagNameNS('*', tag));
+  const bodies = nodes(doc, 'sp').filter((sp) =>
+    nodes(sp, 'ph').some((ph) => ph.getAttribute('type') === 'body')
+  );
+  if (bodies.length !== 1) throw Error('presentation_notes_body');
+  return nodes(bodies[0], 'p')
+    .map((p) =>
+      nodes(p, 't')
+        .map((t) => t.textContent)
+        .join('')
+    )
+    .join('\n')
+    .trim();
+}
+
+async function sameOutsideNotes(original, edited) {
+  const [before, after] = await Promise.all([original, edited].map((bytes) => JSZip.loadAsync(bytes)));
+  const files = (zip) => Object.keys(zip.files).filter((name) => !zip.files[name].dir);
+  if (files(before).length !== files(after).length) return false;
+  for (const name of files(before)) {
+    if (!after.file(name)) return false;
+    if (/^ppt\/notesSlides\/notesSlide\d+\.xml$/u.test(name)) continue;
+    const bytes = await before.file(name).async('nodebuffer');
+    if (!bytes.equals(await after.file(name).async('nodebuffer'))) return false;
+  }
+  return true;
+}
+
 async function verifyTopicReply(workbench, read, timeoutMs) {
   const question = await sendFromComposer(workbench, '帮我写一个PPT', 'auto');
   if (
@@ -978,7 +1008,29 @@ async function verifyTopicReply(workbench, read, timeoutMs) {
   const result = await continuePresentation(workbench, question, details, timeoutMs);
   if (result.status !== 'completed' || result.artifacts.length !== 1)
     throw Error('presentation_topic_delivery');
-  const pages = await contents(await read(result.artifacts[0]));
+  const original = await read(result.artifacts[0]);
+  const pages = await contents(original);
+  const reply = await continuePresentation(
+    workbench,
+    result,
+    '给刚才的 PPT 每页都补一段能直接读的讲稿，封面也要有开场白，保留原有备注和正文。',
+    timeoutMs
+  );
+  if (
+    reply.status !== 'completed' ||
+    reply.artifacts.length !== 1 ||
+    reply.artifacts[0] === result.artifacts[0]
+  )
+    throw Error('presentation_narration_delivery');
+  const edited = await read(reply.artifacts[0]);
+  const narrated = await contents(edited);
+  if (narrated.length !== pages.length) throw Error('presentation_narration_length');
+  const scripts = narrated.map((page, i) => {
+    const prior = speakerText(pages[i]);
+    const current = speakerText(page);
+    if (!prior) return current;
+    return current.endsWith('\n' + prior) ? current.slice(0, -prior.length).trim() : '';
+  });
   const visible = pages
     .slice(1)
     .flatMap((p) => p.paragraphs)
@@ -993,7 +1045,18 @@ async function verifyTopicReply(workbench, read, timeoutMs) {
       pages.length === 5,
     topicReplyCoverage:
       pages.every((p, i) => p.paragraphs.filter((v) => /\p{L}/u.test(v)).length >= (i ? 3 : 1)) &&
-      ['自我介绍', '项目举例', '反问面试官'].every((term) => visible.includes(term))
+      ['自我介绍', '项目举例', '反问面试官'].every((term) => visible.includes(term)),
+    topicNarrationDelivered:
+      reply.bundled &&
+      !reply.checkpoint &&
+      reply.calls.length === 2 &&
+      reply.calls.every(
+        (c, i) => c.name === 'office_file' && c.status === 'done' && c.action === (i ? 'patch' : 'inspect')
+      ) &&
+      scripts.every((s) => s.length >= 28) &&
+      new Set(scripts).size === pages.length,
+    topicNarrationPreserved:
+      original.equals(await read(result.artifacts[0])) && (await sameOutsideNotes(original, edited))
   };
 }
 

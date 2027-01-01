@@ -69,6 +69,8 @@ const requiredEvidence = {
     'restylePreserved',
     'topicReplyCount',
     'topicReplyCoverage',
+    'topicNarrationDelivered',
+    'topicNarrationPreserved',
     'inlineFigureTotals',
     'inlineFigureWorkbook',
     'inlineFigureRevision',

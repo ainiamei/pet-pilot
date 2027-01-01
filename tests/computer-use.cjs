@@ -30,6 +30,7 @@ buildSync({
       "export { getSharedUndoLedger } from './src/main/store/undoLedger'; " +
       "export { buildWorkbook } from './src/main/export/spreadsheetWorkbook'; " +
       "export { verifyTableWorkbook, verifyPresentationPages, readPresentation } from './src/main/office/officeFile'; " +
+      "export { presentationFollowUp } from './src/main/agent/presentationRevision'; " +
       "export { parseTabLookup } from './src/main/agent/tabPageLookup'; " +
       "export { beginSnapshot, finishSnapshot, reviewSessionChange, restoreReviewFile } from './src/main/store/fileChanges'; " +
       "export { stopOfflineModels, offlineModelStatus } from './src/main/models/offlineModels'; " +
@@ -3609,7 +3610,7 @@ const server = createServer((request, response) => {
 
 require('./vision-context-turn.cjs')({ test, scratch, orchestrate });
 require('./ordered-lookup-turn.cjs')({ test, scratch, orchestrate });
-require('./presentation-layout.cjs')({test, scratch, orchestrate, exactPresentationPages: require(bundle).exactPresentationPages, presentationBrief: require(bundle).presentationBrief, presentationRequest: require(bundle).presentationRequest, readPresentation: require(bundle).readPresentation});
+require('./presentation-layout.cjs')({test, scratch, orchestrate, exactPresentationPages: require(bundle).exactPresentationPages, presentationBrief: require(bundle).presentationBrief, presentationRequest: require(bundle).presentationRequest, readPresentation: require(bundle).readPresentation, presentationFollowUp: require(bundle).presentationFollowUp});
 require('./presentation-data.cjs')({test, scratch, orchestrate, ActionObservations: require(bundle).ActionObservations, verifyPresentationPages: require(bundle).verifyPresentationPages, readPresentation: require(bundle).readPresentation,
   buildWorkbook: require(bundle).buildWorkbook, presentationRequest: require(bundle).presentationRequest});
 require('./presentation-turn.cjs')({test, scratch, orchestrate, inspectOfficeFile, patchOfficeFile,
