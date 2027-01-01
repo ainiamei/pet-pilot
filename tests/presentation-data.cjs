@@ -30,6 +30,39 @@ module.exports = ({
   presentationRequest
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'charts-'));
+  const pdfBytes = (file, pages) => {
+    assert.match(file, /\.pdf$/i);
+    const bytes = fs.readFileSync(file);
+    const data = bytes.toString('latin1');
+    assert.match(data, /^%PDF-/);
+    assert.equal(data.match(/\/Type\s*\/Page\b/g)?.length, pages);
+    assert.equal(
+      data.match(/\/MediaBox\s*\[0\s+0\s+960\s+540\]/g)?.length,
+      pages,
+      JSON.stringify(data.match(/\/MediaBox.{0,40}/g))
+    );
+    return bytes;
+  };
+  test('6. slide PDF accompanies a chart presentation and stays linked to the right version', async ({
+    browser
+  }) => {
+    const task = orchestrate(browser, [], { workspace: folder() });
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const pair = await run(figuresRequest.replace('行动建议。', '行动建议，同时导出一份 PDF。每页配讲稿。'));
+    assert.equal(pair.runStatus, 'completed', pair.content + JSON.stringify(pair.toolCalls));
+    assert.equal(pair.artifacts.length, 2, pair.content);
+    const [ppt, pdf] = pair.artifacts;
+    const original = fs.readFileSync(ppt);
+    const printed = pdfBytes(pdf, 4);
+    const copy = await run('把刚才那份 PPT 也导出成 PDF。');
+    assert.equal(copy.runStatus, 'completed', copy.content);
+    assert.equal(copy.artifacts.length, 1);
+    assert.notEqual(copy.artifacts[0], pdf);
+    pdfBytes(copy.artifacts[0], 4);
+    assert.deepEqual(fs.readFileSync(pdf), printed);
+    assert.deepEqual(fs.readFileSync(ppt), original);
+    await inspectCharts(await run('把华南的销售额改为 105 万元。'));
+  });
   const ask = async (task, file, prompt) =>
     (
       await task.orchestrator.sendMessage({

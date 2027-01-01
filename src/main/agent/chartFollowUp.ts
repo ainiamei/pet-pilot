@@ -6,6 +6,7 @@ import type { ChartSource, ChartWindow, SlideSeries } from '../../shared/present
 import type { AgentSession } from '../../shared/types';
 import { readPresentation } from '../office/officeFile';
 import { presentationSnapshot } from '../office/presentationFiles';
+import { companionPrompt, pdfFor, singleDeck } from './presentationPdf';
 import { matchesFileVersion } from '../store/fileVersionGuard';
 import { chartCorrection, ChartCorrectionIssue, chartFields, refersToChart } from './chartCorrections';
 import { metricNames } from './chartSelectionIntent';
@@ -151,7 +152,7 @@ function chartCommand(prompt: string) {
 export function chartDelivery(session: AgentSession) {
   const reply = session.messages.at(-1);
   if (reply?.role !== 'assistant' || reply.inherited) return;
-  const id = reply.chartEvidence?.messageId ?? reply.chartCorrectionFor;
+  const id = reply.chartEvidence?.messageId ?? reply.chartCorrectionFor ?? reply.slidePdf?.sourceId;
   let last = reply;
   if (id) {
     const index = session.messages.findIndex((m) => m.id === id);
@@ -159,6 +160,7 @@ export function chartDelivery(session: AgentSession) {
     last = session.messages[index];
     const digest = last.presentationFiles?.[0]?.version.digest;
     for (const item of session.messages.slice(index + 1)) {
+      if (pdfFor(item, last)) continue;
       if (item.inherited || item.attachments?.length || item.artifacts?.length) return;
       if (item.role === 'user') continue;
       if (item.role !== 'assistant' || item.runStatus !== 'answered') return;
@@ -166,17 +168,10 @@ export function chartDelivery(session: AgentSession) {
       if (!digest || item.chartEvidence?.messageId !== id || item.chartEvidence.digest !== digest) return;
     }
   }
-  if (
-    last?.role !== 'assistant' ||
-    last.runStatus !== 'completed' ||
-    last.inherited ||
-    last.artifacts?.length !== 1 ||
-    last.presentationFiles?.length !== 1
-  )
-    return;
-  const deck = last.presentationFiles[0];
-  const prior = deck.chartSource;
-  if (!prior || deck.file !== last.artifacts[0] || deck.provisional) return;
+  if (last.runStatus !== 'completed') return;
+  const deck = singleDeck(last);
+  const prior = deck?.chartSource;
+  if (!prior || deck.provisional) return;
   return { last, deck, prior, focus: reply.chartEvidence };
 }
 
@@ -274,7 +269,10 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       sources.files = [path.resolve(file)];
     } else {
       if (message.role !== origin.role) throw Error(stale);
-      const input = message.role === 'user' ? chatTableInput(message.content) : undefined;
+      const input =
+        message.role === 'user'
+          ? chatTableInput(companionPrompt(message.content) ?? message.content)
+          : undefined;
       const body = message.role === 'user' ? input?.chat : answerTable(message);
       if (typeof body !== 'string' || digest(body) !== origin.digest) throw Error(stale);
       sources.chat = message.role === 'user' ? body : message;

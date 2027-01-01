@@ -119,6 +119,7 @@ export interface ToolExecutionContext {
   expectedSlideCount?: number;
   presentationDesign?: import('../../../shared/presentation').PresentationDesign;
   presentationSource?: (input: string) => Buffer;
+  presentationPdf?: import('../presentationPdf').PresentationPdf;
   slideDocuments?: import('../presentationSources').PresentationSources;
   officePatchGuard?: import('../../office/officeFile').OfficePatchGuard;
   verifyNewFile?: (file: string) => void;
@@ -1779,6 +1780,19 @@ export async function executeBuiltinTool(
     case 'office_file': {
       if (typeof args.path !== 'string' || !args.path.trim()) throw new Error('需要 Office 源文件路径。');
       const input = resolvePath(args.path);
+      if (ctx.presentationPdf) {
+        if (args.action === 'inspect') {
+          const bytes = ctx.presentationPdf.snapshot(input);
+          return { text: '已核对 PowerPoint 原稿版本。', data: { filePath: input, size: bytes.length } };
+        }
+        if (args.action !== 'audit' || typeof args.outputPath !== 'string') throw Error('需要指定 PDF 副本。');
+        const result = await ctx.presentationPdf.publish(input, resolvePath(args.outputPath), ctx.verifyNewFile, ctx.signal);
+        const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
+        const transaction = ledger.recordCreatedFile(result.filePath, '导出演示文稿 PDF', { requireSeal: true });
+        ledger.sealTransaction(transaction.id);
+        ctx.onUndoTransaction?.(transaction);
+        return { text: JSON.stringify(result), data: result };
+      }
       if (args.action === 'audit' || args.action === 'recalculate') {
         const output = typeof args.outputPath === 'string' && args.outputPath.trim() ? resolvePath(args.outputPath) : undefined;
         const result = await auditOfficeDelivery(input, args.action, output, ctx.signal);

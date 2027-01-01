@@ -9,6 +9,7 @@ import { chartFollowUp, rememberChart } from './chartFollowUp';
 import { slideBinding, SlideQuestion } from './slideChoices';
 import { PresentationRevision, presentationAttachment, presentationFollowUp, selectedSlides } from './presentationRevision';
 import { rememberPresentation } from '../office/presentationFiles';
+import { companionPrompt, latestDeck, PresentationPdf, requestsSlidePdf } from './presentationPdf';
 import { designForBrief } from '../export/presentationDesign';
 import { notesForTurn } from './presentationNotes';
 import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest, verifiedPresentationSummary } from './presentationTurn';
@@ -960,18 +961,21 @@ export class AgentOrchestrator {
       !params.research && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
       !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched;
     const userMessageId = randomUUID();
-    const mayEditDeck = !notes && simpleRead && !params.remote && !session.tabHandoffOrigin && !session.checkpoint &&
+    const localDeck = !notes && simpleRead && !params.remote && !session.tabHandoffOrigin &&
       !quoted && !params.attachments?.length && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'auto' || mode === 'computer_use') && !planModeActive;
+    const mayEditDeck = localDeck && !session.checkpoint;
+    const pdfSource = localDeck && (!session.checkpoint || session.checkpoint.pendingSlidePdf?.sourceId === session.messages.at(-1)?.id) &&
+      requestsSlidePdf(params.prompt) ? latestDeck(session.messages) : undefined;
     // In a generated chart deck, a data correction targets the source series, not a text cell on the slide.
-    const chartChange = mayEditDeck ? chartFollowUp(session, params.prompt) : undefined;
+    const chartChange = !pdfSource && mayEditDeck ? chartFollowUp(session, params.prompt) : undefined;
     const readChart = !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin &&
       !session.checkpoint && !planModeActive && !quoted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'auto' || mode === 'chat' || mode === 'computer_use')
       ? attachmentQuestion(session, params.prompt, params.attachments) ??
         (!params.attachments?.length ? chartQuestion(session, params.prompt) : undefined)
       : undefined;
-    const followUp = !notes && !readChart && !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
+    const followUp = !pdfSource && !notes && !readChart && !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
       !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'computer_use' || mode === 'chat')
       ? params.attachments?.length
         ? presentationAttachment(params.prompt, params.attachments, userMessageId, mode !== 'chat' && !session.checkpoint)
@@ -1011,7 +1015,7 @@ export class AgentOrchestrator {
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
-    const chatOnly = !!readChart || !notes && !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const chatOnly = !!readChart || !pdfSource && !notes && !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || !!terminalRead || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
@@ -2155,13 +2159,46 @@ export class AgentOrchestrator {
       const allowedTools = new Set(toolDefinitions.keys());
       // Draft slide content in a small, tool-free request. The generated call still passes
       // the same path checks, approval, action journal, undo and file verification as any export.
-      const deckRequest = !resume && !planModeActive && !recheck && !reviewComments.editing &&
+      const companion = !notes && !slides && !chartChange && !pdfSource && !restricted && allowedTools.has('office_file') &&
+        !requirements.outputs.length && requirements.minimumOutputs <= 2 ? companionPrompt(original.content) : undefined;
+      const deckRequest = !pdfSource && !resume && !planModeActive && !recheck && !reviewComments.editing &&
         !params.remote && !handoffOrigin && !quoted && !session.goal &&
         (!original.attachments?.length || (allowedTools.has('read_file') && !restricted && !session.checkpoint)) &&
         !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
         allowedTools.has('export_office_document') && ['auto', 'background', 'computer_use'].includes(mode)
         ? chartChange ? (allowedTools.has('read_file') ? chartChange() : undefined)
-          : presentationRequest(notes ? message : original.content, requirements, original.attachments, previousReply, currentReply) : undefined;
+          : presentationRequest(companion ?? (notes ? message : original.content),
+              companion ? { ...requirements, minimumOutputs: 1 } : requirements, original.attachments, previousReply, currentReply) : undefined;
+      let pair = !!companion && !!deckRequest;
+      if (pair && deckRequest) {
+        requirements.minimumOutputs = 2;
+        // Keep the unabridged instruction for version checks on subsequent data edits.
+        if (deckRequest.sources?.chart) deckRequest.prompt = original.content;
+      }
+      let pdf = pdfSource && !recheck && !reviewComments.editing && !initialChecks.length && allowedTools.has('office_file')
+        ? new PresentationPdf(session, pdfSource.source, pdfSource.sourceId) : undefined;
+      if (pdfSource && !pdf) throw Error('当前模式无法核对原稿并导出 PDF。');
+      if (resume?.pendingSlidePdf) {
+        if (restricted || planModeActive || recheck || reviewComments.editing || initialChecks.length || !allowedTools.has('office_file'))
+          throw Error('当前模式无法继续导出 PDF。');
+        pdf = PresentationPdf.resume(session, resume.pendingSlidePdf, original.content);
+        checkpoint.pendingSlidePdf = resume.pendingSlidePdf;
+        // The PDF publisher only creates an absent file via an exclusive link.
+        // Release exactly its failed attempt after rechecking both paths.
+        const outputPath = resume.pendingSlidePdf.output;
+        if (outputPath) {
+          const attempt = checkpoint.recentActions.find((entry) => entry.tool === 'office_file' &&
+            entry.action === 'audit' && !entry.patch && entry.proof?.type === 'file_output' &&
+            entry.proof.path === outputPath && entry.proof.baseline === null &&
+            (entry.status === 'unconfirmed' || entry.status === 'pending'));
+          if (attempt) {
+            const fingerprint = operationId('office_file', { action: 'audit', path: pdf.source.file, outputPath },
+              session.currentCwd || session.workspaceDir);
+            checkpoint.recentActions = checkpoint.recentActions.filter((entry) => entry !== attempt);
+            checkpoint.operationIds = checkpoint.operationIds?.filter((id) => id !== fingerprint);
+          }
+        }
+      }
       if (notes && !deckRequest?.sources?.note) throw Error('无法直接按这条指令排版。请将页数、标题和保留要求写在首行，另起一行粘贴资料。');
       if (chartChange && !deckRequest) throw Error('当前模式无法核对原表或写入修改后的演示文稿。');
       let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
@@ -2330,7 +2367,7 @@ export class AgentOrchestrator {
       let pending = turnHistory(session);
       // Deck generation and edits use their own bounded input. A summary would
       // delay local edits and send unrelated history before the selected slide.
-      if (!deck && !discovery && !quoteOwners.size && (pending.length > 16 || pending.reduce((length, message) => length + message.content.length, 0) > 30000)) {
+      if (!deck && !pdf && !discovery && !quoteOwners.size && (pending.length > 16 || pending.reduce((length, message) => length + message.content.length, 0) > 30000)) {
         try {
           while (true) {
             const usage = await this.summarizeHistory(session, settings.ai, RECENT_MESSAGES + 2, abortController.signal);
@@ -2709,7 +2746,17 @@ ${session.rollingSummary}` });
           break;
         }
         const currentPrompt = steering.prompt(original.content);
-        if (steering.applied.length || steering.readOnly) deck = undefined;
+        if (steering.applied.length || steering.readOnly) {
+          deck = undefined;
+          pdf = undefined;
+          pair = false;
+          delete checkpoint.pendingSlidePdf;
+        }
+        if (pair && deck?.delivered && !pdf) {
+          const target = path.resolve(session.currentCwd || session.workspaceDir, deck.delivered);
+          const source = assistantMsg.presentationFiles?.find((item) => item.file === target);
+          if (source && outputActions.get(target)?.status === 'done') pdf = new PresentationPdf(session, source, assistantMsg.id);
+        }
         // The executor owns the added checks. Keep them beside the request,
         // not after the latest compiler output as a replacement task.
         const applied = steering.applied;
@@ -2792,7 +2839,7 @@ ${session.rollingSummary}` });
         const draftStart = assistantMsg.content.length;
         // A file turn can end with a convincing but false completion claim.
         // Stream actions as usual, but publish the verdict only after readback.
-        const verifyBeforeReply = !!deck || !!recheck || !!sourceReview || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
+        const verifyBeforeReply = !!deck || !!pdf || !!recheck || !!sourceReview || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
           Boolean(handoffOrigin && (requirements.effects.length || actionAttempted || mode === 'computer_use' ||
             checkpoint.handedOffAction || tabReview.fields.rows.length || assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' &&
               ['click_ref', 'fill_ref', 'fill_fields'].includes(String(call.args.action)))));
@@ -2983,6 +3030,15 @@ ${session.rollingSummary}` });
             streamRes = { content: '', toolCalls: [{ id: randomUUID(), name: 'workflow_ops',
               argumentsJson: JSON.stringify({ action: 'run', workflowId: id, inputs, runKey: key }) }],
               usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, bundled: undefined };
+          } else if (pdf) {
+            const call = pdf.next(assistantMsg.toolCalls ?? []);
+            if (call) {
+              assistantMsg.routeBadge = 'PowerPoint → PDF';
+              this.onPresenceChange({ phase: 'planning', statusText: pdf.output ? '逐页排版并核对 PDF…' : '正在核对 PowerPoint 原稿…', sessionId: session.id });
+              checkpoint.pendingSlidePdf = pdf.pending(original.content);
+              if (pdf.output) observation.observeNewOutputs(session.workspaceDir, [{ type: 'file_output', path: pdf.output, baseline: null }], 'office_file', true);
+              streamRes = { content: '', toolCalls: [call], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, bundled: undefined };
+            } else streamRes = reviewWithoutModel('');
           } else if (deck?.delivered) {
             streamRes = reviewWithoutModel('');
           } else if (budgetCheck.exceeded) {
@@ -3417,6 +3473,19 @@ ${session.rollingSummary}` });
               const failure = assistantMsg.toolCalls?.find(call => (call.name === 'export_office_document' || call.name === 'office_file') && call.status === 'error');
               assistantMsg.content = failure?.result || '没有核实到本轮导出的 PowerPoint 文件。';
             }
+          }
+          if (pdf || pair) {
+            const file = pdf?.output;
+            const verified = !!file && outputActions.get(file)?.status === 'done' &&
+              checks.some((check, index) => check.type === 'file_output' && check.path === file && results[index]);
+            const delivered = !!pdf?.verify(assistantMsg, verified);
+            if (delivered) delete checkpoint.pendingSlidePdf;
+            (assistantMsg.requirements ??= []).push({ label: '逐页核对 PDF 与演示文稿版本', passed: delivered });
+            if (!delivered) results.push(false);
+            const error = assistantMsg.toolCalls?.find((call) => call.name === 'office_file' && call.status === 'error');
+            assistantMsg.content = [pair ? assistantMsg.content : '', delivered && pdf && file
+              ? '已导出 ' + pdf.pages + ' 页 PDF《' + path.basename(file) + '》，不含演讲者备注。'
+              : '未能核实 PDF 交付。' + (error?.result || '')].filter(Boolean).join('\n');
           }
           const passed = results.filter(Boolean).length;
           const status = !verify ? 'answered' : !passed ? 'needs_verification' :
@@ -4252,6 +4321,7 @@ ${session.rollingSummary}` });
                 },
                 verifyRevision,
                 presentationSource: deck instanceof PresentationRevision ? deck.snapshot : undefined,
+                presentationPdf: pdf,
                 slideDocuments: deck instanceof PresentationTurn ? deck.documents : undefined,
                 presentationDesign: tc.name === 'export_office_document' && parsedArgs.format === 'pptx'
                   ? deck instanceof PresentationTurn ? deck.request.design : designForBrief(steering.prompt(original.content))

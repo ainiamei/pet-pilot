@@ -14,6 +14,7 @@ import { designChange, designNames, paletteFor } from '../export/presentationDes
 import { planRestyle, prepareDiagram } from '../export/presentationRestyle';
 import { type OfficePatchGuard, readPresentation } from '../office/officeFile';
 import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
+import { pdfFor, singleDeck } from './presentationPdf';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
 import {
   pageCount,
@@ -268,7 +269,10 @@ function deliveredCommand(messages: AgentSession['messages'], prompt: string): S
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.role !== 'assistant') continue;
-    const files = message.artifacts ?? [];
+    const origin = message.slidePdf && messages.find((item) => item.id === message.slidePdf?.sourceId);
+    if (origin && pdfFor(message, origin)) continue;
+    const deck = singleDeck(message);
+    const files = deck ? [deck.file] : (message.artifacts ?? []);
     if (
       (command.instruction.kind === 'design' || command.instruction.kind === 'narration') &&
       !named &&

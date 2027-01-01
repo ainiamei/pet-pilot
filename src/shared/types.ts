@@ -359,6 +359,7 @@ export interface ChatMessage {
   imagePrompt?: string;
   artifacts?: string[];
   presentationFiles?: import('./presentation').PresentationFile[];
+  slidePdf?: { sourceId: string; digest: string; file: string };
   presentationQuestion?: import('./presentation').PresentationQuestion;
   chartCorrectionFor?: string;
   chartEvidence?: import('./presentation').ChartEvidence;
@@ -528,6 +529,7 @@ export interface TaskCheckpoint {
   workflow?: { id: string; inputs?: unknown; key?: string; revision?: string; cwd?: string };
   handedOffAction?: { receipt?: string; receiptId?: string; submit?: boolean };
   pageLookupOrigin?: string;
+  pendingSlidePdf?: { sourceId: string; digest: string; instruction: string; output?: string };
   pageExport?: {
     requestId: string;
     outputPath: string;

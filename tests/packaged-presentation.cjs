@@ -1180,7 +1180,50 @@ async function verifyInlineFigures(workbench, read, timeoutMs) {
   const first = await read(direct.artifacts[0]);
   const directEvidence = await readback(first, 'barChart');
   const firstScripts = (await contents(first)).map((p) => speakerText(p).split('\n')[0]);
+  const pair = await sendFromComposer(
+    workbench,
+    '给管理层做一份 4 页的区域销售复盘 PPT，包含可编辑柱状图、总销售额和行动建议，同时导出一份 PDF。每页配讲稿。各区销售额：华东 120 万元，华南 85 万元，华北 95 万元。',
+    'auto'
+  );
+  const localExport = (r, names) =>
+    r.status === 'completed' &&
+    !r.bundled &&
+    r.calls.map((c) => c.name).join(',') === names &&
+    r.calls.every((c) => c.status === 'done');
+  if (!localExport(pair, 'export_office_document,office_file,office_file') || pair.artifacts.length !== 2)
+    throw Error('presentation_pdf_pair');
+  const [source, print] = pair.artifacts;
+  const sourceBytes = await read(source);
+  const rendered = await read(print);
+  const paired = await readback(sourceBytes, 'barChart');
+  const validPdf = (data) => {
+    const body = data.toString('latin1');
+    return (
+      body.startsWith('%PDF-') &&
+      body.trimEnd().endsWith('%%EOF') &&
+      body.match(/\/Type\s*\/Page\b/g)?.length === 4 &&
+      body.match(/\/MediaBox\s*\[0\s+0\s+960\s+540\]/g)?.length === 4
+    );
+  };
+  const copy = await continuePresentation(workbench, pair, '把刚才那份 PPT 也导出成 PDF。', timeoutMs);
+  if (!localExport(copy, 'office_file,office_file') || copy.artifacts.length !== 1)
+    throw Error('presentation_pdf_follow_up');
+  const updated = await continuePresentation(
+    workbench,
+    copy,
+    '把华南的销售额从85万元改成105万元。',
+    timeoutMs
+  );
+  if (!delivered(updated)) throw Error('presentation_pdf_correction');
+  const afterPrint = await readback(await read(updated.artifacts[0]), 'barChart', true);
   return {
+    slidePdfPair: paired.editable && paired.accurate && validPdf(rendered),
+    slidePdfFollowUp: copy.artifacts[0] !== print && validPdf(await read(copy.artifacts[0])),
+    slidePdfRevision:
+      afterPrint.editable &&
+      afterPrint.accurate &&
+      rendered.equals(await read(print)) &&
+      sourceBytes.equals(await read(source)),
     inlineFigureFirstTurnSpeech:
       directEvidence.editable &&
       directEvidence.accurate &&

@@ -30,6 +30,91 @@ module.exports = ({
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'ppt-'));
   const prompt = '请帮我做一份 4 页的运营月报 PPT，给总经理汇报。';
+  test('6. slide PDF exports only visible content of a drafted deck and preserves the editable version', async ({
+    browser
+  }) => {
+    for (const request of [
+      prompt + '同时给我一份 PDF。',
+      prompt.replace('PPT，', '可编辑 PPT 和 PDF 两个版本，')
+    ]) {
+      const task = orchestrate(browser, [text], { workspace: folder() });
+      const output = (await task.run('auto', request)).messages.at(-1);
+      assert.equal(output.runStatus, 'completed', output.content);
+      assert.equal(output.artifacts.length, 2, output.content);
+      assert.equal(output.toolCalls.length, 3);
+      const [file, pdf] = output.artifacts;
+      assert.match(file, /\.pptx$/iu);
+      assert.match(pdf, /\.pdf$/iu);
+      const data = fs.readFileSync(pdf, 'latin1');
+      assert.equal(data.match(/\/Type\s*\/Page\b/g)?.length, 4);
+      const zip = await JSZip.loadAsync(fs.readFileSync(file));
+      assert.match(await zip.file('ppt/notesSlides/notesSlide2.xml').async('string'), /说明验收责任人/);
+      assert.equal(output.toolCalls[1].result.includes('说明验收责任人'), false);
+    }
+  });
+  test('6. slide PDF follows a renamed page and refuses any subsequent replacement', async ({ browser }) => {
+    const task = orchestrate(browser, [text], { workspace: folder() });
+    const run = async (p) => (await task.run('auto', p)).messages.at(-1);
+    const first = await run(prompt);
+    const second = await run('把第2页标题改成「履约情况」。');
+    assert.equal(second.runStatus, 'completed', second.content);
+    const result = await run('把刚才的 PPT 导出为 PDF。');
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(result.slidePdf.sourceId, second.id);
+    fs.copyFileSync(first.artifacts[0], second.artifacts[0]);
+    const stale = await run('重新导出 PDF');
+    assert.notEqual(stale.runStatus, 'completed');
+    assert.equal(stale.artifacts?.length ?? 0, 0);
+    assert.match(stale.content, /变化|重新添加/);
+    assert.equal(stale.toolCalls?.length, 1);
+  });
+  test('6. slide PDF has a separate receipt and a failed print can be retried without redrafting', async ({
+    browser
+  }) => {
+    const task = orchestrate(browser, [text], { workspace: folder() });
+    const run = async (p) => (await task.run('auto', p)).messages.at(-1);
+    const { app } = require('electron');
+    const damage = (_event, win) => {
+      win.webContents.printToPDF = async () => Buffer.from('%PDF-1.4\n/Type /Page\n%%EOF');
+    };
+    let partial;
+    app.once('browser-window-created', damage);
+    try {
+      partial = await run(prompt + '同时导出为 PDF。');
+    } finally {
+      app.removeListener('browser-window-created', damage);
+    }
+    assert.equal(partial.runStatus, 'partially_completed', partial.content);
+    assert.equal(partial.artifacts.length, 1);
+    assert.match(partial.content, /PDF/);
+    assert.equal(
+      partial.requirements.some((r) => r.label.includes('PDF') && !r.passed),
+      true
+    );
+    const original = fs.readFileSync(partial.artifacts[0]);
+    const resumed = orchestrate(browser, [], { session: JSON.parse(JSON.stringify(task.session)) });
+    const next = await run('再导出一份 PDF。');
+    assert.equal(next.runStatus, 'completed', next.content);
+    assert.equal(next.artifacts.length, 1);
+    assert.equal(next.slidePdf.sourceId, partial.id);
+    assert.deepEqual(fs.readFileSync(partial.artifacts[0]), original);
+    const occupied = orchestrate(browser, [], { session: JSON.parse(JSON.stringify(resumed.session)) });
+    const printed = fs.readFileSync(next.artifacts[0]);
+    const blocked = (await occupied.orchestrator.resumeTask(occupied.session.id, partial.id)).messages.at(-1);
+    assert.notEqual(blocked.runStatus, 'completed');
+    assert.equal(blocked.artifacts?.length ?? 0, 0);
+    assert.deepEqual(fs.readFileSync(next.artifacts[0]), printed);
+    fs.unlinkSync(next.artifacts[0]);
+    const restart = (await resumed.orchestrator.resumeTask(resumed.session.id, partial.id)).messages.at(-1);
+    assert.equal(restart.runStatus, 'completed', restart.content);
+    assert.equal(restart.artifacts.length, 1);
+    assert.equal(restart.slidePdf.sourceId, partial.id);
+    assert.deepEqual(
+      restart.toolCalls.map((c) => c.name),
+      ['office_file', 'office_file']
+    );
+    assert.deepEqual(fs.readFileSync(partial.artifacts[0]), original);
+  });
   test('6. a complete Markdown wrapper and alternate list marks retain every point and speaker note', async ({
     browser
   }) => {

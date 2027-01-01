@@ -20,7 +20,7 @@ import {
 import type { ChatMessage } from '../../../shared/types';
 import { chartValue } from '../../../shared/slideSeries';
 import { matchesSlideOrder } from '../../../shared/presentation';
-import { SlideChartPreview } from './SlideChartPreview';
+import { SlidePage } from '../../../shared/SlidePage';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './presentationPreview.css';
 
@@ -255,36 +255,7 @@ function SlideCanvas({
   match?: ChartMatch;
 }) {
   if (slide.textOnly) return <TextPreview slide={slide} onCell={onCell} match={match} />;
-  return (
-    <div className="slide-canvas" style={{ aspectRatio: aspect, backgroundColor: slide.background }}>
-      {slide.chart && <SlideChartPreview chart={slide.chart} />}
-      {slide.blocks.map((block, i) => (
-        <span
-          key={i}
-          aria-hidden={!block.text}
-          style={{
-            left: block.x * 100 + '%',
-            top: block.y * 100 + '%',
-            width: block.width * 100 + '%',
-            height: block.height * 100 + '%',
-            color: block.color,
-            backgroundColor: block.background,
-            borderRadius: block.geometry === 'ellipse' ? '50%' : undefined,
-            clipPath:
-              block.geometry === 'chevron'
-                ? 'polygon(0 0,50% 0,100% 50%,50% 100%,0 100%,50% 50%)'
-                : undefined,
-            fontWeight: block.bold ? 700 : 400,
-            fontSize: block.size * 100 + 'cqw',
-            textAlign: block.align,
-            justifyContent: block.vertical
-          }}
-        >
-          {block.text}
-        </span>
-      ))}
-    </div>
-  );
+  return <SlidePage aspect={aspect} slide={slide} />;
 }
 
 interface Props extends PresentationTarget {

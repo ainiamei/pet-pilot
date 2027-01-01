@@ -1,5 +1,5 @@
-import type { SlideChart } from '../../../shared/presentation';
-import { chartColors, chartDomain, chartValue, labelBelow, pieColors } from '../../../shared/slideSeries';
+import type { SlideChart, SlideContent } from './presentation';
+import { chartColors, chartDomain, chartValue, labelBelow, pieColors } from './slideSeries';
 
 function shortLabel(label: string, limit: number) {
   const chars = Array.from(label);
@@ -105,7 +105,7 @@ function Plot({ chart }: { chart: SlideChart }) {
 }
 
 /** Render validated chart data using local geometry only, never embedded markup or links. */
-export function SlideChartPreview({ chart }: { chart: SlideChart }) {
+function SlideChartPreview({ chart }: { chart: SlideChart }) {
   const type = { column: '柱状图', line: '折线图', pie: '饼图' }[chart.kind];
   const description = chart.labels
     .map((label, i) => label + ' ' + chartValue(chart.values[i], chart.format))
@@ -127,5 +127,39 @@ export function SlideChartPreview({ chart }: { chart: SlideChart }) {
     >
       {chart.kind === 'pie' ? <Pie chart={chart} /> : <Plot chart={chart} />}
     </svg>
+  );
+}
+
+/** The visible slide only. Presenter notes belong to the private preview pane. */
+export function SlidePage({ aspect, slide }: { aspect: number; slide: SlideContent }) {
+  return (
+    <div className="slide-canvas" style={{ aspectRatio: aspect, backgroundColor: slide.background }}>
+      {slide.chart && <SlideChartPreview chart={slide.chart} />}
+      {slide.blocks.map((block, i) => (
+        <span
+          key={i}
+          aria-hidden={!block.text}
+          style={{
+            left: block.x * 100 + '%',
+            top: block.y * 100 + '%',
+            width: block.width * 100 + '%',
+            height: block.height * 100 + '%',
+            color: block.color,
+            backgroundColor: block.background,
+            borderRadius: block.geometry === 'ellipse' ? '50%' : undefined,
+            clipPath:
+              block.geometry === 'chevron'
+                ? 'polygon(0 0,50% 0,100% 50%,50% 100%,0 100%,50% 50%)'
+                : undefined,
+            fontWeight: block.bold ? 700 : 400,
+            fontSize: block.size * 100 + 'cqw',
+            textAlign: block.align,
+            justifyContent: block.vertical
+          }}
+        >
+          {block.text}
+        </span>
+      ))}
+    </div>
   );
 }

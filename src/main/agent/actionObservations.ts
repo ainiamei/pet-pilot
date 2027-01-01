@@ -113,9 +113,9 @@ export class ActionObservations {
   // Only the task planner can bind a fresh destination. Keep each tool's
   // observation separate and re-check the parent identity before publication.
   observeNewOutputs(workspace: string, outputs: readonly FileOutputCheck[],
-    tool: 'write_file' | 'office_file' | 'export_office_document' = 'write_file') {
-    const args = tool === 'office_file' ? { action: 'patch' } : tool === 'export_office_document' ? { format: 'pptx' } : {};
-    if (this.resuming || !this.requires('file', tool, args)) return;
+    tool: 'write_file' | 'office_file' | 'export_office_document' = 'write_file', auditCopy = false) {
+    const args = tool === 'office_file' ? { action: auditCopy ? 'audit' : 'patch' } : tool === 'export_office_document' ? { format: 'pptx' } : {};
+    if ((this.resuming && !(tool === 'office_file' && auditCopy)) || !this.requires('file', tool, args)) return;
     const guards = tool === 'office_file' ? this.officeCopies :
       tool === 'export_office_document' ? this.presentationCreates : this.requestedCreates;
     for (const { path: file, baseline } of outputs) {
@@ -148,6 +148,7 @@ export class ActionObservations {
 
   creationGuard(name: string, file?: string) {
     if (!file) return;
+    if (name === 'office_file') return this.officeCopies.get(file);
     if (name === 'export_office_document') return this.presentationCreates.get(file);
     if (name !== 'write_file') return;
     const observed = this.files.get(file);
@@ -261,9 +262,10 @@ export class ActionObservations {
       if (!this.requires('file', name, args)) return;
       const files = fileTargets(name, args, cwd);
       for (const file of files) {
-        const guard = name === 'office_file' && args.action === 'patch' && typeof args.outputPath === 'string' &&
-          path.resolve(cwd, args.outputPath) === file && typeof args.path === 'string' && path.resolve(cwd, args.path) !== file
-          ? this.officeCopies.get(file) : this.creationGuard(name, file);
+        const guard = name !== 'office_file' || (args.action === 'patch' || args.action === 'audit') &&
+          typeof args.outputPath === 'string' && path.resolve(cwd, args.outputPath) === file &&
+          typeof args.path === 'string' && path.resolve(cwd, args.path) !== file
+          ? this.creationGuard(name, file) : undefined;
         if (guard) {
           guard(file);
           continue;
