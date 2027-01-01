@@ -417,6 +417,100 @@ module.exports = ({
     );
     assert.deepEqual(fs.readdirSync(workspace), [path.basename(file)]);
   });
+  test('6. a short topic draft requests only missing agenda pages and keeps the original cover and notes', async ({
+    browser
+  }) => {
+    const plan = [
+      ['书籍分类', '查看书脊上的分类标签。', '将同一主题的书集中摆放。'],
+      ['借阅登记', '先将书号写在借阅卡上。', '登记借出日期并核对记录。'],
+      ['归还整理', '核对书号和登记卡上的信息。', '按分类标签把书放回原位。'],
+      ['常见问题', '查不到书时先核对借阅卡。', '查阅归还记录再检查书架。']
+    ];
+    const original = draft(plan).replace('照片备份与恢复', '社区图书角');
+    const parts = original.split(/(?=^## )/mu);
+    for (const omitted of [[4], [1, 3], [2, 3, 4]]) {
+      const workspace = folder();
+      const task = orchestrate(
+        browser,
+        [
+          parts.filter((_, i) => !omitted.includes(i)).join(''),
+          (messages, tools) => {
+            assert.deepEqual(tools, []);
+            assert.deepEqual(fs.readdirSync(workspace), []);
+            const request = messages.at(-1).content;
+            assert.deepEqual(
+              Array.from(request.matchAll(/第 (\d+) 页「([^」]+)」/gu), (m) => [Number(m[1]), m[2]]),
+              omitted.map((index) => [index + 1, plan[index - 1][0]])
+            );
+            // A full response cannot substitute a different heading or rewrite retained slides.
+            return parts
+              .map((part, index) => (omitted.includes(index) ? part : part.split('\n')[0] + '\n- 不应写入\n'))
+              .join('');
+          }
+        ],
+        { workspace }
+      );
+      await task.run('auto', '帮我写一个PPT');
+      const result = (
+        await task.run('auto', '社区图书角，共5页，讲清书籍分类、借阅登记和如何归还整理。')
+      ).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.deepEqual(
+        result.toolCalls.map((c) => c.name),
+        ['export_office_document']
+      );
+      const [file] = result.artifacts;
+      const { slides } = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(slides[0].paragraphs[0], '社区图书角');
+      assert.deepEqual(
+        slides.slice(1).map((s) => s.paragraphs.slice(0, 3)),
+        plan
+      );
+      assert(slides.slice(1).every((page, i) => page.notes.includes(notes[i])));
+      assert.deepEqual(fs.readdirSync(workspace), [path.basename(file)]);
+    }
+  });
+  test('6. agenda gaps require an ordered match and never bypass page checks', async ({ browser }) => {
+    const locked = '给摄影师制作 4 页 PPT，讲清整理原片、恢复演练和交付检查。';
+    const [cover, first, middle, last] = draft([
+      ['整理原片', '将照片按拍摄日期归档。', '确认原片和副本分开存放。'],
+      ['恢复演练', '从备份中选择样本。', '打开还原的副本核对图层。'],
+      ['交付检查', '逐张核对导出文件。', '请接收人确认目录可用。']
+    ]).split(/(?=^## )/mu);
+    for (const incomplete of [
+      last + '\n' + first,
+      first + first,
+      first + last.replace('交付检查', '不同内容')
+    ]) {
+      const task = orchestrate(
+        browser,
+        [
+          cover + incomplete,
+          (messages) => {
+            assert.match(messages.at(-1).content, /重新输出完整文稿/);
+            return cover + first + middle + last;
+          }
+        ],
+        { workspace: folder() }
+      );
+      const result = (await task.run('auto', locked)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+    }
+    for (const wrong of [
+      middle.replace('## 恢复演练', '## 第 4 页：恢复演练'),
+      middle + middle,
+      middle.replace('从备份中选择样本。', '拔掉电源测试硬盘。'),
+      last
+    ]) {
+      const workspace = folder();
+      const task = orchestrate(browser, [cover + first + last, wrong, wrong], { workspace });
+      const result = (await task.run('auto', locked)).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed');
+      assert(!result.artifacts?.length);
+      assert(!result.toolCalls?.length);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+  });
   test('6. a topic question cannot silently bind a later chat, an inherited question, commands or a cancelled task', async ({
     browser
   }) => {

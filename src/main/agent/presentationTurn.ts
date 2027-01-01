@@ -559,19 +559,44 @@ function destructiveTest(text: string) {
   });
 }
 
+function pageBlocks(candidate: string) {
+  return draftText(candidate).split(/(?=^##[ \t]+)/mu);
+}
+
+/** Preserve the original page blocks only when they form an unambiguous
+ * subsequence of the requested outline. Empty slots never enter the draft. */
+function missingPageRepair(candidate: string, agenda: string[], draft: Draft) {
+  if (!draft.title || !draft.slides.length || draft.slides.length >= agenda.length) return;
+  const blocks = pageBlocks(candidate);
+  if (blocks.length !== draft.slides.length + 1 || new Set(agenda).size !== agenda.length) return;
+  const slots = [blocks[0]];
+  const missing: PageIssue[] = [];
+  let next = 0;
+  for (const [index, title] of agenda.entries()) {
+    if (draft.slides[next]?.title === title) {
+      next++;
+      slots.push(blocks[next]);
+    } else {
+      slots.push('');
+      missing.push(new PageIssue(index, '缺少整页。请补写本页的具体做法和示例。'));
+    }
+  }
+  if (next !== draft.slides.length) return;
+  return pageRepair(slots, agenda, new PageIssues(missing));
+}
+
 /** Repair only the requested headings, even if the writer returns a complete
  * deck. Revalidate the combined draft before it can reach the exporter. */
-function pageRepair(candidate: string, sections: string[], problem: PageIssue | PageIssues) {
-  const parts = draftText(candidate).split(/(?=^##[ \t]+)/mu);
+function pageRepair(parts: string[], sections: string[], problem: PageIssue | PageIssues) {
   if (sections.length && parts.length !== sections.length + 1) return;
-  if (!sections.length && /^###\s/mu.test(candidate)) return;
+  if (!sections.length && parts.some((part) => /^###\s/mu.test(part))) return;
   const issues = problem instanceof PageIssues ? problem.pages : [problem];
   const targeted = problem instanceof FactIssue || problem instanceof PageIssues;
   const targets = new Map<string, number>();
   const requests: string[] = [];
   for (const issue of issues) {
     const slot = issue.index + 1;
-    if (!parts[slot]?.startsWith('## ')) return;
+    if (parts[slot] !== '' && !parts[slot]?.startsWith('## ')) return;
     const title =
       sections[issue.index] ??
       (targeted ? parts[slot].split('\n')[0].slice(3).replaceAll('**', '').trim() : undefined);
@@ -610,7 +635,7 @@ function pageRepair(candidate: string, sections: string[], problem: PageIssue | 
       // A partial response can still repair unambiguous pages. A duplicated
       // or missing heading leaves its original page in place for the next check.
       const replacements = new Map<number, string | undefined>();
-      for (const choice of page.split(/(?=^##[ \t]+)/mu)) {
+      for (const choice of pageBlocks(page)) {
         if (!choice.startsWith('## ')) continue;
         const slot = targets.get(choice.split('\n')[0].slice(3).trim());
         if (slot === undefined) continue;
@@ -1255,11 +1280,13 @@ export class PresentationTurn {
       }
       if (!result) return;
       let draft: Draft;
+      let parsed: Draft | undefined;
       const candidate = repair ? repair.merge(result.content) : result.content;
       try {
         if (result.toolCalls.length) throw Error('请直接撰写正文，禁止调用工具。');
+        parsed = noteRepair ? noteRepair.merge(candidate) : readDraft(candidate);
         draft = reviewDraft(
-          noteRepair ? noteRepair.merge(candidate) : readDraft(candidate),
+          parsed,
           pageTarget,
           evidence,
           bound,
@@ -1283,8 +1310,10 @@ export class PresentationTurn {
               : error;
           repair =
             problem instanceof PageIssue || problem instanceof PageIssues
-              ? pageRepair(candidate, agenda, problem)
-              : undefined;
+              ? pageRepair(pageBlocks(candidate), agenda, problem)
+              : parsed
+                ? missingPageRepair(candidate, agenda, parsed)
+                : undefined;
         }
         issue = error instanceof Error ? error.message : '页面结构不完整。';
         // A repair request quotes the original heading verbatim. Index only
