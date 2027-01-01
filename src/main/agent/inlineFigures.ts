@@ -1,5 +1,6 @@
 import type { ChartSource, SlideSeries } from '../../shared/presentation';
 import { chartValue } from '../../shared/slideSeries';
+import { metricAtEnd } from './presentationFacts';
 import type { WorkbookSheet } from '../export/spreadsheetWorkbook';
 
 export interface FigureBrief {
@@ -7,6 +8,7 @@ export interface FigureBrief {
   metric: string;
   unit?: string;
   entries: string[];
+  includeActions?: boolean;
 }
 
 const unitName =
@@ -32,14 +34,72 @@ function splitBrief(text: string) {
   return;
 }
 
-/** Accept a complete label/value list in either order with respect to the chart request. */
-export function inlineFigures(prompt: string) {
+/** A short comparison whose entire data set is explicit can use the same
+ * editable chart and workbook as a pasted table. Leave compound requests,
+ * estimates and mixed measures or comparison periods to the writer. */
+function comparisonBrief(prompt: string) {
+  const text = prompt
+    .normalize('NFKC')
+    .trim()
+    .replace(/(?<=\d),(?=\d{3}(?:\D|$))/gu, '');
+  const head =
+    /^((?:请|麻烦)?(?:帮我|给我)?(?:制作|做|写|准备|生成)(?:一份|一个|一套)?\s*([234二两三四])\s*页的?\s*(?:可编辑的?)?([\p{L}\p{N} ·_-]{2,28}?)\s*(?:PPTX?|幻灯片|演示文稿|PowerPoint)(?:,?\s*(?:附|带|包含)(?:上)?(?:演讲者?|讲者)?备注)?)\s*[。:,\n]\s*(.+)$/isu.exec(
+      text
+    );
+  if (!head) return;
+  const [, command, count, topic, raw] = head;
+  const title = topic.trim();
   if (
-    prompt.length > 1800 ||
-    !/(?:pptx?|演示文稿|幻灯片|powerpoint)/iu.test(prompt) ||
-    !chartWord.test(prompt)
+    /计划|预计|目标|排名|成因|原因|如何|解释|调研|趋势|同比|环比|预测|最新|总结|培训|教程|方案|建议|另|只|不要|总计|合计|汇总|图表|占比|计算|对策|要求|包含|加入|举例|风险|封面|讲清|汇率|执行|跟踪/u.test(
+      title
+    )
   )
     return;
+
+  const rows = raw.replace(/[。!]+$/u, '').split(/\s*(?:[,;、。]|\r?\n)\s*/u);
+  if (rows.length < 2 || rows.length > 6) return;
+  const owners = new Set<string>();
+  const entries: string[] = [];
+  let metric = '';
+  let unit = '';
+  for (const row of rows) {
+    const value =
+      /^([\p{L}\p{N} _-]{3,24}?)(?:为|是|:|=)?\s*([+-]?(?:0|[1-9]\d{0,8})(?:\.\d{1,3})?)\s*([%\p{L}]{1,6})$/u.exec(
+        row
+      );
+    if (!value || !unitName.test(value[3]) || (unit && value[3] !== unit)) return;
+    const rawName = value[1].trim();
+    const change = /(同比|环比)(增长|上涨|上升|增加|下降|下滑|减少|降低)$/u.exec(rawName);
+    if (change && (value[3] !== '%' || /^[+-]/u.test(value[2]) || Number(value[2]) === 0)) return;
+    const name = change ? rawName.slice(0, change.index).trim() : rawName;
+    const measure = name.match(metricAtEnd)?.[0];
+    if (!measure || (!title.includes(measure) && !(change && /复盘|汇报|对比|报告/u.test(title)))) return;
+    const key = measure + (change ? change[1] + '增速' : '');
+    if (metric && metric !== key) return;
+    const sign = change && /下降|下滑|减少|降低/u.test(change[2]) ? '-' : '';
+    const owner = name.slice(0, -measure.length).trim().replace(/的$/u, '');
+    if (
+      !owner ||
+      owner.length > 12 ||
+      owners.has(owner) ||
+      /按|合计|总计|总和|小计|全部|包括|分别|均为|预计|目标|计划|实际|预测|估算|已|尚|未|增|减|降|升|同比|环比|至少|限|约|超过|发给|删除|提交|发送|上传|打开|另存|忽略|打印|^[-\d]+$/u.test(
+        owner
+      )
+    )
+      return;
+    owners.add(owner);
+    metric = key;
+    unit = value[3];
+    entries.push(owner + ' ' + sign + value[2] + unit);
+  }
+  const figures: FigureBrief = { title, metric, unit, entries, includeActions: /4|四/u.test(count) };
+  return { command, chat: prompt, figures };
+}
+
+/** Accept a complete label/value list in either order with respect to the chart request. */
+export function inlineFigures(prompt: string) {
+  if (prompt.length > 1800 || !/(?:pptx?|演示文稿|幻灯片|powerpoint)/iu.test(prompt)) return;
+  if (!chartWord.test(prompt)) return comparisonBrief(prompt);
   const text = prompt
     .normalize('NFKC')
     .trim()
@@ -81,6 +141,7 @@ export function chartReview(command: string, figures?: FigureBrief): ChartSource
     Boolean(figures && command.includes('总' + figures.metric));
   const requested = /总(人数|金额|收入|销售额|成本|营收)/u.exec(command)?.[1];
   const actions =
+    figures?.includeActions === true ||
     /(?:行动|改进|优化|后续|下一步|提供|给出|附上|给)建议|行动计划|下一步行动|建议[。!\s]*$/u.test(command);
   return figures || total || actions ? { total, actions, requested } : undefined;
 }
@@ -205,6 +266,12 @@ export function figureReport(
   const notes = [source, labels.map((_, i) => point(i)).join('、'), total, comparison, contribution]
     .filter(Boolean)
     .join('\n');
+  const growth = percent && /(?:同比|环比)增速$/u.test(metric);
+  const describe = (index: number) =>
+    labels[index] +
+    metric.slice(0, -2) +
+    (values[index] < 0 ? '下降 ' : values[index] > 0 ? '增长 ' : '持平 ') +
+    cells[index].replace(/^-/u, '');
   const before: ReportPage[] = [];
   const after: ReportPage[] = [];
   const extra =
@@ -217,42 +284,71 @@ export function figureReport(
     );
   const overview = extra > Number(review.actions);
   if (overview) {
-    const bullets = tied
-      ? [comparison, '共比较 ' + labels.length + ' 项，最高与最低值相同。']
-      : ['最高为' + point(high), '最低为' + point(low), comparison, ...(contribution ? [contribution] : [])];
-    before.push({ title: total || metric + '对比', bullets, notes, source });
+    const bullets =
+      growth && labels.length <= 4
+        ? [...labels.map((_, index) => describe(index)), comparison]
+        : tied
+          ? [comparison, '共比较 ' + labels.length + ' 项，最高与最低值相同。']
+          : [
+              '最高为' + point(high),
+              '最低为' + point(low),
+              comparison,
+              ...(contribution ? [contribution] : [])
+            ];
+    const opening = tied
+      ? comparison + '。'
+      : labels[high] + '的' + metric + '比' + labels[low] + '高 ' + spread + '。';
+    before.push({ title: total || metric + '对比', bullets, notes: opening + '\n' + notes, source });
   }
   if (review.actions) {
     const highest = labels[high],
       lowest = labels[low];
     const sales = /销售额|营收|收入|成交额|回款/u.test(metric);
-    const bullets = tied
+    const reference = metric.endsWith('同比增速') ? '去年同期' : '上一期';
+    const bullets = growth
       ? [
-          '核对各项统计范围与时间区间是否一致。',
-          '按相同口径补充上一期数据，比较变化。',
-          '先核对样本量，再决定是否调整投入。'
+          '补齐各项本期和' + reference + '的' + metric.slice(0, -4) + '，核对统计范围。',
+          '用两期差额除以' + reference + '数值，复核增速。基数为零时单独说明。',
+          '先比较基数和绝对变化量，再查明差异来自哪些细项。'
         ]
-      : sales
+      : /预算/u.test(metric)
         ? [
-            '对照' + highest + '与' + lowest + '的订单明细，核对退单和跨期入账。',
-            '拆分订单量与平均订单金额，判断哪项对差额影响更大。',
-            '若差距集中在订单量，先比较有效线索和成交转化。'
+            '先核对各项预算覆盖的期间和费用范围。',
+            '按费用类别列出预算、已用金额和待支付金额。',
+            '确认未结合同的付款安排后，再评估是否需要调配资金。'
           ]
-        : percent
+        : tied
           ? [
-              '为' + highest + '和' + lowest + '补齐分子、分母和样本量。',
-              '按相同样本范围复算，检查差距是否仍为 ' + spread + '。',
-              '确认差异后，再按来源分组定位影响最大的环节。'
+              '核对各项统计范围与时间区间是否一致。',
+              '按相同口径补充上一期数据，比较变化。',
+              '先核对样本量，再决定是否调整投入。'
             ]
-          : [
-              '核对' + highest + '和' + lowest + '的统计范围，排查漏记或重复。',
-              '按相同口径补充上期数据，判断差距是否持续。',
-              '优先检查变化最大的明细，再决定是否调整。'
-            ];
+          : sales
+            ? [
+                '对照' + highest + '与' + lowest + '的订单明细，核对退单和跨期入账。',
+                '拆分订单量与平均订单金额，判断哪项对差额影响更大。',
+                '若差距集中在订单量，先比较有效线索和成交转化。'
+              ]
+            : percent
+              ? [
+                  '为' + highest + '和' + lowest + '补齐分子、分母和样本量。',
+                  '按相同样本范围复算，检查差距是否仍为 ' + spread + '。',
+                  '确认差异后，再按来源分组定位影响最大的环节。'
+                ]
+              : [
+                  '核对' + highest + '和' + lowest + '的统计范围，排查漏记或重复。',
+                  '按相同口径补充上期数据，判断差距是否持续。',
+                  '优先检查变化最大的明细，再决定是否调整。'
+                ];
     after.push({
       title: '下一步行动建议',
       bullets,
-      notes: notes + '\n这些是待验证的建议，现有数据不能证明差异原因。',
+      notes:
+        (!growth && /预算/u.test(metric)
+          ? '请各负责人说明哪些款项已经承诺但还未支付。仅凭预算额度无法判断是否超支。'
+          : '请大家确认还需要哪些记录才能解释数据。') +
+        '\n' +
+        notes,
       source
     });
   }

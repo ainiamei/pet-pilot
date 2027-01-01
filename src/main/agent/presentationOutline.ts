@@ -5,6 +5,7 @@ import type { DocumentSource, SourceRequest } from './presentationSources';
 import { isFailoverWorthyError } from './costAndFailover';
 import { containsMemorySecret } from '../memory/memoryEngine';
 import { presentationLineCount as lines } from '../export/presentationLines';
+import { presentationFacts } from './presentationFacts';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
 
 interface Passage {
@@ -311,5 +312,14 @@ export async function outlineDocuments(
   const missing = request.locks.find((lock) => !visible.some((text) => text.includes(lock)));
   if (missing) throw Error('正文未能核对指定保留的「' + missing + '」，请检查资料或页数。');
   if (missingFigure(prompt, visible)) throw Error('附件与要求中的金额、比例或上下限不符，请核对后重试。');
+  const facts = presentationFacts(prompt);
+  for (const page of [{ title, bullets: [] }, ...slides]) {
+    for (const line of [page.title, ...page.bullets]) {
+      const issue = facts.check(line, { heading: page.title, verbatim: true });
+      if (issue) throw Error('附件与要求不符。' + issue);
+    }
+  }
+  const absent = facts.missing();
+  if (absent) throw Error(absent);
   return { title, slides, response, kept, total: all.length, offlineFallback };
 }

@@ -257,6 +257,13 @@ module.exports = ({
           assert.equal(tools.length, 0);
           assert(messages.some((m) => m.content.includes('共 5 页')));
           assert.match(messages.at(-1).content, /自我介绍、项目举例和如何反问面试官/);
+          assert.deepEqual(
+            messages
+              .at(-1)
+              .content.split('\n')
+              .filter((line) => line.startsWith('## ')),
+            ['## 自我介绍', '## 项目举例', '## 反问面试官', '## 行动清单']
+          );
           return response(plan).replace('反问面试官', '候选人提问');
         },
         (messages, tools) => {

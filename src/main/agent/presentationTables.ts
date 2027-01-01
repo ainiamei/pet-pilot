@@ -338,7 +338,14 @@ function buildChartOutline(inputs: TableSource[], request: SourceRequest, count?
         bullets: extremes(chart),
         chart,
         source: '来源：' + (ref.length <= 56 ? ref : '详见备注'),
-        notes: [ref, derived ? formulaText(derived.formula) : chart.name, ...notes].join('\n')
+        notes: [
+          ...(request.figures
+            ? ['请对照图中的' + chart.name + '，确认各项数据的统计期间和范围是否一致。']
+            : []),
+          ref,
+          derived ? formulaText(derived.formula) : chart.name,
+          ...notes
+        ].join('\n')
       });
     }
   }

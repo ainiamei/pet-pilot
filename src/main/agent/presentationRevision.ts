@@ -8,6 +8,7 @@ import { type OfficePatchGuard, readPresentation } from '../office/officeFile';
 import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
 import { pageCount, presentationCall, presentationName, type PresentationWriter } from './presentationTurn';
+import { presentationFacts } from './presentationFacts';
 import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
 import type { LLMStreamResult } from './modelRouter';
 import { revisedChartSource } from './chartText';
@@ -348,10 +349,11 @@ async function editsFor(
       for (const [i, row] of body.entries()) {
         if (approved.has(i)) continue;
         const to = lines[i];
+        const facts = presentationFacts(row.from);
         const issue =
           to.length < 2 || to.length > Math.max(64, row.from.length) || /[<>]/.test(to)
             ? '正文格式或长度异常'
-            : rewriteIssue(row.from, to, instruction.locked);
+            : (rewriteIssue(row.from, to, instruction.locked) ?? facts.check(to) ?? facts.missing());
         if (issue) issues.push('第 ' + (i + 1) + ' 条：' + issue);
         else if (row.from !== to && (!shorten || to.length <= row.from.length)) approved.set(i, to);
       }

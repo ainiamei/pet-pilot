@@ -39,6 +39,27 @@ function bound(prefix: string) {
   return '预估';
 }
 
+// Retain the local context of each measurement. Page counts, time limits and
+// dates are handled separately by the presentation planner and reviewer.
+const quantity =
+  decimal + scale + '(?:台|套|辆|名|人(?!民币)|户|件|箱|吨|公斤|千克|公里|单(?!位)|笔|kg\\b|km\\b)';
+const withUnits = new RegExp('[+\\-]?(?:' + quantified + '|' + quantity + ')', 'giu');
+
+export function* measurements(text: string) {
+  const value = normalized(text);
+  let start = 0;
+  for (const match of value.matchAll(withUnits)) {
+    const prefix =
+      value
+        .slice(start, match.index)
+        .split(/[,;。!?、\n]/u)
+        .at(-1) ?? '';
+    const figure = match[0];
+    start = match.index + figure.length;
+    yield { prefix, figure, limit: bound(prefix) };
+  }
+}
+
 function measuredValues(text: string) {
   const value = normalized(text);
   return Array.from(value.matchAll(new RegExp('[+\\-]?' + quantified, 'giu')), (m) => ({

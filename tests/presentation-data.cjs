@@ -844,6 +844,87 @@ module.exports = ({
     }
   });
 
+  test('6. matching subject and unit statements become a local editable comparison without a model', async ({
+    browser
+  }) => {
+    for (const [input, labels, values, difference, count] of [
+      [
+        '帮我制作一份 4 页的区域预算汇报 PPT，附演讲者备注。华东预算为120万元，华北预算为80万元。',
+        ['华东', '华北'],
+        [120, 80],
+        /40\s*万元/,
+        4
+      ],
+      [
+        '做一份三页的工厂产量对比演示文稿。甲厂产量为350件，乙厂产量为100件，丙厂产量为520件。',
+        ['甲厂', '乙厂', '丙厂'],
+        [350, 100, 520],
+        /420\s*件/,
+        3
+      ],
+      [
+        '制作一份 4 页的渠道复盘 PPT，附演讲者备注。线上成交额同比增长12%，线下成交额同比下降6%。',
+        ['线上', '线下'],
+        [0.12, -0.06],
+        /线上成交额同比增长\s*12%.*线下成交额同比下降\s*6%.*18\s*个百分点/,
+        4
+      ],
+      [
+        '做3页的区域产量对比PPT。东区产量环比降低2.5%，西区产量环比增加1.5%。',
+        ['东区', '西区'],
+        [-0.025, 0.015],
+        /东区产量环比下降\s*2\.5%.*西区产量环比增长\s*1\.5%.*4\.0\s*个百分点/,
+        3
+      ],
+      [
+        '做3页的商品转化率汇报PPT。甲组转化率3.2%，乙组转化率5%。',
+        ['甲组', '乙组'],
+        [0.032, 0.05],
+        /1\.8\s*个百分点/,
+        3
+      ]
+    ]) {
+      const task = orchestrate(browser, [], { workspace: folder() });
+      const result = (await task.run('auto', input)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.equal(result.usage?.totalTokens ?? 0, 0);
+      assert.equal(result.toolCalls.length, 1);
+      const [file] = result.artifacts;
+      const { slides } = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(slides.length, count);
+      const series = slides.find((p) => p.chart)?.chart;
+      assert.deepEqual(series.labels, labels);
+      assert.deepEqual(series.values, values);
+      assert.match(slides[1].paragraphs.join(' '), difference);
+      assert(slides.slice(1).every((s) => s.notes));
+      assert.match(slides.find((s) => s.chart).notes, /请对照图中/);
+      if (input.includes('预算')) assert.match(slides[3].notes, /无法判断是否超支/);
+      if (input.includes('同比')) assert.match(slides[3].paragraphs.join(' '), /去年同期/);
+      assert.doesNotMatch(JSON.stringify(slides), /实际支出|进度符合预期|修正|检查发现问题/);
+    }
+  });
+  test('6. comparison inference must not discard conditions, actions, unit changes or a second metric', () => {
+    const req = { outputs: [], effects: [], preserve: [], minimumOutputs: 0 };
+    for (const conditions of [
+      '甲组预算同比下降2%，乙组预算环比增长3%',
+      '甲组预算同比下降-2%，乙组预算同比增长3%',
+      '甲组预算同比下降2%，乙组预算同比增长3万元',
+      '甲组预算同比下降2%，乙组预算3%',
+      '甲组预算20万元，乙组预算为40元',
+      '甲组预算20万元，乙组收入40万元',
+      '甲组预算20万元，乙组预算上限40万元',
+      '甲组预算20万元，乙组预算40万元。解释差异原因',
+      '甲组预算20万元，乙组预算40万元，另存一份报告',
+      '甲组预算20万元，乙组计划预算40万元',
+      '甲组预算20万元，甲组预算40万元'
+    ]) {
+      assert(
+        !presentationRequest('制作一份4页的预算汇报PPT。' + conditions, req)?.sources?.chart,
+        conditions
+      );
+    }
+  });
+
   const figuresRequest =
     '给管理层做一份 4 页的区域销售复盘 PPT，包含可编辑柱状图、总销售额和行动建议。各区销售额：华东 120 万元，华南 85 万元，华北 95 万元。';
   test('6. spoken category figures become an editable presentation with a checked sum and scoped recommendations', async ({

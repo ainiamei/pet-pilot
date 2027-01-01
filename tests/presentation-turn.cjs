@@ -1151,6 +1151,22 @@ module.exports = ({
     await assert.rejects(verifyPresentationPages(broken, pages), /文本框重叠/);
   });
 
+  test('6. verbatim attachment claims must match the requested owners and allow other source figures', async () => {
+    const fromRows = (rows) =>
+      outlineDocuments(
+        [{ kind: 'text', name: '费用.txt', body: rows.concat('另有运输支出30万元。').join('\n') }],
+        { files: [], locks: [], localOnly: true },
+        '按附件提炼成 2 页 PPT。设计预算为40万元，采购预算为50万元。',
+        2,
+        async () => assert.fail('unexpected request'),
+        () => {}
+      );
+    await assert.rejects(fromRows(['设计预算为50万元。', '采购预算为40万元。']), /附件与要求不符/);
+    const rows = ['采购预算为50万元。', '设计预算为40万元。'];
+    const deck = await fromRows(rows);
+    assert.deepEqual(deck.slides[0].bullets, [...rows, '另有运输支出30万元。']);
+  });
+
   test('6. only source sentence IDs can influence selection, never generated text or other pages', async () => {
     const rows = Array.from({ length: 10 }, (_, i) => '班组' + (i + 1) + '核对记录。');
     const deck = await outlineDocuments(
@@ -1496,6 +1512,205 @@ module.exports = ({
       else assert(!fs.existsSync(output));
       if (scenario === 'raced') assert(fs.existsSync(src + '.bak'));
     }
+  });
+  const factDeck = (lines, note = '请对照业务记录逐项确认。') =>
+    text
+      .replace('- 华东区域如期交付\n- 华北区域等待验收', lines.map((line) => '- ' + line).join('\n'))
+      .replace('说明验收责任人', note)
+      .replace('## 下月安排', '> 请仓库负责人说明调拨条件。\n## 下月安排') + '\n> 请经办人汇报跟进情况。';
+  test('6. crossed owners, metrics, direction and acceptance status trigger page-only repair', async ({
+    browser
+  }) => {
+    for (const [brief, wrong, correct] of [
+      [
+        '甲厂预算为1,200万元，乙厂预算为800万元。',
+        ['甲厂预算为800万元', '乙厂预算为1200万元'],
+        ['乙厂的预算为800万元', '甲厂预算为1,200万元']
+      ],
+      [
+        '北区收入300万元，北区成本100万元。',
+        ['北区成本300万元', '北区收入100万元'],
+        ['北区成本100万元', '北区营收300万元']
+      ],
+      [
+        '线上成交额同比增长12%，线下成交额同比下降6%。',
+        ['线上成交额同比下降12%', '线下成交额同比增长6%'],
+        ['线上成交额同比上升12%', '线下成交额同比下滑6%']
+      ],
+      [
+        '甲厂已通过验收，乙厂尚未通过验收。',
+        ['甲厂未通过验收', '乙厂已通过验收'],
+        ['甲厂验收已通过', '乙厂未通过验收']
+      ],
+      [
+        '东区计划交付90台，西区计划交付60台。',
+        ['东区已交付90台', '西区已交付60台'],
+        ['东区计划交付90台', '西区计划交付60台']
+      ]
+    ]) {
+      const workspace = folder();
+      let attempts = 0;
+      const task = orchestrate(
+        browser,
+        [
+          factDeck(wrong),
+          (messages, tools) => {
+            attempts++;
+            assert.deepEqual(tools, []);
+            assert.deepEqual(fs.readdirSync(workspace), []);
+            assert.match(messages.at(-1).content, /只重写第 2 页「交付进度」/);
+            // A full reply must not replace an already accepted, unrelated page.
+            return factDeck(correct).replace('仓库可优先调拨现货', '不该改动的正文');
+          }
+        ],
+        { workspace }
+      );
+      const result = (await task.run('auto', prompt + brief)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.equal(attempts, 1);
+      assert.equal(result.toolCalls.length, 1);
+      const file = result.artifacts[0];
+      const page = await inspectOfficeFile(file, { slide: 2 });
+      assert.deepEqual(
+        page.paragraphs.slice(1, 3).map((p) => p.text),
+        correct
+      );
+      const other = await inspectOfficeFile(file, { slide: 3 });
+      assert(other.paragraphs.some((p) => p.text === '仓库可优先调拨现货'));
+    }
+  });
+  test('6. distinguish proposed causes and sources from the explanations supplied by the user', async ({
+    browser
+  }) => {
+    const facts = ['电商成交额同比增长12%', '门店成交额同比下降6%'];
+    const deck = factDeck(
+      [...facts, '主要得益于促销活动', '受商圈客流变化影响', '部分区域门店客流减少明显'],
+      '电商数据来源于促销平台。\n> 用户在线购买习惯持续增强。\n> 增长主要源自新增用户贡献及复购率提升。\n> 线上增长依赖新客，需关注老客留存。'
+    );
+    const task = orchestrate(browser, [deck], { workspace: folder() });
+    const result = (await task.run('auto', prompt + facts.join('，') + '，受商圈客流变化影响。')).messages.at(
+      -1
+    );
+    assert.equal(result.runStatus, 'completed', result.content);
+    const file = result.artifacts[0];
+    const page = await inspectOfficeFile(file, { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 6).map((p) => p.text),
+      [
+        ...facts,
+        '待验证假设 · 主要得益于促销活动',
+        '受商圈客流变化影响',
+        '待核实趋势 · 部分区域门店客流减少明显'
+      ]
+    );
+    const doc = await JSZip.loadAsync(fs.readFileSync(file));
+    const note = await doc.file('ppt/notesSlides/notesSlide2.xml').async('string');
+    assert.match(note, /待核实来源 · 电商数据来源于促销平台/);
+    assert.match(note, /待核实趋势 · 用户在线购买习惯持续增强/);
+    assert.match(note, /待验证假设 · 增长主要源自新增用户贡献/);
+    assert.match(note, /待验证假设 · 线上增长依赖新客/);
+    assert.match(result.content, /仍需用业务记录核实/);
+  });
+  test('6. editorial feedback must never become an audience-facing claim', async ({ browser }) => {
+    const workspace = folder();
+    const good = ['南部预算为120万元', '北部预算为70万元'];
+    const bad = factDeck(['南部预算为70万元', '北部预算为120万元']);
+    const task = orchestrate(
+      browser,
+      [
+        bad,
+        factDeck([...good, '需核对对象、指标、数值和状态。']),
+        factDeck([...good, '列出待核对的费用记录'])
+      ],
+      { workspace }
+    );
+    const result = (await task.run('auto', prompt + good.join('，') + '。')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 4).map((p) => p.text),
+      [...good, '列出待核对的费用记录']
+    );
+  });
+  test('6. figures in speaker notes cannot manufacture actual shipments, inventory or visible coverage', async ({
+    browser
+  }) => {
+    const required = ['甲组计划交付90台', '乙组计划交付60台'];
+    const input = prompt + '附演讲者备注。' + required.join('，') + '。';
+    const workspace = folder();
+    const task = orchestrate(
+      browser,
+      [
+        factDeck(required, '甲组已交付90台，乙组已交付60台。'),
+        (messages) => {
+          assert.match(messages.at(-1).content, /第 2 页/);
+          assert.doesNotMatch(messages.at(-1).content, /已交付|第 3 页/);
+          return '第 2 页：另外还有48台现货。';
+        },
+        (messages) => {
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          assert.doesNotMatch(messages.at(-1).content, /48台|已交付/);
+          return '第 2 页：请确认两组的计划交付安排。';
+        }
+      ],
+      { workspace }
+    );
+    const result = (await task.run('auto', input)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const doc = await JSZip.loadAsync(fs.readFileSync(result.artifacts[0]));
+    const note = await doc.file('ppt/notesSlides/notesSlide2.xml').async('string');
+    assert.match(note, /请确认两组的计划交付安排/);
+    assert.doesNotMatch(note, /48台|已交付/);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 3).map((p) => p.text),
+      required
+    );
+  });
+  test('6. equal figures need both owners in view and contradictions never reach the writer', async ({
+    browser
+  }) => {
+    const input = prompt + '南部收入75万元，东部收入75万元。';
+    for (const lines of [
+      ['南部收入75万元', '对照原始记录核对来源'],
+      ['南部收入75万元', '东部收入75万元', '东部支出75万元'],
+      ['南部收入75万元', '东部收入75万元', '东部收入增长75万元'],
+      ['南部收入75万元', '东部收入75万元', '各地的实际支出均与各自预算持平']
+    ]) {
+      const workspace = folder();
+      const bad = factDeck(lines, '东部收入75万元。');
+      const task = orchestrate(browser, [bad, bad, bad], { workspace });
+      const result = (await task.run('auto', input)).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed', result.content);
+      assert(!result.artifacts?.length);
+      assert.equal(result.toolCalls.length, 0);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+  });
+  test('6. a rewrite cannot change an owner or reverse growth with the same values', async ({ browser }) => {
+    const workspace = folder();
+    const lines = ['线上收入同比增长12%', '线下收入同比下降6%'];
+    const input = prompt + lines.join('，') + '。';
+    const task = orchestrate(
+      browser,
+      [
+        factDeck(lines.map((s) => '本次' + s + '。')),
+        '线下收入同比增长12%\n线下收入同比增长6%',
+        lines.join('\n')
+      ],
+      { workspace }
+    );
+    const first = (await task.run('auto', input)).messages.at(-1);
+    assert.equal(first.runStatus, 'completed', first.content);
+    const original = fs.readFileSync(first.artifacts[0]);
+    const result = (await task.run('auto', '把第 2 页正文改得更简洁')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 3).map((p) => p.text),
+      lines
+    );
+    assert(original.equals(fs.readFileSync(first.artifacts[0])));
   });
   test('6. a rewrite must repair lost owners, qualifications and release conditions before a single write', async ({
     browser
