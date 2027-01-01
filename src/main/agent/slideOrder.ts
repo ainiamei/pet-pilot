@@ -1,7 +1,7 @@
 import type { ChartSource, SlideDeck } from '../../shared/presentation';
 import type { SlideChoices } from './slideChoices';
 
-type Address = number | 'last' | { title: string };
+type Address = number | 'cover' | 'last' | { title: string };
 export type SlideOrderEdit =
   | { kind: 'order'; action: 'move' | 'swap'; from: Address; to: Address; relative?: 'before' | 'after' }
   | { kind: 'order'; action: 'list'; pages: number[] };
@@ -11,7 +11,7 @@ const page =
 const move = new RegExp(
   '^(?:把|将)?' +
     page +
-    '(?:挪|移|移动|调整|放|调|排|拖|提前|后移|前移)(?:到|至|在)' +
+    '(?:挪|移|移动|调整|放|调|排|拖|提前|后移|前移)(?:到|至|在|回到?)' +
     page +
     '(之?前|之?后|前面|后面)?$',
   'u'
@@ -33,7 +33,8 @@ function address(text: string, count: (value: string) => number | undefined): Ad
   const title = /^[「“"](.+?)[」”"]/u.exec(text);
   if (title) return { title: title[1] };
   if (/^(?:最后一页|末页|尾页)$/u.test(text)) return 'last';
-  if (text === '封面' || text === '首页') return 1;
+  if (text === '封面') return 'cover';
+  if (text === '首页') return 1;
   const n = count(text);
   return n && n > 0 ? n : 0;
 }
@@ -108,6 +109,11 @@ export function resolveSlideOrder(edit: SlideOrderEdit, deck: SlideDeck, choices
   const resolve = (target: Address) => {
     if (typeof target === 'number') return target;
     if (target === 'last') return total;
+    if (target === 'cover') {
+      const covers = deck.slides.flatMap((slide, i) => (slide.editing?.cover ? [i + 1] : []));
+      if (covers.length > 1) throw Error('多页都像是封面，请直接指定页码。');
+      return covers[0] ?? 1;
+    }
     const matches = deck.slides.flatMap((slide, i) => {
       const title = slide.paragraphs[(slide.editing?.title ?? 1) - 1]?.normalize('NFKC').replace(/\s/gu, '');
       if (!title) return [];

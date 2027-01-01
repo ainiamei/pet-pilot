@@ -120,6 +120,7 @@ export async function writePresentation(options: {
   expectedSlideCount?: number;
   presentationDesign?: PresentationDesign;
   series?: Array<SlideSeries | undefined>;
+  pageOrder?: readonly number[];
   signal?: AbortSignal;
 }): Promise<number> {
   const title = options.title.trim() || '演示文稿';
@@ -186,16 +187,21 @@ export async function writePresentation(options: {
   const staging = `${options.outputPath}.${randomUUID()}.pptx`;
   try {
     const data = pages.flatMap(page => page.chart ? [page.chart] : []);
-    if (data.length) await writeChartFile(deck, staging, data);
+    if (options.pageOrder && (!data.length || options.charts?.length || totalSlides !== options.pageOrder.length))
+      throw Error('图表页数与调整后的页序不一致。');
+    if (data.length) await writeChartFile(deck, staging, data, options.pageOrder);
     else await deck.writeFile({ fileName: staging, compression: true });
     options.signal?.throwIfAborted();
     const inspection = await inspectOfficeDelivery(staging);
-    await verifyPresentationPages(staging, [
-      { text: [title, options.subtitle?.trim() || ''] },
-      ...pages.map((page, index) => ({
-        text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(index + 2).padStart(2, '0')], notes: page.notes, chart: page.chart
-      }))
-    ]);
+    const order = options.pageOrder ?? Array.from({ length: pages.length + 1 }, (_, i) => i + 1);
+    await verifyPresentationPages(staging, order.map((original, i) => {
+      if (original === 1) return { text: [title, options.subtitle?.trim() || ''] };
+      const page = pages[original - 2];
+      return {
+        text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(i + 1).padStart(2, '0')],
+        notes: page.notes, chart: page.chart
+      };
+    }), options.pageOrder);
     if (inspection.pages.length !== totalSlides ||
         inspection.pages.some(page => page.outsideCanvas || !page.textBlocks)) {
       throw new Error('PowerPoint 回读发现正文缺失、页数不符或文字超出页面，未交付文件。');

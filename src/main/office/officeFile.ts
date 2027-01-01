@@ -421,12 +421,13 @@ async function linkedSeries(zip: JSZip, file: string, slide: Document, width: nu
 }
 
 /** Each new chart has its own linked workbook. Part IDs can span multiple exports. */
-export async function prepareChartWorkbooks(zip: JSZip) {
+export async function prepareChartWorkbooks(zip: JSZip, pageOrder?: readonly number[]) {
   const file = 'ppt/presentation.xml';
   const doc = await readXml(zip, file, 'presentation');
   const size = nodes(doc, 'sldSz')[0];
   const sheets: string[] = [];
-  for (const member of await parts(zip, file, doc, 'sldId', 'slide')) {
+  const members = await parts(zip, file, doc, 'sldId', 'slide');
+  for (const member of members) {
     const slide = await readXml(zip, member.file, 'sld');
     const link = await linkedSeries(zip, member.file, slide,
       Number(size?.getAttribute('cx')), Number(size?.getAttribute('cy')));
@@ -452,6 +453,12 @@ export async function prepareChartWorkbooks(zip: JSZip) {
       labels.insertBefore(override, first);
     }
     zip.file(link.file, serialize.serializeToString(link.xml));
+  }
+  // Link each workbook in creation order before changing presentation order.
+  if (pageOrder) {
+    const changed = new Map<string, Document>();
+    await reorderSlides(zip, doc, members, pageOrder, readXml, changed);
+    for (const [part, xml] of changed) zip.file(part, serialize.serializeToString(xml));
   }
   return sheets;
 }
@@ -554,11 +561,17 @@ export async function readPresentation(file: string, snapshot: Buffer, inspectCh
 }
 
 /** Check the exporter’s own numbered PPTX parts before publishing the file. */
-export async function verifyPresentationPages(file: string, pages: { text: string[]; notes?: string; chart?: SlideSeries }[]) {
+export async function verifyPresentationPages(
+  file: string, pages: { text: string[]; notes?: string; chart?: SlideSeries }[], pageOrder?: readonly number[]
+) {
   const { format, zip, members, doc } = await openPackage(file);
   const size = nodes(doc, 'sldSz')[0];
   const linkedBooks = new Set<string>();
   if (format !== 'pptx' || members.length < pages.length) throw new Error('PowerPoint 页面缺失。');
+  if (pageOrder && (members.length !== pageOrder.length || members.length !== pages.length ||
+      new Set(pageOrder).size !== members.length ||
+      members.some((member, i) => member.file !== 'ppt/slides/slide' + pageOrder[i] + '.xml')))
+    throw Error('PowerPoint 页序与原始图表不一致。');
   const normalized = (text: string) => text.replace(/\s+/gu, '');
   const extract = (part: Document) => normalized(paragraphs(part, 'pptx')
     .flatMap(node => paragraphText(node).map(text => text.textContent ?? '')).join(''));
@@ -614,7 +627,15 @@ export async function verifyPresentationPages(file: string, pages: { text: strin
       throw new Error(`PowerPoint 第 ${index + 1} 页文本框重叠。`);
     }
     if (page.notes?.trim()) {
-      const notes = extract(await readXml(zip, `ppt/notesSlides/notesSlide${index + 1}.xml`, 'notes'));
+      const part = pageOrder?.[index] ?? index + 1;
+      const noteFile = `ppt/notesSlides/notesSlide${part}.xml`;
+      const refs = nodes(await readXml(zip, `ppt/slides/_rels/slide${part}.xml.rels`, 'Relationships'), 'Relationship')
+        .filter((ref) => ref.getAttribute('Type')?.endsWith('/notesSlide'));
+      const target = refs[0]?.getAttribute('Target');
+      if (refs.length !== 1 || !target || refs[0].getAttribute('TargetMode') ||
+          path.posix.resolve('/ppt/slides', target) !== '/' + noteFile)
+        throw Error('PowerPoint 演讲备注与页面对应关系不符。');
+      const notes = extract(await readXml(zip, noteFile, 'notes'));
       if (!notes.includes(normalized(page.notes))) throw new Error(`PowerPoint 第 ${index + 1} 页缺少演讲备注。`);
     }
   }

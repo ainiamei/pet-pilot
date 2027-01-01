@@ -1148,24 +1148,13 @@ export class PresentationTurn {
         progress('正在按原始表格核对分类、数值和单位…');
         const tables = chartInputs(materials.request, materials.tables);
         const draft = chartOutline(tables, materials.request, count);
-        const pageOrder = materials.request.revision?.pageOrder;
-        if (pageOrder) {
-          const total = draft.slides.length + 1;
-          if (
-            pageOrder[0] !== 1 ||
-            pageOrder.length !== total ||
-            new Set(pageOrder).size !== total ||
-            pageOrder.some((n) => !Number.isInteger(n) || n < 1 || n > total)
-          )
-            throw Error('新版图表无法与手动调整的页序逐页对应，请先恢复原始页序再调整图表。');
-          const sorted = pageOrder.slice(1).map((n) => draft.slides[n - 2]);
-          draft.slides.splice(0, draft.slides.length, ...sorted);
-        }
         const charts = draft.slides.filter((slide) => slide.chart).length;
         draft.subtitle ??= charts + ' 张图表  /  ' + draft.points + ' 个数据点';
         if (materials.request.chartText) {
-          progress('正在核对修订稿的标题和正文，更新相关数值…');
-          materials.textEdits = await restoreChartText(materials.request.chartText, draft);
+          progress('正在核对原稿的页序和文字，更新相关数值…');
+          const restored = await restoreChartText(materials.request.chartText, draft);
+          materials.textEdits = restored.edits;
+          materials.pageOrder = restored.order;
           materials.verify();
           verifyChartLocks(draft, materials.request.locks);
         }
@@ -1176,6 +1165,7 @@ export class PresentationTurn {
         materials.series = draft.slides.map((s) => s.chart);
         this.materialSummary =
           (materials.request.revision ? '已另存新稿，原稿已保留。' : '') +
+          (materials.pageOrder ? '已按调整后的页序核对图表和封面。' : '') +
           (materials.textEdits?.length ? '已保留 ' + materials.textEdits.length + ' 处手动修改。' : '') +
           draft.selectionSummary +
           (draft.recalculated ? '已在本机重算 ' + draft.recalculated + ' 个图表公式单元格。' : '') +

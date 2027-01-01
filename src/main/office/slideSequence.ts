@@ -45,7 +45,6 @@ export function updateFolio(doc: Document, before: number, after: number, total:
 export function layoutSequence(members: { file: string }[]) {
   const order = members.map(({ file }) => Number(/^ppt\/slides\/slide(\d+)\.xml$/u.exec(file)?.[1]));
   if (
-    order[0] === 1 &&
     new Set(order).size === members.length &&
     order.every((n) => Number.isInteger(n) && n >= 1 && n <= members.length) &&
     order.some((n, i) => n !== i + 1)

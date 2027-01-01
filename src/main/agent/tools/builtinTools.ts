@@ -2254,6 +2254,7 @@ export async function executeBuiltinTool(
         expectedSlideCount: ctx.expectedSlideCount,
         presentationDesign: ctx.presentationDesign,
         series: ctx.slideDocuments?.series,
+        pageOrder: ctx.slideDocuments?.pageOrder,
         signal: ctx.signal,
         outputPath: finalPath
       });

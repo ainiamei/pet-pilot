@@ -195,6 +195,12 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
     return buildChartOutline(inputs, request, count);
   } catch (error) {
     // A valid replacement can still invalidate a dependent formula or chart (e.g. division by zero).
+    if (request.revision?.resizeFrom && error instanceof Error)
+      throw new ChartCorrectionIssue(
+        request.revision.resizeFrom,
+        error.message,
+        '请调整页数或图表范围后重试。'
+      );
     if (!request.corrections?.current || !(error instanceof Error)) throw error;
     throw new ChartCorrectionIssue(request.corrections.sourceId, error.message);
   }
@@ -260,10 +266,17 @@ function buildChartOutline(inputs: TableSource[], request: SourceRequest, count?
     : undefined;
   if (report) slides.push(...report.before);
   else if (metrics.length <= 5 && (count === undefined ? metrics.length > 1 : count > chartPages + 1)) {
-    const bullets = metrics.map(({ series, time }) => {
+    const bullets = metrics.flatMap(({ series, time }) => {
+      const header = series.name + ' · ' + series.values.length + ' 个数据点';
       if (time) {
         const { labels, values, format } = series;
         const last = values.length - 1;
+        if (metrics.length === 1)
+          return [
+            header,
+            '期初 · ' + labels[0] + ' 为 ' + chartValue(values[0], format),
+            '期末 · ' + labels[last] + ' 为 ' + chartValue(values[last], format)
+          ];
         const trend = values[0] === values[last] ? '同为' : values[0] < values[last] ? '增至' : '降至';
         return (
           series.name +
@@ -279,13 +292,14 @@ function buildChartOutline(inputs: TableSource[], request: SourceRequest, count?
         );
       }
       const [a, b, c, d] = extremes(series);
+      if (metrics.length === 1) return [header, a + ' 为 ' + b, c + ' 为 ' + d];
       return series.name + '　' + a + ' ' + b + '　' + c + ' ' + d;
     });
     if (bullets.every((line) => Array.from(line).length <= 37))
       slides.push({
         title: metrics.every((m) => m.time) ? '期初与期末对比' : '指标概览',
         bullets,
-        source: '来源：各指标的明细和单元格位置见后页备注',
+        source: '来源：指标明细和单元格位置见图表页备注',
         notes: metrics.map((m) => m.series.name + ' · ' + m.source).join('\n')
       });
   }

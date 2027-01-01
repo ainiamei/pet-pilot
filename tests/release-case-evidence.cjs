@@ -78,6 +78,8 @@ const requiredEvidence = {
     'correctedChartsVerified',
     'correctedWindowVerified',
     'mixedRevisionVerified',
+    'slideOrderVerified',
+    'reflowAfterMove',
     'groundedQuestionVerified',
     'attachedChartVerified',
     'endpointLabelClear',

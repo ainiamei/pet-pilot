@@ -44,7 +44,7 @@ export interface SourceRequest {
   revision?: {
     origin: ChartSource['origin'];
     instruction?: ChartSource['instruction'];
-    pageOrder?: number[];
+    resizeFrom?: string;
     verify: () => void;
   };
   chat?: string | ChatMessage;
@@ -262,6 +262,7 @@ export class PresentationSources {
   readonly documents: DocumentSource[] = [];
   readonly tables: TableSource[] = [];
   series?: Array<SlideSeries | undefined>;
+  pageOrder?: number[];
   correctedCells?: string[];
   textEdits?: ChartSource['textEdits'];
   singleTable = false;

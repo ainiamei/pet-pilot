@@ -114,6 +114,7 @@ export function slideEditing(
   const titles: number[] = [];
   const named: number[] = [];
   let native = false;
+  let cover = false;
   for (const [i, node] of rows.entries()) {
     const body = parent(node);
     const shape = parent(body);
@@ -144,10 +145,11 @@ export function slideEditing(
     }
     paragraphs.push(number);
     if (i === 0 && /^Intovo Text \d{2}$/u.test(marker)) native = true;
+    if (i === 0 && /^Intovo Text (?:50|54)$/u.test(marker)) cover = true;
     if (placeholder === 'title' || placeholder === 'ctrTitle') titles.push(number);
     else if (!placeholder && /^(?:Title|标题|主标题)(?:\s+\d+)?$/iu.test(marker.trim())) named.push(number);
   }
   const candidates = titles.length ? titles : named;
   const title = candidates.length === 1 ? candidates[0] : !candidates.length && native ? 1 : undefined;
-  return { title, paragraphs, native, tables, groups: [...groups.values()] };
+  return { title, paragraphs, native, ...(cover && { cover }), tables, groups: [...groups.values()] };
 }

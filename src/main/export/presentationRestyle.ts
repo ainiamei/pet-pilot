@@ -13,12 +13,12 @@ export interface SlideArtwork {
   chart?: Document;
 }
 
-function content(page: SlideContent, index: number): PresentationPage {
+function content(page: SlideContent, position: number): PresentationPage {
   // Match the folio by position, not by text. A body point can itself be a
   // two-digit number or start with “来源”.
   const blocks = page.blocks.filter((block) => block.text);
   const number = blocks.pop();
-  if (number?.text !== String(index + 2).padStart(2, '0') || number.x < 0.85) throw Error(unsupported);
+  if (number?.text !== String(position).padStart(2, '0') || number.x < 0.85) throw Error(unsupported);
   const footer = blocks.at(-1);
   const source = footer && footer.y > 0.9 ? blocks.pop()?.text : undefined;
   const title = blocks.shift()?.text;
@@ -39,11 +39,11 @@ function signature(slide: Document) {
   return new XMLSerializer().serializeToString(slide.documentElement!);
 }
 
-function designOf(deck: SlideDeck) {
+function designOf(cover: SlideContent) {
   const candidates: PresentationDesign[] = ['night', 'guide', 'minimal', 'report'];
   return candidates.find((key) => {
     const palette = paletteFor(key);
-    return deck.slides[0].background === '#' + (key === 'night' ? palette.ink : palette.paper);
+    return cover.background === '#' + (key === 'night' ? palette.ink : palette.paper);
   });
 }
 
@@ -60,24 +60,29 @@ function fontOf(slide: Document) {
   return font;
 }
 
+// The cover is always the first part generated, but can be displayed anywhere.
+// Read the folio in display order and reconstruct layout neighbours in creation order.
+function layout(deck: SlideDeck, layoutOrder?: number[]) {
+  const order = layoutOrder ?? deck.slides.map((_, i) => i + 1);
+  const logical = order.map((_, i) => order.indexOf(i + 1));
+  const cover = logical[0];
+  const [title, subtitle] = deck.slides[cover].paragraphs;
+  const pages = logical.slice(1).map((i) => content(deck.slides[i], i + 1));
+  return { title, subtitle, pages, cover, logical, order };
+}
+
 async function render(
-  deck: SlideDeck,
-  pages: PresentationPage[],
+  source: ReturnType<typeof layout>,
   key: PresentationDesign,
   font: string,
   artwork: (Artwork | undefined)[],
-  onlySlide?: number,
-  layoutOrder?: number[]
+  onlySlide?: number
 ) {
-  const [title, subtitle] = deck.slides[0].paragraphs;
-  // Compose against the original neighbours, then apply the edited folio
-  // to the reference. Keep the strict XML comparison, including drawings.
-  const order = layoutOrder ?? deck.slides.map((_, i) => i + 1);
-  const logical = order.map((_, i) => order.indexOf(i + 1));
+  const { title, subtitle, pages, logical, order } = source;
   const presentation = composePresentation(
     title,
     subtitle,
-    logical.slice(1).map((i) => pages[i - 1]),
+    pages,
     key,
     font,
     logical.map((i) => artwork[i]),
@@ -115,20 +120,22 @@ export async function prepareDiagram(
   layoutOrder?: number[]
 ) {
   const slide = deck.slides[index];
-  if (!index || !slide?.editing?.native || slide.textOnly || artworkOf(xml) !== 'selection') return xml;
-  const page = content(slide, index - 1);
+  const original = layoutOrder?.[index] ?? index + 1;
+  if (original === 1 || !slide?.editing?.native || slide.textOnly || artworkOf(xml) !== 'selection')
+    return xml;
+  const page = content(slide, index + 1);
   const text = [page.title, ...page.points.flat()].join('\n');
   const diagramText = expected.slice(0, page.points.length + 1).join('\n');
   if (JSON.stringify(sheetArea(text)) === JSON.stringify(sheetArea(diagramText))) return xml;
-  const key = designOf(deck);
+  const source = layout(deck, layoutOrder);
+  const key = designOf(deck.slides[source.cover]);
   if (!key || deck.aspect !== 16 / 9 || deck.slides.length > 49 || slide.chart) throw Error(unsupported);
   const font = fontOf(xml);
-  const pages = deck.slides.slice(1).map(content);
   const artwork = deck.slides.map((_, i) => (i === index ? ('selection' as const) : undefined));
-  const reference = await render(deck, pages, key, font, artwork, index, layoutOrder);
+  const reference = await render(source, key, font, artwork, index);
   if (signature(await reference(index)) !== signature(xml)) throw Error(unsupported);
-  const updated = pages.map((item, i) => (i + 1 === index ? { ...item, diagramText } : item));
-  const next = await render(deck, updated, key, font, artwork, index, layoutOrder);
+  source.pages[original - 2].diagramText = diagramText;
+  const next = await render(source, key, font, artwork, index);
   return next(index);
 }
 
@@ -142,21 +149,23 @@ export function planRestyle(deck: SlideDeck, design: PresentationDesign) {
     deck.slides.some((s) => s.textOnly || !s.editing?.native)
   )
     throw Error(unsupported);
-  const original = designOf(deck);
-  if (!original) throw Error(unsupported);
-  const pages = deck.slides.slice(1).map(content);
-  const from = paletteFor(original);
+  let cover: number | undefined;
   const to = paletteFor(design);
   return {
     design,
     async apply(parts: SlideArtwork[], signal?: AbortSignal, layoutOrder?: number[]) {
-      const font = fontOf(parts[0].slide);
+      const source = layout(deck, layoutOrder);
+      cover = source.cover;
+      const original = designOf(deck.slides[cover]);
+      if (!original) throw Error(unsupported);
+      const from = paletteFor(original);
+      const font = fontOf(parts[cover].slide);
       // A title edit does not redraw the page. Reconstruct the original art
       // independently of the current wording, then compare every XML node.
       const artwork = parts.map(({ slide }) => artworkOf(slide));
       const draw = async (key: PresentationDesign) => {
         signal?.throwIfAborted();
-        const page = await render(deck, pages, key, font, artwork, undefined, layoutOrder);
+        const page = await render(source, key, font, artwork);
         return Promise.all(parts.map((_, i) => page(i)));
       };
       const reference = await draw(original);
@@ -179,7 +188,8 @@ export function planRestyle(deck: SlideDeck, design: PresentationDesign) {
       const ink = '#' + to.ink;
       if (
         copy.aspect !== deck.aspect ||
-        designOf(copy) !== design ||
+        cover === undefined ||
+        designOf(copy.slides[cover]) !== design ||
         copy.slides.some(
           (page, index) =>
             page.textOnly ||

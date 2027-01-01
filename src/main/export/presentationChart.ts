@@ -108,11 +108,16 @@ export function addChartPage(
 }
 
 /** The chart library serializes some zeroes as blank cells. Write typed Sheet1 data from the same source. */
-export async function writeChartFile(deck: PptxGenJS, file: string, charts: SlideSeries[]) {
+export async function writeChartFile(
+  deck: PptxGenJS,
+  file: string,
+  charts: SlideSeries[],
+  pageOrder?: readonly number[]
+) {
   const raw = await deck.write({ outputType: 'nodebuffer' });
   if (!Buffer.isBuffer(raw)) throw Error('无法写入图表文件。');
   const zip = await JSZip.loadAsync(raw);
-  const sheets = await prepareChartWorkbooks(zip);
+  const sheets = await prepareChartWorkbooks(zip, pageOrder);
   if (sheets.length !== charts.length || new Set(sheets).size !== charts.length)
     throw Error('未找到独立可编辑的图表数据。');
   for (const [i, chart] of charts.entries()) {

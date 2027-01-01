@@ -7,11 +7,12 @@ import type { AgentSession } from '../../shared/types';
 import { readPresentation } from '../office/officeFile';
 import { presentationSnapshot } from '../office/presentationFiles';
 import { matchesFileVersion } from '../store/fileVersionGuard';
-import { chartCorrection, chartFields, refersToChart } from './chartCorrections';
+import { chartCorrection, ChartCorrectionIssue, chartFields, refersToChart } from './chartCorrections';
 import { metricNames } from './chartSelectionIntent';
 import { chartWindow } from './chartWindow';
 import { tableSource as answerTable } from './chatTableExport';
 import { chatTableInput, type PresentationSources, type SourceRequest } from './presentationSources';
+import { pageCount } from './presentationTurn';
 import { assertTaskPath } from './taskPath';
 
 function digest(value: string) {
@@ -63,12 +64,13 @@ export function rememberChart(
     instruction,
     corrections,
     textEdits: materials.textEdits,
-    pageOrder: revision?.pageOrder,
+    pageOrder: materials.pageOrder,
     fieldHints: chartFields(materials.series)
   };
 }
 
 interface Edit {
+  count?: number;
   chart?: SlideSeries['kind'];
   window?: ChartWindow | null;
   metrics?: string[];
@@ -90,6 +92,15 @@ function chartEdit(prompt: string) {
     .replace(/^(?:请你?|麻烦你?)?(?:帮我|给我)?\s*/u, '');
   const edit: Edit = {};
   for (const term of text.split(/\s*[,;]\s*/u)) {
+    const pages =
+      /^(?:(?:把|将)?(?:这份|整份)?(?:PPTX?|演示文稿|幻灯片)(?:的页数)?|页数)?(?:改成|改为|调整为|调整到|扩展到|缩减到|压缩到)(?:共)?(?:\d{1,3}|[一二两三四五六七八九]|[一二三]?十[一二三四五六七八九]?)页(?:含封面)?$/iu.exec(
+        term.replace(/[ \t]/gu, '')
+      );
+    if (pages) {
+      if (edit.count !== undefined) return;
+      edit.count = pageCount(pages[0]);
+      continue;
+    }
     const type =
       /^(?:把|将)?(?:图表?|图表类型)?\s*(?:改成|换成|改用|改为|换为|换用|用)\s*(折线|曲线|柱状|柱形|饼状?)图$/u.exec(
         term
@@ -215,15 +226,19 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
         throw Error('上一份演示文稿已移动或发生变化，请核对后再修改。');
     };
     verify();
+    if (edit.count !== undefined && (edit.count < 2 || edit.count > 32)) {
+      throw new ChartCorrectionIssue(last.id, '图表演示文稿支持 2 到 32 页，含封面。', '请调整页数后重试。');
+    }
     const sources: SourceRequest = {
       files: [],
       chart: edit.chart ?? chart,
       review: prior.review,
       chartText:
-        prior.textEdits?.length && command === prompt
+        prior.pageOrder || (prior.textEdits?.length && command === prompt)
           ? {
               sourceId: last.id,
-              edits: prior.textEdits,
+              edits: command === prompt ? (prior.textEdits ?? []) : [],
+              pageOrder: prior.pageOrder,
               load: () => readPresentation(deck.file, presentationSnapshot(session, deck))
             }
           : undefined,
@@ -234,7 +249,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       title,
       locks,
       localOnly: true,
-      revision: { origin, instruction, pageOrder: prior.pageOrder, verify }
+      revision: { origin, instruction, resizeFrom: edit.count === undefined ? undefined : last.id, verify }
     };
     if ('version' in origin) {
       const file = message.attachments?.[0];
@@ -262,7 +277,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       current: false,
       query: undefined,
       file: undefined,
-      count: prior.pages,
+      count: edit.count ?? prior.pages,
       design: prior.design ?? 'night',
       sources
     };

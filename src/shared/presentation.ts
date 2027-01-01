@@ -181,6 +181,7 @@ export interface SlideContent {
     title?: number;
     paragraphs: number[];
     native: boolean;
+    cover?: boolean;
     tables: SlideTable[];
     groups: SlideGroup[];
   };

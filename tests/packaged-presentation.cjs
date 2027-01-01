@@ -10,9 +10,30 @@ const { sendFromComposer } = require('./packaged-first-turn.cjs');
 async function contents(bytes) {
   if (!bytes) throw Error('presentation_file_missing');
   const zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
-  const parts = Object.keys(zip.files)
-    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
-    .sort();
+  const parse = async (file, tag) => {
+    const doc = new DOMParser().parseFromString(await zip.file(file).async('string'), 'application/xml');
+    return Array.from(doc.getElementsByTagNameNS('*', tag));
+  };
+  const refs = await parse('ppt/_rels/presentation.xml.rels', 'Relationship');
+  const ids = await parse('ppt/presentation.xml', 'sldId');
+  const parts = ids.map((id) => {
+    const links = refs.filter(
+      (r) =>
+        r.getAttribute('Id') === id.getAttribute('r:id') &&
+        r.getAttribute('Type').endsWith('/slide') &&
+        !r.getAttribute('TargetMode')
+    );
+    if (links.length !== 1) throw Error('presentation_order_binding');
+    const part = path.posix.resolve('/ppt', links[0].getAttribute('Target')).slice(1);
+    if (!/^ppt\/slides\/slide\d+\.xml$/u.test(part) || !zip.file(part))
+      throw Error('presentation_order_missing');
+    return part;
+  });
+  if (
+    new Set(parts).size !== parts.length ||
+    parts.length !== zip.file(/^ppt\/slides\/slide\d+\.xml$/u).length
+  )
+    throw Error('presentation_order_incomplete');
   const pages = [];
   for (const part of parts) {
     const xml = await zip.file(part).async('string');
@@ -24,7 +45,15 @@ async function contents(bytes) {
           .join('')
       )
       .filter(Boolean);
-    const note = zip.file(part.replace('/slides/slide', '/notesSlides/notesSlide'));
+    const rel = part.replace('/slides/', '/slides/_rels/') + '.rels';
+    const notes = zip.file(rel)
+      ? (await parse(rel, 'Relationship')).filter((r) => r.getAttribute('Type').endsWith('/notesSlide'))
+      : [];
+    if (notes.length > 1 || notes[0]?.getAttribute('TargetMode')) throw Error('presentation_notes_binding');
+    const note = notes.length
+      ? zip.file(path.posix.resolve('/ppt/slides', notes[0].getAttribute('Target')).slice(1))
+      : undefined;
+    if (notes.length && !note) throw Error('presentation_notes_missing');
     const shapes = Array.from(doc.getElementsByTagNameNS('*', 'sp'), (sp) => {
       const attr = (tag, key) => sp.getElementsByTagNameNS('*', tag).item(0)?.getAttribute(key);
       return {
@@ -36,7 +65,7 @@ async function contents(bytes) {
         text: Boolean(sp.getElementsByTagNameNS('*', 't').length)
       };
     });
-    pages.push({ paragraphs, shapes, notes: note ? await note.async('string') : '' });
+    pages.push({ part, paragraphs, shapes, notes: note ? await note.async('string') : '' });
   }
   return pages;
 }
@@ -1237,9 +1266,38 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
     /72万元.*280万元/u
   );
 
+  const moved = await edit(weighted, '把封面移到最后一页。');
+  if (
+    moved.status !== 'completed' ||
+    moved.bundled ||
+    moved.artifacts.length !== 1 ||
+    moved.calls.length !== 2 ||
+    !moved.calls.every(
+      (c, i) => c.name === 'office_file' && c.status === 'done' && c.action === (i ? 'patch' : 'inspect')
+    )
+  )
+    throw Error('metric_cover_move');
+  const rearranged = await read(moved.artifacts[0]);
+  const restored = await edit(moved, '恢复全部月份，改成柱状图。');
+  const recalculated = await readOne(restored);
+  const matchesOrder = async (source, copy) => {
+    const before = await contents(source);
+    const after = await contents(copy);
+    return (
+      before.length === 7 &&
+      after.length === 7 &&
+      after.every((page, i) => {
+        const expected = [...before[(i + 1) % 7].paragraphs];
+        if (i !== 6) expected[expected.length - 1] = String(i + 1).padStart(2, '0');
+        return JSON.stringify(page.paragraphs) === JSON.stringify(expected);
+      })
+    );
+  };
+
   // Follow actual slide -> chart -> workbook relationships. The writer may reuse different numeric IDs.
-  const inspect = async (bytes, shortened, edited = false) => {
+  const inspect = async (bytes, shortened, edited = false, coverLast = false) => {
     const pages = await contents(bytes);
+    if (coverLast) pages.unshift(pages.pop());
     const zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
     if (
       pages.length !== 7 ||
@@ -1281,7 +1339,7 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
     ];
     for (const [i, [name, all]] of metrics.entries()) {
       const values = all.slice(start);
-      const part = await related('ppt/slides/slide' + (3 + i) + '.xml', 'chart', 'chart');
+      const part = await related(pages[2 + i].part, 'chart', 'chart');
       const chart = await parse(zip, part);
       const cache = (tag) => nodes(nodes(chart, tag)[0], 'v').map((v) => v.textContent);
       const data = await related(part, 'externalData', 'package');
@@ -1317,6 +1375,14 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
     );
   };
   return {
+    slideOrderVerified:
+      (await matchesOrder(latest, rearranged)) &&
+      (await inspect(rearranged, true, true, true)) &&
+      rearranged.equals(await read(moved.artifacts[0])),
+    reflowAfterMove:
+      (await matchesOrder(corrected, recalculated)) &&
+      (await inspect(recalculated, false, true, true)) &&
+      new Set([narrowed, moved, restored].map((reply) => reply.artifacts[0])).size === 3,
     groundedQuestionVerified:
       !answer.content.includes('-11%') &&
       weighted.sessionId === initial.sessionId &&

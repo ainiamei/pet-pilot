@@ -9,6 +9,7 @@ import { rewriteFacts } from './rewriteIntegrity';
 export interface ChartTextRevision {
   sourceId: string;
   edits: ChartTextEdit[];
+  pageOrder?: number[];
   load: () => Promise<SlideDeck>;
 }
 
@@ -53,23 +54,73 @@ export function revisedChartSource(source: ChartSource, deck: SlideDeck, expecte
   return { ...source, textEdits: edits.size ? [...edits.values()] : undefined };
 }
 
-// Match charts by metric and part, never by the previous page number. Summary
-// and closing pages are anchored to opposite ends of the chart section.
-function destination(deck: SlideDeck, slide: number, draft: ChartDraft) {
-  if (slide === 1) return 1;
-  const old = deck.slides[slide - 1];
-  if (old?.chart) {
-    const metric = old.chart.name;
-    const before = deck.slides.filter((s) => s.chart?.name === metric);
-    const after = draft.slides.filter((s) => s.chart?.name === metric);
-    if (before.length !== after.length) return;
-    return draft.slides.indexOf(after[before.indexOf(old)]) + 2;
+// Both outlines use creation order. A renamed chart still has its original
+// metric in the embedded workbook. Summary and closing pages count from
+// opposite ends. Numbers here include the unnumbered cover.
+function groups(pages: readonly { chart?: { name: string } }[]) {
+  const result = new Map<string, number[]>([['cover', [1]]]);
+  const first = pages.findIndex((page) => page.chart);
+  if (first < 0) throw Error('无法核对原稿的图表。');
+  for (const [i, page] of pages.entries()) {
+    const key = page.chart
+      ? 'metric:' + page.chart.name
+      : i < first
+        ? 'summary:' + i
+        : 'end:' + (pages.length - i);
+    const group = result.get(key) ?? [];
+    group.push(i + 2);
+    result.set(key, group);
   }
-  const closing = !deck.slides.slice(slide).some((s) => s.chart);
-  const index = closing ? draft.slides.length - (deck.slides.length - slide) - 1 : slide - 2;
-  if (!draft.slides[index] || draft.slides[index].chart) return;
-  if (closing !== !draft.slides.slice(index + 1).some((s) => s.chart)) return;
-  return index + 2;
+  return result;
+}
+
+function revisionPlan(deck: SlideDeck, draft: ChartDraft, prior?: number[]) {
+  const source = prior ?? deck.slides.map((_, i) => i + 1);
+  if (
+    !Array.isArray(source) ||
+    source.length !== deck.slides.length ||
+    new Set(source).size !== source.length ||
+    source.some((n) => !Number.isInteger(n) || n < 1 || n > source.length)
+  )
+    throw Error('原稿的页序记录不完整，请重新选择原稿。');
+  const old = source.map((_, i) => deck.slides[source.indexOf(i + 1)]);
+  if (!old[0]?.editing?.cover || old.slice(1).some((page) => page.editing?.cover))
+    throw Error('无法核对原稿的封面位置，请重新选择原稿。');
+  const before = groups(old.slice(1));
+  const next = groups(draft.slides);
+  const positions = new Map<number, number>();
+  const edits = new Map<number, number>();
+  for (const [key, originals] of before) {
+    const updated = next.get(key);
+    if (!updated) continue;
+    originals.forEach((n, i) => {
+      if (updated[i]) positions.set(n, updated[i]);
+      // A title on a split chart cannot safely be applied to a merged range.
+      if (updated.length === originals.length) edits.set(n, updated[i]);
+    });
+  }
+  const destination = (page: number) => edits.get(source[page - 1]);
+  if (!prior) return { destination, order: undefined };
+
+  // Keep all surviving pages in display order. Place additional chart parts
+  // beside their metric, then use the nearest surviving body page as anchor.
+  const order = source.flatMap((n) => positions.get(n) ?? []);
+  const lastCover = source.at(-1) === 1;
+  for (let n = 2; n <= draft.slides.length + 1; n++) {
+    if (order.includes(n)) continue;
+    const earlier = order.indexOf(n - 1);
+    const later = order.filter((m) => m > n);
+    const at =
+      n > 2 && earlier >= 0
+        ? earlier + 1
+        : later.length
+          ? order.indexOf(Math.min(...later))
+          : lastCover
+            ? 0
+            : 1;
+    order.splice(at, 0, n);
+  }
+  return { destination, order: order.every((n, i) => n === i + 1) ? undefined : order };
 }
 
 function merge(edit: ChartTextEdit, revised: string, fresh: string) {
@@ -95,6 +146,7 @@ function merge(edit: ChartTextEdit, revised: string, fresh: string) {
 /** Resolve custom text from the pinned copy, before any file is written. */
 export async function restoreChartText(revision: ChartTextRevision, draft: ChartDraft) {
   const deck = await revision.load();
+  const { destination, order } = revisionPlan(deck, draft, revision.pageOrder);
   const retained: ChartTextEdit[] = [];
   for (const edit of revision.edits) {
     const conflict = new ChartCorrectionIssue(
@@ -105,7 +157,7 @@ export async function restoreChartText(revision: ChartTextRevision, draft: Chart
     const source = deck.slides[edit.slide - 1];
     const revised = source?.paragraphs[edit.paragraph - 1];
     if (!source?.editing?.native || !revised || source.editing.title !== 1) throw conflict;
-    const slide = destination(deck, edit.slide, draft);
+    const slide = destination(edit.slide);
     if (!slide) throw conflict;
     const page = draft.slides[slide - 2];
     const heading = edit.paragraph === 1;
@@ -132,7 +184,12 @@ export async function restoreChartText(revision: ChartTextRevision, draft: Chart
       else draft.subtitle = text;
     } else if (heading) page.title = text;
     else page.bullets[line] = text;
-    retained.push({ slide, paragraph: edit.paragraph, ...fingerprints(fresh), revised: hash(text) });
+    retained.push({
+      slide: order ? order.indexOf(slide) + 1 : slide,
+      paragraph: edit.paragraph,
+      ...fingerprints(fresh),
+      revised: hash(text)
+    });
   }
-  return retained;
+  return { edits: retained.length ? retained : undefined, order };
 }

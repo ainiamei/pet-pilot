@@ -54,6 +54,203 @@ module.exports = ({
     const { slides } = await readPresentation(file, bytes);
     return { file, bytes, slides, charts: slides.flatMap((s) => (s.chart ? [s.chart] : [])) };
   };
+  test('6. chart reflow preserves a moved cover, hand-edited titles and actual page references on reload', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    let job = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await job.run('auto', prompt)).messages.at(-1);
+    const make = async (prompt) => inspectCharts(await run(prompt));
+    await make(writtenReview);
+    await make('把第3页的标题改为「月度营收」。');
+    const prior = await make('把封面放到最后一页。');
+    job = orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(job.session)) });
+    const fixed = await make('把2月的成本从95万元改为85万元，重新计算利润。');
+    const headings = ['指标概览', '月度营收', '成本（万元）', '利润（万元）', '季度经营复盘'];
+    assert.deepEqual(
+      fixed.slides.map((s) => s.paragraphs[0]),
+      headings
+    );
+    assert.deepEqual(
+      fixed.slides.slice(0, 4).map((s) => s.paragraphs.at(-1)),
+      ['01', '02', '03', '04']
+    );
+    assert.deepEqual(fixed.slides[4].paragraphs, [headings[4], '利润合计 170万元']);
+    assert.deepEqual(fixed.slides[3].chart.values, [40, 60, 70]);
+    assert.match(fixed.slides[3].notes, /B3、C3 60/u);
+    const proof = await run('2月利润是多少？');
+    assert.match(proof.content, /60万元/u);
+    assert(proof.chartEvidence.pages.includes(4));
+    const styled = await make('把整份 PPT 改为暖色调，图表和数据保持不变。');
+    assert.deepEqual(
+      styled.slides.map((s) => s.paragraphs[0]),
+      headings
+    );
+    assert.notEqual(styled.slides[4].background, fixed.slides[4].background);
+    await make('把第5页的标题改成「季度经营摘要」。');
+    const columns = await make('改成柱状图。');
+    assert.deepEqual(
+      columns.slides.map((s) => s.paragraphs[0]),
+      [...headings.slice(0, 4), '季度经营摘要']
+    );
+    assert(columns.charts.every((c) => c.kind === 'column'));
+    assert.equal(columns.slides[4].background, styled.slides[4].background);
+    const middle = await make('把封面移回第2页。');
+    assert.equal(middle.slides[1].paragraphs[0], '季度经营摘要');
+    const again = await make('把2月成本从85万元改为80万元。');
+    assert.deepEqual(again.slides[1].paragraphs, ['季度经营摘要', '利润合计 175万元']);
+    const restored = await make('把封面移回首页。');
+    assert.equal(restored.slides[0].paragraphs[0], '季度经营摘要');
+    assert.equal(restored.slides[2].paragraphs[0], '月度营收');
+    assert.equal(job.session.messages.at(-1).presentationFiles[0].chartSource.pageOrder, undefined);
+    assert.deepEqual(fs.readFileSync(prior.file), prior.bytes);
+  });
+  test('6. chart reflow rejects invalid permutations, mismatched covers and impossible counts before export', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await job.run('auto', prompt)).messages.at(-1);
+    await inspectCharts(await run(writtenReview));
+    const last = await inspectCharts(await run('把封面移到最后一页'));
+    const originals = fs.readdirSync(workspace).sort();
+    for (const order of [
+      [2, 2, 4, 5, 1],
+      [2, 3, 4, 1],
+      [2, 3, 4, 6, 1],
+      [1, 2, 3, 4, 5]
+    ]) {
+      const session = JSON.parse(JSON.stringify(job.session));
+      session.messages.at(-1).presentationFiles[0].chartSource.pageOrder = order;
+      const copy = orchestrate(browser, [], { workspace, session });
+      const result = (await copy.run('auto', '改为折线图')).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed', result.content);
+      assert.match(result.content, /页序|封面位置/u);
+      assert(!result.artifacts?.length);
+    }
+    for (const prompt of ['调整为1页', '这份PPT改成3页', '改成32页']) {
+      const issue = await run(prompt);
+      assert.equal(issue.runStatus, 'answered', issue.content);
+      assert.match(issue.content, /未生成新稿/u);
+      assert(!issue.artifacts?.length);
+    }
+    assert.deepEqual(fs.readdirSync(workspace).sort(), originals);
+    const fixed = await inspectCharts(await run('改成5页，改为柱状图'));
+    assert.deepEqual(fixed.slides.at(-1).paragraphs, last.slides.at(-1).paragraphs);
+    assert(fixed.charts.every((c) => c.kind === 'column'));
+    assert.deepEqual(fs.readFileSync(last.file), last.bytes);
+  });
+  test('6. chart reflow remaps a retained metric as the visible selection shrinks and grows', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    const file = path.join(folder(), '完成情况.xlsx');
+    fs.writeFileSync(file, await formulaWorkbook());
+    const first = await inspectCharts(
+      await ask(job, file, '把附件的「经营概览」工作表做成 PPT，只展示“净收入（万元）”和“完成率”，用折线图。')
+    );
+    const completion = first.slides.findIndex((s) => s.chart?.name === '完成率') + 1;
+    assert(completion > 1);
+    const run = async (prompt) => (await job.run('auto', prompt)).messages.at(-1);
+    const change = async (prompt) => inspectCharts(await run(prompt));
+    await change('把第' + completion + '页的标题改为「目标达成情况」');
+    await change('把封面移到最后一页');
+    const filtered = await change('只看“完成率”');
+    assert.equal(filtered.slides.length, 2);
+    assert.equal(filtered.slides[0].paragraphs[0], '目标达成情况');
+    assert.equal(filtered.slides[0].chart.name, '完成率');
+    assert.deepEqual(job.session.messages.at(-1).presentationFiles[0].chartSource.pageOrder, [2, 1]);
+    const both = await change('指标改为“净收入（万元）”和“完成率”');
+    assert.deepEqual(
+      both.charts.map((c) => c.name),
+      first.charts.map((c) => c.name)
+    );
+    assert.equal(both.slides.at(-2).paragraphs[0], '目标达成情况');
+    assert.equal(both.slides.at(-1).paragraphs[0], first.slides[0].paragraphs[0]);
+    const count = fs.readdirSync(workspace).length;
+    const conflict = await run('只看“净收入（万元）”');
+    assert.equal(conflict.runStatus, 'answered', conflict.content);
+    assert.match(conflict.content, /冲突/u);
+    assert.equal(fs.readdirSync(workspace).length, count);
+    const reset = await change('恢复自动文案，只看“净收入（万元）”');
+    assert.equal(reset.slides[0].chart.name, '净收入（万元）');
+    assert.equal(reset.slides.length, 2);
+    assert.deepEqual(fs.readFileSync(filtered.file), filtered.bytes);
+  });
+  test('6. chart reflow splits and merges parts on explicit page counts without losing a data point', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    const file = path.join(folder(), '生产.xlsx');
+    const lines = Array.from({ length: 16 }, (_, i) => ['线' + (i + 1), String((i + 1) / 10)]);
+    fs.writeFileSync(
+      file,
+      await buildWorkbook([{ name: '记录', rows: [['流水线', '产量（吨）'], ...lines] }])
+    );
+    const first = await inspectCharts(await ask(job, file, '把附件做成 PPT，画柱状图。'));
+    assert.equal(first.slides.length, 3);
+    const change = async (prompt) => inspectCharts((await job.run('auto', prompt)).messages.at(-1));
+    await change('把封面移到最后一页');
+    const expanded = await change('把这份PPT调整为五页，改为折线图。');
+    assert.equal(expanded.slides.length, 5);
+    assert.equal(expanded.charts.length, 3);
+    const corrected = await change('把线16的产量从1.6吨改为1.8吨');
+    assert.equal(corrected.slides.length, 5);
+    assert.deepEqual(corrected.slides[0].paragraphs.slice(1, 4), [
+      '产量（吨） · 16 个数据点',
+      '最高 · 线16 为 1.8',
+      '最低 · 线1 为 0.1'
+    ]);
+    assert.match(corrected.slides[0].paragraphs.at(-2), /图表页备注/u);
+    const reduced = await change('改成3页。');
+    assert.equal(reduced.slides.length, 3);
+    for (const item of [expanded, corrected, reduced]) {
+      assert.equal(item.slides.at(-1).paragraphs[0], first.slides[0].paragraphs[0]);
+      assert(item.charts.every((c) => c.kind === 'line'));
+      assert.deepEqual(
+        item.charts.flatMap((c) => c.labels),
+        lines.map((l) => l[0])
+      );
+      const values = lines.map((l) => Number(l[1]));
+      if (item !== expanded) values[15] = 1.8;
+      assert.deepEqual(
+        item.charts.flatMap((c) => c.values),
+        values
+      );
+    }
+    assert.deepEqual(fs.readFileSync(expanded.file), expanded.bytes);
+  });
+  test('6. chart reflow separates each endpoint of one time series and updates its percentages', async ({
+    browser
+  }) => {
+    const job = orchestrate(browser, [], { workspace: folder() });
+    const file = path.join(folder(), '进度.xlsx');
+    const data = [
+      ['月份', '完成率'],
+      ['1月', '75%'],
+      ['2月', '90%'],
+      ['3月', '80%']
+    ];
+    fs.writeFileSync(file, await buildWorkbook([{ name: '记录', rows: data }]));
+    const first = await inspectCharts(await ask(job, file, '把附件做成 3 页 PPT，用折线图。'));
+    assert.deepEqual(first.slides[1].paragraphs.slice(0, 4), [
+      '期初与期末对比',
+      '完成率 · 3 个数据点',
+      '期初 · 1月 为 75%',
+      '期末 · 3月 为 80%'
+    ]);
+    const run = async (prompt) => inspectCharts((await job.run('auto', prompt)).messages.at(-1));
+    await run('把第2页移到最后一页');
+    const next = await run('只看最后两个月');
+    assert.deepEqual(next.slides[1].chart.values, [0.9, 0.8]);
+    assert.deepEqual(next.slides[2].paragraphs.slice(1, 4), [
+      '完成率 · 2 个数据点',
+      '期初 · 2月 为 90%',
+      '期末 · 3月 为 80%'
+    ]);
+  });
   test('6. slide order follows titles through several moves and keeps manual text edits on their charts', async ({
     browser
   }) => {
