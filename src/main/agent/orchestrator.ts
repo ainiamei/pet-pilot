@@ -4,6 +4,7 @@ import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
 import { chartFollowUp, rememberChart } from './chartFollowUp';
+import { slideBinding, SlideQuestion } from './slideChoices';
 import { PresentationRevision, presentationAttachment, presentationFollowUp, selectedSlides } from './presentationRevision';
 import { rememberPresentation } from '../office/presentationFiles';
 import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest } from './presentationTurn';
@@ -1727,6 +1728,7 @@ export class AgentOrchestrator {
       if (slides && ('error' in slides || slides.instruction.kind === 'preview')) {
         if ('error' in slides) {
           assistantMsg.content = slides.error;
+          assistantMsg.presentationQuestion = slides.question;
           assistantMsg.runStatus = 'answered';
         } else {
           try {
@@ -4849,6 +4851,20 @@ ${session.rollingSummary}` });
       }
     } catch (err: any) {
       if (!abortController.signal.aborted) {
+        if (err instanceof SlideQuestion && slides && 'source' in slides && !steering.changed &&
+            assistantMsg.toolCalls?.every(call => call.name === 'office_file' && call.args.action === 'inspect' && call.status === 'done')) {
+          if (session.checkpoint === checkpoint) delete session.checkpoint;
+          assistantMsg.presentationQuestion = {
+            requestId: slides.clarification?.requestId ?? userMessageId,
+            binding: slides.clarification?.binding ?? slideBinding(params.prompt, slides.source),
+            choices: err.choices
+          };
+          assistantMsg.content = err.message;
+          assistantMsg.routeBadge = 'PowerPoint · 等待选择';
+          assistantMsg.runStatus = 'answered';
+          this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+          return session;
+        }
         const message = err?.message || String(err);
         assistantMsg.failed = true;
         const interrupted = isModelInterruption(err);

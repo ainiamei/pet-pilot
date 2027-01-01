@@ -687,6 +687,193 @@ module.exports = ({
       assert.deepEqual(fs.readdirSync(workspace), ['多页.pptx']);
     }
   });
+  const naturalRequest = '把华南直营的第二季度实际交付量从 55 改为 68，复核意见改为已复核。';
+  function reopen(browserForTest, task) {
+    const session = JSON.parse(JSON.stringify(task.session));
+    return orchestrate(browserForTest, [], { workspace: session.workspaceDir, session });
+  }
+  test('6. a plain-language correction can inherit the row, but needs consent for a wider merged cell', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const input = path.join(folder(), '自然指令.pptx');
+    const original = await matrixFixture();
+    fs.writeFileSync(input, original);
+    const task = orchestrate(browser, [], { workspace });
+    const question = await fromFiles(task, [input], naturalRequest);
+    assert.equal(question.runStatus, 'answered', question.content);
+    assert.match(question.content, /G5:G6/);
+    assert.match(question.content, /直营/);
+    assert.match(question.content, /渠道/);
+    assert.match(question.content, /F5/);
+    assert.deepEqual(question.presentationQuestion.choices, ['确认修改 G5:G6']);
+    assert(!task.session.checkpoint);
+    assert(!question.artifacts?.length);
+    assert.deepEqual(fs.readdirSync(workspace), []);
+    const next = reopen(browser, task);
+    const reply = (await next.run('auto', '确认修改 G5:G6')).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(reply.usage?.totalTokens ?? 0, 0);
+    assert.equal(reply.artifacts.length, 1);
+    assert.deepEqual(
+      reply.toolCalls.map((c) => c.args.action),
+      ['inspect', 'inspect', 'patch']
+    );
+    const bytes = fs.readFileSync(reply.artifacts[0]);
+    const result = await checkStructure(original, bytes);
+    assert.deepEqual(result.tables[0][4], ['华南', '直营', '60', '55', '70', '68', '已复核']);
+    assert.equal(result.tables[0][2][5], '55');
+    assert.deepEqual(await matrixShape(bytes), await matrixShape(original));
+    assert(fs.readFileSync(input).equals(original));
+    const again = (
+      await reopen(browser, next).run(
+        'auto',
+        '把华南直营的第二季度实际交付量从68改成73，第一季度计划从60改成65。'
+      )
+    ).messages.at(-1);
+    assert.equal(again.runStatus, 'completed', again.content);
+    const revised = await checkStructure(bytes, fs.readFileSync(again.artifacts[0]));
+    assert.deepEqual(revised.tables[0][4], ['华南', '直营', '65', '55', '70', '73', '已复核']);
+  });
+  test('6. short replies choose an existing slide or table, and apply the complete request only once', async ({
+    browser
+  }) => {
+    for (const [original, request, answer, ref] of [
+      [await matrixFixture({ another: true }), '把华东的复核从55改为60', '第2页', '第 2 页第 1 张表 B2'],
+      [
+        await structureFixture({ second: true }),
+        '把华南的交付量从55改成73，说明填入「已完成」',
+        '第二张表',
+        '第 1 页第 2 张表 C3'
+      ]
+    ]) {
+      const workspace = folder();
+      const input = path.join(folder(), '选择.pptx');
+      fs.writeFileSync(input, original);
+      const task = orchestrate(browser, [], { workspace });
+      const question = await fromFiles(task, [input], request);
+      assert(question.presentationQuestion, question.content);
+      assert(!question.artifacts?.length);
+      const reply = (await reopen(browser, task).run('auto', answer)).messages.at(-1);
+      assert.equal(reply.runStatus, 'completed', reply.content);
+      assert(reply.content.includes(ref), reply.content);
+      assert.equal(reply.toolCalls.filter((c) => c.args.action === 'patch').length, 1);
+      if (answer === '第二张表') {
+        const { tables } = await checkStructure(original, fs.readFileSync(reply.artifacts[0]));
+        assert.deepEqual(tables[0][2], ['华南', '55', '']);
+        assert.deepEqual(tables[1][2], ['华南', '73', '已完成']);
+      }
+      assert(fs.readFileSync(input).equals(original));
+    }
+  });
+  test('6. consent never crosses a file change, an unrelated reply, or an incorrect address', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const input = path.join(folder(), '相似页.pptx');
+    const bytes = await matrixFixture({ another: true });
+    fs.writeFileSync(input, bytes);
+    const task = orchestrate(browser, [], { workspace });
+    const question = await fromFiles(task, [input], naturalRequest);
+    assert.deepEqual(question.presentationQuestion?.choices, ['第 1 页', '第 2 页'], question.content);
+    const pick = reopen(browser, task);
+    const second = (await pick.run('auto', '第一页')).messages.at(-1);
+    assert.match(second.content, /合并范围/);
+    for (const answer of ['取消修改', '确认修改 G3:G4', '确认', '第 2 页']) {
+      const branch = reopen(browser, pick);
+      const rejected = (await branch.run('auto', answer)).messages.at(-1);
+      assert(!rejected.artifacts?.length);
+      assert(!rejected.toolCalls?.some((c) => c.args.action === 'patch'));
+      assert.deepEqual(fs.readdirSync(workspace), []);
+      if (answer === '取消修改') {
+        assert.match(rejected.content, /已取消/);
+        assert(!rejected.presentationQuestion);
+      }
+    }
+    const good = (await reopen(browser, pick).run('auto', '确认修改 G5:G6')).messages.at(-1);
+    assert.equal(good.runStatus, 'completed', good.content);
+    const before = fs.readdirSync(workspace);
+    fs.writeFileSync(input, await matrixFixture());
+    const stale = (await reopen(browser, pick).run('auto', '确认修改 G5:G6')).messages.at(-1);
+    assert.notEqual(stale.runStatus, 'completed');
+    assert.match(stale.content, /发生变化/);
+    assert.deepEqual(fs.readdirSync(workspace), before);
+  });
+  test('6. a slide must corroborate an expanded heading, and a mismatched later value cancels all writes', async ({
+    browser
+  }) => {
+    const zip = await JSZip.loadAsync(await matrixFixture());
+    const part = 'ppt/slides/slide1.xml';
+    const xml = (await zip.file(part).async('string'))
+      .replaceAll('华南', '西仓')
+      .replaceAll('直营', '夜班')
+      .replaceAll('第二季度', '本周')
+      .replaceAll('实际', '实收')
+      .replaceAll('交付量', '箱数');
+    const request = '将西仓夜班的本周实收箱数从 55 改成 80，本周计划从70改为85';
+    for (const [subtitle, prompt, error] of [
+      ['实收箱数', request, undefined],
+      ['实收箱数', request.replace('从70', '从71'), /原值/],
+      ['实收箱数', request.replace('实收箱数', '实收金额'), /不唯一/],
+      ['实收箱数、实收金额', request, /不唯一/],
+      ['实收箱数', request.replace('本周计划从70', '本周实收从55'), /多项修改/]
+    ]) {
+      const workspace = folder();
+      const file = path.join(folder(), '仓库.pptx');
+      zip.file(part, xml.replace('实收箱数', subtitle));
+      const original = await zip.generateAsync({ type: 'nodebuffer' });
+      fs.writeFileSync(file, original);
+      const task = orchestrate(browser, [], { workspace });
+      const result = await fromFiles(task, [file], prompt);
+      assert(fs.readFileSync(file).equals(original));
+      if (error) {
+        assert.match(result.content, error);
+        assert(!result.toolCalls?.some((c) => c.args.action === 'patch'));
+        assert.deepEqual(fs.readdirSync(workspace), []);
+      } else {
+        assert.equal(result.runStatus, 'completed', result.content);
+        const expected = (await checkStructure(original, original)).tables;
+        expected[0][4][4] = '85';
+        expected[0][4][5] = '80';
+        assert.deepEqual(
+          (await checkStructure(original, fs.readFileSync(result.artifacts[0]))).tables,
+          expected
+        );
+      }
+    }
+  });
+  test('6. an answer is scoped to its user command and delivered file, even after an invalid choice', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(folder(), '版本.pptx');
+    const original = await matrixFixture();
+    fs.writeFileSync(file, original);
+    const task = orchestrate(browser, [], { workspace });
+    const delivered = await fromFiles(task, [file], '第1页表格 B6 从「渠道」改成「加盟」');
+    assert.equal(delivered.runStatus, 'completed', delivered.content);
+    const source = fs.readFileSync(delivered.artifacts[0]);
+    const request = reopen(browser, task);
+    const question = (await request.run('auto', naturalRequest)).messages.at(-1);
+    assert.match(question.content, /加盟/);
+    const tampered = reopen(browser, request);
+    tampered.session.messages.at(-2).content = naturalRequest.replace('68', '600');
+    const rejected = (await tampered.run('auto', '确认修改 G5:G6')).messages.at(-1);
+    assert.match(rejected.content, /变化/);
+    assert(!rejected.artifacts?.length);
+    const retry = reopen(browser, request);
+    const wrong = (await retry.run('auto', '确认修改 G5:G7')).messages.at(-1);
+    assert.deepEqual(wrong.presentationQuestion?.choices, ['确认修改 G5:G6']);
+    assert.equal(fs.readdirSync(workspace).length, 1);
+    const done = (await reopen(browser, retry).run('auto', '确认修改 g5：g6')).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    const result = await checkStructure(source, fs.readFileSync(done.artifacts[0]));
+    assert.equal(result.tables[0][5][1], '加盟');
+    assert.equal(result.tables[0][4][5], '68');
+    assert.equal(result.tables[0][4][6], '已复核');
+    assert(source.equals(fs.readFileSync(delivered.artifacts[0])));
+    assert(fs.readFileSync(file).equals(original));
+  });
   const memo = [
     '# 海港改造评审',
     '## 投入范围',

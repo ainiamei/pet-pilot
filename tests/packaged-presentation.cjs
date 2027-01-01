@@ -572,6 +572,83 @@ async function verifyMergedTable(workbench, read, timeoutMs) {
   };
 }
 
+async function verifyNaturalEdit(workbench, read, timeoutMs) {
+  const { matrixFixture, checkStructure, matrixShape } = require('./presentation-structures.cjs');
+  const original = await matrixFixture();
+  const file = path.join(workbench.workspace, '自然指令.pptx');
+  await writeFile(file, original, { flag: 'wx' });
+  const prompt = '把华南直营的第二季度实际交付量从 55 改为 68，复核意见改为已复核。';
+  const reply = await workbench.send(prompt, 'auto', timeoutMs, [file]);
+  if (
+    reply.status !== 'answered' ||
+    reply.artifacts.length ||
+    reply.checkpoint ||
+    !reply.content.includes('G5:G6')
+  )
+    throw Error('presentation_natural_choice');
+  const wait = (script, reason) => poll(() => workbench.evaluate(script), 15000, reason);
+  const query = (selector) => 'document.querySelector(' + JSON.stringify(selector) + ')';
+  const thread = query('.thread-item[data-session-id="' + reply.sessionId + '"] .thread-title');
+  await wait('!!' + thread, 'presentation_choice_thread');
+  await workbench.evaluate(thread + '.click()');
+  const accept = '确认修改 G5:G6';
+  const button = query('[data-message-id="' + reply.replyId + '"] [data-slide-choice="' + accept + '"]');
+  const ready = button + '?.disabled===false';
+  await wait(ready, 'presentation_choice_visible');
+  const input = query('.composer-textarea');
+  await workbench.evaluate(input + '.focus()');
+  await workbench.input('insertText', { text: '保留草稿' });
+  await wait(button + '?.disabled===true', 'presentation_choice_disabled');
+  await workbench.evaluate(button + '.click()');
+  await wait(input + ".value==='保留草稿'", 'presentation_choice_draft');
+  await workbench.evaluate(input + '.select()');
+  for (const type of ['rawKeyDown', 'keyUp'])
+    await workbench.input('dispatchKeyEvent', {
+      type,
+      key: 'Backspace',
+      code: 'Backspace',
+      windowsVirtualKeyCode: 8,
+      modifiers: 0
+    });
+  await wait(ready, 'presentation_choice_ready');
+  await workbench.evaluate(button + '.click()');
+  await wait(
+    'document.activeElement===' + input + ' && ' + input + '.value===' + JSON.stringify(accept),
+    'presentation_choice_filled'
+  );
+  for (const type of ['rawKeyDown', 'keyUp'])
+    await workbench.input('dispatchKeyEvent', {
+      type,
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      modifiers: 0
+    });
+  const done = await workbench.awaitTurn(reply.sessionId, { after: reply.replyId, timeoutMs });
+  if (done.status !== 'completed' || done.artifacts.length !== 1) throw Error('presentation_choice_revision');
+  await wait('!' + button, 'presentation_choice_obsolete');
+  const revision = await read(done.artifacts[0]);
+  const expected = (await checkStructure(original, original)).tables;
+  expected[0][4][5] = '68';
+  expected[0][4][6] = '已复核';
+  const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  return {
+    naturalScopeConfirmed:
+      reply.content.includes('F5') &&
+      reply.content.includes('直营') &&
+      reply.content.includes('渠道') &&
+      reply.calls.map((c) => c.action).join('|') === 'inspect|inspect' &&
+      done.calls.map((c) => c.action).join('|') === 'inspect|inspect|patch' &&
+      !reply.bundled &&
+      !done.bundled &&
+      [...reply.calls, ...done.calls].every((c) => c.name === 'office_file' && c.status === 'done'),
+    naturalTargetsPreserved:
+      original.equals(await read(file)) &&
+      equal((await checkStructure(original, revision)).tables, expected) &&
+      equal(await matrixShape(revision), await matrixShape(original))
+  };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -667,6 +744,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const imported = await verifyImportedSlides(workbench, read, timeoutMs);
   const structures = await verifySlideCells(workbench, read, timeoutMs);
   const merged = await verifyMergedTable(workbench, read, timeoutMs);
+  const natural = await verifyNaturalEdit(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -679,6 +757,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ...imported,
       ...structures,
       ...merged,
+      ...natural,
       formulaChartVerified: formula.verified,
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),

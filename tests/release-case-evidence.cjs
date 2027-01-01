@@ -55,6 +55,8 @@ const requiredEvidence = {
     'mergedAddressing',
     'mergedPreviewEdited',
     'mergedLayoutPreserved',
+    'naturalScopeConfirmed',
+    'naturalTargetsPreserved',
     'endpointLabelClear',
     'unselectedDataExcluded',
     'repeatedDeckPreserved',

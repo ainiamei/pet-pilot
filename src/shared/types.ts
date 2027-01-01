@@ -359,6 +359,7 @@ export interface ChatMessage {
   imagePrompt?: string;
   artifacts?: string[];
   presentationFiles?: import('./presentation').PresentationFile[];
+  presentationQuestion?: import('./presentation').PresentationQuestion;
   toolCalls?: ToolCallEntry[];
   morningActions?: MorningBriefAction[];
   quickActions?: ChatQuickAction[];

@@ -629,10 +629,10 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
   }, [followProgress]);
   useLayoutEffect(() => {
     if (!followTail.current) return;
-    if (pendingTurn || latestTurn?.presentationFiles?.length) followProgress();
+    if (pendingTurn || latestTurn?.presentationFiles?.length || latestTurn?.presentationQuestion) followProgress();
     const frame = requestAnimationFrame(followProgress);
     return () => cancelAnimationFrame(frame);
-  }, [currentSession?.messages, pendingTurn, scheduledTurn, approval, runStatusText, followProgress, latestTurn?.presentationFiles]);
+  }, [currentSession?.messages, pendingTurn, scheduledTurn, approval, runStatusText, followProgress, latestTurn?.presentationFiles, latestTurn?.presentationQuestion]);
 
   return (
     <TerminalComposer.Provider value={terminal.capture}>
@@ -935,6 +935,19 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                       }}
                     />
                   ))}
+                {desktopAvailable && msg.presentationQuestion && !msg.inherited && index === history.length - 1 &&
+                  !checkpoint && !turnRunning && !queuedTurnCount && (execMode === 'auto' || execMode === 'computer_use') && (
+                    <div className="chat-artifact-links" role="group" aria-label="选择并填入答复">
+                      {[...msg.presentationQuestion.choices.slice(0, 12), '取消修改'].map(choice =>
+                        <button type="button" key={choice} className="btn btn-ghost" data-slide-choice={choice}
+                          title="填入答复，发送后生效"
+                          disabled={Boolean(promptInput.trim() || attachments.length || pastedImages.length || selectedSkill)}
+                          onClick={() => {
+                            updateDraft({ prompt: choice, error: '' });
+                            composerInput.current?.focus();
+                          }}>{choice}</button>)}
+                    </div>
+                  )}
                 {desktopAvailable && msg.presentationFiles?.filter(item => msg.artifacts?.includes(item.file)).map(item =>
                   <PresentationPreview key={currentSession.id + msg.id + item.file + item.version.digest}
                     file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide} revisedFrom={item.revisedFrom} onReady={followProgress}

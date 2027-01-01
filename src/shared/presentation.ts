@@ -37,6 +37,13 @@ export interface PresentationFile {
   revisedFrom?: { messageId: string; file: string; slide: number; slides?: number[] };
 }
 
+/** Only an immediately following user reply can resolve this selection. */
+export interface PresentationQuestion {
+  requestId: string;
+  binding: string;
+  choices: string[];
+}
+
 export interface SlideBlock {
   geometry?: 'rect' | 'ellipse' | 'chevron';
   x: number;
