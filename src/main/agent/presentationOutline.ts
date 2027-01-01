@@ -7,14 +7,12 @@ import { containsMemorySecret } from '../memory/memoryEngine';
 import { presentationLineCount as lines } from '../export/presentationLines';
 import { presentationFacts } from './presentationFacts';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
+import { planExcerpts, preserveAll, reserveFields, type SourcePassage } from './presentationCoverage';
 
-interface Passage {
+interface Passage extends SourcePassage {
   id: number;
-  text: string;
-  heading: string;
-  name: string;
+  original: string;
   location: string;
-  required: boolean;
   score: number;
 }
 
@@ -29,6 +27,17 @@ function sentences(line: string) {
     .flatMap((sentence) => (lines(sentence) <= 3 ? [sentence] : sentence.split(/(?<=[，、])|(?<=,)\s+/u)))
     .map((t) => t.trim())
     .filter(Boolean);
+}
+
+function pdfLabel(line: string, maxWidth: number) {
+  return (
+    width(line) <= maxWidth &&
+    !/[，。？！；,!?;.]|^#|^[-•*]\s|^\d+$/u.test(line) &&
+    !/(?:不得|禁止|必须|严禁|需由|方可|负责(?:人|审核|执行)|未通过|^核对.+|^检查.+|^记录.+|^提交.+|^确认.+|^交出.+|^登记.+)/u.test(
+      line
+    ) &&
+    !quantitativeClaims(line).length
+  );
 }
 
 /** PDFKit annotates each page. Poppler separates pages with form feeds. */
@@ -54,20 +63,25 @@ function pdfRows(body: string) {
     if (numbered && folios[index]) page.pop();
     const first = page[0];
     const cover = index === 0 && pages.length > 1 && page.length === 1;
-    if (
-      (cover || page.length > 1) &&
-      width(first) <= (cover ? 96 : 54) &&
-      !/[，。？！；,!?;.]|^#|^[-•*]\s/u.test(first) &&
-      !/^\d+$/u.test(first) &&
-      !quantitativeClaims(first).length
-    ) {
-      page[0] = (cover ? '# ' : '## ') + first;
+    if ((cover || page.length > 1) && pdfLabel(first, cover ? 96 : 54)) {
+      // A title can share the first page with the opening section. Only
+      // promote a second short label with evidence of a section structure.
+      const pair =
+        index === 0 &&
+        page.length >= 3 &&
+        pdfLabel(page[1], 28) &&
+        /(?:准备|须知|清单|概述|说明|流程|安排|标准|计划|背景|范围|目标|概要|概况|步骤|要求|要点|overview|introduction)$/iu.test(
+          page[1]
+        ) &&
+        pages.slice(1).some((other) => other.length > 1 && pdfLabel(other[0], 28));
+      page[0] = (cover || pair ? '# ' : '## ') + first;
+      if (pair) page[1] = '## ' + page[1];
     }
     return ['--- 第 ' + (index + 1) + ' 页 ---', ...page];
   });
 }
 
-function readSections(documents: DocumentSource[], prompt: string, locks: string[]) {
+function readSections(documents: DocumentSource[], prompt: string, locks: string[], all: boolean) {
   const groups: Passage[][] = [];
   let title = '';
   const figures = new Set(quantitativeClaims(prompt));
@@ -85,6 +99,8 @@ function readSections(documents: DocumentSource[], prompt: string, locks: string
     for (const [i, line] of rows.entries()) {
       const raw = line.trim();
       if (/^(\x60{3}|~~~)/u.test(raw)) fenced = !fenced;
+      if (all && fenced && raw && !/^(\x60{3}|~~~)/u.test(raw))
+        throw Error('附件含代码块，无法保证全部正文的排版，请单独处理代码段。');
       if (fenced || !raw || /^[-=─_* ]{3,}$/u.test(raw)) continue;
       const pdfPage = /^--- 第 (\d+) 页 ---$/u.exec(raw);
       if (doc.kind === 'pdf' && pdfPage) {
@@ -109,8 +125,11 @@ function readSections(documents: DocumentSource[], prompt: string, locks: string
         !!rows[i + 1]?.trim() &&
         /[:：]$/u.test(clean) &&
         !/^\d+$/u.test(clean);
-      if ((header || plain) && width(clean) <= 96 && !/^(?:[-*+•]\s)/u.test(raw)) {
+      if ((header || plain) && !(all && header?.[3]) && width(clean) <= 96 && !/^(?:[-*+•]\s)/u.test(raw)) {
         const label = (header?.[2] ?? header?.[3] ?? clean).replace(/[:：]$/u, '');
+        // Word commonly uses Heading 1 for the document and Heading 2
+        // for its first section instead of a dedicated Title paragraph.
+        if (!title && !id && doc.kind === 'word' && heading && header?.[1]) title = heading;
         if (!title && !id && (header?.[1] === '#' || !header)) title = label;
         heading = label;
         group = [];
@@ -131,11 +150,12 @@ function readSections(documents: DocumentSource[], prompt: string, locks: string
         if (!group.length) groups.push(group);
         group.push({
           id: ++id,
+          original: text,
           text,
           heading,
           name: doc.name,
           location,
-          required: !!(matches.length || pinned.length),
+          required: all || !!(matches.length || pinned.length),
           score
         });
       }
@@ -143,41 +163,6 @@ function readSections(documents: DocumentSource[], prompt: string, locks: string
     if (start === id) throw Error('「' + doc.name + '」缺少可排版的正文。');
   }
   return { groups, title };
-}
-
-/** Keep sections together where possible. Adjacent groups merge before any text is dropped. */
-function partition(groups: Passage[][], target: number) {
-  const size = (a: Passage[]) => a.reduce((n, row) => n + lines(row.text), 0);
-  const rows = groups.flat();
-  if (rows.length < target)
-    throw Error('资料只有 ' + rows.length + ' 条正文，无法支撑指定页数。请减少页数或补充材料。');
-  if (groups.length > 80) {
-    groups = Array.from({ length: target }, (_, i) =>
-      rows.slice(Math.floor((i * rows.length) / target), Math.floor(((i + 1) * rows.length) / target))
-    );
-  }
-  while (groups.length > target) {
-    let best = 0;
-    let cost = Infinity;
-    const sizes = groups.map(size);
-    for (let i = 0; i < groups.length - 1; i++) {
-      const mixed = groups[i].at(-1)?.name !== groups[i + 1][0].name;
-      const weight = sizes[i] + sizes[i + 1] + (mixed ? rows.length * 4 : 0);
-      if (weight < cost) {
-        best = i;
-        cost = weight;
-      }
-    }
-    groups.splice(best, 2, groups[best].concat(groups[best + 1]));
-  }
-  while (groups.length < target) {
-    const weights = groups.map((g) => (g.length > 1 ? size(g) : 0));
-    const index = weights.indexOf(Math.max(...weights));
-    const group = groups[index];
-    const mid = Math.ceil(group.length / 2);
-    groups.splice(index, 1, group.slice(0, mid), group.slice(mid));
-  }
-  return groups;
 }
 
 function prioritize(group: Passage[]) {
@@ -222,7 +207,8 @@ export async function outlineDocuments(
   ask: PresentationWriter,
   progress: (message: string) => void
 ) {
-  const { groups, title: headline } = readSections(documents, prompt, request.locks);
+  const complete = preserveAll(prompt);
+  const { groups, title: headline } = readSections(documents, prompt, request.locks, complete);
   const all = groups.flat();
   const title =
     request.title ||
@@ -230,11 +216,25 @@ export async function outlineDocuments(
       ? headline || path.parse(documents[0].name).name
       : documents.map((d) => path.parse(d.name).name).join(' · ')
     ).slice(0, 48);
-  const target =
-    count === undefined
-      ? Math.min(31, Math.max(Math.min(groups.length, 10), Math.ceil(all.length / 4)))
-      : count - 1;
-  const pages = partition(groups, target);
+  const fields = reserveFields(prompt, all);
+  // One original passage per file is mandatory. A supplied lock already covers its file.
+  for (const doc of documents) {
+    const fromFile = all.filter((row) => row.name === doc.name);
+    if (!fromFile.some((row) => row.required)) {
+      const eligible = fromFile.filter((row) => lines(row.text) <= 3);
+      if (!eligible.length) throw Error('「' + doc.name + '」没有可排版的短段落。');
+      eligible.reduce((best, row) => (row.score > best.score ? row : best)).required = true;
+    }
+  }
+  let pages = planExcerpts(groups, count, complete);
+  // Expose the section attached to each decision on mixed slides. The notes
+  // still quote the exact original. Count the extra label in the layout budget.
+  if (fields.length && pages.some((page) => new Set(page.map((row) => row.heading)).size > 1)) {
+    for (const row of all) {
+      if (row.heading && !row.text.startsWith(row.heading)) row.text = row.heading + ' · ' + row.text;
+    }
+    pages = planExcerpts(groups, count, complete);
+  }
   const candidates = new Map<number, Passage>();
   const shortlists = pages.map((group) => prioritize(group));
   let remaining = 7600;
@@ -253,7 +253,7 @@ export async function outlineDocuments(
   const privateSource =
     request.localOnly || containsMemorySecret(prompt) || documents.some((d) => containsMemorySecret(d.body));
   let offlineFallback = false;
-  if (condense && !privateSource && candidates.size) {
+  if (!complete && condense && !privateSource && candidates.size) {
     progress('正在从各章节提炼要点并核对原句…');
     try {
       response = await ask(
@@ -273,18 +273,16 @@ export async function outlineDocuments(
   }
   const preferred = preferredRows(response && !response.toolCalls.length ? response.content : '', candidates);
   const usedHeadings = new Map<string, number>();
-  let kept = 0;
+  const kept = new Set<number>();
   const slides = pages.map((group, index) => {
     const list = shortlists[index];
     const chosen = new Set<Passage>();
-    const files = new Set(group.map((r) => r.name));
     const reserve = new Set(list.filter((r) => r.required));
-    for (const row of list) if (files.delete(row.name)) reserve.add(row);
     const order = [...new Set([...reserve, ...list.filter((row) => preferred.has(row.id)), ...list])];
     let budget = 9;
     for (const row of order) {
       const cost = lines(row.text);
-      if (cost > budget || cost > 3 || chosen.size >= 5) {
+      if (cost > budget || (!row.required && (cost > 3 || chosen.size >= 5))) {
         if (reserve.has(row))
           throw Error('第 ' + (index + 2) + ' 页无法容纳必须保留的文字，请增加页数或缩短原文。');
         continue;
@@ -293,7 +291,8 @@ export async function outlineDocuments(
       budget -= cost;
     }
     const selected = group.filter((row) => chosen.has(row));
-    kept += selected.length;
+    if (!selected.length) throw Error('第 ' + (index + 2) + ' 页缺少可排版的正文，请缩短段落或减少页数。');
+    for (const row of selected) kept.add(row.id);
     const heading = pageHeading(selected, index + 1);
     const part = (usedHeadings.get(heading) ?? 0) + 1;
     usedHeadings.set(heading, part);
@@ -304,12 +303,17 @@ export async function outlineDocuments(
       bullets: selected.map((row) => row.text),
       source: width(source) > 86 ? '来源：' + names.length + ' 份资料，详见备注' : source,
       notes: selected
-        .map((r, i) => '[' + (i + 1) + '] ' + r.name + ' · ' + r.location + '\n' + r.text)
+        .map((r, i) => '[' + (i + 1) + '] ' + r.name + ' · ' + r.location + '\n' + r.original)
         .join('\n\n')
     };
   });
+  if (all.some((row) => row.required && !kept.has(row.id))) throw Error('未能完整保留指定正文，请核对资料。');
   const visible = [title, ...slides.flatMap((s) => [s.title, ...s.bullets])];
-  const missing = request.locks.find((lock) => !visible.some((text) => text.includes(lock)));
+  const missing = request.locks.find(
+    (lock) =>
+      !slides.some((s) => [s.title, ...s.bullets].some((text) => text.includes(lock))) &&
+      !(headline === title && title.includes(lock))
+  );
   if (missing) throw Error('正文未能核对指定保留的「' + missing + '」，请检查资料或页数。');
   if (missingFigure(prompt, visible)) throw Error('附件与要求中的金额、比例或上下限不符，请核对后重试。');
   const facts = presentationFacts(prompt);
@@ -321,5 +325,5 @@ export async function outlineDocuments(
   }
   const absent = facts.missing();
   if (absent) throw Error(absent);
-  return { title, slides, response, kept, total: all.length, offlineFallback };
+  return { title, slides, response, kept: kept.size, total: all.length, offlineFallback, complete, fields };
 }

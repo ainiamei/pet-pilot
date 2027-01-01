@@ -1088,6 +1088,210 @@ module.exports = ({
     }
   });
 
+  const handover = [
+    '完成车间照明线路检查。',
+    '确认所有库位标签清晰。',
+    '归档上次巡检报告。',
+    '备好验收清单并编号。',
+    '逐台检查控制器状态。',
+    '发现异常立即上报现场主管。',
+    '未通过复核前不得投入运行。',
+    '验收记录必须由双方签字。',
+    '保管员清点备用零件。',
+    '交接后将原始凭证移交财务。'
+  ];
+  const uneven = [
+    '# 设备验收',
+    '## 现场准备',
+    ...handover.slice(0, 8),
+    '## 资料移交',
+    ...handover.slice(8)
+  ].join('\n');
+  test('6. complete attachment coverage reflows uneven sections, preserving order, duplicates and line evidence', async ({
+    browser
+  }) => {
+    for (const [prompt, source, expected, pages] of [
+      ['把附件整理成3页PPT，完整保留全部要点。', uneven, handover, 3],
+      ['把附件整理成2页PPT，全部条目都要保留。', handover.slice(0, 6).join('\n'), handover.slice(0, 6), 2],
+      [
+        '根据附件制作2页PPT，不要遗漏任何要点。',
+        Array(6).fill(handover[0]).join('\n'),
+        Array(6).fill(handover[0]),
+        2
+      ],
+      [
+        '根据附件制作3页PPT，保留“照明线路”、“库位标签”、“巡检报告”、“验收清单”、“控制器”和“上报现场主管”，不要联网。',
+        uneven,
+        handover,
+        3
+      ]
+    ]) {
+      const workspace = folder(),
+        input = path.join(workspace, '核验.md');
+      fs.writeFileSync(input, source);
+      const result = await fromFiles(orchestrate(browser, [], { workspace }), [input], prompt);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.deepEqual(
+        result.toolCalls.map((c) => c.name),
+        ['read_file', 'export_office_document']
+      );
+      assert.equal(result.usage?.totalTokens ?? 0, 0);
+      const archive = await JSZip.loadAsync(fs.readFileSync(result.artifacts[0]));
+      const visible = [];
+      const evidence = [];
+      for (let i = 2; i <= pages; i++) {
+        const page = await inspectOfficeFile(result.artifacts[0], { slide: i });
+        visible.push(...page.paragraphs.map((p) => p.text).filter((t) => expected.includes(t)));
+        const notes = await archive.file('ppt/notesSlides/notesSlide' + i + '.xml').async('string');
+        for (const hit of notes.matchAll(/核验\.md · 第 (\d+) 行/gu)) evidence.push(Number(hit[1]));
+      }
+      assert.deepEqual(visible, expected);
+      assert.deepEqual(
+        evidence,
+        source.split('\n').flatMap((s, i) => (s.startsWith('#') ? [] : [i + 1]))
+      );
+      assert.equal(fs.readFileSync(input, 'utf8'), source);
+    }
+  });
+  test('6. an explicit source checklist binds the actual decisions before model ranking', async ({
+    browser
+  }) => {
+    const workspace = folder(),
+      input = path.join(workspace, '计划.md');
+    const decisions = ['由韩梅负责跟进交付。', '采购预算不得超过6万元。', '未通过现场复核前不得放行。'];
+    const intro = [
+      '一期调研覆盖了12家门店。',
+      '与财务团队核实历史资料。',
+      '产品组梳理了3个上架渠道。',
+      '客服跟进了16条售后记录。',
+      '本季度开展8次现场走访。',
+      '新版手册共24页。',
+      '营销物料已经分发。'
+    ];
+    fs.writeFileSync(input, [...intro, ...decisions].join('\n'));
+    let asked = 0;
+    const task = orchestrate(
+      browser,
+      [
+        () => {
+          asked++;
+          return '1,2,3,4,5';
+        }
+      ],
+      { workspace }
+    );
+    const result = await fromFiles(
+      task,
+      [input],
+      '根据附件提炼成2页PPT，必须保留负责人、预算上限和验收条件。'
+    );
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(asked, 1);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 6).map((p) => p.text),
+      [...intro.slice(0, 2), ...decisions]
+    );
+    assert.match(result.content, /负责人.+预算上限.+验收条件/u);
+  });
+  test('6. missing fields and impossible page counts are reported before inference or export', async ({
+    browser
+  }) => {
+    for (const [input, brief, reason] of [
+      [uneven, '根据附件制作2页PPT，保留所有条目。', /至少.*3.*页/u],
+      [
+        '负责人为韩梅。\n预算上限有待补充。\n已支出6万元。',
+        '根据附件做2页PPT，必须保留负责人和预算上限。',
+        /预算上限/u
+      ],
+      [
+        '# 交接\n已记录验收条件和负责人。\n设备型号为甲型。',
+        '根据附件做2页PPT，保留负责人、验收条件。',
+        /负责人/u
+      ]
+    ]) {
+      const workspace = folder(),
+        file = path.join(workspace, '启动会议.md');
+      fs.writeFileSync(file, input);
+      let calls = 0;
+      const task = orchestrate(
+        browser,
+        [
+          () => {
+            calls++;
+            return '1,2';
+          }
+        ],
+        { workspace }
+      );
+      const result = await fromFiles(task, [file], brief);
+      assert.notEqual(result.runStatus, 'completed', result.content);
+      assert.match(result.content, reason);
+      assert.equal(calls, 0);
+      assert(!result.toolCalls?.some((c) => c.name === 'export_office_document'));
+      assert(!fs.readdirSync(workspace).some((n) => n.endsWith('.pptx')));
+    }
+  });
+  test('6. decisions belong to the requested section and clause, even on a shared slide', async () => {
+    const outline = (body, requirements) =>
+      outlineDocuments(
+        [{ name: '分厂计划.md', kind: 'text', body }],
+        { files: [], locks: [], localOnly: true },
+        '按附件做2页PPT，保留' + requirements + '。',
+        2,
+        async () => assert.fail('unexpected model call'),
+        () => {}
+      );
+    await assert.rejects(
+      outline('甲厂暂未申报，乙厂预算上限是12万元。\n乙厂由吕欣负责报送。', '甲厂的预算上限和乙厂的负责人'),
+      /甲厂预算上限/u
+    );
+    await assert.rejects(outline('经费不得超过12万元。\n已按期到货。', '验收条件'), /验收条件/u);
+    await assert.rejects(
+      outline('## 甲厂\n尚未报送。\n## 乙厂\n预算上限为12万元。', '甲厂预算上限、截止日期'),
+      /甲厂预算上限.*截止日期/u
+    );
+    const mixed = await outline(
+      '# 两地汇报\n## 甲厂\n预算上限为12万元。\n由吕欣负责报送。\n## 乙厂\n预算上限为8万元。\n由王旭负责报送。',
+      '甲厂预算上限和乙厂负责人'
+    );
+    assert.deepEqual(mixed.slides[0].bullets, [
+      '甲厂 · 预算上限为12万元。',
+      '甲厂 · 由吕欣负责报送。',
+      '乙厂 · 预算上限为8万元。',
+      '乙厂 · 由王旭负责报送。'
+    ]);
+    assert.match(mixed.slides[0].notes, /第 7 行\n由王旭负责报送。/u);
+    const list = [
+      '一、核对物品信息。',
+      '二、汇总原始凭证。',
+      '三、登记差异。',
+      '四、复核材料。',
+      '五、交由经办人签字。',
+      '六、提交验收记录。'
+    ];
+    const full = await outline(['# 受理步骤', ...list].join('\n'), '以下所有内容');
+    assert.deepEqual(full.slides[0].bullets, list);
+  });
+  test('6. complete excerpts size pages by line cost instead of the number of sentences', async () => {
+    const paragraph =
+      '应核对移交方提供的测试报告、物品编号和验收记录，将仍需补充的材料写在清单末尾，签字前双方再次交叉检查，出现差异就暂停验收并报告值班主管，所有缺失项要逐一核销。';
+    const items = Array.from({ length: 12 }, (_, i) => '第' + (i + 1) + '组' + paragraph);
+    const draft = await outlineDocuments(
+      [{ name: '原件.txt', kind: 'text', body: items.join('\n') }],
+      { files: [], locks: [], localOnly: false },
+      '把附件整理成PPT，保留全部要点。',
+      undefined,
+      async () => assert.fail('all items requested, no ranking needed'),
+      () => {}
+    );
+    assert.equal(draft.slides.length, 4);
+    assert.deepEqual(
+      draft.slides.flatMap((slide) => slide.bullets),
+      items
+    );
+    assert.equal(draft.kept, draft.total);
+  });
   test('6. on quota failure local extraction still covers required text at the end of a long attachment', async ({
     browser
   }) => {
@@ -1180,6 +1384,41 @@ module.exports = ({
     assert.deepEqual(deck.slides[0].bullets, [rows[0], rows[2], rows[6], rows[7], rows[8]]);
   });
 
+  test('6. source titles and first section labels stay separate from short operational requirements', async () => {
+    const render = (kind, body) =>
+      outlineDocuments(
+        [{ kind, body, name: '从系统导出的文件.' + (kind === 'pdf' ? 'pdf' : 'docx') }],
+        { files: [], locks: [], localOnly: true },
+        '整理成3页PPT，保留全部要点。',
+        3,
+        async () => assert.fail('unexpected ranking'),
+        () => {}
+      );
+    for (const [kind, source] of [
+      [
+        'pdf',
+        '--- 第 1 页 ---\n现场验收\n现场准备\n未复核不得签字\n核对物品清单。\n--- 第 2 页 ---\n资料移交\n交出原始凭证。'
+      ],
+      ['pdf', '现场验收\n现场准备\n未复核不得签字\n核对物品清单。\f资料移交\n交出原始凭证。'],
+      ['word', '## 现场验收\n\n## 现场准备\n未复核不得签字\n核对物品清单。\n## 资料移交\n交出原始凭证。']
+    ]) {
+      const deck = await render(kind, source);
+      assert.equal(deck.title, '现场验收');
+      assert.deepEqual(
+        deck.slides.map((s) => s.title),
+        ['现场准备', '资料移交']
+      );
+      assert.deepEqual(
+        deck.slides.flatMap((s) => s.bullets),
+        ['未复核不得签字', '核对物品清单。', '交出原始凭证。']
+      );
+      assert.match(deck.slides[0].notes, kind === 'pdf' ? /第 1 页/u : /第 4 段/u);
+      assert.equal(deck.kept, 3);
+    }
+    const plain = await render('pdf', '未通过复核不得放行\n移交资料。\f核对证件\n检查状态。');
+    assert(plain.slides[0].bullets.includes('未通过复核不得放行'));
+    assert(plain.slides[1].bullets.includes('核对证件'));
+  });
   test('6. PDF covers and repeated folios stay out of the body on both page separator formats', async () => {
     const pages = ['新员工仓库盘点培训', '盘点前准备\n核对实物。\n2026\n02', '复核\n主管签字。\n03'];
     for (const body of [

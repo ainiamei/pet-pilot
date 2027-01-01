@@ -1048,11 +1048,13 @@ export class PresentationTurn {
       this.materialSummary =
         '已核对 ' +
         materials.documents.length +
-        ' 份附件，选用 ' +
+        (draft.complete ? ' 份附件，按原文顺序保留了 ' : ' 份附件，选用 ') +
         draft.kept +
         '/' +
         draft.total +
-        ' 条原文。可在备注中查看出处。' +
+        ' 条原文。' +
+        (draft.fields.length ? '已保留' + draft.fields.join('、') + '。' : '') +
+        '可在备注中查看出处。' +
         (draft.offlineFallback ? '模型暂时不可用，本次使用本地原文摘录。' : '');
       progress('正在生成并核对 ' + this.pages + ' 页 PowerPoint 和原文出处…');
       const call = presentationCall('export_office_document', {

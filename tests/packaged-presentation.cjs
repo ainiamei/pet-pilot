@@ -41,6 +41,83 @@ async function contents(bytes) {
   return pages;
 }
 
+// Compare the original lines with the saved shapes and the source positions
+// in the same slide's notes, without relying on the writer's own counters.
+async function verifyCoverage(workbench, read, timeoutMs) {
+  const name = '交接记录.md';
+  const input = path.join(workbench.workspace, name);
+  const original = [
+    '# 交接记录',
+    '## 交接准备',
+    '清点已经入库的配件。',
+    '本月已归档12份报告。',
+    '本期清点了8个库位。',
+    '本批材料包含20件样品。',
+    '交付前核对设备清单。',
+    '由许宁负责出库。',
+    '采购预算不得超过6万元。',
+    '未完成现场复核前不得放行。',
+    '## 交接记录',
+    '清点已经入库的配件。',
+    '双方确认交接清单。'
+  ];
+  const source = Buffer.from(original.join('\n'));
+  await writeFile(input, source, { flag: 'wx' });
+  const run = (prompt) => workbench.send(prompt, 'auto', timeoutMs, [input]);
+  const full = await run('把附件整理成3页PPT，完整保留全部要点。');
+  const pages = await contents(await read(full.artifacts[0]));
+  const required = original.filter((s) => !s.startsWith('#'));
+  const rows = pages.slice(1).flatMap((page) => page.paragraphs.filter((p) => required.includes(p)));
+  const refs = pages.slice(1).flatMap((page) =>
+    Array.from(page.notes.matchAll(/交接记录\.md · 第 (\d+) 行/gu), (m) => {
+      const line = Number(m[1]);
+      return page.paragraphs.includes(original[line - 1]) ? line : -1;
+    })
+  );
+  const selected = await run('根据附件提炼成2页PPT，保留负责人、预算上限和验收条件。不要联网。');
+  const brief = await contents(await read(selected.artifacts[0]));
+  const short = await run('将附件制作为2页PPT，保留全部条目，不要联网。');
+  const missing = await run('根据附件做2页PPT，必须保留截止日期，离线处理。');
+  const once = (r) =>
+    r.status === 'completed' &&
+    !r.bundled &&
+    r.artifacts.length === 1 &&
+    r.calls.length === 2 &&
+    r.calls[0].name === 'read_file' &&
+    r.calls[1].name === 'export_office_document' &&
+    r.calls.every((c) => c.status === 'done');
+  const blocked = (r) =>
+    r.status === 'failed' &&
+    !r.artifacts.length &&
+    !r.bundled &&
+    r.calls.length === 1 &&
+    r.calls[0].name === 'read_file';
+  return {
+    allExcerptsVerified:
+      once(full) &&
+      pages.length === 3 &&
+      JSON.stringify(rows) === JSON.stringify(required) &&
+      JSON.stringify(refs) === JSON.stringify(original.flatMap((s, i) => (s.startsWith('#') ? [] : [i + 1]))),
+    requiredDecisionsVerified:
+      once(selected) &&
+      brief.length === 2 &&
+      original
+        .slice(7, 10)
+        .every(
+          (s, i) =>
+            brief[1].paragraphs.includes('交接准备 · ' + s) &&
+            brief[1].notes.includes('交接记录.md · 第 ' + (i + 8) + ' 行') &&
+            brief[1].notes.includes(s)
+        ),
+    incompleteExcerptPrevented:
+      blocked(short) &&
+      /至少需要\s*3\s*页/u.test(short.content) &&
+      blocked(missing) &&
+      missing.content.includes('截止日期') &&
+      source.equals(await read(input))
+  };
+}
+
 async function verifyAttachment(workbench, read, timeoutMs) {
   const name = '放行核验.md';
   const input = path.join(workbench.workspace, name);
@@ -1164,6 +1241,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ' && !(messages[3].usage?.totalTokens)})'
   );
   const attachment = await verifyAttachment(workbench, read, timeoutMs);
+  const coverage = await verifyCoverage(workbench, read, timeoutMs);
   const data = await verifyDataSlide(workbench, read, timeoutMs);
   const formula = await verifyFormulaSlide(workbench, read, timeoutMs);
   const repeat = await verifyFormulaSlide(workbench, read, timeoutMs, true);
@@ -1183,6 +1261,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
     reply,
     evidence: {
       ...attachment,
+      ...coverage,
       ...data,
       ...selected,
       ...imported,

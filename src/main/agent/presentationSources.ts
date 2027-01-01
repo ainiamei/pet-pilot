@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import type { ChatMessage } from '../../shared/types';
+import { noOmissions } from './presentationCoverage';
 import { inlineFigures, type FigureBrief } from './inlineFigures';
 import type { ChartTextRevision } from './chartText';
 import type { CorrectionPlan } from './chartCorrections';
@@ -117,6 +118,7 @@ export function documentInputs(
       /图表|柱状图|柱形图|折线图|饼状?图|chart/iu.test(command));
   if (!hasTables && attachments.some((file) => /\.(?:xlsx|csv|tsv)$/iu.test(file))) return;
   if (!hasTables && /对比/.test(command)) return;
+  if (!hasTables) command = command.replace(noOmissions, '保留全部要点');
   if (hasTables) {
     if (/\.(?:xlsx|csv|tsv)\b/iu.test(command)) return;
     // A qualified Excel rectangle names a worksheet, never a file to open.
