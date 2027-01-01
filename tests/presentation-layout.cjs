@@ -419,6 +419,54 @@ module.exports = ({
     assert(opposite.includes(common) && opposite.includes(distinct[1][2]));
   });
 
+  test('6. mixed-script body copy preserves words and balances the final line on the requested page', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const paragraph = [
+      '优化服务窗口，把 A-01 至 A-08 的历史记录与新版清单逐条核对。',
+      'Preserve the source workbook, formulas and notes when reopening a draft.',
+      '指标口径保持一致，分别列出第一季度与第二季度的客户反馈数量。',
+      '提问前整理资料来源、负责人、复核日期和上次确认的业务范围。',
+      '在旧版客户端和新版网页各跑一遍，保留对应的验收记录。'
+    ].join(' ');
+    const note = '以保存在本地的工作簿为准。';
+    const data = {
+      title: '验收说明',
+      format: 'pptx',
+      outputPath: '验收说明.pptx',
+      slides: [{ title: '复核要点', bullets: [paragraph], notes: note }]
+    };
+    const job = orchestrate(browser, [[['export_office_document', data]], '已生成演示文稿。'], { workspace });
+    const result = (
+      await job.orchestrator.sendMessage({
+        sessionId: job.session.id,
+        prompt: '制作一份 2 页的验收说明 PPT。',
+        mode: 'auto',
+        sourceContext: '验收资料。'
+      })
+    ).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const [file] = result.artifacts;
+    const deck = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(deck.slides.length, 2);
+    const body = deck.slides[1];
+    const lines = body.blocks
+      .filter((block) => block.text)
+      .slice(1, -1)
+      .flatMap((block) => block.text.split('\n'));
+    assert.equal(body.notes.trim(), note);
+    assert.equal(lines.length, 5);
+    assert.equal(lines.join('').replace(/\s+/gu, ''), paragraph.replace(/\s+/gu, ''));
+    assert(lines.some((line) => line.includes('source workbook')));
+    assert(lines.every((line) => !/^\p{P}/u.test(line)));
+    assert(
+      lines.every(
+        (line) => Array.from(line).reduce((n, c) => n + (c.codePointAt(0) > 0x2e7f ? 2 : 1), 0) <= 76
+      )
+    );
+    assert(lines.at(-1).length >= 20);
+  });
   test('6. general tool turns count the cover and every physical page before publishing', async ({
     browser
   }) => {

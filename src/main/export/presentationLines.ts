@@ -1,20 +1,88 @@
-/** The outline and the PowerPoint writer must budget the same number of physical lines. */
-export function presentationLines(text: string): string[] {
-  const lines: string[] = [];
-  let line = '';
-  let used = 0;
-  for (const char of text) {
-    const units = char.codePointAt(0)! > 0x2e7f ? 2 : 1;
-    if (used + units > 76) {
-      lines.push(line.trimEnd());
-      line = '';
-      used = 0;
+const lineWidth = 76;
+let segmenter: Intl.Segmenter | undefined;
+
+function wordsOf(text: string) {
+  segmenter ??= new Intl.Segmenter('zh-Hans', { granularity: 'word' });
+  return segmenter.segment(text);
+}
+
+function unitsOf(char: string) {
+  return char.codePointAt(0)! > 0x2e7f ? 2 : 1;
+}
+
+/** The outline needs only the minimum line count, not the actual breakpoints. */
+export function presentationLineCount(text: string) {
+  let lines = 0;
+  let width = 0;
+  for (const char of text.trim()) {
+    const units = unitsOf(char);
+    if (width + units > lineWidth) {
+      lines++;
+      width = 0;
     }
-    line += char;
-    used += units;
+    width += units;
   }
-  if (line.trim()) lines.push(line.trim());
-  return lines;
+  return lines + Number(width > 0);
+}
+
+function breakCosts(text: string, chars: string[]) {
+  const costs = new Uint32Array(chars.length + 1);
+  costs.fill(20000);
+  let offset = 0;
+  for (const { segment } of wordsOf(text)) {
+    // Word boundaries are UTF-16 offsets. Count code points instead, like the
+    // width budget, so a supplementary character never offsets later cuts.
+    const start = offset;
+    offset += Array.from(segment).length;
+    if (start === 0) continue;
+    const previous = chars[start - 1];
+    const next = chars[start];
+    if (/^[，。、；：！？”’）】》,.;:!?%)\]]$/u.test(next) || /[“‘（【《(\[]/u.test(previous))
+      costs[start] = 40000;
+    else if (/\s/u.test(next)) costs[start] = 400;
+    else if (/\s|[。！？；.!?]/u.test(previous)) costs[start] = 0;
+    else if (/[，、,：:]/u.test(previous)) costs[start] = 20;
+    else if (
+      (/[\dA-Za-z]/u.test(previous) && /[-/.]/u.test(next)) ||
+      (/[-/.]/u.test(previous) && /[\dA-Za-z]/u.test(next))
+    )
+      costs[start] = 12000;
+    else costs[start] = 150;
+  }
+  costs[chars.length] = 0;
+  return costs;
+}
+
+/** Among all wraps with the fewest lines choose the most even one, preferring
+ * whole words and keeping punctuation with its sentence. Each candidate spans
+ * at most one line. The page budget always takes precedence. */
+export function presentationLines(text: string): string[] {
+  const value = text.trim();
+  if (!value) return [];
+  if (presentationLineCount(value) === 1) return [value];
+  const chars = Array.from(value);
+  const breaks = breakCosts(value, chars);
+  const lines = new Uint32Array(chars.length + 1);
+  const next = new Uint32Array(chars.length);
+  const cost = new Float64Array(chars.length + 1);
+  for (let start = chars.length - 1; start >= 0; start--) {
+    let width = 0;
+    for (let end = start + 1; end <= chars.length; end++) {
+      width += unitsOf(chars[end - 1]);
+      if (width > lineWidth) break;
+      const count = 1 + lines[end];
+      const penalty = cost[end] + breaks[end] + (lineWidth - width) ** 2;
+      if (!next[start] || count < lines[start] || (count === lines[start] && penalty < cost[start])) {
+        lines[start] = count;
+        cost[start] = penalty;
+        next[start] = end;
+      }
+    }
+  }
+  const result: string[] = [];
+  for (let start = 0; start < chars.length; start = next[start])
+    result.push(chars.slice(start, next[start]).join('').trim());
+  return result;
 }
 
 /** Prefer breakpoints between words. A single Han modifier or particle can
@@ -25,7 +93,7 @@ function balancedHanSize(text: string, w: number, h: number, preferred: number) 
   const chars = Array.from(text);
   const length = chars.length;
   if (length + 0.18 <= (w * 72) / preferred || (preferred * 2 * 1.42 > h * 72 && preferred < 34)) return;
-  const words = new Intl.Segmenter('zh-Hans', { granularity: 'word' }).segment(text);
+  const words = wordsOf(text);
   let end = 0;
   const boundaries = new Set<number>([0]);
   for (const word of words) {

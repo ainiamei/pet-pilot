@@ -5,7 +5,7 @@ import type { ChatMessage, TaskRequirements, ToolCallEntry } from '../../shared/
 import { isOrdinaryChat } from './quickChat';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { designForBrief } from '../export/presentationDesign';
-import { presentationLines } from '../export/presentationLines';
+import { presentationLineCount } from '../export/presentationLines';
 import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
 import { restoreChartText } from './chartText';
 import { chartInputs, chartOutline, verifyChartLocks } from './presentationTables';
@@ -575,7 +575,7 @@ function fitAdjacentSections(slides: Slide[], prompt: string) {
     if (
       title.length > 34 ||
       bullets.length > 6 ||
-      bullets.some((point) => presentationLines(point).length !== 1)
+      bullets.some((point) => presentationLineCount(point) !== 1)
     )
       continue;
     const summary = /结论|小结|概述|概览|总结|建议|下一步|回顾/u.test(title);

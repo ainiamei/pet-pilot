@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import type { ChartSource, ChartTextEdit, SlideDeck } from '../../shared/presentation';
-import { presentationLines } from '../export/presentationLines';
+import { presentationLineCount } from '../export/presentationLines';
 import { ChartCorrectionIssue } from './chartCorrections';
 import type { chartOutline } from './presentationTables';
 import { rewriteFacts } from './rewriteIntegrity';
@@ -117,8 +117,8 @@ export async function restoreChartText(revision: ChartTextRevision, draft: Chart
       (source.chart ||
         (slide === 1
           ? line !== 0
-          : page.bullets.some((bullet) => presentationLines(bullet).length !== 1) ||
-            presentationLines(revised).length !== 1))
+          : page.bullets.some((bullet) => presentationLineCount(bullet) !== 1) ||
+            presentationLineCount(revised) !== 1))
     )
       throw conflict;
     const fresh =

@@ -4,7 +4,7 @@ import type { PresentationWriter } from './presentationTurn';
 import type { DocumentSource, SourceRequest } from './presentationSources';
 import { isFailoverWorthyError } from './costAndFailover';
 import { containsMemorySecret } from '../memory/memoryEngine';
-import { presentationLines } from '../export/presentationLines';
+import { presentationLineCount as lines } from '../export/presentationLines';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
 
 interface Passage {
@@ -19,7 +19,6 @@ interface Passage {
 
 const width = (value: string) =>
   Array.from(value).reduce((sum, c) => sum + (c.codePointAt(0)! > 0x2e7f ? 2 : 1), 0);
-const lines = (text: string) => presentationLines(text).length;
 
 /** Split at sentence boundaries, keeping the source's numbers and clauses intact. */
 function sentences(line: string) {
