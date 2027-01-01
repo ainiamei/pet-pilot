@@ -206,12 +206,22 @@ async function sendFromComposer(workbench, prompt, mode = 'chat') {
     5000,
     'composer_input_failed'
   );
-  await pressEnter(workbench);
   const lookup = `window.pilotAPI.getInitState().then(({sessions}) => sessions.flatMap(session =>
     session.messages.filter(m => m.role === 'user' && m.content === ${expected}).map(m=>({sessionId:session.id,executionId:m.executionId}))))`;
+  // Only submissions from this Enter key count. Identical prompts in previous
+  // chats must neither satisfy the receipt nor look like a double submission.
+  const previous = await workbench.evaluate(lookup);
+  const submissions = async () => {
+    const matches = await workbench.evaluate(lookup);
+    return matches.filter(
+      (item) =>
+        !previous.some((old) => old.sessionId === item.sessionId && old.executionId === item.executionId)
+    );
+  };
+  await pressEnter(workbench);
   const receipt = await poll(
     async () => {
-      const matches = await workbench.evaluate(lookup);
+      const matches = await submissions();
       if (matches.length > 1) throw new Error('duplicate_chat_submission');
       return matches[0];
     },
@@ -227,8 +237,13 @@ async function sendFromComposer(workbench, prompt, mode = 'chat') {
   )
     throw new Error('missing_chat_receipt');
   const result = await workbench.awaitTurn(sessionId, { timeoutMs: 30000, executionId });
-  const matches = await workbench.evaluate(lookup);
-  if (matches.length !== 1 || matches[0].sessionId !== sessionId || matches[0].executionId !== executionId)
+  const matches = await submissions();
+  if (
+    previous.some((old) => old.sessionId === sessionId) ||
+    matches.length !== 1 ||
+    matches[0].sessionId !== sessionId ||
+    matches[0].executionId !== executionId
+  )
     throw new Error('chat_receipt_mismatch');
   return result;
 }

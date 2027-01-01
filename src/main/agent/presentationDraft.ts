@@ -9,6 +9,80 @@ export interface Draft {
   slides: Slide[];
 }
 
+/** Capture one explicit request for a simulated record. A real case,
+ * supplied text, a negation or a quoted example is not a writing prompt. */
+export function requestedActionExample(prompt: string) {
+  const command = prompt.normalize('NFKC').replace(/[「“《"][^」”》"\n]+[」”》"]/gu, '');
+  if (/真实|实际案例|原文|逐字|编造|虚构|不要举例|无需举例|仅用|只用资料|只根据|每页|原样/u.test(command))
+    return;
+  const requests = Array.from(
+    command.matchAll(
+      /(?:^|[,。;!\n])\s*(?:请|并|再|另外|顺便|最后|务必|需要|要|请再|并且)?\s*(?:举|给出?|提供|展示|加入|附上?|包含)(?:一|1)?(?:个|则|份|段|张)\s*(?:具体的?|关于)?([\p{L}\p{N} ·_-]{2,24}?)的?(?:例子|示例|实例|案例)(?=\s*(?:[,。;!?\n]|$))/gu
+    )
+  );
+  if (requests.length !== 1) return;
+  const subject = requests[0][1].trim();
+  if (/(?:纪要|会议记录|交接记录|交接清单|行动项|待办(?:事项|清单)?|任务清单)$/u.test(subject))
+    return subject;
+}
+
+/** Use one source sentence for both the spoken example and its written
+ * action. Never let a second generation assign a person or change a date. */
+function actionExcerpt(line: string, subject: string) {
+  const value = /^(?:示例|模拟|例如)?[：:\s]*(?:原话|原句|原文|发言|对话|输入)[：:\s]+(.+)/u.exec(line)?.[1];
+  const quote = value
+    ?.trim()
+    .replace(/^[“「"]/u, '')
+    .replace(/[”」"。！!.]+$/u, '');
+  if (
+    !quote ||
+    quote.length > 54 ||
+    /[。！？?；;]|待定|某某|张三|李四|此处|示例|举例|原话|输入|输出|下列|以下/u.test(quote) ||
+    (quote.includes(subject) && /撰写|生成|整理出|编写|写一|自动提取|提炼/u.test(quote))
+  )
+    return;
+  const action = quote.replace(/^(?:请|麻烦|辛苦|记得|帮我)\s*/u, '');
+  if (action.length < 6 || action === quote) return;
+  return {
+    original: '示例原话　“' + quote + '。”',
+    result: '待办事项　' + action + '。'
+  };
+}
+
+/** When a short rewrite cannot supply an example, a generic demonstration
+ * may refer to another reviewed section. Never substitute a different topic
+ * for a qualified example, or take a quotation from an unrelated page. */
+export function sectionExample(pages: Slide[], subject: string) {
+  if (!/^(?:会议纪要|会议记录|交接记录|交接清单|行动项|待办(?:事项|清单)?|任务清单)$/u.test(subject)) return;
+  if (pages.some((page) => page.bullets.some((line) => /原话|示例|原句/u.test(line)))) return;
+  const reference = pages.find(
+    (page) =>
+      !page.title.includes(subject) &&
+      /^[\p{L} ]{4,22}$/u.test(page.title) &&
+      !/示例|概述|总结|致谢|目录|案例|常见问题/u.test(page.title)
+  );
+  if (reference) return '示例原话：请把「' + reference.title + '」这页整理成讲义，交给会务组核对。';
+}
+
+export function prepareActionExample(pages: Slide[], subject: string) {
+  const reminder = '对照原话核对动作、对象和条件，分工不清时再向发言人确认。';
+  for (const page of pages) {
+    if (!page.title.includes(subject)) continue;
+    // Only replace a dedicated demonstration, not a mixed agenda page.
+    const originals = page.bullets.filter(
+      (line) =>
+        line !== reminder &&
+        !/^(?:示例)?(?:整理)?(?:结果|输出|成品|行动项|待办事项|纪要|核对|检查|复核)/u.test(line)
+    );
+    if (originals.length !== 1) continue;
+    const pair = actionExcerpt(originals[0], subject);
+    if (!pair) continue;
+    page.bullets = [pair.original, pair.result, reminder];
+    page.notes = '请听众找出原话里明确交代的事，再说说还有哪些信息需要确认。';
+    return pair;
+  }
+}
+
 const controls =
   /<\/?(?:tool_call|function|parameter|think|script|system|assistant|tool_response)(?:\s|=|>)|<\|[^>]*\|>/i;
 

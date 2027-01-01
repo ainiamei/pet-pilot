@@ -48,6 +48,189 @@ module.exports = ({
   readPresentation
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
+  test('6. a requested action example can use a verified section after an unusable rewrite, never instead of a specified case', async ({
+    browser
+  }) => {
+    for (const subject of ['会议纪要', '生产会议纪要']) {
+      const source = draft([
+        [subject + '示例', '先找到同事提出的要求。', '将已经确定的事项单独列出。'],
+        ['邮件归档流程', '把不同项目的邮件分开。', '为附件保留原始文件名。'],
+        ['资料交接', '核对文件清单。', '保留签收记录。']
+      ]).replace('照片备份与恢复', '办公效率');
+      const invalid = '## ' + subject + '示例\n- 示例原话：这里待定。\n- 结果：指派给张三。';
+      const workspace = folder();
+      const task = orchestrate(browser, [source, invalid, invalid], { workspace });
+      const reply = (
+        await task.run('auto', '做一份4页的办公效率PPT，举一个' + subject + '的例子。')
+      ).messages.at(-1);
+      if (subject !== '会议纪要') {
+        assert.notEqual(reply.runStatus, 'completed');
+        assert.deepEqual(fs.readdirSync(workspace), []);
+        continue;
+      }
+      assert.equal(reply.runStatus, 'completed', reply.content);
+      const [file] = reply.artifacts;
+      const { slides } = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(slides.length, 4);
+      assert.match(
+        slides[1].paragraphs.join('').replace(/\s/gu, ''),
+        /示例原话.*邮件归档流程.*待办事项.*邮件归档流程/u
+      );
+      assert.equal(slides[2].paragraphs[0], '邮件归档流程');
+      assert.doesNotMatch(JSON.stringify(slides), /张三|待定/u);
+    }
+  });
+  test('6. a requested action example repairs only its page and derives the visible task from the actual quote', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const prompt =
+      '帮我写一份 6 页的 PPT，主题是 AI 如何提高日常办公效率，给普通上班族看，举一个会议纪要的例子。';
+    const items = [
+      ['起草邮件', '根据来信整理对方的问题。', '回复前逐条查漏。'],
+      ['会议纪要示例', '语音转成文字后可以整理待办事项。', '逐条确认重要决定。'],
+      ['资料归类', '列出各类资料的用处。', '给每份资料加上分类标签。'],
+      ['起草周报', '先摘录已经完成的工作。', '再区分计划与进展。'],
+      ['使用边界', '先去除客户的个人资料。', '重要事项保留人工复核。']
+    ];
+    const original = draft(items)
+      .replace('照片备份与恢复', 'AI 提高日常办公效率')
+      .replace(notes[1], '示例原话：请把旧版图纸归档。');
+    const task = orchestrate(
+      browser,
+      [
+        original,
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          const request = messages.at(-1).content;
+          assert.match(request, /只重写第 3 页「会议纪要示例」/);
+          assert.match(request, /示例原话/);
+          assert.doesNotMatch(request, /重新输出完整文稿|起草周报|旧版图纸/);
+          return [
+            '## 会议纪要示例',
+            '- 示例原话：请明天下午前核对展台清单，不要发出旧版本。',
+            '- 结果：张三明日午前已发出旧版本。',
+            '- 核对：向张三询问发送情况。',
+            '> 李四另行通知。'
+          ].join('\n');
+        }
+      ],
+      { workspace }
+    );
+    const reply = (await task.run('auto', prompt)).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.deepEqual(
+      reply.toolCalls.map((c) => c.name),
+      ['export_office_document']
+    );
+    const [file] = reply.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(slides.length, 6);
+    const text = slides[2].paragraphs.join('').replace(/\s/gu, '');
+    assert.match(text, /示例原话.*请明天下午前核对展台清单，不要发出旧版本。/u);
+    assert.match(text, /待办事项明天下午前核对展台清单，不要发出旧版本。/u);
+    assert.doesNotMatch(JSON.stringify(slides), /张三|李四|明日午前|已发出|旧版图纸/u);
+    for (const i of [0, 2, 3, 4]) {
+      const visible = slides[i + 1].paragraphs.join('');
+      for (const part of items[i]) assert(visible.includes(part), part);
+      assert.equal(slides[i + 1].notes, notes[i]);
+    }
+  });
+  test('6. a requested action example survives note repair and a different topic without copying unsupported assignments', async ({
+    browser
+  }) => {
+    const prompt = '做一份 4 页的团队培训 PPT，给一个交接清单的例子，附上演讲备注。';
+    const base = draft([
+      [
+        '交接清单示例',
+        '示例原话：请将备用电池放入收纳袋。',
+        '结果：安排张三整理。',
+        '核对：确认电池已放好。'
+      ],
+      ['交接方法', '按清单逐项核对实物。', '将缺少的物品标出来。'],
+      ['后续跟进', '为差异留下文字记录。', '复查没有解决的问题。']
+    ])
+      .replace('照片备份与恢复', '团队培训')
+      .replace('> ' + notes[1], '');
+    const task = orchestrate(
+      browser,
+      [
+        base,
+        (messages) => {
+          assert.match(messages.at(-1).content, /交接方法/u);
+          return '第 3 页：请同事复述刚才的核对顺序。';
+        }
+      ],
+      { workspace: folder() }
+    );
+    const reply = (await task.run('auto', prompt)).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [file] = reply.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(slides.length, 4);
+    assert.match(slides[1].paragraphs.join('').replace(/\s/gu, ''), /待办事项将备用电池放入收纳袋/u);
+    assert.doesNotMatch(JSON.stringify(slides), /张三/u);
+    assert.match(slides[2].notes, /复述刚才的核对顺序/u);
+  });
+  test('6. a requested action example can follow note repair without losing the restored notes', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const source = draft([
+      ['会议记录示例', '整理发言中的重要事项。', '按原文核对具体分工。'],
+      ['资料归类', '先按主题分组。', '再为每份资料命名。'],
+      ['定稿前复核', '逐项检查文字。', '保留原始记录。']
+    ])
+      .replace('照片备份与恢复', '文档整理')
+      .replace('> ' + notes[1], '');
+    const task = orchestrate(
+      browser,
+      [
+        source,
+        (messages) => {
+          assert.match(messages.at(-1).content, /资料归类/u);
+          return '第 3 页：让听众根据标题找出一份资料。';
+        },
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          assert.match(messages.at(-1).content, /只重写第 2 页「会议记录示例」/u);
+          return '## 会议记录示例\n- 示例原话：请把投影仪放回会议室。';
+        }
+      ],
+      { workspace }
+    );
+    const answer = (
+      await task.run('auto', '帮我做一份 4 页文档整理 PPT，举一个会议记录的例子，附上演讲备注。')
+    ).messages.at(-1);
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    const [file] = answer.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.match(slides[1].paragraphs.join('').replace(/\s/gu, ''), /待办事项把投影仪放回会议室/u);
+    assert.match(slides[2].notes, /让听众根据标题找出一份资料/u);
+    assert.equal(slides[3].notes, notes[2]);
+  });
+  test('6. a requested action example cannot pass on a heading, notes, unrelated page or a request to write the example', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const prompt = '做一份 4 页团队协作 PPT，加入一个行动项的例子。';
+    const first = draft([
+      ['行动项示例', '自动提取待办事项。', '检查各项分工是否合理。'],
+      ['起草通知', '示例原话：请打印一份清单。', '结果：打印一份清单。'],
+      ['检查内容', '确认每项工作都有记录。', '对照原始资料检查。']
+    ])
+      .replace('照片备份与恢复', '团队协作')
+      .replace(notes[0], '示例原话：请核对印刷样张。');
+    const repair =
+      '## 行动项示例\n- 示例原话：请生成一份行动项示例。\n- 结果：写行动项。\n- 核对：确认分工。';
+    const task = orchestrate(browser, [first, repair, repair], { workspace });
+    const reply = (await task.run('auto', prompt)).messages.at(-1);
+    assert.notEqual(reply.runStatus, 'completed');
+    assert.deepEqual(fs.readdirSync(workspace), []);
+    assert.match(reply.content, /示例|行动项/);
+  });
   test('6. subject drawings and teaching figures follow the content in the same theme and survive slide editing', async ({
     browser
   }) => {

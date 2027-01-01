@@ -25,6 +25,9 @@ import {
   MissingNotes,
   noteInstructions,
   readDraft,
+  requestedActionExample,
+  prepareActionExample,
+  sectionExample,
   type Draft,
   type NoteTarget,
   type Slide
@@ -577,6 +580,7 @@ class PageIssue extends Error {
 }
 
 class FactIssue extends PageIssue {}
+class ActionExampleIssue extends PageIssue {}
 
 class PageIssues extends Error {
   constructor(readonly pages: PageIssue[]) {
@@ -1238,6 +1242,12 @@ export class PresentationTurn {
         ? [...this.topics, this.topics.includes('常见问题') ? '要点回顾' : '常见问题']
         : sections;
     const factual = !evidence.length && hasPresentationFact(prompt);
+    const example = !factual && !current && !evidence.length ? requestedActionExample(prompt) : undefined;
+    const exampleGuide =
+      '为教学幻灯片提供一句同事在碰头会上说的原话。只返回两行 Markdown。首行用 ## 和空格开头，原样写指定的页标题。第二行以「- 示例原话：请」开头，用简短的中文安排一件日常工作，讲清具体物品、动作和去向。场景选自会场布置或物品交接。不涉及软件和个人信息，不写日期、数字、结果、解释或备注。';
+    const examplePlan = example
+      ? '\n只用一页讲「' + example + '示例」，其他正文页各讲原主题下不同的应用场景和具体做法。'
+      : '';
     const procedureExample =
       !factual &&
       !evidence.length &&
@@ -1312,11 +1322,13 @@ export class PresentationTurn {
       (conclusion ? '\n' + conclusion : '');
     const revision =
       '你是演示文稿编辑。检查意见不属于正文，直接给出修订后的内容。仅输出要求重写的页面，每页使用 Markdown。每页第一行用 ## 和空格开头，后面仅写指定的标题文字。然后三行 - 要点，最后一行 > 演讲备注。不要封面、其他页面、链接或工具调用。只用原题给出的事实，讲方法和条件。优先用可手工完成的例子，讲清如何记录状态、核对差异。不要增加个人信息、准入和处罚规定。不能编造数字、时限、结果，不得建议破坏性测试。';
-    const editorial = [instructions, revision, noteInstructions];
+    const editorial = [instructions, revision, noteInstructions, examplePlan, exampleGuide];
     let issue = '';
     let repair: ReturnType<typeof pageRepair>;
     let noteRepair: MissingNotes | undefined;
-    const maxAttempts = 3;
+    let maxAttempts = 3;
+    let exampleRequested = false;
+    let exampleBackup: string | undefined;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       progress(
         noteRepair
@@ -1330,10 +1342,15 @@ export class PresentationTurn {
         result = noteRepair
           ? await ask(noteInstructions, noteRepair.request)
           : repair
-            ? await ask(revision, lesson + '\n' + repair.request)
+            ? await ask(
+                repair.issues.some((problem) => problem instanceof ActionExampleIssue)
+                  ? exampleGuide
+                  : revision,
+                lesson + '\n' + repair.request
+              )
             : await ask(
                 instructions,
-                material + (issue ? '\n上次检查发现问题，请重新输出完整文稿。' + issue : '')
+                material + examplePlan + (issue ? '\n上次检查发现问题，请重新输出完整文稿。' + issue : '')
               );
       } catch (error) {
         if (
@@ -1348,10 +1365,22 @@ export class PresentationTurn {
       if (!result) return;
       let draft: Draft;
       let parsed: Draft | undefined;
-      const candidate = repair ? repair.merge(result.content) : result.content;
+      let candidate = repair ? repair.merge(result.content) : result.content;
       try {
         if (result.toolCalls.length) throw Error('请直接撰写正文，禁止调用工具。');
         parsed = noteRepair ? noteRepair.merge(candidate) : readDraft(candidate, prompt);
+        let exampleText = example && prepareActionExample(parsed.slides, example);
+        if (
+          example &&
+          !exampleText &&
+          exampleBackup &&
+          repair?.issues.some((problem) => problem instanceof ActionExampleIssue)
+        ) {
+          // Merge against the original deck, never the unusable response.
+          candidate = repair.merge(exampleBackup);
+          parsed = readDraft(candidate, prompt);
+          exampleText = prepareActionExample(parsed.slides, example);
+        }
         draft = reviewDraft(
           parsed,
           pageTarget,
@@ -1365,6 +1394,41 @@ export class PresentationTurn {
           attempt + 1 === maxAttempts,
           repair?.issues
         );
+        if (example && !exampleText) {
+          const message = '「' + example + '」需要一句可直接提取待办的示例原话。';
+          const index = parsed.slides.findIndex((page) => page.title.includes(example));
+          if (index < 0) throw Error(message);
+          const sourceLine = sectionExample(draft.slides, example);
+          exampleBackup = sourceLine ? '## ' + parsed.slides[index].title + '\n- ' + sourceLine : undefined;
+          // Reserve one short, page-only response if other repairs were
+          // needed first. A malformed example never extends its own budget.
+          if (!exampleRequested && attempt > 0) maxAttempts = 4;
+          exampleRequested = true;
+          if (noteRepair) {
+            candidate = [
+              '# ' + parsed.title,
+              ...parsed.slides.flatMap((page) => [
+                '## ' + page.title,
+                ...page.bullets.map((line) => '- ' + line),
+                ...(page.notes?.split('\n').map((line) => '> ' + line) ?? [])
+              ])
+            ].join('\n');
+            noteRepair = undefined;
+          }
+          throw new PageIssues([new ActionExampleIssue(index, message)]);
+        }
+        if (
+          example &&
+          exampleText &&
+          !draft.slides.some(
+            (page) =>
+              page.title.includes(example) &&
+              page.bullets.includes(exampleText.original) &&
+              page.bullets.includes(exampleText.result)
+          )
+        ) {
+          throw Error('正文需要保留「' + example + '」示例的原话和对应待办。');
+        }
         if (course) {
           const conflicts: PageIssue[] = [];
           for (const [index, page] of draft.slides.entries()) {
