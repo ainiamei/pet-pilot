@@ -51,7 +51,8 @@ export function rememberPresentation(
   input?: PresentationFile,
   chartSource?: PresentationFile['chartSource'],
   changedSlides?: number[],
-  design?: PresentationDesign
+  design?: PresentationDesign,
+  pageOrder?: readonly number[]
 ) {
   if (!/\.pptx$/i.test(file) || !path.isAbsolute(file)) return;
   try {
@@ -84,6 +85,7 @@ export function rememberPresentation(
             file: input.file,
             slide,
             ...(design && { design }),
+            ...(pageOrder && { pageOrder: [...pageOrder] }),
             ...(changedSlides && changedSlides.length > 1 ? { slides: changedSlides } : {})
           }
         : undefined;

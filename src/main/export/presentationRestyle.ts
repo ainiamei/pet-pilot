@@ -4,6 +4,7 @@ import type { PresentationDesign, SlideContent, SlideDeck } from '../../shared/p
 import { composePresentation, type PresentationPage } from './presentationExporter';
 import { designNames, paletteFor } from './presentationDesign';
 import { savedArtwork, sheetArea, type Artwork } from './presentationArtwork';
+import { updateFolio } from '../office/slideSequence';
 
 const unsupported = '这份文件包含无法无损重排的版式或对象。请使用 Intovo 生成的可编辑原稿，原文件未修改。';
 
@@ -65,15 +66,29 @@ async function render(
   key: PresentationDesign,
   font: string,
   artwork: (Artwork | undefined)[],
-  onlySlide?: number
+  onlySlide?: number,
+  layoutOrder?: number[]
 ) {
   const [title, subtitle] = deck.slides[0].paragraphs;
-  const presentation = composePresentation(title, subtitle, pages, key, font, artwork, onlySlide);
+  // Compose against the original neighbours, then apply the edited folio
+  // to the reference. Keep the strict XML comparison, including drawings.
+  const order = layoutOrder ?? deck.slides.map((_, i) => i + 1);
+  const logical = order.map((_, i) => order.indexOf(i + 1));
+  const presentation = composePresentation(
+    title,
+    subtitle,
+    logical.slice(1).map((i) => pages[i - 1]),
+    key,
+    font,
+    logical.map((i) => artwork[i]),
+    onlySlide === undefined ? undefined : order[onlySlide] - 1
+  );
   const data = await presentation.write({ outputType: 'nodebuffer' });
   if (!Buffer.isBuffer(data)) throw Error(unsupported);
   const zip = await JSZip.loadAsync(data);
   return async (index: number) => {
-    const position = onlySlide === undefined ? index + 1 : 1;
+    const original = order[index];
+    const position = onlySlide === undefined ? original : 1;
     const xml = await zip.file('ppt/slides/slide' + position + '.xml')?.async('string');
     if (!xml) throw Error(unsupported);
     const slide = new DOMParser().parseFromString(xml, 'application/xml');
@@ -83,7 +98,8 @@ async function render(
       slide
         .getElementsByTagNameNS('*', 'cSld')
         .item(0)
-        ?.setAttribute('name', 'Slide ' + (onlySlide + 1));
+        ?.setAttribute('name', 'Slide ' + original);
+    if (original !== index + 1) updateFolio(slide, original, index + 1, order.length);
     return slide;
   };
 }
@@ -91,7 +107,13 @@ async function render(
 /** Retarget a native cell outline before applying a text patch. Compare the
  * whole slide, including IDs, fills and coordinates, before regenerating it.
  * Text edits still go through the normal per-paragraph checks afterwards. */
-export async function prepareDiagram(deck: SlideDeck, index: number, xml: Document, expected: string[]) {
+export async function prepareDiagram(
+  deck: SlideDeck,
+  index: number,
+  xml: Document,
+  expected: string[],
+  layoutOrder?: number[]
+) {
   const slide = deck.slides[index];
   if (!index || !slide?.editing?.native || slide.textOnly || artworkOf(xml) !== 'selection') return xml;
   const page = content(slide, index - 1);
@@ -103,10 +125,10 @@ export async function prepareDiagram(deck: SlideDeck, index: number, xml: Docume
   const font = fontOf(xml);
   const pages = deck.slides.slice(1).map(content);
   const artwork = deck.slides.map((_, i) => (i === index ? ('selection' as const) : undefined));
-  const reference = await render(deck, pages, key, font, artwork, index);
+  const reference = await render(deck, pages, key, font, artwork, index, layoutOrder);
   if (signature(await reference(index)) !== signature(xml)) throw Error(unsupported);
   const updated = pages.map((item, i) => (i + 1 === index ? { ...item, diagramText } : item));
-  const next = await render(deck, updated, key, font, artwork, index);
+  const next = await render(deck, updated, key, font, artwork, index, layoutOrder);
   return next(index);
 }
 
@@ -127,14 +149,14 @@ export function planRestyle(deck: SlideDeck, design: PresentationDesign) {
   const to = paletteFor(design);
   return {
     design,
-    async apply(parts: SlideArtwork[], signal?: AbortSignal) {
+    async apply(parts: SlideArtwork[], signal?: AbortSignal, layoutOrder?: number[]) {
       const font = fontOf(parts[0].slide);
       // A title edit does not redraw the page. Reconstruct the original art
       // independently of the current wording, then compare every XML node.
       const artwork = parts.map(({ slide }) => artworkOf(slide));
       const draw = async (key: PresentationDesign) => {
         signal?.throwIfAborted();
-        const page = await render(deck, pages, key, font, artwork);
+        const page = await render(deck, pages, key, font, artwork, undefined, layoutOrder);
         return Promise.all(parts.map((_, i) => page(i)));
       };
       const reference = await draw(original);

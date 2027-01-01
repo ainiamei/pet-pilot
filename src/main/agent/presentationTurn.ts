@@ -1148,6 +1148,19 @@ export class PresentationTurn {
         progress('正在按原始表格核对分类、数值和单位…');
         const tables = chartInputs(materials.request, materials.tables);
         const draft = chartOutline(tables, materials.request, count);
+        const pageOrder = materials.request.revision?.pageOrder;
+        if (pageOrder) {
+          const total = draft.slides.length + 1;
+          if (
+            pageOrder[0] !== 1 ||
+            pageOrder.length !== total ||
+            new Set(pageOrder).size !== total ||
+            pageOrder.some((n) => !Number.isInteger(n) || n < 1 || n > total)
+          )
+            throw Error('新版图表无法与手动调整的页序逐页对应，请先恢复原始页序再调整图表。');
+          const sorted = pageOrder.slice(1).map((n) => draft.slides[n - 2]);
+          draft.slides.splice(0, draft.slides.length, ...sorted);
+        }
         const charts = draft.slides.filter((slide) => slide.chart).length;
         draft.subtitle ??= charts + ' 张图表  /  ' + draft.points + ' 个数据点';
         if (materials.request.chartText) {

@@ -75,6 +75,8 @@ export interface ChartSource {
   instruction?: { messageId: string; digest: string };
   corrections?: ChartCorrectionRef[];
   textEdits?: ChartTextEdit[];
+  /** Original one-based chart deck pages, in the user's current order. */
+  pageOrder?: number[];
   fieldHints?: string[];
   sheet?: string;
   selection?: ChartSelection;
@@ -97,6 +99,8 @@ export interface PresentationFile {
     file: string;
     slide: number;
     slides?: number[];
+    /** Previous one-based page at each position in this revision. */
+    pageOrder?: number[];
     design?: PresentationDesign;
   };
 }
@@ -164,6 +168,7 @@ export interface SlideGroup {
 }
 
 export interface SlideContent {
+  numbering?: { index: number; segments: string[] }[];
   verifiedCharts?: SlideSeries[][];
   chartIssue?: string;
   chart?: SlideChart;
@@ -184,6 +189,42 @@ export interface SlideContent {
 export interface SlideDeck {
   aspect: number;
   slides: SlideContent[];
+}
+
+/** Compare each page with its own source, not the one that previously
+ * occupied the destination. Only the generated folio changes its text. */
+export function matchesSlideOrder(deck: SlideDeck, copy: SlideDeck, order: readonly number[]) {
+  if (
+    !Array.isArray(order) ||
+    order.length !== deck.slides.length ||
+    copy.slides.length !== order.length ||
+    new Set(order).size !== order.length ||
+    copy.aspect !== deck.aspect
+  )
+    return false;
+  return copy.slides.every((slide, i) => {
+    const n = order[i];
+    const original = deck.slides[n - 1];
+    if (!Number.isInteger(n) || !original) return false;
+    const paragraphs = [...original.paragraphs];
+    for (const { index, segments } of original.numbering ?? [])
+      paragraphs[index] = segments.join(String(i + 1));
+    const label = String(n).padStart(2, '0');
+    if (
+      original.editing?.native &&
+      paragraphs.at(-1) === label &&
+      original.blocks.some((b) => b.x > 0.85 && b.y > 0.89 && b.text === label)
+    )
+      paragraphs[paragraphs.length - 1] = String(i + 1).padStart(2, '0');
+    return (
+      slide.notes === original.notes &&
+      slide.background === original.background &&
+      JSON.stringify(slide.numbering) === JSON.stringify(original.numbering) &&
+      JSON.stringify(slide.chart) === JSON.stringify(original.chart) &&
+      JSON.stringify(slide.editing) === JSON.stringify(original.editing) &&
+      JSON.stringify(slide.paragraphs) === JSON.stringify(paragraphs)
+    );
+  });
 }
 
 export type PresentationPreview = { ok: true; deck: SlideDeck } | { ok: false; message: string };

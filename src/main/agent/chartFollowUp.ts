@@ -63,6 +63,7 @@ export function rememberChart(
     instruction,
     corrections,
     textEdits: materials.textEdits,
+    pageOrder: revision?.pageOrder,
     fieldHints: chartFields(materials.series)
   };
 }
@@ -233,7 +234,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       title,
       locks,
       localOnly: true,
-      revision: { origin, instruction, verify }
+      revision: { origin, instruction, pageOrder: prior.pageOrder, verify }
     };
     if ('version' in origin) {
       const file = message.attachments?.[0];

@@ -19,6 +19,7 @@ import {
 } from '../../../shared/slideTables';
 import type { ChatMessage } from '../../../shared/types';
 import { chartValue } from '../../../shared/slideSeries';
+import { matchesSlideOrder } from '../../../shared/presentation';
 import { SlideChartPreview } from './SlideChartPreview';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './presentationPreview.css';
@@ -530,6 +531,14 @@ function ComparedSlides({ sessionId, messageId, file, original, index, onPick }:
         setResult('原稿或修订版已不可用，请重新核对这两份文件。');
         return;
       }
+      if (original.pageOrder) {
+        if (!matchesSlideOrder(before.deck, after.deck, original.pageOrder)) {
+          setResult('页序与原稿无法对应，无法显示对照。');
+          return;
+        }
+        setResult({ before: before.deck, after: after.deck });
+        return;
+      }
       if (original.design) {
         if (
           before.deck.slides.length !== after.deck.slides.length ||
@@ -580,7 +589,7 @@ function ComparedSlides({ sessionId, messageId, file, original, index, onPick }:
     return () => {
       active = false;
     };
-  }, [sessionId, messageId, file, priorFile, priorId, pages, original.design]);
+  }, [sessionId, messageId, file, priorFile, priorId, pages, original.design, original.pageOrder]);
 
   useLayoutEffect(() => {
     const view = list.current;
@@ -592,12 +601,42 @@ function ComparedSlides({ sessionId, messageId, file, original, index, onPick }:
       className={original.design ? 'slide-layout-comparison' : 'slide-compare-body'}
       ref={list}
       tabIndex={0}
-      aria-label={original.design ? '新旧版式对照' : original.slides ? '多页文字对照' : '本页文字对照'}
+      aria-label={
+        original.pageOrder
+          ? '新旧页序对照'
+          : original.design
+            ? '新旧版式对照'
+            : original.slides
+              ? '多页文字对照'
+              : '本页文字对照'
+      }
     >
       {!result || typeof result === 'string' ? (
         <p role="status">{result ?? '正在核对原稿与修订版…'}</p>
       ) : !Array.isArray(result) ? (
-        <CompareLayouts pair={result} index={index} />
+        original.pageOrder ? (
+          <ol>
+            {original.pageOrder.map((from, i) => {
+              const page = result.after.slides[i];
+              if (from === i + 1 || !page) return null;
+              return (
+                <li key={from}>
+                  <button
+                    type="button"
+                    className="slide-compare-link"
+                    aria-current={i === index ? 'page' : undefined}
+                    onClick={() => onPick(i + 1)}
+                  >
+                    原第 {from} 页 → 现第 {i + 1} 页
+                  </button>
+                  <span>{page.paragraphs[(page.editing?.title ?? 1) - 1]}</span>
+                </li>
+              );
+            })}
+          </ol>
+        ) : (
+          <CompareLayouts pair={result} index={index} />
+        )
       ) : !result.length ? (
         <p role="status">本页文字没有变化。</p>
       ) : (
@@ -632,9 +671,11 @@ function SlideComparison(props: ComparisonProps) {
   return (
     <details className="slide-compare" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>
-        {props.original.slides
-          ? '对照 ' + props.original.slides.length + ' 页修改'
-          : '对照第 ' + props.original.slide + ' 页修改'}
+        {props.original.pageOrder
+          ? '对照页序'
+          : props.original.slides
+            ? '对照 ' + props.original.slides.length + ' 页修改'
+            : '对照第 ' + props.original.slide + ' 页修改'}
         <span title={name}>{name}</span>
       </summary>
       {open && <ComparedSlides {...props} />}

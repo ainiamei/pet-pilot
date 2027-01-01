@@ -343,6 +343,14 @@
 .slide-compare-link:hover {
   text-decoration: underline;
 }
+.slide-compare-link + span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.slide-compare-link[aria-current='page'] {
+  text-decoration: underline;
+  text-underline-offset: 0.25em;
+}
 .slide-compare-body li > div:first-of-type {
   color: var(--secondary);
 }

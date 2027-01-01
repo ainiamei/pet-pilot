@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const JSZip = require('jszip');
+const Presentation = require('pptxgenjs');
 const { vendorDeck } = require('./vendor-charts.cjs');
 const { DOMParser } = require('@xmldom/xmldom');
 
@@ -53,6 +54,229 @@ module.exports = ({
     const { slides } = await readPresentation(file, bytes);
     return { file, bytes, slides, charts: slides.flatMap((s) => (s.chart ? [s.chart] : [])) };
   };
+  test('6. slide order follows titles through several moves and keeps manual text edits on their charts', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const change = async (prompt) => inspectCharts((await task.run('auto', prompt)).messages.at(-1));
+    await change(writtenReview);
+    await change('把第3页的标题改为「月度营收」。');
+    const swapped = await change('请交换这份PPT的「利润」页和「月度营收」页。');
+    assert.deepEqual(
+      swapped.slides.map((s) => s.paragraphs[0]),
+      ['季度经营复盘', '指标概览', '利润（万元）', '成本（万元）', '月度营收']
+    );
+    const moved = await change('把最后一页放到封面后面。');
+    assert.equal(moved.slides[1].paragraphs[0], '月度营收');
+    const next = await change('把第二页移到第四页之后。');
+    assert.equal(next.slides[3].paragraphs[0], '月度营收');
+    const current = await change('按 1、2、5、4、3 的顺序重新排列。');
+    assert.deepEqual(
+      current.slides.map((s) => s.paragraphs[0]),
+      ['季度经营复盘', '指标概览', '成本（万元）', '月度营收', '利润（万元）']
+    );
+    const corrected = await change('把2月的成本从95万元改为85万元，重新计算利润。');
+    assert.equal(corrected.slides[3].paragraphs[0], '月度营收');
+    assert.deepEqual(
+      corrected.charts.map((c) => c.values),
+      [
+        [80, 85, 110],
+        [120, 145, 180],
+        [40, 60, 70]
+      ]
+    );
+    const reset = await change('Swap slides 3 and 4.');
+    assert.deepEqual(
+      reset.charts.map((c) => c.values),
+      [
+        [120, 145, 180],
+        [80, 85, 110],
+        [40, 60, 70]
+      ]
+    );
+    assert.equal(task.session.messages.at(-1).presentationFiles[0].chartSource.pageOrder, undefined);
+  });
+  test('6. slide order refuses incomplete lists, duplicate targets, nonexistent positions and stale originals', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const initial = orchestrate(browser, [], { workspace });
+    const first = await inspectCharts((await initial.run('auto', writtenReview)).messages.at(-1));
+    const fail = async (prompt, reason) => {
+      const job = orchestrate(browser, [], {
+        workspace,
+        session: JSON.parse(JSON.stringify(initial.session))
+      });
+      const message = (await job.run('auto', prompt)).messages.at(-1);
+      assert.notEqual(message.runStatus, 'completed', message.content);
+      assert.match(message.content, reason);
+      assert(!message.toolCalls?.some((c) => c.args.action === 'patch'));
+      assert.deepEqual(fs.readdirSync(workspace), [path.basename(first.file)]);
+    };
+    for (const cmd of ['顺序改为1、2、3', '顺序改成1,2,3,4,4', '按1、2、3、4、6排序'])
+      await fail(cmd, /每个页码/);
+    await fail('把第6页移动到第3页', /共 5 页/);
+    await fail('把第四页挪到第5页前', /已经符合/);
+    await fail('将「不存在」这页移到第2页', /找不到标题/);
+    assert.deepEqual(fs.readFileSync(first.file), first.bytes);
+    fs.appendFileSync(first.file, 'changed');
+    await fail('把第5页移到第2页', /变化|变更|改动|已修改|核对|重新添加|版本/);
+  });
+  test('6. slide order resolves duplicate titles in an attachment without replacing slide parts or reading ordinary numbers as folios', async ({
+    browser
+  }) => {
+    const input = path.join(folder(), '外部交流稿.pptx');
+    const doc = new Presentation();
+    for (const [i, title] of ['沟通计划', '进展', '风险', '进展'].entries()) {
+      const sheet = doc.addSlide();
+      sheet.addText(title, { objectName: 'Title 1', x: 1, y: 1, w: 4, h: 0.5 });
+      sheet.addText('0' + (i + 1), { x: 4, y: 3, w: 1, h: 1 });
+      sheet.addNotes('原稿材料 ' + (i + 1));
+    }
+    const bytes = await doc.write({ outputType: 'nodebuffer' });
+    fs.writeFileSync(input, bytes);
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    const message = await ask(job, input, '把附件PPT的「进展」页移到「风险」前面，保留原稿。');
+    assert.deepEqual(message.presentationQuestion?.choices, ['第 2 页', '第 4 页'], message.content);
+    assert.deepEqual(fs.readdirSync(workspace), []);
+    const selected = await inspectCharts((await job.run('auto', '第四页')).messages.at(-1));
+    assert.equal(path.dirname(selected.file), workspace);
+    assert.deepEqual(fs.readFileSync(input), bytes);
+    const original = await JSZip.loadAsync(bytes);
+    const revised = await JSZip.loadAsync(selected.bytes);
+    for (let i = 1; i <= 4; i++) {
+      const file = 'ppt/slides/slide' + i + '.xml';
+      assert.equal(await revised.file(file).async('string'), await original.file(file).async('string'));
+    }
+    assert.deepEqual(
+      selected.slides.map((s) => s.paragraphs.at(-1)),
+      ['01', '02', '04', '03']
+    );
+    assert.deepEqual(
+      selected.slides.map((s) => s.notes),
+      [1, 2, 4, 3].map((i) => '原稿材料 ' + i)
+    );
+  });
+  test('6. slide order changes only the cached slide number inside a mixed data paragraph', async ({
+    browser
+  }) => {
+    const file = path.join(folder(), '外部数字.pptx');
+    const doc = new Presentation();
+    for (let i = 1; i <= 3; i++) {
+      const slide = doc.addSlide();
+      slide.addText('交付量 ' + i, { objectName: 'Title 1', x: 1, y: 1, w: 6, h: 1 });
+      slide.addText('内容', { x: 1, y: 4, w: 6, h: 1 });
+    }
+    const zip = await JSZip.loadAsync(await doc.write({ outputType: 'nodebuffer' }));
+    for (let i = 1; i <= 3; i++) {
+      const part = 'ppt/slides/slide' + i + '.xml';
+      const data = await zip.file(part).async('string');
+      zip.file(
+        part,
+        data.replace(
+          /<a:r>(?:(?!<\/a:r>)[\s\S])*?<a:t>内容<\/a:t><\/a:r>/u,
+          '<a:r><a:t>交付 ' +
+            i +
+            ' 件 · 第</a:t></a:r><a:fld id="{B9A663A4-1887-46EB-A8BA-061F4FC93C9F}" type="slidenum"><a:t>' +
+            i +
+            '</a:t></a:fld><a:r><a:t>页</a:t></a:r>'
+        )
+      );
+    }
+    fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    const job = orchestrate(browser, [], { workspace: folder() });
+    const copy = await inspectCharts(await ask(job, file, '交换附件第2页和第3页'));
+    assert.deepEqual(
+      copy.slides.map((s) => s.paragraphs.at(-1)),
+      ['交付 1 件 · 第1页', '交付 3 件 · 第2页', '交付 2 件 · 第3页']
+    );
+  });
+  test('6. slide order moves only original pages, updates folios and retains linked workbooks across a correction', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const ask = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const first = await inspectCharts(await ask(writtenReview));
+    const move = await ask('把第5页移到第2页，其他页面顺序不变，保留原稿。');
+    const second = await inspectCharts(move);
+    assert.deepEqual(
+      move.toolCalls.map((c) => [c.name, c.args.action]),
+      [
+        ['office_file', 'inspect'],
+        ['office_file', 'patch']
+      ]
+    );
+    assert.equal(move.usage?.totalTokens ?? 0, 0);
+    const order = [1, 5, 2, 3, 4];
+    const item = move.presentationFiles[0];
+    assert.equal(item.slide, 2);
+    assert.deepEqual(item.revisedFrom.pageOrder, order);
+    assert.deepEqual(item.chartSource.pageOrder, order);
+    assert.match(move.content, /第 5 页移到第 2 页/u);
+    assert.notEqual(first.file, second.file);
+    assert.deepEqual(fs.readFileSync(first.file), first.bytes);
+    const before = await JSZip.loadAsync(first.bytes);
+    const after = await JSZip.loadAsync(second.bytes, { checkCRC32: true });
+    const ids = async (zip) =>
+      get(await content(zip, 'ppt/presentation.xml'), 'sldId').map((n) => [
+        n.getAttribute('id'),
+        n.getAttribute('r:id')
+      ]);
+    const original = await ids(before);
+    assert.deepEqual(
+      await ids(after),
+      order.map((n) => original[n - 1])
+    );
+    for (const name of Object.keys(before.files)) {
+      if (
+        before.files[name].dir ||
+        name === 'ppt/presentation.xml' ||
+        /^ppt\/(?:slides\/slide|notesSlides\/notesSlide)[2-5]\.xml$/u.test(name)
+      )
+        continue;
+      assert(
+        (await after.file(name).async('nodebuffer')).equals(await before.file(name).async('nodebuffer')),
+        name
+      );
+    }
+    for (const [index, n] of order.entries()) {
+      const was = first.slides[n - 1],
+        now = second.slides[index];
+      const expected = [...was.paragraphs];
+      if (index) expected[expected.length - 1] = String(index + 1).padStart(2, '0');
+      assert.deepEqual(now.paragraphs, expected);
+      assert.equal(now.notes, was.notes);
+      assert.deepEqual(now.chart, was.chart);
+      const notes = await content(after, 'ppt/notesSlides/notesSlide' + n + '.xml');
+      const field = get(notes, 'fld').find((node) => node.getAttribute('type') === 'slidenum');
+      if (field) assert.equal(field.textContent, String(index + 1));
+    }
+    const reopened = orchestrate(browser, [], {
+      workspace,
+      session: JSON.parse(JSON.stringify(task.session))
+    });
+    const corrected = await inspectCharts(
+      (await reopened.run('auto', '把2月的成本从95万元改为85万元，重新计算利润。')).messages.at(-1)
+    );
+    assert.deepEqual(corrected.slides[1].chart.values, [40, 60, 70]);
+    assert.match(corrected.slides[2].paragraphs.join(''), /利润合计\s*170万元/u);
+    assert.deepEqual(corrected.slides[4].chart.values, [80, 85, 110]);
+    assert.deepEqual(fs.readFileSync(second.file), second.bytes);
+    const recolor = orchestrate(browser, [], {
+      workspace,
+      session: JSON.parse(JSON.stringify(task.session))
+    });
+    const styled = await inspectCharts(
+      (await recolor.run('auto', '把整份 PPT 改为暖色调，图表和数据保持不变。')).messages.at(-1)
+    );
+    assert.deepEqual(
+      styled.slides.map((s) => s.paragraphs[0]),
+      second.slides.map((s) => s.paragraphs[0])
+    );
+  });
   test('6. a chosen palette survives chart correction and reopening even when the default is different', async ({
     browser
   }) => {

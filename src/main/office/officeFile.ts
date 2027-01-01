@@ -11,6 +11,7 @@ import { selectChartCells, type ChartSelection } from './chartSelection';
 import { slideTextSize } from '../export/presentationLines';
 import { verifiedChart } from './attachedCharts';
 import { slideChart, slideContent } from './slideContent';
+import { layoutSequence, reorderSlides, slideNumberText } from './slideSequence';
 import { slideEditing, slideCellTargets, type SlideCellTarget } from './slideEditing';
 
 type Format = 'xlsx' | 'docx' | 'pptx';
@@ -536,6 +537,8 @@ export async function readPresentation(file: string, snapshot: Buffer, inspectCh
     if (remaining < 0 || text.length > 300) throw new Error('幻灯片内容过多。');
     const linked = inspectCharts ? undefined : await linkedSeries(zip, member.file, slide, width, height);
     const content = slideContent(slide, text, notes, width, height, linked?.chart);
+    const numbering = slideNumberText(rows, slides.length + 1);
+    if (numbering.length) content.numbering = numbering;
     if (inspectCharts) {
       try {
         const data = await attachedSlideCharts(zip,member.file,slide);
@@ -844,8 +847,9 @@ function replaceParagraph(node: Element, edit: TextEdit) {
 
 export interface OfficePatchGuard {
   source: Buffer;
+  pageOrder?: readonly number[];
   restyle?: ReturnType<typeof planRestyle>;
-  prepareSlide?(index: number, original: Document): Promise<Document>;
+  prepareSlide?(index: number, original: Document, layoutOrder?: number[]): Promise<Document>;
   check(input: string, output: string): void;
   verify(staged: string): Promise<void>;
 }
@@ -861,7 +865,13 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
     if (!current) { current = await readXml(zip, part, root); changed.set(part, current); }
     return current;
   };
-  if (guard?.restyle) {
+  if (guard?.pageOrder) {
+    const order = rawEdits[0]?.pageOrder;
+    if (format !== 'pptx' || guard.restyle || rawEdits.length !== 1 || !Array.isArray(order) ||
+        Object.keys(rawEdits[0]).length !== 1 || order.length !== guard.pageOrder.length ||
+        guard.pageOrder.some((page, i) => page !== order[i])) throw Error('页序指令发生变化，未写入副本。');
+    await reorderSlides(zip, doc, members, guard.pageOrder, readXml, changed, signal);
+  } else if (guard?.restyle) {
     // Only a revision pinned to a verified delivery can supply this operation.
     const size = nodes(doc, 'sldSz')[0];
     const width = Number(size?.getAttribute('cx'));
@@ -878,7 +888,7 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
       if (link) changed.set(link.file, link.xml);
       parts.push({ slide, chart: link?.xml });
     }
-    const rendered = await guard.restyle.apply(parts, signal);
+    const rendered = await guard.restyle.apply(parts, signal, layoutSequence(members));
     for (const [i, member] of members.entries()) changed.set(member.file, rendered[i]);
   } else if (format === 'xlsx') {
     const shared = await readStrings(zip);
@@ -925,7 +935,7 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
       if (format === 'pptx' && !member) throw new Error('编辑页码超出范围。');
       if (member && guard?.prepareSlide && !changed.has(member.file)) {
         const original = await readXml(zip, member.file, 'sld');
-        changed.set(member.file, await guard.prepareSlide((operation.slide ?? 0) - 1, original));
+        changed.set(member.file, await guard.prepareSlide((operation.slide ?? 0) - 1, original, layoutSequence(members)));
       }
       const current = member ? await load(member.file, 'sld') : doc;
       const rows = paragraphs(current, format);
@@ -954,6 +964,12 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
     guard?.check(input, output);
     await writeFile(staged, buffer, { flag: 'wx' });
     await validateOfficeFile(staged);
+    if (guard?.pageOrder) {
+      const saved = await openPackage(staged);
+      if (saved.members.length !== members.length ||
+          guard.pageOrder.some((page, i) => saved.members[i].file !== members[page - 1].file))
+        throw Error('页序回读与请求不符，未写入副本。');
+    }
     await guard?.verify(staged);
     signal?.throwIfAborted();
     guard?.check(input, output);

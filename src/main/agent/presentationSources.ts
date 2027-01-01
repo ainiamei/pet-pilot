@@ -41,7 +41,12 @@ export interface SourceRequest {
   sheet?: string;
   selection?: ChartSelection;
   window?: ChartSource['window'];
-  revision?: { origin: ChartSource['origin']; instruction?: ChartSource['instruction']; verify: () => void };
+  revision?: {
+    origin: ChartSource['origin'];
+    instruction?: ChartSource['instruction'];
+    pageOrder?: number[];
+    verify: () => void;
+  };
   chat?: string | ChatMessage;
   note?: DocumentSource;
   locks: string[];

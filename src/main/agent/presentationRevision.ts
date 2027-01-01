@@ -2,6 +2,7 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import type { AgentSession, ToolCallEntry } from '../../shared/types';
 import { slideCellLocation } from '../../shared/slideTables';
+import { matchesSlideOrder } from '../../shared/presentation';
 import { slideAnswers, slideBinding, SlideChoices, SlideQuestion } from './slideChoices';
 import type {
   PresentationDesign,
@@ -22,13 +23,18 @@ import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
 import type { LLMStreamResult } from './modelRouter';
 import { revisedChartSource } from './chartText';
 import { structureEdit, resolveStructure, type StructureEdit } from './slideStructureEdit';
+import { reorderedChartSource, resolveSlideOrder, slideOrderEdit, type SlideOrderEdit } from './slideOrder';
 
 type Change =
   | StructureEdit
   | { kind: 'title'; to: string }
   | { kind: 'replace'; from: string; to: string }
   | { kind: 'rewrite'; request: string; locked: string[] };
-type Instruction = Change | { kind: 'preview' } | { kind: 'design'; design: PresentationDesign };
+type Instruction =
+  | Change
+  | SlideOrderEdit
+  | { kind: 'preview' }
+  | { kind: 'design'; design: PresentationDesign };
 interface ExactChange {
   slide: number;
   instruction: Exclude<Change, { kind: 'rewrite' }>;
@@ -144,6 +150,8 @@ function tableCommands(text: string) {
 }
 
 function pageCommands(text: string) {
+  const order = slideOrderEdit(text, pageCount);
+  if (order) return { instruction: order, slide: 1 };
   const design = designChange(text);
   if (design) return { instruction: { kind: 'design' as const, design }, slide: 1 };
   const first = parseCommand(text);
@@ -169,6 +177,7 @@ function pageCommands(text: string) {
     if (
       !parsed?.slide ||
       parsed.instruction.kind === 'preview' ||
+      parsed.instruction.kind === 'order' ||
       parsed.instruction.kind === 'rewrite' ||
       parsed.instruction.kind === 'design'
     )
@@ -207,7 +216,7 @@ function attachmentCommand(prompt: string, file: string) {
   const named = /《([^《》/\\\r\n]+\.pptx)》/iu.exec(prompt)?.[1];
   if (named && named !== path.basename(file)) return;
   const commandText = (named ? prompt.replace('《' + named + '》', 'PPT') : prompt).replace(
-    /^((?:请你?|麻烦)?(?:帮我|给我)?\s*(?:修改|预览|查看|打开预览|把|将)?\s*)(?:上传的|这份|这个)?(?:附件(?:里|中)?的?|上传的)\s*(?:这份)?(?:PPTX?|幻灯片|演示文稿)?\s*的?/iu,
+    /^((?:请你?|麻烦)?(?:帮我|给我)?\s*(?:修改|预览|查看|打开预览|把|将|交换|对调|互换|调换)?\s*)(?:上传的|这份|这个)?(?:附件(?:里|中)?的?|上传的)\s*(?:这份)?(?:PPTX?|幻灯片|演示文稿)?\s*的?/iu,
     '$1PPT'
   );
   return pageCommands(commandText);
@@ -414,6 +423,7 @@ export class PresentationRevision {
   private readonly choices: SlideChoices;
   private locations: string[] = [];
   private changed: number[] = [];
+  private sequence?: ReturnType<typeof resolveSlideOrder>;
   private retained = 0;
   guard?: OfficePatchGuard;
   chartSource?: PresentationFile['chartSource'];
@@ -430,7 +440,7 @@ export class PresentationRevision {
     return this.changed;
   }
   get slide() {
-    return this.changed[0] ?? this.selection.slide;
+    return this.sequence?.focus ?? this.changed[0] ?? this.selection.slide;
   }
   get delivered() {
     return this.output;
@@ -440,6 +450,22 @@ export class PresentationRevision {
   }
   get summary() {
     const instruction = this.selection.instruction;
+    if (this.sequence) {
+      const { order, focus } = this.sequence;
+      const summary =
+        instruction.kind === 'order' && instruction.action === 'move'
+          ? '已将原第 ' + order[focus - 1] + ' 页移到第 ' + focus + ' 页。'
+          : '已调整 ' + this.changed.length + ' 页的位置。';
+      return (
+        summary +
+        '按原页码排列为 ' +
+        order.join(' → ') +
+        '。已核对页面内容、图表和备注，另存为《' +
+        path.basename(this.output ?? '') +
+        '》。原稿已保留。' +
+        (this.incomplete ? '原稿资料的时效性仍需核对。' : '')
+      );
+    }
     if (instruction.kind === 'design')
       return (
         '已将 ' +
@@ -477,11 +503,15 @@ export class PresentationRevision {
     const { source, instruction } = this.selection;
     let current = this.selection;
     if (current.clarification && !this.inspected.size) this.snapshot(source.file);
-    if (current.inferTablePage || instruction.kind === 'design') {
+    if (current.inferTablePage || instruction.kind === 'design' || instruction.kind === 'order') {
       if (!this.inspected.has(0)) {
         this.inspected.add(0);
         progress(
-          instruction.kind === 'design' ? '正在读取整份演示文稿的版式和图表…' : '正在定位演示文稿中的表格…'
+          instruction.kind === 'order'
+            ? '正在核对原稿页序、图表和演讲备注…'
+            : instruction.kind === 'design'
+              ? '正在读取整份演示文稿的版式和图表…'
+              : '正在定位演示文稿中的表格…'
         );
         return presentationCall('office_file', { action: 'inspect', path: source.file });
       }
@@ -514,7 +544,7 @@ export class PresentationRevision {
       if (this.tablePage) current = { ...current, slide: this.tablePage };
     }
     const requests =
-      instruction.kind === 'design'
+      instruction.kind === 'design' || instruction.kind === 'order'
         ? []
         : [
             current,
@@ -575,9 +605,15 @@ export class PresentationRevision {
         edits.push(edit);
       }
     }
-    this.choices.verifyConsumed();
     const restyle = instruction.kind === 'design' ? planRestyle(deck, instruction.design) : undefined;
-    if (restyle) {
+    const sequence =
+      instruction.kind === 'order' ? resolveSlideOrder(instruction, deck, this.choices) : undefined;
+    this.choices.verifyConsumed();
+    if (sequence) {
+      this.sequence = sequence;
+      this.changed = sequence.changed;
+      if (source.chartSource) this.chartSource = reorderedChartSource(source.chartSource, sequence.order);
+    } else if (restyle) {
       this.changed = deck.slides.map((_, i) => i + 1);
       if (source.chartSource) this.chartSource = { ...source.chartSource, design: restyle.design };
     } else {
@@ -600,8 +636,10 @@ export class PresentationRevision {
     if (version.exists) throw Error('同名文件已存在，请重新选择。');
     this.guard = {
       source: bytes,
+      pageOrder: sequence?.order,
       restyle,
-      prepareSlide: (index, xml) => prepareDiagram(deck, index, xml, expected[index]),
+      prepareSlide: (index, xml, layoutOrder) =>
+        prepareDiagram(deck, index, xml, expected[index], layoutOrder),
       check: (input, file) => {
         if (input !== source.file || file !== output || !matchesFileVersion(output, version))
           throw Error('输出位置已变化，未写入。');
@@ -609,6 +647,11 @@ export class PresentationRevision {
       },
       verify: async (staged) => {
         const copy = await readPresentation(staged, await readFile(staged));
+        if (sequence) {
+          if (!matchesSlideOrder(deck, copy, sequence.order))
+            throw Error('调整后页面与原稿不一致，未交付副本。');
+          return;
+        }
         const charts = deck.slides.map(({ chart }) =>
           restyle && chart && chart.kind !== 'pie'
             ? { ...chart, primary: '#' + paletteFor(restyle.design).accent }
@@ -630,12 +673,18 @@ export class PresentationRevision {
       }
     };
     this.output = output;
-    progress(restyle ? '正在重排版式并核对原文、备注和图表数据…' : '正在核对修改内容与其他页面…');
+    progress(
+      sequence
+        ? '正在移动原页并核对图表、页码和备注…'
+        : restyle
+          ? '正在重排版式并核对原文、备注和图表数据…'
+          : '正在核对修改内容与其他页面…'
+    );
     const call = presentationCall('office_file', {
       action: 'patch',
       path: source.file,
       outputPath: output,
-      edits: restyle ? [{ design: restyle.design }] : edits
+      edits: sequence ? [{ pageOrder: [...sequence.order] }] : restyle ? [{ design: restyle.design }] : edits
     });
     return result ? { ...call, usage: result.usage, bundled: result.bundled } : call;
   }

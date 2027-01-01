@@ -48,6 +48,39 @@ module.exports = ({
   readPresentation
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
+  test('6. slide order keeps folios and progress aligned with visible positions on ordinary text slides', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [draft()], { workspace });
+    const run = async (question) => {
+      const result = (await job.run('auto', question)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      const file = result.artifacts[0];
+      const bytes = fs.readFileSync(file);
+      const deck = await readPresentation(file, bytes);
+      return { slides: deck.slides, archive: await JSZip.loadAsync(bytes) };
+    };
+    const first = await run(prompt);
+    const copy = await run('把第2页移到最后，保留原稿。');
+    const order = [1, 3, 4, 5, 6, 2];
+    for (const [i, n] of order.entries()) {
+      const before = first.slides[n - 1];
+      const after = copy.slides[i];
+      assert.equal(after.notes, before.notes);
+      assert.equal(after.paragraphs[0], before.paragraphs[0]);
+      if (i) {
+        assert.equal(after.paragraphs.at(-1), String(i + 1).padStart(2, '0'));
+        const xml = await copy.archive.file('ppt/slides/slide' + n + '.xml').async('string');
+        assert(
+          xml.includes('cx="' + Math.round((1901952 * (i + 1)) / order.length) + '" cy="31090"'),
+          String(i + 1)
+        );
+      }
+    }
+    const restored = await run('Move slide 6 before slide 2.');
+    assert.deepEqual(restored.slides, first.slides);
+  });
   test('6. a requested action example can use a verified section after an unusable rewrite, never instead of a specified case', async ({
     browser
   }) => {
