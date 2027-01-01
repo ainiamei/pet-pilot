@@ -4737,7 +4737,7 @@ ${session.rollingSummary}` });
                   const revision = deck instanceof PresentationRevision ? deck : undefined;
                   rememberPresentation(session, assistantMsg, file, revision?.slide, deck?.incomplete, revision?.input,
                     deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count, deck.request.design) : revision?.chartSource,
-                    revision?.changedSlides);
+                    revision?.changedSlides, revision?.guard?.restyle?.design);
                 }
                 if (tc.name === 'generate_image' && typeof file === 'string') {
                   const output = { type: 'file_output' as const, path: file, baseline: null };

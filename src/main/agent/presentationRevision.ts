@@ -3,7 +3,14 @@ import { readFile } from 'node:fs/promises';
 import type { AgentSession, ToolCallEntry } from '../../shared/types';
 import { slideCellLocation } from '../../shared/slideTables';
 import { slideAnswers, slideBinding, SlideChoices, SlideQuestion } from './slideChoices';
-import type { PresentationFile, SlideDeck, PresentationQuestion } from '../../shared/presentation';
+import type {
+  PresentationDesign,
+  PresentationFile,
+  SlideDeck,
+  PresentationQuestion
+} from '../../shared/presentation';
+import { designChange, designNames, paletteFor } from '../export/presentationDesign';
+import { planRestyle } from '../export/presentationRestyle';
 import { type OfficePatchGuard, readPresentation } from '../office/officeFile';
 import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
@@ -20,7 +27,7 @@ type Change =
   | { kind: 'title'; to: string }
   | { kind: 'replace'; from: string; to: string }
   | { kind: 'rewrite'; request: string; locked: string[] };
-type Instruction = Change | { kind: 'preview' };
+type Instruction = Change | { kind: 'preview' } | { kind: 'design'; design: PresentationDesign };
 interface ExactChange {
   slide: number;
   instruction: Exclude<Change, { kind: 'rewrite' }>;
@@ -136,6 +143,8 @@ function tableCommands(text: string) {
 }
 
 function pageCommands(text: string) {
+  const design = designChange(text);
+  if (design) return { instruction: { kind: 'design' as const, design }, slide: 1 };
   const first = parseCommand(text);
   if (first) return first;
   if (text.length > 1200) return;
@@ -156,7 +165,12 @@ function pageCommands(text: string) {
   const commands: ExactChange[] = [];
   for (const part of parts) {
     const parsed = parseCommand(part);
-    if (!parsed?.slide || parsed.instruction.kind === 'preview' || parsed.instruction.kind === 'rewrite')
+    if (
+      !parsed?.slide ||
+      parsed.instruction.kind === 'preview' ||
+      parsed.instruction.kind === 'rewrite' ||
+      parsed.instruction.kind === 'design'
+    )
       return;
     commands.push({ slide: parsed.slide, instruction: parsed.instruction });
   }
@@ -229,6 +243,13 @@ function deliveredCommand(messages: AgentSession['messages'], prompt: string): S
     const message = messages[i];
     if (message.role !== 'assistant') continue;
     const files = message.artifacts ?? [];
+    if (
+      command.instruction.kind === 'design' &&
+      !named &&
+      !/pptx?|幻灯片|演示文稿|deck|presentation|slides/iu.test(prompt) &&
+      (!files.length || files.some((file) => !/\.pptx$/iu.test(file)))
+    )
+      return;
     for (const file of files) {
       if (!/\.pptx$/iu.test(file) || (named && path.basename(file) !== named)) continue;
       if (!selected.has(file))
@@ -416,6 +437,18 @@ export class PresentationRevision {
     return !!this.selection.source.provisional;
   }
   get summary() {
+    const instruction = this.selection.instruction;
+    if (instruction.kind === 'design')
+      return (
+        '已将 ' +
+        this.changed.length +
+        ' 页切换为' +
+        designNames[instruction.design] +
+        '风格，逐页核对了文字和备注。已另存为《' +
+        path.basename(this.output ?? '') +
+        '》，原稿已保留。' +
+        (this.incomplete ? '原稿资料的时效性仍需核对。' : '')
+      );
     return (
       '已修改第 ' +
       this.changed.join('、') +
@@ -442,10 +475,12 @@ export class PresentationRevision {
     const { source, instruction } = this.selection;
     let current = this.selection;
     if (current.clarification && !this.inspected.size) this.snapshot(source.file);
-    if (current.inferTablePage) {
+    if (current.inferTablePage || instruction.kind === 'design') {
       if (!this.inspected.has(0)) {
         this.inspected.add(0);
-        progress('正在定位演示文稿中的表格…');
+        progress(
+          instruction.kind === 'design' ? '正在读取整份演示文稿的版式和图表…' : '正在定位演示文稿中的表格…'
+        );
         return presentationCall('office_file', { action: 'inspect', path: source.file });
       }
       if (
@@ -459,7 +494,7 @@ export class PresentationRevision {
         )
       )
         throw Error('未能核对演示文稿，原稿未变。');
-      if (!this.tablePage) {
+      if (current.inferTablePage && !this.tablePage) {
         const { deck } = await selectedSlides(this.session, current);
         const candidates = deck.slides.flatMap((view, index) =>
           view.editing?.tables.length ? [index + 1] : []
@@ -474,13 +509,16 @@ export class PresentationRevision {
               );
         this.tablePage = candidates[index];
       }
-      current = { ...current, slide: this.tablePage };
+      if (this.tablePage) current = { ...current, slide: this.tablePage };
     }
-    const requests = [
-      current,
-      ...(current.others ?? []).map((edit) => ({ ...edit, source })),
-      ...(current.sameTable ?? []).map((instruction) => ({ source, slide: current.slide, instruction }))
-    ];
+    const requests =
+      instruction.kind === 'design'
+        ? []
+        : [
+            current,
+            ...(current.others ?? []).map((edit) => ({ ...edit, source })),
+            ...(current.sameTable ?? []).map((instruction) => ({ source, slide: current.slide, instruction }))
+          ];
     const pages = new Set(requests.map((req) => req.slide));
     for (const slide of pages) {
       if (!this.inspected.has(slide)) {
@@ -536,9 +574,15 @@ export class PresentationRevision {
       }
     }
     this.choices.verifyConsumed();
-    if (!edits.length) throw Error('原稿已经是指定文字，无需修改。');
-    this.changed = [...new Set(edits.map((edit) => edit.slide))];
-    if (source.chartSource) this.chartSource = revisedChartSource(source.chartSource, deck, expected);
+    const restyle = instruction.kind === 'design' ? planRestyle(deck, instruction.design) : undefined;
+    if (restyle) {
+      this.changed = deck.slides.map((_, i) => i + 1);
+      if (source.chartSource) this.chartSource = { ...source.chartSource, design: restyle.design };
+    } else {
+      if (!edits.length) throw Error('原稿已经是指定文字，无需修改。');
+      this.changed = [...new Set(edits.map((edit) => edit.slide))];
+      if (source.chartSource) this.chartSource = revisedChartSource(source.chartSource, deck, expected);
+    }
     const parent = source.attachmentId ? this.session.workspaceDir : path.dirname(source.file);
     const output = path.join(
       parent,
@@ -554,6 +598,7 @@ export class PresentationRevision {
     if (version.exists) throw Error('同名文件已存在，请重新选择。');
     this.guard = {
       source: bytes,
+      restyle,
       check: (input, file) => {
         if (input !== source.file || file !== output || !matchesFileVersion(output, version))
           throw Error('输出位置已变化，未写入。');
@@ -561,12 +606,18 @@ export class PresentationRevision {
       },
       verify: async (staged) => {
         const copy = await readPresentation(staged, await readFile(staged));
+        const charts = deck.slides.map(({ chart }) =>
+          restyle && chart && chart.kind !== 'pie'
+            ? { ...chart, primary: '#' + paletteFor(restyle.design).accent }
+            : chart
+        );
+        restyle?.verify(copy);
         if (
           copy.slides.length !== deck.slides.length ||
           copy.slides.some(
             (s, i) =>
               s.notes !== deck.slides[i].notes ||
-              JSON.stringify(s.chart) !== JSON.stringify(deck.slides[i].chart) ||
+              JSON.stringify(s.chart) !== JSON.stringify(charts[i]) ||
               JSON.stringify(s.editing?.tables) !== JSON.stringify(deck.slides[i].editing?.tables) ||
               JSON.stringify(s.editing?.groups) !== JSON.stringify(deck.slides[i].editing?.groups) ||
               JSON.stringify(s.paragraphs) !== JSON.stringify(expected[i])
@@ -576,12 +627,12 @@ export class PresentationRevision {
       }
     };
     this.output = output;
-    progress('正在核对修改内容与其他页面…');
+    progress(restyle ? '正在重排版式并核对原文、备注和图表数据…' : '正在核对修改内容与其他页面…');
     const call = presentationCall('office_file', {
       action: 'patch',
       path: source.file,
       outputPath: output,
-      edits
+      edits: restyle ? [{ design: restyle.design }] : edits
     });
     return result ? { ...call, usage: result.usage, bundled: result.bundled } : call;
   }

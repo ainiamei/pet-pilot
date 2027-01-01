@@ -308,6 +308,7 @@ function SlideReader({
   const [index, setIndex] = useState((initialSlide ?? 1) - 1);
   const [expanded, setExpanded] = useState(false);
   const [notes, setNotes] = useState(false);
+  const [compare, setCompare] = useState(false);
   const modal = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (expanded) modal.current?.showModal();
@@ -357,17 +358,28 @@ function SlideReader({
           </button>
         )}
       </header>
-      <SlideCanvas
-        slide={slide}
-        aspect={deck.aspect}
-        match={index + 1 === initialSlide ? match : undefined}
-        onCell={(table, address) => {
-          if (large) modal.current?.close();
-          onEdit(
-            '修改《' + title + '》第 ' + (index + 1) + ' 页，第 ' + table + ' 张表 ' + address + ' 改为'
-          );
-        }}
-      />
+      {compare && revisedFrom?.design ? (
+        <ComparedSlides
+          sessionId={sessionId}
+          messageId={messageId}
+          file={file}
+          original={revisedFrom}
+          index={index}
+          onPick={(n) => move(n - 1)}
+        />
+      ) : (
+        <SlideCanvas
+          slide={slide}
+          aspect={deck.aspect}
+          match={index + 1 === initialSlide ? match : undefined}
+          onCell={(table, address) => {
+            if (large) modal.current?.close();
+            onEdit(
+              '修改《' + title + '》第 ' + (index + 1) + ' 页，第 ' + table + ' 张表 ' + address + ' 改为'
+            );
+          }}
+        />
+      )}
       <div className="slide-tools">
         <div className="slide-pages">
           <button type="button" aria-label="上一页" disabled={index === 0} onClick={() => move(index - 1)}>
@@ -394,6 +406,17 @@ function SlideReader({
           </button>
         </div>
         <div className="slide-actions">
+          {revisedFrom?.design && (
+            <button
+              type="button"
+              aria-pressed={compare}
+              className="slide-layout-toggle"
+              title={'与原稿对照版式 · ' + revisedFrom.file.split(/[\\/]/).pop()}
+              onClick={() => setCompare(!compare)}
+            >
+              对照原稿
+            </button>
+          )}
           {slide.notes && (
             <button type="button" aria-expanded={notes} onClick={() => setNotes(!notes)}>
               备注 <WorkbenchIcon name={notes ? 'up' : 'down'} />
@@ -439,12 +462,13 @@ function SlideReader({
       >
         {expanded && view(true)}
       </dialog>
-      {revisedFrom && (
+      {revisedFrom && !revisedFrom.design && (
         <SlideComparison
           sessionId={sessionId}
           messageId={messageId}
           file={file}
           original={revisedFrom}
+          index={index}
           onPick={(page) => {
             move(page - 1);
             reader.current?.focus({ preventScroll: true });
@@ -458,6 +482,7 @@ function SlideReader({
 
 type ComparisonProps = PresentationTarget & {
   original: NonNullable<PresentationFile['revisedFrom']>;
+  index: number;
   onPick: (page: number) => void;
 };
 interface SlideChange {
@@ -468,8 +493,28 @@ interface SlideChange {
   after: string;
 }
 
-function ChangedText({ sessionId, messageId, file, original, onPick }: ComparisonProps) {
-  const [result, setResult] = useState<SlideChange[] | string>();
+interface LayoutPair {
+  before: SlideDeck;
+  after: SlideDeck;
+}
+
+function CompareLayouts({ pair, index }: { pair: LayoutPair; index: number }) {
+  return (
+    <div className="slide-layout-pair" aria-live="polite">
+      {[pair.before, pair.after].map((deck, i) => (
+        <figure key={i}>
+          <figcaption>
+            {i ? '新版' : '原稿'} · 第 {index + 1} 页
+          </figcaption>
+          <SlideCanvas aspect={deck.aspect} slide={deck.slides[index]} onCell={() => {}} />
+        </figure>
+      ))}
+    </div>
+  );
+}
+
+function ComparedSlides({ sessionId, messageId, file, original, index, onPick }: ComparisonProps) {
+  const [result, setResult] = useState<SlideChange[] | LayoutPair | string>();
   const list = useRef<HTMLDivElement>(null);
   const { messageId: priorId, file: priorFile, slide } = original;
   const pages = (original.slides ?? [slide]).join(',');
@@ -483,6 +528,23 @@ function ChangedText({ sessionId, messageId, file, original, onPick }: Compariso
       if (!active) return;
       if (!before.ok || !after.ok) {
         setResult('原稿或修订版已不可用，请重新核对这两份文件。');
+        return;
+      }
+      if (original.design) {
+        if (
+          before.deck.slides.length !== after.deck.slides.length ||
+          before.deck.slides.some(
+            (s, i) =>
+              s.textOnly ||
+              after.deck.slides[i].textOnly ||
+              s.notes !== after.deck.slides[i].notes ||
+              JSON.stringify(s.paragraphs) !== JSON.stringify(after.deck.slides[i].paragraphs)
+          )
+        ) {
+          setResult('两份文件的内容或页数不一致，无法对照版式。');
+          return;
+        }
+        setResult({ before: before.deck, after: after.deck });
         return;
       }
       const changes: SlideChange[] = [];
@@ -518,7 +580,7 @@ function ChangedText({ sessionId, messageId, file, original, onPick }: Compariso
     return () => {
       active = false;
     };
-  }, [sessionId, messageId, file, priorFile, priorId, pages]);
+  }, [sessionId, messageId, file, priorFile, priorId, pages, original.design]);
 
   useLayoutEffect(() => {
     const view = list.current;
@@ -527,13 +589,15 @@ function ChangedText({ sessionId, messageId, file, original, onPick }: Compariso
   }, [result]);
   return (
     <div
-      className="slide-compare-body"
+      className={original.design ? 'slide-layout-comparison' : 'slide-compare-body'}
       ref={list}
       tabIndex={0}
-      aria-label={original.slides ? '多页文字对照' : '本页文字对照'}
+      aria-label={original.design ? '新旧版式对照' : original.slides ? '多页文字对照' : '本页文字对照'}
     >
       {!result || typeof result === 'string' ? (
         <p role="status">{result ?? '正在核对原稿与修订版…'}</p>
+      ) : !Array.isArray(result) ? (
+        <CompareLayouts pair={result} index={index} />
       ) : !result.length ? (
         <p role="status">本页文字没有变化。</p>
       ) : (
@@ -573,7 +637,7 @@ function SlideComparison(props: ComparisonProps) {
           : '对照第 ' + props.original.slide + ' 页修改'}
         <span title={name}>{name}</span>
       </summary>
-      {open && <ChangedText {...props} />}
+      {open && <ComparedSlides {...props} />}
     </details>
   );
 }

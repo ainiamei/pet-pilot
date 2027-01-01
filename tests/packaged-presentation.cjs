@@ -826,6 +826,77 @@ function answerMatchesSlides(answer, pages) {
   );
 }
 
+async function verifyRestyle(workbench, read, timeoutMs, original) {
+  const bytes = await read(original.artifacts[0]);
+  const before = await contents(bytes);
+  const next = await continuePresentation(
+    workbench,
+    original,
+    '把这份 PPT 换成白底极简风格，文字和备注不变。',
+    timeoutMs
+  );
+  if (next.status !== 'completed' || next.artifacts.length !== 1) throw Error('presentation_design_failed');
+  const after = await contents(await read(next.artifacts[0]));
+  const root =
+    'document.querySelector(' +
+    JSON.stringify('[data-message-id="' + next.replyId + '"] .slide-preview') +
+    ')';
+  const wait = (expr, reason) =>
+    poll(() => workbench.evaluate('((root)=>!!root && (' + expr + '))(' + root + ')'), 15000, reason);
+  await wait(
+    "root.querySelector('.slide-layout-toggle')?.getAttribute('aria-pressed')==='false'",
+    'presentation_layout_link'
+  );
+  await workbench.evaluate(root + ".querySelector('.slide-layout-toggle').click()");
+  const pair = "Array.from(root.querySelectorAll('.slide-layout-pair .slide-canvas'))";
+  await wait(
+    pair + ".map(n=>n.style.backgroundColor).join('|')==='rgb(16, 38, 60)|rgb(255, 255, 255)'",
+    'presentation_layout_pair'
+  );
+  await workbench.evaluate(root + ".querySelector('[aria-label=下一页]').click()");
+  const comparison = await wait(
+    pair +
+      '.length===2 && ' +
+      pair +
+      '.every(n=>n.innerText.includes(' +
+      JSON.stringify(before[1].paragraphs[0]) +
+      ') && n.clientWidth>0) && root.scrollWidth<=root.clientWidth+1 && ' +
+      '((a,b,p)=>a.right<b.left && Math.abs(a.top-b.top)<1 && a.top>=p.top && b.bottom<=p.bottom && a.left>=p.left && b.right<=p.right)(...' +
+      pair +
+      ".map(n=>n.getBoundingClientRect()),root.querySelector('.slide-layout-comparison').getBoundingClientRect())",
+    'presentation_layout_page_sync'
+  );
+  await workbench.evaluate(root + ".querySelector('[aria-label=放大预览]').click()");
+  await wait(
+    "root.querySelectorAll('dialog[open] .slide-layout-pair .slide-canvas').length===2",
+    'presentation_layout_zoom'
+  );
+  await workbench.evaluate(root + ".querySelector('dialog[open] [aria-label=关闭大图]').click()");
+  await wait("!root.querySelector('dialog[open]')", 'presentation_layout_closed');
+  await workbench.evaluate(root + ".querySelector('.slide-layout-toggle').click()");
+  await wait(
+    "!root.querySelector('.slide-layout-pair') && root.querySelector('.slide-pages select').value==='1'",
+    'presentation_layout_exit'
+  );
+  return {
+    restyleCompared:
+      comparison === true &&
+      !next.bundled &&
+      next.calls.map((c) => c.action).join('|') === 'inspect|patch' &&
+      next.calls.every((c) => c.name === 'office_file' && c.status === 'done'),
+    restylePreserved:
+      bytes.equals(await read(original.artifacts[0])) &&
+      original.artifacts[0] !== next.artifacts[0] &&
+      before.length === after.length &&
+      before.every(
+        (page, i) =>
+          page.notes === after[i].notes &&
+          JSON.stringify(page.paragraphs) === JSON.stringify(after[i].paragraphs)
+      ) &&
+      JSON.stringify(before[0].shapes) !== JSON.stringify(after[0].shapes)
+  };
+}
+
 async function verifyPreviousAnswer(workbench, read, timeoutMs) {
   const first = await sendFromComposer(
     { ...workbench, awaitTurn: (id, options) => workbench.awaitTurn(id, { ...options, timeoutMs }) },
@@ -859,7 +930,8 @@ async function verifyPreviousAnswer(workbench, read, timeoutMs) {
       result.calls.length === 1 &&
       result.calls[0].name === 'export_office_document' &&
       result.calls[0].status === 'done',
-    answerSourceVerified: answerMatchesSlides(first.content, pages)
+    answerSourceVerified: answerMatchesSlides(first.content, pages),
+    ...(await verifyRestyle(workbench, read, timeoutMs, result))
   };
 }
 

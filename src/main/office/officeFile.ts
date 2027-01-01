@@ -4,6 +4,7 @@ import { link, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import JSZip from 'jszip';
 import type { SlideDeck, SlideSeries } from '../../shared/presentation';
+import type { planRestyle } from '../export/presentationRestyle';
 import { labelBelow } from '../../shared/slideSeries';
 import { calculatedCell, chartRecalculation, numericReader, SharedFormulas, type CalculatedCell, type NumericInput, type NumericSheets } from './numericFormula';
 import { selectChartCells, type ChartSelection } from './chartSelection';
@@ -840,6 +841,7 @@ function replaceParagraph(node: Element, edit: TextEdit) {
 
 export interface OfficePatchGuard {
   source: Buffer;
+  restyle?: ReturnType<typeof planRestyle>;
   check(input: string, output: string): void;
   verify(staged: string): Promise<void>;
 }
@@ -855,7 +857,26 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
     if (!current) { current = await readXml(zip, part, root); changed.set(part, current); }
     return current;
   };
-  if (format === 'xlsx') {
+  if (guard?.restyle) {
+    // Only a revision pinned to a verified delivery can supply this operation.
+    const size = nodes(doc, 'sldSz')[0];
+    const width = Number(size?.getAttribute('cx'));
+    const height = Number(size?.getAttribute('cy'));
+    if (format !== 'pptx' || rawEdits.length !== 1 || rawEdits[0]?.design !== guard.restyle.design ||
+        Object.keys(rawEdits[0]).length !== 1 || width !== 12192000 || height !== 6858000 ||
+        new Set(members.map((m) => m.file)).size !== members.length)
+      throw Error('演示文稿或版式指令已变化，未写入。');
+    const parts = [];
+    for (const member of members) {
+      signal?.throwIfAborted();
+      const slide = await readXml(zip, member.file, 'sld');
+      const link = await linkedSeries(zip, member.file, slide, width, height);
+      if (link) changed.set(link.file, link.xml);
+      parts.push({ slide, chart: link?.xml });
+    }
+    const rendered = await guard.restyle.apply(parts, signal);
+    for (const [i, member] of members.entries()) changed.set(member.file, rendered[i]);
+  } else if (format === 'xlsx') {
     const shared = await readStrings(zip);
     for (const operation of rawEdits as OfficeEdit[]) {
       signal?.throwIfAborted();

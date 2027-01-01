@@ -84,6 +84,74 @@ export function paletteFor(key: PresentationDesign): Palette {
   return Object.hasOwn(palettes, key) ? palettes[key] : palettes.night;
 }
 
+export const designNames: Record<PresentationDesign, string> = {
+  minimal: '白底极简',
+  night: '深色科技',
+  guide: '暖色',
+  report: '商务蓝'
+};
+
+function preservesContent(clause: string) {
+  const text = clause.replace(/^(?:并|请|同时)/u, '');
+  if (/^(?:保留原稿|保留原文件|保存副本|另存(?:为)?副本|原稿不变|只改(?:样式|风格|配色|版式))$/u.test(text))
+    return true;
+  if (!/^(?:保留|保持|不要改|不改)/u.test(text) && !/(?:不变|不改|不动)$/u.test(text)) return false;
+  const items = text
+    .replace(/^(?:保留|保持|不要改动?|不改动?)?(?:所有|全部|原有|原来的)?/u, '')
+    .replace(/(?:都|全部)?(?:保持)?(?:不变|不改|不动)$/u, '');
+  return items
+    .split(/[、和及与]/u)
+    .every((item) =>
+      /^(?:内容|文字|文案|正文|标题|图表|数据|备注|演讲者备注|页数|其他|其它|其余)$/u.test(item)
+    );
+}
+
+const changes: [PresentationDesign, RegExp][] = [
+  ['report', /^(?:商务蓝白?|蓝白(?:商务)?|蓝色商务|business blue|corporate blue|blue business)$/iu],
+  ['minimal', /^(?:白底极简|极简白底|极简|白底|简约|minimal(?:ist)?)$/iu],
+  ['guide', /^(?:暖色[系调]?|暖橙|warm)$/iu],
+  ['night', /^(?:深色科技|暗色科技|深色|科技|暗色|dark|tech)$/iu]
+];
+
+/** Match only a complete restyling instruction. A topic, a quoted title,
+ * an individual page or a second operation must not trigger a deck rewrite. */
+export function designChange(prompt: string): PresentationDesign | undefined {
+  if (prompt.length > 320) return;
+  const text = prompt
+    .normalize('NFKC')
+    .trim()
+    .replace(/[。!.,]+$/u, '')
+    .trim();
+  const english =
+    /^(?:please )?(?:switch|change|restyle|convert) (?:the |this |my )?(?:whole |entire )?(?:deck|pptx?|presentation|slides) (?:to|in|with) (?:a |the )?([a-z ]+?)(?: theme| look| style| palette)?(?:,? (?:keep|keeping) (?:the |all )?(?:content|text|slides)(?: and notes)? (?:intact|unchanged))?$/iu.exec(
+      text
+    );
+  if (english) return changes.find(([, cue]) => cue.test(english[1]))?.[0];
+
+  const clauses = text
+    .replace(/\s+/gu, '')
+    .split(/[,;。]/u)
+    .filter((clause) => !preservesContent(clause));
+  if (clauses.length !== 1) return;
+  const command = clauses[0]
+    .replace(/^(?:请你?|麻烦)?(?:帮我|给我)?(?:再|直接)?(?:把|将)?/u, '')
+    .replace(
+      /^(?:刚才|刚刚|刚生成|上一个|上一份|最新)?的?(?:这份|这个|整个|整套|整份|全部|所有)?(?:pptx?|幻灯片|演示文稿|稿子)的?/iu,
+      ''
+    )
+    .replace(
+      /^(?:整份|全部|整体|统一|全篇|全稿|所有页面|每一页)?(?:的)?(?:风格|主题|配色|样式|设计)?(?:统一|整体)?/u,
+      ''
+    );
+  const match =
+    /^(?:改成|改为|换成|换为|换个|换一个|切换到|切换成|调整为|替换为|换用|采用|改用|设为|变成|套用)(?:一个)?(.+?)(?:吧)?$/u.exec(
+      command
+    );
+  if (!match) return;
+  const style = match[1].replace(/的?(?:风格?|主题|配色|样式|色调)$/u, '');
+  return changes.find(([, cue]) => cue.test(match[1]) || cue.test(style))?.[0];
+}
+
 const styles: [PresentationDesign, RegExp][] = [
   [
     'minimal',

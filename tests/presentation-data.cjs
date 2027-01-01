@@ -79,6 +79,39 @@ module.exports = ({
     assert(fs.readFileSync(first.file).equals(first.bytes));
   });
   const importedQuestion = '这份 PPT 里，华东的实际交付量是多少？';
+  test('6. restyle preserves linked chart workbooks byte for byte and subsequent corrections use the new design', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await job.run('auto', prompt)).messages.at(-1);
+    const first = await inspectCharts(await run(operatingReview));
+    const styled = await inspectCharts(await run('把整份 PPT 改为暖色调，图表和数据保持不变。'));
+    assert.equal(styled.slides[0].background, '#FFF9EC');
+    assert.equal(styled.charts.length, 4);
+    assert(styled.charts.every((c) => c.primary === '#AC3B1C'));
+    const original = await JSZip.loadAsync(first.bytes);
+    const copy = await JSZip.loadAsync(styled.bytes);
+    const books = Object.keys(original.files).filter((key) => key.endsWith('.xlsx'));
+    assert.equal(books.length, 4);
+    for (const key of Object.keys(original.files)) {
+      if (original.files[key].dir || /^ppt\/(?:charts\/chart|slides\/slide)\d+\.xml$/u.test(key)) continue;
+      assert.deepEqual(
+        await copy.file(key).async('nodebuffer'),
+        await original.file(key).async('nodebuffer'),
+        key
+      );
+    }
+    assert(fs.readFileSync(first.file).equals(first.bytes));
+    const reopened = orchestrate(browser, [], {
+      workspace,
+      session: JSON.parse(JSON.stringify(job.session))
+    });
+    const revised = await inspectCharts((await reopened.run('auto', correction)).messages.at(-1));
+    assert.deepEqual(revised.charts[1].values, [60, 68, 140]);
+    assert(revised.charts.every((c) => c.primary === '#AC3B1C'));
+    assert(fs.readFileSync(styled.file).equals(styled.bytes));
+  });
   test('6. an attached multi-series deck answers from its embedded sheet without a model, screen or side effects', async ({
     browser
   }) => {

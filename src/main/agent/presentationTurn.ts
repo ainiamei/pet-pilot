@@ -20,6 +20,7 @@ import { isModelInterruption } from './modelTransport';
 import { isPoisonedSerpResult } from './tools/webSearchTool';
 import {
   draftText,
+  ListFormatError,
   MissingNotes,
   noteInstructions,
   readDraft,
@@ -536,7 +537,7 @@ class PageIssue extends Error {
 
 class FactIssue extends PageIssue {}
 
-class PracticeIssues extends Error {
+class PageIssues extends Error {
   constructor(readonly pages: PageIssue[]) {
     super(pages.map((page) => page.message).join(' '));
   }
@@ -560,12 +561,12 @@ function destructiveTest(text: string) {
 
 /** Repair only the requested headings, even if the writer returns a complete
  * deck. Revalidate the combined draft before it can reach the exporter. */
-function pageRepair(candidate: string, sections: string[], problem: PageIssue | PracticeIssues) {
+function pageRepair(candidate: string, sections: string[], problem: PageIssue | PageIssues) {
   const parts = draftText(candidate).split(/(?=^##[ \t]+)/mu);
   if (sections.length && parts.length !== sections.length + 1) return;
   if (!sections.length && /^###\s/mu.test(candidate)) return;
-  const issues = problem instanceof PracticeIssues ? problem.pages : [problem];
-  const targeted = problem instanceof FactIssue || problem instanceof PracticeIssues;
+  const issues = problem instanceof PageIssues ? problem.pages : [problem];
+  const targeted = problem instanceof FactIssue || problem instanceof PageIssues;
   const targets = new Map<string, number>();
   const requests: string[] = [];
   for (const issue of issues) {
@@ -575,6 +576,13 @@ function pageRepair(candidate: string, sections: string[], problem: PageIssue | 
       sections[issue.index] ??
       (targeted ? parts[slot].split('\n')[0].slice(3).replaceAll('**', '').trim() : undefined);
     if (!title || targets.has(title)) return;
+    if (
+      !sections.length &&
+      targeted &&
+      parts.slice(1).filter((part) => part.split('\n')[0].slice(3).replaceAll('**', '').trim() === title)
+        .length !== 1
+    )
+      return;
     targets.set(title, slot);
     requests.push('第 ' + (slot + 1) + ' 页「' + title + '」。' + issue.message);
   }
@@ -943,7 +951,7 @@ function reviewDraft(
         .filter(Boolean)
         .join('\n');
   }
-  if (ungrounded.length) throw new PracticeIssues(ungrounded);
+  if (ungrounded.length) throw new PageIssues(ungrounded);
   reviewContent(slides);
   if (canGroup) {
     fitAdjacentSections(slides, prompt);
@@ -1269,9 +1277,13 @@ export class PresentationTurn {
           noteRepair = error;
           repair = undefined;
         } else if (!noteRepair) {
+          const problem =
+            error instanceof ListFormatError
+              ? new PageIssues(Array.from(error.pages, ([index, message]) => new PageIssue(index, message)))
+              : error;
           repair =
-            error instanceof PageIssue || error instanceof PracticeIssues
-              ? pageRepair(candidate, agenda, error)
+            problem instanceof PageIssue || problem instanceof PageIssues
+              ? pageRepair(candidate, agenda, problem)
               : undefined;
         }
         issue = error instanceof Error ? error.message : '页面结构不完整。';

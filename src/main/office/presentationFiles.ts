@@ -1,6 +1,6 @@
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
-import type { PresentationFile, PresentationPreview } from '../../shared/presentation';
+import type { PresentationDesign, PresentationFile, PresentationPreview } from '../../shared/presentation';
 import type { AgentSession, ChatMessage } from '../../shared/types';
 import { assertTaskPath } from '../agent/taskPath';
 import { captureFileVersion } from '../store/fileVersionGuard';
@@ -50,7 +50,8 @@ export function rememberPresentation(
   provisional?: boolean,
   input?: PresentationFile,
   chartSource?: PresentationFile['chartSource'],
-  changedSlides?: number[]
+  changedSlides?: number[],
+  design?: PresentationDesign
 ) {
   if (!/\.pptx$/i.test(file) || !path.isAbsolute(file)) return;
   try {
@@ -82,6 +83,7 @@ export function rememberPresentation(
             messageId: previous.id,
             file: input.file,
             slide,
+            ...(design && { design }),
             ...(changedSlides && changedSlides.length > 1 ? { slides: changedSlides } : {})
           }
         : undefined;

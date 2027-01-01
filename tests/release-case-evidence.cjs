@@ -65,6 +65,8 @@ const requiredEvidence = {
     'naturalTargetsPreserved',
     'answerExportedOnce',
     'answerSourceVerified',
+    'restyleCompared',
+    'restylePreserved',
     'topicReplyCount',
     'topicReplyCoverage',
     'inlineFigureTotals',

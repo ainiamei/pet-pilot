@@ -92,7 +92,13 @@ export interface PresentationFile {
   provisional?: boolean;
   chartSource?: ChartSource;
   attachmentId?: string;
-  revisedFrom?: { messageId: string; file: string; slide: number; slides?: number[] };
+  revisedFrom?: {
+    messageId: string;
+    file: string;
+    slide: number;
+    slides?: number[];
+    design?: PresentationDesign;
+  };
 }
 
 /** Only an immediately following user reply can resolve this selection. */

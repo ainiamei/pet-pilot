@@ -19,10 +19,14 @@ function clean(text: string) {
 }
 
 export function draftText(text: string) {
-  return text
+  const body = text
     .trim()
     .replace(/^<think>[\s\S]*?<\/think>/i, '')
     .trim();
+  // Only unwrap one complete Markdown document. Mixed prose, other
+  // languages and nested code blocks still go through the normal rejection.
+  const fenced = /^\x60{3}(?:markdown|md)?[ \t]*\r?\n(#{1,3}\s[\s\S]+?)\r?\n\x60{3}$/iu.exec(body);
+  return fenced && !fenced[1].includes('\x60\x60\x60') ? fenced[1] : body;
 }
 
 function checkedContent(text: string) {
@@ -36,9 +40,20 @@ function checkedContent(text: string) {
   return content;
 }
 
+export class ListFormatError extends Error {
+  constructor(readonly pages: Map<number, string>) {
+    super('正文格式有误。请将每个要点单独放在一行，用「- 」开头，每条不超过 120 字。');
+  }
+}
+
+// Keep signs on quantities and never consume the integer part of a decimal.
+const marker =
+  /^(?:[-+－](?!\d)|[*•·–—▪●‣◦・◆]|\d+[)、）]|\d+[.．](?!\d)|[一二三四五六七八九十]、|[（(](?:\d+|[一二三四五六七八九十])[）)])\s*/u;
+
 export function readDraft(text: string): Draft {
   const content = checkedContent(text);
   const slides: Slide[] = [];
+  const invalid = new Map<number, string>();
   let title = '';
   for (const raw of content.split(/\r?\n/)) {
     const line = clean(raw);
@@ -52,19 +67,32 @@ export function readDraft(text: string): Draft {
       slides.push({ title: heading[1].trim(), bullets: [] });
       continue;
     }
+    if (line.startsWith('#') || /^(\x60{3}|~~~)/u.test(line)) {
+      throw Error('请用一个 # 写封面标题，两个 ## 写每页标题。不要混入代码块。');
+    }
     const slide = slides.at(-1);
     if (!slide) throw Error('请用一个 # 写封面标题，两个 ## 写每页标题。');
-    const marker = /^(?:[-*+•·–—－▪●]|\d+[.)、．）]|[（(]\d+[）)])\s*/u;
     const note = line.replace(marker, '').trim();
     if (note.startsWith('>') || noteLabel.test(note)) {
       const detail = note.replace(/^>\s*/u, '').replace(noteLabel, '').trim();
       if (detail) slide.notes = [slide.notes, detail].filter(Boolean).join('\n');
       continue;
     }
-    const body = marker.test(line) ? line.replace(marker, '').trim() : '';
-    if (!body || body.length > 120) throw Error('每条正文须以短横线开头，长度不超过 120 字。');
+    const body = marker.test(line) ? note : /^[-+－]\d/u.test(line) ? line : '';
+    if (!body || body.length > 120) {
+      // Never copy a malformed line into the repair prompt or silently drop
+      // it. Keep parsing so one request can fix all damaged pages together.
+      invalid.set(
+        slides.length - 1,
+        body
+          ? '要点过长，请拆成不超过 36 字的短句。'
+          : '列表格式不完整。每条要点另起一行，用「- 」开头，备注用「> 」开头。'
+      );
+      continue;
+    }
     slide.bullets.push(body);
   }
+  if (invalid.size) throw new ListFormatError(invalid);
   return { title, slides };
 }
 

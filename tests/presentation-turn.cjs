@@ -29,6 +29,77 @@ module.exports = ({
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'ppt-'));
   const prompt = '请帮我做一份 4 页的运营月报 PPT，给总经理汇报。';
+  test('6. a complete Markdown wrapper and alternate list marks retain every point and speaker note', async ({
+    browser
+  }) => {
+    const body = text
+      .replace('- 华东', '（一）华东')
+      .replace('- 华北', '二、华北')
+      .replace('- 仓库', '‣ 仓库')
+      .replace('- 采购', '● 采购')
+      .replace('- 运营', '・运营');
+    const job = orchestrate(browser, ['\x60\x60\x60markdown\n' + body + '\n\x60\x60\x60'], {
+      workspace: folder()
+    });
+    const result = (await job.run('auto', prompt)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const [file] = result.artifacts;
+    for (let i = 2; i <= 4; i++) {
+      const page = await inspectOfficeFile(file, { slide: i });
+      assert.deepEqual(
+        page.paragraphs.map((p) => p.text).slice(1, 3),
+        text
+          .split('## ')
+          [i - 1].split('\n')
+          .slice(1, 3)
+          .map((s) => s.slice(2))
+      );
+    }
+    const zip = await JSZip.loadAsync(fs.readFileSync(file));
+    assert((await zip.file('ppt/notesSlides/notesSlide2.xml').async('string')).includes('说明验收责任人'));
+  });
+  test('6. malformed list items trigger only the affected page and cannot overwrite valid siblings', async ({
+    browser
+  }) => {
+    const invalid = text
+      .replace('- 第二批物料进度滞后', '格式错误的散文')
+      .replace('- 仓库可优先调拨现货', '- ' + '内容'.repeat(70));
+    const job = orchestrate(
+      browser,
+      [
+        invalid,
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.match(messages.at(-1).content, /只重写第 3 页「交付风险」/);
+          assert.doesNotMatch(messages.at(-1).content, /格式错误的散文|华北区域等待验收|采购部核对发货日期/);
+          return text
+            .replace('华北区域等待验收', '华北已验收')
+            .replace('采购部核对发货日期', '错改了另外一页');
+        }
+      ],
+      { workspace: folder() }
+    );
+    const result = (await job.run('auto', prompt)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(result.toolCalls.length, 1);
+    const slides = await Promise.all(
+      [2, 3, 4].map((slide) => inspectOfficeFile(result.artifacts[0], { slide }))
+    );
+    const actual = slides.flatMap((s) => s.paragraphs.map((p) => p.text));
+    for (const term of ['华北区域等待验收', '第二批物料进度滞后', '仓库可优先调拨现货', '采购部核对发货日期'])
+      assert(actual.includes(term));
+  });
+  test('6. a wrong page or a tool fragment cannot rescue a malformed page', async ({ browser }) => {
+    const invalid = text.replace('- 第二批物料进度滞后', '格式错误的散文');
+    const wrong = '## 第 4 页：交付风险\n- 第二批物料进度滞后\n- 仓库可优先调拨现货';
+    for (const bad of [wrong, '## 交付风险\n- <tool_call>run</tool_call>\n- 仓库可优先调拨现货']) {
+      const job = orchestrate(browser, [invalid, bad, bad], { workspace: folder() });
+      const result = (await job.run('auto', prompt)).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed');
+      assert(!result.artifacts?.length);
+      assert(!result.toolCalls?.length);
+    }
+  });
   test('6. OpenAI-compatible SSE retries an incomplete tool frame and exports only the recovered body', async ({
     browser
   }) => {

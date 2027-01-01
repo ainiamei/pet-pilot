@@ -24,44 +24,47 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
   });
   const { registerSessionIpc, writePresentation, rememberPresentation, patchOfficeFile } = require(bundle);
   const file = path.join(scratch, '运营月报.pptx');
-  await writePresentation({
-    title: '运营月报',
-    markdown: '',
-    outputPath: file,
-    exclusive: true,
-    series: [
-      undefined,
-      undefined,
-      {
-        kind: 'column',
-        name: '月度结余',
-        labels: ['一月', '二月', '三月', '四月'],
-        values: [0, 32, -8, 21],
-        format: '0'
-      },
-      {
-        kind: 'line',
-        name: '季度走势',
-        labels: ['一月', '二月', '三月'],
-        values: [0, 0.75, 0],
-        format: '0.00%'
-      }
-    ],
-    slides: [
-      {
-        title: '本月交付情况',
-        bullets: ['仓库新到一批钢材', '周一前完成入库复核'],
-        notes: '交接时核对批次与仓位。'
-      },
-      { title: '下月目标', bullets: ['分配验收责任人', '统一入库单格式'] },
-      { title: '月度结余', bullets: ['最高 · 二月', '32', '最低 · 三月', '-8'], source: '来源：测试.xlsx' },
-      {
-        title: '季度走势',
-        bullets: ['最高 · 二月', '75.00%', '最低 · 一月 等', '0.00%'],
-        source: '来源：测试.xlsx'
-      }
-    ]
-  });
+  const create = (outputPath, presentationDesign) =>
+    writePresentation({
+      title: '运营月报',
+      markdown: '',
+      outputPath,
+      presentationDesign,
+      exclusive: true,
+      series: [
+        undefined,
+        undefined,
+        {
+          kind: 'column',
+          name: '月度结余',
+          labels: ['一月', '二月', '三月', '四月'],
+          values: [0, 32, -8, 21],
+          format: '0'
+        },
+        {
+          kind: 'line',
+          name: '季度走势',
+          labels: ['一月', '二月', '三月'],
+          values: [0, 0.75, 0],
+          format: '0.00%'
+        }
+      ],
+      slides: [
+        {
+          title: '本月交付情况',
+          bullets: ['仓库新到一批钢材', '周一前完成入库复核'],
+          notes: '交接时核对批次与仓位。'
+        },
+        { title: '下月目标', bullets: ['分配验收责任人', '统一入库单格式'] },
+        { title: '月度结余', bullets: ['最高 · 二月', '32', '最低 · 三月', '-8'], source: '来源：测试.xlsx' },
+        {
+          title: '季度走势',
+          bullets: ['最高 · 二月', '75.00%', '最低 · 一月 等', '0.00%'],
+          source: '来源：测试.xlsx'
+        }
+      ]
+    });
+  await create(file);
   const message = {
     id: 'delivered',
     role: 'assistant',
@@ -282,12 +285,76 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     await capture('review');
     await key('Enter');
     await until('!' + compare + '.open');
+    const designCopy = path.join(scratch, '运营月报-极简.pptx');
+    await create(designCopy, 'minimal');
+    const design = {
+      ...revision,
+      id: 'design',
+      executionId: 'design-edit',
+      createdAt: 6,
+      presentationFiles: undefined,
+      artifacts: [designCopy]
+    };
+    rememberPresentation(
+      session,
+      design,
+      designCopy,
+      1,
+      false,
+      message.presentationFiles[0],
+      undefined,
+      [1, 2, 3, 4, 5],
+      'minimal'
+    );
+    session.messages.push(
+      {
+        id: 'design-question',
+        role: 'user',
+        executionId: 'design-edit',
+        content: '换成白底极简风',
+        createdAt: 5
+      },
+      design
+    );
+    session.updatedAt++;
+    send('session-updated', session);
+    const toggle = "el('[data-message-id=design] .slide-layout-toggle')";
+    const pair = "el('[data-message-id=design] .slide-layout-pair')";
+    await until('!!' + toggle);
+    await js(toggle + '.focus()');
+    await key('Enter');
+    await until('!!' + pair + ' && ' + toggle + ".getAttribute('aria-pressed')==='true'");
+    await key('ArrowRight');
+    await until(pair + ".innerText.includes('第 2 页')");
+    await js(pair + ".scrollIntoView({block:'center'})");
+    const visible = `(() => {
+      const root = ${pair}.closest('.slide-reader');
+      const [a,b] = Array.from(${pair}.querySelectorAll('.slide-canvas'),node=>node.getBoundingClientRect());
+      const view = root.getBoundingClientRect();
+      return root.scrollWidth <= root.clientWidth + 1 && a.width>0 && b.width>0 &&
+        Math.abs(a.top-b.top)<1 && a.right<b.left && a.left>=view.left && b.right<=view.right &&
+        a.top>=view.top && a.bottom<=view.bottom;
+    })()`;
+    assert(await js(visible), 'Side-by-side comparison must fit a narrow window');
+    await capture('design-narrow');
+    win.setContentSize(980, 740);
+    await until('window.innerWidth===980');
+    await until(visible);
+    await js(pair + ".scrollIntoView({block:'center'})");
+    await capture('design-wide');
+    await js(toggle + '.focus()');
+    await key('Enter');
+    await until('!' + pair);
     fs.renameSync(file, file + '.old');
     fs.copyFileSync(file + '.old', file);
     assert.equal(
       await js('window.pilotAPI.previewPresentation(' + JSON.stringify(target) + ').then(r=>r.ok)'),
       false
     );
+    await key('Enter');
+    await until("el('[data-message-id=design] .slide-layout-comparison')?.innerText.includes('不可用')");
+    assert(!(await js('!!' + pair)));
+    await js(compare + ".querySelector('summary').focus()");
     await key('Enter');
     await until(compare + ".innerText.includes('不可用')");
     assert.equal(await js(compare + ".querySelectorAll('del,ins').length"), 0);

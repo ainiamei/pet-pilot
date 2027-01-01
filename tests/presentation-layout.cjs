@@ -47,6 +47,131 @@ module.exports = ({
   readPresentation
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
+  test('6. restyle pins the requested file, retains exact edits and never rewrites a changed delivery', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [draft()], { workspace });
+    const run = async (request) => (await job.run('auto', request)).messages.at(-1);
+    const original = (await run(prompt)).artifacts[0];
+    const prior = await run('把第2页标题改成「优先保护原始素材」');
+    assert.equal(prior.runStatus, 'completed', prior.content);
+    const edited = prior.artifacts[0];
+    const after = await run('把这份演示文稿的配色换成商务蓝，其他都不变');
+    assert.equal(after.runStatus, 'completed', after.content);
+    assert.equal(after.presentationFiles[0].revisedFrom.design, 'report');
+    assert.equal(after.presentationFiles[0].revisedFrom.file, edited);
+    const first = await readPresentation(after.artifacts[0], fs.readFileSync(after.artifacts[0]));
+    assert.equal(first.slides[1].paragraphs[0], '优先保护原始素材');
+    const named = await run('把《' + path.basename(original) + '》整体改为白底极简，保留原稿');
+    assert.equal(named.runStatus, 'completed', named.content);
+    const second = await readPresentation(named.artifacts[0], fs.readFileSync(named.artifacts[0]));
+    assert.equal(second.slides[1].paragraphs[0], pages[0][0]);
+    assert.equal(named.presentationFiles[0].revisedFrom.file, original);
+    fs.renameSync(named.artifacts[0], named.artifacts[0] + '.old');
+    fs.copyFileSync(named.artifacts[0] + '.old', named.artifacts[0]);
+    const stale = await run('换成科技风');
+    assert.notEqual(stale.runStatus, 'completed');
+    assert(!stale.artifacts?.length);
+    assert(!stale.toolCalls?.some((t) => t.args.action === 'patch'));
+    assert.match(stale.content, /发生变化|未能核对/);
+  });
+  test('6. restyle prioritizes the attachment and never discards custom objects disguised by a native title', async ({
+    browser
+  }) => {
+    const job = orchestrate(browser, [draft()], { workspace: folder() });
+    const source = (await job.run('auto', prompt)).messages.at(-1).artifacts[0];
+    const upload = path.join(folder(), '原稿.pptx');
+    fs.copyFileSync(source, upload);
+    const apply = async () =>
+      (
+        await job.orchestrator.sendMessage({
+          sessionId: job.session.id,
+          mode: 'auto',
+          prompt: '把附件里的PPT换成深色科技风',
+          attachments: [upload]
+        })
+      ).messages.at(-1);
+    const valid = await apply();
+    assert.equal(valid.runStatus, 'completed', valid.content);
+    assert.equal(valid.presentationFiles[0].revisedFrom.file, upload);
+    const archive = await JSZip.loadAsync(fs.readFileSync(upload));
+    const slide = 'ppt/slides/slide3.xml';
+    archive.file(
+      slide,
+      (await archive.file(slide).async('string')).replace(
+        '</p:sld>',
+        '<p:transition><p:fade/></p:transition></p:sld>'
+      )
+    );
+    const changed = await archive.generateAsync({ type: 'nodebuffer' });
+    fs.writeFileSync(upload, changed);
+    const before = fs.readdirSync(job.session.workspaceDir);
+    const unsupported = await apply();
+    assert.notEqual(unsupported.runStatus, 'completed', unsupported.content);
+    assert.match(unsupported.content, /第 3 页.*版式/);
+    assert(!unsupported.artifacts?.length);
+    assert.deepEqual(fs.readdirSync(job.session.workspaceDir), before);
+    assert(fs.readFileSync(upload).equals(changed));
+  });
+  test('6. restyle a delivered deck across all designs without a new draft, lost notes or a changed original', async ({
+    browser
+  }) => {
+    let requests = 0;
+    const job = orchestrate(
+      browser,
+      [
+        () => {
+          requests++;
+          return draft();
+        }
+      ],
+      { workspace: folder() }
+    );
+    const run = async (s) => (await job.run('auto', s)).messages.at(-1);
+    const first = await run(prompt);
+    assert.equal(first.runStatus, 'completed', first.content);
+    const [src] = first.artifacts;
+    const bytes = fs.readFileSync(src);
+    const original = await readPresentation(src, bytes);
+    const cover = new Set([original.slides[0].blocks.length]);
+    let prior = src;
+    for (const [command, color] of [
+      ['把刚才的 PPT 整体换成商务蓝，内容和备注保持不变。', '#F8FAFF'],
+      ['整份改成白底极简风格，保留原稿。', '#FFFFFF'],
+      ['Switch the deck to a dark theme.', '#10263C'],
+      ['换成暖色调', '#FFF9EC']
+    ]) {
+      const result = await run(command);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.match(result.content, /风格|配色/);
+      assert.deepEqual(
+        result.toolCalls.map((t) => [t.name, t.args.action]),
+        [
+          ['office_file', 'inspect'],
+          ['office_file', 'patch']
+        ]
+      );
+      const [copy] = result.artifacts;
+      assert.notEqual(copy, prior);
+      assert.equal(result.presentationFiles[0].revisedFrom.file, prior);
+      assert.deepEqual(result.presentationFiles[0].revisedFrom.slides, [1, 2, 3, 4, 5, 6]);
+      const updated = await readPresentation(copy, fs.readFileSync(copy));
+      assert.equal(updated.slides.length, 6);
+      assert.equal(updated.slides[0].background, color);
+      cover.add(updated.slides[0].blocks.length);
+      for (const [i, s] of updated.slides.entries()) {
+        assert.equal(s.notes, original.slides[i].notes);
+        assert.deepEqual(s.paragraphs, original.slides[i].paragraphs);
+        assert(s.editing.native);
+        assert(!s.textOnly);
+      }
+      prior = copy;
+    }
+    assert.equal(cover.size, 4);
+    assert.equal(requests, 1);
+    assert(fs.readFileSync(src).equals(bytes));
+  });
   test('6. a deck follows the brief, never the style name inside a quote or a pasted data cell', () => {
     const req = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
     const design = (brief) => presentationRequest(brief, req)?.design;

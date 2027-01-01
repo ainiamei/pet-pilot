@@ -268,6 +268,39 @@
   user-select: text;
   border-top: 1px solid var(--line);
 }
+.slide-preview:has(.slide-layout-comparison) {
+  max-width: 800px;
+}
+.slide-reader .slide-layout-toggle[aria-pressed='true'] {
+  color: var(--accent);
+  background-color: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+.slide-layout-comparison {
+  background: var(--canvas);
+  border-block: 1px solid var(--line);
+  font-size: 13px;
+}
+.slide-layout-comparison p {
+  padding: 14px;
+}
+.slide-layout-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 10px 12px 14px;
+  gap: 14px;
+}
+.slide-layout-pair figure {
+  margin: 0;
+  min-width: 0;
+}
+.slide-layout-pair figcaption {
+  margin-bottom: 6px;
+  color: var(--secondary);
+  font-weight: 550;
+}
+.slide-layout-pair figure:last-child figcaption {
+  color: var(--accent);
+}
 .slide-compare-body ol,
 .slide-compare-body p {
   padding: 0;

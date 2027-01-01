@@ -51,6 +51,51 @@ function validateSections(input: unknown, markdown: string, title: string): Sect
   });
 }
 
+export type PresentationPage = Omit<Section, 'points'> & { points: string[][]; chart?: SlideSeries };
+
+/** Share composition with design-only revisions. Pagination and copy are already fixed. */
+export function composePresentation(
+  title: string, subtitle: string | undefined, pages: PresentationPage[],
+  design: PresentationDesign, fontFace: string
+) {
+  const deck = new PptxGenJS();
+  deck.layout = 'LAYOUT_WIDE';
+  deck.title = title;
+  deck.theme = { headFontFace: fontFace, bodyFontFace: fontFace };
+
+  const palette = paletteFor(design);
+  const layouts = planLayouts(pages, palette);
+  addCover(deck, fontFace, palette, title, subtitle);
+  pages.forEach((page, index) => {
+    const slide = deck.addSlide();
+    const composed = addPageLayout(deck, slide, fontFace, page, layouts[index], palette);
+    if (page.chart) {
+      addChartPage(deck, slide, page.chart, page.points.flat(), fontFace, palette);
+    } else if (!composed) {
+      const lines = page.points.flat().length;
+      const roomy = lines <= 5;
+      const lineHeight = roomy ? 0.63 : 0.41;
+      const gap = Math.min(0.67, (4.46 - lines * lineHeight) / Math.max(1, page.points.length - 1));
+      let y = roomy ? 2.27 : 2.02;
+      for (const [position, entry] of page.points.entries()) {
+        const height = entry.length * lineHeight;
+        const lead = roomy && !position;
+        const longest = Math.max(...entry.map(line =>
+          Array.from(line).reduce((width, char) => width + (char.codePointAt(0)! > 0x2e7f ? 2 : 1.1), 0)));
+        slide.addText(entry.join('\n'), {
+          x: 0.83, y, w: 11.65, h: height, fontFace,
+          fontSize: Math.min(lead ? 26 : roomy ? 23 : 19, Math.floor(1570 / longest)),
+          color: lead ? palette.accent : palette.body, bold: lead, margin: 0, valign: 'middle', fit: 'shrink'
+        });
+        y += height + gap;
+      }
+    }
+    addFolio(deck, slide, fontFace, page.source, index, pages.length, palette);
+    if (page.notes?.trim()) slide.addNotes(page.notes.trim());
+  });
+  return deck;
+}
+
 export async function writePresentation(options: {
   title: string;
   markdown: string;
@@ -69,8 +114,7 @@ export async function writePresentation(options: {
   const sections = validateSections(options.slides, options.markdown, title);
   if (!sections.length) throw new Error('没有可导出为 PowerPoint 的正文。');
   if (options.series && sections.length !== options.series.length) throw new Error('图表与指定页数不符。');
-  type Page = Omit<Section, 'points'> & { points: string[][]; chart?: SlideSeries };
-  const pages = sections.flatMap<Page>((section, position) => {
+  const pages = sections.flatMap<PresentationPage>((section, position) => {
     const chart = options.series?.[position];
     if (chart) {
       if (section.points.length !== 4) throw new Error('图表缺少对应的数据说明。');
@@ -105,43 +149,11 @@ export async function writePresentation(options: {
     throw new Error('要求共 ' + options.expectedSlideCount + ' 页，排版后为 ' + totalSlides +
       ' 页。系统会自动添加 1 页封面，请调整正文页数或缩短过长内容后重试。');
 
-  const deck = new PptxGenJS();
-  deck.layout = 'LAYOUT_WIDE';
-  deck.title = title;
   const fontFace = process.platform === 'darwin' ? 'Hiragino Sans GB' :
     process.platform === 'win32' ? 'Microsoft YaHei' : 'Noto Sans CJK SC';
-  deck.theme = { headFontFace: fontFace, bodyFontFace: fontFace };
-
-  const palette = paletteFor(options.presentationDesign ?? designForBrief(title, !!(options.series || options.charts?.length)));
-  const layouts = planLayouts(pages, palette);
-  addCover(deck, fontFace, palette, title, options.subtitle?.trim());
-  pages.forEach((page, index) => {
-    const slide = deck.addSlide();
-    const composed = addPageLayout(deck, slide, fontFace, page, layouts[index], palette);
-    if (page.chart) {
-      addChartPage(deck, slide, page.chart, page.points.flat(), fontFace, palette);
-    } else if (!composed) {
-      const lines = page.points.flat().length;
-      const roomy = lines <= 5;
-      const lineHeight = roomy ? 0.63 : 0.41;
-      const gap = Math.min(0.67, (4.46 - lines * lineHeight) / Math.max(1, page.points.length - 1));
-      let y = roomy ? 2.27 : 2.02;
-      for (const [position, entry] of page.points.entries()) {
-        const height = entry.length * lineHeight;
-        const lead = roomy && !position;
-        const longest = Math.max(...entry.map(line =>
-          Array.from(line).reduce((width, char) => width + (char.codePointAt(0)! > 0x2e7f ? 2 : 1.1), 0)));
-        slide.addText(entry.join('\n'), {
-          x: 0.83, y, w: 11.65, h: height, fontFace,
-          fontSize: Math.min(lead ? 26 : roomy ? 23 : 19, Math.floor(1570 / longest)),
-          color: lead ? palette.accent : palette.body, bold: lead, margin: 0, valign: 'middle', fit: 'shrink'
-        });
-        y += height + gap;
-      }
-    }
-    addFolio(deck, slide, fontFace, page.source, index, pages.length, palette);
-    if (page.notes?.trim()) slide.addNotes(page.notes.trim());
-  });
+  const design = options.presentationDesign ?? designForBrief(title, !!(options.series || options.charts?.length));
+  const palette = paletteFor(design);
+  const deck = composePresentation(title, options.subtitle?.trim(), pages, design, fontFace);
 
   for (const chart of options.charts ?? []) {
     const slide = deck.addSlide();
