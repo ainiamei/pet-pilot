@@ -799,21 +799,39 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
     return read(reply.artifacts[0]);
   };
   const original = await readOne(initial);
-  const followup = await workbench.call('sendAgentPrompt', {
-    sessionId: initial.sessionId,
-    prompt: '只看最后两个月，改成折线图。',
-    mode: 'auto'
-  });
-  if (!followup.ok || followup.sessionId !== initial.sessionId) throw Error('metric_review_wrong_chat');
-  const revised = await workbench.awaitTurn(initial.sessionId, {
-    after: initial.replyId,
-    executionId: followup.executionId,
-    timeoutMs
-  });
+  const edit = async (previous, prompt) => {
+    const request = await workbench.call('sendAgentPrompt', {
+      sessionId: initial.sessionId,
+      prompt,
+      mode: 'auto'
+    });
+    if (!request.ok || request.sessionId !== initial.sessionId) throw Error('metric_review_wrong_chat');
+    return workbench.awaitTurn(initial.sessionId, {
+      after: previous.replyId,
+      executionId: request.executionId,
+      timeoutMs
+    });
+  };
+  const revised = await edit(initial, '只看最后两个月，改成折线图。');
   const updated = await readOne(revised);
+  const full = await edit(revised, '恢复全部月份，改成柱状图。');
+  const before = await readOne(full);
+  const conflict = await edit(full, '把2月的成本从90万元改为68万元。');
+  if (
+    conflict.status !== 'answered' ||
+    conflict.bundled ||
+    conflict.artifacts.length ||
+    conflict.calls.length ||
+    !conflict.content.includes('不符')
+  )
+    throw Error('metric_correction_conflict');
+  const correction = await edit(conflict, '把2月的成本从88万元改为68万元，重新计算利润和利润率。');
+  const corrected = await readOne(correction);
+  const narrowed = await edit(correction, '只看最后两个月，改成折线图。');
+  const latest = await readOne(narrowed);
 
   // Follow actual slide -> chart -> workbook relationships. The writer may reuse different numeric IDs.
-  const inspect = async (bytes, shortened) => {
+  const inspect = async (bytes, shortened, edited = false) => {
     const pages = await contents(bytes);
     const zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
     if (
@@ -841,14 +859,18 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
     const start = shortened ? 1 : 0;
     const labels = ['1月', '2月', '3月'].slice(start);
     const summary = pages[1].paragraphs.join(' ').replace(/\s/gu, '');
-    const expected = shortened
-      ? ['销售额合计280万元', '成本合计228万元', '利润合计52万元', '整体利润率18.57%']
-      : ['销售额合计400万元', '成本合计288万元', '利润合计112万元', '整体利润率28.00%'];
+    const expected = edited
+      ? shortened
+        ? ['销售额合计280万元', '成本合计208万元', '利润合计72万元', '整体利润率25.71%']
+        : ['销售额合计400万元', '成本合计268万元', '利润合计132万元', '整体利润率33.00%']
+      : shortened
+        ? ['销售额合计280万元', '成本合计228万元', '利润合计52万元', '整体利润率18.57%']
+        : ['销售额合计400万元', '成本合计288万元', '利润合计112万元', '整体利润率28.00%'];
     const metrics = [
       ['销售额（万元）', [120, 80, 200]],
-      ['成本（万元）', [60, 88, 140]],
-      ['利润（万元）', [60, -8, 60]],
-      ['利润率', [0.5, -0.1, 0.3]]
+      ['成本（万元）', [60, edited ? 68 : 88, 140]],
+      ['利润（万元）', [60, edited ? 12 : -8, 60]],
+      ['利润率', [0.5, edited ? 0.15 : -0.1, 0.3]]
     ];
     for (const [i, [name, all]] of metrics.entries()) {
       const values = all.slice(start);
@@ -880,7 +902,8 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
     }
     return (
       expected.every((item) => summary.includes(item)) &&
-      /2月.*-8\s*万元/u.test(pages[6].paragraphs.join(' ')) &&
+      (edited ? /2月.*12\s*万元/u : /2月.*-8\s*万元/u).test(pages[6].paragraphs.join(' ')) &&
+      (!edited || (/C3.*68.*更正/u.test(pages[3].notes) && !JSON.stringify(pages).includes('88万元'))) &&
       /利润\s*=\s*销售额\s*-\s*成本/u.test(pages[4].notes) &&
       /利润率\s*=\s*利润\s*÷\s*销售额/u.test(pages[5].notes) &&
       (!shortened || !JSON.stringify(pages).includes('1月'))
@@ -888,6 +911,15 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
   };
   return {
     metricReviewVerified: await inspect(original, false),
+    correctionConflictVerified:
+      (await inspect(before, false)) && before.equals(await read(full.artifacts[0])),
+    correctedChartsVerified:
+      (await inspect(corrected, false, true)) && /C3.*88.*68/u.test(correction.content),
+    correctedWindowVerified:
+      (await inspect(latest, true, true)) &&
+      corrected.equals(await read(correction.artifacts[0])) &&
+      updated.equals(await read(revised.artifacts[0])) &&
+      new Set([initial, revised, full, correction, narrowed].map((r) => r.artifacts[0])).size === 5,
     metricRevisionVerified:
       (await inspect(updated, true)) &&
       initial.artifacts[0] !== revised.artifacts[0] &&

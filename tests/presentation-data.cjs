@@ -42,6 +42,163 @@ module.exports = ({
 
   const operatingReview =
     '根据下表做一份 7 页的经营复盘 PPT，标题为「经营复盘」，用可编辑柱状图分别展示各项指标，汇总销售额、成本和利润，列出整体利润率，给出行动建议。利润=销售额-成本，利润率=利润÷销售额。\n| 月份 | 销售额（万元） | 成本（万元） |\n| --- | --- | --- |\n| 1月 | 120 | 60 |\n| 2月 | 80 | 88 |\n| 3月 | 200 | 140 |';
+  const correction = '把2月的成本从88万元改为68万元，重新计算利润和利润率。';
+  const inspectCharts = async (message) => {
+    assert.equal(message.runStatus, 'completed', message.content);
+    assert.equal(message.artifacts.length, 1);
+    const file = message.artifacts[0];
+    assert.match(file, /\.pptx$/iu);
+    const bytes = fs.readFileSync(file);
+    const { slides } = await readPresentation(file, bytes);
+    return { file, bytes, slides, charts: slides.flatMap((s) => (s.chart ? [s.chart] : [])) };
+  };
+  test('6. a spoken correction rebuilds the original deck, totals, dependent charts and advice without a model', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const first = await inspectCharts((await task.run('auto', operatingReview)).messages.at(-1));
+    const msg = (await task.run('auto', correction)).messages.at(-1);
+    const changed = await inspectCharts(msg);
+    assert.equal(msg.usage?.totalTokens ?? 0, 0);
+    assert.deepEqual(
+      msg.toolCalls.map((t) => t.name),
+      ['export_office_document']
+    );
+    assert.match(msg.content, /C3.*88.*68/);
+    assert.equal(changed.slides.length, 7);
+    assert.match(changed.slides[0].paragraphs.join(' '), /33\.00%/);
+    assert.match(changed.slides[1].paragraphs.join(' '), /成本合计\s*268.*利润合计\s*132/);
+    assert.deepEqual(
+      changed.charts.map((c) => c.values),
+      [
+        [120, 80, 200],
+        [60, 68, 140],
+        [60, 12, 60],
+        [0.5, 0.15, 0.3]
+      ]
+    );
+    assert.match(changed.slides[3].notes, /C3.*68.*更正/);
+    assert.match(changed.slides.at(-1).paragraphs.join(' '), /2月.*12\s*万元/);
+    assert.doesNotMatch(JSON.stringify(changed.slides), /28\.00%|88万元|-8万元/);
+    assert(fs.readFileSync(first.file).equals(first.bytes));
+    assert.equal(fs.readdirSync(workspace).length, 2);
+    assert.doesNotMatch(JSON.stringify(msg.presentationFiles[0].chartSource), /88万元|68万元/);
+    const resumed = orchestrate(browser, [], {
+      workspace,
+      session: JSON.parse(JSON.stringify(task.session))
+    });
+    const windowed = await inspectCharts(
+      (await resumed.run('auto', '只看最后两个月，改成折线图')).messages.at(-1)
+    );
+    assert.deepEqual(windowed.charts[2].values, [12, 60]);
+    assert.match(windowed.slides[1].paragraphs.join(' '), /25\.71%/);
+    assert.doesNotMatch(JSON.stringify(windowed.slides), /1月/);
+    const again = await inspectCharts(
+      (await resumed.run('auto', '把2月的成本从68万元改为70万元')).messages.at(-1)
+    );
+    assert.deepEqual(again.charts[2].values, [10, 60]);
+    const all = await inspectCharts((await resumed.run('auto', '恢复全部月份')).messages.at(-1));
+    assert.deepEqual(all.charts[2].values, [60, 10, 60]);
+    assert.match(all.slides[1].paragraphs.join(' '), /32\.50%/);
+    assert(fs.readFileSync(changed.file).equals(changed.bytes));
+  });
+
+  test('6. source coordinates and Excel formulas survive a batch correction without overwriting the workbook', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const file = path.join(folder(), '原始记录.xlsx');
+    const before = await formulaWorkbook();
+    fs.writeFileSync(file, before);
+    const report = await inspectCharts(
+      await ask(task, file, '把附件 Excel 的「业务 明细」工作表做成 PPT，画柱状图。')
+    );
+    assert.deepEqual(report.charts.at(-1).values, [200, 130, 0, 430]);
+    const changed = (await task.run('auto', '将1月的渠道一从80改为95，2月的渠道二改成86。')).messages.at(-1);
+    const deck = await inspectCharts(changed);
+    assert.deepEqual(
+      changed.toolCalls.map((t) => t.name),
+      ['read_file', 'export_office_document']
+    );
+    assert.deepEqual(deck.charts[0].values, [95, 54, 0, 195]);
+    assert.deepEqual(deck.charts[1].values, [120, 86, 0, 235]);
+    assert.deepEqual(deck.charts.at(-1).values, [215, 140, 0, 430]);
+    assert.match(changed.content, /B2.*C3/);
+    assert(fs.readFileSync(file).equals(before));
+    assert(fs.readFileSync(report.file).equals(report.bytes));
+    const refused = (await task.run('auto', '把2月收入改为200')).messages.at(-1);
+    assert.match(refused.content, /公式/);
+    assert.equal(fs.readdirSync(workspace).length, 2);
+  });
+
+  test('6. chart correction conflicts ask again without writing and a fresh exact edit can continue the same chat', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    await inspectCharts((await task.run('auto', operatingReview)).messages.at(-1));
+    for (const [prompt, issue] of [
+      ['把2月的成本从90万元改为68万元', /原值|当前|不符/],
+      ['把2月的成本改成680元', /单位/],
+      ['把2月的利润改为60万元', /公式|计算/],
+      ['把2月的成本改成68万元，再把4月的成本改成88万元', /4月|范围|找不到/],
+      ['把2月的成本改成68万元，把2月成本改为67万元', /重复/],
+      ['把2月成本改为68万元，重算运费', /运费/],
+      ['把2月成本改为88万元', /相同|没有变化/],
+      ['把2月销售额改为0万元', /2月.*零/]
+    ]) {
+      const result = (await task.run('auto', prompt)).messages.at(-1);
+      assert.equal(result.runStatus, 'answered', result.content);
+      assert.match(result.content, issue);
+      assert(!result.artifacts?.length);
+      assert(!result.toolCalls?.length);
+      assert(!task.session.checkpoint);
+      assert.equal(fs.readdirSync(workspace).length, 1);
+    }
+    const corrected = await inspectCharts((await task.run('auto', '2月成本应该是68万元')).messages.at(-1));
+    assert.deepEqual(corrected.charts[1].values, [60, 68, 140]);
+  });
+
+  test('6. a correction remains bound to its user message across narrower windows and relaunches', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    await task.run('auto', operatingReview);
+    const first = await inspectCharts((await task.run('auto', '1月成本改为40万元')).messages.at(-1));
+    assert.deepEqual(first.charts[2].values, [80, -8, 60]);
+    const selected = await inspectCharts((await task.run('auto', '只看最后两个月')).messages.at(-1));
+    assert.doesNotMatch(JSON.stringify(selected.slides), /1月|40万元|B2[:、]|C2[:、]/);
+    const conflict = (await task.run('auto', '1月成本改为33万元')).messages.at(-1);
+    assert.match(conflict.content, /范围|找不到/);
+    const restored = await inspectCharts((await task.run('auto', '恢复全部月份')).messages.at(-1));
+    assert.deepEqual(restored.charts[1].values, [40, 88, 140]);
+    const session = JSON.parse(JSON.stringify(task.session));
+    session.messages.find((m) => m.content === '1月成本改为40万元').content = '1月成本改为20万元';
+    const next = orchestrate(browser, [], { workspace, session });
+    const stale = (await next.run('auto', '改成折线图')).messages.at(-1);
+    assert.match(stale.content, /更正.*变更|原始.*变更/);
+    assert(!stale.artifacts?.length);
+  });
+
+  test('6. single-series corrections use complete labels and preserve percentages, signed values and units', async ({
+    browser
+  }) => {
+    for (const [source, edit, values] of [
+      ['通过率：第一组75%、第二组80%', '把第二组通过率从80%改成82.5%', [0.75, 0.825]],
+      ['结余：1月-0.5元、11月0.85元', '1月的结余改成-0.3元', [-0.3, 0.85]],
+      ['出货量：华东30吨、华南25吨', '请把华南改成22.5吨', [30, 22.5]]
+    ]) {
+      const task = orchestrate(browser, [], { workspace: folder() });
+      const original = '做一个三页 PPT，画柱状图。' + source + '。';
+      await inspectCharts((await task.run('auto', original)).messages.at(-1));
+      const changed = await inspectCharts((await task.run('auto', edit)).messages.at(-1));
+      assert.deepEqual(changed.charts[0].values, values);
+    }
+  });
+
   test('6. multi-metric slides recalculate the overall rate and row differences on a resumed edit', async ({
     browser
   }) => {
@@ -565,6 +722,11 @@ module.exports = ({
     assert.equal(slides.length, 3);
     assert.equal(slides[2].chart.kind, 'column');
     for (const command of [
+      '把电脑的音量改成60%',
+      '把屏幕亮度调到70%',
+      '把1月收入从80改成85，发给主管',
+      '把2月的收入改成65，同时更新原表',
+      '如果把1月收入改为99会怎么样？',
       '不要换成折线图。',
       '怎么换成折线图？',
       '改成只看前三个月，然后发给老板。',

@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { ChartSource, ChartWindow, SlideSeries } from '../../shared/presentation';
 import type { AgentSession } from '../../shared/types';
 import { matchesFileVersion } from '../store/fileVersionGuard';
+import { chartCorrection, chartFields, refersToChart } from './chartCorrections';
 import { metricNames } from './chartSelectionIntent';
 import { chartWindow } from './chartWindow';
 import { tableSource as answerTable } from './chatTableExport';
@@ -42,7 +43,23 @@ export function rememberChart(
     : review && materials.prompt
       ? { messageId, digest: digest(materials.prompt) }
       : undefined;
-  return { origin, chart, sheet, selection, window, locks, title, pages, review, instruction };
+  const corrections = materials.request.corrections?.history.map((item) => item.ref);
+  if (corrections && materials.correctedCells?.length && materials.prompt)
+    corrections.push({ messageId, digest: digest(materials.prompt), addresses: materials.correctedCells });
+  return {
+    origin,
+    chart,
+    sheet,
+    selection,
+    window,
+    locks,
+    title,
+    pages,
+    review,
+    instruction,
+    corrections,
+    fieldHints: chartFields(materials.series)
+  };
 }
 
 interface Edit {
@@ -106,7 +123,14 @@ function chartEdit(prompt: string) {
 }
 
 export function chartFollowUp(session: AgentSession, prompt: string) {
-  const last = session.messages.at(-1);
+  const reply = session.messages.at(-1);
+  const last =
+    reply?.role === 'assistant' &&
+    !reply.inherited &&
+    reply.runStatus === 'answered' &&
+    reply.chartCorrectionFor
+      ? session.messages.find((m) => m.id === reply.chartCorrectionFor)
+      : reply;
   if (
     last?.role !== 'assistant' ||
     last.runStatus !== 'completed' ||
@@ -118,7 +142,15 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
   const deck = last.presentationFiles[0];
   const prior = deck.chartSource;
   if (!prior || deck.file !== last.artifacts[0] || deck.provisional) return;
-  const edit = chartEdit(prompt);
+  const current = chartCorrection(prompt);
+  if (
+    current &&
+    prior.fieldHints &&
+    !/PPT|图表|演示文稿/iu.test(prompt) &&
+    !refersToChart(current, prior.fieldHints)
+  )
+    return;
+  const edit: Edit | undefined = current ? {} : chartEdit(prompt);
   if (!edit) return;
 
   // Run file checks only inside the task's error boundary, after tool access has been checked.
@@ -128,7 +160,19 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
     const stale = '原表已变更或找不到原始数据，请重新添加表格。';
     if (!message || message.inherited) throw Error(stale);
     const instruction = prior.instruction;
+    const history = (prior.corrections ?? []).map((ref) => {
+      const turn = session.messages.find((m) => m.id === ref.messageId);
+      const edit = turn?.role === 'user' && !turn.inherited ? chartCorrection(turn.content) : undefined;
+      if (!edit || edit.changes.length !== ref.addresses.length)
+        throw Error('历史更正记录已变更，请重新提供数据。');
+      return { edit, ref };
+    });
     const verify = () => {
+      for (const { ref } of history) {
+        const turn = session.messages.find((m) => m.id === ref.messageId);
+        if (turn?.role !== 'user' || turn.inherited || digest(turn.content) !== ref.digest)
+          throw Error('历史更正记录已变更，请重新提供数据。');
+      }
       if (instruction) {
         const brief = session.messages.find((m) => m.id === instruction.messageId);
         if (brief?.role !== 'user' || brief.inherited || digest(brief.content) !== instruction.digest)
@@ -144,6 +188,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       files: [],
       chart: edit.chart ?? chart,
       review: prior.review,
+      corrections: current || history.length ? { sourceId: last.id, current, history } : undefined,
       sheet,
       selection: edit.metrics ? { ...selection, metrics: edit.metrics } : selection,
       window: edit.window === null ? undefined : (edit.window ?? window),

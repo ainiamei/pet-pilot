@@ -14,10 +14,13 @@ import {
   type ChartSelection
 } from '../office/chartSelection';
 import type { CalculatedCell } from '../office/numericFormula';
+import { correctChart, ChartCorrectionIssue } from './chartCorrections';
 import { rowBounds } from './chartWindow';
 import type { SourceRequest } from './presentationSources';
 
-interface ChartSheet extends WorkbookSheet {
+export interface ChartSheet extends WorkbookSheet {
+  recalculate?: (values: ReadonlyMap<string, number>) => Map<string, CalculatedCell>;
+  corrected?: Set<string>;
   location?: ChartLocation;
   calculated?: Map<string, CalculatedCell>;
 }
@@ -188,13 +191,34 @@ function extremes(chart: SlideSeries) {
 }
 
 export function chartOutline(inputs: TableSource[], request: SourceRequest, count?: number) {
-  if ((request.selection || request.window) && (inputs.length !== 1 || inputs[0].tables.length !== 1))
+  try {
+    return buildChartOutline(inputs, request, count);
+  } catch (error) {
+    // A valid replacement can still invalidate a dependent formula or chart (e.g. division by zero).
+    if (!request.corrections?.current || !(error instanceof Error)) throw error;
+    throw new ChartCorrectionIssue(request.corrections.sourceId, error.message);
+  }
+}
+
+function buildChartOutline(inputs: TableSource[], request: SourceRequest, count?: number) {
+  if (
+    (request.selection || request.window || request.corrections) &&
+    (inputs.length !== 1 || inputs[0].tables.length !== 1)
+  )
     throw Error('选择制图范围或字段时，请明确使用一张表格。');
+  const patch = request.corrections
+    ? correctChart(
+        selectedTable(inputs[0].tables[0], request.selection),
+        request.corrections,
+        request.review,
+        request.window
+      )
+    : undefined;
   const original = inputs.flatMap((input) =>
     input.tables.flatMap((table) =>
       seriesFor(
         input.name + (table.name ? ' · ' + table.name : ''),
-        selectedTable(table, request.selection),
+        patch?.table ?? selectedTable(table, request.selection),
         request.chart ?? 'auto',
         request.window
       )
@@ -304,7 +328,10 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
           columns.map((col) => col + (i + start + firstRow)).join('、') +
           ' ' +
           chartValue(chart.values[i], chart.format) +
-          (recalculated[start + i] ? '（本机重算）' : '')
+          (recalculated[start + i] ? '（本机重算）' : '') +
+          (columns.some((col) => patch?.table.corrected.has(col + (i + start + firstRow)))
+            ? '（按对话更正）'
+            : '')
       );
       slides.push({
         title: chart.name + (parts > 1 ? '（' + (p + 1) + '/' + parts + '）' : ''),
@@ -331,7 +358,7 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
   if (request.locks.some((lock) => !visible.some((line) => line.includes(lock))))
     throw Error('原表中未找到指定保留的内容，请核对附件。');
   const recalculated = metrics.reduce((n, m) => n + m.recalculated.filter(Boolean).length, 0);
-  let selectionSummary = report?.total ? report.total + '。' : '';
+  let selectionSummary = (patch?.summary ?? '') + (report?.total ? report.total + '。' : '');
   if (request.selection || request.window) {
     const { category, firstRow, series } = metrics[0];
     const span = (column: string) => column + firstRow + ':' + column + (firstRow + series.labels.length - 1);
@@ -342,5 +369,13 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
       original.map((m) => span(m.column)).join('、') +
       '。';
   }
-  return { title, slides, points, recalculated, selectionSummary, subtitle: report?.subtitle };
+  return {
+    title,
+    slides,
+    points,
+    recalculated,
+    selectionSummary,
+    subtitle: report?.subtitle,
+    correctedCells: patch?.addresses
+  };
 }

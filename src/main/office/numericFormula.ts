@@ -282,6 +282,29 @@ class Expression {
   }
 }
 
+/** Rebuild the formula cache against a private projection of edited, numeric input cells. */
+export function chartRecalculation(
+  sheets: NumericSheets,
+  sheet: string,
+  styles: Map<string, { style: number; code: string }>
+) {
+  if (!styles.size) return;
+  return (overrides: ReadonlyMap<string, number>) => {
+    const original = sheets.get(sheet.toUpperCase());
+    const cells = new Map(original);
+    for (const [key, value] of overrides) {
+      if (original?.get(key)?.value === undefined || !Number.isFinite(value))
+        throw Error('请更正普通数值单元格，不能直接替换公式或文本。');
+      cells.set(key, { value });
+    }
+    const read = numericReader(new Map(sheets).set(sheet.toUpperCase(), cells));
+    const result = new Map<string, CalculatedCell>();
+    for (const [key, { style, code }] of styles)
+      result.set(key, calculatedCell(read(sheet, key), style, code));
+    return result;
+  };
+}
+
 /** Scope the cache and work limits to a single immutable workbook. */
 export function numericReader(sheets: NumericSheets): Lookup {
   const visiting = new Set<NumericInput>();

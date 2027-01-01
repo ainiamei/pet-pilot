@@ -360,6 +360,7 @@ export interface ChatMessage {
   artifacts?: string[];
   presentationFiles?: import('./presentation').PresentationFile[];
   presentationQuestion?: import('./presentation').PresentationQuestion;
+  chartCorrectionFor?: string;
   toolCalls?: ToolCallEntry[];
   morningActions?: MorningBriefAction[];
   quickActions?: ChatQuickAction[];

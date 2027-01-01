@@ -881,6 +881,7 @@ export class PresentationTurn {
         progress('正在按原始表格核对分类、数值和单位…');
         const tables = chartInputs(materials.request, materials.tables);
         const draft = chartOutline(tables, materials.request, count);
+        materials.correctedCells = draft.correctedCells;
         materials.singleTable = tables.length === 1 && tables[0].tables.length === 1;
         this.pages = draft.slides.length + 1;
         this.output = file ?? presentationName(draft.title, cwd);

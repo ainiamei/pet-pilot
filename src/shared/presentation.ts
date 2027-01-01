@@ -29,6 +29,12 @@ export interface ChartReview {
   invalidCalculation?: boolean;
 }
 
+export interface ChartCorrectionRef {
+  messageId: string;
+  digest: string;
+  addresses: string[];
+}
+
 /** Keep the input identity, never a second copy of a private table or a path from model text. */
 export interface ChartSource {
   origin:
@@ -37,6 +43,8 @@ export interface ChartSource {
   chart: SlideSeries['kind'] | 'auto';
   review?: ChartReview;
   instruction?: { messageId: string; digest: string };
+  corrections?: ChartCorrectionRef[];
+  fieldHints?: string[];
   sheet?: string;
   selection?: ChartSelection;
   window?: ChartWindow;

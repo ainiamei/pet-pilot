@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import JSZip from 'jszip';
 import type { SlideDeck, SlideSeries } from '../../shared/presentation';
 import { labelBelow } from '../../shared/slideSeries';
-import { calculatedCell, numericReader, SharedFormulas, type CalculatedCell, type NumericInput, type NumericSheets } from './numericFormula';
+import { calculatedCell, chartRecalculation, numericReader, SharedFormulas, type CalculatedCell, type NumericInput, type NumericSheets } from './numericFormula';
 import { selectChartCells, type ChartSelection } from './chartSelection';
 import { slideTextSize } from '../export/presentationLines';
 import { slideChart, slideContent } from './slideContent';
@@ -288,6 +288,7 @@ export async function readChartSheets(snapshot: Buffer, selectedSheet?: string, 
   for (const { name, data } of tabs) {
     const rows: string[][] = [];
     const calculated = new Map<string, CalculatedCell>();
+    const formulaStyles = new Map<string, { style: number; code: string }>();
     // Keep the entire formula dependency graph. Only render cells in the requested projection.
     const projected = selection
       ? selectChartCells(
@@ -338,13 +339,16 @@ export async function readChartSheets(snapshot: Buffer, selectedSheet?: string, 
           } else if (code && !/^(?:"[¥￥$]")?[#0,]+(?:\.[#0]+)?$/u.test(code)) {
             throw Error('无法安全还原 ' + key + ' 的自定义显示格式，请先转换为普通数值。');
           } else if (/^"[¥￥$]"/u.test(code)) text = code[1] + text;
-          if (computed) calculated.set(key, calculatedCell(value, style, code));
+          if (computed) {
+            calculated.set(key, calculatedCell(value, style, code));
+            formulaStyles.set(key, { style, code });
+          }
         }
         cells.push(text);
       }
       if (cells.length) rows.push(cells);
     }
-    sheets.push({ name, rows, calculated, location });
+    sheets.push({ name, rows, calculated, location, recalculate: chartRecalculation(inputs, name, formulaStyles) });
   }
   return sheets;
 }

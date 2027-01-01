@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import type { ChatMessage } from '../../shared/types';
 import { inlineFigures, type FigureBrief } from './inlineFigures';
+import type { CorrectionPlan } from './chartCorrections';
 import { reviewIntent } from './metricReview';
 import { extractChartWindow } from './chartWindow';
 import type { ChartSource, SlideSeries } from '../../shared/presentation';
@@ -28,6 +29,7 @@ export interface SourceRequest {
   files: string[];
   figures?: FigureBrief;
   review?: ChartSource['review'];
+  corrections?: CorrectionPlan;
   chart?: ChartKind;
   sheet?: string;
   selection?: ChartSelection;
@@ -241,6 +243,7 @@ export class PresentationSources {
   readonly documents: DocumentSource[] = [];
   readonly tables: TableSource[] = [];
   series?: Array<SlideSeries | undefined>;
+  correctedCells?: string[];
   singleTable = false;
   private total = 0;
   constructor(

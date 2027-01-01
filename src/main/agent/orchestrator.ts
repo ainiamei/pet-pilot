@@ -3,6 +3,7 @@ import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
+import { ChartCorrectionIssue } from './chartCorrections';
 import { chartFollowUp, rememberChart } from './chartFollowUp';
 import { slideBinding, SlideQuestion } from './slideChoices';
 import { PresentationRevision, presentationAttachment, presentationFollowUp, selectedSlides } from './presentationRevision';
@@ -952,7 +953,12 @@ export class AgentOrchestrator {
       !params.research && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
       !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched;
     const userMessageId = randomUUID();
-    const followUp = simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
+    const mayEditDeck = simpleRead && !params.remote && !session.tabHandoffOrigin && !session.checkpoint &&
+      !quoted && !params.attachments?.length && !imageRequest && !imagePreview && !searchRequest &&
+      (mode === 'auto' || mode === 'computer_use') && !planModeActive;
+    // In a generated chart deck, a data correction targets the source series, not a text cell on the slide.
+    const chartChange = mayEditDeck ? chartFollowUp(session, params.prompt) : undefined;
+    const followUp = !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
       !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'computer_use' || mode === 'chat')
       ? params.attachments?.length
         ? presentationAttachment(params.prompt, params.attachments, userMessageId, mode !== 'chat' && !session.checkpoint)
@@ -960,11 +966,7 @@ export class AgentOrchestrator {
       : undefined;
     const slides = followUp && ('error' in followUp || followUp.instruction.kind === 'preview' ||
       (mode !== 'chat' && !session.checkpoint)) ? followUp : undefined;
-    const mayEditDeck = simpleRead && !params.remote && !session.tabHandoffOrigin && !session.checkpoint &&
-      !quoted && !params.attachments?.length && !imageRequest && !imagePreview && !searchRequest && !slides &&
-      (mode === 'auto' || mode === 'computer_use') && !planModeActive;
-    const chartChange = mayEditDeck ? chartFollowUp(session, params.prompt) : undefined;
-    const brief = mayEditDeck && !chartChange ? presentationBrief(session.messages, params.prompt) : undefined;
+    const brief = mayEditDeck && !slides && !chartChange ? presentationBrief(session.messages, params.prompt) : undefined;
     const literalQuestion = simpleRead && !params.attachments?.length && isLiteralQuestion(params, resolveTyped);
     const lookup = simpleRead && !session.checkpoint && !session.tabHandoffOrigin &&
       (mode === 'auto' || mode === 'chat' || mode === 'safe_code') ? delimitedImageLookup(params, resolveTyped) : undefined;
@@ -4851,6 +4853,16 @@ ${session.rollingSummary}` });
       }
     } catch (err: any) {
       if (!abortController.signal.aborted) {
+        if (err instanceof ChartCorrectionIssue && chartChange && !steering.changed &&
+            !assistantMsg.artifacts?.length && (assistantMsg.toolCalls ?? []).every(call => call.name === 'read_file' && call.status === 'done')) {
+          if (session.checkpoint === checkpoint) delete session.checkpoint;
+          assistantMsg.chartCorrectionFor = err.sourceId;
+          assistantMsg.content = err.message;
+          assistantMsg.routeBadge = 'PowerPoint · 等待核对';
+          assistantMsg.runStatus = 'answered';
+          this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+          return session;
+        }
         if (err instanceof SlideQuestion && slides && 'source' in slides && !steering.changed &&
             assistantMsg.toolCalls?.every(call => call.name === 'office_file' && call.args.action === 'inspect' && call.status === 'done')) {
           if (session.checkpoint === checkpoint) delete session.checkpoint;
