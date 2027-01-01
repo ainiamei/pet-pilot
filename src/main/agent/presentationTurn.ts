@@ -689,10 +689,16 @@ function reviewDraft(
     // Distinguish a proposed schedule requested by the user from an invented obligation.
     if (!/排期|频率|周期安排|计划表|日程|时间表/u.test(prompt)) {
       const recurring =
-        /每(?:隔?[一二两三四五六七八九十\d]+个?)?(?:天|日|周|月|季|年)(?=.{0,5}(?:执行|检查|核验|完成|进行|安排|更新|至少|备份|测试))/gu;
-      const schedule = [page.title, ...page.bullets, page.notes ?? ''].join('\n').match(recurring);
-      if (schedule?.some((period) => !evidence.includes(period)))
-        throw new PageIssue(index, '自行设定了执行频率，请改为写清在什么条件下需要复核。');
+        /(?:每(?:隔?[一二两三四五六七八九十\d]+个?)?(?:天|日|周|月|季|年)(?:(?:最后|第)[一二三四五\d](?:周|天|日)|初|末)?|(?:本|下)(?:周|月|季度)(?!安排$)(?:内|初|末|底)?)(?=.{0,6}(?:执行|检查|核验|完成|进行|组织|启动|安排|更新|至少|备份|测试|召开|清点|盘点))/gu;
+      const invented = (line: string) => line.match(recurring)?.some((period) => !evidence.includes(period));
+      // On retry discard the whole unsupported claim, never just its timing.
+      // Keep the same density, agenda, fact and notes checks as other repairs.
+      if (recover) {
+        page.bullets = page.bullets.filter((line) => !invented(line));
+        if (page.notes && invented(page.notes)) delete page.notes;
+      }
+      if ([title, page.title, ...page.bullets, page.notes ?? ''].some(invented))
+        throw new PageIssue(index, '自行设定了执行频率或日期，请改为写清在什么条件下需要复核。');
     }
     const basis = normalized(evidence);
     const supported = new Set(quantitativeClaims(evidence));
@@ -1025,7 +1031,7 @@ export class PresentationTurn {
     // writer the exact headings. Keep the closing page flexible during review.
     const agenda =
       !evidence.length && !sections.length && this.topics.length > 1 && pageTarget === this.topics.length + 2
-        ? [...this.topics, this.topics.includes('行动清单') ? '要点回顾' : '行动清单']
+        ? [...this.topics, this.topics.includes('常见问题') ? '要点回顾' : '常见问题']
         : sections;
     const factual = !evidence.length && hasPresentationFact(prompt);
     const instructions = [
@@ -1135,7 +1141,7 @@ export class PresentationTurn {
           noteRepair = error;
           repair = undefined;
         } else if (!noteRepair) {
-          repair = error instanceof PageIssue ? pageRepair(candidate, sections, error) : undefined;
+          repair = error instanceof PageIssue ? pageRepair(candidate, agenda, error) : undefined;
         }
         issue = error instanceof Error ? error.message : '页面结构不完整。';
         editorial.push(repair?.request ?? issue);

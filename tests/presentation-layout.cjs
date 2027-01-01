@@ -262,7 +262,7 @@ module.exports = ({
               .at(-1)
               .content.split('\n')
               .filter((line) => line.startsWith('## ')),
-            ['## 自我介绍', '## 项目举例', '## 反问面试官', '## 行动清单']
+            ['## 自我介绍', '## 项目举例', '## 反问面试官', '## 常见问题']
           );
           return response(plan).replace('反问面试官', '候选人提问');
         },
@@ -840,6 +840,75 @@ module.exports = ({
     }
   });
 
+  test('6. agenda retries remove unsupported schedules without dropping the other pages', async ({
+    browser
+  }) => {
+    const items = [
+      ['书籍分类', '将书脊标签与目录编号对应。', '把同一主题的书集中摆放。'],
+      ['借阅登记', '按书号登记借出日期。', '将归还时间写在借阅卡上。'],
+      ['归还整理', '查阅登记卡确认归还的书号。', '按标签将图书放回原位。'],
+      [
+        '常见问题',
+        '按书号查找未归还的书。',
+        '请借阅人确认续借或归还安排。',
+        '每月最后一周组织一次整理活动。',
+        '本周内完成书签更新。',
+        '下月启动借阅管理系统。'
+      ]
+    ];
+    const workspace = folder();
+    const task = orchestrate(
+      browser,
+      [
+        draft(items).replace('照片备份与恢复', '社区图书角'),
+        (messages) => {
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          assert.match(messages.at(-1).content, /只重写第 5 页.*频率/);
+          return [
+            '## 常见问题',
+            ...items[3].slice(1).map((line) => '- ' + line),
+            '> 每月执行一次核验。'
+          ].join('\n');
+        }
+      ],
+      { workspace }
+    );
+    await task.run('auto', '帮我写一个PPT');
+    const result = (
+      await task.run('auto', '社区图书角，共5页，讲清书籍分类、借阅登记和如何归还整理。')
+    ).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(result.toolCalls.length, 1);
+    const [file] = result.artifacts;
+    const doc = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(doc.slides.length, 5);
+    assert.doesNotMatch(JSON.stringify(doc.slides), /每周|每月|本周|下月/);
+    assert.deepEqual(
+      doc.slides.slice(1).map((page) => page.paragraphs.slice(0, 3)),
+      items.map((row) => row.slice(0, 3))
+    );
+  });
+  test('6. recurring cleanup cannot excuse missing content or discard an explicit schedule', async ({
+    browser
+  }) => {
+    const unsupported = draft().replace(pages[1][1], '每周检查备份是否完整。');
+    for (const [request, expected] of [
+      [prompt, false],
+      [prompt + '每周检查备份是否完整。', true]
+    ]) {
+      const workspace = folder();
+      const task = orchestrate(browser, Array(3).fill(unsupported), { workspace });
+      const result = (await task.run('auto', request)).messages.at(-1);
+      assert.equal(result.runStatus === 'completed', expected, result.content);
+      assert.equal(result.toolCalls.length, expected ? 1 : 0);
+      if (!expected) assert.deepEqual(fs.readdirSync(workspace), []);
+      else {
+        const [file] = result.artifacts;
+        const { slides } = await readPresentation(file, fs.readFileSync(file));
+        assert(slides[2].paragraphs.includes('每周检查备份是否完整。'));
+      }
+    }
+  });
   test('6. duplicated pages and unsupported deadlines are caught before export with bounded repair', async ({
     browser
   }) => {
