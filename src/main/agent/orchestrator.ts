@@ -10,6 +10,7 @@ import { slideBinding, SlideQuestion } from './slideChoices';
 import { PresentationRevision, presentationAttachment, presentationFollowUp, selectedSlides } from './presentationRevision';
 import { rememberPresentation } from '../office/presentationFiles';
 import { designForBrief } from '../export/presentationDesign';
+import { notesForTurn } from './presentationNotes';
 import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest } from './presentationTurn';
 import { runWorkbookTurn } from './workbookTurn';
 import type { PageRequest } from './tabLookupIntent';
@@ -899,6 +900,10 @@ export class AgentOrchestrator {
   private async runTurn(params: TaskRequest, resume?: TaskCheckpoint): Promise<AgentSession> {
     if (this.isBusy()) throw new Error('已有任务正在执行。');
 
+    // Keep the complete message in history, but route, authorize and verify only its instruction.
+    const message = params.prompt;
+    const notes = !resume && !params.remote ? notesForTurn(params) : undefined;
+    if (notes) params = { ...params, prompt: notes.command };
     const planReq = !resume ? isPlanModeRequest(params.prompt, params.mode) : { isPlan: params.mode === 'plan', cleanPrompt: params.prompt };
     const mode: ExecutionMode = planReq.isPlan ? 'plan' : (params.mode || 'auto');
     const planModeActive = mode === 'plan';
@@ -955,7 +960,7 @@ export class AgentOrchestrator {
       !params.research && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
       !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched;
     const userMessageId = randomUUID();
-    const mayEditDeck = simpleRead && !params.remote && !session.tabHandoffOrigin && !session.checkpoint &&
+    const mayEditDeck = !notes && simpleRead && !params.remote && !session.tabHandoffOrigin && !session.checkpoint &&
       !quoted && !params.attachments?.length && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'auto' || mode === 'computer_use') && !planModeActive;
     // In a generated chart deck, a data correction targets the source series, not a text cell on the slide.
@@ -966,7 +971,7 @@ export class AgentOrchestrator {
       ? attachmentQuestion(session, params.prompt, params.attachments) ??
         (!params.attachments?.length ? chartQuestion(session, params.prompt) : undefined)
       : undefined;
-    const followUp = !readChart && !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
+    const followUp = !notes && !readChart && !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
       !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'computer_use' || mode === 'chat')
       ? params.attachments?.length
         ? presentationAttachment(params.prompt, params.attachments, userMessageId, mode !== 'chat' && !session.checkpoint)
@@ -1000,7 +1005,7 @@ export class AgentOrchestrator {
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
-    const chatOnly = !!readChart || !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const chatOnly = !!readChart || !notes && !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || !!terminalRead || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
@@ -1008,7 +1013,7 @@ export class AgentOrchestrator {
       id: userMessageId,
       ...(slides && 'source' in slides && slides.source.attachmentId === userMessageId && { presentationFiles: [slides.source] }),
       role: 'user',
-      content: effectiveUserPrompt,
+      content: notes ? message : effectiveUserPrompt,
       originalPrompt: effectiveUserPrompt === params.prompt ? undefined : params.prompt,
       inputContext: {
         mode: params.requestedMode ?? mode,
@@ -1047,8 +1052,11 @@ export class AgentOrchestrator {
       return session;
     }
     const turnSources = new TurnSources(session.workspaceDir);
-    const original = resume ? session.messages.find((message) => message.id === resume.userMessageId)!
-      : brief?.prompt ? { ...userMsg, content: brief.prompt } : userMsg;
+    const sourceMessage = previous ?? userMsg;
+    const instruction = previous && !previous.inputContext?.generated
+      ? notesForTurn({ ...previous, prompt: previous.content, mode: previous.executionMode })?.command
+      : notes?.command ?? brief?.prompt;
+    const original = instruction ? { ...sourceMessage, content: instruction } : sourceMessage;
     // Revalidate after queueing and on resume, before clearing the previous checkpoint,
     // calling a model, or allowing any operation on the desktop.
     const reviewComments = new ReviewComments(this.store,
@@ -2146,7 +2154,8 @@ export class AgentOrchestrator {
         !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
         allowedTools.has('export_office_document') && ['auto', 'background', 'computer_use'].includes(mode)
         ? chartChange ? (allowedTools.has('read_file') ? chartChange() : undefined)
-          : presentationRequest(original.content, requirements, original.attachments, previousReply) : undefined;
+          : presentationRequest(notes ? message : original.content, requirements, original.attachments, previousReply) : undefined;
+      if (notes && !deckRequest?.sources?.note) throw Error('无法直接按这条指令排版。请将页数、标题和保留要求写在首行，另起一行粘贴资料。');
       if (chartChange && !deckRequest) throw Error('当前模式无法核对原表或写入修改后的演示文稿。');
       let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
           !initialChecks.length && allowedTools.has('office_file')
@@ -2195,7 +2204,7 @@ export class AgentOrchestrator {
 
       const kbStatus = this.knowledgeBase.getStatus();
       let ragBlock = '';
-      if (!restricted && !localRerun && !discovery && kbStatus.totalChunks > 0) {
+      if (!notes && !restricted && !localRerun && !discovery && kbStatus.totalChunks > 0) {
         const quickHits = await this.knowledgeBase.search(params.prompt, 3, settings.ai);
         const topFiltered = quickHits.filter((h) => h.score >= 0.25);
         ragBlock = [

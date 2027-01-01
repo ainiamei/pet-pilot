@@ -8,6 +8,7 @@ import { hasPresentationFact, presentationFacts } from './presentationFacts';
 import { measurements, missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { designForBrief } from '../export/presentationDesign';
 import { presentationLineCount } from '../export/presentationLines';
+import { presentationNotes } from './presentationNotes';
 import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
 import { restoreChartText } from './chartText';
 import { chartInputs, chartOutline, verifyChartLocks } from './presentationTables';
@@ -277,12 +278,15 @@ export function presentationRequest(
   previous?: ChatMessage
 ) {
   if (prompt.length > 120000) return;
-  const data = attachments.length ? undefined : chatTableInput(prompt, previous);
-  const input = (data?.command ?? prompt).normalize('NFKC').trim();
+  const notes = attachments.length ? undefined : presentationNotes(prompt);
+  const data = attachments.length || notes ? undefined : chatTableInput(prompt, previous);
+  const input = (notes?.instruction ?? data?.command ?? prompt).normalize('NFKC').trim();
   if (input.length > 1800 || !presentation.test(input)) return;
   const material =
-    attachments.length || data ? documentInputs(input, attachments, data?.chat, data?.figures) : undefined;
-  if ((attachments.length || data) && !material) return;
+    attachments.length || data || notes
+      ? documentInputs(input, attachments, data?.chat, data?.figures, notes?.document)
+      : undefined;
+  if ((attachments.length || data || notes) && !material) return;
   const text = material?.command ?? input;
   if (
     text.length > 1800 ||
@@ -335,7 +339,15 @@ export function presentationRequest(
       ? topic
       : undefined;
   const design = designForBrief(text, Boolean(material?.sources.chart));
-  return { prompt, file, count, current, query, design, sources: material?.sources };
+  return {
+    prompt: notes?.command ?? prompt,
+    file,
+    count,
+    current,
+    query,
+    design,
+    sources: material?.sources
+  };
 }
 type Request = NonNullable<ReturnType<typeof presentationRequest>>;
 
@@ -1032,7 +1044,8 @@ export class PresentationTurn {
           outputPath: this.output
         });
       }
-      progress('正在整理附件章节和原文位置…');
+      const note = materials.request.note;
+      progress(note ? '正在核对本次消息中的资料和行号…' : '正在整理附件章节和原文位置…');
       const draft = await outlineDocuments(
         materials.documents,
         materials.request,
@@ -1047,8 +1060,8 @@ export class PresentationTurn {
       this.output = file ?? presentationName(draft.title, cwd);
       this.materialSummary =
         '已核对 ' +
-        materials.documents.length +
-        (draft.complete ? ' 份附件，按原文顺序保留了 ' : ' 份附件，选用 ') +
+        (note ? '本次消息中的资料' : materials.documents.length + ' 份附件') +
+        (draft.complete ? '，按原文顺序保留了 ' : '，选用 ') +
         draft.kept +
         '/' +
         draft.total +

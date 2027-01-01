@@ -43,6 +43,52 @@ async function contents(bytes) {
 
 // Compare the original lines with the saved shapes and the source positions
 // in the same slide's notes, without relying on the writer's own counters.
+async function verifyPastedNotes(workbench, read, timeoutMs) {
+  const lines = [
+    '请将下面的会议纪要整理成3页可编辑PPT，保留所有要点，不要联网。',
+    '# 新馆开放计划',
+    '## 入场准备',
+    '两处入口均已完成人流测试。',
+    '值班安排见 @roster.md 文件。',
+    '',
+    '## 展陈交接',
+    '复核旧版9页PPT中的所有展柜编号。',
+    '预算上限：27万元。'
+  ];
+  const result = await sendFromComposer(workbench, lines.join('\n'), 'auto');
+  const pages = await contents(await read(result.artifacts[0]));
+  const missing = await workbench.send(
+    ['根据以下内容制作2页PPT，必须保留截止日期。', ...lines.slice(1)].join('\n'),
+    'auto',
+    timeoutMs
+  );
+  const refs = pages.slice(1).flatMap((page) =>
+    Array.from(page.notes.matchAll(/本次消息 · 第 (\d+) 行/gu), (match) => {
+      const line = Number(match[1]);
+      return page.paragraphs.includes(lines[line - 1]) && page.notes.includes(lines[line - 1]) ? line : -1;
+    })
+  );
+  return {
+    pastedNotesExported:
+      result.status === 'completed' &&
+      result.artifacts.length === 1 &&
+      result.calls.length === 1 &&
+      result.calls[0].name === 'export_office_document' &&
+      result.calls[0].status === 'done' &&
+      !result.bundled &&
+      pages.length === 3 &&
+      pages[0].paragraphs.includes('新馆开放计划') &&
+      !pages.some((page) => page.paragraphs.includes(lines[0])),
+    pastedNotesLocated: JSON.stringify(refs) === JSON.stringify([4, 5, 8, 9]),
+    pastedNotesMissingBlocked:
+      missing.status === 'failed' &&
+      !missing.artifacts.length &&
+      !missing.calls.length &&
+      !missing.bundled &&
+      missing.content.includes('截止日期')
+  };
+}
+
 async function verifyCoverage(workbench, read, timeoutMs) {
   const name = '交接记录.md';
   const input = path.join(workbench.workspace, name);
@@ -1242,6 +1288,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   );
   const attachment = await verifyAttachment(workbench, read, timeoutMs);
   const coverage = await verifyCoverage(workbench, read, timeoutMs);
+  const pastedNotes = await verifyPastedNotes(workbench, read, timeoutMs);
   const data = await verifyDataSlide(workbench, read, timeoutMs);
   const formula = await verifyFormulaSlide(workbench, read, timeoutMs);
   const repeat = await verifyFormulaSlide(workbench, read, timeoutMs, true);
@@ -1262,6 +1309,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
     evidence: {
       ...attachment,
       ...coverage,
+      ...pastedNotes,
       ...data,
       ...selected,
       ...imported,

@@ -56,6 +56,7 @@ import { sourceQuoteContext } from './agent/sourceReferences';
 import { sameDraftQuotes } from '../shared/workbenchDrafts';
 import { recordRegression } from './agent/regressionFeedback';
 import { queueHarnessReplay } from './agent/harnessLearning';
+import { notesForTurn } from './agent/presentationNotes';
 import { chatMode } from './agent/queuedTurns';
 import { TaskAlerts } from './agent/taskAlerts';
 import { LiveCommands } from './agent/liveCommands';
@@ -1282,7 +1283,7 @@ function enqueueTask(input: Omit<TaskInput, 'sessionId'> & { sessionId?: string 
     if (input.prompt.includes('@') && (isolated || /^\/(?:search|image)(?:\s|$)/i.test(input.prompt)) && mentionsIn(input.prompt)) {
       throw new Error('请在当前工作台会话中使用工作区引用。');
     }
-    if (!isolated && (!input.sourcePlanId || input.mentionPin)) {
+    if (!isolated && (!input.sourcePlanId || input.mentionPin) && !notesForTurn(input)) {
       const pin = resolveMentionInput(input.prompt, sessionContext, base, input.mentionPin)?.pin;
       if (pin) input = { ...input, mentionPin: pin };
     }

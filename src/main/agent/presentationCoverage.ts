@@ -106,7 +106,7 @@ export function reserveFields(prompt: string, rows: SourcePassage[]) {
     for (const row of found) row.required = true;
     labels.add(label);
   }
-  if (missing.size) throw Error('附件中找不到可核对的「' + [...missing].join('」「') + '」，请补充原文。');
+  if (missing.size) throw Error('资料中找不到可核对的「' + [...missing].join('」「') + '」，请补充原文。');
   return [...labels];
 }
 

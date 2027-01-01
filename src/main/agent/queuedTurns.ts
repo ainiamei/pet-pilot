@@ -5,6 +5,7 @@ import { isSessionId } from '../../shared/sessionHistory';
 import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
+import { notesForTurn } from './presentationNotes';
 import { resolveMentionInput } from './contextMentions';
 import {
   delimitedImageLookup,
@@ -24,7 +25,7 @@ import {
 /** Reuse initial routing when a prompt changes, without moving the task to a different workspace. */
 export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSession) {
   const mode = input.requestedMode ?? input.mode;
-  if (input.source !== 'chat') return mode;
+  if (input.source !== 'chat' || notesForTurn({ ...input, mode })) return mode;
   if (mode === 'plan' || /^\/plan(?:\s|$)/i.test(input.prompt.trim())) return 'plan';
   if (
     (mode === 'auto' ||
@@ -290,7 +291,14 @@ export function updateQueuedTurn(jobs: StoredTask[], input: QueueChange, session
   if (/^\/(?:new|goal|skill|compact|research|brief)(?:\s|$)/i.test(prompt))
     throw new Error('请在聊天输入框中使用此命令。');
   if (job.blockedBy && input.release) throw new Error('上一项任务未完成，请先保存修改，再确认是否继续。');
-  const mentionPin = resolveMentionInput(prompt, session, session.workspaceDir)?.pin;
+  const mentionPin = notesForTurn({
+    ...job,
+    prompt,
+    mode: job.requestedMode ?? job.mode,
+    mentionPin: undefined
+  })
+    ? undefined
+    : resolveMentionInput(prompt, session, session.workspaceDir)?.pin;
   if (mentionPin && /^\/(?:image|search)(?:\s|$)/i.test(prompt))
     throw new Error('这条命令不能使用文件引用。');
   if (

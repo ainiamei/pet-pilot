@@ -27,6 +27,7 @@ buildSync({
       "import fs from 'node:fs'; import path from 'node:path'; import {randomUUID} from 'node:crypto';",
       "import { DurableTasks, isolatedTask } from './src/main/agent/durableTasks';",
       "import { chatMode } from './src/main/agent/queuedTurns';",
+      "import { notesForTurn } from './src/main/agent/presentationNotes';",
       "import { dispatchPrompt } from './src/main/agent/promptReceipt';",
       "import { resolveMentionInput } from './src/main/agent/contextMentions';",
       "import { mentionsIn } from './src/shared/contextMention';",
@@ -742,6 +743,31 @@ test('plan approval binds exact source metadata, revalidates before enqueue and 
   assert.equal(result.ok, true, result.error);
   assert.deepEqual(f.disk()[0].sourceQuotes, [quote]);
   assert.equal(f.queue.getQueuedTurns(session.id).turns[0].editable, false);
+});
+
+test('pasted slides keep references literal through queue edits and dispatch a retried receipt only once', async (t) => {
+  const f = fixture(t);
+  const prompt = '请根据以下资料做3页PPT。\n核对 @file:"展品清单.md" 中的展品编号。\n核对展馆人员安排。';
+  const input = request({ prompt, mode: 'auto', mentionCwd: f.dir });
+  const first = f.send(input);
+  assert.ok(first.ok, first.error);
+  const change = (action, patch = {}) => {
+    const [turn] = f.queue.getQueuedTurns(first.sessionId).turns;
+    const result = f.queue.changeQueuedTurn({ ...turn, action, ...patch });
+    assert.ok(result.ok, result.error);
+  };
+  change('pause');
+  const revised = prompt.replace('展品清单', '交接清单');
+  change('edit', { prompt: revised, release: true });
+  f.restart();
+  recovered(f.send(input), first, 'queued');
+  assert.equal(f.disk().length, 1);
+  const [job] = f.disk();
+  assert.equal(job.mode, 'auto');
+  assert.equal(job.prompt, revised);
+  assert.equal(job.mentionPin, undefined);
+  await f.pump();
+  assert.equal(f.runs.length, 1);
 });
 
 test('file references bind the session directory before dispatch and retain the receipt after removal', (t) => {

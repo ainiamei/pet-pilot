@@ -25,6 +25,8 @@ export interface DocumentSource {
   name: string;
   body: string;
   kind: 'word' | 'pdf' | 'text';
+  lineOffset?: number;
+  fallbackTitle?: string;
 }
 
 export interface SourceRequest {
@@ -39,6 +41,7 @@ export interface SourceRequest {
   window?: ChartSource['window'];
   revision?: { origin: ChartSource['origin']; instruction?: ChartSource['instruction']; verify: () => void };
   chat?: string | ChatMessage;
+  note?: DocumentSource;
   locks: string[];
   title?: string;
   localOnly: boolean;
@@ -76,13 +79,14 @@ export function documentInputs(
   text: string,
   attachments: readonly string[],
   chat?: string | ChatMessage,
-  figures?: FigureBrief
+  figures?: FigureBrief,
+  note?: DocumentSource
 ) {
   const privatePreference =
     /不(?:要|用|许|可|得)?(?:联网|上传|调用模型|用模型|使用云端|外传)|禁止(?:联网|上传)|(?:仅|只)?(?:在|用)?(?:本机|本地)(?:处理|生成|模型)?|断网|离线|\boffline\b|\blocal(?:ly)? only\b/giu;
   const intent = text.replace(privatePreference, ' ');
   if (
-    (!attachments.length && !chat) ||
+    (!attachments.length && !chat && !note) ||
     !attachments.every(
       (file) => path.isAbsolute(file) && /\.(?:txt|md|markdown|docx|pdf|xlsx|csv|tsv)$/iu.test(file)
     ) ||
@@ -111,10 +115,11 @@ export function documentInputs(
   let sheet: string | undefined;
   let selection: ChartSelection | undefined;
   let window: ChartSource['window'];
-  const sheets = Boolean(chat) || attachments.every((file) => /\.(?:xlsx|csv|tsv)$/iu.test(file));
+  const sheets = Boolean(chat) || (!note && attachments.every((file) => /\.(?:xlsx|csv|tsv)$/iu.test(file)));
   const hasTables =
     sheets ||
-    (attachments.every((file) => /\.(?:xlsx|csv|tsv|md|markdown)$/iu.test(file)) &&
+    (!note &&
+      attachments.every((file) => /\.(?:xlsx|csv|tsv|md|markdown)$/iu.test(file)) &&
       /图表|柱状图|柱形图|折线图|饼状?图|chart/iu.test(command));
   if (!hasTables && attachments.some((file) => /\.(?:xlsx|csv|tsv)$/iu.test(file))) return;
   if (!hasTables && /对比/.test(command)) return;
@@ -211,7 +216,8 @@ export function documentInputs(
     figures,
     review,
     title: titleMatch?.[1].trim() ?? figures?.title,
-    localOnly
+    note,
+    localOnly: Boolean(note) || localOnly
   };
   return { command, sources };
 }
@@ -255,6 +261,7 @@ export class PresentationSources {
     readonly request: SourceRequest,
     readonly prompt?: string
   ) {
+    if (request.note) this.documents.push(request.note);
     if (request.files.length > 8) throw Error('请将资料分批，每次最多选择 8 份文档。');
     if (new Set(request.files.map((file) => path.basename(file))).size !== request.files.length)
       throw Error('不同目录中有同名资料，请先改名以便核对来源。');
