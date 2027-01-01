@@ -1134,10 +1134,25 @@ async function verifyInlineFigures(workbench, read, timeoutMs) {
     };
   };
   const a = await readback(original, 'barChart');
-  const b = await readback(await read(revised.artifacts[0]), 'pieChart');
+  const pie = await read(revised.artifacts[0]);
+  const b = await readback(pie, 'pieChart');
+  const reply = await continuePresentation(workbench, revised, '给刚才的 PPT 每页补一段讲稿。', timeoutMs);
+  if (reply.status !== 'completed' || reply.artifacts.length !== 1 || reply.checkpoint)
+    throw Error('inline_figure_narration_delivery');
+  const edited = await read(reply.artifacts[0]);
+  const scripts = (await contents(edited)).map((page) => speakerText(page).split('\n')[0]);
   return {
     inlineFigureTotals: a.accurate && b.accurate,
     inlineFigureWorkbook: a.editable && b.editable,
+    inlineFigureNarration:
+      reply.artifacts[0] !== revised.artifacts[0] &&
+      pie.equals(await read(revised.artifacts[0])) &&
+      (await sameOutsideNotes(pie, edited)) &&
+      scripts.length === 4 &&
+      scripts.every((line) => line.length >= 28) &&
+      /35万元/u.test(scripts[0]) &&
+      /合计 300万元.*40%/u.test(scripts[1]) &&
+      /华东为 120万元.*华南为 85万元.*华北为 95万元/u.test(scripts[2]),
     inlineFigureRevision:
       initial.artifacts[0] !== revised.artifacts[0] && original.equals(await read(initial.artifacts[0]))
   };

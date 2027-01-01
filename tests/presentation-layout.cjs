@@ -1957,6 +1957,26 @@ module.exports = ({
     assert(run.phases.some((p) => p.statusText?.includes('补写') && p.statusText.includes('备注')));
   });
 
+  test('6. follow-up narration distinguishes an example count from a user-supplied eligibility rule', async ({
+    browser
+  }) => {
+    const rule = '当完成三项独立任务且无重大错误时启动初步复核。';
+    const madeUp = '完成 3 次演练后才能上岗。';
+    const initial = draft().replace(pages[0][3], rule).replace(notes[2], madeUp);
+    for (const supplied of [false, true]) {
+      const extra = supplied
+        ? rule + madeUp
+        : '举例说明三项独立任务和 3 次演练的区别。完成 3 次演练后仍不允许上岗。';
+      const task = orchestrate(browser, [initial, '第 4 页：' + notes[2]], { workspace: folder() });
+      const reply = (await task.run('auto', prompt + extra)).messages.at(-1);
+      assert.equal(reply.runStatus, 'completed', reply.content);
+      const [file] = reply.artifacts;
+      const { slides } = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(slides[1].paragraphs.includes(rule), supplied);
+      assert.equal(slides[3].notes, supplied ? madeUp : notes[2]);
+    }
+  });
+
   test('6. repair invented time and age cutoffs in the notes without losing a supplied duration', async ({
     browser
   }) => {

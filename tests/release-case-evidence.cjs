@@ -74,6 +74,7 @@ const requiredEvidence = {
     'inlineFigureTotals',
     'inlineFigureWorkbook',
     'inlineFigureRevision',
+    'inlineFigureNarration',
     'metricReviewVerified',
     'metricRevisionVerified',
     'correctionConflictVerified',

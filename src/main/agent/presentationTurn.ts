@@ -480,13 +480,29 @@ function normalized(value: string) {
 function cutoffs(value: string): string[] {
   const amount = String.raw`(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万半]+)`;
   const range = new RegExp(amount + '(?:[至到~～—-]' + amount + ')?(?:周岁|岁|毫秒|秒|分钟|个?小时)', 'gu');
-  return (
-    value
-      .normalize('NFKC')
-      .replace(/(\d+(?:\.\d+)?)\s*hours?\b/giu, '$1小时')
-      .replace(/\s+/gu, '')
-      .match(range) ?? []
+  const text = value
+    .normalize('NFKC')
+    .replace(/(\d+(?:\.\d+)?)\s*hours?\b/giu, '$1小时')
+    .replace(/\s+/gu, '');
+  const spans: string[] = text.match(range) ?? [];
+  // A presentation can illustrate three steps without making three completed
+  // tasks a condition of admission, approval, or review. Bind those separately.
+  const count = new RegExp(
+    '(?:完成|达到|通过|累计|达标|满|连续|不少于|至少|超过|不足|低于)(?:了|连续|至少)?' +
+      amount +
+      '(?:项|个|笔|份|场|次|件|轮|单)(?:独立|有效|合格)?(?:任务|考核|考试|测试|作业|订单|项目|演练|培训)?',
+    'gu'
   );
+  for (const m of text.matchAll(count)) {
+    const start = m.index + m[0].length;
+    const after = text.slice(start, start + 28).split(/[。!？?；;]/u, 1)[0];
+    const decision =
+      /(?:才能?|方可|即可|才允许|启动|进入|通过|安排|参加|取消|获得|允许|不予|可申请|达到|视为|判为|予以|免于|进行|开始|触发|准予).{0,6}?(复核|复审|审批|转正|上岗|晋级|入选|验收|准入|达标|合格|放行|资格|奖励)/u.exec(
+        after
+      );
+    if (decision) spans.push(m[0] + after.slice(0, decision.index + decision[0].length));
+  }
+  return spans;
 }
 
 function claims(value: string) {
@@ -937,7 +953,10 @@ function reviewDraft(
         if (page.notes && invented(page.notes)) delete page.notes;
       }
       if ([title, page.title, ...page.bullets, page.notes ?? ''].some(invented))
-        throw new PageIssue(index, '自行设定了执行频率或日期，请改为写清在什么条件下需要复核。');
+        throw new PageIssue(
+          index,
+          '自行设定了执行频率或日期，请改为说明具体做法和可观察的结果，不要编造制度或考核条件。'
+        );
     }
     const basis = normalized(evidence);
     const supported = new Set(quantitativeClaims(evidence));

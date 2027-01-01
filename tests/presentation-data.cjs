@@ -1383,6 +1383,66 @@ module.exports = ({
     '给管理层做一份 4 页的区域销售复盘 PPT，包含可编辑柱状图、总销售额和行动建议。各区销售额：华东 120 万元，华南 85 万元，华北 95 万元。';
   const writtenReview =
     '请做一份 5 页的季度经营复盘 PPT，用折线图，利润=收入-成本，汇总收入、成本和利润。1月收入120万元，成本80万元；2月收入145万元，成本95万元；3月收入180万元，成本110万元。';
+  test('6. follow-up narration keeps workbook labels, formulas, units and signed percentages together', async ({
+    browser
+  }) => {
+    for (const [prompt, facts] of [
+      [
+        writtenReview,
+        [
+          /利润合计 160万元/,
+          /收入合计 445万元.*成本合计 285万元.*利润合计 160万元/,
+          /1月为 120万元.*3月为 180万元/,
+          /2月为 95万元/,
+          /利润逐步上升.*1月为 40万元.*2月为 50万元.*3月为 70万元/
+        ]
+      ],
+      [
+        '做3页的区域产量对比PPT。东区产量环比降低2.5%，西区产量环比增加1.5%。',
+        [/4\.0 个百分点/, /下降 2\.5%.*增长 1\.5%/, /东区为 -2\.5%.*西区为 1\.5%/]
+      ],
+      [
+        figuresRequest,
+        [
+          /相差 35万元/,
+          /合计 300万元.*华东 120万元.*华南 85万元.*40%/,
+          /华东为 120万元.*华南为 85万元.*华北为 95万元/,
+          /跨期入账/
+        ]
+      ]
+    ]) {
+      const workspace = folder();
+      const initial = orchestrate(browser, [], { workspace });
+      const original = await inspectCharts((await initial.run('auto', prompt)).messages.at(-1));
+      const replies =
+        prompt === figuresRequest
+          ? [
+              (messages) => {
+                const request = messages.at(-1).content;
+                assert.match(request, /第 4 页「下一步行动建议」/);
+                assert.doesNotMatch(request, /第 [123] 页|120万元|300万元/);
+                return '第 4 页：我们先对照华东与华南的订单明细，核对退单和跨期入账。再拆分订单量与平均订单金额，看看哪项更能解释差额。';
+              }
+            ]
+          : [];
+      const task = orchestrate(browser, replies, {
+        workspace,
+        session: JSON.parse(JSON.stringify(initial.session))
+      });
+      const message = (await task.run('auto', '给刚才的PPT每页加一段讲稿。')).messages.at(-1);
+      const revised = await inspectCharts(message);
+      assert.deepEqual(revised.charts, original.charts);
+      assert.equal(revised.slides.length, facts.length);
+      if (prompt !== figuresRequest) assert.equal(message.usage?.totalTokens ?? 0, 0);
+      for (const [index, slide] of revised.slides.entries()) {
+        const old = original.slides[index];
+        assert.deepEqual(slide.paragraphs, old.paragraphs);
+        assert(slide.notes.endsWith(old.notes));
+        assert.match(slide.notes.split('\n')[0], facts[index]);
+      }
+      assert.deepEqual(fs.readFileSync(original.file), original.bytes);
+    }
+  });
   test('6. spoken data rows create real series and formulas, survive a reload and recalculate only the revised copy', async ({
     browser
   }) => {

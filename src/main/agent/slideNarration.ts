@@ -1,8 +1,9 @@
-import type { SlideDeck } from '../../shared/presentation';
+import type { SlideDeck, SlideSeries } from '../../shared/presentation';
 import { chartValue } from '../../shared/slideSeries';
 import type { Slide } from './presentationDraft';
 import { pageCount } from './presentationTurn';
 import { containsMemorySecret } from '../memory/memoryEngine';
+import { figureAmounts } from './inlineFigures';
 
 export interface NarrationEdit {
   kind: 'narration';
@@ -54,13 +55,59 @@ export function narrationEdit(input: string): NarrationEdit | undefined {
   return { kind: 'narration', target, literal: quoted?.[1].trim() };
 }
 
+/** A native report's chart cache has been checked against the embedded workbook.
+ * Speak the displayed values in their original units, keeping labels attached.
+ * Never infer a cause, a total or a difference from rounded points. */
+function chartSpeech(series: SlideSeries) {
+  const { labels } = series;
+  if (labels.length < 2) return;
+  const { fixed, cells, metric, unit, percent } = figureAmounts(series, false);
+  const suffix = percent && unit === '%' ? '' : unit;
+  const point = (i: number) => labels[i] + '为 ' + cells[i] + suffix;
+  const high = fixed.reduce((a, b) => (a > b ? a : b));
+  const low = fixed.reduce((a, b) => (a < b ? a : b));
+  const peak = fixed.indexOf(high),
+    trough = fixed.indexOf(low);
+  const intro = '我们把' + metric + '放在一起看。';
+  if (low === high) return intro + '这些项目显示的数值相同，都是 ' + cells[0] + suffix + '。';
+  const details = labels.map((_, i) => point(i)).join('，');
+  if (details.length > 128 || labels.length > 5)
+    return intro + '先看两端，' + point(peak) + '，处在最高位。' + point(trough) + '，处在最低位。';
+  if (series.kind === 'line') {
+    const rising = fixed.every((n, i) => !i || n > fixed[i - 1]);
+    const falling = fixed.every((n, i) => !i || n < fixed[i - 1]);
+    if (rising || falling)
+      return '按图中的顺序看，' + metric + (rising ? '逐步上升。' : '逐步下降。') + details + '。';
+  }
+  return intro + details + '。其中' + labels[peak] + '处在最高位，' + labels[trough] + '处在最低位。';
+}
+
+function reportSpeech(page: Slide, opening: boolean, charts: SlideSeries[]) {
+  const { title, bullets } = page;
+  if (charts.length) return charts.length === 1 ? chartSpeech(charts[0]) : undefined;
+  // Preserve the verified slide's own qualifiers, including "约", units and
+  // percentage points. Exclude ordinary prose and action items from this path.
+  if (!bullets.length || !bullets.every((b) => /\d/u.test(b))) return;
+  const facts = bullets.map((b) => b.replace(/[。；，]+$/u, ''));
+  if (opening) return '大家好，今天的主题是' + title + '。先请大家留意一个数字，' + facts.join('，') + '。';
+  const intro = /合计|总计/u.test(title) ? '从整体来看，' + title : '先看' + title;
+  return (
+    intro +
+    '。' +
+    facts.slice(0, 2).join('，') +
+    '。' +
+    (facts.length > 2 ? facts.slice(2).join('，') + '。' : '')
+  );
+}
+
 /** Only visible copy and verified chart values may enter the writer. Old
  * notes (which can include private source references) stay in the document. */
-export function narrationPages(deck: SlideDeck, edit: NarrationEdit) {
+export function narrationPages(deck: SlideDeck, edit: NarrationEdit, report: boolean) {
   const cover = deck.slides.findIndex((s) => s.editing?.cover);
   const opening = cover >= 0 ? cover : 0;
   const target = edit.target === 'cover' ? opening + 1 : edit.target;
   const pages = new Map<number, Slide & { opening?: boolean }>();
+  const scripts = new Map<number, string>();
   const copy = deck.slides.map((s, i) => {
     const lines = s.paragraphs.map((s) => s.trim());
     const titleIndex = (s.editing?.title ?? 1) - 1;
@@ -77,30 +124,40 @@ export function narrationPages(deck: SlideDeck, edit: NarrationEdit) {
   for (const [i, s] of deck.slides.entries()) {
     if (target !== 'all' && target !== i + 1) continue;
     const { title, bullets } = copy[i];
-    if (!edit.literal) {
-      if (s.chartIssue) throw Error(s.chartIssue);
-      for (const series of s.verifiedCharts?.flat() ?? []) {
-        bullets.push(
-          series.name +
-            '：' +
-            series.labels
-              .map((label, j) => label + ' ' + chartValue(series.values[j], series.format))
-              .join('、')
-        );
+    if (edit.literal) {
+      scripts.set(i + 1, edit.literal);
+      continue;
+    }
+    if (s.chartIssue) throw Error(s.chartIssue);
+    const charts = s.verifiedCharts?.flat() ?? [];
+    for (const series of charts) {
+      bullets.push(
+        series.name +
+          '：' +
+          series.labels
+            .map((label, j) => label + ' ' + chartValue(series.values[j], series.format))
+            .join('、')
+      );
+    }
+    if (i === opening && !bullets.length)
+      bullets.push(
+        ...copy
+          .filter((_, j) => j !== i)
+          .map((p) => p.title)
+          .filter(Boolean)
+      );
+    const text = [title, ...bullets].join('\n');
+    if (!title || text.length > 3900 || text.trim().length < 4 || containsMemorySecret(text))
+      throw Error('第 ' + (i + 1) + ' 页缺少可安全核对的简短文字，请指定要补充的备注原文。');
+    if (report) {
+      const script = reportSpeech({ title, bullets }, i === opening, charts);
+      if (script && script.length >= 28 && script.length <= 240 && ![...scripts.values()].includes(script)) {
+        scripts.set(i + 1, script);
+        continue;
       }
-      if (i === opening && !bullets.length)
-        bullets.push(
-          ...copy
-            .filter((_, j) => j !== i)
-            .map((p) => p.title)
-            .filter(Boolean)
-        );
-      const text = [title, ...bullets].join('\n');
-      if (!title || text.length > 3900 || text.trim().length < 4 || containsMemorySecret(text))
-        throw Error('第 ' + (i + 1) + ' 页缺少可安全核对的简短文字，请指定要补充的备注原文。');
     }
     pages.set(i + 1, { title, bullets, opening: i === opening });
   }
-  if (!pages.size) throw Error('没有找到指定的演示文稿页。');
-  return pages;
+  if (!pages.size && !scripts.size) throw Error('没有找到指定的演示文稿页。');
+  return { pages, scripts };
 }

@@ -468,9 +468,7 @@ export class PresentationRevision {
     if (instruction.kind === 'narration')
       return (
         '已为' +
-        (instruction.target === 'all'
-          ? '全部 ' + this.changed.length + ' 页'
-          : '第 ' + this.changed[0] + ' 页') +
+        (instruction.target === 'all' ? this.changed.length + ' 页' : '第 ' + this.changed[0] + ' 页') +
         (instruction.literal ? '补充备注' : '补写讲稿') +
         '，可在预览中展开「备注」。已核对正文和原有备注，另存为《' +
         path.basename(this.output ?? '') +
@@ -642,13 +640,11 @@ export class PresentationRevision {
     this.choices.verifyConsumed();
     if (instruction.kind === 'narration') {
       const material = instruction.literal ? deck : await readPresentation(source.file, bytes, true);
-      const targets = narrationPages(material, instruction);
-      if (instruction.literal) {
-        narration = new Map();
-        for (const number of targets.keys()) narration.set(number, instruction.literal);
-      } else {
+      const { pages, scripts } = narrationPages(material, instruction, Boolean(source.chartSource));
+      narration = scripts;
+      if (pages.size) {
         const written = await speakerScripts(
-          targets,
+          pages,
           '保持原稿页码。只为给出的页面撰写讲稿，不复述页码。',
           ask,
           progress,
@@ -657,7 +653,7 @@ export class PresentationRevision {
         );
         if (!written) return;
         result = written.response;
-        narration = written.scripts;
+        for (const [number, text] of written.scripts) narration.set(number, text);
       }
       for (const [number, script] of narration) {
         if (deck.slides[number - 1].notes.split('\n').includes(script)) narration.delete(number);
