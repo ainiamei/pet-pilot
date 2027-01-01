@@ -4,7 +4,7 @@ import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
 import { ChartCorrectionIssue } from './chartCorrections';
-import { chartQuestion } from './chartQuestion';
+import { attachmentQuestion, chartQuestion } from './chartQuestion';
 import { chartFollowUp, rememberChart } from './chartFollowUp';
 import { slideBinding, SlideQuestion } from './slideChoices';
 import { PresentationRevision, presentationAttachment, presentationFollowUp, selectedSlides } from './presentationRevision';
@@ -960,9 +960,11 @@ export class AgentOrchestrator {
     // In a generated chart deck, a data correction targets the source series, not a text cell on the slide.
     const chartChange = mayEditDeck ? chartFollowUp(session, params.prompt) : undefined;
     const readChart = !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin &&
-      !session.checkpoint && !planModeActive && !quoted && !params.attachments?.length &&
-      !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'chat' || mode === 'computer_use')
-      ? chartQuestion(session, params.prompt) : undefined;
+      !session.checkpoint && !planModeActive && !quoted && !imageRequest && !imagePreview && !searchRequest &&
+      (mode === 'auto' || mode === 'chat' || mode === 'computer_use')
+      ? attachmentQuestion(session, params.prompt, params.attachments) ??
+        (!params.attachments?.length ? chartQuestion(session, params.prompt) : undefined)
+      : undefined;
     const followUp = !readChart && !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
       !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'computer_use' || mode === 'chat')
       ? params.attachments?.length
@@ -1606,7 +1608,7 @@ export class AgentOrchestrator {
       }
       if (readChart) {
         try {
-          const answer = await readChart();
+          const answer = await readChart(userMsg);
           abortController.signal.throwIfAborted();
           assistantMsg.content = answer.content;
           assistantMsg.chartEvidence = answer.evidence;

@@ -1,6 +1,8 @@
 import { useId, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type {
   ChartEvidence,
+  ChartMatch,
+  SlideSeries,
   PresentationPreview as Preview,
   PresentationTarget,
   PresentationFile,
@@ -16,6 +18,7 @@ import {
   slideCellLocation
 } from '../../../shared/slideTables';
 import type { ChatMessage } from '../../../shared/types';
+import { chartValue } from '../../../shared/slideSeries';
 import { SlideChartPreview } from './SlideChartPreview';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './presentationPreview.css';
@@ -116,7 +119,79 @@ function TablePreview({
   );
 }
 
-function TextPreview({ slide, onCell }: { slide: SlideContent; onCell: CellPick }) {
+function ChartDataTable({
+  series,
+  number,
+  match
+}: {
+  series: SlideSeries[];
+  number: number;
+  match?: ChartMatch;
+}) {
+  const table = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const area = table.current;
+    const cell = area?.querySelector<HTMLElement>('[data-matched]');
+    const viewport = area?.closest<HTMLElement>('.slide-text-view');
+    if (!area || !cell || !viewport) return;
+    const rect = cell.getBoundingClientRect();
+    area.scrollLeft += rect.left - area.getBoundingClientRect().left - (area.clientWidth - rect.width) / 2;
+    viewport.scrollTop +=
+      rect.top - viewport.getBoundingClientRect().top - (viewport.clientHeight - rect.height) / 2;
+  }, [match, series]);
+  const rows = [...new Set(series.flatMap((s) => s.labels))];
+  const indices = series.map((s) => new Map(s.labels.map((label, i) => [label, i])));
+  return (
+    <div
+      ref={table}
+      className="slide-table-wrap"
+      tabIndex={0}
+      role="region"
+      aria-label={'图表 ' + number + ' 数据'}
+    >
+      <table className="slide-table verified-chart">
+        <caption>图表 {number} · 已核对内嵌 Excel</caption>
+        <thead>
+          <tr>
+            <th scope="col">分类</th>
+            {series.map((s, i) => (
+              <th key={i} scope="col">
+                {s.name}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((label) => (
+            <tr key={label}>
+              <th scope="row">{label}</th>
+              {series.map((s, i) => {
+                const index = indices[i].get(label);
+                const selected = match?.series === i && index !== undefined && match.rows.includes(index);
+                return (
+                  <td key={i} data-matched={selected || undefined}>
+                    {selected && <span className="slide-announce">回答引用的数值</span>}
+                    {index === undefined ? '—' : chartValue(s.values[index], s.format)}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function TextPreview({
+  slide,
+  onCell,
+  match
+}: {
+  slide: SlideContent;
+  onCell: CellPick;
+  match?: ChartMatch;
+}) {
   const tables = slide.editing?.tables ?? [];
   const positions = new Map<number, number>();
   const first = new Set<number>();
@@ -129,7 +204,20 @@ function TextPreview({ slide, onCell }: { slide: SlideContent; onCell: CellPick 
   const groups = slide.editing?.groups ?? [];
   return (
     <div className="slide-text-view">
-      <span>{positions.size ? '文字与表格预览' : '文字预览'} · 图表和图片请查看原文件</span>
+      {slide.verifiedCharts?.length ? (
+        slide.verifiedCharts.map((series, i) => (
+          <ChartDataTable
+            key={i}
+            series={series}
+            number={i + 1}
+            match={match?.chart === i ? match : undefined}
+          />
+        ))
+      ) : (
+        <span>
+          {slide.chartIssue ?? (positions.size ? '文字与表格预览' : '文字预览') + ' · 图表和图片请查看原文件'}
+        </span>
+      )}
       {tables.some((t) => t.invalidMerge) && (
         <p role="status">检测到合并区域冲突，相关表格仅显示文字。请在原文件中检查合并范围。</p>
       )}
@@ -154,8 +242,18 @@ function TextPreview({ slide, onCell }: { slide: SlideContent; onCell: CellPick 
   );
 }
 
-function SlideCanvas({ aspect, slide, onCell }: { aspect: number; slide: SlideContent; onCell: CellPick }) {
-  if (slide.textOnly) return <TextPreview slide={slide} onCell={onCell} />;
+function SlideCanvas({
+  aspect,
+  slide,
+  onCell,
+  match
+}: {
+  aspect: number;
+  slide: SlideContent;
+  onCell: CellPick;
+  match?: ChartMatch;
+}) {
+  if (slide.textOnly) return <TextPreview slide={slide} onCell={onCell} match={match} />;
   return (
     <div className="slide-canvas" style={{ aspectRatio: aspect, backgroundColor: slide.background }}>
       {slide.chart && <SlideChartPreview chart={slide.chart} />}
@@ -190,6 +288,7 @@ function SlideCanvas({ aspect, slide, onCell }: { aspect: number; slide: SlideCo
 
 interface Props extends PresentationTarget {
   initialSlide?: number;
+  match?: ChartMatch;
   revisedFrom?: PresentationFile['revisedFrom'];
   onReady: () => void;
   onEdit: (prompt: string) => void;
@@ -199,6 +298,7 @@ function SlideReader({
   deck,
   file,
   initialSlide,
+  match,
   sessionId,
   messageId,
   revisedFrom,
@@ -260,6 +360,7 @@ function SlideReader({
       <SlideCanvas
         slide={slide}
         aspect={deck.aspect}
+        match={index + 1 === initialSlide ? match : undefined}
         onCell={(table, address) => {
           if (large) modal.current?.close();
           onEdit(
@@ -537,12 +638,18 @@ export function ChartEvidencePreview({
   const panel = useId();
   const file = source?.presentationFiles?.[0];
   if (
-    !file?.chartSource ||
+    !file ||
+    !source ||
+    source.id !== evidence.messageId ||
+    source.inherited ||
     !evidence.pages.length ||
     file.version.digest !== evidence.digest ||
-    source?.role !== 'assistant' ||
-    source.inherited ||
-    !source.artifacts?.includes(file.file)
+    (evidence.attachment
+      ? source.role !== 'user' ||
+        source.id !== file.attachmentId ||
+        source.attachments?.length !== 1 ||
+        source.attachments[0] !== file.file
+      : source.role !== 'assistant' || !file.chartSource || !source.artifacts?.includes(file.file))
   )
     return null;
   return (
@@ -566,6 +673,7 @@ export function ChartEvidencePreview({
           <PresentationPreview
             key={page}
             initialSlide={page}
+            match={evidence.attachment?.match}
             sessionId={sessionId}
             messageId={source.id}
             file={file.file}

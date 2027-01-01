@@ -8,6 +8,7 @@ import { labelBelow } from '../../shared/slideSeries';
 import { calculatedCell, chartRecalculation, numericReader, SharedFormulas, type CalculatedCell, type NumericInput, type NumericSheets } from './numericFormula';
 import { selectChartCells, type ChartSelection } from './chartSelection';
 import { slideTextSize } from '../export/presentationLines';
+import { verifiedChart } from './attachedCharts';
 import { slideChart, slideContent } from './slideContent';
 import { slideEditing, slideCellTargets, type SlideCellTarget } from './slideEditing';
 
@@ -49,7 +50,9 @@ function make(parent: Element, local: string): Element {
     parent.prefix ? parent.prefix + ':' + local : local);
 }
 
-const previewBudgets = new WeakMap<JSZip, number>();
+// Nested workbooks share the parent presentation's decompression limit.
+interface PreviewBudget { remaining: number }
+const previewBudgets = new WeakMap<JSZip, PreviewBudget>();
 
 async function readPart(zip: JSZip, entry: string): Promise<Buffer> {
   const file = zip.file(entry);
@@ -60,9 +63,9 @@ async function readPart(zip: JSZip, entry: string): Promise<Buffer> {
     const source = file.nodeStream('nodebuffer');
     source.on('data', (part: Buffer) => {
       size += part.length;
-      const remaining = previewBudgets.get(zip);
-      if (remaining !== undefined) previewBudgets.set(zip, remaining - part.length);
-      if (size > MAX_XML || (remaining !== undefined && remaining < part.length)) {
+      const budget = previewBudgets.get(zip);
+      if (budget) budget.remaining -= part.length;
+      if (size > MAX_XML || (budget && budget.remaining < 0)) {
         source.pause();
         reject(new Error('Office 文件的内部 XML 超过处理上限。'));
         return;
@@ -106,13 +109,13 @@ async function parts(zip: JSZip, main: string, doc: Document, tag: string, type:
   });
 }
 
-async function openPackage(file: string, snapshot?: Buffer) {
+async function openPackage(file: string, snapshot?: Buffer, budget?: PreviewBudget) {
   const format = officeFormat(file);
   if (!format) throw new Error('支持标准 .xlsx、.docx 和 .pptx 文件。');
   const info = snapshot ? undefined : await stat(file);
   if ((info && !info.isFile()) || (info?.size ?? snapshot?.length ?? 0) > MAX_PACKAGE) throw new Error('Office 文件不可用或超过 80 MB。');
   const zip = await JSZip.loadAsync(snapshot ?? await readFile(file));
-  if (snapshot) previewBudgets.set(zip, MAX_XML);
+  if (snapshot) previewBudgets.set(zip, budget ?? { remaining: MAX_XML });
   if (Object.keys(zip.files).length > 6000) throw new Error('Office 文件部件过多。');
   const [main, root] = MAIN_PARTS[format];
   const types = await readXml(zip, '[Content_Types].xml', 'Types');
@@ -217,9 +220,8 @@ function cellValue(node: Element, shared: string[]): CellValue {
   return Number.isFinite(Number(value)) ? Number(value) : value;
 }
 
-/** Read the requested chart ranges and evaluate numeric dependencies against the same snapshot. */
-export async function readChartSheets(snapshot: Buffer, selectedSheet?: string, selection?: ChartSelection) {
-  const { zip, doc, members } = await openPackage('source.xlsx', snapshot);
+async function chartGrid(snapshot: Buffer, selectedSheet?: string, budget?: PreviewBudget) {
+  const { zip, doc, members } = await openPackage('source.xlsx', snapshot, budget);
   if (!members.length || members.length > 16) throw Error('请选择包含 1 到 16 张数据表的工作簿。');
   const strings = await readStrings(zip);
   const styles = zip.file('xl/styles.xml') ? await readXml(zip, 'xl/styles.xml', 'styleSheet') : undefined;
@@ -227,7 +229,6 @@ export async function readChartSheets(snapshot: Buffer, selectedSheet?: string, 
     [Number(node.getAttribute('numFmtId')), node.getAttribute('formatCode') || ''] as const));
   const xfs = styles && nodes(styles, 'cellXfs')[0];
   const formats = xfs ? nodes(xfs, 'xf').map(node => Number(node.getAttribute('numFmtId'))) : [0];
-  const sheets = [];
   const visible = nodes(doc, 'sheet');
   const dates1904 = /^(?:true|1)$/.test(nodes(doc,'workbookPr')[0]?.getAttribute('date1904') ?? '');
   const inputs: NumericSheets = new Map();
@@ -282,6 +283,13 @@ export async function readChartSheets(snapshot: Buffer, selectedSheet?: string, 
   }
   if (selectedSheet && tabs.length !== 1)
     throw Error('找不到唯一的工作表「' + selectedSheet + '」，请核对表名。');
+  return { tabs, inputs, strings, formats, custom, dates1904 };
+}
+
+/** Read the requested chart ranges and evaluate numeric dependencies against the same snapshot. */
+export async function readChartSheets(snapshot: Buffer, selectedSheet?: string, selection?: ChartSelection) {
+  const { tabs, inputs, strings, formats, custom, dates1904 } = await chartGrid(snapshot,selectedSheet);
+  const sheets = [];
   if (selection && tabs.length !== 1)
     throw Error('请指定唯一的工作表后再选择制图范围或字段。');
   const calculate = numericReader(inputs);
@@ -447,7 +455,55 @@ export async function prepareChartWorkbooks(zip: JSZip) {
 }
 
 /** Read linked slide parts in presentation order. Never execute a document or fetch external resources. */
-export async function readPresentation(file: string, snapshot: Buffer): Promise<SlideDeck> {
+async function attachedWorkbook(bytes: Buffer, budget: PreviewBudget) {
+  const { inputs, tabs, formats, custom, strings } = await chartGrid(bytes, undefined, budget);
+  const calculate = numericReader(inputs);
+  const standard = new Map([[0,'General'], [1,'0'], [2,'0.00'], [3,'#,##0'], [4,'#,##0.00'], [9,'0%'], [10,'0.00%']]);
+  const sheets = new Map(tabs.map(({name, data}) => [name, new Map(
+    data.flat().map(entry => [entry.location.key,entry] as const)
+  )]));
+  return (name: string, key: string) => {
+    const entry = sheets.get(name)?.get(key);
+    if (!entry) throw Error('图表引用的单元格不存在。');
+    const { cell, computed } = entry;
+    if (!computed && !['s', 'str', 'inlineStr', 'n', ''].includes(cell.getAttribute('t') ?? '')) {
+      throw Error('图表含空白、错误或非数值单元格。');
+    }
+    const value = computed ? calculate(name,key) : cellValue(cell,strings);
+    if (typeof value === 'string') return { value, format: '' };
+    if (typeof value !== 'number') throw Error('图表数据为空。');
+    const style = formats[Number(cell.getAttribute('s') ?? 0)];
+    const format = custom.get(style) ?? standard.get(style);
+    if (!format) throw Error('无法核对图表的数值格式。');
+    return {value, format};
+  };
+}
+
+async function attachedSlideCharts(zip: JSZip, file: string, slide: Document) {
+  const refs = nodes(slide, 'chart');
+  if (!refs.length || /^(?:false|0)$/u.test(slide.documentElement?.getAttribute('show') ?? '')) return [];
+  const budget = previewBudgets.get(zip);
+  if (!budget || refs.length > 12) throw Error('单页图表过多。');
+  const charts = await parts(zip,file,slide,'chart','chart');
+  const checked: SlideSeries[][] = [];
+  for (const [i, item] of charts.entries()) {
+    if (!/^ppt\/charts\/[^/]+\.xml$/iu.test(item.file)) throw Error('图表引用无效。');
+    let frame: XmlNode | null = refs[i].parentNode;
+    while (frame && (frame as Element).localName !== 'graphicFrame') frame = frame.parentNode;
+    if (!frame || (frame.parentNode as Element)?.localName !== 'spTree') throw Error('无法确定可见图表。');
+    if (/^(?:true|1)$/u.test(nodes(frame as Element, 'cNvPr')[0]?.getAttribute('hidden') ?? '')) continue;
+    const doc = await readXml(zip,item.file,'chartSpace');
+    const books = await parts(zip,item.file,doc,'externalData','package');
+    if (books.length !== 1 || !/^ppt\/embeddings\/[^/]+\.xlsx$/iu.test(books[0].file)) {
+      throw Error('图表没有可核对的内嵌工作簿。');
+    }
+    const read = await attachedWorkbook(await readPart(zip,books[0].file),budget);
+    checked.push(verifiedChart(doc,read));
+  }
+  return checked;
+}
+
+export async function readPresentation(file: string, snapshot: Buffer, inspectCharts = false): Promise<SlideDeck> {
   const { format, doc, members, zip } = await openPackage(file, snapshot);
   if (format !== 'pptx' || !members.length || members.length > 64) throw new Error('无法预览该演示文稿。');
   const size = nodes(doc, 'sldSz')[0];
@@ -477,8 +533,16 @@ export async function readPresentation(file: string, snapshot: Buffer): Promise<
     }
     remaining -= text.join('').length + notes.length;
     if (remaining < 0 || text.length > 300) throw new Error('幻灯片内容过多。');
-    const linked = await linkedSeries(zip, member.file, slide, width, height);
+    const linked = inspectCharts ? undefined : await linkedSeries(zip, member.file, slide, width, height);
     const content = slideContent(slide, text, notes, width, height, linked?.chart);
+    if (inspectCharts) {
+      try {
+        const data = await attachedSlideCharts(zip,member.file,slide);
+        if (data.length) content.verifiedCharts = data;
+      } catch {
+        content.chartIssue = '第 ' + (slides.length + 1) + ' 页的图表无法与内嵌 Excel 核对，请检查链接、隐藏行列或数据是否一致。';
+      }
+    }
     content.editing = slideEditing(slide, rows, text);
     slides.push(content);
   }

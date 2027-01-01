@@ -780,6 +780,65 @@ async function verifyInlineFigures(workbench, read, timeoutMs) {
   };
 }
 
+async function verifyVendorCharts(workbench, read, timeoutMs) {
+  const { vendorDeck } = require('./vendor-charts.cjs');
+  const file = path.join(workbench.workspace, '外部交付核对.pptx');
+  const original = await vendorDeck();
+  await writeFile(file, original, { flag: 'wx' });
+  const reply = await workbench.send('这份 PPT 里，华东的实际交付量是多少？', 'auto', timeoutMs, [file]);
+  const local = (turn) =>
+    turn.status === 'answered' &&
+    !turn.bundled &&
+    !turn.artifacts.length &&
+    !turn.calls.length &&
+    !turn.checkpoint;
+  if (!local(reply) || !reply.content.includes('117台') || reply.content.includes('125台'))
+    throw Error('attached_chart_wrong_value');
+  const root =
+    'document.querySelector(' +
+    JSON.stringify('[data-message-id="' + reply.replyId + '"] .slide-evidence') +
+    ')';
+  const button = root + ".querySelector('button')";
+  const wait = (script, reason) => poll(() => workbench.evaluate(script), 15000, reason);
+  const thread =
+    'document.querySelector(' +
+    JSON.stringify('.thread-item[data-session-id="' + reply.sessionId + '"] .thread-title') +
+    ')';
+  await wait('!!' + thread, 'attached_chart_session_missing');
+  await workbench.evaluate(thread + '.click()');
+  await wait(
+    root + "?.querySelector('button')?.textContent.includes('2')",
+    'attached_chart_reference_missing'
+  );
+  await workbench.evaluate(button + '.click()');
+  const table = root + ".querySelector('.verified-chart')";
+  await wait(
+    table + "?.querySelector('[data-matched]')?.textContent.includes('117')",
+    'attached_chart_cell_missing'
+  );
+  const verified = await workbench.evaluate(
+    '(()=>{const t=' +
+      table +
+      ';const cell=t.querySelector("[data-matched]");return ' +
+      'cell.parentElement.querySelector("th").textContent==="华东" && t.tHead.rows[0].cells[cell.cellIndex].textContent==="实际交付量（台）" && t.tBodies[0].rows.length===3;})()'
+  );
+  const request = await workbench.call('sendAgentPrompt', {
+    sessionId: reply.sessionId,
+    mode: 'chat',
+    prompt: '那华北呢？'
+  });
+  if (!request.ok || request.sessionId !== reply.sessionId) throw Error('attached_chart_wrong_session');
+  const next = await workbench.awaitTurn(reply.sessionId, {
+    after: reply.replyId,
+    executionId: request.executionId,
+    timeoutMs
+  });
+  return {
+    attachedChartVerified:
+      verified && local(next) && next.content.includes('112台') && original.equals(await read(file))
+  };
+}
+
 async function verifyMetricReview(workbench, read, timeoutMs) {
   const initial = await sendFromComposer(
     workbench,
@@ -1116,6 +1175,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const topicReply = await verifyTopicReply(workbench, read, timeoutMs);
   const figures = await verifyInlineFigures(workbench, read, timeoutMs);
   const review = await verifyMetricReview(workbench, read, timeoutMs);
+  const vendor = await verifyVendorCharts(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -1132,6 +1192,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ...topicReply,
       ...figures,
       ...review,
+      ...vendor,
       formulaChartVerified: formula.verified,
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),

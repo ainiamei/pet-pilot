@@ -36,6 +36,14 @@ export interface ChartEvidence {
   pages: number[];
   metric?: string;
   category?: string;
+  attachment?: { fields: string[]; page?: number; pending?: string; match?: ChartMatch };
+}
+
+/** Zero-based indices in the selected page's verified chart series. */
+export interface ChartMatch {
+  chart: number;
+  series: number;
+  rows: number[];
 }
 
 export interface ChartCorrectionRef {
@@ -146,6 +154,8 @@ export interface SlideGroup {
 }
 
 export interface SlideContent {
+  verifiedCharts?: SlideSeries[][];
+  chartIssue?: string;
   chart?: SlideChart;
   background: string;
   blocks: SlideBlock[];

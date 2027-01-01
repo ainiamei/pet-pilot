@@ -131,7 +131,16 @@ export async function previewPresentation(
   if (!session || !selected || !source) return { ok: false, message: '当前会话中未找到这份演示文稿。' };
   try {
     const bytes = presentationSnapshot(session, source);
-    const deck = await readPresentation(file, bytes);
+    const showEvidence =
+      !!source.attachmentId &&
+      session.messages.some(
+        (item) =>
+          item.role === 'assistant' &&
+          !item.inherited &&
+          item.chartEvidence?.messageId === messageId &&
+          item.chartEvidence.digest === source.version.digest
+      );
+    const deck = await readPresentation(file, bytes, showEvidence);
     return { ok: true, deck };
   } catch (error) {
     return {

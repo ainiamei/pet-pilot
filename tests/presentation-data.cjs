@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const JSZip = require('jszip');
+const { vendorDeck } = require('./vendor-charts.cjs');
 const { DOMParser } = require('@xmldom/xmldom');
 
 const { formulaWorkbook, formulaPrompt } = require('./formula-workbook.cjs');
@@ -52,6 +53,146 @@ module.exports = ({
     const { slides } = await readPresentation(file, bytes);
     return { file, bytes, slides, charts: slides.flatMap((s) => (s.chart ? [s.chart] : [])) };
   };
+  const importedQuestion = '这份 PPT 里，华东的实际交付量是多少？';
+  test('6. an attached multi-series deck answers from its embedded sheet without a model, screen or side effects', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(folder(), '区域交付复核.pptx');
+    const bytes = await vendorDeck();
+    fs.writeFileSync(file, bytes);
+    const first = orchestrate(browser, [], { workspace });
+    const answer = await ask(first, file, importedQuestion);
+    assert.equal(answer.runStatus, 'answered', answer.content);
+    assert.match(answer.content, /华东.*实际交付量.*117台/);
+    assert.doesNotMatch(answer.content, /125台/);
+    assert.equal(answer.chartEvidence.messageId, first.session.messages[0].id);
+    assert.deepEqual(answer.chartEvidence.pages, [2]);
+    const task = orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(first.session)) });
+    const run = async (prompt) => (await task.run('chat', prompt)).messages.at(-1);
+    const next = await run('那华北呢？');
+    assert.match(next.content, /华北.*实际交付量.*112台/);
+    const plan = await run('那计划交付量呢？');
+    assert.match(plan.content, /华北.*计划交付量.*170台/);
+    const sum = await run('实际交付量合计是多少？');
+    assert.match(sum.content, /373台/);
+    const pct = await run('西南的验收通过率是多少？');
+    assert.match(pct.content, /96\.1%/);
+    assert.deepEqual(pct.chartEvidence.pages, [3]);
+    for (const reply of [answer, next, plan, sum, pct]) {
+      assert.equal(reply.runStatus, 'answered', reply.content);
+      assert(!reply.bundledInference);
+      assert(!reply.artifacts?.length);
+      assert(!reply.toolCalls?.length);
+    }
+    assert.equal(fs.readdirSync(workspace).length, 0);
+    assert(fs.readFileSync(file).equals(bytes));
+    fs.appendFileSync(file, 'new version');
+    const stale = await run('那华东呢？');
+    assert.equal(stale.runStatus, 'needs_verification', stale.content);
+    assert.match(stale.content, /发生变化/);
+    assert(!stale.chartEvidence);
+  });
+
+  test('6. identical metrics on different imported pages require a page choice, never a combined total', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(folder(), '复核.pptx');
+    fs.writeFileSync(file, await vendorDeck({ duplicate: true }));
+    const task = orchestrate(browser, [], { workspace });
+    const first = await ask(task, file, '附件里实际交付量合计是多少？');
+    assert.equal(first.runStatus, 'answered', first.content);
+    assert.match(first.content, /第 2、4 页.*页码/);
+    assert.doesNotMatch(first.content, /576台/);
+    const next = (await task.run('auto', '第4页')).messages.at(-1);
+    assert.match(next.content, /203台/);
+    assert.deepEqual(next.chartEvidence.pages, [4]);
+    const second = (await task.run('auto', '第2页华东的实际交付量是多少？')).messages.at(-1);
+    assert.match(second.content, /117台/);
+    assert.deepEqual(second.chartEvidence.pages, [2]);
+    assert(!second.toolCalls?.length);
+  });
+
+  test('6. an imported chart requires exact workbook references, safe formulas and matching visible cells', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(folder(), '核实.pptx');
+    for (const fault of ['cache', 'address', 'hidden', 'external', 'staleFormula', 'formula']) {
+      const bytes = await vendorDeck({ fault });
+      fs.writeFileSync(file, bytes);
+      const reply = await ask(orchestrate(browser, [], { workspace }), file, importedQuestion);
+      if (fault === 'formula') {
+        assert.equal(reply.runStatus, 'answered', reply.content);
+        assert.match(reply.content, /117台/);
+      } else {
+        assert.equal(reply.runStatus, 'needs_verification', fault + reply.content);
+        assert.match(reply.content, /第 2 页.*核对|第 2 页.*核验/);
+        assert.doesNotMatch(reply.content, /117台|171台|example\.invalid/);
+        assert(!reply.chartEvidence);
+      }
+      assert(!reply.artifacts?.length);
+      assert(!reply.toolCalls?.length);
+      assert(fs.readFileSync(file).equals(bytes));
+    }
+    assert.equal(fs.readdirSync(workspace).length, 0);
+  });
+
+  test('6. imported data cannot cross an interruption, fork or replacement attachment', async ({
+    browser
+  }) => {
+    const file = path.join(folder(), '复核.pptx');
+    fs.writeFileSync(file, await vendorDeck());
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const answer = await ask(task, file, importedQuestion);
+    assert.deepEqual(answer.chartEvidence.attachment.match, { chart: 0, series: 1, rows: [0] });
+    for (const alter of [
+      (s) => {
+        s.messages[0].inherited = true;
+      },
+      (s) => {
+        s.messages.at(-1).chartEvidence.digest = 'stale';
+      },
+      (s) => {
+        s.messages.push({ id: 'other', role: 'assistant', runStatus: 'answered', content: '新话题' });
+      }
+    ]) {
+      const session = JSON.parse(JSON.stringify(task.session));
+      alter(session);
+      const runner = orchestrate(browser, ['请补充上下文。'], { workspace, session });
+      const reply = (await runner.run('chat', '那华北呢？')).messages.at(-1);
+      assert(!reply.chartEvidence);
+      assert.doesNotMatch(reply.content, /112台/);
+    }
+    const other = path.join(folder(), '复核.pptx');
+    fs.writeFileSync(other, await vendorDeck({ duplicate: true }));
+    const switched = await ask(task, other, '第4页华东的实际交付量是多少？');
+    assert.match(switched.content, /69台/);
+    assert.notEqual(switched.chartEvidence.messageId, answer.chartEvidence.messageId);
+    assert.match((await task.run('chat', '那华北呢？')).messages.at(-1).content, /78台/);
+  });
+
+  test('6. an imported total row is checked once and excluded from category rankings', async ({
+    browser
+  }) => {
+    for (const subtotal of [229, 299]) {
+      const file = path.join(folder(), '合计.pptx');
+      fs.writeFileSync(file, await vendorDeck({ subtotal }));
+      const task = orchestrate(browser, [], { workspace: folder() });
+      const answer = await ask(task, file, '这份 PPT 实际交付量合计是多少？');
+      assert.equal(answer.runStatus, 'answered', answer.content);
+      assert(!answer.toolCalls?.length);
+      if (subtotal === 229) {
+        assert.match(answer.content, /229台/);
+        const high = (await task.run('chat', '实际交付量最高的是哪个地区？')).messages.at(-1);
+        assert.match(high.content, /华东.*117台/);
+      } else assert.match(answer.content, /合计.*不一致/);
+      assert.doesNotMatch(answer.content, /458台|528台/);
+    }
+  });
+
   const rateQuestion = '这份 PPT 里，2 月的利润率是多少？是怎么算的？';
   test('6. grounded chart answers cite actual slides, preserve the pinned deck and allow a correction after relaunch', async ({
     browser

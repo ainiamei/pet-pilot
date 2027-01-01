@@ -1,10 +1,10 @@
 import path from 'node:path';
 
 import type { ChartEvidence, ChartSource, SlideDeck, SlideSeries } from '../../shared/presentation';
-import type { AgentSession } from '../../shared/types';
+import type { AgentSession, ChatMessage } from '../../shared/types';
 import { readPresentation } from '../office/officeFile';
-import { presentationSnapshot } from '../office/presentationFiles';
-import { chartField, chartHint } from './chartCorrections';
+import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
+import { chartField, chartHint, chartFields } from './chartCorrections';
 import { chartDelivery } from './chartFollowUp';
 import { figureAmounts } from './inlineFigures';
 import { calculateSeries, formulaText } from './metricReview';
@@ -23,7 +23,11 @@ const direct =
 
 // Require an entire read-only question and a field of this specific delivery.
 // Hints route the request. Only verified chart cells supply the answer.
-function parseQuestion(prompt: string, hints: string[], focus?: ChartEvidence): Question | undefined {
+function parseQuestion(
+  prompt: string,
+  hints: string[] | undefined,
+  focus?: ChartEvidence
+): Question | undefined {
   if (
     !prompt ||
     prompt.length > 180 ||
@@ -46,13 +50,14 @@ function parseQuestion(prompt: string, hints: string[], focus?: ChartEvidence): 
     (body === question && !text.endsWith('?') && !/哪(?:个|条|一)/u.test(body))
   )
     return;
+  if (!hints && body === question && !/哪(?:个|条|一)/u.test(body)) return;
   const known = new Set(hints);
   const has = (value: string) => known.has(chartHint(value));
   let target = body;
   let kind: Question['kind'] = 'value';
   let other: string | undefined;
   const ranking =
-    /^(?:(?:哪(?:个|一)?(?:月|季度|年|项|天|个类别))的?)?(.+?)(?:是|的)?(最高|最低|最大|最小)(?:的是|是|的)?(?:哪(?:个|一)?(?:月|季度|年|项|天|个类别))?$/u.exec(
+    /^(?:(?:哪(?:个|一)?(?:月|季度|年|项|天|地区|区域|类别|部门|产品|渠道|城市))的?)?(.+?)(?:是|的)?(最高|最低|最大|最小)(?:的是|是|的)?(?:哪(?:个|一)?(?:月|季度|年|项|天|地区|区域|类别|部门|产品|渠道|城市))?$/u.exec(
       body
     );
   const difference = /^(.+?)比(.+?)(?:高|低|多|少|相差)$/u.exec(body);
@@ -76,7 +81,9 @@ function parseQuestion(prompt: string, hints: string[], focus?: ChartEvidence): 
     ((!target && kind === 'overall') || (kind === 'value' && has(target) && /呢[?。!]*$/u.test(text)))
   )
     return { kind, target, focus, explain };
-  if (!target || (other && !has(other))) return;
+  if (!target) return;
+  if (!hints) return { kind, target, explain, other };
+  if (other && !has(other)) return;
   for (let i = 1; i <= target.length; i++) {
     if (!has(target.slice(-i))) continue;
     const label = target.slice(0, -i).replace(/的$/u, '');
@@ -86,6 +93,7 @@ function parseQuestion(prompt: string, hints: string[], focus?: ChartEvidence): 
 }
 
 interface Metric {
+  position?: { chart: number; series: number };
   series: SlideSeries;
   pages: number[];
 }
@@ -139,6 +147,10 @@ function selectMetric(metrics: Metric[], q: Question) {
     ({ metric, label }) => !label || metric.series.labels.some((item) => clean(item) === label)
   );
   const valid = exact.length ? exact : candidates;
+  if (valid.length > 1) {
+    const pages = [...new Set(valid.flatMap(({ metric }) => metric.pages))];
+    if (pages.length > 1) throw new PageChoice(pages);
+  }
   if (valid.length !== 1) throw Error('当前图表没有唯一匹配的指标，请写明分类和完整指标名。');
   return valid[0];
 }
@@ -163,7 +175,7 @@ function total(metric: Metric) {
 // must reproduce the actual series before it can be cited as an explanation.
 function explainValue(
   metrics: Metric[],
-  source: ChartSource,
+  source: Pick<ChartSource, 'review'>,
   metric: Metric,
   index: number | undefined,
   pages: Set<number>
@@ -214,16 +226,47 @@ function explainValue(
   return { result, steps };
 }
 
-function resolveQuestion(metrics: Metric[], source: ChartSource, q: Question, evidence: ChartEvidence) {
+function resolveQuestion(
+  metrics: Metric[],
+  source: Pick<ChartSource, 'review'>,
+  q: Question,
+  evidence: ChartEvidence
+) {
   const { metric, label } = selectMetric(metrics, q);
   const { series, pages } = metric;
   const { metric: name, percent, unit, quantity, currency, fixed } = figureAmounts(series, false);
   evidence.metric = chartHint(chartField(series.name).full);
+  const mark = (rows: number[]) => {
+    if (evidence.attachment && metric.position) evidence.attachment.match = { ...metric.position, rows };
+  };
   const refs = new Set<number>();
+  // Third-party charts often include a total bar alongside their detail rows.
+  const aggregates = series.labels.flatMap((text, i) =>
+    /^(?:合计|总计|小计|total|subtotal|grandtotal)$/iu.test(clean(text)) ? [i] : []
+  );
+  if (aggregates.length && !label && (q.kind === 'sum' || q.kind === 'overall')) {
+    if (
+      aggregates.length !== 1 ||
+      series.values.length < 2 ||
+      /小计|subtotal/iu.test(series.labels[aggregates[0]])
+    )
+      throw Error('图表含分组合计，请指定明细范围后再汇总。');
+    const { sum } = figureAmounts(series, true);
+    const index = aggregates[0];
+    if (sum !== fixed[index] * 2n) throw Error('图表中的合计与明细之和不一致，请核对原表。');
+    mark([index]);
+    evidence.pages = [...new Set(pages)];
+    return name + '合计是 **' + display(metric, index) + '**，已用明细复算。';
+  }
   if (q.kind === 'high' || q.kind === 'low') {
     if (label) throw Error('请指定一个完整的指标来比较各项数据。');
-    const extreme = q.kind === 'high' ? Math.max(...series.values) : Math.min(...series.values);
-    const winners = series.labels.filter((_, i) => series.values[i] === extreme);
+    const details = series.values.flatMap((_, i) => (aggregates.includes(i) ? [] : [i]));
+    if (!details.length) throw Error('未找到可以比较的分类明细。');
+    const values = details.map((i) => series.values[i]);
+    const extreme = q.kind === 'high' ? Math.max(...values) : Math.min(...values);
+    const ranked = details.filter((i) => series.values[i] === extreme);
+    mark(ranked);
+    const winners = ranked.map((i) => series.labels[i]);
     evidence.pages = [...new Set(pages)];
     return (
       winners.join('、') +
@@ -231,13 +274,14 @@ function resolveQuestion(metrics: Metric[], source: ChartSource, q: Question, ev
       name +
       (q.kind === 'high' ? '最高' : '最低') +
       '，为 ' +
-      display(metric, series.values.indexOf(extreme)) +
+      display(metric, ranked[0]) +
       '。'
     );
   }
   if (q.kind === 'difference' && q.other) {
     const i = row(metric, label),
       j = row(metric, q.other);
+    mark([i, j]);
     const delta = fixed[i] - fixed[j];
     evidence.pages = [...new Set([pages[i], pages[j]])];
     const distance =
@@ -268,6 +312,7 @@ function resolveQuestion(metrics: Metric[], source: ChartSource, q: Question, ev
   const index = q.kind === 'value' ? (label ? row(metric, label) : 0) : undefined;
   const { result, steps } = explainValue(metrics, source, metric, index, refs);
   evidence.pages = [...refs];
+  mark(index === undefined ? series.values.map((_, i) => i) : [index]);
   if (index !== undefined) evidence.category = chartHint(clean(series.labels[index]));
   const field =
     index === undefined ? (percent ? '整体' + name : name + '合计') : series.labels[index] + '的' + name;
@@ -280,6 +325,164 @@ function resolveQuestion(metrics: Metric[], source: ChartSource, q: Question, ev
       index === undefined ? '按当前图表中所有分类的数值相加。' : '该数值取自原图表，未记录可核对的计算公式。'
     );
   return lines.join('\n\n');
+}
+
+class PageChoice extends Error {
+  constructor(readonly pages: number[]) {
+    super('第 ' + pages.join('、') + ' 页都有这个指标。请回复页码，避免混用不同图表。');
+  }
+}
+
+function finishAnswer(
+  file: string,
+  metrics: Metric[],
+  source: Pick<ChartSource, 'review'>,
+  question: Question,
+  evidence: ChartEvidence,
+  requestId?: string
+) {
+  let content: string;
+  try {
+    content = resolveQuestion(metrics, source, question, evidence);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    if (error instanceof PageChoice && evidence.attachment) {
+      evidence.pages = error.pages;
+      evidence.attachment.pending = requestId;
+    }
+    return { content: error.message, evidence };
+  }
+  if (evidence.pages.length)
+    content += '\n\n依据《' + path.basename(file) + '》第 ' + evidence.pages.join('、') + ' 页。';
+  return { content, evidence };
+}
+
+/** An imported chart grants read access to one user-selected attachment only.
+ * Its evidence must never count as a generated deck or a chart write target. */
+function previousAttachment(session: AgentSession) {
+  const last = session.messages.at(-1);
+  if (last?.role !== 'assistant' || last.inherited) return;
+  const focus = last.chartEvidence;
+  const preview = last.presentationFiles?.[0];
+  if (!focus?.attachment) {
+    if (
+      last.runStatus === 'completed' &&
+      preview?.attachmentId &&
+      last.artifacts?.length === 1 &&
+      last.artifacts[0] === preview.file
+    )
+      return { source: preview };
+    return;
+  }
+  const i = session.messages.findIndex((item) => item.id === focus.messageId);
+  const origin = session.messages[i];
+  const source = origin?.presentationFiles?.[0];
+  if (
+    !source ||
+    origin.role !== 'user' ||
+    origin.inherited ||
+    source.attachmentId !== origin.id ||
+    source.version.digest !== focus.digest
+  )
+    return;
+  for (const item of session.messages.slice(i + 1)) {
+    if (item.inherited || item.attachments?.length || item.toolCalls?.length) return;
+    if (item.role === 'user') continue;
+    if (item.role !== 'assistant') return;
+    if (
+      item.runStatus === 'completed' &&
+      item.presentationFiles?.[0]?.attachmentId === origin.id &&
+      item.presentationFiles[0].version.digest === focus.digest
+    )
+      continue;
+    if (
+      item.runStatus !== 'answered' ||
+      !item.chartEvidence?.attachment ||
+      item.chartEvidence.messageId !== origin.id ||
+      item.chartEvidence.digest !== focus.digest
+    )
+      return;
+  }
+  return { source, focus };
+}
+
+function pageQuestion(prompt: string) {
+  const normalized = prompt
+    .trim()
+    .normalize('NFKC')
+    .replace(/^(?:请问|请告诉我|告诉我|帮我看看|帮我算一下)[, ]*/u, '')
+    .replace(/^(?:(?:这份|这个|上传的)?附件|上传的)(?:中|里)?的?[, ]*/u, '')
+    .replace(direct, '');
+  const page = /^第\s*(\d{1,2})\s*页(?:中|里)?的?[, ]*/u.exec(normalized);
+  return {
+    page: page ? Number(page[1]) : undefined,
+    body: page ? normalized.slice(page[0].length) : normalized
+  };
+}
+
+export function attachmentQuestion(session: AgentSession, prompt: string, files?: readonly string[]) {
+  const input = files?.length === 1 && /\.pptx$/iu.test(files[0]) ? files[0] : undefined;
+  if (files?.length && !input) return;
+  const previous = input ? undefined : previousAttachment(session);
+  if (!input && !previous) return;
+  const focus = previous?.focus;
+  const { page, body } = pageQuestion(prompt);
+  const pending = session.messages.at(-2);
+  const choosing =
+    page !== undefined &&
+    /^[。!]*$/u.test(body) &&
+    focus?.attachment?.pending &&
+    pending?.id === focus.attachment.pending &&
+    pending.role === 'user';
+  const request = choosing ? pageQuestion(pending.content).body : body;
+  const hints = focus?.attachment?.fields;
+  const query = parseQuestion(request, hints, focus);
+  if (!query) return;
+  return async (user: ChatMessage) => {
+    const source = input ? attachedPresentation(input, user.id) : previous?.source;
+    if (!source?.attachmentId || !source.version.digest) throw Error('无法核对原附件，请重新添加演示文稿。');
+    if (input) user.presentationFiles = [source];
+    const copy = await readPresentation(source.file, presentationSnapshot(session, source), true);
+    const selected = page ?? (query.focus ? focus?.attachment?.page : undefined);
+    if (
+      selected !== undefined &&
+      (!copy.slides[selected - 1] || (choosing && !focus?.pages.includes(selected)))
+    )
+      throw Error('页码不在待核对的图表范围内，请确认页码。');
+    const metrics: Metric[] = [];
+    const series: SlideSeries[] = [];
+    for (const [index, slide] of copy.slides.entries()) {
+      const active = selected === undefined || index + 1 === selected;
+      if (active && slide.chartIssue) throw Error(slide.chartIssue);
+      for (const [chart, data] of (slide.verifiedCharts ?? []).entries()) {
+        for (const [position, item] of data.entries()) {
+          series.push(item);
+          if (active)
+            metrics.push({
+              series: item,
+              pages: item.values.map(() => index + 1),
+              position: { chart, series: position }
+            });
+        }
+      }
+    }
+    if (!metrics.length) throw Error('当前范围没有可核对的内嵌数据图表。请指定含原生图表的页面或提供原表。');
+    const fields = chartFields(series);
+    const evidence: ChartEvidence = {
+      messageId: source.attachmentId,
+      digest: source.version.digest,
+      pages: [],
+      attachment: { fields, page: selected }
+    };
+    return finishAnswer(
+      source.file,
+      metrics,
+      {},
+      parseQuestion(request, fields, focus) ?? query,
+      evidence,
+      user.id
+    );
+  };
 }
 
 /** Read a fixed snapshot only. No model call, export, or new artifact. */
@@ -295,15 +498,6 @@ export function chartQuestion(session: AgentSession, prompt: string) {
     const copy = await readPresentation(deck.file, presentationSnapshot(session, deck));
     const metrics = chartMetrics(copy);
     const evidence: ChartEvidence = { messageId: last.id, digest, pages: [] };
-    let content: string;
-    try {
-      content = resolveQuestion(metrics, prior, question, evidence);
-    } catch (error) {
-      if (!(error instanceof Error)) throw error;
-      content = error.message;
-    }
-    if (evidence.pages.length)
-      content += '\n\n依据《' + path.basename(deck.file) + '》第 ' + evidence.pages.join('、') + ' 页。';
-    return { content, evidence };
+    return finishAnswer(deck.file, metrics, prior, question, evidence);
   };
 }
