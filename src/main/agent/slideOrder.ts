@@ -166,6 +166,7 @@ export function reorderedChartSource(source: ChartSource, order: number[]): Char
   return {
     ...source,
     pageOrder: positions.every((page, i) => page === i + 1) ? undefined : positions,
+    noteEdits: source.noteEdits?.map((edit) => ({ ...edit, slide: order.indexOf(edit.slide) + 1 })),
     textEdits: source.textEdits?.map((edit) => ({ ...edit, slide: order.indexOf(edit.slide) + 1 }))
   };
 }

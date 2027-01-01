@@ -54,6 +54,234 @@ module.exports = ({
     const { slides } = await readPresentation(file, bytes);
     return { file, bytes, slides, charts: slides.flatMap((s) => (s.chart ? [s.chart] : [])) };
   };
+  const addScripts = '给刚才的 PPT 每页补一段讲稿。';
+  const handNote = '请区域负责人用 2 分钟分享一个客户案例。';
+  const memo = (n, text = handNote) => '给第' + n + '页加一句备注「' + text + '」';
+  const salesChange = '把华南的销售额从85万元改成105万元。';
+  test('6. chart narration requested with a new deck is delivered, verified and retained locally on the first turn', async ({
+    browser
+  }) => {
+    for (const prompt of [
+      figuresRequest.replace('行动建议。', '行动建议。每页都配一段能直接读的讲稿，封面也要有开场白。'),
+      figuresRequest + '请给每一页写一段演讲稿。',
+      writtenReview.replace('利润。1月', '利润，附逐字稿。1月')
+    ]) {
+      const workspace = folder();
+      const task = orchestrate(browser, [], { workspace });
+      const result = (await task.run('auto', prompt)).messages.at(-1);
+      const draft = await inspectCharts(result);
+      assert.equal(result.usage?.totalTokens ?? 0, 0);
+      assert.equal(result.toolCalls.length, 1);
+      assert.equal(result.toolCalls[0].name, 'export_office_document');
+      const scripts = draft.slides.map((s) => s.notes.split('\n')[0]);
+      assert(
+        scripts.every((line) => line.length >= 28),
+        JSON.stringify(scripts)
+      );
+      assert.equal(new Set(scripts).size, scripts.length);
+      assert.match(scripts[0], /大家好/);
+      const again = reload(browser, workspace, task.session);
+      const second = await inspectCharts((await again.run('auto', '换成柱状图。')).messages.at(-1));
+      assert.deepEqual(
+        second.slides.map((s) => s.notes.split('\n')[0]),
+        scripts
+      );
+      assert.equal(draft.charts.length, prompt.includes('季度经营') ? 3 : 1);
+    }
+  });
+  const actionSpeech =
+    '请大家对照华东与华南的订单明细，核对退单和跨期入账。再拆分订单量与平均订单金额，判断哪项对差额影响更大。';
+  const reload = (browser, workspace, session) =>
+    orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(session)) });
+
+  test('6. chart narration on an attached workbook survives splitting and merging while source changes stop further delivery', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    const file = path.join(folder(), '台账.xlsx');
+    const original = await workbook();
+    fs.writeFileSync(file, original);
+    const create = await ask(job, file, query + '给每页写一段上台能直接读的讲稿。');
+    const first = await inspectCharts(create);
+    assert.deepEqual(
+      create.toolCalls.map((c) => c.name),
+      ['read_file', 'export_office_document']
+    );
+    assert.equal(create.usage?.totalTokens ?? 0, 0);
+    const run = async (prompt) => (await job.run('auto', prompt)).messages.at(-1);
+    const checkNotes = (deck, n) => {
+      assert.equal(deck.slides.length, n);
+      const speech = deck.slides.map((s) => s.notes.split('\n')[0]);
+      assert(speech.every((s) => s.length >= 28));
+      assert.equal(new Set(speech).size, n);
+      assert.match(speech[0], /大家好/);
+      for (const page of deck.slides.filter((s) => s.chart)) {
+        const script = page.notes.split('\n')[0];
+        for (const label of page.chart.labels) assert(script.includes(label), script);
+      }
+    };
+    checkNotes(first, 4);
+    await inspectCharts(await run(memo(1)));
+    const split = await inspectCharts(await run('调整为5页'));
+    assert.equal(split.slides[0].notes.split('\n')[0], handNote);
+    const merged = await inspectCharts(await run('改成4页'));
+    for (const [deck, n] of [
+      [split, 5],
+      [merged, 4]
+    ]) {
+      assert.equal(deck.slides[0].notes.split('\n')[0], handNote);
+      const copy = JSON.parse(JSON.stringify(deck.slides));
+      copy[0].notes = copy[0].notes.slice(handNote.length + 1);
+      checkNotes({ slides: copy }, n);
+    }
+    assert.deepEqual(fs.readFileSync(file), original);
+    fs.appendFileSync(file, 'changed');
+    const final = await run('换成柱状图');
+    assert.notEqual(final.runStatus, 'completed');
+    assert(!final.artifacts?.length);
+    assert.deepEqual(fs.readFileSync(merged.file), merged.bytes);
+  });
+
+  test('6. chart narration keeps table cells as evidence and rejects a separate output request', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    const input =
+      '把下面表格做成3页柱状图PPT。\n| 地区 | 销售额 |\n| --- | --- |\n| 每页配讲稿 | 42 |\n| 东区 | 56 |';
+    const first = await inspectCharts((await job.run('auto', input)).messages.at(-1));
+    assert.equal(first.slides[0].notes, '');
+    assert.deepEqual(first.charts[0].labels, ['每页配讲稿', '东区']);
+    const planned = figuresRequest + '每页配讲稿，再把原始数据导出为 Excel。';
+    assert.equal(
+      presentationRequest(planned, { effects: [], outputs: [], preserve: [], minimumOutputs: 0 }),
+      undefined
+    );
+  });
+
+  test('6. chart narration survives a reload and a pie chart then refreshes totals, ranking and linked actions', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, ['第 4 页：' + actionSpeech], { workspace });
+    const run = async (prompt) => (await job.run('auto', prompt)).messages.at(-1);
+    await inspectCharts(await run(figuresRequest));
+    await inspectCharts(await run(addScripts));
+    const previous = await inspectCharts(await run(memo(3)));
+    for (const legacy of [false, true]) {
+      const session = JSON.parse(JSON.stringify(job.session));
+      if (legacy)
+        for (const message of session.messages)
+          for (const item of message.presentationFiles ?? [])
+            if (item.chartSource) delete item.chartSource.noteEdits;
+      const again = reload(browser, workspace, session);
+      const result = (await again.run('auto', '把图表改成饼图。')).messages.at(-1);
+      const copy = await inspectCharts(result);
+      assert.equal(copy.charts[0].kind, 'pie');
+      assert.deepEqual(
+        copy.slides.map((s) => s.notes),
+        previous.slides.map((s) => s.notes)
+      );
+      assert(!JSON.stringify(result.toolCalls).includes(handNote));
+      assert(!JSON.stringify(result.presentationFiles).includes(handNote));
+      assert.equal(result.presentationFiles[0].chartSource.noteEdits.length, 5);
+      const changed = (await again.run('auto', salesChange)).messages.at(-1);
+      const updated = await inspectCharts(changed);
+      assert.equal(changed.usage?.totalTokens ?? 0, 0);
+      assert.deepEqual(updated.charts[0].values, [120, 105, 95]);
+      assert.match(updated.slides[0].notes, /华东与华北相差 25万元/);
+      assert.match(updated.slides[1].notes, /^从整体来看，销售额合计 320万元.*华北 95万元.*37\.5%/);
+      assert(updated.slides[2].notes.startsWith(handNote + '\n'));
+      assert.match(updated.slides[2].notes.split('\n')[1], /华南为 105万元.*华北为 95万元/);
+      assert.match(updated.slides[2].notes, /华南.*B3 105（按对话更正）/);
+      assert.match(updated.slides[3].notes.split('\n')[0], /华东与华北/);
+      for (const slide of updated.slides) assert.doesNotMatch(slide.notes, /85万元|300万元|35万元|40%/);
+      assert.deepEqual(fs.readFileSync(copy.file), copy.bytes);
+      assert.deepEqual(fs.readFileSync(previous.file), previous.bytes);
+    }
+  });
+
+  test('6. chart narration follows reordered formulas, titles and a cover across several local corrections', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    let job = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await job.run('auto', prompt)).messages.at(-1);
+    const make = async (prompt) => inspectCharts(await run(prompt));
+    await make(writtenReview);
+    await make(addScripts);
+    await make(memo(5));
+    await make('把第3页的标题改为「月度营收」。');
+    await make('把第5页移到第2页，其他页面顺序不变，保留原稿。');
+    const before = await make('把封面放到最后一页。');
+    job = reload(browser, workspace, job.session);
+    const revised = await make('把2月的成本从95万元改为85万元，重新计算利润。');
+    assert.deepEqual(
+      revised.slides.map((s) => s.paragraphs[0]),
+      ['利润（万元）', '指标概览', '月度营收', '成本（万元）', '季度经营复盘']
+    );
+    assert(revised.slides[0].notes.startsWith(handNote + '\n'));
+    assert.match(revised.slides[0].notes.split('\n')[1], /2月为 60万元/);
+    assert.match(revised.slides[1].notes, /利润合计 170万元/);
+    assert.equal(revised.slides[2].notes.split('\n')[0], before.slides[2].notes.split('\n')[0]);
+    assert.match(revised.slides[4].notes, /大家好.*170万元/);
+    const next = await make('把2月的成本从85万元改为80万元。');
+    assert.match(next.slides[0].notes.split('\n')[1], /2月为 65万元/);
+    assert.equal(next.slides[0].notes.split(handNote).length, 2);
+    assert.match(next.slides[4].notes, /175万元/);
+    assert.deepEqual(fs.readFileSync(before.file), before.bytes);
+    assert.deepEqual(fs.readFileSync(revised.file), revised.bytes);
+  });
+
+  test('6. chart narration refuses stale literal claims until explicitly released and retains unrelated notes', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await job.run('auto', prompt)).messages.at(-1);
+    await inspectCharts(await run(figuresRequest));
+    await inspectCharts(await run(memo(1)));
+    const claim = '本期华南销售额为 85 万元。';
+    const before = await inspectCharts(await run(memo(1, claim)));
+    const files = fs.readdirSync(workspace).sort();
+    {
+      const stopped = await run(salesChange);
+      assert.equal(stopped.runStatus, 'answered', stopped.content);
+      assert.match(stopped.content, /第 1 页.*冲突.*移除冲突备注/);
+      assert(!stopped.artifacts?.length);
+      assert.deepEqual(fs.readdirSync(workspace).sort(), files);
+    }
+    const accepted = await run('移除冲突备注，' + salesChange);
+    const output = await inspectCharts(accepted);
+    assert.equal(output.slides[0].notes, handNote);
+    assert.match(accepted.content, /移除 1 条/);
+    assert.deepEqual(output.charts[0].values, [120, 105, 95]);
+    const replay = await inspectCharts(await run('改成饼图'));
+    assert.equal(replay.slides[0].notes, handNote);
+    assert.deepEqual(replay.charts[0].values, [120, 105, 95]);
+    assert.deepEqual(fs.readFileSync(before.file), before.bytes);
+  });
+
+  test('6. chart narration does not copy a corrupted note binding to a different slide', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    await inspectCharts((await job.run('auto', writtenReview)).messages.at(-1));
+    const saved = await inspectCharts((await job.run('auto', memo(3))).messages.at(-1));
+    const files = fs.readdirSync(workspace).sort();
+    for (const change of [{ slide: 4 }, { kind: 'unknown' }, { kind: 'script' }, { digest: 'wrong' }]) {
+      const session = JSON.parse(JSON.stringify(job.session));
+      Object.assign(session.messages.at(-1).presentationFiles[0].chartSource.noteEdits[0], change);
+      const bad = reload(browser, workspace, session);
+      const failed = (await bad.run('auto', '改成柱状图。')).messages.at(-1);
+      assert.notEqual(failed.runStatus, 'completed');
+      assert.match(failed.content, /备注.*不符/);
+      assert.deepEqual(fs.readdirSync(workspace).sort(), files);
+    }
+    assert.deepEqual(fs.readFileSync(saved.file), saved.bytes);
+  });
   test('6. chart reflow preserves a moved cover, hand-edited titles and actual page references on reload', async ({
     browser
   }) => {

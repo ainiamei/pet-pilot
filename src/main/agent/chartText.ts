@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
-import type { ChartSource, ChartTextEdit, SlideDeck } from '../../shared/presentation';
+import type { ChartNoteEdit, ChartSource, ChartTextEdit, SlideDeck } from '../../shared/presentation';
+import { restoreChartNarration } from './chartNarration';
 import { presentationLineCount } from '../export/presentationLines';
 import { ChartCorrectionIssue } from './chartCorrections';
 import type { chartOutline } from './presentationTables';
@@ -9,6 +10,8 @@ import { rewriteFacts } from './rewriteIntegrity';
 export interface ChartTextRevision {
   sourceId: string;
   edits: ChartTextEdit[];
+  notes: (deck: SlideDeck) => ChartNoteEdit[];
+  dropNotes: boolean;
   pageOrder?: number[];
   load: () => Promise<SlideDeck>;
 }
@@ -191,5 +194,6 @@ export async function restoreChartText(revision: ChartTextRevision, draft: Chart
       revised: hash(text)
     });
   }
-  return { edits: retained.length ? retained : undefined, order };
+  const narration = restoreChartNarration(revision, deck, draft, destination, order);
+  return { edits: retained.length ? retained : undefined, order, narration };
 }

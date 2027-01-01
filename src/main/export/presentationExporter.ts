@@ -126,10 +126,19 @@ export async function writePresentation(options: {
   presentationDesign?: PresentationDesign;
   series?: Array<SlideSeries | undefined>;
   pageOrder?: readonly number[];
+  chartNotes?: ReadonlyMap<number, string>;
   signal?: AbortSignal;
 }): Promise<number> {
   const title = options.title.trim() || '演示文稿';
   const sections = validateSections(options.slides, options.markdown, title);
+  const coverNotes = options.chartNotes?.get(1) ?? options.coverNotes;
+  for (const [page, notes] of options.chartNotes ?? []) {
+    if (!options.series || !Number.isInteger(page) || page < 1 || page > sections.length + 1 || !notes.trim())
+      throw Error('图表备注的页码已变化，未导出。');
+    if (page === 1) continue;
+    const section = sections[page - 2];
+    section.notes = [notes, section.notes].filter(Boolean).join('\n');
+  }
   if (!sections.length) throw new Error('没有可导出为 PowerPoint 的正文。');
   if (options.exclusive && /^(?:封面页?|cover(?: slide| page)?|title slide)$/iu.test(sections[0].title))
     throw new Error('封面会自动生成。请将封面信息放在 title、subtitle 中，slides 从第一张正文页开始。');
@@ -173,7 +182,7 @@ export async function writePresentation(options: {
     process.platform === 'win32' ? 'Microsoft YaHei' : 'Noto Sans CJK SC';
   const design = options.presentationDesign ?? designForBrief(title, !!(options.series || options.charts?.length));
   const palette = paletteFor(design);
-  const deck = composePresentation(title, options.subtitle?.trim(), pages, design, fontFace, undefined, undefined, options.coverNotes);
+  const deck = composePresentation(title, options.subtitle?.trim(), pages, design, fontFace, undefined, undefined, coverNotes);
 
   for (const chart of options.charts ?? []) {
     const slide = deck.addSlide();
@@ -200,7 +209,7 @@ export async function writePresentation(options: {
     const inspection = await inspectOfficeDelivery(staging);
     const order = options.pageOrder ?? Array.from({ length: pages.length + 1 }, (_, i) => i + 1);
     await verifyPresentationPages(staging, order.map((original, i) => {
-      if (original === 1) return { text: [title, options.subtitle?.trim() || ''], notes: options.coverNotes };
+      if (original === 1) return { text: [title, options.subtitle?.trim() || ''], notes: coverNotes };
       const page = pages[original - 2];
       return {
         text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(i + 1).padStart(2, '0')],

@@ -1087,7 +1087,7 @@ async function verifyInlineFigures(workbench, read, timeoutMs) {
     timeoutMs
   });
   if (!delivered(revised)) throw Error('inline_figures_missing_revision');
-  const readback = async (bytes, kind) => {
+  const readback = async (bytes, kind, corrected = false) => {
     const deck = await contents(bytes);
     const archive = await JSZip.loadAsync(bytes, { checkCRC32: true });
     const charts = archive.file(/^ppt\/charts\/chart\d+\.xml$/u);
@@ -1110,18 +1110,18 @@ async function verifyInlineFigures(workbench, read, timeoutMs) {
         .map((c) => c.textContent)
         .join('|');
     const labels = '华东|华南|华北',
-      values = '120|85|95';
+      values = corrected ? '120|105|95' : '120|85|95';
     const overview = deck[1].paragraphs.join(' ');
     return {
       accurate:
         deck[0].paragraphs[0] === '区域销售复盘' &&
-        /销售额合计\s*300\s*万元/u.test(overview) &&
-        /35\s*万元/u.test(overview) &&
-        /华东.*40%/u.test(overview) &&
+        (corrected ? /销售额合计\s*320\s*万元/u : /销售额合计\s*300\s*万元/u).test(overview) &&
+        (corrected ? /25\s*万元/u : /35\s*万元/u).test(overview) &&
+        (corrected ? /华东.*37\.5%/u : /华东.*40%/u).test(overview) &&
         /销售额.*万元/u.test(deck[2].paragraphs[0]) &&
         deck[2].notes.includes('华南') &&
         /建议/u.test(deck[3].paragraphs[0]) &&
-        deck[3].paragraphs.join('').includes('华南'),
+        deck[3].paragraphs.join('').includes(corrected ? '华北' : '华南'),
       editable:
         nodes(chart, kind).length === 1 &&
         (kind !== 'barChart' || nodes(chart, 'barDir')[0].getAttribute('val') === 'col') &&
@@ -1141,7 +1141,71 @@ async function verifyInlineFigures(workbench, read, timeoutMs) {
     throw Error('inline_figure_narration_delivery');
   const edited = await read(reply.artifacts[0]);
   const scripts = (await contents(edited)).map((page) => speakerText(page).split('\n')[0]);
+  const memo = '请区域负责人用 2 分钟分享一个客户案例。';
+  const annotated = await continuePresentation(
+    workbench,
+    reply,
+    '给第3页加一句备注「' + memo + '」',
+    timeoutMs
+  );
+  if (
+    annotated.status !== 'completed' ||
+    annotated.artifacts.length !== 1 ||
+    annotated.bundled ||
+    annotated.checkpoint
+  )
+    throw Error('inline_figure_narration_note');
+  const pinned = await read(annotated.artifacts[0]);
+  const changed = await continuePresentation(workbench, annotated, '换成柱状图。', timeoutMs);
+  if (!delivered(changed)) throw Error('inline_figure_narration_rebuild');
+  const rebuilt = await read(changed.artifacts[0]);
+  const preserved = (await contents(rebuilt)).map(speakerText);
+  const prior = (await contents(pinned)).map(speakerText);
+  const fix = await continuePresentation(
+    workbench,
+    changed,
+    '把华南的销售额从85万元改成105万元。',
+    timeoutMs
+  );
+  if (!delivered(fix)) throw Error('inline_figure_narration_correction');
+  const correction = await read(fix.artifacts[0]);
+  const proof = await readback(correction, 'barChart', true);
+  const corrected = (await contents(correction)).map(speakerText);
+  const direct = await sendFromComposer(
+    workbench,
+    '给管理层做一份 4 页的区域销售复盘 PPT，包含可编辑柱状图、总销售额和行动建议。每页都配一段能直接读的讲稿，封面也要有开场白。各区销售额：华东 120 万元，华南 85 万元，华北 95 万元。',
+    'auto'
+  );
+  if (!delivered(direct)) throw Error('inline_figure_first_turn_narration');
+  const first = await read(direct.artifacts[0]);
+  const directEvidence = await readback(first, 'barChart');
+  const firstScripts = (await contents(first)).map((p) => speakerText(p).split('\n')[0]);
   return {
+    inlineFigureFirstTurnSpeech:
+      directEvidence.editable &&
+      directEvidence.accurate &&
+      firstScripts.every((s) => s.length >= 28) &&
+      new Set(firstScripts).size === 4 &&
+      firstScripts[0].includes('大家好') &&
+      firstScripts[2].includes('华南为 85万元'),
+    inlineFigureNotePreservation:
+      (await readback(rebuilt, 'barChart')).editable &&
+      prior[2].startsWith(memo + '\n' + scripts[2]) &&
+      JSON.stringify(prior) === JSON.stringify(preserved) &&
+      new Set([reply, annotated, changed, fix].map((r) => r.artifacts[0])).size === 4 &&
+      edited.equals(await read(reply.artifacts[0])) &&
+      pinned.equals(await read(annotated.artifacts[0])) &&
+      rebuilt.equals(await read(changed.artifacts[0])),
+    inlineFigureNoteCorrection:
+      proof.accurate &&
+      proof.editable &&
+      /华东与华北相差 25万元/u.test(corrected[0]) &&
+      /合计 320万元.*华北 95万元.*37\.5%/u.test(corrected[1].split('\n')[0]) &&
+      corrected[2].startsWith(memo + '\n') &&
+      /华南为 105万元.*华北为 95万元/u.test(corrected[2].split('\n')[1]) &&
+      /华南.*B3 105（按对话更正）/u.test(corrected[2]) &&
+      /华东与华北/u.test(corrected[3].split('\n')[0]) &&
+      corrected.every((s) => !/85万元|300万元|35万元|40%/u.test(s)),
     inlineFigureTotals: a.accurate && b.accurate,
     inlineFigureWorkbook: a.editable && b.editable,
     inlineFigureNarration:

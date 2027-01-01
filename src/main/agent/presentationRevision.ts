@@ -30,6 +30,7 @@ import { presentationFacts } from './presentationFacts';
 import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
 import type { LLMStreamResult } from './modelRouter';
 import { revisedChartSource } from './chartText';
+import { chartNoteHistory, noteBinding } from './chartNarration';
 import { structureEdit, resolveStructure, type StructureEdit } from './slideStructureEdit';
 import { reorderedChartSource, resolveSlideOrder, slideOrderEdit, type SlideOrderEdit } from './slideOrder';
 
@@ -660,7 +661,16 @@ export class PresentationRevision {
       }
       if (!narration.size) throw Error('指定备注已存在，未重复写入。');
       this.changed = [...narration.keys()].sort((a, b) => a - b);
-      this.chartSource = source.chartSource;
+      if (source.chartSource)
+        this.chartSource = {
+          ...source.chartSource,
+          noteEdits: [
+            ...Array.from(narration, ([slide, text]) =>
+              noteBinding(slide, text, instruction.literal ? 'literal' : 'script')
+            ),
+            ...chartNoteHistory(this.session, source, deck)
+          ]
+        };
     } else if (sequence) {
       this.sequence = sequence;
       this.changed = sequence.changed;

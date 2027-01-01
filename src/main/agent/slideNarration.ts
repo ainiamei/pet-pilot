@@ -82,7 +82,7 @@ function chartSpeech(series: SlideSeries) {
   return intro + details + '。其中' + labels[peak] + '处在最高位，' + labels[trough] + '处在最低位。';
 }
 
-function reportSpeech(page: Slide, opening: boolean, charts: SlideSeries[]) {
+export function reportSpeech(page: Slide, opening: boolean, charts: SlideSeries[]) {
   const { title, bullets } = page;
   if (charts.length) return charts.length === 1 ? chartSpeech(charts[0]) : undefined;
   // Preserve the verified slide's own qualifiers, including "约", units and
@@ -100,15 +100,8 @@ function reportSpeech(page: Slide, opening: boolean, charts: SlideSeries[]) {
   );
 }
 
-/** Only visible copy and verified chart values may enter the writer. Old
- * notes (which can include private source references) stay in the document. */
-export function narrationPages(deck: SlideDeck, edit: NarrationEdit, report: boolean) {
-  const cover = deck.slides.findIndex((s) => s.editing?.cover);
-  const opening = cover >= 0 ? cover : 0;
-  const target = edit.target === 'cover' ? opening + 1 : edit.target;
-  const pages = new Map<number, Slide & { opening?: boolean }>();
-  const scripts = new Map<number, string>();
-  const copy = deck.slides.map((s, i) => {
+export function narrationCopy(deck: SlideDeck) {
+  return deck.slides.map((s, i) => {
     const lines = s.paragraphs.map((s) => s.trim());
     const titleIndex = (s.editing?.title ?? 1) - 1;
     const title = lines[titleIndex] ?? '';
@@ -121,6 +114,17 @@ export function narrationPages(deck: SlideDeck, edit: NarrationEdit, report: boo
     );
     return { title, bullets };
   });
+}
+
+/** Only visible copy and verified chart values may enter the writer. Old
+ * notes (which can include private source references) stay in the document. */
+export function narrationPages(deck: SlideDeck, edit: NarrationEdit, report: boolean) {
+  const cover = deck.slides.findIndex((s) => s.editing?.cover);
+  const opening = cover >= 0 ? cover : 0;
+  const target = edit.target === 'cover' ? opening + 1 : edit.target;
+  const pages = new Map<number, Slide & { opening?: boolean }>();
+  const scripts = new Map<number, string>();
+  const copy = narrationCopy(deck);
   for (const [i, s] of deck.slides.entries()) {
     if (target !== 'all' && target !== i + 1) continue;
     const { title, bullets } = copy[i];

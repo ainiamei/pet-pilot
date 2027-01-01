@@ -295,6 +295,7 @@ export async function exportMarkdownDocument(params: {
   presentationDesign?: import('../../shared/presentation').PresentationDesign;
   series?: Array<import('../../shared/presentation').SlideSeries | undefined>;
   pageOrder?: readonly number[];
+  chartNotes?: ReadonlyMap<number, string>;
   charts?: ReportChart[];
   outputPath: string;
   signal?: AbortSignal;

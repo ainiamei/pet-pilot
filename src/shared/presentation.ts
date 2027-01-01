@@ -64,6 +64,14 @@ export interface ChartTextEdit {
   revised: string;
 }
 
+/** The actual text stays in the pinned PPTX. Entries for one page are in
+ * speaker-notes order, newest first, before the automatic source references. */
+export interface ChartNoteEdit {
+  slide: number;
+  digest: string;
+  kind: 'literal' | 'script';
+}
+
 /** Keep the input identity, never a second copy of a private table or a path from model text. */
 export interface ChartSource {
   design?: PresentationDesign;
@@ -75,6 +83,7 @@ export interface ChartSource {
   instruction?: { messageId: string; digest: string };
   corrections?: ChartCorrectionRef[];
   textEdits?: ChartTextEdit[];
+  noteEdits?: ChartNoteEdit[];
   /** Original one-based chart deck pages, in the user's current order. */
   pageOrder?: number[];
   fieldHints?: string[];

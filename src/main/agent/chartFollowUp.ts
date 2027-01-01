@@ -13,6 +13,7 @@ import { chartWindow } from './chartWindow';
 import { tableSource as answerTable } from './chatTableExport';
 import { chatTableInput, type PresentationSources, type SourceRequest } from './presentationSources';
 import { pageCount } from './presentationTurn';
+import { chartNoteHistory } from './chartNarration';
 import { assertTaskPath } from './taskPath';
 
 function digest(value: string) {
@@ -64,6 +65,7 @@ export function rememberChart(
     instruction,
     corrections,
     textEdits: materials.textEdits,
+    noteEdits: materials.noteEdits ?? [],
     pageOrder: materials.pageOrder,
     fieldHints: chartFields(materials.series)
   };
@@ -141,7 +143,7 @@ function chartEdit(prompt: string) {
 
 // A reset only applies to a complete chart command and never alters earlier copies.
 function chartCommand(prompt: string) {
-  return prompt.replace(/^\s*恢复自动文案\s*[,，]\s*/u, '');
+  return prompt.replace(/^(?:\s*(?:恢复自动文案|移除冲突备注)\s*[,，]\s*){1,2}/u, '');
 }
 
 /** Only follow a contiguous chain of grounded replies in this chat. An
@@ -182,7 +184,11 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
   const delivery = chartDelivery(session);
   if (!delivery) return;
   const { last, deck, prior } = delivery;
-  const command = prior.textEdits?.length ? chartCommand(prompt) : prompt;
+  const command = chartCommand(prompt);
+  const prefix = prompt.slice(0, prompt.length - command.length);
+  const resetText = prefix.includes('恢复自动文案');
+  const dropNotes = prefix.includes('移除冲突备注');
+  if ((resetText && !prior.textEdits?.length) || (dropNotes && prior.noteEdits?.length === 0)) return;
   const current = chartCorrection(command);
   if (
     current &&
@@ -234,10 +240,12 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       chart: edit.chart ?? chart,
       review: prior.review,
       chartText:
-        prior.pageOrder || (prior.textEdits?.length && command === prompt)
+        prior.pageOrder || (prior.textEdits?.length && !resetText) || prior.noteEdits?.length !== 0
           ? {
               sourceId: last.id,
-              edits: command === prompt ? (prior.textEdits ?? []) : [],
+              edits: resetText ? [] : (prior.textEdits ?? []),
+              notes: (contents) => chartNoteHistory(session, deck, contents),
+              dropNotes,
               pageOrder: prior.pageOrder,
               load: () => readPresentation(deck.file, presentationSnapshot(session, deck))
             }

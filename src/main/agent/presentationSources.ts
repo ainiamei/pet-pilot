@@ -7,6 +7,7 @@ import type { ChatMessage } from '../../shared/types';
 import { noOmissions } from './presentationCoverage';
 import { inlineFigures, type FigureBrief } from './inlineFigures';
 import type { ChartTextRevision } from './chartText';
+import { speechRequest } from './presentationSpeech';
 import type { CorrectionPlan } from './chartCorrections';
 import { reviewIntent } from './metricReview';
 import { extractChartWindow } from './chartWindow';
@@ -33,6 +34,7 @@ export interface DocumentSource {
 
 export interface SourceRequest {
   files: string[];
+  chartSpeech?: boolean;
   figures?: FigureBrief;
   chartText?: ChartTextRevision;
   review?: ChartSource['review'];
@@ -58,7 +60,7 @@ export interface SourceRequest {
 export function chatTableInput(
   prompt: string,
   previous?: ChatMessage
-): { command: string; chat: string | ChatMessage; figures?: FigureBrief } | undefined {
+): { command: string; chat: string | ChatMessage; figures?: FigureBrief; chartSpeech?: boolean } | undefined {
   if (prompt.length > 120000) return;
   const start = prompt.search(/\r?\n[ \t]*\|[^\r\n]+\|\s*\r?\n[ \t]*\|[ \t:-]*-[- :|]*\|/u);
   if (start > 0) {
@@ -78,6 +80,13 @@ export function chatTableInput(
     /(?:上面|上述|上条|上一条|上次|刚才|刚刚|这张|这个)(?:回复|回答)?(?:中|里)?的?\s*(?:表格?|数据表)/u;
   if (previous && previousTable.test(prompt) && !/附件|文件|读取|工作表/u.test(prompt))
     return { command: prompt.replace(previousTable, '表格'), chat: previous };
+  // Markdown and pasted spreadsheet cells above are evidence, never delivery
+  // instructions. Only split narration clauses out of a short inline brief.
+  const speech = prompt.length <= 1800 && speechRequest(prompt);
+  if (speech) {
+    const figures = inlineFigures(speech.body.replace(/[,，。；;!！]\s*(?=[,，。；;!！])/gu, ''));
+    if (figures) return { ...figures, chat: prompt, chartSpeech: true };
+  }
   return inlineFigures(prompt);
 }
 
@@ -265,6 +274,9 @@ export class PresentationSources {
   pageOrder?: number[];
   correctedCells?: string[];
   textEdits?: ChartSource['textEdits'];
+  noteEdits?: ChartSource['noteEdits'];
+  // In creation order, merged at export so private notes never enter tool arguments.
+  chartNotes?: ReadonlyMap<number, string>;
   singleTable = false;
   private total = 0;
   constructor(

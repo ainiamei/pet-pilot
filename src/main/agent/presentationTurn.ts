@@ -13,6 +13,7 @@ import { presentationLineCount } from '../export/presentationLines';
 import { presentationNotes, previousPresentationNotes } from './presentationNotes';
 import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
 import { restoreChartText } from './chartText';
+import { newChartNarration } from './chartNarration';
 import { chartInputs, chartOutline, verifyChartLocks } from './presentationTables';
 import { outlineDocuments } from './presentationOutline';
 import { containsMemorySecret } from '../memory/memoryEngine';
@@ -345,10 +346,15 @@ export function presentationRequest(
   const notes = pasted ?? (attachments.length ? undefined : answer);
   const input = (notes?.instruction ?? data?.command ?? prompt).normalize('NFKC').trim();
   if (input.length > 1800 || !presentation.test(input)) return;
-  const material =
-    attachments.length || data || notes
+  const narration = !notes && (data || attachments.length) ? speechRequest(input) : undefined;
+  const withNarration = narration && documentInputs(narration.body, attachments, data?.chat, data?.figures);
+  const material = withNarration?.sources.chart
+    ? withNarration
+    : attachments.length || data || notes
       ? documentInputs(input, attachments, data?.chat, data?.figures, notes?.document)
       : undefined;
+  if (material?.sources.chart && (data?.chartSpeech || withNarration?.sources.chart))
+    material.sources.chartSpeech = true;
   if ((attachments.length || data || notes) && !material) return;
   const text = material?.command ?? input;
   if (
@@ -1224,13 +1230,23 @@ export class PresentationTurn {
         const draft = chartOutline(tables, materials.request, count);
         const charts = draft.slides.filter((slide) => slide.chart).length;
         draft.subtitle ??= charts + ' 张图表  /  ' + draft.points + ' 个数据点';
+        let noteSummary = '';
         if (materials.request.chartText) {
           progress('正在核对原稿的页序和文字，更新相关数值…');
           const restored = await restoreChartText(materials.request.chartText, draft);
           materials.textEdits = restored.edits;
           materials.pageOrder = restored.order;
+          materials.noteEdits = restored.narration.edits;
+          materials.chartNotes = restored.narration.prefixes;
+          noteSummary = restored.narration.summary;
           materials.verify();
           verifyChartLocks(draft, materials.request.locks);
+        } else if (materials.request.chartSpeech) {
+          progress('正在为封面和每页图表核对讲稿、数值和单位…');
+          const narration = newChartNarration(draft);
+          materials.noteEdits = narration.edits;
+          materials.chartNotes = narration.prefixes;
+          noteSummary = '已为 ' + narration.prefixes.size + ' 页配好讲稿，可在预览中展开「备注」。';
         }
         materials.correctedCells = draft.correctedCells;
         materials.singleTable = tables.length === 1 && tables[0].tables.length === 1;
@@ -1241,6 +1257,7 @@ export class PresentationTurn {
           (materials.request.revision ? '已另存新稿，原稿已保留。' : '') +
           (materials.pageOrder ? '已按调整后的页序核对图表和封面。' : '') +
           (materials.textEdits?.length ? '已保留 ' + materials.textEdits.length + ' 处手动修改。' : '') +
+          noteSummary +
           draft.selectionSummary +
           (draft.recalculated ? '已在本机重算 ' + draft.recalculated + ' 个图表公式单元格。' : '') +
           '已核对 ' +
