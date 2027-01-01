@@ -960,6 +960,196 @@ module.exports = ({
 
   const figuresRequest =
     '给管理层做一份 4 页的区域销售复盘 PPT，包含可编辑柱状图、总销售额和行动建议。各区销售额：华东 120 万元，华南 85 万元，华北 95 万元。';
+  const writtenReview =
+    '请做一份 5 页的季度经营复盘 PPT，用折线图，利润=收入-成本，汇总收入、成本和利润。1月收入120万元，成本80万元；2月收入145万元，成本95万元；3月收入180万元，成本110万元。';
+  test('6. spoken data rows create real series and formulas, survive a reload and recalculate only the revised copy', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const reply = (await task.run('auto', writtenReview)).messages.at(-1);
+    const deck = await inspectCharts(reply);
+    assert.deepEqual(
+      reply.toolCalls.map((call) => call.name),
+      ['export_office_document']
+    );
+    assert.equal(reply.usage?.totalTokens ?? 0, 0);
+    assert.equal(deck.slides.length, 5);
+    assert.equal(deck.slides[0].paragraphs[0], '季度经营复盘');
+    assert.match(
+      deck.slides[1].paragraphs.join(' '),
+      /收入合计\s*445万元.*成本合计\s*285万元.*利润合计\s*160万元/
+    );
+    assert.deepEqual(
+      deck.charts.map((c) => c.values),
+      [
+        [120, 145, 180],
+        [80, 95, 110],
+        [40, 50, 70]
+      ]
+    );
+    for (const chart of deck.charts) {
+      assert.equal(chart.kind, 'line');
+      assert.deepEqual(chart.labels, ['1月', '2月', '3月']);
+    }
+    assert.match(deck.slides[4].notes, /2月.*50/);
+    const zip = await JSZip.loadAsync(deck.bytes);
+    assert.equal(Object.keys(zip.files).filter((name) => name.endsWith('.xlsx')).length, 3);
+    const session = JSON.parse(JSON.stringify(task.session));
+    const reopened = orchestrate(browser, [], { workspace, session });
+    const corrected = await inspectCharts(
+      (await reopened.run('auto', '把2月的成本从95万元改为85万元，重新计算利润。')).messages.at(-1)
+    );
+    assert.deepEqual(
+      corrected.charts.map((c) => c.values),
+      [
+        [120, 145, 180],
+        [80, 85, 110],
+        [40, 60, 70]
+      ]
+    );
+    assert.match(corrected.slides[1].paragraphs.join(' '), /成本合计\s*275万元.*利润合计\s*170万元/);
+    assert(fs.readFileSync(deck.file).equals(deck.bytes));
+    const stale = JSON.parse(JSON.stringify(task.session));
+    stale.messages[0].content = stale.messages[0].content.replace('145', '150');
+    const rejected = await orchestrate(browser, [], { workspace, session: stale }).run('auto', '换成柱状图');
+    assert(!rejected.messages.at(-1).artifacts?.length);
+  });
+  test('6. spoken data rows align by field name, retain units and do not average rates', async ({
+    browser
+  }) => {
+    for (const [prompt, expected, overview] of [
+      [
+        '做一份 4 页的项目进度 PPT，用柱状图。设计组：已完成12项，待处理3项；研发组：待处理6项，已完成9项；测试组：已完成8项，待处理0项。',
+        [
+          [12, 9, 8],
+          [3, 6, 0]
+        ],
+        /已完成.*12项/
+      ],
+      [
+        '帮我做一份 5 页的渠道转化 PPT，用柱状图，转化率=成交数/咨询数，给出整体转化率。线上：咨询数200人，成交数50人；门店：咨询数80人，成交数40人。',
+        [
+          [200, 80],
+          [50, 40],
+          [0.25, 0.5]
+        ],
+        /整体转化率\s*32\.14%/
+      ],
+      [
+        '华东：时长 1.5 小时，完成率 80%；华南：时长 2 小时，完成率 95%。把这些数据做成4页的服务质量PPT，画柱状图。',
+        [
+          [1.5, 2],
+          [0.8, 0.95]
+        ],
+        /时长.*小时/
+      ],
+      [
+        '做一份4页的经营对比PPT，柱状图。华东收入1,200万元、利润-20.5万元；华南收入980万元、利润0万元。',
+        [
+          [1200, 980],
+          [-20.5, 0]
+        ],
+        /收入.*万元/
+      ]
+    ]) {
+      const result = (
+        await orchestrate(browser, [], { workspace: folder() }).run('auto', prompt)
+      ).messages.at(-1);
+      const deck = await inspectCharts(result);
+      assert.deepEqual(
+        deck.charts.map((c) => c.values),
+        expected
+      );
+      assert(deck.charts.every((c) => c.kind === 'column'));
+      assert.match(deck.slides[1].paragraphs.join(' '), overview);
+    }
+  });
+  test('6. spoken data rows can surround a brief or precede calculations without needing a table or chart keyword', async ({
+    browser
+  }) => {
+    for (const brief of [
+      '帮我做一个5页的产能汇报PPT。1月产量40件，返工量5件，2月产量60件，返工量3件。合格量=产量-返工量，汇总合格量。',
+      '帮我做一个5页的产能汇报PPT，用折线图。产量：1月40件，2月60件；返工量：2月3件，1月5件。合格量=产量-返工量，汇总合格量。',
+      '离线做一份 5 页的产能汇报 PPT，合格量=产量-返工量，汇总合格量，数据如下：\n1月：产量40件，返工量5件\n2月：返工量3件，产量60件',
+      '1月：产量40件、返工量5件；2月：产量60件、返工量3件。帮我做一个5页的产能汇报PPT，画折线图，合格量=产量-返工量，汇总合格量。'
+    ]) {
+      const job = orchestrate(browser, [], { workspace: folder() });
+      const message = (await job.run('auto', brief)).messages.at(-1);
+      const deck = await inspectCharts(message);
+      assert.equal(deck.slides[0].paragraphs[0], '产能汇报');
+      assert(deck.charts.every((chart) => chart.kind === 'line'));
+      assert.deepEqual(
+        deck.charts.map((chart) => chart.values),
+        [
+          [40, 60],
+          [5, 3],
+          [35, 57]
+        ]
+      );
+      assert.match(deck.slides[1].paragraphs.join(' '), /合格量合计\s*92件/);
+    }
+  });
+  test('6. spoken data rows keep a category on either side of a comma-delimited instruction', async ({
+    browser
+  }) => {
+    for (const prompt of [
+      '做一份4页的交付PPT，画柱状图，甲组：已完成12项，未完成2项；乙组：已完成6项，未完成5项；丙组：已完成9项，未完成8项。',
+      '甲组：已完成12项，未完成2项；乙组：已完成6项，未完成5项；丙组：已完成9项，未完成8项，做成4页的交付PPT，画柱状图。',
+      '做一份四页的交付PPT，甲组：已完成12项，未完成2项；乙组：已完成6项，未完成5项；丙组：已完成9项，未完成8项，画柱状图。'
+    ]) {
+      const result = (
+        await orchestrate(browser, [], { workspace: folder() }).run('auto', prompt)
+      ).messages.at(-1);
+      const deck = await inspectCharts(result);
+      assert.deepEqual(
+        deck.charts.map((chart) => chart.values),
+        [
+          [12, 6, 9],
+          [2, 5, 8]
+        ],
+        prompt
+      );
+    }
+  });
+  test('6. spoken data rows never drop ambiguous or partial input and never absorb another action', async ({
+    browser
+  }) => {
+    for (const [rows, problem] of [
+      ['1月收入10元；2月收入20元，支出5元；3月收入20元，支出15元', /首组|缺少/],
+      ['1月收入12元，支出6元；2月收入9元', /缺少.*支出/],
+      ['1月收入12元，支出6元；2月收入9元，收入8元', /重复/],
+      ['1月收入12元，支出6元；1月收入9元，支出8元', /重复/],
+      ['1月收入12元，支出6元；2月收入9万元，支出5元', /单位/],
+      ['1月收入12元，支出6元；2月收入约9元，支出5元', /明确/],
+      ['1月收入12元，支出6元；2月收入待核对，支出5元', /明确/],
+      ['华东收入10元，成本5元；华南收入10元，成本7元；华中收入待定，成本未知', /华中.*明确/],
+      ['收入：1月12元、2月13元；支出：1月8元、3月7元', /缺少|不一致/],
+      ['收入：1月12元、2月13元；支出：1月8元、1月7元', /重复/],
+      ['收入：1月12元、2月13元；3月：收入8元、支出7元', /混用|不一致/],
+      ['甲：人数10人、工时5小时；合计：人数10人、工时5小时', /汇总/]
+    ]) {
+      const workspace = folder();
+      const prompt = '做一份4页汇报PPT，使用柱状图。' + rows + '。';
+      const result = (await orchestrate(browser, [], { workspace }).run('auto', prompt)).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed', prompt);
+      assert.match(result.content, problem, prompt);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+    const req = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
+    for (const extra of [
+      '再发给同事',
+      '生成另一个Excel',
+      '另存为 PDF',
+      '只写大纲',
+      '按利润排序',
+      '预测下月收入',
+      '打开刚才的文件',
+      '不要做图表'
+    ]) {
+      assert.equal(presentationRequest(writtenReview + extra, req), undefined, extra);
+    }
+  });
   test('6. spoken category figures become an editable presentation with a checked sum and scoped recommendations', async ({
     browser
   }) => {

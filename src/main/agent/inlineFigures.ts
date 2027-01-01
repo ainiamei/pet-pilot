@@ -3,18 +3,22 @@ import { chartValue } from '../../shared/slideSeries';
 import { metricAtEnd } from './presentationFacts';
 import type { WorkbookSheet } from '../export/spreadsheetWorkbook';
 
-export interface FigureBrief {
-  title?: string;
+interface FigureColumn {
   metric: string;
   unit?: string;
   entries: string[];
-  includeActions?: boolean;
 }
 
+export type FigureBrief = (FigureColumn | { records: string[] }) & {
+  title?: string;
+  includeActions?: boolean;
+};
+
 const unitName =
-  /^(?:%|万|亿|[千百十万亿]?(?:元|美元|欧元|港元|日元|人民币|人|人次|件|台|个|份|单|笔|次|套|台次|户|家|箱|张|辆|册|吨|公斤|千克|克|米|公里|平方米|小时|分钟|秒|升|度|千瓦时)|kg|km|GB|MB|ms|USD|CNY)$/u;
+  /^(?:%|万|亿|[千百十万亿]?(?:元|美元|欧元|港元|日元|人民币|人|人次|件|项|台|个|份|单|笔|次|套|台次|户|家|箱|张|辆|册|吨|公斤|千克|克|米|公里|平方米|小时|分钟|秒|升|度|千瓦时)|kg|km|GB|MB|ms|USD|CNY)$/u;
 
 const chartWord = /(?:柱状|柱形|折线|曲线|饼状|饼)图|图表/u;
+const deckWord = /pptx?|演示文稿|幻灯片|powerpoint/iu;
 const numericList =
   /^([\p{L}\p{N} ·_-]{1,28}?)(?:\s*\(([^()]{1,10})\))?\s*(?::|分别为|分别是)\s*([^。!?？|]{3,1300})$/u;
 
@@ -96,41 +100,102 @@ function comparisonBrief(prompt: string) {
   return { command, chat: prompt, figures };
 }
 
+function subjectTitle(command: string) {
+  const topic =
+    /(?:制作|做成?|生成|准备|创建|写)\s*(?:一[份个套])?\s*([\p{L}\p{N} ·_-]{1,48}?)\s*(?:PPTX?|演示文稿|幻灯片|PowerPoint)/iu.exec(
+      command
+    )?.[1];
+  return (
+    topic
+      ?.trim()
+      .replace(/^(?:[\d一二两三四五六七八九十]+\s*页)?\s*的?\s*(?:可编辑的?)?\s*/u, '')
+      .trim() || undefined
+  );
+}
+
+const otherRequest =
+  /发送|发给|提交|再做|另存|导出|上传|打开|删除|生成|另附|不要|忽略|并且|然后|大纲|提纲|预测|排序|筛选|[\r\n]\s*\n/u;
+const unsupportedRequest =
+  /另存|另做|导出|保留|[?？]|翻译|同比|环比|平均|中位数|预测|增速|增长率|目标值|排序|排名|筛选|每页|第\s*[\d一二三四五六七八九十]+\s*页|另.*(?:文档|图|表)|PDF|Word|Excel/iu;
+
+const periodStart =
+  /^(?:\d{4}年)?(?:第?[一二三四五六七八九十\d]{1,4}(?:季度|月|日|周|年)|Q[1-4])(?=[:\s\p{L}])/iu;
+const timeLabel = /^(?:\d{4}年)?(?:第?[一二三四五六七八九十\d]+(?:季度|年|月|日|周)|Q[1-4]|\d{4}年?)$/iu;
+const missingValue =
+  /待定|待补|待核|待确认|缺失|未知|暂无|未提供|不详|未统计|未填写|未填|未报|未出|\bN\/?A\b/iu;
+
+function dataPart(part: string) {
+  return (
+    !deckWord.test(part) &&
+    !chartWord.test(part) &&
+    !/\d+\s*页/u.test(part) &&
+    (/[\d:]/u.test(part) || missingValue.test(part))
+  );
+}
+
+/** Keep a leading or trailing data row when a comma is the only boundary
+ * between it and a chart instruction. Preserve thousands separators. */
+function separateCommand(clause: string) {
+  if (!deckWord.test(clause) && !chartWord.test(clause)) return [clause];
+  const parts = clause.split(/,(?!\d{3}(?:\D|$))/u);
+  const values = parts.flatMap((part, i) => (dataPart(part) ? [i] : []));
+  if (!values.length) return [clause];
+  const first = values[0];
+  const end = values[values.length - 1] + 1;
+  return [parts.slice(0, first).join(','), parts.slice(first, end).join(','), parts.slice(end).join(',')];
+}
+
+/** Separate the whole block before parsing any values. A missing field in
+ * one row must not promote the remaining rows to a complete data set. */
+function repeatedRows(text: string) {
+  const clauses = text
+    .replace(/(?:^|[。;,\n])\s*数据(?:如下|为)?\s*:\s*/gu, '。')
+    .replace(/(?<=PPT|图|演示文稿|幻灯片)\s*:\s*/giu, '。')
+    .replace(/[,、]\s*(?=(?:\d{4}年)?(?:\d{1,2}月|Q[1-4])\s*\p{L})/giu, '。')
+    .split(/[。;\n]+/u)
+    .flatMap(separateCommand)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (clauses.length < 3) return;
+  const rowIndices = clauses.flatMap((part, index) => (dataPart(part) ? [index] : []));
+  if (rowIndices.length < 2) return;
+  const start = rowIndices[0];
+  const end = rowIndices[rowIndices.length - 1] + 1;
+  const records = clauses.slice(start, end);
+  const command = [...clauses.slice(0, start), ...clauses.slice(end)].join('。');
+  if (
+    !deckWord.test(command) ||
+    /原因|讲清|举例|风险|调研|教程|培训|翻译|大纲|提纲|散点图|双轴/u.test(command) ||
+    unsupportedRequest.test(command) ||
+    records.some((row) => otherRequest.test(row) || deckWord.test(row) || chartWord.test(row)) ||
+    !records.some((row) => /\d.*[,、].*\d/u.test(row) && labeledFields(row))
+  )
+    return;
+  if (!chartWord.test(command) && !records.every((row) => labeledFields(row) || missingValue.test(row)))
+    return;
+  return { command, figures: { title: subjectTitle(command), records } };
+}
+
 /** Accept a complete label/value list in either order with respect to the chart request. */
 export function inlineFigures(prompt: string) {
-  if (prompt.length > 1800 || !/(?:pptx?|演示文稿|幻灯片|powerpoint)/iu.test(prompt)) return;
-  if (!chartWord.test(prompt)) return comparisonBrief(prompt);
+  if (prompt.length > 1800 || !deckWord.test(prompt)) return;
   const text = prompt
     .normalize('NFKC')
     .trim()
     .replace(/[。!]+$/u, '');
+  const rows = repeatedRows(text);
+  if (rows) return { ...rows, chat: prompt };
+  if (!chartWord.test(prompt)) return comparisonBrief(prompt);
   const match = splitBrief(text);
   if (!match) return;
   const { command, data } = match;
-  if (
-    !/[0-9]/u.test(data[3]) ||
-    /另存|另做|导出|保留|[?？]|翻译|同比|环比|平均|中位数|预测|增速|增长率|目标值|排序|排名|筛选|每页|第\s*[\d一二三四五六七八九十]+\s*页|另.*(?:文档|图|表)|PDF|Word|Excel/iu.test(
-      command
-    ) ||
-    /(?:发送|发给|提交|再做|另存|导出|上传|打开|删除|生成|另附|不要|忽略|并且|然后|[\r\n]\s*\n)/u.test(
-      data[0]
-    )
-  )
-    return;
+  if (!/[0-9]/u.test(data[3]) || unsupportedRequest.test(command) || otherRequest.test(data[0])) return;
   const entries = data[3].replace(/(?<=\d),(?=\d{3}(?!\d))/gu, '').split(/\s*(?:[,;、]|\r?\n)\s*/u);
   if (entries.length < 2 || entries.length > 60) return;
   const metric = data[1]
     .trim()
     .replace(/^(?:各(?:区域|地区|区|渠道|产品|部门|门店|月)|每月|月度|季度|年度)(?:的)?(?=.{2})/u, '');
-  const topic =
-    /(?:制作|做成?|生成|准备|创建|写)\s*(?:一[份个套])?\s*([\p{L}\p{N} ·_-]{1,48}?)\s*(?:PPTX?|演示文稿|幻灯片|PowerPoint)/iu.exec(
-      command
-    )?.[1];
-  const title =
-    topic
-      ?.trim()
-      .replace(/^(?:[\d一二两三四五六七八九十]+\s*页)?\s*的?\s*(?:可编辑的?)?\s*/u, '')
-      .trim() || undefined;
+  const title = subjectTitle(command);
   const figures: FigureBrief = { title, metric, entries, unit: data[2]?.trim() };
   return { command, chat: prompt, figures };
 }
@@ -138,7 +203,7 @@ export function inlineFigures(prompt: string) {
 export function chartReview(command: string, figures?: FigureBrief): ChartSource['review'] {
   const total =
     /合计|汇总值|求和|总计|总额|总量|总数|总人数|总金额|总收入|总销售额|总成本|总营收/u.test(command) ||
-    Boolean(figures && command.includes('总' + figures.metric));
+    Boolean(figures && 'metric' in figures && command.includes('总' + figures.metric));
   const requested = /总(人数|金额|收入|销售额|成本|营收)/u.exec(command)?.[1];
   const actions =
     figures?.includeActions === true ||
@@ -164,8 +229,74 @@ function figurePair(entry: string) {
   }
   throw Error('请为每一项提供明确的名称和数值，例如“甲组 12 件”。');
 }
-/** Materialize a typed two-column sheet without turning the user's text into Markdown or a formula. */
+/** Use an explicit category delimiter, an unambiguous period or a known
+ * trailing metric. Do not guess the split between two arbitrary nouns. */
+function labeledFields(record: string) {
+  const named = /^([\p{L}\p{N} ·_-]{1,20}?)\s*:\s*(.+)$/u.exec(record);
+  if (named) return { label: named[1].trim(), body: named[2] };
+  const period = periodStart.exec(record);
+  if (period) return { label: period[0], body: record.slice(period[0].length).trim() };
+  const spaced = /^([\p{L}\p{N}·_-]{1,20})\s+(?=\p{L})/u.exec(record);
+  if (spaced) return { label: spaced[1], body: record.slice(spaced[0].length) };
+  const head = /^[\p{L}·_]+/u.exec(record.split(missingValue)[0])?.[0]?.replace(/[为是]$/u, '');
+  const metric = head?.match(metricAtEnd);
+  if (head && metric?.index) return { label: head.slice(0, metric.index), body: record.slice(metric.index) };
+}
+
+function recordSheet(records: string[]): WorkbookSheet {
+  if (records.length > 60) throw Error('请将数据限制在 60 组以内。');
+  const columns = new Map<string, Map<string, string>>();
+  const labels = new Set<string>();
+  const headings = new Set<string>();
+  let periodsAcross: boolean | undefined;
+  for (const [index, record] of records.entries()) {
+    const row = labeledFields(record);
+    if (!row) throw Error('请在第 ' + (index + 1) + ' 组数据的名称后加冒号，再逐项列出指标和数值。');
+    if (headings.has(row.label)) throw Error('「' + row.label + '」重复，请先区分这两组数据。');
+    headings.add(row.label);
+    for (const part of row.body.split(/、|,(?!\d{3}(?:\D|$))/u)) {
+      const match =
+        /^((?:\d{4}年)?\d{1,4}(?:季度|月|日|周|年)|Q[1-4](?=[:\s])|[\p{L}_][\p{L}_ ]{0,19}?)(?:\s*[:=为是])?\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*([%\p{L}]{0,8})$/iu.exec(
+          part.trim()
+        );
+      if (!match || /约|预计|至少|超过|不足|最多|同比|环比|增长|下降|大于|小于/u.test(match[1]))
+        throw Error('请为「' + row.label + '」的每个指标提供一个明确数值和单位。');
+      // A month can label a row or an individual value. Always align
+      // by (metric, category), never by the order of the second row.
+      const field = match[1].trim();
+      periodsAcross ??= timeLabel.test(field);
+      if (periodsAcross !== timeLabel.test(field) || (periodsAcross && timeLabel.test(row.label))) {
+        throw Error('请勿混用按时间和按指标两种排列方式。');
+      }
+      const [metric, label] = periodsAcross ? [row.label, field] : [field, row.label];
+      const column = columns.get(metric) ?? new Map<string, string>();
+      if (column.has(label)) throw Error('「' + label + '」的「' + metric + '」重复，请只保留一个数值。');
+      labels.add(label);
+      column.set(label, match[2].replaceAll(',', '') + match[3]);
+      columns.set(metric, column);
+    }
+  }
+  const sheets = Array.from(columns, ([metric, column]) => {
+    const entries = Array.from(labels, (label) => {
+      const value = column.get(label);
+      if (value === undefined) throw Error('「' + label + '」缺少「' + metric + '」，请补齐数据。');
+      return label + ' ' + value;
+    });
+    return columnSheet({ metric, entries });
+  });
+  const [first, ...others] = sheets;
+  return {
+    name: '',
+    rows: first.rows.map((row, index) => [...row, ...others.map((sheet) => sheet.rows[index][1])])
+  };
+}
+
+/** Materialize a typed sheet without turning the user's text into Markdown or a formula. */
 export function figureSheet(brief: FigureBrief): WorkbookSheet {
+  return 'records' in brief ? recordSheet(brief.records) : columnSheet(brief);
+}
+
+function columnSheet(brief: FigureColumn): WorkbookSheet {
   const units = new Set<string>();
   const rows = brief.entries.map((entry) => {
     const { label, number, unit: explicit } = figurePair(entry);
@@ -179,9 +310,7 @@ export function figureSheet(brief: FigureBrief): WorkbookSheet {
   });
   if (units.size !== 1) throw Error('数值单位不一致，请给每项标明同一单位，或统一写在指标名称后。');
   const [unit] = units;
-  const time = rows.every(([label]) =>
-    /^(?:\d{4}年)?(?:第?[一二三四五六七八九十\d]+(?:季度|年|月|日|周)|Q[1-4]|\d{4}年?)$/iu.test(label)
-  );
+  const time = rows.every(([label]) => timeLabel.test(label));
   const name = brief.metric + (unit && unit !== '%' ? '（' + unit + '）' : '');
   return { name: '', rows: [[time ? '时间' : '分类', name], ...rows] };
 }

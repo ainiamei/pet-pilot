@@ -159,13 +159,15 @@ export function documentInputs(
     if (/工作表|\bsheets?\b|第.{0,4}张表/iu.test(command)) return;
     const analysis = reviewIntent(command, figures);
     command = analysis.command;
+    if (figures) command = command.replace(/(?:这些|这组|以上|上述|下面的?|以下的?)数据/gu, '资料');
     review = analysis.review;
     if (review?.total) {
       command = command.replace(
         /计算\s*(?=合计|总计|总额|总数|总量|总成本|总销售额|总营收|总人数|总收入|总金额)/gu,
         ''
       );
-      if (figures) command = command.replace('计算总' + figures.metric, '总' + figures.metric);
+      if (figures && 'metric' in figures)
+        command = command.replace('计算总' + figures.metric, '总' + figures.metric);
     }
     const subset = extractChartWindow(command);
     window = subset.window;
