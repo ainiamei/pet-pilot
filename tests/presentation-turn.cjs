@@ -2126,6 +2126,73 @@ module.exports = ({
       assert.deepEqual(fs.readdirSync(dir), []);
     }
   });
+  test('6. course review batches distinct conflicts in slides and notes without changing valid instructions', async ({
+    browser
+  }) => {
+    const input = '制作 4 页 Word 排版培训 PPT，介绍标题样式、段落间距和打印预览。';
+    const start = [
+      '# Word 排版练习',
+      '## 标题样式',
+      '- 为章名设置标题 1 样式。',
+      '- 在同一章内用标题 2 样式标出各小节。',
+      '> 预览章节目录，返回正文修改标题。',
+      '## 段落间距',
+      '- 分别调节段前和段后空白来调整行距。',
+      '- 间距数值根据版面需求决定。',
+      '## 打印预览',
+      '- 打印前逐页核对分页。',
+      '- 观察最后一行有无被截断。',
+      '> 发现分页异常可在预览中直接调整段落位置。'
+    ].join('\n');
+    const fix = [
+      '## 标题样式',
+      '- 不应当替换正确页。',
+      '## 打印预览',
+      '- 在预览中检查分页和纸张方向。',
+      '- 若文字跨页，返回文档调整段落。',
+      '> 不要在打印预览里直接修改正文。',
+      '## 段落间距',
+      '- 段前和段后间距不会改变段内行距。',
+      '- 比较同一段文字调整前后的上下留白。'
+    ].join('\n');
+    const workspace = folder();
+    const task = orchestrate(
+      browser,
+      [
+        start,
+        (messages) => {
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          const request = messages.at(-1).content;
+          assert.match(request, /只重写第 3 页「段落间距」/);
+          assert.match(request, /第 4 页「打印预览」/);
+          assert.doesNotMatch(request, /第 2 页「标题样式」/);
+          return fix;
+        }
+      ],
+      { workspace }
+    );
+    const response = (await task.run('auto', input)).messages.at(-1);
+    assert.equal(response.runStatus, 'completed', response.content);
+    const zip = await JSZip.loadAsync(fs.readFileSync(response.artifacts[0]));
+    const page = (i) => zip.file('ppt/slides/slide' + i + '.xml').async('string');
+    const note = (i) => zip.file('ppt/notesSlides/notesSlide' + i + '.xml').async('string');
+    assert.match(await page(2), /标出各小节/);
+    assert.match(await note(2), /返回正文修改标题/);
+    assert.match(await page(3), /不会改变段内行距/);
+    assert.match(await page(4), /返回文档调整段落/);
+    assert.doesNotMatch(await note(4), /直接调整段落位置/);
+    assert.match(await note(4), /不要在打印预览里直接修改正文/);
+    assert.equal((await note(4)).match(/print-a-document-in-word/g)?.length, 1);
+    for (const line of ['调整间距后文档整体行距和页面留白会变化。', '通过改变段前间距来设置行距。']) {
+      const bad = start
+        .replace('分别调节段前和段后空白来调整行距。', line)
+        .replace('发现分页异常可在预览中直接调整段落位置。', '打印预览后回到文档调整段落。');
+      const dir = folder();
+      const result = await orchestrate(browser, [bad, bad, bad], { workspace: dir }).run('auto', input);
+      assert.notEqual(result.messages.at(-1).runStatus, 'completed');
+      assert.deepEqual(fs.readdirSync(dir), []);
+    }
+  });
   test('6. course titles keep software names without swallowing input references or compound work', async () => {
     const requirements = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
     for (const topic of [
@@ -2520,6 +2587,10 @@ module.exports = ({
       ['演示文档同步。', '星云助手自动同步个人目录'],
       ['演示电子表格。', '输入两行数字，公式栏自动求和'],
       ['介绍拍摄模式。', '自动对焦在拍摄时自动锁定主体'],
+      ['介绍拍摄模式。', '自动对焦选主体确保主体清晰背景虚化'],
+      ['介绍拍摄模式。', '连续对焦跟踪移动物体保持画面始终清晰'],
+      ['比较两种识别方式。', '自动识别保证每次录入完全准确'],
+      ['比较不同设备。', '使用防抖功能，保证照片永远清晰'],
       ['若软件支持，可自动归档。', '只需右键单击记录就能归档'],
       ['系统不会自动续费。', '系统自动续费'],
       ['若离线，请先检查网络。', '若离线，软件会自动清空草稿']
@@ -2535,6 +2606,12 @@ module.exports = ({
       '成交额同比下滑6%',
       '双指标考核结果需要复核',
       '手机不会自动上传本地照片',
+      '自动对焦不能保证照片始终清晰',
+      '连续对焦时要检查主体是否始终清晰',
+      '保证演示文稿层级清晰',
+      '商业模式始终需要根据实际反馈调整',
+      '检查系统中的保证金余额',
+      '自动化团队始终重视交付质量',
       '若设备支持，可双击侧键查看菜单',
       '不要假设按下组合键就能发送消息',
       '保存后核对文件是否出现在目标目录',

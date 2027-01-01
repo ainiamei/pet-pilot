@@ -378,7 +378,7 @@ async function editsFor(
             ? '正文格式或长度异常'
             : (rewriteIssue(row.from, to, instruction.locked) ??
               practiceReview([row.from])(to) ??
-              courseConflict(deck.slides[0].paragraphs.join(' '), heading.from + ' ' + to) ??
+              courseConflict(deck.slides[0].paragraphs.join(' '), heading.from, to) ??
               facts.check(to) ??
               facts.missing());
         if (issue) issues.push('第 ' + (i + 1) + ' 条：' + issue);

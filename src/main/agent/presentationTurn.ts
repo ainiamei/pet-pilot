@@ -1306,9 +1306,13 @@ export class PresentationTurn {
           repair?.issues
         );
         if (course) {
+          const conflicts: PageIssue[] = [];
           for (const [index, page] of draft.slides.entries()) {
             const issue = course.issue(page);
-            if (issue) throw new FactIssue(index, issue);
+            if (issue) conflicts.push(new PageIssue(index, issue));
+          }
+          if (conflicts.length) throw new PageIssues(conflicts);
+          for (const page of draft.slides) {
             const reading = course.reading(page);
             if (reading) page.notes = [page.notes, reading].filter(Boolean).join('\n');
           }

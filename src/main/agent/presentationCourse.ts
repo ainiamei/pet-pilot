@@ -59,6 +59,8 @@ interface Reading {
 }
 
 const products = ['Word', 'Excel'] as const;
+const spacing = '段前和段后控制段落外的留白。行距控制同一段内相邻两行之间的距离。这两项可以分别设置。';
+const preview = '在打印预览中逐页查看分页和版面。发现正文排版问题，返回文档修改后再预览。';
 
 // Short offline reference notes. URLs stay outside the model request. Link
 // only the relevant article as further reading, not as proof of an entire page.
@@ -73,13 +75,13 @@ const resources = {
     {
       topic: /段落|间距|行距|缩进/u,
       detail: /段前|段后|段落设置|行距|缩进/u,
-      guidance: '段落设置可以分别调节段前和段后的空白。间距数值由版面需求决定。',
+      guidance: spacing,
       article: 'adjust-indents-and-spacing-in-word'
     },
     {
       topic: /打印|预览/u,
       detail: /预览/u,
-      guidance: '打印之前可在预览中逐页检查分页和版面。',
+      guidance: preview,
       article: 'print-a-document-in-word'
     }
   ],
@@ -112,14 +114,33 @@ function productIn(text: string) {
   return names.length === 1 ? names[0] : undefined;
 }
 
-export function courseConflict(subject: string, line: string) {
+export function courseConflict(subject: string, heading: string, line: string) {
   if (productIn(subject) !== 'Word' || /markdown|标记语言|井号|#/iu.test(subject)) return;
   if (
-    /(?:标题|层级|段落|章节|大纲)/u.test(line) &&
+    /(?:标题|层级|段落|章节|大纲)/u.test(heading + ' ' + line) &&
     /(?:^|[^a-z0-9])#|井号|markdown/iu.test(line) &&
     !/(?:不要|不能|避免|不可|无需|不是|不使用)/u.test(line)
   )
     return '请用 Word 的标题样式说明章和节的层次，给出文档里的具体例子。';
+  // A heading establishes the topic, not a causal relationship. Require a
+  // claim in the text itself and keep warnings and separate settings intact.
+  for (const part of line.split(/[，,。；;？！\n]/u)) {
+    if (/不会|不能|不要|无法|不可|不等于|并非|无需|避免|不影响|是否|能否/u.test(part)) continue;
+    if (
+      /(?:段[前后]|段落间距).{0,12}(?:调节|调整|设置|改变|影响|控制|等于|就是)(?:段内|正文|文字|整体)?行距/u.test(
+        part
+      ) ||
+      (/段落间距|段前|段后/u.test(heading) &&
+        /(?:调整|改变|增大|减小)间距后.{0,10}行距.{0,12}(?:改变|变化|增大|减小)/u.test(part))
+    )
+      return spacing;
+    if (
+      /(?:在|通过|进入|打开)(?:打印)?预览(?:界面|窗口|页面|模式)?(?:中|里|内|下)?(?:就能|可以|可|能)?(?:直接)?(?:调整|修改|编辑|改写|移动|删除)(?:文档中的?)?(?:段落|标题|正文|文字|文本|行距)/u.test(
+        part
+      )
+    )
+      return preview;
+  }
 }
 
 export function courseGuide(prompt: string) {
@@ -143,7 +164,7 @@ export function courseGuide(prompt: string) {
       support,
     issue(page: Slide) {
       for (const line of [...page.bullets, page.notes ?? '']) {
-        const issue = courseConflict(prompt, page.title + ' ' + line);
+        const issue = courseConflict(prompt, page.title, line);
         if (issue) return issue;
       }
     },

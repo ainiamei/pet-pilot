@@ -34,6 +34,8 @@ const actor =
   /系统|平台|应用|软件|后台|程序|工具|设备|手机|相机|浏览器|网页|客户端|服务器|到期|默认|将|会(?!议|员)|已|支持|开启|完成后|提交后|[后时]$/u;
 const availability =
   /(?:如果|若|假如|如有|仅当)(?:该|当前|所用|本)?(?:系统|软件|平台|应用|工具|设备|手机|机型|相机|版本|浏览器|客户端|界面)?(?:支持|允许|具有|提供|具备|可配置)/u;
+const feature = /自动(?!化)|对焦|防抖|功能|算法|(?:拍摄|相机|识别|省电)模式/u;
+const guarantee = /保证(?!金)|确保|始终|永远|必然|一定会/u;
 
 function qualified(before: string) {
   return (
@@ -49,6 +51,7 @@ function qualified(before: string) {
 function assertsBehavior(instruction: string) {
   let gesture = false;
   let conditional = false;
+  let previousFeature = false;
   for (const part of instruction.split(',')) {
     if (!part) continue;
     const specific = specificGesture.exec(part);
@@ -57,7 +60,14 @@ function assertsBehavior(instruction: string) {
     const supported = availability.test(part);
     const applies = conditional || supported;
     conditional = supported;
+    // Keep an adjacent feature and its promised result together. A check
+    // ("确认是否始终清晰") does not promise a successful outcome.
+    const promised = guarantee.exec(part);
+    const before = part.slice(0, promised?.index);
+    const hasFeature = previousFeature || feature.test(before);
+    previousFeature = feature.test(part);
     if (applies) continue;
+    if (hasFeature && promised && !qualified(before)) return true;
     if (
       input &&
       (specific || control.test(part.slice(input.index, input.index + 15))) &&
