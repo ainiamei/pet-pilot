@@ -42,6 +42,7 @@ module.exports = ({
   test,
   scratch,
   orchestrate,
+  exactPresentationPages,
   presentationBrief,
   presentationRequest,
   readPresentation
@@ -894,6 +895,129 @@ module.exports = ({
     );
     assert(lines.at(-1).length >= 20);
   });
+  test('6. counted subject headings never count the cover as an extra step in a fixed agenda', async ({
+    browser
+  }) => {
+    const brief = '做个 5 页的文件管理 PPT，讲清目录分层、文件命名、版本区分和交接检查。';
+    const sections = ['目录分层', '文件命名', '版本区分', '交接检查'];
+    for (const [title, expected, instruction] of [
+      ['设计师文件管理五步法', '设计师文件管理', brief],
+      ['设计师文件管理四步法', '设计师文件管理四步法', brief],
+      ['设计师文件管理五步法', '设计师文件管理五步法', brief + '标题为《设计师文件管理五步法》。']
+    ]) {
+      const workspace = folder();
+      const text = draft(sections.map((heading, i) => [heading, ...pages[i].slice(1)])).replace(
+        '照片备份与恢复',
+        title
+      );
+      const task = orchestrate(
+        browser,
+        [
+          (messages, tools) => {
+            assert.equal(tools.length, 0);
+            assert.deepEqual(
+              messages
+                .at(-1)
+                .content.split('\n')
+                .filter((line) => line.startsWith('## ')),
+              sections.map((heading) => '## ' + heading)
+            );
+            return text;
+          }
+        ],
+        { workspace }
+      );
+      const result = (await task.run('auto', instruction)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      const [file] = result.artifacts;
+      assert.equal(path.basename(file), expected + '.pptx');
+      const view = await readPresentation(file, fs.readFileSync(file));
+      assert.deepEqual(
+        view.slides.map((p) => p.paragraphs[0]),
+        [expected, ...sections]
+      );
+    }
+  });
+  test('6. counted subject nouns do not become inputs or destination paths', () => {
+    const req = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
+    for (const brief of [
+      '给刚入职的设计师做一个 5 页的文件管理 PPT，讲清目录分层、文件命名、版本区分和交接检查。',
+      '写一份五页的报告写作幻灯片，讲清目录结构。',
+      '做一套 5 页的文档排版 PowerPoint',
+      '做一个 PPT 帮新人整理文件，5 页，讲清版本管理。',
+      '做一份 PPT，讲讲如何整理档案，共 5 页。',
+      'Make a 5-slide presentation on file management.'
+    ]) {
+      assert.equal(exactPresentationPages(brief), 5, brief);
+      assert.equal(presentationRequest(brief, req)?.count, 5, brief);
+    }
+    for (const source of [
+      '把 5 页的文件做成 PPT',
+      '用 5 页的报告写一个 PPT',
+      '根据 5 页资料生成 PPT',
+      '参考 5 页的文档设计一套幻灯片',
+      '做一个 PPT，介绍这本 5 页的说明书',
+      '将 5 页 PDF 转为 PowerPoint 演示文稿'
+    ]) {
+      assert.equal(exactPresentationPages(source), undefined, source);
+      assert.equal(presentationRequest(source, req), undefined, source);
+    }
+    for (const suffix of ['保存到桌面', '放在项目目录', '另存为指定路径', '放到当前目录下', '写入下载目录']) {
+      assert.equal(presentationRequest('做个文件管理 PPT，' + suffix, req), undefined, suffix);
+    }
+    for (const brief of [
+      '制作 4 到 6 页 PPT',
+      '做 5 页 PPT，不含封面',
+      '做 PPT，第 5 页讲数据',
+      '制作至少五页 PPT'
+    ])
+      assert.equal(exactPresentationPages(brief), undefined, brief);
+    assert.equal(exactPresentationPages('把 12 页报告整理成 5 页的培训 PPT'), 5);
+    assert.equal(exactPresentationPages('根据 5 页资料生成 3 页 PPT'), 3);
+    assert(presentationRequest('帮我写个 PPT，讲讲如何带好第一次读书会。', req));
+    assert.equal(presentationRequest('讲讲如何写个 PPT', req), undefined);
+  });
+  test('6. physical total excludes a duplicate cover and uses the published file after reflow', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const outputPath = '备份与恢复.pptx';
+    const destination = path.join(workspace, outputPath);
+    const body = [{ title: '恢复演练', bullets: Array.from({ length: 12 }, (_, i) => '要点 ' + i) }];
+    const call = (slides) => [
+      ['export_office_document', { format: 'pptx', outputPath, title: '备份与恢复', slides }]
+    ];
+    const job = orchestrate(
+      browser,
+      [
+        call([{ title: '封面', bullets: ['备份与恢复'] }, ...body]),
+        () => {
+          assert(!fs.existsSync(destination));
+          return call(body);
+        },
+        '已生成 PPT《备份与恢复》，共 2 页。正文共 2 页，第 2 页是恢复演练。'
+      ],
+      { workspace }
+    );
+    const result = (
+      await job.orchestrator.sendMessage({
+        sessionId: job.session.id,
+        prompt: '帮我写个 PPT，讲讲如何备份与恢复。',
+        mode: 'auto',
+        sourceContext: '任务附带的授权来源。'
+      })
+    ).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.match(result.toolCalls[0].result, /封面会自动生成/);
+    assert.match(result.toolCalls[1].result, /含封面共 3 页/);
+    assert.match(result.content, /共 3 页。正文共 2 页，第 2 页/);
+    const view = await readPresentation(destination, fs.readFileSync(destination));
+    assert.equal(view.slides.length, 3);
+    assert.deepEqual(
+      fs.readdirSync(workspace).filter((name) => name.endsWith('.pptx')),
+      [outputPath]
+    );
+  });
   test('6. general tool turns count the cover and every physical page before publishing', async ({
     browser
   }) => {
@@ -916,20 +1040,21 @@ module.exports = ({
             assert(!fs.existsSync(destination), 'no provisional file before retry');
             return call(body);
           },
-          '已生成演示文稿。'
+          '已生成 2 页 PPT，共 2 页。第 2 页有正文。'
         ],
         { workspace }
       );
       const result = (
         await task.orchestrator.sendMessage({
           sessionId: task.session.id,
-          prompt: '制作一份 3 页的交付计划 PPT。',
+          prompt: version === 'extra' ? '制作一份 3 页的文件管理 PPT。' : '制作一份 3 页的交付计划 PPT。',
           mode: 'auto',
           sourceContext: '任务附带的授权来源。'
         })
       ).messages.at(-1);
       assert.equal(result.runStatus, 'completed', result.content);
       assert.match(result.toolCalls[0].result, /要求共 3 页.*4 页/);
+      assert.match(result.content, /已生成 3 页 PPT，共 3 页。第 2 页有正文/);
       assert.equal(result.artifacts.length, 1);
       const view = await readPresentation(destination, fs.readFileSync(destination));
       assert.equal(view.slides.length, 3);

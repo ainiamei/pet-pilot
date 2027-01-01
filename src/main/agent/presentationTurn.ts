@@ -49,11 +49,13 @@ const forbid =
   /(?:别|禁止|不用|无需|不需要|不要|仅需|只要|只写|先给|暂不|如何|怎么|可以吗|能不能|是否|教程|建议一下|提示词|大纲|提纲|[?？]|\b(?:do not|don't|avoid|without|only|outline|how to|can I|explain)\b)/iu;
 const freshness =
   /(?:当前|前沿|最新|近期|最近|今年|今天|实时|联网|搜索|调研|引用|参考来源|\b(?:current|latest|recent|sources|today|up-to-date)\b)/iu;
+const pageMention = /(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*(?:页|张(?:幻灯片|PPT)|[- ]?slides?\b)/giu;
 export function pageCount(prompt: string) {
-  const n = prompt.match(
-    /(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*(?:页|张(?:幻灯片|PPT)|[- ]?slides?\b)/iu
-  )?.[1];
-  if (!n) return;
+  const n = prompt.matchAll(pageMention).next().value?.[1];
+  return n ? parseCount(n) : undefined;
+}
+
+function parseCount(n: string) {
   if (/^\d+$/.test(n)) return Number(n);
   const digit = (s: string) => '零一二三四五六七八九'.indexOf(s.replace('两', '二'));
   const [tens, ones] = n.split('十');
@@ -93,7 +95,7 @@ function standaloneRequest(text: string) {
   const rest = command.slice(index);
   if (!forbid.test(rest)) return true;
   const subject =
-    /(?:介绍|讲解|解释|讲清|说明|主题(?:为|是|叫|[:：])|关于|探讨|分析|[「《“"]|\b(?:about|explaining|on)\b)/iu.exec(
+    /(?:介绍|讲解|解释|讲清|讲讲|说明|主题(?:为|是|叫|[:：])|关于|探讨|分析|[「《“"]|\b(?:about|explaining|on)\b)/iu.exec(
       rest
     );
   if (!subject || forbid.test(rest.slice(0, subject.index))) return false;
@@ -107,6 +109,32 @@ function standaloneRequest(text: string) {
   return !forbid.test(topic.replace(/如何|怎么|是否|\bhow to\b/giu, ''));
 }
 
+/** Distinguish a document being converted from a topic such as 文件管理 or 报告写作. */
+function isInputLength(text: string, match: RegExpMatchArray) {
+  const before = text.slice(0, match.index).trimEnd();
+  const after = text.slice((match.index ?? 0) + match[0].length).replace(/^\s*的?\s*/u, '');
+  const noun = /^(?:资料|材料|原文|文档|报告|附件|文章|文件|PDF|Word|手册|说明书|内容)/iu.exec(after);
+  if (!noun) return false;
+  const tail = after
+    .slice(noun[0].length)
+    .split(/[,。;\n]/u)[0]
+    .trimStart();
+  return (
+    /(?:把|将|根据|依据|按照|基于|参考|用|读取|提炼|从|这|那)\s*(?:一?[份个篇本])?$/u.test(before) ||
+    /^(?:做|写(?!作)|生成|制作|转成|转为|转换|整理成|提炼|改成|制成|中的?|里的?|和|与|及|、)/u.test(tail) ||
+    !presentation.test(tail)
+  );
+}
+
+function needsDestination(text: string) {
+  return (
+    /保存到|放到|存到|另存|(?:保存|放|写入|输出|导出|存)[^,。;\n]{0,24}(?:目录|路径|桌面)/u.test(text) ||
+    /(?:当前|工作|指定|目标|项目|根|主|下载|这个)(?:目录|路径)|(?:目录|路径|桌面)(?:下|里|中|上|为|是|$|[:,。;])/u.test(
+      text
+    )
+  );
+}
+
 /** Also check the physical file length on the general tool path. Ignore ranges,
  * references to pages in an input, or a count explicitly excluding the cover. */
 export function exactPresentationPages(prompt: string) {
@@ -114,31 +142,43 @@ export function exactPresentationPages(prompt: string) {
   if (
     !presentation.test(text) ||
     !write.test(text) ||
-    /不含封面|封面以外|除封面|正文\s*[一二三四五六七八九十两\d]|封面另计|不超过|至少|以内|最多|大约|左右|至多|不少于|约\s*[一二三四五六七八九十两\d]|[一二三四五六七八九十两\d]\s*[-~至到–—]|at least|at most|about\s+\d|excluding/iu.test(
+    /不含封面|封面以外|除封面|正文\s*[一二三四五六七八九十两\d]|封面另计|不超过|至少|以内|最多|大约|左右|至多|不少于|约\s*[一二三四五六七八九十两\d]|[一二三四五六七八九十两\d]\s*[-~至到–—]\s*[一二三四五六七八九十两\d]|at least|at most|about\s+\d|excluding/iu.test(
       text
     )
   )
     return;
-  const targets = Array.from(
-    text.matchAll(/(?:\d{1,3}|[一二三四五六七八九十两]{1,3})\s*(?:页|张(?:幻灯片|PPT)|[- ]?slides?\b)/giu)
-  );
+  const targets = Array.from(text.matchAll(pageMention)).filter((match) => !isInputLength(text, match));
   if (targets.length !== 1) return;
   const [target] = targets;
   const before = text.slice(0, target.index);
   const after = text.slice((target.index ?? 0) + target[0].length);
+  if (/第\s*$/.test(before)) return;
   if (
-    /第\s*$/.test(before) ||
-    /^\s*的?\s*(?:资料|原文|文档|报告|附件|文章|文件|PDF|Word|手册|说明书|内容)/iu.test(after)
-  )
-    return;
-  if (
-    !/^\s*(?:的)?[^，。；,;\n]{0,22}(?:pptx?|演示文稿|幻灯片|演示稿|presentation|deck)/iu.test(after) &&
-    !/(?:pptx?|演示文稿|幻灯片|演示稿|presentation|deck)\s*[,，:：]?\s*(?:共|总共|做成|页数为|共计|含封面(?:共)?)?\s*$/iu.test(
-      before
+    !presentation.test(target[0]) &&
+    !presentation.test(after.split(/[,。;\n]/u)[0]) &&
+    !(
+      presentation.test(before) &&
+      /(?:pptx?|power\s*point|演示文稿|幻灯片|演示稿|presentation|deck|[,:;])\s*[, :]?\s*(?:共|总共|做成|页数为|共计|含封面(?:共)?)?\s*$/iu.test(
+        before
+      )
     )
   )
     return;
-  return pageCount(target[0]);
+  return parseCount(target[1]);
+}
+
+/** Correct explicit delivery totals only. Page references and body counts can
+ * legitimately differ from the physical size of the file. */
+export function verifiedPresentationSummary(reply: string, pages: number) {
+  return reply
+    .replace(
+      /((?:生成|制作|导出|交付|写好|完成)(?:了)?\s*)(?:\d+|[一二三四五六七八九十两]+)(?=\s*页(?:的)?\s*(?:可编辑)?(?:PPTX?|演示文稿|幻灯片|演示稿|PowerPoint))/giu,
+      (_, opening: string) => opening + pages
+    )
+    .replace(
+      /((?:^|[，。；,;！!\n（(]\s*|(?:本演示文稿|演示文稿|PPTX?|幻灯片|含封面)\s*)(?:总共|共计|共)\s*)(?:\d+|[一二三四五六七八九十两]+)(?=\s*页(?:[\s，。,;；!！）)]|$))/giu,
+      (_, opening: string) => opening + pages
+    );
 }
 
 const emptyBrief =
@@ -317,7 +357,8 @@ export function presentationRequest(
   if (
     (file && !/\.pptx$/i.test(file)) ||
     (!file && /\.pptx?\b/i.test(text)) ||
-    (/保存到|放到|存到|另存|目录|桌面|路径/.test(text) && !file)
+    (!file && needsDestination(text)) ||
+    (!material && Array.from(text.matchAll(pageMention)).some((match) => isInputLength(text, match)))
   )
     return;
   const count = pageCount(text);
@@ -516,7 +557,7 @@ function plannedSections(prompt: string, total?: number): string[] {
       sections.every(
         (section) =>
           /^[\p{L}\p{N} ()（）-]{2,22}$/u.test(section) &&
-          !/^(?:封面|目录|封底)|备注|讲稿|每页|分别|等等?$|附录|[0-9]页/u.test(section)
+          !/^(?:封面|目录$|目录页|封底)|备注|讲稿|每页|分别|等等?$|附录|[0-9]页/u.test(section)
       )
     ) {
       plans.push(sections);
@@ -712,6 +753,19 @@ function writingEcho(instructions: string, material: string) {
   };
 }
 
+/** A fixed agenda has one topic per body page. Drop an invented suffix
+ * that counts the cover as a step, without renaming a user-supplied method. */
+function agendaTitle(title: string, prompt: string, sections: readonly string[]) {
+  if (!sections.length) return title;
+  const suffix = /(\d{1,2}|[一二三四五六七八九十两]{1,3})\s*(?:步法|个步骤|大步骤|个要点|大要点)$/u.exec(
+    title
+  );
+  if (!suffix || parseCount(suffix[1]) !== sections.length + 1) return title;
+  if (prompt.replace(/\s/gu, '').includes(suffix[0].replace(/\s/gu, ''))) return title;
+  const topic = title.slice(0, suffix.index).replace(/[\s:：·—-]+$/u, '');
+  return topic.length >= 2 ? topic : title;
+}
+
 function reviewDraft(
   raw: Draft,
   count: number | undefined,
@@ -736,7 +790,7 @@ function reviewDraft(
 
   const facts = presentationFacts(prompt);
   const qualify = sources.length ? (line: string) => line : facts.qualify;
-  const title = qualify(raw.title);
+  const title = qualify(agendaTitle(raw.title, prompt, sections));
   const slides = raw.slides.map((page) => ({ ...page, bullets: [...page.bullets] }));
   const missingNotes: NoteTarget[] = [];
   const canGroup =

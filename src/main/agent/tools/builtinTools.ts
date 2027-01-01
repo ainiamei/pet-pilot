@@ -1392,7 +1392,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           subtitle: { type: 'string', description: 'PPT 封面副标题，可选' },
           slides: {
             type: 'array',
-            description: 'PPT 内容页，可选。提供后优先于 Markdown；封面自动生成。',
+            description: '只填 PPT 正文页，优先于 Markdown。封面由 title 和 subtitle 自动生成，请勿重复。指定总页数时，正文少一页。',
             items: {
               type: 'object',
               properties: {
@@ -2260,7 +2260,11 @@ export async function executeBuiltinTool(
       if (!res.ok) return { outcome: 'blocked', text: `导出文档失败：${res.error}` };
       ledger.sealTransaction(transaction.id);
       ctx.onUndoTransaction?.(transaction);
-      return { text: `📄 已成功导出正式 ${fmt.toUpperCase()} 办公文档：${res.filePath}`, data: { filePath: res.filePath, format: fmt } };
+      const total = res.slideCount ? '（含封面共 ' + res.slideCount + ' 页）' : '';
+      return {
+        text: '📄 已成功导出正式 ' + fmt.toUpperCase() + ' 办公文档' + total + '：' + res.filePath,
+        data: { filePath: res.filePath, format: fmt, ...(res.slideCount ? { slideCount: res.slideCount } : {}) }
+      };
     }
 
     case 'visual_screen_fallback': {

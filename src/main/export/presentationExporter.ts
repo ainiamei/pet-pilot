@@ -121,10 +121,12 @@ export async function writePresentation(options: {
   presentationDesign?: PresentationDesign;
   series?: Array<SlideSeries | undefined>;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<number> {
   const title = options.title.trim() || '演示文稿';
   const sections = validateSections(options.slides, options.markdown, title);
   if (!sections.length) throw new Error('没有可导出为 PowerPoint 的正文。');
+  if (options.exclusive && /^(?:封面页?|cover(?: slide| page)?|title slide)$/iu.test(sections[0].title))
+    throw new Error('封面会自动生成。请将封面信息放在 title、subtitle 中，slides 从第一张正文页开始。');
   if (options.series && sections.length !== options.series.length) throw new Error('图表与指定页数不符。');
   const pages = sections.flatMap<PresentationPage>((section, position) => {
     const chart = options.series?.[position];
@@ -194,7 +196,7 @@ export async function writePresentation(options: {
         text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(index + 2).padStart(2, '0')], notes: page.notes, chart: page.chart
       }))
     ]);
-    if (inspection.pages.length !== pages.length + (options.charts?.length ?? 0) + 1 ||
+    if (inspection.pages.length !== totalSlides ||
         inspection.pages.some(page => page.outsideCanvas || !page.textBlocks)) {
       throw new Error('PowerPoint 回读发现正文缺失、页数不符或文字超出页面，未交付文件。');
     }
@@ -212,6 +214,7 @@ export async function writePresentation(options: {
     } else {
       await rename(staging, options.outputPath);
     }
+    return inspection.pages.length;
   } finally {
     await rm(staging, { force: true }).catch(() => {});
   }

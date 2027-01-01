@@ -11,7 +11,7 @@ import { PresentationRevision, presentationAttachment, presentationFollowUp, sel
 import { rememberPresentation } from '../office/presentationFiles';
 import { designForBrief } from '../export/presentationDesign';
 import { notesForTurn } from './presentationNotes';
-import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest } from './presentationTurn';
+import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest, verifiedPresentationSummary } from './presentationTurn';
 import { runWorkbookTurn } from './workbookTurn';
 import type { PageRequest } from './tabLookupIntent';
 import { readTabPage, TabPageConversation, type TabReadOptions } from './tabPageLookup';
@@ -1979,6 +1979,7 @@ export class AgentOrchestrator {
         : undefined;
       const readbacks = new Map<ToolCallEntry, HarnessCheck[]>();
       const outputActions = new Map<string, ToolCallEntry>();
+      const exportedSlides = new Map<ToolCallEntry, number>();
       const excludedMutationCalls = new Set<ToolCallEntry>();
       let workflowVerification: boolean | undefined;
       let workflowOutputs: Extract<TaskCheck, { type: 'file_output' }>[] = [];
@@ -3425,6 +3426,11 @@ ${session.rollingSummary}` });
             assistantMsg.content += streamRes.content;
             assistantMsg.firstTokenMs ??= Date.now() - assistantMsg.createdAt;
           }
+          if (status === 'completed' && assistantMsg.artifacts?.length === 1 && exportedSlides.size) {
+            const action = outputActions.get(assistantMsg.artifacts[0]);
+            const count = action?.verification === 'artifact' ? exportedSlides.get(action) : undefined;
+            if (count) assistantMsg.content = verifiedPresentationSummary(assistantMsg.content, count);
+          }
           if (status === 'answered' && onlyWithdrawn && !projectChecks.length) {
             assistantMsg.content = assistantMsg.content.slice(0, draftStart) +
               withdrawnCheckReply(assistantMsg.content.slice(draftStart));
@@ -4734,6 +4740,10 @@ ${session.rollingSummary}` });
                 const newArts = [...(typeof file === 'string' ? [file] : []), ...extraArtifacts];
                 assistantMsg.artifacts = [...new Set([...(assistantMsg.artifacts ?? []), ...newArts])].slice(-12);
                 if ((tc.name === 'office_file' || tc.name === 'export_office_document') && typeof file === 'string' && /\.pptx$/i.test(file)) {
+                  if (tc.name === 'export_office_document' && out.data && typeof out.data === 'object' &&
+                      'slideCount' in out.data && typeof out.data.slideCount === 'number' && Number.isSafeInteger(out.data.slideCount)) {
+                    exportedSlides.set(callEntry, out.data.slideCount);
+                  }
                   const revision = deck instanceof PresentationRevision ? deck : undefined;
                   rememberPresentation(session, assistantMsg, file, revision?.slide, deck?.incomplete, revision?.input,
                     deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count, deck.request.design) : revision?.chartSource,

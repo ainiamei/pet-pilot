@@ -297,7 +297,7 @@ export async function exportMarkdownDocument(params: {
   outputPath: string;
   signal?: AbortSignal;
   tableIndex?: number;
-}): Promise<{ ok: boolean; filePath: string; error?: string; rowCount?: number; sheetCount?: number }> {
+}): Promise<{ ok: boolean; filePath: string; error?: string; rowCount?: number; sheetCount?: number; slideCount?: number }> {
   const outPath = resolveOfficeOutputPath(params.outputPath, params.format, process.cwd());
   try {
     if (params.format === 'xlsx') {
@@ -307,8 +307,8 @@ export async function exportMarkdownDocument(params: {
     if (outPath.toLowerCase().endsWith('.xlsx')) throw new Error('请用 xlsx 格式导出 Excel 工作簿。');
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     if (params.format === 'pptx') {
-      await writePresentation({ ...params, outputPath: outPath });
-      return { ok: true, filePath: outPath };
+      const slideCount = await writePresentation({ ...params, outputPath: outPath });
+      return { ok: true, filePath: outPath, slideCount };
     }
     if (params.format === 'csv') {
       const csv = extractCsvFromMarkdown(params.markdown);
