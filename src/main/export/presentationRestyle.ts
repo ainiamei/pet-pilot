@@ -3,6 +3,7 @@ import JSZip from 'jszip';
 import type { PresentationDesign, SlideContent, SlideDeck } from '../../shared/presentation';
 import { composePresentation, type PresentationPage } from './presentationExporter';
 import { designNames, paletteFor } from './presentationDesign';
+import { savedArtwork, sheetArea, type Artwork } from './presentationArtwork';
 
 const unsupported = '这份文件包含无法无损重排的版式或对象。请使用 Intovo 生成的可编辑原稿，原文件未修改。';
 
@@ -45,6 +46,70 @@ function designOf(deck: SlideDeck) {
   });
 }
 
+function artworkOf(slide: Document) {
+  return savedArtwork(
+    Array.from(slide.getElementsByTagNameNS('*', 'cNvPr'), (node) => node.getAttribute('name') ?? '')
+  );
+}
+
+function fontOf(slide: Document) {
+  const font = slide.getElementsByTagNameNS('*', 'latin').item(0)?.getAttribute('typeface');
+  if (!font || !['Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC'].includes(font))
+    throw Error(unsupported);
+  return font;
+}
+
+async function render(
+  deck: SlideDeck,
+  pages: PresentationPage[],
+  key: PresentationDesign,
+  font: string,
+  artwork: (Artwork | undefined)[],
+  onlySlide?: number
+) {
+  const [title, subtitle] = deck.slides[0].paragraphs;
+  const presentation = composePresentation(title, subtitle, pages, key, font, artwork, onlySlide);
+  const data = await presentation.write({ outputType: 'nodebuffer' });
+  if (!Buffer.isBuffer(data)) throw Error(unsupported);
+  const zip = await JSZip.loadAsync(data);
+  return async (index: number) => {
+    const position = onlySlide === undefined ? index + 1 : 1;
+    const xml = await zip.file('ppt/slides/slide' + position + '.xml')?.async('string');
+    if (!xml) throw Error(unsupported);
+    const slide = new DOMParser().parseFromString(xml, 'application/xml');
+    // PptxGenJS numbers a one-page render from 1. Restore its real ordinal
+    // before the exact comparison so custom slide names still fail closed.
+    if (onlySlide !== undefined)
+      slide
+        .getElementsByTagNameNS('*', 'cSld')
+        .item(0)
+        ?.setAttribute('name', 'Slide ' + (onlySlide + 1));
+    return slide;
+  };
+}
+
+/** Retarget a native cell outline before applying a text patch. Compare the
+ * whole slide, including IDs, fills and coordinates, before regenerating it.
+ * Text edits still go through the normal per-paragraph checks afterwards. */
+export async function prepareDiagram(deck: SlideDeck, index: number, xml: Document, expected: string[]) {
+  const slide = deck.slides[index];
+  if (!index || !slide?.editing?.native || slide.textOnly || artworkOf(xml) !== 'selection') return xml;
+  const page = content(slide, index - 1);
+  const text = [page.title, ...page.points.flat()].join('\n');
+  const diagramText = expected.slice(0, page.points.length + 1).join('\n');
+  if (JSON.stringify(sheetArea(text)) === JSON.stringify(sheetArea(diagramText))) return xml;
+  const key = designOf(deck);
+  if (!key || deck.aspect !== 16 / 9 || deck.slides.length > 49 || slide.chart) throw Error(unsupported);
+  const font = fontOf(xml);
+  const pages = deck.slides.slice(1).map(content);
+  const artwork = deck.slides.map((_, i) => (i === index ? ('selection' as const) : undefined));
+  const reference = await render(deck, pages, key, font, artwork, index);
+  if (signature(await reference(index)) !== signature(xml)) throw Error(unsupported);
+  const updated = pages.map((item, i) => (i + 1 === index ? { ...item, diagramText } : item));
+  const next = await render(deck, updated, key, font, artwork, index);
+  return next(index);
+}
+
 /** Render only a layout reference and the new drawing parts. The original
  * package retains its notes, relationships, native charts and workbooks. */
 export function planRestyle(deck: SlideDeck, design: PresentationDesign) {
@@ -57,37 +122,28 @@ export function planRestyle(deck: SlideDeck, design: PresentationDesign) {
     throw Error(unsupported);
   const original = designOf(deck);
   if (!original) throw Error(unsupported);
-  const [title, subtitle] = deck.slides[0].paragraphs;
   const pages = deck.slides.slice(1).map(content);
   const from = paletteFor(original);
   const to = paletteFor(design);
   return {
     design,
     async apply(parts: SlideArtwork[], signal?: AbortSignal) {
-      const font = parts[0].slide.getElementsByTagNameNS('*', 'latin').item(0)?.getAttribute('typeface');
-      if (!font || !['Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC'].includes(font))
-        throw Error(unsupported);
-      const render = async (key: PresentationDesign) => {
+      const font = fontOf(parts[0].slide);
+      // A title edit does not redraw the page. Reconstruct the original art
+      // independently of the current wording, then compare every XML node.
+      const artwork = parts.map(({ slide }) => artworkOf(slide));
+      const draw = async (key: PresentationDesign) => {
         signal?.throwIfAborted();
-        const presentation = composePresentation(title, subtitle, pages, key, font);
-        const data = await presentation.write({ outputType: 'nodebuffer' });
-        if (!Buffer.isBuffer(data)) throw Error(unsupported);
-        const zip = await JSZip.loadAsync(data);
-        return Promise.all(
-          parts.map(async (_, i) => {
-            const xml = await zip.file('ppt/slides/slide' + (i + 1) + '.xml')?.async('string');
-            if (!xml) throw Error(unsupported);
-            return new DOMParser().parseFromString(xml, 'application/xml');
-          })
-        );
+        const page = await render(deck, pages, key, font, artwork);
+        return Promise.all(parts.map((_, i) => page(i)));
       };
-      const reference = await render(original);
+      const reference = await draw(original);
       for (const [i, { slide }] of parts.entries()) {
         if (signature(reference[i]) !== signature(slide))
           throw Error('第 ' + (i + 1) + ' 页无法与原版式核对。' + unsupported);
       }
       if (original === design) throw Error('原稿已是' + designNames[design] + '风格，没有重复写入副本。');
-      const updated = await render(design);
+      const updated = await draw(design);
       for (const [i, { chart }] of parts.entries()) {
         if (!chart || deck.slides[i].chart?.kind === 'pie') continue;
         for (const color of Array.from(chart.getElementsByTagNameNS('*', 'srgbClr'))) {

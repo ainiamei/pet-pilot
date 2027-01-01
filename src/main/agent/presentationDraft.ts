@@ -50,13 +50,20 @@ export class ListFormatError extends Error {
 const marker =
   /^(?:[-+－](?!\d)|[*•·–—▪●‣◦・◆]|\d+[)、）]|\d+[.．](?!\d)|[一二三四五六七八九十]、|[（(](?:\d+|[一二三四五六七八九十])[）)])\s*/u;
 
-export function readDraft(text: string): Draft {
+export function readDraft(text: string, instruction = ''): Draft {
   const content = checkedContent(text);
+  // A Markdown wrapper is not part of a formula entered into a cell. Keep
+  // literal formatting examples and source code intact.
+  const literal = /反引号|代码|源码|照抄|逐字|原文|markdown|\x60|verbatim|backticks?/iu.test(instruction);
   const slides: Slide[] = [];
   const invalid = new Map<number, string>();
   let title = '';
   for (const raw of content.split(/\r?\n/)) {
-    const line = clean(raw);
+    const line = literal
+      ? clean(raw)
+      : clean(raw)
+          .replace(/(?<![\\\x60])\x60(=[A-Za-z$][A-Za-z$0-9()+*/,: .%^-]{1,100})\x60(?!\x60)/gu, '$1')
+          .replace(/“([\p{Script=Han}][\p{Script=Han}\d ]{0,24})"(?=\s*(?:样式|选项|功能|按钮))/gu, '“$1”');
     if (!line || /^---+$/.test(line)) continue;
     if (/^#\s/.test(line) && !title && !slides.length) {
       title = line.slice(2).trim();

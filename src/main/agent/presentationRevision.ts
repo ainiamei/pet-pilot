@@ -10,7 +10,7 @@ import type {
   PresentationQuestion
 } from '../../shared/presentation';
 import { designChange, designNames, paletteFor } from '../export/presentationDesign';
-import { planRestyle } from '../export/presentationRestyle';
+import { planRestyle, prepareDiagram } from '../export/presentationRestyle';
 import { type OfficePatchGuard, readPresentation } from '../office/officeFile';
 import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
@@ -601,6 +601,7 @@ export class PresentationRevision {
     this.guard = {
       source: bytes,
       restyle,
+      prepareSlide: (index, xml) => prepareDiagram(deck, index, xml, expected[index]),
       check: (input, file) => {
         if (input !== source.file || file !== output || !matchesFileVersion(output, version))
           throw Error('输出位置已变化，未写入。');

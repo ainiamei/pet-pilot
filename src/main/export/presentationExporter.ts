@@ -5,6 +5,7 @@ import { designForBrief, paletteFor } from './presentationDesign';
 import type { PresentationDesign, SlideSeries } from '../../shared/presentation';
 import { addChartPage, writeChartFile } from './presentationChart';
 import { addCover, addFolio, addPageLayout, planLayouts } from './presentationLayout';
+import { chooseArtwork, type Artwork } from './presentationArtwork';
 import { presentationLines } from './presentationLines';
 import PptxGenJS from 'pptxgenjs';
 import type { ReportChart } from './documentExporter';
@@ -51,12 +52,21 @@ function validateSections(input: unknown, markdown: string, title: string): Sect
   });
 }
 
-export type PresentationPage = Omit<Section, 'points'> & { points: string[][]; chart?: SlideSeries };
+export type PresentationPage = Omit<Section, 'points'> & {
+  points: string[][];
+  chart?: SlideSeries;
+  diagramText?: string;
+};
 
 /** Share composition with design-only revisions. Pagination and copy are already fixed. */
 export function composePresentation(
-  title: string, subtitle: string | undefined, pages: PresentationPage[],
-  design: PresentationDesign, fontFace: string
+  title: string,
+  subtitle: string | undefined,
+  pages: PresentationPage[],
+  design: PresentationDesign,
+  fontFace: string,
+  artwork: readonly (Artwork | undefined)[] = chooseArtwork(title, subtitle, pages),
+  onlySlide?: number
 ) {
   const deck = new PptxGenJS();
   deck.layout = 'LAYOUT_WIDE';
@@ -65,10 +75,12 @@ export function composePresentation(
 
   const palette = paletteFor(design);
   const layouts = planLayouts(pages, palette);
-  addCover(deck, fontFace, palette, title, subtitle);
+  if (onlySlide === undefined || onlySlide === 0) addCover(deck, fontFace, palette, title, subtitle, artwork[0]);
   pages.forEach((page, index) => {
+    if (onlySlide !== undefined && index + 1 !== onlySlide) return;
     const slide = deck.addSlide();
-    const composed = addPageLayout(deck, slide, fontFace, page, layouts[index], palette);
+    const art = artwork[index + 1] ?? artwork[0];
+    const composed = addPageLayout(deck, slide, fontFace, page, layouts[index], palette, art);
     if (page.chart) {
       addChartPage(deck, slide, page.chart, page.points.flat(), fontFace, palette);
     } else if (!composed) {

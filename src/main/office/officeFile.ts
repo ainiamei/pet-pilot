@@ -782,7 +782,10 @@ function resizeSlideParagraph(node: Element) {
   const text = paragraphText(node).map(t => t.textContent ?? '').join('');
   const size = slideTextSize(text, width, height, Number(match[1]));
   if (!size) throw Error('新文字超出该页可读范围，请缩短文字。原稿未改动。');
-  for (const run of nodes(node, 'rPr')) run.setAttribute('sz', String(size * 100));
+  // The end-of-paragraph size is used for the next character typed in
+  // PowerPoint and is part of the original native layout signature.
+  for (const run of [...nodes(node, 'rPr'), ...nodes(node, 'endParaRPr')])
+    run.setAttribute('sz', String(size * 100));
 }
 
 function verifySlideCell(node: Element, edit: TextEdit, cell: SlideCellTarget | undefined) {
@@ -842,6 +845,7 @@ function replaceParagraph(node: Element, edit: TextEdit) {
 export interface OfficePatchGuard {
   source: Buffer;
   restyle?: ReturnType<typeof planRestyle>;
+  prepareSlide?(index: number, original: Document): Promise<Document>;
   check(input: string, output: string): void;
   verify(staged: string): Promise<void>;
 }
@@ -919,6 +923,10 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
       if (format === 'pptx' && !Number.isInteger(operation.slide)) throw new Error('编辑页码必须是整数。');
       const member = format === 'pptx' ? members[(operation.slide ?? 0) - 1] : undefined;
       if (format === 'pptx' && !member) throw new Error('编辑页码超出范围。');
+      if (member && guard?.prepareSlide && !changed.has(member.file)) {
+        const original = await readXml(zip, member.file, 'sld');
+        changed.set(member.file, await guard.prepareSlide((operation.slide ?? 0) - 1, original));
+      }
       const current = member ? await load(member.file, 'sld') : doc;
       const rows = paragraphs(current, format);
       const node = rows[operation.paragraph - 1];

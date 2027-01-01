@@ -47,6 +47,207 @@ module.exports = ({
   readPresentation
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
+  test('6. subject drawings and teaching figures follow the content in the same theme and survive slide editing', async ({
+    browser
+  }) => {
+    const illustrations = new Set();
+    for (const [title, heading, bullet, subject, diagram] of [
+      ['工作表中的单元格', '数据录入', '选中单元格，核对录入的日期和显示格式。', 'sheet', 'selection'],
+      ['文档排版基础', '段落间距', '在“标题 1" 样式中设置段前和段后的空白。', 'page', 'spacing'],
+      ['手机摄影入门', '构图', '试用三分法将主体放在交叉点。', 'camera', 'thirds']
+    ]) {
+      const items = [
+        [heading, bullet, '选取相同的练习样本，记录调整前后的差异。'],
+        ['练习准备', '保留初始版本供后续核对。', '使用独立的样本进行练习。'],
+        ['复核要点', '和原始样本并排比较。', '向同学解释选择的理由。']
+      ];
+      const body = draft(items).replace('照片备份与恢复', title);
+      const job = orchestrate(browser, [body], { workspace: folder() });
+      const run = async (input) => (await job.run('auto', input)).messages.at(-1);
+      const original = await run('制作 4 页暖色风格的' + title + '培训 PPT，带演讲备注。');
+      assert.equal(original.runStatus, 'completed', original.content);
+      const [file] = original.artifacts;
+      const bytes = fs.readFileSync(file);
+      const deck = await readPresentation(file, bytes);
+      const inspect = async (data, slide) => {
+        const zip = await JSZip.loadAsync(data);
+        assert(!Object.keys(zip.files).some((path) => /^ppt\/media\/.+/.test(path)));
+        return zip.file('ppt/slides/slide' + slide + '.xml').async('string');
+      };
+      const shapes = (slide) => slide.blocks.filter((b) => !b.text);
+      illustrations.add(
+        JSON.stringify(shapes(deck.slides[0]).map((b) => [b.geometry, b.x, b.y, b.width, b.height]))
+      );
+      assert((await inspect(bytes, 1)).includes('Intovo Art v1 ' + subject + ' '), title);
+      assert((await inspect(bytes, 2)).includes('Intovo Art v1 ' + diagram + ' '), heading);
+      for (const [i, slide] of deck.slides.entries()) {
+        assert(slide.editing.native && !slide.textOnly);
+        assert(slide.blocks.length <= 120);
+        if (i) {
+          const expected = items[i - 1].map((line) => line.replace('“标题 1"', '“标题 1”'));
+          assert.deepEqual(slide.paragraphs, [...expected, String(i + 1).padStart(2, '0')]);
+          assert.equal(slide.notes, notes[i - 1]);
+        }
+      }
+      const figure = deck.slides[1];
+      const copy = figure.blocks.filter((b) => b.text).slice(1, -1);
+      assert(
+        copy.every((b) => b.x > 0.44),
+        'room for illustration beside editable text'
+      );
+      assert(shapes(figure).filter((b) => b.x + b.width < copy[0].x && b.y > 0.23 && b.y < 0.87).length > 6);
+      if (diagram === 'thirds') {
+        const grid = shapes(figure).filter((b) => b.height > 0.32 && b.width < 0.004);
+        assert.equal(grid.length, 2);
+        const rows = shapes(figure).filter(
+          (b) => b.x + b.width < copy[0].x && b.width > 0.26 && b.height < 0.006
+        );
+        assert.equal(rows.length, 2);
+        for (const i of [0, 1]) {
+          assert(Math.abs(grid[i].x + grid[i].width / 2 - rows[0].x - (rows[0].width * (i + 1)) / 3) < 0.001);
+          assert(
+            Math.abs(rows[i].y + rows[i].height / 2 - grid[0].y - (grid[0].height * (i + 1)) / 3) < 0.001
+          );
+        }
+      }
+      const edited = await run('把第 1 页标题改为「新员工实操入门」');
+      assert.equal(edited.runStatus, 'completed', edited.content);
+      const revised = await run('整份换成商务蓝风格，保留原稿。');
+      assert.equal(revised.runStatus, 'completed', revised.content);
+      const [copyFile] = revised.artifacts;
+      const copyBytes = fs.readFileSync(copyFile);
+      const next = await readPresentation(copyFile, copyBytes);
+      assert.deepEqual(next.slides[0].paragraphs, ['新员工实操入门']);
+      assert((await inspect(copyBytes, 1)).includes('Intovo Art v1 ' + subject + ' '));
+      assert((await inspect(copyBytes, 2)).includes('Intovo Art v1 ' + diagram + ' '));
+      for (const [i, page] of deck.slides.entries()) {
+        if (i) assert.deepEqual(next.slides[i].paragraphs, page.paragraphs);
+        assert.equal(next.slides[i].notes, page.notes);
+      }
+      assert(fs.readFileSync(file).equals(bytes));
+    }
+    assert.equal(illustrations.size, 3);
+  });
+  test('6. teaching figures retarget actual cells on edits and remove ambiguous highlights without touching siblings', async ({
+    browser
+  }) => {
+    const items = [
+      ['录入数据', '在 A2 单元格输入交通费，在 B2 输入餐费。', '核对数值或日期格式，避免影响后续计算。'],
+      ['计算示例', '在 C2 单元格输入公式 ' + '\x60=A2+B2\x60' + '。', '核对结果是否等于两项之和。'],
+      ['核对结果', '将总额与付款凭证相加核对。', '标出缺少凭证的项目。']
+    ];
+    const job = orchestrate(browser, [draft(items).replace('照片备份与恢复', '电子表格入门')], {
+      workspace: folder()
+    });
+    const execute = async (prompt) => {
+      const original = (await job.run('auto', prompt)).messages.at(-1);
+      assert.equal(original.runStatus, 'completed', original.content);
+      const [file] = original.artifacts;
+      const bytes = fs.readFileSync(file);
+      const deck = await readPresentation(file, bytes);
+      const xml = await (await JSZip.loadAsync(bytes)).file('ppt/slides/slide2.xml').async('string');
+      assert(xml.includes('Intovo Art v1 selection 1'));
+      assert(!deck.slides[1].textOnly);
+      const marks = deck.slides[1].blocks.filter(
+        (b) => !b.text && b.background === '#AC3B1C' && b.x < 0.4 && b.y > 0.31 && b.y < 0.85
+      );
+      return { file, bytes, deck, marks };
+    };
+    const initial = await execute('帮我做一份暖色 4 页电子表格入门培训 PPT，带演讲备注。');
+    assert.equal(initial.deck.slides[2].paragraphs[1], '在 C2 单元格输入公式 =A2+B2。');
+    const changed = await execute('把第2页的「A2」替换为「C2」。');
+    const shifted = await execute('把第2页的「B2」替换为「C3」。');
+    const distant = await execute('把第2页的「C3」替换为「A4」。');
+    const outside = await execute('把第2页的「A4」替换为「E24」。');
+    const restored = await execute('把第2页的「E24」替换为「D2」。');
+    for (const result of [initial, changed, shifted, restored]) {
+      assert.equal(result.marks.length, 5);
+      assert(fs.readFileSync(result.file).equals(result.bytes));
+      for (const i of [0, 2, 3]) assert.deepEqual(result.deck.slides[i], initial.deck.slides[i]);
+      assert.equal(result.deck.slides[1].notes, initial.deck.slides[1].notes);
+    }
+    const width = (4.52 * 0.189) / (40 / 3);
+    assert(Math.abs(changed.marks[0].x - initial.marks[0].x - width) < 0.001);
+    assert(Math.abs(restored.marks[0].x - changed.marks[0].x - width) < 0.001);
+    assert(Math.abs(initial.marks[0].width - shifted.marks[0].width - width) < 0.001);
+    assert(shifted.marks[2].height > changed.marks[2].height * 1.8);
+    assert.equal(distant.marks.length, 0);
+    assert.equal(outside.marks.length, 0);
+    const next = (await job.run('auto', '整份改成商务蓝，保持正文不变。')).messages.at(-1);
+    assert.equal(next.runStatus, 'completed', next.content);
+    const [styled] = next.artifacts;
+    const deck = await readPresentation(styled, fs.readFileSync(styled));
+    assert.deepEqual(deck.slides[1].paragraphs, restored.deck.slides[1].paragraphs);
+    assert(
+      deck.slides[1].blocks.some(
+        (b) =>
+          b.background === '#1847C9' && b.x === restored.marks[0].x && b.width === restored.marks[0].width
+      )
+    );
+    // The marker alone cannot authorize overwriting a customized drawing.
+    const archive = await JSZip.loadAsync(initial.bytes);
+    const part = 'ppt/slides/slide2.xml';
+    const xml = await archive.file(part).async('string');
+    const renamed = xml.replace('name="Slide 2"', 'name="用户自定页面"');
+    assert.notEqual(renamed, xml);
+    archive.file(part, renamed);
+    const bytes = await archive.generateAsync({ type: 'nodebuffer' });
+    const attachment = path.join(folder(), '课件.pptx');
+    fs.writeFileSync(attachment, bytes);
+    const refusal = (
+      await job.orchestrator.sendMessage({
+        sessionId: job.session.id,
+        mode: 'auto',
+        prompt: '把附件第2页的「A2」替换为「C2」。',
+        attachments: [attachment]
+      })
+    ).messages.at(-1);
+    assert.notEqual(refusal.runStatus, 'completed');
+    assert.match(refusal.content, /无法无损重排/);
+    assert(!refusal.artifacts?.length);
+    assert(fs.readFileSync(attachment).equals(bytes));
+  });
+  test('6. teaching figures preserve quoted code and omit a guessed cell for ambiguous addresses', async ({
+    browser
+  }) => {
+    for (const entry of ['A2 或 B2', 'A2 和 D4', 'B2:B3', 'Sheet2!B3', 'XFD123']) {
+      const body = draft([
+        ['数据录入', '选中单元格 ' + entry + ' 输入样本。', '对照测试数据检查输入内容。'],
+        ['公式示例', '在讲义中保留 Markdown 的反引号 \x60=A2+B2\x60。', '同学们可以辨认源码。'],
+        ['检查文本', '对照讲义确认格式是否正确。', '注意不要遗漏选中范围。']
+      ]).replace('照片备份与恢复', 'Excel 课堂讲义');
+      const job = orchestrate(browser, [body], { workspace: folder() });
+      const message = (
+        await job.run('auto', '制作 4 页电子表格入门 PPT，保留 Markdown 示例中的反引号，附备注。')
+      ).messages.at(-1);
+      assert.equal(message.runStatus, 'completed', message.content);
+      const zip = await JSZip.loadAsync(fs.readFileSync(message.artifacts[0]));
+      assert.doesNotMatch(await zip.file('ppt/slides/slide2.xml').async('string'), /Intovo Art v1 selection/);
+      assert.match(await zip.file('ppt/slides/slide3.xml').async('string'), /\x60=A2\+B2\x60/);
+    }
+  });
+  test('6. legacy illustration layouts stay editable after a new topic and a restyle', async ({
+    browser
+  }) => {
+    const body = draft([
+      ['构图练习', '不要使用三分法把主体放在交点。', '这次尝试将主体放在正中。'],
+      ['小组讨论', '并排观察两个版本。', '记录各自的感受。'],
+      ['结束练习', '收集大家的反馈。', '总结选择标准。']
+    ]).replace('照片备份与恢复', 'WordPress 内容创作');
+    const job = orchestrate(browser, [body], { workspace: folder() });
+    const run = async (input) => {
+      const message = (await job.run('auto', input)).messages.at(-1);
+      assert.equal(message.runStatus, 'completed', message.content);
+      const zip = await JSZip.loadAsync(fs.readFileSync(message.artifacts[0]));
+      for (const i of [1, 2]) {
+        const slide = await zip.file('ppt/slides/slide' + i + '.xml').async('string');
+        assert.doesNotMatch(slide, /Intovo Art/);
+      }
+    };
+    await run('制作 4 页关于内容创作的 PPT，带演讲备注。');
+    await run('把第1页标题改为「摄影入门」');
+    await run('换成暖色调');
+  });
   test('6. restyle pins the requested file, retains exact edits and never rewrites a changed delivery', async ({
     browser
   }) => {

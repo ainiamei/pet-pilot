@@ -1291,7 +1291,7 @@ export class PresentationTurn {
       const candidate = repair ? repair.merge(result.content) : result.content;
       try {
         if (result.toolCalls.length) throw Error('请直接撰写正文，禁止调用工具。');
-        parsed = noteRepair ? noteRepair.merge(candidate) : readDraft(candidate);
+        parsed = noteRepair ? noteRepair.merge(candidate) : readDraft(candidate, prompt);
         draft = reviewDraft(
           parsed,
           pageTarget,

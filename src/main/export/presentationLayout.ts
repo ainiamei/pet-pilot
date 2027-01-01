@@ -1,10 +1,12 @@
 import type PptxGenJS from 'pptxgenjs';
 import type { Palette } from './presentationDesign';
+import { drawArtwork, isFigure, type Artwork } from './presentationArtwork';
 import { slideTextSize } from './presentationLines';
 
 interface Page {
   title: string;
   points: string[][];
+  diagramText?: string;
   source?: string;
   chart?: unknown;
 }
@@ -51,8 +53,9 @@ class Canvas {
     readonly palette: Palette
   ) {}
 
-  shape(type: Geometry, color: string, x: number, y: number, w: number, h: number) {
+  shape(type: Geometry, color: string, x: number, y: number, w: number, h: number, objectName?: string) {
     this.slide.addShape(this.deck.ShapeType[type], {
+      objectName,
       x,
       y,
       w,
@@ -60,6 +63,16 @@ class Canvas {
       fill: { color },
       line: { transparency: 100 }
     });
+  }
+
+  artwork(art: Artwork, x: number, y: number, d: number, text?: string) {
+    drawArtwork(
+      art,
+      this.palette,
+      (kind, color, left, top, width, height, name) =>
+        this.shape(kind, color, x + left * d, y + top * d, width * d, height * d, name),
+      text
+    );
   }
 
   dot(color: string, x: number, y: number, d: number) {
@@ -105,12 +118,21 @@ class Canvas {
 
 /** Compose an illustration entirely from native shapes. The same primitives
  * are supported by the chat preview and the title-editing round trip. */
-function illustration(c: Canvas, x: number, y: number, d: number) {
+function illustration(c: Canvas, x: number, y: number, d: number, art?: Artwork) {
   const { design, ink, paper, tint, accent, highlight, secondary } = c.palette;
   const disk = (color: string, left: number, top: number, size: number) =>
     c.dot(color, x + left * d, y + top * d, size * d);
   const box = (color: string, left: number, top: number, w: number, h: number) =>
     c.rect(color, x + left * d, y + top * d, w * d, h * d);
+  if (art) {
+    if (design === 'night') {
+      disk('153C50', 0.5, 0.5, 1);
+      disk('12545F', 0.5, 0.5, 0.82);
+    }
+    if (design === 'report') disk(tint, 0.5, 0.5, 1);
+    c.artwork(art, x, y, d);
+    return;
+  }
   switch (design) {
     case 'report': {
       // An interlocking modular grid, with no axis or fictitious data.
@@ -157,7 +179,14 @@ function illustration(c: Canvas, x: number, y: number, d: number) {
   }
 }
 
-export function addCover(deck: PptxGenJS, font: string, palette: Palette, title: string, subtitle?: string) {
+export function addCover(
+  deck: PptxGenJS,
+  font: string,
+  palette: Palette,
+  title: string,
+  subtitle?: string,
+  art?: Artwork
+) {
   const c = new Canvas(deck, deck.addSlide(), font, palette);
   const { design, paper, ink, accent, muted, inverse, rule, highlight } = palette;
   const dark = design === 'night';
@@ -169,7 +198,7 @@ export function addCover(deck: PptxGenJS, font: string, palette: Palette, title:
   const left = 12.55 - diameter;
   const w = left - inset - 0.22;
   const top = minimal ? 1.03 : report ? 1.26 : 0.88;
-  illustration(c, left, 3.73 - diameter / 2, diameter);
+  illustration(c, left, 3.73 - diameter / 2, diameter, art);
   if (minimal) {
     c.rect(ink, inset, 0.82, width, 0.025);
     c.rect(ink, inset, 6.62, width, 0.025);
@@ -285,12 +314,12 @@ export function planLayouts(pages: Page[], palette: Palette) {
   return layouts;
 }
 
-function splitPage(c: Canvas, title: string, points: string[]) {
+function splitPage(c: Canvas, title: string, points: string[], art?: Artwork) {
   const { design, ink, highlight, tint, accent } = c.palette;
   const light = design === 'minimal' || design === 'guide';
   if (design !== 'minimal') c.rect(light ? tint : ink, 0, 0, 4.72, 6.55);
   else c.rect(ink, 4.71, 0.85, 0.02, 5.25);
-  illustration(c, 0.72, 4.39, 1.58);
+  illustration(c, 0.72, 4.39, 1.58, art);
   c.rect(light ? accent : highlight, 0.7, 0.78, 0.72, 0.065);
   c.text(title, 0.68, 1.22, 3.54, 2.91, 34, light ? ink : 'F7FBFC', true, 'left', 'top');
   rows(c, points, 5.26, 0.85, 7.14, 5.25);
@@ -316,15 +345,17 @@ export function addPageLayout(
   font: string,
   page: Page,
   layout: Layout,
-  palette: Palette
+  palette: Palette,
+  art?: Artwork
 ) {
   const c = new Canvas(deck, slide, font, palette);
   const { design, ink, paper, highlight, accent, rule, secondary, body, inverse } = palette;
   const points = page.points.map((entry) => entry[0]);
   const dark = layout === 'closing' && design !== 'minimal';
   slide.background = { color: dark ? ink : paper };
-  if (layout === 'split') {
-    splitPage(c, page.title, points);
+  const figure = art && isFigure(art) && (layout === 'focus' || layout === 'split' || layout === 'lines');
+  if (layout === 'split' && !figure) {
+    splitPage(c, page.title, points, art);
     return true;
   }
   if (design === 'minimal') c.rect(ink, inset, 0.54, width, 0.023);
@@ -334,6 +365,11 @@ export function addPageLayout(
       c.dot(i ? secondary : dark ? highlight : accent, inset + i * 0.22 + 0.06, 0.51, 0.125);
   } else c.rect(dark ? highlight : accent, inset, 0.54, 0.62, 0.065);
   c.text(page.title, inset, 0.74, width, 1.14, 33, dark ? 'F7FBFC' : ink, true);
+  if (figure) {
+    c.artwork(art, inset, 1.95, 4.52, page.diagramText ?? [page.title, ...points].join('\n'));
+    rows(c, points, 5.72, 2.02, 6.74, 4.44);
+    return true;
+  }
   switch (layout) {
     case 'focus':
       focusPage(c, points);
