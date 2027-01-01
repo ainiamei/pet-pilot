@@ -649,6 +649,54 @@ async function verifyNaturalEdit(workbench, read, timeoutMs) {
   };
 }
 
+async function verifyTopicReply(workbench, read, timeoutMs) {
+  const question = await sendFromComposer(workbench, '帮我写一个PPT', 'auto');
+  if (
+    question.status !== 'answered' ||
+    question.artifacts.length ||
+    question.calls.length ||
+    question.bundled ||
+    !question.content.includes('主题')
+  )
+    throw Error('presentation_missing_topic');
+  const details = '应届生面试准备，共5页，讲清自我介绍、项目举例和如何反问面试官。';
+  const wait = (script, reason) => poll(() => workbench.evaluate(script), 15000, reason);
+  await wait(
+    "(()=>{const editor=document.querySelector('.composer-textarea'); if(!editor||editor.value||editor.disabled)return false;editor.focus();return document.activeElement===editor;})()",
+    'presentation_topic_ready'
+  );
+  await workbench.input('insertText', { text: details });
+  await wait('document.activeElement.value===' + JSON.stringify(details), 'presentation_topic_input');
+  for (const type of ['rawKeyDown', 'keyUp'])
+    await workbench.input('dispatchKeyEvent', {
+      type,
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      modifiers: 0
+    });
+  const result = await workbench.awaitTurn(question.sessionId, { after: question.replyId, timeoutMs });
+  if (result.status !== 'completed' || result.artifacts.length !== 1)
+    throw Error('presentation_topic_delivery');
+  const pages = await contents(await read(result.artifacts[0]));
+  const visible = pages
+    .slice(1)
+    .flatMap((p) => p.paragraphs)
+    .join('\n');
+  return {
+    topicReplyCount:
+      result.bundled &&
+      !result.checkpoint &&
+      result.calls.length === 1 &&
+      result.calls[0].name === 'export_office_document' &&
+      result.calls[0].status === 'done' &&
+      pages.length === 5,
+    topicReplyCoverage:
+      pages.every((p, i) => p.paragraphs.filter((v) => /\p{L}/u.test(v)).length >= (i ? 3 : 1)) &&
+      ['自我介绍', '项目举例', '反问面试官'].every((term) => visible.includes(term))
+  };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -745,6 +793,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const structures = await verifySlideCells(workbench, read, timeoutMs);
   const merged = await verifyMergedTable(workbench, read, timeoutMs);
   const natural = await verifyNaturalEdit(workbench, read, timeoutMs);
+  const topicReply = await verifyTopicReply(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -758,6 +807,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ...structures,
       ...merged,
       ...natural,
+      ...topicReply,
       formulaChartVerified: formula.verified,
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),

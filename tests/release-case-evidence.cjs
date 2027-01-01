@@ -57,6 +57,8 @@ const requiredEvidence = {
     'mergedLayoutPreserved',
     'naturalScopeConfirmed',
     'naturalTargetsPreserved',
+    'topicReplyCount',
+    'topicReplyCoverage',
     'endpointLabelClear',
     'unselectedDataExcluded',
     'repeatedDeckPreserved',

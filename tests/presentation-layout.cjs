@@ -118,6 +118,53 @@ module.exports = ({
       assert.equal(view.slides.length, total);
     }
   });
+  test('6. a bare topic with a page count and agenda keeps the page contract through retry and export', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const topic = '应届生面试准备，共5页，讲清自我介绍、项目举例和如何反问面试官。';
+    const plan = [
+      ['自我介绍', '从申请岗位要求中选出一项能力。', '用自己的具体工作说明这项能力。'],
+      ['项目举例', '区分团队目标和自己的职责。', '讲清做过的决定及验证办法。'],
+      ['反问面试官', '请对方举例说明岗位的主要挑战。', '根据回答追问协作与反馈方式。'],
+      ['模拟练习', '请同学听完后复述你的主要贡献。', '把对方听不懂的术语换成具体动作。']
+    ];
+    const response = (items) => draft(items).replace('照片备份与恢复', '应届生面试准备');
+    const task = orchestrate(
+      browser,
+      [
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          assert(messages.some((m) => m.content.includes('共 5 页')));
+          assert.match(messages.at(-1).content, /自我介绍、项目举例和如何反问面试官/);
+          return response(plan).replace('反问面试官', '候选人提问');
+        },
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          assert.match(messages.at(-1).content, /缺少.*反问面试官/);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          return response(plan);
+        }
+      ],
+      { workspace }
+    );
+    const ask = (await task.run('auto', '帮我写一个PPT')).messages.at(-1);
+    assert.match(ask.content, /主题/);
+    const result = (await task.run('auto', topic)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.deepEqual(
+      result.toolCalls.map((t) => t.name),
+      ['export_office_document']
+    );
+    const file = result.artifacts[0];
+    const actual = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(actual.slides.length, 5);
+    assert.deepEqual(
+      actual.slides.slice(1).map((s) => s.paragraphs[0]),
+      plan.map((p) => p[0])
+    );
+    assert.deepEqual(fs.readdirSync(workspace), [path.basename(file)]);
+  });
   test('6. a topic question cannot silently bind a later chat, an inherited question, commands or a cancelled task', async ({
     browser
   }) => {
@@ -128,6 +175,19 @@ module.exports = ({
     const [first, reply] = pair;
     const topic = '光合作用';
     assert.match(presentationBrief(pair, topic).prompt, /光合作用/);
+    for (const details of [
+      '产品设计，共五页，包含用户研究、原型验证和设计交付。',
+      '5页，光合作用，介绍阳光、水和空气的作用。',
+      '面试准备，讲清自我介绍、项目举例和如何反问面试官，共 5 页。'
+    ]) {
+      const command = presentationBrief(pair, details);
+      assert.match(command?.prompt ?? '', /5 页的 PPT/, details);
+      assert.equal(
+        presentationRequest(command.prompt, { outputs: [], minimumOutputs: 0, effects: [], preserve: [] })
+          ?.count,
+        5
+      );
+    }
     assert.equal(presentationBrief([first, { ...reply, inherited: true }], topic), undefined);
     assert.equal(presentationBrief([{ ...first, id: 'different' }, reply], topic), undefined);
     assert.equal(presentationBrief([first, { ...reply, presentationTopicFor: undefined }], topic), undefined);
@@ -150,7 +210,12 @@ module.exports = ({
       '谢谢',
       '主题是什么？',
       'How are you?',
-      '帮我做个表格'
+      '帮我做个表格',
+      '产品培训，5页，讲清拍照技巧，然后发给同事',
+      '产品培训，共5页，先别做',
+      '产品培训，5页，讲清参数，另外做一个表格',
+      '你好吗，5页，说明步骤',
+      '课程作业，5页，讲清要求并删除文件'
     ]) {
       assert.equal(presentationBrief(pair, later), undefined, later);
     }

@@ -2125,7 +2125,7 @@ export class AgentOrchestrator {
       let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
           !initialChecks.length && allowedTools.has('office_file')
         ? new PresentationRevision(session, slides)
-        : deckRequest ? new PresentationTurn(deckRequest) : undefined;
+        : deckRequest ? new PresentationTurn(deckRequest, brief?.topics) : undefined;
       const toolHint = recheck ? '' : intentGuidance(intent, availableTools);
 
       const platformName =

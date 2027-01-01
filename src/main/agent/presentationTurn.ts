@@ -140,6 +140,36 @@ export function exactPresentationPages(prompt: string) {
 const emptyBrief =
   /^(?:麻烦|请|可以)?(?:你)?(?:给我|帮我|替我)?(?:制作|写|做|创建|起草|生成|准备|设计)(?:一下)?(?:一?[个份套])?(?:[一二两三四五六七八九十\d]{1,3}页的?)?(?:可编辑的?)?(?:PPTX?|演示文稿|幻灯片|PowerPoint)(?:[,，]?(?:共)?[一二两三四五六七八九十\d]{1,3}页)?(?:[,，]?(?:附|带|加|包含)(?:上)?(?:演讲者?|讲者)?(?:备注|讲稿))?(?:吧|谢谢)?[！!。]?$/iu;
 
+/** A short topic may be followed by a content brief, without the words “主题是”.
+ * Keep only short, explicit list items as visible coverage checks. A free-form
+ * clause is still passed to the writer, but is not a literal text constraint.
+ */
+function topicAgenda(title: string) {
+  const [name, ...details] = title.split(/\s*[,;]\s*/u);
+  if (!name || !details.length || isOrdinaryChat(name) || /[?？]|^(?:你|请|帮我|不要|先别)/u.test(name))
+    return;
+  const items: string[] = [];
+  for (const detail of details) {
+    const agenda =
+      /^(?:重点)?(?:讲清楚?|涵盖|包括|包含|说明|介绍|分别介绍|依次介绍|内容为|讲解)\s*[:：]?\s*(.{2,128}?)。?$/u.exec(
+        detail
+      );
+    if (
+      !agenda ||
+      /另(?:外|做)|再(?:帮|给|做|把|生成)|然后|并(?:发|写|做|生成|创建)|别做|不做|取消/u.test(detail)
+    )
+      return;
+    if (!agenda[1].includes('、')) continue;
+    const terms = agenda[1].split('、');
+    const last = terms.pop();
+    if (!last) continue;
+    terms.push(...last.split(/以及|和|与|及/u));
+    const anchors = terms.map((term) => term.trim().replace(/^(?:如何|怎么)/u, ''));
+    if (anchors.every((term) => /^[\p{L}\p{N} ·-]{2,14}$/u.test(term))) items.push(...anchors);
+  }
+  return { name, topics: items.length <= 10 ? [...new Set(items)] : [] };
+}
+
 /** Only consume the answer directly following our own local topic question.
  * Keep the user's actual reply in history, and bind the combined task to this turn. */
 export function presentationBrief(messages: readonly ChatMessage[], input: string) {
@@ -196,11 +226,12 @@ export function presentationBrief(messages: readonly ChatMessage[], input: strin
   const title = subject
     .replace(/[,]?(?:附|加|包含|带)(?:上)?(?:演讲者?|讲者)?(?:讲稿|备注)[。!！]?$/u, '')
     .trim();
+  const agenda = topicAgenda(title);
   if (
     !/^(?:主题(?:为|是|叫|[:：])|关于|面向|给.{1,25}(?:讲|介绍)|讲解|介绍|以.{2,40}为主题|[《「“"])/u.test(
       subject
     ) &&
-    !/^[\p{L}\p{N} ·-]{2,34}[。！!]?$/u.test(title)
+    !/^[\p{L}\p{N} ·-]{2,34}[。！!]?$/u.test(agenda?.name ?? title)
   )
     return;
   if (title.replace(/^(?:主题[为是叫:]?|关于|介绍|讲解)/u, '').replace(/[^\p{L}\p{N}]/gu, '').length < 2)
@@ -214,7 +245,7 @@ export function presentationBrief(messages: readonly ChatMessage[], input: strin
     subject.replace(/^主题(?:为|是|叫|[:：])\s*/u, '') +
     notes;
   if (!standaloneRequest(prompt) || (count !== undefined && (count < 2 || count > 32))) return;
-  return { prompt };
+  return { prompt, topics: agenda?.topics };
 }
 
 export function presentationRequest(
@@ -560,6 +591,7 @@ function reviewDraft(
   bound: Reference[],
   prompt: string,
   sections: string[],
+  topics: readonly string[],
   repeatsInstructions: (value: string) => boolean,
   retry: boolean
 ): Draft {
@@ -756,6 +788,11 @@ function reviewDraft(
   ]);
   if (missing)
     throw Error('须在可见正文中准确保留用户提供的' + missing.limit + missing.figure + '和对应条件。');
+  if (topics.length) {
+    const visible = slides.flatMap((page) => [page.title, ...page.bullets]).map(normalized);
+    const omitted = topics.filter((topic) => !visible.some((text) => text.includes(normalized(topic))));
+    if (omitted.length) throw Error('可见正文缺少' + omitted.join('、') + '。保留指定页数，逐项补齐。');
+  }
   if (missingNotes.length) throw new MissingNotes(raw, missingNotes, retry);
   return { title, slides };
 }
@@ -790,7 +827,10 @@ export class PresentationTurn {
   private evidenceMissing = false;
   readonly documents?: PresentationSources;
   private materialSummary = '';
-  constructor(readonly request: Request) {
+  constructor(
+    readonly request: Request,
+    private readonly topics: readonly string[] = []
+  ) {
     if (request.sources) this.documents = new PresentationSources(request.sources);
   }
   get delivered() {
@@ -955,6 +995,9 @@ export class PresentationTurn {
     ].join('\n');
     const material =
       prompt +
+      (this.topics.length
+        ? '\n正文标题或要点要逐项写出并解释这些内容：' + this.topics.join('、') + '。'
+        : '') +
       (sections.length
         ? '\n封面用 # 写标题。正文仅使用下面这组标题，依次填入三条要点和一句备注。\n' +
           sections.map((section) => '## ' + section).join('\n')
@@ -1020,6 +1063,7 @@ export class PresentationTurn {
           bound,
           prompt,
           sections,
+          this.topics,
           repeatsInstructions,
           noteRepair?.revisedDraft ?? attempt > 0
         );
