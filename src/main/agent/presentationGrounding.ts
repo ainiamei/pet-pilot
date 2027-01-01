@@ -133,7 +133,8 @@ export function practiceReview(evidence: readonly string[]) {
     for (const claim of practices(line)) {
       if (!allowed.has(key(claim)) && !(claim.optional && optional.has(key(claim)))) {
         if (claim.action === '准入') return '未提供这项准入或停用规定，请说明应核对哪些状态。';
-        if (claim.action === '设备') return '假定现场具备未提及的设备，请改写为手工核对方法。';
+        if (claim.action === '设备')
+          return '不能假定可扫码或扫描条码。请只写人工核对步骤，说明看什么、怎样发现差异和记录结果。';
         if (claim.action === '承诺') return '未经证实的服务承诺，请说明如何记录异常并确认处理方式。';
         if (claim.action === '自动') return '没有依据说明系统会自动处理，请改写为具体的人工核对方法。';
         if (claim.action === '缴费') return '未提供这项收费要求，请说明交接步骤。';

@@ -27,6 +27,8 @@ export interface DocumentSource {
   kind: 'word' | 'pdf' | 'text';
   lineOffset?: number;
   fallbackTitle?: string;
+  fromAnswer?: boolean;
+  verify?: () => void;
 }
 
 export interface SourceRequest {
@@ -278,6 +280,7 @@ export class PresentationSources {
 
   readonly verify = () => {
     this.request.revision?.verify();
+    this.request.note?.verify?.();
     for (const [file, version] of this.versions) {
       const info = lstatSync(file, { throwIfNoEntry: false });
       if (!info?.isFile() || info.size !== version.size || !matchesFileVersion(file, version))

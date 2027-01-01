@@ -81,6 +81,94 @@ function pdfRows(body: string) {
   });
 }
 
+/** Remove only a final assistant offer or request for more context. Keep
+ * caveats, user-authored notes, locked text and original line coordinates. */
+function answerBody(note: DocumentSource, request: SourceRequest, complete: boolean) {
+  const rows = note.body.split(/\r\n?|\n/u);
+  let last = rows.length - 1;
+  while (last > 0 && !rows[last].trim()) last--;
+  const tail = rows[last]?.trim().replace(/^[*_（(]+|[*_）)]+$/gu, '') ?? '';
+  if (
+    !complete &&
+    last > 0 &&
+    !request.locks.some((lock) => tail.includes(lock)) &&
+    !/[\d%％¥￥]|不得|必须|尚未|例外|除外|预算|截至|截止/u.test(tail) &&
+    /^(?:(?:注[:：]\s*)?根据[你您]提供的(?:资料|信息|内容)[，,]\s*仅包含上述[\p{L}、 ]{1,42}(?:信息|内容)。)?(?:(?:若需|如需)(?:第[一二三四五六七八九十]+部分|更多|其他|其它)(?:内容|信息|资料)[，,]\s*请补充(?:相关|更多)?(?:资料|信息|内容)|如果[你您]还?需要(?:我帮[你您]?)?(?:进一步)?(?:调整|修改|补充|帮助)[，,]\s*请随时(?:告诉我|告知))[。！!]?$/u.test(
+      tail
+    )
+  )
+    rows[last] = '';
+  // A numbered placeholder conveys order but makes a poor file name. Reuse
+  // descriptive labels from the actual paragraphs without generating new text.
+  const labels = new Set<string>();
+  for (const row of rows) {
+    const label = /^\s*(?:\d+[.、)]\s*|[-*•]\s+)?([\p{L} ]{4,20})[:：]\s*\S/u.exec(row)?.[1].trim();
+    if (label && !/^(?:截止日期|验收条件|预算上限|交付日期)$/u.test(label)) labels.add(label);
+    if (labels.size === 2) break;
+  }
+  const label = [...labels].join('与');
+  return { ...note, body: rows.join('\n'), fallbackTitle: label || note.fallbackTitle };
+}
+
+/** Prefer a repeated section label over an arbitrary common substring. */
+function sectionSubject(groups: Passage[][]) {
+  const headings = [...new Set(groups.map((group) => group[0].heading).filter(Boolean))];
+  if (!headings.length) {
+    // Some answers list the subject as the first item, before labelled values.
+    const first = groups[0]?.[0].original ?? '';
+    const subject = /^(?:1[.、)]\s*)?([\p{L} ]{4,20})$/u.exec(first)?.[1].trim();
+    if (subject && groups[0].slice(1).some((row) => /[：:]/u.test(row.original))) return subject;
+    return;
+  }
+  const labels = headings.map((h) => h.split(/\s+(?:-|–|—|·|\|)\s+|[:：]/u)[0].trim());
+  if (headings.length > 1 && labels[0].length >= 2 && labels.every((label) => label === labels[0]))
+    return labels[0];
+  const title = headings.join(' · ');
+  if (width(title) <= 82) return title;
+}
+
+/** Recognize a numbered slide plan only when the first page is explicitly
+ * a cover. Leave unnumbered prose and ordinary "第 2 页" references alone.
+ * Blank removed cover rows instead of splicing them, preserving source lines. */
+function numberedOutline(note: DocumentSource) {
+  const rows = note.body.split(/\r\n?|\n/u);
+  const plain = (line: string) =>
+    line
+      .trim()
+      .replace(/^#{1,6}\s+|^[-*•]\s+/u, '')
+      .replace(/\*\*([^*]+)\*\*/gu, '$1')
+      .trim();
+  const pages = rows.flatMap((row, index) => {
+    const match = /^(?:第\s*(\d{1,3})\s*页|slide\s+(\d{1,3}))\s*[:：–—-]\s*(.+)$/iu.exec(plain(row));
+    return match ? [{ index, number: Number(match[1] ?? match[2]), label: match[3].trim() }] : [];
+  });
+  const cover = pages[0];
+  if (pages.length < 2 || !/^(?:封面页?|cover|title slide)$/iu.test(cover.label)) return;
+  if (pages.some((page, i) => page.number !== i + 1))
+    throw Error('大纲页码不连续或有重复，请核对页码后重试。');
+  if (rows.slice(0, cover.index).some((row) => row.trim())) return;
+  let title = '',
+    subtitle = '';
+  for (let i = cover.index + 1; i < pages[1].index; i++) {
+    const line = plain(rows[i]);
+    if (!line || /^[-=─_]{3,}$/u.test(line)) continue;
+    const label = /^(主?标题|副标题|title|subtitle)\s*[:：]\s*(.+)$/iu.exec(line);
+    if (!label) return;
+    if (/^(副标题|subtitle)$/iu.test(label[1]) && !subtitle) subtitle = label[2];
+    else if (/^(主?标题|title)$/iu.test(label[1]) && !title) title = label[2];
+    else return;
+  }
+  if (!title || width(title) > 88 || width(subtitle) > 96) return;
+  rows.fill('', cover.index, pages[1].index);
+  rows[cover.index] = '# ' + title;
+  for (const { index, label } of pages.slice(1)) rows[index] = '## ' + label;
+  return {
+    document: { ...note, body: rows.join('\n') },
+    subtitle: subtitle || undefined,
+    count: pages.length
+  };
+}
+
 function readSections(documents: DocumentSource[], prompt: string, locks: string[], all: boolean) {
   const groups: Passage[][] = [];
   let title = '';
@@ -127,6 +215,11 @@ function readSections(documents: DocumentSource[], prompt: string, locks: string
         !/^\d+$/u.test(clean);
       if ((header || plain) && !(all && header?.[3]) && width(clean) <= 96 && !/^(?:[-*+•]\s)/u.test(raw)) {
         const label = (header?.[2] ?? header?.[3] ?? clean).replace(/[:：]$/u, '');
+        if (doc.fromAnswer && /^第[一二三四五六七八九十\d]+部分$/u.test(label)) {
+          group = [];
+          heading = '';
+          continue;
+        }
         // Word commonly uses Heading 1 for the document and Heading 2
         // for its first section instead of a dedicated Title paragraph.
         if (!title && !id && doc.kind === 'word' && heading && header?.[1]) title = heading;
@@ -179,9 +272,17 @@ function prioritize(group: Passage[]) {
   return sorted.sort((a, b) => Number(b.required || first.has(b)) - Number(a.required || first.has(a)));
 }
 
-function pageHeading(group: Passage[], ordinal: number) {
+function pageHeading(group: Passage[], ordinal: number, fromAnswer = false) {
   const labels = [...new Set(group.map((r) => r.heading).filter(Boolean))];
   const first = group[0];
+  if (fromAnswer && !labels.length) {
+    for (const row of group) {
+      const text = row.original.replace(/^\d+[.、)]\s*/u, '');
+      const label = /^([\p{L} ]{2,20}?)(?=[：:]|\s+\d)/u.exec(text)?.[1].trim();
+      if (label) return label;
+    }
+    return '要点 ' + ordinal;
+  }
   const prefix = /^([^，。；：:!?！？]{2,20})[：:，]/u.exec(first.text)?.[1];
   const label = labels.length
     ? labels.join(' · ')
@@ -212,12 +313,27 @@ export async function outlineDocuments(
   progress: (message: string) => void
 ) {
   const complete = preserveAll(prompt);
-  const { groups, title: headline } = readSections(documents, prompt, request.locks, complete);
+  const note = request.note?.fromAnswer ? answerBody(request.note, request, complete) : request.note;
+  const outline = note && numberedOutline(note);
+  const subtitle = outline?.subtitle;
+  const { groups, title: headline } = readSections(
+    note ? [outline?.document ?? note] : documents,
+    prompt,
+    request.locks,
+    complete
+  );
+  if (outline) {
+    if (groups.length + 1 !== outline.count) throw Error('大纲有页面缺少正文或分节不清，请逐页核对。');
+    count ??= outline.count;
+  }
   const all = groups.flat();
   const title =
     request.title ||
     (documents.length === 1
-      ? headline || documents[0].fallbackTitle || path.parse(documents[0].name).name
+      ? headline ||
+        (note?.fromAnswer && sectionSubject(groups)) ||
+        note?.fallbackTitle ||
+        path.parse(documents[0].name).name
       : documents.map((d) => path.parse(d.name).name).join(' · ')
     ).slice(0, 48);
   const fields = reserveFields(prompt, all);
@@ -297,7 +413,7 @@ export async function outlineDocuments(
     const selected = group.filter((row) => chosen.has(row));
     if (!selected.length) throw Error('第 ' + (index + 2) + ' 页缺少可排版的正文，请缩短段落或减少页数。');
     for (const row of selected) kept.add(row.id);
-    const heading = pageHeading(selected, index + 1);
+    const heading = pageHeading(selected, index + 1, note?.fromAnswer);
     const part = (usedHeadings.get(heading) ?? 0) + 1;
     usedHeadings.set(heading, part);
     const names = [...new Set(selected.map((r) => r.name))];
@@ -312,18 +428,19 @@ export async function outlineDocuments(
     };
   });
   if (all.some((row) => row.required && !kept.has(row.id))) throw Error('未能完整保留指定正文，请核对资料。');
-  const visible = [title, ...slides.flatMap((s) => [s.title, ...s.bullets])];
+  const visible = [title, subtitle ?? '', ...slides.flatMap((s) => [s.title, ...s.bullets])];
   const missing = request.locks.find(
     (lock) =>
       !slides.some((s) => [s.title, ...s.bullets].some((text) => text.includes(lock))) &&
+      !subtitle?.includes(lock) &&
       !(headline === title && title.includes(lock))
   );
   if (missing) throw Error('正文未能核对指定保留的「' + missing + '」，请检查资料或页数。');
-  const sourceName = request.note ? '本次消息中的资料' : '附件';
+  const sourceName = request.note ? request.note.name + '中的资料' : '附件';
   if (missingFigure(prompt, visible))
     throw Error(sourceName + '与要求中的金额、比例或上下限不符，请核对后重试。');
   const facts = presentationFacts(prompt);
-  for (const page of [{ title, bullets: [] }, ...slides]) {
+  for (const page of [{ title, bullets: subtitle ? [subtitle] : [] }, ...slides]) {
     for (const line of [page.title, ...page.bullets]) {
       const issue = facts.check(line, { heading: page.title, verbatim: true });
       if (issue) throw Error(sourceName + '与要求不符。' + issue);
@@ -331,5 +448,15 @@ export async function outlineDocuments(
   }
   const absent = facts.missing();
   if (absent) throw Error(absent);
-  return { title, slides, response, kept: kept.size, total: all.length, offlineFallback, complete, fields };
+  return {
+    title,
+    subtitle,
+    slides,
+    response,
+    kept: kept.size,
+    total: all.length,
+    offlineFallback,
+    complete,
+    fields
+  };
 }

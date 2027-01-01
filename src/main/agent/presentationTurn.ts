@@ -8,7 +8,7 @@ import { hasPresentationFact, presentationFacts } from './presentationFacts';
 import { measurements, missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { designForBrief } from '../export/presentationDesign';
 import { presentationLineCount } from '../export/presentationLines';
-import { presentationNotes } from './presentationNotes';
+import { presentationNotes, previousPresentationNotes } from './presentationNotes';
 import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
 import { restoreChartText } from './chartText';
 import { chartInputs, chartOutline, verifyChartLocks } from './presentationTables';
@@ -275,11 +275,21 @@ export function presentationRequest(
   prompt: string,
   requirements: TaskRequirements,
   attachments: readonly string[] = [],
-  previous?: ChatMessage
+  previous?: ChatMessage,
+  currentReply?: () => ChatMessage | undefined
 ) {
   if (prompt.length > 120000) return;
-  const notes = attachments.length ? undefined : presentationNotes(prompt);
-  const data = attachments.length || notes ? undefined : chatTableInput(prompt, previous);
+  const pasted = attachments.length ? undefined : presentationNotes(prompt);
+  const data = attachments.length || pasted ? undefined : chatTableInput(prompt, previous);
+  const answer = pasted || data ? undefined : previousPresentationNotes(prompt, previous, currentReply);
+  // In “转成 PPT” with an attachment, the selected file takes precedence.
+  if (
+    answer &&
+    !answer.implicit &&
+    (attachments.length || /附件|文件夹|其它文件|其他文件|attached|attachments?/iu.test(prompt))
+  )
+    return;
+  const notes = pasted ?? (attachments.length ? undefined : answer);
   const input = (notes?.instruction ?? data?.command ?? prompt).normalize('NFKC').trim();
   if (input.length > 1800 || !presentation.test(input)) return;
   const material =
@@ -517,7 +527,8 @@ function plannedSections(prompt: string, total?: number): string[] {
 class PageIssue extends Error {
   constructor(
     readonly index: number,
-    reason: string
+    reason: string,
+    readonly retained?: { heading: string; text: string }
   ) {
     super('第 ' + (index + 2) + ' 页' + reason);
   }
@@ -561,18 +572,29 @@ function pageRepair(candidate: string, sections: string[], problem: PageIssue | 
     const slot = issue.index + 1;
     if (!parts[slot]?.startsWith('## ')) return;
     const title =
-      sections[issue.index] ?? (targeted ? parts[slot].split('\n')[0].slice(3).trim() : undefined);
+      sections[issue.index] ??
+      (targeted ? parts[slot].split('\n')[0].slice(3).replaceAll('**', '').trim() : undefined);
     if (!title || targets.has(title)) return;
     targets.set(title, slot);
     requests.push('第 ' + (slot + 1) + ' 页「' + title + '」。' + issue.message);
   }
   return {
+    issues,
     request: '只重写' + requests.join('\n'),
     merge(response: string) {
-      const page = draftText(response).replace(
-        /^##[ \t]+(?:原定标题|原标题|页面标题|标题)[ \t]*[:：][ \t]*(.+)$/gmu,
-        (line, heading: string) => (targets.has(heading.trim()) ? '## ' + heading.trim() : line)
-      );
+      const page = draftText(response).replace(/^##[ \t]+([^\r\n]+)/gmu, (line, raw: string) => {
+        const heading = raw
+          .replaceAll('**', '')
+          .trim()
+          .replace(/^(?:原定标题|原标题|页面标题|标题)\s*[:：]\s*/u, '');
+        if (targets.has(heading)) return '## ' + heading;
+        // A writer may echo the requested page number. Both number and heading
+        // must point to the same original page before the prefix is removed.
+        const numbered = /^(?:第\s*(\d+)\s*页|slide\s+(\d+))\s*[:：–-]\s*(.+)$/iu.exec(heading);
+        if (numbered && targets.get(numbered[3]) === Number(numbered[1] ?? numbered[2]) - 1)
+          return '## ' + numbered[3];
+        return line;
+      });
       if (!targeted) {
         if (!page.startsWith('## ') || /^#{1,3}\s/mu.test(page.slice(3))) return page;
         return parts.map((part, i) => (i === issues[0].index + 1 ? page : part)).join('\n');
@@ -666,7 +688,9 @@ function reviewDraft(
   sections: string[],
   topics: readonly string[],
   repeatsInstructions: (value: string) => boolean,
-  retry: boolean
+  retry: boolean,
+  lastAttempt: boolean,
+  priorIssues: readonly PageIssue[] = []
 ): Draft {
   const recover =
     retry &&
@@ -713,6 +737,13 @@ function reviewDraft(
   const coverIssue = reviewPrompt(title) ?? facts.check(title);
   if (coverIssue) throw Error('封面信息与原始数据不符。' + coverIssue);
   for (const [index, page] of slides.entries()) {
+    // Give the writer a chance to replace a leaked instruction first. At the
+    // retry limit, drop entire contaminated lines and still enforce coverage,
+    // minimum density, factual support and required speaker notes.
+    if (recover && lastAttempt) {
+      page.bullets = page.bullets.filter((line) => !repeatsInstructions(line));
+      if (page.notes && repeatsInstructions(page.notes)) delete page.notes;
+    }
     if ([page.title, ...page.bullets, page.notes ?? ''].some(repeatsInstructions))
       throw new PageIssue(index, '复述了写作要求，请改为听众能直接用到的具体内容。');
     const source = bound[index];
@@ -726,6 +757,18 @@ function reviewDraft(
         .flatMap((ref) => [ref.title, ref.snippet]);
       return cited.length ? practiceReview([prompt, ...cited])(line) : review(line);
     };
+    // Two revisions can each contribute one valid point. Reuse at most one
+    // from this exact page, before running the entire set of checks again.
+    const prior = priorIssues.find((problem) => problem.index === index)?.retained;
+    if (
+      recover &&
+      prior?.heading === page.title &&
+      !repeatsInstructions(prior.text) &&
+      page.bullets.filter((line) => !practiceIssue(line)).length === 1 &&
+      !page.bullets.some((line) => normalized(line) === normalized(prior.text))
+    ) {
+      page.bullets.unshift(prior.text);
+    }
     // A targeted repair must never lock in a heading that is itself ungrounded.
     const headingIssue = practiceIssue(page.title);
     if (headingIssue) throw Error('第 ' + (index + 2) + ' 页标题' + headingIssue);
@@ -786,7 +829,8 @@ function reviewDraft(
       return !problem;
     });
     if (rejectedPractice && (page.bullets.length < 2 || /逐字|原样|每页.{0,5}(?:条|点|行)/u.test(prompt))) {
-      ungrounded.push(new PageIssue(index, rejectedPractice));
+      const retained = page.bullets.length === 1 ? { heading: page.title, text: page.bullets[0] } : undefined;
+      ungrounded.push(new PageIssue(index, rejectedPractice, retained));
       continue;
     }
     if (page.notes && practiceIssue(page.notes)) delete page.notes;
@@ -1045,7 +1089,7 @@ export class PresentationTurn {
         });
       }
       const note = materials.request.note;
-      progress(note ? '正在核对本次消息中的资料和行号…' : '正在整理附件章节和原文位置…');
+      progress(note ? '正在核对' + note.name + '中的资料和行号…' : '正在整理附件章节和原文位置…');
       const draft = await outlineDocuments(
         materials.documents,
         materials.request,
@@ -1059,8 +1103,8 @@ export class PresentationTurn {
       this.pages = draft.slides.length + 1;
       this.output = file ?? presentationName(draft.title, cwd);
       this.materialSummary =
-        '已核对 ' +
-        (note ? '本次消息中的资料' : materials.documents.length + ' 份附件') +
+        '已核对' +
+        (note ? note.name + '中的资料' : ' ' + materials.documents.length + ' 份附件') +
         (draft.complete ? '，按原文顺序保留了 ' : '，选用 ') +
         draft.kept +
         '/' +
@@ -1072,6 +1116,7 @@ export class PresentationTurn {
       progress('正在生成并核对 ' + this.pages + ' 页 PowerPoint 和原文出处…');
       const call = presentationCall('export_office_document', {
         title: draft.title,
+        subtitle: draft.subtitle,
         slides: draft.slides,
         format: 'pptx',
         outputPath: this.output
@@ -1171,7 +1216,8 @@ export class PresentationTurn {
     let issue = '';
     let repair: ReturnType<typeof pageRepair>;
     let noteRepair: MissingNotes | undefined;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const maxAttempts = 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       progress(
         noteRepair
           ? '正在补写缺失的演讲备注…'
@@ -1190,7 +1236,10 @@ export class PresentationTurn {
                 material + (issue ? '\n上次检查发现问题，请重新输出完整文稿。' + issue : '')
               );
       } catch (error) {
-        if (attempt < 2 && (isModelInterruption(error) || (attempt === 0 && isFailoverWorthyError(error)))) {
+        if (
+          attempt + 1 < maxAttempts &&
+          (isModelInterruption(error) || (attempt === 0 && isFailoverWorthyError(error)))
+        ) {
           issue = '上次输出中断。';
           continue;
         }
@@ -1210,7 +1259,9 @@ export class PresentationTurn {
           sections,
           this.topics,
           writingEcho(editorial.join('\n'), material),
-          noteRepair?.revisedDraft ?? attempt > 0
+          noteRepair?.revisedDraft ?? attempt > 0,
+          attempt + 1 === maxAttempts,
+          repair?.issues
         );
       } catch (error) {
         recordRejected(result.usage);
@@ -1224,7 +1275,9 @@ export class PresentationTurn {
               : undefined;
         }
         issue = error instanceof Error ? error.message : '页面结构不完整。';
-        editorial.push(repair?.request ?? issue);
+        // A repair request quotes the original heading verbatim. Index only
+        // the diagnostic so the required title cannot become a forbidden echo.
+        editorial.push(issue);
         continue;
       }
       this.pages = draft.slides.length + 1;

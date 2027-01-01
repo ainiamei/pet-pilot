@@ -772,20 +772,10 @@ async function verifyNaturalEdit(workbench, read, timeoutMs) {
   };
 }
 
-async function verifyTopicReply(workbench, read, timeoutMs) {
-  const question = await sendFromComposer(workbench, '帮我写一个PPT', 'auto');
-  if (
-    question.status !== 'answered' ||
-    question.artifacts.length ||
-    question.calls.length ||
-    question.bundled ||
-    !question.content.includes('主题')
-  )
-    throw Error('presentation_missing_topic');
-  const details = '应届生面试准备，共5页，讲清自我介绍、项目举例和如何反问面试官。';
+async function continuePresentation(workbench, question, details, timeoutMs) {
   const wait = (script, reason) => poll(() => workbench.evaluate(script), 15000, reason);
   await wait(
-    "(()=>{const editor=document.querySelector('.composer-textarea'); if(!editor||editor.value||editor.disabled)return false;editor.focus();return document.activeElement===editor;})()",
+    `(()=>{const editor=document.querySelector('.composer-textarea'); if(!editor||editor.value||editor.disabled)return false;const mode=document.querySelector('select[aria-label="回复模式"]');if(!mode)return false;if(mode.value!=='auto'){mode.value='auto';mode.dispatchEvent(new Event('change',{bubbles:true}));}editor.focus();return mode.value==='auto'&&document.activeElement===editor;})()`,
     'presentation_topic_ready'
   );
   await workbench.input('insertText', { text: details });
@@ -798,7 +788,93 @@ async function verifyTopicReply(workbench, read, timeoutMs) {
       windowsVirtualKeyCode: 13,
       modifiers: 0
     });
-  const result = await workbench.awaitTurn(question.sessionId, { after: question.replyId, timeoutMs });
+  return workbench.awaitTurn(question.sessionId, { after: question.replyId, timeoutMs });
+}
+
+// The local model can put the four facts on two, three or four lines. Match
+// every body line against both its editable text and its own notes entry.
+function answerMatchesSlides(answer, pages) {
+  const body = answer
+    .split(/\r?\n/u)
+    .map((row, i) => ({
+      line: i + 1,
+      text: row
+        .trim()
+        .replace(/^[-*+•]\s+/u, '')
+        .replaceAll('**', '')
+    }))
+    .filter(({ text }) => text && !/^(?:#{1,6}\s|[-=_*]{3,}$)/u.test(text));
+  let next = 0;
+  for (const page of pages.slice(1)) {
+    const refs = Array.from(page.notes.matchAll(/上一条回复 · 第 (\d+) 行/gu));
+    if (!refs.length) return false;
+    let start = 0;
+    for (const [i, ref] of refs.entries()) {
+      const row = body[next++];
+      if (!row || Number(ref[1]) !== row.line) return false;
+      const position = page.paragraphs.indexOf(row.text, start);
+      const entry = page.notes.slice(ref.index, refs[i + 1]?.index);
+      if (position < 0 || !entry.includes(row.text)) return false;
+      start = position + 1;
+    }
+  }
+  return (
+    next === body.length &&
+    ['陈琳', '18万元', '6月12日', '门禁测试通过'].every((term) =>
+      body.some(({ text }) => text.replace(/\s+/gu, '').includes(term))
+    )
+  );
+}
+
+async function verifyPreviousAnswer(workbench, read, timeoutMs) {
+  const first = await sendFromComposer(
+    { ...workbench, awaitTurn: (id, options) => workbench.awaitTurn(id, { ...options, timeoutMs }) },
+    '请把以下交接事项整理为会议纪要，直接回复整理结果。第一行用 Markdown 一级标题，下面按两个二级标题各列两条，不要添加解释和信息。展厅交接。布展准备，负责人为陈琳，预算上限为18万元。进场复核，截止日期为6月12日，验收条件为门禁测试通过。',
+    'chat'
+  );
+  if (first.status !== 'answered' || !first.bundled || first.calls.length || first.artifacts.length)
+    throw Error('presentation_answer_missing');
+  const command = '把刚才的回答做成3页可编辑PPT，保留全部要点，不要联网。';
+  const result = await continuePresentation(workbench, first, command, timeoutMs);
+  if (result.status !== 'completed' || result.artifacts.length !== 1)
+    throw Error('presentation_answer_export_failed');
+  const pages = await contents(await read(result.artifacts[0]));
+  const inOrder = await workbench.evaluate(
+    'window.pilotAPI.getInitState().then(({sessions})=>{const m=sessions.find(s=>s.id===' +
+      JSON.stringify(first.sessionId) +
+      ').messages;return m.length===4 && m[1].id===' +
+      JSON.stringify(first.replyId) +
+      ' && m[2].content===' +
+      JSON.stringify(command) +
+      ' && m[3].id===' +
+      JSON.stringify(result.replyId) +
+      ' && !m[3].usage?.totalTokens;})'
+  );
+  return {
+    answerExportedOnce:
+      inOrder &&
+      pages.length === 3 &&
+      !result.bundled &&
+      !result.checkpoint &&
+      result.calls.length === 1 &&
+      result.calls[0].name === 'export_office_document' &&
+      result.calls[0].status === 'done',
+    answerSourceVerified: answerMatchesSlides(first.content, pages)
+  };
+}
+
+async function verifyTopicReply(workbench, read, timeoutMs) {
+  const question = await sendFromComposer(workbench, '帮我写一个PPT', 'auto');
+  if (
+    question.status !== 'answered' ||
+    question.artifacts.length ||
+    question.calls.length ||
+    question.bundled ||
+    !question.content.includes('主题')
+  )
+    throw Error('presentation_missing_topic');
+  const details = '应届生面试准备，共5页，讲清自我介绍、项目举例和如何反问面试官。';
+  const result = await continuePresentation(workbench, question, details, timeoutMs);
   if (result.status !== 'completed' || result.artifacts.length !== 1)
     throw Error('presentation_topic_delivery');
   const pages = await contents(await read(result.artifacts[0]));
@@ -1298,6 +1374,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const merged = await verifyMergedTable(workbench, read, timeoutMs);
   const natural = await verifyNaturalEdit(workbench, read, timeoutMs);
   const topicReply = await verifyTopicReply(workbench, read, timeoutMs);
+  const previousAnswer = await verifyPreviousAnswer(workbench, read, timeoutMs);
   const figures = await verifyInlineFigures(workbench, read, timeoutMs);
   const review = await verifyMetricReview(workbench, read, timeoutMs);
   const vendor = await verifyVendorCharts(workbench, read, timeoutMs);
@@ -1317,6 +1394,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ...merged,
       ...natural,
       ...topicReply,
+      ...previousAnswer,
       ...figures,
       ...review,
       ...vendor,

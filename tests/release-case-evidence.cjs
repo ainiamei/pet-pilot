@@ -63,6 +63,8 @@ const requiredEvidence = {
     'mergedLayoutPreserved',
     'naturalScopeConfirmed',
     'naturalTargetsPreserved',
+    'answerExportedOnce',
+    'answerSourceVerified',
     'topicReplyCount',
     'topicReplyCoverage',
     'inlineFigureTotals',

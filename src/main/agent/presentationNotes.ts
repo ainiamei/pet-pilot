@@ -1,3 +1,5 @@
+import type { ChatMessage } from '../../shared/types';
+import type { DocumentSource } from './presentationSources';
 import type { TaskInput } from './durableTasks';
 
 const referent =
@@ -42,6 +44,80 @@ export function presentationNotes(prompt: string) {
       fallbackTitle: /^(?:会议纪要|会议记录|笔记|纪要|要点)$/u.test(title) ? title : '要点汇报'
     }
   };
+}
+
+const answerReference =
+  /(?:你(?:在)?|助手)?(?:上一条|上条|上一个|上面|以上|刚才|刚刚)(?:你|助手)?(?:给我|给出|给|写|整理|生成)?(?:的|那段|这段|这份|那份)?(?:回复|回答|答复|总结|纪要|内容|文字|方案|要点|(?:PPT|幻灯片)?(?:大纲|提纲))(?:中的内容|的内容)?|(?:你的|这条|这个)(?:回复|回答|答复)|\b(?:(?:your|the)\s+)?(?:previous|last|above)\s+(?:answer|response|reply)\b/iu;
+
+function usableAnswer(message?: ChatMessage) {
+  return (
+    message?.role === 'assistant' &&
+    !!message.id &&
+    !message.inherited &&
+    (message.runStatus === 'answered' || message.runStatus === 'completed') &&
+    !message.failed &&
+    !message.wrongAction &&
+    !message.interruptedOnShutdown &&
+    !message.presentationTopicFor &&
+    !message.presentationQuestion &&
+    !message.chartCorrectionFor &&
+    !message.artifacts?.length &&
+    !message.attachments?.length &&
+    !message.quickActions?.length &&
+    !message.toolCalls?.some((call) => call.status !== 'done') &&
+    !message.requirements?.some((check) => !check.passed) &&
+    message.lookupCheck !== 'ambiguous' &&
+    message.content.length <= 120000 &&
+    !!message.content.trim()
+  );
+}
+
+/** Resolve a single, explicit answer reference. Never search backwards for a
+ * convenient match or put hidden reasoning and tool results into the deck. */
+export function previousPresentationNotes(
+  prompt: string,
+  previous?: ChatMessage,
+  current: () => ChatMessage | undefined = () => previous
+) {
+  if (prompt.length > 1800 || !format.test(prompt) || /[\r\n]/u.test(prompt)) return;
+  // “转成 PPT” points to an existing answer. A bare “做个 PPT” still
+  // asks the user for a topic rather than selecting an unrelated answer.
+  const conversion =
+    /^(?:请你?|麻烦你?)?(?:帮我|给我)?(?:直接)?(?:把它|将它)?(?:转成|转换成|整理成|做成|导出为|导出成)\s*((?:一[个份套])?(?:[一二两三四五六七八九十\d]{1,3}\s*页的?)?\s*(?:可编辑的?)?\s*(?:pptx?|powerpoint|幻灯片|演示文稿)(?:文件)?)(?:吧|谢谢)?[。！!]?$/iu.exec(
+      prompt.trim()
+    );
+  const target = conversion ? '把上一条回复制作成' + conversion[1] : prompt;
+  const match = answerReference.exec(target);
+  if (!match) return;
+  const prefix = target.slice(0, match.index);
+  const suffix = target.slice(match.index + match[0].length);
+  if (
+    /[「“《"][^」”》"]*$/u.test(prefix) ||
+    answerReference.test(suffix) ||
+    /^(?:中|里|中的|里的)?的?(?:表格?|数据表|图表|附件|文件)/u.test(suffix)
+  )
+    return;
+  const instruction = (prefix + '资料' + suffix).replace(/\bturn\s+资料\s+into\b/iu, '制作资料');
+  if (!create.test(instruction)) return;
+  const id = previous?.id;
+  const body = previous?.content ?? '';
+  const eligible = usableAnswer(previous);
+  const document: DocumentSource = {
+    name: '上一条回复',
+    fromAnswer: true,
+    kind: 'text',
+    body,
+    fallbackTitle: '内容提要',
+    verify() {
+      if (!eligible) throw Error('找不到可以直接排版的完整上一条回复。请把要制作的正文粘贴在指令下方。');
+      const live = current();
+      if (!live || live.id !== id || live.content !== body || !usableAnswer(live))
+        throw Error('上一条回复已变化，未写入演示文稿。请核对原文后重新制作。');
+      if (/^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*\|[ \t]*:?-{2,}:?|^[ \t]*(?:\x60{3}|~~~)/mu.test(body))
+        throw Error('上一条回复包含表格或代码块。请指定要绘制的表格，或粘贴需要排版的文字。');
+    }
+  };
+  return { command: prompt, instruction, document, implicit: Boolean(conversion) };
 }
 
 type Turn = Pick<TaskInput, 'prompt'> &

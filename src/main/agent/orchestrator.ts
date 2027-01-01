@@ -999,7 +999,13 @@ export class AgentOrchestrator {
       (mode === 'auto' || mode === 'computer_use') ? chatTableRequest(params.prompt) : undefined;
     const savingTable = Boolean(tabExport || tableExport);
     const tableReply = tableExport ? session.messages.at(-1) : undefined;
-    const previousReply = simpleRead && !session.checkpoint ? session.messages.at(-1) : undefined;
+    // Snapshot the adjacent answer before appending this turn. Check the same slot again on publication.
+    const previousIndex = session.messages.length - 1;
+    const previousReply = simpleRead && !session.checkpoint && previousIndex >= 0 ? { ...session.messages[previousIndex] } : undefined;
+    const currentReply = () => {
+      const live = this.store.getSession(session!.id);
+      return live?.messages[previousIndex + 1]?.id === userMessageId ? live.messages[previousIndex] : undefined;
+    };
     const followUpIssue = !resume && linkedFollowUp(params) ? checkRequestProblem(session, params, this.store.terminalDetails) : undefined;
     const terminalRead = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
@@ -2154,7 +2160,7 @@ export class AgentOrchestrator {
         !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
         allowedTools.has('export_office_document') && ['auto', 'background', 'computer_use'].includes(mode)
         ? chartChange ? (allowedTools.has('read_file') ? chartChange() : undefined)
-          : presentationRequest(notes ? message : original.content, requirements, original.attachments, previousReply) : undefined;
+          : presentationRequest(notes ? message : original.content, requirements, original.attachments, previousReply, currentReply) : undefined;
       if (notes && !deckRequest?.sources?.note) throw Error('无法直接按这条指令排版。请将页数、标题和保留要求写在首行，另起一行粘贴资料。');
       if (chartChange && !deckRequest) throw Error('当前模式无法核对原表或写入修改后的演示文稿。');
       let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
@@ -2204,7 +2210,7 @@ export class AgentOrchestrator {
 
       const kbStatus = this.knowledgeBase.getStatus();
       let ragBlock = '';
-      if (!notes && !restricted && !localRerun && !discovery && kbStatus.totalChunks > 0) {
+      if (!deckRequest?.sources?.note && !restricted && !localRerun && !discovery && kbStatus.totalChunks > 0) {
         const quickHits = await this.knowledgeBase.search(params.prompt, 3, settings.ai);
         const topFiltered = quickHits.filter((h) => h.score >= 0.25);
         ragBlock = [
