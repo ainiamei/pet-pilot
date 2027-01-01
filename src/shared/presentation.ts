@@ -1,5 +1,7 @@
 import type { FileVersionGuard } from './fileReview';
 
+export type PresentationDesign = 'night' | 'minimal' | 'guide' | 'report';
+
 export interface ChartSelection {
   range?: string;
   category?: string;
@@ -64,6 +66,7 @@ export interface ChartTextEdit {
 
 /** Keep the input identity, never a second copy of a private table or a path from model text. */
 export interface ChartSource {
+  design?: PresentationDesign;
   origin:
     | { messageId: string; version: FileVersionGuard }
     | { messageId: string; digest: string; role: 'user' | 'assistant' };
@@ -123,6 +126,7 @@ export interface SlideSeries {
 }
 
 export interface SlideChart extends SlideSeries {
+  primary?: string;
   x: number;
   y: number;
   width: number;

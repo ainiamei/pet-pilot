@@ -145,12 +145,14 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
       await js('Array.from(' + figure + ".querySelectorAll('g rect'), r=>r.getAttribute('height')==='0')"),
       [true, false, false, false]
     );
+    assert.equal(await js(figure + ".querySelector('g rect').getAttribute('fill')"), '#1847C9');
     if (process.env.INTOVO_PREVIEW_TEST_DIR) {
       await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
       await capture('figure');
     }
     await key('ArrowRight');
     await until(figure + "?.getAttribute('aria-label')?.includes('折线图')");
+    assert.equal(await js(figure + ".querySelector('polyline').getAttribute('stroke')"), '#1847C9');
     const below = await js(
       'Array.from(' +
         figure +

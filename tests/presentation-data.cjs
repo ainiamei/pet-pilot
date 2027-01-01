@@ -53,6 +53,31 @@ module.exports = ({
     const { slides } = await readPresentation(file, bytes);
     return { file, bytes, slides, charts: slides.flatMap((s) => (s.chart ? [s.chart] : [])) };
   };
+  test('6. a chosen palette survives chart correction and reopening even when the default is different', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const job = orchestrate(browser, [], { workspace });
+    const prompt = operatingReview.replace('根据下表', '采用暖色调，根据下表');
+    const initial = (await job.run('auto', prompt)).messages.at(-1);
+    const first = await inspectCharts(initial);
+    assert.equal(first.slides[0].background, '#FFF9EC');
+    assert.equal(first.charts.length, 4);
+    assert(first.charts.every((chart) => chart.primary === '#AC3B1C'));
+    const restored = orchestrate(browser, [], {
+      workspace,
+      session: JSON.parse(JSON.stringify(job.session))
+    });
+    const revised = await inspectCharts((await restored.run('auto', correction)).messages.at(-1));
+    assert.equal(revised.slides[0].background, first.slides[0].background);
+    assert.deepEqual(
+      revised.charts.map((chart) => chart.primary),
+      first.charts.map((chart) => chart.primary)
+    );
+    assert.deepEqual(revised.charts[1].values, [60, 68, 140]);
+    assert.deepEqual(revised.charts[2].values, [60, 12, 60]);
+    assert(fs.readFileSync(first.file).equals(first.bytes));
+  });
   const importedQuestion = '这份 PPT 里，华东的实际交付量是多少？';
   test('6. an attached multi-series deck answers from its embedded sheet without a model, screen or side effects', async ({
     browser

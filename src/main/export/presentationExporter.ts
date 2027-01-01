@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { link, rename, rm } from 'node:fs/promises';
 import { inspectOfficeDelivery, verifyPresentationPages } from '../office/officeFile';
-import type { SlideSeries } from '../../shared/presentation';
+import { designForBrief, paletteFor } from './presentationDesign';
+import type { PresentationDesign, SlideSeries } from '../../shared/presentation';
 import { addChartPage, writeChartFile } from './presentationChart';
-import { addCover, addFolio, addPageLayout } from './presentationLayout';
+import { addCover, addFolio, addPageLayout, planLayouts } from './presentationLayout';
 import { presentationLines } from './presentationLines';
 import PptxGenJS from 'pptxgenjs';
 import type { ReportChart } from './documentExporter';
@@ -60,6 +61,7 @@ export async function writePresentation(options: {
   exclusive?: boolean;
   verifySources?: () => void;
   expectedSlideCount?: number;
+  presentationDesign?: PresentationDesign;
   series?: Array<SlideSeries | undefined>;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -110,12 +112,14 @@ export async function writePresentation(options: {
     process.platform === 'win32' ? 'Microsoft YaHei' : 'Noto Sans CJK SC';
   deck.theme = { headFontFace: fontFace, bodyFontFace: fontFace };
 
-  addCover(deck, fontFace, title, options.subtitle?.trim());
+  const palette = paletteFor(options.presentationDesign ?? designForBrief(title, !!(options.series || options.charts?.length)));
+  const layouts = planLayouts(pages, palette);
+  addCover(deck, fontFace, palette, title, options.subtitle?.trim());
   pages.forEach((page, index) => {
     const slide = deck.addSlide();
-    const composed = addPageLayout(deck, slide, fontFace, page, index, pages.length);
+    const composed = addPageLayout(deck, slide, fontFace, page, layouts[index], palette);
     if (page.chart) {
-      addChartPage(deck, slide, page.chart, page.points.flat(), fontFace);
+      addChartPage(deck, slide, page.chart, page.points.flat(), fontFace, palette);
     } else if (!composed) {
       const lines = page.points.flat().length;
       const roomy = lines <= 5;
@@ -130,25 +134,25 @@ export async function writePresentation(options: {
         slide.addText(entry.join('\n'), {
           x: 0.83, y, w: 11.65, h: height, fontFace,
           fontSize: Math.min(lead ? 26 : roomy ? 23 : 19, Math.floor(1570 / longest)),
-          color: lead ? '06695F' : '263E50', bold: lead, margin: 0, valign: 'middle', fit: 'shrink'
+          color: lead ? palette.accent : palette.body, bold: lead, margin: 0, valign: 'middle', fit: 'shrink'
         });
         y += height + gap;
       }
     }
-    addFolio(deck, slide, fontFace, page.source, index, pages.length);
+    addFolio(deck, slide, fontFace, page.source, index, pages.length, palette);
     if (page.notes?.trim()) slide.addNotes(page.notes.trim());
   });
 
   for (const chart of options.charts ?? []) {
     const slide = deck.addSlide();
-    slide.background = { color: 'F5F8FA' };
+    slide.background = { color: palette.paper };
     slide.addText(`${chart.title}（${chart.unit}）`, {
-      x: 0.82, y: 0.65, w: 11.6, h: 0.9, fontFace, fontSize: 30, color: '102235', bold: true, fit: 'shrink'
+      x: 0.82, y: 0.65, w: 11.6, h: 0.9, fontFace, fontSize: 30, color: palette.ink, bold: true, fit: 'shrink'
     });
     slide.addChart(deck.ChartType.bar, [{ name: chart.unit, labels: chart.points.map((point) => point.label),
       values: chart.points.map((point) => point.value) }], {
       x: 0.95, y: 1.65, w: 11.3, h: 4.8, barDir: 'bar', showLegend: false, showValue: true,
-      chartColors: ['087B71'], catAxisLabelFontFace: fontFace, dataLabelFormatCode: '0.##'
+      chartColors: [palette.accent], catAxisLabelFontFace: fontFace, dataLabelFormatCode: '0.##'
     });
     slide.addNotes(chart.points.map((point) => `${point.label} · 来源 ${point.source}`).join('\n'));
   }

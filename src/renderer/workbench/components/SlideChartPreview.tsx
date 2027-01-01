@@ -52,7 +52,7 @@ function Plot({ chart }: { chart: SlideChart }) {
   const x = (i: number) => 48 + step * (i + 0.5);
   const y = (n: number) => 34 + (326 * (max - n)) / (max - min);
   const zero = y(0);
-  const primary = '#' + chartColors[0];
+  const primary = chart.primary ?? '#' + chartColors[0];
   return (
     <>
       {[0, 1, 2, 3, 4].map((i) => (

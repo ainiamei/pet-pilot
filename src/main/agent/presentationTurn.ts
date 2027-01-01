@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { ChatMessage, TaskRequirements, ToolCallEntry } from '../../shared/types';
 import { isOrdinaryChat } from './quickChat';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
+import { designForBrief } from '../export/presentationDesign';
 import { presentationLines } from '../export/presentationLines';
 import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
 import { restoreChartText } from './chartText';
@@ -169,23 +170,42 @@ function topicAgenda(title: string) {
   return { name, topics: items.length <= 10 ? [...new Set(items)] : [] };
 }
 
+// Match a design-only brief only if the rest is still a complete, topic-free
+// creation request. Never strip a word from the subject of an actual deck.
+function topicFreeRequest(text: string) {
+  if (emptyBrief.test(text)) return { style: '' };
+  const theme =
+    /,?(?:请)?(?:采用|使用|配色用|用|要求|走)?((?:白底极简|极简白底|白底|纯白背景|极简|简约|商务蓝|蓝色商务|蓝白配色|暖色调?|暖色系|暖橙|科技|深色)(?:风格|风|配色)?)的?(?=PPTX?|PowerPoint|幻灯片|演示文稿|,|[。!]|$)/iu.exec(
+      text
+    );
+  if (!theme || theme[1] === '科技') return;
+  const rest = text.slice(0, theme.index) + text.slice(theme.index + theme[0].length);
+  if (emptyBrief.test(rest)) return { style: theme[1] };
+}
+
 /** Only consume the answer directly following our own local topic question.
  * Keep the user's actual reply in history, and bind the combined task to this turn. */
 export function presentationBrief(messages: readonly ChatMessage[], input: string) {
   const compact = (value: string) => value.normalize('NFKC').replace(/\s/gu, '');
   if (input.length > 400) return;
   const text = compact(input);
-  if (emptyBrief.test(text)) {
+  const bare = topicFreeRequest(text);
+  if (bare) {
     const count = pageCount(text);
     if (count !== undefined && (count < 2 || count > 32)) return;
     return {
       question:
         '这份 PPT 想讲什么主题？' +
+        (bare.style ? '已记下' + bare.style + '的要求。' : '') +
         (count ? '我会按 ' + count + ' 页制作，含封面。' : '回复主题就可以，也可以加上听众和页数。')
     };
   }
   const reply = messages.at(-1);
   const first = messages.at(-2);
+  const initial =
+    first?.role === 'user' && first.content.length <= 400
+      ? topicFreeRequest(compact(first.content))
+      : undefined;
   if (
     !reply ||
     reply.role !== 'assistant' ||
@@ -195,7 +215,7 @@ export function presentationBrief(messages: readonly ChatMessage[], input: strin
     first.role !== 'user' ||
     first.inherited ||
     reply.presentationTopicFor !== first.id ||
-    !emptyBrief.test(compact(first.content)) ||
+    !initial ||
     first.attachments?.length ||
     first.inputContext?.generated
   )
@@ -240,6 +260,7 @@ export function presentationBrief(messages: readonly ChatMessage[], input: strin
   const prompt =
     '制作一份' +
     (count ? ' ' + count + ' 页的' : '') +
+    (initial.style ? ' ' + initial.style : '') +
     ' PPT，主题为' +
     subject.replace(/^主题(?:为|是|叫|[:：])\s*/u, '') +
     notes;
@@ -311,7 +332,8 @@ export function presentationRequest(
     !/\d{6}/.test(topic)
       ? topic
       : undefined;
-  return { prompt, file, count, current, query, sources: material?.sources };
+  const design = designForBrief(text, Boolean(material?.sources.chart));
+  return { prompt, file, count, current, query, design, sources: material?.sources };
 }
 type Request = NonNullable<ReturnType<typeof presentationRequest>>;
 

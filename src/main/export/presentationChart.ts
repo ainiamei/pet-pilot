@@ -3,7 +3,8 @@ import JSZip from 'jszip';
 import type PptxGenJS from 'pptxgenjs';
 
 import type { SlideSeries } from '../../shared/presentation';
-import { chartColors, chartDomain, chartValue, pieColors } from '../../shared/slideSeries';
+import type { Palette } from './presentationDesign';
+import { chartDomain, chartValue, pieColors } from '../../shared/slideSeries';
 import { prepareChartWorkbooks } from '../office/officeFile';
 import { buildWorkbook } from './spreadsheetWorkbook';
 
@@ -13,12 +14,13 @@ export function addChartPage(
   slide: PptxGenJS.Slide,
   chart: SlideSeries,
   callouts: string[],
-  fontFace: string
+  fontFace: string,
+  palette: Palette
 ) {
   const pie = chart.kind === 'pie';
   const line = chart.kind === 'line';
   const { min, max, unit } = chartDomain(chart);
-  const color = chartColors[0];
+  const color = palette.accent;
   const percent = chart.format.endsWith('%');
   const fraction = (unit * (percent ? 100 : 1)).toFixed(9).split('.')[1].replace(/0+$/u, '').length;
   const axisFormat = '0' + (fraction ? '.' + '0'.repeat(fraction) : '') + (percent ? '%' : '');
@@ -76,7 +78,7 @@ export function addChartPage(
       y,
       w: 3.32,
       h: 1.95,
-      fill: { color: i ? 'ECF1F7' : 'E1F4EF' },
+      fill: { color: i ? palette.alternate : palette.tint },
       line: { transparency: 100 }
     });
     slide.addText(callouts[2 * i], {
@@ -86,7 +88,7 @@ export function addChartPage(
       h: 0.54,
       fontSize: 16,
       fontFace,
-      color: '304D60',
+      color: palette.body,
       margin: 0,
       fit: 'shrink'
     });
@@ -97,7 +99,7 @@ export function addChartPage(
       h: 0.82,
       fontSize: Math.min(37, Math.floor(290 / value.length)),
       fontFace,
-      color: i ? '29466D' : '066258',
+      color: i ? palette.ink : palette.strong,
       bold: true,
       margin: 0,
       fit: 'shrink'

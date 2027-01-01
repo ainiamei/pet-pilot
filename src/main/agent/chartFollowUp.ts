@@ -21,7 +21,8 @@ function digest(value: string) {
 export function rememberChart(
   materials: PresentationSources | undefined,
   messageId: string,
-  pages?: number
+  pages?: number,
+  design?: ChartSource['design']
 ): ChartSource | undefined {
   if (!materials?.singleTable || !materials.series?.length) return;
   const { chart, sheet, selection, window, locks, title, chat, revision } = materials.request;
@@ -50,6 +51,7 @@ export function rememberChart(
     corrections.push({ messageId, digest: digest(materials.prompt), addresses: materials.correctedCells });
   return {
     origin,
+    design,
     chart,
     sheet,
     selection,
@@ -254,6 +256,14 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       sources.chat = message.role === 'user' ? body : message;
       sources.figures = input?.figures;
     }
-    return { prompt, current: false, query: undefined, file: undefined, count: prior.pages, sources };
+    return {
+      prompt,
+      current: false,
+      query: undefined,
+      file: undefined,
+      count: prior.pages,
+      design: prior.design ?? 'night',
+      sources
+    };
   };
 }

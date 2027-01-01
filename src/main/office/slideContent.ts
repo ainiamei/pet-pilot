@@ -69,7 +69,8 @@ export function slideChart(
   const w = Number(ext?.getAttribute('cx')) / width;
   const h = Number(ext?.getAttribute('cy')) / height;
   if (!(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= 1 && y + h <= 1)) return;
-  return { kind, name, labels, values, format, x, y, width: w, height: h };
+  const primary = kind === 'pie' ? undefined : fill(first(series, 'spPr'));
+  return { kind, name, labels, values, format, x, y, width: w, height: h, primary };
 }
 
 /** Unsupported drawings use the plain-text view. */

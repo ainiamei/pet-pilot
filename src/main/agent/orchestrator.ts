@@ -9,6 +9,7 @@ import { chartFollowUp, rememberChart } from './chartFollowUp';
 import { slideBinding, SlideQuestion } from './slideChoices';
 import { PresentationRevision, presentationAttachment, presentationFollowUp, selectedSlides } from './presentationRevision';
 import { rememberPresentation } from '../office/presentationFiles';
+import { designForBrief } from '../export/presentationDesign';
 import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest } from './presentationTurn';
 import { runWorkbookTurn } from './workbookTurn';
 import type { PageRequest } from './tabLookupIntent';
@@ -4231,6 +4232,9 @@ ${session.rollingSummary}` });
                 verifyRevision,
                 presentationSource: deck instanceof PresentationRevision ? deck.snapshot : undefined,
                 slideDocuments: deck instanceof PresentationTurn ? deck.documents : undefined,
+                presentationDesign: tc.name === 'export_office_document' && parsedArgs.format === 'pptx'
+                  ? deck instanceof PresentationTurn ? deck.request.design : designForBrief(steering.prompt(original.content))
+                  : undefined,
                 expectedSlideCount: tc.name === 'export_office_document' && parsedArgs.format === 'pptx'
                   ? exactPresentationPages(steering.prompt(original.content)) : undefined,
                 officePatchGuard: deck instanceof PresentationRevision ? deck.guard : undefined,
@@ -4717,7 +4721,7 @@ ${session.rollingSummary}` });
                 if ((tc.name === 'office_file' || tc.name === 'export_office_document') && typeof file === 'string' && /\.pptx$/i.test(file)) {
                   const revision = deck instanceof PresentationRevision ? deck : undefined;
                   rememberPresentation(session, assistantMsg, file, revision?.slide, deck?.incomplete, revision?.input,
-                    deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count) : revision?.chartSource,
+                    deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count, deck.request.design) : revision?.chartSource,
                     revision?.changedSlides);
                 }
                 if (tc.name === 'generate_image' && typeof file === 'string') {

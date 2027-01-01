@@ -47,6 +47,126 @@ module.exports = ({
   readPresentation
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
+  test('6. a deck follows the brief, never the style name inside a quote or a pasted data cell', () => {
+    const req = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
+    const design = (brief) => presentationRequest(brief, req)?.design;
+    assert.equal(design('帮我做个志愿服务培训 PPT。'), 'guide');
+    assert.equal(design('制作 5 页季度经营分析 PPT。'), 'report');
+    assert.equal(design('写一个求职面试分享 PPT。'), 'minimal');
+    assert.equal(design('制作传感器原理 PPT，采用科技风。'), 'night');
+    assert.equal(design('制作一个艺术培训 PPT，蓝色商务风。'), 'report');
+    assert.equal(design('用白底极简风格制作培训 PPT。'), 'minimal');
+    assert.equal(design('用暖色调制作一份预算 PPT。'), 'guide');
+    assert.equal(design('制作一份培训 PPT，标题为「极简主义」。'), 'guide');
+    assert.equal(design('Create a five-slide training presentation in a minimalist style.'), 'minimal');
+    assert.equal(
+      design(
+        '根据下表制作一份销售分析 PPT，用柱状图。\n| 名称 | 件数 |\n|---|---|\n| 暖色 | 10 |\n| 极简 | 20 |'
+      ),
+      'report'
+    );
+  });
+  test('6. four editable cover compositions preserve the brief, notes and title changes', async ({
+    browser
+  }) => {
+    const signatures = new Set();
+    const colors = new Set();
+    const title = '摄影师照片备份全流程培训';
+    const content = draft().replace('照片备份与恢复', title);
+    for (const [style, color] of [
+      ['暖色调', 'FFF9EC'],
+      ['商务蓝', 'F8FAFF'],
+      ['白底极简', 'FFFFFF'],
+      ['科技风', '10263C']
+    ]) {
+      const job = orchestrate(browser, [content], { workspace: folder() });
+      const original = (await job.run('auto', prompt + '采用' + style + '。')).messages.at(-1);
+      assert.equal(original.runStatus, 'completed', original.content);
+      const [file] = original.artifacts;
+      const bytes = fs.readFileSync(file);
+      const { slides } = await readPresentation(file, bytes);
+      assert.equal(slides.length, 6);
+      const [cover] = slides;
+      assert.equal(cover.background, '#' + color);
+      assert.deepEqual(cover.paragraphs, [title]);
+      const heading = cover.blocks.find((block) => block.text === title);
+      const breakAt = Math.floor(heading.width / heading.size);
+      assert(![8, 9].includes(breakAt), 'keep the full modifier with its noun');
+      const motif = (slide) => slide.blocks.filter((b) => !b.text);
+      assert(motif(cover).length >= 5);
+      const geometry = motif(cover).map(({ geometry, x, y, width, height }) => [
+        geometry,
+        x,
+        y,
+        width,
+        height
+      ]);
+      signatures.add(JSON.stringify(geometry));
+      colors.add(slides[1].blocks.find((b) => b.text).color);
+      for (const [i, slide] of slides.entries()) {
+        assert(!slide.textOnly);
+        assert(
+          slide.blocks.every((b) => b.x >= 0 && b.y >= 0 && b.x + b.width <= 1.001 && b.y + b.height <= 1.001)
+        );
+        if (style === '白底极简') assert.equal(slide.background, '#FFFFFF');
+        if (!i) continue;
+        assert.deepEqual(slide.paragraphs, [...pages[i - 1], String(i + 1).padStart(2, '0')]);
+        assert.equal(slide.notes.trim(), notes[i - 1]);
+      }
+      const replacement = '摄影工作室的素材整理和备份恢复实战指南';
+      const edited = (await job.run('auto', '把第 1 页标题改为「' + replacement + '」')).messages.at(-1);
+      assert.equal(edited.runStatus, 'completed', edited.content);
+      const [copy] = edited.artifacts;
+      const revised = await readPresentation(copy, fs.readFileSync(copy));
+      assert.deepEqual(revised.slides[0].paragraphs, [replacement]);
+      assert.deepEqual(motif(revised.slides[0]), motif(cover));
+      assert.deepEqual(revised.slides.slice(1), slides.slice(1));
+      assert(fs.readFileSync(file).equals(bytes));
+    }
+    assert.equal(signatures.size, 4);
+    assert.equal(colors.size, 4);
+  });
+  test('6. adjacent prose pages vary their geometry while keeping all statements in reading order', async ({
+    browser
+  }) => {
+    const titles = ['素材存储', '原片保护', '编辑副本', '还原演练', '交付事项'];
+    const sections = pages.map(([, ...body], i) => [titles[i], ...body]);
+    const job = orchestrate(browser, [draft(sections)], { workspace: folder() });
+    const message = (
+      await job.run('auto', '制作一份 6 页的摄影素材备份指南 PPT，附演讲者备注。')
+    ).messages.at(-1);
+    assert.equal(message.runStatus, 'completed', message.content);
+    const [file] = message.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    const widths = slides.slice(2, -1).map((slide) => slide.blocks.find((b) => b.text).width);
+    assert.equal(widths.length, 3);
+    assert(widths[1] > widths[0] * 2 && widths[1] > widths[2] * 2);
+    for (const [i, section] of sections.entries())
+      assert.deepEqual(slides[i + 1].paragraphs.slice(0, -1), section);
+  });
+  test('6. style without a topic is remembered across clarification, never used as a subject', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const agent = orchestrate(browser, [draft()], { workspace });
+    const first = await agent.run('auto', '帮我写一份 6 页的 PPT，用商务蓝。');
+    const question = first.messages.at(-1);
+    assert.equal(question.runStatus, 'answered', question.content);
+    assert.match(question.content, /主题.*商务蓝/u);
+    assert(!question.toolCalls?.length);
+    assert.deepEqual(fs.readdirSync(workspace), []);
+    const answer = (await agent.run('auto', '主题是照片备份培训，附演讲者备注。')).messages.at(-1);
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    const [file] = answer.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(slides.length, 6);
+    assert.equal(slides[0].background, '#F8FAFF');
+    assert.deepEqual(slides[0].paragraphs, ['照片备份与恢复']);
+    assert.equal(presentationBrief([], '做一个关于极简主义的 PPT'), undefined);
+    assert.equal(presentationBrief([], '做个科技 PPT'), undefined);
+    assert.equal(presentationBrief([], '做个白底极简的 PPT，发给同事'), undefined);
+    assert.match(presentationBrief([], '做个白底极简的 PPT')?.question ?? '', /主题/u);
+  });
   test('6. a question in a requested topic is distinct from asking for authoring advice', () => {
     const req = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
     for (const topic of [
