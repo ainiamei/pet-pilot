@@ -469,6 +469,224 @@ module.exports = ({
     assert.equal(result.groups[0][1], '华东进度待复核');
     assert.equal(result.groups[2][1], '完成');
   });
+  const { matrixFixture, matrixShape, matrixRequest } = require('./presentation-structures.cjs');
+  test('6. merged cells resolve rectangular and vertical ranges, repeated subheadings and reloaded follow-ups', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const input = path.join(folder(), '交付明细.pptx');
+    const original = await matrixFixture();
+    fs.writeFileSync(input, original);
+    const task = orchestrate(browser, [], { workspace });
+    const reply = await fromFiles(task, [input], matrixRequest);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.deepEqual(
+      reply.toolCalls.map((c) => c.args.action),
+      ['inspect', 'patch']
+    );
+    assert.equal(reply.usage?.totalTokens ?? 0, 0);
+    const first = fs.readFileSync(reply.artifacts[0]);
+    const { tables } = await checkStructure(original, original);
+    tables[0][0][0] = '经营分区';
+    tables[0][4][5] = '68';
+    tables[0][4][6] = '已复核';
+    assert.deepEqual((await checkStructure(original, first)).tables, tables);
+    assert.deepEqual(await matrixShape(first), await matrixShape(original));
+    const next = orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(task.session)) });
+    const changed = (
+      await next.run(
+        'auto',
+        '第1页表格里华东直营的第二季度实际从55改成63，第1页表格里「华南」的「复核意见」改为「已交付」，第1页表格D1从「第一季度」改为「一季度」'
+      )
+    ).messages.at(-1);
+    assert.equal(changed.runStatus, 'completed', changed.content);
+    const final = fs.readFileSync(changed.artifacts[0]);
+    tables[0][2][5] = '63';
+    tables[0][4][6] = '已交付';
+    tables[0][0][2] = '一季度';
+    assert.deepEqual((await checkStructure(original, final)).tables, tables);
+    assert.deepEqual(await matrixShape(final), await matrixShape(original));
+    assert(fs.readFileSync(input).equals(original));
+    assert(fs.readFileSync(reply.artifacts[0]).equals(first));
+  });
+  test('6. merged table rejects partial addresses, ambiguous scopes, unexpected values and double writes', async ({
+    browser
+  }) => {
+    const original = await matrixFixture();
+    for (const [request, error] of [
+      ['A1:B1 改为「经营分区」', /完整/],
+      ['G5:G8 改为「已关闭」', /完整/],
+      ['C3:D3 改为 17', /完整/],
+      ['G5 改为「已提交」，第1页表格G6改为「未提交」', /多项修改/],
+      ['D1 从「第二季度」改为「四季度」', /原值/],
+      ['里「华南」的「第二季度」改为 70', /不唯一/],
+      ['里「华南 > 直营」的「复核意见」改为「已提交」', /合并范围/],
+      ['里「华南」的「实际」改为 70', /不唯一/],
+      ['里「华南 > 渠道」的「第二季度 > 实际」从 55 改为 68', /原值/]
+    ]) {
+      const workspace = folder();
+      const file = path.join(workspace, '交付明细.pptx');
+      fs.writeFileSync(file, original);
+      const task = orchestrate(browser, [], { workspace });
+      const reply = await fromFiles(task, [file], '附件第1页表格' + request);
+      assert.notEqual(reply.runStatus, 'completed', request);
+      assert.match(reply.content, error, request);
+      assert.deepEqual(
+        reply.toolCalls.map((c) => c.args.action),
+        ['inspect']
+      );
+      assert.equal(reply.artifacts?.length ?? 0, 0);
+      assert.deepEqual(fs.readdirSync(workspace), ['交付明细.pptx']);
+      assert(fs.readFileSync(file).equals(original));
+    }
+  });
+  test('6. Office inspection binds the full PowerPoint cell to its paragraph before a tool may write', async () => {
+    const dir = folder();
+    const file = path.join(dir, '重复表头.pptx');
+    const copy = path.join(dir, '调整后.pptx');
+    const original = await matrixFixture();
+    fs.writeFileSync(file, original);
+    const { paragraphs } = await inspectOfficeFile(file, { slide: 1 });
+    const cell = (range) => paragraphs.find((p) => p.range === range && p.editable);
+    const blank = cell('G5:G6');
+    assert.equal(blank.text, '');
+    assert.equal(cell('F5').text, '55');
+    assert.equal(cell('D3').text, '55');
+    assert.equal(cell('A1:B2').table, 1);
+    assert.equal(paragraphs.filter((p) => p.editable).length, 32);
+    assert.deepEqual((await inspectOfficeFile(file, { slide: 1, start: blank.index, limit: 1 })).paragraphs, [
+      blank
+    ]);
+    const edit = { slide: 1, table: 1, range: 'F5', paragraph: cell('F5').index, from: '55', to: '68' };
+    const fill = { slide: 1, table: 1, range: 'G5:G6', paragraph: blank.index, from: '', to: '按期完成' };
+    for (const [edits, reason] of [
+      [[{ ...edit, paragraph: cell('D3').index }], /完整地址/],
+      [[{ ...edit, range: undefined }], /完整地址/],
+      [[{ ...edit, from: '5' }], /原值/],
+      [[edit, { ...fill, range: 'G6' }], /完整地址/],
+      [[{ ...fill, paragraph: 1 }], /完整地址/],
+      [[{ ...fill, table: 2 }], /完整地址/],
+      [[edit, { ...edit, from: '68', to: '70' }], /修改一次/]
+    ]) {
+      await assert.rejects(patchOfficeFile(file, copy, edits), reason);
+      assert.deepEqual(fs.readdirSync(dir), ['重复表头.pptx']);
+    }
+    await patchOfficeFile(file, copy, [edit, fill]);
+    const written = fs.readFileSync(copy);
+    const { tables } = await checkStructure(original, original);
+    tables[0][4][5] = '68';
+    tables[0][4][6] = '按期完成';
+    assert.deepEqual((await checkStructure(original, written)).tables, tables);
+    assert.deepEqual(await matrixShape(written), await matrixShape(original));
+    assert(fs.readFileSync(file).equals(original));
+  });
+
+  test('6. broken merge geometry and hidden values cannot authorize a table edit', async ({ browser }) => {
+    const bytes = await matrixFixture();
+    const part = 'ppt/slides/slide1.xml';
+    for (const replacement of [
+      ['rowSpan="2" gridSpan="2"', 'rowSpan="9" gridSpan="2"'],
+      ['rowSpan="2" hMerge="1"', 'rowSpan="2" hMerge="0"'],
+      ['rowSpan="2" hMerge="1"', 'rowSpan="3" hMerge="1"'],
+      ['vMerge="1" hMerge="1"', 'vMerge="1" hMerge="invalid"'],
+      [
+        '<a:tc hMerge="1">',
+        '<a:tc hMerge="1"><a:txBody><a:p><a:r><a:t>额外内容</a:t></a:r></a:p></a:txBody>'
+      ],
+      ['<a:tc>', '<a:tc vMerge="1">']
+    ]) {
+      const zip = await JSZip.loadAsync(bytes);
+      const xml = await zip.file(part).async('string');
+      assert(xml.includes(replacement[0]));
+      zip.file(part, xml.replace(...replacement));
+      const original = await zip.generateAsync({ type: 'nodebuffer' });
+      const dir = folder();
+      const file = path.join(dir, '冲突.pptx');
+      fs.writeFileSync(file, original);
+      const { paragraphs } = await inspectOfficeFile(file, { slide: 1 });
+      assert(!paragraphs.some((p) => p.editable));
+      const task = orchestrate(browser, [], { workspace: dir });
+      const reply = await fromFiles(task, [file], '第1页表格A1改为「分组」');
+      assert.match(reply.content, /合并单元格/, JSON.stringify(replacement));
+      assert.notEqual(reply.runStatus, 'completed');
+      assert(!reply.artifacts?.length);
+      assert.deepEqual(fs.readdirSync(dir), ['冲突.pptx']);
+      assert(fs.readFileSync(file).equals(original));
+    }
+  });
+  test('6. a single table page can be discovered and edited in one request with shorthand and quoted data', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const input = path.join(folder(), '跨页.pptx');
+    const bytes = await matrixFixture({ intro: true });
+    fs.writeFileSync(input, bytes);
+    const task = orchestrate(browser, [], { workspace });
+    const reply = await fromFiles(
+      task,
+      [input],
+      '把附件PPT表格里华南直营的第二季度实际从55改成68，G6填入「完成审批」，再把 A1:B2 改为「分区，A1 备注」'
+    );
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(reply.usage?.totalTokens ?? 0, 0);
+    assert.equal(reply.artifacts.length, 1);
+    assert.match(reply.content, /第 2 页第 1 张表 F5/);
+    assert.match(reply.content, /G5:G6/);
+    assert.deepEqual(
+      reply.toolCalls.map((c) => [c.args.action, c.args.slide]),
+      [
+        ['inspect', undefined],
+        ['inspect', 2],
+        ['patch', undefined]
+      ]
+    );
+    const copy = reply.artifacts[0];
+    assert.equal(reply.presentationFiles[0].slide, 2);
+    assert.deepEqual(
+      await inspectOfficeFile(input, { slide: 1 }),
+      await inspectOfficeFile(copy, { slide: 1 })
+    );
+    const records = (await inspectOfficeFile(copy, { slide: 2 })).paragraphs;
+    const value = (ref) => records.find((p) => p.editable && p.range === ref)?.text;
+    assert.equal(value('A1:B2'), '分区，A1 备注');
+    assert.equal(value('G5:G6'), '完成审批');
+    assert.equal(value('F5'), '68');
+    assert.equal(value('D5'), '55');
+    assert.equal(value('F3'), '55');
+    assert(fs.readFileSync(input).equals(bytes));
+    const next = orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(task.session)) });
+    const changed = (
+      await next.run('auto', '把表格 G5:G6 从「完成审批」改成「通过」，D1改为「上期」')
+    ).messages.at(-1);
+    assert.equal(changed.runStatus, 'completed', changed.content);
+    const revised = (await inspectOfficeFile(changed.artifacts[0], { slide: 2 })).paragraphs;
+    assert.equal(revised.find((p) => p.range === 'G5:G6').text, '通过');
+    assert.equal(revised.find((p) => p.range === 'C1:D1').text, '上期');
+  });
+  test('6. implicit PPT page never guesses between two table pages, and a late mismatch is atomic', async ({
+    browser
+  }) => {
+    const original = await matrixFixture({ another: true });
+    for (const [request, error] of [
+      ['把附件表格 F5 改为 68', /第 1、2 页都有表格/],
+      ['第1页表格 F5 改为 68，D3 从 100 改为 11', /原值/],
+      ['第1页表格 C1 改为「第一季度」，D1改为「第二季度」', /多项修改/]
+    ]) {
+      const workspace = folder();
+      const file = path.join(workspace, '多页.pptx');
+      fs.writeFileSync(file, original);
+      const task = orchestrate(browser, [], { workspace });
+      const reply = await fromFiles(task, [file], request);
+      assert.match(reply.content, error);
+      assert.notEqual(reply.runStatus, 'completed');
+      assert.deepEqual(
+        reply.toolCalls.map((c) => c.args.action),
+        ['inspect']
+      );
+      assert(fs.readFileSync(file).equals(original));
+      assert.deepEqual(fs.readdirSync(workspace), ['多页.pptx']);
+    }
+  });
   const memo = [
     '# 海港改造评审',
     '## 投入范围',

@@ -456,6 +456,122 @@ async function verifySlideCells(workbench, read, timeoutMs) {
   };
 }
 
+async function verifyMergedTable(workbench, read, timeoutMs) {
+  const {
+    matrixFixture,
+    matrixRequest,
+    checkStructure,
+    matrixShape
+  } = require('./presentation-structures.cjs');
+  const original = await matrixFixture();
+  const input = path.join(workbench.workspace, '交付明细.pptx');
+  await writeFile(input, original, { flag: 'wx' });
+  const reply = await workbench.send(matrixRequest, 'auto', timeoutMs, [input]);
+  if (reply.status !== 'completed' || reply.artifacts.length !== 1)
+    throw Error('presentation_merged_delivery');
+  const first = await read(reply.artifacts[0]);
+  const wait = (script, reason) => poll(() => workbench.evaluate(script), 15000, reason);
+  const thread =
+    'document.querySelector(' +
+    JSON.stringify('.thread-item[data-session-id="' + reply.sessionId + '"] .thread-title') +
+    ')';
+  const view =
+    'document.querySelector(' +
+    JSON.stringify('[data-message-id="' + reply.replyId + '"] .slide-preview') +
+    ')';
+  const cell = (ref, modal = false) =>
+    view +
+    '?.querySelector(' +
+    JSON.stringify((modal ? 'dialog[open] ' : '') + '[data-slide-cell="1:' + ref + '"]') +
+    ')';
+  await wait('!!' + thread, 'presentation_merged_thread');
+  await workbench.evaluate(thread + '.click()');
+  await wait(cell('F5') + "?.innerText==='68'", 'presentation_merged_value');
+  const mapped = await workbench.evaluate(
+    cell('A1:B2') +
+      "?.closest('td')?.colSpan===2 && " +
+      cell('A1:B2') +
+      "?.closest('td')?.rowSpan===2 && " +
+      cell('G5:G6') +
+      "?.closest('td')?.rowSpan===2 && " +
+      cell('C1:D1') +
+      "?.closest('td')?.colSpan===2 && !" +
+      cell('B2') +
+      ' && !' +
+      cell('G6') +
+      ' && ' +
+      view +
+      ".querySelectorAll('[data-slide-cell]').length===32"
+  );
+  await workbench.evaluate(view + ".querySelector('.slide-compare summary').click()");
+  const locations = view + ".querySelector('.slide-compare-body')";
+  await wait(
+    "['A1:B2','F5','G5:G6'].every(ref=>" + locations + "?.innerText.includes('第 1 张表 '+ref))",
+    'presentation_merged_diff'
+  );
+  const active =
+    "document.activeElement===document.querySelector('.composer-textarea') && document.activeElement.value===";
+  const prefix = '修改《' + path.basename(reply.artifacts[0]) + '》第 1 页，第 1 张表 ';
+  await workbench.evaluate(cell('A1:B2') + '.click()');
+  await wait(active + JSON.stringify(prefix + 'A1:B2 改为'), 'presentation_merged_prompt');
+  await workbench.evaluate(view + ".querySelector('[aria-label=放大预览]').click()");
+  const target = cell('G5:G6', true);
+  await wait('!!' + target, 'presentation_merged_focus_target');
+  await workbench.evaluate(cell('A1:B2', true) + '.focus()');
+  for (const [key, code, ref] of [
+    ['ArrowRight', 39, 'C1:D1'],
+    ['ArrowDown', 40, 'C2'],
+    ['End', 35, 'G1:G2'],
+    ['ArrowDown', 40, 'G3:G4'],
+    ['ArrowDown', 40, 'G5:G6'],
+    ['ArrowLeft', 37, 'F5'],
+    ['ArrowRight', 39, 'G5:G6']
+  ]) {
+    for (const type of ['keyDown', 'keyUp'])
+      await workbench.input('dispatchKeyEvent', {
+        type,
+        key,
+        code: key,
+        windowsVirtualKeyCode: code,
+        modifiers: 0
+      });
+    await wait('document.activeElement===' + cell(ref, true), 'presentation_merged_navigation_' + key);
+  }
+  const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 0 };
+  await workbench.input('dispatchKeyEvent', { ...enter, type: 'keyDown', text: '\r', unmodifiedText: '\r' });
+  await workbench.input('dispatchKeyEvent', { ...enter, type: 'keyUp' });
+  const draft = prefix + 'G5:G6 改为';
+  await wait(active + JSON.stringify(draft), 'presentation_merged_keyboard');
+  const value = '「按期交付」';
+  await workbench.input('insertText', { text: value });
+  await wait(active + JSON.stringify(draft + value), 'presentation_merged_input');
+  for (const type of ['rawKeyDown', 'keyUp']) await workbench.input('dispatchKeyEvent', { ...enter, type });
+  const next = await workbench.awaitTurn(reply.sessionId, { after: reply.replyId, timeoutMs });
+  if (next.status !== 'completed' || next.artifacts.length !== 1) throw Error('presentation_merged_edit');
+  const final = await read(next.artifacts[0]);
+  const expected = (await checkStructure(original, original)).tables;
+  const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  expected[0][0][0] = '经营分区';
+  expected[0][4][5] = '68';
+  expected[0][4][6] = '已复核';
+  const targeted = equal((await checkStructure(original, first)).tables, expected);
+  expected[0][4][6] = '按期交付';
+  const layout = await matrixShape(original);
+  return {
+    mergedAddressing:
+      targeted &&
+      mapped === true &&
+      [reply, next].every((r) => r.calls.map((c) => c.action).join('|') === 'inspect|patch'),
+    mergedPreviewEdited:
+      next.sessionId === reply.sessionId && equal((await checkStructure(original, final)).tables, expected),
+    mergedLayoutPreserved:
+      original.equals(await read(input)) &&
+      first.equals(await read(reply.artifacts[0])) &&
+      equal(await matrixShape(first), layout) &&
+      equal(await matrixShape(final), layout)
+  };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -550,6 +666,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const selected = await verifySelectedMetric(workbench, read, timeoutMs);
   const imported = await verifyImportedSlides(workbench, read, timeoutMs);
   const structures = await verifySlideCells(workbench, read, timeoutMs);
+  const merged = await verifyMergedTable(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -561,6 +678,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ...selected,
       ...imported,
       ...structures,
+      ...merged,
       formulaChartVerified: formula.verified,
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),

@@ -7,6 +7,21 @@ export function slideCellAddress(row: number, column: number) {
   return letters + row;
 }
 
+export function slideCellOwner(table: SlideTable, cell: SlideCell) {
+  const rect = cell.merge;
+  return rect ? table.rows[rect.row - 1][rect.column - 1] : cell;
+}
+
+export function slideCellRange(cell: SlideCell, row: number, column: number) {
+  const rect = cell.merge;
+  if (!rect) return slideCellAddress(row, column);
+  return (
+    slideCellAddress(rect.row, rect.column) +
+    ':' +
+    slideCellAddress(rect.row + rect.rows - 1, rect.column + rect.columns - 1)
+  );
+}
+
 export function slideCellText(cell: SlideCell, paragraphs: readonly string[]) {
   return cell.paragraphs.map((id) => paragraphs[id - 1]).join('\n');
 }
@@ -16,7 +31,7 @@ export function slideCellLocation(tables: SlideTable[], paragraph: number) {
     if (!table.available) continue;
     for (const [row, cells] of table.rows.entries()) {
       const col = cells.findIndex((cell) => cell.paragraphs.includes(paragraph));
-      if (col >= 0) return '第 ' + (i + 1) + ' 张表 ' + slideCellAddress(row + 1, col + 1);
+      if (col >= 0) return '第 ' + (i + 1) + ' 张表 ' + slideCellRange(cells[col], row + 1, col + 1);
     }
   }
   return undefined;

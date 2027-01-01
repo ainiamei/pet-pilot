@@ -67,15 +67,24 @@ export interface SlideChart extends SlideSeries {
   height: number;
 }
 
+/** Every member of a merged rectangle points to the same one-based top-left cell. */
+export interface SlideMerge {
+  row: number;
+  column: number;
+  rows: number;
+  columns: number;
+}
+
 /** One-based paragraph positions refer to DrawingML order on this slide only. */
 export interface SlideCell {
   paragraphs: number[];
   editable: boolean;
-  merged: boolean;
+  merge?: SlideMerge;
 }
 export interface SlideTable {
   rows: SlideCell[][];
   available: boolean;
+  invalidMerge?: boolean;
 }
 export interface SlideGroup {
   name: string;

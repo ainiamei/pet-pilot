@@ -9,12 +9,12 @@ import { calculatedCell, numericReader, SharedFormulas, type CalculatedCell, typ
 import { selectChartCells, type ChartSelection } from './chartSelection';
 import { slideTextSize } from '../export/presentationLines';
 import { slideChart, slideContent } from './slideContent';
-import { slideEditing } from './slideEditing';
+import { slideEditing, slideCellTargets, type SlideCellTarget } from './slideEditing';
 
 type Format = 'xlsx' | 'docx' | 'pptx';
 type CellValue = string | number | boolean | null;
 type CellEdit = { sheet: string; cell: string; value: CellValue; expected?: CellValue };
-type TextEdit = { paragraph: number; slide?: number; from: string; to: string };
+type TextEdit = { paragraph: number; slide?: number; from: string; to: string; table?: number; range?: string };
 type OfficeEdit = CellEdit | TextEdit;
 
 const MAX_PACKAGE = 80 * 1024 * 1024;
@@ -636,8 +636,9 @@ export async function inspectOfficeFile(file: string, query: { sheet?: string; r
   if (format === 'pptx' && !member) throw new Error('页码超出范围。');
   const view = member ? await readXml(zip, member.file, 'sld') : doc;
   const items = paragraphs(view, format);
+  const cells = member ? slideCellTargets(view, items) : undefined;
   return { format, slide: query.slide, total: items.length, paragraphs: items.slice(start - 1, start - 1 + limit)
-    .map((node, index) => ({ index: index + start, text: paragraphText(node).map((part) => part.textContent || '').join('').slice(0, 5000) })) };
+    .map((node, index) => ({ index: index + start, ...cells?.get(index + start), text: paragraphText(node).map((part) => part.textContent || '').join('').slice(0, 5000) })) };
 }
 
 function setCell(doc: Document, edit: CellEdit, shared: string[]) {
@@ -715,21 +716,33 @@ function resizeSlideParagraph(node: Element) {
   for (const run of nodes(node, 'rPr')) run.setAttribute('sz', String(size * 100));
 }
 
-/** A blank PowerPoint cell may have only a paragraph terminator and no text run. */
-function fillBlankSlideCell(slide: Document, rows: Element[], node: Element, edit: TextEdit) {
-  const text = rows.map((p) => paragraphText(p).map((t) => t.textContent ?? '').join(''));
-  const { tables } = slideEditing(slide, rows, text);
-  if (!edit.to.trim() || text[edit.paragraph - 1] !== '' ||
-      !tables.some((table) => table.available && table.rows.some((row) =>
-        row.some((cell) => cell.editable && cell.paragraphs[0] === edit.paragraph)))) {
-    throw new Error('无法确认空白单元格。');
+function verifySlideCell(node: Element, edit: TextEdit, cell: SlideCellTarget | undefined) {
+  if (!cell?.editable || !cell.range || cell.table !== edit.table || cell.range !== edit.range) {
+    throw new Error('请用 inspect 核对可编辑单元格的段落编号、表序号及完整地址。');
   }
+  const text = paragraphText(node).map((t) => t.textContent ?? '').join('');
+  if (text !== edit.from) throw new Error('表格单元格原值不一致，未修改。');
+  if (!edit.to.trim() || /[\r\n]/u.test(edit.to)) throw new Error('表格单元格需要单行非空内容。');
+}
+
+/** A blank PowerPoint cell may have only a paragraph terminator and no text run. */
+function fillBlankSlideCell(node: Element, edit: TextEdit) {
   let target = paragraphText(node)[0];
   if (!target) {
     const run = make(node, 'r');
+    const end = child(node, 'endParaRPr');
+    // With no run, PowerPoint keeps the insertion formatting on the paragraph terminator.
+    if (end) {
+      const properties = make(run, 'rPr');
+      for (const attr of Array.from(end.attributes)) {
+        properties.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+      }
+      for (const item of Array.from(end.childNodes)) properties.appendChild(item.cloneNode(true));
+      run.appendChild(properties);
+    }
     target = make(run, 't');
     run.appendChild(target);
-    node.insertBefore(run, child(node, 'endParaRPr') ?? null);
+    node.insertBefore(run, end ?? null);
   }
   target.textContent = edit.to;
   target.setAttributeNS(XML_SPACE, 'xml:space', 'preserve');
@@ -807,18 +820,28 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
       }
     }
   } else {
+    const cellTargets = new Map<Document, Map<number, SlideCellTarget>>();
+    const editedCells = new Set<Element>();
     for (const operation of rawEdits as OfficeEdit[]) {
       signal?.throwIfAborted();
       if (!operation || typeof operation !== 'object' || !('paragraph' in operation) || !Number.isInteger(operation.paragraph) ||
-        typeof operation.from !== 'string' || (!operation.from && !(guard && format === 'pptx')) ||
+        typeof operation.from !== 'string' || (!operation.from && format !== 'pptx') ||
         typeof operation.to !== 'string') throw new Error('文档编辑需要指定段落、原文字和替换文字。');
+      if (format === 'pptx' && !Number.isInteger(operation.slide)) throw new Error('编辑页码必须是整数。');
       const member = format === 'pptx' ? members[(operation.slide ?? 0) - 1] : undefined;
       if (format === 'pptx' && !member) throw new Error('编辑页码超出范围。');
       const current = member ? await load(member.file, 'sld') : doc;
       const rows = paragraphs(current, format);
       const node = rows[operation.paragraph - 1];
       if (!node) throw new Error('段落编号超出范围。');
-      if (operation.from === '') fillBlankSlideCell(current, rows, node, operation);
+      if (member && !cellTargets.has(current)) cellTargets.set(current, slideCellTargets(current, rows));
+      const cell = cellTargets.get(current)?.get(operation.paragraph);
+      if (cell || operation.table !== undefined || operation.range !== undefined || operation.from === '') {
+        verifySlideCell(node, operation, cell);
+        if (editedCells.has(node)) throw new Error('同一单元格只能修改一次。');
+        editedCells.add(node);
+      }
+      if (operation.from === '') fillBlankSlideCell(node, operation);
       else replaceParagraph(node, operation);
       if (member && guard) resizeSlideParagraph(node);
       if (!member) changed.set(main, doc);

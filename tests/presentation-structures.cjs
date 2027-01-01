@@ -137,4 +137,95 @@ async function checkStructure(original, bytes) {
     paragraphs: nodes(slide, 'p').map(text)
   };
 }
-module.exports = { structureFixture, checkStructure, prompt };
+
+const matrixRequest =
+  '把附件第 1 页表格里「华南 > 直营」的「第二季度 > 实际」从 55 改为 68，第 1 页表格 G6 填入「已复核」，第 1 页表格 A1:B2 改为「经营分区」。';
+
+async function matrixFixture({ intro = false, another = false } = {}) {
+  const deck = new Presentation();
+  deck.layout = 'LAYOUT_WIDE';
+  if (intro) deck.addSlide().addText('经营项目复核', { x: 1, y: 2, w: 10, h: 1, fontSize: 36 });
+  const page = deck.addSlide();
+  page.background = { color: 'F9FBFC' };
+  page.addText('季度交付明细', {
+    objectName: 'Title 1',
+    x: 0.78,
+    y: 0.43,
+    w: 10.5,
+    h: 0.77,
+    margin: 0,
+    fontSize: 30,
+    bold: true,
+    color: '122E49'
+  });
+  page.addText('按区域、渠道核对计划与实际交付量', {
+    x: 0.8,
+    y: 1.18,
+    w: 10.5,
+    h: 0.38,
+    margin: 0,
+    fontSize: 15,
+    color: '455C72'
+  });
+  const heading = (text, colspan = 1, rowspan = 1) => ({
+    text,
+    options: { colspan, rowspan, bold: true, fill: '173C5B', color: 'FFFFFF' }
+  });
+  const region = (text) => ({ text, options: { rowspan: 2, fill: 'D8F2EC', color: '105E53', bold: true } });
+  const review = (text) => ({ text, options: { rowspan: 2, fill: 'E9F3FE', color: '194765' } });
+  const rows = [
+    [heading('分区与渠道', 2, 2), heading('第一季度', 2), heading('第二季度', 2), heading('复核意见', 1, 2)],
+    ['计划', '实际', '计划', '实际'].map((text) => ({
+      text,
+      options: { fill: 'D8E6F4', color: '123F62', bold: true }
+    })),
+    [region('华东'), '直营', '60', '55', '70', '55', review('待复核')],
+    ['渠道', '50', '48', '50', '49'],
+    [region('华南'), '直营', '60', '55', '70', '55', review('')],
+    ['渠道', '50', '48', '50', '49']
+  ];
+  page.addTable(rows, {
+    x: 0.8,
+    y: 1.98,
+    w: 11.7,
+    h: 4.26,
+    colW: [1.6, 1.5, 1.58, 1.58, 1.58, 1.58, 2.28],
+    rowH: 0.71,
+    margin: 0.06,
+    autoPage: false,
+    fontSize: 17,
+    align: 'center',
+    valign: 'middle',
+    border: { type: 'solid', pt: 0.75, color: 'B9CBDA' },
+    color: '173C5B',
+    fill: 'FFFFFF'
+  });
+  page.addNotes('同一季度各渠道分别核对，复核意见按区域填写。');
+  if (another)
+    deck.addSlide().addTable(
+      [
+        ['渠道', '复核'],
+        ['华东', '55']
+      ],
+      { x: 1, y: 1, w: 8, h: 2 }
+    );
+  return deck.write({ outputType: 'nodebuffer' });
+}
+
+async function matrixShape(bytes) {
+  const slide = parse(await (await JSZip.loadAsync(bytes)).file(part).async('string'));
+  const spans = nodes(slide, 'tc').map((cell) =>
+    ['gridSpan', 'rowSpan', 'hMerge', 'vMerge'].map((name) => cell.getAttribute(name))
+  );
+  const style = nodes(slide, 'tcPr').map((cell) => new XMLSerializer().serializeToString(cell));
+  const textStyle = nodes(slide, 'tc').map((cell) => {
+    const run = nodes(cell, 'r')[0];
+    const properties = run ? nodes(run, 'rPr')[0] : nodes(cell, 'endParaRPr')[0];
+    return properties
+      ? new XMLSerializer().serializeToString(properties).replaceAll('endParaRPr', 'rPr')
+      : null;
+  });
+  return { spans, style, textStyle };
+}
+
+module.exports = { structureFixture, checkStructure, prompt, matrixFixture, matrixRequest, matrixShape };

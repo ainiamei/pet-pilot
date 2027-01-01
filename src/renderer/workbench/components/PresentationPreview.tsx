@@ -7,7 +7,13 @@ import type {
   SlideContent,
   SlideDeck
 } from '../../../shared/presentation';
-import { slideCellAddress, slideCellText, slideCellLocation } from '../../../shared/slideTables';
+import {
+  slideCellAddress,
+  slideCellRange,
+  slideCellOwner,
+  slideCellText,
+  slideCellLocation
+} from '../../../shared/slideTables';
 import { SlideChartPreview } from './SlideChartPreview';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './presentationPreview.css';
@@ -26,13 +32,40 @@ function TablePreview({
   onCell: CellPick;
 }) {
   const name = '第 ' + number + ' 张表';
+  const moveCell = (event: KeyboardEvent<HTMLButtonElement>, row: number, column: number) => {
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const direction = event.key;
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(direction)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const button = event.currentTarget;
+    const start = table.rows[row][column];
+    const width = table.rows[0].length;
+    const stepRow = direction === 'ArrowUp' ? -1 : direction === 'ArrowDown' ? 1 : 0;
+    const stepColumn = stepRow ? 0 : direction === 'ArrowLeft' || direction === 'End' ? -1 : 1;
+    let r = row + stepRow;
+    let c = direction === 'Home' ? 0 : direction === 'End' ? width - 1 : column + stepColumn;
+    while (table.rows[r]?.[c]) {
+      const cell = slideCellOwner(table, table.rows[r][c]);
+      if (cell.editable && (cell !== start || direction === 'Home' || direction === 'End')) {
+        const ref = number + ':' + slideCellRange(cell, r + 1, c + 1);
+        button
+          .closest('table')
+          ?.querySelector<HTMLButtonElement>('[data-slide-cell="' + ref + '"]')
+          ?.focus();
+        return;
+      }
+      r += stepRow;
+      c += stepColumn;
+    }
+  };
   const editable = table.rows.some((row) => row.some((cell) => cell.editable));
   return (
     <div className="slide-table-wrap">
       <table className="slide-table">
         <caption>
           {name}
-          {editable && <span>选择单元格后，在聊天框输入新值</span>}
+          {editable && <span>点击单元格，或用方向键选中后按回车，在聊天框输入新值</span>}
         </caption>
         <thead>
           <tr>
@@ -49,23 +82,26 @@ function TablePreview({
             <tr key={i}>
               <th scope="row">{i + 1}</th>
               {cells.map((cell, j) => {
-                const address = slideCellAddress(i + 1, j + 1);
+                const rect = cell.merge;
+                if (rect && (rect.row !== i + 1 || rect.column !== j + 1)) return null;
+                const address = slideCellRange(cell, i + 1, j + 1);
                 const value = slideCellText(cell, slide.paragraphs);
-                const label = name + ' ' + address;
+                const label = name + (rect ? ' 合并区域 ' : ' ') + address;
                 return (
-                  <td key={j}>
+                  <td key={j} rowSpan={rect?.rows} colSpan={rect?.columns}>
                     {cell.editable ? (
                       <button
                         type="button"
                         title={'修改' + label}
                         aria-label={'修改' + label + '，' + (value || '空白')}
                         data-slide-cell={number + ':' + address}
+                        onKeyDown={(event) => moveCell(event, i, j)}
                         onClick={() => onCell(number, address)}
                       >
                         {value || <span>空白</span>}
                       </button>
                     ) : (
-                      <span title={cell.merged ? '合并单元格' : '只读'}>{value || '—'}</span>
+                      <span title={label + '，只读'}>{value || '—'}</span>
                     )}
                   </td>
                 );
@@ -92,6 +128,9 @@ function TextPreview({ slide, onCell }: { slide: SlideContent; onCell: CellPick 
   return (
     <div className="slide-text-view">
       <span>{positions.size ? '文字与表格预览' : '文字预览'} · 图表和图片请查看原文件</span>
+      {tables.some((t) => t.invalidMerge) && (
+        <p role="status">检测到合并区域冲突，相关表格仅显示文字。请在原文件中检查合并范围。</p>
+      )}
       {slide.paragraphs.map((line, index) => {
         const id = index + 1;
         const table = positions.get(id);

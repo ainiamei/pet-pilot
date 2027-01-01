@@ -289,7 +289,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           start: { type: 'number', description: '返回的第一个段落或非空单元格，从 1 开始' },
           limit: { type: 'number' },
           edits: { type: 'array', items: { type: 'object' },
-            description: 'Excel 每项提供 sheet、cell、value，可选 expected 核对原值。Word 或 PPT 每项提供 paragraph、from、to，PPT 还需 slide。修改前用 inspect 取得实际编号。' }
+            description: 'Excel 每项提供 sheet、cell、value，可选 expected 核对原值。Word 或 PPT 每项提供 paragraph、from、to，PPT 还需 slide。修改前用 inspect 取得实际编号。PPT 表格仅操作 editable=true 的段落，另传其 table 和完整 range（例如 G5:G6），from 为完整原值，空白用空字符串。' }
         },
         required: ['action', 'path']
       }

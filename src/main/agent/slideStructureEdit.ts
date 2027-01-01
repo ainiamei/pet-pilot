@@ -1,8 +1,8 @@
-import type { SlideContent, SlideTable } from '../../shared/presentation';
-import { slideCellAddress, slideCellText } from '../../shared/slideTables';
+import type { SlideCell, SlideContent, SlideTable } from '../../shared/presentation';
+import { slideCellOwner, slideCellRange, slideCellText } from '../../shared/slideTables';
 import { pageCount } from './presentationTurn';
 
-type CellTarget = { row: number; column: number } | { label: string; header: string };
+type CellTarget = { row: number; column: number; range?: string } | { label: string; header: string };
 export type StructureEdit =
   | { kind: 'table'; table?: number; target: CellTarget; expected?: string; to: string }
   | { kind: 'group'; name?: string; from: string; to: string };
@@ -15,10 +15,14 @@ function ordinal(text: string) {
 }
 
 function cellTarget(text: string): CellTarget | undefined {
-  const address = /^([a-zA-Z]{1,2})([1-9]\d{0,2})$/u.exec(text);
+  const address = /^([a-zA-Z]{1,2})([1-9]\d{0,2})(?:\s*[:：]\s*([a-zA-Z]{1,2}[1-9]\d{0,2}))?$/u.exec(text);
   if (address) {
     const column = Array.from(address[1].toUpperCase()).reduce((n, c) => 26 * n + c.charCodeAt(0) - 64, 0);
-    return { row: Number(address[2]), column };
+    return {
+      row: Number(address[2]),
+      column,
+      range: address[3] ? (address[1] + address[2] + ':' + address[3]).toUpperCase() : undefined
+    };
   }
   const position =
     /^第?\s*(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*行\s*第?\s*(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*列$/u.exec(
@@ -87,23 +91,60 @@ export function structureEdit(tail: string): StructureEdit | undefined {
   return { kind: 'table', table: table[1] ? ordinal(table[1]) : undefined, target, expected, to };
 }
 
+/** Match successive row/column labels through their merged parents.
+ * For example a two-column quarter header can be followed by "实际".
+ * A plain cell ends the label path so that data never becomes another label.
+ */
+function matchLabels(table: SlideTable, view: SlideContent, axis: 'row' | 'column', label: string) {
+  const byRow = axis === 'row';
+  const count = byRow ? table.rows.length : table.rows[0].length;
+  const depth = byRow ? table.rows[0].length : table.rows.length;
+  const normalize = (s: string) =>
+    s
+      .normalize('NFKC')
+      .trim()
+      .replace(/\s*>\s*/gu, '>');
+  const key = normalize(label);
+  const matches: number[] = [];
+  let labelCell: SlideCell | undefined;
+  for (let index = byRow ? 2 : 1; index <= count; index++) {
+    const path: string[] = [];
+    for (let level = 1; level <= depth; ) {
+      const current = byRow ? table.rows[index - 1][level - 1] : table.rows[level - 1][index - 1];
+      const cell = slideCellOwner(table, current);
+      const text = normalize(slideCellText(cell, view.paragraphs));
+      if (!text) break;
+      path.push(text);
+      if (path.join('>') === key || path.join('') === key) {
+        if (!cell.editable || (labelCell && labelCell !== cell))
+          throw Error('表头或行名不唯一，或含动态内容。请指定坐标。');
+        labelCell = cell;
+        matches.push(index);
+        break;
+      }
+      const rect = cell.merge;
+      if (!cell.editable || !rect || (byRow ? rect.rows : rect.columns) === 1) break;
+      level += byRow ? rect.columns : rect.rows;
+    }
+  }
+  return matches;
+}
+
 function uniqueLabel(table: SlideTable, view: SlideContent, target: Extract<CellTarget, { label: string }>) {
-  const normalize = (value: string) => value.normalize('NFKC').trim();
-  const find = (cells: SlideTable['rows'][number], label: string) => {
-    const hits = cells.flatMap((cell, i) =>
-      normalize(slideCellText(cell, view.paragraphs)) === normalize(label) ? [i] : []
+  const rows = matchLabels(table, view, 'row', target.label);
+  const columns = matchLabels(table, view, 'column', target.header);
+  const ambiguous = '行名或列名不唯一或不存在。可用「上级 > 下级」区分同名项，或指定坐标，例如 B3。';
+  if (!rows.length || !columns.length) throw Error(ambiguous);
+  const first = slideCellOwner(table, table.rows[rows[0] - 1][columns[0] - 1]);
+  if (rows.some((r) => columns.some((c) => slideCellOwner(table, table.rows[r - 1][c - 1]) !== first)))
+    throw Error(ambiguous);
+  if (first.merge && first.merge.rows * first.merge.columns !== rows.length * columns.length)
+    throw Error(
+      '指定的行列只覆盖了部分合并范围。请核对后指定完整区域 ' +
+        slideCellRange(first, rows[0], columns[0]) +
+        '。'
     );
-    if (hits.length !== 1 || !cells[hits[0]].editable)
-      throw Error('首行列名或首列行名不唯一、缺失或含合并单元格。请指定坐标，例如 B3。');
-    return hits[0] + 1;
-  };
-  const row =
-    find(
-      table.rows.slice(1).map((cells) => cells[0]),
-      target.label
-    ) + 1;
-  const column = find(table.rows[0], target.header);
-  return { row, column };
+  return { row: rows[0], column: columns[0] };
 }
 
 export function resolveStructure(view: SlideContent, slide: number, edit: StructureEdit) {
@@ -121,13 +162,18 @@ export function resolveStructure(view: SlideContent, slide: number, edit: Struct
   const tables = view.editing?.tables ?? [];
   if (edit.table === undefined && tables.length > 1) throw Error('本页有多张表，请指定第几张表。');
   const table = tables[(edit.table ?? 1) - 1];
+  if (table?.invalidMerge) throw Error('合并单元格的边界或内容有冲突，请先在原文件中核对该表。');
   if (!table?.available) throw Error('未找到可核对的表格，请核对表格序号及结构。');
   const { row, column } = 'label' in edit.target ? uniqueLabel(table, view, edit.target) : edit.target;
-  const cell = table.rows[row - 1]?.[column - 1];
-  if (!cell) throw Error('单元格超出表格范围，请核对行列。');
-  if (!cell.editable) throw Error('合并单元格、多段文字或动态字段无法安全修改，请选用普通单元格。');
+  const member = table.rows[row - 1]?.[column - 1];
+  if (!member) throw Error('单元格超出表格范围，请核对行列。');
+  const cell = slideCellOwner(table, member);
+  const range = slideCellRange(cell, row, column);
+  if ('range' in edit.target && edit.target.range && range !== edit.target.range)
+    throw Error('请指定一个完整的合并区域或单个普通单元格。');
+  if (!cell.editable) throw Error('该单元格含多段文字、链接、动态字段或无法定位的内容，未修改。');
   const from = slideCellText(cell, view.paragraphs);
   if (edit.expected !== undefined && from.trim() !== edit.expected)
-    throw Error(slideCellAddress(row, column) + ' 的原值与要求不符，请核对后再试。');
-  return { slide, paragraph: cell.paragraphs[0], from, to: edit.to };
+    throw Error(range + ' 的原值与要求不符，请核对后再试。');
+  return { slide, table: edit.table ?? 1, range, paragraph: cell.paragraphs[0], from, to: edit.to };
 }

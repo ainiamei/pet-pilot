@@ -1,5 +1,7 @@
+import { slideCellRange } from '../../shared/slideTables';
 import type { Document, Element } from '@xmldom/xmldom';
-import type { SlideContent, SlideTable, SlideGroup } from '../../shared/presentation';
+import { bindSlideMerges } from './slideMerges';
+import type { SlideCell, SlideContent, SlideTable, SlideGroup } from '../../shared/presentation';
 
 function parent(node: Element | undefined) {
   const owner = node?.parentNode;
@@ -52,28 +54,52 @@ function slideTables(slide: Document, positions: Map<Element, number>): SlideTab
       !elements.length
     )
       return { available: false, rows: [] };
-    let available = true;
-    const rows = elements.map((row) => {
-      const cells = children(row, 'tc');
-      if (cells.length !== width) available = false;
-      return cells.map((cell) => {
-        const body = children(cell, 'txBody')[0];
-        const lines = body ? children(body, 'p') : [];
+    const gridCells = elements.map((row) => children(row, 'tc'));
+    if (gridCells.some((row) => row.length !== width)) return { available: false, rows: [] };
+    const rows: SlideCell[][] = gridCells.map((cells) =>
+      cells.map((cell) => {
+        const bodies = children(cell, 'txBody');
+        const lines = bodies.length === 1 ? children(bodies[0], 'p') : [];
         const paragraphs = lines.flatMap((node) => positions.get(node) ?? []);
-        const merged =
-          ['gridSpan', 'rowSpan'].some((name) => Number(cell.getAttribute(name) ?? 1) !== 1) ||
-          ['hMerge', 'vMerge'].some((name) => /^(?:1|true)$/iu.test(cell.getAttribute(name) ?? ''));
         const editable =
-          !merged &&
           lines.length === 1 &&
           paragraphs.length === 1 &&
           !first(lines[0], 'fld') &&
-          !first(lines[0], 'br');
-        return { paragraphs, merged, editable };
-      });
-    });
-    return { rows, available };
+          !first(lines[0], 'br') &&
+          !first(lines[0], 'hlinkClick') &&
+          !first(lines[0], 'hlinkMouseOver');
+        return { paragraphs, editable };
+      })
+    );
+    if (!bindSlideMerges(gridCells, rows)) return { available: false, rows: [], invalidMerge: true };
+    return { rows, available: true };
   });
+}
+
+export interface SlideCellTarget {
+  editable: boolean;
+  table?: number;
+  range?: string;
+}
+
+/** Include addresses in Office tool observations and validate the same binding at write time. */
+export function slideCellTargets(slide: Document, rows: Element[]) {
+  const targets = new Map<number, SlideCellTarget>();
+  const positions = new Map(rows.map((node, index) => [node, index + 1]));
+  for (const [i, node] of rows.entries()) {
+    if (parent(parent(node))?.localName === 'tc') targets.set(i + 1, { editable: false });
+  }
+  if (!targets.size) return targets;
+  for (const [i, table] of slideTables(slide, positions).entries()) {
+    if (!table.available) continue;
+    for (const [r, row] of table.rows.entries()) {
+      for (const [c, cell] of row.entries()) {
+        const range = slideCellRange(cell, r + 1, c + 1);
+        for (const id of cell.paragraphs) targets.set(id, { table: i + 1, range, editable: cell.editable });
+      }
+    }
+  }
+  return targets;
 }
 
 /** A text-only preview can still contain ordinary editable shapes alongside pictures or charts. */

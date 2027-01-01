@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import type { AgentSession, ToolCallEntry } from '../../shared/types';
+import { slideCellLocation } from '../../shared/slideTables';
 import type { PresentationFile, SlideDeck } from '../../shared/presentation';
 import { type OfficePatchGuard, readPresentation } from '../office/officeFile';
 import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
@@ -8,7 +9,6 @@ import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuar
 import { pageCount, presentationCall, presentationName, type PresentationWriter } from './presentationTurn';
 import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
 import type { LLMStreamResult } from './modelRouter';
-
 import { structureEdit, resolveStructure, type StructureEdit } from './slideStructureEdit';
 
 type Change =
@@ -22,6 +22,8 @@ interface ExactChange {
   instruction: Exclude<Change, { kind: 'rewrite' }>;
 }
 interface Selection {
+  inferTablePage?: boolean;
+  sameTable?: StructureEdit[];
   others?: ExactChange[];
   source: PresentationFile;
   slide: number;
@@ -34,7 +36,9 @@ const replacement =
 const refuse =
   /(?:不要|不许|禁止|别改|如何|怎么|审批|发送|传给|微信|邮件|附件|发布|导出|生成|上传|改名|移动|保存到|另存为|覆盖|删除|打印|加上|添加|新增|增加|图片|图表|动画|配图|备注|来源|翻译|页码|样式|排版|颜色|字号|字体|[?？\r\n]|https?:|[\\/])/iu;
 
-function parseCommand(text: string): { slide?: number; instruction: Instruction } | undefined {
+function parseCommand(
+  text: string
+): { slide?: number; instruction: Instruction; inferTablePage?: boolean } | undefined {
   const normalized = text
     .trim()
     .replace(/[。！!]+$/u, '')
@@ -52,12 +56,18 @@ function parseCommand(text: string): { slide?: number; instruction: Instruction 
     );
   const locked = keep ? Array.from(keep[1].matchAll(/[“「"]([^”」"\r\n]+)[”」"]/gu), (m) => m[1]) : [];
   const request = keep ? normalized.slice(0, keep.index) : normalized;
-  if (refuse.test(request)) return;
+  const restricted = refuse.test(request);
+  if (restricted && refuse.test(request.replace(/「[^「」\r\n]+」|“[^“”\r\n]+”|"[^"\r\n]+"/gu, '内容')))
+    return;
   const command = request
     .replace(/(?:[，,]\s*)?(?:保留原稿|保留原文件|原稿不变|保存副本)$/u, '')
     .replace(/^(?:修改|把|将|把刚才的)?\s*(?:(?:刚才的|这份)?(?:pptx?|演示文稿|幻灯片)的?)?\s*/iu, '');
   const match = command.match(page);
-  if (!match) return;
+  if (!match) {
+    const direct = !keep && structureEdit(command);
+    if (direct && direct.kind === 'table') return { instruction: direct, inferTablePage: true };
+    return;
+  }
   const slide = pageCount(match[0]);
   const tail = command
     .slice(match[0].length)
@@ -65,7 +75,8 @@ function parseCommand(text: string): { slide?: number; instruction: Instruction 
     .trim();
   if (!tail || page.test(tail) || /第\s*[\d一二三四五六七八九十两]+\s*页/.test(tail)) return;
   const structured = !keep && structureEdit(tail);
-  if (structured) return { slide, instruction: structured };
+  if (structured && (!restricted || structured.kind === 'table')) return { slide, instruction: structured };
+  if (restricted) return;
   const rename = tail.match(
     /^(?:(?:将|把)?(?:主)?标题)\s*(?:改成|设为|换成|改为|替换为|改一下为|为(?=\s*[「“"]))\s*(?:[「“"]([^「」“”"\n]{1,80})[」”"]|([^，。；,;「」“”"\n]{1,60}))$/u
   );
@@ -91,10 +102,36 @@ function parseCommand(text: string): { slide?: number; instruction: Instruction 
   }
 }
 
+/** Continue a table command with explicit addresses in the same table. */
+function tableCommands(text: string) {
+  const parts: string[] = [];
+  let start = 0;
+  for (const token of text.matchAll(
+    /[「“"][^」”"\r\n]*[」”"]|[，,；;\n]\s*(?:再|并)?(?:把|将)?\s*(?=[a-zA-Z]{1,2}[1-9]\d{0,2})/gu
+  )) {
+    if (/^[「“"]/u.test(token[0])) continue;
+    parts.push(text.slice(start, token.index));
+    start = token.index + token[0].length;
+  }
+  if (!parts.length || parts.length > 11) return;
+  parts.push(text.slice(start));
+  const first = parseCommand(parts[0]);
+  if (!first || first.instruction.kind !== 'table') return;
+  const sameTable: StructureEdit[] = [];
+  for (const part of parts.slice(1)) {
+    const next = parseCommand('表格 ' + part);
+    if (!next || next.instruction.kind !== 'table' || !('row' in next.instruction.target)) return;
+    sameTable.push({ ...next.instruction, table: first.instruction.table });
+  }
+  return { ...first, sameTable };
+}
+
 function pageCommands(text: string) {
   const first = parseCommand(text);
   if (first) return first;
   if (text.length > 1200) return;
+  const batch = tableCommands(text);
+  if (batch) return batch;
   // Split only at an unquoted new page instruction, never inside replacement text.
   const parts: string[] = [];
   let start = 0;
@@ -312,6 +349,8 @@ async function editsFor(
 export class PresentationRevision {
   private output?: string;
   private readonly inspected = new Set<number>();
+  private tablePage?: number;
+  private locations: string[] = [];
   private changed: number[] = [];
   private retained = 0;
   guard?: OfficePatchGuard;
@@ -341,6 +380,7 @@ export class PresentationRevision {
       ' 页，另存为《' +
       path.basename(this.output ?? '') +
       '》。原稿已保留。' +
+      (this.locations.length ? '已核对' + this.locations.join('、') + '。' : '') +
       (this.retained ? '其中 ' + this.retained + ' 条正文沿用原文。' : '') +
       (this.incomplete ? '原稿资料的时效性仍需核对。' : '')
     );
@@ -358,7 +398,41 @@ export class PresentationRevision {
     recordRejected: (usage: LLMStreamResult['usage']) => void
   ): Promise<LLMStreamResult | undefined> {
     const { source, instruction } = this.selection;
-    const requests = [this.selection, ...(this.selection.others ?? []).map((edit) => ({ ...edit, source }))];
+    let current = this.selection;
+    if (current.inferTablePage) {
+      if (!this.inspected.has(0)) {
+        this.inspected.add(0);
+        progress('正在定位演示文稿中的表格…');
+        return presentationCall('office_file', { action: 'inspect', path: source.file });
+      }
+      if (
+        !calls.some(
+          (call) =>
+            call.name === 'office_file' &&
+            call.args.action === 'inspect' &&
+            call.args.path === source.file &&
+            call.args.slide === undefined &&
+            call.status === 'done'
+        )
+      )
+        throw Error('未能核对演示文稿，原稿未变。');
+      if (!this.tablePage) {
+        const { deck } = await selectedSlides(this.session, current);
+        const candidates = deck.slides.flatMap((view, index) =>
+          view.editing?.tables.length ? [index + 1] : []
+        );
+        if (!candidates.length) throw Error('没有找到原生表格，请核对文件。');
+        if (candidates.length !== 1)
+          throw Error('第 ' + candidates.join('、') + ' 页都有表格，请指定要修改的页码。');
+        this.tablePage = candidates[0];
+      }
+      current = { ...current, slide: this.tablePage };
+    }
+    const requests = [
+      current,
+      ...(current.others ?? []).map((edit) => ({ ...edit, source })),
+      ...(current.sameTable ?? []).map((instruction) => ({ source, slide: current.slide, instruction }))
+    ];
     const pages = new Set(requests.map((req) => req.slide));
     for (const slide of pages) {
       if (!this.inspected.has(slide)) {
@@ -375,7 +449,8 @@ export class PresentationRevision {
       );
       if (inspected?.status !== 'done') throw Error('未能读取指定页（第 ' + slide + ' 页），原稿未变。');
     }
-    const { deck, bytes } = await selectedSlides(this.session, this.selection);
+    const { deck, bytes } = await selectedSlides(this.session, current);
+    const addressed = new Set<string>();
     if (instruction.kind === 'rewrite') progress('正在改写第 ' + this.slide + ' 页正文…');
     const expected = deck.slides.map((s) => [...s.paragraphs]);
     const edits: Array<{ slide: number; paragraph: number; from: string; to: string }> = [];
@@ -389,11 +464,14 @@ export class PresentationRevision {
       this.retained += draft.retained ?? 0;
       result = draft.result;
       for (const edit of draft.edits) {
+        const target = edit.slide + ':' + edit.paragraph;
+        if (addressed.has(target)) throw Error('同一段文字有多项修改，请合并成一次替换。');
+        addressed.add(target);
         if (edit.from === edit.to) continue;
         const row = expected[edit.slide - 1];
         const before = row[edit.paragraph - 1];
-        if (before !== deck.slides[edit.slide - 1].paragraphs[edit.paragraph - 1])
-          throw Error('同一段文字有多项修改，请合并成一次替换。');
+        const label = slideCellLocation(deck.slides[edit.slide - 1].editing?.tables ?? [], edit.paragraph);
+        if (label) this.locations.push('第 ' + edit.slide + ' 页' + label);
         row[edit.paragraph - 1] = before.replace(edit.from, () => edit.to);
         edits.push(edit);
       }
