@@ -361,6 +361,7 @@ export interface ChatMessage {
   presentationFiles?: import('./presentation').PresentationFile[];
   presentationQuestion?: import('./presentation').PresentationQuestion;
   chartCorrectionFor?: string;
+  chartEvidence?: import('./presentation').ChartEvidence;
   toolCalls?: ToolCallEntry[];
   morningActions?: MorningBriefAction[];
   quickActions?: ChatQuickAction[];

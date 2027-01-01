@@ -4,6 +4,7 @@ import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
 import { parseTabExport } from './tabExportIntent';
 import { ChartCorrectionIssue } from './chartCorrections';
+import { chartQuestion } from './chartQuestion';
 import { chartFollowUp, rememberChart } from './chartFollowUp';
 import { slideBinding, SlideQuestion } from './slideChoices';
 import { PresentationRevision, presentationAttachment, presentationFollowUp, selectedSlides } from './presentationRevision';
@@ -958,7 +959,11 @@ export class AgentOrchestrator {
       (mode === 'auto' || mode === 'computer_use') && !planModeActive;
     // In a generated chart deck, a data correction targets the source series, not a text cell on the slide.
     const chartChange = mayEditDeck ? chartFollowUp(session, params.prompt) : undefined;
-    const followUp = !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
+    const readChart = !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin &&
+      !session.checkpoint && !planModeActive && !quoted && !params.attachments?.length &&
+      !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'chat' || mode === 'computer_use')
+      ? chartQuestion(session, params.prompt) : undefined;
+    const followUp = !readChart && !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
       !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'computer_use' || mode === 'chat')
       ? params.attachments?.length
         ? presentationAttachment(params.prompt, params.attachments, userMessageId, mode !== 'chat' && !session.checkpoint)
@@ -992,7 +997,7 @@ export class AgentOrchestrator {
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
-    const chatOnly = !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const chatOnly = !!readChart || !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || !!terminalRead || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
@@ -1598,6 +1603,22 @@ export class AgentOrchestrator {
           this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
           return session;
         }
+      }
+      if (readChart) {
+        try {
+          const answer = await readChart();
+          abortController.signal.throwIfAborted();
+          assistantMsg.content = answer.content;
+          assistantMsg.chartEvidence = answer.evidence;
+          assistantMsg.routeBadge = 'PowerPoint · 图表核对';
+          assistantMsg.runStatus = 'answered';
+        } catch (error) {
+          abortController.signal.throwIfAborted();
+          assistantMsg.content = error instanceof Error ? error.message : '无法核对这份演示文稿。';
+          assistantMsg.runStatus = 'needs_verification';
+        }
+        this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
+        return session;
       }
       if (chatOnly) {
         openSteering();

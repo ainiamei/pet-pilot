@@ -29,6 +29,15 @@ export interface ChartReview {
   invalidCalculation?: boolean;
 }
 
+/** A read-only answer points to the existing delivery and its one-based source pages. */
+export interface ChartEvidence {
+  messageId: string;
+  digest: string;
+  pages: number[];
+  metric?: string;
+  category?: string;
+}
+
 export interface ChartCorrectionRef {
   messageId: string;
   digest: string;

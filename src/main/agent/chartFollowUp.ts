@@ -130,15 +130,26 @@ function chartCommand(prompt: string) {
   return prompt.replace(/^\s*恢复自动文案\s*[,，]\s*/u, '');
 }
 
-export function chartFollowUp(session: AgentSession, prompt: string) {
+/** Only follow a contiguous chain of grounded replies in this chat. An
+ * unrelated assistant turn, tool result, attachment or fork ends the chain. */
+export function chartDelivery(session: AgentSession) {
   const reply = session.messages.at(-1);
-  const last =
-    reply?.role === 'assistant' &&
-    !reply.inherited &&
-    reply.runStatus === 'answered' &&
-    reply.chartCorrectionFor
-      ? session.messages.find((m) => m.id === reply.chartCorrectionFor)
-      : reply;
+  if (reply?.role !== 'assistant' || reply.inherited) return;
+  const id = reply.chartEvidence?.messageId ?? reply.chartCorrectionFor;
+  let last = reply;
+  if (id) {
+    const index = session.messages.findIndex((m) => m.id === id);
+    if (index < 0) return;
+    last = session.messages[index];
+    const digest = last.presentationFiles?.[0]?.version.digest;
+    for (const item of session.messages.slice(index + 1)) {
+      if (item.inherited || item.attachments?.length || item.artifacts?.length) return;
+      if (item.role === 'user') continue;
+      if (item.role !== 'assistant' || item.runStatus !== 'answered') return;
+      if (item.chartCorrectionFor === id) continue;
+      if (!digest || item.chartEvidence?.messageId !== id || item.chartEvidence.digest !== digest) return;
+    }
+  }
   if (
     last?.role !== 'assistant' ||
     last.runStatus !== 'completed' ||
@@ -150,6 +161,13 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
   const deck = last.presentationFiles[0];
   const prior = deck.chartSource;
   if (!prior || deck.file !== last.artifacts[0] || deck.provisional) return;
+  return { last, deck, prior, focus: reply.chartEvidence };
+}
+
+export function chartFollowUp(session: AgentSession, prompt: string) {
+  const delivery = chartDelivery(session);
+  if (!delivery) return;
+  const { last, deck, prior } = delivery;
   const command = prior.textEdits?.length ? chartCommand(prompt) : prompt;
   const current = chartCorrection(command);
   if (

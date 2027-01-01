@@ -834,7 +834,54 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
   )
     throw Error('metric_title_revision');
   const titled = await read(renamed.artifacts[0]);
-  const conflict = await edit(renamed, '把2月的成本从90万元改为68万元。');
+  const confirmAnswer = async (previous, prompt, ...patterns) => {
+    const answer = await edit(previous, prompt);
+    if (
+      answer.status !== 'answered' ||
+      answer.bundled ||
+      answer.artifacts.length ||
+      answer.calls.length ||
+      !patterns.every((p) => p.test(answer.content))
+    )
+      throw Error('metric_question_not_grounded');
+    return answer;
+  };
+  const answer = await confirmAnswer(
+    renamed,
+    '这份 PPT 里，2 月的利润率是多少？是怎么算的？',
+    /2月的利润率.*-10\.00%/u,
+    /80万元.*88万元.*-8万元/u,
+    /第 6/u
+  );
+  const root =
+    'document.querySelector(' +
+    JSON.stringify('[data-message-id="' + answer.replyId + '"] .slide-evidence') +
+    ')';
+  const button = root + ".querySelector('button')";
+  const wait = (script, reason) => poll(() => workbench.evaluate(script), 15000, reason);
+  await wait(root + "?.querySelector('button')?.textContent.includes('6')", 'metric_reference_missing');
+  await workbench.evaluate(button + '.focus()');
+  await wait('document.activeElement === ' + button, 'metric_reference_focus');
+  for (const type of ['keyDown', 'keyUp'])
+    await workbench.input('dispatchKeyEvent', {
+      type,
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      text: type === 'keyDown' ? '\r' : ''
+    });
+  await wait(button + ".getAttribute('aria-expanded') === 'true'", 'metric_reference_closed');
+  await wait(
+    root +
+      "?.querySelector('.slide-pages select')?.value==='5' && " +
+      root +
+      "?.querySelector('.slide-chart')?.getAttribute('aria-label').includes('2月 -10.00%')",
+    'metric_reference_wrong_chart'
+  );
+  await workbench.evaluate(button + '.click()');
+  await wait('!' + root + "?.querySelector('.slide-preview')", 'metric_reference_still_open');
+  const march = await confirmAnswer(answer, '那3月呢？', /3月的利润率.*30\.00%/u);
+  const conflict = await edit(march, '把2月的成本从90万元改为68万元。');
   if (
     conflict.status !== 'answered' ||
     conflict.bundled ||
@@ -845,8 +892,20 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
     throw Error('metric_correction_conflict');
   const correction = await edit(conflict, '把2月的成本从88万元改为68万元，重新计算利润和利润率。');
   const corrected = await readOne(correction);
-  const narrowed = await edit(correction, '只看最后两个月，改成折线图。');
+  const afterAnswer = await confirmAnswer(
+    correction,
+    '2月的利润率是多少？',
+    /2月的利润率.*15\.00%/u,
+    /12万元.*80万元/
+  );
+  const narrowed = await edit(afterAnswer, '只看最后两个月，改成折线图。');
   const latest = await readOne(narrowed);
+  const weighted = await confirmAnswer(
+    narrowed,
+    '这份 PPT 的整体利润率是多少？',
+    /25\.71%/u,
+    /72万元.*280万元/u
+  );
 
   // Follow actual slide -> chart -> workbook relationships. The writer may reuse different numeric IDs.
   const inspect = async (bytes, shortened, edited = false) => {
@@ -928,6 +987,10 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
     );
   };
   return {
+    groundedQuestionVerified:
+      !answer.content.includes('-11%') &&
+      weighted.sessionId === initial.sessionId &&
+      latest.equals(await read(narrowed.artifacts[0])),
     mixedRevisionVerified:
       (await inspect(titled, false)) &&
       (await Promise.all([titled, corrected, latest].map(contents))).every(

@@ -33,7 +33,7 @@ export class ChartCorrectionIssue extends Error {
 
 const normalize = (text: string) => text.normalize('NFKC').replace(/[\s「」“”"]/gu, '');
 // A routing hint, never proof of a match. The actual source must still have one exact intersection.
-function hint(field: string) {
+export function chartHint(field: string) {
   return createHash('sha256').update(field).digest('base64url').slice(0, 16);
 }
 
@@ -42,18 +42,18 @@ export function chartFields(series: (SlideSeries | undefined)[]) {
   for (const chart of series)
     if (chart) {
       for (const label of chart.labels) fields.add(normalize(label));
-      const { full, base } = field(chart.name);
+      const { full, base } = chartField(chart.name);
       fields.add(full);
       fields.add(base);
     }
-  return Array.from(fields, hint);
+  return Array.from(fields, chartHint);
 }
 
 export function refersToChart(edit: Correction, hints: readonly string[]) {
   const known = new Set(hints);
   return edit.changes.some(({ target }) => {
     for (let i = 1; i <= target.length; i++) {
-      if (known.has(hint(target.slice(0, i))) || known.has(hint(target.slice(-i)))) return true;
+      if (known.has(chartHint(target.slice(0, i))) || known.has(chartHint(target.slice(-i)))) return true;
     }
     return false;
   });
@@ -110,7 +110,7 @@ export function chartCorrection(prompt: string): Correction | undefined {
   return { changes, recalculate };
 }
 
-function field(name: string) {
+export function chartField(name: string) {
   const full = normalize(name);
   const unit = /\(([^()]+)\)$/u.exec(full);
   return { full, base: unit ? full.slice(0, unit.index) : full, unit: unit?.[1] ?? '' };
@@ -141,7 +141,7 @@ function findTarget(table: ChartSheet, target: string, window?: ChartWindow) {
   for (let i = start; i < end; i++) {
     const label = normalize(rows[i][0]);
     for (let column = 1; column < header.length; column++) {
-      const { full, base, unit } = field(header[column]);
+      const { full, base, unit } = chartField(header[column]);
       const nameMatches = [full, base].some(
         (name) => target === label + '的' + name || target === label + name || target === name + '的' + label
       );
@@ -163,7 +163,7 @@ export function correctChart(
   window?: ChartWindow
 ) {
   const rows = table.rows.map((r) => [...r]);
-  const names = rows[0].slice(1).map((header) => field(header).base);
+  const names = rows[0].slice(1).map((header) => chartField(header).base);
   const formulas = review?.calculations?.map((rule) => rule.name) ?? [];
   const values = new Map<string, number>();
   const receipts: string[] = [];

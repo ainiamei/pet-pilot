@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useId, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type {
+  ChartEvidence,
   PresentationPreview as Preview,
   PresentationTarget,
   PresentationFile,
@@ -14,6 +15,7 @@ import {
   slideCellText,
   slideCellLocation
 } from '../../../shared/slideTables';
+import type { ChatMessage } from '../../../shared/types';
 import { SlideChartPreview } from './SlideChartPreview';
 import { WorkbenchIcon } from '../WorkbenchIcon';
 import './presentationPreview.css';
@@ -517,6 +519,61 @@ export function PresentationPreview(props: Props) {
       ) : (
         <p role="status">{result.message}</p>
       )}
+    </div>
+  );
+}
+
+export function ChartEvidencePreview({
+  evidence,
+  source,
+  sessionId,
+  onReady,
+  onEdit
+}: {
+  evidence: ChartEvidence;
+  source?: ChatMessage;
+} & Pick<Props, 'sessionId' | 'onReady' | 'onEdit'>) {
+  const [page, setPage] = useState<number>();
+  const panel = useId();
+  const file = source?.presentationFiles?.[0];
+  if (
+    !file?.chartSource ||
+    !evidence.pages.length ||
+    file.version.digest !== evidence.digest ||
+    source?.role !== 'assistant' ||
+    source.inherited ||
+    !source.artifacts?.includes(file.file)
+  )
+    return null;
+  return (
+    <div className="slide-evidence">
+      <div role="group" aria-label="查看原图表">
+        <span>查看依据</span>
+        {evidence.pages.map((number) => (
+          <button
+            type="button"
+            key={number}
+            aria-expanded={page === number}
+            aria-controls={panel}
+            onClick={() => setPage(page === number ? undefined : number)}
+          >
+            第 {number} 页
+          </button>
+        ))}
+      </div>
+      <div id={panel}>
+        {page !== undefined && (
+          <PresentationPreview
+            key={page}
+            initialSlide={page}
+            sessionId={sessionId}
+            messageId={source.id}
+            file={file.file}
+            onReady={onReady}
+            onEdit={onEdit}
+          />
+        )}
+      </div>
     </div>
   );
 }

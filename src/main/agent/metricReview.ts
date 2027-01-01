@@ -114,11 +114,13 @@ function aggregatePercent(n: bigint, d: bigint, denominator: string) {
   return sign + String(hundredths / 100n) + '.' + String(hundredths % 100n).padStart(2, '0') + '%';
 }
 
-function calculate(formula: MetricCalculation, left: ChartMetric, right: ChartMetric): ChartMetric {
+export function calculateSeries(formula: MetricCalculation, left: SlideSeries, right: SlideSeries) {
   const { name, operator } = formula;
   if (left === right) throw Error('「' + name + '」的两个引用相同，请核对公式。');
-  const a = figureAmounts(left.series, true);
-  const b = figureAmounts(right.series, true);
+  if (left.labels.length !== right.labels.length || left.labels.some((label, i) => label !== right.labels[i]))
+    throw Error('公式两侧的分类不一致。');
+  const a = figureAmounts(left, true);
+  const b = figureAmounts(right, true);
   if (a.unit !== b.unit || a.currency !== b.currency || a.percent || b.percent || a.unit === '%')
     throw Error('「' + name + '」的单位不一致或包含百分比，请核实计算口径。');
 
@@ -129,8 +131,8 @@ function calculate(formula: MetricCalculation, left: ChartMetric, right: ChartMe
   const scaled = (values: typeof a) => values.fixed.map((v) => v * 10n ** BigInt(places - values.places));
   const x = scaled(a),
     y = scaled(b);
-  const { labels, kind } = left.series;
-  const format = ratio ? '0.00%' : (a.places >= b.places ? left : right).series.format;
+  const { labels, kind } = left;
+  const format = ratio ? '0.00%' : (a.places >= b.places ? left : right).format;
   const divide = (n: bigint, d: bigint, label: string) => {
     if (!d) throw Error('「' + label + '」的' + formula.right + '为零，无法计算' + name + '。');
     return Number(n) / Number(d);
@@ -155,6 +157,11 @@ function calculate(formula: MetricCalculation, left: ChartMetric, right: ChartMe
     labels,
     values
   };
+  return { series, overall };
+}
+
+function calculate(formula: MetricCalculation, left: ChartMetric, right: ChartMetric): ChartMetric {
+  const { series, overall } = calculateSeries(formula, left.series, right.series);
   return {
     source: left.source,
     firstRow: left.firstRow,
@@ -162,7 +169,7 @@ function calculate(formula: MetricCalculation, left: ChartMetric, right: ChartMe
     column: '',
     time: left.time,
     series,
-    recalculated: labels.map(() => false),
+    recalculated: series.labels.map(() => false),
     derived: { formula, columns: [...new Set([...columns(left), ...columns(right)])], overall }
   };
 }

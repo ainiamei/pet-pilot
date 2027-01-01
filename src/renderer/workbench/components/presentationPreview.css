@@ -339,3 +339,31 @@
     display: none;
   }
 }
+
+.slide-evidence > [role='group'] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.slide-evidence > [role='group'] button {
+  min-height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  padding: 3px 10px;
+  color: var(--text);
+  background: var(--surface);
+  font: inherit;
+  cursor: pointer;
+}
+.slide-evidence > [role='group'] button:is(:hover, [aria-expanded='true']) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+.slide-evidence > [role='group'] button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

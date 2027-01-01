@@ -52,6 +52,158 @@ module.exports = ({
     const { slides } = await readPresentation(file, bytes);
     return { file, bytes, slides, charts: slides.flatMap((s) => (s.chart ? [s.chart] : [])) };
   };
+  const rateQuestion = '这份 PPT 里，2 月的利润率是多少？是怎么算的？';
+  test('6. grounded chart answers cite actual slides, preserve the pinned deck and allow a correction after relaunch', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    let task = orchestrate(browser, [], { workspace });
+    const run = async (prompt, mode = 'auto') => (await task.run(mode, prompt)).messages.at(-1);
+    const first = await run(operatingReview);
+    const original = await inspectCharts(first);
+    const answer = await run(rateQuestion);
+    assert.equal(answer.runStatus, 'answered', answer.content);
+    assert.match(answer.content, /2月.*利润率.*-10\.00%/);
+    assert.match(answer.content, /80万元.*88万元.*-8万元/);
+    assert.match(answer.content, /-8万元.*80万元.*-10\.00%/);
+    assert.equal(answer.chartEvidence.messageId, first.id);
+    assert.equal(answer.chartEvidence.pages[0], 6);
+    assert.deepEqual(new Set(answer.chartEvidence.pages), new Set([3, 4, 5, 6]));
+    assert.match(answer.content, /第 6/);
+    assert(!answer.artifacts?.length);
+    assert(!answer.toolCalls?.length);
+    assert(!task.session.checkpoint);
+    const cost = await run('那成本呢？');
+    assert.match(cost.content, /2月的成本.*88万元/);
+    assert.deepEqual(cost.chartEvidence.pages, [4]);
+    const rateAgain = await run('利润率呢？');
+    assert.match(rateAgain.content, /2月的利润率.*-10\.00%/);
+    const march = await run('那3月呢？', 'chat');
+    assert.match(march.content, /3月.*利润率.*30\.00%/);
+    const whole = await run('那整体呢？');
+    assert.match(whole.content, /整体利润率.*28\.00%/);
+    assert.match(whole.content, /112万元.*400万元.*28\.00%/);
+    assert.equal(fs.readdirSync(workspace).length, 1);
+    task = orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(task.session)) });
+    const changed = await run(correction);
+    const revised = await inspectCharts(changed);
+    assert.deepEqual(revised.charts[2].values, [60, 12, 60]);
+    assert.equal(fs.readdirSync(workspace).length, 2);
+    assert(fs.readFileSync(original.file).equals(original.bytes));
+    const newer = await run('2月的利润率是多少？');
+    assert.match(newer.content, /2月.*利润率.*15\.00%/);
+    assert.equal(newer.chartEvidence.messageId, changed.id);
+    const latest = await inspectCharts(await run('只看最后两个月，改成折线图'));
+    assert.deepEqual(latest.charts[1].labels, ['2月', '3月']);
+    const rate = await run('这份PPT的整体利润率是多少？');
+    assert.match(rate.content, /整体利润率.*25\.71%/);
+    assert.match(rate.content, /72万元.*280万元/);
+    const missing = await run('1月利润率是多少？');
+    assert.match(missing.content, /当前.*范围|没有找到/);
+    assert(!missing.artifacts?.length);
+    const restored = await inspectCharts(await run('恢复全部月份'));
+    assert.deepEqual(restored.charts[2].values, [60, 12, 60]);
+  });
+
+  test('6. chart questions distinguish ties, percentage points, amounts and non-additive metrics without assuming a mean', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    await inspectCharts(await run(operatingReview));
+    assert.match((await run('哪个月的利润最高？')).content, /1月.*3月.*60万元/);
+    assert.match((await run('利润率最低的是哪个月？')).content, /2月.*-10\.00%/);
+    assert.match((await run('3月的利润率比2月高多少？')).content, /40\.00 个百分点/);
+    assert.match((await run('2月的成本比1月多多少？')).content, /28万元/);
+    assert.match((await run('销售额合计是多少？')).content, /400万元/);
+    assert.match((await run('利润率合计是多少？')).content, /不能直接相加|不能相加/);
+    assert.equal(fs.readdirSync(workspace).length, 1);
+  });
+
+  test('6. chart provenance works for non-financial workbooks, split series and decimal quantities', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const file = path.join(folder(), '生产记录.xlsx');
+    const rows = Array.from({ length: 16 }, (_, i) => ['线' + (i + 1), String((i + 1) / 10)]);
+    const bytes = await buildWorkbook([{ name: '记录', rows: [['流水线', '产量（吨）'], ...rows] }]);
+    fs.writeFileSync(file, bytes);
+    const first = await ask(task, file, '把附件做成 PPT，画柱状图。');
+    const report = await inspectCharts(first);
+    assert(report.charts.length > 1);
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const last = await run('线16的产量是多少？');
+    assert.match(last.content, /1\.6吨/);
+    assert.deepEqual(last.chartEvidence.pages, [report.slides.length]);
+    const sum = await run('总产量是多少？');
+    assert.match(sum.content, /13\.6吨/);
+    assert.equal(sum.chartEvidence.pages.length, report.charts.length);
+    assert(!sum.artifacts?.length);
+    assert(fs.readFileSync(file).equals(bytes));
+    const changed = await inspectCharts(await run('把线16的产量从1.6吨改为1.8吨'));
+    assert.equal(changed.charts.at(-1).values.at(-1), 1.8);
+    assert.match((await run('那产量合计是多少？')).content, /13\.8吨/);
+  });
+
+  test('6. a stale or unrelated chart answer cannot authorize a write or leak the previous deck', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const deck = await inspectCharts((await task.run('auto', operatingReview)).messages.at(-1));
+    const answer = (await task.run('auto', rateQuestion)).messages.at(-1);
+    assert(answer.chartEvidence, answer.content);
+    for (const unrelated of [
+      '现在北京气温是多少？',
+      '利润率是什么？',
+      '2月的成本是多少？发给经理',
+      '如果把2月成本改为68万元，利润率是多少？'
+    ]) {
+      const runner = orchestrate(browser, ['普通问答。'], {
+        workspace,
+        session: JSON.parse(JSON.stringify(task.session))
+      });
+      const reply = (await runner.run('auto', unrelated)).messages.at(-1);
+      assert(!reply.chartEvidence, unrelated);
+      assert(!reply.artifacts?.length, unrelated);
+    }
+    for (const alter of [
+      (s) => {
+        s.messages.at(-1).inherited = true;
+      },
+      (s) => {
+        s.messages.at(-1).chartEvidence.digest = 'different';
+      },
+      (s) => {
+        s.messages.splice(-2, 0, {
+          id: 'other',
+          role: 'assistant',
+          content: '新话题',
+          runStatus: 'answered'
+        });
+      },
+      (s) => {
+        s.messages.splice(0, 2);
+      }
+    ]) {
+      const session = JSON.parse(JSON.stringify(task.session));
+      alter(session);
+      const next = orchestrate(browser, ['无法确认。'], { workspace, session });
+      const reply = (await next.run('auto', '改成折线图')).messages.at(-1);
+      assert(!reply.artifacts?.length);
+      assert(!reply.toolCalls?.some((t) => t.name === 'export_office_document'));
+    }
+    fs.appendFileSync(deck.file, 'changed');
+    const stale = (await task.run('auto', '那3月呢？')).messages.at(-1);
+    assert.equal(stale.runStatus, 'needs_verification', stale.content);
+    assert.match(stale.content, /发生变化/);
+    assert(!stale.chartEvidence);
+    assert(!stale.artifacts?.length);
+    assert.equal(fs.readdirSync(workspace).length, 1);
+  });
+
   const renameReview =
     '把第1页的标题改为「季度经营会」，第4页的标题改为「各月直接成本」，第7页的标题改为「下周跟进事项」。';
   const assertHeadings = ({ slides }) =>

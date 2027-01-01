@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { BranchLinks, BranchOrigin } from './ConversationBranches';
 import { editableMessage, visiblePrompt } from '../../../shared/conversationBranch';
-import { PresentationPreview } from './PresentationPreview';
+import { ChartEvidencePreview, PresentationPreview } from './PresentationPreview';
 import { ConversationOptions } from './ConversationOptions';
 import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorkerStatus, ToolCallEntry } from '../../../shared/types';
 import { useComposerMentions } from './ComposerMentions';
@@ -611,6 +611,10 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     });
     return () => cancelAnimationFrame(frame);
   }, [anchorId, currentSessionId]);
+  const editSlide = (prefix: string) => {
+    updateDraft(current => ({ prompt: prefix + current.prompt.replace(/^修改《[^》]+\.pptx》第 \d+ 页，(?:第 \d+ 张表 [A-Z]+\d+(?::[A-Z]+\d+)? 改为)?/iu, ''), error: '' }));
+    composerInput.current?.focus();
+  };
   const followProgress = useCallback(() => {
     const viewport = scroller.current;
     if (!viewport || find.active || !followTail.current || hasTextSelection(viewport)) return;
@@ -948,13 +952,13 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                           }}>{choice}</button>)}
                     </div>
                   )}
+                {desktopAvailable && !msg.inherited && !!msg.chartEvidence?.pages.length &&
+                  <ChartEvidencePreview source={history.find(turn => turn.id === msg.chartEvidence?.messageId)}
+                    sessionId={currentSession.id} evidence={msg.chartEvidence} onReady={followProgress} onEdit={editSlide} />}
                 {desktopAvailable && msg.presentationFiles?.filter(item => msg.artifacts?.includes(item.file)).map(item =>
                   <PresentationPreview key={currentSession.id + msg.id + item.file + item.version.digest}
                     file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide} revisedFrom={item.revisedFrom} onReady={followProgress}
-                    onEdit={prefix => {
-                      updateDraft(current => ({ prompt: prefix + current.prompt.replace(/^修改《[^》]+\.pptx》第 \d+ 页，(?:第 \d+ 张表 [A-Z]+\d+(?::[A-Z]+\d+)? 改为)?/iu, ''), error: '' }));
-                      composerInput.current?.focus();
-                    }} />)}
+                    onEdit={editSlide} />)}
                 {desktopAvailable && Boolean(msg.artifacts?.length) && (
                   <div className="chat-artifact-links" aria-label="交付文件">
                     {msg.artifacts?.map((file) => <React.Fragment key={file}><button type="button" className="btn btn-ghost"
