@@ -287,6 +287,7 @@ export async function exportMarkdownDocument(params: {
   title: string;
   format: OfficeDocumentFormat;
   subtitle?: string;
+  coverNotes?: string;
   slides?: unknown;
   exclusive?: boolean;
   verifySources?: () => void;

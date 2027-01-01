@@ -226,6 +226,7 @@ export function addCover(
       report
     );
   }
+  return c.slide;
 }
 
 function columns(c: Canvas, points: string[], process: boolean) {

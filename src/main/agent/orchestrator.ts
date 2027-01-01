@@ -2990,11 +2990,11 @@ ${session.rollingSummary}` });
           } else if (deck) {
             assistantMsg.routeBadge = deck instanceof PresentationRevision || chartChange ? 'PowerPoint 修改' : 'PowerPoint 制作';
             streamRes = await deck.next(assistantMsg.toolCalls ?? [], session.currentCwd || session.workspaceDir,
-              allowedTools.has('web_search_and_read'), (system, content) => steering.infer((signal) =>
+              allowedTools.has('web_search_and_read'), (system, content, localGrammar) => steering.infer((signal) =>
                 this.modelRouter.streamChatWithTools(activeAiConfig, [
                   { role: 'system', content: [settings.ai.systemPrompt, system, replyLanguageCue(original.content, settings.ai.systemPrompt)].filter(Boolean).join('\n') },
                   { role: 'user', content }
-                ], [], () => {}, signal, undefined, { onFirstResponse: markModel, onLocalStage, fastReply: true, documentDraft: true })
+                ], [], () => {}, signal, undefined, { onFirstResponse: markModel, onLocalStage, fastReply: true, documentDraft: true, localGrammar })
               ), (statusText) => this.onPresenceChange({ phase: 'planning', statusText, sessionId: session!.id }),
               (usage) => {
                 session!.tokenStats = accumulateUsage(session!.tokenStats, usage);

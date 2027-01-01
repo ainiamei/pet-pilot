@@ -66,6 +66,7 @@ interface ChatStreamOptions {
   deliberate?: boolean;
   fastReply?: boolean;
   documentDraft?: boolean;
+  localGrammar?: string;
   replyLanguage?: string;
   previousResponseId?: string;
   promptCacheKey?: string;
@@ -371,6 +372,8 @@ export class ModelRouter {
       : normalizedMessages;
     let contextTrimRetries = 0;
 
+    let grammar = bundled && options?.documentDraft && !tools.length && !reasoningParams.localEnableThinking
+      ? options.localGrammar : undefined;
     const adaptiveReply = bundled && cfg.reasoningEffort === undefined && !tools.length &&
       reasoningParams.localEnableThinking && !options?.deliberate;
     const localReply = adaptiveReply ? options?.localReply : undefined;
@@ -388,6 +391,7 @@ export class ModelRouter {
       };
       if (bundled) {
         bodyObj.chat_template_kwargs = { enable_thinking: !retryUsage && Boolean(reasoningParams.localEnableThinking) };
+        if (grammar) bodyObj.grammar = grammar;
         if (options?.documentDraft) bodyObj.max_tokens = 4096;
         else if (reasoningParams.localMaxTokens) bodyObj.max_tokens = reasoningParams.localMaxTokens;
       }
@@ -416,6 +420,10 @@ export class ModelRouter {
       let errorText: string | undefined;
       if (res.status === 400) {
         errorText = await modelErrorText(res);
+        if (grammar && /grammar|gbnf/i.test(errorText)) {
+          grammar = undefined;
+          continue;
+        }
         if ((disableOllamaThinking || allowReasoningEffort || allowDisableCloudThinking) && /reasoning.effort|thinking/i.test(errorText)) {
           disableOllamaThinking = false;
           allowReasoningEffort = false;

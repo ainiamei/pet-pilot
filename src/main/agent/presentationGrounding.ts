@@ -126,6 +126,43 @@ function* practices(text: string): Generator<Practice> {
     const conditional = /(?:如果|若|假如|在.{0,10}条件下|视.{0,10}而定)/u.test(sentence);
     for (const part of sentence.split(/,|但(?:是)?|而是|改为/u)) {
       const optional = conditional || tentative.test(part);
+      // A proposed remedy does not establish who can approve or issue it.
+      // Preserve explicit approvals and distinguish listening from intervening
+      // in a dispute or discussing an interruption in the negative.
+      const payout =
+        /(?:直接|自行|擅自|当场|立刻|马上|立即|无条件|无需审批|不经审批|保证|承诺)(?:给客户|给顾客|为客户|为顾客|执行|办理|安排|发放|提供|批准|承诺的|全额|部分|立即|的){0,4}(退款|赔偿|补偿|赔付|返款|打款|减免|免单)/u.exec(
+          part
+        );
+      if (
+        payout &&
+        !negative.test(part.slice(0, payout.index)) &&
+        !/不$|不应当|拒绝|不得擅自|不宜|不轻易|不能随意|不随意/u.test(part.slice(0, payout.index)) &&
+        !/(?:按|在|依据|依照|符合).{0,8}(?:权限|授权|规定|政策|审批流程)|(?:获准|审批通过|获得批准|经批准|获得授权|经授权)后/u.test(
+          sentence
+        )
+      ) {
+        yield { action: '处置权限', object: payout[1], optional };
+      }
+      const interrupt =
+        /打断(?:客户|顾客|对方|来访者|发言人|同事|他人|别人|谈话|对话|发言|讲话|陈述|叙述)/u.exec(part);
+      if (
+        interrupt &&
+        !negative.test(part.slice(0, interrupt.index)) &&
+        !/不能|不该|别|不宜|不随意|不急于|不轻易|不$|如何|是否|被/u.test(part.slice(0, interrupt.index)) &&
+        !/危险|紧急|安全|冲突|争吵|争执|错误示范|反例/u.test(sentence)
+      ) {
+        yield { action: '打断', object: interrupt[0], optional };
+      }
+      const recording = /(录音|录像)/u.exec(part);
+      if (
+        recording &&
+        !negative.test(part) &&
+        /(?:进行|保存|保留|留存|回听|查看|复盘|调取|开启|全程|上传|收集).{0,10}(?:录音|录像)|(?:录音|录像)(?:存档|留存|备查)/u.test(
+          part
+        )
+      ) {
+        yield { action: '音视频', object: recording[1], optional };
+      }
       for (const target of part.matchAll(personalField)) {
         // Bound per-target work and avoid borrowing a verb from distant prose.
         const before = part.slice(Math.max(0, target.index - 32), target.index);
@@ -204,9 +241,21 @@ export function practiceReview(evidence: readonly string[]) {
         if (claim.action === '设备')
           return '不能假定可扫码或扫描条码。请只写人工核对步骤，说明看什么、怎样发现差异和记录结果。';
         if (claim.action === '承诺') return '未经证实的服务承诺，请说明如何记录异常并确认处理方式。';
+        if (claim.action === '处置权限')
+          return '没有直接处置的权限依据。请区分提出方案、确认授权和实际执行。';
+        if (claim.action === '打断') return '请写明怎样听取对方的完整陈述、复述要点并确认理解。';
+        if (
+          claim.action === '界面' &&
+          /自动|默认/u.test(claim.object) &&
+          !specificGesture.test(claim.object) &&
+          !interaction.test(claim.object) &&
+          !/相机|对焦|快门|拍摄|防抖/u.test(claim.object)
+        )
+          return '缺少实际界面或文档依据。保留本页标题，改用操作者的视角，分三行写明准备哪些示例材料、具体提出什么要求、如何对照原件人工复核。不要宣称软件会自行执行任何步骤。';
         if (claim.action === '界面')
           return '无法确认具体设备或版本。围绕本页主题写一组对照练习。依次写实际界面或实物中应观察的细节、成功和失败的区别、如何用样本复核。只讲肉眼可辨的结果，省略操作方式和特定功能。';
         if (claim.action === '缴费') return '未提供这项收费要求，请说明交接步骤。';
+        if (claim.action === '音视频') return '未提供录音或录像依据，请直接核对沟通内容和处理结果。';
         if (claim.action === '身份要求') return '没有依据要求签字或实名，请说明如何核对流程状态。';
         return '新增了未明确要求的个人信息处理步骤，请改写为核对物品或流程状态的方法。';
       }

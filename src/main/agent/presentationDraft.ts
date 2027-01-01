@@ -9,6 +9,24 @@ export interface Draft {
   slides: Slide[];
 }
 
+/** Constrain only the shape of a local draft. No user text enters the grammar.
+ * Count includes the cover of a full draft. Repairs contain only body pages. */
+export function localDraftGrammar(count: number, repair = false) {
+  if (!Number.isInteger(count) || count < (repair ? 1 : 2) || count > 12) return;
+  const pages = Array<string>(count - 1)
+    .fill('nl page')
+    .join(' ');
+  return [
+    'root ::= ' + (repair ? 'page' : '"# " heading') + ' ' + pages + ' "\\n"?',
+    'page ::= "## " heading nl item nl item nl item nl "> " sentence',
+    'item ::= "- " sentence',
+    'nl ::= "\\n" "\\n"?',
+    'start ::= [^#*>\\r\\n \\t-]',
+    'heading ::= start [^\\r\\n#]{1,49}',
+    'sentence ::= start [^\\r\\n#]{1,98}'
+  ].join('\n');
+}
+
 /** Capture one explicit request for a simulated record. A real case,
  * supplied text, a negation or a quoted example is not a writing prompt. */
 export function requestedActionExample(prompt: string) {

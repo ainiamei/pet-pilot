@@ -48,6 +48,139 @@ module.exports = ({
   readPresentation
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
+  const scripts = [
+    '大家好，今天我们来聊聊照片备份与恢复。假如拍摄结束发现硬盘出了问题，我们还能找回哪些照片？',
+    '先看看哪些原始照片没法重拍。这些素材最值得优先保留副本，编辑时也要和原片分开存放。',
+    '断网时，我们仍然可以用本地硬盘恢复照片，要是设备本身坏了，就需要用到异地副本了。',
+    '接下来我们试着还原一组照片。请在独立文件夹里操作，打开副本核对色彩和图层是否完整。',
+    '交付之前，我们先确认文件能正常打开。请大家再和接收人一起核对交付目录和共享权限。'
+  ];
+  const numbered = (n) => '第 ' + n + ' 页：' + scripts[n - 1];
+  test('6. speaker scripts follow the checked order and repair only missing, unsafe or ambiguous pages', async ({
+    browser
+  }) => {
+    const task = orchestrate(
+      browser,
+      [
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          assert.match(messages.at(-1).content, /正文限 4 个小节/);
+          assert.doesNotMatch(messages.at(-1).content, /开场白|演讲稿/);
+          return draft(pages.slice(0, 4));
+        },
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          assert.match(messages.at(-1).content, /第 1 页「照片备份与恢复」开场白/);
+          return [numbered(4), numbered(2), numbered(5), numbered(5), numbered(3) + '可节省80%。'].join('\n');
+        },
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          assert.deepEqual(messages.at(-1).content.match(/第 \d+ 页/gu), ['第 1 页', '第 3 页', '第 5 页']);
+          return [numbered(5), numbered(3), numbered(1), '第 2 页：错误覆盖'].join('\n');
+        }
+      ],
+      { workspace: folder() }
+    );
+    const done = (
+      await task.run(
+        'auto',
+        '做一份5页PPT，讲如何备份和恢复照片。每页都写一段上台能直接读的演讲稿，封面也要有开场白。'
+      )
+    ).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    assert.deepEqual(
+      done.toolCalls.map((c) => c.name),
+      ['export_office_document']
+    );
+    const [out] = done.artifacts;
+    const file = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(
+      file.slides.map((s) => s.notes),
+      scripts
+    );
+    assert.deepEqual(
+      file.slides.slice(1).map((s) => s.paragraphs.slice(0, -1)),
+      pages.slice(0, 4)
+    );
+    assert(!file.slides.some((s) => s.paragraphs.join('').includes('大家好')));
+  });
+  test('6. speaker scripts survive topic clarification and never substitute hints or the wrong slide', async ({
+    browser
+  }) => {
+    for (const good of [false, true]) {
+      const workspace = folder();
+      const task = orchestrate(
+        browser,
+        [
+          draft(pages.slice(0, 4)),
+          [numbered(1), numbered(2), numbered(3), numbered(4), '第 5 页：' + notes[3]].join('\n'),
+          good ? numbered(5) : '第 5 页：' + scripts[1]
+        ],
+        { workspace }
+      );
+      const first = (await task.run('auto', '写一份5页PPT，每页都需要讲稿，放在演讲者备注里。')).messages.at(
+        -1
+      );
+      assert.equal(first.runStatus, 'answered', first.content);
+      const done = (await task.run('auto', '照片备份与恢复')).messages.at(-1);
+      if (good) {
+        assert.equal(done.runStatus, 'completed', done.content);
+        const [out] = done.artifacts;
+        const file = await readPresentation(out, fs.readFileSync(out));
+        assert.deepEqual(
+          file.slides.map((s) => s.notes),
+          scripts
+        );
+      } else {
+        assert.notEqual(done.runStatus, 'completed');
+        assert.match(done.content, /第 5 页讲稿/);
+        assert.equal(fs.readdirSync(workspace).filter((file) => file.endsWith('.pptx')).length, 0);
+      }
+    }
+  });
+  test('6. speaker script topics and ordinary notes do not trigger a second writer', async ({ browser }) => {
+    const task = orchestrate(browser, [draft()], { workspace: folder() });
+    const done = (
+      await task.run('auto', '做一份6页的PPT，主题是「如何写演讲稿」，附演讲者备注。')
+    ).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    assert.equal(done.toolCalls[0].args.coverNotes, undefined);
+    assert.deepEqual(
+      done.toolCalls[0].args.slides.map((s) => s.notes),
+      notes
+    );
+  });
+  test('6. speaker scripts and slides reject invented recording and recurring obligations', async ({
+    browser
+  }) => {
+    const task = orchestrate(
+      browser,
+      [
+        draft(pages.slice(0, 4)).replace(pages[0][3], '事后复盘录音，检查遗漏的需求。'),
+        [
+          '第 1 页：' + scripts[0] + '每周汇总风险。',
+          numbered(2),
+          numbered(3),
+          '第 4 页：' + scripts[3] + '记得调取客户录音。',
+          numbered(5) + '预计耗时五分钟。'
+        ].join('\n'),
+        (messages) => {
+          assert.deepEqual(messages.at(-1).content.match(/第 \d+ 页/gu), ['第 1 页', '第 4 页', '第 5 页']);
+          return [numbered(1), numbered(4), numbered(5)].join('\n');
+        }
+      ],
+      { workspace: folder() }
+    );
+    const done = (await task.run('auto', '请制作5页照片备份培训PPT附讲稿')).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    const [out] = done.artifacts;
+    const file = await readPresentation(out, fs.readFileSync(out));
+    assert.deepEqual(
+      file.slides.map((s) => s.notes),
+      scripts
+    );
+    assert.doesNotMatch(file.slides.flatMap((s) => s.paragraphs).join(''), /录音/);
+  });
   test('6. slide order keeps folios and progress aligned with visible positions on ordinary text slides', async ({
     browser
   }) => {
@@ -757,6 +890,7 @@ module.exports = ({
       '制作一份介绍有线传输和无线传输区别的 PPT',
       '给学生做一套幻灯片，主题是怎么识别误导性数据。',
       '请做一份 PPT，介绍识别风险的不同方法。',
+      '给门店新店员做一份6页的PPT，讲如何处理客户投诉，每页都需要讲稿，放在演讲者备注里。',
       'Create a 5-slide presentation about how to test a prototype.'
     ])
       assert(presentationRequest(topic, req), topic);
@@ -1149,6 +1283,26 @@ module.exports = ({
       )
     );
     assert(lines.at(-1).length >= 20);
+  });
+  test('6. counted subject headings respect the steps in a free draft and protect named methods', async ({
+    browser
+  }) => {
+    const steps = draft(
+      pages.map(([name, ...points], i) => ['第' + '一二三四五'[i] + '步：' + name, ...points])
+    ).replace('照片备份与恢复', '照片备份六步法');
+    for (const [body, brief, title] of [
+      [steps, '讲如何备份照片', '照片备份'],
+      [steps, '讲照片备份六步法', '照片备份六步法'],
+      [steps.replace(/第.步：/gu, ''), '讲如何备份照片', '照片备份'],
+      [steps.replace('第五步：', '小结：'), '讲如何备份照片', '照片备份'],
+      [steps.replace('由接收人', '第六步：由接收人'), '讲如何备份照片', '照片备份六步法'],
+      [steps, '介绍照片备份6步法', '照片备份六步法']
+    ]) {
+      const task = orchestrate(browser, [body], { workspace: folder() });
+      const result = (await task.run('auto', '做一份6页PPT，' + brief)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.equal(result.toolCalls[0].args.title, title);
+    }
   });
   test('6. counted subject headings never count the cover as an extra step in a fixed agenda', async ({
     browser

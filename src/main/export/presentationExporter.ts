@@ -66,7 +66,8 @@ export function composePresentation(
   design: PresentationDesign,
   fontFace: string,
   artwork: readonly (Artwork | undefined)[] = chooseArtwork(title, subtitle, pages),
-  onlySlide?: number
+  onlySlide?: number,
+  coverNotes?: string
 ) {
   const deck = new PptxGenJS();
   deck.layout = 'LAYOUT_WIDE';
@@ -75,7 +76,10 @@ export function composePresentation(
 
   const palette = paletteFor(design);
   const layouts = planLayouts(pages, palette);
-  if (onlySlide === undefined || onlySlide === 0) addCover(deck, fontFace, palette, title, subtitle, artwork[0]);
+  if (onlySlide === undefined || onlySlide === 0) {
+    const cover = addCover(deck, fontFace, palette, title, subtitle, artwork[0]);
+    if (coverNotes?.trim()) cover.addNotes(coverNotes.trim());
+  }
   pages.forEach((page, index) => {
     if (onlySlide !== undefined && index + 1 !== onlySlide) return;
     const slide = deck.addSlide();
@@ -113,6 +117,7 @@ export async function writePresentation(options: {
   markdown: string;
   outputPath: string;
   subtitle?: string;
+  coverNotes?: string;
   slides?: unknown;
   charts?: ReportChart[];
   exclusive?: boolean;
@@ -168,7 +173,7 @@ export async function writePresentation(options: {
     process.platform === 'win32' ? 'Microsoft YaHei' : 'Noto Sans CJK SC';
   const design = options.presentationDesign ?? designForBrief(title, !!(options.series || options.charts?.length));
   const palette = paletteFor(design);
-  const deck = composePresentation(title, options.subtitle?.trim(), pages, design, fontFace);
+  const deck = composePresentation(title, options.subtitle?.trim(), pages, design, fontFace, undefined, undefined, options.coverNotes);
 
   for (const chart of options.charts ?? []) {
     const slide = deck.addSlide();
@@ -195,7 +200,7 @@ export async function writePresentation(options: {
     const inspection = await inspectOfficeDelivery(staging);
     const order = options.pageOrder ?? Array.from({ length: pages.length + 1 }, (_, i) => i + 1);
     await verifyPresentationPages(staging, order.map((original, i) => {
-      if (original === 1) return { text: [title, options.subtitle?.trim() || ''] };
+      if (original === 1) return { text: [title, options.subtitle?.trim() || ''], notes: options.coverNotes };
       const page = pages[original - 2];
       return {
         text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(i + 1).padStart(2, '0')],

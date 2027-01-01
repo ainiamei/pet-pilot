@@ -1390,6 +1390,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
           markdown: { type: 'string', description: '完整的 Markdown 文档或表格正文内容' },
           format: { type: 'string', enum: ['docx', 'pdf', 'csv', 'xlsx', 'pptx'], description: '导出格式' },
           subtitle: { type: 'string', description: 'PPT 封面副标题，可选' },
+          coverNotes: { type: 'string', description: 'PPT 封面的演讲者备注或开场白，不显示在幻灯片上' },
           slides: {
             type: 'array',
             description: '只填 PPT 正文页，优先于 Markdown。封面由 title 和 subtitle 自动生成，请勿重复。指定总页数时，正文少一页。',
@@ -2245,6 +2246,7 @@ export async function executeBuiltinTool(
         markdown: String(args.markdown || ''),
         format: fmt,
         subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,
+        coverNotes: typeof args.coverNotes === 'string' ? args.coverNotes : undefined,
         slides: args.slides,
         exclusive: fmt === 'pptx',
         verifySources: () => {

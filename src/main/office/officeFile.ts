@@ -512,6 +512,11 @@ async function attachedSlideCharts(zip: JSZip, file: string, slide: Document) {
   return checked;
 }
 
+function speakerNotes(part: Document): string {
+  const body = nodes(part, 'sp').filter(shape => nodes(shape, 'ph')[0]?.getAttribute('type') === 'body');
+  return body.flatMap(shape => nodes(shape, 't').map(n => n.textContent ?? '')).join('\n').trim();
+}
+
 export async function readPresentation(file: string, snapshot: Buffer, inspectCharts = false): Promise<SlideDeck> {
   const { format, doc, members, zip } = await openPackage(file, snapshot);
   if (format !== 'pptx' || !members.length || members.length > 64) throw new Error('无法预览该演示文稿。');
@@ -535,8 +540,7 @@ export async function readPresentation(file: string, snapshot: Buffer, inspectCh
         const name = path.posix.normalize(target.startsWith('/') ? target.slice(1) : path.posix.join(path.posix.dirname(member.file), target));
         if (/^ppt\/notesSlides\/notesSlide\d+\.xml$/.test(name) && zip.file(name)) {
           const part = await readXml(zip, name, 'notes');
-          const body = nodes(part, 'sp').filter(shape => nodes(shape, 'ph')[0]?.getAttribute('type') === 'body');
-          notes = body.flatMap(shape => nodes(shape, 't').map(n => n.textContent ?? '')).join('\n').trim();
+          notes = speakerNotes(part);
         }
       }
     }
@@ -635,8 +639,8 @@ export async function verifyPresentationPages(
       if (refs.length !== 1 || !target || refs[0].getAttribute('TargetMode') ||
           path.posix.resolve('/ppt/slides', target) !== '/' + noteFile)
         throw Error('PowerPoint 演讲备注与页面对应关系不符。');
-      const notes = extract(await readXml(zip, noteFile, 'notes'));
-      if (!notes.includes(normalized(page.notes))) throw new Error(`PowerPoint 第 ${index + 1} 页缺少演讲备注。`);
+      const notes = speakerNotes(await readXml(zip, noteFile, 'notes'));
+      if (normalized(notes) !== normalized(page.notes)) throw new Error(`PowerPoint 第 ${index + 1} 页缺少演讲备注。`);
     }
   }
 }

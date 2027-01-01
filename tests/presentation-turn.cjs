@@ -151,6 +151,7 @@ module.exports = ({
         requests.every(
           (body) =>
             body.stream &&
+            !Object.hasOwn(body, 'grammar') &&
             !body.tools?.length &&
             body.messages.length === 2 &&
             body.model === 'fixture-writer'
@@ -1400,6 +1401,64 @@ module.exports = ({
     );
   });
 
+  test('6. speaker scripts cannot infer authority to issue payments or interrupt a speaker', () => {
+    const review = practiceReview(['了解客户的退款诉求，提出可选方案。']);
+    for (const claim of ['由一线员工直接执行承诺的补偿措施。', '立即给客户退款。', '当场免单。']) {
+      assert.match(review(claim) ?? '', /权限依据/);
+    }
+    assert.match(review('立即上前打断对话并引导至安静区域。') ?? '', /完整陈述/);
+    for (const line of [
+      '避免打断对方的发言。',
+      '请不要打断顾客。',
+      '先倾听，确认后提出退款方案。',
+      '经授权后当场退款。',
+      '立即打断争吵并疏散人群。',
+      '介绍如何打断对话。',
+      '不承诺退款。',
+      '立即记录客户的退款请求。'
+    ]) {
+      assert.equal(review(line), undefined, line);
+    }
+    assert.equal(practiceReview(['允许当场退款。'])('当场退款。'), undefined);
+  });
+  test('6. repair unsupported automation with a checked example without giving device instructions', async ({
+    browser
+  }) => {
+    const task = orchestrate(
+      browser,
+      [
+        (messages) => {
+          assert.match(messages.at(-1).content, /人工核对/);
+          return text
+            .replace('华东区域如期交付', '平台自动汇总每份报告')
+            .replace('华北区域等待验收', '系统会自动发送给经理');
+        },
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          const request = messages.at(-1).content;
+          assert.match(request, /只重写第 2 页「交付进度」/);
+          assert.match(request, /示例材料.*对照原件人工复核/);
+          assert.doesNotMatch(request, /肉眼可辨|具体设备|自动发送/);
+          return [
+            '## 交付进度',
+            '- 准备一份隐去客户姓名的交付记录。',
+            '- 请助手列出尚待验收的订单编号。',
+            '- 逐项核对原始记录中的订单状态。'
+          ].join('\n');
+        }
+      ],
+      { workspace: folder() }
+    );
+    const done = (
+      await task.run('auto', '帮我写个PPT，主题是AI如何提升个人办公效率，给公司同事分享，4页。')
+    ).messages.at(-1);
+    assert.equal(done.runStatus, 'completed', done.content);
+    const slides = done.toolCalls[0].args.slides;
+    assert.equal(slides.length, 3);
+    assert.match(slides[0].bullets.join(''), /订单状态/);
+    assert.doesNotMatch(JSON.stringify(slides), /自动发送|自动汇总/);
+    assert.equal(slides[1].title, '交付风险');
+  });
   test('6. verify actual shape order, duplicates and overlaps before publishing text slides', async ({
     browser
   }) => {
@@ -1412,6 +1471,11 @@ module.exports = ({
       { text: ['交付进度', '华东区域如期交付', '华北区域等待验收', '02'] }
     ];
     await verifyPresentationPages(file, pages);
+    // Slide numbers and fragments of an old note do not count as speaker text.
+    await verifyPresentationPages(file, [pages[0], { ...pages[1], notes: '说明验收责任人' }]);
+    for (const notes of ['2', '验收责任人']) {
+      await assert.rejects(verifyPresentationPages(file, [pages[0], { ...pages[1], notes }]), /缺少演讲备注/);
+    }
     for (const wrong of [
       ['交付进度', '华北区域等待验收', '华东区域如期交付', '02'],
       ['交付进度', '华东区域如期交付', '华东区域如期交付', '02'],

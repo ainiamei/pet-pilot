@@ -11,7 +11,8 @@ const { buildSync } = require('esbuild');
 const bundle = buildSync({
   stdin: {
     resolveDir: path.resolve(__dirname, '../src/main'),
-    contents: "export * from './models/offlineModels';export {ModelRouter} from './agent/modelRouter';",
+    contents:
+      "export * from './models/offlineModels';export {ModelRouter} from './agent/modelRouter';export {localDraftGrammar} from './agent/presentationDraft';",
     loader: 'ts'
   },
   bundle: true,
@@ -428,6 +429,46 @@ test('reasoning fallback never replays explicit effort, deliberate work, tools, 
     assert.equal(result.toolCalls.length, hasCall ? 1 : 0, name);
     assert.equal(result.bundled, config !== cloud, name);
   }
+});
+
+test('local slide grammar counts only body pages and never leaks into another request', async (t) => {
+  const requests = [];
+  const f = fixture(t, {
+    onChat(_url, body) {
+      requests.push(body);
+      if (requests.length === 1)
+        return Response.json({ error: { message: 'unsupported grammar' } }, { status: 400 });
+      return shortAnswer();
+    }
+  });
+  const router = new f.ModelRouter();
+  const ask = (options) =>
+    router.streamChatWithTools(
+      local,
+      [{ role: 'user', content: '写一份五页演示文稿' }],
+      [],
+      () => {},
+      undefined,
+      undefined,
+      options
+    );
+  const grammar = f.localDraftGrammar(5);
+  for (const count of [1, 3.5, 13, undefined, Infinity, '5'])
+    assert.equal(f.localDraftGrammar(count), undefined);
+  assert.equal(grammar.split('\n')[0].match(/nl page/gu).length, 4);
+  assert.match(f.localDraftGrammar(1, true), /^root ::= page\s+"\\n"\?/u);
+  assert.match(f.localDraftGrammar(2, true), /^root ::= page nl page /u);
+  assert.equal(f.localDraftGrammar(0, true), undefined);
+  const draft = { fastReply: true, documentDraft: true, localGrammar: grammar };
+  await ask(draft);
+  await ask({ fastReply: true });
+  await ask(draft);
+  assert.deepEqual(
+    requests.map((r) => r.grammar),
+    [grammar, undefined, undefined, grammar]
+  );
+  assert.deepEqual(requests[0].messages, requests[1].messages);
+  assert.equal(requests[1].max_tokens, 4096);
 });
 
 test('HTTP negotiation does not consume the local retry or reset its options', async (t) => {
