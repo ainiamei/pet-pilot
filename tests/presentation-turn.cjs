@@ -24,6 +24,7 @@ module.exports = ({
   inspectOfficeFile,
   patchOfficeFile,
   outlineDocuments,
+  practiceReview,
   verifyPresentationPages,
   presentationRequest
 }) => {
@@ -2000,6 +2001,173 @@ module.exports = ({
       undefined
     );
   });
+  test('6. a course subject does not add an output or an unrelated tool in direct and follow-up requests', async ({
+    browser
+  }) => {
+    const body = [
+      '# Excel 入门',
+      '## 数据录入',
+      '- 每列首行写清字段名称。',
+      '- 核对日期和金额的显示格式。',
+      '## 公式计算',
+      '- 选择需要求和的单元格范围。',
+      '- 核对公式引用的起止行。',
+      '## 结果检查',
+      '- 选取少量样本手工复算。',
+      '- 核对结果与明细是否一致。'
+    ].join('\n');
+    for (const first of [true, false]) {
+      const workspace = folder();
+      const task = orchestrate(
+        browser,
+        [
+          (messages, tools) => {
+            assert.deepEqual(tools, []);
+            assert.match(messages.at(-1).content, /Excel 入门/);
+            assert.match(messages.at(-1).content, /## 公式计算/);
+            return body;
+          }
+        ],
+        { workspace }
+      );
+      if (!first) await task.run('auto', '帮我做个 PPT');
+      const detail = '讲清数据录入、公式计算和结果检查。';
+      const prompt = first ? '给新员工做一份 4 页的 Excel 入门 PPT，' : 'Excel 入门，共4页，';
+      const result = (await task.run('auto', prompt + detail)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      assert.deepEqual(
+        result.toolCalls.map((c) => c.name),
+        ['export_office_document']
+      );
+      const [file] = result.artifacts;
+      assert.equal(path.extname(file), '.pptx');
+      assert.deepEqual(fs.readdirSync(workspace), [path.basename(file)]);
+      assert.equal((await inspectOfficeFile(file)).slideCount, 4);
+      const content = await inspectOfficeFile(file, { slide: 3 });
+      assert(content.paragraphs.some((p) => p.text === '核对公式引用的起止行。'));
+      const zip = await JSZip.loadAsync(fs.readFileSync(file));
+      const note = await zip.file('ppt/notesSlides/notesSlide3.xml').async('string');
+      assert.match(note, /support.microsoft.com\/zh-cn\/excel\/create-a-simple-formula-in-excel/);
+      assert.doesNotMatch(note, /\/word\/|enter-data-manually/);
+    }
+  });
+  test('6. local course references correct a product mix-up on its own page and identify the product on the cover', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const input = '做一份 4 页的 Word 文档排版 PPT，讲清标题层级、段落间距和打印检查。';
+    const original = [
+      '# 文档排版',
+      '## 标题层级',
+      '- 一级标题用 # 号，二级标题用 ## 号区分层级。',
+      '- 正文段落前空一行，确保标题与内容清晰分开。',
+      '> 使用井号设置章节层级。',
+      '## 段落间距',
+      '- 选中段落，在段落设置中调整段前与段后间距。',
+      '- 对照正文和小标题之间的留白。',
+      '> 演示上下相邻的两个段落。',
+      '## 打印检查',
+      '- 打印预览时逐页检查页边距。',
+      '- 确认最后一页是否出现多余的空白。'
+    ].join('\n');
+    const corrected = [
+      '## 标题层级',
+      '- 选中章标题并应用标题 1 样式。',
+      '- 为节标题选择标题 2 样式，保持层次清晰。',
+      '> 对照章标题和节标题。'
+    ].join('\n');
+    const task = orchestrate(
+      browser,
+      [
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.match(messages.at(-1).content, /标题样式/);
+          return original;
+        },
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          const request = messages.at(-1).content;
+          assert.match(request, /只重写第 2 页「标题层级」/);
+          assert.match(request, /标题样式/);
+          assert.doesNotMatch(request, /一级标题用|两个段落|https?:/);
+          return corrected;
+        }
+      ],
+      { workspace }
+    );
+    const response = (await task.run('auto', input)).messages.at(-1);
+    assert.equal(response.runStatus, 'completed', response.content);
+    assert.deepEqual(
+      response.toolCalls.map((c) => c.name),
+      ['export_office_document']
+    );
+    const zip = await JSZip.loadAsync(fs.readFileSync(response.artifacts[0]));
+    const xml = (i) => zip.file('ppt/slides/slide' + i + '.xml').async('string');
+    const note = (i) => zip.file('ppt/notesSlides/notesSlide' + i + '.xml').async('string');
+    assert.match(await xml(1), /Word/);
+    assert.match(await xml(2), /应用标题 1 样式/);
+    assert.doesNotMatch(await xml(2), /# 号/);
+    assert.match(await note(2), /对照章标题/);
+    assert.match(await note(2), /support.microsoft.com\/zh-cn\/word\/add-a-heading/);
+    assert.doesNotMatch(await note(2), /井号|adjust-indents/);
+    assert.match(await note(3), /演示上下相邻的两个段落/);
+    assert.match(await note(3), /adjust-indents-and-spacing-in-word/);
+    assert.doesNotMatch(await note(3), /add-a-heading/);
+    assert.match(await note(4), /print-a-document-in-word/);
+    for (const bad of [
+      original,
+      original.replace('一级标题用 # 号，二级标题用 ## 号区分层级。', '为章节应用标题样式。')
+    ]) {
+      const dir = folder();
+      const rejected = orchestrate(browser, [bad, bad, bad], { workspace: dir });
+      const result = (await rejected.run('auto', input)).messages.at(-1);
+      assert.notEqual(result.runStatus, 'completed');
+      assert.deepEqual(fs.readdirSync(dir), []);
+    }
+  });
+  test('6. course titles keep software names without swallowing input references or compound work', async () => {
+    const requirements = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
+    for (const topic of [
+      '做一份介绍 Word 排版的 4 页 PPT。',
+      '做一份关于 Excel 的演示文稿。',
+      '做一份关于电脑文件夹整理的培训 PPT。',
+      '写一份 4 页的 PPT，主题是「Excel 使用入门」。',
+      '做一份 Word 和 Excel 办公技巧的演示文稿。',
+      '帮我做一份幻灯片，介绍 Keynote 的基础用法。',
+      '制作一份 4 页的 Excel 教程 PPT。',
+      '给新员工做一份 Excel 表格入门 PPT。',
+      '做一份 4 页的 Word 文档排版 PPT。',
+      'Make a 4-slide presentation about Excel basics.',
+      '做一份 5 页的邮件礼仪培训 PPT。'
+    ]) {
+      const request = presentationRequest(topic, requirements);
+      assert.equal(request?.prompt, topic, topic);
+    }
+    for (const task of [
+      '做一份介绍新产品的 PPT 和 Excel。',
+      '做一份 PPT，另外制作 Excel 办公技巧清单。',
+      '把 Excel 培训表里的数据做成 PPT。',
+      '根据 Word 培训资料生成 PPT。',
+      '做一份 Excel 入门 PPT，并把原始 Excel 上传。',
+      '用 Excel 制作培训 PPT。',
+      '请在工作区找 Word 操作手册做成 PPT。',
+      '做一份介绍电子邮件的 PPT 并发给同事。',
+      '帮我写一个做 Excel 入门 PPT 的脚本。',
+      '做一份 Excel 入门 PPT 并导出 Word。',
+      '做一份 Excel 入门 PPT 和一份 Word 教程。',
+      '做一份 Excel 入门 PPT 和 Word 教程。',
+      '做一份 Excel 教程，另做一份产品发布 PPT。',
+      '给我写一份 Word 培训文档和一套会议 PPT。',
+      '做一份介绍 Word 排版的讲义，再写一份销售 PPT。',
+      '帮我做一份 Excel 培训表格，再生成周报 PPT。',
+      '制作一封邮件和一份培训 PPT。',
+      '帮我生成一个写着 Excel 使用技巧的文档和一个 PPT。',
+      '帮我做个 PPT，关于 Excel 的内容从文件夹读取。',
+      '请写一份 Excel 入门教程，不要做 PPT。'
+    ])
+      assert.equal(presentationRequest(task, requirements), undefined, task);
+  });
   test('6. unrelated requests and compound tasks are never captured by standalone PPT production', async () => {
     const requirements = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
     for (const question of [
@@ -2275,6 +2443,171 @@ module.exports = ({
       .replace('- 华东区域如期交付\n- 华北区域等待验收', lines.map((line) => '- ' + line).join('\n'))
       .replace('说明验收责任人', note)
       .replace('## 下月安排', '> 请仓库负责人说明调拨条件。\n## 下月安排') + '\n> 请经办人汇报跟进情况。';
+  test('6. unverified interaction effects in an offline tutorial are repaired before export', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const before = [
+      '# 手机摄影入门',
+      '## 构图',
+      '- 先观察画面边缘有没有干扰主体的杂物。',
+      '- 换个拍摄位置比较背景与主体的关系。',
+      '## 对焦',
+      '- 点击屏幕主体，手机自动对焦并锁定。',
+      '- 长按屏幕主体，手机自动调整曝光和清晰度。',
+      '- 对焦失败时画面模糊，需重新选择清晰区域。',
+      '> 轻点取景框，焦点就会锁定。',
+      '## 成片检查',
+      '- 放大查看细节，确认对焦是否准确清晰。',
+      '- 检查光线是否均匀，避免过曝或欠曝问题。'
+    ].join('\n');
+    const safe = ['先在当前相机中找到对焦控件，查看可用模式。', '观察取景画面，确认主体的轮廓是否清晰。'];
+    const task = orchestrate(
+      browser,
+      [
+        before,
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          const request = messages.at(-1).content;
+          assert.match(request, /只重写第 3 页「对焦」/);
+          assert.match(request, /实际界面/);
+          assert.doesNotMatch(request, /长按屏幕主体|焦点就会锁定|画面边缘/);
+          return ['## 对焦', ...safe.map((s) => '- ' + s), '> 请听众比较试拍前后的细节。'].join('\n');
+        }
+      ],
+      { workspace }
+    );
+    const reply = (await task.run('auto', '给初学者做一份 4 页的手机摄影入门 PPT。')).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.deepEqual(
+      reply.toolCalls.map((call) => call.name),
+      ['export_office_document']
+    );
+    const file = reply.artifacts[0];
+    const archive = await JSZip.loadAsync(fs.readFileSync(file));
+    const slide = (i) => archive.file('ppt/slides/slide' + i + '.xml').async('string');
+    for (const line of safe) assert((await slide(3)).includes(line));
+    assert.match(await slide(2), /画面边缘/);
+    assert.match(await slide(4), /避免过曝/);
+    assert.doesNotMatch(await slide(3), /自动对焦|自动调整/);
+    const notes = await archive.file('ppt/notesSlides/notesSlide3.xml').async('string');
+    assert.match(notes, /比较试拍/);
+    assert.doesNotMatch(notes, /焦点就会锁定/);
+  });
+  test('6. interaction effects require the same trigger, product, scope and outcome in the evidence', async () => {
+    for (const [given, claim] of [
+      ['甲平台自动同步进度。', '甲平台自动同步联系人'],
+      ['甲平台自动同步进度。', '乙平台自动同步进度'],
+      ['甲平台自动同步进度。', '甲平台自动同步进度和地址簿'],
+      ['勾选共享后，系统自动通知成员。', '系统自动通知成员'],
+      ['仅在专业模式下，长按屏幕即可锁定焦点。', '长按屏幕即可锁定焦点'],
+      ['请核对轻点屏幕是否会锁定对焦。', '轻点屏幕会锁定对焦'],
+      ['双击图标即可切换账户。', '单击图标即可切换账户'],
+      ['培训内容包含如何导出。', '按下 Ctrl+P，软件会直接导出表格'],
+      ['演示表单填写。', '勾选复选框后，网页将自动提交申请'],
+      ['单击列表。网页支持导出。', '单击列表，网页会直接导出全部记录'],
+      ['系统会自动提交订单？', '系统会自动提交订单'],
+      ['若系统支持，可自动提醒。', '若系统支持，可自动提醒，但网页会自动上传原件'],
+      ['区分不同的编辑权限。', '默认开启云端分享'],
+      ['操作以当前版本为准。', '长按屏幕可调整曝光量控制画面明暗'],
+      ['画面需要清晰。', '手动对焦需要自己拖动对焦框，直到主体清晰锐利为止'],
+      ['浏览器提供页面导航。', '先点屏幕再长按调整页面亮度'],
+      ['移动拍摄练习。', '若画面模糊，重新半按快门并微调距离'],
+      ['核对设备状态。', '若失败，请切换至手动模式再试'],
+      ['操作以当前版本为准。', '切换人像模式，背景虚化突出主体'],
+      ['根据说明调整。', '建议双击侧键即可打开菜单'],
+      ['演示文档同步。', '星云助手自动同步个人目录'],
+      ['演示电子表格。', '输入两行数字，公式栏自动求和'],
+      ['介绍拍摄模式。', '自动对焦在拍摄时自动锁定主体'],
+      ['若软件支持，可自动归档。', '只需右键单击记录就能归档'],
+      ['系统不会自动续费。', '系统自动续费'],
+      ['若离线，请先检查网络。', '若离线，软件会自动清空草稿']
+    ]) {
+      assert.match(practiceReview([given])(claim) ?? '', /实际界面/, claim);
+    }
+    assert.match(
+      practiceReview(['单击列表', '网页会直接导出全部记录'])('单击列表，网页会直接导出全部记录') ?? '',
+      /实际界面/
+    );
+    for (const line of [
+      '点击率会受到展示位置的影响',
+      '成交额同比下滑6%',
+      '双指标考核结果需要复核',
+      '手机不会自动上传本地照片',
+      '若设备支持，可双击侧键查看菜单',
+      '不要假设按下组合键就能发送消息',
+      '保存后核对文件是否出现在目标目录',
+      '建议增加自动同步进度的功能'
+    ])
+      assert.equal(practiceReview([])(line), undefined, line);
+  });
+  test('6. unsupported automatic behavior fails closed after all three drafts', async ({ browser }) => {
+    const workspace = folder();
+    const bad = factDeck(['甲平台自动同步联系人', '请检查页面显示的状态']);
+    let attempts = 0;
+    const task = orchestrate(
+      browser,
+      Array(3).fill(() => {
+        attempts++;
+        assert.deepEqual(fs.readdirSync(workspace), []);
+        return bad;
+      }),
+      { workspace }
+    );
+    const reply = (await task.run('auto', prompt + '甲平台自动同步进度。')).messages.at(-1);
+    assert.equal(attempts, 3);
+    assert.notEqual(reply.runStatus, 'completed');
+    assert.deepEqual(fs.readdirSync(workspace), []);
+    assert(!reply.toolCalls?.length);
+    assert.match(reply.content, /实际界面/);
+  });
+  test('6. exact interaction evidence, observable checks and qualified instructions remain usable', async ({
+    browser
+  }) => {
+    const supported = ['甲平台自动同步进度', '长按图标，系统会弹出菜单'];
+    const lines = [
+      ...supported,
+      '先核对当前版本是否支持自动同步联系人',
+      '若当前机型支持锁定，在实际界面确认焦点位置',
+      '不要假设点击屏幕就能锁定曝光'
+    ];
+    const workspace = folder();
+    const task = orchestrate(browser, [factDeck(lines, '检查设备是否会自动对焦。')], { workspace });
+    const reply = (await task.run('auto', prompt + supported.join('。') + '。')).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const doc = await JSZip.loadAsync(fs.readFileSync(reply.artifacts[0]));
+    const page = await doc.file('ppt/slides/slide2.xml').async('string');
+    for (const line of lines) assert(page.includes(line), line);
+    assert.match(await doc.file('ppt/notesSlides/notesSlide2.xml').async('string'), /是否会自动对焦/);
+  });
+  test('6. interaction rewrites cannot transfer a known action to a new recipient', async ({ browser }) => {
+    const original = '甲平台自动同步共享项目下的任务进度';
+    const workspace = folder();
+    const task = orchestrate(
+      browser,
+      [
+        factDeck([original, '请在本地逐项核对记录是否齐全']),
+        '甲平台自动同步通讯录\n核对记录是否齐全',
+        (messages) => {
+          assert.match(messages.at(-1).content, /实际界面/);
+          return '检查同步进度\n核对记录是否齐全';
+        }
+      ],
+      { workspace }
+    );
+    const first = (await task.run('auto', prompt + original + '。')).messages.at(-1);
+    assert.equal(first.runStatus, 'completed', first.content);
+    const old = fs.readFileSync(first.artifacts[0]);
+    const result = (await task.run('auto', '把第 2 页正文改得更简洁')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const page = await inspectOfficeFile(result.artifacts[0], { slide: 2 });
+    assert.deepEqual(
+      page.paragraphs.slice(1, 3).map((p) => p.text),
+      ['检查同步进度', '核对记录是否齐全']
+    );
+    assert(old.equals(fs.readFileSync(first.artifacts[0])));
+  });
   test('6. unsupported operating rules trigger a local repair even without figures', async ({ browser }) => {
     const good = ['对照清单确认交付内容', '将差异反馈给经办人'];
     for (const [brief, wrong] of [

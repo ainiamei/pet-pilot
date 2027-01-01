@@ -16,6 +16,7 @@ import { attachedPresentation, presentationSnapshot } from '../office/presentati
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
 import { pageCount, presentationCall, presentationName, type PresentationWriter } from './presentationTurn';
 import { practiceReview } from './presentationGrounding';
+import { courseConflict } from './presentationCourse';
 import { presentationFacts } from './presentationFacts';
 import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
 import type { LLMStreamResult } from './modelRouter';
@@ -377,6 +378,7 @@ async function editsFor(
             ? '正文格式或长度异常'
             : (rewriteIssue(row.from, to, instruction.locked) ??
               practiceReview([row.from])(to) ??
+              courseConflict(deck.slides[0].paragraphs.join(' '), heading.from + ' ' + to) ??
               facts.check(to) ??
               facts.missing());
         if (issue) issues.push('第 ' + (i + 1) + ' 条：' + issue);

@@ -2,6 +2,73 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
+// Replay a draft from a real bundled-model failure. Only the first answer is
+// fixed. The correction must come from the local model and survive OOXML readback.
+async function verifyTutorialRepair(trial, readPresentation) {
+  const original = [
+    '# 手机摄影入门',
+    '## 构图',
+    '- 三分法构图把主体放在交叉点，画面更平衡自然。',
+    '- 引导线利用街道或栏杆，把视线引向拍摄对象。',
+    '> 先找交叉点，再观察有没有引导线。',
+    '## 用光',
+    '- 逆光拍摄突出轮廓，适合表现剪影。',
+    '- 侧光拍摄纹理明显，适合展示物体细节。',
+    '## 对焦',
+    '- 点击屏幕主体，手机自动对焦并锁定。',
+    '- 长按屏幕主体，手机自动调整曝光和清晰度。',
+    '- 对焦失败时画面模糊，需重新选择清晰区域。',
+    '> 拍远处物体时，手指轻点屏幕确认焦点位置。',
+    '## 成片检查',
+    '- 放大查看细节，确认对焦是否准确清晰。',
+    '- 检查光线是否均匀，避免过曝或欠曝问题。'
+  ].join('\n');
+  const router = trial.orchestrator.modelRouter;
+  const infer = router.streamChatWithTools.bind(router);
+  let attempts = 0;
+  router.streamChatWithTools = async (...args) => {
+    if (++attempts === 1)
+      return {
+        content: original,
+        toolCalls: [],
+        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+      };
+    assert.deepEqual(args[2], []);
+    const request = args[1].at(-1).content;
+    assert.match(request, /只重写第 4 页「对焦」/);
+    assert.doesNotMatch(request, /自动对焦并锁定|长按屏幕|三分法|重新输出完整/);
+    return infer(...args);
+  };
+  const result = (
+    await trial.run('auto', '给初学者做一份 5 页的手机摄影入门 PPT，讲清构图、用光、对焦和成片检查。')
+  ).messages.at(-1);
+  assert.equal(result.runStatus, 'completed', result.content);
+  assert.equal(result.bundledInference, true);
+  assert(attempts >= 2 && attempts <= 3);
+  assert.deepEqual(
+    result.toolCalls.map((c) => c.name),
+    ['export_office_document']
+  );
+  const [file] = result.artifacts;
+  const { slides } = await readPresentation(file, fs.readFileSync(file));
+  assert.equal(slides.length, 5);
+  for (const [index, block] of original.split('\n## ').entries()) {
+    const line = slides[index].paragraphs.join('');
+    if (index === 3) {
+      const text = line + (slides[index].notes ?? '');
+      assert.match(line.slice(2), /主体|边缘|焦点|清晰|模糊|细节|轮廓/);
+      assert.doesNotMatch(text, /长按|半按|自动对焦并锁定|自动调整曝光|轻点屏幕/);
+      continue;
+    }
+    for (const item of block.split('\n')) {
+      const expected = item.replace(/^[#>-] /u, '');
+      if (item.startsWith('>')) assert.equal(slides[index].notes, expected);
+      else assert(line.includes(expected), expected);
+    }
+  }
+  console.log('Bundled tutorial repair', attempts - 1, 'calls', result.durationMs, 'ms');
+}
+
 module.exports = async function checkLivePresentation({
   root,
   scratch,
@@ -171,6 +238,13 @@ module.exports = async function checkLivePresentation({
         'calls',
         repaired.durationMs,
         'ms'
+      );
+      await verifyTutorialRepair(
+        orchestrate(browser, null, {
+          workspace,
+          ai: { provider: 'openai', modelMode: 'bundled', mainModel: model.textModel, apiKey: '' }
+        }),
+        readPresentation
       );
     }
     if (process.env.INTOVO_PPT_OUTPUT)

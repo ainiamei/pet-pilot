@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { ChatMessage, TaskRequirements, ToolCallEntry } from '../../shared/types';
 import { isOrdinaryChat } from './quickChat';
 import { practiceReview } from './presentationGrounding';
+import { courseCommand, courseGuide, presentation } from './presentationCourse';
 import { hasPresentationFact, presentationFacts } from './presentationFacts';
 import { measurements, missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { designForBrief } from '../export/presentationDesign';
@@ -40,7 +41,6 @@ export type PresentationWriter = (
   prompt: string
 ) => Promise<LLMStreamResult | undefined>;
 
-const presentation = /(?:pptx?|power\s*point|演示文稿|幻灯片|演示稿|slide\s*deck|presentation|slides\b)/iu;
 const write =
   /(?:写|做|制作|生成|新建|创建|准备|输出|导出|设计|编制|整理成|画|起草|\b(?:create|prepare|build|make|draft|write|generate|produce)\b)/iu;
 const separateTask =
@@ -84,10 +84,10 @@ function topicOf(prompt: string) {
  * Keep question words in the lead-in and keep prohibitions and other actions intact. */
 function standaloneRequest(text: string) {
   if (!presentation.test(text) || !write.test(text)) return false;
-  const command = text
+  const command = courseCommand(text)
     .replace(/可编辑(?!已有)/gu, '')
     .replace(/区别|识别|分别|鉴别|特别|类别|级别|差别|个别|性别|告别/gu, '');
-  if (separateTask.test(command)) return false;
+  if (!presentation.test(command) || separateTask.test(command)) return false;
   const index = command.search(write);
   if (index < 0 || forbid.test(command.slice(0, index))) return false;
   const rest = command.slice(index);
@@ -1201,6 +1201,11 @@ export class PresentationTurn {
         ? '用一件具体物品或一场活动示范。简单的纸面清单就够了，围绕名称、状态和核对结果展开。遇到异常，写清如何核实情况并沟通处理。'
         : '',
       '写作要求仅供作者遵循，正文和讲稿只面向听众，不要复述写作要求。不建议破坏性操作。',
+      /手机|相机|机型|设备|系统|平台|软件|浏览器|网页|客户端|手势|快捷键|操作界面|应用程序|Excel|PowerPoint|Word\b/iu.test(
+        prompt
+      )
+        ? '不同设备和版本的用法不一样。请用一个可以实地比较的例子，描述成功和失败时分别能观察到什么，怎样复核。只有资料明确说明时才能写具体操作。功能有差异时写清适用条件。'
+        : '',
       /评估|分析|指标|成效|效果/u.test(prompt)
         ? '讲指标时给出口径、比较对象和核对步骤。没有数据时只讲观察方法，不填假设数值，不断言成效或因果。'
         : '',
@@ -1216,8 +1221,10 @@ export class PresentationTurn {
             ? '第一张正文页逐行写给定事实。后面每页讲一个核对方法、需要补充的资料或下一步建议。未给出的原因只写成待验证的假设，来源只写建议查阅的记录。实际结果未知时写成问题。不要写制作过程或页码。'
             : '根据主题选一个具体例子贯穿讲解。说明遇到什么情况、该做什么、怎样判断结果，不罗列泛泛口号。没有已核对的外部资料。只写稳妥的通用知识或用户提供的事实，不说最新、不作排名、不引用编号。'
     ].join('\n');
+    const course = !current && !evidence.length && !factual ? courseGuide(prompt) : undefined;
+    const lesson = prompt + (course?.context ?? '');
     const material =
-      prompt +
+      lesson +
       (this.topics.length && !agenda.length
         ? '\n正文标题或要点要逐项写出并解释这些内容：' + this.topics.join('、') + '。'
         : '') +
@@ -1263,7 +1270,7 @@ export class PresentationTurn {
         result = noteRepair
           ? await ask(noteInstructions, noteRepair.request)
           : repair
-            ? await ask(revision, prompt + '\n' + repair.request)
+            ? await ask(revision, lesson + '\n' + repair.request)
             : await ask(
                 instructions,
                 material + (issue ? '\n上次检查发现问题，请重新输出完整文稿。' + issue : '')
@@ -1298,6 +1305,14 @@ export class PresentationTurn {
           attempt + 1 === maxAttempts,
           repair?.issues
         );
+        if (course) {
+          for (const [index, page] of draft.slides.entries()) {
+            const issue = course.issue(page);
+            if (issue) throw new FactIssue(index, issue);
+            const reading = course.reading(page);
+            if (reading) page.notes = [page.notes, reading].filter(Boolean).join('\n');
+          }
+        }
       } catch (error) {
         recordRejected(result.usage);
         if (error instanceof MissingNotes) {
@@ -1336,7 +1351,9 @@ export class PresentationTurn {
             .at(-1)
         : procedureExample
           ? '流程示例'
-          : undefined;
+          : course && !draft.title.toLowerCase().includes(course.product.toLowerCase())
+            ? course.product
+            : undefined;
       const step = presentationCall('export_office_document', {
         ...draft,
         subtitle,

@@ -18,6 +18,88 @@ const personalField =
 const operation =
   /核对|核验|查验|验证|检查|出示|采集|收集|收取|填写|写入|填入|登记(?!员|本|表|系统)|记录|提供|提交|上传|扫描|复印|拍照|留存|存档|保存|保留/gu;
 
+// Multi-step gestures and explicit shortcuts prescribe a control even when
+// their effect is only implicit ("if blurry, long press again").
+const specificGesture =
+  /双击|右击|连按|长按|半按|短按|(?:双|三)指(?:轻触|滑动|缩放|捏合)|轻触|点按|向[上下左右]滑|(?:ctrl|cmd|command|alt|option|shift)[+-]\w/iu;
+const interaction =
+  /点击(?!率|量|数|次数|成本)|单击|轻点|按住|按下|滑动|[上下左右]滑(?=屏幕|页面|即可)|拖放|拖动|勾选|快捷键/u;
+const assertedResult =
+  /即可|就能|便能|便可|就可|就会|会(?!议|员)|将(?:会)?(?:自动|立即|直接)|(?:触发|弹出|调出|唤起|锁定|解锁|切换到|跳转到|进入)(?!按钮|图标|控件|选项|模式键)/u;
+const control =
+  /屏幕|画面|取景框|图标|按键|侧键|按钮|滑块|面板|菜单|选项|列表|窗口|标题栏|标签页|[\p{L}]{1,6}(?:框|控件|滑杆|调节环)/u;
+const modeSwitch = /(?:切换|启用|开启|进入).{1,12}(?:模式|功能|选项)/u;
+const automated = /自动(?!化|档|挡|模式)(?=.)|默认(?:会|开启|打开|启用|勾选|允许|保存|同步|上传|发送)/gu;
+const actor =
+  /系统|平台|应用|软件|后台|程序|工具|设备|手机|相机|浏览器|网页|客户端|服务器|到期|默认|将|会(?!议|员)|已|支持|开启|完成后|提交后|[后时]$/u;
+const availability =
+  /(?:如果|若|假如|如有|仅当)(?:该|当前|所用|本)?(?:系统|软件|平台|应用|工具|设备|手机|机型|相机|版本|浏览器|客户端|界面)?(?:支持|允许|具有|提供|具备|可配置)/u;
+
+function qualified(before: string) {
+  return (
+    negative.test(before) ||
+    /是否|能否|可能|(?:建议|考虑)(?:添加|新增|增加|开发)|按需设置|可设置|可配置|不会|并非|不一定|未必|视.{0,12}而定/u.test(
+      before
+    )
+  );
+}
+
+/** Scope a qualification to one instruction. "If supported" can qualify the
+ * next clause, but not an unrelated feature after a contrast or new sentence. */
+function assertsBehavior(instruction: string) {
+  let gesture = false;
+  let conditional = false;
+  for (const part of instruction.split(',')) {
+    if (!part) continue;
+    const specific = specificGesture.exec(part);
+    const input = specific ?? interaction.exec(part);
+    if (input) gesture = true;
+    const supported = availability.test(part);
+    const applies = conditional || supported;
+    conditional = supported;
+    if (applies) continue;
+    if (
+      input &&
+      (specific || control.test(part.slice(input.index, input.index + 15))) &&
+      !qualified(part.slice(0, input.index))
+    )
+      return true;
+    const mode = modeSwitch.exec(part);
+    if (mode && !qualified(part.slice(0, mode.index))) return true;
+    if (gesture) {
+      const start = input?.index ?? 0;
+      const effect = assertedResult.exec(part.slice(start));
+      if (effect && !qualified(part.slice(0, start + effect.index))) return true;
+    }
+    for (const event of part.matchAll(automated)) {
+      const before = part.slice(0, event.index);
+      if (qualified(before)) continue;
+      const active =
+        event[0].startsWith('默认') ||
+        /^(?:扣款|扣费|续费|锁定|提交|发送|上传|同步|通知|归档|更新|求和|审批|推送|存档)/u.test(
+          part.slice(event.index + 2)
+        );
+      if (gesture || active || actor.test(before)) return true;
+    }
+  }
+  return false;
+}
+
+/** Keep trigger, actor and outcome in the same statement. A question or a
+ * separate mention of the outcome cannot supply evidence of a binding. */
+function* interactionClaims(text: string): Generator<Practice> {
+  const compact = text
+    .normalize('NFKC')
+    .replace(/[ \t]/gu, '')
+    .replace(/\[\d+\]/gu, '');
+  for (const sentence of compact.split(/[。;!\n]|(?<=\?)|(?<!\d)\.(?!\d)/u)) {
+    if (sentence.endsWith('?')) continue;
+    if (sentence.split(/但(?:是)?|而是|改为/u).some(assertsBehavior)) {
+      yield { action: '界面', object: sentence, optional: false };
+    }
+  }
+}
+
 function actionName(action: string) {
   if (/核对|核验|查验|验证|检查/u.test(action)) return '核验';
   if (/收集|采集|登记|填写|记录|写入|填入/u.test(action)) return '登记';
@@ -26,16 +108,12 @@ function actionName(action: string) {
 }
 
 function* practices(text: string): Generator<Practice> {
+  yield* interactionClaims(text);
   for (const sentence of text
     .normalize('NFKC')
     .replace(/[ \t]/gu, '')
     .split(/[。;!?\n]/u)) {
     const conditional = /(?:如果|若|假如|在.{0,10}条件下|视.{0,10}而定)/u.test(sentence);
-    // “若系统支持” is hypothetical. “若逾期，系统会自动扣款” asserts a real policy.
-    const hypothetical =
-      /(?:如果|若|假如)(?:该|当前|所用)?(?:系统|软件|平台|应用|工具|设备)(?:支持|允许|具有|提供|具备|可配置)/u.test(
-        sentence
-      );
     for (const part of sentence.split(/,|但(?:是)?|而是|改为/u)) {
       const optional = conditional || tentative.test(part);
       for (const target of part.matchAll(personalField)) {
@@ -95,26 +173,6 @@ function* practices(text: string): Generator<Practice> {
           yield { action: '缴费', object: fee[0], optional };
         }
       }
-      for (const event of part.matchAll(
-        /自动(同步|扣款|扣费|续费|发送|提醒|通知|上传|存档|归档|保存|登记|记录|审批|提交|推送|更新)/gu
-      )) {
-        const before = part.slice(Math.max(0, event.index - 24), event.index);
-        // A proposed feature or a conditional example does not assert availability.
-        if (
-          negative.test(before) ||
-          hypothetical ||
-          /建议|考虑|是否|能否|按需设置|可设置|可配置/u.test(before)
-        )
-          continue;
-        if (
-          /系统|平台|应用|软件|后台|程序|工具|设备|到期|默认|将|会|已|支持|开启|完成后|提交后/u.test(
-            before
-          ) ||
-          /扣款|扣费|续费/u.test(event[1])
-        ) {
-          yield { action: '自动', object: event[1], optional };
-        }
-      }
     }
   }
 }
@@ -136,7 +194,8 @@ export function practiceReview(evidence: readonly string[]) {
         if (claim.action === '设备')
           return '不能假定可扫码或扫描条码。请只写人工核对步骤，说明看什么、怎样发现差异和记录结果。';
         if (claim.action === '承诺') return '未经证实的服务承诺，请说明如何记录异常并确认处理方式。';
-        if (claim.action === '自动') return '没有依据说明系统会自动处理，请改写为具体的人工核对方法。';
+        if (claim.action === '界面')
+          return '无法确认具体设备或版本。围绕本页主题写一组对照练习。依次写实际界面或实物中应观察的细节、成功和失败的区别、如何用样本复核。只讲肉眼可辨的结果，省略操作方式和特定功能。';
         if (claim.action === '缴费') return '未提供这项收费要求，请说明交接步骤。';
         if (claim.action === '身份要求') return '没有依据要求签字或实名，请说明如何核对流程状态。';
         return '新增了未明确要求的个人信息处理步骤，请改写为核对物品或流程状态的方法。';
