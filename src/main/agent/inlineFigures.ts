@@ -125,6 +125,43 @@ export function figureSheet(brief: FigureBrief): WorkbookSheet {
   return { name: '', rows: [[time ? '时间' : '分类', name], ...rows] };
 }
 
+/** Keep arithmetic in decimal units, rejecting hidden source precision before aggregating. */
+export function figureAmounts(series: SlideSeries, add: boolean) {
+  const { values, format } = series;
+  const percent = format.endsWith('%');
+  const unit = series.name.match(/[（(]([^（）()]+)[)）]$/u)?.[1] ?? '';
+  const metric = series.name.replace(/[（(][^（）()]+[)）]$/u, '').trim();
+  if (
+    add &&
+    (percent ||
+      unit === '%' ||
+      /率|占比|比例|均值|平均|中位|库存|余额|单价|净值|累计|指数|温度|得分|评分|时长|耗时/u.test(metric))
+  )
+    throw Error('百分比或非加总指标不能直接相加，请先核对单位与统计口径。');
+
+  const cells = values.map((v) => chartValue(v, format));
+  const places = cells[0].split('.')[1]?.replace('%', '').length ?? 0;
+  const fixed = cells.map((text) => BigInt(text.replace(/[.%¥￥$]/gu, '')));
+  if (
+    add &&
+    fixed.some((amount, i) => {
+      const value = Number(amount) / 10 ** places;
+      return (
+        Math.abs(value - values[i]) > Number.EPSILON * Math.max(Math.abs(value), Math.abs(values[i])) * 4
+      );
+    })
+  )
+    throw Error('原表数值与图表显示精度不一致，请先明确合计的小数位。');
+  const quantity = (n: bigint) => {
+    const digits = String(n < 0n ? -n : n).padStart(places + 1, '0');
+    const decimal = places ? digits.slice(0, -places) + '.' + digits.slice(-places) : digits;
+    return (n < 0n ? '-' : '') + decimal;
+  };
+  const currency = /[¥￥$]/u.exec(format)?.[0] ?? '';
+  const sum = fixed.reduce((a, b) => a + b, 0n);
+  return { metric, unit, percent, fixed, cells, quantity, currency, sum, places };
+}
+
 interface ReportPage {
   title: string;
   bullets: string[];
@@ -140,44 +177,17 @@ export function figureReport(
   origin: string,
   count?: number
 ) {
-  const { labels, values, format } = series;
-  const percent = format.endsWith('%');
-  const unit = series.name.match(/[（(]([^（）()]+)[)）]$/u)?.[1] ?? '';
-  const metric = series.name.replace(/[（(][^（）()]+[)）]$/u, '').trim();
-  if (
-    review.total &&
-    (percent ||
-      unit === '%' ||
-      /率|占比|比例|均值|平均|中位|库存|余额|单价|净值|累计|指数|温度|得分|评分|时长|耗时/u.test(metric))
-  )
-    throw Error('此类指标不能直接相加，请先核对统计口径或取消合计。');
-
+  const { labels, values } = series;
+  const { metric, unit, percent, fixed, cells, quantity, currency, sum } = figureAmounts(
+    series,
+    review.total
+  );
   if (review.requested && !metric.includes(review.requested))
     throw Error('要求汇总的“' + review.requested + '”与数据中的“' + metric + '”不一致，请核对指标。');
-  const cells = values.map((v) => chartValue(v, format));
-  const places = cells[0].split('.')[1]?.replace('%', '').length ?? 0;
-  const fixed = cells.map((text) => BigInt(text.replace(/[.%¥￥$]/gu, '')));
-  if (
-    review.total &&
-    fixed.some((amount, i) => {
-      const value = Number(amount) / 10 ** places;
-      return (
-        Math.abs(value - values[i]) > Number.EPSILON * Math.max(Math.abs(value), Math.abs(values[i])) * 4
-      );
-    })
-  )
-    throw Error('原表数值与图表显示精度不一致，请先明确合计的小数位。');
-  const quantity = (n: bigint) => {
-    const digits = String(n < 0n ? -n : n).padStart(places + 1, '0');
-    const decimal = places ? digits.slice(0, -places) + '.' + digits.slice(-places) : digits;
-    return (n < 0n ? '-' : '') + decimal;
-  };
   const high = values.indexOf(Math.max(...values));
   const low = values.indexOf(Math.min(...values));
   const tied = values[high] === values[low];
   const point = (i: number) => labels[i] + ' ' + cells[i] + unit;
-  const currency = /[¥￥$]/u.exec(format)?.[0] ?? '';
-  const sum = fixed.reduce((a, b) => a + b, 0n);
   const total = review.total ? metric + '合计 ' + currency + quantity(sum) + unit : '';
   const share =
     review.total && sum > 0n && !fixed.some((n) => n < 0n)

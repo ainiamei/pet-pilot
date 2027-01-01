@@ -40,6 +40,187 @@ module.exports = ({
   const query = '把附件 Excel 做成 4 页可编辑的 PPT，标题为「经营指标」，用折线图展示趋势，不联网。';
   const workbook = () => buildWorkbook([{ name: '月度数据', rows }]);
 
+  const operatingReview =
+    '根据下表做一份 7 页的经营复盘 PPT，标题为「经营复盘」，用可编辑柱状图分别展示各项指标，汇总销售额、成本和利润，列出整体利润率，给出行动建议。利润=销售额-成本，利润率=利润÷销售额。\n| 月份 | 销售额（万元） | 成本（万元） |\n| --- | --- | --- |\n| 1月 | 120 | 60 |\n| 2月 | 80 | 88 |\n| 3月 | 200 | 140 |';
+  test('6. multi-metric slides recalculate the overall rate and row differences on a resumed edit', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const result = (await task.run('auto', operatingReview)).messages.at(-1);
+    const check = async (message, shortened) => {
+      assert.equal(message.runStatus, 'completed', message.content);
+      assert.equal(message.usage?.totalTokens ?? 0, 0);
+      assert.deepEqual(
+        message.toolCalls.map((c) => c.name),
+        ['export_office_document']
+      );
+      const file = message.artifacts[0];
+      const bytes = fs.readFileSync(file);
+      const { slides } = await readPresentation(file, bytes);
+      assert.equal(slides.length, 7);
+      const overview = slides[1].paragraphs.join(' ');
+      assert.match(overview, shortened ? /销售额合计\s*280\s*万元/ : /销售额合计\s*400\s*万元/);
+      assert.match(overview, shortened ? /成本合计\s*228\s*万元/ : /成本合计\s*288\s*万元/);
+      assert.match(overview, shortened ? /利润合计\s*52\s*万元/ : /利润合计\s*112\s*万元/);
+      assert.match(overview, shortened ? /整体利润率\s*18\.57%/ : /整体利润率\s*28\.00%/);
+      const metrics = slides.filter((s) => s.chart);
+      assert.deepEqual(
+        metrics.map((s) => s.chart.name),
+        ['销售额（万元）', '成本（万元）', '利润（万元）', '利润率']
+      );
+      assert.deepEqual(
+        metrics.map((s) => s.chart.values),
+        [
+          [120, 80, 200],
+          [60, 88, 140],
+          [60, -8, 60],
+          [0.5, -0.1, 0.3]
+        ].map((row) => row.slice(shortened ? 1 : 0))
+      );
+      assert.equal(metrics[3].chart.format, '0.00%');
+      assert.match(metrics[2].notes, /利润\s*=\s*销售额\s*[-−]\s*成本/);
+      assert.match(metrics[2].notes, /B3.*C3/);
+      assert.match(metrics[3].notes, /利润率\s*=\s*利润\s*÷\s*销售额/);
+      assert.doesNotMatch(metrics[3].notes, /D[2-4]|E[2-4]/);
+      assert.match(slides[6].paragraphs.join(' '), /2月.*-8\s*万元/);
+      if (shortened) assert.doesNotMatch(JSON.stringify(slides), /1月|28\.00%|112万元/);
+      return bytes;
+    };
+    const bytes = await check(result, false);
+    const resumed = orchestrate(browser, [], {
+      workspace,
+      session: JSON.parse(JSON.stringify(task.session))
+    });
+    await check((await resumed.run('auto', '只看最后两个月，改成折线图')).messages.at(-1), true);
+    assert(fs.readFileSync(result.artifacts[0]).equals(bytes));
+    const stale = JSON.parse(JSON.stringify(resumed.session));
+    stale.messages[0].content = stale.messages[0].content.replace('销售额-成本', '销售额+成本');
+    const stop = await orchestrate(browser, [], { workspace, session: stale }).run('auto', '恢复全部月份');
+    assert.match(stop.messages.at(-1).content, /原始制图要求已变更/);
+    assert(!stop.messages.at(-1).artifacts?.length);
+  });
+
+  test('6. plain language formulas resolve out of order with row provenance, ignoring data outside the requested range', async ({
+    browser
+  }) => {
+    const file = path.join(folder(), '合格明细.csv');
+    fs.writeFileSync(
+      file,
+      '内部编号,产线,送检（件）,返工（件）,内部备注\n09,甲组,36,6,不公开\n02,乙组,4,2,不公开\n01,合计,40,8,不公开'
+    );
+    const reply = await ask(
+      orchestrate(browser, [], { workspace: folder() }),
+      file,
+      '把附件 B1:D3 做成 6 页 PPT，用柱状图，分别汇总送检、返工和合格，列出整体合格率。用合格除以送检得到合格率，合格等于送检减去返工。'
+    );
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const deck = reply.artifacts[0];
+    const { slides } = await readPresentation(deck, fs.readFileSync(deck));
+    assert.match(slides[1].paragraphs.join(' '), /整体合格率\s*80\.00%/);
+    assert.deepEqual(slides[4].chart.values, [30 / 36, 0.5]);
+    assert.deepEqual(slides[5].chart.values, [30, 2]);
+    assert.match(slides[4].notes, /C3.*D3/);
+    assert.doesNotMatch(JSON.stringify(slides), /内部编号|不公开|A2:A3|E2:E3/);
+  });
+
+  test('6. spreadsheet and clipboard calculations are generic, unit-aware and exact on decimals', async ({
+    browser
+  }) => {
+    const rows = [
+      ['班次', '入库（吨）', '退回（吨）', '补录（吨）'],
+      ['甲', '0.3', '0.2', '1'],
+      ['乙', '1.1', '0.05', '0.5']
+    ];
+    const command =
+      '做一份 7 页可编辑的 PPT，使用柱状图，分别汇总各项指标。净入库=入库-退回，实际入库=净入库+补录。';
+    for (const attached of [true, false]) {
+      const task = orchestrate(browser, [], { workspace: folder() });
+      const file = path.join(folder(), '验收.xlsx');
+      fs.writeFileSync(file, await buildWorkbook([{ name: '数据', rows }]));
+      const response = attached
+        ? await ask(task, file, '根据附件' + command)
+        : (await task.run('auto', command + '\n' + rows.map((r) => r.join('\t')).join('\n'))).messages.at(-1);
+      assert.equal(response.runStatus, 'completed', response.content);
+      const deck = response.artifacts[0];
+      const { slides } = await readPresentation(deck, fs.readFileSync(deck));
+      assert.equal(slides.length, 7);
+      assert.deepEqual(slides[5].chart.values, [0.1, 1.05]);
+      assert.deepEqual(slides[6].chart.values, [1.1, 1.55]);
+      assert.match(slides[1].paragraphs.join(' '), /实际入库合计\s*2\.65\s*吨/);
+      assert.doesNotMatch(JSON.stringify(slides), /0\.099999/);
+    }
+  });
+
+  test('6. the ratio of sums rounds only at the end and a compact deck preserves every chart', async ({
+    browser
+  }) => {
+    for (const count of [4, 5]) {
+      const task = orchestrate(browser, [], { workspace: folder() });
+      const command =
+        '用下面的表做一份 ' +
+        count +
+        ' 页 PPT，画折线图' +
+        (count === 5 ? '，给出整体转化率' : '') +
+        '。转化率=成交/线索。\n渠道\t成交\t线索\n"渠道甲"\t100\t10000\n"渠道乙"\t101\t10000';
+      const result = (await task.run('auto', command)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      const file = result.artifacts[0];
+      const { slides } = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(slides.length, count);
+      assert.deepEqual(slides.at(-1).chart.values, [0.01, 0.0101]);
+      assert.deepEqual(slides.at(-1).chart.labels, ['渠道甲', '渠道乙']);
+      assert.match(slides[0].paragraphs.join(' '), /整体转化率\s*1\.01%/);
+    }
+  });
+
+  test('6. independent totals do not mix quantities, money and rates across columns', async ({ browser }) => {
+    const task = orchestrate(browser, [], { workspace: folder() });
+    const input =
+      '做一份 5 页 PPT，使用可编辑柱状图，分别汇总人数和收入。\n| 组别 | 人数（人） | 收入（元） | 通过率 |\n| --- | --- | --- | --- |\n| A | 10 | 400 | 81% |\n| B | 20 | 800 | 95% |';
+    const reply = (await task.run('auto', input)).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const deck = reply.artifacts[0];
+    const { slides } = await readPresentation(deck, fs.readFileSync(deck));
+    const summary = slides[1].paragraphs.join(' ');
+    assert.match(summary, /人数合计\s*30\s*人/);
+    assert.match(summary, /收入合计\s*1200\s*元/);
+    assert.doesNotMatch(JSON.stringify(slides), /1230|176%|88%/);
+  });
+
+  test('6. unresolved metric references and unsafe or inconsistent calculations cannot reach the writer', async ({
+    browser
+  }) => {
+    for (const [from, to, issue] of [
+      ['成本（万元）', '成本（元）', /单位/],
+      ['利润=销售额-成本', '利润=销售额-运费', /运费/],
+      ['利润=销售额-成本', '利润=利润率-成本', /循环|引用/],
+      ['利润=销售额-成本', '销售额=销售额-成本', /重复|已有|冲突/],
+      ['80 | 88', '0 | 88', /2月.*零|2月.*0/],
+      ['利润率=利润÷销售额', '利润率=利润÷利润', /相同|重复/],
+      ['汇总销售额、成本和利润', '汇总销售额、运费和利润', /运费/],
+      ['利润率=利润÷销售额', '利润率=利润÷销售额+成本', /公式|运算/],
+      ['7 页', '5 页', /页/],
+      ['销售额（万元）', '销售额（%）', /单位|百分比/]
+    ]) {
+      const workspace = folder();
+      const task = orchestrate(browser, [], { workspace });
+      const reply = (await task.run('auto', operatingReview.replace(from, to))).messages.at(-1);
+      assert.notEqual(reply.runStatus, 'completed', to);
+      assert.match(reply.content, issue, to + reply.content);
+      assert(!reply.toolCalls?.length);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+    const req = { outputs: [], effects: [], preserve: [], minimumOutputs: 0 };
+    for (const extra of ['并发给主管', '不要生成文件', '再上传到网盘', '另存为PDF', '并预测明年的销售额']) {
+      assert.equal(
+        presentationRequest(operatingReview.replace('利润=销售额-成本', '利润=销售额-成本，' + extra), req),
+        undefined,
+        extra
+      );
+    }
+  });
+
   const figuresRequest =
     '给管理层做一份 4 页的区域销售复盘 PPT，包含可编辑柱状图、总销售额和行动建议。各区销售额：华东 120 万元，华南 85 万元，华北 95 万元。';
   test('6. spoken category figures become an editable presentation with a checked sum and scoped recommendations', async ({

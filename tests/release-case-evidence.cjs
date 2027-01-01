@@ -62,6 +62,8 @@ const requiredEvidence = {
     'inlineFigureTotals',
     'inlineFigureWorkbook',
     'inlineFigureRevision',
+    'metricReviewVerified',
+    'metricRevisionVerified',
     'endpointLabelClear',
     'unselectedDataExcluded',
     'repeatedDeckPreserved',

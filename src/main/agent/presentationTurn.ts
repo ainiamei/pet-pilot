@@ -4,12 +4,9 @@ import path from 'node:path';
 import type { ChatMessage, TaskRequirements, ToolCallEntry } from '../../shared/types';
 import { isOrdinaryChat } from './quickChat';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
-import { tableSource as answerTable } from './chatTableExport';
 import { presentationLines } from '../export/presentationLines';
-import { markdownTables } from '../export/markdownTables';
 import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
-import { figureSheet } from './inlineFigures';
-import { chartOutline } from './presentationTables';
+import { chartInputs, chartOutline } from './presentationTables';
 import { outlineDocuments } from './presentationOutline';
 import { containsMemorySecret } from '../memory/memoryEngine';
 import type { LLMStreamResult } from './modelRouter';
@@ -833,7 +830,7 @@ export class PresentationTurn {
     readonly request: Request,
     private readonly topics: readonly string[] = []
   ) {
-    if (request.sources) this.documents = new PresentationSources(request.sources);
+    if (request.sources) this.documents = new PresentationSources(request.sources, request.prompt);
   }
   get delivered() {
     return this.output;
@@ -882,21 +879,7 @@ export class PresentationTurn {
       materials.verify();
       if (materials.request.chart) {
         progress('正在按原始表格核对分类、数值和单位…');
-        const { chat, figures } = materials.request;
-        const tables = figures
-          ? [{ name: '用户提供的数据', tables: [figureSheet(figures)] }]
-          : chat
-            ? [
-                {
-                  name: materials.request.revision
-                    ? '原始对话表格'
-                    : typeof chat === 'string'
-                      ? '本条消息'
-                      : '上一条回复',
-                  tables: markdownTables(typeof chat === 'string' ? chat : answerTable(chat))
-                }
-              ]
-            : materials.tables;
+        const tables = chartInputs(materials.request, materials.tables);
         const draft = chartOutline(tables, materials.request, count);
         materials.singleTable = tables.length === 1 && tables[0].tables.length === 1;
         this.pages = draft.slides.length + 1;

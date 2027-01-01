@@ -780,6 +780,121 @@ async function verifyInlineFigures(workbench, read, timeoutMs) {
   };
 }
 
+async function verifyMetricReview(workbench, read, timeoutMs) {
+  const initial = await sendFromComposer(
+    workbench,
+    '根据下表做一份 7 页的经营复盘 PPT，标题为「经营复盘」，用可编辑柱状图分别展示各项指标，汇总销售额、成本和利润，列出整体利润率，给出行动建议。利润=销售额-成本，利润率=利润÷销售额。\n| 月份 | 销售额（万元） | 成本（万元） |\n| --- | --- | --- |\n| 1月 | 120 | 60 |\n| 2月 | 80 | 88 |\n| 3月 | 200 | 140 |',
+    'auto'
+  );
+  const readOne = async (reply) => {
+    if (
+      reply.status !== 'completed' ||
+      reply.bundled ||
+      reply.calls.length !== 1 ||
+      reply.calls[0].name !== 'export_office_document' ||
+      reply.calls[0].status !== 'done' ||
+      reply.artifacts.length !== 1
+    )
+      throw Error('metric_review_not_delivered');
+    return read(reply.artifacts[0]);
+  };
+  const original = await readOne(initial);
+  const followup = await workbench.call('sendAgentPrompt', {
+    sessionId: initial.sessionId,
+    prompt: '只看最后两个月，改成折线图。',
+    mode: 'auto'
+  });
+  if (!followup.ok || followup.sessionId !== initial.sessionId) throw Error('metric_review_wrong_chat');
+  const revised = await workbench.awaitTurn(initial.sessionId, {
+    after: initial.replyId,
+    executionId: followup.executionId,
+    timeoutMs
+  });
+  const updated = await readOne(revised);
+
+  // Follow actual slide -> chart -> workbook relationships. The writer may reuse different numeric IDs.
+  const inspect = async (bytes, shortened) => {
+    const pages = await contents(bytes);
+    const zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
+    if (
+      pages.length !== 7 ||
+      zip.file(/^ppt\/charts\/chart\d+\.xml$/u).length !== 4 ||
+      zip.file(/^ppt\/embeddings\/.+\.xlsx$/u).length !== 4
+    )
+      throw Error('metric_review_wrong_members');
+    const parse = async (pkg, name) =>
+      new DOMParser().parseFromString(await pkg.file(name).async('string'), 'application/xml');
+    const nodes = (doc, tag) => Array.from(doc.getElementsByTagNameNS('*', tag));
+    const related = async (part, tag, type) => {
+      const refs = nodes(await parse(zip, part), tag);
+      const dir = path.posix.dirname(part);
+      const rel = await parse(zip, dir + '/_rels/' + path.posix.basename(part) + '.rels');
+      const target = nodes(rel, 'Relationship').find(
+        (r) =>
+          r.getAttribute('Id') === refs[0]?.getAttribute('r:id') &&
+          r.getAttribute('Type').endsWith('/' + type) &&
+          !r.getAttribute('TargetMode')
+      );
+      if (refs.length !== 1 || !target) throw Error('metric_review_broken_binding');
+      return path.posix.resolve('/', dir, target.getAttribute('Target')).slice(1);
+    };
+    const start = shortened ? 1 : 0;
+    const labels = ['1月', '2月', '3月'].slice(start);
+    const summary = pages[1].paragraphs.join(' ').replace(/\s/gu, '');
+    const expected = shortened
+      ? ['销售额合计280万元', '成本合计228万元', '利润合计52万元', '整体利润率18.57%']
+      : ['销售额合计400万元', '成本合计288万元', '利润合计112万元', '整体利润率28.00%'];
+    const metrics = [
+      ['销售额（万元）', [120, 80, 200]],
+      ['成本（万元）', [60, 88, 140]],
+      ['利润（万元）', [60, -8, 60]],
+      ['利润率', [0.5, -0.1, 0.3]]
+    ];
+    for (const [i, [name, all]] of metrics.entries()) {
+      const values = all.slice(start);
+      const part = await related('ppt/slides/slide' + (3 + i) + '.xml', 'chart', 'chart');
+      const chart = await parse(zip, part);
+      const cache = (tag) => nodes(nodes(chart, tag)[0], 'v').map((v) => v.textContent);
+      const data = await related(part, 'externalData', 'package');
+      const book = await JSZip.loadAsync(await zip.file(data).async('nodebuffer'), { checkCRC32: true });
+      const sheet = await parse(book, 'xl/worksheets/sheet1.xml');
+      const cells = nodes(sheet, 'c');
+      const cell = (address) => cells.find((c) => c.getAttribute('r') === address);
+      const stored = cache('val');
+      if (
+        nodes(chart, shortened ? 'lineChart' : 'barChart').length !== 1 ||
+        stored.length !== values.length ||
+        cache('cat').join('|') !== labels.join('|') ||
+        cell('B1')?.textContent !== name ||
+        nodes(sheet, 'f').length ||
+        cells.length !== 2 * (1 + values.length) ||
+        !values.every(
+          (v, j) =>
+            Number(stored[j]) === v &&
+            cell('A' + (2 + j))?.textContent === labels[j] &&
+            cell('B' + (2 + j))?.getAttribute('t') === 'n' &&
+            Number(cell('B' + (2 + j)).textContent) === v
+        )
+      )
+        throw Error('metric_review_wrong_values');
+    }
+    return (
+      expected.every((item) => summary.includes(item)) &&
+      /2月.*-8\s*万元/u.test(pages[6].paragraphs.join(' ')) &&
+      /利润\s*=\s*销售额\s*-\s*成本/u.test(pages[4].notes) &&
+      /利润率\s*=\s*利润\s*÷\s*销售额/u.test(pages[5].notes) &&
+      (!shortened || !JSON.stringify(pages).includes('1月'))
+    );
+  };
+  return {
+    metricReviewVerified: await inspect(original, false),
+    metricRevisionVerified:
+      (await inspect(updated, true)) &&
+      initial.artifacts[0] !== revised.artifacts[0] &&
+      original.equals(await read(initial.artifacts[0]))
+  };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -878,6 +993,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const natural = await verifyNaturalEdit(workbench, read, timeoutMs);
   const topicReply = await verifyTopicReply(workbench, read, timeoutMs);
   const figures = await verifyInlineFigures(workbench, read, timeoutMs);
+  const review = await verifyMetricReview(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -893,6 +1009,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ...natural,
       ...topicReply,
       ...figures,
+      ...review,
       formulaChartVerified: formula.verified,
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),

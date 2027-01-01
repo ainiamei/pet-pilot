@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import type { ChatMessage } from '../../shared/types';
-import { chartReview, inlineFigures, type FigureBrief } from './inlineFigures';
+import { inlineFigures, type FigureBrief } from './inlineFigures';
+import { reviewIntent } from './metricReview';
 import { extractChartWindow } from './chartWindow';
 import type { ChartSource, SlideSeries } from '../../shared/presentation';
 import { tableSource, type TableSource, type ChartKind } from './presentationTables';
@@ -31,7 +32,7 @@ export interface SourceRequest {
   sheet?: string;
   selection?: ChartSelection;
   window?: ChartSource['window'];
-  revision?: { origin: ChartSource['origin']; verify: () => void };
+  revision?: { origin: ChartSource['origin']; instruction?: ChartSource['instruction']; verify: () => void };
   chat?: string | ChatMessage;
   locks: string[];
   title?: string;
@@ -49,6 +50,14 @@ export function chatTableInput(
     const body = prompt.slice(start).trim();
     if (body.split(/\r?\n/).every((line) => /^\s*\|.*\|\s*$/u.test(line)))
       return { command: prompt.slice(0, start), chat: body };
+  }
+  // Excel and Google Sheets place tab-separated cells on the clipboard.
+  const pasted = prompt.search(/\r?\n[^\n\t]+\t[^\n]+\r?\n/u);
+  if (pasted > 0) {
+    const body = prompt.slice(pasted).replace(/^\r?\n|\r?\n$/gu, '');
+    const lines = body.split(/\r?\n/u);
+    if (lines.length >= 3 && lines.every((line) => line.includes('\t')))
+      return { command: prompt.slice(0, pasted), chat: body };
   }
   const previousTable =
     /(?:上面|上述|上条|上一条|上次|刚才|刚刚|这张|这个)(?:回复|回答)?(?:中|里)?的?\s*(?:表格?|数据表)/u;
@@ -135,7 +144,9 @@ export function documentInputs(
       command = command.replace(/(?:全部|所有|各个?)工作表/gu, '附件');
     }
     if (/工作表|\bsheets?\b|第.{0,4}张表/iu.test(command)) return;
-    review = chartReview(command, figures);
+    const analysis = reviewIntent(command, figures);
+    command = analysis.command;
+    review = analysis.review;
     if (review?.total) {
       command = command.replace(
         /计算\s*(?=合计|总计|总额|总数|总量|总成本|总销售额|总营收|总人数|总收入|总金额)/gu,
@@ -232,7 +243,10 @@ export class PresentationSources {
   series?: Array<SlideSeries | undefined>;
   singleTable = false;
   private total = 0;
-  constructor(readonly request: SourceRequest) {
+  constructor(
+    readonly request: SourceRequest,
+    readonly prompt?: string
+  ) {
     if (request.files.length > 8) throw Error('请将资料分批，每次最多选择 8 份文档。');
     if (new Set(request.files.map((file) => path.basename(file))).size !== request.files.length)
       throw Error('不同目录中有同名资料，请先改名以便核对来源。');

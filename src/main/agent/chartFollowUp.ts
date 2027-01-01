@@ -36,7 +36,13 @@ export function rememberChart(
       origin = { messageId, version };
     }
   }
-  return { origin, chart, sheet, selection, window, locks, title, pages, review: materials.request.review };
+  const review = materials.request.review;
+  const instruction = revision
+    ? revision.instruction
+    : review && materials.prompt
+      ? { messageId, digest: digest(materials.prompt) }
+      : undefined;
+  return { origin, chart, sheet, selection, window, locks, title, pages, review, instruction };
 }
 
 interface Edit {
@@ -121,7 +127,13 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
     const message = session.messages.find((m) => m.id === origin.messageId);
     const stale = '原表已变更或找不到原始数据，请重新添加表格。';
     if (!message || message.inherited) throw Error(stale);
+    const instruction = prior.instruction;
     const verify = () => {
+      if (instruction) {
+        const brief = session.messages.find((m) => m.id === instruction.messageId);
+        if (brief?.role !== 'user' || brief.inherited || digest(brief.content) !== instruction.digest)
+          throw Error('原表或原始制图要求已变更，请重新确认指标和公式。');
+      }
       assertTaskPath(session.workspaceDir, deck.file);
       const info = lstatSync(deck.file, { throwIfNoEntry: false });
       if (!info?.isFile() || info.size !== deck.version.size || !matchesFileVersion(deck.file, deck.version))
@@ -138,7 +150,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       title,
       locks,
       localOnly: true,
-      revision: { origin, verify }
+      revision: { origin, instruction, verify }
     };
     if ('version' in origin) {
       const file = message.attachments?.[0];

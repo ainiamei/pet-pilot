@@ -12,13 +12,31 @@ export interface ChartWindow {
   unit: 'rows' | 'months';
 }
 
+export interface MetricCalculation {
+  name: string;
+  left: string;
+  right: string;
+  operator: '+' | '-' | '÷';
+}
+
+export interface ChartReview {
+  total: boolean;
+  actions: boolean;
+  requested?: string;
+  calculations?: MetricCalculation[];
+  totals?: string[];
+  overall?: string[];
+  invalidCalculation?: boolean;
+}
+
 /** Keep the input identity, never a second copy of a private table or a path from model text. */
 export interface ChartSource {
   origin:
     | { messageId: string; version: FileVersionGuard }
     | { messageId: string; digest: string; role: 'user' | 'assistant' };
   chart: SlideSeries['kind'] | 'auto';
-  review?: { total: boolean; actions: boolean; requested?: string };
+  review?: ChartReview;
+  instruction?: { messageId: string; digest: string };
   sheet?: string;
   selection?: ChartSelection;
   window?: ChartWindow;

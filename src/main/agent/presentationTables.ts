@@ -1,6 +1,8 @@
 import path from 'node:path';
 import type { SlideSeries } from '../../shared/presentation';
-import { figureReport } from './inlineFigures';
+import { tableSource as answerTable } from './chatTableExport';
+import { figureReport, figureSheet } from './inlineFigures';
+import { calculatedMetrics, formulaText, multiReport, type ChartMetric } from './metricReview';
 import { chartValue } from '../../shared/slideSeries';
 import { markdownTables } from '../export/markdownTables';
 import { classifyWorkbookCell, type WorkbookSheet } from '../export/spreadsheetWorkbook';
@@ -63,6 +65,19 @@ function delimited(body: string, separator: string) {
   }
   if (quoted) throw invalid();
   return rows;
+}
+
+/** Use the same checked importer for Excel clipboard rows and local TSV files. */
+export function chartInputs(request: SourceRequest, files: TableSource[]): TableSource[] {
+  const { figures, chat, revision } = request;
+  if (figures) return [{ name: '用户提供的数据', tables: [figureSheet(figures)] }];
+  if (!chat) return files;
+  const name = revision ? '原始对话表格' : typeof chat === 'string' ? '本条消息' : '上一条回复';
+  const tables =
+    typeof chat === 'string' && !chat.startsWith('|') && chat.includes('\t')
+      ? [{ name: '', rows: delimited(chat, '\t') }]
+      : markdownTables(typeof chat === 'string' ? chat : answerTable(chat));
+  return [{ name, tables }];
 }
 
 export async function tableSource(
@@ -175,7 +190,7 @@ function extremes(chart: SlideSeries) {
 export function chartOutline(inputs: TableSource[], request: SourceRequest, count?: number) {
   if ((request.selection || request.window) && (inputs.length !== 1 || inputs[0].tables.length !== 1))
     throw Error('选择制图范围或字段时，请明确使用一张表格。');
-  const metrics = inputs.flatMap((input) =>
+  const original = inputs.flatMap((input) =>
     input.tables.flatMap((table) =>
       seriesFor(
         input.name + (table.name ? ' · ' + table.name : ''),
@@ -185,6 +200,10 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
       )
     )
   );
+  if (!original.length) throw Error('未找到完整的图表数据，请核对表头和数值。');
+  if (request.review && (inputs.length !== 1 || inputs[0].tables.length !== 1))
+    throw Error('请先指定一张表进行汇总，避免把不同来源的行错误对齐。');
+  const metrics: ChartMetric[] = request.review ? calculatedMetrics(original, request.review) : original;
   const title =
     request.title ||
     (request.chat &&
@@ -210,10 +229,10 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
   });
   let chartPages = allocations.reduce((n, parts) => n + parts, 0);
   if (chartPages > 31) throw Error('表格超过 31 页图表容量，请缩小制图范围。');
-  if (request.review && metrics.length !== 1)
-    throw Error('请指定一个需要分析的指标，避免把不同列的数值合并。');
   const report = request.review
-    ? figureReport(request.review, metrics[0].series, chartPages, metrics[0].source, count)
+    ? metrics.length > 1
+      ? multiReport(metrics, request.review, chartPages, count)
+      : figureReport(request.review, metrics[0].series, chartPages, metrics[0].source, count)
     : undefined;
   if (report) slides.push(...report.before);
   else if (metrics.length <= 5 && (count === undefined ? metrics.length > 1 : count > chartPages + 1)) {
@@ -258,7 +277,10 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
     allocations[weights.indexOf(max)]++;
     chartPages++;
   }
-  for (const [index, { source, column, category, firstRow, series, recalculated }] of metrics.entries()) {
+  for (const [
+    index,
+    { source, column, category, firstRow, series, recalculated, derived }
+  ] of metrics.entries()) {
     const n = series.labels.length;
     const parts = allocations[index];
     for (let p = 0; p < parts; p++) {
@@ -270,7 +292,8 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
         values: series.values.slice(start, end)
       };
       const cells = (col: string) => col + (start + firstRow) + ':' + col + (end + firstRow - 1);
-      const ref = source + ' · ' + cells(category) + ' / ' + cells(column);
+      const columns = derived?.columns ?? [column];
+      const ref = source + ' · ' + [category, ...columns].map(cells).join(' / ');
       const notes = chart.labels.map(
         (label, i) =>
           category +
@@ -278,8 +301,7 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
           ' ' +
           label +
           ' · ' +
-          column +
-          (i + start + firstRow) +
+          columns.map((col) => col + (i + start + firstRow)).join('、') +
           ' ' +
           chartValue(chart.values[i], chart.format) +
           (recalculated[start + i] ? '（本机重算）' : '')
@@ -289,7 +311,7 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
         bullets: extremes(chart),
         chart,
         source: '来源：' + (ref.length <= 56 ? ref : '详见备注'),
-        notes: [ref, chart.name, ...notes].join('\n')
+        notes: [ref, derived ? formulaText(derived.formula) : chart.name, ...notes].join('\n')
       });
     }
   }
@@ -317,7 +339,7 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
       '已选 ' +
       span(category) +
       ' 作为分类，指标取自 ' +
-      metrics.map((m) => span(m.column)).join('、') +
+      original.map((m) => span(m.column)).join('、') +
       '。';
   }
   return { title, slides, points, recalculated, selectionSummary, subtitle: report?.subtitle };
