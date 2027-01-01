@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import type { ChatMessage } from '../../shared/types';
+import { chartReview, inlineFigures, type FigureBrief } from './inlineFigures';
 import { extractChartWindow } from './chartWindow';
 import type { ChartSource, SlideSeries } from '../../shared/presentation';
 import { tableSource, type TableSource, type ChartKind } from './presentationTables';
@@ -24,6 +25,8 @@ export interface DocumentSource {
 
 export interface SourceRequest {
   files: string[];
+  figures?: FigureBrief;
+  review?: ChartSource['review'];
   chart?: ChartKind;
   sheet?: string;
   selection?: ChartSelection;
@@ -35,8 +38,11 @@ export interface SourceRequest {
   localOnly: boolean;
 }
 
-/** Bind only an explicitly referenced last answer or a complete pasted table. */
-export function chatTableInput(prompt: string, previous?: ChatMessage) {
+/** Read a self-contained series, a pasted table or an explicit reference to the last answer. */
+export function chatTableInput(
+  prompt: string,
+  previous?: ChatMessage
+): { command: string; chat: string | ChatMessage; figures?: FigureBrief } | undefined {
   if (prompt.length > 120000) return;
   const start = prompt.search(/\r?\n[ \t]*\|[^\r\n]+\|\s*\r?\n[ \t]*\|[ \t:-]*-[- :|]*\|/u);
   if (start > 0) {
@@ -48,11 +54,16 @@ export function chatTableInput(prompt: string, previous?: ChatMessage) {
     /(?:上面|上述|上条|上一条|上次|刚才|刚刚|这张|这个)(?:回复|回答)?(?:中|里)?的?\s*(?:表格?|数据表)/u;
   if (previous && previousTable.test(prompt) && !/附件|文件|读取|工作表/u.test(prompt))
     return { command: prompt.replace(previousTable, '表格'), chat: previous };
-  return;
+  return inlineFigures(prompt);
 }
 
 /** Do not resolve file names from prose or use table cells as instructions. */
-export function documentInputs(text: string, attachments: readonly string[], chat?: string | ChatMessage) {
+export function documentInputs(
+  text: string,
+  attachments: readonly string[],
+  chat?: string | ChatMessage,
+  figures?: FigureBrief
+) {
   const privatePreference =
     /不(?:要|用|许|可|得)?(?:联网|上传|调用模型|用模型|使用云端|外传)|禁止(?:联网|上传)|(?:仅|只)?(?:在|用)?(?:本机|本地)(?:处理|生成|模型)?|断网|离线|\boffline\b|\blocal(?:ly)? only\b/giu;
   const intent = text.replace(privatePreference, ' ');
@@ -82,6 +93,7 @@ export function documentInputs(text: string, attachments: readonly string[], cha
   );
   for (const file of files) command = command.replaceAll(path.basename(file), '附件');
   let chart: ChartKind | undefined;
+  let review: ChartSource['review'];
   let sheet: string | undefined;
   let selection: ChartSelection | undefined;
   let window: ChartSource['window'];
@@ -123,6 +135,14 @@ export function documentInputs(text: string, attachments: readonly string[], cha
       command = command.replace(/(?:全部|所有|各个?)工作表/gu, '附件');
     }
     if (/工作表|\bsheets?\b|第.{0,4}张表/iu.test(command)) return;
+    review = chartReview(command, figures);
+    if (review?.total) {
+      command = command.replace(
+        /计算\s*(?=合计|总计|总额|总数|总量|总成本|总销售额|总营收|总人数|总收入|总金额)/gu,
+        ''
+      );
+      if (figures) command = command.replace('计算总' + figures.metric, '总' + figures.metric);
+    }
     const subset = extractChartWindow(command);
     window = subset.window;
     const scoped = chartSelection(subset.command);
@@ -171,7 +191,9 @@ export function documentInputs(text: string, attachments: readonly string[], cha
     selection,
     window,
     chat,
-    title: titleMatch?.[1].trim(),
+    figures,
+    review,
+    title: titleMatch?.[1].trim() ?? figures?.title,
     localOnly
   };
   return { command, sources };

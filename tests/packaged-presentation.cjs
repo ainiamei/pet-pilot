@@ -697,6 +697,89 @@ async function verifyTopicReply(workbench, read, timeoutMs) {
   };
 }
 
+async function verifyInlineFigures(workbench, read, timeoutMs) {
+  const initial = await sendFromComposer(
+    workbench,
+    '给管理层做一份 4 页的区域销售复盘 PPT，包含可编辑柱状图、总销售额和行动建议。各区销售额：华东 120 万元，华南 85 万元，华北 95 万元。',
+    'auto'
+  );
+  const delivered = (r) =>
+    r.status === 'completed' &&
+    r.artifacts.length === 1 &&
+    !r.bundled &&
+    r.calls.length === 1 &&
+    r.calls[0].name === 'export_office_document' &&
+    r.calls[0].status === 'done';
+  if (!delivered(initial)) throw Error('inline_figures_missing_deck');
+  const original = await read(initial.artifacts[0]);
+  const request = await workbench.call('sendAgentPrompt', {
+    sessionId: initial.sessionId,
+    mode: 'auto',
+    prompt: '把图表改成饼图。'
+  });
+  if (!request.ok || request.sessionId !== initial.sessionId) throw Error('inline_figures_wrong_chat');
+  const revised = await workbench.awaitTurn(initial.sessionId, {
+    after: initial.replyId,
+    executionId: request.executionId,
+    timeoutMs
+  });
+  if (!delivered(revised)) throw Error('inline_figures_missing_revision');
+  const readback = async (bytes, kind) => {
+    const deck = await contents(bytes);
+    const archive = await JSZip.loadAsync(bytes, { checkCRC32: true });
+    const charts = archive.file(/^ppt\/charts\/chart\d+\.xml$/u);
+    const books = archive.file(/^ppt\/embeddings\/.+\.xlsx$/u);
+    if (charts.length !== 1 || books.length !== 1 || deck.length !== 4) throw Error('inline_figures_members');
+    const parse = (text) => new DOMParser().parseFromString(text, 'application/xml');
+    const nodes = (xml, key) => Array.from(xml.getElementsByTagNameNS('*', key));
+    const chart = parse(await charts[0].async('string'));
+    const cache = (name) =>
+      nodes(nodes(chart, name)[0], 'v')
+        .map((n) => n.textContent)
+        .join('|');
+    const book = await JSZip.loadAsync(await books[0].async('nodebuffer'), { checkCRC32: true });
+    const sheet = parse(await book.file('xl/worksheets/sheet1.xml').async('string'));
+    const cells = nodes(sheet, 'c');
+    const column = (prefix) =>
+      cells
+        .filter((c) => c.getAttribute('r').startsWith(prefix))
+        .slice(1)
+        .map((c) => c.textContent)
+        .join('|');
+    const labels = '华东|华南|华北',
+      values = '120|85|95';
+    const overview = deck[1].paragraphs.join(' ');
+    return {
+      accurate:
+        deck[0].paragraphs[0] === '区域销售复盘' &&
+        /销售额合计\s*300\s*万元/u.test(overview) &&
+        /35\s*万元/u.test(overview) &&
+        /华东.*40%/u.test(overview) &&
+        /销售额.*万元/u.test(deck[2].paragraphs[0]) &&
+        deck[2].notes.includes('华南') &&
+        /建议/u.test(deck[3].paragraphs[0]) &&
+        deck[3].paragraphs.join('').includes('华南'),
+      editable:
+        nodes(chart, kind).length === 1 &&
+        (kind !== 'barChart' || nodes(chart, 'barDir')[0].getAttribute('val') === 'col') &&
+        cache('cat') === labels &&
+        cache('val') === values &&
+        !nodes(sheet, 'f').length &&
+        column('A') === labels &&
+        column('B') === values &&
+        cells.filter((c) => c.getAttribute('t') === 'n').length === 3
+    };
+  };
+  const a = await readback(original, 'barChart');
+  const b = await readback(await read(revised.artifacts[0]), 'pieChart');
+  return {
+    inlineFigureTotals: a.accurate && b.accurate,
+    inlineFigureWorkbook: a.editable && b.editable,
+    inlineFigureRevision:
+      initial.artifacts[0] !== revised.artifacts[0] && original.equals(await read(initial.artifacts[0]))
+  };
+}
+
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
@@ -794,6 +877,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const merged = await verifyMergedTable(workbench, read, timeoutMs);
   const natural = await verifyNaturalEdit(workbench, read, timeoutMs);
   const topicReply = await verifyTopicReply(workbench, read, timeoutMs);
+  const figures = await verifyInlineFigures(workbench, read, timeoutMs);
   const after = fixture.counts();
   const titleChanged = expected[1].paragraphs[0] !== title;
   expected[1].paragraphs[0] = title;
@@ -808,6 +892,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       ...merged,
       ...natural,
       ...topicReply,
+      ...figures,
       formulaChartVerified: formula.verified,
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),

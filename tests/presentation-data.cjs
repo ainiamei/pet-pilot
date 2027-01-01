@@ -40,6 +40,220 @@ module.exports = ({
   const query = '把附件 Excel 做成 4 页可编辑的 PPT，标题为「经营指标」，用折线图展示趋势，不联网。';
   const workbook = () => buildWorkbook([{ name: '月度数据', rows }]);
 
+  const figuresRequest =
+    '给管理层做一份 4 页的区域销售复盘 PPT，包含可编辑柱状图、总销售额和行动建议。各区销售额：华东 120 万元，华南 85 万元，华北 95 万元。';
+  test('6. spoken category figures become an editable presentation with a checked sum and scoped recommendations', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const result = (await task.run('auto', figuresRequest)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.deepEqual(
+      result.toolCalls.map((c) => c.name),
+      ['export_office_document']
+    );
+    assert.equal(result.usage?.totalTokens ?? 0, 0);
+    const file = result.artifacts[0];
+    const bytes = fs.readFileSync(file);
+    const { slides } = await readPresentation(file, bytes);
+    assert.equal(slides.length, 4);
+    assert.match(slides[0].paragraphs[0], /区域销售复盘/);
+    assert.match(slides[1].paragraphs.join(' '), /销售额.*300\s*万元/);
+    assert.match(slides[1].paragraphs.join(' '), /35\s*万元/);
+    assert.match(slides[1].paragraphs.join(' '), /华东.*40%/);
+    assert.deepEqual(slides[2].chart.labels, ['华东', '华南', '华北']);
+    assert.deepEqual(slides[2].chart.values, [120, 85, 95]);
+    assert.equal(slides[2].chart.kind, 'column');
+    assert.match(slides[2].chart.name, /销售额.*万元/);
+    assert.match(slides[2].notes, /华南.*85/);
+    assert.match(slides[3].paragraphs[0], /建议/);
+    assert.match(slides[3].paragraphs.join(' '), /华南/);
+    const again = orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(task.session)) });
+    const revised = (await again.run('auto', '把图表改成饼图')).messages.at(-1);
+    assert.equal(revised.runStatus, 'completed', revised.content);
+    assert(fs.readFileSync(file).equals(bytes));
+    const updated = await readPresentation(revised.artifacts[0], fs.readFileSync(revised.artifacts[0]));
+    assert.equal(updated.slides[2].chart.kind, 'pie');
+    assert.deepEqual(updated.slides[2].chart.values, [120, 85, 95]);
+    assert.match(updated.slides[1].paragraphs.join(' '), /300\s*万元/);
+    const session = JSON.parse(JSON.stringify(task.session));
+    session.messages[0].content = figuresRequest.replace('120', '180');
+    const stale = (
+      await orchestrate(browser, [], { workspace, session }).run('auto', '改成折线图')
+    ).messages.at(-1);
+    assert.match(stale.content, /原表/);
+    assert(!stale.artifacts?.length);
+  });
+  test('6. inline data supports decimals, shared units, signed quantities, chronology and percentage points', async ({
+    browser
+  }) => {
+    for (const [request, labels, values, kind, expected] of [
+      [
+        '做一份3页的出货复盘PPT，画折线图并计算合计。月度出货量（吨）：1月 0.1，2月 0.2，3月 0.3。',
+        ['1月', '2月', '3月'],
+        [0.1, 0.2, 0.3],
+        'line',
+        /0\.6\s*吨/
+      ],
+      [
+        '制作 3 页的测试汇报 PPT，用柱形图。通过率：组甲 85.5%，组乙 90.1%，组丙 75.3%。',
+        ['组甲', '组乙', '组丙'],
+        [0.855, 0.901, 0.753],
+        'column',
+        /14\.8\s*个百分点/
+      ],
+      [
+        '给团队做一份 3 页的成本分析 PPT，用柱状图，列出合计。结余：甲组-14.2元，乙组12.1元，丙组6.1元。',
+        ['甲组', '乙组', '丙组'],
+        [-14.2, 12.1, 6.1],
+        'column',
+        /4(?:\.0)?\s*元/
+      ],
+      [
+        '做成两页活动报告 PPT，使用饼图。报名人数：线上36人、现场24人。',
+        ['线上', '现场'],
+        [36, 24],
+        'pie',
+        /报名人数/
+      ]
+    ]) {
+      const task = orchestrate(browser, [], { workspace: folder() });
+      const result = (await task.run('auto', request)).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', request + result.content);
+      const file = result.artifacts[0];
+      const { slides } = await readPresentation(file, fs.readFileSync(file));
+      const series = slides.find((s) => s.chart)?.chart;
+      assert.equal(series.kind, kind);
+      assert.deepEqual(series.labels, labels);
+      assert.deepEqual(series.values, values);
+      assert.match(slides.flatMap((s) => s.paragraphs).join(' '), expected);
+    }
+  });
+  test('6. incomplete, conflicting and non-additive values are not silently charted or sent to a writer', async ({
+    browser
+  }) => {
+    for (const [data, issue] of [
+      ['销售额：华东120万元，华南80元', /单位/],
+      ['销售额：华东120，华南80万元', /单位/],
+      ['销售额：华东120万元，华南待确认', /数值/],
+      ['销售额：甲 01元，乙 20元', /数值/],
+      ['销售额：甲 1e3元，乙 20元', /数值/],
+      ['销售额：甲 12345678901234元，乙 1元', /数值/],
+      ['销售额：华东120，华南80，合计200', /汇总/],
+      ['销售额：华东120，华东80', /重复|唯一/],
+      ['转化率：华东80%，华南70%', /相加|求和|合计/],
+      ['库存余额：1月38件，2月29件', /相加|求和|合计/]
+    ]) {
+      const workspace = folder();
+      const task = orchestrate(browser, [], { workspace });
+      const result = (await task.run('auto', '做一个三页PPT，包含柱状图和合计。' + data + '。')).messages.at(
+        -1
+      );
+      assert.notEqual(result.runStatus, 'completed', data);
+      assert.match(result.content, issue, data + result.content);
+      assert(!result.toolCalls?.length);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+    const wrongMetric = orchestrate(browser, [], { workspace: folder() });
+    const conflict = (
+      await wrongMetric.run('auto', figuresRequest.replace('各区销售额', '各区成本'))
+    ).messages.at(-1);
+    assert.match(conflict.content, /核对指标/);
+    assert(!conflict.artifacts?.length);
+    const req = { outputs: [], effects: [], preserve: [], minimumOutputs: 0 };
+    for (const other of [
+      '另存为PDF',
+      '并发给主管',
+      '同时生成Excel',
+      '预测下个月销售额',
+      '把表格上传',
+      '不要制作文件',
+      '只写大纲'
+    ]) {
+      const prompt = figuresRequest.replace('行动建议', '行动建议，' + other);
+      assert.equal(presentationRequest(prompt, req), undefined, prompt);
+    }
+    assert.equal(presentationRequest(figuresRequest + '再发给主管。', req), undefined);
+  });
+  test('6. inline values may precede an offline request without dropping signs or merging identifiers and numbers', async ({
+    browser
+  }) => {
+    for (const [prompt, labels, values, pattern] of [
+      [
+        '给团队做一份3页的采购分析PPT，画柱形图。采购量：华为 60 台、联想 20 台。',
+        ['华为', '联想'],
+        [60, 20],
+        /40\s*台/
+      ],
+      [
+        '报名人数：北站 1,530 人、南站 1,120 人。离线制作 3 页的报名复盘 PPT，用柱状图，列出总人数。',
+        ['北站', '南站'],
+        [1530, 1120],
+        /2650\s*人/
+      ],
+      [
+        '请做一个三页PPT，画折线图，不要联网。营收分别为1月12.30万、2月8.05万、3月11万。',
+        ['1月', '2月', '3月'],
+        [12.3, 8.05, 11],
+        /4\.25\s*万/
+      ],
+      [
+        '做一份 3 页的成本分析 PPT，用柱状图，计算总成本。成本（元）：A1:12.30，A2:-1.05，B2:0.10。',
+        ['A1', 'A2', 'B2'],
+        [12.3, -1.05, 0.1],
+        /11\.35\s*元/
+      ]
+    ]) {
+      const task = orchestrate(browser, [], { workspace: folder() });
+      const reply = (await task.run('auto', prompt)).messages.at(-1);
+      assert.equal(reply.runStatus, 'completed', prompt + reply.content);
+      const file = reply.artifacts[0];
+      const { slides } = await readPresentation(file, fs.readFileSync(file));
+      const series = slides.find((s) => s.chart)?.chart;
+      assert.equal(slides.length, 3);
+      assert(!/^[三3]页/u.test(slides[0].paragraphs[0]));
+      assert.deepEqual(series.labels, labels);
+      assert.deepEqual(series.values, values);
+      assert.match(slides.flatMap((s) => s.paragraphs).join(' '), pattern);
+    }
+  });
+  test('6. imported and pasted tables share the same checked totals and recompute after a window edit', async ({
+    browser
+  }) => {
+    for (const attached of [true, false]) {
+      const workspace = folder();
+      const task = orchestrate(browser, [], { workspace });
+      const file = path.join(folder(), '出货.xlsx');
+      const rows = [
+        ['月份', '出货量（箱）'],
+        ['1月', '10'],
+        ['2月', '45'],
+        ['3月', '25']
+      ];
+      fs.writeFileSync(file, await buildWorkbook([{ name: '出货', rows }]));
+      const command = '做一份 4 页的出货复盘 PPT，画折线图，计算合计，并给出行动建议。';
+      const first = attached
+        ? await ask(task, file, '根据附件' + command)
+        : (
+            await task.run('auto', command + '\n|月份|出货量（箱）|\n|---|---|\n|1月|10|\n|2月|45|\n|3月|25|')
+          ).messages.at(-1);
+      assert.equal(first.runStatus, 'completed', first.content);
+      const verify = async (msg, values, sum) => {
+        const file = msg.artifacts[0];
+        const { slides } = await readPresentation(file, fs.readFileSync(file));
+        assert.equal(slides.length, 4);
+        assert.match(slides[1].paragraphs.join(' '), sum);
+        assert.deepEqual(slides[2].chart.values, values);
+        assert.match(slides[3].paragraphs[0], /建议/);
+      };
+      await verify(first, [10, 45, 25], /80\s*箱/);
+      const next = orchestrate(browser, [], { workspace, session: JSON.parse(JSON.stringify(task.session)) });
+      const again = (await next.run('auto', '只看最后两个月')).messages.at(-1);
+      assert.equal(again.runStatus, 'completed', again.content);
+      await verify(again, [45, 25], /70\s*箱/);
+    }
+  });
   test('6. chart revisions stop before publication if the source or the earlier deck changes', async ({
     browser
   }) => {

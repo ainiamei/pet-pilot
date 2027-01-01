@@ -36,7 +36,7 @@ export function rememberChart(
       origin = { messageId, version };
     }
   }
-  return { origin, chart, sheet, selection, window, locks, title, pages };
+  return { origin, chart, sheet, selection, window, locks, title, pages, review: materials.request.review };
 }
 
 interface Edit {
@@ -131,6 +131,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
     const sources: SourceRequest = {
       files: [],
       chart: edit.chart ?? chart,
+      review: prior.review,
       sheet,
       selection: edit.metrics ? { ...selection, metrics: edit.metrics } : selection,
       window: edit.window === null ? undefined : (edit.window ?? window),
@@ -154,9 +155,11 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       sources.files = [path.resolve(file)];
     } else {
       if (message.role !== origin.role) throw Error(stale);
-      const body = message.role === 'user' ? chatTableInput(message.content)?.chat : answerTable(message);
+      const input = message.role === 'user' ? chatTableInput(message.content) : undefined;
+      const body = message.role === 'user' ? input?.chat : answerTable(message);
       if (typeof body !== 'string' || digest(body) !== origin.digest) throw Error(stale);
       sources.chat = message.role === 'user' ? body : message;
+      sources.figures = input?.figures;
     }
     return { prompt, current: false, query: undefined, file: undefined, count: prior.pages, sources };
   };

@@ -18,6 +18,7 @@ export interface ChartSource {
     | { messageId: string; version: FileVersionGuard }
     | { messageId: string; digest: string; role: 'user' | 'assistant' };
   chart: SlideSeries['kind'] | 'auto';
+  review?: { total: boolean; actions: boolean; requested?: string };
   sheet?: string;
   selection?: ChartSelection;
   window?: ChartWindow;

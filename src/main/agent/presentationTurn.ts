@@ -8,6 +8,7 @@ import { tableSource as answerTable } from './chatTableExport';
 import { presentationLines } from '../export/presentationLines';
 import { markdownTables } from '../export/markdownTables';
 import { chatTableInput, documentInputs, PresentationSources } from './presentationSources';
+import { figureSheet } from './inlineFigures';
 import { chartOutline } from './presentationTables';
 import { outlineDocuments } from './presentationOutline';
 import { containsMemorySecret } from '../memory/memoryEngine';
@@ -258,7 +259,8 @@ export function presentationRequest(
   const data = attachments.length ? undefined : chatTableInput(prompt, previous);
   const input = (data?.command ?? prompt).normalize('NFKC').trim();
   if (input.length > 1800 || !presentation.test(input)) return;
-  const material = attachments.length || data ? documentInputs(input, attachments, data?.chat) : undefined;
+  const material =
+    attachments.length || data ? documentInputs(input, attachments, data?.chat, data?.figures) : undefined;
   if ((attachments.length || data) && !material) return;
   const text = material?.command ?? input;
   if (
@@ -880,19 +882,21 @@ export class PresentationTurn {
       materials.verify();
       if (materials.request.chart) {
         progress('正在按原始表格核对分类、数值和单位…');
-        const chat = materials.request.chat;
-        const tables = chat
-          ? [
-              {
-                name: materials.request.revision
-                  ? '原始对话表格'
-                  : typeof chat === 'string'
-                    ? '本条消息'
-                    : '上一条回复',
-                tables: markdownTables(typeof chat === 'string' ? chat : answerTable(chat))
-              }
-            ]
-          : materials.tables;
+        const { chat, figures } = materials.request;
+        const tables = figures
+          ? [{ name: '用户提供的数据', tables: [figureSheet(figures)] }]
+          : chat
+            ? [
+                {
+                  name: materials.request.revision
+                    ? '原始对话表格'
+                    : typeof chat === 'string'
+                      ? '本条消息'
+                      : '上一条回复',
+                  tables: markdownTables(typeof chat === 'string' ? chat : answerTable(chat))
+                }
+              ]
+            : materials.tables;
         const draft = chartOutline(tables, materials.request, count);
         materials.singleTable = tables.length === 1 && tables[0].tables.length === 1;
         this.pages = draft.slides.length + 1;
@@ -911,7 +915,7 @@ export class PresentationTurn {
         progress('正在写入图表，逐项核对内嵌 Excel 数据…');
         return presentationCall('export_office_document', {
           title: draft.title,
-          subtitle: charts + ' 张图表  /  ' + draft.points + ' 个数据点',
+          subtitle: draft.subtitle ?? charts + ' 张图表  /  ' + draft.points + ' 个数据点',
           slides: draft.slides.map(({ title, bullets, source, notes }) => ({
             title,
             bullets,

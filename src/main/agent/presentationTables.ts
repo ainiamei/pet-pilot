@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { SlideSeries } from '../../shared/presentation';
+import { figureReport } from './inlineFigures';
 import { chartValue } from '../../shared/slideSeries';
 import { markdownTables } from '../export/markdownTables';
 import { classifyWorkbookCell, type WorkbookSheet } from '../export/spreadsheetWorkbook';
@@ -209,7 +210,13 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
   });
   let chartPages = allocations.reduce((n, parts) => n + parts, 0);
   if (chartPages > 31) throw Error('表格超过 31 页图表容量，请缩小制图范围。');
-  if (metrics.length <= 5 && (count === undefined ? metrics.length > 1 : count > chartPages + 1)) {
+  if (request.review && metrics.length !== 1)
+    throw Error('请指定一个需要分析的指标，避免把不同列的数值合并。');
+  const report = request.review
+    ? figureReport(request.review, metrics[0].series, chartPages, metrics[0].source, count)
+    : undefined;
+  if (report) slides.push(...report.before);
+  else if (metrics.length <= 5 && (count === undefined ? metrics.length > 1 : count > chartPages + 1)) {
     const bullets = metrics.map(({ series, time }) => {
       if (time) {
         const { labels, values, format } = series;
@@ -240,7 +247,7 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
       });
   }
   // Split the densest series first, retaining at least two comparable categories on every page.
-  while (count !== undefined && chartPages + slides.length + 1 < count) {
+  while (count !== undefined && chartPages + slides.length + (report?.after.length ?? 0) + 1 < count) {
     const weights = metrics.map(({ series }, i) =>
       series.kind === 'pie' || series.values.length < 2 * (allocations[i] + 1)
         ? 0
@@ -286,6 +293,7 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
       });
     }
   }
+  if (report) slides.push(...report.after);
   const points = metrics.reduce((total, m) => total + m.series.values.length, 0);
   if (!slides.length || slides.length > 31 || (count !== undefined && count !== slides.length + 1))
     throw Error('完整呈现原表需要 ' + (slides.length + 1) + ' 页（含封面），请调整页数或数据范围。');
@@ -301,16 +309,16 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
   if (request.locks.some((lock) => !visible.some((line) => line.includes(lock))))
     throw Error('原表中未找到指定保留的内容，请核对附件。');
   const recalculated = metrics.reduce((n, m) => n + m.recalculated.filter(Boolean).length, 0);
-  let selectionSummary = '';
+  let selectionSummary = report?.total ? report.total + '。' : '';
   if (request.selection || request.window) {
     const { category, firstRow, series } = metrics[0];
     const span = (column: string) => column + firstRow + ':' + column + (firstRow + series.labels.length - 1);
-    selectionSummary =
+    selectionSummary +=
       '已选 ' +
       span(category) +
       ' 作为分类，指标取自 ' +
       metrics.map((m) => span(m.column)).join('、') +
       '。';
   }
-  return { title, slides, points, recalculated, selectionSummary };
+  return { title, slides, points, recalculated, selectionSummary, subtitle: report?.subtitle };
 }
