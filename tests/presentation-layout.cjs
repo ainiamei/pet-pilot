@@ -865,7 +865,7 @@ module.exports = ({
           assert.deepEqual(fs.readdirSync(workspace), []);
           assert.match(messages.at(-1).content, /只重写第 5 页.*频率/);
           return [
-            '## 常见问题',
+            '## 原定标题：常见问题',
             ...items[3].slice(1).map((line) => '- ' + line),
             '> 每月执行一次核验。'
           ].join('\n');
@@ -882,7 +882,7 @@ module.exports = ({
     const [file] = result.artifacts;
     const doc = await readPresentation(file, fs.readFileSync(file));
     assert.equal(doc.slides.length, 5);
-    assert.doesNotMatch(JSON.stringify(doc.slides), /每周|每月|本周|下月/);
+    assert.doesNotMatch(JSON.stringify(doc.slides), /原定标题|每周|每月|本周|下月/);
     assert.deepEqual(
       doc.slides.slice(1).map((page) => page.paragraphs.slice(0, 3)),
       items.map((row) => row.slice(0, 3))

@@ -542,7 +542,12 @@ function pageRepair(candidate: string, sections: string[], problem: PageIssue) {
   return {
     request: '只重写第 ' + (slot + 1) + ' 页「' + title + '」。' + problem.message,
     merge(response: string) {
-      const page = draftText(response);
+      // Strip an echoed field label only when the remainder is exactly the
+      // expected heading. Never relabel an unrelated page as the requested one.
+      const page = draftText(response).replace(
+        /^##[ \t]+(?:原定标题|原标题|页面标题|标题)[ \t]*[:：][ \t]*(.+)$/gmu,
+        (line, heading: string) => (heading.trim() === title ? '## ' + title : line)
+      );
       if (targeted) {
         // Even if the model regenerates an entire deck, only take the requested page.
         const choices = page
@@ -1089,7 +1094,7 @@ export class PresentationTurn {
         : '') +
       (conclusion ? '\n' + conclusion : '');
     const revision =
-      '你是演示文稿编辑。检查意见不属于正文，直接给出修订后的内容。仅输出一页 Markdown。第一行 ## 原定标题，然后三行 - 要点，最后一行 > 演讲备注。不要封面、其他页面、链接或工具调用。只用原题给出的事实，讲方法和条件，不能编造数字、时限、结果，不得建议破坏性测试。';
+      '你是演示文稿编辑。检查意见不属于正文，直接给出修订后的内容。仅输出一页 Markdown。第一行用 ## 和空格开头，后面仅写指定的标题文字。然后三行 - 要点，最后一行 > 演讲备注。不要封面、其他页面、链接或工具调用。只用原题给出的事实，讲方法和条件，不能编造数字、时限、结果，不得建议破坏性测试。';
     const editorial = [instructions, revision, noteInstructions];
     let issue = '';
     let repair: ReturnType<typeof pageRepair>;
