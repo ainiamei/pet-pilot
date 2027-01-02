@@ -9,6 +9,49 @@ export interface Draft {
   slides: Slide[];
 }
 
+/** Read just the prefix of each streamed line. Never publish unverified model
+ * output or interpret an in-progress page as a completed deliverable. */
+function lineProgress(report: (line: string) => string | undefined, progress: (text: string) => void) {
+  let prefix = '';
+  let seen = false;
+  return (delta: string) => {
+    let status: string | undefined;
+    for (const [i, line] of delta.split('\n').entries()) {
+      if (i) {
+        prefix = '';
+        seen = false;
+      }
+      if (seen || prefix.length >= 96) continue;
+      prefix += line.slice(0, 96 - prefix.length);
+      const next = report(prefix);
+      if (next) {
+        status = next;
+        seen = true;
+      }
+    }
+    if (status) progress(status);
+  };
+}
+
+export function draftProgress(progress: (text: string) => void, total?: number) {
+  let page = 0;
+  return lineProgress((line) => {
+    if (page >= (total ?? 33)) return;
+    if (page === 0 ? !/^#[ \t]+\S/u.test(line) : !/^##[ \t]+\S/u.test(line)) return;
+    page++;
+    return '正在撰写第 ' + page + (total ? '/' + total : '') + ' 页' + (page === 1 ? '（封面）' : '') + '…';
+  }, progress);
+}
+
+export function narrationProgress(progress: (text: string) => void, pages: Iterable<number>, label: string) {
+  const pending = new Set(pages);
+  return lineProgress((line) => {
+    const match = /^\s*>?\s*(?:第\s*)?(\d{1,2})\s*页?\s*[：:、.]\s*\S/u.exec(line);
+    if (!match || !pending.delete(Number(match[1]))) return;
+    return '正在撰写第 ' + Number(match[1]) + ' 页' + label + '…';
+  }, progress);
+}
+
 /** Constrain only the shape of a local draft. No user text enters the grammar.
  * Count includes the cover of a full draft. Repairs contain only body pages. */
 export function localDraftGrammar(count: number, repair = false) {
@@ -245,6 +288,14 @@ function readNotes(content: string, targets: NoteTarget[]) {
 /** Keep the unannotated draft so each review adds source metadata exactly once. */
 export class MissingNotes extends Error {
   readonly request: string;
+
+  progress(report: (text: string) => void) {
+    return narrationProgress(
+      report,
+      this.targets.map((target) => target.number),
+      '备注'
+    );
+  }
 
   constructor(
     private readonly original: Draft,

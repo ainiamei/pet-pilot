@@ -24,6 +24,7 @@ import { isModelInterruption } from './modelTransport';
 import { isPoisonedSerpResult } from './tools/webSearchTool';
 import {
   draftText,
+  draftProgress,
   localDraftGrammar,
   ListFormatError,
   MissingNotes,
@@ -46,7 +47,8 @@ interface Reference {
 export type PresentationWriter = (
   instructions: string,
   prompt: string,
-  localGrammar?: string
+  localGrammar?: string,
+  onText?: (delta: string) => void
 ) => Promise<LLMStreamResult | undefined>;
 
 const write =
@@ -485,20 +487,23 @@ const canonical = (value: string) =>
     .replace(/[\s\p{P}]/gu, '');
 
 /** Reject repeated substance even when headings and punctuation have changed. */
-function reviewContent(slides: Slide[]) {
-  const previous: Set<string>[] = [];
+function reviewContent(slides: Slide[], repairs?: PageIssue[]) {
+  const previous = new Map<number, Set<string>>();
+  const excluded = new Set(repairs?.map((item) => item.index));
   for (const [index, page] of slides.entries()) {
-    const position = '第 ' + (index + 2) + ' 页';
+    if (excluded.has(index)) continue;
     const points = new Set(page.bullets.map(canonical));
-    if (points.size !== page.bullets.length) throw Error(position + '有重复要点，请补充不同的事实或做法。');
-    for (const [i, seen] of previous.entries()) {
+    let issue = points.size !== page.bullets.length ? '有重复要点，请补充不同的事实或做法。' : '';
+    for (const [i, seen] of previous) {
       const shared = [...points].filter((point) => point.length >= 4 && seen.has(point)).length;
-      if (shared >= 2 && shared * 3 >= 2 * Math.max(points.size, seen.size))
-        throw Error(
-          position + '与第 ' + (i + 2) + ' 页的正文重复。保留前页，后页改用实际示例、核对办法或例外情况。'
-        );
+      if (shared >= 2 && shared * 3 >= 2 * Math.max(points.size, seen.size)) {
+        issue = '与第 ' + (i + 2) + ' 页的正文重复。保留前页，后页改用实际示例、核对办法或例外情况。';
+        break;
+      }
     }
-    previous.push(points);
+    if (!issue) previous.set(index, points);
+    else if (repairs) repairs.push(new PageIssue(index, issue));
+    else throw Error('第 ' + (index + 2) + ' 页' + issue);
   }
 }
 
@@ -555,6 +560,18 @@ function inventedSchedule(line: string, evidence: string) {
   const recurring =
     /(?:每(?:隔?[一二两三四五六七八九十\d]+个?)?(?:天|日|周|月|季|年)(?:(?:最后|第)[一二三四五\d](?:周|天|日)|初|末)?|(?:本|下)(?:周|月|季度)(?!安排$)(?:内|初|末|底)?)(?=.{0,6}(?:执行|检查|核验|完成|进行|组织|启动|安排|更新|至少|备份|测试|召开|清点|盘点|汇总|回访|复盘))/gu;
   return line.match(recurring)?.some((period) => !evidence.includes(period));
+}
+
+// A freestanding topic like "每周复盘方法" can keep its subject without
+// turning an invented cadence into a requirement. Never edit prose, dates,
+// quantities or quoted/assigned headings. The result still goes through
+// duplicate, coverage and fact checks along with all other pages.
+function neutralHeadings(text: string, prompt: string) {
+  if (/逐字|原样|原文|保留|排期|频率|周期|计划表|日程|时间表|verbatim/iu.test(prompt)) return text;
+  return text.replace(
+    /^(##[ \t]+)(每[天日周月季年])的?((?:检查|核验|复盘|盘点|汇总|回访|备份|测试|清点|更新)(?:方法|机制|要点|流程|技巧|步骤|清单|策略|建议|实践|与调整|与改进|和调整|和改进))([ \t]*)$/gmu,
+    (full, prefix, period, subject, space) => (prompt.includes(period) ? full : prefix + subject + space)
+  );
 }
 
 /** Only bind an explicit enumeration when each item fits one body page.
@@ -894,11 +911,12 @@ function reviewDraft(
     const deadline = (line: string) => unsupportedDeadline(line, evidence);
     if (recover) page.bullets = page.bullets.filter((line) => !deadline(line));
     if ((requireNotes || recover) && page.notes && deadline(page.notes)) delete page.notes;
-    if ([title, page.title, ...page.bullets, page.notes ?? ''].some(deadline))
-      throw new PageIssue(
-        index,
-        '出现无依据的时限，请改为说明在什么条件下开始或结束，不得自行规定天数或截止时间。'
-      );
+    const periodProblems: string[] = [];
+    if ([title, page.title, ...page.bullets, page.notes ?? ''].some(deadline)) {
+      const reason = '出现无依据的时限，请改为说明在什么条件下开始或结束，不得自行规定天数或截止时间。';
+      if (deadline(title) || deadline(page.title)) throw Error('标题' + reason);
+      periodProblems.push(reason);
+    }
     // Distinguish a proposed schedule requested by the user from an invented obligation.
     if (!/排期|频率|周期安排|计划表|日程|时间表/u.test(prompt)) {
       const invented = (line: string) => inventedSchedule(line, evidence);
@@ -908,11 +926,11 @@ function reviewDraft(
         page.bullets = page.bullets.filter((line) => !invented(line));
         if (page.notes && invented(page.notes)) delete page.notes;
       }
-      if ([title, page.title, ...page.bullets, page.notes ?? ''].some(invented))
-        throw new PageIssue(
-          index,
-          '自行设定了执行频率或日期，请改为说明具体做法和可观察的结果，不要编造制度或考核条件。'
-        );
+      if ([title, page.title, ...page.bullets, page.notes ?? ''].some(invented)) {
+        const reason = '自行设定了执行频率或日期，请改为说明具体做法和可观察的结果，不要编造制度或考核条件。';
+        if (invented(title) || invented(page.title)) throw Error('标题' + reason);
+        periodProblems.push(reason);
+      }
     }
     const basis = normalized(evidence);
     const supported = new Set(quantitativeClaims(evidence));
@@ -965,6 +983,15 @@ function reviewDraft(
     const context = { heading: page.title, sourceFigures };
     const titleIssue = facts.check(page.title, context);
     if (titleIssue) throw Error('第 ' + (index + 2) + ' 页标题与原始数据不符。' + titleIssue);
+    // Collect body defects across the whole draft. Pin only unambiguous,
+    // verified headings; repairs without the research evidence cannot stand in for it.
+    if (periodProblems.length) {
+      const problem = new PageIssue(index, periodProblems.join(''));
+      if (sources.length || !page.title || page.title.length > 52 || destructiveTest(page.title))
+        throw problem;
+      ungrounded.push(problem);
+      continue;
+    }
     for (const line of page.bullets) {
       const issue = facts.check(line, context);
       if (issue) throw new FactIssue(index, '与原始数据不符。' + issue);
@@ -1030,12 +1057,20 @@ function reviewDraft(
       0
     );
     if (!page.title || page.title.length > 52) throw new PageIssue(index, '需要一个不超过 52 字的标题。');
-    if (page.bullets.length < 2)
-      throw new PageIssue(index, '去掉无依据的数据或结论后不足两条。请写出做法、适用条件和核对办法。');
-    if (page.bullets.length > 5 || lines > 9)
-      throw new PageIssue(index, '文字过多。请精简为三条，每条不超过 36 字。');
-    if (page.bullets.some((b) => b.length < 4))
-      throw new PageIssue(index, '有过短的要点，请把关键词展开成完整短句。');
+    const density =
+      page.bullets.length < 2
+        ? '去掉无依据的数据或结论后不足两条。请写出做法、适用条件和核对办法。'
+        : page.bullets.length > 5 || lines > 9
+          ? '文字过多。请精简为三条，每条不超过 36 字。'
+          : page.bullets.some((b) => b.length < 4)
+            ? '有过短的要点，请把关键词展开成完整短句。'
+            : undefined;
+    if (density) {
+      const problem = new PageIssue(index, density);
+      if (sources.length) throw problem;
+      ungrounded.push(problem);
+      continue;
+    }
     const subject = sections[index];
     if (
       subject &&
@@ -1068,8 +1103,9 @@ function reviewDraft(
         .filter(Boolean)
         .join('\n');
   }
-  if (ungrounded.length) throw new PageIssues(ungrounded);
-  reviewContent(slides);
+  if (!sources.length && !canGroup) reviewContent(slides, ungrounded);
+  else if (!ungrounded.length) reviewContent(slides);
+  if (ungrounded.length) throw new PageIssues(ungrounded.sort((a, b) => a.index - b.index));
   if (canGroup) {
     fitAdjacentSections(slides, prompt);
     reviewContent(slides);
@@ -1424,14 +1460,18 @@ export class PresentationTurn {
       progress(
         noteRepair
           ? '正在补写缺失的演讲备注…'
-          : issue
-            ? '正在修正幻灯片内容，第 ' + (attempt + 1) + ' 次生成…'
-            : '正在撰写逐页内容和演讲备注…'
+          : repair
+            ? repair.issues.length > 8
+              ? '正在修订 ' + repair.issues.length + ' 页内容…'
+              : '正在修订第 ' + repair.issues.map((item) => item.index + 2).join('、') + ' 页，保留其他页面…'
+            : issue
+              ? '正在修正幻灯片内容，第 ' + (attempt + 1) + ' 次生成…'
+              : '正在撰写逐页内容和演讲备注…'
       );
       let result;
       try {
         result = noteRepair
-          ? await ask(noteInstructions, noteRepair.request)
+          ? await ask(noteInstructions, noteRepair.request, undefined, noteRepair.progress(progress))
           : repair
             ? await ask(
                 repair.issues.some((problem) => problem instanceof ActionExampleIssue)
@@ -1443,7 +1483,8 @@ export class PresentationTurn {
             : await ask(
                 instructions,
                 material + examplePlan + (issue ? '\n上次检查发现问题，请重新输出完整文稿。' + issue : ''),
-                grammar
+                grammar,
+                draftProgress(progress, pageTarget)
               );
       } catch (error) {
         if (
@@ -1459,6 +1500,7 @@ export class PresentationTurn {
       let draft: Draft;
       let parsed: Draft | undefined;
       let candidate = repair ? repair.merge(result.content) : result.content;
+      if (regularOutline && !agenda.length && !noteRepair) candidate = neutralHeadings(candidate, prompt);
       try {
         if (result.toolCalls.length) throw Error('请直接撰写正文，禁止调用工具。');
         parsed = noteRepair ? noteRepair.merge(candidate) : readDraft(candidate, prompt);

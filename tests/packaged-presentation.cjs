@@ -1680,11 +1680,29 @@ async function verifyMetricReview(workbench, read, timeoutMs) {
 async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
   const before = fixture.counts();
   const prompt = '为新员工制作一份 6 页的仓库盘点培训 PPT，说明盘点前准备、异常处理和复核。';
-  const initial = await sendFromComposer(
-    { ...workbench, awaitTurn: (id, options) => workbench.awaitTurn(id, { ...options, timeoutMs }) },
-    prompt,
-    'auto'
-  );
+  // Sample the visible chat status while the bundled writer is running. A
+  // final file, a main-process event, or the elapsed timer alone is not enough.
+  const draftPages = new Set();
+  const awaitDraft = async (id, options) => {
+    let running = true;
+    const receipt = workbench.awaitTurn(id, { ...options, timeoutMs }).finally(() => {
+      running = false;
+    });
+    const observe = async () => {
+      while (running && draftPages.size < 2) {
+        const page = await workbench.evaluate(`(() => {
+          const el = document.querySelector('.turn-progress .response-status[role="status"]');
+          if (!el?.getClientRects().length || !el.checkVisibility({opacityProperty:true,visibilityProperty:true})) return 0;
+          return Number(/正在撰写第 ([2-6])[/]6 页/.exec(el.textContent)?.[1] || 0);
+        })()`);
+        if (page && running) draftPages.add(page);
+        if (running) await new Promise((resolve) => setTimeout(resolve, 160));
+      }
+    };
+    const [reply] = await Promise.all([receipt, observe()]);
+    return reply;
+  };
+  const initial = await sendFromComposer({ ...workbench, awaitTurn: awaitDraft }, prompt, 'auto');
   const read = (file) => artifact(workbench.workspace, file, 12 * 1024 * 1024);
   const original = initial.artifacts[0];
   const bytes = await read(original);
@@ -1804,6 +1822,7 @@ async function verifyPresentation({ workbench, fixture, artifact, timeoutMs }) {
       repeatedDeckPreserved:
         repeat.verified && formula.file !== repeat.file && formula.bytes.equals(await read(formula.file)),
       selectedBundled: initial.bundled && initial.status === 'completed',
+      visibleDraftProgress: draftPages.size >= 2,
       singleExport:
         initial.artifacts.length === 1 &&
         initial.calls.length === 1 &&

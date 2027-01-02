@@ -13,7 +13,13 @@ test('presentation acceptance loads on both platforms and requires original and 
   const { verifyPresentation } = require('./packaged-presentation.cjs');
   assert.equal(typeof verifyPresentation, 'function');
   const required = requiredEvidence['bundled-presentation'];
-  for (const field of ['briefChoiceRetention', 'briefDualDelivery', 'briefDualRevision', 'chartDualRevision'])
+  for (const field of [
+    'visibleDraftProgress',
+    'briefChoiceRetention',
+    'briefDualDelivery',
+    'briefDualRevision',
+    'chartDualRevision'
+  ])
     assert(required.includes(field), field);
 });
 

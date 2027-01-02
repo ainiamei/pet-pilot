@@ -49,6 +49,171 @@ module.exports = ({
   readPresentation
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'composition-'));
+  test('6. targeted draft review batches duplicate pages and thin content without touching earlier material', async ({
+    browser
+  }) => {
+    const first = pages.map((row) => [...row]);
+    first[2] = [first[2][0], ...pages[0].slice(1).reverse()];
+    first[4] = [first[4][0], first[4][1], '做。'];
+    const task = orchestrate(
+      browser,
+      [
+        draft(first),
+        (messages) => {
+          const job = messages.at(-1).content;
+          assert.match(job, /只重写第 4 页.*与第 2 页的正文重复.*第 6 页.*过短/su);
+          const parts = draft().split(/(?=^## )/mu);
+          return parts[5] + '\n' + parts[3];
+        }
+      ],
+      { workspace: folder() }
+    );
+    const result = (await task.run('auto', prompt)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const [file] = result.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.deepEqual(
+      slides.slice(1).map((page) => page.paragraphs.slice(0, -1)),
+      pages
+    );
+  });
+  test('6. live page progress discards stale streams and starts over after interruption', async ({
+    browser
+  }) => {
+    const events = [];
+    let late;
+    const task = orchestrate(
+      browser,
+      [
+        (_messages, _tools, delta) => {
+          late = delta;
+          delta('# 被打断的草稿\n## 不应发布\n');
+          throw Object.assign(new Error('stream lost'), { streamInterrupted: true });
+        },
+        (_messages, _tools, delta) => {
+          late('## 上次输出仍在回调\n');
+          delta('# 新封面\n');
+          return draft();
+        }
+      ],
+      { workspace: folder(), onPresenceChange: (state) => events.push(state.statusText) }
+    );
+    const result = (await task.run('auto', prompt)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const count = events.length;
+    late('## 过期进度\n');
+    assert.equal(events.length, count);
+    assert(!events.some((text) => text.includes('第 3/6 页')));
+    assert(events.some((text) => text.includes('第 1/6 页')));
+    assert.equal(result.artifacts.length, 1);
+  });
+  test('6. targeted draft only repairs the page with a deadline and preserves user cadence across other topics', async ({
+    browser
+  }) => {
+    for (const specified of [false, true]) {
+      const workspace = folder();
+      const content = draft()
+        .replace(pages[4][0], '每周复盘机制')
+        .replace(pages[1][1], '连续工作 45 分钟后核对恢复效果。');
+      const task = orchestrate(
+        browser,
+        [
+          content,
+          (messages) => {
+            assert.match(messages.at(-1).content, /只重写第 3 页.+时限/u);
+            assert.doesNotMatch(messages.at(-1).content, /完整文稿|复盘机制/u);
+            return draft().split(/(?=^## )/mu)[2];
+          }
+        ],
+        { workspace }
+      );
+      const result = (
+        await task.run('auto', '给摄影师做 6 页照片备份培训 PPT。' + (specified ? '需要每周复盘。' : ''))
+      ).messages.at(-1);
+      assert.equal(result.runStatus, 'completed', result.content);
+      const [file] = result.artifacts;
+      const { slides } = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(slides[5].paragraphs[0], specified ? '每周复盘机制' : '复盘机制');
+      assert(slides[2].paragraphs.includes(pages[1][1]));
+      assert(!JSON.stringify(slides).includes('45 分钟'));
+    }
+  });
+  test('6. live page progress follows real split stream headings before export without publishing draft text', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const events = [];
+    let beforeFinish;
+    const task = orchestrate(
+      browser,
+      [
+        (_messages, _tools, delta) => {
+          for (const piece of [
+            '#',
+            ' 私密封面\r',
+            '\n#',
+            '# 私密正文',
+            '\n- 内容\n> 备注\n##',
+            ' 后续\r\n',
+            '- 事项\n### 其他\n# 错误封面\n'
+          ])
+            delta(piece);
+          beforeFinish = events.slice();
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          return draft();
+        }
+      ],
+      { workspace, onPresenceChange: (s) => events.push(s.statusText) }
+    );
+    const result = (await task.run('auto', prompt)).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert(
+      beforeFinish.some((s) => s.includes('第 2/6 页')),
+      JSON.stringify(beforeFinish)
+    );
+    assert(beforeFinish.some((s) => s.includes('第 3/6 页')));
+    assert(!beforeFinish.some((s) => s.includes('第 4/6 页')));
+    assert(!events.some((s) => /私密|错误封面|后续/.test(s)));
+    assert(!JSON.stringify(result).includes('私密'));
+  });
+  test('6. targeted draft repairs collect unrelated deadline and frequency errors and preserve accepted pages', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const invalid = draft()
+      .replace(pages[1][1], '提前一周准备云端恢复测试。')
+      .replace(pages[3][1], '每周执行一次资料核验。');
+    const events = [];
+    let request;
+    const task = orchestrate(
+      browser,
+      [
+        invalid,
+        (messages) => {
+          request = messages.at(-1).content;
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          return draft()
+            .replace(pages[0][1], '无关改动不应进入演示文稿。')
+            .replace(notes[2], '错误备注不应覆盖原稿。');
+        }
+      ],
+      { workspace, onPresenceChange: (s) => events.push(s.statusText) }
+    );
+    const reply = (await task.run('auto', prompt)).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.match(request, /只重写第 3 页.*时限.*第 5 页.*频率/su);
+    assert.doesNotMatch(request, /重新输出完整|提前一周|每周执行|交接记录/u);
+    assert(
+      events.some((s) => s.includes('修订第 3、5 页')),
+      JSON.stringify(events)
+    );
+    const [file] = reply.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    for (const [i, lines] of pages.entries()) {
+      assert.deepEqual(slides[i + 1].paragraphs, [...lines, String(i + 2).padStart(2, '0')]);
+      assert.equal(slides[i + 1].notes, notes[i]);
+    }
+  });
   const scripts = [
     '大家好，今天我们来聊聊照片备份与恢复。假如拍摄结束发现硬盘出了问题，我们还能找回哪些照片？',
     '先看看哪些原始照片没法重拍。这些素材最值得优先保留副本，编辑时也要和原片分开存放。',
@@ -314,6 +479,7 @@ module.exports = ({
   test('6. speaker scripts follow the checked order and repair only missing, unsafe or ambiguous pages', async ({
     browser
   }) => {
+    const statuses = [];
     const task = orchestrate(
       browser,
       [
@@ -323,9 +489,11 @@ module.exports = ({
           assert.doesNotMatch(messages.at(-1).content, /开场白|演讲稿/);
           return draft(pages.slice(0, 4));
         },
-        (messages, tools) => {
+        (messages, tools, delta) => {
           assert.equal(tools.length, 0);
           assert.match(messages.at(-1).content, /第 1 页「照片备份与恢复」开场白/);
+          delta('第 99 页：未知内容\n第 ');
+          delta('4 页：临时文字\n第 4 页：重复\n');
           return [numbered(4), numbered(2), numbered(5), numbered(5), numbered(3) + '可节省80%。'].join('\n');
         },
         (messages, tools) => {
@@ -334,7 +502,7 @@ module.exports = ({
           return [numbered(5), numbered(3), numbered(1), '第 2 页：错误覆盖'].join('\n');
         }
       ],
-      { workspace: folder() }
+      { workspace: folder(), onPresenceChange: (state) => statuses.push(state.statusText) }
     );
     const done = (
       await task.run(
@@ -343,6 +511,8 @@ module.exports = ({
       )
     ).messages.at(-1);
     assert.equal(done.runStatus, 'completed', done.content);
+    assert.equal(statuses.filter((text) => text === '正在撰写第 4 页讲稿…').length, 1);
+    assert(!statuses.some((text) => /第 99 页|临时文字|未知内容/u.test(text)));
     assert.deepEqual(
       done.toolCalls.map((c) => c.name),
       ['export_office_document']

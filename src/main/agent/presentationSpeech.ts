@@ -1,4 +1,4 @@
-import type { Draft, Slide } from './presentationDraft';
+import { narrationProgress, type Draft, type Slide } from './presentationDraft';
 import type { LLMStreamResult } from './modelRouter';
 import { presentationFacts } from './presentationFacts';
 import { practiceReview } from './presentationGrounding';
@@ -137,7 +137,9 @@ export async function speakerScripts(
           attempt
             ? '只补写以上页码。逐页用原页码开头，紧扣给出的内容写两三句完整的话。直接对听众讲做法和理由，避免虚构个人经历。'
             : ''
-        ].join('\n')
+        ].join('\n'),
+        undefined,
+        narrationProgress(progress, wanted, '讲稿')
       );
       if (!result) return;
       response = result;
