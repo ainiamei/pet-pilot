@@ -18,13 +18,16 @@ type Rule = {
   checks: number;
   uses: number;
   suspended: boolean;
+  review?: 'passed' | 'rejected';
 };
 
 function valid(value: unknown): value is Rule {
   if (!value || typeof value !== 'object') return false;
   const record: Record<string, unknown> = { ...value };
   return (
-    Object.keys(record).length === 8 &&
+    (record.review === undefined
+      ? Object.keys(record).length === 8
+      : Object.keys(record).length === 9 && (record.review === 'passed' || record.review === 'rejected')) &&
     typeof record.revision === 'number' &&
     Number.isSafeInteger(record.revision) &&
     record.revision > 0 &&
@@ -68,6 +71,7 @@ export class Harness2Learning {
   private generation = 0;
   private revision = 0;
   private writable = true;
+  private readonly pending = new Map<string, { stop: AbortController; done: Promise<void> }>();
 
   constructor(
     private readonly file: string,
@@ -116,11 +120,14 @@ export class Harness2Learning {
       version: this.revision,
       writable: this.writable,
       active: this.rules.filter((r) => !r.suspended).length,
+      promoted: this.rules.filter((r) => !r.suspended && r.review === 'passed').length,
+      pending: this.pending.size,
       suspended: this.rules.filter((r) => r.suspended).length,
       reuses: this.rules.reduce((total, r) => total + r.uses - 1, 0),
       recent: this.rules.slice(0, 8).map((rule) => ({
         id: policyId(rule),
         revision: rule.revision,
+        review: rule.review ?? (this.pending.has(policyId(rule)) ? ('pending' as const) : ('local' as const)),
         tool: rule.tool,
         edits: policyDescription(rule.mask),
         uses: rule.uses,
@@ -132,7 +139,9 @@ export class Harness2Learning {
 
   revoke(messageId: string) {
     this.generation++;
-    const rules = this.rules.filter((rule) => rule.source !== digest(messageId));
+    const source = digest(messageId);
+    for (const rule of this.rules) if (rule.source === source) this.pending.get(policyId(rule))?.stop.abort();
+    const rules = this.rules.filter((rule) => rule.source !== source);
     return rules.length === this.rules.length || this.save(rules);
   }
 
@@ -140,12 +149,56 @@ export class Harness2Learning {
     const index = this.rules.findIndex((rule) => policyId(rule) === id);
     if (index < 0) return false;
     this.generation++;
+    this.pending.get(id)?.stop.abort();
     return this.save(this.rules.map((rule, i) => (index === i ? { ...rule, suspended: true } : rule)));
   }
 
   forgetAll() {
     this.generation++;
+    this.cancelReviews();
     return this.save([]);
+  }
+
+  cancelReviews() {
+    for (const job of this.pending.values()) job.stop.abort();
+  }
+
+  async settled() {
+    await Promise.all([...this.pending.values()].map((job) => job.done));
+  }
+
+  // Review only numeric traces after a successful, verified task. The selector
+  // can grant a prompt hint, never permission to dispatch another operation.
+  private review(rule: Rule, columns: string[], prior: number[]) {
+    const worker = this.optimizer;
+    const id = policyId(rule);
+    if (!worker || this.pending.has(id) || this.pending.size >= 4) return;
+    const stop = new AbortController();
+    const done = new Promise<void>((resolve) => setImmediate(resolve))
+      .then(async () => {
+        if (stop.signal.aborted || !this.enabled()) return;
+        const winner = await worker.choose(columns, prior, stop.signal);
+        if (!winner || stop.signal.aborted || !this.enabled() || !this.writable) return;
+        const current = this.rules.find(
+          (entry) => policyId(entry) === id && entry.revision === rule.revision
+        );
+        if (!current || current.suspended) return;
+        // Never expand to unused edits. Only the actual, independently tested
+        // correction can become a hint. A tie still requires a full passing column.
+        const passed = [winner.agg, winner.seq].some(
+          (mask) => (mask & current.mask) === current.mask && /^3+$/u.test(columns[mask] ?? '')
+        );
+        this.save(
+          this.rules.map((entry) =>
+            entry === current ? { ...entry, review: passed ? 'passed' : 'rejected' } : entry
+          )
+        );
+      })
+      .catch(() => {
+        /* Unavailable optimizer leaves a local rule without prompt privileges. */
+      })
+      .finally(() => this.pending.delete(id));
+    this.pending.set(id, { stop, done });
   }
 
   guidance(
@@ -160,7 +213,7 @@ export class Harness2Learning {
       if (!spec || !supportedRead(tool)) continue;
       const scope = scopeKey(workspace, tool, spec.parameters);
       const mask = this.rules
-        .filter((r) => r.scope === scope && !r.suspended)
+        .filter((r) => r.scope === scope && !r.suspended && r.review === 'passed')
         .reduce((m, r) => m | r.mask, 0);
       if (!mask) continue;
       const fields = Array.isArray(spec.parameters.required) ? spec.parameters.required.join('、') : '';
@@ -195,18 +248,11 @@ export class Harness2Learning {
     const generation = this.generation;
     const eligible = () =>
       this.writable && generation === this.generation && !signal.aborted && this.enabled();
-    // Never trust a persisted decision or optimizer output to dispatch anything.
-    // Check the new input and fresh counterexamples even on an exact cache hit.
-    const winner =
-      !prior && this.optimizer
-        ? await this.optimizer.choose(
-            trials.columns,
-            history.filter((r) => !r.suspended).map((r) => r.mask),
-            signal
-          )
-        : undefined;
+    // Never block the user on an experiment. Only an already certified edit
+    // that preserves this target and passes fresh negative checks may execute.
+    const result = trials.certified();
+    await Promise.resolve();
     if (!eligible()) return;
-    const result = !this.optimizer || prior ? trials.certified() : winner && trials.verify(winner);
     if (!result) {
       if (prior) this.suspend(policyId(prior));
       return;
@@ -236,12 +282,19 @@ export class Harness2Learning {
         const existing = this.rules.find((r) => r.scope === scope && r.mask === mask);
         if (existing && (existing.suspended || policyId(existing) !== id)) return false;
         const accepted = {
-          ...rule,
+          // A concurrent turn can finish its review between prepare and finish.
+          // Preserve the latest verdict and count each successful use once.
+          ...(existing ?? rule),
           revision: existing?.revision ?? ++this.revision,
           uses: (existing?.uses ?? 0) + 1,
           checks: result.checks
         };
-        return this.save([accepted, ...this.rules.filter((r) => r !== existing)].slice(0, capacity));
+        const saved = this.save([accepted, ...this.rules.filter((r) => r !== existing)].slice(0, capacity));
+        if (saved && this.optimizer && !accepted.review && !this.pending.has(id)) {
+          const priors = history.filter((r) => !r.suspended && r.review === 'passed').map((r) => r.mask);
+          this.review(accepted, trials.columns, priors);
+        }
+        return saved;
       }
     };
   }

@@ -27,6 +27,7 @@ buildSync({
       "export { BUILTIN_TOOL_SPECS } from './src/main/agent/tools/builtinTools'; " +
       "export { Harness2Learning } from './src/main/agent/harness2Learning'; " +
       "export { prepareTrials } from './src/main/agent/harness2Repairs'; " +
+      "export { HarnessFeedback } from './src/main/agent/harness2Feedback'; " +
       "export { Harness2Worker } from './src/main/agent/harness2Worker'; " +
       "export { HarnessReplayGate } from './src/main/agent/harnessReplay'; " +
       "export { documentTurn } from './src/main/agent/documentTurn'; " +

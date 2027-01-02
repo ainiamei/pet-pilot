@@ -297,6 +297,14 @@ const requiredEvidence = {
     'noReplay',
     'fixtureOnly'
   ],
+  'harness-review': [
+    'firstRead',
+    'reviewed',
+    'reusedAfterRestart',
+    'suspended',
+    'cleared',
+    'onlyScriptedCalls'
+  ],
   'browser-submission': ['browserActuallyLoaded', 'oneRealSubmission'],
   'file-delivery': ['exactBytes', 'linkedArtifact'],
   'output-content-repair': [

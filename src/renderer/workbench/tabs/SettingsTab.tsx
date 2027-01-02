@@ -464,7 +464,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
 
         <HarnessSettings
           enabled={settings.ai.harnessLearningEnabled !== false}
-          learnFailures={settings.ai.harnessFailureLearningEnabled === true}
+          learnFailures={settings.ai.harnessFailureLearningEnabled !== false}
           onChange={(harnessLearningEnabled, harnessFailureLearningEnabled) => setSettings({
             ...settings, ai: { ...settings.ai, harnessLearningEnabled, harnessFailureLearningEnabled }
           })}

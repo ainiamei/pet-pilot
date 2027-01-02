@@ -4,6 +4,7 @@ import type { ObservationSurface } from './actionObservations';
 import { collectHarnessEvidence, type HarnessEvidence } from './harnessEvidence';
 
 export interface HarnessReplayValidator {
+  review?(surface: ObservationSurface): void;
   check(surface: ObservationSurface): 'pending' | 'passed' | 'rejected';
 }
 
@@ -66,7 +67,9 @@ export function queueHarnessReplay(message: ChatMessage, replay?: HarnessReplayV
   if (!evidence) return;
   const surface = evidence.outcome === 'feedback' ? surfaceFor(evidence)
     : evidence.outcome === 'verified' ? verifiedSurfaceFor(evidence) : undefined;
-  if (surface) replay.check(surface);
+  if (!surface) return;
+  if (evidence.outcome === 'feedback' || evidence.recovery === 'verified_retry') replay.review?.(surface);
+  replay.check(surface);
 }
 
 // Prior turns contribute only fixed, allowlisted guidance. Action arguments,

@@ -513,6 +513,12 @@ test('packaged release requires evidence of an exact archive jump and one submis
       'workbench-archive,workbench-branch,bundled-local-lookup,bundled-mixed-evidence,output-content-repair'
     );
   check();
+  const harness = cases.find((row) => row.id === 'harness-review');
+  for (const key of requiredEvidence[harness.id]) {
+    delete harness.evidence[key];
+    assert.throws(check, new RegExp(harness.id + '[.]' + key));
+    harness.evidence[key] = true;
+  }
   for (const key of requiredEvidence[slides.id]) {
     delete slides.evidence[key];
     assert.throws(check, new RegExp(slides.id + '[.]' + key));

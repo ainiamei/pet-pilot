@@ -53,4 +53,8 @@ rsimonitor --runs-dir research/runs
 4. 复核结果后，在可信构建机上将 `INTOVO_INDUSTRIAL_RELEASE` 指向具体版本的 `research/runs/version-industrial-r1/industrial/release`，再执行 `npm run pack:mac` 或 `npm run pack:win`。只复制 adapter.gguf 和 manifest.json。SHA-256 用于检查完整性，请通过可信构建链分发，勿接收任意来源的权重。省略该变量即构建原模型版本。
 5. 适配器只用于匹配的随包文本底模。使用投影器、草稿模型、其他底模或远端模型时不加载。可在模型设置关闭适配器并保存。启动失败时本次运行恢复底模。应用现有的联网和云模型配置独立生效，涉密场景请明确选择内置模型并隔离网络。
 
-只读工具修正规则另由 `npm run build:harness2` 与 `npm run test:harness2:runtime` 在开发机上验证。修改策略后可用 `INTOVO_EXPORT_POLICIES=1 npm run test:harness2:runtime` 重新生成待审查的证据文件。客户端保留目标核对、规则撤销和原有工具权限控制。
+## 与客户端的分工
+
+客户端随包提供独立的 Harness² 评测进程。它只比较受限策略的数字结果，不能启动本目录的研发流水线。前台仅执行预先验收且通过当前参数核对的只读修正。后台在任务完成后筛选可复用的提示，在误操作反馈或核验过的重试后用隔离样例复测恢复策略。点击、写入和提交始终由 Intovo 核对目标并执行权限检查。后台结果不会改变模型权重或上报到研发机。
+
+在开发机上运行 `npm run build:harness2` 与 `npm run test:harness2:runtime` 验证随包组件。修改策略后可用 `INTOVO_EXPORT_POLICIES=1 npm run test:harness2:runtime` 重新生成待审查的证据文件。客户端和研发机使用相同版本的上游算法，各自维护独立的状态和预算。

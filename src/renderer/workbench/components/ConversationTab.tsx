@@ -308,7 +308,7 @@ function ToolRecord({ tool, toolIndex, message, sessionId, model }: {
       </div>
       <pre>{argumentsText}</pre>
       {tool.harnessRepair && <p className="settings-hint">
-        Harness² {tool.harnessRepair.reused ? '复用已验证的参数修正' : '在本机修正了工具参数'}，通过 {tool.harnessRepair.checks} 项独立检查。
+        {tool.harnessRepair.reused ? '复用已验证的参数修正' : '使用内置规则修正了只读工具参数'}，通过 {tool.harnessRepair.checks} 项独立检查。
       </p>}
       {tool.result && !logs.some((log) => log.output === tool.result) && <>
         <div className="tool-section-title">

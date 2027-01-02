@@ -61,7 +61,9 @@ import { TaskAlerts } from './agent/taskAlerts';
 import { LiveCommands } from './agent/liveCommands';
 import { readGeneratedImage } from './agent/localImageTurn';
 import { HarnessMemory } from './agent/harnessMemory';
-import { verifiedReplay as harnessReplay } from './agent/harness2Repairs';
+import { Harness2Worker } from './agent/harness2Worker';
+import { HarnessFeedback } from './agent/harness2Feedback';
+import { queueHarnessReplay } from './agent/harnessLearning';
 import { Harness2Learning } from './agent/harness2Learning';
 import { TabHandoff } from './drivers/tabHandoff';
 import { FailureLearning } from './agent/failureLearning';
@@ -199,6 +201,8 @@ let appUpdater: AppUpdaterManager;
 let sharedModelRouter: ModelRouter;
 let orchestrator: AgentOrchestrator;
 let backgroundOrchestrator: AgentOrchestrator;
+let harnessWorker: Harness2Worker;
+let harnessReplay: HarnessFeedback;
 let optimizer: Harness2Learning;
 let failureLearning: FailureLearning;
 let harnessMemory: HarnessMemory;
@@ -1398,6 +1402,10 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     const prevGhost = store.getSettings().pet.ghostMode;
     const wasVisible = store.getSettings().pet.visible !== false;
     const updated = store.updateSettings(patch);
+    if (updated.ai.harnessLearningEnabled === false || updated.ai.harnessFailureLearningEnabled === false) {
+      optimizer.cancelReviews();
+      harnessReplay.reset();
+    }
     if (updated.taskNotifications !== true) taskAlerts.dismiss();
     if (patch.ai && !useBundledText(updated.ai)) releaseIdleBundledText();
     if (patch.pet) wakePetSimulation?.();
@@ -1945,10 +1953,13 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     broadcastToAll('pilot:settings-updated', store.updateSettings({ eventRules }));
   });
 
-  ipcMain.handle('pilot:harness-status', () => ({ ...optimizer.status(), state: 'ready' }));
+  ipcMain.handle('pilot:harness-status', () => ({ ...optimizer.status(), state: harnessWorker.state, feedback: harnessReplay.status() }));
   ipcMain.handle('pilot:suspend-harness-policy', (_event, id: unknown) =>
     typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id) && optimizer.suspend(id));
-  ipcMain.handle('pilot:clear-harness-policies', () => optimizer.forgetAll());
+  ipcMain.handle('pilot:clear-harness-policies', () => {
+    harnessReplay.reset();
+    return optimizer.forgetAll();
+  });
   ipcMain.handle('pilot:flag-wrong-action', (_e, data: { sessionId: string; messageId: string; wrong: boolean; toolCallId?: string }) => {
     const session = store.getSession(data?.sessionId);
     const message = session?.messages.find((item) => item.id === data?.messageId && item.role === 'assistant');
@@ -1968,6 +1979,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
       harnessMemory.revoke(message.id);
       message.harnessRetained = false;
     } else if (store.getSettings().ai.harnessLearningEnabled !== false) {
+      queueHarnessReplay(message, harnessReplay);
       const index = session.messages.indexOf(message);
       const original = message.taskOriginId ? session.messages.find((item) => item.id === message.taskOriginId) : session.messages[index - 1];
       if (original?.role === 'user' && harnessMemory.remember(session, original, message)) message.harnessRetained = true;
@@ -2578,10 +2590,13 @@ app.whenReady().then(() => {
   workbenchDrafts = new WorkbenchDrafts(path.join(dataDir, 'workbench-drafts.json'), safeStorage, (id) => Boolean(store.getSession(id)));
   licenseStore = new OfflineLicenseStore(dataDir);
   canvasStore = new CanvasStore(dataDir);
-  optimizer = new Harness2Learning(path.join(dataDir, 'harness-policies.json'), undefined, () => {
+  harnessWorker = new Harness2Worker(app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'resources'));
+  const optimizationEnabled = () => {
     const { ai } = store.getSettings();
-    return ai.harnessLearningEnabled !== false && ai.harnessFailureLearningEnabled === true;
-  });
+    return ai.harnessLearningEnabled !== false && ai.harnessFailureLearningEnabled !== false;
+  };
+  harnessReplay = new HarnessFeedback(harnessWorker, optimizationEnabled);
+  optimizer = new Harness2Learning(path.join(dataDir, 'harness-policies.json'), harnessWorker, optimizationEnabled);
   failureLearning = new FailureLearning(path.join(dataDir, 'harness-failure-learning.json'));
   harnessMemory = new HarnessMemory(path.join(dataDir, 'harness-memory.json'));
   nativeTheme.themeSource = store.getSettings().workbenchTheme === 'dark' ? 'dark' : 'light';
@@ -2979,6 +2994,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  harnessWorker?.close();
   workbenchDrafts?.flushSync();
   tabHandoff.close();
   customPets?.cancel();

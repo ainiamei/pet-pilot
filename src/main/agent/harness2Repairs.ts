@@ -227,8 +227,8 @@ export function prepareTrials(name: string, parameters: Args, source: Args) {
     hidden.every((pair) => judge(pair, needed) === '3') && hidden.some((pair) => judge(pair, 0) !== '3');
   return {
     needed,
-    // Only the R&D host requests alternative masks. Clients apply a certified
-    // edit after checking the actual arguments and tool-specific counterexamples.
+    // An experiment never authorizes the current operation. Check a shipped
+    // edit against this request and counterexamples withheld from the selector.
     certified() {
       if (policies.edits.some((item) => item.mask === needed && item.checks > 0) && safe())
         return { args, checks: hidden.length };

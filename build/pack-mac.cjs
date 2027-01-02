@@ -85,7 +85,11 @@ async function pack() {
           ...offlineOptions,
           ...(local ? { identity: null, notarize: false } : {}),
           ...(!local ? {
-            binaries: ['Contents/Resources/bin/mac-driver', ...await offlineMacBinaries(resource.from, 'Contents/Resources/offline')]
+            binaries: [
+              'Contents/Resources/bin/mac-driver',
+              'Contents/Resources/harness2/IntovoHarness',
+              ...await offlineMacBinaries(resource.from, 'Contents/Resources/offline')
+            ]
           } : {})
         },
         afterPack: async (context) => {
@@ -98,6 +102,7 @@ async function pack() {
           }
           await require('./intovo-adapter.cjs').stageAdapter(path.dirname(target));
           if (local) await require('./afterPack.cjs')(context);
+          require('./intovo-harness.cjs').verifyWorker(path.resolve(target, '../../harness2'));
         },
         ...(local ? { dmg: { sign: false } } : {})
       }

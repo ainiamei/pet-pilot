@@ -5,6 +5,7 @@ const path = require('node:path');
 const { promisify } = require('node:util');
 const { launchWorkbench, poll } = require('./packaged-workbench.cjs');
 const { serveFixtures } = require('./packaged-fixtures.cjs');
+const { verifyPackagedHarness } = require('./packaged-harness.cjs');
 const { verifyReadOnlyPlan } = require('./packaged-plan.cjs');
 const { verifyLostPromptReceipt } = require('./packaged-receipt.cjs');
 const { verifySteering } = require('./packaged-steering.cjs');
@@ -932,7 +933,9 @@ function getScenarios(fixture, workbench, scratch, config, live, readiness, rela
     { id: 'workbench-archive', route: 'workbench', expected: 'verification',
       run: () => verifyArchive({ workbench, fixture, begin, restart }) },
     { id: 'workbench-draft-recovery', route: 'workbench', expected: 'verification',
-      run: () => verifyWorkbenchDrafts({ workbench, fixture, begin, artifact, restart, timeoutMs: config.timeoutMs }) }
+      run: () => verifyWorkbenchDrafts({ workbench, fixture, begin, artifact, restart, timeoutMs: config.timeoutMs }) },
+    { id: 'harness-review', route: 'workbench', expected: 'verification',
+      run: () => verifyPackagedHarness({ workbench, fixture, begin, restart, timeoutMs: config.timeoutMs }) }
   ];
 }
 

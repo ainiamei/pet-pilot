@@ -9,6 +9,7 @@ module.exports = async function ({
   orchestrate,
   Harness2Learning,
   Harness2Worker,
+  HarnessFeedback,
   prepareTrials,
   HarnessReplayGate,
   BUILTIN_TOOL_SPECS
@@ -34,11 +35,18 @@ module.exports = async function ({
     other = 'source B.txt';
   fs.writeFileSync(path.join(scratch, original), '原始\nAX-793\n尾行');
   fs.writeFileSync(path.join(scratch, other), '排除\nBX-495\n不需要');
-  const run = async (file, content, expected, use = true) => {
+  const run = async (file, content, expected, use = undefined) => {
     const rounds = [
-      [['read_file', { file_path: file, startLine: '2', endLine: '2', lineNumbers: 'true' }]],
       (messages) => {
-        if (use) {
+        const prompt = messages
+          .filter((row) => row.role === 'system')
+          .map((row) => row.content)
+          .join('');
+        assert.equal(prompt.includes('read_file 使用定义中的必填字段 path'), expected);
+        return [['read_file', { file_path: file, startLine: '2', endLine: '2', lineNumbers: 'true' }]];
+      },
+      (messages) => {
+        if (use !== false) {
           assert.match(messages.at(-1).content, new RegExp(content));
           assert.doesNotMatch(messages.at(-1).content, /尾行|不需要/);
         }
@@ -50,7 +58,7 @@ module.exports = async function ({
       ai: { harnessFailureLearningEnabled: use }
     }).run('auto', '请读取本地文件 ' + file + ' 的第二行');
     const answer = session.messages.at(-1);
-    if (use) {
+    if (use !== false) {
       assert.equal(answer.runStatus, 'answered', JSON.stringify(answer));
       assert.equal(answer.toolCalls.length, 1);
       const call = answer.toolCalls[0];
@@ -145,6 +153,8 @@ module.exports = async function ({
     const first = await run(original, 'AX-793', false);
     assert.equal(first.harnessRetained, true);
     assert.equal(optimizer.status().active, 1);
+    await optimizer.settled();
+    assert.equal(optimizer.status().promoted, 1);
     assert.equal(inputs.length, 1);
     optimizer = open();
     const second = await run(other, 'BX-495', true);
@@ -152,10 +162,12 @@ module.exports = async function ({
     assert.equal(optimizer.status().reuses, 1);
     const id = second.toolCalls[0].harnessRepair.id;
     const scoped = await prepare('read_file', { file_path: original });
-    assert.deepEqual(inputs.at(-1).prior, [7]);
     assert.ok(scoped);
     assert.equal(scoped.finish('success'), true);
     assert.equal(scoped.finish('success'), false);
+    await optimizer.settled();
+    assert.deepEqual(inputs.at(-1).prior, [7]);
+    assert.equal(optimizer.status().promoted, 2);
     assert.equal(optimizer.status().active, 2);
     assert.deepEqual(
       optimizer.status().recent.map((rule) => rule.revision),
@@ -163,7 +175,7 @@ module.exports = async function ({
     );
     const unrelated = await prepare('read_file', { file_path: original }, path.join(scratch, 'other'));
     assert.equal(unrelated.reused, false);
-    assert.deepEqual(inputs.at(-1).prior, []);
+    assert.equal(inputs.length, 2);
     assert.equal(unrelated.finish('discard'), false);
     assert.ok(
       ![
@@ -213,9 +225,88 @@ module.exports = async function ({
       { choose: async () => ({ agg: 0, seq: 0 }) },
       () => true
     );
+    const readSpec = schemas.get('read_file');
+    const specs = new Map([['read_file', { parameters: readSpec }]]);
+    const bad = await unsafe.prepare(scratch, 'read_file', readSpec, { file: original }, 'bad', signal);
+    assert.equal(bad.finish('success'), true);
+    await unsafe.settled();
+    assert.equal(unsafe.status().recent[0].review, 'rejected');
+    assert.equal(unsafe.guidance(scratch, specs, ['read_file']), '');
+    assert.equal(optimizer.guidance(path.join(scratch, 'other'), specs, ['read_file']), '');
+    assert.equal(optimizer.guidance(scratch, specs, ['personal_mail']), '');
     assert.equal(
-      await unsafe.prepare(scratch, 'read_file', schemas.get('read_file'), { file: original }, 'bad', signal),
-      undefined
+      optimizer.guidance(scratch, new Map([['read_file', { parameters: {} }]]), ['read_file']),
+      ''
+    );
+    const concurrent = new Harness2Learning(
+      path.join(scratch, 'concurrent.json'),
+      { choose: async () => ({ agg: 1, seq: 1 }) },
+      () => true
+    );
+    const begin = (id) => concurrent.prepare(scratch, 'read_file', readSpec, { file: original }, id, signal);
+    assert.ok((await begin('a')).finish('success'));
+    const inFlight = await begin('b');
+    await concurrent.settled();
+    assert.equal(concurrent.status().promoted, 1);
+    assert.ok(inFlight.finish('success'));
+    assert.equal(concurrent.status().promoted, 1);
+    assert.equal(concurrent.status().pending, 0);
+    assert.equal(concurrent.status().reuses, 1);
+    let resolveReview;
+    let capturedSignal;
+    const waiting = new Harness2Learning(
+      path.join(scratch, 'delay.json'),
+      {
+        choose: (_columns, _prior, stop) => {
+          capturedSignal = stop;
+          return new Promise((resolve) => {
+            resolveReview = resolve;
+          });
+        }
+      },
+      () => true
+    );
+    const userTurn = await waiting.prepare(
+      scratch,
+      'read_file',
+      readSpec,
+      { file: original },
+      'delay',
+      signal
+    );
+    assert.equal(userTurn.finish('success'), true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(waiting.status().pending, 1);
+    assert.equal(waiting.guidance(scratch, specs, ['read_file']), '');
+    waiting.forgetAll();
+    assert.equal(capturedSignal.aborted, true);
+    resolveReview({ agg: 1, seq: 1 });
+    await waiting.settled();
+    assert.equal(waiting.status().active, 0);
+    let experiments = 0;
+    const feedback = new HarnessFeedback(
+      {
+        choose: async (columns, prior, stop) => {
+          experiments++;
+          assert.ok(columns.every((col) => /^[0-3]+$/.test(col)));
+          return worker.choose(columns, prior, stop);
+        }
+      },
+      () => true
+    );
+    assert.equal(feedback.check('browser'), 'passed');
+    assert.equal(experiments, 0);
+    feedback.review('browser');
+    feedback.review('browser');
+    assert.equal(feedback.check('browser'), 'pending');
+    for (let i = 0; i < 200 && feedback.check('browser') === 'pending'; i++)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(experiments, 1);
+    assert.equal(feedback.check('browser'), 'passed');
+    feedback.reset();
+    assert.deepEqual(feedback.status(), []);
+    console.log(
+      'PASS no foreground wait, reviewed-only guidance, cancellation, feedback coalescing and holdouts'
     );
     assert.equal(optimizer.suspend(id), true);
     const sameShape = { file: other, startLine: '2', lineNumbers: 'false' };

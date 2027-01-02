@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
+import type { HarnessFeedback } from '../../../main/agent/harness2Feedback';
 import type { Harness2Learning } from '../../../main/agent/harness2Learning';
 
 const states = {
-  ready: '内置策略已核验',
+  ready: '本机引擎就绪',
   running: '正在本机评测',
-  error: '上次评测未通过',
-  missing: '离线组件未安装'
+  error: '上次评测未完成，保留内置修正',
+  missing: '本机引擎未安装，仅使用内置修正'
 };
 const names = new Map([
   ['read_file', '文件读取'],
@@ -16,7 +17,18 @@ const names = new Map([
   ['code_symbols', '代码符号']
 ]);
 
-type Status = ReturnType<Harness2Learning['status']> & { state: keyof typeof states };
+const surfaces = { browser: '网页', desktop: '桌面', file: '文件' };
+const reviews = {
+  pending: '后台评测中',
+  passed: '可用于后续提示',
+  rejected: '未推广',
+  local: '仅通过参数核验'
+};
+const feedbackStates = { pending: '评测中', passed: '通过', rejected: '未通过' };
+type Status = ReturnType<Harness2Learning['status']> & {
+  state: keyof typeof states;
+  feedback: ReturnType<HarnessFeedback['status']>;
+};
 
 function validStatus(data: unknown): data is Status {
   if (!data || typeof data !== 'object') return false;
@@ -25,8 +37,18 @@ function validStatus(data: unknown): data is Status {
     typeof s.state === 'string' &&
     Object.hasOwn(states, s.state) &&
     typeof s.writable === 'boolean' &&
-    [s.version, s.active, s.suspended, s.reuses].every(
+    [s.version, s.active, s.suspended, s.reuses, s.promoted, s.pending].every(
       (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+    ) &&
+    Array.isArray(s.feedback) &&
+    s.feedback.length <= 3 &&
+    s.feedback.every(
+      (item) =>
+        item &&
+        typeof item.surface === 'string' &&
+        Object.hasOwn(surfaces, item.surface) &&
+        typeof item.state === 'string' &&
+        Object.hasOwn(feedbackStates, item.state)
     ) &&
     Array.isArray(s.recent) &&
     s.recent.every(
@@ -36,6 +58,8 @@ function validStatus(data: unknown): data is Status {
         /^[a-f0-9]{64}$/u.test(rule.id) &&
         names.has(rule.tool) &&
         typeof rule.edits === 'string' &&
+        typeof rule.review === 'string' &&
+        Object.hasOwn(reviews, rule.review) &&
         typeof rule.suspended === 'boolean' &&
         Number.isSafeInteger(rule.revision) &&
         Number.isInteger(rule.uses) &&
@@ -67,7 +91,12 @@ export function HarnessSettings({
         if (!current) return;
         if (!validStatus(data)) throw Error();
         setStatus(data);
-        if (data.state === 'running') timer = setTimeout(read, 1500);
+        if (
+          data.state === 'running' ||
+          data.pending > 0 ||
+          data.feedback.some((item) => item.state === 'pending')
+        )
+          timer = setTimeout(read, 1500);
       } catch {
         if (current) setError('无法读取本机评测记录。');
       }
@@ -96,7 +125,7 @@ export function HarnessSettings({
   }
   return (
     <section className="harness-settings" aria-labelledby="harness-heading">
-      <h3 id="harness-heading">离线策略与本机经验</h3>
+      <h3 id="harness-heading">Google Harness² 与本机经验</h3>
       <label>
         <input
           type="checkbox"
@@ -112,10 +141,10 @@ export function HarnessSettings({
           checked={learnFailures}
           onChange={(event) => onChange(enabled, event.target.checked)}
         />
-        从失败的只读工具调用学习
+        自动修正只读参数，在后台评测改进
       </label>
       <p className="settings-hint">
-        本机仅复用通过验收的只读修正。按工作区保存，关闭后停用。不会上传对话或在本机训练模型。
+        任务先执行核验过的修正。后台仅用数字结果和隔离样例比较策略，评测不会读取对话、重放真实操作或调用远程模型。
       </p>
       {status && (
         <details>
@@ -125,9 +154,17 @@ export function HarnessSettings({
           </summary>
           {!status.writable && <p role="alert">本机记录不可写，已暂停参数修正。</p>}
           <p className="settings-hint">
-            累计学习 {status.version} 条 · 已暂停 {status.suspended} 条。显示本机最近 8
-            条，暂停后恢复原有参数检查。
+            已通过后台评测 {status.promoted} 条 · 累计学习 {status.version} 条 · 已暂停 {status.suspended}{' '}
+            条。显示本机最近 8 条，暂停后恢复原有参数检查。
           </p>
+          {status.feedback.length > 0 && (
+            <p className="settings-hint">
+              本次启动的隔离复测 ·{' '}
+              {status.feedback
+                .map((item) => surfaces[item.surface] + ' ' + feedbackStates[item.state])
+                .join(' · ')}
+            </p>
+          )}
           {status.recent.length > 0 && (
             <>
               <ul>
@@ -136,7 +173,8 @@ export function HarnessSettings({
                     <div>
                       <strong>{names.get(rule.tool)}</strong> · {rule.edits}
                       <div className="settings-hint">
-                        v{rule.revision} · {rule.checks} 项独立检查通过 · 使用 {rule.uses} 次
+                        v{rule.revision} · {rule.checks} 项检查 · 使用 {rule.uses} 次{' '}
+                        {!rule.suspended && ' · ' + reviews[rule.review]}
                       </div>
                     </div>
                     {rule.suspended ? (

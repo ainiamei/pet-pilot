@@ -2176,9 +2176,9 @@ export class AgentOrchestrator {
       };
       let intent = currentIntent();
       const optimizer = !restricted && !handoffOrigin && !resume && !industry && harnessEnabled &&
-        settings.ai.harnessFailureLearningEnabled === true ? this.optimizer : undefined;
+        settings.ai.harnessFailureLearningEnabled !== false ? this.optimizer : undefined;
       const learnFailures = !restricted && !handoffOrigin && settings.ai.harnessLearningEnabled !== false &&
-        settings.ai.harnessFailureLearningEnabled === true ? this.failureLearning : undefined;
+        settings.ai.harnessFailureLearningEnabled !== false ? this.failureLearning : undefined;
       const handoffTools = new Set(['browser_control', 'update_plan', 'read_file', 'write_file', 'office_file', 'export_office_document']);
       const scriptTools = new Set(['run_shell', 'verify_project', 'read_file', 'find_files', 'grep_search', 'update_plan']);
       const availableTools = orderIntentTools([...baseTools.filter(({ function: { name } }) =>
@@ -5133,7 +5133,7 @@ ${session.rollingSummary}` });
       onLocalStage(undefined);
       clearTimeout(replyTimer);
       if (!industry && !restricted && !session.tabHandoffOrigin && settings.ai.harnessLearningEnabled !== false &&
-          settings.ai.harnessFailureLearningEnabled === true) {
+          settings.ai.harnessFailureLearningEnabled !== false) {
         this.failureLearning?.observe(session.workspaceDir, inferTaskIntent(steering.prompt(original.content), Boolean(original.attachments?.length)), assistantMsg);
       }
       assistantMsg.durationMs = Date.now() - startedAt;
