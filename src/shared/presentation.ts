@@ -39,6 +39,17 @@ export interface ChartEvidence {
   metric?: string;
   category?: string;
   attachment?: { fields: string[]; page?: number; pending?: string; match?: ChartMatch };
+  /** Only coordinates and routing fingerprints persist. Re-read values from the pinned deck. */
+  table?: {
+    matches: SlideTableMatch[];
+    pending?: { requestId: string; binding: string };
+  };
+}
+
+export interface SlideTableMatch {
+  page: number;
+  table: number;
+  range: string;
 }
 
 /** Zero-based indices in the selected page's verified chart series. */
@@ -104,6 +115,7 @@ export interface PresentationFile {
   slide?: number;
   provisional?: boolean;
   chartSource?: ChartSource;
+  tableHints?: string[];
   attachmentId?: string;
   revisedFrom?: {
     messageId: string;

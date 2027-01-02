@@ -358,6 +358,82 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     await key('Enter');
     await until(compare + ".innerText.includes('不可用')");
     assert.equal(await js(compare + ".querySelectorAll('del,ins').length"), 0);
+    // A verified table answer opens its actual cell, including with only a keyboard.
+    const tablePath = path.join(scratch, '交付分工.pptx');
+    await writePresentation({
+      title: '交付分工',
+      markdown: '',
+      outputPath: tablePath,
+      exclusive: true,
+      slides: [
+        {
+          title: '执行安排',
+          bullets: [
+            '区域：北区；负责人：陈佳；截止日期：9 月 2 日',
+            '区域：南区；负责人：周琪；截止日期：9 月 5 日'
+          ],
+          table: [
+            ['区域', '负责人', '截止日期'],
+            ['北区', '陈佳', '9 月 2 日'],
+            ['南区', '周琪', '9 月 5 日']
+          ]
+        }
+      ]
+    });
+    const table = {
+      ...message,
+      id: 'table',
+      content: '已生成分工表。',
+      createdAt: 10,
+      artifacts: [tablePath],
+      presentationFiles: undefined
+    };
+    rememberPresentation(session, table, tablePath);
+    session.messages.push(
+      table,
+      { role: 'user', id: 'lookup', content: '南区的负责人是谁？', createdAt: 11 },
+      {
+        role: 'assistant',
+        id: 'evidence',
+        content: '南区的负责人是周琪。',
+        runStatus: 'answered',
+        createdAt: 12,
+        chartEvidence: {
+          messageId: table.id,
+          digest: table.presentationFiles[0].version.digest,
+          pages: [2],
+          table: {
+            matches: [{ page: 2, table: 1, range: 'B3' }]
+          }
+        }
+      }
+    );
+    session.updatedAt = 12;
+    send('session-updated', session);
+    const proof = "el('[data-message-id=evidence] .slide-evidence')";
+    const button = proof + ".querySelector('[aria-label=查看表格原文] button')";
+    await until(proof + "?.innerText.includes('B3')");
+    await js(button + ".scrollIntoView({block:'center'});" + button + '.focus()');
+    await key('Enter');
+    const marked = proof + ".querySelector('[data-matched] button')";
+    await until(marked + "?.innerText==='周琪'");
+    assert.equal(await js(marked + '.dataset.slideCell'), '1:B3');
+    assert.equal(await js(proof + ".querySelectorAll('[data-matched]').length"), 1);
+    await js(marked + '.focus()');
+    await key('ArrowLeft');
+    await until("document.activeElement?.dataset.slideCell==='1:A3'");
+    await key('ArrowRight');
+    await until('document.activeElement===' + marked);
+    await key('Enter');
+    await until(
+      "document.activeElement === el('.composer-textarea') && el('.composer-textarea').value.startsWith('修改《交付分工.pptx》第 2 页，第 1 张表 B3 改为')"
+    );
+    const switchView = proof + ".querySelector('.slide-actions button[aria-pressed]')";
+    await js(switchView + '.click()');
+    await until('!!' + proof + ".querySelector('.slide-canvas')");
+    await js(switchView + '.click()');
+    await until(marked + "?.innerText==='周琪'");
+    await capture('table-reference');
     win.setSize(980, 740);
   });
   console.log(

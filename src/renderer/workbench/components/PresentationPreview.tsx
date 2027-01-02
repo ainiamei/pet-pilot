@@ -1,4 +1,4 @@
-import { useId, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useId, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type {
   ChartEvidence,
   ChartMatch,
@@ -7,6 +7,7 @@ import type {
   PresentationTarget,
   PresentationFile,
   SlideTable,
+  SlideTableMatch,
   SlideContent,
   SlideDeck
 } from '../../../shared/presentation';
@@ -26,18 +27,36 @@ import './presentationPreview.css';
 
 type CellPick = (table: number, address: string) => void;
 
+function useMatchedCell(match: ChartMatch | SlideTableMatch[] | undefined, data: SlideTable | SlideSeries[]) {
+  const table = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const area = table.current;
+    const cell = area?.querySelector<HTMLElement>('[data-matched]');
+    const viewport = area?.closest<HTMLElement>('.slide-text-view');
+    if (!area || !cell || !viewport) return;
+    const rect = cell.getBoundingClientRect();
+    area.scrollLeft += rect.left - area.getBoundingClientRect().left - (area.clientWidth - rect.width) / 2;
+    viewport.scrollTop +=
+      rect.top - viewport.getBoundingClientRect().top - (viewport.clientHeight - rect.height) / 2;
+  }, [match, data]);
+  return table;
+}
+
 function TablePreview({
   table,
   number,
   slide,
+  matches,
   onCell
 }: {
   table: SlideTable;
+  matches?: SlideTableMatch[];
   number: number;
   slide: SlideContent;
   onCell: CellPick;
 }) {
   const name = '第 ' + number + ' 张表';
+  const area = useMatchedCell(matches, table);
   const moveCell = (event: KeyboardEvent<HTMLButtonElement>, row: number, column: number) => {
     if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
     const direction = event.key;
@@ -67,7 +86,7 @@ function TablePreview({
   };
   const editable = table.rows.some((row) => row.some((cell) => cell.editable));
   return (
-    <div className="slide-table-wrap">
+    <div className="slide-table-wrap" ref={area}>
       <table className="slide-table">
         <caption>
           {name}
@@ -92,9 +111,16 @@ function TablePreview({
                 if (rect && (rect.row !== i + 1 || rect.column !== j + 1)) return null;
                 const address = slideCellRange(cell, i + 1, j + 1);
                 const value = slideCellText(cell, slide.paragraphs);
-                const label = name + (rect ? ' 合并区域 ' : ' ') + address;
+                const selected = matches?.some((m) => m.table === number && m.range === address);
+                const label =
+                  (selected ? '答案所在单元格，' : '') + name + (rect ? ' 合并区域 ' : ' ') + address;
                 return (
-                  <td key={j} rowSpan={rect?.rows} colSpan={rect?.columns}>
+                  <td
+                    key={j}
+                    rowSpan={rect?.rows}
+                    colSpan={rect?.columns}
+                    data-matched={selected || undefined}
+                  >
                     {cell.editable ? (
                       <button
                         type="button"
@@ -129,17 +155,7 @@ function ChartDataTable({
   number: number;
   match?: ChartMatch;
 }) {
-  const table = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const area = table.current;
-    const cell = area?.querySelector<HTMLElement>('[data-matched]');
-    const viewport = area?.closest<HTMLElement>('.slide-text-view');
-    if (!area || !cell || !viewport) return;
-    const rect = cell.getBoundingClientRect();
-    area.scrollLeft += rect.left - area.getBoundingClientRect().left - (area.clientWidth - rect.width) / 2;
-    viewport.scrollTop +=
-      rect.top - viewport.getBoundingClientRect().top - (viewport.clientHeight - rect.height) / 2;
-  }, [match, series]);
+  const table = useMatchedCell(match, series);
   const rows = [...new Set(series.flatMap((s) => s.labels))];
   const indices = series.map((s) => new Map(s.labels.map((label, i) => [label, i])));
   return (
@@ -187,9 +203,11 @@ function ChartDataTable({
 function TextPreview({
   slide,
   onCell,
+  matches,
   match
 }: {
   slide: SlideContent;
+  matches?: SlideTableMatch[];
   onCell: CellPick;
   match?: ChartMatch;
 }) {
@@ -216,7 +234,12 @@ function TextPreview({
         ))
       ) : (
         <span>
-          {slide.chartIssue ?? (positions.size ? '文字与表格预览' : '文字预览') + ' · 图表和图片请查看原文件'}
+          {slide.chartIssue ??
+            (matches?.length
+              ? '已标出回答引用的单元格'
+              : slide.table
+                ? '可编辑表格'
+                : (positions.size ? '文字与表格预览' : '文字预览') + ' · 图表和图片请查看原文件')}
         </span>
       )}
       {tables.some((t) => t.invalidMerge) && (
@@ -227,11 +250,19 @@ function TextPreview({
         const table = positions.get(id);
         if (table !== undefined)
           return first.has(id) ? (
-            <TablePreview key={id} table={tables[table]} number={table + 1} slide={slide} onCell={onCell} />
+            <TablePreview
+              key={id}
+              table={tables[table]}
+              number={table + 1}
+              slide={slide}
+              onCell={onCell}
+              matches={matches}
+            />
           ) : null;
         const names = groups
           .filter((group) => group.name && group.paragraphs[0] === id)
           .map((group) => group.name);
+        if (slide.table && id !== slide.editing?.title) return null;
         return (
           <p key={id}>
             {names.length > 0 && <small>组合 · {names.join(' / ')}</small>}
@@ -247,20 +278,26 @@ function SlideCanvas({
   aspect,
   slide,
   onCell,
+  showTable,
+  matches,
   match
 }: {
   aspect: number;
+  showTable?: boolean;
+  matches?: SlideTableMatch[];
   slide: SlideContent;
   onCell: CellPick;
   match?: ChartMatch;
 }) {
-  if (slide.textOnly) return <TextPreview slide={slide} onCell={onCell} match={match} />;
+  if (slide.textOnly || (showTable && slide.table))
+    return <TextPreview slide={slide} onCell={onCell} match={match} matches={matches} />;
   return <SlidePage aspect={aspect} slide={slide} />;
 }
 
 interface Props extends PresentationTarget {
   initialSlide?: number;
   match?: ChartMatch;
+  matches?: SlideTableMatch[];
   revisedFrom?: PresentationFile['revisedFrom'];
   onReady: () => void;
   onEdit: (prompt: string) => void;
@@ -271,6 +308,7 @@ function SlideReader({
   file,
   initialSlide,
   match,
+  matches,
   sessionId,
   messageId,
   revisedFrom,
@@ -281,6 +319,7 @@ function SlideReader({
   const [expanded, setExpanded] = useState(false);
   const [notes, setNotes] = useState(false);
   const [compare, setCompare] = useState(false);
+  const [showTable, setShowTable] = useState(!!matches?.length);
   const modal = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (expanded) modal.current?.showModal();
@@ -343,6 +382,8 @@ function SlideReader({
         <SlideCanvas
           slide={slide}
           aspect={deck.aspect}
+          showTable={showTable}
+          matches={index + 1 === initialSlide ? matches : undefined}
           match={index + 1 === initialSlide ? match : undefined}
           onCell={(table, address) => {
             if (large) modal.current?.close();
@@ -378,6 +419,11 @@ function SlideReader({
           </button>
         </div>
         <div className="slide-actions">
+          {slide.table && !compare && (
+            <button type="button" aria-pressed={showTable} onClick={() => setShowTable(!showTable)}>
+              {showTable ? '查看版式' : '查看表格'}
+            </button>
+          )}
           {revisedFrom?.design && (
             <button
               type="button"
@@ -712,6 +758,10 @@ export function ChartEvidencePreview({
 } & Pick<Props, 'sessionId' | 'onReady' | 'onEdit'>) {
   const [page, setPage] = useState<number>();
   const panel = useId();
+  const matches = useMemo(
+    () => evidence.table?.matches.filter((item) => item.page === page),
+    [evidence, page]
+  );
   const file = source?.presentationFiles?.[0];
   if (
     !file ||
@@ -725,12 +775,14 @@ export function ChartEvidencePreview({
         source.id !== file.attachmentId ||
         source.attachments?.length !== 1 ||
         source.attachments[0] !== file.file
-      : source.role !== 'assistant' || !file.chartSource || !source.artifacts?.includes(file.file))
+      : source.role !== 'assistant' ||
+        (!file.chartSource && !evidence.table) ||
+        !source.artifacts?.includes(file.file))
   )
     return null;
   return (
     <div className="slide-evidence">
-      <div role="group" aria-label="查看原图表">
+      <div role="group" aria-label={evidence.table ? '查看表格原文' : '查看原图表'}>
         <span>查看依据</span>
         {evidence.pages.map((number) => (
           <button
@@ -741,6 +793,10 @@ export function ChartEvidencePreview({
             onClick={() => setPage(page === number ? undefined : number)}
           >
             第 {number} 页
+            {evidence.table?.matches
+              .filter((m) => m.page === number)
+              .map((m) => ' · ' + m.range)
+              .join('')}
           </button>
         ))}
       </div>
@@ -750,6 +806,7 @@ export function ChartEvidencePreview({
             key={page}
             initialSlide={page}
             match={evidence.attachment?.match}
+            matches={matches}
             sessionId={sessionId}
             messageId={source.id}
             file={file.file}

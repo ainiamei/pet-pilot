@@ -48,6 +48,14 @@ function cellTarget(text: string, inherited?: string): CellTarget | undefined {
 function valueOf(text: string) {
   const quoted = /^[「“"]([^「」“”"]{1,140})[」”"]$/u.exec(text);
   if (quoted) return quoted[1].trim() || undefined;
+  // Preserve the visible spacing when a date or amount is pasted back into a table.
+  if (
+    text.length <= 32 &&
+    /^(?:(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]|[+-]?\d+(?:\.\d+)?\s*(?:[万亿千]?元|[%％]))$/u.test(
+      text
+    )
+  )
+    return text;
   if (
     /^[\p{L}\d_.%％¥￥$+-]{1,32}$/u.test(text) &&
     !/然后|同时|并|以及|改成|改为|再把|再将|发给|提交|另存|保留|其余|其他|通知|分享|转发|不变|撤销/u.test(

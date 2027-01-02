@@ -36,6 +36,7 @@ function ancestors(shape: Element) {
 }
 
 function slideTables(slide: Document, positions: Map<Element, number>): SlideTable[] {
+  if (/^(?:0|false)$/iu.test(slide.documentElement?.getAttribute('show') ?? '')) return [];
   const tables = Array.from(slide.getElementsByTagNameNS('*', 'tbl'));
   return tables.map((table) => {
     const data = parent(table);

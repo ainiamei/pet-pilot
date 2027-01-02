@@ -3,11 +3,13 @@ import path from 'node:path';
 import type { ChartEvidence, ChartSource, SlideDeck, SlideSeries } from '../../shared/presentation';
 import type { AgentSession, ChatMessage } from '../../shared/types';
 import { readPresentation } from '../office/officeFile';
-import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
+import { attachedPresentation, presentationSnapshot, previousAttachment } from '../office/presentationFiles';
 import { chartField, chartHint, chartFields } from './chartCorrections';
 import { chartDelivery } from './chartFollowUp';
 import { figureAmounts } from './inlineFigures';
 import { calculateSeries, formulaText } from './metricReview';
+import { latestDeck } from './presentationPdf';
+import { tableAnswer, tableLookup } from './slideTableQuestion';
 
 interface Question {
   target: string;
@@ -357,55 +359,6 @@ function finishAnswer(
   return { content, evidence };
 }
 
-/** An imported chart grants read access to one user-selected attachment only.
- * Its evidence must never count as a generated deck or a chart write target. */
-function previousAttachment(session: AgentSession) {
-  const last = session.messages.at(-1);
-  if (last?.role !== 'assistant' || last.inherited) return;
-  const focus = last.chartEvidence;
-  const preview = last.presentationFiles?.[0];
-  if (!focus?.attachment) {
-    if (
-      last.runStatus === 'completed' &&
-      preview?.attachmentId &&
-      last.artifacts?.length === 1 &&
-      last.artifacts[0] === preview.file
-    )
-      return { source: preview };
-    return;
-  }
-  const i = session.messages.findIndex((item) => item.id === focus.messageId);
-  const origin = session.messages[i];
-  const source = origin?.presentationFiles?.[0];
-  if (
-    !source ||
-    origin.role !== 'user' ||
-    origin.inherited ||
-    source.attachmentId !== origin.id ||
-    source.version.digest !== focus.digest
-  )
-    return;
-  for (const item of session.messages.slice(i + 1)) {
-    if (item.inherited || item.attachments?.length || item.toolCalls?.length) return;
-    if (item.role === 'user') continue;
-    if (item.role !== 'assistant') return;
-    if (
-      item.runStatus === 'completed' &&
-      item.presentationFiles?.[0]?.attachmentId === origin.id &&
-      item.presentationFiles[0].version.digest === focus.digest
-    )
-      continue;
-    if (
-      item.runStatus !== 'answered' ||
-      !item.chartEvidence?.attachment ||
-      item.chartEvidence.messageId !== origin.id ||
-      item.chartEvidence.digest !== focus.digest
-    )
-      return;
-  }
-  return { source, focus };
-}
-
 function pageQuestion(prompt: string) {
   const normalized = prompt
     .trim()
@@ -423,7 +376,7 @@ function pageQuestion(prompt: string) {
 export function attachmentQuestion(session: AgentSession, prompt: string, files?: readonly string[]) {
   const input = files?.length === 1 && /\.pptx$/iu.test(files[0]) ? files[0] : undefined;
   if (files?.length && !input) return;
-  const previous = input ? undefined : previousAttachment(session);
+  const previous = input ? undefined : previousAttachment(session.messages);
   if (!input && !previous) return;
   const focus = previous?.focus;
   const { page, body } = pageQuestion(prompt);
@@ -436,13 +389,34 @@ export function attachmentQuestion(session: AgentSession, prompt: string, files?
     pending.role === 'user';
   const request = choosing ? pageQuestion(pending.content).body : body;
   const hints = focus?.attachment?.fields;
-  const query = parseQuestion(request, hints, focus);
-  if (!query) return;
+  const lookup = tableLookup(prompt, focus?.table ? hints : undefined, focus, pending);
+  const query = focus?.table ? undefined : parseQuestion(request, hints, focus);
+  if (!query && !lookup) return;
   return async (user: ChatMessage) => {
     const source = input ? attachedPresentation(input, user.id) : previous?.source;
     if (!source?.attachmentId || !source.version.digest) throw Error('无法核对原附件，请重新添加演示文稿。');
     if (input) user.presentationFiles = [source];
     const copy = await readPresentation(source.file, presentationSnapshot(session, source), true);
+    const evidence: ChartEvidence = {
+      messageId: source.attachmentId,
+      digest: source.version.digest,
+      pages: [],
+      attachment: { fields: [] }
+    };
+    if (
+      lookup &&
+      (!query ||
+        focus?.table ||
+        /表格|张表|单元格/u.test(prompt) ||
+        !copy.slides.some(
+          (slide, i) =>
+            (lookup.page === undefined || i + 1 === lookup.page) &&
+            (slide.verifiedCharts?.length || slide.chartIssue)
+        ))
+    ) {
+      return tableAnswer(source.file, copy, lookup, evidence, user, focus);
+    }
+    if (!query) throw Error('请写明要核对的行名和列名。');
     const selected = page ?? (query.focus ? focus?.attachment?.page : undefined);
     if (
       selected !== undefined &&
@@ -468,12 +442,7 @@ export function attachmentQuestion(session: AgentSession, prompt: string, files?
     }
     if (!metrics.length) throw Error('当前范围没有可核对的内嵌数据图表。请指定含原生图表的页面或提供原表。');
     const fields = chartFields(series);
-    const evidence: ChartEvidence = {
-      messageId: source.attachmentId,
-      digest: source.version.digest,
-      pages: [],
-      attachment: { fields, page: selected }
-    };
+    evidence.attachment = { fields, page: selected };
     return finishAnswer(
       source.file,
       metrics,
@@ -487,6 +456,28 @@ export function attachmentQuestion(session: AgentSession, prompt: string, files?
 
 /** Read a fixed snapshot only. No model call, export, or new artifact. */
 export function chartQuestion(session: AgentSession, prompt: string) {
+  const recent = latestDeck(session.messages);
+  if (recent && !recent.source.provisional && recent.source.version.digest && !recent.source.attachmentId) {
+    const { source, sourceId } = recent;
+    const digest = recent.source.version.digest;
+    const focus = session.messages.at(-1)?.chartEvidence;
+    const hints = source.tableHints;
+    const lookup =
+      (hints || /表格|张表|单元格/u.test(prompt)) &&
+      tableLookup(prompt, hints, focus, session.messages.at(-2));
+    if (lookup)
+      return async (user: ChatMessage) => {
+        const copy = await readPresentation(source.file, presentationSnapshot(session, source));
+        return tableAnswer(
+          source.file,
+          copy,
+          lookup,
+          { messageId: sourceId, digest, pages: [] },
+          user,
+          focus
+        );
+      };
+  }
   const delivery = chartDelivery(session);
   if (!delivery) return;
   const { last, deck, prior, focus } = delivery;

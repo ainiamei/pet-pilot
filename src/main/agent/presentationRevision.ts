@@ -13,8 +13,8 @@ import type {
 import { designChange, designNames, paletteFor } from '../export/presentationDesign';
 import { planRestyle, prepareDiagram } from '../export/presentationRestyle';
 import { type OfficePatchGuard, readPresentation } from '../office/officeFile';
-import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
-import { companionPrompt, pdfFor, singleDeck } from './presentationPdf';
+import { attachedPresentation, presentationSnapshot, previousAttachment } from '../office/presentationFiles';
+import { companionPrompt, latestDeck, pdfFor, singleDeck } from './presentationPdf';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
 import {
   pageCount,
@@ -32,6 +32,7 @@ import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
 import type { LLMStreamResult } from './modelRouter';
 import { revisedChartSource } from './chartText';
 import { chartNoteHistory, noteBinding } from './chartNarration';
+import { deckTableHints } from './slideTableQuestion';
 import { structureEdit, resolveStructure, type StructureEdit } from './slideStructureEdit';
 import { reorderedChartSource, resolveSlideOrder, slideOrderEdit, type SlideOrderEdit } from './slideOrder';
 
@@ -265,6 +266,19 @@ function deliveredCommand(messages: AgentSession['messages'], prompt: string): S
   const named = /《([^《》/\\\r\n]+\.pptx)》/iu.exec(prompt)?.[1];
   const command = pageCommands(named ? prompt.replace('《' + named + '》', 'PPT') : prompt);
   if (!command) return;
+  const evidence = messages.at(-1)?.chartEvidence;
+  if (evidence?.table) {
+    // A cell selected in the evidence panel refers to this exact revision.
+    // Never fall back to an older delivery with the same file name.
+    const source = evidence.attachment ? previousAttachment(messages)?.source : latestDeck(messages)?.source;
+    if (!source || source.version.digest !== evidence.digest)
+      return { error: '无法核对刚才引用的文件版本，请重新添加演示文稿。' };
+    if (!named || named === path.basename(source.file)) {
+      if (evidence.attachment && !named && command.instruction.kind !== 'table')
+        return { error: '请写明要修改的附件名称或重新添加文件。' };
+      return { ...command, source, slide: command.slide ?? source.slide ?? 1 };
+    }
+  }
   if (command.instruction.kind === 'narration' && /附件|上传的/u.test(prompt))
     return { error: '请附上要补充讲稿的 PPTX 文件，以免改到其他演示文稿。' };
   const selected = new Map<string, PresentationFile | undefined>();
@@ -449,6 +463,7 @@ export class PresentationRevision {
   private retained = 0;
   guard?: OfficePatchGuard;
   chartSource?: PresentationFile['chartSource'];
+  tableHints?: string[];
   constructor(
     private readonly session: AgentSession,
     private readonly selection: Selection
@@ -716,6 +731,7 @@ export class PresentationRevision {
       },
       verify: async (staged) => {
         const copy = await readPresentation(staged, await readFile(staged));
+        this.tableHints = deckTableHints(copy);
         if (sequence) {
           if (!matchesSlideOrder(deck, copy, sequence.order))
             throw Error('调整后页面与原稿不一致，未交付副本。');

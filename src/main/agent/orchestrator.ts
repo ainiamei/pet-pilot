@@ -1634,7 +1634,7 @@ export class AgentOrchestrator {
           abortController.signal.throwIfAborted();
           assistantMsg.content = answer.content;
           assistantMsg.chartEvidence = answer.evidence;
-          assistantMsg.routeBadge = 'PowerPoint · 图表核对';
+          assistantMsg.routeBadge = answer.evidence.table ? 'PowerPoint · 表格核对' : 'PowerPoint · 图表核对';
           assistantMsg.runStatus = 'answered';
         } catch (error) {
           abortController.signal.throwIfAborted();
@@ -4832,7 +4832,8 @@ ${session.rollingSummary}` });
                   const revision = deck instanceof PresentationRevision ? deck : undefined;
                   rememberPresentation(session, assistantMsg, file, revision?.slide, deck?.incomplete, revision?.input,
                     deck instanceof PresentationTurn ? rememberChart(deck.documents, original.id, deck.request.count, deck.request.design) : revision?.chartSource,
-                    revision?.changedSlides, revision?.guard?.restyle?.design, revision?.guard?.pageOrder);
+                    revision?.changedSlides, revision?.guard?.restyle?.design, revision?.guard?.pageOrder,
+                    deck instanceof PresentationTurn ? deck.tableHints : revision?.tableHints);
                 }
                 if (tc.name === 'generate_image' && typeof file === 'string') {
                   const output = { type: 'file_output' as const, path: file, baseline: null };

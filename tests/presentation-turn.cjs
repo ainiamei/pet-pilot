@@ -1352,6 +1352,198 @@ module.exports = ({
     }
   });
 
+  test('6. slide table questions cite the latest revision after a PDF, follow row and column changes and export it after reload', async ({
+    browser
+  }) => {
+    const rows = structuredClone(gridRows);
+    rows[0][2] = '预算上限（万元）';
+    rows[1][2] = '8.50';
+    rows[2][2] = '12';
+    rows[3][2] = '15';
+    const workspace = folder();
+    const file = await gridInput('docx', rows);
+    let task = orchestrate(browser, [], { workspace });
+    const original = await fromFiles(task, [file], gridPrompt);
+    assert.equal(original.runStatus, 'completed', original.content);
+    const run = async (prompt, mode = 'auto') => (await task.run(mode, prompt)).messages.at(-1);
+    const edited = await run('第2页表格里「北区」的「负责人」从「李梅」改为「周琪」。');
+    assert.equal(edited.runStatus, 'completed', edited.content);
+    const snapshot = fs.readFileSync(edited.artifacts[0]);
+    const firstPdf = await run('把刚才的 PPT 导出为 PDF。');
+    assert.equal(firstPdf.runStatus, 'completed', firstPdf.content);
+    fs.unlinkSync(file);
+    const files = fs.readdirSync(workspace);
+    const ask = async (prompt, re, ranges, mode) => {
+      const reply = await run(prompt, mode);
+      assert.equal(reply.runStatus, 'answered', reply.content);
+      assert.match(reply.content, re);
+      assert.doesNotMatch(reply.content, /李梅/);
+      assert.equal(reply.chartEvidence.messageId, edited.id);
+      assert.equal(reply.chartEvidence.digest, edited.presentationFiles[0].version.digest);
+      assert.deepEqual(
+        reply.chartEvidence.table.matches,
+        ranges.map((range) => ({ page: 2, table: 1, range }))
+      );
+      assert.equal(reply.usage?.totalTokens ?? 0, 0);
+      assert(!reply.artifacts?.length && !reply.toolCalls?.length && !task.session.checkpoint);
+      assert.doesNotMatch(JSON.stringify(reply.chartEvidence), /王芳|周琪|北区|负责人|复核|李梅/);
+    };
+    await ask('第 2 页表格里，北区的负责人是谁？', /北区.*负责人.*周琪[\s\S]*第 2 页第 1 张表 B2/, ['B2']);
+    task = orchestrate(browser, [], { workspace, session: structuredClone(task.session) });
+    await ask('那南区呢？', /南区.*周宁/, ['B3'], 'chat');
+    await ask('验收条件呢？', /南区.*未完成抽检不得放行/, ['E3']);
+    await ask('北区预算上限是多少？', /预算上限.*万元.*8\.50/, ['C2']);
+    await ask('北区的负责人和截止日期分别是什么？', /北区.*周琪[\s\S]*截止日期.*8 月 20 日/, ['B2', 'D2']);
+    await ask('南区和西区的负责人分别是谁？', /南区.*周宁[\s\S]*西区.*王芳/, ['B3', 'B4']);
+    await ask('第2页第一张表B2是什么？', /周琪/, ['B2']);
+    await ask('谁负责北区？', /北区.*周琪/, ['B2']);
+    await ask('南区由谁负责？', /南区.*周宁/, ['B3']);
+    await ask('西区哪天截止？', /西区.*10 月 10 日/, ['D4']);
+    assert.deepEqual(fs.readdirSync(workspace), files);
+    const pdf = await run('把刚才的 PPT 导出为 PDF。');
+    assert.equal(pdf.runStatus, 'completed', pdf.content);
+    assert.equal(pdf.slidePdf.sourceId, edited.id);
+    assert(fs.readFileSync(edited.artifacts[0]).equals(snapshot));
+  });
+  test('6. slide table questions read a selected attachment and edits from its evidence never target a same-name delivery', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const delivery = await fromFiles(task, [await gridInput('md', gridRows)], gridPrompt);
+    const saved = fs.readFileSync(delivery.artifacts[0]);
+    const attached = path.join(folder(), path.basename(delivery.artifacts[0]));
+    const zip = await JSZip.loadAsync(saved);
+    const page = 'ppt/slides/slide2.xml';
+    zip.file(page, (await zip.file(page).async('string')).replace('李梅', '陈佳'));
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    fs.writeFileSync(attached, bytes);
+    const answer = await fromFiles(task, [attached], '北区的负责人是谁？');
+    assert.equal(answer.runStatus, 'answered', answer.content);
+    assert.match(answer.content, /北区.*陈佳/);
+    assert.equal(answer.chartEvidence.messageId, task.session.messages.at(-2).id);
+    assert(answer.chartEvidence.attachment);
+    assert(!answer.toolCalls?.length && !answer.artifacts?.length);
+    const next = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const date = await next('北区的截止日期是什么时候？');
+    assert.match(date.content, /8 月 20 日/);
+    const change = await next('修改《' + path.basename(attached) + '》第 2 页，第 1 张表 D2 改为9 月 2 日');
+    assert.equal(change.runStatus, 'completed', change.content);
+    const [revised] = change.artifacts;
+    assert.equal(path.dirname(revised), workspace);
+    assert.notEqual(revised, delivery.artifacts[0]);
+    const deck = await readPresentation(revised, fs.readFileSync(revised));
+    assert.deepEqual(deck.slides[1].table[1], ['北区', '陈佳', '8 万元', '9 月 2 日', '复核签字后方可发货']);
+    assert(fs.readFileSync(attached).equals(bytes));
+    assert(fs.readFileSync(delivery.artifacts[0]).equals(saved));
+    const read = await next('北区的截止日期是哪天？');
+    assert.match(read.content, /9 月 2 日/);
+    assert.equal(read.chartEvidence.messageId, change.id);
+  });
+  test('6. slide table questions distinguish pages, blank cells, leading zeros and merged parent labels', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const next = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const file = await gridInput('md', [
+      ['区域', '编号', '审核意见'],
+      ['北区', '003', '未交付'],
+      ['南区', '006', '已交付'],
+      ['北区', '008', '']
+    ]);
+    const result = await fromFiles(task, [file], '根据附件制作 3 页 PPT，保留全部内容。');
+    assert.equal(result.runStatus, 'completed', result.content);
+    const ambiguous = await next('北区编号是多少？');
+    assert.match(ambiguous.content, /第 2、3 页/);
+    assert.doesNotMatch(ambiguous.content, /003|008/);
+    const picked = await next('第3页');
+    assert.match(picked.content, /008/);
+    assert.deepEqual(picked.chartEvidence.pages, [3]);
+    const blank = await next('第3页北区的审核意见是什么？');
+    assert.match(blank.content, /为空白/);
+    assert.deepEqual(blank.chartEvidence.table.matches, [{ page: 3, table: 1, range: 'C2' }]);
+    const merged = path.join(folder(), '经营情况.pptx');
+    fs.writeFileSync(merged, await matrixFixture());
+    const hit = await fromFiles(task, [merged], '表格里，华南直营的第二季度实际是多少？');
+    assert.match(hit.content, /华南直营.*第二季度实际.*55/);
+    assert.deepEqual(hit.chartEvidence.table.matches, [{ page: 1, table: 1, range: 'F5' }]);
+    const address = await next('第1页表格G6是什么？');
+    assert.match(address.content, /为空白/);
+    assert.equal(address.chartEvidence.table.matches[0].range, 'G5:G6');
+    const duplicate = await next('表格里华南的第二季度实际是多少？');
+    assert.match(duplicate.content, /多个匹配/);
+    assert.doesNotMatch(duplicate.content, /55|49/);
+  });
+  test('6. slide table questions cannot use a stale or interrupted binding, hidden content or a new file at the same path', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const result = await fromFiles(task, [await gridInput('md', gridRows)], gridPrompt);
+    const [file] = result.artifacts;
+    const original = fs.readFileSync(file);
+    const answer = (await task.run('chat', '北区的负责人是谁？')).messages.at(-1);
+    assert.equal(answer.runStatus, 'answered', answer.content);
+    assert.match(answer.content, /李梅/);
+    const pinned = structuredClone(task.session);
+    for (const alter of [
+      (s) => {
+        s.messages.at(-1).chartEvidence.digest = 'stale';
+      },
+      (s) => {
+        s.messages.at(-2).inherited = true;
+      },
+      (s) => {
+        s.messages.push({ id: 'other', role: 'assistant', runStatus: 'answered', content: '聊点别的' });
+      },
+      (s) => {
+        s.messages.at(-1).toolCalls = [{ name: 'other' }];
+      }
+    ]) {
+      const session = structuredClone(pinned);
+      alter(session);
+      const copy = orchestrate(browser, ['请补充资料。'], { workspace, session });
+      const next = (await copy.run('chat', '那南区呢？')).messages.at(-1);
+      assert(!next.chartEvidence);
+      assert.doesNotMatch(next.content, /周宁/);
+    }
+    for (const unrelated of [
+      '明天的天气是什么？',
+      '如果换人，北区的负责人是谁？',
+      '北区负责人是谁？发给客户',
+      '帮我写一个关于团队的演示文稿。'
+    ]) {
+      const other = orchestrate(browser, ['请补充资料。'], { workspace, session: structuredClone(pinned) });
+      assert(!(await other.run('chat', unrelated)).messages.at(-1).chartEvidence, unrelated);
+    }
+    fs.renameSync(file, file + '.old');
+    fs.writeFileSync(file, original);
+    const stale = (await task.run('auto', '那南区呢？')).messages.at(-1);
+    assert.equal(stale.runStatus, 'needs_verification', stale.content);
+    assert(!stale.chartEvidence);
+    assert.doesNotMatch(stale.content, /周宁/);
+    const zip = await JSZip.loadAsync(original);
+    const part = 'ppt/slides/slide2.xml';
+    const xml = await zip.file(part).async('string');
+    for (const updated of [
+      xml.replace('<p:sld ', '<p:sld show="0" '),
+      xml.replace('name="Intovo Table v1"', 'name="Intovo Table v1" hidden="1"')
+    ]) {
+      assert.notEqual(updated, xml);
+      zip.file(part, updated);
+      const hidden = path.join(folder(), '隐藏.pptx');
+      fs.writeFileSync(hidden, await zip.generateAsync({ type: 'nodebuffer' }));
+      const no = await fromFiles(
+        orchestrate(browser, [], { workspace: folder() }),
+        [hidden],
+        '第2页表格B2是什么？'
+      );
+      assert.equal(no.runStatus, 'needs_verification', no.content);
+      assert(!no.chartEvidence && !no.artifacts?.length);
+      assert.doesNotMatch(no.content, /李梅/);
+    }
+  });
   test('6. Word styles, short factual paragraphs and multiple sources survive without leaving the device', async ({
     browser
   }) => {

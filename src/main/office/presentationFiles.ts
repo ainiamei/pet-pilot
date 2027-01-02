@@ -20,6 +20,56 @@ export function attachedPresentation(file: string, attachmentId: string): Presen
   return { file, version, attachmentId };
 }
 
+/** An imported chart grants read access to one user-selected attachment only.
+ * Its evidence must never count as a generated deck or a chart write target. */
+export function previousAttachment(messages: readonly ChatMessage[]) {
+  const last = messages.at(-1);
+  if (last?.role !== 'assistant' || last.inherited) return;
+  const focus = last.chartEvidence;
+  const preview = last.presentationFiles?.[0];
+  if (!focus?.attachment) {
+    if (
+      last.runStatus === 'completed' &&
+      preview?.attachmentId &&
+      last.artifacts?.length === 1 &&
+      last.artifacts[0] === preview.file
+    )
+      return { source: preview };
+    return;
+  }
+  const i = messages.findIndex((item) => item.id === focus.messageId);
+  const origin = messages[i];
+  const source = origin?.presentationFiles?.[0];
+  if (
+    !source ||
+    origin.role !== 'user' ||
+    origin.inherited ||
+    source.attachmentId !== origin.id ||
+    source.version.digest !== focus.digest
+  )
+    return;
+  for (const item of messages.slice(i + 1)) {
+    if (item.inherited || item.attachments?.length || item.toolCalls?.length) return;
+    if (item.role === 'user') continue;
+    if (item.role !== 'assistant') return;
+    if (
+      item.runStatus === 'completed' &&
+      item.presentationFiles?.[0]?.attachmentId === origin.id &&
+      item.presentationFiles[0].version.digest === focus.digest
+    )
+      continue;
+    if (
+      item.runStatus !== 'answered' ||
+      item.artifacts?.length ||
+      !item.chartEvidence?.attachment ||
+      item.chartEvidence.messageId !== origin.id ||
+      item.chartEvidence.digest !== focus.digest
+    )
+      return;
+  }
+  return { source, focus };
+}
+
 function pinnedInput(session: AgentSession, source: PresentationFile) {
   const message = session.messages.find((m) => m.id === source.attachmentId);
   if (
@@ -52,7 +102,8 @@ export function rememberPresentation(
   chartSource?: PresentationFile['chartSource'],
   changedSlides?: number[],
   design?: PresentationDesign,
-  pageOrder?: readonly number[]
+  pageOrder?: readonly number[],
+  tableHints?: string[]
 ) {
   if (!/\.pptx$/i.test(file) || !path.isAbsolute(file)) return;
   try {
@@ -91,7 +142,7 @@ export function rememberPresentation(
         : undefined;
     message.presentationFiles = [
       ...(message.presentationFiles ?? []).filter((item) => item.file !== file),
-      { file, version, slide, provisional, revisedFrom, chartSource }
+      { file, version, slide, provisional, revisedFrom, chartSource, tableHints }
     ].slice(-12);
   } catch {
     // External and linked deliveries remain available through the normal file controls.

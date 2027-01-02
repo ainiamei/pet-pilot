@@ -92,28 +92,45 @@ export function pdfFor(message: ChatMessage, origin: ChatMessage) {
   );
 }
 
+/** Only pinned table answers and PDF exports keep a delivery selected. */
 export function latestDeck(messages: readonly ChatMessage[]) {
   let index = messages.length - 1;
+  let origin: ChatMessage | undefined;
   while (index >= 0) {
     const message = messages[index];
     const source = singleDeck(message);
     if (source && (message.runStatus === 'completed' || message.runStatus === 'partially_completed'))
-      return { source, sourceId: message.id };
-    const user = messages[index - 1],
-      previous = messages[index - 2];
+      return !origin || origin === message ? { source, sourceId: message.id } : undefined;
+    const user = messages[index - 1];
     if (
-      !previous ||
-      !message.slidePdf ||
+      index < 2 ||
+      message.role !== 'assistant' ||
+      message.inherited ||
       user?.role !== 'user' ||
       user.inherited ||
-      user.attachments?.length ||
-      (!requestsSlidePdf(user.content) && !user.inputContext?.generated)
+      user.attachments?.length
     )
       return;
-    const origin = messages.find((m) => m.id === message.slidePdf?.sourceId);
-    if (!origin || !pdfFor(message, origin)) return;
+    const evidence = message.chartEvidence;
+    const id = message.slidePdf?.sourceId ?? evidence?.messageId;
+    if (!id) return;
+    origin ??= messages.find((m) => m.id === id);
+    if (!origin || origin.id !== id) return;
+    if (message.slidePdf) {
+      if (!pdfFor(message, origin) || (!requestsSlidePdf(user.content) && !user.inputContext?.generated))
+        return;
+    } else if (
+      message.runStatus !== 'answered' ||
+      !evidence?.table ||
+      evidence.attachment ||
+      message.artifacts?.length ||
+      message.toolCalls?.length ||
+      message.attachments?.length ||
+      !evidence.digest ||
+      evidence.digest !== singleDeck(origin)?.version.digest
+    )
+      return;
     index -= 2;
-    if (previous.id !== origin.id && !pdfFor(previous, origin)) return;
   }
 }
 

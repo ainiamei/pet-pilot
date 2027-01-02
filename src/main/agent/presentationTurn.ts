@@ -6,6 +6,7 @@ import { isOrdinaryChat } from './quickChat';
 import { practiceReview } from './presentationGrounding';
 import { speechRequest, writeSpeech } from './presentationSpeech';
 import { collectBrief, pageCount, pageMention, parseCount } from './presentationBrief';
+import { tableFieldHints } from './slideTableQuestion';
 import { courseCommand, courseFormula, courseGuide, presentation, retainFormula } from './presentationCourse';
 import { hasPresentationFact, presentationFacts } from './presentationFacts';
 import { measurements, missingFigure, quantitativeClaims } from './rewriteIntegrity';
@@ -1152,6 +1153,7 @@ export function presentationName(title: string, cwd: string) {
 
 /** Only the local executor chooses tools and paths. The writer returns content, never actions. */
 export class PresentationTurn {
+  tableHints?: string[];
   private output?: string;
   private pages = 0;
   private evidenceMissing = false;
@@ -1288,6 +1290,7 @@ export class PresentationTurn {
       );
       if (!draft) return;
       materials.verify();
+      this.tableHints = tableFieldHints(draft.slides.flatMap((page) => (page.table ? [page.table] : [])));
       this.pages = draft.slides.length + 1;
       this.output = file ?? presentationName(draft.title, cwd);
       this.materialSummary =
