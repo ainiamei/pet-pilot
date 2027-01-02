@@ -437,8 +437,33 @@ async function verifySelectedMetric(workbench, read, timeoutMs) {
       .join('|') === '2月|3月' &&
     JSON.stringify(pages).includes('净收入') &&
     !/完成率|1月|4月|99999/u.test(JSON.stringify(pages));
+  const originalPreserved = source.equals(await read(file));
+  const updated = await formulaWorkbook({ februarySales: 154 });
+  await writeFile(file, updated);
+  const refreshed = await ask(revised, '根据更新后的 Excel 刷新刚才的 PPT。');
+  const latest = await JSZip.loadAsync(await read(refreshed.artifacts[0]), { checkCRC32: true });
+  const plotAfter = parse(await only(latest, /^ppt\/charts\/chart\d+\.xml$/u, 'string'));
+  const bookAfter = await JSZip.loadAsync(await only(latest, /\.xlsx$/u, 'nodebuffer'), { checkCRC32: true });
+  const sheetAfter = parse(await only(bookAfter, /^xl\/worksheets\/sheet\d+\.xml$/u, 'string'));
+  const valuesAfter = (tag) =>
+    nodes(nodes(plotAfter, tag)[0], 'v')
+      .map((node) => node.textContent)
+      .join('|');
   return {
     chartRevisionVerified,
+    refreshedChartScope:
+      valuesAfter('cat') === '2月|3月' &&
+      valuesAfter('val') === '200|-30' &&
+      nodes(plotAfter, 'barDir')[0]?.getAttribute('val') === 'col' &&
+      refreshed.content.includes('更新 1 个数值'),
+    refreshedChartWorkbook:
+      !nodes(sheetAfter, 'f').length &&
+      nodes(sheetAfter, 'c')
+        .filter((c) => c.getAttribute('t') === 'n')
+        .map((c) => Number(c.textContent))
+        .join('|') === '200|-30' &&
+      copy.equals(await read(revised.artifacts[0])) &&
+      updated.equals(await read(file)),
     endpointLabelClear:
       nodes(parse(chart), 'dLbl').some(
         (label) =>
@@ -446,7 +471,7 @@ async function verifySelectedMetric(workbench, read, timeoutMs) {
           nodes(label, 'dLblPos')[0]?.getAttribute('val') === 'b'
       ) && Number(nodes(parse(chart), 'min')[0]?.getAttribute('val')) < 0,
     selectedChartScope:
-      source.equals(await read(file)) &&
+      originalPreserved &&
       result.calls.map((c) => c.name).join('|') === 'read_file|export_office_document' &&
       cache('cat').join('|') === '1月|2月|3月' &&
       labels.join('|') === '1月|2月|3月' &&

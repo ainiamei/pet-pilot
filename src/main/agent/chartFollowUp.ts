@@ -31,6 +31,11 @@ export function rememberChart(
   const { chart, sheet, selection, window, locks, title, chat, revision } = materials.request;
   if (!chart) return;
   let origin = revision?.origin;
+  if (revision?.refresh) {
+    const version = materials.tableVersion;
+    if (!version?.exists) return;
+    origin = { messageId: revision.origin.messageId, version };
+  }
   if (!origin) {
     if (chat) {
       origin =
@@ -68,6 +73,7 @@ export function rememberChart(
     textEdits: materials.textEdits,
     noteEdits: materials.noteEdits ?? [],
     pageOrder: materials.pageOrder,
+    tableBinding: materials.tableBinding,
     fieldHints: chartFields(materials.series)
   };
 }
@@ -175,6 +181,45 @@ export function chartDelivery(session: AgentSession) {
   return { last, deck, prior, focus: reply.chartEvidence };
 }
 
+/** A new file version requires an explicit, self-contained request to use the saved data. */
+function refreshRequest(prompt: string) {
+  if (prompt.length > 160 || /[\r\n]/u.test(prompt)) return;
+  let text = prompt
+    .normalize('NFKC')
+    .replace(/[ \t]/gu, '')
+    .replace(/[。!]+$/u, '');
+  const reset = /^(?:数据)?以(?:最新)?原表为准[,。]/u.test(text);
+  if (reset) text = text.slice(text.search(/[,。]/u) + 1);
+  const saved =
+    /^(?:我(?:刚刚?|已经|又)?(?:更新|修改|改|保存)了(?:原表|表格|数据|Excel)|(?:原表|表格|数据|Excel)(?:已|已经)?(?:更新|修改|保存)了?)[,。]/iu.exec(
+      text
+    );
+  text = text
+    .slice(saved?.[0].length ?? 0)
+    .replace(/^(?:请你?|麻烦你?)?(?:帮我|给我)?/u, '')
+    .replace(
+      /[,。](?:请)?保留(?:原来的?|原有的?)?(?:标题|备注|讲稿|格式|页序)(?:(?:、|和|与|及)(?:标题|备注|讲稿|格式|页序))*$/u,
+      ''
+    );
+  const target =
+    /(?:刚才的|上一份|上次的|这份|原来的)?(?:PPTX?|演示文稿|幻灯片|图表)(?:中的数据|的数据)?$/iu.exec(text);
+  if (!target) return;
+  const command = text.slice(0, target.index);
+  const action = /(?:来)?(?:刷新|更新|同步|重新生成|重做)(?:一下|一版|一份|到)?$/u.exec(command);
+  if (!action) return;
+  const prefix = command.slice(0, action.index);
+  if (!prefix && (saved || reset)) return { reset };
+  const source = prefix.replace(/^(?:按照?|用|根据|基于|把|将)/u, '');
+  if (source === prefix) return;
+  if (
+    /^(?:刚刚?(?:更新|保存|修改)的|更新后的?|修改后的?|最新的?|新版的?)?(?:原表|源表|表格|Excel|工作簿|附件|CSV|TSV)(?:中?的?数据)?$/iu.test(
+      source
+    ) ||
+    /^(?:最新的?|更新后的?|修改后的?)数据$/u.test(source)
+  )
+    return { reset };
+}
+
 export function chartFollowUp(session: AgentSession, prompt: string) {
   const delivery = chartDelivery(session);
   if (!delivery) return;
@@ -184,7 +229,8 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
   const resetText = prefix.includes('恢复自动文案');
   const dropNotes = prefix.includes('移除冲突备注');
   if ((resetText && !prior.textEdits?.length) || (dropNotes && prior.noteEdits?.length === 0)) return;
-  const current = chartCorrection(command);
+  const refresh = refreshRequest(command);
+  const current = refresh ? undefined : chartCorrection(command);
   if (
     current &&
     prior.fieldHints &&
@@ -192,7 +238,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
     !refersToChart(current, prior.fieldHints)
   )
     return;
-  const edit: Edit | undefined = current ? {} : chartEdit(command);
+  const edit: Edit | undefined = current || refresh ? {} : chartEdit(command);
   if (!edit) return;
 
   // Run file checks only inside the task's error boundary, after tool access has been checked.
@@ -201,8 +247,20 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
     const message = session.messages.find((m) => m.id === origin.messageId);
     const stale = '原表已变更或找不到原始数据，请重新添加表格。';
     if (!message || message.inherited) throw Error(stale);
+    if (refresh && (!('version' in origin) || !prior.tableBinding))
+      throw new ChartCorrectionIssue(
+        last.id,
+        '这份演示文稿缺少可核对的原表关联。',
+        '请添加最新的 XLSX、CSV 或 TSV 后重新制图。'
+      );
+    if (refresh && !refresh.reset && prior.corrections?.length)
+      throw new ChartCorrectionIssue(
+        last.id,
+        '当前演示文稿包含对话中更正的数值，可能与最新原表冲突。',
+        '如需放弃这些更正，请说「以原表为准，按最新原表刷新 PPT」。'
+      );
     const instruction = prior.instruction;
-    const history = (prior.corrections ?? []).map((ref) => {
+    const history = (refresh ? [] : (prior.corrections ?? [])).map((ref) => {
       const turn = session.messages.find((m) => m.id === ref.messageId);
       const edit =
         turn?.role === 'user' && !turn.inherited
@@ -224,11 +282,15 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
           throw Error('原表或原始制图要求已变更，请重新确认指标和公式。');
       }
       assertTaskPath(session.workspaceDir, deck.file);
+      if (
+        'version' in origin &&
+        (message.attachments?.length !== 1 || path.resolve(message.attachments[0]) !== sources.files[0])
+      )
+        throw Error(stale);
       const info = lstatSync(deck.file, { throwIfNoEntry: false });
       if (!info?.isFile() || info.size !== deck.version.size || !matchesFileVersion(deck.file, deck.version))
         throw Error('上一份演示文稿已移动或发生变化，请核对后再修改。');
     };
-    verify();
     if (edit.count !== undefined && (edit.count < 2 || edit.count > 32)) {
       throw new ChartCorrectionIssue(last.id, '图表演示文稿支持 2 到 32 页，含封面。', '请调整页数后重试。');
     }
@@ -237,7 +299,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       chart: edit.chart ?? chart,
       review: prior.review,
       chartText:
-        prior.pageOrder || (prior.textEdits?.length && !resetText) || prior.noteEdits?.length !== 0
+        refresh || prior.pageOrder || (prior.textEdits?.length && !resetText) || prior.noteEdits?.length !== 0
           ? {
               sourceId: last.id,
               edits: resetText ? [] : (prior.textEdits ?? []),
@@ -266,8 +328,18 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
         !/\.(?:xlsx|csv|tsv|md|markdown)$/iu.test(file)
       )
         throw Error(stale);
-      const info = lstatSync(file, { throwIfNoEntry: false });
-      if (!info?.isFile() || info.size !== origin.version.size) throw Error(stale);
+      const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!info?.isFile() || info.nlink !== 1n) throw Error(stale);
+      if (prior.tableBinding && sources.revision) {
+        sources.revision.tableId = last.id;
+        if (refresh)
+          sources.revision.refresh = {
+            sourceId: last.id,
+            binding: prior.tableBinding,
+            expected: info,
+            reset: Boolean(prior.corrections?.length)
+          };
+      } else if (info.size !== BigInt(origin.version.size ?? -1)) throw Error(stale);
       sources.files = [path.resolve(file)];
     } else {
       if (message.role !== origin.role) throw Error(stale);
@@ -280,6 +352,7 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
       sources.chat = message.role === 'user' ? body : message;
       sources.figures = input?.figures;
     }
+    verify();
     return {
       prompt,
       current: false,

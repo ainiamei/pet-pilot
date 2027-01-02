@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from 'node:fs';
+import { type BigIntStats, lstatSync, realpathSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import { noOmissions } from './presentationCoverage';
 import { inlineFigures, type FigureBrief } from './inlineFigures';
 import type { ChartTextRevision } from './chartText';
 import { speechRequest } from './presentationSpeech';
-import type { CorrectionPlan } from './chartCorrections';
+import { ChartCorrectionIssue, type CorrectionPlan } from './chartCorrections';
 import { reviewIntent } from './metricReview';
 import { extractChartWindow } from './chartWindow';
 import type { ChartSource, SlideSeries } from '../../shared/presentation';
@@ -45,6 +45,13 @@ export interface SourceRequest {
   window?: ChartSource['window'];
   revision?: {
     origin: ChartSource['origin'];
+    tableId?: string;
+    refresh?: {
+      sourceId: string;
+      binding: NonNullable<ChartSource['tableBinding']>;
+      expected: BigIntStats;
+      reset: boolean;
+    };
     instruction?: ChartSource['instruction'];
     resizeFrom?: string;
     verify: () => void;
@@ -270,6 +277,8 @@ export class PresentationSources {
   private readonly versions = new Map<string, ReturnType<typeof captureFileVersion>>();
   readonly documents: DocumentSource[] = [];
   readonly tables: TableSource[] = [];
+  tableBinding?: ChartSource['tableBinding'];
+  tableIssue?: ChartCorrectionIssue;
   series?: Array<SlideSeries | undefined>;
   pageOrder?: number[];
   correctedCells?: string[];
@@ -316,17 +325,28 @@ export class PresentationSources {
     const info = lstatSync(file, { bigint: true });
     if (!info.isFile() || info.size > BigInt(maxBytes) || info.nlink !== 1n)
       throw Error('请选择不超过 12 MB 且没有链接的普通文档。');
-    const version = captureFileVersion(file, { realPath: realpathSync.native(file), chunks, maxBytes }, info);
-    const origin = this.request.revision?.origin;
+    const { origin, refresh, tableId } = this.request.revision ?? {};
+    // An explicit refresh may accept an editor's atomic save at the same path. Pin
+    // the file seen before approval and still check the exact bytes at publication.
+    const realPath = origin && 'version' in origin ? origin.version.realPath : realpathSync.native(file);
+    const version = captureFileVersion(file, { realPath, chunks, maxBytes }, refresh?.expected ?? info);
     if (
       origin &&
       'version' in origin &&
+      !refresh &&
       (origin.version.realPath !== version.realPath ||
         origin.version.identity !== version.identity ||
         origin.version.digest !== version.digest ||
         origin.version.size !== version.size)
-    )
-      throw Error('原表已变更，请重新添加附件。');
+    ) {
+      if (!tableId) throw Error('原表已变更，请重新添加附件。');
+      this.tableIssue = new ChartCorrectionIssue(
+        tableId,
+        '原表已变更。',
+        '确认使用新数据时，请说「按最新原表刷新 PPT」，再继续修改。'
+      );
+      return this.tableIssue.message;
+    }
     this.versions.set(file, version);
     const bytes = Buffer.concat(chunks);
     if (this.request.chart) {

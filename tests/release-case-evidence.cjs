@@ -53,6 +53,8 @@ const requiredEvidence = {
     'formulaChartVerified',
     'selectedChartScope',
     'chartRevisionVerified',
+    'refreshedChartScope',
+    'refreshedChartWorkbook',
     'importedSlidesVerified',
     'importedComparisonVerified',
     'targetedSlideCells',

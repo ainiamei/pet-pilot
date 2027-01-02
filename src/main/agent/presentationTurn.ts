@@ -1158,6 +1158,7 @@ export class PresentationTurn {
     const speech = materials ? undefined : speechRequest(original);
     const prompt = speech?.body ?? original;
     if (materials) {
+      if (materials.tableIssue) throw materials.tableIssue;
       const pending = materials.pending;
       if (pending) {
         const attempted = calls.find((call) => call.name === 'read_file' && call.args.path === pending);
@@ -1184,12 +1185,16 @@ export class PresentationTurn {
         let noteSummary = '';
         if (materials.request.chartText) {
           progress('正在核对原稿的页序和文字，更新相关数值…');
-          const restored = await restoreChartText(materials.request.chartText, draft);
+          const restored = await restoreChartText(
+            materials.request.chartText,
+            draft,
+            Boolean(materials.request.revision?.refresh)
+          );
           materials.textEdits = restored.edits;
           materials.pageOrder = restored.order;
           materials.noteEdits = restored.narration.edits;
           materials.chartNotes = restored.narration.prefixes;
-          noteSummary = restored.narration.summary;
+          noteSummary = restored.changes + restored.narration.summary;
           materials.verify();
           verifyChartLocks(draft, materials.request.locks);
         } else if (materials.request.chartSpeech) {
@@ -1200,11 +1205,16 @@ export class PresentationTurn {
           noteSummary = '已为 ' + narration.prefixes.size + ' 页配好讲稿，可在预览中展开「备注」。';
         }
         materials.correctedCells = draft.correctedCells;
+        materials.tableBinding = draft.tableBinding;
         materials.singleTable = tables.length === 1 && tables[0].tables.length === 1;
         this.pages = draft.slides.length + 1;
         this.output = file ?? presentationName(draft.title, cwd);
         materials.series = draft.slides.map((s) => s.chart);
         this.materialSummary =
+          (materials.request.revision?.refresh
+            ? '已按最新原表刷新。' +
+              (materials.request.revision.refresh.reset ? '本稿采用表内数值，未沿用对话更正。' : '')
+            : '') +
           (materials.request.revision ? '已另存新稿，原稿已保留。' : '') +
           (materials.pageOrder ? '已按调整后的页序核对图表和封面。' : '') +
           (materials.textEdits?.length ? '已保留 ' + materials.textEdits.length + ' 处手动修改。' : '') +

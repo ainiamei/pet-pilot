@@ -1,7 +1,7 @@
 const JSZip = require('jszip');
 
 // Independent Excel source. Old cached formula values are deliberately incorrect.
-async function formulaWorkbook({ cached = true, firstFormula } = {}) {
+async function formulaWorkbook({ cached = true, firstFormula, februarySales = 54 } = {}) {
   const zip = new JSZip();
   const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
   const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -93,7 +93,7 @@ async function formulaWorkbook({ cached = true, firstFormula } = {}) {
     );
   const data = [
     [80, 120, 20, 240],
-    [54, 76, 30, 150],
+    [februarySales, 76, 30, 150],
     [0, 0, 30, 0],
     [195, 235, 10, 400]
   ];

@@ -87,6 +87,8 @@ export interface ChartSource {
   /** Original one-based chart deck pages, in the user's current order. */
   pageOrder?: number[];
   fieldHints?: string[];
+  /** Fingerprints of the selected schema and ordered category keys, without cell contents. */
+  tableBinding?: { schema: string; keys: string; rows: number };
   sheet?: string;
   selection?: ChartSelection;
   window?: ChartWindow;

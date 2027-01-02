@@ -27,6 +27,7 @@ module.exports = ({
   verifyPresentationPages,
   readPresentation,
   buildWorkbook,
+  chartFollowUp,
   presentationRequest
 }) => {
   const folder = () => fs.mkdtempSync(path.join(scratch, 'charts-'));
@@ -135,6 +136,189 @@ module.exports = ({
   const handNote = '请区域负责人用 2 分钟分享一个客户案例。';
   const memo = (n, text = handNote) => '给第' + n + '页加一句备注「' + text + '」';
   const salesChange = '把华南的销售额从85万元改成105万元。';
+  const latest = '我更新了原表，请按最新数据刷新刚才的 PPT，保留标题和备注，同时导出一份 PDF。';
+  const updatedRows = [rows[0], rows[1], ['2月', '1350', '89%'], ...rows.slice(3), ['5月', '1010', '97%']];
+  test('6. relink workbook never interprets a question, new source, unrelated turn or send instruction as approval', async ({
+    browser
+  }) => {
+    const task = orchestrate(browser, [], { workspace: folder() });
+    const file = path.join(folder(), '指标.xlsx');
+    fs.writeFileSync(file, await workbook());
+    await inspectCharts(await ask(task, file, query));
+    for (const prompt of [
+      '能否按最新原表刷新 PPT？',
+      '不要按最新原表刷新 PPT',
+      '按最新原表刷新 PPT 并发送给客户',
+      '按最新数据刷新 PPT，覆盖原稿',
+      '把另一个工作簿同步到 PPT',
+      '根据 /tmp/指标.xlsx 刷新 PPT',
+      '如果我更新了原表，帮我刷新 PPT',
+      '帮我刷新 PPT',
+      '修改原表，刷新 PPT'
+    ])
+      assert.equal(chartFollowUp(task.session, prompt), undefined, prompt);
+    const refresh = '根据更新后的 Excel 刷新刚才的 PPT。';
+    assert.equal(typeof chartFollowUp(task.session, refresh), 'function');
+    task.session.messages.push({
+      id: 'unrelated',
+      role: 'assistant',
+      content: '其他问题',
+      runStatus: 'answered'
+    });
+    assert.equal(chartFollowUp(task.session, refresh), undefined);
+  });
+  test('6. relink workbook recalculates stale formula caches and keeps a selected range, columns and window', async ({
+    browser
+  }) => {
+    const task = orchestrate(browser, [], { workspace: folder() });
+    const file = path.join(folder(), '范围核验.xlsx');
+    fs.writeFileSync(file, await formulaWorkbook());
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    await inspectCharts(
+      await ask(
+        task,
+        file,
+        '把「经营概览」工作表的 A1:C4 做成 PPT，以“月份”为横轴，只展示“完成率”，用折线图，不联网。'
+      )
+    );
+    await inspectCharts(await run('改成只看最后两个月。'));
+    const before = await inspectCharts(await run('换成“净收入（万元）”，改用柱状图。'));
+    assert.deepEqual(before.charts[0].values, [100, -30]);
+    fs.writeFileSync(file, await formulaWorkbook({ februarySales: 154 }));
+    const fresh = await run('根据更新后的 Excel 刷新刚才的 PPT。');
+    const after = await inspectCharts(fresh);
+    assert.deepEqual(after.charts[0].values, [200, -30]);
+    assert.deepEqual(after.charts[0].labels, ['2月', '3月']);
+    assert.match(fresh.content, /更新 1 个数值/u);
+    assert.deepEqual(
+      fresh.toolCalls.map((c) => c.name),
+      ['read_file', 'export_office_document']
+    );
+    assert.deepEqual(fs.readFileSync(before.file), before.bytes);
+  });
+  test('6. relink workbook after saving Excel keeps hand edits and pins the new version across reload', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(folder(), '指标.xlsx');
+    fs.writeFileSync(file, await workbook());
+    const task = orchestrate(browser, [], { workspace });
+    const initial = await inspectCharts(await ask(task, file, query));
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const page = initial.slides.findIndex((s) => s.chart?.name === '营收（万元）') + 1;
+    assert(page > 1);
+    await inspectCharts(await run('把第' + page + '页的标题改为「收入趋势」'));
+    const note = '请区域负责人分享一个客户案例。';
+    const prior = await inspectCharts(await run(memo(page, note)));
+    const bytes = await buildWorkbook([{ name: '月度数据', rows: updatedRows }]);
+    fs.writeFileSync(file + '.tmp', bytes);
+    fs.renameSync(file + '.tmp', file);
+    const resumed = reload(browser, workspace, task.session);
+    const refreshed = (await resumed.run('auto', latest)).messages.at(-1);
+    assert.equal(refreshed.runStatus, 'completed', refreshed.content);
+    assert.equal(refreshed.artifacts?.length, 2);
+    assert.equal(refreshed.usage?.totalTokens ?? 0, 0);
+    assert.match(refreshed.content, /刷新.*更新 2 个数值，新增 2 个数据点/u);
+    pdfBytes(refreshed.artifacts[1], 4);
+    const updated = await inspectCharts({ ...refreshed, artifacts: [refreshed.artifacts[0]] });
+    assert.equal(updated.slides[page - 1].paragraphs[0], '收入趋势');
+    assert(updated.slides[page - 1].notes.includes(note));
+    assert.deepEqual(updated.charts[0].values, [0, 1350, -30, 976, 1010]);
+    assert.deepEqual(updated.charts[1].values, [0, 0.89, 1.05, 0.96, 0.97]);
+    const again = reload(browser, workspace, resumed.session);
+    const next = await inspectCharts((await again.run('auto', '换成柱状图')).messages.at(-1));
+    assert.deepEqual(next.charts[0].values, updated.charts[0].values);
+    assert.equal(next.charts[0].kind, 'column');
+    assert.equal(next.slides[page - 1].paragraphs[0], '收入趋势');
+    assert.deepEqual(fs.readFileSync(prior.file), prior.bytes);
+    assert.deepEqual(fs.readFileSync(initial.file), initial.bytes);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+  });
+  test('6. relink workbook only on request, refuse conflicting corrections and keep the chosen data on retry', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const file = path.join(folder(), '收入.csv');
+    const input = '月份,收入\n1月,80\n2月,70\n3月,60';
+    fs.writeFileSync(file, input);
+    const task = orchestrate(browser, [], { workspace });
+    await inspectCharts(await ask(task, file, '把附件做成 PPT，画折线图。'));
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    fs.writeFileSync(file, input.replace('70', '75'));
+    const stale = await run('换成柱状图');
+    assert.equal(stale.runStatus, 'answered', stale.content);
+    assert.match(stale.content, /原表已变更.*刷新/u);
+    assert(!stale.artifacts?.length);
+    const fresh = await inspectCharts(await run('按最新原表刷新 PPT'));
+    assert.deepEqual(fresh.charts[0].values, [80, 75, 60]);
+    assert.equal(fresh.charts[0].kind, 'line');
+    const corrected = await inspectCharts(await run('把2月的收入改成65。'));
+    assert.deepEqual(corrected.charts[0].values, [80, 65, 60]);
+    fs.writeFileSync(file, input.replace('70', '90'));
+    const conflict = await run('我更新了原表，帮我刷新一下 PPT');
+    assert.equal(conflict.runStatus, 'answered', conflict.content);
+    assert.match(conflict.content, /更正.*以原表为准/u);
+    assert(!conflict.artifacts?.length);
+    const approved = await inspectCharts(await run('以原表为准，按最新原表刷新 PPT'));
+    assert.deepEqual(approved.charts[0].values, [80, 90, 60]);
+    const revised = await inspectCharts(await run('只看最后两个月'));
+    assert.deepEqual(revised.charts[0].values, [90, 60]);
+    fs.appendFileSync(file, '\n4月,56');
+    const latestPair = await run('根据更新后的表格重新生成一版 PPT');
+    const trailing = await inspectCharts(latestPair);
+    assert.deepEqual(trailing.charts[0].values, [60, 56]);
+    assert.match(latestPair.content, /新增 1 个数据点，1 个数据点移出展示范围/u);
+    const same = await run('按最新数据刷新 PPT');
+    assert.match(same.content, /展示范围内的数值没有变化/u);
+    assert.deepEqual(fs.readFileSync(corrected.file), corrected.bytes);
+  });
+  test('6. relink workbook rejects a different projection, units, reordered keys and edits during read or export', async ({
+    browser
+  }) => {
+    const input = '月份,收入\n1月,80\n2月,70\n3月,60';
+    for (const mutation of ['header', 'unit', 'keys', 'shorter', 'during-read', 'during-export']) {
+      const workspace = folder();
+      const file = path.join(workspace, '业绩.csv');
+      fs.writeFileSync(file, input);
+      const task = orchestrate(browser, [], { workspace });
+      const original = await inspectCharts(await ask(task, file, '把附件做成 PPT，画折线图。'));
+      const changes = {
+        header: input.replace('收入', '成本'),
+        unit: input.replace(/\d0/gu, '10%'),
+        keys: input.replace('1月', '4月'),
+        shorter: input.split('\n').slice(0, 3).join('\n')
+      };
+      fs.writeFileSync(file, changes[mutation] ?? input.replace('70', '77'));
+      let raced = false;
+      const runner = orchestrate(browser, [], {
+        workspace,
+        session: task.session,
+        onPresenceChange: ({ statusText }) => {
+          if (
+            !raced &&
+            mutation.startsWith('during') &&
+            statusText?.includes(mutation === 'during-read' ? '正在读取' : '正在写入图表')
+          ) {
+            raced = true;
+            fs.writeFileSync(file, input.replace('70', '78'));
+          }
+        }
+      });
+      const result = (await runner.run('auto', '把最新表格同步到刚才的 PPT。')).messages.at(-1);
+      if (mutation.startsWith('during')) assert(raced, mutation);
+      else {
+        assert.equal(result.runStatus, 'answered', result.content);
+        assert.match(result.content, /字段、单位或原有分类/u);
+      }
+      assert.notEqual(result.runStatus, 'completed', mutation);
+      assert(!result.artifacts?.length);
+      assert.deepEqual(
+        fs.readdirSync(workspace).filter((n) => n.endsWith('.pptx')),
+        [path.basename(original.file)]
+      );
+      assert.deepEqual(fs.readFileSync(original.file), original.bytes);
+    }
+  });
   test('6. chart narration requested with a new deck is delivered, verified and retained locally on the first turn', async ({
     browser
   }) => {

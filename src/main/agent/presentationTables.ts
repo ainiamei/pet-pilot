@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
-import type { SlideSeries } from '../../shared/presentation';
+import type { ChartSource, SlideSeries } from '../../shared/presentation';
 import { tableSource as answerTable } from './chatTableExport';
 import { figureReport, figureSheet } from './inlineFigures';
 import { calculatedMetrics, formulaText, multiReport, type ChartMetric } from './metricReview';
@@ -190,10 +191,45 @@ function extremes(chart: SlideSeries) {
   return ['最高 · ' + key(high), chartValue(high, format), '最低 · ' + key(low), chartValue(low, format)];
 }
 
+/** Bind the entire projection, even when the visible window only shows the last few months. */
+function bindTable(
+  table: ChartSheet,
+  units: string[],
+  refresh?: NonNullable<SourceRequest['revision']>['refresh']
+) {
+  const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const [header, ...data] = table.rows;
+  const keys = data.map((row) => row[0]);
+  const schema = hash([table.name, table.location?.headerRow, table.location?.columns, header, units]);
+  if (refresh) {
+    const saved = refresh.binding;
+    if (
+      saved.schema !== schema ||
+      saved.rows > keys.length ||
+      saved.keys !== hash(keys.slice(0, saved.rows)) ||
+      new Set(keys).size !== keys.length
+    ) {
+      throw new ChartCorrectionIssue(
+        refresh.sourceId,
+        '原表的工作表、字段、单位或原有分类顺序发生变化。',
+        '请重新添加表格并确认制图范围。'
+      );
+    }
+  }
+  return { schema, keys: hash(keys), rows: keys.length } satisfies ChartSource['tableBinding'];
+}
+
 export function chartOutline(inputs: TableSource[], request: SourceRequest, count?: number) {
   try {
     return buildChartOutline(inputs, request, count);
   } catch (error) {
+    if (error instanceof ChartCorrectionIssue) throw error;
+    if (request.revision?.refresh && error instanceof Error)
+      throw new ChartCorrectionIssue(
+        request.revision.refresh.sourceId,
+        error.message,
+        '请核对原表后重新刷新。'
+      );
     // A valid replacement can still invalidate a dependent formula or chart (e.g. division by zero).
     if (request.revision?.resizeFrom && error instanceof Error)
       throw new ChartCorrectionIssue(
@@ -207,10 +243,9 @@ export function chartOutline(inputs: TableSource[], request: SourceRequest, coun
 }
 
 function buildChartOutline(inputs: TableSource[], request: SourceRequest, count?: number) {
-  if (
-    (request.selection || request.window || request.corrections) &&
-    (inputs.length !== 1 || inputs[0].tables.length !== 1)
-  )
+  const refresh = request.revision?.refresh;
+  const single = inputs.length === 1 && inputs[0].tables.length === 1;
+  if ((refresh || request.selection || request.window || request.corrections) && !single)
     throw Error('选择制图范围或字段时，请明确使用一张表格。');
   const patch = request.corrections
     ? correctChart(
@@ -231,6 +266,15 @@ function buildChartOutline(inputs: TableSource[], request: SourceRequest, count?
     )
   );
   if (!original.length) throw Error('未找到完整的图表数据，请核对表头和数值。');
+  const tableBinding =
+    single && request.files.length === 1 && /\.(?:xlsx|csv|tsv)$/iu.test(inputs[0].name)
+      ? bindTable(
+          selectedTable(inputs[0].tables[0], request.selection),
+          original.map(({ series }) => series.format.match(/[¥￥$%]/u)?.[0] ?? ''),
+          refresh
+        )
+      : undefined;
+  if (refresh && !tableBinding) throw Error('未能核对原表的制图范围。');
   if (request.review && (inputs.length !== 1 || inputs[0].tables.length !== 1))
     throw Error('请先指定一张表进行汇总，避免把不同来源的行错误对齐。');
   const metrics: ChartMetric[] = request.review ? calculatedMetrics(original, request.review) : original;
@@ -387,6 +431,7 @@ function buildChartOutline(inputs: TableSource[], request: SourceRequest, count?
     recalculated,
     selectionSummary,
     subtitle: report?.subtitle,
+    tableBinding,
     correctedCells: patch?.addresses
   };
 }

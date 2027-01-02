@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 
-import type { ChartNoteEdit, ChartSource, ChartTextEdit, SlideDeck } from '../../shared/presentation';
+import type {
+  ChartNoteEdit,
+  ChartSource,
+  ChartTextEdit,
+  SlideDeck,
+  SlideSeries
+} from '../../shared/presentation';
 import { restoreChartNarration } from './chartNarration';
 import { presentationLineCount } from '../export/presentationLines';
 import { ChartCorrectionIssue } from './chartCorrections';
@@ -163,8 +169,38 @@ function merge(edit: ChartTextEdit, revised: string, fresh: string) {
   return fingerprints(result).numbers === next.numbers ? result : undefined;
 }
 
+// Compare by metric and category rather than slide position. A rolling window
+// can drop old points at one end while adding new points at the other.
+function chartChanges(deck: SlideDeck, draft: ChartDraft) {
+  const points = (pages: readonly { chart?: SlideSeries }[]) => {
+    const values = new Map<string, number>();
+    for (const { chart } of pages) {
+      if (!chart) continue;
+      for (const [index, label] of chart.labels.entries()) {
+        const key = JSON.stringify([chart.name, label]);
+        if (values.has(key)) throw Error('图表中有重复的分类和指标，无法逐项核对更新。');
+        values.set(key, chart.values[index]);
+      }
+    }
+    return values;
+  };
+  const prior = points(deck.slides);
+  let changed = 0;
+  let added = 0;
+  for (const [key, value] of points(draft.slides)) {
+    if (!prior.has(key)) added++;
+    else if (prior.get(key) !== value) changed++;
+    prior.delete(key);
+  }
+  const parts = [];
+  if (changed) parts.push('更新 ' + changed + ' 个数值');
+  if (added) parts.push('新增 ' + added + ' 个数据点');
+  if (prior.size) parts.push(prior.size + ' 个数据点移出展示范围');
+  return parts.length ? '图表中' + parts.join('，') + '。' : '展示范围内的数值没有变化。';
+}
+
 /** Resolve custom text from the pinned copy, before any file is written. */
-export async function restoreChartText(revision: ChartTextRevision, draft: ChartDraft) {
+export async function restoreChartText(revision: ChartTextRevision, draft: ChartDraft, refresh = false) {
   const deck = await revision.load();
   const { destination, order } = revisionPlan(deck, draft, revision.pageOrder);
   const retained: ChartTextEdit[] = [];
@@ -212,5 +248,10 @@ export async function restoreChartText(revision: ChartTextRevision, draft: Chart
     });
   }
   const narration = restoreChartNarration(revision, deck, draft, destination, order);
-  return { edits: retained.length ? retained : undefined, order, narration };
+  return {
+    edits: retained.length ? retained : undefined,
+    order,
+    narration,
+    changes: refresh ? chartChanges(deck, draft) : ''
+  };
 }
