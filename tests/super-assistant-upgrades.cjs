@@ -142,7 +142,8 @@ buildSync({
       "export { isOrdinaryChat, isFastChatEligible } from './src/main/agent/quickChat';",
       "export { ModelRouter } from './src/main/agent/modelRouter';",
       "export { computeLicenseExpiryWarning } from './src/renderer/workbench/components/LicenseExpiryBanner';",
-      "export { detectWindowsGpuInfo, resolveWindowsInferenceProfile, buildWindowsLlamaServerFlags } from './src/main/models/winInferenceTuning';"
+      "export { detectWindowsGpuInfo, resolveWindowsInferenceProfile, buildWindowsLlamaServerFlags } from './src/main/models/winInferenceTuning';",
+      "export { resolveWindowsFontFallback, normalizeWindowsDeliveryPath, discoverWindowsDeliveryToolchain } from './src/main/system/windowsDeliveryParity';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -505,7 +506,10 @@ const {
   computeLicenseExpiryWarning,
   detectWindowsGpuInfo,
   resolveWindowsInferenceProfile,
-  buildWindowsLlamaServerFlags
+  buildWindowsLlamaServerFlags,
+  resolveWindowsFontFallback,
+  normalizeWindowsDeliveryPath,
+  discoverWindowsDeliveryToolchain
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -8198,6 +8202,44 @@ rl.on('line', (l) => {
     const flags = buildWindowsLlamaServerFlags(cpuFallback);
     assert.equal(flags.includes('--no-warmup'), true);
     console.log('PASS 135. Windows GPU/CPU inference tuning selects CUDA/Vulkan/DirectML layers and gracefully falls back to CPU');
+  }
+
+  // 136. M2: Windows Per-Monitor DPI V2 driver parity & Office/PDF/DWG font/path/toolchain discovery
+  {
+    const winPs1 = fs.readFileSync(path.join(root, 'drivers-native/win/win-driver.ps1'), 'utf-8');
+    const resPs1 = fs.readFileSync(path.join(root, 'resources/bin/win-driver.ps1'), 'utf-8');
+    assert.equal(winPs1, resPs1, 'resources/bin/win-driver.ps1 must stay synced with drivers-native/win/win-driver.ps1');
+    assert.match(winPs1, /SetProcessDpiAwarenessContext/);
+    assert.match(winPs1, /EnablePerMonitorDpiV2/);
+    assert.match(winPs1, /"dpi-info"/);
+
+    // Font fallback prevents tofu/overhang when rendering macOS templates on Windows
+    const pfFont = resolveWindowsFontFallback('PingFang SC');
+    assert.equal(pfFont.resolved, 'Microsoft YaHei');
+    assert.equal(pfFont.mapped, true);
+    const monoFont = resolveWindowsFontFallback('Menlo');
+    assert.equal(monoFont.resolved, 'Consolas');
+
+    // Long path normalization adds \\?\ prefix when >= 248 chars
+    const longWinPath = 'C:/Users/Engineer/Projects/' + 'sub/'.repeat(65) + 'housing-drawing.dwg';
+    const normLong = normalizeWindowsDeliveryPath(longWinPath);
+    assert.ok(normLong.startsWith('\\\\?\\C:\\Users\\Engineer\\'));
+    assert.equal(normalizeWindowsDeliveryPath('D:/drawings/part.dwg'), 'D:\\drawings\\part.dwg');
+
+    // Toolchain discovery finds LibreOffice, Office16, and ODA DWG converter cleanly
+    const mockInstalled = new Set([
+      'C:\\Program Files\\LibreOffice\\program\\soffice.exe',
+      'C:\\Program Files\\Microsoft Office\\root\\Office16\\POWERPNT.EXE',
+      'C:\\Program Files\\ODA\\ODAFileConverter\\ODAFileConverter.exe'
+    ]);
+    const tc = discoverWindowsDeliveryToolchain({
+      env: { ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', LOCALAPPDATA: 'C:\\Users\\Dev\\AppData\\Local' },
+      existsSync: (p) => mockInstalled.has(p)
+    });
+    assert.equal(tc.hasPdfExport, true);
+    assert.equal(tc.hasNativeOffice, true);
+    assert.equal(tc.hasDwgConverter, true);
+    console.log('PASS 136. Windows Per-Monitor DPI V2 driver and Office/PDF/DWG parity helpers verified');
   }
 }
 
