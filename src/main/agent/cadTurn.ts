@@ -1,52 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type { AgentSession, ChatMessage, PetPresenceState, ToolCallEntry } from '../../shared/types';
+import type { PetPresenceState, ToolCallEntry } from '../../shared/types';
 import type { Drawing } from '../../shared/cad';
-import type { AppStore } from '../store/appStore';
 import { getSharedUndoLedger } from '../store/undoLedger';
 import { cadDrawing } from '../cad/dwg';
 import { selectedCircle, type CadIntent } from '../cad/cadIntent';
-import { assertTaskPath } from './taskPath';
-
-interface Context {
-  session: AgentSession;
-  assistantMsg: ChatMessage;
-  store: AppStore;
-  startedAt: number;
-  signal: AbortSignal;
-  authorize: (call: ToolCallEntry, waiting: (pending: boolean) => void) => Promise<string | undefined>;
-  publishReply: () => void;
-  onPresenceChange: (state: PetPresenceState) => void;
-  markTool: (mutating: boolean) => void;
-  registerUndo: (transaction: { id: string; label: string }) => void;
-}
-
-function destination(session: AgentSession, filename: string | undefined, title: string) {
-  const cwd = session.currentCwd || session.workspaceDir;
-  assertTaskPath(session.workspaceDir, cwd);
-  const folder = realpathSync(cwd);
-  const identity = statSync(folder, { bigint: true });
-  const verify = (file: string) => {
-    const current = statSync(cwd, { bigint: true });
-    if (
-      realpathSync(cwd) !== folder ||
-      current.dev !== identity.dev ||
-      current.ino !== identity.ino ||
-      path.dirname(file) !== folder
-    )
-      throw Error('当前目录已变更，请重新确认。');
-    assertTaskPath(session.workspaceDir, file);
-    if (lstatSync(file, { throwIfNoEntry: false })) throw Error('同名 DWG 已存在，请指定新文件名。');
-  };
-  for (let i = 1; i <= 100; i++) {
-    const file = path.join(folder, filename ?? title + (i === 1 ? '' : ' (' + i + ')') + '.dwg');
-    if (!filename && lstatSync(file, { throwIfNoEntry: false })) continue;
-    verify(file);
-    return { file, verify };
-  }
-  throw Error('同名图纸过多，请指定新文件名。');
-}
+import { copyDestination, type LocalFileContext } from './localFileTurn';
 
 function summary(drawing: Drawing) {
   const counts = Object.entries(drawing.counts)
@@ -77,7 +36,7 @@ function snapshot(drawing: Drawing, changed?: string[]) {
   return { path, revision, units, entities: preview, changed, readOnly: Boolean(drawing.readOnlyReason) };
 }
 
-export async function runCadTurn(request: CadIntent, ctx: Context) {
+export async function runCadTurn(request: CadIntent, ctx: LocalFileContext) {
   const { session, assistantMsg: reply, signal } = ctx;
   const notify = (phase: PetPresenceState['phase'], statusText: string) =>
     ctx.onPresenceChange({ phase, statusText, sessionId: session.id });
@@ -139,7 +98,7 @@ export async function runCadTurn(request: CadIntent, ctx: Context) {
     }
     if (request.action === 'inspect') throw Error('未读取到图纸。');
     const title = request.action === 'create' ? request.title : '零件修订';
-    const { file, verify } = destination(session, request.filename, title);
+    const { file, verify } = copyDestination(session, request.filename, title, '.dwg');
     call.args =
       request.action === 'create'
         ? { action: 'create', part: request.part, outputPath: file }

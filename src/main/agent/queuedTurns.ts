@@ -7,6 +7,7 @@ import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
 import { notesForTurn } from './presentationNotes';
 import { cadRequest } from '../cad/cadIntent';
+import { isWordRequest } from './wordRequest';
 import { resolveMentionInput } from './contextMentions';
 import {
   delimitedImageLookup,
@@ -34,7 +35,8 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
     !input.sourceContext &&
     !input.sourceQuotes?.length &&
     !input.mentionPin &&
-    cadRequest(input.prompt, input.attachments, session?.messages.at(-1))
+    (isWordRequest(input.prompt, input.attachments, session?.messages.at(-1)) ||
+      cadRequest(input.prompt, input.attachments, session?.messages.at(-1)))
   )
     return mode;
   if (

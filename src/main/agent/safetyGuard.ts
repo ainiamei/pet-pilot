@@ -155,6 +155,13 @@ export async function evaluateToolSafety(
         sandboxEscalation: true
       };
     }
+    if (toolName === 'office_file' && args.action === 'patch' && typeof args.wordLocations === 'string') {
+      return {
+        requiresApproval: true, riskLevel: 'medium', sandboxEscalation: true,
+        title: '允许另存 Word 修订稿？',
+        detail: '将修改' + args.wordLocations + '。新建文件 ' + String(args.outputPath) + '，不覆盖已有文件。'
+      };
+    }
     if (toolName === 'cad_drawing') {
       return {
         requiresApproval: true, riskLevel: 'medium', sandboxEscalation: true,

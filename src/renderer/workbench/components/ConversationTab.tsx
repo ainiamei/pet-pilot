@@ -940,6 +940,19 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                       }}
                     />
                   ))}
+                {desktopAvailable && msg.wordQuestion && !msg.inherited && index === history.length - 1 &&
+                  !checkpoint && !turnRunning && !queuedTurnCount && (execMode === 'auto' || execMode === 'computer_use') && (
+                    <div className="chat-artifact-links" role="group" aria-label="选择 Word 修改位置">
+                      {msg.wordQuestion.choices.map((choice, id) => (
+                        <button type="button" key={id} className="btn btn-ghost" title="填入答复，发送后生效"
+                          disabled={Boolean(promptInput.trim() || attachments.length || pastedImages.length || selectedSkill)}
+                          onClick={() => {
+                            updateDraft({ prompt: '第 ' + (id + 1) + ' 处', error: '' });
+                            composerInput.current?.focus();
+                          }}>{choice}</button>
+                      ))}
+                    </div>
+                  )}
                 {desktopAvailable && msg.presentationQuestion && !msg.inherited && index === history.length - 1 &&
                   !checkpoint && !turnRunning && !queuedTurnCount && (execMode === 'auto' || execMode === 'computer_use') && (
                     <div className="chat-artifact-links" role="group" aria-label="选择并填入答复">

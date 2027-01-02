@@ -360,6 +360,8 @@ export interface ChatMessage {
   artifacts?: string[];
   presentationFiles?: import('./presentation').PresentationFile[];
   cadSnapshot?: import('./cad').CadSnapshot;
+  wordFiles?: import('./wordRevision').WordSource[];
+  wordQuestion?: import('./wordRevision').WordQuestion;
   slidePdf?: { sourceId: string; digest: string; file: string };
   presentationQuestion?: import('./presentation').PresentationQuestion;
   chartCorrectionFor?: string;

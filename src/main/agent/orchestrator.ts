@@ -1,6 +1,9 @@
 import { chatTableRequest } from './chatTableExport';
 import { cadRequest } from '../cad/cadIntent';
 import { runCadTurn } from './cadTurn';
+import { rememberWord, wordRequest } from './wordRequest';
+import { runWordTurn } from './wordTurn';
+import type { LocalFileContext } from './localFileTurn';
 import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
@@ -921,15 +924,19 @@ export class AgentOrchestrator {
     const resolveTyped = !resume && !params.remote && !params.sourceContext && !params.imChoice &&
       !params.queuedAt && mode !== 'background' && mode !== 'deep_research' && mentionsIn(params.prompt);
     const quoted = Boolean(quotes?.length || mentionPin || resolveTyped);
-    const cad = !notes && !resume && !quoted && !params.remote && !params.skillId && !params.sourceContext &&
+    const userMessageId = randomUUID();
+    const localFile = !notes && !resume && !quoted && !params.remote && !params.skillId && !params.sourceContext &&
       !params.imChoice && !params.research && !session?.goal && !session?.tabHandoffOrigin &&
       !session?.checkpoint && !session?.plan?.some(step => step.status !== 'done') &&
-      (mode === 'auto' || mode === 'computer_use') ? cadRequest(params.prompt, params.attachments, session?.messages.at(-1)) : undefined;
-    const imagePreview = resume || planModeActive || quoted || cad ? undefined : imagePreviewIntent(params);
+      (mode === 'auto' || mode === 'computer_use');
+    const wordEdit = localFile ? wordRequest(params.prompt, params.attachments, session?.messages.at(-1), userMessageId) : undefined;
+    const cad = localFile && !wordEdit ? cadRequest(params.prompt, params.attachments, session?.messages.at(-1)) : undefined;
+    const fileTurn = wordEdit || cad;
+    const imagePreview = resume || planModeActive || quoted || fileTurn ? undefined : imagePreviewIntent(params);
     const revisionFile = !quoted && !resume && !planModeActive && session && imageRevisionIntent(params)
       ? selectGeneratedImage(session.messages, { open: false }) : undefined;
     const previousPrompt = revisionFile && session ? generatedImagePrompt(session.messages, revisionFile) : undefined;
-    const imageDescription = resume || planModeActive || quoted || cad ? undefined : previousPrompt?.slice(0, 2000) ?? directImageDescription(params);
+    const imageDescription = resume || planModeActive || quoted || fileTurn ? undefined : previousPrompt?.slice(0, 2000) ?? directImageDescription(params);
     const imageRequest = imageDescription !== undefined;
     if (this.readOnlyChatWorker && (mode !== 'chat' || resume || params.remote || imageRequest || imagePreview?.open ||
         /^\/search(?:\s|$)/i.test(params.prompt.trim()))) {
@@ -964,10 +971,9 @@ export class AgentOrchestrator {
     const imageQuestion = !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal && !session.checkpoint &&
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
-    const simpleRead = !cad && !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
+    const simpleRead = !fileTurn && !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
       !params.research && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
       !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched;
-    const userMessageId = randomUUID();
     const localDeck = !notes && simpleRead && !params.remote && !session.tabHandoffOrigin &&
       !quoted && !params.attachments?.length && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'auto' || mode === 'computer_use') && !planModeActive;
@@ -1030,6 +1036,7 @@ export class AgentOrchestrator {
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     const userMsg: ChatMessage = {
       id: userMessageId,
+      ...(wordEdit && 'source' in wordEdit && wordEdit.source.attachmentId === userMessageId && { wordFiles: [wordEdit.source] }),
       ...(slides && 'source' in slides && slides.source.attachmentId === userMessageId && { presentationFiles: [slides.source] }),
       role: 'user',
       content: notes ? message : effectiveUserPrompt,
@@ -1275,7 +1282,7 @@ export class AgentOrchestrator {
     const localRerun = recheck?.intent === 'rerun';
     if (localRerun) assistantMsg.routeBadge = '本地复验';
     const missingModel = settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai);
-    if (!cad && !discovery && !localRerun && !localStatus && !diagnoses && !savingTable && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && missingModel) {
+    if (!fileTurn && !discovery && !localRerun && !localStatus && !diagnoses && !savingTable && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && missingModel) {
       assistantMsg.failed = true;
       assistantMsg.runStatus = 'failed';
       assistantMsg.content =
@@ -1359,13 +1366,15 @@ export class AgentOrchestrator {
     };
     this.onPresenceChange({ phase: 'planning', statusText: localStatus ? '正在核对命令记录…' : chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
-      if (cad) {
-        await runCadTurn(cad, {
+      if (cad || wordEdit) {
+        const context: LocalFileContext = {
           session, assistantMsg, store: this.store, startedAt, signal: abortController.signal,
           authorize: (call, waiting) => this.authorize(call.name, call.args, session,
             Boolean(settings.ai.requireApprovalForSensitive), abortController.signal, waiting),
           onPresenceChange: this.onPresenceChange, publishReply, registerUndo, markTool
-        });
+        };
+        if (wordEdit) await runWordTurn(wordEdit, context);
+        else if (cad) await runCadTurn(cad, context);
         return session;
       }
       if (diagnoses) {
@@ -4873,6 +4882,8 @@ ${session.rollingSummary}` });
                   (tc.name !== 'office_file' || mutating)) {
                 const newArts = [...(typeof file === 'string' ? [file] : []), ...extraArtifacts];
                 assistantMsg.artifacts = [...new Set([...(assistantMsg.artifacts ?? []), ...newArts])].slice(-12);
+                if (typeof file === 'string' && (tc.name === 'export_office_document' ||
+                    (tc.name === 'office_file' && parsedArgs.action === 'patch'))) rememberWord(assistantMsg, file);
                 if ((tc.name === 'office_file' || tc.name === 'export_office_document') && typeof file === 'string' && /\.pptx$/i.test(file)) {
                   if (tc.name === 'export_office_document' && out.data && typeof out.data === 'object' &&
                       'slideCount' in out.data && typeof out.data.slideCount === 'number' && Number.isSafeInteger(out.data.slideCount)) {

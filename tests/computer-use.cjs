@@ -24,6 +24,7 @@ buildSync({
       "export { readOfficeBody } from './src/main/office/officeFile'; " +
       "export { verifyDraft } from './src/main/export/documentBody'; " +
       "export { cadRequest, selectedCircle } from './src/main/cad/cadIntent'; " +
+      "export { wordRequest } from './src/main/agent/wordRequest'; " +
       "export { cadDrawing } from './src/main/cad/dwg'; " +
       "export { partGeometry } from './src/shared/cad'; " +
       "export { editModel } from './src/main/cad/dwgModel'; " +
@@ -3655,6 +3656,7 @@ require('./plan-run.cjs')({ test, scratch, orchestrate });
 require('./learned-file-output.cjs')({ test, scratch, orchestrate, HarnessMemory });
 require('./document-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
 require('./cad-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
+require('./word-revision.cjs')({ test, scratch, orchestrate, officeFixtures, ...require(bundle) });
 
 server.listen(0, '127.0.0.1', async () => {
   let browser;

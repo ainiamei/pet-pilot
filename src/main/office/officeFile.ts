@@ -5,6 +5,8 @@ import * as path from 'node:path';
 import JSZip from 'jszip';
 import { addSlideNotes } from './slideNotes';
 import { wordGrids } from './documentGrids';
+import { applyWordEdits, locateWordEdits } from './wordEdits';
+import type { WordChange } from '../../shared/wordRevision';
 import { slideGrid } from './slideGrid';
 import type { SlideDeck, SlideSeries } from '../../shared/presentation';
 import type { planRestyle } from '../export/presentationRestyle';
@@ -893,8 +895,26 @@ function replaceParagraph(node: Element, edit: TextEdit) {
   }
 }
 
+export async function locateWordChanges(input: string, source: Buffer, changes: WordChange[]) {
+  const { format, doc } = await openPackage(input, source);
+  if (format !== 'docx') throw Error('请添加一份 Word 文档。');
+  return locateWordEdits(doc, changes);
+}
+
+async function checkWordPackage(zip: JSZip) {
+  if (Object.keys(zip.files).some(name => /^(?:_xmlsignatures\/|word\/vbaProject\.)/iu.test(name)))
+    throw Error('签名文档或含宏的文档请在 Word 中修改。');
+  if (!zip.file('word/settings.xml')) return;
+  const settings = await readXml(zip, 'word/settings.xml', 'settings');
+  const active = (node: Element, name: string) => !/^(?:0|false|off)$/iu.test(node.getAttributeNS(node.namespaceURI, name) ?? '1');
+  if (nodes(settings, 'documentProtection').some(node => active(node, 'enforcement')) ||
+      nodes(settings, 'trackRevisions').some(node => active(node, 'val')) || nodes(settings, 'writeProtection').length)
+    throw Error('原稿受保护或已启用修订，请在 Word 中处理。');
+}
+
 export interface OfficePatchGuard {
   source: Buffer;
+  wordOffsets?: boolean;
   narration?: ReadonlyMap<number,string>;
   pageOrder?: readonly number[];
   restyle?: ReturnType<typeof planRestyle>;
@@ -945,6 +965,10 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
     }
     const rendered = await guard.restyle.apply(parts, signal, layoutSequence(members));
     for (const [i, member] of members.entries()) changed.set(member.file, rendered[i]);
+  } else if (format === 'docx') {
+    await checkWordPackage(zip);
+    applyWordEdits(doc, rawEdits, guard?.wordOffsets);
+    changed.set(main, doc);
   } else if (format === 'xlsx') {
     const shared = await readStrings(zip);
     for (const operation of rawEdits as OfficeEdit[]) {
@@ -1009,7 +1033,9 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
       if (!member) changed.set(main, doc);
     }
   }
-  for (const [part, xml] of changed) zip.file(part, serialize.serializeToString(xml));
+  // Some Word producers omit explicit ZIP directory entries. Replacing the
+  // body must not add them to the original archive.
+  for (const [part, xml] of changed) zip.file(part, serialize.serializeToString(xml), { createFolders: format !== 'docx' });
   signal?.throwIfAborted();
   if (guard) guard.check(input, output);
   else await mkdir(path.dirname(output), { recursive: true });
@@ -1019,6 +1045,11 @@ export async function patchOfficeFile(input: string, output: string, rawEdits: u
     guard?.check(input, output);
     await writeFile(staged, buffer, { flag: 'wx' });
     await validateOfficeFile(staged);
+    if (format === 'docx') {
+      const saved = await openPackage(staged);
+      if (serialize.serializeToString(saved.doc) !== serialize.serializeToString(doc))
+        throw Error('回读的正文、表格或格式与修订计划不符，未写入副本。');
+    }
     if (guard?.pageOrder) {
       const saved = await openPackage(staged);
       if (saved.members.length !== members.length ||
