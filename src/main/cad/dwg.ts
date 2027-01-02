@@ -1,12 +1,22 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, copyFile, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, lstat, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { captureFileVersion } from '../store/fileVersionGuard';
 import { partGeometry, record, type Drawing } from '../../shared/cad';
-import { commands, editModel, initialize, parseModel, summarize, verifyDrawing } from './dwgModel';
+import {
+  commands,
+  editModel,
+  initialize,
+  parseModel,
+  summarize,
+  verifyDrawing,
+  verifyDimensions,
+  verifyEdits
+} from './dwgModel';
 
 const execute = promisify(execFile);
 const maxBytes = 16 * 1024 * 1024;
@@ -58,13 +68,20 @@ async function run(dir: string, program: Program, args: string[], signal?: Abort
   }
 }
 async function source(file: string) {
-  const info = await lstat(file);
-  if (!info.isFile() || info.size < 6 || info.size > maxBytes)
+  const info = await lstat(file, { bigint: true });
+  if (!info.isFile() || info.size < 6n || info.size > BigInt(maxBytes))
     throw Error('请选择不超过 16 MB 的本地 DWG 文件。');
-  const bytes = await readFile(file);
+  const chunks: Buffer[] = [];
+  const pin = captureFileVersion(file, { realPath: await realpath(file), maxBytes, chunks }, info);
+  if (!pin.exists || !pin.digest) throw Error('无法确认图纸版本。');
+  const bytes = Buffer.concat(chunks);
   const version = bytes.subarray(0, 6).toString('latin1');
   if (!/^AC10\d\d$/.test(version)) throw Error('文件头与 DWG 格式不符。');
-  return { bytes, version, revision: createHash('sha256').update(bytes).digest('hex') };
+  // Replacing the selected file with an identical copy must invalidate a pending edit.
+  const revision = createHash('sha256')
+    .update(JSON.stringify([pin.realPath, pin.identity, pin.digest]))
+    .digest('hex');
+  return { bytes, version, revision, digest: pin.digest };
 }
 async function decode(dir: string, file: string, signal?: AbortSignal) {
   const json = await run(dir, 'dwgread', ['-O', 'JSON', file], signal);
@@ -88,7 +105,8 @@ export async function cadDrawing(
   request: unknown,
   base: string,
   signal?: AbortSignal,
-  verifyDestination?: (file: string) => void
+  verifyDestination?: (file: string) => void,
+  verifyResult?: (drawing: Drawing) => void
 ): Promise<Drawing> {
   if (!record(request)) throw Error('无效的 CAD 请求。');
   const { action } = request;
@@ -98,6 +116,7 @@ export async function cadDrawing(
   try {
     const out = action === 'inspect' ? '' : fileName(request.outputPath, base);
     let model;
+    let changes;
     let original: string | undefined;
     if (action === 'create') {
       const shapes = partGeometry(request.part);
@@ -115,20 +134,19 @@ export async function cadDrawing(
       const drawing = summarize(model, original, current.revision, current.version);
       if (action === 'inspect') return drawing;
       if (out === original) throw Error('请为修改后的图纸指定新文件名。');
-      editModel(model, drawing, request.edits);
+      changes = editModel(model, drawing, request.edits);
     }
     const expected = summarize(model, out, '', 'AC1015');
     await writeFile(path.join(dir, 'edit.json'), JSON.stringify(model));
     await run(dir, 'dwgwrite', ['--as', 'r2000', '-I', 'JSON', '-o', 'verified.dwg', 'edit.json'], signal);
     const target = path.join(dir, 'verified.dwg');
     const result = await source(target);
-    const verified = summarize(
-      await decode(dir, 'verified.dwg', signal),
-      out,
-      result.revision,
-      result.version
-    );
+    const savedModel = await decode(dir, 'verified.dwg', signal);
+    const verified = summarize(savedModel, out, result.revision, result.version);
     verifyDrawing(expected, verified);
+    if (changes) verifyEdits(changes, verified);
+    verifyDimensions(model, savedModel);
+    verifyResult?.(verified);
     if (original && (await source(original)).revision !== request.revision)
       throw Error('保存期间原图发生变化，请重新读取。');
     signal?.throwIfAborted();
@@ -139,9 +157,9 @@ export async function cadDrawing(
       if (record(error) && error.code === 'EEXIST') throw Error('目标文件已存在，请另选文件名。');
       throw Error('无法保存，请确认目标文件夹已存在且可写。');
     }
-    if ((await source(out)).revision !== verified.revision)
-      throw Error('目标文件与校验版本不一致，请重新检查保存目录。');
-    return verified;
+    const published = await source(out);
+    if (published.digest !== result.digest) throw Error('目标文件与校验版本不一致，请重新检查保存目录。');
+    return { ...verified, revision: published.revision };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

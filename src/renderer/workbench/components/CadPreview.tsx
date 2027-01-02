@@ -79,18 +79,22 @@ interface Props {
 export function CadPreview({ snapshot, onPick }: Props) {
   const label = useId();
   const [picked, setPicked] = useState('');
-  const { entities, changed, units } = snapshot;
+  const [compare, setCompare] = useState(false);
+  const { entities, changed, units, previousCircles } = snapshot;
   if (!entities?.length)
     return <p className="cad-note">当前图纸超出内嵌预览范围，或没有可显示的二维图元。</p>;
   const circles = entities.filter((e) => e.kind === 'circle');
   const active = circles.find((e) => e.id === picked);
-  const { left, bottom, width, height } = limits(entities);
+  const { left, bottom, width, height } = limits([
+    ...entities,
+    ...(previousCircles ?? []).map((e) => ({ ...e, kind: 'circle' as const }))
+  ]);
   const extent = Math.max(width, height, 0.001);
   const size = extent / 33;
   const pad = size * 3;
   const viewBox = [left - pad, -bottom - height - pad, width + 2 * pad, height + 2 * pad].join(' ');
   const selectable = Boolean(onPick && !snapshot.readOnly && circles.length);
-  const selected = active ?? circles.find((e) => changed?.includes(e.id));
+  const highlighted = new Set(active ? [active.id] : changed);
   const describe = (e: (typeof circles)[number]) =>
     '#' + e.id + ' · (' + coordinates(e.center) + ') · Ø' + number(e.diameter);
   return (
@@ -104,16 +108,55 @@ export function CadPreview({ snapshot, onPick }: Props) {
           <g
             key={e.id}
             data-entity={e.id}
-            className={selected?.id === e.id ? 'cad-active' : undefined}
+            className={highlighted.has(e.id) ? 'cad-active' : undefined}
             onClick={selectable && e.kind === 'circle' ? () => setPicked(e.id) : undefined}
           >
             <title>{e.kind === 'circle' ? describe(e) : '#' + e.id + ' · ' + e.layer}</title>
             {shape(e, size)}
           </g>
         ))}
+        {compare && (
+          <g className="cad-original" aria-hidden="true">
+            {previousCircles?.map((e) => (
+              <circle key={e.id} cx={e.center[0]} cy={-e.center[1]} r={e.diameter / 2} />
+            ))}
+          </g>
+        )}
       </svg>
-      {changed?.length ? <p>本次修改　{changed.map((id) => '#' + id).join('、')}</p> : null}
-      {selectable && (
+      {changed?.length ? (
+        <div className="cad-changes">
+          <span>
+            已修改 {changed.length} 处 ·{' '}
+            {changed
+              .slice(0, 6)
+              .map((id) => '#' + id)
+              .join('、')}
+            {changed.length > 6 ? ' 等' : ''}
+          </span>
+          {previousCircles?.length ? (
+            <label>
+              <input
+                type="checkbox"
+                checked={compare}
+                onChange={(event) => setCompare(event.target.checked)}
+              />
+              虚线显示原轮廓
+            </label>
+          ) : null}
+        </div>
+      ) : null}
+      {selectable && snapshot.pitchPrompt && (
+        <div className="cad-controls">
+          <span>选择要修改的孔距</span>
+          <button type="button" className="btn btn-ghost" onClick={() => onPick?.('横向孔距')}>
+            横向孔距
+          </button>
+          <button type="button" className="btn btn-ghost" onClick={() => onPick?.('纵向孔距')}>
+            纵向孔距
+          </button>
+        </div>
+      )}
+      {selectable && !snapshot.pitchPrompt && (
         <div className="cad-controls">
           <select
             value={picked}
@@ -137,6 +180,16 @@ export function CadPreview({ snapshot, onPick }: Props) {
             }}
           >
             填入修改指令
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!active}
+            onClick={() => {
+              if (active) onPick?.('把图元 #' + active.id + ' 的圆心移到 ');
+            }}
+          >
+            移动圆心
           </button>
         </div>
       )}

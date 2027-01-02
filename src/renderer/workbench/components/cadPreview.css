@@ -10,6 +10,7 @@
   font-variant-numeric: tabular-nums;
 }
 .cad-preview figcaption,
+.cad-changes,
 .cad-controls {
   display: flex;
   align-items: center;
@@ -72,11 +73,27 @@
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-.cad-preview p {
-  margin: 6px 14px;
+.cad-changes {
   color: var(--accent-text);
 }
-.cad-controls :focus-visible {
+.cad-changes label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  gap: 6px;
+  color: var(--text);
+  cursor: pointer;
+}
+.cad-changes input {
+  accent-color: var(--accent);
+}
+.cad-preview svg .cad-original circle {
+  pointer-events: none;
+  stroke: var(--text);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+}
+.cad-preview :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }

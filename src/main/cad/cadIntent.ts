@@ -1,17 +1,15 @@
 import type { ChatMessage } from '../../shared/types';
-import { limits, partGeometry, type Part, type Point, type Drawing, type Entity } from '../../shared/cad';
+import { partGeometry, type Part, type Point } from '../../shared/cad';
+import { circleChanges, PitchChoiceRequired, type CircleChange } from './circleRequest';
 
 type Source = { path: string; revision?: string };
 type Operation =
   | { action: 'create'; part: Part; title: string }
-  | { action: 'inspect'; source: Source }
+  | { action: 'inspect'; source: Source; clarify?: string; pitchPrompt?: string }
   | {
       action: 'patch';
       source: Source;
-      selector: string;
-      diameter: number;
-      previous?: number;
-      direction?: 'grow' | 'shrink';
+      changes: CircleChange[];
     };
 export type CadIntent = (Operation & { filename?: string }) | { clarify: string };
 
@@ -22,7 +20,8 @@ const read = /^(?:读(?:取)?|看(?:看)?|查看|检查|解析|预览|打开|分
 const actor = /^(?:请|麻烦)?(?:你)?(?:直接)?(?:帮我|给我|为我|替我)?/u;
 const drafting =
   /(?:矩形|长方形|圆|直线|线段|多边形|折线|板).*\d|\d.*(?:矩形|长方形|圆|直线|线段|多边形|折线|板)/u;
-const edit = /(?:修改|改成|改为|改到|调至|调整为|变成|增大|扩大|缩小|改大|改小|换成|改至|改一下|改下|改孔)/u;
+const edit =
+  /(?:修改|改成|改为|改到|调至|调整为|变成|增大|扩大|缩小|改大|改小|换成|改至|改一下|改下|改孔|移动|平移|移[到至]|挪[到至动]|[上下左右][移挪]|设置为|设为|调为)/u;
 const numeric = '(\\d+(?:\\.\\d+)?)';
 const pair = /\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\)/u;
 
@@ -50,16 +49,25 @@ export function cadRequest(
   attachments?: string[],
   previous?: ChatMessage
 ): CadIntent | undefined {
-  const text = normalized(prompt);
   const files = attachments?.filter((file) => /\.dwg$/iu.test(file)) ?? [];
   const prior = reference(previous);
-  const linked = files.length > 0 || Boolean(prior && /图|孔|直径|圆|图元|#|法兰|板/u.test(text));
+  const answer =
+    !attachments?.length &&
+    prior?.pitchPrompt &&
+    prior.revision &&
+    /^(?:选|就选|用|改)?(横向|水平|竖向|纵向|垂直)(?:的)?(?:孔距)?$/u.exec(normalized(prompt));
+  const axis = answer ? (/横向|水平/u.test(answer[1]) ? 'horizontal' : 'vertical') : undefined;
+  // Always parse the entire original instruction again, including the destination and all guards.
+  const instruction = axis && prior?.pitchPrompt ? prior.pitchPrompt : prompt;
+  const text = normalized(instruction);
+  const linked = files.length > 0 || Boolean(prior && /图|孔|直径|圆|图元|#|法兰|板|pcd/iu.test(text));
   const drawing =
     create.test(text) &&
     (mechanical.test(text) ||
       (drafting.test(text) && /(?:毫米|mm|长\d|宽\d|直径\d|半径\d|\d[×x*]\d|\(\d+,)/iu.test(text)));
   const changing = edit.test(text) && (linked || mechanical.test(text) || /图元#|左下角的孔/u.test(text));
   const reading = read.test(text) && (linked || /dwg/iu.test(text));
+  if (axis && (!changing || drawing)) return;
   if (!drawing && !changing && !reading && !files.length) return;
   if (
     /^(?:怎么|如何|能否|可以|是否|能不能|为什么|教我|如果|假设|举例|不要|别|禁止)/u.test(text) &&
@@ -76,7 +84,7 @@ export function cadRequest(
       throw Error('请单独说明需要新建、预览还是修改 DWG。只会在当前工作目录另存新图。');
     if (attachments?.length && (files.length !== 1 || attachments.length !== 1))
       throw Error('请一次只附上一张需要读取或修改的 DWG。');
-    const raw = prompt.normalize('NFKC').trim();
+    const raw = instruction.normalize('NFKC').trim();
     const named =
       /(?:另存为|保存为|文件名为?|命名为|输出为?)\s*[「“"]?([^“”「」"<>:|?*,。;]{1,80}\.dwg)[」”"]?[。!]*$/iu.exec(
         raw
@@ -97,7 +105,10 @@ export function cadRequest(
       )
     )
       throw Error('目前支持毫米制二维 DWG。请用毫米描述平面轮廓和孔位，已有图纸请通过附件选择。');
-    const clean = body.replace(/毫米|mm/giu, '').replace(/[×*]/gu, 'x');
+    const clean = body
+      .replace(/毫米|mm/giu, '')
+      .replace(/[×*]/gu, 'x')
+      .replace(/。/gu, ',');
     if (drawing) {
       if (files.length || changing || /[?]/u.test(clean))
         throw Error('请分开提出新建和修改要求，避免把现有图纸当成新图。');
@@ -117,28 +128,18 @@ export function cadRequest(
         : undefined;
     if (!source) throw Error('请附上要处理的 DWG，或在刚读完图的同一会话中指定图元。');
     if (changing) {
-      const match = new RegExp(
-        '^(.*?)(?:从(?:直径)?' +
-          numeric +
-          ')?(?:修改为|改成|改为|改到|调至|调整为|变成|换成|改至|(?:增大|扩大|缩小|改大|改小)(?:到|为|至))(?:直径|孔径)?' +
-          numeric +
-          '$',
-        'u'
-      ).exec(clean);
-      if (!match || Number(match[3]) <= 0)
-        throw Error('请给出一个目标孔和最终直径，例如「把左下角的孔径改为 10 毫米」。');
-      return {
-        action: 'patch',
-        source,
-        selector: match[1],
-        direction: /扩大|增大|改大/u.test(clean) ? 'grow' : /缩小|改小/u.test(clean) ? 'shrink' : undefined,
-        previous: match[2] ? Number(match[2]) : undefined,
-        diameter: Number(match[3]),
-        filename
-      };
+      try {
+        return { action: 'patch', source, changes: circleChanges(clean, axis), filename };
+      } catch (error) {
+        if (error instanceof PitchChoiceRequired)
+          return { action: 'inspect', source, clarify: error.message, pitchPrompt: raw };
+        throw error;
+      }
     }
     if (named || !reading || /改|移动|增加|新建|导出|保存|去掉|移除|加孔|旋转|缩放|放大|缩小/u.test(clean))
-      throw Error('支持预览 DWG 和修改圆的直径。请说「读取图纸」或「把图元 #34 的直径改为 10 mm」。');
+      throw Error(
+        '支持预览 DWG、移动孔位和调整孔径、孔距。请说「读取图纸」或「把图元 #34 的直径改为 10 mm」。'
+      );
     return { action: 'inspect', source };
   } catch (error) {
     return { clarify: error instanceof Error ? error.message : '请核对绘图参数。' };
@@ -195,6 +196,7 @@ function parsePart(input: string): Part {
     rest = rest.replace(/法兰盘?|均匀分布|均布|分布|(?:螺栓|安装|通)?孔|°|在|上/gu, '');
     part = { kind: 'flange', outerDiameter, boreDiameter, pitchDiameter, count, holeDiameter, angle };
   } else if (/板|矩形|长方形/u.test(rest)) {
+    const pitch = take(/(?:孔距|孔心距|孔中心距)(?:为|是|=|:)?(\d+(?:\.\d+)?)[xX](\d+(?:\.\d+)?)/u);
     const size = take(/(\d+(?:\.\d+)?)[xX](\d+(?:\.\d+)?)/u);
     const length = size ? undefined : value('长度|长');
     const width = size ? Number(size[1]) : (length ?? value('宽度|宽'));
@@ -206,11 +208,12 @@ function parsePart(input: string): Part {
     );
     const centerDiameter = centerHole ? Number(centerHole[1]) : undefined;
     if (centerDiameter === 0) throw Error('中心孔直径需要大于零。');
-    const hasHoles = /孔|直径|边距|距边/u.test(rest);
+    const hasHoles = pitch || /孔|直径|边距|距边/u.test(rest);
     let edgeX = 0,
       edgeY = 0,
       holeDiameter = 0;
     if (hasHoles) {
+      rest = rest.replace(/([四4])孔(?=直径|径|\d)/gu, '$1个孔');
       if (!/四角|四个角|四孔|四个|4个|4孔|4-/u.test(rest))
         throw Error('请明确孔位，目前安装板支持四角各一个等径孔。');
       const horizontal = value('(?:水平|横向|左右|x)(?:孔心)?(?:边距|距边)');
@@ -218,8 +221,18 @@ function parsePart(input: string): Part {
       const distance = value(
         '(?:孔中心|孔心|中心)?(?:距离|距|离)(?:各|两|相邻)?(?:边缘|板边|边)|(?:孔心)?边距'
       );
-      edgeX = horizontal ?? distance ?? 0;
-      edgeY = vertical ?? distance ?? 0;
+      const across = value('(?:水平|横向|左右|x)(?:孔距|孔心距|孔中心距)');
+      const down = value('(?:竖向|垂直|纵向|上下|y)(?:孔距|孔心距|孔中心距)');
+      const pitchX = pitch ? Number(pitch[1]) : across;
+      const pitchY = pitch ? Number(pitch[2]) : down;
+      if (
+        (pitch && (across !== undefined || down !== undefined)) ||
+        (pitchX !== undefined && (horizontal !== undefined || distance !== undefined || !pitchX)) ||
+        (pitchY !== undefined && (vertical !== undefined || distance !== undefined || !pitchY))
+      )
+        throw Error('请在每个方向只指定一次正数孔距或边距。');
+      edgeX = pitchX !== undefined ? (width - pitchX) / 2 : (horizontal ?? distance ?? 0);
+      edgeY = pitchY !== undefined ? (height - pitchY) / 2 : (vertical ?? distance ?? 0);
       holeDiameter = value('(?:安装|螺栓|通)?孔(?:直径|径)?|直径') ?? 0;
       if (
         !edgeX ||
@@ -262,81 +275,4 @@ function parsePart(input: string): Part {
   if (rest.replace(/[,;:、的为是]|一[块张个条件]|二维|机械图|零件图|图纸|带|含|有|并标注尺寸|标注尺寸/gu, ''))
     throw Error('有未识别或重复的制图要求。请只描述一个零件及其尺寸，暂未出图。');
   return part;
-}
-
-type Circle = Extract<Entity, { kind: 'circle' }>;
-const near = (a: number, b: number) => Math.abs(a - b) < 1e-6;
-export function selectedCircle(drawing: Drawing, request: Extract<CadIntent, { action: 'patch' }>): Circle {
-  let text = request.selector
-    .replace(/^(?:修改|把|将)/u, '')
-    .replace(
-      /(?:刚才|刚刚|上面|上一张|这张|这份|附件|图纸|图中|图上|指定|安装板|法兰盘?|底板|的|那个|这个|该|零件|dwg|cad)/giu,
-      ''
-    );
-  const circles = drawing.entities.filter((e): e is Circle => e.kind === 'circle');
-  const id = /^(?:图元|编号)?#([a-f0-9]+)(?:直径|孔径)?$/iu.exec(text);
-  const at = pair.exec(text);
-  let options = circles;
-  if (id) options = circles.filter((e) => e.id === id[1].toUpperCase());
-  else if (at) {
-    if (
-      !/^(?:圆心|孔心|中心|坐标)?(?:在|为)?@(?:处)?(?:圆|孔)?(?:直径|孔径)?$/u.test(text.replace(pair, '@'))
-    )
-      throw Error('请只指定一个孔心坐标。');
-    options = circles.filter((e) => near(e.center[0], Number(at[1])) && near(e.center[1], Number(at[2])));
-  } else {
-    const direction = /^(左下|右下|右上|左上|最右|最左|最上|最下|右|左|上|下)(?:方|角|侧|边)?/u.exec(text);
-    text = text.replace(direction?.[0] ?? '', '');
-    if (
-      !/^(?:中心孔|内孔|内径|外径|外圆|(?:安装|螺栓|通)?孔|圆)?(?:孔径|径|直径)?$/u.test(text) ||
-      (!text && !direction)
-    )
-      throw Error('请通过图元编号、孔心坐标或明确的方位指定一个圆。');
-    const bore = /中心孔|内孔|内径/u.test(text),
-      outer = /外径|外圆/u.test(text);
-    if ((bore || outer) && direction) throw Error('请只指定一个孔位或一个图元编号。');
-    if (bore || outer) {
-      // Use the common center for a hub and the outline bounds for a plate.
-      options = circles.filter((e) =>
-        circles.some(
-          (other) =>
-            near(e.center[0], other.center[0]) &&
-            near(e.center[1], other.center[1]) &&
-            (bore ? other.diameter > e.diameter : other.diameter < e.diameter)
-        )
-      );
-      if (!options.length && bore && text.startsWith('中心孔')) {
-        const outline = drawing.entities.filter(
-          (e) => e.kind === 'line' || e.kind === 'arc' || e.kind === 'polyline'
-        );
-        if (outline.length) {
-          const box = limits(outline);
-          options = circles.filter(
-            (e) =>
-              near(e.center[0], box.left + box.width / 2) && near(e.center[1], box.bottom + box.height / 2)
-          );
-        }
-      }
-    } else if (direction) {
-      for (const axis of [0, 1]) {
-        const high = axis === 0 ? '右' : '上',
-          low = axis === 0 ? '左' : '下';
-        const key = direction[1];
-        if (!key.includes(high) && !key.includes(low)) continue;
-        const extreme = (key.includes(high) ? Math.max : Math.min)(...circles.map((e) => e.center[axis]));
-        options = options.filter((e) => near(e.center[axis], extreme));
-      }
-    }
-  }
-  if (options.length !== 1) throw Error('没有唯一匹配的圆。请在图纸预览中选择目标，或指定图元编号。');
-  const target = options[0];
-  if (
-    (request.direction === 'grow' && target.diameter > request.diameter) ||
-    (request.direction === 'shrink' && target.diameter < request.diameter)
-  )
-    throw Error('目标直径与要求的调整方向不符。');
-  if (request.previous !== undefined && !near(target.diameter, request.previous))
-    throw Error('当前直径与指定的原始直径不符，请重新核对图纸。');
-  if (near(target.diameter, request.diameter)) throw Error('该圆已经是这个直径，未重复生成副本。');
-  return target;
 }

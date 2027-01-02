@@ -46,6 +46,8 @@ export interface CadSnapshot {
   units: string;
   entities?: Entity[];
   changed?: string[];
+  previousCircles?: Array<{ id: string; center: Point; diameter: number }>;
+  pitchPrompt?: string;
   readOnly?: boolean;
 }
 export function record(value: unknown): value is Record<string, unknown> {

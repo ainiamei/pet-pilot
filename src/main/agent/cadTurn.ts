@@ -4,7 +4,8 @@ import type { PetPresenceState, ToolCallEntry } from '../../shared/types';
 import type { Drawing } from '../../shared/cad';
 import { getSharedUndoLedger } from '../store/undoLedger';
 import { cadDrawing } from '../cad/dwg';
-import { selectedCircle, type CadIntent } from '../cad/cadIntent';
+import type { CadIntent } from '../cad/cadIntent';
+import { planCircleChanges } from '../cad/circlePlan';
 import { copyDestination, type LocalFileContext } from './localFileTurn';
 
 function summary(drawing: Drawing) {
@@ -26,14 +27,28 @@ function summary(drawing: Drawing) {
     .join('\n\n');
 }
 
-function snapshot(drawing: Drawing, changed?: string[]) {
+function snapshot(drawing: Drawing, changed?: string[], original?: Drawing) {
   const { path, revision, units, entities } = drawing;
   // Keep session files bounded even for a large external drawing.
   const preview =
     entities.length && entities.length <= 500 && JSON.stringify(entities).length <= 100000
       ? entities
       : undefined;
-  return { path, revision, units, entities: preview, changed, readOnly: Boolean(drawing.readOnlyReason) };
+  const ids = new Set(changed);
+  const previousCircles =
+    preview &&
+    original?.entities.flatMap((e) =>
+      e.kind === 'circle' && ids.has(e.id) ? [{ id: e.id, center: e.center, diameter: e.diameter }] : []
+    );
+  return {
+    path,
+    revision,
+    units,
+    entities: preview,
+    changed,
+    previousCircles,
+    readOnly: Boolean(drawing.readOnlyReason)
+  };
 }
 
 export async function runCadTurn(request: CadIntent, ctx: LocalFileContext) {
@@ -42,7 +57,7 @@ export async function runCadTurn(request: CadIntent, ctx: LocalFileContext) {
     ctx.onPresenceChange({ phase, statusText, sessionId: session.id });
   reply.routeBadge = '本地 DWG';
   reply.firstTokenMs = Date.now() - ctx.startedAt;
-  if ('clarify' in request) {
+  if (!('action' in request)) {
     reply.content = request.clarify;
     reply.runStatus = 'answered';
     notify('idle', '');
@@ -59,8 +74,7 @@ export async function runCadTurn(request: CadIntent, ctx: LocalFileContext) {
   let inspected: Drawing | undefined;
   try {
     signal.throwIfAborted();
-    let detail = '';
-    let edit: { id: string; diameter: number } | undefined;
+    let plan: ReturnType<typeof planCircleChanges> | undefined;
     if (request.action !== 'create') {
       const file = path.resolve(cwd, request.source.path);
       call.args.path = file;
@@ -73,21 +87,22 @@ export async function runCadTurn(request: CadIntent, ctx: LocalFileContext) {
       inspected = drawing;
       if (request.action === 'patch') {
         if (drawing.readOnlyReason) throw Error(drawing.readOnlyReason);
-        const target = selectedCircle(drawing, request);
-        edit = { id: target.id, diameter: request.diameter };
-        detail =
-          '图元 #' +
-          target.id +
-          '，圆心 (' +
-          target.center.map((n) => Number(n.toFixed(6))).join(', ') +
-          ')，直径从 ' +
-          target.diameter +
-          ' 改为 ' +
-          edit.diameter +
-          ' mm。';
+        plan = planCircleChanges(drawing, request.changes);
       }
     }
     if (request.action === 'inspect' && inspected) {
+      if (request.clarify) {
+        reply.content = inspected.readOnlyReason ?? request.clarify;
+        reply.cadSnapshot = {
+          ...snapshot(inspected),
+          pitchPrompt: inspected.readOnlyReason ? undefined : request.pitchPrompt
+        };
+        reply.runStatus = 'needs_verification';
+        call.status = 'done';
+        call.result = '已核对原图，等待确认孔距方向。';
+        notify('needs_verification', reply.content);
+        return;
+      }
       reply.content = '已读取 ' + path.basename(inspected.path) + '。\n\n' + summary(inspected);
       reply.cadSnapshot = snapshot(inspected);
       reply.runStatus = 'completed';
@@ -106,9 +121,9 @@ export async function runCadTurn(request: CadIntent, ctx: LocalFileContext) {
             action: 'patch',
             path: inspected?.path,
             revision: inspected?.revision,
-            edits: [edit],
+            edits: plan?.edits,
             outputPath: file,
-            detail
+            detail: plan?.detail
           };
     const denied = await ctx.authorize(call, (waiting) => {
       call.status = waiting ? 'awaiting_approval' : 'running';
@@ -121,7 +136,7 @@ export async function runCadTurn(request: CadIntent, ctx: LocalFileContext) {
     notify('planning', '正在生成 DWG 并逐项回读核对…');
     ctx.markTool(true);
     ctx.publishReply();
-    const result = await cadDrawing(call.args, cwd, signal, verify);
+    const result = await cadDrawing(call.args, cwd, signal, verify, plan?.verify);
     const ledger = getSharedUndoLedger(path.dirname(ctx.store.getWorkflowFile()));
     const transaction = ledger.recordCreatedFile(file, '创建图纸 ' + path.basename(file), {
       requireSeal: true,
@@ -129,9 +144,14 @@ export async function runCadTurn(request: CadIntent, ctx: LocalFileContext) {
     });
     ledger.sealTransaction(transaction.id);
     ctx.registerUndo(transaction);
-    reply.cadSnapshot = snapshot(result, edit ? [edit.id] : undefined);
+    reply.cadSnapshot = snapshot(
+      result,
+      plan?.edits.map((e) => e.id),
+      inspected
+    );
     reply.artifacts = [file];
     reply.requirements = [
+      ...(plan?.summaries.map((item) => ({ ...item, passed: true })) ?? []),
       {
         label: '回读核对 DWG 版本、毫米单位、图层、图元和尺寸',
         passed: true,
@@ -140,7 +160,7 @@ export async function runCadTurn(request: CadIntent, ctx: LocalFileContext) {
     ];
     const name = path.basename(file);
     reply.content = [
-      edit ? detail + '已另存为 ' + name + '，原图保留。' : '已生成 ' + name + '。',
+      plan ? plan.detail + '\n已另存为 ' + name + '，原图保留。' : '已生成 ' + name + '。',
       summary(result),
       '已逐项核对图元和标注。加工前请复核设计与公差。'
     ].join('\n\n');

@@ -12,6 +12,7 @@ import {
   type Geometry,
   type Point
 } from '../../shared/cad';
+import { checkClearance } from './clearance';
 
 type Fields = Record<string, unknown>;
 export interface Model {
@@ -271,47 +272,6 @@ function frame(model: Model, shapes: Geometry[]) {
     }
 }
 
-// A radius change sweeps an annulus. Test its whole extent, including the case
-// where a large increase would jump over a neighbouring hole or a short edge.
-function checkClearance(before: Extract<Entity, { kind: 'circle' }>, diameter: number, entities: Entity[]) {
-  const center = before.center;
-  const low = Math.min(before.diameter, diameter) / 2 - 1e-6;
-  const high = Math.max(before.diameter, diameter) / 2 + 1e-6;
-  const check = (min: number, max: number) => {
-    if (min <= high && max >= low) throw Error('直径调整会碰到或越过其他轮廓，请检查孔距和边距。');
-  };
-  const segment = (a: Point, b: Point) => {
-    const dx = b[0] - a[0],
-      dy = b[1] - a[1];
-    const t = Math.max(
-      0,
-      Math.min(1, ((center[0] - a[0]) * dx + (center[1] - a[1]) * dy) / (dx * dx + dy * dy))
-    );
-    check(span(center, [a[0] + dx * t, a[1] + dy * t]), Math.max(span(a, center), span(b, center)));
-  };
-  for (const e of entities) {
-    if (e.id === before.id) continue;
-    if (e.kind === 'circle') {
-      const distance = span(center, e.center);
-      check(Math.abs(distance - e.diameter / 2), distance + e.diameter / 2);
-    } else if (e.kind === 'line') segment(e.start, e.end);
-    else if (e.kind === 'polyline') {
-      for (let i = 1; i < e.points.length; i++) segment(e.points[i - 1], e.points[i]);
-      if (e.closed) segment(e.points[e.points.length - 1], e.points[0]);
-    } else if (e.kind === 'arc') {
-      const radial = Math.atan2(center[1] - e.center[1], center[0] - e.center[0]) * degrees;
-      const sweep = (e.endAngle - e.startAngle + 720) % 360;
-      const angles = [
-        e.startAngle,
-        e.endAngle,
-        ...[radial, radial + 180].filter((a) => (a - e.startAngle + 720) % 360 <= sweep)
-      ];
-      const distances = angles.map((a) => span(center, polar(e.center, e.radius, a)));
-      check(Math.min(...distances), Math.max(...distances));
-    }
-  }
-}
-
 export function editModel(model: Model, drawing: Drawing, edits: unknown) {
   if (drawing.readOnlyReason) throw Error(drawing.readOnlyReason);
   if (!Array.isArray(edits) || !edits.length || edits.length > 500)
@@ -328,12 +288,11 @@ export function editModel(model: Model, drawing: Drawing, edits: unknown) {
     if (!keys.length || keys.some((k) => k === 'kind' || k === 'layer' || !Object.hasOwn(old, k)))
       throw Error('修改字段与图元类型不符。');
     const shape = geometry({ ...old, ...edit });
-    if (old.kind === 'circle' && shape.kind === 'circle' && old.diameter !== shape.diameter)
-      checkClearance(old, shape.diameter, drawing.entities);
     if (old.kind === 'polyline' && shape.kind === 'polyline' && shape.points.length !== old.points.length)
       throw Error('修改多段线时请保持顶点数不变。');
     changed.set(old.id, shape);
   }
+  checkClearance(drawing.entities, changed);
   // Match dimensions against the immutable source, so a moved circle cannot
   // capture a second circle's dimension later in the same operation.
   const same = (a: Point, b: Point) => span(a, b) < 1e-6;
@@ -360,13 +319,35 @@ export function editModel(model: Model, drawing: Drawing, edits: unknown) {
           }
         }
         const to = moves[0] ?? p;
+        const stationaryAnchor = (e: Entity) => {
+          if (changed.has(e.id)) return false;
+          if (e.kind === 'circle') return same(e.center, p);
+          if (e.kind === 'line') return same(e.start, p) || same(e.end, p);
+          return e.kind === 'polyline' && e.points.some((vertex) => same(vertex, p));
+        };
+        if (!same(to, p) && drawing.entities.some(stationaryAnchor)) {
+          throw Error('尺寸参照点同时属于未移动的图元，无法确认标注应跟随哪一处。');
+        }
         if (moves.some((v) => !same(v, to))) throw Error('尺寸参照点的移动方向不一致。');
         return to;
       };
       const start = update(dim.start),
         end = update(dim.end);
-      if (!same(start, dim.start) || !same(end, dim.end))
-        changed.set(dim.id, geometry({ ...dim, start, end }));
+      if (!same(start, dim.start) || !same(end, dim.end)) {
+        // For parallel changes keep the dimension line on its original baseline.
+        // With a rotated reference, retain the original perpendicular distance.
+        const length = span(dim.start, dim.end);
+        const dx = (dim.end[0] - dim.start[0]) / length,
+          dy = (dim.end[1] - dim.start[1]) / length;
+        const shift = (p: Point, q: Point) => dx * (q[1] - p[1]) - dy * (q[0] - p[0]);
+        const perpendicular = shift(dim.start, start);
+        const offset = dim.offset - perpendicular;
+        const parallel = Math.abs(perpendicular - shift(dim.end, end)) < 1e-6;
+        changed.set(
+          dim.id,
+          geometry({ ...dim, start, end, offset: parallel && offset * dim.offset > 0 ? offset : dim.offset })
+        );
+      }
     }
   }
   for (const item of modelEntities(model)) {
@@ -377,6 +358,7 @@ export function editModel(model: Model, drawing: Drawing, edits: unknown) {
     model,
     drawing.entities.map((e) => changed.get(e.id) ?? e)
   );
+  return changed;
 }
 
 function matches(a: unknown, b: unknown, key = ''): boolean {
@@ -402,4 +384,28 @@ export function verifyDrawing(expected: Drawing, actual: Drawing) {
     expected.entities.some((e) => !matches(e, found.get(e.id)))
   )
     throw Error('回读时图元、尺寸、图层或单位不一致，未保存文件。');
+}
+
+/** Compare directly against the immutable edit plan, including linked dimensions. */
+export function verifyEdits(changed: Map<string, Geometry>, actual: Drawing) {
+  const saved = new Map(actual.entities.map((e) => [e.id, e]));
+  for (const [id, geometry] of changed) {
+    if (!matches(geometry, saved.get(id))) throw Error('图元 #' + id + ' 与修订要求不一致，未保存文件。');
+  }
+}
+
+/** Geometric endpoints alone cannot prove that the displayed measurement was refreshed. */
+export function verifyDimensions(expected: Model, saved: Model) {
+  const actual = new Map(modelEntities(saved).map((e) => [handle(e.handle), e]));
+  for (const e of modelEntities(expected)) {
+    if (e.entity !== 'DIMENSION_DIAMETER' && e.entity !== 'DIMENSION_ALIGNED') continue;
+    const found = actual.get(handle(e.handle));
+    if (
+      !found ||
+      !matches(e.act_measurement, found.act_measurement) ||
+      !matches(e.text_midpt, found.text_midpt)
+    ) {
+      throw Error('回读时尺寸数值或标注文字位置不符，未保存文件。');
+    }
+  }
 }

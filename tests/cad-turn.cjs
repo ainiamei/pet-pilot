@@ -12,7 +12,7 @@ module.exports = ({
   scratch,
   orchestrate,
   cadRequest,
-  selectedCircle,
+  planCircleChanges,
   partGeometry,
   editModel,
   cadDrawing,
@@ -33,7 +33,16 @@ module.exports = ({
       }))
     };
   };
-  const target = (drawing, prompt) => selectedCircle(drawing, cadRequest(prompt, ['test.dwg']));
+  const plan = (drawing, prompt) => {
+    const request = cadRequest(prompt, ['test.dwg']);
+    assert.equal(request?.action, 'patch', prompt + ' ' + request?.clarify);
+    return planCircleChanges(drawing, request.changes);
+  };
+  const target = (drawing, prompt) => {
+    const { edits } = plan(drawing, prompt);
+    assert.equal(edits.length, 1);
+    return circles(drawing).find((c) => c.id === edits[0].id);
+  };
   test('6. CAD reserves dimensioned drawings without hijacking art, tutorials or approval-free chat', async () => {
     assert.equal(chatMode({ source: 'chat', mode: 'auto', prompt: plate }), 'auto');
     assert.equal(circles(model(plate)).length, 4);
@@ -122,10 +131,251 @@ module.exports = ({
     fs.writeFileSync(file, 'not a drawing');
     assert.deepEqual(await verifyTaskChecks([{ type: 'file_output', path: file }], browser), [false]);
   });
+
+  test('6. CAD resolves both pitches, hole counts and diameters on the original rectangular pattern', async () => {
+    const drawing = model(plate);
+    const { edits, summaries } = plan(drawing, '把横向孔距改为100、纵向孔距改为60，四个安装孔的孔径都改为10');
+    assert.deepEqual(
+      edits.map((e) => [e.center, e.diameter]),
+      [
+        [[10, 10], 10],
+        [[10, 70], 10],
+        [[110, 10], 10],
+        [[110, 70], 10]
+      ]
+    );
+    assert.equal(summaries.length, 3);
+    assert.deepEqual(
+      plan(drawing, '把水平孔距从90改为100毫米，保持中心不变').edits.map((e) => e.center),
+      [
+        [10, 15],
+        [10, 65],
+        [110, 15],
+        [110, 65]
+      ]
+    );
+    assert.deepEqual(
+      plan(drawing, '将孔距从90×50调整为100×60，孔径不变').edits.map((e) => e.center),
+      edits.map((e) => e.center)
+    );
+    assert.deepEqual(plan(drawing, '把左下角的孔向右移动5毫米').edits, [{ id: '34', center: [20, 15] }]);
+    assert.deepEqual(plan(drawing, '将图元 #34 的圆心移到 (23, 20)，左下孔直径改为 10').edits, [
+      { id: '34', center: [23, 20], diameter: 10 }
+    ]);
+    assert.deepEqual(
+      plan(drawing, '将右侧两个孔往左平移 5 mm').edits.map((e) => e.center),
+      [
+        [100, 15],
+        [100, 65]
+      ]
+    );
+    assert.deepEqual(plan(drawing, '把孔心在 (15,15) 的孔向下移2毫米').edits, [
+      { id: '34', center: [15, 13] }
+    ]);
+    assert.deepEqual(
+      circles(drawing).map((e) => e.center),
+      [
+        [15, 15],
+        [15, 65],
+        [105, 15],
+        [105, 65]
+      ]
+    );
+  });
+  test('6. CAD pattern operations exclude bores and preserve rotated bolt angles and the centre', async () => {
+    const drawing = model(flange + ' 起始角30°');
+    const { edits } = plan(drawing, '把分度圆直径从125改到130，六个螺栓孔的孔径从12改到14');
+    const original = circles(drawing);
+    assert.equal(edits.length, 6);
+    for (const [i, e] of edits.entries()) {
+      assert.equal(e.id, original[i + 2].id);
+      assert.equal(e.diameter, 14);
+      assert.ok(Math.abs(Math.hypot(...e.center) - 65) < 1e-6);
+      assert.ok(
+        Math.abs(
+          Math.atan2(e.center[1], e.center[0]) -
+            Math.atan2(original[i + 2].center[1], original[i + 2].center[0])
+        ) < 1e-6
+      );
+    }
+    assert.throws(() => plan(drawing, '把所有孔径改为14'), /中心圆/u);
+    original.at(-1).center[0] += 0.1;
+    assert.throws(() => plan(drawing, '将PCD改为130'), /均布/u);
+    const withBore = model('画120×80安装板，四角各一个直径8孔，孔心距边15，中心孔直径20');
+    assert.equal(plan(withBore, '把所有安装孔直径改为10').edits.length, 4);
+    assert.equal(plan(withBore, '把四个安装孔的直径从8改为10毫米').edits.length, 4);
+    assert.deepEqual(circles(withBore).at(-1).center, [60, 40]);
+  });
+  test('6. CAD applies no subset for ambiguous, contradictory, repeated or unsupported edits', async () => {
+    for (const text of [
+      '把孔距改为42',
+      '把横向孔距改为100，再加一个孔',
+      '把右侧孔移到 (80,40)',
+      '把三个安装孔改为10',
+      '将左下孔向右移动5，保持中心不变',
+      '把四个安装孔直径改为10，孔径不变',
+      '把水平孔距从80调整为100',
+      '把横向孔距改为100，左下角孔右移5',
+      '把四角孔直径改为10，右上孔改为12',
+      '把右侧两个孔移到(12,13)',
+      '把左下孔向左移3cm',
+      '先不要移动左下孔',
+      '把左下孔右移5然后发送给同事',
+      '把横向孔距改为直径100'
+    ]) {
+      const request = cadRequest(text, ['p.dwg']);
+      if (request?.clarify) continue;
+      assert.equal(request?.action, 'patch', text);
+      assert.throws(() => planCircleChanges(model(plate), request.changes), Error, text);
+    }
+    const mixed = model(plate);
+    assert.throws(() => plan(mixed, '横向孔距改为100，左下孔上移2'), /四角/u);
+    const pitch = plan(mixed, '横向孔距改为100');
+    assert.throws(() => pitch.verify(mixed), /实际孔距/u);
+    circles(mixed)[1].layer = '1';
+    assert.throws(() => plan(mixed, '把水平孔距改为100'), /图层/u);
+    circles(mixed)[1].center[0] += 1;
+    assert.throws(() => plan(mixed, '把纵向孔距改为60'), /四角/u);
+  });
+  test('6. CAD checks continuous clearance against moving holes, short edges, arcs and closed paths', async () => {
+    const move = (obstacle, edits = [{ id: 'a', center: [30, 0] }]) =>
+      editModel(
+        { HEADER: {}, OBJECTS: [] },
+        {
+          entities: [
+            { id: 'a', kind: 'circle', center: [0, 0], diameter: 2 },
+            { id: 'b', ...obstacle }
+          ]
+        },
+        edits
+      );
+    const other = { kind: 'circle', center: [10, 0], diameter: 2 };
+    for (const obstacle of [
+      other,
+      { kind: 'line', start: [12, -5], end: [12, 5] },
+      { kind: 'line', start: [15, 1], end: [15, 2] },
+      {
+        kind: 'polyline',
+        points: [
+          [16, -4],
+          [60, -4],
+          [60, 4],
+          [16, 4]
+        ],
+        closed: true
+      },
+      { kind: 'arc', center: [12, 4], radius: 4, startAngle: 240, endAngle: 300 },
+      { kind: 'arc', center: [13, 0], radius: 4, startAngle: -30, endAngle: 30 }
+    ])
+      assert.throws(() => move(obstacle), /轮廓/u);
+    assert.throws(
+      () =>
+        move(other, [
+          { id: 'a', center: [10, 0] },
+          { id: 'b', center: [0, 0] }
+        ]),
+      /轮廓/u
+    );
+    assert.throws(
+      () =>
+        move(other, [
+          { id: 'a', diameter: 12 },
+          { id: 'b', diameter: 12 }
+        ]),
+      /轮廓/u
+    );
+    assert.doesNotThrow(() =>
+      move(other, [
+        { id: 'a', center: [30, 0] },
+        { id: 'b', center: [40, 0] }
+      ])
+    );
+    assert.doesNotThrow(() =>
+      move({ kind: 'arc', center: [12, 4], radius: 4, startAngle: 60, endAngle: 120 })
+    );
+    assert.doesNotThrow(() => move({ kind: 'line', start: [4, 1.01], end: [28, 1.01] }));
+  });
+
+  test('6. CAD explicit hole lists operate independently of rectangular patterns and short follow-up clauses stay scoped', async () => {
+    const drawing = model('画一块120×80安装板，四个安装孔直径8，孔距90×50');
+    assert.deepEqual(circles(drawing), circles(model('画120×80安装板，四孔直径8，水平孔距90，垂直孔距50')));
+    assert.deepEqual(
+      circles(drawing).map((e) => e.center),
+      [
+        [15, 15],
+        [15, 65],
+        [105, 15],
+        [105, 65]
+      ]
+    );
+    circles(drawing)[0].center[0] += 2;
+    assert.deepEqual(plan(drawing, '把图元 #30、#33 的直径改为10').edits, [
+      { id: '30', diameter: 10 },
+      { id: '33', diameter: 10 }
+    ]);
+    assert.deepEqual(
+      plan(drawing, '把左上孔和右下孔向上移1毫米').edits.map((e) => e.center),
+      [
+        [15, 66],
+        [105, 16]
+      ]
+    );
+    assert.deepEqual(plan(drawing, '将右上孔往左移2，再往下移4，孔径改为10').edits, [
+      { id: '33', center: [103, 61], diameter: 10 }
+    ]);
+    assert.throws(() => plan(drawing, '把#30和#30直径改为10'), /重复/u);
+    assert.throws(() => plan(drawing, '把#30和#FF直径改为10'), /唯一/u);
+    assert.ok(cadRequest('画120×80安装板，四个孔直径8，孔距90×50，边距12').clarify);
+  });
+  test('6. CAD corner references survive a two-axis move and never guess between two holes on one side', async () => {
+    const drawing = model(plate);
+    const moved = circles(drawing)[0];
+    moved.center = [21, 17];
+    assert.equal(target(drawing, '把左下孔直径改为10').id, moved.id);
+    assert.deepEqual(plan(drawing, '把左下孔向右移5毫米').edits, [{ id: moved.id, center: [26, 17] }]);
+    assert.throws(() => plan(drawing, '把左侧孔向右移5毫米'), /唯一/u);
+    assert.deepEqual(target(drawing, '将最左孔改为10').center, [15, 65]);
+    drawing.entities.push({ ...moved, id: 'F1', center: [38, 32] });
+    assert.throws(() => plan(drawing, '把左下孔向右移5毫米'), /唯一/u);
+  });
   const available = ['dwgread', 'dwgadd', 'dwgwrite'].every(
     (bin) => !spawnSync(bin, ['--version'], { windowsHide: true }).error
   );
   if (!available && !process.env.INTOVO_REQUIRE_DWG) return;
+  test('6. CAD one ambiguous pitch question pins its source, waits for the axis and retains the requested filename', async ({
+    browser
+  }) => {
+    const workspace = workspaceFor();
+    const trial = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await trial.run('auto', prompt)).messages.at(-1);
+    const original = await run(plate);
+    const pending = await run('把孔距改为60，另存为新版.dwg');
+    assert.equal(pending.runStatus, 'needs_verification', pending.content);
+    assert.match(pending.content, /横向.*纵向/u);
+    assert.equal(pending.cadSnapshot.revision, original.cadSnapshot.revision);
+    assert.equal(pending.artifacts, undefined);
+    assert.ok(!fs.existsSync(path.join(workspace, '新版.dwg')));
+    const corrected = await run('纵向');
+    assert.equal(corrected.runStatus, 'completed', corrected.content);
+    assert.equal(path.basename(corrected.artifacts[0]), '新版.dwg');
+    assert.deepEqual(
+      circles(corrected.cadSnapshot).map((c) => c.center),
+      [
+        [15, 10],
+        [15, 70],
+        [105, 10],
+        [105, 70]
+      ]
+    );
+    assert.equal(cadRequest('横向', [], corrected), undefined);
+    const second = await run('把孔距改为80');
+    assert.ok(second.cadSnapshot.pitchPrompt);
+    fs.copyFileSync(original.artifacts[0], corrected.artifacts[0]);
+    const conflict = await run('横向孔距');
+    assert.equal(conflict.runStatus, 'needs_verification');
+    assert.equal(conflict.artifacts, undefined);
+    assert.match(conflict.content, /已变化/u);
+  });
   test('6. CAD real closed outline preserves vertex order and a centered bore keeps its origin', async ({
     browser
   }) => {
@@ -226,5 +476,197 @@ module.exports = ({
     const direct = await attach('把中心孔改为68');
     assert.equal(direct.runStatus, 'completed', direct.content);
     assert.equal(circles(direct.cadSnapshot)[1].diameter, 68);
+  });
+
+  test('6. CAD real DWG combined pitch and diameter revision rechecks all four holes, annotations and undo', async ({
+    browser
+  }) => {
+    const workspace = workspaceFor();
+    const trial = orchestrate(browser, [], {
+      workspace,
+      workflowFile: path.join(workspace, 'workflow.json')
+    });
+    const run = async (prompt) => (await trial.run('auto', prompt)).messages.at(-1);
+    const original = await run(plate);
+    const bytes = fs.readFileSync(original.artifacts[0]);
+    const reply = await run('把横向孔距改为100、纵向孔距改为60，四个安装孔的孔径都改为10，另存为 调整后.dwg');
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(reply.requirements.length, 4);
+    assert.ok(reply.requirements.every((x) => x.passed));
+    assert.deepEqual(
+      reply.cadSnapshot.previousCircles.map((e) => e.center),
+      [
+        [15, 15],
+        [15, 65],
+        [105, 15],
+        [105, 65]
+      ]
+    );
+    assert.deepEqual(
+      reply.cadSnapshot.changed,
+      circles(original.cadSnapshot).map((e) => e.id)
+    );
+    const file = reply.artifacts[0];
+    assert.equal(path.basename(file), '调整后.dwg');
+    const saved = await cadDrawing({ action: 'inspect', path: file }, workspace);
+    assert.deepEqual(saved.revision, reply.cadSnapshot.revision);
+    assert.deepEqual(
+      circles(saved).map((c) => [...c.center, c.diameter]),
+      [
+        [10, 10, 10],
+        [10, 70, 10],
+        [110, 10, 10],
+        [110, 70, 10]
+      ]
+    );
+    const aligned = saved.entities.filter((e) => e.kind === 'aligned');
+    assert.ok(Math.abs(aligned[2].start[1] + aligned[2].offset - 92.6) < 1e-6);
+    assert.ok(Math.abs(aligned[3].start[0] - aligned[3].offset - 132.6) < 1e-6);
+    assert.deepEqual(
+      aligned.map((e) => [e.start, e.end]),
+      [
+        [
+          [0, 0],
+          [120, 0]
+        ],
+        [
+          [0, 0],
+          [0, 80]
+        ],
+        [
+          [10, 70],
+          [110, 70]
+        ],
+        [
+          [110, 10],
+          [110, 70]
+        ]
+      ]
+    );
+    const label = saved.entities.find((e) => e.kind === 'diameter');
+    assert.ok(Math.hypot(label.center[0] - 10, label.center[1] - 10) < 1e-6);
+    assert.ok(Math.abs(label.diameter - 10) < 1e-6);
+    const changed = await run('将右侧两个孔向左移5毫米');
+    assert.equal(changed.runStatus, 'completed', changed.content);
+    assert.equal(changed.cadSnapshot.changed.length, 2);
+    assert.deepEqual(
+      circles(changed.cadSnapshot).map((c) => c.center),
+      [
+        [10, 10],
+        [10, 70],
+        [105, 10],
+        [105, 70]
+      ]
+    );
+    assert.deepEqual(changed.cadSnapshot.entities.filter((e) => e.kind === 'aligned')[2].end, [105, 70]);
+    getSharedUndoLedger(workspace).rollback(changed.undoTransactionIds[0]);
+    assert.ok(!fs.existsSync(changed.artifacts[0]));
+    assert.ok(fs.existsSync(file));
+    assert.deepEqual(fs.readFileSync(original.artifacts[0]), bytes);
+  });
+  test('6. CAD real DWG preserves the source after a collision and pins the retry to the same uploaded drawing', async ({
+    browser
+  }) => {
+    const workspace = workspaceFor();
+    const trial = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await trial.run('auto', prompt)).messages.at(-1);
+    const original = await run(plate);
+    const file = original.artifacts[0],
+      bytes = fs.readFileSync(file);
+    const failed = (
+      await trial.orchestrator.sendMessage({
+        sessionId: trial.session.id,
+        mode: 'auto',
+        prompt: '把横向孔距改为110，四个安装孔直径改为12',
+        attachments: [file]
+      })
+    ).messages.at(-1);
+    assert.equal(failed.runStatus, 'needs_verification', failed.content);
+    assert.match(failed.content, /轮廓/u);
+    assert.equal(failed.artifacts, undefined);
+    assert.equal(failed.undoTransactionIds, undefined);
+    assert.equal(fs.readdirSync(workspace).filter((f) => f.endsWith('.dwg')).length, 1);
+    const corrected = await run('把左下角的孔向右移动5毫米');
+    assert.equal(corrected.runStatus, 'completed', corrected.content);
+    assert.deepEqual(
+      circles(corrected.cadSnapshot).map((c) => c.center),
+      [
+        [20, 15],
+        [15, 65],
+        [105, 15],
+        [105, 65]
+      ]
+    );
+    const absolute = await run('把图元 #34 的圆心移到 (20,22)');
+    assert.equal(absolute.runStatus, 'completed', absolute.content);
+    assert.deepEqual(circles(absolute.cadSnapshot)[0].center, [20, 22]);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    const next = absolute.artifacts[0];
+    fs.renameSync(next, next + '.old');
+    fs.copyFileSync(next + '.old', next);
+    const stale = await run('把左下孔右移3毫米');
+    assert.equal(stale.runStatus, 'needs_verification');
+    assert.match(stale.content, /原图已变化/u);
+    assert.equal(stale.artifacts, undefined);
+  });
+  test('6. CAD real flange pitch revision preserves every angle, linked diameter, bore and outer edge', async ({
+    browser
+  }) => {
+    const workspace = workspaceFor();
+    const trial = orchestrate(browser, [], { workspace });
+    const run = async (prompt) => (await trial.run('auto', prompt)).messages.at(-1);
+    const original = await run(flange + '起始角30°');
+    const reply = await run('把分度圆直径改为130，六个螺栓孔直径改为14');
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const saved = await cadDrawing({ action: 'inspect', path: reply.artifacts[0] }, workspace);
+    const a = circles(original.cadSnapshot),
+      b = circles(saved);
+    assert.equal(reply.cadSnapshot.changed.length, 6);
+    assert.deepEqual(b.slice(0, 2), a.slice(0, 2));
+    for (const [i, c] of b.slice(2).entries()) {
+      const angle = ((30 + i * 60) * Math.PI) / 180;
+      assert.ok(Math.hypot(c.center[0] - 65 * Math.cos(angle), c.center[1] - 65 * Math.sin(angle)) < 1e-6);
+      assert.equal(c.diameter, 14);
+    }
+    const label = saved.entities.filter((e) => e.kind === 'diameter').at(-1);
+    assert.ok(Math.abs(label.diameter - 14) < 1e-6 && Math.abs(Math.hypot(...label.center) - 65) < 1e-6);
+    const collision = await run('把分度圆直径改为150');
+    assert.equal(collision.runStatus, 'needs_verification');
+    assert.equal(collision.artifacts, undefined);
+  });
+  test('6. CAD a replacement with identical bytes during approval invalidates the whole multi-edit', async ({
+    browser
+  }) => {
+    const workspace = workspaceFor();
+    const drawing = await cadDrawing(
+      { action: 'create', outputPath: 'p.dwg', part: cadRequest(plate).part },
+      workspace
+    );
+    let approvals = 0;
+    const trial = orchestrate(browser, [], {
+      workspace,
+      ai: { sandboxMode: 'read-only', approvalPolicy: 'on-request', requireApprovalForSensitive: true },
+      onPresenceChange: ({ pendingApproval }) => {
+        if (!pendingApproval) return;
+        approvals++;
+        fs.renameSync(drawing.path, drawing.path + '.old');
+        fs.copyFileSync(drawing.path + '.old', drawing.path);
+        trial.orchestrator.resolveApproval(pendingApproval.id, true);
+      }
+    });
+    const result = (
+      await trial.orchestrator.sendMessage({
+        sessionId: trial.session.id,
+        mode: 'auto',
+        prompt: '把横向孔距改为100，四角安装孔直径改为10，另存为 output.dwg',
+        attachments: [drawing.path]
+      })
+    ).messages.at(-1);
+    assert.equal(approvals, 1, result.content);
+    assert.equal(result.runStatus, 'needs_verification');
+    assert.match(result.content, /原图已变化/u);
+    assert.equal(result.artifacts, undefined);
+    assert.equal(result.undoTransactionIds, undefined);
+    assert.ok(!fs.existsSync(path.join(workspace, 'output.dwg')));
   });
 };

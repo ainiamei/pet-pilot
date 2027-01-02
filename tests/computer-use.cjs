@@ -23,7 +23,8 @@ buildSync({
       "export { readPdfBody } from './src/main/office/pdfDelivery'; " +
       "export { readOfficeBody } from './src/main/office/officeFile'; " +
       "export { verifyDraft } from './src/main/export/documentBody'; " +
-      "export { cadRequest, selectedCircle } from './src/main/cad/cadIntent'; " +
+      "export { cadRequest } from './src/main/cad/cadIntent'; " +
+      "export { planCircleChanges } from './src/main/cad/circlePlan'; " +
       "export { wordRequest } from './src/main/agent/wordRequest'; " +
       "export { cadDrawing } from './src/main/cad/dwg'; " +
       "export { partGeometry } from './src/shared/cad'; " +
