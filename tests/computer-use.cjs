@@ -15,6 +15,7 @@ const { createOfficeFixtures } = require('./office-fixtures.cjs');
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-computer-test-'));
 const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
+require('./build-stop-worker.cjs')(scratch);
 buildSync({
   stdin: {
     contents: "export { outlineDocuments } from './src/main/agent/presentationOutline'; " +

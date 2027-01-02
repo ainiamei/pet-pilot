@@ -19,6 +19,7 @@ module.exports = function registerProjectRevisionTurns({ test, scratch, orchestr
         "const log = text => require('node:fs').appendFileSync('checks.txt', text + '\\n');",
         'const check = process.argv[2];',
         'if (check === ' + JSON.stringify(options.slow ?? null) + ') {',
+        ...(options.resistStop ? ["  process.on('SIGTERM', () => {});"] : []),
         "  log(check + ':start');",
         "  console.log('CHECK_READY');",
         "  setTimeout(() => log(check + ':end'), 1200);",
@@ -52,14 +53,20 @@ module.exports = function registerProjectRevisionTurns({ test, scratch, orchestr
     };
   }
 
-  function liveRun(browser, rounds, note, slow = 'test', approve = false) {
+  function liveRun(browser, rounds, note, slow = 'test', approve = false, stallMs = 0) {
     let accepted;
     const approvals = [];
     const liveCommands = new LiveCommands((event) => {
-      if (!accepted && event.output.includes('CHECK_READY')) accepted = steer(run, note);
+      if (!accepted && event.output.includes('CHECK_READY')) {
+        accepted = steer(run, note);
+        // Hold the Electron main thread past both the fixture's delayed
+        // write and the original two-second pipe deadline.
+        if (stallMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stallMs);
+      }
     });
     const run = fixture(browser, rounds, {
       slow,
+      resistStop: stallMs > 0,
       liveCommands,
       ai: { approvalPolicy: approve ? 'untrusted' : 'never', requireApprovalForSensitive: approve },
       phase({ pendingApproval }) {
@@ -130,6 +137,33 @@ module.exports = function registerProjectRevisionTurns({ test, scratch, orchestr
         assert.equal(reply.runStatus, 'completed', reply.content);
       }
     );
+  }
+
+  if (process.platform !== 'win32') {
+    test('18. stalled withdrawal prevents a late write and runs the separately approved replacement once', async ({
+      browser
+    }) => {
+      const run = liveRun(
+        browser,
+        [
+          [verify('build', 'test', 'lint')],
+          [shell('npm test')],
+          [verify('build', 'lint')],
+          '已完成新的检查。'
+        ],
+        correction,
+        'test',
+        true,
+        2250
+      );
+      const result = await run.start('运行 npm run build，再运行 npm test。');
+      assert.equal(run.executed(), 'build\ntest:start\nlint\n');
+      assertInterrupted(result, 'npm test');
+      assert.equal(result.terminalLogs.find((log) => log.command === 'npm test').stopConfirmed, true);
+      assert.equal(run.approvals.length, 3);
+      assert.equal(new Set(run.approvals).size, 3);
+      assert.equal(last(result).runStatus, 'completed', last(result).content);
+    });
   }
 
   test('18. live withdrawal of another check and a question about stopping leave this worker running', async ({

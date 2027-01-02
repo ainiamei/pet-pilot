@@ -4,6 +4,8 @@ import { CommandTextFilter } from '../agent/commandOutput';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { Worker } from 'node:worker_threads';
+import { escalateGroup, signalGroup, stopTimeoutMs } from './processGroup';
 import { MAX_TERMINAL_DETAIL, type TerminalDetailOutput } from '../../shared/terminalDetail';
 import type { SandboxMode, TestSummary } from '../../shared/types';
 import { combineTests } from '../../shared/testEvidence';
@@ -263,7 +265,36 @@ export function detectSandboxViolation(output: string, exitCode: number, mode?: 
   return /operation not permitted|eperm|sandbox|read-only file system|permission denied/i.test(output);
 }
 
-// Codex-style Stateful Shell (with 3-tier macOS Seatbelt sandbox!) + Fast Workspace Search
+/** The main loop can stall during local inference or a large export. Move
+ * only the bounded escalation timer to a short-lived worker. */
+function monitorGroup(pid: number, started: bigint, confirm: () => void) {
+  const fallback = () => void escalateGroup(pid, started).then(confirm);
+  let worker: Worker;
+  try {
+    worker = new Worker(path.join(__dirname, 'commandStopWorker.js'), {
+      workerData: { pid, started },
+      execArgv: [],
+      env: {}
+    });
+  } catch {
+    fallback();
+    return;
+  }
+  let armed = false;
+  worker.once('message', (message: unknown) => {
+    armed = message === 'armed';
+  });
+  worker.once('error', () => {
+    // After arming, the worker may already have signalled the group. Only
+    // fall back when it failed before taking ownership (e.g. missing file).
+    if (!armed) {
+      worker.off('exit', confirm);
+      fallback();
+    }
+  });
+  worker.once('exit', confirm);
+}
+
 export class StatefulWorkspaceTools {
   async runCommand(
     command: string,
@@ -397,27 +428,17 @@ export class StatefulWorkspaceTools {
       };
 
       const stopGroup = (pid: number) => {
-        // Detached POSIX children start a new session and process group. Never
-        // signal the parent group (0), all processes (-1), or a positive PID.
-        if (pid <= 1) return cleanupComplete(false);
-        const grace = performance.now() + 350;
-        let forced = false;
-        const check = (signal: NodeJS.Signals | 0) => {
+        const started = process.hrtime.bigint();
+        const sent = signalGroup(pid, 'SIGTERM');
+        if (sent !== 'present') return cleanupComplete(sent === 'gone');
+        // macOS can report EPERM while a dead shell is awaiting reaping.
+        // Only ESRCH plus the child's close event authorizes a replacement.
+        const confirm = () => {
           if (finished) return;
-          try {
-            process.kill(-pid, signal);
-          } catch (error) {
-            // Never signal this ID again once the group disappears.
-            return cleanupComplete(error instanceof Error && 'code' in error && error.code === 'ESRCH');
-          }
-          groupCheck = setTimeout(() => {
-            if (!forced && performance.now() >= grace) {
-              forced = true;
-              check('SIGKILL');
-            } else check(0);
-          }, 20);
+          if (signalGroup(pid, 0) === 'gone') return cleanupComplete(true);
+          groupCheck = setTimeout(confirm, 20);
         };
-        check('SIGTERM');
+        monitorGroup(pid, started, confirm);
       };
 
       const stop = (reason: 'aborted' | 'timeout') => {
@@ -452,13 +473,19 @@ export class StatefulWorkspaceTools {
         }
         // A detached descendant can keep the pipes open after the shell has exited.
         // Do not make cancellation wait forever for its streams to close.
-        release = setTimeout(() => {
+        const releasePipes = () => {
           if (finished) return;
           child.stdout.destroy();
           child.stderr.destroy();
           child.unref();
           finalize(1);
-        }, 2000);
+        };
+        // Timers can all expire in the same tick after a stall. Give queued
+        // close/worker events one bounded opportunity to deliver proof.
+        release = setTimeout(() => {
+          if (process.platform === 'win32') releasePipes();
+          else release = setTimeout(releasePipes, 100);
+        }, stopTimeoutMs);
       };
 
       const timer = setTimeout(() => stop('timeout'), timeoutMs);

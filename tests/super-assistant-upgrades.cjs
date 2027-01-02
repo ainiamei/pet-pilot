@@ -8,6 +8,7 @@ const { buildSync } = require('esbuild');
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-upgrades-test-'));
 const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'upgrades.cjs');
+require('./build-stop-worker.cjs')(scratch);
 
 buildSync({
   stdin: {

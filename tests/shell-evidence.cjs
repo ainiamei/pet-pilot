@@ -12,6 +12,7 @@ const { buildSync } = require('esbuild');
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-shell-evidence-'));
 after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
 const bundle = path.join(scratch, 'shell.cjs');
+require('./build-stop-worker.cjs')(scratch);
 buildSync({
   stdin: {
     contents:
@@ -480,6 +481,63 @@ test('cancel and timeout stop descendants with closed stdio before resuming, wit
     assert.equal(result.stopConfirmed, true);
   }
 });
+
+test('missing POSIX worker falls back to bounded local escalation', { skip: win }, async () => {
+  const dir = path.join(scratch, 'no-worker');
+  fs.mkdirSync(dir);
+  const target = path.join(dir, 'shell.cjs');
+  fs.copyFileSync(bundle, target);
+  const isolated = new (require(target).StatefulWorkspaceTools)();
+  const controller = new AbortController();
+  const command = fixture(
+    'ignore-term.cjs',
+    "process.on('SIGTERM', () => {});console.log('READY');setTimeout(() => {}, 9000);"
+  );
+  const result = await isolated.runCommand(command, scratch, scratch, {
+    mode: 'danger-full-access',
+    envPolicy: { inherit: 'none' },
+    signal: controller.signal,
+    onOutputChunk(chunk) {
+      if (chunk.includes('READY')) controller.abort();
+    }
+  });
+  assert.equal(result.stopConfirmed, true);
+  assert.equal(result.exitCode, 130);
+});
+
+for (const persistent of [false, true]) {
+  test(
+    'POSIX stop requires positive evidence after ' +
+      (persistent ? 'persistent' : 'transient') +
+      ' probe denial',
+    { skip: win },
+    async (t) => {
+      const controller = new AbortController();
+      let group;
+      let probes = 0;
+      const kill = process.kill.bind(process);
+      t.mock.method(process, 'kill', (pid, signal) => {
+        if (pid < -1 && signal === 'SIGTERM') group = pid;
+        if (group && pid === group && signal === 0) {
+          probes++;
+          if (persistent || probes === 1) throw Object.assign(new Error('denied'), { code: 'EPERM' });
+        }
+        return kill(pid, signal);
+      });
+      const command = fixture('probe-denial.cjs', "console.log('READY');setTimeout(() => {}, 12000);");
+      const result = await run(command, {
+        signal: controller.signal,
+        onOutputChunk(chunk) {
+          if (chunk.includes('READY')) controller.abort();
+        }
+      });
+      assert.ok(probes >= 2);
+      assert.equal(result.exitCode, 130);
+      assert.equal(result.stopConfirmed, !persistent);
+      if (persistent) assert.match(result.output, /未能确认/);
+    }
+  );
+}
 
 test('Windows waits for taskkill even after early shell close and distinguishes tree cleanup failure', async (t) => {
   const target = path.join(scratch, 'win-shell.cjs');
