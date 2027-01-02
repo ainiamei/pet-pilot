@@ -140,6 +140,44 @@ const file = (name) => ({ type: 'file_output', path: name });
 const write = (name, content) => [['write_file', { path: name, content }]];
 const status = (session) => session.messages.at(-1).runStatus;
 
+test('1. exact numeric lookups use the requested physical line and preserve leading zeros', async ({ browser }) => {
+  const file = '工单-01.txt';
+  fs.writeFileSync(path.join(scratch, file), '设备1 编号 48391\r\n设备2 编号 27902\r\n设备3 编号 00541\r\n');
+  for (const [prompt, range, expected] of [
+    ['请读取本地文件 ' + file + ' 的第二行，只回复该行的五位编号。', { startLine: 2, endLine: 2 }, '27902'],
+    ['帮我查一下 ' + file + '，只回答第三行中的五位数，不要解释。', {}, '00541'],
+    ['本地文件 ' + file + ' 最后一行的编号是多少？只答五位数。', { startLine: -1, endLine: -1 }, '00541']
+  ]) {
+    const mock = orchestrate(browser, [[['read_file', { path: file, ...range }]]]);
+    mock.orchestrator.modelRouter.usesBundledText = () => true;
+    const answer = (await mock.run('auto', prompt)).messages.at(-1);
+    assert.equal(answer.runStatus, 'answered', answer.content);
+    assert.equal(answer.content, expected);
+    assert.equal(answer.toolCalls.length, 1);
+    assert.ok(answer.toolCalls[0].result.includes(expected));
+  }
+});
+
+test('1. a line lookup declines competing values, labels, files, incomplete evidence and compound requests', async ({ browser }) => {
+  const file = 'lookup-uncertain.txt';
+  const other = 'lookup-unrelated.txt';
+  fs.writeFileSync(path.join(scratch, file), '编号 3217 和 0123\n成本 7209\n编号 3200.75\n');
+  fs.writeFileSync(path.join(scratch, other), '编号 1879\n');
+  for (const [question, args] of [
+    ['第一行的编号是多少', { path: file }],
+    ['第二行的编号是多少', { path: file }],
+    ['第三行的编号是多少', { path: file }],
+    ['第二行', { path: file, endLine: 1 }],
+    ['第一行', { path: other }],
+    ['第二行加一', { path: file }]
+  ]) {
+    const mock = orchestrate(browser, [[['read_file', args]], '需要进一步核对。']);
+    mock.orchestrator.modelRouter.usesBundledText = () => true;
+    const answer = (await mock.run('auto', '请读取本地文件 ' + file + ' ' + question + '，只答四位数。')).messages.at(-1);
+    assert.equal(answer.content, '需要进一步核对。', question);
+  }
+});
+
 test('1. local lookup keeps the source window for one answer and expands on failure or a further step', async ({ browser }) => {
   const name = 'windowed-source.txt';
   fs.writeFileSync(path.join(scratch, name), 'A-471\nB-582');

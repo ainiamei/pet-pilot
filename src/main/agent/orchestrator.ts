@@ -72,6 +72,7 @@ import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
 import type { Harness2Learning, Repair } from './harness2Learning';
 import { supportedRead } from './harness2Repairs';
+import { parseLineLookup } from './lineLookup';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
 import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
@@ -2702,6 +2703,7 @@ ${session.rollingSummary}` });
       let escalatedAiConfig: AIModelConfig | undefined;
       let localAntiStuckCount = 0;
       let initialReadTools: ReadonlySet<string> | undefined;
+      let verifiedLineValue: string | undefined;
       let lastResponseId: string | undefined;
       if (planModeActive && !assistantMsg.routeBadge) {
         assistantMsg.routeBadge = '🧭 只读规划模式 (Plan Mode)';
@@ -3182,7 +3184,12 @@ ${session.rollingSummary}` });
                 scheduledCheck = command;
               }
             }
-            streamRes = scheduledCheck ? reviewWithoutModel('') : await requestWithRecovery();
+            if (answeringRead && verifiedLineValue && !scheduledCheck && !assistantMsg.content.trim()) {
+              appendReply(verifiedLineValue);
+              streamRes = reviewWithoutModel('');
+            } else {
+              streamRes = scheduledCheck ? reviewWithoutModel('') : await requestWithRecovery();
+            }
           }
         } catch (error) {
           if ((!pendingContent && !reviewTab) || abortController.signal.aborted ||
@@ -4632,6 +4639,8 @@ ${session.rollingSummary}` });
                   return this.liveCommands!.begin(commandTarget, command, escalated, checkKind);
                 }),
                 readSource: (file) => turnSources.read(file),
+                lineLookup: initialReadTools && round === 1 && tc.name === 'read_file' && !steering.applied.length
+                  ? parseLineLookup(original.content, session!.currentCwd || session!.workspaceDir) : undefined,
                 collectTerminalDetail: Boolean(this.store.terminalDetails && !restricted),
                 onTerminalLog: (log, detail) => {
                   if (log.aborted && log.stopConfirmed === false) unresolvedExternalAction = true;
@@ -4848,6 +4857,9 @@ ${session.rollingSummary}` });
                 if (postHook?.additionalContext.length) {
                   callEntry.result = `${callEntry.result}\n\n${postHook.additionalContext.join('\n')}`;
                 }
+              }
+              if (tc.name === 'read_file' && callEntry.status === 'done' && callEntry.result === out.text) {
+                verifiedLineValue = out.verifiedLineValue;
               }
               const refreshed = await observation.record(tc.name, parsedArgs, out, operationCwd, observedFile);
               if (observationRecovery && refreshed === observationRecovery) {

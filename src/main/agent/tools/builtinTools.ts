@@ -1,4 +1,5 @@
 import { conversationTransactions, selectTransaction } from '../turnUndo';
+import { lineValue, type LineLookup } from '../lineLookup';
 import type { ImJournal } from '../imMessengerTool';
 import type { CommandWatch } from '../projectVerification';
 import type { CommandStream } from '../liveCommands';
@@ -163,6 +164,7 @@ export interface ToolExecutionContext {
   collectTerminalDetail?: boolean;
   onTerminalLog: (log: TerminalLogRecord, detailOutput?: TerminalDetailOutput) => void;
   readSource?: (filePath: string) => string | undefined;
+  lineLookup?: LineLookup;
   onFileDiff: (diff: FileDiffRecord) => void;
   undoSession?: AgentSession;
   onUndoTransaction?: (transaction: { id: string; label: string }) => void;
@@ -172,6 +174,7 @@ export interface ToolExecutionContext {
 
 export interface ToolExecutionOutput {
   text: string;
+  verifiedLineValue?: string;
   documentProof?: { bytes: number; sha256: string };
   outcome?: 'ok' | 'blocked';
   quickActions?: ChatQuickAction[];
@@ -1856,10 +1859,16 @@ export async function executeBuiltinTool(
         throw error;
       }
       const hasRange = typeof args.startLine === 'number' || typeof args.endLine === 'number';
-      const startIdx = hasRange
+      const lookup = ctx.lineLookup?.file === filePath ? ctx.lineLookup : undefined;
+      const lastLine = lines.length > 1 && lines.at(-1) === '' ? lines.length - 1 : lines.length;
+      const targetLine = lookup?.line === 'last' ? lastLine : lookup?.line;
+      // Interpret -1 only when the original request independently specifies
+      // the final line of this exact file. Never apply it to other requests.
+      const relative = lookup?.line === 'last' && args.startLine === -1 && args.endLine === -1;
+      const startIdx = relative ? lastLine - 1 : hasRange
         ? Math.max(0, Math.min(lines.length, Math.floor(Number(args.startLine) || 1) - 1))
         : 0;
-      const endIdx = hasRange
+      const endIdx = relative ? lastLine : hasRange
         ? Math.max(startIdx, Math.min(lines.length, Math.floor(Number(args.endLine) || startIdx + maxLines)))
         : Math.min(lines.length, startIdx + maxLines);
       const showNumbers = Boolean(args.lineNumbers) || hasRange;
@@ -1873,7 +1882,9 @@ export async function executeBuiltinTool(
       const remaining = lines.length - endIdx;
       const suffix = remaining > 0 ? `\n... (后续还有 ${remaining} 行，可传 startLine: ${endIdx + 1} 继续分段阅读)` : '';
       const text = header + smartHeadTailTruncate(formatted, 9000) + suffix;
-      return { text, data: { filePath, text, totalLines: lines.length, startLine: startIdx + 1, endLine: endIdx } };
+      const verifiedLineValue = lookup && targetLine && targetLine > startIdx && targetLine <= endIdx && formatted.length <= 9000
+        ? lineValue(lookup, lines[targetLine - 1]) : undefined;
+      return { text, verifiedLineValue, data: { filePath, text, totalLines: lines.length, startLine: startIdx + 1, endLine: endIdx } };
     }
 
     case 'table_aggregate': {
