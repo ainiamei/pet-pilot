@@ -37,7 +37,7 @@
   --success-text: #146444;
   --warning-bg: #fff7e1;
   --overlay-shadow: #1c2a4930;
-  --sidebar: #f4f6fb;
+  --sidebar: #f7f7f8;
   --canvas: #fff;
   --surface: #f9faff;
   --raised: #edf1f8;
@@ -99,7 +99,7 @@ html, body, #root {
   min-height: 0;
   min-width: 0;
   padding: 12px 10px 10px;
-  gap: 8px;
+  gap: 2px;
   user-select: none;
 }
 
@@ -112,7 +112,7 @@ html, body, #root {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
-  padding: 4px 8px 10px;
+  padding: 4px 8px 12px;
 }
 
 .wb-brand-title {
@@ -139,8 +139,42 @@ html, body, #root {
 }
 
 .new-chat-button:not(:disabled):hover { border-color: var(--accent); }
-.sidebar-new-chat { margin-bottom: 3px; }
-.sidebar-new-chat kbd { margin-inline-start: auto; color: var(--muted); font: inherit; font-size: 11px; }
+.sidebar-actions,
+#sidebar-tools:not([hidden]) {
+  display: grid;
+  gap: 2px;
+}
+
+.sidebar-actions {
+  margin-bottom: 10px;
+}
+
+.sidebar-actions kbd {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+}
+
+.wb-sidebar .sidebar-new-chat {
+  color: var(--text);
+  font-weight: 560;
+}
+
+.tools-toggle .wb-icon:last-child {
+  margin-inline-start: auto;
+  width: 14px;
+}
+
+.tools-toggle[aria-expanded='true'] .wb-icon:last-child {
+  transform: rotate(180deg);
+}
+
+@media (max-width: 960px) {
+  .sidebar-actions kbd {
+    display: none;
+  }
+}
 
 .presence-dot {
   width: 9px;
@@ -170,6 +204,7 @@ html, body, #root {
   gap: 2px;
   min-height: 0;
   overflow-y: auto;
+  scroll-padding-block: 2px;
 }
 
 .nav-tab {
@@ -183,10 +218,21 @@ html, body, #root {
   border-radius: 7px;
   background: transparent;
   color: var(--secondary);
-  font-size: 13px;
-  font-weight: 520;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 450;
   cursor: pointer;
   text-align: left;
+}
+
+.nav-tab .wb-icon {
+  flex-shrink: 0;
+  width: 17px;
+  height: 17px;
+}
+
+.wb-sidebar .nav-tab:focus-visible {
+  outline-offset: -2px;
 }
 
 .nav-tab:hover {
@@ -196,11 +242,7 @@ html, body, #root {
 .nav-tab.active {
   background: var(--raised);
   color: var(--text);
-  font-weight: 640;
-}
-
-.nav-tab.active .wb-icon {
-  color: var(--accent-text);
+  font-weight: 560;
 }
 
 .thread-list {
@@ -1224,9 +1266,9 @@ html, body, #root {
 
 .thread-list-label {
   padding: 0 9px;
-  margin: 9px 0 -4px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
+  font-weight: 550;
 }
 
 .thread-empty {
@@ -1686,10 +1728,10 @@ html, body, #root {
 
   .wb-sidebar { padding-inline: 7px; }
   .wb-brand-title, .presence-dot, .nav-label, .nav-count,
-  .thread-list-label, .thread-list > *, .sidebar-new-chat span, .sidebar-new-chat kbd { display: none; }
+  .thread-list-label, .thread-list > *, .tools-toggle .wb-icon:last-child { display: none; }
   .nav-tab { justify-content: center; padding-inline: 0; }
   .wb-brand { justify-content: center; padding-inline: 0; }
-  .sidebar-new-chat { justify-content: center; padding-inline: 0; }
+  .sidebar-actions { margin-bottom: 4px; }
   .grid-2, .grid-3, .studio-row { grid-template-columns: 1fr; }
 }
 

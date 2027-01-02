@@ -6,6 +6,7 @@ import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
 import { notesForTurn } from './presentationNotes';
+import { industryRequest } from '../manufacturing/intent';
 import { cadRequest } from '../cad/cadIntent';
 import { isWordRequest } from './wordRequest';
 import { resolveMentionInput } from './contextMentions';
@@ -35,7 +36,8 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
     !input.sourceContext &&
     !input.sourceQuotes?.length &&
     !input.mentionPin &&
-    (isWordRequest(input.prompt, input.attachments, session?.messages.at(-1)) ||
+    (industryRequest(input.prompt, input.attachments) ||
+      isWordRequest(input.prompt, input.attachments, session?.messages.at(-1)) ||
       cadRequest(input.prompt, input.attachments, session?.messages.at(-1)))
   )
     return mode;

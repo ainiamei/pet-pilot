@@ -1,4 +1,4 @@
-// Run with electron tests/spotlight-dispatch.cjs. Uses the real preload/renderer,
+// Run with npm run test:dispatch. Uses the real preload/renderer,
 // a private profile and a fake main process with no messaging or desktop drivers.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -72,7 +72,7 @@ assert.equal(app.getName(), 'Intovo');
 for (const key of ['userData', 'sessionData']) {
   assert.equal(fs.realpathSync(app.getPath(key)), fs.realpathSync(scratch));
 }
-console.log('PASS Intovo retains the legacy data path and honors isolated Electron profiles');
+console.log('PASS Intovo retains the legacy data path and honors isolated desktop profiles');
 app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 const preload = path.join(scratch, 'preload.cjs');

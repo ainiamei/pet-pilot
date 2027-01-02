@@ -22,10 +22,8 @@ if [[ -d "$CANONICAL_APP" ]]; then
   printf '{\n  "workspaceRoot": "%s",\n  "updatedAt": %s000\n}\n' "$SCRIPT_DIR" "$(date +%s)" > "$USER_DATA_DIR/canonical-workspace.json"
   APP_BUNDLE="$CANONICAL_APP"
 else
-  APP_BUNDLE="$SCRIPT_DIR/.local-app/Intovo.app"
-  if [[ ! -d "$APP_BUNDLE" ]]; then
-    APP_BUNDLE="$SCRIPT_DIR/node_modules/electron/dist/Electron.app"
-  fi
+  APP_BUNDLE="$(node build/intovo-runtime.cjs path)"
+  APP_BUNDLE="${APP_BUNDLE%/Contents/MacOS/Intovo}"
 fi
 
 if [[ "$APP_BUNDLE" == "$CANONICAL_APP" && -f "$CANONICAL_APP/Contents/Resources/app/bootstrap.cjs" ]]; then

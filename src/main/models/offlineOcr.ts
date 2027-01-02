@@ -6,7 +6,7 @@ import type { Worker } from 'tesseract.js';
 import { offlineDigitEvidence } from './ocrEvidence';
 
 export async function recognizeOfflineText(
-  file: string,
+  file: string | Buffer,
   digits: boolean | number,
   signal?: AbortSignal,
   languageHint = ''
@@ -28,7 +28,8 @@ export async function recognizeOfflineText(
   try {
     await Promise.all(languages.map((code) => access(path.join(langPath, code + '.traineddata'))));
     deadline.throwIfAborted();
-    const source = nativeImage.createFromPath(file);
+    const source =
+      typeof file === 'string' ? nativeImage.createFromPath(file) : nativeImage.createFromBuffer(file);
     if (source.isEmpty()) return '';
     const { width, height } = source.getSize();
     const limit = 2048;

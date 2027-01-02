@@ -16,6 +16,11 @@ const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'petpilot-computer-test-')
 const root = path.resolve(__dirname, '..');
 const bundle = path.join(scratch, 'app.cjs');
 require('./build-stop-worker.cjs')(scratch);
+buildSync({entryPoints:[path.join(root,'src/main/manufacturing/stepWorker.ts')],outfile:path.join(scratch,'stepWorker.js'),platform:'node',bundle:true});
+fs.mkdirSync(path.join(scratch,'step'));
+for(const file of ['occt-import-js.js','occt-import-js.wasm']){
+  fs.copyFileSync(path.join(root,'node_modules/occt-import-js/dist',file),path.join(scratch,'step',file));
+}
 buildSync({
   stdin: {
     contents: "export { outlineDocuments } from './src/main/agent/presentationOutline'; " +
@@ -23,6 +28,9 @@ buildSync({
       "export { readPdfBody } from './src/main/office/pdfDelivery'; " +
       "export { readOfficeBody } from './src/main/office/officeFile'; " +
       "export { verifyDraft } from './src/main/export/documentBody'; " +
+      "export { industryRequest } from './src/main/manufacturing/intent'; " +
+      "export { wordDocument } from './src/main/export/documentBody'; " +
+      "export { readMaterialSheets } from './src/main/office/officeFile'; " +
       "export { cadRequest } from './src/main/cad/cadIntent'; " +
       "export { planCircleChanges } from './src/main/cad/circlePlan'; " +
       "export { wordRequest } from './src/main/agent/wordRequest'; " +
@@ -3656,6 +3664,7 @@ require('./command-run.cjs')({ test, scratch, orchestrate, LiveCommands });
 require('./plan-run.cjs')({ test, scratch, orchestrate });
 require('./learned-file-output.cjs')({ test, scratch, orchestrate, HarnessMemory });
 require('./document-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
+require('./manufacturing-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
 require('./cad-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
 require('./word-revision.cjs')({ test, scratch, orchestrate, officeFixtures, ...require(bundle) });
 

@@ -4,6 +4,9 @@ import JSZip from 'jszip';
 export interface WorkbookSheet {
   name: string;
   rows: string[][];
+  /** Zero-based indices. An explicit allowlist keeps codes and evidence as text. */
+  numericColumns?: readonly number[];
+  highlights?: ReadonlyMap<number, 'yellow' | 'red'>;
 }
 
 type WorkbookCell = { type: 'text'; value: string } | { type: 'number'; value: number; format: string };
@@ -145,7 +148,7 @@ interface WorkbookOptions {
 }
 
 function worksheetXml(
-  { rows }: WorkbookSheet,
+  { rows, numericColumns, highlights }: WorkbookSheet,
   formats: Map<string, number>,
   { textFirstColumn, chartSeries }: WorkbookOptions
 ): string {
@@ -162,16 +165,17 @@ function worksheetXml(
       widths[col] = Math.max(widths[col], size.width);
       height = Math.max(height, Math.min(409, 17 * size.lines + 4));
       const cell =
-        index === 0 || (textFirstColumn && col === 0)
+        index === 0 || (textFirstColumn && col === 0) || (numericColumns && !numericColumns.includes(col))
           ? undefined
           : chartSeries && col === 1
             ? { type: 'number' as const, value: chartSeries.values[index - 1], format: chartSeries.format }
             : classifyWorkbookCell(value, rows[0][col]);
-      const stripe = (index + 1) % 2;
+      const focus = highlights?.get(index);
+      const stripe = focus === 'red' ? 3 : focus === 'yellow' ? 2 : (index + 1) % 2;
       if (cell?.type === 'number') {
         const id = formats.get(cell.format) ?? formats.size;
         formats.set(cell.format, id);
-        return `<c r="${address}" s="${4 + 2 * id + stripe}" t="n"><v>${cell.value}</v></c>`;
+        return `<c r="${address}" s="${6 + 4 * id + stripe}" t="n"><v>${cell.value}</v></c>`;
       }
       const style = index === 0 ? 1 : 2 + stripe;
       return `<c r="${address}" s="${style}" t="inlineStr"><is>${inlineText(value)}</is></c>`;
@@ -202,10 +206,10 @@ function stylesXml(formats: Map<string, number>): string {
   const codes = [...formats.keys()].map(
     (code, i) => `<numFmt numFmtId="${164 + i}" formatCode="${escapeXml(code)}"/>`
   );
-  // Styles 0/1 are Normal and the header. Text (49) and each number format have two row fills.
+  // Styles 0/1 are Normal and the header. Text (49) and each number format have two normal and two review fills.
   const normal = '<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>';
   const body = [49, ...codes.map((_, i) => 164 + i)].flatMap((id) =>
-    [0, 3].map(
+    [0, 3, 4, 5].map(
       (fill) =>
         `<xf numFmtId="${id}" fontId="0" fillId="${fill}" borderId="0" xfId="0" applyNumberFormat="1" applyFill="1" applyAlignment="1">
        <alignment vertical="center" wrapText="1"/>
@@ -218,11 +222,13 @@ function stylesXml(formats: Map<string, number>): string {
       <font><name val="Calibri"/><sz val="11"/><color rgb="FF203549"/></font>
       <font><name val="Calibri"/><b/><sz val="11"/><color rgb="FFFFFFFF"/></font>
     </fonts>
-    <fills count="4">
+    <fills count="6">
       <fill><patternFill patternType="none"/></fill>
       <fill><patternFill patternType="gray125"/></fill>
       <fill><patternFill patternType="solid"><fgColor rgb="FF153E63"/></patternFill></fill>
       <fill><patternFill patternType="solid"><fgColor rgb="FFEDF5FC"/></patternFill></fill>
+      <fill><patternFill patternType="solid"><fgColor rgb="FFFFED99"/></patternFill></fill>
+      <fill><patternFill patternType="solid"><fgColor rgb="FFFFC8C8"/></patternFill></fill>
     </fills>
     <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
     <cellStyleXfs count="1">${normal}</cellStyleXfs>

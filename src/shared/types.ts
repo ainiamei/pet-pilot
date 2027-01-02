@@ -300,6 +300,8 @@ export interface ProjectReceipt extends ProjectCheck {
 }
 
 export interface ChatMessage {
+  /** Omit local document jobs from model context and automatic memory. */
+  localOnly?: boolean;
   sourceQuotes?: import('./sourceQuote').TurnQuote[];
   mentionPin?: import('./contextMention').MentionPin;
   sourceReferences?: import('./sourceReference').SourceReference[];

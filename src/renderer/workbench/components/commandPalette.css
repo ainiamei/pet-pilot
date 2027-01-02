@@ -2,7 +2,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin: 5px 0 -5px;
+  margin: 12px 0 2px;
 }
 
 .thread-search .thread-list-label {

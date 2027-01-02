@@ -46,6 +46,42 @@ export const WorkbenchApp: React.FC = () => {
     totalPluginTools, vadCallbacksRef, workspaceName, workspacePath,
   } = model;
 
+  const toolsRef = React.useRef<HTMLDivElement>(null);
+  const [toolsOpen, setToolsOpen] = useState<boolean>();
+  const frequent = ['tasks', 'parallel_board', 'knowledge_base'];
+  const primary = navigation.filter(({ id }) => frequent.includes(id));
+  const secondary = navigation.filter(({ id }) => id !== 'settings' && !frequent.includes(id));
+  const expanded = toolsOpen ?? secondary.some(({ id }) => id === activeNav);
+  useEffect(() => {
+    setToolsOpen(undefined);
+  }, [activeNav]);
+  React.useLayoutEffect(() => {
+    const list = toolsRef.current;
+    if (!list || !sidebarOpen || !expanded) return;
+    const current = list.querySelector('[aria-current="page"]');
+    (current ?? list).scrollIntoView({ block: 'nearest' });
+  }, [expanded, sidebarOpen, activeNav]);
+  const navButton = ({ id, label }: (typeof navigation)[number]) => (
+    <button key={id} type="button" className={`nav-tab ${activeNav === id ? 'active' : ''}`}
+      aria-current={activeNav === id ? 'page' : undefined} aria-label={label} title={label}
+      disabled={!desktopAvailable && id !== 'tasks'}
+      onClick={() => setActiveNav(id)}>
+      <WorkbenchIcon name={id} />
+      <span className="nav-label">{label}</span>
+      {id === 'parallel_board' && parallelBoard.tasks.length > 0 && (
+        <span className="nav-count">
+          {parallelBoard.runningCount > 0
+            ? parallelBoard.runningCount
+            : parallelBoard.tasks.length}
+        </span>
+      )}
+      {id === 'voice_companion' && realtimeState.active && (
+        <span className="nav-count">LIVE</span>
+      )}
+      {id === 'plugins' && totalPluginTools > 0 && <span className="nav-count">{totalPluginTools}</span>}
+    </button>
+  );
+
   const unreadCount = model.results.filter((item) => item.unread).length;
   return (
     <div className={`wb-shell ${activeNav !== 'tasks' || !showInspector ? 'no-inspector' : ''} ${sidebarOpen ? '' : 'sidebar-closed'}`}>
@@ -57,43 +93,35 @@ export const WorkbenchApp: React.FC = () => {
             title={unreadCount ? unreadCount + ' 项未读结果' : model.inbox.length ? model.inbox.length + ' 项任务' : isBusy ? '正在运行' : '空闲'} />
         </div>
 
-        <button type="button" className="new-chat-button sidebar-new-chat" aria-label="新聊天" title="新聊天"
-          aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+N' : 'Control+N'}
-          disabled={!desktopAvailable} onClick={handleNewSession}>
-          <WorkbenchIcon name="compose" />
-          <span>新聊天</span>
-          <kbd aria-hidden="true">{permissions.platform === 'darwin' ? '⌘ N' : 'Ctrl N'}</kbd>
-        </button>
-        <button type="button" className="new-chat-button sidebar-new-chat" style={{ marginTop: 4, opacity: 0.9 }}
-          aria-label="全局命令面板" title="打开全局命令面板（切换模型、沙箱、Worktree、Diff、会话）"
-          aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+K' : 'Control+K'}
-          onClick={() => setPalette('commands')}>
-          <WorkbenchIcon name="tasks" />
-          <span>命令面板</span>
-          <kbd aria-hidden="true">{permissions.platform === 'darwin' ? '⌘ K' : 'Ctrl K'}</kbd>
-        </button>
+        <div className="sidebar-actions">
+          <button type="button" className="nav-tab sidebar-new-chat" aria-label="新聊天" title="新聊天"
+            aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+N' : 'Control+N'}
+            disabled={!desktopAvailable} onClick={handleNewSession}>
+            <WorkbenchIcon name="compose" />
+            <span className="nav-label">新聊天</span>
+            <kbd aria-hidden="true">{permissions.platform === 'darwin' ? '⌘ N' : 'Ctrl N'}</kbd>
+          </button>
+          <button type="button" className="nav-tab sidebar-command"
+            aria-label="搜索与命令" title="搜索会话、工具与命令"
+            aria-keyshortcuts={permissions.platform === 'darwin' ? 'Meta+K' : 'Control+K'}
+            onClick={() => setPalette('commands')}>
+            <WorkbenchIcon name="search" />
+            <span className="nav-label">搜索与命令</span>
+            <kbd aria-hidden="true">{permissions.platform === 'darwin' ? '⌘ K' : 'Ctrl K'}</kbd>
+          </button>
+        </div>
 
         <nav className="nav-tabs" aria-label="工作台导航">
-          {navigation.filter(({ id }) => id !== 'settings').map(({ id, label }) => (
-            <button key={id} type="button" className={`nav-tab ${activeNav === id ? 'active' : ''}`}
-              aria-current={activeNav === id ? 'page' : undefined} aria-label={label} title={label}
-              disabled={!desktopAvailable && id !== 'tasks'}
-              onClick={() => setActiveNav(id)}>
-              <WorkbenchIcon name={id} />
-              <span className="nav-label">{label}</span>
-              {id === 'parallel_board' && parallelBoard.tasks.length > 0 && (
-                <span className="nav-count">
-                  {parallelBoard.runningCount > 0
-                    ? `⚡${parallelBoard.runningCount}`
-                    : parallelBoard.tasks.length}
-                </span>
-              )}
-              {id === 'voice_companion' && realtimeState.active && (
-                <span className="nav-count">LIVE</span>
-              )}
-              {id === 'plugins' && totalPluginTools > 0 && <span className="nav-count">{totalPluginTools}</span>}
-            </button>
-          ))}
+          {primary.map(navButton)}
+          <button type="button" className="nav-tab tools-toggle" aria-label="更多工具" title="更多工具"
+            aria-controls="sidebar-tools" aria-expanded={expanded} onClick={() => setToolsOpen(!expanded)}>
+            <WorkbenchIcon name="more" />
+            <span className="nav-label">更多工具</span>
+            <WorkbenchIcon name="down" />
+          </button>
+          <div ref={toolsRef} id="sidebar-tools" hidden={!expanded}>
+            {secondary.map(navButton)}
+          </div>
         </nav>
 
         <div className="thread-search">

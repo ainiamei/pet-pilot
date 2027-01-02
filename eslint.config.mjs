@@ -5,6 +5,7 @@ export default [
     files: [
       'src/**/*.{ts,tsx}',
       'tests/**/*.cjs',
+      'build/intovo-*.cjs',
       'license-manager/**/*.{ts,tsx,cjs}',
       'resources/tab-extension/worker.js'
     ],

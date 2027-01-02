@@ -291,6 +291,48 @@ function PaletteDialog({
       }
     }
 
+    if (desktopAvailable) {
+      for (const [title, subtitle, prompt] of [
+        [
+          '比对 BOM 物料清单',
+          '按顺序附两份 XLSX 或 CSV，保留父项与位号',
+          '比对两份 BOM 的物料编码和用量，差异项标黄。'
+        ],
+        ['读图并估算机加工报价', '附单件 PDF 或 STEP 和工厂费率表', '根据图纸估算机加工报价，输出计价依据。'],
+        ['计算缺料', '依次附上实际需求表与可用库存表', '根据需求量和可用库存计算缺料，输出缺料表。'],
+        ['提取图纸或铭牌参数', '附 PDF 或截图，按来源核对 OCR 候选', '提取图纸或铭牌参数，保留原文与来源。'],
+        ['对比技术协议', '附两份 PDF，标红文本差异', '对比两份技术协议，标红差异。'],
+        ['供应商报价比价', '附表格或标明单价的 PDF、截图', '整理供应商报价，生成比价表。'],
+        ['编写 SOP 作业指导书', '可按步骤顺序添加现场照片', '编写 SOP 作业指导书\n产品：\n步骤：'],
+        [
+          '编写 SIP 检验规范',
+          '填写项目、依据、方法和抽样方案',
+          '编写 SIP 检验规范\n产品：\n检验项目：\n标准：\n方法：\n抽样：'
+        ],
+        [
+          '生成 8D 报告',
+          '按 D1 至 D8 整理问题与验证证据',
+          '生成 8D 报告\n问题：\n围堵：\n根因：\n措施：\n验证：'
+        ],
+        [
+          '编写 FMEA 失效模式分析',
+          '填写失效模式、影响和控制措施',
+          '编写 FMEA\n工序：\n失效模式：\n后果：\n原因：\n措施：'
+        ]
+      ]) {
+        items.push({
+          id: 'local:' + title,
+          group: '本地文件',
+          icon: 'edit',
+          keywords: '制造业 工业 质量 离线 ' + subtitle,
+          title,
+          subtitle,
+          badge: '新草稿',
+          run: () => model.startLocalDraft(prompt)
+        });
+      }
+    }
+
     // 4. Navigation pages
     for (const nav of navigation) {
       items.push({

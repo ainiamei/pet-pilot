@@ -100,7 +100,7 @@ export function compactDesktopSessionWithFocus(
   const boundaryIdx = session.compactedThroughMessageId
     ? allMsgs.findIndex((m) => m.id === session.compactedThroughMessageId)
     : -1;
-  const activeMsgs = boundaryIdx >= 0 ? allMsgs.slice(boundaryIdx + 1) : allMsgs;
+  const activeMsgs = (boundaryIdx >= 0 ? allMsgs.slice(boundaryIdx + 1) : allMsgs).filter(m => !m.localOnly);
   if (activeMsgs.length <= keepRecentCount) {
     // Still allow updating focus directive into existing rollingSummary if focus was explicitly given
     const cleanFocus = focus?.trim();

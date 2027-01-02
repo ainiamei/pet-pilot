@@ -390,6 +390,11 @@ export function useWorkbenchState() {
     nextBlank.current = Math.max(nextBlank.current + 1, Date.now());
     openBlankDraft('draft-' + nextBlank.current);
   }, [openBlankDraft]);
+  const startLocalDraft = (prompt: string) => {
+    if (!desktopAvailable) return;
+    handleNewSession();
+    updateDraft({ prompt, mode: 'auto' }, 'draft-' + nextBlank.current);
+  };
   useEffect(() => {
     void window.pilotAPI?.selectSession?.(currentSessionId);
   }, [currentSessionId]);
@@ -1391,7 +1396,7 @@ export function useWorkbenchState() {
       setActiveNav('tasks');
       requestAnimationFrame(() => composerInput.current?.focus({ preventScroll: true }));
     } : undefined,
-    openBlankDraft, savedDrafts, retryingPrompt, checkingDraft, draftStorage, resetUnreadable,
+    openBlankDraft, startLocalDraft, savedDrafts, retryingPrompt, checkingDraft, draftStorage, resetUnreadable,
     manageSession, removeDraft, hasCurrentDraft: hasDraft(draft),
     branchAnchor, branchConversation, openRelatedSession,
     inbox, results, markResultsRead, threadTasks, backgroundTasks, taskFocus, openTask, finishQueueFocus,

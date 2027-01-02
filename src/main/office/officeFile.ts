@@ -304,6 +304,50 @@ async function chartGrid(snapshot: Buffer, selectedSheet?: string, budget?: Prev
   return { tabs, inputs, strings, formats, custom, dates1904 };
 }
 
+/** Preserve worksheet coordinates, literal identifiers and sparse rows for local reconciliation. */
+export async function readMaterialSheets(snapshot: Buffer) {
+  const { tabs, inputs, strings, formats, custom } = await chartGrid(snapshot);
+  const calculate = numericReader(inputs);
+  let count = 0;
+  return tabs.map(({ name, data }) => {
+    const rows = new Map<number, string[]>();
+    for (const entries of data) {
+      for (const { location: { row, col, key }, cell, computed } of entries) {
+        const label = '「' + name + '」' + key;
+        if (col > 128 || ++count > 100000) throw Error('请将输入拆成 128 列、10 万个单元格以内的工作簿。');
+        const type = cell.getAttribute('t');
+        if (!computed && (type === 'e' || type === 'b')) throw Error(label + ' 包含错误值或逻辑值。');
+        let value: CellValue;
+        try {
+          value = computed ? calculate(name, key) : cellValue(cell, strings);
+        } catch {
+          throw Error(label + ' 无法重算，请核对公式并粘贴为值。');
+        }
+        if (type === 's' && value === null) throw Error(label + ' 引用的文本不存在。');
+        if (value === null || value === '') continue;
+        let text = String(value);
+        if (typeof value === 'number') {
+          const style = formats[Number(cell.getAttribute('s') ?? 0)];
+          const code = custom.get(style);
+          if (!Number.isFinite(value) || Number(value.toPrecision(15)) !== value ||
+              Math.abs(value) >= 1e15 || /e/i.test(text)) throw Error(label + ' 精度不明确，请转为文本。');
+          if (code && /^0{2,32}$/.test(code) && Number.isInteger(value) && value >= 0) {
+            text = text.padStart(code.length, '0');
+          } else if (style === 9 || style === 10 || (code && /^0(?:\.0+)?%$/.test(code))) {
+            text = String(Number((value * 100).toPrecision(15))) + '%';
+          } else if (![0, 1, 2, 3, 4, 49].includes(style) && !(code && /^(?:#,##)?0(?:\.[0#]+)?$/.test(code))) {
+            throw Error(label + ' 的日期、单位或数字格式不明确，请先转成文本。');
+          }
+        }
+        const values = rows.get(row) ?? [];
+        values[col - 1] = text.trim();
+        rows.set(row, values);
+      }
+    }
+    return { name, rows: [...rows].sort(([a], [b]) => a - b).map(([line, values]) => ({ line, values })) };
+  });
+}
+
 /** Read the requested chart ranges and evaluate numeric dependencies against the same snapshot. */
 export async function readChartSheets(snapshot: Buffer, selectedSheet?: string, selection?: ChartSelection) {
   const { tabs, inputs, strings, formats, custom, dates1904 } = await chartGrid(snapshot,selectedSheet);

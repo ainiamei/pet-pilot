@@ -2,6 +2,8 @@ import { chatTableRequest } from './chatTableExport';
 import { cadRequest } from '../cad/cadIntent';
 import { runCadTurn } from './cadTurn';
 import { rememberWord, wordRequest } from './wordRequest';
+import { industryRequest } from '../manufacturing/intent';
+import { runIndustryTurn } from '../manufacturing/turn';
 import { runWordTurn } from './wordTurn';
 import type { LocalFileContext } from './localFileTurn';
 import { assertTaskPath } from './taskPath';
@@ -509,7 +511,7 @@ export class AgentOrchestrator {
 
   private getActiveHistory(session: AgentSession): ChatMessage[] {
     const boundary = session.messages.findIndex((message) => message.id === session.compactedThroughMessageId);
-    return chatAttemptHistory(session.messages.slice(boundary + 1));
+    return chatAttemptHistory(session.messages.slice(boundary + 1).filter(message => !message.localOnly));
   }
 
   /** Share native text recognition across pure chat, tool turns and provider failover. */
@@ -840,7 +842,7 @@ export class AgentOrchestrator {
   }
 
   private learnAfterTurn(sessionId: string, message: ChatMessage, recalled: string[]) {
-    if (this.store.getSettings().ai.autoMemoryEnabled === false || message.content.length > 3000 ||
+    if (message.localOnly || this.store.getSettings().ai.autoMemoryEnabled === false || message.content.length > 3000 ||
         containsMemorySecret(message.content)) return;
     const statements = memoryStatements(message.content);
     const spokenAlias = extractSpokenContactAlias(message.content)?.candidate;
@@ -929,9 +931,12 @@ export class AgentOrchestrator {
       !params.imChoice && !params.research && !session?.goal && !session?.tabHandoffOrigin &&
       !session?.checkpoint && !session?.plan?.some(step => step.status !== 'done') &&
       (mode === 'auto' || mode === 'computer_use');
-    const wordEdit = localFile ? wordRequest(params.prompt, params.attachments, session?.messages.at(-1), userMessageId) : undefined;
-    const cad = localFile && !wordEdit ? cadRequest(params.prompt, params.attachments, session?.messages.at(-1)) : undefined;
-    const fileTurn = wordEdit || cad;
+    const industry = !resume && !notes && !params.remote && !params.sourceContext && !params.skillId && !params.imChoice
+      ? industryRequest(params.prompt, params.attachments) : undefined;
+    if (industry && !localFile) industry.clarify = '请在新聊天中选择「自动」，直接附上原文件或输入要点，以便在本机处理。';
+    const wordEdit = localFile && !industry ? wordRequest(params.prompt, params.attachments, session?.messages.at(-1), userMessageId) : undefined;
+    const cad = localFile && !industry && !wordEdit ? cadRequest(params.prompt, params.attachments, session?.messages.at(-1)) : undefined;
+    const fileTurn = industry || wordEdit || cad;
     const imagePreview = resume || planModeActive || quoted || fileTurn ? undefined : imagePreviewIntent(params);
     const revisionFile = !quoted && !resume && !planModeActive && session && imageRevisionIntent(params)
       ? selectGeneratedImage(session.messages, { open: false }) : undefined;
@@ -1036,6 +1041,7 @@ export class AgentOrchestrator {
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     const userMsg: ChatMessage = {
       id: userMessageId,
+      ...(industry && { localOnly: true }),
       ...(wordEdit && 'source' in wordEdit && wordEdit.source.attachmentId === userMessageId && { wordFiles: [wordEdit.source] }),
       ...(slides && 'source' in slides && slides.source.attachmentId === userMessageId && { presentationFiles: [slides.source] }),
       role: 'user',
@@ -1056,6 +1062,7 @@ export class AgentOrchestrator {
     session.messages.push(userMsg);
 
     const assistantMsg: ChatMessage = {
+      ...(industry && { localOnly: true }),
       id: randomUUID(),
       role: 'assistant',
       content: '',
@@ -1366,14 +1373,15 @@ export class AgentOrchestrator {
     };
     this.onPresenceChange({ phase: 'planning', statusText: localStatus ? '正在核对命令记录…' : chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
-      if (cad || wordEdit) {
+      if (fileTurn) {
         const context: LocalFileContext = {
           session, assistantMsg, store: this.store, startedAt, signal: abortController.signal,
           authorize: (call, waiting) => this.authorize(call.name, call.args, session,
             Boolean(settings.ai.requireApprovalForSensitive), abortController.signal, waiting),
           onPresenceChange: this.onPresenceChange, publishReply, registerUndo, markTool
         };
-        if (wordEdit) await runWordTurn(wordEdit, context);
+        if (industry) await runIndustryTurn(industry, context);
+        else if (wordEdit) await runWordTurn(wordEdit, context);
         else if (cad) await runCadTurn(cad, context);
         return session;
       }
@@ -5092,7 +5100,7 @@ ${session.rollingSummary}` });
       steering.close();
       onLocalStage(undefined);
       clearTimeout(replyTimer);
-      if (!restricted && !session.tabHandoffOrigin && settings.ai.harnessLearningEnabled !== false &&
+      if (!industry && !restricted && !session.tabHandoffOrigin && settings.ai.harnessLearningEnabled !== false &&
           settings.ai.harnessFailureLearningEnabled === true) {
         this.failureLearning?.observe(session.workspaceDir, inferTaskIntent(steering.prompt(original.content), Boolean(original.attachments?.length)), assistantMsg);
       }
