@@ -395,7 +395,6 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     turnRunning, updateDraft, useSession,
   } = model;
   const terminal = useTerminalComposer(model);
-  const files = useChatFiles(model);
   const commandOptions = terminal.notice ? [] : availableCommands;
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -619,6 +618,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     updateDraft(current => ({ prompt: prefix + current.prompt.replace(/^修改《[^》]+\.pptx》第 \d+ 页，(?:第 \d+ 张表 [A-Z]+\d+(?::[A-Z]+\d+)? 改为)?/iu, ''), error: '' }));
     composerInput.current?.focus();
   };
+  const files = useChatFiles(model, editSlide);
   const followProgress = useCallback(() => {
     const viewport = scroller.current;
     if (!viewport || find.active || !followTail.current || hasTextSelection(viewport)) return;
@@ -761,7 +761,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             messageId={msg.id} pinned={find.messageId === msg.id || find.returnMessageId === msg.id || anchorId === msg.id || taskFocus?.messageId === msg.id}
             estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
             {() => msg.role === 'user' ? <>
-              <ChatPrompt preview={files.history} {...msg} content={visiblePrompt(msg)} notify={flashBanner}
+              <ChatPrompt preview={file => files.history(file, msg.id)} {...msg} content={visiblePrompt(msg)} notify={flashBanner}
                 onEdit={desktopAvailable && editableMessage(msg) ? () => void model.branchConversation(msg, 'edit') : undefined} />
               {!msg.inherited && msg.sourceQuotes?.length ? <SourceQuotes quotes={msg.sourceQuotes} session={currentSession} onLocate={find.locateQuote} /> : null}
               <BranchLinks model={model} messageId={msg.id} />
@@ -834,7 +834,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     </div>
                   </details>
                 )}
-                <ReplyContent onFile={desktopAvailable ? files.history : undefined} message={msg} session={currentSession} model={model}>
+                <ReplyContent onFile={desktopAvailable ? file => files.history(file, msg.id) : undefined} message={msg} session={currentSession} model={model}>
                 {desktopAvailable && !msg.inherited && (() => {
                   const patchCandidate = extractPatchBlockFromMessage(msg);
                   if (!patchCandidate) return null;
@@ -900,7 +900,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   </div>
                 )}
                 {desktopAvailable && msg.artifacts?.filter((file) => /(?:^|[\\/])(?:Intovo|PetPilot)-[a-f0-9-]{12}\.png$/.test(file))
-                  .map((file) => <button key={file} className="chat-image-open" type="button" aria-label="放大生成的图片" onClick={() => files.history(file)}><GeneratedImage sessionId={currentSession.id} file={file} /></button>)}
+                  .map((file) => <button key={file} className="chat-image-open" type="button" aria-label="放大生成的图片" onClick={() => files.history(file, msg.id)}><GeneratedImage sessionId={currentSession.id} file={file} /></button>)}
                 {desktopAvailable && msg.artifacts?.filter((file) => /\.(?:svg|csv|tsv)$/i.test(file) || /\.petpilot-app\.html$/i.test(file))
                   .slice(0, 3)
                   .map((file) => (
@@ -955,10 +955,11 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 {desktopAvailable && msg.presentationFiles?.filter(item => msg.artifacts?.includes(item.file)).map(item =>
                   <PresentationPreview key={currentSession.id + msg.id + item.file + item.version.digest}
                     file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide} revisedFrom={item.revisedFrom} onReady={followProgress}
+                    onPreviewPage={index => files.history(item.file, msg.id, index)}
                     onEdit={editSlide} />)}
                 {desktopAvailable && Boolean(msg.artifacts?.length) && (
                   <div className="chat-artifact-links" aria-label="交付文件">
-                    {msg.artifacts?.map((file) => <React.Fragment key={file}><FileButton file={file} preview={files.history}/><button type="button" className="icon-button" title="在文件夹中显示" aria-label={'在文件夹中显示 ' + file.split(/[\\/]/).pop()}
+                    {msg.artifacts?.map((file) => <React.Fragment key={file}><FileButton file={file} preview={path => files.history(path, msg.id)}/><button type="button" className="icon-button" title="在文件夹中显示" aria-label={'在文件夹中显示 ' + file.split(/[\\/]/).pop()}
                       onClick={async (event) => {
                         if (event.detail > 0 && hasTextSelection(event.currentTarget)) return;
                         const found = await window.pilotAPI.revealArtifact({ sessionId: currentSessionId, file });

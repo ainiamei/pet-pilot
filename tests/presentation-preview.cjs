@@ -10,6 +10,7 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     stdin: {
       contents: [
         "export {registerSessionIpc} from './src/main/ipc/sessionIpc';",
+        "export {chatPreview} from './src/main/store/chatPreview';",
         "export {writePresentation} from './src/main/export/presentationExporter';",
         "export {rememberPresentation} from './src/main/office/presentationFiles';",
         "export {patchOfficeFile} from './src/main/office/officeFile';"
@@ -22,7 +23,13 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     bundle: true,
     external: ['electron']
   });
-  const { registerSessionIpc, writePresentation, rememberPresentation, patchOfficeFile } = require(bundle);
+  const {
+    chatPreview,
+    registerSessionIpc,
+    writePresentation,
+    rememberPresentation,
+    patchOfficeFile
+  } = require(bundle);
   const file = path.join(scratch, '运营月报.pptx');
   const create = (outputPath, presentationDesign) =>
     writePresentation({
@@ -100,6 +107,11 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
   });
   const target = { file, sessionId: session.id, messageId: message.id };
   assert.equal((await handlers[channel]({}, target)).ok, false);
+  handlers['pilot:chat-file-preview'] = (_, request) => {
+    if (request.file !== file || request.sessionId !== session.id || request.messageId !== message.id)
+      throw Error('Missing presentation binding');
+    return chatPreview(request, message.presentationFiles[0].version.digest);
+  };
   const sent = [];
   handlers['pilot:send-prompt'] = (_, input) => {
     sent.push(input.prompt);
@@ -135,6 +147,12 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     await click('.slide-actions button[aria-expanded]');
     await until("el('.slide-notes').textContent.includes('仓位')");
     await capture('body');
+    await click('button[aria-label=预览当前页版式]');
+    await until("el('.file-view .slide-canvas')?.innerText.includes('本月交付情况')");
+    assert(await js("el('.file-pages').innerText.includes('2 / 5')"));
+    assert(await js("!!el('.file-view .slide-options button')"));
+    await js("el('.file-view [aria-label=关闭预览]').click()");
+    await until("!el('.file-view')");
     await click('button[aria-label=放大预览]');
     await until("!!el('dialog.slide-modal[open] .slide-reader')");
     await until("el('dialog.slide-modal .slide-reader').contains(document.activeElement)");

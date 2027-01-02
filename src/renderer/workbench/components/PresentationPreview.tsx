@@ -296,6 +296,7 @@ function SlideCanvas({
 }
 
 interface Props extends PresentationTarget {
+  onPreviewPage?: (index: number) => void;
   initialSlide?: number;
   match?: ChartMatch;
   matches?: SlideTableMatch[];
@@ -313,6 +314,7 @@ function SlideReader({
   sessionId,
   messageId,
   revisedFrom,
+  onPreviewPage,
   onEdit
 }: { deck: SlideDeck } & Props) {
   const reader = useRef<HTMLElement>(null);
@@ -360,6 +362,17 @@ function SlideReader({
           P
         </span>
         <strong title={title}>{title}</strong>
+        {!large && onPreviewPage && (
+          <button
+            type="button"
+            title="在文件预览中查看当前页"
+            aria-label="预览当前页版式"
+            onClick={() => onPreviewPage(index)}
+          >
+            <WorkbenchIcon name="panel" />
+            {slide.textOnly && '看版式'}
+          </button>
+        )}
         {large ? (
           <button type="button" aria-label="关闭大图" onClick={() => modal.current?.close()}>
             <WorkbenchIcon name="close" />

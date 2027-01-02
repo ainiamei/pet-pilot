@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { SlidePage } from '../../../shared/SlidePage';
 import type { ChatPreview, PreviewTarget } from '../../../shared/chatPreview';
 import { storePastedImage } from '../../shared/pastedImages';
 import { WorkbenchIcon } from '../WorkbenchIcon';
@@ -47,15 +48,28 @@ export function FileButton({
   );
 }
 
-function FileView({ target, close }: { target: PreviewTarget; close: () => void }) {
+function FileView({
+  target,
+  initialPage,
+  close,
+  editSlide
+}: {
+  target: PreviewTarget;
+  initialPage: number;
+  close: () => void;
+  editSlide?: (prefix: string) => void;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [wide, setWide] = useState(false);
   const [full, setFull] = useState(false);
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState(initialPage);
   const [sheet, setSheet] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [notice, setNotice] = useState('');
   const [preview, setPreview] = useState<ChatPreview>();
+  const revision = useRef<string | undefined>(undefined);
+  const [loading, setLoading] = useState(true);
+  const [showText, setShowText] = useState(false);
   const body = useRef<HTMLDivElement>(null);
   const side = wide && !full;
   const done = useRef<HTMLButtonElement>(null);
@@ -94,15 +108,25 @@ function FileView({ target, close }: { target: PreviewTarget; close: () => void 
   }, [side, close]);
   useEffect(() => {
     let active = true;
-    setPreview(undefined);
+    setLoading(true);
     setNotice('');
     body.current?.scrollTo(0, 0);
     async function read() {
       try {
-        const result: ChatPreview = await window.pilotAPI.previewChatFile({ ...target, page, sheet });
-        if (active) setPreview(result);
+        const result: ChatPreview = await window.pilotAPI.previewChatFile({
+          ...target,
+          page,
+          sheet,
+          ...(revision.current && { revision: revision.current })
+        });
+        if (active) {
+          if ('revision' in result) revision.current ??= result.revision;
+          setPreview(result);
+        }
       } catch {
         if (active) setPreview({ kind: 'error', message: '暂时无法读取文件，请重新打开。' });
+      } finally {
+        if (active) setLoading(false);
       }
     }
     void read();
@@ -111,13 +135,46 @@ function FileView({ target, close }: { target: PreviewTarget; close: () => void 
     };
   }, [target, page, sheet]);
   const value = preview && 'content' in preview ? preview : undefined;
-  const content = value?.content;
+  const content = loading ? undefined : value?.content;
+  const slide = value?.content.kind === 'slide' ? value.content : undefined;
+  const move = (index: number) => {
+    if (!value || loading || index < 0 || index >= value.pages) return;
+    setPage(index);
+  };
   const name = displayName(target.file);
   return (
     <dialog
       ref={dialog}
       className={'file-view' + (side ? ' file-side' : '')}
       aria-label={'预览 ' + name}
+      onKeyDown={(event) => {
+        if (
+          !value ||
+          value.pages < 2 ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey ||
+          event.target instanceof HTMLSelectElement ||
+          event.nativeEvent.isComposing
+        )
+          return;
+        const keys = new Map([
+          ['PageUp', page - 1],
+          ['PageDown', page + 1],
+          ['Home', 0],
+          ['End', value.pages - 1]
+        ]);
+        if (slide && (zoom === 1 || showText)) {
+          keys.set('ArrowLeft', page - 1);
+          keys.set('ArrowRight', page + 1);
+        }
+        const dest = keys.get(event.key);
+        if (dest === undefined) return;
+        event.preventDefault();
+        event.stopPropagation();
+        move(dest);
+      }}
       onCancel={(event) => {
         event.preventDefault();
         close();
@@ -185,13 +242,25 @@ function FileView({ target, close }: { target: PreviewTarget; close: () => void 
           {(content?.kind === 'text' || content?.kind === 'table') && content.label && (
             <span>{content.label}</span>
           )}
-          {(content?.kind === 'image' || content?.kind === 'pdf') && (
+          {slide && slide.text && (
+            <button
+              type="button"
+              className="slide-mode"
+              aria-pressed={showText}
+              onClick={() => setShowText(!showText)}
+            >
+              {showText ? '看版式' : '看文字'}
+            </button>
+          )}
+          {(value.content.kind === 'image' ||
+            value.content.kind === 'pdf' ||
+            (slide && (!showText || !slide.text))) && (
             <select
               aria-label="预览缩放"
               value={zoom}
               onChange={(event) => setZoom(Number(event.target.value))}
             >
-              <option value={1}>适合宽度</option>
+              <option value={1}>{slide ? '适合整页' : '适合宽度'}</option>
               <option value={1.5}>150%</option>
               <option value={2}>200%</option>
               <option value={3}>300%</option>
@@ -204,19 +273,39 @@ function FileView({ target, close }: { target: PreviewTarget; close: () => void 
                 className="icon-button"
                 disabled={!page}
                 aria-label="上一页"
-                onClick={() => setPage(page - 1)}
+                onClick={() => move(page - 1)}
               >
                 <WorkbenchIcon name="back" />
               </button>
-              <span aria-live="polite">
-                {page + 1} / {value.pages}
-              </span>
+              {value.pages <= 500 ? (
+                <label className="jump-file-page">
+                  <span aria-live="polite">
+                    {page + 1} / {value.pages}
+                  </span>
+                  <WorkbenchIcon name="down" />
+                  <select
+                    aria-label="跳转到指定页"
+                    value={page}
+                    onChange={(event) => move(Number(event.target.value))}
+                  >
+                    {Array.from({ length: value.pages }, (_, index) => (
+                      <option value={index} key={index}>
+                        第 {index + 1} 页
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <span aria-live="polite">
+                  {page + 1} / {value.pages}
+                </span>
+              )}
               <button
                 type="button"
                 className="icon-button"
                 disabled={page + 1 >= value.pages}
                 aria-label="下一页"
-                onClick={() => setPage(page + 1)}
+                onClick={() => move(page + 1)}
               >
                 <WorkbenchIcon name="forward" />
               </button>
@@ -224,8 +313,34 @@ function FileView({ target, close }: { target: PreviewTarget; close: () => void 
           )}
         </div>
       )}
-      <div ref={body} className="file-body" tabIndex={0} role="region" aria-label="文件内容">
-        {!preview && <p role="status">正在读取文件…</p>}
+      <div
+        ref={body}
+        className="file-body"
+        tabIndex={0}
+        role="region"
+        aria-label="文件内容"
+        aria-busy={loading}
+      >
+        {loading && <p role="status">正在读取文件…</p>}
+        {content?.kind === 'slide' &&
+          (showText && content.text ? (
+            <pre>{content.text}</pre>
+          ) : (
+            <div
+              className="slide-stage"
+              role="group"
+              onError={() => setNotice('部分图片无法显示，请核对原件。')}
+              aria-label={'幻灯片第 ' + (page + 1) + ' 页'}
+            >
+              <div
+                style={{
+                  width: zoom === 1 ? `min(100%, (100cqh - 28px) * ${content.aspect})` : zoom * 100 + '%'
+                }}
+              >
+                <SlidePage slide={content.layout} aspect={content.aspect} />
+              </div>
+            </div>
+          ))}
         {preview && 'message' in preview && <p role="status">{preview.message}</p>}
         {content?.kind === 'text' && <pre>{content.text}</pre>}
         {content?.kind === 'table' &&
@@ -268,11 +383,36 @@ function FileView({ target, close }: { target: PreviewTarget; close: () => void 
           <audio controls src={content.url} onError={() => setNotice('此音频编码暂不支持预览。')} />
         )}
       </div>
+      {slide && (
+        <div className="slide-options">
+          <span>
+            {showText && slide.text
+              ? '可复制文字'
+              : slide.incomplete
+                ? '部分对象未显示，请核对原件'
+                : '版式预览'}
+          </span>
+          {editSlide && (
+            <button
+              type="button"
+              className="slide-mode"
+              disabled={loading}
+              onClick={() => {
+                close();
+                editSlide('修改《' + name + '》第 ' + (page + 1) + ' 页，');
+              }}
+            >
+              <WorkbenchIcon name="compose" />
+              修改此页
+            </button>
+          )}
+        </div>
+      )}
     </dialog>
   );
 }
 
-export function useChatFiles(model: WorkbenchState) {
+export function useChatFiles(model: WorkbenchState, editSlide: (prefix: string) => void) {
   const {
     composerInput,
     updateDraft,
@@ -284,14 +424,18 @@ export function useChatFiles(model: WorkbenchState) {
   } = model;
   const input = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
-  const [selected, setSelected] = useState<{ target: PreviewTarget; session: string }>();
+  const [selected, setSelected] = useState<{ target: PreviewTarget; session: string; page: number }>();
   const close = useCallback(() => {
     setSelected(undefined);
     composerInput.current?.focus({ preventScroll: true });
   }, [composerInput]);
-  const preview = (file: string) => setSelected({ target: { file }, session: currentSessionId });
-  const history = (file: string) =>
-    setSelected({ target: { file, sessionId: currentSessionId }, session: currentSessionId });
+  const preview = (file: string) => setSelected({ target: { file }, session: currentSessionId, page: 0 });
+  const history = (file: string, messageId: string, page = 0) =>
+    setSelected({
+      target: { file, sessionId: currentSessionId, messageId },
+      session: currentSessionId,
+      page
+    });
   const attach = useCallback(
     async (files: File[]) => {
       if (!desktopAvailable || !files.length) return;
@@ -371,6 +515,15 @@ export function useChatFiles(model: WorkbenchState) {
     };
   }, [attach, composerInput, updateDraft]);
   const selectedFile = selected?.target;
+  const editable =
+    selectedFile?.messageId &&
+    model.currentSession?.messages.some(
+      (message) =>
+        message.id === selectedFile.messageId &&
+        message.role === 'assistant' &&
+        !message.inherited &&
+        message.presentationFiles?.some((item) => item.file === selectedFile.file)
+    );
   const inDraft =
     selectedFile &&
     (model.attachments.includes(selectedFile.file) ||
@@ -405,7 +558,13 @@ export function useChatFiles(model: WorkbenchState) {
           </div>
         )}
         {selected && selected.session === currentSessionId && (inDraft || selectedFile?.sessionId) && (
-          <FileView key={selected.target.file} target={selected.target} close={close} />
+          <FileView
+            key={JSON.stringify(selected)}
+            initialPage={selected.page}
+            target={selected.target}
+            close={close}
+            editSlide={editable ? editSlide : undefined}
+          />
         )}
       </>
     )

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
@@ -6,7 +7,7 @@ import { parseStreamingMarkdown } from '../../shared/chatMarkdown';
 import type { AgentSession } from '../../shared/types';
 import { nativeImage } from 'electron';
 import { decodeText, tables } from '../manufacturing/tables';
-import { inspectOfficeFile } from '../office/officeFile';
+import { inspectOfficeFile, readSlidePreview } from '../office/officeFile';
 import type { ChatPreview, PreviewRequest } from '../../shared/chatPreview';
 
 /** A name in prose can request a reveal, but must never grant a file read. */
@@ -150,15 +151,14 @@ async function office(name: string, data: Buffer, page: number, sheet: number): 
       }
     };
   }
-  const slides = overview.slideCount;
-  const pages = slides ?? Math.max(1, Math.ceil((overview.total ?? 0) / 100));
+  const pages = Math.max(1, Math.ceil((overview.total ?? 0) / 100));
   checkPage(page, pages);
-  const part = slides ? await inspectOfficeFile(name, { slide: page + 1, limit: 150 }, data) : overview;
+  const part = overview;
   const text = part.paragraphs
     ?.map((p) => p.text)
     .join('\n\n')
     .trim();
-  const label = slides ? '幻灯片文字' + ((part.total ?? 0) > 150 ? ' · 前 150 段' : '') : 'Word 正文';
+  const label = 'Word 正文';
   return {
     pages,
     content: { kind: 'text', label, text: text || '这一页没有可提取的文字，请用原应用查看图表或图片。' }
@@ -168,7 +168,23 @@ async function office(name: string, data: Buffer, page: number, sheet: number): 
 async function previewBytes(name: string, data: Buffer, page: number, sheet: number): Promise<Page> {
   const ext = path.extname(name).slice(1).toLowerCase();
   if (ext === 'pdf') return pdfPage(data, page);
-  if (['docx', 'pptx', 'xlsx'].includes(ext)) return office(name, data, page, sheet);
+  if (ext === 'pptx') {
+    const result = await readSlidePreview(name, data, page);
+    const { pages, text } = result;
+    if ('layout' in result && result.layout) {
+      const { aspect, layout, incomplete } = result;
+      return { pages, content: { kind: 'slide', text, aspect, layout, incomplete } };
+    }
+    return {
+      pages,
+      content: {
+        kind: 'text',
+        label: result.truncated ? '内容过长，仅显示部分文字' : '仅显示幻灯片文字',
+        text: text || '当前页没有可预览的文字，请在文件夹中查看原件。'
+      }
+    };
+  }
+  if (['docx', 'xlsx'].includes(ext)) return office(name, data, page, sheet);
   const mime = formats.get(ext);
   if (mime) {
     const kind = mime.startsWith('video') ? 'video' : mime.startsWith('audio') ? 'audio' : 'image';
@@ -209,7 +225,10 @@ async function previewBytes(name: string, data: Buffer, page: number, sheet: num
   };
 }
 
-export async function chatPreview({ file, page = 0, sheet = 0 }: PreviewRequest): Promise<ChatPreview> {
+export async function chatPreview(
+  { file, page = 0, sheet = 0, revision }: PreviewRequest,
+  deliveredDigest?: string
+): Promise<ChatPreview> {
   try {
     const stat = await lstat(file);
     if (!stat.isFile()) throw new PreviewError('请选择普通文件，暂不支持文件夹或快捷方式。');
@@ -239,7 +258,12 @@ export async function chatPreview({ file, page = 0, sheet = 0 }: PreviewRequest)
     } finally {
       await handle.close();
     }
-    return { bytes: size, ...(await previewBytes(path.basename(file), data, page, sheet)) };
+    const digest = createHash('sha256').update(data).digest('hex');
+    if (deliveredDigest && deliveredDigest !== digest)
+      throw new PreviewError('文件已被修改，当前内容与交付版本不一致。请在文件夹中核对原件。');
+    if (revision && revision !== digest)
+      throw new PreviewError('文件在预览时发生了变化。请关闭预览后重新打开。');
+    return { bytes: size, revision: digest, ...(await previewBytes(path.basename(file), data, page, sheet)) };
   } catch (error) {
     return {
       kind: 'error',

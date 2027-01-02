@@ -119,6 +119,7 @@ function SlideChartPreview({ chart }: { chart: SlideChart }) {
       fill="#1B3548"
       fontSize={21}
       style={{
+        zIndex: chart.beforeBlock === undefined ? undefined : chart.beforeBlock * 2 + 1,
         left: chart.x * 100 + '%',
         top: chart.y * 100 + '%',
         width: chart.width * 100 + '%',
@@ -138,15 +139,25 @@ export function SlidePage({ aspect, slide }: { aspect: number; slide: SlideConte
       {slide.blocks.map((block, i) => (
         <span
           key={i}
-          aria-hidden={!block.text}
+          aria-hidden={!block.text && !block.picture?.alt}
           style={{
+            zIndex: slide.chart?.beforeBlock === undefined ? undefined : (i + 1) * 2,
             left: block.x * 100 + '%',
             top: block.y * 100 + '%',
             width: block.width * 100 + '%',
             height: block.height * 100 + '%',
             color: block.color,
             backgroundColor: block.background,
-            borderRadius: block.geometry === 'ellipse' ? '50%' : undefined,
+            borderRadius:
+              block.geometry === 'ellipse' ? '50%' : block.geometry === 'roundRect' ? '1cqw' : undefined,
+            overflow: block.picture || block.clipText ? 'hidden' : undefined,
+            transform: block.rotation ? 'rotate(' + block.rotation + 'deg)' : undefined,
+            padding: block.padding?.map((inset) => inset * 100 + 'cqw').join(' '),
+            boxSizing: block.padding ? 'border-box' : undefined,
+            boxShadow: block.border
+              ? 'inset 0 0 0 ' + block.border.width * 100 + 'cqw ' + block.border.color
+              : undefined,
+            fontStyle: block.italic ? 'italic' : undefined,
             clipPath:
               block.geometry === 'chevron'
                 ? 'polygon(0 0,50% 0,100% 50%,50% 100%,0 100%,50% 50%)'
@@ -157,7 +168,22 @@ export function SlidePage({ aspect, slide }: { aspect: number; slide: SlideConte
             justifyContent: block.vertical
           }}
         >
-          {block.text}
+          {block.picture ? (
+            <img
+              src={block.picture.url}
+              alt={block.picture.alt}
+              draggable={false}
+              style={{
+                position: 'absolute',
+                left: (block.picture.crop?.x ?? 0) * 100 + '%',
+                top: (block.picture.crop?.y ?? 0) * 100 + '%',
+                width: (block.picture.crop?.width ?? 1) * 100 + '%',
+                height: (block.picture.crop?.height ?? 1) * 100 + '%'
+              }}
+            />
+          ) : (
+            block.text
+          )}
         </span>
       ))}
     </div>

@@ -27,6 +27,7 @@ module.exports = async function checkPetChat(win, root, scratch, copied) {
 
   const requests = [];
   const images = [];
+  const selectedFiles = [];
   const lookups = [];
   const opened = [];
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -40,6 +41,9 @@ module.exports = async function checkPetChat(win, root, scratch, copied) {
         initialize = resolve;
       }),
     'pilot:get-ambient-context': () => ambient,
+    'pilot:chat-file-selected': (_, file) => {
+      selectedFiles.push(file);
+    },
     'pilot:save-pasted-image': () => new Promise((resolve) => images.push(resolve)),
     'pilot:send-prompt': async (_, input) => {
       const result = await new Promise((resolve, reject) => requests.push({ input, resolve, reject }));
@@ -252,7 +256,8 @@ module.exports = async function checkPetChat(win, root, scratch, copied) {
     }
     await until(() => requests.length === 13);
     assert.match(requests[12].input.requestId, uuid);
-    assert.deepEqual(requests[12].input.attachments, [fixture]);
+    assert.deepEqual(selectedFiles, [fixture]);
+    assert.deepEqual(requests[12].input.attachments, selectedFiles);
     lookup = () => ({ ok: false, notFound: true });
     requests[12].resolve(undefined);
     await until(() => js("!send.disabled && speech.textContent.includes('核对')"));

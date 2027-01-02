@@ -139,7 +139,14 @@ export interface PresentationQuestion {
 }
 
 export interface SlideBlock {
-  geometry?: 'rect' | 'ellipse' | 'chevron';
+  geometry?: 'rect' | 'ellipse' | 'chevron' | 'roundRect';
+  /** Display-only DrawingML metadata for file previews. No external resources. */
+  picture?: { url: string; alt: string; crop?: { x: number; y: number; width: number; height: number } };
+  rotation?: number;
+  padding?: number[];
+  clipText?: boolean;
+  border?: { color: string; width: number };
+  italic?: boolean;
   x: number;
   y: number;
   width: number;
@@ -154,6 +161,7 @@ export interface SlideBlock {
 }
 
 export interface SlideSeries {
+  primary?: string;
   kind: 'column' | 'line' | 'pie';
   name: string;
   labels: string[];
@@ -162,7 +170,7 @@ export interface SlideSeries {
 }
 
 export interface SlideChart extends SlideSeries {
-  primary?: string;
+  beforeBlock?: number;
   x: number;
   y: number;
   width: number;

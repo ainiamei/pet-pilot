@@ -139,6 +139,7 @@ async function runTaskWorkbench(win, root, scratch, copied, scenario, exercise) 
     'pilot:background-tasks': () => tasks,
     'pilot:license-status': () => ({ activated: true }),
     'pilot:check-permissions': () => permissions,
+    'pilot:mobile-bridge-status': () => null,
     'pilot:mail-connection': () => ({ provider: 'off', port: 993 })
   };
   for (const name of [

@@ -7,6 +7,7 @@ import { addSlideNotes } from './slideNotes';
 import { wordGrids } from './documentGrids';
 import { applyWordEdits, locateWordEdits } from './wordEdits';
 import type { WordChange } from '../../shared/wordRevision';
+import { slideLayout } from './slideLayout';
 import { slideGrid } from './slideGrid';
 import type { SlideDeck, SlideSeries } from '../../shared/presentation';
 import type { planRestyle } from '../export/presentationRestyle';
@@ -548,7 +549,8 @@ async function attachedWorkbook(bytes: Buffer, budget: PreviewBudget) {
   };
 }
 
-async function attachedSlideCharts(zip: JSZip, file: string, slide: Document) {
+async function attachedSlideCharts(zip: JSZip, file: string, slide: Document,
+  previewSize?: { width: number; height: number }) {
   const refs = nodes(slide, 'chart');
   if (!refs.length || /^(?:false|0)$/u.test(slide.documentElement?.getAttribute('show') ?? '')) return [];
   const budget = previewBudgets.get(zip);
@@ -567,7 +569,12 @@ async function attachedSlideCharts(zip: JSZip, file: string, slide: Document) {
       throw Error('图表没有可核对的内嵌工作簿。');
     }
     const read = await attachedWorkbook(await readPart(zip,books[0].file),budget);
-    checked.push(verifiedChart(doc,read));
+    const series = verifiedChart(doc, read);
+    if (previewSize && series.length === 1) {
+      const style = slideChart(frame as Element, doc, previewSize.width, previewSize.height);
+      if (style?.primary) series[0] = { ...series[0], primary: style.primary };
+    }
+    checked.push(series);
   }
   return checked;
 }
@@ -575,6 +582,37 @@ async function attachedSlideCharts(zip: JSZip, file: string, slide: Document) {
 function speakerNotes(part: Document): string {
   const body = nodes(part, 'sp').filter(shape => nodes(shape, 'ph')[0]?.getAttribute('type') === 'body');
   return body.flatMap(shape => nodes(shape, 't').map(n => n.textContent ?? '')).join('\n').trim();
+}
+
+/** Read only the requested slide and its own dependencies. Preview fidelity
+ * must not change the stricter edit/export or chart-verification contracts. */
+export async function readSlidePreview(file: string, snapshot: Buffer, index: number) {
+  const { format, doc, members, zip } = await openPackage(file, snapshot);
+  const member = members[index];
+  if (format !== 'pptx' || !member) throw Error('页码超出范围。');
+  const slide = await readXml(zip, member.file, 'sld');
+  const rows = paragraphs(slide, 'pptx');
+  const lines = rows.slice(0, 300).map(row => paragraphText(row)
+    .map(node => node.textContent ?? '').join(''));
+  const text = lines.join('\n\n').trim();
+  const truncated = rows.length > 300 || text.length > 240000;
+  const fallback = { pages: members.length, text: text.slice(0, 240000), truncated };
+  const size = nodes(doc, 'sldSz')[0];
+  const width = Number(size?.getAttribute('cx'));
+  const height = Number(size?.getAttribute('cy'));
+  const aspect = width / height;
+  if (!(width > 0 && height > 0 && aspect >= 0.5 && aspect <= 4) ||
+      truncated) return fallback;
+  try {
+    const view = await slideLayout(member.file, slide, width, height,
+      (entry, root) => readXml(zip, entry, root), entry => readPart(zip, entry),
+      () => attachedSlideCharts(zip, member.file, slide, { width, height }));
+    if (view.layout.textOnly) return fallback;
+    return { ...fallback, aspect, ...view };
+  } catch {
+    // Inaccessible or unsupported layout/media never invalidate legible text.
+    return fallback;
+  }
 }
 
 export async function readPresentation(file: string, snapshot: Buffer, inspectCharts = false): Promise<SlideDeck> {

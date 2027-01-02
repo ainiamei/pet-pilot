@@ -1941,12 +1941,18 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
       return;
     }
     const session = store.getSession(raw.sessionId);
-    if (!session?.messages.some(item => item.attachments?.includes(raw.file) || item.artifacts?.includes(raw.file))) return;
-    return { ...raw, file: path.resolve(session.currentCwd || session.workspaceDir, raw.file) };
+    const message = session?.messages.find(item =>
+      (!raw.messageId || item.id === raw.messageId) &&
+      (item.attachments?.includes(raw.file) || item.artifacts?.includes(raw.file)));
+    if (!session || !message) return;
+    const version = raw.messageId ? message.presentationFiles?.find(item => item.file === raw.file)?.version : undefined;
+    return { ...raw, file: path.resolve(session.currentCwd || session.workspaceDir, raw.file),
+      deliveredDigest: version?.exists ? version.digest : undefined };
   };
   ipcMain.handle('pilot:chat-file-preview', (event, raw: unknown) => {
     const target = allowedChatFile(event, raw);
-    return target ? chatPreview(target) : { kind: 'error', message: '请重新选择文件，或从原会话中打开。' };
+    return target ? chatPreview(target, 'deliveredDigest' in target && typeof target.deliveredDigest === 'string'
+      ? target.deliveredDigest : undefined) : { kind: 'error', message: '请重新选择文件，或从原会话中打开。' };
   });
   ipcMain.handle('pilot:locate-delivery', async (event, raw: unknown) => {
     if (!canAccessDrafts(event) || !isPreviewRequest(raw) || !raw.sessionId ||
