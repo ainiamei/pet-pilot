@@ -144,7 +144,8 @@ buildSync({
       "export { computeLicenseExpiryWarning } from './src/renderer/workbench/components/LicenseExpiryBanner';",
       "export { detectWindowsGpuInfo, resolveWindowsInferenceProfile, buildWindowsLlamaServerFlags } from './src/main/models/winInferenceTuning';",
       "export { resolveWindowsFontFallback, normalizeWindowsDeliveryPath, discoverWindowsDeliveryToolchain } from './src/main/system/windowsDeliveryParity';",
-      "export { RemotePairingManager, parsePairingCommand } from './src/main/remote/remotePairing';"
+      "export { RemotePairingManager, parsePairingCommand } from './src/main/remote/remotePairing';",
+      "export { MobileRemoteBridgeServer, pickBestLanIpv4 } from './src/main/remote/mobileBridgeServer';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -512,7 +513,9 @@ const {
   normalizeWindowsDeliveryPath,
   discoverWindowsDeliveryToolchain,
   RemotePairingManager,
-  parsePairingCommand
+  parsePairingCommand,
+  MobileRemoteBridgeServer,
+  pickBestLanIpv4
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -8335,6 +8338,75 @@ rl.on('line', (l) => {
     );
     assert.equal(replay.matched, false);
     console.log('PASS 138. 1-click /bind 6-digit pairing secures DM-only auto-binding for Feishu/WeCom/Telegram');
+  }
+
+  // 139. M5: Zero-Install Mobile QR Remote Bridge (SVG QR, 401 guard, HttpOnly cookie handshake, live dispatch, token rotation revoke)
+  {
+    const dispatched = [];
+    let stoppedCount = 0;
+    const bridge = new MobileRemoteBridgeServer({
+      isBusy: () => false,
+      listSessions: () => [{ id: 'sess-mobile-1', title: '手机派发任务', updatedAt: Date.now(), messageCount: 2, lastReply: '已完成汇总' }],
+      getSessionMessages: (id) => (id === 'sess-mobile-1' ? [{ role: 'user', content: '你好' }] : null),
+      onDispatch: async (input) => {
+        dispatched.push(input);
+        return { ok: true, sessionId: 'sess-mobile-1' };
+      },
+      onStop: () => {
+        stoppedCount++;
+        return true;
+      }
+    });
+
+    const st = await bridge.start({ host: '127.0.0.1', port: 0 });
+    try {
+      assert.equal(st.running, true);
+      assert.ok(st.port && st.port > 0);
+      assert.ok(st.qrSvg && st.qrSvg.includes('<svg'));
+      assert.ok(st.pairUrl && st.pairUrl.includes('?token='));
+
+      const base = `http://127.0.0.1:${st.port}`;
+      // 1. Unauthenticated API call must return 401
+      const unauth = await fetch(`${base}/api/status`);
+      assert.equal(unauth.status, 401);
+
+      // 2. Scan QR handshake (`/?token=...`) returns 302 + HttpOnly cookie
+      const token = new URL(st.pairUrl).searchParams.get('token');
+      const pairResp = await fetch(`${base}/?token=${encodeURIComponent(token)}`, { redirect: 'manual' });
+      assert.equal(pairResp.status, 302);
+      const setCookie = pairResp.headers.get('set-cookie') || '';
+      assert.match(setCookie, /intovo_mobile_sid=/);
+      assert.match(setCookie, /HttpOnly/i);
+      const cookiePair = setCookie.split(';')[0];
+
+      // 3. Authenticated status & task dispatch succeed
+      const authStatus = await fetch(`${base}/api/status`, { headers: { Cookie: cookiePair } });
+      assert.equal(authStatus.status, 200);
+      const statusJson = await authStatus.json();
+      assert.equal(statusJson.ok, true);
+      assert.equal(statusJson.sessions.length, 1);
+
+      const dispResp = await fetch(`${base}/api/dispatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+        body: JSON.stringify({ prompt: '帮我整理今天下载的报价单' })
+      });
+      assert.equal(dispResp.status, 200);
+      assert.equal(dispatched.length, 1);
+      assert.equal(dispatched[0].prompt, '帮我整理今天下载的报价单');
+
+      await fetch(`${base}/api/stop`, { method: 'POST', headers: { Cookie: cookiePair } });
+      assert.equal(stoppedCount, 1);
+
+      // 4. Token rotation immediately revokes previous mobile session
+      const rotated = await bridge.rotateToken();
+      assert.notEqual(rotated.pairUrl, st.pairUrl);
+      const revoked = await fetch(`${base}/api/status`, { headers: { Cookie: cookiePair } });
+      assert.equal(revoked.status, 401);
+    } finally {
+      await bridge.stop();
+    }
+    console.log('PASS 139. Zero-install Mobile QR Remote Bridge handles SVG QR, cookie auth, task dispatch, and instant token revocation');
   }
 }
 

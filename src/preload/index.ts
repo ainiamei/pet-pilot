@@ -298,6 +298,11 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:remote-pairing-status', provider),
   cancelRemotePairing: (provider: 'telegram' | 'feishu' | 'wecom') =>
     ipcRenderer.invoke('pilot:remote-pairing-cancel', provider),
+  getMobileBridgeStatus: () => ipcRenderer.invoke('pilot:mobile-bridge-status'),
+  startMobileBridge: (opts?: { port?: number; publicBaseUrl?: string }) =>
+    ipcRenderer.invoke('pilot:mobile-bridge-start', opts),
+  rotateMobileBridgeToken: () => ipcRenderer.invoke('pilot:mobile-bridge-rotate'),
+  stopMobileBridge: () => ipcRenderer.invoke('pilot:mobile-bridge-stop'),
   saveMorningBrief: (params: import('../shared/types').MorningBriefSettings) => ipcRenderer.invoke('pilot:save-morning-brief', params),
   runMorningBrief: (params?: import('../shared/types').MorningBriefSettings) => ipcRenderer.invoke('pilot:run-morning-brief', params),
   getMailConnection: () => ipcRenderer.invoke('pilot:mail-connection'),
