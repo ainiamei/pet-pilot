@@ -185,6 +185,7 @@ test('1. a line lookup declines competing values, labels, files, incomplete evid
 });
 
 require('./named-sources.cjs')({ test, scratch, orchestrate, ...require(bundle) });
+require('./image-review.cjs')({ test, scratch, root, verifyTaskChecks });
 
 test('1. an unscoped local lookup keeps the source window for one answer and expands on failure or a further step', async ({ browser }) => {
   const name = 'windowed-source.txt';

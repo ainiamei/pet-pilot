@@ -79,7 +79,7 @@ import {
   type SandboxEscalationRequest
 } from '../sandboxEscalation';
 import { parseNaturalAutomationRule } from '../../connectors/automationStudio';
-import { generateLocalImage } from '../../models/offlineModels';
+import { runLocalImageTurn } from '../localImageTurn';
 import { aggregateTable, TABLE_AGGREGATIONS } from './tableAggregate';
 import { readResearchSource, searchResearchWeb } from '../../research/publicWeb';
 
@@ -112,6 +112,7 @@ export interface ToolExecutionContext {
   currentCwd: string;
   setCurrentCwd: (nextCwd: string) => void;
   aiConfig: AIModelConfig;
+  onImageProgress?: (statusText: string) => void;
   publicWebOnly?: boolean;
   osDriver: OSDriver;
   somAnnotator: SoMAnnotator;
@@ -174,6 +175,7 @@ export interface ToolExecutionContext {
 
 export interface ToolExecutionOutput {
   text: string;
+  generatedImage?: { prompt: string; issue?: string; content: { bytes: number; sha256: string } };
   verifiedLineValue?: string;
   documentProof?: { bytes: number; sha256: string };
   outcome?: 'ok' | 'blocked';
@@ -1591,8 +1593,13 @@ export async function executeBuiltinTool(
   switch (name) {
     case 'generate_image': {
       if (typeof args.prompt !== 'string') return { outcome: 'blocked', text: '请提供画面描述。' };
-      const filePath = await generateLocalImage(args.prompt, ctx.workspaceDir, ctx.signal, ctx.aiConfig);
-      return { text: `已核验并保存 512 × 512 PNG 到 ${filePath}`, data: { filePath } };
+      const image = await runLocalImageTurn(args.prompt, ctx.workspaceDir, ctx.aiConfig, ctx.modelRouter,
+        ctx.signal, ctx.onImageProgress ?? (() => {}));
+      return {
+        text: image.message + '\n512 × 512 PNG 已保存到 ' + image.file,
+        data: { filePath: image.file },
+        generatedImage: { prompt: image.imagePrompt, content: image.content, issue: image.verdict === 'match' ? undefined : image.message }
+      };
     }
     case 'execution_report': {
       const days = Math.min(365, Math.max(1, Number(args.days) || 30));

@@ -221,6 +221,7 @@ export async function verifyTaskChecks(
         }
         return browser.verifyCheck(check).catch(() => false);
       }
+      if (check.imageIssue) return false;
       let handle: Awaited<ReturnType<typeof open>> | undefined;
       try {
         handle = await open(check.path, constants.O_RDONLY | constants.O_NONBLOCK);

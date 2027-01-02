@@ -67,6 +67,8 @@ interface ChatStreamOptions {
   fastReply?: boolean;
   documentDraft?: boolean;
   localGrammar?: string;
+  /** Constrain a standalone offline response. Never sent to configured providers. */
+  localResponseSchema?: Record<string, unknown>;
   replyLanguage?: string;
   previousResponseId?: string;
   promptCacheKey?: string;
@@ -394,6 +396,15 @@ export class ModelRouter {
         if (grammar) bodyObj.grammar = grammar;
         if (options?.documentDraft) bodyObj.max_tokens = 4096;
         else if (reasoningParams.localMaxTokens) bodyObj.max_tokens = reasoningParams.localMaxTokens;
+        if (options?.localResponseSchema && !tools.length && !grammar) {
+          bodyObj.response_format = {
+            type: 'json_schema',
+            json_schema: { name: 'local_response', strict: true, schema: options.localResponseSchema }
+          };
+          bodyObj.chat_template_kwargs = { enable_thinking: false };
+          bodyObj.temperature = 0;
+          bodyObj.max_tokens = 512;
+        }
       }
       if (disableOllamaThinking) bodyObj.reasoning_effort = 'none';
       else if (allowReasoningEffort && reasoningParams.cloudReasoningEffort) {

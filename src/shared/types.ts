@@ -443,6 +443,8 @@ export interface SourceBaseline {
 }
 
 export type FileOutputCheck = {
+  /** A readable file alone cannot clear an unresolved visual requirement. */
+  imageIssue?: string;
   sourceBaseline?: SourceBaseline;
   type: 'file_output'; path: string; baseline: string | null;
   /** Digest of the original bytes on coarse clocks. Never supplied by the model. */

@@ -1876,18 +1876,11 @@ export class AgentOrchestrator {
           assistantMsg.usage = accumulateUsage(assistantMsg.usage, result.usage);
           session.tokenStats = accumulateUsage(session.tokenStats, result.usage);
         }
-        if (result.verdict === 'mismatch') {
-          assistantMsg.content = (result.redrawn ? '已尝试重画。' : '图片已生成。') +
-            '复核发现画面与要求仍有差异。' + (result.observation ? '\n\n' + result.observation : '');
-          assistantMsg.runStatus = 'needs_verification';
-        } else {
-          assistantMsg.content = result.redrawn && result.verdict === 'match'
-            ? '第一张图的主体与描述不符，已重画并复核。'
-            : result.verdict === 'uncertain' ? '已在本机生成图片，画面效果请预览确认。' : '已在本机生成图片。';
-          assistantMsg.runStatus = 'completed';
-        }
-        this.onPresenceChange({ phase: 'idle', statusText: '', sessionId: session.id });
-        this.onPetSpeak('图片已生成，可以在工作台查看。');
+        const matched = result.verdict === 'match';
+        assistantMsg.content = result.message;
+        assistantMsg.runStatus = matched ? 'completed' : 'needs_verification';
+        this.onPresenceChange({ phase: matched ? 'idle' : 'needs_verification', statusText: matched ? '' : '请核对画面', sessionId: session.id });
+        this.onPetSpeak(matched ? '图片已生成，可以在工作台查看。' : '图片已生成，部分要求需要核对。');
         return session;
       }
       if (searchRequest) {
@@ -2911,7 +2904,8 @@ ${session.rollingSummary}` });
         const draftStart = assistantMsg.content.length;
         // A file turn can end with a convincing but false completion claim.
         // Stream actions as usual, but publish the verdict only after readback.
-        const verifyBeforeReply = !!deck || !!document || !!pdf || !!recheck || !!sourceReview || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
+        const imageIssues = checkpoint.fileOutputs?.flatMap(output => output.imageIssue ? [output.imageIssue] : []) ?? [];
+        const verifyBeforeReply = !!imageIssues.length || !!deck || !!document || !!pdf || !!recheck || !!sourceReview || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
           Boolean(handoffOrigin && (requirements.effects.length || actionAttempted || mode === 'computer_use' ||
             checkpoint.handedOffAction || tabReview.fields.rows.length || assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' &&
               ['click_ref', 'fill_ref', 'fill_fields'].includes(String(call.args.action)))));
@@ -3355,7 +3349,7 @@ ${session.rollingSummary}` });
           for (const output of checkpoint.fileOutputs ?? []) {
             const index = checks.findIndex((check) => check.type === 'file_output' && check.path === output.path);
             const check = checks[index];
-            if (check?.type === 'file_output') checks[index] = { ...check, content: check.content ?? output.content, baselineContent: output.baselineContent };
+            if (check?.type === 'file_output') checks[index] = { ...check, content: check.content ?? output.content, baselineContent: output.baselineContent, imageIssue: output.imageIssue };
             else if (!checks.some((item) => item.type === 'office_content' && item.path === output.path)) checks.push(output);
           }
           attachRequiredOutputs(requirements, checks);
@@ -3695,6 +3689,7 @@ ${session.rollingSummary}` });
               assistantMsg.content = '没有核实到本次操作的成功回执。请先查看原页面或历史记录，避免重复提交。';
             }
             const outstanding = assistantMsg.requirements?.filter((item) => !item.passed).map((item) => item.label);
+            if (imageIssues.length) assistantMsg.content += (assistantMsg.content ? '\n' : '') + imageIssues.join('\n');
             if (reviewNotice) assistantMsg.content += (assistantMsg.content ? '\n' : '') + reviewNotice;
             assistantMsg.content += (assistantMsg.content ? '\n\n' : '') + statusText + '。' +
               (outstanding?.length ? '\n待核验：' + outstanding.join('、') + '。' : '');
@@ -4379,6 +4374,7 @@ ${session.rollingSummary}` });
                   session!.currentCwd = nextCwd;
                 },
                 aiConfig: settings.ai,
+                onImageProgress: statusText => this.onPresenceChange({ phase: 'planning', statusText, sessionId: session!.id }),
                 publicWebOnly: restricted,
                 osDriver: this.osDriver,
                 somAnnotator: this.somAnnotator,
@@ -4987,11 +4983,14 @@ ${session.rollingSummary}` });
                     deck instanceof PresentationTurn ? deck.tableHints : revision?.tableHints);
                 }
                 if (tc.name === 'generate_image' && typeof file === 'string') {
-                  const output = { type: 'file_output' as const, path: file, baseline: null };
+                  const image = out.generatedImage;
+                  const output = { type: 'file_output' as const, path: file, baseline: null, content: image?.content,
+                    imageIssue: image ? image.issue : '缺少画面复核记录，请确认图片。' };
+                  if (image) assistantMsg.imagePrompt = image.prompt;
                   checkpoint.fileOutputs!.push(output);
                   if (recorded) {
                     recorded.proof = output;
-                    recorded.status = 'verified';
+                    if (!output.imageIssue) recorded.status = 'verified';
                   }
                   saveCheckpoint(undefined, undefined, undefined, true);
                 }
