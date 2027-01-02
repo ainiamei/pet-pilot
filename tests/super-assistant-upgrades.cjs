@@ -141,7 +141,8 @@ buildSync({
       "export { searchSessionsFullText, rankPaletteActions } from './src/renderer/workbench/components/commandPaletteSearch';",
       "export { isOrdinaryChat, isFastChatEligible } from './src/main/agent/quickChat';",
       "export { ModelRouter } from './src/main/agent/modelRouter';",
-      "export { computeLicenseExpiryWarning } from './src/renderer/workbench/components/LicenseExpiryBanner';"
+      "export { computeLicenseExpiryWarning } from './src/renderer/workbench/components/LicenseExpiryBanner';",
+      "export { detectWindowsGpuInfo, resolveWindowsInferenceProfile, buildWindowsLlamaServerFlags } from './src/main/models/winInferenceTuning';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -501,7 +502,10 @@ const {
   ModelRouter,
   resolveDiscoveredOfflineWeights,
   resolveEffectiveTextMmproj,
-  computeLicenseExpiryWarning
+  computeLicenseExpiryWarning,
+  detectWindowsGpuInfo,
+  resolveWindowsInferenceProfile,
+  buildWindowsLlamaServerFlags
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -8141,6 +8145,59 @@ rl.on('line', (l) => {
       .split('\n').length;
     assert.ok(govLines < 1000, `EngineeringGovernancePanel.tsx should be slimmed under 1000 lines, got ${govLines}`);
     console.log(`PASS 134. EngineeringGovernancePanel modularized into governance/ sub-tabs (${govLines} lines)`);
+  }
+
+  // 135. M1: Windows Offline Inference Tuning (CUDA / Vulkan / DirectML / CPU auto-detection & graceful fallback)
+  {
+    const rtxGpu = detectWindowsGpuInfo({
+      nvidiaSmi: 'NVIDIA GeForce RTX 4060 Laptop GPU, 8188\n',
+      hasVulkanDll: true,
+      hasDirectMlDll: true
+    });
+    assert.ok(rtxGpu && rtxGpu.vendor === 'nvidia' && rtxGpu.vramMb === 8188 && rtxGpu.hasCuda === true);
+    const cudaProf = resolveWindowsInferenceProfile({ preferredBackend: 'auto', gpu: rtxGpu, totalRamGb: 16, logicalCores: 16 });
+    assert.equal(cudaProf.backend, 'cuda');
+    assert.equal(cudaProf.useGpu, true);
+    assert.equal(cudaProf.gpuLayers, 99);
+    assert.equal(cudaProf.ctxSize, 16384);
+    assert.equal(cudaProf.flashAttn, true);
+
+    const winCudaArgs = buildLocalTextServerArgs({
+      text: 'C:\\Intovo\\models\\text.gguf',
+      model: 'Qwen3.5-4B',
+      port: 18090,
+      platform: 'win32',
+      windowsProfile: cudaProf
+    });
+    assert.equal(winCudaArgs.includes('--n-gpu-layers'), true);
+    assert.equal(winCudaArgs[winCudaArgs.indexOf('--n-gpu-layers') + 1], '99');
+    assert.equal(winCudaArgs.includes('--flash-attn'), true);
+
+    // AMD / Intel 4GB laptop via WMI -> Vulkan hybrid offload (28 layers, 8192 ctx)
+    const amdGpu = detectWindowsGpuInfo({
+      wmiGpus: JSON.stringify([
+        { Name: 'Microsoft Basic Display Adapter', AdapterRAM: 0 },
+        { Name: 'AMD Radeon RX 6500M', AdapterRAM: 4 * 1024 * 1024 * 1024 }
+      ]),
+      hasVulkanDll: true,
+      hasDirectMlDll: true
+    });
+    assert.ok(amdGpu && amdGpu.vendor === 'amd' && amdGpu.hasVulkan === true && amdGpu.hasCuda === false);
+    const vkProf = resolveWindowsInferenceProfile({ preferredBackend: 'auto', gpu: amdGpu, totalRamGb: 16, logicalCores: 12 });
+    assert.equal(vkProf.backend, 'vulkan');
+    assert.equal(vkProf.gpuLayers, 28);
+
+    // DirectML explicit selection & forced CPU fallback
+    const dmlProf = resolveWindowsInferenceProfile({ preferredBackend: 'directml', gpu: amdGpu, totalRamGb: 16, logicalCores: 12 });
+    assert.equal(dmlProf.backend, 'directml');
+    const cpuFallback = resolveWindowsInferenceProfile({ preferredBackend: 'auto', gpu: rtxGpu, totalRamGb: 8, logicalCores: 8, forceCpuFallback: true });
+    assert.equal(cpuFallback.backend, 'cpu');
+    assert.equal(cpuFallback.useGpu, false);
+    assert.equal(cpuFallback.gpuLayers, 0);
+    assert.equal(cpuFallback.ctxSize, 4096);
+    const flags = buildWindowsLlamaServerFlags(cpuFallback);
+    assert.equal(flags.includes('--no-warmup'), true);
+    console.log('PASS 135. Windows GPU/CPU inference tuning selects CUDA/Vulkan/DirectML layers and gracefully falls back to CPU');
   }
 }
 
